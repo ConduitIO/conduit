@@ -4,7 +4,7 @@ Run date 2026-11-28 (UTC). Data in `results-aws/20261128T194642-rerun-w8-v2-175k
 and `results-aws/20261128T162935-ceiling-w8`. Regenerate every table in this
 document with:
 
-```
+```sh
 python3 scripts/summarize.py \
   results-aws/20261128T162935-ceiling-w8 \
   results-aws/20261128T194642-rerun-w8-v2-175k
@@ -43,7 +43,7 @@ gap was always there; the harness could not see it.
 
 **Neither system is CPU-bound, and Conduit is the one leaving the machine
 idle.** On 32 vCPU the instance is 84-85% idle during Conduit's arms and 71%
-idle during Connect's. Conduit delivers less throughput *and* uses less CPU to
+idle during Connect's. Conduit delivers less throughput _and_ uses less CPU to
 do it, so the limiter is serialisation or round trips, not compute. The
 v0.23 engine work is therefore a concurrency question, not an
 instructions-per-record question.
@@ -145,7 +145,7 @@ is unused:
   reproduced on a box four times the size: 0.769 there, 0.811 here.
 - **The source is not the shared limiter.** WAL generation peaks at 233.6 MB/s
   against a measured 885.7 MB/s ceiling, the Postgres container never passes
-  309% of 3200%, and Conduit's walsender uses a *third* of the CPU Connect's
+  309% of 3200%, and Conduit's walsender uses a _third_ of the CPU Connect's
   does (14% vs 44% on the file arm) — Conduit reads the replication slot more
   slowly, rather than being held up by it.
 
