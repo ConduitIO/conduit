@@ -1,0 +1,213 @@
+# v0.21 arch-v2 capacity: Conduit vs Kafka Connect + Debezium, AWS c6i.8xlarge
+
+Run date 2026-11-28 (UTC). Data in `results-aws/20261128T194642-rerun-w8-v2-175k`
+and `results-aws/20261128T162935-ceiling-w8`. Regenerate every table in this
+document with:
+
+```
+python3 scripts/summarize.py \
+  results-aws/20261128T162935-ceiling-w8 \
+  results-aws/20261128T194642-rerun-w8-v2-175k
+```
+
+Both directories must be passed. The ceiling run is what makes the arms
+admissible; `summarize.py` reports **UNQUALIFIED** for the arms alone, by
+design — see [`README.md`](README.md), "The ceiling rule".
+
+**This is the project's first harness-qualified capacity measurement of all four
+destinations.** Every earlier run either sat below the loader's own ceiling
+(measuring "sustains the offered load", which is a different claim) or was
+pinned to it (measuring the harness). [`results-arch-v2.md`](results-arch-v2.md)
+remains the reference for the shipped-defaults, sustains-the-offered-load
+phase; its withdrawn 40k file and Kafka rows are **replaced** by the numbers
+here.
+
+## Verdict
+
+At saturation, with every arm's number known to be its own capacity:
+
+| destination | Conduit | Connect + Debezium | ratio | reading |
+| --- | --- | --- | --- | --- |
+| file | 54,963 ev/s | 87,339 ev/s | **0.63** | Connect 1.59x faster |
+| Kafka | 64,195 ev/s | 158,772 ev/s | **0.40** | Connect 2.47x faster |
+| Postgres | 14,333 net rows/s | 17,673 net rows/s | **0.81** | Connect 1.23x faster |
+| S3 | 36,791 ev/s | 35,936 ev/s | **1.02** | parity |
+
+Conduit is slower than Debezium on three of the four destinations, and the
+Kafka gap is the largest effect in the matrix. This is new information, not a
+regression: the earlier "parity" on file and Kafka was measured where **both**
+systems were pinned to the single-connection loader's 39.1k ops/s ceiling, and
+was withdrawn as inadmissible for exactly this reason. Two systems pinned to
+the same external ceiling look equal whatever their real capacities are. The
+gap was always there; the harness could not see it.
+
+**Neither system is CPU-bound, and Conduit is the one leaving the machine
+idle.** On 32 vCPU the instance is 84-85% idle during Conduit's arms and 71%
+idle during Connect's. Conduit delivers less throughput *and* uses less CPU to
+do it, so the limiter is serialisation or round trips, not compute. The
+v0.23 engine work is therefore a concurrency question, not an
+instructions-per-record question.
+
+## Admissibility
+
+| | measured |
+| --- | --- |
+| loader ceiling, 8 writers, no CDC arm attached, flat out | **537,136 ops/s** (3 rounds: 543,160 / 537,136 / 531,824, spread 2.1%) |
+| WAL ceiling at that load | **885.7 MB/s** |
+| inadmissibility bar (ceiling - 5%) | 510,279 ops/s |
+| highest arm | `connect-kafka`, 158,772/s — **30%** of the ceiling |
+| highest arm WAL | `connect`, 233.6 MB/s — **26%** of the WAL ceiling |
+
+Every arm is admissible with a wide margin: the ceiling is 3.4x the fastest arm
+and 9.8x the slowest, against the rule's target of 3x. The ceiling was measured
+in the same session, on the same instance, with the same `LOADER_WRITERS=8`,
+the same payload, the same single table.
+
+Offered load was raised to 175,000 ops/s for this pass precisely so that
+`connect-kafka` would not be pinned to the offered rate: at 120k it delivered
+119,725/s, which is the offered load and therefore not a capacity. At 175k it
+delivers 158,772/s with lag growing, so it is now measuring itself.
+
+**Every arm fell behind the offered load** (lag grows from the window start to
+its end in all twelve), which is what makes each number a capacity rather than
+a sustained rate.
+
+## Arms
+
+| arm | n | median rate/s | min-max | spread | lag start -> end (events) | WAL MB/s | walsender CPU% |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `conduit` (file) | 5 | 54,963 | 53,732 - 55,758 | 3.7% | 2,503,509 -> 12,626,495 | 208.1 | 14 |
+| `conduit-aa` | 5 | 54,519 | 54,240 - 55,076 | 1.5% | 2,461,962 -> 12,582,193 | 207.0 | 14 |
+| `connect` | 5 | 87,339 | 80,805 - 91,519 | 12.3% | 3,833,067 -> 10,790,856 | 233.6 | 44 |
+| `conduit-kafka` | 5 | 64,195 | 63,768 - 65,918 | 3.3% | 1,964,109 -> 8,909,214 | 175.4 | 17 |
+| `conduit-kafka-aa` | 5 | 65,806 | 64,129 - 66,526 | 3.6% | 1,939,195 -> 8,807,104 | 176.1 | 18 |
+| `connect-kafka` | 5 | 158,772 | 155,396 - 160,200 | 3.0% | 635,986 -> 1,692,386 | 173.3 | 45 |
+| `conduit-pg` | 5 | 14,333 | 14,275 - 14,461 | 1.3% | 1,344,120 -> 6,916,174 | 214.6 | 7 |
+| `conduit-pg-aa` | 5 | 14,393 | 14,325 - 14,525 | 1.4% | 1,361,210 -> 6,874,664 | 214.7 | 7 |
+| `connect-pg` | 5 | 17,673 | 16,645 - 17,841 | 6.8% | 1,331,882 -> 6,710,470 | 229.8 | 56 |
+| `conduit-s3` | 5 | 36,791 | 36,426 - 37,443 | 2.8% | 2,992,772 -> 15,741,948 | 215.8 | 13 |
+| `conduit-s3-aa` | 5 | 36,710 | 36,564 - 37,414 | 2.3% | 2,901,262 -> 15,746,517 | 215.2 | 13 |
+| `connect-s3` | 5 | 35,936 | 34,517 - 37,019 | 7.0% | 2,900,000 -> 14,684,000 | 204.4 | 44 |
+| `loader-ceiling` | 3 | 537,136 | 531,824 - 543,160 | 2.1% | 74,000 -> 0 | 885.7 | n/a |
+
+Postgres-destination arms count net live rows (about 60% of events); every
+other arm counts events.
+
+## Ratios against the A/A floor
+
+Each Conduit arm ran with its own `-aa` twin — the identical arm, same image,
+same config — in the same rotation. The twin pair's per-round spread is the
+noise floor: an effect inside it is not a difference.
+
+| pair | median ratio | per-round ratios | A/A floor (median / max) | outside the floor? |
+| --- | --- | --- | --- | --- |
+| file | 0.631 | 0.631, 0.612, 0.648, 0.665, 0.601 | 1.15% / 2.22% | yes, by 17x |
+| Kafka | 0.404 | 0.412, 0.404, 0.422, 0.402, 0.401 | 1.97% / 3.91% | yes, by 15x |
+| Postgres | 0.811 | 0.832, 0.811, 0.803, 0.860, 0.808 | 0.13% / 1.32% | yes, by 14x |
+| S3 | 1.022 | 1.008, 1.001, 1.085, 1.022, 1.048 | 0.93% / 2.00% | **no** — call it parity |
+
+The `-aa` twin of each arm reproduces its own ratio (0.624, 0.415, 0.822,
+1.041), so none of the four verdicts rests on a single arm.
+
+S3's 2.2% edge to Conduit sits at the twin pair's own maximum spread. It is
+parity, not a win.
+
+## CPU: Conduit is not using the machine
+
+Median container CPU as a percentage of one core, on 32 vCPU (3200% available),
+with instance idle from `vmstat`:
+
+| arm | tool container | postgres | broker | instance idle | events/s per CPU% |
+| --- | --- | --- | --- | --- | --- |
+| `conduit` (file) | 194 | 207 | - | 84.5% | 283 |
+| `connect` (file) | 442 | 249 | 69 | 71.0% | 198 |
+| `conduit-kafka` | 240 | 202 | 227 | 81.0% | 267 |
+| `connect-kafka` | 279 | 228 | 172 | 78.0% | 569 |
+| `conduit-pg` | 86 | 273 | - | 87.0% | 167 |
+| `connect-pg` | 353 | 309 | 69 | 71.5% | 50 |
+| `conduit-s3` | 204 | 213 | - | 84.0% | 180 |
+| `connect-s3` | 456 | 245 | 66 | 71.5% | 79 |
+
+Read the last column as efficiency and the one before it as how much of the box
+is unused:
+
+- **On file, Postgres and S3 Conduit is the more efficient system** — 1.4x,
+  3.3x and 2.3x the throughput per CPU percent — and still the slower one. It
+  is not spending CPU badly; it is not spending CPU at all. 194% of 3200% is 6%
+  of the instance.
+- **Kafka is the exception**: Connect gets 2.1x Conduit's events per CPU percent
+  there, at 1.16x the CPU. The Kafka destination is the one place Conduit is
+  both slower and less efficient, which makes it the first thing to profile.
+- **The Postgres arm barely runs**: 86% CPU — under one core of 32 — while the
+  Postgres container is at 273%. That matches the round-trip-bound diagnosis in
+  [`results-arch-v2.md`](results-arch-v2.md) (the destination's default pgx
+  `describe_exec` mode costs a Parse/Describe round trip per statement), now
+  reproduced on a box four times the size: 0.769 there, 0.811 here.
+- **The source is not the shared limiter.** WAL generation peaks at 233.6 MB/s
+  against a measured 885.7 MB/s ceiling, the Postgres container never passes
+  309% of 3200%, and Conduit's walsender uses a *third* of the CPU Connect's
+  does (14% vs 44% on the file arm) — Conduit reads the replication slot more
+  slowly, rather than being held up by it.
+
+## What was run
+
+- **Instance:** one dedicated `c6i.8xlarge` (32 vCPU, 63 GiB), us-west-1,
+  Ubuntu, kernel 7.0.0-1018-aws, Docker 29.10.1, benchi v0.4.1. Note the
+  **box differs** from [`results-arch-v2.md`](results-arch-v2.md)'s
+  `c6i.2xlarge`, so numbers are not directly comparable across the two
+  documents; ratios within a document are.
+- **Conduit:** `ConduitIO/conduit` main at `e8a478d8`
+  (v0.23.0-nightly.20261128-3), built from its `Dockerfile`, **arch-v2**
+  (`--preview.pipeline-arch-v2`). Bundled connectors: file v0.13.0, kafka
+  v0.17.0, postgres v0.21.1, s3 v0.13.0, sdk v0.18.1. These are **much newer
+  than the October run's** (postgres v0.17.2, file v0.10.10, kafka v0.14.2, s3
+  v0.11.1, sdk v0.17.2), a second reason not to compare absolute numbers across
+  the two documents.
+- **Shipped defaults, nothing overridden:** default info logging, Avro on
+  (`logrepl.withAvroSchema` not set), no `sdk.batch.*`, default Postgres
+  destination exec mode (`describe_exec`). `snapshotMode: never` is a workload
+  choice (steady-state CDC only), not a default.
+- **Connect side:** `quay.io/debezium/connect:3.2` — Debezium Postgres
+  connector 3.2.4.Final on Kafka Connect runtime 4.0.0, `apache/kafka:4.0.0`
+  broker, JDBC sink 10.9.6, Confluent S3 sink 12.1.11, FileStreamSink. Digests
+  in `environment.txt`. Debezium runs schemaless JSON while Conduit encodes Avro
+  and registers schemas at defaults: a non-equivalence that costs Conduit work
+  Connect does not do, and it favours Connect.
+- **Method:** ground-truth destination counts (`wc -l`, `SELECT count(*)`, MinIO
+  object lines, Kafka end offsets), 60 s window after a 15 s startup warmup, 1
+  discarded warmup round, **5 measured rounds**, rotated order, an `-aa` twin of
+  every Conduit arm in the same rotation, medians with min-max. Rates divide by
+  the measured window, not a nominal 60 s.
+- **Workload:** committed loader, 70/20/10 INSERT/UPDATE/DELETE, one table,
+  64-byte payload, **8 writers**, 175,000 ops/s offered.
+- **Harness fixes this run depended on:** #3414 (the loader capped itself at
+  39.1k), #3416 (the AWS runner dropped `LOADER_WRITERS` and three other
+  tunables, so an AWS rerun would have reproduced that cap), and #3417 (every
+  Conduit arm refused to start on `code: api.token_required`, and the harness
+  reported it as `exited 1`). Without all three this measurement was not
+  possible.
+
+## Caveats
+
+- **One instance, one region, one day, one table, one payload size.** A
+  destination's ratio is a property of `(destination, batch shape, payload,
+  box)`; these are four points, not a curve.
+- **Capacity, not the shipped-defaults claim.** This is a saturation phase.
+  "Conduit sustains 20,000 ops/s on all four destinations at parity" from
+  [`results-arch-v2.md`](results-arch-v2.md) is a different and still-valid
+  statement; 175k is far above any load either system sustains.
+- **`connect`'s file arm is the noisiest at 12.3% spread** (80.8k - 91.5k). The
+  file ratio is 0.63 with Connect's own worst round, so the direction does not
+  depend on it, but its median carries that uncertainty.
+- **No classic-engine arm on this box.** The shipped default today is still the
+  classic engine, so the "what users get" comparison needs a classic pass on
+  this instance with this loader. Until then this document says nothing about
+  the shipped default.
+- **No tuned phase.** The `cache_statement` lever that lifted the Postgres arm
+  past Connect in October was not applied here, so `conduit-pg`'s 0.811 is the
+  default's number and the lever's current size is unmeasured on this box.
+- **Lag is approximate** (`pg_stat_user_tables` flushes about once a second):
+  read it for direction, which is all it is used for here.
+- **CPU is `docker stats` medians**, a sampled diagnostic, not a profile. The
+  efficiency column is a ratio of two medians and should be read as an order of
+  magnitude, not a measurement.

@@ -25,12 +25,28 @@ Avro and logging (see its audit note).
 > here was measured with the one-writer loader, which is still the default
 > (`LOADER_WRITERS=1`) and still produces the identical statement stream, so a
 > rerun at the same offered rate is directly comparable to these tables.
+>
+> **The replacement exists.**
+> [`results-arch-v2-capacity.md`](results-arch-v2-capacity.md) measures all four
+> destinations' capacities on `c6i.8xlarge` with an eight-writer loader and a
+> measured 537,136 ops/s ceiling. It supersedes the withdrawn rows and it is not
+> parity: file 0.63, Kafka 0.40, Postgres 0.81, S3 1.02. Read it before quoting
+> any saturation number from this document.
 
 ## Verdict
 
 Arch-v2 at **shipped defaults**, offered load 20,000 ops/s, every Conduit arm
-with its own A/A twin: **parity on all four destinations** (ratios 0.998,
-0.999, 1.003, 0.998). The classic-engine gaps on Postgres and Kafka are gone.
+with its own A/A twin: **both systems sustain the offered load on all four
+destinations** (ratios 0.998, 0.999, 1.003, 0.998). The classic-engine gaps on
+Postgres and Kafka are gone at this load.
+
+**This is not a capacity claim, and it is the sentence most likely to be
+misread.** 20,000 ops/s is 4% of the loader's measured ceiling and well below
+either system's capacity, so matching ratios here mean "neither system is the
+limiter at 20k", not "the two systems are equally fast". The capacities were
+measured on 2026-11-28 and they differ:
+[`results-arch-v2-capacity.md`](results-arch-v2-capacity.md) finds file 0.63,
+Kafka 0.40, Postgres 0.81 and S3 1.02 against Debezium.
 
 20k hides headroom, so a labelled saturation phase at 40,000 ops/s found one
 gap: the **Postgres destination saturates at 14.8k net rows/s against 19.1k for
