@@ -20,3 +20,6 @@ crash.log
 crash.*.log
 *.tfplan
 tfplan
+
+# The short-window config run.sh writes beside bench.yml (see WINDOW there).
+/.bench-window.yml

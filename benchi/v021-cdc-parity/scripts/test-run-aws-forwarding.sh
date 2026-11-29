@@ -34,7 +34,7 @@ for v in $tunables; do
   env_args+=("$v=probe-$v")
 done
 
-out=$(env "${env_args[@]}" DRY_RUN=1 bash run-aws.sh 3 loader-ceiling)
+out=$(env "${env_args[@]}" HARNESS_MISMATCH_OK=1 DRY_RUN=1 bash run-aws.sh 3 loader-ceiling)
 remote=$(printf '%s\n' "$out" | sed -n 's/^DRY_RUN remote: //p')
 [ -n "$remote" ] || { echo "FAIL: DRY_RUN printed no remote command" >&2; exit 1; }
 
@@ -59,7 +59,7 @@ fi
 
 # An unset tunable must not be forwarded as an empty value: run.sh's own default
 # should apply, so that "unset" and "set to empty" stay distinguishable.
-bare=$(env -u LOADER_WRITERS DRY_RUN=1 bash run-aws.sh 3 loader-ceiling | sed -n 's/^DRY_RUN remote: //p')
+bare=$(env -u LOADER_WRITERS HARNESS_MISMATCH_OK=1 DRY_RUN=1 bash run-aws.sh 3 loader-ceiling | sed -n 's/^DRY_RUN remote: //p')
 if printf '%s' "$bare" | grep -q 'LOADER_WRITERS='; then
   fail "an unset LOADER_WRITERS was forwarded anyway, overriding run.sh's default"
 fi
@@ -84,6 +84,71 @@ if [ -z "$init_line" ] || [ "$init_line" -ge "${clone_line:-0}" ]; then
 fi
 if ! grep -q 'did not accept a connection within' run-aws.sh; then
   fail "the sshd wait does not fail closed on timeout"
+fi
+
+# The harness-provenance guard. CONDUIT_REF pins the conduit IMAGE; run-aws.sh
+# rsyncs the HARNESS from the working tree, so a run launched from a branch that
+# lacks a harness fix measures a harness matching no commit while
+# environment.txt records the ref and looks authoritative. On 2026-11-28 that
+# voided a 2.5-hour twelve-arm pass: all 28 Conduit arms died on
+# `code: api.token_required` because the pinned ref carried the compose startup
+# guards and the working tree did not.
+#
+# Static checks, because the real thing needs a provisioned instance: the
+# comparison must happen BEFORE the rsync, it must exit non-zero rather than
+# warn, and the override must be an explicit opt-in that reaches
+# environment.txt.
+# `|| true` on each: a no-match grep under `set -o pipefail` would end this
+# script with no message at all.
+rsync_line=$(grep -n '^rsync -az' run-aws.sh | head -1 | cut -d: -f1 || true)
+guard_line=$(grep -n 'refusing to run: the harness tree' run-aws.sh | head -1 | cut -d: -f1 || true)
+[ -n "$rsync_line" ] || fail "cannot find the rsync step in run-aws.sh"
+if [ -z "$guard_line" ]; then
+  fail "run-aws.sh does not refuse a harness tree that differs from CONDUIT_REF; a run from the wrong branch measures a harness matching no commit"
+elif [ "$guard_line" -ge "${rsync_line:-0}" ]; then
+  fail "run-aws.sh checks the harness tree AFTER rsyncing it; the check must precede the sync"
+fi
+# The guard's OWN exit, not any exit in the file: the sshd readiness wait has
+# one too, so `grep -q 'exit 1' run-aws.sh` would pass with the guard turned
+# into a warning. Require an exit within 10 lines of the refusal message.
+if [ -n "$guard_line" ]; then
+  if ! sed -n "${guard_line},$((guard_line + 10))p" run-aws.sh | grep -qE '^\s*exit [1-9]'; then
+    fail "the harness-provenance guard prints a refusal but does not exit non-zero; the run would continue with a mismatched harness"
+  fi
+fi
+if ! grep -q 'HARNESS_MISMATCH_OK' run-aws.sh; then
+  fail "run-aws.sh offers no deliberate override for the provenance guard"
+fi
+# The override must be recorded where the result is read, or a mismatched run
+# cannot be told from a clean one afterwards.
+if ! grep -q 'harness_matches_conduit_ref' run.sh; then
+  fail "run.sh does not record harness_matches_conduit_ref in environment.txt, so a mismatched run is indistinguishable from a clean one"
+fi
+# 0 is non-empty, so a ${VAR:+...}/${VAR:-...} pair reports "no" on exactly the
+# runs that are fine. That bug was written and caught once; pin it.
+if grep -q 'HARNESS_MISMATCH_OK:+' run.sh; then
+  fail "run.sh uses \${HARNESS_MISMATCH_OK:+...}, which fires for the value 0 that run-aws.sh exports on the GOOD path"
+fi
+
+# Live check, not only static: the guard runs before the DRY_RUN early exit, so
+# a dry run reports a refusal rather than printing a command that would be
+# refused. HEAD~50 is used as a ref that certainly differs from this tree; if
+# the repository is shallower than that the check is skipped rather than
+# reported as a pass it did not earn.
+if git -C ../.. rev-parse --verify -q 'HEAD~50^{commit}' >/dev/null 2>&1; then
+  if guard_out=$(CONDUIT_REF=HEAD~50 DRY_RUN=1 bash run-aws.sh 1 conduit 2>&1); then
+    fail "run-aws.sh accepted CONDUIT_REF=HEAD~50 whose harness differs from this tree; it must refuse"
+  elif ! printf '%s\n' "$guard_out" | grep -q 'refusing to run: the harness tree'; then
+    fail "run-aws.sh refused a mismatched harness without saying why"
+  elif ! printf '%s\n' "$guard_out" | grep -qE '^  [a-z].*\.(sh|yml|py)$'; then
+    fail "the refusal does not name any differing file, so the operator cannot act on it"
+  fi
+  # And the override lets a deliberate experiment through.
+  if ! HARNESS_MISMATCH_OK=1 CONDUIT_REF=HEAD~50 DRY_RUN=1 bash run-aws.sh 1 conduit >/dev/null 2>&1; then
+    fail "HARNESS_MISMATCH_OK=1 does not let a deliberately mismatched run proceed"
+  fi
+else
+  echo "note: shallow clone, skipping the live provenance-guard check" >&2
 fi
 
 if [ "$fails" -ne 0 ]; then

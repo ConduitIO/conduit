@@ -100,6 +100,58 @@ forward_env() {
 
 REMOTE_ENV="$(forward_env)"
 
+# CONDUIT_REF pins the CONDUIT IMAGE ONLY. The harness itself — run.sh,
+# bench.yml, every compose file, the pipelines — comes from the LOCAL WORKING
+# TREE, rsynced over the clone below. So a run launched from a branch that
+# lacks a harness fix measures a harness that matches no commit, while
+# environment.txt records the ref and looks authoritative.
+#
+# On 2026-11-28 that voided a 2.5-hour twelve-arm classic pass: CONDUIT_REF
+# pinned a commit carrying the compose startup guards, the working tree was on
+# a branch without them, and all 28 Conduit arms died on
+# `code: api.token_required` with the instance's compose file showing no flags
+# at a SHA that has them. The pre-existing `git_dirty_files_outside_benchi`
+# counter could not catch it: it excludes `benchi`, which is precisely the tree
+# that gets rsynced.
+#
+# So: refuse to launch when what is about to be rsynced differs from
+# CONDUIT_REF, naming the files. HARNESS_MISMATCH_OK=1 overrides it for a
+# deliberate experiment, and the override is recorded in environment.txt.
+harness_diff() {
+  # Paths under this directory that differ from CONDUIT_REF, or are uncommitted,
+  # minus the ones rsync does not send.
+  { git -C ../.. diff --name-only "$CONDUIT_REF" HEAD -- . 2>/dev/null || true
+    git -C ../.. status --porcelain -- . 2>/dev/null | awk '{print $NF}' || true
+  } | sed 's|^benchi/v021-cdc-parity/||' \
+    | grep -vE '^(terraform/|results/|results-aws/|\.ssh/|\.env)' \
+    | grep -vE '\.(pem|key|tfstate.*)$' \
+    | sort -u
+}
+if git -C ../.. rev-parse --verify -q "$CONDUIT_REF^{commit}" >/dev/null 2>&1; then
+  HARNESS_DIFF="$(cd . && harness_diff)"
+else
+  # A ref this clone cannot resolve (a remote branch not fetched) cannot be
+  # compared. Fail closed: the whole point is that a mismatch is invisible.
+  HARNESS_DIFF="(cannot resolve $CONDUIT_REF locally to compare)"
+fi
+if [ -n "$HARNESS_DIFF" ]; then
+  if [ "${HARNESS_MISMATCH_OK:-0}" = "1" ]; then
+    echo "==> WARNING: the harness tree differs from CONDUIT_REF=$CONDUIT_REF, continuing because HARNESS_MISMATCH_OK=1:" >&2
+    printf '      %s\n' $HARNESS_DIFF >&2
+  else
+    {
+      echo "refusing to run: the harness tree about to be rsynced differs from CONDUIT_REF=$CONDUIT_REF."
+      echo "CONDUIT_REF pins the conduit IMAGE; these files come from the working tree, so the run"
+      echo "would measure a harness that matches no commit. Differing or uncommitted paths:"
+      printf '  %s\n' $HARNESS_DIFF
+      echo "Fix: check out a tree that matches the ref (or set CONDUIT_REF to this tree's commit)."
+      echo "Override for a deliberate experiment with HARNESS_MISMATCH_OK=1; it is recorded in environment.txt."
+    } >&2
+    exit 1
+  fi
+fi
+export HARNESS_MISMATCH_OK="${HARNESS_MISMATCH_OK:-0}"
+
 # DRY_RUN prints what would run on the instance and provisions nothing. It is
 # what scripts/test-run-aws-forwarding.sh asserts against.
 if [ -n "${DRY_RUN:-}" ]; then
@@ -173,6 +225,7 @@ ssh "${SSH_OPTS[@]}" "ubuntu@$IP" \
   "rm -rf ~/conduit && git clone -q https://github.com/ConduitIO/conduit.git ~/conduit && git -C ~/conduit checkout -q '${CONDUIT_REF}' && git -C ~/conduit rev-parse HEAD"
 
 # 4. rsync this benchmark tree into conduit/benchi/.
+#
 echo "==> syncing benchmark tree into ~/conduit/benchi/v021-cdc-parity/"
 ssh "${SSH_OPTS[@]}" "ubuntu@$IP" "mkdir -p ~/conduit/benchi"
 rsync -az -e "ssh ${SSH_OPTS[*]}" \

@@ -452,6 +452,30 @@ Connect image from `tools/connect.Dockerfile` (which also downloads the Confluen
 JDBC sink connector + Postgres driver and the Confluent S3 sink connector from
 Confluent).
 
+## What benchi writes, and where
+
+Read this before adding any capture to `run.sh`. Everything below is benchi's
+own output, written per round under `<run>/<round>/`; two hand-rolled
+`docker logs` captures have been written and deleted in this directory because
+their authors did not know these files existed, and the second one's empty
+output was read as missing data and published that way.
+
+| file | what it holds |
+| --- | --- |
+| `benchi.log` | benchi's log for the round: the `ROWS_*`/`TS_*` ground-truth markers `run.sh` parses, and why a round failed |
+| `<pipeline>/infra_<entry>.log` | one file per `infrastructure:` entry in `bench.yml`, carrying EVERY container of that compose project, each line prefixed with its container name. `infra_postgres.log` therefore holds postgres, **the loader**, MinIO and the counter — the loader's achieved rate and any `UNDERRUN` line live here |
+| `<pipeline>/tool_<tool>.log` | the tool container's stdout and stderr, where a start-time refusal prints its coded reason (`code: api.token_required`) |
+| `aggregated-results.csv` | benchi's own metric collection for the round |
+
+Written by `run.sh` itself, because benchi does not collect them:
+`docker-stats.csv` (per-container CPU/memory samples), `wal.csv` (WAL bytes/s
+and walsender state), `vmstat.txt`, `iostat.txt`, `load-{before,after}.txt`,
+and, for a non-default `WINDOW`, the rewritten `bench-window-<window>.yml`.
+
+`scripts/test-output-contract.py` enforces the division: the harness may not run
+`docker logs` for a container benchi already records, and this table must stay
+in step with what the harness reads.
+
 ## Results
 
 Two arch-v2 documents, answering two different questions. Do not quote one for
