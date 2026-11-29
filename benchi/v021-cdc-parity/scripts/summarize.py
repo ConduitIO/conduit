@@ -183,7 +183,13 @@ def main(dirs):
         m = med[tool]
         lb = [x["lag_before"] for x in by[tool] if x["lag_before"] is not None]
         la = [x["lag_after"] for x in by[tool] if x["lag_after"] is not None]
-        print(f"| {tool} | {len(v)} | {m:,.0f} | {v[0]:,.0f} - {v[-1]:,.0f} | {(v[-1]-v[0])/m*100:.1f}% | "
+        # A median of 0 means every round of this arm delivered nothing — the arm
+        # failed. Say so in the table instead of dividing by it: a crash here
+        # would take the whole summary down for the one run that most needs
+        # reading, which is what it did on the 2026-11-28 120k run where every
+        # Conduit arm refused to start.
+        spread = "n/a (no rows delivered)" if m == 0 else f"{(v[-1]-v[0])/m*100:.1f}%"
+        print(f"| {tool} | {len(v)} | {m:,.0f} | {v[0]:,.0f} - {v[-1]:,.0f} | {spread} | "
               f"{fmt(median_or_none(lb))} -> {fmt(median_or_none(la))} | "
               f"{fmt_mb(wal_med[tool])} | {'n/a' if cpu_med[tool] is None else f'{cpu_med[tool]:.0f}'} | "
               f"{verdict_short(tool, med, wal_med, ceiling, wal_ceiling)} |")
@@ -235,17 +241,36 @@ def main(dirs):
             continue
         ra = {x["round"]: x["rate"] for x in by[a]}
         rb = {x["round"]: x["rate"] for x in by[b]}
-        rs = [ra[k] / rb[k] for k in sorted(ra) if k in rb]
+        # A round where the denominator arm delivered nothing has no ratio. Drop
+        # that round and say how many were dropped, rather than dividing by zero
+        # and losing the whole report: a failed arm is exactly when this has to
+        # be readable.
+        usable = [k for k in sorted(ra) if k in rb and rb[k] > 0]
+        dropped = len([k for k in ra if k in rb]) - len(usable)
+        rs = [ra[k] / rb[k] for k in usable]
+        if not rs:
+            print(f"| {a} vs {b} | **no ratio: {b} delivered no rows in any round** "
+                  f"(a failed arm, not a measurement) | n/a |")
+            continue
+        if med[a] == 0:
+            # 0.000 in the ratio column reads like a measured result. It is not:
+            # the arm never delivered a row.
+            print(f"| {a} vs {b} | **no ratio: {a} delivered no rows in any round** "
+                  f"(a failed arm, not a measurement) | n/a |")
+            continue
         if rs:
             # An unqualified ratio is still shown, loudly labelled: "nobody
             # measured the ceiling" is unknown, not known-to-be-an-artifact,
             # and hiding a number that is in the committed results would make
             # the published tables unreproducible.
             note = ""
+            if dropped:
+                note += (f" (**{dropped} of {dropped + len(rs)} rounds dropped**: "
+                         f"{b} delivered no rows)")
             if ceiling is None:
-                note = f" (**UNQUALIFIED**: no `{CEILING_ARM}` run in this session)"
+                note += f" (**UNQUALIFIED**: no `{CEILING_ARM}` run in this session)"
             elif la or lb:
-                note = (f" (**{a if la else b} is at the "
+                note += (f" (**{a if la else b} is at the "
                         f"{' and '.join(sorted(limit_kinds(a if la else b, med, wal_med, ceiling, wal_ceiling)))}**: "
                         f"{'; '.join(la or lb)})")
             print(f"| {a} vs {b} | {statistics.median(rs):.3f}{note} | {', '.join(f'{x:.3f}' for x in rs)} |")
@@ -256,7 +281,9 @@ def main(dirs):
         if a in by and b in by:
             ra = {x["round"]: x["rate"] for x in by[a]}
             rb = {x["round"]: x["rate"] for x in by[b]}
-            rs = [abs(ra[k] / rb[k] - 1) * 100 for k in ra if k in rb]
+            # Same zero guard as the paired ratios above: an A/A twin that
+            # delivered nothing has no noise floor to report.
+            rs = [abs(ra[k] / rb[k] - 1) * 100 for k in ra if k in rb and rb[k] > 0]
             if rs:
                 print(f"A/A ({a} vs {b}): per-round |delta| median {statistics.median(rs):.2f}%, max {max(rs):.2f}%")
 
