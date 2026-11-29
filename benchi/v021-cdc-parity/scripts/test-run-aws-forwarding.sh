@@ -197,6 +197,71 @@ if git -C ../.. rev-parse --git-dir >/dev/null 2>&1; then
   fi
 fi
 
+# THE COLLECT-BEFORE-DESTROY GUARD. On 2026-11-29 a thirteen-arm five-round
+# pass completed on the instance, run.sh printed its results line, and the
+# collection rsync then failed to reach sshd. The EXIT trap destroyed the box
+# with every result on it: 2h53m of measurement deleted one step after it was
+# produced. The decision itself is unit-tested in test-should-destroy.sh; these
+# checks pin that run-aws.sh actually uses it, and that the pieces around it
+# cannot quietly revert.
+# Every check below greps run-aws.sh with its COMMENTS STRIPPED. Written the
+# obvious way, `grep -q 'should-destroy.sh' run-aws.sh` passed against a
+# version whose trap decided on --keep alone, because the comment explaining
+# the guard still named the script. A guard test that a comment can satisfy is
+# not a guard test; this file's whole purpose is to not make that mistake.
+aws_code=$(sed 's/#.*//' run-aws.sh)
+code_has() { printf '%s\n' "$aws_code" | grep -qE "$1"; }
+
+if ! code_has 'bash scripts/should-destroy\.sh .*KEEP.*RUN_STARTED.*RESULTS_COLLECTED'; then
+  fail "run-aws.sh does not CALL scripts/should-destroy.sh with all three inputs; its EXIT trap decides on --keep alone and will destroy an instance whose results were never collected"
+fi
+if ! code_has 'REFUSING TO DESTROY'; then
+  fail "run-aws.sh has no refusal message for the uncollected-results case; a trap that keeps the instance silently is indistinguishable from one that leaked it"
+fi
+# The refusal must tell the operator how to fetch the results by hand, or
+# keeping the instance buys nothing.
+if ! code_has 'rsync -az --partial -e'; then
+  fail "run-aws.sh does not use a resumable (--partial) collection rsync"
+fi
+if ! code_has 'RESULTS_COLLECTED=1'; then
+  fail "run-aws.sh never sets RESULTS_COLLECTED, so the destroy decision has no input"
+fi
+# A single attempt is what lost the pass. Require a retry budget around the
+# collection, not just a lone rsync.
+if ! code_has 'COLLECT_ATTEMPTS'; then
+  fail "the collection rsync has no retry budget; one transient ssh failure must not be able to lose a run"
+fi
+# RUN_STARTED has to be raised BEFORE the benchmark is launched. Raised after,
+# a run that dies mid-flight looks to the trap like a run that never started,
+# and its partial results are destroyed.
+started_line=$(grep -n '^RUN_STARTED=1' run-aws.sh | head -1 | cut -d: -f1 || true)
+# The real launch, not the DRY_RUN plan line that also prints `bash run.sh`:
+# match the one that moves the loader into place and captures run_rc.
+runsh_line=$(grep -n 'loader/loader-linux-amd64 loader/loader' run-aws.sh | head -1 | cut -d: -f1 || true)
+if [ -z "$started_line" ]; then
+  fail "run-aws.sh never raises RUN_STARTED, so the trap cannot tell a measured instance from a bare one"
+elif [ -n "$runsh_line" ] && [ "$started_line" -ge "$runsh_line" ]; then
+  fail "run-aws.sh raises RUN_STARTED at line $started_line, AFTER launching run.sh at line $runsh_line; a run that dies mid-flight would have its partial results destroyed"
+fi
+# Collection must also happen when the run itself failed: a partial tree is how
+# a failed run is diagnosed, and it is the only copy.
+if ! code_has 'run_rc=\$\?'; then
+  fail "run-aws.sh aborts on a failed benchmark instead of capturing its status and collecting the partial results first"
+fi
+# And the long benchmark ssh needs keepalives: it holds one connection for
+# hours, and a silent idle timeout ends the run with no output at all.
+if ! code_has 'ServerAliveInterval'; then
+  fail "run-aws.sh does not set ServerAliveInterval; the multi-hour benchmark ssh can be dropped silently by a NAT or firewall timeout"
+fi
+
+# Functional: the decision script must exist and be runnable from run-aws.sh's
+# own working directory, since that is how cleanup() invokes it.
+if ! out=$(bash scripts/should-destroy.sh 0 1 0 2>&1); then
+  fail "scripts/should-destroy.sh is not runnable from the harness root: $out"
+elif [ "$out" != "keep" ]; then
+  fail "scripts/should-destroy.sh says '$out' for a finished run with uncollected results; it must say 'keep'"
+fi
+
 if [ "$fails" -ne 0 ]; then
   echo "$fails check(s) failed" >&2
   exit 1
