@@ -63,8 +63,12 @@ func filterTools(tools []mcp.ToolInfo, mutates bool) []mcp.ToolInfo {
 	return out
 }
 
-// sdkBatchSizeKey is the SDK source batching parameter whose default sourceBatchingNote reports.
-const sdkBatchSizeKey = "sdk.batch.size"
+// sdkBatchSizeKey and sdkBatchDelayKey are the SDK batching parameters whose
+// defaults sourceBatchingNote and destinationBatchingNote report.
+const (
+	sdkBatchSizeKey  = "sdk.batch.size"
+	sdkBatchDelayKey = "sdk.batch.delay"
+)
 
 // sourceBatchingNote states the default source batching (conduit-connector-sdk
 // v0.18, design 20261027-default-source-batching.md) and its opt-out. The
@@ -101,17 +105,62 @@ func sourceBatchingNote(connectors []connectorInfo) string {
 // destinationBatchingNote states how the preview engine batches a destination
 // and what bounds the wait of a partial batch (#3231, #3321, design
 // 20261103-archv2-destination-batch-timing.md).
-const destinationBatchingNote = "Destination batching on `--preview.pipeline-arch-v2`: the engine batches a destination " +
-	"itself with its effective `sdk.batch.size` and `sdk.batch.delay` (the pipeline config, else the connector's own " +
-	"defaults, so S3 is batched at 1000 records / 1s with nothing set) and hands the connector `0` for them, so the " +
-	"connector does not batch as well. It writes a partial batch at the latest `sdk.batch.delay` after its first record, " +
-	"even when no further record arrives (a timer, as in the connector SDK). With `sdk.batch.size` alone a partial batch " +
-	"waits for more records or a stop, and the start logs `pipeline.archv2_destination_batch_unbounded_wait`. A " +
-	"dead-letter queue with `sdk.batch.size` above 1 or `sdk.batch.delay` above 0 is refused with " +
-	"`pipeline.archv2_destination_batching_unsupported`. A destination or dead-letter-queue `sdk.batch.*` value " +
-	"must be a literal: one containing `$` (an environment reference such as `${S3_BATCH}`) is refused with " +
-	"`pipeline.archv2_destination_batching_not_literal`, because the engine batches with the value as written. " +
-	"Runbook: docs/operations/archv2-destination-batching.md."
+//
+// The list of connectors that batch with nothing set is DERIVED from each
+// connector's destination sdk.batch.size default, for the same reason
+// sourceBatchingNote derives its own: this sentence used to name S3 as the one
+// example, hard-coded, and went stale the moment the postgres and kafka
+// destinations declared defaults of their own
+// (conduit-connector-postgres#477, conduit-connector-kafka#351). A reader of a
+// hard-coded list concludes the connectors it omits do not batch.
+func destinationBatchingNote(connectors []connectorInfo) string {
+	var batched []string
+	for _, c := range connectors {
+		for _, p := range c.DestinationParams {
+			if p.Key != sdkBatchSizeKey {
+				continue
+			}
+			if p.Default != "" && p.Default != "0" {
+				batched = append(batched, fmt.Sprintf("%s (%s records", c.Name, p.Default))
+			}
+		}
+	}
+	// Pair each batched connector with its delay so the reader sees the whole
+	// effective default, not half of it.
+	for i, name := range batched {
+		cname := strings.SplitN(name, " ", 2)[0]
+		for _, c := range connectors {
+			if c.Name != cname {
+				continue
+			}
+			for _, p := range c.DestinationParams {
+				if p.Key == sdkBatchDelayKey && p.Default != "" && p.Default != "0" && p.Default != "0s" {
+					batched[i] = name + " / " + p.Default
+				}
+			}
+		}
+		if batched[i] == name {
+			batched[i] = name + ", no delay"
+		}
+		batched[i] += ")"
+	}
+	defaults := "no built-in connector declares one"
+	if len(batched) > 0 {
+		defaults = strings.Join(batched, ", ")
+	}
+	return "Destination batching on `--preview.pipeline-arch-v2`: the engine batches a destination " +
+		"itself with its effective `sdk.batch.size` and `sdk.batch.delay` (the pipeline config, else the connector's own " +
+		"defaults) and hands the connector `0` for them, so the connector does not batch as well. Built-in " +
+		"destinations that batch with nothing set: " + defaults + ". It writes a partial batch at the latest " +
+		"`sdk.batch.delay` after its first record, " +
+		"even when no further record arrives (a timer, as in the connector SDK). With `sdk.batch.size` alone a partial batch " +
+		"waits for more records or a stop, and the start logs `pipeline.archv2_destination_batch_unbounded_wait`. A " +
+		"dead-letter queue with `sdk.batch.size` above 1 or `sdk.batch.delay` above 0 is refused with " +
+		"`pipeline.archv2_destination_batching_unsupported`. A destination or dead-letter-queue `sdk.batch.*` value " +
+		"must be a literal: one containing `$` (an environment reference such as `${S3_BATCH}`) is refused with " +
+		"`pipeline.archv2_destination_batching_not_literal`, because the engine batches with the value as written. " +
+		"Runbook: docs/operations/archv2-destination-batching.md."
+}
 
 // renderLLMSTxt renders the concise, llmstxt.org-conformant index: one H1,
 // one blockquote summary immediately after, then ## sections of links and
@@ -137,7 +186,7 @@ func renderLLMSTxt(d generatedData) string {
 	if note := sourceBatchingNote(d.Connectors); note != "" {
 		b.WriteString("- " + note + "\n")
 	}
-	b.WriteString("- " + destinationBatchingNote + "\n")
+	b.WriteString("- " + destinationBatchingNote(d.Connectors) + "\n")
 	b.WriteString("\n")
 
 	b.WriteString("## Error codes\n")
@@ -330,7 +379,7 @@ func renderConnectorsSection(b *strings.Builder, connectors []connectorInfo) {
 	if note := sourceBatchingNote(connectors); note != "" {
 		b.WriteString(note + "\n\n")
 	}
-	b.WriteString(destinationBatchingNote + "\n\n")
+	b.WriteString(destinationBatchingNote(connectors) + "\n\n")
 
 	for _, c := range connectors {
 		fmt.Fprintf(b, "### %s (%s)\n\n", c.Name, c.Version)

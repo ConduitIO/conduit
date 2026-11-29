@@ -68,9 +68,9 @@ v1 pipeline configs key `pipelines`, `connectors`, and `processors` by map (`pip
 
 ## 2. Built-in connectors (6)
 
-Source batching: a source that leaves `sdk.batch.size` and `sdk.batch.delay` unset reads in batches (adaptive drain: it returns what is already queued, with no timer). Default sdk.batch.size of built-in sources: file (100), generator (100), kafka (100); not batched by default: postgres, s3. To read one record at a time, set both `sdk.batch.size: "0"` and `sdk.batch.delay: "0"` on the source connector. Runbook: docs/operations/source-batching.md.
+Source batching: a source that leaves `sdk.batch.size` and `sdk.batch.delay` unset reads in batches (adaptive drain: it returns what is already queued, with no timer). Default sdk.batch.size of built-in sources: file (100), generator (100), kafka (1000); not batched by default: postgres, s3. To read one record at a time, set both `sdk.batch.size: "0"` and `sdk.batch.delay: "0"` on the source connector. Runbook: docs/operations/source-batching.md.
 
-Destination batching on `--preview.pipeline-arch-v2`: the engine batches a destination itself with its effective `sdk.batch.size` and `sdk.batch.delay` (the pipeline config, else the connector's own defaults, so S3 is batched at 1000 records / 1s with nothing set) and hands the connector `0` for them, so the connector does not batch as well. It writes a partial batch at the latest `sdk.batch.delay` after its first record, even when no further record arrives (a timer, as in the connector SDK). With `sdk.batch.size` alone a partial batch waits for more records or a stop, and the start logs `pipeline.archv2_destination_batch_unbounded_wait`. A dead-letter queue with `sdk.batch.size` above 1 or `sdk.batch.delay` above 0 is refused with `pipeline.archv2_destination_batching_unsupported`. A destination or dead-letter-queue `sdk.batch.*` value must be a literal: one containing `$` (an environment reference such as `${S3_BATCH}`) is refused with `pipeline.archv2_destination_batching_not_literal`, because the engine batches with the value as written. Runbook: docs/operations/archv2-destination-batching.md.
+Destination batching on `--preview.pipeline-arch-v2`: the engine batches a destination itself with its effective `sdk.batch.size` and `sdk.batch.delay` (the pipeline config, else the connector's own defaults) and hands the connector `0` for them, so the connector does not batch as well. Built-in destinations that batch with nothing set: file (1000 records / 100ms), kafka (1000 records / 100ms), postgres (1000 records / 100ms), s3 (1000 records / 1s). It writes a partial batch at the latest `sdk.batch.delay` after its first record, even when no further record arrives (a timer, as in the connector SDK). With `sdk.batch.size` alone a partial batch waits for more records or a stop, and the start logs `pipeline.archv2_destination_batch_unbounded_wait`. A dead-letter queue with `sdk.batch.size` above 1 or `sdk.batch.delay` above 0 is refused with `pipeline.archv2_destination_batching_unsupported`. A destination or dead-letter-queue `sdk.batch.*` value must be a literal: one containing `$` (an environment reference such as `${S3_BATCH}`) is refused with `pipeline.archv2_destination_batching_not_literal`, because the engine batches with the value as written. Runbook: docs/operations/archv2-destination-batching.md.
 
 ### file (v0.13.0)
 
@@ -443,7 +443,7 @@ Author: Meroxa, Inc.
 
 (none)
 
-### kafka (v0.17.0)
+### kafka (v0.18.0)
 
 A Kafka source and destination plugin for Conduit, written in Go.
 
@@ -475,6 +475,29 @@ reports the count as `kafka_source_legacy_header_not_utf8_total` in the logs
 and at teardown. A future version will omit such entries by default, after
 the deprecation period
 ([#319](https://github.com/ConduitIO/conduit-connector-kafka/issues/319)).
+
+**Batching**
+
+The source reads in batches. It blocks for the first record, then hands over
+the records the broker has already delivered, up to `sdk.batch.size`; it
+never waits for a batch to fill. A sparse topic therefore still delivers
+straight away, a record at a time, while a busy one delivers full batches,
+which is what amortizes Conduit's fixed per-read cost.
+
+`sdk.batch.size` defaults to 1000 here, above the connector SDK's own
+default of 100, because one Kafka fetch carries up to 1MiB per partition --
+far more than 100 records at ordinary record sizes. A lower cap does not
+make the fetch smaller, it only spreads one fetch over more reads. Kafka
+Connect's comparable consumer default is `max.poll.records=500`.
+
+Set `sdk.batch.delay` above 0 to collect for a fixed window instead, or set
+both `sdk.batch.size` and `sdk.batch.delay` to 0 to read one record per call.
+
+The batch size does not change the guarantees below. The redelivery bound
+after a crash is `commitOffsetsSize`, not the batch size, because only acked
+records are ever committed; records read but not yet acked are not committed
+at all and are re-delivered, which is the at-least-once guarantee the source
+already provides.
 
 **Destination**
 
@@ -684,8 +707,8 @@ Author: Meroxa, Inc.
 | `saslMechanism` | string |  | no | Mechanism configures the connector to use SASL authentication. If empty, no authentication will be performed. | inclusion(PLAIN,SCRAM-SHA-256,SCRAM-SHA-512) |
 | `saslPassword` | string |  | no | Password sets up the password used with SASL authentication. |  |
 | `saslUsername` | string |  | no | Username sets up the username used with SASL authentication. |  |
-| `sdk.batch.delay` | duration | 0 | no | Maximum delay before an incomplete batch is read from the source. 0 returns what is already queued without waiting. |  |
-| `sdk.batch.size` | int | 100 | no | Maximum size of batch before it gets read from the source. | greater-than(-1) |
+| `sdk.batch.delay` | duration | 0s | no | Maximum delay before an incomplete batch is read from the source. 0 returns what is already queued without waiting. |  |
+| `sdk.batch.size` | int | 1000 | no | Maximum size of batch before it gets read from the source. | greater-than(-1) |
 | `sdk.schema.context.enabled` | bool | true | no | Specifies whether to use a schema context name. If set to false, no schema context name will be used, and schemas will be saved with the subject name specified in the connector (not safe because of name conflicts). |  |
 | `sdk.schema.context.name` | string |  | no | Schema context name to be used. Used as a prefix for all schema subject names. If empty, defaults to the connector ID. |  |
 | `sdk.schema.extract.key.enabled` | bool | false | no | Whether to extract and encode the record key with a schema. |  |
@@ -717,8 +740,8 @@ Author: Meroxa, Inc.
 | `saslMechanism` | string |  | no | Mechanism configures the connector to use SASL authentication. If empty, no authentication will be performed. | inclusion(PLAIN,SCRAM-SHA-256,SCRAM-SHA-512) |
 | `saslPassword` | string |  | no | Password sets up the password used with SASL authentication. |  |
 | `saslUsername` | string |  | no | Username sets up the username used with SASL authentication. |  |
-| `sdk.batch.delay` | duration | 0 | no | Maximum delay before an incomplete batch is written to the destination. |  |
-| `sdk.batch.size` | int | 0 | no | Maximum size of batch before it gets written to the destination. | greater-than(-1) |
+| `sdk.batch.delay` | duration | 100ms | no | Maximum delay before an incomplete batch is written to the destination. |  |
+| `sdk.batch.size` | int | 1000 | no | Maximum size of batch before it gets written to the destination. | greater-than(-1) |
 | `sdk.rate.burst` | int | 0 | no | Allow bursts of at most X records (0 or less means that bursts are not limited). Only takes effect if a rate limit per second is set. Note that if `sdk.batch.size` is bigger than `sdk.rate.burst`, the effective batch size will be equal to `sdk.rate.burst`. | greater-than(-1) |
 | `sdk.rate.perSecond` | float | 0 | no | Maximum number of records written per second (0 means no rate limit). | greater-than(-1) |
 | `sdk.record.format` | string | opencdc/json | no | The format of the output record. See the Conduit documentation for a full list of supported formats (https://conduitdata.io/docs/using/connectors/configuration-parameters/output-format). |  |
@@ -809,7 +832,7 @@ Author: Meroxa, Inc.
 | `sdk.schema.extract.key.enabled` | bool | true | no | Whether to extract and decode the record key with a schema. |  |
 | `sdk.schema.extract.payload.enabled` | bool | true | no | Whether to extract and decode the record payload with a schema. |  |
 
-### postgres (v0.21.2)
+### postgres (v0.22.0)
 
 Conduit connector for PostgreSQL
 
@@ -2000,8 +2023,8 @@ Author: Meroxa, Inc.
 
 | Key | Type | Default | Required | Description | Validations |
 | --- | --- | --- | --- | --- | --- |
-| `sdk.batch.delay` | duration | 0 | no | Maximum delay before an incomplete batch is written to the destination. |  |
-| `sdk.batch.size` | int | 0 | no | Maximum size of batch before it gets written to the destination. | greater-than(-1) |
+| `sdk.batch.delay` | duration | 100ms | no | Maximum delay before an incomplete batch is written to the destination. |  |
+| `sdk.batch.size` | int | 1000 | no | Maximum size of batch before it gets written to the destination. | greater-than(-1) |
 | `sdk.rate.burst` | int | 0 | no | Allow bursts of at most X records (0 or less means that bursts are not limited). Only takes effect if a rate limit per second is set. Note that if `sdk.batch.size` is bigger than `sdk.rate.burst`, the effective batch size will be equal to `sdk.rate.burst`. | greater-than(-1) |
 | `sdk.rate.perSecond` | float | 0 | no | Maximum number of records written per second (0 means no rate limit). | greater-than(-1) |
 | `sdk.record.format` | string | opencdc/json | no | The format of the output record. See the Conduit documentation for a full list of supported formats (https://conduitdata.io/docs/using/connectors/configuration-parameters/output-format). |  |
