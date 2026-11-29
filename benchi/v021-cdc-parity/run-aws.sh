@@ -66,7 +66,11 @@ if [ ${#REST[@]} -eq 0 ]; then REST=(conduit conduit-aa connect conduit-pg conne
 # The throwaway key terraform generates. Keep it OUTSIDE the repo (override with
 # SSH_KEY); .gitignore also excludes *.pem and .ssh/ as a backstop.
 SSH_KEY=${SSH_KEY:-$HOME/.ssh/conduit-bench-$(terraform -chdir=terraform workspace show 2>/dev/null || echo default).pem}
-SSH_OPTS=(-i "$SSH_KEY" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null)
+# ServerAlive*: the benchmark ssh holds one connection open for the whole run
+# (2h53m for thirteen arms over five rounds). Without keepalives a silent NAT
+# or firewall timeout on an idle-looking channel ends the run with no output.
+SSH_OPTS=(-i "$SSH_KEY" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
+          -o ServerAliveInterval=30 -o ServerAliveCountMax=10)
 
 # 1. Cross-compile the loader (runs inside an alpine container → linux/amd64).
 if [ -n "${DRY_RUN:-}" ]; then
@@ -176,17 +180,130 @@ fi
 export TF_VAR_ssh_cidr="$SSH_CIDR"
 IP=""
 
+# RUN_STARTED goes to 1 the moment the remote run.sh is invoked, so from that
+# point on the instance holds measurements that exist nowhere else.
+# RESULTS_COLLECTED goes to 1 only when a collection rsync has succeeded.
+# scripts/should-destroy.sh turns the pair into the trap's decision; see its
+# header for the pass this guard was written after losing.
+RUN_STARTED=0
+RESULTS_COLLECTED=0
+
 cleanup() {
-  if [ "$KEEP" = "0" ]; then
+  local decision
+  stop_mirror
+  # `|| true` then a default: an unreadable decision must never delete. The
+  # script exits 2 on a shape it cannot parse, and the fallback is "keep".
+  decision=$(bash scripts/should-destroy.sh "$KEEP" "$RUN_STARTED" "$RESULTS_COLLECTED" 2>/dev/null || true)
+  case "$decision" in destroy|keep) ;; *) decision=keep ;; esac
+
+  if [ "$decision" = "destroy" ]; then
     echo "==> destroying instance"
     terraform -chdir=terraform destroy -auto-approve -input=false
-  else
-    echo "==> keeping instance (IP $IP); destroy with: terraform -chdir=terraform destroy -auto-approve"
+    return
   fi
+
+  if [ "$KEEP" = "1" ]; then
+    echo "==> keeping instance (IP $IP); destroy with: terraform -chdir=terraform destroy -auto-approve"
+    return
+  fi
+
+  # Fail closed. The run produced results and they are not on this machine, so
+  # the instance stays up and the operator is told exactly how to fetch them.
+  # An instance left running is a bill; a destroyed instance is a lost pass.
+  echo "" >&2
+  echo "REFUSING TO DESTROY: the benchmark ran but its results were not collected." >&2
+  echo "The only copy is on the instance. Fetch them, then destroy it:" >&2
+  echo "" >&2
+  echo "  cd $(pwd)" >&2
+  echo "  rsync -az -e 'ssh ${SSH_OPTS[*]}' 'ubuntu@$IP:~/conduit/benchi/v021-cdc-parity/results/' ./results-aws/" >&2
+  echo "  terraform -chdir=terraform destroy -auto-approve" >&2
+  echo "" >&2
+  echo "The instance is still running and still costing money until you do." >&2
 }
 # Registered BEFORE apply so a failed or interrupted apply still destroys
-# whatever it created; destroy on an empty state is a no-op.
+# whatever it created; destroy on an empty state is a no-op. RUN_STARTED is
+# still 0 at that point, so the fail-closed branch cannot strand an instance
+# that never measured anything.
 trap cleanup EXIT
+
+# wait_for_sshd <seconds> — poll until sshd answers. Returns 1 on timeout
+# instead of exiting, so the collection path can report and keep the instance
+# rather than dying with the results still on it.
+wait_for_sshd() {
+  local budget=$1
+  local deadline=$((SECONDS + budget))
+  until ssh "${SSH_OPTS[@]}" -o ConnectTimeout=5 -o BatchMode=yes "ubuntu@$IP" true 2>/dev/null; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      echo "sshd did not accept a connection within ${budget}s on $IP" >&2
+      return 1
+    fi
+    sleep 5
+  done
+}
+
+# collect_results — rsync the remote results tree to ./results-aws/.
+#
+# It RETRIES, because the single attempt this replaced is exactly what lost the
+# 2026-11-29 pass: run.sh had finished all five rounds, one rsync could not
+# reach sshd ("kex_exchange_identification: read: Operation timed out"), and
+# the trap then destroyed the instance with every result on it. One transient
+# network failure should not be able to delete three hours of measurement.
+#
+# Sets RESULTS_COLLECTED=1 on the first success, which is what permits the
+# trap to destroy.
+collect_results() {
+  local attempts=${COLLECT_ATTEMPTS:-5}
+  local backoff=15
+  local attempt
+  mkdir -p results-aws
+  for attempt in $(seq 1 "$attempts"); do
+    # Wait for sshd first: a box that is merely busy answers late, and letting
+    # rsync fail fast against it is the failure that was actually observed.
+    wait_for_sshd 300 || true
+    if rsync -az --partial -e "ssh ${SSH_OPTS[*]}" \
+        "ubuntu@$IP:~/conduit/benchi/v021-cdc-parity/results/" ./results-aws/; then
+      RESULTS_COLLECTED=1
+      return 0
+    fi
+    if [ "$attempt" -lt "$attempts" ]; then
+      echo "collection attempt $attempt/$attempts failed; retrying in ${backoff}s" >&2
+      sleep "$backoff"
+      backoff=$((backoff * 2))
+    fi
+  done
+  echo "collection failed after $attempts attempts" >&2
+  return 1
+}
+
+# Mirror the results tree here every COLLECT_INTERVAL seconds WHILE the run is
+# in flight, so a failure at the end costs the rounds since the last mirror
+# instead of all of them. Deliberately quiet and non-fatal: this is a safety
+# net, not the authoritative collection, and it must not affect the run's exit
+# status or set RESULTS_COLLECTED.
+#
+# Cost to the measurement: a few hundred KB of CSV and logs every few minutes
+# against a 32-vCPU box, which is orders of magnitude below round-to-round
+# variance. Set COLLECT_INTERVAL=0 to disable it.
+MIRROR_PID=""
+start_mirror() {
+  local interval=${COLLECT_INTERVAL:-180}
+  [ "$interval" != "0" ] || return 0
+  mkdir -p results-aws
+  (
+    while true; do
+      sleep "$interval"
+      rsync -az --partial -e "ssh ${SSH_OPTS[*]}" \
+        "ubuntu@$IP:~/conduit/benchi/v021-cdc-parity/results/" ./results-aws/ >/dev/null 2>&1 || true
+    done
+  ) &
+  MIRROR_PID=$!
+}
+stop_mirror() {
+  [ -n "$MIRROR_PID" ] || return 0
+  kill "$MIRROR_PID" 2>/dev/null || true
+  wait "$MIRROR_PID" 2>/dev/null || true
+  MIRROR_PID=""
+}
 
 echo "==> provisioning instance (terraform apply)"
 terraform -chdir=terraform init -input=false >/dev/null
@@ -205,14 +322,7 @@ echo "==> instance ready at $IP"
 # "ssh: connect to host ... port 22: Connection refused" and the run was over
 # before it started. Both waits fail closed: no run on a box that is not ready.
 echo "==> waiting for sshd on $IP"
-ssh_deadline=$((SECONDS + 300))
-until ssh "${SSH_OPTS[@]}" -o ConnectTimeout=5 -o BatchMode=yes "ubuntu@$IP" true 2>/dev/null; do
-  if [ "$SECONDS" -ge "$ssh_deadline" ]; then
-    echo "sshd did not accept a connection within 300s on $IP" >&2
-    exit 1
-  fi
-  sleep 5
-done
+wait_for_sshd 300 || exit 1
 
 echo "==> waiting for cloud-init (Docker, Go, benchi)"
 if ! ssh "${SSH_OPTS[@]}" "ubuntu@$IP" "cloud-init status --wait"; then
@@ -242,12 +352,26 @@ rsync -az -e "ssh ${SSH_OPTS[*]}" \
 
 # 5. Put the linux loader in place and run.
 echo "==> running benchmark (rounds=$ROUNDS arms=${REST[*]} tables=$TABLES batch=$CONDUIT_BATCH_SIZE writers=${LOADER_WRITERS:-1})"
+# From here on the instance holds measurements that exist nowhere else, so the
+# trap may no longer destroy it until they have been collected.
+RUN_STARTED=1
+start_mirror
+run_rc=0
 ssh "${SSH_OPTS[@]}" "ubuntu@$IP" \
-  "cd ~/conduit/benchi/v021-cdc-parity && mv -f loader/loader-linux-amd64 loader/loader && chmod +x loader/loader && $REMOTE_ENV bash run.sh $ROUNDS ${REST[*]}"
+  "cd ~/conduit/benchi/v021-cdc-parity && mv -f loader/loader-linux-amd64 loader/loader && chmod +x loader/loader && $REMOTE_ENV bash run.sh $ROUNDS ${REST[*]}" || run_rc=$?
+stop_mirror
 
-# 6. Collect results.
+# 6. Collect results. This runs even when the run itself failed: a partial
+# results tree is how a failed run gets diagnosed, and it is the only copy.
 echo "==> collecting results to ./results-aws/"
-mkdir -p results-aws
-rsync -az -e "ssh ${SSH_OPTS[*]}" "ubuntu@$IP:~/conduit/benchi/v021-cdc-parity/results/" ./results-aws/
+if ! collect_results; then
+  echo "the benchmark's results could not be collected; the instance is kept so they can be fetched by hand" >&2
+  exit 1
+fi
+
+if [ "$run_rc" -ne 0 ]; then
+  echo "the benchmark exited $run_rc; its partial results were collected to benchi/v021-cdc-parity/results-aws/" >&2
+  exit "$run_rc"
+fi
 
 echo "==> done. results in benchi/v021-cdc-parity/results-aws/"

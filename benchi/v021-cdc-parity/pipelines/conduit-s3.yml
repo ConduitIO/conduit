@@ -10,7 +10,9 @@
 #
 # Equivalence notes (see ../README.md for the full list):
 #   - snapshotMode: never, cdcMode: logrepl (pgoutput), withAvroSchema:
-#     shipped default (see CONDUIT_AVRO) — identical to the file-sink conduit arm and Debezium.
+#     shipped default (see CONDUIT_AVRO) — identical to the file-sink
+#     conduit arm. NOT identical to Debezium, which runs JsonConverter
+#     with schemas.enable=false and does no schema work at all.
 #   - format json: one line per record, the SAME per-record shape the file
 #     sink writes; the S3 sink batches/partitions, so the source (not the
 #     sink) is what is measured — a parity check, like conduit-pg.
