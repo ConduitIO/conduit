@@ -407,7 +407,9 @@ to runs already on disk.
 the window, so the records in flight are `backlog = src - rows`. By Little's
 law a queue of L items draining at rate lambda holds each item for L/lambda, so
 
-    seconds_of_lag = backlog_after / (rows_delta / elapsed)
+```text
+seconds_of_lag = backlog_after / (rows_delta / elapsed)
+```
 
 is the pipeline's **standing delay**: what a record produced at the end of the
 window waits before the destination has it. It is not a per-record percentile,
