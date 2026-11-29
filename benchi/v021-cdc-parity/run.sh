@@ -101,6 +101,31 @@ BENCHI=${BENCHI:-benchi}
 OUT=${OUT:-results/$(date +%Y%m%dT%H%M%S)-$(printf %s "${RUN_LABEL:-shipped-defaults}" | tr -c "A-Za-z0-9._=+-" "_")}
 mkdir -p "$OUT"
 
+# WINDOW is the measured steady-state window, bench.yml's `duration`. 60s is the
+# published value and the only one a result may be published with: benchi/
+# METHODOLOGY.md measured the A/A floor at +-13% over 30s and +-3% over 60s, so a
+# shorter window buys speed with noise. benchi has no duration flag, so a
+# non-default WINDOW is applied by rewriting the config into the output
+# directory, which also records in the results exactly what was run.
+#
+# The CI smoke test uses a short window deliberately: it asks whether the
+# harness delivers rows at all, which is a yes/no question that does not need a
+# measurement-grade window.
+WINDOW=${WINDOW:-60s}
+CONFIG=bench.yml
+if [ "$WINDOW" != "60s" ]; then
+  CONFIG="$OUT/bench-window-$WINDOW.yml"
+  sed -E "s/^([[:space:]]*duration:[[:space:]]*).*/\1$WINDOW/" bench.yml > "$CONFIG"
+  # Fail closed. A silent substitution failure would run the published 60s
+  # window while every log line claimed the short one, which is the class of
+  # defect this harness has already paid for three times.
+  if [ "$(grep -cE "^[[:space:]]*duration:[[:space:]]*$WINDOW\$" "$CONFIG")" != "1" ]; then
+    echo "WINDOW=$WINDOW did not substitute into $CONFIG; refusing to run" >&2
+    exit 1
+  fi
+  echo "==> WINDOW=$WINDOW (not the published 60s; results are not publishable)"
+fi
+
 # benchi creates and always removes a docker network named "benchi"; never run
 # while another benchi holds it.
 if [ -n "$(docker network ls --filter name='^benchi$' -q)" ]; then
@@ -242,7 +267,7 @@ run() { # tool label
   # registration/warmup waits, so 900s is generous).
   LOADER_SLOTS="$loader_slots" LOADER_SLOT_TIMEOUT="${LOADER_SLOT_TIMEOUT:-600s}" \
     LOADER_RATE="${LOADER_RATE:-20000}" LOADER_UNBOUNDED="$loader_unbounded" \
-    with_tty timeout 900 "$BENCHI" -config bench.yml -tool "$tool" -out "$dir" < /dev/null > /dev/null 2>&1 || {
+    with_tty timeout 900 "$BENCHI" -config "$CONFIG" -tool "$tool" -out "$dir" < /dev/null > /dev/null 2>&1 || {
       rc=$?
       # Fail loudly WITH the reason. benchi's stdout goes to /dev/null above and
       # benchi.log records only "container ... is dead (exit code: 2)", so an
