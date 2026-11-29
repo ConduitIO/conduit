@@ -192,10 +192,39 @@ tests:
               cat > /tmp/file-sink.json <<JSON
             {"name":"file-sink-${i}","config":{"connector.class":"org.apache.kafka.connect.file.FileStreamSinkConnector","topics":"cdcparity.public.${t}","file":"/sink/out_${i}.txt","tasks.max":"1","key.converter":"org.apache.kafka.connect.json.JsonConverter","key.converter.schemas.enable":"false","value.converter":"org.apache.kafka.connect.json.JsonConverter","value.converter.schemas.enable":"false"}}
             JSON
-              wget -q -O- --header='Content-Type: application/json' --post-file=/tmp/debezium-source.json http://cdcparity-connect:8083/connectors
-              wget -q -O- --header='Content-Type: application/json' --post-file=/tmp/file-sink.json http://cdcparity-connect:8083/connectors
+              # Checked, not fired and forgotten: wget exits non-zero on an HTTP
+              # error response, and a 400 from Connect used to be swallowed while
+              # the step still printed "connectors registered" — an arm that then
+              # moved no records and looked like a slow one.
+              if ! wget -q -O- --header='Content-Type: application/json' --post-file=/tmp/debezium-source.json http://cdcparity-connect:8083/connectors; then
+                echo "FAILED to register debezium-source (connect rejected it)" >&2
+                exit 1
+              fi
+              # Checked, not fired and forgotten: wget exits non-zero on an HTTP
+              # error response, and a 400 from Connect used to be swallowed while
+              # the step still printed "connectors registered" — an arm that then
+              # moved no records and looked like a slow one.
+              if ! wget -q -O- --header='Content-Type: application/json' --post-file=/tmp/file-sink.json http://cdcparity-connect:8083/connectors; then
+                echo "FAILED to register file-sink (connect rejected it)" >&2
+                exit 1
+              fi
             done
-            echo "connect connectors registered (N=$N)"
+            # Registration returning 201 is not the same as running: a task that
+            # dies on its first poll leaves a connector that moves nothing. Require
+            # RUNNING for every connector before the arm is allowed to measure.
+            for c in $(wget -q -O- http://cdcparity-connect:8083/connectors | tr -d '[]"' | tr , ' '); do
+              w=0
+              until wget -q -O- "http://cdcparity-connect:8083/connectors/$c/status" | grep -q '"state":"RUNNING"'; do
+                w=$((w+1))
+                if [ "$w" -ge 120 ]; then
+                  echo "connector $c never reached RUNNING:" >&2
+                  wget -q -O- "http://cdcparity-connect:8083/connectors/$c/status" >&2 || true
+                  exit 1
+                fi
+                sleep 1
+              done
+            done
+            echo "connect connectors registered and RUNNING (N=$N)"
 
         # Kafka Connect + Debezium + JDBC-sink arm (connect-pg): register N
         # Debezium Postgres source connectors (same pgoutput source as the
@@ -226,10 +255,39 @@ tests:
               cat > /tmp/jdbc-sink-pg.json <<JSON
             {"name":"jdbc-pg-${i}","config":{"connector.class":"io.confluent.connect.jdbc.JdbcSinkConnector","tasks.max":"1","topics":"cdcparitypg.public.${t}","connection.url":"jdbc:postgresql://cdcparity-postgres:5432/bench","connection.user":"bench","connection.password":"bench","table.name.format":"${d}","insert.mode":"upsert","pk.mode":"record_key","pk.fields":"id","delete.enabled":"true","auto.create":"false","auto.evolve":"false","batch.size":"3000","max.retries":"10","retry.backoff.ms":"3000","key.converter":"org.apache.kafka.connect.json.JsonConverter","key.converter.schemas.enable":"true","value.converter":"org.apache.kafka.connect.json.JsonConverter","value.converter.schemas.enable":"true"}}
             JSON
-              wget -q -O- --header='Content-Type: application/json' --post-file=/tmp/debezium-source-pg.json http://cdcparity-connect-pg:8083/connectors
-              wget -q -O- --header='Content-Type: application/json' --post-file=/tmp/jdbc-sink-pg.json http://cdcparity-connect-pg:8083/connectors
+              # Checked, not fired and forgotten: wget exits non-zero on an HTTP
+              # error response, and a 400 from Connect used to be swallowed while
+              # the step still printed "connectors registered" — an arm that then
+              # moved no records and looked like a slow one.
+              if ! wget -q -O- --header='Content-Type: application/json' --post-file=/tmp/debezium-source-pg.json http://cdcparity-connect-pg:8083/connectors; then
+                echo "FAILED to register debezium-source-pg (connect rejected it)" >&2
+                exit 1
+              fi
+              # Checked, not fired and forgotten: wget exits non-zero on an HTTP
+              # error response, and a 400 from Connect used to be swallowed while
+              # the step still printed "connectors registered" — an arm that then
+              # moved no records and looked like a slow one.
+              if ! wget -q -O- --header='Content-Type: application/json' --post-file=/tmp/jdbc-sink-pg.json http://cdcparity-connect-pg:8083/connectors; then
+                echo "FAILED to register jdbc-sink-pg (connect rejected it)" >&2
+                exit 1
+              fi
             done
-            echo "connect-pg connectors registered (N=$N)"
+            # Registration returning 201 is not the same as running: a task that
+            # dies on its first poll leaves a connector that moves nothing. Require
+            # RUNNING for every connector before the arm is allowed to measure.
+            for c in $(wget -q -O- http://cdcparity-connect-pg:8083/connectors | tr -d '[]"' | tr , ' '); do
+              w=0
+              until wget -q -O- "http://cdcparity-connect-pg:8083/connectors/$c/status" | grep -q '"state":"RUNNING"'; do
+                w=$((w+1))
+                if [ "$w" -ge 120 ]; then
+                  echo "connector $c never reached RUNNING:" >&2
+                  wget -q -O- "http://cdcparity-connect-pg:8083/connectors/$c/status" >&2 || true
+                  exit 1
+                fi
+                sleep 1
+              done
+            done
+            echo "connect-pg connectors registered and RUNNING (N=$N)"
 
         # Kafka Connect + Debezium + S3-sink arm (connect-s3): register N
         # Debezium Postgres source connectors (byte-for-byte the same pgoutput
@@ -262,10 +320,39 @@ tests:
               cat > /tmp/s3-sink.json <<JSON
             {"name":"s3-sink-${i}","config":{"connector.class":"io.confluent.connect.s3.S3SinkConnector","tasks.max":"1","topics":"cdcparity.public.${t}","format.class":"io.confluent.connect.s3.format.json.JsonFormat","flush.size":"1000","rotate.interval.ms":"1000","storage.class":"io.confluent.connect.s3.storage.S3Storage","partitioner.class":"io.confluent.connect.storage.partitioner.DefaultPartitioner","s3.bucket.name":"bench","s3.region":"us-east-1","store.url":"http://cdcparity-minio:9000","path.style.access.enabled":"true","aws.access.key.id":"conduitminio","aws.secret.access.key":"conduitminiosecret","schema.compatibility":"NONE"}}
             JSON
-              wget -q -O- --header='Content-Type: application/json' --post-file=/tmp/debezium-source-s3.json http://cdcparity-connect-s3:8083/connectors
-              wget -q -O- --header='Content-Type: application/json' --post-file=/tmp/s3-sink.json http://cdcparity-connect-s3:8083/connectors
+              # Checked, not fired and forgotten: wget exits non-zero on an HTTP
+              # error response, and a 400 from Connect used to be swallowed while
+              # the step still printed "connectors registered" — an arm that then
+              # moved no records and looked like a slow one.
+              if ! wget -q -O- --header='Content-Type: application/json' --post-file=/tmp/debezium-source-s3.json http://cdcparity-connect-s3:8083/connectors; then
+                echo "FAILED to register debezium-source-s3 (connect rejected it)" >&2
+                exit 1
+              fi
+              # Checked, not fired and forgotten: wget exits non-zero on an HTTP
+              # error response, and a 400 from Connect used to be swallowed while
+              # the step still printed "connectors registered" — an arm that then
+              # moved no records and looked like a slow one.
+              if ! wget -q -O- --header='Content-Type: application/json' --post-file=/tmp/s3-sink.json http://cdcparity-connect-s3:8083/connectors; then
+                echo "FAILED to register s3-sink (connect rejected it)" >&2
+                exit 1
+              fi
             done
-            echo "connect-s3 connectors registered (N=$N)"
+            # Registration returning 201 is not the same as running: a task that
+            # dies on its first poll leaves a connector that moves nothing. Require
+            # RUNNING for every connector before the arm is allowed to measure.
+            for c in $(wget -q -O- http://cdcparity-connect-s3:8083/connectors | tr -d '[]"' | tr , ' '); do
+              w=0
+              until wget -q -O- "http://cdcparity-connect-s3:8083/connectors/$c/status" | grep -q '"state":"RUNNING"'; do
+                w=$((w+1))
+                if [ "$w" -ge 120 ]; then
+                  echo "connector $c never reached RUNNING:" >&2
+                  wget -q -O- "http://cdcparity-connect-s3:8083/connectors/$c/status" >&2 || true
+                  exit 1
+                fi
+                sleep 1
+              done
+            done
+            echo "connect-s3 connectors registered and RUNNING (N=$N)"
 
         # Kafka Connect + Debezium Kafka-destination arm (connect-kafka):
         # register N Debezium Postgres source connectors over the Connect REST
@@ -292,9 +379,31 @@ tests:
               cat > /tmp/debezium-source-kafka.json <<JSON
             {"name":"debezium-kafka-${i}","config":{"connector.class":"io.debezium.connector.postgresql.PostgresConnector","database.hostname":"cdcparity-postgres","database.port":"5432","database.user":"bench","database.password":"bench","database.dbname":"bench","topic.prefix":"cdcparitykafka","table.include.list":"public.${t}","plugin.name":"pgoutput","slot.name":"debezium_kafka_slot_${i}","publication.name":"debezium_kafka_pub_${i}","publication.autocreate.mode":"filtered","snapshot.mode":"never","tombstones.on.delete":"false","heartbeat.interval.ms":"0","key.converter":"org.apache.kafka.connect.json.JsonConverter","key.converter.schemas.enable":"false","value.converter":"org.apache.kafka.connect.json.JsonConverter","value.converter.schemas.enable":"false"}}
             JSON
-              wget -q -O- --header='Content-Type: application/json' --post-file=/tmp/debezium-source-kafka.json http://cdcparity-connect-kafka:8083/connectors
+              # Checked, not fired and forgotten: wget exits non-zero on an HTTP
+              # error response, and a 400 from Connect used to be swallowed while
+              # the step still printed "connectors registered" — an arm that then
+              # moved no records and looked like a slow one.
+              if ! wget -q -O- --header='Content-Type: application/json' --post-file=/tmp/debezium-source-kafka.json http://cdcparity-connect-kafka:8083/connectors; then
+                echo "FAILED to register debezium-source-kafka (connect rejected it)" >&2
+                exit 1
+              fi
             done
-            echo "connect-kafka connectors registered (N=$N)"
+            # Registration returning 201 is not the same as running: a task that
+            # dies on its first poll leaves a connector that moves nothing. Require
+            # RUNNING for every connector before the arm is allowed to measure.
+            for c in $(wget -q -O- http://cdcparity-connect-kafka:8083/connectors | tr -d '[]"' | tr , ' '); do
+              w=0
+              until wget -q -O- "http://cdcparity-connect-kafka:8083/connectors/$c/status" | grep -q '"state":"RUNNING"'; do
+                w=$((w+1))
+                if [ "$w" -ge 120 ]; then
+                  echo "connector $c never reached RUNNING:" >&2
+                  wget -q -O- "http://cdcparity-connect-kafka:8083/connectors/$c/status" >&2 || true
+                  exit 1
+                fi
+                sleep 1
+              done
+            done
+            echo "connect-kafka connectors registered and RUNNING (N=$N)"
 
       pre-test:
         # File-sink arms: wait until the CDC pipeline is streaming (sum of sink
