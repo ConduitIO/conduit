@@ -17,15 +17,19 @@ propose performance work; that is
 The ordering principle: **trust, then visibility, then control, then recovery.** A developer who
 cannot tell whether their pipeline is working will not stay long enough to need pause/resume.
 
-| # | gap | tier | order |
-| --- | --- | --- | --- |
-| G1 | A pipeline that cannot start leaves `conduit run` running and moving nothing | 2 | 1 |
-| G2 | A permanently recovering pipeline exposes no reason, by API contract | 2 | 1 |
-| G3 | Connector settings are never checked against the plugin's parameter spec on the file-provisioned path | 2 | 2 |
-| G4 | `conduit inspect` does not exist, though the API streams records | 2 | 2 |
-| G5 | No lag metric | 2 | 3 |
-| G6 | No pause/resume | 2 | 4 |
-| G7 | No way to reset a source position (replay) | **1** | 5 |
+The table below is the gap inventory and the order the gaps were FOUND in. It is not the delivery
+order — see "Revised scope", which ships G3 alone this quarter alongside two items that are not
+in this table at all. Read the two together or the plan reads as a commitment to seven things.
+
+| # | gap | tier | found-order | disposition |
+| --- | --- | --- | --- | --- |
+| G1 | A pipeline that cannot start leaves `conduit run` running and moving nothing | 2 | 1 | re-specified as a `/readyz` deadline |
+| G2 | A permanently recovering pipeline exposes no reason, by API contract | 2 | 1 | next quarter |
+| G3 | Connector settings are never checked against the plugin's parameter spec on the file-provisioned path | 2 | 2 | **ship this quarter** |
+| G4 | `conduit inspect` does not exist, though the API streams records | 2 | 2 | next quarter; scope shrank to `--records N` |
+| G5 | No lag metric | 2 | 3 | ADR only |
+| G6 | No pause/resume | 2 | 4 | deferred, decoupled from the arch-v2 flip |
+| G7 | No way to reset a source position (replay) | **1** | 5 | design spike; answer is no |
 
 ## Revision 2: what the CTO and CPO reviews changed
 
@@ -103,17 +107,74 @@ Debezium offset import (`ROADMAP.md:420`, designed in
 `20261012-migrate-debezium-postgres-offset-import.md`) plus a compatibility report that names what
 a migrated pipeline loses. Re-snapshotting a large table is what kills migration POCs.
 
+### Revision 3: the order changed again, after the shape measurement landed
+
+Revision 2 scoped three items to ship: G3, G2, G4. **Revision 3 ships G3 alone**, and spends the
+remainder on the two items the positioning finding named. This is DeVaris's call, taken
+2026-11-29, and it reverses the author's own revision-2 resolution.
+
+What changed is that the differentiator stopped being an assertion. `#3426` measured it, with
+oracles, on a live 45-of-45-round AWS pass
+(`benchi/v021-cdc-parity/results-operator-shape.md`): on the S3 destination Conduit runs **1
+container at 141 MiB against Kafka Connect's 2 at 3,004 MiB — 21.4x, at delivered rates within
+2%**; on the file destination 15.0x at equal work. The Kafka-destination row is the control, where
+the broker is the job's own endpoint, both sides run two containers and the difference vanishes.
+Kafka Connect's broker requirement is not a configuration choice: `connect-standalone`, the mode
+with no internal topics, refuses to start at
+`WorkerConfig.lookupKafkaClusterId` before any connector loads.
+
+So the argument that previously had no evidence now has the only evidence in this programme that
+is both measured and gated. G2 and G4 remain correct and cheap, and they stay in the plan — but
+they remove objections from users this project does not yet have, and shipping them first spends
+the quarter making a product nobody has refused yet slightly less refusable.
+
+**This quarter:**
+
+1. **G3** — spec validation. Unchanged from revision 2: the one item here that is marketable on
+   its own and that prevents the bad experience rather than explaining it.
+2. **Publish the broker-free comparison.** Postgres→S3 is measured; extend to Iceberg, close the
+   `ROADMAP.md` "Honest comparison pages: vs Kafka Connect" item, and sweep any live copy that
+   implies a CDC config-size win now that the comparison has measured that false. Note what
+   `#3426` explicitly does not measure: time-to-first-record, and pgvector (no embedding step in
+   the harness, and an arm whose rate depends on a third-party embedding API is not a benchmark).
+3. **Debezium offset import, finished to a user-facing state**, plus the compatibility report.
+   Re-snapshotting a large table is what kills migration POCs, and this is the only item that
+   makes an existing Debezium pipeline movable.
+
+G2 and G4 move to next quarter, ahead of G5. G1, G5, G6 and G7 keep revision 2's dispositions
+below.
+
 ### Revised scope
 
 | item | this quarter | why |
 | --- | --- | --- |
 | G3 spec validation | **ship** | the only genuinely marketable item here (offline, in CI, in an agent loop); prevents the bad experience instead of explaining it |
-| G2 recovery reason | **ship**, as a coded sub-reason **enum** plus free text | accounting already exists (`service.go:398,435,441`); answers open question 2 |
-| G4 record tap | **ship**, as `--records N` on `conduit pipelines inspect` | finishing a tracked follow-up, not a new verb; smallest item |
+| Broker-free comparison, published | **ship** | revision 3. The differentiator is now measured (`#3426`), not asserted: 21.4x footprint at equal work on a shape Kafka Connect structurally cannot run |
+| Debezium offset import, user-facing finish | **ship** | revision 3. `ROADMAP.md:420`, designed in `20261012-migrate-debezium-postgres-offset-import.md`. The only item that makes an existing pipeline movable |
+| G2 recovery reason | **next quarter**, as a coded sub-reason **enum** plus free text | revision 3 moved it out: correct and cheap, but objection removal for users we do not have yet. Accounting already exists (`service.go:398,435,441`); answers open question 2 |
+| G4 record tap | **next quarter**, as `--records N` on `conduit pipelines inspect` | revision 3 moved it out with G2. Finishing a tracked follow-up, not a new verb; smallest item in the plan |
 | G1 startup clarity | **re-specify** | a named startup-readiness deadline driving `/readyz` with a coded reason, reconciled with `readyz.go`; process exit is a separate opt-in, not the default |
 | G5 lag | **ADR only** | needs a `conduit-connector-protocol` answer, which CLAUDE.md calls breaking-change territory. Publish the definition (LSN bytes, answering open question 3) and the transport decision; implement after |
-| G6 pause/resume | **defer** past the arch-v2 flip; return as `STOPPED_REASON_PAUSED` over the existing `StopAndWait`/`Start` path, and as the v0.23 KC REST compat surface | avoids a new persisted status value entirely, and avoids building it twice across two engines |
-| G7 position reset | **design spike only**; answer to open question 4 is **no** | Tier 1, deliberate invariant-2 violation, and v0.24 already places it inside the replay/backfill verbs. A Debezium operator sends an incremental-snapshot signal; they do not reset offsets |
+| G6 pause/resume | **defer, but NOT behind the arch-v2 flip** (revision 3); return as `STOPPED_REASON_PAUSED` over the existing `StopAndWait`/`Start` path | avoids a new persisted status value entirely. Decoupled from the flip because that chains a v0.23 `ROADMAP.md` commitment to an engine milestone — see below |
+| G7 position reset | **design spike only**; answer to open question 4 is **no** (DeVaris, 2026-11-29) | Tier 1, deliberate invariant-2 violation, and v0.24 already places it inside the replay/backfill verbs. A Debezium operator sends an incremental-snapshot signal; they do not reset offsets |
+
+#### G6's dependency, decoupled (revision 3)
+
+Revision 2 deferred G6 "past the arch-v2 flip". That chained a dated commitment to an undated
+one: `ROADMAP.md:519` puts Kafka Connect REST pause/resume compatibility in v0.23, while the
+arch-v2 flip's own schedule now depends on performance work whose priority dropped — the
+in-process destination-batching cliff in
+`20261129-funnel-flush-on-idle-and-the-ack-floor.md` turns out to describe a regime **no published
+arch-v2 AWS run was ever in** (every one of them sets no `sdk.batch.*`, so
+`funnel.batchingEnabled()` is false and `destination_batch.go` is off the path entirely; see that
+document's comment thread and `scripts/batching-provenance.sh`).
+
+So the decision is: **G6 is deferred on its own schedule, not behind the flip.** The
+`STOPPED_REASON_PAUSED` shape is what makes that safe — it needs no new persisted status value, so
+it does not have to be built once per engine and does not have to wait for one of them to win.
+The cost of this choice is that it may be implemented against the classic engine and then
+re-verified against arch-v2; that is cheaper than a roadmap commitment slipping on a dependency
+it never needed.
 
 **Added to scope from the product review**, each outranking G6 and G7: Debezium offset import's
 user-facing finish; snapshot progress beside lag; first-run error quality on the four v0.21
@@ -428,12 +489,41 @@ own, because it hands users a supported way to make the pipeline re-deliver or s
   comparison found parity, and inventing a terser format would be a cost with no user.
 - Does not add clustering, leader election or a control plane. Pause/resume is per-instance.
 
-## Open questions for review
+## Open questions, and their answers
 
-1. Is G1's "exit non-zero when every pipeline failed to start" the right default, or does it
-   break more embedded/operator workflows than it fixes?
-2. Should G2's fields be a sub-reason enum rather than free text, given the secret-leakage risk?
-3. Is G5's definition (LSN bytes) the one operators actually want, or do they want seconds
-   despite the clock-skew hazard?
-4. Is G7 worth building at all before a replay/backfill verb exists, or is it the wrong shape for
-   the need?
+All four are now answered. They are kept rather than deleted so the reasoning is recoverable
+without reading the review threads.
+
+1. **Is G1's "exit non-zero when every pipeline failed to start" the right default?** **No.**
+   Answered by the revision-2 re-specification: the mechanism was unsatisfiable anyway
+   (`config.go:522` sets `MaxRetries = InfiniteRetriesErrRecovery`, and the give-up branch at
+   `pkg/lifecycle/service.go:437` is gated on exactly that, so recovery never gives up at shipped
+   defaults), and process exit in Kubernetes buries a config error under `CrashLoopBackOff`
+   instead of surfacing it. A named startup-readiness deadline drives `/readyz` with a coded
+   reason; exit is a separate, explicit opt-in.
+2. **Should G2's fields be a sub-reason enum rather than free text?** **Enum plus free text.** The
+   enum is what an operator and an agent can branch on; the free text is what a human debugs
+   with. The redaction criterion asserts on the **on-disk store value**, not the API response,
+   because `last_error` persists and redacting at the API boundary writes the password to disk.
+3. **Is G5's definition (LSN bytes) what operators want, or seconds?** **LSN bytes**, published in
+   the ADR. Seconds require a clock the engine does not have and a source-side timestamp the
+   protocol does not carry; a wrong-by-skew number in an alert is worse than an honest byte count.
+   Seconds can be derived later by whoever owns both clocks.
+4. **Is G7 worth building at all before a replay/backfill verb exists?** **No** (DeVaris,
+   2026-11-29). It is the wrong shape for the need: a Debezium operator sends an
+   incremental-snapshot signal, they do not reset offsets. v0.24 already places this inside the
+   replay/backfill verbs, and building the raw position-reset first means shipping a deliberate
+   invariant-2 violation as a user-facing verb and then deprecating it. Design spike only.
+
+### What still needs a decision
+
+Nothing in G1–G7. The open item is one layer out, and it is a spend rather than a design:
+
+- **The AWS re-measure.** `results-arch-v2-capacity.md` holds the only harness-qualified numbers,
+  and it was measured with destination batching off on both layers, with postgres v0.21.1 — before
+  v0.21.2's two fixes (#3425) landed, which the one available AWS CPU profile attributes
+  **34.5%** of cumulative CPU to (`updateAvroSchema` 22.09%, `position.ParseSDKPosition` 12.51%).
+  A re-measure needs its own ceiling arm, a dedicated worktree, the provenance guard, and an arm
+  with `CONDUIT_BATCH_SIZE` set so arch-v2's batching path is measured end-to-end for the first
+  time. Until that runs, no claim in this plan about Conduit's throughput relative to Kafka
+  Connect should be published.
