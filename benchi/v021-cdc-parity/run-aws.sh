@@ -83,7 +83,11 @@ fi
 # Tunables run.sh reads that are internal to one run and must NOT be forwarded:
 # the benchi binary path, the results directory and the sampler PIDs are all
 # properties of the machine the run happens on, not of the run.
-RUN_SH_INTERNAL=(BENCHI OUT IOSTAT_PID VMSTAT_PID)
+# CONDUIT_GO_ENV and CONDUIT_ENGINE_ARGS are DERIVED by run.sh from
+# CONDUIT_GOGC/CONDUIT_GOMEMLIMIT and CONDUIT_ENGINE, which are forwarded.
+# Forwarding a derived value too would let a stale local one override the
+# derivation on the remote.
+RUN_SH_INTERNAL=(BENCHI OUT IOSTAT_PID VMSTAT_PID CONDUIT_GO_ENV CONDUIT_ENGINE_ARGS)
 
 # Build the env assignments for the remote run.sh by reading run.sh's own
 # ${VAR:-default} references, so this script cannot forward a stale list.

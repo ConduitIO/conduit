@@ -396,6 +396,40 @@ own log (its achieved aggregate rate every 5 s, and any `UNDERRUN` line) is
 captured to `<run>/<arm>/loader.log`. None of this is the comparison number; it
 is what decides whether the comparison number is admissible.
 
+## Latency, and why no run so far supports a latency claim
+
+Every number published from this harness is throughput. Latency is the axis an
+operator feels — how stale the data at the far end is — and `scripts/lag.py`
+reads it out of the `runs.csv` the harness already writes, so it also applies
+to runs already on disk.
+
+`runs.csv` records the destination count and the source count at both ends of
+the window, so the records in flight are `backlog = src - rows`. By Little's
+law a queue of L items draining at rate lambda holds each item for L/lambda, so
+
+```text
+seconds_of_lag = backlog_after / (rows_delta / elapsed)
+```
+
+is the pipeline's **standing delay**: what a record produced at the end of the
+window waits before the destination has it. It is not a per-record percentile,
+and `lag.py` never calls it one.
+
+The oracle is the point. These runs deliberately offer far more load than most
+arms can take — Pass A offered 175k/s to arms delivering 16k–91k — and in that
+regime the backlog grows for as long as the loader runs, so a lag figure
+measures the overload and gets worse the longer you run it. `lag.py` therefore
+refuses: an arm whose backlog grew across the window is reported `SATURATED`
+with no number, a `loader-ceiling` arm is `EXCLUDED` because its `ROWS_*` hooks
+read the source counter (`run.sh:333`), a missing counter is `NO DATA`, and a
+backlog below the sampling floor is reported as a bound rather than a value.
+Run it against any saturation run on disk and it withholds every arm, which is
+the correct answer, not a bug.
+
+A latency measurement needs `LOADER_RATE` below the slowest arm's throughput.
+That is a separate pass, and its throughput numbers are meaningless by
+construction, because every arm then delivers exactly the offered rate.
+
 ## Reproducing
 
 ```bash
@@ -416,6 +450,19 @@ CONDUIT_BATCH_SIZE=1000 RUN_LABEL=TUNED-batch1000 ./run.sh 5 conduit-pg connect-
 PG_DEST_URL_EXTRA='&default_query_exec_mode=cache_statement' RUN_LABEL=TUNED-cache_statement ./run.sh 5 conduit-pg connect-pg
 # diagnostic only: write Conduit CPU/heap profiles to <run>/<arm>/prof/
 PROFILE=1 ./run.sh 0 conduit-pg
+# TUNED: Go GC pacing on the Conduit containers only. scripts/go-env.sh REFUSES
+# a value the Go runtime would silently ignore (a typo'd GOGC falls back to 100,
+# which would publish a tuned label over default numbers), and writes the
+# conduit_go_env line in environment.txt.
+CONDUIT_GOGC=400 CONDUIT_GOMEMLIMIT=4GiB RUN_LABEL=TUNED-gogc400 ./run.sh 5 conduit connect
+
+# LATENCY, not throughput. Offered load must sit BELOW the slowest arm's
+# throughput: offer an arm more than it can take and its backlog grows for as
+# long as the loader runs, so "seconds of lag" measures the overload.
+# scripts/lag.py refuses to report latency for a saturated arm, which is every
+# arm in every saturation run published so far.
+LOADER_RATE=12000 RUN_LABEL=latency-unsaturated ./run.sh 3 conduit connect conduit-pg connect-pg
+python3 scripts/lag.py results/<latency-run>
 
 # QUALIFICATION: measure the loader's own ceiling (no CDC arm, flat out), then
 # the arms, in one session with the SAME writer count. Required before any
@@ -431,9 +478,12 @@ LOADER_RATE=20000 SSH_KEY=/path/outside/repo.pem CONDUIT_REF=<sha> TABLES=1 ./ru
 `TABLES` (default 1; sweep 1, 2, 4), `CONDUIT_BATCH_SIZE` (default `default` = unset),
 `CONDUIT_BATCH_DELAY` (default 100ms), `LOADER_WRITERS` (default 1 — the loader's
 writer goroutines/connections, which set its CEILING, not the offered load; see
-"The ceiling rule") and `LOADER_SLOT_TIMEOUT` (default 600s,
-how long the loader waits for an arm's replication slot(s) before failing) are
-read by `run.sh`, which runs `scripts/generate.sh` to regenerate
+"The ceiling rule"), `LOADER_SLOT_TIMEOUT` (default 600s,
+how long the loader waits for an arm's replication slot(s) before failing) and
+`CONDUIT_GOGC`/`CONDUIT_GOMEMLIMIT` (both default empty, meaning the variables
+are **not set** in the Conduit containers at all — which is what a default
+Conduit runs with, and a different statement from a value that happens to equal
+the default) are read by `run.sh`, which runs `scripts/generate.sh` to regenerate
 `pipelines/conduit.yml`, `pipelines/conduit-pg.yml`, `pipelines/conduit-s3.yml`,
 `pipelines/conduit-kafka.yml` and `infra/init.sql` for the given `TABLES`, then
 exports `TABLES` to docker compose (the loader's `--tables` flag, and the
