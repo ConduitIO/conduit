@@ -454,15 +454,34 @@ Confluent).
 
 ## Results
 
-Current reference (arch-v2, shipped defaults, A/A twin on every Conduit arm):
-[`results-arch-v2.md`](results-arch-v2.md). Earlier classic-engine run (pre-audit):
-see [`results.md`](results.md) for the verdict, tables (median, min-max, A/A
-spread), bottleneck analysis and caveats. Raw data (runs.csv, environment.txt,
-per-run CSVs, logs gzipped, CPU profiles) is in `results-aws/`; regenerate any
-table with `python3 scripts/summarize.py results-aws/<run dir>`.
+Two arch-v2 documents, answering two different questions. Do not quote one for
+the other's claim:
 
-Headline (AWS c6i.2xlarge, shipped defaults, 20,000 ops/s fixed): file sink and
-S3 destination at parity with Kafka Connect + Debezium; Postgres and Kafka
-destinations at 0.30x because the destinations write one record per round trip
-until `sdk.batch.size` is set. Tuned configurations are reported separately and
-labelled in `results.md`; they are not defaults.
+- **Capacity** — what each system's ceiling actually is:
+  [`results-arch-v2-capacity.md`](results-arch-v2-capacity.md) (c6i.8xlarge, 8
+  writers, 175,000 ops/s offered, against a measured 537,136 ops/s loader
+  ceiling). The only harness-qualified capacity numbers in this directory.
+- **Shipped defaults** — whether each system sustains a fixed offered load:
+  [`results-arch-v2.md`](results-arch-v2.md) (c6i.2xlarge, 20,000 ops/s). Its
+  40k saturation rows are withdrawn and replaced by the capacity document.
+
+Earlier classic-engine run (pre-audit): see [`results.md`](results.md) for the
+verdict, tables (median, min-max, A/A spread), bottleneck analysis and caveats.
+Raw data (runs.csv, environment.txt, per-run CSVs, logs gzipped, CPU profiles)
+is in `results-aws/`; regenerate any table with
+`python3 scripts/summarize.py results-aws/<run dir>` — a capacity table needs
+the `loader-ceiling` run's directory passed alongside the arms', or the verdict
+is UNQUALIFIED.
+
+Headline, capacity (AWS c6i.8xlarge, arch-v2, shipped defaults, saturated):
+S3 at parity with Kafka Connect + Debezium (1.02), file at 0.63, Postgres at
+0.81, Kafka at 0.40. Neither system is CPU-bound — the box is 84% idle during
+Conduit's arms and 71% idle during Connect's — so the gaps are serialisation
+and round trips, not compute.
+
+Headline, shipped defaults at a fixed load (AWS c6i.2xlarge, 20,000 ops/s):
+both systems sustain the offered load on all four destinations. The classic
+engine does not: its Postgres and Kafka destinations run at 0.30x because they
+write one record per round trip until `sdk.batch.size` is set. Tuned
+configurations are reported separately and labelled in `results.md` and
+`results-arch-v2.md`; they are not defaults.
