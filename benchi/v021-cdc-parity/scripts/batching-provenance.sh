@@ -10,12 +10,24 @@
 # The defect: scripts/generate.sh emits NO sdk.batch.* settings when
 # CONDUIT_BATCH_SIZE=default, so CONDUIT_BATCH_DELAY never reaches a pipeline.
 # environment.txt printed `conduit_batch_delay 100ms` anyway, on every
-# shipped-defaults run. A reader concludes a 100 ms batch delay was configured
-# and that arch-v2's destination-batching path was exercised. It was not:
-# funnel.batchingEnabled() is `sdk.batch.size > 1 || sdk.batch.delay > 0`, so
-# with neither set the whole of destination_batch.go is off the path and the
-# synchronous DestinationTask runs instead. Every published arch-v2 AWS result,
-# including the capacity pass, ran that way.
+# shipped-defaults run, which reads as "a 100 ms batch delay was configured".
+# It was not configured by the harness.
+#
+# What the effective value then is, is NOT "off": resolveDestinationBatching
+# (pkg/lifecycle-poc/destination_batching.go:91) resolves each key from the
+# pipeline settings FIRST and then from the connector spec's own default, so a
+# destination whose spec defaults batching on gets it on with an empty pipeline
+# config - and the engine neutralises the plugin's own batcher for those keys so
+# the two layers cannot stack. Among the bundled connectors used by this
+# harness: file 1000/100ms and s3 1000/1s default batching ON; the postgres and
+# kafka destinations declare no batch defaults, so those arms run the
+# synchronous DestinationTask (confirmed by sdk.(*writeStrategySingle).Write at
+# 16.11% cumulative in results-aws/arch-v2-diag-saturation-40k's cpu.pprof).
+#
+# So this script reports what the HARNESS configured, and says explicitly that
+# the effective value comes from the connector spec when the harness set
+# nothing. It deliberately does not try to name the per-connector outcome: that
+# needs each destination's spec, which only the running engine has.
 #
 # Exit 2 on a missing argument: a provenance line with an empty value is worse
 # than no line, because it still reads as a measurement.
@@ -36,13 +48,13 @@ fi
 
 echo "conduit_batch_size $size"
 if [ "$size" = "default" ]; then
-  echo "conduit_batch_delay n/a (CONDUIT_BATCH_SIZE=default: no sdk.batch.* emitted, so the engine and SDK destination batching paths are both OFF)"
-  echo "destination_batching off (shipped default)"
+  echo "conduit_batch_delay n/a (CONDUIT_BATCH_SIZE=default: the harness emits no sdk.batch.*, so this value was never applied)"
+  echo "destination_batching harness-unset (each destination falls back to its connector spec default: file 1000/100ms and s3 1000/1s batch, postgres and kafka do not)"
 else
   if [ -z "$delay" ]; then
     echo "CONDUIT_BATCH_DELAY is empty with an explicit size; refusing to write a provenance line" >&2
     exit 2
   fi
   echo "conduit_batch_delay $delay"
-  echo "destination_batching on (sdk.batch.size=$size sdk.batch.delay=$delay)"
+  echo "destination_batching harness-set (sdk.batch.size=$size sdk.batch.delay=$delay on every Conduit source and destination)"
 fi

@@ -4,10 +4,14 @@
 #
 # environment.txt printed `conduit_batch_delay 100ms` whenever CONDUIT_BATCH_DELAY
 # had a value, including the shipped default where scripts/generate.sh emits no
-# sdk.batch.* settings at all. With neither setting present,
-# funnel.batchingEnabled() (`sdk.batch.size > 1 || sdk.batch.delay > 0`) is
-# false, so destination_batch.go is off the path entirely. The line said a delay
-# was configured; the run had no batching on either layer.
+# sdk.batch.* settings at all. The line said a delay was configured; it was
+# never applied.
+#
+# The line must not claim the opposite either. With no sdk.batch.* in the
+# pipeline, resolveDestinationBatching falls back to each connector spec's own
+# default, so the effective setting is per-destination: file (1000/100ms) and s3
+# (1000/1s) batch, postgres and kafka do not. "harness-unset" is the only honest
+# word for what the harness knows.
 #
 # Usage: test-batching-provenance.sh   (exits non-zero on failure)
 set -uo pipefail
@@ -57,17 +61,25 @@ want_exit() {
 # THE DEFECT. At the shipped default the delay must NOT be reported as a value.
 reject_line "shipped default does not report a delay value" default 100ms "conduit_batch_delay 100ms"
 want_line "shipped default marks the delay n/a" default 100ms "conduit_batch_delay n/a"
-want_line "shipped default says batching is off" default 100ms "destination_batching off"
+want_line "shipped default says the delay was never applied" default 100ms "never applied"
+want_line "shipped default calls batching harness-unset" default 100ms "destination_batching harness-unset"
+want_line "shipped default names the connector-spec fallback" default 100ms "connector spec default"
 want_line "shipped default still records the size" default 100ms "conduit_batch_size default"
+
+# It must NOT claim batching was off: with no sdk.batch.* the file and s3
+# destinations still batch from their own spec defaults. Claiming "off" is the
+# error this wording replaced.
+reject_line "shipped default does not claim batching was off" default 100ms "destination_batching off"
+reject_line "shipped default does not claim both layers are off" default 100ms "both OFF"
 
 # A tuned run must report both, and must say batching is on.
 want_line "tuned run reports the size" 1000 100ms "conduit_batch_size 1000"
 want_line "tuned run reports the delay" 1000 100ms "conduit_batch_delay 100ms"
-want_line "tuned run says batching is on" 1000 100ms "destination_batching on (sdk.batch.size=1000 sdk.batch.delay=100ms)"
-reject_line "tuned run does not say off" 1000 100ms "destination_batching off"
+want_line "tuned run says batching is harness-set" 1000 100ms "destination_batching harness-set (sdk.batch.size=1000 sdk.batch.delay=100ms"
+reject_line "tuned run does not say harness-unset" 1000 100ms "harness-unset"
 
 # A different delay must travel into the line rather than being hard-coded.
-want_line "the delay is not hard-coded" 500 2s "destination_batching on (sdk.batch.size=500 sdk.batch.delay=2s)"
+want_line "the delay is not hard-coded" 500 2s "sdk.batch.size=500 sdk.batch.delay=2s"
 
 # size=1 is batching OFF by funnel.batchingEnabled (`> 1`), but generate.sh
 # still emits sdk.batch.size: "1" plus the delay, and a non-zero delay turns
@@ -75,7 +87,7 @@ want_line "the delay is not hard-coded" 500 2s "destination_batching on (sdk.bat
 # re-derive the engine's predicate, because a second copy of that predicate
 # here would be one more thing to drift. Pin the behaviour so the choice is
 # deliberate rather than accidental.
-want_line "an explicit size of 1 is reported as configured" 1 100ms "destination_batching on (sdk.batch.size=1 sdk.batch.delay=100ms)"
+want_line "an explicit size of 1 is reported as configured" 1 100ms "harness-set (sdk.batch.size=1 sdk.batch.delay=100ms"
 
 # Refuse rather than emit an empty provenance value: a line with no value still
 # reads as a measurement.
@@ -100,4 +112,4 @@ if [ "$fails" -ne 0 ]; then
   echo "$fails failure(s)" >&2
   exit 1
 fi
-echo "ok: environment.txt reports destination batching as off at the shipped default (no sdk.batch.* is emitted there), reports both values on a tuned run, refuses an empty value, and run.sh uses the seam"
+echo "ok: environment.txt marks the delay never-applied and batching harness-unset at the shipped default (naming the connector-spec fallback rather than claiming batching was off), reports both values as harness-set on a tuned run, refuses an empty value, and run.sh uses the seam"
