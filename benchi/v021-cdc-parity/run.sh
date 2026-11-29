@@ -242,8 +242,20 @@ run() { # tool label
   # registration/warmup waits, so 900s is generous).
   LOADER_SLOTS="$loader_slots" LOADER_SLOT_TIMEOUT="${LOADER_SLOT_TIMEOUT:-600s}" \
     LOADER_RATE="${LOADER_RATE:-20000}" LOADER_UNBOUNDED="$loader_unbounded" \
-    with_tty timeout 900 "$BENCHI" -config bench.yml -tool "$tool" -out "$dir" < /dev/null > /dev/null 2>&1 ||
-    echo "run $dir exited $?" >&2
+    with_tty timeout 900 "$BENCHI" -config bench.yml -tool "$tool" -out "$dir" < /dev/null > /dev/null 2>&1 || {
+      rc=$?
+      # Fail loudly WITH the reason. benchi's stdout goes to /dev/null above and
+      # benchi.log records only "container ... is dead (exit code: 2)", so an
+      # exit code alone says nothing about why. benchi does write each tool
+      # container's own stderr to <round>/<pipeline>/tool_<tool>.log, where a
+      # start-time refusal prints its coded reason — nothing used to point at
+      # that file. On 2026-11-28 that cost a 2.3h twelve-arm run: every Conduit
+      # arm died on `code: api.token_required`, the reason was sitting in
+      # tool_conduit.log, and the report said only `exited 1`.
+      echo "run $dir exited $rc" >&2
+      grep -hoE 'level=ERROR[^"]*error="[^"]*"' "$dir/benchi.log" 2>/dev/null | tail -1 >&2 || true
+      grep -hoE 'code: [a-z0-9_.]+' "$dir"/*/tool_*.log 2>/dev/null | sort -u | head -3 >&2 || true
+    }
   kill "$sampler" "$walsampler" "$loaderlog" ${VMSTAT_PID:-} ${IOSTAT_PID:-} 2>/dev/null || true
   # sample-wal.sh and the loader-log tail each run a child (docker exec/logs);
   # kill the whole process group so no docker client is left behind between arms.

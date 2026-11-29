@@ -22,7 +22,18 @@ services:
     command:
       - sh
       - -c
-      - exec /app/conduit run --pipelines.path /app/pipelines ${CONDUIT_ENGINE_ARGS:-} ${CONDUIT_LOG_ARGS:-} ${CONDUIT_EXTRA_ARGS:-}
+    # Three startup guards landed in Conduit after this harness was written, and
+    # each one refuses to start rather than running unsafely. The flags are
+    # LITERAL here, not an ${ENV:-} reference, because an unset variable would
+    # drop a guard silently — which is how the 2026-11-28 run lost every Conduit
+    # arm to `code: api.token_required` while Debezium's arms ran fine.
+    #
+    #   api.token_required — the image binds the HTTP and gRPC APIs to
+    #   0.0.0.0 by default, which is network-reachable with no token. The
+    #   benchmark needs no API access (the metrics collector watches only
+    #   cdcparity-postgres and cdcparity-loader, and the comparison number comes
+    #   from the ground-truth hooks), so both bind to loopback.
+      - exec /app/conduit run --pipelines.path /app/pipelines --api.http.address 127.0.0.1:8080 --api.grpc.address 127.0.0.1:8084 ${CONDUIT_ENGINE_ARGS:-} ${CONDUIT_LOG_ARGS:-} ${CONDUIT_EXTRA_ARGS:-}
     stop_grace_period: 60s
     volumes:
       - ${PROF_DIR:-/tmp/cdcparity-prof}:/prof
