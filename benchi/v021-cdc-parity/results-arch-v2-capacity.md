@@ -206,6 +206,20 @@ is unused:
   (`logrepl.withAvroSchema` not set), no `sdk.batch.*`, default Postgres
   destination exec mode (`describe_exec`). `snapshotMode: never` is a workload
   choice (steady-state CDC only), not a default.
+- **Destination batching was OFF, on both layers.** This follows from "no
+  `sdk.batch.*`" above and is spelled out because nobody would derive it
+  otherwise. `funnel.batchingEnabled()` is `sdk.batch.size > 1 ||
+  sdk.batch.delay > 0`, so with neither set arch-v2 runs the **synchronous**
+  `DestinationTask` and the whole of `funnel/destination_batch.go` — every
+  flush trigger, the read-ahead credit, the 3000-row default threshold — is off
+  the path. The connector SDK likewise uses its one-`Write`-per-record
+  `writeStrategySingle`. **The numbers below therefore measure the
+  non-batching destination path**, and the batching path has never been
+  measured end-to-end on AWS. A run that wants it needs an explicit
+  `CONDUIT_BATCH_SIZE`; `environment.txt` now records
+  `destination_batching off|on` so this is readable without inferring it
+  (earlier files print `conduit_batch_delay 100ms` here, which was never
+  applied — see `scripts/batching-provenance.sh`).
 - **Connect side:** `quay.io/debezium/connect:3.2` — Debezium Postgres
   connector 3.2.4.Final on Kafka Connect runtime 4.0.0, `apache/kafka:4.0.0`
   broker, JDBC sink 10.9.6, Confluent S3 sink 12.1.11, FileStreamSink. Digests
