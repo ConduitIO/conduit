@@ -175,6 +175,22 @@ echo "==> recording environment"
   echo "pg_dest_url_extra ${PG_DEST_URL_EXTRA:-<none: shipped default exec mode>}"
   echo "label ${RUN_LABEL:-shipped-defaults}"
   echo "git_dirty_files_outside_benchi $(git -C ../.. status --porcelain -- . ':!benchi' 2>/dev/null | wc -l | tr -d ' ')"
+  # The line above deliberately EXCLUDES benchi, so it says nothing about the
+  # harness itself — and run-aws.sh rsyncs the harness from the working tree
+  # rather than from CONDUIT_REF, so the harness is exactly what a reader needs
+  # the provenance of. On 2026-11-28 a 2.5-hour pass was voided by a harness
+  # tree that did not match the pinned ref while this file recorded only the
+  # ref. These two lines are the missing half.
+  echo "harness_dirty_files $(git -C ../.. status --porcelain -- . 2>/dev/null | wc -l | tr -d ' ')"
+  # Explicit case, not a ${:+}/${:-} pair: run-aws.sh exports 0 on the good
+  # path, and 0 is NON-EMPTY, so ${VAR:+...} fires for it and the line would
+  # read "no" on exactly the runs that are fine.
+  case "${HARNESS_MISMATCH_OK-unset}" in
+    0)     echo "harness_matches_conduit_ref yes (run-aws.sh compared the rsynced tree against CONDUIT_REF)" ;;
+    1)     echo "harness_matches_conduit_ref NO - HARNESS_MISMATCH_OK=1 was set, so the harness does not match CONDUIT_REF" ;;
+    unset) echo "harness_matches_conduit_ref unchecked (run.sh invoked directly, not through run-aws.sh)" ;;
+    *)     echo "harness_matches_conduit_ref unknown (HARNESS_MISMATCH_OK=${HARNESS_MISMATCH_OK})" ;;
+  esac
   echo "conduit_engine $CONDUIT_ENGINE (args: ${CONDUIT_ENGINE_ARGS:-<none, shipped default>})"
   echo "conduit_log_args ${CONDUIT_LOG_ARGS:-<none: shipped info/text logging>}"
   echo "conduit_avro logrepl.withAvroSchema=${CONDUIT_AVRO} (default = not set = shipped)"
