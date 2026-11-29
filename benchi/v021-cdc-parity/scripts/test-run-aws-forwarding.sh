@@ -151,6 +151,52 @@ else
   echo "note: shallow clone, skipping the live provenance-guard check" >&2
 fi
 
+# THE GOOD PATH, which every check above missed. All of them either run the
+# guard against a DELIBERATELY mismatched ref, or set HARNESS_MISMATCH_OK=1, so
+# none of them ever saw a clean tree that matches CONDUIT_REF -- the only state
+# a real launch is made from.
+#
+# In that state harness_diff produces no lines. Its filtering used to be two
+# `grep -vE` stages, and grep exits 1 when NO line survives, so under
+# run-aws.sh's own `set -o pipefail` the pipeline returned 1, the HARNESS_DIFF
+# assignment failed, and `set -e` ended the script with no output whatsoever.
+# The guard meant to protect a run blocked every correct launch silently, and
+# every static check in this file passed while it did. (This file's own comment
+# above warns about that grep behaviour -- for this script, not for the one
+# under test.)
+#
+# A temporary worktree is how the clean state is obtained: the developer's own
+# tree is usually dirty, which is precisely why the bug hid.
+if git -C ../.. rev-parse --git-dir >/dev/null 2>&1; then
+  wt=$(mktemp -d)
+  rmwt() { git -C ../.. worktree remove --force "$wt" >/dev/null 2>&1 || rm -rf "$wt"; }
+  if git -C ../.. worktree add -q --detach "$wt" HEAD >/dev/null 2>&1; then
+    trap rmwt EXIT
+    out=""
+    rc=0
+    out=$(cd "$wt/benchi/v021-cdc-parity" && DRY_RUN=1 CONDUIT_REF=HEAD bash run-aws.sh 1 loader-ceiling 2>&1) || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      fail "run-aws.sh exited $rc from a CLEAN tree matching CONDUIT_REF, the state every real launch is made from; output was: ${out:-<nothing at all>}"
+    elif ! printf '%s\n' "$out" | grep -q '^DRY_RUN remote: '; then
+      fail "run-aws.sh produced no DRY_RUN plan from a clean tree matching CONDUIT_REF"
+    fi
+    # And it must still refuse loudly when that same clean tree is dirtied.
+    echo "# dirtied by test-run-aws-forwarding.sh" >> "$wt/benchi/v021-cdc-parity/run.sh"
+    rc=0
+    out=$(cd "$wt/benchi/v021-cdc-parity" && DRY_RUN=1 CONDUIT_REF=HEAD bash run-aws.sh 1 loader-ceiling 2>&1) || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      fail "run-aws.sh accepted a tree with an uncommitted run.sh; the guard must refuse it"
+    elif ! printf '%s\n' "$out" | grep -q 'refusing to run: the harness tree'; then
+      fail "run-aws.sh refused a dirtied clean tree SILENTLY (no reason printed); a guard that exits without a message is indistinguishable from a crash"
+    fi
+    rmwt
+    trap - EXIT
+  else
+    rm -rf "$wt"
+    echo "note: could not create a worktree, skipping the clean-tree guard check" >&2
+  fi
+fi
+
 if [ "$fails" -ne 0 ]; then
   echo "$fails check(s) failed" >&2
   exit 1

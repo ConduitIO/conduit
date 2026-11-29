@@ -120,11 +120,19 @@ REMOTE_ENV="$(forward_env)"
 harness_diff() {
   # Paths under this directory that differ from CONDUIT_REF, or are uncommitted,
   # minus the ones rsync does not send.
+  #
+  # The filtering is one awk, not two greps, and that is load-bearing under this
+  # script's `set -o pipefail`: grep exits 1 when NO line survives, which is
+  # exactly the good path (a clean tree matching the ref produces no lines). The
+  # pipeline then returned 1, the HARNESS_DIFF assignment below failed, and
+  # `set -e` killed the script with no output at all -- so the guard blocked
+  # every correct launch and said nothing. awk exits 0 on empty input, so
+  # "nothing differs" is reported as an empty string instead of as a failure.
+  # scripts/test-run-aws-forwarding.sh runs this path from a clean worktree.
   { git -C ../.. diff --name-only "$CONDUIT_REF" HEAD -- . 2>/dev/null || true
     git -C ../.. status --porcelain -- . 2>/dev/null | awk '{print $NF}' || true
   } | sed 's|^benchi/v021-cdc-parity/||' \
-    | grep -vE '^(terraform/|results/|results-aws/|\.ssh/|\.env)' \
-    | grep -vE '\.(pem|key|tfstate.*)$' \
+    | awk '!/^(terraform\/|results\/|results-aws\/|\.ssh\/|\.env)/ && !/\.(pem|key|tfstate.*)$/' \
     | sort -u
 }
 if git -C ../.. rev-parse --verify -q "$CONDUIT_REF^{commit}" >/dev/null 2>&1; then
