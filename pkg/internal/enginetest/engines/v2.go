@@ -41,10 +41,20 @@ func (V2) Start(ctx context.Context, t Topology) (Run, error) {
 	logger := log.Nop()
 
 	roots := make([]*funnel.TaskNode, len(t.Destinations))
+	batching := t.DestBatchSize > 1 || t.DestBatchDelay > 0
 	for i, dst := range t.Destinations {
-		roots[i] = &funnel.TaskNode{
-			Task: funnel.NewDestinationTask(dst.ID(), dst, logger, &funnel.NoOpConnectorMetrics{}),
+		var task funnel.Task
+		if batching {
+			// funnel/destination_batch.go: the buffered, pipelined path, which is
+			// what a pipeline with sdk.batch.size or sdk.batch.delay set actually
+			// runs. Without this branch the benchmarks and invariant tests only
+			// ever exercised the synchronous one.
+			task = funnel.NewBatchingDestinationTask(dst.ID(), dst, logger,
+				&funnel.NoOpConnectorMetrics{}, t.DestBatchSize, t.DestBatchDelay)
+		} else {
+			task = funnel.NewDestinationTask(dst.ID(), dst, logger, &funnel.NoOpConnectorMetrics{})
 		}
+		roots[i] = &funnel.TaskNode{Task: task}
 	}
 	sink, err := funnel.NewSink(roots...)
 	if err != nil {
