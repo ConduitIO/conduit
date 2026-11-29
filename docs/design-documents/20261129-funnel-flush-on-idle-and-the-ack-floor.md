@@ -167,10 +167,65 @@ Implement **C**. Specifically:
 | failure | effect | what shows it |
 | --- | --- | --- |
 | Idle trigger fires on every record, defeating batching entirely | more, smaller `Write` calls; round-trip-bound destinations get slower, not faster | `1x1-parity-enginebatch` and the `destbatch100` shapes in `bench-engine`; a regression there fails the gate |
+| **Smaller flushes multiply a destination's output objects** | an S3/Iceberg destination writes one object per `Write`, so object count rises with no throughput change: more cost, and the small-file problem for every downstream reader | **nothing today.** `bench-engine` measures records/s and would pass a change that doubled object count at constant throughput. See the acceptance criterion below |
 | Idle trigger races the deadline timer and both flush the same buffer | double write, or a batch acked twice | both run under the same lock and the same generation counter, as the timer already does; `destination_collision_test.go` covers the shape |
 | Flushing earlier advances a position for records not yet durable | invariant 2/5 violation, silent data loss on crash | source ack still issued only from `flushPending`; `TestInvariant1_*` under `ENGINETEST_DEST_BATCH_DELAY` |
 | A slow destination plus the idle trigger grows in-flight work | unbounded memory | the credit is the trigger's own precondition, so occupancy cannot exceed today's bound |
 | Fan-out pipelines regress | ack ordering across destinations | the trigger is not added on the synchronous path; `TestMemoryBound_*` and the fan-out invariant tests |
+
+## There is no absorbing layer below the engine
+
+The review asked whether a destination connector's own batch buffer would absorb a small engine
+flush. **It does not, by design**, and this section records the mechanism because the answer
+inverts the risk.
+
+`resolveDestinationBatching` (`pkg/lifecycle-poc/destination_batching.go:91`) resolves
+`sdk.batch.size`/`sdk.batch.delay` from the pipeline settings first and then **from the connector
+spec's own default**. For every key it takes over it calls
+`destConn.SetPluginBatchingOverrides(...)`, configuring the plugin with `"0"` so the connector's
+batcher is off. The reason is at `pkg/lifecycle-poc/service.go:1620-1628`: a connector that
+batches by default "withholds every ack behind its own batcher and the stop-and-wait loop runs at
+one record per delay".
+
+So for a destination that batches by default, the engine **is** the batcher, and
+**one engine flush is one `Write`, which for S3 is one `PutObject`**.
+`conduit-connector-s3@v0.13.0` measures a batch of 1 at **~360x slower than a batch of 1000**
+(`destination/destination.go:32-38`, ~1.5 ms/record against a local MinIO). Flush-on-idle's
+smaller batches therefore land directly on object count and cost.
+
+This does not sink option C. The idle trigger is gated on flusher credit, so while a flush is in
+flight records accumulate and the batch size self-regulates to roughly
+`arrival rate × round-trip time` — the batch shrinks only when the destination is fast enough that
+it does not matter, or when the source is trickling, where today's deadline already flushes a
+partial batch. What it does mean is that **throughput is not a sufficient gate for this change**,
+which the acceptance criteria below now reflect.
+
+Also corrected by the same reading: an earlier claim on this PR that no AWS arm ran
+`destination_batch.go` at all. The file (1000/100 ms) and s3 (1000/1 s) arms did, from their
+connector specs' defaults; only the postgres and kafka destinations, which declare no batch
+defaults, ran the synchronous task. The cliff is absent from the published numbers for the
+narrower reason that **no arm ran a threshold above its source's read size** — the batching arms
+ran 1000 against reads of about the same size, which is the `1x1-parity-sizematched` row above.
+
+## Acceptance criteria
+
+1. On `1x1-parity-enginebatch` (threshold 3000, delay 100 ms, reads of 1000), arch-v2 recovers to
+   within 10% of `1x1-parity-sizematched`'s rate, and `bench-engine` shows no regression beyond
+   its measured A/A floor on any other shape.
+2. **Object count does not rise at constant throughput.** A `conduit-s3` arm against real MinIO,
+   before and after, at the same offered load and the same delivered rate: the number of objects
+   in the bucket must not increase by more than 10%. This is the criterion the throughput gate
+   cannot express, and it is the one that catches the failure mode above. It needs a real store,
+   per CLAUDE.md's rule on verifying premises about external systems.
+3. `flushMetrics` reports a non-trivial share of flushes under triggers other than `Idle` on a
+   saturated size-batching shape. 100% `Idle` with a mean batch size near one is failure mode 1,
+   and must be visible without a profiler.
+4. `TestInvariant1_*` pass under `ENGINETEST_DEST_BATCH_DELAY`, including the `partial-batch` case
+   currently skipped on v2.
+5. A `kill -9` mid-flush replays rather than loses, and the unflushed window is no larger than
+   before the change.
+6. The synchronous fan-out path is byte-for-byte unchanged, and the fan-out invariant tests prove
+   it.
 
 ## Observability
 
