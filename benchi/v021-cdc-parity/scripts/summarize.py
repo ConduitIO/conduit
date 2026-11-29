@@ -29,7 +29,7 @@ finding. See ../README.md, "The ceiling rule".
 Without a `loader-ceiling` arm in the given directories no ceiling is known,
 and the verdict is UNQUALIFIED — not admissible.
 """
-import csv, statistics, sys, os
+import csv, glob, gzip, re, statistics, sys, os
 
 PAIRS = {  # arm -> its Kafka Connect counterpart
     "conduit": "connect", "conduit-aa": "connect",
@@ -44,16 +44,33 @@ PAIRS = {  # arm -> its Kafka Connect counterpart
 CEILING_ARM = "loader-ceiling"
 CEILING_MARGIN = 0.05
 
+# How far below its target the loader may land before the round is treated as
+# starved. 2% is wider than the loader's own reporting granularity (it prints a
+# rounded rate every 5s) and far narrower than any shortfall worth reporting.
+LOADER_SHORTFALL = 0.02
+
 # /proc/<pid>/stat utime and stime are in USER_HZ, 100 on every mainstream
 # Linux (getconf CLK_TCK).
 USER_HZ = 100.0
 
 
-def load(path):
+def load(path, dropped=None):
+    """Measured rows from one run directory.
+
+    `dropped` collects tool -> count of rounds this function skipped because the
+    harness recorded no row count for them (rows_delta=NA, which means benchi
+    logged no ROWS_* markers: the arm died, or never wrote). Skipping them
+    silently is how a run with eight dead arms summarised as a clean run of the
+    four that lived — the dead ones simply were not in the table.
+    """
     rows = []
     with open(os.path.join(path, "runs.csv")) as f:
         for r in csv.DictReader(f):
-            if r["label"].startswith("warmup") or r["rows_delta"] == "NA":
+            if r["label"].startswith("warmup"):
+                continue
+            if r["rows_delta"] == "NA":
+                if dropped is not None:
+                    dropped[r["tool"]] = dropped.get(r["tool"], 0) + 1
                 continue
             rnd = r["label"].split("-")[0]
             try:
@@ -68,6 +85,55 @@ def load(path):
             rows.append(dict(round=rnd, tool=r["tool"], delta=d, elapsed=el, rate=d / el,
                              lag_before=lb, lag_after=la, wal=wal, walsender_cpu=cpu))
     return rows
+
+
+def loader_health(dirs):
+    """The loader's own statement about every round, from benchi's capture.
+
+    benchi writes each infrastructure compose project's containers to
+    <round>/<pipeline>/infra_<entry>.log, prefixed with the container name, so
+    the loader's lines live in infra_postgres.log. This is the SECOND of the two
+    independent checks the ceiling rule asks for: the ceiling arm says what the
+    harness can do, and these lines say whether this particular round actually
+    got the load it asked for.
+
+    Returns (rounds_seen, underrun_rounds, shortfalls), where shortfalls lists
+    (round_dir, achieved, target) for any round whose last reported rate is more
+    than LOADER_SHORTFALL below its target. An offered rate the loader could not
+    deliver means the arm was starved, so its number is a measurement of the
+    loader and not of the arm.
+    """
+    seen, underrun, shortfalls = 0, [], []
+    for d in dirs:
+        for round_dir in sorted(glob.glob(os.path.join(d, "*"))):
+            if not os.path.isdir(round_dir) or os.path.basename(round_dir).startswith("warmup"):
+                continue
+            text = ""
+            for path in glob.glob(os.path.join(round_dir, "*", "infra_postgres.log*")):
+                try:
+                    if path.endswith(".gz"):
+                        with gzip.open(path, "rt", errors="replace") as f:
+                            text += f.read()
+                    else:
+                        with open(path, errors="replace") as f:
+                            text += f.read()
+                except OSError:
+                    continue
+            lines = [ln for ln in text.splitlines() if ln.startswith("cdcparity-loader")]
+            if not lines:
+                continue
+            seen += 1
+            label = os.path.basename(round_dir)
+            if any("UNDERRUN" in ln for ln in lines):
+                underrun.append(label)
+            # "loader: 174800 ops/s (target 175000), total 874000". The unbounded
+            # ceiling arm prints "(unbounded)" and has no target to fall short of.
+            rates = re.findall(r"(\d+) ops/s \(target (\d+)\)", text)
+            if rates:
+                achieved, target = (int(x) for x in rates[-1])
+                if target > 0 and achieved < target * (1 - LOADER_SHORTFALL):
+                    shortfalls.append((label, achieved, target))
+    return seen, underrun, shortfalls
 
 
 def lag(r, side):
@@ -161,8 +227,9 @@ def median_or_none(values):
 
 def main(dirs):
     rows = []
+    dropped = {}
     for d in dirs:
-        rows += load(d)
+        rows += load(d, dropped)
     by = {}
     for r in rows:
         by.setdefault(r["tool"], []).append(r)
@@ -195,8 +262,62 @@ def main(dirs):
               f"{verdict_short(tool, med, wal_med, ceiling, wal_ceiling)} |")
     print()
 
+    # ---- Liveness -------------------------------------------------------
+    # The ceiling rule asks whether a number is the arm's own capacity. This
+    # asks the prior question: did the arm run, and did it get the load it
+    # asked for. Every benchmark incident in this directory produced PLAUSIBLE
+    # OUTPUT rather than a crash, and three of them would have been caught
+    # here: arms that died at startup (#3417) left no rows, a loader that
+    # capped itself (#3414) left a shortfall, and a runner that dropped
+    # LOADER_WRITERS (#3416) left the same shortfall at a different rate.
+    dead = sorted(t for t in by if med[t] == 0)
+    loader_rounds, underrun, shortfalls = loader_health(dirs)
+    liveness = []
+    if dropped:
+        for tool in sorted(dropped):
+            liveness.append(f"`{tool}`: {dropped[tool]} round(s) recorded no row count "
+                            f"(rows_delta=NA — benchi logged no ROWS_* markers, so the arm "
+                            f"died or never wrote). Those rounds are NOT in the table above.")
+    for tool in dead:
+        if tool != CEILING_ARM:
+            liveness.append(f"`{tool}`: every measured round delivered 0 rows.")
+    if underrun:
+        liveness.append(f"the loader reported UNDERRUN in {len(underrun)} round(s) "
+                        f"({', '.join(underrun[:4])}{', ...' if len(underrun) > 4 else ''}): "
+                        f"it could not deliver the offered load, so those rounds measured the "
+                        f"loader and not the arm.")
+    for label, achieved, target in shortfalls:
+        liveness.append(f"`{label}`: the loader delivered {achieved:,}/s against a target of "
+                        f"{target:,}/s ({100 * achieved / target:.1f}%), so that round was starved.")
+    if loader_rounds == 0:
+        liveness.append("no `cdcparity-loader` lines in any round's `infra_postgres.log`, so the "
+                        "loader-side check is unavailable for this data — the ceiling rule's "
+                        "second independent check is missing.")
+
+    print("## Liveness")
+    print()
+    if liveness:
+        print("**UNQUALIFIED: this run is not reportable.** The questions below come before "
+              "admissibility: an arm that did not run, or one the loader starved, has no number "
+              "to qualify.")
+        print()
+        for item in liveness:
+            print(f"- {item}")
+        print()
+        print("Fix the run and measure again. Do not publish any rate from this data, and do not "
+              "read a missing arm as a slow one.")
+    else:
+        print(f"All arms delivered rows in every measured round, and the loader met its target in "
+              f"all {loader_rounds} round(s) it reported on. See ../README.md, \"The ceiling "
+              f"rule\", for what this check is and is not.")
+    print()
+
     print("## Admissibility")
     print()
+    if liveness:
+        print("Reported for completeness only — the liveness section above already "
+              "disqualifies this run.")
+        print()
     if ceiling is None:
         print(f"**UNQUALIFIED: no `{CEILING_ARM}` arm in these directories.** The loader's own")
         print("ceiling was not measured in this session, so no arm's number is known to be its")
