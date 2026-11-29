@@ -17,7 +17,7 @@ require (
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/bufbuild/protocompile v0.14.2-0.20260127163740-a85d2ef77713 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
-	github.com/conduitio/conduit-connector-protocol v0.12.0 // indirect
+	github.com/conduitio/conduit-connector-protocol v0.12.1 // indirect
 	github.com/conduitio/conduit-connector-sdk v0.18.1 // indirect
 	github.com/conduitio/conduit-processor-sdk v0.10.0 // indirect
 	github.com/conduitio/evolviconf v0.1.1 // indirect
@@ -80,7 +80,7 @@ require (
 	golang.org/x/time v0.16.0 // indirect
 	golang.org/x/xerrors v0.0.0-20240903120638-7835f813f4da // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20261005182115-fad411399dd8 // indirect
-	google.golang.org/grpc v1.84.0 // indirect
+	google.golang.org/grpc v1.85.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 	gopkg.in/tomb.v2 v2.0.0-20161208151619-d5d1b5820637 // indirect
 	modernc.org/libc v1.67.6 // indirect
