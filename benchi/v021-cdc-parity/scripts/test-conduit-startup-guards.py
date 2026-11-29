@@ -114,6 +114,31 @@ run_sh = "\n".join(
 )
 if "level=ERROR" not in run_sh:
     fail("run.sh does not report benchi's error line when a round fails")
+# The failure report's own pattern, run against the ERROR lines benchi really
+# writes. Checking only that a grep EXISTS is not enough: the first version of
+# this report used a single `level=ERROR[^"]*error="..."` pattern, which cannot
+# cross the quote in `msg="..."`, so it printed nothing for the commonest ERROR
+# line benchi logs and the reason stayed hidden a second time.
+real_error_lines = [
+    'time=2026-11-28T17:27:09.245-08:00 level=ERROR msg="Error initializing" '
+    'error="failed to build test runners: failed to find infrastructure '
+    'container names for postgres"',
+    'time=2026-11-28T11:30:01.001-08:00 level=ERROR msg="run failed" '
+    'error="container /cdcparity-conduit is dead (exit code: 2)"',
+]
+m = re.search(r"grep -h(?:oE)? '(level=ERROR[^']*)'", run_sh)
+if not m:
+    fail("run.sh does not select benchi's ERROR lines at all")
+else:
+    for line in real_error_lines:
+        if not re.search(m.group(1), line):
+            fail("run.sh's ERROR-line pattern %r does not match a line benchi "
+                 "actually writes: %r" % (m.group(1), line[:90]))
+    # The report must then extract the quoted reason from such a line.
+    if not re.search(r"grep -oE 'error=\\?\"", run_sh):
+        fail("run.sh selects ERROR lines but never extracts the error= reason "
+             "from them")
+
 if not re.search(r"code: .*tool_\*\.log", run_sh):
     fail("run.sh does not grep benchi's per-round tool_<tool>.log for a coded "
          "refusal when a round fails; the reason stays in a file nothing "

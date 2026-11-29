@@ -114,7 +114,13 @@ mkdir -p "$OUT"
 WINDOW=${WINDOW:-60s}
 CONFIG=bench.yml
 if [ "$WINDOW" != "60s" ]; then
-  CONFIG="$OUT/bench-window-$WINDOW.yml"
+  # The rewritten config MUST live beside bench.yml: benchi resolves the
+  # relative paths inside a config (./infra/compose.yml, ./tools/*.yml) against
+  # that config file's own directory. Writing it to $OUT made every one of them
+  # resolve under $OUT and the run died with "open .../$OUT/infra/compose.yml:
+  # no such file or directory". Dot-prefixed and gitignored so a run cannot
+  # leave a committable file behind; a copy goes into $OUT for the record.
+  CONFIG=.bench-window.yml
   sed -E "s/^([[:space:]]*duration:[[:space:]]*).*/\1$WINDOW/" bench.yml > "$CONFIG"
   # Fail closed. A silent substitution failure would run the published 60s
   # window while every log line claimed the short one, which is the class of
@@ -123,6 +129,7 @@ if [ "$WINDOW" != "60s" ]; then
     echo "WINDOW=$WINDOW did not substitute into $CONFIG; refusing to run" >&2
     exit 1
   fi
+  cp "$CONFIG" "$OUT/bench-window-$WINDOW.yml"
   echo "==> WINDOW=$WINDOW (not the published 60s; results are not publishable)"
 fi
 
@@ -253,14 +260,22 @@ run() { # tool label
   # system, and scripts/summarize.py says so instead of reporting a tie.
   bash scripts/sample-wal.sh "$dir" >/dev/null 2>&1 &
   local walsampler=$!
-  # The loader's own log, which carries its achieved aggregate rate every 5s
-  # and an UNDERRUN line whenever it could not deliver the offered rate. Kept
-  # per arm because benchi tears the container down at the end of the run.
-  # Wait for the container, then stream once: re-running `docker logs` after it
-  # exits would append the whole log a second time.
-  ( until docker inspect cdcparity-loader >/dev/null 2>&1; do sleep 1; done
-    docker logs -f --tail=all cdcparity-loader 2>&1 ) > "$dir/loader.log" 2>/dev/null &
-  local loaderlog=$!
+  # The loader's achieved rate and any UNDERRUN line are NOT captured here.
+  # benchi already writes them, prefixed `cdcparity-loader |`, to
+  # <round>/<pipeline>/infra_postgres.log — the compose project that defines the
+  # loader is the `postgres` infrastructure entry in bench.yml, so benchi files
+  # every one of its services' output under that one name:
+  #
+  #   cdcparity-loader | loader: offered=175000 ops/s writers=8 tables=1 ...
+  #   cdcparity-loader | loader: 174800 ops/s (target 175000), total 874000
+  #
+  # A hand-rolled `docker logs` capture used to live here and wrote an empty
+  # loader.log in all 152 rounds of every published AWS run, which then read as
+  # "the loader-side admissibility check is missing from this data" when the
+  # data was in benchi's file the whole time. It is the second capture in this
+  # file to duplicate something benchi already records (the first streamed tool
+  # containers that benchi writes to tool_<tool>.log, #3417). Read benchi's
+  # output; do not re-capture it.
   if command -v vmstat >/dev/null 2>&1; then vmstat -t 5 > "$dir/vmstat.txt" 2>/dev/null & VMSTAT_PID=$!; fi
   if command -v iostat >/dev/null 2>&1; then iostat -x -t 5 > "$dir/iostat.txt" 2>/dev/null & IOSTAT_PID=$!; fi
   # Bounded: a stuck arm cannot hold the machine (each arm has its own
@@ -278,15 +293,19 @@ run() { # tool label
       # arm died on `code: api.token_required`, the reason was sitting in
       # tool_conduit.log, and the report said only `exited 1`.
       echo "run $dir exited $rc" >&2
-      grep -hoE 'level=ERROR[^"]*error="[^"]*"' "$dir/benchi.log" 2>/dev/null | tail -1 >&2 || true
+      # Two greps, not one pattern: an ERROR line carries quoted fields BEFORE
+      # error= (`level=ERROR msg="Error initializing" error="..."`), and a
+      # single [^"]* between them cannot cross the quote in msg=. The one
+      # pattern this replaced printed nothing for exactly that line, which is
+      # how the reason stayed hidden a second time.
+      grep -h 'level=ERROR' "$dir/benchi.log" 2>/dev/null | grep -oE 'error="[^"]*"' | tail -1 >&2 || true
       grep -hoE 'code: [a-z0-9_.]+' "$dir"/*/tool_*.log 2>/dev/null | sort -u | head -3 >&2 || true
     }
-  kill "$sampler" "$walsampler" "$loaderlog" ${VMSTAT_PID:-} ${IOSTAT_PID:-} 2>/dev/null || true
+  kill "$sampler" "$walsampler" ${VMSTAT_PID:-} ${IOSTAT_PID:-} 2>/dev/null || true
   # sample-wal.sh and the loader-log tail each run a child (docker exec/logs);
   # kill the whole process group so no docker client is left behind between arms.
   pkill -P "$walsampler" 2>/dev/null || true
-  pkill -P "$loaderlog" 2>/dev/null || true
-  wait "$sampler" "$walsampler" "$loaderlog" 2>/dev/null || true
+  wait "$sampler" "$walsampler" 2>/dev/null || true
   VMSTAT_PID=""; IOSTAT_PID=""
   cat /proc/loadavg > "$dir/load-after.txt" 2>/dev/null || uptime > "$dir/load-after.txt"
   local before after tsb tsa srcb srca key

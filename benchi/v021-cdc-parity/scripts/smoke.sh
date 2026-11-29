@@ -89,15 +89,27 @@ check_env() {
 check_env loader_rate "$rate"
 check_env loader_writers "$writers"
 
-# The loader's own log, which carries its achieved aggregate rate and any
-# UNDERRUN line. An empty one means the loader never ran or was never captured.
-loaderlog=$(find "$out" -name loader.log -size +0 | head -1 || true)
-if [ -z "$loaderlog" ]; then
-  fail "no non-empty loader.log under $out — the loader's achieved rate was never captured"
-elif grep -q UNDERRUN "$loaderlog"; then
-  echo "note: the loader reported UNDERRUN at $rate/s with $writers writers:" >&2
-  grep -m2 UNDERRUN "$loaderlog" >&2
-  fail "the loader could not deliver the offered load, so this run measured the loader (see README.md, 'The ceiling rule')"
+# The loader's achieved rate and any UNDERRUN line, from BENCHI's own capture:
+# the loader is a service of the compose project bench.yml registers as the
+# `postgres` infrastructure entry, so benchi files its output under that entry's
+# name, prefixed with the container name:
+#
+#   cdcparity-loader | loader: 174800 ops/s (target 175000), total 874000
+#
+# Read benchi's file rather than re-capturing with `docker logs`. A hand-rolled
+# capture in run.sh wrote an empty loader.log in all 152 rounds of every
+# published AWS run and made this check look unavailable when the data was
+# always there — the same mistake as the tool-container capture in #3417.
+loaderlines=$(grep -rhE '^cdcparity-loader' "$out"/*/*/infra_postgres.log 2>/dev/null || true)
+if [ -z "$loaderlines" ]; then
+  fail "no cdcparity-loader lines in any $out/*/*/infra_postgres.log — benchi did not record the loader's output, so the loader-side admissibility check is unavailable"
+else
+  achieved=$(printf '%s\n' "$loaderlines" | grep -oE '[0-9]+ ops/s \(target' | grep -oE '^[0-9]+' | tail -1 || true)
+  [ -n "$achieved" ] && echo "==> loader last reported ${achieved} ops/s against the ${rate}/s offered"
+  if printf '%s\n' "$loaderlines" | grep -q UNDERRUN; then
+    printf '%s\n' "$loaderlines" | grep UNDERRUN | head -2 >&2
+    fail "the loader could not deliver the offered load, so this run measured the loader, not the arm (see README.md, 'The ceiling rule')"
+  fi
 fi
 
 if [ "$fails" -ne 0 ]; then
