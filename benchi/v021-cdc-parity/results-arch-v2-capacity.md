@@ -206,6 +206,28 @@ is unused:
   (`logrepl.withAvroSchema` not set), no `sdk.batch.*`, default Postgres
   destination exec mode (`describe_exec`). `snapshotMode: never` is a workload
   choice (steady-state CDC only), not a default.
+- **Destination batching came from each connector's own spec default, not from this harness.**
+  "No `sdk.batch.*`" above means the _pipeline_ set neither key.
+  `resolveDestinationBatching` (`pkg/lifecycle-poc/destination_batching.go:91`) resolves each key
+  from the pipeline settings first and then **from the connector spec's default**, and the engine
+  neutralises the plugin's own batcher for any key it takes over, so the two layers never stack.
+  Among the connectors in this run: **file (1000/100 ms) and s3 (1000/1 s) default batching ON**;
+  the **postgres and kafka destinations declare no batch defaults, so those two arms ran the
+  synchronous `DestinationTask`** with the connector SDK's one-`Write`-per-record
+  `writeStrategySingle`. That is visible in `results-aws/arch-v2-diag-saturation-40k`'s
+  `cpu.pprof` for `conduit-pg`: `writeStrategySingle.Write` at 16.11% cumulative, and no
+  `DestinationTask`/`flushPending`/`writeChunk` frame anywhere in its `block.pprof`.
+
+  Two consequences for reading the table below. First, **the pg and kafka arms — the two where
+  Conduit trails worst — were not batching at all**, so their numbers are one destination round
+  trip per record. Second, no arm ran a flush threshold _above_ its source's read size, which is
+  the regime `20261129-funnel-flush-on-idle-and-the-ack-floor.md` measures a 3.9x loss in: the
+  file and s3 arms used a 1000-row threshold against reads of about the same size. That
+  document's cliff is therefore not present in any number here, and closing it would not move
+  this table. `environment.txt` now records `destination_batching harness-unset|harness-set`
+  instead of a `conduit_batch_delay` value that was never applied — see
+  `scripts/batching-provenance.sh`.
+
 - **Connect side:** `quay.io/debezium/connect:3.2` — Debezium Postgres
   connector 3.2.4.Final on Kafka Connect runtime 4.0.0, `apache/kafka:4.0.0`
   broker, JDBC sink 10.9.6, Confluent S3 sink 12.1.11, FileStreamSink. Digests

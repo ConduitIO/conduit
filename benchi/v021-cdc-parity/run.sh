@@ -208,8 +208,13 @@ echo "==> recording environment"
   echo "debezium_image_tag quay.io/debezium/connect:3.2 (the tag is the DEBEZIUM version, 3.2; the Kafka Connect runtime is the connect-runtime jar above)"
   echo "jdbc_sink kafka-connect-jdbc-10.9.6 ; s3_sink confluentinc-kafka-connect-s3-12.1.11 (tools/connect.Dockerfile)"
   echo "tables $TABLES"
-  echo "conduit_batch_size $CONDUIT_BATCH_SIZE"
-  echo "conduit_batch_delay $CONDUIT_BATCH_DELAY"
+  # Whether destination batching was actually configured. Its own script so a
+  # test can call it with a table of inputs: environment.txt used to print
+  # `conduit_batch_delay 100ms` on runs where generate.sh emitted no
+  # sdk.batch.* at all, which reads as a configured delay and as evidence that
+  # arch-v2's destination-batching path was exercised. See
+  # scripts/batching-provenance.sh.
+  bash scripts/batching-provenance.sh "$CONDUIT_BATCH_SIZE" "$CONDUIT_BATCH_DELAY"
   echo "loader_slot_timeout ${LOADER_SLOT_TIMEOUT:-600s}"
 } > "$OUT/environment.txt"
 
