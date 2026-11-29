@@ -72,6 +72,26 @@ delivers 158,772/s with lag growing, so it is now measuring itself.
 its end in all twelve), which is what makes each number a capacity rather than
 a sustained rate.
 
+### What is missing from these artifacts
+
+**The loader-side half of the check is not in this data.** Every `loader.log` in
+every run directory here is empty — all 152 of them — so the loader's own
+statement of what it achieved, and any `UNDERRUN` line declaring that the
+loader rather than the arm was the limiter, was never captured. The cause is a
+harness defect, not a loader failure: benchi creates, destroys and recreates
+the loader container during an arm, and the capture waited for the container
+name once and streamed once, so it attached to an incarnation that was
+immediately removed. Fixed separately; these runs predate the fix.
+
+The arm numbers do not depend on it. They come from ground-truth destination
+counts, the ceiling is a measured arm of its own, and the lag columns above
+independently show every arm falling behind rather than being starved — three
+facts that each contradict a loader-limited reading. But the ceiling rule asks
+for two independent checks and this data carries one, so treat the
+admissibility verdict as resting on the ceiling arm and the lag, and re-measure
+with the capture fixed before any of these rates is published outside the
+repository.
+
 ## Arms
 
 | arm | n | median rate/s | min-max | spread | lag start -> end (events) | WAL MB/s | walsender CPU% |
