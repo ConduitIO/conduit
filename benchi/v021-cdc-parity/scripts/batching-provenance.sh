@@ -19,10 +19,16 @@
 # destination whose spec defaults batching on gets it on with an empty pipeline
 # config - and the engine neutralises the plugin's own batcher for those keys so
 # the two layers cannot stack. Among the bundled connectors used by this
-# harness: file 1000/100ms and s3 1000/1s default batching ON; the postgres and
-# kafka destinations declare no batch defaults, so those arms run the
+# harness, as of 2026-11-29: file 1000/100ms and s3 1000/1s default batching ON,
+# while the postgres and kafka destinations declared none, so those arms ran the
 # synchronous DestinationTask (confirmed by sdk.(*writeStrategySingle).Write at
 # 16.11% cumulative in results-aws/arch-v2-diag-saturation-40k's cpu.pprof).
+# conduit-connector-postgres#477 and conduit-connector-kafka#351 declare
+# defaults for those two, so the per-connector answer MOVES with the connector
+# version. That is why the line this script prints names the fallback rather
+# than enumerating connectors: an enumeration in a provenance file is wrong the
+# moment a connector ships a new default, and wrong provenance is what this
+# script exists to stop.
 #
 # So this script reports what the HARNESS configured, and says explicitly that
 # the effective value comes from the connector spec when the harness set
@@ -49,7 +55,7 @@ fi
 echo "conduit_batch_size $size"
 if [ "$size" = "default" ]; then
   echo "conduit_batch_delay n/a (CONDUIT_BATCH_SIZE=default: the harness emits no sdk.batch.*, so this value was never applied)"
-  echo "destination_batching harness-unset (each destination falls back to its connector spec default: file 1000/100ms and s3 1000/1s batch, postgres and kafka do not)"
+  echo "destination_batching harness-unset (each destination falls back to its own connector spec default; read the arm's connector version above and that connector.yaml to know what it was)"
 else
   if [ -z "$delay" ]; then
     echo "CONDUIT_BATCH_DELAY is empty with an explicit size; refusing to write a provenance line" >&2

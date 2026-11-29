@@ -9,9 +9,10 @@
 #
 # The line must not claim the opposite either. With no sdk.batch.* in the
 # pipeline, resolveDestinationBatching falls back to each connector spec's own
-# default, so the effective setting is per-destination: file (1000/100ms) and s3
-# (1000/1s) batch, postgres and kafka do not. "harness-unset" is the only honest
-# word for what the harness knows.
+# default, so the effective setting is per-destination AND moves with the
+# connector version. "harness-unset" plus a pointer to the connector spec is the
+# only thing that stays true; an enumeration of connectors is wrong the moment
+# one of them ships a new default.
 #
 # Usage: test-batching-provenance.sh   (exits non-zero on failure)
 set -uo pipefail
@@ -64,6 +65,13 @@ want_line "shipped default marks the delay n/a" default 100ms "conduit_batch_del
 want_line "shipped default says the delay was never applied" default 100ms "never applied"
 want_line "shipped default calls batching harness-unset" default 100ms "destination_batching harness-unset"
 want_line "shipped default names the connector-spec fallback" default 100ms "connector spec default"
+
+# It must not enumerate connectors: the per-connector answer moves with the
+# connector version (conduit-connector-postgres#477 and
+# conduit-connector-kafka#351 add defaults where there were none), and an
+# enumeration baked into a provenance line is wrong the moment one of them ships.
+reject_line "shipped default does not enumerate connectors" default 100ms "postgres and kafka do not"
+reject_line "shipped default does not name per-connector values" default 100ms "s3 1000/1s"
 want_line "shipped default still records the size" default 100ms "conduit_batch_size default"
 
 # It must NOT claim batching was off: with no sdk.batch.* the file and s3
