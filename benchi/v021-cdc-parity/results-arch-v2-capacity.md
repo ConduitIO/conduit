@@ -72,25 +72,44 @@ delivers 158,772/s with lag growing, so it is now measuring itself.
 its end in all twelve), which is what makes each number a capacity rather than
 a sustained rate.
 
-### What is missing from these artifacts
+### The loader-side check
 
-**The loader-side half of the check is not in this data.** Every `loader.log` in
-every run directory here is empty — all 152 of them — so the loader's own
-statement of what it achieved, and any `UNDERRUN` line declaring that the
-loader rather than the arm was the limiter, was never captured. The cause is a
-harness defect, not a loader failure: benchi creates, destroys and recreates
-the loader container during an arm, and the capture waited for the container
-name once and streamed once, so it attached to an incarnation that was
-immediately removed. Fixed separately; these runs predate the fix.
+benchi records the loader's own view of each round, prefixed with its container
+name, in `<round>/<pipeline>/infra_postgres.log` — the loader is a service of
+the compose project `bench.yml` registers as the `postgres` infrastructure
+entry, so benchi files it under that entry's name. At 175,000 ops/s offered it
+reports delivering the offered rate with no `UNDERRUN`:
 
-The arm numbers do not depend on it. They come from ground-truth destination
-counts, the ceiling is a measured arm of its own, and the lag columns above
-independently show every arm falling behind rather than being starved — three
-facts that each contradict a loader-limited reading. But the ceiling rule asks
-for two independent checks and this data carries one, so treat the
-admissibility verdict as resting on the ceiling arm and the lag, and re-measure
-with the capture fixed before any of these rates is published outside the
-repository.
+```text
+cdcparity-loader | loader: offered=175000 ops/s writers=8 tables=1 payload=64 bytes batch=1000/writer
+cdcparity-loader | loader: 174800 ops/s (target 175000), total 874000
+cdcparity-loader | loader: 175000 ops/s (target 175000), total 1749000
+```
+
+So the arms were offered what this document says they were offered, which is
+the second of the two independent checks the ceiling rule asks for: the first
+is the ceiling arm, the second is the loader stating it was not itself the
+limiter.
+
+The ceiling arm's own lines are worth reading directly, because the ceiling is
+not flat:
+
+```text
+cdcparity-loader | loader: 732002 ops/s (unbounded), total 3660000
+cdcparity-loader | loader: 665800 ops/s (unbounded), total 6989000
+cdcparity-loader | loader: 604400 ops/s (unbounded), total 10011000
+cdcparity-loader | loader: 566800 ops/s (unbounded), total 12845000
+```
+
+Flat out, the loader starts near 732k ops/s and decays toward the 537,136 ops/s
+median reported above as the table fills and the WAL backs up. The median over
+the measured window is therefore a conservative ceiling, not a peak: the
+headroom above every arm is at least what the table states.
+
+The `loader.log` files in these directories are empty. They are the output of a
+`docker logs` capture in `run.sh` that duplicated what benchi already wrote and
+never worked; it has been removed. No data is missing — it is in
+`infra_postgres.log`.
 
 ## Arms
 
