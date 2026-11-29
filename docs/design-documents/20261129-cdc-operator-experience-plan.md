@@ -165,9 +165,11 @@ one: `ROADMAP.md:519` puts Kafka Connect REST pause/resume compatibility in v0.2
 arch-v2 flip's own schedule now depends on performance work whose priority dropped — the
 in-process destination-batching cliff in
 `20261129-funnel-flush-on-idle-and-the-ack-floor.md` turns out to describe a regime **no published
-arch-v2 AWS run was ever in** (every one of them sets no `sdk.batch.*`, so
-`funnel.batchingEnabled()` is false and `destination_batch.go` is off the path entirely; see that
-document's comment thread and `scripts/batching-provenance.sh`).
+arch-v2 AWS run was ever in**. Its cliff needs a flush threshold _above_ the source's read size;
+the file and s3 arms ran a 1000-row threshold (from their connector specs' own defaults, which
+`resolveDestinationBatching` falls back to) against reads of about the same size, and the
+postgres and kafka arms did not batch at all. See that document's comment thread and
+`scripts/batching-provenance.sh`.
 
 So the decision is: **G6 is deferred on its own schedule, not behind the flip.** The
 `STOPPED_REASON_PAUSED` shape is what makes that safe — it needs no new persisted status value, so
