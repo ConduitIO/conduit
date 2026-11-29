@@ -24,8 +24,12 @@ fail() { echo "FAIL: $*" >&2; fails=$((fails + 1)); }
 # same way the one in run-aws.sh did.
 tunables=$(grep -ohE '\$\{[A-Z_]+:-' run.sh | sed -E 's/^\$\{//; s/:-$//' | sort -u)
 
-# Properties of the box, not of the run. run-aws.sh must drop these.
-internal="BENCHI OUT IOSTAT_PID VMSTAT_PID"
+# Properties of the box, or values run.sh DERIVES from a tunable it was given.
+# run-aws.sh must drop both kinds. Read out of run-aws.sh's own
+# RUN_SH_INTERNAL rather than copied here: a second hardcoded list is how the
+# forwarded list drifted in the first place (#3416).
+internal=$(sed -n 's/^RUN_SH_INTERNAL=(\(.*\))$/\1/p' run-aws.sh)
+[ -n "$internal" ] || { echo "FAIL: cannot read RUN_SH_INTERNAL out of run-aws.sh" >&2; exit 1; }
 
 # Set every tunable to a recognisable value, including the internal ones, so the
 # test can tell "forwarded" from "dropped" for each.

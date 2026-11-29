@@ -92,6 +92,20 @@ export LOADER_SLOT_TIMEOUT=${LOADER_SLOT_TIMEOUT:-600s}
 # loader-ceiling run with the same value to prove it.
 export LOADER_WRITERS=${LOADER_WRITERS:-1}
 
+# Go runtime knobs for the Conduit arms only, assembled and VALIDATED by
+# scripts/go-env.sh — see its header for why a bad value must refuse rather
+# than pass through. Empty at the shipped default, and empty means GOGC and
+# GOMEMLIMIT are not set in the container at all.
+#
+# Derived, never forwarded: run-aws.sh lists CONDUIT_GO_ENV as internal and
+# forwards CONDUIT_GOGC/CONDUIT_GOMEMLIMIT instead, so the derivation happens
+# once, on the box that runs the benchmark.
+export CONDUIT_GOGC=${CONDUIT_GOGC:-}
+export CONDUIT_GOMEMLIMIT=${CONDUIT_GOMEMLIMIT:-}
+# A refusal inside the command substitution fails the assignment, and run.sh's
+# `set -e` then stops the run with go-env.sh's message on stderr.
+export CONDUIT_GO_ENV="$(bash scripts/go-env.sh assignments)"
+
 # Regenerate the N-dependent artifacts (pipelines/conduit.yml,
 # pipelines/conduit-pg.yml, pipelines/conduit-s3.yml, pipelines/conduit-kafka.yml,
 # infra/init.sql) for the TABLES / CONDUIT_BATCH_SIZE above.
@@ -194,6 +208,7 @@ echo "==> recording environment"
   echo "conduit_engine $CONDUIT_ENGINE (args: ${CONDUIT_ENGINE_ARGS:-<none, shipped default>})"
   echo "conduit_log_args ${CONDUIT_LOG_ARGS:-<none: shipped info/text logging>}"
   echo "conduit_avro logrepl.withAvroSchema=${CONDUIT_AVRO} (default = not set = shipped)"
+  bash scripts/go-env.sh provenance
   echo "snapshot_mode never (a WORKLOAD choice, not a default)"
   echo "conduit_connectors $(grep -E 'conduit-connector-(postgres|s3|file|kafka|sdk) ' ../../go.mod | awk '{print $1"@"$2}' | tr '\n' ' ')"
   echo "kernel $(uname -r) cpus=$(nproc) mem_kb=$(awk '/MemTotal/{print $2}' /proc/meminfo)"
