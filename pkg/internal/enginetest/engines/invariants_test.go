@@ -17,6 +17,7 @@ package engines_test
 import (
 	"context"
 	"fmt"
+	"os"
 	"testing"
 	"time"
 
@@ -47,10 +48,48 @@ func eachEngine(t *testing.T, fn func(t *testing.T, eng engines.Engine)) {
 	}
 }
 
+// forceDestBatchDelay makes every topology in this suite use the engine's
+// destination batching, so the whole invariant suite runs against
+// funnel/destination_batch.go instead of only the synchronous task. It is an
+// env knob rather than a second matrix dimension because it doubles the suite's
+// runtime; CI runs the suite once each way.
+//
+// This path had NO coverage from this suite: engines/v2.go called
+// funnel.NewDestinationTask unconditionally, so the buffered, pipelined code —
+// which carries Invariant 1's enforcement site for batched writes — was never
+// reached by an invariant test or a benchmark.
+var forceDestBatchDelay = func() time.Duration {
+	v := os.Getenv("ENGINETEST_DEST_BATCH_DELAY")
+	if v == "" {
+		return 0
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		// Fail closed and loudly: a typo must not silently run the suite on the
+		// path it was meant to leave.
+		panic("ENGINETEST_DEST_BATCH_DELAY is not a duration: " + v)
+	}
+	return d
+}()
+
+// skipIfForcedDestBatching opts a test out of the forced-batching pass, for the
+// few whose fixtures encode the SYNCHRONOUS call pattern rather than a
+// behaviour. Each caller states which assumption breaks. It is deliberately
+// explicit: a blanket skip would hide the tests worth running.
+func skipIfForcedDestBatching(t *testing.T, why string) {
+	t.Helper()
+	if forceDestBatchDelay > 0 {
+		t.Skip("not meaningful with ENGINETEST_DEST_BATCH_DELAY set: " + why)
+	}
+}
+
 // start runs the topology and guarantees the pipeline is killed and joined when
 // the test ends, so a failed assertion cannot leak goroutines into the next test.
 func start(t *testing.T, ctx context.Context, eng engines.Engine, topo engines.Topology) engines.Run {
 	t.Helper()
+	if forceDestBatchDelay > 0 && topo.DestBatchSize == 0 && topo.DestBatchDelay == 0 {
+		topo.DestBatchDelay = forceDestBatchDelay
+	}
 	run, err := eng.Start(ctx, topo)
 	if err != nil {
 		t.Fatalf("start %s: %v", eng.Name(), err)
@@ -151,6 +190,10 @@ func TestInvariant1_FailedWriteIsNeverAcked(t *testing.T) {
 	eachEngine(t, func(t *testing.T, eng engines.Engine) {
 		is := is.New(t)
 		ctx := testCtx(t)
+
+		skipIfForcedDestBatching(t, "the WriteHook fails the 4th Write CALL, and "+
+			"engine batching coalesces reads into fewer Writes, so that call may "+
+			"never happen")
 
 		errWrite := cerrors.New("destination unavailable")
 		ledger := enginetest.NewLedger().Require("dst").DLQ("dlq")
@@ -525,6 +568,10 @@ func TestMemoryBound_RecordsInFlightWithWithheldAcks(t *testing.T) {
 		}
 		is := is.New(t)
 		ctx := testCtx(t)
+
+		skipIfForcedDestBatching(t, "it asserts exactly ONE source read before any "+
+			"ack, which is the synchronous task's contract; the batching task reads "+
+			"ahead on purpose, bounded by maxInFlightFlushes")
 
 		src := enginetest.NewSource(enginetest.SourceConfig{ID: "src", BatchSize: batch, Discard: true})
 		dst := enginetest.NewDestination(enginetest.DestinationConfig{ID: "dst", Discard: true})

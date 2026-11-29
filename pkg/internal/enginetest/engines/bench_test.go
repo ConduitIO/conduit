@@ -41,6 +41,11 @@ type benchShape struct {
 	dests   int
 	src     enginetest.SourceConfig
 	dst     enginetest.DestinationConfig
+	// engineBatchSize and engineBatchDelay configure the ENGINE's destination
+	// batching (funnel/destination_batch.go on arch-v2), not the destination
+	// fake's own. Both zero keeps the synchronous task.
+	engineBatchSize  int
+	engineBatchDelay time.Duration
 	// skip lists engines that cannot run the shape, with the reason.
 	skip map[string]string
 }
@@ -73,6 +78,33 @@ var benchShapes = []benchShape{
 		name: "1x1-destbatch100", records: 10_000, sources: 1, dests: 1,
 		src: enginetest.SourceConfig{BatchSize: 100},
 		dst: enginetest.DestinationConfig{Batching: enginetest.Batching{Size: 100, Delay: 10 * time.Millisecond}},
+	},
+	{
+		// EXPERIMENT: the v0.21 CDC-parity configuration, which is what the
+		// published numbers are measured with: the engine's own destination
+		// batching at the funnel's 3000 default with a 100ms delay
+		// (sdk.batch.delay=100ms in the harness), source reads smaller than that
+		// threshold, and a write+ack that costs real time.
+		name: "1x1-parity-enginebatch", records: 20_000, sources: 1, dests: 1,
+		src:              enginetest.SourceConfig{BatchSize: 1000},
+		dst:              enginetest.DestinationConfig{AckLatency: time.Millisecond},
+		engineBatchDelay: 100 * time.Millisecond,
+	},
+	{
+		// The same, but with the flush threshold set to the source's read size,
+		// so every read triggers a size flush and the delay never decides.
+		name: "1x1-parity-sizematched", records: 20_000, sources: 1, dests: 1,
+		src:              enginetest.SourceConfig{BatchSize: 1000},
+		dst:              enginetest.DestinationConfig{AckLatency: time.Millisecond},
+		engineBatchSize:  1000,
+		engineBatchDelay: 100 * time.Millisecond,
+	},
+	{
+		// The same shape with NO engine-side batching, which is the only path
+		// every other shape in this file exercises.
+		name: "1x1-parity-nobatch", records: 20_000, sources: 1, dests: 1,
+		src: enginetest.SourceConfig{BatchSize: 1000},
+		dst: enginetest.DestinationConfig{AckLatency: time.Millisecond},
 	},
 }
 
@@ -150,5 +182,7 @@ func (s benchShape) topology() engines.Topology {
 	t.DLQ = func(id string) *enginetest.Destination {
 		return enginetest.NewDestination(enginetest.DestinationConfig{ID: "dlq-" + id, Discard: true})
 	}
+	t.DestBatchSize = s.engineBatchSize
+	t.DestBatchDelay = s.engineBatchDelay
 	return t
 }
