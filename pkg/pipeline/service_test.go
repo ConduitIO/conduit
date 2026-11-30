@@ -449,3 +449,48 @@ func TestService_UpdateInvalidConfig(t *testing.T) {
 	is.Equal(ce.Code.Reason(), CodePipelineNameMissing.Reason())
 	is.True(ce.Suggestion != "") // with a suggested fix
 }
+
+func TestService_UpdateDLQ_InvalidConfig(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	logger := log.Nop()
+	db := &inmemory.DB{}
+
+	service := NewService(logger, db)
+	instance, err := service.Create(ctx, uuid.NewString(), Config{Name: "test-pipeline"}, ProvisionTypeAPI)
+	is.NoErr(err)
+
+	testCases := []struct {
+		name string
+		dlq  DLQ
+	}{{
+		name: "plugin missing",
+		dlq:  DLQ{Plugin: "", WindowSize: 1, WindowNackThreshold: 0},
+	}, {
+		name: "negative window size",
+		dlq:  DLQ{Plugin: "builtin:file", WindowSize: -1, WindowNackThreshold: 0},
+	}, {
+		name: "negative window nack threshold",
+		dlq:  DLQ{Plugin: "builtin:file", WindowSize: 1, WindowNackThreshold: -1},
+	}, {
+		name: "window nack threshold equal to window size",
+		dlq:  DLQ{Plugin: "builtin:file", WindowSize: 2, WindowNackThreshold: 2},
+	}, {
+		name: "window nack threshold over window size",
+		dlq:  DLQ{Plugin: "builtin:file", WindowSize: 2, WindowNackThreshold: 3},
+	}}
+
+	for _, tt := range testCases {
+		t.Run(tt.name, func(t *testing.T) {
+			is := is.New(t)
+
+			got, err := service.UpdateDLQ(ctx, instance.ID, tt.dlq)
+			is.True(cerrors.Is(err, ErrInvalidDLQConfig))
+			is.Equal(got, nil)
+
+			stored, err := service.Get(ctx, instance.ID)
+			is.NoErr(err)
+			is.Equal(stored.DLQ, DefaultDLQ) // invalid config is not applied
+		})
+	}
+}
