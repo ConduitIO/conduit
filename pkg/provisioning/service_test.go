@@ -193,8 +193,8 @@ func TestService_Init_Update(t *testing.T) {
 	pipelineService.EXPECT().Update(anyCtx, p1.P1.ID, p1.P1.Config).Return(oldPipelineInstance, nil)
 	pipelineService.EXPECT().UpdateDLQ(anyCtx, p1.P1.ID, p1.P1.DLQ)
 	connService.EXPECT().Update(anyCtx, p1.P1C1.ID, p1.P1C1.Plugin, p1.P1C1.Config).Return(oldConnector1Instance, nil)
-	procService.EXPECT().Update(anyCtx, p1.P1C2P1.ID, p1.P1C2P1.Plugin, p1.P1C2P1.Config)
-	procService.EXPECT().Update(anyCtx, p1.P1P1.ID, p1.P1P1.Plugin, p1.P1P1.Config)
+	procService.EXPECT().UpdateWhileRunning(anyCtx, p1.P1C2P1.ID, p1.P1C2P1.Plugin, p1.P1C2P1.Config)
+	procService.EXPECT().UpdateWhileRunning(anyCtx, p1.P1P1.ID, p1.P1P1.Plugin, p1.P1P1.Config)
 
 	// start pipeline
 	lifecycleService.EXPECT().Start(anyCtx, p1.P1.ID)
@@ -316,13 +316,13 @@ func TestService_Init_RollbackUpdate(t *testing.T) {
 	pipelineService.EXPECT().Update(anyCtx, p1.P1.ID, p1.P1.Config).Return(oldPipelineInstance, nil)
 	pipelineService.EXPECT().UpdateDLQ(anyCtx, p1.P1.ID, p1.P1.DLQ)
 	connService.EXPECT().Update(anyCtx, p1.P1C1.ID, p1.P1C1.Plugin, p1.P1C1.Config).Return(oldConnector1Instance, nil)
-	procService.EXPECT().Update(anyCtx, p1.P1C2P1.ID, p1.P1C2P1.Plugin, p1.P1C2P1.Config)
+	procService.EXPECT().UpdateWhileRunning(anyCtx, p1.P1C2P1.ID, p1.P1C2P1.Plugin, p1.P1C2P1.Config)
 	wantErr := cerrors.New("err")
-	procService.EXPECT().Update(anyCtx, p1.P1P1.ID, p1.P1P1.Plugin, p1.P1P1.Config).Return(nil, wantErr) // fails
+	procService.EXPECT().UpdateWhileRunning(anyCtx, p1.P1P1.ID, p1.P1P1.Plugin, p1.P1P1.Config).Return(nil, wantErr) // fails
 
 	// rollback changes
-	procService.EXPECT().Update(anyCtx, oldPipelineProcessorInstance.ID, oldPipelineProcessorInstance.Plugin, oldPipelineProcessorInstance.Config)
-	procService.EXPECT().Update(anyCtx, oldConnectorProcessorInstance.ID, oldPipelineProcessorInstance.Plugin, oldConnectorProcessorInstance.Config)
+	procService.EXPECT().UpdateWhileRunning(anyCtx, oldPipelineProcessorInstance.ID, oldPipelineProcessorInstance.Plugin, oldPipelineProcessorInstance.Config)
+	procService.EXPECT().UpdateWhileRunning(anyCtx, oldConnectorProcessorInstance.ID, oldPipelineProcessorInstance.Plugin, oldConnectorProcessorInstance.Config)
 	connService.EXPECT().Update(anyCtx, oldConnector1Instance.ID, oldConnector1Instance.Plugin, oldConnector1Instance.Config).Return(oldConnector1Instance, nil)
 	pipelineService.EXPECT().Update(anyCtx, oldPipelineInstance.ID, oldPipelineInstance.Config).Return(oldPipelineInstance, nil)
 	pipelineService.EXPECT().UpdateDLQ(anyCtx, oldPipelineInstance.ID, oldPipelineInstance.DLQ)
@@ -469,10 +469,12 @@ func TestService_Delete(t *testing.T) {
 
 	// export pipeline
 	pipelineService.EXPECT().Get(anyCtx, oldPipelineInstance.ID).Return(oldPipelineInstance, nil).Times(2)
-	connService.EXPECT().Get(anyCtx, oldConnector1Instance.ID).Return(oldConnector1Instance, nil)
-	connService.EXPECT().Get(anyCtx, oldConnector2Instance.ID).Return(oldConnector2Instance, nil)
-	procService.EXPECT().Get(anyCtx, oldConnectorProcessorInstance.ID).Return(oldConnectorProcessorInstance, nil)
-	procService.EXPECT().Get(anyCtx, oldPipelineProcessorInstance.ID).Return(oldPipelineProcessorInstance, nil)
+	// (and the delete action reads each connector once more, to keep the
+	// instance for its rollback, #3137 — and each processor likewise, #3370)
+	connService.EXPECT().Get(anyCtx, oldConnector1Instance.ID).Return(oldConnector1Instance, nil).Times(2)
+	connService.EXPECT().Get(anyCtx, oldConnector2Instance.ID).Return(oldConnector2Instance, nil).Times(2)
+	procService.EXPECT().Get(anyCtx, oldConnectorProcessorInstance.ID).Return(oldConnectorProcessorInstance, nil).Times(2)
+	procService.EXPECT().Get(anyCtx, oldPipelineProcessorInstance.ID).Return(oldPipelineProcessorInstance, nil).Times(2)
 	// delete pipeline
 	pipelineService.EXPECT().Delete(anyCtx, oldPipelineInstance.ID).Return(nil)
 	connService.EXPECT().Delete(anyCtx, oldConnector1Instance.ID, plugService).Return(nil)
@@ -521,7 +523,8 @@ func TestService_IntegrationTestServices(t *testing.T) {
 	)
 
 	plService := pipeline.NewService(logger, db)
-	connService := connector.NewService(logger, db, connector.NewPersister(logger, db, time.Second, 3))
+	persister := connector.NewPersister(logger, db, time.Second, 3)
+	connService := connector.NewService(logger, db, persister)
 	procService := processor.NewService(logger, db, procPluginService)
 
 	errRecoveryCfg := &lifecycle.ErrRecoveryCfg{
@@ -533,6 +536,16 @@ func TestService_IntegrationTestServices(t *testing.T) {
 	}
 	lifecycleService := lifecycle.NewService(logger, errRecoveryCfg, connService, procService, connPluginService, plService)
 
+	// Stop the pipelines and drain the persister before the db.Close cleanup
+	// registered above runs (t.Cleanup is LIFO, so this one runs first). A
+	// flush goroutine committing to badger after the store is closed panics
+	// with "send on closed channel" (#3103, invariants 5 and 7).
+	t.Cleanup(func() {
+		lifecycleService.StopAll(context.Background(), pipeline.ErrGracefulShutdown)
+		_ = lifecycleService.Wait(30 * time.Second)
+		persister.Wait()
+	})
+
 	// create destination file
 	destFile := "./test/dest-file.txt"
 	_, err = os.Create(destFile)
@@ -540,14 +553,49 @@ func TestService_IntegrationTestServices(t *testing.T) {
 	t.Cleanup(func() {
 		err := os.Remove(destFile)
 		is.NoErr(err)
+		// builtin:file v0.13.0 keeps the committed length next to the output.
+		err = os.Remove(destFile + ".committed")
+		if !os.IsNotExist(err) {
+			is.NoErr(err)
+		}
+	})
+
+	// create DLQ file (the running pipeline's DLQ is builtin:file; its Open
+	// appends to an existing file)
+	dlqFile := "./test/dlq-file.txt"
+	_, err = os.Create(dlqFile)
+	is.NoErr(err)
+	t.Cleanup(func() {
+		err := os.Remove(dlqFile)
+		is.NoErr(err)
+		// builtin:file v0.13.0 keeps the committed length next to the output.
+		err = os.Remove(dlqFile + ".committed")
+		if !os.IsNotExist(err) {
+			is.NoErr(err)
+		}
 	})
 
 	service := NewService(db, logger, plService, connService, procService, connPluginService, lifecycleService, "./test/pipelines4-integration-test")
 	err = service.Init(context.Background())
 	is.NoErr(err)
 
-	// give the pipeline time to run through
-	time.Sleep(1 * time.Second)
+	// Wait until the running pipeline (p4.P1) has actually delivered records to
+	// its destination file before asserting, rather than racing a fixed 1s
+	// sleep. This is the condition the final assertion (destFile is non-empty)
+	// depends on, and by the time records are written P1 has reached
+	// StatusRunning, so all the status/config assertions below become
+	// deterministic. A fixed sleep flaked under CI load.
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		data, readErr := os.ReadFile(destFile)
+		if readErr == nil && len(data) != 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for records to be written to %s", destFile)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 
 	// checking pipelines
 	pipelines := []*pipeline.Instance{p4.P1, p4.P2, p4.P3}

@@ -26,13 +26,14 @@ import (
 	sdk "github.com/conduitio/conduit-processor-sdk"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/log"
+	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/internal/errsafe"
 	"github.com/goccy/go-json"
 )
 
 type openCDCConfig struct {
 	// Field is a reference to the field that contains the OpenCDC record.
 	//
-	// For more information about the format, see [Referencing fields](https://conduit.io/docs/using/processors/referencing-fields).
+	// For more information about the format, see [Referencing fields](https://conduitdata.io/docs/using/processors/referencing-fields).
 	Field string `json:"field" default:".Payload.After"`
 }
 
@@ -50,12 +51,12 @@ func NewOpenCDCProcessor(logger log.CtxLogger) *OpenCDCProcessor {
 func (u *OpenCDCProcessor) Specification() (sdk.Specification, error) {
 	return sdk.Specification{
 		Name:    "unwrap.opencdc",
-		Summary: "Unwraps an [OpenCDC record](https://conduit.io/docs/using/opencdc-record) saved in one of the record's fields.",
+		Summary: "Unwraps an [OpenCDC record](https://conduitdata.io/docs/using/opencdc-record) saved in one of the record's fields.",
 		Description: `The ` + "`unwrap.opencdc`" + ` processor is useful in situations where a record goes through intermediate
-systems before being written to a final destination. In these cases, the original [OpenCDC record](https://conduit.io/docs/using/opencdc-record) is part of the payload
+systems before being written to a final destination. In these cases, the original [OpenCDC record](https://conduitdata.io/docs/using/opencdc-record) is part of the payload
 read from the intermediate system and needs to be unwrapped before being written.
 
-Note: if the wrapped [OpenCDC record](https://conduit.io/docs/using/opencdc-record) is not in a structured data field, then it's assumed that it's stored in JSON format.`,
+Note: if the wrapped [OpenCDC record](https://conduitdata.io/docs/using/opencdc-record) is not in a structured data field, then it's assumed that it's stored in JSON format.`,
 		Version:    "v0.1.0",
 		Author:     "Meroxa, Inc.",
 		Parameters: openCDCConfig{}.Parameters(),
@@ -102,12 +103,12 @@ func (u *OpenCDCProcessor) processRecord(rec opencdc.Record) (sdk.ProcessedRecor
 	case opencdc.RawData:
 		// unmarshal raw data to structured
 		if err := json.Unmarshal(v.Bytes(), &data); err != nil {
-			return nil, cerrors.Errorf("failed to unmarshal raw data as JSON: %w", err)
+			return nil, cerrors.Errorf("failed to unmarshal raw data as JSON: %w", errsafe.Sanitize(err))
 		}
 	case string:
 		// unmarshal raw data to structured
 		if err := json.Unmarshal([]byte(v), &data); err != nil {
-			return nil, cerrors.Errorf("failed to unmarshal raw data as JSON: %w", err)
+			return nil, cerrors.Errorf("failed to unmarshal raw data as JSON: %w", errsafe.Sanitize(err))
 		}
 	case opencdc.StructuredData:
 		data = v
@@ -170,7 +171,7 @@ func (u *OpenCDCProcessor) unmarshalOperation(structData opencdc.StructuredData)
 		operation = opType
 	case string:
 		if err := operation.UnmarshalText([]byte(opType)); err != nil {
-			return operation, cerrors.Errorf("invalid operation %q", opType)
+			return operation, cerrors.Errorf("invalid operation (a %d byte value that is not a known operation)", len(opType))
 		}
 	default:
 		return operation, cerrors.Errorf("expected a opencdc.Operation or a string, got %T", opType)
@@ -221,7 +222,7 @@ func (u *OpenCDCProcessor) convertData(m map[string]interface{}, key string) (op
 		decoded := make([]byte, base64.StdEncoding.DecodedLen(len(d)))
 		n, err := base64.StdEncoding.Decode(decoded, []byte(d))
 		if err != nil {
-			return nil, cerrors.Errorf("couldn't decode payload %s: %w", err, key)
+			return nil, cerrors.Errorf("couldn't decode payload: %w", err)
 		}
 		return opencdc.RawData(decoded[:n]), nil
 	default:

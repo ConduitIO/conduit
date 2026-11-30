@@ -20,15 +20,67 @@ import (
 	"time"
 
 	"github.com/conduitio/conduit-commons/cchan"
+	"github.com/conduitio/conduit-commons/config"
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-processor-sdk"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/inspector"
+	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/custom"
+	"github.com/conduitio/conduit/pkg/plugin/processor/egress"
 	"github.com/conduitio/conduit/pkg/plugin/processor/mock"
 	"github.com/matryer/is"
 	"go.uber.org/mock/gomock"
 )
+
+// TestRunnableProcessor_Open_StripsHostReservedEgressKeys is the regression test
+// for the bug the engine-level RAG template e2e surfaced: the host-reserved
+// sdk.egress.* config keys (consumed host-side by Service.resolveEgressPolicy)
+// were passed through to the guest's Configure, where a standalone processor
+// that strictly validates its declared parameters rejected them as
+// "unrecognized parameter" — so no pipeline could opt a WASM processor into
+// egress via YAML. Open must strip the sdk.egress.* namespace from the settings
+// handed to Configure while leaving the instance's own Settings (and every
+// non-reserved key) intact.
+func TestRunnableProcessor_Open_StripsHostReservedEgressKeys(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+
+	inst := &Instance{
+		Config: Config{
+			Settings: config.Config{
+				"model":                    "nomic-embed-text",
+				egress.ConfigKeyAllow:      "http://127.0.0.1:11434",
+				egress.ConfigKeyTimeout:    "30s",
+				egress.ConfigKeySecretRefs: "openai-key",
+			},
+		},
+	}
+
+	var gotSettings config.Config
+	proc := mock.NewProcessor(gomock.NewController(t))
+	proc.EXPECT().
+		Configure(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ context.Context, s config.Config) error {
+			gotSettings = s
+			return nil
+		})
+	proc.EXPECT().Open(gomock.Any()).Return(nil)
+
+	underTest := newRunnableProcessor(proc, nil, inst)
+	is.NoErr(underTest.Open(ctx))
+
+	// No host-reserved sdk.egress.* key reaches the guest.
+	for _, k := range []string{egress.ConfigKeyAllow, egress.ConfigKeyTimeout, egress.ConfigKeySecretRefs} {
+		_, present := gotSettings[k]
+		is.True(!present)
+	}
+	// Non-reserved settings are preserved.
+	is.Equal(gotSettings["model"], "nomic-embed-text")
+	// The instance's own Settings are untouched — resolveEgressPolicy reads them.
+	_, instanceStillHasAllow := inst.Config.Settings[egress.ConfigKeyAllow]
+	is.True(instanceStillHasAllow)
+}
 
 func TestRunnableProcessor_Open(t *testing.T) {
 	ctx := context.Background()
@@ -314,9 +366,8 @@ func TestRunnableProcessor_Process_ConditionError(t *testing.T) {
 	gotRec, gotErr := gotRecs[0].(sdk.ErrorRecord)
 	is.True(gotErr)
 	is.Equal(
-		"failed evaluating condition: error converting the condition go-template output to boolean, "+
-			"strconv.ParseBool: parsing \"junk\": invalid syntax: strconv.ParseBool: parsing \"junk\": "+
-			"invalid syntax",
+		"failed evaluating condition: error converting the condition go-template output to boolean: "+
+			"the output is not a boolean",
 		gotRec.Error.Error(),
 	)
 }
@@ -366,6 +417,49 @@ func TestRunnableProcessor_Process_Batch(t *testing.T) {
 	defer underTest.Close()
 
 	is.Equal(wantRecs, gotRecs)
+}
+
+// TestRunnableProcessor_Process_IsolatesInputOnError is the regression test for
+// #3153: custom.javascript mutates its input in place and then throws, so the
+// record the engine nacks (and writes to the DLQ) is the half-edited input.
+// The processor invocation boundary must hand the processor a deep copy, so a
+// mutating-then-failing processor leaves the engine's record — and therefore
+// the record the DLQ and sibling branches see — unchanged by construction.
+func TestRunnableProcessor_Process_IsolatesInputOnError(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+
+	js := custom.NewJavascriptProcessor(log.Nop())
+	is.NoErr(js.Configure(ctx, config.Config{"script": `
+		function process(r) {
+			r.Payload.After.nested.x = "half-written";
+			r.Metadata["touched"] = "yes";
+			throw new Error("boom");
+		}`}))
+	is.NoErr(js.Open(ctx))
+	defer func() { _ = js.Teardown(ctx) }()
+
+	underTest := newRunnableProcessor(js, nil, newTestInstance())
+	defer underTest.Close()
+
+	in := opencdc.Record{
+		Position:  opencdc.Position("p1"),
+		Operation: opencdc.OperationCreate,
+		Metadata:  opencdc.Metadata{},
+		Payload: opencdc.Change{After: opencdc.StructuredData{
+			"nested": map[string]any{"x": 1, "items": []any{"a", "b"}},
+		}},
+	}
+	before := in.Clone()
+
+	out := underTest.Process(ctx, []opencdc.Record{in})
+
+	_, ok := out[0].(sdk.ErrorRecord)
+	is.True(ok) // the script threw, so the processor returns an ErrorRecord
+
+	// Invariant 6: the input record the engine holds — what it nacks to the DLQ —
+	// is unchanged; the processor only ever saw a deep copy.
+	is.Equal(before, in)
 }
 
 func newTestInstance() *Instance {

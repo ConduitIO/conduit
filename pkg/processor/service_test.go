@@ -17,21 +17,99 @@ package processor
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/conduitio/conduit-commons/database/inmemory"
 	dbmock "github.com/conduitio/conduit-commons/database/mock"
 	sdk "github.com/conduitio/conduit-processor-sdk"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/plugin"
 	proc_plugin "github.com/conduitio/conduit/pkg/plugin/processor"
+	"github.com/conduitio/conduit/pkg/plugin/processor/egress"
 	proc_mock "github.com/conduitio/conduit/pkg/plugin/processor/mock"
 	"github.com/conduitio/conduit/pkg/processor/mock"
 	"github.com/google/uuid"
 	"github.com/matryer/is"
 	"go.uber.org/mock/gomock"
 )
+
+// TestService_resolveEgressPolicy_DefaultDenyAll is the end-to-end proof of the
+// security default: a Service with NO WithEgressCeiling option (the stock engine
+// wiring) has a zero-value/deny-all ceiling, so a processor that explicitly
+// requests egress via sdk.egress.allow still resolves to DenyAll. This closes
+// red-team finding #4 in the safe direction — the default stays fully closed.
+func TestService_resolveEgressPolicy_DefaultDenyAll(t *testing.T) {
+	is := is.New(t)
+	db := &inmemory.DB{}
+	registry := newPluginService(t, map[string]sdk.Processor{})
+
+	// No WithEgressCeiling => egressCeiling is the zero value (Enabled=false).
+	service := NewService(log.Nop(), db, registry)
+
+	inst := &Instance{
+		ID: uuid.NewString(),
+		Config: Config{Settings: map[string]string{
+			egress.ConfigKeyAllow: "api.openai.com", // the pipeline DOES opt in
+		}},
+	}
+
+	eff, err := service.resolveEgressPolicy(inst)
+	is.NoErr(err)
+	is.True(!eff.Enabled) // closed engine ceiling wins: effective policy is deny-all
+}
+
+// TestService_resolveEgressPolicy_EnabledIntersection verifies that an operator
+// ceiling (set via WithEgressCeiling, as runtime.go wires it from config) clamps
+// the per-processor request to the intersection.
+func TestService_resolveEgressPolicy_EnabledIntersection(t *testing.T) {
+	is := is.New(t)
+	db := &inmemory.DB{}
+	registry := newPluginService(t, map[string]sdk.Processor{})
+
+	ceiling := egress.Policy{
+		Enabled: true,
+		Allowlist: []egress.AllowEntry{
+			{Scheme: "https", Host: "api.openai.com", Port: "443"},
+		},
+	}
+	service := NewService(log.Nop(), db, registry, WithEgressCeiling(ceiling))
+
+	inst := &Instance{
+		ID: uuid.NewString(),
+		Config: Config{Settings: map[string]string{
+			egress.ConfigKeyAllow: "api.openai.com, api.voyageai.com", // one in, one out
+		}},
+	}
+
+	eff, err := service.resolveEgressPolicy(inst)
+	is.NoErr(err)
+	is.True(eff.Enabled)
+	is.Equal(len(eff.Allowlist), 1) // intersection: only the in-ceiling host survives
+	is.Equal(eff.Allowlist[0].Host, "api.openai.com")
+}
+
+// TestService_resolveEgressPolicy_MalformedFails verifies a malformed
+// per-processor egress config surfaces as an error (which fails the processor
+// build) rather than silently disabling egress.
+func TestService_resolveEgressPolicy_MalformedFails(t *testing.T) {
+	is := is.New(t)
+	db := &inmemory.DB{}
+	registry := newPluginService(t, map[string]sdk.Processor{})
+	service := NewService(log.Nop(), db, registry, WithEgressCeiling(egress.Policy{Enabled: true}))
+
+	inst := &Instance{
+		ID: uuid.NewString(),
+		Config: Config{Settings: map[string]string{
+			egress.ConfigKeyAllow: "*.evil.com", // wildcard is rejected
+		}},
+	}
+
+	_, err := service.resolveEgressPolicy(inst)
+	is.True(err != nil)
+}
 
 func TestService_Init_Success(t *testing.T) {
 	is := is.New(t)
@@ -155,7 +233,7 @@ func TestService_Init_PluginNotFound(t *testing.T) {
 
 	procGetter := mock.NewPluginService(gomock.NewController(t))
 	procGetter.EXPECT().
-		NewProcessor(gomock.Any(), gomock.Any(), gomock.Any()).
+		NewProcessor(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
 		Return(nil, plugin.ErrPluginNotFound)
 	service := NewService(log.Nop(), db, procGetter)
 
@@ -180,7 +258,7 @@ func TestService_Create_BuilderFail(t *testing.T) {
 
 	procGetter := mock.NewPluginService(gomock.NewController(t))
 	procGetter.EXPECT().
-		NewProcessor(gomock.Any(), gomock.Any(), gomock.Any()).
+		NewProcessor(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
 		Return(nil, wantErr)
 	service := NewService(log.Nop(), db, procGetter)
 
@@ -328,7 +406,11 @@ func TestService_Get_Fail(t *testing.T) {
 	service := NewService(log.Nop(), db, &proc_plugin.PluginService{})
 
 	got, err := service.Get(ctx, "non-existent processor")
-	is.True(cerrors.Is(err, ErrInstanceNotFound)) // expected instance not found error
+	is.True(cerrors.Is(err, ErrInstanceNotFound)) // sentinel still in the chain
+	ce, ok := conduiterr.Get(err)
+	is.True(ok) // now also carries a machine-actionable ConduitError code
+	is.Equal(ce.Code.Reason(), CodeProcessorNotFound.Reason())
+	is.True(ce.Suggestion != "") // with a suggested fix
 	is.Equal(got, nil)
 }
 
@@ -402,6 +484,184 @@ func TestService_Update_Success(t *testing.T) {
 	is.Equal(newProcType, got.Plugin)
 }
 
+// TestService_UpdateWhileRunning_BypassesRunningGuard is the regression test for
+// the live in-place hot-reload bug: Update refuses a RUNNING processor
+// (ErrProcessorRunning), which is exactly the guard that made
+// provisioning.applyInPlace fail before it committed the new config through
+// UpdateWhileRunning instead — so ReconfigureProcessor was never reached and
+// in-place hot-reload never worked. UpdateWhileRunning must bypass that guard (it
+// is paired with an immediate node swap) and commit the config.
+func TestService_UpdateWhileRunning_BypassesRunningGuard(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	db := &inmemory.DB{}
+
+	procType := "processor-type"
+	p := proc_mock.NewProcessor(gomock.NewController(t))
+	p.EXPECT().Teardown(gomock.Any()).Return(nil).AnyTimes()
+	registry := newPluginService(t, map[string]sdk.Processor{procType: p})
+	service := NewService(log.Nop(), db, registry)
+
+	inst, err := service.Create(ctx, uuid.NewString(), procType, Parent{}, Config{}, ProvisionTypeAPI, "")
+	is.NoErr(err)
+	inst.running.Store(true) // as it is inside a running pipeline
+
+	newConfig := Config{Settings: map[string]string{"k": "v"}}
+
+	// Update refuses a running instance — the guard direct API callers rely on.
+	_, err = service.Update(ctx, inst.ID, procType, newConfig)
+	is.True(err != nil)
+	is.True(cerrors.Is(err, ErrProcessorRunning))
+
+	// UpdateWhileRunning bypasses it and commits the new config.
+	got, err := service.UpdateWhileRunning(ctx, inst.ID, procType, newConfig)
+	is.NoErr(err)
+	is.Equal(newConfig, got.Config)
+
+	reread, err := service.Get(ctx, inst.ID)
+	is.NoErr(err)
+	is.Equal(newConfig, reread.Config)
+}
+
+// TestService_MakeRunnableProcessorForReconfigure_BypassesRunningGuard is the
+// regression test for the SECOND running-guard that blocked live in-place
+// hot-reload. MakeRunnableProcessor refuses a RUNNING instance
+// (ErrProcessorRunning) and flips i.running — correct for a fresh pipeline
+// start, but wrong for the reconfigure swap, where the instance legitimately
+// stays running across an open-before-teardown node replacement. Fixing only
+// Update (guard #1, UpdateWhileRunning) was not enough: lifecycle.Reconfigure-
+// Processor then called MakeRunnableProcessor on the still-running instance and
+// got ErrProcessorRunning, so the swap never happened. This guard was invisible
+// to the existing suite because every in-place test mocked ProcessorService.
+// MakeRunnableProcessorForReconfigure must build the runnable WITHOUT the guard
+// and WITHOUT touching i.running (the caller owns the running lifetime).
+func TestService_MakeRunnableProcessorForReconfigure_BypassesRunningGuard(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	db := &inmemory.DB{}
+
+	procType := "processor-type"
+	p := proc_mock.NewProcessor(gomock.NewController(t))
+	p.EXPECT().Teardown(gomock.Any()).Return(nil).AnyTimes()
+	registry := newPluginService(t, map[string]sdk.Processor{procType: p})
+	service := NewService(log.Nop(), db, registry)
+
+	inst, err := service.Create(ctx, uuid.NewString(), procType, Parent{}, Config{}, ProvisionTypeAPI, "")
+	is.NoErr(err)
+	inst.running.Store(true) // as it is inside a running pipeline being reconfigured
+
+	// MakeRunnableProcessor refuses a running instance — the guard the fresh-
+	// start path relies on so two nodes never wrap the same instance.
+	_, err = service.MakeRunnableProcessor(ctx, inst)
+	is.True(err != nil)
+	is.True(cerrors.Is(err, ErrProcessorRunning))
+
+	// MakeRunnableProcessorForReconfigure builds the runnable anyway, for the
+	// live swap, and leaves i.running exactly as it was (the instance stays
+	// running across the swap; the caller does not re-enter the running state).
+	rp, err := service.MakeRunnableProcessorForReconfigure(ctx, inst)
+	is.NoErr(err)
+	is.True(rp != nil)
+	is.True(inst.running.Load()) // unchanged: the swap does not toggle the running flag
+}
+
+// TestReconfigureSwap_KeepsInstanceRunning_GuardsStayArmed is the regression test
+// for the shared-Instance running-flag corruption in the live in-place swap.
+// RunnableProcessor embeds a single *Instance that is SHARED across the two
+// runnables of a swap (the old one and the MakeRunnableProcessorForReconfigure
+// one). The plain Teardown clears that instance's running flag. During a swap the
+// node tears down one runnable while the instance stays running via the other —
+// so the swap must use TeardownForReconfigure, which tears down the plugin WITHOUT
+// clearing running. If it used the plain Teardown, the instance would be marked
+// stopped while still processing records, silently disarming the Update and Delete
+// running-guards for the rest of the pipeline's life (config could then be mutated
+// out from under the live node, or the instance deleted while running).
+func TestReconfigureSwap_KeepsInstanceRunning_GuardsStayArmed(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	db := &inmemory.DB{}
+
+	procType := "processor-type"
+	p := proc_mock.NewProcessor(gomock.NewController(t))
+	p.EXPECT().Teardown(gomock.Any()).Return(nil).AnyTimes()
+	registry := newPluginService(t, map[string]sdk.Processor{procType: p})
+	service := NewService(log.Nop(), db, registry)
+
+	inst, err := service.Create(ctx, uuid.NewString(), procType, Parent{}, Config{}, ProvisionTypeAPI, "")
+	is.NoErr(err)
+
+	// Pipeline start: build the live runnable R1 (sets running=true).
+	r1, err := service.MakeRunnableProcessor(ctx, inst)
+	is.NoErr(err)
+	is.True(inst.running.Load())
+
+	// Reconfigure: build R2 for the SAME instance (does not touch running).
+	r2, err := service.MakeRunnableProcessorForReconfigure(ctx, inst)
+	is.NoErr(err)
+
+	// Successful-swap teardown of the old runnable: the instance stays running via
+	// R2, so running must remain true.
+	is.NoErr(r1.TeardownForReconfigure(ctx))
+	is.True(inst.running.Load()) // regression: the plain Teardown would make this false
+
+	// The real-world consequence: the running-guards must still be armed.
+	_, err = service.Update(ctx, inst.ID, procType, Config{Settings: map[string]string{"k": "v"}})
+	is.True(cerrors.Is(err, ErrProcessorRunning))
+	err = service.Delete(ctx, inst.ID)
+	is.True(cerrors.Is(err, ErrProcessorRunning))
+
+	// Failed-open path variant: tearing down the failed NEW runnable likewise must
+	// not clear running (the old one keeps running).
+	r3, err := service.MakeRunnableProcessorForReconfigure(ctx, inst)
+	is.NoErr(err)
+	is.NoErr(r3.TeardownForReconfigure(ctx))
+	is.True(inst.running.Load())
+
+	// A real pipeline stop tears down the node's current processor (R2) via the
+	// plain Teardown, which clears running and re-arms ordinary Update/Delete.
+	is.NoErr(r2.Teardown(ctx))
+	is.True(!inst.running.Load())
+	_, err = service.Update(ctx, inst.ID, procType, Config{Settings: map[string]string{"k": "v2"}})
+	is.NoErr(err) // now allowed: the instance is genuinely stopped
+}
+
+// TestService_RunningFlag_ConcurrentUpdateAndTeardown_NoRace pins the
+// synchronization of Instance.running: it is read on the API goroutine (Update's
+// guard) and written on the pipeline's Run goroutine (Teardown at stop). With a
+// plain bool this is a data race the -race detector fails on; running is an
+// atomic.Bool so this is race-free. Run with -race for it to be meaningful.
+func TestService_RunningFlag_ConcurrentUpdateAndTeardown_NoRace(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	db := &inmemory.DB{}
+
+	procType := "processor-type"
+	p := proc_mock.NewProcessor(gomock.NewController(t))
+	p.EXPECT().Teardown(gomock.Any()).Return(nil).AnyTimes()
+	registry := newPluginService(t, map[string]sdk.Processor{procType: p})
+	service := NewService(log.Nop(), db, registry)
+
+	inst, err := service.Create(ctx, uuid.NewString(), procType, Parent{}, Config{}, ProvisionTypeAPI, "")
+	is.NoErr(err)
+	proc, err := service.MakeRunnableProcessor(ctx, inst) // running = true
+	is.NoErr(err)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			// Reads inst.running via the guard; return value is irrelevant here.
+			_, _ = service.Update(ctx, inst.ID, procType, Config{})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		_ = proc.Teardown(ctx) // writes inst.running
+	}()
+	wg.Wait()
+}
+
 func TestService_Update_NonExistentProcessor(t *testing.T) {
 	is := is.New(t)
 	ctx := context.Background()
@@ -441,7 +701,7 @@ func newPluginService(t *testing.T, processors map[string]sdk.Processor) *mock.P
 	pg := mock.NewPluginService(gomock.NewController(t))
 	for name, proc := range processors {
 		pg.EXPECT().
-			NewProcessor(gomock.Any(), name, gomock.Any()).AnyTimes().
+			NewProcessor(gomock.Any(), name, gomock.Any(), gomock.Any()).AnyTimes().
 			Return(proc, nil)
 	}
 	return pg

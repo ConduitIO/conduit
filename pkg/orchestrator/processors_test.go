@@ -21,6 +21,7 @@ import (
 	"github.com/conduitio/conduit-commons/database/inmemory"
 	"github.com/conduitio/conduit/pkg/connector"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/pipeline"
 	"github.com/conduitio/conduit/pkg/processor"
@@ -35,6 +36,7 @@ func TestProcessorOrchestrator_CreateOnPipeline_Success(t *testing.T) {
 	ctx := context.Background()
 	db := &inmemory.DB{}
 	plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock := newMockServices(t)
+	expectMutation(t, lifecycleMock, gomock.Any(), true)
 
 	pl := &pipeline.Instance{
 		ID: uuid.NewString(),
@@ -107,11 +109,12 @@ func TestProcessorOrchestrator_CreateOnPipeline_PipelineRunning(t *testing.T) {
 	ctx := context.Background()
 	db := &inmemory.DB{}
 	plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock := newMockServices(t)
+	expectMutation(t, lifecycleMock, gomock.Any(), false)
 
 	pl := &pipeline.Instance{
 		ID: uuid.NewString(),
 	}
-	pl.SetStatus(pipeline.StatusRunning)
+	pl.SetStatus(pipeline.StatusRecovering) // in recovery backoff: the old status check let this through
 
 	parent := processor.Parent{
 		ID:   pl.ID,
@@ -124,7 +127,12 @@ func TestProcessorOrchestrator_CreateOnPipeline_PipelineRunning(t *testing.T) {
 	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
 	got, err := orc.Processors.Create(ctx, "test-processor", parent, processor.Config{}, "")
 	is.True(err != nil)
-	is.Equal(pipeline.ErrPipelineRunning, err)
+	is.True(cerrors.Is(err, pipeline.ErrPipelineRunning)) // sentinel still in the chain
+
+	ce, ok := conduiterr.Get(err)
+	is.True(ok) // also carries a machine-actionable ConduitError code
+	is.Equal(ce.Code.Reason(), pipeline.CodePipelineRunning.Reason())
+	is.True(ce.Suggestion != "") // with a suggested fix
 	is.True(got == nil)
 }
 
@@ -162,6 +170,7 @@ func TestProcessorOrchestrator_CreateOnPipeline_CreateProcessorError(t *testing.
 	ctx := context.Background()
 	db := &inmemory.DB{}
 	plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock := newMockServices(t)
+	expectMutation(t, lifecycleMock, gomock.Any(), true)
 
 	pl := &pipeline.Instance{
 		ID: uuid.NewString(),
@@ -202,6 +211,7 @@ func TestProcessorOrchestrator_CreateOnPipeline_AddProcessorError(t *testing.T) 
 	ctx := context.Background()
 	db := &inmemory.DB{}
 	plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock := newMockServices(t)
+	expectMutation(t, lifecycleMock, gomock.Any(), true)
 
 	pl := &pipeline.Instance{
 		ID: uuid.NewString(),
@@ -257,6 +267,7 @@ func TestProcessorOrchestrator_CreateOnConnector_Success(t *testing.T) {
 	ctx := context.Background()
 	db := &inmemory.DB{}
 	plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock := newMockServices(t)
+	expectMutation(t, lifecycleMock, gomock.Any(), true)
 
 	pl := &pipeline.Instance{
 		ID: uuid.NewString(),
@@ -336,6 +347,7 @@ func TestProcessorOrchestrator_UpdateOnPipeline_Success(t *testing.T) {
 	ctx := context.Background()
 	db := &inmemory.DB{}
 	plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock := newMockServices(t)
+	expectMutation(t, lifecycleMock, gomock.Any(), true)
 
 	pl := &pipeline.Instance{
 		ID: uuid.NewString(),
@@ -429,11 +441,12 @@ func TestProcessorOrchestrator_UpdateOnPipeline_PipelineRunning(t *testing.T) {
 	ctx := context.Background()
 	db := &inmemory.DB{}
 	plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock := newMockServices(t)
+	expectMutation(t, lifecycleMock, gomock.Any(), false)
 
 	pl := &pipeline.Instance{
 		ID: uuid.NewString(),
 	}
-	pl.SetStatus(pipeline.StatusRunning)
+	pl.SetStatus(pipeline.StatusRecovering) // in recovery backoff: the old status check let this through
 
 	before := &processor.Instance{
 		ID:     uuid.NewString(),
@@ -460,7 +473,12 @@ func TestProcessorOrchestrator_UpdateOnPipeline_PipelineRunning(t *testing.T) {
 	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
 	got, err := orc.Processors.Update(ctx, before.ID, before.Plugin, newConfig)
 	is.True(err != nil)
-	is.Equal(pipeline.ErrPipelineRunning, err)
+	is.True(cerrors.Is(err, pipeline.ErrPipelineRunning)) // sentinel still in the chain
+
+	ce, ok := conduiterr.Get(err)
+	is.True(ok) // also carries a machine-actionable ConduitError code
+	is.Equal(ce.Code.Reason(), pipeline.CodePipelineRunning.Reason())
+	is.True(ce.Suggestion != "") // with a suggested fix
 	is.True(got == nil)
 }
 
@@ -510,6 +528,7 @@ func TestProcessorOrchestrator_UpdateOnPipeline_UpdateFail(t *testing.T) {
 	ctx := context.Background()
 	db := &inmemory.DB{}
 	plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock := newMockServices(t)
+	expectMutation(t, lifecycleMock, gomock.Any(), true)
 
 	pl := &pipeline.Instance{
 		ID: uuid.NewString(),
@@ -598,6 +617,7 @@ func TestProcessorOrchestrator_DeleteOnPipeline_Success(t *testing.T) {
 	ctx := context.Background()
 	db := &inmemory.DB{}
 	plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock := newMockServices(t)
+	expectMutation(t, lifecycleMock, gomock.Any(), true)
 
 	pl := &pipeline.Instance{
 		ID: uuid.NewString(),
@@ -675,11 +695,12 @@ func TestProcessorOrchestrator_DeleteOnPipeline_PipelineRunning(t *testing.T) {
 	ctx := context.Background()
 	db := &inmemory.DB{}
 	plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock := newMockServices(t)
+	expectMutation(t, lifecycleMock, gomock.Any(), false)
 
 	pl := &pipeline.Instance{
 		ID: uuid.NewString(),
 	}
-	pl.SetStatus(pipeline.StatusRunning)
+	pl.SetStatus(pipeline.StatusRecovering) // in recovery backoff: the old status check let this through
 	want := &processor.Instance{
 		ID:     uuid.NewString(),
 		Plugin: "test-processor",
@@ -702,7 +723,12 @@ func TestProcessorOrchestrator_DeleteOnPipeline_PipelineRunning(t *testing.T) {
 	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
 	err := orc.Processors.Delete(ctx, want.ID)
 	is.True(err != nil)
-	is.Equal(pipeline.ErrPipelineRunning, err)
+	is.True(cerrors.Is(err, pipeline.ErrPipelineRunning)) // sentinel still in the chain
+
+	ce, ok := conduiterr.Get(err)
+	is.True(ok) // also carries a machine-actionable ConduitError code
+	is.Equal(ce.Code.Reason(), pipeline.CodePipelineRunning.Reason())
+	is.True(ce.Suggestion != "") // with a suggested fix
 }
 
 func TestProcessorOrchestrator_DeleteOnPipeline_Fail(t *testing.T) {
@@ -711,6 +737,7 @@ func TestProcessorOrchestrator_DeleteOnPipeline_Fail(t *testing.T) {
 	ctx := context.Background()
 	db := &inmemory.DB{}
 	plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock := newMockServices(t)
+	expectMutation(t, lifecycleMock, gomock.Any(), true)
 
 	pl := &pipeline.Instance{
 		ID: uuid.NewString(),
@@ -752,6 +779,7 @@ func TestProcessorOrchestrator_DeleteOnPipeline_RemoveProcessorFail(t *testing.T
 	ctx := context.Background()
 	db := &inmemory.DB{}
 	plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock := newMockServices(t)
+	expectMutation(t, lifecycleMock, gomock.Any(), true)
 
 	pl := &pipeline.Instance{
 		ID: uuid.NewString(),
@@ -786,16 +814,8 @@ func TestProcessorOrchestrator_DeleteOnPipeline_RemoveProcessorFail(t *testing.T
 		Return(nil, wantErr)
 	// rollback
 	procsMock.EXPECT().
-		Create(
-			gomock.AssignableToTypeOf(ctxType),
-			want.ID,
-			want.Plugin,
-			want.Parent,
-			want.Config,
-			processor.ProvisionTypeAPI,
-			want.Condition,
-		).
-		Return(want, nil)
+		Restore(gomock.AssignableToTypeOf(ctxType), want).
+		Return(nil)
 
 	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
 	err := orc.Processors.Delete(ctx, want.ID)
@@ -808,6 +828,7 @@ func TestProcessorOrchestrator_DeleteOnConnector_Fail(t *testing.T) {
 	ctx := context.Background()
 	db := &inmemory.DB{}
 	plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock := newMockServices(t)
+	expectMutation(t, lifecycleMock, gomock.Any(), true)
 
 	pl := &pipeline.Instance{
 		ID: uuid.NewString(),
@@ -849,16 +870,8 @@ func TestProcessorOrchestrator_DeleteOnConnector_Fail(t *testing.T) {
 		Return(nil, wantErr)
 	// rollback
 	procsMock.EXPECT().
-		Create(
-			gomock.AssignableToTypeOf(ctxType),
-			want.ID,
-			want.Plugin,
-			want.Parent,
-			want.Config,
-			processor.ProvisionTypeAPI,
-			want.Condition,
-		).
-		Return(want, nil)
+		Restore(gomock.AssignableToTypeOf(ctxType), want).
+		Return(nil)
 
 	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
 	err := orc.Processors.Delete(ctx, want.ID)

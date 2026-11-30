@@ -51,7 +51,7 @@ the set environment variables, and the flags used. This command will show the co
 }
 
 func printStruct(ctx context.Context, v reflect.Value, parentPath string) {
-	if v.Kind() == reflect.Ptr {
+	if v.Kind() == reflect.Pointer {
 		v = v.Elem()
 	}
 
@@ -67,13 +67,17 @@ func printStruct(ctx context.Context, v reflect.Value, parentPath string) {
 		}
 
 		if fieldValue.Kind() == reflect.Struct ||
-			(fieldValue.Kind() == reflect.Ptr && !fieldValue.IsNil() && fieldValue.Elem().Kind() == reflect.Struct) {
+			(fieldValue.Kind() == reflect.Pointer && !fieldValue.IsNil() && fieldValue.Elem().Kind() == reflect.Struct) {
 			printStruct(ctx, fieldValue, fullPath)
 			continue
 		}
 
 		if longName != "" {
 			value := fmt.Sprintf("%v", fieldValue.Interface())
+			if value != "" && field.Tag.Get("redact") == "true" {
+				// Secrets (the API token) never appear in `conduit config`.
+				value = "[redacted]"
+			}
 			if value != "" {
 				cobraCmd := ecdysis.CobraCmdFromContext(ctx)
 				_, err := fmt.Fprintf(cobraCmd.OutOrStdout(), "%s: %s\n", fullPath, value)

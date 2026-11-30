@@ -25,17 +25,31 @@ import (
 	sdk "github.com/conduitio/conduit-processor-sdk"
 	"github.com/conduitio/conduit-processor-sdk/pprocutils"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
+	"github.com/conduitio/conduit/pkg/internal/wasmengine"
 	"github.com/conduitio/conduit/pkg/plugin"
+	"github.com/conduitio/conduit/pkg/plugin/processor/egress"
 	"github.com/stealthrocket/wazergo"
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/imports/wasi_snapshot_preview1"
 )
 
-// newRuntime is a function that creates a new Wazero runtime. This is used to
-// allow tests to replace the runtime with an interpreter runtime, as it's much
-// faster than the compiler runtime.
-var newRuntime = wazero.NewRuntime
+// newRuntime creates a new wazero runtime for compiling and running standalone
+// WASM processors. It delegates to wasmengine.New so that test binaries — in
+// this package and in pkg/registry, which drives this package's loader through
+// InspectSpecification — can swap in the interpreter runtime, much faster than
+// the compiler runtime for a module that is loaded, inspected and discarded.
+// The knob lives in pkg/internal/wasmengine so it cannot be reached from
+// outside this module. Production always gets wazero's default engine.
+//
+// closeOnContextDone enables wazero's close-on-context-done, which lets a stuck
+// or spinning guest be killed but slows the record path (see wasmengine.New for
+// the measurement), so the live Registry passes false and only the throwaway
+// install-time runtime passes true.
+func newRuntime(ctx context.Context, closeOnContextDone bool) wazero.Runtime {
+	return wasmengine.New(ctx, closeOnContextDone)
+}
 
 // Registry is a directory registry of processor plugins, organized by plugin
 // type, name and version.
@@ -65,6 +79,11 @@ type blueprint struct {
 	specification sdk.Specification
 	path          string
 	module        wazero.CompiledModule
+	// structuredValuesV2 is the guest's declared capability, read from its
+	// Specify.Response at load time. It is carried on the blueprint (rather than
+	// re-read from every new instance) so the processing instance knows which
+	// record shape to use without an extra Specify round-trip.
+	structuredValuesV2 bool
 	// TODO store hash of plugin binary and compare before running the binary to
 	// ensure someone can't switch the plugin after we registered it
 }
@@ -86,7 +105,7 @@ func NewRegistry(logger log.CtxLogger, pluginDir string, schemaService pprocutil
 	}
 
 	// we are using the wasm compiler, context is not used
-	runtime := newRuntime(ctx)
+	runtime := newRuntime(ctx, false)
 	// TODO close runtime on shutdown
 
 	_, err := wasi_snapshot_preview1.Instantiate(ctx, runtime)
@@ -119,13 +138,27 @@ func NewRegistry(logger log.CtxLogger, pluginDir string, schemaService pprocutil
 	return r, nil
 }
 
-func (r *Registry) NewProcessor(ctx context.Context, fullName plugin.FullName, id string) (sdk.Processor, error) {
+// NewProcessor builds a standalone (WASM) processor. egressPolicy is the
+// resolved, per-processor egress policy the engine computed from this instance's
+// config; it is threaded per-call (never stored on the Registry, which is a
+// process-global singleton shared across all processors — a policy field there
+// would leak one pipeline's allowlist to another) down to newWASMProcessor,
+// where it is bound to the per-instance host module.
+func (r *Registry) NewProcessor(ctx context.Context, fullName plugin.FullName, id string, egressPolicy egress.Policy) (sdk.Processor, error) {
 	r.m.RLock()
 	defer r.m.RUnlock()
 
 	versions, ok := r.plugins[fullName.PluginName()]
 	if !ok {
-		return nil, plugin.ErrPluginNotFound
+		// Invariant: errors.Is(err, plugin.ErrPluginNotFound) still holds — the
+		// sentinel is wrapped, and the ConduitError adds the machine-actionable code.
+		err := conduiterr.Wrap(
+			conduiterr.CodeProcessorPluginNotFound,
+			fmt.Sprintf("standalone processor plugin %q not found", fullName.PluginName()),
+			plugin.ErrPluginNotFound,
+		)
+		err.Suggestion = "check the plugin name and version"
+		return nil, err
 	}
 	bp, ok := versions[fullName.PluginVersion()]
 	if !ok {
@@ -133,13 +166,25 @@ func (r *Registry) NewProcessor(ctx context.Context, fullName plugin.FullName, i
 		for k := range versions {
 			availableVersions = append(availableVersions, k)
 		}
-		return nil, cerrors.Errorf("could not find standalone processor plugin, only found versions %v: %w", availableVersions, plugin.ErrPluginNotFound)
+		err := conduiterr.Wrap(
+			conduiterr.CodeProcessorPluginNotFound,
+			fmt.Sprintf("standalone processor plugin %q not found; available versions: %v", fullName.PluginName(), availableVersions),
+			plugin.ErrPluginNotFound,
+		)
+		err.Suggestion = "check the plugin version, or omit it to use the latest"
+		return nil, err
 	}
 
-	p, err := newWASMProcessor(ctx, r.runtime, bp.module, r.hostModule, r.schemaService, id, r.logger)
+	p, err := newWASMProcessor(ctx, r.runtime, bp.module, r.hostModule, r.schemaService, egressPolicy, id, r.logger)
 	if err != nil {
 		return nil, cerrors.Errorf("failed to create a new WASM processor: %w", err)
 	}
+
+	// The capability was read from the guest's Specify.Response when the plugin
+	// was loaded (loadBlueprint). Carry it onto the processing instance; the
+	// engine never re-issues Specify on this instance, so this is the only way
+	// Process learns which record shape to use.
+	p.structuredValuesV2 = bp.structuredValuesV2
 
 	return p, nil
 }
@@ -258,7 +303,9 @@ func (r *Registry) loadBlueprint(ctx context.Context, path string) (blueprint, e
 		}
 	}()
 
-	p, err := newWASMProcessor(ctx, r.runtime, module, r.hostModule, r.schemaService, "init-processor", r.logger)
+	// Spec extraction only: a throwaway processor that never processes records, so
+	// it gets deny-all egress.
+	p, err := newWASMProcessor(ctx, r.runtime, module, r.hostModule, r.schemaService, egress.DenyAll(), "init-processor", r.logger)
 	if err != nil {
 		return blueprint{}, fmt.Errorf("failed to create a new WASM processor: %w", err)
 	}
@@ -269,16 +316,17 @@ func (r *Registry) loadBlueprint(ctx context.Context, path string) (blueprint, e
 		}
 	}()
 
-	specs, err := p.Specification()
+	specs, err := p.specification(ctx)
 	if err != nil {
 		return blueprint{}, err
 	}
 
 	return blueprint{
-		fullName:      plugin.NewFullName(plugin.PluginTypeStandalone, specs.Name, specs.Version),
-		specification: specs,
-		path:          path,
-		module:        module,
+		fullName:           plugin.NewFullName(plugin.PluginTypeStandalone, specs.Name, specs.Version),
+		specification:      specs,
+		path:               path,
+		module:             module,
+		structuredValuesV2: p.structuredValuesV2,
 	}, nil
 }
 

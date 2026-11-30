@@ -25,6 +25,7 @@ import (
 	"github.com/conduitio/conduit-commons/database/mock"
 	"github.com/conduitio/conduit-commons/opencdc"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	pmock "github.com/conduitio/conduit/pkg/plugin/connector/mock"
 	"github.com/google/uuid"
@@ -246,6 +247,8 @@ func TestService_CreateError(t *testing.T) {
 		connType   Type
 		plugin     string
 		pipelineID string
+		wantErr    error           // non-nil means also assert errors.Is(err, wantErr)
+		wantCode   conduiterr.Code // zero value means "don't check the ConduitError code"
 		data       Config
 	}{
 		{
@@ -253,6 +256,8 @@ func TestService_CreateError(t *testing.T) {
 			connType:   0,
 			plugin:     "test-plugin",
 			pipelineID: uuid.NewString(),
+			wantErr:    ErrInvalidConnectorType,
+			wantCode:   CodeConnectorInvalidType,
 			data: Config{
 				Name:     "test-connector",
 				Settings: map[string]string{"foo": "bar"},
@@ -291,6 +296,16 @@ func TestService_CreateError(t *testing.T) {
 			)
 			is.True(err != nil)
 			is.Equal(got, nil)
+
+			if tt.wantErr != nil {
+				is.True(cerrors.Is(err, tt.wantErr)) // sentinel still in the chain
+			}
+			if !tt.wantCode.IsZero() {
+				ce, ok := conduiterr.Get(err)
+				is.True(ok) // also carries a machine-actionable ConduitError code
+				is.Equal(ce.Code.Reason(), tt.wantCode.Reason())
+				is.True(ce.Suggestion != "") // with a suggested fix
+			}
 		})
 	}
 }
@@ -423,7 +438,11 @@ func TestService_GetInstanceNotFound(t *testing.T) {
 	// get connector that does not exist
 	got, err := service.Get(ctx, uuid.NewString())
 	is.True(err != nil)
-	is.True(cerrors.Is(err, ErrInstanceNotFound))
+	is.True(cerrors.Is(err, ErrInstanceNotFound)) // sentinel still in the chain
+	ce, ok := conduiterr.Get(err)
+	is.True(ok) // now also carries a machine-actionable ConduitError code
+	is.Equal(ce.Code.Reason(), CodeConnectorNotFound.Reason())
+	is.True(ce.Suggestion != "") // with a suggested fix
 	is.Equal(got, nil)
 }
 

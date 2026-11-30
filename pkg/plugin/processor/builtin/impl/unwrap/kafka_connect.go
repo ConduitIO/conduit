@@ -25,13 +25,14 @@ import (
 	sdk "github.com/conduitio/conduit-processor-sdk"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/log"
+	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/internal/errsafe"
 	"github.com/goccy/go-json"
 )
 
 type kafkaConnectConfig struct {
 	// Field is a reference to the field that contains the Kafka Connect record.
 	//
-	// For more information about the format, see [Referencing fields](https://conduit.io/docs/using/processors/referencing-fields).
+	// For more information about the format, see [Referencing fields](https://conduitdata.io/docs/using/processors/referencing-fields).
 	Field string `json:"field" validate:"regex=^.Payload" default:".Payload.After"`
 }
 
@@ -48,13 +49,13 @@ func NewKafkaConnectProcessor(log.CtxLogger) *KafkaConnectProcessor {
 func (u *KafkaConnectProcessor) Specification() (sdk.Specification, error) {
 	return sdk.Specification{
 		Name:    "unwrap.kafkaconnect",
-		Summary: "Unwraps a Kafka Connect record from an [OpenCDC record](https://conduit.io/docs/using/opencdc-record).",
-		Description: `This processor unwraps a Kafka Connect record from the input [OpenCDC record](https://conduit.io/docs/using/opencdc-record).
+		Summary: "Unwraps a Kafka Connect record from an [OpenCDC record](https://conduitdata.io/docs/using/opencdc-record).",
+		Description: `This processor unwraps a Kafka Connect record from the input [OpenCDC record](https://conduitdata.io/docs/using/opencdc-record).
 
 The input record's payload is replaced with the Kafka Connect record.
 
 This is useful in cases where Conduit acts as an intermediary between a Debezium source and a Debezium destination. 
-In such cases, the Debezium record is set as the [OpenCDC record](https://conduit.io/docs/using/opencdc-record)'s payload, and needs to be unwrapped for further usage.`,
+In such cases, the Debezium record is set as the [OpenCDC record](https://conduitdata.io/docs/using/opencdc-record)'s payload, and needs to be unwrapped for further usage.`,
 		Version:    "v0.1.0",
 		Author:     "Meroxa, Inc.",
 		Parameters: kafkaConnectConfig{}.Parameters(),
@@ -105,12 +106,12 @@ func (u *KafkaConnectProcessor) processRecord(rec opencdc.Record) (sdk.Processed
 	case opencdc.RawData:
 		err := json.Unmarshal(d.Bytes(), &kc)
 		if err != nil {
-			return nil, cerrors.Errorf("failed unmarshalling JSON from raw data: %w", err)
+			return nil, cerrors.Errorf("failed unmarshalling JSON from raw data: %w", errsafe.Sanitize(err))
 		}
 	case string:
 		err := json.Unmarshal([]byte(d), &kc)
 		if err != nil {
-			return nil, cerrors.Errorf("failed unmarshalling JSON from string: %w", err)
+			return nil, cerrors.Errorf("failed unmarshalling JSON from string: %w", errsafe.Sanitize(err))
 		}
 	default:
 		return nil, cerrors.Errorf("unexpected data type %T (only structured data is supported)", ref.Get())

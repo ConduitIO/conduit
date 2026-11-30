@@ -21,6 +21,12 @@
 
 ### Conduit ###
 
+# Output of `make bench-engine`
+/bench-engine*.txt
+
+# Internal strategy notes — never ship public (see CLAUDE.md)
+/STRATEGY.md
+
 # Badger DB
 conduit.db
 
@@ -32,6 +38,12 @@ conduit.db
 .DS_Store
 
 dist/
+# pkg/web/ui/dist/ is a deliberate exception: it's the built conduit-ui SPA,
+# embedded via go:embed (pkg/web/ui) and committed so the binary is
+# reproducible without a Node toolchain at conduit build time. Reproduce it
+# with `make ui` (see the Makefile target's comment for the pinned commit).
+!pkg/web/ui/dist/
+!pkg/web/ui/dist/**
 
 # Examples
 /examples/processors/file_destination.txt
@@ -59,8 +71,31 @@ pkg/plugin/processor/standalone/test/wasm_processors/*/processor.wasm
 
 # Test data
 **/test/*.txt
+**/test/*.txt.committed
 
 # this one is needed for integration tests
 !pkg/provisioning/test/source-file.txt
 
 golangci-report.xml
+# Claude Code local state
+.claude/worktrees/
+.claude/settings.local.json
+
+# Python bytecode (the CI helper scripts under .github/scripts are run, not imported)
+__pycache__/
+*.pyc
+
+# lychee's link-check result cache (.github/workflows/link-check.yml); written
+# when the check is run locally, restored from the Actions cache in CI.
+.lycheecache
+
+# Golden databases for the storage-engine upgrade gate (tests/upgrade/storecompat).
+!tests/upgrade/storecompat/testdata/*/conduit.db
+!tests/upgrade/storecompat/testdata/*/conduit.db/**
+
+# Fail files rapid writes to replay a failing property locally.
+**/testdata/rapid/
+
+# Compiled archv2-gate EC2 launcher (build it with `go run`, not `go build`)
+/benchi/archv2-gate/aws/aws
+/archv2-gate

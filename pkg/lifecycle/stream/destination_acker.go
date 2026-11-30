@@ -17,13 +17,20 @@ package stream
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"sync"
 
 	"github.com/conduitio/conduit/pkg/connector"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
+	"github.com/conduitio/conduit/pkg/lifecycle-poc/funnel"
 	"github.com/gammazero/deque"
 )
+
+// maxConsecutiveEmptyAcks bounds how many ack responses in a row may carry no
+// ack. The protocol allows an empty response, so this is engine policy.
+const maxConsecutiveEmptyAcks = 1000
 
 // DestinationAckerNode is responsible for handling acknowledgments received
 // from the destination and forwarding them to the correct message.
@@ -36,13 +43,12 @@ type DestinationAckerNode struct {
 
 	queueMutex sync.Mutex
 
-	// mctx guards access to the contextCtxCancel function
-	mctx sync.Mutex
-
 	base   subNodeBase
 	logger log.CtxLogger
 
-	connectorCtxCancel context.CancelFunc
+	// stopper force-stops the connector context, coordinating with Run so a
+	// force-stop that races startup is neither lost nor a nil-panic. See #2539.
+	stopper forceStopper
 }
 
 func (n *DestinationAckerNode) ID() string {
@@ -51,12 +57,10 @@ func (n *DestinationAckerNode) ID() string {
 
 func (n *DestinationAckerNode) Run(ctx context.Context) (err error) {
 	// start a fresh connector context to make sure the connector is running
-	// until this method returns
-	var connectorCtx context.Context
-	n.mctx.Lock()
-	connectorCtx, n.connectorCtxCancel = context.WithCancel(context.Background())
-	n.mctx.Unlock()
-	defer n.connectorCtxCancel()
+	// until this method returns. stopper.start also applies a force-stop that
+	// arrived before now (raced startup).
+	connectorCtx, connectorCtxCancel := n.stopper.start()
+	defer connectorCtxCancel()
 
 	// signalChan is buffered to ensure signals don't get lost if worker is busy
 	signalChan := make(chan struct{}, 1)
@@ -150,14 +154,27 @@ func (n *DestinationAckerNode) worker(
 				continue
 			}
 
-			if len(acks) == 0 {
-				// Ack can return multiple acks, store them and check the position
-				// for the current message
+			// Ack can return multiple acks, store them and check the position
+			// for the current message. A response may carry no acks at all (the
+			// connector protocol allows it), so keep reading until there is one;
+			// engine policy bounds the run of empty responses so a misbehaving
+			// destination cannot keep this goroutine spinning.
+			for empty := 0; len(acks) == 0; {
 				var err error
 				acks, err = n.Destination.Ack(ctx)
 				if err != nil {
 					handleError(msg, cerrors.Errorf("error while fetching acks: %w", err))
 					return
+				}
+				if len(acks) == 0 {
+					if empty++; empty >= maxConsecutiveEmptyAcks {
+						ce := conduiterr.New(funnel.CodeDestinationEmptyAckFlood, fmt.Sprintf(
+							"destination sent %d consecutive ack responses with no acks", empty))
+						ce.Suggestion = "the destination connector is answering writes with empty ack responses; " +
+							"check its logs and version. The message was not acked and is redelivered on restart"
+						handleError(msg, ce)
+						return
+					}
 				}
 			}
 
@@ -165,7 +182,7 @@ func (n *DestinationAckerNode) worker(
 			acks = acks[1:]
 
 			if !bytes.Equal(msg.Record.Position, ack.Position) {
-				handleError(msg, cerrors.Errorf("received unexpected ack, expected position %q but got %q", msg.Record.Position, ack.Position))
+				handleError(msg, cerrors.Errorf("received unexpected ack, expected position hash %s but got %s", log.KeyHash(msg.Record.Position), log.KeyHash(ack.Position)))
 				return
 			}
 			err := n.handleAck(msg, ack.Error)
@@ -253,7 +270,5 @@ func (n *DestinationAckerNode) SetLogger(logger log.CtxLogger) {
 
 func (n *DestinationAckerNode) ForceStop(ctx context.Context) {
 	n.logger.Warn(ctx).Msg("force stopping destination acker node")
-	n.mctx.Lock()
-	n.connectorCtxCancel()
-	n.mctx.Unlock()
+	n.stopper.stop()
 }

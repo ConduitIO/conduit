@@ -1,0 +1,5 @@
+1795887872,cdcparity-loader,0.02%,3.949MiB / 61.77GiB,2.17kB / 1.68kB,0B / 0B
+1795887872,cdcparity-postgres,16.11%,72.37MiB / 61.77GiB,2.86kB / 1.5kB,0B / 8.19kB
+1795887872,cdcparity-counter,66.29%,124MiB / 61.77GiB,41.2MB / 87.7kB,0B / 80.2MB
+1795887872,cdcparity-minio,1.79%,77.88MiB / 61.77GiB,6.75kB / 2.89kB,0B / 0B
+1795887879,cdcparity-counter,0.00%,121.3MiB / 61.77GiB,41.2MB / 87.7kB,0B / 182MB

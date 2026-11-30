@@ -20,6 +20,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
+	"google.golang.org/grpc/codes"
+	grpcstatus "google.golang.org/grpc/status"
+
 	"github.com/conduitio/conduit-commons/cchan"
 	"github.com/conduitio/conduit-commons/config"
 	"github.com/conduitio/conduit-commons/opencdc"
@@ -67,7 +71,7 @@ func TestConnectorAPIv1_ListConnectors(t *testing.T) {
 				},
 				Config: &apiv1.Connector_Config{
 					Name:     source.Config.Name,
-					Settings: source.Config.Settings,
+					Settings: wantRedactedSettings(source.Config.Settings),
 				},
 				Type:         apiv1.Connector_Type(source.Type),
 				Plugin:       source.Plugin,
@@ -86,7 +90,7 @@ func TestConnectorAPIv1_ListConnectors(t *testing.T) {
 				},
 				Config: &apiv1.Connector_Config{
 					Name:     destination.Config.Name,
-					Settings: destination.Config.Settings,
+					Settings: wantRedactedSettings(destination.Config.Settings),
 				},
 				Type:         apiv1.Connector_Type(destination.Type),
 				Plugin:       destination.Plugin,
@@ -141,7 +145,7 @@ func TestConnectorAPIv1_ListConnectorsByPipeline(t *testing.T) {
 				},
 				Config: &apiv1.Connector_Config{
 					Name:     source.Config.Name,
-					Settings: source.Config.Settings,
+					Settings: wantRedactedSettings(source.Config.Settings),
 				},
 				Type:         apiv1.Connector_Type(source.Type),
 				Plugin:       source.Plugin,
@@ -180,6 +184,14 @@ func TestConnectorAPIv1_CreateConnector(t *testing.T) {
 
 	csMock.EXPECT().Create(ctx, source.Type, source.Plugin, source.PipelineID, source.Config).Return(source, nil).Times(1)
 
+	// reqConfig is the unredacted config the client sends in the request; the
+	// API never redacts inbound Config, only what it hands back (see want,
+	// below).
+	reqConfig := &apiv1.Connector_Config{
+		Name:     source.Config.Name,
+		Settings: source.Config.Settings,
+	}
+
 	now := time.Now()
 	want := &apiv1.CreateConnectorResponse{Connector: &apiv1.Connector{
 		Id: source.ID,
@@ -188,7 +200,7 @@ func TestConnectorAPIv1_CreateConnector(t *testing.T) {
 		},
 		Config: &apiv1.Connector_Config{
 			Name:     source.Config.Name,
-			Settings: source.Config.Settings,
+			Settings: wantRedactedSettings(source.Config.Settings),
 		},
 		Type:         apiv1.Connector_Type(source.Type),
 		Plugin:       source.Plugin,
@@ -204,7 +216,7 @@ func TestConnectorAPIv1_CreateConnector(t *testing.T) {
 			Type:       want.Connector.Type,
 			Plugin:     want.Connector.Plugin,
 			PipelineId: want.Connector.PipelineId,
-			Config:     want.Connector.Config,
+			Config:     reqConfig,
 		},
 	)
 
@@ -364,7 +376,7 @@ func TestConnectorAPIv1_GetConnector(t *testing.T) {
 		},
 		Config: &apiv1.Connector_Config{
 			Name:     source.Config.Name,
-			Settings: source.Config.Settings,
+			Settings: wantRedactedSettings(source.Config.Settings),
 		},
 		Type:         apiv1.Connector_Type(source.Type),
 		Plugin:       source.Plugin,
@@ -410,6 +422,14 @@ func TestConnectorAPIv1_UpdateConnector(t *testing.T) {
 
 	csMock.EXPECT().Update(ctx, before.ID, after.Plugin, after.Config).Return(after, nil).Times(1)
 
+	// reqConfig is the unredacted config the client sends in the request; the
+	// API never redacts inbound Config, only what it hands back (see want,
+	// below).
+	reqConfig := &apiv1.Connector_Config{
+		Name:     after.Config.Name,
+		Settings: after.Config.Settings,
+	}
+
 	now := time.Now()
 	want := &apiv1.UpdateConnectorResponse{Connector: &apiv1.Connector{
 		Id: after.ID,
@@ -418,7 +438,7 @@ func TestConnectorAPIv1_UpdateConnector(t *testing.T) {
 		},
 		Config: &apiv1.Connector_Config{
 			Name:     after.Config.Name,
-			Settings: after.Config.Settings,
+			Settings: wantRedactedSettings(after.Config.Settings),
 		},
 		Type:         apiv1.Connector_Type(after.Type),
 		Plugin:       after.Plugin,
@@ -432,7 +452,7 @@ func TestConnectorAPIv1_UpdateConnector(t *testing.T) {
 		ctx,
 		&apiv1.UpdateConnectorRequest{
 			Id:     want.Connector.Id,
-			Config: want.Connector.Config,
+			Config: reqConfig,
 			Plugin: want.Connector.Plugin,
 		},
 	)
@@ -455,7 +475,10 @@ func TestConnectorAPIv1_DeleteConnector(t *testing.T) {
 
 	id := uuid.NewString()
 
-	csMock.EXPECT().Delete(ctx, id).Return(nil).Times(1)
+	csMock.EXPECT().Delete(gomock.Any(), id).DoAndReturn(func(ctx context.Context, _ string) error {
+		is.True(!connector.ForceDelete(ctx)) // not forced unless asked
+		return nil
+	}).Times(1)
 
 	want := &apiv1.DeleteConnectorResponse{}
 
@@ -468,6 +491,35 @@ func TestConnectorAPIv1_DeleteConnector(t *testing.T) {
 
 	is.NoErr(err)
 	is.Equal(want, got)
+}
+
+// force is passed through to the delete, and a refused delete keeps its code so
+// a client can tell it from other failures and retry with force.
+func TestConnectorAPIv1_DeleteConnector_Force(t *testing.T) {
+	is := is.New(t)
+	ctrl := gomock.NewController(t)
+	csMock := apimock.NewConnectorOrchestrator(ctrl)
+	api := NewConnectorAPIv1(csMock, nil)
+	id := uuid.NewString()
+
+	refused := conduiterr.New(connector.CodeConnectorDeleteHookUnresolvable, "cannot be deleted")
+	csMock.EXPECT().Delete(gomock.Any(), id).DoAndReturn(func(ctx context.Context, _ string) error {
+		if connector.ForceDelete(ctx) {
+			return nil
+		}
+		return refused
+	}).Times(2)
+
+	_, err := api.DeleteConnector(context.Background(), &apiv1.DeleteConnectorRequest{Id: id})
+	is.True(err != nil)
+	st, _ := grpcstatus.FromError(err)
+	is.Equal(st.Code(), codes.FailedPrecondition)
+	ce := conduiterr.FromStatus(st)
+	is.Equal(ce.Code.Reason(), "connector.delete_hook_unresolvable")
+
+	got, err := api.DeleteConnector(context.Background(), &apiv1.DeleteConnectorRequest{Id: id, Force: true})
+	is.NoErr(err)
+	is.Equal(len(got.Warnings), 0)
 }
 
 func TestConnectorAPIv1_ValidateConnector(t *testing.T) {

@@ -17,6 +17,7 @@
 package schemaregistrytest
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"log/slog"
@@ -83,7 +84,8 @@ func inMemorySchemaRegistryURL(name string, logger *slog.Logger, port int) (stri
 			// NewUnstartedServer creates a listener. Close that listener and replace
 			// with a custom one.
 			_ = srv.Listener.Close()
-			l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+			var lc net.ListenConfig
+			l, err := lc.Listen(context.Background(), "tcp", fmt.Sprintf("127.0.0.1:%d", port))
 			if err != nil {
 				panic(fmt.Sprintf("failed starting test server on port %d: %v", port, err))
 			}
@@ -92,7 +94,26 @@ func inMemorySchemaRegistryURL(name string, logger *slog.Logger, port int) (stri
 
 		srv.Start()
 		serverByTest[name] = srv
-		cleanup = srv.Close
+
+		// Issue #2534: the server is keyed by test name so that multiple
+		// TestSchemaRegistryURL calls from the *same* test (e.g. one to seed
+		// data directly, one via the client under test) share one backing
+		// registry. But if we only ever closed the server and left the
+		// stale, now-dead entry in the map, any later call with the same
+		// name (a second `-count` iteration in the same test binary, or any
+		// other re-entrant call) would be handed back a closed listener and
+		// fail with "connection refused" instead of getting a fresh server.
+		// Removing the entry on cleanup keeps sharing within one test while
+		// guaranteeing every new logical test run gets an isolated registry.
+		srvToClose := srv
+		cleanup = func() {
+			serverByTestLock.Lock()
+			if serverByTest[name] == srvToClose {
+				delete(serverByTest, name)
+			}
+			serverByTestLock.Unlock()
+			srvToClose.Close()
+		}
 	}
 	return srv.URL, cleanup
 }

@@ -16,6 +16,7 @@ package orchestrator
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/conduitio/conduit-commons/rollback"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
@@ -34,6 +35,8 @@ func (p *ProcessorOrchestrator) Create(
 	cfg processor.Config,
 	cond string,
 ) (*processor.Instance, error) {
+	var mark mutationMark
+	defer mark.release()
 	var r rollback.R
 	defer r.MustExecute()
 
@@ -50,11 +53,23 @@ func (p *ProcessorOrchestrator) Create(
 
 	// check if pipeline was provisioned by config
 	if pl.ProvisionedBy != pipeline.ProvisionTypeAPI {
-		return nil, cerrors.Errorf("cannot add a processor to the pipeline %q: %w", pl.ID, ErrImmutableProvisionedByConfig)
+		// Invariant: errors.Is(err, ErrImmutableProvisionedByConfig) still holds —
+		// sentinel wrapped, ConduitError adds the code.
+		return nil, immutableProvisionedByConfigErr(fmt.Sprintf("cannot add a processor to the pipeline %q", pl.ID))
 	}
 
-	if pl.GetStatus() == pipeline.StatusRunning {
-		return nil, pipeline.ErrPipelineRunning
+	// Invariant 2: admitted by run liveness, not status (#2899 item 2): a
+	// starting or recovering run counts.
+	// #2961: the check and the mark are one step under the lifecycle's
+	// admission lock; Start is refused until the processor is written.
+	if err := mark.acquire(p.lifecycle, pl.ID, pipeline.ErrPipelineRunning.Error()); err != nil {
+		return nil, err
+	}
+
+	// Nothing is stored yet, so "***" (the API's redaction placeholder) has
+	// no value to keep; storing it literally would break the setting (#2913).
+	if err := RefuseRedactedSettings(cfg.Settings, "/config/settings"); err != nil {
+		return nil, err
 	}
 
 	// create processor and add to pipeline or connector
@@ -92,7 +107,9 @@ func (p *ProcessorOrchestrator) Create(
 			return err
 		})
 	default:
-		return nil, cerrors.Errorf("%w: %s", ErrInvalidProcessorParentType, parent.Type)
+		// Invariant: errors.Is(err, ErrInvalidProcessorParentType) still holds —
+		// sentinel wrapped, ConduitError adds the code.
+		return nil, invalidProcessorParentTypeErr(fmt.Sprintf("%s: %s", ErrInvalidProcessorParentType, parent.Type))
 	}
 
 	// commit db transaction and skip rollback
@@ -138,6 +155,8 @@ func (p *ProcessorOrchestrator) Get(ctx context.Context, id string) (*processor.
 }
 
 func (p *ProcessorOrchestrator) Update(ctx context.Context, id string, plugin string, cfg processor.Config) (*processor.Instance, error) {
+	var mark mutationMark
+	defer mark.release()
 	var r rollback.R
 	defer r.MustExecute()
 
@@ -154,7 +173,9 @@ func (p *ProcessorOrchestrator) Update(ctx context.Context, id string, plugin st
 
 	// check if processor was provisioned by config
 	if proc.ProvisionedBy != processor.ProvisionTypeAPI {
-		return nil, cerrors.Errorf("processor %q cannot be updated: %w", proc.ID, ErrImmutableProvisionedByConfig)
+		// Invariant: errors.Is(err, ErrImmutableProvisionedByConfig) still holds —
+		// sentinel wrapped, ConduitError adds the code.
+		return nil, immutableProvisionedByConfigErr(fmt.Sprintf("processor %q cannot be updated", proc.ID))
 	}
 	// provisioned by API
 	oldPlugin := proc.Plugin
@@ -165,8 +186,19 @@ func (p *ProcessorOrchestrator) Update(ctx context.Context, id string, plugin st
 		return nil, err
 	}
 
-	if pl.GetStatus() == pipeline.StatusRunning {
-		return nil, pipeline.ErrPipelineRunning
+	// Invariant 2: admitted by run liveness, not status (#2899 item 2): a
+	// starting or recovering run counts.
+	// #2961: the check and the mark are one step under the lifecycle's
+	// admission lock; Start is refused until the processor is written.
+	if err := mark.acquire(p.lifecycle, pl.ID, pipeline.ErrPipelineRunning.Error()); err != nil {
+		return nil, err
+	}
+
+	// "***" (the API's redaction placeholder) keeps the stored value, so a
+	// redacted GET -> UPDATE round trip does not overwrite credentials (#2913).
+	cfg.Settings, err = restoreRedactedSettingsForPlugin(oldPlugin, plugin, oldConfig.Settings, cfg.Settings, "/config/settings")
+	if err != nil {
+		return nil, err
 	}
 
 	proc, err = p.processors.Update(ctx, id, plugin, cfg)
@@ -189,6 +221,8 @@ func (p *ProcessorOrchestrator) Update(ctx context.Context, id string, plugin st
 }
 
 func (p *ProcessorOrchestrator) Delete(ctx context.Context, id string) error {
+	var mark mutationMark
+	defer mark.release()
 	var r rollback.R
 	defer r.MustExecute()
 
@@ -205,7 +239,9 @@ func (p *ProcessorOrchestrator) Delete(ctx context.Context, id string) error {
 
 	// check if processor was provisioned by config
 	if proc.ProvisionedBy != processor.ProvisionTypeAPI {
-		return cerrors.Errorf("processor %q cannot be deleted: %w", proc.ID, ErrImmutableProvisionedByConfig)
+		// Invariant: errors.Is(err, ErrImmutableProvisionedByConfig) still holds —
+		// sentinel wrapped, ConduitError adds the code.
+		return immutableProvisionedByConfigErr(fmt.Sprintf("processor %q cannot be deleted", proc.ID))
 	}
 
 	pl, err := p.getProcessorsPipeline(ctx, proc.Parent)
@@ -213,17 +249,28 @@ func (p *ProcessorOrchestrator) Delete(ctx context.Context, id string) error {
 		return err
 	}
 
-	if pl.GetStatus() == pipeline.StatusRunning {
-		return pipeline.ErrPipelineRunning
+	// Invariant 2: admitted by run liveness, not status (#2899 item 2): a
+	// starting or recovering run counts.
+	// #2961: the check and the mark are one step under the lifecycle's
+	// admission lock; Start is refused until the delete is written.
+	if err := mark.acquire(p.lifecycle, pl.ID, pipeline.ErrPipelineRunning.Error()); err != nil {
+		return err
 	}
 
 	err = p.processors.Delete(ctx, id)
 	if err != nil {
 		return err
 	}
+	// Invariant 2 & 5 (#3370): put back the deleted instance itself rather
+	// than building a fresh one via Create, which loses runtime identity,
+	// re-dispenses the plugin, and writes through a discarded transaction when
+	// txn.Commit fails. ctx carries txn, so Restore only touches memory and
+	// leaves the store to txn.Discard. Restore's error branches (nil instance
+	// or a different instance registered under id) cannot fire into MustExecute
+	// here: proc came from Get above, and mark.acquire holds the pipeline's
+	// mutationMark across the transaction and deferred rollback.
 	r.Append(func() error {
-		_, err = p.processors.Create(ctx, id, proc.Plugin, proc.Parent, proc.Config, processor.ProvisionTypeAPI, proc.Condition)
-		return err
+		return p.processors.Restore(ctx, proc)
 	})
 
 	switch proc.Parent.Type {
@@ -246,7 +293,9 @@ func (p *ProcessorOrchestrator) Delete(ctx context.Context, id string) error {
 			return err
 		})
 	default:
-		return cerrors.Errorf("%w: %s", ErrInvalidProcessorParentType, proc.Parent.Type)
+		// Invariant: errors.Is(err, ErrInvalidProcessorParentType) still holds —
+		// sentinel wrapped, ConduitError adds the code.
+		return invalidProcessorParentTypeErr(fmt.Sprintf("%s: %s", ErrInvalidProcessorParentType, proc.Parent.Type))
 	}
 
 	// commit db transaction and skip rollback
@@ -270,6 +319,8 @@ func (p *ProcessorOrchestrator) getProcessorsPipeline(ctx context.Context, paren
 		}
 		return p.pipelines.Get(ctx, conn.PipelineID)
 	default:
-		return nil, cerrors.Errorf("%w: %s", ErrInvalidProcessorParentType, parent.Type)
+		// Invariant: errors.Is(err, ErrInvalidProcessorParentType) still holds —
+		// sentinel wrapped, ConduitError adds the code.
+		return nil, invalidProcessorParentTypeErr(fmt.Sprintf("%s: %s", ErrInvalidProcessorParentType, parent.Type))
 	}
 }

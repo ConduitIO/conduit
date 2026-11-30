@@ -25,6 +25,7 @@ import (
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-processor-sdk"
 	"github.com/conduitio/conduit/pkg/foundation/log"
+	"github.com/conduitio/conduit/pkg/plugin/processor/egress/egresstest"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/matryer/is"
@@ -53,7 +54,7 @@ func TestHTTPProcessor_Configure(t *testing.T) {
 			config: config.Config{
 				"request.url": ":not/a/valid/url",
 			},
-			wantErr: "configuration check failed: parse \":not/a/valid/url\": missing protocol scheme",
+			wantErr: "configuration check failed: the URL cannot be parsed (details not shown)",
 		},
 		{
 			name: "invalid method returns error",
@@ -69,7 +70,7 @@ func TestHTTPProcessor_Configure(t *testing.T) {
 				"request.url":        "http://example.com",
 				"backoffRetry.count": "not-a-number",
 			},
-			wantErr: `failed parsing configuration: config invalid: error validating "backoffRetry.count": "not-a-number" value is not a float: invalid parameter type`,
+			wantErr: `failed parsing configuration: config invalid: error validating "backoffRetry.count": value is not a float: invalid parameter type`,
 		},
 		{
 			name: "invalid backoffRetry.min returns error",
@@ -78,7 +79,7 @@ func TestHTTPProcessor_Configure(t *testing.T) {
 				"backoffRetry.count": "1",
 				"backoffRetry.min":   "not-a-duration",
 			},
-			wantErr: `failed parsing configuration: config invalid: error validating "backoffRetry.min": "not-a-duration" value is not a duration: invalid parameter type`,
+			wantErr: `failed parsing configuration: config invalid: error validating "backoffRetry.min": value is not a duration: invalid parameter type`,
 		},
 		{
 			name: "invalid backoffRetry.max returns error",
@@ -87,7 +88,7 @@ func TestHTTPProcessor_Configure(t *testing.T) {
 				"backoffRetry.count": "1",
 				"backoffRetry.max":   "not-a-duration",
 			},
-			wantErr: `failed parsing configuration: config invalid: error validating "backoffRetry.max": "not-a-duration" value is not a duration: invalid parameter type`,
+			wantErr: `failed parsing configuration: config invalid: error validating "backoffRetry.max": value is not a duration: invalid parameter type`,
 		},
 		{
 			name: "invalid backoffRetry.factor returns error",
@@ -96,7 +97,7 @@ func TestHTTPProcessor_Configure(t *testing.T) {
 				"backoffRetry.count":  "1",
 				"backoffRetry.factor": "not-a-number",
 			},
-			wantErr: `failed parsing configuration: config invalid: error validating "backoffRetry.factor": "not-a-number" value is not a float: invalid parameter type`,
+			wantErr: `failed parsing configuration: config invalid: error validating "backoffRetry.factor": value is not a float: invalid parameter type`,
 		},
 		{
 			name: "valid url returns processor",
@@ -389,6 +390,7 @@ func TestHTTPProcessor_Success(t *testing.T) {
 
 			tc.config["request.url"] = srv.URL
 			underTest := NewHTTPProcessor(log.Test(t))
+			underTest.SetDialGuard(egresstest.Guard(t, srv))
 			err := underTest.Configure(ctx, tc.config)
 			is.NoErr(err)
 
@@ -466,6 +468,7 @@ func TestHTTPProcessor_URLTemplate(t *testing.T) {
 				"request.url": srv.URL + tc.pathTmpl,
 			}
 			underTest := NewHTTPProcessor(log.Test(t))
+			underTest.SetDialGuard(egresstest.Guard(t, srv))
 			err := underTest.Configure(context.Background(), cfg)
 			is.NoErr(err)
 
@@ -519,6 +522,7 @@ func TestHTTPProcessor_RetrySuccess(t *testing.T) {
 	}
 
 	underTest := NewHTTPProcessor(log.Test(t))
+	underTest.SetDialGuard(egresstest.Guard(t, srv))
 	err := underTest.Configure(context.Background(), cfg)
 	is.NoErr(err)
 
@@ -555,6 +559,7 @@ func TestHTTPProcessor_RetryFail(t *testing.T) {
 	}
 
 	underTest := NewHTTPProcessor(log.Test(t))
+	underTest.SetDialGuard(egresstest.Guard(t, srv))
 	err := underTest.Configure(context.Background(), cfg)
 	is.NoErr(err)
 

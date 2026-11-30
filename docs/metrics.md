@@ -22,18 +22,60 @@ locally, you can get metrics if you run `curl localhost:8080/metrics`.
     | Pipeline name                                  | Type      | Description                                                                                                    |
     |------------------------------------------------|-----------|----------------------------------------------------------------------------------------------------------------|
     | `conduit_pipelines`                            | Gauge     | Number of pipelines by status.                                                                                 |
+    | `conduit_pipeline_status_persist_failures_total` | Counter | Number of pipeline status writes that failed to reach the pipeline store, by pipeline name. A run keeps going when its status write fails; the stored status, which decides what the next boot starts, lags until a later write lands. Should stay at 0; investigate the database when it rises. |
+    | `conduit_connector_ambient_credentials_total` | Counter | Number of built-in connector decisions about the host's ambient cloud credentials, by plugin and outcome (`used`, `denied_disabled`, `denied_endpoint`, `denied_redirect`, `denied_link_local`, `denied_resource`, `denied_proxy`). See [ambient credentials](operations/ambient-credentials.md). |
     | `conduit_connectors`                           | Gauge     | Number of connectors by type (source, destination).                                                            |
     | `conduit_processors`                           | Gauge     | Number of processors by name and type.                                                                         |
-    | `conduit_connector_bytes`                      | Histogram | Number of bytes* a connector processed by pipeline name, plugin and type (source, destination).                |
+    | `conduit_connector_bytes`                      | Histogram | Number of bytes* a connector processed by pipeline name, plugin, type (source, destination) and component ID.  |
+    | `conduit_connector_records_total`               | Counter   | Number of records a connector processed by pipeline name, plugin, type (source, destination) and component ID. |
+    | `conduit_connector_errors_total`                | Counter   | Number of errors a connector returned by pipeline name, plugin, type (source, destination) and component ID.   |
     | `conduit_dlq_bytes`                            | Histogram | Number of bytes* a DLQ connector processed per pipeline and plugin.                                            |
+    | `conduit_dlq_records_total`                     | Counter   | Number of records a DLQ connector processed per pipeline and plugin.                                           |
+    | `conduit_dlq_errors_total`                      | Counter   | Number of errors a DLQ connector returned per pipeline and plugin.                                             |
     | `conduit_pipeline_execution_duration_seconds`  | Histogram | Amount of time records spent in a pipeline.                                                                    |
-    | `conduit_connector_execution_duration_seconds` | Histogram | Amount of time spent reading or writing records per pipeline, plugin and connector type (source, destination). |
-    | `conduit_processor_execution_duration_seconds` | Histogram | Amount of time spent on processing records per pipeline and processor.                                         |
+    | `conduit_connector_execution_duration_seconds` | Histogram | Amount of time spent reading or writing records per pipeline, plugin, connector type (source, destination) and component ID. |
+    | `conduit_processor_execution_duration_seconds` | Histogram | Amount of time spent on processing records per pipeline, processor and component ID.                           |
+    | `conduit_processor_avro_encode_schema_fallback_total` | Counter | Number of records the `avro.encode` `fromRecord` strategy encoded with an inferred schema because they carried none (by subject). |
     | `conduit_dlq_execution_duration_seconds`       | Histogram | Amount of time spent writing records to DLQ connector per pipeline and plugin.                                 |
     | `conduit_inspector_sessions`                   | Gauge     | Number of inspector sessions by ID of pipeline component (connector or processor)                              |
+    | `conduit_funnel_destination_flushes_total`     | Counter   | Number of times an arch-v2 batching destination's buffer was taken for writing, by pipeline name, plugin, component ID and trigger (`size`, `bytes`, `deadline_arrival`, `deadline_timer`, `ack_queue`, `drain`, `close`). `deadline_timer` counts partial batches flushed by the `sdk.batch.delay` timer. |
+    | `conduit_funnel_destination_flush_linger_seconds` | Histogram | Age of the oldest buffered record when an arch-v2 batching destination's buffer was taken for writing, by pipeline name, plugin and component ID. A p99 above twice `sdk.batch.delay` means the flush is waiting behind something; see [the runbook](operations/archv2-destination-batching.md#a-partial-batch-waits-longer-than-sdkbatchdelay). |
+    | `conduit_funnel_destination_plugin_batching_neutralised_total` | Counter | Number of arch-v2 destination (and dead-letter-queue) builds whose plugin was configured with `sdk.batch.size` or `sdk.batch.delay` `0` so it does not batch behind the engine, by pipeline name, plugin and component ID. Counted once per start of the pipeline, recovery restarts included. A destination that is slow behind a 1-record source and is not counted may batch inside its plugin without declaring `sdk.batch.*`; see [the runbook](operations/archv2-destination-batching.md). |
 
   *We calculate bytes based on the JSON representation of the record payload
   and key.
+
+  **`component_id` label (added in P7):** `conduit_connector_bytes`,
+  `conduit_connector_execution_duration_seconds` and
+  `conduit_processor_execution_duration_seconds` carry a `component_id` label
+  holding the connector or processor **instance ID** — the same ID space used
+  by the topology nodes and by `conduit_inspector_sessions` /
+  `conduit_inspector_dropped_records_total`. This is an additive change: no
+  existing label was removed, so dashboards/queries that only aggregate on the
+  pre-existing labels (`pipeline_name`, `plugin`, `type`/`processor`) keep
+  working unchanged. Per-node attribution (e.g. a fleet UI's per-node
+  throughput view) is opt-in — group or filter by `component_id` to get it.
+  Because a new label starts a new Prometheus series, upgrading Conduit resets
+  the counters/histograms these three metrics contribute to (the old series
+  stop being written, new ones carrying `component_id` start from zero); this
+  does not affect any other metric and has no effect on pipeline state or
+  data.
+
+  **Record and error counters (added for connector observability, #3013):**
+  `conduit_connector_records_total` and `conduit_connector_errors_total` carry
+  the same `pipeline_name`/`plugin`/`type`/`component_id` label set as
+  `conduit_connector_bytes` and `conduit_connector_execution_duration_seconds`,
+  so a dashboard can join records, bytes, latency and errors on `component_id`.
+  `records` is incremented at the connector boundary — once per record read
+  from a source, once per record a destination acknowledged — and therefore
+  matches the bytes/latency metrics' existing semantics. `errors` is incremented
+  once per read/write/ack failure the connector returns; it records only _that_
+  an error occurred (never the message or code), so the metric's cardinality
+  stays bounded. To get the error detail, read the pipeline error from the API
+  or logs. The DLQ variants (`conduit_dlq_records_total`,
+  `conduit_dlq_errors_total`) follow the DLQ bytes/duration metrics' two-label
+  `pipeline_name`/`plugin` shape and count records written to, and errors
+  returned by, the DLQ connector.
 
 - **Go runtime metrics**: The default metrics exposed by Prometheus' official Go
   package, [client_golang](https://pkg.go.dev/github.com/prometheus/client_golang).

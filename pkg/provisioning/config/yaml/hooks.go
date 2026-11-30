@@ -15,14 +15,17 @@
 package yaml
 
 import (
-	"os"
-
 	"github.com/conduitio/yaml/v3"
 )
 
 func envDecoderHook(_ []string, node *yaml.Node) {
 	if node.Kind == yaml.ScalarNode && node.Tag == "!!str" {
-		node.SetString(os.ExpandEnv(node.Value))
+		// Keep ${VAR} references unresolved: the provisioner resolves them at
+		// runtime against the current environment, so a secret is never stored
+		// expanded. The $$ escape (a literal $) is collapsed there too, in one
+		// place (env.ResolveEnv), so it also protects the text when the
+		// reference is resolved: $${VAR} stays the literal ${VAR}.
+		_ = node
 	}
 }
 

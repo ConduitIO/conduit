@@ -1,14 +1,14 @@
 {
   "specification": {
     "name": "unwrap.debezium",
-    "summary": "Unwraps a Debezium record from the input [OpenCDC record](https://conduit.io/docs/using/opencdc-record).",
-    "description": "In this processor, the wrapped (Debezium) record replaces the wrapping record (being processed) \ncompletely, except for the position.\n\nThe Debezium record's metadata and the wrapping record's metadata is merged, with the Debezium metadata having precedence.\n\nThis is useful in cases where Conduit acts as an intermediary between a Debezium source and a Debezium destination. \nIn such cases, the Debezium record is set as the [OpenCDC record](https://conduit.io/docs/using/opencdc-record)'s payload,and needs to be unwrapped for further usage.",
+    "summary": "Unwraps a Debezium record from the input [OpenCDC record](https://conduitdata.io/docs/using/opencdc-record).",
+    "description": "In this processor, the wrapped (Debezium) record replaces the wrapping record (being processed) \ncompletely, except for the position.\n\nThe Debezium record's metadata and the wrapping record's metadata is merged, with the Debezium metadata having precedence.\n\nThis is useful in cases where Conduit acts as an intermediary between a Debezium source and a Debezium destination. \nIn such cases, the Debezium record is set as the [OpenCDC record](https://conduitdata.io/docs/using/opencdc-record)'s payload,and needs to be unwrapped for further usage.",
     "version": "v0.1.0",
     "author": "Meroxa, Inc.",
     "parameters": {
       "field": {
         "default": ".Payload.After",
-        "description": "Field is a reference to the field that contains the Debezium record.\n\nFor more information about the format, see [Referencing fields](https://conduit.io/docs/using/processors/referencing-fields).",
+        "description": "Field is a reference to the field that contains the Debezium record.\n\nFor more information about the format, see [Referencing fields](https://conduitdata.io/docs/using/processors/referencing-fields).",
         "type": "string",
         "validations": [
           {
@@ -35,11 +35,33 @@
         "type": "bool",
         "validations": null
       },
+      "sdk.schema.encode.key.strategy": {
+        "default": "infer",
+        "description": "How to build a new key schema when the processed key no longer fits the schema the record carried. \"infer\" extracts a schema from the values (Avro int becomes long, date becomes timestamp-micros, decimals become decimal(31,10)). \"extend\" keeps the carried type of every field still present, adds new top-level fields as nullable with a null default, leaves out removed top-level fields, and fails the record if a value does not fit its carried type.",
+        "type": "string",
+        "validations": [
+          {
+            "type": "inclusion",
+            "value": "infer,extend"
+          }
+        ]
+      },
       "sdk.schema.encode.payload.enabled": {
         "default": "true",
         "description": "Whether to encode the record payload using its corresponding schema from the schema registry.",
         "type": "bool",
         "validations": null
+      },
+      "sdk.schema.encode.payload.strategy": {
+        "default": "infer",
+        "description": "How to build a new payload schema when the processed payload no longer fits the schema the record carried. \"infer\" extracts a schema from the values (Avro int becomes long, date becomes timestamp-micros, decimals become decimal(31,10)). \"extend\" keeps the carried type of every field still present, adds new top-level fields as nullable with a null default, leaves out removed top-level fields, and fails the record if a value does not fit its carried type.",
+        "type": "string",
+        "validations": [
+          {
+            "type": "inclusion",
+            "value": "infer,extend"
+          }
+        ]
       }
     }
   },

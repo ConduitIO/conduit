@@ -19,8 +19,10 @@ import (
 	"testing"
 
 	"github.com/conduitio/conduit-commons/database/inmemory"
+	"github.com/conduitio/conduit-commons/lang"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/log"
+	"github.com/conduitio/conduit/pkg/pipeline"
 	"github.com/conduitio/conduit/pkg/processor"
 	"github.com/conduitio/conduit/pkg/provisioning/config"
 	"github.com/conduitio/conduit/pkg/provisioning/mock"
@@ -236,6 +238,7 @@ func TestActionBuilder_Build(t *testing.T) {
 			pipelineID:             oldConfig.ID,
 			connectorService:       connSrv,
 			connectorPluginService: connPlugSrv,
+			deleted:                &deletedConnector{},
 		},
 		deleteProcessorAction{
 			cfg: oldConfig.Connectors[3].Processors[0],
@@ -244,6 +247,7 @@ func TestActionBuilder_Build(t *testing.T) {
 				Type: processor.ParentTypeConnector,
 			},
 			processorService: procSrv,
+			deleted:          &deletedProcessor{},
 		},
 		deleteProcessorAction{
 			cfg: oldConfig.Processors[3],
@@ -252,6 +256,7 @@ func TestActionBuilder_Build(t *testing.T) {
 				Type: processor.ParentTypePipeline,
 			},
 			processorService: procSrv,
+			deleted:          &deletedProcessor{},
 		},
 	}
 	wantNewActions := []action{
@@ -342,11 +347,129 @@ func TestActionsBuilder_PreparePipelineActions_Create(t *testing.T) {
 
 	want := []action{createPipelineAction{
 		cfg:             newConfig,
+		provisionedBy:   pipeline.ProvisionTypeConfig,
 		pipelineService: pipSrv,
 	}}
 
 	got := srv.newActionsBuilder().preparePipelineActions(oldConfig, newConfig)
 	is.Equal(got, want)
+}
+
+// TestService_Import_ProvisionType is the regression test for #1274: pipelines
+// created via the public Import method (used by embedders) must be tagged
+// ProvisionTypeAPI so the config-file reconciliation does not delete them on
+// restart, while the config-file path keeps tagging as ProvisionTypeConfig.
+// Previously Import hardcoded ProvisionTypeConfig, so embedder-provisioned
+// pipelines were swept on restart.
+func TestService_Import_ProvisionType(t *testing.T) {
+	newCfg := func() config.Pipeline {
+		return config.Pipeline{
+			ID:   "p-" + uuid.NewString(),
+			Name: "test",
+			DLQ:  config.DLQ{WindowSize: lang.Ptr(1), WindowNackThreshold: lang.Ptr(0)},
+		}
+	}
+	testCases := []struct {
+		name string
+		do   func(s *Service, ctx context.Context, cfg config.Pipeline) error
+		want pipeline.ProvisionType
+	}{
+		{
+			"public Import tags API",
+			func(s *Service, ctx context.Context, cfg config.Pipeline) error { return s.Import(ctx, cfg) },
+			pipeline.ProvisionTypeAPI,
+		},
+		{
+			"config-file path tags Config",
+			func(s *Service, ctx context.Context, cfg config.Pipeline) error {
+				return s.importPipeline(ctx, cfg, pipeline.ProvisionTypeConfig)
+			},
+			pipeline.ProvisionTypeConfig,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			is := is.New(t)
+			ctx := context.Background()
+			ctrl := gomock.NewController(t)
+			srv, pipSrv, _, _, _, _ := newTestService(ctrl, log.Nop())
+			cfg := newCfg()
+
+			pipSrv.EXPECT().Get(ctx, cfg.ID).Return(nil, pipeline.ErrInstanceNotFound)
+			// gomock fails the test if Create is called with any other provision type.
+			pipSrv.EXPECT().Create(ctx, cfg.ID, gomock.Any(), tc.want)
+			pipSrv.EXPECT().UpdateDLQ(ctx, cfg.ID, gomock.Any())
+
+			is.NoErr(tc.do(srv, ctx, cfg))
+		})
+	}
+}
+
+// TestService_deleteOldPipelines_SkipsNonConfig pins the other half of #1274: the
+// restart reconciliation sweep must not delete a pipeline that isn't config-file
+// provisioned (e.g. one created by an embedder via Import, tagged API), even when
+// it is absent from the current config files. gomock fails if Delete is called.
+func TestService_deleteOldPipelines_SkipsNonConfig(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+	srv, pipSrv, _, _, _, _ := newTestService(ctrl, log.Nop())
+
+	pipSrv.EXPECT().List(ctx).Return(map[string]*pipeline.Instance{
+		"embedder-pl": {ID: "embedder-pl", ProvisionedBy: pipeline.ProvisionTypeAPI},
+	})
+
+	// keepIDs is empty: the pipeline is in no config file, yet must survive.
+	deleted := srv.deleteOldPipelines(ctx, nil)
+	is.Equal(len(deleted), 0)
+}
+
+// TestService_provisionPipeline_StatusStopped is the regression test for #2061: a
+// pipeline whose config says `status: stopped` must not be resumed on restart.
+// Only the StatusSystemStopped auto-resume marker is converted to StatusUserStopped
+// (the necessary-and-sufficient state); other statuses are left as-is. In every
+// case the pipeline must not be started (lifecycleService has no Start expectation,
+// so gomock fails the test if Start is called).
+func TestService_provisionPipeline_StatusStopped(t *testing.T) {
+	testCases := []struct {
+		name          string
+		status        pipeline.Status
+		wantConverted bool // whether UpdateStatus(UserStopped) is expected
+	}{
+		// was running before restart -> SystemStopped -> must be converted so
+		// lifecycle.Init does not auto-resume it (the #2061 bug)
+		{"SystemStopped is converted to UserStopped", pipeline.StatusSystemStopped, true},
+		// already user-stopped: nothing to do, guard must skip
+		{"UserStopped is left alone", pipeline.StatusUserStopped, false},
+		// crashed while degraded: functionally stopped already, guard must skip
+		{"Degraded is left alone", pipeline.StatusDegraded, false},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			is := is.New(t)
+			ctx := context.Background()
+			ctrl := gomock.NewController(t)
+			srv, pipSrv, _, _, _, _ := newTestService(ctrl, log.Nop())
+
+			// existing pipeline with a config identical to the incoming one, so the
+			// import produces no actions and the test isolates the status handling.
+			instance := &pipeline.Instance{
+				ID:            "p1",
+				Config:        pipeline.Config{Name: "p1"},
+				DLQ:           pipeline.DefaultDLQ,
+				ProvisionedBy: pipeline.ProvisionTypeConfig,
+			}
+			instance.SetStatus(tc.status)
+			cfg := config.Pipeline{ID: "p1", Status: config.StatusStopped}
+
+			pipSrv.EXPECT().Get(gomock.Any(), "p1").Return(instance, nil).AnyTimes()
+			if tc.wantConverted {
+				pipSrv.EXPECT().UpdateStatus(gomock.Any(), "p1", pipeline.StatusUserStopped, "")
+			}
+
+			is.NoErr(srv.provisionPipeline(ctx, cfg))
+		})
+	}
 }
 
 func TestActionsBuilder_PreparePipelineActions_Delete(t *testing.T) {
@@ -360,7 +483,10 @@ func TestActionsBuilder_PreparePipelineActions_Delete(t *testing.T) {
 	newConfig := config.Pipeline{}
 
 	want := []action{deletePipelineAction{
-		cfg:             oldConfig,
+		cfg: oldConfig,
+		// the delete action must carry the builder's provision type so a rollback
+		// recreates the pipeline with the correct type (not the API zero value)
+		provisionedBy:   pipeline.ProvisionTypeConfig,
 		pipelineService: pipSrv,
 	}}
 
@@ -518,6 +644,7 @@ func TestActionsBuilder_PrepareConnectorActions_Delete(t *testing.T) {
 		pipelineID:             pipelineID,
 		connectorService:       connSrv,
 		connectorPluginService: connPlugSrv,
+		deleted:                &deletedConnector{},
 	}}
 
 	got := srv.newActionsBuilder().prepareConnectorActions(oldConfig, newConfig, pipelineID)
@@ -630,6 +757,7 @@ func TestActionsBuilder_PrepareConnectorActions_Recreate(t *testing.T) {
 				pipelineID:             pipelineID,
 				connectorService:       connSrv,
 				connectorPluginService: connPlugSrv,
+				deleted:                &deletedConnector{},
 			}, createConnectorAction{
 				cfg:                    tc.newConfig,
 				pipelineID:             pipelineID,
@@ -684,6 +812,7 @@ func TestActionsBuilder_PrepareProcessorActions_Delete(t *testing.T) {
 		cfg:              oldConfig,
 		parent:           parent,
 		processorService: procSrv,
+		deleted:          &deletedProcessor{},
 	}}
 
 	got := srv.newActionsBuilder().prepareProcessorActions(oldConfig, newConfig, parent)
@@ -767,8 +896,19 @@ type fakeAction struct {
 	string   string
 	do       func(context.Context) error
 	rollback func(context.Context) error
+	describe func() Change
 }
 
 func (f fakeAction) String() string                     { return f.string }
 func (f fakeAction) Do(ctx context.Context) error       { return f.do(ctx) }
 func (f fakeAction) Rollback(ctx context.Context) error { return f.rollback(ctx) }
+
+// Describe returns the zero Change when describe is unset — the existing
+// executeActions/rollbackActions tests in this file only exercise Do/
+// Rollback and never call Describe, so they don't need to set it.
+func (f fakeAction) Describe() Change {
+	if f.describe == nil {
+		return Change{}
+	}
+	return f.describe()
+}

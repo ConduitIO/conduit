@@ -76,15 +76,25 @@ type webSocketProxy struct {
 	pingPeriod time.Duration
 }
 
-func newWebSocketProxy(ctx context.Context, handler http.Handler, logger log.CtxLogger) *webSocketProxy {
+func newWebSocketProxy(ctx context.Context, handler http.Handler, logger log.CtxLogger, checkOrigin func(*http.Request) bool) *webSocketProxy {
+	upgrader := websocket.Upgrader{
+		ReadBufferSize:  1024,
+		WriteBufferSize: 1024,
+		// A browser that offers subprotocols (the UI carries its API token in
+		// one) requires the server to select one it offered. Never the carrier.
+		Subprotocols: []string{"conduit"},
+	}
+	// A websocket upgrade never passes through the HTTP CORS middleware, so the
+	// origin allowlist must be enforced here or gorilla's same-origin default
+	// would reject every cross-origin stream. nil keeps that default.
+	if checkOrigin != nil {
+		upgrader.CheckOrigin = checkOrigin
+	}
 	proxy := &webSocketProxy{
-		handler: handler,
-		done:    ctx.Done(),
-		logger:  logger.WithComponent("grpcutil.webSocketProxy"),
-		upgrader: websocket.Upgrader{
-			ReadBufferSize:  1024,
-			WriteBufferSize: 1024,
-		},
+		handler:    handler,
+		done:       ctx.Done(),
+		logger:     logger.WithComponent("grpcutil.webSocketProxy"),
+		upgrader:   upgrader,
 		writeWait:  defaultWriteWait,
 		pongWait:   defaultPongWait,
 		pingPeriod: (defaultPongWait * 9) / 10,
@@ -218,7 +228,8 @@ func (p *webSocketProxy) readFromHTTPResponse(ctx context.Context, responseReade
 			continue
 		}
 
-		p.logger.Trace(ctx).Msgf("[write] scanned %v", scanner.Text())
+		// Never log the message itself: inspector streams carry record data.
+		p.logger.Trace(ctx).Int("size", len(scanner.Bytes())).Msg("[write] scanned message")
 		c <- scanner.Bytes()
 	}
 
@@ -228,6 +239,21 @@ func (p *webSocketProxy) readFromHTTPResponse(ctx context.Context, responseReade
 	}
 
 	p.logger.Debug(ctx).Msg("scanner reached end of input data")
+}
+
+// logWriteFailure logs a failed write of message to the client. Only the size
+// of the message is logged: inspector messages are records.
+func (p *webSocketProxy) logWriteFailure(ctx context.Context, message []byte, err error) {
+	// NB: if this connection has been closed by the client
+	// then that will cancel the request context, which in turn
+	// makes the request return `{"code":1,"message":"context canceled","details":[]}`.
+	// This proxy will try to write that, but will fail,
+	// because the connection has already been closed.
+	e := p.logger.Warn(ctx)
+	if string(message) == `{"code":1,"message":"context canceled","details":[]}` {
+		e = p.logger.Trace(ctx)
+	}
+	e.Int("message_size", len(message)).Err(err).Msg("failed writing websocket message")
 }
 
 func (p *webSocketProxy) startWebSocketWrite(ctx context.Context, messages chan []byte, conn *websocket.Conn, cancelFn func()) {
@@ -254,16 +280,7 @@ func (p *webSocketProxy) startWebSocketWrite(ctx context.Context, messages chan 
 			}
 
 			if err := conn.WriteMessage(websocket.TextMessage, message); err != nil {
-				// NB: if this connection has been closed by the client
-				// then that will cancel the request context, which in turn
-				// makes the request return `{"code":1,"message":"context canceled","details":[]}`.
-				// This proxy will try to write that, but will fail,
-				// because the connection has already been closed.
-				e := p.logger.Warn(ctx)
-				if string(message) == `{"code":1,"message":"context canceled","details":[]}` {
-					e = p.logger.Trace(ctx)
-				}
-				e.Bytes("message", message).Err(err).Msg("failed writing websocket message")
+				p.logWriteFailure(ctx, message, err)
 				return
 			}
 		case <-ticker.C:

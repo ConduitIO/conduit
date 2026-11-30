@@ -22,11 +22,16 @@ import (
 	"github.com/conduitio/conduit/cmd/conduit/root/connectorplugins"
 	"github.com/conduitio/conduit/cmd/conduit/root/connectors"
 	"github.com/conduitio/conduit/cmd/conduit/root/docs"
+	"github.com/conduitio/conduit/cmd/conduit/root/doctor"
+	"github.com/conduitio/conduit/cmd/conduit/root/generate"
 	"github.com/conduitio/conduit/cmd/conduit/root/initialize"
+	"github.com/conduitio/conduit/cmd/conduit/root/mcp"
+	"github.com/conduitio/conduit/cmd/conduit/root/migrate"
 	"github.com/conduitio/conduit/cmd/conduit/root/open"
 	"github.com/conduitio/conduit/cmd/conduit/root/pipelines"
 	"github.com/conduitio/conduit/cmd/conduit/root/processorplugins"
 	"github.com/conduitio/conduit/cmd/conduit/root/processors"
+	"github.com/conduitio/conduit/cmd/conduit/root/quickstart"
 	"github.com/conduitio/conduit/cmd/conduit/root/run"
 	"github.com/conduitio/conduit/cmd/conduit/root/version"
 	"github.com/conduitio/conduit/pkg/conduit"
@@ -45,8 +50,9 @@ type RootFlags struct {
 	Version bool `long:"version" short:"v" usage:"show the current Conduit version"`
 
 	// Global Flags
-	GRPCAddress string `long:"api.grpc.address" usage:"address where Conduit is running" persistent:"true"`
-	ConfigPath  string `long:"config.path" usage:"path to the configuration file" persistent:"true"`
+	GRPCAddress  string `long:"api.grpc.address" usage:"address where Conduit is running" persistent:"true"`
+	APITokenFile string `long:"api.token-file" usage:"path to a file containing the API bearer token (or set CONDUIT_API_TOKEN / CONDUIT_API_TOKEN_FILE)" persistent:"true"`
+	ConfigPath   string `long:"config.path" usage:"path to the configuration file" persistent:"true"`
 }
 
 type RootCommand struct {
@@ -92,12 +98,18 @@ func (c *RootCommand) SubCommands() []ecdysis.Command {
 		&config.ConfigCommand{RunCmd: runCmd},
 		&connectors.ConnectorsCommand{},
 		&connectorplugins.ConnectorPluginsCommand{},
+		&doctor.DoctorCommand{},
+		&doctor.PluginSpecCheckCommand{},
 		&docs.DocsCommand{},
+		&generate.Command{},
 		&initialize.InitCommand{Cfg: &runCmd.Cfg},
+		&mcp.MCPCommand{},
+		&migrate.MigrateCommand{},
 		&open.OpenCommand{},
 		&pipelines.PipelinesCommand{},
 		&processors.ProcessorsCommand{},
 		&processorplugins.ProcessorPluginsCommand{},
+		&quickstart.QuickstartCommand{},
 		&version.VersionCommand{},
 		runCmd,
 	}

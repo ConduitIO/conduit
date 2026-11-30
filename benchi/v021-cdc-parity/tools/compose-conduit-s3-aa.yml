@@ -1,0 +1,52 @@
+# A/A control for conduit-s3: byte-for-byte compose-conduit-s3.yml with only the
+# container_name changed. The spread between the two is the noise floor for this pair.
+# Conduit S3-destination arm (conduit-s3). Built from the SAME
+# conduit-bench:v021-cdc-parity image as the conduit arm by run.sh, but runs the
+# S3-destination pipeline (../pipelines/conduit-s3.yml) instead of the file-sink
+# pipeline: builtin:postgres CDC source (bench_source_i) -> builtin:s3
+# destination (MinIO bucket "bench").
+#
+# No sink volume is mounted: ground truth for this arm is the records the
+# builtin:s3 sink wrote to MinIO, counted by the count hooks in ../bench.yml
+# (which run in the counter container against the MinIO service), not a file.
+# The source connector config is byte-for-byte the same as the file-sink conduit
+# arm, so the only variable is the sink.
+services:
+  conduit:
+    image: conduit-bench:v021-cdc-parity
+    container_name: cdcparity-conduit-s3-aa
+    # Built locally and never pushed; benchi's `docker compose pull` must not
+    # try to fetch it.
+    pull_policy: never
+    # sh -c + exec so signals reach conduit (graceful shutdown flushes the
+    # --dev.* profiles). CONDUIT_ENGINE_ARGS / CONDUIT_LOG_ARGS / CONDUIT_GO_ENV are empty at
+    # shipped defaults, and an empty CONDUIT_GO_ENV means GOGC and GOMEMLIMIT are
+    # not set in the container at all (run.sh builds it from CONDUIT_GOGC and
+    # CONDUIT_GOMEMLIMIT, and refuses a value the Go runtime would ignore)
+    # (classic engine, info logging); CONDUIT_EXTRA_ARGS is empty in every measured run;
+    # run.sh sets it only for a PROFILE=1 diagnostic run.
+    command:
+      - sh
+      - -c
+    # Three startup guards landed in Conduit after this harness was written, and
+    # each one refuses to start rather than running unsafely. The flags are
+    # LITERAL here, not an ${ENV:-} reference, because an unset variable would
+    # drop a guard silently — which is how the 2026-11-28 run lost every Conduit
+    # arm to `code: api.token_required` while Debezium's arms ran fine.
+    #
+    #   api.token_required — the image binds the HTTP and gRPC APIs to
+    #   0.0.0.0 by default, which is network-reachable with no token. The
+    #   benchmark needs no API access (the metrics collector watches only
+    #   cdcparity-postgres and cdcparity-loader, and the comparison number comes
+    #   from the ground-truth hooks), so both bind to loopback.
+      - ${CONDUIT_GO_ENV:-} exec /app/conduit run --pipelines.path /app/pipelines --api.http.address 127.0.0.1:8080 --api.grpc.address 127.0.0.1:8084 ${CONDUIT_ENGINE_ARGS:-} ${CONDUIT_LOG_ARGS:-} ${CONDUIT_EXTRA_ARGS:-}
+    stop_grace_period: 60s
+    volumes:
+      - ${PROF_DIR:-/tmp/cdcparity-prof}:/prof
+      - ../pipelines/conduit-s3.yml:/app/pipelines/conduit-s3.yml:ro
+    networks:
+      - benchi
+
+networks:
+  benchi:
+    external: true

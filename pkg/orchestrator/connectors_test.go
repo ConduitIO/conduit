@@ -22,6 +22,7 @@ import (
 	"github.com/conduitio/conduit-commons/database/inmemory"
 	"github.com/conduitio/conduit/pkg/connector"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/pipeline"
 	"github.com/google/uuid"
@@ -34,6 +35,8 @@ func TestConnectorOrchestrator_Create_Success(t *testing.T) {
 	ctx := context.Background()
 	db := &inmemory.DB{}
 	plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock := newMockServices(t)
+	lifecycleMock.EXPECT().IsActive(gomock.Any()).Return(false).Times(1)
+	expectMutation(t, lifecycleMock, gomock.Any(), true)
 
 	pl := &pipeline.Instance{
 		ID: uuid.NewString(),
@@ -109,11 +112,12 @@ func TestConnectorOrchestrator_Create_PipelineRunning(t *testing.T) {
 	ctx := context.Background()
 	db := &inmemory.DB{}
 	plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock := newMockServices(t)
+	lifecycleMock.EXPECT().IsActive(gomock.Any()).Return(true).Times(1)
 
 	pl := &pipeline.Instance{
 		ID: uuid.NewString(),
 	}
-	pl.SetStatus(pipeline.StatusRunning)
+	pl.SetStatus(pipeline.StatusRecovering) // in recovery backoff: the old status check let this through
 
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), pl.ID).
@@ -154,6 +158,8 @@ func TestConnectorOrchestrator_Create_CreateConnectorError(t *testing.T) {
 	ctx := context.Background()
 	db := &inmemory.DB{}
 	plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock := newMockServices(t)
+	lifecycleMock.EXPECT().IsActive(gomock.Any()).Return(false).Times(1)
+	expectMutation(t, lifecycleMock, gomock.Any(), true)
 
 	pl := &pipeline.Instance{
 		ID: uuid.NewString(),
@@ -195,6 +201,8 @@ func TestConnectorOrchestrator_Create_AddConnectorError(t *testing.T) {
 	ctx := context.Background()
 	db := &inmemory.DB{}
 	plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock := newMockServices(t)
+	lifecycleMock.EXPECT().IsActive(gomock.Any()).Return(false).Times(1)
+	expectMutation(t, lifecycleMock, gomock.Any(), true)
 
 	pl := &pipeline.Instance{
 		ID: uuid.NewString(),
@@ -258,6 +266,7 @@ func TestConnectorOrchestrator_Delete_Success(t *testing.T) {
 	ctx := context.Background()
 	db := &inmemory.DB{}
 	plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock := newMockServices(t)
+	expectMutation(t, lifecycleMock, gomock.Any(), true)
 
 	pl := &pipeline.Instance{
 		ID: uuid.NewString(),
@@ -310,11 +319,12 @@ func TestConnectorOrchestrator_Delete_PipelineRunning(t *testing.T) {
 	ctx := context.Background()
 	db := &inmemory.DB{}
 	plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock := newMockServices(t)
+	expectMutation(t, lifecycleMock, gomock.Any(), false)
 
 	pl := &pipeline.Instance{
 		ID: uuid.NewString(),
 	}
-	pl.SetStatus(pipeline.StatusRunning)
+	pl.SetStatus(pipeline.StatusRecovering) // in recovery backoff: the old status check let this through
 
 	conn := &connector.Instance{
 		ID:         uuid.NewString(),
@@ -331,7 +341,12 @@ func TestConnectorOrchestrator_Delete_PipelineRunning(t *testing.T) {
 	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
 	err := orc.Connectors.Delete(ctx, conn.ID)
 	is.True(err != nil)
-	is.Equal(pipeline.ErrPipelineRunning, err)
+	is.True(cerrors.Is(err, pipeline.ErrPipelineRunning)) // sentinel still in the chain
+
+	ce, ok := conduiterr.Get(err)
+	is.True(ok) // also carries a machine-actionable ConduitError code
+	is.Equal(ce.Code.Reason(), pipeline.CodePipelineRunning.Reason())
+	is.True(ce.Suggestion != "") // with a suggested fix
 }
 
 func TestConnectorOrchestrator_Delete_ProcessorAttached(t *testing.T) {
@@ -366,6 +381,7 @@ func TestConnectorOrchestrator_Delete_Fail(t *testing.T) {
 	ctx := context.Background()
 	db := &inmemory.DB{}
 	plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock := newMockServices(t)
+	expectMutation(t, lifecycleMock, gomock.Any(), true)
 
 	pl := &pipeline.Instance{
 		ID: uuid.NewString(),
@@ -399,6 +415,7 @@ func TestConnectorOrchestrator_Delete_RemoveConnectorFailed(t *testing.T) {
 	ctx := context.Background()
 	db := &inmemory.DB{}
 	plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock := newMockServices(t)
+	expectMutation(t, lifecycleMock, gomock.Any(), true)
 
 	pl := &pipeline.Instance{
 		ID: uuid.NewString(),
@@ -424,18 +441,10 @@ func TestConnectorOrchestrator_Delete_RemoveConnectorFailed(t *testing.T) {
 	plsMock.EXPECT().
 		RemoveConnector(gomock.AssignableToTypeOf(ctxType), pl.ID, conn.ID).
 		Return(nil, wantErr)
-	// rollback
+	// rollback: the same instance is restored, not created again (#3137)
 	consMock.EXPECT().
-		Create(
-			gomock.AssignableToTypeOf(ctxType),
-			conn.ID,
-			conn.Type,
-			conn.Plugin,
-			pl.ID,
-			conn.Config,
-			connector.ProvisionTypeAPI,
-		).
-		Return(conn, nil)
+		Restore(gomock.AssignableToTypeOf(ctxType), conn).
+		Return(nil)
 
 	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
 	err := orc.Connectors.Delete(ctx, conn.ID)
@@ -448,6 +457,8 @@ func TestConnectorOrchestrator_Update_Success(t *testing.T) {
 	ctx := context.Background()
 	db := &inmemory.DB{}
 	plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock := newMockServices(t)
+	lifecycleMock.EXPECT().IsActive(gomock.Any()).Return(false).Times(1)
+	expectMutation(t, lifecycleMock, gomock.Any(), true)
 
 	pl := &pipeline.Instance{
 		ID: uuid.NewString(),
@@ -518,11 +529,12 @@ func TestConnectorOrchestrator_Update_PipelineRunning(t *testing.T) {
 	ctx := context.Background()
 	db := &inmemory.DB{}
 	plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock := newMockServices(t)
+	lifecycleMock.EXPECT().IsActive(gomock.Any()).Return(true).Times(1)
 
 	pl := &pipeline.Instance{
 		ID: uuid.NewString(),
 	}
-	pl.SetStatus(pipeline.StatusRunning)
+	pl.SetStatus(pipeline.StatusRecovering) // in recovery backoff: the old status check let this through
 
 	conn := &connector.Instance{
 		ID:         uuid.NewString(),
@@ -540,7 +552,12 @@ func TestConnectorOrchestrator_Update_PipelineRunning(t *testing.T) {
 	got, err := orc.Connectors.Update(ctx, conn.ID, conn.Plugin, connector.Config{})
 	is.True(got == nil)
 	is.True(err != nil)
-	is.Equal(pipeline.ErrPipelineRunning, err)
+	is.True(cerrors.Is(err, pipeline.ErrPipelineRunning)) // sentinel still in the chain
+
+	ce, ok := conduiterr.Get(err)
+	is.True(ok) // also carries a machine-actionable ConduitError code
+	is.Equal(ce.Code.Reason(), pipeline.CodePipelineRunning.Reason())
+	is.True(ce.Suggestion != "") // with a suggested fix
 }
 
 func TestConnectorOrchestrator_Update_Fail(t *testing.T) {
@@ -548,6 +565,8 @@ func TestConnectorOrchestrator_Update_Fail(t *testing.T) {
 	ctx := context.Background()
 	db := &inmemory.DB{}
 	plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock := newMockServices(t)
+	lifecycleMock.EXPECT().IsActive(gomock.Any()).Return(false).Times(1)
+	expectMutation(t, lifecycleMock, gomock.Any(), true)
 
 	pl := &pipeline.Instance{
 		ID: uuid.NewString(),
@@ -579,4 +598,65 @@ func TestConnectorOrchestrator_Update_Fail(t *testing.T) {
 	is.True(got == nil)
 	is.True(err != nil)
 	is.True(cerrors.Is(err, wantErr))
+}
+
+// The "$$" escape is a literal "$" at runtime, so validation (create and
+// update through the API) must see the collapsed text, while the stored
+// settings keep the escape.
+func TestConnectorOrchestrator_CreateUpdate_ValidateCollapsesDollarEscape(t *testing.T) {
+	const stored = `{{ $$x := index .Metadata "t" }}{{ $$x }} ${KEEP} $$${KEEP}`
+	const validated = `{{ $x := index .Metadata "t" }}{{ $x }} ${KEEP} $${KEEP}`
+
+	t.Run("create", func(t *testing.T) {
+		is := is.New(t)
+		ctx := context.Background()
+		plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock := newMockServices(t)
+		lifecycleMock.EXPECT().IsActive(gomock.Any()).Return(false).Times(1)
+		expectMutation(t, lifecycleMock, gomock.Any(), true)
+		pl := &pipeline.Instance{ID: uuid.NewString()}
+		pl.SetStatus(pipeline.StatusSystemStopped)
+		cfg := connector.Config{Name: "c", Settings: map[string]string{"topic": stored}}
+		want := &connector.Instance{ID: uuid.NewString(), Type: connector.TypeDestination, Plugin: "p", PipelineID: pl.ID, Config: cfg}
+
+		plsMock.EXPECT().Get(gomock.AssignableToTypeOf(ctxType), pl.ID).Return(pl, nil)
+		connPluginMock.EXPECT().
+			ValidateDestinationConfig(gomock.AssignableToTypeOf(ctxType), "p", map[string]string{"topic": validated}).
+			Return(nil)
+		consMock.EXPECT().
+			Create(gomock.AssignableToTypeOf(ctxType), gomock.AssignableToTypeOf(""), connector.TypeDestination, "p", pl.ID, cfg, connector.ProvisionTypeAPI).
+			Return(want, nil)
+		plsMock.EXPECT().AddConnector(gomock.AssignableToTypeOf(ctxType), pl.ID, want.ID).Return(pl, nil)
+
+		orc := NewOrchestrator(&inmemory.DB{}, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
+		_, err := orc.Connectors.Create(ctx, connector.TypeDestination, "p", pl.ID, cfg)
+		is.NoErr(err)
+		is.Equal(cfg.Settings["topic"], stored) // the caller's settings are not modified
+	})
+
+	t.Run("update", func(t *testing.T) {
+		is := is.New(t)
+		ctx := context.Background()
+		plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock := newMockServices(t)
+		lifecycleMock.EXPECT().IsActive(gomock.Any()).Return(false).Times(1)
+		expectMutation(t, lifecycleMock, gomock.Any(), true)
+		pl := &pipeline.Instance{ID: uuid.NewString()}
+		pl.SetStatus(pipeline.StatusSystemStopped)
+		conn := &connector.Instance{
+			ID: uuid.NewString(), Plugin: "p", PipelineID: pl.ID, Type: connector.TypeDestination,
+			Config: connector.Config{Name: "c", Settings: map[string]string{"topic": "old"}},
+		}
+		newCfg := connector.Config{Name: "c", Settings: map[string]string{"topic": stored}}
+
+		consMock.EXPECT().Get(gomock.AssignableToTypeOf(ctxType), conn.ID).Return(conn, nil)
+		plsMock.EXPECT().Get(gomock.AssignableToTypeOf(ctxType), pl.ID).Return(pl, nil)
+		connPluginMock.EXPECT().
+			ValidateDestinationConfig(gomock.Any(), "p", map[string]string{"topic": validated}).
+			Return(nil)
+		consMock.EXPECT().Update(gomock.AssignableToTypeOf(ctxType), conn.ID, "p", newCfg).Return(conn, nil)
+
+		orc := NewOrchestrator(&inmemory.DB{}, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
+		_, err := orc.Connectors.Update(ctx, conn.ID, "p", newCfg)
+		is.NoErr(err)
+		is.Equal(newCfg.Settings["topic"], stored)
+	})
 }

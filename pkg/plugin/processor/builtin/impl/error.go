@@ -28,6 +28,7 @@ import (
 	sdk "github.com/conduitio/conduit-processor-sdk"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/log"
+	"github.com/conduitio/conduit/pkg/foundation/tplerr"
 )
 
 type errorConfig struct {
@@ -55,7 +56,7 @@ func (p *ErrorProcessor) Specification() (sdk.Specification, error) {
 		Description: `Any time a record is passed to this processor it returns an error,
 which results in the record being sent to the DLQ if it's configured, or the pipeline stopping.
 
-**Important:** Make sure to add a [condition](https://conduit.io/docs/using/processors/conditions)
+**Important:** Make sure to add a [condition](https://conduitdata.io/docs/using/processors/conditions)
 to this processor, otherwise all records will trigger an error.`,
 		Version:    "v0.1.0",
 		Author:     "Meroxa, Inc.",
@@ -97,7 +98,8 @@ func (p *ErrorProcessor) errorMessage(record opencdc.Record) string {
 
 	var buf strings.Builder
 	if err := p.errorMessageTmpl.Execute(&buf, record); err != nil {
-		return err.Error()
+		// the text of an execution error can quote a record value
+		return tplerr.Exec(err).Error()
 	}
 	return buf.String()
 }

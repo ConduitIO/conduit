@@ -36,7 +36,7 @@ type decoder interface {
 type decodeConfig struct {
 	// The field that will be decoded.
 	//
-	// For more information about the format, see [Referencing fields](https://conduit.io/docs/using/processors/referencing-fields).
+	// For more information about the format, see [Referencing fields](https://conduitdata.io/docs/using/processors/referencing-fields).
 	Field string `json:"field" default:".Payload.After"`
 
 	fieldResolver sdk.ReferenceResolver
@@ -86,6 +86,13 @@ downloads the associated schema from the [schema registry](https://docs.confluen
 and decodes the payload. The schema is cached locally after it's first downloaded.
 
 If the processor encounters structured data or the data can't be decoded it returns an error.
+
+Arrays and maps are limited to 1,000,000 elements each by default (engine setting
+` + "`schema.avro.max-elements`" + `; 0 removes the limit). A payload that declares more fails to decode with
+error code ` + "`schema.avro.limit_exceeded`" + `; it is never truncated. The failed record is handled like any
+other processing error: it goes to the pipeline's dead-letter queue when the DLQ is enabled with room in
+its window; otherwise the pipeline stops as degraded (default engine) or goes into recovering and retries
+the same record (preview engine, architecture v2). See the runbook docs/operations/avro-limit-exceeded.md.
 
 This processor is the counterpart to [` + "`avro.encode`" + `](/docs/using/processors/builtin/avro.encode).`,
 		Version:    "v0.1.0",
@@ -138,7 +145,9 @@ func (p *DecodeProcessor) processRecord(ctx context.Context, rec opencdc.Record)
 
 	rd, err := p.decoder.Decode(ctx, data)
 	if err != nil {
-		return nil, cerrors.Errorf("failed decoding data: %w", err)
+		// Invariant 6: an over-limit payload is an error, never a truncated
+		// value. Tag it so operators get schema.avro.limit_exceeded.
+		return nil, schemaregistry.ClassifyDecodeError(cerrors.Errorf("failed decoding data: %w", err))
 	}
 
 	err = field.Set(rd)

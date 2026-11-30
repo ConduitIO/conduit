@@ -26,6 +26,7 @@ import (
 	"github.com/conduitio/conduit-commons/config"
 	sdk "github.com/conduitio/conduit-processor-sdk"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/conduitio/conduit/pkg/internal/wasmengine"
 	"github.com/stealthrocket/wazergo"
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/imports/wasi_snapshot_preview1"
@@ -35,8 +36,12 @@ const (
 	testPluginDir = "./test/wasm_processors/"
 
 	testPluginChaosDir        = testPluginDir + "chaos/"
+	testPluginEchoDir         = testPluginDir + "echo/"
 	testPluginMalformedDir    = testPluginDir + "malformed/"
+	testPluginOldEchoDir      = testPluginDir + "old_echo/"
 	testPluginSpecifyErrorDir = testPluginDir + "specify_error/"
+	testPluginStallDir        = testPluginDir + "stall/"
+	testPluginSpinDir         = testPluginDir + "spin/"
 )
 
 var (
@@ -45,16 +50,28 @@ var (
 	CompiledHostModule *wazergo.CompiledModule[*hostModuleInstance]
 
 	ChaosProcessorBinary     []byte
+	EchoProcessorBinary      []byte
 	MalformedProcessorBinary []byte
+	OldEchoProcessorBinary   []byte
 	SpecifyErrorBinary       []byte
+	StallBinary              []byte
+	SpinBinary               []byte
 
 	ChaosProcessorModule wazero.CompiledModule
-	SpecifyErrorModule   wazero.CompiledModule
 
 	testProcessorPaths = map[string]tuple[*[]byte, *wazero.CompiledModule]{
-		testPluginChaosDir + "processor.wasm":        {&ChaosProcessorBinary, &ChaosProcessorModule},
+		testPluginChaosDir + "processor.wasm": {&ChaosProcessorBinary, &ChaosProcessorModule},
+		// Only the chaos guest (used by most tests) is compiled eagerly. The
+		// other guests are read here and compiled by the one or two tests that
+		// use them (compileForTest): each ~25 MB module costs ~2 GB of heap to
+		// compile under -race, and compiling every guest in TestMain pushed the
+		// package to 14 GB (swap thrash, runner killed).
+		testPluginEchoDir + "processor.wasm":         {&EchoProcessorBinary, nil},
 		testPluginMalformedDir + "processor.txt":     {&MalformedProcessorBinary, nil},
-		testPluginSpecifyErrorDir + "processor.wasm": {&SpecifyErrorBinary, &SpecifyErrorModule},
+		testPluginOldEchoDir + "processor.wasm":      {&OldEchoProcessorBinary, nil},
+		testPluginSpecifyErrorDir + "processor.wasm": {&SpecifyErrorBinary, nil},
+		testPluginStallDir + "processor.wasm":        {&StallBinary, nil},
+		testPluginSpinDir + "processor.wasm":         {&SpinBinary, nil},
 	}
 )
 
@@ -66,7 +83,7 @@ func TestMain(m *testing.M) {
 		}
 	}
 
-	cmd := exec.Command("bash", "./test/build-test-processors.sh")
+	cmd := exec.CommandContext(context.Background(), "bash", "./test/build-test-processors.sh")
 
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -84,13 +101,14 @@ func TestMain(m *testing.M) {
 	// instantiate shared test runtime
 	ctx := context.Background()
 
-	// use interpreter runtime as it's faster for tests
-	newRuntime = func(ctx context.Context) wazero.Runtime {
-		cfg := wazero.NewRuntimeConfigInterpreter()
-		return wazero.NewRuntimeWithConfig(ctx, cfg)
-	}
+	// Use the interpreter runtime as it's faster for tests; set
+	// CONDUIT_TEST_WASM_ENGINE=compiler to run this binary against wazero's
+	// optimizing compiler instead. See wasmengine.ConfigureForTests.
+	wasmengine.ConfigureForTests()
 
-	TestRuntime = newRuntime(ctx)
+	// Close-on-context-done on: the spin-guest kill test needs it (it is how the
+	// install-time runtime is built). Throughput is irrelevant to these tests.
+	TestRuntime = newRuntime(ctx, true)
 
 	_, err := wasi_snapshot_preview1.Instantiate(ctx, TestRuntime)
 	exitOnError(err, "error instantiating WASI")
@@ -125,6 +143,21 @@ func TestMain(m *testing.M) {
 	exitOnError(err, "error closing wasm runtime")
 
 	os.Exit(code)
+}
+
+// compileForTest compiles a guest on the shared test runtime and closes the
+// compiled module when the test ends, so its heap is released instead of being
+// held for the whole run. Tests in this package do not run in parallel, which
+// the runtime requires for compilation (see TestMain).
+func compileForTest(t *testing.T, binary []byte) wazero.CompiledModule {
+	t.Helper()
+	ctx := context.Background()
+	m, err := TestRuntime.CompileModule(ctx, binary)
+	if err != nil {
+		t.Fatalf("compiling test guest: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Close(ctx) })
+	return m
 }
 
 func ChaosProcessorSpecifications() sdk.Specification {

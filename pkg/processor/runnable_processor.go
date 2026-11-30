@@ -16,11 +16,12 @@ package processor
 
 import (
 	"context"
-	"maps"
 
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-processor-sdk"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/conduitio/conduit/pkg/foundation/env"
+	"github.com/conduitio/conduit/pkg/plugin/processor/egress"
 )
 
 // RunnableProcessor is a stream.Processor which has been
@@ -29,6 +30,11 @@ type RunnableProcessor struct {
 	*Instance
 	proc sdk.Processor
 	cond *processorCondition
+
+	// envAllow is the operator's env.allow list: the only environment
+	// variables a ${VAR} reference in the processor settings may expand. nil
+	// allows none.
+	envAllow *env.Allowlist
 }
 
 func newRunnableProcessor(
@@ -44,20 +50,51 @@ func newRunnableProcessor(
 }
 
 func (p *RunnableProcessor) Open(ctx context.Context) error {
-	err := p.proc.Configure(ctx, maps.Clone(p.Config.Settings))
+	// Host-reserved sdk.egress.* keys are consumed host-side by
+	// Service.resolveEgressPolicy (from the instance's own Settings); strip them
+	// from the clone handed to the guest so a processor that strictly validates
+	// its declared parameters does not reject the operator's egress opt-in as an
+	// "unrecognized parameter". The guest must never see host-reserved config
+	// (design: 20260726-wasm-host-egress-capability.md).
+	settings, err := env.ResolveSettings(p.envAllow, p.Config.Settings)
 	if err != nil {
-		return cerrors.Errorf("failed configuring processor: %w", err)
+		return cerrors.Errorf("could not resolve processor settings: %w", err)
+	}
+	// What the processor says about its settings reaches whoever wrote them:
+	// the expanded values of environment variables stay out of it.
+	exps := env.Expansions(p.envAllow, p.Config.Settings)
+	egress.StripReservedKeys(settings)
+
+	err = p.proc.Configure(ctx, settings)
+	if err != nil {
+		return cerrors.Errorf("failed configuring processor: %w", env.RedactError(err, exps))
 	}
 
 	err = p.proc.Open(ctx)
 	if err != nil {
-		return cerrors.Errorf("failed opening processor: %w", err)
+		return cerrors.Errorf("failed opening processor: %w", env.RedactError(err, exps))
 	}
 
 	return nil
 }
 
 func (p *RunnableProcessor) Process(ctx context.Context, records []opencdc.Record) []sdk.ProcessedRecord {
+	// Invariant 6: isolate the engine's records from the processor. A processor
+	// that mutates its input in place and then errors (custom.javascript, and any
+	// built-in that edits before failing) must not be able to corrupt the record
+	// the engine holds — that record is what the engine nacks and writes to the
+	// DLQ, and what sibling branches still see (#3153). Hand every processor a
+	// deep copy so a mutating-then-failing processor leaves the engine's record
+	// untouched by construction. Cost: one deep copy per record per invocation;
+	// raw payloads are a memcpy, and WASM processors already serialize, so they
+	// pay a redundant copy (see
+	// docs/design-documents/20261015-processor-input-isolation-for-dlq.md).
+	inputs := make([]opencdc.Record, len(records))
+	for i, rec := range records {
+		inputs[i] = rec.Clone()
+	}
+	records = inputs
+
 	p.inInsp.Send(ctx, records)
 
 	var outRecs []sdk.ProcessedRecord
@@ -142,6 +179,20 @@ func (p *RunnableProcessor) Process(ctx context.Context, records []opencdc.Recor
 
 func (p *RunnableProcessor) Teardown(ctx context.Context) error {
 	err := p.proc.Teardown(ctx)
-	p.running = false
+	p.running.Store(false)
 	return err
+}
+
+// TeardownForReconfigure tears down the processor plugin WITHOUT clearing the
+// shared Instance.running flag. It exists for the live in-place reconfigure swap
+// (ProcessorNode.applyPendingSwap), where a RunnableProcessor is torn down but
+// the underlying Instance stays running via the other runnable in the swap: on
+// success the new runnable takes over; on a failed open the old runnable keeps
+// running. Because both runnables embed the SAME *Instance, the plain Teardown's
+// `running = false` would wrongly mark the still-running instance stopped —
+// disarming the Update/Delete running-guards (service.go) for the rest of the
+// pipeline's life. Only a real pipeline stop, which tears down the node's
+// current processor via the plain Teardown, may clear running.
+func (p *RunnableProcessor) TeardownForReconfigure(ctx context.Context) error {
+	return p.proc.Teardown(ctx)
 }

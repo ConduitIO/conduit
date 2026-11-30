@@ -16,12 +16,14 @@ package connector
 
 import (
 	"context"
+	"fmt"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/conduitio/conduit-commons/database"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/foundation/metrics/measure"
 )
@@ -40,16 +42,32 @@ type Service struct {
 	connectors map[string]*Instance
 	store      *Store
 	persister  *Persister
+
+	settingsResolver SettingsResolver
+}
+
+// ServiceOption configures a Service at construction.
+type ServiceOption func(*Service)
+
+// WithSettingsResolver sets the resolver every instance uses to vet and expand
+// its settings before the plugin is configured. Without it no ${VAR} reference
+// is expanded (DefaultSettingsResolver).
+func WithSettingsResolver(r SettingsResolver) ServiceOption {
+	return func(s *Service) { s.settingsResolver = r }
 }
 
 // NewService creates a Store-backed implementation of Service.
-func NewService(logger log.CtxLogger, db database.DB, persister *Persister) *Service {
-	return &Service{
+func NewService(logger log.CtxLogger, db database.DB, persister *Persister, opts ...ServiceOption) *Service {
+	s := &Service{
 		logger:     logger.WithComponent("connector.Service"),
 		store:      NewStore(db, logger),
 		connectors: make(map[string]*Instance),
 		persister:  persister,
 	}
+	for _, o := range opts {
+		o(s)
+	}
+	return s
 }
 
 // Init fetches connectors from the store.
@@ -80,6 +98,7 @@ func (s *Service) Init(ctx context.Context) error {
 	for _, conn := range connectors {
 		measure.ConnectorsGauge.WithValues(strings.ToLower(conn.Type.String())).Inc()
 		conn.Init(s.logger, s.persister)
+		conn.settingsResolver = s.settingsResolver
 	}
 
 	return nil
@@ -87,6 +106,22 @@ func (s *Service) Init(ctx context.Context) error {
 
 func (s *Service) Check(ctx context.Context) error {
 	return s.store.db.Ping(ctx)
+}
+
+// WaitPersisted blocks until every connector position/state write already
+// queued for persistence (via a connector's Ack -> Persister.Persist, or the
+// final flush a connector's Teardown triggers via Persister.ConnectorStopped)
+// has been durably committed to the store.
+//
+// It deliberately does not take a pipeline or connector ID: the persister
+// batches writes across every connector in the process, so there is no
+// narrower durability signal to observe than "the batch(es) already in
+// flight have landed" — see Persister.WaitPendingWrites's doc for why that is
+// still a precise, non-deadlocking signal for a caller that already knows
+// (e.g. via lifecycle.Service.WaitPipeline) that the connector it cares about
+// has stopped and thus already triggered its final flush.
+func (s *Service) WaitPersisted() {
+	s.persister.WaitPendingWrites()
 }
 
 // List returns a map of Instances keyed by their ID. Instances do not
@@ -104,7 +139,15 @@ func (s *Service) List(context.Context) map[string]*Instance {
 func (s *Service) Get(_ context.Context, id string) (*Instance, error) {
 	ins, ok := s.connectors[id]
 	if !ok {
-		return nil, cerrors.Errorf("%w (ID: %s)", ErrInstanceNotFound, id)
+		// Invariant: errors.Is(err, ErrInstanceNotFound) still holds — the sentinel
+		// is wrapped, and the ConduitError adds the machine-actionable code.
+		err := conduiterr.Wrap(
+			CodeConnectorNotFound,
+			fmt.Sprintf("connector %q not found", id),
+			ErrInstanceNotFound,
+		)
+		err.Suggestion = "run `conduit connectors list` to see existing connectors"
+		return nil, err
 	}
 	return ins, nil
 }
@@ -132,7 +175,11 @@ func (s *Service) Create(
 		return nil, cerrors.New("must provide a pipeline ID")
 	}
 	if t != TypeSource && t != TypeDestination {
-		return nil, ErrInvalidConnectorType
+		// Invariant: errors.Is(err, ErrInvalidConnectorType) still holds — sentinel
+		// wrapped, ConduitError adds the code.
+		err := conduiterr.Wrap(CodeConnectorInvalidType, "invalid connector type", ErrInvalidConnectorType)
+		err.Suggestion = `set the connector type to either "source" or "destination"`
+		return nil, err
 	}
 
 	now := time.Now().UTC()
@@ -148,6 +195,7 @@ func (s *Service) Create(
 		UpdatedAt:     now,
 	}
 	conn.Init(s.logger, s.persister)
+	conn.settingsResolver = s.settingsResolver
 
 	if p == ProvisionTypeDLQ {
 		// do not persist the instance, just return the connector
@@ -166,6 +214,23 @@ func (s *Service) Create(
 }
 
 // Delete removes the connector.
+//
+// The plugin's "deleted" lifecycle hook runs first and has to succeed:
+// nothing is removed until it has. The hook releases what the connector
+// created outside Conduit (the Postgres source drops its replication slot),
+// and the stored record is the only handle Conduit has on the connector, so a
+// delete that removed the record and then failed the hook would orphan that
+// resource with no way to retry through Conduit (invariant 3, #3058). A
+// failed hook therefore leaves the connector in place, in memory and in the
+// store, and returns CodeConnectorDeleteHookFailed; the caller can delete
+// again once the cause is fixed, or delete with force to skip the hook and
+// clean up by hand (see docs/operations/connector-delete-hook.md).
+//
+// The reverse order of failure — the hook succeeded, the store write did not
+// — leaves the record in place with the external resource already released.
+// Instance.Close marks the instance for that case, so the connector refuses
+// to start from a position the plugin may no longer back (#3137), and the
+// delete can be retried.
 func (s *Service) Delete(ctx context.Context, id string, dispenserFetcher PluginDispenserFetcher) error {
 	// make sure instance exists
 	instance, err := s.Get(ctx, id)
@@ -173,20 +238,121 @@ func (s *Service) Delete(ctx context.Context, id string, dispenserFetcher Plugin
 		return err
 	}
 
+	// Refuse before anything is removed if the plugin's deletion hook could not
+	// run, unless the caller forces it.
+	if hookErr := instance.checkDeleteHook(ctx); hookErr != nil {
+		return hookErr
+	}
+
+	// Invariant 3: the hook succeeds before the record is removed, never
+	// after. Instance.Close dispenses no plugin for a connector that never
+	// started, so a missing plugin binary cannot make one undeletable.
+	// guard: connector-delete-hook-before-record-removal tests=^TestService_Delete_(HookFailureKeepsTheConnector|DispenseFailureKeepsTheConnector|RunningConnectorKeepsTheConnector)$
+	if closeErr := instance.Close(ctx, dispenserFetcher); closeErr != nil {
+		// Invariant 2: force skips the plugin's hook, never the running
+		// check. The stored record is the only handle Conduit has on a live
+		// run, so removing it while the plugin is still streaming loses the
+		// position and leaves the run unreachable — an outcome force was
+		// never meant to permit. The caller stops the pipeline first, forced
+		// or not. Returned as-is: it already carries CodeConnectorRunning and
+		// its own suggestion, and its text holds no settings to redact.
+		// guard: connector-delete-force-does-not-skip-running-check tests=^TestService_Delete_ForcedRunningConnectorKeepsTheConnector$
+		if cerrors.Is(closeErr, ErrConnectorRunning) {
+			return closeErr
+		}
+		if !ForceDelete(ctx) {
+			// The plugin's error text can echo its resolved settings, which
+			// carry env-expanded secrets, so it is redacted before it reaches
+			// the API caller — and passed as the cause redacted too, so no
+			// unredacted text survives in the chain (#2566).
+			safeErr := instance.redactError(closeErr)
+			ce := conduiterr.Wrap(CodeConnectorDeleteHookFailed, fmt.Sprintf(
+				"connector %v was not deleted: the %v plugin's deletion hook did not succeed (%v), so what it cleans up "+
+					"(for example a Postgres replication slot, which keeps retaining WAL) would stay behind",
+				id, instance.Type, safeErr,
+			), safeErr)
+			ce.Suggestion = "fix the cause named in the message (start the plugin binary, stop the pipeline, or clear the " +
+				"error the plugin reported) and delete again; or delete with force to skip the hook and clean up by hand " +
+				"(see docs/operations/connector-delete-hook.md)"
+			return ce
+		}
+		// A forced delete is the operator's explicit escape hatch; it must not
+		// be blocked by the hook it was asked to skip.
+		instance.logger.Err(ctx, closeErr).Msg("could not run the connector's deletion hook; " +
+			"deleting anyway because the delete was forced, clean up what the plugin created by hand")
+	}
+
 	err = s.store.Delete(ctx, id)
 	if err != nil {
 		return cerrors.Errorf("could not delete connector instance %v from store: %w", id, err)
 	}
 	delete(s.connectors, id)
-
-	err = instance.Close(ctx, dispenserFetcher)
-	if err != nil {
-		// connector is already deleted, only log the error coming from the
-		// cleanup function, use the instance logger to attach connector ID
-		instance.logger.Err(ctx, err).Msg("could not close connector instance")
-	}
 	measure.ConnectorsGauge.WithValues(strings.ToLower(instance.Type.String())).Dec()
 
+	return nil
+}
+
+// Restore puts back an instance that Delete removed, for a caller that rolls
+// back a failed operation after Delete succeeded (#3137). It reinstates the
+// same *Instance rather than creating a new one, so the connector keeps its
+// State (the source position), LastActiveConfig, ProcessorIDs and CreatedAt.
+// Creating a fresh instance instead left the process with a connector that
+// had never run until the next restart.
+//
+// If Delete already delivered the "deleted" lifecycle event to the plugin,
+// the plugin may have released what the position points into: the Postgres
+// connector drops its replication slot, and resuming would recreate it at
+// the current WAL and skip the gap. Clearing the position is not safe either
+// (a Kafka source without one starts at the end). So Restore keeps State and
+// LastActiveConfig unchanged, and the instance stays marked: its next start
+// fails with CodeConnectorDeleteHookRan (invariant 3, fail closed). The mark
+// is in memory only; a process restart loads the instance without it.
+//
+// Restore writes to the store only when ctx carries no transaction. Inside a
+// transaction the caller is rolling back and will discard it, so the store
+// keeps the record the discarded delete never removed, and a write there
+// could fail on a backend that rejects statements in an aborted transaction
+// (Postgres, 25P02). Without a transaction (Service.Import, used by the
+// embed API's Engine.Import) the delete reached the store, and Restore
+// writes the record back.
+//
+// It returns an error, and changes nothing, for a nil or DLQ instance, or if
+// a different instance is registered under the same ID. Restoring an
+// instance that is already registered is a no-op.
+func (s *Service) Restore(ctx context.Context, instance *Instance) error {
+	if instance == nil {
+		return cerrors.New("can't restore a nil connector instance")
+	}
+	if instance.ProvisionedBy == ProvisionTypeDLQ {
+		return cerrors.Errorf("can't restore DLQ connector %v: DLQ connectors are not registered", instance.ID)
+	}
+	// guard: connector-restore-no-overwrite tests=^TestService_Restore_RefusesToReplace$
+	if current, ok := s.connectors[instance.ID]; ok {
+		if current == instance {
+			return nil
+		}
+		return cerrors.Errorf("can't restore connector %v: a different instance with that ID exists", instance.ID)
+	}
+
+	// Invariant 2: memory gets back the instance itself, never a fresh one.
+	s.connectors[instance.ID] = instance
+	measure.ConnectorsGauge.WithValues(strings.ToLower(instance.Type.String())).Inc()
+
+	instance.RLock()
+	hookRan := instance.deleteHookRan
+	instance.RUnlock()
+	if hookRan {
+		instance.logger.Warn(ctx).Msg("connector restored after a failed delete whose delete hook had already run; " +
+			"it will refuse to start until it is deleted and created again or Conduit is restarted")
+	}
+
+	// guard: connector-restore-no-store-write-in-txn tests=^TestService_Restore_InTransactionDoesNotWrite$
+	if database.TransactionFromContext(ctx) != nil {
+		return nil
+	}
+	if err := s.store.Set(ctx, instance.ID, instance); err != nil {
+		return cerrors.Errorf("could not restore connector instance %v in store: %w", instance.ID, err)
+	}
 	return nil
 }
 

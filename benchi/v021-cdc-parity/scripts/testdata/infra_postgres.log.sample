@@ -1,0 +1,14 @@
+# A trimmed excerpt of a real <round>/<pipeline>/infra_postgres.log, from
+# results-aws/20261128T194642-rerun-w8-v2-175k/r1-conduit. It exists so
+# test-output-contract.py can assert the FORMAT of benchi's own capture without
+# depending on a committed run directory: the runs committed before benchi
+# v0.4.1 have empty infra logs, so the format is not available from all of them.
+ Container cdcparity-loader  Creating
+ Container cdcparity-loader  Created
+Attaching to cdcparity-counter, cdcparity-loader, cdcparity-minio, cdcparity-postgres
+cdcparity-postgres  | 2026-11-28 20:12:58.001 UTC [1] LOG:  starting PostgreSQL 17.12
+cdcparity-loader    | 2026/11/28 20:13:05 loader: offered=175000 ops/s writers=8 tables=1 window=10000/table payload=64 bytes batch=1000/writer insert=70% update=20% delete=10% slots="" slot-timeout=10m0s
+cdcparity-loader    | 2026/11/28 20:13:05 loader: filled 1 tables x 10000 rows across 8 writers in 26ms
+cdcparity-loader    | 2026/11/28 20:13:10 loader: 174800 ops/s (target 175000), total 874000
+cdcparity-loader    | 2026/11/28 20:13:15 loader: 175000 ops/s (target 175000), total 1749000
+cdcparity-counter   | listening on :9100
