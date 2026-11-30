@@ -472,10 +472,32 @@ tests:
             - conduit-s3-aa
             - connect-s3
           run: |
+            # FAIL CLOSED. This function is a ground-truth instrument: its
+            # output becomes rows_before/rows_after in runs.csv and therefore
+            # the published rate. It used to end `|| true` and count whatever
+            # landed, so a download that failed or stopped early — a full
+            # container filesystem, a MinIO throttle, a killed client — printed
+            # a plausible SMALLER number and the arm was reported as slower
+            # than it was, with no signal anywhere. A count this cannot trust
+            # must print nothing: run.sh's getv then finds no digits and writes
+            # NA, summarize.py drops the round, and the Liveness check reports
+            # it. See ../README.md, "What ground truth is".
             count() {
+              local want got
               rm -rf /tmp/s3dump
-              aws --endpoint-url http://cdcparity-minio:9000 s3 cp --recursive s3://bench/ /tmp/s3dump --quiet 2>/dev/null || true
-              find /tmp/s3dump -type f -exec cat {} + 2>/dev/null | wc -l | tr -d ' '
+              if ! aws --endpoint-url http://cdcparity-minio:9000 s3 cp --recursive s3://bench/ /tmp/s3dump --quiet; then
+                echo "S3_GROUND_TRUTH_REFUSED: aws s3 cp failed" >&2
+                return 1
+              fi
+              # A cp can exit 0 having written fewer objects than the bucket
+              # holds, so compare counts as well as the exit status.
+              want=$(aws --endpoint-url http://cdcparity-minio:9000 s3 ls --recursive s3://bench/ --summarize 2>/dev/null | awk '/Total Objects:/ {print $3}')
+              got=$(find /tmp/s3dump -type f | wc -l | tr -d ' ')
+              if [ -z "$want" ] || [ "$want" != "$got" ]; then
+                echo "S3_GROUND_TRUTH_REFUSED: bucket holds ${want:-unknown} objects, downloaded $got" >&2
+                return 1
+              fi
+              find /tmp/s3dump -type f -exec cat {} + | wc -l | tr -d ' '
             }
             n=0
             while [ "$n" -lt 180 ]; do
@@ -485,7 +507,8 @@ tests:
               sleep 1
             done
             sleep 15
-            echo "ROWS_BEFORE=$(count)"
+            v=$(count) || exit 1
+            echo "ROWS_BEFORE=$v"
 
         # Kafka-destination arms: wait until the topics have records (sum of
         # latest offsets > 0, up to 180s), warm up 15s, then count. Ground truth
@@ -604,9 +627,24 @@ tests:
             - conduit-s3-aa
             - connect-s3
           run: |
-            rm -rf /tmp/s3dump
-            aws --endpoint-url http://cdcparity-minio:9000 s3 cp --recursive s3://bench/ /tmp/s3dump --quiet 2>/dev/null || true
-            echo "ROWS_AFTER=$(find /tmp/s3dump -type f -exec cat {} + 2>/dev/null | wc -l | tr -d ' ')"
+            # Fail closed, for the reason given at wait-and-count-before-s3.
+            count() {
+              local want got
+              rm -rf /tmp/s3dump
+              if ! aws --endpoint-url http://cdcparity-minio:9000 s3 cp --recursive s3://bench/ /tmp/s3dump --quiet; then
+                echo "S3_GROUND_TRUTH_REFUSED: aws s3 cp failed" >&2
+                return 1
+              fi
+              want=$(aws --endpoint-url http://cdcparity-minio:9000 s3 ls --recursive s3://bench/ --summarize 2>/dev/null | awk '/Total Objects:/ {print $3}')
+              got=$(find /tmp/s3dump -type f | wc -l | tr -d ' ')
+              if [ -z "$want" ] || [ "$want" != "$got" ]; then
+                echo "S3_GROUND_TRUTH_REFUSED: bucket holds ${want:-unknown} objects, downloaded $got" >&2
+                return 1
+              fi
+              find /tmp/s3dump -type f -exec cat {} + | wc -l | tr -d ' '
+            }
+            v=$(count) || exit 1
+            echo "ROWS_AFTER=$v"
 
         - name: count-after-kafka
           container: cdcparity-kafka
