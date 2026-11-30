@@ -258,6 +258,28 @@ ADRs, issues, PRs.
 
 A significant decision also gets an immutable ADR in `docs/architecture-decision-records/`.
 
+### Dependency review
+
+A design that adds or replaces a data-path dependency (a codec, a schema registry client, a driver) also needs a
+`## Dependency review` section. One Conduit process runs many pipelines, and can run more than one runtime, so any
+state a library keeps per process is shared by all of them. Answer:
+
+1. Does the library keep process-global mutable state, such as default configs, caches, type registries or
+   `sync.Once` singletons?
+2. What are the keys for that state?
+3. Are those keys unique across pipelines, schemas, connectors and runtimes?
+4. Which entry points use that state, and how does Conduit avoid them?
+5. Which lint rule enforces the avoidance, if one exists? The `forbidigo` rule from #3090 does this for the Avro
+   codec's package-level API.
+6. What happens when two runtimes run in one process? In #3088, package-level variables in the SDKs sent one
+   runtime's built-in plugins to the other runtime's schema registry.
+
+The Avro codec design weighed maintenance, advisories and wire compatibility, but not process-global state, and the
+codec's shared encoder and schema caches mixed up named types between pipelines
+([postmortem](docs/postmortems/20261015-avro-encoder-cache-collision.md)).
+
+A design doc for a data-path dependency is not done until this section is filled in.
+
 ### Prove the change is safe
 
 In this order, cheapest first:
