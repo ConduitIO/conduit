@@ -1008,6 +1008,24 @@ func (r *Runtime) initProfiling(ctx context.Context) (deferred func(), err error
 		deferFunc(pprof.StopCPUProfile)
 	}
 	if r.Config.Dev.MemProfile != "" {
+		// DIAGNOSTIC ONLY (diag/kafka-heap-midrun, never merged): snapshot the
+		// heap and goroutines every 20s so growth that drains before exit shows.
+		go func() {
+			for i := 1; ; i++ {
+				time.Sleep(20 * time.Second)
+				for _, name := range []string{"heap", "goroutine"} {
+					f, err := os.Create(fmt.Sprintf("%s.%s.%02d", r.Config.Dev.MemProfile, name, i))
+					if err != nil {
+						continue
+					}
+					if name == "heap" {
+						runtime.GC()
+					}
+					_ = pprof.Lookup(name).WriteTo(f, 0)
+					_ = f.Close()
+				}
+			}
+		}()
 		deferFunc(func() {
 			f, err := os.Create(r.Config.Dev.MemProfile)
 			if err != nil {
