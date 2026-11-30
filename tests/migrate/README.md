@@ -57,7 +57,8 @@ and checks, in order:
 3. the report contract: `summary` equals the entries, `ok` and the exit code
    follow the blocking entries and notes, `reason`/`fix`/`code` are present
    where required, a blocking connector is written `stopped`, secrets carry
-   `target.env`, `report.json` equals the `--json` result;
+   `target.env`, every translated entry's `target.configPath` resolves in the
+   emitted pipeline, `report.json` equals the `--json` result;
 4. never silently drop: per input file, the report entries are the input keys
    (as counted by the harness's own parsers) in input order at the same line or
    pointer; a rejected input must be refused with `expect.error` and write no
