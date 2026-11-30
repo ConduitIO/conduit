@@ -347,6 +347,77 @@ def main():
         check("O6 withheld the only pair's claim, so no equal-work cell remains",
               "at equal work" not in out, out)
 
+    # THE CEILING ARM. `loader-ceiling` is a bench.yml tool with its own compose
+    # file and its own round directories, but it is not a deployment shape: it
+    # runs the loader against Postgres with no CDC tool attached, so it has no
+    # destination and nothing an operator would deploy. Before this case, every
+    # thirteen-arm pass voided the WHOLE report with "arm 'loader-ceiling' is
+    # not in DESTINATION" — a non-arm's absence from a map suppressed twelve
+    # real arms' footprints. The arm must be skipped and the rest reported.
+    with tempfile.TemporaryDirectory() as root:
+        harness, results = build(root)
+        # A tool entry in bench.yml, a compose file, rounds and samples: exactly
+        # the shape the real harness writes.
+        bench = os.path.join(harness, "bench.yml")
+        text = open(bench, encoding="utf-8").read().replace(
+            "metrics:\n", "  loader-ceiling:\n    compose: ./ceiling.yml\nmetrics:\n", 1
+        )
+        write(bench, text)
+        write(
+            os.path.join(harness, "ceiling.yml"),
+            "services:\n  ceiling:\n    container_name: cdcparity-ceiling\n",
+        )
+        rows = open(os.path.join(results, "runs.csv"), encoding="utf-8").read()
+        extra = [f"warmup-loader-ceiling,loader-ceiling,0,10,10,0,1000,10,10\n"]
+        for r in range(1, ROUNDS + 1):
+            extra.append(
+                f"r{r}-loader-ceiling,loader-ceiling,0,500000,500000,0,60000,500000,500000\n"
+            )
+        write(os.path.join(results, "runs.csv"), rows + "".join(extra))
+        stats = []
+        for ts in (100, 105, 110):
+            stats.append(f"{ts},cdcparity-ceiling,3.0%,100MiB / 15.33GiB,1kB / 2kB,0B / 0B\n")
+            for c in INFRA:
+                stats.append(f"{ts},{c},3.0%,{MEM[c]} / 15.33GiB,1kB / 2kB,0B / 0B\n")
+        for d in [f"r{r}-loader-ceiling" for r in range(1, ROUNDS + 1)] + ["warmup-loader-ceiling"]:
+            write(os.path.join(results, d, "docker-stats.csv"), "".join(stats))
+
+        proc = run(harness, results)
+        check("a loader-ceiling arm does not void the report", proc.returncode == 0, proc.stderr)
+        check("the ceiling arm is not reported as a deployment shape",
+              "loader-ceiling" not in proc.stdout, proc.stdout)
+        check("the real arms are still reported alongside it",
+              "conduit-pg" in proc.stdout and "connect-pg" in proc.stdout, proc.stdout)
+
+    # An arm that is NOT the ceiling and NOT in DESTINATION must still void: the
+    # exclusion is one named non-arm, not a licence to guess at any new arm.
+    def unknown_real_arm(harness, results):
+        bench = os.path.join(harness, "bench.yml")
+        text = open(bench, encoding="utf-8").read().replace(
+            "metrics:\n", "  conduit-mystery:\n    compose: ./mystery.yml\nmetrics:\n", 1
+        )
+        write(bench, text)
+        write(
+            os.path.join(harness, "mystery.yml"),
+            "services:\n  mystery:\n    container_name: cdcparity-mystery\n",
+        )
+        rows = open(os.path.join(results, "runs.csv"), encoding="utf-8").read()
+        extra = []
+        for r in range(1, ROUNDS + 1):
+            extra.append(
+                f"r{r}-conduit-mystery,conduit-mystery,0,500000,500000,0,60000,500000,500000\n"
+            )
+        write(os.path.join(results, "runs.csv"), rows + "".join(extra))
+        stats = []
+        for ts in (100, 105, 110):
+            stats.append(f"{ts},cdcparity-mystery,3.0%,100MiB / 15.33GiB,1kB / 2kB,0B / 0B\n")
+            for c in INFRA:
+                stats.append(f"{ts},{c},3.0%,{MEM[c]} / 15.33GiB,1kB / 2kB,0B / 0B\n")
+        for r in range(1, ROUNDS + 1):
+            write(os.path.join(results, f"r{r}-conduit-mystery", "docker-stats.csv"), "".join(stats))
+
+    case("an arm with no destination entry is still void", unknown_real_arm, True, "DESTINATION")
+
     # The baseline must still pass after all that, so the cases above are
     # mutations and not a broken fixture.
     case("the unmutated fixture still passes", noop, False)
