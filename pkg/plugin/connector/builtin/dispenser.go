@@ -75,14 +75,18 @@ func (d *Dispenser) DispenseSpecifier() (connector.SpecifierPlugin, error) {
 
 func (d *Dispenser) DispenseSource() (connector.SourcePlugin, error) {
 	a := newSourcePluginAdapter(d.sourcePlugin(), d.pluginLogger("source"), d.policy)
-	a.schemaService = d.schemaService
+	// One cache per dispensed plugin, the scope a standalone plugin's SDK
+	// cache has (see pluginSchemaCache).
+	a.schemaService = newPluginSchemaCache(d.schemaService)
 	a.decorate = d.decorate
 	return a, nil
 }
 
 func (d *Dispenser) DispenseDestination() (connector.DestinationPlugin, error) {
 	a := newDestinationPluginAdapter(d.destinationPlugin(), d.pluginLogger("destination"), d.policy)
-	a.schemaService = d.schemaService
+	// One cache per dispensed plugin, the scope a standalone plugin's SDK
+	// cache has (see pluginSchemaCache).
+	a.schemaService = newPluginSchemaCache(d.schemaService)
 	a.decorate = d.decorate
 	return a, nil
 }
