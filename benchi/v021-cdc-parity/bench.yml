@@ -485,16 +485,25 @@ tests:
             count() {
               local want got
               rm -rf /tmp/s3dump
+              want=$(aws --endpoint-url http://cdcparity-minio:9000 s3 ls --recursive s3://bench/ --summarize 2>/dev/null | awk '/Total Objects:/ {print $3}')
               if ! aws --endpoint-url http://cdcparity-minio:9000 s3 cp --recursive s3://bench/ /tmp/s3dump --quiet; then
                 echo "S3_GROUND_TRUTH_REFUSED: aws s3 cp failed" >&2
                 return 1
               fi
               # A cp can exit 0 having written fewer objects than the bucket
-              # holds, so compare counts as well as the exit status.
-              want=$(aws --endpoint-url http://cdcparity-minio:9000 s3 ls --recursive s3://bench/ --summarize 2>/dev/null | awk '/Total Objects:/ {print $3}')
+              # holds, so compare counts as well as the exit status. The bucket
+              # is measured BEFORE the download and the test is got >= want,
+              # never equality: the loader is live and the destination writes
+              # throughout, so the object count grows between any two
+              # observations. Comparing two snapshots of a moving target
+              # refused every healthy round -- observed on 2026-11-30 as
+              # "bucket holds 153 objects, downloaded 134", which cost a pass.
+              # Growth during the copy is expected and shows as got > want; a
+              # short or failed download shows as got < want, which is the
+              # thing this catches.
               got=$(find /tmp/s3dump -type f | wc -l | tr -d ' ')
-              if [ -z "$want" ] || [ "$want" != "$got" ]; then
-                echo "S3_GROUND_TRUTH_REFUSED: bucket holds ${want:-unknown} objects, downloaded $got" >&2
+              if [ -z "$want" ] || [ "$got" -lt "$want" ]; then
+                echo "S3_GROUND_TRUTH_REFUSED: bucket held at least $want objects before the download, got $got" >&2
                 return 1
               fi
               find /tmp/s3dump -type f -exec cat {} + | wc -l | tr -d ' '
@@ -631,14 +640,14 @@ tests:
             count() {
               local want got
               rm -rf /tmp/s3dump
+              want=$(aws --endpoint-url http://cdcparity-minio:9000 s3 ls --recursive s3://bench/ --summarize 2>/dev/null | awk '/Total Objects:/ {print $3}')
               if ! aws --endpoint-url http://cdcparity-minio:9000 s3 cp --recursive s3://bench/ /tmp/s3dump --quiet; then
                 echo "S3_GROUND_TRUTH_REFUSED: aws s3 cp failed" >&2
                 return 1
               fi
-              want=$(aws --endpoint-url http://cdcparity-minio:9000 s3 ls --recursive s3://bench/ --summarize 2>/dev/null | awk '/Total Objects:/ {print $3}')
               got=$(find /tmp/s3dump -type f | wc -l | tr -d ' ')
-              if [ -z "$want" ] || [ "$want" != "$got" ]; then
-                echo "S3_GROUND_TRUTH_REFUSED: bucket holds ${want:-unknown} objects, downloaded $got" >&2
+              if [ -z "$want" ] || [ "$got" -lt "$want" ]; then
+                echo "S3_GROUND_TRUTH_REFUSED: bucket held at least $want objects before the download, got $got" >&2
                 return 1
               fi
               find /tmp/s3dump -type f -exec cat {} + | wc -l | tr -d ' '
