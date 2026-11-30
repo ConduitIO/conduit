@@ -56,6 +56,19 @@ if ! has 's3 ls --recursive s3://bench.* --summarize'; then
   fail "the s3 count does not cross-check the bucket's object count, so a short but successful copy is still reported"
 fi
 
+# 4b. ...and the measurement must actually be COMPARED. Checking only that
+#     `s3 ls --summarize` appears is not enough: replacing the comparison with
+#     `if false` left check 4 green, because the listing was still there and
+#     merely unused. The comparison must be got < want (NOT equality -- the
+#     bucket grows while the loader runs, so demanding equality refuses every
+#     healthy round; that cost a pass on 2026-11-30).
+if ! has '\[ "\$got" -lt "\$want" \]'; then
+  fail "the s3 count measures the bucket but never compares it, or compares it for equality against a bucket that grows during the download"
+fi
+if printf '%s\n' "$code" | grep -qE '\[ "\$want" != "\$got" \]'; then
+  fail "the s3 count compares bucket and download for EQUALITY; the bucket grows during the download, so this refuses every healthy round"
+fi
+
 # 5. BOTH hooks must refuse, not just one. A before-count that refuses and an
 #    after-count that does not still yields a wrong delta.
 refusals=$(printf '%s\n' "$code" | grep -c 'exit 1' || true)
