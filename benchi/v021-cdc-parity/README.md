@@ -342,7 +342,7 @@ wait just makes the loader's first writes captured rather than wasted.
 Every arm above gives each table its own source, so each source's positions
 describe one table. That hides a cost that grows with the table count. A
 Postgres CDC position carries the full `SchemaHistory`, the column-set versions
-of every table the source captures (conduit-connector-postgres#482): about
+of every table the source captures (`ConduitIO/conduit-connector-postgres#482`): about
 216 B per position at 1 table and about 7.5 KB at 50. The bounded source ack
 backlog (#3446, PR #3448) bounds the number of positions held, not their bytes,
 and every ack parses one. So a source over many tables holds and parses much
@@ -526,7 +526,8 @@ python3 scripts/summarize.py results/<ceiling-run> results/<saturation-run>
 LOADER_RATE=20000 SSH_KEY=/path/outside/repo.pem CONDUIT_REF=<sha> TABLES=1 ./run-aws.sh 5 conduit conduit-aa connect conduit-pg connect-pg conduit-s3 connect-s3 conduit-kafka connect-kafka
 ```
 
-`TABLES` (default 1; sweep 1, 2, 4; 50 for the `-50t` arms, see "Multi-table arms"), `CONDUIT_BATCH_SIZE` (default `default` = unset),
+`TABLES` (default 1; sweep 1, 2, 4; 50 for the `-50t` arms, see "Multi-table arms"),
+`CONDUIT_BATCH_SIZE` (default `default` = unset),
 `CONDUIT_BATCH_DELAY` (default 100ms), `LOADER_WRITERS` (default 1 — the loader's
 writer goroutines/connections, which set its CEILING, not the offered load; see
 "The ceiling rule"), `LOADER_SLOT_TIMEOUT` (default 600s,
