@@ -1,0 +1,57 @@
+# Conduit multi-table arm (conduit-50t): the conduit arm's image, flags and
+# file sink, running ../pipelines/conduit-multitable.yml instead — ONE
+# builtin:postgres source capturing bench_source_0 .. bench_source_{TABLES-1}
+# over one slot. run.sh refuses this arm unless TABLES=50. It exists because
+# every Postgres CDC position carries every table's SchemaHistory
+# (conduit-connector-postgres#482) while the bounded source ack backlog (#3446)
+# counts positions, not bytes; every other arm captures one table per source.
+#
+# Everything below `services:` is compose-conduit.yml with only the
+# container_name and the pipeline file changed.
+services:
+  conduit:
+    image: conduit-bench:v021-cdc-parity
+    container_name: cdcparity-conduit-50t
+    # Built locally and never pushed; benchi's `docker compose pull` must not
+    # try to fetch it.
+    pull_policy: never
+    # sh -c + exec so signals reach conduit (graceful shutdown flushes the
+    # --dev.* profiles). CONDUIT_ENGINE_ARGS / CONDUIT_LOG_ARGS / CONDUIT_GO_ENV are empty at
+    # shipped defaults, and an empty CONDUIT_GO_ENV means GOGC and GOMEMLIMIT are
+    # not set in the container at all (run.sh builds it from CONDUIT_GOGC and
+    # CONDUIT_GOMEMLIMIT, and refuses a value the Go runtime would ignore)
+    # (classic engine, info logging); CONDUIT_EXTRA_ARGS is empty in every measured run;
+    # run.sh sets it only for a PROFILE=1 diagnostic run.
+    command:
+      - sh
+      - -c
+    # Three startup guards landed in Conduit after this harness was written, and
+    # each one refuses to start rather than running unsafely. The flags are
+    # LITERAL here, not an ${ENV:-} reference, because an unset variable would
+    # drop a guard silently — which is how the 2026-11-28 run lost every Conduit
+    # arm to `code: api.token_required` while Debezium's arms ran fine.
+    #
+    #   api.token_required — the image binds the HTTP and gRPC APIs to
+    #   0.0.0.0 by default, which is network-reachable with no token. The
+    #   benchmark needs no API access (the metrics collector watches only
+    #   cdcparity-postgres and cdcparity-loader, and the comparison number comes
+    #   from the ground-truth hooks), so both bind to loopback.
+    #
+    #   connectors.file.allowed-dirs — the file destination writes under /sink,
+    #   which the path policy refuses unless the directory is allowed.
+      - ${CONDUIT_GO_ENV:-} exec /app/conduit run --pipelines.path /app/pipelines --api.http.address 127.0.0.1:8080 --api.grpc.address 127.0.0.1:8084 --connectors.file.allowed-dirs /sink ${CONDUIT_ENGINE_ARGS:-} ${CONDUIT_LOG_ARGS:-} ${CONDUIT_EXTRA_ARGS:-}
+    stop_grace_period: 60s
+    volumes:
+      - ${PROF_DIR:-/tmp/cdcparity-prof}:/prof
+      - ../pipelines/conduit-multitable.yml:/app/pipelines/conduit-multitable.yml:ro
+      - cdcparity-sink:/sink
+    networks:
+      - benchi
+
+volumes:
+  cdcparity-sink:
+    external: true
+
+networks:
+  benchi:
+    external: true

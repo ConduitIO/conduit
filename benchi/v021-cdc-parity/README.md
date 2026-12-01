@@ -43,6 +43,12 @@ is captured.
 | `connect-s3` | `TABLES` Debezium Postgres source connectors (byte-for-byte the `connect` source, `pgoutput`, `snapshot.mode: never`, no unwrap) → Kafka broker → `TABLES` Confluent S3 sink connectors (`format.class: JsonFormat`, `flush.size: 1000`, `store.url`/`path.style.access.enabled` pointing at the local MinIO) writing the bucket `bench` | `tools/compose-connect-s3.yml`, `tools/connect.Dockerfile`, registration loop in `bench.yml` |
 | `conduit-kafka` | `TABLES` pipelines, each a `builtin:postgres` source (same config as `conduit`) → `builtin:kafka` destination (`acks: all`, one topic `cdcparitykafka.public.bench_source_i`; shipped-default batching unless `CONDUIT_BATCH_SIZE` is set) | `pipelines/conduit-kafka.yml` (generated), `tools/compose-conduit-kafka.yml` |
 | `connect-kafka` | `TABLES` Debezium Postgres source connectors (`pgoutput`, `snapshot.mode: never`, no unwrap) producing straight to Kafka → one topic `cdcparitykafka.public.bench_source_i` (no sink connector) | `tools/compose-connect-kafka.yml`, `tools/connect.Dockerfile`, registration loop in `bench.yml` |
+| `conduit-50t` | ONE pipeline, ONE `builtin:postgres` source (same settings as `conduit`) capturing all 50 tables over one slot → ONE `builtin:file` sink (`/sink/out_0.txt`). `TABLES=50` required | `pipelines/conduit-multitable.yml` (generated), `tools/compose-conduit-50t.yml` |
+| `conduit-50t-aa` | byte-for-byte `conduit-50t` (A/A control) | `tools/compose-conduit-50t-aa.yml` |
+| `connect-50t` | ONE Debezium Postgres source connector (`table.include.list` = all 50 tables, one slot) → Kafka broker (one topic per table) → ONE `FileStreamSinkConnector` subscribed to the 50 topics, writing `/sink/out_0.txt` | `tools/compose-connect.yml`, `register-connect-50t-connectors` in `bench.yml` |
+| `conduit-kafka-50t` | ONE pipeline, ONE `builtin:postgres` source over all 50 tables → `builtin:kafka` destination, one topic per table (`cdcparitykafka.public.<table>`, routed on `opencdc.collection`) | `pipelines/conduit-kafka-multitable.yml` (generated), `tools/compose-conduit-kafka-50t.yml` |
+| `conduit-kafka-50t-aa` | byte-for-byte `conduit-kafka-50t` (A/A control) | `tools/compose-conduit-kafka-50t-aa.yml` |
+| `connect-kafka-50t` | ONE Debezium Postgres source connector over all 50 tables, producing straight to Kafka (one topic per table, no sink connector) | `tools/compose-connect-kafka.yml`, `register-connect-kafka-50t-connectors` in `bench.yml` |
 
 The workload generator (`loader/`) is the SAME container for every arm: a Go
 program writing a 70/20/10 INSERT/UPDATE/DELETE mix at a fixed `-rate` (default
@@ -331,6 +337,51 @@ that fill is silently dropped on the floor and the first records the warmup sees
 arrive only during steady state. Either way the measured window is clean; the
 wait just makes the loader's first writes captured rather than wasted.
 
+## Multi-table arms (`-50t`)
+
+Every arm above gives each table its own source, so each source's positions
+describe one table. That hides a cost that grows with the table count. A
+Postgres CDC position carries the full `SchemaHistory`, the column-set versions
+of every table the source captures (`ConduitIO/conduit-connector-postgres#482`): about
+216 B per position at 1 table and about 7.5 KB at 50. The bounded source ack
+backlog (#3446, PR #3448) bounds the number of positions held, not their bytes,
+and every ack parses one. So a source over many tables holds and parses much
+more per in-flight record than any one-table arm shows.
+
+The `-50t` arms measure that. `conduit-50t`, `connect-50t`,
+`conduit-kafka-50t` and `connect-kafka-50t` each run ONE source over 50 tables
+(`TABLES=50`): one Conduit pipeline with `tables: bench_source_0,...,bench_source_49`
+on the Conduit side, and one Debezium connector with the same 50 tables in
+`table.include.list` on the Connect side. The schema is identical in every
+table and never changes, so each table has exactly one schema version: the
+growth measured is the table count alone. The loader spreads its fixed rate
+round-robin over the 50 tables, as for any `TABLES`. Ground truth, the hooks
+and the rest of the config are those of `conduit`/`connect` (file sink) and
+`conduit-kafka`/`connect-kafka` (Kafka, one topic per table on both sides).
+`conduit-50t-aa` and `conduit-kafka-50t-aa` are the A/A twins.
+
+What to read: throughput, and the Conduit container's peak memory
+(`docker-stats.csv`, `scripts/operator-shape.py`), at `main` against #3448 and
+later against the #482 fix. The `-50t` and one-table arms cannot share a run,
+because `TABLES` is one value per run. `run.sh` refuses a `-<N>t` arm unless
+`TABLES=N`. These arms are not in the default arm list, so name them.
+
+```bash
+# local
+TABLES=50 ./run.sh 3 conduit-50t conduit-50t-aa connect-50t
+TABLES=50 ./run.sh 3 conduit-kafka-50t conduit-kafka-50t-aa connect-kafka-50t
+
+# AWS: run the same command twice, once with CONDUIT_REF=<main sha> and once
+# with CONDUIT_REF=<#3448 head sha>, and give each run its own RUN_LABEL.
+# CONDUIT_REF pins only the Conduit image; the harness is rsynced from this
+# tree. Until both refs contain these arms, run-aws.sh refuses the mismatch:
+# set HARNESS_MISMATCH_OK=1 (recorded in environment.txt) and launch both runs
+# from the SAME harness commit, so only the image differs.
+TABLES=50 LOADER_RATE=20000 SSH_KEY=/path/outside/repo.pem CONDUIT_REF=<sha> \
+  RUN_LABEL=multitable-50t-<ref> ./run-aws.sh 5 \
+  conduit-50t conduit-50t-aa connect-50t conduit-kafka-50t conduit-kafka-50t-aa connect-kafka-50t
+```
+
 ## Redpanda Connect: blocked by licensing (honest status)
 
 `redpanda-connect` is a real arm with a complete, committed config — but it
@@ -475,7 +526,8 @@ python3 scripts/summarize.py results/<ceiling-run> results/<saturation-run>
 LOADER_RATE=20000 SSH_KEY=/path/outside/repo.pem CONDUIT_REF=<sha> TABLES=1 ./run-aws.sh 5 conduit conduit-aa connect conduit-pg connect-pg conduit-s3 connect-s3 conduit-kafka connect-kafka
 ```
 
-`TABLES` (default 1; sweep 1, 2, 4), `CONDUIT_BATCH_SIZE` (default `default` = unset),
+`TABLES` (default 1; sweep 1, 2, 4; 50 for the `-50t` arms, see "Multi-table arms"),
+`CONDUIT_BATCH_SIZE` (default `default` = unset),
 `CONDUIT_BATCH_DELAY` (default 100ms), `LOADER_WRITERS` (default 1 — the loader's
 writer goroutines/connections, which set its CEILING, not the offered load; see
 "The ceiling rule"), `LOADER_SLOT_TIMEOUT` (default 600s,
@@ -485,7 +537,8 @@ are **not set** in the Conduit containers at all — which is what a default
 Conduit runs with, and a different statement from a value that happens to equal
 the default) are read by `run.sh`, which runs `scripts/generate.sh` to regenerate
 `pipelines/conduit.yml`, `pipelines/conduit-pg.yml`, `pipelines/conduit-s3.yml`,
-`pipelines/conduit-kafka.yml` and `infra/init.sql` for the given `TABLES`, then
+`pipelines/conduit-kafka.yml`, `pipelines/conduit-multitable.yml`,
+`pipelines/conduit-kafka-multitable.yml` and `infra/init.sql` for the given `TABLES`, then
 exports `TABLES` to docker compose (the loader's `--tables` flag, and the
 counter container's env for the connect registration loops in `bench.yml`).
 
