@@ -242,8 +242,11 @@ func (n *SourceNode) stopGraceful(ctx context.Context, reason error) (err error)
 	// teardown never runs. Released acks still persist before the plugin
 	// learns of them (Invariant 1). If the stop message cannot be injected the
 	// stop did not commit, so the bound is re-armed.
+	rearm := func() {}
 	// guard: classic-stop-releases-ack-waiters tests=^TestSourceNode_StopReleasesAckWaiters$
-	rearm := releaseAckWaiters(n.Source)
+	if r, ok := n.Source.(AckWaitReleaser); ok {
+		rearm = r.ReleaseAckWaiters()
+	}
 
 	// InjectControlMessage will inject a message into the stream of messages
 	// being processed by SourceNode to let it know when it should stop
@@ -262,13 +265,6 @@ func (n *SourceNode) stopGraceful(ctx context.Context, reason error) (err error)
 type AckWaitReleaser interface {
 	ReleaseAckWaiters() (rearm func())
 	FinalizeAckRelease()
-}
-
-func releaseAckWaiters(src Source) (rearm func()) {
-	if r, ok := src.(AckWaitReleaser); ok {
-		return r.ReleaseAckWaiters()
-	}
-	return func() {}
 }
 
 func (n *SourceNode) ForceStop(ctx context.Context) {

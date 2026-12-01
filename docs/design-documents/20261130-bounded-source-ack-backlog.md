@@ -144,8 +144,9 @@ A waiter needs the backlog to shrink. Every admitted position leaves the count w
   `onPersistFlushed` then queues the position. The delivery goroutine decrements the count after `deliverOneAck`
   returns, whatever the outcome: delivered, `io.EOF`, retries exhausted (escalated), or dropped in teardown.
 - **Persist failed.** The position stays in `pendingAcks` (`source.go:691-699`). While the pipeline runs,
-  `reportPersistError` fails it through `errs`. The stop then releases the waiters (below), and teardown resets the
-  count. The count is not decremented on a failed persist, because the position is still owed an ack once a later
+  `reportPersistError` fails it through `errs`. The stop then releases the waiters (below). Teardown does not reset the
+  count: `ackFinal` turns the bound off for good once teardown starts, so leftover counted positions cannot hold
+  anything up. The count is not decremented on a failed persist, because the position is still owed an ack once a later
   flush covers it.
 - **Skipped in `onPersistFlushed`** because `deferredAckClosed` is set (`source.go:724`). The count is decremented
   there.

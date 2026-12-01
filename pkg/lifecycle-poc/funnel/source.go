@@ -54,15 +54,6 @@ type AckWaitReleaser interface {
 	ReleaseAckWaiters() (rearm func())
 }
 
-// releaseAckWaiters releases src's parked acks if it has a bounded backlog
-// and returns the matching rearm (a no-op otherwise).
-func releaseAckWaiters(src Source) (rearm func()) {
-	if r, ok := src.(AckWaitReleaser); ok {
-		return r.ReleaseAckWaiters()
-	}
-	return func() {}
-}
-
 func NewSourceTask(
 	id string,
 	source Source,

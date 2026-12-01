@@ -674,8 +674,8 @@ func (s *Source) Ack(ctx context.Context, p []opencdc.Position) error {
 	// Invariant 7 / #3446: bound the positions admitted but not yet received
 	// by the plugin, so a plugin that acks slower than records are delivered
 	// slows the pipeline instead of growing memory until the process is
-	// killed. The wait holds no lock and no wg slot (see admitAck).
-	// guard: source-ack-backlog-bound tests=^TestSource_AckBacklogIsBounded$
+	// killed. The wait holds no lock and no wg slot (see admitAck, where the
+	// guard marker sits on the wait itself).
 	if err := s.admitAck(ctx, n); err != nil {
 		return err
 	}
@@ -1405,31 +1405,39 @@ func (s *Source) admitAck(ctx context.Context, n int) error {
 	s.ackMu.Lock()
 	waited := false
 	var start time.Time
-	for s.ackReleases == 0 && !s.ackFinal && s.ackBacklog > 0 && s.ackBacklog+n > limit {
-		logFull := false
-		backlog := s.ackBacklog
-		if !waited {
-			waited = true
-			start = time.Now()
-			logFull = s.ackBacklogFullLogLocked(start)
-		}
-		wake := s.ackWakeLocked()
-		s.ackWaiters++
-		s.ackMu.Unlock()
-		if logFull {
-			s.logAckBacklogFull(backlog, limit)
-		}
-		select {
-		case <-wake:
-		case <-ctx.Done():
+	for {
+		// Invariant 7 / #3446: wait while the call does not fit. Without this
+		// wait the backlog of positions the plugin has not received is
+		// unbounded.
+		// guard: source-ack-backlog-bound tests=^TestSource_AckBacklogIsBounded$
+		if s.ackReleases == 0 && !s.ackFinal && s.ackBacklog > 0 && s.ackBacklog+n > limit {
+			logFull := false
+			backlog := s.ackBacklog
+			if !waited {
+				waited = true
+				start = time.Now()
+				logFull = s.ackBacklogFullLogLocked(start)
+			}
+			wake := s.ackWakeLocked()
+			s.ackWaiters++
+			s.ackMu.Unlock()
+			if logFull {
+				s.logAckBacklogFull(backlog, limit)
+			}
+			select {
+			case <-wake:
+			case <-ctx.Done():
+				s.ackMu.Lock()
+				s.ackWaiters--
+				s.ackMu.Unlock()
+				s.observeAckWait(start)
+				return &AckWaitCanceledError{Err: ctx.Err()}
+			}
 			s.ackMu.Lock()
 			s.ackWaiters--
-			s.ackMu.Unlock()
-			s.observeAckWait(start)
-			return &AckWaitCanceledError{Err: ctx.Err()}
+			continue
 		}
-		s.ackMu.Lock()
-		s.ackWaiters--
+		break
 	}
 	s.ackBacklog += n
 	backlog := s.ackBacklog

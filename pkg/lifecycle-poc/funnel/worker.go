@@ -275,8 +275,11 @@ func (w *Worker) Stop(ctx context.Context) error {
 	// Released acks still persist before the plugin learns of them
 	// (Invariant 1). If the lock cannot be taken this stop never commits, so
 	// the bound is re-armed rather than left off while the pipeline runs.
+	rearm := func() {}
 	// guard: worker-stop-releases-ack-waiters tests=^TestWorker_StopWithParkedInlineAck$
-	rearm := releaseAckWaiters(w.Source)
+	if r, ok := w.Source.(AckWaitReleaser); ok {
+		rearm = r.ReleaseAckWaiters()
+	}
 	// The lock is locked every time a batch is being processed. We lock it
 	// to be sure no batch is currently being processed.
 	release, err := w.acquireProcessingLock(ctx)
