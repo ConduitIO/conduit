@@ -85,6 +85,14 @@ BROKERS = {"cdcparity-kafka", "cdcparity-redpanda"}
 # broker in the stack is the destination (the job's own endpoint) or
 # coordination infrastructure. Unknown arm -> refuse, rather than guess from
 # the name: a guess here is how an arm gets credited with the wrong overhead.
+# The loader-ceiling arm is not a deployment shape. It runs the loader against
+# Postgres with NO CDC tool attached, to measure what the source can emit; it
+# has no destination, no tool compose file and nothing an operator would deploy.
+# summarize.py labels it "ceiling (not an arm)" and lag.py excludes it by
+# construction; this script does the same, rather than refusing a whole pass
+# because a non-arm has no entry in DESTINATION.
+EXCLUDED_ARMS = {"loader-ceiling"}
+
 DESTINATION = {
     "conduit": "file", "conduit-aa": "file", "connect": "file",
     "redpanda-connect": "file",
@@ -274,6 +282,8 @@ def measure(results_dirs, harness_dir):
     arms = {}
     infra_sets = {}
     for arm, paths in sorted(rounds_by_arm.items()):
+        if arm in EXCLUDED_ARMS:
+            continue
         if arm not in composes:
             raise Void(f"arm {arm!r} has a round directory but no entry in bench.yml tools")
         expected = set(compose_container_names(os.path.join(harness_dir, composes[arm])))
