@@ -45,6 +45,24 @@ type Source interface {
 	Errors() <-chan error
 }
 
+// AckWaitReleaser is implemented by a source whose Ack can wait on a bounded
+// ack backlog (*connector.Source, #3446). Worker.Stop releases those waits
+// before anything that could wait on a parked Ack. The returned rearm undoes
+// exactly that release; Stop calls it when it fails before the source is torn
+// down, so the bound is never left off while the pipeline keeps running.
+type AckWaitReleaser interface {
+	ReleaseAckWaiters() (rearm func())
+}
+
+// releaseAckWaiters releases src's parked acks if it has a bounded backlog
+// and returns the matching rearm (a no-op otherwise).
+func releaseAckWaiters(src Source) (rearm func()) {
+	if r, ok := src.(AckWaitReleaser); ok {
+		return r.ReleaseAckWaiters()
+	}
+	return func() {}
+}
+
 func NewSourceTask(
 	id string,
 	source Source,

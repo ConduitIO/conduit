@@ -233,8 +233,9 @@ guarded by `ackMu`:
 
 - **`ReleaseAckWaiters()`** increments `ackReleases` and wakes every waiter. While `ackReleases > 0`, `admitAck` admits
   without checking the bound, but it still counts.
-- **`RearmAckBacklog()`** decrements `ackReleases` and never takes it below zero. A stop path calls it exactly once,
-  and only for its own release, when that stop fails before teardown is committed. The bound returns only when every
+- **The `rearm` function `ReleaseAckWaiters` returns** decrements `ackReleases` and never takes it below zero. It is
+  once-only (`sync.Once`), so a stop path can only re-arm its own release, and only once. A stop calls it when it fails
+  before teardown is committed. The bound returns only when every
   stop that released it has either re-armed or committed. A failed stop A therefore cannot re-park acks that a
   still-running stop B depends on. Once both have failed, the bound is back, so it is never left off while the pipeline
   runs.
@@ -243,8 +244,9 @@ guarded by `ackMu`:
 - **Neither call sets `tearingDown`.** Only `Teardown` sets that flag. So if every stop fails and the pipeline keeps
   running, delivery retries still escalate.
 
-Each stop path pairs its own release and re-arm in one function, using a `released` local and a deferred re-arm on
-the failure branch. A path can therefore never re-arm a release it did not make, or re-arm twice.
+Each stop path keeps the `rearm` returned by its own release and calls it on the failure branch. A path can therefore
+never re-arm a release it did not make, or re-arm twice. (An earlier revision named a separate `RearmAckBacklog()`; a
+returned once-only closure enforces the pairing in the type instead of by convention.)
 
 | engine | release point | re-arm when |
 | --- | --- | --- |
@@ -338,12 +340,44 @@ from its position format, using field maxima, not samples:
 
 | connector | worst-case position | at 40,000 positions |
 | --- | --- | --- |
-| Postgres | 150-200 B (measured in `profK-midrun`; derivation in the implementation PR) | 6-8 MB |
-| file, kafka, s3 | derived in the implementation PR, which must fill these rows before merge | |
+| file v0.13.0 | 149 B (`v1:` offset, dev, ino, fingerprint length, SHA-256 hex) | 5.7 MiB |
+| kafka v0.18.0 | 581 B (JSON; topic capped at 249 by Kafka; group ID assumed 255, Kafka does not cap it) | 22 MiB |
+| s3 v0.13.0 | 1,045 B (key capped at 1,024 bytes by S3, type, Unix seconds) | 40 MiB |
+| Postgres v0.22.0, 1 table | 216 B | 8 MiB |
 
-`TestSource_AckBacklogPositionSizes` asserts that each format's worst case times 40,000 is under 64 MB, which is about
-1.6 KB per position. If a format grows past that, the test fails and reopens this decision with a byte bound.
-`conduit_source_position_bytes_max`, a debug-level gauge, makes a violation visible in production.
+`TestSource_AckBacklogPositionSizes` asserts that each of these times 40,000 is under 64 MiB, about 1.6 KB per
+position. A format that grows past that fails the test and reopens this decision with a byte bound.
+
+### Amendment: Postgres positions are not bounded by their format
+
+Deriving the Postgres row in the implementation PR found that every CDC position carries the full `SchemaHistory`:
+up to 10 column-set versions for every table (`conduit-connector-postgres#482`). The position grows with the schema:
+
+| Postgres tables, 1 schema version each | bytes per position | at 40,000 positions |
+| --- | --- | --- |
+| 1 | 216 | 8 MiB |
+| 10 | 1,566 | 60 MiB |
+| 50 | 7,566 | 289 MiB |
+| 200 | 30,066 | 1,147 MiB |
+
+With 10 versions per table, 50 tables reach 2.2 GB. This breaks the 64 MiB rule above for Postgres pipelines of more
+than about 10 tables.
+
+**Decision (DeVaris, 2026-11-30): ship the position-count bound, and fix the position size upstream.**
+
+- The count bound is a strict improvement. Every case is bounded, where before none was. It fixes the OOM that was
+  observed.
+- A byte bound alone was rejected for now. With large positions it would admit fewer positions than the persister's
+  10,000-position flush threshold, so flushes would wait on the 1 s timer and cap multi-table pipelines at a few
+  thousand records per second. A byte bound needs the persister to flush on bytes too, and it follows #482.
+- `TestSource_AckBacklogPostgresPositionGrowth` pins the growth in place of a 64 MiB assertion for Postgres. It
+  fails if positions stop growing with the table count, which is the signal to tighten it once #482 lands.
+- `conduit_source_position_bytes_max`, an exported gauge, reports the largest position each source has seen. The
+  runbook (`docs/operations/source-ack-backlog.md`) tells operators what a multi-table Postgres pipeline holds.
+
+The issue (#482) also matters for throughput. Each ack parses a position that holds the full schema history, on the single
+`runAck` goroutine. At 50 tables that is a 7.5 KB JSON decode per record. No benchmark measures this yet, because
+every arm uses one table.
 
 ## Failure-mode analysis
 

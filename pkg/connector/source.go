@@ -26,6 +26,8 @@ import (
 	"github.com/conduitio/conduit-connector-protocol/pconnector"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/log"
+	"github.com/conduitio/conduit/pkg/foundation/metrics"
+	"github.com/conduitio/conduit/pkg/foundation/metrics/measure"
 	"github.com/conduitio/conduit/pkg/plugin"
 	connectorPlugin "github.com/conduitio/conduit/pkg/plugin/connector"
 )
@@ -141,6 +143,45 @@ type Source struct {
 	// process-wide flush cycle (Approach A2 narrows the blast radius #2680
 	// flagged). Guarded by ackMu; each element is one Ack call's positions.
 	deferredAckQueue [][]opencdc.Position
+
+	// ackBacklog counts positions admitted by Ack that the plugin has not yet
+	// received: in pendingAcks, in deferredAckQueue, or in a Send. Ack admits
+	// a call only while it fits under the limit (see admitAck), which bounds
+	// the memory a plugin that acks slower than records are delivered can
+	// pin (#3446). Guarded by ackMu. See
+	// docs/design-documents/20261130-bounded-source-ack-backlog.md.
+	ackBacklog int
+	// ackWaiters is the number of Ack calls parked in admitAck. Guarded by
+	// ackMu. releaseAckLocked broadcasts only when it is non-zero, so the
+	// uncontended path never closes or allocates a channel.
+	ackWaiters int
+	// ackWake is closed and replaced (under ackMu) to wake parked Ack calls.
+	// Created in the constructor (Instance.Connector), never nil: Teardown
+	// can run after a failed Open.
+	ackWake chan struct{}
+	// ackReleases counts stops that currently release the bound (see
+	// ReleaseAckWaiters). It is a count, not a flag, so one failed stop
+	// re-arming cannot re-park acks another in-flight stop relies on.
+	// Guarded by ackMu.
+	ackReleases int
+	// ackFinal is set by Teardown and never reset: once teardown starts the
+	// bound is off for good. Guarded by ackMu.
+	ackFinal bool
+	// ackBacklogLimit overrides DefaultSourceAckBacklogLimit. Zero (the
+	// production default; only tests set it) means the default.
+	ackBacklogLimit int
+	// ackFullLoggedAt rate-limits the "backlog full" info log to once a
+	// minute. Guarded by ackMu.
+	ackFullLoggedAt time.Time
+	// ackGauge and ackWaitTimer are the per-source metric children, resolved
+	// once (ackMetricsOnce) so the uncontended Ack path does no label lookup.
+	ackMetricsOnce sync.Once
+	ackGauge       metrics.Gauge
+	ackWaitTimer   metrics.Timer
+	posBytesGauge  metrics.Gauge
+	// posBytesMax is the largest position (the last of each Ack call) seen so
+	// far, for conduit_source_position_bytes_max.
+	posBytesMax atomic.Int64
 	// deferredAckClosed is set by Teardown (under ackMu) once it has begun
 	// draining the delivery goroutine. After it is set, onPersistFlushed stops
 	// enqueuing (a straggler flush's positions are already durable, so dropping
@@ -401,6 +442,9 @@ func (s *Source) Teardown(ctx context.Context) error {
 	// teardown, so an escalation there would deadlock the goroutine. See the
 	// tearingDown field doc and deliverOneAck.
 	s.tearingDown.Store(true)
+	// Teardown is final: release every parked Ack for good (#3446). Before any
+	// wait below, so no Ack can hold a teardown up on the backlog bound.
+	s.FinalizeAckRelease()
 	s.persistErrs.stop()
 
 	s.Instance.Lock()
@@ -626,6 +670,27 @@ func (s *Source) recv() <-chan recvResult {
 // bounded, tunable, and the entire trade this fix makes (see the design
 // doc's Decision section).
 func (s *Source) Ack(ctx context.Context, p []opencdc.Position) error {
+	n := len(p)
+	// Invariant 7 / #3446: bound the positions admitted but not yet received
+	// by the plugin, so a plugin that acks slower than records are delivered
+	// slows the pipeline instead of growing memory until the process is
+	// killed. The wait holds no lock and no wg slot (see admitAck).
+	// guard: source-ack-backlog-bound tests=^TestSource_AckBacklogIsBounded$
+	if err := s.admitAck(ctx, n); err != nil {
+		return err
+	}
+	s.notePositionBytes(p)
+	// Until the positions are queued in pendingAcks they are this call's to
+	// release; once queued, delivery (or teardown) releases them.
+	owned := true
+	defer func() {
+		if owned {
+			s.ackMu.Lock()
+			s.releaseAckLocked(n)
+			s.ackMu.Unlock()
+		}
+	}()
+
 	cleanup, err := s.preparePluginCall()
 	defer cleanup()
 	if err != nil {
@@ -652,6 +717,7 @@ func (s *Source) Ack(ctx context.Context, p []opencdc.Position) error {
 	s.nextAckSeq++
 	seq := s.nextAckSeq
 	s.pendingAcks = append(s.pendingAcks, pendingAck{seq: seq, positions: p})
+	owned = false
 	s.ackMu.Unlock()
 
 	// The call covers every position in the batch (len(p)), so the persister's
@@ -724,6 +790,10 @@ func (s *Source) onPersistFlushed(seq uint64, err error) {
 		if !s.deferredAckClosed {
 			s.deferredAckQueue = append(s.deferredAckQueue, s.pendingAcks[i].positions)
 			appended = true
+		} else {
+			// Not delivered (teardown has closed the queue): it leaves the
+			// backlog here, or a waiter could never be admitted.
+			s.releaseAckLocked(len(s.pendingAcks[i].positions))
 		}
 	}
 	s.pendingAcks = s.pendingAcks[i:]
@@ -801,6 +871,12 @@ func (s *Source) deliverDeferredAcks() {
 
 		for _, positions := range queue {
 			s.deliverOneAck(positions)
+			// Whatever the outcome (delivered, io.EOF, exhausted, dropped in
+			// teardown) these positions are done: release them so admitAck
+			// can make progress without any further Ack (liveness, #3446).
+			s.ackMu.Lock()
+			s.releaseAckLocked(len(positions))
+			s.ackMu.Unlock()
 		}
 
 		if len(queue) > 0 {
@@ -1282,4 +1358,214 @@ func (*Source) isEqual(cfg1, cfg2 map[string]string) bool {
 		}
 	}
 	return (cfg1 != nil) == (cfg2 != nil)
+}
+
+// DefaultSourceAckBacklogLimit bounds the positions Source.Ack has admitted
+// that the plugin has not yet received. A call that does not fit waits, unless
+// the backlog is empty (so a single larger call is admitted alone). The backlog
+// therefore never exceeds max(limit, largest single Ack). It must stay well
+// above DefaultPersisterBundleCountThreshold, or a full backlog could be all
+// positions waiting on the persister's timer (pinned by
+// TestSource_LimitAboveBundleThreshold). See
+// docs/design-documents/20261130-bounded-source-ack-backlog.md.
+const DefaultSourceAckBacklogLimit = 40_000
+
+// AckWaitCanceledError is returned by Source.Ack when its context ended while
+// the call was waiting for the ack backlog to drain. Nothing was counted,
+// queued or persisted for that call. Callers treat it as a stop, not a
+// pipeline failure, so it never masks the real cause (#1659).
+type AckWaitCanceledError struct {
+	Err error
+}
+
+// AckWaitCanceledCode is the stable error code of AckWaitCanceledError.
+const AckWaitCanceledCode = "CONNECTOR_SOURCE_ACK_WAIT_CANCELED"
+
+func (e *AckWaitCanceledError) Error() string {
+	return AckWaitCanceledCode + ": source ack canceled while waiting for the ack backlog to drain: " + e.Err.Error()
+}
+
+func (e *AckWaitCanceledError) Unwrap() error { return e.Err }
+
+func (s *Source) ackLimit() int {
+	if s.ackBacklogLimit > 0 {
+		return s.ackBacklogLimit
+	}
+	return DefaultSourceAckBacklogLimit
+}
+
+// admitAck waits until n positions fit in the ack backlog, then counts them.
+// The check, the increment and capturing the wake channel happen under one
+// ackMu hold, so there is no lost wakeup and two callers cannot both pass a
+// check only one fits. It runs before preparePluginCall and Instance.Lock: a
+// wait holding a wg slot would deadlock Teardown's wg.Wait, and one holding
+// Instance.Lock would deadlock the delivery goroutine's RLock.
+func (s *Source) admitAck(ctx context.Context, n int) error {
+	limit := s.ackLimit()
+	s.ackMu.Lock()
+	waited := false
+	var start time.Time
+	for s.ackReleases == 0 && !s.ackFinal && s.ackBacklog > 0 && s.ackBacklog+n > limit {
+		logFull := false
+		backlog := s.ackBacklog
+		if !waited {
+			waited = true
+			start = time.Now()
+			logFull = s.ackBacklogFullLogLocked(start)
+		}
+		wake := s.ackWakeLocked()
+		s.ackWaiters++
+		s.ackMu.Unlock()
+		if logFull {
+			s.logAckBacklogFull(backlog, limit)
+		}
+		select {
+		case <-wake:
+		case <-ctx.Done():
+			s.ackMu.Lock()
+			s.ackWaiters--
+			s.ackMu.Unlock()
+			s.observeAckWait(start)
+			return &AckWaitCanceledError{Err: ctx.Err()}
+		}
+		s.ackMu.Lock()
+		s.ackWaiters--
+	}
+	s.ackBacklog += n
+	backlog := s.ackBacklog
+	s.ackMu.Unlock()
+	s.setAckBacklogGauge(backlog)
+	if waited {
+		s.observeAckWait(start)
+	}
+	return nil
+}
+
+// notePositionBytes records the size of the last position of an Ack call when
+// it is the largest seen. One len per call, not per position: the bound is in
+// positions and this gauge says what a position costs (#3446).
+func (s *Source) notePositionBytes(p []opencdc.Position) {
+	if len(p) == 0 {
+		return
+	}
+	l := int64(len(p[len(p)-1]))
+	for {
+		cur := s.posBytesMax.Load()
+		if l <= cur {
+			return
+		}
+		if s.posBytesMax.CompareAndSwap(cur, l) {
+			s.ackMetrics()
+			s.posBytesGauge.Set(float64(l))
+			return
+		}
+	}
+}
+
+// releaseAckLocked removes n positions from the backlog and wakes parked Ack
+// calls if there are any. Requires ackMu.
+func (s *Source) releaseAckLocked(n int) {
+	s.ackBacklog -= n
+	if s.ackWaiters > 0 {
+		s.broadcastAckWakeLocked()
+	}
+	s.setAckBacklogGauge(s.ackBacklog)
+}
+
+// broadcastAckWakeLocked wakes every parked Ack call. Requires ackMu.
+func (s *Source) broadcastAckWakeLocked() {
+	if s.ackWake != nil {
+		close(s.ackWake)
+	}
+	s.ackWake = make(chan struct{})
+}
+
+// ackWakeLocked returns the current wake channel, creating it if a Source was
+// built without the constructor (tests). Requires ackMu.
+func (s *Source) ackWakeLocked() chan struct{} {
+	if s.ackWake == nil {
+		s.ackWake = make(chan struct{})
+	}
+	return s.ackWake
+}
+
+func (s *Source) ackMetrics() (metrics.Gauge, metrics.Timer) {
+	s.ackMetricsOnce.Do(func() {
+		id := ""
+		if s.Instance != nil {
+			id = s.Instance.ID
+		}
+		s.ackGauge = measure.SourceAckBacklogGauge.WithValues(id)
+		s.ackWaitTimer = measure.SourceAckWaitTimer.WithValues(id)
+		s.posBytesGauge = measure.SourcePositionBytesMax.WithValues(id)
+	})
+	return s.ackGauge, s.ackWaitTimer
+}
+
+func (s *Source) setAckBacklogGauge(backlog int) {
+	g, _ := s.ackMetrics()
+	g.Set(float64(backlog))
+}
+
+func (s *Source) observeAckWait(start time.Time) {
+	_, t := s.ackMetrics()
+	t.UpdateSince(start)
+}
+
+// ackBacklogFullLogLocked reports whether the "backlog full" info log is due
+// (first wait, then at most once a minute). Requires ackMu; the caller logs
+// after unlocking.
+func (s *Source) ackBacklogFullLogLocked(now time.Time) bool {
+	if !s.ackFullLoggedAt.IsZero() && now.Sub(s.ackFullLoggedAt) < time.Minute {
+		return false
+	}
+	s.ackFullLoggedAt = now
+	return true
+}
+
+func (s *Source) logAckBacklogFull(backlog, limit int) {
+	if s.Instance == nil {
+		return
+	}
+	s.Instance.logger.Info(context.Background()).
+		Int("backlog", backlog).
+		Int("limit", limit).
+		Msg("source ack backlog full: pipeline running at the connector's ack rate (see docs/operations/source-ack-backlog.md)")
+}
+
+// ReleaseAckWaiters turns the ack backlog bound off for one stop and wakes
+// every parked Ack call, which is then admitted (and still counted). A stop
+// calls it before anything that could wait on a parked Ack (Worker.Stop's
+// processing lock, the classic stop control message), so a plugin whose acks
+// hang cannot make a stop slower than before #3446.
+//
+// The returned rearm undoes exactly this release and is safe to call more than
+// once; a stop calls it when it fails before teardown commits, so the bound is
+// never left off while the pipeline keeps running. Releases are counted, so one
+// stop re-arming cannot re-park acks another in-flight stop relies on. It does
+// not set tearingDown: delivery failures still escalate while running.
+func (s *Source) ReleaseAckWaiters() (rearm func()) {
+	s.ackMu.Lock()
+	s.ackReleases++
+	s.broadcastAckWakeLocked()
+	s.ackMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.ackMu.Lock()
+			if s.ackReleases > 0 {
+				s.ackReleases--
+			}
+			s.ackMu.Unlock()
+		})
+	}
+}
+
+// FinalizeAckRelease turns the ack backlog bound off for good and wakes every
+// parked Ack call. Teardown and a force-stop call it; nothing re-arms after it.
+func (s *Source) FinalizeAckRelease() {
+	s.ackMu.Lock()
+	s.ackFinal = true
+	s.broadcastAckWakeLocked()
+	s.ackMu.Unlock()
 }

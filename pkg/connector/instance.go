@@ -205,6 +205,9 @@ func (i *Instance) newConnector(_ context.Context, dispenserFetcher PluginDispen
 			dispenser:   pluginDispenser,
 			errs:        errs,
 			persistErrs: newPersistErrReporter(errs),
+			// Never nil: Teardown (FinalizeAckRelease) can run after a failed
+			// Open (#3446).
+			ackWake: make(chan struct{}),
 		}, nil
 	case TypeDestination:
 		errs := make(chan error)
