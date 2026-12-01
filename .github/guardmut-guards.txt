@@ -4,6 +4,7 @@
 # renamed) and when a marker is missing here. The workflow also fails a PR that
 # removes a line from this file unless its body has `guardmut-removed: <reason>`.
 # Sorted; one name per line.
+classic-stop-releases-ack-waiters
 connector-close-skips-plugin-only-when-never-started
 connector-connector-checkstartable
 connector-delete-hook-before-record-removal
@@ -35,3 +36,5 @@ lifecycle-waitpipeline-chain
 lifecycle-waitpipeline-last
 processor-restore-no-overwrite
 processor-restore-no-store-write-in-txn
+source-ack-backlog-bound
+worker-stop-releases-ack-waiters

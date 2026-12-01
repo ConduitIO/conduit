@@ -86,6 +86,28 @@ var (
 		"Number of connectors deleted with force whose deletion hook was skipped because their settings no longer resolved (by connector type).",
 		[]string{labelType},
 	)
+	// SourceAckBacklogGauge is the number of positions a source has admitted
+	// in Ack that its plugin has not yet received (#3446). At
+	// connector.DefaultSourceAckBacklogLimit the plugin's ack rate is the
+	// pipeline's bottleneck. See docs/operations/source-ack-backlog.md.
+	SourceAckBacklogGauge = metrics.NewLabeledGauge("conduit_source_ack_backlog",
+		"Positions admitted by a source's Ack that its plugin has not yet received, by component ID.",
+		[]string{labelComponentID})
+	// SourcePositionBytesMax is the largest source position, in bytes, a
+	// source's Ack has seen. connector.DefaultSourceAckBacklogLimit bounds
+	// positions, not bytes, so memory held by the ack backlog is about this
+	// times the limit (#3446, conduit-connector-postgres#482).
+	SourcePositionBytesMax = metrics.NewLabeledGauge("conduit_source_position_bytes_max",
+		"Largest source position in bytes seen by a source's Ack, by component ID.",
+		[]string{labelComponentID})
+	// SourceAckWaitTimer is the time a source's Ack spent waiting for the ack
+	// backlog to drain (#3446). A non-zero rate means the pipeline runs at
+	// the plugin's ack rate.
+	SourceAckWaitTimer = metrics.NewLabeledTimer("conduit_source_ack_wait_seconds",
+		"Time a source's Ack waited for the ack backlog to drain, by component ID.",
+		[]string{labelComponentID},
+		prometheus.HistogramOpts{Buckets: []float64{.001, .01, .1, .5, 1, 2.5, 5, 10, 30}},
+	)
 	ConnectorsGauge = metrics.NewLabeledGauge("conduit_connectors",
 		"Number of connectors by type.",
 		[]string{labelType})

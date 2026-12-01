@@ -109,6 +109,11 @@ jobs:
       REPO: ${{ github.repository }}
       PR: ${{ github.event.pull_request.number || github.event.issue.number }}
       SIGNERS: devarismeroxa
+      # Logins whose `Review:` verdicts count although GitHub does not list them
+      # as OWNER/MEMBER/COLLABORATOR. devarispbrown is DeVaris's pull-only account,
+      # which fresh review sessions post from; without this its approves and its
+      # changes-needed findings were both ignored (#3448). It cannot sign off.
+      REVIEWERS: devarispbrown
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -136,6 +141,11 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
       SIGNERS: devarismeroxa
+      # Logins whose `Review:` verdicts count although GitHub does not list them
+      # as OWNER/MEMBER/COLLABORATOR. devarispbrown is DeVaris's pull-only account,
+      # which fresh review sessions post from; without this its approves and its
+      # changes-needed findings were both ignored (#3448). It cannot sign off.
+      REVIEWERS: devarispbrown
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

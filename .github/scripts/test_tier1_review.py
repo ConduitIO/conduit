@@ -721,12 +721,14 @@ class Shell:
         with open(os.path.join(self.data, "list"), "w") as f:
             f.write("".join(f"{n}\n" for n in numbers))
 
-    def run(self, script, *args):
+    def run(self, script, *args, **extra_env):
         env = dict(os.environ, PATH=os.path.join(self.d, "bin") + os.pathsep + os.environ["PATH"],
                    RUNNER_TEMP=os.path.join(self.d, "tmp"),
                    GITHUB_STEP_SUMMARY=os.path.join(self.d, "summary"),
                    GITHUB_SERVER_URL="https://github.com", GITHUB_RUN_ID="1",
                    REPO="o/r", SIGNERS="devarismeroxa")
+        env.pop("REVIEWERS", None)  # only what the test passes
+        env.update(extra_env)
         return subprocess.run(["bash", os.path.join(self.scripts, script), *args],
                               cwd=self.d, env=env, capture_output=True, text=True)
 
@@ -760,6 +762,31 @@ class StatusScript(unittest.TestCase):
             r = sh.run("tier1_status.sh", "7")
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("state=success", sh.posted())
+
+    def test_a_listed_reviewers_approve_counts_end_to_end(self):
+        # #3448: the fresh review session posted from devarispbrown, which
+        # GitHub lists as CONTRIBUTOR, so its approve was ignored and the PR
+        # could not pass. REVIEWERS must reach tier1_review.py's --reviewers.
+        comments = [c("Review: approve @ " + HEAD[:8], who="devarispbrown", assoc="CONTRIBUTOR", at=at(1)),
+                    c("Sign-off @ " + HEAD[:8], at=at(2))]
+        for reviewers, want in (("", "state=failure"), ("devarispbrown", "state=success")):
+            with self.subTest(reviewers=reviewers), tempfile.TemporaryDirectory() as d:
+                sh = Shell(d)
+                sh.add_pr(7, body="Risk tier: Tier 1", head=HEAD, comments=comments)
+                r = sh.run("tier1_status.sh", "7", REVIEWERS=reviewers)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn(want, sh.posted())
+
+    def test_a_listed_reviewer_cannot_sign_off(self):
+        # Trusting a login's verdicts does not make it a signer.
+        comments = [c("Review: approve @ " + HEAD[:8], at=at(1)),
+                    c("Sign-off @ " + HEAD[:8], who="devarispbrown", assoc="CONTRIBUTOR", at=at(2))]
+        with tempfile.TemporaryDirectory() as d:
+            sh = Shell(d)
+            sh.add_pr(7, body="Risk tier: Tier 1", head=HEAD, comments=comments)
+            sh.run("tier1_status.sh", "7", REVIEWERS="devarispbrown")
+            self.assertIn("state=failure", sh.posted())
+            self.assertIn("Sign-off", sh.posted())
 
     def test_the_script_passes_the_module_list_and_the_default_branch_codeowners(self):
         # Unwired, every dependency bump is Tier 1 (fail closed) instead of
@@ -1120,6 +1147,12 @@ class Workflow(unittest.TestCase):
         self.assertIn("ONLY_PR: ${{ inputs.pr }}", self.text)
         self.assertNotIn("${{ inputs.pr }}\"", self.text)
         self.assertNotIn("tier1_backfill.sh ${{", self.text)
+
+    def test_both_jobs_trust_the_review_account_and_only_meroxa_signs(self):
+        # Both jobs decide with the same lists, or the nightly backfill would
+        # undo what the per-PR job posted.
+        self.assertEqual(self.text.count("REVIEWERS: devarispbrown\n"), 2)
+        self.assertEqual(self.text.count("SIGNERS: devarismeroxa\n"), 2)
 
     def test_both_jobs_run_the_gate_tests_first(self):
         self.assertEqual(self.text.count("python3 -m unittest -v test_tier1_review"), 2)
