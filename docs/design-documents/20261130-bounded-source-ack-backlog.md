@@ -380,6 +380,25 @@ The issue (#482) also matters for throughput. Each ack parses a position that ho
 `runAck` goroutine. At 50 tables that is a 7.5 KB JSON decode per record. No benchmark measures this yet, because
 every arm uses one table.
 
+### Status after merge (2026-12-01)
+
+The decision above came with two conditions, recorded on `conduit-connector-postgres#482`:
+
+- #482 is the next Tier 1 item on the ack path.
+- #482 is not done without a multi-table benchi arm. The harness for it is #3449, a 50-table Postgres source with
+  file and Kafka destinations.
+
+Where things stand:
+
+- This design merged as #3448 (63cca24d). Pass K (#3450) ran the kafka arm at shipped defaults: Conduit's RSS stayed
+  at 369-412 MiB in every round, against 1.8-2.6 GiB without the bound. The sustainable rate is 121,595 records/s.
+- `conduit-connector-postgres#483` (merged as 18652fd4) makes the Postgres ack read only the type, LSN and change key,
+  and skip the schema history unless a drift halt is pending. That removes the per-ack decode cost described above, from the first connector release that
+  includes it. It does not change the position's size, so the memory table above still holds.
+- #482's design is `conduit-connector-postgres#484`: one hash per table in place of the history, behind a new position
+  version with a migration path. When it ships, tighten `TestSource_AckBacklogPostgresPositionGrowth` to the 64 MiB
+  rule, and reconsider the byte bound.
+
 ## Failure-mode analysis
 
 | Case | What happens | Why it is safe |
