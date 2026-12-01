@@ -26,7 +26,7 @@
 # Env: every tunable run.sh reads is forwarded to it on the instance. The list is
 # DERIVED from run.sh (see forward_env below), so a tunable added there cannot be
 # silently dropped here. The ones you are most likely to set:
-# TABLES (default 1; sweep 1, 2, 4),
+# TABLES (default 1; sweep 1, 2, 4; must be 50 for the -50t multi-table arms),
 # CONDUIT_BATCH_SIZE (default "default" = no sdk.batch.* = shipped defaults; an
 # integer is a TUNED run), CONDUIT_BATCH_DELAY (default 100ms), PG_DEST_URL_EXTRA
 # (default empty), CONDUIT_ENGINE (classic|v2), CONDUIT_LOG_ARGS (empty = shipped

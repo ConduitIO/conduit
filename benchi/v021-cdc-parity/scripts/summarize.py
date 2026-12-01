@@ -36,6 +36,10 @@ PAIRS = {  # arm -> its Kafka Connect counterpart
     "conduit-pg": "connect-pg", "conduit-pg-aa": "connect-pg",
     "conduit-s3": "connect-s3", "conduit-s3-aa": "connect-s3",
     "conduit-kafka": "connect-kafka", "conduit-kafka-aa": "connect-kafka",
+    # Multi-table arms: one source over 50 tables on each side (#3446).
+    "conduit-50t": "connect-50t", "conduit-50t-aa": "connect-50t",
+    "conduit-kafka-50t": "connect-kafka-50t",
+    "conduit-kafka-50t-aa": "connect-kafka-50t",
 }
 
 # The ceiling arm, and the margin that makes a result inadmissible. 5% is wide
@@ -397,7 +401,8 @@ def main(dirs):
             print(f"| {a} vs {b} | {statistics.median(rs):.3f}{note} | {', '.join(f'{x:.3f}' for x in rs)} |")
     print()
 
-    for a in ("conduit", "conduit-pg", "conduit-s3", "conduit-kafka"):
+    for a in ("conduit", "conduit-pg", "conduit-s3", "conduit-kafka",
+              "conduit-50t", "conduit-kafka-50t"):
         b = a + "-aa"
         if a in by and b in by:
             ra = {x["round"]: x["rate"] for x in by[a]}

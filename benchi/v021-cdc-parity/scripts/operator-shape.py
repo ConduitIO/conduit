@@ -101,6 +101,9 @@ DESTINATION = {
     "conduit-s3": "s3", "conduit-s3-aa": "s3", "connect-s3": "s3",
     "conduit-kafka": "kafka", "conduit-kafka-aa": "kafka",
     "connect-kafka": "kafka",
+    "conduit-50t": "file", "conduit-50t-aa": "file", "connect-50t": "file",
+    "conduit-kafka-50t": "kafka", "conduit-kafka-50t-aa": "kafka",
+    "connect-kafka-50t": "kafka",
 }
 
 # arm -> its Kafka Connect counterpart, for the paired table. Kept separate
@@ -112,6 +115,8 @@ PAIRS = {
     "conduit-pg": "connect-pg",
     "conduit-s3": "connect-s3",
     "conduit-kafka": "connect-kafka",
+    "conduit-50t": "connect-50t",
+    "conduit-kafka-50t": "connect-kafka-50t",
 }
 
 UNITS = {
