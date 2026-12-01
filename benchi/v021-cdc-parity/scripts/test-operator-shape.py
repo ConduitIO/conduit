@@ -418,6 +418,78 @@ def main():
 
     case("an arm with no destination entry is still void", unknown_real_arm, True, "DESTINATION")
 
+    # Every arm the REAL bench.yml defines must have a DESTINATION entry. The
+    # script voids on an unknown arm by design, so an arm added to bench.yml
+    # without one here would void every operator-shape pass that includes it;
+    # catch that statically, the day the arm is added. The multi-table arms
+    # (conduit-50t, conduit-kafka-50t, their -aa twins and Connect counterparts)
+    # are the reason this check exists.
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("operator_shape", SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    real_bench = os.path.join(os.path.dirname(os.path.dirname(SCRIPT)), "bench.yml")
+    real_arms = set(mod.arm_compose_files(real_bench)) - mod.EXCLUDED_ARMS
+    missing = sorted(real_arms - set(mod.DESTINATION))
+    check("every bench.yml arm has a DESTINATION entry", not missing, f"missing: {missing}")
+    unknown = sorted((set(mod.PAIRS) | set(mod.PAIRS.values())) - real_arms)
+    check("every PAIRS arm is defined in bench.yml", not unknown, f"not in bench.yml: {unknown}")
+    for arm in ("conduit-50t", "conduit-50t-aa", "connect-50t",
+                "conduit-kafka-50t", "conduit-kafka-50t-aa", "connect-kafka-50t"):
+        check(f"multi-table arm {arm} is defined in bench.yml", arm in real_arms)
+    check("conduit-50t is a file arm paired with connect-50t",
+          mod.DESTINATION.get("conduit-50t") == "file"
+          and mod.PAIRS.get("conduit-50t") == "connect-50t")
+    check("conduit-kafka-50t is a kafka arm paired with connect-kafka-50t",
+          mod.DESTINATION.get("conduit-kafka-50t") == "kafka"
+          and mod.PAIRS.get("conduit-kafka-50t") == "connect-kafka-50t")
+
+    # And a multi-table pair runs through the whole report, not just the map:
+    # the Kafka arm's broker is its endpoint, as for conduit-kafka.
+    def multitable_arms(harness, results):
+        text = open(os.path.join(harness, "bench.yml"), encoding="utf-8").read()
+        text = text.replace(
+            "tools:\n",
+            "tools:\n"
+            "  conduit-kafka-50t:\n    compose: ./tools/compose-conduit-kafka-50t.yml\n"
+            "  connect-kafka-50t:\n    compose: ./tools/compose-connect-kafka.yml\n",
+        )
+        write(os.path.join(harness, "bench.yml"), text)
+        write(
+            os.path.join(harness, "tools/compose-conduit-kafka-50t.yml"),
+            "services:\n  kafka:\n    container_name: cdcparity-kafka\n"
+            "  conduit:\n    container_name: cdcparity-conduit-kafka-50t\n",
+        )
+        write(
+            os.path.join(harness, "tools/compose-connect-kafka.yml"),
+            "services:\n  kafka:\n    container_name: cdcparity-kafka\n"
+            "  connect:\n    container_name: cdcparity-connect-kafka\n",
+        )
+        extra = []
+        for arm, conts in (("conduit-kafka-50t", ["cdcparity-kafka", "cdcparity-conduit-kafka-50t"]),
+                           ("connect-kafka-50t", ["cdcparity-kafka", "cdcparity-connect-kafka"])):
+            for r in range(1, ROUNDS + 1):
+                extra.append(f"r{r}-{arm},{arm},0,500000,500000,0,60000,500000,500000\n")
+                stats = []
+                for ts in (100, 105, 110):
+                    for c in conts + INFRA:
+                        stats.append(f"{ts},{c},3.0%,{MEM.get(c, '700MiB')} / 15.33GiB,1kB / 2kB,0B / 0B\n")
+                write(os.path.join(results, f"r{r}-{arm}", "docker-stats.csv"), "".join(stats))
+        with open(os.path.join(results, "runs.csv"), "a", encoding="utf-8") as fh:
+            fh.write("".join(extra))
+
+    with tempfile.TemporaryDirectory() as root:
+        harness, results = build(root)
+        multitable_arms(harness, results)
+        proc = run(harness, results, as_json=True)
+        if check("the multi-table Kafka pair is reported, not voided", proc.returncode == 0, proc.stderr):
+            report = json.loads(proc.stdout)
+            arms = report.get("arms", report)
+            got = arms.get("conduit-kafka-50t", {})
+            check("conduit-kafka-50t's broker is its endpoint",
+                  got.get("endpoint_containers") == ["cdcparity-kafka"], str(got))
+            check("connect-kafka-50t is reported", "connect-kafka-50t" in arms, str(list(arms)))
+
     # The baseline must still pass after all that, so the cases above are
     # mutations and not a broken fixture.
     case("the unmutated fixture still passes", noop, False)

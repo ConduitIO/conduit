@@ -21,7 +21,10 @@
 #                 discarded first.
 #   ARM ...       subset of arms to run (default all twelve: every Conduit arm has an -aa twin).
 #                 conduit conduit-aa connect conduit-pg connect-pg conduit-s3 connect-s3
-#                 conduit-pg-aa conduit-s3-aa conduit-kafka-aa conduit-kafka connect-kafka (redpanda-connect needs an Enterprise
+#                 conduit-pg-aa conduit-s3-aa conduit-kafka-aa conduit-kafka connect-kafka
+#                 conduit-50t conduit-50t-aa connect-50t conduit-kafka-50t conduit-kafka-50t-aa
+#                 connect-kafka-50t (the multi-table arms: named explicitly, TABLES=50
+#                 required; see README.md, "Multi-table arms") (redpanda-connect needs an Enterprise
 #                 license and is run only when named explicitly; loader-ceiling
 #                 is the loader-only ceiling arm and must be named explicitly
 #                 too, because it is a qualification run, not an arm)
@@ -57,6 +60,17 @@ fi
 # docker compose `${TABLES:-1}` interpolation (loader --tables, counter env for
 # the connect registration hook) sees it. Default 1.
 export TABLES=${TABLES:-1}
+# Multi-table arms (conduit-50t, connect-50t, conduit-kafka-50t, ... and their
+# -aa twins) run ONE source over all TABLES tables, and the number in the arm
+# name is the table count it is published under. Refuse a mismatch rather than
+# run "conduit-50t" over some other number of tables: TABLES is one value per
+# run, so these arms also cannot share a run with a different TABLES.
+for arm in "${ARMS[@]}"; do
+  if [[ $arm =~ -([0-9]+)t(-aa)?$ ]] && [ "${BASH_REMATCH[1]}" != "$TABLES" ]; then
+    echo "arm $arm captures ${BASH_REMATCH[1]} tables, but TABLES=$TABLES; set TABLES=${BASH_REMATCH[1]}" >&2
+    exit 1
+  fi
+done
 # Conduit source batching (sdk.batch.size / sdk.batch.delay), baked into the
 # generated pipeline by scripts/generate.sh. Debezium's max.batch.size defaults
 # to 2048; Conduit's batch-of-one default is the known gap this surfaces.
@@ -274,6 +288,10 @@ run() { # tool label
     connect-s3)                loader_slots=$(slot_list debezium_slot) ;;
     connect-kafka)             loader_slots=$(slot_list debezium_kafka_slot) ;;
     conduit-kafka|conduit-kafka-aa) loader_slots=$(slot_list conduit_kafka_slot) ;;
+    # Multi-table arms: one source, so one slot whatever TABLES is. The file
+    # arms (conduit-50t, connect-50t) wait for no slot, like conduit/connect.
+    conduit-kafka-50t|conduit-kafka-50t-aa) loader_slots=conduit_kafka_mt_slot ;;
+    connect-kafka-50t)         loader_slots=debezium_kafka_mt_slot ;;
   esac
   # PROFILE=1: diagnostic run only (never used for a published rate) — the
   # Conduit process writes CPU and heap profiles on graceful shutdown.
