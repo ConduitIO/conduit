@@ -161,7 +161,7 @@ pass a check that only one of them fits.
 ```go
 func (s *Source) admitAck(ctx context.Context, n int) error {
 	s.ackMu.Lock()
-	for !s.ackReleased && s.ackBacklog > 0 && s.ackBacklog+n > DefaultSourceAckBacklogLimit {
+	for s.ackReleases == 0 && !s.ackFinal && s.ackBacklog > 0 && s.ackBacklog+n > DefaultSourceAckBacklogLimit {
 		wake := s.ackWake
 		s.ackWaiters++
 		s.ackMu.Unlock()
@@ -197,7 +197,7 @@ waiting would deadlock `Teardown`'s `s.wg.Wait()`. Holding `Instance.Lock` would
 `RLock`.
 
 `ackWake` is created in the `Source` constructor (`instance.go:203`), not in `Open`. `Teardown` and
-`ReleaseAckWaiters` run on every shutdown path, including after a failed `Open` (`worker.go:129-141, 421-430`), and
+`FinalizeAckRelease` run on every shutdown path, including after a failed `Open` (`worker.go:129-141, 421-430`), and
 must never close a nil channel.
 
 With no waiters and room in the backlog, the cost is one `ackMu` lock and an add. No channel is closed or allocated.
@@ -228,22 +228,30 @@ voting on the batch block behind it. This cannot deadlock, for three reasons:
 
 ### Release on a committed stop, re-arm on a failed one
 
-`ReleaseAckWaiters()` sets `ackReleased` under `ackMu` and wakes every waiter. While `ackReleased` is set, `admitAck`
-admits without checking the bound, but it still counts.
+Releases are counted, not flagged, so that overlapping stops cannot undo each other. All of the following state is
+guarded by `ackMu`:
 
-- It does **not** set `tearingDown`. Only `Teardown` sets that flag. So if a stop fails and the pipeline keeps running,
-  delivery retries still escalate.
-- `RearmAckBacklog()` clears `ackReleased`. A stop path calls it when the stop it released for fails before teardown is
-  committed. The bound is therefore never left off while the pipeline runs.
-- Both are idempotent. `Teardown` calls `ReleaseAckWaiters` as its first statement and never re-arms, because teardown
-  is final.
+- **`ReleaseAckWaiters()`** increments `ackReleases` and wakes every waiter. While `ackReleases > 0`, `admitAck` admits
+  without checking the bound, but it still counts.
+- **`RearmAckBacklog()`** decrements `ackReleases` and never takes it below zero. A stop path calls it exactly once,
+  and only for its own release, when that stop fails before teardown is committed. The bound returns only when every
+  stop that released it has either re-armed or committed. A failed stop A therefore cannot re-park acks that a
+  still-running stop B depends on. Once both have failed, the bound is back, so it is never left off while the pipeline
+  runs.
+- **`FinalizeAckRelease()`** sets `ackFinal`, which never resets. `Teardown` calls it as its first statement, and so
+  does `ForceStop`. Both are final: nothing re-arms after them.
+- **Neither call sets `tearingDown`.** Only `Teardown` sets that flag. So if every stop fails and the pipeline keeps
+  running, delivery retries still escalate.
+
+Each stop path pairs its own release and re-arm in one function, using a `released` local and a deferred re-arm on
+the failure branch. A path can therefore never re-arm a release it did not make, or re-arm twice.
 
 | engine | release point | re-arm when |
 | --- | --- | --- |
-| arch-v2 | `funnel.Worker.Stop`, first statement, before `acquireProcessingLock` (`worker.go:272`) | `acquireProcessingLock` fails (`:273-275`) |
-| classic, graceful | `SourceNode.stopGraceful`, before `InjectControlMessage` (`stream/source.go:241`) | `InjectControlMessage` fails |
-| classic, force | `SourceNode.ForceStop` (`stream/source.go:246`) | never; force-stop is final |
-| both | `Source.Teardown`, first statement | never |
+| arch-v2 | `funnel.Worker.Stop`, first statement, before `acquireProcessingLock` (`worker.go:272`) | `acquireProcessingLock` fails (`:273-275`); that stop's own release only |
+| classic, graceful | `SourceNode.stopGraceful`, before `InjectControlMessage` (`stream/source.go:241`) | `InjectControlMessage` fails; that stop's own release only |
+| classic, force | `SourceNode.ForceStop` (`stream/source.go:246`), via `FinalizeAckRelease` | never; force-stop is final |
+| both | `Source.Teardown`, first statement, via `FinalizeAckRelease` | never |
 
 **Why the arch-v2 release sits before the lock.** The first task holds `processingLock` across its inline `Ack`
 (`worker.go:811-815, 839`), and `Stop` takes that lock before it sets `w.stop` (`worker.go:272-285`). Without the
@@ -346,10 +354,11 @@ from its position format, using field maxima, not samples:
 | Plugin `Ack` hangs; classic graceful stop | The node releases before `InjectControlMessage`. The acker unblocks, the channels drain, `Run` reads the stop message, and teardown runs. | Same as today. The test first drives a full pipeline into back-pressure. |
 | Plugin `Ack` hangs; classic force-stop | `ForceStop` releases. | Force-stop is final. |
 | Plugin `Ack` hangs; no stop | The pipeline stalls with bounded memory. The wait metric and the log show the stall. | A stall is visible and recoverable. The alternative was an OOM kill. |
-| Stop fails before teardown commits (`acquireProcessingLock` or `InjectControlMessage` error) | The bound is re-armed. `tearingDown` was never set, so delivery failures still escalate. | The bound is never off while the pipeline runs. A test covers the failed `Stop`. |
+| Stop fails before teardown commits (`acquireProcessingLock` or `InjectControlMessage` error) | That stop re-arms its own release. `tearingDown` was never set, so delivery failures still escalate. | Once every stop has failed, the bound is back. A test covers the failed `Stop`. |
+| Overlapping stops: A fails while B is still in flight | A's re-arm takes `ackReleases` from 2 to 1. B's release still holds, so no parked ack re-parks and B finishes within its budget. | Releases are counted per stop. A test runs overlapping stops in both orders. |
 | `ctx` cancelled while waiting | `AckWaitCanceledError`. Nothing is counted, queued or persisted for that call. | See Errors: the records replay or a later cumulative ack covers them. Per-message-ack plugins see duplicates, as they do with any `Ack` error today. |
 | `Teardown` while a caller waits | `Teardown` releases first. The caller proceeds through the existing `s.wg` and `ErrPluginNotRunning` paths. | The waiter held no `wg` slot and no lock. |
-| `Teardown` after a failed `Open` | `ReleaseAckWaiters` closes the `ackWake` that the constructor made. | Never nil. A test covers it. |
+| `Teardown` after a failed `Open` | `FinalizeAckRelease` closes the `ackWake` that the constructor made. | Never nil. A test covers it. |
 | Delivery retries exhausted while running | The failure is escalated on `errs`, and the count is decremented. Waiters wake when the stop that follows the pipeline failure releases them (both engines), or when the arch-v2 tomb ctx is cancelled. | The pipeline fails loudly. |
 | Plugin ended the stream (`io.EOF`) | The ack is dropped, the count is decremented, and later sends fail fast. | Unchanged (#1659). |
 | Persist fails while running | The positions stay in `pendingAcks` and stay counted, so the backlog cannot grow past the bound. `reportPersistError` fails the pipeline, and the stop releases the waiters. | No ack is sent for a position that is not durable (Invariant 1). Memory is bounded, which it was not before. |
@@ -360,8 +369,13 @@ from its position format, using field maxima, not samples:
 
 ## Backward compatibility, upgrade and rollback
 
-There is no change to serialized state, the protocol or configuration. Rollback is a revert. Connector authors see
-nothing new: `Ack` is still called once per position, in order.
+There is no change to serialized state, the protocol or configuration. Rollback is a revert.
+
+- **Unchanged:** for every `Ack` that is admitted, the plugin still receives each position once, in order.
+- **Changed:** a cancelled wait (see Errors) now joins the existing `Ack` error paths. On those paths, a position whose
+  call failed may never reach the plugin, because a later cumulative ack covered it. Cumulative plugins see nothing
+  new. Per-message-ack plugins see broker redelivery, which is the same behaviour any `Ack` error produces today. This
+  is the one contract-visible difference, and the runbook entry and the connector docs on ack semantics state it.
 
 ## Observability
 
@@ -392,8 +406,11 @@ Every test is written first and must fail without the fix.
   returns to its prior value.
 - **`TestSource_AckBacklogReleasedOnEveryOutcome`.** The count returns to zero after each of: delivered, `io.EOF`,
   exhausted retries, teardown drop, and the `deferredAckClosed` skip.
-- **`TestSource_ReleaseAndRearm`.** Release is idempotent and does not set `tearingDown`. Re-arm restores the bound.
+- **`TestSource_ReleaseAndRearm`.** Release does not set `tearingDown`. Re-arm restores the bound only when every
+  release has been re-armed, and it never goes below zero. `FinalizeAckRelease` is sticky against a later re-arm.
   `Teardown` after a failed `Open` does not panic.
+- **`TestSource_OverlappingStopsKeepRelease`.** Two releases are taken, and one re-arms while an `Ack` is parked. The
+  `Ack` stays admitted and does not re-park. Both orders are tested. This must fail with a single boolean flag.
 - **`TestSource_LimitAboveBundleThreshold`.** Pins `DefaultSourceAckBacklogLimit >= 4 *
   DefaultPersisterBundleCountThreshold`.
 - **`BenchmarkSource_AckAdmission`.** The cost when nothing waits stays within noise of `main`.
