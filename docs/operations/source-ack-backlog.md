@@ -21,13 +21,44 @@ source ack backlog full: pipeline running at the connector's ack rate
 
 ### Diagnosis
 
-The source plugin's `Ack` costs more per position than the rest of the pipeline. For the Postgres source, every ack
-parses the position, and every position carries the schema history of every table it has seen
-(`conduit-connector-postgres#482`). The more tables a pipeline has, the slower each ack is.
+The source plugin's `Ack` costs more per position than the rest of the pipeline. For the Postgres source, every position
+carries the schema history of every table it has seen (`conduit-connector-postgres#482`). Connector releases before
+`conduit-connector-postgres#483` decode that history on every ack, so the more tables a pipeline has, the slower each
+ack is. From the first release that includes #483, an ack scans the position without decoding the history, except while
+a schema-drift halt is pending. That is about 4x cheaper at 50 tables (26.8 µs against 117.5 µs), but the scan still
+reads every byte, so the cost still grows with the position's size until #482 is fixed.
 
 Check `conduit_source_position_bytes_max` for that source. Memory held by a full backlog is about that number times
 40,000. For a Postgres source with many tables, this can reach hundreds of MiB (about 290 MiB at 50 tables), which is
 expected until #482 is fixed.
+
+### Alerts
+
+Example Prometheus rules. The thresholds are starting points; tune them to the memory you budget per pipeline.
+
+```yaml
+groups:
+  - name: conduit-source-ack-backlog
+    rules:
+      # A full backlog would hold more than 256 MiB for this source. The bound
+      # is 40,000 positions, not bytes, so large positions mean large memory.
+      - alert: ConduitSourceAckBacklogMemoryHigh
+        expr: conduit_source_position_bytes_max * 40000 > 256 * 1024 * 1024
+        for: 10m
+        labels:
+          severity: warning
+      # Acks have kept waiting for the backlog to drain for 15 minutes: the
+      # pipeline runs at the plugin's ack rate. Not a fault. The wait timer
+      # records only an Ack that waited, so its rate alone is the signal; the
+      # backlog gauge dips below 40,000 between releases and would reset `for`.
+      - alert: ConduitSourceAckRateBound
+        expr: rate(conduit_source_ack_wait_seconds_count[5m]) > 0
+        for: 15m
+        labels:
+          severity: info
+```
+
+Pair the second rule with the pipeline's own throughput: a full backlog with no records moving is the next section.
 
 ### Remediation
 

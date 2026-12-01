@@ -92,6 +92,25 @@ tools:
     compose: ./tools/compose-conduit-kafka-aa.yml
   connect-kafka:
     compose: ./tools/compose-connect-kafka.yml
+  # Multi-table arms (TABLES=50, enforced by run.sh): ONE source captures all
+  # 50 tables on each side, instead of one source per table. Every Postgres CDC
+  # position carries every table's SchemaHistory (conduit-connector-postgres#482),
+  # so position size and per-ack parse cost grow with the table count while the
+  # bounded source ack backlog (#3446) counts positions, not bytes. The Connect
+  # arms reuse the connect/connect-kafka stacks unchanged; only their
+  # registration hooks below differ (one Debezium connector over 50 tables).
+  conduit-50t:
+    compose: ./tools/compose-conduit-50t.yml
+  conduit-50t-aa:
+    compose: ./tools/compose-conduit-50t-aa.yml
+  connect-50t:
+    compose: ./tools/compose-connect.yml
+  conduit-kafka-50t:
+    compose: ./tools/compose-conduit-kafka-50t.yml
+  conduit-kafka-50t-aa:
+    compose: ./tools/compose-conduit-kafka-50t-aa.yml
+  connect-kafka-50t:
+    compose: ./tools/compose-connect-kafka.yml
   # The harness measuring itself: the loader against Postgres with NO CDC arm
   # attached, flat out (run.sh sets LOADER_UNBOUNDED for this tool). Its rate is
   # the maximum offered load this box can produce at this LOADER_WRITERS, and
@@ -140,6 +159,9 @@ tests:
             - conduit-aa
             - connect
             - redpanda-connect
+            - conduit-50t
+            - conduit-50t-aa
+            - connect-50t
           run: chmod 777 /sink && rm -f /sink/out.txt /sink/out_*.txt
 
         # S3-destination arms only: create the MinIO bucket and clear anything a
@@ -405,6 +427,108 @@ tests:
             done
             echo "connect-kafka connectors registered and RUNNING (N=$N)"
 
+        # Multi-table Connect arms (connect-50t, connect-kafka-50t): ONE Debezium
+        # Postgres source connector whose table.include.list names every
+        # bench_source_i (one slot, one publication), the analog of the
+        # conduit-50t / conduit-kafka-50t single source. Debezium writes one topic
+        # per table (<prefix>.public.bench_source_i). connect-50t adds ONE
+        # FileStreamSinkConnector subscribed to all N topics, writing
+        # /sink/out_0.txt as conduit-50t does; connect-kafka-50t needs no sink.
+        # The topics are listed, not matched by topics.regex: a regex subscription
+        # finds topics Debezium creates later only on a metadata refresh (5 min
+        # by default), while a listed topic is auto-created at subscribe time.
+        # Converters and every other setting are the connect / connect-kafka
+        # arms'.
+        - name: register-connect-50t-connectors
+          container: cdcparity-counter
+          tools:
+            - connect-50t
+          run: |
+            host=cdcparity-connect; prefix=cdcparity; slot=debezium_mt_slot; pub=debezium_mt_pub
+            n=0
+            until wget -q -O /dev/null "http://$host:8083/connectors" 2>/dev/null; do
+              n=$((n+1))
+              if [ "$n" -ge 240 ]; then echo "connect REST API ($host) never came up"; exit 1; fi
+              sleep 1
+            done
+
+            N="${TABLES:-1}"
+            tables=""; topics=""
+            for i in $(seq 0 $((N-1))); do
+              tables="${tables}${tables:+,}public.bench_source_${i}"
+              topics="${topics}${topics:+,}${prefix}.public.bench_source_${i}"
+            done
+            cat > /tmp/debezium-source-mt.json <<JSON
+            {"name":"debezium-postgres-mt","config":{"connector.class":"io.debezium.connector.postgresql.PostgresConnector","database.hostname":"cdcparity-postgres","database.port":"5432","database.user":"bench","database.password":"bench","database.dbname":"bench","topic.prefix":"${prefix}","table.include.list":"${tables}","plugin.name":"pgoutput","slot.name":"${slot}","publication.name":"${pub}","publication.autocreate.mode":"filtered","snapshot.mode":"never","tombstones.on.delete":"false","heartbeat.interval.ms":"0","key.converter":"org.apache.kafka.connect.json.JsonConverter","key.converter.schemas.enable":"false","value.converter":"org.apache.kafka.connect.json.JsonConverter","value.converter.schemas.enable":"false"}}
+            JSON
+            cat > /tmp/file-sink-mt.json <<JSON
+            {"name":"file-sink-mt","config":{"connector.class":"org.apache.kafka.connect.file.FileStreamSinkConnector","topics":"${topics}","file":"/sink/out_0.txt","tasks.max":"1","key.converter":"org.apache.kafka.connect.json.JsonConverter","key.converter.schemas.enable":"false","value.converter":"org.apache.kafka.connect.json.JsonConverter","value.converter.schemas.enable":"false"}}
+            JSON
+            # Checked, not fired and forgotten (see register-connect-connectors).
+            if ! wget -q -O- --header='Content-Type: application/json' --post-file=/tmp/debezium-source-mt.json "http://$host:8083/connectors"; then
+              echo "FAILED to register debezium-source-mt (connect rejected it)" >&2
+              exit 1
+            fi
+            if ! wget -q -O- --header='Content-Type: application/json' --post-file=/tmp/file-sink-mt.json "http://$host:8083/connectors"; then
+              echo "FAILED to register file-sink-mt (connect rejected it)" >&2
+              exit 1
+            fi
+            # Require RUNNING for every connector before the arm may measure.
+            for c in $(wget -q -O- "http://$host:8083/connectors" | tr -d '[]"' | tr , ' '); do
+              w=0
+              until wget -q -O- "http://$host:8083/connectors/$c/status" | grep -q '"state":"RUNNING"'; do
+                w=$((w+1))
+                if [ "$w" -ge 120 ]; then
+                  echo "connector $c never reached RUNNING:" >&2
+                  wget -q -O- "http://$host:8083/connectors/$c/status" >&2 || true
+                  exit 1
+                fi
+                sleep 1
+              done
+            done
+            echo "multi-table connect connectors registered and RUNNING on $host (N=$N, one source + one file sink)"
+
+        - name: register-connect-kafka-50t-connectors
+          container: cdcparity-counter
+          tools:
+            - connect-kafka-50t
+          run: |
+            host=cdcparity-connect-kafka; prefix=cdcparitykafka; slot=debezium_kafka_mt_slot; pub=debezium_kafka_mt_pub
+            n=0
+            until wget -q -O /dev/null "http://$host:8083/connectors" 2>/dev/null; do
+              n=$((n+1))
+              if [ "$n" -ge 240 ]; then echo "connect REST API ($host) never came up"; exit 1; fi
+              sleep 1
+            done
+
+            N="${TABLES:-1}"
+            tables=""
+            for i in $(seq 0 $((N-1))); do
+              tables="${tables}${tables:+,}public.bench_source_${i}"
+            done
+            cat > /tmp/debezium-source-mt.json <<JSON
+            {"name":"debezium-postgres-mt","config":{"connector.class":"io.debezium.connector.postgresql.PostgresConnector","database.hostname":"cdcparity-postgres","database.port":"5432","database.user":"bench","database.password":"bench","database.dbname":"bench","topic.prefix":"${prefix}","table.include.list":"${tables}","plugin.name":"pgoutput","slot.name":"${slot}","publication.name":"${pub}","publication.autocreate.mode":"filtered","snapshot.mode":"never","tombstones.on.delete":"false","heartbeat.interval.ms":"0","key.converter":"org.apache.kafka.connect.json.JsonConverter","key.converter.schemas.enable":"false","value.converter":"org.apache.kafka.connect.json.JsonConverter","value.converter.schemas.enable":"false"}}
+            JSON
+            # Checked, not fired and forgotten (see register-connect-connectors).
+            if ! wget -q -O- --header='Content-Type: application/json' --post-file=/tmp/debezium-source-mt.json "http://$host:8083/connectors"; then
+              echo "FAILED to register debezium-source-mt (connect rejected it)" >&2
+              exit 1
+            fi
+            # Require RUNNING for every connector before the arm may measure.
+            for c in $(wget -q -O- "http://$host:8083/connectors" | tr -d '[]"' | tr , ' '); do
+              w=0
+              until wget -q -O- "http://$host:8083/connectors/$c/status" | grep -q '"state":"RUNNING"'; do
+                w=$((w+1))
+                if [ "$w" -ge 120 ]; then
+                  echo "connector $c never reached RUNNING:" >&2
+                  wget -q -O- "http://$host:8083/connectors/$c/status" >&2 || true
+                  exit 1
+                fi
+                sleep 1
+              done
+            done
+            echo "multi-table connect connectors registered and RUNNING on $host (N=$N, one source, no sink)"
+
       pre-test:
         # File-sink arms: wait until the CDC pipeline is streaming (sum of sink
         # lines > 0, up to 180s), warm up 15s, then count. Ground truth is the
@@ -416,6 +540,9 @@ tests:
             - conduit-aa
             - connect
             - redpanda-connect
+            - conduit-50t
+            - conduit-50t-aa
+            - connect-50t
           run: |
             sum() { cat /sink/out*.txt 2>/dev/null | wc -l | tr -d ' '; }
             n=0
@@ -530,6 +657,9 @@ tests:
             - conduit-kafka
             - conduit-kafka-aa
             - connect-kafka
+            - conduit-kafka-50t
+            - conduit-kafka-50t-aa
+            - connect-kafka-50t
           run: |
             count() {
               /opt/kafka/bin/kafka-get-offsets.sh --bootstrap-server localhost:9092 --topic 'cdcparitykafka.public.bench_source_.*' 2>/dev/null | awk -F: '{s += $NF} END {print s+0}'
@@ -593,6 +723,12 @@ tests:
             - conduit-kafka
             - conduit-kafka-aa
             - connect-kafka
+            - conduit-50t
+            - conduit-50t-aa
+            - connect-50t
+            - conduit-kafka-50t
+            - conduit-kafka-50t-aa
+            - connect-kafka-50t
             - loader-ceiling
           run: |
             PGPASSWORD=bench psql -h cdcparity-postgres -U bench -d bench -tA -F ' ' -c "SELECT 'TS_BEFORE_MS=' || (extract(epoch from clock_timestamp())*1000)::bigint, 'SRC_EVENTS_BEFORE=' || COALESCE(sum(n_tup_ins+n_tup_upd+n_tup_del),0)::bigint, 'SRC_NET_BEFORE=' || COALESCE(sum(n_tup_ins-n_tup_del),0)::bigint FROM pg_stat_user_tables WHERE relname LIKE 'bench_source_%'"
@@ -605,6 +741,9 @@ tests:
             - conduit-aa
             - connect
             - redpanda-connect
+            - conduit-50t
+            - conduit-50t-aa
+            - connect-50t
           run: |
             echo "ROWS_AFTER=$(cat /sink/out*.txt 2>/dev/null | wc -l | tr -d ' ')"
 
@@ -661,6 +800,9 @@ tests:
             - conduit-kafka
             - conduit-kafka-aa
             - connect-kafka
+            - conduit-kafka-50t
+            - conduit-kafka-50t-aa
+            - connect-kafka-50t
           run: |
             echo "ROWS_AFTER=$(/opt/kafka/bin/kafka-get-offsets.sh --bootstrap-server localhost:9092 --topic 'cdcparitykafka.public.bench_source_.*' 2>/dev/null | awk -F: '{s += $NF} END {print s+0}')"
 
@@ -698,6 +840,12 @@ tests:
             - conduit-kafka
             - conduit-kafka-aa
             - connect-kafka
+            - conduit-50t
+            - conduit-50t-aa
+            - connect-50t
+            - conduit-kafka-50t
+            - conduit-kafka-50t-aa
+            - connect-kafka-50t
             - loader-ceiling
           run: |
             PGPASSWORD=bench psql -h cdcparity-postgres -U bench -d bench -tA -F ' ' -c "SELECT 'TS_AFTER_MS=' || (extract(epoch from clock_timestamp())*1000)::bigint, 'SRC_EVENTS_AFTER=' || COALESCE(sum(n_tup_ins+n_tup_upd+n_tup_del),0)::bigint, 'SRC_NET_AFTER=' || COALESCE(sum(n_tup_ins-n_tup_del),0)::bigint FROM pg_stat_user_tables WHERE relname LIKE 'bench_source_%'"

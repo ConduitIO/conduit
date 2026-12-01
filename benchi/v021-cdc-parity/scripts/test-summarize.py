@@ -157,6 +157,27 @@ p = run(clean)
 if "loader-side check is unavailable" not in p.stdout:
     fail("a run with no loader capture did not report the loader-side check as unavailable")
 
+# ---- Multi-table arms ------------------------------------------------------
+# The -50t arms (#3446, conduit-connector-postgres#482) must be paired with
+# their Connect counterparts and get an A/A line, exactly like the one-table
+# arms. An arm missing from PAIRS is silently left out of the ratio table.
+mt = HEADER
+for r in range(1, 4):
+    for arm, delta in (("conduit-50t", 3_000_000), ("conduit-50t-aa", 3_030_000),
+                       ("connect-50t", 2_400_000),
+                       ("conduit-kafka-50t", 1_800_000), ("conduit-kafka-50t-aa", 1_790_000),
+                       ("connect-kafka-50t", 2_000_000)):
+        mt += row("r%d-%s" % (r, arm), arm, delta)
+p = run(mt)
+if p.returncode != 0:
+    fail("summarize.py exited %d on a multi-table run" % p.returncode)
+for want in ("conduit-50t vs connect-50t", "conduit-50t-aa vs connect-50t",
+             "conduit-kafka-50t vs connect-kafka-50t",
+             "A/A (conduit-50t vs conduit-50t-aa)",
+             "A/A (conduit-kafka-50t vs conduit-kafka-50t-aa)"):
+    if want not in p.stdout:
+        fail("summarize.py did not report %r for the multi-table arms" % want)
+
 if fails:
     print("%d check(s) failed" % len(fails), file=sys.stderr)
     sys.exit(1)
