@@ -319,6 +319,11 @@ terraform -chdir=terraform init -input=false >/dev/null
 terraform -chdir=terraform apply -auto-approve -input=false
 
 IP=$(terraform -chdir=terraform output -raw public_ip)
+# The disk limit is part of the result: a file arm at the volume's throughput
+# measures the disk. Record what was provisioned (run.sh writes it to
+# environment.txt).
+BENCH_DISK=$(terraform -chdir=terraform output -raw disk)
+REMOTE_ENV="$REMOTE_ENV BENCH_DISK=$(printf '%q' "$BENCH_DISK")"
 mkdir -p "$(dirname "$SSH_KEY")"
 terraform -chdir=terraform output -raw private_key_pem > "$SSH_KEY"
 chmod 600 "$SSH_KEY"

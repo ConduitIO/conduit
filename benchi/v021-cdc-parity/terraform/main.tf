@@ -71,6 +71,21 @@ resource "aws_security_group" "bench" {
   }
 }
 
+# The instance type's sustained EBS limits. gp3 allows up to 1000 MB/s and
+# 16000 IOPS, but the instance caps what the volume can deliver: c6i.2xlarge
+# sustains 312.5 MB/s and 12000 IOPS (bursting to 1250 MB/s for 30 minutes a
+# day), c6i.8xlarge sustains 1250 MB/s and 40000 IOPS (aws ec2
+# describe-instance-types, 2026-12-02). The volume is sized to the sustained
+# figure so the disk limit is the same at minute 1 and at hour 3.
+data "aws_ec2_instance_type" "bench" {
+  instance_type = var.instance_type
+}
+
+locals {
+  disk_throughput_mbps = coalesce(var.disk_throughput_mbps, min(1000, floor(data.aws_ec2_instance_type.bench.ebs_performance_baseline_throughput)))
+  disk_iops            = coalesce(var.disk_iops, min(16000, data.aws_ec2_instance_type.bench.ebs_performance_baseline_iops))
+}
+
 resource "aws_instance" "bench" {
   ami                    = data.aws_ami.ubuntu.id
   instance_type          = var.instance_type
@@ -78,12 +93,32 @@ resource "aws_instance" "bench" {
   vpc_security_group_ids = [aws_security_group.bench.id]
 
   # Fixed throughput + capacity; the benchmark depends on quiet, predictable IO.
+  # Before 2026-12-02 this was 125 MB/s / 3000 IOPS (the gp3 floor), and every
+  # file arm hit it: Conduit's file destination sat at 124-126 MB/s at 1 and at
+  # 50 tables, so file and S3 results measured bytes per record against the
+  # disk, not the engine. Runs from before that date are disk-capped.
   root_block_device {
     volume_type           = "gp3"
     volume_size           = var.disk_size_gb
-    iops                  = 3000
-    throughput            = 125
+    iops                  = local.disk_iops
+    throughput            = local.disk_throughput_mbps
     delete_on_termination = true
+  }
+
+  lifecycle {
+    precondition {
+      condition     = local.disk_throughput_mbps <= data.aws_ec2_instance_type.bench.ebs_performance_baseline_throughput
+      error_message = "disk_throughput_mbps is above the instance type's sustained EBS throughput; the run would hit a burst limit partway through."
+    }
+    precondition {
+      condition     = local.disk_iops <= data.aws_ec2_instance_type.bench.ebs_performance_baseline_iops
+      error_message = "disk_iops is above the instance type's sustained EBS IOPS."
+    }
+    precondition {
+      # gp3 allows at most 0.25 MB/s of throughput per provisioned IOPS.
+      condition     = local.disk_throughput_mbps * 4 <= local.disk_iops
+      error_message = "gp3 needs at least 4 IOPS per MB/s of throughput; raise disk_iops or lower disk_throughput_mbps."
+    }
   }
 
   user_data = templatefile("${path.module}/user-data.sh", {
