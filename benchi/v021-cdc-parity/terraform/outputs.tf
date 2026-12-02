@@ -21,5 +21,5 @@ output "ssh_command" {
 
 output "disk" {
   description = "Root volume as provisioned, recorded in environment.txt."
-  value       = "gp3 throughput_mbps=${local.disk_throughput_mbps} iops=${local.disk_iops} size_gb=${var.disk_size_gb} instance_ebs_baseline_mbps=${data.aws_ec2_instance_type.bench.ebs_performance_baseline_throughput}"
+  value       = "gp3 throughput_mibps=${local.disk_throughput_mibps} iops=${local.disk_iops} size_gb=${var.disk_size_gb} instance_ebs_baseline_mbps=${local.instance_ebs_mbps}"
 }

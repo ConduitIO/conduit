@@ -33,14 +33,14 @@ variable "benchi_version" {
   default     = "0.4.1"
 }
 
-variable "disk_throughput_mbps" {
-  description = "Root gp3 volume throughput in MB/s. Null picks min(1000, the instance type's EBS baseline). Never set it above the baseline: the instance would burst for 30 minutes a day and then drop, so a run would be measured against a disk limit that changes halfway through."
+variable "disk_throughput_mibps" {
+  description = "Root gp3 volume throughput in MiB/s (the unit gp3 uses). Null picks min(2000, the instance type's sustained EBS throughput converted from MB/s to MiB/s). Never set it above the baseline: the instance would burst for 30 minutes a day and then drop, so a run would be measured against a disk limit that changes halfway through."
   type        = number
   default     = null
 }
 
 variable "disk_iops" {
-  description = "Root gp3 volume IOPS. Null picks min(16000, the instance type's EBS baseline IOPS)."
+  description = "Root gp3 volume IOPS. Null picks min(80000, the instance type's sustained EBS IOPS, 500 per GiB of volume)."
   type        = number
   default     = null
 }

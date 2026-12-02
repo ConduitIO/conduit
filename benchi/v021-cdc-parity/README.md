@@ -412,15 +412,23 @@ disk, not engine throughput, and S3-arm ratios may be affected the same way.
 Do not quote the file or S3 ratios from runs before that date.
 
 The volume now takes the instance type's sustained EBS limit, capped at the
-gp3 maximum: 1000 MB/s and 16000 IOPS on `c6i.8xlarge` (sustained 1250 MB/s),
-312 MB/s and 12000 IOPS on `c6i.2xlarge` (sustained 312.5 MB/s, burst 1250 MB/s
-for 30 minutes a day). It is never set above the sustained figure: a volume the
-instance can feed only in a burst gives a limit that drops partway through a
-run. `TF_VAR_disk_throughput_mbps` and `TF_VAR_disk_iops` override it, and
-terraform refuses a value above the instance's sustained limit. The `disk`
-line in `environment.txt` records what was provisioned. An arm whose
-`iostat.txt` write rate sits at that throughput is disk-bound, whatever the
-ratio says.
+gp3 maximum (2000 MiB/s and 80000 IOPS since September 2025, and at most 500
+IOPS per GiB of volume). gp3 throughput is in MiB/s and the instance limit in
+decimal MB/s, so the limit is converted: `c6i.8xlarge` (sustained 1250 MB/s,
+40000 IOPS) gets 1192 MiB/s and 25000 IOPS on the 50 GiB volume;
+`c6i.2xlarge` (sustained 312.5 MB/s, 12000 IOPS, burst 1250 MB/s for 30
+minutes a day) gets 298 MiB/s and 12000 IOPS. It is never set above the
+sustained figure: a volume the instance can feed only in a burst gives a limit
+that drops partway through a run. `TF_VAR_disk_throughput_mibps` and
+`TF_VAR_disk_iops` override it, and terraform refuses a value above the
+instance's sustained limit. The `disk` line in `environment.txt` records what
+was provisioned. An arm whose `iostat.txt` write rate sits at that throughput
+is disk-bound, whatever the ratio says.
+
+Re-create a kept instance (`--keep`) from before this change rather than
+re-applying onto it: terraform then modifies the volume in place, it runs at an
+intermediate speed until the modification finishes, and the `disk` line
+records the target, not what the volume delivered.
 
 ## Metric
 
