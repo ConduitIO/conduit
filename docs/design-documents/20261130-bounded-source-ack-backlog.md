@@ -707,8 +707,8 @@ waiting. The persister callback is not involved.
   `ackFlushReqSeq = ackRegisteredSeq`, zeroes `ackUnrequestedBytes`, and, after unlocking, starts one goroutine that
   calls `persister.Flush(context.Background())`.
 - **The trade, in one sentence:** counting only unrequested bytes admits fewer positions only when the store is slow
-  (57,236 against 63,982 in the reviewer's slow-store simulation), because it stops flushing tiny batches back to back
-  while a write is in flight.
+  (57,236 against 63,982 registrations, in simulation ticks, not records/s; the real figure comes from arm G),
+  because it stops flushing tiny batches back to back while a write is in flight.
 - **Why that condition.** A flush frees no bytes. It moves pending units behind the delivery queue, and delivery frees
   them. A waiter that delivery can admit by draining (`ackBytes + b <= max(cap, 2*b)` after one release) needs no
   flush. A flush helps only when the pending bytes alone exceed what the waiter can fit beside, so delivery draining
@@ -768,8 +768,9 @@ waiting. The persister callback is not involved.
   period (`persister.go:213`).
 - **Cost.** Zero when the cap is not reached. When it is reached, the bound is argued, not asserted. A request needs
   `ackUnrequestedBytes + b > max(cap, 2*b)`, and the unrequested bytes are exactly those registered since the previous
-  request, so more than `cap - b` bytes have registered since then. Therefore:
-  `flushes <= registered bytes / (cap - largest Ack) + timer ticks + failed persists`.
+  request, so more than `max(cap, 2b) - b` bytes have registered since then. That is `cap - b` for `b <= cap/2`. For
+  `b > cap/2` it is `b`, so never less than `cap/2`. Therefore:
+  `flushes <= registered bytes / max(cap - largest Ack, cap/2) + timer ticks + failed persists`.
   This holds with a slow store too, because in-flight bytes are no longer counted. When delivery is what blocks, the
   condition is false and there are none. `TestSource_AckByteWaitFlushCount` asserts this bound, and the benchmark
   records the persister's flush rate per arm.
@@ -869,6 +870,10 @@ A constant, `DefaultSourceAckBacklogBytes`, with a test-only override field besi
 - **`conduit_source_ack_backlog_bytes{component_id}`** (gauge, new). Held bytes. Set at the same sites as the count
   gauge (`source.go:1473-1482`). The label is `component_id`, as the existing metrics are
   (`measure.go:93-107`); the Observability section above lists `pipeline_id, connector_id`, which is wrong.
+- **`conduit_source_ack_backlog_bytes_cap{component_id}`** and **`conduit_source_ack_flush_on_wait{component_id}`**
+  (gauges, new; the second is 0 or 1). Set once at source open from the same accessors `admitAck` reads, so they show
+  the values admission uses. They are what the benchmark harness checks (see the arm build rules), and what the
+  runbook alert divides by.
 - **`conduit_source_ack_wait_seconds`** gains a `reason` label with values `count` and `bytes`. The reason is the one
   at the moment the wait ends, whether by admission or by cancel (`AckWaitCanceledError` also observes the wait,
   `source.go:1433`). A wait whose reason changes midway is recorded once, under its last reason. If both bounds fail,
@@ -885,7 +890,8 @@ A constant, `DefaultSourceAckBacklogBytes`, with a test-only override field besi
   - the introduction says "40,000 positions or 128 MiB";
   - the memory sentence and the figures for 50 and 200 tables are replaced by the bound;
   - the alert `ConduitSourceAckBacklogMemoryHigh`, which multiplies the max position by 40,000, is replaced by one on
-    `conduit_source_ack_backlog_bytes` close to the cap, because a full backlog can no longer hold more than the cap;
+    `conduit_source_ack_backlog_bytes / conduit_source_ack_backlog_bytes_cap > 0.9`, the held bytes as a share of the
+    cap gauge, so it stays right if the default changes after arms D and E;
   - a new entry, "The pipeline is throttled by the byte cap": symptom (wait reason `bytes`, backlog bytes at the cap,
     count below 40,000), diagnosis (positions are large because the source has many tables), remediation (fewer tables
     per pipeline or newer connector; do not raise anything).
@@ -941,14 +947,15 @@ and listed in `.github/guardmut-guards.txt`, and the baseline stays empty.
   `source-ack-byte-wait-flushes` on the flush request.
 - **`TestSource_AckByteWaitFlushCount`.** The storm case. A slow `runAck`, one-position Acks of 14,266 B
   (`postgresPosition(200)`), a small cap (for example 64 positions' worth), the real persister with a counting
-  wrapper. The persister's flush count must stay at or below `registered bytes / (cap - largest Ack)` plus timer ticks plus
-  failed persists (see Flush-on-wait, Cost), and must not approach the number of registrations. A slow-store variant
-  uses a persister store whose write blocks on a channel, released on a fake schedule, and asserts the same bound.
-  Both variants also assert that no flush-on-wait `Flush` is ever parked on the persister's mutex while another one is
-  pending, so at most one is pending at a time. It fails on both
-  earlier conditions (round 0: every registration; round 1: every Ack once the delivery side has room). A funnel
-  variant runs small batches
-  (for example 8 positions per Ack) through `funnel.Worker` with the same assertion.
+  wrapper. The persister's flush count must stay at or below
+  `registered bytes / max(cap - largest Ack, cap/2)` plus timer ticks plus failed persists (see Flush-on-wait, Cost),
+  and must not approach the number of registrations. It fails on both earlier conditions (round 0: every
+  registration; round 1: every Ack once the delivery side has room). Variants:
+  - **Slow store:** a persister store whose write blocks on a channel, released on a fake schedule, with the same bound.
+  - **Funnel, small batches:** for example 8 positions per Ack through `funnel.Worker`, with the same bound.
+  - **Large Ack:** one Ack above half the cap, so the `cap/2` term of the denominator governs.
+  - Every variant asserts that no flush-on-wait `Flush` is parked on the persister's mutex while another one is
+    pending, so at most one is pending at a time.
 - **`TestSource_AckBacklog200TablesLiveness`.** 14,266 B positions (`postgresPosition(200)`), 8,192-position Acks, the
   real persister at default thresholds with a frozen clock. 100,000 positions must complete, and the high-water bytes
   are at most `2 x` one Ack. This is the case the cap puts under one bundle. Every Ack reuses one position buffer
@@ -990,7 +997,7 @@ and listed in `.github/guardmut-guards.txt`, and the baseline stays empty.
 - **`tests/chaos`:** one new case. SIGKILL while a waiter is parked on bytes with a flush requested; the restart
   replays from the last durable position. There is no new write path, so no other case changes.
 - **Docs:** `docs/operations/source-ack-backlog.md`, the metric help text, and `llms.txt` and the `conduit.io` docs
-  source for the new gauge and label, in the same PR (CLAUDE.md, "Docs move with code").
+  source for the new gauges and label, in the same PR (CLAUDE.md, "Docs move with code").
 
 ### Benchmark plan and gate
 
@@ -1015,20 +1022,19 @@ committed patch per arm. The release path is not touched, so it needs no separat
   turns flush-on-wait off (arm F), and nothing else.
 - The harness applies the patch to its build tree before it builds that arm's image, and tags the image per arm. The
   `Dockerfile` and `Makefile` are not changed. The patched tree is a scratch copy, so the release path never builds it.
-- **Fail closed.** Every build logs the effective byte cap and the flush-on-wait mode once at source open. The harness
-  reads those lines from the arm's Conduit log and applies these rules:
-  1. Zero matching lines, more than one distinct value, or any source whose line differs from what the arm requested
-     fails the arm. Arm G has two sources, so each source's line must match.
-  2. The line is logged at a level that survives `--log.level error`, because `run.sh` allows
-     `CONDUIT_LOG_ARGS="--log.level error ..."` for tuned runs (`run.sh:79-88`) and an info line would vanish, leaving
-     an arm that can never pass. The cost is one error-level line per source open that is not an error. The
-     alternative, requiring the shipped log level for arms D, E and F, was rejected because it makes the check depend on
-     how a run is launched.
-  3. The line prints the value `admitAck` reads, through the same accessor (`ackLimit()`'s byte counterpart and the
-     flush-on-wait mode accessor), not a separate copy of the constant. A patch that changes one and not the other
+- **Fail closed.** Every build sets the gauges `conduit_source_ack_backlog_bytes_cap` and
+  `conduit_source_ack_flush_on_wait` at source open (see Observability), and logs the same two values once at info
+  level for humans. The harness scrapes the Conduit container's `/metrics` once the pipelines are running and before
+  load starts, and applies these rules:
+  1. A missing series, more than one distinct value, or any source whose series differs from what the arm requested
+     fails the arm. Arm G has two sources, so each source's series must match.
+  2. The log level is irrelevant, because the check reads the gauges, not a log line. An error-level line was rejected:
+     it would write an uncoded error line on every source open in every deployment and trip error-rate alerting.
+  3. The gauges are set from the value `admitAck` reads, through the same accessor (`ackLimit()`'s byte counterpart and
+     the flush-on-wait mode accessor), not a separate copy of the constant. A patch that changes one and not the other
      fails the check.
-  4. The check applies to the implementation arms (B, D, E, F, G) only. The `main` controls, A and C, have no such line
-     and are exempt. Do not remove the check to make a control pass.
+  4. The check applies to the implementation arms (B, D, E, F, G) only. The `main` controls, A and C, have no such
+     series and are exempt. Do not remove the check to make a control pass.
 - **Patch application.** The harness runs `git apply --check` first, and then `git apply`, in a fresh copy of the tree
   for each arm (`run-aws.sh` rsyncs the local tree over the clone, so a shared tree could carry one arm's patch into the
   next). `run.sh` runs under `set -euo pipefail` (`run.sh:47`), so a failed apply stops the run.
