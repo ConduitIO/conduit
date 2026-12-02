@@ -167,6 +167,11 @@ if [ -n "$HARNESS_DIFF" ]; then
   fi
 fi
 export HARNESS_MISMATCH_OK="${HARNESS_MISMATCH_OK:-0}"
+# forward_env derives only ${VAR:- references and ran before this verdict
+# existed, and run.sh reads ${HARNESS_MISMATCH_OK-unset} without a colon so it
+# can tell "not checked" from 0. Forward the verdict explicitly, or every AWS run
+# records "harness_matches_conduit_ref unchecked" after the check passed.
+REMOTE_ENV="$REMOTE_ENV HARNESS_MISMATCH_OK=$(printf '%q' "$HARNESS_MISMATCH_OK")"
 
 # DRY_RUN prints what would run on the instance and provisions nothing. It is
 # what scripts/test-run-aws-forwarding.sh asserts against.

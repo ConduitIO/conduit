@@ -148,8 +148,10 @@ if git -C ../.. rev-parse --verify -q 'HEAD~50^{commit}' >/dev/null 2>&1; then
     fail "the refusal does not name any differing file, so the operator cannot act on it"
   fi
   # And the override lets a deliberate experiment through.
-  if ! HARNESS_MISMATCH_OK=1 CONDUIT_REF=HEAD~50 DRY_RUN=1 bash run-aws.sh 1 conduit >/dev/null 2>&1; then
+  if ! ovr=$(HARNESS_MISMATCH_OK=1 CONDUIT_REF=HEAD~50 DRY_RUN=1 bash run-aws.sh 1 conduit 2>/dev/null); then
     fail "HARNESS_MISMATCH_OK=1 does not let a deliberately mismatched run proceed"
+  elif ! printf '%s\n' "$ovr" | sed -n 's/^DRY_RUN remote: //p' | grep -qE '(^| )HARNESS_MISMATCH_OK=1( |$)'; then
+    fail "a deliberately mismatched run does not forward HARNESS_MISMATCH_OK=1; environment.txt would not record the mismatch"
   fi
 else
   echo "note: shallow clone, skipping the live provenance-guard check" >&2
@@ -183,6 +185,14 @@ if git -C ../.. rev-parse --git-dir >/dev/null 2>&1; then
       fail "run-aws.sh exited $rc from a CLEAN tree matching CONDUIT_REF, the state every real launch is made from; output was: ${out:-<nothing at all>}"
     elif ! printf '%s\n' "$out" | grep -q '^DRY_RUN remote: '; then
       fail "run-aws.sh produced no DRY_RUN plan from a clean tree matching CONDUIT_REF"
+    fi
+    # The verdict has to REACH the instance. run.sh records it in environment.txt
+    # from ${HARNESS_MISMATCH_OK-unset} (no colon, so unset stays distinguishable
+    # from 0), and forward_env only derives ${VAR:- references, so every AWS run
+    # through pass L recorded "harness_matches_conduit_ref unchecked" while the
+    # check had in fact passed.
+    if ! printf '%s\n' "$out" | sed -n 's/^DRY_RUN remote: //p' | grep -qE '(^| )HARNESS_MISMATCH_OK=0( |$)'; then
+      fail "run-aws.sh does not forward HARNESS_MISMATCH_OK=0 on the good path; environment.txt on the instance records the harness check as 'unchecked'"
     fi
     # And it must still refuse loudly when that same clean tree is dirtied.
     echo "# dirtied by test-run-aws-forwarding.sh" >> "$wt/benchi/v021-cdc-parity/run.sh"
