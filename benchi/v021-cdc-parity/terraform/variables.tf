@@ -17,9 +17,9 @@ variable "instance_type" {
 }
 
 variable "disk_size_gb" {
-  description = "Root EBS volume size in GiB (gp3)."
+  description = "Root EBS volume size in GiB (gp3). Every arm writes to it. 50 GiB filled in every Conduit file round of pass M (2026-12-02) once the volume was no longer throughput-capped: the file arm writes about 140 MB/s. scripts/summarize.py disqualifies any round whose logs say 'No space left on device'."
   type        = number
-  default     = 50
+  default     = 200
 }
 
 variable "ssh_cidr" {

@@ -140,6 +140,38 @@ def loader_health(dirs):
     return seen, underrun, shortfalls
 
 
+DISK_FULL = "No space left on device"
+
+
+def disk_full_rounds(dirs):
+    """Measured rounds in which any captured log reports a full disk.
+
+    Every arm shares the instance's one volume. When it fills, Postgres
+    cannot extend a table, crashes and restarts, the loader's batches fail,
+    and the arm's count covers a window with an outage in it. Pass M
+    (2026-12-02) did exactly that in every Conduit file round once the volume
+    was no longer capped at 125 MB/s; the loader's UNDERRUN lines caught it,
+    but only as a side effect, and a sink that hits ENOSPC with the loader
+    still healthy would not be caught at all. So this reads every log the
+    round captured, not only the loader's.
+    """
+    found = []
+    for d in dirs:
+        for round_dir in sorted(glob.glob(os.path.join(d, "*"))):
+            if not os.path.isdir(round_dir) or os.path.basename(round_dir).startswith("warmup"):
+                continue
+            for path in glob.glob(os.path.join(round_dir, "**", "*.log*"), recursive=True):
+                try:
+                    opener = gzip.open if path.endswith(".gz") else open
+                    with opener(path, "rt", errors="replace") as f:
+                        if any(DISK_FULL in ln for ln in f):
+                            found.append(os.path.basename(round_dir))
+                            break
+                except OSError:
+                    continue
+    return found
+
+
 def lag(r, side):
     try:
         return int(r["src_" + side]) - int(r["rows_" + side])
@@ -290,6 +322,12 @@ def main(dirs):
                         f"({', '.join(underrun[:4])}{', ...' if len(underrun) > 4 else ''}): "
                         f"it could not deliver the offered load, so those rounds measured the "
                         f"loader and not the arm.")
+    full = disk_full_rounds(dirs)
+    if full:
+        liveness.append(f"the disk filled (`{DISK_FULL}`) in {len(full)} round(s) "
+                        f"({', '.join(full[:4])}{', ...' if len(full) > 4 else ''}): "
+                        f"Postgres or a sink failed mid-window, so those counts include an "
+                        f"outage. Raise TF_VAR_disk_size_gb and measure again.")
     for label, achieved, target in shortfalls:
         liveness.append(f"`{label}`: the loader delivered {achieved:,}/s against a target of "
                         f"{target:,}/s ({100 * achieved / target:.1f}%), so that round was starved.")

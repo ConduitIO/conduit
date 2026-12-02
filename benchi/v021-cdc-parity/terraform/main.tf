@@ -101,7 +101,7 @@ resource "aws_instance" "bench" {
   vpc_security_group_ids = [aws_security_group.bench.id]
 
   # Fixed throughput + capacity; the benchmark depends on quiet, predictable IO.
-  # Before 2026-12-02 this was 125 MB/s / 3000 IOPS (the gp3 floor), and every
+  # Before 2026-12-02 this was 125 MiB/s / 3000 IOPS (the gp3 floor), and every
   # file arm hit it: Conduit's file destination sat at 124-126 MB/s at 1 and at
   # 50 tables, so file and S3 results measured bytes per record against the
   # disk, not the engine. Runs from before that date are disk-capped.
