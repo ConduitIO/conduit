@@ -564,9 +564,12 @@ bound no longer depends on the timer.
    thresholds.
 4. **Bytes are the sum of `len(position)` over the call's positions**, added at admission and subtracted by the same
    stored number at every release site.
-5. **A constant, not a setting.** There is no flag and no pipeline or connector option in this change.
-6. **The default is not final until measured.** 128 MiB is confirmed or changed by the benchmark plan below, before
-   the implementation PR merges.
+5. **A constant, not a setting.** There is no flag and no pipeline or connector option in this change. Decided by
+   DeVaris, 2026-12-02.
+6. **The default is provisional until measured.** 128 MiB stays provisional until benchmark arms D and E have run
+   (see the benchmark plan). Decided by DeVaris, 2026-12-02.
+7. **The two-Ack floor stays; there is no hard cap.** Decided by DeVaris, 2026-12-02.
+8. **Underflow clamps, with three conditions** (see Accounting). Decided by DeVaris, 2026-12-02.
 
 ### The rule
 
@@ -607,6 +610,11 @@ During a stop, `ReleaseAckWaiters` still admits without checking either bound (`
 `ackFinal`; `source.go:1555-1565`), and it still counts. Bytes follow the same exception as positions: they can pass the
 bound only while a stop is in progress, and the excess is bounded by the stop deadline. The same `ackReleases` count
 and the same `rearm` serve both bounds. There is no second release mechanism.
+
+The count rule caps the two-Ack floor. It admits an Ack of more than 20,000 positions only when nothing is held, so the
+floor can only apply when `2n <= 40,000`. Held bytes are therefore at most
+`min(count-only bound, max(cap, 2 x largest Ack))`, and never exceed today's count-only figure (544 MiB at 200 tables).
+The byte bound can only lower what ships today, never raise it.
 
 #### Worked numbers
 
@@ -679,14 +687,32 @@ waiting. The persister callback is not involved.
   flush makes every earlier registered position of this source durable. Nothing in the persister changes.
 - `Ack` stores the registered sequence number (`ackRegisteredSeq`, an atomic) after `Persist` returns nil, i.e. after
   the position is in the persister's batch. This is one atomic store on the hot path.
-- Before parking because of bytes, `admitAck` reads under `ackMu`: if `ackRegisteredSeq > ackFlushReqSeq` and
-  `ackRegisteredSeq > durableAckSeq` and no flush request is outstanding, it sets `ackFlushReqSeq = ackRegisteredSeq`
-  and starts one short goroutine after it unlocks. That goroutine calls `persister.Flush(context.Background())`, then
-  clears the outstanding flag and wakes the waiters. The `ackRegisteredSeq` is read before `Flush` is called, so the
-  flush covers everything registered up to the number the marker records.
+- `ackPendingBytes` (`int64`, under `ackMu`) is the bytes of the units in `pendingAcks`, the part of the backlog that is
+  not yet durable. It is added at the `pendingAcks` append (`source.go:719`) and subtracted in `onPersistFlushed` when
+  a unit moves to `deferredAckQueue` or is dropped as closed (`source.go:779-799`), by the number stored with the unit.
+  `ackBytes - ackPendingBytes` is what delivery holds.
+- Before parking because of bytes, `admitAck` asks one question under `ackMu`: would persisting what is pending admit
+  this call? It requests a flush only when
+  `ackPendingBytes > 0 && ackBytes - ackPendingBytes + b <= max(cap, 2*b)`, and `ackRegisteredSeq > ackFlushReqSeq`,
+  and no request is outstanding. Then it sets `ackFlushReqSeq = ackRegisteredSeq` and, after unlocking, starts one
+  goroutine that calls `persister.Flush(context.Background())`. A flush frees nothing by itself; it moves the pending
+  units to the queue, and delivery frees them. So it helps only when the delivery side already leaves room. When the
+  held bytes sit in `deferredAckQueue` or a `Send` (a plugin-limited source), the predicate is false and the waiter
+  just waits for delivery releases, which wake it.
+- The outstanding flag clears when `Flush` returns, which is when the write is triggered, not when it completes
+  (`persister.go:353-385`). It dedupes concurrent waiters. It is not the storm control; the predicate is.
 - It runs on a side goroutine, not inline, so that the waiter stays interruptible by its ctx and by a stop's release.
   `Flush` can block on the previous flush's store write while it holds the persister's mutex (`persister.go:367`); an
-  inline call would hold the waiter in that wait, where `ReleaseAckWaiters` cannot reach it.
+  inline call would hold the waiter in that wait, where `ReleaseAckWaiters` cannot reach it. The goroutine does not
+  wake anyone when `Flush` returns: the write has only been triggered, so a woken waiter would find nothing new. The
+  wake comes from `onPersistFlushed` and delivery, as before.
+- `Teardown` joins the flush goroutines inside its existing flush-and-drain deadline (`source.go:477-489`), after
+  `FinalizeAckRelease`, so none outlives it and tests see no leak. `FinalizeAckRelease` is at `source.go:446`.
+- **Serialization premise.** The lost-request argument below assumes what the engines already guarantee: acks on one
+  source are serialized (classic semaphore, `processingLock`, `ackBehind`; see "Order"). A parked waiter is then the only
+  caller, and every earlier Ack has returned and registered, so the marker read sees all of them. If an unserialized
+  caller ever appears, close the race instead of relying on the timer: after storing `ackRegisteredSeq`, if a byte
+  waiter is parked (an atomic counter), request the flush from `Ack`.
 
 **Why it is safe.**
 
@@ -703,13 +729,21 @@ waiting. The persister callback is not involved.
   admitted when nothing is held, or when it fits; every position ahead of it drains without new records, so the wait
   never depends on the plugin emitting more. A test drives a source that gates each record on the previous ack, with
   positions larger than half the cap.
-- **No flush storm.** A request needs a registration newer than the last request. A failing store therefore gets one
-  attempt per registered Ack, not a loop, and an idle waiter does not repeat requests.
+- **No flush storm.** Persister flushes are process-wide: one takes every connector's batch, resets `bundleCount` and
+  can hold the persister's mutex while it waits on the previous write (`persister.go:366-368`), which stalls every other
+  pipeline's `Persist`. A request per admitted Ack would therefore hurt neighbours. The first draft of this section had
+  that flaw: in a plugin-limited source each delivery release admits one Ack, which registers, and the next Ack parks and
+  requests again, one store write per Ack (one per record in the classic engine). Three things stop it now. The
+  predicate above is false while delivery holds the bytes. A request needs a registration newer than the last request,
+  so a failing store gets one attempt per registered Ack, not a loop. An idle waiter does not repeat requests. The test
+  plan measures the flush count in exactly the plugin-limited shape (see Tests).
 - **A lost request is bounded, not a deadlock.** A registration that lands after the marker read is not covered by
   that flush. The same `Persist` armed the persister's timer, so the worst case is today's behaviour: one timer
   period (`persister.go:213`).
-- **Cost.** Zero when the cap is not reached. When it is reached, one extra store write per cycle, which replaces a
-  1 s stall.
+- **Cost.** Zero when the cap is not reached. When it is reached and the pending side is what blocks, one extra store
+  write per cycle, which replaces a 1 s stall. When the delivery side is what blocks, none. The expected count is about
+  registrations divided by the units that fit in the cap, plus timer ticks. The tests assert that, and the benchmark
+  records the persister's flush rate per arm.
 
 **Alternative: a byte threshold in the persister.** `Persist(ctx, conn, count, bytes, cb)` would flush on 10,000
 positions or on a byte threshold, whichever comes first.
@@ -744,13 +778,17 @@ reused:
 | event | site | bytes |
 | --- | --- | --- |
 | admit | `admitAck` (`source.go:1403`) | `+= b`, in the same `ackMu` hold as `ackBacklog += n` |
-| admitted but not registered | the owned-defer in `Ack` (`source.go:685-692`) | `-= b` |
+| admitted but not registered | the owned-defer in `Ack` (`source.go:685-692`) | `-= b` (guard) |
 | queued | `pendingAcks` append (`source.go:719`) | stored: `pendingAck.bytes` |
-| skipped because `deferredAckClosed` | `onPersistFlushed` (`source.go:796`) | `-= pendingAck.bytes` |
+| skipped because `deferredAckClosed` | `onPersistFlushed` (`source.go:796`) | `-= pendingAck.bytes` (guard) |
 | handed to delivery | `deferredAckQueue` append (`source.go:791`) | stored: the queue element carries `bytes` |
-| delivered, `io.EOF`, exhausted or dropped | `deliverDeferredAcks` (`source.go:878`) | `-= element.bytes` |
+| delivered, `io.EOF`, exhausted or dropped | `deliverDeferredAcks` (`source.go:878`) | `-= element.bytes` (guard) |
 | persist failed | none | stays held, like the count (`source.go:758-766`) |
 | re-arm | none | the count of releases changes, not the bytes |
+
+Each of the three subtractions marked (guard) carries
+`// guard: source-ack-backlog-bytes-release tests=^TestSource_AckBacklogBytesReturnToZero$`, because removing any one
+leaves bytes held for good and wedges admission, a liveness break.
 
 `releaseAckLocked(n)` becomes `releaseAckLocked(n int, b int64)`, so no call site can release the count and forget the
 bytes; the compiler rejects it. The queue element type changes from `[]opencdc.Position` to a small struct with the
@@ -767,10 +805,17 @@ persist, deliver, release, re-arm and stop.
   context) cannot wrap a 32-bit `int`.
 - A subtraction that would go below zero is an engine bug, not input. It is fail-loud and self-healing, not silent:
   clamp to 0, and log an error with the stable code `CONNECTOR_SOURCE_ACK_BYTES_ACCOUNTING` and the held count. The
-  error log fires once per source.
-- When `ackBacklog` reaches 0, `ackBytes` is set to 0. Nothing is held, so any residue is drift. This keeps a drift
-  from ever wedging admission (the empty case admits unconditionally), and it is the byte analogue of the count's
-  clause.
+  error log fires once per source. Clamping is decided (DeVaris, 2026-12-02): "fail closed" is for decision points where
+  continuing can skip, duplicate or change records, and this counter guards memory. Failing a correct pipeline on an
+  engine accounting bug would be a self-inflicted outage. Three conditions keep the heal from hiding a bug:
+  1. The zero-count heal below logs the same coded error. A residue at an empty count is an over-count, and it must not
+     be zeroed silently.
+  2. Tests panic on any underflow or heal through a hook, so drift fails CI instead of healing.
+  3. An exported counter, `conduit_source_ack_accounting_errors_total{component_id}`, counts every clamp and heal, so it
+     can be alerted on, not only searched for in logs.
+- When `ackBacklog` reaches 0, `ackBytes` and `ackPendingBytes` are set to 0, with the error, the log and the counter
+  above if either was not already 0. Nothing is held, so any residue is drift. This keeps a drift from ever wedging
+  admission (the empty case admits unconditionally), and it is the byte analogue of the count's clause.
 - The count gets the same underflow check in the same change, because it is the same line of code and has none today
   (`source.go:1475-1481`).
 
@@ -793,12 +838,16 @@ A constant, `DefaultSourceAckBacklogBytes`, with a test-only override field besi
 - **`conduit_source_ack_backlog_bytes{component_id}`** (gauge, new). Held bytes. Set at the same sites as the count
   gauge (`source.go:1473-1482`). The label is `component_id`, as the existing metrics are
   (`measure.go:93-107`); the Observability section above lists `pipeline_id, connector_id`, which is wrong.
-- **`conduit_source_ack_wait_seconds`** gains a `reason` label with values `count` and `bytes`. If both bounds fail,
+- **`conduit_source_ack_wait_seconds`** gains a `reason` label with values `count` and `bytes`. The reason is the one
+  at the moment the wait ends, whether by admission or by cancel (`AckWaitCanceledError` also observes the wait,
+  `source.go:1431`). A wait whose reason changes midway is recorded once, under its last reason. If both bounds fail,
   the reason is `bytes`, because that is the one flush-on-wait acts on and the one the operator can change by shrinking
   positions. The existing alert, `rate(conduit_source_ack_wait_seconds_count[5m]) > 0`, still works: it now evaluates
   per reason (`measure.go:103-110`).
 - **The "backlog full" info log** gains the reason, `held_bytes` and `cap_bytes`, at the same once-a-minute rate
   (`source.go:1527-1546`). A request for a flush is a debug log with the registered sequence number.
+- **`conduit_source_ack_accounting_errors_total{component_id}`** (counter, new). Every byte-counter clamp or heal. Any
+  non-zero value is an engine bug; alert on `increase(...[1h]) > 0`.
 - **`conduit_source_position_bytes_max`** stays (`measure.go:96-101`). It is what the operator reads to predict
   where the cap binds.
 - **Runbook changes** in `docs/operations/source-ack-backlog.md`:
@@ -817,14 +866,15 @@ A constant, `DefaultSourceAckBacklogBytes`, with a test-only override field besi
 | --- | --- | --- |
 | The cap fills with fewer than 10,000 unpersisted positions | The waiter requests a flush. The persister writes the batch, `onPersistFlushed` queues the positions, delivery sends them, the release wakes the waiter. The timer is not needed. | Flush-on-wait. Ack-after-durable is unchanged (Invariant 1). A test freezes the persister's clock and still completes. |
 | A single position or Ack larger than the cap | Admitted when `ackBytes <= b`, which holds when nothing is held. A same-size Ack joins it; anything else waits. Held bytes stay at or below `2b`. | The empty case admits unconditionally, and the held Ack drains without new Acks. The gauge shows a held figure above the cap, and the log says why. |
-| Persist fails with bytes held | The positions stay in `pendingAcks` and stay counted, so bytes cannot grow past the bound. `reportPersistError` fails the pipeline (`source.go:817-846`), and the stop releases the waiters. Flush-on-wait does not retry in a loop. | Memory is bounded where it was not before the count bound. A failing store gets at most one flush request per newly registered Ack. |
+| Persist fails with bytes held | The positions stay in `pendingAcks` and stay counted, so bytes cannot grow past the bound. `reportPersistError` fails the pipeline (`source.go:817-846`), and the stop releases the waiters. Flush-on-wait does not retry in a loop. | Memory is bounded where it was not before the count bound. A failing store gets at most one flush request per newly registered Ack, and none while delivery holds the bytes. |
 | Stop, release and re-arm with bytes held | Release admits without checking either bound but still counts bytes. Re-arm restores both bounds together, from the same `ackReleases`. Teardown finalizes. | One mechanism for two bounds. The excess is bounded by the stop deadline, and a test pins it for bytes. |
 | Overlapping stops, A fails while B runs | Unchanged. A's re-arm takes `ackReleases` from 2 to 1; B's release holds. | Counted releases (see "Release on a committed stop"). |
 | Byte counter underflow | Clamp to 0, error log with the stable code, once per source. | Fails loud. A residue above zero when the count is 0 is zeroed, so a drift cannot wedge admission. |
 | Byte counter overflow | Not reachable: `int64`, sum taken as `int64`. `linux/386` is covered. | |
-| The plugin's `Ack` hangs with the cap full | The stall is bounded. The wait reason is `bytes` or `count`. The flush has already made the held positions durable, and they sit in the queue. | Same as the count case in the first table. A stop releases both bounds. |
+| The plugin's `Ack` hangs with the cap full | Memory is bounded. The stall lasts until the plugin recovers or a stop releases the waiters. The wait reason is `bytes` or `count`. Held positions are durable and sit in the queue; the predicate is false, so no flush is requested. | Same as the count case in the first table. A stop releases both bounds. |
+| Plugin-limited source, bytes held by delivery | Each delivery release admits one Ack and wakes waiters. The flush predicate stays false while delivery holds the bytes, so there is no flush per Ack. | The reviewer's storm case. `TestSource_AckByteWaitFlushCount` asserts the flush count. |
 | A flush request races a registration | The marker is read before `Flush`. A later registration is not covered, but its own `Persist` armed the timer. | Worst case is today's behaviour: one timer period. |
-| The flush goroutine outlives `Teardown` | It calls the persister's `Flush`, which is safe on an empty batch and equivalent to the teardown's own flush on a non-empty one. It then clears the flag and wakes nobody. | `Teardown` finalizes the release first (`source.go:447`), so no new request starts after it. |
+| Flush goroutine in flight at `Teardown` | `Teardown` finalizes the release first (`source.go:446`), so no new request starts, then joins the goroutine inside its existing flush-and-drain deadline. | No goroutine outlives `Teardown`. A late `Flush` on an empty batch is a no-op. |
 | Snapshot-boundary ack with large positions | The boundary ack is admitted when it fits or when nothing is held. Every position ahead of it is persisted by flush-on-wait and delivered without new records. | Delivery never waits on new records. A test drives a gating source with positions above cap/2. |
 | Held heap exceeds the counted bytes | A position that is a subslice of a larger buffer pins that buffer, or size-class rounding adds a few percent. The counted bytes understate the heap. | An external-system premise, not assumed. The 200-table run records `inuse_space` of positions against `conduit_source_ack_backlog_bytes`; the gate is a ratio of 1.5 or less. |
 | A caller reuses the positions slice after `Ack` returns | The engine already retains `p` in `pendingAcks` without copying (`source.go:719`), so this is not new. | Bytes are stored at admission, so a reuse cannot desynchronize the counter. |
@@ -858,9 +908,16 @@ and listed in `.github/guardmut-guards.txt`, and the baseline stays empty.
   (`persister_test.go:283`), the threshold is 10,000, and the cap fills at fewer positions. The pipeline must
   complete. Without flush-on-wait it blocks until the test times out, so it fails. Guard
   `source-ack-byte-wait-flushes` on the flush request.
+- **`TestSource_AckByteWaitFlushCount`.** The storm case. A slow `runAck`, one-position Acks of 14,266 B
+  (`postgresPosition(200)`), a small cap (for example 64 positions' worth), the real persister with a counting
+  wrapper. The persister's flush count must stay near `registrations / units per cap` plus timer ticks, and must not
+  approach the number of registrations. Fails on the first draft's predicate. A funnel variant runs small batches
+  (for example 8 positions per Ack) through `funnel.Worker` with the same assertion.
 - **`TestSource_AckBacklog200TablesLiveness`.** 14,266 B positions (`postgresPosition(200)`), 8,192-position Acks, the
   real persister at default thresholds with a frozen clock. 100,000 positions must complete, and the high-water bytes
-  are at most `2 x` one Ack. This is the case the cap puts under one bundle.
+  are at most `2 x` one Ack. This is the case the cap puts under one bundle. Every Ack reuses one position buffer
+  (the same 8,192 slices over one backing array), because 100,000 distinct 14 KB positions would be 1.36 GB; the
+  counter counts `len`, not distinct memory, so the test is still exact.
 - **`TestSource_AckBacklogOversizedAckBytes`.** A single Ack above the cap is admitted alone. A second Ack of the same
   size is admitted while the first is held. A third waits. A smaller Ack waits while the big one is held.
 - **`TestSource_AckBacklogBytesReturnToZero`.** After each outcome: delivered, `io.EOF`, exhausted retries,
@@ -874,8 +931,12 @@ and listed in `.github/guardmut-guards.txt`, and the baseline stays empty.
 - **`TestSource_ReleaseAndRearm`** is extended: bytes are counted while released, a waiter parked on bytes is admitted
   by the release, and re-arm restores the byte bound with the count bound. `TestSource_OverlappingStopsKeepRelease`
   is run for a byte-parked Ack, in both orders.
-- **`TestSource_AckBacklogBoundedWhilePersistFails`** is extended for bytes, and asserts that flush requests do not
-  exceed the number of registrations.
+- **`TestSource_AckBacklogBoundedWhilePersistFails`** is extended for bytes, and asserts that a failing store gets at
+  most one flush request per registered Ack, and none while delivery holds the bytes. (This was the only flush
+  assertion in the first draft, and it allowed the storm; `TestSource_AckByteWaitFlushCount` replaces it as the
+  storm test.)
+- **`TestSource_AckBacklogPendingBytes`.** `ackPendingBytes` equals the bytes in `pendingAcks` at every step of the
+  property test, and the flush predicate is false when `ackPendingBytes == 0`.
 - **`TestSource_AckBacklogSnapshotGate`.** A source that emits record k+1 only after ack k, with positions above cap/2,
   completes.
 - **`TestSource_AckBacklogByteCapPinned`.** Pins `DefaultSourceAckBacklogBytes / len(postgresPosition(50)) >= 3 *
@@ -905,8 +966,27 @@ Postgres connector v0.24.0, arch-v2, Postgres to file and Postgres to Kafka.
 | B | 50 | implementation | The default at the reference size. Expected to match A, because the cap admits 37,117 positions. |
 | C | 200 | `main` | The 200-table control. It tells us whether the plugin's ack rate, not the cap, is already the limit. |
 | D | 200 | implementation, 128 MiB | The open question. |
-| E | 200 | implementation, caps of 64, 128, 256 and 512 MiB (test override) | The cap sweep. |
-| F | 200 | implementation, flush-on-wait disabled (test override) | Shows the cost of the 1 s timer, which flush-on-wait removes. Not a candidate. |
+| E | 200 | implementation, one binary per cap: 64, 128, 256 and 512 MiB (build-time override) | The cap sweep. |
+| F | 200 | implementation, flush-on-wait disabled (build-time override) | Shows the cost of the 1 s timer, which flush-on-wait removes. Not a candidate. |
+| G | 200 + 1 | implementation, two pipelines in one process: one throttled at 200 tables, one small and unthrottled | Measures the neighbour's throughput. `Flush` is process-wide, so a throttled pipeline must not cost its neighbour. Against the same shape on `main`. |
+
+**How arms E and F are built.** The struct field that overrides the limit (`source.go:170-172`) is test-only, and a
+`const` cannot be set by `-ldflags -X`, so a real binary could not run these arms as first written. The design:
+
+- Two package-level `string` variables in `pkg/connector`, `ackBacklogByteCapOverride` and
+  `ackBacklogFlushOnWaitOverride`. They are set only at build time, with `-ldflags "-X
+  github.com/conduitio/conduit/pkg/connector.ackBacklogByteCapOverride=<bytes>"`.
+- Each arm builds its own binary. The benchi harness passes the value through a Docker build argument to the image
+  build, which adds the `-X` flag to the existing `go build` ldflags. Empty, the default, means the constant applies and
+  flush-on-wait is on.
+- A malformed value fails at startup with a coded error naming the variable and the value, not at first Ack.
+- This is not a runtime setting. There is no flag, environment variable, config key or API for it, so it is not part of
+  the public contract. The variables are unexported, undocumented outside this section, and absent from the runbook.
+- Published numbers come only from the default build. A binary built with an override reports it in the startup log
+  and in its version string, so a result from one cannot be mistaken for a default.
+- If passing ldflags through the image build turns out impractical for the harness, use a committed patch per arm in
+  the benchi config directory that changes the constant, and say so in the results. That is the fallback, not the
+  plan.
 
 Recorded for each: sustained records/s (benchi's ground truth, acked at the destination), peak Conduit RSS, maximum of
 `conduit_source_ack_backlog_bytes`, the sum of `conduit_source_ack_wait_seconds` per reason divided by wall time, and
@@ -943,15 +1023,17 @@ The default is not final until arms D and E are in.
 - **"Status after connector v0.24.0".** The last bullet's open decision is made by this amendment.
 - **"Observability" and "Tests".** Extended by the sections of this amendment, not rewritten.
 
-### Open questions for DeVaris
+### Decisions (DeVaris, 2026-12-02) and what is still open
 
-1. **The default.** 128 MiB, or whatever arms D and E support. It is not fixed until they have run.
-2. **The two-Ack floor.** It raises the effective bound above the cap at 200 tables with 8,192-record batches, to
-   223 MiB. The alternative is a hard cap with no floor, which stalls at batch granularity there. Which does DeVaris
-   want?
-3. **Underflow policy.** Clamp, log and heal, as here, or fail the pipeline with a coded error. Clamping keeps a
-   memory guard from stopping a pipeline that is otherwise correct. Failing is the stricter reading of "fail closed".
-4. **A setting.** Constant now, with the trigger above. Say if a setting should ship with the first release.
+Decided:
+
+- **The two-Ack floor stays**, not a hard cap. The count rule caps it at today's count-only bound.
+- **Underflow clamps**, with the three conditions in Accounting.
+- **The cap is a constant.** The revisit trigger is in Configuration.
+- **128 MiB stays provisional** until arms D and E have run.
+
+Still open, to be resolved with data: whether 128 MiB throttles 200 tables materially (arms C, D, E), and whether
+counted bytes track held heap (ratio of 1.5 or less, from the 200-table heap profile).
 
 ## Related
 
