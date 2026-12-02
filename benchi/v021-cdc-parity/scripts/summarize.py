@@ -114,15 +114,7 @@ def loader_health(dirs):
                 continue
             text = ""
             for path in glob.glob(os.path.join(round_dir, "*", "infra_postgres.log*")):
-                try:
-                    if path.endswith(".gz"):
-                        with gzip.open(path, "rt", errors="replace") as f:
-                            text += f.read()
-                    else:
-                        with open(path, errors="replace") as f:
-                            text += f.read()
-                except (OSError, EOFError, zlib.error):  # a truncated .gz is unreadable, not a reason to crash
-                    continue
+                text += "".join(read_log_lines(path))
             lines = [ln for ln in text.splitlines() if ln.startswith("cdcparity-loader")]
             if not lines:
                 continue
@@ -141,6 +133,26 @@ def loader_health(dirs):
 
 
 DISK_FULL = "No space left on device"
+
+# Logs that could not be read to the end (a truncated .gz from an interrupted
+# collection, a permission error). A log the checks cannot read is a check
+# that did not run, so liveness fails on it rather than passing the round.
+UNREADABLE = []
+
+
+def read_log_lines(path):
+    """Every line of a captured log that can be read, recording the log in
+    UNREADABLE when it cannot be read to the end. Lines read before the
+    failure are kept: a truncated archive still says what it says."""
+    lines = []
+    try:
+        opener = gzip.open if path.endswith(".gz") else open
+        with opener(path, "rt", errors="replace") as f:
+            for ln in f:
+                lines.append(ln)
+    except (OSError, EOFError, zlib.error) as e:
+        UNREADABLE.append(f"{path} ({type(e).__name__})")
+    return lines
 
 
 def disk_full_rounds(dirs):
@@ -161,14 +173,9 @@ def disk_full_rounds(dirs):
             if not os.path.isdir(round_dir) or os.path.basename(round_dir).startswith("warmup"):
                 continue
             for path in glob.glob(os.path.join(round_dir, "**", "*.log*"), recursive=True):
-                try:
-                    opener = gzip.open if path.endswith(".gz") else open
-                    with opener(path, "rt", errors="replace") as f:
-                        if any(DISK_FULL in ln for ln in f):
-                            found.append(os.path.basename(round_dir))
-                            break
-                except (OSError, EOFError, zlib.error):
-                    continue
+                if any(DISK_FULL in ln for ln in read_log_lines(path)):
+                    found.append(os.path.basename(round_dir))
+                    break
     return found
 
 
@@ -323,6 +330,12 @@ def main(dirs):
                         f"it could not deliver the offered load, so those rounds measured the "
                         f"loader and not the arm.")
     full = disk_full_rounds(dirs)
+    if UNREADABLE:
+        shown = sorted(set(UNREADABLE))
+        liveness.append(f"{len(shown)} captured log(s) could not be read to the end "
+                        f"({'; '.join(shown[:3])}{'; ...' if len(shown) > 3 else ''}), so the "
+                        f"loader and disk-full checks did not see all of them. Re-collect "
+                        f"the results before reading any number.")
     if full:
         liveness.append(f"the disk filled (`{DISK_FULL}`) in {len(full)} round(s) "
                         f"({', '.join(full[:4])}{', ...' if len(full) > 4 else ''}): "

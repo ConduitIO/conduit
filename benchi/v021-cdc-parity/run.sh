@@ -229,7 +229,8 @@ echo "==> recording environment"
   echo "snapshot_mode never (a WORKLOAD choice, not a default)"
   echo "conduit_connectors $(grep -E 'conduit-connector-(postgres|s3|file|kafka|sdk) ' ../../go.mod | awk '{print $1"@"$2}' | tr '\n' ' ')"
   echo "kernel $(uname -r) cpus=$(nproc) mem_kb=$(awk '/MemTotal/{print $2}' /proc/meminfo)"
-  echo "postgres_data docker volume cdcparity-pgdata on $(df -P "$(docker volume inspect -f '{{.Mountpoint}}' cdcparity-pgdata 2>/dev/null || echo /)" 2>/dev/null | awk 'NR==2{print $1" ("$2" KiB)"}') (not tmpfs; emptied at each arm's start)"
+  # df runs in a container: /var/lib/docker is root-only and run.sh is not.
+  echo "postgres_data docker volume cdcparity-pgdata on $(docker run --rm -v cdcparity-pgdata:/d alpine:3.20 df -P /d 2>/dev/null | awk 'NR==2{print $1" ("$2" KiB)"}' | grep . || echo unknown) (not tmpfs; emptied at each arm's start)"
   echo "disk ${BENCH_DISK:-unknown (run.sh invoked directly; run-aws.sh records the provisioned volume)}"
   echo "instance_type $(T=$(curl -s -m 2 -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' http://169.254.169.254/latest/api/token 2>/dev/null); curl -s -m 2 -H "X-aws-ec2-metadata-token: $T" http://169.254.169.254/latest/meta-data/instance-type 2>/dev/null || echo unknown)"
   for img in postgres:17 apache/kafka:4.0.0 quay.io/debezium/connect:3.2 alpine:3.20; do

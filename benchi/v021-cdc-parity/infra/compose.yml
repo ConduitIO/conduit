@@ -5,20 +5,23 @@
 #               the instance's EBS root volume, and the container empties it
 #               before initdb, so each arm starts from a clean table. Until
 #               2026-12-02 it lived on tmpfs, which is RAM capped at half the
-#               instance's memory (about 31 GB on c6i.8xlarge): a CDC arm that
-#               falls behind keeps the WAL it has not confirmed, and Conduit,
-#               which confirms only after its destination wrote (invariant 1),
-#               filled it in every file round of pass M. Postgres then PANICked
-#               with "No space left on device" mid-window. Debezium confirms
-#               once a change reaches Kafka, so Connect's backlog sat in Kafka
-#               on disk and never hit the limit; the asymmetry was the
-#               harness's, not either tool's.
+#               instance's memory (about 31 GB on c6i.8xlarge). Postgres keeps
+#               the WAL a slot has not confirmed, and Conduit, which confirms
+#               only after its destination wrote (invariant 1), filled it in
+#               every file round of pass M: slot lag reached 12-16 GB on top of
+#               the tables, and Postgres PANICked with "No space left on
+#               device" mid-window. Connect's slot lag also peaked near 12 GB
+#               but fell back each time Debezium flushed its offsets, and its
+#               slot was active for a shorter part of the run, so it never
+#               reached the limit. On disk, neither arm's backlog is bounded
+#               by RAM.
 #   loader    — the SAME record generator for every arm: it writes a fixed-rate
 #               INSERT/UPDATE/DELETE mix into bench_source (see ../loader).
 #   minio     — the S3-compatible object store the S3-destination arms
 #               (conduit-s3, connect-s3) write into. Data lives on tmpfs so each
-#               arm starts from an empty bucket, matching the Postgres tmpfs
-#               rationale; the counter's reset-s3 hook creates the bucket.
+#               arm starts from an empty bucket (Postgres used tmpfs for the
+#               same reason until 2026-12-02); the counter's reset-s3 hook
+#               creates the bucket.
 #   counter   — holds the shared ground-truth sink volume mounted at /sink, so
 #               the pre/post-test hooks can run `wc -l` on the sink file the
 #               tool under test is writing; it also carries psql so the
@@ -129,7 +132,8 @@ services:
       MINIO_KMS_SECRET_KEY: my-minio-key:OSMM+vkKUTCvQs9YL/CVMIMt43HFhkTiqZC7QkYYkYI=
     command: server /data
     # Data on tmpfs: each arm starts from an empty bucket and nothing is left
-    # behind (the S3-destination analog of the Postgres tmpfs).
+    # behind. RAM-capped like Postgres's tmpfs was; the disk-full liveness
+    # check in scripts/summarize.py catches it if an S3 arm ever fills it.
     tmpfs:
       - /data
     healthcheck:

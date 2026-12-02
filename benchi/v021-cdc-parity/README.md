@@ -433,9 +433,10 @@ leaves WAL unconfirmed, Postgres must keep it, and Conduit confirms only after
 its destination wrote (invariant 1), so its backlog stays in Postgres. Postgres
 logged `No space left on device`, PANICked and restarted mid-window. An earlier
 note here blamed the 50 GiB EBS volume; that was wrong, and the rerun on 200
-GiB failed the same way. Debezium confirms once a change reaches Kafka, so
-Connect's backlog sat in Kafka on disk. With Postgres on disk both backlogs
-live on the same volume. Postgres also now pays for real WAL fsyncs, so runs
+GiB failed the same way. Connect's slot lag also peaked near 12 GB in that run, but it fell back
+each time Debezium flushed its offsets and its slot was active for a shorter
+part of the run, so it never reached the limit. With Postgres on disk neither
+arm's backlog is bounded by RAM. Postgres also now pays for real WAL fsyncs, so runs
 from before and after this change are not comparable; the loader ceiling is
 measured again in every pass. MinIO (the S3 arms) still uses tmpfs.
 `scripts/summarize.py` disqualifies any round whose captured logs contain `No
