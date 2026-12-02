@@ -29,7 +29,7 @@ import (
 
 // maxAckBacklogBytes is the memory the ack backlog may pin for a built-in
 // source whose positions are bounded by their format (#3446). Postgres
-// positions are not bounded by format (see below).
+// positions grow with the number of tables (see below).
 const maxAckBacklogBytes = 64 << 20
 
 // TestSource_AckBacklogPositionSizes derives each built-in source's
@@ -61,12 +61,11 @@ func TestSource_AckBacklogPositionSizes(t *testing.T) {
 			Timestamp: time.Unix(math.MaxInt64/2, 0),
 			Type:      s3pos.TypeCDC,
 		}.ToRecordPosition()),
-		// postgres v0.22.0, one table with one schema version. Positions grow
-		// with the number of tables and schema versions (every CDC position
-		// carries the full SchemaHistory), so there is no format maximum; see
-		// TestSource_AckBacklogPostgresPositionGrowth and
-		// conduit-connector-postgres#482.
-		"postgres (1 table)": len(postgresPosition(1, 1)),
+		// postgres v0.24.0 (position version 6), one table. Positions keep
+		// one short hash per table, so they still grow with the number of
+		// tables and there is no format maximum; see
+		// TestSource_AckBacklogPostgresPositionGrowth.
+		"postgres (1 table)": len(postgresPosition(1)),
 	}
 	for name, size := range cases {
 		total := size * DefaultSourceAckBacklogLimit
@@ -79,39 +78,47 @@ func TestSource_AckBacklogPositionSizes(t *testing.T) {
 }
 
 // TestSource_AckBacklogPostgresPositionGrowth records what the position-count
-// bound costs for multi-table Postgres pipelines, whose positions carry the
-// full SchemaHistory (conduit-connector-postgres#482). It is not asserted
-// against maxAckBacklogBytes: that is the accepted gap until #482 shrinks the
-// position. It pins the growth so a change in either direction is noticed.
+// bound costs for multi-table Postgres pipelines. Since connector v0.24.0
+// (position version 6, conduit-connector-postgres#482) a CDC position carries
+// one 16-character hash per captured table, so it still grows with the table
+// count: about 3.6 KB at 50 tables and 14 KB at 200, and the 64 MiB budget
+// holds only up to about 22 tables (see
+// docs/design-documents/20261130-bounded-source-ack-backlog.md, "Status").
+// It is not asserted against maxAckBacklogBytes. It pins the version 6 size so
+// a return to the version 5 format (7,566 B at 50 tables) fails here.
 func TestSource_AckBacklogPostgresPositionGrowth(t *testing.T) {
+	// The connector's own Test_ToSDKPosition_V6Format pins 3,616 B at 50
+	// tables for the same table names; version 5 was 7,566 B.
+	const maxV6At50Tables = 4000
+
 	prev := 0
 	for _, tables := range []int{1, 10, 50, 200} {
-		size := len(postgresPosition(tables, 1))
-		t.Logf("postgres: %d tables, 1 schema version: %d B per position, %.0f MiB at the limit",
+		size := len(postgresPosition(tables))
+		t.Logf("postgres: %d tables: %d B per position, %.1f MiB at the limit",
 			tables, size, float64(size*DefaultSourceAckBacklogLimit)/(1<<20))
 		if size <= prev {
-			t.Fatalf("expected Postgres positions to grow with the table count (#482); %d tables gave %d B", tables, size)
+			t.Fatalf("expected Postgres positions to grow with the table count; %d tables gave %d B", tables, size)
+		}
+		if tables == 50 && size > maxV6At50Tables {
+			t.Errorf("postgres: 50 tables gave %d B per position, over %d B; positions have grown back toward the version 5 size (#482)", size, maxV6At50Tables)
 		}
 		prev = size
 	}
 }
 
-func postgresPosition(tables, versions int) []byte {
-	h := pgpos.SchemaHistories{}
-	for i := 0; i < tables; i++ {
-		var vs []pgpos.SchemaVersion
-		for v := 0; v < versions; v++ {
-			vs = append(vs, pgpos.SchemaVersion{
-				ColumnSetHash: pgpos.HashColumnSet([]pgpos.ColumnIdentity{{Name: fmt.Sprintf("c%d", v), DataType: 23}}),
-				FirstSeenLSN:  "1A/2B3C4D5E",
-			})
-		}
-		h[fmt.Sprintf("public.some_reasonably_named_table_%03d", i)] = vs
+// postgresPosition builds a version 6 CDC position the way the connector's
+// handler does: one RecordSchemaVersion per table with a short hash.
+func postgresPosition(tables int) []byte {
+	p := pgpos.Position{
+		Version: pgpos.CurrentPositionVersion,
+		Type:    pgpos.TypeCDC,
+		LastLSN: "1A/2B3C4D5E",
 	}
-	return pgpos.Position{
-		Version:       pgpos.CurrentPositionVersion,
-		Type:          pgpos.TypeCDC,
-		LastLSN:       "1A/2B3C4D5E",
-		SchemaHistory: h,
-	}.ToSDKPosition()
+	for i := 0; i < tables; i++ {
+		p.RecordSchemaVersion(
+			fmt.Sprintf("public.some_reasonably_named_table_%03d", i),
+			pgpos.ShortHashColumnSet([]pgpos.ColumnIdentity{{Name: "c0", DataType: 23}}),
+		)
+	}
+	return p.ToSDKPosition()
 }

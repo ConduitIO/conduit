@@ -402,6 +402,20 @@ Where things stand:
   version with a migration path. When it ships, tighten `TestSource_AckBacklogPostgresPositionGrowth` to the 64 MiB
   rule, and reconsider the byte bound.
 
+### Status after connector v0.24.0 (2026-12-02)
+
+- #482 shipped as position version 6 (`conduit-connector-postgres#492`, released in v0.24.0, bumped here by #3462). A
+  position keeps one 16-character hash per table. Sizes, from the connector's writer and pinned on both sides
+  (`Test_ToSDKPosition_V6Format` there, `TestSource_AckBacklogPostgresPositionGrowth` here): 137 B at 1 table, 776 B at
+  10, 3,616 B at 50 and 14,266 B at 200, against 216 B, 1,566 B, 7,566 B and 30,066 B for version 5. A full backlog of
+  40,000 positions holds about 5 MiB, 30 MiB, 138 MiB and 544 MiB.
+- The tightening to the 64 MiB rule cannot be met past about 22 tables, because positions still grow with the table
+  count. `TestSource_AckBacklogPostgresPositionGrowth` instead fails if 50 tables exceed 4,000 B, which catches a return
+  to the version 5 size. Whether to add a byte bound on the backlog is an open decision for DeVaris; until then the
+  memory table above overstates the cost by about half.
+- The 50-table benchi pair (#3461) measured the throughput side: postgres to file went from 13,374/s, saturated, to the
+  full 20,000/s offered, and peak Conduit RSS from about 2.0 GiB to 0.65 GiB.
+
 ## Failure-mode analysis
 
 | Case | What happens | Why it is safe |
