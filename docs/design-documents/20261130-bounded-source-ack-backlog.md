@@ -844,8 +844,8 @@ persist, deliver, release, re-arm and stop.
   3. An exported counter, `conduit_source_ack_accounting_errors_total{component_id}`, counts every clamp and heal, so it
      can be alerted on, not only searched for in logs.
 - When `ackBacklog` reaches 0, `ackBytes`, `ackPendingBytes` and `ackUnrequestedBytes` are set to 0, with the error,
-  the log and the counter above if any was not already 0. Nothing is held, so any residue is drift. This keeps a drift from ever wedging
-  admission (the empty case admits unconditionally), and it is the byte analogue of the count's clause.
+  the log and the counter above if any was not already 0. Nothing is held, so any residue is drift. This keeps a drift from ever
+  wedging admission (the empty case admits unconditionally), and it is the byte analogue of the count's clause.
 - The count gets the same underflow check in the same change, because it is the same line of code and has none today
   (`source.go:1475-1481`).
 
