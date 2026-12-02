@@ -162,6 +162,31 @@ if UNQUAL not in p.stdout or "r2-conduit" not in p.stdout or "disk filled" not i
     fail("a round whose sink log reports 'No space left on device' did not disqualify the run: %s"
          % p.stdout[:300])
 
+# A truncated .gz log (an interrupted collection) must not crash the summary.
+with tempfile.TemporaryDirectory() as d:
+    with open(os.path.join(d, "runs.csv"), "w") as f:
+        f.write(clean)
+    sub = os.path.join(d, "r1-conduit", "cdc-parity_x")
+    os.makedirs(sub, exist_ok=True)
+    import gzip as _gz, io as _io, random as _rnd
+    buf = _io.BytesIO()
+    # Incompressible padding, so the truncation lands after the PANIC line and
+    # the readable part still carries it.
+    pad = "".join("%08x" % _rnd.getrandbits(32) for _ in range(20000))
+    with _gz.GzipFile(fileobj=buf, mode="wb") as g:
+        g.write((loader_log(20000, 20000) +
+                 "cdcparity-postgres | PANIC: could not write to file: No space left on device\n" +
+                 pad).encode())
+    with open(os.path.join(sub, "infra_postgres.log.gz"), "wb") as f:
+        f.write(buf.getvalue()[: len(buf.getvalue()) * 3 // 4])
+    p = subprocess.run([sys.executable, SUMMARIZE, d], capture_output=True, text=True)
+if p.returncode != 0 and "Traceback" in p.stderr:
+    fail("a truncated .gz log crashed summarize.py: %s" % p.stderr.strip().splitlines()[-1])
+elif UNQUAL not in p.stdout or "could not be read to the end" not in p.stdout:
+    fail("a truncated .gz log did not disqualify the run: %s" % p.stdout[:300])
+elif "disk filled" not in p.stdout:
+    fail("the readable part of a truncated .gz log (a disk-full PANIC) was thrown away")
+
 # And a healthy run passes, so the gate is not simply always red.
 p = run(clean, loader=loader_log(20000, 20000), rounds=["r1-conduit", "r2-conduit", "r3-conduit"])
 if HDR_OK not in p.stdout:

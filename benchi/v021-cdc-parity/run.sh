@@ -188,8 +188,11 @@ docker build -q -t conduit-bench:v021-cdc-parity -f ../../Dockerfile ../.. >/dev
 echo "==> building connect image (connect-debezium:3.2) — Debezium connect + FileStreamSink + JDBC sink + S3 sink"
 docker build -q -t connect-debezium:3.2 -f tools/connect.Dockerfile tools/ >/dev/null
 
-echo "==> ensuring sink volume"
+echo "==> ensuring sink and postgres data volumes"
 docker volume create cdcparity-sink >/dev/null
+# Postgres data on disk, not tmpfs (infra/compose.yml explains why); the
+# container empties it at start, so reusing the volume across arms is safe.
+docker volume create cdcparity-pgdata >/dev/null
 
 echo "==> recording environment"
 {
@@ -226,6 +229,8 @@ echo "==> recording environment"
   echo "snapshot_mode never (a WORKLOAD choice, not a default)"
   echo "conduit_connectors $(grep -E 'conduit-connector-(postgres|s3|file|kafka|sdk) ' ../../go.mod | awk '{print $1"@"$2}' | tr '\n' ' ')"
   echo "kernel $(uname -r) cpus=$(nproc) mem_kb=$(awk '/MemTotal/{print $2}' /proc/meminfo)"
+  # df runs in a container: /var/lib/docker is root-only and run.sh is not.
+  echo "postgres_data docker volume cdcparity-pgdata on $(docker run --rm -v cdcparity-pgdata:/d alpine:3.20 df -P /d 2>/dev/null | awk 'NR==2{print $1" ("$2" KiB)"}' | grep . || echo unknown) (not tmpfs; emptied at each arm's start)"
   echo "disk ${BENCH_DISK:-unknown (run.sh invoked directly; run-aws.sh records the provisioned volume)}"
   echo "instance_type $(T=$(curl -s -m 2 -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' http://169.254.169.254/latest/api/token 2>/dev/null); curl -s -m 2 -H "X-aws-ec2-metadata-token: $T" http://169.254.169.254/latest/meta-data/instance-type 2>/dev/null || echo unknown)"
   for img in postgres:17 apache/kafka:4.0.0 quay.io/debezium/connect:3.2 alpine:3.20; do

@@ -29,7 +29,7 @@ finding. See ../README.md, "The ceiling rule".
 Without a `loader-ceiling` arm in the given directories no ceiling is known,
 and the verdict is UNQUALIFIED — not admissible.
 """
-import csv, glob, gzip, re, statistics, sys, os
+import csv, glob, gzip, re, statistics, sys, os, zlib
 
 PAIRS = {  # arm -> its Kafka Connect counterpart
     "conduit": "connect", "conduit-aa": "connect",
@@ -114,15 +114,7 @@ def loader_health(dirs):
                 continue
             text = ""
             for path in glob.glob(os.path.join(round_dir, "*", "infra_postgres.log*")):
-                try:
-                    if path.endswith(".gz"):
-                        with gzip.open(path, "rt", errors="replace") as f:
-                            text += f.read()
-                    else:
-                        with open(path, errors="replace") as f:
-                            text += f.read()
-                except OSError:
-                    continue
+                text += "".join(read_log_lines(path))
             lines = [ln for ln in text.splitlines() if ln.startswith("cdcparity-loader")]
             if not lines:
                 continue
@@ -142,15 +134,35 @@ def loader_health(dirs):
 
 DISK_FULL = "No space left on device"
 
+# Logs that could not be read to the end (a truncated .gz from an interrupted
+# collection, a permission error). A log the checks cannot read is a check
+# that did not run, so liveness fails on it rather than passing the round.
+UNREADABLE = []
+
+
+def read_log_lines(path):
+    """Every line of a captured log that can be read, recording the log in
+    UNREADABLE when it cannot be read to the end. Lines read before the
+    failure are kept: a truncated archive still says what it says."""
+    lines = []
+    try:
+        opener = gzip.open if path.endswith(".gz") else open
+        with opener(path, "rt", errors="replace") as f:
+            for ln in f:
+                lines.append(ln)
+    except (OSError, EOFError, zlib.error) as e:
+        UNREADABLE.append(f"{path} ({type(e).__name__})")
+    return lines
+
 
 def disk_full_rounds(dirs):
     """Measured rounds in which any captured log reports a full disk.
 
-    Every arm shares the instance's one volume. When it fills, Postgres
-    cannot extend a table, crashes and restarts, the loader's batches fail,
-    and the arm's count covers a window with an outage in it. Pass M
-    (2026-12-02) did exactly that in every Conduit file round once the volume
-    was no longer capped at 125 MB/s; the loader's UNDERRUN lines caught it,
+    When Postgres's storage fills, it cannot extend a table or write WAL,
+    PANICs and restarts, the loader's batches fail, and the arm's count covers
+    a window with an outage in it. Pass M (2026-12-02) did exactly that in
+    every Conduit file round: Postgres data was on tmpfs, and the WAL kept for
+    the lagging slot filled it. The loader's UNDERRUN lines caught it,
     but only as a side effect, and a sink that hits ENOSPC with the loader
     still healthy would not be caught at all. So this reads every log the
     round captured, not only the loader's.
@@ -161,14 +173,9 @@ def disk_full_rounds(dirs):
             if not os.path.isdir(round_dir) or os.path.basename(round_dir).startswith("warmup"):
                 continue
             for path in glob.glob(os.path.join(round_dir, "**", "*.log*"), recursive=True):
-                try:
-                    opener = gzip.open if path.endswith(".gz") else open
-                    with opener(path, "rt", errors="replace") as f:
-                        if any(DISK_FULL in ln for ln in f):
-                            found.append(os.path.basename(round_dir))
-                            break
-                except OSError:
-                    continue
+                if any(DISK_FULL in ln for ln in read_log_lines(path)):
+                    found.append(os.path.basename(round_dir))
+                    break
     return found
 
 
@@ -323,11 +330,18 @@ def main(dirs):
                         f"it could not deliver the offered load, so those rounds measured the "
                         f"loader and not the arm.")
     full = disk_full_rounds(dirs)
+    if UNREADABLE:
+        shown = sorted(set(UNREADABLE))
+        liveness.append(f"{len(shown)} captured log(s) could not be read to the end "
+                        f"({'; '.join(shown[:3])}{'; ...' if len(shown) > 3 else ''}), so the "
+                        f"loader and disk-full checks did not see all of them. Re-collect "
+                        f"the results before reading any number.")
     if full:
         liveness.append(f"the disk filled (`{DISK_FULL}`) in {len(full)} round(s) "
                         f"({', '.join(full[:4])}{', ...' if len(full) > 4 else ''}): "
                         f"Postgres or a sink failed mid-window, so those counts include an "
-                        f"outage. Raise TF_VAR_disk_size_gb and measure again.")
+                        f"outage. Find what filled (EBS volume, a tmpfs, /dev/shm) before "
+                        f"measuring again.")
     for label, achieved, target in shortfalls:
         liveness.append(f"`{label}`: the loader delivered {achieved:,}/s against a target of "
                         f"{target:,}/s ({100 * achieved / target:.1f}%), so that round was starved.")

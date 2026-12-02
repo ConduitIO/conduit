@@ -150,8 +150,9 @@ tests:
         # out_{N-1}.txt are the N-way Conduit and Connect sinks.
         #
         # File-sink arms only: the Postgres-destination arms write to
-        # bench_dest_i, which starts empty on every run (Postgres data is on
-        # tmpfs, so each arm gets a fresh database) and needs no reset.
+        # bench_dest_i, which starts empty on every run (the Postgres container
+        # empties its data volume at start, so each arm gets a fresh database)
+        # and needs no reset.
         - name: reset-sink
           container: cdcparity-counter
           tools:
