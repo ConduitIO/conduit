@@ -22,15 +22,17 @@ source ack backlog full: pipeline running at the connector's ack rate
 ### Diagnosis
 
 The source plugin's `Ack` costs more per position than the rest of the pipeline. For the Postgres source, every position
-carries the schema history of every table it has seen (`conduit-connector-postgres#482`). Connector releases before
-`conduit-connector-postgres#483` decode that history on every ack, so the more tables a pipeline has, the slower each
-ack is. From the first release that includes #483, an ack scans the position without decoding the history, except while
-a schema-drift halt is pending. That is about 4x cheaper at 50 tables (26.8 µs against 117.5 µs), but the scan still
-reads every byte, so the cost still grows with the position's size until #482 is fixed.
+carries an entry for every table it has seen. Connector releases before `conduit-connector-postgres#483` decode that
+history on every ack, so the more tables a pipeline has, the slower each ack is. From the first release that includes
+that change, an ack scans the position without decoding the history, except while a schema-drift halt is pending. The scan
+still reads every byte, so the cost grows with the position's size. From connector v0.24.0 (position version 6,
+`conduit-connector-postgres#482`) the entry is one 16-character hash per table, about half the size it was.
 
 Check `conduit_source_position_bytes_max` for that source. Memory held by a full backlog is about that number times
-40,000. For a Postgres source with many tables, this can reach hundreds of MiB (about 290 MiB at 50 tables), which is
-expected until #482 is fixed.
+40,000. For a Postgres source on v0.24.0 or later that is about 3.6 KB per position and 138 MiB at 50 tables, and about
+14 KB and 544 MiB at 200 tables; it still grows with the table count. On v0.23.x and earlier it was about twice that
+(about 290 MiB at 50 tables). The first run after upgrading to v0.24.0 can be larger, because positions written by
+earlier releases keep their longer entries until each table has been seen again.
 
 ### Alerts
 
@@ -63,7 +65,8 @@ Pair the second rule with the pipeline's own throughput: a full backlog with no 
 ### Remediation
 
 - Do not raise anything to work around it. The bound is what keeps the process alive.
-- Fewer tables per Postgres pipeline means smaller positions and cheaper acks, until #482 is fixed.
+- Fewer tables per Postgres pipeline means smaller positions and cheaper acks. Postgres connector v0.24.0 or later
+  halves the position size.
 - If the backlog stays full while throughput falls to zero, the plugin has stopped taking acks. See the next
   section.
 

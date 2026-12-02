@@ -341,9 +341,11 @@ wait just makes the loader's first writes captured rather than wasted.
 
 Every arm above gives each table its own source, so each source's positions
 describe one table. That hides a cost that grows with the table count. A
-Postgres CDC position carries the full `SchemaHistory`, the column-set versions
-of every table the source captures (`ConduitIO/conduit-connector-postgres#482`): about
-216 B per position at 1 table and about 7.5 KB at 50. The bounded source ack
+Postgres CDC position carries an entry for every table the source captures:
+up to connector v0.23.x the full `SchemaHistory`, about 216 B per position at
+1 table and about 7.5 KB at 50; from v0.24.0 (position version 6,
+`ConduitIO/conduit-connector-postgres#482`) one short hash per table, about
+137 B at 1 table and 3.6 KB at 50. The bounded source ack
 backlog (#3446, PR #3448) bounds the number of positions held, not their bytes,
 and every ack parses one. So a source over many tables holds and parses much
 more per in-flight record than any one-table arm shows.
