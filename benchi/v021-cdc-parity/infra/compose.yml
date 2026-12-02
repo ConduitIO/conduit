@@ -1,9 +1,18 @@
 # Shared infrastructure for every arm, brought up fresh by benchi on each run.
 #
 #   postgres  — the source DB. wal_level=logical is required by all three CDC
-#               systems; data lives on tmpfs so each arm starts from a clean
-#               table and no volume is left behind (same rationale as
-#               conduit-connector-postgres/benchi/destination-exec-mode).
+#               systems. Data lives on the named volume cdcparity-pgdata, on
+#               the instance's EBS root volume, and the container empties it
+#               before initdb, so each arm starts from a clean table. Until
+#               2026-12-02 it lived on tmpfs, which is RAM capped at half the
+#               instance's memory (about 31 GB on c6i.8xlarge): a CDC arm that
+#               falls behind keeps the WAL it has not confirmed, and Conduit,
+#               which confirms only after its destination wrote (invariant 1),
+#               filled it in every file round of pass M. Postgres then PANICked
+#               with "No space left on device" mid-window. Debezium confirms
+#               once a change reaches Kafka, so Connect's backlog sat in Kafka
+#               on disk and never hit the limit; the asymmetry was the
+#               harness's, not either tool's.
 #   loader    — the SAME record generator for every arm: it writes a fixed-rate
 #               INSERT/UPDATE/DELETE mix into bench_source (see ../loader).
 #   minio     — the S3-compatible object store the S3-destination arms
@@ -31,6 +40,15 @@ services:
       POSTGRES_USER: bench
       POSTGRES_PASSWORD: bench
       POSTGRES_DB: bench
+    # Empty the data directory first: the volume outlives the container, and
+    # an arm that found the previous arm's cluster would skip init.sql and
+    # start from its tables and slots. Then hand over to the image's own
+    # entrypoint unchanged.
+    entrypoint:
+      - sh
+      - -c
+      - rm -rf /var/lib/postgresql/data/* /var/lib/postgresql/data/.[!.]* && exec docker-entrypoint.sh "$$@"
+      - postgres-entrypoint
     command:
       - postgres
       - -c
@@ -41,8 +59,7 @@ services:
       - max_wal_senders=10
     volumes:
       - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
-    tmpfs:
-      - /var/lib/postgresql/data
+      - cdcparity-pgdata:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "bench", "-d", "bench"]
       interval: 1s
@@ -151,6 +168,8 @@ services:
 
 volumes:
   cdcparity-sink:
+    external: true
+  cdcparity-pgdata:
     external: true
 
 networks:

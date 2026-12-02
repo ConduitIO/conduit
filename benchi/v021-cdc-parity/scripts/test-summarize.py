@@ -162,6 +162,22 @@ if UNQUAL not in p.stdout or "r2-conduit" not in p.stdout or "disk filled" not i
     fail("a round whose sink log reports 'No space left on device' did not disqualify the run: %s"
          % p.stdout[:300])
 
+# A truncated .gz log (an interrupted collection) must not crash the summary.
+with tempfile.TemporaryDirectory() as d:
+    with open(os.path.join(d, "runs.csv"), "w") as f:
+        f.write(clean)
+    sub = os.path.join(d, "r1-conduit", "cdc-parity_x")
+    os.makedirs(sub, exist_ok=True)
+    import gzip as _gz, io as _io
+    buf = _io.BytesIO()
+    with _gz.GzipFile(fileobj=buf, mode="wb") as g:
+        g.write(loader_log(20000, 20000).encode() * 50)
+    with open(os.path.join(sub, "infra_postgres.log.gz"), "wb") as f:
+        f.write(buf.getvalue()[: len(buf.getvalue()) // 2])
+    p = subprocess.run([sys.executable, SUMMARIZE, d], capture_output=True, text=True)
+if p.returncode != 0 and "Traceback" in p.stderr:
+    fail("a truncated .gz log crashed summarize.py: %s" % p.stderr.strip().splitlines()[-1])
+
 # And a healthy run passes, so the gate is not simply always red.
 p = run(clean, loader=loader_log(20000, 20000), rounds=["r1-conduit", "r2-conduit", "r3-conduit"])
 if HDR_OK not in p.stdout:

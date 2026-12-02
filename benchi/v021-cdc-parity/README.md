@@ -425,11 +425,21 @@ instance's sustained limit. The `disk` line in `environment.txt` records what
 was provisioned. An arm whose `iostat.txt` write rate sits at that throughput
 is disk-bound, whatever the ratio says.
 
-The volume is 200 GiB. At 50 GiB, pass M (2026-12-02) filled it near the end
-of every Conduit file round once throughput was no longer capped: Postgres
-logged `No space left on device`, crashed and restarted mid-window.
-`scripts/summarize.py` now disqualifies any round whose captured logs contain
-that line.
+The volume is 200 GiB, and the source Postgres keeps its data on it (the
+`cdcparity-pgdata` Docker volume). Before 2026-12-02 Postgres used tmpfs, RAM
+capped at half the instance's memory. Pass M's Conduit file rounds filled that
+tmpfs, not the EBS volume: an arm that reads slower than the offered load
+leaves WAL unconfirmed, Postgres must keep it, and Conduit confirms only after
+its destination wrote (invariant 1), so its backlog stays in Postgres. Postgres
+logged `No space left on device`, PANICked and restarted mid-window. An earlier
+note here blamed the 50 GiB EBS volume; that was wrong, and the rerun on 200
+GiB failed the same way. Debezium confirms once a change reaches Kafka, so
+Connect's backlog sat in Kafka on disk. With Postgres on disk both backlogs
+live on the same volume. Postgres also now pays for real WAL fsyncs, so runs
+from before and after this change are not comparable; the loader ceiling is
+measured again in every pass. MinIO (the S3 arms) still uses tmpfs.
+`scripts/summarize.py` disqualifies any round whose captured logs contain `No
+space left on device`, whatever filled.
 
 Re-create a kept instance (`--keep`) from before this change rather than
 re-applying onto it: terraform then modifies the volume in place, it runs at an

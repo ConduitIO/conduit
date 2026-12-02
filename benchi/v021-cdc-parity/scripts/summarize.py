@@ -29,7 +29,7 @@ finding. See ../README.md, "The ceiling rule".
 Without a `loader-ceiling` arm in the given directories no ceiling is known,
 and the verdict is UNQUALIFIED — not admissible.
 """
-import csv, glob, gzip, re, statistics, sys, os
+import csv, glob, gzip, re, statistics, sys, os, zlib
 
 PAIRS = {  # arm -> its Kafka Connect counterpart
     "conduit": "connect", "conduit-aa": "connect",
@@ -121,7 +121,7 @@ def loader_health(dirs):
                     else:
                         with open(path, errors="replace") as f:
                             text += f.read()
-                except OSError:
+                except (OSError, EOFError, zlib.error):  # a truncated .gz is unreadable, not a reason to crash
                     continue
             lines = [ln for ln in text.splitlines() if ln.startswith("cdcparity-loader")]
             if not lines:
@@ -146,11 +146,11 @@ DISK_FULL = "No space left on device"
 def disk_full_rounds(dirs):
     """Measured rounds in which any captured log reports a full disk.
 
-    Every arm shares the instance's one volume. When it fills, Postgres
-    cannot extend a table, crashes and restarts, the loader's batches fail,
-    and the arm's count covers a window with an outage in it. Pass M
-    (2026-12-02) did exactly that in every Conduit file round once the volume
-    was no longer capped at 125 MB/s; the loader's UNDERRUN lines caught it,
+    When Postgres's storage fills, it cannot extend a table or write WAL,
+    PANICs and restarts, the loader's batches fail, and the arm's count covers
+    a window with an outage in it. Pass M (2026-12-02) did exactly that in
+    every Conduit file round: Postgres data was on tmpfs, and the WAL kept for
+    the lagging slot filled it. The loader's UNDERRUN lines caught it,
     but only as a side effect, and a sink that hits ENOSPC with the loader
     still healthy would not be caught at all. So this reads every log the
     round captured, not only the loader's.
@@ -167,7 +167,7 @@ def disk_full_rounds(dirs):
                         if any(DISK_FULL in ln for ln in f):
                             found.append(os.path.basename(round_dir))
                             break
-                except OSError:
+                except (OSError, EOFError, zlib.error):
                     continue
     return found
 
@@ -327,7 +327,8 @@ def main(dirs):
         liveness.append(f"the disk filled (`{DISK_FULL}`) in {len(full)} round(s) "
                         f"({', '.join(full[:4])}{', ...' if len(full) > 4 else ''}): "
                         f"Postgres or a sink failed mid-window, so those counts include an "
-                        f"outage. Raise TF_VAR_disk_size_gb and measure again.")
+                        f"outage. Find what filled (EBS volume, a tmpfs, /dev/shm) before "
+                        f"measuring again.")
     for label, achieved, target in shortfalls:
         liveness.append(f"`{label}`: the loader delivered {achieved:,}/s against a target of "
                         f"{target:,}/s ({100 * achieved / target:.1f}%), so that round was starved.")
