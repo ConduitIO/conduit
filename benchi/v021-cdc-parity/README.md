@@ -400,6 +400,42 @@ The only free Postgres inputs are `sql_select` (a snapshot SELECT) and
 equivalence rule. The config is kept so anyone with an Enterprise license can
 run the arm; on the free edition it is documented as blocked, not faked.
 
+## The disk limit
+
+Every arm writes to the instance's one gp3 root volume: the file
+destinations, MinIO for the S3 arms, Postgres and Kafka. Until 2026-12-02 the
+volume was provisioned at the gp3 floor, 125 MiB/s and 3000 IOPS, and the file
+arms reached it. Conduit's file arm sat at 124-126 MB/s for its whole measured
+window at 1 table and at 50 (`iostat.txt` in the pass L and 50-table capacity
+runs). A file-arm ratio from those runs compares bytes per record against the
+disk, not engine throughput, and S3-arm ratios may be affected the same way.
+Do not quote the file or S3 ratios from runs before that date.
+
+The volume now takes the instance type's sustained EBS limit, capped at the
+gp3 maximum (2000 MiB/s and 80000 IOPS since September 2025, and at most 500
+IOPS per GiB of volume). gp3 throughput is in MiB/s and the instance limit in
+decimal MB/s, so the limit is converted: `c6i.8xlarge` (sustained 1250 MB/s,
+40000 IOPS) gets 1192 MiB/s and 40000 IOPS on the 200 GiB volume;
+`c6i.2xlarge` (sustained 312.5 MB/s, 12000 IOPS, burst 1250 MB/s for 30
+minutes a day) gets 298 MiB/s and 12000 IOPS. It is never set above the
+sustained figure: a volume the instance can feed only in a burst gives a limit
+that drops partway through a run. `TF_VAR_disk_throughput_mibps` and
+`TF_VAR_disk_iops` override it, and terraform refuses a value above the
+instance's sustained limit. The `disk` line in `environment.txt` records what
+was provisioned. An arm whose `iostat.txt` write rate sits at that throughput
+is disk-bound, whatever the ratio says.
+
+The volume is 200 GiB. At 50 GiB, pass M (2026-12-02) filled it near the end
+of every Conduit file round once throughput was no longer capped: Postgres
+logged `No space left on device`, crashed and restarted mid-window.
+`scripts/summarize.py` now disqualifies any round whose captured logs contain
+that line.
+
+Re-create a kept instance (`--keep`) from before this change rather than
+re-applying onto it: terraform then modifies the volume in place, it runs at an
+intermediate speed until the modification finishes, and the `disk` line
+records the target, not what the volume delivered.
+
 ## Metric
 
 Ground truth is what the sink wrote, not any system's metrics. Per destination

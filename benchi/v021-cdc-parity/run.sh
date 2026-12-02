@@ -226,6 +226,7 @@ echo "==> recording environment"
   echo "snapshot_mode never (a WORKLOAD choice, not a default)"
   echo "conduit_connectors $(grep -E 'conduit-connector-(postgres|s3|file|kafka|sdk) ' ../../go.mod | awk '{print $1"@"$2}' | tr '\n' ' ')"
   echo "kernel $(uname -r) cpus=$(nproc) mem_kb=$(awk '/MemTotal/{print $2}' /proc/meminfo)"
+  echo "disk ${BENCH_DISK:-unknown (run.sh invoked directly; run-aws.sh records the provisioned volume)}"
   echo "instance_type $(T=$(curl -s -m 2 -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' http://169.254.169.254/latest/api/token 2>/dev/null); curl -s -m 2 -H "X-aws-ec2-metadata-token: $T" http://169.254.169.254/latest/meta-data/instance-type 2>/dev/null || echo unknown)"
   for img in postgres:17 apache/kafka:4.0.0 quay.io/debezium/connect:3.2 alpine:3.20; do
     docker pull -q "$img" >/dev/null 2>&1 || true

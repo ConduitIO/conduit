@@ -144,6 +144,24 @@ p = run(clean, loader="cdcparity-loader    | loader: UNDERRUN offered 120000 ach
 if UNQUAL not in p.stdout or "UNDERRUN" not in p.stdout:
     fail("an UNDERRUN line from the loader did not disqualify the run")
 
+# A full disk disqualifies the run even when the loader never complained:
+# the line can come from any container's log, here a sink's, not the loader's.
+# Pass M (2026-12-02) filled its 50 GB volume in every Conduit file round.
+with tempfile.TemporaryDirectory() as d:
+    with open(os.path.join(d, "runs.csv"), "w") as f:
+        f.write(clean)
+    for label in ["r1-conduit", "r2-conduit", "r3-conduit"]:
+        sub = os.path.join(d, label, "cdc-parity_x")
+        os.makedirs(sub, exist_ok=True)
+        with open(os.path.join(sub, "infra_postgres.log"), "w") as f:
+            f.write(loader_log(20000, 20000))
+    with open(os.path.join(d, "r2-conduit", "cdc-parity_x", "tool_conduit.log"), "w") as f:
+        f.write("conduit | write /sink/out.txt: No space left on device\n")
+    p = subprocess.run([sys.executable, SUMMARIZE, d], capture_output=True, text=True)
+if UNQUAL not in p.stdout or "r2-conduit" not in p.stdout or "disk filled" not in p.stdout:
+    fail("a round whose sink log reports 'No space left on device' did not disqualify the run: %s"
+         % p.stdout[:300])
+
 # And a healthy run passes, so the gate is not simply always red.
 p = run(clean, loader=loader_log(20000, 20000), rounds=["r1-conduit", "r2-conduit", "r3-conduit"])
 if HDR_OK not in p.stdout:

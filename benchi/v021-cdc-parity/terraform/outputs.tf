@@ -18,3 +18,8 @@ output "ssh_command" {
   description = "One-liner to SSH into the instance."
   value       = "ssh -i ${path.module}/.ssh/conduit-bench.pem ubuntu@${aws_instance.bench.public_ip}"
 }
+
+output "disk" {
+  description = "Root volume as provisioned, recorded in environment.txt."
+  value       = "gp3 throughput_mibps=${local.disk_throughput_mibps} iops=${local.disk_iops} size_gb=${var.disk_size_gb} instance_ebs_baseline_mbps=${local.instance_ebs_mbps}"
+}
