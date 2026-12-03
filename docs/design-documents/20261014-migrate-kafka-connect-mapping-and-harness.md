@@ -1,5 +1,7 @@
 # `migrate kafka-connect` v1: per-key mapping tables, report contract, harness corpus, MCP parity and lane plan
 
+> Drift status (2026-12-03): drift found — see "Drift check (2026-12-03)" at the end.
+
 ## Summary
 
 `20261012-migrate-kafka-connect.md` (#3026, merged) is the design for `conduit migrate kafka-connect`,
@@ -1225,3 +1227,228 @@ Recommendations are in bold. These need DeVaris before the PR leaves draft.
 - Open drafts this document reads: #3034 (certification gaps), #3038 (Kafka mirror passthrough),
   #3040 (MySQL type semantics), #2963 (registry tier)
 - KIP-1188: <https://cwiki.apache.org/confluence/x/2IkvFg>
+
+## Drift check (2026-12-03)
+
+Status: drift found
+
+Scope: the JDBC source, JDBC sink and Elasticsearch/OpenSearch sink parts, plus the shared parts of the document
+they depend on (rule data layout, per-code acceptance, harness and certification, error-tolerance mapping). The
+Debezium MySQL part landed in #3506 (merged 2026-12-03; follow-up #3527 is open) and is not re-audited here.
+
+Checked against `ConduitIO/conduit` `origin/main` at `160fdf6f` (2026-12-03), and `origin/main` of
+`conduit-connector-postgres` (`7a4b303`, v0.24.1), `conduit-connector-mysql` (`b08574f`, v0.6.0),
+`conduit-connector-elasticsearch` (`816db9f`, v0.6.1) and `conduit-connector-kafka` (`b822ba0`, v0.18.0). Commands
+used were `git grep`, `git show origin/main:<path>` and `gh pr view` / `gh issue view`. No server was started: no
+Elasticsearch, Postgres, MySQL or Kafka Connect behavior was run, and no Kafka Connect documentation was fetched.
+
+### What landed and what did not
+
+- Landed in `pkg/kcmigrate`: types, parsers, rule engine, shared and worker rules, MirrorMaker, Debezium Postgres
+  (#3188), S3 sink (#3181), Debezium MySQL (#3506), SMT framework (#3346), `kc lint` and `kc diff` (#3507), and the
+  three MCP tools (`cmd/conduit/internal/mcp/tools_kc.go`).
+- **Not landed: JDBC source, JDBC sink, Elasticsearch/OpenSearch rule files.** `pkg/kcmigrate/rules/data/` holds
+  `debezium-mysql`, `debezium-postgres`, `mirror-{source,checkpoint,heartbeat}`, `s3-sink`, `shared` and `worker`
+  only. Those three classes still report `kc.connector_class_unsupported`. `tests/migrate/corpus/` already has
+  three `jdbc-sink` cases and one `elasticsearch-sink` case (their `expect` blocks describe rows that do not exist
+  yet, so they are pending, `tests/migrate/harness/readiness.go:41-42`), and `corpus/coverage.yaml` lists
+  `jdbc-source` as `run: none`. Lane plan PRs 6 (JDBC source half), 7 and 9 are still open work.
+- `ROADMAP.md:410-414` moves these rules to v0.23. #3006 (the JDBC lane) was closed `NOT_PLANNED` on 2026-11-17 as
+  a tracker; #3007 (Elasticsearch/OpenSearch) is open; #3010 and #3003 are closed; #3101 (JDBC sink parity matrix)
+  is still an open draft.
+
+### Changed premises
+
+**1. Rule file format (needs amendment).** The sketch under _Rule data_ uses `role: source`. The implemented format
+(`pkg/kcmigrate/rules/file.go:54-80`) uses `scope: source|sink|shared|worker`, and adds `notes:` (connector-level
+notes with `code`, `blocking`, `reason`, `fix`) and `finish:` (finisher actions). The JDBC and Elasticsearch files
+must follow the implemented format. Every sink file carries `- {kind: sink-consumer-defaults}` under `finish:`
+(`pkg/kcmigrate/emit/finish.go:51`, `pkg/kcmigrate/rules/data/s3-sink.yaml`). The doc's `requires` gate was not built
+as a rule field; its job is done by the code `kc.target_capability_missing`
+(`pkg/kcmigrate/codes.go:117`). Amendment: wherever a row below says "requires capability X", read "emits blocking
+`kc.target_capability_missing` until the connector spec lists X". Verdict: needs amendment (wording only).
+
+**2. Per-code acceptance (#3506) (needs amendment).** `--accept-gaps` no longer accepts every blocking note: the
+table `migrate.NamedAcceptanceRules` (`pkg/kcmigrate/migrate/run.go:487`) holds one entry,
+`debezium-mysql/notes/kc.output_shape_differs`, and `--accept-gap-code` names the codes to accept
+(`cmd/conduit/root/migrate/kafka_connect.go:53`). The summary text of this document ("`--accept-gaps` accepts
+blocking entries") is true only for entries not in that table. Under CLAUDE.md's rule that an opt-in flag is not a
+resolution for silent data change, these JDBC and Elasticsearch outcomes report a silent change of stored data, so
+each is added to the named table when its rule file lands:
+
+- JDBC sink: the `kc.default_differs` note for an absent `delete.enabled` (Conduit deletes rows Kafka Connect
+  kept), and `pk.mode=none` (rows Kafka Connect appended are overwritten).
+- Elasticsearch sink: `write.method` `insert` or absent (merge instead of replace, removed fields persist) and
+  `key.ignore` with a key converter that is not a string or primitive JSON (different document ids).
+- JDBC source: none by this rule; `kc.output_shape_differs` there is a format change that is visible, not a silent
+  coercion. Keep it on plain `--accept-gaps`, as decided in D1.
+
+The MCP tools still never accept gaps. Verdict: needs amendment.
+
+**3. JDBC sink, Postgres destination: dotted table names (needs amendment, blocking for the main use case).** The
+`table.name.format` row says `${topic}` is `translated` for `postgres`. The Postgres destination quotes the table
+as a single identifier (`conduit-connector-postgres` `destination.go:1608-1609`, `pgx.Identifier{name}.Sanitize()`),
+and the source does not accept schema-qualified names (issue `conduit-connector-postgres#277`, open, which
+#3353 handled for Debezium with the `pg-tables` emit kind, `pkg/kcmigrate/emit/kinds.go:47,567-670`). The Kafka
+source sets `opencdc.collection` to the topic name verbatim (`conduit-connector-kafka` `source.go:184`). A topic
+such as `server.public.orders`, the normal Debezium name, therefore writes to a table literally named
+`server.public.orders`, not to schema `public`. How Kafka Connect splits such a name is UNVERIFIED (not run, docs
+not fetched). Amendment, replacing the `table.name.format` row for `postgres`:
+
+| Upstream key | Status | Conduit | Notes |
+| --- | --- | --- | --- |
+| `table.name.format` (`postgres`) | `${topic}` T only when every literal entry of `topics` has no `.`; a dotted topic, a format that produces a dot, or `topics.regex`: U! | `table` template | Fix: add a `field.set` processor that sets `.Metadata."opencdc.collection"` to the bare table name, or create a table whose name contains the dots. The `postgres` destination does not split `schema.table` |
+
+The `mysql` destination splits `db.table` itself (`conduit-connector-mysql` `destination.go:1086`), and takes no
+`table` setting at all (its destination parameters are `dsn` and the SDK middleware, `connector.yaml`), which
+matches the existing "mysql takes `opencdc.collection` only" note. Whether its split matches Kafka Connect is
+UNVERIFIED. The same dot rule applies to the JDBC source: `table.whitelist`/`table.include.list` for Postgres goes
+through `pg-tables`, not through the plain `tables` list, and the `topic.prefix` row ("table name without schema")
+is unchanged.
+
+**4. JDBC sink: "Neither destination retries inside `Write`" (needs amendment).** The Postgres destination now
+retries a failed `Write` internally up to three times (`maxWriteRetries = 3`, `destination.go:430`; `prepareRetry`,
+`destination.go:363-428`), for stale prepared statements, a schema fingerprint change and a batch that could not be
+sent. It does not retry general transient errors, and it does not honor `max.retries` or `retry.backoff.ms`. The
+MySQL destination rolls back and returns the error. Amendment to the row: "Non-blocking. The `postgres` destination
+retries a batch up to three times for schema changes and unsent batches only; any other error stops the pipeline
+and recovery restarts it. `max.retries` and `retry.backoff.ms` have no counterpart". Status stays `A`.
+
+**5. JDBC sink: MySQL delete without a primary key (needs amendment).** The `delete.enabled` row says "Both
+destinations delete unconditionally". The MySQL destination refuses a delete on a table with no primary key with
+`mysql.destination.delete_without_primary_key` (`destination.go:515-526`), a fail-closed outcome that is better than
+Kafka Connect. Amendment: the note names this, and the `fix` for `mysql` mentions it.
+
+**6. JDBC source: versions and the polling premise (holds, wording).** The row cites `builtin:postgres` v0.14.2;
+`go.mod:18` pins v0.24.1. `cdcMode` is still `auto|logrepl` (`source/config.go:39-47`) and `auto` still means
+logical replication (`source.go:138-146`, a `fallthrough` with a TODO). The doc comment on `CDCModeAuto`
+(`source/config.go:42-43`) says it "falls back to long polling"; that comment is stale and must not be cited. D2
+holds. MySQL source settings used by the row (`dsn`, `tables`, `snapshot.enabled`, `snapshot.fetchSize`) all exist
+in v0.6.0 (`connector.yaml`). Two MySQL changes do not alter the mapping: `cdc.allowUnverifiedServer` and the
+refusal to resume from another server's position (#262), and `snapshot.unsafe`. Both apply after the first start, and
+a JDBC migration always re-snapshots.
+
+**7. Elasticsearch sink: `bulkSize` and `retries` (holds, wording).** `bulkSize` is no longer a no-op: it is a
+deprecated alias for `sdk.batch.size`, applied when set (`destination/config.go`, `resolveDeprecatedBulkSize`).
+`retries` is still never read in the destination write path (`Retries` appears only at `destination/config.go:65`
+and in the source), and `Write` carries `// todo return retries` (`destination/destination.go`). #155 is an
+Elasticsearch connector issue (open in `ConduitIO/conduit-connector-elasticsearch`), not a `ConduitIO/conduit`
+issue: write "connector#155". `batch.size` still maps to `sdk.batch.size`, never to `bulkSize`. Add to the row:
+the destination batches by default (`sdk.batch.size` 1000, `sdk.batch.delay` 1s, one `_bulk` request per batch,
+connector README _Delivery semantics_, PR #176), so a `batch.size` that is absent in the Kafka Connect config is
+still a connector-level default. The Kafka Connect default for `batch.size` is UNVERIFIED.
+
+**8. Elasticsearch sink: `behavior.on.malformed.documents` and `drop.invalid.message` (needs amendment).** The
+rows map `warn`/`ignore`/`true` to `dead-letter-queue` as `approximated`, gated on a capability `bulk-item-nack`.
+That capability does not exist: `Write` stops at the first failed bulk item and returns `n`, so the SDK acks
+`records[:n]` and nacks the failed record **and every record after it, including ones Elasticsearch stored**
+(`destination/destination.go` `Write`, connector README _Delivery semantics_). With a DLQ configured the whole tail
+goes to the DLQ and counts against the nack threshold. Kafka Connect `warn`/`ignore` skips only the bad document
+(UNVERIFIED, docs not fetched). Nothing is lost, but a DLQ full of good documents is not the same behavior, and one
+bad document can degrade a pipeline early. Amendment, replacing both rows:
+
+| Upstream key | Status | Conduit | Notes |
+| --- | --- | --- | --- |
+| `behavior.on.malformed.documents` | `fail` T; `warn`, `ignore`: A! with `kc.target_capability_missing` | none | Reason: a rejected item sends the rest of its batch to the DLQ too. Unblocks to `A` when the connector nacks per item |
+| `drop.invalid.message` | `false` T; `true` A! with the same note | none | Same |
+
+With the default DLQ (window 1, threshold 0) a rejected item stops the pipeline: a nack at threshold 0 is returned
+as a recoverable error unless its code is on the engine-fatal list, which holds only `processor.panic`
+(`pkg/lifecycle/enginefatal/enginefatal.go`, #3486), so `Recovering` replays the same batch. Per-item nack in the
+connector is a Tier 1 change in another repository and is not part of this lane's estimate.
+
+**9. Elasticsearch sink: null values, ids, OpenSearch (holds).** `behavior.on.null.values` stays `A!`: the Kafka
+source emits every record as a create (`NewRecordCreate`, `conduit-connector-kafka` `source.go:204`) and never as a
+delete, and the destination upserts under the key with an empty payload, so a tombstone never deletes. The document
+id is the key bytes (`destination/destination.go`, `string(record.Key.Bytes())`); a keyless record becomes a create
+with a generated id, so a replay stores it twice. `doc_as_upsert` is used on every version client (`internal/
+elasticsearch/v5..v8/client.go`), so `write.method` as written is right. A 404 counts as success only for a delete
+(#154). There is no OpenSearch support: `git grep -i opensearch` finds only a design-doc mention, and `version`
+accepts 5, 6, 7 or 8 (`destination/config.go`), so the Aiven class stays `kc.connector_class_unsupported`. New
+destination settings exist that the table could mention but need no row: `APIKey`, `serviceToken`, `cloudID`.
+
+**10. Certification and harness (holds).** `tests/migrate/corpus/certification.yaml` lists `builtin:postgres
+>=0.16.0`, `mysql >=0.5.0`, `builtin:kafka >=0.14.0`, `builtin:s3 >=0.11.0` and `elasticsearch >=0.6.0`, all
+`certified`, so the JDBC and Elasticsearch families need no new entry. The `elasticsearch` entry claims `certified`
+while #3007 is open and OpenSearch is not covered: fine for rule 4 (it checks the plugin, not OpenSearch), but the
+per-connector guide must say Elasticsearch only. The harness corpus layout, rules 1-8 and the nightly index
+comparison are unchanged by anything above.
+
+**11. JDBC sink destination data-integrity items (improved, holds).** The sink path items in
+`docs/catalog/v0.21-certification-gaps.md` moved: `conduit-connector-postgres#415` and `conduit-connector-mysql#193`
+are merged, `postgres#367` and `conduit#3100` are closed, and the Postgres destination now decodes numbers exactly
+(`destination.go:1646-1650`, `UseNumber`), although `postgres#402` is still open (stale: the code is fixed).
+`postgres#386` is open: a primary-key-changing UPDATE leaves the old row. That is a real divergence on the
+`pk.mode=record_key` upsert row; whether Kafka Connect behaves the same is UNVERIFIED. Amendment: add a
+non-blocking `kc.delivery_semantics_differ` note on `insert.mode=upsert`:
+"a record whose key changes leaves the old row; Kafka Connect behavior unverified", and keep the pipeline running
+only if the owner accepts it. Because the CLAUDE.md rule forbids "documented limitation" for a gap that leaves wrong
+rows behind, #386 must be fixed or the row must be blocking before the JDBC sink rule file merges. This is the one
+item that could change the lane plan; DeVaris decides.
+
+### Changes that do not affect these families
+
+Checked and found not to matter here: arch-v2 shared DLQ (#3508: the JDBC and Elasticsearch pipelines have one
+source, so window and threshold are unchanged; the doc's `errors.*` rows only name `dead-letter-queue`); durable
+state commits (#3485), source ack byte cap (#3471), bounded processor teardown (#3483), recovery bound (#3521, open),
+engine-fatal list (#3486; `processor.timeout` #3487 is still open and not on the list), `debezium.encode` (#3183,
+only the Debezium families use it; D1 for JDBC source is unchanged because it emits a Debezium envelope, not flat
+rows), protocol v2 deprecation (#3505; the emitted connectors are on the swept v3 releases), the classic-engine
+schedule (v0.24 flip, v0.25 delete: a migrated pipeline carries no engine setting), Postgres v0.24.1 position
+envelopes and the MySQL v3/v4 envelopes (offset import is Postgres-only and JDBC offsets are never imported).
+
+### UNVERIFIED
+
+- Every Kafka Connect and Confluent JDBC/Elasticsearch sink key, default and behavior in the tables: no upstream
+  documentation was fetched in this check, including the batch defaults, `${topic}` splitting on dots, upsert
+  behavior on a key change, `behavior.on.malformed.documents` semantics and tombstone handling.
+- OpenSearch compatibility of the Elasticsearch connector; Elasticsearch bulk behavior against a live cluster.
+- MySQL destination handling of a dotted collection against Kafka Connect's split.
+- The Debezium and Confluent upstream versions pinned by the doc (JDBC 10.9.x, ES 15.0.0 in the corpus case).
+- Whether the open `kcmigrate`-drift snapshots exist for these classes: they do not (`rules/upstream/` holds only
+  `shared` and `mirror-source`).
+
+### Overall verdict
+
+Needs amendment. No redesign. The mapping approach, the rule data format, the harness and the report contract
+hold. The amendments above (items 1 to 5, 8, 11) change rows or add notes and must be folded into the three rule
+files; item 3 (dotted topics on the Postgres destination) and item 11 (`postgres#386`) can change a row from
+translated to blocking and need DeVaris's call before the JDBC sink PR merges. The JDBC source, JDBC sink and
+Elasticsearch rule files do not exist yet, so none of this is a break in shipped behavior.
+
+## Effort estimate (2026-12-03)
+
+Unit: agent-days (one agent session day of build, test and docs, plus review and fix turns). Calibrated on the
+landed S3 sink (#3181) and Debezium MySQL (#3506) rule PRs. Review round = fresh-context review plus fixes. Tier 2
+PRs get 2 rounds at 0.4; Tier 1 PRs get 2 to 4 rounds at 0.9 (review 0.5, fix and retest 0.4).
+
+| # | PR | Scope | Tier | Arithmetic | Days |
+| --- | --- | --- | --- | --- | --- |
+| A | `feat(kcmigrate): JDBC sink rules` | `jdbc-sink.yaml` (~45 rows with `values` for `insert.mode` and `pk.mode`), new `pg-sink-table` emit kind for the dotted-topic rule, `delete.enabled` note, corpus: 3 existing cases made real plus 3 new, goldens | 2 | build 1.5 + tests and goldens 0.75 + docs 0.25 + 2 x 0.4 | 3.3 |
+| B | `feat(kcmigrate): JDBC source rules` | `jdbc-source.yaml` (~40 rows), `mode` and `query` blocking, `pg-tables` reuse, MySQL path, D1 note, new `jdbc-source` corpus family and `coverage.yaml` entry | 2 | build 1.25 + tests 0.75 + docs 0.2 + 2 x 0.4 | 3.0 |
+| C | `feat(kcmigrate): Elasticsearch sink rules` | `elasticsearch-sink.yaml` (~35 rows), `kc.target_capability_missing` rows, `connection.url` plus `version` variable, OpenSearch class stays unsupported, corpus 1 existing plus 2 new | 2 | build 1.0 + tests 0.6 + docs 0.2 + 2 x 0.4 | 2.6 |
+| D | `feat(migrate): name-accepted gaps for the JDBC sink and Elasticsearch notes` | extend `NamedAcceptanceRules`, tests for `--accept-gaps` alone exit 2 and named acceptance exit 0 for each added rule; touches what lets a blocking pipeline run, so a failure-mode paragraph is in the PR | 2 | build 0.4 + tests 0.4 + docs 0.1 + 2 x 0.3 | 1.5 |
+| E | `docs: per-connector guides and error-code reference for the JDBC and Elasticsearch families` | generated mapping pages, `llms.txt`, changelog, runbook lines | 3 | build 0.6 + review 1 x 0.2 | 0.8 |
+| | **Total in scope** | | | 3.3 + 3.0 + 2.6 + 1.5 + 0.8 | **11.2** |
+
+Optional, not in the total:
+
+| PR | Scope | Tier | Arithmetic | Days |
+| --- | --- | --- | --- | --- |
+| F | Compose oracle for `jdbc-sink` (Postgres, Kafka Connect JDBC sink) and `elasticsearch-sink`, `explained.yaml`, nightly only | 2 | build 2.0 + fixtures and tests 1.0 + 2 x 0.4 | 3.8 |
+| G | `conduit-connector-elasticsearch`: per-item nack so `warn`/`ignore` become `approximated` (separate repository) | **1** | build 1.5 + chaos and tests 1.0 + docs 0.3 + 3 rounds x 0.9 | 5.5 |
+| H | `conduit-connector-postgres#386`: fix primary-key-changing UPDATE (needs the old key from the source) | **1** | build 1.5 + chaos and upgrade tests 1.0 + docs 0.3 + 3 rounds x 0.9 | 5.5 |
+
+H is not optional if DeVaris rejects a blocking row for #386 (item 11); in that case the in-scope total becomes
+about 16.7.
+
+Main uncertainty drivers:
+
+- Whether DeVaris resolves D1, D2 and the dotted-topic decision (item 3) before PRs A and B: each open decision
+  costs a round trip, about 0.3 per decision, and D1 has been open since 2026-10-14.
+- `postgres#386`: accept as a blocking row (0 extra) or fix it first (5.5 extra, Tier 1, 2 to 4 review rounds).
+- Kafka Connect behavior is unverified: fetching and checking the Confluent JDBC and Elasticsearch sink
+  documentation could add or remove 5 to 10 rows per file, plus about 0.5 per file for the corrections.
+- Review rounds on A and C: the first review of the S3 and MySQL rule PRs each found an incorrect row, so a third
+  round (+0.4) is plausible.
+- #3527 and #3361 (open `kcmigrate` PRs) touch the same emit and rule-engine files, so a rebase adds 0.2 to 0.5.

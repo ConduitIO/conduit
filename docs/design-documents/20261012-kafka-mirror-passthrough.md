@@ -1,5 +1,7 @@
 # Kafka-to-Kafka mirroring: header, partition and timestamp passthrough
 
+> Drift status (2026-12-03): major — see "Drift check (2026-12-03)" at the end.
+
 ## Summary
 
 `conduit-connector-kafka` cannot mirror a topic faithfully today. The source flattens headers into
@@ -1101,3 +1103,210 @@ runs (_Observability_) is a follow-up SDK item, not a decision and not a v0.21 b
 - `ConduitIO/conduit-connector-kafka#309` (tracking issue), #308 (batch ack bug, prerequisite, fixed by
   #312, released in v0.12.6 and v0.13.0)
 - `docs/catalog/v0.21-certification-gaps.md` (MirrorMaker 2 parity table, decision 9)
+
+## Drift check (2026-12-03)
+
+Status: major
+
+Checked against `ConduitIO/conduit` origin/main `160fdf6f` and `ConduitIO/conduit-connector-kafka` origin/main
+`b822ba0` (v0.18.0 plus one dependency bump; fetched 2026-12-03). Code claims were checked with `git grep` and
+`git show` at those SHAs. No broker was started for this check, so every external-system premise (Kafka 4.0.0,
+Redpanda v25.1.5) is carried over from _Spike results_ and is **UNVERIFIED in this pass** (listed at the end).
+
+The headline: this design is no longer a proposal. `conduit-connector-kafka#330` (merged 2026-10-16, in v0.14.0 and
+every release since, `v0.18.0` is what Conduit `main` pins, `go.mod:16`) shipped a subset of it. The subset is the
+record-shape half (metadata, `mirror`, key/value rules, partition count check, `produceTimeout`). The half that guards
+against silent loss on the destination topic was not shipped, and the shipped README documents that as a limitation.
+Separately, the doc's central "the pipeline halts" premise does not hold on either engine today.
+
+### What shipped, against the design
+
+| Design item | State at `b822ba0` | Verdict |
+| --- | --- | --- |
+| Source `emitMirrorMetadata`, keys `kafka.partition/partitions/offset/timestamp/timestamp.type/headers/key.null/value.null` | Shipped, names match (`mirror/mirror.go:37-44`, `source/config.go:53`, `source.go` `buildRecord`) | holds |
+| `kafka.headers` base64 format, strict decoder, legacy-entry omission, `header_key_b64` log field, `kafka_source_legacy_header_omitted_total` | Shipped (`mirror/mirror.go:65-123`, `source_headers.go:47,135,196`) | holds |
+| Destination `mirror`, `allowLossyHeaders`, `produceTimeout` (2m, 30s to 1h), config validation (`acks=all`, no `deliveryTimeout`, no user-set format) | Shipped (`destination/config.go:76-79,101-102,166-210`). `sdk.record.format` check is "differs from default `opencdc/json`", the fallback the doc anticipated | holds |
+| Key/value null rules, `KAFKA_MIRROR_*` codes, schema-attached rejection | Shipped (`destination/mirror.go:126-205`) | holds |
+| `kgo.ManualPartitioner()`, no `AllowAutoTopicCreation` in mirror mode | Shipped (`destination/franz.go:117-125`) | holds |
+| Partition count checks 1 to 3 | Partly. Count check on first record per topic and out-of-range check shipped (`franz.go:408-440`). Not shipped: topic check at `Open` (missing topic fails on the first record, not at `Open`); the bounded 10 s retry with `ForceMetadataRefresh` (the code re-reads metadata once through `kadm`, never calls `ForceMetadataRefresh`, so a grown topic can still fail the record with franz-go's own uncoded error); a cached count is never invalidated if the topic is dropped and recreated | needs amendment |
+| Topic configuration checks (DescribeConfigs, `KAFKA_TOPIC_CONFIG_UNREADABLE`, refresh interval and failure budget, `allowUncheckedTopicConfig`) | **Not shipped.** No `DescribeTopicConfigs` call anywhere in the connector (`git grep` over `destination/` and `source/`) | must be shipped, see below |
+| Timestamp preconditions (`LogAppendTime`, `before/after.max.ms`, retention rule) | **Not shipped.** README: "Timestamp topic-config checks are not yet enforced ... may rewrite, expire or reject preserved timestamps" | must be shipped, see below |
+| Record size checks, `maxMessageBytesOverride`, `batchBytes` vs topic max | **Not shipped** | needs amendment |
+| Bounded wait: poison flag, `closed` channel, nack from first unresolved index, `sync.Once` close | Shipped (`franz.go:231-345`). One deviation: the timer starts in `wait`, after the enqueue loop. `client.Produce` blocks on a full buffer and only the caller's context bounds it, so the enqueue loop is not covered by `produceTimeout` as point 2 of _Delivery timeout and bounded waits_ requires | needs amendment |
+| `kafka_destination_post_enqueue_errors_total` and the other metrics as Prometheus metrics | **Not shipped as metrics.** They are log field names only (`destination/errors.go:46`, `franz.go:366-376`). `conduit-connector-sdk` v0.18.1 still has no connector metrics API (`git grep promauto\|NewCounter\|Counter` over origin/main finds nothing). The design's built-in path (register on `promclient.DefaultRegisterer`) was not implemented | needs amendment |
+| Runbook entries under `docs/operations/` | None for the kafka mirror codes (`ls docs/operations`) | needs amendment |
+| Chaos suite for Kafka | Shipped: `test/chaos/sigkill_test.go` (`TestSIGKILL_ResumeNoGap`), `.github/workflows/chaos.yml`, both brokers. The "does not exist yet" line in _Test plan_ is out of date | holds (doc stale) |
+| Position format | Unchanged: JSON `{GroupID, Topic, Partition, Offset}` (`source/position.go:23-28`) | holds |
+
+### Premise 1: "the pipeline halts" (Error policy, Failure modes, Ordering sign-off, Decision 6). Must be redesigned.
+
+The doc says that every mirror code, and every post-enqueue broker error, "halts the pipeline", and that the damage
+from an out-of-order partition is therefore "bounded". That is not what the engine does under the default DLQ.
+
+- `pkg/pipeline/instance.go:91-100` `DefaultDLQ` is still window 1, threshold 0 (the doc cites `:84-93`, moved).
+- `docs/design-documents/20261202-poison-record-recovery-bound.md` (Context, "What happens today") records that, under
+  that default, a nack is refused with a plain, non-fatal error, the pipeline goes `Recovering`, and the same record
+  is read again with the default `max-retries = -1`, without end (#2997). It was observed for a destination ack error on
+  both engines by the tests added in #3484. I did not re-run those tests; a destination produce error is the same
+  nack path.
+- `20261202-engine-fatal-dlq-codes.md` (#3486, merged 2026-12-03) makes a nack fatal only for a closed list, today
+  `processor.panic`. The rule it sets: "A code whose cause can be a remote system never qualifies." Every `KAFKA_*`
+  code in this doc depends on the state of the destination broker or topic, so none can join that list.
+- #3521 (per-source no-progress bound and `max-same-record-retries`) is **open**, and the decided shape is off by
+  default (`-1`) for two minor versions.
+
+Consequence for this design. A mirror that hits a deterministic produce error (`MESSAGE_TOO_LARGE`, a missing
+partition, `KAFKA_TIMESTAMP_*` once added) does not stop. It is torn down, restarted after backoff (up to 10m), re-reads
+from the committed offset and produces the same batch again. Nothing is acked past the failure, so invariants 1 and 3
+hold. But for the post-enqueue case in _Ordering_, every pass re-appends the records after the rejected one (6 to 9 in
+the spike example) to the destination partition, so the duplicates and the out-of-order tail grow without bound, one
+copy per recovery. Decision 6 accepted a bounded exposure, "the pipeline halts, so the damage is bounded to the
+affected destination partition". Its premise is false, so the sign-off does not cover what ships. Under the rule from
+the October incidents this is the "continue with a warning" shape and cannot be left as a documented limitation.
+
+Amendment text (replaces the first paragraph of _Error policy: halt, do not dead-letter_):
+
+> The errors this design adds do not stop a pipeline by themselves. Under the default DLQ a nack is a recoverable
+> error, and the pipeline recovers and retries the same record (#2997). A mirror therefore needs an explicit stop
+> condition that the connector or the engine owns. Required before `mirror` is called supported: a post-enqueue
+> produce error, and any `KAFKA_*` code in this document, must end in a `Degraded` pipeline with a stable code in the
+> status, not in a recovery loop. Until it does, `mirror` is not safe to run unattended, and the README must say so.
+
+Decision 6 must be re-taken by DeVaris on the corrected premise. Options, none chosen here:
+
+1. Extend the engine so a destination can mark a nack fatal across the plugin boundary, with a per-code determinism
+   argument as `20261202-engine-fatal-dlq-codes.md` requires. The post-enqueue case has no such argument for transient
+   network errors, so this covers only the deterministic subset (size, partition, timestamp).
+2. Mirror-side guard: after a post-enqueue error the destination refuses every later `Write` in the same process, so
+   the second recovery pass fails at the first record without producing. The connector keeps no state across a restart
+   today, and a built-in connector's process survives a recovery restart while a standalone one may not. Needs its own
+   design and a test on each path.
+3. Turn on #3521's bound for pipelines that set `mirror`. Depends on a PR that is still open and on a default that is
+   off.
+
+This is a Tier 1 change in the engine as well as the connector.
+
+### Premise 2: "documented limitation" for timestamp, retention and size checks. Must be fixed, not documented.
+
+The shipped README paragraph ("Timestamp topic-config checks are not yet enforced") describes the retention case, which
+the design itself calls "a silent loss from the mirror's point of view" (_Timestamp preconditions_, spike 7: records
+with a 10-day-old CreateTime on a topic with `retention.ms=90000` were deleted within the first sample while the broker
+acked the write). CLAUDE.md, "Rules from the October 2026 data-loss incidents", says a documented limitation is never a
+resolution for data loss, and that where code cannot tell whether continuing is safe it fails closed. Verdict:
+`mirror` as shipped has a data-loss gap that the design had closed and the code does not. The checks in
+_Timestamp preconditions_, _Topic configuration checks_ and _Record size_ are not optional follow-ups. Amendment: until
+they ship, `mirror: true` must fail closed at the first record per topic with `KAFKA_TOPIC_CONFIG_UNREADABLE` (nothing
+reads the config yet, so nothing can be verified), and the escape hatch is `allowUncheckedTopicConfig`, as designed.
+The simplest interim is shipping PR 1 below, which is the real fix, rather than a stub that always fails.
+
+### Premise 3: shutdown reading (_Shutdown_ section). Holds in substance, line references and one open question changed.
+
+Re-read at `160fdf6f`. The doc's `file:line` references have moved:
+
+| Doc says | Now |
+| --- | --- |
+| `pkg/connector/destination.go` `Write` line 239, `Send` line 251 | `Write` at 283, `stream.Send` at 295 |
+| `pkg/lifecycle/service.go:661` (`StopAll` graceful only), TODO at `:689` | `StopAll` at 687, TODO "stop pipelines forcefully after timeout" at 715 |
+| `pkg/conduit/runtime.go:85` `exitTimeout`, `ls.Wait(exitTimeout)` at 909 | `exitTimeout` at 83, `ls.Wait(exitTimeout)` at 1077 (classic, `registerCleanupV1`) |
+| `registerCleanupV2` from line 915, `StopAll(ctx, false)` then six 5 s intervals | `registerCleanupV2` at 1086 now calls `lifecycle_v2.Service.Shutdown` (`pkg/lifecycle-poc/shutdown.go:47`), which arms the forced stop first, then runs the graceful stop beside it (#2990). Still force-stops at the start of the last of six intervals, about 25 s into 30 s |
+| `pkg/lifecycle/stream/destination.go` cleanup order `Stop`, `openMsgTracker.Wait()`, `Teardown` | Unchanged, lines 86, 92, 95 |
+
+The open question "whether a forced stop on arch-v2 cancels the connector's `Write` context" is now answered by the
+engine's own comment (`shutdown.go:36-45`: "cancelling the run is what releases the worker the graceful stop was
+waiting on"), read, not run. The pipeline-level SIGTERM test in the test plan is still owed. SDK is `v0.18.1`
+(`go.mod:21`), not v0.15.0. The `Teardown` semantics were taken from SDK v0.15.0 `destination.go`; I did not
+re-read v0.18.1's `destination.go`, so the `1 m` waits and `settleTimeout` interaction are **UNVERIFIED** against it.
+
+### Other changes checked
+
+| Change | Impact on this doc | Verdict |
+| --- | --- | --- |
+| Source ack byte cap (#3471, merged) | Bounds unacked source bytes in the engine (`DefaultSourceAckBacklogBytes = 128 MiB`, a waiter flushes the persister). A stalled mirror destination backs the Kafka source up at the cap instead of growing memory. The Kafka source's `Ack` still calls `CommitRecords` for the acked prefix (`source/franz.go:361`). Records with `emitMirrorMetadata` are larger (base64 headers), so they reach the byte cap sooner; no behaviour change, no new failure | holds |
+| Arch-v2 shared DLQ (#3508) | Same default (window 1, threshold 0), now one DLQ per pipeline on arch-v2. Does not change the recovery loop above. "DLQs do not apply" advice stands | holds, see Premise 1 |
+| Durable state commits (#3485, conduit-commons v0.14.0) | Engine position and state persistence. The mirror keeps no state and its position format is unchanged. Kafka offsets are committed by the connector with `CommitRecords`, not by the engine store | holds |
+| Bounded processor teardown (#3483), `processor.timeout` (#3487, open) | Processors only; the mirror path has none | holds |
+| Recovery bound (#2997 via #3521, open) and closed fatal list (#3486) | Central to Premise 1 | must be redesigned |
+| `debezium.encode` (#3183) | No overlap: `mirror` rejects any `sdk.record.format` other than the default, so a Debezium format is a config error (`destination/config.go:151-185`) | holds |
+| kcmigrate per-code `--accept-gaps` (#3506 and prior) | `migrate` still never emits `mirror` or `emitMirrorMetadata` (`pkg/kcmigrate/migrate/mirror_test.go:63`), and `20261012-migrate-kafka-connect.md:511` still reports partition preservation unsupported and blocking. With `mirror` in the connector since v0.14.0 that statement is stale as capability, still correct as v0.21 scope. Do not make `migrate` emit `mirror` until Premises 1 and 2 are fixed | holds, flag for follow-up |
+| Postgres v0.24.1, MySQL position envelopes and binlog anchors (mysql #262 merged, #265 and #268 open) | Different connectors. No shared code with Kafka's position (a JSON struct) | no impact |
+| Protocol v2 deprecation (#3505) | Kafka v0.18.0 builds on SDK v0.18.1 and protocol v0.12.x, so it negotiates the current protocol; no impact | no impact |
+| Classic-engine deprecation (announce v0.23, flip v0.24, delete v1 v0.25, `ROADMAP.md:472-476`) | `pkg/lifecycle` references in _Shutdown_ describe a code path with a deletion date. After v0.25 only the arch-v2 `Shutdown` reading applies. Re-verify the shutdown test at the flip | holds, time-limited |
+| Kafka connector `ReadN` source batching (#349) and batch-by-default destination (#351), v0.18.0 | Not in the doc. Destinations now take batches by default, so the batch nack granularity argument in _Error policy_ is the normal path, not an option. `produceMirror` prepares every record before enqueuing any (`franz.go:238-246`), stricter than the doc | holds, amend _Context_ line refs |
+| franz-go v1.22.2, kadm v1.19.0 (`go.mod:14-15`) | The doc's classification of DescribeConfigs errors was read from kadm v1.17.2. Re-read against v1.19.0 when PR 1 is built | UNVERIFIED |
+| Source file:line refs in _Context_ (`source.go:88-112`, `destination/franz.go:141-159`, `franz.go:50-51`, `config.go:52,57`, `source/franz.go:61`) | All moved. The `OnPartitionsRevoked` TODO is now at `source/franz.go:121` and still open | amend refs |
+
+### Gaps this check found that the design does not cover
+
+- Catalogue of external-state failures (CLAUDE.md requires one for connector design docs). Not in the doc: destination
+  topic dropped and recreated while running (the cached partition count is never invalidated, and the recreated topic may
+  have fewer partitions or a different config); source topic recreated or truncated under a committed group offset;
+  consumer-group offsets reset by an operator; destination broker failover mid-batch. Each needs a test or an expected
+  failure. Source-side premises about Kafka offset behaviour here are **UNVERIFIED**.
+- `kafka.partitions` is omitted with a WARN when the source cannot read the count (`source.go` `partitionsFor`), which
+  silently skips the fail-fast check in step 2. The destination's own check still runs, so no loss, but the doc
+  says "always present".
+- The unbounded enqueue loop (table above) is an invariant 7 hazard: with a full buffer and a dead broker, `Write` is
+  not bounded by `produceTimeout`.
+
+### Overall verdict
+
+Status: major. The record-shape design holds and is implemented. Three things do not:
+
+1. The "halt" premise behind _Error policy_ and Decision 6 is false under the default DLQ; **must be redesigned** and
+   re-signed by DeVaris (Premise 1).
+2. The retention, timestamp and size checks are unshipped and documented away; **must be shipped**, the README
+   paragraph removed (Premise 2).
+3. Bounded enqueue, `ForceMetadataRefresh` retry, metrics and runbooks **need amendment** as listed.
+
+Nothing in the data-loss class is made worse than the design allowed by anything merged since (the ack byte cap, durable
+commits and shared DLQ do not touch this path). `mirror` should not be certified or emitted by `migrate` until
+items 1 and 2 are closed.
+
+### UNVERIFIED in this pass
+
+- Every _Spike results_ premise (Kafka 4.0.0 and Redpanda v25.1.5 behaviour: partitioner, null versus empty, timestamp
+  bounds, `LogAppendTime`, retention deletion of old CreateTime, DescribeConfigs authorization, bounded-wait and
+  close behaviour). No broker command was run here. Spike results 1 to 5 and 7 to 9 already carry the doc's own
+  v1.20.7 versus v1.22.2 caveat, and the connector now uses v1.22.2.
+- The recovery-loop behaviour for a destination produce error: cited from `20261202-poison-record-recovery-bound.md`, not
+  re-run.
+- SDK v0.18.1 `Teardown` and wait semantics.
+- Whether a null key or value survives the gRPC hop as distinct from empty (still untested; the `kafka.*.null` markers
+  make it moot for correctness).
+- DescribeConfigs error types in kadm v1.19.0 and kerr as bundled with franz-go v1.22.2.
+- Compaction, multi-broker, `min.insync.replicas` and managed-service behaviour (carried over from _What was not
+  verified_).
+
+## Effort estimate (2026-12-03)
+
+Unit: agent-days, one agent working a day. Cost model: a Tier 1 review round (fresh-context reviewer plus fixes) is
+0.5 day; every Tier 1 PR counts 2 to 4 rounds. Tests and chaos include real-broker runs on Kafka and Redpanda.
+The doc-only drift amendment (this section) is already done and not counted.
+
+| PR | Scope | Tier | Build | Review rounds | Tests / chaos | Docs | Total |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1. kafka | DescribeConfigs read and cache, error classification, `LogAppendTime`, before/after bounds, retention rule, `allowUncheckedTopicConfig`, codes, drop the README limitation | 1 | 2.0 | 3 x 0.5 = 1.5 | 1.5 (both brokers, ACL case, classification table) | 0.5 | 5.5 |
+| 2. kafka | Refresh interval and failure budget, record size and `batchBytes` checks, `maxMessageBytesOverride` | 1 | 1.5 | 2 x 0.5 = 1.0 | 1.0 | 0.3 | 3.8 |
+| 3. kafka | Timer covers the enqueue loop, pre-produce poison check, `ForceMetadataRefresh` bounded retry, topic check at `Open` | 1 | 1.5 | 3 x 0.5 = 1.5 | 1.5 (black hole, `MaxBufferedRecords(1)`, `-race`, Teardown race) | 0.3 | 4.8 |
+| 4. kafka | Post-enqueue and other metrics on the built-in path, log fields elsewhere (condition 1 of Decision 6) | 2 | 1.0 | 1 x 0.3 | 0.5 | 0.5 | 2.3 |
+| 5a. conduit | Re-take Decision 6: superseding ADR and design amendment for the stop condition | 1 (docs) | 1.0 | included | none | included | 1.0 |
+| 5b. conduit | Stop condition: fatal nack across the plugin boundary for the deterministic codes, or the chosen mirror-side guard, on both engines | 1 | 2.0 | 4 x 0.5 = 2.0 | 2.0 (SIGKILL under default DLQ, both engines, upgrade) | 0.5 | 6.5 |
+| 6. kafka + conduit | Runbook entries per halt-class code, README rewrite, `conduit.io` docs and `llms.txt` | 2 | 0.8 | 1 x 0.3 | none | 0.4 | 1.5 |
+| 7. kafka | External-state catalogue and tests (topic dropped and recreated, stale partition cache, source reset), expected failures | 1 | 1.0 | 2 x 0.5 = 1.0 | 1.5 | 0.3 | 3.8 |
+
+Arithmetic: 5.5 + 3.8 + 4.8 + 2.3 + 1.0 + 6.5 + 1.5 + 3.8 = **29.2 agent-days**. PRs 1 to 3 and 7 are connector-only and
+can run in parallel; 5a gates 5b; 5b is the critical path. Sequenced with the 48 h release freeze and
+one-human sign-off per Tier 1 PR, calendar time is longer than the agent-day total.
+
+Main uncertainty drivers:
+
+- PR 5b: the stop mechanism is a decision, not a task. Option 1 (engine) touches the plugin protocol surface, which
+  CLAUDE.md treats as breaking-change territory; if so, add a versioning plan and the estimate can double. Option 3 costs
+  almost nothing but depends on #3521 landing.
+- Review rounds: counted at 2 to 4 per Tier 1 PR. Recent Tier 1 PRs here (#3471) took multiple `changes-needed` rounds, so
+  the high end is plausible for PRs 1, 3 and 5b.
+- Broker behaviour on Redpanda and managed services is unverified; PR 1 may add cases (DescribeConfigs returning empty on
+  success, no timestamp bounds) that each need a test.
+- kadm v1.19.0 error types may differ from the v1.17.2 reading the classification rules were written against.
+- Test infrastructure: kill-mid-batch with a post-enqueue error needs a harness change in `test/chaos` that has not been
+  scoped.

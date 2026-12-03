@@ -1,5 +1,7 @@
 # Debezium-compatible output for Postgres CDC
 
+> Drift status (2026-12-03): drift found — see "Drift check (2026-12-03)" at the end.
+
 ## Summary
 
 A team that runs Debezium Postgres on Kafka Connect and moves to Conduit should not have to touch a
@@ -1268,3 +1270,117 @@ implementation PR merges.
   docs (drift policy, heartbeats B2)
 - `conduit-connector-kafka#308` (batch `Produce` result tracking)
 - Issues #1095, #2275 (Schema Registry)
+
+## Drift check (2026-12-03)
+
+Status: drift found
+
+Checked at `ConduitIO/conduit` origin/main `160fdf6f` (2026-12-03), `conduit-connector-postgres` `7a4b303` (v0.24.1),
+`conduit-connector-kafka` `b822ba0` (v0.18.0), `conduit-connector-mysql` `b08574f` (v0.6.0), `conduit-commons`
+`a274dea` (v0.14.0). All paths are read from origin/main with `git grep`/`git show`; PR and issue states from `gh`.
+The design is not invalidated. The seam, the plan frame and the invariants arguments hold. The drift is in what
+shipped, what did not, and four premises the document states as current.
+
+### What shipped: `debezium.encode` (#3183, merged 2026-10-17)
+
+| Doc says | Main has | Verdict |
+| --- | --- | --- |
+| A builtin processor `debezium.encode` | The package exists (`pkg/plugin/processor/builtin/impl/debezium/`, 2920 lines with tests) and is imported only by `cmd/conduit/internal/llmsgen/allcodes/allcodes.go:77`. **It is not in the builtin registry**: `pkg/plugin/processor/builtin/registry.go` has `unwrap.debezium` (line 73) and nothing for `debezium.encode`. No pipeline can use it today. | needs amendment: add "register as builtin" to the first encoder PR (ROADMAP.md:454 already lists it) |
+| `key.converter`/`value.converter` default `avro` | `config.go:51,53` default `json`, `inclusion=json\|avro`; `avro` fails at `Configure` with `debezium.avro_unsupported` (`codes.go`). The AvroData port, subject naming and Confluent wire format do not exist. `avro.*`, `schema.*` and `header.converter` settings are absent. | needs amendment: the default flips to `avro` only with the Avro PR; until then the doc's "Decisions" and the _Settings_ table describe an unshipped default |
+| JSON settings `json.schemas.enable` (per key and value) | Shipped as `key.json.schemas.enable` and `value.json.schemas.enable` (`config.go:56,59`); `json.decimal.format` matches (`config.go:62`) | needs amendment: use the shipped names; `migrate` rules must use them |
+| `debezium.compat` has four values: `pre-2.6`, `2.6`, `3.0.5`, `3.5` | Encoder accepts `2.6\|3.5` only (`config.go:69`, default `3.5`). The 3.0.5 boundary (Avro `allowed` set, DBZ-8496) and `pre-2.6` do not exist. The goldens capture only Debezium 2.7.4 (compat 2.6) and 3.7.0 (compat 3.5) (`tests/debezium/README.md`), not the doc's boundary images (2.6.0.Beta1, 3.0.4, 3.0.5, 3.3). | needs amendment: the 3.0.5 value only matters for Avro; it lands with the Avro PR together with a 3.0.5 golden. `pre-2.6` is dropped from v0.23 (Tier B, no harness image) unless someone asks |
+| Truncate (`op t`), message (`op m`) events, `__debezium.context.*` headers | Not encoded: `t` and `m` return `debezium.unsupported_type`; extended headers are not produced (#3183 body, "Known gaps") | holds as a plan (the source does not emit them yet); stays in scope as listed in the effort table |
+| Plan frame format "undefined in the design" | Defined in `doc.go`: `{"version":1,"messages":[...]}`, base64 key and value, `null` for absent key and for tombstone value | amendment: this is the frame the Kafka PR must read; record it in the ADR |
+| Error codes | Shipped: `debezium.config_invalid`, `descriptor_missing`, `record_schema_mismatch`, `value_out_of_range`, `unsupported_type`, `old_key_unavailable`, `avro_unsupported`. Not shipped: `name_collision`, `invalid_name`, `registry_not_confluent`, `logical_message_unencodable`, the hook and Kafka codes | holds; remaining codes land with their PRs |
+| Goldens and harness as the gate | `tests/debezium/` exists with real-Debezium goldens and `.github/workflows/debezium-golden.yml` (re-capture and diff, `goldendiff`). No Conduit-pipeline-versus-Debezium comparison yet: the encoder's tests rebuild captured messages, which is a unit gate, not the end-to-end diff harness the doc names the gate | needs amendment: the end-to-end harness is still to build |
+
+### Connectors
+
+| Premise | Current state | Verdict |
+| --- | --- | --- |
+| Postgres source `debezium.*` settings, one record per WAL change (connector "v0.15.0") | Not on main. PR #423 `feat(source): Debezium-mode CDC records behind debezium.enabled` is open, last updated 2026-10-15, +5867/-9, merge state UNKNOWN. `git grep -i debezium` on postgres origin/main finds only the offset import (`source.go:132`, `source/config.go:155-170`, #341 merged). The version is now v0.24.1, so "v0.15.0" in the Summary is stale. | needs amendment: #423 must be rebased and re-reviewed against 9 minor releases; treat as unreviewed until then |
+| `CurrentPositionVersion` stays 2; `tx_seq_m` is one additive field | `source/position/position.go:82`: `CurrentPositionVersion = 6`. Versions 3 to 6 added the drift marker, `SlotIdentity`, snapshot low-key flags and the compact schema history, and version 6 deliberately makes a v5 reader halt on drift (fail closed). `tx_seq_m` is not in `source/position`; the destination already lists it in `hasMarkerPosition` (`destination.go:1007,1019,1045`). | needs amendment: `tx_seq_m` is "version 7, additive, `omitempty`". The doc's rollback claim ("an older build reads the position as legacy") must be re-argued: an older build ignores an unknown key and would resume on `tx_seq`, which is the loss mechanism the field exists to avoid. Required: a version bump that makes a build without the field halt (as v6 does), plus an upgrade test. Tier 1 design change, not a footnote |
+| Truncate dropped silently in the default output (postgres#344) | Open. `handler.go:415-419` now logs a warning (`warnTruncate`) and still emits nothing. Not a silent drop any more, still a loss path under invariant 3. | holds; the doc already treats it as a separate fix. The CLAUDE.md rule against "document and defer" applies to #344 itself, outside this lane |
+| `opencdc.collection` is the bare table name; composite keys unsupported | Still true: `handler.go:831` uses `h.tableName(rel)` and `source/config.go:65` documents the configured name | holds |
+| `messages` pgoutput option not set | `source/logrepl/internal/subscription.go:80` now has an option that asks pgoutput for logical decoding messages when set; the doc's gating list must be rechecked against it when #423 is rebased | UNVERIFIED which parts of the message numbering landed; needs a re-read of the merged code before the Postgres PRs |
+| Kafka prerequisite `conduit-connector-kafka#308` | Closed 2026-10-13 (fixed by kafka#312, backported #313). The plan work (`kafka.messages.version`, per-message headers, null versus empty key, null values, size check, `kafka.acks_required`) is **not started**: `git grep` for those names on kafka origin/main finds nothing and `destination/franz.go:380-400` still sets one `Key`/`Value` and no `Headers` | prerequisite met; the rest holds as work to do |
+| franz-go v1.20.7 size rules, `sink.go`/`producer.go` function names | Kafka main is on franz-go v1.22.2 (`go.mod`). `maxRecordBatchBytesForTopic`, `baseProduceRequestLength` and the `MessageTooLarge` buffering check still exist in v1.22.2 but moved (`sink.go:2415,2460`, `producer.go:640`). The two-rule shape is unchanged in the lines I read (`minOnePartitionBatchLength` uses the same terms, `maxBufferedBytes` check unchanged). I did not re-derive the 65-byte batch overhead or the `R` formula against v1.22.2 | amendment: the size-check boundary test must pin franz-go v1.22.2, not v1.20.7; the formula is UNVERIFIED at v1.22.2 |
+| MySQL "second producer, v0.22" | MySQL connector is v0.6.0; `ROADMAP.md:468` moved the MySQL mode to v0.23 and notes it builds on `debezium.encode`. I did not read the MySQL position envelopes v3/v4 or binlog anchors: this document reads none of them (Postgres only) | holds for this doc; the "v0.22" in Summary and Non-goals is stale |
+
+### Engine changes since the doc
+
+| Change | Impact on this doc | Verdict |
+| --- | --- | --- |
+| Engine-fatal closed list (#3486, merged; `20261202-engine-fatal-dlq-codes.md`) | Under the halting DLQ this doc requires (window 1, threshold 0) a nack is refused with a plain error and both engines go `Recovering` and re-read the same record (#2997, open). The list holds `processor.panic` only; no `debezium.*` code is on it, so `debezium.record_schema_mismatch`, `value_out_of_range`, `unsupported_type`, `descriptor_missing` and `old_key_unavailable` do **not** "halt the pipeline" as _Record shape_ and _Failure modes_ say: they loop in `Recovering` until the recovery bound (#3521, open; #3487 `processor.timeout`, open) lands. These errors are deterministic (the same record fails identically), so a retry cannot help. | needs amendment: either add these codes to `pkg/lifecycle/enginefatal` with the written argument that file demands (deterministic, recur with no external change), or state that the pipeline loops until #3521. Recommended: the first, in the hook PR. Not `debezium.registry_unavailable`-type codes, which stay recoverable. Chaos case: a poison record under the halting DLQ ends in `Degraded`, not `Recovering` |
+| Window size 0 disables the DLQ window | Re-verified: `pkg/lifecycle/stream/dlq.go:274` and `pkg/lifecycle-poc/funnel/dlq.go:326` return early on an empty window | holds |
+| arch-v2 shared DLQ per pipeline (#3508, merged) | One window per pipeline on arch-v2, as in classic, so "`window-size: 1`, threshold 0" means the same in both engines. Did not read #3508's diff beyond the title | holds; UNVERIFIED for multi-destination pipelines |
+| Classic engine deprecated: announce v0.23, flip v0.24, delete v0.25 (`ROADMAP.md:322,472`) | The start-validation hook is specified for both `startRun`s (`pkg/lifecycle/service.go:354`, `pkg/lifecycle-poc/service.go:528`, both still before `buildRunnablePipeline` at :389 and :577). Alternative E's first loss reason (`MultiRecord` only in arch-v2, `funnel/processor.go:223`) weakens once arch-v2 is the only engine. The other two reasons (engine-owned group ack, Kafka-specific need) stand. | holds; amendment: ship the hook in arch-v2 first; classic gets it only if this lane lands before the v0.24 flip |
+| Durable state commits (#3485, conduit-commons v0.14.0) and the source ack byte cap (#3471) | A debezium record carries the descriptor on every record and a plan frame in `Payload.After`, so records are larger than default ones and the byte cap (#3446) bounds the in-flight backlog sooner. I did not measure record sizes. State commits do not touch this doc (no state layer) | holds; add a benchi config for descriptor-per-record cost as the doc already says. UNVERIFIED: whether the cap interacts with a frame of 3 messages |
+| Bounded processor teardown (#3483) | Not relevant: `debezium.encode.Teardown` is a no-op (`processor.go:127`) | holds |
+| `#3506` kcmigrate per-code `--accept-gaps` | `cmd/conduit/root/migrate/kafka_connect.go:52-53`: `--accept-gap-code` exists. `debezium-postgres.yaml:8-9,471-482` still maps `tombstones.on.delete` and `provide.transaction.metadata` to the processor/source settings that "require the Debezium-compatible output mode", i.e. blocking; MySQL rules landed in #3506. The doc's table of Postgres rows is not applied | needs amendment: the rewrite of those rows ships with the Postgres PRs, with `--accept-gap-code` taken into account (a blocking row for output shape stays blocking, never auto-accepted) |
+| Protocol v2 deprecation (#3505, merged) | Protocol change not needed by this doc; the capability-parameter carrier (`conduit.capability.messages.version`) is unaffected, but the doc's plan to replace it with a protocol field now has a calendar: v2 removal is v0.24 at the earliest, so a protocol-level capability would ride a v3 change | holds |
+| `#3487` `processor.timeout` | Open, not merged. The encoder is CPU-only and does no I/O until Avro (registry calls). Avro registry calls need the same bound as `avro.encode` | holds; revisit in the Avro PR |
+| Overlap: `avro.encode` (`pkg/plugin/processor/builtin/impl/avro`), `20261106-avro-encode-preserve-source-schema.md` | `avro.encode` still has one fixed subject per instance, no `latest` (#1095 open). The Avro PR here must not reuse its Connect-unaware encoder, as the doc states | holds |
+| Linked issues | #3032 closed; #1095, #2275 (not checked), #2960, #2997 open; #3074 (migrate skeleton), #3026 merged; #3093 closed (`rapid` adopted) | holds |
+
+### Smaller corrections
+
+- `standalone/registry.go:244` is now `:349` (`List()` skips `latest` entries, `// skip latest versions`).
+- Summary and Decisions say v0.21; the roadmap now carries the mode at v0.23 (`ROADMAP.md:454`), with the v0.22 groundwork shipped.
+- Alternative E, "I did not find it in the v1 engine path": still accurate (`MultiRecord` is only in `pkg/lifecycle-poc`).
+- The statement "Behavior stated here was verified against Debezium source" and every **(V)** item: I ran no Debezium command in this check. The committed goldens (Debezium 2.7.4 and 3.7.0, `tests/debezium/testdata/golden`) are the only external evidence on main; I did not re-run `capture.sh`.
+
+### UNVERIFIED items
+
+1. Anything about real Debezium, Kafka broker or Postgres behavior (all **(V)** items, the PG18 message-ordering probe, the Debezium source commits): not run here.
+2. Whether #423 still builds, and which of its 5867 lines still apply after v0.15 to v0.24.1.
+3. Which parts of the logical-message numbering already exist behind `subscription.go:80`.
+4. franz-go v1.22.2 accounting (65-byte batch overhead, `R` formula): only the function names and the structure were checked.
+5. #3508 behavior with several destinations; byte-cap interaction with plan frames.
+6. MySQL connector position envelopes (v3/v4) and binlog anchors: not read, not used by this document.
+
+### Overall verdict
+
+Amend, no redesign. The architecture holds: source-typed records, a trailing encoder, destination-owned plan writes. Amendments, in priority order:
+
+1. The position change is a version-7 design item: `tx_seq_m` needs a fail-closed reader for builds without the field.
+2. Deterministic `debezium.*` encode errors need engine-fatal handling, or the "halt" claims are false (they loop in `Recovering`).
+3. `debezium.encode` is JSON-only and unregistered; the doc's Avro default, compat values and setting names describe a design, not the shipped processor.
+4. The Postgres source mode (#423) and the Kafka plan work are unbuilt; the end-to-end diff harness is unbuilt.
+5. Roadmap version references move from v0.21 to v0.23.
+
+## Effort estimate (2026-12-03)
+
+Agent-days of one Claude session working alone (build plus review/fix rounds plus tests, chaos and docs). Each Tier 1
+round is one fresh-context review plus the fix and re-test (0.5 to 2 days by size). DeVaris sign-off is not counted.
+Estimates are for work not yet merged; #3183 is already in.
+
+| PR | Scope | Tier | Build | Rounds | Tests/chaos/docs | Total |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | Register `debezium.encode` as builtin, Example specs, generated reference, `llms.txt` | 1 | 0.5 | 2 x 0.5 = 1.0 | 0.5 | 2.0 |
+| 2 | AvroData port, subject naming, Confluent wire format, `avro.*`/`schema.*` settings, compat 3.0.5, 3.0.5 golden, fuzz target, flip default to `avro` | 1 | 6.0 | 3 x 1.5 = 4.5 | 2.0 | 12.5 |
+| 3 | `schema.use.latest` in the registry client (#1095) | 2 | 1.5 | 1 x 0.5 = 0.5 | 0 | 2.0 |
+| 4 | Encoder completions: `t` and `m` events, `__debezium.context.*` headers, name adjustment and collision codes, `header.converter` | 1 | 4.0 | 3 x 1.0 = 3.0 | 1.5 | 8.5 |
+| 5 | Pipeline-start hook (arch-v2, classic if before the flip), placement rules, capability parameter, `debezium.dlq_not_halting`, engine-fatal codes for deterministic `debezium.*` errors | 1 | 4.0 | 3 x 1.25 = 3.75 | 2.0 | 9.75 |
+| 6a | Postgres: rebase #423, WAL-text decoder, composite keys, schema-qualified name, catalog reads, pinned session settings, default-output golden test | 1 | 8.0 | 3 x 2.0 = 6.0 | 3.0 | 17.0 |
+| 6b | Postgres: messages, truncate record, old-key, `tx_seq_m` as position version 7 with fail-closed reader, chaos cases, guard marks | 1 | 6.0 | 3 x 1.5 = 4.5 | 3.0 | 13.5 |
+| 6c | Postgres: typed snapshot, `r` operations, source block, handoff | 1 | 4.0 | 2 x 1.5 = 3.0 | 2.0 | 9.0 |
+| 7 | Kafka destination: plan frames, per-message headers and topics, null key, index-correct acks, size check (franz-go 1.22.2), `kafka.acks_required`, chaos | 1 | 5.0 | 3 x 1.25 = 3.75 | 3.0 | 11.75 |
+| 8 | End-to-end diff harness: Conduit pipeline against real Debezium images, compat boundary images, CI | 2 | 4.0 | 1 x 1.0 = 1.0 | 0 | 5.0 |
+| 9 | `migrate`: rewrite the Postgres rules, engine config fragment, `result.output_compat`, `--accept-gap-code` behavior | 2 | 2.5 | 1 x 1.0 = 1.0 | 0 | 3.5 |
+| 10 | Docs: conduit.io page, difference list D1 to D19, runbooks, `llms.txt`, default-output golden wiring | 2 | 1.5 | 0.5 | 0 | 2.0 |
+| 11 | ADR for the placement decision (after sign-off) | 3 | 0.4 | 0.1 | 0 | 0.5 |
+| | **Total** | | | | | **97.0** |
+
+Arithmetic per row is build + rounds + tests/docs; the total is the sum of the last column (2.0 + 12.5 + 2.0 + 8.5 +
+9.75 + 17.0 + 13.5 + 9.0 + 11.75 + 5.0 + 3.5 + 2.0 + 0.5 = 97.0). PRs 2, 4, 5, 6 and 7 are independent enough to
+overlap in separate sessions; the sum is effort, not elapsed time.
+
+Main uncertainty drivers:
+
+- **#423's real state** (rows 6a to 6c, 39.5 days): 5867 lines nine minor releases old, with a position version that moved from 2 to 6. A rebase that goes badly can add 3 to 5 days; a clean one saves 2 to 3.
+- **AvroData fidelity** (row 2): schema bytes decide schema IDs and partitions. Each golden mismatch costs a round, and the 3 rounds assume the existing goldens cover it.
+- **Position version 7 design** (row 6b): the fail-closed reader plus upgrade and downgrade tests may need a short design doc of its own (+1 day) and a second Tier 1 round.
+- **Review round count**: 2 to 4 per Tier 1 PR; at 4 rounds everywhere the total is about 110 days, at 2 about 88.
+- **Real-Debezium verification** (all **(V)** items): none run here; each open item can change bytes and force a rework round in rows 2, 4 and 6.
+- **Kafka destination size check** (row 7): the formula must be re-derived at franz-go v1.22.2, and the test pins the version.
