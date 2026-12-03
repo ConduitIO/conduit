@@ -59,6 +59,7 @@ type Plan struct {
 	layer       int               // layer of the action being applied
 	config      map[string]string // the connector's values, for finishers
 	pgURL       map[string]string // Postgres connection URL parts, assembled by the pg-url finisher
+	mysql       *mysqlState       // what the MySQL kinds recorded, for the mysql-pipeline finisher
 	secrets     []Secret
 	envs        *EnvNames
 	sinkBlocked map[string]bool   // worker keys the block-sinks kind blocked on this pipeline

@@ -61,6 +61,7 @@ var finishers = map[string]Finisher{
 	FinishMM2Offsets: mm2Offsets,
 	FinishRequireKey: requireKey,
 	FinishPGURL:      pgURL,
+	FinishMySQL:      mysqlPipeline,
 
 	FinishSinkConsumer: sinkConsumerDefaults,
 }

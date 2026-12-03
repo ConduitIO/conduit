@@ -22,14 +22,37 @@ import (
 	"github.com/conduitio/conduit/pkg/plugin/connector/builtin"
 )
 
+// standaloneRequired lists the required settings of the standalone
+// connectors migrate can emit. Their specifications are not compiled into the
+// binary, so this table is the list, and a test (emit.TestStandaloneSpecs)
+// compares it with the specification pinned in pkg/kcmigrate/emit/testdata.
+// mysql: ConduitIO/conduit-connector-mysql v0.6.0.
+var standaloneRequired = map[string]map[string][]string{
+	pluginMySQL: {"source": {settingDSN, settingTables}, roleDestination: {settingDSN}},
+}
+
+const (
+	roleDestination = "destination"
+	settingDSN      = "dsn"
+	pluginMySQL     = "mysql"
+	settingTables   = "tables"
+)
+
+// StandaloneRequired returns the required settings of a standalone connector's
+// role, and whether the plugin is known.
+func StandaloneRequired(plugin, role string) ([]string, bool) {
+	r, ok := standaloneRequired[plugin]
+	return r[role], ok
+}
+
 // BuiltinRequired returns the required settings of a built-in connector's
-// source or destination, from the specification compiled into the binary.
-// A plugin that is not built in (a standalone connector) has none listed
-// here; its family's rules name what it needs.
+// source or destination, from the specification compiled into the binary, or
+// of a standalone connector from standaloneRequired.
 func BuiltinRequired(plugin, role string) []string {
 	name := strings.TrimPrefix(plugin, "builtin:")
 	if name == plugin {
-		return nil
+		out, _ := StandaloneRequired(plugin, role)
+		return out
 	}
 	for _, c := range builtin.DefaultBuiltinConnectors {
 		spec := c.NewSpecification()
@@ -37,7 +60,7 @@ func BuiltinRequired(plugin, role string) []string {
 			continue
 		}
 		params := spec.SourceParams
-		if role == "destination" {
+		if role == roleDestination {
 			params = spec.DestinationParams
 		}
 		var out []string

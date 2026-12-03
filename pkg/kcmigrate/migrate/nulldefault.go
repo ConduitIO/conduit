@@ -25,6 +25,9 @@ import (
 // families.
 const debeziumUpstream = "debezium"
 
+// mysqlDebeziumClass is the Debezium MySQL connector class.
+const mysqlDebeziumClass = "io.debezium.connector.mysql.MySqlConnector"
+
 // Settings that stop a converter writing a column's default in place of NULL.
 const (
 	// keyReplaceNull is JsonConverter's (Kafka Connect 3.5 and later, KIP-581):
@@ -58,6 +61,13 @@ var confluentConverters = map[string]bool{
 // name, since this package does not model it.
 func nullDefaultNotes(cl rules.Classified, worker []rules.Decision) []kcmigrate.Note {
 	if cl.Rules == nil || cl.Rules.Scope != rules.ScopeSource || cl.Rules.Upstream.Name != debeziumUpstream {
+		return nil
+	}
+	// The note says Conduit writes NULL. The mysql source (v0.6.0) does not: it
+	// writes the zero value of the column type, which the class's blocking
+	// kc.output_shape_differs note states, so a note that says NULL is kept
+	// would be wrong here.
+	if cl.Rules.Class == mysqlDebeziumClass {
 		return nil
 	}
 	var found, fixes []string
