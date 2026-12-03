@@ -377,12 +377,12 @@ type Config struct {
 			MaxRetries int64 `long:"pipelines.error-recovery.max-retries" mapstructure:"max-retries" usage:"maximum number of retries"`
 			// MaxRetriesWindow is the duration window in which the max retries are counted: Default: 5 minutes
 			MaxRetriesWindow time.Duration `long:"pipelines.error-recovery.max-retries-window" mapstructure:"max-retries-window" usage:"amount of time running without any errors after which a pipeline is considered healthy"`
-			// MaxSameRecordRetries is the number of consecutive recoveries, per source, that ended in a nack with no
-			// new record acked, after which the pipeline degrades instead of recovering again (#2997). -1 turns the
+			// MaxSameRecordRetries is the number of restarts allowed, per source, after a nack with no new record
+			// acked, as max-retries is for restarts in general; the next recovery degrades the pipeline (#2997). -1 turns the
 			// bound off. The recoveries are counted and warned about whatever the value: Default: -1 (off). The
 			// default will change to 10 in a future release, two minor versions after this key was introduced at
 			// the earliest.
-			MaxSameRecordRetries int64 `long:"pipelines.error-recovery.max-same-record-retries" mapstructure:"max-same-record-retries" usage:"maximum number of consecutive recoveries per source after a nack with no new record acked, before the pipeline degrades (-1: off; the default will change to 10 in a future release)"`
+			MaxSameRecordRetries int64 `long:"pipelines.error-recovery.max-same-record-retries" mapstructure:"max-same-record-retries" usage:"restarts allowed per source after a nack with no new record acked, before the pipeline degrades (-1: off; the default will change to 10 in a future release)"`
 		} `mapstructure:"error-recovery"`
 	}
 

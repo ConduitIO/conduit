@@ -330,8 +330,10 @@ func BoundedError(err error) string {
 	if len(s) <= maxErrorText {
 		return s
 	}
+	// Back up to a rune boundary, but at most utf8.UTFMax-1 bytes: input that is
+	// not valid UTF-8 (all continuation bytes) keeps its text.
 	cut := maxErrorText
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
+	for back := 0; back < utf8.UTFMax-1 && cut > 0 && !utf8.RuneStart(s[cut]); back++ {
 		cut--
 	}
 	return s[:cut] + "... (truncated)"

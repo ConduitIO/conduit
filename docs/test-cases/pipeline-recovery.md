@@ -498,14 +498,14 @@ destination on a read-only path, or a size limit smaller than the record).
 1. Run Conduit with the defaults and the pipeline above. Watch the status error and
    `conduit_pipeline_recoveries_total{cause="nack_no_progress"}`.
 2. Stop the pipeline. Run Conduit again with `--pipelines.error-recovery.max-same-record-retries 3`.
-3. Start the pipeline and wait for the third recovery.
+3. Start the pipeline and wait for the fourth no-progress recovery.
 
 **Expected Result**:
 
 1. The pipeline keeps recovering. The status error carries `cause: nack_no_progress`, the source connector, the
-   position and a count that rises by one per recovery; from 10 on a warning is logged that the default will change.
-2. With the limit set, the pipeline is `degraded` after the third no-progress recovery with the code
-   `pipeline.record_recovery_exhausted`, naming the source, the position and the destination's error. The source
+   position hash and a count that rises by one per recovery; from 10 on a warning is logged that the default will change.
+2. With the limit set to 3, the pipeline restarts three times and is `degraded` at the fourth no-progress recovery
+   with the code `pipeline.record_recovery_exhausted`, naming the source, the position hash and the destination's error. The source
    position has not moved: starting the pipeline again reads the same record, with a count of 1 at its first recovery.
 
 **Additional comments**: with `-1` (the default) the behaviour is the same as before the key existed.

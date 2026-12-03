@@ -55,9 +55,10 @@ type ErrRecoveryCfg struct {
 	BackoffFactor    int
 	MaxRetries       int64
 	MaxRetriesWindow time.Duration
-	// MaxSameRecordRetries is the number of consecutive recoveries per source
-	// that ended in a nack with no new record acked, after which the pipeline
-	// is degraded with pipeline.record_recovery_exhausted (#2997). Only a value
+	// MaxSameRecordRetries is the number of restarts allowed after consecutive
+	// recoveries of one source that ended in a nack with no new record acked, as
+	// MaxRetries is for restarts in general: recovery N+1 degrades the pipeline
+	// with pipeline.record_recovery_exhausted (#2997). Only a value
 	// of 1 or more degrades; -1 (recoverytrack.Off) and the zero value do not
 	// (recoverytrack.Bounded). The recoveries are counted whatever the value.
 	MaxSameRecordRetries int64

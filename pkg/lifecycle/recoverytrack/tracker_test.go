@@ -261,6 +261,9 @@ func TestRecoveryMessage(t *testing.T) {
 	cut := BoundedError(cerrors.New(strings.Repeat("é", 600)))
 	is.True(strings.HasSuffix(cut, "... (truncated)"))
 	is.True(utf8.ValidString(cut))
+	// invalid UTF-8 (only continuation bytes) is still cut at the bound, not at 0
+	bad := BoundedError(cerrors.New(strings.Repeat("\x80", 2000)))
+	is.True(len(bad) >= maxErrorText-utf8.UTFMax && len(bad) <= maxErrorText+len("... (truncated)"))
 }
 
 // TestObserveAck_Concurrent runs the ack and recovery paths together under the

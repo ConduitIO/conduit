@@ -77,14 +77,16 @@ number of no-progress recoveries of one source after which the pipeline degrades
 
 - `-1` (the default): off. The pipeline keeps recovering, exactly as in earlier releases. The count, the status text,
   the warnings and the metric are active either way.
-- `1` or more: when a source's count reaches that value the pipeline goes `degraded` with the code
-  `pipeline.record_recovery_exhausted`. The error names the source connector, a hash of the last position, the limit and the last
-  nack error. Nothing was acked or dropped: the position is unchanged, so after the cause is fixed and the pipeline is
-  started again, the record is read again, with a fresh count.
+- `1` or more: the number of restarts allowed after a no-progress nack, as for `max-retries`. When a source's count
+  passes that value (recovery N+1) the pipeline goes `degraded` with the code
+  `pipeline.record_recovery_exhausted`. The error names the source connector, a hash of the last position, the limit
+  and the last nack error. Nothing was acked or dropped: the position is unchanged, so after the cause is fixed and
+  the pipeline is started again, the record is read again, with a fresh count.
 - `0` and values below `-1` are refused at startup.
 
-With the default backoff (1s, doubling, capped at 10 minutes), a limit of 10 allows ten restarts, as `max-retries` does, and degrades the
-pipeline at the eleventh recovery: about 17 minutes of backoff (1+2+...+512 seconds) plus the time of the runs.
+With the default backoff (1s, doubling, capped at 10 minutes), a limit of 10 allows ten restarts, as `max-retries`
+does, and degrades the pipeline at the eleventh recovery: about 17 minutes of backoff (1+2+...+512 seconds) plus the
+time of the runs.
 
 **The default will change.** In a future release, two minor versions after the one that introduced this key at the
 earliest, the default becomes `10`. A pipeline that has been looping on one record will then degrade by itself instead

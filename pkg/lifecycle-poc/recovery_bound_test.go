@@ -336,8 +336,8 @@ func TestRecoveryBound_V2_DegradesAtLimit(t *testing.T) {
 		is.Equal(s.position, recoverytrack.PositionHash(opencdc.Position("p1")))
 		counts = append(counts, s.count)
 	}
-	// The third no-progress recovery degrades instead of restarting; its
-	// Recovering status is still written first.
+	// Three restarts are allowed; the fourth no-progress recovery degrades
+	// instead of restarting, and its Recovering status is still written first.
 	is.Equal(counts, []int{1, 2, 3, 4}) // 3 restarts allowed; the 4th recovery degrades
 }
 
