@@ -27,6 +27,7 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/foundation/metrics"
 	"github.com/conduitio/conduit/pkg/lifecycle/enginefatal"
+	"github.com/conduitio/conduit/pkg/pipeline"
 )
 
 var dlqHandlerNodeStateBroken nodeState = "broken"
@@ -168,7 +169,11 @@ func (n *DLQHandlerNode) Nack(msg *Message, nackMetadata NackMetadata) error {
 		if enginefatal.IsFatalCode(nackMetadata.Reason) {
 			return enginefatal.Classify(nackMetadata.Reason)
 		}
-		return nackMetadata.Reason
+		// A nil reason carries no engine code, so it is not fatal: it is wrapped
+		// into pipeline.nack_without_reason and recovered like any other nack
+		// (#2997, invariants 1 and 3). The fatal check runs first, on the raw
+		// reason, so #3486's closed list still wins when a code is present.
+		return pipeline.NewNackedError(nackMetadata.Reason)
 	}
 
 	defer func() {

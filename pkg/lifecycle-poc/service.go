@@ -2286,7 +2286,7 @@ func (s *Service) runPipeline(rp *runnablePipeline) error {
 				stoppedWithErr = true
 			default:
 				// Transient (non-fatal) error: attempt bounded-backoff recovery.
-				recoveryErr := s.recoverPipeline(ctx, rp)
+				recoveryErr := s.recoverPipeline(ctx, rp, err)
 				switch {
 				case recoveryErr == nil:
 					// Recovery restarted the pipeline. The live run now owns
@@ -2689,7 +2689,7 @@ func (s *Service) finishStopped(ctx context.Context, rp *runnablePipeline, statu
 // position: no acked record is re-read as un-acked, and no un-acked record is
 // skipped. The restart re-reads and re-processes anything not yet durably acked
 // (at-least-once).
-func (s *Service) recoverPipeline(ctx context.Context, rp *runnablePipeline) error {
+func (s *Service) recoverPipeline(ctx context.Context, rp *runnablePipeline, cause error) error {
 	s.logger.Trace(ctx).Str(log.PipelineIDField, rp.pipeline.ID).Msg("recovering pipeline")
 
 	// Invariant 2: a run that a Start has already taken over must not
@@ -2702,13 +2702,14 @@ func (s *Service) recoverPipeline(ctx context.Context, rp *runnablePipeline) err
 	defer s.setPhase(rp, phaseFinishing)
 	if !s.metricsDisabled {
 		measure.PipelineRecoveringCount.WithValues(rp.pipeline.Config.Name).Inc()
+		measure.PipelineRecoveriesCounter.WithValues(rp.pipeline.Config.Name, pipeline.RecoveryCause(cause)).Inc()
 	}
 
 	// A failed Recovering write does not stop the recovery: the status is a
 	// report (#2899). Before, the store error was returned as the recovery's
 	// error, so a status-store blip degraded a pipeline that would have
 	// recovered.
-	s.writeStatus(ctx, rp, pipeline.StatusRecovering, "")
+	s.writeStatus(ctx, rp, pipeline.StatusRecovering, pipeline.RecoveryMessage(cause))
 
 	// Exit the goroutine and attempt to restart the pipeline.
 	return s.StartWithBackoff(ctx, rp)

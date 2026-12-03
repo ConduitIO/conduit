@@ -36,6 +36,9 @@ const (
 	// labelTrigger is what took a batching destination's buffer for writing
 	// (see FunnelDestinationFlushesCounter). It has a fixed set of values.
 	labelTrigger = "trigger"
+	// labelCause is why a pipeline run ended and was recovered. It has a
+	// fixed set of values (pipeline.RecoveryCause*).
+	labelCause = "cause"
 )
 
 // Any changes in metrics defined below should also be reflected in the metrics documentation.
@@ -56,6 +59,15 @@ var (
 		"pipeline_recovering_count",
 		"Number of times a pipeline have been recovering (by pipeline name)",
 		[]string{labelPipelineName},
+	)
+	// PipelineRecoveriesCounter counts pipeline recoveries by pipeline name
+	// and cause class (pipeline.RecoveryCause: nack, other). Unlike
+	// PipelineRecoveringCount it says why the run ended (#2997). See
+	// docs/operations/pipeline-recovering.md.
+	PipelineRecoveriesCounter = metrics.NewLabeledCounter(
+		"conduit_pipeline_recoveries_total",
+		"Number of pipeline recoveries (by pipeline name and cause: nack, other).",
+		[]string{labelPipelineName, labelCause},
 	)
 	// PipelineStatusPersistFailures counts pipeline status writes that did
 	// not reach the pipeline store (#2898). A run keeps going when its status

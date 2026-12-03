@@ -23,6 +23,7 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/lifecycle/enginefatal"
+	"github.com/conduitio/conduit/pkg/pipeline"
 )
 
 type DLQ struct {
@@ -139,7 +140,11 @@ func (d *DLQ) Nack(ctx context.Context, batch *Batch, taskID string) (int, error
 		if fatalErr := engineFatalRefusal(batch.recordStatuses[nacked:]); fatalErr != nil {
 			return nacked, fatalErr
 		}
-		return nacked, batch.recordStatuses[nacked].Error
+		// A nil reason carries no engine code, so it is not fatal: it is wrapped
+		// into pipeline.nack_without_reason and recovered like any other nack
+		// (#2997, invariants 1 and 3). The fatal check runs first, on the raw
+		// reason, so #3486's closed list still wins when a code is present.
+		return nacked, pipeline.NewNackedError(batch.recordStatuses[nacked].Error)
 	}
 
 	return nacked, nil
