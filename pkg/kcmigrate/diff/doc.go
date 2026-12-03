@@ -43,10 +43,11 @@
 //     with userinfo, password=, secret= or token= inside a value). A secret
 //     key's change is found by comparing SHA-256 digests and is reported as
 //     "changed" with no value and no digest, so the output cannot be used to
-//     confirm a guess. The only values printed are those of keys that are
-//     not secrets, bounded in length.
-//   - Fail closed on values. A value is printed only when the rule data knows
-//     the key and does not mark it secret; unknown keys print no value.
+//     confirm a guess.
+//   - Fail closed on values. A value is printed only for a key on the
+//     exact-name allowlist in printable.go and only when it matches the safe
+//     value shape. Rule data, prefix rules and "known key" never make a
+//     value printable.
 //   - Over-report, never under-report. A key with no rule is classified
 //     behavior, never tuning, so a missing classification cannot hide a
 //     change from --fail-on behavior.

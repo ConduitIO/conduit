@@ -152,10 +152,11 @@ func TestDiff_SecretsNeverPrinted(t *testing.T) {
 	is.Equal(same.Summary.Changes, 0)
 }
 
-func TestDiff_LongValuesAreBounded(t *testing.T) {
+func TestDiff_LongValuesAreNotPrinted(t *testing.T) {
 	is := is.New(t)
 	res := diffOf(t, pg+"table.include.list="+strings.Repeat("a", 5000)+"\n", pg+"table.include.list=b\n")
-	is.True(len(*find(res, "table.include.list").Old) < 300)
+	ch := find(res, "table.include.list")
+	is.True(ch.Old == nil && ch.New == nil) // an allowlisted key with an unsafe-shaped value still prints nothing
 }
 
 func TestDiff_ConnectorPairing(t *testing.T) {
@@ -535,6 +536,19 @@ var canaryKeys = []struct{ key, oldV, newV string }{
 	{"headers", "Authorization: Bearer CANARY-HDR-OLD", "Authorization: Bearer CANARY-HDR-NEW"},
 	{"x.unknown.setting", "CANARY-UNK-OLD", "CANARY-UNK-NEW"},
 	{"x.unknown.credentialish", "eyJhbGciOiJIUzI1NiJ9.CANARY-JWT-OLD", "eyJhbGciOiJIUzI1NiJ9.CANARY-JWT-NEW"},
+	// Keys under prefix rules in the rule data: "known" is not "safe".
+	{"producer.override.ssl.keystore.key", "-----BEGIN PRIVATE KEY-----CANARY-PEM-OLD", "-----BEGIN PRIVATE KEY-----CANARY-PEM-NEW"},
+	{"consumer.override.sasl.jaas.config", "x required password=CANARY-JAAS-OLD;", "x required password=CANARY-JAAS-NEW;"},
+	{"transforms.x.headers", "Authorization: Bearer CANARY-TRF-OLD", "Authorization: Bearer CANARY-TRF-NEW"},
+	{"transforms.x.static.value", "CANARY-STATIC-OLD", "CANARY-STATIC-NEW"},
+	{"value.converter.basic.auth.user.info", "svc:CANARY-UI-OLD", "svc:CANARY-UI-NEW"},
+	{"value.converter.schema.registry.url", "https://u:CANARY-SR-OLD@r:8081", "https://u:CANARY-SR-NEW@r:8081"},
+	{"driver.url", "jdbc:oracle:thin:svc/CANARY-ORA-OLD@host:1521/db", "jdbc:oracle:thin:svc/CANARY-ORA-NEW@host:1521/db"},
+	{"connection.url", "postgres://u:CANARY/SLASH-OLD@h/db", "postgres://u:CANARY/SLASH-NEW@h/db"},
+	{"connection.parameters", "-c sslpassword=CANARY-SSLPW-OLD", "-c sslpassword=CANARY-SSLPW-NEW"},
+	// An allowlisted key does not make a URL or a token printable.
+	{"topics", "https://u:CANARY-TOPICS-OLD@h/", "https://u:CANARY-TOPICS-NEW@h/"},
+	{"name", "svc/CANARY-NAME-OLD@h", "svc/CANARY-NAME-NEW@h"},
 }
 
 func canaryConfigs() (oldC, newC string) {
@@ -554,13 +568,74 @@ func TestDiff_NeverPrintsAnUnclassifiedValue(t *testing.T) {
 	res := diffOf(t, oldC, newC)
 	b, err := json.Marshal(res)
 	is.NoErr(err)
-	is.True(!strings.Contains(string(b), "CANARY")) // fail closed: unknown keys print no value
+	if i := strings.Index(string(b), "CANARY"); i >= 0 {
+		t.Fatalf("leak: %s", string(b)[max(0, i-120):i+40])
+	}
 	for _, c := range canaryKeys {
 		ch := find(res, c.key)
 		is.True(ch != nil)
 		is.True(ch.Old == nil && ch.New == nil)
-		is.Equal(ch.Class, "behavior") // still reported, still over-classified
+		is.True(ch.Class != "tuning") // still reported, never under-classified
 	}
 	known := diffOf(t, pg+"poll.interval.ms=500\n", pg+"poll.interval.ms=1000\n")
 	is.True(find(known, "poll.interval.ms").Old != nil) // a known non-secret key still shows its values
+}
+
+// Every key kc diff may print is non-secret by construction: not a secret
+// name, not under any prefix that holds credentials or free text, not a URL,
+// path or header key, and not claimed by a secret rule.
+func TestPrintableKeys_AreNonSecretByConstruction(t *testing.T) {
+	eng := engine(t)
+	dangerousPrefixes := []string{
+		"transforms.", "predicates.", "producer.", "consumer.", "admin.", "driver.", "ssl.", "sasl.",
+		"database.ssl", "config.providers", "connection.", "value.converter.", "key.converter.basic",
+	}
+	dangerousParts := []string{
+		"password", "secret", "token", "credential", "jaas", "keystore", "truststore", "keyfile", "user.info",
+		"url", "uri", "path", "file", "header", "script", "override", "auth", "passphrase", "key.", ".key",
+	}
+	// The one allowed "key." and ".key" forms are the converter class names
+	// and their schemas.enable flags.
+	exempt := map[string]bool{
+		"errors.deadletterqueue.context.headers.enable": true,
+		"key.converter": true, "key.converter.schemas.enable": true,
+		"value.converter": true, "value.converter.schemas.enable": true,
+	}
+	for key := range printableKeys {
+		t.Run(key, func(t *testing.T) {
+			is := is.New(t)
+			is.True(!lint.IsSecret(eng.KeyInfo("", key), key))
+			is.True(!lint.LooksSecret(key))
+			is.True(!eng.KeyInfo("", key).Secret)
+			for _, p := range dangerousPrefixes {
+				if exempt[key] {
+					continue
+				}
+				is.True(!strings.HasPrefix(key, p)) // no prefix family is printable
+			}
+			for _, part := range dangerousParts {
+				if exempt[key] {
+					continue
+				}
+				is.True(!strings.Contains(key, part))
+			}
+			is.True(safeValue.MatchString(key)) // the key itself has the shape of a value it prints
+		})
+	}
+	// The allowlist is exact: a longer name under an allowlisted one is not printable.
+	for _, k := range []string{"name.x", "topics.regex", "snapshot.mode.x", "tasks.max.enforce", "transforms.name", "producer.override.tasks.max"} {
+		is.New(t).True(!printable(k, "v", true))
+	}
+}
+
+// The value shape guard: an allowlisted key prints a plain value only.
+func TestPrintable_ValueShape(t *testing.T) {
+	is := is.New(t)
+	for _, v := range []string{"never", "42", "public.orders,public.items", "io.debezium.connector.postgresql.PostgresConnector", "a-b_c:d*"} {
+		is.True(printable("snapshot.mode", v, true))
+	}
+	for _, v := range []string{"https://h/", "u/pw@h", "a b", "x=y", "{\"a\":1}", "a\nb", "-----BEGIN PRIVATE KEY-----", strings.Repeat("a", 201)} {
+		is.True(!printable("snapshot.mode", v, true))
+	}
+	is.True(printable("snapshot.mode", "", false)) // an absent side is fine
 }

@@ -377,10 +377,7 @@ func (r *run) add(cc *connCtx, code string, sev Severity, kv kcmigrate.KV, msg, 
 }
 
 func (r *run) connector(idx int, c kcmigrate.Connector) {
-	name := c.Name
-	if name == "" {
-		name = c.File
-	}
+	name := DisplayName(c.Name, c.File)
 	scope, known := r.engine.KnownClass(c.Class)
 	cc := &connCtx{idx: idx, name: name, scope: scope, known: known, eff: effective(c.Config)}
 	r.keyRules(cc, c)
@@ -401,7 +398,7 @@ func (r *run) keyRules(cc *connCtx, c kcmigrate.Connector) {
 		r.secret(cc.idx, cc.name, kv, info, "/config/")
 		if cc.known && !info.Known {
 			r.add(cc, CodeUnknownKey.Reason(), SeverityWarning, kv,
-				fmt.Sprintf("%s is not a setting of %s that the rule data knows", kv.Key, c.Class),
+				fmt.Sprintf("%s is not a setting of %s that the rule data knows", kv.Key, ShownValue(c.Class)),
 				"check the spelling against the connector's documentation; `conduit migrate kafka-connect` blocks on an unknown key")
 		}
 		if info.AliasOf != "" {
@@ -416,7 +413,7 @@ func (r *run) keyRules(cc *connCtx, c kcmigrate.Connector) {
 	}
 	if !cc.known && c.Class != "" {
 		r.add(cc, CodeClassUnchecked.Reason(), SeverityInfo, cc.eff[keyClass],
-			fmt.Sprintf("%s has no rule data, so unknown keys and class-specific rules were not checked", c.Class),
+			fmt.Sprintf("%s has no rule data, so unknown keys and class-specific rules were not checked", ShownValue(c.Class)),
 			"the class-independent rules ran; `conduit migrate kafka-connect` lists the classes it knows")
 	}
 }
@@ -580,7 +577,7 @@ func (r *run) preview(ctx context.Context, req Request, connectors []kcmigrate.C
 	if err != nil || rep == nil {
 		msg := "the migration preview did not run"
 		if err != nil {
-			msg += ": " + err.Error()
+			msg += " (see `conduit migrate kafka-connect --dry-run` for the error)"
 		}
 		r.findings = append(r.findings, found{idx: 0, Finding: Finding{
 			Code: CodeMigrationPreviewFailed.Reason(), Severity: SeverityWarning, Message: msg,
@@ -612,16 +609,16 @@ func (r *run) preview(ctx context.Context, req Request, connectors []kcmigrate.C
 				classReported = true
 				r.findings = append(r.findings, found{idx: idx, Finding: Finding{
 					Code: CodeMigrationBlocker.Reason(), Severity: SeverityInfo,
-					Message:   fmt.Sprintf("migrate would report %s: every key of %s is blocking", e.Code, rc.Class),
-					Connector: rc.Name, ConfigPath: prefix + pointerEscape("connector.class"), Origin: e.Origin,
-					Suggestion: orDefault(e.Fix, "keep this connector on Kafka Connect; see `conduit migrate kafka-connect` for the classes it migrates"),
+					Message:   fmt.Sprintf("migrate would report %s: every key of %s is blocking", e.Code, ShownValue(rc.Class)),
+					Connector: shownName(rc, connectors), ConfigPath: prefix + pointerEscape("connector.class"), Origin: e.Origin,
+					Suggestion: migrateText(rc, orDefault(e.Fix, "keep this connector on Kafka Connect; see `conduit migrate kafka-connect` for the classes it migrates")),
 				}})
 				continue
 			}
 			r.findings = append(r.findings, found{idx: idx, Finding: Finding{
 				Code: CodeMigrationBlocker.Reason(), Severity: SeverityInfo,
-				Message:   fmt.Sprintf("migrate would report %s: %s", e.Code, e.Reason),
-				Connector: rc.Name, ConfigPath: prefix + pointerEscape(e.Key), Origin: e.Origin, Suggestion: orDefault(e.Fix, "see `conduit migrate kafka-connect` for this key"),
+				Message:   fmt.Sprintf("migrate would report %s: %s", e.Code, migrateText(rc, e.Reason)),
+				Connector: shownName(rc, connectors), ConfigPath: prefix + pointerEscape(e.Key), Origin: e.Origin, Suggestion: migrateText(rc, orDefault(e.Fix, "see `conduit migrate kafka-connect` for this key")),
 			}})
 		}
 		for _, n := range rc.Notes {
@@ -634,11 +631,33 @@ func (r *run) preview(ctx context.Context, req Request, connectors []kcmigrate.C
 			}
 			r.findings = append(r.findings, found{idx: idx, Finding: Finding{
 				Code: CodeMigrationBlocker.Reason(), Severity: SeverityInfo,
-				Message:   fmt.Sprintf("migrate would report %s: %s", n.Code, n.Reason),
-				Connector: rc.Name, ConfigPath: "", Origin: origin, Suggestion: orDefault(n.Fix, "see `conduit migrate kafka-connect` for this note"),
+				Message:   fmt.Sprintf("migrate would report %s: %s", n.Code, migrateText(rc, n.Reason)),
+				Connector: shownName(rc, connectors), ConfigPath: "", Origin: origin, Suggestion: migrateText(rc, orDefault(n.Fix, "see `conduit migrate kafka-connect` for this note")),
 			}})
 		}
 	}
+}
+
+// migrateText is a reason or fix from the migration report. Those texts name
+// the connector (a pipeline id, an environment variable derived from its
+// name), so for a connector whose name is not a plain identifier the text is
+// withheld rather than risk echoing the name.
+func migrateText(rc kcmigrate.ReportConnector, text string) string {
+	if safeName.MatchString(rc.Name) {
+		return text
+	}
+	return "details withheld: the connector name is not a plain identifier; run `conduit migrate kafka-connect --dry-run`"
+}
+
+// shownName is the display name of a report connector: its real name is
+// found among the parsed connectors (by name), and shown through DisplayName.
+func shownName(rc kcmigrate.ReportConnector, connectors []kcmigrate.Connector) string {
+	for _, c := range connectors {
+		if c.Name == rc.Name {
+			return DisplayName(c.Name, c.File)
+		}
+	}
+	return DisplayName(rc.Name, rc.Name) // a worker file: the name is its label
 }
 
 func firstFile(req Request) string {

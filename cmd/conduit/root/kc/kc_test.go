@@ -410,7 +410,7 @@ func TestDiff_NeverPrintsAnUnclassifiedValue(t *testing.T) {
 	is := is.New(t)
 	dir := t.TempDir()
 	oldC, newC := pg, pg
-	for _, k := range []string{"gcs.credentials.json", "keyfile", "headers", "x.unknown.setting"} {
+	for _, k := range []string{"gcs.credentials.json", "keyfile", "headers", "x.unknown.setting", "producer.override.ssl.keystore.key", "transforms.x.headers", "driver.url", "connection.url", "connection.parameters", "value.converter.basic.auth.user.info", "topics", "name"} {
 		oldC += k + "=Authorization: Bearer CANARY-" + k + "-OLD\n"
 		newC += k + "=Authorization: Bearer CANARY-" + k + "-NEW\n"
 	}

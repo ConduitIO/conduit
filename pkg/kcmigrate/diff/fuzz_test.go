@@ -57,7 +57,7 @@ func FuzzDiff(f *testing.F) {
 	}
 	const canaryOld, canaryNew = "CANARY-OLD-2b7c", "CANARY-NEW-e41f"
 	plant := func(b []byte, c string) []byte {
-		return append(append([]byte(nil), b...), []byte("\n\ndatabase.password="+c+"\nx.url=https://u:"+c+"@h/\nx.unknown.key="+c+"\nkeyfile="+c+"\n")...)
+		return append(append([]byte(nil), b...), []byte("\n\ndatabase.password="+c+"\nx.url=https://u:"+c+"@h/\nx.unknown.key="+c+"\nkeyfile="+c+"\nproducer.override.ssl.keystore.key="+c+"\ntransforms.x.headers=Authorization: Bearer "+c+"\ndriver.url=jdbc:oracle:thin:u/"+c+"@h/d\nvalue.converter.x="+c+"\n")...)
 	}
 	f.Fuzz(func(t *testing.T, oldC, newC []byte) {
 		req := Request{

@@ -93,8 +93,9 @@ changed key is classified from the migration rule data:
   tuning     no data effect (batch sizes, intervals, timeouts)
   secret     a credential; reported as changed, never printed
 
-Values are printed only for keys the migration rule data knows and does not mark secret; every other key is
-reported as added, removed or changed with no value.
+Values are printed only for an exact-name allowlist of keys that cannot hold a credential (snapshot.mode,
+tasks.max, errors.tolerance, slot.name, topic.prefix, ...) and only when the value is a plain token; every other
+key is reported as added, removed or changed with no value. URLs are never printed.
 
 The result also lists the kc lint findings the change introduced, resolved or left alone.
 

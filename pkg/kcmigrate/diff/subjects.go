@@ -19,6 +19,7 @@ import (
 	"strings"
 
 	"github.com/conduitio/conduit/pkg/kcmigrate"
+	"github.com/conduitio/conduit/pkg/kcmigrate/lint"
 )
 
 // Subject derivation. A connector writes (or reads) schemas under subjects
@@ -36,9 +37,11 @@ var registryConverters = map[string]bool{
 }
 
 const (
-	postgresClass = "io.debezium.connector.postgresql.PostgresConnector"
-	mysqlClass    = "io.debezium.connector.mysql.MySqlConnector"
-	topicStrategy = "TopicNameStrategy"
+	keyTopics      = "topics"
+	keyTopicPrefix = "topic.prefix"
+	postgresClass  = "io.debezium.connector.postgresql.PostgresConnector"
+	mysqlClass     = "io.debezium.connector.mysql.MySqlConnector"
+	topicStrategy  = "TopicNameStrategy"
 )
 
 // literalTable is a Debezium table.include.list entry that names exactly one
@@ -86,6 +89,13 @@ func deriveSubjects(c kcmigrate.Connector, w *kcmigrate.Worker, scope string) de
 	if len(topics) == 0 {
 		return d
 	}
+	// A subject is printed, so a topic that is not a plain name is not used.
+	for _, t := range topics {
+		if !safeValue.MatchString(t) {
+			d.Why = append(d.Why, "a topic name has a shape that is not shown, so the subjects were not derived")
+			return d
+		}
+	}
 	var sides []string
 	for _, side := range []string{"key", "value"} {
 		conv, ok := l.get(side + ".converter")
@@ -98,7 +108,7 @@ func deriveSubjects(c kcmigrate.Connector, w *kcmigrate.Worker, scope string) de
 		}
 		strategy, _ := l.get(side + ".converter." + side + ".subject.name.strategy")
 		if strategy != "" && !strings.HasSuffix(strategy, topicStrategy) {
-			d.Why = append(d.Why, side+" subjects use the "+shortName(strategy)+" strategy, which names subjects after record schemas, not topics")
+			d.Why = append(d.Why, side+" subjects use the "+lint.ShownValue(shortName(strategy))+" strategy, which names subjects after record schemas, not topics")
 			continue
 		}
 		sides = append(sides, side)
@@ -128,7 +138,7 @@ func deriveTopics(c kcmigrate.Connector, l lookup, scope string, d *derivation) 
 		// A sink deserializes with the converter before any transform runs,
 		// so a routing transform does not change the subjects it reads.
 		if v, ok := l.get("topics"); ok && v != "" {
-			return splitList(v), "topics"
+			return splitList(v), keyTopics
 		}
 		if has(l, "topics.regex") {
 			d.Why = append(d.Why, "topics.regex selects topics by pattern, so the subjects cannot be listed offline")
@@ -146,7 +156,7 @@ func orUnknown(class string) string {
 	if class == "" {
 		return "connector"
 	}
-	return class
+	return lint.ShownValue(class)
 }
 
 func has(l lookup, key string) bool {
@@ -160,7 +170,7 @@ func debeziumTopics(c kcmigrate.Connector, l lookup, d *derivation) ([]string, s
 	if aliases, ok := l.get("transforms"); ok {
 		for _, a := range splitList(aliases) {
 			if typ, _ := l.get("transforms." + a + ".type"); strings.Contains(typ, "Router") {
-				d.Why = append(d.Why, "the transform "+a+" ("+shortName(typ)+") can rename topics, so the subjects cannot be derived offline")
+				d.Why = append(d.Why, "the transform "+lint.ShownValue(a)+" ("+lint.ShownValue(shortName(typ))+") can rename topics, so the subjects cannot be derived offline")
 				return nil, ""
 			}
 		}
@@ -170,7 +180,7 @@ func debeziumTopics(c kcmigrate.Connector, l lookup, d *derivation) ([]string, s
 		return nil, ""
 	}
 	prefix, ok := l.get("topic.prefix")
-	key := "topic.prefix"
+	key := keyTopicPrefix
 	if !ok || prefix == "" {
 		prefix, ok = l.get("database.server.name") // the legacy name
 		key = "database.server.name"

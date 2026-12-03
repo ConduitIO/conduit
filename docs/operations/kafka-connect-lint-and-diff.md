@@ -78,8 +78,12 @@ value compared. Connectors are paired by name (one unmatched pair is a rename). 
 - `tuning` has no data effect.
 - `secret` is a credential: reported as changed, never printed, not even a digest.
 
-`kc diff` prints a value only for a key the rule data knows and does not mark secret. Any other key, unknown ones
-included, is reported as added, removed or changed with no value.
+`kc diff` prints a value only for an exact-name allowlist of keys whose values cannot be secret (booleans, enums,
+numbers, class names, topic, table and slot names: for example `snapshot.mode`, `tasks.max`, `errors.tolerance`,
+`slot.name`, `topic.prefix`, `table.include.list`, `connector.class`), and only when the value is a plain token. Every
+other key is reported as added, removed or changed with no value, including keys the migration rule data knows: a
+prefix such as `transforms.` or `producer.override.` covers keys that hold credentials. URLs are never printed, under any
+key. The full list is in the design doc. Output is the same in text, `--json` and MCP, and in `--fail-on` runs.
 
 `--fail-on identity|behavior|any` makes the command a CI check (exit 2); without it a diff is a report and exits 0. The
 result also lists the lint findings the change introduced, resolved or left alone.

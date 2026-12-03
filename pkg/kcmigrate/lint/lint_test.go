@@ -368,3 +368,21 @@ func TestLint_NoValuesInOutput(t *testing.T) {
 	is.NoErr(err)
 	is.True(!strings.Contains(string(b), canary))
 }
+
+// A connector name or class that is not a plain identifier is never echoed.
+func TestLint_NeverEchoesAnUnsafeNameOrClass(t *testing.T) {
+	is := is.New(t)
+	const c = "CANARY-NAME-7"
+	res := run1(t, Request{Inputs: []kcmigrate.Input{
+		props("a.properties", "name=svc/"+c+"@h\nconnector.class=https://u:"+c+"@h/Class\ntasks.maxx=1\n"),
+	}, Preview: func(context.Context, []kcmigrate.Input, *kcmigrate.Input, kcmigrate.Format) (*kcmigrate.Report, error) {
+		return &kcmigrate.Report{Connectors: []kcmigrate.ReportConnector{{
+			Name: "svc/" + c + "@h", Class: "https://u:" + c + "@h/Class",
+			Entries: []kcmigrate.Entry{{Key: "k", Blocking: true, Code: kcmigrate.CodeConnectorClassUnsupported.Reason(), Reason: "r", Fix: "f"}},
+		}}}, nil
+	}})
+	b, err := json.Marshal(res)
+	is.NoErr(err)
+	is.True(!strings.Contains(string(b), c))
+	is.True(len(res.Findings) > 0)
+}

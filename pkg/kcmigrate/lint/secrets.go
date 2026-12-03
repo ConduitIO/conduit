@@ -69,3 +69,28 @@ var secretInValue = regexp.MustCompile(`(?i)(://[^/@\s:]+:[^/@\s]+@|[?&;\s](pass
 func LooksSecret(value string) bool {
 	return secretInValue.MatchString(value)
 }
+
+// safeName is the shape of a connector name that is shown as it is.
+var safeName = regexp.MustCompile(`^[A-Za-z0-9._,*:-]{1,200}$`)
+
+// DisplayName is the connector name as output shows it. A name is a
+// user-chosen string and can carry anything (a URL with a password, a
+// user/pw@host form), so a name outside a plain identifier shape is replaced
+// by the label of the file it came from. Pairing and lookups use the real
+// name; only output goes through here.
+func DisplayName(name, file string) string {
+	if safeName.MatchString(name) {
+		return name
+	}
+	return "connector in " + file
+}
+
+// ShownValue returns v when it is a plain identifier (a class name, an enum),
+// else a placeholder. Messages that must name a value from the input go
+// through it, so no message can carry a URL, a header or a credential.
+func ShownValue(v string) string {
+	if safeName.MatchString(v) {
+		return v
+	}
+	return "<value not shown>"
+}

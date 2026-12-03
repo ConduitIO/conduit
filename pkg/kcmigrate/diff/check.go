@@ -145,9 +145,9 @@ func drift(p pair, oldD, newD derivation) []Finding {
 	name := ""
 	switch {
 	case p.new != nil:
-		name = nameOf(*p.new)
+		name = disp(*p.new)
 	case p.old != nil:
-		name = nameOf(*p.old)
+		name = disp(*p.old)
 	}
 	reported := map[string]bool{}
 	for _, why := range append(append([]string(nil), oldD.Why...), newD.Why...) {

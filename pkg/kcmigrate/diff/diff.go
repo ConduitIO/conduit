@@ -254,6 +254,11 @@ func parseSide(side string, ins []kcmigrate.Input, format kcmigrate.Format) (par
 	return p, nil
 }
 
+const keyName = "name"
+
+// disp is the connector's name as output shows it; see lint.DisplayName.
+func disp(c kcmigrate.Connector) string { return lint.DisplayName(nameOf(c), c.File) }
+
 func nameOf(c kcmigrate.Connector) string {
 	if c.Name != "" {
 		return c.Name
@@ -354,7 +359,7 @@ func Diff(ctx context.Context, engine *rules.Engine, req Request) (Result, error
 	for _, p := range pairs {
 		c := compare(engine, p)
 		if p.old != nil && p.new != nil && nameOf(*p.old) != nameOf(*p.new) {
-			renames[nameOf(*p.old)] = nameOf(*p.new)
+			renames[disp(*p.old)] = disp(*p.new)
 		}
 		res.Connectors = append(res.Connectors, c)
 		res.Summary.add(c)
@@ -375,14 +380,14 @@ func Diff(ctx context.Context, engine *rules.Engine, req Request) (Result, error
 func compare(engine *rules.Engine, p pair) Connector {
 	switch {
 	case p.old == nil:
-		n := nameOf(*p.new)
+		n := disp(*p.new)
 		return Connector{
 			Name: n, Status: StatusAdded, Class: rules.DiffIdentity, Code: CodeConnectorAdded.Reason(), Changes: []Change{},
 			Message:    n + " exists only in the new version",
 			Suggestion: "confirm the connector should be created, and that its slot, consumer group and topics do not collide with an existing connector",
 		}
 	case p.new == nil:
-		n := nameOf(*p.old)
+		n := disp(*p.old)
 		return Connector{
 			Name: n, Status: StatusRemoved, Class: rules.DiffIdentity, Code: CodeConnectorRemoved.Reason(), Changes: []Change{},
 			Message:    n + " exists only in the old version",
@@ -405,9 +410,9 @@ func compare(engine *rules.Engine, p pair) Connector {
 	}
 	sort.Strings(keys)
 
-	out := Connector{Name: nameOf(*p.new), Status: StatusUnchanged, Changes: []Change{}}
+	out := Connector{Name: disp(*p.new), Status: StatusUnchanged, Changes: []Change{}}
 	if nameOf(*p.old) != nameOf(*p.new) {
-		out.OldName = nameOf(*p.old)
+		out.OldName = disp(*p.old)
 	}
 	for _, k := range keys {
 		o, hasOld := oldCfg[k]
@@ -441,14 +446,14 @@ func compare(engine *rules.Engine, p pair) Connector {
 // and the two are the same connector; adding the key makes them compare equal.
 func withName(c kcmigrate.Connector) []kcmigrate.KV {
 	for _, kv := range c.Config {
-		if kv.Key == "name" {
+		if kv.Key == keyName {
 			return c.Config
 		}
 	}
 	if c.Name == "" {
 		return c.Config
 	}
-	return append(append([]kcmigrate.KV(nil), c.Config...), kcmigrate.KV{Key: "name", Value: kcmigrate.NewValue(c.Name), Origin: kcmigrate.Origin{File: c.File}})
+	return append(append([]kcmigrate.KV(nil), c.Config...), kcmigrate.KV{Key: keyName, Value: kcmigrate.NewValue(c.Name), Origin: kcmigrate.Origin{File: c.File}})
 }
 
 func sameValue(a, b kcmigrate.Value) bool {
@@ -473,18 +478,16 @@ func change(engine *rules.Engine, class, key string, kind Kind, o kcmigrate.KV, 
 		cls = rules.DiffSecret
 	}
 	ch := Change{Key: key, Kind: kind, Class: cls, ConfigPath: "/config/" + strings.NewReplacer("~", "~0", "/", "~1").Replace(key), Origin: origin}
-	// Fail closed: a value is printed only when the rule data knows the key
-	// and does not mark it secret (and nothing else says it is one). Every
-	// other key, unknown ones included, is reported without its value,
-	// because an unknown key can hold a credential under any name
-	// (gcs.credentials.json, keyfile, headers=Authorization: Bearer ...).
-	// Invariant 6 / exposure: guard: diff-print-known-nonsecret-only tests=TestDiff_NeverPrintsAnUnclassifiedValue
+	// Fail closed. A value is printed only for a key on the exact-name
+	// allowlist (printable.go) whose values are also of a safe shape. Rule
+	// data, prefix rules and "known key" never make a value printable: a
+	// prefix such as transforms. or producer.override. covers keys that hold
+	// credentials. Everything else reports only added, removed or changed.
+	// Invariant 6 / exposure: guard: diff-print-allowlist-only tests=TestDiff_NeverPrints
 	switch {
 	case secret:
 		ch.Message = key + " " + verb(kind) + " (secret, value not shown)"
-	case !info.Known:
-		ch.Message = key + " " + verb(kind) + " (no rule data knows this key, so its value is not shown and it is classified behavior)"
-	default:
+	case printable(key, o.Value.Reveal(), hasOld) && printable(key, n.Value.Reveal(), hasNew):
 		if hasOld {
 			ch.Old = shown(o.Value.Reveal())
 		}
@@ -492,6 +495,10 @@ func change(engine *rules.Engine, class, key string, kind Kind, o kcmigrate.KV, 
 			ch.New = shown(n.Value.Reveal())
 		}
 		ch.Message = valueMessage(key, kind, ch.Old, ch.New)
+	case !info.Known:
+		ch.Message = key + " " + verb(kind) + " (value not shown; no rule data knows this key, so it is classified behavior)"
+	default:
+		ch.Message = key + " " + verb(kind) + " (value not shown)"
 	}
 	ch.Code, ch.Suggestion = classText(cls)
 	return ch

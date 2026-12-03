@@ -196,7 +196,7 @@ func TestKCDiff_HasNoRegistryArguments(t *testing.T) {
 func TestKCDiffAndLint_NeverEchoAnUnclassifiedValue(t *testing.T) {
 	is := is.New(t)
 	oldC, newC := kcPG, kcPG
-	for _, k := range []string{"gcs.credentials.json", "keyfile", "headers", "x.unknown.setting"} {
+	for _, k := range []string{"gcs.credentials.json", "keyfile", "headers", "x.unknown.setting", "producer.override.ssl.keystore.key", "transforms.x.headers", "driver.url", "connection.url", "connection.parameters", "value.converter.basic.auth.user.info", "topics", "name"} {
 		oldC += k + "=Authorization: Bearer CANARY-" + k + "-OLD\n"
 		newC += k + "=Authorization: Bearer CANARY-" + k + "-NEW\n"
 	}
@@ -207,6 +207,8 @@ func TestKCDiffAndLint_NeverEchoAnUnclassifiedValue(t *testing.T) {
 		res := kcCall(t, name, args)
 		b, err := json.Marshal(res)
 		is.NoErr(err)
-		is.True(!strings.Contains(string(b), "CANARY")) // structured and text content
+		if i := strings.Index(string(b), "CANARY"); i >= 0 {
+			t.Fatalf("%s leaks: %s", name, string(b)[max(0, i-150):i+30])
+		}
 	}
 }
