@@ -640,7 +640,8 @@ tests:
             - ackbytes-kafka-e512-200t
             - ackbytes-kafka-f-200t
           run: |
-            active() { PGPASSWORD=bench psql -h cdcparity-postgres -U bench -d bench -tAc "SELECT count(*) FROM pg_replication_slots WHERE slot_type = 'logical' AND active" 2>/dev/null | tr -d ' '; }
+            # PGCONNECT_TIMEOUT: a half-open connection must cost one poll, not the wait.
+            active() { PGCONNECT_TIMEOUT=5 PGPASSWORD=bench psql -h cdcparity-postgres -U bench -d bench -tAc "SELECT count(*) FROM pg_replication_slots WHERE slot_type = 'logical' AND active" 2>/dev/null | tr -d ' '; }
             n=0
             while :; do
               if [ "$(active)" -gt 0 ] 2>/dev/null; then

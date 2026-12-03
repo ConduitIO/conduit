@@ -249,7 +249,8 @@ for want in ("conduit-50t vs connect-50t", "conduit-50t-aa vs connect-50t",
 GATE = os.path.join(HERE, "ackbytes-gate.py")
 
 
-def gate(arms, rounds=3, gauge=None, extra="", env="loader_rate 60000\n", logs=None):
+def gate(arms, rounds=3, gauge=None, extra="", env="loader_rate 60000\n", logs=None,
+         files=None):
     """Run the gate over one synthetic run.
 
     `arms` maps tool -> per-round delta (records in a 60 s window), or a list of
@@ -258,7 +259,8 @@ def gate(arms, rounds=3, gauge=None, extra="", env="loader_rate 60000\n", logs=N
     environment.txt (None writes none); by default it records the design's
     60,000 records/s offered load. `logs` maps label -> that round's
     infra_postgres.log (None writes none); by default every round's loader met
-    its 60,000/s target.
+    its 60,000/s target. `files` maps a path relative to the run directory ->
+    bytes, written as given (a truncated archive, say).
     """
     text = HEADER
     gtext = "label,tool,verdict\n"
@@ -283,6 +285,11 @@ def gate(arms, rounds=3, gauge=None, extra="", env="loader_rate 60000\n", logs=N
             os.makedirs(sub, exist_ok=True)
             with open(os.path.join(sub, "infra_postgres.log"), "w") as f:
                 f.write(log)
+        for rel, data in (files or {}).items():
+            path = os.path.join(d, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(data)
         with open(os.path.join(d, "runs.csv"), "w") as f:
             f.write(text)
         with open(os.path.join(d, "ackbytes-gauge.csv"), "w") as f:
@@ -404,6 +411,20 @@ expect(gate(clean_b, logs={"r3-ackbytes-a-50t-aa": full}), 2,
        "r3-ackbytes-a-50t-aa: disk full", "A/A round whose disk filled")
 expect(gate(clean_b, logs={"r1-ackbytes-b-50t": None}), 2,
        "r1-ackbytes-b-50t: no loader lines", "B round with no loader log")
+# A WAL- or time-triggered checkpoint inside a compared round: that round paid
+# for full-page writes the others did not, so it is not the same Postgres.
+ckpt = loader_log(60000, 60000) + (
+    "cdcparity-postgres  | 2026-12-03 04:20:01.000 UTC [61] LOG:  checkpoint starting: wal\n")
+expect(gate(clean_b, logs={"r2-ackbytes-a-50t": ckpt}), 2,
+       "r2-ackbytes-a-50t: in-round Postgres checkpoint", "A round with an in-round checkpoint")
+# A captured log that cannot be read to the end (a truncated .gz from an
+# interrupted collection) is a check that did not run, so the round does not
+# count, even though its plain loader log looks healthy.
+import gzip as _gzip
+truncated = _gzip.compress(b"cdcparity-loader    | loader: 60000 ops/s (target 60000)\n" * 200)[:40]
+expect(gate(clean_b, files={"r1-ackbytes-b-50t/cdc-parity_x/infra_postgres.log.gz": truncated}), 2,
+       "r1-ackbytes-b-50t: unreadable log", "B round with a truncated log")
+
 # A starved round of an arm outside the compared pair does not void the pair.
 expect(gate(dict(clean_b, **{"ackbytes-kafka-e64-200t": A}),
             logs={"r1-ackbytes-kafka-e64-200t": starved}), 0,
@@ -427,6 +448,15 @@ p = run(mixed, loader=loader_log(60000, 60000),
         rounds=ab_rounds + ["r%d-conduit-50t" % r for r in (1, 2, 3)])
 if "no `loader-ceiling` arm" not in p.stdout:
     fail("summarize.py dropped UNQUALIFIED for a non-byte-cap arm without a ceiling")
+# ...and per row: the table must not label a non-byte-cap arm "relative only".
+# That label means "judged by ackbytes-gate.py", which never looks at it.
+rows_by_arm = {ln.split("|")[1].strip(): ln for ln in p.stdout.splitlines()
+               if ln.startswith("| ") and not ln.startswith("| arm")}
+if not rows_by_arm.get("conduit-50t", "").rstrip().endswith("| UNQUALIFIED |"):
+    fail("summarize.py's row for conduit-50t (no ceiling) is not UNQUALIFIED: %r"
+         % rows_by_arm.get("conduit-50t"))
+if "relative only" not in rows_by_arm.get("ackbytes-b-50t", ""):
+    fail("summarize.py's row for ackbytes-b-50t is not relative only in a mixed run")
 
 if fails:
     print("%d check(s) failed" % len(fails), file=sys.stderr)

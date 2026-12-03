@@ -38,6 +38,7 @@ die() { echo "SINK_GROUND_TRUTH_REFUSED: $*" >&2; exit 1; }
 
 # size FILE: its length in bytes without reading it. `ls -ln` field 5 is the
 # same on busybox, GNU and BSD; busybox `wc -c` would read the whole file.
+# shellcheck disable=SC2012 # one named file, and busybox has no stat -c in every build
 size() { ls -ln "$1" 2>/dev/null | awk 'NR==1 {print $5}'; }
 
 case "${1:-}" in
@@ -70,6 +71,7 @@ count)
     [ -n "$want" ] || continue
     # One read of exactly the snapshotted bytes: wc -lc gives the lines and the
     # bytes it actually got, so a file that shrank shows as got < want.
+    # shellcheck disable=SC2046 # split wc's two numbers into $1 and $2
     set -- $(head -c "$want" "$f" 2>/dev/null | wc -lc)
     lines=${1:-}; got=${2:-}
     [ -n "$lines" ] && [ "$got" = "$want" ] ||
