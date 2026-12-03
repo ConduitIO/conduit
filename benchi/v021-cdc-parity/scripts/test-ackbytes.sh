@@ -161,8 +161,9 @@ want_patch e256 "$CONST" 'const DefaultSourceAckBacklogBytes = 256 << 20'
 want_patch e512 "$CONST" 'const DefaultSourceAckBacklogBytes = 512 << 20'
 want_patch f 'func (s *Source) ackFlushOnWait() bool { return !s.ackFlushOnWaitOff }' \
   'func (s *Source) ackFlushOnWait() bool { return false }'
-extra=$(ls patches | grep -vxE 'e64\.patch|e256\.patch|e512\.patch|f\.patch' || true)
-[ -z "$extra" ] || fail "patches/ holds files no arm applies: $extra"
+for p in patches/*; do
+  case "${p#patches/}" in e64.patch|e256.patch|e512.patch|f.patch) ;; *) fail "patches/ holds $p, which no arm applies" ;; esac
+done
 
 # Against #3471 itself, when this clone has it (CI's shallow checkout does not;
 # run.sh applies with --check on every build regardless, and stops on failure).

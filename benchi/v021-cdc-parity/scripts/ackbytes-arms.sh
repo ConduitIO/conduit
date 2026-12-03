@@ -60,7 +60,7 @@ ackbytes_spec() {
 # stderr; returns 1 if there is any. Arms that are not byte-cap arms are ignored.
 # Reads ACKBYTES_CONTROL_REF, ACKBYTES_IMPL_REF and CONDUIT_ENGINE.
 ackbytes_check() {
-  local here arm spec image build patch cap flush bad=0
+  local here arm spec build patch bad=0
   here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
   for arm in "$@"; do
     [[ $arm == ackbytes-* ]] || continue
@@ -68,7 +68,7 @@ ackbytes_check() {
       echo "$arm is not a byte-cap arm; see scripts/ackbytes-arms.sh for the list" >&2
       bad=1; continue
     fi
-    read -r image build patch cap flush <<<"$spec"
+    read -r _ build patch _ <<<"$spec"
     local ref_var=ACKBYTES_CONTROL_REF
     [ "$build" = impl ] && ref_var=ACKBYTES_IMPL_REF
     if ! [[ ${!ref_var:-} =~ ^[0-9a-f]{40}$ ]]; then
