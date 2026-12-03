@@ -229,6 +229,7 @@ echo "==> recording environment"
   echo "snapshot_mode never (a WORKLOAD choice, not a default)"
   echo "conduit_connectors $(grep -E 'conduit-connector-(postgres|s3|file|kafka|sdk) ' ../../go.mod | awk '{print $1"@"$2}' | tr '\n' ' ')"
   echo "kernel $(uname -r) cpus=$(nproc) mem_kb=$(awk '/MemTotal/{print $2}' /proc/meminfo)"
+  echo "postgres_config $(awk '$1=="-" && $2=="-c" {getline; if ($2 ~ /^[a-z_]+=/) printf "%s ", $2}' infra/compose.yml)(infra/compose.yml)"
   # df runs in a container: /var/lib/docker is root-only and run.sh is not.
   echo "postgres_data docker volume cdcparity-pgdata on $(docker run --rm -v cdcparity-pgdata:/d alpine:3.20 df -P /d 2>/dev/null | awk 'NR==2{print $1" ("$2" KiB)"}' | grep . || echo unknown) (not tmpfs; emptied at each arm's start)"
   echo "disk ${BENCH_DISK:-unknown (run.sh invoked directly; run-aws.sh records the provisioned volume)}"

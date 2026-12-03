@@ -439,6 +439,24 @@ part of the run, so it never reached the limit. With Postgres on disk neither
 arm's backlog is bounded by RAM. Postgres also now pays for real WAL fsyncs, so runs
 from before and after this change are not comparable; the loader ceiling is
 measured again in every pass. MinIO (the S3 arms) still uses tmpfs.
+
+Postgres runs with `max_wal_size=32GB`, `checkpoint_timeout=30min` and
+`wal_init_zero=off` (from 2026-12-03). At the 1 GB default, the loader's WAL
+forced a checkpoint every 3.5 seconds (median), and full-page writes after each
+checkpoint inflated WAL. On EBS the loader then underran in every round of pass
+N. The disk was not the limit: diagnostic C (`wal_init_zero=off` alone)
+underran in 8 of 8 arm rounds with the disk never above 701 MB/s of 1250.
+Diagnostic D (`max_wal_size=16GB` and `wal_init_zero=off`, otherwise identical
+to C) underran in 0 of 8 arm rounds, the arms' WAL fell from 147-197 to 34 MB/s
+at a similar row rate, and the loader ceiling rose from 238k to 362k ops/s.
+Postgres starts a WAL-triggered checkpoint at about `max_wal_size / (1 +
+checkpoint_completion_target)`, 8.4 GiB at 16GB, and D's Conduit file rounds
+wrote 7.8-8.0 GB, so the committed value is 32GB (about 16.8 GiB), and the
+timeout is raised past the roughly 4-minute rounds. `scripts/summarize.py`
+disqualifies any round whose Postgres log shows a `wal` or `time` checkpoint,
+because that round alone paid for full-page writes. The WAL MB/s column is not
+comparable with runs before that date. The `postgres_config` line in
+`environment.txt` records the settings.
 `scripts/summarize.py` disqualifies any round whose captured logs contain `No
 space left on device`, whatever filled.
 

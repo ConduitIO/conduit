@@ -60,6 +60,30 @@ services:
       - max_replication_slots=10
       - -c
       - max_wal_senders=10
+      # Checkpoints. At the default max_wal_size (1 GB) the loader's WAL
+      # forced a checkpoint every 3.5 s (median; p90 6 s), and every page
+      # touched after a checkpoint is written to WAL in full. On tmpfs that
+      # cost nothing; on EBS the loader underran in all 36 rounds of pass N
+      # (2026-12-02). Diagnostic C (wal_init_zero=off alone) still underran
+      # in 8 of 8 arm rounds while its disk never passed 701 MB/s of 1250, so
+      # the disk was not the limit. Diagnostic D (both settings, otherwise
+      # identical to C) underran in 0 of 8 arm rounds, cut the arms' WAL
+      # from 147-197 to 34 MB/s and raised the loader ceiling from 238k to
+      # 362k ops/s. Postgres starts a WAL-triggered checkpoint at about
+      # max_wal_size / (1 + checkpoint_completion_target), 8.4 GiB at 16GB,
+      # and D's Conduit file rounds wrote 7.8-8.0 GB, too close; a full pass
+      # at those settings would push some rounds over and others not. So the
+      # run uses 32GB (trigger about 16.8 GiB) and checkpoint_timeout=30min
+      # (rounds last about 4 minutes; the 5 min default is too close), and
+      # scripts/summarize.py disqualifies any round that still logs a wal or
+      # time checkpoint. wal_init_zero=off is kept because D measured it.
+      # All apply to every arm alike.
+      - -c
+      - max_wal_size=32GB
+      - -c
+      - checkpoint_timeout=30min
+      - -c
+      - wal_init_zero=off
     volumes:
       - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
       - cdcparity-pgdata:/var/lib/postgresql/data

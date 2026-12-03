@@ -162,6 +162,24 @@ if UNQUAL not in p.stdout or "r2-conduit" not in p.stdout or "disk filled" not i
     fail("a round whose sink log reports 'No space left on device' did not disqualify the run: %s"
          % p.stdout[:300])
 
+# A WAL- or time-triggered checkpoint inside a round disqualifies the run. With
+# the default max_wal_size, pass N (2026-12-02) checkpointed every 3.5 s and the
+# full-page writes after each one starved the loader; infra/compose.yml spaces
+# them so none falls in a round, and a round that still logs one measured a
+# different Postgres from its neighbours. Shutdown checkpoints are normal.
+SHUTDOWN_CKPT = "cdcparity-postgres | 2026-12-03 00:10:00.000 UTC [27] LOG:  checkpoint starting: shutdown immediate\n"
+for trigger in ["wal", "time"]:
+    p = run(clean, loader=loader_log(20000, 20000) + SHUTDOWN_CKPT +
+            "cdcparity-postgres | 2026-12-03 00:05:00.000 UTC [27] LOG:  checkpoint starting: %s\n" % trigger,
+            rounds=["r1-conduit", "r2-conduit", "r3-conduit"])
+    if UNQUAL not in p.stdout or "checkpoint" not in p.stdout:
+        fail("rounds that logged a '%s' checkpoint did not disqualify the run: %s"
+             % (trigger, p.stdout[:300]))
+p = run(clean, loader=loader_log(20000, 20000) + SHUTDOWN_CKPT,
+        rounds=["r1-conduit", "r2-conduit", "r3-conduit"])
+if UNQUAL in p.stdout or HDR_OK not in p.stdout:
+    fail("a shutdown checkpoint disqualified an otherwise healthy run: %s" % p.stdout[:300])
+
 # A truncated .gz log (an interrupted collection) must not crash the summary.
 with tempfile.TemporaryDirectory() as d:
     with open(os.path.join(d, "runs.csv"), "w") as f:

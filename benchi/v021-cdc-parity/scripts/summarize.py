@@ -155,6 +155,33 @@ def read_log_lines(path):
     return lines
 
 
+# A checkpoint Postgres started because of WAL volume or its timer, not the
+# shutdown at the end of an arm. infra/compose.yml spaces checkpoints so none
+# falls inside a round; one that does writes every touched page to WAL in full
+# for that round only, so the round measured a different Postgres.
+CHECKPOINT_IN_ROUND = re.compile(r"checkpoint starting:[a-z ]*\b(wal|time)\b")
+
+
+def checkpoint_rounds(dirs):
+    """Measured rounds whose Postgres log records a WAL- or time-triggered
+    checkpoint. At the default max_wal_size, pass N (2026-12-02) took one every
+    3.5 s, and the full-page writes after each starved the loader in every
+    round. Postgres starts one at about max_wal_size / (1 +
+    checkpoint_completion_target) of WAL, or at checkpoint_timeout, so a
+    longer or heavier round can reach either; this says so instead of letting
+    that round's rate stand beside rounds that had none."""
+    found = []
+    for d in dirs:
+        for round_dir in sorted(glob.glob(os.path.join(d, "*"))):
+            if not os.path.isdir(round_dir) or os.path.basename(round_dir).startswith("warmup"):
+                continue
+            for path in glob.glob(os.path.join(round_dir, "**", "infra_postgres.log*"), recursive=True):
+                if any(CHECKPOINT_IN_ROUND.search(ln) for ln in read_log_lines(path)):
+                    found.append(os.path.basename(round_dir))
+                    break
+    return found
+
+
 def disk_full_rounds(dirs):
     """Measured rounds in which any captured log reports a full disk.
 
@@ -330,6 +357,7 @@ def main(dirs):
                         f"it could not deliver the offered load, so those rounds measured the "
                         f"loader and not the arm.")
     full = disk_full_rounds(dirs)
+    ckpt = checkpoint_rounds(dirs)
     if UNREADABLE:
         shown = sorted(set(UNREADABLE))
         liveness.append(f"{len(shown)} captured log(s) could not be read to the end "
@@ -342,6 +370,11 @@ def main(dirs):
                         f"Postgres or a sink failed mid-window, so those counts include an "
                         f"outage. Find what filled (EBS volume, a tmpfs, /dev/shm) before "
                         f"measuring again.")
+    if ckpt:
+        liveness.append(f"Postgres took a WAL- or time-triggered checkpoint in {len(ckpt)} round(s) "
+                        f"({', '.join(ckpt[:4])}{', ...' if len(ckpt) > 4 else ''}): those rounds "
+                        f"paid for full-page writes the others did not. Raise max_wal_size or "
+                        f"checkpoint_timeout in infra/compose.yml (README.md, \"The disk limit\").")
     for label, achieved, target in shortfalls:
         liveness.append(f"`{label}`: the loader delivered {achieved:,}/s against a target of "
                         f"{target:,}/s ({100 * achieved / target:.1f}%), so that round was starved.")
