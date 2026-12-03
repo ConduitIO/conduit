@@ -187,12 +187,16 @@ PR's, and is not verified here. A failure of that call fails the commit, so the 
 releases no ack. `AllowUnsyncedCommits` skips it, as it skips `SyncWrites` on every platform. An issue will be filed
 upstream in ristretto for `msync` on darwin; the commons call is the fix until a ristretto release is adopted.
 
-**Fallback must fail closed.** As written, PR 372 falls back to a plain `fsync` when the filesystem answers
-`F_FULLFSYNC` with `ENOTSUP` (for example SMB). A plain `fsync` on macOS is not power-loss durable, so that fallback
-quietly reintroduces the gap this document is about. The requirement on the implementation is: when `F_FULLFSYNC` is
-not supported, the commit returns a coded error, or the store refuses to open, unless `AllowUnsyncedCommits` was
-passed; it never degrades to `fsync` and reports success. The review of PR 372 asks for that change, and this
-document does not treat the PR as meeting the requirement until it lands.
+**The unsupported-volume case fails closed.** `F_FULLFSYNC` is not available on every volume (for example SMB), and a
+plain `fsync` on macOS is not power-loss durable, so the store must never fall back to it. As approved at
+`7f821cec`, PR 372 probes `F_FULLFSYNC` once when the store opens: on a volume that does not support it, `badger.New`
+refuses to open and returns `ErrDurabilityUnsupported` (code `BADGER_DURABILITY_UNSUPPORTED`; the remedy is to move
+the data directory to a local volume), unless `AllowUnsyncedCommits()` was passed. A flush error after a commit fails
+that commit. The `fsync` fallback is gone.
+
+Known test issue, not a durability gap: `conduit-commons` issue 373 tracks a flaky handoff test on darwin
+(`TestDB_Set_HandoffReportsEachOutcomeOnce`, whose race window the per-commit flush widens; the PR's own test skips the
+flush for it). It affects the commons test suite on macOS only; it does not change what `Commit` guarantees.
 
 SQLite on darwin gets `PRAGMA fullfsync(1)` and `PRAGMA checkpoint_fullfsync(1)` alongside `synchronous=FULL`, so
 SQLite's own syncs use `F_FULLFSYNC` there.
@@ -255,7 +259,7 @@ connector (alternative 3 there); it stays correct and costs nothing extra on a f
 | Storage lies about flush (volatile cache, `nobarrier`, virtualization that acks flush early) | Not detectable from inside. Documented as an operator requirement in the operations runbook; this is outside what the code can assert. |
 | Postgres with `fsync=off` or `synchronous_commit=off` | Fails startup with a coded error naming the setting to change. |
 | Operator opts out (`db.allowUnsyncedCommits`, which passes `AllowUnsyncedCommits`) | Explicit, loudly named, logged at warn on every start. Not the default. |
-| `F_FULLFSYNC` unsupported on darwin (for example SMB) | Must fail closed: coded error from `Commit`, or refuse to open, unless `AllowUnsyncedCommits`. Not a fallback to `fsync` (see _macOS_). |
+| `F_FULLFSYNC` unsupported on darwin (for example SMB) | `badger.New` refuses to open and returns `ErrDurabilityUnsupported` (code `BADGER_DURABILITY_UNSUPPORTED`) unless `AllowUnsyncedCommits()` was passed; there is no fallback to `fsync` (see _macOS_). A flush error after a commit fails that commit. |
 | In-memory store | Not durable by design; unchanged. |
 
 ## Upgrade and rollback
