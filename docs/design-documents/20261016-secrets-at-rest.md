@@ -295,7 +295,7 @@ not built, and only its downgrade guard shipped. Recommend marking 1014 "superse
      store error on any record, transaction failure, or marker write failure): engine start then refuses
      fail closed with a coded error (proposed `store.secrets_migration_incomplete`, naming the record id
      and store error) until the migration marker is written. The guard keys on the absence of the marker,
-     so a completed migration never refuses a start.
+     so a completed migration never refuses a start unless the final verification below finds plaintext.
    - Plaintext never survives a completed migration in a live record: after the marker is written, a scan
      of the decoded records in the scope above finds no value that equals a stored plaintext for which a
      reference exists.
@@ -314,6 +314,36 @@ not built, and only its downgrade guard shipped. Recommend marking 1014 "superse
    write-then-rename on a single record); idempotent (a scrubbed record has nothing left to rewrite);
    the migration-complete marker is written in the same transaction as the last record. A SIGKILL at any
    instant leaves each record either fully old or fully new, and the next start resumes. Invariant 5.
+
+   Ordering against provisioning (required). On a direct v0.20 to new upgrade the stored `Config` of every
+   provisioned entity is still the expanded plaintext until reconcile has run: v0.20 expanded `${VAR}` at
+   parse time and stored the result, and the new parser stores the file text (`hooks.go:21-30` is a no-op).
+   The reference text the migration writes into `LastActiveConfig` exists only in `Config` after reconcile
+   has rewritten it, or in the file template. A migration that runs before provisioning therefore finds no
+   reference, scrubs nothing, writes its completion marker, and reconcile then rewrites `Config` while
+   `LastActiveConfig` stays plaintext behind a marker that says done. Required order in `initServices`
+   (`pkg/conduit/runtime.go:1722` and `:1743` at origin/main `7823a228`): `ProvisionService.Init`, then the
+   migration, then the verification below, then `lifecycleService.Init`; no pipeline starts and no API
+   listener serves before the verification passes. The alternative, that provisioning never writes an
+   expanded value, is already true under the shipped parser (provisioning stores the file text, references
+   as written) and is kept as a tested property, not as the mechanism: it does not reach the stale
+   pre-upgrade copies, which are the gap. When provisioning is disabled (`Disabled`, `runtime.go:1715-1721`)
+   or returns an error for a pipeline whose file carries references (`ProvisioningErr`, `runtime.go:1724-1729`;
+   today the runtime logs it and continues), the migration cannot know that pipeline's references: the
+   verification below refuses, naming the pipeline, rather than treating an unreconciled record as clean.
+
+   Final verification (required, every start, independent of the marker). After the migration, and again
+   as a tripwire after `lifecycleService.Init` returns and before the runtime reports ready, a read-only
+   scan of the decoded records in every store in the scope above (connector, processor, pipeline DLQ;
+   badger, SQLite or Postgres, whichever backs the runtime) looks for any stored value at a key whose
+   reference is known (the record's `Config` value, or the provisioned file template, is a reference) while
+   another stored copy of that key (`LastActiveConfig`, DLQ settings, the `Config` of a provisioned entity
+   that differs from its template) is not that reference. Any hit refuses with `store.secrets_migration_incomplete`
+   naming record id, setting path and a suggested fix. The refusal is the same code used for a store error
+   during the migration, so the guard fires on the marker being absent or the scan finding a hit; a marker
+   alone never clears it. The pre-lifecycle scan means a refusal starts nothing. Values with no reference
+   anywhere (API-created literals, entities whose file is gone) are out of the scan by definition, as stated
+   under API-created values above.
 
    Guards are marked `// guard: <name> tests=<regexp>` per CLAUDE.md, with these as the named tests. They
    must fail without the migration:
@@ -336,6 +366,25 @@ not built, and only its downgrade guard shipped. Recommend marking 1014 "superse
    - `TestSecretsMigration_StoreErrorRefusesStart`: inject a store error on a record, then on the marker
      write; assert engine start refuses with the coded error until the migration completes, and that a
      retry after the fault completes it.
+   - `TestSecretsMigration_DirectV020UpgradeProvisionedPlaintext` (upgrade suite, a real v0.20.x binary
+     against the new one): run v0.20.x with `pipelines.path` holding pipeline files whose connector and
+     processor settings are `${DB_PASSWORD}`-style references and the variables set, so the store holds the
+     expanded canary in `Config` and `LastActiveConfig`; cover a running, a stopped and a never-started
+     pipeline; stop it; start the new binary on the same store with the same files mounted and the variables
+     in `env.allow`. Assert on the decoded records, on badger, SQLite and Postgres: no canary in `Config` or
+     `LastActiveConfig` of any connector, processor or DLQ record; the stored value is the reference text
+     (so provisioning wrote the file text, not an expanded value); positive control, the same scan finds the
+     canary before the new binary starts. Guard `// guard: secrets-migration-after-provisioning
+     tests=TestSecretsMigration_DirectV020UpgradeProvisionedPlaintext`: moving the migration ahead of
+     `ProvisionService.Init` must turn this test red.
+   - `TestSecretsMigration_FinalVerificationRefusesOnPlaintext`: after a clean migration, write a plaintext
+     copy at a key that has a reference through the store API, start, and assert the refusal
+     `store.secrets_migration_incomplete` with record id and setting path, that no pipeline started, and
+     that a clean store does not refuse (a completed marker alone does not clear it). Guard `// guard:
+     secrets-final-verification tests=TestSecretsMigration_FinalVerificationRefusesOnPlaintext`.
+   - `TestSecretsMigration_ProvisioningErrorRefuses`: make provisioning fail for a pipeline whose file carries
+     references (and a run with provisioning disabled over a store that still holds that pipeline's
+     plaintext); assert the same refusal naming the pipeline and no pipeline started.
    - Both engines (`pkg/lifecycle`, `pkg/lifecycle-poc`) run the migration on their startup path.
 
 7. **Not in the doc: pre-upgrade plaintext meets the new resolver.** A stored expanded secret that contains `$`
@@ -398,7 +447,9 @@ the upgrade, and the doc's "re-provision once" does not fix it (a start refusal 
 pipeline that never starts). It is closed by the required amendment (a
 store migration that scrubs every stored connector, processor and DLQ record in every branch, warns with
 `store.plaintext_secret_unmigrated` where the reference cannot be resolved, and refuses start only if the
-migration itself could not complete; PR F, Tier 1), not by deferral. API-created literal values have no
+migration itself could not complete or the final verification scan finds plaintext, with the migration run after
+`ProvisionService.Init` and before any pipeline starts, so a direct v0.20 upgrade cannot write plaintext back
+behind a completed marker; PR F, Tier 1), not by deferral. API-created literal values have no
 reference, are not touched and predate this design. Only the `$name`-inside-old-plaintext case
 (item 7) stays contingent. No external-secret-store claim is made, so v0.22 scope is unaffected. No
 SettingRefs decision should be taken from 1014 without a superseding ADR, since 1014 and the code disagree.
@@ -415,6 +466,9 @@ SettingRefs decision should be taken from 1014 without a superseding ADR, since 
 - Whether every connector's update lifecycle hook accepts a scrubbed key arriving as new (item 6, PR F).
 - Whether any other stored settings field exists beyond connector `Config`/`LastActiveConfig`, processor
   `Config` and pipeline DLQ settings; I read the instance structs, not the three stores' encoders.
+- The v0.20 expand-at-parse behaviour and the store contents after a v0.20 run (item 6 ordering): read from
+  the doc and from `hooks.go`, not run against a v0.20.x binary; `TestSecretsMigration_DirectV020UpgradeProvisionedPlaintext`
+  is what establishes it.
 
 ## Effort estimate (2026-12-03)
 
@@ -432,14 +486,14 @@ Build days are small because observed throughput is high (#3471 Tier 1 open-to-m
 | C | Populate `SettingRefs` from `Settings`, both engines; downgrade tests on real v0.20.x binaries (success, failed reconcile, missing path, optional credential) | 1 | 1.0 | 2 / 4 / 4 | 4 x 0.25 = 1.0 | 1.0 + 1.0 = 2.0 | 1.5-2.0 |
 | D | Canary scan merge gate on badger, SQLite, Postgres (positive control, restart, update, DLQ); N to N+1 upgrade test | 1 | 1.2 | 2 / 4 / 4 | 4 x 0.25 = 1.0 | 1.2 + 1.0 = 2.2 | 1.7-2.2 |
 | E | Runbook, release notes (downgrade floor v0.20.2, residue per D6, API-created values), `conduit.io` source and `llms.txt` together | 2 | 0.3 | 1 / 1 / 2 | 1 x 0.25 = 0.25 | 0.3 + 0.25 = 0.55 | 0.55-0.80 |
-| F | Unconditional store migration (item 6 amendment): scrub every stored connector (`Config`, `LastActiveConfig`), processor and DLQ record in every branch, persisted update-event mark, `store.plaintext_secret_unmigrated` warning, incomplete-migration start refusal, completion marker, both engines; owns the four `TestSecretsMigration_*` tests including SIGKILL on three backends | 1 | 1.0 | 2 / 4 / 4 | 4 x 0.25 = 1.0 | 1.0 + 1.0 = 2.0 | 1.5-2.0 |
-| Total (A-F) | 4 Tier 1 (B, C, D, F), 2 Tier 2/3 (A, E) | | 4.2 | | 4 x (4 x 0.25) + 2 x (1 x 0.25) = 4.0 + 0.5 = 4.5 | 4.2 + 4.5 = 8.7 | 6.7-9.2 |
+| F | Unconditional store migration (item 6 amendment): scrub every stored connector (`Config`, `LastActiveConfig`), processor and DLQ record in every branch, persisted update-event mark, `store.plaintext_secret_unmigrated` warning, incomplete-migration start refusal, completion marker, run order after `ProvisionService.Init`, final verification scan (pre-lifecycle and tripwire), both engines; owns the seven `TestSecretsMigration_*` tests including SIGKILL on three backends and the direct v0.20 upgrade | 1 | 1.25 | 2 / 4 / 4 | 4 x 0.25 = 1.0 | 1.25 + 1.0 = 2.25 | 1.75-2.25 |
+| Total (A-F) | 4 Tier 1 (B, C, D, F), 2 Tier 2/3 (A, E) | | 4.45 | | 4 x (4 x 0.25) + 2 x (1 x 0.25) = 4.0 + 0.5 = 4.5 | 4.45 + 4.5 = 8.95 | 6.95-9.45 |
 
-Range arithmetic: low = 0.45 + 1.0 + 1.5 + 1.7 + 0.55 + 1.5 = 6.7; high = 0.70 + 1.5 + 2.0 + 2.2 + 0.80 + 2.0 = 9.2.
+Range arithmetic: low = 0.45 + 1.0 + 1.5 + 1.7 + 0.55 + 1.75 = 6.95; high = 0.70 + 1.5 + 2.0 + 2.2 + 0.80 + 2.25 = 9.45.
 There is no "without F" total: F is required. Order: D's scan exists before C merges; F before any release that
 carries the reference form to stopped pipelines.
 
-Optional, priced separately and outside the 8.7 total:
+Optional, priced separately and outside the 8.95 total:
 
 | PR | Scope | Tier | Build days | Rounds (low/point/high) | Review days (point) | Total point | Range |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -447,11 +501,11 @@ Optional, priced separately and outside the 8.7 total:
 
 ### Reconciliation with the review figure
 
-Reviewer final total: 8.7 agent-days (4 Tier 1 PRs, 2 Tier 2/3 PRs, build 4.2). Mine: 4.2 build + 4.5 review
-= 8.7, a difference of 0.0. I classified the PRs as the reviewer did (B, C, D, F Tier 1; A, E Tier 2/3) and
-kept my build days, which the reviewer's own build figure matches. The widened scope of F (every stored
-record, persisted update-event mark, warning, incomplete-migration guard) is inside F's 1.0 build day and
-4 Tier 1 rounds; it does not move the total.
+Reviewer final total: 8.7 agent-days (4 Tier 1 PRs, 2 Tier 2/3 PRs, build 4.2). Mine: 4.45 build + 4.5 review
+= 8.95, a difference of +0.25. The tiering is the reviewer's (B, C, D, F Tier 1; A, E Tier 2/3). The 0.25 is one
+required change since that figure: PR F now owns the run order after provisioning and the final verification scan
+(pre-lifecycle and tripwire), plus three more tests (direct v0.20 upgrade, final verification, provisioning error).
+I priced it as 0.25 build day on F; the review rounds do not change.
 
 Main uncertainty drivers:
 
