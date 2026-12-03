@@ -158,6 +158,13 @@ func DestinationPluginWithRecords(records []opencdc.Record) ConfigurableDestinat
 // plugin and the plugin refused it). It models a record the destination can
 // never accept, such as one over a size limit. It never errors the stream.
 func DestinationPluginWithRejectAll(ackErr string) ConfigurableDestinationPluginOption {
+	return DestinationPluginWithRejectMatching(ackErr, func(opencdc.Record) bool { return true })
+}
+
+// DestinationPluginWithRejectMatching is DestinationPluginWithRejectAll for the
+// records reject returns true for; it acks every other record without error.
+// It models one poison record among records the destination accepts.
+func DestinationPluginWithRejectMatching(ackErr string, reject func(opencdc.Record) bool) ConfigurableDestinationPluginOption {
 	return configurableDestinationPluginOptionFunc(func(p *ConfigurableDestinationPlugin) {
 		p.onRun = append(p.onRun, func() error {
 			serverStream := p.Stream.Server()
@@ -171,7 +178,10 @@ func DestinationPluginWithRejectAll(ackErr string) ConfigurableDestinationPlugin
 				}
 				acks := make([]pconnector.DestinationRunResponseAck, len(req.Records))
 				for i, got := range req.Records {
-					acks[i] = pconnector.DestinationRunResponseAck{Position: got.Position, Error: ackErr}
+					acks[i] = pconnector.DestinationRunResponseAck{Position: got.Position}
+					if reject(got) {
+						acks[i].Error = ackErr
+					}
 				}
 				if err := serverStream.Send(pconnector.DestinationRunResponse{Acks: acks}); err != nil {
 					return cerrors.Errorf("destination mock send stream error: %w", err)

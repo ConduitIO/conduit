@@ -29,6 +29,7 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/metrics/measure"
 	lifecyclev1 "github.com/conduitio/conduit/pkg/lifecycle"
 	"github.com/conduitio/conduit/pkg/lifecycle-poc/funnel"
+	"github.com/conduitio/conduit/pkg/lifecycle/recoverytrack"
 	"github.com/conduitio/conduit/pkg/pipeline"
 	"github.com/conduitio/conduit/pkg/plugin"
 	connectorPlugin "github.com/conduitio/conduit/pkg/plugin/connector"
@@ -298,6 +299,11 @@ type runnablePipeline struct {
 	// counter survives the rp swap on restart. Mirrors pkg/lifecycle.
 	backoff          *backoff.Backoff
 	recoveryAttempts *atomic.Int64
+	// recovery is the per-source no-progress tracker (#2997). Like
+	// recoveryAttempts it is carried across recovery restarts by Start, so it
+	// counts the whole sequence; a manual start builds a new one and so gets a
+	// fresh budget. The workers of this run record into it.
+	recovery *recoverytrack.Tracker
 
 	// intentionalStop is set by stopRunnablePipeline's graceful-stop branch,
 	// before it calls Stop on every worker, to mark this run as one an operator (or
@@ -596,6 +602,7 @@ func (s *Service) startRun(ctx context.Context, pipelineID string, predecessor *
 	if oldRp, ok := s.runningPipelines.Get(pipelineID); ok {
 		rp.backoff = oldRp.backoff
 		rp.recoveryAttempts = oldRp.recoveryAttempts
+		rp.setRecovery(oldRp.recovery)
 	}
 
 	// A new run supersedes any terminal error recorded by a previous run of this
@@ -1451,7 +1458,7 @@ func (s *Service) buildRunnablePipeline(
 		sourceIDs = append(sourceIDs, srcTaskSet.sourceID)
 	}
 
-	return &runnablePipeline{
+	rp := &runnablePipeline{
 		pipeline:  pl,
 		workers:   workers,
 		sourceIDs: sourceIDs,
@@ -1467,7 +1474,19 @@ func (s *Service) buildRunnablePipeline(
 			Jitter: true,
 		},
 		recoveryAttempts: &atomic.Int64{},
-	}, nil
+	}
+	rp.setRecovery(recoverytrack.New())
+	return rp, nil
+}
+
+// setRecovery makes t the run's recovery tracker and points every worker at
+// its entry for that worker's source. It must be called before the run's
+// workers start: they read the entry without synchronisation.
+func (rp *runnablePipeline) setRecovery(t *recoverytrack.Tracker) {
+	rp.recovery = t
+	for _, w := range rp.workers {
+		w.Progress = t.Source(w.Source.ID())
+	}
 }
 
 // buildSharedTail builds the TaskNode subtree(s) shared by every source
@@ -2653,14 +2672,20 @@ func (s *Service) recoverPipeline(ctx context.Context, rp *runnablePipeline, cau
 	defer s.setPhase(rp, phaseFinishing)
 	if !s.metricsDisabled {
 		measure.PipelineRecoveringCount.WithValues(rp.pipeline.Config.Name).Inc()
-		measure.PipelineRecoveriesCounter.WithValues(rp.pipeline.Config.Name, pipeline.RecoveryCause(cause)).Inc()
 	}
+	// Counted whether or not metrics are enabled: the count drives the status
+	// message, the warning and the degrade.
+	recovery := rp.recovery.RecordRecovery(cause)
+	if !s.metricsDisabled {
+		measure.PipelineRecoveriesCounter.WithValues(rp.pipeline.Config.Name, recovery.Cause).Inc()
+	}
+	recoverytrack.Log(ctx, s.logger, rp.pipeline.ID, recovery, s.errRecoveryCfg.MaxSameRecordRetries)
 
 	// A failed Recovering write does not stop the recovery: the status is a
 	// report (#2899). Before, the store error was returned as the recovery's
 	// error, so a status-store blip degraded a pipeline that would have
 	// recovered.
-	s.writeStatus(ctx, rp, pipeline.StatusRecovering, pipeline.RecoveryMessage(cause))
+	s.writeStatus(ctx, rp, pipeline.StatusRecovering, recovery.Message(s.errRecoveryCfg.MaxSameRecordRetries))
 
 	// Exit the goroutine and attempt to restart the pipeline.
 	return s.StartWithBackoff(ctx, rp)
@@ -2691,6 +2716,13 @@ func (s *Service) StartWithBackoff(ctx context.Context, rp *runnablePipeline) er
 
 	if s.errRecoveryCfg.MaxRetries != lifecyclev1.InfiniteRetriesErrRecovery && attempt > s.errRecoveryCfg.MaxRetries {
 		return cerrors.FatalError(cerrors.Errorf("failed to recover pipeline %s after %d attempts: %w", rp.pipeline.ID, attempt, pipeline.ErrPipelineCannotRecover))
+	}
+
+	// Invariants 1 and 3: the degrade acks and drops nothing, the source
+	// position stays where it is.
+	// guard: recovery-bound-degrade-v2 tests=^TestRecoveryBound_V2_DegradesAtLimit$
+	if err := rp.recovery.Exhausted(s.errRecoveryCfg.MaxSameRecordRetries); err != nil {
+		return err
 	}
 
 	duration := rp.backoff.ForAttempt(float64(attempt))

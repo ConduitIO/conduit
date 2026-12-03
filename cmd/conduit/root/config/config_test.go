@@ -69,6 +69,7 @@ func TestConfigWithFlags(t *testing.T) {
 				"pipelines.error-recovery.backoff-factor: 2",
 				"pipelines.error-recovery.max-retries: -1",
 				"pipelines.error-recovery.max-retries-window: 5m0s",
+				"pipelines.error-recovery.max-same-record-retries: -1",
 				"schema-registry.type: builtin",
 				"preview.pipeline-arch-v2: false",
 			},
@@ -108,6 +109,7 @@ func TestConfigWithFlags(t *testing.T) {
 				"pipelines.error-recovery.backoff-factor: 5",
 				"pipelines.error-recovery.max-retries: 10",
 				"pipelines.error-recovery.max-retries-window: 15m0s",
+				"pipelines.error-recovery.max-same-record-retries: -1",
 				"schema-registry.type: confluent",
 				"schema-registry.confluent.connection-string: http://localhost:8888",
 				"preview.pipeline-arch-v2: true",
@@ -135,6 +137,7 @@ func TestConfigWithFlags(t *testing.T) {
 				"pipelines.error-recovery.backoff-factor: 2",
 				"pipelines.error-recovery.max-retries: -1",
 				"pipelines.error-recovery.max-retries-window: 5m0s",
+				"pipelines.error-recovery.max-same-record-retries: -1",
 				"schema-registry.type: builtin",
 				"preview.pipeline-arch-v2: false",
 				// Host-egress ceiling is deny-all by default (the flag is

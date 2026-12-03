@@ -6,7 +6,9 @@
 # Sorted; one name per line.
 classic-dlq-engine-fatal-code-degrades
 classic-processor-panic-nacks-and-stops
+classic-reconfigure-refused-after-abandoned-teardown
 classic-stop-releases-ack-waiters
+classic-teardown-abandoned-marked
 connector-close-skips-plugin-only-when-never-started
 connector-connector-checkstartable
 connector-delete-force-does-not-skip-running-check
@@ -41,7 +43,9 @@ funnel-nack-rejects-empty-position
 funnel-ordered-source-ack
 funnel-processor-panic-nacks-batch
 funnel-processor-panicked-refuses-more-records
+funnel-processor-teardown-bounded
 funnel-stop-drains-before-teardown
+funnel-teardown-abandoned-marked
 lifecycle-checkstartable-before-build
 lifecycle-dlq-drops-record-content
 lifecycle-poc-checkstartable-before-build
@@ -49,6 +53,8 @@ lifecycle-poc-dlq-drops-record-content
 lifecycle-poc-shutdown-force-armed-before-graceful-stop
 lifecycle-poc-waitpipeline-chain
 lifecycle-poc-waitpipeline-last
+lifecycle-reconfigure-refused-runnable-torn-down
+lifecycle-reconfigure-refuses-before-build
 lifecycle-waitpipeline-chain
 lifecycle-waitpipeline-last
 persister-no-ack-before-durable-commit
@@ -56,6 +62,21 @@ pipeline-nack-without-reason-fails-closed
 processor-panic-recovered
 processor-restore-no-overwrite
 processor-restore-no-store-write-in-txn
+processor-teardown-abandoned-coded
+processor-teardown-bounded
+recovery-bound-allows-limit-restarts
+recovery-bound-degrade-classic
+recovery-bound-degrade-v2
+recovery-bound-off-never-degrades
+recovery-counts-nack-per-source
+recovery-nack-origin-classic
+recovery-nack-origin-v2
+recovery-progress-ack-classic-ack
+recovery-progress-ack-classic-dlq
+recovery-progress-ack-v2-ack
+recovery-progress-ack-v2-dlq
+recovery-progress-run-not-counted
+recovery-replayed-ack-is-not-progress
 runtime-postgres-refuses-non-durable
 runtime-sqlite-durable-by-default
 runtime-store-durable-by-default
