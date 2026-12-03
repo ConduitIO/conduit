@@ -359,11 +359,11 @@ func BenchmarkSource_AckAdmission(b *testing.B) {
 	ctx := context.Background()
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
-		if err := s.admitAck(ctx, 1); err != nil {
+		if err := s.admitAck(ctx, 1, 8); err != nil {
 			b.Fatal(err)
 		}
 		s.ackMu.Lock()
-		s.releaseAckLocked(1)
+		s.releaseAckLocked(1, 8)
 		s.ackMu.Unlock()
 	}
 }

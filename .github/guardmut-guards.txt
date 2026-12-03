@@ -7,8 +7,8 @@
 classic-stop-releases-ack-waiters
 connector-close-skips-plugin-only-when-never-started
 connector-connector-checkstartable
-connector-delete-hook-before-record-removal
 connector-delete-force-does-not-skip-running-check
+connector-delete-hook-before-record-removal
 connector-destination-delete-hook-marks-instance
 connector-persister-missing-result-fails-closed
 connector-restore-no-overwrite
@@ -37,4 +37,9 @@ lifecycle-waitpipeline-last
 processor-restore-no-overwrite
 processor-restore-no-store-write-in-txn
 source-ack-backlog-bound
+source-ack-backlog-byte-bound
+source-ack-byte-wait-flushes
+source-ack-bytes-release-closed
+source-ack-bytes-release-delivered
+source-ack-bytes-release-unregistered
 worker-stop-releases-ack-waiters

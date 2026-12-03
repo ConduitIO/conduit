@@ -1102,6 +1102,26 @@ Proposed by this design; DeVaris confirms at sign-off:
 
 Provisional: **128 MiB** until arms D and E have run.
 
+### Status after implementation (#3446, byte bound)
+
+Implemented in `pkg/connector/source.go` as specified above: `DefaultSourceAckBacklogBytes` (128 MiB), the
+`max(cap, 2*b)` rule, flush-on-wait with `ackUnrequestedBytes`, bytes stored with each unit and released at every site,
+underflow clamping with the coded error and counter, and the metrics and runbook changes. Differences from the text
+above, none of which changes behaviour:
+
+- The three release guards carry distinct names, because guardmut requires unique guard names:
+  `source-ack-bytes-release-unregistered`, `-closed` and `-delivered`, all with
+  `tests=^TestSource_AckBacklogBytesReturnToZero$`. The names `source-ack-backlog-byte-bound` and
+  `source-ack-byte-wait-flushes` are as specified.
+- `TestSource_AckBacklogBytesAreBounded` uses a 5-position cap at 3,616 B, not the production cap, so it runs in
+  milliseconds. The 200-table test uses the production cap.
+- The funnel and classic stop tests (`TestWorker_StopWithParkedInlineAck`, `TestSourceNode_StopReleasesAckWaiters`) use
+  fake sources that park without a reason; the bytes variants live at `connector.Source` level
+  (`TestSource_ReleaseAndRearmBytes`, `TestSource_OverlappingStopsKeepReleaseBytes`,
+  `TestSource_TeardownReleasesAckParkedOnBytes`).
+- Not yet done: the `tests/chaos` SIGKILL-while-parked case, the slow-store and funnel variants of
+  `TestSource_AckByteWaitFlushCount`, and benchmark arms B to G (the default stays provisional).
+
 Still open, to resolve with data: whether 128 MiB throttles 200 tables materially (arms C, D, E), and whether
 counted bytes track held heap (ratio of 1.5 or less, from the 200-table heap profile).
 
