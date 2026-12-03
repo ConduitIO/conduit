@@ -199,39 +199,51 @@ func (c *KafkaConnectCommand) Render(outcome cecdysis.Outcome) string {
 	}
 	var b strings.Builder
 	for _, rc := range rep.Connectors {
-		var shown []kcmigrate.Entry
-		for _, e := range rc.Entries {
-			if c.flags.Verbose || e.Status != kcmigrate.StatusTranslated || e.Code != "" || e.Blocking {
-				shown = append(shown, e)
-			}
-		}
-		if len(shown) == 0 && len(rc.Notes) == 0 && c.flags.Quiet {
-			continue
-		}
-		fmt.Fprintf(&b, "%s  %s  ->  %s\n", rc.Name, rc.Class, targetText(rc))
-		for _, e := range shown {
-			ui.RenderFinding(&b, c.glyph(e.Status, e.Blocking), e.Code, e.Key, e.Origin.String()+": "+e.Reason, e.Fix)
-		}
-		for _, n := range rc.Notes {
-			ui.RenderFinding(&b, c.glyph(kcmigrate.StatusApproximated, n.Blocking), n.Code, "", n.Reason, n.Fix)
-		}
-		fmt.Fprintln(&b)
+		c.renderConnector(&b, rc)
 	}
 	s := rep.Summary
 	fmt.Fprintf(&b, "Summary: %d keys · %d translated · %d approximated · %d unsupported · %d blocking\n",
 		s.Keys, s.Translated, s.Approximated, s.Unsupported, s.Blocking)
-	switch {
-	case !outcome.OK && s.Blocking > 0 && !c.flags.AcceptGaps:
-		fmt.Fprintln(&b, "Fix the ✗ items above, then re-run.")
-	case !outcome.OK && c.flags.AcceptGaps && namedAcceptanceMissing(rep, c.flags.AcceptCode):
-		fmt.Fprintln(&b, "--accept-gaps does not accept a note that reports silent data coercion; accept it by code with --accept-gap-code (see the ✗ notes above).")
-	case !outcome.OK:
-		fmt.Fprintln(&b, "--strict: the ⚠ items above and any accepted gaps fail the run.")
-	}
+	c.renderNextStep(&b, rep, outcome.OK)
 	if !c.flags.Quiet {
 		c.renderFiles(&b)
 	}
 	return b.String()
+}
+
+// renderConnector prints one connector's block: its findings, then a blank
+// line. A connector with no findings is skipped under --quiet.
+func (c *KafkaConnectCommand) renderConnector(b *strings.Builder, rc kcmigrate.ReportConnector) {
+	var shown []kcmigrate.Entry
+	for _, e := range rc.Entries {
+		if c.flags.Verbose || e.Status != kcmigrate.StatusTranslated || e.Code != "" || e.Blocking {
+			shown = append(shown, e)
+		}
+	}
+	if len(shown) == 0 && len(rc.Notes) == 0 && c.flags.Quiet {
+		return
+	}
+	fmt.Fprintf(b, "%s  %s  ->  %s\n", rc.Name, rc.Class, targetText(rc))
+	for _, e := range shown {
+		ui.RenderFinding(b, c.glyph(e.Status, e.Blocking), e.Code, e.Key, e.Origin.String()+": "+e.Reason, e.Fix)
+	}
+	for _, n := range rc.Notes {
+		ui.RenderFinding(b, c.glyph(kcmigrate.StatusApproximated, n.Blocking), n.Code, "", n.Reason, n.Fix)
+	}
+	fmt.Fprintln(b)
+}
+
+// renderNextStep prints the one line that says what to do after a failed run.
+func (c *KafkaConnectCommand) renderNextStep(b *strings.Builder, rep *kcmigrate.Report, ok bool) {
+	switch {
+	case ok:
+	case rep.Summary.Blocking > 0 && !c.flags.AcceptGaps:
+		fmt.Fprintln(b, "Fix the ✗ items above, then re-run.")
+	case c.flags.AcceptGaps && namedAcceptanceMissing(rep, c.flags.AcceptCode):
+		fmt.Fprintln(b, "--accept-gaps does not accept a note that reports silent data coercion; accept it by code with --accept-gap-code (see the ✗ notes above).")
+	default:
+		fmt.Fprintln(b, "--strict: the ⚠ items above and any accepted gaps fail the run.")
+	}
 }
 
 func (c *KafkaConnectCommand) glyph(status kcmigrate.Status, blocking bool) string {
