@@ -341,7 +341,29 @@ not built, and only its downgrade guard shipped. Recommend marking 1014 "superse
    runtime starts them after the verification. The two differ only in who owns the id list; both satisfy
    the property, which is what the test below pins. Embedders that call `ProvisionService.Init` directly
    (the embed API, `InitProvisioningOnly` at `runtime.go:1633`, `cmd/conduit/internal/deploy`) must get the
-   same ordering: the start phase is a separate call, and `Init` alone never starts a pipeline. The alternative, that provisioning never writes an
+   same ordering: the start phase is a separate call, and `Init` alone never starts a pipeline.
+
+   The ordering above is a convention; the guard is at the choke point. Every start path ends in the
+   lifecycle service's `Start`: `pkg/lifecycle/service.go:358` and `pkg/lifecycle-poc/service.go:525`, called by
+   the orchestrator and API start, by provisioning's start phase, by auto-resume (`Init` calls `s.Start` at
+   `pkg/lifecycle/service.go:340` and `pkg/lifecycle-poc/service.go:507`), and by the embed API: `Engine.StartPipeline`
+   (`conduit.go:760`) calls `rt.Orchestrator.Pipelines.Start` after `ensureRuntime` (`conduit.go:313`), which opens
+   the store lazily and so can run before `Run`, skipping steps 1 to 3 entirely. Required: the lifecycle service
+   holds a `secretsVerified` gate, closed by default and opened only by the verification pass (step 3, and only
+   when it found nothing and the marker is written). While it is closed, `Start` in both engines returns
+   `store.secrets_migration_incomplete` (message: the secrets migration and verification have not completed;
+   fields: the first unverified record id if known, else "verification not yet run"; suggested fix: run
+   `Run`, or the embed verification call, and fix the reported record) without touching the pipeline, its
+   connectors or its stored instance. Recovery restarts of an already-running pipeline (`StartWithBackoff`) do
+   not need the gate: a pipeline can only be running if `Start` passed it. The gate is in-memory per runtime
+   and re-evaluated at each process start, so it cannot be left open by a crash. `ensureRuntime` does not open
+   it. An embedder that never calls `Run` has no way to open it except an explicit verification call that runs
+   steps 2 and 3 against the store it opened; the exact embed API (a method on `Engine`, or `ensureRuntime`
+   running the verification when it opens the store lazily) is a decision for the PR F design, but the choice
+   cannot weaken the property: `StartPipeline` before verification refuses, it never starts. The refusal is
+   the same code as the store-error and scan-hit refusals, so one runbook entry covers all three. Guard
+   `// guard: secrets-start-gate tests=TestSecretsMigration_EmbedStartPipelineBeforeRunRefuses`, marked at
+   the gate check in both engines. The alternative, that provisioning never writes an
    expanded value, is already true under the shipped parser (provisioning stores the file text, references
    as written) and is kept as a tested property, not as the mechanism: it does not reach the stale
    pre-upgrade copies, which are the gap. When provisioning is disabled (`Disabled`, `runtime.go:1715-1721`)
@@ -399,6 +421,15 @@ not built, and only its downgrade guard shipped. Recommend marking 1014 "superse
      `store.secrets_migration_incomplete` with record id and setting path, that no pipeline started, and
      that a clean store does not refuse (a completed marker alone does not clear it). Guard `// guard:
      secrets-final-verification tests=TestSecretsMigration_FinalVerificationRefusesOnPlaintext`.
+   - `TestSecretsMigration_EmbedStartPipelineBeforeRunRefuses`: embed API, store seeded with a pipeline that
+     holds a plaintext canary in `LastActiveConfig` (and a second, clean one); construct the `Engine`, call
+     `StartPipeline` for each BEFORE `Run`, on both engines; assert each call returns
+     `store.secrets_migration_incomplete`, the pipelines are not running, a counting fake plugin sees zero
+     `Open` and `Configure` calls, and the stored instances are byte-identical afterwards. Then call `Run`
+     (verification passes after the migration) and assert `StartPipeline` succeeds and the canary is gone.
+     Negative control: with the gate removed the first call starts the pipeline, so the test fails; this is
+     what the guard marker names. A second case covers `Engine.Import` followed by `StartPipeline` before
+     `Run`.
    - `TestSecretsMigration_NoPipelineRunningWhenRefusalFires`: store holds plaintext for a pipeline whose
      file says `status: running` (and a second `running` pipeline whose connector config is clean), the
      migration or the final scan is made to refuse (a store error injected on a record, and separately a
@@ -474,7 +505,8 @@ pipeline that never starts). It is closed by the required amendment (a
 store migration that scrubs every stored connector, processor and DLQ record in every branch, warns with
 `store.plaintext_secret_unmigrated` where the reference cannot be resolved, and refuses start only if the
 migration itself could not complete or the final verification scan finds plaintext, with provisioning split into a
-store-write phase and a start phase, the migration and scan run between them, and no pipeline starts before both pass, so a direct v0.20 upgrade cannot write plaintext back
+store-write phase and a start phase, the migration and scan run between them, and `Start` in both lifecycle engines refuses with that code until both pass (the guard, which also covers the
+embed `StartPipeline` called before `Run`), so a direct v0.20 upgrade cannot write plaintext back
 behind a completed marker; PR F, Tier 1), not by deferral. API-created literal values have no
 reference, are not touched and predate this design. Only the `$name`-inside-old-plaintext case
 (item 7) stays contingent. No external-secret-store claim is made, so v0.22 scope is unaffected. No
@@ -514,10 +546,10 @@ Build days are small because observed throughput is high (#3471 Tier 1 open-to-m
 | C | Populate `SettingRefs` from `Settings`, both engines; downgrade tests on real v0.20.x binaries (success, failed reconcile, missing path, optional credential) | 1 | 1.0 | 2 / 4 / 4 | 4 x 0.25 = 1.0 | 1.0 + 1.0 = 2.0 | 1.5-2.0 |
 | D | Canary scan merge gate on badger, SQLite, Postgres (positive control, restart, update, DLQ); N to N+1 upgrade test | 1 | 1.2 | 2 / 4 / 4 | 4 x 0.25 = 1.0 | 1.2 + 1.0 = 2.2 | 1.7-2.2 |
 | E | Runbook, release notes (downgrade floor v0.20.2, residue per D6, API-created values), `conduit.io` source and `llms.txt` together | 2 | 0.3 | 1 / 1 / 2 | 1 x 0.25 = 0.25 | 0.3 + 0.25 = 0.55 | 0.55-0.80 |
-| F | Unconditional store migration (item 6 amendment): scrub every stored connector (`Config`, `LastActiveConfig`), processor and DLQ record in every branch, persisted update-event mark, `store.plaintext_secret_unmigrated` warning, incomplete-migration start refusal, completion marker, provisioning split into store-write and start phases (no pipeline starts before verification), run order, final verification scan (pre-lifecycle and tripwire), both engines; owns the eight `TestSecretsMigration_*` tests including SIGKILL on three backends and the direct v0.20 upgrade | 1 | 1.5 | 2 / 4 / 4 | 4 x 0.25 = 1.0 | 1.5 + 1.0 = 2.5 | 2.0-2.5 |
-| Total (A-F) | 4 Tier 1 (B, C, D, F), 2 Tier 2/3 (A, E) | | 4.7 | | 4 x (4 x 0.25) + 2 x (1 x 0.25) = 4.0 + 0.5 = 4.5 | 4.7 + 4.5 = 9.2 | 7.2-9.7 |
+| F | Unconditional store migration (item 6 amendment): scrub every stored connector (`Config`, `LastActiveConfig`), processor and DLQ record in every branch, persisted update-event mark, `store.plaintext_secret_unmigrated` warning, incomplete-migration start refusal, completion marker, provisioning split into store-write and start phases (no pipeline starts before verification), run order, final verification scan (pre-lifecycle and tripwire), both engines; owns the nine `TestSecretsMigration_*` tests including SIGKILL on three backends and the direct v0.20 upgrade | 1 | 1.75 | 2 / 4 / 4 | 4 x 0.25 = 1.0 | 1.75 + 1.0 = 2.75 | 2.25-2.75 |
+| Total (A-F) | 4 Tier 1 (B, C, D, F), 2 Tier 2/3 (A, E) | | 4.95 | | 4 x (4 x 0.25) + 2 x (1 x 0.25) = 4.0 + 0.5 = 4.5 | 4.95 + 4.5 = 9.45 | 7.45-9.95 |
 
-Range arithmetic: low = 0.45 + 1.0 + 1.5 + 1.7 + 0.55 + 2.0 = 7.2; high = 0.70 + 1.5 + 2.0 + 2.2 + 0.80 + 2.5 = 9.7.
+Range arithmetic: low = 0.45 + 1.0 + 1.5 + 1.7 + 0.55 + 2.25 = 7.45; high = 0.70 + 1.5 + 2.0 + 2.2 + 0.80 + 2.75 = 9.95.
 Merge gate for PR F: `TestSecretsMigration_DirectV020UpgradeProvisionedPlaintext` must pass in CI against a real
 v0.20.x binary (not a store fixture synthesised from the structs) before the build PR merges, and before it is
 trusted the PR must first record what that binary leaves in each store (plaintext in `Config` and
@@ -526,7 +558,7 @@ skipped run blocks the merge; it is not waived by the ratchet.
 There is no "without F" total: F is required. Order: D's scan exists before C merges; F before any release that
 carries the reference form to stopped pipelines.
 
-Optional, priced separately and outside the 9.2 total:
+Optional, priced separately and outside the 9.45 total:
 
 | PR | Scope | Tier | Build days | Rounds (low/point/high) | Review days (point) | Total point | Range |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -534,11 +566,12 @@ Optional, priced separately and outside the 9.2 total:
 
 ### Reconciliation with the review figure
 
-Reviewer final total: 8.7 agent-days (4 Tier 1 PRs, 2 Tier 2/3 PRs, build 4.2). Mine: 4.7 build + 4.5 review
-= 9.2, a difference of +0.5. The tiering is the reviewer's (B, C, D, F Tier 1; A, E Tier 2/3). The 0.5 is two
-required changes since that figure, both on PR F: the run order and the final verification scan (pre-lifecycle and
+Reviewer final total: 8.7 agent-days (4 Tier 1 PRs, 2 Tier 2/3 PRs, build 4.2). Mine: 4.95 build + 4.5 review
+= 9.45, a difference of +0.75. The tiering is the reviewer's (B, C, D, F Tier 1; A, E Tier 2/3). The 0.75 is three
+required changes since that figure, all on PR F: the run order and the final verification scan (pre-lifecycle and
 tripwire, 0.25 build day), and the split of provisioning into a store-write phase and a start phase so nothing
-starts before verification (0.25 build day), with four more tests. The review rounds do not change.
+starts before verification (0.25 build day), and the verification gate at lifecycle `Start` in both engines with
+the embed `StartPipeline` case (0.25 build day), with five more tests. The review rounds do not change.
 
 Main uncertainty drivers:
 
