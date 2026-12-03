@@ -1353,66 +1353,52 @@ Amend, no redesign. The architecture holds: source-typed records, a trailing enc
 
 ## Effort estimate (2026-12-03)
 
-Model: X days of build per PR plus 0.5 day per review round; 2-4 rounds for Tier 1, 1-2 for Tier 2/3. The point estimate
-uses 3 rounds for Tier 1 and 1 round for Tier 2/3; the range uses 2 and 4 (Tier 1) and 1 and 2 (Tier 2/3). Human
-sign-off wait is not counted. Units are agent-days of one Claude session. Build days are small on purpose: they are
-calibrated on observed throughput (#3471 Tier 1 open-to-merge 18 h; #3521 3 h; #3183 +2.9k lines 6 h; postgres#341
-+3.1k lines 6 h; kafka#330 minutes). Tests, chaos cases, goldens and docs for a PR are inside its build days, and each
-gate item is owned by exactly one PR. #3183 is already in.
+Model: build days per PR plus review rounds at 0.25 day per round (a review-plus-fix round measured 0.5 to 2 h of agent
+time on 2026-12-03; #3521 took 5 verdicts in about 2.7 h). Tier 1 PRs: 4 rounds at the point, range 2 to 4. Tier 2/3
+PRs: 1 round at the point, range 1 to 2. Human sign-off wait is not counted. Units are agent-days of one Claude
+session. Build days are small on purpose: they are calibrated on observed throughput (#3471 Tier 1 open-to-merge 18 h;
+#3521 3 h; #3183 +2.9k lines 6 h; postgres#341 +3.1k lines 6 h; kafka#330 minutes). Tests, chaos cases, goldens and
+docs for a PR are inside its build days, and each gate item is owned by exactly one PR. #3183 is already in.
 
 | PR | Scope | Tier | Build days | Rounds (low/point/high) | Review days (point) | Total point | Range |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 | Register `debezium.encode` as builtin, Example specs, generated reference, `llms.txt` | 2 | 0.25 | 1/1/2 | 0.5 | 0.75 | 0.75 to 1.25 |
-| 2 | AvroData port, subject naming, Confluent wire format, `avro.*`/`schema.*` settings, compat 3.0.5 with its golden, fuzz target, flip default to `avro` | 1 | 2.5 | 2/3/4 | 1.5 | 4.0 | 3.5 to 4.5 |
-| 3 | `schema.use.latest` in the registry client (#1095) | 2 | 0.5 | 1/1/2 | 0.5 | 1.0 | 1.0 to 1.5 |
-| 4 | Encoder completions: `t` and `m` events, `__debezium.context.*` headers, name adjustment and collision codes, `header.converter` | 1 | 1.5 | 2/3/4 | 1.5 | 3.0 | 2.5 to 3.5 |
-| 5 | Pipeline-start hook (arch-v2 first), placement rules, capability parameter, `debezium.dlq_not_halting`, engine-fatal list entries for the deterministic `debezium.*` codes | 1 | 1.5 | 2/3/4 | 1.5 | 3.0 | 2.5 to 3.5 |
-| 6a | Postgres: rebase #423 over position v6, WAL-text decoder, composite keys, schema-qualified name, catalog reads, pinned session settings, default-output golden (the only owner of that golden) | 1 | 2.5 | 2/3/4 | 1.5 | 4.0 | 3.5 to 4.5 |
-| 6b | Postgres: messages, truncate record, old-key, `tx_seq_m` as position version 7 with a reader that halts on it, upgrade/downgrade test, chaos cases, guard marks | 1 | 2.5 | 2/3/4 | 1.5 | 4.0 | 3.5 to 4.5 |
-| 6c | Postgres: typed snapshot, `r` operations, source block, handoff | 1 | 1.0 | 2/3/4 | 1.5 | 2.5 | 2.0 to 3.0 |
-| 7 | Kafka destination: plan frames, per-message headers and topics, null key, index-correct acks, size check (franz-go v1.22.2), `kafka.acks_required`, chaos | 1 | 1.5 | 2/3/4 | 1.5 | 3.0 | 2.5 to 3.5 |
-| 8 | End-to-end diff harness: Conduit pipeline against real Debezium images, compat boundary images, CI | 2 | 1.5 | 1/1/2 | 0.5 | 2.0 | 2.0 to 2.5 |
-| 9 | `migrate`: rewrite the Postgres rules, engine config fragment, `result.output_compat`, `--accept-gap-code` behavior | 2 | 0.75 | 1/1/2 | 0.5 | 1.25 | 1.25 to 1.75 |
-| 10 | Docs: conduit.io page, difference list D1 to D19, runbooks, `llms.txt` | 2 | 0.75 | 1/1/2 | 0.5 | 1.25 | 1.25 to 1.75 |
-| 11 | ADR for the placement decision (after sign-off) | 3 | 0.25 | 1/1/2 | 0.5 | 0.75 | 0.75 to 1.25 |
-| | **Total** | | **17.0** | | **13.5** | **30.5** | **27.0 to 37.0** |
+| 1 | Register `debezium.encode` as builtin, Example specs, generated reference, `llms.txt` | 2 | 0.25 | 1/1/2 | 0.25 | 0.5 | 0.5 to 0.75 |
+| 2 | AvroData port, subject naming, Confluent wire format, `avro.*`/`schema.*` settings, compat 3.0.5 with its golden, fuzz target, flip default to `avro` | 1 | 2.5 | 2/4/4 | 1.0 | 3.5 | 3.0 to 3.5 |
+| 3 | `schema.use.latest` in the registry client (#1095) | 2 | 0.5 | 1/1/2 | 0.25 | 0.75 | 0.75 to 1.0 |
+| 4 | Encoder completions: `t` and `m` events, `__debezium.context.*` headers, name adjustment and collision codes, `header.converter` | 1 | 1.5 | 2/4/4 | 1.0 | 2.5 | 2.0 to 2.5 |
+| 5 | Pipeline-start hook (arch-v2 first), placement rules, capability parameter, `debezium.dlq_not_halting`, engine-fatal list entries for the deterministic `debezium.*` codes | 1 | 1.5 | 2/4/4 | 1.0 | 2.5 | 2.0 to 2.5 |
+| 6a | Postgres: rebase #423 over position v6, WAL-text decoder, composite keys, schema-qualified name, catalog reads, pinned session settings, default-output golden (the only owner of that golden) | 1 | 2.5 | 2/4/4 | 1.0 | 3.5 | 3.0 to 3.5 |
+| 6b | Postgres: messages, truncate record, old-key, `tx_seq_m` as position version 7 with a reader that halts on it, upgrade/downgrade test, chaos cases, guard marks | 1 | 2.5 | 2/4/4 | 1.0 | 3.5 | 3.0 to 3.5 |
+| 6c | Postgres: typed snapshot, `r` operations, source block, handoff | 1 | 1.0 | 2/4/4 | 1.0 | 2.0 | 1.5 to 2.0 |
+| 7 | Kafka destination: plan frames, per-message headers and topics, null key, index-correct acks, size check (franz-go v1.22.2), `kafka.acks_required`, chaos | 1 | 1.5 | 2/4/4 | 1.0 | 2.5 | 2.0 to 2.5 |
+| 8 | End-to-end diff harness: Conduit pipeline against real Debezium images, compat boundary images, CI | 2 | 1.5 | 1/1/2 | 0.25 | 1.75 | 1.75 to 2.0 |
+| 9 | `migrate`: rewrite the Postgres rules, engine config fragment, `result.output_compat`, `--accept-gap-code` behavior | 2 | 0.75 | 1/1/2 | 0.25 | 1.0 | 1.0 to 1.25 |
+| 10 | Docs: conduit.io page, difference list D1 to D19, runbooks, `llms.txt` | 2 | 0.75 | 1/1/2 | 0.25 | 1.0 | 1.0 to 1.25 |
+| 11 | ADR for the placement decision (after sign-off) | 3 | 0.25 | 1/1/2 | 0.25 | 0.5 | 0.5 to 0.75 |
+| | **Total** | | **17.0** | | **8.5** | **25.5** | **22.0 to 27.0** |
 
-Arithmetic. Build: 0.25 + 2.5 + 0.5 + 1.5 + 1.5 + 2.5 + 2.5 + 1.0 + 1.5 + 1.5 + 0.75 + 0.75 + 0.25 = 17.0. Review at
-the point: 7 Tier 1 rows x 3 rounds x 0.5 = 10.5, plus 6 Tier 2/3 rows x 1 round x 0.5 = 3.0, so 13.5. Point total
-17.0 + 13.5 = 30.5. Low: 17.0 + 7 x 2 x 0.5 + 6 x 1 x 0.5 = 17.0 + 7.0 + 3.0 = 27.0. High: 17.0 + 7 x 4 x 0.5 +
-6 x 2 x 0.5 = 17.0 + 14.0 + 6.0 = 37.0. PRs 2, 4, 5, 6 and 7 are independent enough to overlap in separate sessions;
-the sum is effort, not elapsed time. Rows 6a to 6c depend on one another in order, and 6b's position bump depends on
-its own design note (see the drivers).
+Arithmetic. Build: 0.25 + 2.5 + 0.5 + 1.5 + 1.5 + 2.5 + 2.5 + 1.0 + 1.5 + 1.5 + 0.75 + 0.75 + 0.25 = 17.0. Seven Tier 1
+rows (2, 4, 5, 6a, 6b, 6c, 7) and six Tier 2/3 rows (1, 3, 8, 9, 10, 11). Review at the point: 7 x 4 rounds x 0.25 =
+7.0, plus 6 x 1 round x 0.25 = 1.5, so 8.5. Point total 17.0 + 8.5 = 25.5. Low: 17.0 + 7 x 2 x 0.25 + 6 x 1 x 0.25 =
+17.0 + 3.5 + 1.5 = 22.0. High: 17.0 + 7 x 4 x 0.25 + 6 x 2 x 0.25 = 17.0 + 7.0 + 3.0 = 27.0. PRs 2, 4, 5, 6 and 7
+are independent enough to overlap in separate sessions; the sum is effort, not elapsed time. Rows 6a to 6c depend on
+one another in order, and 6b's position bump depends on its own design note (see the drivers).
 
 ### Reconciliation with the review figure
 
-The reviewer's all-in figure is 16 agent-days (range 12 to 22). This section's is 30.5 (27.0 to 37.0). The build
-days alone are 17.0, within one day of the reviewer's 16; the other 13.5 days is review rounds. The 0.5 day per round
-model makes review cost more than the reviewer assumed, and that is the whole difference in the headline number. By
-line item (reviewer's figure, then build days here):
-
-| Line item | Reviewer | Build here | Why they differ |
-| --- | --- | --- | --- |
-| Avro port | 3.0 | 3.0 (rows 2 and 3: 2.5 + 0.5) | Same. The reviewer's 3.0 covers `schema.use.latest`, which is row 3 here |
-| Encoder completions | 1.5 | 1.5 | Same |
-| Start hook and fatal codes | 1.5 | 1.5 | Same |
-| Postgres #423 rebase and position v7 | 5.0 | 6.0 (rows 6a to 6c: 2.5 + 2.5 + 1.0) | The extra 1.0 is row 6c (typed snapshot, `r` operations, source block), which the reviewer's line does not name. I disagree on substance with leaving it out: it is separate code with its own tests. The 5.0 for the rebase and v7 matches 6a plus 6b |
-| Kafka plan frames | 2.0 | 1.5 | Two sessions' throughput on kafka#330 and the size of the change. The reviewer's 0.5 buys the franz-go v1.22.2 size-formula re-derivation; I keep it as a driver instead of padding the build |
-| End-to-end harness | 1.5 | 1.5 | Same |
-| Register, migrate, docs, ADR | 1.5 | 2.0 (0.25 + 0.75 + 0.75 + 0.25) | Four PRs, each with a minimum of 0.25. The extra 0.5 is the one place I am above the reviewer without a substantive reason, only PR granularity |
-
-Reviewer padding notes, taken. Row 1 no longer charges 2.0 days to register a builtin: it is 0.25 build and one
-round. Rows 6a to 6c no longer charge 39.5 days: #423 (+5.9k lines) exists, so the work is a hard rebase over
-position v2 to v6 and the new parts, 7.0 days total including review (build 6.0). The default-output golden is
-counted once, in 6a; the docs row no longer wires it. One thing the reviewer's note does not change: the rollback
-claim that a build without the position field must fail closed stays in row 6b, as a Tier 1 requirement.
+The reviewer's final figure is 25.5 (Tier 1 PRs: 7, Tier 2/3 PRs: 6; build 17.0). This section's is 25.5 (22.0 to
+27.0) with the same build total and the same tier split, so the difference is 0.0 and nothing needs explaining. The
+per-line build allocations differ slightly from the reviewer's first-round line items (this table keeps 6c as its own
+0.5-to-1.0-day row and Kafka plan frames at 1.5), but they sum to the same 17.0. One thing the figure does not
+change: the rollback claim that a build without the position field must fail closed stays in row 6b, as a Tier 1
+requirement.
 
 Main uncertainty drivers:
 
-- **#423's real state** (rows 6a to 6c, 10.5 days at the point): 5867 lines nine minor releases old, over a position version that moved from 2 to 6. UNVERIFIED whether #423 still applies on top of position v6. A rebase that goes badly could double 6a's build; a clean one saves about 1 day.
+- **#423's real state** (rows 6a to 6c, 9.0 days at the point): 5867 lines nine minor releases old, over a position version that moved from 2 to 6. UNVERIFIED whether #423 still applies on top of position v6. A rebase that goes badly could double 6a's build; a clean one saves about 1 day.
 - **Position version 7 design** (row 6b): the halting reader plus upgrade and downgrade tests may need a short design doc of its own (+0.5 to 1 day) and a fourth Tier 1 round.
 - **AvroData fidelity** (row 2): schema bytes decide schema IDs and partitions. Every golden mismatch costs a round. Byte-level real-Debezium behavior (2.7 and 3.x) is UNVERIFIED and must be checked before the Avro port starts; a surprise there reworks rows 2 and 4.
-- **Review round count**: this is the largest lever. At 4 rounds on every Tier 1 PR and 2 on every Tier 2/3 PR the total is 37.0; at 2 and 1 it is 27.0.
+- **Review round count**: this is the largest lever. At 4 rounds on every Tier 1 PR and 2 on every Tier 2/3 PR the total is 27.0; at 2 and 1 it is 22.0. Rounds are cheap (0.25 day), so a bad rebase or a design surprise moves the total more than the round count does.
 - **Real-Debezium verification** (all **(V)** items): none run here; each open item can change bytes and force a rework round in rows 2, 4 and 6.
 - **Kafka destination size check** (row 7): the franz-go v1.22.2 size formula is UNVERIFIED (only function names and structure were read); the test pins the version.
 - **Engine fatal list** (row 5): #3521's bound is off by default, so the list entries are the mechanism and must land with the hook. #3487 (`processor.timeout`) is still open and matters to the Avro registry calls.

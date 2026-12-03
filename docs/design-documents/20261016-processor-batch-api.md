@@ -262,46 +262,41 @@ UNVERIFIED items:
 
 ## Effort estimate (2026-12-03)
 
-Model: X days of build per PR plus 0.5 day per review round; 2-4 rounds for Tier 1, 1-2 for Tier 2/3.
-The point estimate uses 3 rounds for Tier 1 and 1 round for Tier 2/3; the range uses 2 and 4 (Tier 1)
-and 1 and 2 (Tier 2/3). Human sign-off wait is not counted. Build days include the PR's own tests,
-chaos cases, guard marks and docs; each gate item is counted once, in the PR that owns it.
+Model: build days per PR plus review rounds at 0.25 day per round (a review-plus-fix round measured
+0.5 to 2 h of agent time on 2026-12-03; #3521 took 5 verdicts in about 2.7 h). Tier 1 PRs: 4 rounds
+(point), range 2 to 4. Tier 2/3 PRs: 1 round (point), range 1 to 2. Human sign-off wait is not counted.
+Build days include the PR's own tests, chaos cases, guard marks and docs; each gate item is counted once,
+in the PR that owns it.
 
 | PR | Scope | Tier | Build days | Rounds (low/point/high) | Review days (point) | Total point | Range |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| 0 | Amend this doc (items 2-5) and write the concurrency design doc: failure modes, ack order, teardown, alternatives (2+) | 1 (design) | 0.75 | 2 / 3 / 4 | 3 x 0.5 = 1.5 | 0.75 + 1.5 = 2.25 | 1.75 - 2.75 |
-| 1 | Engine consumes `BatchProcessor` via `ProcessBatchOrProcess`; strict length and whole-batch error, coded errors, fail closed (length violation engine-fatal); tighten `Process` long-result check; property test, SIGKILL mid-batch chaos case, guard marks, release note | 1 | 1.0 | 2 / 3 / 4 | 3 x 0.5 = 1.5 | 1.0 + 1.5 = 2.5 | 2.0 - 3.0 |
-| 2 | Stateless stage concurrency in the arch-v2 worker: ordered reassembly, in-order acks (invariant 4), teardown across instances, byte-cap accounting; chaos with instances in flight, order properties, arch doc | 1 | 2.75 | 2 / 3 / 4 | 3 x 0.5 = 1.5 | 2.75 + 1.5 = 4.25 | 3.75 - 4.75 |
-| 3 | Host reads `Specify.Stateless`; surface in processor info and `--json`; docs, llms.txt | 2 | 0.3 | 1 / 1 / 2 | 1 x 0.5 = 0.5 | 0.3 + 0.5 = 0.8 | 0.8 - 1.3 |
-| 4 | Conformance scenario for a stateless processor that keeps state | 2 | 0.3 | 1 / 1 / 2 | 1 x 0.5 = 0.5 | 0.3 + 0.5 = 0.8 | 0.8 - 1.3 |
-| 5 | Audit built-ins: declare `stateless`, implement `ProcessBatch` where it pays (cohere embed first), benchi evidence | 2 | 0.75 | 1 / 1 / 2 | 1 x 0.5 = 0.5 | 0.75 + 0.5 = 1.25 | 1.25 - 1.75 |
-| | | | **5.85** | | **6.0** | **11.85** | **10.35 - 14.85** |
+| 0 | Amend this doc (items 2-5) and write the concurrency design doc: failure modes, ack order, teardown, alternatives (2+) | 1 (design) | 0.75 | 2 / 4 / 4 | 4 x 0.25 = 1.0 | 0.75 + 1.0 = 1.75 | 1.25 - 1.75 |
+| 1 | Engine consumes `BatchProcessor` via `ProcessBatchOrProcess`; strict length and whole-batch error, coded errors, fail closed (length violation engine-fatal); tighten `Process` long-result check; property test, SIGKILL mid-batch chaos case, guard marks, release note | 1 | 1.0 | 2 / 4 / 4 | 4 x 0.25 = 1.0 | 1.0 + 1.0 = 2.0 | 1.5 - 2.0 |
+| 2 | Stateless stage concurrency in the arch-v2 worker: ordered reassembly, in-order acks (invariant 4), teardown across instances, byte-cap accounting; chaos with instances in flight, order properties, arch doc | 1 | 2.75 | 2 / 4 / 4 | 4 x 0.25 = 1.0 | 2.75 + 1.0 = 3.75 | 3.25 - 3.75 |
+| 3 | Host reads `Specify.Stateless`; surface in processor info and `--json`; docs, llms.txt | 2 | 0.3 | 1 / 1 / 2 | 1 x 0.25 = 0.25 | 0.3 + 0.25 = 0.55 | 0.55 - 0.8 |
+| 4 | Conformance scenario for a stateless processor that keeps state | 2 | 0.3 | 1 / 1 / 2 | 1 x 0.25 = 0.25 | 0.3 + 0.25 = 0.55 | 0.55 - 0.8 |
+| 5 | Audit built-ins: declare `stateless`, implement `ProcessBatch` where it pays (cohere embed first), benchi evidence | 2 | 0.75 | 1 / 1 / 2 | 1 x 0.25 = 0.25 | 0.75 + 0.25 = 1.0 | 1.0 - 1.25 |
+| | | | **5.85** | | **3.75** | **9.6** | **8.1 - 10.35** |
 
-Arithmetic: point 2.25 + 2.5 + 4.25 + 0.8 + 0.8 + 1.25 = 11.85. Low 1.75 + 2.0 + 3.75 + 0.8 + 0.8 +
-1.25 = 10.35. High 2.75 + 3.0 + 4.75 + 1.3 + 1.3 + 1.75 = 14.85. Batch-only scope (PR 1, 3, 4, 5, plus
-about 0.75 for the amendment half of PR 0: 0.25 build + one 0.5 round): 2.5 + 0.8 + 0.8 + 1.25 + 0.75 =
-6.1 agent-days. Build days are small because observed throughput is high (#3471 Tier 1 open-to-merge
-18 h; #3521 3 h; #3183 +2.9k lines 6 h).
+Arithmetic: review days 3 Tier 1 x 4 rounds x 0.25 = 3.0, plus 3 Tier 2 x 1 round x 0.25 = 0.75, total
+3.75. Point 5.85 + 3.75 = 9.6 (1.75 + 2.0 + 3.75 + 0.55 + 0.55 + 1.0). Low: Tier 1 at 2 rounds (0.5 each)
+and Tier 2 at 1 round gives 1.25 + 1.5 + 3.25 + 0.55 + 0.55 + 1.0 = 8.1. High: Tier 1 at 4 rounds and
+Tier 2 at 2 rounds (0.5 each) gives 1.75 + 2.0 + 3.75 + 0.8 + 0.8 + 1.25 = 10.35. Batch-only scope (PR 1,
+3, 4, 5, plus about 0.5 for the amendment half of PR 0: 0.25 build + one 0.25 round): 2.0 + 0.55 + 0.55 +
+1.0 + 0.5 = 4.6 agent-days. Build days are small because observed throughput is high (#3471 Tier 1
+open-to-merge 18 h; #3521 3 h; #3183 +2.9k lines 6 h).
 
 ### Reconciliation with the review figure
 
-The reviewer's all-in figure is 6 agent-days (batch-only 2.5), built from: concurrency design 0.75,
-engine `ProcessBatchOrProcess` plus strict length check 1, stateless concurrency 2.5-3, host/API
-0.3, conformance 0.3, built-in audit plus benchi 0.75. My figure is 11.85 (range 10.35 - 14.85;
-batch-only 6.1).
-
-- **Build days are the same.** My build column sums to 5.85 (0.75 + 1.0 + 2.75 + 0.3 + 0.3 + 0.75),
-  the reviewer's 6 within rounding; stateless concurrency at 2.75 is inside their 2.5-3.
-- **The whole difference is review rounds.** The 0.5 day per round model adds 6.0 days (3 + 3 + 3
-  rounds for the three Tier 1 PRs, 1 each for the three Tier 2 PRs, at 0.5). The reviewer's figures did
-  not include them. I do not disagree with any line item on substance.
-- **Batch-only:** the reviewer's 2.5 is build for PR 1, 3, 4, 5 (2.35). Mine adds 3.0 of review rounds
-  for those PRs and 0.75 for amending this doc, giving 6.1.
+The reviewer's final figure for this doc is 9.6 (3 Tier 1 PRs, 3 Tier 2/3 PRs, build 5.85). Mine is 9.6,
+the same: same build days, same tier split, same round model (4 rounds at 0.25 for Tier 1, 1 round for
+Tier 2/3). No residual difference to explain. The batch-only subset is 4.6 here against 2.5 in the first
+round, which counted build only for PR 1, 3, 4, 5 (2.35) and no review rounds.
 
 Uncertainty drivers:
 - **Concurrency design (PR 2) dominates.** How instances are scheduled and how acks and positions stay
   monotonic when batches finish out of order is not settled. It may need a decision from DeVaris, and a
-  4-round Tier 1 review could become 5-6 (+0.5 to +1.0 each).
+  4-round Tier 1 review could become 5-6 (+0.25 to +0.5 each).
 - **#3487 (processor.timeout) is still open.** A per-call timeout against a large `ProcessBatch` changes
   PR 1 failure handling and batch sizing. #3521 merged, but its bound is off by default, so PR 1 must
   bound the length-violation failure itself (engine-fatal) and DeVaris must decide about the

@@ -1038,11 +1038,12 @@ Not checked: the connector design doc `docs/design-documents/20261012-debezium-o
 
 ## Effort estimate (2026-12-03)
 
-Model: X days of build per PR plus 0.5 day per review round; 2-4 rounds for Tier 1, 1-2 for Tier 2/3. The point
-estimate uses 3 rounds for Tier 1 and 1 round for Tier 2/3; the range uses 2 and 4 (Tier 1) and 1 and 2 (Tier 2/3).
-Human sign-off wait is not counted. The unit is agent-days (one Claude session working a day, including waiting for
-CI). Build days are small because observed throughput is: #3471 (Tier 1) opened to merged in 18 h, #3521 in 3 h,
-#3183 (+2.9k lines) in 6 h, pg#341 (+3.1k) in 6 h, kafka#330 in minutes.
+Model: build days per PR plus review rounds at 0.25 day per round (a review-plus-fix round measured 0.5 to 2 h of
+agent time on 2026-12-03; #3521 took 5 verdicts in about 2.7 h). Point estimate: 4 rounds for a Tier 1 PR and 1 round
+for a Tier 2/3 PR. Range: 2 to 4 rounds for Tier 1, 1 to 2 for Tier 2/3. Human sign-off wait is not counted. The unit
+is agent-days (one Claude session working a day, including waiting for CI). Build days are small because observed
+throughput is: #3471 (Tier 1) opened to merged in 18 h, #3521 in 3 h, #3183 (+2.9k lines) in 6 h, pg#341 (+3.1k) in
+6 h, kafka#330 in minutes.
 
 Scope: the CLI work this doc specifies, the one connector change A2(a) needs, and the real-Debezium harness the
 pre-merge gate demands. Out of scope: automated reset and rollback (#3044) and `--slot-strategy reuse`. Tests, chaos
@@ -1051,47 +1052,31 @@ and are not counted again in rows 4, 5 and 7.
 
 | PR | Scope | Tier | Build days | Rounds (low/point/high) | Review days (low/point/high) | Total, point | Range |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 | `conduit-connector-postgres`: `logrepl.requireExistingSlot` (boolean), coded refusal at `Open`, guard and test, release note | 1 | 0.25 | 2/3/4 | 1.0/1.5/2.0 | 0.25 + 1.5 = 1.75 | 1.25-2.25 |
-| 2 | `conduit`: offset readers (`rest`, `topic`, `file`), `--dry-run --peek` over `dbzoffset`, `--import-offset`, `migrate.kafka_connect.*` codes, `--json`, `--accept-gaps` path for `kc.offsets_not_migrated` (A6) | 2 | 1.0 | 1/1/2 | 0.5/0.5/1.0 | 1.0 + 0.5 = 1.5 | 1.5-2.0 |
-| 3 | `conduit`: pre-stop preflight on Debezium settings, aligned `kc.lint.*` findings | 2 | 0.5 | 1/1/2 | 0.5/0.5/1.0 | 0.5 + 0.5 = 1.0 | 1.0-1.5 |
-| 4 | `conduit`: `--cutover` part 1: slot lock, journal, publication and slot creation, slot adoption | 1 | 1.0 | 2/3/4 | 1.0/1.5/2.0 | 1.0 + 1.5 = 2.5 | 2.0-3.0 |
-| 5 | `conduit`: `--cutover` part 2: wait for Lc and Debezium's slot, saved config, stop or delete, pipeline write, start and durable signal, `start_failed`, `import_pending` (A4, A5) | 1 | 1.0 | 2/3/4 | 1.0/1.5/2.0 | 1.0 + 1.5 = 2.5 | 2.0-3.0 |
-| 6 | `conduit`: `--cutover --without-import`, abandon-table re-runs, `rollback_in_progress`, `slot_advanced` | 1 | 0.75 | 2/3/4 | 1.0/1.5/2.0 | 0.75 + 1.5 = 2.25 | 1.75-2.75 |
-| 7 | `conduit`: `--check-rollback` and `--watch` (R1-R11, verdicts, terminal findings, watch log, `--abandon`) | 1 | 1.0 | 2/3/4 | 1.0/1.5/2.0 | 1.0 + 1.5 = 2.5 | 2.0-3.0 |
-| 8 | `conduit`: `test/debezium` harness on real Kafka Connect and Debezium (Kafka 3.5+ and an older worker, PG 14-18, messages on and off); owns the 15 pre-merge items | 2 (gates Tier 1) | 2.5 | 1/1/2 | 0.5/0.5/1.0 | 2.5 + 0.5 = 3.0 | 3.0-3.5 |
-| 9 | `conduit`: runbook `docs/operations/postgres-debezium-offset-import.md`, `conduit.io` docs, `llms.txt`, MCP parity, release notes | 2 | 0.5 | 1/1/2 | 0.5/0.5/1.0 | 0.5 + 0.5 = 1.0 | 1.0-1.5 |
-| 10 | `conduit`: amend this design doc per A1-A6 | 3 | 0.25 | 1/1/2 | 0.5/0.5/1.0 | 0.25 + 0.5 = 0.75 | 0.75-1.25 |
-| | **Total** | | **8.75** | | **7.5/10.0/14.5** | **18.75** | **16.25-23.75** |
+| 1 | `conduit-connector-postgres`: `logrepl.requireExistingSlot` (boolean), coded refusal at `Open`, guard and test, release note | 1 | 0.25 | 2/4/4 | 0.5/1/1 | 0.25 + 1 = 1.25 | 0.75-1.25 |
+| 2 | `conduit`: offset readers (`rest`, `topic`, `file`), `--dry-run --peek` over `dbzoffset`, `--import-offset`, `migrate.kafka_connect.*` codes, `--json`, `--accept-gaps` path for `kc.offsets_not_migrated` (A6) | 2 | 1 | 1/1/2 | 0.25/0.25/0.5 | 1 + 0.25 = 1.25 | 1.25-1.5 |
+| 3 | `conduit`: pre-stop preflight on Debezium settings, aligned `kc.lint.*` findings | 2 | 0.5 | 1/1/2 | 0.25/0.25/0.5 | 0.5 + 0.25 = 0.75 | 0.75-1 |
+| 4 | `conduit`: `--cutover` part 1: slot lock, journal, publication and slot creation, slot adoption | 1 | 1 | 2/4/4 | 0.5/1/1 | 1 + 1 = 2 | 1.5-2 |
+| 5 | `conduit`: `--cutover` part 2: wait for Lc and Debezium's slot, saved config, stop or delete, pipeline write, start and durable signal, `start_failed`, `import_pending` (A4, A5) | 1 | 1 | 2/4/4 | 0.5/1/1 | 1 + 1 = 2 | 1.5-2 |
+| 6 | `conduit`: `--cutover --without-import`, abandon-table re-runs, `rollback_in_progress`, `slot_advanced` | 1 | 0.75 | 2/4/4 | 0.5/1/1 | 0.75 + 1 = 1.75 | 1.25-1.75 |
+| 7 | `conduit`: `--check-rollback` and `--watch` (R1-R11, verdicts, terminal findings, watch log, `--abandon`) | 1 | 1 | 2/4/4 | 0.5/1/1 | 1 + 1 = 2 | 1.5-2 |
+| 8 | `conduit`: `test/debezium` harness on real Kafka Connect and Debezium (Kafka 3.5+ and an older worker, PG 14-18, messages on and off); owns the 15 pre-merge items | 2 (gates Tier 1) | 2.5 | 1/1/2 | 0.25/0.25/0.5 | 2.5 + 0.25 = 2.75 | 2.75-3 |
+| 9 | `conduit`: runbook `docs/operations/postgres-debezium-offset-import.md`, `conduit.io` docs, `llms.txt`, MCP parity, release notes | 2 | 0.5 | 1/1/2 | 0.25/0.25/0.5 | 0.5 + 0.25 = 0.75 | 0.75-1 |
+| 10 | `conduit`: amend this design doc per A1-A6 | 3 | 0.25 | 1/1/2 | 0.25/0.25/0.5 | 0.25 + 0.25 = 0.5 | 0.5-0.75 |
+| | **Total** | | **8.75** | | **3.75/6.25/7.5** | **15** | **12.5-16.25** |
 
-Arithmetic. Point: 1.75 + 1.5 + 1.0 + 2.5 + 2.5 + 2.25 + 2.5 + 3.0 + 1.0 + 0.75 = 18.75, which is 8.75 build plus 10.0
-review. Low: 1.25 + 1.5 + 1.0 + 2.0 + 2.0 + 1.75 + 2.0 + 3.0 + 1.0 + 0.75 = 16.25. High: 2.25 + 2.0 + 1.5 + 3.0 + 3.0 +
-2.75 + 3.0 + 3.5 + 1.5 + 1.25 = 23.75. Row 8 is the critical path: rows 4-7 cannot merge until its results are linked,
-and it needs rows 2 and 3 first.
+Arithmetic. Tier 1 PRs (rows 1, 4, 5, 6, 7): 5. Tier 2/3 PRs (rows 2, 3, 8, 9, 10): 5. Build is 8.75. Review at point is
+5 x 4 rounds x 0.25 = 5.0 plus 5 x 1 round x 0.25 = 1.25, which is 6.25. Point: 8.75 + 6.25 = 15. Low: 8.75 +
+5 x 2 x 0.25 (2.5) + 5 x 1 x 0.25 (1.25) = 12.5. High: 8.75 + 5 x 4 x 0.25 (5.0) + 5 x 2 x 0.25 (2.5) = 16.25. Row sums
+at point: 1.25 + 1.25 + 0.75 + 2 + 2 + 1.75 + 2 + 2.75 + 0.75 + 0.5 = 15. Row 8 is the critical path: rows 4-7 cannot merge until its results are linked, and it
+needs rows 2 and 3 first.
 
-**Point estimate: 18.75 agent-days (range 16.25-23.75), of which review is 10.0.**
+**Point estimate: 15 agent-days (range 12.5-16.25), of which review is 6.25.**
 
-### Reconciliation with the review figure
+### Reconciliation with the reviewer's final figure
 
-The reviewer's all-in figure is 10 agent-days (8-14): seven `conduit` CLI PRs at about 1-1.5 d each for cutover part
-1, part 2 and `--check-rollback`, the connector boolean at 0.5 d, and the real Kafka Connect and Debezium harness at
-about 2.5 d. My figure is 18.75 (16.25-23.75).
-
-- **Build days: 8.75 against the reviewer's 10.** The reviewer's lines already read as build time; mine sum to
-  slightly less. The three cutover and check-rollback PRs (rows 4, 5, 7) are 1.0 each here, inside the reviewer's
-  1-1.5. Row 6 (0.75), the two preflight and reader PRs (rows 2 and 3, 1.0 and 0.5) and the docs PR (row 9, 0.5) are
-  the rest of the seven. I count no separate test days: the old 3.0 d of tests on each of rows 4, 5 and 7 duplicated
-  row 8, which runs the same gate items against real Debezium, and is removed.
-- **Review days: 10.0, which the reviewer's figure does not carry.** The whole gap (18.75 against 10) is the 0.5 per
-  round model. Five Tier 1 PRs at 3 rounds are 7.5 d, five Tier 2/3 PRs at 1 round are 2.5 d. The reviewer priced
-  build time from observed throughput and did not add a per-round review cost. I disagree with no reviewer line item
-  on substance.
-- **Connector boolean (row 1):** reviewer 0.5, mine 0.25 build plus 1.5 review. The build is smaller than the
-  reviewer's; the 1.5 is three Tier 1 rounds.
-- **Harness (row 8):** reviewer 2.5, mine 2.5 build plus 0.5 review. Same build figure.
-- **Rows the reviewer's list does not name:** row 10 (amending this doc, 0.75) and row 9 (docs, 1.0) are mine. Without
-  rows 9 and 10 the total is 17.0.
-- **High end:** the reviewer's 14 is below my point estimate. Two Tier 1 rounds on every row (the low end) is 16.25, so
-  the reviewer's range is only reachable if review cost is not charged.
+The reviewer's final total is 15.0 (Tier 1 PRs: 5, Tier 2/3 PRs: 5; build 8.75). This table uses the same model, the
+same tier split (rows 1, 4, 5, 6, 7 are Tier 1) and the same 8.75 build days, and reproduces 15.0 exactly, so there is
+no difference to reconcile. Row 8 is Tier 2 as the reviewer counted it, though its results gate the Tier 1 rows.
 
 Main uncertainty drivers:
 
@@ -1101,7 +1086,7 @@ Main uncertainty drivers:
   managed Postgres (RDS, Aurora, Cloud SQL) accepts the temporary physical slot lock (gate item 1). This is the largest
   risk and it is open-ended; the estimate does not cover a redesign.
 - **Review rounds.** The doc went through seven Tier 1 rounds; the estimate assumes those findings are already
-  requirements, but fresh code will find new ones. Each extra round on a Tier 1 PR is 0.5 d.
+  requirements, but fresh code will find new ones. Each extra round on a Tier 1 PR is 0.25 d.
 - **A2 choice.** If the connector change (row 1) slips, row 6 is blocked or ships a weaker guard.
 - **Start failure end state (A5).** #3521 is merged but off by default, so a refusal at `Open` can still loop in
   `recovering`; if the harness shows the tracker does not count it, row 5 needs its own status polling (about 0.25 d

@@ -1428,57 +1428,48 @@ Elasticsearch rule files do not exist yet, so none of this is a break in shipped
 
 ## Effort estimate (2026-12-03)
 
-Model: X days of build per PR plus 0.5 day per review round; 2-4 rounds for Tier 1, 1-2 for Tier 2/3. The point
-estimate uses 3 rounds for Tier 1 and 1 round for Tier 2/3; the range uses 2 and 4 (Tier 1) and 1 and 2 (Tier 2/3).
-Human sign-off wait is not counted. Unit: agent-days. Build days are small because observed throughput on
-comparable PRs is high (#3471 Tier 1 open-to-merge 18 h; #3521 3 h; #3183 +2.9k lines 6 h), and the S3 sink (#3181),
-Debezium Postgres (#3188) and Debezium MySQL (#3506) rule PRs were each about 0.75 build days. Tests, goldens and
-docs inside a rule PR are part of its build days. The named-acceptance entries (formerly a separate PR D) and the
-per-connector pages are owned by the rule PRs and the docs PR, not counted twice.
+Model: build days per PR plus review rounds at 0.25 day per round (a review-plus-fix round measured 0.5 to 2 h of
+agent time on 2026-12-03; #3521 took 5 verdicts in about 2.7 h). Point estimate: 4 rounds for Tier 1 PRs and 1 round
+for Tier 2/3 PRs. Range: 2 to 4 rounds for Tier 1, 1 to 2 for Tier 2/3. Human sign-off wait is not counted. Unit:
+agent-days. Build days are small because observed throughput on comparable PRs is high (#3471 Tier 1 open-to-merge
+18 h; #3521 3 h; #3183 +2.9k lines 6 h), and the S3 sink (#3181), Debezium Postgres (#3188) and Debezium MySQL (#3506)
+rule PRs were each about 0.75 build days. Tests, goldens and docs inside a rule PR are part of its build days. The
+named-acceptance entries and the per-connector pages are owned by the rule PRs and the docs PR, not counted twice.
 
 | PR | Scope | Tier | Build days | Rounds (low/point/high) | Review days (point) | Total point | Range |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| A | JDBC sink rule file (`jdbc-sink.yaml`, ~45 rows), `pg-sink-table` emit kind for dotted topics, `delete.enabled` note, 3 existing corpus cases made real, named acceptance for the `delete.enabled` and `pk.mode=none` notes with their exit-code tests | 2 | 0.9 (0.75 rule file + 0.15 acceptance) | 1/1/2 | 0.5 | 0.9 + 0.5 = 1.4 | 1.4 to 1.9 |
-| B | JDBC source rule file (`jdbc-source.yaml`, ~40 rows), `mode` and `query` blocking, `pg-tables` reuse, new `jdbc-source` corpus family and `coverage.yaml` entry | 2 | 0.75 | 1/1/2 | 0.5 | 0.75 + 0.5 = 1.25 | 1.25 to 1.75 |
-| C | Elasticsearch sink rule file (`elasticsearch-sink.yaml`, ~35 rows), `kc.target_capability_missing` rows, OpenSearch class stays unsupported, 1 existing corpus case made real, named acceptance for `write.method` and `key.ignore` | 2 | 0.9 (0.75 + 0.15) | 1/1/2 | 0.5 | 0.9 + 0.5 = 1.4 | 1.4 to 1.9 |
-| E | Docs: per-connector pages, error-code reference, `llms.txt`, changelog, runbook lines | 3 | 0.2 | 1/1/2 | 0.5 | 0.2 + 0.5 = 0.7 | 0.7 to 1.2 |
-| | **Total in scope** | | 2.75 | | 2.0 | 1.4 + 1.25 + 1.4 + 0.7 = **4.75** | **4.75 to 6.75** |
+| A | JDBC sink rule file (`jdbc-sink.yaml`, ~45 rows), `pg-sink-table` emit kind for dotted topics, `delete.enabled` note, 3 existing corpus cases made real, named acceptance for the `delete.enabled` and `pk.mode=none` notes with their exit-code tests | 2 | 0.9 (0.75 rule file + 0.15 acceptance) | 1/1/2 | 0.25 | 0.9 + 0.25 = 1.15 | 1.15 to 1.4 |
+| B | JDBC source rule file (`jdbc-source.yaml`, ~40 rows), `mode` and `query` blocking, `pg-tables` reuse, new `jdbc-source` corpus family and `coverage.yaml` entry | 2 | 0.75 | 1/1/2 | 0.25 | 0.75 + 0.25 = 1.0 | 1.0 to 1.25 |
+| C | Elasticsearch sink rule file (`elasticsearch-sink.yaml`, ~35 rows), `kc.target_capability_missing` rows, OpenSearch class stays unsupported, 1 existing corpus case made real, named acceptance for `write.method` and `key.ignore` | 2 | 0.9 (0.75 + 0.15) | 1/1/2 | 0.25 | 0.9 + 0.25 = 1.15 | 1.15 to 1.4 |
+| E | Docs: per-connector pages, error-code reference, `llms.txt`, changelog, runbook lines | 3 | 0.2 | 1/1/2 | 0.25 | 0.2 + 0.25 = 0.45 | 0.45 to 0.7 |
+| | **Total in scope** (Tier 1: 0 PRs, Tier 2/3: 4 PRs) | | 2.75 | | 1.0 | 1.15 + 1.0 + 1.15 + 0.45 = **3.75** | **3.75 to 4.75** |
 
-Range arithmetic: low = point (1 round each, 2.75 + 4 x 0.5 = 4.75); high = 2.75 + 4 x 2 x 0.5 = 6.75.
+Arithmetic: point = 2.75 build + 4 Tier 2/3 PRs x 1 round x 0.25 = 3.75. Range low = point (1 round each, 3.75);
+high = 2.75 + 4 x 2 x 0.25 = 4.75.
 
 Optional, each a separately priced PR under the same model, not in the total:
 
 | PR | Scope | Tier | Build days | Rounds (low/point/high) | Review days (point) | Total point | Range |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| F | Compose oracle for `jdbc-sink` and `elasticsearch-sink`, `explained.yaml`, nightly only | 2 | 1.0 | 1/1/2 | 0.5 | 1.0 + 0.5 = 1.5 | 1.5 to 2.0 |
-| G | `conduit-connector-elasticsearch`: per-item nack so `warn`/`ignore` become `approximated` (separate repository, chaos and tests included) | 1 | 0.8 | 2/3/4 | 1.5 | 0.8 + 1.5 = 2.3 | 1.8 to 2.8 |
-| H | `conduit-connector-postgres#386`: fix primary-key-changing UPDATE (needs the old key from the source; chaos and upgrade tests included) | 1 | 0.6 | 2/3/4 | 1.5 | 0.6 + 1.5 = 2.1 | 1.6 to 2.6 |
+| F | Compose oracle for `jdbc-sink` and `elasticsearch-sink`, `explained.yaml`, nightly only | 2 | 1.0 | 1/1/2 | 0.25 | 1.0 + 0.25 = 1.25 | 1.25 to 1.5 |
+| G | `conduit-connector-elasticsearch`: per-item nack so `warn`/`ignore` become `approximated` (separate repository, chaos and tests included) | 1 | 0.8 | 2/4/4 | 1.0 | 0.8 + 1.0 = 1.8 | 1.3 to 1.8 |
+| H | `conduit-connector-postgres#386`: fix primary-key-changing UPDATE (needs the old key from the source; chaos and upgrade tests included) | 1 | 0.6 | 2/4/4 | 1.0 | 0.6 + 1.0 = 1.6 | 1.1 to 1.6 |
 
 H is not optional if DeVaris rejects a blocking row for #386 (item 11). In that case the in-scope total is
-4.75 + 2.1 = 6.85, range 4.75 + 1.6 = 6.35 to 6.75 + 2.6 = 9.35.
+3.75 + 1.6 = 5.35, range 3.75 + 1.1 = 4.85 to 4.75 + 1.6 = 6.35.
 
 ### Reconciliation with the review figure
 
-The review's all-in figure for this doc is 3 agent-days, or 4.5 with the postgres#386 fix. This estimate is 4.75
-(range 4.75 to 6.75), or 6.85 with the #386 fix (range 6.35 to 9.35).
-
-- Build days match. The review's three rule files at about 0.75 each (2.25), named acceptance 0.3 and docs 0.2 sum
-  to 2.75, the same as the build column above (A 0.9, B 0.75, C 0.9, E 0.2). I split the 0.3 acceptance as 0.15 into
-  each of A and C, where the entries are added, and dropped the old separate PR D.
-- Rule files A, B, C and docs E: the whole difference is the review model. Each is one Tier 2/3 round at 0.5, so
-  four PRs add 2.0 (2.75 + 2.0 = 4.75). The review's figure did not charge 0.5 per round.
-- PR H (#386): the review adds about 1.5; I get 2.1. Build is 0.6 (smaller than the review's all-in), and the
-  remaining 1.5 is three Tier 1 rounds at 0.5. Again the difference is the review model, not the work.
-- Disagreement on substance: none on scope. I keep the Elasticsearch per-item nack (G) and the compose oracle (F)
-  outside the total, as the review does, and priced separately because G is Tier 1 in another repository.
-- The earlier version of this section (11.2 days) charged 0.4 to 0.9 per round plus separate test and docs lines per
-  PR; that was padding and double counting (tests inside the rule PRs, acceptance in a fourth PR), and is replaced.
+The reviewer's final total for this doc is 3.75 agent-days (Tier 1 PRs: 0, Tier 2/3 PRs: 4; build 2.75). This
+estimate is 3.75, so it matches with no difference to explain. The build days are the same 2.75 (A 0.9, B 0.75,
+C 0.9, E 0.2), and the four PRs are classified as the reviewer did, so review adds 4 x 0.25 = 1.0. F, G and H stay
+outside the total, priced separately under the same model, as the reviewer has them.
 
 Main uncertainty drivers:
 
 - Whether DeVaris resolves D1, D2 and the dotted-topic decision (item 3) before PRs A and B: each open decision
   costs a round trip, about 0.3 per decision, and D1 has been open since 2026-10-14.
-- `postgres#386`: accept as a blocking row (0 extra) or fix it first (2.1 extra, Tier 1, 2 to 4 review rounds).
+- `postgres#386`: accept as a blocking row (0 extra) or fix it first (1.6 extra, Tier 1, 2 to 4 review rounds).
 - Kafka Connect behavior is unverified: fetching and checking the Confluent JDBC and Elasticsearch sink
   documentation could add or remove 5 to 10 rows per file, about 0.2 build days per file for the corrections.
 - Review rounds on A and C: the first review of the S3 and MySQL rule PRs each found an incorrect row, so the high

@@ -1190,12 +1190,12 @@ premise). The option choice below is the required text; the earlier "options, no
 > actually on. A wrong assertion leaves the pipeline in the unbounded state, so layer (b) is the end state and this
 > layer is not a resolution by itself. A README note is not an interim for data-path risk, so none is offered.
 >
-> (b) End state, generic, not Kafka-specific. The engine refuses to start a pipeline with the coded error
-> `pipeline.recovery_bound_required` (naming the config path `pipelines.error-recovery.max-same-record-retries` and a
-> suggested value) when a destination in it declares that it requires bounded recovery and `max-same-record-retries`
-> is -1. With the bound on (K >= 1), the (K+1)-th counted recovery degrades the pipeline with
+> (b) End state, generic, not Kafka-specific. A pipeline whose destination needs bounded recovery does not start, and
+> does not run, with `max-same-record-retries` at -1. How that is enforced is an open decision for DeVaris (two options
+> below); neither is decided here. With the bound on (K >= 1), the (K+1)-th counted recovery degrades the pipeline with
 > `pipeline.record_recovery_exhausted` (shipped in #3521) and acks and drops nothing. When layer (b) lands, the
 > opt-in in layer (a) is removed in the next minor version following the deprecation policy (announce, warn, remove).
+> Under option 2 below, layer (a)'s `allowUnboundedRecovery` assertion is replaced by a real check.
 
 The precise bound this gives, which replaces Decision 6's "the pipeline halts, so the damage is bounded": at most K+1
 passes of re-produced records after the rejected one reach the destination partition, then the pipeline is `Degraded`
@@ -1203,11 +1203,36 @@ with a stable code. Duplicates within that bound are the at-least-once floor (in
 is untouched: nothing is acked past the failure on any pass. Before layer (b) exists, the bound holds only where the
 operator has set K >= 1, and layer (a) is what makes them say so.
 
-**Decision needing DeVaris, not decided here.** Layer (b) needs a destination to declare "requires bounded recovery".
-That is an additive field in the connector specification, which touches `conduit-connector-protocol` and the SDK. CLAUDE.md
-makes that a versioning discussion before it is built ("never change `conduit-connector-protocol` without an
-explicit versioning discussion"). Until DeVaris decides, layer (a) is what ships, and the estimate counts the engine
-refusal but not the protocol and SDK change.
+**OPEN DECISION FOR DEVARIS, not decided here: how layer (b) is enforced.** Until DeVaris decides, layer (a) is what
+ships. Two options:
+
+1. Additive connector-specification field `requiresBoundedRecovery`. Touches `conduit-connector-protocol` and the SDK,
+   which CLAUDE.md makes a versioning discussion before it is built ("never change `conduit-connector-protocol` without
+   an explicit versioning discussion"). The engine refuses at start with `pipeline.recovery_bound_required` (naming
+   `pipelines.error-recovery.max-same-record-retries` and a suggested value) when a destination declares the field and
+   the value is -1. Layer (a)'s opt-in is retired when it lands.
+2. The engine passes its effective `pipelines.error-recovery.max-same-record-retries` to the connector as a reserved
+   setting (a config-namespace contract, no protocol change). Mirror mode refuses at `Open`, with
+   `KAFKA_MIRROR_RECOVERY_UNBOUNDED`, when that setting is -1 or absent. This replaces layer (a)'s
+   `allowUnboundedRecovery` operator assertion with a real check. The direction of the check is reversed against option
+   1: the connector refuses, the engine does not.
+
+Recommendation: option 2, because it avoids a protocol change. It also closes the gap layer (a) leaves open (a wrong
+operator assertion), which option 1 closes only after the protocol and SDK release chain. Absent counts as unbounded, so
+an engine that predates the injection fails closed rather than open.
+
+What option 2 costs: a reserved key in the connector config namespace (and a rule that user config cannot set or shadow
+it); an injection point in both engines (the same place on each, so the value is the one the tracker uses, not a copy);
+and a settings-validation exemption so the key is not rejected as unknown by the SDK's config validation or by
+`conduit pipelines validate`.
+
+**UNVERIFIED (option 2): whether the SDK and older connectors tolerate an unknown reserved setting key.** Not claimed.
+To run before the decision: (a) an older connector (a release built on an SDK before the key existed, for example a
+pinned `conduit-connector-generator` and `conduit-connector-file`) against an engine build that injects the key, with
+the pipeline started, configured, and a record flowing; (b) the same with the SDK config validation on its strict path
+and with `conduit pipelines validate`; (c) a connector that rejects unknown keys by its own `ParseConfig`. A failure in
+(a) or (c) means option 2 needs the key to be injected only into connectors that declare they read it, which is a
+specification field again.
 
 Options 1 to 3 from the first pass, re-read against what #3521 shipped:
 
@@ -1219,8 +1244,9 @@ Options 1 to 3 from the first pass, re-read against what #3521 shipped:
 3. Use #3521's bound for mirror pipelines. **Chosen**, in the two layers above. It no longer depends on an open PR: the
    mechanism is merged. What remains is the default (off) and the declaration that turns a refusal on.
 
-The engine refusal in layer (b) is a Tier 1 change (start path, data-path behaviour); layer (a) is Tier 1 in the
-connector because it changes `Open` for a data-path feature.
+Layer (b) is a Tier 1 change under either option (option 1: the engine start path; option 2: the injection point in
+both engines and the `Open` check). Layer (a) is Tier 1 in the connector because it changes `Open` for a data-path
+feature.
 
 ### Premise 2: "documented limitation" for timestamp, retention and size checks. Must be fixed, not documented.
 
@@ -1250,6 +1276,7 @@ guard mutation gate must see the test fail when the guard is removed:
 | Guard | Test that must fail without it |
 | --- | --- |
 | `// guard: mirror-topic-config-unreadable tests=TestMirrorOpenRefusesWithoutTopicConfig` (the interim refusal, removed when PR 1 replaces it) | `TestMirrorOpenRefusesWithoutTopicConfig`: `mirror` on, `allowUncheckedTopicConfig` off, expects `KAFKA_TOPIC_CONFIG_UNREADABLE` at `Open` |
+| `// guard: mirror-recovery-unbounded tests=TestMirrorOpenRefusesWithoutRecoveryBound` (the `KAFKA_MIRROR_RECOVERY_UNBOUNDED` refusal, layer (a); under option 2 the same guard checks the injected value) | `TestMirrorOpenRefusesWithoutRecoveryBound`: `mirror` on, `allowUnboundedRecovery` off, expects `KAFKA_MIRROR_RECOVERY_UNBOUNDED` at `Open`. Removing the refusal must turn this test red |
 | `// guard: mirror-retention-check tests=TestMirrorRefusesRetentionShorterThanRecordAge` | retention shorter than the record age: refused with the topic, `retention.ms` and a fix named |
 | `// guard: mirror-timestamp-type-check tests=TestMirrorRefusesLogAppendTimeTopic` | a `LogAppendTime` topic: refused, no record produced |
 | `// guard: mirror-describeconfigs-denied tests=TestMirrorRefusesWhenDescribeConfigsDenied` | DescribeConfigs denied by ACL: `KAFKA_TOPIC_CONFIG_UNREADABLE`, not a silent pass |
@@ -1257,6 +1284,24 @@ guard mutation gate must see the test fail when the guard is removed:
 External-state cases (CLAUDE.md requires a test for each, run on both brokers): retention shorter than the record age
 (spike 7 reproduces the deletion), `LogAppendTime` topic, DescribeConfigs denied. The opt-in set case is tested too: it
 must start, and must log the assertion at WARN with the topic names.
+
+### Release pin: both refusals must ship in the kafka version Conduit pins
+
+Both fail-closed refusals live in `conduit-connector-kafka` (`KAFKA_TOPIC_CONFIG_UNREADABLE` from Premise 2, and
+`KAFKA_MIRROR_RECOVERY_UNBOUNDED` from Premise 1 layer (a)). Conduit `main` pins `conduit-connector-kafka v0.18.0`
+(`go.mod:16`, confirmed with `git show origin/main:go.mod` after `git fetch origin main` on 2026-12-03). v0.18.0 has the
+gap: it ships `mirror` with neither refusal. So the pin is part of the fix, not a follow-up.
+
+REQUIRED. The next Conduit release must pin a `conduit-connector-kafka` release that carries BOTH refusals. If it does
+not, the release is blocked. A connector fix that is merged but not pinned protects nobody running the Conduit binary.
+Two gates, described here and not written here:
+
+- A release-checklist item (`docs/releases.md`): the pinned kafka version is at or above the version that ships both
+  refusals, with the two error codes grepped in the pinned module source at the tag.
+- A CI check that fails when the pinned `conduit-connector-kafka` module version in `go.mod` is below the version that
+  ships the refusals. The minimum version lives in a committed file next to `.github/tier1-modules.txt`, raised in
+  the same PR that bumps the pin, and the check fails closed if it cannot read either version. Per CLAUDE.md the
+  Process maturity table gets a row for it in the PR that adds it.
 
 ### Premise 3: shutdown reading (_Shutdown_ section). Holds in substance, line references and one open question changed.
 
@@ -1313,7 +1358,8 @@ Status: major. The record-shape design holds and is implemented. Three things do
 
 1. The "halt" premise behind _Error policy_ and Decision 6 is false under the default DLQ; **must be redesigned**
    (Premise 1: fail closed with `KAFKA_MIRROR_RECOVERY_UNBOUNDED` now, `pipeline.recovery_bound_required` as the end
-   state, whose spec field needs DeVaris's decision) and re-signed by DeVaris.
+   state, whose mechanism, a spec field or an engine-injected setting, is an open decision for DeVaris) and re-signed by
+   DeVaris. The next Conduit release must pin a kafka release carrying both refusals (Release pin, above).
 2. The retention, timestamp and size checks are unshipped and documented away; **must be enforced or refused**
    (Premise 2: `KAFKA_TOPIC_CONFIG_UNREADABLE` at `Open` unless `allowUncheckedTopicConfig`, then DescribeConfigs
    enforcement in PR 1). A README note is not an interim.
@@ -1340,69 +1386,56 @@ items 1 and 2 are closed.
 
 ## Effort estimate (2026-12-03)
 
-Model: X days of build per PR plus 0.5 day per review round; 2-4 rounds for Tier 1, 1-2 for Tier 2/3. The point estimate
-uses 3 rounds for Tier 1 and 1 round for Tier 2/3; the range uses 2 and 4 (Tier 1) and 1 and 2 (Tier 2/3). Human
-sign-off wait is not counted. Unit: agent-days. Build days include the tests, real-broker runs (Kafka and Redpanda)
-and docs for that PR; each gate or test is owned by exactly one PR. Build figures are small on purpose: they are
-calibrated on observed throughput (#3471 Tier 1 open to merge 18 h; #3521 3 h; #3183 +2.9k lines 6 h; postgres #341 +3.1k
-lines 6 h; kafka #330 minutes). The doc-only drift amendment (this section) is already done and not counted.
+Model: build days per PR plus review rounds at 0.25 day per round (a review-plus-fix round measured 0.5 to 2 h of agent
+time on 2026-12-03; #3521 took 5 verdicts in about 2.7 h). Tier 1 PRs: 4 rounds (point), range 2 to 4. Tier 2/3 PRs: 1
+round (point), range 1 to 2. Human sign-off wait is not counted. Unit: agent-days. Build days include the tests,
+real-broker runs (Kafka and Redpanda) and docs for that PR; each gate or test is owned by exactly one PR. Build figures
+are small on purpose: they are calibrated on observed throughput (#3471 Tier 1 open to merge 18 h; #3521 3 h; #3183 +2.9k
+lines 6 h; postgres #341 +3.1k lines 6 h; kafka #330 minutes). The doc-only drift amendment (this section) is already done and not counted.
 
 | PR | Scope | Tier | Build days | Rounds (low/point/high) | Review days (low/point/high) | Total, point | Range |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1. kafka | DescribeConfigs read and cache, error classification, `LogAppendTime`, before/after bounds, retention rule, interim `KAFKA_TOPIC_CONFIG_UNREADABLE` refusal and `allowUncheckedTopicConfig`, `KAFKA_MIRROR_RECOVERY_UNBOUNDED` and `allowUnboundedRecovery`, the four guards, the three external-state cases | 1 | 1.25 | 2 / 3 / 4 | 1.0 / 1.5 / 2.0 | 1.25 + 1.5 = 2.75 | 2.25 to 3.25 |
-| 2. kafka | Refresh interval and failure budget, record size and `batchBytes` checks, timer covers the enqueue loop, `ForceMetadataRefresh` bounded retry, topic check at `Open` | 1 | 1.25 | 2 / 3 / 4 | 1.0 / 1.5 / 2.0 | 1.25 + 1.5 = 2.75 | 2.25 to 3.25 |
-| 3. kafka | Prometheus metrics (post-enqueue errors and the rest), runbooks under `docs/operations/`, README and `conduit.io` docs and `llms.txt`, drop the README limitation | 2 | 0.75 | 1 / 1 / 2 | 0.5 / 0.5 / 1.0 | 0.75 + 0.5 = 1.25 | 1.25 to 1.75 |
-| 4. kafka | External-state catalogue beyond PR 1: destination topic dropped and recreated, stale partition cache, source reset, failover mid-batch, expected failures | 1 | 0.75 | 2 / 3 / 4 | 1.0 / 1.5 / 2.0 | 0.75 + 1.5 = 2.25 | 1.75 to 2.75 |
-| 5. conduit | Superseding ADR re-taking Decision 6 (docs; DeVaris signs it) | 2/3 | 0.25 | 1 / 1 / 2 | 0.5 / 0.5 / 1.0 | 0.25 + 0.5 = 0.75 | 0.75 to 1.25 |
-| 6. conduit | Engine refusal `pipeline.recovery_bound_required` at start, both engines, chaos under the default DLQ | 1 | 1.0 | 2 / 3 / 4 | 1.0 / 1.5 / 2.0 | 1.0 + 1.5 = 2.5 | 2.0 to 3.0 |
+| 1. kafka | DescribeConfigs read and cache, error classification, `LogAppendTime`, before/after bounds, retention rule, interim `KAFKA_TOPIC_CONFIG_UNREADABLE` refusal and `allowUncheckedTopicConfig`, `KAFKA_MIRROR_RECOVERY_UNBOUNDED` and `allowUnboundedRecovery`, the five guards, the three external-state cases | 1 | 1.25 | 2 / 4 / 4 | 0.5 / 1.0 / 1.0 | 1.25 + 1.0 = 2.25 | 1.75 to 2.25 |
+| 2. kafka | Refresh interval and failure budget, record size and `batchBytes` checks, timer covers the enqueue loop, `ForceMetadataRefresh` bounded retry, topic check at `Open` | 1 | 1.25 | 2 / 4 / 4 | 0.5 / 1.0 / 1.0 | 1.25 + 1.0 = 2.25 | 1.75 to 2.25 |
+| 3. kafka | Prometheus metrics (post-enqueue errors and the rest), runbooks under `docs/operations/`, README and `conduit.io` docs and `llms.txt`, drop the README limitation | 2 | 0.75 | 1 / 1 / 2 | 0.25 / 0.25 / 0.5 | 0.75 + 0.25 = 1.0 | 1.0 to 1.25 |
+| 4. kafka | External-state catalogue beyond PR 1: destination topic dropped and recreated, stale partition cache, source reset, failover mid-batch, expected failures | 1 | 0.75 | 2 / 4 / 4 | 0.5 / 1.0 / 1.0 | 0.75 + 1.0 = 1.75 | 1.25 to 1.75 |
+| 5. conduit | Superseding ADR re-taking Decision 6 (docs; DeVaris signs it) | 2/3 | 0.25 | 1 / 1 / 2 | 0.25 / 0.25 / 0.5 | 0.25 + 0.25 = 0.5 | 0.5 to 0.75 |
+| 6. conduit | Engine side of layer (b): under option 1 the refusal `pipeline.recovery_bound_required` at start; under option 2 the setting injection in both engines (same build figure, UNVERIFIED). Chaos under the default DLQ | 1 | 1.0 | 2 / 4 / 4 | 0.5 / 1.0 / 1.0 | 1.0 + 1.0 = 2.0 | 1.5 to 2.0 |
 
-Arithmetic. Build: 1.25 + 1.25 + 0.75 + 0.75 + 0.25 + 1.0 = 5.25. Review, point: four Tier 1 PRs (1, 2, 4, 6) at 3 x 0.5 = 1.5
-each is 6.0, plus two Tier 2/3 PRs (3, 5) at 1 x 0.5 = 0.5 each is 1.0, so 7.0. Point total 5.25 + 7.0 = **12.25 agent-days**.
-Low: 5.25 + (4 x 1.0 + 2 x 0.5) = 5.25 + 5.0 = 10.25. High: 5.25 + (4 x 2.0 + 2 x 1.0) = 5.25 + 10.0 = 15.25.
-Range **10.25 to 15.25**. This replaces the earlier 29.2, which counted tests and docs on top of build in every row and
-counted the stop mechanism as a decision still open.
+Arithmetic. Build: 1.25 + 1.25 + 0.75 + 0.75 + 0.25 + 1.0 = 5.25. Review, point: four Tier 1 PRs (1, 2, 4, 6) at 4 x 0.25 =
+1.0 each is 4.0, plus two Tier 2/3 PRs (3, 5) at 1 x 0.25 = 0.25 each is 0.5, so 4.5. Point total 5.25 + 4.5 = **9.75
+agent-days**. Low: 5.25 + (4 x 0.5 + 2 x 0.25) = 5.25 + 2.5 = 7.75. High: 5.25 + (4 x 1.0 + 2 x 0.5) = 5.25 + 5.0 = 10.25.
+Range **7.75 to 10.25**. The release-pin CI check and checklist item (Drift check, Release pin) are small; they ride in
+PR 5's chore scope and add no separate line, which is a judgement, not a measurement.
 
 PRs 1, 2 and 4 are connector-only and can run in parallel; PR 1 carries both fail-closed interims and goes first; PR 6
 is the critical path and is gated on PR 5 and on the protocol decision below. Calendar time is longer than the
 agent-day total (48 h release freeze, one-human sign-off per Tier 1 PR).
 
-Not in the total: the additive connector-specification field "requires bounded recovery" that layer (b) of the Premise 1
-amendment needs. It touches `conduit-connector-protocol` and the SDK, so it needs DeVaris's decision and a versioning
-discussion first. If approved, a rough figure on the same model is 1.0 build + 1.5 review (Tier 1, point) = 2.5, range 2.0
-to 3.0, not binding until the discussion happens. PR 6 cannot ship without it.
+Optional lines, outside the 9.75 total. They depend on the open decision in Premise 1 (layer (b)), and only one of the two
+applies:
+
+- Option 1 only, the additive `requiresBoundedRecovery` connector-specification field (protocol and SDK, versioning
+  discussion first): 1.0 build + 1.0 review (Tier 1, 4 rounds at 0.25) = 2.0, range 1.5 to 2.0, not binding until the
+  discussion happens. Option 1 cannot ship PR 6 without it.
+- Option 2 only, the connector-side reserved-setting check and settings-validation exemption (replaces layer (a)'s
+  `allowUnboundedRecovery` opt-in): 0.5 build, review not added here. Small, and UNVERIFIED until the older-connector
+  tolerance runs in Premise 1 are done; if they fail, this line is not valid and option 2 becomes a specification field.
 
 ### Reconciliation with the review figure
 
-The reviewer's all-in figure is 5.5 agent-days (range 4 to 7). Its line items sum to 5.25 (1 + 0.5 + 0.75 + 0.5 + 0.25 +
-1.25 + 0.25 + 0.75), 0.25 less than the quoted 5.5. My build total is 5.25, so on build the two agree. My all-in number
-is 12.25 (10.25 to 15.25). The 7.0-day difference is the review cost: the 0.5 day per round model, applied to 4 Tier 1 PRs at 3
-rounds and 2 Tier 2/3 PRs at 1 round, adds 7.0 days that the reviewer's figure did not carry. That is the whole difference
-in total; it is not a disagreement about the work.
-
-By line item (reviewer figure, then where it lives here):
-
-| Reviewer line | Reviewer | Here | Reason |
-| --- | --- | --- | --- |
-| Topic-config checks | 1.0 | PR 1, 1.0 of 1.25 | Same. The other 0.25 is the interim refusal and opt-in from the Premise 2 amendment |
-| Size and refresh | 0.5 | PR 2, 0.5 of 1.25 | Same |
-| Bounded enqueue and retry | 0.75 | PR 2, 0.75 of 1.25 | Same; merged with size and refresh because they touch the same produce path and review once |
-| Metrics | 0.5 | PR 3, 0.5 of 0.75 | Same |
-| Runbooks | 0.25 | PR 3, 0.25 of 0.75 | Same; merged with metrics, one Tier 2 review |
-| ADR | 0.25 | PR 5, 0.25 | Same |
-| Stop condition | 1.25 | PR 6, 1.0, plus 0.25 in PR 1 | Cheaper after #3521 merged. Split into the engine refusal (1.0, PR 6) and the connector `Open` interim (0.25, PR 1). Total 1.25, equal |
-| External-state tests | 0.75 | PR 1 (retention, `LogAppendTime`, denied; inside its 1.0) and PR 4 (0.75) | The reviewer's topic-config line already covers testing its own checks; PR 4 holds the remaining catalogue at the reviewer's 0.75 |
-
-On substance, one disagreement: the reviewer's figure has no line for the connector-specification field that layer (b)
-depends on. The stop-condition line cannot be closed without it, so it is listed above as outside the total and needs
-DeVaris's decision. Everything else matches on build days.
+The reviewer's final total is 9.75 agent-days (4 Tier 1 PRs, 2 Tier 2/3 PRs, build 5.25). This table gives 9.75 on the same
+classification and model (5.25 + 4 x 1.0 + 2 x 0.25), so there is no difference to explain. The reviewer's figure excludes
+the optional line for the spec field, and so does this one: it is priced separately above, option 1 at 2.0, option 2 at
+0.5 build.
 
 Main uncertainty drivers:
 
-- The protocol decision. The engine refusal in PR 6 needs a destination declaration, which is a connector-protocol
-  and SDK change; if DeVaris chooses a different route, PR 6 changes shape. The #3521 mechanism itself is merged and is
-  no longer an uncertainty.
+- The layer (b) decision. PR 6 changes shape between the options (a refusal at start versus an injection in both
+  engines), and option 2's older-connector tolerance is UNVERIFIED. The #3521 mechanism itself is merged and is no
+  longer an uncertainty.
 - Review rounds: Tier 1 PRs here have taken multiple `changes-needed` rounds (#3471, and #3529 itself), so the 4-round
-  high case is plausible for PRs 1, 2, 4 and 6, and the 0.5 per round figure is the largest single lever on the total.
+  point is plausible for PRs 1, 2, 4 and 6, and the 0.25 per round figure is the largest single lever on the total.
 - Broker behaviour on Redpanda and managed services is unverified; PR 1 may add cases (DescribeConfigs returning empty on
   success, no timestamp bounds) that each need a test.
 - kadm v1.19.0 error types may differ from the v1.17.2 reading the classification rules were written against.

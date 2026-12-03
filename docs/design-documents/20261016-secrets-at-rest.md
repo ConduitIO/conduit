@@ -241,27 +241,101 @@ not built, and only its downgrade guard shipped. Recommend marking 1014 "superse
    decision (no scrub tooling, rotate secrets); cite it as that and nothing broader, it does not cover live
    `LastActiveConfig` records.
 
-   REQUIRED AMENDMENT (PR F becomes unconditional and Tier 1). On upgrade, before any pipeline starts, a
-   store migration rewrites each connector record whose `Config` holds an allowed `${VAR}` reference while
-   `LastActiveConfig` holds a non-reference for the same key:
-   - If the reference resolves (through the same `env.ResolveSettings` path, respecting `env.allow`) to a
-     value equal to the stored plaintext, set `LastActiveConfig.Settings[key]` to the reference text.
-   - If it does not equal the stored plaintext, or the reference cannot be resolved (unset, not allowed,
-     malformed), the migration does not guess. It refuses to start that pipeline with a coded error,
-     proposed `store.plaintext_secret_unmigrated`, naming connector id, setting path and a suggested fix
-     (for example "set VAR to the current value, or add VAR to env.allow, then restart"). No pipeline that
-     has an unmigrated connector starts (fail closed).
-   - Crash safety: one store transaction per connector record via the store's transactional API (no
-     write-then-rename on a single record); idempotent; a migration-complete marker is written in the same
-     transaction as the last record. A kill at any instant leaves each record either fully old or fully new,
-     and the next start resumes. Invariant 5.
-   - Guards are marked `// guard: <name> tests=<regexp>` per CLAUDE.md, with the tests below as the named
-     tests. Tests that must fail without the migration:
-     `TestSecretsMigration_StoppedPipelineLastActiveConfigScrubbed` (upgrade test: store populated as a
-     v0.20.x would, with a canary plaintext, pipeline stopped, upgrade, byte-scan the store for the canary in
-     `LastActiveConfig`, with a positive control that the scan finds it before migration),
-     `TestSecretsMigration_SIGKILLMidRewrite` (in `tests/chaos`, `kill -9` between and within record
-     rewrites on badger, SQLite and Postgres) and `TestSecretsMigration_UnresolvableRefusesStart`.
+   REQUIRED AMENDMENT (PR F becomes unconditional and Tier 1). PR F must leave no plaintext at rest in any
+   live stored record, whether or not the pipeline ever starts again. A start refusal does nothing for a
+   stopped pipeline, so the earlier "refuse to start that pipeline" text is withdrawn and replaced by scrub
+   plus warning.
+
+   Scope. On upgrade, before any pipeline starts, a store migration covers every stored config in the
+   store, for stopped, degraded, running, never-started and API-created pipelines alike:
+   - every connector record: `Config.Settings` and `LastActiveConfig.Settings` (`connector.Instance` at
+     `pkg/connector/instance.go`, persisted whole by `pkg/connector/store.go:165`);
+   - every processor record: `Config.Settings` (`pkg/processor/instance.go`, `Config` is the only settings
+     field on that record);
+   - every pipeline record's DLQ settings (`pipeline.Instance.DLQ.Settings`, `pkg/pipeline/instance.go:79-81`),
+     and any connector record the shared DLQ (#3508) creates through `connectors.Create`.
+   What I checked, at origin/main `7823a228`: `LastActiveConfig` is read for the lifecycle-event diff
+   (`pkg/connector/source.go:360`, `destination.go:157`) and for OnDelete and force delete
+   (`source.go:1252,1262`, `destination.go:370,380`, `pkg/connector/delete_force.go:82`), and written at
+   `source.go:367` and `destination.go:164`. I did not enumerate other stored fields; coverage is claimed
+   only for the records and fields listed above, and PR F must start by grepping the three stores' encoders
+   for any other `map[string]string` settings field and add it to the scan.
+
+   Rule, applied in EVERY branch (no branch skips the scrub). For each connector record and each key where
+   `Config.Settings[key]` holds a reference (`env.IsReference` grammar) and `LastActiveConfig.Settings[key]`
+   holds a different, non-reference value, write the reference. Processor and DLQ records have no
+   `LastActiveConfig`; for them the same rule applies to `Config.Settings`: where the provisioned pipeline
+   file now yields a reference for a key whose stored value is a non-reference, the stored value is replaced
+   by the reference (see "API-created values" below for a key with no reference at all). Steps:
+   - Write the reference text into `LastActiveConfig.Settings[key]`, and into any other stored field that
+     holds the same plaintext, whether or not the reference resolves to a value equal to the stored
+     plaintext.
+   - Resolution through `env.ResolveSettings` (respecting `env.allow`) is used only to classify, never to
+     decide whether to scrub:
+     - resolves and equals the stored plaintext: scrub, nothing else;
+     - resolves to a different value (rotated secret), or is unresolvable (unset, not allowed, malformed):
+       scrub, and mark the instance so that its next start fires the update lifecycle event. The mark is a
+       new additive stored field on the connector record (for example `PendingUpdateEvent`), written in
+       the same transaction as the scrub, not the in-memory mark `Restore` uses (`service.go:307`, lost on
+       restart). On the next start `triggerLifecycleEvent` runs with the "before" settings being
+       `LastActiveConfig.Settings` minus the scrubbed keys, so the diff sees those keys as changed and the
+       plugin gets its update event with the current resolved values; the mark is cleared in the
+       transaction that writes `LastActiveConfig = Config` after the event succeeds (`source.go:367`).
+       The old plaintext is gone after the scrub, so the event cannot carry the old value; whether every
+       built-in and standalone connector's update hook tolerates a key arriving as new is UNVERIFIED and
+       PR F must check the built-ins.
+   - Report `store.plaintext_secret_unmigrated` as a coded WARNING on the pipeline status at engine start,
+     once per affected connector and key, naming connector id, setting path and a suggested fix (for example
+     "VAR is unset: set VAR to the current value or add VAR to env.allow, then restart; the stored copy of
+     the old value has been removed"). The warning does not refuse the start. It reports that the stored
+     plaintext was replaced by a reference that cannot currently be resolved (the pipeline will degrade with
+     `config.env_var_missing` or `config.env_var_not_allowed` as item 2 describes, which is the existing
+     behaviour and not a new refusal).
+   - A start refusal remains only as an additional guard when the migration itself could not complete (a
+     store error on any record, transaction failure, or marker write failure): engine start then refuses
+     fail closed with a coded error (proposed `store.secrets_migration_incomplete`, naming the record id
+     and store error) until the migration marker is written. The guard keys on the absence of the marker,
+     so a completed migration never refuses a start.
+   - Plaintext never survives a completed migration in a live record: after the marker is written, a scan
+     of the decoded records in the scope above finds no value that equals a stored plaintext for which a
+     reference exists.
+
+   API-created values. A value entered through the API (connector or processor created over the API with a
+   literal secret, no `${VAR}` ever stored) has no reference at all. The migration does not touch it and
+   must not invent one: there is no variable to point at, and substituting one would change what the
+   connector is configured with. Those values predate this design and are not a new gap introduced by it
+   (as stated under item 6 above); their plaintext in `Config`, and the copy in `LastActiveConfig` that
+   a start made, is the existing behaviour of API-entered settings. PR F therefore guarantees "no plaintext
+   survives for a key that has a reference", not "no secret-looking value is stored anywhere"; the doc must
+   say that in the release notes (PR E) in those words. Physical residue (old badger value-log bytes until
+   compaction, pre-upgrade backups) is DeVaris's written 1014 D6 decision and nothing broader.
+
+   Crash safety, unchanged. One store transaction per record via the store's transactional API (no
+   write-then-rename on a single record); idempotent (a scrubbed record has nothing left to rewrite);
+   the migration-complete marker is written in the same transaction as the last record. A SIGKILL at any
+   instant leaves each record either fully old or fully new, and the next start resumes. Invariant 5.
+
+   Guards are marked `// guard: <name> tests=<regexp>` per CLAUDE.md, with these as the named tests. They
+   must fail without the migration:
+   - `TestSecretsMigration_StoppedPipelineLastActiveConfigScrubbed`: seed a STOPPED pipeline and a
+     NEVER-STARTED pipeline, each with a plaintext canary in `Config` and in `LastActiveConfig` (store
+     populated as a v0.20.x would), upgrade, and assert the canary is absent. What it scans, precisely: the
+     decoded stored records read back through the store API (connector, processor and pipeline DLQ records)
+     on badger, SQLite and Postgres. Positive control: the identical scan finds the canary before the
+     migration runs. It does NOT scan raw badger value-log bytes: old bytes persist there until
+     compaction, which is the residue DeVaris accepted in 1014 D6 (physical residue and pre-upgrade
+     backups only, nothing broader). A scan of raw bytes would fail for a reason the decision accepts, so
+     it is not the gate.
+   - `TestSecretsMigration_SIGKILLMidRewrite` (in `tests/chaos`, `kill -9` between and within record
+     rewrites on badger, SQLite and Postgres; after restart each record is fully old or fully new and the
+     migration completes).
+   - `TestSecretsMigration_UnresolvableScrubbedAndWarned`: a reference that is unset, not allowed, or
+     resolves to a different value; assert the record is scrubbed, `store.plaintext_secret_unmigrated` is
+     posted as a warning on the pipeline status, the start is not refused by it, and the next start fires
+     the update lifecycle event (and does not fire it a second time).
+   - `TestSecretsMigration_StoreErrorRefusesStart`: inject a store error on a record, then on the marker
+     write; assert engine start refuses with the coded error until the migration completes, and that a
+     retry after the fault completes it.
    - Both engines (`pkg/lifecycle`, `pkg/lifecycle-poc`) run the migration on their startup path.
 
 7. **Not in the doc: pre-upgrade plaintext meets the new resolver.** A stored expanded secret that contains `$`
@@ -320,8 +394,12 @@ unchanged. The doc as written does not describe the system: resolution point, fa
 migration need amendment (items 1-4, 6). The downgrade section must be redesigned (item 5): its premise is
 false, the shipped guard is inert, and it covers only v0.20.2 and later. Item 6 is a deterministic exposure
 gap, not a contingent one: plaintext stays in `LastActiveConfig` of every stopped or degraded pipeline after
-the upgrade, and the doc's "re-provision once" does not fix it. It is closed by the required amendment (the
-fail-closed store migration, PR F, Tier 1), not by deferral. Only the `$name`-inside-old-plaintext case
+the upgrade, and the doc's "re-provision once" does not fix it (a start refusal would not either, for a
+pipeline that never starts). It is closed by the required amendment (a
+store migration that scrubs every stored connector, processor and DLQ record in every branch, warns with
+`store.plaintext_secret_unmigrated` where the reference cannot be resolved, and refuses start only if the
+migration itself could not complete; PR F, Tier 1), not by deferral. API-created literal values have no
+reference, are not touched and predate this design. Only the `$name`-inside-old-plaintext case
 (item 7) stays contingent. No external-secret-store claim is made, so v0.22 scope is unaffected. No
 SettingRefs decision should be taken from 1014 without a superseding ADR, since 1014 and the code disagree.
 
@@ -334,52 +412,46 @@ SettingRefs decision should be taken from 1014 without a superseding ADR, since 
 - Nothing about the stopped-pipeline `LastActiveConfig` plaintext is unverified as a code fact (item 6, read
   at `7823a228`); only that no canary scan has been run on a real store to show the bytes.
 - `conduit-commons`/protocol sensitive-marker status at current versions.
+- Whether every connector's update lifecycle hook accepts a scrubbed key arriving as new (item 6, PR F).
+- Whether any other stored settings field exists beyond connector `Config`/`LastActiveConfig`, processor
+  `Config` and pipeline DLQ settings; I read the instance structs, not the three stores' encoders.
 
 ## Effort estimate (2026-12-03)
 
-Model: X days of build per PR plus 0.5 day per review round; 2-4 rounds for Tier 1, 1-2 for Tier 2/3. The point estimate uses 3 rounds for Tier 1 and 1 round for Tier 2/3; the range uses 2 and 4 (Tier 1) and 1 and 2 (Tier 2/3). Human sign-off wait is not counted.
+Model: build days per PR plus review rounds at 0.25 day per round (a review-plus-fix round measured 0.5 to
+2 h of agent time on 2026-12-03; #3521 took 5 verdicts in about 2.7 h). Tier 1 PRs: 4 rounds (point), range
+2 to 4. Tier 2/3 PRs: 1 round (point), range 1 to 2. Human sign-off wait is not counted. Unit is agent-days.
 
-Unit is agent-days. Build days are small because observed throughput is high (#3471 Tier 1 open-to-merge 18 h;
-#3521 3 h; #3183 +2.9k lines 6 h; pg#341 +3.1k 6 h; kafka#330 minutes). Each test is owned by one PR.
+Build days are small because observed throughput is high (#3471 Tier 1 open-to-merge 18 h; #3521 3 h;
+#3183 +2.9k lines 6 h; pg#341 +3.1k 6 h; kafka#330 minutes). Each test is owned by one PR.
 
 | PR | Scope | Tier | Build days | Rounds (low/point/high) | Review days (point) | Total point | Range |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| A | ADR superseding 1014 and amending 1016; roadmap line, #3128 reference, stale parser comment | 3 | 0.2 | 1 / 1 / 2 | 1 x 0.5 = 0.5 | 0.2 + 0.5 = 0.7 | 0.7-1.2 |
-| B | `SettingRefs` field (connector, processor, pipeline DLQ), `PrepareSet` copy, key pin, v0.20.2 cross-version fixtures | 1 | 0.5 | 2 / 3 / 4 | 3 x 0.5 = 1.5 | 0.5 + 1.5 = 2.0 | 1.5-2.5 |
-| C | Populate `SettingRefs` from `Settings`, both engines; downgrade tests on real v0.20.x binaries (success, failed reconcile, missing path, optional credential) | 1 | 1.0 | 2 / 3 / 4 | 3 x 0.5 = 1.5 | 1.0 + 1.5 = 2.5 | 2.0-3.0 |
-| D | Canary scan merge gate on badger, SQLite, Postgres (positive control, restart, update, DLQ); N to N+1 upgrade test | 1 | 1.2 | 2 / 3 / 4 | 3 x 0.5 = 1.5 | 1.2 + 1.5 = 2.7 | 2.2-3.2 |
-| E | Runbook, release notes (downgrade floor v0.20.2, residue per D6), `conduit.io` source and `llms.txt` together | 2 | 0.3 | 1 / 1 / 2 | 1 x 0.5 = 0.5 | 0.3 + 0.5 = 0.8 | 0.8-1.3 |
-| F | Unconditional fail-closed store migration (item 6 amendment), both engines' startup path, `store.plaintext_secret_unmigrated`, completion marker; owns the three `TestSecretsMigration_*` tests including SIGKILL on three backends | 1 | 1.0 | 2 / 3 / 4 | 3 x 0.5 = 1.5 | 1.0 + 1.5 = 2.5 | 2.0-3.0 |
-| Total (A-F) | | | 4.2 | | 7.0 | 4.2 + 7.0 = 11.2 | 9.2-14.2 |
+| A | ADR superseding 1014 and amending 1016; roadmap line, #3128 reference, stale parser comment | 3 | 0.2 | 1 / 1 / 2 | 1 x 0.25 = 0.25 | 0.2 + 0.25 = 0.45 | 0.45-0.70 |
+| B | `SettingRefs` field (connector, processor, pipeline DLQ), `PrepareSet` copy, key pin, v0.20.2 cross-version fixtures | 1 | 0.5 | 2 / 4 / 4 | 4 x 0.25 = 1.0 | 0.5 + 1.0 = 1.5 | 1.0-1.5 |
+| C | Populate `SettingRefs` from `Settings`, both engines; downgrade tests on real v0.20.x binaries (success, failed reconcile, missing path, optional credential) | 1 | 1.0 | 2 / 4 / 4 | 4 x 0.25 = 1.0 | 1.0 + 1.0 = 2.0 | 1.5-2.0 |
+| D | Canary scan merge gate on badger, SQLite, Postgres (positive control, restart, update, DLQ); N to N+1 upgrade test | 1 | 1.2 | 2 / 4 / 4 | 4 x 0.25 = 1.0 | 1.2 + 1.0 = 2.2 | 1.7-2.2 |
+| E | Runbook, release notes (downgrade floor v0.20.2, residue per D6, API-created values), `conduit.io` source and `llms.txt` together | 2 | 0.3 | 1 / 1 / 2 | 1 x 0.25 = 0.25 | 0.3 + 0.25 = 0.55 | 0.55-0.80 |
+| F | Unconditional store migration (item 6 amendment): scrub every stored connector (`Config`, `LastActiveConfig`), processor and DLQ record in every branch, persisted update-event mark, `store.plaintext_secret_unmigrated` warning, incomplete-migration start refusal, completion marker, both engines; owns the four `TestSecretsMigration_*` tests including SIGKILL on three backends | 1 | 1.0 | 2 / 4 / 4 | 4 x 0.25 = 1.0 | 1.0 + 1.0 = 2.0 | 1.5-2.0 |
+| Total (A-F) | 4 Tier 1 (B, C, D, F), 2 Tier 2/3 (A, E) | | 4.2 | | 4 x (4 x 0.25) + 2 x (1 x 0.25) = 4.0 + 0.5 = 4.5 | 4.2 + 4.5 = 8.7 | 6.7-9.2 |
 
-Range arithmetic: low = 0.7 + 1.5 + 2.0 + 2.2 + 0.8 + 2.0 = 9.2; high = 1.2 + 2.5 + 3.0 + 3.2 + 1.3 + 3.0 = 14.2.
+Range arithmetic: low = 0.45 + 1.0 + 1.5 + 1.7 + 0.55 + 1.5 = 6.7; high = 0.70 + 1.5 + 2.0 + 2.2 + 0.80 + 2.0 = 9.2.
 There is no "without F" total: F is required. Order: D's scan exists before C merges; F before any release that
 carries the reference form to stopped pipelines.
 
-Optional, priced separately:
+Optional, priced separately and outside the 8.7 total:
 
 | PR | Scope | Tier | Build days | Rounds (low/point/high) | Review days (point) | Total point | Range |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| G | Contingent on the item 7 repro: `$name` inside pre-upgrade plaintext (coded refusal or rewrite); 0.5 build includes the repro | 1 | 0.5 | 2 / 3 / 4 | 3 x 0.5 = 1.5 | 0.5 + 1.5 = 2.0 | 1.5-2.5 |
+| G | Contingent on the item 7 repro: `$name` inside pre-upgrade plaintext (coded refusal or rewrite); 0.5 build includes the repro | 1 | 0.5 | 2 / 4 / 4 | 4 x 0.25 = 1.0 | 0.5 + 1.0 = 1.5 | 1.0-1.5 |
 
 ### Reconciliation with the review figure
 
-Reviewer: 5 agent-days (range 4-7), itemised as ADR 0.2, `SettingRefs` field 0.5, populate plus downgrade
-tests 1.0, canary scan plus SIGKILL 1.5, docs 0.3, unconditional `LastActiveConfig` fix 0.5, contingent
-`$name` 0.5. Mine: 11.2 days required (9.2-14.2), plus 2.0 for the optional G.
-
-- Build days: mine sum to 4.2 against the reviewer's 4.0 for the same required items. Differences are
-  D (1.2 vs 1.5) and F (1.0 vs 0.5). D is lower because the SIGKILL-mid-rewrite test moved into F, which owns
-  it. F is higher: the reviewer's 0.5 prices the rewrite; I price the whole migration, the completion marker,
-  the coded refusal, startup wiring in both engines and chaos tests on three backends. That is a substantive
-  difference of 0.5 day.
-- Everything else (ADR, field, populate, docs) matches the reviewer's build figure.
-- Review rounds: 7.0 days at the 0.5 per round model (3 rounds on four Tier 1 PRs, 1 on two others). The
-  reviewer's 5 days is build 4.0 plus about 1.0 of review, so review is the whole remaining gap: 11.2 - 5.0 =
-  6.2, of which 0.2 is build (D -0.3, F +0.5) and 6.0 is review. The 0.5/round model makes review cost more
-  than the reviewer assumed; that, not the amount of work, is the difference.
-- I do not disagree on substance with any reviewer line item, except that the fix is a store migration with a
-  marker and a refusal path (F), not a field rewrite.
+Reviewer final total: 8.7 agent-days (4 Tier 1 PRs, 2 Tier 2/3 PRs, build 4.2). Mine: 4.2 build + 4.5 review
+= 8.7, a difference of 0.0. I classified the PRs as the reviewer did (B, C, D, F Tier 1; A, E Tier 2/3) and
+kept my build days, which the reviewer's own build figure matches. The widened scope of F (every stored
+record, persisted update-event mark, warning, incomplete-migration guard) is inside F's 1.0 build day and
+4 Tier 1 rounds; it does not move the total.
 
 Main uncertainty drivers:
 
@@ -387,13 +459,18 @@ Main uncertainty drivers:
   merge gate for C ordering.
 - Two engines (`pkg/lifecycle`, `pkg/lifecycle-poc`) until the v0.25 classic deletion; C, D and F each touch both.
 - Downgrade tests need built v0.20.x binaries; build and CI time not estimated.
-- Tier 1 rounds: the history (#3128 needed review fix `716c7abb`) argues for the high end, 4 rounds.
-- Whether item 7 reproduces (G exists only if it does; 2.0 days).
-- How many real stores hold a reference whose resolved value differs from the plaintext (rotated secret):
-  each becomes a refused start under F, so the operator-facing error text and runbook (E) carry real weight.
+- Tier 1 rounds: the history (#3128 needed review fix `716c7abb`) argues for the high end, 4 rounds, which is
+  the point estimate.
+- Whether item 7 reproduces (G exists only if it does; 1.5 days).
+- How many real stores hold a reference whose resolved value differs from the plaintext (rotated secret) or
+  cannot be resolved: each now gets a scrub plus a `store.plaintext_secret_unmigrated` warning and a
+  degraded pipeline, so the warning text and runbook (E) carry real weight.
+- Whether connectors' update hooks tolerate a scrubbed key arriving as new; a failure there would add a
+  fix per connector to F.
 - Decision latency: B, C and F need DeVaris's decision before A is final.
 
 Flag for CLAUDE.md compliance: the doc's original "re-provision once" step tolerated plaintext at rest and is
-replaced by the unconditional fail-closed migration (PR F). API-created values predate this design and are not
-a new gap; physical residue in old store bytes and pre-upgrade backups is covered by DeVaris's written 1014 D6
+replaced by the unconditional migration (PR F), which scrubs in every branch and fails closed only when the
+migration cannot complete. API-created literal values have no reference, are not touched and predate this
+design; physical residue in old store bytes and pre-upgrade backups is covered by DeVaris's written 1014 D6
 decision (no scrub tooling, rotate secrets) and nothing broader.
