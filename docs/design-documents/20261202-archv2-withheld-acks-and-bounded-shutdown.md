@@ -68,15 +68,28 @@ within `exitTimeout` (30 s) whatever a destination does. The progress log lines 
 escalation goroutine are unchanged in behaviour; the escalation goroutine is now stopped by `Shutdown`
 returning.
 
-Invariants: nothing here acks. A drained pipeline is unaffected (the graceful stop completes first, the
+### Behaviour change: the drain is now capped at 25 s
+
+This is a change, not a no-op. Before, a slow graceful drain ran for the graceful `StopAll`'s own unbounded
+duration, and the forced stop was armed only after it returned, so the total was that duration plus up to 25 s.
+Now the total from SIGTERM is 25 s: the forced stop fires at the start of the last of six steps of the
+hard-coded `exitTimeout` constant (`pkg/conduit/runtime.go`, 30 s, not configurable), whatever the drain is
+doing. A healthy pipeline whose drain takes longer than 25 s (a large buffered batch, a slow bulk insert) is
+therefore force-stopped. Nothing is acked early: the source is acked only after the destination's ack, so the
+records not yet acknowledged downstream stay unacked and replay on restart (at-least-once, as after `kill -9`).
+The cost is duplicate delivery and an unclean checkpoint for those records, on a pipeline that was making
+progress. Operators with drains longer than 25 s need a configurable exit timeout, which this change does not add.
+
+Invariants: nothing here acks. A drain that finishes inside 25 s is unaffected (the graceful stop completes first, the
 escalation goroutine is stopped, no forced stop is issued). A wedged one ends by the existing forced stop,
 whose semantics (cancel the run, tear down, replay) are those of `kill`.
 
 ### Alternatives considered
 
-- **Give `Worker.Stop` its own drain deadline.** Rejected. There is no safe default: a destination that is slow
-  but progressing (a 20 s bulk insert) would be cut off, and a configuration knob is a public contract.
-  `exitTimeout` is already the deadline operators size their termination grace period to.
+- **Give `Worker.Stop` its own drain deadline.** Rejected. There is no safe default and a configuration knob is
+  a public contract. `exitTimeout` is already the deadline operators size their termination grace period to.
+  Note that the chosen fix also cuts off a slow but progressing drain at 25 s (see "Behaviour change"); the
+  difference is that the cap is the existing process-level constant, not a new one.
 - **Bound only the graceful `StopAll` context (`WithTimeout`) and keep the sequence.** Rejected. It still
   delays the escalation by the whole bound, so the total becomes bound + exitTimeout, not exitTimeout.
 - **Make `Stop` non-blocking on the processing lock.** Rejected. The lock is what stops `Stop` from
@@ -88,7 +101,7 @@ whose semantics (cancel the run, tear down, replay) are those of `kill`.
 | situation | outcome |
 | --- | --- |
 | destination withholds acks, SIGTERM | graceful stop parks; at 25 s the forced stop cancels the run; exit at about 25 s; the held records are unacked upstream and replay |
-| destination slow but progressing | the graceful stop drains within the budget; no forced stop |
+| healthy pipeline whose drain takes longer than 25 s | force-stopped at 25 s after SIGTERM; nothing is acked early (invariant 1) and the records not yet acknowledged downstream replay on restart (invariant 3). See "Behaviour change" |
 | graceful stop completes before 25 s | `Wait` returns, `Shutdown` returns, the escalation goroutine exits without forcing |
 | a second SIGTERM | unchanged: hard `os.Exit` (`CancelOnInterrupt`) |
 | graceful `StopAll` still running after the forced one | it ends when the run is cancelled; its error is logged. It cannot outlive the process |
