@@ -543,7 +543,7 @@ func TestBuildDLQ_NeutralisesSpecDefaultBatching(t *testing.T) {
 		testConnectorPluginService{dlqInstance.Plugin: s3ShapedDispenser(dest)},
 		testPipelineService{}, false)
 
-	dlq, err := ls.buildDLQ(ctx, pl, "source-1", logger)
+	dlq, err := ls.buildDLQ(ctx, pl, logger)
 	is.NoErr(err)
 	is.NoErr(dlq.Open(ctx))
 	t.Cleanup(func() { is.NoErr(dlq.Close(ctx)) })
@@ -624,7 +624,8 @@ func TestArchV2_DestinationSettingsVerbatimWithoutBatching(t *testing.T) {
 		func(_ context.Context, req pconnector.DestinationConfigureRequest) (pconnector.DestinationConfigureResponse, error) {
 			got = maps.Clone(req.Config)
 			return pconnector.DestinationConfigureResponse{}, nil
-		})
+		},
+	)
 	plugin.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.DestinationTeardownResponse{}, nil)
 	plugin.EXPECT().Open(gomock.Any(), gomock.Any()).Return(pconnector.DestinationOpenResponse{}, errStopHere)
 	disp := pmock.NewDispenser(ctrl)
@@ -714,7 +715,8 @@ func TestArchV2_RefusesNonLiteralBatching(t *testing.T) {
 				// runtime builds it, so a dispense would get ${S3_BATCH}
 				// expanded.
 				d, err := connector.NewService(log.Nop(), &inmemory.DB{}, nil, connector.WithSettingsResolver(resolver)).Create(
-					context.Background(), h.dest.ID, connector.TypeDestination, h.dest.Plugin, h.pl.ID, h.dest.Config, connector.ProvisionTypeConfig)
+					context.Background(), h.dest.ID, connector.TypeDestination, h.dest.Plugin, h.pl.ID, h.dest.Config, connector.ProvisionTypeConfig,
+				)
 				is.NoErr(err)
 				d.LastActiveConfig = d.Config
 				h.dest = d

@@ -21,6 +21,8 @@ connector-source-delete-hook-marks-instance
 dlq-engine-fatal-code-degrades
 engine-fatal-code-classified
 funnel-ack-rejects-empty-position
+funnel-dlq-closed-by-last-worker
+funnel-dlq-writes-serialised
 funnel-drain-ctx-aware-shared-lock
 funnel-drain-failure-fails-closed
 funnel-eof-drains-before-teardown
