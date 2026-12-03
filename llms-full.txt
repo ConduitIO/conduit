@@ -2420,7 +2420,7 @@ Author: Meroxa, Inc.
 | `sdk.schema.extract.key.enabled` | bool | true | no | Whether to extract and decode the record key with a schema. |  |
 | `sdk.schema.extract.payload.enabled` | bool | true | no | Whether to extract and decode the record payload with a schema. |  |
 
-## 3. Error codes (250)
+## 3. Error codes (253)
 
 | Reason | gRPC status | Description |
 | --- | --- | --- |
@@ -2434,6 +2434,7 @@ Author: Meroxa, Inc.
 | `common.invalid_argument` | InvalidArgument | CodeInvalidArgument is a generic invalid-input error. |
 | `common.not_found` | NotFound | CodeNotFound is a generic not-found error. |
 | `common.unavailable` | Unavailable | CodeUnavailable is raised when Conduit itself cannot reach a required external dependency it needs to start or operate: the CLI can't reach a running server, the configured database can't be opened/dialed, or a listen address is already bound. It is deliberately generic (unlike the per-domain codes elsewhere in the registry) because these are environment-of-execution failures, not domain business errors — the caller's remediation is "check the environment", not "fix a config field".  It maps to the gRPC Unavailable category, which pkg/conduit/exitcode's classifier treats as an environment failure (process exit code 3), distinct from validation errors (exit 2) and internal/runtime errors (exit 1). |
+| `conduit.classic_engine_deprecated` | FailedPrecondition | CodeClassicEngineDeprecated is logged as a warning (it is never returned) whenever Conduit starts on the classic pipeline engine, whether it is in effect by default or was selected with preview.pipeline-arch-v2=false. It is the "warn" stage of the schedule decided in docs/design-documents/20261203-archv2-default-flip-plan.md (work item W1): announced and warned in v0.23, arch-v2 becomes the default in v0.24, the classic engine is removed in v0.25, and the preview.pipeline-arch-v2 flag is removed in v0.26. Nothing changes in how pipelines run: the warning never affects an exit code, a status or engine selection. It is never emitted on arch-v2. `conduit doctor` reports the same code (check engine.classic_deprecated). See docs/operations/classic-engine-deprecated.md. |
 | `config.ambient_proxy_env` | FailedPrecondition | CodeAmbientProxyEnv is a startup error: ambient credentials are enabled while an HTTP proxy variable is set and allow-proxy is false. |
 | `config.ambient_resource_wildcard` | InvalidArgument | CodeAmbientResourceWildcard is a startup error: an entry of connectors.ambient-credentials.allow-resources contains '*'. Bucket names are globally registrable, so a pattern would admit buckets anyone can create. |
 | `config.env_ref_malformed` | InvalidArgument | CodeEnvRefMalformed is raised when a setting contains a "$" reference that is not a plain ${NAME} or $NAME (defaults such as ${NAME:-x}, nested references, an unterminated "${", or "$" followed by a digit or a shell special such as $1 and $*). Write the plain form, or use $$ for a literal dollar sign. A "$" at the end of a value or before a space or punctuation is a literal dollar sign and is not an error. |
@@ -2674,6 +2675,8 @@ Author: Meroxa, Inc.
 | `sdk.batch.drain_semantics_pending` | InvalidArgument | CodeSDKBatchDrainSemanticsPending: an explicit sdk.batch.size above 0 with sdk.batch.delay 0 waits for a full batch today and will mean "return what is already queued" in a later SDK release. |
 | `sdk.batch.size_defaulted` | InvalidArgument | CodeSDKBatchSizeDefaulted: sdk.batch.delay was set while sdk.batch.size is 0, so the SDK substituted a bounded batch size. |
 | `sdk.batch.unbounded_wait` | InvalidArgument | CodeSDKBatchUnboundedWait: sdk.batch.size above 0 with sdk.batch.delay 0 waits for a full batch with no deadline, so a sparse source can hold records unsent and unacked indefinitely. |
+| `store.durability_unsupported` | FailedPrecondition | CodeStoreDurabilityUnsupported is a startup error: the badger state store cannot make a commit power-loss durable on the data directory's volume (macOS volume without F_FULLFSYNC). The commons error code is BADGER_DURABILITY_UNSUPPORTED. Fix: a local volume for db.badger.path, or db.allowUnsyncedCommits. |
+| `store.not_durable` | FailedPrecondition | CodeStoreNotDurable is a startup error: the Postgres state store's server reports fsync=off or synchronous_commit=off, so a commit can be lost on a server crash after Conduit released the upstream ack. Fix is on the server. |
 
 ## 4. MCP tool catalog (16)
 

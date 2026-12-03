@@ -1108,6 +1108,39 @@ Proposed by this design; DeVaris confirms at sign-off:
 
 Provisional: **128 MiB** until arms D and E have run.
 
+### Status after implementation (#3446, byte bound)
+
+Implemented in `pkg/connector/source.go` as specified above: `DefaultSourceAckBacklogBytes` (128 MiB), the
+`max(cap, 2*b)` rule, flush-on-wait with `ackUnrequestedBytes`, bytes stored with each unit and released at every site,
+underflow clamping with the coded error and counter, and the metrics and runbook changes. Differences from the text
+above, none of which changes behaviour:
+
+- The three release guards carry distinct names, because guardmut requires unique guard names:
+  `source-ack-bytes-release-unregistered`, `-closed` and `-delivered`, all with
+  `tests=^TestSource_AckBacklogBytesReturnToZero$`. The names `source-ack-backlog-byte-bound` and
+  `source-ack-byte-wait-flushes` are as specified.
+- `TestSource_AckBacklogBytesAreBounded` uses a 5-position cap at 3,616 B, not the production cap, so it runs in
+  milliseconds. The 200-table test uses the production cap.
+- The funnel and classic stop tests (`TestWorker_StopWithParkedInlineAck`, `TestSourceNode_StopReleasesAckWaiters`) use
+  fake sources that park without a reason; the bytes variants live at `connector.Source` level
+  (`TestSource_ReleaseAndRearmBytes`, `TestSource_OverlappingStopsKeepReleaseBytes`,
+  `TestSource_TeardownReleasesAckParkedOnBytes`).
+- The flush request records `ackFlushReqSeq = nextAckSeq`, not an `ackRegisteredSeq` atomic (which was removed). Every
+  unit appended before the request is then on the requested side, which is exactly what zeroing `ackUnrequestedBytes`
+  does, so the subtraction in `onPersistFlushed` is exact and a would-be negative value is reported through
+  `CONNECTOR_SOURCE_ACK_BYTES_ACCOUNTING` like the other counters. A unit appended but not yet registered when the
+  flush runs is covered by its own `Persist` arming the timer, as the lost-request argument already says.
+- The slow-store variant is `TestSource_AckByteWaitFlushCountSlowStore`. It asserts on requests, not only writes, with a
+  15 ms store and, in two cases, a real persister timer so a flush is in flight when a waiter parks. That is the case
+  that separates `ackUnrequestedBytes` from `ackPendingBytes` (round 2): against round 2 it sees 40 requests for 1,500
+  Acks against a bound of 25.
+- The funnel variant is `TestFunnel_ByteWaitFlushCount` (`tests/chaos`): a real `connector.Source` and persister behind
+  a real `funnel.Worker` for inline acks, sub-batch acks (nacks to a DLQ), a batching destination (`ackBehind`) and a
+  fan-out (run ledger), with the persister timer at 10 minutes.
+- The chaos case is `TestSIGKILL_AckParkedOnBytes` (`tests/chaos`): positions padded to 256 KiB, the plugin stops taking
+  acks after 5, the child is killed while an `Ack` is parked on bytes and flush-on-wait has made the backlog durable.
+- Not yet done: benchmark arms A to G (the default stays provisional). The maintainer session runs them.
+
 Still open, to resolve with data: whether 128 MiB throttles 200 tables materially (arms C, D, E), and whether
 counted bytes track held heap (ratio of 1.5 or less, from the 200-table heap profile).
 

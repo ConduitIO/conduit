@@ -61,6 +61,8 @@ const (
 	instancePipe      = "chaos-pipeline"
 	markerOpenGap     = "OPEN_GAP_ERROR"
 	markerDone        = "DONE"
+	markerAckStalled  = "ACK_STALLED"    // the byte-bound case's plugin stopped receiving acks (upstream.go)
+	markerByteParked  = "BYTECAP_PARKED" // an Ack is parked on the byte bound, flushed and durable (ack_bytecap_child.go)
 	markerFatal       = "FATAL"
 	markerCorruptPo   = "CORRUPT_POSITION"
 	markerHandoff     = "HANDOFF"   // Property 1/2: producer crossed the snapshot->stream boundary, see upstream.go/produceLoop
@@ -176,6 +178,10 @@ type childEnv struct {
 	// writes reach badger and fails every later one, the way badger fails a
 	// write with ErrTxnTooBig while leaving the transaction committable.
 	storeFailAfter int
+
+	// dbWrap, if set (in-process tests only), wraps the connector-state DB, for
+	// example to count persister writes. nil in every child process.
+	dbWrap func(database.DB) database.DB
 }
 
 // parseChildEnv reads and validates the child's environment. Any failure
@@ -317,7 +323,7 @@ func loadOrCreateInstance(ctx context.Context, store *connector.Store) *connecto
 // itself.
 func printResumePosition(instance *connector.Instance) {
 	if src, ok := instance.State.(connector.SourceState); ok {
-		fmt.Printf("RESUME_POSITION %s\n", src.Position)
+		fmt.Printf("RESUME_POSITION %s\n", displayPosition(src.Position))
 		return
 	}
 	fmt.Printf("RESUME_POSITION %s\n", opencdc.Position(nil))
@@ -410,6 +416,10 @@ func buildChild(ctx context.Context, cfg childEnv) (*childBuilt, error) {
 	var db database.DB = bdb
 	if cfg.storeFailAfter > 0 {
 		db = &storeFaultDB{DB: bdb, allowed: int64(cfg.storeFailAfter)}
+	}
+
+	if cfg.dbWrap != nil {
+		db = cfg.dbWrap(db)
 	}
 
 	persistDelay := effectivePersistDelay(cfg)

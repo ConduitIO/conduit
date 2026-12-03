@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -41,6 +42,7 @@ func TestConfigWithFlags(t *testing.T) {
 				"--api.http.address", "localhost:8888",
 				"--config.path", "/etc/conduit/config.yaml",
 				"--connectors.path", "/opt/conduit/connectors",
+				"--db.allowUnsyncedCommits=true",
 				"--db.badger.path", "/var/lib/conduit/data.db",
 				"--db.postgres.connection-string", "postgres://user:pass@localhost:5432/conduit",
 				"--db.postgres.table", "my_conduit_store",
@@ -53,6 +55,7 @@ func TestConfigWithFlags(t *testing.T) {
 			wantLines: []string{
 				"config.path: /etc/conduit/config.yaml",
 				"db.type: postgres",
+				"db.allowUnsyncedCommits: true",
 				"db.postgres.table: my_conduit_store",
 				"db.sqlite.table: my_sqlite_store",
 				"api.enabled: false",
@@ -118,6 +121,7 @@ func TestConfigWithFlags(t *testing.T) {
 			args: []string{},
 			wantLines: []string{
 				"db.type: badger",
+				"db.allowUnsyncedCommits: false",
 				"db.postgres.table: conduit_kv_store",
 				"db.sqlite.table: conduit_kv_store",
 				"api.enabled: true",
@@ -278,4 +282,28 @@ func TestConfigRedactsAPIToken(t *testing.T) {
 			is.True(slices.Contains(strings.Split(out, "\n"), "api.token: [redacted]"))
 		})
 	}
+}
+
+// TestConfigAllowUnsyncedCommitsFromFile: db.allowUnsyncedCommits is read from
+// the config file under db: (issue #3470), not only from the flag.
+func TestConfigAllowUnsyncedCommitsFromFile(t *testing.T) {
+	is := is.New(t)
+
+	path := filepath.Join(t.TempDir(), "conduit.yaml")
+	is.NoErr(os.WriteFile(path, []byte("db:\n  allowUnsyncedCommits: true\n"), 0o600))
+
+	readFrom, writeTo, err := os.Pipe()
+	is.NoErr(err)
+	e := ecdysis.New()
+	cmd := e.MustBuildCobraCommand(&ConfigCommand{RunCmd: &run.RunCommand{}})
+	cmd.SetArgs([]string{"--config.path", path})
+	cmd.SetOut(writeTo)
+	cmd.SetErr(writeTo)
+	is.NoErr(cmd.Execute())
+	is.NoErr(writeTo.Close())
+
+	var buf bytes.Buffer
+	_, err = io.Copy(&buf, readFrom)
+	is.NoErr(err)
+	is.True(slices.Contains(strings.Split(buf.String(), "\n"), "db.allowUnsyncedCommits: true"))
 }

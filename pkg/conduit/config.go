@@ -100,8 +100,15 @@ type Config struct {
 		// fields.
 		Driver database.DB
 
-		Type   string `long:"db.type" usage:"database type; accepts badger,postgres,inmemory,sqlite"`
-		Badger struct {
+		Type string `long:"db.type" usage:"database type; accepts badger,postgres,inmemory,sqlite"`
+		// AllowUnsyncedCommits opts the badger and SQLite stores out of durable
+		// commits (conduit-commons AllowUnsyncedCommits). Off by default: a commit
+		// then survives a process crash but not a power loss, and an upstream ack
+		// can be released for a position a restart no longer has. It has no effect
+		// on Postgres (the server's settings decide, and are checked at startup)
+		// or the in-memory store. See docs/operations/durable-state-commits.md.
+		AllowUnsyncedCommits bool `long:"db.allowUnsyncedCommits" mapstructure:"allowUnsyncedCommits" usage:"badger and sqlite only: acknowledge a record upstream after a commit that survives a process crash but NOT a power loss; unsafe, can lose records after a power cut (docs/operations/durable-state-commits.md)"`
+		Badger               struct {
 			Path string `long:"db.badger.path" usage:"path to badger DB"`
 		}
 		Postgres struct {
@@ -420,7 +427,7 @@ type Config struct {
 		// splits a record with stream.CodeFanOutRequiresArchV2. Keep the usage
 		// string in sync with that code's godoc, which is what reaches
 		// llms-full.txt.
-		PipelineArchV2               bool `long:"preview.pipeline-arch-v2" mapstructure:"pipeline-arch-v2" usage:"enables the preview pipeline engine (architecture v2). Required for pipelines with a processor that splits one record into several (record fan-out, e.g. ai.chunk, split, clone), including the postgres-pgvector-rag template: the classic default engine cannot run them and stops with pipeline.fanout_requires_arch_v2. Known limit: a split record whose pieces are cut across a multi-destination fan-out fails with pipeline.split_run_straddles_fanout. v2 batches a destination itself with its effective sdk.batch.size and sdk.batch.delay (the pipeline config, else the connector's own defaults) and configures the connector not to batch as well; sdk.batch.delay bounds how long a partial batch waits before it is written; with sdk.batch.size alone a partial batch waits for more records or a stop, and the start logs pipeline.archv2_destination_batch_unbounded_wait. A dead-letter queue with sdk.batch.size above 1 or sdk.batch.delay above 0 is refused at start with pipeline.archv2_destination_batching_unsupported, because v2 waits for every ack before the next read. A destination or dead-letter-queue sdk.batch.* value must be a literal: an environment reference is refused with pipeline.archv2_destination_batching_not_literal. This flag is temporary: a single pipeline engine that supports record fan-out is planned, and the flag will then be deprecated"`
+		PipelineArchV2               bool `long:"preview.pipeline-arch-v2" mapstructure:"pipeline-arch-v2" usage:"enables the preview pipeline engine (architecture v2). Required for pipelines with a processor that splits one record into several (record fan-out, e.g. ai.chunk, split, clone), including the postgres-pgvector-rag template: the classic default engine cannot run them and stops with pipeline.fanout_requires_arch_v2. Known limit: a split record whose pieces are cut across a multi-destination fan-out fails with pipeline.split_run_straddles_fanout. v2 batches a destination itself with its effective sdk.batch.size and sdk.batch.delay (the pipeline config, else the connector's own defaults) and configures the connector not to batch as well; sdk.batch.delay bounds how long a partial batch waits before it is written; with sdk.batch.size alone a partial batch waits for more records or a stop, and the start logs pipeline.archv2_destination_batch_unbounded_wait. A dead-letter queue with sdk.batch.size above 1 or sdk.batch.delay above 0 is refused at start with pipeline.archv2_destination_batching_unsupported, because v2 waits for every ack before the next read. A destination or dead-letter-queue sdk.batch.* value must be a literal: an environment reference is refused with pipeline.archv2_destination_batching_not_literal. The classic default engine is deprecated: it logs conduit.classic_engine_deprecated at start, arch-v2 becomes the default in v0.24, the classic engine is removed in v0.25, and this flag is removed in v0.26 (accepted and ignored with a warning from v0.24). See docs/operations/classic-engine-deprecated.md"`
 		PipelineArchV2DisableMetrics bool `long:"preview.pipeline-arch-v2-disable-metrics" mapstructure:"pipeline-arch-v2-disable-metrics" usage:"disables metrics about amount of data (in bytes) moved in pipeline architecture v2 (increases performance)"`
 	}
 

@@ -3,7 +3,7 @@ module github.com/conduitio/conduit/tests/durablebench
 go 1.26.11
 
 require (
-	github.com/conduitio/conduit-commons v0.13.1
+	github.com/conduitio/conduit-commons v0.14.0
 	github.com/dgraph-io/badger/v4 v4.9.6
 	github.com/rs/zerolog v1.35.1
 	modernc.org/sqlite v1.46.1
