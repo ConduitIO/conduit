@@ -23,7 +23,6 @@ import (
 	"github.com/conduitio/conduit-commons/opencdc"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/internal/recordgen"
-	"github.com/google/go-cmp/cmp"
 	"pgregory.net/rapid"
 )
 
@@ -40,9 +39,9 @@ type excludeTarget struct{ part, name string }
 //     ErrorRecord: a field cannot be removed from bytes. The records before
 //     it are processed.
 //
-// One known deviation is tolerated: a nil key, payload or metadata that is
-// targeted comes out as an empty map instead of nil (#3147). Remove
-// nilBecameEmpty when that is fixed.
+// A nil key, payload or metadata that is targeted stays nil: excluding a field
+// from nothing must not allocate an empty map (#3147, fixed in
+// conduit-processor-sdk v0.10.1).
 //
 // The check count follows rapid: -rapid.checks or RAPID_CHECKS (default
 // 100). The nightly property job runs many more.
@@ -111,37 +110,8 @@ func TestExclude_PropertyRemovesOnlyExcluded(t *testing.T) {
 		if err := proc.Configure(ctx, config.Config{"fields": strings.Join(refs, ",")}); err != nil {
 			t.Fatalf("configure %v: %v", refs, err)
 		}
-		if err := recordgen.CheckOutput(proc.Process(ctx, in), want, failAt, nilBecameEmpty); err != nil {
+		if err := recordgen.CheckOutput(proc.Process(ctx, in), want, failAt); err != nil {
 			t.Fatal(err)
 		}
 	})
-}
-
-// nilBecameEmpty treats a nil record key, Payload.After or metadata as
-// equal to an empty one, and nothing else: nested values still compare
-// exactly. See #3147.
-var nilBecameEmpty = cmp.FilterPath(
-	func(p cmp.Path) bool {
-		switch p.String() {
-		case "Key", "Payload.After", "Metadata":
-			return true
-		}
-		return false
-	},
-	cmp.FilterValues(
-		func(a, b any) bool { return isNilOrEmpty(a) && isNilOrEmpty(b) },
-		cmp.Comparer(func(_, _ any) bool { return true }),
-	),
-)
-
-func isNilOrEmpty(v any) bool {
-	switch v := v.(type) {
-	case nil:
-		return true
-	case opencdc.StructuredData:
-		return len(v) == 0
-	case opencdc.Metadata:
-		return len(v) == 0
-	}
-	return false
 }
