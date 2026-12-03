@@ -231,7 +231,11 @@ ackbytes_build() { # image build patch
     impl)    ref=$ACKBYTES_IMPL_REF ;;
   esac
   ackbytes_resolve_ref "$ref"
-  scratch=$(mktemp -d "${TMPDIR:-/tmp}/$image.XXXXXX")
+  # Plain `mktemp -d`: it honours the box's own TMPDIR. Naming TMPDIR with a
+  # default here would make run-aws.sh forward this machine's TMPDIR to the
+  # instance (it forwards every defaulted variable run.sh reads, comments
+  # included), where that directory does not exist.
+  scratch=$(mktemp -d)
   echo "==> building conduit image (conduit-bench:$image) from $build $ref, patch ${patch/#-/none}, in $scratch"
   git clone -q --no-checkout ../.. "$scratch"
   git -C "$scratch" checkout -q --detach "$ref"
