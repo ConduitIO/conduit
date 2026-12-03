@@ -57,18 +57,25 @@ transactions per connector. In the common healthy case it is still one transacti
 2. **Pre-size the batch and cap each transaction by a byte budget.** Needs a limit the persister cannot read from
    badger (it derives from memtable size and options), would duplicate store internals, and goes stale when the store
    changes. Lost: a guess that fails in the unlucky case anyway.
-3. **One transaction per connector.** Atomic, simple, and failures are isolated by construction. The store opens
-   badger with `badger.DefaultOptions(path)` (`conduit-commons` v0.13.1, `database/badger/db.go:100`), and badger
-   v4.9.6 defaults to `SyncWrites: false` (`options.go:143`), so a badger commit does not fsync. The cost there is the
-   per-commit write-pipeline round trip and a separate WAL append per connector. Measured with a throwaway benchmark
-   (not committed; 100 connectors of 200-byte positions, local disk, 30 iterations): 0.48 ms for one transaction, 1.07 ms
-   for 100 transactions, about 2.2x, or roughly 6 microseconds per connector per flush. That is small on badger, so the
-   cost argument is weaker than first written. It still lost: the persister is written against `database.DB`, and
-   other stores commit with a sync (Postgres by default, SQLite under its default journal), where one commit per
-   connector is one sync per connector on every healthy flush. We did not measure those stores here. Choosing this
-   would also make the healthy path slower everywhere to fix a case that is rare. The split costs nothing when a
-   flush fits. Close call on badger alone; the split was kept because it is already written and reviewed, not because
-   alternative 3 is expensive on the default store.
+3. **One transaction per connector.** Atomic, simple, and failures are isolated by construction. What a commit costs
+   depends on the store, so here is what each does today (`conduit-commons` v0.13.1):
+   - badger: `badger.DefaultOptions(path)` (`database/badger/db.go:100`), and badger v4.9.6 defaults to
+     `SyncWrites: false` (`options.go:143`), so a commit does not fsync. The cost is a write-pipeline round trip and a
+     separate WAL append per connector. A throwaway benchmark (not committed; 100 connectors of 200-byte positions,
+     local disk, 30 iterations) gave 0.48 ms for one transaction and 1.07 ms for 100, about 2.2x, or roughly
+     6 microseconds per connector per flush.
+   - SQLite: `journal_mode(WAL)` and `synchronous(NORMAL)` (`database/sqlite/db.go:220-221`). In WAL mode with
+     `synchronous=NORMAL` a commit does not fsync; the WAL is synced at checkpoints
+     (<https://www.sqlite.org/pragma.html#pragma_synchronous>). Also not durable per commit.
+   - Postgres: the store sets no `synchronous_commit` (`database/postgres/db.go:59`), and a real postgres:16.15 server
+     reports `synchronous_commit=on` and `fsync=on`, so each commit waits for the WAL flush. This is the one store
+     where one commit per connector costs a flush per connector today.
+
+   On the default store the cost is small, so the cost argument alone does not reject this alternative. The decision
+   rests on the trade-off with #3470, which is about badger `SyncWrites: false`: if #3470 enables
+   `SyncWrites: true`, one transaction per connector becomes one fsync per connector on badger on every healthy flush,
+   while the split costs nothing when a flush fits. That is why the split is kept. If #3470 is rejected, this
+   alternative gets closer and should be looked at again.
 
 ## Failure modes
 
