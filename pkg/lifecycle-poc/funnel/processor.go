@@ -31,6 +31,9 @@ import (
 )
 
 type ProcessorTask struct {
+	// teardownTimeout bounds Close; zero means panicguard.DefaultTeardownTimeout.
+	teardownTimeout time.Duration
+
 	id        string
 	processor Processor
 	logger    log.CtxLogger
@@ -90,7 +93,11 @@ func (t *ProcessorTask) Open(ctx context.Context) error {
 func (t *ProcessorTask) Close(ctx context.Context) error {
 	t.logger.Debug(ctx).Msg("tearing down processor")
 	var err error
-	if pErr := panicguard.Call(ctx, t.logger, t.id, panicguard.PhaseTeardown, func() {
+	// Invariant 7: bounded, so a Teardown that can never return (a processor that
+	// panicked holding a lock Teardown needs, #3479) does not stop Worker.Close
+	// from closing the tasks after this one (the destination flush) and the DLQ.
+	// guard: funnel-processor-teardown-bounded tests=^TestProcessorTask_Close_
+	if pErr := panicguard.CallBounded(ctx, t.logger, t.id, panicguard.PhaseTeardown, t.teardownTimeout, func() {
 		err = t.processor.Teardown(ctx)
 	}); pErr != nil {
 		return pErr

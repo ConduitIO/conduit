@@ -44,8 +44,33 @@ The error log line is `processor panicked, recovered at the processor node bound
 4. Restart the pipeline. It gets a fresh processor. If the DLQ did not take the records, the same record is read again
    and the processor panics again.
 
-### Notes
+## Shutdown logs `processor.teardown_timeout`
 
+### Symptom
+
+Stopping the pipeline logs `processor did not return in time, abandoning the call and continuing teardown` with the
+code `processor.teardown_timeout`, `processor_id` and `duration`, and the pipeline ends `Degraded` instead of stopped.
+Usually a `processor.panic` for the same processor came first (#3479).
+
+### Diagnosis
+
+A processor that panics while holding a lock (or another resource) that its own `Teardown` needs can never finish
+`Teardown`. Conduit gives `Teardown` 10 seconds (less if the stop deadline is nearer), then abandons the call and
+tears down the rest of the pipeline, so the source still checkpoints and the destination and DLQ still close. The
+abandoned `Teardown` goroutine cannot be stopped: it stays blocked until the Conduit process exits. It costs one
+goroutine per stuck processor per pipeline run; a pipeline that keeps restarting on the same bug adds one each time.
+
+### Remediation
+
+1. Fix or replace the processor, as for `processor.panic` above.
+2. Restart Conduit if the pipeline restarts repeatedly on the bug, to release the abandoned goroutines.
+3. No records are lost: what was not acked replays on restart, as for `processor.panic`.
+
+## Notes
+
+- Panics in goroutines that a processor starts itself are not recovered. Conduit only recovers panics on its own
+  call path (`Open`, `Process`, `Teardown`). A panic in a goroutine the processor spawned unwinds that goroutine and
+  ends the whole Conduit process, with every pipeline in it. Processors that start goroutines must recover in them.
 - Standalone (WASM) processors that panic or trap are not affected: the guest module stops and the pipeline gets
   `plugin not running` for the call.
 - A panic with record content in its value shows that content in the error and the log. Processors should not do that.

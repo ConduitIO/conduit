@@ -36,6 +36,9 @@ type ProcessorNode struct {
 	Name           string
 	Processor      Processor
 	ProcessorTimer metrics.Timer
+	// TeardownTimeout bounds Processor.Teardown; zero means
+	// panicguard.DefaultTeardownTimeout.
+	TeardownTimeout time.Duration
 
 	base   pubSubNodeBase
 	logger log.CtxLogger
@@ -89,7 +92,14 @@ func (n *ProcessorNode) Run(ctx context.Context) error {
 	defer func() {
 		n.logger.Debug(ctx).Msg("tearing down processor")
 		var tdErr error
-		if pErr := panicguard.Call(ctx, n.logger, n.ID(), panicguard.PhaseTeardown, func() {
+		// Invariant 7: bounded, so a Teardown that can never return (a processor
+		// that panicked holding a lock Teardown needs, #3479) cannot hang this
+		// node, and with it the pipeline's shutdown. The timeout is logged by
+		// panicguard.CallBounded (guard processor-teardown-bounded, killed by
+		// TestProcessorNode_TeardownHungAfterPanic_*): this site has no
+		// observable effect of its own, because Run does not surface teardown
+		// errors, so it carries no marker of its own.
+		if pErr := panicguard.CallBounded(ctx, n.logger, n.ID(), panicguard.PhaseTeardown, n.TeardownTimeout, func() {
 			tdErr = n.Processor.Teardown(ctx)
 		}); pErr != nil {
 			tdErr = pErr
@@ -375,7 +385,7 @@ func (n *ProcessorNode) applyPendingSwap(ctx context.Context) {
 // processor's Teardown turned into an error (#3474).
 func (n *ProcessorNode) teardownForReconfigureGuarded(ctx context.Context, proc Processor) error {
 	var err error
-	if pErr := panicguard.Call(ctx, n.logger, n.ID(), panicguard.PhaseTeardown, func() {
+	if pErr := panicguard.CallBounded(ctx, n.logger, n.ID(), panicguard.PhaseTeardown, n.TeardownTimeout, func() {
 		err = teardownForReconfigure(ctx, proc)
 	}); pErr != nil {
 		return pErr

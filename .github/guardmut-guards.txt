@@ -35,6 +35,7 @@ funnel-nack-rejects-empty-position
 funnel-ordered-source-ack
 funnel-processor-panic-nacks-batch
 funnel-processor-panicked-refuses-more-records
+funnel-processor-teardown-bounded
 funnel-stop-drains-before-teardown
 lifecycle-checkstartable-before-build
 lifecycle-dlq-drops-record-content
@@ -49,6 +50,7 @@ pipeline-nack-without-reason-fails-closed
 processor-panic-recovered
 processor-restore-no-overwrite
 processor-restore-no-store-write-in-txn
+processor-teardown-bounded
 source-ack-backlog-bound
 source-teardown-refuses-new-plugin-calls
 worker-stop-releases-ack-waiters
