@@ -2,6 +2,10 @@
 
 ## Summary
 
+_Superseded in part (2026-12-03) by [the Rust SDK preview design](20261203-rust-sdk-preview.md): protocol v3
+only, the Go acceptance suite v2 over the wire instead of a Rust port, processors in scope, native `async fn`.
+The handshake (§1) and graceful shutdown (§2.5) sections here remain the reference._
+
 Design and phased plan for `conduit-connector-sdk-rust`, a new repo delivering a production
 Rust SDK for building Conduit **source and destination connectors** that run as standalone
 (subprocess, gRPC, go-plugin-handshake) plugins — the same mechanism Go and the planned Python
