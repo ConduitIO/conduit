@@ -32,9 +32,10 @@
 #     what Conduit opens), which must lose NO acked position: the run fails on
 #     a LOST verdict;
 #   - two controls (badger default, sqlite normal: the non-durable settings
-#     Conduit shipped before #3470), which must LOSE acked positions: if they do
-#     not, the cut is not reaching the medium and an all-OK result means
-#     nothing, so the run fails.
+#     Conduit shipped before #3470), which must LOSE acked positions in at least
+#     one cut over the run (a single cut can land right after a sync and lose
+#     nothing): if a control never loses, the cut is not reaching the medium and
+#     an all-OK result means nothing, so the run fails.
 # BIN overrides the path of the crash binary.
 #
 # RUNS must be a positive integer, and the run fails unless it executed exactly
@@ -92,6 +93,8 @@ if command -v apk >/dev/null 2>&1; then
 fi
 BIN=${BIN:-/b/crash}
 RAN=0
+CTRL_LOST_BADGER=0
+CTRL_LOST_SQLITE=0
 
 # dm and loop devices belong to the VM kernel, not the container, so a run that
 # failed midway leaves them behind. Remove only ours (named pl, pl2, cn, cn2, backed by
@@ -108,8 +111,9 @@ cleanup() {
 cleanup
 trap cleanup EXIT
 
-# run_case store mode big seconds [expect]   expect: ok (fail on LOST), lost (fail
-# unless LOST), none (default, report only)
+# run_case store mode big seconds [expect]   expect: ok (fail on LOST), control
+# (a non-durable setting; losses are counted, see the end of the script), none
+# (default, report only)
 run_case() {
 	store=$1 mode=$2 big=$3 secs=$4 expect=${5:-none}
 	rm -f /var/tmp/disk.img /var/tmp/ack.log /var/tmp/ack.log.ckpt
@@ -191,8 +195,13 @@ run_case() {
 	case "$expect:$vout" in
 	ok:OK*) ;;
 	ok:*) fail "$store $mode $big: acked position lost after the power cut: $vout" ;;
-	lost:LOST*) ;;
-	lost:*) fail "$store $mode $big is a control that must lose acked positions and did not; the harness is not modelling a power loss: $vout" ;;
+	# A control is one the non-durable setting CAN lose on; whether a given cut
+	# loses depends on where the store's last sync fell (observed: sqlite normal
+	# lost in 5 of 6 cuts on a hosted runner, one cut landed right after a WAL
+	# sync). So a single control case may pass, but a control that never loses
+	# over the whole run fails it (checked at the end).
+	control:LOST*) if [ "$store" = badger ]; then CTRL_LOST_BADGER=$((CTRL_LOST_BADGER + 1)); else CTRL_LOST_SQLITE=$((CTRL_LOST_SQLITE + 1)); fi ;;
+	control:*) ;;
 	esac
 	umount /mnt/pl
 	dmsetup remove pl2
@@ -209,8 +218,9 @@ while [ "$i" -le "$RUNS" ]; do
 		run_case badger commons big 10 ok
 		run_case sqlite commons short 3 ok
 		run_case sqlite commons big 10 ok
-		run_case badger default short 3 lost
-		run_case sqlite normal short 3 lost
+		run_case badger default short 3 control
+		run_case sqlite normal short 3 control
+		run_case sqlite normal short 3 control
 		i=$((i + 1))
 		continue
 	fi
@@ -225,8 +235,13 @@ while [ "$i" -le "$RUNS" ]; do
 	done
 	i=$((i + 1))
 done
-# Cases per run: 6 in CI mode, otherwise 5 settings x (short, big).
+# Cases per run: 7 in CI mode, otherwise 5 settings x (short, big).
 PER_RUN=10
-[ "${CRASH_CI:-}" = 1 ] && PER_RUN=6
+[ "${CRASH_CI:-}" = 1 ] && PER_RUN=7
 check_count "$RAN" "$RUNS" "$PER_RUN" || exit 1
+if [ "${CRASH_CI:-}" = 1 ]; then
+	echo "controls that lost acked positions: badger default $CTRL_LOST_BADGER, sqlite normal $CTRL_LOST_SQLITE"
+	[ "$CTRL_LOST_BADGER" -gt 0 ] || fail "the badger control (non-durable) never lost an acked position in $RUNS runs; the harness is not modelling a power loss"
+	[ "$CTRL_LOST_SQLITE" -gt 0 ] || fail "the sqlite control (non-durable) never lost an acked position in $RUNS runs; the harness is not modelling a power loss"
+fi
 echo "all $RAN cases ran ($RUNS runs x $PER_RUN) with the cache-drop assertions holding"
