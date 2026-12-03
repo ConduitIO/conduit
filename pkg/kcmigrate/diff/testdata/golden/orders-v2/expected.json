@@ -1,0 +1,162 @@
+{
+  "diffVersion": 1,
+  "old": {
+    "inputs": [
+      "orders.properties"
+    ],
+    "connectors": 1
+  },
+  "new": {
+    "inputs": [
+      "orders.properties"
+    ],
+    "connectors": 1
+  },
+  "failOn": "behavior",
+  "summary": {
+    "connectors": 1,
+    "added": 0,
+    "removed": 0,
+    "changed": 1,
+    "unchanged": 0,
+    "changes": 6,
+    "identity": 2,
+    "behavior": 2,
+    "tuning": 1,
+    "secret": 1
+  },
+  "connectors": [
+    {
+      "name": "orders",
+      "status": "changed",
+      "class": "identity",
+      "changes": [
+        {
+          "key": "database.password",
+          "kind": "changed",
+          "class": "secret",
+          "code": "kc.diff.secret_changed",
+          "message": "database.password changed (secret, value not shown)",
+          "configPath": "/config/database.password",
+          "origin": {
+            "file": "orders.properties",
+            "line": 5,
+            "column": 1
+          },
+          "suggestion": "keep the credential in a config provider reference; kc diff never shows a secret, only that it changed"
+        },
+        {
+          "key": "poll.interval.ms",
+          "kind": "changed",
+          "class": "tuning",
+          "old": "500",
+          "new": "1000",
+          "code": "kc.diff.tuning_changed",
+          "message": "poll.interval.ms changed from \"500\" to \"1000\"",
+          "configPath": "/config/poll.interval.ms",
+          "origin": {
+            "file": "orders.properties",
+            "line": 9,
+            "column": 1
+          },
+          "suggestion": "no data effect; deploy as usual"
+        },
+        {
+          "key": "slot.name",
+          "kind": "changed",
+          "class": "identity",
+          "old": "orders_slot",
+          "new": "orders_slot_v2",
+          "code": "kc.diff.identity_changed",
+          "message": "slot.name changed from \"orders_slot\" to \"orders_slot_v2\"",
+          "configPath": "/config/slot.name",
+          "origin": {
+            "file": "orders.properties",
+            "line": 7,
+            "column": 1
+          },
+          "suggestion": "this key decides where state or data lives: a new slot, consumer group, topic or subject restarts from scratch or orphans consumers; confirm it is intended and plan the cutover"
+        },
+        {
+          "key": "snapshot.mode",
+          "kind": "changed",
+          "class": "behavior",
+          "old": "initial",
+          "new": "never",
+          "code": "kc.diff.behavior_changed",
+          "message": "snapshot.mode changed from \"initial\" to \"never\"",
+          "configPath": "/config/snapshot.mode",
+          "origin": {
+            "file": "orders.properties",
+            "line": 8,
+            "column": 1
+          },
+          "suggestion": "this changes what the connector does to records; review it before deploying"
+        },
+        {
+          "key": "topic.prefix",
+          "kind": "changed",
+          "class": "identity",
+          "old": "shop",
+          "new": "shop2",
+          "code": "kc.diff.identity_changed",
+          "message": "topic.prefix changed from \"shop\" to \"shop2\"",
+          "configPath": "/config/topic.prefix",
+          "origin": {
+            "file": "orders.properties",
+            "line": 6,
+            "column": 1
+          },
+          "suggestion": "this key decides where state or data lives: a new slot, consumer group, topic or subject restarts from scratch or orphans consumers; confirm it is intended and plan the cutover"
+        },
+        {
+          "key": "x.custom.setting",
+          "kind": "added",
+          "class": "behavior",
+          "new": "on",
+          "code": "kc.diff.behavior_changed",
+          "message": "x.custom.setting was added with value \"on\"; no rule data knows this key, so it is classified behavior",
+          "configPath": "/config/x.custom.setting",
+          "origin": {
+            "file": "orders.properties",
+            "line": 11,
+            "column": 1
+          },
+          "suggestion": "this changes what the connector does to records; review it before deploying"
+        }
+      ]
+    }
+  ],
+  "lint": {
+    "introduced": [
+      {
+        "code": "kc.lint.plaintext_secret",
+        "severity": "error",
+        "message": "database.password holds a literal secret; the config file itself is now a credential leak",
+        "connector": "orders",
+        "configPath": "/config/database.password",
+        "origin": {
+          "file": "orders.properties",
+          "line": 5,
+          "column": 1
+        },
+        "suggestion": "use a config-provider reference such as ${file:/etc/secrets/connector.properties:database.password} or ${env:NAME}, and rotate the exposed value"
+      },
+      {
+        "code": "kc.lint.unknown_key",
+        "severity": "warning",
+        "message": "x.custom.setting is not a setting of io.debezium.connector.postgresql.PostgresConnector that the rule data knows",
+        "connector": "orders",
+        "configPath": "/config/x.custom.setting",
+        "origin": {
+          "file": "orders.properties",
+          "line": 11,
+          "column": 1
+        },
+        "suggestion": "check the spelling against the connector's documentation; `conduit migrate kafka-connect` blocks on an unknown key"
+      }
+    ],
+    "resolved": [],
+    "unchanged": []
+  }
+}
