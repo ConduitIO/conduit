@@ -191,6 +191,8 @@ services:
       - apk add --no-cache postgresql-client aws-cli >/dev/null && sleep infinity
     volumes:
       - cdcparity-sink:/sink
+      # The file-sink ground truth (bench.yml's snapshot and count hooks).
+      - ../scripts/sink-count.sh:/bench/sink-count.sh:ro
     networks:
       - benchi
 
