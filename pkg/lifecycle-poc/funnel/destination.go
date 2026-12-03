@@ -21,7 +21,6 @@ import (
 	"context"
 	"fmt"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/conduitio/conduit-commons/opencdc"
@@ -167,7 +166,12 @@ type DestinationTask struct {
 	// releasing is positive while the acker is inside the release of source acks
 	// and nacks (source Ack, DLQ write, shared DLQ lock), where it is not reading
 	// the destination; the stall timer does not run then (awaitCredit).
-	releasing atomic.Int32
+	// Guarded by ackMu, with unacked and ackedAt.
+	releasing int
+	// testReleaseEnding, if set, is called by the acker after it released its
+	// source batches and before it ends the release (restarts the stall clock).
+	// Tests use it to hold the acker in that window; nil in production.
+	testReleaseEnding func()
 	// aheadErr is the first write-ahead failure; aheadFailed is closed with it.
 	aheadErr    error
 	aheadFailed chan struct{}

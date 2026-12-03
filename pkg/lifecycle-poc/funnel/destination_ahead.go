@@ -359,7 +359,9 @@ func (t *DestinationTask) awaitCredit(ctx context.Context, n int) error {
 			t.ackMu.Unlock()
 			return err
 		}
-		unacked, lastAck := t.unacked, t.ackedAt
+		// One critical section for all three: the pause and the clock restart are
+		// made together by the acker (nextAckWork, endRelease).
+		unacked, lastAck, paused := t.unacked, t.ackedAt, t.releasing > 0
 		t.ackMu.Unlock()
 
 		// guard: dest-write-ahead-bound tests=^TestDestinationTask_WriteAhead_BoundedByCredit$
@@ -377,9 +379,9 @@ func (t *DestinationTask) awaitCredit(ctx context.Context, n int) error {
 			// a nack's dead-letter write or the shared DLQ's write lock (#3508), it
 			// is not reading the destination, so no ack can arrive however healthy
 			// the destination is: the clock does not run, and restarts when the
-			// acker is done (releaseFront sets ackedAt).
-			// guard: dest-stall-excludes-downstream tests=^TestDestinationTask_WriteAhead_DownstreamBlockDoesNotStall$
-			if t.releasing.Load() > 0 {
+			// acker is done (endRelease sets ackedAt).
+			// guard: dest-stall-excludes-downstream tests=^(TestDestinationTask_WriteAhead_DownstreamBlockDoesNotStall|TestDestinationTask_WriteAhead_SharedDLQLockDoesNotStall|TestDestinationTask_WriteAhead_StallClockRestartIsAtomicWithResume)$
+			if paused {
 				ref = now
 			}
 			wait := t.stallTimeout - now.Sub(ref)
@@ -428,66 +430,111 @@ func (t *DestinationTask) runAcker(ctx, runCtx context.Context) {
 // the front of the queue whose records are all acked, or read one ack response,
 // or report that there is nothing to do. Only the acker goroutine calls it.
 func (t *DestinationTask) ackIteration(ctx, runCtx context.Context, empty *int) (stop, idle bool) {
-	t.ackMu.Lock()
-	if t.aheadErr != nil {
-		t.ackMu.Unlock()
-		return true, false
-	}
-	var next *aheadFlush
-	var release []pendingBatch
-	if len(t.ackQ) > 0 {
-		f := t.ackQ[0]
-		release = f.takeReleasableLocked()
-		if f.complete() {
-			next = f
-			t.ackQ = t.ackQ[1:]
-		}
-	}
-	reading := next == nil && len(release) == 0 && t.unacked > t.inWrite
-	finished := next == nil && len(release) == 0 && !reading && t.writerDone && len(t.ackQ) == 0
-	t.ackMu.Unlock()
-
+	w := t.nextAckWork()
 	switch {
-	case next != nil || len(release) > 0:
-		// Invariant 1/4: every record of these batches has its ack, and every
-		// earlier batch was released before them (the queue is first-in
-		// first-out and only the holder of ackerMu pops it or releases from it).
-		held := 0
-		if next != nil {
-			held = 1
-		}
-		if len(release) > 0 {
-			t.releasing.Add(1)
-			for _, p := range release {
-				if err := t.ackPending(runCtx, p); err != nil {
-					t.releasing.Add(-1)
-					_ = t.failAhead(runCtx, err, held)
-					return true, false
-				}
-			}
-			t.releasing.Add(-1)
-			// Restart the stall clock: the time just spent was not the destination's.
-			t.ackMu.Lock()
-			t.ackedAt = time.Now()
-			t.ackMu.Unlock()
-			notify(t.ackProgress)
-		}
-		if next != nil {
-			t.finishFlush(runCtx, nil)
-			for _, p := range next.pending {
-				if p.done != nil {
-					close(p.done)
-				}
-			}
-		}
-		return false, false
-	case reading:
+	case w.failed:
+		return true, false
+	case w.next != nil || len(w.release) > 0:
+		return t.releaseWork(runCtx, w), false
+	case w.reading:
 		return !t.receiveAcks(ctx, runCtx, empty), false
-	case finished:
+	case w.finished:
 		return true, false
 	default:
 		return false, true
 	}
+}
+
+// ackWork is what nextAckWork found for the acker to do.
+type ackWork struct {
+	failed   bool           // the task failed
+	next     *aheadFlush    // a flush whose records are all acked, popped from the queue
+	release  []pendingBatch // source batches to release, in order
+	reading  bool           // records are written and unacked: read their acks
+	finished bool           // the writer is done and the queue is empty
+}
+
+// nextAckWork picks the acker's next unit of work in one critical section. When
+// it hands out batches to release it also starts the release (releasing), in the
+// same section, so the stall timer never sees an acker that has taken work and
+// not yet been marked busy with it.
+func (t *DestinationTask) nextAckWork() ackWork {
+	t.ackMu.Lock()
+	defer t.ackMu.Unlock()
+	if t.aheadErr != nil {
+		return ackWork{failed: true}
+	}
+	var w ackWork
+	if len(t.ackQ) > 0 {
+		f := t.ackQ[0]
+		w.release = f.takeReleasableLocked()
+		if f.complete() {
+			w.next = f
+			t.ackQ = t.ackQ[1:]
+		}
+	}
+	if len(w.release) > 0 {
+		t.releasing++
+	}
+	w.reading = w.next == nil && len(w.release) == 0 && t.unacked > t.inWrite
+	w.finished = w.next == nil && len(w.release) == 0 && !w.reading && t.writerDone && len(t.ackQ) == 0
+	return w
+}
+
+// releaseWork releases the source batches of w and completes its flush. It
+// returns true when the task failed and the acker must stop.
+//
+// Invariant 1/4: every record of these batches has its ack, and every earlier
+// batch was released before them (the queue is first-in first-out and only the
+// acker pops it or releases from it).
+func (t *DestinationTask) releaseWork(runCtx context.Context, w ackWork) (stop bool) {
+	held := 0
+	if w.next != nil {
+		held = 1
+	}
+	if len(w.release) > 0 && !t.releaseBatches(runCtx, w.release, held) {
+		return true
+	}
+	if w.next != nil {
+		t.finishFlush(runCtx, nil)
+		for _, p := range w.next.pending {
+			if p.done != nil {
+				close(p.done)
+			}
+		}
+	}
+	return false
+}
+
+// releaseBatches runs the source acks and nacks of batches, which can wait on a
+// source's ack backlog, a dead-letter write or the shared DLQ's write lock
+// (#3508). It returns false when one failed and the task was failed closed.
+// nextAckWork marked the acker as releasing; endRelease unmarks it.
+func (t *DestinationTask) releaseBatches(runCtx context.Context, batches []pendingBatch, held int) bool {
+	for _, p := range batches {
+		if err := t.ackPending(runCtx, p); err != nil {
+			t.endRelease()
+			_ = t.failAhead(runCtx, err, held)
+			return false
+		}
+	}
+	if t.testReleaseEnding != nil {
+		t.testReleaseEnding()
+	}
+	t.endRelease()
+	return true
+}
+
+// endRelease ends the acker's release and restarts the stall clock in one
+// critical section: the time just spent was not the destination's, and the
+// writer must never see the pause lifted while ackedAt is still the value from
+// before it (awaitCredit reads both under the same lock).
+func (t *DestinationTask) endRelease() {
+	t.ackMu.Lock()
+	t.releasing--
+	t.ackedAt = time.Now()
+	t.ackMu.Unlock()
+	notify(t.ackProgress)
 }
 
 // receiveAcks reads one ack response from the destination and applies it. It
