@@ -9,8 +9,11 @@
 #   ackbytes-arms.sh check ARM...  refuse (exit 1, reasons on stderr) any byte-cap
 #                                  arm that cannot run as the design specifies
 #
-# Arm names: ackbytes-[kafka-]<arm>-<N>t[-aa]. The file shape (no `kafka-`) and the
-# Kafka shape run the same pipelines as conduit-<N>t and conduit-kafka-<N>t.
+# Arm names: ackbytes-[kafka-|pg-]<arm>-<N>t[-aa]. The file shape (no prefix) and the
+# Kafka shape run the same pipelines as conduit-<N>t and conduit-kafka-<N>t. The
+# Postgres-destination shape (`pg-`) runs pipelines/conduit-pg.yml, the conduit-pg
+# arm (builtin:postgres source -> builtin:postgres destination, one pipeline per
+# table), at one table only: see "Postgres destination (#2990)" below.
 #
 #   arm   tables build    patch            gauges must read     doc
 #   a     50     control  none             (exempt, rule 4)     A
@@ -30,6 +33,23 @@
 # 40-hex commit SHAs, so environment.txt names exactly what was built and the
 # instance can fetch a commit that is on no branch (a PR head).
 #
+# Postgres destination (#2990, the concurrent destination acks of #3498). The
+# concurrent-ack and write-ahead change is a destination change, so the gate for
+# it needs a real Postgres destination as well as the file and Kafka ones. Only
+# the one-table shape exists for it: pipelines/conduit-pg.yml opens one source per
+# table, so 50 tables would be 50 pipelines, each with its own slot decoding the
+# whole WAL, and that measures the source. It has the same two gated arms, at one
+# table, and the same -aa twin on the control:
+#
+#   arm      tables build    gauges must read
+#   pg-a     1      control  (exempt, rule 4)
+#   pg-b     1      impl     128 MiB, flush on
+#
+# The control may carry the byte cap (it does when the merge base is after #3471,
+# as #3498's is). It is exempt all the same: the gauge check exists to prove the
+# implementation arm runs the build it names, and the A/A twin shows the control
+# is its own noise.
+#
 # Arm G (two pipelines in one process) is not here; see README.md, "Byte-cap
 # arms", for why.
 
@@ -48,9 +68,18 @@ ACKBYTES_LOADER_RATE=60000
 # for a byte-cap arm; returns 1 for any other name, including a real arm letter
 # at a table count or -aa suffix the design does not run.
 ackbytes_spec() {
-  local arm=$1 letter n aa
-  [[ $arm =~ ^ackbytes-(kafka-)?([a-z0-9]+)-([0-9]+)t(-aa)?$ ]] || return 1
-  letter=${BASH_REMATCH[2]} n=${BASH_REMATCH[3]} aa=${BASH_REMATCH[4]}
+  local arm=$1 shape letter n aa
+  [[ $arm =~ ^ackbytes-(kafka-|pg-)?([a-z0-9]+)-([0-9]+)t(-aa)?$ ]] || return 1
+  shape=${BASH_REMATCH[1]} letter=${BASH_REMATCH[2]} n=${BASH_REMATCH[3]} aa=${BASH_REMATCH[4]}
+  if [ "$shape" = pg- ]; then
+    # The Postgres shape runs only the gated pair at one table.
+    case "$letter:$n:$aa" in
+      a:1:|a:1:-aa) echo "ackbytes-$letter control - - -" ;;
+      b:1:)         echo "ackbytes-$letter impl - $ACKBYTES_DEFAULT_CAP 1" ;;
+      *) return 1 ;;
+    esac
+    return
+  fi
   case "$letter:$n:$aa" in
     a:50:|a:50:-aa|c:200:|c:200:-aa) echo "ackbytes-$letter control - - -" ;;
     b:50:|d:200:) echo "ackbytes-$letter impl - $ACKBYTES_DEFAULT_CAP 1" ;;

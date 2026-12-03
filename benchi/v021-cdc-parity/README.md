@@ -482,6 +482,34 @@ TABLES=200 RUN_LABEL=ackbytes-200t ./run-aws.sh 3 \
 python3 scripts/ackbytes-gate.py results-aws/<50t run> results-aws/<200t run>
 ```
 
+**Postgres destination (`ackbytes-pg-*`, #2990).** The concurrent destination
+acks of #3498 are a destination change, so its AWS merge condition needs a real
+Postgres destination beside the file and Kafka ones. The shape is the
+`conduit-pg` arm (`pipelines/conduit-pg.yml`: `builtin:postgres` source to
+`builtin:postgres` destination, ground truth the net rows of `bench_dest_*`) on
+the same images and the same hooks, at **one table** only: that arm opens one
+source per table, so 50 tables would be 50 pipelines with 50 slots each decoding
+the whole WAL, which measures the source. The arms are `ackbytes-pg-a-1t` and
+`ackbytes-pg-a-1t-aa` (control and its A/A twin) and `ackbytes-pg-b-1t`
+(implementation, 128 MiB, flush-on-wait on), gated by the same rule as B against
+A. Offered load is still 60,000 records/s, so a destination that cannot take
+that rate is saturated and the comparison is of capacity; `lag.py` reports it.
+The control is exempt from the gauge check even when its ref carries the byte cap
+(a merge base after #3471 does): the check proves the implementation arm runs the
+build it names, and the A/A twin shows the control's own noise.
+
+```bash
+# #3498's merge condition: control = the PR's merge base, implementation = its head.
+export TF_VAR_instance_type=c6i.8xlarge CONDUIT_ENGINE=v2 LOADER_RATE=60000 LOADER_WRITERS=8 \
+  ACKBYTES_CONTROL_REF=<merge base> ACKBYTES_IMPL_REF=<PR head> CONDUIT_REF=<this harness's sha>
+TABLES=1  RUN_LABEL=ackbytes-pg ./run-aws.sh 3 ackbytes-pg-a-1t ackbytes-pg-a-1t-aa ackbytes-pg-b-1t
+TABLES=50 RUN_LABEL=ackbytes-50t ./run-aws.sh 3 ackbytes-a-50t ackbytes-a-50t-aa ackbytes-b-50t \
+  ackbytes-kafka-a-50t ackbytes-kafka-a-50t-aa ackbytes-kafka-b-50t
+TABLES=200 RUN_LABEL=ackbytes-200t ./run-aws.sh 3 ackbytes-c-200t ackbytes-c-200t-aa ackbytes-d-200t \
+  ackbytes-kafka-c-200t ackbytes-kafka-c-200t-aa ackbytes-kafka-d-200t
+python3 scripts/ackbytes-gate.py results-aws/<pg run> results-aws/<50t run> results-aws/<200t run>
+```
+
 **Arm G is not here.** The design's G runs two pipelines in one process, one
 throttled at 200 tables and one small and unthrottled, and measures the
 neighbour's throughput. This harness cannot express that without choices the

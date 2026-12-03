@@ -113,6 +113,9 @@ want_spec ackbytes-e64-200t     "ackbytes-e64 impl e64 67108864 1"
 want_spec ackbytes-e256-200t    "ackbytes-e256 impl e256 268435456 1"
 want_spec ackbytes-kafka-e512-200t "ackbytes-e512 impl e512 536870912 1"
 want_spec ackbytes-f-200t       "ackbytes-f impl f $MIB128 0"
+want_spec ackbytes-pg-a-1t      "ackbytes-a control - - -"
+want_spec ackbytes-pg-a-1t-aa   "ackbytes-a control - - -"
+want_spec ackbytes-pg-b-1t      "ackbytes-b impl - $MIB128 1"
 for bad in ackbytes-a-200t ackbytes-b-200t ackbytes-d-50t ackbytes-b-50t-aa ackbytes-e128-200t \
            ackbytes-g-200t ackbytes-e64-50t conduit-50t; do
   if spec "$bad" >/dev/null 2>&1; then fail "spec accepted $bad, which the design does not run"; fi
@@ -155,6 +158,16 @@ arms_check TABLES=50 ackbytes-d-200t &&
   fail "check accepted ackbytes-d-200t at TABLES=50"
 arms_check TABLES=200 ackbytes-kafka-a-50t-aa &&
   fail "check accepted ackbytes-kafka-a-50t-aa at TABLES=200"
+arms_check TABLES=1 ackbytes-pg-a-1t ackbytes-pg-a-1t-aa ackbytes-pg-b-1t ||
+  fail "check refused a valid Postgres-destination arm list"
+arms_check TABLES=50 ackbytes-pg-b-1t &&
+  fail "check accepted ackbytes-pg-b-1t at TABLES=50"
+arms_check TABLES=1 ackbytes-pg-a-1t ackbytes-b-50t &&
+  fail "check accepted a one- and a 50-table arm in one run"
+arms_check TABLES=1 CONDUIT_ENGINE=classic ackbytes-pg-b-1t &&
+  fail "check accepted the classic engine on the Postgres shape"
+arms_check TABLES=1 LOADER_RATE=20000 ackbytes-pg-a-1t &&
+  fail "check accepted LOADER_RATE=20000 on the Postgres shape"
 arms_check TABLES=50 ackbytes-a-50t ackbytes-c-200t &&
   fail "check accepted a 50- and a 200-table arm in one run"
 env -u ACKBYTES_CONTROL_REF -u ACKBYTES_IMPL_REF -u LOADER_RATE -u TABLES CONDUIT_ENGINE=classic \
@@ -246,8 +259,8 @@ steps = cfg["tests"][0]["steps"]
 hooks = {h["name"]: set(h.get("tools") or []) for s in steps.values() for h in s}
 arms = [a for a in tools if a.startswith("ackbytes-")]
 bad = []
-if len(arms) != 20:
-    bad.append("bench.yml has %d ackbytes tools, want 20 (10 arms x 2 shapes)" % len(arms))
+if len(arms) != 23:
+    bad.append("bench.yml has %d ackbytes tools, want 23 (10 arms x 2 shapes, 3 Postgres)" % len(arms))
 for a in arms:
     spec = subprocess.run(["bash", "scripts/ackbytes-arms.sh", "spec", a],
                           capture_output=True, text=True)
@@ -256,7 +269,8 @@ for a in arms:
         continue
     control = spec.stdout.split()[1] == "control"
     kafka = a.startswith("ackbytes-kafka-")
-    want = "./tools/compose-conduit-%sackbytes.yml" % ("kafka-" if kafka else "")
+    pg = a.startswith("ackbytes-pg-")
+    want = "./tools/compose-conduit-%sackbytes.yml" % ("kafka-" if kafka else "pg-" if pg else "")
     if tools[a]["compose"] != want:
         bad.append("%s runs %s, want %s" % (a, tools[a]["compose"], want))
     if control == (a in hooks["ackbytes-gauge-check"]):
@@ -264,11 +278,12 @@ for a in arms:
                    "implementation arm is checked)" % (a, "is" if control else "is not"))
     for h in ("ackbytes-release-load", "mark-before", "mark-after",
               "ackbytes-wait-pipeline",
-              "wait-and-count-before-kafka" if kafka else "wait-and-snapshot-before",
-              "count-after-kafka" if kafka else "count-after"):
+              "wait-and-count-before-kafka" if kafka else
+              "wait-and-count-before-pg" if pg else "wait-and-snapshot-before",
+              "count-after-kafka" if kafka else "count-after-pg" if pg else "count-after"):
         if a not in hooks.get(h, set()):
             bad.append("%s is missing from hook %s" % (a, h))
-    if not kafka and a not in hooks["reset-sink"]:
+    if not kafka and not pg and a not in hooks["reset-sink"]:
         bad.append("%s is missing from hook reset-sink" % a)
 
 # The gauge check must run before the gate is released, in the same step.
@@ -299,12 +314,15 @@ if "ACKBYTES_GAUGE_VERDICT" in open("bench.yml").read():
 
 run_sh = open("run.sh").read()
 for want in ("ackbytes-kafka-*)          loader_slots=conduit_kafka_mt_slot,ackbytes_load_gate",
+             "ackbytes-pg-*)             loader_slots=$(slot_list conduit_slot),ackbytes_load_gate",
+             "conduit-pg|connect-pg|conduit-pg-aa|ackbytes-pg-*) key=SRC_NET",
              "ackbytes-*)                loader_slots=conduit_mt_slot,ackbytes_load_gate",
              "git -C \"$scratch\" apply --check",
              "ACKBYTES_IMAGE=\"$ab_image\""):
     if want not in run_sh:
         bad.append("run.sh is missing: %s" % want)
-for path in ("tools/compose-conduit-ackbytes.yml", "tools/compose-conduit-kafka-ackbytes.yml"):
+for path in ("tools/compose-conduit-ackbytes.yml", "tools/compose-conduit-kafka-ackbytes.yml",
+             "tools/compose-conduit-pg-ackbytes.yml"):
     svc = yaml.safe_load(open(path))["services"]["conduit"]
     if not svc["image"].startswith("${ACKBYTES_IMAGE:?"):
         bad.append("%s does not require ACKBYTES_IMAGE (an unset one must refuse, not fall back)" % path)

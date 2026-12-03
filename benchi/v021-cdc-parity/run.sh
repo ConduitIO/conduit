@@ -397,6 +397,7 @@ run() { # tool label
     # load at all. Both shapes wait, controls included, so every arm starts its
     # load the same way.
     ackbytes-kafka-*)          loader_slots=conduit_kafka_mt_slot,ackbytes_load_gate ;;
+    ackbytes-pg-*)             loader_slots=$(slot_list conduit_slot),ackbytes_load_gate ;;
     ackbytes-*)                loader_slots=conduit_mt_slot,ackbytes_load_gate ;;
   esac
   # The byte-cap arm's image and the gauge values it must show (empty for the
@@ -409,7 +410,9 @@ run() { # tool label
     if [ "$ab_build" = control ]; then
       ab_cap="" ab_flush=""
     else
-      # One source per arm: both shapes run one multi-table pipeline.
+      # One source per arm: the file and Kafka shapes run one multi-table
+      # pipeline, and the Postgres shape runs one pipeline per table at the one
+      # table scripts/ackbytes-arms.sh allows.
       ab_sources=1
     fi
   fi
@@ -492,7 +495,7 @@ run() { # tool label
   # events. The loader-ceiling arm has no destination at all: its ROWS_* hooks
   # read the SOURCE event counter, so rows and src are the same instrument read
   # a moment apart and its "lag" is meaningless by construction.
-  case "$tool" in conduit-pg|connect-pg|conduit-pg-aa) key=SRC_NET ;; *) key=SRC_EVENTS ;; esac
+  case "$tool" in conduit-pg|connect-pg|conduit-pg-aa|ackbytes-pg-*) key=SRC_NET ;; *) key=SRC_EVENTS ;; esac
   srcb=$(getv ${key}_BEFORE); srca=$(getv ${key}_AFTER)
   if [ -n "${before:-}" ] && [ -n "${after:-}" ]; then
     echo "$label,$tool,$before,$after,$(( after - before )),${tsb:-NA},${tsa:-NA},${srcb:-NA},${srca:-NA}" >> "$OUT/runs.csv"
