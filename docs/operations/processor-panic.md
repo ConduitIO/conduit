@@ -65,9 +65,14 @@ A processor that panics while holding a lock (or another resource) that its own 
 tears down the rest of the pipeline, so the source still checkpoints and the destination and DLQ still close. The
 abandoned `Teardown` goroutine cannot be stopped: it stays blocked until the Conduit process exits.
 
-Conduit then refuses to use that processor again, on purpose: a restart would run a second plugin instance beside the
-stuck one, and a live reconfigure would run the old processor's late `Teardown` beside its replacement and leak one more
-goroutine each time. The refusal lasts until the stuck `Teardown` returns, which it normally never does.
+When the timeout happens on a stop, Conduit then refuses to start, update or delete that processor, on purpose: a restart
+would run a second plugin instance beside the stuck one. The refusal lasts until the stuck `Teardown` returns, which it
+normally never does.
+
+When it happens on the old processor of a live reconfigure, the pipeline keeps running with the new processor and
+Conduit refuses further live reconfigures of that processor. The instance is not reserved: after a normal stop the
+pipeline can be restarted while the old `Teardown` is still stuck, and a processor that hangs again leaks one more
+goroutine each time. Restart Conduit to release them.
 
 ### Remediation
 

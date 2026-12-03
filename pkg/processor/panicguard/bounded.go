@@ -47,11 +47,13 @@ var CodeProcessorTeardownTimeout = conduiterr.Register("processor.teardown_timeo
 //
 // On timeout it logs and returns a [CodeProcessorTeardownTimeout] error naming
 // procID. fn is NOT stopped (Go cannot): the goroutine stays blocked until fn
-// returns, if it ever does. That leak is bounded because the callers fail
-// closed afterwards (see [CodeProcessorTeardownAbandoned]): the processor cannot
-// be restarted, updated, deleted or live-reconfigured while the Teardown is
-// stuck, so at most one goroutine leaks per processor until the process
-// restarts. A late result is discarded (the channel is buffered, so the goroutine never
+// returns, if it ever does. On the stop path that leak is bounded because the
+// callers fail closed afterwards (see [CodeProcessorTeardownAbandoned]): the
+// instance cannot be restarted, updated or deleted while the Teardown is stuck.
+// A live reconfigure does not reserve the instance (it stays running through
+// the new processor): the node refuses further reconfigures, but after a normal
+// stop the pipeline can be restarted beside the stuck Teardown, and each such
+// restart that hangs again leaks one more goroutine. A late result is discarded (the channel is buffered, so the goroutine never
 // blocks on delivery and exits as soon as fn does).
 //
 // fn returns its result instead of writing a variable of the caller's: the
@@ -133,6 +135,12 @@ func TeardownAbandonedError(procID, operation string, cause error) error {
 	ce.Suggestion = "restart the Conduit process; the stuck Teardown cannot be stopped from inside it. " +
 		"Fix or replace the processor first, or it will get stuck again. See docs/operations/processor-panic.md"
 	return ce
+}
+
+// IsAbandonedRefusal reports whether err is a [CodeProcessorTeardownAbandoned] error.
+func IsAbandonedRefusal(err error) bool {
+	ce, ok := conduiterr.Get(err)
+	return ok && ce.Code.Reason() == CodeProcessorTeardownAbandoned.Reason()
 }
 
 // TeardownAbandonMarker is implemented by processors that track an abandoned

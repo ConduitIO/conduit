@@ -75,3 +75,34 @@ func TestService_AbandonedTeardown_RefusesStartUpdateDeleteWithCodedError(t *tes
 	is.NoErr(rp.Teardown(ctx))
 	is.NoErr(service.Delete(ctx, i.ID))
 }
+
+// The boundary race: Teardown returns just as the engine's timer fires, so the
+// Teardown clears the flags BEFORE MarkTeardownAbandoned sets the abandoned
+// flag. The instance is not running and not stuck; the next start must succeed
+// and must not leave a stale flag that turns later refusals of the healthy
+// instance into "restart Conduit".
+func TestService_AbandonedMarkAfterLateTeardown_DoesNotLeaveStaleFlag(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	procType := "processor-type"
+	p := proc_mock.NewProcessor(gomock.NewController(t))
+	p.EXPECT().Teardown(gomock.Any()).Return(nil).AnyTimes()
+	registry := newPluginService(t, map[string]sdk.Processor{procType: p})
+	service := NewService(log.Nop(), &inmemory.DB{}, registry)
+
+	i, err := service.Create(ctx, uuid.NewString(), procType, Parent{}, Config{}, ProvisionTypeAPI, "cond")
+	is.NoErr(err)
+	rp, err := service.MakeRunnableProcessor(ctx, i)
+	is.NoErr(err)
+
+	is.NoErr(rp.Teardown(ctx)) // the late Teardown completes first ...
+	rp.MarkTeardownAbandoned() // ... then the engine marks it abandoned (stale)
+
+	rp2, err := service.MakeRunnableProcessor(ctx, i)
+	is.NoErr(err) // not stuck: start succeeds
+
+	_, err = service.MakeRunnableProcessor(ctx, i) // refused because running, not abandoned
+	is.True(cerrors.Is(err, ErrProcessorRunning))
+	is.True(!isAbandonedErr(err))
+	is.NoErr(rp2.Teardown(ctx))
+}

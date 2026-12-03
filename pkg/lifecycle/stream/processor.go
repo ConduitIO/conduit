@@ -346,6 +346,11 @@ func (n *ProcessorNode) Reconfigure(ctx context.Context, newProcessor Processor)
 	}
 }
 
+// TeardownAbandoned reports whether a Teardown of this node's processor was
+// abandoned after its timeout, in which case Reconfigure refuses. Callers can
+// check it before building a replacement they would otherwise have to tear down.
+func (n *ProcessorNode) TeardownAbandoned() bool { return n.teardownAbandoned.Load() }
+
 // applyPendingSwap applies a staged Reconfigure request, if any. It MUST be
 // called only from the Run goroutine, between records, so that n.Processor is
 // never swapped while Process is executing.
