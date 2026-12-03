@@ -159,6 +159,28 @@ rule) and the guards and tests below.
 6. **Hold the upstream ack longer instead of syncing** (ack only after a later flush). The state is still not
    durable at any point; this only makes the gap smaller. Lost for the same reason.
 
+## macOS
+
+Decision (DeVaris): fix it in `conduit-commons`, in the same change as #372.
+
+`SyncWrites: true` is not power-loss durable on darwin. Badger's mmap code is ristretto's, and it syncs with
+`msync(MS_SYNC)` (`z/mmap_darwin.go:47`), which on macOS does not flush the drive's cache; only `fcntl(F_FULLFSYNC)`
+does. So the badger fix in the Decision section is correct on Linux and incomplete on darwin. Chosen: on darwin only,
+the commons badger store calls `F_FULLFSYNC` on a file in the badger directory after each commit. Which file, and why
+one call covers the whole commit, is argued in the commons PR and is not verified here. A failure of that call fails
+the commit (so the persister fails the connector and releases no ack), and `AllowUnsyncedCommits` skips it, as it
+skips `SyncWrites` on every platform. An issue will be filed upstream in ristretto for `msync` on darwin; the commons
+call is the fix until that lands and stays until a ristretto release is adopted.
+
+SQLite on darwin gets `PRAGMA fullfsync(1)` and `PRAGMA checkpoint_fullfsync(1)` alongside `synchronous=FULL`, so
+SQLite's own syncs use `F_FULLFSYNC` there.
+
+**There is no power-cut test for macOS.** The reproduction in this document is Linux only, and nothing here shows that
+the darwin path survives a power loss. The Mac benchmark numbers above are not evidence of durability. What exists is
+the reasoning above and the commons implementation; a test needs a Mac that can be hard-powered off while a writer
+runs, and is listed as unverified in the PR. Until one exists, macOS is a development platform for Conduit state
+durability, and the release notes must not claim otherwise.
+
 ## Cost
 
 `tests/durablebench` (its own Go module, run `go test -run '^$' -bench . -benchtime 300x -count 3 .`) measures one
@@ -166,7 +188,9 @@ persister flush: one transaction, `n` keys of 512 bytes, each state different (S
 bytes already in the row, so a constant payload would measure commits that write nothing). Medians of 3 runs, in
 microseconds per flush, Linux (Docker Desktop VM, `6.12.76-linuxkit`, ext4 on the VM disk). The same benchmark on the
 Mac (APFS, Apple M3 Max) is lower and not representative of Linux: on darwin an `fsync` does not flush the drive
-cache (`F_FULLFSYNC` is a separate call), so the Mac figures are a floor.
+cache (`F_FULLFSYNC` is a separate call), so the Mac figures are a floor, and they measure `SyncWrites` as
+badger ships it, which is not power-loss durable on darwin (see _macOS_). With the darwin fix below each commit also
+pays an `F_FULLFSYNC`, which costs milliseconds on Apple SSDs; it has not been measured.
 
 | Store and setting | 1 key | 16 keys |
 | --- | --- | --- |
