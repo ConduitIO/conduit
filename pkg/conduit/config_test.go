@@ -382,6 +382,38 @@ func TestConfig_Validate(t *testing.T) {
 			want: cerrors.New(`invalid error recovery config: "max-retries-window" config value must be positive (got: -1s)`),
 		},
 		{
+			name: "error recovery: default max-same-record-retries is off",
+			setupConfig: func(c Config) Config {
+				is.NewRelaxed(t).Equal(c.Pipelines.ErrorRecovery.MaxSameRecordRetries, int64(-1))
+				return c
+			},
+			want: nil,
+		},
+		{
+			name: "error recovery: max-same-record-retries 10",
+			setupConfig: func(c Config) Config {
+				c.Pipelines.ErrorRecovery.MaxSameRecordRetries = 10
+				return c
+			},
+			want: nil,
+		},
+		{
+			name: "error recovery: max-same-record-retries 0 is refused",
+			setupConfig: func(c Config) Config {
+				c.Pipelines.ErrorRecovery.MaxSameRecordRetries = 0
+				return c
+			},
+			want: cerrors.New(`invalid error recovery config: invalid "max-same-record-retries" value. It must be -1 to turn the bound off or >= 1`),
+		},
+		{
+			name: "error recovery: max-same-record-retries below -1 is refused",
+			setupConfig: func(c Config) Config {
+				c.Pipelines.ErrorRecovery.MaxSameRecordRetries = -2
+				return c
+			},
+			want: cerrors.New(`invalid error recovery config: invalid "max-same-record-retries" value. It must be -1 to turn the bound off or >= 1`),
+		},
+		{
 			name: "egress: disabled with entries is valid (deny-all, entries still validated)",
 			setupConfig: func(c Config) Config {
 				c.Processors.Egress.Enabled = false

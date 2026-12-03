@@ -224,9 +224,11 @@ func renderLLMSTxt(d generatedData) string {
 		"built-in connectors never connect to a cloud metadata endpoint (`connector.egress_blocked`); API writers are trusted to choose other targets, " +
 		"and the operator can confine them with `connectors.egress.allow`.\n")
 	b.WriteString("- [Pipeline stuck in Recovering](https://github.com/ConduitIO/conduit/blob/main/docs/operations/pipeline-recovering.md): " +
-		"a `Recovering` pipeline's status error names the cause (`cause: nack` or `cause: other`) and the error that ended the last run; " +
-		"`conduit_pipeline_recoveries_total{pipeline_name,cause}` counts recoveries. A rising `nack` count means a record the destination rejects " +
-		"and the default dead-letter queue does not take.\n")
+		"a `Recovering` pipeline's status error names the cause (`cause: nack_no_progress`, `cause: nack` or `cause: other`), the error that ended the last run and, " +
+		"for `nack_no_progress`, the source, position and count of consecutive recoveries with no new record acked; " +
+		"`conduit_pipeline_recoveries_total{pipeline_name,cause}` counts recoveries. A rising `nack_no_progress` count means a record the destination rejects " +
+		"and the default dead-letter queue does not take. `pipelines.error-recovery.max-same-record-retries` (default `-1`, off; the default will change to `10` " +
+		"in a future release) degrades the pipeline with `pipeline.record_recovery_exhausted` after that many such recoveries of one source; nothing is acked or dropped.\n")
 	b.WriteString("- [File access](https://github.com/ConduitIO/conduit/blob/main/docs/operations/file-access.md): " +
 		"the `file` connector and `custom.javascript` (`script.path`, `require()`) are confined to the operator's " +
 		"`connectors.file.allowed-dirs` and `processors.javascript.allowed-dirs` (`config.path_not_allowed`).\n")

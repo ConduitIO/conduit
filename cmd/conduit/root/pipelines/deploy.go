@@ -255,6 +255,7 @@ func storeConfigDefaults(flags ecdysis.Flags) conduit.Config {
 	flags.SetDefault("pipelines.error-recovery.backoff-factor", cfg.Pipelines.ErrorRecovery.BackoffFactor)
 	flags.SetDefault("pipelines.error-recovery.max-retries", cfg.Pipelines.ErrorRecovery.MaxRetries)
 	flags.SetDefault("pipelines.error-recovery.max-retries-window", cfg.Pipelines.ErrorRecovery.MaxRetriesWindow)
+	flags.SetDefault("pipelines.error-recovery.max-same-record-retries", cfg.Pipelines.ErrorRecovery.MaxSameRecordRetries)
 	flags.SetDefault("schema-registry.type", cfg.SchemaRegistry.Type)
 	flags.SetDefault("schema-registry.confluent.connection-string", cfg.SchemaRegistry.Confluent.ConnectionString)
 	flags.SetDefault("preview.pipeline-arch-v2", cfg.Preview.PipelineArchV2)

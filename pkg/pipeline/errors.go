@@ -17,6 +17,7 @@ package pipeline
 import (
 	"fmt"
 
+	"github.com/conduitio/conduit-commons/opencdc"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 )
@@ -53,8 +54,17 @@ const (
 	// RecoveryCauseNack: the run ended because a record was nacked and the
 	// dead-letter queue did not take it (the default DLQ, window threshold 0,
 	// hands the original error back as non-fatal). The same record is read
-	// again by the restarted run.
+	// again by the restarted run. The recovery tracker (pkg/lifecycle/
+	// recoverytrack) reports it as RecoveryCauseNackNoProgress when the nacked
+	// record's source acked nothing new during the run; RecoveryCauseNack is
+	// what remains: a nack in a run that did make progress, or one whose
+	// source cannot be identified.
 	RecoveryCauseNack = "nack"
+	// RecoveryCauseNackNoProgress: the same as RecoveryCauseNack, and the
+	// record's source acked no new position during the run, so the recovery is
+	// counted against that source (#2997). Added after RecoveryCauseNack;
+	// values are added, never renamed.
+	RecoveryCauseNackNoProgress = "nack_no_progress"
 	// RecoveryCauseOther: any other non-fatal run error (connection loss, a
 	// failed Open, a node error).
 	RecoveryCauseOther = "other"
@@ -64,7 +74,37 @@ const (
 // not accepted by the dead-letter queue. It only labels: Error and Unwrap
 // pass the wrapped error through unchanged, so errors.Is, errors.As and the
 // fatal/non-fatal classification see exactly what they saw before.
-type NackedError struct{ Err error }
+//
+// SourceID and Position say which source's record was nacked and where: the
+// nack path fills them in (SetOrigin) before the error leaves it, so the
+// recovery arm can attribute the run's failure to one source (#2997). They are
+// empty on a NackedError built elsewhere, which the recovery arm then reports
+// as RecoveryCauseNack and does not count.
+type NackedError struct {
+	Err error
+	// SourceID is the ID of the source connector that read the nacked record.
+	SourceID string
+	// Position is the position of the first record the DLQ refused.
+	Position opencdc.Position
+}
+
+// SetOrigin records which source's record was nacked, and where. The nack
+// paths of both engines call it once, on the error they created, before it is
+// returned; it is not safe to call concurrently with readers.
+func (e *NackedError) SetOrigin(sourceID string, position opencdc.Position) {
+	e.SourceID = sourceID
+	e.Position = append(opencdc.Position(nil), position...)
+}
+
+// AttributeNack finds the NackedError in err and records the source and
+// position on it, in place. An error that carries no NackedError (a fatal
+// error, a DLQ write failure) is left as it is.
+func AttributeNack(err error, sourceID string, position opencdc.Position) {
+	var n *NackedError
+	if cerrors.As(err, &n) {
+		n.SetOrigin(sourceID, position)
+	}
+}
 
 // NewNackedError labels err as the outcome of a nack the DLQ did not take. It
 // never returns nil: a nack that carries no error (a WASM processor's error

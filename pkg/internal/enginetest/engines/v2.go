@@ -75,6 +75,7 @@ func (V2) Start(ctx context.Context, t Topology) (Run, error) {
 		if err != nil {
 			return nil, err
 		}
+		enableProgress(w)
 		workers[i] = w
 	}
 
