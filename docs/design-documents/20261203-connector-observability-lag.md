@@ -10,7 +10,7 @@ alert on. This document specifies:
 - nine engine-owned metrics for how far behind the source is, how much the source system is retaining on Conduit's behalf,
   and whether the number is fresh;
 - where each number comes from. Kafka consumer lag, Postgres slot lag and MySQL binlog lag can only be read by the
-  connector, so this needs one **additive** connector-protocol RPC, `Source.Lag`. Record age is engine-derived and needs
+  connector, so this needs one **additive, optional** connector-protocol RPC, `Source.Lag` (module release v0.13.0, a minor bump). Record age is engine-derived and needs
   no protocol change;
 - the label set and a hard cardinality bound;
 - exposure in `conduit pipelines inspect`, `--json`, the API and MCP, including **stall reasons**, which carry over from
@@ -44,7 +44,8 @@ _Effort estimate_; three of the eight are Tier 2.
   can carry health data without changing the hot message.
 - Records carry `opencdc.createdAt` (when the record was created in the source system) and `opencdc.readAt`
   (`conduit-commons/opencdc/metadata.go`). The MySQL connector sets `createdAt` from the binlog event header timestamp
-  (`cdc_iterator.go:440` at `conduit-connector-mysql` main).
+  (`cdc_iterator.go:538` at `conduit-connector-mysql` main). The binlog header timestamp has one-second resolution, so
+  MySQL record age is coarse; `source-lag.md` says so.
 - Built-in connectors (Postgres, Kafka) run in the engine process (`pkg/plugin/connector/builtin/registry.go`). MySQL is a
   standalone plugin, as are all community connectors. Any design that only works in-process fails for MySQL.
 
@@ -93,7 +94,7 @@ The following are **UNVERIFIED** and are called out where they matter:
    the worst result an alert can get.
 3. Cardinality is bounded by the number of connector instances, not by the data or the source system's shape. No metric
    is labelled by table, topic, partition, slot or consumer group.
-4. The protocol change is additive and an old plugin on a new engine, and a new plugin on an old engine, both work.
+4. The protocol change is additive and optional. An old plugin on a new engine, and a new plugin on an old engine, both work, and so does an in-process connector that does not implement the optional interface.
 5. Open source in full. No lag feature, metric, runbook or alert rule is gated, in this document or after it.
 
 ## Decision
@@ -148,12 +149,31 @@ for a public contract.
 
 Versioning (flagged per CLAUDE.md: "Never change `conduit-connector-protocol` without an explicit versioning discussion"):
 
-- It is an additive RPC on v3. Protocol v3 is the current version. gRPC returns `UNIMPLEMENTED` for an RPC the plugin does
-  not serve, so an old plugin on a new engine reports "lag unsupported" and nothing else changes.
-- An old engine never calls it, so a new plugin on an old engine is unaffected. No version bump is needed. The decision
-  for DeVaris is whether to treat an additive RPC as a patch release of the protocol module (recommended) or as a v4.
-- `conduit-connector-sdk` gains an optional interface, `SourceWithLag`, which the SDK server detects. A connector that
-  does not implement it is unchanged. No connector is forced to move.
+- **Version bump: minor, v0.13.0, not a patch.** The RPC and its message types add API surface to
+  `conduit-connector-protocol` (currently v0.12.1). On a v0 module semver puts added API in the minor number, so this is
+  v0.13.0. It is additive on the wire and therefore not a protocol-version change (still v3), but it is a module minor
+  release, and CLAUDE.md requires an explicit versioning discussion before any protocol change. This document is that
+  discussion's proposal; it is **not** approved by being written. See open decision 1.
+- **Remote plugins (gRPC).** gRPC returns `UNIMPLEMENTED` for an RPC the plugin does not serve, so an old plugin on a new
+  engine reports "lag unsupported" and nothing else changes. An old engine never calls it, so a new plugin on an old
+  engine is unaffected.
+- **In-process connectors (Postgres, Kafka built in).** `UNIMPLEMENTED` does not apply: they are not called over gRPC.
+  The Go interface `pconnector.SourcePlugin` (v0.12.1: `Configure` through `LifecycleOnDeleted`) is implemented by the SDK
+  and by the engine's built-in adapters, so **adding `Lag` to that interface would break compilation for every
+  implementer**, which this document therefore must not do. Instead:
+  - the protocol module adds a **separate optional interface**, `pconnector.SourceLagger { Lag(context.Context,
+    pconnector.SourceLagRequest) (pconnector.SourceLagResponse, error) }`, and leaves `SourcePlugin` unchanged;
+  - the engine, and the gRPC server and client adapters, check for it with a type assertion
+    (`l, ok := src.(pconnector.SourceLagger)`). Not implemented means "lag unsupported", counted as
+    `reason="unsupported"`, exactly like the gRPC `UNIMPLEMENTED` case, so both paths produce the same result;
+  - a built-in connector or plugin rebuilt against the new protocol module **has to implement nothing**: it compiles and
+    runs unchanged. Only a connector that wants to report lag implements `SourceLagger`, and the SDK wraps it
+    (`SourceWithLag`) so connector authors never see the protocol type;
+  - wrappers and decorators on the engine's path (the built-in adapter, the sandbox, any middleware) must forward the
+    assertion or lag would silently disappear for built-ins. A test enumerates every wrapper of a source plugin in
+    `pkg/plugin/connector` and asserts `SourceLagger` passes through each (see the test plan).
+- `conduit-connector-sdk` gains the optional `SourceWithLag` interface, which the SDK server detects by type assertion. A
+  connector that does not implement it is unchanged. No connector is forced to move.
 - The deprecation policy in CLAUDE.md (announce, warn, remove over two minor versions) is not triggered because nothing is
   removed.
 
@@ -174,10 +194,10 @@ space as `conduit_connector_records_total`, so dashboards join on it.
 | `conduit_source_lag_measured_timestamp_seconds` | Gauge | none | Unix time of the last successful `Source.Lag`. A stale value means the numbers above are stale |
 | `conduit_source_lag_poll_errors_total` | Counter | `reason` in `unsupported`, `timeout`, `error` | Failed polls. `unsupported` is expected for old plugins |
 
-**Cardinality.** Per source connector: 8 gauges plus 3 retention-state series plus up to 3 counter series is at most 14
+**Cardinality.** Per source connector: 7 single-series gauges plus 3 `retention_state` series plus up to 3 counter series is at most 13
 series. There is no label whose value comes from the data. A test (below) enumerates every family registered by the new
 code and fails if a label name outside the table appears or a label value set is unbounded. For 500 source connectors in
-one engine the worst case is 7,000 series, which is small next to the per-record histograms already exported.
+one engine the worst case is 6,500 series, which is small next to the per-record histograms already exported.
 
 **What each connector reports.**
 
@@ -374,11 +394,11 @@ runbook for them. An engine with every poll failing for 5 minutes should alert o
 
 Tier 1 PRs follow the baseline in CLAUDE.md: unit, integration, race detector, lint, guard marks.
 
-1. **Protocol (PR 1):** generated-code diff reviewed; a compatibility test where a v3 plugin built from the previous
+1. **Protocol (PR 1):** generated-code diff reviewed; `pconnector.SourcePlugin` is unchanged (a compile test builds a minimal old-style implementer against the new module); `SourceLagger` is a separate interface; a compatibility test where a v3 plugin built from the previous
    release serves `Source` without `Lag` and the new engine client gets `UNIMPLEMENTED`; and the reverse (new plugin, old
    engine client) never calls. Fuzz the `Lag.Response` decoder with the repo's native fuzzing (a parser at a protocol
    boundary).
-2. **SDK (PR 2):** acceptance-suite cases: connector without `Lag` passes unchanged; with `Lag`, absent fields stay absent
+2. **SDK and in-process path (PR 2, and PR 3 for the engine side):** a built-in connector that does not implement `SourceLagger` compiles and reports `unsupported`; a test lists every wrapper of a source plugin and asserts the assertion passes through each, with a mutant that drops one; acceptance-suite cases: connector without `Lag` passes unchanged; with `Lag`, absent fields stay absent
    through the server (property test with `rapid`: any subset of fields set round-trips as that subset); `scopes` over 20
    is truncated; a deadline is honoured.
 3. **Engine (PR 3):**
@@ -411,32 +431,43 @@ No performance number is claimed in this document. The benchi run in PR 3 produc
 
 ## Effort estimate
 
-Unit: agent-days. A review round is 0.4 days (fix, re-verify, re-post). Tier 1 PRs are counted at 3 rounds with a range of
-2 to 4 (so plus or minus 0.4); Tier 2 at 1 to 2. The range is on review rounds only; a PR that finds a design problem is
-re-estimated, not stretched.
+Model (the one used in #3529): build days per PR plus review rounds at 0.25 day per round, a review-plus-fix round
+measuring 0.5 to 2 h of agent time. Tier 1 PRs: 4 rounds (point), range 2 to 4. Tier 2 PRs: 1 round (point), range 1 to
+2. Human sign-off wait is not counted. Build days include the PR's own tests, chaos cases, guard marks and docs, each
+counted once in the PR that owns it.
 
-| # | PR (repo) | Tier | Build | Review rounds | Total (range) |
-| --- | --- | --- | --- | --- | --- |
-| 1 | `Source.Lag` RPC, bindings, protocol docs (`conduit-connector-protocol`) | Tier 1 (connector protocol) | 1.0 | 3 = 1.2 | 2.2 (1.8 to 2.6) |
-| 2 | `SourceWithLag` optional interface, server wiring, acceptance cases (`conduit-connector-sdk`) | Tier 1 | 1.5 | 3 = 1.2 | 2.7 (2.3 to 3.1) |
-| 3 | Engine gauges, poller, record age, guard, cardinality test, chaos and benchi (`conduit`) | Tier 1 (source node, `pkg/lifecycle*`) | 3.0 | 3 = 1.2 | 4.2 (3.8 to 4.6) |
-| 4 | `inspect`, API field, CLI, MCP, stall reasons and codes (`conduit`) | Tier 2 | 2.5 | 2 = 0.8 | 3.3 (2.9 to 3.7) |
-| 5 | Postgres slot provider, externalstate additions, guardmut marks (`conduit-connector-postgres`) | Tier 1 (`source/logrepl`) | 2.0 | 3 = 1.2 | 3.2 (2.8 to 3.6) |
-| 6 | MySQL binlog provider, 8.0 and 8.4 (`conduit-connector-mysql`) | Tier 1 (`source`) | 1.5 | 3 = 1.2 | 2.7 (2.3 to 3.1) |
-| 7 | Kafka consumer-lag provider (`conduit-connector-kafka`) | Tier 2 (read-only, separate connection) | 1.0 | 2 = 0.8 | 1.8 (1.4 to 2.2) |
-| 8 | Six runbooks, alert rules with `promtool` tests, `docs/metrics.md`, `llms.txt` (`conduit`) | Tier 2 | 1.5 | 1 = 0.4 | 1.9 (1.9 to 2.3) |
-| | **Total** | | | | **22.0 (19.2 to 25.2)** |
+| # | PR (repo) | Tier | Build days | Rounds (low/point/high) | Review days (point) | Total point | Range |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | `Source.Lag` RPC, optional `SourceLagger` interface, bindings, protocol docs, module v0.13.0 (`conduit-connector-protocol`) | 1 | 1.0 | 2 / 4 / 4 | 4 x 0.25 = 1.0 | 2.0 | 1.5 - 2.0 |
+| 2 | `SourceWithLag` optional SDK interface, server wiring, acceptance cases (`conduit-connector-sdk`) | 1 | 1.5 | 2 / 4 / 4 | 1.0 | 2.5 | 2.0 - 2.5 |
+| 3 | Engine gauges, poller, record age, in-process type-assertion path and wrapper test, guard, cardinality test, chaos and benchi (`conduit`) | 1 | 3.0 | 2 / 4 / 4 | 1.0 | 4.0 | 3.5 - 4.0 |
+| 4 | `inspect`, API field, CLI, MCP, stall reasons and codes (`conduit`) | 2 | 2.5 | 1 / 1 / 2 | 0.25 | 2.75 | 2.75 - 3.0 |
+| 5 | Postgres slot provider, externalstate additions, guardmut marks (`conduit-connector-postgres`) | 1 | 2.0 | 2 / 4 / 4 | 1.0 | 3.0 | 2.5 - 3.0 |
+| 6 | MySQL binlog provider, 8.0 and 8.4 (`conduit-connector-mysql`) | 1 | 1.5 | 2 / 4 / 4 | 1.0 | 2.5 | 2.0 - 2.5 |
+| 7 | Kafka consumer-lag provider (`conduit-connector-kafka`) | 2 | 1.0 | 1 / 1 / 2 | 0.25 | 1.25 | 1.25 - 1.5 |
+| 8 | Six runbooks, alert rules with `promtool` tests, `docs/metrics.md`, `llms.txt` (`conduit`) | 2 | 1.5 | 1 / 1 / 2 | 0.25 | 1.75 | 1.75 - 2.0 |
+| | **Total** | | **14.0** | | **5.75** | **19.75** | **17.25 - 20.5** |
 
-Order: 1, 2, then 3 and 5, 6, 7 in parallel, then 4, then 8. Critical path (1, 2, 3, 4, 8) is 14.3 days; the rest runs
-beside it, so wall time is about 15 days if one session works at a time on the critical path and others fill in. Tier 1
-human sign-off waits are not counted: they are DeVaris's time, and each Tier 1 PR needs one at its head SHA.
+Arithmetic: review days are 5 Tier 1 PRs x 4 x 0.25 = 5.0 plus 3 Tier 2 PRs x 1 x 0.25 = 0.75, total 5.75. Point
+14.0 + 5.75 = 19.75. Low: Tier 1 at 2 rounds (0.5 each, 2.5 in all) and Tier 2 at 1 round (0.75) gives 14.0 + 3.25 =
+17.25. High: Tier 1 at 4 rounds (5.0) and Tier 2 at 2 rounds (0.5 each, 1.5) gives 14.0 + 6.5 = 20.5. The earlier
+draft counted 3 rounds at 0.4 day (1.2 days of review per Tier 1 PR); the model gives 1.0.
+
+Order: 1, 2, then 3 and 5, 6, 7 in parallel, then 4, then 8. Critical path (1, 2, 3, 4, 8) is 2.0 + 2.5 + 4.0 + 2.75 +
+1.75 = 13.0 agent-days; the rest runs beside it. Tier 1 human sign-off waits are not counted: each Tier 1 PR needs one at
+its head SHA.
+
+Uncertainty drivers: the poller's chaos and benchi evidence in PR 3 (a benchi gate failure adds a design round), and the
+MySQL byte arithmetic, which is UNVERIFIED against a live connector. A real objection to the protocol minor bump moves PRs
+1 to 3, not the rest.
 
 ## Open decisions for DeVaris
 
-1. **Protocol: additive `Source.Lag` RPC on v3 (recommended), or a v4.** Recommend additive on v3 as a protocol patch
-   release. It needs your explicit sign-off because CLAUDE.md names the protocol as breaking-change territory. It is not
-   breaking, but it is the first RPC added to v3 after release. If you want a v4, PRs 1 to 3 grow by about 3 days and the
-   v0.23 date is at risk.
+1. **Protocol: additive, optional `Source.Lag` RPC as protocol module v0.13.0 (recommended), or a v4.** This is the
+   explicit versioning discussion CLAUDE.md requires, and it needs your sign-off before PR 1. The RPC and messages are a
+   **minor** bump on the v0 module (v0.13.0), not a patch. It is additive on the wire and optional in Go (a separate
+   `SourceLagger` interface, so `SourcePlugin` implementers, including the built-in connectors, keep compiling). Recommend
+   v0.13.0 on protocol v3. If you want a v4, PRs 1 to 3 grow by about 3 days and the v0.23 date is at risk.
 2. **Poll interval default.** Recommend 15 s with a 5 s floor and `0` to disable. Shorter costs the source system a query
    per source per interval; longer makes `stale` fire on a healthy source.
 3. **Exporting `record_age` under that name instead of `lag_seconds`.** Recommend yes, as above. The alternative is a
