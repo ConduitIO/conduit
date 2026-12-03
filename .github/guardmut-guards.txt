@@ -1,5 +1,5 @@
 # Every `// guard:` marker in pkg/connector, pkg/lifecycle, pkg/lifecycle-poc,
-# pkg/pipeline and pkg/processor.
+# pkg/pipeline, pkg/processor and pkg/conduit.
 # tools/guardmut fails when a name here has no marker (the guard was deleted or
 # renamed) and when a marker is missing here. The workflow also fails a PR that
 # removes a line from this file unless its body has `guardmut-removed: <reason>`.
@@ -11,8 +11,8 @@ classic-stop-releases-ack-waiters
 classic-teardown-abandoned-marked
 connector-close-skips-plugin-only-when-never-started
 connector-connector-checkstartable
-connector-delete-hook-before-record-removal
 connector-delete-force-does-not-skip-running-check
+connector-delete-hook-before-record-removal
 connector-destination-delete-hook-marks-instance
 connector-persister-missing-result-fails-closed
 connector-persister-oversized-write-fails-closed
@@ -43,20 +43,29 @@ funnel-teardown-abandoned-marked
 lifecycle-checkstartable-before-build
 lifecycle-dlq-drops-record-content
 lifecycle-poc-checkstartable-before-build
-lifecycle-reconfigure-refused-runnable-torn-down
-lifecycle-reconfigure-refuses-before-build
 lifecycle-poc-dlq-drops-record-content
 lifecycle-poc-shutdown-force-armed-before-graceful-stop
 lifecycle-poc-waitpipeline-chain
 lifecycle-poc-waitpipeline-last
+lifecycle-reconfigure-refused-runnable-torn-down
+lifecycle-reconfigure-refuses-before-build
 lifecycle-waitpipeline-chain
 lifecycle-waitpipeline-last
+persister-no-ack-before-durable-commit
 pipeline-nack-without-reason-fails-closed
 processor-panic-recovered
 processor-restore-no-overwrite
 processor-restore-no-store-write-in-txn
 processor-teardown-abandoned-coded
 processor-teardown-bounded
+runtime-postgres-refuses-non-durable
+runtime-sqlite-durable-by-default
+runtime-store-durable-by-default
 source-ack-backlog-bound
+source-ack-backlog-byte-bound
+source-ack-byte-wait-flushes
+source-ack-bytes-release-closed
+source-ack-bytes-release-delivered
+source-ack-bytes-release-unregistered
 source-teardown-refuses-new-plugin-calls
 worker-stop-releases-ack-waiters

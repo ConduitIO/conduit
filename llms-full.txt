@@ -2420,7 +2420,7 @@ Author: Meroxa, Inc.
 | `sdk.schema.extract.key.enabled` | bool | true | no | Whether to extract and decode the record key with a schema. |  |
 | `sdk.schema.extract.payload.enabled` | bool | true | no | Whether to extract and decode the record payload with a schema. |  |
 
-## 3. Error codes (252)
+## 3. Error codes (254)
 
 | Reason | gRPC status | Description |
 | --- | --- | --- |
@@ -2676,6 +2676,8 @@ Author: Meroxa, Inc.
 | `sdk.batch.drain_semantics_pending` | InvalidArgument | CodeSDKBatchDrainSemanticsPending: an explicit sdk.batch.size above 0 with sdk.batch.delay 0 waits for a full batch today and will mean "return what is already queued" in a later SDK release. |
 | `sdk.batch.size_defaulted` | InvalidArgument | CodeSDKBatchSizeDefaulted: sdk.batch.delay was set while sdk.batch.size is 0, so the SDK substituted a bounded batch size. |
 | `sdk.batch.unbounded_wait` | InvalidArgument | CodeSDKBatchUnboundedWait: sdk.batch.size above 0 with sdk.batch.delay 0 waits for a full batch with no deadline, so a sparse source can hold records unsent and unacked indefinitely. |
+| `store.durability_unsupported` | FailedPrecondition | CodeStoreDurabilityUnsupported is a startup error: the badger state store cannot make a commit power-loss durable on the data directory's volume (macOS volume without F_FULLFSYNC). The commons error code is BADGER_DURABILITY_UNSUPPORTED. Fix: a local volume for db.badger.path, or db.allowUnsyncedCommits. |
+| `store.not_durable` | FailedPrecondition | CodeStoreNotDurable is a startup error: the Postgres state store's server reports fsync=off or synchronous_commit=off, so a commit can be lost on a server crash after Conduit released the upstream ack. Fix is on the server. |
 
 ## 4. MCP tool catalog (16)
 
