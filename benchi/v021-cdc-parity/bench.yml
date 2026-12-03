@@ -626,9 +626,13 @@ tests:
               rc=$?
               if [ "$rc" -ne 2 ]; then echo "$out"; exit "$rc"; fi
               n=$((n+1))
+              # One last scrape decides, and its exit code is the hook's, so the
+              # verdict run.sh records and the round's fate always agree.
               if [ "$n" -ge 180 ]; then
-                scrape | check final
-                exit 1
+                out=$(scrape | check final)
+                rc=$?
+                echo "$out"
+                exit "$rc"
               fi
               sleep 1
             done

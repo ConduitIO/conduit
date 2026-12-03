@@ -249,12 +249,14 @@ for want in ("conduit-50t vs connect-50t", "conduit-50t-aa vs connect-50t",
 GATE = os.path.join(HERE, "ackbytes-gate.py")
 
 
-def gate(arms, rounds=3, gauge=None, extra=""):
+def gate(arms, rounds=3, gauge=None, extra="", env="loader_rate 60000\n"):
     """Run the gate over one synthetic run.
 
     `arms` maps tool -> per-round delta (records in a 60 s window), or a list of
     per-round deltas. `gauge` maps label -> verdict; by default every
-    implementation round passes and the controls are exempt.
+    implementation round passes and the controls are exempt. `env` is the run's
+    environment.txt (None writes none); by default it records the design's
+    60,000 records/s offered load.
     """
     text = HEADER
     gtext = "label,tool,verdict\n"
@@ -273,6 +275,9 @@ def gate(arms, rounds=3, gauge=None, extra=""):
             f.write(text)
         with open(os.path.join(d, "ackbytes-gauge.csv"), "w") as f:
             f.write(gtext)
+        if env is not None:
+            with open(os.path.join(d, "environment.txt"), "w") as f:
+                f.write(env)
         return subprocess.run([sys.executable, GATE, d], capture_output=True, text=True)
 
 
@@ -295,13 +300,37 @@ expect(gate(dict(tight_50, **{"ackbytes-b-50t": int(A * 0.95)})), 0,
        "**Gate: pass**", "B 5% below A")
 
 # B 15% below A, but A and its twin are 9% apart: twice the floor is 18%, so the
-# loss is inside the noise and the gate must not call it (and must say why).
+# loss cannot be told from noise. The design's decision rule turns on exactly a
+# loss over 10%, so this is "cannot resolve", never a pass.
 noisy = {"ackbytes-a-50t": A, "ackbytes-a-50t-aa": int(A * 0.91),
          "ackbytes-b-50t": int(A * 0.85)}
 p = gate(noisy)
-expect(p, 0, "**Gate: pass**", "B 15% below A with a 9% A/A floor")
-if "too high to resolve" not in p.stdout:
-    fail("the gate passed a loss inside a high A/A floor without saying the floor was too high")
+expect(p, 2, "**Gate: cannot resolve** (B vs A (file, 50 tables))",
+       "B 15% below A with a 9% A/A floor")
+if "- pass" in p.stdout or "Gate: pass" in p.stdout:
+    fail("the gate printed a pass for a >10% loss inside twice the A/A floor")
+
+# -12% with a 6% floor (the reviewer's case): same verdict.
+expect(gate({"ackbytes-a-50t": A, "ackbytes-a-50t-aa": int(A * 0.94),
+             "ackbytes-b-50t": int(A * 0.88)}), 2,
+       "cannot resolve", "B 12% below A with a 6% A/A floor")
+
+# A small loss with a noisy floor is still a pass: under 10% passes whatever
+# the floor.
+expect(gate({"ackbytes-a-50t": A, "ackbytes-a-50t-aa": int(A * 0.91),
+             "ackbytes-b-50t": int(A * 0.97)}), 0,
+       "**Gate: pass**", "B 3% below A with a 9% A/A floor")
+
+# Offered load: the arms are defined at 60,000 records/s. A run at another rate
+# (the harness default is 20,000), or one that does not record its rate, is
+# unsaturated as far as the gate can tell, so B equals A by construction and a
+# pass would mean nothing.
+clean_b = dict(tight_50, **{"ackbytes-b-50t": A})
+expect(gate(clean_b, env="loader_rate 20000\n"), 2,
+       "loader_rate 20000, the design's arms are defined at 60000", "run at 20,000 offered")
+expect(gate(clean_b, env=None), 2,
+       "loader_rate <not recorded>", "run with no environment.txt")
+expect(gate(clean_b), 0, "**Gate: pass**", "run at 60,000 offered")
 
 # D vs C on the Kafka shape is gated the same way.
 expect(gate({"ackbytes-kafka-c-200t": A, "ackbytes-kafka-c-200t-aa": A,

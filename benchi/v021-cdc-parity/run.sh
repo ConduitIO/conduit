@@ -257,13 +257,7 @@ ackbytes_build() { # image build patch
 if [ -n "$ACKBYTES_CONTROL_REF" ] && [ -n "$ACKBYTES_IMPL_REF" ] && [ ${#ACKBYTES_SPECS[@]} -gt 0 ]; then
   ackbytes_resolve_ref "$ACKBYTES_CONTROL_REF"
   ackbytes_resolve_ref "$ACKBYTES_IMPL_REF"
-  pg_ctl=$(git -C ../.. show "$ACKBYTES_CONTROL_REF:go.mod" | awk '$1=="github.com/conduitio/conduit-connector-postgres"{print $2}')
-  pg_impl=$(git -C ../.. show "$ACKBYTES_IMPL_REF:go.mod" | awk '$1=="github.com/conduitio/conduit-connector-postgres"{print $2}')
-  if [ -z "$pg_ctl" ] || [ "$pg_ctl" != "$pg_impl" ]; then
-    echo "ACKBYTES_CONTROL_REF pins conduit-connector-postgres '${pg_ctl:-?}' and ACKBYTES_IMPL_REF pins '${pg_impl:-?}';" >&2
-    echo "the arms would measure the connector change too. Use the implementation's merge base as the control." >&2
-    exit 1
-  fi
+  ackbytes_connector_pair ../.. "$ACKBYTES_CONTROL_REF" "$ACKBYTES_IMPL_REF" || exit 1
 fi
 for spec in ${ACKBYTES_SPECS[@]+"${ACKBYTES_SPECS[@]}"}; do
   read -r img build patch _ <<<"$spec"
@@ -348,7 +342,7 @@ echo "==> recording environment"
     else
       phash="patches/$patch.patch sha256=$( (sha256sum "patches/$patch.patch" 2>/dev/null || shasum -a 256 "patches/$patch.patch") | awk '{print $1}')"
     fi
-    echo "ackbytes_image conduit-bench:$img build=$build ref=$ref patch=$phash expect_cap=$cap expect_flush_on_wait=$flush postgres_connector=$(git -C ../.. show "$ref:go.mod" 2>/dev/null | awk '$1=="github.com/conduitio/conduit-connector-postgres"{print $2}' || true) id=$(docker image inspect --format '{{.Id}}' "conduit-bench:$img" 2>/dev/null || echo unknown)"
+    echo "ackbytes_image conduit-bench:$img build=$build ref=$ref patch=$phash expect_cap=$cap expect_flush_on_wait=$flush postgres_connector=$(ackbytes_pg_version ../.. "$ref" || true) id=$(docker image inspect --format '{{.Id}}' "conduit-bench:$img" 2>/dev/null || echo unknown)"
   done
 } > "$OUT/environment.txt"
 

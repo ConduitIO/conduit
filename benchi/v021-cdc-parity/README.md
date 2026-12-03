@@ -409,9 +409,9 @@ patch, and builds `conduit-bench:ackbytes-<arm>` with that ref's own
 path are never touched, and a patched build's version string ends in `-dirty`.
 A patch that does not apply, or a ref that cannot be fetched, stops the run.
 So does a control and implementation pair whose `go.mod` pins two different
-Postgres connector versions: the design names `main` 78fbaf7f (connector
+Postgres connector versions: the design first named `main` 78fbaf7f (connector
 v0.24.0) as the control, but #3471 is on v0.24.1, so the control is #3471's
-merge base.
+merge base, 936a472c, and the design now says so.
 Each patch changes one line of `pkg/connector/source.go` from #3471: the
 `DefaultSourceAckBacklogBytes` constant (E) or the `ackFlushOnWait` accessor
 (F). 128 MiB has no patch, because it is arm D. `environment.txt` records each
@@ -434,14 +434,18 @@ round is NA. `ackbytes-gauge.csv` records each round's verdict.
 for each shape. An arm fails when its median throughput is more than 10% below
 its control's and that loss is more than twice the A/A floor, the control
 against its `-aa` twin, measured as bench-engine measures it. Fewer than three
-measured rounds, a missing twin, or an implementation round without a passing
-gauge check is "cannot resolve", and the script exits 2 rather than passing.
+measured rounds, a missing twin, an implementation round without a passing
+gauge check, a run whose `environment.txt` does not record `loader_rate 60000`,
+or a loss over 10% that is within twice the floor is "cannot resolve", and the
+script exits 2 rather than passing.
 E and F are reported against C and not gated. It exits 0 on pass, 1 on a
 regression and 2 when it cannot resolve.
 
 `TABLES` is one value per run, so A/B and C-F are separate runs.
-`CONDUIT_ENGINE=v2` is required. Offered load is the design's 60,000 records/s,
-which needs more than one loader writer.
+`CONDUIT_ENGINE=v2`, `LOADER_RATE=60000` (the design's offered load) and a
+`TABLES` that matches the arm names are required, and `run-aws.sh` refuses
+anything else before it provisions. 60,000 records/s needs more than one loader
+writer.
 
 ```bash
 # AWS, c6i.8xlarge. CONDUIT_REF must match this harness (it pins nothing the

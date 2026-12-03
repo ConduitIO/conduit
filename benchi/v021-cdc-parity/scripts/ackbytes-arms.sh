@@ -38,6 +38,12 @@
 # and the gauge check will hold the harness to the new value.
 ACKBYTES_DEFAULT_CAP=$((128 << 20))
 
+# The offered load the design defines arm A at (60,000 records/s). Below the
+# arms' capacity, B equals A by construction and the gate would call that a
+# pass, so every byte-cap arm refuses any other LOADER_RATE, and
+# scripts/ackbytes-gate.py refuses a run whose environment.txt records another.
+ACKBYTES_LOADER_RATE=60000
+
 # ackbytes_spec ARM — prints "<image> <build> <patch> <cap> <flush>" ('-' for none)
 # for a byte-cap arm; returns 1 for any other name, including a real arm letter
 # at a table count or -aa suffix the design does not run.
@@ -58,7 +64,8 @@ ackbytes_spec() {
 
 # ackbytes_check ARM... — every reason a byte-cap arm in the list cannot run, on
 # stderr; returns 1 if there is any. Arms that are not byte-cap arms are ignored.
-# Reads ACKBYTES_CONTROL_REF, ACKBYTES_IMPL_REF and CONDUIT_ENGINE.
+# Reads ACKBYTES_CONTROL_REF, ACKBYTES_IMPL_REF, CONDUIT_ENGINE, LOADER_RATE and
+# TABLES, so run-aws.sh can refuse all of it before it provisions anything.
 ackbytes_check() {
   local here arm spec build patch bad=0
   here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -69,6 +76,15 @@ ackbytes_check() {
       bad=1; continue
     fi
     read -r _ build patch _ <<<"$spec"
+    [[ $arm =~ -([0-9]+)t(-aa)?$ ]]
+    if [ "${BASH_REMATCH[1]}" != "${TABLES:-1}" ]; then
+      echo "$arm captures ${BASH_REMATCH[1]} tables, but TABLES=${TABLES:-1}; set TABLES=${BASH_REMATCH[1]}" >&2
+      bad=1
+    fi
+    if [ "${LOADER_RATE:-}" != "$ACKBYTES_LOADER_RATE" ]; then
+      echo "$arm is defined at LOADER_RATE=$ACKBYTES_LOADER_RATE offered (got '${LOADER_RATE:-<unset>}')" >&2
+      bad=1
+    fi
     local ref_var=ACKBYTES_CONTROL_REF
     [ "$build" = impl ] && ref_var=ACKBYTES_IMPL_REF
     if ! [[ ${!ref_var:-} =~ ^[0-9a-f]{40}$ ]]; then
@@ -87,6 +103,27 @@ ackbytes_check() {
   return "$bad"
 }
 
+# ackbytes_connector_pair REPO CONTROL_REF IMPL_REF — returns 1, with the reason
+# on stderr, when the two refs pin different conduit-connector-postgres versions
+# in REPO's go.mod, or either pins none. The arms must differ only by the byte
+# bound; the design's original control 78fbaf7f (v0.24.0) and #3471 (v0.24.1)
+# would have measured the connector bump as well. run.sh calls this before it
+# builds anything; scripts/test-ackbytes.sh tests it.
+ackbytes_pg_version() { # repo ref
+  git -C "$1" show "$2:go.mod" 2>/dev/null |
+    awk '$1=="github.com/conduitio/conduit-connector-postgres"{print $2}'
+}
+ackbytes_connector_pair() {
+  local ctl impl
+  ctl=$(ackbytes_pg_version "$1" "$2")
+  impl=$(ackbytes_pg_version "$1" "$3")
+  if [ -z "$ctl" ] || [ "$ctl" != "$impl" ]; then
+    echo "ACKBYTES_CONTROL_REF pins conduit-connector-postgres '${ctl:-?}' and ACKBYTES_IMPL_REF pins '${impl:-?}';" >&2
+    echo "the arms would measure the connector change too. Use the implementation's merge base as the control." >&2
+    return 1
+  fi
+}
+
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
   set -euo pipefail
   cmd=${1:-}
@@ -98,8 +135,11 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
     check)
       ackbytes_check "$@"
       ;;
+    connector-pair)
+      ackbytes_connector_pair "${1:-}" "${2:-}" "${3:-}"
+      ;;
     *)
-      echo "usage: $0 spec ARM | check ARM..." >&2
+      echo "usage: $0 spec ARM | check ARM... | connector-pair REPO CONTROL_REF IMPL_REF" >&2
       exit 1
       ;;
   esac

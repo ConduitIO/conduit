@@ -115,32 +115,76 @@ for bad in ackbytes-a-200t ackbytes-b-200t ackbytes-d-50t ackbytes-b-50t-aa ackb
   if spec "$bad" >/dev/null 2>&1; then fail "spec accepted $bad, which the design does not run"; fi
 done
 
-SHA_A=78fbaf7f0000000000000000000000000000000a
-SHA_B=935619c62acc1d094416914e58588e975de51289
-arms_check() { env -u ACKBYTES_CONTROL_REF -u ACKBYTES_IMPL_REF "$@"; }
-if ! arms_check CONDUIT_ENGINE=v2 ACKBYTES_CONTROL_REF=$SHA_A ACKBYTES_IMPL_REF=$SHA_B \
-     bash scripts/ackbytes-arms.sh check ackbytes-a-50t ackbytes-b-50t ackbytes-f-200t conduit 2>/dev/null; then
-  fail "check refused a valid arm list"
-fi
-if arms_check CONDUIT_ENGINE=v2 ACKBYTES_CONTROL_REF=78fbaf7f ACKBYTES_IMPL_REF=$SHA_B \
-   bash scripts/ackbytes-arms.sh check ackbytes-a-50t 2>/dev/null; then
+# Format-only SHAs: `check` never resolves them. The real refs move (#3471's
+# head is not final), so no test here pins one.
+SHA_A=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+SHA_B=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+# arms_check [VAR=value...] ARM... — `check` with a valid baseline environment
+# (v2, both refs, the design's 60,000 offered, TABLES from the caller), where any
+# VAR=value given overrides it. Nothing inherited from the caller leaks in.
+arms_check() {
+  local envs=(CONDUIT_ENGINE=v2 "ACKBYTES_CONTROL_REF=$SHA_A" "ACKBYTES_IMPL_REF=$SHA_B" LOADER_RATE=60000)
+  while [[ ${1:-} == *=* ]]; do envs+=("$1"); shift; done
+  env -u ACKBYTES_CONTROL_REF -u ACKBYTES_IMPL_REF -u LOADER_RATE -u TABLES -u CONDUIT_ENGINE \
+    "${envs[@]}" bash scripts/ackbytes-arms.sh check "$@" 2>/dev/null
+}
+arms_check TABLES=50 ackbytes-a-50t ackbytes-a-50t-aa ackbytes-b-50t ackbytes-kafka-b-50t conduit-50t ||
+  fail "check refused a valid 50-table arm list"
+arms_check TABLES=200 ackbytes-c-200t ackbytes-d-200t ackbytes-e64-200t ackbytes-kafka-f-200t ||
+  fail "check refused a valid 200-table arm list"
+arms_check TABLES=50 ACKBYTES_CONTROL_REF=78fbaf7f ackbytes-a-50t &&
   fail "check accepted an abbreviated control SHA"
-fi
-if arms_check CONDUIT_ENGINE=v2 ACKBYTES_CONTROL_REF=$SHA_A \
-   bash scripts/ackbytes-arms.sh check ackbytes-d-200t 2>/dev/null; then
+arms_check TABLES=200 ACKBYTES_IMPL_REF= ackbytes-d-200t &&
   fail "check accepted an implementation arm with no ACKBYTES_IMPL_REF"
-fi
-if arms_check CONDUIT_ENGINE=v2 ACKBYTES_CONTROL_REF=$SHA_A ACKBYTES_IMPL_REF=main \
-   bash scripts/ackbytes-arms.sh check ackbytes-d-200t 2>/dev/null; then
+arms_check TABLES=200 ACKBYTES_IMPL_REF=main ackbytes-d-200t &&
   fail "check accepted a branch name for ACKBYTES_IMPL_REF"
-fi
-if arms_check CONDUIT_ENGINE=classic ACKBYTES_CONTROL_REF=$SHA_A ACKBYTES_IMPL_REF=$SHA_B \
-   bash scripts/ackbytes-arms.sh check ackbytes-b-50t 2>/dev/null; then
+arms_check TABLES=50 CONDUIT_ENGINE=classic ackbytes-b-50t &&
   fail "check accepted the classic engine"
-fi
-if ! arms_check CONDUIT_ENGINE=classic bash scripts/ackbytes-arms.sh check conduit connect 2>/dev/null; then
+# Offered load: the arms are defined at 60,000 records/s. run-aws.sh defaults
+# LOADER_RATE to 20000 before it calls check, so a forgotten export is refused
+# before an instance is paid for.
+arms_check TABLES=50 LOADER_RATE=20000 ackbytes-a-50t &&
+  fail "check accepted LOADER_RATE=20000 (the harness default)"
+arms_check TABLES=50 LOADER_RATE= ackbytes-b-50t &&
+  fail "check accepted an unset LOADER_RATE"
+# TABLES: refused before provisioning, not only on the instance by run.sh.
+arms_check TABLES=50 ackbytes-d-200t &&
+  fail "check accepted ackbytes-d-200t at TABLES=50"
+arms_check TABLES=200 ackbytes-kafka-a-50t-aa &&
+  fail "check accepted ackbytes-kafka-a-50t-aa at TABLES=200"
+arms_check TABLES=50 ackbytes-a-50t ackbytes-c-200t &&
+  fail "check accepted a 50- and a 200-table arm in one run"
+env -u ACKBYTES_CONTROL_REF -u ACKBYTES_IMPL_REF -u LOADER_RATE -u TABLES CONDUIT_ENGINE=classic \
+  bash scripts/ackbytes-arms.sh check conduit connect 2>/dev/null ||
   fail "check refused a run with no byte-cap arm"
-fi
+
+# The connector-version guard: a control and implementation pair that pin two
+# different conduit-connector-postgres versions must be refused, because A/B
+# would then measure the connector change too. Two commits in a throwaway repo.
+gm=$(mktemp -d)
+git init -q "$gm"
+mkgomod() {
+  printf 'module x\n\nrequire (\n\tgithub.com/conduitio/conduit-connector-postgres %s\n)\n' "$1" > "$gm/go.mod"
+  git -C "$gm" add go.mod
+  git -C "$gm" -c user.name=t -c user.email=t@t commit -q -m "$1"
+  git -C "$gm" rev-parse HEAD
+}
+v0240=$(mkgomod v0.24.0)
+v0241=$(mkgomod v0.24.1)
+printf 'module x\n' > "$gm/go.mod"
+git -C "$gm" add go.mod
+git -C "$gm" -c user.name=t -c user.email=t@t commit -q -m none
+none=$(git -C "$gm" rev-parse HEAD)
+pair() { bash scripts/ackbytes-arms.sh connector-pair "$gm" "$1" "$2" 2>/dev/null; }
+pair "$v0241" "$v0241" || fail "connector-pair refused two refs on the same connector"
+pair "$v0240" "$v0241" && fail "connector-pair accepted v0.24.0 against v0.24.1 (the design's 78fbaf7f against #3471)"
+pair "$none" "$none" && fail "connector-pair accepted refs that pin no Postgres connector"
+pair "$v0241" "$none" && fail "connector-pair accepted an implementation that pins no Postgres connector"
+rm -rf "$gm"
+# ...and run.sh must call it, unconditionally once both refs are set, and stop
+# on a refusal.
+grep -qxF '  ackbytes_connector_pair ../.. "$ACKBYTES_CONTROL_REF" "$ACKBYTES_IMPL_REF" || exit 1' run.sh ||
+  fail "run.sh does not stop on ackbytes_connector_pair"
 
 # -- 3. the patches -------------------------------------------------------------
 # want_patch <patch> <removed line> <added line>
@@ -165,10 +209,13 @@ for p in patches/*; do
   case "${p#patches/}" in e64.patch|e256.patch|e512.patch|f.patch) ;; *) fail "patches/ holds $p, which no arm applies" ;; esac
 done
 
-# Against #3471 itself, when this clone has it (CI's shallow checkout does not;
-# run.sh applies with --check on every build regardless, and stops on failure).
-IMPL=${ACKBYTES_TEST_IMPL_REF:-$SHA_B}
-if git -C ../.. cat-file -e "$IMPL^{commit}" 2>/dev/null; then
+# Against #3471 itself, on request: ACKBYTES_TEST_IMPL_REF=<its head> (#3471's
+# head moves, so no ref is pinned here, and CI's shallow checkout has none).
+# run.sh applies with --check on every build regardless, and stops on failure.
+IMPL=${ACKBYTES_TEST_IMPL_REF:-}
+if [ -z "$IMPL" ]; then
+  echo "skip: ACKBYTES_TEST_IMPL_REF unset, so the patches were not applied to #3471"
+elif git -C ../.. cat-file -e "$IMPL^{commit}" 2>/dev/null; then
   tmp=$(mktemp -d)
   trap 'rm -rf "$tmp" "$FAILS"' EXIT
   here=$PWD
@@ -182,7 +229,7 @@ if git -C ../.. cat-file -e "$IMPL^{commit}" 2>/dev/null; then
   done
   echo "patches apply to $IMPL"
 else
-  echo "skip: $IMPL is not in this clone, so the patches were not applied to it"
+  fail "ACKBYTES_TEST_IMPL_REF=$IMPL is not in this clone"
 fi
 
 # -- 4. bench.yml and run.sh agree with the arm list ----------------------------
@@ -247,6 +294,50 @@ for m in bad:
     print("FAIL: " + m, file=sys.stderr)
 sys.exit(1 if bad else 0)
 PY
+
+# -- 5. the gauge-check hook itself --------------------------------------------
+# bench.yml's hook text, run as benchi runs it (sh -c), with a stub wget serving
+# a fixture and the wait shortened. Its exit code and the verdict it prints must
+# agree: run.sh records the printed verdict, benchi acts on the exit code.
+hk=$(mktemp -d)
+python3 -c '
+import sys, yaml
+d = yaml.safe_load(open("bench.yml"))
+h = [h for h in d["tests"][0]["steps"]["post-tool"] if h["name"] == "ackbytes-gauge-check"][0]
+sys.stdout.write(h["run"])' > "$hk/hook.sh"
+grep -q -- '-ge 180' "$hk/hook.sh" || fail "the gauge-check hook no longer waits 180 polls; update this test"
+sed -i.bak -e "s|/ackbytes/gauge-check.sh|$PWD/scripts/ackbytes-gauge-check.sh|" -e 's/-ge 180/-ge 2/' "$hk/hook.sh"
+# The stub serves metrics.late from its LATE-th call on, and metrics before it,
+# so a source that opens only at the final scrape can be modelled.
+cat > "$hk/wget" <<EOF
+#!/bin/sh
+n=\$(( \$(cat "$hk/calls" 2>/dev/null || echo 0) + 1 ))
+echo "\$n" > "$hk/calls"
+if [ -f "$hk/metrics.late" ] && [ "\$n" -ge "\${LATE:-999}" ]; then cat "$hk/metrics.late"; else cat "$hk/metrics"; fi
+EOF
+chmod +x "$hk/wget"
+# run_hook <fixture> <cap> [late fixture] — prints "<exit> <verdict>"
+run_hook() {
+  local out rc
+  rm -f "$hk/calls" "$hk/metrics.late"
+  printf '%s' "$1" > "$hk/metrics"
+  [ -z "${3:-}" ] || printf '%s' "$3" > "$hk/metrics.late"
+  out=$(PATH="$hk:$PATH" ACKBYTES_EXPECT_CAP=$2 ACKBYTES_EXPECT_FLUSH=1 ACKBYTES_EXPECT_SOURCES=1 \
+        sh -c "$(cat "$hk/hook.sh")" 2>&1) && rc=0 || rc=$?
+  echo "$rc $(printf '%s\n' "$out" | grep -oE 'ACKBYTES_GAUGE_VERDICT=[a-z]+' | tail -1 | cut -d= -f2)"
+}
+[ "$(run_hook "$(gauge 1.34217728e+08 1)" "$MIB128")" = "0 pass" ] ||
+  fail "hook: a matching scrape did not exit 0 with pass"
+[ "$(run_hook "$(gauge 1.34217728e+08 1)" 67108864)" = "1 fail" ] ||
+  fail "hook: a mismatching scrape did not exit 1 with fail"
+[ "$(run_hook "$(noise)" "$MIB128")" = "1 fail" ] ||
+  fail "hook: no series after the wait did not exit 1 with fail"
+# The source opens only by the final scrape (the third call: two polls, then
+# final). A pass there must exit 0; it used to print pass and exit 1, so run.sh
+# recorded `pass` for a round benchi voided.
+[ "$(LATE=3 run_hook "$(noise)" "$MIB128" "$(gauge 1.34217728e+08 1)")" = "0 pass" ] ||
+  fail "hook: a pass at the final scrape did not exit 0 (verdict and exit disagree)"
+rm -rf "$hk"
 
 fails=$(wc -l < "$FAILS" | tr -d ' ')
 if [ "$fails" -gt 0 ]; then

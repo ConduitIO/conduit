@@ -18,9 +18,12 @@ measured on the control and its -aa twin in the same session, the way
 median distance from the control's median and the control's own half-range.
 
 FAIL CLOSED. The gate cannot resolve, and exits 2, when a compared arm has fewer
-than MIN_ROUNDS measured rounds, when the control's -aa twin is missing, or when
-any implementation round in the results lacks a `pass` from the gauge check
-(ackbytes-gauge.csv; rules 1-4 of the design). A round without a passing gauge
+than MIN_ROUNDS measured rounds, when the control's -aa twin is missing, when a
+run directory's environment.txt does not record loader_rate 60000 (the design's
+offered load), when a loss over 10% is within twice the A/A floor (the gate
+cannot tell it from noise, and the design's decision rule turns on exactly that
+loss), or when any implementation round in the results lacks a `pass` from the
+gauge check (ackbytes-gauge.csv; rules 1-4 of the design). A round without a passing gauge
 check is not known to have run the build the arm names, so it cannot count for
 or against the implementation. "Cannot resolve" is not a pass here: this gate
 exists to decide a default, and no comparison decides nothing.
@@ -42,6 +45,9 @@ from summarize import load  # noqa: E402
 REGRESSION_THRESHOLD = 0.10
 FLOOR_FACTOR = 2.0
 MIN_ROUNDS = 3
+# The design's offered load for every arm (scripts/ackbytes-arms.sh refuses any
+# other before a run; this re-checks what environment.txt says was run).
+LOADER_RATE = 60000
 
 # (name, implementation arm, control arm). The control's twin is control + "-aa".
 GATED = [
@@ -80,6 +86,26 @@ def run_labels(dirs):
             for r in csv.DictReader(f):
                 if not r["label"].startswith("warmup"):
                     out.setdefault(r["tool"], []).append(r["label"])
+    return out
+
+
+def offered_load_problems(dirs):
+    """Every run directory must record the design's offered load. Below the
+    arms' capacity B equals A by construction, so a pass would mean nothing."""
+    out = []
+    for d in dirs:
+        rate = None
+        try:
+            with open(os.path.join(d, "environment.txt")) as f:
+                for line in f:
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[0] == "loader_rate":
+                        rate = parts[1]
+        except OSError:
+            pass
+        if rate != str(LOADER_RATE):
+            out.append("%s offered loader_rate %s, the design's arms are defined at %d"
+                       % (d, rate or "<not recorded>", LOADER_RATE))
     return out
 
 
@@ -126,6 +152,7 @@ def main(dirs):
         rates.setdefault(r["tool"], []).append(r["rate"])
     labels = run_labels(dirs)
     verdicts = gauge_verdicts(dirs)
+    load_problems = offered_load_problems(dirs)
 
     failed, unresolved, evaluated = [], [], 0
     print("## Byte-cap gate: implementation vs `main` control (>%s loss beyond %gx the A/A floor fails)"
@@ -146,6 +173,7 @@ def main(dirs):
                 reasons.append("%s has %d measured rounds, the gate needs %d"
                                % (t, len(rates.get(t, [])), MIN_ROUNDS))
         reasons += gauge_problems(impl, labels, verdicts)
+        reasons += load_problems
         floor = None
         if not reasons:
             floor = noise_floor(rates[ctl], rates[twin])
@@ -164,13 +192,18 @@ def main(dirs):
             print("- **FAIL**: %s loses %s against %s, beyond %gx the A/A floor" % (
                 impl, pct(-delta), ctl, FLOOR_FACTOR))
             failed.append(name)
+        elif delta < -REGRESSION_THRESHOLD:
+            # A loss over the threshold that the floor cannot tell from noise is
+            # exactly the case the design's decision rule turns on ("D loses
+            # more than 10% against C"). Calling it a pass would decide the
+            # default on noise, so it is unresolved, not passed.
+            print("- **cannot resolve**: %s loses %s against %s, but twice the A/A floor (%s) "
+                  "covers it; a %s loss needs a floor under %s" % (
+                      impl, pct(-delta), ctl, pct(FLOOR_FACTOR * floor), pct(-delta),
+                      pct(-delta / FLOOR_FACTOR)))
+            unresolved.append(name)
         else:
             print("- pass")
-            if FLOOR_FACTOR * floor >= REGRESSION_THRESHOLD:
-                print("- note: the A/A floor (%s) is too high to resolve a %s loss in this session; "
-                      "a %s loss needs a floor under %s" % (
-                          pct(floor), pct(REGRESSION_THRESHOLD), pct(REGRESSION_THRESHOLD),
-                          pct(REGRESSION_THRESHOLD / FLOOR_FACTOR)))
         print()
 
     reported = [(n, a, c) for n, a, c in REPORTED if a in labels]
