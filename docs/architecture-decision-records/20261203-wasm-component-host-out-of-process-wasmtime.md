@@ -9,7 +9,15 @@ stands unchanged.
 When Conduit runs WebAssembly components (WIT/component-model processors first, WASM connectors later), it runs
 them in **a separate host process built on wasmtime**, launched by the engine as a standalone plugin over the same
 go-plugin/gRPC mechanism standalone connectors already use. The engine binary stays pure Go with no CGO. The
-existing processor ABI v1 (core WASM + WASI Preview 1 on wazero, in-process) is unchanged and is not deprecated.
+existing processor ABI v1 (core WASM + WASI Preview 1 on wazero, in-process) is unchanged and is not deprecated by
+this ADR; its eventual deprecation follows the dual-ABI plan in the
+[parity design](../design-documents/20261008-sdk-parity-and-open-plugin-protocol.md) (§1, "Migrating the custom
+wasip1 ABI to WIT", step 4).
+
+This is **not** free for the engine. The host is effectively a new plugin kind, and Decision 3 adds a new
+engine-to-plugin contract on the egress boundary. Both are public contracts and need the explicit versioning
+discussion with DeVaris listed under [Contracts this ADR introduces](#contracts-this-adr-introduces) before any
+implementation.
 
 This **supersedes ADR 20260722 in part**:
 
@@ -51,7 +59,8 @@ surface is scheduled (the processor spec "protobuf + WIT", v0.24).
   | jsonset / 100 | 15.4 ms | 71.0 ms | 4.6x |
 
   DeVaris waived the regression rule for standalone WASM processors on that PR, and "wazero v1.12.0 has no cheaper
-  interrupt". The benchmark is `pkg/plugin/processor/standalone/bench_closeondone_test.go`. This is the per-call
+  interrupt". The measurement is in #3487's description; the benchmark it ran,
+  `pkg/plugin/processor/standalone/bench_closeondone_test.go`, landed on `main` with #2996. This is the per-call
   price of running untrusted guest code in-process on a pure-Go runtime today, and it applies to any future
   in-process wazero host for components as much as to ABI v1.
 
@@ -122,21 +131,27 @@ surface is scheduled (the processor spec "protobuf + WIT", v0.24).
    written in Rust on the `wasmtime` crate, pinned to a wasmtime LTS release (v48 today, moving to the next LTS
    within its 24-month window). The engine launches it like any standalone plugin, one host process per plugin
    instance, over go-plugin. To the engine it is a gRPC plugin: it serves `conduit-connector-protocol` v3 for
-   component connectors and `processor/v2` for component processors. It loads one `.wasm` component and adapts
+   component connectors and `processor/v2` for component processors. **`processor/v2` does not exist yet**; it is
+   the v0.24 gRPC processor runtime planned in the parity design, and component processors depend on it landing
+   first. It loads one `.wasm` component and adapts
    between the gRPC service and the component's WIT world.
 2. **The engine never links a WASM runtime other than wazero.** No `wasmtime-go`, no CGO, no second in-process
    runtime. ABI v1 processors keep running on wazero in-process exactly as today.
 3. **The host has no ambient authority.** No preopened directories, no sockets, no environment beyond what the
    engine passes. Network access from a guest (`wasi:http`, `wasi:sockets`) is implemented in the host by calling
-   back to an engine-served gRPC service, the way connectors reach `CONDUIT_CONNECTOR_UTILITIES_GRPC_TARGET`.
-   The egress policy is enforced once, in Go, in the engine.
+   back to a **new** engine-served gRPC egress service (see [Contracts](#contracts-this-adr-introduces)); nothing
+   like it exists today. `conduit-connector-protocol` `proto/connutils/v1` has only `SchemaService`
+   (`CreateSchema`, `GetSchema`), and ABI v1's `http_request` is a wazero host import, not gRPC. The policy behind
+   the new service is the existing Go egress policy (allowlist, dial-time IP guard, no proxy, redirect suppression,
+   timeout, size cap, host-injected credentials), enforced once, in the engine.
 4. **Interruption uses wasmtime epochs**, not fuel. Each call into the guest runs under an epoch deadline derived
    from the engine's timeout (`sdk.process.timeout` for processors). A trapped or timed-out guest makes the host
    return a coded error, and the engine treats it as it treats `processor.timeout` after #3487.
 5. **WIT worlds target WASI 0.3.** Connector worlds use `stream<T>` for records and acks and `future<T>` for
    lifecycle calls, so the bidirectional streaming that ADR 20260722 found too hard to hand-roll over core WASM is
    expressed directly. A WASI 0.2-only toolchain is not a supported guest.
-6. **Order of adoption.** WIT/component-model processors first, with the `processor/v2` gRPC runtime in v0.24.
+6. **Order of adoption.** WIT/component-model processors first, after the `processor/v2` gRPC runtime (v0.24,
+   future work).
    Component connectors are not scheduled; they need their own design doc and a named user before any work starts
    (CLAUDE.md, no speculative generality). This ADR picks their host so that the processor work does not choose
    one by accident.
@@ -158,13 +173,59 @@ surface is scheduled (the processor spec "protobuf + WIT", v0.24).
 | **A. wazero core modules, extend ABI v1 to connectors** | Pure Go, in-process. Connectors would need a hand-rolled async ack stream over shared memory, the thing ADR 20260722 rejected. A private ABI that only Conduit SDKs speak; no WIT, no WASI 0.3. | Per-call interrupt cost 2.9x-4.8x today (#3487), no cheaper interrupt in wazero v1.12.0. | Low runtime risk (wazero is mature), high protocol cost: every SDK reimplements the ABI by hand. |
 | **B. Component model in-process on wazero via wacogo or gravity** | Pure Go and WIT-native in principle. Neither covers `async`/`stream`/`future`, so WASI 0.3 connector worlds cannot be expressed. | Same interrupt cost as A, plus canonical-ABI lifting in Go. | Pre-release, no tags, one or two maintainers each. Conduit would be the production adopter. |
 | **C. wasmtime-go in-process** | Full component model and epochs, but CGO in the engine breaks the static-binary, no-CGO rule. Component calls with composite values and host functions are still open PRs (#283, #290, #291). | Best possible: no IPC, cheap epoch interrupt. | CGO cross-compilation for every release target; a monthly wasmtime major to track through Go bindings. |
-| **D. wasmtime out of process (chosen)** | Full component model and WASI 0.3 on the reference implementation. Engine stays pure Go. Reuses go-plugin, the connector protocol and the v0.24 `processor/v2` service, so the engine adds no new host code. | One gRPC round trip per batch, which is the same cost the gRPC processor runtime pays; epoch interrupt instead of close-on-done. Not measured yet: Decision 7 gates it. | One Rust binary on a wasmtime LTS; the WIT-to-gRPC adapter is the code we own. |
+| **D. wasmtime out of process (chosen)** | Full component model and WASI 0.3 on the reference implementation. Engine stays pure Go. Reuses go-plugin, the connector protocol and the planned (not yet built) `processor/v2` service. New engine work: component detection, host discovery and launch, and a new egress service (see Contracts). | One gRPC round trip per batch, which is the same cost the gRPC processor runtime pays; epoch interrupt instead of close-on-done. Not measured yet: Decision 7 gates it. | One Rust binary on a wasmtime LTS, the WIT-to-gRPC adapter, a new egress contract, and engine code for a new plugin kind. |
 | **E. Wait** (ADR 20260722 as is) | Nothing ships; WIT processors in the roadmap stay blocked indefinitely on wazero, which says no for five or more years. | n/a | None now; the decision recurs every release. |
 
 D wins on fit and maintenance. It loses to C on raw latency, and that loss is bounded: D's per-batch cost is the
 cost of the gRPC processor runtime the project is building anyway, and C's advantage is bought with CGO, which the
 project has ruled out for the engine. A and B lose because neither can express the streaming connector world, and
 both still pay wazero's interrupt cost.
+
+## Contracts this ADR introduces
+
+The host is a new plugin kind, and these are new public contracts. CLAUDE.md requires an explicit versioning
+discussion for changes to the plugin protocols; this ADR does not settle any of the items below. Each is listed so
+the discussion with DeVaris decides it, and the host design doc records the outcome.
+
+### 1. Guest egress service (new, on the egress boundary)
+
+A gRPC service the engine serves to a component host, so that `wasi:http` (and later `wasi:sockets`, if ever
+allowed) inside a guest becomes a call the engine performs under the Go egress policy. Shape proposed for
+discussion: `EgressService.HTTPRequest(HTTPRequest) returns (HTTPResponse)`, reusing the request/response messages
+and error reasons of `procutils/v1` `http.proto` so ABI v1 and component guests see identical behaviour. Streaming
+bodies are out of scope until a guest needs them.
+
+To decide:
+
+- where it lives: a new `connutils/v2` package, a new `egress/v1` package in `conduit-connector-protocol`, or the
+  planned `conduit-plugin-spec` repository;
+- how it is versioned and negotiated (a new go-plugin app protocol version for the host, a capability in
+  `Specify`, or an env var such as `CONDUIT_EGRESS_GRPC_TARGET` whose absence means "no egress");
+- how the engine binds a call to the plugin instance whose policy applies (per-instance target and token, as the
+  connector-utilities service does with its context metadata) so one host cannot use another's allowlist;
+- that a host that cannot reach the service fails the guest's call with the existing `ErrorCodeHTTPEgressDisabled`
+  reason, never by opening its own socket (fail closed).
+
+### 2. Component plugin kind (new engine code)
+
+- **Detection.** The engine must tell a component from an ABI v1 core module before choosing a runtime. A
+  component binary has a different preamble from a core module (the layer field of the WebAssembly binary header),
+  so detection is a header read, not a guess. The parity design's `abi: wasip1-v1 | component` field in
+  `conduit processor-plugins describe --json` reports it. An unknown preamble is a coded refusal at install.
+- **Host discovery.** Where the engine finds `conduit-wasm-host`: next to the `conduit` binary, on `PATH`, or at a
+  configured path. A missing host is a coded error at pipeline start naming the binary and the fix; the engine
+  never falls back to wazero for a component and never skips the processor.
+- **Shipping.** In the release archive beside `conduit`, as a separate artifact per platform, in the Docker image,
+  or a combination. This also decides whether the host version is locked to the engine version.
+- **Launch.** go-plugin `exec` of the host with the component path (or its bytes over a pipe) and the instance's
+  config; one process per plugin instance; the same handshake, health and `GRPCController.Shutdown` handling as
+  standalone connectors.
+- **Version skew.** How engine and host versions are negotiated, and which WIT world versions a host supports.
+
+### 3. WIT worlds
+
+The connector and processor WIT worlds are themselves a contract. They are published with the `processor/v2`
+protobuf spec (ROADMAP v0.24) and follow the same deprecation policy; this ADR fixes only that they target WASI 0.3.
 
 ## Consequences
 
@@ -190,6 +251,9 @@ both still pay wazero's interrupt cost.
 - **Docs to update on acceptance:** ROADMAP.md (the v0.23 ADR item and the v0.24 "Processor protocol spec
   (protobuf + WIT)" item point here); `docs/design-documents/20261008-sdk-parity-and-open-plugin-protocol.md`
   ("the chosen component host").
+- **New engine work**, not zero: the component plugin kind (detection, discovery, launch), the egress service and
+  its per-instance binding, and the release packaging of a second binary. None of it starts before the
+  contracts above are decided.
 - Risk tier of the host implementation: Tier 1 (it sits on the record path and the egress boundary). Design doc,
   failure-mode analysis and DeVaris' sign-off are required on that PR.
 

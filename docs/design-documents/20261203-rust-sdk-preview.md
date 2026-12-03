@@ -90,7 +90,7 @@ does not depend on it.
 | Config struct derive producing the parameter spec and validations (`config.v1.Parameter` parity) | Schema extraction/encoding middleware (`sdk.schema.*`); records cross without schema metadata — see Decisions |
 | Source read loop with bounded buffering, ordered acks, `Stop` returning the exact last position | SDK-side destination re-batching (`sdk.batch.size`/`delay`); the engine already batches |
 | Destination write loop declaring `ordered_acks`, partial-batch results | Connector-utilities schema service client (follows schema middleware) |
-| `Processor` trait on ABI v1 for `wasm32-wasip1`; `http_request`, `create_schema`, `get_schema` bindings | Component-model processors (ADR 20261203, v0.24+); gRPC `processor/v2` processors (v0.24 runtime, Rust within one minor) |
+| `Processor` trait on ABI v1 for `wasm32-wasip1`; `http_request`, `create_schema`, `get_schema` bindings | Component-model processors (ADR 20261203, v0.24+); gRPC `processor/v2` processors (future work: the runtime does not exist yet, planned v0.24; Rust within one minor of it) |
 | `conduit connector new --lang rust` and `conduit processor new --lang rust` | Processor state API (v0.25, all languages at once) |
 | Go acceptance suite v2 over the wire for connectors; e2e for processors | Rust embedded client (separate roadmap item) |
 | crates.io releases at `0.x`, per-platform connector binaries in the template's release workflow | `1.0` / GA (criteria below) |
@@ -203,8 +203,12 @@ parses; Phase 0 verifies the exact format against a running Conduit and cites it
 
 1. **Seam in `conduit-connector-sdk` (Go, Tier 2).** Add a driver option that obtains `pconnector.SourcePlugin` and
    `pconnector.DestinationPlugin` from `pconnector/client` by launching a binary, instead of wrapping an in-process
-   `sdk.Connector`. The cases, IDs, claims and the JSON report are unchanged; the report records the transport as
-   `standalone`. This is the runner section 5 of the acceptance v2 design left unbuilt.
+   `sdk.Connector` (`AcceptanceTestDriver.Connector()` with `NewSourcePlugin`/`NewDestinationPlugin`, as
+   `acceptance_v2_harness.go` does today). The cases, IDs and claims are unchanged. The report gains a `transport`
+   field (`in_process` or `standalone`). That changes the report format, so it may need a suite revision bump: if
+   the report schema is part of the revision's pinned content, it is at least a minor revision on top of the
+   unreleased 2.0.1, decided in the seam PR with the `conduit-connector-sdk` maintainers, not assumed. This is the
+   runner section 5 of the acceptance v2 design left unbuilt.
 2. **A runner command** in the same repository, `cmd/acceptance-runner`, taking a fixture file: the binary,
    source and destination configs pointing at the same system (the `ConfigurableAcceptanceTestDriver` round trip),
    and the capability claims. It runs `AcceptanceTestV2` and writes the report. Because the connector is a real
@@ -312,6 +316,8 @@ the repository is outside the engine.
 | `Stop` returns a position that is not the last one sent | Records after it dropped (invariant 3) | On `Stop` the reader stops, the bounded buffer is drained into the stream, and `Stop` returns the position of the last record actually sent; if nothing was sent, an empty position | acceptance v2 graceful-stop case; kitchen-sink with records buffered at stop |
 | Unbounded memory under a slow consumer | OOM, then replay | Reader → stream channel is bounded (capacity = max read size); `read` is not called while it is full; h2 flow control pushes back to the engine. Destination reads the next request only when the writer is free | kitchen-sink with engine stalled reads (parity backpressure scenario) |
 | Slow `ack` in the connector | Throughput, not loss | The engine's ack backlog bound throttles the pipeline to the ack rate. The SDK docs say `ack` must be cheap (record the position; commit upstream asynchronously in order) | benchmark in the repo, reported not gated in the preview |
+| `SourceReader::read` returns an error (not `backoff_retry`) | Invariant 3 (records already sent must not be lost), invariant 1 | The reader stops; records already in the bounded buffer are still sent, then the Run stream ends with the coded error. The acker keeps running until the stream ends, so acks for records Conduit already received are delivered; after the stream ends no further `ack` is called. Unacked records are not durable and are replayed from the last acked position on restart. A later `Stop` returns the position of the last record actually sent, or empty if none was. `backoff_retry` is not an error: the SDK sleeps and calls `read` again | kitchen-sink "fail at record k"; acceptance v2 replay case |
+| `SourceAcker::ack` returns an error | Invariants 1, 2 (the connector's committed position must never pass what failed to commit) | The SDK stops calling `ack` (later positions are not acked out of order past the failure), ends the Run stream with the coded error, and stops the reader. The position whose `ack` failed and every later one count as unacked; the engine treats the stream end as a negative ack for them, and they are redelivered after restart. `Stop` after this returns the last position sent, as above | kitchen-sink "fail ack at k"; acceptance v2 crash and replay cases |
 | Process killed (SIGKILL) at any instant | Invariants 2, 3, 7 | The SDK keeps no state across restarts; recovery is `open(last acked position)`. Correct resume is the author's job; the runner's real SIGKILL cases are what checks it | acceptance v2 crash and replay cases over the wire |
 | Connector code panics in a task | Hung stream or silent stop | The task boundary turns a panic into a `plugin.panic` status that ends the Run stream; the plugin refuses further calls, so the engine nacks and replays | unit test per trait method |
 | Shutdown hangs on user code | Conduit's stop hangs (go-plugin `Shutdown` has no deadline) | Bounded drain from the 2026-07-22 design §2.5: the controller's `Shutdown` returns within a fixed budget whatever user code does | test with a `write` that never returns |
