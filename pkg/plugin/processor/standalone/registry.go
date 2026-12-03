@@ -44,9 +44,10 @@ import (
 // outside this module. Production always gets wazero's default engine.
 //
 // closeOnContextDone enables wazero's close-on-context-done, which lets a stuck
-// or spinning guest be killed but slows the record path (see wasmengine.New for
-// the measurement), so the live Registry passes false and only the throwaway
-// install-time runtime passes true.
+// or spinning guest be killed. It slows guest code (see wasmengine.New for the
+// measurement). Both the live Registry and the install-time runtime pass true:
+// without it a Process timeout could only stop waiting for a guest in a CPU
+// loop, and the guest would keep a core until Conduit exits (#2998, #3001).
 func newRuntime(ctx context.Context, closeOnContextDone bool) wazero.Runtime {
 	return wasmengine.New(ctx, closeOnContextDone)
 }
@@ -104,8 +105,9 @@ func NewRegistry(logger log.CtxLogger, pluginDir string, schemaService pprocutil
 		}
 	}
 
-	// we are using the wasm compiler, context is not used
-	runtime := newRuntime(ctx, false)
+	// Close-on-context-done is on so a guest that hangs inside Process can be
+	// terminated, not just abandoned (see wasmProcessor.processTimedOut).
+	runtime := newRuntime(ctx, true)
 	// TODO close runtime on shutdown
 
 	_, err := wasi_snapshot_preview1.Instantiate(ctx, runtime)

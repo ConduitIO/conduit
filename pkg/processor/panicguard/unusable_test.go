@@ -1,0 +1,62 @@
+// Copyright © 2026 Meroxa, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package panicguard
+
+import (
+	"testing"
+
+	"github.com/conduitio/conduit-commons/opencdc"
+	sdk "github.com/conduitio/conduit-processor-sdk"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
+	"github.com/matryer/is"
+	"google.golang.org/grpc/codes"
+)
+
+func TestUnusable(t *testing.T) {
+	other := conduiterr.Register("panicguard_test.other", codes.Internal)
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"plain error", cerrors.New("boom"), false},
+		{"other code", conduiterr.New(other, "x"), false},
+		{"panic", conduiterr.New(CodeProcessorPanic, "x"), true},
+		{"timeout", conduiterr.New(CodeProcessorTimeout, "x"), true},
+		{"wrapped timeout", cerrors.Errorf("wrapped: %w", conduiterr.New(CodeProcessorTimeout, "x")), true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			is.New(t).Equal(Unusable(tc.err), tc.want)
+		})
+	}
+}
+
+func TestUnusableResult(t *testing.T) {
+	is := is.New(t)
+	timeout := conduiterr.New(CodeProcessorTimeout, "x")
+
+	is.NoErr(UnusableResult(nil))
+	is.NoErr(UnusableResult([]sdk.ProcessedRecord{
+		sdk.SingleRecord(opencdc.Record{}),
+		sdk.ErrorRecord{Error: cerrors.New("a bad record")}, // an ordinary record error stays per record
+	}))
+	is.Equal(UnusableResult([]sdk.ProcessedRecord{
+		sdk.SingleRecord(opencdc.Record{}),
+		sdk.ErrorRecord{Error: timeout},
+	}), error(timeout))
+}

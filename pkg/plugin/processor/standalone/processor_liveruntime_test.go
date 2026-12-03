@@ -29,15 +29,29 @@ import (
 	"github.com/tetratelabs/wazero/imports/wasi_snapshot_preview1"
 )
 
-// newLiveProcessor builds a wasmProcessor on a runtime configured like the LIVE
-// record-path one (newRuntime(ctx, false): no close-on-context-done), whereas the
-// suite's shared TestRuntime has it on.
+// newLiveProcessor builds a wasmProcessor on a runtime WITHOUT close-on-context-
+// done, which is no longer what the live record path uses (see
+// newProductionProcessor) but is the only way to reach the outside-close fallback
+// in kill, which a runtime that has it never needs.
 func newLiveProcessor(t *testing.T, binary []byte) *wasmProcessor {
+	t.Helper()
+	return newProcessorOn(t, binary, false)
+}
+
+// newProductionProcessor builds a wasmProcessor on a fresh runtime configured
+// like the one the live Registry builds (newRuntime(ctx, true)), compiled for
+// this processor alone so the test owns the guest and its core.
+func newProductionProcessor(t *testing.T, binary []byte) *wasmProcessor {
+	t.Helper()
+	return newProcessorOn(t, binary, true)
+}
+
+func newProcessorOn(t *testing.T, binary []byte, closeOnDone bool) *wasmProcessor {
 	t.Helper()
 	is := is.New(t)
 	ctx := context.Background()
 
-	rt := newRuntime(ctx, false)
+	rt := newRuntime(ctx, closeOnDone)
 	t.Cleanup(func() { _ = rt.Close(ctx) })
 	_, err := wasi_snapshot_preview1.Instantiate(ctx, rt)
 	is.NoErr(err)

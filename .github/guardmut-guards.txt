@@ -1,15 +1,16 @@
-# Every `// guard:` marker in pkg/connector, pkg/lifecycle, pkg/lifecycle-poc and
-# pkg/processor.
+# Every `// guard:` marker in pkg/connector, pkg/lifecycle, pkg/lifecycle-poc,
+# pkg/processor and pkg/plugin/processor/standalone.
 # tools/guardmut fails when a name here has no marker (the guard was deleted or
 # renamed) and when a marker is missing here. The workflow also fails a PR that
 # removes a line from this file unless its body has `guardmut-removed: <reason>`.
 # Sorted; one name per line.
 classic-processor-panic-nacks-and-stops
+classic-processor-unusable-result-degrades
 classic-stop-releases-ack-waiters
 connector-close-skips-plugin-only-when-never-started
 connector-connector-checkstartable
-connector-delete-hook-before-record-removal
 connector-delete-force-does-not-skip-running-check
+connector-delete-hook-before-record-removal
 connector-destination-delete-hook-marks-instance
 connector-persister-missing-result-fails-closed
 connector-persister-oversized-write-fails-closed
@@ -30,6 +31,7 @@ funnel-nack-rejects-empty-position
 funnel-ordered-source-ack
 funnel-processor-panic-nacks-batch
 funnel-processor-panicked-refuses-more-records
+funnel-processor-unusable-result-degrades
 funnel-stop-drains-before-teardown
 lifecycle-checkstartable-before-build
 lifecycle-dlq-drops-record-content
@@ -43,4 +45,7 @@ processor-panic-recovered
 processor-restore-no-overwrite
 processor-restore-no-store-write-in-txn
 source-ack-backlog-bound
+wasm-process-timeout-bounds-call
+wasm-process-timeout-is-coded
+wasm-process-timeout-kills-guest
 worker-stop-releases-ack-waiters

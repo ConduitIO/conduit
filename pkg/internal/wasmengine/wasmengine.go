@@ -60,11 +60,17 @@ const (
 // checks the context passed to a guest call and closes the module when it is
 // done, which is the only way to stop a guest spinning on the CPU (closing a
 // running module from another goroutine does not stop it, and trips the race
-// detector inside wazero). It is NOT free: on the compiler engine it made a
-// 10-record Process batch of the chaos test processor ~4.5x slower
-// (BenchmarkWASMProcessor_Process: 0.40ms to 1.83ms; the interpreter +1%), so
-// the live record path leaves it off and only the throwaway install-time
-// runtime, which runs an untrusted artifact once, turns it on.
+// detector inside wazero). It is NOT free: wazero compiles a check into every
+// loop header of the guest (wazero v1.12.0 internal/engine/wazevo/frontend/
+// lower.go, `if c.ensureTermination`), so the cost grows with the guest's own
+// work, not with the number of calls: batching does not amortize it. On the
+// compiler engine the chaos test processor is about 4 to 5x slower per Process
+// call at 10, 100 and 1000 records (BenchmarkWASMProcessor_Process; the
+// interpreter +1% in #2996). wazero v1.12.0 has no cheaper interrupt (no fuel or epoch mechanism).
+// The live record path used to leave it off (#2981, #2996). Since #2998 it is on:
+// a Process timeout that cannot stop a guest in a CPU loop leaks a core and a
+// goroutine per restart (#3001), which this tree treats as worse than slower
+// guest code (docs/design-documents/20261202-wasm-process-timeout.md).
 var New = func(ctx context.Context, closeOnContextDone bool) wazero.Runtime {
 	return wazero.NewRuntimeWithConfig(ctx, wazero.NewRuntimeConfig().WithCloseOnContextDone(closeOnContextDone))
 }
