@@ -65,8 +65,25 @@ const (
 // fatal/non-fatal classification see exactly what they saw before.
 type NackedError struct{ Err error }
 
-// Error returns the wrapped error's text unchanged.
-func (e *NackedError) Error() string { return e.Err.Error() }
+// NewNackedError labels err as the outcome of a nack the DLQ did not take. A
+// nil err stays nil: a nack that carries no error (a WASM processor's error
+// record without one) returned no error before the label existed and still
+// does; wrapping it would turn a nil return into a non-nil one.
+func NewNackedError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &NackedError{Err: err}
+}
+
+// Error returns the wrapped error's text unchanged. It is safe on a nil
+// wrapped error.
+func (e *NackedError) Error() string {
+	if e.Err == nil {
+		return "record nacked without an error"
+	}
+	return e.Err.Error()
+}
 
 // Unwrap returns the wrapped error.
 func (e *NackedError) Unwrap() error { return e.Err }

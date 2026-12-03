@@ -18,10 +18,15 @@ run that ended with a non-fatal error, with backoff, and by default retries with
 
 1. Read the status error of the pipeline while it is `recovering`. It starts with the cause class and continues with
    the error that ended the last run (it is replaced at each restart).
-   - `cause: nack`: a record was nacked (the destination rejected it, or a processor failed on it) and the
-     dead-letter queue did not take it. The default dead-letter queue (window size 1, threshold 0) takes nothing, so
-     the pipeline stops, restarts from its last acked position and reads the same record again. A record that fails
-     every time keeps the loop going until someone fixes it.
+   - `cause: nack`: a record was nacked and the dead-letter queue did not take it. The default dead-letter queue
+     (window size 1, threshold 0) takes nothing, so the pipeline stops, restarts from its last acked position and
+     reads the same record again. A record that fails every time keeps the loop going until someone fixes it. What
+     causes a nack depends on the engine:
+     - Destination write or ack errors: a nack on both engines, so `cause: nack` and a recovery.
+     - Processor errors (a processor returns an error record): on the arch v2 engine
+       (`--preview.pipeline-arch-v2`) a nack, so `cause: nack` and a recovery. On the classic engine a processor
+       error the dead-letter queue does not take is fatal: the pipeline goes `degraded` and never recovers, so it
+       does not appear here.
    - `cause: other`: any other error. Connection loss, a failed connector open or a node error. Read the error text
      and the `pipeline stopped` log line; the fix is on the connector or the system behind it.
 2. Compare the two label values of `conduit_pipeline_recoveries_total`. A `nack` count that rises while `other` stays
@@ -41,6 +46,22 @@ run that ended with a non-fatal error, with backoff, and by default retries with
    read again after the next start.
 4. For connection errors, bound the loop with `pipelines.error-recovery.max-retries` so the pipeline degrades and
    alerts instead of cycling.
+
+## Status text and metric: stability
+
+The status error of a `recovering` pipeline has the form
+
+```text
+recovering after a failed run (cause: <cause>): <error>
+```
+
+`<cause>` is `nack` or `other`. The prefix up to and including `): ` and the set of `<cause>` values are stable: values
+may be added, never renamed or removed, and clients may parse them. `<error>` is free text (the error that ended the
+run, with the same content the `degraded` status error would carry) and may change between releases.
+
+`conduit_pipeline_recoveries_total` is incremented once per recovery, with the same `cause`. Summed over `cause` it
+equals the older `pipeline_recovering_count`, which counts the same events without the cause label. Prefer the
+new metric; the old one stays for existing dashboards.
 
 Alert on `rate(conduit_pipeline_recoveries_total{cause="nack"}[15m]) > 0` for a pipeline that should not poison-loop.
 

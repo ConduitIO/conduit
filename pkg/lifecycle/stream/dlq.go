@@ -173,7 +173,7 @@ func (n *DLQHandlerNode) Nack(msg *Message, nackMetadata NackMetadata) error {
 		// into pipeline.nack_without_reason and recovered like any other nack
 		// (#2997, invariants 1 and 3). The fatal check runs first, on the raw
 		// reason, so #3486's closed list still wins when a code is present.
-		return &pipeline.NackedError{Err: nackMetadata.Reason}
+		return pipeline.NewNackedError(nackMetadata.Reason)
 	}
 
 	defer func() {

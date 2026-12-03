@@ -41,3 +41,16 @@ func TestRecoveryCause(t *testing.T) {
 	is.Equal(RecoveryMessage(nacked), "recovering after a failed run (cause: nack): record too large")
 	is.Equal(RecoveryMessage(base), "recovering after a failed run (cause: other): record too large")
 }
+
+// TestNackedError_NilError pins the review finding on #3484: a nack without an
+// error (a WASM processor's error record with no Error) must neither panic in
+// Error() nor turn a nil return into a non-nil one.
+func TestNackedError_NilError(t *testing.T) {
+	is := is.New(t)
+
+	is.True(NewNackedError(nil) == nil) // behaviour before the label: nil stays nil
+
+	var err error = &NackedError{Err: nil}
+	is.Equal(err.Error(), "record nacked without an error") // panicked with a nil dereference
+	is.Equal(RecoveryCause(err), RecoveryCauseNack)
+}
