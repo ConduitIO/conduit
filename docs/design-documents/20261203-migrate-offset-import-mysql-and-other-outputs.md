@@ -18,10 +18,12 @@ reads the offset, runs the same checks as a dry run, and orchestrates the cutove
 What I verified on a real Debezium MySQL connector decides most of the design:
 
 1. Debezium's MySQL offset does **not** point after the last delivered transaction. It points at the
-   **start of the last transaction** (the `BEGIN` event, just after its GTID event), with `row` and `event`
-   counters saying how much of that transaction was already emitted. So an import that does not interpret
-   the counters re-delivers the whole last transaction. That is a bounded duplicate, never a loss, but the
-   bound is "the size of the last transaction", not "a few records".
+   **start of the last transaction** (the `BEGIN` event, which is also the end of that transaction's GTID
+   event), with `row` and `event` counters saying how much of that transaction was already emitted. So an
+   import that does not interpret the counters re-delivers the whole last transaction. That is a bounded
+   duplicate, never a loss, but the bound is "the size of the last transaction", not "a few records". The
+   import resumes at the **GTID event** that precedes `BEGIN`, not at `BEGIN`, so that the connector reads
+   the GTID event itself and every position it writes carries the full #268 anchor (finding 5).
 2. An offset read from the REST API **while the connector runs can be up to 60 seconds stale**
    (`offset.flush.interval.ms`); a `stop` flushes the final offset. Import must read after the connector is
    stopped.
@@ -31,9 +33,15 @@ What I verified on a real Debezium MySQL connector decides most of the design:
 4. The offset names neither a table set nor the server. Table coverage cannot be proven from it, so the
    import requires the operator to attest which tables Debezium snapshotted (or proves "none" from
    `snapshot.mode`). This is the top open decision.
+5. **Resuming at `BEGIN` would leave #268's anchor without its GTID part.** At #268's head (`a554027`) the
+   iterator seeds `gtid`, `gtidStart` and `gtidCommitUs` from the start position and only `OnGTID` replaces
+   them, and `OnGTID` fires only for a GTID event canal reads. Starting after the GTID event means every
+   position written inside the replayed transaction has `GTIDStart = 0` (so `verifyPositionAnchor` skips the
+   GTID-event check, `event_anchor.go:197`) and a `GTIDSet` that is Debezium's range rather than the single
+   `uuid:gno` that #268 compares. See _Anchoring the imported start_.
 
-Recommended scope: MySQL first (MO-1 to MO-3), then Kafka sink consumer groups (MO-4), then MirrorMaker 2
-(MO-5). Estimate: 41.75 agent-days over six PRs.
+Recommended scope: MySQL first (MO-1 to MO-3), then the Kafka source fix (KF-1), Kafka sink consumer groups
+(MO-4), then MirrorMaker 2 (MO-5). Estimate: 18.5 agent-days over seven PRs (the #3529 model; see _PR plan_).
 
 Roadmap: v0.23 "Drop-in", "Offset import for the other `migrate` outputs (MySQL and the rest), from
 Debezium offsets and `connect-offsets`".
@@ -176,13 +184,27 @@ suggested fix. The CLI and the connector call the same package, so `--dry-run` p
 The setting is honoured only when the pipeline has no position. With a position it is ignored and logged once.
 A crash before the first ack recomputes the same plan, so the import is idempotent.
 
-**Never an older connector silently ignoring it.** A build without import support ignores an unknown setting
-and, with `snapshot.enabled=false` and no position, starts at the server's current binlog position, which
-skips everything between Debezium's offset and now. The CLI therefore writes the pipeline with the plugin pinned
-to a version that has the feature (`plugin: builtin:mysql@vX.Y.Z`), and Conduit refuses to start a pipeline
-whose pinned version it does not have. That the engine refuses a missing pinned built-in version is stated by
-the plugin resolver but is **not verified here**; MO-3's test starts a pipeline pinned to a version that does not
-exist and requires a coded refusal. If it does not refuse, MO-3 adds the guard.
+**Never an older connector silently ignoring it.** A build without import support that quietly ignored the
+setting would, with `snapshot.enabled=false` and no position, start at the server's current binlog position
+and skip everything between Debezium's offset and now. Two guards, one preferred:
+
+1. *The SDK refuses unknown parameters (preferred).* `config.Config.Validate` fails with
+   `ErrUnrecognizedParameter` for a key that the connector's parameters neither list nor match with a `*`
+   pattern (`conduit-commons/config/config.go:89-109`), and `sdk.Util.ParseConfig` calls it
+   (`conduit-connector-sdk/util.go:86`). An `origin/main` MySQL build has no `cdc.import.debeziumOffset`, so it
+   should refuse the pipeline. **Not run:** an attempt to call `Source.Configure` on an `origin/main` extract in
+   a scratch module failed on the local Go toolchain (the module needs Go 1.26.11 and the local SDK directory
+   is incomplete), and I did not read whether the MySQL source's `Configure` path reaches that validation. MO-2
+   owns the test: an `origin/main` build must refuse a config carrying the key.
+2. *A version pin, only if the test in 1 fails.* `builtin.Registry.NewDispenser` refuses a version it does not
+   have with `CodeConnectorPluginNotFound` (`pkg/plugin/connector/builtin/registry.go:229-241`, read at
+   `origin/main`; this replaces the earlier "not verified"). The match is exact, so a pin that stays would make
+   **every Conduit upgrade that bumps the built-in MySQL connector refuse to start every migrated pipeline**. So
+   the pin is released: `--cutover` writes the pipeline pinned (`plugin: builtin:mysql@vX.Y.Z`), and once the
+   position is non-empty the CLI's `--finish-import <pipeline>` (run by `--cutover` itself when it can
+   observe the first ack, otherwise by the operator) stops the pipeline, rewrites `plugin` without a version
+   and starts it again, which resumes from the stored position. `inspect` shows `import_pending` while the
+   setting is unconsumed. This is MO-3 work and is built only if guard 1 fails its test.
 
 ### The checks, in order (`dbzoffset` plus `Open`)
 
@@ -196,18 +218,34 @@ dialer), never on the Debezium connector's.
 2. **Server identity.** With `gtids`: the set's UUIDs must include `@@server_uuid`
    (`mysql.import.other_server`) and `GTID_SUBSET(gtids, @@gtid_executed)` must be 1
    (`mysql.import.not_in_server_history`; this catches a restore from a backup older than the offset). Without
-   `gtids`: `server_id`, when present, must equal the `server_id` in the header of the event read at `pos` (step
-   4); a non-GTID offset with no `server_id` (an end-of-snapshot offset on a non-GTID server was not captured)
+   `gtids`: `server_id`, when present, must equal the `server_id` in the header of the GTID event found in
+   step 4; a non-GTID offset with no `server_id` (an end-of-snapshot offset on a non-GTID server was not captured)
    is **UNVERIFIED** and refused (`mysql.import.server_unprovable`).
 3. **The file exists and is not purged.** `SHOW BINARY LOGS` lists `file` and `pos` is at most its size
    (`mysql.import.binlog_purged`). A refusal here is the existing "start position unavailable" case; the
    fix text says Debezium's data cannot be reached any more and a re-snapshot is the only way
    (`--allow-resnapshot`).
-4. **The position is an event boundary of a kind observed.** A one-event binlog dump at `{file, pos}` (the
-   mechanism #268's `verifyPositionAnchor` uses) must return an event of type `Query` with statement `BEGIN`,
-   `Gtid` or `Anonymous_Gtid`, the three types seen at `pos` in the table above. Anything else, a failed
-   read, or end-of-file with no event (the case of a position at the end of the log, which proves nothing),
-   is refused (`mysql.import.position_not_boundary`, naming the event type seen).
+4. **Find the GTID event and prove the boundary, by what the binlog says, not by the counters.** One-event
+   binlog dumps (the mechanism #268's `verifyPositionAnchor` uses), classified by the event at `pos`:
+   - **The offset of a streamed transaction** (every captured offset with `row` and `event`). The event at `pos`
+     is `Query` with statement `BEGIN`, and the transaction's GTID event **ends** at `pos`. Find it with a dump at
+     `pos - 79` and accept only if the event there is `Gtid` or `Anonymous_Gtid` and its end offset (`LogPos`)
+     equals `pos`. If not, scan the file from offset 4 until the event that ends at `pos` (cost bounded by the
+     file size, once; the same "read the file from its start" `planResume` already does for old positions). All
+     four GTID events captured on 8.0.46 were 79 bytes (1527-1606, 1827-1906, 2127-2206, and the anonymous
+     1603-1682), but the size is not fixed, so 79 is a hint and the end offset and type are the proof. The next
+     event after it must be the `Query BEGIN` at `pos`.
+   - **The offset at the end of a snapshot** (no counters). The event at `pos` is itself `Gtid` or
+     `Anonymous_Gtid` and **starts** at `pos`.
+   - Anything else, a failed read, end-of-file with no event, or a compressed transaction's `Transaction_payload`
+     event where `BEGIN` should be (not observed; refused until T4 observes it) is refused
+     (`mysql.import.position_not_boundary`, naming the event type seen).
+
+   The **resume point** is the start of that GTID event, in both cases. With GTIDs the event's own GTID
+   (`uuid:gno`) must also satisfy two checks against Debezium's `gtids`: it is **not** in the set
+   (`mysql.import.gtid_already_delivered`) and its `gno` is the end of that UUID's last interval plus one
+   (`mysql.import.gtid_not_next`). The captures agree: transaction 13 follows `gtids 1-12`, 14 follows `1-13`,
+   12 follows `1-11`. A set with gaps or another source UUID that does not fit is refused, not guessed at.
 5. **Quiescent source connector** (CLI, and the connector when it can see it): the Debezium connector's
    status is `STOPPED` (or the connector is deleted) and has no tasks. A running or paused connector is
    `migrate.kafka_connect.connector_running`, which already exists in the Postgres code list.
@@ -220,26 +258,62 @@ dialer), never on the Debezium connector's.
 
 ### The resume plan
 
-For an offset that passes: `from = {file, pos}`, `PrevPosition` nil. `planResume` already treats that as "a
-fresh start, no record was delivered from here yet" and reads from `from`, which step 4 proved is a `BEGIN`
-or GTID event, a point canal can resume from. So **no change to `planResume` or to canal is needed.**
+For an offset that passes: `from` is the start of the GTID event found in step 4, `PrevPosition` nil.
+`planResume` treats that as "a fresh start, no record was delivered from here yet" and reads from `from`,
+which is the boundary between two transactions. Canal reads the GTID event first, so `OnGTID` runs and sets the
+transaction's `gtid`, `gtidStart` and `gtidCommitUs`. No change to `planResume` is needed; that a start at a GTID
+event start (not the end of one, which `OnGTID` makes the replay point) works through canal is an assumption T1
+tests, with a restart in the middle of the replay.
 
 The result is the whole last transaction delivered again. Debezium never moves `pos` past the last
 transaction until the next one starts (the table above), so this happens on every import, not only after a
 crash. The duplicate bound is the row count of that transaction; a single-row insert is one duplicate, a
-bulk load can be millions. `--dry-run --peek` reads the binlog from `pos` to the transaction's `Xid` and
-prints the count and the tables (the Postgres `--peek` does the same). The report says
-"transaction `<gtid or offset>`, N rows in M tables will be delivered again" in the compatibility report and
-in `--json`.
-
-The first ack writes an ordinary CDC position (v1, or v4 under strict types) with `server_uuid`, `gtid_set`
-and the #268 `anchor`, so from then on the position is verified like any other. The import adds no field.
+bulk load can be millions. Per-key order is kept (the same transaction in the same order, so invariant 4
+holds). `--dry-run --peek` reads the binlog from the GTID event to the transaction's `Xid` and prints the count
+and the tables (the Postgres `--peek` does the same). The compatibility report and `--json` say
+"transaction `<gtid or offset>`, N rows in M tables will be delivered again".
 
 **Exact skip is not in v1.** Every observation fits `target = the event-th event after BEGIN`,
 `skipRows = row`, which `resumePlan` could consume to avoid the duplicates. It rests on an inference about
 `event` that was seen on four transactions and not on Debezium's source, so it is an option to build behind a
 test matrix (DDL, split rows events, multi-statement, compressed, XA) and only when the dry run lands on a rows
-event with at least `row` rows. About 3 more agent-days; see Open decisions.
+event with at least `row` rows. About 1 more agent-day on the build; see Open decisions.
+
+### Anchoring the imported start (fail closed)
+
+The first ack writes an ordinary CDC position, and #268 verifies every ordinary position on every `Open` by
+re-reading its anchor event. The import must not create a window in which positions are weaker than that.
+
+- **The problem, at #268's head `a554027`.** `cdcIterator.start` sets `eventHandler.gtid` from
+  `startPosition.GTIDSet` and `gtidStart` and `gtidCommitUs` from `startPosition.Anchor`; `OnGTID` overwrites
+  them when it sees a GTID event; `verifyPositionAnchor` checks the transaction's GTID event only when
+  `a.GTIDStart != 0` (`event_anchor.go:197`). An import has no anchor. Resumed at `BEGIN`, `OnGTID` would never
+  fire for the replayed transaction, so for the whole replay (a bulk load: millions of rows) every position
+  saved would have `GTIDStart = 0` and the check would be skipped. They would also carry a `GTIDSet` copied
+  from the plan, and Debezium's `gtids` is a range of the history before the transaction, while #268 compares
+  one `uuid:gno` against the GTID event.
+- **Rule 1: resume at the GTID event** (above). `OnGTID` then sets the three fields from the event itself, and
+  from the first record every saved position has `GTIDStart`, `GTIDCommitUs` and the single GTID, exactly as a
+  position written by a pipeline that was never imported. This works for `Anonymous_Gtid` too (`gtid_mode=OFF`
+  writes one before every transaction, captured at 1603-1682), where the anchor is the offset and commit time
+  with no GTID, as in #268.
+- **Rule 2: Debezium's `gtids` is a check input and never state.** It is used by steps 2 and 4 and is never
+  copied into `eventHandler.gtid` or any position. The import plan seeds `from` and nothing else. Test:
+  `TestImportNeverSeedsGTIDSetFromDebezium`.
+- **Rule 3: a guard that cannot be bypassed.** Before the iterator builds the first position of an imported
+  start, it requires the handler to hold a GTID event's anchor (`gtidStart != 0`). If it does not, the source
+  stops with `mysql.import.anchor_missing` instead of writing a weaker position.
+  `// guard: import-first-position-anchored tests=TestImportStartWithoutGTIDEventIsRefused`.
+- **Verification on first open.** Before the first ack nothing is saved, so "the first open" is the import's own
+  checks: steps 2 to 4 re-read the exact event (type, end offset, GTID, header `server_id`), and when streaming
+  starts the handler compares the GTID event it reads with the one the plan found (offset and commit time);
+  a mismatch is `mysql.import.position_event_mismatch`. After the first ack the ordinary #268 verification
+  applies to every restart, including one in the middle of the replayed transaction.
+- **Fails closed when it cannot:** a server whose binlog has no GTID or anonymous GTID event at the boundary
+  (MariaDB is refused as in #268), a GTID event not found, one that is not the next GNO, or an anchor that is
+  missing at the first position. Each is a coded refusal; none falls back to resuming at `BEGIN`.
+- **Dependency.** MO-2 needs #268 merged and is written to its `EventAnchor` fields; if #268 changes shape, this
+  section is re-read against the merged code.
 
 ### Table coverage
 
@@ -255,12 +329,21 @@ So:
 - `snapshot.mode` that never snapshots rows (`never`, `no_data`, `schema_only`, `recovery` families; **only
   `initial` was run, the rest are UNVERIFIED names**, the rule file is the source for the list): coverage is
   `snapshotted: []`, proven by config alone, and the connector does not snapshot.
-- `snapshot.mode=initial` or `when_needed`: the CLI requires `--snapshotted-tables <list>` (an attestation
-  that Debezium snapshotted exactly these tables), checks each exists, and writes `snapshotted` for them and
+- `snapshot.mode=initial` or `when_needed`: **prove it when the topic can**. For each table the CLI reads
+  Debezium's change topic (`<topic.prefix>.<db>.<table>`) from the beginning and looks for a record whose
+  `source.snapshot` is `first`, `true` or `last` (the values captured above); a table with one was snapshotted
+  and is written as `snapshotted` without asking. This needs the topic to still hold its first records (topic
+  retention can have removed them), and the CLI reports which tables it proved and which it could not.
+  For the rest the CLI requires `--attest-snapshotted-tables <list>`, an assertion by the operator that
+  Debezium snapshotted exactly these tables. It checks each exists and writes `snapshotted` for them and
   `cdc_only` for the rest of the include list. Without the flag the run refuses with
-  `migrate.kafka_connect.table_coverage_unproven`, naming the include list and the flag.
-  `--dry-run` prints the include list so the operator can attest.
-- The attestation is recorded in the compatibility report (who passed what), and the position carries the sets,
+  `migrate.kafka_connect.table_coverage_unproven`, naming the unproven tables and the flag. `--dry-run`
+  prints the include list and the proved set so the operator can attest the remainder.
+- Why an attestation is a fail-closed interim and not a deferral: it decides only labels. With
+  `snapshot.enabled=false` Conduit delivers and skips exactly the same records whatever is attested, so an
+  over-attestation mislabels a gap Debezium already had; it does not introduce a loss. The refusal without it
+  is the default, and the attestation is recorded in the report and in the position.
+- The attestation and the proof are recorded in the compatibility report (what was proved, what was passed), and the position carries the sets,
   so a later table added to `tables` is detected by the existing check
   (`mysql.snapshot.tables_added_after_cdc`).
 
@@ -316,7 +399,8 @@ at most what was in flight. The importer's checks (MO-4) are: the group exists a
 `kafka.import.offsets_missing`), and the group has **no active members** (otherwise
 `kafka.import.group_active`: the Connect task is still consuming and the two would rebalance against each
 other). The Kafka source's behaviour of starting at the end when committed offsets are missing is why the first
-check must be made by the importer and, as a guard, by the connector (`import.requireCommittedOffsets`).
+check must be made by the importer and, as the real fix, by the connector itself (KF-1 below), because the
+importer's check cannot cover a group that loses its offsets after the check.
 
 For MirrorMaker 2 the offset is the last upstream offset replicated, so resume is `N+1`
 (`MirrorSourceTask` adds one when it computes `nextOffsetToCommittedOffset`). The CLI mutating a consumer
@@ -373,7 +457,12 @@ stays in the suite and fails by design until fixed.
 | DDL between the offset and now | existing resume-across-DDL behaviour of the connector (`cdc_resume_ddl_integration_test.go` in the connector) applies, since the import is a resume from a boundary | reuse that test with an imported start |
 | `table.include.list` changed since the snapshot | not detectable from the offset; requires the attestation, else refused | `table_coverage_unproven` |
 | Last transaction is very large | not an error; the dry run reports the row count so the operator can plan for the duplicates | `--peek` on a 1M-row transaction |
-| An older connector build gets the setting | the pinned plugin version refuses to start (to be verified, MO-3) | start with a pinned missing version |
+| An older connector build gets the setting | refused by `ErrUnrecognizedParameter` (preferred, MO-2 test); else the pinned version is missing and `CodeConnectorPluginNotFound` refuses to start, and `--finish-import` later releases the pin | `origin/main` build given the key; pinned missing version |
+| Restart in the middle of the replayed transaction, after the first ack | the saved position carries the full anchor (GTID offset, commit time, single GTID); `verifyPositionAnchor` passes; resume continues | T1b: SIGKILL after a first ack inside a bulk transaction, restart |
+| GTID event at the boundary is not the next GNO after Debezium's `gtids`, or is in the set | `gtid_not_next` / `gtid_already_delivered`; nothing written | forged `gtids` ranges |
+| The offset's `pos` is the end of a GTID event but the dump at `pos - 79` is another event | scan from the file start finds the event ending at `pos`; if none, `position_not_boundary` | server whose GTID events are not 79 bytes |
+| Imported start reaches the first position without a GTID anchor | `anchor_missing`, source stops, nothing written | `TestImportStartWithoutGTIDEventIsRefused` |
+| Kafka source's committed offsets lost after the pipeline has run | KF-1: fail closed with `kafka.source.committed_offsets_missing` | delete group offsets after a first run |
 | Offset has a key this design does not know | refused | fuzz and golden |
 | Position at the end of the log, GTID off | `position_not_boundary`: nothing proves the boundary | test on a quiet server |
 | Kafka sink group still has members | `group_active` | start the Connect sink, import |
@@ -384,12 +473,15 @@ subset and anchor checks on the *saved* position and refuses an unanchored one; 
 those checks with an imported position that is unanchored, so it is the import plan, not a position, that
 `Open` passes through, and the first ack writes the anchored one (this is the part most worth a review: a
 second reader of `plan.cdcPosition` would otherwise see an unanchored position and either refuse or, with the
-opt-in, accept). `planResume`'s fresh-start branch is used as is.
+opt-in, accept). `planResume`'s fresh-start branch is used as is. The callers of `cdcIterator.start`'s seeding
+of `gtid`, `gtidStart` and `gtidCommitUs` and the fail-open branch `if a.GTIDStart != 0` in
+`verifyPositionAnchor` are the existing code the _Anchoring_ section constrains.
 
 ## Upgrade and rollback
 
-- The setting is additive. A connector without it refuses nothing and ignores nothing new, because the CLI
-  pins the version. A connector with it and no setting behaves exactly as before.
+- The setting is additive. A connector with it and no setting behaves exactly as before. An older connector
+  given the setting is refused by the SDK's unrecognized-parameter validation (to be proven by MO-2's test), or,
+  if it is not, by the version pin and its release step described above.
 - No serialized format changes: positions are written by the existing code after the first ack. Positions
   written before this feature resume as before; imported pipelines write v1 (v4 under strict types).
 - Downgrade after the first ack: the position is ordinary and the older connector reads it. Downgrade before
@@ -416,6 +508,10 @@ opt-in, accept). `planResume`'s fresh-start branch is used as is.
    test): run Debezium on a MySQL with GTIDs on and off, write rows, stop the connector, import, assert the
    records Conduit delivers are exactly the transaction at the offset and everything after it, and that
    nothing Debezium delivered before it is repeated. Includes a bulk transaction.
+   **T1b:** restart the pipeline after a first ack **inside** the replayed bulk transaction, with GTIDs on and
+   off, and require that the restarted `Open` passes `verifyPositionAnchor` with a position whose anchor has
+   `GTIDStart` and `GTIDCommitUs` set and whose `GTIDSet` is the single transaction's GTID, never Debezium's
+   range.
 2. **T2, golden offsets:** the offsets in this document, committed as fixtures with the Debezium and MySQL
    versions in the header; the parse and plan are asserted on each. Plus fuzz targets on `ParseSetting` and
    `ParseOffset`, and a `rapid` property that any offset that parses and passes the offline checks yields a
@@ -447,24 +543,29 @@ opt-in, accept). `planResume`'s fresh-start branch is used as is.
 
 Tiers follow the CODEOWNERS floor (`pkg/kcmigrate` is Tier 1; the connector repositories treat position
 handling and serialization as Tier 1) and `CLAUDE.md` ("positions", "state", "serialization formats").
-Effort in agent-days: build, plus review rounds at 0.75 per round for Tier 1 (a fresh-context review and its
-fixes) and 0.5 for Tier 2; Tier 1 PRs assume 3 to 4 rounds.
 
-| PR | Repo | Scope | Tier | Build | Rounds | Review | Total |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| MO-1 | conduit-connector-mysql | `source/dbzoffset`: parse, shape and offline checks, plan, errors, golden and fuzz and property tests. No I/O. Needs #262 (merged); written to #268's types | 1 | 4.0 | 3 | 2.25 | 6.25 |
-| MO-2 | conduit-connector-mysql | `cdc.import.debeziumOffset` wiring in `Open`, live checks (identity, GTID subset, purge, boundary dump), table coverage, guards, chaos and external-state tests, real-Debezium e2e. Needs #268 merged | 1 | 7.0 | 4 | 3.0 | 10.0 |
-| MO-3 | conduit | CLI for MySQL: stop, read, dry run (`--peek` row count), attestation flag, cutover, `--check-rollback`, version pin, report fields, harness goldens. Needs the CLI design's shared surface (#3004) | 1 | 6.0 | 4 | 3.0 | 9.0 |
-| MO-4 | conduit and conduit-connector-kafka | Sink group import: CLI preflight (`offsets_missing`, `group_active`) and the connector guard `import.requireCommittedOffsets` | 1 | 4.0 | 3 | 2.25 | 6.25 |
-| MO-5 | conduit | MirrorMaker 2: read `connect-offsets`, commit `N+1` to a new group, refuse an existing one | 1 | 4.0 | 3 | 2.25 | 6.25 |
-| MO-6 | conduit | Runbooks, `llms.txt`, `conduit.io` docs, `--json` goldens, harness promotion, release notes text | 2 | 3.0 | 2 | 1.0 | 4.0 |
-| | | | | **28.0** | | **13.75** | **41.75** |
+Effort model: the one used in #3529, in agent-days. Build days plus review rounds at 0.25 d per round, with 4
+rounds for each Tier 1 PR and 1 for each Tier 2 or 3 PR. My first draft (28.0 build days, 41.75 total) used 0.5
+to 0.75 d per round, 3 to 4 rounds, and build days sized by elapsed-day intuition. Throughput is the better
+basis: the Postgres connector side of this feature, `pg#341`, was about +3.1k lines in 6 hours, so a PR of 1.5
+to 3k lines with tests is 1.5 to 3 build days. I adopt the reviewer's build figures, each checked below.
 
-Ranges and assumptions: MO-3 is 9.0 only if the shared CLI surface (#3004) has merged; if its flags, offset
-readers and journal are still to be written, add about 4 days. MO-2 could reach 12.0 if T4 forces a handled
-snapshot-offset shape. The exact-skip option adds about 3 days to MO-2 and is not counted. MO-4 and MO-5 are
-independent of MO-1 to MO-3 and can run in parallel with them; as sequenced here, MySQL resumes without a
-re-snapshot after MO-3 (about 25 agent-days from the start), sinks after MO-4.
+| PR | Repo | Scope | Tier | Build | Rounds | Review | Total | Why this build figure |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| MO-1 | conduit-connector-mysql | `source/dbzoffset`: parse, shape and offline checks, GTID-set arithmetic, plan, errors, golden and fuzz and property tests. No I/O. Written to #268's types | 1 | 1.5 | 4 | 1.0 | 2.5 | about 1.5k lines, the shape of `pg#411` |
+| MO-2 | conduit-connector-mysql | `cdc.import.debeziumOffset` in `Open`, live checks (identity, GTID subset, purge, GTID-event find with scan fallback, `gtid_not_next`), the anchoring rules and guard, table coverage, SDK-refusal test, chaos and external-state tests, real-Debezium e2e incl. T1b. Needs #268 merged | 1 | 3.5 | 4 | 1.0 | 4.5 | the largest: wiring, the anchor work and three test suites; the tests dominate. 4.5 if T4 forces a handled snapshot-offset shape |
+| MO-3 | conduit | CLI for MySQL: stop, read, dry run (`--peek` row count), proof from the change topic and `--attest-snapshotted-tables`, cutover, `--check-rollback`, report fields, harness goldens; `--finish-import` and the pin only if MO-2's SDK-refusal test fails. Needs the CLI design's shared surface (#3004) | 1 | 2.5 | 4 | 1.0 | 3.5 | glue over MO-1's package and the Postgres CLI's journal and offset readers. +2.0 build if #3004 has not landed |
+| KF-1 | conduit-connector-kafka | **Kafka source fails closed when committed offsets are missing.** If the pipeline has a saved position (the group has been used) and the broker holds no committed offset for an assigned partition, `Open` stops with `kafka.source.committed_offsets_missing` (config path `readFromBeginning`, fix: set it `true` to re-deliver, or `false` knowingly to start at the end). A pipeline with no position keeps today's `readFromBeginning` behaviour. Guard, chaos test, upgrade test, runbook | 1 | 1.0 | 4 | 1.0 | 2.0 | small code, mostly tests; an existing data-loss path that stays open under the October rules until this lands |
+| MO-4 | conduit | Sink group import: CLI preflight (`offsets_missing`, `group_active`). Needs KF-1 | 1 | 1.5 | 4 | 1.0 | 2.5 | a preflight over the Kafka admin client the CLI already uses for the topic reader |
+| MO-5 | conduit | MirrorMaker 2: read `connect-offsets`, commit `N+1` to a new group, refuse an existing one | 1 | 1.5 | 4 | 1.0 | 2.5 | one reader, one group commit, refusals |
+| MO-6 | conduit | Runbooks, `llms.txt`, `conduit.io` docs, `--json` goldens, harness promotion, release notes text | 2 | 0.75 | 1 | 0.25 | 1.0 | docs and goldens |
+| | | | | **12.25** | | **6.25** | **18.5** |
+
+Ranges and assumptions: MO-3 is 3.5 only if the shared CLI surface (#3004) has merged; add 2.0 build if its
+flags, offset readers and journal are still to be written. The exact-skip option adds about 1 build day to MO-2
+and is not counted. KF-1 and MO-5 are independent of MO-1 to MO-3 and can run in parallel; MO-4 waits for KF-1.
+MySQL resumes without a re-snapshot after MO-3 (10.5 agent-days of this plan in sequence: MO-1, MO-2, MO-3),
+sinks after KF-1 and MO-4.
 
 ## Open decisions for DeVaris
 
@@ -477,16 +578,17 @@ re-snapshot after MO-3 (about 25 agent-days from the start), sinks after MO-4.
    (recommended for v1), or interpret `row` and `event` for an exact resume. **Recommendation: re-deliver.**
    Zero loss risk, no change to `planResume`; the duplicate bound is reported. Exact skip is about 3 days more
    and depends on a semantic inferred from four transactions. Revisit after T4 widens the evidence.
-3. **GTID-off servers and the restore residual.** Options: import without the timestamp gate and share
-   #268's accepted residual (recommended until T3), refuse GTID-off imports until T3 proves the gate, or add an
-   opt-in. **Recommendation: proceed, state the residual, and make the gate real as soon as T3 allows.** It is
-   the same residual DeVaris is already deciding on #268, and the window ends at the first ack. If you do not
-   want to carry it, option two delays MySQL non-GTID imports until MO-2's T3 result.
-4. **Kafka source skips when committed offsets are missing.** That is an existing data-loss path of
-   `conduit-connector-kafka`, unrelated to import. Options: fix it (fail closed with a coded error unless an
-   explicit setting says "start from the end"), or leave it and rely on the importer's preflight.
-   **Recommendation: fix it as its own Tier 1 PR in the Kafka connector before MO-4**, because the importer's
-   check cannot cover a group that loses its offsets after the check.
+3. **GTID-off servers and the restore residual.** This import **follows your decision on #268**: it inherits
+   that residual for GTID-off servers (a restored server that keeps the UUID, the file name and an offset on a
+   boundary, same microsecond). If you accept the residual in writing on #268, GTID-off imports proceed and state
+   it in the report. **If #268's residual is not accepted in writing, GTID-off imports refuse
+   (`mysql.import.server_unprovable`) until T3 settles whether `ts_sec` can gate it** (the earlier option two).
+   **Recommendation: decide it once, on #268.** The window here ends at the first ack.
+4. **Kafka source skips when committed offsets are missing.** An existing data-loss path of
+   `conduit-connector-kafka`, unrelated to import until a group loses its offsets. It is now a row in the plan,
+   **KF-1 (Tier 1, 2.0 agent-days)**, to land before MO-4. Options: fix it (recommended), or rely on the
+   importer's preflight, which cannot cover a group that loses its offsets after the check. Under the October
+   rules the gap stays open until KF-1 merges.
 5. **Order of work.** Options: MySQL, sinks, MM2 (recommended), or sinks first. **Recommendation: MySQL
    first,** because it is what the roadmap item names and its design is verified; sinks next, because they are
    most of the installed base but their semantics are UNVERIFIED here and want their own real-Connect run.
