@@ -44,7 +44,8 @@ Conduit reads the choice from the command line, the environment and the config f
 
 ### Diagnosis
 
-Run `conduit doctor` (or `conduit doctor --check engine.classic_deprecated --json`). The check
+Run `conduit doctor` to confirm the engine in effect (or
+`conduit doctor --check engine.classic_deprecated --json`). The check
 `engine.classic_deprecated` is a warning with the same code, `configPath` `preview.pipeline-arch-v2`, and the same
 message. It is a warning, so it never fails doctor or changes its exit code. It does not yet list per-pipeline
 differences; those are tracked separately.

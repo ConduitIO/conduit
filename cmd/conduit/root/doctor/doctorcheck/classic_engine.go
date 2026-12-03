@@ -28,7 +28,7 @@ import (
 // only appears when the classic engine would run, never on arch-v2, and it
 // is always a warning: it never fails doctor or changes its exit code. The
 // per-pipeline differences (workers, DLQ batching, ...) are a follow-up; this
-// check does not list them yet.
+// check does not list them yet; its suggestion points at the runbook, which does.
 type classicEngineCheck struct {
 	cfg conduit.Config
 }

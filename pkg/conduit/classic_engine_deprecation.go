@@ -70,7 +70,7 @@ const ClassicEngineMessage = "the classic pipeline engine is deprecated: arch-v2
 
 // ClassicEngineSuggestion is the suggested fix of the warning and of the
 // doctor check.
-const ClassicEngineSuggestion = "test with --preview.pipeline-arch-v2 and run `conduit doctor` to list settings that behave differently"
+const ClassicEngineSuggestion = "test your pipelines with --preview.pipeline-arch-v2; `conduit pipelines validate --preview.pipeline-arch-v2` reports the batching settings arch-v2 refuses; see " + ClassicEngineDoc + " for the other differences"
 
 // ClassicEngineSource reports whether the classic engine is in effect by
 // default or because preview.pipeline-arch-v2 was set explicitly. The parsed

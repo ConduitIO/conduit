@@ -65,6 +65,9 @@ func TestClassicEngineWarning_Default(t *testing.T) {
 	is.True(strings.Contains(logged, `"flag_removal_version":"v0.26"`))
 	is.True(strings.Contains(logged, ClassicEngineDoc))
 	is.True(strings.Contains(logged, "--preview.pipeline-arch-v2"))
+	// The suggestion promises only what ships: doctor does not list the differences.
+	is.True(!strings.Contains(ClassicEngineSuggestion, "doctor"))
+	is.True(strings.Contains(ClassicEngineSuggestion, ClassicEngineDoc))
 	_, registered := conduiterr.LookupCode("conduit.classic_engine_deprecated")
 	is.True(registered)
 }
