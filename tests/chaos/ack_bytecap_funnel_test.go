@@ -175,8 +175,9 @@ func TestFunnel_ByteWaitFlushCount(t *testing.T) {
 	for _, sh := range shapes {
 		t.Run(sh.name, func(t *testing.T) {
 			is := is.New(t)
-			positionPadBytes = pad
-			t.Cleanup(func() { positionPadBytes = 0 })
+			// atomic: a previous subtest's producer goroutine can still be reading it
+			positionPadBytes.Store(int64(pad))
+			t.Cleanup(func() { positionPadBytes.Store(0) })
 			dir := t.TempDir()
 
 			counting := &countingStateDB{}
