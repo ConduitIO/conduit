@@ -2,7 +2,7 @@
 
 ## Summary
 
-#2990 reports two liveness gaps on arch-v2. Both were reproduced on `origin/main` (362d610c).
+Issue #2990 reports two liveness gaps on arch-v2. Both were reproduced on `origin/main` (362d610c).
 
 1. **SIGTERM hangs while a destination withholds acks.** Fixed in this change. The runtime called
    `StopAll(ctx, false)` synchronously, with a context that has no deadline, and only then started the
