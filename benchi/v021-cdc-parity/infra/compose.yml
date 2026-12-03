@@ -60,16 +60,19 @@ services:
       - max_replication_slots=10
       - -c
       - max_wal_senders=10
-      # Checkpoint spacing. At the default max_wal_size (1 GB) the loader's
-      # ~200 MB/s of WAL forced a checkpoint every 2-4 s, and every page
-      # touched after a checkpoint is written to WAL in full: WAL was about 6x
-      # what the rows need. On tmpfs that cost nothing; on EBS it starved the
-      # loader in all 36 rounds of pass N (2026-12-02) while the disk sat well
-      # under its limits. Diagnostic D (both settings) cut the arms' WAL from 148-217 to
-      # 34 MB/s at a similar row rate, raised the loader ceiling from 238-256k
-      # to 362k ops/s and removed every UNDERRUN. Diagnostic C
-      # (wal_init_zero=off alone) still underran in 8 of 8 rounds, so
-      # max_wal_size is the fix; wal_init_zero=off is kept because D is the
+      # Checkpoints. At the default max_wal_size (1 GB) the loader's WAL
+      # forced a checkpoint every 3.5 s (median; p90 6 s), and every page
+      # touched after a checkpoint is written to WAL in full. On tmpfs that
+      # cost nothing; on EBS the loader underran in all 36 rounds of pass N
+      # (2026-12-02). Diagnostic C (wal_init_zero=off alone) still underran
+      # in 8 of 8 arm rounds while its disk never passed 701 MB/s of 1250, so
+      # the disk was not the limit. Diagnostic D (both settings, otherwise
+      # identical to C) underran in 0 of 8 arm rounds, cut the arms' WAL
+      # from 147-197 to 34 MB/s and raised the loader ceiling from 238k to
+      # 362k ops/s. With 16 GB, no WAL-triggered checkpoint falls inside a
+      # measured window; checkpoint_timeout (default 5 min) still applies,
+      # so a window longer than that includes timed checkpoints, as a
+      # production server would. wal_init_zero=off is kept because D is the
       # configuration that was measured. Both apply to every arm alike.
       - -c
       - max_wal_size=16GB
