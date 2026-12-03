@@ -41,7 +41,7 @@ What I verified on a real Debezium MySQL connector decides most of the design:
    `uuid:gno` that #268 compares. See _Anchoring the imported start_.
 
 Recommended scope: MySQL first (MO-1 to MO-3), then the Kafka source fix (KF-1), Kafka sink consumer groups
-(MO-4), then MirrorMaker 2 (MO-5). Estimate: 18.5 agent-days over seven PRs (the #3529 model; see _PR plan_).
+(MO-4), then MirrorMaker 2 (MO-5). Estimate: 19.0 agent-days over seven PRs (the #3529 model; see _PR plan_).
 
 Roadmap: v0.23 "Drop-in", "Offset import for the other `migrate` outputs (MySQL and the rest), from
 Debezium offsets and `connect-offsets`".
@@ -400,18 +400,72 @@ at most what was in flight. The importer's checks (MO-4) are: the group exists a
 `kafka.import.group_active`: the Connect task is still consuming and the two would rebalance against each
 other). The Kafka source's behaviour of starting at the end when committed offsets are missing is why the first
 check must be made by the importer and, as the real fix, by the connector itself (KF-1 below), because the
-importer's check cannot cover a group that loses its offsets after the check.
+importer's check cannot cover a group that loses its offsets after the check. An imported Kafka pipeline has
+**no saved position**, so the connector-side guard must work from the group's committed offsets alone.
 
 For MirrorMaker 2 the offset is the last upstream offset replicated, so resume is `N+1`
 (`MirrorSourceTask` adds one when it computes `nextOffsetToCommittedOffset`). The CLI mutating a consumer
 group is a write to an external system, so MO-5 is Tier 1 and takes the group to be new (it refuses an existing
 group with offsets: `kafka.import.group_exists`).
 
+### KF-1: the Kafka source guard
+
+Today (`conduit-connector-kafka` `connector.yaml`, "Resume uses the consumer group"): the position holds only the
+group ID, and "if the group's committed offsets are gone ... the source starts where `readFromBeginning` says",
+which with the default `false` is the end of the topic, **skipping the records written while the pipeline was
+stopped**. An imported pipeline (MO-4 sinks, MO-5 MirrorMaker 2) has no position at all, so it is in that state
+at its first `Open`. KF-1 makes the connector establish where it starts from the group's committed offsets, and
+refuse when it cannot.
+
+At `Open` the source lists the topics' partitions and reads the group's committed offsets for all of them with
+the broker admin API, before the consumer fetches anything. Three guarded cases:
+
+| Case | Condition | Result |
+| --- | --- | --- |
+| A. saved position | the position names the group and the broker has **no** committed offset for a partition | refuse `kafka.source.committed_offsets_missing`, naming the partitions |
+| B. imported pipeline | no position, and `import.requireCommittedOffsets` is `true` (written by the CLI on every imported Kafka pipeline), and **any** partition has no committed offset | the same refusal; `readFromBeginning` is **not consulted** |
+| C. group in use, no position | no position, no import setting, the group has committed offsets for **some** partitions but not all | refuse `kafka.source.committed_offsets_incomplete`, naming the partitions (the group is in use, so a gap is not a new group) |
+
+Also: if the committed offsets **cannot be read** (broker error, authorization, timeout) the source refuses with
+`kafka.source.committed_offsets_unreadable`; it never defaults. Where all partitions are committed, the source
+resumes from them and logs the offsets at INFO.
+
+**Never a silent fall-back.** In none of A, B or C does the source choose earliest or latest on its own. The one
+way past a refusal is explicit: a setting `startOnMissingOffsets` with values `fail` (the default), `earliest`
+and `latest`, which the user sets knowingly, applies only where a refusal would otherwise fire, and is logged at
+WARN on every start it is used. (A partition added to a topic after the group was last committed legitimately
+has no offset; under A and C the source refuses and names it, and `earliest` is the usual answer. The refusal is
+the cost of not guessing.) The CLI never writes `startOnMissingOffsets`.
+
+**Not guarded, and stated:** a brand-new group (no position, no import setting, **no** committed offsets at all)
+keeps the documented `readFromBeginning` behaviour, now logged at INFO as "new consumer group". That is an
+explicit configured start for a group that has never consumed, not a fallback, but with the default it still
+starts at the end; whether to require a choice there is open decision 4's second question.
+
+The setting names (`import.requireCommittedOffsets`, `startOnMissingOffsets`) are proposals for KF-1's review.
+An older Kafka source given them is refused by the SDK's unrecognized-parameter validation
+(`config.Validate`, `conduit-commons/config/config.go:89-109`), the same mechanism and the same unproven-here
+caveat as the MySQL setting; KF-1 owns the test. Upgrade: A changes behaviour for existing pipelines that have a
+position and lost offsets (today silent skip, then a coded refusal), so the release note says so and names
+`startOnMissingOffsets`.
+
+Guards, each `// guard: <name> tests=<regexp>`:
+- `kafka-committed-offsets-known` (cases A and C) `tests=TestSource_Open_RefusesWhenCommittedOffsetsMissingOrIncomplete`
+- `kafka-import-requires-committed-offsets` (case B) `tests=TestSource_Open_ImportRefusesWithoutCommittedOffsets`
+- `kafka-offsets-unreadable-fail-closed` `tests=TestSource_Open_RefusesWhenCommittedOffsetsUnreadable`
+
+Tests (real Kafka broker, the connector's integration suite): the three above; `TestSource_Open_NoPositionNewGroupHonoursReadFromBeginning`
+(the unguarded case still works and is logged); `TestSource_Open_StartOnMissingOffsetsIsExplicitAndLogged`;
+and the race the review asked for, `TestSource_Open_ImportRefusesWhenOneOffsetDeletedAfterPreflight`: commit
+offsets for every partition of a topic in the group, run the importer's preflight (passes), **delete one
+partition's offset** (`kafka-consumer-groups --delete-offsets`), then start the imported pipeline and require
+`kafka.source.committed_offsets_missing` with that partition named and **no record delivered**.
+
 ### Error codes
 
 `mysql.import.*` from the connector: `offset_unrecognized`, `snapshot_in_progress`, `other_server`,
 `not_in_server_history`, `server_unprovable`, `binlog_purged`, `position_not_boundary`, `setting_invalid`,
-`coverage_unproven`. `kafka.import.*`: `offsets_missing`, `group_active`, `group_exists`.
+`coverage_unproven`. `kafka.import.*`: `offsets_missing`, `group_active`, `group_exists`. `kafka.source.*` (KF-1): `committed_offsets_missing`, `committed_offsets_incomplete`, `committed_offsets_unreadable`.
 `migrate.kafka_connect.*` from the CLI: the existing list plus `table_coverage_unproven`,
 `offset_import_unsupported`. Each carries the config path and a fix, passes through the CLI unchanged, and is
 listed in `llms.txt` and the docs. Exit codes follow `20260706-deterministic-cli-exit-codes.md`. Every mode
@@ -462,7 +516,11 @@ stays in the suite and fails by design until fixed.
 | GTID event at the boundary is not the next GNO after Debezium's `gtids`, or is in the set | `gtid_not_next` / `gtid_already_delivered`; nothing written | forged `gtids` ranges |
 | The offset's `pos` is the end of a GTID event but the dump at `pos - 79` is another event | scan from the file start finds the event ending at `pos`; if none, `position_not_boundary` | server whose GTID events are not 79 bytes |
 | Imported start reaches the first position without a GTID anchor | `anchor_missing`, source stops, nothing written | `TestImportStartWithoutGTIDEventIsRefused` |
-| Kafka source's committed offsets lost after the pipeline has run | KF-1: fail closed with `kafka.source.committed_offsets_missing` | delete group offsets after a first run |
+| Kafka source's committed offsets lost after the pipeline has run | KF-1 case A: `kafka.source.committed_offsets_missing`; nothing delivered | delete group offsets after a first run |
+| **Imported Kafka pipeline (no position), one partition's group offset deleted after the preflight** | KF-1 case B: `committed_offsets_missing`, partition named, `readFromBeginning` not consulted, nothing delivered | `TestSource_Open_ImportRefusesWhenOneOffsetDeletedAfterPreflight` |
+| Imported pipeline, group offsets expired during a delay between `--dry-run` and cutover, or a `--offsets-from file` flow | the same refusal | the same test with the whole group's offsets deleted |
+| No position, group partly committed | KF-1 case C: `committed_offsets_incomplete` | `TestSource_Open_RefusesWhenCommittedOffsetsMissingOrIncomplete` |
+| Broker unreachable or unauthorized when reading the group's offsets | `committed_offsets_unreadable`; no default | `TestSource_Open_RefusesWhenCommittedOffsetsUnreadable` |
 | Offset has a key this design does not know | refused | fuzz and golden |
 | Position at the end of the log, GTID off | `position_not_boundary`: nothing proves the boundary | test on a quiet server |
 | Kafka sink group still has members | `group_active` | start the Connect sink, import |
@@ -555,15 +613,15 @@ to 3k lines with tests is 1.5 to 3 build days. I adopt the reviewer's build figu
 | MO-1 | conduit-connector-mysql | `source/dbzoffset`: parse, shape and offline checks, GTID-set arithmetic, plan, errors, golden and fuzz and property tests. No I/O. Written to #268's types | 1 | 1.5 | 4 | 1.0 | 2.5 | about 1.5k lines, the shape of `pg#411` |
 | MO-2 | conduit-connector-mysql | `cdc.import.debeziumOffset` in `Open`, live checks (identity, GTID subset, purge, GTID-event find with scan fallback, `gtid_not_next`), the anchoring rules and guard, table coverage, SDK-refusal test, chaos and external-state tests, real-Debezium e2e incl. T1b. Needs #268 merged | 1 | 3.5 | 4 | 1.0 | 4.5 | the largest: wiring, the anchor work and three test suites; the tests dominate. 4.5 if T4 forces a handled snapshot-offset shape |
 | MO-3 | conduit | CLI for MySQL: stop, read, dry run (`--peek` row count), proof from the change topic and `--attest-snapshotted-tables`, cutover, `--check-rollback`, report fields, harness goldens; `--finish-import` and the pin only if MO-2's SDK-refusal test fails. Needs the CLI design's shared surface (#3004) | 1 | 2.5 | 4 | 1.0 | 3.5 | glue over MO-1's package and the Postgres CLI's journal and offset readers. +2.0 build if #3004 has not landed |
-| KF-1 | conduit-connector-kafka | **Kafka source fails closed when committed offsets are missing.** If the pipeline has a saved position (the group has been used) and the broker holds no committed offset for an assigned partition, `Open` stops with `kafka.source.committed_offsets_missing` (config path `readFromBeginning`, fix: set it `true` to re-deliver, or `false` knowingly to start at the end). A pipeline with no position keeps today's `readFromBeginning` behaviour. Guard, chaos test, upgrade test, runbook | 1 | 1.0 | 4 | 1.0 | 2.0 | small code, mostly tests; an existing data-loss path that stays open under the October rules until this lands |
-| MO-4 | conduit | Sink group import: CLI preflight (`offsets_missing`, `group_active`). Needs KF-1 | 1 | 1.5 | 4 | 1.0 | 2.5 | a preflight over the Kafka admin client the CLI already uses for the topic reader |
-| MO-5 | conduit | MirrorMaker 2: read `connect-offsets`, commit `N+1` to a new group, refuse an existing one | 1 | 1.5 | 4 | 1.0 | 2.5 | one reader, one group commit, refusals |
+| KF-1 | conduit-connector-kafka | **Kafka source never starts from an unestablished position** (design below, _KF-1: the Kafka source guard_): saved-position case, no-position case with an incomplete group, and the explicit `import.requireCommittedOffsets` setting the CLI writes on every imported Kafka pipeline. Coded errors, guards, chaos and upgrade tests, runbook | 1 | 1.5 | 4 | 1.0 | 2.5 | the logic is one committed-offsets read and three branches; the tests (six cases, a deleted-offset race, upgrade) are the bulk. 2.0 if the broker admin client needs wiring the source does not have |
+| MO-4 | conduit | Sink group import: CLI preflight (`offsets_missing`, `group_active`), and writes `groupID` and `import.requireCommittedOffsets: true` on the pipeline. Needs KF-1 | 1 | 1.5 | 4 | 1.0 | 2.5 | a preflight over the Kafka admin client the CLI already uses for the topic reader, plus two settings in the emitted pipeline |
+| MO-5 | conduit | MirrorMaker 2: read `connect-offsets`, commit `N+1` to a new group, refuse an existing one; writes `groupID` and `import.requireCommittedOffsets: true` on the pipeline. Needs KF-1 | 1 | 1.5 | 4 | 1.0 | 2.5 | one reader, one group commit, refusals |
 | MO-6 | conduit | Runbooks, `llms.txt`, `conduit.io` docs, `--json` goldens, harness promotion, release notes text | 2 | 0.75 | 1 | 0.25 | 1.0 | docs and goldens |
-| | | | | **12.25** | | **6.25** | **18.5** |
+| | | | | **12.75** | | **6.25** | **19.0** |
 
 Ranges and assumptions: MO-3 is 3.5 only if the shared CLI surface (#3004) has merged; add 2.0 build if its
 flags, offset readers and journal are still to be written. The exact-skip option adds about 1 build day to MO-2
-and is not counted. KF-1 and MO-5 are independent of MO-1 to MO-3 and can run in parallel; MO-4 waits for KF-1.
+and is not counted. KF-1 is independent of MO-1 to MO-3 and can run in parallel; MO-4 and MO-5 wait for KF-1.
 MySQL resumes without a re-snapshot after MO-3 (10.5 agent-days of this plan in sequence: MO-1, MO-2, MO-3),
 sinks after KF-1 and MO-4.
 
@@ -585,10 +643,14 @@ sinks after KF-1 and MO-4.
    (`mysql.import.server_unprovable`) until T3 settles whether `ts_sec` can gate it** (the earlier option two).
    **Recommendation: decide it once, on #268.** The window here ends at the first ack.
 4. **Kafka source skips when committed offsets are missing.** An existing data-loss path of
-   `conduit-connector-kafka`, unrelated to import until a group loses its offsets. It is now a row in the plan,
-   **KF-1 (Tier 1, 2.0 agent-days)**, to land before MO-4. Options: fix it (recommended), or rely on the
-   importer's preflight, which cannot cover a group that loses its offsets after the check. Under the October
-   rules the gap stays open until KF-1 merges.
+   `conduit-connector-kafka`, and, unlike what the first revision said, **not only for pipelines that have a
+   saved position**: an imported sink or MM2 pipeline starts with none. It is a row in the plan, **KF-1 (Tier 1,
+   2.5 agent-days)**, to land before MO-4 and MO-5, with a connector-side guard for the no-position case. Options:
+   fix it (recommended), or rely on the importer's preflight, which cannot cover a group that loses its offsets
+   between the preflight and `Open`. Under the October rules the gap stays open until KF-1 merges. **Second
+   question:** should a brand-new group with no commits and a default `readFromBeginning` also refuse until the
+   user chooses? That is a breaking change for every new Kafka pipeline and is **not** in KF-1; I recommend a
+   separate decision.
 5. **Order of work.** Options: MySQL, sinks, MM2 (recommended), or sinks first. **Recommendation: MySQL
    first,** because it is what the roadmap item names and its design is verified; sinks next, because they are
    most of the installed base but their semantics are UNVERIFIED here and want their own real-Connect run.
