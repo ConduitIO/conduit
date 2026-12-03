@@ -44,14 +44,16 @@ func (p errorRecordProcessor) Process(_ context.Context, recs []opencdc.Record) 
 }
 func (p errorRecordProcessor) Teardown(context.Context) error { return nil }
 
+// unavailable is registered once per process: conduiterr.Register panics on a
+// second registration, which -count>1 would otherwise trigger.
+var unavailable = conduiterr.Register("test.funnel.registry_unavailable_like", codes.Unavailable)
+
 // Under the default DLQ (window 1, threshold 0) a nack carrying a code on the
 // closed list is fatal on arch v2 (#2997): the worker returns a fatal error, so
 // the pipeline degrades instead of going Recovering. A transient code is
 // refused with a plain error as before. In every case nothing is acked at the
 // source, delivered to the destination or written to the DLQ (invariants 1, 3).
 func TestWorker_DefaultDLQ_EngineFatalCodes(t *testing.T) {
-	unavailable := conduiterr.Register("test.funnel.registry_unavailable_like", codes.Unavailable)
-
 	tests := []struct {
 		name      string
 		proc      func() Processor
