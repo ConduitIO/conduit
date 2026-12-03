@@ -1,0 +1,404 @@
+// Copyright © 2026 Meroxa, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package emit
+
+import (
+	"fmt"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/conduitio/conduit/pkg/kcmigrate"
+	"github.com/conduitio/conduit/pkg/kcmigrate/rules"
+)
+
+// Emit kinds and the finisher of the Debezium MySQL family. The target is
+// ConduitIO/conduit-connector-mysql (plugin "mysql", v0.6.0 when these rules
+// were written), whose source takes one connection string (dsn) that names
+// the database, and a tables setting of regular expressions matched against
+// the table names of that one database.
+const (
+	// KindMySQLDSN records one part of the source's dsn (host, port, user,
+	// password, tls, timeout) for the mysql-pipeline finisher to assemble.
+	KindMySQLDSN = "mysql-dsn"
+	// KindMySQLDatabase records database.include.list as the database of
+	// the dsn, when it names one literal database.
+	KindMySQLDatabase = "mysql-database"
+	// KindMySQLTables writes table.include.list as the source's tables,
+	// only when that reads exactly the tables Debezium read.
+	KindMySQLTables = "mysql-tables"
+	// KindMySQLTopic records topic.prefix for the finisher, which writes the
+	// destination topic template <prefix>.<database>.<table>.
+	KindMySQLTopic = "mysql-topic"
+
+	// FinishMySQL assembles the dsn, defaults tables, and writes the topic.
+	FinishMySQL = "mysql-pipeline"
+)
+
+// settingDSN is the dsn setting of the mysql source.
+const settingDSN = "dsn"
+
+// mysqlDSNParts are the dsn parts the mysql-dsn kind accepts.
+var mysqlDSNParts = []string{"host", "port", "user", "password", "tls", "timeout"}
+
+var (
+	// mysqlHost and mysqlUser hold only characters that cannot end a DSN
+	// part early: go-sql-driver reads user:password@tcp(host:port)/db?params.
+	mysqlHost = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
+	mysqlUser = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+	// mysqlName is a database or table name written as a literal: lowercase
+	// letters, digits and underscores, so that no character is a regex
+	// metacharacter of Debezium's include lists or of the connector's tables.
+	mysqlName = regexp.MustCompile(`^[a-z0-9_]+$`)
+	// mysqlBuiltin are the databases Debezium skips while table.ignore.builtin
+	// is true (its default); the mysql source would read them.
+	mysqlBuiltin = []string{"mysql", "sys", "information_schema", "performance_schema"}
+	// topicPrefix is the character set Debezium allows in topic.prefix.
+	topicPrefix = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+	msTimeout   = regexp.MustCompile(`^[0-9]+$`)
+)
+
+// mysqlState is what the MySQL kinds recorded for the finisher.
+type mysqlState struct {
+	parts     map[string]string // dsn parts
+	databases map[string]string // key -> database it names (database.include.list, table.include.list)
+	topic     string            // topic.prefix value, "" if none
+	topicKey  string
+}
+
+func (p *Plan) mysqlState() *mysqlState {
+	if p.mysql == nil {
+		p.mysql = &mysqlState{parts: map[string]string{}, databases: map[string]string{}}
+	}
+	return p.mysql
+}
+
+func isMySQLDSNPart(name string) bool { return slices.Contains(mysqlDSNParts, name) }
+
+func blockEntry(d *rules.Decision, code, reason, fix string) {
+	d.Entry = kcmigrate.Entry{
+		Key: d.Entry.Key, Status: kcmigrate.StatusUnsupported, Origin: d.Entry.Origin, Blocking: true,
+		Code: code, Reason: reason, Fix: fix,
+	}
+}
+
+func (p *Plan) settingPath(side, name string) (string, error) {
+	idx, err := p.sides(side)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("/pipelines/0/connectors/%d/settings/%s", idx[0], escapePointer(name)), nil
+}
+
+// mysqlDSNPart records one dsn part. A secret part (the password, or a value
+// that is a config-provider reference) becomes a ${VAR} reference, so the
+// assembled dsn never carries a plaintext secret. A literal that could end
+// its part early is refused, never escaped by guess.
+func mysqlDSNPart(p *Plan, d *rules.Decision) error {
+	part := d.Emit.Args["part"]
+	if !isMySQLDSNPart(part) {
+		return cerrors.Errorf("key %s: mysql-dsn part %q is not one of %v", d.KV.Key, part, mysqlDSNParts)
+	}
+	value := strings.TrimSpace(d.KV.Value.Reveal())
+	if v, ok := d.Emit.Args["value"]; ok {
+		value = v // a fixed value the rule decided (tls from database.ssl.mode)
+	}
+	env := ""
+	if d.Secret || kcmigrate.IsSecretKey(d.KV.Key) || rules.IsReference(value) {
+		value, env = p.secretRef(d)
+	} else {
+		bad := ""
+		switch part {
+		case "host":
+			if !mysqlHost.MatchString(value) {
+				bad = "is not a plain host name or IPv4 address"
+			}
+		case "user":
+			if !mysqlUser.MatchString(value) {
+				bad = "has characters that cannot be written into a DSN without escaping"
+			}
+		case "port":
+			if n, err := strconv.Atoi(value); err != nil || n < 1 || n > 65535 {
+				bad = "is not a port number"
+			}
+		case "timeout":
+			if !msTimeout.MatchString(value) {
+				bad = "is not a number of milliseconds"
+			} else {
+				value += "ms"
+			}
+		}
+		if bad != "" {
+			blockEntry(d, kcmigrate.CodeKeyUnsupported.Reason(),
+				d.KV.Key+" "+bad+", so it is not written into the source's dsn.",
+				"Set the source's dsn by hand (user:password@tcp(host:port)/database), or fix the value and re-run.")
+			return nil
+		}
+	}
+	p.mysqlState().parts[part] = value
+	path, err := p.settingPath(SideSource, settingDSN)
+	if err != nil {
+		return err
+	}
+	d.Entry.Target = &kcmigrate.EntryTarget{ConfigPath: path, Env: env}
+	d.Entry.Secret = env != ""
+	return nil
+}
+
+// mysqlDatabase records the one database database.include.list names. The
+// connector reads one database, the one in its dsn.
+func mysqlDatabase(p *Plan, d *rules.Decision) error {
+	value := strings.TrimSpace(d.KV.Value.Reveal())
+	parts := listSplit.Split(value, -1)
+	switch {
+	case value == "":
+		blockEntry(d, kcmigrate.CodeKeyUnsupported.Reason(),
+			d.KV.Key+" is empty, which Debezium reads as every database. The mysql source reads one database.",
+			"Set "+d.KV.Key+" to the one database to read, then re-run.")
+		return nil
+	case len(parts) > 1:
+		blockEntry(d, kcmigrate.CodeTargetCapabilityMissing.Reason(),
+			d.KV.Key+" names several databases. The mysql source reads the tables of the one database in its dsn.",
+			"Split the connector into one Kafka Connect connector per database and migrate each, or keep this connector on Kafka Connect.")
+		return nil
+	case !mysqlName.MatchString(parts[0]):
+		blockEntry(d, kcmigrate.CodeKeyUnsupported.Reason(),
+			d.KV.Key+" entry "+parts[0]+" is not a lowercase literal database name. Debezium reads each entry as a case-insensitive regular expression, so migrate cannot tell which database it names.",
+			"Write the database name in lowercase letters, digits and underscores (a regular expression cannot be translated), or keep this connector on Kafka Connect.")
+		return nil
+	}
+	if slices.Contains(mysqlBuiltin, parts[0]) {
+		blockEntry(d, kcmigrate.CodeKeyUnsupported.Reason(),
+			d.KV.Key+" names the built-in database "+parts[0]+", which Debezium skips unless table.ignore.builtin is false and the mysql source would read.",
+			"Remove "+parts[0]+" from "+d.KV.Key+", or keep this connector on Kafka Connect.")
+		return nil
+	}
+	p.mysqlState().databases[d.KV.Key] = parts[0]
+	path, err := p.settingPath(SideSource, settingDSN)
+	if err != nil {
+		return err
+	}
+	d.Entry.Target = &kcmigrate.EntryTarget{ConfigPath: path}
+	d.Entry.Reason = "The database becomes the database of the source's dsn. The mysql source reads the tables of that one database."
+	return nil
+}
+
+// mysqlTables translates table.include.list into the mysql source's tables,
+// only when the result reads exactly the tables Debezium read.
+//
+// Debezium matches each entry, as a case-insensitive regular expression,
+// against the whole name database.table. The mysql source applies each tables
+// entry as an unanchored regular expression to the bare table names of the
+// dsn's database (source.go, processTableRule: re.MatchString), so a plain
+// name orders also selects orders_archive. Every translated entry is therefore
+// written anchored, ^orders$, which selects the one table, and the database
+// part of each entry becomes the dsn's database.
+//
+// Anything else is a blocking entry: a regular expression, a name with
+// uppercase letters or other characters, entries in more than one database.
+// Nothing is written as a pattern that could read another table.
+func mysqlTables(p *Plan, d *rules.Decision) error {
+	key := d.KV.Key
+	value := strings.TrimSpace(d.KV.Value.Reveal())
+	if value == "" {
+		blockEntry(d, kcmigrate.CodeKeyUnsupported.Reason(),
+			key+" is empty, which Debezium reads as no table filter: every table of every database.",
+			"Set "+key+" to the tables to read, as database.table entries in one database, then re-run.")
+		return nil
+	}
+	var db string
+	var tables []string
+	for _, part := range listSplit.Split(value, -1) {
+		s, t, qualified := strings.Cut(part, ".")
+		switch {
+		case part == "":
+			blockEntry(d, kcmigrate.CodeKeyUnsupported.Reason(),
+				key+" has an empty element (a doubled or trailing comma), which names no table.",
+				"Remove the empty element from "+key+", then re-run.")
+			return nil
+		case !qualified:
+			blockEntry(d, kcmigrate.CodeKeyUnsupported.Reason(),
+				key+" entry "+part+" has no database. Debezium matches each entry against the whole name database.table, so "+part+" selects no table.",
+				"Write every entry as database.table, then re-run.")
+			return nil
+		case !mysqlName.MatchString(s) || !mysqlName.MatchString(t):
+			blockEntry(d, kcmigrate.CodeKeyUnsupported.Reason(),
+				key+" entry "+part+" is not a literal lowercase database.table name. Debezium reads entries as case-insensitive regular expressions and the source applies its own patterns to case-sensitive table names, so migrate cannot tell which tables the entry selects.",
+				"List the tables as lowercase database.table entries of letters, digits and underscores, or keep this connector on Kafka Connect.")
+			return nil
+		case slices.Contains(mysqlBuiltin, s):
+			blockEntry(d, kcmigrate.CodeKeyUnsupported.Reason(),
+				key+" entry "+part+" is in the built-in database "+s+", which Debezium skips unless table.ignore.builtin is false and the mysql source would read.",
+				"Remove "+part+" from "+key+", or keep this connector on Kafka Connect.")
+			return nil
+		case db != "" && s != db:
+			blockEntry(d, kcmigrate.CodeTargetCapabilityMissing.Reason(),
+				key+" lists tables in more than one database ("+db+", "+s+"). The mysql source reads the tables of the one database in its dsn.",
+				"Split the connector into one Kafka Connect connector per database and migrate each, or keep this connector on Kafka Connect.")
+			return nil
+		}
+		db = s
+		if anchored := "^" + t + "$"; !slices.Contains(tables, anchored) {
+			tables = append(tables, anchored)
+		}
+	}
+	if err := set(p, d, SideSource, settingTables, strings.Join(tables, ","), ""); err != nil {
+		return err
+	}
+	if d.Entry.Blocking || d.Entry.Target == nil {
+		return nil // a conflict or a higher layer: the tables are not this key's
+	}
+	p.mysqlState().databases[key] = db
+	d.Entry.Reason = "Every entry is in database " + db + ", which becomes the database of the source's dsn. Each table is written anchored (^name$), because the source reads a tables entry as an unanchored regular expression and a plain name would also select every table whose name contains it. " +
+		"Debezium matches case-insensitively and the source's patterns are case-sensitive, so a table whose name differs from the entry only in case is not read. " +
+		"The tables are resolved when the pipeline starts, and a table with no primary key fails the snapshot at start unless tableConfig.<table>.sortingColumn is set (error mysql.snapshot.table_without_key)."
+	return nil
+}
+
+// mysqlTopic records topic.prefix. The topic name is written by the
+// finisher, which also knows the database.
+func mysqlTopic(p *Plan, d *rules.Decision) error {
+	value := strings.TrimSpace(d.KV.Value.Reveal())
+	if !topicPrefix.MatchString(value) {
+		blockEntry(d, kcmigrate.CodeKeyUnsupported.Reason(),
+			d.KV.Key+" is not a valid topic prefix (letters, digits, '.', '_' and '-'), so no topic name can be derived from it.",
+			"Set the destination topic by hand, or fix the value and re-run.")
+		return nil
+	}
+	st := p.mysqlState()
+	st.topic, st.topicKey = value, d.KV.Key
+	path, err := p.settingPath(SideDestination, "topic")
+	if err != nil {
+		return err
+	}
+	d.Entry.Target = &kcmigrate.EntryTarget{ConfigPath: path}
+	return nil
+}
+
+// mysqlPipeline is the finisher of the Debezium MySQL family.
+//
+//   - dsn: written when the config names a host and user. TLS is decided only
+//     by database.ssl.mode=disabled (tls=false). With any other mode, or none
+//     (Debezium then negotiates, "preferred"), the dsn's tls parameter is a
+//     variable the operator sets, so a migrated pipeline is never given a
+//     connection string whose TLS the migration chose by default: the
+//     go-sql-driver default is plaintext.
+//   - tables: "*" when table.include.list is absent and the database is known,
+//     with the blocking default note of the rule file (the table list is
+//     resolved at start). When the key is present but refused, tables stays
+//     unset and becomes a required variable.
+//   - topic: <prefix>.<database>.<table> when the prefix and the database
+//     are known, the topic names Debezium wrote.
+func mysqlPipeline(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
+	st := p.mysqlState()
+	var notes []kcmigrate.Note
+
+	// The database: every key that named one must agree.
+	db := ""
+	var keys []string
+	for k := range st.databases {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		switch d := st.databases[k]; {
+		case db == "":
+			db = d
+		case d != db:
+			return append(notes, kcmigrate.Note{
+				Code: kcmigrate.CodeKeyConflict.Reason(), Blocking: true, Rule: FinishMySQL + "/database",
+				Reason: strings.Join(keys, " and ") + " name different databases (" + db + ", " + d + "). The mysql source reads one database.",
+				Fix:    "Make the keys name one database, or split the connector, then re-run.",
+			}), nil
+		}
+	}
+
+	if db == "" {
+		named := false
+		for _, k := range []string{"database.include.list", "database.whitelist", "table.include.list", "table.whitelist"} {
+			_, ok := p.config[k]
+			named = named || ok
+		}
+		if !named {
+			notes = append(notes, kcmigrate.Note{
+				Code: kcmigrate.CodeDefaultDiffers.Reason(), Blocking: true, Rule: FinishMySQL + "/database",
+				Reason: "Neither database.include.list nor table.include.list names a database, so Debezium reads every database. The mysql source reads the tables of the one database in its dsn.",
+				Fix:    "Set database.include.list to the one database to read (one Kafka Connect connector per database), then re-run.",
+			})
+		}
+	}
+
+	if _, hasTables := p.config["table.include.list"]; !hasTables && db != "" {
+		if _, _, err := p.Set(SideSource, settingTables, "*", "(default tables)"); err != nil && !isConflict(err) {
+			return nil, cerrors.Errorf(FinishMySQL+": %w", err)
+		}
+	}
+
+	_, legacyPrefix := p.config["database.server.name"]
+	_, modernPrefix := p.config["topic.prefix"]
+	switch {
+	case st.topic != "" && db != "":
+		tmpl := st.topic + "." + db + "." + collectionTemplate
+		if _, _, err := p.Set(SideDestination, "topic", tmpl, st.topicKey); err != nil && !isConflict(err) {
+			return nil, cerrors.Errorf(FinishMySQL+": %w", err)
+		}
+	case !legacyPrefix && !modernPrefix:
+		notes = append(notes, kcmigrate.Note{
+			Code: kcmigrate.CodeKeyRequired.Reason(), Blocking: true, Rule: FinishMySQL + "/topic.prefix",
+			Reason: "The connector requires topic.prefix, which has no upstream default, and the config does not set it; Kafka Connect rejects this config, so it is not the one the running connector uses.",
+			Fix:    "Set topic.prefix to the value of the running connector (GET /connectors/<name>/config), then re-run.",
+		})
+	}
+
+	parts := st.parts
+	if parts["host"] == "" || parts["user"] == "" {
+		return notes, nil // the require-key notes say what is missing; no dsn is guessed
+	}
+	tls := parts["tls"]
+	if tls == "" {
+		// No TLS decision (database.ssl.mode absent or not disabled; the entry
+		// or the default note says why it is blocking). The dsn's tls is a
+		// variable the operator must set, so the pipeline never starts with a
+		// transport the migration chose. The other parts stay translated.
+		name := strings.Trim(envUnsafe.ReplaceAllString("KC_"+strings.ToUpper(p.ID+"_SOURCE_TLS"), "_"), "_")
+		env := p.envs.claim(name, p.ID+"\x00mysql tls")
+		p.secrets = append(p.secrets, Secret{Env: env, Connector: p.ID, Key: "tls", Origin: "the tls parameter of the mysql source's dsn, decided by database.ssl.mode"})
+		tls = "${" + env + "}"
+	}
+	port := parts["port"]
+	if port == "" {
+		port = "3306" // Debezium's default for database.port
+	}
+	cred := parts["user"]
+	if pw := parts["password"]; pw != "" {
+		cred += ":" + pw
+	}
+	params := []string{"tls=" + tls}
+	if t := parts["timeout"]; t != "" {
+		params = append(params, "timeout="+t)
+	}
+	dsn := cred + "@tcp(" + parts["host"] + ":" + port + ")/" + db + "?" + strings.Join(params, "&")
+	if _, _, err := p.Set(SideSource, settingDSN, dsn, "(mysql-dsn)"); err != nil && !isConflict(err) {
+		return nil, cerrors.Errorf(FinishMySQL+": %w", err)
+	}
+	return notes, nil
+}
+
+func isConflict(err error) bool {
+	var c *ConflictError
+	return cerrors.As(err, &c)
+}

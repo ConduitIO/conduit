@@ -1,0 +1,930 @@
+# Debezium MySQL (io.debezium.connector.mysql.MySqlConnector) to the standalone
+# mysql source (ConduitIO/conduit-connector-mysql, v0.6.0) and builtin:kafka
+# destination. Mapping design
+# docs/design-documents/20261014-migrate-kafka-connect-mapping-and-harness.md,
+# "Debezium MySQL". Key list: Debezium 3.7.1.Final, "Debezium connector for
+# MySQL" reference, https://debezium.io/documentation/reference/stable/connectors/mysql.html
+# (fetched 2026-12-03, all 125 documented properties), plus the keys that page
+# names outside its property tables (schema.history.internal.*, signal.*,
+# database.history.*, the *.whitelist and *.blacklist legacy names).
+#
+# The mysql source emits OpenCDC records. The Debezium output mode for MySQL
+# (docs/design-documents of conduit-connector-mysql, 20261016) is not in v0.6.0
+# and the debezium.encode processor has not landed, so every migration carries
+# the blocking note kc.output_shape_differs, and every key that shapes the
+# Debezium envelope or its types is unsupported and blocking.
+#
+# What the mysql source reads, from its v0.6.0 source (tag bde96414):
+#   - dsn: one go-sql-driver connection string, which names the database;
+#   - tables: comma-separated regular expressions, applied UNANCHORED to the bare
+#     table names of that one database, in order ("-" prefix excludes), resolved
+#     once at start (source.go getAndFilterTables, processTableRule);
+#   - the binlog connection inherits the dsn's tls parameter
+#     (common/utils.go buildCanalConfig).
+# Value handling (schema.go): NULL becomes the Go zero value of the column type
+# (0, "", false), DECIMAL and NUMERIC become Avro double, DATE, TIME, DATETIME and
+# TIMESTAMP become strings, BIT becomes fixed[8], and a BIGINT UNSIGNED above
+# 2^63-1 stops the source (mysql.unsigned_overflow) instead of being emitted.
+rulesVersion: 1
+scope: source
+class: io.debezium.connector.mysql.MySqlConnector
+upstream: {name: debezium, version: "3.7.1.Final"}
+emits:
+  - {plugin: mysql, role: source}
+  - {plugin: builtin:kafka, role: destination}
+notes:
+  - code: kc.output_shape_differs
+    blocking: true
+    reason: "Debezium-compatible output mode for MySQL is not available. The mysql source emits OpenCDC records, not the Debezium envelope (before/after structs, source, op, ts_ms), its schemas or its change topics, so consumers of the Debezium envelope break. The values differ too, as the connector v0.6.0 writes them: a NULL column becomes the zero value of its type (0, an empty string, false) instead of null, DECIMAL and NUMERIC become double (precision is lost beyond about 15 significant digits), DATE, TIME, DATETIME and TIMESTAMP become strings, BIT becomes a fixed[8], and a BIGINT UNSIGNED above 9223372036854775807 stops the source. The key is encoded differently and the Kafka destination partitions by a hash of it, so a key can move to another partition across the cutover (invariant 4: per-partition order). The pipeline starts with a new snapshot: no Debezium offset is imported for MySQL, so every row is delivered again."
+    fix: "Keep this connector on Kafka Connect until the Debezium output mode and strict types ship for MySQL (#3032, #3040), or accept the differences with --accept-gaps after checking that no consumer depends on null, decimal or the envelope."
+finish:
+  - {kind: require-key, key: database.hostname}
+  - {kind: require-key, key: database.user}
+  - {kind: mysql-pipeline}
+keys:
+  # --- Connection ---
+  - key: database.hostname
+    diff: identity
+    status: translated
+    reason: "Becomes part of the source's dsn."
+    emit: {kind: mysql-dsn, part: host, side: source}
+  - key: database.port
+    diff: identity
+    status: translated
+    reason: "Becomes part of the source's dsn."
+    emit: {kind: mysql-dsn, part: port, side: source}
+  - key: database.user
+    diff: identity
+    status: translated
+    reason: "Becomes part of the source's dsn."
+    emit: {kind: mysql-dsn, part: user, side: source}
+  - key: database.password
+    secret: true
+    diff: secret
+    status: translated
+    reason: "Becomes part of the source's dsn, as a variable."
+    emit: {kind: mysql-dsn, part: password, side: source}
+  - key: connect.timeout.ms
+    diff: tuning
+    status: approximated
+    code: kc.key_approximated
+    reason: "Becomes the timeout parameter of the dsn, which bounds opening a connection."
+    emit: {kind: mysql-dsn, part: timeout, side: source}
+  - key: database.protocol
+    diff: behavior
+    values:
+      - match: ["jdbc:mysql"]
+        status: translated
+        reason: "The JDBC protocol of the MySQL driver; Conduit's source speaks the MySQL protocol."
+        emit: {kind: none}
+      - otherwise: true
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "Another JDBC protocol (a MariaDB or other driver) can change what is read."
+        fix: "Keep this connector on Kafka Connect, or accept the difference with --accept-gaps."
+  - key: database.jdbc.driver
+    diff: behavior
+    values:
+      - match: ["com.mysql.cj.jdbc.Driver"]
+        status: translated
+        reason: "The MySQL JDBC driver; Conduit's source has its own driver."
+        emit: {kind: none}
+      - otherwise: true
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "A different JDBC driver can change how values are read."
+        fix: "Keep this connector on Kafka Connect, or accept the difference with --accept-gaps."
+  - key: database.ssl.mode
+    diff: behavior
+    ignoreCase: true
+    values:
+      - match: ["disabled"]
+        status: translated
+        reason: "The connection is plaintext, as in Debezium. Becomes tls=false in the source's dsn, which the binlog connection inherits."
+        emit: {kind: mysql-dsn, part: tls, value: "false", side: source}
+      - match: ["preferred", "required", "verify_ca", "verify_identity"]
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "Debezium encrypts the connection (preferred: when the server offers TLS). The mysql source takes TLS from the tls parameter of its dsn, and no value of it is verified here to match this mode (certificate and host name checks differ), so migrate does not choose one. The tls parameter of the dsn is a variable, because a dsn written without it would be plaintext."
+        fix: "Set the tls variable of the pipeline (see secrets.env.template) to true, skip-verify, preferred or false, the values the go-sql-driver documents for its tls parameter, and check that the connection is encrypted."
+      - otherwise: true
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "Not a recognized database.ssl.mode."
+        fix: "Set database.ssl.mode to disabled, preferred, required, verify_ca or verify_identity."
+  - key: database.ssl.keystore
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "A Java keystore or truststore; the mysql source takes TLS from its dsn."
+    fix: "Export the certificates as PEM and set up the dsn's tls by hand, or keep this connector on Kafka Connect."
+  - key: database.ssl.truststore
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "A Java keystore or truststore; the mysql source takes TLS from its dsn."
+    fix: "Export the certificates as PEM and set up the dsn's tls by hand, or keep this connector on Kafka Connect."
+  - key: database.ssl.keystore.password
+    secret: true
+    diff: secret
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "A Java keystore or truststore password; the mysql source takes TLS from its dsn."
+    fix: "Export the certificates as PEM and set up the dsn's tls by hand, or keep this connector on Kafka Connect."
+  - key: database.ssl.truststore.password
+    secret: true
+    diff: secret
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "A Java keystore or truststore password; the mysql source takes TLS from its dsn."
+    fix: "Export the certificates as PEM and set up the dsn's tls by hand, or keep this connector on Kafka Connect."
+  - key: database.initial.statements
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Session statements (SET TIME ZONE, SET sql_mode) can change what is read."
+    fix: "Apply the settings at the user or server level, or keep this connector on Kafka Connect."
+  - key: {prefix: "driver."}
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "A JDBC driver setting; Conduit's MySQL source has no JDBC driver."
+    fix: "Express the setting in the dsn parameters, or keep this connector on Kafka Connect."
+  - key: database.query.timeout.ms
+    diff: tuning
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "The mysql source has its own query handling."
+    fix: "None needed."
+  - key: connect.keep.alive
+    diff: tuning
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "The mysql source manages its own connections."
+    fix: "None needed."
+  - key: connect.keep.alive.max.reconnect.attempts
+    diff: tuning
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "The mysql source reconnects through pipeline recovery."
+    fix: "None needed."
+  - key: binlog.buffer.size
+    diff: tuning
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "The mysql source reads the binlog with its own settings."
+    fix: "None needed."
+  - key: binlog.net.read.timeout
+    diff: tuning
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "The mysql source reads the binlog with its own settings."
+    fix: "None needed."
+  - key: binlog.net.write.timeout
+    diff: tuning
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "The mysql source reads the binlog with its own settings."
+    fix: "None needed."
+  - key: enable.time.adjuster
+    diff: tuning
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "The mysql source reads the binlog with its own settings."
+    fix: "None needed."
+  - key: use.nongraceful.disconnect
+    diff: tuning
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "The mysql source reads the binlog with its own settings."
+    fix: "None needed."
+  - key: read.only
+    diff: tuning
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "The mysql source reads the binlog with its own settings."
+    fix: "None needed."
+  - key: database.server.id
+    diff: behavior
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "The mysql source does not expose its replication server id. Two replicas with one id disconnect each other, so make sure the pipeline does not reuse this id while the Kafka Connect connector still runs."
+    fix: "Stop the Kafka Connect connector before the pipeline starts, as for any cutover."
+
+  # --- Selection ---
+  - key: database.include.list
+    diff: behavior
+    status: translated
+    reason: "Becomes the database of the source's dsn."
+    emit: {kind: mysql-database, side: source}
+  - key: database.whitelist
+    aliasOf: database.include.list
+    diff: behavior
+  - key: database.exclude.list
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "The mysql source reads one database and has no exclusion of databases."
+    fix: "Name the one database in database.include.list, or keep this connector on Kafka Connect."
+  - key: database.blacklist
+    aliasOf: database.exclude.list
+    diff: behavior
+  - key: table.include.list
+    diff: behavior
+    status: translated
+    reason: "Becomes the source's tables, written anchored."
+    emit: {kind: mysql-tables, side: source}
+  - key: table.whitelist
+    aliasOf: table.include.list
+    diff: behavior
+  - key: table.exclude.list
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "The source's tables takes exclusions only as patterns that follow an inclusion; a Debezium exclusion list is a regular expression of database.table and migrate does not translate it."
+    fix: "List the tables to read in table.include.list, then re-run."
+  - key: table.blacklist
+    aliasOf: table.exclude.list
+    diff: behavior
+  - key: table.ignore.builtin
+    diff: behavior
+    ignoreCase: true
+    values:
+      - match: ["true"]
+        status: translated
+        reason: "Built-in databases are never read: migrate refuses a database.include.list or table.include.list that names one."
+        emit: {kind: none}
+      - match: ["false"]
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "Debezium skips the built-in databases (mysql, sys, information_schema, performance_schema) unless table.ignore.builtin is false; the mysql source would read them."
+        fix: "Keep this connector on Kafka Connect, or accept the difference with --accept-gaps."
+      - otherwise: true
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "Not a boolean."
+        fix: "Set true or false."
+  - key: column.exclude.list
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Column exclusion is not translated yet; the mysql source emits every column, so the excluded columns would reach the destination."
+    fix: "Add a field.exclude processor for each excluded column after migrating, or keep this connector on Kafka Connect."
+  - key: column.blacklist
+    aliasOf: column.exclude.list
+    diff: behavior
+  - key: column.include.list
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "The mysql source emits every column, so the columns outside the list would reach the destination."
+    fix: "Exclude the other columns with field.exclude processors, or keep this connector on Kafka Connect."
+  - key: column.whitelist
+    aliasOf: column.include.list
+    diff: behavior
+  - key: message.key.columns
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Custom record keys: the mysql source keys a record by the table's primary key (or a binlog position for a table without one)."
+    fix: "Keep this connector on Kafka Connect, or accept the difference with --accept-gaps."
+  - key: snapshot.include.collection.list
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Snapshot content would differ: the mysql source snapshots every table it reads."
+    fix: "Keep this connector on Kafka Connect, or accept the difference with --accept-gaps."
+  - key: {regex: "^gtid\\.source\\.(includes|excludes)$"}
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "GTID source filtering: the mysql source's positions are binlog file and offset."
+    fix: "Keep this connector on Kafka Connect, or accept the difference with --accept-gaps."
+  - key: gtid.ignore.on.recovery
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "GTID recovery behavior: the mysql source's positions are binlog file and offset."
+    fix: "Keep this connector on Kafka Connect, or accept the difference with --accept-gaps."
+
+  # --- Snapshot ---
+  - key: snapshot.mode
+    diff: behavior
+    values:
+      - match: ["initial"]
+        status: translated
+        reason: "The mysql source snapshots the tables on its first start, then streams the binlog."
+        emit: {kind: setting, side: source, name: snapshot.enabled, value: "true"}
+      - match: ["always"]
+        status: approximated
+        blocking: true
+        code: kc.key_approximated
+        reason: "Debezium snapshots on every start; the mysql source snapshots on a fresh start only (snapshot.enabled), so a restart reads the binlog from its saved position instead of re-reading the tables."
+        fix: "Accept that a restart does not re-snapshot with --accept-gaps, or keep this connector on Kafka Connect."
+        emit: {kind: setting, side: source, name: snapshot.enabled, value: "true"}
+      - match: ["never", "schema_only", "no_data"]
+        status: unsupported
+        blocking: true
+        code: kc.resume_unavailable
+        reason: "Debezium would start at the current binlog position after its stored offset. migrate does not import the Debezium offset for MySQL, and the pipeline's first start would either re-snapshot or miss every change between Debezium's last position and the pipeline's first start (invariant 3), so snapshot.enabled is not written."
+        fix: "Keep this connector on Kafka Connect until the offset import for MySQL ships, or run the pipeline with a snapshot and accept the re-read."
+      - match: ["initial_only"]
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "Debezium stops after the snapshot; no setting stops a mysql source after its snapshot."
+        fix: "Keep this connector on Kafka Connect, or accept the difference with --accept-gaps."
+      - otherwise: true
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "This snapshot mode has no equivalent in the mysql source, or it is not a mode migrate knows (including the legacy recovery, schema_only_recovery, when_needed, configuration_based and custom)."
+        fix: "Keep this connector on Kafka Connect, or accept the difference with --accept-gaps."
+  - key: snapshot.fetch.size
+    diff: tuning
+    status: translated
+    reason: "Becomes the source's snapshot.fetchSize, the rows read per fetch."
+    emit: {kind: setting, side: source, name: snapshot.fetchSize}
+  - key: snapshot.locking.mode
+    diff: behavior
+    values:
+      - match: ["minimal"]
+        status: approximated
+        code: kc.key_approximated
+        reason: "Debezium holds a global read lock briefly at the start of the snapshot. The mysql source reads the tables in key order and records its position; it does not use Debezium's lock."
+        emit: {kind: none}
+      - otherwise: true
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "Another locking mode (minimal_percona, extended, none, custom) changes what the snapshot sees while it runs."
+        fix: "Keep this connector on Kafka Connect, or accept the difference with --accept-gaps."
+  - key: snapshot.locking.mode.custom.name
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "A custom locking mode is not supported."
+    fix: "Keep this connector on Kafka Connect, or accept the difference with --accept-gaps."
+  - key: snapshot.tables.order.by.row.count
+    diff: tuning
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "The mysql source snapshots with its own settings."
+    fix: "None needed."
+  - key: snapshot.max.threads
+    diff: tuning
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "The mysql source snapshots with its own settings."
+    fix: "None needed."
+  - key: snapshot.max.threads.multiplier
+    diff: tuning
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "The mysql source snapshots with its own settings."
+    fix: "None needed."
+  - key: legacy.snapshot.max.threads
+    diff: tuning
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "The mysql source snapshots with its own settings."
+    fix: "None needed."
+  - key: min.row.count.to.stream.results
+    diff: tuning
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "The mysql source snapshots with its own settings."
+    fix: "None needed."
+  - key: snapshot.delay.ms
+    diff: tuning
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "The mysql source snapshots with its own settings."
+    fix: "None needed."
+  - key: streaming.delay.ms
+    diff: tuning
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "The mysql source snapshots with its own settings."
+    fix: "None needed."
+  - key: snapshot.lock.timeout.ms
+    diff: tuning
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "The mysql source snapshots with its own settings."
+    fix: "None needed."
+  - key: snapshot.query.mode
+    diff: behavior
+    values:
+      - match: ["select_all"]
+        status: translated
+        reason: "The mysql source reads every column of every row, as select_all does."
+        emit: {kind: none}
+      - otherwise: true
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "A custom snapshot query changes which rows or columns are read."
+        fix: "Keep this connector on Kafka Connect, or accept the difference with --accept-gaps."
+  - key: snapshot.query.mode.custom.name
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "A custom snapshot query is not supported."
+    fix: "Keep this connector on Kafka Connect, or accept the difference with --accept-gaps."
+  - key: snapshot.mode.custom.name
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "A custom snapshot mode is not supported."
+    fix: "Keep this connector on Kafka Connect, or accept the difference with --accept-gaps."
+  - key: {prefix: "snapshot.mode."}
+    diff: behavior
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "Only read when snapshot.mode is configuration_based or custom, which migrate refuses on its own entry."
+    fix: "None needed."
+  - key: snapshot.select.statement.overrides
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Custom snapshot SELECT statements change which rows or columns are read."
+    fix: "Keep this connector on Kafka Connect, or accept the difference with --accept-gaps."
+  - key: {prefix: "snapshot.select.statement.overrides."}
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "A custom snapshot SELECT statement changes which rows or columns are read."
+    fix: "Keep this connector on Kafka Connect, or accept the difference with --accept-gaps."
+  - key: {prefix: "signal."}
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Ad hoc and incremental snapshots, signals and notifications have no equivalent in the mysql source."
+    fix: "Keep this connector on Kafka Connect, or accept the difference with --accept-gaps."
+  - key: {prefix: "incremental.snapshot."}
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Ad hoc and incremental snapshots, signals and notifications have no equivalent in the mysql source."
+    fix: "Keep this connector on Kafka Connect, or accept the difference with --accept-gaps."
+  - key: {prefix: "notification."}
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Ad hoc and incremental snapshots, signals and notifications have no equivalent in the mysql source."
+    fix: "Keep this connector on Kafka Connect, or accept the difference with --accept-gaps."
+
+  # --- Output shape and values ---
+  - key: include.schema.changes
+    diff: behavior
+    ignoreCase: true
+    values:
+      - match: ["false"]
+        status: translated
+        reason: "Schema change events are not produced, as in Conduit."
+        emit: {kind: none}
+      - match: ["true"]
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "Debezium writes schema change events to the topic named by topic.prefix; Conduit does not."
+        fix: "Set include.schema.changes=false after checking that no consumer reads that topic, or keep this connector on Kafka Connect."
+      - otherwise: true
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "Not a boolean."
+        fix: "Set true or false."
+  - key: include.schema.comments
+    diff: behavior
+    ignoreCase: true
+    values:
+      - match: ["false"]
+        status: translated
+        reason: "Not produced, as in Conduit."
+        emit: {kind: none}
+      - match: ["true"]
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "Table and column comments in the schema change events and the record schemas are not produced."
+        fix: "Keep this connector on Kafka Connect, or accept the difference with --accept-gaps."
+      - otherwise: true
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "Not a boolean."
+        fix: "Set true or false."
+  - key: include.query
+    diff: behavior
+    ignoreCase: true
+    values:
+      - match: ["false"]
+        status: translated
+        reason: "Not produced, as in Conduit."
+        emit: {kind: none}
+      - match: ["true"]
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "The SQL statement is not added to the source block."
+        fix: "Keep this connector on Kafka Connect, or accept the difference with --accept-gaps."
+      - otherwise: true
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "Not a boolean."
+        fix: "Set true or false."
+  - key: skip.messages.without.change
+    diff: behavior
+    ignoreCase: true
+    values:
+      - match: ["false"]
+        status: translated
+        reason: "Not produced, as in Conduit."
+        emit: {kind: none}
+      - match: ["true"]
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "Debezium suppresses events with no change in the captured columns; Conduit would emit them."
+        fix: "Keep this connector on Kafka Connect, or accept the difference with --accept-gaps."
+      - otherwise: true
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "Not a boolean."
+        fix: "Set true or false."
+  - key: provide.transaction.metadata
+    diff: behavior
+    ignoreCase: true
+    values:
+      - match: ["false"]
+        status: translated
+        reason: "Not produced, as in Conduit."
+        emit: {kind: none}
+      - match: ["true"]
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "The <prefix>.transaction topic and transaction ids are not produced."
+        fix: "Keep this connector on Kafka Connect, or accept the difference with --accept-gaps."
+      - otherwise: true
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "Not a boolean."
+        fix: "Set true or false."
+  - key: tombstones.on.delete
+    diff: behavior
+    ignoreCase: true
+    values:
+      - match: ["false"]
+        status: translated
+        reason: "No tombstone follows a delete, as in Conduit."
+        emit: {kind: none}
+      - match: ["true"]
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "Debezium writes a tombstone after each delete, which log-compacted topics need to drop the key; Conduit does not."
+        fix: "Keep this connector on Kafka Connect, or accept that deleted keys stay in a compacted topic."
+      - otherwise: true
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "Not a boolean."
+        fix: "Set true or false."
+  - key: source.struct.version
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "The Debezium source block version has no equivalent: Conduit does not write a source block."
+    fix: "Keep this connector on Kafka Connect, or accept the difference with --accept-gaps."
+  - key: decimal.handling.mode
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Type handling: the mysql source writes NULL as the zero value of the type, DECIMAL and NUMERIC as double, date and time types as strings, BIT as fixed[8] (v0.6.0 schema.go), whatever this key says. Never translated, even at the default: representation parity is established only by a harness case."
+    fix: "Keep this connector on Kafka Connect until strict types ship for MySQL (#3040), or accept the representation with --accept-gaps."
+  - key: time.precision.mode
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Type handling: the mysql source writes NULL as the zero value of the type, DECIMAL and NUMERIC as double, date and time types as strings, BIT as fixed[8] (v0.6.0 schema.go), whatever this key says. Never translated, even at the default: representation parity is established only by a harness case."
+    fix: "Keep this connector on Kafka Connect until strict types ship for MySQL (#3040), or accept the representation with --accept-gaps."
+  - key: bigint.unsigned.handling.mode
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Type handling: the mysql source writes NULL as the zero value of the type, DECIMAL and NUMERIC as double, date and time types as strings, BIT as fixed[8] (v0.6.0 schema.go), whatever this key says. Never translated, even at the default: representation parity is established only by a harness case."
+    fix: "Keep this connector on Kafka Connect until strict types ship for MySQL (#3040), or accept the representation with --accept-gaps."
+  - key: binary.handling.mode
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Type handling: the mysql source writes NULL as the zero value of the type, DECIMAL and NUMERIC as double, date and time types as strings, BIT as fixed[8] (v0.6.0 schema.go), whatever this key says. Never translated, even at the default: representation parity is established only by a harness case."
+    fix: "Keep this connector on Kafka Connect until strict types ship for MySQL (#3040), or accept the representation with --accept-gaps."
+  - key: schema.name.adjustment.mode
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Type handling: the mysql source writes NULL as the zero value of the type, DECIMAL and NUMERIC as double, date and time types as strings, BIT as fixed[8] (v0.6.0 schema.go), whatever this key says. Never translated, even at the default: representation parity is established only by a harness case."
+    fix: "Keep this connector on Kafka Connect until strict types ship for MySQL (#3040), or accept the representation with --accept-gaps."
+  - key: field.name.adjustment.mode
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Type handling: the mysql source writes NULL as the zero value of the type, DECIMAL and NUMERIC as double, date and time types as strings, BIT as fixed[8] (v0.6.0 schema.go), whatever this key says. Never translated, even at the default: representation parity is established only by a harness case."
+    fix: "Keep this connector on Kafka Connect until strict types ship for MySQL (#3040), or accept the representation with --accept-gaps."
+  - key: inconsistent.schema.handling.mode
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Type handling: the mysql source writes NULL as the zero value of the type, DECIMAL and NUMERIC as double, date and time types as strings, BIT as fixed[8] (v0.6.0 schema.go), whatever this key says. Never translated, even at the default: representation parity is established only by a harness case."
+    fix: "Keep this connector on Kafka Connect until strict types ship for MySQL (#3040), or accept the representation with --accept-gaps."
+  - key: event.converting.failure.handling.mode
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Type handling: the mysql source writes NULL as the zero value of the type, DECIMAL and NUMERIC as double, date and time types as strings, BIT as fixed[8] (v0.6.0 schema.go), whatever this key says. Never translated, even at the default: representation parity is established only by a harness case."
+    fix: "Keep this connector on Kafka Connect until strict types ship for MySQL (#3040), or accept the representation with --accept-gaps."
+  - key: ddl.parser.type
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Type handling: the mysql source writes NULL as the zero value of the type, DECIMAL and NUMERIC as double, date and time types as strings, BIT as fixed[8] (v0.6.0 schema.go), whatever this key says. Never translated, even at the default: representation parity is established only by a harness case."
+    fix: "Keep this connector on Kafka Connect until strict types ship for MySQL (#3040), or accept the representation with --accept-gaps."
+  - key: event.deserialization.failure.handling.mode
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Debezium's handling of an event it cannot read or process (fail, warn, skip) has no setting in the mysql source. warn and skip drop events (invariant 3)."
+    fix: "Keep this connector on Kafka Connect, or accept the difference with --accept-gaps."
+  - key: event.processing.failure.handling.mode
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Debezium's handling of an event it cannot read or process (fail, warn, skip) has no setting in the mysql source. warn and skip drop events (invariant 3)."
+    fix: "Keep this connector on Kafka Connect, or accept the difference with --accept-gaps."
+  - key: converters
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Custom Debezium value converters change how column values are represented."
+    fix: "Keep this connector on Kafka Connect, or accept the difference with --accept-gaps."
+  - key: {prefix: "converters."}
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "A custom Debezium value converter changes how column values are represented."
+    fix: "Keep this connector on Kafka Connect, or accept the difference with --accept-gaps."
+  - key: {prefix: "column.mask."}
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Column masking, hashing and truncating are not part of the mysql source."
+    fix: "Mask or truncate in a processor before the destination, or keep this connector on Kafka Connect."
+  - key: {prefix: "column.truncate."}
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Column masking, hashing and truncating are not part of the mysql source."
+    fix: "Mask or truncate in a processor before the destination, or keep this connector on Kafka Connect."
+  - key: column.propagate.source.type
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Source type parameters in the field schemas are not produced."
+    fix: "Keep this connector on Kafka Connect, or accept the difference with --accept-gaps."
+  - key: datatype.propagate.source.type
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Source type parameters in the field schemas are not produced."
+    fix: "Keep this connector on Kafka Connect, or accept the difference with --accept-gaps."
+  - key: skipped.operations
+    diff: behavior
+    values:
+      - match: ["t"]
+        status: translated
+        reason: "Debezium skips truncate events, and the mysql source emits create, update, delete and snapshot records only."
+        emit: {kind: none}
+      - otherwise: true
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "Debezium would skip or emit other operations than the mysql source does; the source has no setting to skip operations."
+        fix: "Keep this connector on Kafka Connect, or accept the difference with --accept-gaps."
+
+  # --- Topics ---
+  - key: topic.prefix
+    diff: behavior
+    status: approximated
+    blocking: true
+    code: kc.key_approximated
+    reason: "Becomes the destination topic <prefix>.<database>.<table>, which reproduces Debezium's topic names. The records on them are not Debezium records (see kc.output_shape_differs), so a consumer that reads the topic by name still breaks."
+    fix: "Accept the difference with --accept-gaps after checking the consumers."
+    emit: {kind: mysql-topic, side: destination}
+  - key: database.server.name
+    aliasOf: topic.prefix
+    diff: behavior
+  - key: topic.delimiter
+    diff: behavior
+    values:
+      - match: ["."]
+        status: translated
+        reason: "The default delimiter, as the destination topic template writes it."
+        emit: {kind: none}
+      - otherwise: true
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "A different delimiter changes the topic names the template writes."
+        fix: "Keep this connector on Kafka Connect, or accept the difference with --accept-gaps."
+  - key: topic.naming.strategy
+    diff: behavior
+    values:
+      - match: ["io.debezium.schema.DefaultTopicNamingStrategy"]
+        status: translated
+        reason: "The default naming strategy: <prefix>.<database>.<table>."
+        emit: {kind: none}
+      - otherwise: true
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "A custom topic naming strategy cannot be reproduced."
+        fix: "Keep this connector on Kafka Connect, or accept the difference with --accept-gaps."
+  - key: topic.cache.size
+    diff: tuning
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "The destination topic is a template; there is no name cache."
+    fix: "None needed."
+  - key: topic.transaction
+    diff: tuning
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "The transaction topic is not produced (provide.transaction.metadata)."
+    fix: "None needed."
+  - key: {prefix: "topic.heartbeat."}
+    diff: tuning
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "Heartbeats are not produced."
+    fix: "None needed."
+  - key: {prefix: "heartbeat."}
+    diff: tuning
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "Heartbeats are not produced; the mysql source tracks its binlog position itself."
+    fix: "None needed."
+  - key: {prefix: "schema.history.internal."}
+    diff: behavior
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "The schema history topic is not used: the mysql source reads the live schema, so a DDL change replayed across the cutover window is untested."
+    fix: "Do not run DDL on the captured tables between stopping Kafka Connect and the pipeline's snapshot."
+  - key: {prefix: "database.history."}
+    diff: behavior
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "The legacy name of the schema history settings; the mysql source reads the live schema."
+    fix: "None needed."
+
+  # --- Tuning ---
+  - key: max.batch.size
+    diff: tuning
+    status: approximated
+    code: kc.key_approximated
+    reason: "Becomes the source's sdk.batch.size; batching is by Conduit, not by Debezium's queue."
+    emit: {kind: setting, side: source, name: sdk.batch.size}
+  - key: errors.max.retries
+    diff: tuning
+    status: approximated
+    code: kc.key_approximated
+    reason: "Conduit retries through pipeline recovery."
+    emit: {kind: none}
+  - key: max.queue.size
+    diff: tuning
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "Debezium's internal queue, polling and metrics settings have no counterpart in the mysql source."
+    fix: "None needed."
+  - key: max.queue.size.in.bytes
+    diff: tuning
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "Debezium's internal queue, polling and metrics settings have no counterpart in the mysql source."
+    fix: "None needed."
+  - key: poll.interval.ms
+    diff: tuning
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "Debezium's internal queue, polling and metrics settings have no counterpart in the mysql source."
+    fix: "None needed."
+  - key: poll.dispatch.interval.ms
+    diff: tuning
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "Debezium's internal queue, polling and metrics settings have no counterpart in the mysql source."
+    fix: "None needed."
+  - key: statistics.metrics.enabled
+    diff: tuning
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "Debezium's internal queue, polling and metrics settings have no counterpart in the mysql source."
+    fix: "None needed."
+  - key: custom.metric.tags
+    diff: tuning
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "Debezium's internal queue, polling and metrics settings have no counterpart in the mysql source."
+    fix: "None needed."
+  - key: custom.sanitize.pattern
+    diff: tuning
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "Debezium's internal queue, polling and metrics settings have no counterpart in the mysql source."
+    fix: "None needed."
+  - key: guardrail.collections.max
+    diff: tuning
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "Debezium's internal queue, polling and metrics settings have no counterpart in the mysql source."
+    fix: "None needed."
+  - key: guardrail.collections.limit.action
+    diff: tuning
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "Debezium's internal queue, polling and metrics settings have no counterpart in the mysql source."
+    fix: "None needed."
+defaults:
+  - key: database.ssl.mode
+    default: "preferred"
+    note:
+      code: kc.default_differs
+      blocking: true
+      reason: "database.ssl.mode is absent, so Debezium uses preferred and encrypts the connection when the server offers TLS. migrate does not write a source dsn without a TLS decision: the default dsn is plaintext, which would be a TLS downgrade. The tls parameter of the dsn is a variable."
+      fix: "Set database.ssl.mode=disabled to accept a plaintext connection, or set the tls variable of the pipeline (see secrets.env.template) to true, skip-verify, preferred or false and check that the connection is encrypted."
+  - key: table.include.list
+    default: ""
+    note:
+      code: kc.default_differs
+      blocking: true
+      reason: "table.include.list is absent, so Debezium reads every table of the selected databases, and a table created later is captured. The mysql source resolves tables once when the pipeline starts, so a table created afterwards is not read until the pipeline restarts. migrate writes tables: \"*\" for the one database it knows."
+      fix: "List the tables to read in table.include.list (database.table), or accept the difference with --accept-gaps and restart the pipeline after creating a table."
+  - key: include.schema.changes
+    default: "true"
+    note:
+      code: kc.default_differs
+      blocking: true
+      reason: "include.schema.changes is absent, so Debezium writes schema change events to the topic named by topic.prefix; Conduit does not."
+      fix: "Set include.schema.changes=false after checking that no consumer reads that topic, or accept the difference with --accept-gaps."

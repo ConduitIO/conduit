@@ -65,9 +65,14 @@ var kinds = map[string]Kind{
 	KindList:       listSetting,
 	KindStopped:    pipelineStopped,
 	KindPGURL:      pgURLPart,
-	KindPGTables:   pgTables,
-	KindBlockSinks: blockSinks,
-	KindSMT:        func(*Plan, *rules.Decision) error { return nil },
+
+	KindMySQLDSN:      mysqlDSNPart,
+	KindMySQLDatabase: mysqlDatabase,
+	KindMySQLTables:   mysqlTables,
+	KindMySQLTopic:    mysqlTopic,
+	KindPGTables:      pgTables,
+	KindBlockSinks:    blockSinks,
+	KindSMT:           func(*Plan, *rules.Decision) error { return nil },
 }
 
 // Kinds returns the registered kind names, sorted. A test checks that every
@@ -248,8 +253,17 @@ func claimedSettings(a rules.Action) []string {
 		return []string{settingSASLUsername, settingSASLPassword}
 	case KindPGURL:
 		return []string{"url"}
-	case KindPGTables:
+	case KindPGTables, KindMySQLTables:
 		return []string{settingTables}
+	case KindMySQLDSN, KindMySQLDatabase:
+		if a.Args["part"] == "tls" {
+			// A refused ssl.mode must not own the dsn: the finisher writes the
+			// dsn with the tls parameter as a variable instead.
+			return nil
+		}
+		return []string{settingDSN}
+	case KindMySQLTopic:
+		return []string{"topic"}
 	}
 	return nil
 }
@@ -440,6 +454,9 @@ func CheckActions(refs []rules.ActionRef) error {
 		}
 		if (a.Kind == KindSetting || a.Kind == KindList) && a.Args["name"] == "" {
 			errs = append(errs, cerrors.Errorf("%s: key %s: setting needs a name", r.File, r.Key))
+		}
+		if a.Kind == KindMySQLDSN && !isMySQLDSNPart(a.Args["part"]) {
+			errs = append(errs, cerrors.Errorf("%s: key %s: mysql-dsn part %q is not one of %v", r.File, r.Key, a.Args["part"], mysqlDSNParts))
 		}
 		if a.Kind == KindPGURL && !isPGURLPart(a.Args["part"]) {
 			errs = append(errs, cerrors.Errorf("%s: key %s: pg-url part %q is not one of %v", r.File, r.Key, a.Args["part"], pgURLParts))
