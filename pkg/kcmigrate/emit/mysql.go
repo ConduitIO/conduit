@@ -53,7 +53,17 @@ const (
 const settingDSN = "dsn"
 
 // mysqlDSNParts are the dsn parts the mysql-dsn kind accepts.
-var mysqlDSNParts = []string{"host", "port", "user", "password", "tls", "timeout"}
+var mysqlDSNParts = []string{partHost, partPort, partUser, partPassword, partTLS, "timeout"}
+
+// Connection string part names, shared by the MySQL and Postgres kinds and the
+// JAAS parser.
+const (
+	partHost     = "host"
+	partPort     = "port"
+	partUser     = "user"
+	partPassword = "password"
+	partTLS      = "tls"
+)
 
 var (
 	// mysqlHost and mysqlUser hold only characters that cannot end a DSN
@@ -123,15 +133,15 @@ func mysqlDSNPart(p *Plan, d *rules.Decision) error {
 	} else {
 		bad := ""
 		switch part {
-		case "host":
+		case partHost:
 			if !mysqlHost.MatchString(value) {
 				bad = "is not a plain host name or IPv4 address"
 			}
-		case "user":
+		case partUser:
 			if !mysqlUser.MatchString(value) {
 				bad = "has characters that cannot be written into a DSN without escaping"
 			}
-		case "port":
+		case partPort:
 			if n, err := strconv.Atoi(value); err != nil || n < 1 || n > 65535 {
 				bad = "is not a port number"
 			}
@@ -305,70 +315,104 @@ func mysqlTopic(p *Plan, d *rules.Decision) error {
 //     are known, the topic names Debezium wrote.
 func mysqlPipeline(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
 	st := p.mysqlState()
+	db, conflict := st.database()
+	if conflict != nil {
+		return []kcmigrate.Note{*conflict}, nil // no tables, topic or dsn is guessed
+	}
 	var notes []kcmigrate.Note
+	if db == "" {
+		notes = append(notes, p.noDatabaseNote()...)
+	}
+	if err := p.defaultTables(db); err != nil {
+		return nil, err
+	}
+	topicNotes, err := p.writeTopic(db)
+	if err != nil {
+		return nil, err
+	}
+	notes = append(notes, topicNotes...)
+	if err := p.writeDSN(db); err != nil {
+		return nil, err
+	}
+	return notes, nil
+}
 
-	// The database: every key that named one must agree.
-	db := ""
-	var keys []string
+// database returns the one database the keys name. Keys that name different
+// databases give a blocking conflict note instead, and no database.
+func (st *mysqlState) database() (string, *kcmigrate.Note) {
+	keys := make([]string, 0, len(st.databases))
 	for k := range st.databases {
 		keys = append(keys, k)
 	}
 	slices.Sort(keys)
+	db := ""
 	for _, k := range keys {
 		switch d := st.databases[k]; {
 		case db == "":
 			db = d
 		case d != db:
-			return append(notes, kcmigrate.Note{
+			return "", &kcmigrate.Note{
 				Code: kcmigrate.CodeKeyConflict.Reason(), Blocking: true, Rule: FinishMySQL + "/database",
 				Reason: strings.Join(keys, " and ") + " name different databases (" + db + ", " + d + "). The mysql source reads one database.",
 				Fix:    "Make the keys name one database, or split the connector, then re-run.",
-			}), nil
+			}
 		}
 	}
+	return db, nil
+}
 
-	if db == "" {
-		named := false
-		for _, k := range []string{"database.include.list", "database.whitelist", "table.include.list", "table.whitelist"} {
-			_, ok := p.config[k]
-			named = named || ok
-		}
-		if !named {
-			notes = append(notes, kcmigrate.Note{
-				Code: kcmigrate.CodeDefaultDiffers.Reason(), Blocking: true, Rule: FinishMySQL + "/database",
-				Reason: "Neither database.include.list nor table.include.list names a database, so Debezium reads every database. The mysql source reads the tables of the one database in its dsn.",
-				Fix:    "Set database.include.list to the one database to read (one Kafka Connect connector per database), then re-run.",
-			})
+// noDatabaseNote is the blocking note for a config in which no key names a
+// database: Debezium then reads every database, the source reads one.
+func (p *Plan) noDatabaseNote() []kcmigrate.Note {
+	for _, k := range []string{"database.include.list", "database.whitelist", "table.include.list", "table.whitelist"} {
+		if _, ok := p.config[k]; ok {
+			return nil // a refused key says why no database is known
 		}
 	}
+	return []kcmigrate.Note{{
+		Code: kcmigrate.CodeDefaultDiffers.Reason(), Blocking: true, Rule: FinishMySQL + "/database",
+		Reason: "Neither database.include.list nor table.include.list names a database, so Debezium reads every database. The mysql source reads the tables of the one database in its dsn.",
+		Fix:    "Set database.include.list to the one database to read (one Kafka Connect connector per database), then re-run.",
+	}}
+}
 
-	if _, hasTables := p.config["table.include.list"]; !hasTables && db != "" {
-		if _, _, err := p.Set(SideSource, settingTables, "*", "(default tables)"); err != nil && !isConflict(err) {
-			return nil, cerrors.Errorf(FinishMySQL+": %w", err)
-		}
+// defaultTables writes tables "*" for an absent table.include.list when the
+// database is known; the rule file's blocking default note says what differs.
+func (p *Plan) defaultTables(db string) error {
+	if _, ok := p.config["table.include.list"]; ok || db == "" {
+		return nil
 	}
+	return p.setUnlessConflict(SideSource, settingTables, "*", "(default tables)")
+}
 
-	_, legacyPrefix := p.config["database.server.name"]
-	_, modernPrefix := p.config["topic.prefix"]
-	switch {
-	case st.topic != "" && db != "":
+// writeTopic writes the destination topic template, or a blocking note when
+// the config has no topic.prefix at all.
+func (p *Plan) writeTopic(db string) ([]kcmigrate.Note, error) {
+	st := p.mysqlState()
+	if st.topic != "" && db != "" {
 		tmpl := st.topic + "." + db + "." + collectionTemplate
-		if _, _, err := p.Set(SideDestination, "topic", tmpl, st.topicKey); err != nil && !isConflict(err) {
-			return nil, cerrors.Errorf(FinishMySQL+": %w", err)
-		}
-	case !legacyPrefix && !modernPrefix:
-		notes = append(notes, kcmigrate.Note{
-			Code: kcmigrate.CodeKeyRequired.Reason(), Blocking: true, Rule: FinishMySQL + "/topic.prefix",
-			Reason: "The connector requires topic.prefix, which has no upstream default, and the config does not set it; Kafka Connect rejects this config, so it is not the one the running connector uses.",
-			Fix:    "Set topic.prefix to the value of the running connector (GET /connectors/<name>/config), then re-run.",
-		})
+		return nil, p.setUnlessConflict(SideDestination, "topic", tmpl, st.topicKey)
 	}
+	_, legacy := p.config["database.server.name"]
+	_, modern := p.config["topic.prefix"]
+	if legacy || modern {
+		return nil, nil
+	}
+	return []kcmigrate.Note{{
+		Code: kcmigrate.CodeKeyRequired.Reason(), Blocking: true, Rule: FinishMySQL + "/topic.prefix",
+		Reason: "The connector requires topic.prefix, which has no upstream default, and the config does not set it; Kafka Connect rejects this config, so it is not the one the running connector uses.",
+		Fix:    "Set topic.prefix to the value of the running connector (GET /connectors/<name>/config), then re-run.",
+	}}, nil
+}
 
-	parts := st.parts
-	if parts["host"] == "" || parts["user"] == "" {
-		return notes, nil // the require-key notes say what is missing; no dsn is guessed
+// writeDSN assembles the dsn from the recorded parts. The tls parameter is a
+// variable unless database.ssl.mode decided it.
+func (p *Plan) writeDSN(db string) error {
+	parts := p.mysqlState().parts
+	if parts[partHost] == "" || parts[partUser] == "" {
+		return nil // the require-key notes say what is missing; no dsn is guessed
 	}
-	tls := parts["tls"]
+	tls := parts[partTLS]
 	if tls == "" {
 		// No TLS decision (database.ssl.mode absent or not disabled; the entry
 		// or the default note says why it is blocking). The dsn's tls is a
@@ -376,26 +420,32 @@ func mysqlPipeline(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
 		// transport the migration chose. The other parts stay translated.
 		name := strings.Trim(envUnsafe.ReplaceAllString("KC_"+strings.ToUpper(p.ID+"_SOURCE_TLS"), "_"), "_")
 		env := p.envs.claim(name, p.ID+"\x00mysql tls")
-		p.secrets = append(p.secrets, Secret{Env: env, Connector: p.ID, Key: "tls", Origin: "the tls parameter of the mysql source's dsn, decided by database.ssl.mode"})
+		p.secrets = append(p.secrets, Secret{Env: env, Connector: p.ID, Key: partTLS, Origin: "the tls parameter of the mysql source's dsn, decided by database.ssl.mode"})
 		tls = "${" + env + "}"
 	}
-	port := parts["port"]
+	port := parts[partPort]
 	if port == "" {
 		port = "3306" // Debezium's default for database.port
 	}
-	cred := parts["user"]
-	if pw := parts["password"]; pw != "" {
+	cred := parts[partUser]
+	if pw := parts[partPassword]; pw != "" {
 		cred += ":" + pw
 	}
 	params := []string{"tls=" + tls}
 	if t := parts["timeout"]; t != "" {
 		params = append(params, "timeout="+t)
 	}
-	dsn := cred + "@tcp(" + parts["host"] + ":" + port + ")/" + db + "?" + strings.Join(params, "&")
-	if _, _, err := p.Set(SideSource, settingDSN, dsn, "(mysql-dsn)"); err != nil && !isConflict(err) {
-		return nil, cerrors.Errorf(FinishMySQL+": %w", err)
+	dsn := cred + "@tcp(" + parts[partHost] + ":" + port + ")/" + db + "?" + strings.Join(params, "&")
+	return p.setUnlessConflict(SideSource, settingDSN, dsn, "(mysql-dsn)")
+}
+
+// setUnlessConflict writes a setting for the finisher. A conflict with a key
+// that already owns it is not an error: that key's entry says what happened.
+func (p *Plan) setUnlessConflict(side, name, value, key string) error {
+	if _, _, err := p.Set(side, name, value, key); err != nil && !isConflict(err) {
+		return cerrors.Errorf(FinishMySQL+": %w", err)
 	}
-	return notes, nil
+	return nil
 }
 
 func isConflict(err error) bool {

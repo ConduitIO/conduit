@@ -256,7 +256,7 @@ func claimedSettings(a rules.Action) []string {
 	case KindPGTables, KindMySQLTables:
 		return []string{settingTables}
 	case KindMySQLDSN, KindMySQLDatabase:
-		if a.Args["part"] == "tls" {
+		if a.Args["part"] == partTLS {
 			// A refused ssl.mode must not own the dsn: the finisher writes the
 			// dsn with the tls parameter as a variable instead.
 			return nil
@@ -674,7 +674,7 @@ func pgTables(p *Plan, d *rules.Decision) error {
 // pgURLParts are the Postgres connection string parts the pg-url kind
 // accepts, in the order the finisher assembles them. A part outside this
 // list is a rule-data error, caught by CheckActions.
-var pgURLParts = []string{"host", "port", "user", "password", "dbname", "sslmode", "sslcert", "sslkey", "sslrootcert", "sslpassword", pgURLSearchPath}
+var pgURLParts = []string{partHost, partPort, partUser, partPassword, "dbname", "sslmode", "sslcert", "sslkey", "sslrootcert", "sslpassword", pgURLSearchPath}
 
 // pgURLSearchPath is the connection string part pgTables sets: a run-time
 // parameter, which pgx sends to the server as the session's search_path.

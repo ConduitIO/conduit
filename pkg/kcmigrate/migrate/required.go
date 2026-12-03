@@ -28,8 +28,15 @@ import (
 // compares it with the specification pinned in pkg/kcmigrate/emit/testdata.
 // mysql: ConduitIO/conduit-connector-mysql v0.6.0.
 var standaloneRequired = map[string]map[string][]string{
-	"mysql": {"source": {"dsn", "tables"}, "destination": {"dsn"}},
+	pluginMySQL: {"source": {settingDSN, settingTables}, roleDestination: {settingDSN}},
 }
+
+const (
+	roleDestination = "destination"
+	settingDSN      = "dsn"
+	pluginMySQL     = "mysql"
+	settingTables   = "tables"
+)
 
 // StandaloneRequired returns the required settings of a standalone connector's
 // role, and whether the plugin is known.
@@ -53,7 +60,7 @@ func BuiltinRequired(plugin, role string) []string {
 			continue
 		}
 		params := spec.SourceParams
-		if role == "destination" {
+		if role == roleDestination {
 			params = spec.DestinationParams
 		}
 		var out []string

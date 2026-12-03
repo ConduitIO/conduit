@@ -387,10 +387,9 @@ func TestMySQL_SnapshotModes(t *testing.T) {
 			is.Equal(e.Blocking, tt.blocking)
 			is.Equal(e.Code, tt.code)
 			m := snapshotEnabled.FindStringSubmatch(p)
-			switch {
-			case tt.enabled == "":
+			if tt.enabled == "" {
 				is.True(m == nil)
-			default:
+			} else {
 				is.True(m != nil && m[1] == tt.enabled)
 			}
 			is.True(!strings.Contains(p, "snapshot.enabled: \"false\""))
@@ -475,7 +474,7 @@ func TestStandaloneSpecs_MySQL(t *testing.T) {
 	is := is.New(t)
 	spec := loadPinnedMySQL(t)
 	for role, pr := range map[string]pinnedRole{"source": spec.Specification.Source, "destination": spec.Specification.Destination} {
-		got, ok := StandaloneRequired("mysql", role)
+		got, ok := StandaloneRequired(pluginMySQL, role)
 		is.True(ok)
 		is.Equal(got, pr.required())
 	}
@@ -499,7 +498,7 @@ func TestStandaloneSpecs_MySQL(t *testing.T) {
 			case emit.KindSetting, emit.KindList:
 				name = ref.Action.Args["name"]
 			case emit.KindMySQLDSN, emit.KindMySQLDatabase:
-				name = "dsn"
+				name = settingDSN
 			case emit.KindMySQLTables:
 				name = "tables"
 			default:
@@ -511,7 +510,80 @@ func TestStandaloneSpecs_MySQL(t *testing.T) {
 	}
 	is.True(checked >= 10) // the walk found the family's rules
 	// What the finisher writes to the source directly.
-	for _, name := range []string{"dsn", "tables"} {
+	for _, name := range []string{settingDSN, settingTables} {
 		is.True(src[name])
 	}
+}
+
+// --accept-gaps alone does not accept the Debezium MySQL output-shape note,
+// which states silent NULL and DECIMAL coercion: the run fails and the
+// pipeline stays stopped. Naming the code accepts it, and the report lists it.
+// Another family's note of the same code stays under --accept-gaps alone.
+func TestMySQL_OutputShapeNeedsNamedAcceptance(t *testing.T) {
+	const shape = "kc.output_shape_differs"
+	cfg := mysqlBase + "database.include.list=shop\ndatabase.ssl.mode=disabled\ntable.include.list=shop.orders\n"
+	run := func(config string, accept bool, codes ...string) (Result, kcmigrate.ReportConnector) {
+		e, err := rules.Builtin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := Run(context.Background(), e, withValidator(Request{
+			ConduitVersion: "v", RequiredSettings: BuiltinRequired, AcceptGaps: accept, AcceptCodes: codes,
+			Inputs: []kcmigrate.Input{in("my.properties", config)},
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res, res.Report.Connectors[0]
+	}
+	hasShape := func(res Result) bool {
+		for _, g := range res.Report.AcceptedGaps {
+			if g.Code == shape {
+				return true
+			}
+		}
+		return false
+	}
+
+	is := is.New(t)
+	res, rc := run(cfg, true) // blanket
+	is.True(!res.OK)
+	is.Equal(rc.PipelineStatus, kcmigrate.PipelineStopped)
+	is.True(!hasShape(res))
+
+	res, rc = run(cfg, true, "kc.key_conflict") // another code does not help
+	is.True(!res.OK)
+	is.True(!hasShape(res))
+	is.Equal(rc.PipelineStatus, kcmigrate.PipelineStopped)
+
+	res, _ = run(cfg, false, shape) // a name without --accept-gaps accepts nothing
+	is.True(!res.OK)
+
+	res, rc = run(cfg, true, shape)
+	is.True(hasShape(res))
+	// Other blocking notes (the connector's required settings) are still
+	// accepted by --accept-gaps in the same run.
+	is.Equal(rc.PipelineStatus, kcmigrate.PipelineRunning)
+	is.True(res.OK)
+
+	// The Postgres family's note of the same code is unchanged.
+	res, rc = pgRunResult(t, true)
+	is.True(res.OK)
+	is.Equal(rc.PipelineStatus, kcmigrate.PipelineRunning)
+}
+
+func pgRunResult(t *testing.T, accept bool) (Result, kcmigrate.ReportConnector) {
+	t.Helper()
+	e, err := rules.Builtin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := Run(context.Background(), e, withValidator(Request{
+		ConduitVersion: "v", RequiredSettings: BuiltinRequired, AcceptGaps: accept,
+		Inputs: []kcmigrate.Input{in("pg.properties", pgBase+"table.include.list=public.orders\n")},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res, res.Report.Connectors[0]
 }

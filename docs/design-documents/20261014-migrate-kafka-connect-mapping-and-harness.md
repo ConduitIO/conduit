@@ -523,8 +523,15 @@ properties plus the keys that page names outside its tables. Where it differs fr
   type, DECIMAL and NUMERIC as `double`, date and time types as strings, BIT as `fixed[8]`, and a BIGINT UNSIGNED
   above 2^63-1 stops the source (`schema.go`). The `replace-null-with-default` note, which says Conduit writes
   NULL, is not emitted for this class.
-- The upstream key snapshot and the mechanical absent-default test are not enabled for this family yet (as for
-  Debezium Postgres): its tuning keys with defaults would each need a note, which is noise.
+- **Per-code acceptance.** `--accept-gaps` accepts every blocking entry and note. The Debezium MySQL
+  `kc.output_shape_differs` note reports silent value coercion (issue 191 of the `conduit-connector-mysql`
+  repository), so `--accept-gaps` alone no longer accepts it: the run exits 2 and the pipeline stays `stopped`
+  until the code is named with `--accept-gap-code kc.output_shape_differs` (repeatable). The report's JSON shape
+  is unchanged. The table is `migrate.NamedAcceptanceRules`, keyed by the note's rule, so the Postgres and other
+  families' notes of the same code still follow `--accept-gaps` alone; widening it is a per-family behavior
+  change. The MCP tool never accepts gaps. - The upstream key snapshot and the mechanical absent-default test
+  are not enabled for this family yet (as for Debezium Postgres): its tuning keys with defaults would each need
+  a note, which is noise.
 
 #### JDBC source
 

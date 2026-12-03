@@ -24,6 +24,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
@@ -61,6 +62,11 @@ type Request struct {
 	// AcceptGaps records blocking entries and notes in the report's
 	// acceptedGaps instead of failing the run.
 	AcceptGaps bool
+	// AcceptCodes names the codes of the notes in NamedAcceptanceCodes that
+	// the caller accepts. --accept-gaps alone never accepts those notes: they
+	// state silent data coercion, and a blanket flag would wave them through
+	// together with harmless gaps. It has no effect without AcceptGaps.
+	AcceptCodes []string
 	// ConduitVersion goes into the report's generator.
 	ConduitVersion string
 	// ValidatePipeline checks every generated pipeline file. It is required:
@@ -160,7 +166,7 @@ func Run(ctx context.Context, engine *rules.Engine, req Request) (Result, error)
 
 	markSecrets(rep)
 	if req.AcceptGaps {
-		rep.AcceptedGaps = acceptedGaps(rep)
+		rep.AcceptedGaps = acceptedGaps(rep, req)
 	}
 	for i := range runs {
 		rc := &rep.Connectors[first+i]
@@ -169,7 +175,7 @@ func Run(ctx context.Context, engine *rules.Engine, req Request) (Result, error)
 			if runs[i].plan.Stopped() {
 				state = stateStopped // a key ran no tasks (enabled=false), accepted or not
 			}
-			rc.PipelineStatus = pipelineStatus(*rc, state, req.AcceptGaps, heldByWorker(workerBlocks, runs[i].plan))
+			rc.PipelineStatus = pipelineStatus(*rc, state, req, heldByWorker(workerBlocks, runs[i].plan))
 		}
 	}
 	rep.Summarize()
@@ -368,11 +374,14 @@ func heldByWorker(all bool, p *emit.Plan) bool { return all || p.HasSinkBlocked(
 // pipelineStatus is stopped when the connector, or the worker every
 // pipeline inherits from, has a blocking entry or note that was not
 // accepted, or when Kafka Connect had the connector paused or stopped.
-func pipelineStatus(rc kcmigrate.ReportConnector, state string, accept, workerBlocks bool) kcmigrate.PipelineStatus {
+func pipelineStatus(rc kcmigrate.ReportConnector, state string, req Request, workerBlocks bool) kcmigrate.PipelineStatus {
 	if state == "PAUSED" || state == stateStopped {
 		return kcmigrate.PipelineStopped
 	}
-	if accept {
+	if req.AcceptGaps {
+		if len(unacceptedNotes(rc, req)) > 0 {
+			return kcmigrate.PipelineStopped
+		}
 		return kcmigrate.PipelineRunning
 	}
 	if workerBlocks {
@@ -467,7 +476,34 @@ func checkName(c kcmigrate.Connector, seen map[string]string) error {
 	return nil
 }
 
-func acceptedGaps(rep *kcmigrate.Report) []kcmigrate.AcceptedGap {
+// NamedAcceptanceRules are the connector-level notes (by the Rule they carry)
+// that --accept-gaps does not accept on its own: the Debezium MySQL note says
+// records are silently coerced (NULL to a zero value, DECIMAL to a float),
+// which a blanket flag would wave through together with harmless gaps. Such a
+// note is accepted by naming its code (--accept-gap-code). Other notes of the
+// same code, such as the Debezium Postgres one, stay under --accept-gaps
+// alone; widening this list is a behavior change per family. It is a Go
+// table, not rule data, so the report's JSON shape is unchanged.
+var NamedAcceptanceRules = []string{"debezium-mysql/notes/kc.output_shape_differs"}
+
+// NeedsNamedAcceptance reports whether --accept-gaps alone does not accept n.
+func NeedsNamedAcceptance(n kcmigrate.Note) bool {
+	return n.Blocking && slices.Contains(NamedAcceptanceRules, n.Rule)
+}
+
+// unacceptedNotes returns the blocking notes of rc that need a named
+// acceptance the request does not give.
+func unacceptedNotes(rc kcmigrate.ReportConnector, req Request) []kcmigrate.Note {
+	var out []kcmigrate.Note
+	for _, n := range rc.Notes {
+		if NeedsNamedAcceptance(n) && !slices.Contains(req.AcceptCodes, n.Code) {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+func acceptedGaps(rep *kcmigrate.Report, req Request) []kcmigrate.AcceptedGap {
 	gaps := []kcmigrate.AcceptedGap{}
 	for _, c := range rep.Connectors {
 		for _, e := range c.Entries {
@@ -476,8 +512,9 @@ func acceptedGaps(rep *kcmigrate.Report) []kcmigrate.AcceptedGap {
 				gaps = append(gaps, kcmigrate.AcceptedGap{Connector: c.Name, Code: e.Code, Key: e.Key, Origin: &origin})
 			}
 		}
+		unaccepted := unacceptedNotes(c, req)
 		for _, n := range c.Notes {
-			if n.Blocking {
+			if n.Blocking && !slices.ContainsFunc(unaccepted, func(u kcmigrate.Note) bool { return u.Rule == n.Rule }) {
 				gaps = append(gaps, kcmigrate.AcceptedGap{Connector: c.Name, Code: n.Code})
 			}
 		}
@@ -488,6 +525,11 @@ func acceptedGaps(rep *kcmigrate.Report) []kcmigrate.AcceptedGap {
 func verdict(rep *kcmigrate.Report, req Request) bool {
 	if rep.Summary.Blocking > 0 && !req.AcceptGaps {
 		return false
+	}
+	for _, c := range rep.Connectors {
+		if len(unacceptedNotes(c, req)) > 0 {
+			return false
+		}
 	}
 	if req.Strict && (rep.Summary.Approximated > 0 || len(rep.AcceptedGaps) > 0) {
 		return false

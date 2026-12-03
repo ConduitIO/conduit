@@ -469,6 +469,6 @@ func TestRun_RequiredSettings(t *testing.T) {
 	is.True(err != nil) // RequiredSettings is required
 
 	is.Equal(BuiltinRequired("builtin:kafka", "source"), []string{"servers", "topics"})
-	is.Equal(BuiltinRequired("mysql", "source"), []string{"dsn", "tables"}) // standalone: pinned in TestStandaloneSpecs_MySQL
+	is.Equal(BuiltinRequired(pluginMySQL, "source"), []string{settingDSN, settingTables}) // standalone: pinned in TestStandaloneSpecs_MySQL
 	is.Equal(len(BuiltinRequired("no-such-plugin", "source")), 0)
 }

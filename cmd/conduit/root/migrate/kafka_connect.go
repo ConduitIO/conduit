@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/conduitio/conduit/cmd/conduit/cecdysis"
@@ -42,16 +43,17 @@ var (
 // offset-import, cutover, REST and registry flags of the design arrive in
 // later PRs.
 type KafkaConnectFlags struct {
-	Out        string `long:"out" usage:"output directory" default:"./conduit-migration"`
-	Force      bool   `long:"force" usage:"write into a non-empty --out directory, overwriting the migration files in it"`
-	DryRun     bool   `long:"dry-run" usage:"produce the report only and write no files"`
-	Worker     string `long:"worker" usage:"Kafka Connect worker properties file that supplies defaults (converters, client security)"`
-	Format     string `long:"format" usage:"input format instead of detection: properties, json or rest-export"`
-	Strict     bool   `long:"strict" usage:"also fail (exit 2) on approximated entries and accepted gaps"`
-	AcceptGaps bool   `long:"accept-gaps" usage:"do not fail on blocking entries; record them in the report's acceptedGaps"`
-	Verbose    bool   `long:"verbose" usage:"also list keys that were translated with no remark"`
-	Quiet      bool   `long:"quiet" short:"q" usage:"print only findings and the summary"`
-	NoColor    bool   `long:"no-color" usage:"disable colored/glyph output even on a color-capable terminal"`
+	Out        string   `long:"out" usage:"output directory" default:"./conduit-migration"`
+	Force      bool     `long:"force" usage:"write into a non-empty --out directory, overwriting the migration files in it"`
+	DryRun     bool     `long:"dry-run" usage:"produce the report only and write no files"`
+	Worker     string   `long:"worker" usage:"Kafka Connect worker properties file that supplies defaults (converters, client security)"`
+	Format     string   `long:"format" usage:"input format instead of detection: properties, json or rest-export"`
+	Strict     bool     `long:"strict" usage:"also fail (exit 2) on approximated entries and accepted gaps"`
+	AcceptGaps bool     `long:"accept-gaps" usage:"do not fail on blocking entries; record them in the report's acceptedGaps"`
+	AcceptCode []string `long:"accept-gap-code" usage:"with --accept-gaps, also accept the note with this code (repeatable); kc.output_shape_differs needs it, because --accept-gaps alone does not accept a note that reports silent data coercion"`
+	Verbose    bool     `long:"verbose" usage:"also list keys that were translated with no remark"`
+	Quiet      bool     `long:"quiet" short:"q" usage:"print only findings and the summary"`
+	NoColor    bool     `long:"no-color" usage:"disable colored/glyph output even on a color-capable terminal"`
 }
 
 // KafkaConnectCommand implements `conduit migrate kafka-connect`.
@@ -156,7 +158,7 @@ func (c *KafkaConnectCommand) ExecuteWithResult(ctx context.Context) (cecdysis.O
 	}
 	res, err := Run(ctx, migrate.Request{
 		Inputs: inputs, Worker: worker, Format: format,
-		Strict: c.flags.Strict, AcceptGaps: c.flags.AcceptGaps,
+		Strict: c.flags.Strict, AcceptGaps: c.flags.AcceptGaps, AcceptCodes: c.flags.AcceptCode,
 	})
 	if err != nil {
 		return cecdysis.Outcome{}, err
@@ -221,6 +223,8 @@ func (c *KafkaConnectCommand) Render(outcome cecdysis.Outcome) string {
 	switch {
 	case !outcome.OK && s.Blocking > 0 && !c.flags.AcceptGaps:
 		fmt.Fprintln(&b, "Fix the ✗ items above, then re-run.")
+	case !outcome.OK && c.flags.AcceptGaps && namedAcceptanceMissing(rep, c.flags.AcceptCode):
+		fmt.Fprintln(&b, "--accept-gaps does not accept a note that reports silent data coercion; accept it by code with --accept-gap-code (see the ✗ notes above).")
 	case !outcome.OK:
 		fmt.Fprintln(&b, "--strict: the ⚠ items above and any accepted gaps fail the run.")
 	}
@@ -264,4 +268,17 @@ func (c *KafkaConnectCommand) renderFiles(b *strings.Builder) {
 	} else {
 		fmt.Fprintln(b, "Dry run: no files written.")
 	}
+}
+
+// namedAcceptanceMissing reports whether a blocking note that needs a named
+// acceptance is in the report and not named in accepted.
+func namedAcceptanceMissing(rep *kcmigrate.Report, accepted []string) bool {
+	for _, c := range rep.Connectors {
+		for _, n := range c.Notes {
+			if migrate.NeedsNamedAcceptance(n) && !slices.Contains(accepted, n.Code) {
+				return true
+			}
+		}
+	}
+	return false
 }
