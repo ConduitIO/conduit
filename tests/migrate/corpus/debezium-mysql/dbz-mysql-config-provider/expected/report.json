@@ -27,7 +27,7 @@
     "translated": 7,
     "approximated": 1,
     "unsupported": 3,
-    "blocking": 8
+    "blocking": 9
   },
   "connectors": [
     {
@@ -189,6 +189,13 @@
           "fix": "Keep this connector on Kafka Connect until the Debezium output mode and strict types ship for MySQL (#3032, #3040; the silent NULL and DECIMAL coercion is issue 191 of the Conduit MySQL connector repository). Or accept it explicitly with --accept-gaps --accept-gap-code kc.output_shape_differs after checking that no consumer depends on null, decimal or the envelope. --accept-gaps alone does not accept this note.",
           "blocking": true,
           "rule": "debezium-mysql/notes/kc.output_shape_differs"
+        },
+        {
+          "code": "kc.key_approximated",
+          "reason": "The database inventory becomes the database of the source's dsn, which names it exactly. Debezium matches database names case-insensitively, so on a case-sensitive server (lower_case_table_names=0) that has both inventory and a case variant of it (for example Inventory), Debezium reads both and the pipeline reads only inventory. The mysql source does not refuse that setup. If only the variant exists, the source fails at start with an unknown database.",
+          "fix": "Check the server: SELECT schema_name FROM information_schema.schemata WHERE LOWER(schema_name) = 'inventory' must return exactly one row, named inventory. Then accept with --accept-gaps, or keep this connector on Kafka Connect.",
+          "blocking": true,
+          "rule": "mysql-pipeline/database-case"
         },
         {
           "code": "kc.setting_required",
