@@ -33,6 +33,7 @@ func TestRunCommandFlags(t *testing.T) {
 	}{
 		{longName: "config.path", usage: "global conduit configuration file"},
 		{longName: "db.type", usage: "database type; accepts badger,postgres,inmemory,sqlite"},
+		{longName: "db.allowUnsyncedCommits", usage: "badger and sqlite only: acknowledge a record upstream after a commit that survives a process crash but NOT a power loss; unsafe, can lose records after a power cut (docs/operations/durable-state-commits.md)"},
 		{longName: "db.badger.path", usage: "path to badger DB"},
 		{longName: "db.postgres.connection-string", usage: "postgres connection string, may be a database URL or in PostgreSQL keyword/value format"},
 		{longName: "db.postgres.table", usage: "postgres table in which to store data (will be created if it does not exist)"},
