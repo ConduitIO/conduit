@@ -253,6 +253,11 @@ func renderLLMSTxt(d generatedData) string {
 		"The report is evidence, not proof: until the registry re-runs the suite, Certified rests on maintainer " +
 		"review and the registry check runs in warning mode. Throughput cases record records/s and fail only on a " +
 		"stall or rejected record; they are not benchmarks.\n")
+	b.WriteString("- [Deprecated classic engine](https://github.com/ConduitIO/conduit/blob/main/docs/operations/classic-engine-deprecated.md): " +
+		"the classic pipeline engine, the default today, is deprecated. Conduit logs `conduit.classic_engine_deprecated` at start " +
+		"whenever it runs (`source=default` or `source=explicit`) and `conduit doctor` reports check `engine.classic_deprecated`; " +
+		"nothing else changes. arch-v2 (`--preview.pipeline-arch-v2`) becomes the default in v0.24, the classic engine is removed in " +
+		"v0.25 and the flag in v0.26. Test pipelines with the flag now; `workers`, dead-letter-queue `sdk.batch.*` and live processor reconfigure differ.\n")
 	b.WriteString("- [Deprecated connector protocol](https://github.com/ConduitIO/conduit/blob/main/docs/operations/plugin-protocol-deprecated.md): " +
 		"a standalone plugin that negotiates connector protocol v2 (Go SDK v0.16 or earlier, the Python SDK) or v1 (the Kafka Connect wrapper) logs " +
 		"`connector.protocol_deprecated` once per process and sets `conduit_plugin_protocol_deprecated` to 1; it still works. " +
