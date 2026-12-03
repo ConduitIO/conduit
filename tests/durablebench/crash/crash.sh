@@ -23,7 +23,7 @@
 #   - the old dm device and the old loop device are gone;
 #   - drop_caches was written.
 #
-# usage: crash.sh [runs]   (default 3)
+# usage: crash.sh [runs]   (default 3)   |   crash.sh --self-test
 #
 # CI mode (CRASH_CI=1, used by .github/workflows/power-cut.yml, run as root on a
 # GitHub-hosted Ubuntu runner, which is ephemeral, instead of in a container):
@@ -36,13 +36,62 @@
 #     not, the cut is not reaching the medium and an all-OK result means
 #     nothing, so the run fails.
 # BIN overrides the path of the crash binary.
+#
+# RUNS must be a positive integer, and the run fails unless it executed exactly
+# RUNS x (cases per run) cases, so it can never be green having tested nothing.
+# `crash.sh --self-test` checks both without root or devices.
 set -eu
+fail() { echo "FAIL: $*" >&2; exit 1; }
+
+# valid_runs succeeds only for a positive decimal integer (no sign, no leading
+# zero, no spaces, no empty string).
+valid_runs() {
+	case "$1" in
+	'' | *[!0-9]* | 0*) return 1 ;;
+	esac
+	return 0
+}
+
+# check_count ran runs per_run fails unless exactly runs x per_run cases ran
+# (and that product is positive).
+check_count() {
+	want=$(($2 * $3))
+	[ "$want" -gt 0 ] || { echo "FAIL: expected case count $want is not positive" >&2; return 1; }
+	[ "$1" -eq "$want" ] || { echo "FAIL: $1 cases ran, expected $2 runs x $3 = $want" >&2; return 1; }
+	return 0
+}
+
+self_test() {
+	for bad in abc 0 00 -1 1.5 '' ' 3' '3 ' 1e3 +2; do
+		if valid_runs "$bad"; then echo "self-test FAIL: RUNS='$bad' accepted" >&2; exit 1; fi
+	done
+	for good in 1 3 10 25; do
+		valid_runs "$good" || { echo "self-test FAIL: RUNS='$good' rejected" >&2; exit 1; }
+	done
+	check_count 0 3 6 2>/dev/null && { echo "self-test FAIL: zero cases accepted" >&2; exit 1; }
+	check_count 17 3 6 2>/dev/null && { echo "self-test FAIL: short count accepted" >&2; exit 1; }
+	check_count 19 3 6 2>/dev/null && { echo "self-test FAIL: long count accepted" >&2; exit 1; }
+	check_count 0 0 6 2>/dev/null && { echo "self-test FAIL: zero expected accepted" >&2; exit 1; }
+	check_count 18 3 6 || { echo "self-test FAIL: exact count rejected" >&2; exit 1; }
+	# The command line itself: a bad RUNS must exit non-zero before anything
+	# else runs (the validation is the first thing after this function).
+	for bad in abc 0 -1 ''; do
+		if sh "$0" "$bad" >/dev/null 2>&1; then echo "self-test FAIL: crash.sh '$bad' exited 0" >&2; exit 1; fi
+	done
+	echo "self-test ok"
+	exit 0
+}
+
+[ "${1:-}" = "--self-test" ] && self_test
+
+RUNS=${1-3}
+valid_runs "$RUNS" || fail "RUNS must be a positive integer, got '$RUNS' (usage: crash.sh [runs])"
+
 if command -v apk >/dev/null 2>&1; then
 	apk add -q lvm2 device-mapper e2fsprogs util-linux >/dev/null 2>&1
 fi
 BIN=${BIN:-/b/crash}
-RUNS=${1:-3}
-fail() { echo "FAIL: $*" >&2; exit 1; }
+RAN=0
 
 # dm and loop devices belong to the VM kernel, not the container, so a run that
 # failed midway leaves them behind. Remove only ours (named pl, pl2, cn, cn2, backed by
@@ -148,6 +197,7 @@ run_case() {
 	umount /mnt/pl
 	dmsetup remove pl2
 	losetup -d "$LOOP2"
+	RAN=$((RAN + 1))
 }
 
 echo "kernel $(uname -r); canary, umount, dm/loop removal and drop_caches are asserted for every case"
@@ -175,4 +225,8 @@ while [ "$i" -le "$RUNS" ]; do
 	done
 	i=$((i + 1))
 done
-echo "all cases ran with the cache-drop assertions holding"
+# Cases per run: 6 in CI mode, otherwise 5 settings x (short, big).
+PER_RUN=10
+[ "${CRASH_CI:-}" = 1 ] && PER_RUN=6
+check_count "$RAN" "$RUNS" "$PER_RUN" || exit 1
+echo "all $RAN cases ran ($RUNS runs x $PER_RUN) with the cache-drop assertions holding"

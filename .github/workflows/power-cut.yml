@@ -63,6 +63,9 @@ jobs:
           sudo dmsetup version
           sudo losetup -f
 
+      - name: Harness self-test (RUNS validation and case count)
+        run: sh tests/durablebench/crash/crash.sh --self-test
+
       - name: Power cut, durable stores must lose nothing
         env:
           RUNS: ${{ github.event.inputs.runs || '3' }}
