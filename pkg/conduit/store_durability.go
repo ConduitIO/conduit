@@ -48,6 +48,8 @@ const (
 	// badgerDurabilityCode is the code conduit-commons puts in
 	// badger.ErrDurabilityUnsupported's text.
 	badgerDurabilityCode = "BADGER_DURABILITY_UNSUPPORTED"
+
+	syncCommitRemoteWrite = "remote_write"
 )
 
 // Seams for the store constructors, so a test can observe the options the
@@ -165,7 +167,7 @@ func postgresDurabilityError(fsync, synchronousCommit string) error {
 
 func isLocalFlushCommit(v string) bool {
 	switch v {
-	case "on", "local", "remote_write", "remote_apply":
+	case "on", "local", syncCommitRemoteWrite, "remote_apply":
 		return true
 	}
 	return false

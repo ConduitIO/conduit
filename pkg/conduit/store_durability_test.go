@@ -207,7 +207,7 @@ func TestPostgresDurabilityError(t *testing.T) {
 	}{
 		{"on", "on", ""},
 		{"on", "local", ""},
-		{"on", "remote_write", ""},
+		{"on", syncCommitRemoteWrite, ""},
 		{"on", "remote_apply", ""},
 		{"ON", " On ", ""},
 		{"off", "on", "fsync=off"},
@@ -240,7 +240,7 @@ func TestPostgresDurabilityError(t *testing.T) {
 func TestPostgresStartup_LogsEffectiveDurability(t *testing.T) {
 	is := is.New(t)
 	var buf bytes.Buffer
-	logPostgresDurability(postgresSettings{Fsync: "on", SynchronousCommit: "remote_write"}, log.New(zerolog.New(&buf)))
+	logPostgresDurability(postgresSettings{Fsync: "on", SynchronousCommit: syncCommitRemoteWrite}, log.New(zerolog.New(&buf)))
 	is.True(strings.Contains(buf.String(), "postgres: synchronous_commit=remote_write, fsync=on"))
 	is.True(strings.Contains(buf.String(), `"level":"info"`))
 }

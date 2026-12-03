@@ -96,7 +96,7 @@ func TestCheckPostgresDurable_RealServer(t *testing.T) {
 		is.Equal(st.Fsync, "on")
 		is.Equal(st.SynchronousCommit, "on")
 	})
-	for _, v := range []string{"on", "local", "remote_write", "remote_apply"} {
+	for _, v := range []string{"on", "local", syncCommitRemoteWrite, "remote_apply"} {
 		t.Run("synchronous_commit="+v+" passes", func(t *testing.T) {
 			is := is.New(t)
 			st, err := checkPostgresDurable(context.Background(), withDatabase(t, server, "synchronous_commit = "+v))
