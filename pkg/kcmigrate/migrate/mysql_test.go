@@ -18,6 +18,7 @@ import (
 	"context"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -124,9 +125,18 @@ func TestMySQLTables(t *testing.T) {
 				// processTableRule, v0.6.0). Debezium reads a table whatever its
 				// case, so every case variant of a listed table must match, and a
 				// longer name must not.
-				for _, pat := range strings.Split(tables, ",") {
+				var listed []string
+				for _, part := range strings.Split(tt.list, ",") {
+					_, tbl, _ := strings.Cut(strings.TrimSpace(part), ".")
+					if !slices.Contains(listed, tbl) {
+						listed = append(listed, tbl)
+					}
+				}
+				pats := strings.Split(tables, ",")
+				is.Equal(len(pats), len(listed))
+				for i, pat := range pats {
 					re := regexp.MustCompile(pat)
-					bare := strings.TrimSuffix(strings.TrimPrefix(pat, "(?i)^"), "$")
+					bare := listed[i] // from the input, not from the pattern under test
 					for _, name := range []string{bare, strings.ToUpper(bare), strings.ToUpper(bare[:1]) + bare[1:]} {
 						if !re.MatchString(name) {
 							t.Fatalf("pattern %q does not read table %q, which Debezium reads", pat, name)
@@ -137,6 +147,13 @@ func TestMySQLTables(t *testing.T) {
 					}
 				}
 				is.True(strings.Contains(setting(t, dsnLine, p), ")/"+tt.db+"?")) // the database is the dsn's
+				// Debezium matches the database case-insensitively and the dsn
+				// cannot: the pipeline is blocked until the operator checks the server.
+				n, found := noteWith(rc, "mysql-pipeline/database-case")
+				is.True(found)
+				is.True(n.Blocking)
+				is.Equal(n.Code, "kc.key_approximated")
+				is.True(strings.Contains(n.Reason, "case-insensitively"))
 				_, absent := noteWith(rc, "debezium-mysql/defaults/table.include.list")
 				is.True(!absent) // a list is set: no absent-list note
 				return
@@ -203,6 +220,9 @@ func TestMySQL_DatabaseIncludeList(t *testing.T) {
 			if tt.code == "" {
 				is.Equal(e.Status, kcmigrate.StatusTranslated)
 				is.True(strings.Contains(setting(t, dsnLine, p), ")/shop?"))
+				n, found := noteWith(rc, "mysql-pipeline/database-case") // Debezium matches the database case-insensitively, the dsn cannot
+				is.True(found)
+				is.True(n.Blocking)
 				return
 			}
 			is.True(e.Blocking)

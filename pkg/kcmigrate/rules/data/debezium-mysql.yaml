@@ -243,7 +243,7 @@ keys:
   - key: table.include.list
     diff: behavior
     status: translated
-    reason: "Becomes the source's tables, written anchored."
+    reason: "Becomes the source's tables, written anchored and case-insensitive ((?i)^name$), as Debezium matches. The database part becomes the dsn's database; see the database-case note."
     emit: {kind: mysql-tables, side: source}
   - key: table.whitelist
     aliasOf: table.include.list

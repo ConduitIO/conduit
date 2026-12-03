@@ -17,7 +17,7 @@ upstream: {debezium: "3.7.1.Final", connect: "4.2"}
 command: {args: [migrate, kafka-connect, input/connector.json]}
 expect:
   exitCode: 2
-  notes: [kc.output_shape_differs, kc.default_differs]
+  notes: [kc.output_shape_differs, kc.default_differs, kc.key_approximated]
   entries:
     - {key: table.include.list, status: translated, blocking: false}
     - {key: topic.prefix, status: approximated, blocking: true}
