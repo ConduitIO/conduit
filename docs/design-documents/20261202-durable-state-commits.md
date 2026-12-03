@@ -72,8 +72,8 @@ the loop device; the review was right that it could not show the cache was gone,
 "Big" differs from "short" so that new files are created, where a missing directory fsync would lose data. Badger:
 256 KB memtables (new `.sst` files each flush: 2 to 6 present at the cut), 1 MB value-log files with a 100 KB
 value every tenth commit (35 to 222 `.vlog` files present at the cut, i.e. rotation), 8 KB filler writes.
-SQLite: 16 KB filler rows and a forced `PRAGMA wal_checkpoint(TRUNCATE)` every 200 commits (22 to 125 checkpoints before the cut).
-4 runs of each case:
+SQLite: 16 KB filler rows and a forced `PRAGMA wal_checkpoint(TRUNCATE)` every 200 commits
+(22 to 125 checkpoints before the cut). 4 runs of each case:
 
 | Store and setting | Short (3 s) | Big (10 s, new files and checkpoints) |
 | --- | --- | --- |
