@@ -16,6 +16,7 @@ package engines
 
 import (
 	"context"
+	"time"
 
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/log"
@@ -44,6 +45,9 @@ func (V2) Start(ctx context.Context, t Topology) (Run, error) {
 	batching := t.DestBatchSize > 1 || t.DestBatchDelay > 0
 	for i, dst := range t.Destinations {
 		var task funnel.Task
+		if t.DestPipelined && len(t.Destinations) != 1 {
+			return nil, cerrors.New("engines: DestPipelined needs exactly one destination")
+		}
 		if batching {
 			// funnel/destination_batch.go: the buffered, pipelined path, which is
 			// what a pipeline with sdk.batch.size or sdk.batch.delay set actually
@@ -53,6 +57,16 @@ func (V2) Start(ctx context.Context, t Topology) (Run, error) {
 				&funnel.NoOpConnectorMetrics{}, t.DestBatchSize, t.DestBatchDelay)
 		} else {
 			task = funnel.NewDestinationTask(dst.ID(), dst, logger, &funnel.NoOpConnectorMetrics{})
+		}
+		if t.DestPipelined {
+			dt := task.(*funnel.DestinationTask)
+			dt.SetPipelined()
+			// An interface assertion, not a method call, so the harness still
+			// builds against a base revision that predates the stall timeout
+			// (scripts/bench-engine-ab.sh copies this package over the base).
+			if st, ok := task.(interface{ SetStallTimeout(time.Duration) }); ok && t.DestStallTimeout > 0 {
+				st.SetStallTimeout(t.DestStallTimeout)
+			}
 		}
 		roots[i] = &funnel.TaskNode{Task: task}
 	}

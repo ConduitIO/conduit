@@ -63,6 +63,14 @@ type FailureHandler func(FailureEvent)
 type Service struct {
 	logger log.CtxLogger
 
+	// syncDestinationTasks, set only by tests, keeps a single destination on
+	// the synchronous write-and-wait path that destination fan-out still uses
+	// (no flusher, so the worker's processing lock is held across a write and
+	// its acks). Tests of Worker.Stop's lock-acquisition and partial-arming
+	// paths wedge a write to hold that lock; with the write-ahead (#2990) a
+	// single destination's write is on the flusher and holds nothing.
+	syncDestinationTasks bool
+
 	// errRecoveryCfg configures the bounded-backoff auto-recovery loop that
 	// restarts a pipeline after a transient (non-fatal) error. Shared with the
 	// v1 lifecycle service via the lifecycle.ErrRecoveryCfg type (pure config,
@@ -1697,7 +1705,7 @@ func (s *Service) buildDestinationTasks(
 	// that feeds the destination, never during a pass (see
 	// funnel.DestinationTask.flushDueSync and
 	// docs/design-documents/20261103-archv2-destination-batch-timing.md).
-	if len(tasks) == 1 {
+	if len(tasks) == 1 && !s.syncDestinationTasks {
 		for _, branch := range tasks {
 			if dt, ok := branch[len(branch)-1].(*funnel.DestinationTask); ok {
 				dt.SetPipelined()

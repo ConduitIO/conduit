@@ -166,7 +166,7 @@ func TestService_StopAll_Graceful_WedgedDestination_DoesNotReturn(t *testing.T) 
 	release := make(chan struct{})
 	defer close(release)
 
-	ls, _ := startWedgedPipeline(t, ctx, release)
+	ls, pl := startWedgedPipeline(t, ctx, release)
 
 	returned := make(chan struct{})
 	go func() {
@@ -185,4 +185,7 @@ func TestService_StopAll_Graceful_WedgedDestination_DoesNotReturn(t *testing.T) 
 	case <-time.After(10 * time.Second):
 		t.Fatal("graceful StopAll stayed parked after a forced stop")
 	}
+	// StopAll returns when the stop request is done; the run itself unwinds on
+	// its own goroutine, and its mocked teardowns must land before the test ends.
+	_ = ls.WaitPipeline(pl.ID)
 }

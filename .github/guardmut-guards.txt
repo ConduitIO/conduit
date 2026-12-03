@@ -18,6 +18,10 @@ connector-persister-split-commits-prefix
 connector-restore-no-overwrite
 connector-restore-no-store-write-in-txn
 connector-source-delete-hook-marks-instance
+dest-ack-position-validated
+dest-stall-fails-closed
+dest-write-ahead-bound
+dest-write-ahead-fails-closed
 dlq-engine-fatal-code-degrades
 engine-fatal-code-classified
 funnel-ack-rejects-empty-position

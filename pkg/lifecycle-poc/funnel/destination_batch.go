@@ -101,7 +101,7 @@ type flushSpan struct {
 // connector SDK's destination batching predicate: sdk.batch.size > 1 or
 // sdk.batch.delay > 0.
 func (t *DestinationTask) batchingEnabled() bool {
-	return t.batchSize > 1 || t.batchDelay > 0
+	return t.batchSize > 1 || t.batchDelay > 0 || t.flushEach
 }
 
 // effectiveBatchSize returns the flush threshold: the configured size when set,
@@ -255,6 +255,10 @@ func (t *DestinationTask) bufferBatch(batch *Batch, acker ackNacker, records []o
 	// in one Write accumulate (and bounds memory the count alone does not).
 	var trigger FlushTrigger
 	switch {
+	case t.flushEach:
+		// A pipelined task with no batching of its own: each source batch is its
+		// own flush (see flushEach).
+		trigger = FlushTriggerSize
 	case t.bufferedCount >= t.effectiveBatchSize() || len(t.pending) >= t.effectiveBatchSize():
 		trigger = FlushTriggerSize
 	case t.bytesDueLocked():
@@ -737,21 +741,40 @@ func (t *DestinationTask) startFlusher(ctx context.Context) {
 	t.flushCh = make(chan []pendingBatch, maxInFlightFlushes)
 	t.flusherDone = make(chan struct{})
 	t.flusherExited = make(chan struct{})
+
+	t.aheadFailed = make(chan struct{})
+	t.ackWork = make(chan struct{}, 1)
+	t.ackProgress = make(chan struct{}, 1)
+	t.ackerDone = make(chan struct{})
+	ackCtx, cancel := context.WithCancel(ctx)
+	t.ackCancel = cancel
+	go t.runAcker(ackCtx, ctx)
 	go t.runFlusher(ctx)
 }
 
-// runFlusher is the flusher goroutine. It is the ONLY caller of
-// Destination.Write/Ack, so the destination's single gRPC stream stays
-// single-writer and position-ordered (Invariant 4). It drains flushes in
-// enqueue order; when the channel is closed (Close) it finishes the trailing
-// flush and exits.
+// runFlusher is the flusher goroutine, the writer half of the write-ahead
+// (destination_ahead.go). It is the ONLY caller of Destination.Write (and
+// runAcker the only caller of Destination.Ack), so the destination's single gRPC
+// stream stays single-writer and position-ordered (Invariant 4). It hands
+// flushes to Write in enqueue order without waiting for their acks, up to the
+// write-ahead bound; when the channel is closed (Close) it hands over the
+// trailing flush and waits for the acker to finish every one.
 //
-// Invariant 1 (enforcement site): a source batch is acked (inside
-// flushPending) only after the destination has written its records and returned
-// their acks. On a flush error the flusher records it, exits, and leaves any
-// still-queued flushes un-acked so they replay on restart (Invariant 3).
+// Invariant 1 (enforcement site): a source batch is acked (by the acker, in
+// completeAhead) only after the destination has returned an ack for every
+// record of its flush. On a failure the task records it, fails closed and
+// leaves every flush that is not complete un-acked so it replays on restart
+// (Invariant 3).
 func (t *DestinationTask) runFlusher(ctx context.Context) {
 	defer close(t.flusherExited) // runs last, after the exit drain below
+	// Stop the acker before flusherExited closes: Close tears the destination
+	// down right after, and nothing may be inside Destination.Ack then. A
+	// graceful exit has already waited for it; any other exit cancels it, and
+	// the acker fails the flushes it still holds closed (failAhead).
+	defer func() {
+		t.ackCancel()
+		<-t.ackerDone
+	}()
 	// On every exit that leaves work behind (cause != ""), close flusherDone FIRST
 	// and drain flushCh AFTER it. A sender that wins the send select just as we
 	// exit then either lands before the drain (we drop and count it) or after
@@ -778,7 +801,15 @@ func (t *DestinationTask) runFlusher(ctx context.Context) {
 			return
 		case pending, ok := <-t.flushCh:
 			if !ok {
-				return // channel closed by Close after the trailing flush
+				// Channel closed by Close after the trailing flush: nothing more
+				// will be written. Wait for the acker to complete every flush
+				// written (or fail them closed, or the run to end).
+				t.ackMu.Lock()
+				t.writerDone = true
+				t.ackMu.Unlock()
+				notify(t.ackWork)
+				<-t.ackerDone
+				return
 			}
 			// Invariant 3: the flush error can be set by paths other than this
 			// goroutine's own failure (doTask poisoning the shared node, a failed
@@ -791,16 +822,12 @@ func (t *DestinationTask) runFlusher(ctx context.Context) {
 				cause = "flush error already set"
 				return
 			}
-			err := t.flushPending(ctx, pending)
-			t.finishFlush(ctx, err)
-			if err != nil {
+			// The flush's slot is released, and its drain barriers closed, by the
+			// acker when every record has its ack; on an error writeAhead has
+			// already failed the task closed and released it (failAhead).
+			if err := t.writeAhead(ctx, pending); err != nil {
 				cause = "flush failed"
 				return
-			}
-			for _, p := range pending {
-				if p.done != nil {
-					close(p.done)
-				}
 			}
 		}
 	}
