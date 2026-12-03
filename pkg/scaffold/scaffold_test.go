@@ -114,11 +114,15 @@ func TestGenerate_Connector_PassesAcceptanceV2(t *testing.T) {
 	assertAllStepsOK(t, res)
 
 	report := filepath.Join(t.TempDir(), "acceptance-report.json")
-	cmd := exec.CommandContext(context.Background(), "go", "test", "-race", "-count=1", "-run", "TestAcceptanceV2", "./...")
+	cmd := exec.CommandContext(context.Background(), "go", "test", "-v", "-race", "-count=1", "-run", "TestAcceptanceV2", "./...")
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "CONDUIT_ACCEPTANCE_REPORT="+report)
 	out, err := cmd.CombinedOutput()
 	require.NoErrorf(t, err, "scaffolded connector failed acceptance suite v2:\n%s", out)
+	// Show the inner run in the log so CI output proves the scaffolded suite
+	// ran, not just that the outer test did.
+	t.Logf("scaffolded connector go test output:\n%s", out)
+	require.Contains(t, string(out), "--- PASS: TestAcceptanceV2", "TestAcceptanceV2 did not run and pass in the scaffolded connector")
 
 	raw, err := os.ReadFile(report)
 	require.NoError(t, err)
