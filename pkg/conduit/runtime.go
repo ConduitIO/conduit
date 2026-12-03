@@ -718,6 +718,10 @@ func createServices(r *Runtime) error {
 		lifecycleV2.SetMaxReceiveRecordSize(r.Config.Connectors.MaxReceiveRecordSize)
 		lifecycleService = lifecycleV2
 	} else {
+		// Deprecation notice only (work item W1 of the arch-v2 flip plan):
+		// engine selection is unchanged, and this branch is never reached on
+		// arch-v2.
+		warnClassicEngineDeprecated(context.Background(), r.logger, ClassicEngineSource(r.Config))
 		lifecycleService = lifecycle.NewService(r.logger, errRecoveryCfg, connService, procService, connPluginService, plService)
 	}
 
