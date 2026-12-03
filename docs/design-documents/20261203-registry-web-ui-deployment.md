@@ -48,13 +48,14 @@ All rows were checked on 2026-12-03.
 | Artifact URLs in the index are GitHub release assets | read of `index/index.json` | all 324 artifact URLs across 81 releases match `github.com/<repo>/releases/download/<tag>/<asset>` |
 | Release asset download counts exist per asset and are readable through the API | `gh api repos/ConduitIO/conduit-connector-postgres/releases` | each asset carries `download_count` (for example `postgres_v0.24.1_linux_amd64.tar.gz`: 1) |
 | Counting the registry's listed artifacts takes one call per release | scripted read of all 81 `releases/tags/<tag>` | 81 calls; 954 downloads across the 312 listed artifacts that still exist |
-| **Three listed releases point at artifacts that no longer exist** | `curl -sIL` and the same scripted read | `postgres v0.17.1`, `kafka v0.14.1` and `s3 v0.11.1`: 12 listed artifacts are absent from their release; the two URLs tried return `404` |
+| **Three listed releases point at artifacts that no longer exist** | `curl -sIL` and the same scripted read | `postgres v0.17.1`, `kafka v0.14.1` and `s3 v0.11.1`: 12 listed artifacts are absent from their release, and so are their 12 `.sigstore.json` bundles: **all 24 URLs return `404`** (`curl -sIL`, 2026-12-03). Each of the three releases now holds only `multiple.intoto.jsonl` (`gh api .../releases/tags/<tag>`) |
 | The old site's deploy takes 2 to 9 minutes | `gh run list --workflow deploy.yml` | 2m29s, 8m24s, 8m53s |
 | GitHub Pages limits | `github/docs`, `github-pages-limits.md` | published site at most 1 GB; deployments time out after 10 minutes; soft bandwidth limit of 100 GB per month; the 10-builds-per-hour limit does not apply to a custom Actions workflow |
 
-The "three listed releases" row is a separate finding that this document does not fix but must not hide: `conduit connectors
-install postgres@0.17.1` would fail its download today, and the old UI would still show those versions. See _Open
-decisions_, item 6.
+The "three listed releases" row is not a UI problem and is not scheduled behind the UI. None of the three is the newest
+version of its connector, so an unpinned `install` still works, but a pinned `conduit connectors install postgres@0.17.1`
+fails at download today (it fails closed), and both UIs still offer those versions. It is signed index content users act
+on, so the yank is **PR 1, first and urgent, ahead of everything else in this document.** See _Open decisions_, item 6.
 
 The following are **UNVERIFIED**:
 
@@ -62,11 +63,11 @@ The following are **UNVERIFIED**:
   cannot count these ones, whatever its API is, because the index's URLs go straight to GitHub (row above).
 - **UNVERIFIED:** Cloudflare Pages' free-plan limits and behaviour. Not read; named as an alternative only.
 - **UNVERIFIED:** who controls DNS for `conduit.io`. The nameservers are Gandi's; no record was read or written.
-- **UNVERIFIED:** that `actions/upload-pages-artifact` accepts `retention-days` at the version the repo pins. PR 1
+- **UNVERIFIED:** that `actions/upload-pages-artifact` accepts `retention-days` at the version the repo pins. PR 2
   verifies it or uses another retention mechanism.
 - **UNVERIFIED:** the registrar cost of `conduitdata.io`. It is paid already and is not a new cost of this change.
 - **UNVERIFIED:** the current `conduit-registry-ui` build on `main`. Its verifier was built and run (above); `npm ci`,
-  `npm test` and the Astro build were not, because the machine had under 1 GB free. PR 1 runs them in CI before anything
+  `npm test` and the Astro build were not, because the machine had under 1 GB free. PR 2 runs them in CI before anything
   deploys.
 
 ### Trust model, stated plainly
@@ -171,15 +172,18 @@ mirror or an air-gapped bundle. It is not installs and not users. The page there
 build time ("as of"), and never says "installs" or "users". A connector with no data shows "unavailable", never `0`, so a
 failed read cannot look like a connector nobody uses.
 
-Mechanics (specified here, built in PR 2): the build reads each listed artifact's release once
-(`releases/tags/<tag>`, using the workflow's own `github.token`), sums `download_count` over the asset names the index
-lists (so the goreleaser tarballs that are not in the index do not inflate a connector), and writes per-version and
+Mechanics (specified here, built in PR 3): the build reads each listed artifact's release once
+(`releases/tags/<tag>`, using the workflow's own `github.token`), sums `download_count` over **only the artifact tarball
+asset named by each index artifact `url`**. It does not count the `.sigstore.json` bundle (`signature.bundleURL`), the
+`multiple.intoto.jsonl` provenance file or `checksums.txt`: every install fetches the bundle and provenance as well as the
+tarball, so summing them would count one install two or three times, and the goreleaser tarballs the index does not list
+would inflate a connector besides, and writes per-version and
 per-connector totals into the render model. On any read failure for a release, that release's versions render
 "unavailable". If the whole read fails, the last good snapshot from the Actions cache is used with its own older "as of"
 and the page says so. A missing asset (see the three 404 releases) is reported in the build log and excluded, never
 counted as zero.
 
-The existing Scarf plumbing (`scripts/fetchScarfStats.ts`, `src/lib/scarfStats.ts`) is deleted in PR 2. Dead code that
+The existing Scarf plumbing (`scripts/fetchScarfStats.ts`, `src/lib/scarfStats.ts`) is deleted in PR 3. Dead code that
 claims to be a stats source is a worse state than none.
 
 ### Verified badge
@@ -202,7 +206,7 @@ logs requests under GitHub's policy, which the page states in one sentence rathe
 ### Rollback
 
 - **UI bad deploy:** re-run the deploy job of the last good run, or dispatch the workflow with a `ref` input naming a
-  previous commit. The Pages artifact must outlive the default one day; PR 1 sets a longer retention (UNVERIFIED that the
+  previous commit. The Pages artifact must outlive the default one day; PR 2 sets a longer retention (UNVERIFIED that the
   pinned action version takes `retention-days`; if not, redeploying a ref is the fallback). Expected time is the old
   workflow's measured 2 to 9 minutes.
 - **Index bad content:** unchanged. Revert the `index/index.json` commit, re-sign (`index-sign.yml`, gated on DeVaris's
@@ -210,7 +214,7 @@ logs requests under GitHub's policy, which the page states in one sentence rathe
 - **Rollback floor:** the UI's committed `verify/state.json` ratchets forward only. A UI redeployed from an older commit
   still verifies the live index and still refuses an older index, so rolling the UI back cannot roll the displayed
   catalogue back.
-- **Cutover itself:** the index site keeps serving the old UI until PR 4 lands. PR 4 is the only step that removes
+- **Cutover itself:** the index site keeps serving the old UI until PR 5 lands. PR 5 is the only step that removes
   anything, and it is the last step.
 
 ## Invariants
@@ -218,11 +222,11 @@ logs requests under GitHub's policy, which the page states in one sentence rathe
 This change touches no engine code, no data path, no position, no acknowledgement. The invariants that apply are about
 the registry's trust chain:
 
-- The index is served from exactly one origin, unchanged by this work until PR 4, and after PR 4 only by removal of the
+- The index is served from exactly one origin, unchanged by this work until PR 5, and after PR 5 only by removal of the
   UI pages from it, never by a change to `index.json` or its signing.
 - The UI renders "verified" only from the verifier's exit status and bundle verdicts. A guard in the UI build fails the
   build if the model contains `verified: true` without a verifier-produced report for the same index hash
-  (`ERR_ARTIFACTS_REPORT_MISMATCH` exists for this; PR 1 adds a test that mutates it away and expects failure).
+  (`ERR_ARTIFACTS_REPORT_MISMATCH` exists for this; PR 2 adds a test that mutates it away and expects failure).
 - Stats are presentation only. No install or verification decision reads them.
 
 ## Alternatives considered
@@ -246,25 +250,39 @@ the registry's trust chain:
 | A listed asset is missing (the three 404 releases today) | excluded from the sum, named in the build log, the version shows "artifact unavailable" |
 | Bundle fetch fails for a version | verdict "not attempted"; never "verified" |
 | Pages deploy exceeds 10 minutes | workflow fails, previous site stays; the old workflow ran 2 to 9 minutes, so this needs a watch on the trend |
-| UI hostname `CNAME` dangling after a repo rename or Pages disable | subdomain takeover risk while `protected_domain_state` is null; mitigated by org-level domain verification (_Open decisions_, item 5) |
+| UI hostname `CNAME` dangling after a repo rename or Pages disable | subdomain takeover risk while `protected_domain_state` is null; mitigated by the step 0 domain verification, which is a precondition for any `CNAME` |
 | `verify/state.json` ratchet commit fails | the build still serves; the ratchet job fails loudly; the next run retries. A stuck ratchet weakens rollback protection, never serves unverified bytes |
 | Two UI runs overlap | one deploy group with `cancel-in-progress: false`, as the old workflow had |
-| Old UI and new UI both reachable during cutover | intended for the cutover window only; the old one is removed in PR 4 and the redirect page replaces it |
-| An index entry lists a release whose assets were deleted | UI says so (above); the index fix is PR 6 and is a decision |
+| Old UI and new UI both reachable during cutover | intended for the cutover window only; the old one is removed in PR 5 and the redirect page replaces it |
+| An index entry lists a release whose assets were deleted | UI says so (above); the index fix is PR 1 and is a decision |
 | Search manifest grows | build-time size check against a budget in the build (the Pages limit is 1 GB; current `dist` is under 1 MB) |
 
 ## Upgrade and rollback of the change set
 
-Order matters and each step is independently reversible until PR 4.
+PR 1 (the yank) ships first and independently of every step below. Order matters for the rest, and each step is
+independently reversible until PR 5.
 
-1. DeVaris creates the hostname's `CNAME` and enables Pages on `conduit-registry-ui` with that custom domain. This is the
-   decision-dependent step and the only one that is not a PR.
-2. PRs 1 to 3 land in the UI repo. The first deploy goes to the new hostname only.
+0. **Precondition, DeVaris, before any `CNAME` exists: verify `conduitdata.io` for the ConduitIO organisation.**
+   `protected_domain_state` is `null` for the existing site today and `dig TXT _github-pages-challenge-conduitio.conduitdata.io`
+   returns nothing, so the domain is unverified (no public API lists an org's verified domains, so the missing TXT record is
+   the evidence). Steps:
+   1. GitHub, ConduitIO organisation, Settings, Pages, **Add a domain**, enter `conduitdata.io`.
+   2. GitHub shows a TXT record. Create it at Namecheap (the registrar for `conduitdata.io`): host
+      `_github-pages-challenge-ConduitIO` (so the name is `_github-pages-challenge-ConduitIO.conduitdata.io`), value exactly
+      as GitHub shows.
+   3. Back in GitHub, **Verify**. Verifying the apex covers `registry.` and `connectors.`.
+   4. Check: `dig TXT _github-pages-challenge-ConduitIO.conduitdata.io` returns the value, and the Pages API for
+      `conduit-connector-registry` shows a non-null `protected_domain_state`.
+   If option B (`registry.conduit.io`) is chosen instead, verify `conduit.io` the same way, at Gandi.
+1. Only after step 0: set the custom domain on `conduit-registry-ui`'s Pages settings, **then** create the hostname's
+   `CNAME` at Namecheap. In that order, so the name never points at an unclaimed Pages site. These are the
+   decision-dependent steps and are not PRs.
+2. PRs 2 to 4 land in the UI repo. The first deploy goes to the new hostname only.
 3. Smoke check on the new hostname: byte-for-byte nothing from the index (the UI serves none), the verified index hash on
    the page equals the live index's, `/verify` returns `200`, no foreign-origin references.
-4. PR 4 changes the index site to index-only plus the redirect page. Before it merges, the new hostname has been live
+4. PR 5 changes the index site to index-only plus the redirect page. Before it merges, the new hostname has been live
    for at least one full 6-hour cycle and a rollback drill (redeploy a previous ref) has been run once.
-5. PR 5 updates docs and the roadmap.
+5. PR 6 updates docs and the roadmap.
 
 Rollback of step 4 is a revert of one workflow file; the old UI source is still in git history.
 
@@ -282,77 +300,82 @@ This is a static site, so most of it is the workflow:
 
 ## Test plan
 
-PRs 1 to 3 and 5 are Tier 2: acceptance and integration green, docs in the same PR. PR 4 and PR 6 are Tier 1 and add the
+PRs 2 to 4 and 6 are Tier 2: acceptance and integration green, docs in the same PR. PR 1 and PR 5 are Tier 1 and add the
 failure-mode analysis to the PR description.
 
-1. **UI deploy workflow (PR 1):** the existing unit, a11y (axe, zero critical or serious), lint and typecheck gates run
+1. **Yank and reachability check (PR 1, first):** the three releases' entries are yanked in the index (which re-signs, so DeVaris's Environment approval); after the yank, `registry-verify --require-root` still accepts the index and `conduit connectors install postgres@0.17.1` is refused as yanked, not as a failed download, verified against the real index; then a `HEAD` for every artifact URL and bundle URL in a PR's changed
+   entries, failing on a non-success status, run against the current index to prove it reports exactly the 12 known
+   artifacts, and a regression test that fails without the check.
+2. **UI deploy workflow (PR 2):** the existing unit, a11y (axe, zero critical or serious), lint and typecheck gates run
    before deploy; a test where `registry-verify` is fed a tampered index (flipped byte), a rolled-back index
    (`version` below `verify/state.json`) and a stale index, and the build exits non-zero each time with no `dist/`; the
    mutation test for the `verified` guard; the post-deploy smoke job run against a preview deployment; the rollback drill
    (redeploy a previous ref) run once and recorded in the PR.
-2. **Stats (PR 2):** unit tests with the GitHub client faked: success, one release 404, rate limit, total outage with and
+3. **Stats (PR 3):** unit tests with the GitHub client faked: success, one release 404, rate limit, total outage with and
    without a cache, a missing asset, an asset present on the release but not in the index (not counted), a connector with
    no releases ("unavailable", not `0`). A property test (`rapid`) that the per-connector total equals the sum of its
    per-version totals for any assignment of counts. A fixture test that the page never contains the strings "installs" or
-   "users" next to a number. A run against the live index in CI, expected to report the three 404 releases.
-3. **CSP and privacy (PR 3):** build-time scan of every generated page for a URL whose origin is not the site's own; a CSP
+   "users" next to a number. A fixture test that a version with one tarball, one `.sigstore.json` bundle and a `multiple.intoto.jsonl` whose counts are all different reports only the tarball's count (a mutant that sums every asset must fail it). After PR 1 has landed, a run against the live index in CI reports no missing assets.
+4. **CSP and privacy (PR 4):** build-time scan of every generated page for a URL whose origin is not the site's own; a CSP
    meta present on every page; the privacy page exists and is linked; the only scripts are the two island bundles.
-4. **Index site (PR 4):** the existing byte-for-byte smoke (deployed `index.json` equals the verified build output) stays
+5. **Index site (PR 5):** the existing byte-for-byte smoke (deployed `index.json` equals the verified build output) stays
    and still gates; a test that the redirect page contains no script and links to the UI hostname; a test that the old
    UI paths now serve the redirect page, not a `404`; the index deploy job, run from a branch, produces a site containing
    exactly `index.json`, `index.html` and `404.html`. Chaos and upgrade suites are not applicable (no engine code); that is
    stated in the PR, not assumed.
-5. **Docs (PR 5):** the runbook's commands are run once against the live system by the author and their output pasted;
+6. **Docs (PR 6):** the runbook's commands are run once against the live system by the author and their output pasted;
    `llms.txt` and the `conduit.io` source updated together (CLAUDE.md); the roadmap line reworded to say what shipped.
-6. **Index CI reachability check (PR 6, if accepted):** a `HEAD` for every artifact URL and bundle URL in a PR's changed
-   entries, failing on a non-success status, run against the current index to prove it reports exactly the 12 known
-   artifacts, and a regression test that fails without the check.
-
 No performance claim is made. The only quantities quoted are measured above (bytes, counts, durations).
 
 ## Effort estimate
 
-Unit: agent-days. A review round is 0.4 days. Tier 1 PRs are counted at 3 rounds, range 2 to 4. Tier 2 UI PRs are counted
-at 2 rounds, range 1 to 3; the docs PRs at 1.
+Model (the one used in #3529): build days per PR plus review rounds at 0.25 day per round, a review-plus-fix round
+measuring 0.5 to 2 h of agent time. Tier 1 PRs: 4 rounds (point), range 2 to 4. Tier 2 PRs: 1 round (point), range 1 to
+2. Human sign-off wait and DeVaris's DNS and Pages steps are not counted. Build days include the PR's own tests and docs.
 
-| # | PR (repo) | Tier | Build | Review rounds | Total (range) |
-| --- | --- | --- | --- | --- | --- |
-| 1 | Deploy workflow: verify, build, a11y gate, Pages deploy, smoke, scheduled run, rollback input, state ratchet adjustments (`conduit-registry-ui`) | Tier 2 | 2.0 | 2 = 0.8 | 2.8 (2.4 to 3.2) |
-| 2 | GitHub release download stats, delete Scarf plumbing, labelling, cache, artifact-availability note (`conduit-registry-ui`) | Tier 2 | 1.5 | 2 = 0.8 | 2.3 (1.9 to 2.7) |
-| 3 | CSP meta, no-foreign-origin test, privacy page (`conduit-registry-ui`) | Tier 2 | 0.8 | 1 = 0.4 | 1.2 (0.8 to 1.6) |
-| 4 | Index site becomes index-only with a redirect page; remove `web/` and its workflows (`conduit-connector-registry`) | Tier 1 (the path every `install` fetches) | 1.5 | 3 = 1.2 | 2.7 (2.3 to 3.1) |
-| 5 | `docs/operations/registry-site.md`, `llms.txt`, `conduit.io` source, roadmap wording (`conduit`) | Tier 2 | 1.0 | 1 = 0.4 | 1.4 (1.4 to 1.8) |
-| 6 | Index CI: artifact and bundle URL reachability, plus the fix or yank for the 3 releases (`conduit-connector-registry`) | Tier 1 (index content integrity) | 1.5 | 3 = 1.2 | 2.7 (2.3 to 3.1) |
-| 7 | Cutover verification: DNS, TLS and Pages checks, rollback drill, domain verification check, record results (agent time; DeVaris performs the DNS and Pages steps) | Tier 2 | 0.5 | 0 | 0.5 |
-| | **Total** | | | | **13.6 (12.0 to 15.2)** |
-| | Without PR 6 | | | | 10.9 |
+| # | PR (repo) | Tier | Build days | Rounds (low/point/high) | Review days (point) | Total point | Range |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | **First, urgent:** yank `postgres v0.17.1`, `kafka v0.14.1`, `s3 v0.11.1` (24 URLs) and add the index reachability check for artifact and bundle URLs (`conduit-connector-registry`) | 1 (signed index content) | 1.5 | 2 / 4 / 4 | 4 x 0.25 = 1.0 | 2.5 | 2.0 - 2.5 |
+| 2 | Deploy workflow: verify, build, a11y gate, Pages deploy, smoke, scheduled run, rollback input, state ratchet adjustments (`conduit-registry-ui`) | 2 | 2.0 | 1 / 1 / 2 | 0.25 | 2.25 | 2.25 - 2.5 |
+| 3 | GitHub release download stats (tarball asset only), delete Scarf plumbing, labelling, cache, artifact-availability note (`conduit-registry-ui`) | 2 | 1.5 | 1 / 1 / 2 | 0.25 | 1.75 | 1.75 - 2.0 |
+| 4 | CSP meta, no-foreign-origin test, privacy page, fixed "the CLI is authoritative for yanks" line on version pages (`conduit-registry-ui`) | 2 | 0.8 | 1 / 1 / 2 | 0.25 | 1.05 | 1.05 - 1.3 |
+| 5 | Index site becomes index-only with a redirect page; remove `web/` and its workflows (`conduit-connector-registry`) | 1 (the path every `install` fetches) | 1.5 | 2 / 4 / 4 | 1.0 | 2.5 | 2.0 - 2.5 |
+| 6 | `docs/operations/registry-site.md`, `llms.txt`, `conduit.io` source, roadmap wording (`conduit`) | 2 | 1.0 | 1 / 1 / 2 | 0.25 | 1.25 | 1.25 - 1.5 |
+| 7 | Cutover verification: DNS, TLS and Pages checks, rollback drill, record results (agent time; not a PR, no review) | n/a | 0.5 | 0 / 0 / 0 | 0 | 0.5 | 0.5 |
+| | **Total** | | **8.8** | | **3.0** | **11.8** | **10.8 - 12.8** |
+| | Without PR 1 | | 7.3 | | 2.0 | 9.3 | 8.8 - 10.3 |
 
-Critical path: DeVaris's DNS and Pages step, then 1, 2, 3 (can overlap), 7, then 4, then 5. Agent time on that path is
-2.8 + 2.3 + 0.5 + 2.7 + 1.4 = 9.7 days, with PR 3 and PR 6 running beside it. Tier 1 sign-off waits (PR 4, PR 6) and the
-DNS step are DeVaris's time and are not counted.
+Arithmetic: review days are 2 Tier 1 PRs x 4 x 0.25 = 2.0 plus 4 Tier 2 PRs x 1 x 0.25 = 1.0, total 3.0. Point 8.8 + 3.0
+= 11.8. Low: Tier 1 at 2 rounds (0.5 each, 1.0 in all) and Tier 2 at 1 round (1.0) gives 8.8 + 2.0 = 10.8. High: Tier 1 at
+4 rounds (2.0) and Tier 2 at 2 rounds (0.5 each, 2.0) gives 8.8 + 4.0 = 12.8. The earlier draft's 13.6 counted 3 rounds at
+0.4 day per round and put the yank behind an "if accepted" line.
+
+Order: PR 1 is first and has no dependency on anything else here. After DeVaris completes step 0 and the `CNAME`: 2, then 3
+and 4 together, then 7, then 5, then 6. Agent time on the UI path (2, 3, 7, 5, 6) is 2.25 + 1.75 + 0.5 + 2.5 + 1.25 = 8.25
+days, with PR 1 and PR 4 beside it.
 
 ## Open decisions for DeVaris
 
+0. **Precondition, before any CNAME: verify `conduitdata.io` in the ConduitIO org Pages settings**, with the TXT record at
+   Namecheap. Exact steps are _Upgrade and rollback_, step 0. Nothing in this document that touches DNS should happen first.
 1. **Where the UI lives: hostname and DNS.** Recommend **`connectors.conduitdata.io`**, a `CNAME` to `conduitio.github.io`,
    $0, with the index staying untouched at `registry.conduitdata.io`. The alternative is `registry.conduit.io`, which reads
-   better but whose zone control I could not verify. Either is one `CNAME`, and the UI hostname can change later without
-   touching any client.
+   better but whose zone control I could not verify (and which would need `conduit.io` verified too). Either is one
+   `CNAME`, and the UI hostname can change later without touching any client.
 2. **Hosting.** Recommend **GitHub Pages from a custom workflow**, $0 incremental. Revisit Cloudflare Pages only if the lack
    of response headers or of instant rollback bites.
-3. **Stats source.** Recommend **GitHub release `download_count`**, labelled "Release downloads", because it is the only
-   one that counts what the registry actually serves, needs no third party and collects nothing. Say no to Scarf and to a
-   first-party redirect unless you want the signed index's URLs rewritten.
+3. **Stats source.** Recommend **GitHub release `download_count`** of the artifact tarball only, labelled "Release
+   downloads", because it is the only one that counts what the registry actually serves, needs no third party and collects
+   nothing. Say no to Scarf and to a first-party redirect unless you want the signed index's URLs rewritten.
 4. **Split into two sites.** Recommend yes. It keeps a yank independent of the UI and removes Node dependencies from the
-   repo that holds the signing environment. The cost is a six-hour lag between an index change and the catalogue.
-5. **Verify `conduitdata.io` as an organisation-owned domain on GitHub.** Recommend yes before adding the second `CNAME`.
-   `protected_domain_state` is `null` today, which leaves the existing record open to takeover if the Pages site is ever
-   unpublished. It is a TXT record at your registrar.
-6. **The 3 releases whose artifacts 404** (`postgres v0.17.1`, `kafka v0.14.1`, `s3 v0.11.1`; 12 artifacts). Recommend
-   yank them in the index (a re-sign, so your Environment approval) and ship the reachability check (PR 6). Alternative:
-   republish the assets, which needs the connector repos' release workflows re-run and cannot reproduce the signed bytes
-   exactly, so the index hashes would have to change. I would not.
-7. **Delete `web/` from `conduit-connector-registry` on cutover (PR 4)** rather than leave it. Recommend delete; the history
+   repo that holds the signing environment. The cost is a six-hour lag between an index change and the catalogue; the
+   version page says the CLI is authoritative for yanks.
+5. **Delete `web/` from `conduit-connector-registry` on cutover (PR 5)** rather than leave it. Recommend delete; the history
    keeps it, and a second copy of the UI is how this drift happened.
+6. **Approve PR 1 now, ahead of the UI work:** yank the 3 releases (`postgres v0.17.1`, `kafka v0.14.1`, `s3 v0.11.1`; 12
+   artifacts and 12 bundles, 24 URLs, all 404). It re-signs the index, so it needs your approval in the `registry-signing`
+   Environment. Alternative: republish the assets, which needs the connector release workflows re-run and cannot reproduce
+   the signed bytes, so the index hashes would have to change. I would not.
 
 ## Related
 
