@@ -57,6 +57,7 @@ func TestRunCommandFlags(t *testing.T) {
 		{longName: "pipelines.error-recovery.backoff-factor", usage: "backoff factor applied to the last delay"},
 		{longName: "pipelines.error-recovery.max-retries", usage: "maximum number of retries"},
 		{longName: "pipelines.error-recovery.max-retries-window", usage: "amount of time running without any errors after which a pipeline is considered healthy"},
+		{longName: "pipelines.error-recovery.max-same-record-retries", usage: "restarts allowed per source after a nack with no new record acked, before the pipeline degrades (-1: off; the default will change to 10 in a future release)"},
 		{longName: "schema-registry.type", usage: "schema registry type; accepts builtin,confluent"},
 		{longName: "schema-registry.confluent.connection-string", usage: "confluent schema registry connection string"},
 		{longName: "schema.avro.max-elements", usage: "maximum elements in one Avro array or map decoded in-process (built-in processors and connectors); larger payloads fail with schema.avro.limit_exceeded; 0 = no limit"},

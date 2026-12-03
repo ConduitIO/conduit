@@ -710,6 +710,8 @@ func createServices(r *Runtime) error {
 		BackoffFactor:    r.Config.Pipelines.ErrorRecovery.BackoffFactor,
 		MaxRetries:       r.Config.Pipelines.ErrorRecovery.MaxRetries,
 		MaxRetriesWindow: r.Config.Pipelines.ErrorRecovery.MaxRetriesWindow,
+
+		MaxSameRecordRetries: r.Config.Pipelines.ErrorRecovery.MaxSameRecordRetries,
 	}
 
 	var lifecycleService lifecycleService

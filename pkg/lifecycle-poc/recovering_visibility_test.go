@@ -139,10 +139,12 @@ func TestRecoveringStatusCarriesCause(t *testing.T) {
 	}
 	is.True(len(recovering) >= restarts-1)
 	for _, m := range recovering {
-		is.True(strings.HasPrefix(m, "recovering after a failed run (cause: nack): ")) // cause class
-		is.True(strings.Contains(m, "record too large"))                               // the destination's error
+		// no record of the source is ever acked: every recovery is counted
+		is.True(strings.HasPrefix(m, "recovering after a failed run (cause: nack_no_progress): ")) // cause class
+		is.True(strings.Contains(m, "record too large"))                                           // the destination's error
 	}
-	is.True(recoveryCount(t, promReg, "poison", "nack") >= float64(restarts-1))
+	is.True(recoveryCount(t, promReg, "poison", "nack_no_progress") >= float64(restarts-1))
+	is.Equal(recoveryCount(t, promReg, "poison", "nack"), float64(0))
 	is.Equal(recoveryCount(t, promReg, "poison", "other"), float64(0))
 	_ = ls.Stop(ctx, pl.ID, true)
 	_ = ls.WaitPipeline(pl.ID)

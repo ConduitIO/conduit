@@ -64,6 +64,14 @@ var (
 	// run ends with this error and is recovered like any other nack, and the
 	// record is read again. Internal: the component that nacked is at fault.
 	CodeNackWithoutReason = conduiterr.Register("pipeline.nack_without_reason", codes.Internal)
+	// CodeRecordRecoveryExhausted is raised when a source's records were nacked
+	// and not taken by the dead-letter queue for
+	// pipelines.error-recovery.max-same-record-retries recoveries in a row with
+	// no record of that source acked in between, and the pipeline is degraded
+	// instead of recovering again (#2997). Nothing was acked or dropped: the
+	// source position is where it was, so the record is read again after the
+	// operator fixes the cause and starts the pipeline.
+	CodeRecordRecoveryExhausted = conduiterr.Register("pipeline.record_recovery_exhausted", codes.FailedPrecondition)
 	// CodeStatusPersistFailed is raised when a pipeline's status could not be
 	// written to the pipeline store. The in-memory status, which the API, the
 	// CLI and the lifecycle read, has already moved; the store still holds
