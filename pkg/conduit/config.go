@@ -100,8 +100,15 @@ type Config struct {
 		// fields.
 		Driver database.DB
 
-		Type   string `long:"db.type" usage:"database type; accepts badger,postgres,inmemory,sqlite"`
-		Badger struct {
+		Type string `long:"db.type" usage:"database type; accepts badger,postgres,inmemory,sqlite"`
+		// AllowUnsyncedCommits opts the badger and SQLite stores out of durable
+		// commits (conduit-commons AllowUnsyncedCommits). Off by default: a commit
+		// then survives a process crash but not a power loss, and an upstream ack
+		// can be released for a position a restart no longer has. It has no effect
+		// on Postgres (the server's settings decide, and are checked at startup)
+		// or the in-memory store. See docs/operations/durable-state-commits.md.
+		AllowUnsyncedCommits bool `long:"db.allowUnsyncedCommits" mapstructure:"allowUnsyncedCommits" usage:"badger and sqlite only: acknowledge a record upstream after a commit that survives a process crash but NOT a power loss; unsafe, can lose records after a power cut (docs/operations/durable-state-commits.md)"`
+		Badger               struct {
 			Path string `long:"db.badger.path" usage:"path to badger DB"`
 		}
 		Postgres struct {
