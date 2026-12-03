@@ -5,11 +5,11 @@
 `Persister.writeBatch` writes a flush in one transaction. When the connectors together exceed the store's
 transaction limit (badger: `ErrTxnTooBig`), the write that crosses the limit fails and, since #2950, only that
 connector is failed and the rest commit. The failed ones are always the last by connector ID, and if every flush is
-oversized the same connectors fail on every flush while the others progress (#2953). This change splits the flush: when a
-write fails after other connectors were written in the same transaction, the earlier connectors commit in their own
+oversized the same connectors fail on every flush while the others progress (#2953). This change splits the flush:
+when a write fails after other connectors were written in the same transaction, the earlier connectors commit in their own
 transaction and the failed one starts the next. A connector is failed only when its write fails alone in a fresh
-transaction. Tier 1 (positions and checkpoint path, invariants 1, 2, 3 and 5). Full design doc rather than a waiver:
-it changes how many transactions a flush makes and which connectors a callback fails.
+transaction. Tier 1 (positions and checkpoint path, invariants 1, 2, 3 and 5). This is a full design doc, not a
+waiver: it changes how many transactions a flush makes and which connectors a callback fails.
 
 ## Context
 
@@ -22,7 +22,7 @@ Each connector's state is one `Set` of one value, so a connector's write is atom
 requires different connectors to share a transaction: positions are per connector, and a source's callback releases
 that source's ack only.
 
-Premise about badger, checked on the real store (conduit-commons v0.13.1 badger, `TestPersister_Badger_OversizedBatchIsSplit`):
+Premise about badger, checked on the real store (`conduit-commons` v0.13.1 badger, `TestPersister_Badger_OversizedBatchIsSplit`):
 16 connectors with 600 KB of state each overflow one transaction (`Txn is too big to fit into one request`); after the
 change all 16 commit and a reopened store holds all 16. Values above badger's value threshold go to the value log and
 do not count toward the transaction size, so one connector cannot overflow badger's limit by itself in practice; the
@@ -57,8 +57,18 @@ transactions per connector. In the common healthy case it is still one transacti
 2. **Pre-size the batch and cap each transaction by a byte budget.** Needs a limit the persister cannot read from
    badger (it derives from memtable size and options), would duplicate store internals, and goes stale when the store
    changes. Lost: a guess that fails in the unlucky case anyway.
-3. **One transaction per connector.** Atomic and simple, but costs one commit (one fsync on badger) per connector per
-   flush on every healthy flush, a throughput regression on the hot path. Lost on cost.
+3. **One transaction per connector.** Atomic, simple, and failures are isolated by construction. The store opens
+   badger with `badger.DefaultOptions(path)` (`conduit-commons` v0.13.1, `database/badger/db.go:100`), and badger
+   v4.9.6 defaults to `SyncWrites: false` (`options.go:143`), so a badger commit does not fsync. The cost there is the
+   per-commit write-pipeline round trip and a separate WAL append per connector. Measured with a throwaway benchmark
+   (not committed; 100 connectors of 200-byte positions, local disk, 30 iterations): 0.48 ms for one transaction, 1.07 ms
+   for 100 transactions, about 2.2x, or roughly 6 microseconds per connector per flush. That is small on badger, so the
+   cost argument is weaker than first written. It still lost: the persister is written against `database.DB`, and
+   other stores commit with a sync (Postgres by default, SQLite under its default journal), where one commit per
+   connector is one sync per connector on every healthy flush. We did not measure those stores here. Choosing this
+   would also make the healthy path slower everywhere to fix a case that is rare. The split costs nothing when a
+   flush fits. Close call on badger alone; the split was kept because it is already written and reviewed, not because
+   alternative 3 is expensive on the default store.
 
 ## Failure modes
 
@@ -67,9 +77,10 @@ transactions per connector. In the common healthy case it is still one transacti
 | Crash between two transactions of a split flush | Committed connectors hold their new whole state, the others their previous whole state. No callback ran, so no ack was released; the previous position replays at-least-once. Test: `TestPersister_SplitCrashBetweenTransactions` (reopens state after an injected stop between commits). |
 | Connector state larger than the limit on its own | Fails alone in a fresh transaction: its callback gets a coded `CodeConnectorStatePersistFailed` error carrying the store's error, nothing of it is stored, its previous state stays. The others commit. Never a silent drop. Test: `TestPersister_SingleOversizedWriteFailsClosed`. |
 | Failure unrelated to size (Postgres aborted txn, other store error) | Costs one extra transaction for the prefix, then the connector fails alone and is blamed correctly. Bounded at two transactions per connector. Existing isolation tests updated for the count. |
-| `NewTransaction` or `Commit` fails | Unchanged: not attributable to one connector, every connector in that attempt gets the error, nothing is retried. Connectors committed by an earlier transaction of the same flush keep nil. |
+| `NewTransaction` or `Commit` fails | Unchanged: not attributable to one connector, every connector in that attempt gets the error and none of them is written again. If the attempt was a prefix, the connectors after it (including the one whose write had failed) were not in it, and the loop carries on with them in a new transaction. Connectors committed by an earlier transaction of the same flush keep nil. |
 | Prefix write fails on retry | The same rules apply to the prefix (it shrinks or fails its first connector); the loop terminates. |
 | Slow split flush | Callbacks, and so ack release, wait for every transaction of the flush. This is the same wait as one slow transaction, k times. See the bounded source ack backlog design (byte-bound amendment): a waiter blocked on bytes asks for a flush, and a split flush releases it after the last transaction; a flush that fails a connector still releases nothing for it (its position stays in `pendingAcks`). |
+| Power loss (not process crash) | Out of scope here and unchanged by this PR: with badger `SyncWrites: false`, a power loss can restore a position older than the upstream ack. Tracked in issue #3470. |
 | Duplicate delivery | A restart after a partial split flush replays records whose connector state had not landed. At-least-once, as before. |
 
 ## Upgrade and rollback

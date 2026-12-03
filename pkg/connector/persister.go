@@ -470,9 +470,12 @@ func (p *Persister) flushNow(ctx context.Context, batch map[string]persistData, 
 // and if it does not, the same rules apply to it.
 //
 // A failure that is not one connector's write (opening a transaction, or
-// Commit) is not attributable, so every connector still in that attempt gets
-// it and nothing is retried. Connectors committed by an earlier transaction of
-// the same flush keep their nil result.
+// Commit) is not attributable, so every connector in that attempt gets it and
+// none of them is written again. If the attempt was a prefix (the connectors
+// before one whose write had failed), the connectors after it, including the
+// one that failed, were not part of it; the loop carries on with them in a new
+// transaction. Connectors committed by an earlier transaction of the same
+// flush keep their nil result.
 //
 // Termination: every attempt either commits at least one connector or removes
 // the first one, so a flush makes at most two transactions per connector.
