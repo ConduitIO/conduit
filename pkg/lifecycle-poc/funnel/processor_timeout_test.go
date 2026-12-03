@@ -74,9 +74,18 @@ func TestProcessorTask_Do_TimeoutNacksBatchAndRefusesMore(t *testing.T) {
 }
 
 // No current path produces an uncoded error here, but if one did, the processor
-// must still be marked unusable (fail closed), not left callable.
-func TestUnusableCode_UncodedErrorFailsClosed(t *testing.T) {
+// must still be marked unusable (fail closed), not left callable: the next Do
+// refuses it. A markUnusable that stored nothing for an uncoded error (the first
+// version of this change) fails this test.
+func TestProcessorTask_MarkUnusable_UncodedErrorFailsClosed(t *testing.T) {
 	is := is.New(t)
-	is.Equal(unusableCode(cerrors.New("no code")), panicguard.CodeProcessorPanic)
-	is.Equal(unusableCode(conduiterr.New(panicguard.CodeProcessorTimeout, "x")), panicguard.CodeProcessorTimeout)
+	proc := &timingOutProcessor{}
+	task := NewProcessorTask("proc1", proc, log.Test(t), NoOpProcessorMetrics{})
+
+	task.markUnusable(cerrors.New("no code"))
+
+	err := task.Do(context.Background(), randomBatch(2))
+	is.True(isProcessorPanic(err))
+	is.True(cerrors.IsFatalError(err))
+	is.Equal(proc.calls, 0) // never called again
 }
