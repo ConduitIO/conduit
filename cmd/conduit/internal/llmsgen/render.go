@@ -223,6 +223,10 @@ func renderLLMSTxt(d generatedData) string {
 	b.WriteString("- [Connector egress](https://github.com/ConduitIO/conduit/blob/main/docs/operations/connector-egress.md): " +
 		"built-in connectors never connect to a cloud metadata endpoint (`connector.egress_blocked`); API writers are trusted to choose other targets, " +
 		"and the operator can confine them with `connectors.egress.allow`.\n")
+	b.WriteString("- [Pipeline stuck in Recovering](https://github.com/ConduitIO/conduit/blob/main/docs/operations/pipeline-recovering.md): " +
+		"a `Recovering` pipeline's status error names the cause (`cause: nack` or `cause: other`) and the error that ended the last run; " +
+		"`conduit_pipeline_recoveries_total{pipeline_name,cause}` counts recoveries. A rising `nack` count means a record the destination rejects " +
+		"and the default dead-letter queue does not take.\n")
 	b.WriteString("- [File access](https://github.com/ConduitIO/conduit/blob/main/docs/operations/file-access.md): " +
 		"the `file` connector and `custom.javascript` (`script.path`, `require()`) are confined to the operator's " +
 		"`connectors.file.allowed-dirs` and `processors.javascript.allowed-dirs` (`config.path_not_allowed`).\n\n")

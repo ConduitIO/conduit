@@ -14,7 +14,11 @@
 
 package pipeline
 
-import "github.com/conduitio/conduit/pkg/foundation/cerrors"
+import (
+	"fmt"
+
+	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+)
 
 var (
 	ErrGracefulShutdown      = cerrors.New("graceful shutdown")
@@ -40,3 +44,49 @@ var (
 	ErrConnectorIDNotFound    = cerrors.New("connector ID not found")
 	ErrProcessorIDNotFound    = cerrors.New("processor ID not found")
 )
+
+// Recovery cause classes. They are the values of the cause label of
+// conduit_pipeline_recoveries_total and the prefix of the Recovering status
+// message, so they are a public contract: add values, never rename (#2997).
+const (
+	// RecoveryCauseNack: the run ended because a record was nacked and the
+	// dead-letter queue did not take it (the default DLQ, window threshold 0,
+	// hands the original error back as non-fatal). The same record is read
+	// again by the restarted run.
+	RecoveryCauseNack = "nack"
+	// RecoveryCauseOther: any other non-fatal run error (connection loss, a
+	// failed Open, a node error).
+	RecoveryCauseOther = "other"
+)
+
+// NackedError marks the error a run ended with because a nacked record was
+// not accepted by the dead-letter queue. It only labels: Error and Unwrap
+// pass the wrapped error through unchanged, so errors.Is, errors.As and the
+// fatal/non-fatal classification see exactly what they saw before.
+type NackedError struct{ Err error }
+
+// Error returns the wrapped error's text unchanged.
+func (e *NackedError) Error() string { return e.Err.Error() }
+
+// Unwrap returns the wrapped error.
+func (e *NackedError) Unwrap() error { return e.Err }
+
+// RecoveryCause classifies the error a run ended with, for the Recovering
+// status message and the recovery metric. The result has a fixed, small set
+// of values (RecoveryCause*), so it is safe as a metric label.
+func RecoveryCause(err error) string {
+	var n *NackedError
+	if cerrors.As(err, &n) {
+		return RecoveryCauseNack
+	}
+	return RecoveryCauseOther
+}
+
+// RecoveryMessage is the status message of a Recovering pipeline: the cause
+// class and the error that ended the run that is being recovered.
+func RecoveryMessage(err error) string {
+	if err == nil {
+		return ""
+	}
+	return fmt.Sprintf("recovering after a failed run (cause: %s): %v", RecoveryCause(err), err)
+}
