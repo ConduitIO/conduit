@@ -23,9 +23,9 @@ one recommendation are below.
 Roadmap item: v0.23, "Registry web UI deployed, with search, verified badges and download stats (built in v0.21)"
 (carried from v0.22).
 
-Risk tier: **Tier 2 overall; one Tier 1 PR.** The UI reads the index and decides nothing about installs. The PR that
-changes what `registry.conduitdata.io` serves touches the path every `conduit connectors install` fetches, so it is
-Tier 1. Per-PR tiers are in _Effort estimate_.
+Risk tier: **Tier 2 overall; two Tier 1 PRs (the yank, PR 1, and the index-site cutover, PR 5).** The UI reads the index and decides nothing about installs. The yank edits signed index
+content and the cutover changes what `registry.conduitdata.io` serves, the path every `conduit connectors install`
+fetches, so both are Tier 1. Per-PR tiers are in _Effort estimate_.
 
 ## Context
 
