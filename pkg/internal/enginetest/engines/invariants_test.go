@@ -506,7 +506,12 @@ func TestLiveness_DestinationBatchingBehindSingleRecordReads(t *testing.T) {
 
 		src := enginetest.NewSource(enginetest.SourceConfig{ID: "src", Total: 300})
 		dst := enginetest.NewDestination(enginetest.DestinationConfig{
-			ID: "dst", Batching: enginetest.Batching{Size: 100},
+			// The delay flushes the tail: the engine coalesces source batches while
+			// its writer is busy, so the destination sees writes of any size and a
+			// last partial batch can be left that no write will fill. A second is
+			// long enough that an engine that waits for each write's ack, one record
+			// per delay, cannot finish 300 records inside the test's 20 s.
+			ID: "dst", Batching: enginetest.Batching{Size: 100, Delay: time.Second},
 		})
 		run := start(t, ctx, eng, engines.Topology{
 			Sources:       []*enginetest.Source{src},

@@ -319,3 +319,50 @@ func TestDestinationTask_WriteAhead_WrongPosition_FailsClosed(t *testing.T) {
 	}
 	is.Equal(len(acker.snapshot()), 0)
 }
+
+// The synchronous paths (fan-out, the DLQ) write a chunk and wait for its acks.
+// A destination that never acks fails them with the same coded error after the
+// stall timeout, so no destination shape stalls without one.
+func TestDestinationTask_SyncPath_NeverAcks_FailsClosedWithCode(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		run  func(task *DestinationTask, acker *positionAcker) error
+		task func(dest Destination) *DestinationTask
+	}{
+		{
+			name: "unbatched",
+			task: func(dest Destination) *DestinationTask {
+				return NewDestinationTask("test", dest, log.Nop(), NoOpConnectorMetrics{})
+			},
+			run: func(task *DestinationTask, _ *positionAcker) error {
+				return task.Do(context.Background(), NewBatch(numberedRecords(0, 3)))
+			},
+		},
+		{
+			name: "batched, not pipelined",
+			task: func(dest Destination) *DestinationTask {
+				return NewBatchingDestinationTask("test", dest, log.Nop(), NoOpConnectorMetrics{}, 2, 0)
+			},
+			run: func(task *DestinationTask, acker *positionAcker) error {
+				return task.doBuffered(context.Background(), NewBatch(numberedRecords(0, 2)), acker)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			is := is.New(t)
+			dest := newWithholdingDestination(0)
+			task := tc.task(dest)
+			task.SetStallTimeout(100 * time.Millisecond)
+			is.NoErr(task.Open(context.Background()))
+			acker := &positionAcker{}
+
+			start := time.Now()
+			err := tc.run(task, acker)
+			ce, ok := conduiterr.Get(err)
+			is.True(ok)
+			is.Equal(ce.Code.Reason(), CodeDestinationWithheldAcks.Reason())
+			is.True(time.Since(start) < 5*time.Second)
+			is.Equal(len(acker.snapshot()), 0)
+		})
+	}
+}

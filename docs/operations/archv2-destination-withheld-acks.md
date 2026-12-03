@@ -7,11 +7,11 @@ failure that bound can produce. The default engine is not affected.
 
 ## How the write-ahead is bounded
 
-For each destination the engine sends records without waiting for the acknowledgements of earlier ones, up to
-`4 x B` records written and not yet acknowledged, where `B` is the destination's batch size: the resolved
-`sdk.batch.size`, or 3000 when the destination does not batch or only `sdk.batch.delay` is set. That is 12,000 records
-for a destination the engine does not batch. When the bound is reached the engine stops sending and reading from the source until the
-destination acknowledges something.
+For a pipeline with one destination the engine sends records without waiting for the acknowledgements of earlier
+ones, up to `4 x B` records written and not yet acknowledged, where `B` is the destination's batch size: the resolved
+`sdk.batch.size`, or 3000 when the destination does not batch or only `sdk.batch.delay` is set. That is 12,000
+records for a destination the engine does not batch. When the bound is reached the engine stops sending and reading
+from the source until the destination acknowledges something.
 
 Source records are acknowledged upstream only after the destination acknowledges them, and in source order, exactly as
 before. The write-ahead changes how many records may be in flight, not what is acknowledged.
@@ -56,8 +56,9 @@ A destination that holds N records before it acknowledges runs on arch-v2 when N
 If the destination must hold more records than the bound, it cannot run on arch-v2 as it is configured. Do not work
 around it by raising the stall time: it is a fixed engine constant (one minute), not a setting.
 
-### Not covered
+### Pipelines with more than one destination, and the dead-letter queue
 
-A pipeline with more than one destination keeps the older write-and-wait path for each of them (the funnel does not
-pipeline a fan-out), and so does not write ahead. A fan-out destination that withholds acknowledgements still stalls
-without an error. This is tracked on #2990.
+These do not write ahead: the engine writes a chunk and waits for its acknowledgements. They fail with the same
+error code when a wait sees no acknowledgement for one minute, and the message then has no write-ahead bound. The
+remediation is the same: make the destination acknowledge within a minute. A destination that batches inside its
+plugin with a flush interval above one minute cannot run in a multi-destination pipeline.

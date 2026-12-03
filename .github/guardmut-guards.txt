@@ -20,6 +20,7 @@ connector-restore-no-store-write-in-txn
 connector-source-delete-hook-marks-instance
 dest-ack-position-validated
 dest-stall-fails-closed
+dest-sync-stall-fails-closed
 dest-write-ahead-bound
 dest-write-ahead-fails-closed
 dlq-engine-fatal-code-degrades

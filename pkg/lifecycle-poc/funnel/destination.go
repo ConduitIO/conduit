@@ -137,6 +137,13 @@ type DestinationTask struct {
 	// also covers a destination that gets one source batch per Write. Set by
 	// SetPipelined; not mutated after Open.
 	flushEach bool
+	// unwritten counts flushes taken and not yet handed to Write in full (queued
+	// on flushCh or being written); guarded by mu, flushEach only. While it is
+	// positive the writer is busy, and bufferBatch lets source batches pile up in
+	// pending instead of queueing one flush each; the writer takes them when it
+	// finishes (nextCoalesced). The trigger is writer idleness, never an ack, so
+	// a destination that withholds acks still receives every record.
+	unwritten int
 
 	// Write-ahead state (destination_ahead.go); pipelined path only. The
 	// flusher writes, the acker reads acks. ackMu guards ackQ, unacked, ackedAt,
@@ -166,6 +173,8 @@ type DestinationTask struct {
 	// context its Destination.Ack receive blocks on.
 	ackerDone chan struct{}
 	ackCancel context.CancelFunc
+	// syncStall is the stall timer of the synchronous Ack waits (ackOrStall).
+	syncStall stallWatch
 	// stallTimeout is how long the writer waits at the write-ahead bound for an
 	// ack before failing with CodeDestinationWithheldAcks.
 	stallTimeout time.Duration
@@ -405,6 +414,11 @@ func (t *DestinationTask) Close(ctx context.Context) error {
 	// enqueueMu or syncMu, which stopFlusher and flush wait for, or takes them
 	// afterwards and sees closed, so nothing touches the destination after
 	// Teardown (Invariant 3).
+	defer func() {
+		t.syncStall.mu.Lock()
+		t.syncStall.release()
+		t.syncStall.mu.Unlock()
+	}()
 	var flushErr error
 	if t.pipelined && t.flusherDone != nil {
 		flushErr = t.stopFlusher(ctx)
@@ -496,7 +510,7 @@ func (t *DestinationTask) writeChunk(
 	ackCount := 0
 	empty := 0
 	for ackCount < len(positions) {
-		acks, err := t.destination.Ack(ctx)
+		acks, err := t.ackOrStall(ctx, len(positions)-ackCount)
 		if err != nil {
 			t.metrics.ObserveError()
 			return cerrors.Errorf("failed to receive acks for %d records from destination: %w", len(positions), err)

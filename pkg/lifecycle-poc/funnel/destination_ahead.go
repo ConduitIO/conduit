@@ -17,6 +17,8 @@ package funnel
 import (
 	"context"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/conduitio/conduit-commons/opencdc"
@@ -42,8 +44,8 @@ import (
 //
 // Invariants:
 //
-//   - 1: a source batch is acked (completeAhead, only called for a flush whose
-//     every sent record has its ack) strictly after the destination acked all of
+//   - 1: a source batch is acked (runAcker, only for a batch whose every record
+//     has its ack) strictly after the destination acked all of
 //     its records.
 //   - 3: any failure fails the whole task closed (failAhead). Flushes not yet
 //     complete are dropped, never acked, and replay on restart.
@@ -79,6 +81,43 @@ type aheadFlush struct {
 	acked int
 	// sealed is set once the writer has handed the last chunk to Write.
 	sealed bool
+
+	// ends[i] is the index into records that pending[i] needs acked before its
+	// source ack may run (the end of its span; the running end for an item with
+	// no records), and released how many leading items have been released. A
+	// flush's batches are released as their own records are acked, in order,
+	// not only when the whole flush is: a flush can be several coalesced source
+	// batches, and a destination that acks in groups must not hold back batches
+	// it has already acked behind a tail it has not.
+	ends     []int
+	released int
+}
+
+// ackedThrough is the index into records below which every record is acked (or
+// was nacked at write time as oversize). ackMu must be held.
+func (f *aheadFlush) ackedThrough() int {
+	switch {
+	case f.acked < len(f.sentPos):
+		return f.sentIdx[f.acked]
+	case f.sealed:
+		return len(f.records)
+	case len(f.sentIdx) > 0:
+		return f.sentIdx[len(f.sentIdx)-1] + 1
+	default:
+		return 0
+	}
+}
+
+// takeReleasableLocked returns the leading unreleased items whose records are
+// all acked, in order, and marks them released. Only the acker calls it. ackMu
+// must be held.
+func (f *aheadFlush) takeReleasableLocked() []pendingBatch {
+	through := f.ackedThrough()
+	from := f.released
+	for f.released < len(f.pending) && f.ends[f.released] <= through {
+		f.released++
+	}
+	return f.pending[from:f.released]
 }
 
 // complete reports whether every record of the flush was sent and acked.
@@ -102,18 +141,100 @@ func (t *DestinationTask) writeCredit() int {
 	return (maxInFlightFlushes + 2) * t.effectiveBatchSize()
 }
 
-// errWithheldAcks is the coded stall error.
-func (t *DestinationTask) errWithheldAcks(unacked int, wait time.Duration) error {
+// errWithheldAcks is the coded stall error. bound is the write-ahead bound, or
+// 0 on the synchronous path, which writes a flush and waits for its acks.
+func (t *DestinationTask) errWithheldAcks(unacked int, wait time.Duration, bound int) error {
+	if bound == 0 {
+		ce := conduiterr.New(CodeDestinationWithheldAcks, fmt.Sprintf(
+			"destination %s has %d records written and not acknowledged and sent no acknowledgement for %s",
+			t.id, unacked, wait.Round(time.Millisecond),
+		))
+		ce.Suggestion = "the destination connector is holding acknowledgements, and this destination does not " +
+			"write ahead of them (it is one of several destinations of the pipeline, or the dead-letter queue); " +
+			"lower its own batch settings (sdk.batch.size, sdk.batch.delay or the connector's equivalent) so it " +
+			"acknowledges within a minute, and check its logs. No records were acknowledged upstream for the " +
+			"unacknowledged ones and they are redelivered on restart"
+		return ce
+	}
 	ce := conduiterr.New(CodeDestinationWithheldAcks, fmt.Sprintf(
 		"destination %s has %d records written and not acknowledged (the engine writes ahead of acks up to %d) "+
 			"and sent no acknowledgement for %s",
-		t.id, unacked, t.writeCredit(), wait.Round(time.Millisecond),
+		t.id, unacked, bound, wait.Round(time.Millisecond),
 	))
 	ce.Suggestion = "the destination connector is holding acknowledgements until it has more records than the " +
 		"engine will send ahead of them; lower its own batch settings (sdk.batch.size, sdk.batch.delay or the " +
-		"connector's equivalent) so it acknowledges before " + fmt.Sprint(t.writeCredit()) + " records, and check " +
+		"connector's equivalent) so it acknowledges before " + fmt.Sprint(bound) + " records, and check " +
 		"its logs. No records were acknowledged upstream for the unacknowledged ones and they are redelivered on restart"
 	return ce
+}
+
+// ackOrStall is Destination.Ack for the synchronous paths (fan-out, the DLQ,
+// Close's flush), which write a chunk and then wait for its acks with nothing
+// else to do. A wait with no ack for the stall timeout fails with
+// CodeDestinationWithheldAcks, so no destination shape stalls without an error.
+// The timeout restarts with every call, that is, with every ack response.
+//
+// Invariant 3 (enforcement site): the write fails and nothing is acked upstream.
+// An Ack abandoned on a deadline stays pending on the connector, which is torn
+// down by the failure.
+func (t *DestinationTask) ackOrStall(ctx context.Context, unacked int) ([]connector.DestinationAck, error) {
+	if t.stallTimeout <= 0 {
+		return t.destination.Ack(ctx)
+	}
+	w := &t.syncStall
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.arm(ctx, t.stallTimeout)
+	acks, err := t.destination.Ack(w.ctx)
+	w.timer.Stop()
+	// guard: dest-sync-stall-fails-closed tests=^TestDestinationTask_SyncPath_NeverAcks_FailsClosedWithCode$
+	if err != nil && w.fired.Load() && ctx.Err() == nil {
+		return nil, t.errWithheldAcks(unacked, t.stallTimeout, 0)
+	}
+	return acks, err
+}
+
+// stallWatch is the stall timer of the synchronous paths. A context with a
+// deadline per Ack costs a timer and three allocations on every record of an
+// unbatched destination, which showed up as a double-digit throughput loss in
+// bench-engine-ab, so the watch keeps one cancellable context (per parent) and
+// one reusable timer, and a firing timer cancels the context. That context is
+// then cancelled for good, which is fine: a stall fails the task. mu serialises
+// the callers; a destination has one ack reader at a time anyway.
+type stallWatch struct {
+	mu     sync.Mutex
+	parent context.Context
+	ctx    context.Context
+	cancel context.CancelFunc
+	timer  *time.Timer
+	fired  atomic.Bool
+}
+
+// arm readies the watch for one Ack under parent and starts the timer. mu held.
+func (w *stallWatch) arm(parent context.Context, d time.Duration) {
+	if w.ctx == nil || w.parent != parent || w.ctx.Err() != nil {
+		w.release()
+		w.parent = parent
+		w.ctx, w.cancel = context.WithCancel(parent)
+		cancel := w.cancel
+		w.timer = time.AfterFunc(d, func() {
+			w.fired.Store(true)
+			cancel()
+		})
+	}
+	w.fired.Store(false)
+	w.timer.Reset(d)
+}
+
+// release frees the watch's context and timer.
+func (w *stallWatch) release() {
+	if w.timer != nil {
+		w.timer.Stop()
+	}
+	if w.cancel != nil {
+		w.cancel()
+	}
+	w.ctx, w.cancel, w.timer, w.parent = nil, nil, nil, nil
 }
 
 // notify wakes the goroutine on the other end of ch without blocking; a pending
@@ -132,16 +253,16 @@ func notify(ch chan struct{}) {
 func (t *DestinationTask) enqueueAhead(ctx context.Context, pending []pendingBatch) (*aheadFlush, error) {
 	f := &aheadFlush{pending: pending, start: time.Now()}
 	f.spans = make([]flushSpan, 0, len(pending))
-	for _, p := range pending {
-		if p.action != nil || p.done != nil {
-			continue // ordered source ack or drain barrier: no records
+	f.ends = make([]int, len(pending))
+	for i, p := range pending {
+		if p.action == nil && p.done == nil {
+			if active := p.batch.ActiveRecords(); len(active) > 0 {
+				f.spans = append(f.spans, flushSpan{p: p, activeStart: len(f.records), activeEnd: len(f.records) + len(active)})
+				f.records = append(f.records, active...)
+			}
+			// else a filtered-only batch: no records, acked in its place
 		}
-		active := p.batch.ActiveRecords()
-		if len(active) == 0 {
-			continue // filtered-only batch: acked when the flush completes
-		}
-		f.spans = append(f.spans, flushSpan{p: p, activeStart: len(f.records), activeEnd: len(f.records) + len(active)})
-		f.records = append(f.records, active...)
+		f.ends[i] = len(f.records)
 	}
 
 	t.ackMu.Lock()
@@ -254,7 +375,7 @@ func (t *DestinationTask) awaitCredit(ctx context.Context, n int) error {
 			wait := t.stallTimeout - now.Sub(ref)
 			// guard: dest-stall-fails-closed tests=^TestDestinationTask_WriteAhead_NeverAcks_FailsClosedWithCode$
 			if wait <= 0 {
-				return t.errWithheldAcks(unacked, now.Sub(ref))
+				return t.errWithheldAcks(unacked, now.Sub(ref), t.writeCredit())
 			}
 			timer := time.NewTimer(wait)
 			select {
@@ -278,42 +399,11 @@ func (t *DestinationTask) runAcker(ctx, runCtx context.Context) {
 	defer close(t.ackerDone)
 	empty := 0
 	for {
-		t.ackMu.Lock()
-		if t.aheadErr != nil {
-			t.ackMu.Unlock()
+		stop, idle := t.ackIteration(ctx, runCtx, &empty)
+		if stop {
 			return
 		}
-		var next *aheadFlush
-		if len(t.ackQ) > 0 && t.ackQ[0].complete() {
-			next = t.ackQ[0]
-			t.ackQ = t.ackQ[1:]
-		}
-		reading := next == nil && t.unacked > t.inWrite
-		finished := next == nil && !reading && t.writerDone && len(t.ackQ) == 0
-		t.ackMu.Unlock()
-
-		switch {
-		case next != nil:
-			// Invariant 1/4: every record of next has its ack, and every earlier
-			// flush was completed before it (the queue is first-in first-out and
-			// only this goroutine pops it).
-			if err := t.completeAhead(runCtx, next); err != nil {
-				_ = t.failAhead(runCtx, err, 1)
-				return
-			}
-			t.finishFlush(runCtx, nil)
-			for _, p := range next.pending {
-				if p.done != nil {
-					close(p.done)
-				}
-			}
-		case reading:
-			if !t.receiveAcks(ctx, runCtx, &empty) {
-				return
-			}
-		case finished:
-			return
-		default:
+		if idle {
 			select {
 			case <-t.ackWork:
 			case <-ctx.Done():
@@ -321,6 +411,62 @@ func (t *DestinationTask) runAcker(ctx, runCtx context.Context) {
 				return
 			}
 		}
+	}
+}
+
+// ackIteration is one unit of the acker's work: release the source batches at
+// the front of the queue whose records are all acked, or read one ack response,
+// or report that there is nothing to do. Only the acker goroutine calls it.
+func (t *DestinationTask) ackIteration(ctx, runCtx context.Context, empty *int) (stop, idle bool) {
+	t.ackMu.Lock()
+	if t.aheadErr != nil {
+		t.ackMu.Unlock()
+		return true, false
+	}
+	var next *aheadFlush
+	var release []pendingBatch
+	if len(t.ackQ) > 0 {
+		f := t.ackQ[0]
+		release = f.takeReleasableLocked()
+		if f.complete() {
+			next = f
+			t.ackQ = t.ackQ[1:]
+		}
+	}
+	reading := next == nil && len(release) == 0 && t.unacked > t.inWrite
+	finished := next == nil && len(release) == 0 && !reading && t.writerDone && len(t.ackQ) == 0
+	t.ackMu.Unlock()
+
+	switch {
+	case next != nil || len(release) > 0:
+		// Invariant 1/4: every record of these batches has its ack, and every
+		// earlier batch was released before them (the queue is first-in
+		// first-out and only the holder of ackerMu pops it or releases from it).
+		held := 0
+		if next != nil {
+			held = 1
+		}
+		for _, p := range release {
+			if err := t.ackPending(runCtx, p); err != nil {
+				_ = t.failAhead(runCtx, err, held)
+				return true, false
+			}
+		}
+		if next != nil {
+			t.finishFlush(runCtx, nil)
+			for _, p := range next.pending {
+				if p.done != nil {
+					close(p.done)
+				}
+			}
+		}
+		return false, false
+	case reading:
+		return !t.receiveAcks(ctx, runCtx, empty), false
+	case finished:
+		return true, false
+	default:
+		return false, true
 	}
 }
 
@@ -401,17 +547,6 @@ func (t *DestinationTask) applyAcksLocked(acks []connector.DestinationAck) error
 	}
 	if len(remaining) > 0 {
 		return cerrors.Errorf("received %d acks, but expected at most %d", len(acks), len(acks)-len(remaining))
-	}
-	return nil
-}
-
-// completeAhead releases a fully acked flush's source acks and nacks in source
-// order.
-func (t *DestinationTask) completeAhead(ctx context.Context, f *aheadFlush) error {
-	for _, p := range f.pending {
-		if err := t.ackPending(ctx, p); err != nil {
-			return err
-		}
 	}
 	return nil
 }

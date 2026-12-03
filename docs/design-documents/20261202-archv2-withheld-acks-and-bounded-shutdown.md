@@ -184,6 +184,19 @@ destination, with one flush per source batch (`flushEach`, set by `SetPipelined`
 synchronous `Do` still holds the worker until every ack arrives, and the case in #2990 (one record per read) is not
 fixed. A fan-out keeps the synchronous task, as before.
 
+**Coalescing.** A flush per source batch costs two goroutine hand-offs per record when the source reads one record at a
+time and the destination is instant (0.53x on the zero-latency one-record shape of `make bench-engine-ab`). While the
+writer is busy, source batches now pile up in the task's pending buffer and the writer takes them as one flush when it
+finishes (`nextCoalesced`), up to `effectiveBatchSize` records, which is also the read-ahead's memory bound. The trigger
+is writer idleness, never an ack, so a destination that withholds acks still receives every record. Because a flush can
+now hold many source batches, the acker releases a flush's source batches as their own records are acked, in order,
+instead of only when the whole flush is acked.
+
+**The synchronous path.** A fan-out destination and the dead-letter queue still write a chunk and wait for its acks. They
+now fail with the same `pipeline.destination_withheld_acks` when that wait sees no ack for the stall timeout (`ackOrStall`),
+so no destination shape stalls without an error. A fan-out destination that holds acks for longer than a minute by design
+(an `sdk.batch.delay` above one minute) is failed by it; that is the cost of not writing ahead there.
+
 **Bound.** At most `(maxInFlightFlushes + 2) x effectiveBatchSize` records (12,000 for an unbatched destination, 4 x
 `sdk.batch.size` otherwise) may be written and not yet acked. The writer waits for credit before each `Write`; a chunk
 always fits when nothing is outstanding. This is the in-flight limit the funnel already accepted for read-ahead. Memory
@@ -214,8 +227,8 @@ refused) fails the task the same way.
 same flush. The nacks are marks on the source batch by index; the source acks and nacks still go out only when the whole
 flush has its acks, in order, so which order the marks were made in does not change what the DLQ or the source sees.
 
-**What it does not cover.** A fan-out (more than one destination) still writes and waits, so a fan-out destination that
-withholds acks still stalls without an error. The runbook says so: `docs/operations/archv2-destination-withheld-acks.md`.
+**What it does not cover.** A fan-out destination does not write ahead; it fails with the coded error after a minute
+without an ack instead (runbook: `docs/operations/archv2-destination-withheld-acks.md`).
 `TestInvariant7_GracefulStopWithWithheldAcksIsBounded` is still skipped (Decision 1's follow-up).
 
 **Upgrade / rollback.** No persisted format, config key or protocol field. A new error code. Rollback is a revert.

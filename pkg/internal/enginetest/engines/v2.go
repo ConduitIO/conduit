@@ -59,14 +59,7 @@ func (V2) Start(ctx context.Context, t Topology) (Run, error) {
 			task = funnel.NewDestinationTask(dst.ID(), dst, logger, &funnel.NoOpConnectorMetrics{})
 		}
 		if t.DestPipelined {
-			dt := task.(*funnel.DestinationTask)
-			dt.SetPipelined()
-			// An interface assertion, not a method call, so the harness still
-			// builds against a base revision that predates the stall timeout
-			// (scripts/bench-engine-ab.sh copies this package over the base).
-			if st, ok := task.(interface{ SetStallTimeout(time.Duration) }); ok && t.DestStallTimeout > 0 {
-				st.SetStallTimeout(t.DestStallTimeout)
-			}
+			pipeline(task, t.DestStallTimeout)
 		}
 		roots[i] = &funnel.TaskNode{Task: task}
 	}
@@ -137,4 +130,15 @@ func (V2) Start(ctx context.Context, t Topology) (Run, error) {
 		cancel()
 	})
 	return r, nil
+}
+
+// pipeline builds task the way Service builds a single destination's.
+func pipeline(task funnel.Task, stall time.Duration) {
+	task.(*funnel.DestinationTask).SetPipelined()
+	// An interface assertion, not a method call, so the harness still builds
+	// against a base revision that predates the stall timeout
+	// (scripts/bench-engine-ab.sh copies this package over the base).
+	if st, ok := task.(interface{ SetStallTimeout(time.Duration) }); ok && stall > 0 {
+		st.SetStallTimeout(stall)
+	}
 }

@@ -216,6 +216,32 @@ func (t *DestinationTask) doBuffered(ctx context.Context, batch *Batch, acker ac
 	return t.enqueueFlush(ctx, toFlush)
 }
 
+// writeChain writes pending, then each flush that piled up behind it while it
+// wrote (nextCoalesced). On an error it returns why
+// the chain stopped and the error; the flush's slot is already released.
+func (t *DestinationTask) writeChain(ctx context.Context, pending []pendingBatch) (cause string, err error) {
+	for pending != nil {
+		// Invariant 3: the flush error can be set by paths other than this
+		// goroutine's own failure (doTask poisoning the shared node, a failed
+		// drain restoring batches to the front of pending). Once it is set,
+		// do not write or ack what is still queued: acking it could move the
+		// source past batches that were left unacknowledged. It replays.
+		// Checked under mu (flushError), where the flush error is recorded.
+		if ferr := t.flushError(); ferr != nil {
+			t.finishFlush(ctx, nil) // release this item's slot only
+			return "flush error already set", ferr
+		}
+		// The flush's slot is released, and its drain barriers closed, by the
+		// acker when every record has its ack; on an error writeAhead has
+		// already failed the task closed and released it (failAhead).
+		if err := t.writeAhead(ctx, pending); err != nil {
+			return "flush failed", err
+		}
+		pending = t.nextCoalesced()
+	}
+	return "", nil
+}
+
 // bufferBatch appends batch to the pending buffer under mu and, if the buffer is
 // now due, takes it for flushing (counting it in outstanding).
 func (t *DestinationTask) bufferBatch(batch *Batch, acker ackNacker, records []opencdc.Record) (toFlush []pendingBatch, shouldFlush bool, err error) {
@@ -255,9 +281,11 @@ func (t *DestinationTask) bufferBatch(batch *Batch, acker ackNacker, records []o
 	// in one Write accumulate (and bounds memory the count alone does not).
 	var trigger FlushTrigger
 	switch {
-	case t.flushEach:
-		// A pipelined task with no batching of its own: each source batch is its
-		// own flush (see flushEach).
+	case t.flushEach && t.unwritten == 0:
+		// A pipelined task with no batching of its own: the writer is idle, so
+		// the buffer goes to it at once (see flushEach). While it is busy the
+		// batches pile up behind it, up to the size trigger below, which is the
+		// memory bound and the read-ahead's backpressure.
 		trigger = FlushTriggerSize
 	case t.bufferedCount >= t.effectiveBatchSize() || len(t.pending) >= t.effectiveBatchSize():
 		trigger = FlushTriggerSize
@@ -640,7 +668,7 @@ func (t *DestinationTask) writeChunks(ctx context.Context, spans []flushSpan, re
 
 		empty := 0
 		for ackCount < end {
-			acks, err := t.destination.Ack(ctx)
+			acks, err := t.ackOrStall(ctx, end-ackCount)
 			if err != nil {
 				t.metrics.ObserveError()
 				return cerrors.Errorf("failed to receive acks for %d records from destination: %w", end-ackCount, err)
@@ -811,26 +839,40 @@ func (t *DestinationTask) runFlusher(ctx context.Context) {
 				<-t.ackerDone
 				return
 			}
-			// Invariant 3: the flush error can be set by paths other than this
-			// goroutine's own failure (doTask poisoning the shared node, a failed
-			// drain restoring batches to the front of pending). Once it is set,
-			// do not write or ack what is still queued: acking it could move the
-			// source past batches that were left unacknowledged. It replays.
-			// Checked under mu (flushError), where the flush error is recorded.
-			if t.flushError() != nil {
-				t.finishFlush(ctx, nil) // release this item's slot only
-				cause = "flush error already set"
-				return
-			}
-			// The flush's slot is released, and its drain barriers closed, by the
-			// acker when every record has its ack; on an error writeAhead has
-			// already failed the task closed and released it (failAhead).
-			if err := t.writeAhead(ctx, pending); err != nil {
-				cause = "flush failed"
+			why, err := t.writeChain(ctx, pending)
+			if err != nil {
+				cause = why
 				return
 			}
 		}
 	}
+}
+
+// nextCoalesced is called by the writer after it handed a flush to Write. On a
+// task that flushes each source batch it takes the batches that piled up in
+// pending while the writer was busy as one flush, so a fast source does not pay
+// a flusher round trip per batch. It takes only when no other flush is queued
+// ahead (unwritten is 0 once this one is counted out): anything queued on
+// flushCh is older than pending and must be written first, so the writer goes
+// back to the channel and asks again after that flush.
+//
+// Invariant 4 (enforcement site): pending is first-in first-out and a take
+// counts the flush in unwritten under mu, so nothing newer is written before an
+// older flush, and the take is one critical section with the idleness check
+// bufferBatch makes: either it sees the writer idle and takes, or the writer
+// sees its batch here.
+func (t *DestinationTask) nextCoalesced() []pendingBatch {
+	if !t.flushEach {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.unwritten--
+	if t.unwritten > 0 || len(t.pending) == 0 || t.flushErr != nil {
+		return nil
+	}
+	taken, _, _ := t.takeLocked(FlushTriggerSize)
+	return taken
 }
 
 // Drain writes everything this task has buffered and waits until the
