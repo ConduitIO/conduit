@@ -366,3 +366,52 @@ func TestDestinationTask_SyncPath_NeverAcks_FailsClosedWithCode(t *testing.T) {
 		})
 	}
 }
+
+// blockingAcker is a source acker whose first Ack blocks until released, as a
+// nack does when it waits for the shared DLQ's write lock behind another
+// source's slow write (#3508), or a source Ack parks on its backlog.
+type blockingAcker struct {
+	positionAcker
+	first sync.Once
+	hold  chan struct{}
+}
+
+func (a *blockingAcker) Ack(ctx context.Context, b *Batch) error {
+	a.first.Do(func() { <-a.hold })
+	return a.positionAcker.Ack(ctx, b)
+}
+
+// The stall timer measures time spent waiting on the destination for acks and
+// nothing else. The destination here acks everything at once; the acker is
+// stuck releasing the first source ack for several times the stall timeout, so
+// no ack is read meanwhile and the writer sits at the write-ahead bound. That
+// is not a destination that withholds acks, and must not fail the pipeline.
+func TestDestinationTask_WriteAhead_DownstreamBlockDoesNotStall(t *testing.T) {
+	is := is.New(t)
+	const batch, stall, total = 4, 100 * time.Millisecond, 100
+	dest := newWithholdingDestination(1) // acks every record as it arrives
+	task := newAheadTask(t, dest, batch, stall)
+	acker := &blockingAcker{hold: make(chan struct{})}
+	var release sync.Once
+	releaseHold := func() { release.Do(func() { close(acker.hold) }) }
+	t.Cleanup(releaseHold) // runs before the task's own cleanup, so a failed run cannot wedge it
+
+	go func() { _ = feed(context.Background(), task, acker, 0, total) }()
+	credit := (maxInFlightFlushes + 2) * batch
+	waitUntil(t, "bound reached", func() bool { return dest.writtenCount() >= credit })
+	time.Sleep(4 * stall) // the acker has been blocked downstream far longer than the stall timeout
+	select {
+	case err := <-task.flushFailuresCh():
+		t.Fatalf("a healthy destination was failed while the acker was blocked downstream: %v", err)
+	default:
+	}
+	releaseHold()
+
+	waitUntil(t, "all acked", func() bool { return len(acker.snapshot()) == total })
+	select {
+	case err := <-task.flushFailuresCh():
+		t.Fatalf("unexpected failure: %v", err)
+	default:
+	}
+	is.Equal(dest.writtenCount(), total)
+}
