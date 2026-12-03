@@ -167,8 +167,9 @@ Why it is accepted:
 
 - The alternative leaves #3001 open: a guest that is only abandoned keeps a core and a goroutine until Conduit exits,
   once
-  per restart, and a pipeline that restarts on a hung processor (the arch v2 `Recovering` loop of #2997) accumulates
-  them. That is a resource-exhaustion path on the data path, not a tuning matter.
+  per restart, and a pipeline that restarts on a hung processor (a `Recovering` loop) would accumulate
+  them; `processor.timeout` is on the engine-fatal list (below), so the default DLQ degrades instead of
+  restarting. That is a resource-exhaustion path on the data path, not a tuning matter.
 - Perf work on this tree is arch-v2 and fastest-safe-defaults; this is the safe default.
 - The interpreter engine (non-amd64/arm64 hosts) pays about 1%.
 
@@ -232,7 +233,10 @@ There is no opt-out.
   acked
   at the source because it is preserved, and the pipeline then degrades. With the default DLQ the nack fails, nothing
   is
-  acked, and the pipeline degrades (arch v2: the existing `Recovering` loop of #2997, with a fresh processor per run).
+  acked, and the pipeline degrades on both engines: `processor.timeout` is on the closed engine-fatal list in
+  `pkg/lifecycle/enginefatal` (same reason as `processor.panic`: a terminated guest has unknown state), so arch v2 does
+  not loop in `Recovering` with a fresh guest per run. Pinned by `TestWorker_DefaultDLQ_EngineFatalCodes/processor.timeout`
+  and `TestDLQHandlerNode_Nack_EngineFatalCodes/processor.timeout`.
 - **Pipeline stopping during `Process`**: the caller's context ends first, so it is not a timeout and not coded. The
   guest is stopped by `Teardown`'s `kill`, which now works on the live runtime.
 - **Invalid `sdk.process.timeout`**: `Configure` fails with a coded error, the pipeline does not start. Fails closed.
