@@ -88,13 +88,31 @@ func (s *Service) ReconfigureProcessor(ctx context.Context, pipelineID, processo
 		return cerrors.Errorf("could not build runnable processor %q for live reconfigure: %w", processorID, err)
 	}
 
-	err = node.Reconfigure(ctx, runnableProc)
+	return reconfigureNode(ctx, s.logger, processorID, node, runnableProc)
+}
+
+// reconfigurableNode is the part of *stream.ProcessorNode that reconfigureNode uses.
+type reconfigurableNode interface {
+	Reconfigure(ctx context.Context, newProcessor stream.Processor) error
+}
+
+// swapRunnable is the runnable built for a swap: a stream.Processor that can be
+// released without clearing the shared instance's running flag.
+type swapRunnable interface {
+	stream.Processor
+	TeardownForReconfigure(ctx context.Context) error
+}
+
+// reconfigureNode hands runnable to node. If the node refuses because a Teardown
+// was abandoned after the pre-check in ReconfigureProcessor, the runnable was
+// never opened, so its plugin is released here without clearing the shared
+// instance's running flag.
+func reconfigureNode(ctx context.Context, logger log.CtxLogger, processorID string, node reconfigurableNode, runnable swapRunnable) error {
+	err := node.Reconfigure(ctx, runnable)
+	// guard: lifecycle-reconfigure-refused-runnable-torn-down tests=^TestReconfigureNode_RefusedRunnableIsTornDown$
 	if err != nil && panicguard.IsAbandonedRefusal(err) {
-		// Refused in the window after the check above: the runnable was never
-		// opened, so release its plugin without clearing the shared instance's
-		// running flag.
-		if tdErr := runnableProc.TeardownForReconfigure(ctx); tdErr != nil {
-			s.logger.Warn(ctx).Err(tdErr).Str(log.ProcessorIDField, processorID).
+		if tdErr := runnable.TeardownForReconfigure(ctx); tdErr != nil {
+			logger.Warn(ctx).Err(tdErr).Str(log.ProcessorIDField, processorID).
 				Msg("could not tear down the runnable built for a refused live reconfigure")
 		}
 	}

@@ -54,9 +54,11 @@ code `processor.teardown_timeout`, `processor_id` and `duration`. On a requested
 with this error kept in its status; a pipeline that was already failing ends `Degraded`. Usually a `processor.panic`
 for the same processor came first (#3479).
 
-Afterwards, starting the pipeline, updating or deleting the processor, or reconfiguring it live fails with the code
+After a timeout on a stop, starting the pipeline or updating or deleting the processor fails with the code
 `processor.teardown_abandoned`, naming the processor. (Before it, the same refusal was the uncoded
-`processor already running`.)
+`processor already running`.) After a timeout on the old processor of a live reconfigure, only a further live
+reconfigure of that processor fails with this code; the pipeline keeps running and can be stopped, restarted, updated
+and deleted as usual.
 
 ### Diagnosis
 
@@ -76,8 +78,10 @@ goroutine each time. Restart Conduit to release them.
 
 ### Remediation
 
-1. Restart the Conduit process. Restarting the pipeline, or fixing the configuration, does not help: the processor
-   stays reserved by the stuck `Teardown` for the life of the process.
+1. Restart the Conduit process. After a stop timeout, restarting the pipeline or fixing the configuration does not
+   help: the processor stays reserved by the stuck `Teardown` for the life of the process. After a reconfigure
+   timeout, restarting the pipeline works (it builds a new node and clears the reconfigure refusal), but the stuck
+   `Teardown` goroutine stays until the Conduit process restarts.
 2. Fix or replace the processor first, as for `processor.panic` above, or it gets stuck again.
 3. No records are lost: what was not acked replays on restart, as for `processor.panic`.
 

@@ -106,3 +106,40 @@ func TestService_AbandonedMarkAfterLateTeardown_DoesNotLeaveStaleFlag(t *testing
 	is.True(!isAbandonedErr(err))
 	is.NoErr(rp2.Teardown(ctx))
 }
+
+// The interleaving: (1) Teardown of run 1 returns and running goes false; (2) a
+// restart takes the instance (run 2); (3) the engine's timeout path then marks
+// run 1's runnable abandoned, late. That mark belongs to run 1 and must not
+// taint run 2. A mark for the CURRENT run must still stand.
+func TestService_LateAbandonMarkOfEarlierRun_DoesNotTaintRestart(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	procType := "processor-type"
+	p := proc_mock.NewProcessor(gomock.NewController(t))
+	p.EXPECT().Teardown(gomock.Any()).Return(nil).AnyTimes()
+	registry := newPluginService(t, map[string]sdk.Processor{procType: p})
+	service := NewService(log.Nop(), &inmemory.DB{}, registry)
+
+	i, err := service.Create(ctx, uuid.NewString(), procType, Parent{}, Config{}, ProvisionTypeAPI, "cond")
+	is.NoErr(err)
+	run1, err := service.MakeRunnableProcessor(ctx, i)
+	is.NoErr(err)
+	is.NoErr(run1.Teardown(ctx))                       // (1)
+	run2, err := service.MakeRunnableProcessor(ctx, i) // (2)
+	is.NoErr(err)
+	run1.MarkTeardownAbandoned() // (3) late, for run 1
+
+	_, err = service.MakeRunnableProcessor(ctx, i)
+	is.True(cerrors.Is(err, ErrProcessorRunning))
+	is.True(!isAbandonedErr(err)) // run 2 is healthy
+	err = service.Delete(ctx, i.ID)
+	is.True(cerrors.Is(err, ErrProcessorRunning))
+	is.True(!isAbandonedErr(err))
+
+	// A real abandon of the current run (generation matches) is not dropped.
+	run2.MarkTeardownAbandoned()
+	_, err = service.MakeRunnableProcessor(ctx, i)
+	is.True(isAbandonedErr(err))
+	err = service.Delete(ctx, i.ID)
+	is.True(isAbandonedErr(err))
+}

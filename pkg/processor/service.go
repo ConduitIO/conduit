@@ -162,11 +162,11 @@ func (s *Service) MakeRunnableProcessor(ctx context.Context, i *Instance) (*Runn
 	if !i.running.CompareAndSwap(false, true) {
 		return nil, i.errRunning("start")
 	}
-	// Reservation taken, so no Teardown is stuck on this instance: a Teardown
-	// that returned just as the engine's timer fired cleared the flags before
-	// MarkTeardownAbandoned set this one, and would otherwise make every later
-	// refusal of a healthy instance say "restart Conduit".
-	i.teardownAbandoned.Store(false)
+	// Reservation taken: this is a new run. Bumping the generation voids any
+	// abandon mark of an earlier run, including one that arrives late (a
+	// Teardown that returned just as the engine's timer fired), so it cannot make
+	// refusals of this healthy run say "restart Conduit". See Instance.runGen.
+	i.runGen.Add(1)
 
 	egressPolicy, err := s.resolveEgressPolicy(i)
 	if err != nil {

@@ -30,6 +30,8 @@ type RunnableProcessor struct {
 	*Instance
 	proc sdk.Processor
 	cond *processorCondition
+	// gen is the Instance run generation this runnable was built for.
+	gen uint64
 
 	// envAllow is the operator's env.allow list: the only environment
 	// variables a ${VAR} reference in the processor settings may expand. nil
@@ -46,6 +48,7 @@ func newRunnableProcessor(
 		Instance: i,
 		proc:     proc,
 		cond:     cond,
+		gen:      i.runGen.Load(),
 	}
 }
 
@@ -182,7 +185,7 @@ func (p *RunnableProcessor) Teardown(ctx context.Context) error {
 	// Released only when Teardown returns: a Teardown abandoned by the engine
 	// (#3479) keeps the instance running, so a restart cannot run a second
 	// plugin beside it. If it does return late, the refusal ends here.
-	p.teardownAbandoned.Store(false)
+	p.abandonedGen.CompareAndSwap(p.gen, 0)
 	p.running.Store(false)
 	return err
 }
@@ -193,7 +196,12 @@ func (p *RunnableProcessor) Teardown(ctx context.Context) error {
 // panicguard.CodeProcessorTeardownAbandoned instead of the plain
 // ErrProcessorRunning.
 func (p *RunnableProcessor) MarkTeardownAbandoned() {
-	p.teardownAbandoned.Store(true)
+	// Stamped with the generation of the run this runnable belongs to (captured
+	// when it was built, before any Teardown of it started). If the instance
+	// was restarted since, runGen has moved and this mark is void: it must not
+	// taint the new run. If the generation still matches, it is the real
+	// abandon and stands.
+	p.abandonedGen.Store(p.gen)
 }
 
 // TeardownForReconfigure tears down the processor plugin WITHOUT clearing the

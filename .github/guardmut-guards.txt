@@ -43,6 +43,7 @@ funnel-teardown-abandoned-marked
 lifecycle-checkstartable-before-build
 lifecycle-dlq-drops-record-content
 lifecycle-poc-checkstartable-before-build
+lifecycle-reconfigure-refused-runnable-torn-down
 lifecycle-reconfigure-refuses-before-build
 lifecycle-poc-dlq-drops-record-content
 lifecycle-poc-shutdown-force-armed-before-graceful-stop

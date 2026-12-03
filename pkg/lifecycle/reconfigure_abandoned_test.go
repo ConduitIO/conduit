@@ -22,7 +22,9 @@ import (
 
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-processor-sdk"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
+	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/foundation/metrics/noop"
 	"github.com/conduitio/conduit/pkg/lifecycle/stream"
 	"github.com/conduitio/conduit/pkg/pipeline"
@@ -53,7 +55,9 @@ type countingProcessorService struct {
 
 func (s *countingProcessorService) MakeRunnableProcessorForReconfigure(context.Context, *processor.Instance) (*processor.RunnableProcessor, error) {
 	s.built.Add(1)
-	return nil, nil
+	// An error, not a nil runnable: if the pre-check is removed the test must
+	// fail on its own assertions, not on a nil dereference.
+	return nil, cerrors.New("runnable must not be built for a refused reconfigure")
 }
 
 // Once a swap abandoned a Teardown, ReconfigureProcessor refuses with the coded
@@ -95,4 +99,38 @@ func TestReconfigureProcessor_RefusedAfterAbandonedTeardown_BuildsNothing(t *tes
 
 	close(in)
 	<-runDone
+}
+
+type refusingNode struct{ err error }
+
+func (n refusingNode) Reconfigure(context.Context, stream.Processor) error { return n.err }
+
+// tearDownRecorder is a runnable that records TeardownForReconfigure.
+type tearDownRecorder struct {
+	stubProc
+	tornDown atomic.Int32
+}
+
+func (r *tearDownRecorder) TeardownForReconfigure(context.Context) error {
+	r.tornDown.Add(1)
+	return nil
+}
+
+// A runnable the node refused after the pre-check (an abandoned Teardown
+// appeared in between) was never opened, so it is torn down; any other
+// Reconfigure error leaves it to the node's own handling.
+func TestReconfigureNode_RefusedRunnableIsTornDown(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+
+	r := &tearDownRecorder{}
+	refusal := panicguard.TeardownAbandonedError("proc1", "live-reconfigure", nil)
+	err := reconfigureNode(ctx, log.Nop(), "proc1", refusingNode{err: refusal}, r)
+	is.True(panicguard.IsAbandonedRefusal(err))
+	is.Equal(r.tornDown.Load(), int32(1))
+
+	other := &tearDownRecorder{}
+	err = reconfigureNode(ctx, log.Nop(), "proc1", refusingNode{err: cerrors.New("open failed")}, other)
+	is.True(err != nil)
+	is.Equal(other.tornDown.Load(), int32(0))
 }

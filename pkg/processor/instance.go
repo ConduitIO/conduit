@@ -74,7 +74,23 @@ type Instance struct {
 	// teardownAbandoned is set while the engine has given up on a Teardown that
 	// has not returned (#3479); running stays true meanwhile. It only changes
 	// which error the running guards return.
-	teardownAbandoned atomic.Bool
+	//
+	// The state is a generation pair, not a bool, so a mark that arrives after
+	// the instance was restarted cannot taint the new run. runGen counts runs
+	// (MakeRunnableProcessor bumps it once it holds the reservation);
+	// abandonedGen holds the run generation of the last abandoned Teardown, 0 for
+	// none. The instance is abandoned iff abandonedGen == runGen, a single
+	// atomic comparison with no check-then-set window: a late mark carries the
+	// old generation and is void the moment a restart bumps runGen.
+	runGen       atomic.Uint64
+	abandonedGen atomic.Uint64
+}
+
+// teardownAbandonedNow reports whether the current run's Teardown was abandoned
+// and has not returned.
+func (i *Instance) teardownAbandonedNow() bool {
+	g := i.abandonedGen.Load()
+	return g != 0 && g == i.runGen.Load()
 }
 
 // errRunning is the error for an operation refused because the instance is
@@ -84,7 +100,7 @@ func (i *Instance) errRunning(operation string) error {
 	// Invariant 7 / #3479: name the abandoned teardown, so the operator restarts
 	// the process instead of retrying.
 	// guard: processor-teardown-abandoned-coded tests=^TestService_AbandonedTeardown_
-	if i.teardownAbandoned.Load() {
+	if i.teardownAbandonedNow() {
 		return panicguard.TeardownAbandonedError(i.ID, operation, ErrProcessorRunning)
 	}
 	return ErrProcessorRunning
