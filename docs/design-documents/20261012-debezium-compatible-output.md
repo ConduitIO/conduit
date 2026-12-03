@@ -1278,6 +1278,8 @@ Status: drift found
 Checked at `ConduitIO/conduit` origin/main `160fdf6f` (2026-12-03), `conduit-connector-postgres` `7a4b303` (v0.24.1),
 `conduit-connector-kafka` `b822ba0` (v0.18.0), `conduit-connector-mysql` `b08574f` (v0.6.0), `conduit-commons`
 `a274dea` (v0.14.0). All paths are read from origin/main with `git grep`/`git show`; PR and issue states from `gh`.
+Re-checked against `7823a228` (conduit origin/main after #3521 merged, 2026-12-03 22:08 UTC); the lines cited from
+`pkg/conduit/config.go` below (387-392, 799-800) were read at that SHA.
 The design is not invalidated. The seam, the plan frame and the invariants arguments hold. The drift is in what
 shipped, what did not, and four premises the document states as current.
 
@@ -1311,7 +1313,7 @@ shipped, what did not, and four premises the document states as current.
 
 | Change | Impact on this doc | Verdict |
 | --- | --- | --- |
-| Engine-fatal closed list (#3486, merged; `20261202-engine-fatal-dlq-codes.md`) | Under the halting DLQ this doc requires (window 1, threshold 0) a nack is refused with a plain error and both engines go `Recovering` and re-read the same record (#2997, open). The list holds `processor.panic` only; no `debezium.*` code is on it, so `debezium.record_schema_mismatch`, `value_out_of_range`, `unsupported_type`, `descriptor_missing` and `old_key_unavailable` do **not** "halt the pipeline" as _Record shape_ and _Failure modes_ say: they loop in `Recovering` until the recovery bound (#3521, open; #3487 `processor.timeout`, open) lands. These errors are deterministic (the same record fails identically), so a retry cannot help. | needs amendment: either add these codes to `pkg/lifecycle/enginefatal` with the written argument that file demands (deterministic, recur with no external change), or state that the pipeline loops until #3521. Recommended: the first, in the hook PR. Not `debezium.registry_unavailable`-type codes, which stay recoverable. Chaos case: a poison record under the halting DLQ ends in `Degraded`, not `Recovering` |
+| Engine-fatal closed list (#3486, merged; `20261202-engine-fatal-dlq-codes.md`) and the recovery bound (#3521, merged as `7823a228`) | Under the halting DLQ this doc requires (window 1, threshold 0) a nack is refused with a plain error and both engines go `Recovering` and re-read the same record (#2997). The list holds `processor.panic` only; no `debezium.*` code is on it, so `debezium.record_schema_mismatch`, `value_out_of_range`, `unsupported_type`, `descriptor_missing` and `old_key_unavailable` do **not** "halt the pipeline" as _Record shape_ and _Failure modes_ say. #3521 shipped an always-on per-source no-progress tracker (`pkg/lifecycle/recoverytrack/tracker.go`, shared by both engines) and the key `pipelines.error-recovery.max-same-record-retries` (`pkg/conduit/config.go:387-392`). **Its default is -1, off**: at -1 behaviour is unchanged except reporting (the Recovering status shows source, position hash and count; metric `conduit_pipeline_recoveries_total` with cause `nack_no_progress\|nack\|other`). The default will change to 10 in a future release, two minor versions after introduction at the earliest. Values 0 and < -1 are refused at startup (`config.go:799-800`). With K >= 1 the (K+1)-th counted recovery degrades the pipeline with `pipeline.record_recovery_exhausted`, without acking or dropping. So today a poison record loops in `Recovering` unless the operator sets K; the bound exists but is not on by default, and a default-off opt-in is not a resolution under CLAUDE.md. #3487 (`processor.timeout`) is still open. These errors are deterministic (the same record fails identically), so a retry cannot help. | needs amendment: add these codes to `pkg/lifecycle/enginefatal` with the written argument that file demands (deterministic, recur with no external change), in the hook PR (row 5). That halts on the first occurrence in both engines whatever K is. The bound is the backstop for codes not on the list, not the mechanism this doc relies on. Not `debezium.registry_unavailable`-type codes, which stay recoverable. Chaos case: a poison record under the halting DLQ ends in `Degraded` with the encoder's code, not `Recovering` and not `pipeline.record_recovery_exhausted` |
 | Window size 0 disables the DLQ window | Re-verified: `pkg/lifecycle/stream/dlq.go:274` and `pkg/lifecycle-poc/funnel/dlq.go:326` return early on an empty window | holds |
 | arch-v2 shared DLQ per pipeline (#3508, merged) | One window per pipeline on arch-v2, as in classic, so "`window-size: 1`, threshold 0" means the same in both engines. Did not read #3508's diff beyond the title | holds; UNVERIFIED for multi-destination pipelines |
 | Classic engine deprecated: announce v0.23, flip v0.24, delete v0.25 (`ROADMAP.md:322,472`) | The start-validation hook is specified for both `startRun`s (`pkg/lifecycle/service.go:354`, `pkg/lifecycle-poc/service.go:528`, both still before `buildRunnablePipeline` at :389 and :577). Alternative E's first loss reason (`MultiRecord` only in arch-v2, `funnel/processor.go:223`) weakens once arch-v2 is the only engine. The other two reasons (engine-owned group ack, Kafka-specific need) stand. | holds; amendment: ship the hook in arch-v2 first; classic gets it only if this lane lands before the v0.24 flip |
@@ -1344,43 +1346,73 @@ shipped, what did not, and four premises the document states as current.
 Amend, no redesign. The architecture holds: source-typed records, a trailing encoder, destination-owned plan writes. Amendments, in priority order:
 
 1. The position change is a version-7 design item: `tx_seq_m` needs a fail-closed reader for builds without the field.
-2. Deterministic `debezium.*` encode errors need engine-fatal handling, or the "halt" claims are false (they loop in `Recovering`).
+2. Deterministic `debezium.*` encode errors need engine-fatal handling, or the "halt" claims are false. #3521's bound exists but is off by default (-1), so without the list entry they loop in `Recovering`.
 3. `debezium.encode` is JSON-only and unregistered; the doc's Avro default, compat values and setting names describe a design, not the shipped processor.
 4. The Postgres source mode (#423) and the Kafka plan work are unbuilt; the end-to-end diff harness is unbuilt.
 5. Roadmap version references move from v0.21 to v0.23.
 
 ## Effort estimate (2026-12-03)
 
-Agent-days of one Claude session working alone (build plus review/fix rounds plus tests, chaos and docs). Each Tier 1
-round is one fresh-context review plus the fix and re-test (0.5 to 2 days by size). DeVaris sign-off is not counted.
-Estimates are for work not yet merged; #3183 is already in.
+Model: X days of build per PR plus 0.5 day per review round; 2-4 rounds for Tier 1, 1-2 for Tier 2/3. The point estimate
+uses 3 rounds for Tier 1 and 1 round for Tier 2/3; the range uses 2 and 4 (Tier 1) and 1 and 2 (Tier 2/3). Human
+sign-off wait is not counted. Units are agent-days of one Claude session. Build days are small on purpose: they are
+calibrated on observed throughput (#3471 Tier 1 open-to-merge 18 h; #3521 3 h; #3183 +2.9k lines 6 h; postgres#341
++3.1k lines 6 h; kafka#330 minutes). Tests, chaos cases, goldens and docs for a PR are inside its build days, and each
+gate item is owned by exactly one PR. #3183 is already in.
 
-| PR | Scope | Tier | Build | Rounds | Tests/chaos/docs | Total |
-| --- | --- | --- | --- | --- | --- | --- |
-| 1 | Register `debezium.encode` as builtin, Example specs, generated reference, `llms.txt` | 1 | 0.5 | 2 x 0.5 = 1.0 | 0.5 | 2.0 |
-| 2 | AvroData port, subject naming, Confluent wire format, `avro.*`/`schema.*` settings, compat 3.0.5, 3.0.5 golden, fuzz target, flip default to `avro` | 1 | 6.0 | 3 x 1.5 = 4.5 | 2.0 | 12.5 |
-| 3 | `schema.use.latest` in the registry client (#1095) | 2 | 1.5 | 1 x 0.5 = 0.5 | 0 | 2.0 |
-| 4 | Encoder completions: `t` and `m` events, `__debezium.context.*` headers, name adjustment and collision codes, `header.converter` | 1 | 4.0 | 3 x 1.0 = 3.0 | 1.5 | 8.5 |
-| 5 | Pipeline-start hook (arch-v2, classic if before the flip), placement rules, capability parameter, `debezium.dlq_not_halting`, engine-fatal codes for deterministic `debezium.*` errors | 1 | 4.0 | 3 x 1.25 = 3.75 | 2.0 | 9.75 |
-| 6a | Postgres: rebase #423, WAL-text decoder, composite keys, schema-qualified name, catalog reads, pinned session settings, default-output golden test | 1 | 8.0 | 3 x 2.0 = 6.0 | 3.0 | 17.0 |
-| 6b | Postgres: messages, truncate record, old-key, `tx_seq_m` as position version 7 with fail-closed reader, chaos cases, guard marks | 1 | 6.0 | 3 x 1.5 = 4.5 | 3.0 | 13.5 |
-| 6c | Postgres: typed snapshot, `r` operations, source block, handoff | 1 | 4.0 | 2 x 1.5 = 3.0 | 2.0 | 9.0 |
-| 7 | Kafka destination: plan frames, per-message headers and topics, null key, index-correct acks, size check (franz-go 1.22.2), `kafka.acks_required`, chaos | 1 | 5.0 | 3 x 1.25 = 3.75 | 3.0 | 11.75 |
-| 8 | End-to-end diff harness: Conduit pipeline against real Debezium images, compat boundary images, CI | 2 | 4.0 | 1 x 1.0 = 1.0 | 0 | 5.0 |
-| 9 | `migrate`: rewrite the Postgres rules, engine config fragment, `result.output_compat`, `--accept-gap-code` behavior | 2 | 2.5 | 1 x 1.0 = 1.0 | 0 | 3.5 |
-| 10 | Docs: conduit.io page, difference list D1 to D19, runbooks, `llms.txt`, default-output golden wiring | 2 | 1.5 | 0.5 | 0 | 2.0 |
-| 11 | ADR for the placement decision (after sign-off) | 3 | 0.4 | 0.1 | 0 | 0.5 |
-| | **Total** | | | | | **97.0** |
+| PR | Scope | Tier | Build days | Rounds (low/point/high) | Review days (point) | Total point | Range |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | Register `debezium.encode` as builtin, Example specs, generated reference, `llms.txt` | 2 | 0.25 | 1/1/2 | 0.5 | 0.75 | 0.75 to 1.25 |
+| 2 | AvroData port, subject naming, Confluent wire format, `avro.*`/`schema.*` settings, compat 3.0.5 with its golden, fuzz target, flip default to `avro` | 1 | 2.5 | 2/3/4 | 1.5 | 4.0 | 3.5 to 4.5 |
+| 3 | `schema.use.latest` in the registry client (#1095) | 2 | 0.5 | 1/1/2 | 0.5 | 1.0 | 1.0 to 1.5 |
+| 4 | Encoder completions: `t` and `m` events, `__debezium.context.*` headers, name adjustment and collision codes, `header.converter` | 1 | 1.5 | 2/3/4 | 1.5 | 3.0 | 2.5 to 3.5 |
+| 5 | Pipeline-start hook (arch-v2 first), placement rules, capability parameter, `debezium.dlq_not_halting`, engine-fatal list entries for the deterministic `debezium.*` codes | 1 | 1.5 | 2/3/4 | 1.5 | 3.0 | 2.5 to 3.5 |
+| 6a | Postgres: rebase #423 over position v6, WAL-text decoder, composite keys, schema-qualified name, catalog reads, pinned session settings, default-output golden (the only owner of that golden) | 1 | 2.5 | 2/3/4 | 1.5 | 4.0 | 3.5 to 4.5 |
+| 6b | Postgres: messages, truncate record, old-key, `tx_seq_m` as position version 7 with a reader that halts on it, upgrade/downgrade test, chaos cases, guard marks | 1 | 2.5 | 2/3/4 | 1.5 | 4.0 | 3.5 to 4.5 |
+| 6c | Postgres: typed snapshot, `r` operations, source block, handoff | 1 | 1.0 | 2/3/4 | 1.5 | 2.5 | 2.0 to 3.0 |
+| 7 | Kafka destination: plan frames, per-message headers and topics, null key, index-correct acks, size check (franz-go v1.22.2), `kafka.acks_required`, chaos | 1 | 1.5 | 2/3/4 | 1.5 | 3.0 | 2.5 to 3.5 |
+| 8 | End-to-end diff harness: Conduit pipeline against real Debezium images, compat boundary images, CI | 2 | 1.5 | 1/1/2 | 0.5 | 2.0 | 2.0 to 2.5 |
+| 9 | `migrate`: rewrite the Postgres rules, engine config fragment, `result.output_compat`, `--accept-gap-code` behavior | 2 | 0.75 | 1/1/2 | 0.5 | 1.25 | 1.25 to 1.75 |
+| 10 | Docs: conduit.io page, difference list D1 to D19, runbooks, `llms.txt` | 2 | 0.75 | 1/1/2 | 0.5 | 1.25 | 1.25 to 1.75 |
+| 11 | ADR for the placement decision (after sign-off) | 3 | 0.25 | 1/1/2 | 0.5 | 0.75 | 0.75 to 1.25 |
+| | **Total** | | **17.0** | | **13.5** | **30.5** | **27.0 to 37.0** |
 
-Arithmetic per row is build + rounds + tests/docs; the total is the sum of the last column (2.0 + 12.5 + 2.0 + 8.5 +
-9.75 + 17.0 + 13.5 + 9.0 + 11.75 + 5.0 + 3.5 + 2.0 + 0.5 = 97.0). PRs 2, 4, 5, 6 and 7 are independent enough to
-overlap in separate sessions; the sum is effort, not elapsed time.
+Arithmetic. Build: 0.25 + 2.5 + 0.5 + 1.5 + 1.5 + 2.5 + 2.5 + 1.0 + 1.5 + 1.5 + 0.75 + 0.75 + 0.25 = 17.0. Review at
+the point: 7 Tier 1 rows x 3 rounds x 0.5 = 10.5, plus 6 Tier 2/3 rows x 1 round x 0.5 = 3.0, so 13.5. Point total
+17.0 + 13.5 = 30.5. Low: 17.0 + 7 x 2 x 0.5 + 6 x 1 x 0.5 = 17.0 + 7.0 + 3.0 = 27.0. High: 17.0 + 7 x 4 x 0.5 +
+6 x 2 x 0.5 = 17.0 + 14.0 + 6.0 = 37.0. PRs 2, 4, 5, 6 and 7 are independent enough to overlap in separate sessions;
+the sum is effort, not elapsed time. Rows 6a to 6c depend on one another in order, and 6b's position bump depends on
+its own design note (see the drivers).
+
+### Reconciliation with the review figure
+
+The reviewer's all-in figure is 16 agent-days (range 12 to 22). This section's is 30.5 (27.0 to 37.0). The build
+days alone are 17.0, within one day of the reviewer's 16; the other 13.5 days is review rounds. The 0.5 day per round
+model makes review cost more than the reviewer assumed, and that is the whole difference in the headline number. By
+line item (reviewer's figure, then build days here):
+
+| Line item | Reviewer | Build here | Why they differ |
+| --- | --- | --- | --- |
+| Avro port | 3.0 | 3.0 (rows 2 and 3: 2.5 + 0.5) | Same. The reviewer's 3.0 covers `schema.use.latest`, which is row 3 here |
+| Encoder completions | 1.5 | 1.5 | Same |
+| Start hook and fatal codes | 1.5 | 1.5 | Same |
+| Postgres #423 rebase and position v7 | 5.0 | 6.0 (rows 6a to 6c: 2.5 + 2.5 + 1.0) | The extra 1.0 is row 6c (typed snapshot, `r` operations, source block), which the reviewer's line does not name. I disagree on substance with leaving it out: it is separate code with its own tests. The 5.0 for the rebase and v7 matches 6a plus 6b |
+| Kafka plan frames | 2.0 | 1.5 | Two sessions' throughput on kafka#330 and the size of the change. The reviewer's 0.5 buys the franz-go v1.22.2 size-formula re-derivation; I keep it as a driver instead of padding the build |
+| End-to-end harness | 1.5 | 1.5 | Same |
+| Register, migrate, docs, ADR | 1.5 | 2.0 (0.25 + 0.75 + 0.75 + 0.25) | Four PRs, each with a minimum of 0.25. The extra 0.5 is the one place I am above the reviewer without a substantive reason, only PR granularity |
+
+Reviewer padding notes, taken. Row 1 no longer charges 2.0 days to register a builtin: it is 0.25 build and one
+round. Rows 6a to 6c no longer charge 39.5 days: #423 (+5.9k lines) exists, so the work is a hard rebase over
+position v2 to v6 and the new parts, 7.0 days total including review (build 6.0). The default-output golden is
+counted once, in 6a; the docs row no longer wires it. One thing the reviewer's note does not change: the rollback
+claim that a build without the position field must fail closed stays in row 6b, as a Tier 1 requirement.
 
 Main uncertainty drivers:
 
-- **#423's real state** (rows 6a to 6c, 39.5 days): 5867 lines nine minor releases old, with a position version that moved from 2 to 6. A rebase that goes badly can add 3 to 5 days; a clean one saves 2 to 3.
-- **AvroData fidelity** (row 2): schema bytes decide schema IDs and partitions. Each golden mismatch costs a round, and the 3 rounds assume the existing goldens cover it.
-- **Position version 7 design** (row 6b): the fail-closed reader plus upgrade and downgrade tests may need a short design doc of its own (+1 day) and a second Tier 1 round.
-- **Review round count**: 2 to 4 per Tier 1 PR; at 4 rounds everywhere the total is about 110 days, at 2 about 88.
+- **#423's real state** (rows 6a to 6c, 10.5 days at the point): 5867 lines nine minor releases old, over a position version that moved from 2 to 6. UNVERIFIED whether #423 still applies on top of position v6. A rebase that goes badly could double 6a's build; a clean one saves about 1 day.
+- **Position version 7 design** (row 6b): the halting reader plus upgrade and downgrade tests may need a short design doc of its own (+0.5 to 1 day) and a fourth Tier 1 round.
+- **AvroData fidelity** (row 2): schema bytes decide schema IDs and partitions. Every golden mismatch costs a round. Byte-level real-Debezium behavior (2.7 and 3.x) is UNVERIFIED and must be checked before the Avro port starts; a surprise there reworks rows 2 and 4.
+- **Review round count**: this is the largest lever. At 4 rounds on every Tier 1 PR and 2 on every Tier 2/3 PR the total is 37.0; at 2 and 1 it is 27.0.
 - **Real-Debezium verification** (all **(V)** items): none run here; each open item can change bytes and force a rework round in rows 2, 4 and 6.
-- **Kafka destination size check** (row 7): the formula must be re-derived at franz-go v1.22.2, and the test pins the version.
+- **Kafka destination size check** (row 7): the franz-go v1.22.2 size formula is UNVERIFIED (only function names and structure were read); the test pins the version.
+- **Engine fatal list** (row 5): #3521's bound is off by default, so the list entries are the mechanism and must land with the hook. #3487 (`processor.timeout`) is still open and matters to the Avro registry calls.

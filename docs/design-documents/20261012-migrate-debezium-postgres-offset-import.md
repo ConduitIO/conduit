@@ -940,7 +940,8 @@ Status: drift found
 
 Checked against `ConduitIO/conduit` origin/main at `160fdf6f944c82dda54e9ecebacc1ebf66aec5a6` and
 `ConduitIO/conduit-connector-postgres` origin/main at `7a4b3031e94c482a655aceb6bdcd061760a8d5fb` (v0.24.1), after
-`git fetch`. `conduit-connector-mysql` origin/main is `b08574f`. Citations are `path:line` at those SHAs. The
+`git fetch`. Re-checked against `7823a228` (conduit origin/main after #3521 merged); line numbers for
+`pkg/conduit/config.go` below are at that SHA. `conduit-connector-mysql` origin/main is `b08574f`. Citations are `path:line` at those SHAs. The
 design's approach holds; its scope, schedule, error-code mapping and one connector setting are stale. **Overall
 verdict: needs amendment. No redesign.** Nothing in the shipped code contradicts the cutover, journal or lock design.
 
@@ -969,7 +970,7 @@ verdict: needs amendment. No redesign.** Nothing in the shipped code contradicts
 | "Without the flag, the CLI never writes to the source database" | The connector now writes **beacons**: one small transaction per start, and one per 10 s status interval while idle after an ack or 512 bytes of WAL (connector `README.md`, slot identity section). Debezium sees them when `messages` is on. | True of the CLI, not of the pipeline. Beacons are real WAL transactions and can move Debezium's `lsn_commit` when Debezium decodes messages. That touches the `cutover_timeout` fix text, the `import_pending` false-negative text, and the rollback continuity reasoning. The beacon prefix is `conduit.postgres.slot_identity`, not `conduit.migrate.cutover`. | Needs amendment (A4) |
 | `Source.Ack` sets `Instance.State` before the persister flushes, so the API position is not a durable signal | Still true: `pkg/connector/source.go:783`. The plugin ack is now deferred until the persist is confirmed (`onPersistFlushed`, `deferredAckQueue`, `source.go:109-140`), and commits are durable by default after #3485 (`docs/operations/durable-state-commits.md`; `conduit-commons` v0.14.0, `go.mod:13`). #3471 added a byte cap on the ack backlog (`source.go:197-200`). | The premise holds; the guarantee behind `confirmed_flush_lsn > Lc` as the durable signal is stronger. A slow plugin ack delays Conduit's slot, which lengthens the `import_pending` window, not its meaning. | Holds |
 | Delete path: `handleDeleted`, `deleteOldPipelines`, `OnDelete` with `LastActiveConfig`, `CodeImmutableProvisionedByConfig` | Present: `pkg/conduit/dev/apply.go:60,273`, `pkg/provisioning/service.go:142,301`, `pkg/connector/source.go:1245-1262` (returns early when `LastActiveConfig.Settings == nil`), `pkg/orchestrator/codes.go:42`. | None. | Holds |
-| `start_failed`, and "pipeline degraded (for example `postgres.logrepl.slot_missing`)" | Error recovery defaults to unlimited: `pipelines.error-recovery.max-retries` default -1 (`pkg/conduit/config.go:382-385`; `docs/operations/pipeline-recovering.md`). #3521 (no-progress tracker, `max-same-record-retries`) is open. The engine-fatal closed list is `processor.panic` only (`pkg/lifecycle/enginefatal`, #3486). | A connector refusal at `Open` (`postgres.import.*`, `slot_wal_gap`) is not on the closed list. Whether it ends `degraded` or loops in `recovering` was not tested. The doc's `start_failed` and degraded rows assume an end state. | Needs amendment (A5); behaviour UNVERIFIED |
+| `start_failed`, and "pipeline degraded (for example `postgres.logrepl.slot_missing`)" | Error recovery still defaults to unlimited restarts: `pipelines.error-recovery.max-retries` default -1 (`pkg/conduit/config.go:383-384`, default set at `:536`; `docs/operations/pipeline-recovering.md`). #3521 merged as `7823a228`: an always-on per-source no-progress tracker (`pkg/lifecycle/recoverytrack/tracker.go`, both engines) and `pipelines.error-recovery.max-same-record-retries` (`config.go:387-392`). Its default is -1, off; the default will change to 10 in a future release, two minor versions after introduction at the earliest. Values 0 and below -1 are refused at startup (`config.go:799-800`). With K >= 1 the (K+1)-th counted recovery degrades the pipeline with `pipeline.record_recovery_exhausted`, without acking or dropping. At -1 behaviour is unchanged except reporting: the Recovering status shows source, position hash and count, and `conduit_pipeline_recoveries_total` carries cause `nack_no_progress`, `nack` or `other`. The engine-fatal closed list is `processor.panic` only (`pkg/lifecycle/enginefatal`, #3486). | A connector refusal at `Open` (`postgres.import.*`, `slot_wal_gap`) is not on the closed list. With the bound off (the default) it can still loop in `recovering` with no end state; with the bound set it ends `degraded` with `pipeline.record_recovery_exhausted` after K+1 recoveries, but whether a refusal at `Open` counts as a no-progress recovery was not tested. The doc's `start_failed` and degraded rows assume an end state. | Needs amendment (A5); behaviour UNVERIFIED |
 | Compatibility report, `--allow-resnapshot`, "never silently" | `--allow-resnapshot` does not exist. The shipped control is `--accept-gaps` plus per-code `--accept-gap-code` (`kafka_connect.go:52-53,161,242`, #3506). Offsets surface as the blocking note `kc.offsets_not_migrated` (`pkg/kcmigrate/codes.go:101`; `pkg/kcmigrate/emit/finish.go:41,88-108`). | The re-snapshot opt-in should be `--accept-gaps` with `kc.offsets_not_migrated`, not a new flag. A per-code accept is the loud opt-in invariant 6 wants. | Needs amendment (A6) |
 | Overlap with Debezium MySQL (#3506 merged, #3527 open) | MySQL rules refuse offset-bearing migrations: "migrate does not import the Debezium offset for MySQL" (`pkg/kcmigrate/rules/data/debezium-mysql.yaml:349-350`). The mysql connector has no import package (`git ls-tree origin/main`). #3527 is a MySQL case-insensitivity fix. | No conflict. "Connectors other than Postgres keep re-snapshotting" holds. MySQL position envelopes v3/v4 and binlog anchors (mysql #262/#265/#268) do not touch Postgres. A shared `--offsets-from` must not be Postgres-only in name or semantics. | Holds |
 | `debezium.encode` (#3183) | Merged 2026-10-17, but `pkg/kcmigrate/rules/data/debezium-postgres.yaml:25,335` still says the processor "has not landed". | Not this doc's decision. The output-shape warning is stale and should be re-checked when the CLI emits Postgres imports. | Holds; flag to the rules owner |
@@ -1004,7 +1005,10 @@ verdict: needs amendment. No redesign.** Nothing in the shipped code contradicts
   database: commit one write" fix texts are advice, not a verified premise.
 - **A5. Start failure states.** In "If the start fails" and the re-run table, treat a pipeline in `recovering` whose
   status error carries a connector code as `start_failed`, as well as `degraded`. The CLI stops the pipeline in both
-  cases and reads the code from the status error. Test both.
+  cases and reads the code from the status error. Do not depend on `max-same-record-retries`: it is off by default
+  (-1) and a cutover must be correct with it off. The CLI may set `max-same-record-retries` for the pipelines it
+  starts only if the harness shows a refusal at `Open` is counted; until then it must poll the status for a connector
+  code and stop the pipeline itself. Test `recovering`, `degraded` and the bound on and off.
 - **A6. No new re-snapshot flag.** Replace `--allow-resnapshot` with `--accept-gaps` and
   `--accept-gap-code kc.offsets_not_migrated`, the loud per-code opt-in that already exists (#3506). An offset the
   import cannot take stays blocking (`kc.offsets_not_migrated`) with the connector's `postgres.import.*` code as the
@@ -1024,8 +1028,9 @@ I ran no command against Postgres, Debezium, Kafka or Kafka Connect, so every ex
   behaviour, status updates on attach;
 - Kafka Connect: `/stop`, `/resume`, `/offsets`, `PUT .../validate`, STOPPED meaning a committed final offset, 404
   after `DELETE`;
-- whether a connector `Open` refusal ends `degraded` or `recovering` (A5);
-- whether beacons move Debezium's `lsn_commit` (A4);
+- whether a connector `Open` refusal ends `degraded` or `recovering`, and whether the #3521 tracker counts it (A5);
+- whether beacons move Debezium's `lsn_commit` (A4); either answer can force a cutover redesign;
+- whether managed Postgres (RDS, Aurora, Cloud SQL) accepts the temporary physical slot lock (gate item 1); a platform that rejects it forces a different lock and a rework of the cutover's lock step;
 - whether the connector rejects an unknown config key (A2).
 
 Not checked: the connector design doc `docs/design-documents/20261012-debezium-offset-import.md` beyond its
@@ -1033,37 +1038,73 @@ Not checked: the connector design doc `docs/design-documents/20261012-debezium-o
 
 ## Effort estimate (2026-12-03)
 
+Model: X days of build per PR plus 0.5 day per review round; 2-4 rounds for Tier 1, 1-2 for Tier 2/3. The point
+estimate uses 3 rounds for Tier 1 and 1 round for Tier 2/3; the range uses 2 and 4 (Tier 1) and 1 and 2 (Tier 2/3).
+Human sign-off wait is not counted. The unit is agent-days (one Claude session working a day, including waiting for
+CI). Build days are small because observed throughput is: #3471 (Tier 1) opened to merged in 18 h, #3521 in 3 h,
+#3183 (+2.9k lines) in 6 h, pg#341 (+3.1k) in 6 h, kafka#330 in minutes.
+
 Scope: the CLI work this doc specifies, the one connector change A2(a) needs, and the real-Debezium harness the
-pre-merge gate demands. Out of scope: automated reset and rollback (#3044) and `--slot-strategy reuse`. The unit is
-agent-days (one Claude session working a day, including waiting for CI). Tier 1 PRs count 3 review-and-fix rounds as
-the central case (range 2-4), each round costing 0.5 to 1.0 by PR size. Tier 2 counts 1 round at 0.5.
+pre-merge gate demands. Out of scope: automated reset and rollback (#3044) and `--slot-strategy reuse`. Tests, chaos
+cases and docs for each PR are inside its build days. The 15 pre-merge gate items run once, in the harness (row 8),
+and are not counted again in rows 4, 5 and 7.
 
-| # | PR and scope | Tier | Build | Review rounds | Tests, chaos, docs | Total |
-| --- | --- | --- | --- | --- | --- | --- |
-| 1 | `conduit-connector-postgres`: `logrepl.requireExistingSlot` (boolean), coded refusal at `Open`, guard and test, reconcile with `slot_wal_gap`, release note | 1 | 1.0 | 3 x 0.5 = 1.5 | 1.0 | 3.5 |
-| 2 | `conduit`: offset readers (`rest`, `topic` via franz-go, `file`), `--dry-run --peek` over `dbzoffset`, `--import-offset`, `migrate.kafka_connect.*` codes, `--json`, replace `kc.offsets_not_migrated` with the `--accept-gaps` path (A6) | 2 | 3.0 | 1 x 0.5 = 0.5 | 1.5 | 5.0 |
-| 3 | `conduit`: pre-stop preflight on Debezium settings (`slot_drop_on_stop`, `lsn_flush_mode_unsupported`, `slot_advance_on_start_unsupported`, `config_masked`), aligned `kc.lint.*` findings | 2 | 1.5 | 1 x 0.5 = 0.5 | 1.0 | 3.0 |
-| 4 | `conduit`: `--cutover` part 1: slot lock (two locks, headroom, pooler detection, keepalives), journal (atomic write, steps, re-run table), publication and slot creation, slot adoption | 1 | 4.0 | 3 x 1.0 = 3.0 | 3.0 | 10.0 |
-| 5 | `conduit`: `--cutover` part 2: wait for Lc and Debezium's slot, saved config, stop or delete, pipeline write (API and `--pipelines-path`), start and durable signal, `start_failed`, `import_pending` (A4, A5) | 1 | 4.0 | 3 x 1.0 = 3.0 | 3.0 | 10.0 |
-| 6 | `conduit`: `--cutover --without-import`, abandon-table re-runs, `rollback_in_progress`, `slot_advanced` | 1 | 2.5 | 3 x 0.75 = 2.25 | 2.0 | 6.75 |
-| 7 | `conduit`: `--check-rollback` and `--watch` (R1-R11, verdicts, terminal findings, watch log, `--abandon`) | 1 | 5.0 | 3 x 1.0 = 3.0 | 3.0 | 11.0 |
-| 8 | `conduit`: `test/debezium` harness against real Kafka Connect and Debezium (Kafka 3.5+ and older worker, PG 14-18, messages on and off); runs the 15 pre-merge items | 2 (gates Tier 1) | 5.0 | 2 x 0.5 = 1.0 | 2.0 | 8.0 |
-| 9 | `conduit`: runbook `docs/operations/postgres-debezium-offset-import.md`, `conduit.io` docs, `llms.txt`, MCP parity, release notes | 2 | 2.0 | 1 x 0.5 = 0.5 | 0.5 | 3.0 |
-| 10 | `conduit`: amend this design doc per A1-A6; new ADR if the slot mechanism changes | 3 | 0.5 | 0.25 | 0.25 | 1.0 |
-| | **Total** | | | | | **61.25** |
+| PR | Scope | Tier | Build days | Rounds (low/point/high) | Review days (low/point/high) | Total, point | Range |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | `conduit-connector-postgres`: `logrepl.requireExistingSlot` (boolean), coded refusal at `Open`, guard and test, release note | 1 | 0.25 | 2/3/4 | 1.0/1.5/2.0 | 0.25 + 1.5 = 1.75 | 1.25-2.25 |
+| 2 | `conduit`: offset readers (`rest`, `topic`, `file`), `--dry-run --peek` over `dbzoffset`, `--import-offset`, `migrate.kafka_connect.*` codes, `--json`, `--accept-gaps` path for `kc.offsets_not_migrated` (A6) | 2 | 1.0 | 1/1/2 | 0.5/0.5/1.0 | 1.0 + 0.5 = 1.5 | 1.5-2.0 |
+| 3 | `conduit`: pre-stop preflight on Debezium settings, aligned `kc.lint.*` findings | 2 | 0.5 | 1/1/2 | 0.5/0.5/1.0 | 0.5 + 0.5 = 1.0 | 1.0-1.5 |
+| 4 | `conduit`: `--cutover` part 1: slot lock, journal, publication and slot creation, slot adoption | 1 | 1.0 | 2/3/4 | 1.0/1.5/2.0 | 1.0 + 1.5 = 2.5 | 2.0-3.0 |
+| 5 | `conduit`: `--cutover` part 2: wait for Lc and Debezium's slot, saved config, stop or delete, pipeline write, start and durable signal, `start_failed`, `import_pending` (A4, A5) | 1 | 1.0 | 2/3/4 | 1.0/1.5/2.0 | 1.0 + 1.5 = 2.5 | 2.0-3.0 |
+| 6 | `conduit`: `--cutover --without-import`, abandon-table re-runs, `rollback_in_progress`, `slot_advanced` | 1 | 0.75 | 2/3/4 | 1.0/1.5/2.0 | 0.75 + 1.5 = 2.25 | 1.75-2.75 |
+| 7 | `conduit`: `--check-rollback` and `--watch` (R1-R11, verdicts, terminal findings, watch log, `--abandon`) | 1 | 1.0 | 2/3/4 | 1.0/1.5/2.0 | 1.0 + 1.5 = 2.5 | 2.0-3.0 |
+| 8 | `conduit`: `test/debezium` harness on real Kafka Connect and Debezium (Kafka 3.5+ and an older worker, PG 14-18, messages on and off); owns the 15 pre-merge items | 2 (gates Tier 1) | 2.5 | 1/1/2 | 0.5/0.5/1.0 | 2.5 + 0.5 = 3.0 | 3.0-3.5 |
+| 9 | `conduit`: runbook `docs/operations/postgres-debezium-offset-import.md`, `conduit.io` docs, `llms.txt`, MCP parity, release notes | 2 | 0.5 | 1/1/2 | 0.5/0.5/1.0 | 0.5 + 0.5 = 1.0 | 1.0-1.5 |
+| 10 | `conduit`: amend this design doc per A1-A6 | 3 | 0.25 | 1/1/2 | 0.5/0.5/1.0 | 0.25 + 0.5 = 0.75 | 0.75-1.25 |
+| | **Total** | | **8.75** | | **7.5/10.0/14.5** | **18.75** | **16.25-23.75** |
 
-About 61 agent-days. Four rounds on each Tier 1 PR (rows 1, 4, 5, 6, 7) adds about 6; two rounds removes about 6. Row
-8 is the critical path: rows 4-7 cannot merge until its results are linked, and it needs rows 2 and 3 first.
+Arithmetic. Point: 1.75 + 1.5 + 1.0 + 2.5 + 2.5 + 2.25 + 2.5 + 3.0 + 1.0 + 0.75 = 18.75, which is 8.75 build plus 10.0
+review. Low: 1.25 + 1.5 + 1.0 + 2.0 + 2.0 + 1.75 + 2.0 + 3.0 + 1.0 + 0.75 = 16.25. High: 2.25 + 2.0 + 1.5 + 3.0 + 3.0 +
+2.75 + 3.0 + 3.5 + 1.5 + 1.25 = 23.75. Row 8 is the critical path: rows 4-7 cannot merge until its results are linked,
+and it needs rows 2 and 3 first.
+
+**Point estimate: 18.75 agent-days (range 16.25-23.75), of which review is 10.0.**
+
+### Reconciliation with the review figure
+
+The reviewer's all-in figure is 10 agent-days (8-14): seven `conduit` CLI PRs at about 1-1.5 d each for cutover part
+1, part 2 and `--check-rollback`, the connector boolean at 0.5 d, and the real Kafka Connect and Debezium harness at
+about 2.5 d. My figure is 18.75 (16.25-23.75).
+
+- **Build days: 8.75 against the reviewer's 10.** The reviewer's lines already read as build time; mine sum to
+  slightly less. The three cutover and check-rollback PRs (rows 4, 5, 7) are 1.0 each here, inside the reviewer's
+  1-1.5. Row 6 (0.75), the two preflight and reader PRs (rows 2 and 3, 1.0 and 0.5) and the docs PR (row 9, 0.5) are
+  the rest of the seven. I count no separate test days: the old 3.0 d of tests on each of rows 4, 5 and 7 duplicated
+  row 8, which runs the same gate items against real Debezium, and is removed.
+- **Review days: 10.0, which the reviewer's figure does not carry.** The whole gap (18.75 against 10) is the 0.5 per
+  round model. Five Tier 1 PRs at 3 rounds are 7.5 d, five Tier 2/3 PRs at 1 round are 2.5 d. The reviewer priced
+  build time from observed throughput and did not add a per-round review cost. I disagree with no reviewer line item
+  on substance.
+- **Connector boolean (row 1):** reviewer 0.5, mine 0.25 build plus 1.5 review. The build is smaller than the
+  reviewer's; the 1.5 is three Tier 1 rounds.
+- **Harness (row 8):** reviewer 2.5, mine 2.5 build plus 0.5 review. Same build figure.
+- **Rows the reviewer's list does not name:** row 10 (amending this doc, 0.75) and row 9 (docs, 1.0) are mine. Without
+  rows 9 and 10 the total is 17.0.
+- **High end:** the reviewer's 14 is below my point estimate. Two Tier 1 rounds on every row (the low end) is 16.25, so
+  the reviewer's range is only reachable if review cost is not charged.
 
 Main uncertainty drivers:
 
-- **Unverified Debezium and Postgres behaviour** (list above). Any of the 15 gate items can fail and force a
-  redesign of one step, most likely items 3, 4, 12 and 14 (Debezium attach and flush behaviour) and the A4 beacon
-  question. This is the largest risk and it is open-ended.
-- **Cloud Postgres acceptance of the temporary physical slot lock** (gate item 1). A platform that rejects it means a
-  different lock and a rework of row 4.
+- **Unverified Debezium and Postgres behaviour** (UNVERIFIED list above). Any of the 15 gate items can fail and force
+  a redesign of one step, most likely items 3, 4, 12 and 14 (Debezium attach and flush behaviour). Two named items can
+  each force a cutover redesign: whether Debezium's `lsn_commit` moves on slot-identity beacons (A4), and whether
+  managed Postgres (RDS, Aurora, Cloud SQL) accepts the temporary physical slot lock (gate item 1). This is the largest
+  risk and it is open-ended; the estimate does not cover a redesign.
 - **Review rounds.** The doc went through seven Tier 1 rounds; the estimate assumes those findings are already
-  requirements, but fresh code will find new ones.
+  requirements, but fresh code will find new ones. Each extra round on a Tier 1 PR is 0.5 d.
 - **A2 choice.** If the connector change (row 1) slips, row 6 is blocked or ships a weaker guard.
+- **Start failure end state (A5).** #3521 is merged but off by default, so a refusal at `Open` can still loop in
+  `recovering`; if the harness shows the tracker does not count it, row 5 needs its own status polling (about 0.25 d
+  more build).
 - **CI and harness time.** Real Kafka Connect and Debezium in CI is slow to stabilise; row 8 carries most of the
   schedule risk.

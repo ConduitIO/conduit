@@ -1236,7 +1236,9 @@ Scope: the JDBC source, JDBC sink and Elasticsearch/OpenSearch sink parts, plus 
 they depend on (rule data layout, per-code acceptance, harness and certification, error-tolerance mapping). The
 Debezium MySQL part landed in #3506 (merged 2026-12-03; follow-up #3527 is open) and is not re-audited here.
 
-Checked against `ConduitIO/conduit` `origin/main` at `160fdf6f` (2026-12-03), and `origin/main` of
+Checked against `ConduitIO/conduit` `origin/main` at `160fdf6f` (2026-12-03). Re-checked against `7823a228`
+(origin/main after #3521 merged, 22:08 UTC 2026-12-03); the only change to this analysis is the recovery bound
+below. Other repositories: `origin/main` of
 `conduit-connector-postgres` (`7a4b303`, v0.24.1), `conduit-connector-mysql` (`b08574f`, v0.6.0),
 `conduit-connector-elasticsearch` (`816db9f`, v0.6.1) and `conduit-connector-kafka` (`b822ba0`, v0.18.0). Commands
 used were `git grep`, `git show origin/main:<path>` and `gh pr view` / `gh issue view`. No server was started: no
@@ -1354,7 +1356,15 @@ bad document can degrade a pipeline early. Amendment, replacing both rows:
 
 With the default DLQ (window 1, threshold 0) a rejected item stops the pipeline: a nack at threshold 0 is returned
 as a recoverable error unless its code is on the engine-fatal list, which holds only `processor.panic`
-(`pkg/lifecycle/enginefatal/enginefatal.go`, #3486), so `Recovering` replays the same batch. Per-item nack in the
+(`pkg/lifecycle/enginefatal/enginefatal.go`, #3486), so `Recovering` replays the same batch. #3521 (merged) adds an always-on per-source no-progress tracker
+(`pkg/lifecycle/recoverytrack/tracker.go`, both engines) behind `pipelines.error-recovery.max-same-record-retries`
+(`pkg/conduit/config.go:387-392`). The default is -1 (off), so the replay described here is unchanged unless an
+operator sets K >= 1; 0 and values below -1 are refused at startup (`config.go:799-800`). With K >= 1 the (K+1)-th
+counted recovery degrades the pipeline with `pipeline.record_recovery_exhausted`, without acking or dropping. At
+-1 the only change is reporting (the Recovering status shows source, position hash and count; metric
+`conduit_pipeline_recoveries_total` has cause `nack_no_progress|nack|other`). The default moves to 10 in a future
+release, two minor versions after introduction at the earliest, which would turn this replay loop into a coded
+stop; that is better for the rejected-item case and needs no row change. Per-item nack in the
 connector is a Tier 1 change in another repository and is not part of this lane's estimate.
 
 **9. Elasticsearch sink: null values, ids, OpenSearch (holds).** `behavior.on.null.values` stays `A!`: the Kafka
@@ -1390,7 +1400,7 @@ item that could change the lane plan; DeVaris decides.
 
 Checked and found not to matter here: arch-v2 shared DLQ (#3508: the JDBC and Elasticsearch pipelines have one
 source, so window and threshold are unchanged; the doc's `errors.*` rows only name `dead-letter-queue`); durable
-state commits (#3485), source ack byte cap (#3471), bounded processor teardown (#3483), recovery bound (#3521, open),
+state commits (#3485), source ack byte cap (#3471), bounded processor teardown (#3483), recovery bound (#3521, merged as `7823a228`; see below),
 engine-fatal list (#3486; `processor.timeout` #3487 is still open and not on the list), `debezium.encode` (#3183,
 only the Debezium families use it; D1 for JDBC source is unchanged because it emits a Debezium envelope, not flat
 rows), protocol v2 deprecation (#3505; the emitted connectors are on the swept v3 releases), the classic-engine
@@ -1418,37 +1428,60 @@ Elasticsearch rule files do not exist yet, so none of this is a break in shipped
 
 ## Effort estimate (2026-12-03)
 
-Unit: agent-days (one agent session day of build, test and docs, plus review and fix turns). Calibrated on the
-landed S3 sink (#3181) and Debezium MySQL (#3506) rule PRs. Review round = fresh-context review plus fixes. Tier 2
-PRs get 2 rounds at 0.4; Tier 1 PRs get 2 to 4 rounds at 0.9 (review 0.5, fix and retest 0.4).
+Model: X days of build per PR plus 0.5 day per review round; 2-4 rounds for Tier 1, 1-2 for Tier 2/3. The point
+estimate uses 3 rounds for Tier 1 and 1 round for Tier 2/3; the range uses 2 and 4 (Tier 1) and 1 and 2 (Tier 2/3).
+Human sign-off wait is not counted. Unit: agent-days. Build days are small because observed throughput on
+comparable PRs is high (#3471 Tier 1 open-to-merge 18 h; #3521 3 h; #3183 +2.9k lines 6 h), and the S3 sink (#3181),
+Debezium Postgres (#3188) and Debezium MySQL (#3506) rule PRs were each about 0.75 build days. Tests, goldens and
+docs inside a rule PR are part of its build days. The named-acceptance entries (formerly a separate PR D) and the
+per-connector pages are owned by the rule PRs and the docs PR, not counted twice.
 
-| # | PR | Scope | Tier | Arithmetic | Days |
-| --- | --- | --- | --- | --- | --- |
-| A | `feat(kcmigrate): JDBC sink rules` | `jdbc-sink.yaml` (~45 rows with `values` for `insert.mode` and `pk.mode`), new `pg-sink-table` emit kind for the dotted-topic rule, `delete.enabled` note, corpus: 3 existing cases made real plus 3 new, goldens | 2 | build 1.5 + tests and goldens 0.75 + docs 0.25 + 2 x 0.4 | 3.3 |
-| B | `feat(kcmigrate): JDBC source rules` | `jdbc-source.yaml` (~40 rows), `mode` and `query` blocking, `pg-tables` reuse, MySQL path, D1 note, new `jdbc-source` corpus family and `coverage.yaml` entry | 2 | build 1.25 + tests 0.75 + docs 0.2 + 2 x 0.4 | 3.0 |
-| C | `feat(kcmigrate): Elasticsearch sink rules` | `elasticsearch-sink.yaml` (~35 rows), `kc.target_capability_missing` rows, `connection.url` plus `version` variable, OpenSearch class stays unsupported, corpus 1 existing plus 2 new | 2 | build 1.0 + tests 0.6 + docs 0.2 + 2 x 0.4 | 2.6 |
-| D | `feat(migrate): name-accepted gaps for the JDBC sink and Elasticsearch notes` | extend `NamedAcceptanceRules`, tests for `--accept-gaps` alone exit 2 and named acceptance exit 0 for each added rule; touches what lets a blocking pipeline run, so a failure-mode paragraph is in the PR | 2 | build 0.4 + tests 0.4 + docs 0.1 + 2 x 0.3 | 1.5 |
-| E | `docs: per-connector guides and error-code reference for the JDBC and Elasticsearch families` | generated mapping pages, `llms.txt`, changelog, runbook lines | 3 | build 0.6 + review 1 x 0.2 | 0.8 |
-| | **Total in scope** | | | 3.3 + 3.0 + 2.6 + 1.5 + 0.8 | **11.2** |
+| PR | Scope | Tier | Build days | Rounds (low/point/high) | Review days (point) | Total point | Range |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| A | JDBC sink rule file (`jdbc-sink.yaml`, ~45 rows), `pg-sink-table` emit kind for dotted topics, `delete.enabled` note, 3 existing corpus cases made real, named acceptance for the `delete.enabled` and `pk.mode=none` notes with their exit-code tests | 2 | 0.9 (0.75 rule file + 0.15 acceptance) | 1/1/2 | 0.5 | 0.9 + 0.5 = 1.4 | 1.4 to 1.9 |
+| B | JDBC source rule file (`jdbc-source.yaml`, ~40 rows), `mode` and `query` blocking, `pg-tables` reuse, new `jdbc-source` corpus family and `coverage.yaml` entry | 2 | 0.75 | 1/1/2 | 0.5 | 0.75 + 0.5 = 1.25 | 1.25 to 1.75 |
+| C | Elasticsearch sink rule file (`elasticsearch-sink.yaml`, ~35 rows), `kc.target_capability_missing` rows, OpenSearch class stays unsupported, 1 existing corpus case made real, named acceptance for `write.method` and `key.ignore` | 2 | 0.9 (0.75 + 0.15) | 1/1/2 | 0.5 | 0.9 + 0.5 = 1.4 | 1.4 to 1.9 |
+| E | Docs: per-connector pages, error-code reference, `llms.txt`, changelog, runbook lines | 3 | 0.2 | 1/1/2 | 0.5 | 0.2 + 0.5 = 0.7 | 0.7 to 1.2 |
+| | **Total in scope** | | 2.75 | | 2.0 | 1.4 + 1.25 + 1.4 + 0.7 = **4.75** | **4.75 to 6.75** |
 
-Optional, not in the total:
+Range arithmetic: low = point (1 round each, 2.75 + 4 x 0.5 = 4.75); high = 2.75 + 4 x 2 x 0.5 = 6.75.
 
-| PR | Scope | Tier | Arithmetic | Days |
-| --- | --- | --- | --- | --- |
-| F | Compose oracle for `jdbc-sink` (Postgres, Kafka Connect JDBC sink) and `elasticsearch-sink`, `explained.yaml`, nightly only | 2 | build 2.0 + fixtures and tests 1.0 + 2 x 0.4 | 3.8 |
-| G | `conduit-connector-elasticsearch`: per-item nack so `warn`/`ignore` become `approximated` (separate repository) | **1** | build 1.5 + chaos and tests 1.0 + docs 0.3 + 3 rounds x 0.9 | 5.5 |
-| H | `conduit-connector-postgres#386`: fix primary-key-changing UPDATE (needs the old key from the source) | **1** | build 1.5 + chaos and upgrade tests 1.0 + docs 0.3 + 3 rounds x 0.9 | 5.5 |
+Optional, each a separately priced PR under the same model, not in the total:
 
-H is not optional if DeVaris rejects a blocking row for #386 (item 11); in that case the in-scope total becomes
-about 16.7.
+| PR | Scope | Tier | Build days | Rounds (low/point/high) | Review days (point) | Total point | Range |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| F | Compose oracle for `jdbc-sink` and `elasticsearch-sink`, `explained.yaml`, nightly only | 2 | 1.0 | 1/1/2 | 0.5 | 1.0 + 0.5 = 1.5 | 1.5 to 2.0 |
+| G | `conduit-connector-elasticsearch`: per-item nack so `warn`/`ignore` become `approximated` (separate repository, chaos and tests included) | 1 | 0.8 | 2/3/4 | 1.5 | 0.8 + 1.5 = 2.3 | 1.8 to 2.8 |
+| H | `conduit-connector-postgres#386`: fix primary-key-changing UPDATE (needs the old key from the source; chaos and upgrade tests included) | 1 | 0.6 | 2/3/4 | 1.5 | 0.6 + 1.5 = 2.1 | 1.6 to 2.6 |
+
+H is not optional if DeVaris rejects a blocking row for #386 (item 11). In that case the in-scope total is
+4.75 + 2.1 = 6.85, range 4.75 + 1.6 = 6.35 to 6.75 + 2.6 = 9.35.
+
+### Reconciliation with the review figure
+
+The review's all-in figure for this doc is 3 agent-days, or 4.5 with the postgres#386 fix. This estimate is 4.75
+(range 4.75 to 6.75), or 6.85 with the #386 fix (range 6.35 to 9.35).
+
+- Build days match. The review's three rule files at about 0.75 each (2.25), named acceptance 0.3 and docs 0.2 sum
+  to 2.75, the same as the build column above (A 0.9, B 0.75, C 0.9, E 0.2). I split the 0.3 acceptance as 0.15 into
+  each of A and C, where the entries are added, and dropped the old separate PR D.
+- Rule files A, B, C and docs E: the whole difference is the review model. Each is one Tier 2/3 round at 0.5, so
+  four PRs add 2.0 (2.75 + 2.0 = 4.75). The review's figure did not charge 0.5 per round.
+- PR H (#386): the review adds about 1.5; I get 2.1. Build is 0.6 (smaller than the review's all-in), and the
+  remaining 1.5 is three Tier 1 rounds at 0.5. Again the difference is the review model, not the work.
+- Disagreement on substance: none on scope. I keep the Elasticsearch per-item nack (G) and the compose oracle (F)
+  outside the total, as the review does, and priced separately because G is Tier 1 in another repository.
+- The earlier version of this section (11.2 days) charged 0.4 to 0.9 per round plus separate test and docs lines per
+  PR; that was padding and double counting (tests inside the rule PRs, acceptance in a fourth PR), and is replaced.
 
 Main uncertainty drivers:
 
 - Whether DeVaris resolves D1, D2 and the dotted-topic decision (item 3) before PRs A and B: each open decision
   costs a round trip, about 0.3 per decision, and D1 has been open since 2026-10-14.
-- `postgres#386`: accept as a blocking row (0 extra) or fix it first (5.5 extra, Tier 1, 2 to 4 review rounds).
+- `postgres#386`: accept as a blocking row (0 extra) or fix it first (2.1 extra, Tier 1, 2 to 4 review rounds).
 - Kafka Connect behavior is unverified: fetching and checking the Confluent JDBC and Elasticsearch sink
-  documentation could add or remove 5 to 10 rows per file, plus about 0.5 per file for the corrections.
-- Review rounds on A and C: the first review of the S3 and MySQL rule PRs each found an incorrect row, so a third
-  round (+0.4) is plausible.
+  documentation could add or remove 5 to 10 rows per file, about 0.2 build days per file for the corrections.
+- Review rounds on A and C: the first review of the S3 and MySQL rule PRs each found an incorrect row, so the high
+  case (2 rounds) is plausible.
 - #3527 and #3361 (open `kcmigrate` PRs) touch the same emit and rule-engine files, so a rebase adds 0.2 to 0.5.
+- #3521 is no longer a driver (merged). #3487 (`processor.timeout`) is still open, but it changes no row here.

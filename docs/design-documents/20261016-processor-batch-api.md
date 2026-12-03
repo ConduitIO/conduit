@@ -103,7 +103,9 @@ Status: drift found
 
 Checked against `ConduitIO/conduit` origin/main `160fdf6f944c82dda54e9ecebacc1ebf66aec5a6` and
 `ConduitIO/conduit-processor-sdk` origin/main `5c22b13b67692011bffb78389c4a01654cb2d8a7`
-(both fetched today). Code citations are at those SHAs. PR and issue states come from
+(both fetched today). Code citations are at those SHAs. Re-checked against `7823a228`
+(conduit origin/main after #3521 merged, 2026-12-03 22:08 UTC); the citations below that moved
+are updated to it. PR and issue states come from
 `gh pr view` / `gh issue view` run today; only titles and states were read, not the diffs.
 
 ### 1. The SDK half already shipped, and the engine half did not
@@ -145,24 +147,35 @@ Checked against `ConduitIO/conduit` origin/main `160fdf6f944c82dda54e9ecebacc1eb
 
 ### 3. Wrong-length handling does not match the doc, in the engine
 
-- **What changed.** The failure mode says a wrong-length slice means "the batch is not committed,
+- **What changed.** (Line numbers in this item are at `7823a228`.) The failure mode says a wrong-length slice means "the batch is not committed,
   the error is surfaced, and the records are retried". The engine's `ProcessorTask.Do` does this
   for a **short** result only: missing entries become nil and are classified as retry
-  (`funnel/processor.go:174-177`, `funnel/worker.go:548-550`, with a no-progress bound).
-  For a **long** result there is no length check in `Do` (`processor.go:133-200`), and
-  `markBatchRecords` is driven by `len(recsOut)`. Only the conditional path in
-  `runnable_processor.go:~135` rejects "more records than input". A long result's effect on
-  `Batch.SetRecords`/`Nack` is UNVERIFIED (no test run). It is a possible index fault or a
-  silently mis-marked record, which is an invariant 3 and 6 concern.
+  (`funnel/processor.go:173-176`, `funnel/worker.go:548-550`, with a no-progress bound).
+  For a **long** result there is no length check in `Do` (`processor.go:~133-200`; `to := len(recsOut)`
+  at `:187`), and `markBatchRecords` is driven by `len(recsOut)`.
+  **Verified by the review of this PR (read at `7823a228`):** the unconditional path in
+  `pkg/processor/runnable_processor.go:103-105` (`outRecs = p.proc.Process(ctx, records)`) has no length
+  check; only the conditional path at `:134-138` rejects "more records than input". So a long result
+  from a processor with no condition reaches the engine unchecked. What `Batch.SetRecords`/`Nack` then
+  do with it is still UNVERIFIED (read, not run): a possible index fault or a silently mis-marked
+  record, which is an invariant 3 and 6 concern.
 - **Impact.** With `ProcessBatch`, the SDK guest enforces length and returns an error
   (`batch.go:44-50`, called from the guest at `run.go:224`), but a built-in or an out-of-tree Go
   caller of `ProcessBatch` is not covered. The engine must enforce it itself, fail closed.
 - **Amendment.** In the engine, a `ProcessBatch` result of the wrong length, in either direction,
   or a non-nil error, is a whole-batch failure. No record is marked processed. The batch goes
   through the existing retry path with a coded error (stable code, processor id, expected and
-  actual length, suggestion). A repeated failure with no progress degrades the pipeline using the
-  closed engine-fatal list rather than looping (#3486, `funnel/processor.go:141` uses the
-  same pattern for `CodeProcessorPanic`). Records are never silently dropped and never DLQ'd for a
+  actual length, suggestion). Repeated batch failure is bounded by the no-progress tracker (#3521,
+  merged, see item 6), but only once `pipelines.error-recovery.max-same-record-retries` is set to
+  K >= 1. The default is -1 (off), so by default the batch-failure retry loop is still unbounded.
+  PR 1 must therefore not rely on the tracker. A wrong-length result is deterministic (a processor
+  bug, not a transient fault), so PR 1 classifies the coded length-violation error as engine-fatal and
+  degrades at the first occurrence via the closed engine-fatal list (#3486, `funnel/processor.go:141`
+  uses the same pattern for `CodeProcessorPanic`). A non-nil `ProcessBatch` error is the
+  processor's own whole-batch failure and may be transient: it takes the retry path, covered by the
+  tracker only when K is set. Leaving that path unbounded by default is a fail-open default; whether
+  PR 1 accepts it, or ships its own bound on this error, is a decision for DeVaris, not something this
+  doc settles. Records are never silently dropped and never DLQ'd for a
   batch-level fault the records did not cause. The same length check applies to plain `Process`
   results as a hardening change (long results fail closed), which is a behaviour change for
   existing processors and needs a release note.
@@ -222,7 +235,7 @@ Checked against `ConduitIO/conduit` origin/main `160fdf6f944c82dda54e9ecebacc1eb
 | Bounded processor teardown (#3483) | `ProcessorTask.Close` is bounded and marks the processor abandoned (`funnel/processor.go:98-105`, guards `funnel-processor-teardown-bounded`). Multiple instances multiply this. | holds, add to concurrency design |
 | Engine-fatal closed list (#3486, merged) | A new coded error for batch contract violations must be classified fatal or recoverable explicitly. | needs amendment (item 3) |
 | `processor.timeout` (#3487, OPEN) | Not merged. A large `ProcessBatch` under a per-call WASM timeout needs a size/timeout story. | UNVERIFIED, depends on #3487 |
-| Recovery bound (#3521 open; #2997 is an issue) | The no-progress bound is the right backstop for repeated batch failure. | holds if #3521 lands; UNVERIFIED |
+| Recovery bound (#3521 MERGED, `7823a228`; #2997 is an issue) | Always-on per-source tracker, `pkg/lifecycle/recoverytrack/tracker.go`, shared by both engines. Key `pipelines.error-recovery.max-same-record-retries` (`pkg/conduit/config.go:387-392`), default -1 = off (to become 10 in a future release, two minor versions after introduction at the earliest); 0 and < -1 refused at startup (`config.go:799-800`). With K >= 1 the (K+1)-th counted recovery degrades the pipeline with `pipeline.record_recovery_exhausted`, without acking or dropping. At -1 behaviour is unchanged except reporting (Recovering status, metric `conduit_pipeline_recoveries_total`, cause `nack_no_progress\|nack\|other`). It is the backstop for repeated batch failure only once K is set; by default the batch failure loop stays unbounded (item 3). | holds, with the default-off caveat; read, not run |
 | `debezium.encode` (#3183), kcmigrate `--accept-gaps` (#3506) | No overlap. | holds |
 | Classic engine: announce v0.23, flip v0.24, delete v1 v0.25 (`ROADMAP.md:472-477`) | Only arch-v2 (`pkg/lifecycle-poc`) needs the work. Do not touch `pkg/lifecycle/stream`. | holds; scope narrowed |
 | Superseded ADRs, renamed packages | The processor path moved: `pkg/lifecycle-poc/funnel` is the engine. No ADR supersedes this one found. | holds |
@@ -238,39 +251,65 @@ deprecation.
 
 UNVERIFIED items:
 - Behaviour of `Batch.SetRecords`/`Nack` on a `Process` result longer than the input (read, not run).
+  The absence of a length check on the unconditional path is verified (item 3).
 - Interaction with the shared DLQ (#3508) and engine-fatal list (#3486) beyond titles and the
   `funnel/processor.go` guards I read.
-- #3487 and #3521 are unmerged; their final shape is unknown.
+- #3487 is unmerged; its final shape is unknown. #3521 merged; read at `7823a228`, not run.
+- What the tracker does when the failing record is a batch that `ProcessBatch` rejects as a whole
+  (the tracker keys on source position; not read for the multi-record case).
 - Whether any out-of-tree processor relies on short-result retry.
 - No external system is involved; no server command was needed or run.
 
 ## Effort estimate (2026-12-03)
 
-Agent-days. Review round = one fresh-context review plus the fix pass (0.5 d, 0.75 d for the
-concurrency PR). Tier 1 PRs carry 2-4 rounds; the count below is the planning figure.
+Model: X days of build per PR plus 0.5 day per review round; 2-4 rounds for Tier 1, 1-2 for Tier 2/3.
+The point estimate uses 3 rounds for Tier 1 and 1 round for Tier 2/3; the range uses 2 and 4 (Tier 1)
+and 1 and 2 (Tier 2/3). Human sign-off wait is not counted. Build days include the PR's own tests,
+chaos cases, guard marks and docs; each gate item is counted once, in the PR that owns it.
 
-| PR | Scope | Tier | Build | Rounds x cost | Tests / chaos / docs | Total |
-| --- | --- | --- | --- | --- | --- | --- |
-| 0 | Amend this doc (items 2-5) and write the concurrency design doc: failure modes, ack order, teardown, alternatives (2+) | Tier 1 (design) | 1.5 | 2 x 0.5 = 1.0 | 0.5 ADR | 3.0 |
-| 1 | Engine consumes `BatchProcessor` via `ProcessBatchOrProcess` in `funnel.ProcessorTask`; strict length and whole-batch error, coded error, fail closed; tighten `Process` long-result check | Tier 1 | 1.5 | 3 x 0.5 = 1.5 | 1.5 (property test on index mapping, SIGKILL mid-batch chaos case, guard marks with `tests=`, release note) | 4.5 |
-| 2 | Stateless stage concurrency in the arch-v2 worker: ordered reassembly, in-order acks, teardown across instances, byte-cap accounting | Tier 1 | 3.5 | 4 x 0.75 = 3.0 | 2.5 (chaos kill with instances in flight, property tests on order, benchi run, arch doc) | 9.0 |
-| 3 | Host reads `Specify.Stateless`; surface in processor info and API/CLI `--json`; no behaviour change | Tier 2 | 0.75 | 1 x 0.3 | 0.5 docs, llms.txt | 1.5 |
-| 4 | Conformance kit scenario for a stateless processor that keeps state | Tier 2 | 1.0 | 1 x 0.3 | 0.5 | 1.8 |
-| 5 | Audit built-ins: declare `stateless` and implement `ProcessBatch` where it pays (cohere embed first), benchi evidence | Tier 2 | 1.5 | 1 x 0.3 | 0.7 | 2.5 |
-| | | | | | **Total** | **22.3** |
+| PR | Scope | Tier | Build days | Rounds (low/point/high) | Review days (point) | Total point | Range |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 0 | Amend this doc (items 2-5) and write the concurrency design doc: failure modes, ack order, teardown, alternatives (2+) | 1 (design) | 0.75 | 2 / 3 / 4 | 3 x 0.5 = 1.5 | 0.75 + 1.5 = 2.25 | 1.75 - 2.75 |
+| 1 | Engine consumes `BatchProcessor` via `ProcessBatchOrProcess`; strict length and whole-batch error, coded errors, fail closed (length violation engine-fatal); tighten `Process` long-result check; property test, SIGKILL mid-batch chaos case, guard marks, release note | 1 | 1.0 | 2 / 3 / 4 | 3 x 0.5 = 1.5 | 1.0 + 1.5 = 2.5 | 2.0 - 3.0 |
+| 2 | Stateless stage concurrency in the arch-v2 worker: ordered reassembly, in-order acks (invariant 4), teardown across instances, byte-cap accounting; chaos with instances in flight, order properties, arch doc | 1 | 2.75 | 2 / 3 / 4 | 3 x 0.5 = 1.5 | 2.75 + 1.5 = 4.25 | 3.75 - 4.75 |
+| 3 | Host reads `Specify.Stateless`; surface in processor info and `--json`; docs, llms.txt | 2 | 0.3 | 1 / 1 / 2 | 1 x 0.5 = 0.5 | 0.3 + 0.5 = 0.8 | 0.8 - 1.3 |
+| 4 | Conformance scenario for a stateless processor that keeps state | 2 | 0.3 | 1 / 1 / 2 | 1 x 0.5 = 0.5 | 0.3 + 0.5 = 0.8 | 0.8 - 1.3 |
+| 5 | Audit built-ins: declare `stateless`, implement `ProcessBatch` where it pays (cohere embed first), benchi evidence | 2 | 0.75 | 1 / 1 / 2 | 1 x 0.5 = 0.5 | 0.75 + 0.5 = 1.25 | 1.25 - 1.75 |
+| | | | **5.85** | | **6.0** | **11.85** | **10.35 - 14.85** |
 
-Total: about 22 agent-days (3.0 + 4.5 + 9.0 + 1.5 + 1.8 + 2.5). Without PR 2 and the half of PR 0
-that serves it (the concurrency half), the batch-only scope is about 9 agent-days.
+Arithmetic: point 2.25 + 2.5 + 4.25 + 0.8 + 0.8 + 1.25 = 11.85. Low 1.75 + 2.0 + 3.75 + 0.8 + 0.8 +
+1.25 = 10.35. High 2.75 + 3.0 + 4.75 + 1.3 + 1.3 + 1.75 = 14.85. Batch-only scope (PR 1, 3, 4, 5, plus
+about 0.75 for the amendment half of PR 0: 0.25 build + one 0.5 round): 2.5 + 0.8 + 0.8 + 1.25 + 0.75 =
+6.1 agent-days. Build days are small because observed throughput is high (#3471 Tier 1 open-to-merge
+18 h; #3521 3 h; #3183 +2.9k lines 6 h).
+
+### Reconciliation with the review figure
+
+The reviewer's all-in figure is 6 agent-days (batch-only 2.5), built from: concurrency design 0.75,
+engine `ProcessBatchOrProcess` plus strict length check 1, stateless concurrency 2.5-3, host/API
+0.3, conformance 0.3, built-in audit plus benchi 0.75. My figure is 11.85 (range 10.35 - 14.85;
+batch-only 6.1).
+
+- **Build days are the same.** My build column sums to 5.85 (0.75 + 1.0 + 2.75 + 0.3 + 0.3 + 0.75),
+  the reviewer's 6 within rounding; stateless concurrency at 2.75 is inside their 2.5-3.
+- **The whole difference is review rounds.** The 0.5 day per round model adds 6.0 days (3 + 3 + 3
+  rounds for the three Tier 1 PRs, 1 each for the three Tier 2 PRs, at 0.5). The reviewer's figures did
+  not include them. I do not disagree with any line item on substance.
+- **Batch-only:** the reviewer's 2.5 is build for PR 1, 3, 4, 5 (2.35). Mine adds 3.0 of review rounds
+  for those PRs and 0.75 for amending this doc, giving 6.1.
 
 Uncertainty drivers:
-- **Concurrency design (PR 2) dominates.** How instances are scheduled, and how acks and positions
-  stay monotonic when batches finish out of order, is not settled. It may need a decision from
-  DeVaris, and a 4-round Tier 1 review could become 5-6.
-- **#3487 and #3521 not merged.** A timeout and a recovery bound change the failure handling in PR 1.
-- **Whether Python SDK parity (#3020 closed) needs a follow-up PR.** Not counted; the doc names
-  Python second but the Python SDK is outside the checked repos.
-- **Benchmark benefit is unmeasured.** No benchi evidence that `stateless` concurrency or batching
-  helps a real processor; PR 5 and the case for PR 2 depend on it (performance claims need benchi).
-- **Scope the doc leaves undefined:** whole-batch error semantics, `MultiRecord` interaction with
-  1:1 indexing, instance count and configuration, and the exact meaning of "reorder" for output.
-  These are resolved in PR 0 and each could add review rounds.
+- **Concurrency design (PR 2) dominates.** How instances are scheduled and how acks and positions stay
+  monotonic when batches finish out of order is not settled. It may need a decision from DeVaris, and a
+  4-round Tier 1 review could become 5-6 (+0.5 to +1.0 each).
+- **#3487 (processor.timeout) is still open.** A per-call timeout against a large `ProcessBatch` changes
+  PR 1 failure handling and batch sizing. #3521 merged, but its bound is off by default, so PR 1 must
+  bound the length-violation failure itself (engine-fatal) and DeVaris must decide about the
+  processor-error retry path (item 3); that decision could add a bounded-retry change to PR 1.
+- **Whether Python SDK parity (#3020 closed) needs a follow-up PR.** Not counted; the Python SDK is
+  outside the checked repos.
+- **Benchmark benefit is unmeasured.** No benchi evidence that `stateless` concurrency or batching helps
+  a real processor; PR 5 and the case for PR 2 depend on it (performance claims need benchi).
+- **Scope the doc leaves undefined:** whole-batch error semantics, `MultiRecord` interaction with 1:1
+  indexing, instance count and configuration, and the exact meaning of "reorder" for output. These are
+  resolved in PR 0 and each could add review rounds.
