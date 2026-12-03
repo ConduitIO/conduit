@@ -194,15 +194,17 @@ refuses to open and returns `ErrDurabilityUnsupported` (code `BADGER_DURABILITY_
 the data directory to a local volume), unless `AllowUnsyncedCommits()` was passed. A flush error after a commit fails
 that commit. The `fsync` fallback is gone.
 
-Known test issue, not a durability gap: `conduit-commons` issue 373 tracks a flaky handoff test on darwin
-(`TestDB_Set_HandoffReportsEachOutcomeOnce`, whose race window the per-commit flush widens; the PR's own test skips the
-flush for it). It affects the commons test suite on macOS only; it does not change what `Commit` guarantees.
+Known test issue, not a durability gap: `conduit-commons` issue 373 tracks a flaky handoff test,
+`TestDB_Set_HandoffReportsEachOutcomeOnce`. It depends on a narrow race right after commit, and synced writes are
+slower than unsynced ones, which moves that race. It flakes on `main` under `-race -count=50`, so it is not a macOS
+problem only. PR 372 opens that test with `AllowUnsyncedCommits()`. It affects the commons test suite; it does not
+change what `Commit` guarantees.
 
 SQLite on darwin gets `PRAGMA fullfsync(1)` and `PRAGMA checkpoint_fullfsync(1)` alongside `synchronous=FULL`, so
 SQLite's own syncs use `F_FULLFSYNC` there.
 
 **There is no power-cut test for macOS.** The reproduction in this document is Linux only, and nothing here shows that
-the darwin path survives a power loss. The Mac benchmark numbers above are not evidence of durability. What exists is
+the darwin path survives a power loss. The Mac benchmark numbers below are not evidence of durability. What exists is
 the reasoning above and the commons implementation; a test needs a Mac that can be hard-powered off while a writer
 runs, and is listed as unverified in the PR. Until one exists, macOS is a development platform for Conduit state
 durability, and the release notes must not claim otherwise.
@@ -215,7 +217,7 @@ bytes already in the row, so a constant payload would measure commits that write
 microseconds per flush, Linux (Docker Desktop VM, `6.12.76-linuxkit`, ext4 on the VM disk). The same benchmark on the
 Mac (APFS, Apple M3 Max) is lower and not representative of Linux: on darwin an `fsync` does not flush the drive
 cache (`F_FULLFSYNC` is a separate call), so the Mac figures are a floor, and they measure `SyncWrites` as
-badger ships it, which is not power-loss durable on darwin (see _macOS_). With the darwin fix below each commit also
+badger ships it, which is not power-loss durable on darwin (see _macOS_). With the darwin fix above each commit also
 pays an `F_FULLFSYNC`, which costs milliseconds on Apple SSDs; it has not been measured.
 
 | Store and setting | 1 key | 16 keys |
@@ -256,10 +258,10 @@ connector (alternative 3 there); it stays correct and costs nothing extra on a f
 | `fsync` returns an error | `Commit` returns it; the persister fails the connector with `CodeConnectorStatePersistFailed`, no callback gets nil, no ack is released (invariant 1, 3). After a failed fsync the page state is undefined on Linux (the "fsyncgate" problem), so the store must not be retried on the same handle; badger and SQLite both return the error and the pipeline fails, which is the safe outcome. |
 | Disk full | Same as any failed commit: coded error, no ack. |
 | Slow disk (fsync stall) | Flush latency rises; `WaitPendingWritesContext` already bounds shutdown (`persister.go`). Backlog is bounded by the ack-backlog design. |
-| Storage lies about flush (volatile cache, `nobarrier`, virtualization that acks flush early) | Not detectable from inside. Documented as an operator requirement in the operations runbook; this is outside what the code can assert. |
+| Storage lies about flush (volatile cache, `nobarrier`, virtualization that acks flush early) | Not detectable from inside. Documented as an operator requirement in the runbook [`docs/operations/durable-state-commits.md`](../operations/durable-state-commits.md); this is outside what the code can assert. |
 | Postgres with `fsync=off` or `synchronous_commit=off` | Fails startup with a coded error naming the setting to change. |
 | Operator opts out (`db.allowUnsyncedCommits`, which passes `AllowUnsyncedCommits`) | Explicit, loudly named, logged at warn on every start. Not the default. |
-| `F_FULLFSYNC` unsupported on darwin (for example SMB) | `badger.New` refuses to open and returns `ErrDurabilityUnsupported` (code `BADGER_DURABILITY_UNSUPPORTED`) unless `AllowUnsyncedCommits()` was passed; there is no fallback to `fsync` (see _macOS_). A flush error after a commit fails that commit. |
+| `F_FULLFSYNC` unsupported on darwin (for example SMB) | `badger.New` refuses to open and returns `ErrDurabilityUnsupported` (code `BADGER_DURABILITY_UNSUPPORTED`) unless `AllowUnsyncedCommits()` was passed; there is no fallback to `fsync` (see _macOS_). A flush error after a commit fails that commit. Runbook: [`docs/operations/durable-state-commits.md`](../operations/durable-state-commits.md). |
 | In-memory store | Not durable by design; unchanged. |
 
 ## Upgrade and rollback
