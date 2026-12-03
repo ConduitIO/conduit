@@ -239,7 +239,12 @@ func renderLLMSTxt(d generatedData) string {
 		"Certified. Claims go in `AcceptanceCapabilities`; `CONDUIT_ACCEPTANCE_REPORT=<path>` writes a JSON report. " +
 		"The report is evidence, not proof: until the registry re-runs the suite, Certified rests on maintainer " +
 		"review and the registry check runs in warning mode. Throughput cases record records/s and fail only on a " +
-		"stall or rejected record; they are not benchmarks.\n\n")
+		"stall or rejected record; they are not benchmarks.\n")
+	b.WriteString("- [Deprecated connector protocol](https://github.com/ConduitIO/conduit/blob/main/docs/operations/plugin-protocol-deprecated.md): " +
+		"a standalone plugin that negotiates connector protocol v2 (Go SDK v0.16 or earlier, the Python SDK) or v1 (the Kafka Connect wrapper) logs " +
+		"`connector.protocol_deprecated` once per process and sets `conduit_plugin_protocol_deprecated` to 1; it still works. " +
+		"Protocol v2 is removed no earlier than v0.24 and v1 no earlier than v0.25. Go connectors rebuild on conduit-connector-sdk v0.17.0 or later; " +
+		"the Python SDK and the Kafka Connect wrapper have no v3 release yet (#3512).\n\n")
 
 	b.WriteString("## Full detail\n")
 	b.WriteString("- [llms-full.txt](llms-full.txt)\n")

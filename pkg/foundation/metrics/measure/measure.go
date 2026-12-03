@@ -26,6 +26,10 @@ const (
 	labelType         = "type"
 	labelPlugin       = "plugin"
 	labelOutcome      = "outcome"
+	// labelPluginVersion and labelProtocolVersion identify a plugin build
+	// and the connector protocol version it negotiated.
+	labelPluginVersion   = "plugin_version"
+	labelProtocolVersion = "protocol_version"
 	// labelComponentID is the ID of the pipeline component (connector or
 	// processor) a metric belongs to. It uses the same ID space as the
 	// topology nodes and as the existing conduit_inspector_sessions /
@@ -88,6 +92,15 @@ var (
 		"conduit_connector_ambient_credentials_total",
 		"Number of built-in connector decisions about ambient cloud credentials (by plugin and outcome).",
 		[]string{labelPlugin, labelOutcome},
+	)
+	// PluginProtocolDeprecatedGauge is 1 for a standalone connector plugin
+	// that negotiated a deprecated connector protocol version when Conduit
+	// loaded it, 0 for one that negotiated the current version. See
+	// docs/operations/plugin-protocol-deprecated.md.
+	PluginProtocolDeprecatedGauge = metrics.NewLabeledGauge(
+		"conduit_plugin_protocol_deprecated",
+		"1 if a standalone connector plugin negotiated a deprecated connector protocol version, 0 if it negotiated the current one (by plugin, plugin version and negotiated protocol version).",
+		[]string{labelPlugin, labelPluginVersion, labelProtocolVersion},
 	)
 	// ConnectorForceDeletesCounter counts connectors deleted with force while
 	// their settings no longer resolved, so the plugin's deletion hook was
