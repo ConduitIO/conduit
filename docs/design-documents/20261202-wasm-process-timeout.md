@@ -150,7 +150,8 @@ Why it is accepted:
 - Perf work on this tree is arch-v2 and fastest-safe-defaults; this is the safe default.
 - The interpreter engine (non-amd64/arm64 hosts) pays about 1%.
 
-Waived by DeVaris (#3487): this changes the throughput of every standalone processor. Accepted by DeVaris as a waiver on #3487; there is no opt-out.
+Waived by DeVaris (#3487): this changes the throughput of every standalone processor.
+There is no opt-out.
 
 ### Alternatives
 

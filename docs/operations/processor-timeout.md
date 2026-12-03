@@ -58,8 +58,8 @@ The error log line is `processor did not finish Process in time, guest terminate
 
 - Only `Process` is bounded by this setting. A guest that hangs in `Open` blocks the pipeline start; a guest that hangs in
   `Teardown` is bounded by the engine's teardown limits.
-- The pipeline stopping while a call is in flight is not a timeout and does not carry this code. Conduit stops the guest as
-  part of shutdown.
-- Guest code now runs on a wazero runtime built with close-on-context-done, which is what lets Conduit terminate a guest in
-  a CPU loop. It makes guest code slower (see `docs/design-documents/20261202-wasm-process-timeout.md` for the
+- The pipeline stopping while a call is in flight is not a timeout and does not carry this code. Conduit stops the
+  guest as part of shutdown.
+- Guest code now runs on a wazero runtime built with close-on-context-done, which is what lets Conduit terminate a
+  guest in a CPU loop. It makes guest code slower (see `docs/design-documents/20261202-wasm-process-timeout.md` for the
   measurement).

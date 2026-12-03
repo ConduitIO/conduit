@@ -72,3 +72,11 @@ func TestProcessorTask_Do_TimeoutNacksBatchAndRefusesMore(t *testing.T) {
 	is.True(cerrors.IsFatalError(err))
 	is.Equal(proc.calls, 1)
 }
+
+// No current path produces an uncoded error here, but if one did, the processor
+// must still be marked unusable (fail closed), not left callable.
+func TestUnusableCode_UncodedErrorFailsClosed(t *testing.T) {
+	is := is.New(t)
+	is.Equal(unusableCode(cerrors.New("no code")), panicguard.CodeProcessorPanic)
+	is.Equal(unusableCode(conduiterr.New(panicguard.CodeProcessorTimeout, "x")), panicguard.CodeProcessorTimeout)
+}
