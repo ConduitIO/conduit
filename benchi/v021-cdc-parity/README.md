@@ -439,6 +439,17 @@ part of the run, so it never reached the limit. With Postgres on disk neither
 arm's backlog is bounded by RAM. Postgres also now pays for real WAL fsyncs, so runs
 from before and after this change are not comparable; the loader ceiling is
 measured again in every pass. MinIO (the S3 arms) still uses tmpfs.
+
+Postgres runs with `max_wal_size=16GB` and `wal_init_zero=off` (from
+2026-12-03). At the 1 GB default, the loader's WAL forced a checkpoint every
+2-4 seconds, and full-page writes after each checkpoint made WAL about six
+times what the rows need. On EBS that starved the loader in every round of pass
+N, while `iostat.txt` showed the disk at 341-763 MB/s of 1250 and 1.4 ms write
+latency, so the limit was Postgres, not the volume. With both settings the arms' WAL fell
+from 148-217 to 34 MB/s at a similar row rate, the loader ceiling rose from
+238-256k to 362k ops/s, and no round underran. `wal_init_zero=off` alone did not
+help. The WAL MB/s column is therefore not comparable with runs before that
+date. The `postgres_config` line in `environment.txt` records the settings.
 `scripts/summarize.py` disqualifies any round whose captured logs contain `No
 space left on device`, whatever filled.
 
