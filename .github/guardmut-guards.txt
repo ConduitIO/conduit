@@ -54,5 +54,10 @@ runtime-postgres-refuses-non-durable
 runtime-sqlite-durable-by-default
 runtime-store-durable-by-default
 source-ack-backlog-bound
+source-ack-backlog-byte-bound
+source-ack-byte-wait-flushes
+source-ack-bytes-release-closed
+source-ack-bytes-release-delivered
+source-ack-bytes-release-unregistered
 source-teardown-refuses-new-plugin-calls
 worker-stop-releases-ack-waiters
