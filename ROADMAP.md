@@ -318,8 +318,8 @@ and two green nightlies on the release branch.
 #### Engine
 
 - [x] arch-v2 grows into the single engine: staged design and ADR (#2971), destination-write
-      batching and read-ahead (#3201, #3210). The gate evidence and the flip itself, with the
-      deletion of the v1 engine, are v0.23
+      batching and read-ahead (#3201, #3210). The gate evidence and the deprecation
+      announcement are v0.23, the flip is v0.24, and the deletion of the v1 engine is v0.25
 - [x] Groundwork: a simulated-connector test kit, `make bench-engine`, and a per-PR benchmark comment
 - [x] The guarantees page and the life-of-a-record guide (#3194)
 
@@ -467,21 +467,20 @@ will not make v0.23 moves on to v0.24 in the same way.
       harness from v0.21 (#3075) against real Debezium on the same database. The Connect model and
       JsonConverter port it builds on are `debezium.encode` (#3183), not the superseded PR #3076;
       #3384 tracks the two gaps left in it
-- [ ] **Default engine flip and v1 engine deletion**: arch-v2 has been a `preview` engine since
-      v0.19; this makes it the default and removes the v1 engine. The throughput criterion of the
+- [ ] **Announce and warn: the classic (v1) engine is deprecated.** Decided by DeVaris on #3499:
+      announce in v0.23, flip the default in v0.24, delete v1 in v0.25, remove the
+      `--preview.pipeline-arch-v2` flag in v0.26 (plan:
+      [20261203-archv2-default-flip-plan](docs/design-documents/20261203-archv2-default-flip-plan.md)).
+      This release ships the announcement in the release notes, a coded startup warning whenever
+      the classic engine runs (defaulted or selected), and the docs and `llms.txt` update. The flip
+      and the deletion moved to v0.24 and v0.25. The throughput criterion of the
       [graduation gate](docs/architecture-decision-records/20261006-archv2-graduation-gate.md) is
       **met**: on a dedicated `c7i.metal-24xl` with CPU steal at zero, arch-v2's median is +97.4%
       at 1x1 against an A/A floor of 2.2% and +42.6% at 2x2 against 1.6%, with four A/A control
       sessions reproducing both arms to within a percent
-      (`benchi/archv2-gate/results/20261127-metal-c7i24xl/`). What the flip still needs is the
-      gate's other criteria, none of which are performance: recovery parity with v1, the chaos
-      bar, Tier 1 sign-off, and the remaining criteria of
-      [20260704](docs/architecture-decision-records/20260704-pipeline-architecture-v2.md). Known
-      blockers to clear: #2990 (SIGTERM hangs on a stalled arch-v2 pipeline) and #3235
-      (`validate` and `doctor` miss arch-v2). **This is also the precondition for every
-      comparison against Kafka Connect**: the shipped engine default is v1 today, which runs at
-      roughly half arch-v2's 1x1 rate, so any "Conduit at shipped defaults" claim measured before
-      the flip measures v1 and would have to be withdrawn
+      (`benchi/archv2-gate/results/20261127-metal-c7i24xl/`). The parity work the flip needs
+      lands here where it can: the N-source DLQ gaps #3500 and #3501, the DLQ `sdk.batch.*`
+      refusal, processor `workers`, #3235, and the cross-engine resume test
 - [ ] **arch-v2 gate evidence, the rest of it**: the cross-engine harness landed in #2956 and the
       gate run is done (above). The
       superlinear fan-out cost the ADR's decision 2 blocks on is fixed: `BenchmarkEngineFanOut`
@@ -586,6 +585,16 @@ will not make v0.23 moves on to v0.24 in the same way.
 - [ ] **Catalog:** the built-in OpenAI and Cohere embedding processors warn on use (deprecated
       v0.23, removed no earlier than v0.25); use `ai.embed`
 - [ ] Not before this release: Qdrant destination (a new build; the repository is empty)
+- [ ] _Moved from v0.23._ **Default engine flip**: arch-v2 becomes the default, with a hidden
+      classic fallback for one release; `--preview.pipeline-arch-v2` is accepted, ignored and
+      warns. Needs the rest of the
+      [graduation gate](docs/architecture-decision-records/20261006-archv2-graduation-gate.md)
+      (recovery parity with v1, the chaos bar, Tier 1 sign-off, the remaining criteria of
+      [20260704](docs/architecture-decision-records/20260704-pipeline-architecture-v2.md)) and the
+      ADR that settles the bar (plan step 0). **This is also the precondition for every comparison
+      against Kafka Connect**: until it ships the default engine is v1, which runs at roughly half
+      arch-v2's 1x1 rate, so any "Conduit at shipped defaults" claim measured before the flip
+      measures v1 and would have to be withdrawn
 
 ### v0.25 — State foundations
 
@@ -598,6 +607,8 @@ will not make v0.23 moves on to v0.24 in the same way.
 - [ ] Stream-table joins: lookup/enrichment tables kept current from CDC or a topic
 - [ ] Kill-mid-write chaos tests for every state feature
 - [ ] Clear documentation of what the state layer is and isn't
+- [ ] _Moved from v0.23._ **v1 engine deletion**: `pkg/lifecycle`, the classic fallback and their
+      tests are deleted, two minors after the v0.23 announcement
 - [ ] Arrow columnar record spike, gated on the cross-engine benchmark harness
 - [ ] Java and C# embedded clients (generated gRPC bindings)
 - [ ] Kafka consumer-group parallelism right after partition claims ship (full scheduler-driven
@@ -628,6 +639,8 @@ will not make v0.23 moves on to v0.24 in the same way.
 - [ ] Templates such as "unify customers from Postgres, Salesforce and events"
 - [ ] Pipelines-as-code builders in Python and TypeScript
 - [ ] One-call local mode for non-Go embedded clients
+- [ ] `--preview.pipeline-arch-v2` removed, with its CLI and MCP mirrors (ignored and warning since
+      the v0.24 flip)
 - [ ] Java SDK complete (connectors, processors, state API), with `conduit connector new --lang java`
 
 ### v0.27 — Windows and aggregations
