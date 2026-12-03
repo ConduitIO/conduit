@@ -27,7 +27,8 @@ import (
 
 // CodeProtocolDeprecated is logged as a warning (it is never returned) when a
 // standalone connector plugin negotiates a connector protocol version older
-// than the current one (protocol v2 or v1; the current one is v3). It is not
+// than the current one (protocol v2 or v1; the current one is v3). Protocol v1
+// is first announced by this warning and is removed no earlier than v0.25. It is not
 // an error: the plugin loads and runs exactly as before.
 //
 // Protocol v2 follows the announce, warn, remove policy: announced in the
@@ -35,7 +36,8 @@ import (
 // which such a plugin is refused at load. The warning names the plugin, its
 // version, the negotiated protocol and the removal release. Rebuild the plugin
 // with a conduit-connector-sdk release that supports protocol v3 (v0.17.0 or
-// later). See docs/operations/plugin-protocol-deprecated.md.
+// later; the Python SDK and the Kafka Connect wrapper have no v3 release yet,
+// see #3512). See docs/operations/plugin-protocol-deprecated.md.
 var CodeProtocolDeprecated = conduiterr.Register("connector.protocol_deprecated", codes.FailedPrecondition)
 
 const (
@@ -43,6 +45,12 @@ const (
 	// deprecated connector protocol versions (announce v0.21, warn v0.23,
 	// remove v0.24; see ROADMAP.md).
 	ProtocolRemovalRelease = "v0.24"
+
+	// ProtocolV1RemovalRelease is the earliest release that can remove protocol
+	// v1. Only v2's removal was announced in v0.21; v1 is first announced
+	// with the v0.23 warning, so by the two-minor-release policy it cannot go
+	// before v0.25.
+	ProtocolV1RemovalRelease = "v0.25"
 
 	// ProtocolMigrationDoc points at the migration note for plugin authors.
 	ProtocolMigrationDoc = "docs/operations/plugin-protocol-deprecated.md"
@@ -83,6 +91,10 @@ func (r *Registry) observeProtocol(ctx context.Context, name, version, pluginPat
 	if _, warned := r.protocolWarned.LoadOrStore(name+"@"+version, struct{}{}); warned {
 		return
 	}
+	removal := ProtocolRemovalRelease
+	if negotiated < 2 {
+		removal = ProtocolV1RemovalRelease
+	}
 	r.logger.Warn(ctx).
 		Str("code", CodeProtocolDeprecated.Reason()).
 		Str(log.PluginNameField, name).
@@ -90,8 +102,8 @@ func (r *Registry) observeProtocol(ctx context.Context, name, version, pluginPat
 		Str("plugin_version", version).
 		Int("protocol_version", negotiated).
 		Int("current_protocol_version", currentProtocolVersion).
-		Str("removal_release", ProtocolRemovalRelease).
+		Str("removal_release", removal).
 		Str("migration_doc", ProtocolMigrationDoc).
-		Msgf("connector plugin negotiated deprecated protocol v%d; it still works and will stop loading no earlier than %s: rebuild it with a conduit-connector-sdk release that supports protocol v%d (see %s)",
-			negotiated, ProtocolRemovalRelease, currentProtocolVersion, ProtocolMigrationDoc)
+		Msgf("connector plugin negotiated deprecated protocol v%d; it still works and will stop loading no earlier than %s: move it to a connector SDK that supports protocol v%d (see %s)",
+			negotiated, removal, currentProtocolVersion, ProtocolMigrationDoc)
 }

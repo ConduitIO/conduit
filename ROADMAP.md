@@ -575,7 +575,14 @@ will not make v0.23 moves on to v0.24 in the same way.
 - [ ] Community publishing to the registry (GitHub Action + signing) and private registries
 - [ ] **Partition-claims protocol** shipped in the connector protocol
 - [ ] **Protocol v2 removed**, no earlier than this release (announce v0.21 → warn v0.23 → remove
-      v0.24)
+      v0.24). **Blocked on** moving the Python connector SDK and the Kafka Connect wrapper to
+      protocol v3 (#3512). Neither has a v3 release: the Python SDK (`v0.1.0.dev1` and `main`) offers
+      only protocol 2, and the wrapper (`v0.4.3`) speaks protocol v1. Removing v2 in v0.24 would break
+      every Python connector, and removing v1 would break the Kafka Connect migration path, until they
+      move. Also still on v2 or older: pgvector `v0.1.1`, the connector template, and the nine
+      community connectors in the registry index. Protocol v1 was first announced with the v0.23
+      warning, so it is removed no earlier than v0.25. Whether to hold v0.24 for these is DeVaris's
+      decision.
 - [ ] **Replay and backfill as first-class verbs**: `conduit pipeline replay --from <position>`,
       snapshot re-runs, offset inspection and reset in CLI and UI
 - [ ] `conduit connector generate --from-openapi <spec>` — connector scaffolding from API specs

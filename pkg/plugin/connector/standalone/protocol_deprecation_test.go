@@ -18,6 +18,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -160,5 +162,54 @@ func TestRegistryInit_TestPluginIsNotDeprecated(t *testing.T) {
 	is.True(len(r.List()) > 0)
 	for _, l := range logLines(&buf) {
 		is.True(l["code"] != CodeProtocolDeprecated.Reason())
+	}
+}
+
+// writeProtocolPlugin writes an executable into a fresh plugin directory that
+// runs the test plugin offering only the given protocol version.
+func writeProtocolPlugin(t *testing.T, protocol int) string {
+	t.Helper()
+	main, err := filepath.Abs(filepath.Join(testPluginDir, "testplugin", "main.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	script := fmt.Sprintf("#!/bin/sh\nCONDUIT_TEST_PLUGIN_PROTOCOL=%d exec go run %q\n", protocol, main)
+	if err := os.WriteFile(filepath.Join(dir, "plugin.sh"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// TestRegistryInit_RealPluginNegotiatingOldProtocol goes through the
+// Registry's plugin-load path with a real plugin process that offers only v1
+// or v2, and asserts the warning and gauge come out of Init. It fails if the
+// observeProtocol call in loadPlugins is removed.
+func TestRegistryInit_RealPluginNegotiatingOldProtocol(t *testing.T) {
+	for _, tc := range []struct {
+		protocol int
+		removal  string
+	}{{2, "v0.24"}, {1, "v0.25"}} {
+		t.Run(fmt.Sprintf("v%d", tc.protocol), func(t *testing.T) {
+			is := is.New(t)
+			value := freshMetrics(t)
+			var buf bytes.Buffer
+			r := NewRegistry(log.New(zerolog.New(&buf)), writeProtocolPlugin(t, tc.protocol))
+			r.Init(context.Background(), "localhost:0", 1024)
+			is.Equal(len(r.List()), 1)
+
+			var warns []map[string]any
+			for _, l := range logLines(&buf) {
+				if l["code"] == CodeProtocolDeprecated.Reason() {
+					warns = append(warns, l)
+				}
+			}
+			is.Equal(len(warns), 1)
+			is.Equal(warns[0]["plugin_name"], testPluginName)
+			is.Equal(warns[0]["plugin_version"], testPluginVersion)
+			is.Equal(warns[0]["protocol_version"], float64(tc.protocol))
+			is.Equal(warns[0]["removal_release"], tc.removal)
+			is.Equal(value(testPluginName, testPluginVersion, fmt.Sprint(tc.protocol)), 1.0)
+		})
 	}
 }
