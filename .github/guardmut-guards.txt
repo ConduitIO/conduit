@@ -4,6 +4,7 @@
 # renamed) and when a marker is missing here. The workflow also fails a PR that
 # removes a line from this file unless its body has `guardmut-removed: <reason>`.
 # Sorted; one name per line.
+classic-dlq-engine-fatal-code-degrades
 classic-processor-panic-nacks-and-stops
 classic-stop-releases-ack-waiters
 connector-close-skips-plugin-only-when-never-started
@@ -17,6 +18,8 @@ connector-persister-split-commits-prefix
 connector-restore-no-overwrite
 connector-restore-no-store-write-in-txn
 connector-source-delete-hook-marks-instance
+dlq-engine-fatal-code-degrades
+engine-fatal-code-classified
 funnel-ack-rejects-empty-position
 funnel-drain-ctx-aware-shared-lock
 funnel-drain-failure-fails-closed

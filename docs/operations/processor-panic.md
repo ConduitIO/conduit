@@ -25,6 +25,10 @@ The error log line is `processor panicked, recovered at the processor node bound
 3. `phase=process`: the processor panicked on the records of one call. The records were nacked with this error, so the
    DLQ policy applied. With a DLQ that accepts nacks (window size and threshold above zero, and not exceeded) they are
    in the DLQ and acked at the source. With the default DLQ (threshold 0) nothing was acked and the records replay.
+   Under the default DLQ the panic is fatal at once on both engines: `processor.panic` is on the closed list of
+   engine-owned codes that degrade the pipeline instead of sending it through `Recovering` (#2997). The list is
+   `processor.panic` only, in `pkg/lifecycle/enginefatal`. Every other code, including
+   `processor.avro_encode.registry_unavailable` and `schema.avro.limit_exceeded`, keeps today's behaviour.
    On arch v2 a batch call cannot say which record panicked, so every record of that call is nacked.
 4. `phase=open`: the pipeline did not start; no record was read.
 5. The pipeline then stops (`Degraded`), because a processor that panicked has unknown state and Conduit does not call

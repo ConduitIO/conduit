@@ -22,6 +22,7 @@ import (
 	"github.com/conduitio/conduit-commons/opencdc"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/log"
+	"github.com/conduitio/conduit/pkg/lifecycle/enginefatal"
 )
 
 type DLQ struct {
@@ -128,11 +129,31 @@ func (d *DLQ) Nack(ctx context.Context, batch *Batch, taskID string) (int, error
 				),
 			)
 		}
-		// DLQ is disabled, we don't need to wrap the error message
+		// DLQ is disabled, we don't need to wrap the error message, but an
+		// engine-owned code on the closed list is fatal (#2997): returning it
+		// plain would send the worker around the recovery loop, re-reading the
+		// same record. Any refused record of the batch counts, not only the
+		// first: a processor panic nacks every record of its call. The records
+		// stay unacked and replay (invariants 1 and 3).
+		// guard: dlq-engine-fatal-code-degrades tests=^TestWorker_DefaultDLQ_EngineFatalCodes$
+		if fatalErr := engineFatalRefusal(batch.recordStatuses[nacked:]); fatalErr != nil {
+			return nacked, fatalErr
+		}
 		return nacked, batch.recordStatuses[nacked].Error
 	}
 
 	return nacked, nil
+}
+
+// engineFatalRefusal returns the first listed-code error among the refused
+// records as a fatal error, and nil when none carries a code on the closed list.
+func engineFatalRefusal(refused []RecordStatus) error {
+	for _, st := range refused {
+		if enginefatal.IsFatalCode(st.Error) {
+			return enginefatal.Classify(st.Error)
+		}
+	}
+	return nil
 }
 
 func (d *DLQ) sendToDLQ(ctx context.Context, batch *Batch, taskID string) (int, error) {
