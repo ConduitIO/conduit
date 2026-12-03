@@ -14,7 +14,7 @@ default (see [Ending the loop](#ending-the-loop-max-same-record-retries)).
 - The status error of a `recovering` pipeline reads, for example:
 
   ```text
-  recovering after a failed run (cause: nack_no_progress): error writing record: record too large [source "pg-source" at position "{\"lsn\":42}": 3 recoveries in a row with no new record acked]
+  recovering after a failed run (cause: nack_no_progress): error writing record: record too large [source "pg-source" at position hash 9f2c41d07a1be3c5: 3 recoveries in a row with no new record acked]
   ```
 
 - `conduit_pipeline_recoveries_total{pipeline_name="my-pipeline",cause="nack_no_progress"}` rises by one per restart.
@@ -26,8 +26,8 @@ default (see [Ending the loop](#ending-the-loop-max-same-record-retries)).
 1. Read the status error of the pipeline while it is `recovering`. It starts with the cause class and continues with
    the error that ended the last run (it is replaced at each restart).
    - `cause: nack_no_progress`: a record was nacked, the dead-letter queue did not take it, and the record's source
-     acked no new record during the run. The bracket at the end names the source connector, the position of the
-     refused record, and how many recoveries in a row ended this way for that source. The default dead-letter queue
+     acked no new record during the run. The bracket at the end names the source connector, a hash of the position
+     of the refused record, and how many recoveries in a row ended this way for that source. The default dead-letter queue
      (window size 1, threshold 0) takes nothing, so the pipeline stops, restarts from its last acked position and reads
      the same record again. What causes a nack depends on the engine:
      - Destination write or ack errors: a nack on both engines, so a recovery.
@@ -47,7 +47,10 @@ default (see [Ending the loop](#ending-the-loop-max-same-record-retries)).
 2. Compare the label values of `conduit_pipeline_recoveries_total`. A `nack_no_progress` count that rises while
    `other` stays flat means one record, or a destination that rejects whatever arrives, is the cause. A mixed or
    `other`-only count points at an unstable connection.
-3. The error text names the failing record's error and position, not the record. To see the record, give the pipeline a
+3. The error text names the failing record's error (cut at 512 bytes) and a hash of its position, not the record. The
+   hash is the same one the log lines carry (`position_hash`); the position itself is in the source connector's state
+   (`GET /v1/connectors/{id}`), which is how to find the record. Positions are kept out of logs and statuses because
+   they can carry record content. To see the record, give the pipeline a
    dead-letter queue that stores records (below) or run the destination with debug logging.
 
 A destination that is down looks the same as a poison record: its writes fail, every record is nacked, and no ack
@@ -75,13 +78,13 @@ number of no-progress recoveries of one source after which the pipeline degrades
 - `-1` (the default): off. The pipeline keeps recovering, exactly as in earlier releases. The count, the status text,
   the warnings and the metric are active either way.
 - `1` or more: when a source's count reaches that value the pipeline goes `degraded` with the code
-  `pipeline.record_recovery_exhausted`. The error names the source connector, the last position, the limit and the last
+  `pipeline.record_recovery_exhausted`. The error names the source connector, a hash of the last position, the limit and the last
   nack error. Nothing was acked or dropped: the position is unchanged, so after the cause is fixed and the pipeline is
   started again, the record is read again, with a fresh count.
 - `0` and values below `-1` are refused at startup.
 
-With the default backoff (1s, doubling, capped at 10 minutes), a limit of 10 degrades the pipeline after nine restarts,
-about 8.5 minutes of backoff plus the time of the runs.
+With the default backoff (1s, doubling, capped at 10 minutes), a limit of 10 allows ten restarts, as `max-retries` does, and degrades the
+pipeline at the eleventh recovery: about 17 minutes of backoff (1+2+...+512 seconds) plus the time of the runs.
 
 **The default will change.** In a future release, two minor versions after the one that introduced this key at the
 earliest, the default becomes `10`. A pipeline that has been looping on one record will then degrade by itself instead
@@ -107,7 +110,7 @@ is never changed.
 The status error of a `recovering` pipeline has the form
 
 ```text
-recovering after a failed run (cause: <cause>): <error>[ [source "<id>" at position "<position>": <n> recoveries in a row with no new record acked]]
+recovering after a failed run (cause: <cause>): <error>[ [source "<id>" at position hash <hash>: <n> recoveries in a row with no new record acked]]
 ```
 
 `<cause>` is `nack_no_progress`, `nack` or `other`. The text up to the colon that follows the closing parenthesis, and

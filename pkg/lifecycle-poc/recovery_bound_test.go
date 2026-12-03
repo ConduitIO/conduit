@@ -31,6 +31,7 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	lifecyclev1 "github.com/conduitio/conduit/pkg/lifecycle"
+	"github.com/conduitio/conduit/pkg/lifecycle/recoverytrack"
 	"github.com/conduitio/conduit/pkg/pipeline"
 	connectorPlugin "github.com/conduitio/conduit/pkg/plugin/connector"
 	pmock "github.com/conduitio/conduit/pkg/plugin/connector/mock"
@@ -108,7 +109,7 @@ type rbResult struct {
 }
 
 var (
-	rbCountRE = regexp.MustCompile(`\[source "([^"]+)" at position "([^"]*)": (\d+) recoveries in a row`)
+	rbCountRE = regexp.MustCompile(`\[source "([^"]+)" at position hash ([0-9a-f]+): (\d+) recoveries in a row`)
 	rbCauseRE = regexp.MustCompile(`^recovering after a failed run \(cause: ([a-z_]+)\)`)
 )
 
@@ -327,17 +328,17 @@ func TestRecoveryBound_V2_DegradesAtLimit(t *testing.T) {
 	})
 	requireExhausted(t, res, 3)
 	is.True(strings.Contains(res.termErr.Error(), res.sourceIDs[0]))
-	is.True(strings.Contains(res.termErr.Error(), `"p1"`))
+	is.True(strings.Contains(res.termErr.Error(), recoverytrack.PositionHash(opencdc.Position("p1"))))
 	counts := []int{}
 	for _, s := range res.seen {
 		is.Equal(s.cause, pipeline.RecoveryCauseNackNoProgress)
 		is.Equal(s.source, res.sourceIDs[0])
-		is.Equal(s.position, "p1")
+		is.Equal(s.position, recoverytrack.PositionHash(opencdc.Position("p1")))
 		counts = append(counts, s.count)
 	}
 	// The third no-progress recovery degrades instead of restarting; its
 	// Recovering status is still written first.
-	is.Equal(counts, []int{1, 2, 3})
+	is.Equal(counts, []int{1, 2, 3, 4}) // 3 restarts allowed; the 4th recovery degrades
 }
 
 // TestRecoveryBound_OffNeverDegrades: with the default -1 the counter still
@@ -378,10 +379,10 @@ func TestRecoveryBound_V2_ProgressAckResets(t *testing.T) {
 	counts := []int{}
 	for _, s := range res.seen[1:] {
 		is.Equal(s.cause, pipeline.RecoveryCauseNackNoProgress) // a and b replayed: not progress
-		is.Equal(s.position, "c")
+		is.Equal(s.position, recoverytrack.PositionHash(opencdc.Position("c")))
 		counts = append(counts, s.count)
 	}
-	is.Equal(counts, []int{1, 2, 3, 4})
+	is.Equal(counts, []int{1, 2, 3, 4, 5})
 }
 
 // TestRecoveryBound_V2_HealthySourceDoesNotReset: a healthy source that
@@ -404,7 +405,7 @@ func TestRecoveryBound_V2_HealthySourceDoesNotReset(t *testing.T) {
 			counts = append(counts, s.count)
 		}
 	}
-	is.Equal(counts, []int{1, 2, 3, 4}) // never reset, whatever the healthy source acked
+	is.Equal(counts, []int{1, 2, 3, 4, 5}) // never reset, whatever the healthy source acked
 }
 
 // TestRecoveryBound_V2_TwoPoisonSources: two sources whose records are
@@ -433,7 +434,7 @@ func TestRecoveryBound_V2_TwoPoisonSources(t *testing.T) {
 			counts = append(counts, s.count)
 		}
 	}
-	is.Equal(counts, []int{1, 2, 3}) // the other source's nacks did not reset it
+	is.Equal(counts, []int{1, 2, 3, 4}) // the other source's nacks did not reset it
 }
 
 // TestRecoveryBound_V2_ManualRestartGetsFreshBudget: a pipeline degraded

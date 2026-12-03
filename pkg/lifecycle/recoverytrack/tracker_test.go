@@ -15,17 +15,22 @@
 package recoverytrack
 
 import (
+	"bytes"
+	"context"
 	"fmt"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/conduitio/conduit-commons/opencdc"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
+	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/pipeline"
 	"github.com/matryer/is"
+	"github.com/rs/zerolog"
 )
 
 func nack(source, pos string) error {
@@ -164,9 +169,9 @@ func TestRecoveryBound_OffNeverDegrades(t *testing.T) {
 		is.NoErr(tr.Exhausted(Off))
 		is.NoErr(tr.Exhausted(0))
 	}
-	is.NoErr(tr.Exhausted(51)) // below the limit
+	is.NoErr(tr.Exhausted(50)) // 50 restarts allowed, this is the 50th recovery
 
-	err := tr.Exhausted(50)
+	err := tr.Exhausted(49)
 	is.True(err != nil)
 	is.True(cerrors.IsFatalError(err))
 	ce, ok := conduiterr.Get(err)
@@ -174,7 +179,7 @@ func TestRecoveryBound_OffNeverDegrades(t *testing.T) {
 	is.Equal(ce.Code.Reason(), "pipeline.record_recovery_exhausted")
 	is.Equal(ce.ConfigPath, ConfigKey)
 	is.True(ce.Suggestion != "")
-	for _, want := range []string{`"s1"`, `"p"`, "50", "record too large", ConfigKey} {
+	for _, want := range []string{`"s1"`, PositionHash(opencdc.Position("p")), "49", "50", "record too large", ConfigKey} {
 		is.True(strings.Contains(err.Error(), want))
 	}
 
@@ -183,12 +188,63 @@ func TestRecoveryBound_OffNeverDegrades(t *testing.T) {
 	is.NoErr(tr.Exhausted(1))
 }
 
+// TestRecoveryBound_LimitAllowsNRestarts: max-same-record-retries=N allows N
+// restarts, as max-retries=N does: recoveries 1..N restart and recovery N+1
+// degrades. At 99929ffe the check was >= and N=3 degraded at recovery 3.
+func TestRecoveryBound_LimitAllowsNRestarts(t *testing.T) {
+	for _, n := range []int64{1, 3, 10} {
+		is := is.New(t)
+		tr := New()
+		for i := int64(1); i <= n; i++ {
+			tr.RecordRecovery(nack("s1", "p"))
+			is.NoErr(tr.Exhausted(n)) // recovery i <= N restarts
+		}
+		tr.RecordRecovery(nack("s1", "p"))
+		is.True(tr.Exhausted(n) != nil) // recovery N+1 degrades
+	}
+}
+
+// TestRecoveryBound_NoRawPositionOrLongErrorLeaks: the raw position bytes appear
+// in no log line, status text or error text, and a long nack error is cut.
+func TestRecoveryBound_NoRawPositionOrLongErrorLeaks(t *testing.T) {
+	is := is.New(t)
+	const secret = "SECRET-POSITION-ROW-42"
+	long := strings.Repeat("e", 5000)
+	nackErr := fmt.Errorf("node stopped: %w", &pipeline.NackedError{
+		Err: cerrors.New("write failed: " + long), SourceID: "s1", Position: opencdc.Position(secret),
+	})
+
+	var buf bytes.Buffer
+	logger := log.New(zerolog.New(&buf))
+	ctx := context.Background()
+
+	tr := New()
+	var texts []string
+	for i := 0; i < WarnAt+2; i++ {
+		rec := tr.RecordRecovery(nackErr)
+		Log(ctx, logger, "pl-1", rec, Off)
+		texts = append(texts, rec.Message(Off))
+	}
+	exhausted := tr.Exhausted(1)
+	is.True(exhausted != nil)
+	logger.Err(ctx, exhausted).Msg("pipeline stopped") // what the degrade path logs
+	texts = append(texts, exhausted.Error(), fmt.Sprintf("%+v", exhausted))
+
+	is.True(buf.Len() > 0)
+	is.True(!strings.Contains(buf.String(), secret))
+	is.True(strings.Contains(buf.String(), PositionHash(opencdc.Position(secret))))
+	for _, txt := range texts {
+		is.True(!strings.Contains(txt, secret))
+		is.True(len(txt) < 2000) // the 5000-byte error was cut
+	}
+}
+
 func TestRecoveryMessage(t *testing.T) {
 	is := is.New(t)
 	tr := New()
 	r := tr.RecordRecovery(nack("s1", "p"))
 	is.Equal(r.Message(Off), `recovering after a failed run (cause: nack_no_progress): node stopped: record too large `+
-		`[source "s1" at position "p": 1 recoveries in a row with no new record acked]`)
+		`[source "s1" at position hash `+PositionHash(opencdc.Position("p"))+`: 1 recoveries in a row with no new record acked]`)
 
 	for i := 0; i < WarnAt; i++ {
 		r = tr.RecordRecovery(nack("s1", "p"))
@@ -200,9 +256,11 @@ func TestRecoveryMessage(t *testing.T) {
 	is.Equal(other.Message(Off), "recovering after a failed run (cause: other): connection refused")
 	is.Equal(Recovery{}.Message(Off), "")
 
-	long := opencdc.Position(strings.Repeat("x", 1000))
-	is.True(len(FormatPosition(long)) < 200)
-	is.Equal(FormatPosition(opencdc.Position("a\x00b")), `"a\x00b"`)
+	is.Equal(BoundedError(nil), "")
+	is.Equal(BoundedError(cerrors.New("short")), "short")
+	cut := BoundedError(cerrors.New(strings.Repeat("é", 600)))
+	is.True(strings.HasSuffix(cut, "... (truncated)"))
+	is.True(utf8.ValidString(cut))
 }
 
 // TestObserveAck_Concurrent runs the ack and recovery paths together under the

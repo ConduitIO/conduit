@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"hash/maphash"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/conduitio/conduit-commons/opencdc"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
@@ -223,10 +224,10 @@ func (r Recovery) Message(limit int64) string {
 	if r.Err == nil {
 		return ""
 	}
-	msg := fmt.Sprintf("recovering after a failed run (cause: %s): %v", r.Cause, r.Err)
+	msg := fmt.Sprintf("recovering after a failed run (cause: %s): %s", r.Cause, BoundedError(r.Err))
 	if r.Counted() {
-		msg += fmt.Sprintf(" [source %q at position %s: %d recoveries in a row with no new record acked]",
-			r.SourceID, FormatPosition(r.Position), r.Count)
+		msg += fmt.Sprintf(" [source %q at position hash %s: %d recoveries in a row with no new record acked]",
+			r.SourceID, PositionHash(r.Position), r.Count)
 		if !Bounded(limit) && r.Count >= WarnAt {
 			msg += " [" + ConfigKey + " will default to 10 in a future release]"
 		}
@@ -295,31 +296,43 @@ func (t *Tracker) Exhausted(limit int64) error {
 	t.mu.Lock()
 	last := t.last
 	t.mu.Unlock()
-	if !last.Counted() || int64(last.Count) < limit {
+	// The limit is the number of restarts allowed, as for max-retries: the
+	// recovery that would be restart number limit+1 degrades instead.
+	// guard: recovery-bound-allows-limit-restarts tests=^TestRecoveryBound_LimitAllowsNRestarts$
+	if !last.Counted() || int64(last.Count) <= limit {
 		return nil
 	}
 
 	ce := conduiterr.New(pipeline.CodeRecordRecoveryExhausted, fmt.Sprintf(
 		"records of source %q were nacked in %d recoveries in a row with no new record acked "+
-			"(%s=%d); last position %s; last error: %v",
-		last.SourceID, last.Count, ConfigKey, limit, FormatPosition(last.Position), last.Err))
+			"(%s=%d, so %d restarts were allowed); last position hash %s; last error: %s",
+		last.SourceID, last.Count, ConfigKey, limit, limit, PositionHash(last.Position), BoundedError(last.Err)))
 	ce.ConfigPath = ConfigKey
 	ce.Suggestion = "fix or remove the record the last error names, or the destination it was rejected by; " +
 		"raise " + ConfigKey + " (-1 turns the bound off); or configure a dead-letter queue that stores records " +
 		"(window size and nack threshold above 0). Nothing was acked or dropped: the source position is unchanged, " +
-		"so the record is read again when the pipeline is started"
+		"so the record is read again when the pipeline is started. The position itself is in the connector's state " +
+		"(GET /v1/connectors/{id}); the hash here is for matching it to log lines"
 	return cerrors.FatalError(ce)
 }
 
-// maxPositionText bounds how much of a position the status, the error and the
-// log carry.
-const maxPositionText = 128
+// maxErrorText bounds how much of a nack error the status, the fatal error and
+// the log carry. A destination can put a whole record into its error text.
+const maxErrorText = 512
 
-// FormatPosition renders an opaque position for a status or error message:
-// quoted, escaped and cut at maxPositionText bytes.
-func FormatPosition(p opencdc.Position) string {
-	if len(p) > maxPositionText {
-		return fmt.Sprintf("%q... (%d bytes)", []byte(p[:maxPositionText]), len(p))
+// BoundedError renders err for a status, an error or a log field, cut at
+// maxErrorText bytes (on a rune boundary).
+func BoundedError(err error) string {
+	if err == nil {
+		return ""
 	}
-	return fmt.Sprintf("%q", []byte(p))
+	s := err.Error()
+	if len(s) <= maxErrorText {
+		return s
+	}
+	cut := maxErrorText
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "... (truncated)"
 }

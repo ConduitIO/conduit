@@ -34,7 +34,7 @@ func Log(ctx context.Context, logger log.CtxLogger, pipelineID string, r Recover
 	}
 	hash := PositionHash(r.Position)
 	logger.Warn(ctx).
-		Err(r.Err).
+		Str("error", BoundedError(r.Err)).
 		Str(log.PipelineIDField, pipelineID).
 		Str("connector_id", r.SourceID).
 		Str("position_hash", hash).

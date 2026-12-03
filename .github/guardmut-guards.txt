@@ -49,6 +49,7 @@ pipeline-nack-without-reason-fails-closed
 processor-panic-recovered
 processor-restore-no-overwrite
 processor-restore-no-store-write-in-txn
+recovery-bound-allows-limit-restarts
 recovery-bound-degrade-classic
 recovery-bound-degrade-v2
 recovery-bound-off-never-degrades
