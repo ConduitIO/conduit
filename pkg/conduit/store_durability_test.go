@@ -177,7 +177,9 @@ func TestOpenStore_PostgresDurability_RefusesBeforeCreatingStore(t *testing.T) {
 	is := is.New(t)
 	old := checkPostgres
 	t.Cleanup(func() { checkPostgres = old })
-	checkPostgres = func(context.Context, string) error { return postgresDurabilityError("off", "on") }
+	checkPostgres = func(context.Context, string) (postgresSettings, error) {
+		return postgresSettings{}, postgresDurabilityError("off", "on")
+	}
 
 	for _, allow := range []bool{false, true} {
 		cfg := DefaultConfigWithBasePath(t.TempDir())
@@ -231,4 +233,14 @@ func TestPostgresDurabilityError(t *testing.T) {
 			is.True(ce.Suggestion != "")
 		})
 	}
+}
+
+// TestPostgresStartup_LogsEffectiveDurability: a server the check accepts is
+// reported in the startup log, as the design's Observability section lists.
+func TestPostgresStartup_LogsEffectiveDurability(t *testing.T) {
+	is := is.New(t)
+	var buf bytes.Buffer
+	logPostgresDurability(postgresSettings{Fsync: "on", SynchronousCommit: "remote_write"}, log.New(zerolog.New(&buf)))
+	is.True(strings.Contains(buf.String(), "postgres: synchronous_commit=remote_write, fsync=on"))
+	is.True(strings.Contains(buf.String(), `"level":"info"`))
 }

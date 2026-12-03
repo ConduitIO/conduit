@@ -24,9 +24,23 @@
 #   - drop_caches was written.
 #
 # usage: crash.sh [runs]   (default 3)
+#
+# CI mode (CRASH_CI=1, used by .github/workflows/power-cut.yml, run as root on a
+# GitHub-hosted Ubuntu runner, which is ephemeral, instead of in a container):
+# runs only
+#   - the conduit-commons stores with their default options ("commons" mode,
+#     what Conduit opens), which must lose NO acked position: the run fails on
+#     a LOST verdict;
+#   - two controls (badger default, sqlite normal: the non-durable settings
+#     Conduit shipped before #3470), which must LOSE acked positions: if they do
+#     not, the cut is not reaching the medium and an all-OK result means
+#     nothing, so the run fails.
+# BIN overrides the path of the crash binary.
 set -eu
-apk add -q lvm2 device-mapper e2fsprogs util-linux >/dev/null 2>&1
-BIN=/b/crash
+if command -v apk >/dev/null 2>&1; then
+	apk add -q lvm2 device-mapper e2fsprogs util-linux >/dev/null 2>&1
+fi
+BIN=${BIN:-/b/crash}
 RUNS=${1:-3}
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
@@ -45,9 +59,10 @@ cleanup() {
 cleanup
 trap cleanup EXIT
 
-# run_case store mode big seconds
+# run_case store mode big seconds [expect]   expect: ok (fail on LOST), lost (fail
+# unless LOST), none (default, report only)
 run_case() {
-	store=$1 mode=$2 big=$3 secs=$4
+	store=$1 mode=$2 big=$3 secs=$4 expect=${5:-none}
 	rm -f /var/tmp/disk.img /var/tmp/ack.log /var/tmp/ack.log.ckpt
 	truncate -s 512M /var/tmp/disk.img
 	LOOP=$(losetup -f --show /var/tmp/disk.img)
@@ -122,7 +137,14 @@ run_case() {
 	dmsetup remove cn2
 	losetup -d "$CLOOP2"
 	printf '%-8s %-11s %-6s ' "$store" "$mode" "$big"
-	$BIN -cmd verify -store "$store" -dir /mnt/pl/db -ack /var/tmp/ack.log
+	vout=$($BIN -cmd verify -store "$store" -mode "$mode" -dir /mnt/pl/db -ack /var/tmp/ack.log) || fail "verify failed: $vout"
+	echo "$vout"
+	case "$expect:$vout" in
+	ok:OK*) ;;
+	ok:*) fail "$store $mode $big: acked position lost after the power cut: $vout" ;;
+	lost:LOST*) ;;
+	lost:*) fail "$store $mode $big is a control that must lose acked positions and did not; the harness is not modelling a power loss: $vout" ;;
+	esac
 	umount /mnt/pl
 	dmsetup remove pl2
 	losetup -d "$LOOP2"
@@ -132,6 +154,16 @@ echo "kernel $(uname -r); canary, umount, dm/loop removal and drop_caches are as
 i=1
 while [ "$i" -le "$RUNS" ]; do
 	echo "== run $i"
+	if [ "${CRASH_CI:-}" = 1 ]; then
+		run_case badger commons short 3 ok
+		run_case badger commons big 10 ok
+		run_case sqlite commons short 3 ok
+		run_case sqlite commons big 10 ok
+		run_case badger default short 3 lost
+		run_case sqlite normal short 3 lost
+		i=$((i + 1))
+		continue
+	fi
 	for b in short big; do
 		secs=3
 		[ "$b" = big ] && secs=10

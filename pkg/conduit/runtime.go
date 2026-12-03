@@ -529,10 +529,12 @@ func OpenStore(ctx context.Context, cfg Config, logger log.CtxLogger) (database.
 		// Invariants 1, 2 and 3: refuse a server whose commits are not durable,
 		// before the store creates anything.
 		// guard: runtime-postgres-refuses-non-durable tests=^TestOpenStore_PostgresDurability
-		if derr := checkPostgres(ctx, cfg.DB.Postgres.ConnectionString); derr != nil {
+		pgSettings, derr := checkPostgres(ctx, cfg.DB.Postgres.ConnectionString)
+		if derr != nil {
 			err = derr
 			break
 		}
+		logPostgresDurability(pgSettings, logger)
 		db, err = postgres.New(ctx, logger.Logger, cfg.DB.Postgres.ConnectionString, cfg.DB.Postgres.Table)
 	case DBTypeInMemory:
 		db = &inmemory.DB{}

@@ -178,21 +178,39 @@ func isLocalFlushCommit(v string) bool {
 // code is not visible; Conduit issues none.
 //
 // It runs before the store is created so a refusal leaves no table behind.
-func checkPostgresDurable(ctx context.Context, connString string) error {
+//
+// On success it returns the settings it read, for the startup log line.
+func checkPostgresDurable(ctx context.Context, connString string) (postgresSettings, error) {
 	cfg, err := pgxpool.ParseConfig(connString)
 	if err != nil {
-		return cerrors.Errorf("could not parse connection string: %w", err)
+		return postgresSettings{}, cerrors.Errorf("could not parse connection string: %w", err)
 	}
 	conn, err := pgx.ConnectConfig(ctx, cfg.ConnConfig)
 	if err != nil {
-		return cerrors.Errorf("could not connect to postgres: %w", err)
+		return postgresSettings{}, cerrors.Errorf("could not connect to postgres: %w", err)
 	}
 	defer conn.Close(context.WithoutCancel(ctx))
 
 	var fsync, syncCommit string
 	err = conn.QueryRow(ctx, "SELECT current_setting('fsync'), current_setting('synchronous_commit')").Scan(&fsync, &syncCommit)
 	if err != nil {
-		return cerrors.Errorf("could not read postgres durability settings: %w", err)
+		return postgresSettings{}, cerrors.Errorf("could not read postgres durability settings: %w", err)
 	}
-	return postgresDurabilityError(fsync, syncCommit)
+	st := postgresSettings{Fsync: strings.ToLower(strings.TrimSpace(fsync)), SynchronousCommit: strings.ToLower(strings.TrimSpace(syncCommit))}
+	return st, postgresDurabilityError(fsync, syncCommit)
+}
+
+// postgresSettings are the durability settings read from the Postgres server.
+type postgresSettings struct {
+	Fsync, SynchronousCommit string
+}
+
+// logPostgresDurability logs the server's effective durability at startup
+// (design, Observability), after the check accepted it.
+func logPostgresDurability(st postgresSettings, logger log.CtxLogger) {
+	logger.Info(context.Background()).
+		Str("db_type", DBTypePostgres).
+		Str("fsync", st.Fsync).
+		Str("synchronous_commit", st.SynchronousCommit).
+		Msg("state store commits are durable (postgres: synchronous_commit=" + st.SynchronousCommit + ", fsync=" + st.Fsync + ")")
 }

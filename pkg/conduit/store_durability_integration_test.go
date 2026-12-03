@@ -91,17 +91,22 @@ func TestCheckPostgresDurable_RealServer(t *testing.T) {
 
 	t.Run("server defaults pass", func(t *testing.T) {
 		is := is.New(t)
-		is.NoErr(checkPostgresDurable(context.Background(), withDatabase(t, server, "")))
+		st, err := checkPostgresDurable(context.Background(), withDatabase(t, server, ""))
+		is.NoErr(err)
+		is.Equal(st.Fsync, "on")
+		is.Equal(st.SynchronousCommit, "on")
 	})
 	for _, v := range []string{"on", "local", "remote_write", "remote_apply"} {
 		t.Run("synchronous_commit="+v+" passes", func(t *testing.T) {
 			is := is.New(t)
-			is.NoErr(checkPostgresDurable(context.Background(), withDatabase(t, server, "synchronous_commit = "+v)))
+			st, err := checkPostgresDurable(context.Background(), withDatabase(t, server, "synchronous_commit = "+v))
+			is.NoErr(err)
+			is.Equal(st.SynchronousCommit, v)
 		})
 	}
 	t.Run("database default synchronous_commit=off is refused", func(t *testing.T) {
 		is := is.New(t)
-		err := checkPostgresDurable(context.Background(), withDatabase(t, server, "synchronous_commit = off"))
+		_, err := checkPostgresDurable(context.Background(), withDatabase(t, server, "synchronous_commit = off"))
 		is.True(err != nil)
 		ce, ok := conduiterr.Get(err)
 		is.True(ok)
@@ -114,7 +119,7 @@ func TestCheckPostgresDurable_RealServer(t *testing.T) {
 			t.Skip("CONDUIT_TEST_POSTGRES_FSYNC_OFF_URL not set (needs a server started with -c fsync=off)")
 		}
 		is := is.New(t)
-		err := checkPostgresDurable(context.Background(), off)
+		_, err := checkPostgresDurable(context.Background(), off)
 		is.True(err != nil)
 		ce, ok := conduiterr.Get(err)
 		is.True(ok)
