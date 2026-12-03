@@ -487,7 +487,10 @@ def main(dirs):
     print()
 
     for a in ("conduit", "conduit-pg", "conduit-s3", "conduit-kafka",
-              "conduit-50t", "conduit-kafka-50t"):
+              "conduit-50t", "conduit-kafka-50t",
+              # Byte-cap controls; scripts/ackbytes-gate.py gates B/D on these.
+              "ackbytes-a-50t", "ackbytes-c-200t",
+              "ackbytes-kafka-a-50t", "ackbytes-kafka-c-200t"):
         b = a + "-aa"
         if a in by and b in by:
             ra = {x["round"]: x["rate"] for x in by[a]}

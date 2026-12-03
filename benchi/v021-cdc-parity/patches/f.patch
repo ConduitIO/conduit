@@ -1,0 +1,11 @@
+--- a/pkg/connector/source.go
++++ b/pkg/connector/source.go
+@@ -1493,7 +1493,7 @@
+ 
+ // ackFlushOnWait reports whether an Ack that waits on bytes asks the
+ // persister to flush. Always true in production; tests turn it off.
+-func (s *Source) ackFlushOnWait() bool { return !s.ackFlushOnWaitOff }
++func (s *Source) ackFlushOnWait() bool { return false }
+ 
+ // ackWaitReason is the bound that held a waiting Ack. If both fail it is
+ // ackWaitBytes, the one flush-on-wait acts on.
