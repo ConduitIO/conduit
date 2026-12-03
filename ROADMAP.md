@@ -506,13 +506,9 @@ will not make v0.23 moves on to v0.24 in the same way.
 - [ ] _Moved from v0.22._ Apache Iceberg destination beta — a new Go-native build (the labs Java
       connector is a behavior reference only): upserts, compaction-friendly writes, REST/Glue/Nessie
       catalogs — operational database to lakehouse in real time, no Kafka required
-- [ ] _Moved from v0.22._ Helm chart: Deployment/StatefulSet, pipeline configs via ConfigMap or
-      git-sync, ServiceMonitor — static pipeline-to-instance assignment before the operator exists
 - [ ] _Moved from v0.22._ Secrets: Vault, AWS and GCP KMS, Kubernetes secrets (PR #3128 secretref is
       the first slice)
 - [ ] _Moved from v0.22._ Source-side dead-letter queue
-- [ ] _Moved from v0.22._ OpenTelemetry metrics and prebuilt Grafana dashboards, with metrics
-      covering what Kafka Connect operators alert on: lag, task and pipeline status, error rate
 - [ ] _Moved from v0.22._ JSON Schema support in the Schema Registry integration
 - [ ] _Moved from v0.22._ **Catalog:** GCS and Azure Blob with Parquet, as object-storage family
       members alongside S3
@@ -520,11 +516,11 @@ will not make v0.23 moves on to v0.24 in the same way.
 - [ ] Kafka Connect REST API compatibility: `/connectors` create, config, status, pause, resume,
       restart — so Strimzi `KafkaConnector` resources, Kafka Connect Terraform providers and Kafka
       UI keep working
-- [ ] **Active/passive HA on Kubernetes**: lease, failover, resume from checkpoint, chaos-tested
-- [ ] Kafka Connect connector JAR host (preview): an opt-in JVM sidecar over the plugin protocol,
-      never inside the engine, built on the existing Kafka Connect wrapper. Meanwhile it is the path
-      to Debezium-grade CDC for SQL Server, Oracle, Db2 and HANA, whose current connectors are
-      trigger-based
+- [ ] Design doc: active/passive HA on Kubernetes, approved so the v0.24 build starts from it.
+      Clustering stays in the scheduling layer, not the engine
+- [ ] Design doc: Kafka Connect connector JAR host, approved so the v0.24 build starts from it.
+      Depends on the protocol versioning discussion and on moving the Kafka Connect wrapper to
+      protocol v3 (#3512)
 - [ ] **Catalog:** certify Snowflake, ClickHouse and Redis from labs; the `mysql-snowflake` and
       `kafka-clickhouse` templates ship with their certified paths
 - [ ] **Catalog:** BigQuery destination (new build) with the warehouse family
@@ -604,6 +600,18 @@ will not make v0.23 moves on to v0.24 in the same way.
       against Kafka Connect**: until it ships the default engine is v1, which runs at roughly half
       arch-v2's 1x1 rate, so any "Conduit at shipped defaults" claim measured before the flip
       measures v1 and would have to be withdrawn
+- [ ] _Moved from v0.23._ Helm chart: Deployment/StatefulSet, pipeline configs via ConfigMap or
+      git-sync, ServiceMonitor — static pipeline-to-instance assignment before the operator exists.
+      Once it passes its tests, the chart can publish its own versioned releases independently of
+      the Conduit release train
+- [ ] _Moved from v0.23._ **Active/passive HA on Kubernetes**: lease, failover, resume from
+      checkpoint, chaos-tested
+- [ ] _Moved from v0.23._ Kafka Connect connector JAR host (preview): an opt-in JVM sidecar over the
+      plugin protocol, never inside the engine, built on the existing Kafka Connect wrapper.
+      Meanwhile it is the path to Debezium-grade CDC for SQL Server, Oracle, Db2 and HANA, whose
+      current connectors are trigger-based
+- [ ] _Moved from v0.23._ OpenTelemetry metrics and prebuilt Grafana dashboards, with metrics
+      covering what Kafka Connect operators alert on: lag, task and pipeline status, error rate
 
 ### v0.25 — State foundations
 
