@@ -17,6 +17,9 @@ Main findings:
    `mysql` and `elasticsearch` did on 2026-10-12). Both are decisions for DeVaris, listed under _Decisions needed_.
    Everything else in the bar (acceptance suite v2 in CI against the real system, kill -9 chaos, benchi baseline,
    delivery-semantics docs, signed publish) can be done per connector, and that is what the work items below do.
+   This does not contradict `ROADMAP.md` v0.21's "MySQL CDC beta, certified from the labs `mysql` connector
+   (#3202)": that PR set the migrate certification tier in `tests/migrate/corpus/certification.yaml` (the
+   `conduit migrate kafka-connect` release gate), not the registry `certified` tier discussed here.
 2. **Only two labs connectors on the list run their acceptance test in CI: `nats-jetstream` (against a real NATS
    server in docker compose) and `redis` (against `miniredis`, an in-memory fake).** Snowflake, ClickHouse and
    BigQuery skip it in CI (no credentials or no server); `http` has no acceptance test; GCS has no scheduled run.
@@ -60,7 +63,7 @@ with `--- SKIP: TestAcceptance` is a skip.
 | Iceberg destination | `conduitio-labs/conduit-connector-s3-iceberg` (Java, reference only) | 2025-04 (deps) | — | — | CI red; no license on `main` (#299 open) | 1 / 8 | none |
 | NATS JetStream | `conduitio-labs/conduit-connector-nats-jetstream` (S+D) | 2026-10-08 (CI only) | v0.12.0 | v1 | passes against real NATS (compose), **flaky**: 2 of the last 6 weekly runs fail `TestSource_Open_ResumeAtPosition*` | 2 / 4 | Apache-2.0 |
 | HTTP / webhooks | `conduitio-labs/conduit-connector-http` (polling S + D) | 2026-11-06 | v0.14.1 | **none** | unit tests only | 0 / 0 | Apache-2.0 |
-| MySQL CDC GA | `ConduitIO/conduit-connector-mysql` (S+D) | 2026-10-25 | v0.17.2 (#258 to v0.18.1 open) | **v2** | passes (`test`), plus nightly `chaos-upgrade` and `property-nightly` green | 18 / 7 | Apache-2.0 |
+| MySQL CDC GA | `ConduitIO/conduit-connector-mysql` (S+D) | 2026-10-25 | v0.17.2 (#258 to v0.18.1 open) | **v2** | passes (`test`), plus nightly `chaos-upgrade` and `property-nightly` green | 25 / 12 (2026-12-03) | Apache-2.0 |
 | (object-storage reference) | `ConduitIO/conduit-connector-s3` (builtin) | 2026-12 | v0.18.1 | v2 PR #1050 open | #1035 open | 9 / 7 | Apache-2.0 |
 
 Also in labs and not on the list: `nats-pubsub` (core NATS, no persistence; acceptance passes against real NATS) and
@@ -107,12 +110,27 @@ for unit tests only; decide #36 (the client library); chaos (stream mode source,
 
 State: the best placed connector on the list: acceptance v2 in CI, nightly chaos-upgrade and properties green.
 
-Gap: open correctness issues, several of them silent-loss or silent-coercion class: #188 (DELETE without a primary
-key deletes every row), #191 (NULL to zero value, DECIMAL to float64), #209 and #210 (snapshots that deliver no rows
-and no error), #213 (positions inside compressed transactions are 0), #220 and #240 (resume against another server
-drops events), #230, #236, #249, #212 (design needed). Open fix PRs: #235, #221. Under the October postmortem rules
-none of these can be closed by documentation, so GA is the fix list plus SDK v0.18.1 (#258), a benchi baseline and
-the GA docs. MariaDB (#113, #136) is not part of GA.
+Gap: the open data-integrity issues below block GA. Under the October postmortem rules none of them can be closed by
+documentation; each is fixed with a regression test or the path fails closed with a coded error.
+
+| Issue | Title |
+| --- | --- |
+| #188 | Destination: DELETE on a table without a primary key deletes every row |
+| #191 | Source: NULL becomes a zero value and DECIMAL becomes float64 (silent coercion) |
+| #209 | Snapshot of a table with a BIT primary key delivers no rows and reports no error |
+| #210 | Snapshot of a table with an ENUM primary key can deliver no rows and reports no error |
+| #212 | source: skip-ahead past a halted CDC event (design needed, Tier 1) |
+| #213 | source: record positions inside compressed transactions are 0 (prev becomes 0) |
+| #220 | CDC position does not record which server it was read from |
+| #240 | cdc: a resume against another server's binlog drops events silently (no server identity in positions; Tier 1, invariant 3) |
+| #230 | CDC: rows in compressed transactions decode DATETIME/TIMESTAMP as strings (go-mysql payload parser drops options) |
+| #236 | position: ToSDKPosition writes NaN and year-10000 keys that ParseSDKPosition refuses |
+| #249 | CDC: checkSkippedColumns halts on events the resume drops as already delivered |
+
+Issues #220 and #240 are one gap (no server identity in the position), so this is ten distinct problems. Also in the GA
+list: #216 (tables with a BIT column cannot be read: Avro encoding of BIT fails) and #218 (table coverage does not
+record which database it belongs to), which open PR #221 fixes. Open fix PR #235 addresses #230. GA is this list
+plus SDK v0.18.1 (#258), a benchi baseline and the GA docs. MariaDB (#113, #136) is not part of GA.
 
 ### ClickHouse — certify from labs, **M**
 
