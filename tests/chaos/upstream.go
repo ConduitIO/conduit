@@ -250,6 +250,17 @@ type chaosPlugin struct {
 	// waitForPluginAckedCount's doc for why this can't just be inferred
 	// from Persister.WaitPendingWrites returning.
 	ackedCount atomic.Uint64
+
+	// batchSize > 1 makes the producer send that many records per Send, as a
+	// batching source does (the byte-bound funnel test, ack_bytecap_funnel_test.go).
+	// 0 or 1 (every other scenario) keeps produceLoop as it was.
+	batchSize int
+
+	// stallAcksAfter > 0 makes ackLoop stop receiving acks once that many
+	// positions have been acked, so the engine's delivery blocks in Send and
+	// its ack backlog fills (the byte-bound SIGKILL case, ack_bytecap_sigkill_test.go).
+	// 0 disables it.
+	stallAcksAfter uint64
 }
 
 var _ pconnector.SourcePlugin = (*chaosPlugin)(nil)
@@ -311,9 +322,12 @@ func (p *chaosPlugin) Run(ctx context.Context, stream pconnector.SourceRunStream
 	start := p.nextToRead
 	p.mu.Unlock()
 
-	if p.numKeys > 1 {
+	switch {
+	case p.numKeys > 1:
 		go p.produceLoopKeyed(server)
-	} else {
+	case p.batchSize > 1:
+		go p.produceLoopBatched(server, start)
+	default:
 		go p.produceLoop(server, start)
 	}
 	go p.ackLoop(server)
@@ -410,6 +424,28 @@ func (p *chaosPlugin) produceLoop(server pconnector.SourceRunStreamServer, start
 	}
 }
 
+// produceLoopBatched is produceLoop for a source that sends p.batchSize
+// records per Send, unpaced. It exists for the byte-bound funnel test, which
+// needs acks of several positions through a real funnel.Worker.
+func (p *chaosPlugin) produceLoopBatched(server pconnector.SourceRunStreamServer, start uint64) {
+	pos := start
+	for p.total == 0 || pos < p.total {
+		n := p.batchSize
+		if left := p.total - pos; p.total > 0 && left < uint64(n) { //nolint:gosec // n is a small positive batch size
+			n = int(left) //nolint:gosec // left < n
+		}
+		recs := make([]opencdc.Record, n)
+		for i := range recs {
+			pos++
+			recs[i] = makeRecord(pos, p.sourceTag)
+		}
+		if err := server.Send(pconnector.SourceRunResponse{Records: recs}); err != nil {
+			return
+		}
+		printProgress("READ", pos)
+	}
+}
+
 // produceLoopKeyed is Property 3's multi-key producer: it round-robins
 // across p.numKeys synthetic partition keys, each key's own sequence
 // starting at 1 and advancing independently of the others (key i's Nth
@@ -468,13 +504,17 @@ func (p *chaosPlugin) produceLoopKeyed(server pconnector.SourceRunStreamServer) 
 func (p *chaosPlugin) ackLoop(server pconnector.SourceRunStreamServer) {
 	var arrival uint64
 	for {
+		if p.stallAcksAfter > 0 && p.ackedCount.Load() >= p.stallAcksAfter {
+			fmt.Println(markerAckStalled)
+			select {} // the byte-bound SIGKILL case: never receive another ack
+		}
 		req, err := server.Recv()
 		if err != nil {
 			return // stream closed
 		}
 		arrival++
 		for _, pos := range req.AckPositions {
-			fmt.Printf("%s %d %s\n", markerAckOrder, arrival, pos)
+			fmt.Printf("%s %d %s\n", markerAckOrder, arrival, displayPosition(pos))
 			p.ackedCount.Add(1)
 
 			if p.numKeys > 1 {
@@ -555,8 +595,36 @@ func makeRecord(pos uint64, sourceTag string) opencdc.Record {
 // a sourceTag to makeRecord) means "no salt".
 const metadataSourceKey = "chaos.source"
 
+// positionPadBytes, when > 0, left-pads every position with zeros to that
+// length. decodePosition still parses it (ParseUint ignores leading zeros), so
+// the engine and the upstream store behave as before, but each position now
+// weighs as much as a many-table Postgres position, which is how the byte-bound
+// cases fill the ack backlog's byte cap with few records. Set once, before the
+// producer starts: by the child's env or by the test that owns the process.
+var positionPadBytes int
+
 func encodePosition(pos uint64) opencdc.Position {
-	return opencdc.Position(strconv.FormatUint(pos, 10))
+	digits := strconv.FormatUint(pos, 10)
+	if positionPadBytes > len(digits) {
+		return opencdc.Position(strings.Repeat("0", positionPadBytes-len(digits)) + digits)
+	}
+	return opencdc.Position(digits)
+}
+
+// displayPosition is a position as the child prints it: without the padding,
+// so a line stays small enough for the parent's scanner.
+func displayPosition(p opencdc.Position) string {
+	// Not keyed on positionPadBytes: a resumed child has no padding configured
+	// but still reads a padded position back from the store. A uint64 is at
+	// most 20 digits, so anything longer is padding.
+	if len(p) <= 20 {
+		return string(p)
+	}
+	t := strings.TrimLeft(string(p), "0")
+	if t == "" {
+		return "0"
+	}
+	return t
 }
 
 // metadataDriftKey is Property 4's synthetic transport-level drift/poison

@@ -1119,8 +1119,21 @@ above, none of which changes behaviour:
   fake sources that park without a reason; the bytes variants live at `connector.Source` level
   (`TestSource_ReleaseAndRearmBytes`, `TestSource_OverlappingStopsKeepReleaseBytes`,
   `TestSource_TeardownReleasesAckParkedOnBytes`).
-- Not yet done: the `tests/chaos` SIGKILL-while-parked case, the slow-store and funnel variants of
-  `TestSource_AckByteWaitFlushCount`, and benchmark arms B to G (the default stays provisional).
+- The flush request records `ackFlushReqSeq = nextAckSeq`, not an `ackRegisteredSeq` atomic (which was removed). Every
+  unit appended before the request is then on the requested side, which is exactly what zeroing `ackUnrequestedBytes`
+  does, so the subtraction in `onPersistFlushed` is exact and a would-be negative value is reported through
+  `CONNECTOR_SOURCE_ACK_BYTES_ACCOUNTING` like the other counters. A unit appended but not yet registered when the
+  flush runs is covered by its own `Persist` arming the timer, as the lost-request argument already says.
+- The slow-store variant is `TestSource_AckByteWaitFlushCountSlowStore`. It asserts on requests, not only writes, with a
+  15 ms store and, in two cases, a real persister timer so a flush is in flight when a waiter parks. That is the case
+  that separates `ackUnrequestedBytes` from `ackPendingBytes` (round 2): against round 2 it sees 40 requests for 1,500
+  Acks against a bound of 25.
+- The funnel variant is `TestFunnel_ByteWaitFlushCount` (`tests/chaos`): a real `connector.Source` and persister behind
+  a real `funnel.Worker` for inline acks, sub-batch acks (nacks to a DLQ), a batching destination (`ackBehind`) and a
+  fan-out (run ledger), with the persister timer at 10 minutes.
+- The chaos case is `TestSIGKILL_AckParkedOnBytes` (`tests/chaos`): positions padded to 256 KiB, the plugin stops taking
+  acks after 5, the child is killed while an `Ack` is parked on bytes and flush-on-wait has made the backlog durable.
+- Not yet done: benchmark arms A to G (the default stays provisional). The maintainer session runs them.
 
 Still open, to resolve with data: whether 128 MiB throttles 200 tables materially (arms C, D, E), and whether
 counted bytes track held heap (ratio of 1.5 or less, from the 200-table heap profile).

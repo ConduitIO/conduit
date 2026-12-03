@@ -285,6 +285,95 @@ func TestSource_AckByteWaitFlushCount(t *testing.T) {
 	}
 }
 
+// slowDB delays every write transaction, so a flush that is triggered stays in
+// flight for a while.
+type slowDB struct {
+	database.DB
+	writes atomic.Int64
+	delay  time.Duration
+}
+
+func (d *slowDB) NewTransaction(ctx context.Context, update bool) (database.Transaction, context.Context, error) {
+	if update {
+		d.writes.Add(1)
+		time.Sleep(d.delay)
+	}
+	return d.DB.NewTransaction(ctx, update)
+}
+
+// TestSource_AckByteWaitFlushCountSlowStore is the slow-store variant of the
+// flush-count test: the store takes 15 ms per write, and the persister's timer
+// is real in some cases so timer flushes are in flight while a waiter parks.
+// Counting all pending bytes (round 2's condition) requests a flush for a
+// waiter whose cap is held by a write already in flight; counting only
+// unrequested bytes does not. The assertion is on flush-on-wait requests (and on
+// store writes), against registered bytes / max(cap - Ack, cap/2), and that at
+// most one request is ever in flight, so none parks on the persister's mutex
+// behind another.
+func TestSource_AckByteWaitFlushCountSlowStore(t *testing.T) {
+	for _, tc := range []struct {
+		name                        string
+		perAck, size, capPos, calls int
+		pluginDelay, timer          time.Duration // timer 0: frozen clock
+	}{
+		{"fast plugin", 1, 1000, 64, 1500, 20 * time.Microsecond, 0},
+		{"slow plugin", 1, 1000, 64, 600, 300 * time.Microsecond, 0},
+		{"8 per Ack", 8, 1000, 64, 300, 20 * time.Microsecond, 0},
+		{"large Ack", 40, 1000, 64, 60, 20 * time.Microsecond, 0},
+		{"timer flushes in flight", 1, 1000, 64, 1500, 20 * time.Microsecond, 4 * time.Millisecond},
+		{"timer flushes in flight, 8 per Ack", 8, 1000, 64, 300, 20 * time.Microsecond, 4 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			is := is.New(t)
+			ctx := context.Background()
+			db := &slowDB{DB: &inmemory.DB{}, delay: 15 * time.Millisecond}
+			capBytes := int64(tc.capPos * tc.size)
+			persister := frozenPersister(db)
+			if tc.timer > 0 {
+				persister = NewPersister(log.Nop(), db, tc.timer, DefaultPersisterBundleCountThreshold)
+			}
+			src, server := openBytesSource(ctx, t, persister, 0, capBytes)
+			recv := startCountingReceiver(server, tc.pluginDelay)
+
+			done := make(chan error, 1)
+			go func() {
+				for i := 0; i < tc.calls; i++ {
+					if err := src.Ack(ctx, sizedPositions(i*tc.perAck, tc.perAck, tc.size)); err != nil {
+						done <- err
+						return
+					}
+				}
+				done <- nil
+			}()
+			select {
+			case err := <-done:
+				is.NoErr(err)
+			case <-time.After(60 * time.Second):
+				src.FinalizeAckRelease()
+				t.Fatal("Ack stayed parked")
+			}
+			total := int64(tc.calls * tc.perAck)
+			// The last Acks may sit under the frozen clock's threshold; the
+			// two-Ack floor leaves at most max(cap, 2 Acks) undelivered.
+			waitFor(t, 60*time.Second, func() bool { return recv.Load() >= total-int64(max(tc.capPos, 2*tc.perAck)) },
+				"positions were not delivered")
+
+			b := int64(tc.perAck * tc.size)
+			bound := int64(tc.calls)*b/max(capBytes-b, capBytes/2) + 2
+			src.ackMu.Lock()
+			requests, inFlightMax := int64(src.ackFlushRequests), src.ackFlushInFlightMax
+			src.ackMu.Unlock()
+			t.Logf("%d Acks: %d flush requests, %d store writes (bound %d)", tc.calls, requests, db.writes.Load(), bound)
+			if requests > bound {
+				t.Fatalf("%d flush-on-wait requests for %d Acks exceed the argued bound %d: a waiter whose cap is held by a write in flight must not request another flush", requests, tc.calls, bound)
+			}
+			is.True(inFlightMax <= 1) // never two requests, so none parks on the persister mutex
+			src.teardownFlushTimeout = 2 * time.Second
+			is.NoErr(src.Teardown(ctx))
+		})
+	}
+}
+
 // TestSource_AckBacklog200TablesLiveness: 14,266 B positions (200 Postgres
 // tables), 8,192-position Acks and the real persister at default thresholds
 // with a frozen clock. 100,000 positions must complete; the cap sits under one
@@ -448,7 +537,10 @@ func TestSource_AckBacklogBytesReturnToZero(t *testing.T) {
 func TestSource_AckBacklogBytesAccountingProperty(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		const capBytes, limit = 100, 12
-		s := &Source{ackBytesLimit: capBytes, ackBacklogLimit: limit}
+		s := &Source{ackBytesLimit: capBytes, ackBacklogLimit: limit, Instance: &Instance{}}
+		// A persister, so a parked admit reaches the flush path (the flush
+		// itself is a no-op: the model never registers a Persist).
+		s.Instance.Init(log.Nop(), frozenPersister(&inmemory.DB{}))
 		s.testAckAccountingErr = func(msg string) { rt.Fatalf("accounting drift: %s", msg) }
 		type unit struct {
 			seq     uint64
@@ -469,17 +561,20 @@ func TestSource_AckBacklogBytesAccountingProperty(t *testing.T) {
 			s.ackMu.Lock()
 			defer s.ackMu.Unlock()
 			var n int
-			var b, pend int64
+			var b, pend, unreq int64
 			for _, u := range held {
 				n += u.n
 				b += u.b
 				if !u.durable {
 					pend += u.b
+					if u.seq > s.ackFlushReqSeq {
+						unreq += u.b
+					}
 				}
 			}
-			if s.ackBacklog != n || s.ackBytes != b || s.ackPendingBytes != pend {
-				rt.Fatalf("counters (%d, %d, pending %d) != model (%d, %d, pending %d)",
-					s.ackBacklog, s.ackBytes, s.ackPendingBytes, n, b, pend)
+			if s.ackBacklog != n || s.ackBytes != b || s.ackPendingBytes != pend || s.ackUnrequestedBytes != unreq {
+				rt.Fatalf("counters (%d, %d, pending %d, unrequested %d) != model (%d, %d, pending %d, unrequested %d)",
+					s.ackBacklog, s.ackBytes, s.ackPendingBytes, s.ackUnrequestedBytes, n, b, pend, unreq)
 			}
 			if !relaxed {
 				if s.ackBacklog > max(limit, largestN) || s.ackBytes > max(capBytes, 2*largestB) {
@@ -502,7 +597,6 @@ func TestSource_AckBacklogBytesAccountingProperty(t *testing.T) {
 				s.ackPendingBytes += b
 				s.ackUnrequestedBytes += b
 				s.ackMu.Unlock()
-				s.ackRegisteredSeq.Store(seq)
 				held = append(held, unit{seq: seq, n: n, b: b})
 				largestN, largestB = max(largestN, n), max(largestB, b)
 			},
@@ -574,6 +668,7 @@ func TestSource_AckBacklogBytesAccountingProperty(t *testing.T) {
 			"": func(rt *rapid.T) { check() },
 		})
 
+		s.ackFlushWg.Wait()
 		// Drain: persist everything, deliver everything. Zero at the end.
 		if len(held) > 0 {
 			s.onPersistFlushed(held[len(held)-1].seq, nil)

@@ -161,14 +161,18 @@ type Source struct {
 	// covered yet: the units registered after ackFlushReqSeq. Guarded by ackMu.
 	ackPendingBytes     int64
 	ackUnrequestedBytes int64
-	// ackFlushReqSeq is ackRegisteredSeq at the last flush request.
+	// ackFlushReqSeq is nextAckSeq at the last flush request.
 	// ackFlushOutstanding is true while a requested Flush has not returned.
 	// Guarded by ackMu.
 	ackFlushReqSeq      uint64
 	ackFlushOutstanding bool
-	// ackRegisteredSeq is the seq of the latest Ack whose Persist returned nil,
-	// i.e. whose position is in the persister's batch. Stored after Persist.
-	ackRegisteredSeq atomic.Uint64
+	// ackFlushInFlight / ackFlushInFlightMax count flush-on-wait goroutines
+	// between start and Flush returning; tests assert the maximum is one.
+	ackFlushInFlight int
+	// ackFlushRequests counts flush-on-wait requests, for tests and the bound
+	// they assert: requests <= registered bytes / max(cap - Ack, cap/2).
+	ackFlushRequests    int
+	ackFlushInFlightMax int
 	// ackFlushWg tracks flush-on-wait goroutines; Teardown joins it.
 	ackFlushWg sync.WaitGroup
 	// ackAccountingErrLogged limits the accounting error log to once per
@@ -787,10 +791,6 @@ func (s *Source) Ack(ctx context.Context, p []opencdc.Position) error {
 	if err != nil {
 		return cerrors.Errorf("failed to persist source connector: %w", err)
 	}
-	// The position is now in the persister's batch, so a flush requested from
-	// here on covers it (flush-on-wait reads this marker).
-	s.ackRegisteredSeq.Store(seq)
-
 	return nil
 }
 
@@ -854,8 +854,16 @@ func (s *Source) onPersistFlushed(seq uint64, err error) {
 		// is safe, because it can only turn the flush condition from true to
 		// false.
 		s.ackPendingBytes -= pa.bytes
+		// Exact: a request sets ackFlushReqSeq to nextAckSeq, so every unit
+		// appended before it is on the requested side, and only a unit
+		// appended after it (seq > ackFlushReqSeq) is still in
+		// ackUnrequestedBytes. A would-be negative value is drift.
 		if pa.seq > s.ackFlushReqSeq {
-			s.ackUnrequestedBytes = max(s.ackUnrequestedBytes-pa.bytes, 0)
+			s.ackUnrequestedBytes -= pa.bytes
+			if s.ackUnrequestedBytes < 0 {
+				s.ackAccountingErrorLocked("unrequested bytes went below zero")
+				s.ackUnrequestedBytes = 0
+			}
 		}
 		if s.ackPendingBytes < 0 {
 			s.ackAccountingErrorLocked("pending bytes went below zero")
@@ -1600,9 +1608,15 @@ func (s *Source) requestAckFlushLocked(reason ackWaitReason, b, capBytes int64) 
 	if reason == ackWaitBytes && s.ackFlushOnWait() && !s.ackFlushOutstanding &&
 		s.ackUnrequestedBytes > 0 && s.ackUnrequestedBytes+b > max(capBytes, 2*b) &&
 		s.Instance != nil && s.Instance.persister != nil {
-		s.ackFlushReqSeq = s.ackRegisteredSeq.Load()
+		// nextAckSeq, not the registered seq: it matches zeroing
+		// ackUnrequestedBytes (every unit appended so far is now requested),
+		// which keeps that counter exact. A unit appended but not yet
+		// registered when Flush runs is covered by its own Persist arming
+		// the timer, as before.
+		s.ackFlushReqSeq = s.nextAckSeq
 		s.ackUnrequestedBytes = 0
 		s.ackFlushOutstanding = true
+		s.ackFlushRequests++
 		s.ackFlushWg.Add(1)
 		return true
 	}
@@ -1616,8 +1630,13 @@ func (s *Source) requestAckFlushLocked(reason ackWaitReason, b, capBytes int64) 
 // delivery.
 func (s *Source) flushOnWait() {
 	defer s.ackFlushWg.Done()
+	s.ackMu.Lock()
+	s.ackFlushInFlight++
+	s.ackFlushInFlightMax = max(s.ackFlushInFlightMax, s.ackFlushInFlight)
+	s.ackMu.Unlock()
 	s.Instance.persister.Flush(context.Background())
 	s.ackMu.Lock()
+	s.ackFlushInFlight--
 	s.ackFlushOutstanding = false
 	s.ackMu.Unlock()
 }
