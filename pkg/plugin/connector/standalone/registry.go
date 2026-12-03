@@ -70,6 +70,10 @@ type Registry struct {
 	// plugins stores plugin blueprints in a 2D map, first key is the plugin
 	// name, the second key is the plugin version
 	plugins map[string]map[string]blueprint
+	// protocolWarned holds the plugins (name@version) already warned about
+	// for negotiating a deprecated protocol, so the warning is logged once
+	// per plugin per process even across plugin directory reloads.
+	protocolWarned sync.Map
 	// m guards plugins from being concurrently accessed
 	m sync.RWMutex
 }
@@ -188,11 +192,12 @@ func (r *Registry) loadPlugins(ctx context.Context) map[string]map[string]bluepr
 
 		pluginPath := path.Join(r.pluginDir, dirEntry.Name())
 
-		specs, err := r.loadSpecifications(pluginPath)
+		specs, negotiated, err := r.loadSpecifications(pluginPath)
 		if err != nil {
 			warn(ctx, err, pluginPath)
 			continue
 		}
+		r.observeProtocol(ctx, specs.Name, specs.Version, pluginPath, negotiated)
 
 		versionMap := plugins[specs.Name]
 		if versionMap == nil {
@@ -240,7 +245,7 @@ func (r *Registry) loadPlugins(ctx context.Context) map[string]map[string]bluepr
 	return plugins
 }
 
-func (r *Registry) loadSpecifications(pluginPath string) (pconnector.Specification, error) {
+func (r *Registry) loadSpecifications(pluginPath string) (pconnector.Specification, int, error) {
 	// create dispenser without a logger to not spam logs on refresh
 	dispenser, err := NewDispenser(
 		zerolog.Nop(),
@@ -251,20 +256,20 @@ func (r *Registry) loadSpecifications(pluginPath string) (pconnector.Specificati
 		client.WithEnvVar(pconnector.EnvConduitConnectorID, "load-specifications"),
 	)
 	if err != nil {
-		return pconnector.Specification{}, cerrors.Errorf("failed to create connector dispenser: %w", err)
+		return pconnector.Specification{}, 0, cerrors.Errorf("failed to create connector dispenser: %w", err)
 	}
 
 	specPlugin, err := dispenser.DispenseSpecifier()
 	if err != nil {
-		return pconnector.Specification{}, cerrors.Errorf("failed to dispense connector specifier (tip: check if the file is a valid connector plugin binary and if you have permissions for running it): %w", err)
+		return pconnector.Specification{}, 0, cerrors.Errorf("failed to dispense connector specifier (tip: check if the file is a valid connector plugin binary and if you have permissions for running it): %w", err)
 	}
 
 	resp, err := specPlugin.Specify(context.Background(), pconnector.SpecifierSpecifyRequest{})
 	if err != nil {
-		return pconnector.Specification{}, cerrors.Errorf("failed to get connector specs: %w", err)
+		return pconnector.Specification{}, 0, cerrors.Errorf("failed to get connector specs: %w", err)
 	}
 
-	return resp.Specification, nil
+	return resp.Specification, dispenser.NegotiatedProtocolVersion(), nil
 }
 
 func (r *Registry) NewDispenser(logger log.CtxLogger, fullName plugin.FullName, cfg pconnector.PluginConfig) (connector.Dispenser, error) {
