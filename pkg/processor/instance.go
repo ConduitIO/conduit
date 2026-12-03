@@ -23,6 +23,7 @@ import (
 
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/inspector"
+	"github.com/conduitio/conduit/pkg/processor/panicguard"
 )
 
 const (
@@ -70,6 +71,23 @@ type Instance struct {
 	// CompareAndSwap to reserve it, which also makes the "refuse if already
 	// running" guard a single atomic test-and-set rather than a racy read+write.
 	running atomic.Bool
+	// teardownAbandoned is set while the engine has given up on a Teardown that
+	// has not returned (#3479); running stays true meanwhile. It only changes
+	// which error the running guards return.
+	teardownAbandoned atomic.Bool
+}
+
+// errRunning is the error for an operation refused because the instance is
+// running: ErrProcessorRunning, coded and naming the abandoned teardown when
+// that is why it is still running.
+func (i *Instance) errRunning(operation string) error {
+	// Invariant 7 / #3479: name the abandoned teardown, so the operator restarts
+	// the process instead of retrying.
+	// guard: processor-teardown-abandoned-coded tests=^TestService_AbandonedTeardown_
+	if i.teardownAbandoned.Load() {
+		return panicguard.TeardownAbandonedError(i.ID, operation, ErrProcessorRunning)
+	}
+	return ErrProcessorRunning
 }
 
 func (i *Instance) init(logger log.CtxLogger) {

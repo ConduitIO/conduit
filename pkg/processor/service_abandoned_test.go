@@ -1,0 +1,77 @@
+// Copyright © 2026 Meroxa, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package processor
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"github.com/conduitio/conduit-commons/database/inmemory"
+	sdk "github.com/conduitio/conduit-processor-sdk"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
+	"github.com/conduitio/conduit/pkg/foundation/log"
+	proc_mock "github.com/conduitio/conduit/pkg/plugin/processor/mock"
+	"github.com/conduitio/conduit/pkg/processor/panicguard"
+	"github.com/google/uuid"
+	"github.com/matryer/is"
+	"go.uber.org/mock/gomock"
+)
+
+func isAbandonedErr(err error) bool {
+	ce, ok := conduiterr.Get(err)
+	return ok && ce.Code.Reason() == panicguard.CodeProcessorTeardownAbandoned.Reason()
+}
+
+// After the engine abandons a processor's Teardown (#3479) the instance stays
+// running, and start, update and delete are refused with a coded error that
+// names the processor and still matches ErrProcessorRunning. They are allowed
+// again if the stuck Teardown ever returns.
+func TestService_AbandonedTeardown_RefusesStartUpdateDeleteWithCodedError(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	procType := "processor-type"
+	p := proc_mock.NewProcessor(gomock.NewController(t))
+	p.EXPECT().Teardown(gomock.Any()).Return(nil).AnyTimes()
+	registry := newPluginService(t, map[string]sdk.Processor{procType: p})
+	service := NewService(log.Nop(), &inmemory.DB{}, registry)
+
+	i, err := service.Create(ctx, uuid.NewString(), procType, Parent{}, Config{}, ProvisionTypeAPI, "cond")
+	is.NoErr(err)
+	rp, err := service.MakeRunnableProcessor(ctx, i)
+	is.NoErr(err)
+
+	// Plain running (no abandoned teardown): the uncoded sentinel, as before.
+	_, err = service.MakeRunnableProcessor(ctx, i)
+	is.True(cerrors.Is(err, ErrProcessorRunning))
+	is.True(!isAbandonedErr(err))
+
+	rp.MarkTeardownAbandoned()
+
+	_, err = service.MakeRunnableProcessor(ctx, i)
+	is.True(isAbandonedErr(err))
+	is.True(cerrors.Is(err, ErrProcessorRunning))
+	is.True(strings.Contains(err.Error(), i.ID))
+	_, err = service.Update(ctx, i.ID, procType, Config{})
+	is.True(isAbandonedErr(err))
+	is.True(cerrors.Is(err, ErrProcessorRunning))
+	err = service.Delete(ctx, i.ID)
+	is.True(isAbandonedErr(err))
+
+	// The stuck Teardown returns late: the processor is released.
+	is.NoErr(rp.Teardown(ctx))
+	is.NoErr(service.Delete(ctx, i.ID))
+}

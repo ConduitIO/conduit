@@ -47,11 +47,17 @@ var CodeProcessorTeardownTimeout = conduiterr.Register("processor.teardown_timeo
 //
 // On timeout it logs and returns a [CodeProcessorTeardownTimeout] error naming
 // procID. fn is NOT stopped (Go cannot): the goroutine stays blocked until fn
-// returns, if it ever does. That leak is bounded: one goroutine per hung
-// Teardown call, and Teardown is called once per processor per pipeline run. A
-// late result is discarded (the channel is buffered, so the goroutine never
+// returns, if it ever does. That leak is bounded because the callers fail
+// closed afterwards (see [CodeProcessorTeardownAbandoned]): the processor cannot
+// be restarted, updated, deleted or live-reconfigured while the Teardown is
+// stuck, so at most one goroutine leaks per processor until the process
+// restarts. A late result is discarded (the channel is buffered, so the goroutine never
 // blocks on delivery and exits as soon as fn does).
-func CallBounded(ctx context.Context, logger log.CtxLogger, procID, phase string, timeout time.Duration, fn func()) error {
+//
+// fn returns its result instead of writing a variable of the caller's: the
+// result travels only through CallBounded's internal channel, so an abandoned
+// fn that returns late cannot race with the caller (#3479 review).
+func CallBounded(ctx context.Context, logger log.CtxLogger, procID, phase string, timeout time.Duration, fn func() error) error {
 	if timeout <= 0 {
 		timeout = DefaultTeardownTimeout
 	}
@@ -62,7 +68,13 @@ func CallBounded(ctx context.Context, logger log.CtxLogger, procID, phase string
 	}
 
 	done := make(chan error, 1)
-	go func() { done <- Call(ctx, logger, procID, phase, fn) }()
+	go func() {
+		var fnErr error
+		if pErr := Call(ctx, logger, procID, phase, func() { fnErr = fn() }); pErr != nil {
+			fnErr = pErr
+		}
+		done <- fnErr
+	}()
 
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
@@ -93,4 +105,47 @@ func CallBounded(ctx context.Context, logger log.CtxLogger, procID, phase string
 		return ce
 	}
 	return res
+}
+
+// IsTeardownTimeout reports whether err is a [CodeProcessorTeardownTimeout]
+// error, i.e. a Teardown was abandoned and may still be running.
+func IsTeardownTimeout(err error) bool {
+	ce, ok := conduiterr.Get(err)
+	return ok && ce.Code.Reason() == CodeProcessorTeardownTimeout.Reason()
+}
+
+// CodeProcessorTeardownAbandoned is returned when an operation needs a
+// processor whose earlier Teardown was abandoned (see
+// [CodeProcessorTeardownTimeout]) and has not returned: starting, updating or
+// deleting it, or live-reconfiguring its node. Conduit fails closed because a
+// second plugin instance would run beside the stuck one, and a late Teardown
+// would run concurrently with its replacement. The only remedy is to restart
+// the Conduit process. If the stuck Teardown ever returns, the processor is
+// released and the refusal ends.
+var CodeProcessorTeardownAbandoned = conduiterr.Register("processor.teardown_abandoned", codes.FailedPrecondition)
+
+// TeardownAbandonedError builds the [CodeProcessorTeardownAbandoned] error for
+// processor procID and the operation that was refused. cause (may be nil) stays
+// reachable through errors.Is.
+func TeardownAbandonedError(procID, operation string, cause error) error {
+	ce := conduiterr.Wrap(CodeProcessorTeardownAbandoned, fmt.Sprintf(
+		"cannot %s processor %q: a previous Teardown of it was abandoned after a timeout and has not returned", operation, procID), cause)
+	ce.Suggestion = "restart the Conduit process; the stuck Teardown cannot be stopped from inside it. " +
+		"Fix or replace the processor first, or it will get stuck again. See docs/operations/processor-panic.md"
+	return ce
+}
+
+// TeardownAbandonMarker is implemented by processors that track an abandoned
+// Teardown (processor.RunnableProcessor), so the instance refuses start,
+// update and delete with [CodeProcessorTeardownAbandoned].
+type TeardownAbandonMarker interface {
+	MarkTeardownAbandoned()
+}
+
+// MarkTeardownAbandoned tells proc, if it implements [TeardownAbandonMarker],
+// that its Teardown was abandoned.
+func MarkTeardownAbandoned(proc any) {
+	if m, ok := proc.(TeardownAbandonMarker); ok {
+		m.MarkTeardownAbandoned()
+	}
 }

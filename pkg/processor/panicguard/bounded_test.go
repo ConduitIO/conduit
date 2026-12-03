@@ -28,14 +28,14 @@ import (
 func TestCallBounded_ReturnsFnResult(t *testing.T) {
 	is := is.New(t)
 	ran := false
-	err := CallBounded(context.Background(), log.Nop(), "p", PhaseTeardown, time.Second, func() { ran = true })
+	err := CallBounded(context.Background(), log.Nop(), "p", PhaseTeardown, time.Second, func() error { ran = true; return nil })
 	is.NoErr(err)
 	is.True(ran)
 }
 
 func TestCallBounded_PanicStillBecomesPanicError(t *testing.T) {
 	is := is.New(t)
-	err := CallBounded(context.Background(), log.Nop(), "p", PhaseTeardown, time.Second, func() { panic("boom") })
+	err := CallBounded(context.Background(), log.Nop(), "p", PhaseTeardown, time.Second, func() error { panic("boom") })
 	ce, ok := conduiterr.Get(err)
 	is.True(ok)
 	is.Equal(ce.Code.Reason(), CodeProcessorPanic.Reason())
@@ -49,7 +49,7 @@ func TestCallBounded_TimeoutReturnsCodedError(t *testing.T) {
 	defer close(block) // release the abandoned goroutine
 
 	start := time.Now()
-	err := CallBounded(context.Background(), log.Nop(), "stuck-proc", PhaseTeardown, 50*time.Millisecond, func() { <-block })
+	err := CallBounded(context.Background(), log.Nop(), "stuck-proc", PhaseTeardown, 50*time.Millisecond, func() error { <-block; return nil })
 
 	ce, ok := conduiterr.Get(err)
 	is.True(ok)
@@ -64,7 +64,7 @@ func TestCallBounded_CancelledCtxStillRunsFn(t *testing.T) {
 	is := is.New(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	err := CallBounded(ctx, log.Nop(), "p", PhaseTeardown, time.Second, func() { time.Sleep(20 * time.Millisecond) })
+	err := CallBounded(ctx, log.Nop(), "p", PhaseTeardown, time.Second, func() error { time.Sleep(20 * time.Millisecond); return nil })
 	is.NoErr(err)
 }
 
@@ -77,7 +77,22 @@ func TestCallBounded_CtxDeadlineShortensBound(t *testing.T) {
 	defer close(block)
 
 	start := time.Now()
-	err := CallBounded(ctx, log.Nop(), "p", PhaseTeardown, time.Minute, func() { <-block })
+	err := CallBounded(ctx, log.Nop(), "p", PhaseTeardown, time.Minute, func() error { <-block; return nil })
 	is.True(err != nil)
 	is.True(time.Since(start) < 5*time.Second)
+}
+
+// fn returning just after the bound must not race with the caller or surface:
+// the late result is discarded (run with -race).
+func TestCallBounded_LateReturnIsDiscardedWithoutRace(t *testing.T) {
+	is := is.New(t)
+	returned := make(chan struct{})
+	err := CallBounded(context.Background(), log.Nop(), "p", PhaseTeardown, 30*time.Millisecond, func() error {
+		time.Sleep(80 * time.Millisecond)
+		defer close(returned)
+		return context.Canceled
+	})
+	is.True(IsTeardownTimeout(err))
+	<-returned
+	time.Sleep(20 * time.Millisecond)
 }

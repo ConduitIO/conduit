@@ -6,7 +6,9 @@
 # Sorted; one name per line.
 classic-dlq-engine-fatal-code-degrades
 classic-processor-panic-nacks-and-stops
+classic-reconfigure-refused-after-abandoned-teardown
 classic-stop-releases-ack-waiters
+classic-teardown-abandoned-marked
 connector-close-skips-plugin-only-when-never-started
 connector-connector-checkstartable
 connector-delete-hook-before-record-removal
@@ -37,6 +39,7 @@ funnel-processor-panic-nacks-batch
 funnel-processor-panicked-refuses-more-records
 funnel-processor-teardown-bounded
 funnel-stop-drains-before-teardown
+funnel-teardown-abandoned-marked
 lifecycle-checkstartable-before-build
 lifecycle-dlq-drops-record-content
 lifecycle-poc-checkstartable-before-build
@@ -50,6 +53,7 @@ pipeline-nack-without-reason-fails-closed
 processor-panic-recovered
 processor-restore-no-overwrite
 processor-restore-no-store-write-in-txn
+processor-teardown-abandoned-coded
 processor-teardown-bounded
 source-ack-backlog-bound
 source-teardown-refuses-new-plugin-calls

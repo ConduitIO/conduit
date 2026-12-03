@@ -140,3 +140,42 @@ func TestWorker_ProcessorTeardownHang_StopAndCloseCompleteAndCloseRest(t *testin
 		t.Fatal("DLQ was not closed after the processor teardown timed out")
 	}
 }
+
+// markableLockProcessor records that the engine marked its Teardown abandoned.
+type markableLockProcessor struct {
+	lockPanicProcessor
+	marked chan struct{}
+}
+
+func (p *markableLockProcessor) MarkTeardownAbandoned() { close(p.marked) }
+
+// A timed-out Close marks the processor abandoned, so the instance refuses
+// restart/update/delete with a coded error rather than running a second plugin
+// beside the stuck one.
+func TestProcessorTask_Close_TimeoutMarksProcessorAbandoned(t *testing.T) {
+	is := is.New(t)
+	proc := &markableLockProcessor{marked: make(chan struct{})}
+	proc.mu.Lock()
+	task := NewProcessorTask("locky", proc, log.Test(t), NoOpProcessorMetrics{})
+	task.teardownTimeout = 50 * time.Millisecond
+
+	is.True(isCode(task.Close(context.Background()), panicguard.CodeProcessorTeardownTimeout.Reason()))
+	select {
+	case <-proc.marked:
+	default:
+		t.Fatal("processor was not marked abandoned after the Teardown timeout")
+	}
+}
+
+// Teardown returning just after the bound must not race with Close (-race).
+func TestProcessorTask_Close_LateTeardownNoRace(t *testing.T) {
+	is := is.New(t)
+	proc := &lockPanicProcessor{}
+	proc.mu.Lock()
+	task := NewProcessorTask("locky", proc, log.Test(t), NoOpProcessorMetrics{})
+	task.teardownTimeout = 30 * time.Millisecond
+
+	is.True(task.Close(context.Background()) != nil)
+	proc.mu.Unlock() // the abandoned Teardown now returns
+	time.Sleep(50 * time.Millisecond)
+}

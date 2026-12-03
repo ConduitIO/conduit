@@ -179,8 +179,21 @@ func (p *RunnableProcessor) Process(ctx context.Context, records []opencdc.Recor
 
 func (p *RunnableProcessor) Teardown(ctx context.Context) error {
 	err := p.proc.Teardown(ctx)
+	// Released only when Teardown returns: a Teardown abandoned by the engine
+	// (#3479) keeps the instance running, so a restart cannot run a second
+	// plugin beside it. If it does return late, the refusal ends here.
+	p.teardownAbandoned.Store(false)
 	p.running.Store(false)
 	return err
+}
+
+// MarkTeardownAbandoned records that the engine gave up waiting for this
+// processor's Teardown (panicguard.CodeProcessorTeardownTimeout). Until
+// Teardown returns, MakeRunnableProcessor, Update and Delete fail with
+// panicguard.CodeProcessorTeardownAbandoned instead of the plain
+// ErrProcessorRunning.
+func (p *RunnableProcessor) MarkTeardownAbandoned() {
+	p.teardownAbandoned.Store(true)
 }
 
 // TeardownForReconfigure tears down the processor plugin WITHOUT clearing the

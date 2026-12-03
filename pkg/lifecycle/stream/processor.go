@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/conduitio/conduit-commons/opencdc"
@@ -47,9 +48,14 @@ type ProcessorNode struct {
 	// lazy creation of wakeCh; Processor itself is never guarded because it is
 	// only ever read or swapped by the Run goroutine (applyPendingSwap runs there,
 	// at a record boundary), so there is no concurrent access to guard.
-	swapMu  sync.Mutex
-	pending *pendingSwap
-	wakeCh  chan struct{}
+	swapMu sync.Mutex
+	// teardownAbandoned is set when a Teardown of this node's processor was
+	// abandoned after its timeout (#3479). Reconfigure refuses from then on: each
+	// swap would leak another goroutine and the late Teardown would run beside
+	// the replacement.
+	teardownAbandoned atomic.Bool
+	pending           *pendingSwap
+	wakeCh            chan struct{}
 }
 
 // pendingSwap is a staged live-reconfigure request. done carries the outcome back
@@ -91,7 +97,6 @@ func (n *ProcessorNode) Run(ctx context.Context) error {
 	// (to mark the processor as not running)
 	defer func() {
 		n.logger.Debug(ctx).Msg("tearing down processor")
-		var tdErr error
 		// Invariant 7: bounded, so a Teardown that can never return (a processor
 		// that panicked holding a lock Teardown needs, #3479) cannot hang this
 		// node, and with it the pipeline's shutdown. The timeout is logged by
@@ -99,10 +104,19 @@ func (n *ProcessorNode) Run(ctx context.Context) error {
 		// TestProcessorNode_TeardownHungAfterPanic_*): this site has no
 		// observable effect of its own, because Run does not surface teardown
 		// errors, so it carries no marker of its own.
-		if pErr := panicguard.CallBounded(ctx, n.logger, n.ID(), panicguard.PhaseTeardown, n.TeardownTimeout, func() {
-			tdErr = n.Processor.Teardown(ctx)
-		}); pErr != nil {
-			tdErr = pErr
+		// proc is captured here, not read from n inside the closure: the closure
+		// may outlive Run.
+		proc := n.Processor
+		tdErr := panicguard.CallBounded(ctx, n.logger, n.ID(), panicguard.PhaseTeardown, n.TeardownTimeout, func() error {
+			return proc.Teardown(ctx)
+		})
+		if panicguard.IsTeardownTimeout(tdErr) {
+			// The instance stays marked running until the stuck Teardown
+			// returns: start/update/delete fail with a coded error instead of
+			// running a second plugin beside it.
+			// guard: classic-teardown-abandoned-marked tests=^TestProcessorNode_TeardownTimeout_MarksProcessorAbandoned$
+			panicguard.MarkTeardownAbandoned(proc)
+			n.teardownAbandoned.Store(true)
 		}
 		err = cerrors.LogOrReplace(err, tdErr, func() {
 			n.logger.Err(ctx, tdErr).Msg("could not tear down processor")
@@ -291,6 +305,11 @@ func (n *ProcessorNode) wake() chan struct{} {
 // a record boundary; during it, backpressure pauses the source, so no record is
 // lost and no position advances.
 func (n *ProcessorNode) Reconfigure(ctx context.Context, newProcessor Processor) error {
+	// Invariant 7 / #3479: fail closed while an abandoned Teardown may still run.
+	// guard: classic-reconfigure-refused-after-abandoned-teardown tests=^TestProcessorNode_Reconfigure_RefusedAfterAbandonedTeardown$
+	if n.teardownAbandoned.Load() {
+		return panicguard.TeardownAbandonedError(n.ID(), "live-reconfigure", nil)
+	}
 	done := make(chan error, 1)
 	wake := n.wake()
 
@@ -384,11 +403,13 @@ func (n *ProcessorNode) applyPendingSwap(ctx context.Context) {
 // teardownForReconfigureGuarded is teardownForReconfigure with a panic in the
 // processor's Teardown turned into an error (#3474).
 func (n *ProcessorNode) teardownForReconfigureGuarded(ctx context.Context, proc Processor) error {
-	var err error
-	if pErr := panicguard.CallBounded(ctx, n.logger, n.ID(), panicguard.PhaseTeardown, n.TeardownTimeout, func() {
-		err = teardownForReconfigure(ctx, proc)
-	}); pErr != nil {
-		return pErr
+	err := panicguard.CallBounded(ctx, n.logger, n.ID(), panicguard.PhaseTeardown, n.TeardownTimeout, func() error {
+		return teardownForReconfigure(ctx, proc)
+	})
+	if panicguard.IsTeardownTimeout(err) {
+		// No further reconfigure: see Reconfigure. The instance is not marked
+		// abandoned: it stays running through the other runnable of the swap.
+		n.teardownAbandoned.Store(true)
 	}
 	return err
 }

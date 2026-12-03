@@ -41,29 +41,39 @@ The error log line is `processor panicked, recovered at the processor node bound
 2. Report the bug to the processor's maintainers with the processor configuration and the failing record.
 3. Work around it until it is fixed: filter the record out with a processor condition, change the processor
    configuration, or replace the processor.
-4. Restart the pipeline. It gets a fresh processor. If the DLQ did not take the records, the same record is read again
+4. Restart the pipeline. It gets a fresh processor (unless the stop logged `processor.teardown_timeout`: then see the
+   next section and restart Conduit). If the DLQ did not take the records, the same record is read again
    and the processor panics again.
 
-## Shutdown logs `processor.teardown_timeout`
+## Shutdown logs `processor.teardown_timeout`, or start fails with `processor.teardown_abandoned`
 
 ### Symptom
 
 Stopping the pipeline logs `processor did not return in time, abandoning the call and continuing teardown` with the
-code `processor.teardown_timeout`, `processor_id` and `duration`, and the pipeline ends `Degraded` instead of stopped.
-Usually a `processor.panic` for the same processor came first (#3479).
+code `processor.teardown_timeout`, `processor_id` and `duration`. On a requested stop the pipeline ends `Stopped`
+with this error kept in its status; a pipeline that was already failing ends `Degraded`. Usually a `processor.panic`
+for the same processor came first (#3479).
+
+Afterwards, starting the pipeline, updating or deleting the processor, or reconfiguring it live fails with the code
+`processor.teardown_abandoned`, naming the processor. (Before it, the same refusal was the uncoded
+`processor already running`.)
 
 ### Diagnosis
 
 A processor that panics while holding a lock (or another resource) that its own `Teardown` needs can never finish
 `Teardown`. Conduit gives `Teardown` 10 seconds (less if the stop deadline is nearer), then abandons the call and
 tears down the rest of the pipeline, so the source still checkpoints and the destination and DLQ still close. The
-abandoned `Teardown` goroutine cannot be stopped: it stays blocked until the Conduit process exits. It costs one
-goroutine per stuck processor per pipeline run; a pipeline that keeps restarting on the same bug adds one each time.
+abandoned `Teardown` goroutine cannot be stopped: it stays blocked until the Conduit process exits.
+
+Conduit then refuses to use that processor again, on purpose: a restart would run a second plugin instance beside the
+stuck one, and a live reconfigure would run the old processor's late `Teardown` beside its replacement and leak one more
+goroutine each time. The refusal lasts until the stuck `Teardown` returns, which it normally never does.
 
 ### Remediation
 
-1. Fix or replace the processor, as for `processor.panic` above.
-2. Restart Conduit if the pipeline restarts repeatedly on the bug, to release the abandoned goroutines.
+1. Restart the Conduit process. Restarting the pipeline, or fixing the configuration, does not help: the processor
+   stays reserved by the stuck `Teardown` for the life of the process.
+2. Fix or replace the processor first, as for `processor.panic` above, or it gets stuck again.
 3. No records are lost: what was not acked replays on restart, as for `processor.panic`.
 
 ## Notes

@@ -92,17 +92,22 @@ func (t *ProcessorTask) Open(ctx context.Context) error {
 
 func (t *ProcessorTask) Close(ctx context.Context) error {
 	t.logger.Debug(ctx).Msg("tearing down processor")
-	var err error
 	// Invariant 7: bounded, so a Teardown that can never return (a processor that
 	// panicked holding a lock Teardown needs, #3479) does not stop Worker.Close
 	// from closing the tasks after this one (the destination flush) and the DLQ.
 	// guard: funnel-processor-teardown-bounded tests=^TestProcessorTask_Close_
-	if pErr := panicguard.CallBounded(ctx, t.logger, t.id, panicguard.PhaseTeardown, t.teardownTimeout, func() {
-		err = t.processor.Teardown(ctx)
-	}); pErr != nil {
-		return pErr
+	if err := panicguard.CallBounded(ctx, t.logger, t.id, panicguard.PhaseTeardown, t.teardownTimeout, func() error {
+		return t.processor.Teardown(ctx)
+	}); err != nil {
+		if panicguard.IsTeardownTimeout(err) {
+			// The instance stays marked running until the stuck Teardown
+			// returns: start/update/delete fail with a coded error.
+			// guard: funnel-teardown-abandoned-marked tests=^TestProcessorTask_Close_TimeoutMarksProcessorAbandoned$
+			panicguard.MarkTeardownAbandoned(t.processor)
+		}
+		return err
 	}
-	return err
+	return nil
 }
 
 // Do processes a batch of records using the processor plugin. It returns

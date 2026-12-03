@@ -160,7 +160,7 @@ func (s *Service) MakeRunnableProcessor(ctx context.Context, i *Instance) (*Runn
 	// subsequent build failure we release the reservation so the instance is not
 	// left wrongly marked running.
 	if !i.running.CompareAndSwap(false, true) {
-		return nil, ErrProcessorRunning
+		return nil, i.errRunning("start")
 	}
 
 	egressPolicy, err := s.resolveEgressPolicy(i)
@@ -279,7 +279,7 @@ func (s *Service) Update(ctx context.Context, id string, plugin string, cfg Conf
 	// exception is provisioning's live in-place reconfigure, which uses
 	// UpdateWhileRunning and immediately swaps the node to match.
 	if instance.running.Load() {
-		return nil, cerrors.Errorf("could not update processor instance (ID: %s): %w", id, ErrProcessorRunning)
+		return nil, cerrors.Errorf("could not update processor instance (ID: %s): %w", id, instance.errRunning("update"))
 	}
 
 	return s.updateConfig(ctx, instance, plugin, cfg)
@@ -331,7 +331,7 @@ func (s *Service) Delete(ctx context.Context, id string) error {
 	}
 
 	if instance.running.Load() {
-		return cerrors.Errorf("could not delete processor instance (ID: %s): %w", id, ErrProcessorRunning)
+		return cerrors.Errorf("could not delete processor instance (ID: %s): %w", id, instance.errRunning("delete"))
 	}
 
 	err = s.store.Delete(ctx, id)
