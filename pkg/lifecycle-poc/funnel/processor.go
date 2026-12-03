@@ -158,10 +158,12 @@ func (t *ProcessorTask) Do(ctx context.Context, b *Batch) error {
 	// so the whole call is nacked. The next Do call degrades the pipeline.
 	// guard: funnel-processor-panic-nacks-batch tests=^TestProcessorTask_Do_Panic
 	if panicErr != nil {
+		// Fail closed: an error without a code is still a reason to stop.
+		code := panicguard.CodeProcessorPanic
 		if ce, ok := conduiterr.Get(panicErr); ok {
-			code := ce.Code
-			t.unusable.Store(&code)
+			code = ce.Code
 		}
+		t.unusable.Store(&code)
 		recsOut = make([]sdk.ProcessedRecord, 0, len(recsIn))
 		for range recsIn {
 			recsOut = append(recsOut, sdk.ErrorRecord{Error: panicErr})

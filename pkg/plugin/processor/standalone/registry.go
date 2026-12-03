@@ -107,7 +107,18 @@ func NewRegistry(logger log.CtxLogger, pluginDir string, schemaService pprocutil
 
 	// Close-on-context-done is on so a guest that hangs inside Process can be
 	// terminated, not just abandoned (see wasmProcessor.processTimedOut).
-	runtime := newRuntime(ctx, true)
+	//
+	// Without it a guest in a CPU loop cannot be stopped and, because native guest
+	// code cannot be preempted, it blocks Go's stop-the-world: the first GC after
+	// it starts freezes the whole process, every pipeline included (measured in
+	// the review of #3487: runtime.GC() had not returned after 5m30s). DeVaris
+	// waived the 3x to 5x guest cost for this; do not "fix" it by turning this off.
+	closeOnDone := false //nolint:staticcheck // QF1007: the conditional assignment is the shape guardmut can mutate
+	// guard: live-runtime-close-on-done tests=^TestRegistry_LiveRuntime_TerminatesSpinningGuest$
+	if !closeOnDone {
+		closeOnDone = true
+	}
+	runtime := newRuntime(ctx, closeOnDone)
 	// TODO close runtime on shutdown
 
 	_, err := wasi_snapshot_preview1.Instantiate(ctx, runtime)

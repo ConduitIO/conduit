@@ -41,6 +41,7 @@ lifecycle-poc-waitpipeline-chain
 lifecycle-poc-waitpipeline-last
 lifecycle-waitpipeline-chain
 lifecycle-waitpipeline-last
+live-runtime-close-on-done
 processor-panic-recovered
 processor-restore-no-overwrite
 processor-restore-no-store-write-in-txn

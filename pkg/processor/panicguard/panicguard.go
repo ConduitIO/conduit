@@ -93,7 +93,16 @@ func recovered(ctx context.Context, logger log.CtxLogger, procID, phase string, 
 // error, so the configured DLQ policy applies, and the pipeline then stops
 // (Degraded): a guest that did not answer is in an unknown state and was
 // terminated, so the processor is not called again. Deadline exceeded: the
-// limit is a processor setting (sdk.process.timeout), not a bug in the engine.
+// limit is a processor setting, not a bug in the engine.
+//
+// The limit is the host-reserved processor setting sdk.process.timeout, a Go
+// duration greater than zero (default 5m, read by Conduit and not sent to the
+// guest; zero, negative or unparsable fails with processor.invalid_process_timeout).
+// It applies to standalone processors only. To stop a hung guest, Conduit runs
+// guests on a wazero runtime with close-on-context-done, which makes guest code
+// about 3x to 5x slower per Process call (waived by the maintainer in #3487).
+// Remedy for a slow but working guest: raise sdk.process.timeout. See
+// docs/operations/processor-timeout.md.
 var CodeProcessorTimeout = conduiterr.Register("processor.timeout", codes.DeadlineExceeded)
 
 // Unusable reports whether err says the processor that returned it must not be

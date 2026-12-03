@@ -136,14 +136,21 @@ this path.
 
 Why it is accepted:
 
+- **Without it #3001 is a process-wide freeze, not a leaked core.** Native guest code cannot be async-preempted, so a
+  guest in a loop blocks Go's stop-the-world. Measured in review on the compiler engine: `runtime.GC()` called while a
+  guest spun had not returned after 5m30s (the whole process frozen), and returned in 6 ms with close-on-done on. Even
+  a healthy guest without the checks delays every GC pause until its current call returns.
+- Review measurement through `wasmProcessor.Process` (M3 Max, load about 20): chaos batch 1: 112.9 us to 332.7 us (2.9x),
+  batch 100: 5.52 ms to 26.51 ms (4.8x); a JSON decode/set/encode guest batch 1: 209 us to 724 us (3.5x), batch 100:
+  15.4 ms to 71.0 ms (4.6x).
+
 - The alternative leaves #3001 open: a guest that is only abandoned keeps a core and a goroutine until Conduit exits, once
   per restart, and a pipeline that restarts on a hung processor (the arch v2 `Recovering` loop of #2997) accumulates
   them. That is a resource-exhaustion path on the data path, not a tuning matter.
 - Perf work on this tree is arch-v2 and fastest-safe-defaults; this is the safe default.
 - The interpreter engine (non-amd64/arm64 hosts) pays about 1%.
 
-Decision needed from DeVaris: this changes the throughput of every standalone processor. The two ways to soften it,
-below, were not taken without a decision.
+Waived by DeVaris (#3487): this changes the throughput of every standalone processor. Accepted by DeVaris as a waiver on #3487; there is no opt-out.
 
 ### Alternatives
 
@@ -151,12 +158,12 @@ below, were not taken without a decision.
    nacked, the pipeline degrades. Lost: the guest keeps its core and goroutine until the process exits, which is #3001
    unchanged, and each restart after a timeout leaks another. It also leaves the processor in the very state the timeout
    was meant to resolve.
-2. **Two runtimes, close-on-done opt-in per processor (`sdk.process.interruptible`).** Pays the cost only where chosen.
-   Lost: the safe behaviour would be off by default, so the default pipeline keeps the leak; it needs the module
-   compiled for both runtimes (or lazily), doubling load time and memory for the compiled module (a 19 to 25 MB guest
-   costs seconds and hundreds of MB to compile); and it adds a second public key whose meaning is "leak a core on a
-   hang". This is the first thing to build if the cost proves unacceptable, as an opt-out of the default (`false`), which
-   keeps the fail-safe default.
+2. **Per-processor opt-out (`close-on-done` off for a processor that asks).** Rejected, and not offered in any form. Without
+   close-on-done native guest code cannot be preempted by Go, so a guest in a loop blocks the runtime's stop-the-world:
+   the review measured `runtime.GC()` not returning after 5m30s with the guest spinning, against 6 ms with close-on-done
+   on. One pipeline's setting would freeze every pipeline, the API and the health checks. It would also need the module
+   compiled for two runtimes. If an opt-out is ever built it belongs in operator-level Conduit configuration, never in
+   pipeline config, and must state this effect. DeVaris waived the performance rule for always-on (#3487).
 3. **Move a stuck instance to its own runtime that can be closed.** A runtime without termination checks cannot
    interrupt native code in a loop, whatever it is closed from; the checks are compiled into the module, so a module
    compiled without them has none. Closing the runtime from another goroutine also races with the guest's host calls
