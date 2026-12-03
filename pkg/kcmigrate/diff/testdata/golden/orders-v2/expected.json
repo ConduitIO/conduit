@@ -110,12 +110,12 @@
           "suggestion": "this key decides where state or data lives: a new slot, consumer group, topic or subject restarts from scratch or orphans consumers; confirm it is intended and plan the cutover"
         },
         {
-          "key": "x.custom.setting",
+          "key": "\u003cunknown key #1\u003e",
           "kind": "added",
           "class": "behavior",
           "code": "kc.diff.behavior_changed",
-          "message": "x.custom.setting was added (value not shown; no rule data knows this key, so it is classified behavior)",
-          "configPath": "/config/x.custom.setting",
+          "message": "\u003cunknown key #1\u003e was added (value not shown; no rule data knows this key, so it is classified behavior)",
+          "configPath": "/config/\u003cunknown key #1\u003e",
           "origin": {
             "file": "orders.properties",
             "line": 11,
@@ -144,9 +144,9 @@
       {
         "code": "kc.lint.unknown_key",
         "severity": "warning",
-        "message": "x.custom.setting is not a setting of io.debezium.connector.postgresql.PostgresConnector that the rule data knows",
+        "message": "\u003cunknown key #1\u003e at orders.properties:11:1 is not a setting of io.debezium.connector.postgresql.PostgresConnector that the rule data knows",
         "connector": "orders",
-        "configPath": "/config/x.custom.setting",
+        "configPath": "/config/\u003cunknown key #1\u003e",
         "origin": {
           "file": "orders.properties",
           "line": 11,

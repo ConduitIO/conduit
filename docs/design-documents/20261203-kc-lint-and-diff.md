@@ -149,15 +149,20 @@ shape that excludes tokens is not on the list. Nothing redacts inside a URL; a U
 reported as added, removed or changed with no value. Adding a key is a code change with its shape and a test, never a
 data change.
 
-Key names. A key is printed only when it has the shape of a setting name (`lint.KeyShape`): lowercase letters,
-digits and `.` `_` `-`, at most 128 characters, no segment longer than 24 characters, no long segment that mixes in
-digits. A private key pasted into a `.properties` file without `\` continuations turns each base64 line into a key
-name, and fails the shape. Otherwise output says `<unprintable key #n>`, in findings, `configPath`, messages,
-suggestions, `--migration-blockers` and diff changes, with the file and line (numbers) kept. A JSON pointer in an origin
-that has an unprintable segment is dropped and the file and line stay. Parser errors quote member names and values from
-the input; `lint.ScrubError` replaces every quoted string and pointer segment that fails the shape, and keeps the code.
-The migration report's reason and fix texts name the connector and its keys, so for a connector with a non-printable
-name or key they are withheld.
+Key names. Unknown key names are never printed. A key name is printed only when it is, by exact name, a key the rule
+data lists for the connector's class, or for the worker or shared rules (`rules.Engine.ExactKey`,
+`ExactWorkerKey`), or an override (`producer.override.`, `consumer.override.`, `admin.override.`) of a standard Kafka
+client config from a fixed list (`pkg/kcmigrate/lint/clientconfigs.go`). Prefix and regex rules never count: a name that
+only a prefix rule claims is not exact. A name in the rule data came from the rule data, not from the input. There is no
+shape heuristic: a private key pasted without `\` continuations turns each base64 line into a key name, and a short
+password on a continuation line (`hunter2`) looks like any setting name, and no shape test tells them apart. Every other
+key is `<unknown key #n>`, with its file and line (numbers), in findings, `configPath`, messages, suggestions,
+`--migration-blockers`, diff changes, `--json` and MCP. The unknown-key finding still says that an unknown key exists at
+a file and line. A JSON pointer in an origin keeps only the structural member names (`config`, `info`, `name`, ...) and
+a known key; every other segment is `<not shown>`. Parser errors quote member names and values from the input;
+`lint.ScrubError` replaces every quoted string and pointer segment that is not a structural member name, and keeps the
+code. The migration report's reason and fix texts name the connector and its keys, so for a connector with a
+non-printable name or an unknown key they are withheld. Transform aliases are never printed.
 
 Names and classes. A connector name, a class and a transform alias are shape-checked the same way (`lint.DisplayName`,
 `lint.ShownClass`, `lint.ShownAlias`): a name outside the shape is shown as `connector in <file>`, a class as `<class not
@@ -229,11 +234,14 @@ lists them.
 
 ### Failure modes
 
-- Secret in output: `kc diff` fails closed on an exact-name allowlist with a shape per key, and key names, connector
-  names, classes and parser errors are shape-checked (_Printable values_); everything else prints no value or a
-  placeholder, in text, `--json`, `--fail-on` output and MCP. Tests plant credentials under unknown keys, under keys
-  covered by prefix rules, as key names (a PEM without continuations), as connector names and as token-shaped values
-  of allowlisted keys, and assert none reaches any output; the fuzzers plant canaries in the same places.
+- Secret in output: `kc diff` fails closed on an exact-name allowlist with a shape per key; key names print only when
+  the rule data knows them by exact name; connector names, classes and parser errors are shape-checked (_Printable
+  values_); everything else prints no value or a placeholder, in text, `--json`, `--fail-on` output and MCP. Tests plant
+  credentials under unknown keys, under keys covered by prefix rules, as key names (a PEM without continuations, a
+  short lowercase password such as `hunter2`), as connector names and as token-shaped values of allowlisted keys, and
+  assert none reaches any output; the fuzzers plant canaries in the same places, including short lowercase key names.
+- Open: a connector name is printed when it is a plain identifier, because a diff must say which connector changed. A
+  password used as a connector name would print.
 - Malformed or hostile input: parsing is the migration's parser and its input limits (1 MiB, 64 inputs, JSON depth);
   `FuzzLint` and `FuzzDiff` run the whole path.
 - Unknown class or key: lint says so (`class_unchecked`, `unknown_key`); diff classifies as `behavior`.

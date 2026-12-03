@@ -39,6 +39,10 @@
 //     user-supplied string that reaches a message is a worker's override
 //     policy class name, and only when it is not one of the four built-in
 //     policies.
+//   - Unknown key names are never printed. A key is named only when the rule
+//     data lists it by exact name for the connector's class (or the worker
+//     or shared rules), or is an override of a standard Kafka client config;
+//     every other key is "<unknown key #n>" with its file and line.
 //   - Determinism. Findings are ordered by connector (input order), then key
 //     origin, then rule code; no map order, clock or host reaches output.
 //   - Parsing is the migration's parsing: [kcmigrate.ParseConnectors] and

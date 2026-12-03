@@ -24,87 +24,66 @@ import (
 )
 
 // Key names are input too. A private key pasted into a .properties file
-// without line continuations turns every base64 line into a key name, so a
-// key name is printed only when it has the shape of a real Kafka Connect
-// setting name, and is otherwise replaced by a placeholder. Every place that
-// renders a key (findings, config paths, messages, suggestions, error
-// messages, origins) goes through [KeyLabel] or [SafeOrigin].
+// without line continuations turns every base64 line into a key name, and a
+// short password on a continuation line looks like a perfectly ordinary
+// setting name. No shape test can tell them apart, so none is used: a key name
+// is printed only when it is, by exact name, a key the rule data knows for the
+// connector's class (or the worker or shared rules), or a standard Kafka
+// client config under an override prefix. A name in the rule data came from
+// the rule data, not from the input. Every other key is "<unknown key #n>",
+// with its file and line, everywhere a key is rendered: findings, config
+// paths, messages, suggestions, origins, parser errors, --migration-blockers,
+// diff changes, --json and MCP.
 
-const (
-	maxKeyLen     = 128
-	maxSegmentLen = 24
-)
-
-var segmentSplit = regexp.MustCompile(`[._-]+`)
-
-// KeyShape reports whether key looks like a setting name: lowercase letters,
-// digits and . _ - only, at most 128 characters, no segment (a run between
-// separators) longer than 24 characters, and no long segment that mixes in
-// several digits, which is what a hex or base64 run looks like. A base64
-// segment of 40 or more characters fails on any of these.
-func KeyShape(key string) bool {
-	if key == "" || len(key) > maxKeyLen {
-		return false
-	}
-	for _, c := range key {
-		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '.' && c != '_' && c != '-' {
-			return false
-		}
-	}
-	for _, seg := range segmentSplit.Split(key, -1) {
-		if len(seg) > maxSegmentLen {
-			return false
-		}
-		if len(seg) >= 12 && digits(seg) >= 3 {
-			return false
-		}
-	}
-	return true
-}
-
-func digits(s string) int {
-	n := 0
-	for _, c := range s {
-		if c >= '0' && c <= '9' {
-			n++
-		}
-	}
-	return n
-}
-
-// KeyLabel is key as output shows it: the key when it has the shape of a
-// setting name, else a placeholder carrying n, a number the caller keeps
-// stable within one run (the key's position, or a counter).
-func KeyLabel(key string, n int) string {
-	if KeyShape(key) {
+// KeyLabel is key as output shows it: the key when known (the caller decided,
+// from the rule data), else a placeholder carrying n, a number the caller
+// keeps stable within one run.
+func KeyLabel(known bool, key string, n int) string {
+	if known {
 		return key
 	}
-	return fmt.Sprintf("<unprintable key #%d>", n)
+	return fmt.Sprintf("<unknown key #%d>", n)
 }
 
-// SafeOrigin returns o without its JSON pointer when any segment of the
-// pointer is not a setting-shaped name: the pointer ends in a config key, and
-// in a REST export it starts with a connector name. The file and the line
-// and column (which are numbers) stay.
-func SafeOrigin(o kcmigrate.Origin) kcmigrate.Origin {
+// structural are the JSON member names of the connector wrapper forms and the
+// REST export. They are the only names a location or an error message keeps
+// besides a known key.
+var structural = map[string]bool{
+	"config": true, "info": true, "status": true, "tasks": true, "name": true, "type": true, "initial_state": true,
+}
+
+// SafeOrigin returns o with every segment of its JSON pointer that is not a
+// structural member name, or knownKey, replaced by "<not shown>": the pointer
+// ends in a config key, and in a REST export it starts with a connector name.
+// The file, line and column stay. knownKey is the key's name when the rule
+// data knows it, else "".
+func SafeOrigin(o kcmigrate.Origin, knownKey string) kcmigrate.Origin {
 	if o.Pointer == "" {
 		return o
 	}
-	for _, seg := range strings.Split(strings.TrimPrefix(o.Pointer, "/"), "/") {
-		seg = strings.ReplaceAll(strings.ReplaceAll(seg, "~1", "/"), "~0", "~")
-		if !KeyShape(seg) {
-			o.Pointer = ""
-			return o
+	o.Pointer = scrubPointer(o.Pointer, knownKey)
+	return o
+}
+
+func scrubPointer(ptr, knownKey string) string {
+	segs := strings.Split(ptr, "/")
+	for i, s := range segs {
+		if s == "" {
+			continue
+		}
+		u := strings.ReplaceAll(strings.ReplaceAll(s, "~1", "/"), "~0", "~")
+		if !structural[u] && (knownKey == "" || u != knownKey) {
+			segs[i] = "<not shown>"
 		}
 	}
-	return o
+	return strings.Join(segs, "/")
 }
 
 // ScrubError makes an error from the input parsers safe to print. Their
 // messages quote member names and values from the input and their locations
 // are JSON pointers that end in a key, so every quoted string that is not a
-// setting-shaped name becomes <not shown>, and so does every pointer segment
-// that is not. The code, and so the exit code, are unchanged.
+// structural member name becomes <not shown>, and so does every such pointer
+// segment. The code, and so the exit code, are unchanged.
 func ScrubError(err error) error {
 	ce, ok := conduiterr.Get(err)
 	if !ok {
@@ -116,8 +95,7 @@ func ScrubError(err error) error {
 	prefixed := loc != "" && body != msg
 	out := *ce
 	out.Message = quoted.ReplaceAllStringFunc(body, func(q string) string {
-		inner := q[1 : len(q)-1]
-		if KeyShape(inner) {
+		if structural[q[1:len(q)-1]] {
 			return q
 		}
 		return `"<not shown>"`
@@ -131,22 +109,29 @@ func ScrubError(err error) error {
 
 var quoted = regexp.MustCompile(`"(?:[^"\\]|\\.)*"`)
 
-// scrubLocation keeps the file part of "file#/pointer" and drops the pointer
-// segments that are not setting-shaped.
+// scrubLocation keeps the file part of "file#/pointer" and scrubs the pointer.
 func scrubLocation(loc string) string {
 	file, ptr, ok := strings.Cut(loc, "#")
 	if !ok {
 		return loc
 	}
-	segs := strings.Split(ptr, "/")
-	for i, s := range segs {
-		if s == "" {
-			continue
-		}
-		u := strings.ReplaceAll(strings.ReplaceAll(s, "~1", "/"), "~0", "~")
-		if !KeyShape(u) {
-			segs[i] = "<not shown>"
+	return file + "#" + scrubPointer(ptr, "")
+}
+
+// Plain-name limits, used by [DisplayName] and [ShownClass] for connector and
+// class names, which (unlike keys) have no list to be checked against.
+const (
+	maxSegmentLen = 24
+)
+
+var segmentSplit = regexp.MustCompile(`[._-]+`)
+
+func digits(s string) int {
+	n := 0
+	for _, c := range s {
+		if c >= '0' && c <= '9' {
+			n++
 		}
 	}
-	return file + "#" + strings.Join(segs, "/")
+	return n
 }

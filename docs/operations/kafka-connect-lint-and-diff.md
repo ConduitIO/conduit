@@ -86,10 +86,14 @@ every shape. Every other key is reported as added, removed or changed with no va
 data knows: a prefix such as `transforms.` or `producer.override.` covers keys that hold credentials. The full list is
 in the design doc.
 
-Key names are checked too. A key that does not look like a setting name (lowercase letters, digits, `.` `_` `-`, short
-segments) is shown as `<unprintable key #n>` with its file and line, in `kc lint` and `kc diff`, text, `--json` and MCP.
-This is what a private key pasted without `\` continuation lines looks like. Connector names, class names and parser
-errors that would echo input are replaced the same way. Output is the same in `--fail-on` runs.
+Unknown key names are never printed, in `kc lint` or `kc diff`, text, `--json` and MCP. A key name is shown only when
+it is, by exact name, a setting the migration rule data knows for the connector's class (or the worker or shared rules),
+or an override of a standard Kafka client config such as `producer.override.linger.ms`. Any other key is shown as
+`<unknown key #n>` with its file and line; the unknown-key finding still says an unknown key exists there. This covers a
+typo, a private key pasted without `\` continuation lines, and a password on a continuation line, which are
+indistinguishable by shape. Keys known only through a prefix rule (`transforms.*`, `value.converter.*`) show as
+`<unknown key #n>` too. Connector names and classes that would echo input and parser errors are replaced the same way.
+Output is the same in `--fail-on` runs.
 
 `--fail-on identity|behavior|any` makes the command a CI check (exit 2); without it a diff is a report and exits 0. The
 result also lists the lint findings the change introduced, resolved or left alone.

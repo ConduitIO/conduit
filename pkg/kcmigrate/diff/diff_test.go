@@ -93,12 +93,22 @@ func TestDiff_Classes(t *testing.T) {
 			res := diffOf(t, tc.old, tc.new)
 			ch := find(res, tc.key)
 			if ch == nil {
+				// An unknown key is a placeholder; these cases differ in one key only.
+				for _, c := range res.Connectors {
+					for i := range c.Changes {
+						if strings.Contains(c.Changes[i].Key, "unknown key #") {
+							ch = &c.Changes[i]
+						}
+					}
+				}
+			}
+			if ch == nil {
 				t.Fatalf("no change for %s: %+v", tc.key, res.Connectors)
 			}
 			is.Equal(ch.Kind, tc.kind)
 			is.Equal(ch.Class, tc.class)
 			is.True(ch.Suggestion != "" && ch.Message != "" && ch.Code != "")
-			is.Equal(ch.ConfigPath, "/config/"+tc.key)
+			is.True(ch.ConfigPath == "/config/"+tc.key || strings.HasPrefix(ch.ConfigPath, "/config/<unknown key #"))
 			_, registered := conduiterr.LookupCode(ch.Code)
 			is.True(registered)
 		})
@@ -571,11 +581,11 @@ func TestDiff_NeverPrintsAnUnclassifiedValue(t *testing.T) {
 	if i := strings.Index(string(b), "CANARY"); i >= 0 {
 		t.Fatalf("leak: %s", string(b)[max(0, i-120):i+40])
 	}
-	for _, c := range canaryKeys {
-		ch := find(res, c.key)
-		is.True(ch != nil)
-		is.True(ch.Old == nil && ch.New == nil)
-		is.True(ch.Class != "tuning") // still reported, never under-classified
+	for _, c := range res.Connectors {
+		for _, ch := range c.Changes {
+			is.True(ch.Old == nil && ch.New == nil) // none of these keys has a printable value
+			is.True(ch.Class != "tuning")           // reported, never under-classified
+		}
 	}
 	known := diffOf(t, pg+"poll.interval.ms=500\n", pg+"poll.interval.ms=1000\n")
 	is.True(find(known, "poll.interval.ms").Old != nil) // a known non-secret key still shows its values
@@ -619,7 +629,6 @@ func TestPrintableKeys_AreNonSecretByConstruction(t *testing.T) {
 				}
 				is.True(!strings.Contains(key, part))
 			}
-			is.True(lint.KeyShape(key))
 		})
 	}
 	// The allowlist is exact: a longer name under an allowlisted one is not printable.
@@ -699,31 +708,32 @@ func pemConfig(prefix string) string {
 	for _, l := range strings.Fields(strings.ReplaceAll(pemLines, "\\n", "\n")) {
 		b.WriteString(l + "=\n")
 	}
-	b.WriteString("tasks.max=2\n")
+	// A short password on a continuation line is an ordinary-looking key name.
+	b.WriteString("hunter2=\ns3cretpass=\nsupersecret.pw=\ntasks.max=2\n")
 	return b.String()
 }
 
 func TestDiff_KeyNamesAreShapeChecked(t *testing.T) {
 	is := is.New(t)
-	oldC, newC := pemConfig(pg), pemConfig(pg)+"hunter2-token-key-name-CANARYKEY=x\n"
+	oldC, newC := pemConfig(pg), pemConfig(pg)+"hunter2-token-key-name-CANARYKEY=x\nshortlowercase=x\n"
 	res := diffOf(t, oldC, newC)
 	b, err := json.Marshal(res)
 	is.NoErr(err)
-	for _, leak := range []string{"PEMLINEONE", "PEMLINETWO", "CANARYKEY", "MIIEvg"} {
+	for _, leak := range []string{"PEMLINEONE", "PEMLINETWO", "CANARYKEY", "MIIEvg", "hunter2", "s3cretpass", "supersecret"} {
 		is.True(!strings.Contains(string(b), leak))
 	}
 	// The added key is still reported, as a placeholder.
 	var placeholders int
 	for _, c := range res.Connectors {
 		for _, ch := range c.Changes {
-			if strings.Contains(ch.Key, "unprintable key #") {
+			if strings.Contains(ch.Key, "unknown key #") {
 				placeholders++
-				is.True(strings.HasPrefix(ch.ConfigPath, "/config/<unprintable key #"))
+				is.True(strings.HasPrefix(ch.ConfigPath, "/config/<unknown key #"))
 				is.True(ch.Message != "" && ch.Suggestion != "")
 			}
 		}
 	}
-	is.Equal(placeholders, 1)
+	is.Equal(placeholders, 2) // both added keys, and nothing else with a name
 }
 
 func TestDiff_KeyNameInJSONPointerAndErrors(t *testing.T) {

@@ -431,7 +431,7 @@ func TestKeyNamesAreNeverPrinted(t *testing.T) {
 	is := is.New(t)
 	dir := t.TempDir()
 	pem := "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkPEMLINE"
-	conn := pg + pem + "=\nproducer.override." + pem + "2=1\n"
+	conn := pg + pem + "=\nproducer.override." + pem + "2=1\nhunter2=\ns3cretpass=x\n"
 	o := write(t, dir, "o.properties", pg+pem+"=\n")
 	n := write(t, dir, "n.properties", conn)
 	js := write(t, dir, "c.json", `{"name":"orders","config":{"connector.class":"x","`+pem+`3":"v"}}`)
@@ -441,12 +441,12 @@ func TestKeyNamesAreNeverPrinted(t *testing.T) {
 		{n}, {n, "--json"}, {n, "--migration-blockers", "--json"}, {js, "--json"}, {n, "--worker", w, "--json"}, {bad, "--json"},
 	} {
 		out := lintRun(t, "", args...).stdout
-		is.True(!strings.Contains(out, "PEMLINE") && !strings.Contains(out, "MIIEvg"))
+		is.True(!strings.Contains(out, "PEMLINE") && !strings.Contains(out, "MIIEvg") && !strings.Contains(out, "hunter2") && !strings.Contains(out, "s3cretpass"))
 	}
 	for _, args := range [][]string{{o, n}, {o, n, "--json"}, {o, n, "--json", "--fail-on", "any"}, {js, js, "--json"}, {o, bad, "--json"}} {
 		out := diffRun(t, args...).stdout
-		is.True(!strings.Contains(out, "PEMLINE") && !strings.Contains(out, "MIIEvg"))
+		is.True(!strings.Contains(out, "PEMLINE") && !strings.Contains(out, "MIIEvg") && !strings.Contains(out, "hunter2") && !strings.Contains(out, "s3cretpass"))
 	}
 	r := diffRun(t, o, n, "--json")
-	is.True(strings.Contains(r.stdout, "unprintable key #")) // reported, as a placeholder
+	is.True(strings.Contains(r.stdout, "unknown key #")) // reported, as a placeholder
 }

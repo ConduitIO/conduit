@@ -78,11 +78,11 @@ func TestLint_Rules(t *testing.T) {
 		{name: "empty secret is not a leak", conn: pgBase + "database.password=\n", code: "kc.lint.plaintext_secret", absent: true},
 		{name: "known non-secret key ending in key", conn: pgBase + "message.key.columns=public.orders:id\n", code: "kc.lint.plaintext_secret", absent: true},
 		{name: "secret in a producer override", conn: pgBase + "producer.override.sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required password=\"x\";\n", sev: SeverityError, code: "kc.lint.plaintext_secret", path: "/config/producer.override.sasl.jaas.config"},
-		{name: "passphrase is a secret name", conn: pgBase + "x.keystore.passphrase=pw\n", sev: SeverityError, code: "kc.lint.plaintext_secret", path: "/config/x.keystore.passphrase"},
-		{name: "secret in a URL's userinfo", conn: pgBase + "x.url=https://svc:pw@host/\n", sev: SeverityError, code: "kc.lint.plaintext_secret", path: "/config/x.url"},
-		{name: "secret in a password parameter", conn: pgBase + "connection.url=jdbc:postgresql://h/db?user=u&password=pw\n", sev: SeverityError, code: "kc.lint.plaintext_secret", path: "/config/connection.url"},
+		{name: "passphrase is a secret name", conn: pgBase + "x.keystore.passphrase=pw\n", sev: SeverityError, code: "kc.lint.plaintext_secret"},
+		{name: "secret in a URL's userinfo", conn: pgBase + "x.url=https://svc:pw@host/\n", sev: SeverityError, code: "kc.lint.plaintext_secret"},
+		{name: "secret in a password parameter", conn: pgBase + "connection.url=jdbc:postgresql://h/db?user=u&password=pw\n", sev: SeverityError, code: "kc.lint.plaintext_secret"},
 		{name: "URL without a secret", conn: pgBase + "x.url=https://host/path\n", code: "kc.lint.plaintext_secret", absent: true},
-		{name: "unknown key", conn: pgBase + "tasks.maxx=1\n", sev: SeverityWarning, code: "kc.lint.unknown_key", path: "/config/tasks.maxx"},
+		{name: "unknown key", conn: pgBase + "tasks.maxx=1\n", sev: SeverityWarning, code: "kc.lint.unknown_key"},
 		{name: "known key is not unknown", conn: pgBase + "tasks.max=1\n", code: "kc.lint.unknown_key", absent: true},
 		{name: "deprecated key", conn: pgBase + "database.server.name=orders\n", sev: SeverityWarning, code: "kc.lint.deprecated_key", path: "/config/database.server.name"},
 		{name: "duplicate key flags the earlier one", conn: pgBase + "tasks.max=1\ntasks.max=1\n", sev: SeverityWarning, code: "kc.lint.duplicate_key", path: "/config/tasks.max"},
@@ -90,7 +90,7 @@ func TestLint_Rules(t *testing.T) {
 		{name: "errors all with dlq", conn: "name=s\nconnector.class=io.confluent.connect.s3.S3SinkConnector\ntopics=t\nerrors.tolerance=all\nerrors.deadletterqueue.topic.name=dlq\n", code: "kc.lint.errors_all_without_dlq", absent: true},
 		{name: "errors all on a source is not a sink rule", conn: pgBase + "errors.tolerance=all\n", code: "kc.lint.errors_all_without_dlq", absent: true},
 		{name: "errors all on an unknown sink class by topics", conn: "name=s\nconnector.class=com.example.Sink\ntopics=t\nerrors.tolerance=all\n", sev: SeverityError, code: "kc.lint.errors_all_without_dlq", path: "/config/errors.tolerance"},
-		{name: "dlq without replication factor", conn: "name=s\nconnector.class=com.example.Sink\ntopics=t\nerrors.deadletterqueue.topic.name=dlq\n", sev: SeverityWarning, code: "kc.lint.dlq_replication", path: "/config/errors.deadletterqueue.topic.name"},
+		{name: "dlq without replication factor", conn: "name=s\nconnector.class=com.example.Sink\ntopics=t\nerrors.deadletterqueue.topic.name=dlq\n", sev: SeverityWarning, code: "kc.lint.dlq_replication"},
 		{name: "tasks.max above one on debezium", conn: pgBase + "tasks.max=4\n", sev: SeverityWarning, code: "kc.lint.tasks_max_exceeds_source_limit", path: "/config/tasks.max"},
 		{name: "tasks.max one on debezium", conn: pgBase + "tasks.max=1\n", code: "kc.lint.tasks_max_exceeds_source_limit", absent: true},
 		{name: "slot drop on stop", conn: pgBase + "slot.drop.on.stop=true\n", sev: SeverityWarning, code: "kc.lint.postgres_slot_drop_on_stop", path: "/config/slot.drop.on.stop"},
@@ -99,7 +99,7 @@ func TestLint_Rules(t *testing.T) {
 		{name: "flush.lsn.source false", conn: pgBase + "flush.lsn.source=false\n", sev: SeverityWarning, code: "kc.lint.postgres_lsn_flush_mode", path: "/config/flush.lsn.source"},
 		{name: "lsn flush mode connector", conn: pgBase + "lsn.flush.mode=connector\n", code: "kc.lint.postgres_lsn_flush_mode", absent: true},
 		{name: "event processing skip", conn: pgBase + "event.processing.failure.handling.mode=skip\n", sev: SeverityWarning, code: "kc.lint.dbz_event_processing_drops", path: "/config/event.processing.failure.handling.mode"},
-		{name: "json schemas enabled", conn: "name=s\nconnector.class=com.example.Sink\nvalue.converter=org.apache.kafka.connect.json.JsonConverter\nvalue.converter.schemas.enable=true\n", sev: SeverityInfo, code: "kc.lint.json_schemas_enabled", path: "/config/value.converter.schemas.enable"},
+		{name: "json schemas enabled", conn: "name=s\nconnector.class=com.example.Sink\nvalue.converter=org.apache.kafka.connect.json.JsonConverter\nvalue.converter.schemas.enable=true\n", sev: SeverityInfo, code: "kc.lint.json_schemas_enabled"},
 		{name: "unchecked class", conn: "name=s\nconnector.class=com.example.Sink\nx=1\n", sev: SeverityInfo, code: "kc.lint.class_unchecked", path: "/config/connector.class"},
 		{name: "unchecked class gives no unknown key", conn: "name=s\nconnector.class=com.example.Sink\nx=1\n", code: "kc.lint.unknown_key", absent: true},
 
@@ -387,22 +387,27 @@ func TestLint_NeverEchoesAnUnsafeNameOrClass(t *testing.T) {
 	is.True(len(res.Findings) > 0)
 }
 
-func TestKeyShape(t *testing.T) {
+func TestPrintableKey(t *testing.T) {
 	is := is.New(t)
-	for _, k := range []string{"tasks.max", "producer.override.ssl.keystore.key", "errors.deadletterqueue.topic.name", "a-b_c.d1"} {
-		is.True(KeyShape(k))
+	eng := engine(t)
+	exact := func(k string) bool { return eng.ExactKey("io.debezium.connector.postgresql.PostgresConnector", k) }
+	for _, k := range []string{"tasks.max", "database.password", "slot.name", "producer.override.acks", "producer.override.linger.ms", "consumer.override.max.poll.records"} {
+		is.True(PrintableKey(exact, k)) // an exact rule-data name, or an override of a standard client config
 	}
 	for _, k := range []string{
-		"", "Tasks.max", "a b", "a=b", "a/b", "a+b", "a:b",
-		"MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC", // base64
-		"miievgibadanbgkqhkig9w0baqefaascbkgwggskagearoibaqc", // base64 lowercased, one 50-char segment
-		"3a7bd3e2360a3d29eea436fcf",                           // hex run
-		"a." + strings.Repeat("b", 25),                        // 25-char segment
-		strings.Repeat("a.", 70),                              // too long
-		"abcdefghij1k2l3m4n.x",                                // long and digit-mixed
+		"hunter2", "s3cretpass", "correct.horse", "password", // short, lowercase, setting-shaped: still unknown
+		"tasks.maxx", "producer.override.hunter2", "producer.override.", "transforms.x.type", // a prefix rule alone is not exact
+		"MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC", "", "tasks.max ", "Tasks.max",
 	} {
-		is.True(!KeyShape(k))
+		is.True(!PrintableKey(exact, k))
 	}
+	// The class matters: a Debezium key is not known for an unknown class.
+	none := func(k string) bool { return eng.ExactKey("com.example.Unknown", k) }
+	is.True(!PrintableKey(none, "slot.name"))
+	is.True(PrintableKey(none, "tasks.max")) // the shared rules apply to every class
+	// Worker keys.
+	is.True(eng.ExactWorkerKey("bootstrap.servers"))
+	is.True(!eng.ExactWorkerKey("hunter2"))
 }
 
 // A key name that is a pasted PEM line, a token or anything else without a
@@ -411,7 +416,7 @@ func TestKeyShape(t *testing.T) {
 func TestLint_KeyNamesAreShapeChecked(t *testing.T) {
 	is := is.New(t)
 	const pem = "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkPEMLINE"
-	conn := pgBase + pem + "=\nproducer.override." + pem + "=1\n" + pem + "2=\ndatabase.password=" + pem + "\n"
+	conn := pgBase + pem + "=\nproducer.override." + pem + "=1\n" + pem + "2=\ndatabase.password=" + pem + "\nhunter2=\ns3cretpass=x\nproducer.override.hunter2=1\n"
 	w := props("worker.properties", pem+"WORKER=1\nconnector.client.config.override.policy=Allowlist\nconnector.client.config.override.allowlist="+pem+"ALLOW,client.id\n")
 	preview := func(_ context.Context, _ []kcmigrate.Input, _ *kcmigrate.Input, _ kcmigrate.Format) (*kcmigrate.Report, error) {
 		return &kcmigrate.Report{Connectors: []kcmigrate.ReportConnector{{
@@ -426,9 +431,10 @@ func TestLint_KeyNamesAreShapeChecked(t *testing.T) {
 	is.NoErr(err)
 	is.True(!strings.Contains(string(b), "PEMLINE")) // the key, its prefixed form, a worker key, an allowlist entry
 	is.True(!strings.Contains(string(b), "MIIEvg"))
+	is.True(!strings.Contains(string(b), "hunter2") && !strings.Contains(string(b), "s3cretpass"))
 	n := 0
 	for _, f := range res.Findings {
-		if strings.Contains(f.ConfigPath, "<unprintable key #") {
+		if strings.Contains(f.ConfigPath, "<unknown key #") {
 			n++
 		}
 	}

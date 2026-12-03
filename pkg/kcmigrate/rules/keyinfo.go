@@ -72,3 +72,29 @@ func keyInfo(home *File, r *Rule) KeyInfo {
 	}
 	return info
 }
+
+// ExactKey reports whether key is, by exact name, a key the rule data lists
+// for a connector of the given class: in the class's file or in the shared
+// file. Prefix and regex rules never count, so a name that only a prefix rule
+// claims (anything after producer.override., transforms.) is not exact. It is
+// what decides that a key name from the input is safe to print: a name that
+// is in the rule data came from the rule data, not from the input.
+func (e *Engine) ExactKey(class, key string) bool {
+	if f := e.classes[class]; f != nil {
+		if _, ok := f.exact[key]; ok {
+			return true
+		}
+	}
+	return e.shared != nil && hasExact(e.shared, key)
+}
+
+// ExactWorkerKey is ExactKey for a worker properties file: the worker file or
+// the shared file, exact names only.
+func (e *Engine) ExactWorkerKey(key string) bool {
+	return e.worker != nil && hasExact(e.worker, key) || e.shared != nil && hasExact(e.shared, key)
+}
+
+func hasExact(f *File, key string) bool {
+	_, ok := f.exact[key]
+	return ok
+}

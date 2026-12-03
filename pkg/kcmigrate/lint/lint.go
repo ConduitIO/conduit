@@ -328,8 +328,11 @@ type run struct {
 	engine   *rules.Engine
 	worker   *workerCtx
 	findings []found
-	// ords numbers the unprintable keys of the run, by where they are.
+	// ords numbers the unknown keys of the run, by where they are.
 	ords map[kcmigrate.Origin]int
+	// exact says whether a key is, by exact name, in the rule data for the
+	// connector (or worker file) being checked. It decides what is printed.
+	exact func(key string) bool
 }
 
 // who identifies what a finding is about: its position in the input (for
@@ -341,11 +344,11 @@ type who struct {
 }
 
 // k is the label of kv's key: the key if it has a setting's shape, else
-// "<unprintable key #n>" with n stable within the run.
+// "<unknown key #n>" with n stable within the run.
 func (r *run) k(kv kcmigrate.KV) string { return r.label(kv.Key, kv.Origin) }
 
 func (r *run) label(key string, o kcmigrate.Origin) string {
-	if KeyShape(key) {
+	if r.exact != nil && printableKey(r.exact, key) {
 		return key
 	}
 	if r.ords == nil {
@@ -356,13 +359,22 @@ func (r *run) label(key string, o kcmigrate.Origin) string {
 		n = len(r.ords) + 1
 		r.ords[o] = n
 	}
-	return KeyLabel(key, n)
+	return KeyLabel(false, key, n)
+}
+
+// shownKey is the key's name when it is printable, for the pointer segment of
+// an origin; empty otherwise.
+func (r *run) shownKey(key string) string {
+	if r.exact != nil && printableKey(r.exact, key) {
+		return key
+	}
+	return ""
 }
 
 func (r *run) addAt(w who, code string, sev Severity, kv kcmigrate.KV, pathPrefix, msg, suggestion string) {
 	r.findings = append(r.findings, found{idx: w.idx, Finding: Finding{
 		Code: code, Severity: sev, Message: msg, Connector: w.name,
-		ConfigPath: pathPrefix + pointerEscape(r.k(kv)), Origin: SafeOrigin(kv.Origin), Suggestion: suggestion,
+		ConfigPath: pathPrefix + pointerEscape(r.k(kv)), Origin: SafeOrigin(kv.Origin, r.shownKey(kv.Key)), Suggestion: suggestion,
 		ConnectorKey: w.real, KeyID: kv.Key,
 	}})
 }
@@ -419,6 +431,7 @@ func (r *run) connector(idx int, c kcmigrate.Connector) {
 		realName = c.File
 	}
 	w := who{idx: idx, name: DisplayName(c.Name, c.File), real: realName}
+	r.exact = func(key string) bool { return r.engine.ExactKey(c.Class, key) }
 	scope, known := r.engine.KnownClass(c.Class)
 	cc := &connCtx{who: w, scope: scope, known: known, eff: effective(c.Config)}
 	r.keyRules(cc, c)
@@ -439,7 +452,7 @@ func (r *run) keyRules(cc *connCtx, c kcmigrate.Connector) {
 		r.secret(cc.who, kv, info, "/config/")
 		if cc.known && !info.Known {
 			r.add(cc, CodeUnknownKey.Reason(), SeverityWarning, kv,
-				fmt.Sprintf("%s is not a setting of %s that the rule data knows", r.k(kv), ShownClass(c.Class)),
+				fmt.Sprintf("%s at %s is not a setting of %s that the rule data knows", r.k(kv), SafeOrigin(kv.Origin, "").String(), ShownClass(c.Class)),
 				"check the spelling against the connector's documentation; `conduit migrate kafka-connect` blocks on an unknown key")
 		}
 		if info.AliasOf != "" {
@@ -448,7 +461,7 @@ func (r *run) keyRules(cc *connCtx, c kcmigrate.Connector) {
 		}
 		if occ := seen[kv.Key]; len(occ) > 1 && occ[len(occ)-1].Origin != kv.Origin {
 			r.add(cc, CodeDuplicateKey.Reason(), SeverityWarning, kv,
-				fmt.Sprintf("%s is set again at %s and the last value wins", r.k(kv), SafeOrigin(occ[len(occ)-1].Origin).String()),
+				fmt.Sprintf("%s is set again at %s and the last value wins", r.k(kv), SafeOrigin(occ[len(occ)-1].Origin, r.shownKey(kv.Key)).String()),
 				"remove the earlier occurrence")
 		}
 	}
@@ -575,6 +588,7 @@ func isCredentialName(k string) bool {
 
 func (r *run) workerFile(idx int, wk kcmigrate.Worker) {
 	w := who{idx: idx, name: wk.File, real: wk.File}
+	r.exact = r.engine.ExactWorkerKey
 	seen := map[string][]kcmigrate.KV{}
 	for _, kv := range wk.Props {
 		seen[kv.Key] = append(seen[kv.Key], kv)
@@ -584,12 +598,12 @@ func (r *run) workerFile(idx int, wk kcmigrate.Worker) {
 		r.secret(w, kv, info, "/")
 		if !info.Known {
 			r.addAt(w, CodeUnknownKey.Reason(), SeverityWarning, kv, "/",
-				r.k(kv)+" is not a worker setting that the rule data knows",
+				r.k(kv)+" at "+SafeOrigin(kv.Origin, "").String()+" is not a worker setting that the rule data knows",
 				"check the spelling against the Kafka Connect worker documentation")
 		}
 		if occ := seen[kv.Key]; len(occ) > 1 && occ[len(occ)-1].Origin != kv.Origin {
 			r.addAt(w, CodeDuplicateKey.Reason(), SeverityWarning, kv, "/",
-				fmt.Sprintf("%s is set again at %s and the last value wins", r.k(kv), SafeOrigin(occ[len(occ)-1].Origin).String()),
+				fmt.Sprintf("%s is set again at %s and the last value wins", r.k(kv), SafeOrigin(occ[len(occ)-1].Origin, r.shownKey(kv.Key)).String()),
 				"remove the earlier occurrence")
 		}
 	}
@@ -638,6 +652,10 @@ func (r *run) preview(ctx context.Context, req Request, connectors []kcmigrate.C
 			prefix = "/"
 		}
 		classReported := false
+		r.exact = func(k string) bool { return r.engine.ExactKey(rc.Class, k) }
+		if rc.Role == kcmigrate.RoleWorker {
+			r.exact = r.engine.ExactWorkerKey
+		}
 		for _, e := range rc.Entries {
 			if !e.Blocking {
 				continue
@@ -652,15 +670,15 @@ func (r *run) preview(ctx context.Context, req Request, connectors []kcmigrate.C
 				r.findings = append(r.findings, found{idx: idx, Finding: Finding{
 					Code: CodeMigrationBlocker.Reason(), Severity: SeverityInfo,
 					Message:   fmt.Sprintf("migrate would report %s: every key of %s is blocking", e.Code, ShownClass(rc.Class)),
-					Connector: shownName(rc, connectors), ConfigPath: prefix + pointerEscape("connector.class"), Origin: SafeOrigin(e.Origin), ConnectorKey: rc.Name, KeyID: "connector.class",
-					Suggestion: migrateText(rc, connectors, orDefault(e.Fix, "keep this connector on Kafka Connect; see `conduit migrate kafka-connect` for the classes it migrates")),
+					Connector: shownName(rc, connectors), ConfigPath: prefix + pointerEscape("connector.class"), Origin: SafeOrigin(e.Origin, ""), ConnectorKey: rc.Name, KeyID: "connector.class",
+					Suggestion: r.migrateText(rc, connectors, orDefault(e.Fix, "keep this connector on Kafka Connect; see `conduit migrate kafka-connect` for the classes it migrates")),
 				}})
 				continue
 			}
 			r.findings = append(r.findings, found{idx: idx, Finding: Finding{
 				Code: CodeMigrationBlocker.Reason(), Severity: SeverityInfo,
-				Message:   fmt.Sprintf("migrate would report %s: %s", e.Code, migrateText(rc, connectors, e.Reason)),
-				Connector: shownName(rc, connectors), ConfigPath: prefix + pointerEscape(r.label(e.Key, e.Origin)), Origin: SafeOrigin(e.Origin), ConnectorKey: rc.Name, KeyID: e.Key, Suggestion: migrateText(rc, connectors, orDefault(e.Fix, "see `conduit migrate kafka-connect` for this key")),
+				Message:   fmt.Sprintf("migrate would report %s: %s", e.Code, r.migrateText(rc, connectors, e.Reason)),
+				Connector: shownName(rc, connectors), ConfigPath: prefix + pointerEscape(r.label(e.Key, e.Origin)), Origin: SafeOrigin(e.Origin, r.shownKey(e.Key)), ConnectorKey: rc.Name, KeyID: e.Key, Suggestion: r.migrateText(rc, connectors, orDefault(e.Fix, "see `conduit migrate kafka-connect` for this key")),
 			}})
 		}
 		for _, n := range rc.Notes {
@@ -673,8 +691,8 @@ func (r *run) preview(ctx context.Context, req Request, connectors []kcmigrate.C
 			}
 			r.findings = append(r.findings, found{idx: idx, Finding: Finding{
 				Code: CodeMigrationBlocker.Reason(), Severity: SeverityInfo,
-				Message:   fmt.Sprintf("migrate would report %s: %s", n.Code, migrateText(rc, connectors, n.Reason)),
-				Connector: shownName(rc, connectors), ConfigPath: "", Origin: origin, ConnectorKey: rc.Name, Suggestion: migrateText(rc, connectors, orDefault(n.Fix, "see `conduit migrate kafka-connect` for this note")),
+				Message:   fmt.Sprintf("migrate would report %s: %s", n.Code, r.migrateText(rc, connectors, n.Reason)),
+				Connector: shownName(rc, connectors), ConfigPath: "", Origin: origin, ConnectorKey: rc.Name, Suggestion: r.migrateText(rc, connectors, orDefault(n.Fix, "see `conduit migrate kafka-connect` for this note")),
 			}})
 		}
 	}
@@ -684,8 +702,8 @@ func (r *run) preview(ctx context.Context, req Request, connectors []kcmigrate.C
 // the connector (a pipeline id, an environment variable derived from its
 // name) and its keys, so the text is withheld for a connector whose name or a
 // key is not printable.
-func migrateText(rc kcmigrate.ReportConnector, connectors []kcmigrate.Connector, text string) string {
-	if safeConnector(rc.Name, connectors) {
+func (r *run) migrateText(rc kcmigrate.ReportConnector, connectors []kcmigrate.Connector, text string) string {
+	if r.safeConnector(rc.Name, connectors) {
 		return text
 	}
 	return "details withheld: the connector name or a key is not a plain identifier; run `conduit migrate kafka-connect --dry-run`"
@@ -694,7 +712,7 @@ func migrateText(rc kcmigrate.ReportConnector, connectors []kcmigrate.Connector,
 // safeConnector reports whether the connector's name and every key of its
 // config are printable. The migration report's texts name the connector and
 // its keys, so they are withheld when any of them is not.
-func safeConnector(name string, connectors []kcmigrate.Connector) bool {
+func (r *run) safeConnector(name string, connectors []kcmigrate.Connector) bool {
 	if !plainName(name) {
 		return false
 	}
@@ -703,7 +721,7 @@ func safeConnector(name string, connectors []kcmigrate.Connector) bool {
 			continue
 		}
 		for _, kv := range c.Config {
-			if !KeyShape(kv.Key) {
+			if !printableKey(func(k string) bool { return r.engine.ExactKey(c.Class, k) }, kv.Key) {
 				return false
 			}
 		}

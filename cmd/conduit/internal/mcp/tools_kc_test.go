@@ -216,7 +216,7 @@ func TestKCDiffAndLint_NeverEchoAnUnclassifiedValue(t *testing.T) {
 func TestKCTools_KeyNamesAreNeverEchoed(t *testing.T) {
 	is := is.New(t)
 	pem := "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkPEMLINE"
-	conn := kcPG + pem + "=\nproducer.override." + pem + "2=1\n"
+	conn := kcPG + pem + "=\nproducer.override." + pem + "2=1\nhunter2=\ns3cretpass=x\n"
 	bad := `{"name":"orders","` + pem + `4":"v","config":{}}`
 	for name, args := range map[string]map[string]any{
 		ToolKCDiff + "/keys": {"old": inputs("o.properties", kcPG), "new": inputs("n.properties", conn)},
@@ -228,8 +228,10 @@ func TestKCTools_KeyNamesAreNeverEchoed(t *testing.T) {
 		res := kcCall(t, tool, args)
 		b, err := json.Marshal(res)
 		is.NoErr(err)
-		if i := strings.Index(string(b), "PEMLINE"); i >= 0 {
-			t.Fatalf("%s leaks: %s", name, string(b)[max(0, i-150):i+30])
+		for _, leak := range []string{"PEMLINE", "hunter2", "s3cretpass"} {
+			if i := strings.Index(string(b), leak); i >= 0 {
+				t.Fatalf("%s leaks %s: %s", name, leak, string(b)[max(0, i-150):i+30])
+			}
 		}
 	}
 }

@@ -121,14 +121,9 @@ func ShownSimpleName(v string) string {
 	return v[strings.LastIndex(v, ".")+1:]
 }
 
-// ShownAlias returns v when it has the shape of a setting name (a transform
-// alias is one), else a placeholder.
-func ShownAlias(v string) string {
-	if KeyShape(v) {
-		return v
-	}
-	return "<alias not shown>"
-}
+// ShownAlias is what output calls a transform alias: aliases are names the
+// input chose, so they are never printed.
+func ShownAlias(string) string { return "<alias not shown>" }
 
 // plainName is the shape check for names and class names that are printed: a
 // plain identifier with no run of 32 or more letters and digits, which is

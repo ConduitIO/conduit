@@ -414,7 +414,8 @@ func compare(engine *rules.Engine, p pair) Connector {
 	if nameOf(*p.old) != nameOf(*p.new) {
 		out.OldName = disp(*p.old)
 	}
-	for i, k := range keys {
+	unknown := 0 // numbers the placeholders of this connector
+	for _, k := range keys {
 		o, hasOld := oldCfg[k]
 		n, hasNew := newCfg[k]
 		if hasOld && hasNew && sameValue(o.Value, n.Value) {
@@ -429,7 +430,7 @@ func compare(engine *rules.Engine, p pair) Connector {
 		default:
 			kind = KindChanged
 		}
-		ch := change(engine, class, k, i+1, kind, o, hasOld, n, hasNew)
+		ch := change(engine, class, k, &unknown, kind, o, hasOld, n, hasNew)
 		out.Changes = append(out.Changes, ch)
 		if rank(ch.Class) > rank(out.Class) || out.Class == "" {
 			out.Class = ch.Class
@@ -463,7 +464,7 @@ func sameValue(a, b kcmigrate.Value) bool {
 	return subtle.ConstantTimeCompare(da[:], db[:]) == 1
 }
 
-func change(engine *rules.Engine, class, key string, ord int, kind Kind, o kcmigrate.KV, hasOld bool, n kcmigrate.KV, hasNew bool) Change {
+func change(engine *rules.Engine, class, key string, unknown *int, kind Kind, o kcmigrate.KV, hasOld bool, n kcmigrate.KV, hasNew bool) Change {
 	info := engine.KeyInfo(class, key)
 	cls := info.Diff
 	if !info.Known || cls == "" {
@@ -477,10 +478,18 @@ func change(engine *rules.Engine, class, key string, ord int, kind Kind, o kcmig
 	if secret {
 		cls = rules.DiffSecret
 	}
-	// Output names the key by its label: a key that does not have the shape of
-	// a setting name (a pasted PEM line, a token) is a numbered placeholder.
-	kl := lint.KeyLabel(key, ord)
-	ch := Change{Key: kl, Kind: kind, Class: cls, ConfigPath: "/config/" + strings.NewReplacer("~", "~0", "/", "~1").Replace(kl), Origin: lint.SafeOrigin(origin)}
+	// Output names the key by its label: only a key the rule data knows by
+	// exact name is printed; every other key is a numbered placeholder.
+	known := lint.PrintableKey(func(k string) bool { return engine.ExactKey(class, k) }, key)
+	if !known {
+		*unknown++
+	}
+	kl := lint.KeyLabel(known, key, *unknown)
+	shownKey := ""
+	if known {
+		shownKey = key
+	}
+	ch := Change{Key: kl, Kind: kind, Class: cls, ConfigPath: "/config/" + strings.NewReplacer("~", "~0", "/", "~1").Replace(kl), Origin: lint.SafeOrigin(origin, shownKey)}
 	// Fail closed. A value is printed only for a key on the exact-name
 	// allowlist (printable.go) whose values are also of a safe shape. Rule
 	// data, prefix rules and "known key" never make a value printable: a
@@ -576,7 +585,7 @@ func lintDelta(ctx context.Context, engine *rules.Engine, req Request, renames m
 	}
 	// A finding is identified by rule, real connector and real key, never by
 	// what output shows: two connectors can share a display name, and an
-	// unprintable key is only a numbered placeholder.
+	// unknown key is only a numbered placeholder.
 	id := func(f lint.Finding, rename bool) string {
 		conn := f.ConnectorKey
 		if to, ok := renames[conn]; ok && rename {

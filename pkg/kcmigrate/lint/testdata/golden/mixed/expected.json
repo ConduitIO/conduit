@@ -24,9 +24,9 @@
     {
       "code": "kc.lint.unknown_key",
       "severity": "warning",
-      "message": "tasks.maxx is not a setting of io.debezium.connector.postgresql.PostgresConnector that the rule data knows",
+      "message": "\u003cunknown key #1\u003e at orders.properties:4:1 is not a setting of io.debezium.connector.postgresql.PostgresConnector that the rule data knows",
       "connector": "orders",
-      "configPath": "/config/tasks.maxx",
+      "configPath": "/config/\u003cunknown key #1\u003e",
       "origin": {
         "file": "orders.properties",
         "line": 4,
@@ -91,7 +91,7 @@
       "severity": "info",
       "message": "JsonConverter with schemas.enable=true wraps every message in a schema envelope",
       "connector": "archive",
-      "configPath": "/config/value.converter.schemas.enable",
+      "configPath": "/config/\u003cunknown key #2\u003e",
       "origin": {
         "file": "sink.properties",
         "line": 6,

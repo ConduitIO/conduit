@@ -39,8 +39,11 @@ import (
 // supply it itself.
 func requireAbsent(t *testing.T, out, canary string, content []byte, what string) {
 	t.Helper()
-	if strings.Contains(out, canary) && !bytes.Contains(content, []byte(canary)) {
-		t.Fatalf("%s: %s", what, out)
+	// hunter2zq is short, lowercase and setting-shaped, planted as a key name.
+	for _, c := range []string{canary, "hunter2zq"} {
+		if strings.Contains(out, c) && !bytes.Contains(content, []byte(c)) {
+			t.Fatalf("%s (%s): %s", what, c, out)
+		}
 	}
 }
 
@@ -67,7 +70,7 @@ func FuzzLint(f *testing.F) {
 	}
 	const canary = "CANARY-5c1e7a90"
 	f.Fuzz(func(t *testing.T, content []byte, mode byte) {
-		planted := append(append([]byte(nil), content...), []byte("\n\ndatabase.password="+canary+"\nproducer.override.sasl.jaas.config="+canary+"\n"+canary+"=x\nproducer.override."+canary+"=1\ntasks.max="+canary+"\n")...)
+		planted := append(append([]byte(nil), content...), []byte("\n\ndatabase.password="+canary+"\nproducer.override.sasl.jaas.config="+canary+"\n"+canary+"=x\nproducer.override."+canary+"=1\ntasks.max="+canary+"\nhunter2zq=x\nproducer.override.hunter2zq=1\nhunter2zq2.pw=x\n")...)
 		req := Request{Inputs: []kcmigrate.Input{{Name: "f.properties", Content: planted}}, ForCutover: mode&2 != 0, Strict: mode&4 != 0}
 		if mode&1 != 0 {
 			req.Worker = &kcmigrate.Input{Name: "w.properties", Content: planted}

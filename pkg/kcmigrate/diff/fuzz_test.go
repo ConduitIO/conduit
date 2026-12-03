@@ -35,13 +35,14 @@ import (
 // planted under a secret-typed key and inside a connection URL on each
 // side); the diff of a side with itself has no changes; and the run is
 // deterministic.
-const canaryOld, canaryNew = "CANARY-OLD-2b7c", "CANARY-NEW-e41f"
+// canaryKey is short, lowercase and setting-shaped: planted as a key name.
+const canaryOld, canaryNew, canaryKey = "CANARY-OLD-2b7c", "CANARY-NEW-e41f", "hunter2zq"
 
 // requireAbsent fails when a planted canary is in out and the fuzzer did not
 // supply it itself.
 func requireAbsent(t *testing.T, out, oldC, newC []byte, what string) {
 	t.Helper()
-	for _, c := range []string{canaryOld, canaryNew} {
+	for _, c := range []string{canaryOld, canaryNew, canaryKey} {
 		if bytes.Contains(out, []byte(c)) && !bytes.Contains(oldC, []byte(c)) && !bytes.Contains(newC, []byte(c)) {
 			i := bytes.Index(out, []byte(c))
 			t.Fatalf("%s (%s): %s", what, c, out[max(0, i-200):min(len(out), i+40)])
@@ -75,7 +76,7 @@ func FuzzDiff(f *testing.F) {
 	plant := func(b []byte, c string) []byte {
 		return append(append([]byte(nil), b...), []byte("\n\ndatabase.password="+c+"\nx.url=https://u:"+c+"@h/\nx.unknown.key="+c+"\nkeyfile="+c+
 			"\nproducer.override.ssl.keystore.key="+c+"\ntransforms.x.headers=Authorization: Bearer "+c+"\ndriver.url=jdbc:oracle:thin:u/"+c+"@h/d\nvalue.converter.x="+c+
-			"\n"+c+"=x\nproducer.override."+c+"=1\n"+
+			"\n"+c+"=x\nproducer.override."+c+"=1\n"+canaryKey+"=x\nproducer.override."+canaryKey+"=1\n"+canaryKey+"2.pw=x\n"+
 			"snapshot.mode="+c+"\nslot.name="+c+"\ntasks.max="+c+"\nconnector.class="+c+"\ntopics="+c+"\nkey.converter="+c+"\nerrors.tolerance="+c+"\n")...)
 	}
 	f.Fuzz(func(t *testing.T, oldC, newC []byte) {

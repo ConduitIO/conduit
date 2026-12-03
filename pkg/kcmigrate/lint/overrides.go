@@ -120,7 +120,7 @@ func newWorkerCtx(w *kcmigrate.Worker, connectors []kcmigrate.Connector) *worker
 		}
 	}
 	for n := range union {
-		if KeyShape(n) { // the value is printed in suggestions
+		if knownClientConfig(n) { // the value is printed in suggestions
 			ctx.needed = append(ctx.needed, n)
 		}
 	}
@@ -168,8 +168,8 @@ func (r *run) overrides(w who, eff cfg) {
 		kv := eff[k]
 		n, _ := overrideOf(k)
 		kl, nl := r.k(kv), n
-		if !KeyShape(k) {
-			nl = kl // an unprintable key has no printable name to strip
+		if kl != k {
+			nl = kl // an unknown key has no printable name to strip
 		}
 		add := func(code string, sev Severity, msg, suggestion string) {
 			r.addAt(w, code, sev, kv, "/config/", msg, suggestion)

@@ -48,9 +48,10 @@
 //     exact-name allowlist in printable.go and only when it matches that
 //     key's own shape. Rule data, prefix rules and "known key" never make a
 //     value printable.
-//   - Key names, connector names, classes and parser errors are shape-checked
-//     (package lint: KeyLabel, DisplayName, ShownClass, ScrubError); an
-//     unprintable one is a placeholder. Identity maps (pairing, renames, the
+//   - Unknown key names are never printed: a key is named only when the rule
+//     data lists it by exact name (rules.Engine.ExactKey), else it is
+//     "<unknown key #n>". Connector names, classes and parser errors are
+//     shape-checked (package lint: DisplayName, ShownClass, ScrubError). Identity maps (pairing, renames, the
 //     lint delta) use the real names, never what output shows.
 //   - Over-report, never under-report. A key with no rule is classified
 //     behavior, never tuning, so a missing classification cannot hide a
