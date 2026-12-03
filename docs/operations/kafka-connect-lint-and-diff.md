@@ -78,6 +78,9 @@ value compared. Connectors are paired by name (one unmatched pair is a rename). 
 - `tuning` has no data effect.
 - `secret` is a credential: reported as changed, never printed, not even a digest.
 
+`kc diff` prints a value only for a key the rule data knows and does not mark secret. Any other key, unknown ones
+included, is reported as added, removed or changed with no value.
+
 `--fail-on identity|behavior|any` makes the command a CI check (exit 2); without it a diff is a report and exits 0. The
 result also lists the lint findings the change introduced, resolved or left alone.
 

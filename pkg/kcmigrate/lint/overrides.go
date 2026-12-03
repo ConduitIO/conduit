@@ -173,12 +173,12 @@ func (r *run) overrides(idx int, name string, eff cfg) {
 		case policyNone:
 			add(CodeClientOverridePolicy.Reason(), SeverityWarning,
 				"the worker's override policy is None, which rejects every client override, so connector validation fails on "+k,
-				"remove "+k+", or set the worker's connector.client.config.override.policy=Allowlist with connector.client.config.override.allowlist="+needed+" (KIP-1188, Apache Kafka 4.2)")
+				"remove "+k+", or set the worker's connector.client.config.override.policy=Allowlist with connector.client.config.override.allowlist="+needed+" (KIP-1188)")
 		case policyPrincipal:
 			if !sensitive {
 				add(CodeClientOverridePolicy.Reason(), SeverityWarning,
 					"the worker's override policy is Principal, which only allows sasl.jaas.config, sasl.mechanism and security.protocol, so connector validation fails on "+k,
-					"remove "+k+", or set the worker's connector.client.config.override.policy=Allowlist with connector.client.config.override.allowlist="+needed+" (KIP-1188, Apache Kafka 4.2)")
+					"remove "+k+", or set the worker's connector.client.config.override.policy=Allowlist with connector.client.config.override.allowlist="+needed+" (KIP-1188)")
 				continue
 			}
 			add(CodeKIP1188OverrideRisk.Reason(), SeverityWarning,

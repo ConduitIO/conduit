@@ -93,6 +93,9 @@ changed key is classified from the migration rule data:
   tuning     no data effect (batch sizes, intervals, timeouts)
   secret     a credential; reported as changed, never printed
 
+Values are printed only for keys the migration rule data knows and does not mark secret; every other key is
+reported as added, removed or changed with no value.
+
 The result also lists the kc lint findings the change introduced, resolved or left alone.
 
 --fail-on turns the diff into a CI check: identity fails on identity changes and added or removed

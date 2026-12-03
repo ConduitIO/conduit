@@ -45,6 +45,8 @@
 //     "changed" with no value and no digest, so the output cannot be used to
 //     confirm a guess. The only values printed are those of keys that are
 //     not secrets, bounded in length.
+//   - Fail closed on values. A value is printed only when the rule data knows
+//     the key and does not mark it secret; unknown keys print no value.
 //   - Over-report, never under-report. A key with no rule is classified
 //     behavior, never tuning, so a missing classification cannot hide a
 //     change from --fail-on behavior.

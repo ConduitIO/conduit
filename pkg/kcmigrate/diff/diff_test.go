@@ -154,8 +154,8 @@ func TestDiff_SecretsNeverPrinted(t *testing.T) {
 
 func TestDiff_LongValuesAreBounded(t *testing.T) {
 	is := is.New(t)
-	res := diffOf(t, pg+"x.list="+strings.Repeat("a", 5000)+"\n", pg+"x.list=b\n")
-	is.True(len(*find(res, "x.list").Old) < 300)
+	res := diffOf(t, pg+"table.include.list="+strings.Repeat("a", 5000)+"\n", pg+"table.include.list=b\n")
+	is.True(len(*find(res, "table.include.list").Old) < 300)
 }
 
 func TestDiff_ConnectorPairing(t *testing.T) {
@@ -524,4 +524,43 @@ func TestCodesAreRegistered(t *testing.T) {
 		is.True(ok)
 		is.True(strings.HasPrefix(got.Reason(), "kc.diff."))
 	}
+}
+
+// canaryKeys are credentials under the keys a reviewer found printed, plus
+// unknown keys with a credential-looking value. None may appear anywhere in
+// the output.
+var canaryKeys = []struct{ key, oldV, newV string }{
+	{"gcs.credentials.json", `{"private_key":"CANARY-GCS-OLD"}`, `{"private_key":"CANARY-GCS-NEW"}`},
+	{"keyfile", "CANARY-KEYFILE-OLD", "CANARY-KEYFILE-NEW"},
+	{"headers", "Authorization: Bearer CANARY-HDR-OLD", "Authorization: Bearer CANARY-HDR-NEW"},
+	{"x.unknown.setting", "CANARY-UNK-OLD", "CANARY-UNK-NEW"},
+	{"x.unknown.credentialish", "eyJhbGciOiJIUzI1NiJ9.CANARY-JWT-OLD", "eyJhbGciOiJIUzI1NiJ9.CANARY-JWT-NEW"},
+}
+
+func canaryConfigs() (oldC, newC string) {
+	oldC, newC = pg, pg
+	for _, c := range canaryKeys {
+		oldC += c.key + "=" + c.oldV + "\n"
+		newC += c.key + "=" + c.newV + "\n"
+	}
+	oldC += "x.removed.only=CANARY-REMOVED\n"
+	newC += "x.added.only=CANARY-ADDED\n"
+	return oldC, newC
+}
+
+func TestDiff_NeverPrintsAnUnclassifiedValue(t *testing.T) {
+	is := is.New(t)
+	oldC, newC := canaryConfigs()
+	res := diffOf(t, oldC, newC)
+	b, err := json.Marshal(res)
+	is.NoErr(err)
+	is.True(!strings.Contains(string(b), "CANARY")) // fail closed: unknown keys print no value
+	for _, c := range canaryKeys {
+		ch := find(res, c.key)
+		is.True(ch != nil)
+		is.True(ch.Old == nil && ch.New == nil)
+		is.Equal(ch.Class, "behavior") // still reported, still over-classified
+	}
+	known := diffOf(t, pg+"poll.interval.ms=500\n", pg+"poll.interval.ms=1000\n")
+	is.True(find(known, "poll.interval.ms").Old != nil) // a known non-secret key still shows its values
 }

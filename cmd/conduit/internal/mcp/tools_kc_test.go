@@ -192,3 +192,21 @@ func TestKCDiff_HasNoRegistryArguments(t *testing.T) {
 		}
 	}
 }
+
+func TestKCDiffAndLint_NeverEchoAnUnclassifiedValue(t *testing.T) {
+	is := is.New(t)
+	oldC, newC := kcPG, kcPG
+	for _, k := range []string{"gcs.credentials.json", "keyfile", "headers", "x.unknown.setting"} {
+		oldC += k + "=Authorization: Bearer CANARY-" + k + "-OLD\n"
+		newC += k + "=Authorization: Bearer CANARY-" + k + "-NEW\n"
+	}
+	for name, args := range map[string]map[string]any{
+		ToolKCDiff: {"old": inputs("o.properties", oldC), "new": inputs("n.properties", newC)},
+		ToolKCLint: {"inputs": inputs("n.properties", newC), "migration_blockers": true},
+	} {
+		res := kcCall(t, name, args)
+		b, err := json.Marshal(res)
+		is.NoErr(err)
+		is.True(!strings.Contains(string(b), "CANARY")) // structured and text content
+	}
+}

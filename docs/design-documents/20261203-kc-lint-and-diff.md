@@ -94,8 +94,8 @@ What the page states, and what the rule uses:
 - Motivation: CVE-2023-25194, CVE-2024-31141, CVE-2025-27818 and CVE-2025-27819, all reached through client overrides.
   `All` and `Principal` are called unsafe; `None` is too restrictive. Before 3.0.0 the default was `None`.
 
-The earlier mapping document also states release in Apache Kafka 4.2.0. That is not on the KIP page and was not
-re-verified here; the rule does not depend on it.
+The earlier mapping document also states a release in a Kafka 4.x version. That is not on the KIP page, so neither the
+rule nor its messages cite a Kafka release for `Allowlist`; they cite the KIP.
 
 Not verified: Kafka 5.0 has not shipped, so "Allowlist becomes the default" is the KIP's statement, not observed
 behavior. Messages say "KIP-1188 makes Allowlist the default from Kafka 5.0", never "Kafka 5.0 does".
@@ -129,7 +129,9 @@ connector's top-level `name` counts as the `name` key, so a `.properties` file a
 Each differing key is classified from the rule's `diff:` field: `identity`, `behavior`, `tuning` or `secret`. A key with
 no rule is `behavior`, never `tuning`, so a missing classification can only over-report. A key is `secret` when its rule,
 its name or either value says so (`lint.IsSecret`, `lint.LooksSecret`). A secret change is reported as changed, with no
-value and no digest; an unchanged secret is not listed. Other values are printed, truncated at 200 characters.
+value and no digest; an unchanged secret is not listed. A value is printed only when the rule data knows the key and does not mark it secret (and no name or value-shape
+heuristic says otherwise), truncated at 200 characters. Every other key, unknown ones included, is reported as added,
+removed or changed with no value: an unknown key can hold a credential under any name.
 
 `--fail-on` orders the classes identity, behavior, secret, tuning. `identity` fails on identity changes and on added or
 removed connectors; `behavior` on those and behavior changes; `any` on every change. With no `--fail-on` a diff is a
@@ -199,10 +201,9 @@ lists them.
 
 ### Failure modes
 
-- Secret in output: values appear only for keys that are not secret by rule, name or value shape, bounded at 200
-  characters; fuzz targets plant a canary under secret keys and fail if it reaches a result, and the CLI and MCP tests do
-  the same. A secret hidden by a false positive costs a diff line; a false negative would print a credential, so the
-  heuristics err wide.
+- Secret in output: `kc diff` fails closed. A value is printed only for a key the rule data knows and does not mark
+  secret; unknown keys print no value. Fuzz targets plant a canary under secret and unknown keys and fail if it reaches
+  a result, and the CLI and MCP tests do the same. `kc lint` never prints a value at all.
 - Malformed or hostile input: parsing is the migration's parser and its input limits (1 MiB, 64 inputs, JSON depth);
   `FuzzLint` and `FuzzDiff` run the whole path.
 - Unknown class or key: lint says so (`class_unchecked`, `unknown_key`); diff classifies as `behavior`.

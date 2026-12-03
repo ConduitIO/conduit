@@ -76,7 +76,7 @@ GET /connectors?expand=info.
 Rules (severity):
 ` + ruleList() + `
 
-KIP-1188 (Apache Kafka 4.2) adds the Allowlist connector client config override policy and makes
+KIP-1188 adds the Allowlist connector client config override policy and makes
 it the default from Kafka 5.0. With --worker, kc.lint.kip1188_override_risk and
 kc.lint.client_override_policy check each producer.override.*, consumer.override.* and
 admin.override.* key against the worker's policy and print the allowlist the connectors need.

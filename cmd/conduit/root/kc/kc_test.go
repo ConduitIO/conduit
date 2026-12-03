@@ -405,3 +405,22 @@ func TestKC_GroupListsBothCommands(t *testing.T) {
 	}
 	is.Equal(names, []string{"diff", "lint"})
 }
+
+func TestDiff_NeverPrintsAnUnclassifiedValue(t *testing.T) {
+	is := is.New(t)
+	dir := t.TempDir()
+	oldC, newC := pg, pg
+	for _, k := range []string{"gcs.credentials.json", "keyfile", "headers", "x.unknown.setting"} {
+		oldC += k + "=Authorization: Bearer CANARY-" + k + "-OLD\n"
+		newC += k + "=Authorization: Bearer CANARY-" + k + "-NEW\n"
+	}
+	o := write(t, dir, "o.properties", oldC)
+	n := write(t, dir, "n.properties", newC)
+	for _, args := range [][]string{{o, n}, {o, n, "--json"}, {o, n, "--json", "--fail-on", "any"}} {
+		is.True(!strings.Contains(diffRun(t, args...).stdout, "CANARY"))
+	}
+	// kc lint prints no value either, on a finding or a hard error.
+	for _, args := range [][]string{{n}, {n, "--json"}, {n, "--rule", "kc.lint.nope", "--json"}} {
+		is.True(!strings.Contains(lintRun(t, "", args...).stdout, "CANARY"))
+	}
+}

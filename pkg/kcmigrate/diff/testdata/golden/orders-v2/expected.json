@@ -113,9 +113,8 @@
           "key": "x.custom.setting",
           "kind": "added",
           "class": "behavior",
-          "new": "on",
           "code": "kc.diff.behavior_changed",
-          "message": "x.custom.setting was added with value \"on\"; no rule data knows this key, so it is classified behavior",
+          "message": "x.custom.setting was added (no rule data knows this key, so its value is not shown and it is classified behavior)",
           "configPath": "/config/x.custom.setting",
           "origin": {
             "file": "orders.properties",

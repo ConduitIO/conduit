@@ -473,9 +473,18 @@ func change(engine *rules.Engine, class, key string, kind Kind, o kcmigrate.KV, 
 		cls = rules.DiffSecret
 	}
 	ch := Change{Key: key, Kind: kind, Class: cls, ConfigPath: "/config/" + strings.NewReplacer("~", "~0", "/", "~1").Replace(key), Origin: origin}
-	if secret {
+	// Fail closed: a value is printed only when the rule data knows the key
+	// and does not mark it secret (and nothing else says it is one). Every
+	// other key, unknown ones included, is reported without its value,
+	// because an unknown key can hold a credential under any name
+	// (gcs.credentials.json, keyfile, headers=Authorization: Bearer ...).
+	// Invariant 6 / exposure: guard: diff-print-known-nonsecret-only tests=TestDiff_NeverPrintsAnUnclassifiedValue
+	switch {
+	case secret:
 		ch.Message = key + " " + verb(kind) + " (secret, value not shown)"
-	} else {
+	case !info.Known:
+		ch.Message = key + " " + verb(kind) + " (no rule data knows this key, so its value is not shown and it is classified behavior)"
+	default:
 		if hasOld {
 			ch.Old = shown(o.Value.Reveal())
 		}
@@ -483,9 +492,6 @@ func change(engine *rules.Engine, class, key string, kind Kind, o kcmigrate.KV, 
 			ch.New = shown(n.Value.Reveal())
 		}
 		ch.Message = valueMessage(key, kind, ch.Old, ch.New)
-		if !info.Known {
-			ch.Message += "; no rule data knows this key, so it is classified behavior"
-		}
 	}
 	ch.Code, ch.Suggestion = classText(cls)
 	return ch
