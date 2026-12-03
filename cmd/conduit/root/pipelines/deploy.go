@@ -236,6 +236,7 @@ func storeConfigDefaults(flags ecdysis.Flags) conduit.Config {
 	flags.SetDefault("config.path", cfg.ConduitCfg.Path)
 	flags.SetDefault("api.grpc.address", cfg.API.GRPC.Address)
 	flags.SetDefault("db.type", cfg.DB.Type)
+	flags.SetDefault("db.allowUnsyncedCommits", cfg.DB.AllowUnsyncedCommits)
 	flags.SetDefault("db.badger.path", cfg.DB.Badger.Path)
 	flags.SetDefault("db.postgres.connection-string", cfg.DB.Postgres.ConnectionString)
 	flags.SetDefault("db.postgres.table", cfg.DB.Postgres.Table)

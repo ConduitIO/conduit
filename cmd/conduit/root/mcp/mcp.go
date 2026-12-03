@@ -130,6 +130,7 @@ func (c *MCPCommand) Flags() []ecdysis.Flag {
 	c.Cfg = conduit.DefaultConfigWithBasePath(currentPath)
 	flags.SetDefault("config.path", c.Cfg.ConduitCfg.Path)
 	flags.SetDefault("db.type", c.Cfg.DB.Type)
+	flags.SetDefault("db.allowUnsyncedCommits", c.Cfg.DB.AllowUnsyncedCommits)
 	flags.SetDefault("db.badger.path", c.Cfg.DB.Badger.Path)
 	flags.SetDefault("db.postgres.connection-string", c.Cfg.DB.Postgres.ConnectionString)
 	flags.SetDefault("db.postgres.table", c.Cfg.DB.Postgres.Table)

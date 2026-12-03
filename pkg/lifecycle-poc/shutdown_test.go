@@ -166,7 +166,7 @@ func TestService_StopAll_Graceful_WedgedDestination_DoesNotReturn(t *testing.T) 
 	release := make(chan struct{})
 	defer close(release)
 
-	ls, _ := startWedgedPipeline(t, ctx, release)
+	ls, pl := startWedgedPipeline(t, ctx, release)
 
 	returned := make(chan struct{})
 	go func() {
@@ -185,4 +185,11 @@ func TestService_StopAll_Graceful_WedgedDestination_DoesNotReturn(t *testing.T) 
 	case <-time.After(10 * time.Second):
 		t.Fatal("graceful StopAll stayed parked after a forced stop")
 	}
+	// StopAll returning does not mean the run is over: the run's cleanup
+	// goroutine closes the workers and tears the connectors down afterwards.
+	// The gomock controller verifies at t.Cleanup that Teardown was called,
+	// so without this join the test raced that goroutine (#3514, ~8% of
+	// runs failed with "missing call(s) to DestinationPlugin.Teardown").
+	// WaitPipeline returns only once every goroutine of the run has returned.
+	_ = ls.WaitPipeline(pl.ID)
 }

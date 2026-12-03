@@ -231,7 +231,12 @@ func renderLLMSTxt(d generatedData) string {
 		"in a future release) degrades the pipeline with `pipeline.record_recovery_exhausted` after that many such recoveries of one source; nothing is acked or dropped.\n")
 	b.WriteString("- [File access](https://github.com/ConduitIO/conduit/blob/main/docs/operations/file-access.md): " +
 		"the `file` connector and `custom.javascript` (`script.path`, `require()`) are confined to the operator's " +
-		"`connectors.file.allowed-dirs` and `processors.javascript.allowed-dirs` (`config.path_not_allowed`).\n\n")
+		"`connectors.file.allowed-dirs` and `processors.javascript.allowed-dirs` (`config.path_not_allowed`).\n")
+	b.WriteString("- [Durable state commits](https://github.com/ConduitIO/conduit/blob/main/docs/operations/durable-state-commits.md): " +
+		"the badger and SQLite state stores commit to stable storage before an upstream ack is released, so a power loss does not lose acknowledged positions. " +
+		"Startup is refused with `store.durability_unsupported` (badger on a macOS volume without `F_FULLFSYNC`) or `store.not_durable` " +
+		"(Postgres with `fsync=off` or `synchronous_commit=off`). The only opt-out, for badger and SQLite, is `db.allowUnsyncedCommits=true`, " +
+		"logged as a warning on every start. Off by default.\n\n")
 
 	// Static, like Deployment: a runbook link and the exit codes, which no code
 	// path here derives.

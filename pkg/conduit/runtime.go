@@ -32,10 +32,8 @@ import (
 	"github.com/conduitio/conduit-commons/hostpolicy"
 
 	"github.com/conduitio/conduit-commons/database"
-	"github.com/conduitio/conduit-commons/database/badger"
 	"github.com/conduitio/conduit-commons/database/inmemory"
 	"github.com/conduitio/conduit-commons/database/postgres"
-	"github.com/conduitio/conduit-commons/database/sqlite"
 	pconnutils "github.com/conduitio/conduit-connector-protocol/pconnutils/v1/server"
 	connutilsv1 "github.com/conduitio/conduit-connector-protocol/proto/connutils/v1"
 	conduitschemaregistry "github.com/conduitio/conduit-schema-registry"
@@ -525,14 +523,24 @@ func OpenStore(ctx context.Context, cfg Config, logger log.CtxLogger) (database.
 	var err error
 	switch cfg.DB.Type {
 	case DBTypeBadger:
-		db, err = badger.New(logger.Logger, cfg.DB.Badger.Path)
+		db, err = newBadgerStore(logger.Logger, cfg.DB.Badger.Path, badgerStoreOptions(cfg)...)
+		err = storeDurabilityError(cfg, err)
 	case DBTypePostgres:
+		// Invariants 1, 2 and 3: refuse a server whose commits are not durable,
+		// before the store creates anything.
+		pgSettings, derr := checkPostgres(ctx, cfg.DB.Postgres.ConnectionString)
+		// guard: runtime-postgres-refuses-non-durable tests=^TestOpenStore_PostgresDurability
+		if derr != nil {
+			err = derr
+			break
+		}
+		logPostgresDurability(pgSettings, logger)
 		db, err = postgres.New(ctx, logger.Logger, cfg.DB.Postgres.ConnectionString, cfg.DB.Postgres.Table)
 	case DBTypeInMemory:
 		db = &inmemory.DB{}
 		logger.Warn(context.Background()).Msg("Using in-memory store, all pipeline configurations will be lost when Conduit stops.")
 	case DBTypeSQLite:
-		db, err = sqlite.New(ctx, logger.Logger, cfg.DB.SQLite.Path, cfg.DB.SQLite.Table)
+		db, err = newSQLiteStore(ctx, logger.Logger, cfg.DB.SQLite.Path, cfg.DB.SQLite.Table, sqliteStoreOptions(cfg)...)
 	default:
 		// An unsupported DB type is a config/validation problem, not an
 		// environment one. It stays exit 1 (the runtime default for an
@@ -553,6 +561,7 @@ func OpenStore(ctx context.Context, cfg Config, logger log.CtxLogger) (database.
 		// 3 (environment), distinct from a config/validation failure.
 		return nil, conduiterr.Wrap(conduiterr.CodeUnavailable, wrapped.Error(), wrapped)
 	}
+	logStoreDurability(cfg, logger)
 	return db, nil
 }
 
