@@ -180,8 +180,13 @@ func (s *Service) MakeRunnableProcessor(ctx context.Context, i *Instance) (*Runn
 	// subsequent build failure we release the reservation so the instance is not
 	// left wrongly marked running.
 	if !i.running.CompareAndSwap(false, true) {
-		return nil, ErrProcessorRunning
+		return nil, i.errRunning("start")
 	}
+	// Reservation taken: this is a new run. Bumping the generation voids any
+	// abandon mark of an earlier run, including one that arrives late (a
+	// Teardown that returned just as the engine's timer fired), so it cannot make
+	// refusals of this healthy run say "restart Conduit". See Instance.runGen.
+	i.runGen.Add(1)
 
 	egressPolicy, err := s.resolveEgressPolicy(i)
 	if err != nil {
@@ -301,7 +306,7 @@ func (s *Service) Update(ctx context.Context, id string, plugin string, cfg Conf
 	// exception is provisioning's live in-place reconfigure, which uses
 	// UpdateWhileRunning and immediately swaps the node to match.
 	if instance.running.Load() {
-		return nil, cerrors.Errorf("could not update processor instance (ID: %s): %w", id, ErrProcessorRunning)
+		return nil, cerrors.Errorf("could not update processor instance (ID: %s): %w", id, instance.errRunning("update"))
 	}
 
 	return s.updateConfig(ctx, instance, plugin, cfg)
@@ -353,7 +358,7 @@ func (s *Service) Delete(ctx context.Context, id string) error {
 	}
 
 	if instance.running.Load() {
-		return cerrors.Errorf("could not delete processor instance (ID: %s): %w", id, ErrProcessorRunning)
+		return cerrors.Errorf("could not delete processor instance (ID: %s): %w", id, instance.errRunning("delete"))
 	}
 
 	err = s.store.Delete(ctx, id)
