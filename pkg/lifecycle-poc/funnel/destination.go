@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/conduitio/conduit-commons/opencdc"
@@ -163,6 +164,10 @@ type DestinationTask struct {
 	ackedAt time.Time
 	// writerDone is set when the flusher will hand the acker no more flushes.
 	writerDone bool
+	// releasing is positive while the acker is inside the release of source acks
+	// and nacks (source Ack, DLQ write, shared DLQ lock), where it is not reading
+	// the destination; the stall timer does not run then (awaitCredit).
+	releasing atomic.Int32
 	// aheadErr is the first write-ahead failure; aheadFailed is closed with it.
 	aheadErr    error
 	aheadFailed chan struct{}

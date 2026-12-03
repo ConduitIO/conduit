@@ -372,6 +372,16 @@ func (t *DestinationTask) awaitCredit(ctx context.Context, n int) error {
 			if lastAck.After(ref) {
 				ref = lastAck
 			}
+			// The stall timer measures time spent waiting on the destination for
+			// acks, nothing else. While the acker is released into the source ack,
+			// a nack's dead-letter write or the shared DLQ's write lock (#3508), it
+			// is not reading the destination, so no ack can arrive however healthy
+			// the destination is: the clock does not run, and restarts when the
+			// acker is done (releaseFront sets ackedAt).
+			// guard: dest-stall-excludes-downstream tests=^TestDestinationTask_WriteAhead_DownstreamBlockDoesNotStall$
+			if t.releasing.Load() > 0 {
+				ref = now
+			}
 			wait := t.stallTimeout - now.Sub(ref)
 			// guard: dest-stall-fails-closed tests=^TestDestinationTask_WriteAhead_NeverAcks_FailsClosedWithCode$
 			if wait <= 0 {
@@ -446,11 +456,21 @@ func (t *DestinationTask) ackIteration(ctx, runCtx context.Context, empty *int) 
 		if next != nil {
 			held = 1
 		}
-		for _, p := range release {
-			if err := t.ackPending(runCtx, p); err != nil {
-				_ = t.failAhead(runCtx, err, held)
-				return true, false
+		if len(release) > 0 {
+			t.releasing.Add(1)
+			for _, p := range release {
+				if err := t.ackPending(runCtx, p); err != nil {
+					t.releasing.Add(-1)
+					_ = t.failAhead(runCtx, err, held)
+					return true, false
+				}
 			}
+			t.releasing.Add(-1)
+			// Restart the stall clock: the time just spent was not the destination's.
+			t.ackMu.Lock()
+			t.ackedAt = time.Now()
+			t.ackMu.Unlock()
+			notify(t.ackProgress)
 		}
 		if next != nil {
 			t.finishFlush(runCtx, nil)
