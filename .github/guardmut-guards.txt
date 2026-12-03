@@ -47,4 +47,5 @@ processor-panic-recovered
 processor-restore-no-overwrite
 processor-restore-no-store-write-in-txn
 source-ack-backlog-bound
+source-teardown-refuses-new-plugin-calls
 worker-stop-releases-ack-waiters
