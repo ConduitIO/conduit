@@ -211,12 +211,16 @@ func mysqlDatabase(p *Plan, d *rules.Decision) error {
 // only when the result reads exactly the tables Debezium read.
 //
 // Debezium matches each entry, as a case-insensitive regular expression,
-// against the whole name database.table. The mysql source applies each tables
-// entry as an unanchored regular expression to the bare table names of the
-// dsn's database (source.go, processTableRule: re.MatchString), so a plain
-// name orders also selects orders_archive. Every translated entry is therefore
-// written anchored, ^orders$, which selects the one table, and the database
-// part of each entry becomes the dsn's database.
+// against the whole name database.table (io.debezium.function.Predicates,
+// includesLiteralsOrPatterns: Pattern.CASE_INSENSITIVE, literals lowercased).
+// The mysql source applies each tables entry as an unanchored Go regular
+// expression to the bare table names of the dsn's database (source.go,
+// processTableRule: regexp.Compile + re.MatchString, v0.6.0), so a plain name
+// orders also selects orders_archive, and a case-sensitive ^orders$ would miss
+// a table named Orders that Debezium reads (invariant 3: a silent drop). Every
+// translated entry is therefore written anchored and case-insensitive,
+// (?i)^orders$, which selects the one table whatever its case, and the
+// database part of each entry becomes the dsn's database.
 //
 // Anything else is a blocking entry: a regular expression, a name with
 // uppercase letters or other characters, entries in more than one database.
@@ -247,7 +251,7 @@ func mysqlTables(p *Plan, d *rules.Decision) error {
 			return nil
 		case !mysqlName.MatchString(s) || !mysqlName.MatchString(t):
 			blockEntry(d, kcmigrate.CodeKeyUnsupported.Reason(),
-				key+" entry "+part+" is not a literal lowercase database.table name. Debezium reads entries as case-insensitive regular expressions and the source applies its own patterns to case-sensitive table names, so migrate cannot tell which tables the entry selects.",
+				key+" entry "+part+" is not a literal lowercase database.table name. Debezium reads entries as case-insensitive regular expressions, so migrate cannot tell which tables the entry selects.",
 				"List the tables as lowercase database.table entries of letters, digits and underscores, or keep this connector on Kafka Connect.")
 			return nil
 		case slices.Contains(mysqlBuiltin, s):
@@ -262,7 +266,7 @@ func mysqlTables(p *Plan, d *rules.Decision) error {
 			return nil
 		}
 		db = s
-		if anchored := "^" + t + "$"; !slices.Contains(tables, anchored) {
+		if anchored := "(?i)^" + t + "$"; !slices.Contains(tables, anchored) {
 			tables = append(tables, anchored)
 		}
 	}
@@ -273,8 +277,7 @@ func mysqlTables(p *Plan, d *rules.Decision) error {
 		return nil // a conflict or a higher layer: the tables are not this key's
 	}
 	p.mysqlState().databases[key] = db
-	d.Entry.Reason = "Every entry is in database " + db + ", which becomes the database of the source's dsn. Each table is written anchored (^name$), because the source reads a tables entry as an unanchored regular expression and a plain name would also select every table whose name contains it. " +
-		"Debezium matches case-insensitively and the source's patterns are case-sensitive, so a table whose name differs from the entry only in case is not read. " +
+	d.Entry.Reason = "Every entry is in database " + db + ", which becomes the database of the source's dsn. Each table is written anchored and case-insensitive ((?i)^name$): the source reads a tables entry as an unanchored, case-sensitive Go regular expression, so a plain name would also select every table whose name contains it, and a case-sensitive anchor would miss a table whose case differs from the entry, which Debezium reads. " +
 		"The tables are resolved when the pipeline starts, and a table with no primary key fails the snapshot at start unless tableConfig.<table>.sortingColumn is set (error mysql.snapshot.table_without_key)."
 	return nil
 }

@@ -163,7 +163,7 @@
             "pointer": "/config/table.include.list"
           },
           "code": "kc.key_unsupported",
-          "reason": "table.include.list entry .*aggregates is not a literal lowercase database.table name. Debezium reads entries as case-insensitive regular expressions and the source applies its own patterns to case-sensitive table names, so migrate cannot tell which tables the entry selects.",
+          "reason": "table.include.list entry .*aggregates is not a literal lowercase database.table name. Debezium reads entries as case-insensitive regular expressions, so migrate cannot tell which tables the entry selects.",
           "fix": "List the tables as lowercase database.table entries of letters, digits and underscores, or keep this connector on Kafka Connect.",
           "blocking": true
         },

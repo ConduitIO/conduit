@@ -371,7 +371,7 @@ keys:
       - match: ["minimal"]
         status: approximated
         code: kc.key_approximated
-        reason: "Debezium holds a global read lock briefly at the start of the snapshot. The mysql source reads the tables in key order and records its position; it does not use Debezium's lock."
+        reason: "No record is lost: the mysql source takes FLUSH TABLES <the tables it resolved> WITH READ LOCK, records the binlog position P0 under that lock, releases it, and only then reads rows, so CDC replays every change after P0 (at-least-once; a row can arrive twice). The difference is consistency, not loss. Debezium holds one global read lock briefly and then reads every table inside one REPEATABLE READ transaction, a single point in time across tables. The source reads each table after the unlock, in key-ordered chunks (a REPEATABLE READ transaction only for tables with a composite key), so tables are read at different times, and for a table with a single-column key a row can show a state newer than the CDC events replayed after it, converging when the replay reaches the end. The lock covers the resolved tables, not the whole server."
         emit: {kind: none}
       - otherwise: true
         status: unsupported

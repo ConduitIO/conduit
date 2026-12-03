@@ -164,7 +164,7 @@
           "target": {
             "configPath": "/pipelines/0/connectors/0/settings/tables"
           },
-          "reason": "Every entry is in database inventory, which becomes the database of the source's dsn. Each table is written anchored (^name$), because the source reads a tables entry as an unanchored regular expression and a plain name would also select every table whose name contains it. Debezium matches case-insensitively and the source's patterns are case-sensitive, so a table whose name differs from the entry only in case is not read. The tables are resolved when the pipeline starts, and a table with no primary key fails the snapshot at start unless tableConfig.<table>.sortingColumn is set (error mysql.snapshot.table_without_key).",
+          "reason": "Every entry is in database inventory, which becomes the database of the source's dsn. Each table is written anchored and case-insensitive ((?i)^name$): the source reads a tables entry as an unanchored, case-sensitive Go regular expression, so a plain name would also select every table whose name contains it, and a case-sensitive anchor would miss a table whose case differs from the entry, which Debezium reads. The tables are resolved when the pipeline starts, and a table with no primary key fails the snapshot at start unless tableConfig.<table>.sortingColumn is set (error mysql.snapshot.table_without_key).",
           "blocking": false
         },
         {

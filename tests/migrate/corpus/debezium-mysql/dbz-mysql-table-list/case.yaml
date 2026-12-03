@@ -2,7 +2,7 @@ schemaVersion: 1
 id: dbz-mysql-table-list
 family: debezium-mysql
 description: >-
-  A literal table.include.list of two tables in one database. The database becomes the dsn's database and each table is written anchored (^name$) because the mysql source applies its tables entries as unanchored regular expressions. The ExtractNewRecordState SMT is not translated, so the chain is blocking.
+  A literal table.include.list of two tables in one database. The database becomes the dsn's database and each table is written anchored and case-insensitive ((?i)^name$) because the mysql source applies its tables entries as unanchored, case-sensitive regular expressions and Debezium matches table names case-insensitively. The ExtractNewRecordState SMT is not translated, so the chain is blocking.
 provenance:
   source: vendor-doc
   ref: https://github.com/debezium/debezium-examples/blob/8b083bcb37986f828d4af47f11cbdaeefbae7d63/kstreams/mysql-source.json

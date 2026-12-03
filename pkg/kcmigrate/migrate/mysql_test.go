@@ -83,10 +83,10 @@ func TestMySQLTables(t *testing.T) {
 		code   string // want, when blocking
 		reason string // a substring of the blocking reason
 	}{
-		{name: "one table", list: "shop.orders", tables: "^orders$", db: "shop"},
-		{name: "two tables, spaces and a duplicate", list: " shop.orders , shop.items,shop.orders ", tables: "^orders$,^items$", db: "shop"},
-		{name: "legacy alias", key: "table.whitelist", list: "shop.orders", tables: "^orders$", db: "shop"},
-		{name: "digit and underscore", list: "shop_2.order_items_2024", tables: "^order_items_2024$", db: "shop_2"},
+		{name: "one table", list: "shop.orders", tables: "(?i)^orders$", db: "shop"},
+		{name: "two tables, spaces and a duplicate", list: " shop.orders , shop.items,shop.orders ", tables: "(?i)^orders$,(?i)^items$", db: "shop"},
+		{name: "legacy alias", key: "table.whitelist", list: "shop.orders", tables: "(?i)^orders$", db: "shop"},
+		{name: "digit and underscore", list: "shop_2.order_items_2024", tables: "(?i)^order_items_2024$", db: "shop_2"},
 		{name: "two databases", list: "shop.orders,crm.orders", code: "kc.target_capability_missing", reason: "more than one database (shop, crm)"},
 		{name: "bare name", list: "orders", code: "kc.key_unsupported", reason: "has no database"},
 		{name: "uppercase", list: "shop.Orders", code: "kc.key_unsupported", reason: "lowercase"},
@@ -119,6 +119,23 @@ func TestMySQLTables(t *testing.T) {
 				is.True(!e.Blocking)
 				is.Equal(e.Target.ConfigPath, "/pipelines/0/connectors/0/settings/tables")
 				is.Equal(tables, tt.tables)
+				// Invariant 3 (no silent drop): apply the entries the way the mysql
+				// source does (regexp.MatchString on bare table names, source.go
+				// processTableRule, v0.6.0). Debezium reads a table whatever its
+				// case, so every case variant of a listed table must match, and a
+				// longer name must not.
+				for _, pat := range strings.Split(tables, ",") {
+					re := regexp.MustCompile(pat)
+					bare := strings.TrimSuffix(strings.TrimPrefix(pat, "(?i)^"), "$")
+					for _, name := range []string{bare, strings.ToUpper(bare), strings.ToUpper(bare[:1]) + bare[1:]} {
+						if !re.MatchString(name) {
+							t.Fatalf("pattern %q does not read table %q, which Debezium reads", pat, name)
+						}
+					}
+					if re.MatchString(bare + "_archive") {
+						t.Fatalf("pattern %q also reads %q", pat, bare+"_archive")
+					}
+				}
 				is.True(strings.Contains(setting(t, dsnLine, p), ")/"+tt.db+"?")) // the database is the dsn's
 				_, absent := noteWith(rc, "debezium-mysql/defaults/table.include.list")
 				is.True(!absent) // a list is set: no absent-list note
