@@ -271,7 +271,7 @@ writers and the lock removes it. What a crash can leave is the pre-existing dama
 
 Orphans may already exist in stores written by v0.20 through v0.22, so recovery is part of the fix.
 
-1. **Detect, read-only, at startup.** After the services `Init` and before the API serves, one pass finds
+1. **Detect, read-only, at startup.** After `initServices` has finished, which includes `ProvisionService.Init` (it writes, `pkg/conduit/runtime.go:1722`), and before the API serves, one pass finds
    connectors whose `PipelineID` has no pipeline, processors whose parent pipeline or connector has none, and (the
    reverse) pipeline or connector lists naming a child that does not exist. The reverse should be impossible given the
    single transactions above; the scan states it rather than assuming it. No writer is running, so the scan needs no lock
@@ -279,11 +279,24 @@ Orphans may already exist in stores written by v0.20 through v0.22, so recovery 
    (`orchestrator.orphaned_record`, with kind, ID, parent ID and suggestion), a gauge
    `conduit_orphaned_config_records{kind}`, and a finding in `conduit doctor` (which already supports `--json`).
 2. **Remove through the existing calls.** `Connectors.Delete` and `Processors.Delete` treat "parent not found" as the
-   orphan case: they skip the pipeline lookup, `RemoveConnector` and the run-admission mark (nothing can be running for
-   a pipeline that does not exist), take the lock keyed on the missing parent's ID, and otherwise follow the normal path
-   including the plugin delete hook and the `force` semantics of the force-delete design. A hook that fails still refuses
-   unless `force` is set, and a forced delete still writes the orphan-ledger entry. There is no new RPC and no new CLI
-   verb. For a connector that never started, there is no hook and the delete is a plain record removal.
+   orphan case. They skip only the parent lookup and `RemoveConnector`, which have nothing to act on. **They still run
+   the run check.** `IsActive(pipelineID)` and `TryLockForMutation(pipelineID)` key on the ID alone and cost nothing, and
+   "nothing can be running for a pipeline that does not exist" is an assumption, not a verified fact: a run could have
+   been admitted before the pipeline record was removed, or the record could have been removed under a live run by the
+   damage this document is repairing. If a run is found the delete is refused with the existing
+   `pipeline.running` code (`orchestrator.pipelineRunningErr`). This is the fail-closed rule applied to the repair path.
+   The rest is the normal path, including the plugin delete hook and the `force` semantics of the force-delete design.
+   A hook that fails still refuses unless `force` is set, and a forced delete still writes the orphan-ledger entry. There
+   is no new RPC and no new CLI verb. For a connector that never started there is no hook and the delete is a plain
+   record removal.
+
+   Lock key for an orphan. A connector orphan is keyed on its recorded `PipelineID`, the missing pipeline's ID, so the
+   "one lock per pipeline ID" statement stays true. A processor orphaned under a missing connector has no pipeline ID the
+   store can give us, so its key is the **connector ID**. That is a second key namespace in one map. Connector and pipeline
+   IDs are both UUIDs minted by `uuid.NewString()` for API-created records, so they do not collide, and the map key carries
+   a one-letter kind prefix (`p:` and `c:`) so it cannot collide even if an ID is user-chosen. If the orphaned connector
+   record still exists, the delete resolves through it to the pipeline ID and uses that key; the connector-ID key is used
+   only when the record is gone too.
 3. **Never automatic.** The scan does not delete. A connector record can stand for a replication slot, and dropping it
    is exactly the destructive action the delete-hook design makes explicit.
 
@@ -305,6 +318,7 @@ decision 3.
 | Process killed mid-write | Lock gone with the process; transactions are atomic, so no partial entity pair; startup scan reports old damage | gauge, `doctor` |
 | Waiter's target was deleted while it waited | Returns not found (or `has_children` for a delete) from the re-read; no write | API error |
 | Lock map entry leaks | Reference count removes it; a test asserts the map is empty after a stress run | test |
+| Orphan delete while a run still exists for the missing pipeline's ID | Refused with the existing running code; nothing is removed | API error |
 | Orphan delete races a new pipeline that reuses the ID | API-created pipelines get fresh UUIDs, so no reuse. Config-provisioned IDs are user-chosen, but the orchestrator never creates orphans for those (immutable) | none needed |
 | Provisioning and orchestrator touch the same pipeline | Disjoint by `ProvisionedBy`; verified by the existing immutability check | existing error code |
 | A second Conduit process uses the same store | The lock is process-local and does not help. Out of scope; fenced by the HA design | HA doc |
@@ -417,12 +431,12 @@ follows 3; 5 follows 4. Target v0.23. The critical path is about 10 agent-days; 
 
 ## Open decisions for DeVaris
 
-1. **Wait or refuse when the pipeline is already being written.** Recommend: wait up to 5 seconds, then refuse with
+1. **Wait or refuse when the pipeline is already being written.** Recommendation, and the reviewer agrees: a bounded wait of 5 seconds, then refuse with
    `orchestrator.pipeline_config_busy`. The alternative is an immediate refusal, like `TryLockForMutation`. Immediate
    refusal is simpler and cannot hold a request, but it turns two ordinary near-simultaneous calls from a UI, a CLI
    and an agent into retry loops the caller has to write. A bounded wait costs a goroutine for at most 5 seconds.
    The 5 seconds is a constant, not a config key.
-2. **Delete an orphan through the existing calls.** Recommend yes, hook first and `force` as designed for
+2. **Delete an orphan through the existing calls.** Recommend yes, with the run check kept (see above), hook first, and `force` as designed for
    `20261118-connector-force-delete-and-orphan-ledger.md`. The alternative is a new `repair` verb, which adds a surface for a
    case that should shrink to zero.
 3. **Startup with orphans present.** Recommend warn, gauge and `doctor`, and start. The rule is fail-closed where
