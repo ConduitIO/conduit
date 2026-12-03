@@ -420,7 +420,9 @@ func TestSource_AckBacklog200TablesLiveness(t *testing.T) {
 	// the (frozen) timer would flush; flush it as Teardown would.
 	src.Instance.persister.Flush(ctx)
 	waitFor(t, 30*time.Second, func() bool { c, _ := heldBytes(src); return c == 0 }, "backlog did not drain")
-	is.Equal(recv.Load(), int64(total))
+	// The backlog is released once Send returns, which can be before the
+	// receiver has counted the last batch: wait for it, do not read it.
+	waitFor(t, 30*time.Second, func() bool { return recv.Load() == int64(total) }, "receiver did not count every position")
 	is.NoErr(src.Teardown(ctx))
 }
 
@@ -804,6 +806,25 @@ func TestSource_AckBacklogBytesUnderflowHeals(t *testing.T) {
 	is.Equal(src.ackBacklog, 0)
 	is.Equal(len(msgs), 3)
 	src.ackMu.Unlock()
+
+	// onPersistFlushed: a unit on the unrequested side (seq > ackFlushReqSeq)
+	// that holds more bytes than ackUnrequestedBytes is drift. It must be
+	// reported through the coded path, not clamped silently.
+	msgs = nil
+	src.ackMu.Lock()
+	src.ackFlushReqSeq = 0
+	src.ackUnrequestedBytes = 5
+	src.ackPendingBytes = 10
+	src.ackBacklog, src.ackBytes = 1, 10
+	src.pendingAcks = []pendingAck{{seq: 1, positions: make([]opencdc.Position, 1), bytes: 10}}
+	src.deferredAckClosed = true // release instead of queueing for delivery
+	src.ackMu.Unlock()
+	src.onPersistFlushed(1, nil)
+	src.ackMu.Lock()
+	is.Equal(src.ackUnrequestedBytes, int64(0))
+	src.ackMu.Unlock()
+	is.True(len(msgs) >= 1)
+	is.Equal(msgs[0], "unrequested bytes went below zero")
 }
 
 // TestSource_AckBacklogBytesGauge: the held-bytes gauge follows the counter and

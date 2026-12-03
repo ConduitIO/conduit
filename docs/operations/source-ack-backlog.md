@@ -33,8 +33,9 @@ still reads every byte, so the cost grows with the position's size. From connect
 Check `conduit_source_position_bytes_max` for that source. The byte bound binds from about 3,355 B per position, which
 is about 46 Postgres tables on v0.24.0 or later: a 50-table source (about 3.6 KB per position) is held at about 37,000
 positions, and a 200-table source (about 14 KB) at about 9,400 positions, in both cases at 128 MiB. Positions still grow
-with the table count. On v0.23.x and earlier they were about twice that, so the bound binds earlier. The first run after upgrading to v0.24.0 can be larger, because positions written by
-earlier releases keep their longer entries until each table has been seen again.
+with the table count. On v0.23.x and earlier they were about twice that, so the bound binds earlier. The first run
+after upgrading to v0.24.0 can be larger, because positions written by earlier releases keep their longer entries until
+each table has been seen again.
 
 ### Alerts
 
