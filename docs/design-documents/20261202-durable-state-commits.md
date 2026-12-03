@@ -53,27 +53,48 @@ so it cannot see this.
 Run with `tests/durablebench/crash/crash.sh` in a disposable privileged `alpine` container on Docker Desktop
 (kernel `6.12.76-linuxkit`, aarch64), never on the host. An ext4 filesystem on a loop device sits behind a
 device-mapper table. `crash write` commits an increasing position, then appends it to an ack log on the container's
-root filesystem and fsyncs that (the stand-in for the upstream, which keeps the ack across our crash). After 3 s the
-table is switched to the `error` target (writeback can no longer reach the medium), the writer is killed with
-SIGKILL, the filesystem is force-unmounted, the table is switched back, the filesystem is remounted (journal replay)
-and `crash verify` reopens the store and compares. `dm-flakey` is not in this kernel; the `error` target gives the
-same property for this purpose: what was fsynced is on the medium, what was only in the page cache is gone.
+root filesystem and fsyncs that (the stand-in for the upstream, which keeps the ack across our crash). After 3 s
+(short case) or 10 s (big case) the writer is frozen, the table is switched to the `error` target (writeback can no
+longer reach the medium) and the writer is killed with SIGKILL. Then the old mount, dm device and loop device are
+torn down, the kernel caches are dropped, and the store is reopened through a new loop and dm device over the same
+medium (ext4 journal replay) and compared with the ack log. `dm-flakey` is not in this kernel; the `error` target
+gives the same property for this purpose: what was fsynced is on the medium, what was only in the page cache is gone.
 
-| Store and setting | Run 1 | Run 2 | Run 3 |
-| --- | --- | --- | --- |
-| badger default (Conduit today) | LOST restored 0, acked 6450 | LOST restored 0, acked 10061 | LOST restored 0, acked 12078 |
-| badger `SyncWrites: true` | OK 2857 = 2857 | OK 4643 = 4643 | OK 5561 = 5561 |
-| badger default + `db.Sync()` after commit | OK 4113 = 4113 | OK 3528 = 3528 | OK 5542 = 5542 |
-| SQLite WAL `synchronous=NORMAL` (Conduit today) | LOST 9996 < 10987 | LOST 4996 < 5432 | LOST 10996 < 11123 |
-| SQLite WAL `synchronous=FULL` | OK 3362 vs 3361 | OK 4865 = 4865 | OK 1906 = 1906 |
+The script fails the run unless, in every case, all of these hold before the remount: plain `umount` succeeded (no
+`-f`, no `-l`, no `|| true`) and the mountpoint is gone from `/proc/mounts`; the old dm and loop devices are removed
+and no longer listed; `/proc/sys/vm/drop_caches` was written; and a canary is absent. The canary is content written,
+after the cut and never synced, into a pre-created empty file on a second quiet filesystem that goes through the
+same cut and teardown (the writer's own filesystem cannot host it: its in-flight I/O hits the error target and ext4
+goes read-only). A surviving canary means a cache outlived the teardown, and the run fails with "the cache drop is
+not real". All 40 cases below passed those assertions. A first version used `umount -f -l ... || true` and reused
+the loop device; the review was right that it could not show the cache was gone, and the assertions above replace it.
 
-"restored 0" is the whole store: badger kept the commits only in its memory-mapped files, so nothing reached the
-medium in 3 s. A restored position ahead of the ack (3362 vs 3361) is correct: the commit was durable and the process
-died before the ack.
+"Big" differs from "short" so that new files are created, where a missing directory fsync would lose data. Badger:
+256 KB memtables (new `.sst` files each flush: 2 to 6 present at the cut), 1 MB value-log files with a 100 KB
+value every tenth commit (35 to 222 `.vlog` files present at the cut, i.e. rotation), 8 KB filler writes.
+SQLite: 16 KB filler rows and a forced `PRAGMA wal_checkpoint(TRUNCATE)` every 200 commits (22 to 125 checkpoints before the cut).
+4 runs of each case:
+
+| Store and setting | Short (3 s) | Big (10 s, new files and checkpoints) |
+| --- | --- | --- |
+| badger default (Conduit today) | LOST 4/4: restored 0 each, acked 3880 to 11981 | LOST 4/4: 4 to 25 acked positions behind (restored 8266 to 24299) |
+| badger `SyncWrites: true` | OK 4/4 | OK 4/4 |
+| badger default + `db.Sync()` after commit | OK 4/4 | OK 4/4 |
+| SQLite WAL `synchronous=NORMAL` (Conduit today) | LOST 4/4: 448 to 869 behind | LOST 4/4: 8 to 172 behind |
+| SQLite WAL `synchronous=FULL` | OK 4/4 | OK 4/4 |
+
+OK means restored is at or above the last acked position: restored one ahead of the ack (for example 3362 against
+3361) is correct, the commit was durable and the process died before the ack. **No run lost anything under the new
+defaults, including the cases that rotate memtables and value-log files and checkpoint the WAL.** On badger default
+"restored 0" in the short case is the whole store: badger kept the commits only in its memory-mapped files. In the big
+case the loss is smaller only because a memtable flush to an `.sst` happens to have been synced by then; the
+acked-but-not-restored tail is still lost.
 
 What this does not show: a physical drive's volatile write cache (the "medium" is a loop file in the Docker VM, whose
-own page cache and the host's are below it), and a real power rail. The Linux kernel's behavior on `fsync` is what is
-verified. To close the rest, the maintainer session should run the AWS reproduction below.
+own page cache and the host's are below it), a real power rail, and filesystems other than ext4 (XFS and others
+differ in directory-entry durability; badger and SQLite fsync the directory themselves when they create files, which
+the big case exercises on ext4 only). To close the rest, the maintainer session should run the AWS reproduction
+below.
 
 **Proposed AWS reproduction (not run).** One disposable EC2 instance with a gp3 data volume, Postgres source
 (logical slot) and Conduit with badger on the data volume, a generator-to-log pipeline. Let it run 30 s, then
@@ -99,7 +120,13 @@ Make a committed transaction durable on return, as a store option that defaults 
 
 - `badger.New` takes `SyncWrites` (default **true**) and sets `opt.SyncWrites`.
 - `sqlite.New` takes `Synchronous` (default **FULL**; accepted `NORMAL|FULL|EXTRA`) in its DSN.
-- Postgres: no change; add a startup check that `SHOW synchronous_commit` is `on` or `remote_write`/`remote_apply`/`local` and fail with a coded error if `off`, because Conduit's contract does not hold on it.
+- Postgres: no store change. Add a startup check, in the Conduit bump PR, that refuses to start with a coded error
+  naming the setting when `SHOW fsync` is `off`, or when `SHOW synchronous_commit` is `off`. `on`, `local`,
+  `remote_write` and `remote_apply` pass: each flushes the local WAL before the commit returns (`remote_write` and
+  `remote_apply` add a standby wait on top, and Conduit's contract is about local stable storage). `fsync=off`
+  breaks the contract regardless of `synchronous_commit` (the WAL is never flushed), which is why both are read.
+  The check runs on the pool's connection at startup; a role or database default is visible there, a per-session
+  `SET` made later by other code is not, and Conduit does not issue one.
 - `database.AcceptanceTest` gains a durability case: an optional `Crasher` interface that a store test fake or the
   real store (badger and SQLite via a child process killed after a simulated unsynced state) implements, asserting
   that a committed key survives.
@@ -200,11 +227,26 @@ an fsync (see _Cost_). Rollback is the opt-out key or a revert of the commons bu
 
 ## Interim
 
-Until the commons change ships, `main` and the next release carry this gap. CLAUDE.md's October 2026 rules do not
-let a session defer it, and they do not let a session pick availability over safety here: the choices are the
-commons release before the cut, a fail-closed default (refuse to start on badger or SQLite without an explicit
-`db.allowUnsyncedCommits`), or blocking the release. Refusing to start would break every existing install on
-upgrade, so this document recommends the first and flags the decision to the maintainer; it does not make it.
+The fix is in review as `conduit-commons` PR 372 ("badger and sqlite commit durably by default"):
+<https://github.com/ConduitIO/conduit-commons/pull/372>.
+
+**Default if it misses the cut: the v0.23 release is blocked.** v0.23 does not ship unless the commons release
+carrying #372 has been published and the Conduit bump to it (version bump, the `db.*` config keys, the Postgres
+`fsync` / `synchronous_commit` startup check, the persister test and guards below) has merged. The October 2026
+rules do not let a session defer this, and do not let a session choose availability over safety here. The only
+other way a release goes out with the gap is a fail-closed interim (refuse to start on badger or SQLite without an
+explicit `db.allowUnsyncedCommits`) that DeVaris accepts in writing on this PR; refusing to start breaks every
+existing install on upgrade, so it is not proposed.
+
+**Shipped releases already carry the gap.** v0.22.x and earlier open badger and SQLite non-durably. Proposed, and
+**needing DeVaris's decision**: backport the bumped commons and the Conduit change to `release/v0.22.x` as a
+`cherry-pick -x` of the merged `main` commits, with the same tests, as a patch release, since the change alters no
+serialized format and rolls back with the opt-out key (see _Upgrade and rollback_). If he declines, the supported
+release branch stays exposed and the release notes of the next patch must say so in the first line.
+
+Both engines take the persister path above: classic uses `connector.Source` directly, and arch-v2 wraps it
+(`pkg/lifecycle-poc/service.go:1566` casts to `*connector.Source`, and `funnel.Source.Ack` is that method), so
+neither is exempt.
 
 ## Tests and guards (land with the fix)
 
