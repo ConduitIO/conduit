@@ -2420,7 +2420,7 @@ Author: Meroxa, Inc.
 | `sdk.schema.extract.key.enabled` | bool | true | no | Whether to extract and decode the record key with a schema. |  |
 | `sdk.schema.extract.payload.enabled` | bool | true | no | Whether to extract and decode the record payload with a schema. |  |
 
-## 3. Error codes (210)
+## 3. Error codes (211)
 
 | Reason | gRPC status | Description |
 | --- | --- | --- |
@@ -2570,6 +2570,7 @@ Author: Meroxa, Inc.
 | `processor.js_output_limit_exceeded` | ResourceExhausted | CodeJSOutputLimitExceeded is raised when the record a script returns nests deeper than 10,000 levels, or expands to more than about 16.7 million map entries and slice elements once shared values are counted at each place they appear (a value referenced from many parents is copied once per parent by Record.Clone). Both would exhaust the stack or memory of the whole process in the next recursive consumer. The record is not emitted and nothing is truncated; it fails like any other processor error. ResourceExhausted: the output exceeds a fixed limit. |
 | `processor.js_script_not_regular` | InvalidArgument | CodeJSScriptNotRegular is raised when script.path (or a required module) is not a regular file: a FIFO would block the read forever and a device never ends. |
 | `processor.js_script_too_large` | ResourceExhausted | CodeJSScriptTooLarge is raised when script.path (or a required module) names a file larger than 10 MiB. The whole file would be read into memory and compiled, on every pipeline start, by a setting an API writer controls. Nothing is truncated; use a smaller script. |
+| `processor.panic` | Internal | CodeProcessorPanic is returned when a processor panicked in Configure, Open, Process or Teardown and the engine recovered. A panic is a bug in the processor, not a bad record: the error names the processor and the panic value, and the stack is in the debug log. Internal: the engine, not the pipeline configuration, is at fault.  During Process the records of the call are nacked with this error, so the configured DLQ policy applies, and the pipeline then stops (Degraded) because the processor's state is unknown. During Open or Teardown the error fails the pipeline start or stop like any other open or teardown error. |
 | `processor.plugin_not_found` | NotFound | CodeProcessorPluginNotFound is raised when a referenced processor plugin cannot be located. |
 | `processor.protobuf_decode.message_index` | InvalidArgument | CodeMessageIndex is returned when the Confluent message-index prefix is malformed or out of range. |
 | `processor.protobuf_decode.reference_resolve` | FailedPrecondition | CodeReferenceResolve is returned when a schema reference cannot be resolved, or the reference graph forms a cycle. |

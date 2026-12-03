@@ -18,12 +18,16 @@ package funnel
 
 import (
 	"context"
+	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-processor-sdk"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
+	"github.com/conduitio/conduit/pkg/processor/panicguard"
 )
 
 type ProcessorTask struct {
@@ -32,6 +36,11 @@ type ProcessorTask struct {
 	logger    log.CtxLogger
 
 	metrics ProcessorMetrics
+
+	// panicked is set when the processor panicked in Process (#3474). Its state
+	// is unknown from then on, so Do refuses to call it again. The task is built
+	// per pipeline run, so a restart gets a fresh processor and a clear flag.
+	panicked atomic.Bool
 }
 
 type Processor interface {
@@ -65,7 +74,12 @@ func (t *ProcessorTask) ID() string {
 
 func (t *ProcessorTask) Open(ctx context.Context) error {
 	t.logger.Debug(ctx).Msg("opening processor")
-	err := t.processor.Open(ctx)
+	var err error
+	if pErr := panicguard.Call(ctx, t.logger, t.id, panicguard.PhaseOpen, func() {
+		err = t.processor.Open(ctx)
+	}); pErr != nil {
+		err = pErr
+	}
 	if err != nil {
 		return cerrors.Errorf("failed to open processor: %w", err)
 	}
@@ -75,7 +89,13 @@ func (t *ProcessorTask) Open(ctx context.Context) error {
 
 func (t *ProcessorTask) Close(ctx context.Context) error {
 	t.logger.Debug(ctx).Msg("tearing down processor")
-	return t.processor.Teardown(ctx)
+	var err error
+	if pErr := panicguard.Call(ctx, t.logger, t.id, panicguard.PhaseTeardown, func() {
+		err = t.processor.Teardown(ctx)
+	}); pErr != nil {
+		return pErr
+	}
+	return err
 }
 
 // Do processes a batch of records using the processor plugin. It returns
@@ -99,9 +119,39 @@ func (t *ProcessorTask) Close(ctx context.Context) error {
 //     we used, the processor will mark the batch as [X, X, F, X, F], leaving the
 //     filtered records as is.
 func (t *ProcessorTask) Do(ctx context.Context, b *Batch) error {
+	// Invariant 1/3: once the processor has panicked its state is unknown, so
+	// nothing more is handed to it. Returning an error leaves this batch unacked
+	// and unnacked: the source replays it on restart, so no record is lost and
+	// none is acked unprocessed. Fatal, so the pipeline degrades instead of
+	// recovering in a loop (#2997).
+	// guard: funnel-processor-panicked-refuses-more-records tests=^TestProcessorTask_Do_Panic
+	if t.panicked.Load() {
+		ce := conduiterr.New(panicguard.CodeProcessorPanic, fmt.Sprintf(
+			"processor %q panicked on an earlier batch and its state is unknown; "+
+				"refusing to process %d more record(s)", t.id, len(b.ActiveRecords())))
+		ce.Suggestion = "restart the pipeline to get a fresh processor. No record in this batch was " +
+			"acked, so it is redelivered. See docs/operations/processor-panic.md"
+		return cerrors.FatalError(ce)
+	}
+
 	start := time.Now()
 	recsIn := b.ActiveRecords()
-	recsOut := t.processor.Process(ctx, recsIn)
+	var recsOut []sdk.ProcessedRecord
+	panicErr := panicguard.Call(ctx, t.logger, t.id, panicguard.PhaseProcess, func() {
+		recsOut = t.processor.Process(ctx, recsIn)
+	})
+	// Invariant 1/3: the processor did not process these records, so nack every
+	// one of them with the coded error and let the DLQ policy decide; never ack
+	// them and never drop them. A batch call cannot say which record panicked,
+	// so the whole call is nacked. The next Do call degrades the pipeline.
+	// guard: funnel-processor-panic-nacks-batch tests=^TestProcessorTask_Do_Panic
+	if panicErr != nil {
+		t.panicked.Store(true)
+		recsOut = make([]sdk.ProcessedRecord, 0, len(recsIn))
+		for range recsIn {
+			recsOut = append(recsOut, sdk.ErrorRecord{Error: panicErr})
+		}
+	}
 
 	if len(recsOut) == 0 {
 		return cerrors.Errorf("processor didn't return any records")

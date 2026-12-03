@@ -4,6 +4,7 @@
 # renamed) and when a marker is missing here. The workflow also fails a PR that
 # removes a line from this file unless its body has `guardmut-removed: <reason>`.
 # Sorted; one name per line.
+classic-processor-panic-nacks-and-stops
 classic-stop-releases-ack-waiters
 connector-close-skips-plugin-only-when-never-started
 connector-connector-checkstartable
@@ -27,6 +28,8 @@ funnel-multiack-nack-after-failed-release-refused
 funnel-multiack-nack-double-vote-refused
 funnel-nack-rejects-empty-position
 funnel-ordered-source-ack
+funnel-processor-panic-nacks-batch
+funnel-processor-panicked-refuses-more-records
 funnel-stop-drains-before-teardown
 lifecycle-checkstartable-before-build
 lifecycle-dlq-drops-record-content
@@ -36,6 +39,7 @@ lifecycle-poc-waitpipeline-chain
 lifecycle-poc-waitpipeline-last
 lifecycle-waitpipeline-chain
 lifecycle-waitpipeline-last
+processor-panic-recovered
 processor-restore-no-overwrite
 processor-restore-no-store-write-in-txn
 source-ack-backlog-bound
