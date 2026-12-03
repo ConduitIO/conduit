@@ -23,6 +23,8 @@ name: power-cut
 on:
   schedule:
     - cron: '35 5 * * *'
+  push:
+    branches: [ fix/3470-commons-durable ] # TEMPORARY: dispatch needs the file on main; removed before handoff
   workflow_dispatch:
     inputs:
       runs:
