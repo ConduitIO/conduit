@@ -18,6 +18,7 @@ import (
 	"fmt"
 
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 )
 
 var (
@@ -65,22 +66,29 @@ const (
 // fatal/non-fatal classification see exactly what they saw before.
 type NackedError struct{ Err error }
 
-// NewNackedError labels err as the outcome of a nack the DLQ did not take. A
-// nil err stays nil: a nack that carries no error (a WASM processor's error
-// record without one) returned no error before the label existed and still
-// does; wrapping it would turn a nil return into a non-nil one.
+// NewNackedError labels err as the outcome of a nack the DLQ did not take. It
+// never returns nil: a nack that carries no error (a WASM processor's error
+// record without one) is still a nack the DLQ refused, and returning nil
+// would let the caller read it as handled (the source acker acks the record
+// upstream). It fails closed with CodeNackWithoutReason instead, so the nack
+// reaches recovery and the metric like any other (invariants 1 and 3).
 func NewNackedError(err error) error {
 	if err == nil {
-		return nil
+		ce := conduiterr.New(CodeNackWithoutReason, nackWithoutReasonMessage)
+		ce.Suggestion = "find the processor or connector that nacked the record and make it return an error " +
+			"that says why; the record is read again until it is handled"
+		err = ce
 	}
 	return &NackedError{Err: err}
 }
 
+const nackWithoutReasonMessage = "record nacked without an error"
+
 // Error returns the wrapped error's text unchanged. It is safe on a nil
-// wrapped error.
+// wrapped error (a second line of defence; NewNackedError never builds one).
 func (e *NackedError) Error() string {
 	if e.Err == nil {
-		return "record nacked without an error"
+		return nackWithoutReasonMessage
 	}
 	return e.Err.Error()
 }

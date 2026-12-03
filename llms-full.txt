@@ -2420,7 +2420,7 @@ Author: Meroxa, Inc.
 | `sdk.schema.extract.key.enabled` | bool | true | no | Whether to extract and decode the record key with a schema. |  |
 | `sdk.schema.extract.payload.enabled` | bool | true | no | Whether to extract and decode the record payload with a schema. |  |
 
-## 3. Error codes (211)
+## 3. Error codes (212)
 
 | Reason | gRPC status | Description |
 | --- | --- | --- |
@@ -2541,6 +2541,7 @@ Author: Meroxa, Inc.
 | `pipeline.fanout_requires_arch_v2` | FailedPrecondition | CodeFanOutRequiresArchV2 is raised when a processor returns a fan-out result (sdk.MultiRecord — one input record producing N output records, e.g. ai.chunk, split, clone) on the classic default pipeline engine, which is one-record-in-one-record-out and cannot run it. Record fan-out needs the preview engine, pipeline architecture v2 (pkg/lifecycle-poc/funnel), enabled with --preview.pipeline-arch-v2 or preview.pipeline-arch-v2: true; the postgres-pgvector-rag template is one such pipeline. A single pipeline engine that supports record fan-out is planned (design #2971). FailedPrecondition: the pipeline as configured cannot run on this engine. |
 | `pipeline.flush_on_close_failed` | Aborted | CodeFlushOnCloseFailed is returned when a destination task is closed with buffered or queued work it could not write and acknowledge. Close still tears the destination down, but reports this so a stop that left records unwritten is not mistaken for a clean one. Nothing is lost (invariant 3): the records were never acknowledged upstream and replay on restart. |
 | `pipeline.instance_not_found` | NotFound | CodePipelineNotFound is raised when a referenced pipeline instance cannot be located. |
+| `pipeline.nack_without_reason` | Internal | CodeNackWithoutReason is raised when a record was nacked with no error attached (for example a WASM processor's error record without an error) and the dead-letter queue did not take it. The nack is not dropped: the run ends with this error and is recovered like any other nack, and the record is read again. Internal: the component that nacked is at fault. |
 | `pipeline.name_already_exists` | AlreadyExists | CodePipelineNameAlreadyExists is raised when a pipeline config's name collides with an existing pipeline's name. |
 | `pipeline.name_missing` | InvalidArgument | CodePipelineNameMissing is raised when a pipeline config is missing the required name field. |
 | `pipeline.not_running` | FailedPrecondition | CodePipelineNotRunning is raised when an operation requires the pipeline to be running, but it is currently stopped. |

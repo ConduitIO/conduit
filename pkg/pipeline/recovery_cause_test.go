@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/matryer/is"
 )
 
@@ -42,15 +43,23 @@ func TestRecoveryCause(t *testing.T) {
 	is.Equal(RecoveryMessage(base), "recovering after a failed run (cause: other): record too large")
 }
 
-// TestNackedError_NilError pins the review finding on #3484: a nack without an
-// error (a WASM processor's error record with no Error) must neither panic in
-// Error() nor turn a nil return into a non-nil one.
+// TestNackedError_NilError pins the review findings on #3484: a nack without an
+// error (a WASM processor's error record with no Error) must not panic in
+// Error() and must NOT turn into "no error" (fail closed): it becomes a coded
+// nack error, so the nack still reaches recovery.
 func TestNackedError_NilError(t *testing.T) {
 	is := is.New(t)
 
-	is.True(NewNackedError(nil) == nil) // behaviour before the label: nil stays nil
-
-	var err error = &NackedError{Err: nil}
-	is.Equal(err.Error(), "record nacked without an error") // panicked with a nil dereference
+	err := NewNackedError(nil)
+	is.True(err != nil) // a nil return would read as handled
+	is.Equal(err.Error(), "record nacked without an error")
+	ce, ok := conduiterr.Get(err)
+	is.True(ok)
+	is.Equal(ce.Code.Reason(), "pipeline.nack_without_reason")
+	is.True(ce.Suggestion != "")
 	is.Equal(RecoveryCause(err), RecoveryCauseNack)
+	is.True(!cerrors.IsFatalError(err)) // recovered, not degraded
+
+	// the second line of defence
+	is.Equal((&NackedError{}).Error(), "record nacked without an error")
 }

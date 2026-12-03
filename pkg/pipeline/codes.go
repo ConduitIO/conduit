@@ -58,6 +58,12 @@ var (
 	// change is a short store write, never a node operation. Unavailable: retry
 	// the start shortly.
 	CodePipelineConfigChanging = conduiterr.Register("pipeline.config_changing", codes.Unavailable)
+	// CodeNackWithoutReason is raised when a record was nacked with no error
+	// attached (for example a WASM processor's error record without an error)
+	// and the dead-letter queue did not take it. The nack is not dropped: the
+	// run ends with this error and is recovered like any other nack, and the
+	// record is read again. Internal: the component that nacked is at fault.
+	CodeNackWithoutReason = conduiterr.Register("pipeline.nack_without_reason", codes.Internal)
 	// CodeStatusPersistFailed is raised when a pipeline's status could not be
 	// written to the pipeline store. The in-memory status, which the API, the
 	// CLI and the lifecycle read, has already moved; the store still holds

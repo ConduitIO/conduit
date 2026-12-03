@@ -28,6 +28,7 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/metrics"
 	"github.com/conduitio/conduit/pkg/foundation/metrics/noop"
 	"github.com/conduitio/conduit/pkg/lifecycle/stream/mock"
+	"github.com/conduitio/conduit/pkg/pipeline"
 	"github.com/google/uuid"
 	"github.com/matryer/is"
 	"go.uber.org/mock/gomock"
@@ -375,4 +376,40 @@ func TestDLQWindow_NackThresholdExceeded(t *testing.T) {
 			},
 		)
 	}
+}
+
+// TestDLQHandlerNode_Nack_DisabledDLQ_NilReason: a nack with no reason must not
+// come back as nil. SourceAckerNode acks the record at the source when Nack
+// returns nil, so a nil here would treat a nacked record as stored in the DLQ.
+func TestDLQHandlerNode_Nack_DisabledDLQ_NilReason(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+
+	dlqHandler := mock.NewDLQHandler(ctrl)
+	dlqHandler.EXPECT().Open(gomock.Any()).Return(nil)
+	dlqHandler.EXPECT().Close(gomock.Any()).Return(nil)
+
+	n := &DLQHandlerNode{
+		Name:                "dlq-test",
+		Handler:             dlqHandler,
+		WindowSize:          1,
+		WindowNackThreshold: 0, // the DLQ is disabled
+	}
+	n.Add(1)
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		is.NoErr(n.Run(ctx))
+	}()
+
+	err := n.Nack(&Message{Ctx: ctx}, NackMetadata{Reason: nil})
+	is.True(err != nil) // fail closed
+	is.Equal(pipeline.RecoveryCause(err), pipeline.RecoveryCauseNack)
+	is.True(!cerrors.IsFatalError(err)) // recovered, not degraded
+
+	n.Done()
+	is.NoErr((*csync.WaitGroup)(&wg).WaitTimeout(context.Background(), time.Second))
 }

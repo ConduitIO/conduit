@@ -27,9 +27,10 @@ import (
 
 // TestDLQ_Nack_DisabledDLQ_NilError pins the review finding on #3484: a nack
 // that carries no error (a WASM processor's error record without one) reaches
-// the disabled DLQ (threshold 0) and returned (n, nil) before the recovery
-// label existed. The label must not turn that into a non-nil error whose
-// Error() panics, and a nack that does carry an error must keep its text.
+// the disabled DLQ (threshold 0). It used to come back as (0, nil), which the
+// worker reads as "nothing to report" and so skipped the record silently. It
+// must fail closed: a non-nil, recoverable nack error. A nack that does carry
+// an error keeps its text.
 func TestDLQ_Nack_DisabledDLQ_NilError(t *testing.T) {
 	is := is.New(t)
 	ctx := context.Background()
@@ -38,8 +39,10 @@ func TestDLQ_Nack_DisabledDLQ_NilError(t *testing.T) {
 	batch := NewBatch([]opencdc.Record{{}})
 	batch.Nack(0, nil)
 	n, err := d.Nack(ctx, batch, "task")
-	is.NoErr(err) // before the label: (0, nil)
+	is.True(err != nil) // fail closed: a nil here read as handled and the record was skipped
 	is.Equal(n, 0)
+	is.Equal(pipeline.RecoveryCause(err), pipeline.RecoveryCauseNack)
+	is.True(!cerrors.IsFatalError(err)) // recovered, not degraded
 
 	d = NewDLQ("dlq", nil, log.Nop(), NoOpConnectorMetrics{}, 1, 0)
 	batch = NewBatch([]opencdc.Record{{}})
