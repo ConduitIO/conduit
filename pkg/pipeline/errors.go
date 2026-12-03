@@ -73,6 +73,10 @@ type NackedError struct{ Err error }
 // upstream). It fails closed with CodeNackWithoutReason instead, so the nack
 // reaches recovery and the metric like any other (invariants 1 and 3).
 func NewNackedError(err error) error {
+	// Invariants 1 and 3: a nack without an error is still a nack. Returning
+	// nil here makes the caller read the record as handled (the classic source
+	// acker acks it upstream; the arch v2 worker skips it).
+	// guard: pipeline-nack-without-reason-fails-closed tests=^TestNackedError_NilError$
 	if err == nil {
 		ce := conduiterr.New(CodeNackWithoutReason, nackWithoutReasonMessage)
 		ce.Suggestion = "find the processor or connector that nacked the record and make it return an error " +

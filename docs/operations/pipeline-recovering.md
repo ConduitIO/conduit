@@ -58,9 +58,10 @@ The status error of a `recovering` pipeline has the form
 recovering after a failed run (cause: <cause>): <error>
 ```
 
-`<cause>` is `nack` or `other`. The prefix up to and including `): ` and the set of `<cause>` values are stable: values
-may be added, never renamed or removed, and clients may parse them. `<error>` is free text (the error that ended the
-run, with the same content the `degraded` status error would carry) and may change between releases.
+`<cause>` is `nack` or `other`. The text up to the colon that follows the closing parenthesis, and the set of
+`<cause>` values, are stable: values may be added, never renamed or removed, and clients may parse them. `<error>` is
+free text (the error that ended the run, with the same content the `degraded` status error would carry) and may change
+between releases.
 
 `conduit_pipeline_recoveries_total` is incremented once per recovery, with the same `cause`. Summed over `cause` it
 equals the older `pipeline_recovering_count`, which counts the same events without the cause label. Prefer the
