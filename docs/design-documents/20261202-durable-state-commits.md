@@ -8,10 +8,11 @@ storage. A power loss, kernel panic or hypervisor reset after the upstream ack t
 than the ack: the records between the two are never delivered by a source that cannot replay below its acked point.
 Issue #3470. Tier 1 (positions and checkpoint path, invariants 1, 2, 3 and 5).
 
-Reproduced on a real Linux kernel with a simulated power cut (below): badger with Conduit's settings lost every
-acked position in 3 of 3 runs, SQLite `synchronous=NORMAL` lost the tail of the acked positions in 3 of 3, and the
-candidate settings lost none in 3 of 3 (badger `SyncWrites: true`, badger `db.Sync()` after commit, SQLite
-`synchronous=FULL`). Postgres is already durable.
+Reproduced on a real Linux kernel with a simulated power cut (below), 4 runs per case: badger with Conduit's
+settings lost acked positions in 4 of 4 runs (the whole store in the short case), SQLite `synchronous=NORMAL` lost the
+tail of the acked positions in 4 of 4, and the durable settings lost none in 4 of 4 (badger `SyncWrites: true`, badger
+`db.Sync()` after commit, SQLite `synchronous=FULL`), including cases that create new files. Postgres is already
+durable.
 
 **The fix belongs in `conduit-commons`, not here.** Neither the `database.DB` interface nor the badger and SQLite
 constructors in v0.13.1 give Conduit a way to ask for a durable commit, and Conduit cannot reach the badger handle or
@@ -61,13 +62,19 @@ medium (ext4 journal replay) and compared with the ack log. `dm-flakey` is not i
 gives the same property for this purpose: what was fsynced is on the medium, what was only in the page cache is gone.
 
 The script fails the run unless, in every case, all of these hold before the remount: plain `umount` succeeded (no
-`-f`, no `-l`, no `|| true`) and the mountpoint is gone from `/proc/mounts`; the old dm and loop devices are removed
-and no longer listed; `/proc/sys/vm/drop_caches` was written; and a canary is absent. The canary is content written,
-after the cut and never synced, into a pre-created empty file on a second quiet filesystem that goes through the
-same cut and teardown (the writer's own filesystem cannot host it: its in-flight I/O hits the error target and ext4
-goes read-only). A surviving canary means a cache outlived the teardown, and the run fails with "the cache drop is
-not real". All 40 cases below passed those assertions. A first version used `umount -f -l ... || true` and reused
-the loop device; the review was right that it could not show the cache was gone, and the assertions above replace it.
+`-f`, no `-l`, no `|| true`) and the mountpoint is gone from `/proc/mounts`; `dmsetup remove` of the store's dm device
+and the loop detach succeeded and neither is listed any more; and `/proc/sys/vm/drop_caches` was written. **The proof
+that the store's own page cache did not survive is that teardown plus the remount through a new dm and loop device**:
+the old block device that held the dirty pages no longer exists, so the reopened store can only see what reached the
+medium. A first version used `umount -f -l ... || true` and reused the loop device; the review was right that it could
+not show that, and the assertions above replace it.
+
+A second, quiet filesystem goes through the same cut and teardown with a canary: content written after the cut, never
+synced, into a pre-created empty file. If it is present after the remount the run fails ("the cache drop is not
+real"). It does **not** prove anything about the store's filesystem; it shows only that the cut works, i.e. that an
+unsynced write on a device behind the `error` target does not reach the medium. It is a separate filesystem because
+the writer's own cannot host it: its in-flight I/O hits the error target and ext4 goes read-only. All 40 cases below
+passed these assertions.
 
 "Big" differs from "short" so that new files are created, where a missing directory fsync would lose data. Badger:
 256 KB memtables (new `.sst` files each flush: 2 to 6 present at the cut), 1 MB value-log files with a 100 KB
@@ -113,13 +120,16 @@ fsync latency on EBS (0.5-3 ms is the usual range) is the number this Mac cannot
 - The persister keeps the split-on-oversize behavior of #3469: a healthy flush is one transaction.
 - Cost stays bounded by the flush rate, not the record rate.
 
-## Decision (proposed; needs a `conduit-commons` change)
+## Decision (implemented in `conduit-commons` PR 372, not yet released)
 
-Make a committed transaction durable on return, as a store option that defaults to durable, set by
-`conduit-commons` at the store level:
+Make a committed transaction durable on return, by default, in the `conduit-commons` stores. This is what PR 372
+(<https://github.com/ConduitIO/conduit-commons/pull/372>) ships; it adds no `SyncWrites` or `Synchronous` parameter:
 
-- `badger.New` takes `SyncWrites` (default **true**) and sets `opt.SyncWrites`.
-- `sqlite.New` takes `Synchronous` (default **FULL**; accepted `NORMAL|FULL|EXTRA`) in its DSN.
+- `badger.New(l, path, opts ...Option)` opens with `SyncWrites: true`. `badger.AllowUnsyncedCommits()` is the one
+  option; it sets `SyncWrites: false`. A failed sync is returned by `Commit`.
+- `sqlite.New(ctx, l, path, table, opts ...Option)` runs WAL with `synchronous=FULL` plus `fullfsync(1)` and
+  `checkpoint_fullfsync(1)` (the last two matter on macOS). `sqlite.AllowUnsyncedCommits()` restores `NORMAL`.
+- On darwin the badger store also flushes after each commit; see _macOS_.
 - Postgres: no store change. Add a startup check, in the Conduit bump PR, that refuses to start with a coded error
   naming the setting when `SHOW fsync` is `off`, or when `SHOW synchronous_commit` is `off`. `on`, `local`,
   `remote_write` and `remote_apply` pass: each flushes the local WAL before the commit returns (`remote_write` and
@@ -127,14 +137,18 @@ Make a committed transaction durable on return, as a store option that defaults 
   breaks the contract regardless of `synchronous_commit` (the WAL is never flushed), which is why both are read.
   The check runs on the pool's connection at startup; a role or database default is visible there, a per-session
   `SET` made later by other code is not, and Conduit does not issue one.
-- `database.AcceptanceTest` gains a durability case: an optional `Crasher` interface that a store test fake or the
-  real store (badger and SQLite via a child process killed after a simulated unsynced state) implements, asserting
-  that a committed key survives.
+
+The opt-out has one name everywhere: `AllowUnsyncedCommits` in `conduit-commons` (both stores), and the Conduit
+config key `db.allowUnsyncedCommits` that passes it. It is off by default, loudly named, and logged at warn on every
+start, per the "fail closed at decision points" rule.
+
+PR 372 does not add a durability case to `database.AcceptanceTest`. A cross-store crash case in the acceptance suite
+(an optional interface that a store implements to simulate losing unsynced state) is **future work**, not part of this
+decision, and nothing below depends on it.
 
 Conduit then needs no persister change: `Transaction.Commit` returning is the durability point, which is what
-`writeBatch`'s invariant comment already claims. Conduit's change after the commons release is the version bump, a
-`db.<store>.sync` config key (default on, loud name for the unsafe opt-out, per the "fail closed at decision points"
-rule) and the guards and tests below.
+`writeBatch`'s invariant comment already claims. Conduit's change after the commons release is the version bump, the
+`db.allowUnsyncedCommits` key, the Postgres check and the guards and tests below.
 
 ### Alternatives
 
@@ -165,12 +179,20 @@ Decision (DeVaris): fix it in `conduit-commons`, in the same change as #372.
 
 `SyncWrites: true` is not power-loss durable on darwin. Badger's mmap code is ristretto's, and it syncs with
 `msync(MS_SYNC)` (`z/mmap_darwin.go:47`), which on macOS does not flush the drive's cache; only `fcntl(F_FULLFSYNC)`
-does. So the badger fix in the Decision section is correct on Linux and incomplete on darwin. Chosen: on darwin only,
-the commons badger store calls `F_FULLFSYNC` on a file in the badger directory after each commit. Which file, and why
-one call covers the whole commit, is argued in the commons PR and is not verified here. A failure of that call fails
-the commit (so the persister fails the connector and releases no ack), and `AllowUnsyncedCommits` skips it, as it
-skips `SyncWrites` on every platform. An issue will be filed upstream in ristretto for `msync` on darwin; the commons
-call is the fix until that lands and stays until a ristretto release is adopted.
+does. So the badger setting in the Decision section is correct on Linux and incomplete on darwin. PR 372 adds, on
+darwin only, an `F_FULLFSYNC` on **the badger directory itself** (a handle held open for the life of the store),
+issued after every successful commit, with concurrent commits coalesced onto one flush. Its reasoning that one call
+on the directory covers the WAL and value-log pages (F_FULLFSYNC asks the drive to flush its whole write cache) is the
+PR's, and is not verified here. A failure of that call fails the commit, so the persister fails the connector and
+releases no ack. `AllowUnsyncedCommits` skips it, as it skips `SyncWrites` on every platform. An issue will be filed
+upstream in ristretto for `msync` on darwin; the commons call is the fix until a ristretto release is adopted.
+
+**Fallback must fail closed.** As written, PR 372 falls back to a plain `fsync` when the filesystem answers
+`F_FULLFSYNC` with `ENOTSUP` (for example SMB). A plain `fsync` on macOS is not power-loss durable, so that fallback
+quietly reintroduces the gap this document is about. The requirement on the implementation is: when `F_FULLFSYNC` is
+not supported, the commit returns a coded error, or the store refuses to open, unless `AllowUnsyncedCommits` was
+passed; it never degrades to `fsync` and reports success. The review of PR 372 asks for that change, and this
+document does not treat the PR as meeting the requirement until it lands.
 
 SQLite on darwin gets `PRAGMA fullfsync(1)` and `PRAGMA checkpoint_fullfsync(1)` alongside `synchronous=FULL`, so
 SQLite's own syncs use `F_FULLFSYNC` there.
@@ -231,15 +253,16 @@ connector (alternative 3 there); it stays correct and costs nothing extra on a f
 | Disk full | Same as any failed commit: coded error, no ack. |
 | Slow disk (fsync stall) | Flush latency rises; `WaitPendingWritesContext` already bounds shutdown (`persister.go`). Backlog is bounded by the ack-backlog design. |
 | Storage lies about flush (volatile cache, `nobarrier`, virtualization that acks flush early) | Not detectable from inside. Documented as an operator requirement in the operations runbook; this is outside what the code can assert. |
-| Postgres with `synchronous_commit=off` | Fails startup with a coded error and the setting to change. |
-| Operator opts out (`sync: off`) | Explicit, loudly named, logged at warn on every start. Not the default. |
+| Postgres with `fsync=off` or `synchronous_commit=off` | Fails startup with a coded error naming the setting to change. |
+| Operator opts out (`db.allowUnsyncedCommits`, which passes `AllowUnsyncedCommits`) | Explicit, loudly named, logged at warn on every start. Not the default. |
+| `F_FULLFSYNC` unsupported on darwin (for example SMB) | Must fail closed: coded error from `Commit`, or refuse to open, unless `AllowUnsyncedCommits`. Not a fallback to `fsync` (see _macOS_). |
 | In-memory store | Not durable by design; unchanged. |
 
 ## Upgrade and rollback
 
 No serialized format changes: `SyncWrites` and `synchronous` change when data is flushed, not its layout. A store
 written with the old settings opens with the new ones and the reverse. Behavior change on upgrade: every flush costs
-an fsync (see _Cost_). Rollback is the opt-out key or a revert of the commons bump; neither touches data.
+an fsync (see _Cost_). Rollback is `db.allowUnsyncedCommits` or a revert of the commons bump; neither touches data.
 
 ## Observability
 
@@ -274,15 +297,20 @@ neither is exempt.
 
 ## Tests and guards (land with the fix)
 
-1. Persister test with a store wrapper that implements `database.DB` over a map and, on a simulated crash, drops every
-   write whose transaction was not made durable, and a fake source that records each upstream ack. After the crash the
-   test checks that every acked position is at or below the restored one. It fails against a store that is not
-   durable on commit and passes against one that is. It needs the commons durability case to exist first.
+1. Persister test with a store wrapper that implements `database.DB` over a map and models the crash itself, with no
+   dependency on `conduit-commons` internals: a transaction's writes become visible to the "restored" state only when
+   its `Commit` returns nil. A fake source records each upstream ack. Case A: the crash is injected while a `Commit`
+   is blocked; after it, every acked position must be at or below the restored one, so no ack was released before
+   `Commit` returned. Case B: `Commit` returns an fsync-style error; the connector's callback gets that error and no
+   ack is released. It fails on a persister that releases the ack before `Commit` returns, and passes on the current
+   one. It tests the persister's half of the contract (the ack follows `Commit`); the store's half (`Commit` is
+   durable) is covered by the commons tests and by items 3 and 4.
 2. `// guard: persister-no-ack-before-durable-commit tests=^TestPersister_AckedPositionsSurviveCrash$` at the commit in
    `writeAttempt`, added to `.github/guardmut-guards.txt`; the guardmut gate removes the durable wait and requires
    that test to fail.
 3. `// guard: runtime-store-durable-by-default tests=^TestRuntime_StoreOpensDurable$` at the store construction in
-   `runtime.go`, asserting the opened store reports the durable settings.
+   `runtime.go`, asserting that the store the runtime opens is durable by default (no `AllowUnsyncedCommits`) and that
+   `db.allowUnsyncedCommits` is the only way to get the other behavior.
 4. The `tests/durablebench/crash` reproduction run in the nightly chaos workflow on Linux (needs `--privileged`
    container), so a regression in either store's defaults, including from a commons or badger bump, fails.
 
