@@ -384,6 +384,115 @@ TABLES=50 LOADER_RATE=20000 SSH_KEY=/path/outside/repo.pem CONDUIT_REF=<sha> \
   conduit-50t conduit-50t-aa connect-50t conduit-kafka-50t conduit-kafka-50t-aa connect-kafka-50t
 ```
 
+## Byte-cap arms (`ackbytes-*`)
+
+These are the arms of the byte bound on the source ack backlog (#3446, PR #3471),
+as `docs/design-documents/20261130-bounded-source-ack-backlog.md` specifies them
+in "Benchmark plan and gate". Each runs the multi-table pipeline of
+`conduit-<N>t` (file) or `conduit-kafka-<N>t` (Kafka) on its own image, and
+`scripts/ackbytes-arms.sh` is the list:
+
+| arm | doc | tables | image built from | gauges must read |
+| --- | --- | --- | --- | --- |
+| `ackbytes-[kafka-]a-50t`, `-aa` | A | 50 | `ACKBYTES_CONTROL_REF` | exempt (`main` has no such series) |
+| `ackbytes-[kafka-]b-50t` | B | 50 | `ACKBYTES_IMPL_REF` | 128 MiB, flush-on-wait on |
+| `ackbytes-[kafka-]c-200t`, `-aa` | C | 200 | `ACKBYTES_CONTROL_REF` | exempt |
+| `ackbytes-[kafka-]d-200t` | D | 200 | `ACKBYTES_IMPL_REF` | 128 MiB, on |
+| `ackbytes-[kafka-]e64-200t`, `e256`, `e512` | E | 200 | `ACKBYTES_IMPL_REF` + `patches/e<cap>.patch` | that cap, on |
+| `ackbytes-[kafka-]f-200t` | F | 200 | `ACKBYTES_IMPL_REF` + `patches/f.patch` | 128 MiB, off |
+
+**Builds.** Both refs must be full 40-hex SHAs; the instance fetches a PR head
+by SHA. For each image `run.sh` clones `../..` into a fresh scratch directory,
+checks out the ref, runs `git apply --check` and then `git apply` for the arm's
+patch, and builds `conduit-bench:ackbytes-<arm>` with that ref's own
+`Dockerfile`. The working tree, the `Dockerfile`, the `Makefile` and the release
+path are never touched, and a patched build's version string ends in `-dirty`.
+A patch that does not apply, or a ref that cannot be fetched, stops the run.
+So does a control and implementation pair whose `go.mod` pins two different
+Postgres connector versions: the design first named `main` 78fbaf7f (connector
+v0.24.0) as the control, but #3471 is on v0.24.1, so the control is #3471's
+merge base, 936a472c, and the design now says so.
+Each patch changes one line of `pkg/connector/source.go` from #3471: the
+`DefaultSourceAckBacklogBytes` constant (E) or the `ackFlushOnWait` accessor
+(F). 128 MiB has no patch, because it is arm D. `environment.txt` records each
+image's ref, patch, patch sha256 and image id. Published numbers come only from
+unpatched builds.
+
+**Gauge check (fail closed).** After the tool is up and before any load,
+bench.yml's `ackbytes-gauge-check` hook scrapes `/metrics` inside the Conduit
+container until every source exposes `conduit_source_ack_backlog_bytes_cap` and
+`conduit_source_ack_flush_on_wait` (up to 180 s), then
+`scripts/ackbytes-gauge-check.sh` applies the design's rules 1-4: a missing
+series, more than one distinct value, or any source whose value is not what the
+arm requested fails the arm. The `main` controls (A, C) are exempt and are not
+on that hook. `ackbytes-wait-pipeline` runs first, from the counter container:
+it waits up to 180 s for an active logical slot, which only the arm's running
+Conduit source holds. benchi does not wait for the Kafka shape's Conduit
+container (compose holds it in `created` until Kafka is healthy, and benchi
+reads a created container as a finished init container), so without the wait
+the gauge check's `docker exec` raced the container's start and voided 3 of 4
+`ackbytes-kafka-b-50t` rounds on 2026-12-03. Load is held back by a gate: every byte-cap arm's loader waits for
+a slot named `ackbytes_load_gate`, which `ackbytes-release-load` creates only
+after the check passes. A failed check therefore writes no records, and the
+round is NA. `ackbytes-gauge.csv` records each round's verdict.
+
+**Gate.** `scripts/ackbytes-gate.py <run dir>...` compares B with A and D with C
+for each shape. An arm fails when its median throughput is more than 10% below
+its control's and that loss is more than twice the A/A floor, the control
+against its `-aa` twin, measured as bench-engine measures it. Fewer than three
+measured rounds, a missing twin, an implementation round without a passing
+gauge check, a run whose `environment.txt` does not record `loader_rate 60000`,
+a compared round the loader starved (UNDERRUN or below target), whose disk
+filled, that took an in-round checkpoint or that has no readable loader log,
+or a loss over 10% that is within twice the floor is "cannot resolve", and the
+script exits 2 rather than passing. The round checks are `summarize.py`'s
+liveness checks, read per round with its own functions.
+
+No `loader-ceiling` arm is needed for the gate. The ceiling rule exists so that
+a capacity number pinned to the harness is not published as the arm's own; the
+gate publishes no capacity number, it asks whether the implementation keeps up
+with its control at the same offered load in the same session, and a tie at
+60,000/s is the answer the design expects for B. What it does need is the load
+to have been offered, which is what the round checks establish. `summarize.py`
+marks the byte-cap arms "relative only (ackbytes-gate.py)" instead of
+UNQUALIFIED when no ceiling arm is present; their rates are not capacity and
+are not quoted as such.
+E and F are reported against C and not gated. It exits 0 on pass, 1 on a
+regression and 2 when it cannot resolve.
+
+`TABLES` is one value per run, so A/B and C-F are separate runs.
+`CONDUIT_ENGINE=v2`, `LOADER_RATE=60000` (the design's offered load) and a
+`TABLES` that matches the arm names are required, and `run-aws.sh` refuses
+anything else before it provisions. 60,000 records/s needs more than one loader
+writer.
+
+```bash
+# AWS, c6i.8xlarge. CONDUIT_REF must match this harness (it pins nothing the
+# byte-cap arms build); the two ACKBYTES refs pin what they build.
+export TF_VAR_instance_type=c6i.8xlarge CONDUIT_ENGINE=v2 LOADER_RATE=60000 LOADER_WRITERS=8 \
+  ACKBYTES_CONTROL_REF=<#3471 merge base> ACKBYTES_IMPL_REF=<#3471 head> CONDUIT_REF=<this harness's sha>
+TABLES=50 RUN_LABEL=ackbytes-50t ./run-aws.sh 3 \
+  ackbytes-a-50t ackbytes-a-50t-aa ackbytes-b-50t \
+  ackbytes-kafka-a-50t ackbytes-kafka-a-50t-aa ackbytes-kafka-b-50t
+TABLES=200 RUN_LABEL=ackbytes-200t ./run-aws.sh 3 \
+  ackbytes-c-200t ackbytes-c-200t-aa ackbytes-d-200t \
+  ackbytes-e64-200t ackbytes-e256-200t ackbytes-e512-200t ackbytes-f-200t \
+  ackbytes-kafka-c-200t ackbytes-kafka-c-200t-aa ackbytes-kafka-d-200t \
+  ackbytes-kafka-e64-200t ackbytes-kafka-e256-200t ackbytes-kafka-e512-200t ackbytes-kafka-f-200t
+python3 scripts/ackbytes-gate.py results-aws/<50t run> results-aws/<200t run>
+```
+
+**Arm G is not here.** The design's G runs two pipelines in one process, one
+throttled at 200 tables and one small and unthrottled, and measures the
+neighbour's throughput. This harness cannot express that without choices the
+design does not make. The loader spreads one rate evenly over `bench_source_*`,
+so a one-table neighbour would be offered 1/201 of the load (about 300
+records/s at 60,000). It would keep up whether or not `Flush` costs it anything,
+so its throughput says nothing. Every ground truth (sink lines, topic offsets,
+the source-side counters behind lag) also sums across all tables and sinks, so
+the neighbour's throughput cannot be read apart from the throttled pipeline's.
+G needs the neighbour's offered load and its own ground truth decided first.
+
 ## Redpanda Connect: blocked by licensing (honest status)
 
 `redpanda-connect` is a real arm with a complete, committed config — but it
@@ -470,8 +579,15 @@ records the target, not what the volume delivered.
 Ground truth is what the sink wrote, not any system's metrics. Per destination
 kind:
 
-- **file-sink arms**: `ROWS_BEFORE` / `ROWS_AFTER` are the SUM of `wc -l`
-  across `/sink/out*.txt` — the total CDC events delivered.
+- **file-sink arms**: `ROWS_BEFORE` / `ROWS_AFTER` are the SUM of complete
+  lines across `/sink/out*.txt` — the total CDC events delivered — counted
+  inside each file's size at one instant (`scripts/sink-count.sh`). The
+  snapshot hook runs just before `mark-before`/`mark-after` and the count just
+  after, so the count belongs to the marked instant however long it takes.
+  The count used to be `cat | wc -l` on the live files: it chased the writer,
+  and at 60,000 records/s it never caught it (the 2026-12-03 byte-cap run read
+  for twelve minutes until the disk filled and Postgres crashed). A missing
+  snapshot or a file that lost bytes prints no number, so the round is NA.
 - **Postgres-destination arms**: `ROWS_BEFORE` / `ROWS_AFTER` are the SUM of
   `SELECT count(*)` across `bench_dest_0` .. `bench_dest_{TABLES-1}` — the live
   rows the destination holds, i.e. the _net_ rows captured.
@@ -653,8 +769,10 @@ the other's claim:
 
 - **Capacity** — what each system's ceiling actually is:
   [`results-arch-v2-capacity.md`](results-arch-v2-capacity.md) (c6i.8xlarge, 8
-  writers, 175,000 ops/s offered, against a measured 537,136 ops/s loader
-  ceiling). The only harness-qualified capacity numbers in this directory.
+  writers, 175,000 ops/s offered). Its "Pass O" section (2026-12-03, Postgres
+  on EBS, 360,924 ops/s loader ceiling) is the current qualified pass; its
+  2026-11-28 pass (537,136 ops/s ceiling, Postgres on tmpfs, disk capped) is
+  superseded.
 - **Shipped defaults** — whether each system sustains a fixed offered load:
   [`results-arch-v2.md`](results-arch-v2.md) (c6i.2xlarge, 20,000 ops/s). Its
   40k saturation rows are withdrawn and replaced by the capacity document.
@@ -679,11 +797,19 @@ is in `results-aws/`; regenerate any table with
 the `loader-ceiling` run's directory passed alongside the arms', or the verdict
 is UNQUALIFIED.
 
-Headline, capacity (AWS c6i.8xlarge, arch-v2, shipped defaults, saturated):
-S3 at parity with Kafka Connect + Debezium (1.02), file at 0.63, Postgres at
-0.81, Kafka at 0.40. Neither system is CPU-bound — the box is 84% idle during
-Conduit's arms and 71% idle during Connect's — so the gaps are serialisation
-and round trips, not compute.
+Headline, capacity (AWS c6i.8xlarge, arch-v2, shipped defaults, saturated,
+pass O, 2026-12-03, Postgres on EBS): Kafka 0.975, so Conduit is still behind
+Kafka Connect + Debezium there; file 1.661 (Connect's file arm spread 6.8%); S3
+1.677. The Postgres-destination ratio (1.391) is not for publication: Connect
+fell from about 18k to 11.0k net rows/s once Postgres fsyncs, and the cause is
+not established. See
+[`results-arch-v2-capacity.md`](results-arch-v2-capacity.md), "Pass O".
+
+> **Superseded 2026-12-03:** the earlier capacity headline here ("S3 at parity
+> (1.02), file at 0.63, Postgres at 0.81, Kafka at 0.40", 2026-11-28; neither
+> system CPU-bound) came from a run with Postgres on tmpfs and the disk at
+> 125 MiB/s. Runs before 2026-12-03 are not comparable with pass O, and no
+> file or S3 ratio from them (including the 1.53 of pass L) should be quoted.
 
 Headline, shipped defaults at a fixed load (AWS c6i.2xlarge, 20,000 ops/s):
 both systems sustain the offered load on all four destinations. The classic

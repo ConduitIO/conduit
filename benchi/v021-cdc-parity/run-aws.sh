@@ -34,6 +34,8 @@
 # the loader near 39.1k ops/s; raise it until the measured loader-ceiling clears 3x
 # the fastest arm, and measure the ceiling in the same session), LOADER_SLOT_TIMEOUT (default
 # 600s), RUN_LABEL, CONDUIT_REF (pin a commit SHA for a published result),
+# ACKBYTES_CONTROL_REF / ACKBYTES_IMPL_REF (full SHAs, the byte-cap arms only;
+# the instance fetches them by SHA, so a PR head works),
 # SSH_KEY (default outside the repo), SSH_CIDR (default: this machine's /32).
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -173,6 +175,14 @@ export HARNESS_MISMATCH_OK="${HARNESS_MISMATCH_OK:-0}"
 # can tell "not checked" from 0. Forward the verdict explicitly, or every AWS run
 # records "harness_matches_conduit_ref unchecked" after the check passed.
 REMOTE_ENV="$REMOTE_ENV HARNESS_MISMATCH_OK=$(printf '%q' "$HARNESS_MISMATCH_OK")"
+
+# Byte-cap arms (README.md, "Byte-cap arms"): run.sh refuses a missing or
+# abbreviated ACKBYTES_*_REF, a missing patch or a classic engine, but only on the
+# instance. Refuse here too, before paying for one.
+if ! bash scripts/ackbytes-arms.sh check "${REST[@]}"; then
+  echo "refusing to provision: fix the byte-cap arm settings above" >&2
+  exit 1
+fi
 
 # DRY_RUN prints what would run on the instance and provisions nothing. It is
 # what scripts/test-run-aws-forwarding.sh asserts against.

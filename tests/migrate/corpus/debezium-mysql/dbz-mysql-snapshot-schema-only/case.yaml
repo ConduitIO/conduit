@@ -1,0 +1,25 @@
+schemaVersion: 1
+id: dbz-mysql-snapshot-schema-only
+family: debezium-mysql
+description: >-
+  snapshot.mode=schema_only and database.ssl.mode=required. schema_only starts at the current binlog position, so the records between Debezium's last position and the pipeline's first start would be missed, and migrate imports no Debezium offset for MySQL: blocking with kc.resume_unavailable (invariant 3). required is a TLS mode migrate does not map to a tls value: the tls parameter of the dsn is a variable.
+provenance:
+  source: synthetic
+  ref: written for the Debezium MySQL rules (kcmigrate)
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {debezium: "3.7.1.Final", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  notes: [kc.output_shape_differs]
+  entries:
+    - {key: snapshot.mode, status: unsupported, blocking: true, code: kc.resume_unavailable}
+    - {key: database.ssl.mode, status: unsupported, blocking: true, code: kc.key_unsupported}
+covers:
+  - class: io.debezium.connector.mysql.MySqlConnector
+    keys: [snapshot.mode, database.ssl.mode]
+emits:
+  - {plugin: mysql, role: source}
+  - {plugin: builtin:kafka, role: destination}
+run: {tier: offline}

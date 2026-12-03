@@ -1002,17 +1002,23 @@ and listed in `.github/guardmut-guards.txt`, and the baseline stays empty.
 ### Benchmark plan and gate
 
 All arms use benchi, committed configs and the environment spec, medians with variance over at least three rounds.
-Postgres connector v0.24.0, arch-v2, Postgres to file and Postgres to Kafka.
+Postgres connector v0.24.1, arch-v2, Postgres to file and Postgres to Kafka.
 
 | arm | tables | build | purpose |
 | --- | --- | --- | --- |
-| A | 50 | `main` 78fbaf7f | The control. 60,000 records/s offered, label `multitable-50t-cap60k-pg0240`. The baseline run is in progress; this document cites no result from it. |
+| A | 50 | `main` 936a472c | The control. 60,000 records/s offered. The earlier baseline run on 78fbaf7f (label `multitable-50t-cap60k-pg0240`) is not this arm's control; see the note below the table. |
 | B | 50 | implementation | The default at the reference size. Expected to match A, because the cap admits 37,117 positions. |
-| C | 200 | `main` | The 200-table control. It tells us whether the plugin's ack rate, not the cap, is already the limit. |
+| C | 200 | `main` 936a472c | The 200-table control. It tells us whether the plugin's ack rate, not the cap, is already the limit. |
 | D | 200 | implementation, 128 MiB | The open question. |
 | E | 200 | implementation plus a per-arm patch, one image per cap: 64, 256 and 512 MiB (128 MiB is arm D) | The cap sweep. |
 | F | 200 | implementation plus a per-arm patch that disables flush-on-wait | Shows the cost of the 1 s timer, which flush-on-wait removes. Not a candidate. |
 | G | 200 + 1 | implementation, two pipelines in one process: one throttled at 200 tables, one small and unthrottled | Measures the neighbour's throughput. `Flush` is process-wide, so a throttled pipeline must not cost its neighbour. Against the same shape on `main`. |
+
+**Control commit (amended 2026-12-02).** A and C build `main` at 936a472c, the merge base of the implementation
+(#3471), not 78fbaf7f. 78fbaf7f pins Postgres connector v0.24.0 and #3471 pins v0.24.1 (#3465), so A against B on
+those two commits would measure the connector bump as well as the byte bound. 936a472c pins v0.24.1, the same as the
+implementation. The harness refuses a control and implementation pair whose `go.mod` pins two connector versions. This
+changes which commit the controls run, not the plan or any decision.
 
 **How arms E and F are built.** The struct field that overrides the limit (`source.go:170-172`) is test-only, and a
 `const` cannot be set at run time, so a real binary needs a different mechanism. The design's choice is a

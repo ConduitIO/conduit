@@ -16,7 +16,6 @@ package lifecycle
 
 import (
 	"context"
-	"crypto/sha256"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -1375,14 +1374,17 @@ func (s *Service) buildRunnablePipeline(
 
 	timer := measure.PipelineExecutionDurationTimer.WithValues(pl.Config.Name)
 
+	// ONE DLQ for the pipeline, handed to every source's worker: one nack
+	// window (a threshold of K tolerates K nacks, not K*N) and one connector
+	// instance, so writes to the DLQ target never overlap. See funnel.DLQ.
+	dlq, err := s.buildDLQ(ctx, pl, pipelineLogger)
+	if err != nil {
+		return nil, cerrors.Errorf("failed to build DLQ: %w", err)
+	}
+
 	workers := make([]*funnel.Worker, 0, len(srcTaskSets))
 	sourceIDs := make([]string, 0, len(srcTaskSets))
 	for _, srcTaskSet := range srcTaskSets {
-		dlq, err := s.buildDLQ(ctx, pl, srcTaskSet.sourceID, pipelineLogger)
-		if err != nil {
-			return nil, cerrors.Errorf("failed to build DLQ for source %s: %w", srcTaskSet.sourceID, err)
-		}
-
 		taskNode := &funnel.TaskNode{Task: srcTaskSet.tasks[0]}
 		tail := taskNode
 		for _, task := range srcTaskSet.tasks[1:] {
@@ -1527,8 +1529,8 @@ func (s *Service) buildSharedTail(
 // sourceTaskSet bundles one source connector's task chain (its SourceTask
 // plus that connector's own per-connector processors) with the connector ID
 // it belongs to. buildRunnablePipeline uses sourceID to build this source's
-// dedicated funnel.Worker, its own per-source DLQ (buildDLQ), and to name it
-// in diagnostics/errors.
+// dedicated funnel.Worker and to name it in diagnostics/errors. The DLQ is
+// not per source: the pipeline has one (buildDLQ).
 type sourceTaskSet struct {
 	sourceID string
 	tasks    []funnel.Task
@@ -1772,86 +1774,27 @@ func (s *Service) buildProcessorTasks(
 	return tasks, nil
 }
 
-// buildDLQName returns the DLQ connector ID for sourceID within pipeline
-// pipelineID, bounded well under connector.IDLengthLimit regardless of how
-// long pipelineID or sourceID are.
+// buildDLQ builds the pipeline's DLQ destination connector: one per pipeline,
+// shared by every source's worker, named pl.ID+"-dlq" as on classic
+// (pkg/lifecycle). Its Open and Close are reference counted across the workers
+// (funnel.DLQ), and its nack window is pipeline-wide.
 //
-// L1 (adversarial review of #2734): naming used to be
-// pipelineID+"-"+sourceID+"-dlq". Provisioned connector IDs are already
-// pipelineID+":"+name (see pkg/provisioning/config/enrich.go's
-// enrichConnectors), so that format embedded the pipeline ID TWICE — once
-// directly, once again inside sourceID — and could push a long-but-
-// previously-valid pipeline ID over connector.IDLengthLimit (256), refusing
-// to start a pipeline whose own ID was never too long on its own: a
-// user-facing regression the user never asked for and can't fix by renaming
-// anything they wrote.
-//
-// Fixed by keying on a short, deterministic hash of sourceID instead of its
-// full text: the same sourceID always produces the same hash (stable across
-// restarts — important, since buildDLQ runs again on every recovery restart
-// and must keep addressing the SAME DLQ connector for a given source),
-// collisions across the — typically small — N sources in one pipeline are
-// astronomically unlikely (64 bits of SHA-256), and the result's length no
-// longer depends on how long the source's own name happens to be.
-func buildDLQName(pipelineID, sourceID string) string {
-	h := sha256.Sum256([]byte(sourceID))
-	return fmt.Sprintf("%s-dlq-%x", pipelineID, h[:8])
-}
-
-// buildDLQ builds a per-source DLQ destination connector for sourceID.
-//
-// Slice 3b of the arch-v2 multi-connector epic: pre-3b, a pipeline had
-// exactly one source, so a single DLQ named pl.ID+"-dlq" was unambiguous.
-// With N sources, that fixed name would collide the moment a second source
-// tried to create a connector with the identical ID — so the DLQ is named
-// via buildDLQName instead, giving every source its own, independent DLQ (in
-// turn giving every funnel.Worker its own w.DLQ, opened and closed entirely
-// within that worker's own Open/Close — never part of the shared sink; see
-// funnel.Sink's doc).
+// Slice 3b of the arch-v2 multi-connector epic first built one DLQ per source,
+// because N sources cannot each create a connector with the same fixed ID. That
+// had two defects, both found by the default-flip audit: the nack threshold
+// became K per source (K*N across the pipeline, #3500), and N connector
+// instances wrote to the same DLQ target, which a target not safe for several
+// writers (the builtin file destination) turns into interleaved records, and a
+// record routed to the DLQ is acked at its source, so a torn write is a lost
+// record (#3501). One connector instance fixes both and needs no per-source ID.
 //
 // This is not a stored-state migration: the DLQ connector is created with
-// connector.ProvisionTypeDLQ, which connector.Destination.Open/Teardown
-// checks to skip persister.ConnectorStarted/ConnectorStopped — the DLQ
-// connector (and therefore its ID) is never written to the connector store,
-// so no upgrade path needs to reconcile an old naming scheme against a new
-// one; nothing durable ever referenced it.
-//
-// M1 (adversarial review, documented not redesigned): windowSize/
-// windowNackThreshold are per-source, not pipeline-wide. Pre-3b, with
-// exactly one source, "halt after 5 nacks" and "halt after 5 nacks from
-// THIS source" were the same statement. With N sources, each gets its OWN
-// funnel.DLQ and therefore its own independent window (see funnel.DLQ's
-// window field) — a pipeline configured with windowNackThreshold: 5 now
-// tolerates up to 5 nacks PER SOURCE (5×N pipeline-wide) before any one of
-// them halts the pipeline, not 5 total. This is a deliberate choice to keep
-// the DLQ genuinely per-source (matching every other per-source DLQ
-// property: naming, the destination connector instance, the ack window) over
-// introducing a NEW piece of shared mutable state across N worker goroutines
-// to preserve the old pipeline-wide count — the latter is a real option (a
-// shared *dlqWindow behind its own mutex) but is not attempted here without
-// a concrete operator need for it, per the "no speculative generality"
-// engineering guideline. Operators who need a pipeline-wide bound today
-// should divide their desired total by the number of sources when setting
-// windowNackThreshold. See
-// docs/design-documents/20260801-archv2-multiconnector-nsource.md, "Per-source
-// DLQ window semantics".
-//
-// M2 (adversarial review, documented not redesigned): N sources' DLQs all
-// share pl.DLQ.Settings — the same target, same credentials, same
-// everything except the connector ID and window. That is harmless for a
-// naturally-concurrent-safe target (builtin:log, most message-queue/object-
-// store DLQs), but a DLQ target that is NOT safe for concurrent writers from
-// independent connector instances (e.g. a local file DLQ, or anything that
-// takes an exclusive lock/handle on Open) will see either interleaved/
-// corrupted writes or an Open failure the moment a second source's DLQ
-// tries to start. There is no per-source Settings override today — operators
-// running N-source pipelines should pick a DLQ plugin known to tolerate
-// concurrent independent instances, or avoid file-based DLQs until a
-// per-source override exists. See the design doc's failure-modes section.
+// connector.ProvisionTypeDLQ, which connector.Destination.Open/Teardown checks
+// to skip persister.ConnectorStarted/ConnectorStopped, so the connector (and its
+// ID) is never written to the connector store.
 func (s *Service) buildDLQ(
 	ctx context.Context,
 	pl *pipeline.Instance,
-	sourceID string,
 	logger log.CtxLogger,
 ) (*funnel.DLQ, error) {
 	// Invariant 3 (GHSA-m3mw-fpw8-w765): refuse a DLQ that would ack a nacked
@@ -1869,7 +1812,7 @@ func (s *Service) buildDLQ(
 		return nil, err
 	}
 
-	dlqName := buildDLQName(pl.ID, sourceID)
+	dlqName := pl.ID + "-dlq"
 
 	conn, err := s.connectors.Create(
 		ctx,
@@ -1884,7 +1827,7 @@ func (s *Service) buildDLQ(
 		connector.ProvisionTypeDLQ, // the provision type ensures the connector won't be persisted
 	)
 	if err != nil {
-		return nil, cerrors.Errorf("failed to create DLQ destination for source %s: %w", sourceID, err)
+		return nil, cerrors.Errorf("failed to create DLQ destination: %w", err)
 	}
 
 	dest, err := conn.Connector(ctx, s.connectorPlugins)
@@ -1905,7 +1848,7 @@ func (s *Service) buildDLQ(
 	}
 
 	dlq := funnel.NewDLQ(
-		"dlq-"+sourceID,
+		"dlq-"+pl.ID,
 		dlqConn,
 		logger,
 		s.newDLQMetrics(pl.Config.Name, conn.Plugin),
@@ -2129,7 +2072,7 @@ func (s *Service) runPipeline(rp *runnablePipeline) error {
 			}
 
 			// Invariant (crux of slice 3b): Worker.Close now only tears down
-			// THIS worker's own source and its own per-source DLQ — the
+			// THIS worker's own source and its hold on the shared DLQ — the
 			// shared sink is excluded from its tree (see
 			// TaskNode.MarkSharedBoundary) and is closed once, separately,
 			// by the cleanup goroutine below, only after every worker here
@@ -2286,7 +2229,7 @@ func (s *Service) runPipeline(rp *runnablePipeline) error {
 				stoppedWithErr = true
 			default:
 				// Transient (non-fatal) error: attempt bounded-backoff recovery.
-				recoveryErr := s.recoverPipeline(ctx, rp)
+				recoveryErr := s.recoverPipeline(ctx, rp, err)
 				switch {
 				case recoveryErr == nil:
 					// Recovery restarted the pipeline. The live run now owns
@@ -2689,7 +2632,7 @@ func (s *Service) finishStopped(ctx context.Context, rp *runnablePipeline, statu
 // position: no acked record is re-read as un-acked, and no un-acked record is
 // skipped. The restart re-reads and re-processes anything not yet durably acked
 // (at-least-once).
-func (s *Service) recoverPipeline(ctx context.Context, rp *runnablePipeline) error {
+func (s *Service) recoverPipeline(ctx context.Context, rp *runnablePipeline, cause error) error {
 	s.logger.Trace(ctx).Str(log.PipelineIDField, rp.pipeline.ID).Msg("recovering pipeline")
 
 	// Invariant 2: a run that a Start has already taken over must not
@@ -2702,13 +2645,14 @@ func (s *Service) recoverPipeline(ctx context.Context, rp *runnablePipeline) err
 	defer s.setPhase(rp, phaseFinishing)
 	if !s.metricsDisabled {
 		measure.PipelineRecoveringCount.WithValues(rp.pipeline.Config.Name).Inc()
+		measure.PipelineRecoveriesCounter.WithValues(rp.pipeline.Config.Name, pipeline.RecoveryCause(cause)).Inc()
 	}
 
 	// A failed Recovering write does not stop the recovery: the status is a
 	// report (#2899). Before, the store error was returned as the recovery's
 	// error, so a status-store blip degraded a pipeline that would have
 	// recovered.
-	s.writeStatus(ctx, rp, pipeline.StatusRecovering, "")
+	s.writeStatus(ctx, rp, pipeline.StatusRecovering, pipeline.RecoveryMessage(cause))
 
 	// Exit the goroutine and attempt to restart the pipeline.
 	return s.StartWithBackoff(ctx, rp)

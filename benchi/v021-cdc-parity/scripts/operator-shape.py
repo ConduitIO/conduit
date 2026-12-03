@@ -105,6 +105,12 @@ DESTINATION = {
     "conduit-kafka-50t": "kafka", "conduit-kafka-50t-aa": "kafka",
     "connect-kafka-50t": "kafka",
 }
+# Byte-cap arms (scripts/ackbytes-arms.sh): the conduit-<N>t and
+# conduit-kafka-<N>t shapes, one image per arm.
+for _arm in ("a-50t", "a-50t-aa", "b-50t", "c-200t", "c-200t-aa", "d-200t",
+             "e64-200t", "e256-200t", "e512-200t", "f-200t"):
+    DESTINATION["ackbytes-" + _arm] = "file"
+    DESTINATION["ackbytes-kafka-" + _arm] = "kafka"
 
 # arm -> its Kafka Connect counterpart, for the paired table. Kept separate
 # from summarize.py's PAIRS on purpose: that map pairs arms whose THROUGHPUT is

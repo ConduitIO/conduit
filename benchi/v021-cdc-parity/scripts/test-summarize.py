@@ -239,6 +239,225 @@ for want in ("conduit-50t vs connect-50t", "conduit-50t-aa vs connect-50t",
     if want not in p.stdout:
         fail("summarize.py did not report %r for the multi-table arms" % want)
 
+# -- The byte-cap gate (scripts/ackbytes-gate.py, #3446) ------------------------
+#
+# B against A and D against C fail on a loss of more than 10% that is also more
+# than twice the A/A floor, and the gate refuses to call a result it cannot trust:
+# too few rounds, no A/A twin, or an implementation round without a passing gauge
+# check. Every case asserts on the printed verdict as well as the exit code, so a
+# missing gate (python exits 2 on a missing script) cannot pass for "cannot resolve".
+GATE = os.path.join(HERE, "ackbytes-gate.py")
+
+
+def gate(arms, rounds=3, gauge=None, extra="", env="loader_rate 60000\n", logs=None,
+         files=None):
+    """Run the gate over one synthetic run.
+
+    `arms` maps tool -> per-round delta (records in a 60 s window), or a list of
+    per-round deltas. `gauge` maps label -> verdict; by default every
+    implementation round passes and the controls are exempt. `env` is the run's
+    environment.txt (None writes none); by default it records the design's
+    60,000 records/s offered load. `logs` maps label -> that round's
+    infra_postgres.log (None writes none); by default every round's loader met
+    its 60,000/s target. `files` maps a path relative to the run directory ->
+    bytes, written as given (a truncated archive, say).
+    """
+    text = HEADER
+    gtext = "label,tool,verdict\n"
+    labels = []
+    for r in range(1, rounds + 1):
+        for arm, d in arms.items():
+            delta = d[r - 1] if isinstance(d, list) else d
+            label = "r%d-%s" % (r, arm)
+            labels.append(label)
+            text += row(label, arm, delta)
+            control = "-a-50t" in arm or "-c-200t" in arm
+            v = (gauge or {}).get(label, "exempt" if control else "pass")
+            if v is not None:
+                gtext += "%s,%s,%s\n" % (label, arm, v)
+    text += extra
+    with tempfile.TemporaryDirectory() as d:
+        for label in labels:
+            log = (logs or {}).get(label, loader_log(60000, 60000))
+            if log is None:
+                continue
+            sub = os.path.join(d, label, "cdc-parity_x")
+            os.makedirs(sub, exist_ok=True)
+            with open(os.path.join(sub, "infra_postgres.log"), "w") as f:
+                f.write(log)
+        for rel, data in (files or {}).items():
+            path = os.path.join(d, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(data)
+        with open(os.path.join(d, "runs.csv"), "w") as f:
+            f.write(text)
+        with open(os.path.join(d, "ackbytes-gauge.csv"), "w") as f:
+            f.write(gtext)
+        if env is not None:
+            with open(os.path.join(d, "environment.txt"), "w") as f:
+                f.write(env)
+        return subprocess.run([sys.executable, GATE, d], capture_output=True, text=True)
+
+
+def expect(p, code, needle, what):
+    if p.returncode != code or needle not in p.stdout:
+        fail("%s: want exit %d and %r, got exit %d; stdout tail: %s; stderr tail: %s"
+             % (what, code, needle, p.returncode, p.stdout.strip().splitlines()[-1:],
+                p.stderr.strip().splitlines()[-1:]))
+
+
+A = 3_600_000  # 60,000 records/s over the 60 s window
+tight_50 = {"ackbytes-a-50t": [A, A + 6000, A - 6000], "ackbytes-a-50t-aa": A + 3000}
+
+# B 15% below A with a floor near 0.2%: a regression.
+expect(gate(dict(tight_50, **{"ackbytes-b-50t": int(A * 0.85)})), 1,
+       "**Gate: FAIL** (B vs A (file, 50 tables))", "B 15% below A, tight floor")
+
+# B 5% below A: inside the 10% budget, a pass.
+expect(gate(dict(tight_50, **{"ackbytes-b-50t": int(A * 0.95)})), 0,
+       "**Gate: pass**", "B 5% below A")
+
+# B 15% below A, but A and its twin are 9% apart: twice the floor is 18%, so the
+# loss cannot be told from noise. The design's decision rule turns on exactly a
+# loss over 10%, so this is "cannot resolve", never a pass.
+noisy = {"ackbytes-a-50t": A, "ackbytes-a-50t-aa": int(A * 0.91),
+         "ackbytes-b-50t": int(A * 0.85)}
+p = gate(noisy)
+expect(p, 2, "**Gate: cannot resolve** (B vs A (file, 50 tables))",
+       "B 15% below A with a 9% A/A floor")
+if "- pass" in p.stdout or "Gate: pass" in p.stdout:
+    fail("the gate printed a pass for a >10% loss inside twice the A/A floor")
+
+# -12% with a 6% floor (the reviewer's case): same verdict.
+expect(gate({"ackbytes-a-50t": A, "ackbytes-a-50t-aa": int(A * 0.94),
+             "ackbytes-b-50t": int(A * 0.88)}), 2,
+       "cannot resolve", "B 12% below A with a 6% A/A floor")
+
+# A small loss with a noisy floor is still a pass: under 10% passes whatever
+# the floor.
+expect(gate({"ackbytes-a-50t": A, "ackbytes-a-50t-aa": int(A * 0.91),
+             "ackbytes-b-50t": int(A * 0.97)}), 0,
+       "**Gate: pass**", "B 3% below A with a 9% A/A floor")
+
+# Offered load: the arms are defined at 60,000 records/s. A run at another rate
+# (the harness default is 20,000), or one that does not record its rate, is
+# unsaturated as far as the gate can tell, so B equals A by construction and a
+# pass would mean nothing.
+clean_b = dict(tight_50, **{"ackbytes-b-50t": A})
+expect(gate(clean_b, env="loader_rate 20000\n"), 2,
+       "loader_rate 20000, the design's arms are defined at 60000", "run at 20,000 offered")
+expect(gate(clean_b, env=None), 2,
+       "loader_rate <not recorded>", "run with no environment.txt")
+expect(gate(clean_b), 0, "**Gate: pass**", "run at 60,000 offered")
+
+# D vs C on the Kafka shape is gated the same way.
+expect(gate({"ackbytes-kafka-c-200t": A, "ackbytes-kafka-c-200t-aa": A,
+             "ackbytes-kafka-d-200t": int(A * 0.80)}), 1,
+       "**Gate: FAIL** (D vs C (Kafka, 200 tables))", "Kafka D 20% below C")
+
+# An implementation round whose gauge check failed is not known to have run the
+# build it names: cannot resolve, whatever its rate.
+expect(gate(dict(tight_50, **{"ackbytes-b-50t": A}), gauge={"r2-ackbytes-b-50t": "fail"}), 2,
+       "r2-ackbytes-b-50t: gauge check fail", "B round with a failed gauge check")
+
+# ...and the same for a round with no recorded verdict at all.
+expect(gate(dict(tight_50, **{"ackbytes-b-50t": A}), gauge={"r3-ackbytes-b-50t": None}), 2,
+       "r3-ackbytes-b-50t: gauge check not recorded", "B round with no gauge verdict")
+
+# Two rounds are not enough (the design asks for at least three).
+expect(gate(dict(tight_50, **{"ackbytes-b-50t": A}), rounds=2), 2,
+       "has 2 measured rounds", "two rounds")
+
+# No A/A twin, no floor: cannot resolve.
+expect(gate({"ackbytes-a-50t": A, "ackbytes-b-50t": int(A * 0.5)}), 2,
+       "ackbytes-a-50t-aa has 0 measured rounds", "no A/A twin")
+
+# A round that died (NA) leaves two measured rounds: cannot resolve, not a pass
+# on the two that lived.
+dead = "r4-ackbytes-b-50t,ackbytes-b-50t,NA,NA,NA,NA,NA,NA,NA\n"
+expect(gate(dict(tight_50, **{"ackbytes-b-50t": A}), rounds=3,
+            gauge={"r1-ackbytes-b-50t": "missing"}), 2,
+       "cannot resolve", "B round with a missing verdict")
+p = gate(dict(tight_50, **{"ackbytes-b-50t": A}), extra=dead)
+expect(p, 2, "r4-ackbytes-b-50t: gauge check not recorded", "B round that died (NA)")
+
+# A run with no gated pair in it decides nothing.
+expect(gate({"ackbytes-e64-200t": A}), 2, "no gated pair", "E alone")
+
+# The cap sweep is reported against C, not gated.
+p = gate({"ackbytes-c-200t": A, "ackbytes-c-200t-aa": A, "ackbytes-d-200t": A,
+          "ackbytes-e256-200t": int(A * 0.5)})
+expect(p, 0, "**Gate: pass**", "E 50% below C does not fail the gate")
+if "E256 vs C (file, 200 tables)" not in p.stdout:
+    fail("the gate did not report arm E256 against C")
+
+# The gate needs no loader-ceiling arm (it compares at one fixed offered load),
+# but it does need the load to have been offered in every compared round. A
+# round the loader starved, or one whose disk filled, is not the design's load:
+# cannot resolve, even when the rates look like a pass. Before this, the gate
+# passed such a run while summarize.py called the same run not reportable.
+starved = loader_log(60000, 60000) + (
+    "cdcparity-loader    | 2026/12/03 04:28:06 loader: UNDERRUN: delivered 0 of 60000 "
+    "offered ops/s.\n")
+expect(gate(clean_b, logs={"r2-ackbytes-b-50t": starved}), 2,
+       "r2-ackbytes-b-50t: loader UNDERRUN", "B round the loader starved")
+expect(gate(clean_b, logs={"r1-ackbytes-a-50t": loader_log(41600, 60000)}), 2,
+       "r1-ackbytes-a-50t: loader delivered 41600/s of 60000/s", "A round with a loader shortfall")
+full = loader_log(60000, 60000) + (
+    "cdcparity-postgres  | ERROR:  could not extend file \"base/16384/16474\": "
+    "No space left on device\n")
+expect(gate(clean_b, logs={"r3-ackbytes-a-50t-aa": full}), 2,
+       "r3-ackbytes-a-50t-aa: disk full", "A/A round whose disk filled")
+expect(gate(clean_b, logs={"r1-ackbytes-b-50t": None}), 2,
+       "r1-ackbytes-b-50t: no loader lines", "B round with no loader log")
+# A WAL- or time-triggered checkpoint inside a compared round: that round paid
+# for full-page writes the others did not, so it is not the same Postgres.
+ckpt = loader_log(60000, 60000) + (
+    "cdcparity-postgres  | 2026-12-03 04:20:01.000 UTC [61] LOG:  checkpoint starting: wal\n")
+expect(gate(clean_b, logs={"r2-ackbytes-a-50t": ckpt}), 2,
+       "r2-ackbytes-a-50t: in-round Postgres checkpoint", "A round with an in-round checkpoint")
+# A captured log that cannot be read to the end (a truncated .gz from an
+# interrupted collection) is a check that did not run, so the round does not
+# count, even though its plain loader log looks healthy.
+import gzip as _gzip
+truncated = _gzip.compress(b"cdcparity-loader    | loader: 60000 ops/s (target 60000)\n" * 200)[:40]
+expect(gate(clean_b, files={"r1-ackbytes-b-50t/cdc-parity_x/infra_postgres.log.gz": truncated}), 2,
+       "r1-ackbytes-b-50t: unreadable log", "B round with a truncated log")
+
+# A starved round of an arm outside the compared pair does not void the pair.
+expect(gate(dict(clean_b, **{"ackbytes-kafka-e64-200t": A}),
+            logs={"r1-ackbytes-kafka-e64-200t": starved}), 0,
+       "**Gate: pass**", "a starved round outside the gated pair")
+
+# summarize.py on a byte-cap run: no loader-ceiling arm is needed for a
+# relative comparison, so it says "relative only" and names the gate instead of
+# calling the run UNQUALIFIED for a missing ceiling. A non-byte-cap arm in the
+# same directories still gets UNQUALIFIED.
+ab_rounds = ["r%d-%s" % (r, a) for r in (1, 2, 3) for a in ("ackbytes-a-50t", "ackbytes-b-50t")]
+ab_csv = HEADER + "".join(row(l, l.split("-", 1)[1], A) for l in ab_rounds)
+p = run(ab_csv, loader=loader_log(60000, 60000), rounds=ab_rounds)
+if p.returncode != 0:
+    fail("summarize.py crashed on a byte-cap-only run: %s" % p.stderr.strip().splitlines()[-1:])
+if "no `loader-ceiling` arm" in p.stdout or "| UNQUALIFIED |" in p.stdout:
+    fail("summarize.py called a byte-cap-only run UNQUALIFIED for a missing loader ceiling")
+if "relative only" not in p.stdout or "ackbytes-gate.py" not in p.stdout:
+    fail("summarize.py did not mark the byte-cap arms relative only and name the gate")
+mixed = ab_csv + "".join(row("r%d-conduit-50t" % r, "conduit-50t", A) for r in (1, 2, 3))
+p = run(mixed, loader=loader_log(60000, 60000),
+        rounds=ab_rounds + ["r%d-conduit-50t" % r for r in (1, 2, 3)])
+if "no `loader-ceiling` arm" not in p.stdout:
+    fail("summarize.py dropped UNQUALIFIED for a non-byte-cap arm without a ceiling")
+# ...and per row: the table must not label a non-byte-cap arm "relative only".
+# That label means "judged by ackbytes-gate.py", which never looks at it.
+rows_by_arm = {ln.split("|")[1].strip(): ln for ln in p.stdout.splitlines()
+               if ln.startswith("| ") and not ln.startswith("| arm")}
+if not rows_by_arm.get("conduit-50t", "").rstrip().endswith("| UNQUALIFIED |"):
+    fail("summarize.py's row for conduit-50t (no ceiling) is not UNQUALIFIED: %r"
+         % rows_by_arm.get("conduit-50t"))
+if "relative only" not in rows_by_arm.get("ackbytes-b-50t", ""):
+    fail("summarize.py's row for ackbytes-b-50t is not relative only in a mixed run")
+
 if fails:
     print("%d check(s) failed" % len(fails), file=sys.stderr)
     sys.exit(1)

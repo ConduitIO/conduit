@@ -26,6 +26,8 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/foundation/metrics"
+	"github.com/conduitio/conduit/pkg/lifecycle/enginefatal"
+	"github.com/conduitio/conduit/pkg/pipeline"
 )
 
 var dlqHandlerNodeStateBroken nodeState = "broken"
@@ -159,8 +161,19 @@ func (n *DLQHandlerNode) Nack(msg *Message, nackMetadata NackMetadata) error {
 				),
 			)
 		}
-		// DLQ is disabled, we don't need to wrap the error message
-		return nackMetadata.Reason
+		// DLQ is disabled, we don't need to wrap the error message, but an
+		// engine-owned code on the closed list is fatal (#2997); a plain error
+		// would send the pipeline around the recovery loop on the same record.
+		// The message stays unacked and replays (invariants 1 and 3).
+		// guard: classic-dlq-engine-fatal-code-degrades tests=^TestDLQHandlerNode_Nack_EngineFatalCodes$
+		if enginefatal.IsFatalCode(nackMetadata.Reason) {
+			return enginefatal.Classify(nackMetadata.Reason)
+		}
+		// A nil reason carries no engine code, so it is not fatal: it is wrapped
+		// into pipeline.nack_without_reason and recovered like any other nack
+		// (#2997, invariants 1 and 3). The fatal check runs first, on the raw
+		// reason, so #3486's closed list still wins when a code is present.
+		return pipeline.NewNackedError(nackMetadata.Reason)
 	}
 
 	defer func() {

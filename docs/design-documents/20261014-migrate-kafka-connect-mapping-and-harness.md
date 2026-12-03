@@ -498,6 +498,41 @@ destination. The connector emits OpenCDC records; the Debezium-compatible output
 | `database.initial.statements`, `driver.*` | U! | none | |
 | Legacy renames (`*.whitelist`, `*.blacklist`, `database.history.*`) | as modern key | | `kc.key_deprecated` |
 
+As built (added 2026-12-03, `rules/data/debezium-mysql.yaml`, written against Debezium 3.7.1.Final and
+`conduit-connector-mysql` v0.6.0): the file classifies every key of the Debezium reference, 125 documented
+properties plus the keys that page names outside its tables. Where it differs from the table above:
+
+- **`database.ssl.mode`.** Only `disabled` is translated (`tls=false`). The other modes are `unsupported` and
+  blocking, not "A!", because nothing is written for them. Whenever TLS is not decided (any other mode, or the key
+  absent, which is `preferred`), the `tls` parameter of the assembled `dsn` is a variable
+  (`KC_<ID>_SOURCE_TLS`), so a pipeline never starts on the driver's plaintext default. The v0.6.0 source passes
+  the dsn's TLS to the binlog connection (`common/utils.go`, `buildCanalConfig`), but no `tls` value is verified
+  here to match a Debezium mode, so migrate does not pick one.
+- **`database.include.list` and `table.include.list`.** The connector reads one database, the one in its `dsn`.
+  `database.include.list` (one literal lowercase database) and the database part of `table.include.list` entries
+  set it; they must agree. The source applies each `tables` entry as an **unanchored** regular expression to bare
+  table names (`source.go`, `processTableRule`), so each translated table is written anchored, `^orders$`.
+  A table list that is empty, has a bare name, a regular expression, uppercase, a built-in database or two
+  databases is blocking and leaves `tables` a variable. An absent `table.include.list` writes `tables: "*"` for the
+  known database with a blocking `kc.default_differs` note: the source resolves tables once at start, Debezium
+  captures tables created later.
+- **`column.exclude.list`** is blocking, not translated to `field.exclude` processors yet.
+- **`snapshot.mode=always`** is approximated and blocking and `snapshot.enabled` is left unset (the blocked key
+  owns it; the source default is `true`).
+- **Value handling.** `kc.output_shape_differs` states what v0.6.0 writes: NULL as the zero value of the column
+  type, DECIMAL and NUMERIC as `double`, date and time types as strings, BIT as `fixed[8]`, and a BIGINT UNSIGNED
+  above 2^63-1 stops the source (`schema.go`). The `replace-null-with-default` note, which says Conduit writes
+  NULL, is not emitted for this class.
+- **Per-code acceptance.** `--accept-gaps` accepts every blocking entry and note. The Debezium MySQL
+  `kc.output_shape_differs` note reports silent value coercion (issue 191 of the `conduit-connector-mysql`
+  repository), so `--accept-gaps` alone no longer accepts it: the run exits 2 and the pipeline stays `stopped`
+  until the code is named with `--accept-gap-code kc.output_shape_differs` (repeatable). The report's JSON shape
+  is unchanged. The table is `migrate.NamedAcceptanceRules`, keyed by the note's rule, so the Postgres and other
+  families' notes of the same code still follow `--accept-gaps` alone; widening it is a per-family behavior
+  change. The MCP tool never accepts gaps. - The upstream key snapshot and the mechanical absent-default test
+  are not enabled for this family yet (as for Debezium Postgres): its tuning keys with defaults would each need
+  a note, which is noise.
+
 #### JDBC source
 
 `io.confluent.connect.jdbc.JdbcSourceConnector`, PostgreSQL and MySQL URLs only, to the `postgres` or `mysql`

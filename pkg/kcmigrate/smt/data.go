@@ -77,7 +77,12 @@ type Capability struct {
 //     collection is the bare table name; the Kafka Connect topic
 //     <topic.prefix>.<schema>.<table> also needs the schema, which no topic
 //     expression carries yet.
+//   - mysql source v0.6.0 (standalone connector) sets opencdc.collection to
+//     the bare table name and writes no Kafka headers; the Debezium topic
+//     <topic.prefix>.<database>.<table> is written by the destination's topic
+//     template, which no SMT of a chain changes yet.
 var capabilities = []Capability{
+	{Plugin: "mysql", Role: roleSource},
 	{Plugin: "builtin:kafka", Role: roleSource},
 	{Plugin: "builtin:kafka", Role: roleDestination, TopicSetting: "topic"},
 	{Plugin: "builtin:postgres", Role: roleSource},

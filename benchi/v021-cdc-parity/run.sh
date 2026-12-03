@@ -24,7 +24,11 @@
 #                 conduit-pg-aa conduit-s3-aa conduit-kafka-aa conduit-kafka connect-kafka
 #                 conduit-50t conduit-50t-aa connect-50t conduit-kafka-50t conduit-kafka-50t-aa
 #                 connect-kafka-50t (the multi-table arms: named explicitly, TABLES=50
-#                 required; see README.md, "Multi-table arms") (redpanda-connect needs an Enterprise
+#                 required; see README.md, "Multi-table arms")
+#                 ackbytes-[kafka-]<arm>-<N>t[-aa] (the byte-cap arms of #3446, each
+#                 on its own image; CONDUIT_ENGINE=v2, ACKBYTES_CONTROL_REF and
+#                 ACKBYTES_IMPL_REF required; list in scripts/ackbytes-arms.sh, see
+#                 README.md, "Byte-cap arms") (redpanda-connect needs an Enterprise
 #                 license and is run only when named explicitly; loader-ceiling
 #                 is the loader-only ceiling arm and must be named explicitly
 #                 too, because it is a qualification run, not an arm)
@@ -70,6 +74,24 @@ for arm in "${ARMS[@]}"; do
     echo "arm $arm captures ${BASH_REMATCH[1]} tables, but TABLES=$TABLES; set TABLES=${BASH_REMATCH[1]}" >&2
     exit 1
   fi
+done
+# Byte-cap arms (ackbytes-*; README.md, "Byte-cap arms"): each runs its own
+# image, built below from a fresh scratch copy of ACKBYTES_CONTROL_REF (the
+# `main` controls) or ACKBYTES_IMPL_REF (the implementation, #3471) with the
+# arm's patch applied. Both must be full commit SHAs. Checked here, before
+# anything is built, so a bad ref costs seconds rather than a build.
+ACKBYTES_CONTROL_REF=${ACKBYTES_CONTROL_REF:-}
+ACKBYTES_IMPL_REF=${ACKBYTES_IMPL_REF:-}
+# shellcheck source=scripts/ackbytes-arms.sh
+. scripts/ackbytes-arms.sh
+ackbytes_check "${ARMS[@]}" || { echo "refusing to run the byte-cap arms above" >&2; exit 1; }
+# One entry per distinct image ("<image> <build> <patch> <cap> <flush>"): the
+# file and Kafka shapes of an arm, and a control and its -aa twin, share one.
+ACKBYTES_SPECS=()
+for arm in "${ARMS[@]}"; do
+  [[ $arm == ackbytes-* ]] || continue
+  spec=$(ackbytes_spec "$arm")
+  case "|${ACKBYTES_SPECS[*]-}|" in *"$spec"*) ;; *) ACKBYTES_SPECS+=("$spec") ;; esac
 done
 # Conduit source batching (sdk.batch.size / sdk.batch.delay), baked into the
 # generated pipeline by scripts/generate.sh. Debezium's max.batch.size defaults
@@ -185,6 +207,63 @@ echo "==> building loader (linux/$ARCH)"
 echo "==> building conduit image (conduit-bench:v021-cdc-parity) from the working tree"
 docker build -q -t conduit-bench:v021-cdc-parity -f ../../Dockerfile ../.. >/dev/null
 
+# Byte-cap arm images, one per arm: conduit-bench:ackbytes-<arm>. Each is built
+# from a FRESH scratch clone of ../.. checked out at the arm's ref, with the arm's
+# patch applied there and nowhere else. A shared tree could carry one arm's patch
+# into the next (run-aws.sh rsyncs the local tree over the clone), and the
+# working tree is what every other arm builds from. The Dockerfile and Makefile
+# are the ref's own, unchanged; the clone keeps .git so the Makefile's
+# `git describe --dirty` stamps a patched build as -dirty.
+#
+# Fail closed: `git apply --check` first, then `git apply`, and either failing
+# stops the run (set -e). So does a ref the clone cannot check out.
+ackbytes_resolve_ref() { # sha — make the commit available in ../.. (a PR head is on no branch)
+  if ! git -C ../.. cat-file -e "$1^{commit}" 2>/dev/null; then
+    echo "==> fetching $1 from origin"
+    git -C ../.. fetch -q origin "$1"
+  fi
+  git -C ../.. cat-file -e "$1^{commit}"
+}
+ackbytes_build() { # image build patch
+  local image=$1 build=$2 patch=$3 ref scratch
+  case "$build" in
+    control) ref=$ACKBYTES_CONTROL_REF ;;
+    impl)    ref=$ACKBYTES_IMPL_REF ;;
+  esac
+  ackbytes_resolve_ref "$ref"
+  # Plain `mktemp -d`: it honours the box's own TMPDIR. Naming TMPDIR with a
+  # default here would make run-aws.sh forward this machine's TMPDIR to the
+  # instance (it forwards every defaulted variable run.sh reads, comments
+  # included), where that directory does not exist.
+  scratch=$(mktemp -d)
+  echo "==> building conduit image (conduit-bench:$image) from $build $ref, patch ${patch/#-/none}, in $scratch"
+  git clone -q --no-checkout ../.. "$scratch"
+  git -C "$scratch" checkout -q --detach "$ref"
+  if [ "$patch" != "-" ]; then
+    if ! git -C "$scratch" apply --check "$PWD/patches/$patch.patch"; then
+      echo "patches/$patch.patch does not apply to $ref; refusing to build $image" >&2
+      exit 1
+    fi
+    git -C "$scratch" apply "$PWD/patches/$patch.patch"
+  fi
+  docker build -q -t "conduit-bench:$image" -f "$scratch/Dockerfile" "$scratch" >/dev/null
+  rm -rf "$scratch"
+}
+# The control and the implementation must differ only by the byte bound. Their
+# Postgres connector is the one dependency these arms measure, and the design's
+# control (78fbaf7f, connector v0.24.0) and #3471's head (v0.24.1) do differ, so
+# refuse a pair whose go.mod pins two versions. Use #3471's merge base as the
+# control.
+if [ -n "$ACKBYTES_CONTROL_REF" ] && [ -n "$ACKBYTES_IMPL_REF" ] && [ ${#ACKBYTES_SPECS[@]} -gt 0 ]; then
+  ackbytes_resolve_ref "$ACKBYTES_CONTROL_REF"
+  ackbytes_resolve_ref "$ACKBYTES_IMPL_REF"
+  ackbytes_connector_pair ../.. "$ACKBYTES_CONTROL_REF" "$ACKBYTES_IMPL_REF" || exit 1
+fi
+for spec in ${ACKBYTES_SPECS[@]+"${ACKBYTES_SPECS[@]}"}; do
+  read -r img build patch _ <<<"$spec"
+  ackbytes_build "$img" "$build" "$patch"
+done
+
 echo "==> building connect image (connect-debezium:3.2) — Debezium connect + FileStreamSink + JDBC sink + S3 sink"
 docker build -q -t connect-debezium:3.2 -f tools/connect.Dockerfile tools/ >/dev/null
 
@@ -252,6 +331,19 @@ echo "==> recording environment"
   # scripts/batching-provenance.sh.
   bash scripts/batching-provenance.sh "$CONDUIT_BATCH_SIZE" "$CONDUIT_BATCH_DELAY"
   echo "loader_slot_timeout ${LOADER_SLOT_TIMEOUT:-600s}"
+  # Byte-cap arms: which commit and which patch (with its hash) each image was
+  # built from, and the gauge values the arm must show. Published numbers come
+  # only from unpatched builds (patch none).
+  for spec in ${ACKBYTES_SPECS[@]+"${ACKBYTES_SPECS[@]}"}; do
+    read -r img build patch cap flush <<<"$spec"
+    ref=$ACKBYTES_CONTROL_REF; [ "$build" = impl ] && ref=$ACKBYTES_IMPL_REF
+    if [ "$patch" = "-" ]; then
+      phash=none
+    else
+      phash="patches/$patch.patch sha256=$( (sha256sum "patches/$patch.patch" 2>/dev/null || shasum -a 256 "patches/$patch.patch") | awk '{print $1}')"
+    fi
+    echo "ackbytes_image conduit-bench:$img build=$build ref=$ref patch=$phash expect_cap=$cap expect_flush_on_wait=$flush postgres_connector=$(ackbytes_pg_version ../.. "$ref" || true) id=$(docker image inspect --format '{{.Id}}' "conduit-bench:$img" 2>/dev/null || echo unknown)"
+  done
 } > "$OUT/environment.txt"
 
 # slot_list <base> — comma-separated replication slot names for TABLES tables,
@@ -299,7 +391,28 @@ run() { # tool label
     # arms (conduit-50t, connect-50t) wait for no slot, like conduit/connect.
     conduit-kafka-50t|conduit-kafka-50t-aa) loader_slots=conduit_kafka_mt_slot ;;
     connect-kafka-50t)         loader_slots=debezium_kafka_mt_slot ;;
+    # Byte-cap arms: the source's slot AND ackbytes_load_gate, which bench.yml's
+    # ackbytes-release-load hook creates only after the gauge check has passed.
+    # So the gauges are checked before load starts, and a failed check means no
+    # load at all. Both shapes wait, controls included, so every arm starts its
+    # load the same way.
+    ackbytes-kafka-*)          loader_slots=conduit_kafka_mt_slot,ackbytes_load_gate ;;
+    ackbytes-*)                loader_slots=conduit_mt_slot,ackbytes_load_gate ;;
   esac
+  # The byte-cap arm's image and the gauge values it must show (empty for the
+  # `main` controls, which the gauge check does not run on; rule 4). Passed to
+  # benchi like LOADER_SLOTS below, so they reach docker compose and nothing else.
+  local ab_image="" ab_build="" ab_cap="" ab_flush="" ab_sources=""
+  if [[ $tool == ackbytes-* ]]; then
+    read -r ab_image ab_build _ ab_cap ab_flush <<<"$(ackbytes_spec "$tool")"
+    ab_image="conduit-bench:$ab_image"
+    if [ "$ab_build" = control ]; then
+      ab_cap="" ab_flush=""
+    else
+      # One source per arm: both shapes run one multi-table pipeline.
+      ab_sources=1
+    fi
+  fi
   # PROFILE=1: diagnostic run only (never used for a published rate) — the
   # Conduit process writes CPU and heap profiles on graceful shutdown.
   if [ "${PROFILE:-0}" = "1" ]; then
@@ -343,6 +456,8 @@ run() { # tool label
   # registration/warmup waits, so 900s is generous).
   LOADER_SLOTS="$loader_slots" LOADER_SLOT_TIMEOUT="${LOADER_SLOT_TIMEOUT:-600s}" \
     LOADER_RATE="${LOADER_RATE:-20000}" LOADER_UNBOUNDED="$loader_unbounded" \
+    ACKBYTES_IMAGE="$ab_image" ACKBYTES_EXPECT_CAP="$ab_cap" \
+    ACKBYTES_EXPECT_FLUSH="$ab_flush" ACKBYTES_EXPECT_SOURCES="$ab_sources" \
     with_tty timeout 900 "$BENCHI" -config "$CONFIG" -tool "$tool" -out "$dir" < /dev/null > /dev/null 2>&1 || {
       rc=$?
       # Fail loudly WITH the reason. benchi's stdout goes to /dev/null above and
@@ -384,12 +499,31 @@ run() { # tool label
   else
     echo "$label,$tool,NA,NA,NA,NA,NA,NA,NA" >> "$OUT/runs.csv"
   fi
+  # Byte-cap arms: the gauge check's verdict for this round, which
+  # scripts/ackbytes-gate.py requires to be `pass` for every implementation
+  # round it compares. `missing` means the check never printed one (the arm died
+  # before it, or the hook did not run); the gate treats that as a failure too.
+  if [[ $tool == ackbytes-* ]]; then
+    local verdict=exempt
+    if [ "$ab_build" != control ]; then
+      verdict=$(grep -oE 'ACKBYTES_GAUGE_VERDICT=[a-z]+' "$dir/benchi.log" 2>/dev/null | tail -1 | cut -d= -f2 || true)
+      verdict=${verdict:-missing}
+    fi
+    echo "$label,$tool,$verdict" >> "$OUT/ackbytes-gauge.csv"
+    if [ "$verdict" != pass ] && [ "$verdict" != exempt ]; then
+      echo "byte-cap gauge check for $label: $verdict; this round is void (see $dir/benchi.log)" >&2
+      grep -hoE 'ACKBYTES_GAUGE_VERDICT=.*' "$dir/benchi.log" 2>/dev/null | tail -1 >&2 || true
+    fi
+  fi
 }
 
 # rows_* = destination ground truth; src_* = the source tables' cumulative
 # change counters (events, or net rows for the pg arms) at the same instants,
 # so lag = src - rows and elapsed = ts_after - ts_before (ms).
 echo "label,tool,rows_before,rows_after,rows_delta,ts_before_ms,ts_after_ms,src_before,src_after" > "$OUT/runs.csv"
+if [ ${#ACKBYTES_SPECS[@]} -gt 0 ]; then
+  echo "label,tool,verdict" > "$OUT/ackbytes-gauge.csv"
+fi
 
 # Warmup round (discarded): brings up every arm once so the first real round
 # is not the machine's first cold start.
