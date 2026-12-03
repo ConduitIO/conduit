@@ -13,7 +13,8 @@
 #
 #   file-sink arms (conduit, conduit-aa, connect, redpanda-connect) write one
 #   line per CDC event to their sink file(s) on a shared volume; the pre/post
-#   hooks run `wc -l` on the SUM of lines across those files.
+#   hooks SUM the complete lines across those files, counted inside sizes
+#   snapshotted next to the mark hooks (../scripts/sink-count.sh).
 #
 #   Postgres-destination arms (conduit-pg, connect-pg) write into
 #   bench_dest_0 .. bench_dest_{N-1}; the pre/post hooks run a `SELECT
@@ -602,6 +603,59 @@ tests:
         # arm opens exposes both gauges, up to 180s, then applies
         # ../scripts/ackbytes-gauge-check.sh against the values run.sh put in the
         # container's ACKBYTES_EXPECT_*. An empty value fails, never passes.
+        #
+        # ackbytes-wait-pipeline runs first, from the counter: it waits (up to
+        # 180s, then fails) until Postgres shows an active logical slot, which
+        # only the arm's running Conduit source holds (the database is fresh at
+        # every arm's start). benchi does not wait for the Conduit container on
+        # the Kafka shape: compose holds it in `created` until Kafka is healthy,
+        # and benchi reads a created container (not running, exit code 0) as a
+        # finished init container. It then runs post-tool as soon as Kafka is
+        # healthy, and the gauge check's `docker exec` raced the container's
+        # start: "container ... is not running" voided 3 of 4
+        # ackbytes-kafka-b-50t rounds on 2026-12-03 (results-aws/
+        # 20261203T033819-ackbytes-50t). It runs on every byte-cap arm so the
+        # controls start their load the same way.
+        - name: ackbytes-wait-pipeline
+          container: cdcparity-counter
+          tools:
+            - ackbytes-a-50t
+            - ackbytes-a-50t-aa
+            - ackbytes-b-50t
+            - ackbytes-c-200t
+            - ackbytes-c-200t-aa
+            - ackbytes-d-200t
+            - ackbytes-e64-200t
+            - ackbytes-e256-200t
+            - ackbytes-e512-200t
+            - ackbytes-f-200t
+            - ackbytes-kafka-a-50t
+            - ackbytes-kafka-a-50t-aa
+            - ackbytes-kafka-b-50t
+            - ackbytes-kafka-c-200t
+            - ackbytes-kafka-c-200t-aa
+            - ackbytes-kafka-d-200t
+            - ackbytes-kafka-e64-200t
+            - ackbytes-kafka-e256-200t
+            - ackbytes-kafka-e512-200t
+            - ackbytes-kafka-f-200t
+          run: |
+            # PGCONNECT_TIMEOUT: a half-open connection must cost one poll, not the wait.
+            active() { PGCONNECT_TIMEOUT=5 PGPASSWORD=bench psql -h cdcparity-postgres -U bench -d bench -tAc "SELECT count(*) FROM pg_replication_slots WHERE slot_type = 'logical' AND active" 2>/dev/null | tr -d ' '; }
+            n=0
+            while :; do
+              if [ "$(active)" -gt 0 ] 2>/dev/null; then
+                echo "conduit pipeline streaming: its logical slot is active"
+                exit 0
+              fi
+              n=$((n+1))
+              if [ "$n" -ge 180 ]; then
+                echo "no active logical slot after 180s: the arm's Conduit pipeline never started" >&2
+                exit 1
+              fi
+              sleep 1
+            done
+
         - name: ackbytes-gauge-check
           container: cdcparity-conduit-ackbytes
           tools:
@@ -673,10 +727,14 @@ tests:
             echo "ackbytes load gate released"
 
       pre-test:
-        # File-sink arms: wait until the CDC pipeline is streaming (sum of sink
-        # lines > 0, up to 180s), warm up 15s, then count. Ground truth is the
-        # SUM of line counts across all sink files.
-        - name: wait-and-count-before
+        # File-sink arms: wait until the CDC pipeline is streaming (a non-empty
+        # sink file, up to 180s), warm up 15s, then SNAPSHOT the sink files'
+        # sizes. The lines are counted by count-before, which runs after
+        # mark-before, so the count belongs to the marked instant however long
+        # the counting takes. Never count a growing file here: at 60,000
+        # records/s the sink outgrew the reader and the count never returned
+        # (../scripts/sink-count.sh says how that filled the disk).
+        - name: wait-and-snapshot-before
           container: cdcparity-counter
           tools:
             - conduit
@@ -697,15 +755,15 @@ tests:
             - ackbytes-e512-200t
             - ackbytes-f-200t
           run: |
-            sum() { cat /sink/out*.txt 2>/dev/null | wc -l | tr -d ' '; }
+            rm -f /tmp/sink-snap-before
             n=0
             while [ "$n" -lt 180 ]; do
-              if [ "$(sum)" -gt 0 ]; then break; fi
+              if sh /bench/sink-count.sh any /sink; then break; fi
               n=$((n+1))
               sleep 1
             done
             sleep 15
-            echo "ROWS_BEFORE=$(sum)"
+            sh /bench/sink-count.sh snapshot /sink /tmp/sink-snap-before
 
         # Postgres-destination arms: wait until the destination tables have
         # rows (sum of count(*) > 0, up to 180s), warm up 15s, then count.
@@ -864,7 +922,8 @@ tests:
             sleep 15
             echo "ROWS_BEFORE=$(count)"
 
-        # Source-side marker, run AFTER the destination count above. Prints the
+        # Source-side marker, run AFTER the destination count above (for the
+        # file-sink arms, after the size snapshot; their count follows). Prints the
         # wall-clock time (ms, Postgres clock) and the source tables' cumulative
         # change counters. The true elapsed window is the TS delta (not a nominal
         # 60s, which a slow count such as the S3 download would skew), and
@@ -916,8 +975,10 @@ tests:
           run: |
             PGPASSWORD=bench psql -h cdcparity-postgres -U bench -d bench -tA -F ' ' -c "SELECT 'TS_BEFORE_MS=' || (extract(epoch from clock_timestamp())*1000)::bigint, 'SRC_EVENTS_BEFORE=' || COALESCE(sum(n_tup_ins+n_tup_upd+n_tup_del),0)::bigint, 'SRC_NET_BEFORE=' || COALESCE(sum(n_tup_ins-n_tup_del),0)::bigint FROM pg_stat_user_tables WHERE relname LIKE 'bench_source_%'"
 
-      post-test:
-        - name: count-after
+        # File-sink arms: the lines inside the sizes wait-and-snapshot-before
+        # recorded just before mark-before. Fails closed (no ROWS_BEFORE, the
+        # round is NA) when the snapshot is missing or a file lost bytes.
+        - name: count-before
           container: cdcparity-counter
           tools:
             - conduit
@@ -938,7 +999,35 @@ tests:
             - ackbytes-e512-200t
             - ackbytes-f-200t
           run: |
-            echo "ROWS_AFTER=$(cat /sink/out*.txt 2>/dev/null | wc -l | tr -d ' ')"
+            v=$(sh /bench/sink-count.sh count /tmp/sink-snap-before) || exit 1
+            echo "ROWS_BEFORE=$v"
+
+      post-test:
+        # File-sink arms: snapshot the sizes now; count-after counts them after
+        # mark-after (see wait-and-snapshot-before).
+        - name: snapshot-after
+          container: cdcparity-counter
+          tools:
+            - conduit
+            - conduit-aa
+            - connect
+            - redpanda-connect
+            - conduit-50t
+            - conduit-50t-aa
+            - connect-50t
+            - ackbytes-a-50t
+            - ackbytes-a-50t-aa
+            - ackbytes-b-50t
+            - ackbytes-c-200t
+            - ackbytes-c-200t-aa
+            - ackbytes-d-200t
+            - ackbytes-e64-200t
+            - ackbytes-e256-200t
+            - ackbytes-e512-200t
+            - ackbytes-f-200t
+          run: |
+            rm -f /tmp/sink-snap-after
+            sh /bench/sink-count.sh snapshot /sink /tmp/sink-snap-after
 
         - name: count-after-pg
           container: cdcparity-counter
@@ -1021,7 +1110,8 @@ tests:
             c=$(PGPASSWORD=bench psql -h cdcparity-postgres -U bench -d bench -tAc "SELECT COALESCE(sum(n_tup_ins+n_tup_upd+n_tup_del),0)::bigint FROM pg_stat_user_tables WHERE relname LIKE 'bench_source_%'" 2>/dev/null | tr -d ' ')
             echo "ROWS_AFTER=${c:-0}"
 
-        # Source-side marker, run AFTER the destination count above. Prints the
+        # Source-side marker, run AFTER the destination count above (for the
+        # file-sink arms, after the size snapshot; their count follows). Prints the
         # wall-clock time (ms, Postgres clock) and the source tables' cumulative
         # change counters. The true elapsed window is the TS delta (not a nominal
         # 60s, which a slow count such as the S3 download would skew), and
@@ -1072,3 +1162,27 @@ tests:
             - loader-ceiling
           run: |
             PGPASSWORD=bench psql -h cdcparity-postgres -U bench -d bench -tA -F ' ' -c "SELECT 'TS_AFTER_MS=' || (extract(epoch from clock_timestamp())*1000)::bigint, 'SRC_EVENTS_AFTER=' || COALESCE(sum(n_tup_ins+n_tup_upd+n_tup_del),0)::bigint, 'SRC_NET_AFTER=' || COALESCE(sum(n_tup_ins-n_tup_del),0)::bigint FROM pg_stat_user_tables WHERE relname LIKE 'bench_source_%'"
+
+        - name: count-after
+          container: cdcparity-counter
+          tools:
+            - conduit
+            - conduit-aa
+            - connect
+            - redpanda-connect
+            - conduit-50t
+            - conduit-50t-aa
+            - connect-50t
+            - ackbytes-a-50t
+            - ackbytes-a-50t-aa
+            - ackbytes-b-50t
+            - ackbytes-c-200t
+            - ackbytes-c-200t-aa
+            - ackbytes-d-200t
+            - ackbytes-e64-200t
+            - ackbytes-e256-200t
+            - ackbytes-e512-200t
+            - ackbytes-f-200t
+          run: |
+            v=$(sh /bench/sink-count.sh count /tmp/sink-snap-after) || exit 1
+            echo "ROWS_AFTER=$v"

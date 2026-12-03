@@ -227,9 +227,24 @@ func renderLLMSTxt(d generatedData) string {
 		"a standalone (WASM) processor's `Process` call is limited by the processor setting `sdk.process.timeout` (Go duration, default `5m`, read by Conduit and not sent to the processor). " +
 		"On timeout the guest is terminated, the records are nacked with `processor.timeout` and the pipeline degrades; an invalid value is `processor.invalid_process_timeout`. " +
 		"Conduit runs guests with wazero close-on-context-done so a hung guest can be stopped, which makes guest code about 3x to 5x slower per call.\n")
+	b.WriteString("- [Pipeline stuck in Recovering](https://github.com/ConduitIO/conduit/blob/main/docs/operations/pipeline-recovering.md): " +
+		"a `Recovering` pipeline's status error names the cause (`cause: nack` or `cause: other`) and the error that ended the last run; " +
+		"`conduit_pipeline_recoveries_total{pipeline_name,cause}` counts recoveries. A rising `nack` count means a record the destination rejects " +
+		"and the default dead-letter queue does not take.\n")
 	b.WriteString("- [File access](https://github.com/ConduitIO/conduit/blob/main/docs/operations/file-access.md): " +
 		"the `file` connector and `custom.javascript` (`script.path`, `require()`) are confined to the operator's " +
 		"`connectors.file.allowed-dirs` and `processors.javascript.allowed-dirs` (`config.path_not_allowed`).\n\n")
+
+	// Static, like Deployment: a runbook link and the exit codes, which no code
+	// path here derives.
+	b.WriteString("## Kafka Connect\n")
+	b.WriteString("- [Lint and diff Kafka Connect configs](https://github.com/ConduitIO/conduit/blob/main/docs/operations/kafka-connect-lint-and-diff.md): " +
+		"`conduit kc lint <input>...` checks connector configs offline (plaintext secrets, unknown keys, `errors.tolerance=all` " +
+		"without a DLQ, KIP-1188 client override risks with `--worker`); `conduit kc diff <old> <new>` classifies changes " +
+		"as identity, behavior, tuning or secret (`--fail-on identity|behavior|any`) and, with `--registry-url` and " +
+		"`--schema SUBJECT=FILE`, checks schema compatibility against a Schema Registry (read-only). Both support `--json`; " +
+		"exit 0 clean, 2 on findings or bad input, 3 when the registry is unreachable (never a pass). " +
+		"MCP: `kc_lint`, `kc_diff` (config diff only).\n\n")
 
 	// Static, like Deployment: the suite lives in conduit-connector-sdk, not in
 	// this module, so there is nothing here to derive it from.
@@ -239,7 +254,17 @@ func renderLLMSTxt(d generatedData) string {
 		"Certified. Claims go in `AcceptanceCapabilities`; `CONDUIT_ACCEPTANCE_REPORT=<path>` writes a JSON report. " +
 		"The report is evidence, not proof: until the registry re-runs the suite, Certified rests on maintainer " +
 		"review and the registry check runs in warning mode. Throughput cases record records/s and fail only on a " +
-		"stall or rejected record; they are not benchmarks.\n\n")
+		"stall or rejected record; they are not benchmarks.\n")
+	b.WriteString("- [Deprecated classic engine](https://github.com/ConduitIO/conduit/blob/main/docs/operations/classic-engine-deprecated.md): " +
+		"the classic pipeline engine, the default today, is deprecated. Conduit logs `conduit.classic_engine_deprecated` at start " +
+		"whenever it runs (`source=default` or `source=explicit`) and `conduit doctor` reports check `engine.classic_deprecated`; " +
+		"nothing else changes. arch-v2 (`--preview.pipeline-arch-v2`) becomes the default in v0.24, the classic engine is removed in " +
+		"v0.25 and the flag in v0.26. Test pipelines with the flag now; `workers`, dead-letter-queue `sdk.batch.*` and live processor reconfigure differ.\n")
+	b.WriteString("- [Deprecated connector protocol](https://github.com/ConduitIO/conduit/blob/main/docs/operations/plugin-protocol-deprecated.md): " +
+		"a standalone plugin that negotiates connector protocol v2 (Go SDK v0.16 or earlier, the Python SDK) or v1 (the Kafka Connect wrapper) logs " +
+		"`connector.protocol_deprecated` once per process and sets `conduit_plugin_protocol_deprecated` to 1; it still works. " +
+		"Protocol v2 is removed no earlier than v0.24 and v1 no earlier than v0.25. Go connectors rebuild on conduit-connector-sdk v0.17.0 or later; " +
+		"the Python SDK and the Kafka Connect wrapper have no v3 release yet (#3512).\n\n")
 
 	b.WriteString("## Full detail\n")
 	b.WriteString("- [llms-full.txt](llms-full.txt)\n")

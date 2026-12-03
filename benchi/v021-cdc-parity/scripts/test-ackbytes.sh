@@ -13,6 +13,9 @@
 #   4. bench.yml and run.sh agree with the arm list: every arm is a tool, the
 #      gauge check runs on every implementation arm and on no control, and every
 #      arm's loader waits for the load gate.
+#   5. the gauge-check hook as benchi runs it, against a stub wget.
+#   6. the pipeline wait that precedes it: the gauge check execs into the Conduit
+#      container only once Postgres shows that container's slot active.
 #
 # No Docker, no AWS, no network.
 #
@@ -260,9 +263,10 @@ for a in arms:
         bad.append("%s %s on ackbytes-gauge-check (controls are exempt, every "
                    "implementation arm is checked)" % (a, "is" if control else "is not"))
     for h in ("ackbytes-release-load", "mark-before", "mark-after",
-              "wait-and-count-before-kafka" if kafka else "wait-and-count-before",
+              "ackbytes-wait-pipeline",
+              "wait-and-count-before-kafka" if kafka else "wait-and-snapshot-before",
               "count-after-kafka" if kafka else "count-after"):
-        if a not in hooks[h]:
+        if a not in hooks.get(h, set()):
             bad.append("%s is missing from hook %s" % (a, h))
     if not kafka and a not in hooks["reset-sink"]:
         bad.append("%s is missing from hook reset-sink" % a)
@@ -271,6 +275,23 @@ for a in arms:
 post = [h["name"] for h in steps["post-tool"]]
 if post.index("ackbytes-gauge-check") > post.index("ackbytes-release-load"):
     bad.append("ackbytes-gauge-check runs after ackbytes-release-load: load would start unchecked")
+# ...and after a wait for the arm's pipeline, run from OUTSIDE the Conduit
+# container. benchi reads the Kafka shape's Conduit container, held in
+# `created` by depends_on until Kafka is healthy, as a finished init container
+# and runs post-tool at once, so an exec into it raced its start ("container
+# ... is not running", 3 of 4 kafka-b rounds on 2026-12-03).
+wait = {h["name"]: h for h in steps["post-tool"]}.get("ackbytes-wait-pipeline")
+if wait is None:
+    bad.append("no ackbytes-wait-pipeline hook: the gauge check would exec into a Conduit "
+               "container benchi never waited for")
+else:
+    if post.index("ackbytes-wait-pipeline") > post.index("ackbytes-gauge-check"):
+        bad.append("ackbytes-wait-pipeline runs after ackbytes-gauge-check")
+    if wait["container"] == "cdcparity-conduit-ackbytes":
+        bad.append("ackbytes-wait-pipeline execs into the Conduit container it waits for")
+    missing = hooks["ackbytes-gauge-check"] - set(wait["tools"])
+    if missing:
+        bad.append("ackbytes-wait-pipeline does not cover %s" % sorted(missing))
 # The verdict token must come from the script, never from hook text, because
 # benchi logs every hook's command and run.sh greps benchi.log for it.
 if "ACKBYTES_GAUGE_VERDICT" in open("bench.yml").read():
@@ -338,6 +359,35 @@ run_hook() {
 [ "$(LATE=3 run_hook "$(noise)" "$MIB128" "$(gauge 1.34217728e+08 1)")" = "0 pass" ] ||
   fail "hook: a pass at the final scrape did not exit 0 (verdict and exit disagree)"
 rm -rf "$hk"
+
+# -- 6. the pipeline wait ------------------------------------------------------
+# bench.yml's ackbytes-wait-pipeline hook, run as benchi runs it, with a stub psql
+# that reports no active logical slot for its first N-1 calls and then one. It
+# must wait through the inactive calls, exit 0 once the slot is active, and exit
+# 1 (never 0) when the slot never becomes active.
+wk=$(mktemp -d)
+python3 -c '
+import sys, yaml
+d = yaml.safe_load(open("bench.yml"))
+h = [h for h in d["tests"][0]["steps"]["post-tool"] if h["name"] == "ackbytes-wait-pipeline"]
+sys.stdout.write(h[0]["run"] if h else "exit 0\n")' > "$wk/hook.sh"
+if grep -q -- '-ge 180' "$wk/hook.sh"; then
+  sed -i.bak -e 's/-ge 180/-ge 3/' -e 's/sleep 1/sleep 0/' "$wk/hook.sh"
+else
+  fail "the pipeline-wait hook does not wait 180 polls; update this test"
+fi
+cat > "$wk/psql" <<EOF
+#!/bin/sh
+n=\$(( \$(cat "$wk/calls" 2>/dev/null || echo 0) + 1 ))
+echo "\$n" > "$wk/calls"
+if [ "\$n" -ge "\${ACTIVE_FROM:-999}" ]; then echo 1; else echo 0; fi
+EOF
+chmod +x "$wk/psql"
+run_wait() { rm -f "$wk/calls"; PATH="$wk:$PATH" ACTIVE_FROM=$1 sh -c "$(cat "$wk/hook.sh")" >/dev/null 2>&1 && echo 0 || echo 1; }
+[ "$(run_wait 2)" = 0 ] || fail "wait hook: a slot active on the second poll did not exit 0"
+[ "$(cat "$wk/calls" 2>/dev/null)" = 2 ] || fail "wait hook: it did not poll until the slot was active"
+[ "$(run_wait 999)" = 1 ] || fail "wait hook: no active slot after the wait did not exit 1"
+rm -rf "$wk"
 
 fails=$(wc -l < "$FAILS" | tr -d ' ')
 if [ "$fails" -gt 0 ]; then

@@ -28,6 +28,20 @@ check is not known to have run the build the arm names, so it cannot count for
 or against the implementation. "Cannot resolve" is not a pass here: this gate
 exists to decide a default, and no comparison decides nothing.
 
+NO LOADER CEILING, AND WHY THE LOADER STILL MATTERS. summarize.py calls a run
+without a `loader-ceiling` arm UNQUALIFIED, because a capacity number pinned to
+the harness's ceiling is not the arm's own. This gate publishes no capacity
+number: it asks whether the implementation keeps up with its control at the
+same fixed offered load, in the same session, and a tie at 60,000 records/s is
+the answer the design expects for B ("Expected to match A"). So it does not ask
+for the ceiling arm. It does need the load to have been offered: a round in
+which the loader reported UNDERRUN or fell short of its target, the disk
+filled, Postgres took an in-round checkpoint, or the loader's own lines are
+missing or unreadable did not run at the design's load, and any such round of
+a compared arm makes the pair cannot resolve. These are summarize.py's liveness
+checks, read with its own functions, so the two scripts cannot disagree about
+which rounds count.
+
 E (64/256/512 MiB) and F (flush-on-wait off) are reported against C for the
 decision rule in the design doc. They are not gated: they are not candidates
 for shipping as built.
@@ -35,11 +49,13 @@ for shipping as built.
 Exit: 0 pass, 1 regression, 2 cannot resolve.
 """
 import csv
+import glob
 import os
 import statistics
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import summarize  # noqa: E402
 from summarize import load  # noqa: E402
 
 REGRESSION_THRESHOLD = 0.10
@@ -109,6 +125,54 @@ def offered_load_problems(dirs):
     return out
 
 
+def round_problems(dirs):
+    """round label -> why that measured round did not run at the offered load.
+
+    The liveness checks summarize.py applies to the whole run, per round. A
+    round the loader never reported on is a problem too: without its lines
+    there is no evidence the load was offered.
+    """
+    out = {}
+
+    def add(label, why):
+        out.setdefault(label, []).append(why)
+
+    del summarize.UNREADABLE[:]
+    _, underrun, shortfalls = summarize.loader_health(dirs)
+    for label in underrun:
+        add(label, "loader UNDERRUN")
+    for label, achieved, target in shortfalls:
+        add(label, "loader delivered %d/s of %d/s" % (achieved, target))
+    for label in summarize.disk_full_rounds(dirs):
+        add(label, "disk full")
+    for label in summarize.checkpoint_rounds(dirs):
+        add(label, "in-round Postgres checkpoint")
+    for path in summarize.UNREADABLE:
+        rel = path
+        for d in dirs:
+            if path.startswith(d.rstrip(os.sep) + os.sep):
+                rel = path[len(d.rstrip(os.sep)) + 1:]
+        add(rel.split(os.sep)[0], "unreadable log")
+    for d in dirs:
+        for label in sorted({l for ls in run_labels([d]).values() for l in ls}):
+            text = ""
+            for path in glob.glob(os.path.join(d, label, "*", "infra_postgres.log*")):
+                text += "".join(summarize.read_log_lines(path))
+            if not any(ln.startswith("cdcparity-loader") for ln in text.splitlines()):
+                add(label, "no loader lines in infra_postgres.log")
+    return out
+
+
+def load_problems_for(tools, labels, problems):
+    """The rounds of `tools` that did not run at the offered load."""
+    bad = []
+    for t in tools:
+        for label in labels.get(t, []):
+            for why in problems.get(label, []):
+                bad.append("%s: %s" % (label, why))
+    return bad
+
+
 def noise_floor(control, twin):
     med = statistics.median(control)
     if med <= 0:
@@ -153,6 +217,7 @@ def main(dirs):
     labels = run_labels(dirs)
     verdicts = gauge_verdicts(dirs)
     load_problems = offered_load_problems(dirs)
+    problems = round_problems(dirs)
 
     failed, unresolved, evaluated = [], [], 0
     print("## Byte-cap gate: implementation vs `main` control (>%s loss beyond %gx the A/A floor fails)"
@@ -174,6 +239,7 @@ def main(dirs):
                                % (t, len(rates.get(t, [])), MIN_ROUNDS))
         reasons += gauge_problems(impl, labels, verdicts)
         reasons += load_problems
+        reasons += load_problems_for((impl, ctl, twin), labels, problems)
         floor = None
         if not reasons:
             floor = noise_floor(rates[ctl], rates[twin])

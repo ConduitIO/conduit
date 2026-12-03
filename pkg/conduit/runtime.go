@@ -718,6 +718,10 @@ func createServices(r *Runtime) error {
 		lifecycleV2.SetMaxReceiveRecordSize(r.Config.Connectors.MaxReceiveRecordSize)
 		lifecycleService = lifecycleV2
 	} else {
+		// Deprecation notice only (work item W1 of the arch-v2 flip plan):
+		// engine selection is unchanged, and this branch is never reached on
+		// arch-v2.
+		warnClassicEngineDeprecated(context.Background(), r.logger, ClassicEngineSource(r.Config))
 		lifecycleService = lifecycle.NewService(r.logger, errRecoveryCfg, connService, procService, connPluginService, plService)
 	}
 
@@ -1077,35 +1081,13 @@ func (r *Runtime) registerCleanupV2(t *tomb.Tomb) {
 		// start cleanup with a fresh context
 		ctx := context.Background()
 
-		err := ls.StopAll(ctx, false)
-		if err != nil {
-			r.logger.Err(ctx, err).Msg("some pipelines stopped with an error")
-		}
-
-		// Wait for the pipelines to stop
-		const (
-			count    = 6
-			interval = exitTimeout / count
-		)
-
-		pipelinesStopped := make(chan struct{})
-		go func() {
-			for i := count; i > 0; i-- {
-				if i == 1 {
-					// on last try, stop forcefully
-					_ = ls.StopAll(ctx, true)
-				}
-
-				r.logger.Info(ctx).Msgf("waiting for pipelines to stop running (time left: %s)", time.Duration(i)*interval)
-				select {
-				case <-time.After(interval):
-				case <-pipelinesStopped:
-					return
-				}
-			}
-		}()
-
-		err = ls.Wait(exitTimeout)
+		// Invariant 7 (#2990): Shutdown arms the forced stop before it asks for
+		// the graceful one, so a pipeline wedged on a destination that never
+		// acks cannot hold the process past exitTimeout. It also stops the
+		// progress logger when it returns (see Service.Shutdown).
+		err := ls.Shutdown(ctx, exitTimeout, func(left time.Duration) {
+			r.logger.Info(ctx).Msgf("waiting for pipelines to stop running (time left: %s)", left)
+		})
 		switch {
 		case err != nil && err != context.DeadlineExceeded:
 			r.logger.Warn(ctx).Err(err).Msg("some pipelines stopped with an error")
@@ -1114,16 +1096,6 @@ func (r *Runtime) registerCleanupV2(t *tomb.Tomb) {
 		default:
 			r.logger.Info(ctx).Msg("all pipelines stopped gracefully")
 		}
-
-		// Signal the progress logger above to stop. This must be a close, not
-		// a send on an unbuffered channel: the logger's loop runs for exactly
-		// count*interval == exitTimeout, so when ls.Wait returns after the full
-		// exitTimeout (pipelines did not stop in time) the logger has already
-		// left its final select and returned, and a send here would block
-		// forever with no receiver — deadlocking Runtime.Run and hanging
-		// shutdown. Closing is idempotent with a missing receiver, so Run
-		// always returns.
-		close(pipelinesStopped)
 
 		t.Go(func() error {
 			r.connectorPersister.Wait()

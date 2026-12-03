@@ -245,6 +245,14 @@ type Source struct {
 	// goroutine enters escalateDeferredAckFailure, so a test can wait for
 	// that point instead of sleeping.
 	testEscalating func()
+	// pluginClosing is set, under Instance's lock, once Teardown has stopped
+	// admitting plugin calls and is waiting for the in-flight ones. Reset by
+	// Open.
+	pluginClosing bool
+	// testBeforePluginWait, if set (tests only), is called in Teardown after
+	// plugin calls stopped being admitted and before it waits for the
+	// in-flight ones, so a test can attempt a call in exactly that window.
+	testBeforePluginWait func()
 }
 
 // pendingAck is one Source.Ack call's positions, queued until the resulting
@@ -280,6 +288,7 @@ func (s *Source) Open(ctx context.Context) (err error) {
 	if err != nil {
 		return err
 	}
+	s.pluginClosing = false
 
 	defer func() {
 		// ensure the plugin gets torn down if something bad happens
@@ -538,6 +547,25 @@ func (s *Source) Teardown(ctx context.Context) error {
 	// the plugin.Teardown below (which nils s.plugin).
 	if s.deliveryDone != nil {
 		<-s.deliveryDone
+	}
+
+	// Stop admitting plugin calls before waiting for the running ones. Without
+	// this, a Read from the source node's fetch goroutine can pass
+	// preparePluginCall (plugin still set) and wg.Add(1) while wg.Wait below
+	// is already running, so it reaches the plugin as Teardown tears it down:
+	// a data race on the WaitGroup that the race detector reports (about 1 in
+	// 300 runs of TestPoisonRecord_DefaultDLQ_RecoversForever), and a call on
+	// a closed plugin. A call refused here persists nothing, so its records
+	// replay (invariant 3, at-least-once).
+	s.Instance.Lock()
+	if s.plugin == nil {
+		s.Instance.Unlock()
+		return plugin.ErrPluginNotRunning
+	}
+	s.pluginClosing = true
+	s.Instance.Unlock()
+	if s.testBeforePluginWait != nil {
+		s.testBeforePluginWait()
 	}
 
 	// wait for any calls to the plugin to stop running (e.g. Stop, or a Read
@@ -1174,6 +1202,13 @@ func (s *Source) preparePluginCall() (func(), error) {
 	s.Instance.RLock()
 	defer s.Instance.RUnlock()
 	if s.plugin == nil {
+		return func() { /* do nothing */ }, plugin.ErrPluginNotRunning
+	}
+	// Invariant 3: no plugin call may start once Teardown is waiting for the
+	// in-flight ones; wg.Add concurrent with wg.Wait is a race, and the call
+	// would run against a plugin that is being torn down.
+	// guard: source-teardown-refuses-new-plugin-calls tests=^TestSource_Teardown_RefusesPluginCallsWhileDraining$
+	if s.pluginClosing {
 		return func() { /* do nothing */ }, plugin.ErrPluginNotRunning
 	}
 	// increase wait group so Teardown knows a call to the plugin is running

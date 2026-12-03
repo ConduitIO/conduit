@@ -498,7 +498,7 @@ func TestInvariant7_StopWhileSourceReadIsStalled(t *testing.T) {
 func TestLiveness_DestinationBatchingBehindSingleRecordReads(t *testing.T) {
 	eachEngine(t, func(t *testing.T, eng engines.Engine) {
 		if eng.Name() == "v2" {
-			t.Skip("arch-v2 stalls on destination batching behind small reads: #2979, #2990, design #2971")
+			t.Skip("arch-v2 stalls behind a non-SDK destination that buffers: decision pending, docs/design-documents/20261202-archv2-withheld-acks-and-bounded-shutdown.md (#2990)")
 		}
 		is := is.New(t)
 		ctx := testCtx(t)
@@ -656,7 +656,7 @@ func TestInvariant1_WithSDKBatching_AckOnlyAfterDestinationAck(t *testing.T) {
 // run ending in a coded error or a clean stop, and nothing acked that was not
 // acked downstream.
 func TestInvariant7_GracefulStopWithWithheldAcksIsBounded(t *testing.T) {
-	t.Skip("graceful stop waits unboundedly for withheld acks on v1 and v2: #2990")
+	t.Skip("an engine-level Stop(ctx) is bounded by its caller; the process exit is bounded by Service.Shutdown (docs/design-documents/20261202-archv2-withheld-acks-and-bounded-shutdown.md): #2990")
 	eachEngine(t, func(t *testing.T, eng engines.Engine) {
 		is := is.New(t)
 		ctx := testCtx(t)

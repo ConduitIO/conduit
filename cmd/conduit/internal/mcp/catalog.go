@@ -72,6 +72,21 @@ var catalog = []ToolInfo{
 		Mutates: false,
 	},
 	{
+		Name: ToolKCDiff,
+		Description: "Compares two versions of Kafka Connect connector configs (content-in) semantically and " +
+			"classifies each change as identity, behavior, tuning or secret; secrets are reported as changed, never " +
+			"shown. Also reports the lint findings the change introduced or resolved. Config diff only: the registry " +
+			"check is CLI-only. Mutates nothing. Same engine as `conduit kc diff`.",
+		Mutates: false,
+	},
+	{
+		Name: ToolKCLint,
+		Description: "Lints Kafka Connect connector configs (content-in, never a server path), including KIP-1188 " +
+			"client override risks against an optional worker file. Each finding has a rule code, severity, config " +
+			"path and a suggested fix. Mutates nothing. Same engine as `conduit kc lint`.",
+		Mutates: false,
+	},
+	{
 		Name: ToolKCMigrate,
 		Description: "Translates Kafka Connect connector configs (content-in, never a server path) into Conduit " +
 			"pipelines plus a compatibility report, and returns the files content-out. Mutates nothing. Same " +

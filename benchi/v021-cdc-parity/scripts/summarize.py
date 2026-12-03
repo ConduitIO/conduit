@@ -28,6 +28,13 @@ finding. See ../README.md, "The ceiling rule".
 
 Without a `loader-ceiling` arm in the given directories no ceiling is known,
 and the verdict is UNQUALIFIED — not admissible.
+
+The byte-cap arms (`ackbytes-*`, #3446) are the exception. They publish no
+capacity number: scripts/ackbytes-gate.py compares each implementation arm with
+its `main` control at the same fixed offered load, in the same session, and
+does not need the ceiling for that. Without a ceiling arm they are therefore
+marked "relative only", not UNQUALIFIED, and their rates must not be quoted as
+capacity. The gate reads the same liveness checks as this script, per round.
 """
 import csv, glob, gzip, re, statistics, sys, os, zlib
 
@@ -47,6 +54,10 @@ PAIRS = {  # arm -> its Kafka Connect counterpart
 # 60 s window) and narrow relative to the effects we publish.
 CEILING_ARM = "loader-ceiling"
 CEILING_MARGIN = 0.05
+
+# The byte-cap arms: judged against their control by scripts/ackbytes-gate.py,
+# never as capacity, so the missing-ceiling verdict does not apply to them.
+RELATIVE_PREFIX = "ackbytes-"
 
 # How far below its target the loader may land before the round is treated as
 # starved. 2% is wider than the loader's own reporting granularity (it prints a
@@ -407,13 +418,21 @@ def main(dirs):
         print("Reported for completeness only — the liveness section above already "
               "disqualifies this run.")
         print()
-    if ceiling is None:
+    relative = sorted(t for t in by if t.startswith(RELATIVE_PREFIX))
+    if ceiling is None and relative:
+        print(f"Byte-cap arms ({len(relative)}): **relative only**. "
+              "`scripts/ackbytes-gate.py` compares each implementation arm with its `main` "
+              "control at the same offered load in the same session, so it does not need "
+              f"the `{CEILING_ARM}` arm; it does need every compared round to pass the liveness "
+              "checks above. Do not quote these rates as capacity.")
+        print()
+    if ceiling is None and len(relative) < len(by):
         print(f"**UNQUALIFIED: no `{CEILING_ARM}` arm in these directories.** The loader's own")
         print("ceiling was not measured in this session, so no arm's number is known to be its")
         print("own capacity rather than the harness's. Run the ceiling arm on the same box, in")
         print("the same session, with the same LOADER_WRITERS (see ../README.md, \"The ceiling")
         print("rule\") before publishing any of these rates.")
-    else:
+    elif ceiling is not None:
         print(f"Measured loader ceiling (`{CEILING_ARM}`, no CDC arm attached, flat out): "
               f"**{ceiling:,.0f} ops/s**"
               + (f", WAL **{wal_ceiling / 1e6:,.1f} MB/s**" if wal_ceiling else ", WAL not measured")
@@ -534,7 +553,7 @@ def verdict_short(tool, med, wal_med, ceiling, wal_ceiling):
     if tool == CEILING_ARM:
         return "ceiling (not an arm)"
     if ceiling is None:
-        return "UNQUALIFIED"
+        return "relative only (ackbytes-gate.py)" if tool.startswith(RELATIVE_PREFIX) else "UNQUALIFIED"
     return "INADMISSIBLE" if limits(tool, med, wal_med, ceiling, wal_ceiling) else "ok"
 
 
