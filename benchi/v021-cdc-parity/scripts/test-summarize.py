@@ -249,21 +249,27 @@ for want in ("conduit-50t vs connect-50t", "conduit-50t-aa vs connect-50t",
 GATE = os.path.join(HERE, "ackbytes-gate.py")
 
 
-def gate(arms, rounds=3, gauge=None, extra="", env="loader_rate 60000\n"):
+def gate(arms, rounds=3, gauge=None, extra="", env="loader_rate 60000\n", logs=None,
+         files=None):
     """Run the gate over one synthetic run.
 
     `arms` maps tool -> per-round delta (records in a 60 s window), or a list of
     per-round deltas. `gauge` maps label -> verdict; by default every
     implementation round passes and the controls are exempt. `env` is the run's
     environment.txt (None writes none); by default it records the design's
-    60,000 records/s offered load.
+    60,000 records/s offered load. `logs` maps label -> that round's
+    infra_postgres.log (None writes none); by default every round's loader met
+    its 60,000/s target. `files` maps a path relative to the run directory ->
+    bytes, written as given (a truncated archive, say).
     """
     text = HEADER
     gtext = "label,tool,verdict\n"
+    labels = []
     for r in range(1, rounds + 1):
         for arm, d in arms.items():
             delta = d[r - 1] if isinstance(d, list) else d
             label = "r%d-%s" % (r, arm)
+            labels.append(label)
             text += row(label, arm, delta)
             control = "-a-50t" in arm or "-c-200t" in arm
             v = (gauge or {}).get(label, "exempt" if control else "pass")
@@ -271,6 +277,19 @@ def gate(arms, rounds=3, gauge=None, extra="", env="loader_rate 60000\n"):
                 gtext += "%s,%s,%s\n" % (label, arm, v)
     text += extra
     with tempfile.TemporaryDirectory() as d:
+        for label in labels:
+            log = (logs or {}).get(label, loader_log(60000, 60000))
+            if log is None:
+                continue
+            sub = os.path.join(d, label, "cdc-parity_x")
+            os.makedirs(sub, exist_ok=True)
+            with open(os.path.join(sub, "infra_postgres.log"), "w") as f:
+                f.write(log)
+        for rel, data in (files or {}).items():
+            path = os.path.join(d, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(data)
         with open(os.path.join(d, "runs.csv"), "w") as f:
             f.write(text)
         with open(os.path.join(d, "ackbytes-gauge.csv"), "w") as f:
@@ -372,6 +391,72 @@ p = gate({"ackbytes-c-200t": A, "ackbytes-c-200t-aa": A, "ackbytes-d-200t": A,
 expect(p, 0, "**Gate: pass**", "E 50% below C does not fail the gate")
 if "E256 vs C (file, 200 tables)" not in p.stdout:
     fail("the gate did not report arm E256 against C")
+
+# The gate needs no loader-ceiling arm (it compares at one fixed offered load),
+# but it does need the load to have been offered in every compared round. A
+# round the loader starved, or one whose disk filled, is not the design's load:
+# cannot resolve, even when the rates look like a pass. Before this, the gate
+# passed such a run while summarize.py called the same run not reportable.
+starved = loader_log(60000, 60000) + (
+    "cdcparity-loader    | 2026/12/03 04:28:06 loader: UNDERRUN: delivered 0 of 60000 "
+    "offered ops/s.\n")
+expect(gate(clean_b, logs={"r2-ackbytes-b-50t": starved}), 2,
+       "r2-ackbytes-b-50t: loader UNDERRUN", "B round the loader starved")
+expect(gate(clean_b, logs={"r1-ackbytes-a-50t": loader_log(41600, 60000)}), 2,
+       "r1-ackbytes-a-50t: loader delivered 41600/s of 60000/s", "A round with a loader shortfall")
+full = loader_log(60000, 60000) + (
+    "cdcparity-postgres  | ERROR:  could not extend file \"base/16384/16474\": "
+    "No space left on device\n")
+expect(gate(clean_b, logs={"r3-ackbytes-a-50t-aa": full}), 2,
+       "r3-ackbytes-a-50t-aa: disk full", "A/A round whose disk filled")
+expect(gate(clean_b, logs={"r1-ackbytes-b-50t": None}), 2,
+       "r1-ackbytes-b-50t: no loader lines", "B round with no loader log")
+# A WAL- or time-triggered checkpoint inside a compared round: that round paid
+# for full-page writes the others did not, so it is not the same Postgres.
+ckpt = loader_log(60000, 60000) + (
+    "cdcparity-postgres  | 2026-12-03 04:20:01.000 UTC [61] LOG:  checkpoint starting: wal\n")
+expect(gate(clean_b, logs={"r2-ackbytes-a-50t": ckpt}), 2,
+       "r2-ackbytes-a-50t: in-round Postgres checkpoint", "A round with an in-round checkpoint")
+# A captured log that cannot be read to the end (a truncated .gz from an
+# interrupted collection) is a check that did not run, so the round does not
+# count, even though its plain loader log looks healthy.
+import gzip as _gzip
+truncated = _gzip.compress(b"cdcparity-loader    | loader: 60000 ops/s (target 60000)\n" * 200)[:40]
+expect(gate(clean_b, files={"r1-ackbytes-b-50t/cdc-parity_x/infra_postgres.log.gz": truncated}), 2,
+       "r1-ackbytes-b-50t: unreadable log", "B round with a truncated log")
+
+# A starved round of an arm outside the compared pair does not void the pair.
+expect(gate(dict(clean_b, **{"ackbytes-kafka-e64-200t": A}),
+            logs={"r1-ackbytes-kafka-e64-200t": starved}), 0,
+       "**Gate: pass**", "a starved round outside the gated pair")
+
+# summarize.py on a byte-cap run: no loader-ceiling arm is needed for a
+# relative comparison, so it says "relative only" and names the gate instead of
+# calling the run UNQUALIFIED for a missing ceiling. A non-byte-cap arm in the
+# same directories still gets UNQUALIFIED.
+ab_rounds = ["r%d-%s" % (r, a) for r in (1, 2, 3) for a in ("ackbytes-a-50t", "ackbytes-b-50t")]
+ab_csv = HEADER + "".join(row(l, l.split("-", 1)[1], A) for l in ab_rounds)
+p = run(ab_csv, loader=loader_log(60000, 60000), rounds=ab_rounds)
+if p.returncode != 0:
+    fail("summarize.py crashed on a byte-cap-only run: %s" % p.stderr.strip().splitlines()[-1:])
+if "no `loader-ceiling` arm" in p.stdout or "| UNQUALIFIED |" in p.stdout:
+    fail("summarize.py called a byte-cap-only run UNQUALIFIED for a missing loader ceiling")
+if "relative only" not in p.stdout or "ackbytes-gate.py" not in p.stdout:
+    fail("summarize.py did not mark the byte-cap arms relative only and name the gate")
+mixed = ab_csv + "".join(row("r%d-conduit-50t" % r, "conduit-50t", A) for r in (1, 2, 3))
+p = run(mixed, loader=loader_log(60000, 60000),
+        rounds=ab_rounds + ["r%d-conduit-50t" % r for r in (1, 2, 3)])
+if "no `loader-ceiling` arm" not in p.stdout:
+    fail("summarize.py dropped UNQUALIFIED for a non-byte-cap arm without a ceiling")
+# ...and per row: the table must not label a non-byte-cap arm "relative only".
+# That label means "judged by ackbytes-gate.py", which never looks at it.
+rows_by_arm = {ln.split("|")[1].strip(): ln for ln in p.stdout.splitlines()
+               if ln.startswith("| ") and not ln.startswith("| arm")}
+if not rows_by_arm.get("conduit-50t", "").rstrip().endswith("| UNQUALIFIED |"):
+    fail("summarize.py's row for conduit-50t (no ceiling) is not UNQUALIFIED: %r"
+         % rows_by_arm.get("conduit-50t"))
+if "relative only" not in rows_by_arm.get("ackbytes-b-50t", ""):
+    fail("summarize.py's row for ackbytes-b-50t is not relative only in a mixed run")
 
 if fails:
     print("%d check(s) failed" % len(fails), file=sys.stderr)

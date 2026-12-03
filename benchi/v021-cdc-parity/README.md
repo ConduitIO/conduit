@@ -425,7 +425,13 @@ container until every source exposes `conduit_source_ack_backlog_bytes_cap` and
 `scripts/ackbytes-gauge-check.sh` applies the design's rules 1-4: a missing
 series, more than one distinct value, or any source whose value is not what the
 arm requested fails the arm. The `main` controls (A, C) are exempt and are not
-on that hook. Load is held back by a gate: every byte-cap arm's loader waits for
+on that hook. `ackbytes-wait-pipeline` runs first, from the counter container:
+it waits up to 180 s for an active logical slot, which only the arm's running
+Conduit source holds. benchi does not wait for the Kafka shape's Conduit
+container (compose holds it in `created` until Kafka is healthy, and benchi
+reads a created container as a finished init container), so without the wait
+the gauge check's `docker exec` raced the container's start and voided 3 of 4
+`ackbytes-kafka-b-50t` rounds on 2026-12-03. Load is held back by a gate: every byte-cap arm's loader waits for
 a slot named `ackbytes_load_gate`, which `ackbytes-release-load` creates only
 after the check passes. A failed check therefore writes no records, and the
 round is NA. `ackbytes-gauge.csv` records each round's verdict.
@@ -436,8 +442,21 @@ its control's and that loss is more than twice the A/A floor, the control
 against its `-aa` twin, measured as bench-engine measures it. Fewer than three
 measured rounds, a missing twin, an implementation round without a passing
 gauge check, a run whose `environment.txt` does not record `loader_rate 60000`,
+a compared round the loader starved (UNDERRUN or below target), whose disk
+filled, that took an in-round checkpoint or that has no readable loader log,
 or a loss over 10% that is within twice the floor is "cannot resolve", and the
-script exits 2 rather than passing.
+script exits 2 rather than passing. The round checks are `summarize.py`'s
+liveness checks, read per round with its own functions.
+
+No `loader-ceiling` arm is needed for the gate. The ceiling rule exists so that
+a capacity number pinned to the harness is not published as the arm's own; the
+gate publishes no capacity number, it asks whether the implementation keeps up
+with its control at the same offered load in the same session, and a tie at
+60,000/s is the answer the design expects for B. What it does need is the load
+to have been offered, which is what the round checks establish. `summarize.py`
+marks the byte-cap arms "relative only (ackbytes-gate.py)" instead of
+UNQUALIFIED when no ceiling arm is present; their rates are not capacity and
+are not quoted as such.
 E and F are reported against C and not gated. It exits 0 on pass, 1 on a
 regression and 2 when it cannot resolve.
 
@@ -560,8 +579,15 @@ records the target, not what the volume delivered.
 Ground truth is what the sink wrote, not any system's metrics. Per destination
 kind:
 
-- **file-sink arms**: `ROWS_BEFORE` / `ROWS_AFTER` are the SUM of `wc -l`
-  across `/sink/out*.txt` — the total CDC events delivered.
+- **file-sink arms**: `ROWS_BEFORE` / `ROWS_AFTER` are the SUM of complete
+  lines across `/sink/out*.txt` — the total CDC events delivered — counted
+  inside each file's size at one instant (`scripts/sink-count.sh`). The
+  snapshot hook runs just before `mark-before`/`mark-after` and the count just
+  after, so the count belongs to the marked instant however long it takes.
+  The count used to be `cat | wc -l` on the live files: it chased the writer,
+  and at 60,000 records/s it never caught it (the 2026-12-03 byte-cap run read
+  for twelve minutes until the disk filled and Postgres crashed). A missing
+  snapshot or a file that lost bytes prints no number, so the round is NA.
 - **Postgres-destination arms**: `ROWS_BEFORE` / `ROWS_AFTER` are the SUM of
   `SELECT count(*)` across `bench_dest_0` .. `bench_dest_{TABLES-1}` — the live
   rows the destination holds, i.e. the _net_ rows captured.
