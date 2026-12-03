@@ -239,6 +239,111 @@ for want in ("conduit-50t vs connect-50t", "conduit-50t-aa vs connect-50t",
     if want not in p.stdout:
         fail("summarize.py did not report %r for the multi-table arms" % want)
 
+# -- The byte-cap gate (scripts/ackbytes-gate.py, #3446) ------------------------
+#
+# B against A and D against C fail on a loss of more than 10% that is also more
+# than twice the A/A floor, and the gate refuses to call a result it cannot trust:
+# too few rounds, no A/A twin, or an implementation round without a passing gauge
+# check. Every case asserts on the printed verdict as well as the exit code, so a
+# missing gate (python exits 2 on a missing script) cannot pass for "cannot resolve".
+GATE = os.path.join(HERE, "ackbytes-gate.py")
+
+
+def gate(arms, rounds=3, gauge=None, extra=""):
+    """Run the gate over one synthetic run.
+
+    `arms` maps tool -> per-round delta (records in a 60 s window), or a list of
+    per-round deltas. `gauge` maps label -> verdict; by default every
+    implementation round passes and the controls are exempt.
+    """
+    text = HEADER
+    gtext = "label,tool,verdict\n"
+    for r in range(1, rounds + 1):
+        for arm, d in arms.items():
+            delta = d[r - 1] if isinstance(d, list) else d
+            label = "r%d-%s" % (r, arm)
+            text += row(label, arm, delta)
+            control = "-a-50t" in arm or "-c-200t" in arm
+            v = (gauge or {}).get(label, "exempt" if control else "pass")
+            if v is not None:
+                gtext += "%s,%s,%s\n" % (label, arm, v)
+    text += extra
+    with tempfile.TemporaryDirectory() as d:
+        with open(os.path.join(d, "runs.csv"), "w") as f:
+            f.write(text)
+        with open(os.path.join(d, "ackbytes-gauge.csv"), "w") as f:
+            f.write(gtext)
+        return subprocess.run([sys.executable, GATE, d], capture_output=True, text=True)
+
+
+def expect(p, code, needle, what):
+    if p.returncode != code or needle not in p.stdout:
+        fail("%s: want exit %d and %r, got exit %d; stdout tail: %s; stderr tail: %s"
+             % (what, code, needle, p.returncode, p.stdout.strip().splitlines()[-1:],
+                p.stderr.strip().splitlines()[-1:]))
+
+
+A = 3_600_000  # 60,000 records/s over the 60 s window
+tight_50 = {"ackbytes-a-50t": [A, A + 6000, A - 6000], "ackbytes-a-50t-aa": A + 3000}
+
+# B 15% below A with a floor near 0.2%: a regression.
+expect(gate(dict(tight_50, **{"ackbytes-b-50t": int(A * 0.85)})), 1,
+       "**Gate: FAIL** (B vs A (file, 50 tables))", "B 15% below A, tight floor")
+
+# B 5% below A: inside the 10% budget, a pass.
+expect(gate(dict(tight_50, **{"ackbytes-b-50t": int(A * 0.95)})), 0,
+       "**Gate: pass**", "B 5% below A")
+
+# B 15% below A, but A and its twin are 9% apart: twice the floor is 18%, so the
+# loss is inside the noise and the gate must not call it (and must say why).
+noisy = {"ackbytes-a-50t": A, "ackbytes-a-50t-aa": int(A * 0.91),
+         "ackbytes-b-50t": int(A * 0.85)}
+p = gate(noisy)
+expect(p, 0, "**Gate: pass**", "B 15% below A with a 9% A/A floor")
+if "too high to resolve" not in p.stdout:
+    fail("the gate passed a loss inside a high A/A floor without saying the floor was too high")
+
+# D vs C on the Kafka shape is gated the same way.
+expect(gate({"ackbytes-kafka-c-200t": A, "ackbytes-kafka-c-200t-aa": A,
+             "ackbytes-kafka-d-200t": int(A * 0.80)}), 1,
+       "**Gate: FAIL** (D vs C (Kafka, 200 tables))", "Kafka D 20% below C")
+
+# An implementation round whose gauge check failed is not known to have run the
+# build it names: cannot resolve, whatever its rate.
+expect(gate(dict(tight_50, **{"ackbytes-b-50t": A}), gauge={"r2-ackbytes-b-50t": "fail"}), 2,
+       "r2-ackbytes-b-50t: gauge check fail", "B round with a failed gauge check")
+
+# ...and the same for a round with no recorded verdict at all.
+expect(gate(dict(tight_50, **{"ackbytes-b-50t": A}), gauge={"r3-ackbytes-b-50t": None}), 2,
+       "r3-ackbytes-b-50t: gauge check not recorded", "B round with no gauge verdict")
+
+# Two rounds are not enough (the design asks for at least three).
+expect(gate(dict(tight_50, **{"ackbytes-b-50t": A}), rounds=2), 2,
+       "has 2 measured rounds", "two rounds")
+
+# No A/A twin, no floor: cannot resolve.
+expect(gate({"ackbytes-a-50t": A, "ackbytes-b-50t": int(A * 0.5)}), 2,
+       "ackbytes-a-50t-aa has 0 measured rounds", "no A/A twin")
+
+# A round that died (NA) leaves two measured rounds: cannot resolve, not a pass
+# on the two that lived.
+dead = "r4-ackbytes-b-50t,ackbytes-b-50t,NA,NA,NA,NA,NA,NA,NA\n"
+expect(gate(dict(tight_50, **{"ackbytes-b-50t": A}), rounds=3,
+            gauge={"r1-ackbytes-b-50t": "missing"}), 2,
+       "cannot resolve", "B round with a missing verdict")
+p = gate(dict(tight_50, **{"ackbytes-b-50t": A}), extra=dead)
+expect(p, 2, "r4-ackbytes-b-50t: gauge check not recorded", "B round that died (NA)")
+
+# A run with no gated pair in it decides nothing.
+expect(gate({"ackbytes-e64-200t": A}), 2, "no gated pair", "E alone")
+
+# The cap sweep is reported against C, not gated.
+p = gate({"ackbytes-c-200t": A, "ackbytes-c-200t-aa": A, "ackbytes-d-200t": A,
+          "ackbytes-e256-200t": int(A * 0.5)})
+expect(p, 0, "**Gate: pass**", "E 50% below C does not fail the gate")
+if "E256 vs C (file, 200 tables)" not in p.stdout:
+    fail("the gate did not report arm E256 against C")
+
 if fails:
     print("%d check(s) failed" % len(fails), file=sys.stderr)
     sys.exit(1)

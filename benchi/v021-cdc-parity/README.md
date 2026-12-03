@@ -384,6 +384,92 @@ TABLES=50 LOADER_RATE=20000 SSH_KEY=/path/outside/repo.pem CONDUIT_REF=<sha> \
   conduit-50t conduit-50t-aa connect-50t conduit-kafka-50t conduit-kafka-50t-aa connect-kafka-50t
 ```
 
+## Byte-cap arms (`ackbytes-*`)
+
+These are the arms of the byte bound on the source ack backlog (#3446, PR #3471),
+as `docs/design-documents/20261130-bounded-source-ack-backlog.md` specifies them
+in "Benchmark plan and gate". Each runs the multi-table pipeline of
+`conduit-<N>t` (file) or `conduit-kafka-<N>t` (Kafka) on its own image, and
+`scripts/ackbytes-arms.sh` is the list:
+
+| arm | doc | tables | image built from | gauges must read |
+| --- | --- | --- | --- | --- |
+| `ackbytes-[kafka-]a-50t`, `-aa` | A | 50 | `ACKBYTES_CONTROL_REF` | exempt (`main` has no such series) |
+| `ackbytes-[kafka-]b-50t` | B | 50 | `ACKBYTES_IMPL_REF` | 128 MiB, flush-on-wait on |
+| `ackbytes-[kafka-]c-200t`, `-aa` | C | 200 | `ACKBYTES_CONTROL_REF` | exempt |
+| `ackbytes-[kafka-]d-200t` | D | 200 | `ACKBYTES_IMPL_REF` | 128 MiB, on |
+| `ackbytes-[kafka-]e64-200t`, `e256`, `e512` | E | 200 | `ACKBYTES_IMPL_REF` + `patches/e<cap>.patch` | that cap, on |
+| `ackbytes-[kafka-]f-200t` | F | 200 | `ACKBYTES_IMPL_REF` + `patches/f.patch` | 128 MiB, off |
+
+**Builds.** Both refs must be full 40-hex SHAs; the instance fetches a PR head
+by SHA. For each image `run.sh` clones `../..` into a fresh scratch directory,
+checks out the ref, runs `git apply --check` and then `git apply` for the arm's
+patch, and builds `conduit-bench:ackbytes-<arm>` with that ref's own
+`Dockerfile`. The working tree, the `Dockerfile`, the `Makefile` and the release
+path are never touched, and a patched build's version string ends in `-dirty`.
+A patch that does not apply, or a ref that cannot be fetched, stops the run.
+So does a control and implementation pair whose `go.mod` pins two different
+Postgres connector versions: the design names `main` 78fbaf7f (connector
+v0.24.0) as the control, but #3471 is on v0.24.1, so the control is #3471's
+merge base.
+Each patch changes one line of `pkg/connector/source.go` from #3471: the
+`DefaultSourceAckBacklogBytes` constant (E) or the `ackFlushOnWait` accessor
+(F). 128 MiB has no patch, because it is arm D. `environment.txt` records each
+image's ref, patch, patch sha256 and image id. Published numbers come only from
+unpatched builds.
+
+**Gauge check (fail closed).** After the tool is up and before any load,
+bench.yml's `ackbytes-gauge-check` hook scrapes `/metrics` inside the Conduit
+container until every source exposes `conduit_source_ack_backlog_bytes_cap` and
+`conduit_source_ack_flush_on_wait` (up to 180 s), then
+`scripts/ackbytes-gauge-check.sh` applies the design's rules 1-4: a missing
+series, more than one distinct value, or any source whose value is not what the
+arm requested fails the arm. The `main` controls (A, C) are exempt and are not
+on that hook. Load is held back by a gate: every byte-cap arm's loader waits for
+a slot named `ackbytes_load_gate`, which `ackbytes-release-load` creates only
+after the check passes. A failed check therefore writes no records, and the
+round is NA. `ackbytes-gauge.csv` records each round's verdict.
+
+**Gate.** `scripts/ackbytes-gate.py <run dir>...` compares B with A and D with C
+for each shape. An arm fails when its median throughput is more than 10% below
+its control's and that loss is more than twice the A/A floor, the control
+against its `-aa` twin, measured as bench-engine measures it. Fewer than three
+measured rounds, a missing twin, or an implementation round without a passing
+gauge check is "cannot resolve", and the script exits 2 rather than passing.
+E and F are reported against C and not gated. It exits 0 on pass, 1 on a
+regression and 2 when it cannot resolve.
+
+`TABLES` is one value per run, so A/B and C-F are separate runs.
+`CONDUIT_ENGINE=v2` is required. Offered load is the design's 60,000 records/s,
+which needs more than one loader writer.
+
+```bash
+# AWS, c6i.8xlarge. CONDUIT_REF must match this harness (it pins nothing the
+# byte-cap arms build); the two ACKBYTES refs pin what they build.
+export TF_VAR_instance_type=c6i.8xlarge CONDUIT_ENGINE=v2 LOADER_RATE=60000 LOADER_WRITERS=8 \
+  ACKBYTES_CONTROL_REF=<#3471 merge base> ACKBYTES_IMPL_REF=<#3471 head> CONDUIT_REF=<this harness's sha>
+TABLES=50 RUN_LABEL=ackbytes-50t ./run-aws.sh 3 \
+  ackbytes-a-50t ackbytes-a-50t-aa ackbytes-b-50t \
+  ackbytes-kafka-a-50t ackbytes-kafka-a-50t-aa ackbytes-kafka-b-50t
+TABLES=200 RUN_LABEL=ackbytes-200t ./run-aws.sh 3 \
+  ackbytes-c-200t ackbytes-c-200t-aa ackbytes-d-200t \
+  ackbytes-e64-200t ackbytes-e256-200t ackbytes-e512-200t ackbytes-f-200t \
+  ackbytes-kafka-c-200t ackbytes-kafka-c-200t-aa ackbytes-kafka-d-200t \
+  ackbytes-kafka-e64-200t ackbytes-kafka-e256-200t ackbytes-kafka-e512-200t ackbytes-kafka-f-200t
+python3 scripts/ackbytes-gate.py results-aws/<50t run> results-aws/<200t run>
+```
+
+**Arm G is not here.** The design's G runs two pipelines in one process, one
+throttled at 200 tables and one small and unthrottled, and measures the
+neighbour's throughput. This harness cannot express that without choices the
+design does not make. The loader spreads one rate evenly over `bench_source_*`,
+so a one-table neighbour would be offered 1/201 of the load (about 300
+records/s at 60,000). It would keep up whether or not `Flush` costs it anything,
+so its throughput says nothing. Every ground truth (sink lines, topic offsets,
+the source-side counters behind lag) also sums across all tables and sinks, so
+the neighbour's throughput cannot be read apart from the throttled pipeline's.
+G needs the neighbour's offered load and its own ground truth decided first.
+
 ## Redpanda Connect: blocked by licensing (honest status)
 
 `redpanda-connect` is a real arm with a complete, committed config — but it

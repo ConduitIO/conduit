@@ -1,0 +1,66 @@
+# Byte-cap arms, Kafka shape (ackbytes-kafka-<arm>-<N>t; #3446, design doc
+# 20261130-bounded-source-ack-backlog.md, "Benchmark plan and gate"). The
+# conduit-kafka-<N>t arm (compose-conduit-kafka-50t.yml) with the three
+# differences described in compose-conduit-ackbytes.yml: the per-arm image
+# ACKBYTES_IMAGE, the shared container name cdcparity-conduit-ackbytes, and the
+# mounted gauge check with the arm's ACKBYTES_EXPECT_* values. The broker keeps
+# the shared name cdcparity-kafka so the count hooks in ../bench.yml find it.
+services:
+  kafka:
+    image: apache/kafka:4.0.0
+    container_name: cdcparity-kafka
+    environment:
+      CLUSTER_ID: "cdcparity-kafka-cluster"
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: "broker,controller"
+      KAFKA_LISTENERS: "PLAINTEXT://:9092,CONTROLLER://:9093"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://cdcparity-kafka:9092"
+      KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT"
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "1@cdcparity-kafka:9093"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
+      KAFKA_NUM_PARTITIONS: "1"
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 2s
+      timeout: 10s
+      retries: 60
+    networks:
+      - benchi
+
+  conduit:
+    image: ${ACKBYTES_IMAGE:?ACKBYTES_IMAGE is set by run.sh for the ackbytes arms}
+    container_name: cdcparity-conduit-ackbytes
+    # Built locally and never pushed; benchi's `docker compose pull` must not
+    # try to fetch it.
+    pull_policy: never
+    # sh -c + exec so signals reach conduit; see compose-conduit-kafka-50t.yml.
+    command:
+      - sh
+      - -c
+    # The API flags are LITERAL, as in every Conduit arm: both APIs on loopback
+    # (api.token_required). The gauge check reads /metrics from inside this
+    # container, so loopback is enough.
+      - ${CONDUIT_GO_ENV:-} exec /app/conduit run --pipelines.path /app/pipelines --api.http.address 127.0.0.1:8080 --api.grpc.address 127.0.0.1:8084 ${CONDUIT_ENGINE_ARGS:-} ${CONDUIT_LOG_ARGS:-} ${CONDUIT_EXTRA_ARGS:-}
+    stop_grace_period: 60s
+    environment:
+      ACKBYTES_EXPECT_CAP: "${ACKBYTES_EXPECT_CAP:-}"
+      ACKBYTES_EXPECT_FLUSH: "${ACKBYTES_EXPECT_FLUSH:-}"
+      ACKBYTES_EXPECT_SOURCES: "${ACKBYTES_EXPECT_SOURCES:-}"
+    volumes:
+      - ${PROF_DIR:-/tmp/cdcparity-prof}:/prof
+      - ../pipelines/conduit-kafka-multitable.yml:/app/pipelines/conduit-kafka-multitable.yml:ro
+      - ../scripts/ackbytes-gauge-check.sh:/ackbytes/gauge-check.sh:ro
+    depends_on:
+      kafka:
+        condition: service_healthy
+    networks:
+      - benchi
+
+networks:
+  benchi:
+    external: true
