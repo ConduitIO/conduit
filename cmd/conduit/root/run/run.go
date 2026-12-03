@@ -137,6 +137,7 @@ func (c *RunCommand) Flags() []ecdysis.Flag {
 	flags.SetDefault("pipelines.error-recovery.backoff-factor", c.Cfg.Pipelines.ErrorRecovery.BackoffFactor)
 	flags.SetDefault("pipelines.error-recovery.max-retries", c.Cfg.Pipelines.ErrorRecovery.MaxRetries)
 	flags.SetDefault("pipelines.error-recovery.max-retries-window", c.Cfg.Pipelines.ErrorRecovery.MaxRetriesWindow)
+	flags.SetDefault("pipelines.error-recovery.max-same-record-retries", c.Cfg.Pipelines.ErrorRecovery.MaxSameRecordRetries)
 	flags.SetDefault("schema-registry.type", c.Cfg.SchemaRegistry.Type)
 	flags.SetDefault("schema-registry.confluent.connection-string", c.Cfg.SchemaRegistry.Confluent.ConnectionString)
 	flags.SetDefault("schema.avro.max-elements", c.Cfg.Schema.Avro.MaxElements)

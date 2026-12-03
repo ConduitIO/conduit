@@ -32,6 +32,7 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/http/apisec"
 	"github.com/conduitio/conduit/pkg/lifecycle"
+	"github.com/conduitio/conduit/pkg/lifecycle/recoverytrack"
 	"github.com/conduitio/conduit/pkg/plugin/connector/builtin"
 	conn_standalone "github.com/conduitio/conduit/pkg/plugin/connector/standalone"
 	proc_builtin "github.com/conduitio/conduit/pkg/plugin/processor/builtin"
@@ -376,6 +377,12 @@ type Config struct {
 			MaxRetries int64 `long:"pipelines.error-recovery.max-retries" mapstructure:"max-retries" usage:"maximum number of retries"`
 			// MaxRetriesWindow is the duration window in which the max retries are counted: Default: 5 minutes
 			MaxRetriesWindow time.Duration `long:"pipelines.error-recovery.max-retries-window" mapstructure:"max-retries-window" usage:"amount of time running without any errors after which a pipeline is considered healthy"`
+			// MaxSameRecordRetries is the number of consecutive recoveries, per source, that ended in a nack with no
+			// new record acked, after which the pipeline degrades instead of recovering again (#2997). -1 turns the
+			// bound off. The recoveries are counted and warned about whatever the value: Default: -1 (off). The
+			// default will change to 10 in a future release, two minor versions after this key was introduced at
+			// the earliest.
+			MaxSameRecordRetries int64 `long:"pipelines.error-recovery.max-same-record-retries" mapstructure:"max-same-record-retries" usage:"maximum number of consecutive recoveries per source after a nack with no new record acked, before the pipeline degrades (-1: off; the default will change to 10 in a future release)"`
 		} `mapstructure:"error-recovery"`
 	}
 
@@ -521,6 +528,7 @@ func DefaultConfigWithBasePath(basePath string) Config {
 	cfg.Pipelines.ErrorRecovery.BackoffFactor = 2
 	cfg.Pipelines.ErrorRecovery.MaxRetries = lifecycle.InfiniteRetriesErrRecovery
 	cfg.Pipelines.ErrorRecovery.MaxRetriesWindow = 5 * time.Minute
+	cfg.Pipelines.ErrorRecovery.MaxSameRecordRetries = recoverytrack.Off
 
 	cfg.SchemaRegistry.Type = SchemaRegistryTypeBuiltin
 	cfg.SchemaRegistry.Confluent.Authentication.Type = SchemaRegistryAuthTypeNone
@@ -780,6 +788,9 @@ func (c Config) validateErrorRecovery() error {
 	}
 	if err := requirePositiveValue("max-retries-window", errRecoveryCfg.MaxRetriesWindow); err != nil {
 		errs = append(errs, err)
+	}
+	if errRecoveryCfg.MaxSameRecordRetries != recoverytrack.Off && errRecoveryCfg.MaxSameRecordRetries < 1 {
+		errs = append(errs, cerrors.Errorf(`invalid "max-same-record-retries" value. It must be %d to turn the bound off or >= 1`, recoverytrack.Off))
 	}
 
 	return cerrors.Join(errs...)
