@@ -185,7 +185,6 @@ func TestOpenStore_PostgresDurability_RefusesBeforeCreatingStore(t *testing.T) {
 		// Not reachable: if the refusal did not stop startup the error would be
 		// a connection failure, not the coded one.
 		cfg.DB.Postgres.ConnectionString = "postgres://nobody@127.0.0.1:1/none"
-		cfg.DB.Postgres.Table = "conduit_kv_store"
 		cfg.DB.AllowUnsyncedCommits = allow
 
 		_, err := OpenStore(context.Background(), cfg, log.Nop())

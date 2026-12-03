@@ -134,7 +134,6 @@ func TestOpenStore_PostgresDurability_RealServerCreatesNothingWhenRefused(t *tes
 	cfg := DefaultConfigWithBasePath(t.TempDir())
 	cfg.DB.Type = DBTypePostgres
 	cfg.DB.Postgres.ConnectionString = connStr
-	cfg.DB.Postgres.Table = "conduit_kv_store"
 
 	_, err := OpenStore(ctx, cfg, log.Nop())
 	is.True(err != nil)
@@ -146,7 +145,7 @@ func TestOpenStore_PostgresDurability_RealServerCreatesNothingWhenRefused(t *tes
 	is.NoErr(err)
 	defer conn.Close(ctx)
 	var exists bool
-	is.NoErr(conn.QueryRow(ctx, "SELECT to_regclass('conduit_kv_store') IS NOT NULL").Scan(&exists))
+	is.NoErr(conn.QueryRow(ctx, "SELECT to_regclass($1) IS NOT NULL", cfg.DB.Postgres.Table).Scan(&exists))
 	is.True(!exists)
 
 	// And a durable database opens.
