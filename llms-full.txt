@@ -2420,7 +2420,7 @@ Author: Meroxa, Inc.
 | `sdk.schema.extract.key.enabled` | bool | true | no | Whether to extract and decode the record key with a schema. |  |
 | `sdk.schema.extract.payload.enabled` | bool | true | no | Whether to extract and decode the record payload with a schema. |  |
 
-## 3. Error codes (212)
+## 3. Error codes (248)
 
 | Reason | gRPC status | Description |
 | --- | --- | --- |
@@ -2498,6 +2498,25 @@ Author: Meroxa, Inc.
 | `kc.converter_unsupported` | InvalidArgument | CodeConverterUnsupported: a converter with no Conduit equivalent in this version. Blocking: the wire format would differ. |
 | `kc.default_differs` | InvalidArgument | CodeDefaultDiffers: a connector-level note for an absent key whose Kafka Connect default differs from Conduit's behavior. |
 | `kc.delivery_semantics_differ` | InvalidArgument | CodeDeliverySemanticsDiffer: a connector-level note that a Kafka Connect delivery guarantee is not reproduced, for example the S3 sink's deterministic object names, which give exactly-once object keys. |
+| `kc.diff.behavior_changed` | InvalidArgument | CodeBehaviorChanged: a key that changes what the connector does to records changed, or a key with no rule (unknown keys count here). |
+| `kc.diff.compatibility_none` | InvalidArgument | CodeCompatibilityNone: the subject's level is NONE, so the check cannot fail and proves nothing. |
+| `kc.diff.connector_added` | InvalidArgument | CodeConnectorAdded: a connector exists only in the new version. |
+| `kc.diff.connector_removed` | InvalidArgument | CodeConnectorRemoved: a connector exists only in the old version. |
+| `kc.diff.fail_on_invalid` | InvalidArgument | CodeFailOnInvalid: --fail-on is not identity, behavior or any. Exit 2. |
+| `kc.diff.identity_changed` | InvalidArgument | CodeIdentityChanged: a key that decides where state or data lives changed (name, connector class, topic prefix, slot, subject strategy). |
+| `kc.diff.registry_auth_invalid` | InvalidArgument | CodeRegistryAuthInvalid: --registry-auth is not a ${VAR} reference to a set variable, so a literal credential never sits on a command line. Exit 2. |
+| `kc.diff.registry_rejected` | PermissionDenied | CodeRegistryRejected: the registry refused a request (401, 403, other 4xx). Exit 3: the fix is credentials or permissions, outside the inputs. |
+| `kc.diff.registry_unreachable` | Unavailable | CodeRegistryUnreachable: the registry did not give a usable answer (transport error, timeout, 5xx, redirect). Never a pass. Exit 3. |
+| `kc.diff.registry_url_invalid` | InvalidArgument | CodeRegistryURLInvalid: --registry-url is not a usable URL. Exit 2. |
+| `kc.diff.schema_incompatible` | InvalidArgument | CodeSchemaIncompatible: the registry says a candidate schema is not compatible with the subject's latest version. The message carries the level and the registry's explanation. |
+| `kc.diff.schema_invalid` | InvalidArgument | CodeSchemaInvalid: a --schema argument is not SUBJECT=FILE, or its file is unreadable. Exit 2. |
+| `kc.diff.secret_changed` | InvalidArgument | CodeSecretChanged: a secret key's value changed; no value is shown. |
+| `kc.diff.side_empty` | InvalidArgument | CodeSideEmpty: one side of the diff has no connector config. Exit 2. |
+| `kc.diff.subject_added` | InvalidArgument | CodeSubjectAdded: a subject only the new version writes. It has no history, so no compatibility guarantee exists for existing consumers. |
+| `kc.diff.subject_not_registered` | InvalidArgument | CodeSubjectNotRegistered: a subject the registry has no version of, so there is nothing to be compatible with. |
+| `kc.diff.subject_orphaned` | InvalidArgument | CodeSubjectOrphaned: a subject only the old version wrote; its consumers stop receiving new schemas. |
+| `kc.diff.subjects_underivable` | InvalidArgument | CodeSubjectsUnderivable: the subjects of a connector cannot be derived from its config (a regex topic list, a topic-routing transform, a record-name strategy), so drift was not assessed for it. |
+| `kc.diff.tuning_changed` | InvalidArgument | CodeTuningChanged: a batch size, interval or timeout changed. |
 | `kc.key_approximated` | InvalidArgument | CodeKeyApproximated: translated with a documented difference. |
 | `kc.key_conflict` | InvalidArgument | CodeKeyConflict: two keys map onto one Conduit setting. Blocking, since either value could be the one Kafka Connect used. |
 | `kc.key_deprecated` | InvalidArgument | CodeKeyDeprecated: a legacy key name, handled as its current name. |
@@ -2505,6 +2524,23 @@ Author: Meroxa, Inc.
 | `kc.key_required` | InvalidArgument | CodeKeyRequired: a connector-level note for a key the upstream connector requires (it has no default) that the config does not set. Kafka Connect rejects such a config. Blocking. |
 | `kc.key_unknown` | InvalidArgument | CodeKeyUnknown: no rule claims the key. Always blocking: an unknown key may change behavior, and the safe direction is to stop. |
 | `kc.key_unsupported` | InvalidArgument | CodeKeyUnsupported: a known key with no Conduit equivalent for its value. |
+| `kc.lint.class_unchecked` | InvalidArgument | CodeClassUnchecked: the connector class has no rule data, so kc.lint.unknown_key and the class-specific rules could not run. |
+| `kc.lint.client_override_policy` | InvalidArgument | CodeClientOverridePolicy: a producer.override.*, consumer.override.* or admin.override.* key the worker's override policy (KIP-458: None or Principal) rejects at connector validation. |
+| `kc.lint.dbz_event_processing_drops` | InvalidArgument | CodeDBZEventProcessingDrops: a Debezium event.processing.failure.handling.mode of warn or skip, which drops events on the Kafka Connect side. |
+| `kc.lint.deprecated_key` | InvalidArgument | CodeDeprecatedKey: a legacy key name (Debezium's table.whitelist and the like) that rule data maps to its current name. |
+| `kc.lint.dlq_replication` | InvalidArgument | CodeDLQReplication: a dead letter queue topic without a replication factor (Kafka Connect defaults to 3 and fails on a smaller cluster) or without error context headers. |
+| `kc.lint.duplicate_key` | InvalidArgument | CodeDuplicateKey: a key set more than once in one connector config; Kafka Connect uses the last value. |
+| `kc.lint.errors_all_without_dlq` | InvalidArgument | CodeErrorsAllWithoutDLQ: errors.tolerance=all on a sink with no dead letter queue topic, so failed records are dropped without a trace. |
+| `kc.lint.json_schemas_enabled` | InvalidArgument | CodeJSONSchemasEnabled: JsonConverter with schemas.enable=true, a per-message schema envelope and a Conduit migration blocker. |
+| `kc.lint.kip1188_override_risk` | InvalidArgument | CodeKIP1188OverrideRisk: client override risk in the terms of KIP-1188 (the Allowlist policy, default from Kafka 5.0): an override the Allowlist rejects, a deprecated Principal policy, an override that stops validating when the default changes, or a security-sensitive override. |
+| `kc.lint.migration_blocker` | InvalidArgument | CodeMigrationBlocker: a key or note that `conduit migrate kafka-connect` reports as blocking, carrying the migrate code. |
+| `kc.lint.migration_preview_failed` | InvalidArgument | CodeMigrationPreviewFailed: the migration preview behind kc.lint.migration_blocker failed, so that rule did not run. Reported instead of staying silent: no blocker finding must not read as "no blockers". |
+| `kc.lint.plaintext_secret` | InvalidArgument | CodePlaintextSecret: a secret-typed key holds a literal value instead of a config-provider reference. The input file is itself a leak. |
+| `kc.lint.postgres_lsn_flush_mode` | InvalidArgument | CodePostgresLSNFlushMode: Debezium Postgres LSN flushing the connector does not own (lsn.flush.mode other than connector, flush.lsn.source false). |
+| `kc.lint.postgres_slot_drop_on_stop` | InvalidArgument | CodePostgresSlotDropOnStop: Debezium Postgres slot.drop.on.stop=true. |
+| `kc.lint.rule_unknown` | InvalidArgument | CodeRuleUnknown is the error of --rule or --ignore naming a rule that does not exist. It is bad input (exit code 2), a hard failure with an envelope error, not a finding. |
+| `kc.lint.tasks_max_exceeds_source_limit` | InvalidArgument | CodeTasksMaxExceedsSourceLimit: tasks.max above 1 on a Debezium connector, which runs one task. |
+| `kc.lint.unknown_key` | InvalidArgument | CodeUnknownKey: a key no rule data claims for the connector's class, typically a typo such as tasks.maxx. Not emitted for a class without rule data (see CodeClassUnchecked). |
 | `kc.offsets_not_migrated` | InvalidArgument | CodeOffsetsNotMigrated: a connector-level note that the connector resumes from offsets Kafka Connect stored, which migrate does not carry over; the note says where the pipeline starts instead. Blocking: records are copied again or skipped. |
 | `kc.output_shape_differs` | InvalidArgument | CodeOutputShapeDiffers: a connector-level note that records, objects or topics differ in shape or layout from the original connector's. |
 | `kc.resume_unavailable` | InvalidArgument | CodeResumeUnavailable: a key needs the Debezium offset import (or another cutover mechanism) to resume where the original connector stopped, and that mechanism was not requested or is not available. Blocking: starting fresh would skip or replay records. |
@@ -2637,7 +2673,7 @@ Author: Meroxa, Inc.
 | `sdk.batch.size_defaulted` | InvalidArgument | CodeSDKBatchSizeDefaulted: sdk.batch.delay was set while sdk.batch.size is 0, so the SDK substituted a bounded batch size. |
 | `sdk.batch.unbounded_wait` | InvalidArgument | CodeSDKBatchUnboundedWait: sdk.batch.size above 0 with sdk.batch.delay 0 waits for a full batch with no deadline, so a sparse source can hold records unsent and unacked indefinitely. |
 
-## 4. MCP tool catalog (14)
+## 4. MCP tool catalog (16)
 
 | Name | Class | Description |
 | --- | --- | --- |
@@ -2646,6 +2682,8 @@ Author: Meroxa, Inc.
 | `doctor` | read | Checks whether the local machine and configuration are ready for `conduit run` — offline, non-destructive. Same engine as `conduit doctor`. |
 | `dry_run` | read | Everything validate checks, plus the fully-enriched pipeline graph `conduit run` would load and a builtin-plugin existence check. Same engine as `conduit pipelines dry-run`. |
 | `inspect` | read | Reports a running pipeline's live status, per-stage connector summary, and DLQ. Requires a running Conduit (conduit mcp --api-address). Same engine as `conduit pipelines inspect`. |
+| `kc_diff` | read | Compares two versions of Kafka Connect connector configs (content-in) semantically and classifies each change as identity, behavior, tuning or secret; secrets are reported as changed, never shown. Also reports the lint findings the change introduced or resolved. Config diff only: the registry check is CLI-only. Mutates nothing. Same engine as `conduit kc diff`. |
+| `kc_lint` | read | Lints Kafka Connect connector configs (content-in, never a server path), including KIP-1188 client override risks against an optional worker file. Each finding has a rule code, severity, config path and a suggested fix. Mutates nothing. Same engine as `conduit kc lint`. |
 | `kc_migrate` | read | Translates Kafka Connect connector configs (content-in, never a server path) into Conduit pipelines plus a compatibility report, and returns the files content-out. Mutates nothing. Same engine as `conduit migrate kafka-connect`. |
 | `lint` | read | Everything validate checks, plus the parser's advisory warnings (deprecated/renamed/unknown fields, version fallback). Same engine as `conduit pipelines lint`. |
 | `repair` | read | Scans a pipeline configuration for findings that carry a structured, machine-appliable fix (a deprecated/renamed field, an unambiguous invalid status value, a negative processor workers count, an over-long description), classifies each fix's safety (safe / restart / data_path), and returns a plan hash. Mutates nothing. Same engine as `conduit pipelines repair`. |

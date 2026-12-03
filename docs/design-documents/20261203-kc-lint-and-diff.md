@@ -134,27 +134,36 @@ every other key is reported as added, removed or changed with no value.
 
 ### Printable values
 
-`kc diff` prints a value only when both of these hold: the key is on an explicit allowlist matched by exact name
-(`pkg/kcmigrate/diff/printable.go`), and the value matches `^[A-Za-z0-9._,*:-]{0,200}$`. Rule data, prefix rules,
-regexes and "the rule data knows this key" never make a value printable: prefixes such as `transforms.`,
-`producer.override.`, `driver.` and `value.converter.` cover keys that hold credentials, so a known key is not a safe
-key. Nothing tries to redact inside a URL; a URL does not match the value shape and is not printed under any key.
+Everything from the input that output could echo is shape-checked, and the default is to print nothing.
 
-The allowlist holds only booleans, enums, numbers, class names, and topic, table and slot identifiers: `name`,
-`connector.class`, `topic.prefix`, `database.server.name`, `slot.name`, `publication.name`, `topics`,
-`table.include.list`, `schema.include.list`, `key.converter`, `value.converter`, `*.converter.schemas.enable`,
-`snapshot.mode`, `errors.tolerance`, `errors.log.*`, the dead letter queue topic, replication factor and header flag,
-`lsn.flush.mode`, `flush.lsn.source`, `slot.drop.on.stop`, `offset.mismatch.strategy`, the three
-`*.failure.handling.mode` keys, `publication.autocreate.mode`, `decimal.handling.mode`, `tombstones.on.delete`,
-`include.schema.changes`, `insert.mode`, `pk.mode`, `auto.create`, `auto.evolve`, `tasks.max`, `poll.interval.ms`,
-`max.batch.size`, `max.queue.size`, `heartbeat.interval.ms`, `errors.retry.timeout` and `errors.retry.delay.max.ms`. A
-test requires every entry to be non-secret by construction: not a secret name, not under a credential-bearing prefix, not
-a URL, path or header key, and not marked secret in rule data; and requires that a longer name under an entry is not
-printable. Adding a key is a code change with that test, never a data change.
+Values. `kc diff` prints a value only when the key is on an allowlist matched by exact name and the value matches
+that key's own shape (`pkg/kcmigrate/diff/printable.go`): enums are fixed sets (`snapshot.mode`, `errors.tolerance`,
+`lsn.flush.mode`, `insert.mode`, ...), counts are `^\d{1,9}$`, booleans are `true` or `false`, `connector.class` is a
+class the rule data has a file for, converters are a fixed list, and names (`name`, `slot.name`, `topic.prefix`,
+`topics`, `table.include.list`, ...) are lowercase identifiers: words of at most 24 characters joined by `.`, `_` or
+`-`, starting with a letter, at most 3 digits per word, at most 100 characters. That grammar excludes `sk_live_...`,
+`ghp_...`, `AKIA...`, JWTs, hex digests and base64, and a test asserts it for every entry and a list of tokens. Rule
+data, prefix rules, regexes and "the rule data knows this key" never make a value printable: prefixes such as
+`transforms.`, `producer.override.` and `driver.` cover keys that hold credentials. A key whose values cannot be given a
+shape that excludes tokens is not on the list. Nothing redacts inside a URL; a URL matches no shape. Every other key is
+reported as added, removed or changed with no value. Adding a key is a code change with its shape and a test, never a
+data change.
 
-Connector names, classes, subject names and other text taken from the input go through the same shape check
-(`lint.DisplayName`, `lint.ShownValue`); a name or class outside it is replaced by the file label or a placeholder, in
-lint and diff output alike. `kc lint` prints no input value.
+Key names. A key is printed only when it has the shape of a setting name (`lint.KeyShape`): lowercase letters,
+digits and `.` `_` `-`, at most 128 characters, no segment longer than 24 characters, no long segment that mixes in
+digits. A private key pasted into a `.properties` file without `\` continuations turns each base64 line into a key
+name, and fails the shape. Otherwise output says `<unprintable key #n>`, in findings, `configPath`, messages,
+suggestions, `--migration-blockers` and diff changes, with the file and line (numbers) kept. A JSON pointer in an origin
+that has an unprintable segment is dropped and the file and line stay. Parser errors quote member names and values from
+the input; `lint.ScrubError` replaces every quoted string and pointer segment that fails the shape, and keeps the code.
+The migration report's reason and fix texts name the connector and its keys, so for a connector with a non-printable
+name or key they are withheld.
+
+Names and classes. A connector name, a class and a transform alias are shape-checked the same way (`lint.DisplayName`,
+`lint.ShownClass`, `lint.ShownAlias`): a name outside the shape is shown as `connector in <file>`, a class as `<class not
+shown>`. Pairing, renames and the lint delta use the real connector name and real key, held in fields that are never
+serialized (`ConnectorKey`, `KeyID`), and sanitise only when rendering, so two connectors that share a display name stay
+two connectors. `kc lint` prints no input value.
 
 The result also carries `lint.introduced`, `lint.resolved` and `lint.unchanged`: kc lint run on both sides without the
 migration preview, matched on rule, connector and key (a renamed connector's old findings match under its new name).
@@ -220,11 +229,11 @@ lists them.
 
 ### Failure modes
 
-- Secret in output: `kc diff` fails closed on an exact-name allowlist plus a value-shape check (_Printable values_);
-  everything else prints no value, in text, `--json`, `--fail-on` output and MCP. Tests plant credentials under unknown
-  keys and under keys covered by prefix rules (`producer.override.ssl.keystore.key`, `transforms.x.headers`,
-  `driver.url`, `connection.url`, `connection.parameters`), and a connector name that is a credential, and assert none
-  reaches any output; the fuzzers plant canaries under the same classes. `kc lint` prints no input value.
+- Secret in output: `kc diff` fails closed on an exact-name allowlist with a shape per key, and key names, connector
+  names, classes and parser errors are shape-checked (_Printable values_); everything else prints no value or a
+  placeholder, in text, `--json`, `--fail-on` output and MCP. Tests plant credentials under unknown keys, under keys
+  covered by prefix rules, as key names (a PEM without continuations), as connector names and as token-shaped values
+  of allowlisted keys, and assert none reaches any output; the fuzzers plant canaries in the same places.
 - Malformed or hostile input: parsing is the migration's parser and its input limits (1 MiB, 64 inputs, JSON depth);
   `FuzzLint` and `FuzzDiff` run the whole path.
 - Unknown class or key: lint says so (`class_unchecked`, `unknown_key`); diff classifies as `behavior`.

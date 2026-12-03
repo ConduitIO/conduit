@@ -601,7 +601,7 @@ func TestPrintableKeys_AreNonSecretByConstruction(t *testing.T) {
 		"key.converter": true, "key.converter.schemas.enable": true,
 		"value.converter": true, "value.converter.schemas.enable": true,
 	}
-	for key := range printableKeys {
+	for key := range printableShapes {
 		t.Run(key, func(t *testing.T) {
 			is := is.New(t)
 			is.True(!lint.IsSecret(eng.KeyInfo("", key), key))
@@ -619,23 +619,185 @@ func TestPrintableKeys_AreNonSecretByConstruction(t *testing.T) {
 				}
 				is.True(!strings.Contains(key, part))
 			}
-			is.True(safeValue.MatchString(key)) // the key itself has the shape of a value it prints
+			is.True(lint.KeyShape(key))
 		})
 	}
 	// The allowlist is exact: a longer name under an allowlisted one is not printable.
 	for _, k := range []string{"name.x", "topics.regex", "snapshot.mode.x", "tasks.max.enforce", "transforms.name", "producer.override.tasks.max"} {
-		is.New(t).True(!printable(k, "v", true))
+		is.New(t).True(!printable(eng, k, "v", true))
 	}
 }
 
-// The value shape guard: an allowlisted key prints a plain value only.
-func TestPrintable_ValueShape(t *testing.T) {
+// goodValues has, for every allowlisted key, a value its shape accepts. A key
+// without an entry, or an entry its shape rejects, fails: a shape that accepts
+// nothing is as wrong as one that accepts a token.
+var goodValues = map[string]string{
+	"name": "orders-cdc", "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+	"topic.prefix": "shop", "database.server.name": "shop", "slot.name": "orders_slot", "publication.name": "orders_pub",
+	"topics": "orders,items", "table.include.list": "public.orders,public.items", "schema.include.list": "public",
+	"key.converter": "io.confluent.connect.avro.AvroConverter", "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+	"errors.deadletterqueue.topic.name": "orders-dlq",
+	"snapshot.mode":                     "never", "errors.tolerance": "all", "lsn.flush.mode": "connector", "offset.mismatch.strategy": "adjust",
+	"event.processing.failure.handling.mode": "warn", "event.deserialization.failure.handling.mode": "fail",
+	"event.converting.failure.handling.mode": "skip", "publication.autocreate.mode": "filtered",
+	"decimal.handling.mode": "precise", "insert.mode": "upsert", "pk.mode": "record_key",
+	"errors.log.enable": "true", "errors.log.include.messages": "false", "errors.deadletterqueue.context.headers.enable": "true",
+	"key.converter.schemas.enable": "false", "value.converter.schemas.enable": "true", "flush.lsn.source": "true",
+	"slot.drop.on.stop": "false", "tombstones.on.delete": "true", "include.schema.changes": "false",
+	"auto.create": "true", "auto.evolve": "false",
+	"tasks.max": "1", "poll.interval.ms": "500", "max.batch.size": "2048", "max.queue.size": "8192",
+	"heartbeat.interval.ms": "0", "errors.retry.timeout": "600000", "errors.retry.delay.max.ms": "60000",
+	"errors.deadletterqueue.topic.replication.factor": "3",
+}
+
+// tokens are credential-shaped strings. None may be printable under any
+// allowlisted key, whatever its shape.
+var tokens = []string{
+	"sk_" + "live_4eC39HqLyjWDarjtT1zdp7dc", "sk_" + "test_51H8abcDEFghiJKLmnoPQRstuVWXyz0123456789",
+	"gh" + "p_16C7e42F292c6912E7710c838347Ae178B4a", "github_pat_11ABCDEFG0abcdefghijkl_mnopqrstuvwxyz0123456789",
+	"AK" + "IAIOSFODNN7EXAMPLE", "ASIAY34FZKBOKMUTVV7A",
+	"xo" + "xb-123456789012-1234567890123-AbCdEfGhIjKlMnOpQrStUvWx",
+	"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+	"3a7bd3e2360a3d29eea436fcfb7e44c735d117c42d1c1835420b6b9942dd4f1b",
+	"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+	"LS0tLS1CRUdJTiBQUklWQVRFIEtFWS0tLS0tCk1JSUV2Z0lCQURBTkJna3Foa2lHOXcwQkFRRUZBQVNDQktnd2dnU2tBZ0VBQW9JQkFRQw==",
+	"-----BEGIN PRIVATE KEY-----", "Bearer abcdef", "u/pw@h", "https://u:pw@h/", "a b", "x=y", `{"a":1}`, "a\nb",
+}
+
+func TestPrintableShapes_AcceptTheirValuesAndNoTokens(t *testing.T) {
+	eng := engine(t)
 	is := is.New(t)
-	for _, v := range []string{"never", "42", "public.orders,public.items", "io.debezium.connector.postgresql.PostgresConnector", "a-b_c:d*"} {
-		is.True(printable("snapshot.mode", v, true))
+	is.Equal(len(goodValues), len(printableShapes)) // every key has a positive example
+	for key := range printableShapes {
+		good, ok := goodValues[key]
+		is.True(ok)
+		is.True(printable(eng, key, good, true)) // the shape accepts a real value
+		for _, tok := range tokens {
+			if printable(eng, key, tok, true) {
+				t.Fatalf("%s prints the token %q", key, tok)
+			}
+		}
+		is.True(printable(eng, key, "", false)) // an absent side prints as absent
 	}
-	for _, v := range []string{"https://h/", "u/pw@h", "a b", "x=y", "{\"a\":1}", "a\nb", "-----BEGIN PRIVATE KEY-----", strings.Repeat("a", 201)} {
-		is.True(!printable("snapshot.mode", v, true))
+	// Enums are fixed sets; counts are digits only.
+	is.True(!printable(eng, "snapshot.mode", "Never", true))
+	is.True(!printable(eng, "snapshot.mode", "never ", true))
+	is.True(!printable(eng, "tasks.max", "1000000000", true)) // more than 9 digits
+	is.True(!printable(eng, "tasks.max", "-1", true))
+	is.True(!printable(eng, "connector.class", "com.example.Custom", true)) // only classes the rule data knows
+	is.True(!printable(eng, "key.converter", "com.example.Converter", true))
+}
+
+// Key names are input too: a PEM pasted without continuation lines makes each
+// base64 line a key name.
+const pemLines = "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQCCANARYPEMLINEONE\n" +
+	"abcdEFGHijklMNOPqrstUVWXyz0123456789+/abcdEFGHijklMNOPqrstUVWXyz0123PEMLINETWO\n"
+
+func pemConfig(prefix string) string {
+	var b strings.Builder
+	b.WriteString(prefix)
+	for _, l := range strings.Fields(strings.ReplaceAll(pemLines, "\\n", "\n")) {
+		b.WriteString(l + "=\n")
 	}
-	is.True(printable("snapshot.mode", "", false)) // an absent side is fine
+	b.WriteString("tasks.max=2\n")
+	return b.String()
+}
+
+func TestDiff_KeyNamesAreShapeChecked(t *testing.T) {
+	is := is.New(t)
+	oldC, newC := pemConfig(pg), pemConfig(pg)+"hunter2-token-key-name-CANARYKEY=x\n"
+	res := diffOf(t, oldC, newC)
+	b, err := json.Marshal(res)
+	is.NoErr(err)
+	for _, leak := range []string{"PEMLINEONE", "PEMLINETWO", "CANARYKEY", "MIIEvg"} {
+		is.True(!strings.Contains(string(b), leak))
+	}
+	// The added key is still reported, as a placeholder.
+	var placeholders int
+	for _, c := range res.Connectors {
+		for _, ch := range c.Changes {
+			if strings.Contains(ch.Key, "unprintable key #") {
+				placeholders++
+				is.True(strings.HasPrefix(ch.ConfigPath, "/config/<unprintable key #"))
+				is.True(ch.Message != "" && ch.Suggestion != "")
+			}
+		}
+	}
+	is.Equal(placeholders, 1)
+}
+
+func TestDiff_KeyNameInJSONPointerAndErrors(t *testing.T) {
+	is := is.New(t)
+	const bad = "PEMLINEONE+abcdEFGH/ijkl"
+	js := `{"name":"orders","config":{"connector.class":"io.debezium.connector.postgresql.PostgresConnector","` + bad + `":"x"}}`
+	res, err := Diff(context.Background(), engine(t), Request{Old: in("o.json", js), New: in("n.json", strings.Replace(js, `"x"`, `"y"`, 1))})
+	is.NoErr(err)
+	b, _ := json.Marshal(res)
+	is.True(!strings.Contains(string(b), "PEMLINEONE")) // the origin pointer ends in the key
+
+	// A parser error that quotes a member name does not echo it.
+	_, err = Diff(context.Background(), engine(t), Request{
+		Old: in("o.json", `{"name":"orders","`+bad+`":"x","config":{}}`), New: in("n.properties", pg),
+	})
+	ce, ok := conduiterr.Get(err)
+	is.True(ok)
+	is.True(!strings.Contains(ce.Message, "PEMLINEONE") && !strings.Contains(ce.ConfigPath, "PEMLINEONE"))
+	is.True(ce.Suggestion != "")
+}
+
+// Two connectors that share a display name are still two connectors: the lint
+// delta and renames are keyed by the real identity, and sanitized only when
+// rendered.
+func TestDiff_ConnectorsSharingADisplayNameStayDistinct(t *testing.T) {
+	is := is.New(t)
+	const cls = "connector.class=io.debezium.connector.postgresql.PostgresConnector\n"
+	// Both names are unprintable, so both display as "connector in same.properties".
+	nameA, nameB := "svc/PEM-A+secretsecretsecretsecret@h", "svc/PEM-B+secretsecretsecretsecret@h"
+	mk := func(name, tasks string) kcmigrate.Input {
+		return kcmigrate.Input{Name: "same.properties", Content: []byte("name=" + name + "\n" + cls + "tasks.max=" + tasks + "\n")}
+	}
+	res, err := Diff(context.Background(), engine(t), Request{
+		Old: []kcmigrate.Input{mk(nameA, "4"), mk(nameB, "4")},
+		New: []kcmigrate.Input{mk(nameA, "1"), mk(nameB, "4")},
+	})
+	is.NoErr(err)
+	b, _ := json.Marshal(res)
+	is.True(!strings.Contains(string(b), "PEM-A") && !strings.Contains(string(b), "PEM-B"))
+	is.Equal(res.Connectors[0].Name, res.Connectors[1].Name) // the display names collide
+	// A's warning is resolved; B's is unchanged. A display-name key would
+	// merge them and report neither resolved.
+	is.Equal(len(res.Lint.Resolved), 1)
+	is.Equal(len(res.Lint.Unchanged), 1)
+	is.Equal(len(res.Lint.Introduced), 0)
+
+	// A rename of one connector next to another with the same display name.
+	nameC := "svc/PEM-C+secretsecretsecretsecret@h"
+	res, err = Diff(context.Background(), engine(t), Request{
+		Old: []kcmigrate.Input{mk(nameA, "4"), mk(nameB, "4")},
+		New: []kcmigrate.Input{mk(nameA, "4"), mk(nameC, "4")},
+	})
+	is.NoErr(err)
+	is.Equal(len(res.Lint.Introduced), 0) // B renamed to C: its finding is the same finding
+	is.Equal(len(res.Lint.Resolved), 0)
+	is.Equal(len(res.Lint.Unchanged), 2)
+}
+
+// A token-shaped value under an allowlisted key is not printed, whatever the
+// key: the per-key shapes exclude it.
+func TestDiff_TokenValuesOnAllowlistedKeysAreNotPrinted(t *testing.T) {
+	is := is.New(t)
+	toks := []string{
+		"sk_" + "live_4eC39HqLyjWDarjtT1zdp7dc", "gh" + "p_16C7e42F292c6912E7710c838347Ae178B4a", "AK" + "IAIOSFODNN7EXAMPLE",
+		"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+	}
+	for _, key := range []string{"slot.name", "topic.prefix", "snapshot.mode", "tasks.max", "table.include.list", "connector.class", "value.converter", "errors.deadletterqueue.topic.name"} {
+		for _, tok := range toks {
+			res := diffOf(t, pg+key+"=safe\n", pg+key+"="+tok+"\n")
+			b, err := json.Marshal(res)
+			is.NoErr(err)
+			if strings.Contains(string(b), tok[:12]) {
+				t.Fatalf("%s=%s printed", key, tok)
+			}
+		}
+	}
 }

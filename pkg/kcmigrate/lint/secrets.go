@@ -79,18 +79,79 @@ var safeName = regexp.MustCompile(`^[A-Za-z0-9._,*:-]{1,200}$`)
 // by the label of the file it came from. Pairing and lookups use the real
 // name; only output goes through here.
 func DisplayName(name, file string) string {
-	if safeName.MatchString(name) {
+	if plainName(name) {
 		return name
 	}
 	return "connector in " + file
 }
 
-// ShownValue returns v when it is a plain identifier (a class name, an enum),
-// else a placeholder. Messages that must name a value from the input go
-// through it, so no message can carry a URL, a header or a credential.
-func ShownValue(v string) string {
-	if safeName.MatchString(v) {
+// classShape is a Java class name as Kafka Connect configs write it:
+// lowercase package segments, then a CamelCase class name. Lowercase package
+// segments exclude a JWT or a token, whose dotted parts mix case.
+var classShape = regexp.MustCompile(`^(?:[a-z][a-z0-9_]{0,31}\.){1,10}[A-Z][A-Za-z0-9_$]{0,63}$`)
+
+// ClassShape reports whether v is printable as a class name.
+func ClassShape(v string) bool {
+	if len(v) > 200 || !classShape.MatchString(v) {
+		return false
+	}
+	for _, seg := range strings.Split(v, ".") {
+		if digits(seg) > 3 {
+			return false
+		}
+	}
+	return true
+}
+
+// ShownClass returns v when it is shaped like a class name, else a
+// placeholder. Messages that must name a class from the input go through it.
+func ShownClass(v string) string {
+	if ClassShape(v) {
 		return v
 	}
-	return "<value not shown>"
+	return "<class not shown>"
+}
+
+// ShownSimpleName returns the simple name of the class v when v is shaped like
+// a class name, else a placeholder.
+func ShownSimpleName(v string) string {
+	if !ClassShape(v) {
+		return "<custom>"
+	}
+	return v[strings.LastIndex(v, ".")+1:]
+}
+
+// ShownAlias returns v when it has the shape of a setting name (a transform
+// alias is one), else a placeholder.
+func ShownAlias(v string) string {
+	if KeyShape(v) {
+		return v
+	}
+	return "<alias not shown>"
+}
+
+// plainName is the shape check for names and class names that are printed: a
+// plain identifier with no run of 32 or more letters and digits, which is
+// what a pasted token or a base64 line looks like.
+func plainName(v string) bool {
+	if !safeName.MatchString(v) {
+		return false
+	}
+	run := 0
+	for _, c := range v {
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' {
+			run++
+			if run >= 32 {
+				return false
+			}
+			continue
+		}
+		run = 0
+	}
+	for _, seg := range segmentSplit.Split(v, -1) {
+		if len(seg) > maxSegmentLen+8 || (len(seg) >= 12 && digits(seg) >= 3) {
+			return false
+		}
+	}
+	return true
 }

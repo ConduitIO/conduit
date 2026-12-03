@@ -35,6 +35,20 @@ import (
 // planted under a secret-typed key and inside a connection URL on each
 // side); the diff of a side with itself has no changes; and the run is
 // deterministic.
+const canaryOld, canaryNew = "CANARY-OLD-2b7c", "CANARY-NEW-e41f"
+
+// requireAbsent fails when a planted canary is in out and the fuzzer did not
+// supply it itself.
+func requireAbsent(t *testing.T, out, oldC, newC []byte, what string) {
+	t.Helper()
+	for _, c := range []string{canaryOld, canaryNew} {
+		if bytes.Contains(out, []byte(c)) && !bytes.Contains(oldC, []byte(c)) && !bytes.Contains(newC, []byte(c)) {
+			i := bytes.Index(out, []byte(c))
+			t.Fatalf("%s (%s): %s", what, c, out[max(0, i-200):min(len(out), i+40)])
+		}
+	}
+}
+
 func FuzzDiff(f *testing.F) {
 	seeds, _ := filepath.Glob("testdata/golden/*/*/*")
 	for _, p := range seeds {
@@ -55,9 +69,14 @@ func FuzzDiff(f *testing.F) {
 	if err != nil {
 		f.Fatal(err)
 	}
-	const canaryOld, canaryNew = "CANARY-OLD-2b7c", "CANARY-NEW-e41f"
+	// Canaries as values of secret keys and of unknown keys, under keys that
+	// prefix rules cover, as key names (a pasted PEM line), and as
+	// token-shaped values of allowlisted keys.
 	plant := func(b []byte, c string) []byte {
-		return append(append([]byte(nil), b...), []byte("\n\ndatabase.password="+c+"\nx.url=https://u:"+c+"@h/\nx.unknown.key="+c+"\nkeyfile="+c+"\nproducer.override.ssl.keystore.key="+c+"\ntransforms.x.headers=Authorization: Bearer "+c+"\ndriver.url=jdbc:oracle:thin:u/"+c+"@h/d\nvalue.converter.x="+c+"\n")...)
+		return append(append([]byte(nil), b...), []byte("\n\ndatabase.password="+c+"\nx.url=https://u:"+c+"@h/\nx.unknown.key="+c+"\nkeyfile="+c+
+			"\nproducer.override.ssl.keystore.key="+c+"\ntransforms.x.headers=Authorization: Bearer "+c+"\ndriver.url=jdbc:oracle:thin:u/"+c+"@h/d\nvalue.converter.x="+c+
+			"\n"+c+"=x\nproducer.override."+c+"=1\n"+
+			"snapshot.mode="+c+"\nslot.name="+c+"\ntasks.max="+c+"\nconnector.class="+c+"\ntopics="+c+"\nkey.converter="+c+"\nerrors.tolerance="+c+"\n")...)
 	}
 	f.Fuzz(func(t *testing.T, oldC, newC []byte) {
 		req := Request{
@@ -66,9 +85,11 @@ func FuzzDiff(f *testing.F) {
 		}
 		res, err := Diff(context.Background(), eng, req)
 		if err != nil {
-			if _, ok := conduiterr.Get(err); !ok {
+			ce, ok := conduiterr.Get(err)
+			if !ok {
 				t.Fatalf("uncoded error: %v", err)
 			}
+			requireAbsent(t, []byte(ce.Message+ce.ConfigPath+ce.Suggestion), oldC, newC, "an error echoes the input")
 			return
 		}
 		if err := Check(context.Background(), eng, &res, nil, nil); err != nil {
@@ -79,11 +100,7 @@ func FuzzDiff(f *testing.F) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, c := range []string{canaryOld, canaryNew} {
-			if bytes.Contains(b, []byte(c)) && !bytes.Contains(oldC, []byte(c)) && !bytes.Contains(newC, []byte(c)) {
-				t.Fatalf("a secret value (%s) reached the result", c)
-			}
-		}
+		requireAbsent(t, b, oldC, newC, "the input reached the result")
 
 		self, err := Diff(context.Background(), eng, Request{Old: req.Old, New: req.Old})
 		if err == nil && self.Summary.Changes != 0 {

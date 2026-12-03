@@ -78,12 +78,18 @@ value compared. Connectors are paired by name (one unmatched pair is a rename). 
 - `tuning` has no data effect.
 - `secret` is a credential: reported as changed, never printed, not even a digest.
 
-`kc diff` prints a value only for an exact-name allowlist of keys whose values cannot be secret (booleans, enums,
-numbers, class names, topic, table and slot names: for example `snapshot.mode`, `tasks.max`, `errors.tolerance`,
-`slot.name`, `topic.prefix`, `table.include.list`, `connector.class`), and only when the value is a plain token. Every
-other key is reported as added, removed or changed with no value, including keys the migration rule data knows: a
-prefix such as `transforms.` or `producer.override.` covers keys that hold credentials. URLs are never printed, under any
-key. The full list is in the design doc. Output is the same in text, `--json` and MCP, and in `--fail-on` runs.
+`kc diff` prints a value only for an exact-name allowlist of keys, and only when the value has that key's own shape:
+a fixed set for enums (`snapshot.mode`, `errors.tolerance`), digits for counts (`tasks.max`), `true` or `false`, a class
+the migration rules know for `connector.class`, and a short lowercase identifier for names (`slot.name`,
+`topic.prefix`, `table.include.list`). A token (`sk_live_...`, `ghp_...`, `AKIA...`, a JWT), a URL or a header fails
+every shape. Every other key is reported as added, removed or changed with no value, including keys the migration rule
+data knows: a prefix such as `transforms.` or `producer.override.` covers keys that hold credentials. The full list is
+in the design doc.
+
+Key names are checked too. A key that does not look like a setting name (lowercase letters, digits, `.` `_` `-`, short
+segments) is shown as `<unprintable key #n>` with its file and line, in `kc lint` and `kc diff`, text, `--json` and MCP.
+This is what a private key pasted without `\` continuation lines looks like. Connector names, class names and parser
+errors that would echo input are replaced the same way. Output is the same in `--fail-on` runs.
 
 `--fail-on identity|behavior|any` makes the command a CI check (exit 2); without it a diff is a report and exits 0. The
 result also lists the lint findings the change introduced, resolved or left alone.

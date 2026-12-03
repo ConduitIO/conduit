@@ -212,3 +212,24 @@ func TestKCDiffAndLint_NeverEchoAnUnclassifiedValue(t *testing.T) {
 		}
 	}
 }
+
+func TestKCTools_KeyNamesAreNeverEchoed(t *testing.T) {
+	is := is.New(t)
+	pem := "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkPEMLINE"
+	conn := kcPG + pem + "=\nproducer.override." + pem + "2=1\n"
+	bad := `{"name":"orders","` + pem + `4":"v","config":{}}`
+	for name, args := range map[string]map[string]any{
+		ToolKCDiff + "/keys": {"old": inputs("o.properties", kcPG), "new": inputs("n.properties", conn)},
+		ToolKCDiff + "/err":  {"old": inputs("o.json", bad), "new": inputs("n.properties", kcPG)},
+		ToolKCLint + "/keys": {"inputs": inputs("n.properties", conn), "migration_blockers": true},
+		ToolKCLint + "/err":  {"inputs": inputs("bad.json", bad)},
+	} {
+		tool, _, _ := strings.Cut(name, "/")
+		res := kcCall(t, tool, args)
+		b, err := json.Marshal(res)
+		is.NoErr(err)
+		if i := strings.Index(string(b), "PEMLINE"); i >= 0 {
+			t.Fatalf("%s leaks: %s", name, string(b)[max(0, i-150):i+30])
+		}
+	}
+}

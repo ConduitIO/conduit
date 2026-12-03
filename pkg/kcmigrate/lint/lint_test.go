@@ -386,3 +386,65 @@ func TestLint_NeverEchoesAnUnsafeNameOrClass(t *testing.T) {
 	is.True(!strings.Contains(string(b), c))
 	is.True(len(res.Findings) > 0)
 }
+
+func TestKeyShape(t *testing.T) {
+	is := is.New(t)
+	for _, k := range []string{"tasks.max", "producer.override.ssl.keystore.key", "errors.deadletterqueue.topic.name", "a-b_c.d1"} {
+		is.True(KeyShape(k))
+	}
+	for _, k := range []string{
+		"", "Tasks.max", "a b", "a=b", "a/b", "a+b", "a:b",
+		"MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC", // base64
+		"miievgibadanbgkqhkig9w0baqefaascbkgwggskagearoibaqc", // base64 lowercased, one 50-char segment
+		"3a7bd3e2360a3d29eea436fcf",                           // hex run
+		"a." + strings.Repeat("b", 25),                        // 25-char segment
+		strings.Repeat("a.", 70),                              // too long
+		"abcdefghij1k2l3m4n.x",                                // long and digit-mixed
+	} {
+		is.True(!KeyShape(k))
+	}
+}
+
+// A key name that is a pasted PEM line, a token or anything else without a
+// setting's shape is never printed: not in findings, paths, messages,
+// suggestions, origins, --migration-blockers or parser errors.
+func TestLint_KeyNamesAreShapeChecked(t *testing.T) {
+	is := is.New(t)
+	const pem = "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkPEMLINE"
+	conn := pgBase + pem + "=\nproducer.override." + pem + "=1\n" + pem + "2=\ndatabase.password=" + pem + "\n"
+	w := props("worker.properties", pem+"WORKER=1\nconnector.client.config.override.policy=Allowlist\nconnector.client.config.override.allowlist="+pem+"ALLOW,client.id\n")
+	preview := func(_ context.Context, _ []kcmigrate.Input, _ *kcmigrate.Input, _ kcmigrate.Format) (*kcmigrate.Report, error) {
+		return &kcmigrate.Report{Connectors: []kcmigrate.ReportConnector{{
+			Name: "pg", Entries: []kcmigrate.Entry{{
+				Key: pem, Blocking: true, Code: "kc.key_unknown", Reason: "No rule knows " + pem, Fix: "check " + pem,
+				Origin: kcmigrate.Origin{File: "c.properties", Pointer: "/config/" + pem},
+			}},
+		}}}, nil
+	}
+	res := run1(t, Request{Inputs: []kcmigrate.Input{props("c.properties", conn)}, Worker: &w, Preview: preview})
+	b, err := json.Marshal(res)
+	is.NoErr(err)
+	is.True(!strings.Contains(string(b), "PEMLINE")) // the key, its prefixed form, a worker key, an allowlist entry
+	is.True(!strings.Contains(string(b), "MIIEvg"))
+	n := 0
+	for _, f := range res.Findings {
+		if strings.Contains(f.ConfigPath, "<unprintable key #") {
+			n++
+		}
+	}
+	is.True(n > 0) // still reported, as placeholders
+
+	// The suggestion's allowlist carries only printable names.
+	for _, f := range res.Findings {
+		if f.Code == "kc.lint.kip1188_override_risk" {
+			is.True(strings.Contains(f.Suggestion, "client.id"))
+		}
+	}
+
+	// A JSON member name in a parser error.
+	_, err = Lint(context.Background(), engine(t), Request{Inputs: []kcmigrate.Input{props("bad.json", `{"name":"a","`+pem+`":"x","config":{}}`)}})
+	ce, ok := conduiterr.Get(err)
+	is.True(ok)
+	is.True(!strings.Contains(ce.Message, "PEMLINE") && !strings.Contains(ce.ConfigPath, "MIIEvg") && !strings.Contains(ce.Message, "MIIEvg"))
+	is.True(ce.Suggestion == "" || !strings.Contains(ce.Suggestion, "MIIEvg"))
+}

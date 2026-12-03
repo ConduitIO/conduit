@@ -35,6 +35,15 @@ import (
 // severity, a message, a suggestion and a config path that starts with
 // /config/ or /; the run is deterministic; and a canary value planted under
 // a secret key never reaches the marshaled result.
+// requireAbsent fails when the planted canary is in out and the fuzzer did not
+// supply it itself.
+func requireAbsent(t *testing.T, out, canary string, content []byte, what string) {
+	t.Helper()
+	if strings.Contains(out, canary) && !bytes.Contains(content, []byte(canary)) {
+		t.Fatalf("%s: %s", what, out)
+	}
+}
+
 func FuzzLint(f *testing.F) {
 	seeds, _ := filepath.Glob("testdata/golden/*/input/*")
 	for _, p := range seeds {
@@ -58,16 +67,18 @@ func FuzzLint(f *testing.F) {
 	}
 	const canary = "CANARY-5c1e7a90"
 	f.Fuzz(func(t *testing.T, content []byte, mode byte) {
-		planted := append(append([]byte(nil), content...), []byte("\n\ndatabase.password="+canary+"\nproducer.override.sasl.jaas.config="+canary+"\n")...)
+		planted := append(append([]byte(nil), content...), []byte("\n\ndatabase.password="+canary+"\nproducer.override.sasl.jaas.config="+canary+"\n"+canary+"=x\nproducer.override."+canary+"=1\ntasks.max="+canary+"\n")...)
 		req := Request{Inputs: []kcmigrate.Input{{Name: "f.properties", Content: planted}}, ForCutover: mode&2 != 0, Strict: mode&4 != 0}
 		if mode&1 != 0 {
 			req.Worker = &kcmigrate.Input{Name: "w.properties", Content: planted}
 		}
 		res, err := Lint(context.Background(), eng, req)
 		if err != nil {
-			if _, ok := conduiterr.Get(err); !ok {
+			ce, ok := conduiterr.Get(err)
+			if !ok {
 				t.Fatalf("uncoded error: %v", err)
 			}
+			requireAbsent(t, ce.Message+ce.ConfigPath+ce.Suggestion, canary, content, "an error echoes the input")
 			return
 		}
 		for _, fd := range res.Findings {
@@ -90,9 +101,7 @@ func FuzzLint(f *testing.F) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if bytes.Contains(b, []byte(canary)) && !bytes.Contains(content, []byte(canary)) {
-			t.Fatal("a secret value reached the result")
-		}
+		requireAbsent(t, string(b), canary, content, "the input reached the result")
 		again, err := Lint(context.Background(), eng, req)
 		if err != nil || !reflect.DeepEqual(res, again) {
 			t.Fatal("lint is not deterministic")

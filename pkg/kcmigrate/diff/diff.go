@@ -240,7 +240,7 @@ func parseSide(side string, ins []kcmigrate.Input, format kcmigrate.Format) (par
 	for _, in := range ins {
 		cs, err := kcmigrate.ParseConnectors(in, format)
 		if err != nil {
-			return parsed{}, err
+			return parsed{}, lint.ScrubError(err)
 		}
 		p.connectors = append(p.connectors, cs...)
 		p.labels = append(p.labels, in.Name)
@@ -345,21 +345,21 @@ func Diff(ctx context.Context, engine *rules.Engine, req Request) (Result, error
 		New:        Side{Inputs: newP.labels, Connectors: len(newP.connectors)},
 		Connectors: []Connector{},
 	}
-	renames := map[string]string{} // old name -> new name, for the lint delta
+	renames := map[string]string{} // real old name -> real new name, for the lint delta; never display names, which can collide
 	worst := 0
 	pairs := pairConnectors(oldP.connectors, newP.connectors)
 	res.state = &state{pairs: pairs}
 	if req.Worker != nil {
 		w, err := kcmigrate.ParseWorker(*req.Worker)
 		if err != nil {
-			return Result{}, err
+			return Result{}, lint.ScrubError(err)
 		}
 		res.state.worker = &w
 	}
 	for _, p := range pairs {
 		c := compare(engine, p)
 		if p.old != nil && p.new != nil && nameOf(*p.old) != nameOf(*p.new) {
-			renames[disp(*p.old)] = disp(*p.new)
+			renames[nameOf(*p.old)] = nameOf(*p.new)
 		}
 		res.Connectors = append(res.Connectors, c)
 		res.Summary.add(c)
@@ -414,7 +414,7 @@ func compare(engine *rules.Engine, p pair) Connector {
 	if nameOf(*p.old) != nameOf(*p.new) {
 		out.OldName = disp(*p.old)
 	}
-	for _, k := range keys {
+	for i, k := range keys {
 		o, hasOld := oldCfg[k]
 		n, hasNew := newCfg[k]
 		if hasOld && hasNew && sameValue(o.Value, n.Value) {
@@ -429,7 +429,7 @@ func compare(engine *rules.Engine, p pair) Connector {
 		default:
 			kind = KindChanged
 		}
-		ch := change(engine, class, k, kind, o, hasOld, n, hasNew)
+		ch := change(engine, class, k, i+1, kind, o, hasOld, n, hasNew)
 		out.Changes = append(out.Changes, ch)
 		if rank(ch.Class) > rank(out.Class) || out.Class == "" {
 			out.Class = ch.Class
@@ -463,7 +463,7 @@ func sameValue(a, b kcmigrate.Value) bool {
 	return subtle.ConstantTimeCompare(da[:], db[:]) == 1
 }
 
-func change(engine *rules.Engine, class, key string, kind Kind, o kcmigrate.KV, hasOld bool, n kcmigrate.KV, hasNew bool) Change {
+func change(engine *rules.Engine, class, key string, ord int, kind Kind, o kcmigrate.KV, hasOld bool, n kcmigrate.KV, hasNew bool) Change {
 	info := engine.KeyInfo(class, key)
 	cls := info.Diff
 	if !info.Known || cls == "" {
@@ -477,7 +477,10 @@ func change(engine *rules.Engine, class, key string, kind Kind, o kcmigrate.KV, 
 	if secret {
 		cls = rules.DiffSecret
 	}
-	ch := Change{Key: key, Kind: kind, Class: cls, ConfigPath: "/config/" + strings.NewReplacer("~", "~0", "/", "~1").Replace(key), Origin: origin}
+	// Output names the key by its label: a key that does not have the shape of
+	// a setting name (a pasted PEM line, a token) is a numbered placeholder.
+	kl := lint.KeyLabel(key, ord)
+	ch := Change{Key: kl, Kind: kind, Class: cls, ConfigPath: "/config/" + strings.NewReplacer("~", "~0", "/", "~1").Replace(kl), Origin: lint.SafeOrigin(origin)}
 	// Fail closed. A value is printed only for a key on the exact-name
 	// allowlist (printable.go) whose values are also of a safe shape. Rule
 	// data, prefix rules and "known key" never make a value printable: a
@@ -486,19 +489,19 @@ func change(engine *rules.Engine, class, key string, kind Kind, o kcmigrate.KV, 
 	// Invariant 6 / exposure: guard: diff-print-allowlist-only tests=TestDiff_NeverPrints
 	switch {
 	case secret:
-		ch.Message = key + " " + verb(kind) + " (secret, value not shown)"
-	case printable(key, o.Value.Reveal(), hasOld) && printable(key, n.Value.Reveal(), hasNew):
+		ch.Message = kl + " " + verb(kind) + " (secret, value not shown)"
+	case printable(engine, key, o.Value.Reveal(), hasOld) && printable(engine, key, n.Value.Reveal(), hasNew):
 		if hasOld {
 			ch.Old = shown(o.Value.Reveal())
 		}
 		if hasNew {
 			ch.New = shown(n.Value.Reveal())
 		}
-		ch.Message = valueMessage(key, kind, ch.Old, ch.New)
+		ch.Message = valueMessage(kl, kind, ch.Old, ch.New)
 	case !info.Known:
-		ch.Message = key + " " + verb(kind) + " (value not shown; no rule data knows this key, so it is classified behavior)"
+		ch.Message = kl + " " + verb(kind) + " (value not shown; no rule data knows this key, so it is classified behavior)"
 	default:
-		ch.Message = key + " " + verb(kind) + " (value not shown)"
+		ch.Message = kl + " " + verb(kind) + " (value not shown)"
 	}
 	ch.Code, ch.Suggestion = classText(cls)
 	return ch
@@ -571,12 +574,15 @@ func lintDelta(ctx context.Context, engine *rules.Engine, req Request, renames m
 	if err != nil {
 		return LintDelta{}, err
 	}
+	// A finding is identified by rule, real connector and real key, never by
+	// what output shows: two connectors can share a display name, and an
+	// unprintable key is only a numbered placeholder.
 	id := func(f lint.Finding, rename bool) string {
-		conn := f.Connector
+		conn := f.ConnectorKey
 		if to, ok := renames[conn]; ok && rename {
 			conn = to
 		}
-		return f.Code + "\x00" + conn + "\x00" + f.ConfigPath
+		return f.Code + "\x00" + conn + "\x00" + f.KeyID
 	}
 	inOld, inNew := map[string]bool{}, map[string]bool{}
 	for _, f := range oldR.Findings {

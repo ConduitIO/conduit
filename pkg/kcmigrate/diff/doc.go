@@ -45,9 +45,13 @@
 //     "changed" with no value and no digest, so the output cannot be used to
 //     confirm a guess.
 //   - Fail closed on values. A value is printed only for a key on the
-//     exact-name allowlist in printable.go and only when it matches the safe
-//     value shape. Rule data, prefix rules and "known key" never make a
+//     exact-name allowlist in printable.go and only when it matches that
+//     key's own shape. Rule data, prefix rules and "known key" never make a
 //     value printable.
+//   - Key names, connector names, classes and parser errors are shape-checked
+//     (package lint: KeyLabel, DisplayName, ShownClass, ScrubError); an
+//     unprintable one is a placeholder. Identity maps (pairing, renames, the
+//     lint delta) use the real names, never what output shows.
 //   - Over-report, never under-report. A key with no rule is classified
 //     behavior, never tuning, so a missing classification cannot hide a
 //     change from --fail-on behavior.

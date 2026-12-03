@@ -120,7 +120,9 @@ func newWorkerCtx(w *kcmigrate.Worker, connectors []kcmigrate.Connector) *worker
 		}
 	}
 	for n := range union {
-		ctx.needed = append(ctx.needed, n)
+		if KeyShape(n) { // the value is printed in suggestions
+			ctx.needed = append(ctx.needed, n)
+		}
 	}
 	sort.Strings(ctx.needed)
 	return ctx
@@ -152,8 +154,8 @@ func parsePolicy(v string) policy {
 
 // overrides emits at most one policy finding per override key, so one key
 // under one worker setting gets the single most specific finding.
-func (r *run) overrides(idx int, name string, eff cfg) {
-	w := r.worker
+func (r *run) overrides(w who, eff cfg) {
+	wk := r.worker
 	var keys []string
 	for k := range eff {
 		if _, ok := overrideOf(k); ok {
@@ -161,54 +163,58 @@ func (r *run) overrides(idx int, name string, eff cfg) {
 		}
 	}
 	sort.Strings(keys)
-	needed := strings.Join(w.needed, ",")
+	needed := strings.Join(wk.needed, ",")
 	for _, k := range keys {
 		kv := eff[k]
 		n, _ := overrideOf(k)
+		kl, nl := r.k(kv), n
+		if !KeyShape(k) {
+			nl = kl // an unprintable key has no printable name to strip
+		}
 		add := func(code string, sev Severity, msg, suggestion string) {
-			r.addAt(idx, code, sev, name, kv, "/config/", msg, suggestion)
+			r.addAt(w, code, sev, kv, "/config/", msg, suggestion)
 		}
 		sensitive := principalKeys[n]
-		switch w.policy {
+		switch wk.policy {
 		case policyNone:
 			add(CodeClientOverridePolicy.Reason(), SeverityWarning,
-				"the worker's override policy is None, which rejects every client override, so connector validation fails on "+k,
-				"remove "+k+", or set the worker's connector.client.config.override.policy=Allowlist with connector.client.config.override.allowlist="+needed+" (KIP-1188)")
+				"the worker's override policy is None, which rejects every client override, so connector validation fails on "+kl,
+				"remove "+kl+", or set the worker's connector.client.config.override.policy=Allowlist with connector.client.config.override.allowlist="+needed+" (KIP-1188)")
 		case policyPrincipal:
 			if !sensitive {
 				add(CodeClientOverridePolicy.Reason(), SeverityWarning,
-					"the worker's override policy is Principal, which only allows sasl.jaas.config, sasl.mechanism and security.protocol, so connector validation fails on "+k,
-					"remove "+k+", or set the worker's connector.client.config.override.policy=Allowlist with connector.client.config.override.allowlist="+needed+" (KIP-1188)")
+					"the worker's override policy is Principal, which only allows sasl.jaas.config, sasl.mechanism and security.protocol, so connector validation fails on "+kl,
+					"remove "+kl+", or set the worker's connector.client.config.override.policy=Allowlist with connector.client.config.override.allowlist="+needed+" (KIP-1188)")
 				continue
 			}
 			add(CodeKIP1188OverrideRisk.Reason(), SeverityWarning,
-				k+" is a security-sensitive client override, the class of override behind the CVEs KIP-1188 cites",
+				kl+" is a security-sensitive client override, the class of override behind the CVEs KIP-1188 cites",
 				"keep it in a config provider reference rather than the connector config, and allow it explicitly with the Allowlist policy")
 		case policyAllowlist:
-			if !w.allowlist[n] {
+			if !wk.allowlist[n] {
 				add(CodeKIP1188OverrideRisk.Reason(), SeverityWarning,
-					"the worker's Allowlist override policy does not list "+n+", so connector validation rejects "+k,
-					"add "+n+" to connector.client.config.override.allowlist (the value needed for the connectors in this run is "+needed+"), or remove "+k)
+					"the worker's Allowlist override policy does not list "+nl+", so connector validation rejects "+kl,
+					"add "+nl+" to connector.client.config.override.allowlist (the value needed for the connectors in this run is "+needed+"), or remove "+kl)
 				continue
 			}
 			if sensitive {
 				add(CodeKIP1188OverrideRisk.Reason(), SeverityWarning,
-					k+" is a security-sensitive client override, the class of override behind the CVEs KIP-1188 cites",
+					kl+" is a security-sensitive client override, the class of override behind the CVEs KIP-1188 cites",
 					"keep the credential in a config provider reference rather than the connector config")
 			}
 		case policyAll, policyUnset:
 			basis := "the worker's override policy is All"
-			if w.policy == policyUnset {
+			if wk.policy == policyUnset {
 				basis = "no worker file sets the override policy (Apache Kafka's default is All)"
 			}
 			if sensitive {
 				add(CodeKIP1188OverrideRisk.Reason(), SeverityWarning,
-					k+" is a security-sensitive client override, the class of override behind the CVEs KIP-1188 cites, and "+basis+", so anything can override anything; KIP-1188 makes Allowlist the default from Kafka 5.0",
+					kl+" is a security-sensitive client override, the class of override behind the CVEs KIP-1188 cites, and "+basis+", so anything can override anything; KIP-1188 makes Allowlist the default from Kafka 5.0",
 					"set connector.client.config.override.policy=Allowlist with connector.client.config.override.allowlist="+needed+" now; when migrating to Conduit the override is translated and the risk is gone")
 				continue
 			}
 			add(CodeKIP1188OverrideRisk.Reason(), SeverityInfo,
-				"works today because "+basis+", but KIP-1188 makes Allowlist the default from Kafka 5.0, where "+k+" fails validation unless it is allowlisted",
+				"works today because "+basis+", but KIP-1188 makes Allowlist the default from Kafka 5.0, where "+kl+" fails validation unless it is allowlisted",
 				"set connector.client.config.override.policy=Allowlist with connector.client.config.override.allowlist="+needed+" before upgrading; when migrating to Conduit the override is translated and the risk is gone")
 		case policyCustom:
 			// A custom policy class decides for itself; nothing to say.
