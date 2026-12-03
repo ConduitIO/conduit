@@ -1,0 +1,70 @@
+{
+  "diffVersion": 1,
+  "old": {
+    "inputs": [
+      "a.properties",
+      "b.properties"
+    ],
+    "connectors": 2
+  },
+  "new": {
+    "inputs": [
+      "a.properties",
+      "c.properties",
+      "d.properties"
+    ],
+    "connectors": 3
+  },
+  "failOn": "behavior",
+  "summary": {
+    "connectors": 4,
+    "added": 2,
+    "removed": 1,
+    "changed": 0,
+    "unchanged": 1,
+    "changes": 0,
+    "identity": 0,
+    "behavior": 0,
+    "tuning": 0,
+    "secret": 0
+  },
+  "connectors": [
+    {
+      "name": "a",
+      "status": "unchanged",
+      "changes": []
+    },
+    {
+      "name": "c",
+      "status": "added",
+      "class": "identity",
+      "code": "kc.diff.connector_added",
+      "message": "c exists only in the new version",
+      "suggestion": "confirm the connector should be created, and that its slot, consumer group and topics do not collide with an existing connector",
+      "changes": []
+    },
+    {
+      "name": "d",
+      "status": "added",
+      "class": "identity",
+      "code": "kc.diff.connector_added",
+      "message": "d exists only in the new version",
+      "suggestion": "confirm the connector should be created, and that its slot, consumer group and topics do not collide with an existing connector",
+      "changes": []
+    },
+    {
+      "name": "b",
+      "status": "removed",
+      "class": "identity",
+      "code": "kc.diff.connector_removed",
+      "message": "b exists only in the old version",
+      "suggestion": "confirm the connector should stop; its offsets, replication slot and consumer group are left behind and need cleanup",
+      "changes": []
+    }
+  ],
+  "lint": {
+    "introduced": [],
+    "resolved": [],
+    "unchanged": []
+  }
+}

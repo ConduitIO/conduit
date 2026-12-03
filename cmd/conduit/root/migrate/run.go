@@ -19,9 +19,21 @@ import (
 
 	"github.com/conduitio/conduit/pkg/conduit"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
+	"github.com/conduitio/conduit/pkg/kcmigrate"
 	"github.com/conduitio/conduit/pkg/kcmigrate/migrate"
 	"github.com/conduitio/conduit/pkg/kcmigrate/rules"
 )
+
+// Preview runs a dry migration and returns its report. It is the lint.Preview
+// behind kc.lint.migration_blocker, shared by `conduit kc lint` and the
+// kc_lint MCP tool, so the finding is exactly what `migrate` would report.
+func Preview(ctx context.Context, inputs []kcmigrate.Input, worker *kcmigrate.Input, format kcmigrate.Format) (*kcmigrate.Report, error) {
+	res, err := Run(ctx, migrate.Request{Inputs: inputs, Worker: worker, Format: format})
+	if err != nil {
+		return nil, err
+	}
+	return res.Report, nil
+}
 
 // Run is the single code path behind both `conduit migrate kafka-connect`
 // and the kc_migrate MCP tool (mapping design, "MCP tool parity": "the CLI

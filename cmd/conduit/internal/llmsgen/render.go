@@ -231,6 +231,17 @@ func renderLLMSTxt(d generatedData) string {
 		"the `file` connector and `custom.javascript` (`script.path`, `require()`) are confined to the operator's " +
 		"`connectors.file.allowed-dirs` and `processors.javascript.allowed-dirs` (`config.path_not_allowed`).\n\n")
 
+	// Static, like Deployment: a runbook link and the exit codes, which no code
+	// path here derives.
+	b.WriteString("## Kafka Connect\n")
+	b.WriteString("- [Lint and diff Kafka Connect configs](https://github.com/ConduitIO/conduit/blob/main/docs/operations/kafka-connect-lint-and-diff.md): " +
+		"`conduit kc lint <input>...` checks connector configs offline (plaintext secrets, unknown keys, `errors.tolerance=all` " +
+		"without a DLQ, KIP-1188 client override risks with `--worker`); `conduit kc diff <old> <new>` classifies changes " +
+		"as identity, behavior, tuning or secret (`--fail-on identity|behavior|any`) and, with `--registry-url` and " +
+		"`--schema SUBJECT=FILE`, checks schema compatibility against a Schema Registry (read-only). Both support `--json`; " +
+		"exit 0 clean, 2 on findings or bad input, 3 when the registry is unreachable (never a pass). " +
+		"MCP: `kc_lint`, `kc_diff` (config diff only).\n\n")
+
 	// Static, like Deployment: the suite lives in conduit-connector-sdk, not in
 	// this module, so there is nothing here to derive it from.
 	b.WriteString("## Building connectors\n")
