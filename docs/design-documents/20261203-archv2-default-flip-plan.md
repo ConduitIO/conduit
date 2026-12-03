@@ -11,10 +11,10 @@ The short version:
 
 - The throughput criterion is met. The remaining gate criteria are not: recovery parity, Tier 1 sign-off, and parts of
   multi-source parity.
-- Two parity gaps in N-source pipelines are data-integrity class and are not tracked anywhere. arch-v2 gives every
-  source its own DLQ window, so a nack threshold the operator set on classic stops holding at flip. It also opens one
-  DLQ connector per source against the same target, which corrupts or fails a file DLQ. Under the October 2026
-  postmortem rules neither can ship as a documented limitation.
+- Two parity gaps in N-source pipelines are data-integrity class, now filed as #3500 and #3501. arch-v2 gives every
+  source its own DLQ window, so a nack threshold the operator set on classic stops holding at flip (#3500). It also
+  opens one DLQ connector per source against the same target, which corrupts or fails a file DLQ and can lose records
+  (#3501). Under the October 2026 postmortem rules neither can ship as a documented limitation.
 - arch-v2 silently ignores processor `workers`, refuses DLQ `sdk.batch.*`, and refuses non-literal `sdk.batch.*`. On
   classic, all three work today. At flip they change behaviour or stop pipelines that start today.
 - The upgrade test never crosses engines. `tests/upgrade/resume` runs classic to classic and arch-v2 to arch-v2, so the
@@ -22,9 +22,10 @@ The short version:
 - No release has announced the classic engine's removal. Under "announce, warn, remove, minimum two minor versions" the
   earliest clean deletion is v0.25.
 
-Recommendation: announce in v0.23 and land the parity fixes there, flip in v0.24 with a hidden fallback, delete classic
-in v0.25, and remove the ignored flag in v0.26. Flipping in v0.23 is possible only if every P0 item below lands before
-the v0.23 Tier 1 freeze. That is unlikely: the processor model PR (#3184) has been a draft since 2026-10-17.
+**Decided by DeVaris on #3499 (2026-12-03):** announce in v0.23, flip the default in v0.24, delete the classic engine
+in v0.25, and remove the `--preview.pipeline-arch-v2` flag in v0.26. v0.23 ships the announcement and warning (work
+item W1 below) and as many of the parity fixes as land; the flip does not move earlier. `ROADMAP.md` is updated to match
+in the same PR.
 
 Risk tier of this document: Tier 2 (docs). Every implementing item it lists is Tier 1 unless marked otherwise.
 
@@ -74,9 +75,9 @@ upgrade concern. **P0** blocks the flip, **P1** blocks deletion, and **P2** is c
 | --- | --- | --- | --- |
 | 1x1 and 2x2 throughput within the A/A floor | 20261006 d3 | **Met** | metal 20261127 results, above |
 | Superlinear fan-out fixed first | 20261006 d2 | **Met** | ROADMAP v0.23, `BenchmarkEngineFanOut` |
-| Recovery parity with v1 | 20261006 d3, 20260704 | **Unmet** | Single-source DLQ parity holds. N-source DLQ window semantics differ (b1). #2997, the poison-record loop on both engines, is open with #3481, #3484 and #3486 in flight. No test compares recovery across engines beyond the DLQ window |
+| Recovery parity with v1 | 20261006 d3, 20260704 | **Unmet** | Single-source DLQ parity holds. N-source DLQ window semantics differ (b1, #3500). #2997, the poison-record loop on both engines, is open with #3481, #3484 and #3486 in flight. No test compares recovery across engines beyond the DLQ window |
 | Chaos suite green | 20261006 d3 | **Met as worded** | Required and green nightly. But the v2 liveness pin is still skipped (`pkg/internal/enginetest/engines/invariants_test.go:501`) until #3498 lands, and kills with several flushes in flight under write-ahead have no chaos case yet |
-| Multi-source / multi-destination parity | 20260704 | **Partly met** | `service_nxm_test.go` and the N-source chaos suites pass. The N-source DLQ gaps b1 and b2 are open |
+| Multi-source / multi-destination parity | 20260704 | **Partly met** | `service_nxm_test.go` and the N-source chaos suites pass. The N-source DLQ gaps b1 (#3500) and b2 (#3501) are open |
 | Committed end-to-end benchi comparison | 20260704 | **Met** | metal 20261127 |
 | Tier 1 human sign-off | all | **Unmet** | No flip PR exists |
 | Scheduled cross-engine run | ROADMAP v0.23 | **Unmet** | `benchi.yml` nightly runs only the harness unit tests. The gate run is manual |
@@ -93,8 +94,8 @@ acceptance-suite pipelined-write test on the certified connector set (5).
 
 | # | Gap | Classic | arch-v2 | Priority |
 | --- | --- | --- | --- | --- |
-| b1 | DLQ nack window is per source | One window per pipeline: `pkg/lifecycle/service.go:1130` builds one DLQ node | One `funnel.NewDLQ` per source with its own `WindowNackThreshold` (`pkg/lifecycle-poc/service.go:1907`). A threshold of 5 tolerates 5 x N nacks. `20260801-archv2-multiconnector-nsource.md` (M1) records this as "documented, not redesigned". At flip, a policy the operator relied on loosens silently, which `pkg/lifecycle/dlqparity`'s own package doc calls invariant-3-adjacent | **P0** |
-| b2 | N DLQ connectors on one target | One DLQ connector, `pl.ID+"-dlq"` (`pkg/lifecycle/service.go:1132`) | One connector per source, `buildDLQName` (`pkg/lifecycle-poc/service.go:1796`, `:1872`), all with the same `pl.DLQ.Settings`. A file DLQ gets independent concurrent writers: interleaved records, or an `Open` failure (nsource design, M2, "documented not redesigned"). Fix it or fail closed; the postmortem rule rules out documenting it | **P0** |
+| b1 | DLQ nack window is per source (#3500) | One window per pipeline: `pkg/lifecycle/service.go:1130` builds one DLQ node | One `funnel.NewDLQ` per source with its own `WindowNackThreshold` (`pkg/lifecycle-poc/service.go:1907`). A threshold of 5 tolerates 5 x N nacks. `20260801-archv2-multiconnector-nsource.md` (M1) records this as "documented, not redesigned". At flip, a policy the operator relied on loosens silently, which `pkg/lifecycle/dlqparity`'s own package doc calls invariant-3-adjacent | **P0** |
+| b2 | N DLQ connectors on one target (#3501) | One DLQ connector, `pl.ID+"-dlq"` (`pkg/lifecycle/service.go:1132`) | One connector per source, `buildDLQName` (`pkg/lifecycle-poc/service.go:1796`, `:1872`), all with the same `pl.DLQ.Settings`. A file DLQ gets independent concurrent writers: interleaved records, or an `Open` failure (nsource design, M2, "documented not redesigned"). Fix it or fail closed; the postmortem rule rules out documenting it | **P0** |
 | b3 | Processor `workers` | `workers > 1` builds a `ParallelNode` (`pkg/lifecycle/service.go:1018`) | `buildProcessorTasks` (`pkg/lifecycle-poc/service.go:1742`) never reads `Workers`, and nothing warns. Latency-bound processors (HTTP, embeddings) lose their parallelism silently. ADR 20261009 d6 gates the flip on the ordered worker pool plus the `stateless` declaration (#3016, #3184, draft) | **P0** |
 | b4 | DLQ `sdk.batch.size > 1` or `sdk.batch.delay > 0` | Runs | Refused at start with `pipeline.archv2_destination_batching_unsupported` (`pkg/lifecycle-poc/batching_guard.go:81`, `service.go:568-573`). A pipeline that starts today stops starting at flip | **P0** (fix, or announce and warn on classic first) |
 | b5 | Non-literal `sdk.batch.*` (env reference) on a destination or DLQ | Runs | Refused with `pipeline.archv2_destination_batching_not_literal` (`batching_guard.go:179`) | **P0** (same as b4) |
@@ -156,8 +157,8 @@ hash-only DLQ refusal (GHSA-m3mw-fpw8-w765), present on both.
 **Does `preview` to default need a deprecation notice first?** For flag users, no: the flag keeps working as a no-op.
 For everyone on the default engine, yes. The flip removes behaviour they rely on (b3 to b6), and deleting classic
 removes the engine itself. No release note has announced either: v0.21.0 says only "arch-v2 grows toward the single
-engine". The announcement therefore goes out in the v0.23 notes. Classic starts warning, per affected pipeline, in
-v0.23. Classic is removed no earlier than v0.25.
+engine". The announcement therefore goes out in the v0.23 notes (decided; work item W1). Classic starts warning at
+startup in v0.23, and per affected pipeline as soon as issue 4 lands. Classic is removed in v0.25.
 
 ### (d) Migration and upgrade concerns
 
@@ -203,15 +204,16 @@ v0.23. Classic is removed no earlier than v0.25.
    park #2978 accordingly. Everything below is sized against this ADR.
 1. **Land in flight:** #3498, #3471, #3484, #3483, #3487; then the #3481 bound; then #3492 items 1 and 3 (join the
    graceful stop, non-zero exit on a forced stop).
-2. **b1 and b2, N-source DLQ:** a shared window across a pipeline's sources (or one shared DLQ sink), and a refusal of
-   exclusive-target DLQs with more than one source until it ships. P0, Tier 1.
+2. **b1 and b2, N-source DLQ (#3500, #3501):** a shared window across a pipeline's sources (or one shared DLQ
+   sink), and a refusal of exclusive-target DLQs with more than one source until it ships. P0, Tier 1.
 3. **b4 and b5:** route the DLQ through the engine's destination batching path so DLQ `sdk.batch.*` stops being refused.
    Fall back to announce-and-warn only if that path cannot land in time. Make classic warn now about non-literal
    `sdk.batch.*`.
 4. **b3:** the processor model (#3016, #3184, audited built-ins, ordered worker pool). In the meantime, arch-v2 warns
    with a code when it ignores `workers`.
-5. **Announce and warn (v0.23):** classic warns at start, with codes, for every config that changes at flip (b3 to b6,
-   b1). Add a `conduit doctor` check that runs with no flag. Release notes name the flip and deletion versions.
+5. **Announce and warn (v0.23):** work item W1 below: the release-notes announcement, the startup warning, and the
+   docs and `llms.txt` update. Then the per-config warnings (issue 4 in the list below) for every config that changes
+   at flip (b1, b3 to b6).
 6. **Tooling (b11):** fix #3235. Engine checks in validate, lint, dry-run, doctor and MCP become unconditional at flip.
 7. **Evidence:** the cross-engine resume test in CI (d2); the position golden test (d1); a nightly differential test,
    classic against arch-v2, in the always-report/fail-closed pattern; the metrics parity test and `docs/metrics.md`
@@ -225,14 +227,85 @@ v0.23. Classic is removed no earlier than v0.25.
 10. **Deletion (v0.25):** steps c1 to c4 and c7, in that order. The c8 rename comes after, in its own PR.
 11. **Flag removal (v0.26):** remove `--preview.pipeline-arch-v2` and its CLI and MCP mirrors.
 
+## Work item W1: the v0.23 deprecation announcement and warning
+
+This is the "announce" stage, and the start of the "warn" stage, of the decided schedule. It ships in v0.23 whatever
+else lands. Risk tier: Tier 2. It adds a log line, a doctor check and docs, and changes no record flow. It does not
+touch engine selection.
+
+### 1. Release-notes text
+
+The text for `docs/releases/v0.23.0.md`, as its own section:
+
+```markdown
+## The classic pipeline engine is deprecated
+
+Conduit has two pipeline engines. The classic engine is the default today. arch-v2, enabled with
+`--preview.pipeline-arch-v2`, is the engine Conduit is moving to. This release starts the move:
+
+| Release | What changes |
+| --- | --- |
+| v0.23 (this release) | Nothing changes in how pipelines run. Conduit logs a warning at startup when the classic engine runs |
+| v0.24 | arch-v2 becomes the default. A hidden fallback to the classic engine stays for this release only. `--preview.pipeline-arch-v2` is accepted, ignored, and logs a warning |
+| v0.25 | The classic engine and the fallback are removed |
+| v0.26 | `--preview.pipeline-arch-v2` is removed. Starting Conduit with it fails |
+
+What to do now: run your pipelines with `--preview.pipeline-arch-v2` in a test environment, and run
+`conduit doctor`, which lists every pipeline setting that behaves differently on arch-v2. The main differences:
+
+- processor `workers` is ignored (a processor runs one instance);
+- a dead-letter queue with `sdk.batch.size` above 1 or `sdk.batch.delay` above 0, and any `sdk.batch.*` value
+  given as an environment reference, are refused at start;
+- changing a processor on a running pipeline restarts the pipeline instead of swapping the processor in place;
+- with several sources, the dead-letter queue nack window counts per source.
+
+Persisted positions and pipeline configs carry over unchanged. Where a difference above is fixed before v0.24, the
+v0.24 notes say so. Plan: `docs/design-documents/20261203-archv2-default-flip-plan.md`.
+```
+
+Lines in that text that describe parity gaps fixed before the v0.23 cut (#3500, #3501, the DLQ batching refusal) are
+removed when the fix merges.
+
+### 2. Startup warning
+
+- **When.** Once per process, at runtime start, in `pkg/conduit/runtime.go` where the lifecycle service is chosen
+  (today the `else` branch at `:720`), whenever the classic engine runs. That covers both the default (flag unset) and
+  an explicit `preview.pipeline-arch-v2: false` in config, env or flags. The message says which of the two it is,
+  because a user who chose classic on purpose needs a different next step from one who never chose.
+- **What.** A warn-level log with the stable code `conduit.classic_engine_deprecated`, registered with `conduiterr`
+  so it reaches the error-code catalogue and `llms-full.txt`. Message: "the classic pipeline engine is deprecated:
+  arch-v2 becomes the default in v0.24 and the classic engine is removed in v0.25". Suggestion: "test with
+  --preview.pipeline-arch-v2 and run `conduit doctor` to list settings that behave differently". Structured fields:
+  `engine=classic`, `source=default|explicit`, `flip_version=v0.24`, `removal_version=v0.25`.
+- **Embedders.** The root package runs the same runtime, so library users get the same log line. Nothing is added to
+  `Options`.
+- **Not a failure.** The warning never changes an exit code or a status. It must not be emitted on arch-v2.
+- **`conduit doctor`.** A check, `engine.classic_deprecated`, that runs with no flag. It reports the same code with
+  `--json`. When pipelines are configured, it lists the per-pipeline differences from the gap list (b1, b3 to b6),
+  each with the pipeline ID and config path. The per-pipeline lines can land later, as issue 4 below; the check
+  itself ships in v0.23.
+- **Tests.** The warning is logged once on classic with the right `source`, and never on arch-v2. Golden output for
+  doctor, with and without `--json`. The code is registered.
+
+### 3. Docs and `llms.txt`
+
+- The usage text of `--preview.pipeline-arch-v2` in `pkg/conduit/config.go:423`: say the classic default is
+  deprecated, with the dates.
+- `llms.txt` and `llms-full.txt` regenerated with `make generate`. The new code and the flag text reach them, and
+  `validate-generated-files` checks it.
+- `conduit.io` docs source: a deprecation callout on the architecture page and the pipeline-semantics page, and a
+  short "moving to arch-v2" page with the differences, linked from the release notes.
+- A runbook entry, `docs/operations/classic-engine-deprecated.md`, keyed on the warning code: symptom (the log
+  line), diagnosis (`conduit doctor`), remediation (test on arch-v2; the per-setting fixes).
+- The changelog entry comes from the conventional commit.
+
 ## Alternatives
 
-- **Flip and delete together in v0.23, as ROADMAP.md says.** Rejected. It skips the announce and warn stages for
-  default-engine users and leaves no fallback. It ships b1 and b2 unless they are fixed first, and it would flip with
-  `workers` silently ignored.
-- **Flip in v0.23 with the fallback, and delete in v0.24.** Possible only if steps 0 to 8 land before the v0.23 Tier 1
-  freeze. Even then, deleting in v0.24 is one minor after the announcement, which breaks the two-minor rule. Not
-  recommended.
+- **Flip and delete together in v0.23, as ROADMAP.md said before this plan.** Rejected. It skips the announce and
+  warn stages for default-engine users and leaves no fallback. It ships b1 and b2 unless they are fixed first, and it
+  would flip with `workers` silently ignored.
+- **Flip in v0.23 with the fallback, and delete in v0.24.** Rejected by the decision. Deleting in v0.24 is one minor
+  after the announcement, which breaks the two-minor rule.
 - **Auto-select arch-v2 only for fan-out pipelines (20261006 decision 5).** Rejected. It keeps two engines alive
   indefinitely, which ADR 20261009 rules out.
 
@@ -249,70 +322,89 @@ v0.23. Classic is removed no earlier than v0.25.
 
 ## Issues to file
 
-Not filed. Titles and bodies, ready to paste.
+Not filed, except where an issue number is given. Titles and bodies, ready to paste.
 
-1. **ADR: arch-v2 default flip bar (supersedes 20261006; resolves held 20261009)**. The flip has two bars. 20261006
+Already filed: #3500 (DLQ nack window per source, b1) and #3501 (one DLQ connector per source, possible record loss,
+b2).
+
+1. **v0.23: announce the classic engine deprecation and warn at startup**. Body:
+
+   > Roadmap: v0.23, "Announce and warn: the classic (v1) engine is deprecated". Decided by DeVaris on #3499: announce
+   > in v0.23, flip the default in v0.24, delete the classic engine in v0.25, remove `--preview.pipeline-arch-v2` in
+   > v0.26. Spec: `docs/design-documents/20261203-archv2-default-flip-plan.md`, work item W1.
+   >
+   > Risk tier: Tier 2 (a log line, a doctor check, docs; no record-flow or engine-selection change).
+   >
+   > Definition of done:
+   >
+   > - [ ] `docs/releases/v0.23.0.md` carries the deprecation section from W1, with the four-release table.
+   > - [ ] At runtime start, the classic engine logs one warning per process with the registered code
+   >   `conduit.classic_engine_deprecated`, a suggestion, and `source=default|explicit`. It is never logged on arch-v2,
+   >   and it changes no exit code or status. Tests cover default, explicit and arch-v2.
+   > - [ ] The `conduit doctor` check `engine.classic_deprecated` runs with no flag and supports `--json`, with golden
+   >   tests.
+   > - [ ] The flag usage text (`pkg/conduit/config.go:423`) states the schedule. `llms.txt` and `llms-full.txt` are
+   >   regenerated (`make generate`) and `validate-generated-files` is green.
+   > - [ ] `conduit.io` docs have a deprecation callout and a "moving to arch-v2" page. Runbook
+   >   `docs/operations/classic-engine-deprecated.md` is keyed on the code.
+   > - [ ] Lint clean; the PR carries the roadmap item, the risk tier and the adversarial self-review.
+   >
+   > Out of scope: per-pipeline difference warnings (separate issue), and any change to which engine runs.
+
+2. **ADR: arch-v2 default flip bar (supersedes 20261006; resolves held 20261009)**. The flip has two bars. 20261006
    is cited by the ROADMAP; 20261009 says it supersedes 20261006 but is "proposed, held", and its bar assumes a staged
    engine that was never built (#2978 is a draft). Decide the bar for the evolved funnel, whether the staged engine is
-   in scope, and what happens to #2978. Tier 1. Blocks the flip.
-2. **arch-v2: N-source pipelines get one DLQ nack window per source**. `pkg/lifecycle-poc/service.go:1907` builds a
-   `funnel.DLQ` per source, each with `WindowNackThreshold`; classic has one per pipeline. At flip, a threshold of K
-   tolerates K x N nacks. This is invariant-3-adjacent and was recorded as "documented, not redesigned"
-   (nsource design, M1). Fix: a shared window, or fail closed for N > 1 with a non-zero threshold. Regression test:
-   N-source pipeline, threshold K, K+1 nacks spread across sources, which must halt as on classic. Tier 1, P0.
-3. **arch-v2: N-source pipelines open N DLQ connectors on one target**. `buildDLQName`
-   (`pkg/lifecycle-poc/service.go:1796`) gives each source its own DLQ connector with the same settings. A file DLQ
-   then has concurrent independent writers (nsource design, M2). Fix: one shared DLQ sink, or refuse exclusive-target
-   DLQ plugins when there is more than one source, with a coded error. Test: a two-source pipeline with a file DLQ and
-   nacks from both sources, every DLQ record intact. Tier 1, P0.
-4. **arch-v2: route the DLQ through engine batching so DLQ `sdk.batch.*` is not refused**. Today
+   in scope, and what happens to #2978. Tier 1. Blocks the v0.24 flip.
+3. **arch-v2: route the DLQ through engine batching so DLQ `sdk.batch.*` is not refused**. Today
    `pipeline.archv2_destination_batching_unsupported` (`batching_guard.go:81`) refuses DLQ `sdk.batch.size > 1` or
    `sdk.batch.delay > 0`, which classic runs. At flip these pipelines stop starting. Tier 1, P0.
+4. **classic: per-pipeline warnings for configs that change at the default flip**. Coded warnings, plus lines in the
+   `engine.classic_deprecated` doctor check, for: `workers > 1`, DLQ `sdk.batch.*`, non-literal `sdk.batch.*`,
+   reliance on live processor reconfigure, and N-source pipelines with a DLQ. Each line names the pipeline ID and
+   config path. Follows issue 1. Tier 2.
 5. **arch-v2 ignores processor `workers` without a word**. `buildProcessorTasks` (`service.go:1742`) never reads
    `Workers`; classic builds a `ParallelNode`. Ship a coded start warning now. Gate the flip on the ordered worker pool
    (#3016, #3184), or on an explicit decision to flip without it. Tier 1, P0.
-6. **classic: start-time warnings for configs that change at the default flip**. Coded warnings plus a `conduit
-   doctor` check with no flag required, for: `workers > 1`, DLQ `sdk.batch.*`, non-literal `sdk.batch.*`, reliance on
-   live processor reconfigure, and N-source pipelines with a DLQ. This is the "warn" stage of the deprecation. Tier 2.
-7. **tests/upgrade/resume: cross-engine resume, in CI**. Add classic base to arch-v2 head, and arch-v2 head to the
+6. **tests/upgrade/resume: cross-engine resume, in CI**. Add classic base to arch-v2 head, and arch-v2 head to the
    classic fallback, with SIGTERM and SIGKILL, against v0.22.x. Run it as an always-report CI job. Today each arm uses
    the same engine on both binaries (`resume_test.go:55-58`) and the test is skipped without
    `CONDUIT_UPGRADE_BASE_REF`. Tier 1, P0.
-8. **Position golden test across engines**. After a clean drain of the same input, persisted connector state is
+7. **Position golden test across engines**. After a clean drain of the same input, persisted connector state is
    byte-equal on classic and arch-v2. Covers file, generator and postgres sources. Tier 1, P0.
-9. **tests/differential: classic against arch-v2, nightly**. Same generated scenarios on both engines. Equal delivered
+8. **tests/differential: classic against arch-v2, nightly**. Same generated scenarios on both engines. Equal delivered
    sets, per-source order per destination, final positions and DLQ contents. Then promote it to required with the
    always-report/fail-closed pattern before the flip. Tier 1, P0.
-10. **Metrics parity across engines**. `conduit_connector_execution_duration_seconds` means different things on each
-    engine (`stream/destination.go:128` vs `funnel/connector_metrics.go:135`). Classic does not emit
-    `conduit_connector_records_total`, `conduit_connector_errors_total` or `conduit_dlq_*_total`. Add a parity test and
-    say so in `docs/metrics.md`. Tier 2, P0.
-11. **Certified connectors: audit batch-shape contracts arch-v2 enforces**. Duplicate and empty positions within a
+9. **Metrics parity across engines**. `conduit_connector_execution_duration_seconds` means different things on each
+   engine (`stream/destination.go:128` vs `funnel/connector_metrics.go:135`). Classic does not emit
+   `conduit_connector_records_total`, `conduit_connector_errors_total` or `conduit_dlq_*_total`. Add a parity test and
+   say so in `docs/metrics.md`. Tier 2, P0.
+10. **Certified connectors: audit batch-shape contracts arch-v2 enforces**. Duplicate and empty positions within a
     batch fail on arch-v2 (`pipeline.duplicate_source_position`, `pipeline.empty_source_position`) and pass on
     classic. Pipelined writes also need checking. Run the audit on the certified set and the Python SDK. Tier 2, P0.
-12. **Scheduled cross-engine gate run, with 4x4, latency, batched and migration shapes**. Monthly and before each
+11. **Scheduled cross-engine gate run, with 4x4, latency, batched and migration shapes**. Monthly and before each
     release, on metal with A/A controls, results committed. Re-measure the latency shapes after #3498. Tier 2, P0.
-13. **Flip: arch-v2 default, hidden classic fallback, `--preview.pipeline-arch-v2` ignored with a warning**. Covers
-    runtime branches, tooling defaults (#3235), MCP `arch_v2`, docs, `llms.txt`, release notes and an embedder
-    `Example`. Tier 1.
-14. **Decide `--preview.pipeline-arch-v2-disable-metrics`**. Pick a successor name or retire the knob. It follows the
+12. **v0.24 flip: arch-v2 default, hidden classic fallback, `--preview.pipeline-arch-v2` ignored with a warning**.
+    Covers runtime branches, tooling defaults (#3235), MCP `arch_v2`, docs, `llms.txt`, release notes and an
+    embedder `Example`. Tier 1.
+13. **Decide `--preview.pipeline-arch-v2-disable-metrics`**. Pick a successor name or retire the knob. It follows the
     flag's deprecation schedule. Tier 2.
-15. **Delete the classic engine**. Move shared types and `enginefatal` out of `pkg/lifecycle`. Convert `dlqparity` and
-    the enginetest v1 arm to reference models. Delete the package, the harnesses and the classic test arms. Update path
-    filters, the coverage baseline, CODEOWNERS and guardmut. Tier 1, P1.
-16. **Close stale arch-v2 issues #2580, #2547, #2563, #2273, #2306** after re-checking each against main. Tier 3.
+14. **v0.25: delete the classic engine**. Move shared types and `enginefatal` out of `pkg/lifecycle`. Convert
+    `dlqparity` and the enginetest v1 arm to reference models. Delete the package, the harnesses and the classic test
+    arms. Update path filters, the coverage baseline, CODEOWNERS and guardmut. Tier 1, P1.
+15. **Close stale arch-v2 issues #2580, #2547, #2563, #2273, #2306** after re-checking each against main. Tier 3.
 
-## Recommended release sequence
+## Release sequence (decided)
 
 | Release | Content |
 | --- | --- |
-| v0.23 | Plan steps 0 to 8 as far as they land. **Announce** in the release notes that the default flips in v0.24 and classic is removed in v0.25. Classic **warns** per affected pipeline (issue 6). No default change |
+| v0.23 | Plan steps 0 to 8 as far as they land. **Announce** in the release notes that the default flips in v0.24 and classic is removed in v0.25. Classic **warns** at startup (W1, issue 1), then per affected pipeline (issue 4). No default change |
 | v0.24 | **Flip**, if the ADR's bar is met. Hidden `--preview.classic-engine` fallback, warning on every start. `--preview.pipeline-arch-v2` accepted, ignored, warning. Kafka Connect comparisons may start from this release |
 | v0.25 | **Delete** classic, the fallback and `pkg/lifecycle`. Package rename optional, in its own PR |
 | v0.26 | Remove `--preview.pipeline-arch-v2` and its CLI and MCP mirrors |
 
-The ROADMAP's v0.23 entry moves accordingly. Until v0.24 ships, any "Conduit at shipped defaults" number measures
-classic.
+Decided by DeVaris on #3499, 2026-12-03. `ROADMAP.md` carries the flip under v0.24 and the deletion under v0.25 as
+_Moved from v0.23._ items, and the flag removal under v0.26. Until v0.24 ships, any "Conduit at shipped defaults"
+number measures classic.
 
 ## Open questions
 
