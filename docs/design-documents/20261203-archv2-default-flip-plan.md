@@ -56,7 +56,8 @@ Item 0 of the plan settles this with a new ADR.
   committed.
 - Fan-out cost fix (decision 2): `BenchmarkEngineFanOut` at 1.0x / 2.04x / 2.59x for 1, 2 and 4 destinations.
 - benchi regression gate: live and blocking (`.github/workflows/bench-engine.yml`), PR-triggered and path-filtered.
-- Chaos: `tests/chaos (race, x3)` is required, and the nightly is green on main from 2026-11-29 to 2026-12-03.
+- Chaos: `tests/chaos (race, x3)` is required. The scheduled nightly on main ran on 2026-11-29, 11-30, 12-01 and 12-03,
+  and every one of those runs was green. There was no scheduled run on 2026-12-02.
 - Persister errors are read on arch-v2 (#2929, closed). Error-recovery backoff and `max-retries` are ported
   (`pkg/lifecycle-poc/service.go:2692`, `:2734`). The DLQ window gives the same result as classic for a single source
   (`pkg/lifecycle/dlqparity`).
@@ -259,12 +260,21 @@ What to do now: run your pipelines with `--preview.pipeline-arch-v2` in a test e
 - changing a processor on a running pipeline restarts the pipeline instead of swapping the processor in place;
 - with several sources, the dead-letter queue nack window counts per source.
 
-Persisted positions and pipeline configs carry over unchanged. Where a difference above is fixed before v0.24, the
-v0.24 notes say so. Plan: `docs/design-documents/20261203-archv2-default-flip-plan.md`.
+Where a difference above is fixed before v0.24, the v0.24 notes say so. Plan:
+`docs/design-documents/20261203-archv2-default-flip-plan.md`.
 ```
 
-Lines in that text that describe parity gaps fixed before the v0.23 cut (#3500, #3501, the DLQ batching refusal) are
-removed when the fix merges.
+The text deliberately makes no promise that persisted positions carry over between engines. Both engines are designed
+to write the same position format through `pkg/connector` `Source.Ack`, but that is design intent, not a verified
+fact: nothing yet proves the bytes match (d1) and resuming on the other engine is untested (d2). A sentence such as
+"persisted positions and pipeline configs carry over unchanged" goes into user-facing notes only after issue 6
+(cross-engine resume, in CI) and issue 7 (position golden test) have landed and are green. Until then the v0.23 notes
+stay silent on it, and the v0.24 flip notes cite those tests when they make the claim.
+
+Two bullets in that text describe parity gaps that may be fixed before the v0.23 cut: the dead-letter-queue
+`sdk.batch.*` refusal (issue 3) and the per-source nack window (#3500). Each is removed when its fix merges. #3501 (one
+DLQ connector per source) has no bullet: it is a correctness gap to fix or fail closed, not a difference to tell users
+to plan around.
 
 ### 2. Startup warning
 
