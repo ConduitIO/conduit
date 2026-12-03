@@ -743,8 +743,10 @@ the other's claim:
 
 - **Capacity** — what each system's ceiling actually is:
   [`results-arch-v2-capacity.md`](results-arch-v2-capacity.md) (c6i.8xlarge, 8
-  writers, 175,000 ops/s offered, against a measured 537,136 ops/s loader
-  ceiling). The only harness-qualified capacity numbers in this directory.
+  writers, 175,000 ops/s offered). Its "Pass O" section (2026-12-03, Postgres
+  on EBS, 360,924 ops/s loader ceiling) is the current qualified pass; its
+  2026-11-28 pass (537,136 ops/s ceiling, Postgres on tmpfs, disk capped) is
+  superseded.
 - **Shipped defaults** — whether each system sustains a fixed offered load:
   [`results-arch-v2.md`](results-arch-v2.md) (c6i.2xlarge, 20,000 ops/s). Its
   40k saturation rows are withdrawn and replaced by the capacity document.
@@ -769,11 +771,19 @@ is in `results-aws/`; regenerate any table with
 the `loader-ceiling` run's directory passed alongside the arms', or the verdict
 is UNQUALIFIED.
 
-Headline, capacity (AWS c6i.8xlarge, arch-v2, shipped defaults, saturated):
-S3 at parity with Kafka Connect + Debezium (1.02), file at 0.63, Postgres at
-0.81, Kafka at 0.40. Neither system is CPU-bound — the box is 84% idle during
-Conduit's arms and 71% idle during Connect's — so the gaps are serialisation
-and round trips, not compute.
+Headline, capacity (AWS c6i.8xlarge, arch-v2, shipped defaults, saturated,
+pass O, 2026-12-03, Postgres on EBS): Kafka 0.975, so Conduit is still behind
+Kafka Connect + Debezium there; file 1.661 (Connect's file arm spread 6.8%); S3
+1.677. The Postgres-destination ratio (1.391) is not for publication: Connect
+fell from about 18k to 11.0k net rows/s once Postgres fsyncs, and the cause is
+not established. See
+[`results-arch-v2-capacity.md`](results-arch-v2-capacity.md), "Pass O".
+
+> **Superseded 2026-12-03:** the earlier capacity headline here ("S3 at parity
+> (1.02), file at 0.63, Postgres at 0.81, Kafka at 0.40", 2026-11-28; neither
+> system CPU-bound) came from a run with Postgres on tmpfs and the disk at
+> 125 MiB/s. Runs before 2026-12-03 are not comparable with pass O, and no
+> file or S3 ratio from them (including the 1.53 of pass L) should be quoted.
 
 Headline, shipped defaults at a fixed load (AWS c6i.2xlarge, 20,000 ops/s):
 both systems sustain the offered load on all four destinations. The classic
