@@ -1,0 +1,34 @@
+schemaVersion: 1
+id: dbz-mysql-snapshot-locking-minimal
+family: debezium-mysql
+description: >-
+  snapshot.locking.mode=minimal. The mysql source locks its resolved tables, records the binlog position under the lock and reads rows after the unlock, so nothing is lost; what differs is one point-in-time snapshot across tables. The key is approximated and non-blocking, with a reason that states that difference.
+provenance:
+  source: vendor-doc
+  ref: https://github.com/debezium/debezium-examples/blob/8b083bcb37986f828d4af47f11cbdaeefbae7d63/kstreams/mysql-source.json
+  license: Apache-2.0
+  copyright: Debezium Authors
+  modifications:
+    - "snapshot.locking.mode=minimal added"
+    - "database.hostname rewritten to mysql.internal.example"
+    - "schema.history.internal.kafka.bootstrap.servers rewritten to kafka.internal.example:9092"
+    - "database.password replaced with a PLACEHOLDER_SECRET_ canary"
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {debezium: "3.7.1.Final", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  notes: [kc.output_shape_differs, kc.default_differs]
+  entries:
+    - {key: table.include.list, status: translated, blocking: false}
+    - {key: snapshot.locking.mode, status: approximated, blocking: false, code: kc.key_approximated}
+    - {key: topic.prefix, status: approximated, blocking: true}
+    - {key: transforms, status: unsupported, blocking: true, code: kc.smt_unsupported}
+    - {key: database.password, status: translated, secret: true}
+covers:
+  - class: io.debezium.connector.mysql.MySqlConnector
+    keys: [snapshot.locking.mode]
+emits:
+  - {plugin: mysql, role: source}
+  - {plugin: builtin:kafka, role: destination}
+run: {tier: offline}

@@ -19,8 +19,10 @@
 // which both engines treat as recoverable: the pipeline goes Recovering,
 // restarts and reads the same record again. That is right for a transient cause
 // and an endless loop for one that recurs on every attempt. For the codes listed
-// here the cause is the engine's own and recurs for the same record, so the DLQ
-// refusal is returned as a fatal error and the pipeline degrades once.
+// here the cause is the engine's own (a processor that panicked, a standalone
+// processor terminated at its process timeout: its state is unknown either way)
+// and recurs for the same record, so the DLQ refusal is returned as a fatal
+// error and the pipeline degrades once.
 //
 // Invariants: this package never acks anything. A refused nack leaves the record
 // unacked, so it replays (invariants 1 and 3). The list is closed, so every
@@ -60,6 +62,11 @@ var fatalCodes = []conduiterr.Code{
 	// does not call it again (#3478). The justification is the unknown state,
 	// not that the record is deterministic.
 	panicguard.CodeProcessorPanic,
+	// A standalone processor's guest was terminated at the process timeout:
+	// its state is unknown after a termination, same argument as a panic, so the
+	// default DLQ degrades the pipeline on both engines instead of looping it in
+	// Recovering with a fresh guest that hangs again (#2998).
+	panicguard.CodeProcessorTimeout,
 }
 
 // Codes returns a copy of the list, for tests and documentation.

@@ -601,12 +601,12 @@ const metadataSourceKey = "chaos.source"
 // weighs as much as a many-table Postgres position, which is how the byte-bound
 // cases fill the ack backlog's byte cap with few records. Set once, before the
 // producer starts: by the child's env or by the test that owns the process.
-var positionPadBytes int
+var positionPadBytes atomic.Int64
 
 func encodePosition(pos uint64) opencdc.Position {
 	digits := strconv.FormatUint(pos, 10)
-	if positionPadBytes > len(digits) {
-		return opencdc.Position(strings.Repeat("0", positionPadBytes-len(digits)) + digits)
+	if pad := int(positionPadBytes.Load()); pad > len(digits) {
+		return opencdc.Position(strings.Repeat("0", pad-len(digits)) + digits)
 	}
 	return opencdc.Position(digits)
 }

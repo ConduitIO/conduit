@@ -27,7 +27,8 @@ The error log line is `processor panicked, recovered at the processor node bound
    in the DLQ and acked at the source. With the default DLQ (threshold 0) nothing was acked and the records replay.
    Under the default DLQ the panic is fatal at once on both engines: `processor.panic` is on the closed list of
    engine-owned codes that degrade the pipeline instead of sending it through `Recovering` (#2997). The list is
-   `processor.panic` only, in `pkg/lifecycle/enginefatal`. Every other code, including
+   `processor.panic` and `processor.timeout` (a standalone processor terminated at its process timeout), in
+   `pkg/lifecycle/enginefatal`. Every other code, including
    `processor.avro_encode.registry_unavailable` and `schema.avro.limit_exceeded`, keeps today's behaviour.
    On arch v2 a batch call cannot say which record panicked, so every record of that call is nacked.
 4. `phase=open`: the pipeline did not start; no record was read.
