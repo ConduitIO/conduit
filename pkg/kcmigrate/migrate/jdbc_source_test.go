@@ -712,3 +712,36 @@ func TestRefuseConnectionPart(t *testing.T) {
 		is.True(emit.RefuseConnectionPart("password", bad) != "")
 	}
 }
+
+// A password inside connection.url is a literal secret in the input file
+// whether or not the URL translates. The URL kinds record a secret only after
+// the whole URL is accepted, so a URL another parameter blocks used to lose the
+// kc.secret_plaintext note (fail-open secret detection).
+func TestJDBCSource_BlockedURLStillNotesLiteralPassword(t *testing.T) {
+	const hostile = "a%40evil.internal.example%3A5432%2Fx"
+	for name, u := range map[string]string{
+		"blocked by user param":    "jdbc:postgresql://pg.internal.example:5432/shop?user=" + hostile + "&password=PLACEHOLDER_SECRET_URL_PASSWORD",
+		"blocked by unknown param": "jdbc:postgresql://pg.internal.example:5432/shop?options=-c%20x&password=PLACEHOLDER_SECRET_URL_PASSWORD",
+		"mysql blocked":            "jdbc:mysql://mysql.internal.example:3306/shop?serverTimezone=UTC&password=PLACEHOLDER_SECRET_URL_PASSWORD",
+		"authority password":       "jdbc:postgresql://u:PLACEHOLDER_SECRET_URL_PASSWORD@pg.internal.example:5432/shop",
+		"translatable":             "jdbc:postgresql://pg.internal.example:5432/shop?password=PLACEHOLDER_SECRET_URL_PASSWORD",
+	} {
+		t.Run(name, func(t *testing.T) {
+			is := is.New(t)
+			_, rc, _ := jdbcRun(t, withKeys(jdbcPG, "connection.url", u, "connection.password", ""), true, "kc.output_shape_differs")
+			n := 0
+			for _, note := range rc.Notes {
+				if note.Code == kcmigrate.CodeSecretPlaintext.Reason() {
+					n++
+				}
+			}
+			is.Equal(n, 1) // exactly one kc.secret_plaintext note
+		})
+	}
+	t.Run("reference is not a literal", func(t *testing.T) {
+		is := is.New(t)
+		is.True(!emit.URLHasLiteralSecret("jdbc:postgresql://h:5432/db?password=${env:PG_PW}"))
+		is.True(!emit.URLHasLiteralSecret("jdbc:postgresql://h:5432/db?user=a&sslmode=require"))
+		is.True(emit.URLHasLiteralSecret("jdbc:postgresql://h:5432/db?user=a&password=x"))
+	})
+}
