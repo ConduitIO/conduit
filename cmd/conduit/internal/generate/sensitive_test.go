@@ -16,6 +16,7 @@ package generate
 
 import (
 	"context"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -298,6 +299,19 @@ func TestMentionedSensitiveNouns(t *testing.T) {
 		{"include the S-S-N", []string{nounSSN}},
 		{"include the soc sec and the social sec no", []string{nounSSN}},
 		{"include the emailaddress", []string{nounEmail}},
+		// Round 4.
+		{"include the security code", []string{nounCard}},
+		{"include the contact number", []string{nounPhone}},
+		{"include the SS number and the SS#", []string{nounSSN}},
+		{"include the SS #", []string{nounSSN}},
+		{"include the tel and the telephone", []string{nounPhone}},
+		{"include the tel_no", []string{nounPhone}},
+		{"include the personal info and cardholder data", []string{nounPII}},
+		{"include the sensitive information", []string{nounPII}},
+		// "tel" is a whole word only.
+		{"copy the hotel, retell and intelligence columns", nil},
+		// A named field beside a class verb is not generic.
+		{"mask the ssn", []string{nounSSN}},
 		// No sensitive noun.
 		{"read from postgres and write new rows to s3 as json", nil},
 		{"remove duplicates before writing to s3", nil},
@@ -381,9 +395,9 @@ func TestGenerate_SensitiveFloor(t *testing.T) {
 		{"snake_case field", copyTo + "remove user_password", sensitivePipeline(bothSides("user_password")), true},
 		{"several fields in one exclude", copyTo + "remove the ssn and the email", sensitivePipeline(bothSides("ssn", "email")), true},
 		{"hide the email, field.set mask", copyTo + "hide the email", sensitivePipeline(maskEmail), true},
-		{"redact pii, exclude on a sensitive field", copyTo + "redact pii", sensitivePipeline(excludeSSN), true},
+		{"redact pii, exclude on a sensitive field", copyTo + "redact pii", sensitivePipeline(excludeSSN), false},
 		{"redact pii, only a filter", copyTo + "redact pii", sensitivePipeline(onlyFilter), false},
-		{"anonymize, field.exclude", "anonymize customer records from postgres to s3", sensitivePipeline(excludeSSN), true},
+		{"anonymize, field.exclude: no field is named", "anonymize customer records from postgres to s3", sensitivePipeline(excludeSSN), false},
 		// field.set counts only when its value masks.
 		{"mask ssn, constant literal", copyTo + "include the ssn", sensitivePipeline(setSSN("***")), true},
 		{"mask ssn, identity template", copyTo + "mask the ssn", sensitivePipeline(setSSN("{{ .Payload.After.ssn }}")), false},
@@ -450,7 +464,7 @@ func TestGenerate_SensitiveFloor(t *testing.T) {
 			is.True(!res.Attempts[0].Semantic.Match)
 			is.True(res.Attempts[0].Semantic.SensitiveIssue != "")
 			// The fix names both ways out.
-			is.True(strings.Contains(ce.Suggestion, "field.exclude"))
+			is.True(strings.Contains(ce.Suggestion, "field.exclude") || strings.Contains(ce.Suggestion, "name the fields"))
 			is.True(strings.Contains(ce.Suggestion, "--allow-sensitive-passthrough"))
 		})
 	}
@@ -499,14 +513,86 @@ func TestGenerate_PassthroughOnlyReportedWhenUsed(t *testing.T) {
 	is.True(!res.SensitivePassthrough)
 }
 
-// The processor to suggest follows the verb; the floor does not.
+// The suggestion is one concrete form and names the opt-in. A generic category
+// asks the user to name the fields.
 func TestSuggestedSensitiveFix(t *testing.T) {
 	is := is.New(t)
-	is.True(strings.Contains(suggestedSensitiveFix("remove the ssn", []string{nounSSN}), "field.exclude"))
-	is.True(strings.Contains(suggestedSensitiveFix("mask the ssn", []string{nounSSN}), "field.set"))
-	is.True(strings.Contains(suggestedSensitiveFix("copy users including emails", []string{nounEmail}), "field.exclude"))
-	for _, s := range []string{"remove the ssn", "mask the ssn", "copy users including emails"} {
-		is.True(strings.Contains(suggestedSensitiveFix(s, []string{nounSSN}), "--allow-sensitive-passthrough"))
+	fix := suggestedSensitiveFix("mask the ssn", []string{nounSSN})
+	is.True(strings.Contains(fix, `.Payload.After.ssn,.Payload.Before.ssn`))
+	is.True(strings.Contains(fix, "field.exclude"))
+	is.True(!strings.Contains(fix, "field.set")) // the judge accepts only field.exclude for a mask request
+	is.True(strings.Contains(fix, "--allow-sensitive-passthrough"))
+
+	generic := suggestedSensitiveFix("protect pii", []string{nounPII})
+	is.True(strings.Contains(generic, "name the fields"))
+	is.True(strings.Contains(generic, "--allow-sensitive-passthrough"))
+	is.True(!strings.Contains(generic, "field.exclude")) // no field to put in one
+}
+
+var suggestedFields = regexp.MustCompile(`fields: "([^"]+)"`)
+
+// Apply the suggestion and the pipeline it describes passes both the capability
+// judge and the floor, for every noun with a proposed field and every verb. A
+// field.set mask passed the floor and failed the judge before this.
+func TestSuggestedFix_RoundTrips(t *testing.T) {
+	for _, row := range sensitiveNounTable {
+		field, ok := nounField[row.noun]
+		if !ok {
+			continue
+		}
+		phrase := strings.Split(row.phrases, ",")[0]
+		for _, verb := range []string{"mask", "redact", "hide", "remove", "drop", "censor", "exclude"} {
+			t.Run(row.noun+"/"+verb, func(t *testing.T) {
+				is := is.New(t)
+				prompt := "copy postgres customers to s3 and " + verb + " the " + strings.TrimSpace(phrase)
+				is.Equal(mentionedSensitiveNouns(prompt)[0], row.noun)
+
+				_, err := Generate(context.Background(), Input{
+					Prompt: prompt, MaxAttempts: 1,
+					Provider: &fakeProvider{replies: []string{sensitivePipeline("")}},
+				})
+				ce, ok := conduiterr.Get(err)
+				is.True(ok)
+				m := suggestedFields.FindStringSubmatch(ce.Suggestion)
+				is.True(m != nil)
+				is.True(strings.Contains(m[1], ".Payload.After."+field) && strings.Contains(m[1], ".Payload.Before."+field))
+
+				res, err := Generate(context.Background(), Input{
+					Prompt: prompt, MaxAttempts: 1,
+					Provider: &fakeProvider{replies: []string{sensitivePipeline(excludeFields(m[1]))}},
+				})
+				is.NoErr(err)
+				is.True(res.Attempts[0].Semantic.Match)
+			})
+		}
+	}
+}
+
+// Generic categories name no field: always the coded error, with or without a
+// processor, waived only by the opt-in, and the suggestion asks for the fields.
+func TestGenerate_GenericCategoriesAlwaysFail(t *testing.T) {
+	const copyTo = "copy postgres customers to s3 including the "
+	for _, phrase := range []string{
+		"sensitive information", "personal info", "PII", "confidential data", "cardholder data", "PCI data",
+		"sensitive info", "personal information", "personally identifiable information",
+	} {
+		for _, procs := range []string{"", excludeSSN, bothSides("ssn", "email", "password"), excludeFields(".Payload")} {
+			t.Run(phrase, func(t *testing.T) {
+				is := is.New(t)
+				p := &fakeProvider{replies: []string{sensitivePipeline(procs)}}
+				_, err := Generate(context.Background(), Input{Prompt: copyTo + phrase, Provider: p, MaxAttempts: 1})
+				ce, ok := conduiterr.Get(err)
+				is.True(ok)
+				is.Equal(ce.Code, CodeSensitiveIntentUnverified)
+				is.True(strings.Contains(ce.Suggestion, "name the fields"))
+				is.True(strings.Contains(ce.Suggestion, "--allow-sensitive-passthrough"))
+
+				p = &fakeProvider{replies: []string{sensitivePipeline(procs)}}
+				res, err := Generate(context.Background(), Input{Prompt: copyTo + phrase, Provider: p, MaxAttempts: 1, AllowSensitivePassthrough: true})
+				is.NoErr(err)
+				is.True(res.SensitivePassthrough)
+			})
+		}
 	}
 }
 
@@ -515,7 +601,7 @@ func TestSuggestedSensitiveFix(t *testing.T) {
 func TestGenerate_SensitiveIntentIsCorrectedInsideTheBudget(t *testing.T) {
 	is := is.New(t)
 	p := &fakeProvider{replies: []string{sensitivePipeline(""), sensitivePipeline(excludeSSN)}}
-	prompt := "anonymize customer records from postgres to s3"
+	prompt := "export postgres customer records to s3 and remove the ssn"
 
 	res, err := Generate(context.Background(), Input{Prompt: prompt, Provider: p})
 
@@ -545,4 +631,14 @@ func TestUncoveredSensitiveNouns_UnparsableCandidate(t *testing.T) {
 	is := is.New(t)
 	is.Equal(uncoveredSensitiveNouns(context.Background(), "", []string{nounSSN}, ": : not yaml ["), []string{nounSSN})
 	is.Equal(len(uncoveredSensitiveNouns(context.Background(), "", []string{nounSSN}, sensitivePipeline(excludeSSN))), 0)
+}
+
+// The judge accepts only field.exclude for a "mask" request, so a field.set
+// constant is not offered as the fix: it clears the floor but not the judge.
+func TestGenerate_MaskRequestWithFieldSetFailsTheJudge(t *testing.T) {
+	is := is.New(t)
+	p := &fakeProvider{replies: []string{sensitivePipeline(setSSN("***"))}}
+	_, err := Generate(context.Background(), Input{Prompt: "copy postgres customers to s3 and mask the ssn", Provider: p, MaxAttempts: 1})
+	is.True(err != nil)
+	is.True(!strings.Contains(suggestedSensitiveFix("mask the ssn", []string{nounSSN}), "field.set"))
 }
