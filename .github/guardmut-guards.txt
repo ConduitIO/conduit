@@ -23,10 +23,13 @@ connector-restore-no-store-write-in-txn
 connector-source-delete-hook-marks-instance
 cutover-adopt-exact
 cutover-captured-tables-equal
+cutover-connector-name-one-segment
+cutover-delete-needs-offset-reader
 cutover-identity-recheck
 cutover-no-two-writers
 cutover-pattern-standalone
 cutover-publication-identity
+cutover-redact-unless-reference
 cutover-slot-must-be-at-c
 cutover-slot-needs-journal
 cutover-wait-passes-c

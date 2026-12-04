@@ -15,6 +15,7 @@
 package cutover
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -359,4 +360,40 @@ func TestCompilePatterns_CaseInsensitive(t *testing.T) {
 	res, err = compilePatterns(`(?-i)abc, DEF`) // the flag stays inside its own entry
 	is.NoErr(err)
 	is.True(matchAny(res, "def"))
+}
+
+// A connector name that is not one path segment is refused before Prepare
+// opens a connection: Stop and Delete put it in a request path.
+func TestPrepare_RefusesUnsafeConnectorNames(t *testing.T) {
+	for _, name := range []string{"", "..", ".", "a/b", "../x", `a\b`, "a..b", "a\nb", "a\x00b", "a\x1bb"} {
+		_, err := Prepare(context.Background(), Params{Pipeline: "p", Connector: name, PGURL: "postgres://127.0.0.1:1/x", JournalDir: t.TempDir()})
+		is.New(t).Equal(reason(err), "migrate.kafka_connect.connector_name_invalid")
+	}
+}
+
+func TestCompareCaptured(t *testing.T) {
+	tb := func(n ...string) []Table {
+		var out []Table
+		for _, x := range n {
+			out = append(out, Table{"public", x})
+		}
+		return out
+	}
+	set := func(n ...string) map[string]bool {
+		m := map[string]bool{}
+		for _, x := range n {
+			m["public."+x] = true
+		}
+		return m
+	}
+	is := is.New(t)
+	is.NoErr(compareCaptured("p", set("a", "b"), tb("a", "b")))
+	err := compareCaptured("p", set("a", "b"), tb("a")) // Debezium captures b, the computed set drops it
+	is.Equal(reason(err), "postgres.import.tables_not_captured")
+	is.True(strings.Contains(err.Error(), "public.b"))
+	err = compareCaptured("p", set("a"), tb("a", "b")) // computed b is not captured
+	is.Equal(reason(err), "postgres.import.tables_not_captured")
+	is.True(strings.Contains(err.Error(), "public.b"))
+	is.Equal(reason(compareCaptured("p", set(), tb("a"))), "postgres.import.tables_not_captured")
+	is.Equal(reason(compareCaptured("p", set("a"), nil)), "postgres.import.tables_not_captured")
 }

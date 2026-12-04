@@ -15,7 +15,11 @@
 package cutover
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/conduitio/conduit/pkg/kcmigrate/connectrest"
@@ -132,4 +136,55 @@ func TestCutoverTimeoutMessage_NamesWhatToDo(t *testing.T) {
 	is.True(strings.Contains(err.Error(), "none")) // no lsn_commit yet
 	is.True(strings.Contains(suggestion(err), "two separate transactions"))
 	is.True(strings.Contains(suggestion(err), "nothing was stopped"))
+}
+
+// Only a Kafka Connect ${provider:[path:]key} reference is kept. Anything else,
+// including a literal that merely looks like one, is a secret.
+func TestRedactConfig_OnlyStrictReferencesSurvive(t *testing.T) {
+	keep := []string{
+		"${file:/etc/secrets/db.properties:password}", "${env:DB_PASSWORD}", "${directory:/run/secrets:db-pass}",
+		"${file:pw.properties:pw}",
+	}
+	redact := []string{
+		"${actual-password}", "${password}", "${}", "${:}", "${env:}", "${env}", "${evil:x}", "${vault:secret/x}",
+		"${ENV:X}", "p${env:X}", "${env:X}p", " ${env:X}", "${env:X} ", "${env:A}${env:B}", "${env:a:b:c}",
+		"${env:a b}", "${env:a}}", "${env:a${env:b}}", "$${env:X}", "${file:/p:k}x", "${env:a\nb}", "hunter2$",
+		"${file:../../etc/passwd:" + strings.Repeat("a", 3) + "}x",
+	}
+	for _, v := range keep {
+		got := redactConfig(map[string]string{"database.password": v})
+		is.New(t).Equal(got["database.password"], v)
+	}
+	for _, v := range redact {
+		got := redactConfig(map[string]string{"database.password": v, "x.secret": v, "ssl.key.password": v})
+		for k, g := range got {
+			if g != secretRedacted {
+				t.Errorf("%s=%q was kept as %q", k, v, g)
+			}
+		}
+	}
+}
+
+// Invariant 3: a delete-style stop reached on a resume (the journal says
+// "delete"; this run has no way to read the offset after it) is refused before
+// the worker is asked anything, let alone told to delete the connector.
+func TestStopDebezium_DeleteNeedsTheTopicReader_OnResume(t *testing.T) {
+	var reqs atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqs.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	cl, err := connectrest.New(srv.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	is := is.New(t)
+	j := &Journal{Pipeline: "p", Step: StepStopping, Debezium: JournalDebezium{Connector: "c", StopMethod: stopMethodDelete}}
+	p := &Prepared{Journal: j, params: Params{Pipeline: "p", Connector: "c", JournalDir: t.TempDir()}}
+	_, err = p.stopDebezium(context.Background(), DebeziumParams{Connect: cl, StopConnector: true})
+	is.Equal(reason(err), "migrate.kafka_connect.offsets_unreachable")
+	is.True(strings.Contains(err.Error(), "deleting"))
+	is.Equal(reqs.Load(), int32(0))
+	is.Equal(j.Step, StepStopping)
 }

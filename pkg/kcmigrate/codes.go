@@ -184,6 +184,10 @@ var (
 	// cutover (another pipeline, another database, a format this version does
 	// not know). It is never repaired by guessing.
 	CodeJournalInvalid = conduiterr.Register("migrate.kafka_connect.journal_invalid", codes.FailedPrecondition)
+	// CodeConnectorNameInvalid: the connector name cannot be put in a Kafka
+	// Connect request path safely (a "/", "..", a control character, or empty).
+	// Nothing is sent: the name must not depend on how a worker normalises paths.
+	CodeConnectorNameInvalid = conduiterr.Register("migrate.kafka_connect.connector_name_invalid", codes.InvalidArgument)
 	// CodePostgresUnreachable: the source database could not be read.
 	CodePostgresUnreachable = conduiterr.Register("migrate.kafka_connect.postgres_unreachable", codes.Unavailable)
 

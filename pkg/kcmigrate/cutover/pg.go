@@ -361,6 +361,12 @@ func CheckCapturedTables(ctx context.Context, q Querier, publication string, com
 	if err := rows.Err(); err != nil {
 		return pgErr("cannot read Debezium's publication", err)
 	}
+	return compareCaptured(publication, captured, computed)
+}
+
+// compareCaptured is CheckCapturedTables' decision on the two sets, apart from
+// the catalog reads so a unit test can drive it. captured is consumed.
+func compareCaptured(publication string, captured map[string]bool, computed []Table) error {
 	var missing []string // captured by Debezium, not computed: the loss direction
 	var extra []string   // computed, not captured
 	for _, t := range computed {
@@ -372,16 +378,18 @@ func CheckCapturedTables(ctx context.Context, q Querier, publication string, com
 	for n := range captured {
 		missing = append(missing, n)
 	}
-	if len(missing) == 0 && len(extra) == 0 {
-		return nil
-	}
 	slices.Sort(missing)
 	slices.Sort(extra)
-	ce := conduiterr.New(kcmigrate.CodeTablesNotCapturedPG, fmt.Sprintf(
-		"the tables computed from the connector's filters differ from the tables Debezium captures (its publication %q): captured but not computed %s, computed but not captured %s",
-		publication, display(strings.Join(missing, ", ")), display(strings.Join(extra, ", "))))
-	ce.Suggestion = "Nothing was changed. Report this: the filter evaluation disagrees with Debezium; list the tables explicitly with --tables."
-	return ce
+	// Invariant 3: publishing a set other than the captured one drops a table.
+	// guard: cutover-captured-tables-equal tests=^TestCompareCaptured$
+	if len(missing) != 0 || len(extra) != 0 {
+		ce := conduiterr.New(kcmigrate.CodeTablesNotCapturedPG, fmt.Sprintf(
+			"the tables computed from the connector's filters differ from the tables Debezium captures (its publication %q): captured but not computed %s, computed but not captured %s",
+			publication, display(strings.Join(missing, ", ")), display(strings.Join(extra, ", "))))
+		ce.Suggestion = "Nothing was changed. Report this: the filter evaluation disagrees with Debezium; list the tables explicitly with --tables."
+		return ce
+	}
+	return nil
 }
 
 func compilePatterns(list string) ([]*regexp.Regexp, error) {

@@ -24,6 +24,7 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/kcmigrate"
+	"github.com/conduitio/conduit/pkg/kcmigrate/connectrest"
 	"github.com/jackc/pglogrepl"
 	"github.com/jackc/pgx/v5"
 )
@@ -101,6 +102,12 @@ var testHookAfterPreflight func()
 func Prepare(ctx context.Context, p Params) (_ *Prepared, err error) {
 	if p.SlotCreateTimeout == 0 {
 		p.SlotCreateTimeout = DefaultSlotCreateTimeout
+	}
+	// Invariant 3: refused before any connection or lock. Stop and Delete would
+	// send the name in a request path; it must not climb out of /connectors.
+	// guard: cutover-connector-name-one-segment tests=^TestPrepare_RefusesUnsafeConnectorNames$
+	if err := connectrest.CheckName(p.Connector); err != nil {
+		return nil, err
 	}
 	if p.ConduitSlot == p.DebeziumSlot {
 		ce := conduiterr.New(kcmigrate.CodeSlotUnowned, fmt.Sprintf("Conduit's slot %q is Debezium's slot; reusing it is not supported by the fresh strategy", p.ConduitSlot))
@@ -205,8 +212,8 @@ func serverPreflight(ctx context.Context, q *pgx.Conn, p Params) (ServerInfo, er
 			return si, ce
 		}
 	}
-	// Invariant 3: the computed set must be the set Debezium captures.
-	// guard: cutover-captured-tables-equal tests=^TestPrepare_CapturedTablesMustEqualDebeziumsFilteredPublication$
+	// Invariant 3: the computed set must be the set Debezium captures
+	// (compareCaptured holds the guard; TestPrepare_CapturedTables... holds this call).
 	if p.DebeziumPublication != "" {
 		if err := CheckCapturedTables(ctx, q, p.DebeziumPublication, p.Tables); err != nil {
 			return si, err

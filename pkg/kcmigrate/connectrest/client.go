@@ -37,7 +37,10 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
+	"strings"
 	"time"
+	"unicode"
 
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
@@ -83,6 +86,13 @@ func (c *Client) Redacted() string { return c.base.Redacted() }
 // empty) and returns the status and the bounded body. The name is escaped once:
 // Path holds the decoded name and RawPath the encoded one.
 func (c *Client) do(ctx context.Context, method, name, suffix string) (int, []byte, error) {
+	// Invariant 3: a destructive call goes only to the connector named. The
+	// cutover repeats this check in Prepare, where guardmut covers it.
+	if name != "" {
+		if err := CheckName(name); err != nil {
+			return 0, nil, nameError{err}
+		}
+	}
 	ref := *c.base
 	if name == "" {
 		ref.Path = c.base.Path + "/"
@@ -110,7 +120,41 @@ func (c *Client) do(ctx context.Context, method, name, suffix string) (int, []by
 	return resp.StatusCode, b, nil
 }
 
+// CheckName refuses a connector name that does not stay one path segment under
+// every normaliser: a "/" or a backslash, a "." or ".." element (url.PathEscape
+// leaves dots alone, and whether a worker's Jetty resolves them is not ours to
+// rely on), any control character, or nothing at all. Stop and Delete go
+// through do, so a name that climbs out of /connectors never reaches the wire.
+func CheckName(name string) error {
+	bad := name == "" || strings.ContainsAny(name, `/\`) || strings.Contains(name, "..") || name == "." ||
+		strings.ContainsFunc(name, func(r rune) bool { return unicode.IsControl(r) || r == 0x2028 || r == 0x2029 })
+	if !bad {
+		return nil
+	}
+	ce := conduiterr.New(kcmigrate.CodeConnectorNameInvalid, fmt.Sprintf("the connector name %s cannot be sent to Kafka Connect: it has a path separator, a \"..\" or a control character", quote(name)))
+	ce.Suggestion = "check the connector name; nothing was sent to the worker"
+	return ce
+}
+
+// nameError marks the coded refusal of an unsafe name on its way out of do, so
+// fail does not re-wrap it as a worker that could not be reached.
+type nameError struct{ error }
+
+func (e nameError) Unwrap() error { return e.error }
+
+func quote(s string) string {
+	r := []rune(s)
+	if len(r) > 64 {
+		return strconv.Quote(string(r[:64])) + "…"
+	}
+	return strconv.Quote(s)
+}
+
 func (c *Client) fail(op string, err error) error {
+	var ne nameError
+	if cerrors.As(err, &ne) { // already coded (an unsafe connector name): keep its code
+		return ne.error
+	}
 	return unreachable(fmt.Sprintf("Kafka Connect %s: %v", op, err), "check --connect-url and that the worker is up")
 }
 

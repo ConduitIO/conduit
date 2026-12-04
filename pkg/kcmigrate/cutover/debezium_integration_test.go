@@ -410,6 +410,134 @@ func TestContinue_ResumesAtStopping(t *testing.T) {
 	}
 }
 
+// Invariant 3: a delete-style stop needs a way to read the final offset after
+// the delete, and the check is made on every path to the delete. A run resumed at
+// stopping, with a journal that says "delete" and without --offsets-from topic,
+// used to call Delete anyway and fail at the REST read, with the connector gone.
+// Now it refuses, and the connector is untouched and still running.
+func TestContinue_ResumedAtStopping_DeleteNeedsTheTopicReader(t *testing.T) {
+	e := newDenv(t)
+	is := is.New(t)
+	ctx := context.Background()
+	stop := e.commits()
+	defer stop()
+	p := e.mustPrepare()
+	_, err := p.Continue(ctx, e.dparams())
+	is.NoErr(err)
+	stop()
+	j := *p.Journal
+	p.Close(ctx)
+
+	// A journal a worker older than Kafka 3.5 would have left at stopping, and
+	// a connector that is running (nothing was deleted yet).
+	j.Step, j.Debezium.Stop, j.Debezium.StopMethod = StepStopping, nil, stopMethodDelete
+	is.NoErr(j.Write(e.dir))
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPut, e.curl+"/connectors/"+e.id+"/resume", nil)
+	resp, err := http.DefaultClient.Do(req)
+	is.NoErr(err)
+	resp.Body.Close()
+	e.waitRunning()
+
+	p2 := e.mustPrepare()
+	defer p2.Close(ctx)
+	_, err = p2.Continue(ctx, e.dparams()) // ReadFinalOffset is nil: no --offsets-from topic
+	is.Equal(reason(err), "migrate.kafka_connect.offsets_unreachable")
+	is.True(strings.Contains(err.Error(), "deleting"))
+	st, found, serr := e.connect.Status(ctx, e.id)
+	is.NoErr(serr)
+	is.True(found)                // not deleted
+	is.Equal(st.State, "RUNNING") // not stopped either
+	j2, err := ReadJournal(e.dir, e.p.Pipeline)
+	is.NoErr(err)
+	is.Equal(j2.Step, StepStopping) // the journal did not move
+}
+
+// ResolveTables must select what Debezium captures. The expected set is not
+// written down here: a real Debezium 3.2 connector in filtered mode is given
+// each list and the tables in its publication are compared with ResolveTables.
+// With a mixed-case list the old case-sensitive match returned one table where
+// Debezium captured two. CheckCapturedTables accepts the same pairs.
+func TestResolveTables_AgreesWithARealDebezium(t *testing.T) {
+	e := newDenv(t)
+	ctx := context.Background()
+	mixed, other := "Mx_"+e.id, e.id+"_items"
+	e.exec(`CREATE TABLE public."` + mixed + `" (id int primary key)`)
+	e.exec(`CREATE TABLE public.` + other + ` (id int primary key)`)
+	e.exec(`CREATE SCHEMA "Sc_` + e.id + `"`)
+	e.exec(`CREATE TABLE "Sc_` + e.id + `".t (id int primary key)`)
+	t.Cleanup(func() {
+		_, _ = e.admin.Exec(ctx, `DROP TABLE IF EXISTS public."`+mixed+`", public.`+other)
+		_, _ = e.admin.Exec(ctx, `DROP SCHEMA IF EXISTS "Sc_`+e.id+`" CASCADE`)
+	})
+	for i, tc := range []TableFilter{
+		{TableInclude: "PUBLIC." + strings.ToUpper(mixed) + ",public." + strings.ToUpper(other)},
+		{TableInclude: "public." + strings.ToLower(mixed) + "|public\\." + e.id + "_.*"},
+		{TableInclude: " sc_" + e.id + "\\.T , PUBLIC\\." + strings.ToUpper(other) + " ,"},
+		{SchemaInclude: "SC_" + e.id},
+		{SchemaInclude: "public", TableInclude: "public\\.(" + mixed + "|" + other + ")"},
+		{TableExclude: "(?i)public\\." + e.id + "_orders|sc_" + e.id + ".*|public\\.mx_" + e.id},
+	} {
+		name := fmt.Sprintf("%s_%d", e.id, i)
+		cfg := map[string]string{
+			"connector.class":   "io.debezium.connector.postgresql.PostgresConnector",
+			"database.hostname": "pg", "database.port": "5432", "database.user": "postgres", "database.password": "postgres",
+			"database.dbname": "inventory", "topic.prefix": name, "plugin.name": "pgoutput",
+			"slot.name": name + "_s", "publication.name": name + "_p", "publication.autocreate.mode": "filtered",
+			"snapshot.mode": "no_data", "tasks.max": "1",
+		}
+		for k, v := range map[string]string{
+			"schema.include.list": tc.SchemaInclude, "schema.exclude.list": tc.SchemaExclude,
+			"table.include.list": tc.TableInclude, "table.exclude.list": tc.TableExclude,
+		} {
+			if v != "" {
+				cfg[k] = v
+			}
+		}
+		e.post("/connectors", map[string]any{"name": name, "config": cfg}, http.StatusCreated)
+		t.Cleanup(func() {
+			_ = e.connect.Delete(ctx, name)
+			for i := 0; i < 100; i++ {
+				if _, err := e.admin.Exec(ctx, "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = $1", name+"_s"); err == nil {
+					break
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+			_, _ = e.admin.Exec(ctx, "DROP PUBLICATION IF EXISTS "+name+"_p")
+		})
+		var captured []Table
+		deadline := time.Now().Add(60 * time.Second)
+		for time.Now().Before(deadline) {
+			rows, err := e.admin.Query(ctx, "SELECT schemaname, tablename FROM pg_publication_tables WHERE pubname = $1 ORDER BY 1, 2", name+"_p")
+			if err != nil {
+				t.Fatal(err)
+			}
+			captured = nil
+			for rows.Next() {
+				var tb Table
+				if err := rows.Scan(&tb.Schema, &tb.Name); err != nil {
+					t.Fatal(err)
+				}
+				captured = append(captured, tb)
+			}
+			rows.Close()
+			if len(captured) > 0 {
+				break
+			}
+			time.Sleep(300 * time.Millisecond)
+		}
+		t.Run(fmt.Sprintf("%+v", tc), func(t *testing.T) {
+			is := is.New(t)
+			is.True(len(captured) > 0) // Debezium created its filtered publication
+			got, err := ResolveTables(ctx, e.admin, tc)
+			is.NoErr(err)
+			// Debezium's filter sees every table in the database; ours does too.
+			// Compare only the tables of this test and the pre-existing ones alike.
+			is.Equal(got, captured)
+			is.NoErr(CheckCapturedTables(ctx, e.admin, name+"_p", got))
+		})
+	}
+}
+
 // TestHelperContinue is the child of the crash test.
 func TestHelperContinue(t *testing.T) {
 	raw := os.Getenv("CUTOVER_CHILD_PARAMS")

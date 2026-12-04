@@ -17,6 +17,7 @@ package cutover
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -300,12 +301,19 @@ func identityMismatch(why string) error {
 }
 
 // secretRedacted replaces secret-typed values of a connector config with a
-// placeholder; a config-provider reference stays, it holds no secret.
+// placeholder.
 const secretRedacted = "<redacted>"
 
+// redactConfig redacts every secret-typed key whose value is not a Kafka Connect
+// config-provider reference. An unrecognised value is redacted: a wrong guess
+// that a literal is a reference writes the secret to disk (a password of
+// ${actual-password} is a literal, to Kafka Connect too, because it names no
+// provider).
 func redactConfig(cfg map[string]string) map[string]string {
 	out := make(map[string]string, len(cfg))
 	for k, v := range cfg {
+		// Exposure: a secret never reaches the journal (CLAUDE.md, October 2026 incidents).
+		// guard: cutover-redact-unless-reference tests=^TestRedactConfig
 		if kcmigrate.IsSecretKey(k) && v != "" && !isReference(v) {
 			v = secretRedacted
 		}
@@ -314,10 +322,14 @@ func redactConfig(cfg map[string]string) map[string]string {
 	return out
 }
 
-func isReference(v string) bool {
-	v = strings.TrimSpace(v)
-	return strings.HasPrefix(v, "${") && strings.HasSuffix(v, "}")
-}
+// referencePattern is Kafka Connect's ${provider:[path:]key} and nothing wider:
+// the whole value, one of the providers Kafka ships (FileConfigProvider,
+// DirectoryConfigProvider, EnvVarConfigProvider), and path and key made of
+// characters that name a file, a variable or a property. No whitespace, no
+// second reference, no text around it, no further colons.
+var referencePattern = regexp.MustCompile(`^\$\{(?:file|directory|env):(?:[A-Za-z0-9_./~@+-]+:)?[A-Za-z0-9_./~@+-]+\}$`)
+
+func isReference(v string) bool { return referencePattern.MatchString(v) }
 
 // saveConfig records the connector's config before anything is stopped, after
 // the caller's check on it. The journal's copy is redacted; the CLI never
@@ -352,9 +364,7 @@ func (p *Prepared) stopDebezium(ctx context.Context, d DebeziumParams) (*Observe
 		if method == stopMethodDelete && d.ReadFinalOffset == nil {
 			// Before the delete, not after: a deleted connector's offsets are not
 			// served over REST, so the topic reader must exist first.
-			ce := conduiterr.New(kcmigrate.CodeOffsetsUnreachable, fmt.Sprintf("the worker is Kafka %s, which stops a connector by deleting it, and a deleted connector's offsets are not served over REST", v))
-			ce.Suggestion = "pass --offsets-from topic (with --bootstrap-servers) so the final offset can be read after the delete. Nothing was stopped"
-			return nil, ce
+			return nil, deleteNeedsTopicReader(v)
 		}
 		j.Debezium.StopMethod = method
 		j.Step = StepStopping
@@ -363,6 +373,16 @@ func (p *Prepared) stopDebezium(ctx context.Context, d DebeziumParams) (*Observe
 		}
 	}
 	deleted := j.Debezium.StopMethod == stopMethodDelete
+	// Invariant 3: the check above runs once, on the config_saved transition. A
+	// run resumed at stopping, or one whose flags changed since the journal
+	// recorded "delete", reaches the Delete without it, and a deleted
+	// connector's final offset is not served over REST: the connector would be
+	// gone and the offset unreadable. So it is repeated here, on every path, before
+	// the connector is touched.
+	// guard: cutover-delete-needs-offset-reader tests=^TestStopDebezium_DeleteNeedsTheTopicReader_OnResume$
+	if deleted && d.ReadFinalOffset == nil {
+		return nil, deleteNeedsTopicReader("")
+	}
 	st, found, err := d.Connect.Status(ctx, pp.Connector)
 	if err != nil {
 		return nil, err
@@ -374,6 +394,18 @@ func (p *Prepared) stopDebezium(ctx context.Context, d DebeziumParams) (*Observe
 		}
 	}
 	return p.observeStopped(ctx, d)
+}
+
+// deleteNeedsTopicReader is the refusal for a delete-style stop without a way
+// to read the final offset. Nothing has been stopped when it is returned.
+func deleteNeedsTopicReader(kafkaVersion string) error {
+	why := "this connector is stopped by deleting it (the worker is older than Kafka 3.5), and a deleted connector's offsets are not served over REST"
+	if kafkaVersion != "" {
+		why = fmt.Sprintf("the worker is Kafka %s, which stops a connector by deleting it, and a deleted connector's offsets are not served over REST", kafkaVersion)
+	}
+	ce := conduiterr.New(kcmigrate.CodeOffsetsUnreachable, why)
+	ce.Suggestion = "pass --offsets-from topic (with --bootstrap-servers) so the final offset can be read after the delete. Nothing was stopped"
+	return ce
 }
 
 // issueStop stops the connector and waits until it has. A connector that is
