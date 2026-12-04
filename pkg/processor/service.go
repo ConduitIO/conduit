@@ -103,6 +103,26 @@ func (s *Service) resolveEgressPolicy(i *Instance) (egress.Policy, error) {
 	return effective, nil
 }
 
+// discard tears down a processor that was built and is being dropped before it
+// was handed to a pipeline. Nothing owns a plugin between NewProcessor and a
+// successful Open, and a standalone (WASM) processor holds a guest goroutine
+// parked in its command loop until it is torn down, so dropping it leaks that
+// goroutine for the life of the process (#2998). Best effort and bounded: the
+// build error the caller is about to return is the one that matters.
+func (s *Service) discard(ctx context.Context, id string, p sdk.Processor) {
+	// ctx may already be done (that is often why the build failed); the guest
+	// still has to be stopped.
+	tctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), discardTimeout)
+	defer cancel()
+	if err := p.Teardown(tctx); err != nil {
+		s.logger.Warn(ctx).Err(err).Str(log.ProcessorIDField, id).Msg("could not tear down a processor that was built but not used")
+	}
+}
+
+// discardTimeout bounds discard. A standalone processor's own Teardown is
+// bounded well inside this.
+const discardTimeout = 30 * time.Second
+
 // Init fetches instances from the store.
 func (s *Service) Init(ctx context.Context) error {
 	s.logger.Debug(ctx).Msg("initializing processors")
@@ -180,6 +200,7 @@ func (s *Service) MakeRunnableProcessor(ctx context.Context, i *Instance) (*Runn
 	}
 	cond, err := newProcessorCondition(i.Condition)
 	if err != nil {
+		s.discard(ctx, i.ID, p)
 		i.running.Store(false)
 		return nil, cerrors.Errorf("invalid condition: %w", err)
 	}
@@ -211,6 +232,7 @@ func (s *Service) MakeRunnableProcessorForReconfigure(ctx context.Context, i *In
 	}
 	cond, err := newProcessorCondition(i.Condition)
 	if err != nil {
+		s.discard(ctx, i.ID, p)
 		return nil, cerrors.Errorf("invalid condition: %w", err)
 	}
 	rp := newRunnableProcessor(p, cond, i)

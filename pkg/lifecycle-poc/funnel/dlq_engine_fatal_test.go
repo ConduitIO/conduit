@@ -62,6 +62,9 @@ func TestWorker_DefaultDLQ_EngineFatalCodes(t *testing.T) {
 		{"processor.panic", func() Processor {
 			return &panickingProcessor{panicIn: map[string]bool{panicguard.PhaseProcess: true}}
 		}, true},
+		// #2998: a terminated guest is as unknown as a panicked one, so the
+		// default DLQ must degrade the pipeline, not loop it in Recovering.
+		{"processor.timeout", func() Processor { return &timingOutProcessor{} }, true},
 		{"schema.avro.limit_exceeded stays non-fatal", func() Processor {
 			return errorRecordProcessor{schemaregistry.ClassifyDecodeError(cerrors.New("Config.MaxSliceAllocSize"))}
 		}, false},

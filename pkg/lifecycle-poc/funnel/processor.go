@@ -40,10 +40,11 @@ type ProcessorTask struct {
 
 	metrics ProcessorMetrics
 
-	// panicked is set when the processor panicked in Process (#3474). Its state
-	// is unknown from then on, so Do refuses to call it again. The task is built
-	// per pipeline run, so a restart gets a fresh processor and a clear flag.
-	panicked atomic.Bool
+	// unusable holds the code of the failure that made the processor unusable:
+	// a panic in Process (#3474) or a standalone guest that timed out (#2998).
+	// Its state is unknown from then on, so Do refuses to call it again. The task
+	// is built per pipeline run, so a restart gets a fresh processor and no code.
+	unusable atomic.Pointer[conduiterr.Code]
 }
 
 type Processor interface {
@@ -137,12 +138,16 @@ func (t *ProcessorTask) Do(ctx context.Context, b *Batch) error {
 	// none is acked unprocessed. Fatal, so the pipeline degrades instead of
 	// recovering in a loop (#2997).
 	// guard: funnel-processor-panicked-refuses-more-records tests=^TestProcessorTask_Do_Panic
-	if t.panicked.Load() {
-		ce := conduiterr.New(panicguard.CodeProcessorPanic, fmt.Sprintf(
-			"processor %q panicked on an earlier batch and its state is unknown; "+
-				"refusing to process %d more record(s)", t.id, len(b.ActiveRecords())))
+	if code := t.unusable.Load(); code != nil {
+		what, doc := "panicked", "processor-panic.md"
+		if *code == panicguard.CodeProcessorTimeout {
+			what, doc = "timed out", "processor-timeout.md"
+		}
+		ce := conduiterr.New(*code, fmt.Sprintf(
+			"processor %q %s on an earlier batch and its state is unknown; "+
+				"refusing to process %d more record(s)", t.id, what, len(b.ActiveRecords())))
 		ce.Suggestion = "restart the pipeline to get a fresh processor. No record in this batch was " +
-			"acked, so it is redelivered. See docs/operations/processor-panic.md"
+			"acked, so it is redelivered. See docs/operations/" + doc
 		return cerrors.FatalError(ce)
 	}
 
@@ -152,13 +157,20 @@ func (t *ProcessorTask) Do(ctx context.Context, b *Batch) error {
 	panicErr := panicguard.Call(ctx, t.logger, t.id, panicguard.PhaseProcess, func() {
 		recsOut = t.processor.Process(ctx, recsIn)
 	})
+	// A processor that gave up on the call (a standalone guest that hit its
+	// process timeout, #2998) says so in error records and is as unusable as one
+	// that panicked: handle it by the same branch below.
+	// guard: funnel-processor-unusable-result-degrades tests=^TestProcessorTask_Do_Timeout
+	if panicErr == nil {
+		panicErr = panicguard.UnusableResult(recsOut)
+	}
 	// Invariant 1/3: the processor did not process these records, so nack every
 	// one of them with the coded error and let the DLQ policy decide; never ack
 	// them and never drop them. A batch call cannot say which record panicked,
 	// so the whole call is nacked. The next Do call degrades the pipeline.
 	// guard: funnel-processor-panic-nacks-batch tests=^TestProcessorTask_Do_Panic
 	if panicErr != nil {
-		t.panicked.Store(true)
+		t.markUnusable(panicErr)
 		recsOut = make([]sdk.ProcessedRecord, 0, len(recsIn))
 		for range recsIn {
 			recsOut = append(recsOut, sdk.ErrorRecord{Error: panicErr})
@@ -284,4 +296,15 @@ func (t *ProcessorTask) isSameType(a, b sdk.ProcessedRecord) bool {
 	default:
 		return false
 	}
+}
+
+// markUnusable records that the processor must not be called again. Fail
+// closed: an error without a code is still a reason to stop, so it is recorded
+// as a panic rather than skipped.
+func (t *ProcessorTask) markUnusable(err error) {
+	code := panicguard.CodeProcessorPanic
+	if ce, ok := conduiterr.Get(err); ok {
+		code = ce.Code
+	}
+	t.unusable.Store(&code)
 }
