@@ -1016,8 +1016,8 @@ func (a *applier) emit() {
 				}
 				excluded[side][exCond] = true
 				a.append(Emitted{
-					ID: uniq(processorIDPrefix + "schema-" + string(side)), Plugin: "field.exclude",
-					Condition: exCond, Settings: map[string]string{"fields": schemaFields(side)},
+					ID: uniq(processorIDPrefix + "schema-" + string(side)), Plugin: pluginFieldExclude,
+					Condition: exCond, Settings: map[string]string{settingFields: schemaFields(side)},
 				})
 			}
 			l.emitted = append(l.emitted, a.append(Emitted{ID: uniq(id), Plugin: p.Plugin, Condition: cond, Settings: p.Settings}))

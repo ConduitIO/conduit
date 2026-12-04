@@ -155,7 +155,8 @@ type Registry struct {
 }
 
 // Builtin returns the translators this version ships: Filter, the
-// predicates and RegexRouter (design B4a). A translator is added together
+// predicates, RegexRouter (design B4a), ReplaceField, ExtractField and
+// ExtractNewRecordState (B4b), and InsertField, ValueToKey and HoistField (B5). A translator is added together
 // with the Kafka Connect oracle output that proves it exact (design, "Tests";
 // tests/migrate/smt-oracle/replay/translators_test.go refuses to let a class
 // be translated without its diff), so every other SMT class is refused with
@@ -168,6 +169,9 @@ func Builtin() *Registry {
 			classReplaceField:          translateReplaceField,
 			classExtractField:          translateExtractField,
 			classExtractNewRecordState: translateExtractNewRecordState,
+			classInsertField:           translateInsertField,
+			classValueToKey:            translateValueToKey,
+			classHoistField:            translateHoistField,
 		},
 		Predicates: map[string]PredicateTranslator{
 			classTopicNameMatches:  translateTopicNameMatches,
@@ -194,7 +198,7 @@ const (
 func (s Side) Field() string {
 	switch s {
 	case SideKey:
-		return ".Key"
+		return refKey
 	case SideValue:
 		return AfterImage
 	case SideNone:
