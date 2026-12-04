@@ -767,7 +767,11 @@ func (ct chainTranslator) env(plan *emit.Plan, path string, offset int, ds, work
 	keyConv, valueConv := effectiveConverter(ds, worker, "key"), effectiveConverter(ds, worker, "value")
 	env.KeySchema, env.ValueSchema = keyConv.carriesSchema(), valueConv.carriesSchema()
 	if topicSide, topicSetting := ct.topicSetting(plan); topicSetting != "" {
-		env.Topic, _ = plan.Setting(topicSide, topicSetting)
+		// The setting is file text; a topic that is a variable is unknown
+		// here, and topic-reading SMTs refuse an unknown topic.
+		if written, ok := plan.Setting(topicSide, topicSetting); ok {
+			env.Topic, _ = emit.LiteralText(written)
+		}
 	}
 	switch {
 	case source && env.Source == postgresPlugin && !plan.OpaqueSourceShape():
