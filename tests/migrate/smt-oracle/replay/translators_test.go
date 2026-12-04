@@ -133,10 +133,15 @@ var (
 // renames that swap, envelope-position reshapes, and the unwrap with its
 // option left at the default.
 var debeziumRuns = map[string]map[string]bool{
-	"pg-unwrap":   {"defaults-enrs-null-false": true},
-	"pg-envelope": {"extract-after": true},
+	"pg-unwrap": {"defaults-enrs-null-false": true},
+	"pg-envelope": {
+		"extract-after": true, "value-to-key-after-unwrap-name": true,
+	},
 	"pg-reshape": {
 		"exclude": true, "rename-defaulted-column-false": true,
+		"hoist": true, "insert-static-new": true, "insert-static-onto-existing": true,
+		"insert-static-onto-defaulted-existing": true, "insert-topic": true,
+		"value-to-key": true, "value-to-key-two-fields": true,
 		"regexrouter-alternation": true, "regexrouter-lazy": true, "regexrouter-table-to-topic": true,
 	},
 }
@@ -151,6 +156,7 @@ var sameChainAs = map[string][2]string{
 	"pg-sink-default-converter/defaults-enrs-null-false": {"pg-unwrap", "defaults-enrs-null-false"},
 	"pg-sink-default-converter/exclude":                  {"pg-reshape", "exclude"},
 	"pg-sink-default-converter/rename-defaulted-column":  {"pg-reshape", "rename-defaulted-column-false"},
+	"pg-sink-default-converter/hoist":                    {"pg-reshape", "hoist"},
 }
 
 // classExpectation says, per connector class, which verified chains are

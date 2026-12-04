@@ -1,0 +1,41 @@
+version: "2.2"
+pipelines:
+  - id: orders-cdc
+    status: stopped
+    description: Migrated from Kafka Connect connector "orders-cdc" (io.debezium.connector.postgresql.PostgresConnector) by conduit <VERSION>; report sha256:<REPORT_SHA256>
+    connectors:
+      - id: source
+        type: source
+        plugin: builtin:postgres
+        settings:
+          tables: orders,customers
+          url: host=postgres.internal.example port=5432 user=postgres password=${KC_ORDERS_CDC_DATABASE_PASSWORD} dbname=orders search_path=public
+        processors:
+          - id: smt-k-1
+            plugin: error
+            condition: '{{ not (ne (printf "%T" .Payload.After) "<nil>") }}'
+            settings:
+              message: 'transform k (ValueToKey): the value is null, which Kafka Connect fails (only Struct values are supported)'
+          - id: smt-schema-key
+            plugin: field.exclude
+            settings:
+              fields: .Metadata["opencdc.key.schema.subject"],.Metadata["opencdc.key.schema.version"]
+          - id: smt-k-2
+            plugin: field.exclude
+            settings:
+              fields: .Key
+          - id: smt-k-3
+            plugin: field.set
+            settings:
+              field: .Key.id
+              from: .Payload.After.id
+          - id: smt-k-4
+            plugin: field.set
+            settings:
+              field: .Key.customer_id
+              from: .Payload.After.customer_id
+      - id: destination
+        type: destination
+        plugin: builtin:kafka
+        settings:
+          servers: ${KC_ORDERS_CDC_DESTINATION_SERVERS}

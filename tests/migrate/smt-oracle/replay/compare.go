@@ -247,6 +247,11 @@ type Options struct {
 	// unchanged TOASTed column as the column being absent, which is how
 	// Conduit reports it.
 	ToastAbsent bool
+	// Wrapper names the one top-level field that holds the row after a
+	// HoistField: the options above apply to the columns inside it, not to
+	// the top level (which holds only the wrapper). It changes where the
+	// columns are looked for, never what is normalized.
+	Wrapper string
 	// ErrorMatch declares which Conduit error corresponds to which Kafka
 	// Connect exception. A record both sides fail is only "the same" when an
 	// entry matches the Kafka Connect failure and its Conduit text appears in
@@ -260,6 +265,22 @@ func (o Options) Normalize(v any) (any, error) {
 	m, ok := v.(map[string]any)
 	if !ok {
 		return v, nil
+	}
+	if o.Wrapper != "" {
+		inner := o
+		inner.Wrapper = ""
+		out := make(map[string]any, len(m))
+		for k, e := range m {
+			if k == o.Wrapper {
+				n, err := inner.Normalize(e)
+				if err != nil {
+					return nil, fmt.Errorf("field %q: %w", k, err)
+				}
+				e = n
+			}
+			out[k] = e
+		}
+		return out, nil
 	}
 	out := make(map[string]any, len(m))
 	for k, e := range m {
