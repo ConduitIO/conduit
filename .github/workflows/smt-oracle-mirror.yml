@@ -1,0 +1,56 @@
+name: smt oracle image mirror
+
+# Copies the four images the SMT oracle pins (tests/migrate/smt-oracle/capture.sh)
+# to ghcr.io/conduitio/mirror/*, keeping each manifest-list digest, so a registry
+# garbage-collecting an old digest (quay.io/debezium/postgres did, 2026-11-12, #3355)
+# cannot break the nightly again. Manual only: run it once, then point capture.sh
+# at the mirror (see "If an image disappears" in tests/migrate/smt-oracle/README.md).
+# The digests are read from capture.sh, so a bump there is mirrored by re-running this.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mirror:
+    name: mirror pinned images
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Log in to ghcr.io
+        uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Copy the pinned manifest lists
+        run: |
+          set -euo pipefail
+          pin() { sed -n "s/^$1=\${$1:-\([^}]*\)}.*/\1/p" tests/migrate/smt-oracle/capture.sh; }
+          mirror() { # name, source ref
+            src=$2; digest=${src##*@}
+            [[ $digest == sha256:* ]] || { echo "no digest in $src" >&2; exit 1; }
+            dst=ghcr.io/conduitio/mirror/$1
+            # Same manifest list in, same digest out; a mismatch means the copy is not the pin.
+            docker buildx imagetools create --tag "$dst:${digest#sha256:}" "$src"
+            got=$(docker buildx imagetools inspect "$dst:${digest#sha256:}" --format '{{json .Manifest.Digest}}' | tr -d '"')
+            [[ $got == "$digest" ]] || { echo "digest mismatch for $1: want $digest got $got" >&2; exit 1; }
+            echo "$1 $digest ok"
+          }
+          mirror kafka "$(pin KAFKA_IMAGE)"
+          mirror temurin "$(pin JDK_IMAGE)"
+          mirror debezium-connect "$(pin DEBEZIUM_IMAGE)"
+          mirror debezium-postgres "$(pin POSTGRES_IMAGE)"

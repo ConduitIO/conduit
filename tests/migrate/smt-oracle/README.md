@@ -312,7 +312,7 @@ over without finding out why: the files are the specification.
 | --- | --- | --- |
 | Kafka Connect SMT classes, broker | `apache/kafka@sha256:9516fb7634bad307d17c33b589fde9023003b0cb761374f500002b980a3149b9` | 4.2.0 |
 | Debezium Postgres connector and SMTs | `quay.io/debezium/connect@sha256:b9b983eda59570c526ddffa86ff73e56c53180d2676158ba5a5184cfd1b59a79` | 3.7.0.Final |
-| Postgres | `quay.io/debezium/postgres@sha256:16f982a4ae010d1795db1974a0c995292869755ec2902586512a274d8d9971bd` | 16 |
+| Postgres | `quay.io/debezium/postgres@sha256:7387ab8cad38e59e2d73f68c9d4007de6e042d1414450587797a58220ce7a86e` | 16 |
 | Compiling the Java | `eclipse-temurin@sha256:ebfbb18d11ff163ee83b21258acf12248af48d22a0fdfdc68fa1a1516c05976a` | 21-jdk |
 
 All four are manifest-list digests, set at the top of `capture.sh` (and written to
@@ -334,9 +334,13 @@ control. Two fallbacks, in order:
      quay.io/debezium/connect@sha256:b9b983eda59570c526ddffa86ff73e56c53180d2676158ba5a5184cfd1b59a79
    ```
 
-   (and likewise for the other three), then run with `DEBEZIUM_IMAGE=ghcr.io/conduitio/mirror/debezium-connect@sha256:b9b983...`.
-   The mirror is not set up yet: it needs a maintainer with package-write access. Do it before the
-   first release that relies on this oracle.
+   `.github/workflows/smt-oracle-mirror.yml` (`workflow_dispatch`) does this for all four pins and
+   checks each copied digest. It has to be run once by someone who can trigger it with `packages:
+   write`; after that, set the four `*_IMAGE` defaults in `capture.sh` to
+   `ghcr.io/conduitio/mirror/<name>@sha256:<same digest>` and make the packages public. Re-run it
+   whenever a pin is bumped. The Postgres pin was the first to vanish (`16f982a4...`, gone from
+   quay.io by 2026-11-12, #3355); a digest that is already gone cannot be mirrored, so the repin to
+   the then-current `16` tag was a re-capture check, not a copy.
 2. **Jars.** The SMT stage needs only jars. Fetch `org.apache.kafka:connect-api`,
    `connect-transforms`, `connect-json`, `connect-runtime`, `kafka-clients` and their dependencies
    at 4.2.0 (or take `libs/` from the `kafka_2.13-4.2.0.tgz` release archive), and the `debezium-*.jar`
