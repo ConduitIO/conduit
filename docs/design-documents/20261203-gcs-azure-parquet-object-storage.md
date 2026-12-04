@@ -510,8 +510,8 @@ What can happen to the store while Conduit is not looking, and the test for each
 (`conduit-objectstore/conformance`) runs the store-level cases against MinIO, fake-gcs-server and Azurite; the
 connector-level tests run the full pipeline in each connector repository (`test/externalstate`). A case that has a
 fail-closed interim ships the interim and its tests; only the **residual** that the interim cannot see stays as an
-expected failure (XFAIL), and the runner fails when it starts passing. An XFAIL is not a resolution: each residual is a written
-decision for DeVaris (D6).
+expected failure (XFAIL), and the runner fails when it starts passing. An XFAIL is not a resolution: each residual
+is a written decision for DeVaris (D6).
 
 | # | Case | Required behaviour | Test |
 | --- | --- | --- | --- |
