@@ -89,7 +89,6 @@ type sinkState struct {
 	// which value Kafka Connect uses is not verified, and --accept-gaps must
 	// not run a pipeline that guessed or that carries a refused value.
 	withheld bool
-	tlsEnv   string // the variable of a mysql dsn's tls parameter
 }
 
 func (p *Plan) sinkConnState() *sinkState {
@@ -731,10 +730,12 @@ func sinkPipeline(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
 
 // writeSinkConnection assembles url (postgres) or dsn (mysql). A missing
 // host or database leaves the setting unset, and the required-settings check
-// reports it. The TLS parameter of a MySQL dsn is a variable unless the URL
-// switched TLS off explicitly: the go-sql-driver default is plaintext, and
-// the JDBC driver's default depends on the server, so a pipeline is never
-// given a transport the migration chose by default.
+// reports it. The TLS parameter of a MySQL dsn is the operator's unless the
+// URL switched TLS off explicitly: the go-sql-driver default is plaintext,
+// and the JDBC driver's default depends on the server, so a pipeline is never
+// given a transport the migration chose by default. When a part is not known
+// (a credential variable, or that tls parameter) the whole setting is one
+// variable (writeConnectionVariable).
 func (p *Plan) writeSinkConnection(dialect string) ([]kcmigrate.Note, error) {
 	st := p.sinkConnState()
 	if st.withheld {
@@ -765,7 +766,8 @@ func (p *Plan) writeSinkConnection(dialect string) ([]kcmigrate.Note, error) {
 			return nil, cerrors.Errorf(FinishJDBCSink+": a recorded user was not checked: %s", r)
 		}
 	}
-	var setting, composed string
+	var setting, value, encoding string
+	tlsOpen := false
 	switch dialect {
 	case sinkDialectMySQL:
 		cfg := mysql.NewConfig()
@@ -776,11 +778,9 @@ func (p *Plan) writeSinkConnection(dialect string) ([]kcmigrate.Note, error) {
 			cfg.TLSConfig = sinkFalse
 		} else {
 			cfg.TLSConfig = phSinkTLS
-			name := strings.Trim(envUnsafe.ReplaceAllString("KC_"+strings.ToUpper(p.ID+"_DESTINATION_TLS"), "_"), "_")
-			st.tlsEnv = p.envs.claim(name, p.ID+"\x00jdbc tls")
-			p.secrets = append(p.secrets, Secret{Env: st.tlsEnv, Connector: p.ID, Key: partTLS, Origin: "the tls parameter of the mysql destination's dsn, decided by the sslMode or useSSL parameter of connection.url"})
+			tlsOpen = true
 		}
-		setting, composed = settingDSN, cfg.FormatDSN()
+		setting, value, encoding = settingDSN, cfg.FormatDSN(), encodingMySQLDSN
 	default:
 		u := url.URL{Scheme: "postgres", Host: net.JoinHostPort(host, port), Path: "/" + db}
 		switch {
@@ -792,29 +792,49 @@ func (p *Plan) writeSinkConnection(dialect string) ([]kcmigrate.Note, error) {
 		if m := parts[sinkSSLModeParam].value; m != "" {
 			u.RawQuery = url.Values{sinkSSLModeParam: {m}}.Encode()
 		}
-		setting, composed = sinkSettingURL, u.String()
+		setting, value, encoding = sinkSettingURL, u.String(), encodingPGURL
 	}
-	if _, _, err := p.Set(SideDestination, setting, restoreSinkVariables(composed, st), "(jdbc connection)"); err != nil && !isConflict(err) {
+	// Invariant 6: a variable is never substituted into one part of the
+	// connection string; with any unknown part the whole setting is one.
+	if shape, unknown := sinkShape(value, st, tlsOpen); len(unknown) > 0 {
+		return p.writeConnectionVariable(connString{
+			side: SideDestination, setting: setting, key: "(jdbc connection)", rule: FinishJDBCSink,
+			shape: shape, encoding: encoding, unknown: unknown,
+		})
+	}
+	// Every part is known and literal: the file text escapes a '$' as "$$".
+	written := Literal(value)
+	if n := p.refuseUnwritablePart(SideDestination, setting, FinishJDBCSink, written); n != nil {
+		return n, nil
+	}
+	if _, _, err := p.Set(SideDestination, setting, written, "(jdbc connection)"); err != nil && !isConflict(err) {
 		return nil, cerrors.Errorf(FinishJDBCSink+": %w", err)
 	}
 	return nil, nil
 }
 
-// restoreSinkVariables replaces the placeholders with ${VAR} references in a
-// string net/url or the mysql Config has already escaped. The rest of s is
-// literal text (see withPlaceholders).
-func restoreSinkVariables(s string, st *sinkState) Value {
-	refs := map[string]Value{}
+// sinkShape replaces the placeholders in a string net/url or the mysql Config
+// built with the {key} the operator fills in, and returns the unknown parts.
+// A string without placeholders has no unknown part.
+func sinkShape(s string, st *sinkState, tlsOpen bool) (string, []connPart) {
+	var unknown []connPart
+	var pairs []string
 	if u := st.parts[partUser]; u.env != "" {
-		refs[phSinkUser] = Ref(u.env)
+		unknown = append(unknown, connPart{key: u.key, env: u.env})
+		pairs = append(pairs, phSinkUser, "{"+u.key+"}")
 	}
 	if pw := st.parts[partPassword]; pw.env != "" {
-		refs[phSinkPassword] = Ref(pw.env)
+		unknown = append(unknown, connPart{key: pw.key, env: pw.env})
+		pairs = append(pairs, phSinkPassword, "{"+pw.key+"}")
 	}
-	if st.tlsEnv != "" {
-		refs[phSinkTLS] = Ref(st.tlsEnv)
+	if tlsOpen {
+		unknown = append(unknown, connPart{key: partTLS})
+		pairs = append(pairs, phSinkTLS, "{tls: true, skip-verify, preferred or false}")
 	}
-	return withPlaceholders(s, refs)
+	if len(pairs) == 0 {
+		return s, nil
+	}
+	return strings.NewReplacer(pairs...).Replace(s), unknown
 }
 
 func sinkDeleteNotes(p *Plan, dialect string) []kcmigrate.Note {

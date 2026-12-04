@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -170,7 +171,7 @@ func sampleJournal() *Journal {
 		Postgres:    JournalPostgres{URL: "postgres://dbz@db:5432/shop", Database: "shop", SystemIdentifier: "7123", Timeline: 1},
 		Debezium:    JournalDebezium{Connector: "inv", SlotName: "debezium"},
 		Slot:        JournalSlot{Name: "conduitslot", ConsistentPoint: "0/16E0000", CreatingPID: 77, CreatingBackendStart: "2026-12-04 10:00:00+00"},
-		Publication: JournalPublication{Name: "conduitpub", Tables: []string{"public.orders"}, Identity: "v1:abc"},
+		Publication: JournalPublication{Name: "conduitpub", Tables: []Table{{"public", "orders"}}, Identity: "v1:abc"},
 	}
 }
 
@@ -317,10 +318,19 @@ func TestMatchJournal(t *testing.T) {
 
 	// The same tables in another order are the same cutover.
 	j2 := sampleJournal()
-	j2.Publication.Tables = []string{"public.b", "public.a"}
+	j2.Publication.Tables = []Table{{"public", "b"}, {"public", "a"}}
 	p2 := p
 	p2.Tables = []Table{{"public", "a"}, {"public", "b"}}
 	is.NoErr(matchJournal(j2, p2, si, "7123"))
+
+	// "rr7.x".y and rr7."x.y" are both rr7.x.y as text, and two tables.
+	j3 := sampleJournal()
+	j3.Publication.Tables = []Table{{"rr7.x", "y"}}
+	p3 := p
+	p3.Tables = []Table{{"rr7", "x.y"}}
+	is.Equal(reason(matchJournal(j3, p3, si, "7123")), "migrate.kafka_connect.journal_invalid")
+	p3.Tables = []Table{{"rr7.x", "y"}}
+	is.NoErr(matchJournal(j3, p3, si, "7123"))
 	for name, mod := range map[string]func(*Params, *ServerInfo, *string){
 		"other database":  func(_ *Params, s *ServerInfo, _ *string) { s.Database = "x" },
 		"other server":    func(_ *Params, _ *ServerInfo, id *string) { *id = "999" },
@@ -572,6 +582,27 @@ func TestPrepare_RefusesUnsafeConnectorNames(t *testing.T) {
 	}
 }
 
+// Conduit's publication must list exactly the pipeline's tables, as
+// relations: "rr7.x".y and rr7."x.y" are both rr7.x.y as text.
+func TestComparePublicationTables(t *testing.T) {
+	is := is.New(t)
+	const pm = "postgres.import.publication_mismatch"
+	a, b := Table{"public", "a"}, Table{"public", "b"}
+	dotSchema, dotName := Table{"rr7.x", "y"}, Table{"rr7", "x.y"}
+	is.NoErr(comparePublicationTables("p", []Table{b, a}, []Table{a, b}))
+	is.NoErr(comparePublicationTables("p", []Table{dotSchema, dotName}, []Table{dotName, dotSchema}))
+	is.Equal(reason(comparePublicationTables("p", []Table{a}, []Table{a, b})), pm)
+	is.Equal(reason(comparePublicationTables("p", []Table{a, b}, []Table{a})), pm)
+	is.Equal(reason(comparePublicationTables("p", nil, []Table{a})), pm)
+	is.Equal(reason(comparePublicationTables("p", []Table{dotName}, []Table{dotSchema})), pm)
+}
+
+// quotedInMessage is t as display() shows it inside a message.
+func quotedInMessage(t Table) string {
+	q := strconv.Quote(t.Quoted())
+	return q[1 : len(q)-1]
+}
+
 func TestCompareCaptured(t *testing.T) {
 	tb := func(n ...string) []Table {
 		var out []Table
@@ -580,10 +611,10 @@ func TestCompareCaptured(t *testing.T) {
 		}
 		return out
 	}
-	set := func(n ...string) map[string]bool {
-		m := map[string]bool{}
+	set := func(n ...string) map[Table]bool {
+		m := map[Table]bool{}
 		for _, x := range n {
-			m["public."+x] = true
+			m[Table{"public", x}] = true
 		}
 		return m
 	}
@@ -591,12 +622,20 @@ func TestCompareCaptured(t *testing.T) {
 	is.NoErr(compareCaptured("p", set("a", "b"), tb("a", "b")))
 	err := compareCaptured("p", set("a", "b"), tb("a")) // Debezium captures b, the computed set drops it
 	is.Equal(reason(err), "postgres.import.tables_not_captured")
-	is.True(strings.Contains(err.Error(), "public.b"))
+	is.True(strings.Contains(err.Error(), `\"public\".\"b\"`))
 	err = compareCaptured("p", set("a"), tb("a", "b")) // computed b is not captured
 	is.Equal(reason(err), "postgres.import.tables_not_captured")
-	is.True(strings.Contains(err.Error(), "public.b"))
+	is.True(strings.Contains(err.Error(), `\"public\".\"b\"`))
 	is.Equal(reason(compareCaptured("p", set(), tb("a"))), "postgres.import.tables_not_captured")
 	is.Equal(reason(compareCaptured("p", set("a"), nil)), "postgres.import.tables_not_captured")
+
+	// "rr7.x".y and rr7."x.y" are both rr7.x.y as text, and two tables.
+	dotSchema, dotName := Table{"rr7.x", "y"}, Table{"rr7", "x.y"}
+	is.NoErr(compareCaptured("p", map[Table]bool{dotSchema: true, dotName: true}, []Table{dotName, dotSchema}))
+	err = compareCaptured("p", map[Table]bool{dotSchema: true}, []Table{dotName})
+	is.Equal(reason(err), "postgres.import.tables_not_captured")
+	is.True(strings.Contains(err.Error(), quotedInMessage(dotName)) && strings.Contains(err.Error(), quotedInMessage(dotSchema)))
+	is.Equal(reason(compareCaptured("p", map[Table]bool{dotSchema: true}, []Table{dotSchema, dotName})), "postgres.import.tables_not_captured")
 }
 
 // Debezium uses an existing publication as it is outside filtered mode, so it
@@ -613,10 +652,10 @@ func TestDecideCaptured(t *testing.T) {
 		}
 		return out
 	}
-	set := func(n ...string) map[string]bool {
-		m := map[string]bool{}
+	set := func(n ...string) map[Table]bool {
+		m := map[Table]bool{}
 		for _, x := range n {
-			m["public."+x] = true
+			m[Table{"public", x}] = true
 		}
 		return m
 	}
@@ -626,12 +665,22 @@ func TestDecideCaptured(t *testing.T) {
 			is := is.New(t)
 			err := decideCaptured("p", mode, false, set("a"), tb("a", "b"))
 			is.Equal(reason(err), nc)
-			is.True(strings.Contains(err.Error(), "public.b"))
-			is.True(!strings.Contains(err.Error(), "public.a"))
+			is.True(strings.Contains(err.Error(), `\"public\".\"b\"`))
+			is.True(!strings.Contains(err.Error(), `\"public\".\"a\"`))
 			is.Equal(reason(decideCaptured("p", mode, false, set(), tb("a"))), nc)
 			is.NoErr(decideCaptured("p", mode, false, set("a", "b"), tb("a", "b")))
 			is.NoErr(decideCaptured("p", mode, false, set("a", "b", "c"), tb("a", "b"))) // c is filtered out by Debezium
 			is.NoErr(decideCaptured("p", mode, true, nil, tb("a", "b")))                 // FOR ALL TABLES
+
+			// Round 7: a FOR TABLE "rr7.x".y publication with the include
+			// list rr7\.x\.y captured only "rr7.x".y on Debezium 3.2.4.Final,
+			// though rr7."x.y" has the same text and matches the filter.
+			dotSchema, dotName := Table{"rr7.x", "y"}, Table{"rr7", "x.y"}
+			err = decideCaptured("p", mode, false, map[Table]bool{dotSchema: true}, []Table{dotSchema, dotName})
+			is.Equal(reason(err), nc)
+			is.True(strings.Contains(err.Error(), quotedInMessage(dotName)))
+			is.NoErr(decideCaptured("p", mode, false, map[Table]bool{dotSchema: true}, []Table{dotSchema}))
+			is.NoErr(decideCaptured("p", mode, false, map[Table]bool{dotSchema: true, dotName: true}, []Table{dotSchema, dotName}))
 		})
 	}
 	t.Run(PublicationModeFiltered, func(t *testing.T) {
@@ -640,6 +689,9 @@ func TestDecideCaptured(t *testing.T) {
 		is.Equal(reason(decideCaptured("p", PublicationModeFiltered, false, set("a"), tb("a", "b"))), nc)
 		is.Equal(reason(decideCaptured("p", PublicationModeFiltered, false, set("a", "b", "c"), tb("a", "b"))), nc)
 		is.Equal(reason(decideCaptured("p", PublicationModeFiltered, true, nil, tb("a", "b"))), nc)
+		dotSchema, dotName := Table{"rr7.x", "y"}, Table{"rr7", "x.y"}
+		is.Equal(reason(decideCaptured("p", PublicationModeFiltered, false, map[Table]bool{dotSchema: true}, []Table{dotSchema, dotName})), nc)
+		is.Equal(reason(decideCaptured("p", PublicationModeFiltered, false, map[Table]bool{dotName: true}, []Table{dotSchema})), nc)
 	})
 }
 

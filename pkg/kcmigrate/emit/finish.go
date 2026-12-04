@@ -201,24 +201,32 @@ func sinkConsumerDefaults(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
 // pgURL assembles the Postgres connection URL from the parts the pg-url kind
 // recorded (see pgURLPart) and writes it to the source's url setting. It
 // writes nothing when no part was recorded, so the required-settings check
-// reports the missing url as kc.setting_required. A secret part is already a
-// ${VAR} reference, so the assembled URL carries no plaintext secret.
+// reports the missing url as kc.setting_required. When a part is a variable
+// (a secret or a config-provider reference), the whole url is one variable
+// (see writeConnectionVariable): a variable is never substituted into one
+// part, and the url carries no plaintext secret.
 //
 // When the only recorded part is search_path (table.include.list translated,
 // no database.* key), no url is written and the required-settings check makes
 // it a variable. The search_path the tables depend on would then be lost
 // when the user fills the variable, so a blocking note carries it.
 func pgURL(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
-	if len(p.pgURL) == 0 && len(p.pgURLRefs) == 0 {
+	if len(p.pgURL) == 0 && len(p.pgURLVar) == 0 {
 		return nil, nil
 	}
 	var parts []Value
+	var shape []string
+	var unknown []connPart
 	connection := false // a part other than search_path names the server
 	for _, name := range pgURLParts {
-		if ref, ok := p.pgURLRefs[name]; ok {
-			parts = append(parts, Concat(Literal(name+"="), ref))
+		if u, ok := p.pgURLVar[name]; ok {
+			// Invariant 6: never substitute a variable into one part.
+			shape = append(shape, name+"={"+u.key+"}")
+			unknown = append(unknown, u)
 			connection = connection || name != pgURLSearchPath
-		} else if v := p.pgURL[name]; v != "" {
+			continue
+		}
+		if v := p.pgURL[name]; v != "" {
 			q, err := dsnQuote(v)
 			if err != nil {
 				// Fail closed: the part cannot be written exactly, so no url
@@ -229,7 +237,10 @@ func pgURL(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
 					Fix:    "Fix the value in the Kafka Connect config, then re-run.",
 				}}, nil
 			}
+			// The shape is the literal text the operator writes into the
+			// variable; the file text escapes a '$' as "$$" (Literal).
 			parts = append(parts, Literal(name+"="+q))
+			shape = append(shape, name+"="+q)
 			connection = connection || name != pgURLSearchPath
 		}
 	}
@@ -245,7 +256,17 @@ func pgURL(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
 		}
 		return nil, nil
 	}
-	if _, _, err := p.Set(SideSource, "url", Join(parts, " "), "(pg-url)"); err != nil {
+	if len(unknown) > 0 {
+		return p.writeConnectionVariable(connString{
+			side: SideSource, setting: "url", key: "(pg-url)", rule: FinishPGURL,
+			shape: strings.Join(shape, " "), encoding: encodingPGKeyValue, unknown: unknown,
+		})
+	}
+	connStr := Join(parts, " ")
+	if n := p.refuseUnwritablePart(SideSource, "url", FinishPGURL, connStr); n != nil {
+		return n, nil
+	}
+	if _, _, err := p.Set(SideSource, "url", connStr, "(pg-url)"); err != nil {
 		return nil, cerrors.Errorf(FinishPGURL+": %w", err)
 	}
 	return nil, nil

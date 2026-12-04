@@ -8,7 +8,7 @@ pipelines:
         type: source
         plugin: mysql
         settings:
-          dsn: debezium:${KC_SHOP_CDC_DATABASE_PASSWORD}@tcp(mysql.internal.example:3306)/shop?tls=false&timeout=10000ms
+          dsn: ${KC_SHOP_CDC_SOURCE_DSN}
           sdk.batch.size: "1000"
           snapshot.enabled: "true"
           snapshot.fetchSize: "5000"

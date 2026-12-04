@@ -1,6 +1,6 @@
 # Kafka Connect migration report
 
-1 connectors, 9 keys: 8 translated, 0 approximated, 1 unsupported, 5 blocking.
+1 connectors, 9 keys: 8 translated, 0 approximated, 1 unsupported, 7 blocking.
 
 ## dbz-pg-dsn-injection
 
@@ -19,6 +19,8 @@
 | | Connector | Code | Difference | Fix |
 | --- | --- | --- | --- | --- |
 | blocking | dbz-pg-dsn-injection | `kc.output_shape_differs` | Debezium-compatible output mode is not available. The released builtin:postgres source has no debezium.enabled setting and the debezium.encode processor has not landed, so the pipeline emits OpenCDC-shaped records, not the Debezium envelope (before/after structs, source, op, ts_ms) or its topic naming. Consumers of the Debezium envelope break. | Keep this connector on Kafka Connect until the Debezium output mode ships (#3032), or accept the difference with --accept-gaps. |
+| blocking | dbz-pg-dsn-injection | `kc.key_unsupported` | A part of the source's url (/pipelines/0/connectors/0/settings/url) has a line break or another control character. migrate writes the parts of a connection string into secrets.env.template and the report, where a line break would end the line, so the url is not written. | Remove the line break from the Kafka Connect value, or set the source's url by hand, then re-run. |
+| blocking | dbz-pg-dsn-injection | `kc.setting_required` | The builtin:postgres source requires url, and no key of the Kafka Connect config sets it; the pipeline references ${KC_DBZ_PG_DSN_INJECTION_SOURCE_URL} instead. | Set KC_DBZ_PG_DSN_INJECTION_SOURCE_URL in the environment (see secrets.env.template). |
 | blocking | dbz-pg-dsn-injection | `kc.setting_required` | The builtin:kafka destination requires servers, and no key of the Kafka Connect config sets it; the pipeline references ${KC_DBZ_PG_DSN_INJECTION_DESTINATION_SERVERS} instead. | Set KC_DBZ_PG_DSN_INJECTION_DESTINATION_SERVERS in the environment (see secrets.env.template), or pass the worker file with --worker if it holds bootstrap.servers. |
 | blocking | dbz-pg-dsn-injection | `kc.converter_unknown` | Neither the connector nor a worker file sets key.converter, so the format Kafka Connect used is unknown. | Pass the worker properties with --worker, or set key.converter on the connector, then re-run. |
 | blocking | dbz-pg-dsn-injection | `kc.converter_unknown` | Neither the connector nor a worker file sets value.converter, so the format Kafka Connect used is unknown. | Pass the worker properties with --worker, or set value.converter on the connector, then re-run. |

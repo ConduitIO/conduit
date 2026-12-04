@@ -158,8 +158,8 @@ type jdbcState struct {
 	user      credential
 	password  credential
 	urlEnv    string // variable of a password read from the url's parameters
+	urlKey    string // key of a password read from the url's parameters
 	tablesKey string // key that wrote tables
-	tlsEnv    string // variable standing for the MySQL tls parameter
 	resolved  bool
 	block     *jdbcBlock
 }
@@ -383,7 +383,7 @@ func (p *Plan) jdbcResolve() (*jdbcConn, *jdbcBlock) {
 		key, name string
 		in        string
 		has       bool
-	}{{"connection.user", partUser, c.user, c.hasUser}, {"connection.password", partPassword, c.password, c.hasPassword}} {
+	}{{keyConnectionUser, partUser, c.user, c.hasUser}, {keyConnectionPassword, partPassword, c.password, c.hasPassword}} {
 		if have := p.config[part.key]; part.has && have != "" && have != part.in {
 			st.block = &jdbcBlock{
 				kcmigrate.CodeKeyConflict.Reason(),
@@ -422,6 +422,7 @@ func jdbcURL(p *Plan, d *rules.Decision) error {
 		_, env = p.secretRef(d)
 		st.password = credential{env: env, set: true}
 		st.urlEnv = env
+		st.urlKey = d.KV.Key
 		d.Entry.Secret = true
 	}
 	if c.hasUser && p.config["connection.user"] == "" {
@@ -747,9 +748,11 @@ func jdbcMySQLTables(p *Plan, d *rules.Decision, entries []string, isRegex bool,
 //   - connection.url naming another database: blocking
 //     kc.connector_class_unsupported, nothing else is written.
 //   - url (Postgres) or dsn (MySQL): built with net/url or the mysql Config,
-//     never by concatenation. Variables are placeholders replaced afterwards.
-//     MySQL TLS is decided only by the url disabling it; otherwise the dsn's
-//     tls is a variable, as for Debezium MySQL.
+//     never by concatenation. When a part is not known (a credential, which
+//     is always a variable, or the MySQL tls parameter the url did not
+//     decide), the whole setting is one variable and the string built with
+//     placeholders is its shape (writeConnectionVariable). MySQL TLS is
+//     decided only by the url disabling it.
 //   - tables: "*" for MySQL when no selector is set, with a blocking note;
 //     Postgres stays a required variable.
 func jdbcSourcePipeline(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
@@ -808,19 +811,79 @@ func jdbcSourceConnection(p *Plan) ([]kcmigrate.Note, error) {
 	if !st.user.set {
 		return notes, nil
 	}
-	var written Value
+	ns, err := p.writeJDBCSourceConnection(dialect, st, conn)
+	return append(notes, ns...), err
+}
+
+// writeJDBCSourceConnection writes the source's url or dsn, or, when a part of
+// it is not known, the variable that holds the whole string.
+func (p *Plan) writeJDBCSourceConnection(dialect string, st *jdbcState, conn *jdbcConn) ([]kcmigrate.Note, error) {
+	var notes []kcmigrate.Note
+	var composed, encoding string
+	tlsOpen := false
 	switch dialect {
 	case DialectPostgreSQL:
-		written = p.jdbcPostgresURL(st, conn)
+		composed, encoding = p.jdbcPostgresURL(st, conn), encodingPGURL
 	default:
 		var ns []kcmigrate.Note
-		written, ns = p.jdbcMySQLDSN(st, conn)
+		composed, tlsOpen, ns = p.jdbcMySQLDSN(conn, st)
+		encoding = encodingMySQLDSN
 		notes = append(notes, ns...)
 	}
-	if err := p.setUnlessConflict(SideSource, jdbcURLSetting(dialect), written, "(jdbc-url)"); err != nil {
+	setting := jdbcURLSetting(dialect)
+	// Invariant 6: a variable is never substituted into one part of the
+	// connection string; with any unknown part the whole setting is one.
+	shape, unknown := jdbcShape(composed, st, tlsOpen)
+	if len(unknown) > 0 {
+		ns, err := p.writeConnectionVariable(connString{
+			side: SideSource, setting: setting, key: "(jdbc-url)", rule: FinishJDBCSource,
+			shape: shape, encoding: encoding, unknown: unknown,
+		})
+		return append(notes, ns...), err
+	}
+	// Every part is known and literal: the file text escapes a '$' as "$$".
+	written := Literal(composed)
+	if n := p.refuseUnwritablePart(SideSource, setting, FinishJDBCSource, written); n != nil {
+		return append(notes, n...), nil
+	}
+	if err := p.setUnlessConflict(SideSource, setting, written, "(jdbc-url)"); err != nil {
 		return nil, err
 	}
 	return notes, nil
+}
+
+// Kafka Connect keys of the JDBC connection credentials.
+const (
+	keyConnectionUser     = "connection.user"
+	keyConnectionPassword = "connection.password"
+)
+
+// jdbcShape replaces the placeholders in a string net/url or the mysql
+// Config built with the {key} the operator fills in, and returns the unknown
+// parts. A string without placeholders has no unknown part.
+func jdbcShape(composed string, st *jdbcState, tlsOpen bool) (string, []connPart) {
+	var unknown []connPart
+	var pairs []string
+	if st.user.env != "" {
+		unknown = append(unknown, connPart{key: keyConnectionUser, env: st.user.env})
+		pairs = append(pairs, phUser, "{"+keyConnectionUser+"}")
+	}
+	if st.password.set {
+		key := keyConnectionPassword
+		if st.urlEnv != "" && st.password.env == st.urlEnv {
+			key = st.urlKey + " password parameter"
+		}
+		unknown = append(unknown, connPart{key: key, env: st.password.env})
+		pairs = append(pairs, phPassword, "{"+key+"}")
+	}
+	if tlsOpen {
+		unknown = append(unknown, connPart{key: partTLS})
+		pairs = append(pairs, phTLS, "{tls: true, skip-verify, preferred or false}")
+	}
+	if len(pairs) == 0 {
+		return composed, nil
+	}
+	return strings.NewReplacer(pairs...).Replace(composed), unknown
 }
 
 func jdbcNoSelectorNote(dialect string) kcmigrate.Note {
@@ -849,7 +912,7 @@ func jdbcCredentialParts(st *jdbcState) (user, password string) {
 }
 
 // jdbcPostgresURL builds the Postgres url with net/url.
-func (p *Plan) jdbcPostgresURL(st *jdbcState, conn *jdbcConn) Value {
+func (p *Plan) jdbcPostgresURL(st *jdbcState, conn *jdbcConn) string {
 	user, password := jdbcCredentialParts(st)
 	u := url.URL{Scheme: "postgres", Host: net.JoinHostPort(conn.host, conn.port), Path: "/" + conn.db}
 	if password != "" {
@@ -865,47 +928,27 @@ func (p *Plan) jdbcPostgresURL(st *jdbcState, conn *jdbcConn) Value {
 		q.Set(pgURLSearchPath, sp)
 	}
 	u.RawQuery = q.Encode()
-	return p.restoreVariables(u.String(), st)
+	return u.String()
 }
 
-// jdbcMySQLDSN builds the MySQL dsn with the driver's Config.
-func (p *Plan) jdbcMySQLDSN(st *jdbcState, conn *jdbcConn) (Value, []kcmigrate.Note) {
+// jdbcMySQLDSN builds the MySQL dsn with the driver's Config. tlsOpen means
+// the tls parameter is a placeholder: the url did not decide it.
+func (p *Plan) jdbcMySQLDSN(conn *jdbcConn, st *jdbcState) (dsn string, tlsOpen bool, notes []kcmigrate.Note) {
 	user, password := jdbcCredentialParts(st)
 	cfg := mysql.NewConfig()
 	cfg.User, cfg.Passwd, cfg.Net = user, password, "tcp"
 	cfg.Addr = net.JoinHostPort(conn.host, conn.port)
 	cfg.DBName = conn.db
-	var notes []kcmigrate.Note
 	if conn.tls == tlsOff {
 		cfg.TLSConfig = tlsOff
 	} else {
 		cfg.TLSConfig = phTLS
-		name := strings.Trim(envUnsafe.ReplaceAllString("KC_"+strings.ToUpper(p.ID+"_SOURCE_TLS"), "_"), "_")
-		env := p.envs.claim(name, p.ID+"\x00mysql tls")
-		p.secrets = append(p.secrets, Secret{Env: env, Connector: p.ID, Key: partTLS, Origin: "the tls parameter of the mysql source's dsn, decided by connection.url"})
-		st.tlsEnv = env
+		tlsOpen = true
 		notes = append(notes, kcmigrate.Note{
 			Code: kcmigrate.CodeDefaultDiffers.Reason(), Blocking: true, Rule: FinishJDBCSource + "/tls",
-			Reason: "connection.url does not disable TLS (sslMode=DISABLED or useSSL=false), so the connection is encrypted when the server offers it. migrate does not write a dsn without a TLS decision: the default dsn is plaintext, which would be a TLS downgrade. The tls parameter of the dsn is a variable.",
-			Fix:    "Set the tls variable of the pipeline (see secrets.env.template) to true, skip-verify, preferred or false and check that the connection is encrypted, or add sslMode=DISABLED to connection.url to accept plaintext.",
+			Reason: "connection.url does not disable TLS (sslMode=DISABLED or useSSL=false), so the connection is encrypted when the server offers it. migrate does not write a dsn without a TLS decision: the default dsn is plaintext, which would be a TLS downgrade. The tls parameter of the dsn is the operator's to set.",
+			Fix:    "Set the tls parameter of the source's dsn (see secrets.env.template) to true, skip-verify, preferred or false and check that the connection is encrypted, or add sslMode=DISABLED to connection.url to accept plaintext.",
 		})
 	}
-	return p.restoreVariables(cfg.FormatDSN(), st), notes
-}
-
-// restoreVariables replaces the placeholders with ${VAR} references, in a
-// string that net/url or the mysql Config has already escaped. The rest of s
-// is literal text (see withPlaceholders).
-func (p *Plan) restoreVariables(s string, st *jdbcState) Value {
-	refs := map[string]Value{}
-	if st.user.env != "" {
-		refs[phUser] = Ref(st.user.env)
-	}
-	if st.password.set {
-		refs[phPassword] = Ref(st.password.env)
-	}
-	if st.tlsEnv != "" {
-		refs[phTLS] = Ref(st.tlsEnv)
-	}
-	return withPlaceholders(s, refs)
+	return cfg.FormatDSN(), tlsOpen, notes
 }

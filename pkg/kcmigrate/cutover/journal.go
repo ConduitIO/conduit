@@ -138,9 +138,9 @@ type JournalSlot struct {
 // JournalPublication is Conduit's publication and its identity when the slot
 // was created (dbzoffset.PublicationIdentity).
 type JournalPublication struct {
-	Name     string   `json:"name"`
-	Tables   []string `json:"tables"`
-	Identity string   `json:"identity,omitempty"`
+	Name     string  `json:"name"`
+	Tables   []Table `json:"tables"`
+	Identity string  `json:"identity,omitempty"`
 }
 
 var safeName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)

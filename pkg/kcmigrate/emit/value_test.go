@@ -31,8 +31,6 @@ func TestValue_Constructors(t *testing.T) {
 		{Ref("X"), "${X}"},
 		{Concat(Literal("password="), Ref("X")), "password=${X}"},
 		{Join([]Value{Literal("a$"), Ref("X")}, " $ "), "a$$ $$ ${X}"},
-		// A reference whose name contains a placeholder is not replaced again.
-		{withPlaceholders("u=PHA;p=PHB;$", map[string]Value{"PHA": Ref("X_PHB"), "PHB": Ref("Y")}), "u=${X_PHB};p=${Y};$$"},
 	} {
 		if got := tc.v.String(); got != tc.want {
 			t.Errorf("got %q, want %q", got, tc.want)

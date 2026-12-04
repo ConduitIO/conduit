@@ -234,10 +234,7 @@ func serverPreflight(ctx context.Context, q *pgx.Conn, p Params) (ServerInfo, er
 }
 
 func newJournal(p Params, cfg *pgx.ConnConfig, si ServerInfo, systemID string, timeline int32) *Journal {
-	tables := make([]string, len(p.Tables))
-	for i, t := range p.Tables {
-		tables[i] = t.String()
-	}
+	tables := slices.Clone(p.Tables)
 	return &Journal{
 		Pipeline: p.Pipeline, Step: StepPreflight,
 		Postgres:    JournalPostgres{URL: RedactedURL(cfg), Database: si.Database, SystemIdentifier: systemID, Timeline: timeline},
@@ -263,15 +260,15 @@ func matchJournal(j *Journal, p Params, si ServerInfo, systemID string) error {
 	add("Conduit's publication", j.Publication.Name, p.ConduitPublication)
 	add("Debezium's slot", j.Debezium.SlotName, p.DebeziumSlot)
 	add("the connector", j.Debezium.Connector, p.Connector)
-	// The set of tables, not the order they were listed in.
-	want := make([]string, len(p.Tables))
-	for i, t := range p.Tables {
-		want[i] = t.String()
-	}
+	// The set of tables, not the order they were listed in, compared as
+	// (schema, name): "a.b".c and a."b.c" have one String.
+	want := slices.Clone(p.Tables)
 	have := slices.Clone(j.Publication.Tables)
-	slices.Sort(want)
-	slices.Sort(have)
-	add("the table list", strings.Join(have, ","), strings.Join(want, ","))
+	slices.SortFunc(want, compareTables)
+	slices.SortFunc(have, compareTables)
+	if !slices.Equal(have, want) {
+		add("the table list", quotedList(have), quotedList(want))
+	}
 	if len(diff) == 0 {
 		return nil
 	}

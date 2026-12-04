@@ -659,6 +659,65 @@ func TestPrepare_CapturedTablesWithinAnExistingPublication(t *testing.T) {
 	})
 }
 
+// "<id>.x".y and <id>."x.y" are two tables with one text form, <id>.x.y.
+// Debezium's filter matches that text, so it selects both, but its
+// publication holds relations: with FOR TABLE "<id>.x".y, Debezium 3.2.4.Final
+// captured only "<id>.x".y (round 7; the cutover_dbz test
+// TestCheckCapturedTables_DottedNamesAgainstARealDebezium, #3591, records it).
+// Every comparison here must tell them apart: Debezium's publication, Conduit's
+// publication and the journal.
+func TestPrepare_DottedNamesAreTwoTables(t *testing.T) {
+	e := newEnv(t)
+	is := is.New(t)
+	ctx := context.Background()
+	dotSchema, dotName := Table{e.id + ".x", "y"}, Table{e.id, "x.y"}
+	e.mustExec(`CREATE SCHEMA "` + e.id + `.x"`)
+	e.mustExec("CREATE SCHEMA " + e.id)
+	t.Cleanup(func() {
+		_, _ = e.admin.Exec(ctx, `DROP SCHEMA IF EXISTS "`+e.id+`.x", `+e.id+" CASCADE")
+	})
+	for _, tb := range []Table{dotSchema, dotName} {
+		e.mustExec("CREATE TABLE " + tb.Quoted() + " (id int primary key)")
+	}
+
+	got, err := ResolveTables(ctx, e.admin, TableFilter{TableInclude: e.id + `\.x\.y`})
+	is.NoErr(err)
+	is.Equal(got, []Table{dotName, dotSchema}) // Debezium's filter selects both
+
+	pub := e.p.DebeziumPublication
+	e.mustExec("DROP PUBLICATION " + pub)
+	e.mustExec("CREATE PUBLICATION " + pub + " FOR TABLE " + dotSchema.Quoted())
+	for _, mode := range []string{PublicationModeAllTables, PublicationModeDisabled, PublicationModeNoTables, PublicationModeFiltered} {
+		err := CheckCapturedTables(ctx, e.admin, pub, mode, got)
+		is.Equal(reason(err), "postgres.import.tables_not_captured") // rr7."x.y" was not captured
+		is.True(strings.Contains(err.Error(), quotedInMessage(dotName)))
+	}
+	is.NoErr(CheckCapturedTables(ctx, e.admin, pub, PublicationModeAllTables, []Table{dotSchema}))
+
+	e.p.Tables = []Table{dotSchema, dotName}
+	_, err = e.prepare()
+	is.Equal(reason(err), "postgres.import.tables_not_captured")
+	is.Equal(e.slot(e.p.ConduitSlot) == nil, true)
+
+	// Conduit's publication holding the other table of the same text is not
+	// the pipeline's publication.
+	e.p.Tables = []Table{dotSchema}
+	e.mustExec("CREATE PUBLICATION " + e.p.ConduitPublication + " FOR TABLE " + dotName.Quoted())
+	_, err = EnsurePublication(ctx, e.admin, e.version, e.p.ConduitPublication, e.p.Tables)
+	is.Equal(reason(err), "postgres.import.publication_mismatch")
+	_, err = e.prepare()
+	is.Equal(reason(err), "postgres.import.publication_mismatch")
+	is.Equal(e.slot(e.p.ConduitSlot) == nil, true)
+
+	e.mustExec("DROP PUBLICATION " + e.p.ConduitPublication)
+	p := e.mustPrepare()
+	is.Equal(p.Journal.Publication.Tables, []Table{dotSchema})
+	p.Close(ctx)
+	j, err := ReadJournal(e.dir, e.p.Pipeline)
+	is.NoErr(err)
+	is.Equal(j.Publication.Tables, []Table{dotSchema}) // the journal keeps the schema and the name apart
+}
+
 // Invariant 5: the journal is read under the lock. Run B passes the preflight,
 // then run A completes and releases the lock; B must then see A's journal and
 // resume at A's C. Read before the lock, B saw no journal, wrote

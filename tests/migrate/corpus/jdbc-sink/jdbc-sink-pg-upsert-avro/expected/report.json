@@ -83,9 +83,9 @@
           },
           "target": {
             "configPath": "/pipelines/0/connectors/1/settings/url",
-            "env": "KC_JDBC_SINK_CONNECTION_URL_PASSWORD"
+            "env": "KC_JDBC_SINK_DESTINATION_URL"
           },
-          "reason": "Host, port, database and the user, password and TLS parameters become the destination's url (postgres) or dsn (mysql); a password in the URL becomes a variable. Any other URL parameter makes this entry blocking.",
+          "reason": "Host, port, database and the user, password and TLS parameters become the destination's url (postgres) or dsn (mysql); a password in the URL becomes a variable. Any other URL parameter makes this entry blocking. The value goes into the variable KC_JDBC_SINK_DESTINATION_URL, which holds the whole url (see secrets.env.template).",
           "blocking": false,
           "secret": true
         },
@@ -249,6 +249,13 @@
           "fix": "Stop the Kafka Connect connector (PUT /connectors/<name>/stop, or delete it; pausing keeps its group membership) and wait until kafka-consumer-groups --describe --group connect-jdbc-sink lists no members, then start the pipeline.",
           "blocking": false,
           "rule": "sink-consumer-defaults/cutover"
+        },
+        {
+          "code": "kc.setting_required",
+          "reason": "Parts of the destination's url are not known to migrate (connection.url: a secret, a config-provider reference or a value the operator decides), and migrate never puts a variable into one part of a connection string: Conduit substitutes a variable without encoding it, so a value with '@', '/', '?', a space or a quote would change the host or another part. The whole url is the variable KC_JDBC_SINK_DESTINATION_URL.",
+          "fix": "Set KC_JDBC_SINK_DESTINATION_URL to the complete url, `postgres://postgresuser:{connection.url}@postgres.internal.example:5432/inventory`, with the placeholders filled in; percent-encode the user and the password (every character except letters, digits and -._~), or a '@', ':', '/', '?' or '#' in them changes the host, the port or the database (see secrets.env.template).",
+          "blocking": false,
+          "rule": "jdbc-sink/connection-variable"
         },
         {
           "code": "kc.delivery_semantics_differ",

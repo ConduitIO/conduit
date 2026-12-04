@@ -27,7 +27,7 @@
     "translated": 8,
     "approximated": 0,
     "unsupported": 1,
-    "blocking": 5
+    "blocking": 7
   },
   "connectors": [
     {
@@ -99,9 +99,9 @@
           },
           "target": {
             "configPath": "/pipelines/0/connectors/0/settings/url",
-            "env": "KC_DBZ_PG_DSN_INJECTION_DATABASE_PASSWORD"
+            "env": "KC_DBZ_PG_DSN_INJECTION_SOURCE_URL"
           },
-          "reason": "Becomes part of the source connection string, as a variable.",
+          "reason": "Becomes part of the source connection string, which is then one variable the operator writes whole (see the connection-variable note). The value goes into the variable KC_DBZ_PG_DSN_INJECTION_SOURCE_URL, which holds the whole url (see secrets.env.template).",
           "blocking": false,
           "secret": true
         },
@@ -164,6 +164,20 @@
           "fix": "Keep this connector on Kafka Connect until the Debezium output mode ships (#3032), or accept the difference with --accept-gaps.",
           "blocking": true,
           "rule": "debezium-postgres/notes/kc.output_shape_differs"
+        },
+        {
+          "code": "kc.key_unsupported",
+          "reason": "A part of the source's url (/pipelines/0/connectors/0/settings/url) has a line break or another control character. migrate writes the parts of a connection string into secrets.env.template and the report, where a line break would end the line, so the url is not written.",
+          "fix": "Remove the line break from the Kafka Connect value, or set the source's url by hand, then re-run.",
+          "blocking": true,
+          "rule": "pg-url/line-break-in-part"
+        },
+        {
+          "code": "kc.setting_required",
+          "reason": "The builtin:postgres source requires url, and no key of the Kafka Connect config sets it; the pipeline references ${KC_DBZ_PG_DSN_INJECTION_SOURCE_URL} instead.",
+          "fix": "Set KC_DBZ_PG_DSN_INJECTION_SOURCE_URL in the environment (see secrets.env.template).",
+          "blocking": true,
+          "rule": "required/source/url"
         },
         {
           "code": "kc.setting_required",

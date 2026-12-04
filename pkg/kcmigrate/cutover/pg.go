@@ -62,10 +62,38 @@ const (
 	walStatusLost     = "lost"
 )
 
-// Table is a schema-qualified table.
-type Table struct{ Schema, Name string }
+// Table is a schema-qualified table. It is the table's identity: compare,
+// deduplicate and key tables by Table, never by String, because Postgres
+// allows a dot in a schema or table name, so "a.b".c and a."b.c" are two
+// tables with one String.
+type Table struct {
+	Schema string `json:"schema"`
+	Name   string `json:"name"`
+}
 
+// String is Debezium's text form of the table, schema + "." + name: what its
+// table.include.list and table.exclude.list patterns match
+// (PostgresConnectorConfig's TableIdToStringMapper, v3.2.4.Final). It is
+// ambiguous, so it is only for matching those patterns and for messages.
 func (t Table) String() string { return t.Schema + "." + t.Name }
+
+// compareTables orders tables by schema, then name.
+func compareTables(a, b Table) int {
+	if c := strings.Compare(a.Schema, b.Schema); c != 0 {
+		return c
+	}
+	return strings.Compare(a.Name, b.Name)
+}
+
+// quotedList is tables as quoted identifiers, comma-separated: unlike
+// String, it tells "a.b".c from a."b.c".
+func quotedList(tables []Table) string {
+	q := make([]string, len(tables))
+	for i, t := range tables {
+		q[i] = t.Quoted()
+	}
+	return strings.Join(q, ", ")
+}
 
 // Quoted is the table as a safely quoted SQL identifier.
 func (t Table) Quoted() string { return pgx.Identifier{t.Schema, t.Name}.Sanitize() }
@@ -429,7 +457,14 @@ func newTableSelection(f TableFilter) (*tableSelection, error) {
 	return ts, nil
 }
 
-// selects is Debezium's filter for one table.
+// selects is Debezium's filter for one table. The table patterns match
+// t.String(), schema + "." + name, exactly as Debezium's do:
+// PostgresConnectorConfig passes the mapper x -> x.schema() + "." + x.table()
+// to RelationalDatabaseConnectorConfig (PostgresConnectorConfig.java, the
+// constructor), and RelationalTableFilters builds the table.include.list and
+// table.exclude.list predicates over that mapper (v3.2.4.Final). So "a.b".c
+// and a."b.c" are one string here, as in Debezium; which of them Debezium
+// captures is decided by the publication, by relation (CheckCapturedTables).
 func (ts *tableSelection) selects(t Table) bool {
 	return !isSystemTable(t) &&
 		ts.schemaInclude.include(t.Schema) && ts.schemaExclude.exclude(t.Schema) &&
@@ -538,20 +573,22 @@ func CheckCapturedTables(ctx context.Context, q Querier, publication, mode strin
 		}
 		return pgErr("cannot read Debezium's publication", err)
 	}
-	var tables map[string]bool
+	// Keyed by Table, not by String: Debezium's publication holds relations,
+	// and "a.b".c and a."b.c" share one String.
+	var tables map[Table]bool
 	if !all {
 		rows, err := q.Query(ctx, `SELECT schemaname, tablename FROM pg_publication_tables WHERE pubname = $1`, publication)
 		if err != nil {
 			return pgErr("cannot read Debezium's publication", err)
 		}
 		defer rows.Close()
-		tables = map[string]bool{}
+		tables = map[Table]bool{}
 		for rows.Next() {
 			var t Table
 			if err := rows.Scan(&t.Schema, &t.Name); err != nil {
 				return pgErr("cannot read Debezium's publication", err)
 			}
-			tables[t.String()] = true
+			tables[t] = true
 		}
 		if err := rows.Err(); err != nil {
 			return pgErr("cannot read Debezium's publication", err)
@@ -564,7 +601,7 @@ func CheckCapturedTables(ctx context.Context, q Querier, publication, mode strin
 // from the catalog reads so a unit test can drive it. all is puballtables;
 // tables are the publication's tables when it is not FOR ALL TABLES, and are
 // consumed.
-func decideCaptured(publication, mode string, all bool, tables map[string]bool, computed []Table) error {
+func decideCaptured(publication, mode string, all bool, tables map[Table]bool, computed []Table) error {
 	if mode == PublicationModeFiltered {
 		if all {
 			ce := conduiterr.New(kcmigrate.CodeTablesNotCapturedPG, fmt.Sprintf("Debezium's publication %q is FOR ALL TABLES, which publication.autocreate.mode=filtered cannot run with (Debezium fails to alter it), so the tables it captures cannot be verified", publication))
@@ -581,10 +618,10 @@ func decideCaptured(publication, mode string, all bool, tables map[string]bool, 
 	// Debezium uses this publication as it is: it captures (publication ∩
 	// filter), so every computed table must be in it. Publication tables
 	// outside the filter are not captured and do not matter.
-	var outside []string
+	var outside []Table
 	for _, t := range computed {
-		if !tables[t.String()] {
-			outside = append(outside, t.String())
+		if !tables[t] {
+			outside = append(outside, t)
 		}
 	}
 	// Invariant 3: a computed table outside Debezium's publication is one
@@ -593,7 +630,7 @@ func decideCaptured(publication, mode string, all bool, tables map[string]bool, 
 	if len(outside) != 0 {
 		ce := conduiterr.New(kcmigrate.CodeTablesNotCapturedPG, fmt.Sprintf(
 			"Debezium's publication %q does not hold %s, which the connector's filters select; publication.autocreate.mode=%s uses an existing publication as it is, so Debezium does not capture them",
-			publication, display(strings.Join(outside, ", ")), mode))
+			publication, display(quotedList(outside)), mode))
 		ce.Suggestion = "Nothing was changed. Either add the tables to the publication and restart the connector, so Debezium captures them before the cutover, or narrow the connector's table.include.list to the publication's tables."
 		return ce
 	}
@@ -602,26 +639,26 @@ func decideCaptured(publication, mode string, all bool, tables map[string]bool, 
 
 // compareCaptured is filtered mode's decision: the publication's tables
 // (captured, consumed) must equal the computed set.
-func compareCaptured(publication string, captured map[string]bool, computed []Table) error {
-	var missing []string // captured by Debezium, not computed: the loss direction
-	var extra []string   // computed, not captured
+func compareCaptured(publication string, captured map[Table]bool, computed []Table) error {
+	var missing []Table // captured by Debezium, not computed: the loss direction
+	var extra []Table   // computed, not captured
 	for _, t := range computed {
-		if !captured[t.String()] {
-			extra = append(extra, t.String())
+		if !captured[t] {
+			extra = append(extra, t)
 		}
-		delete(captured, t.String())
+		delete(captured, t)
 	}
-	for n := range captured {
-		missing = append(missing, n)
+	for t := range captured {
+		missing = append(missing, t)
 	}
-	slices.Sort(missing)
-	slices.Sort(extra)
+	slices.SortFunc(missing, compareTables)
+	slices.SortFunc(extra, compareTables)
 	// Invariant 3: publishing a set other than the captured one drops a table.
 	// guard: cutover-captured-tables-equal tests=^TestCompareCaptured$
 	if len(missing) != 0 || len(extra) != 0 {
 		ce := conduiterr.New(kcmigrate.CodeTablesNotCapturedPG, fmt.Sprintf(
 			"the tables computed from the connector's filters differ from the tables Debezium captures (its publication %q): captured but not computed %s, computed but not captured %s",
-			publication, display(strings.Join(missing, ", ")), display(strings.Join(extra, ", "))))
+			publication, display(quotedList(missing)), display(quotedList(extra))))
 		ce.Suggestion = "Nothing was changed. Report this: the filter evaluation disagrees with Debezium; list the tables explicitly with --tables."
 		return ce
 	}

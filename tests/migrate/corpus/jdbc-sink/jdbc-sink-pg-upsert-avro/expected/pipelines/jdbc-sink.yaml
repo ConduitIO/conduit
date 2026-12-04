@@ -16,4 +16,4 @@ pipelines:
         type: destination
         plugin: builtin:postgres
         settings:
-          url: postgres://postgresuser:${KC_JDBC_SINK_CONNECTION_URL_PASSWORD}@postgres.internal.example:5432/inventory
+          url: ${KC_JDBC_SINK_DESTINATION_URL}
