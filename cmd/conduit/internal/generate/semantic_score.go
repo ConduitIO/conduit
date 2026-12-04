@@ -40,6 +40,11 @@ type SemanticResult struct {
 	// a bare "no match", so a human (or a future retry-feedback loop, per
 	// the design doc §3) has something concrete to act on.
 	Issues []string
+	// MissingCapabilities are the capability tags the request required that no
+	// processor in the candidate satisfies, in the request's order. Issues
+	// carries the same findings as text; this is what the retry feedback is
+	// built from.
+	MissingCapabilities []string
 	// SensitiveIssue is non-empty when the request asked to remove or mask
 	// sensitive data and the candidate has no processor able to change a
 	// field (sensitive.go). It forces Match false, and it is kept apart from
@@ -97,13 +102,15 @@ func scoreSemantic(ctx context.Context, expect Expect, candidate string) Semanti
 	}
 
 	procs := allProcessors(p)
+	var missing []string
 	for _, tag := range expect.RequiredCapabilities {
 		if !hasCapability(procs, tag) {
-			issues = append(issues, fmt.Sprintf("missing required capability %q (no matching processor present)", tag))
+			missing = append(missing, tag)
+			issues = append(issues, fmt.Sprintf("%s%q (no matching processor present)", missingCapabilityIssuePrefix, tag))
 		}
 	}
 
-	return SemanticResult{Match: len(issues) == 0, Issues: issues}
+	return SemanticResult{Match: len(issues) == 0, Issues: issues, MissingCapabilities: missing}
 }
 
 // connectorCategories returns the builtin category (bare plugin name) of
