@@ -205,7 +205,18 @@ func writeStructValue(b *bytes.Buffer, s *schema, v any, decimalFormat string) e
 		}
 		writeJSONString(b, f.Name)
 		b.WriteByte(':')
-		if err := writeValue(b, f.Schema, m[f.Name], decimalFormat); err != nil {
+		fv := m[f.Name]
+		if fv == nil && f.Schema.hasNonNullDefault() {
+			// Kafka Connect's Struct.get returns the schema default for a null
+			// field, and the JsonConverter writes what Struct.get returns
+			// (replace.null.with.default, on by default): a NULL column with a
+			// DEFAULT is written as the default, not as null. The descriptor
+			// carries the default in the form the converter writes it
+			// (forDecimalFormat renders decimals), so it is written as it is.
+			b.Write(f.Schema.Default)
+			continue
+		}
+		if err := writeValue(b, f.Schema, fv, decimalFormat); err != nil {
 			return err
 		}
 	}

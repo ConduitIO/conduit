@@ -17,6 +17,7 @@ package debezium
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"fmt"
 	"math"
@@ -419,6 +420,10 @@ func avroScalar(b *bytes.Buffer, s *schema, v any) error {
 }
 
 func avroDecimal(b *bytes.Buffer, v any, s *schema) error {
+	if raw, ok := v.(decimalBytes); ok {
+		avroBytes(b, raw)
+		return nil
+	}
 	str, ok := asDecimalString(v)
 	if !ok {
 		return newCoded(CodeRecordSchemaMismatch, "decimal field is not a string", "")
@@ -454,11 +459,70 @@ func avroStruct(b *bytes.Buffer, s *schema, v any) error {
 		return newCoded(CodeRecordSchemaMismatch, "struct field is not an object: "+err.Error(), "")
 	}
 	for _, f := range s.Fields {
-		if err := avroValue(b, f.Schema, m[f.Name]); err != nil {
+		fv := m[f.Name]
+		if fv == nil && f.Schema.hasNonNullDefault() {
+			// The AvroConverter reads the field with Struct.get, which returns the
+			// schema default for a null (see writeStructValue).
+			def, err := avroDefaultValue(f.Schema)
+			if err != nil {
+				return err
+			}
+			fv = def
+		}
+		if err := avroValue(b, f.Schema, fv); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// decimalBytes is the unscaled big-endian value of a Decimal, already in the
+// form Avro writes it, for a default that the descriptor carries as base64.
+type decimalBytes []byte
+
+// avroDefaultValue returns the typed value of a field's schema default, the
+// value the converter writes for a null. Only the default types the captures
+// pin are supported; anything else fails the record instead of guessing.
+func avroDefaultValue(s *schema) (any, error) {
+	raw := bytes.TrimSpace(s.Default)
+	unsupported := func() (any, error) {
+		return nil, avroUnsupported("a null replaced by a default of type " + s.Type)
+	}
+	switch {
+	case s.Name == nameDecimal:
+		var str string
+		if len(raw) > 0 && raw[0] == '"' {
+			if err := json.Unmarshal(raw, &str); err != nil {
+				return unsupported()
+			}
+			bs, err := base64.StdEncoding.DecodeString(str)
+			if err != nil {
+				return unsupported()
+			}
+			return decimalBytes(bs), nil
+		}
+		return string(raw), nil // a numeric literal at the column scale
+	case s.Type == typeString:
+		var str string
+		if err := json.Unmarshal(raw, &str); err != nil {
+			return unsupported()
+		}
+		return str, nil
+	case s.Type == typeInt16 || s.Type == typeInt32 || s.Type == typeInt64:
+		n, err := strconv.ParseInt(string(raw), 10, 64)
+		if err != nil {
+			return unsupported()
+		}
+		return n, nil
+	case s.Type == typeBoolean:
+		switch string(raw) {
+		case "true":
+			return true, nil
+		case "false":
+			return false, nil
+		}
+	}
+	return unsupported()
 }
 
 // asInt64 accepts the integer shapes record data uses, like writeInt.
