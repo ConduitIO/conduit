@@ -113,6 +113,18 @@ type Change struct {
 	// "provisioning.connector.update"), namespaced the same way
 	// conduiterr.Code reasons are, for consistent agent/UI consumption.
 	Code string `json:"code"`
+	// DropsPosition reports that applying this change deletes the stored
+	// position of a source connector: a delete of a source connector that has
+	// one, whether the connector is removed, renamed (the old id is deleted
+	// and a new one created) or recreated because an immutable field changed.
+	// The new connector starts with no position, so it re-reads (duplicates)
+	// or, for a source that starts at the end without one, skips records
+	// (invariants 2 and 3). Plan sets it and changes Code to
+	// CodeConnectorDropsPosition; ApplyPlan and ApplyPlanLive refuse the plan
+	// unless the caller passes WithPositionReset. Additive field: a consumer
+	// that predates it cannot tell, which is why the API carries
+	// Diff.position_accounting.
+	DropsPosition bool `json:"dropsPosition"`
 }
 
 // liveSwappable reports whether this Change can be applied to a running pipeline
@@ -210,6 +222,18 @@ type Diff struct {
 // Empty reports whether the Diff has no changes, i.e. the desired config
 // already matches the current state (an idempotent re-apply).
 func (d Diff) Empty() bool { return len(d.Changes) == 0 }
+
+// PositionDrops returns the changes that delete a stored source position, in
+// plan order. Empty means the plan keeps every position.
+func (d Diff) PositionDrops() []Change {
+	var out []Change
+	for _, c := range d.Changes {
+		if c.DropsPosition {
+			out = append(out, c)
+		}
+	}
+	return out
+}
 
 // LiveEligible reports whether this whole diff can be applied to a running
 // pipeline in place — without a stop/restart — because it is non-empty and
@@ -314,9 +338,40 @@ func (s *Service) Plan(ctx context.Context, desired config.Pipeline) (Diff, erro
 		changes[i].LiveSwappable = changes[i].liveSwappable()
 	}
 
+	s.markPositionDrops(ctx, oldConfig, changes)
+
 	d := Diff{PipelineID: desired.ID, Changes: changes}
 	d.Hash = d.computeHash(desired)
 	return d, nil
+}
+
+// planForApply recomputes the plan for desired and refuses it, returning the
+// fresh plan with the error in both cases, when the presented hash does not
+// match it (CodePlanStale) or when it deletes a stored source position and opts
+// do not allow that (CodePositionResetRefused). ApplyPlan and ApplyPlanLive
+// share it so the two apply paths cannot drift on either refusal.
+func (s *Service) planForApply(ctx context.Context, desired config.Pipeline, hash string, opts []ApplyOption) (Diff, error) {
+	fresh, err := s.Plan(ctx, desired)
+	if err != nil {
+		return Diff{}, err
+	}
+
+	if fresh.Hash != hash {
+		ce := conduiterr.New(CodePlanStale, fmt.Sprintf(
+			"plan for pipeline %q is stale: the presented hash %q does not match the current plan hash %q; "+
+				"the config file or the live pipeline state changed since the plan was computed", desired.ID, hash, fresh.Hash))
+		ce.Suggestion = "re-run 'conduit pipelines deploy' to compute a fresh plan, review it, then apply its hash"
+		return fresh, ce
+	}
+
+	// Invariant 2: a plan that deletes a stored source position is refused
+	// unless the caller said it is intended. The hash binds the caller to this
+	// exact plan, so what is allowed is what was shown.
+	// guard: position-reset-refused tests=TestApplyPlan_RefusesPositionDrop|TestApplyPlanLive_RefusesPositionDrop
+	if err := fresh.CheckPositionReset(opts...); err != nil {
+		return fresh, err
+	}
+	return fresh, nil
 }
 
 // ApplyPlan recomputes Plan(ctx, desired) and refuses to run unless hash
@@ -337,23 +392,15 @@ func (s *Service) Plan(ctx context.Context, desired config.Pipeline) (Diff, erro
 // (a)); an operator must stop the pipeline first. The check is skipped when
 // there is nothing to do (Diff.Empty()) so a no-op re-apply against a
 // running pipeline stays idempotent instead of being needlessly refused.
-func (s *Service) ApplyPlan(ctx context.Context, desired config.Pipeline, hash string) (Diff, error) {
+func (s *Service) ApplyPlan(ctx context.Context, desired config.Pipeline, hash string, opts ...ApplyOption) (Diff, error) {
 	// Tier-1 hard gate: serialize every ApplyPlan/ApplyPlanLive call for this
 	// pipeline ID — see lock.go's doc and pipelineLocks.
 	unlock := s.pipelineLocks.Lock(desired.ID)
 	defer unlock()
 
-	fresh, err := s.Plan(ctx, desired)
+	fresh, err := s.planForApply(ctx, desired, hash, opts)
 	if err != nil {
-		return Diff{}, err
-	}
-
-	if fresh.Hash != hash {
-		ce := conduiterr.New(CodePlanStale, fmt.Sprintf(
-			"plan for pipeline %q is stale: the presented hash %q does not match the current plan hash %q; "+
-				"the config file or the live pipeline state changed since the plan was computed", desired.ID, hash, fresh.Hash))
-		ce.Suggestion = "re-run 'conduit pipelines deploy' to compute a fresh plan, review it, then apply its hash"
-		return fresh, ce
+		return fresh, err
 	}
 
 	if fresh.Empty() {
@@ -481,7 +528,7 @@ func (s *Service) transactionalImport(ctx context.Context, desired config.Pipeli
 // design work, risks silently under-draining a change that looks in-place but
 // isn't (see the design doc's Item 6 rework, which made the same conservative
 // call for the operator-authorization gate).
-func (s *Service) ApplyPlanLive(ctx context.Context, desired config.Pipeline, hash string, allowRestartOnRunning bool) (Diff, error) {
+func (s *Service) ApplyPlanLive(ctx context.Context, desired config.Pipeline, hash string, allowRestartOnRunning bool, opts ...ApplyOption) (Diff, error) {
 	// Tier-1 hard gate: serialize every ApplyPlan/ApplyPlanLive call for this
 	// pipeline ID for the method's *entire* body — see lock.go's doc. Holding
 	// this lock across the running-check(s), the authorization gate, and the
@@ -492,17 +539,9 @@ func (s *Service) ApplyPlanLive(ctx context.Context, desired config.Pipeline, ha
 	unlock := s.pipelineLocks.Lock(desired.ID)
 	defer unlock()
 
-	fresh, err := s.Plan(ctx, desired)
+	fresh, err := s.planForApply(ctx, desired, hash, opts)
 	if err != nil {
-		return Diff{}, err
-	}
-
-	if fresh.Hash != hash {
-		ce := conduiterr.New(CodePlanStale, fmt.Sprintf(
-			"plan for pipeline %q is stale: the presented hash %q does not match the current plan hash %q; "+
-				"the config file or the live pipeline state changed since the plan was computed", desired.ID, hash, fresh.Hash))
-		ce.Suggestion = "re-run 'conduit pipelines deploy' to compute a fresh plan, review it, then apply its hash"
-		return fresh, ce
+		return fresh, err
 	}
 
 	if fresh.Empty() {

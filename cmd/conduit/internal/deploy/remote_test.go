@@ -17,13 +17,17 @@ package deploy
 import (
 	"context"
 	"net"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/conduitio/conduit/pkg/conduit"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/http/api"
 	"github.com/conduitio/conduit/pkg/http/api/fromproto"
+	"github.com/conduitio/conduit/pkg/provisioning"
 	"github.com/conduitio/conduit/pkg/provisioning/config"
 	apiv1 "github.com/conduitio/conduit/proto/api/v1"
 	"github.com/google/go-cmp/cmp"
@@ -40,14 +44,30 @@ import (
 // database behind it.
 type fakePipelineServer struct {
 	apiv1.UnimplementedPipelineServiceServer
+	apiv1.UnimplementedInformationServiceServer
 	diff *apiv1.Diff
+
+	mu         sync.Mutex
+	plans      int
+	applyReqs  []*apiv1.ApplyPipelineRequest
+	serverInfo string
+}
+
+func (f *fakePipelineServer) GetInfo(context.Context, *apiv1.GetInfoRequest) (*apiv1.GetInfoResponse, error) {
+	return &apiv1.GetInfoResponse{Info: &apiv1.Info{Version: f.serverInfo}}, nil
 }
 
 func (f *fakePipelineServer) PlanPipeline(context.Context, *apiv1.PlanPipelineRequest) (*apiv1.PlanPipelineResponse, error) {
+	f.mu.Lock()
+	f.plans++
+	f.mu.Unlock()
 	return &apiv1.PlanPipelineResponse{Diff: f.diff}, nil
 }
 
-func (f *fakePipelineServer) ApplyPipeline(context.Context, *apiv1.ApplyPipelineRequest) (*apiv1.ApplyPipelineResponse, error) {
+func (f *fakePipelineServer) ApplyPipeline(_ context.Context, req *apiv1.ApplyPipelineRequest) (*apiv1.ApplyPipelineResponse, error) {
+	f.mu.Lock()
+	f.applyReqs = append(f.applyReqs, req)
+	f.mu.Unlock()
 	return &apiv1.ApplyPipelineResponse{Diff: f.diff}, nil
 }
 
@@ -55,6 +75,12 @@ func (f *fakePipelineServer) ApplyPipeline(context.Context, *apiv1.ApplyPipeline
 // CheckHealth needs, plus a fake PipelineService) on an OS-assigned loopback
 // port, returning its address. The server is stopped via t.Cleanup.
 func startFakeServer(t *testing.T, diff *apiv1.Diff) string {
+	t.Helper()
+	addr, _ := startFakeServerWithState(t, diff)
+	return addr
+}
+
+func startFakeServerWithState(t *testing.T, diff *apiv1.Diff) (string, *fakePipelineServer) {
 	t.Helper()
 	var lc net.ListenConfig
 	lis, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
@@ -64,12 +90,14 @@ func startFakeServer(t *testing.T, diff *apiv1.Diff) string {
 
 	srv := grpc.NewServer()
 	healthgrpc.RegisterHealthServer(srv, api.NewHealthServer(nil, log.Nop()))
-	apiv1.RegisterPipelineServiceServer(srv, &fakePipelineServer{diff: diff})
+	fake := &fakePipelineServer{diff: diff, serverInfo: "v0.22.0"}
+	apiv1.RegisterPipelineServiceServer(srv, fake)
+	apiv1.RegisterInformationServiceServer(srv, fake)
 
 	go func() { _ = srv.Serve(lis) }()
 	t.Cleanup(srv.Stop)
 
-	return lis.Addr().String()
+	return lis.Addr().String(), fake
 }
 
 // TestNewService_PrefersLiveServer is the regression test for AC-8's "uses
@@ -80,7 +108,7 @@ func startFakeServer(t *testing.T, diff *apiv1.Diff) string {
 func TestNewService_PrefersLiveServer(t *testing.T) {
 	is := is.New(t)
 
-	want := &apiv1.Diff{PipelineId: "p1", Hash: "remote-hash"}
+	want := &apiv1.Diff{PipelineId: "p1", Hash: "remote-hash", PositionAccounting: true}
 	addr := startFakeServer(t, want)
 
 	var cfg conduit.Config
@@ -161,5 +189,85 @@ func TestPipelineDocument_RoundTripsThroughServerEnrich(t *testing.T) {
 	// nil and empty slices are the same thing here, the proto has no nil.
 	if diff := cmp.Diff(enriched, got, cmpopts.EquateEmpty()); diff != "" {
 		t.Fatalf("server-side Enrich(document) differs from the enriched file (-want +got):\n%s", diff)
+	}
+}
+
+func remoteFor(t *testing.T, diff *apiv1.Diff) (*RemoteService, *fakePipelineServer) {
+	t.Helper()
+	addr, fake := startFakeServerWithState(t, diff)
+	var cfg conduit.Config
+	cfg.API.GRPC.Address = addr
+	svc, cleanup, err := NewService(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cleanup() })
+	rs, ok := svc.(*RemoteService)
+	if !ok {
+		t.Fatalf("NewService returned %T, want *RemoteService", svc)
+	}
+	return rs, fake
+}
+
+// TestRemoteService_RefusesServerWithoutPositionAccounting: a server that
+// predates position accounting (its plan has position_accounting=false) cannot
+// be planned against or applied to. Pipelines it deployed store doubled
+// connector ids, so this CLI would plan to delete and recreate every
+// connector, and the older server would apply that without enforcing
+// allow_position_reset. Plan and ApplyPlan must both refuse with
+// provisioning.server_too_old, and ApplyPlan must never send an apply.
+func TestRemoteService_RefusesServerWithoutPositionAccounting(t *testing.T) {
+	old := &apiv1.Diff{PipelineId: "p1", Hash: "h"} // PositionAccounting unset, as an older server leaves it
+	rs, fake := remoteFor(t, old)
+
+	check := func(err error) {
+		t.Helper()
+		var ce *conduiterr.ConduitError
+		if !cerrors.As(err, &ce) || ce.Code.Reason() != CodeServerTooOld.Reason() {
+			t.Fatalf("err = %v, want code %s", err, CodeServerTooOld.Reason())
+		}
+		if !strings.Contains(ce.Message, "v0.22.0") {
+			t.Fatalf("message does not name the server version: %s", ce.Message)
+		}
+	}
+	_, err := rs.Plan(context.Background(), config.Pipeline{ID: "p1"})
+	check(err)
+	_, err = rs.ApplyPlan(context.Background(), config.Pipeline{ID: "p1"}, "h", provisioning.WithPositionReset())
+	check(err)
+
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if len(fake.applyReqs) != 0 {
+		t.Fatalf("ApplyPipeline was sent to a server that cannot enforce the position gate: %d request(s)", len(fake.applyReqs))
+	}
+}
+
+// TestRemoteService_ApplyPlan_SendsPositionReset: the choice goes on the wire,
+// off by default; the Drops flag survives the proto round trip; and ApplyPlan
+// without a prior Plan (the `apply --plan-hash` path) checks the server first.
+func TestRemoteService_ApplyPlan_SendsPositionReset(t *testing.T) {
+	diff := &apiv1.Diff{PipelineId: "p1", Hash: "h", PositionAccounting: true, Changes: []*apiv1.Diff_Change{
+		{Resource: "connector", Id: "p1:src", Action: "delete", Effect: "restart", Code: provisioning.CodeConnectorDropsPosition, DropsPosition: true},
+	}}
+	rs, fake := remoteFor(t, diff)
+
+	got, err := rs.ApplyPlan(context.Background(), config.Pipeline{ID: "p1"}, "h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.PositionDrops()) != 1 || got.PositionDrops()[0].ID != "p1:src" {
+		t.Fatalf("DropsPosition lost in the proto round trip: %+v", got.Changes)
+	}
+	if _, err := rs.ApplyPlan(context.Background(), config.Pipeline{ID: "p1"}, "h", provisioning.WithPositionReset()); err != nil {
+		t.Fatal(err)
+	}
+
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if fake.plans != 1 {
+		t.Fatalf("plans = %d, want exactly 1 (the capability check before the first apply)", fake.plans)
+	}
+	if len(fake.applyReqs) != 2 || fake.applyReqs[0].AllowPositionReset || !fake.applyReqs[1].AllowPositionReset {
+		t.Fatalf("allow_position_reset on the wire = %v, want [false true]", fake.applyReqs)
 	}
 }
