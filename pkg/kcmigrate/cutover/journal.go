@@ -97,14 +97,17 @@ type JournalPostgres struct {
 // saved before the stop, secrets redacted. Stop is what was observed once it
 // had stopped.
 type JournalDebezium struct {
-	Connector       string          `json:"connector"`
-	SlotName        string          `json:"slotName"`
-	PublicationName string          `json:"publicationName"`
-	ConnectURL      string          `json:"connectUrl,omitempty"`
-	StopMethod      string          `json:"stopMethod,omitempty"`
-	FlushAtWait     string          `json:"flushAtWait,omitempty"`
-	Config          *JournalConfig  `json:"debeziumConfig,omitempty"`
-	Stop            *JournalStopped `json:"stopped,omitempty"`
+	Connector       string `json:"connector"`
+	SlotName        string `json:"slotName"`
+	PublicationName string `json:"publicationName"`
+	// PublicationIdentity is dbzoffset.PublicationIdentity of Debezium's
+	// publication as Prepare checked it, "" for decoderbufs.
+	PublicationIdentity string          `json:"publicationIdentity,omitempty"`
+	ConnectURL          string          `json:"connectUrl,omitempty"`
+	StopMethod          string          `json:"stopMethod,omitempty"`
+	FlushAtWait         string          `json:"flushAtWait,omitempty"`
+	Config              *JournalConfig  `json:"debeziumConfig,omitempty"`
+	Stop                *JournalStopped `json:"stopped,omitempty"`
 }
 
 // JournalConfig is the saved Debezium connector config, the body POST

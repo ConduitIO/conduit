@@ -21,6 +21,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/conduitio/conduit-connector-postgres/source/dbzoffset"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/kcmigrate"
@@ -82,6 +83,17 @@ type Prepared struct {
 	Session *Session
 
 	params Params
+	// reads, when set, replaces Q for the Debezium-side reads after the
+	// wait (stopDebezium); only unit tests set it.
+	reads Querier
+}
+
+// querier is the connection the Debezium-side reads after the wait use.
+func (p *Prepared) querier() Querier {
+	if p.reads != nil {
+		return p.reads
+	}
+	return p.Q
 }
 
 // Close ends the lock session (which drops the locks) and the connection.
@@ -138,7 +150,7 @@ func Prepare(ctx context.Context, p Params) (_ *Prepared, err error) {
 		}
 	}()
 
-	si, err := serverPreflight(ctx, q, p)
+	si, dbzPubID, err := serverPreflight(ctx, q, p)
 	if err != nil {
 		return nil, err
 	}
@@ -181,6 +193,7 @@ func Prepare(ctx context.Context, p Params) (_ *Prepared, err error) {
 		}
 	} else {
 		journal = newJournal(p, cfg, si, ident.SystemID, ident.Timeline)
+		journal.Debezium.PublicationIdentity = dbzPubID
 	}
 	pr := &Prepared{Journal: journal, Server: si, Q: q, Session: sess, params: p}
 
@@ -192,28 +205,30 @@ func Prepare(ctx context.Context, p Params) (_ *Prepared, err error) {
 
 // serverPreflight runs the checks that need only the server, before any lock or
 // object exists: the version, a primary, Lc not ahead of the WAL, Debezium's
-// slot on this server, the tables, and room for the locks and the slot.
-func serverPreflight(ctx context.Context, q *pgx.Conn, p Params) (ServerInfo, error) {
+// slot on this server, the tables, and room for the locks and the slot. It
+// returns Debezium's publication identity (dbzoffset.PublicationIdentity), or
+// "" when Debezium's slot uses decoderbufs and reads no publication.
+func serverPreflight(ctx context.Context, q *pgx.Conn, p Params) (ServerInfo, string, error) {
 	si, err := ReadServerInfo(ctx, q)
 	if err != nil {
-		return si, err
+		return si, "", err
 	}
 	if err := CheckServer(si, p.LSNCommit); err != nil {
-		return si, err
+		return si, "", err
 	}
 	dbz, err := CheckDebeziumSlot(ctx, q, si, p.DebeziumSlot, p.DebeziumPlugin)
 	if err != nil {
-		return si, err
+		return si, "", err
 	}
 	for _, t := range p.Tables {
 		var found bool
 		if err := q.QueryRow(ctx, "SELECT to_regclass($1) IS NOT NULL", t.Quoted()).Scan(&found); err != nil {
-			return si, pgErr("cannot look up table "+t.String(), err)
+			return si, "", pgErr("cannot look up table "+t.String(), err)
 		}
 		if !found {
 			ce := conduiterr.New(kcmigrate.CodeTablesNotCapturedPG, fmt.Sprintf("table %s does not exist in database %q", t, si.Database))
 			ce.Suggestion = "check the table list against the catalog"
-			return si, ce
+			return si, "", ce
 		}
 	}
 	// Invariant 3: the computed set must be the set Debezium captures. With
@@ -221,16 +236,25 @@ func serverPreflight(ctx context.Context, q *pgx.Conn, p Params) (ServerInfo, er
 	// other plugin is checked, so an unexpected one fails closed.
 	// (compareCaptured and decideCaptured hold the guards;
 	// TestPrepare_CapturedTables... holds this call.)
+	var pubID string
 	if dbz.Plugin != pluginDecoderbufs {
+		// The identity is read before the tables are checked, so any change
+		// after the check also changes it and is refused later
+		// (recheckCaptured). A missing publication is reported by the check.
+		var idErr error
+		pubID, idErr = dbzoffset.PublicationIdentity(ctx, q, debeziumPublicationName(p.DebeziumPublication))
 		if err := CheckCapturedTables(ctx, q, p.DebeziumPublication, p.DebeziumPublicationMode, p.Tables); err != nil {
-			return si, err
+			return si, "", err
+		}
+		if idErr != nil {
+			return si, "", publicationIdentityErr(false, idErr)
 		}
 	}
 	existing, err := ReadSlot(ctx, q, si.VersionNum, p.ConduitSlot)
 	if err != nil {
-		return si, err
+		return si, "", err
 	}
-	return si, Headroom(ctx, q, existing != nil)
+	return si, pubID, Headroom(ctx, q, existing != nil)
 }
 
 func newJournal(p Params, cfg *pgx.ConnConfig, si ServerInfo, systemID string, timeline int32) *Journal {
@@ -238,7 +262,7 @@ func newJournal(p Params, cfg *pgx.ConnConfig, si ServerInfo, systemID string, t
 	return &Journal{
 		Pipeline: p.Pipeline, Step: StepPreflight,
 		Postgres:    JournalPostgres{URL: RedactedURL(cfg), Database: si.Database, SystemIdentifier: systemID, Timeline: timeline},
-		Debezium:    JournalDebezium{Connector: p.Connector, SlotName: p.DebeziumSlot},
+		Debezium:    JournalDebezium{Connector: p.Connector, SlotName: p.DebeziumSlot, PublicationName: debeziumPublicationName(p.DebeziumPublication)},
 		Slot:        JournalSlot{Name: p.ConduitSlot},
 		Publication: JournalPublication{Name: p.ConduitPublication, Tables: tables},
 	}

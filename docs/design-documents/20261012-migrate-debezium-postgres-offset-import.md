@@ -264,8 +264,54 @@ marked _before slot creation_ also run before `CREATE_REPLICATION_SLOT`.
   overwritten;
 - `cdcMode` and `snapshotMode`.
 
-After the stop, only two checks can still fail: Lc ≥ C, and the identity
-re-check.
+After the stop, only three checks can still fail: Lc ≥ C, the identity
+re-check, and what Debezium captures (below).
+
+**What Debezium captures, checked again at the stop (#3591).** Debezium
+reads its publication while it runs. With a RUNNING Debezium 3.2.4.Final on
+PG 16, after `ALTER PUBLICATION ... DROP TABLE` the dropped table's topic
+received nothing more, and the task stayed RUNNING. A check made only before
+slot creation therefore does not cover the wait. Prepare records the identity
+of Debezium's publication (`dbzoffset.PublicationIdentity`), read before it
+checks the tables, in the journal. The same three checks run right before the
+stop request, and again once Debezium's slot is inactive after the stop, before
+`stopped` is journalled:
+
+- the publication still holds the journalled tables (`CheckCapturedTables`);
+- its identity is still the recorded one. On PG 16.16 the identity changes
+  when a table is dropped and added back, when a row filter is set, and when
+  the `publish` flags change, and it does not change for an `ALTER PUBLICATION
+  ... SET TABLE` of the same tables, which filtered mode runs at every task
+  start. A table dropped and added back lists the same tables again, and
+  Debezium captured nothing from it in between;
+- the filters in the config saved at `config_saved` select exactly the
+  journalled tables (`ResolveTables`). This refuses a table created since that
+  a pattern selects and the publication streams (FOR ALL TABLES, or a
+  publication that lists it). Its rows are in Kafka up to Lc and in no slot
+  after it.
+
+A change before the stop is refused with `tables_not_captured` and stops
+nothing. After the stop, the same code comes with the rollback suggestion
+(`--check-rollback`, then the runbook). Tables are compared as (schema, name),
+never by their `schema.table` text. With decoderbufs there is no publication,
+and only the filters are checked.
+
+What remains after the last check:
+
+- A change made after Debezium's walsender has exited cannot change what
+  Debezium captured, but the check cannot tell it from one made just before
+  the exit. It is refused too: fail closed.
+- Once `stopped` is journalled, Debezium's publication no longer matters.
+  Conduit's slot reads Conduit's publication, whose identity the connector
+  checks again at `Open`. So the handoff needs no further check of Debezium's
+  publication.
+- A table created after the stop that the filters select is captured by
+  neither side. Debezium never saw it, so nothing is lost relative to
+  Debezium. The cutover's table list is frozen, and the CLI's report must say
+  so.
+- A table dropped from Debezium's publication and added back before Prepare
+  is not visible: pgoutput reads the historic catalog, and nothing records the
+  change. That gap is Debezium's, from before the cutover began.
 
 **Identity proof (S13).**
 

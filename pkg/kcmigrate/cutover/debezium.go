@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -117,7 +118,9 @@ func StopMethodFor(kafkaVersion string) string {
 // Invariant 3: Debezium is stopped only once Conduit's slot is proven to cover
 // everything Debezium has not yet delivered: Debezium's committed lsn_commit
 // and its slot have both passed C, so every change after C is in Conduit's slot
-// and every change before the committed offset is in Kafka.
+// and every change before the committed offset is in Kafka. What Debezium
+// captures is checked again right before the stop and once it has stopped
+// (recheckCaptured): Debezium follows its publication while it runs.
 func (p *Prepared) Continue(ctx context.Context, d DebeziumParams) (*Observed, error) {
 	d.defaults()
 	j, pp := p.Journal, p.params
@@ -389,11 +392,129 @@ func (p *Prepared) stopDebezium(ctx context.Context, d DebeziumParams) (*Observe
 	}
 	alreadyStopped := (deleted && !found) || (found && st.State == stateStopped && len(st.Tasks) == 0)
 	if !alreadyStopped {
+		// Invariant 3: Debezium follows its publication while it runs, and
+		// Prepare checked it before C. A change since then is refused while
+		// Debezium still runs, so nothing is stopped for a cutover that
+		// cannot finish. observeStopped checks again once it has stopped.
+		// guard: cutover-recheck-before-stop tests=^TestStopDebezium_RechecksWhatDebeziumCaptures$
+		if err := p.recheckCaptured(ctx, false); err != nil {
+			return nil, err
+		}
 		if err := p.issueStop(ctx, d, deleted, found && st.State == stateStopped); err != nil {
 			return nil, err
 		}
 	}
 	return p.observeStopped(ctx, d)
+}
+
+// testHookAfterStopIssued runs right after the stop or delete request
+// returns, before the cutover waits for the connector to stop. Set only by
+// tests.
+var testHookAfterStopIssued func()
+
+// recheckCaptured refuses when what Debezium captures is no longer what the
+// cutover began with: the tables its filters select in the config saved at
+// config_saved, the tables its publication holds (CheckCapturedTables) and the
+// publication's identity (dbzoffset.PublicationIdentity), which changes when a
+// table is dropped from it and added back, though its tables look the same
+// afterwards: Debezium captured nothing from that table in between. stopped
+// says whether Debezium has stopped, which decides what the operator does.
+//
+// Debezium reads its publication while it runs (round 7 on #3591: after
+// ALTER PUBLICATION ... DROP TABLE on a RUNNING Debezium 3.2.4.Final, the
+// dropped table's topic received nothing more), so a check made only at
+// Prepare does not cover the wait.
+func (p *Prepared) recheckCaptured(ctx context.Context, stopped bool) error {
+	pp, j, q := p.params, p.Journal, p.querier()
+	if j.Debezium.Config == nil {
+		return invalidJournal(pp.JournalDir+"/"+pp.Pipeline+".cutover.json", "is past config_saved and has no saved Debezium config")
+	}
+	slot, err := ReadSlot(ctx, q, p.Server.VersionNum, pp.DebeziumSlot)
+	if err != nil {
+		return err
+	}
+	if slot == nil || slot.Lost() {
+		return identityMismatch(fmt.Sprintf("Debezium's slot %q is missing or lost", pp.DebeziumSlot))
+	}
+	pub := debeziumPublicationName(pp.DebeziumPublication)
+	var pubID string
+	if slot.Plugin != pluginDecoderbufs {
+		// Read before the tables, as in Prepare.
+		var idErr error
+		pubID, idErr = dbzoffset.PublicationIdentity(ctx, q, pub)
+		if err := CheckCapturedTables(ctx, q, pp.DebeziumPublication, pp.DebeziumPublicationMode, j.Publication.Tables); err != nil {
+			return capturedChanged(stopped, err)
+		}
+		if idErr != nil {
+			return publicationIdentityErr(stopped, idErr)
+		}
+	}
+	computed, err := ResolveTables(ctx, q, tableFilterOf(j.Debezium.Config.Config))
+	if err != nil {
+		return capturedChanged(stopped, err)
+	}
+	return decideCapturedUnchanged(stopped, pub, j.Publication.Tables, computed, j.Debezium.PublicationIdentity, pubID)
+}
+
+// decideCapturedUnchanged is recheckCaptured's decision: the tables the
+// connector's filters select now (computed) must be the journalled ones, and
+// Debezium's publication identity must be the one Prepare recorded. Pure.
+func decideCapturedUnchanged(stopped bool, pub string, journalled, computed []Table, recordedID, nowID string) error {
+	have, want := slices.Clone(computed), slices.Clone(journalled)
+	slices.SortFunc(have, compareTables)
+	slices.SortFunc(want, compareTables)
+	// Invariant 3: a table the filters select now and did not at Prepare
+	// (created since, matched by a pattern) is in Kafka up to Lc and in no
+	// slot after it; one they no longer select was captured until the change.
+	// guard: cutover-captured-tables-unchanged tests=^TestDecideCapturedUnchanged$
+	if !slices.Equal(have, want) {
+		return capturedChanged(stopped, conduiterr.New(kcmigrate.CodeTablesNotCapturedPG, fmt.Sprintf(
+			"the connector's filters select [%s] now, and the cutover began with [%s]", quotedList(have), quotedList(want))))
+	}
+	// Invariant 3: a publication changed since Prepare may have stopped
+	// Debezium capturing a table for a while, even if it lists the same
+	// tables again now.
+	// guard: cutover-debezium-publication-unchanged tests=^TestDecideCapturedUnchanged$
+	if nowID != recordedID {
+		return capturedChanged(stopped, conduiterr.New(kcmigrate.CodeTablesNotCapturedPG, fmt.Sprintf(
+			"Debezium's publication %q changed since the cutover began (identity %s, recorded %s): a table dropped from it was not captured from then on, even if it was added back",
+			pub, display(nowID), display(recordedID))))
+	}
+	return nil
+}
+
+// publicationIdentityErr is a failure to read Debezium's publication identity
+// after its tables were read: a coded one (the publication was missing at the
+// first read and is there at the second) is a change; anything else is a
+// failure to read Postgres.
+func publicationIdentityErr(stopped bool, err error) error {
+	if dbzoffset.CodeOf(err) != "" {
+		return capturedChanged(stopped, err)
+	}
+	return pgErr("cannot read Debezium's publication", err)
+}
+
+// capturedChanged is the refusal for a change in what Debezium captures during
+// the cutover. A failure to reach Postgres is returned as it is.
+func capturedChanged(stopped bool, cause error) error {
+	if reasonOf(cause) == kcmigrate.CodePostgresUnreachable.Reason() {
+		return cause
+	}
+	msg := cause.Error()
+	if ce, ok := conduiterr.Get(cause); ok {
+		msg = ce.Message
+	}
+	ce := conduiterr.Wrap(kcmigrate.CodeTablesNotCapturedPG, "what Debezium captures changed during the cutover: "+msg, cause)
+	if stopped {
+		ce.Suggestion = "Debezium is stopped; do not start Conduit from this cutover. Go back to Debezium with the manual runbook " +
+			"(`conduit migrate kafka-connect --check-rollback` first), restore its publication and filters to the tables the cutover began with " +
+			"(a table that Debezium stopped capturing needs a new snapshot in Debezium), then run the cutover again from the start"
+	} else {
+		ce.Suggestion = "Nothing was stopped, and Debezium is still running. Restore Debezium's publication and filters to the tables the cutover began with " +
+			"(a table that Debezium stopped capturing needs a new snapshot in Debezium), or keep the change; either way, start the cutover over: " +
+			"the manual reset (\"Going back to Debezium\"), then --cutover again"
+	}
+	return ce
 }
 
 // deleteNeedsTopicReader is the refusal for a delete-style stop without a way
@@ -429,6 +550,9 @@ func (p *Prepared) issueStop(ctx context.Context, d DebeziumParams, deleted, fin
 		if err != nil {
 			return err
 		}
+		if testHookAfterStopIssued != nil {
+			testHookAfterStopIssued()
+		}
 	}
 	return d.Connect.WaitStopped(ctx, pp.Connector, deleted, d.StopTimeout, d.Poll)
 }
@@ -459,7 +583,7 @@ func (p *Prepared) observeStopped(ctx context.Context, d DebeziumParams) (*Obser
 	var slot *SlotRow
 	deadline := time.Now().Add(d.StopTimeout)
 	for {
-		if slot, err = ReadSlot(ctx, p.Q, p.Server.VersionNum, pp.DebeziumSlot); err != nil {
+		if slot, err = ReadSlot(ctx, p.querier(), p.Server.VersionNum, pp.DebeziumSlot); err != nil {
 			return nil, err
 		}
 		if slot == nil || !slot.Active {
@@ -478,6 +602,14 @@ func (p *Prepared) observeStopped(ctx context.Context, d DebeziumParams) (*Obser
 	}
 	obs, err := checkStopped(off.LSNCommit, slot, p.C)
 	if err != nil {
+		return nil, err
+	}
+	// Invariant 3: the state Debezium finished with. A change between the
+	// check before the stop and the walsender's exit is seen only here; one
+	// after the exit cannot change what Debezium captured, but cannot be
+	// told apart, so it is refused too.
+	// guard: cutover-recheck-after-stop tests=^TestObserveStopped_RechecksWhatDebeziumCaptured$
+	if err := p.recheckCaptured(ctx, true); err != nil {
 		return nil, err
 	}
 	obs.Offset = found.Offset

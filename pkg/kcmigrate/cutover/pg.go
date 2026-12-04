@@ -518,6 +518,25 @@ const (
 // debeziumDefaultPublication is Debezium's default publication.name.
 const debeziumDefaultPublication = "dbz_publication"
 
+// debeziumPublicationName is publication.name as Debezium reads it: empty is
+// its default.
+func debeziumPublicationName(name string) string {
+	if name == "" {
+		return debeziumDefaultPublication
+	}
+	return name
+}
+
+// tableFilterOf is the TableFilter of a Debezium connector config.
+func tableFilterOf(cfg map[string]string) TableFilter {
+	return TableFilter{
+		SchemaInclude: cfg[keySchemaInclude], SchemaExclude: cfg[keySchemaExclude],
+		TableInclude: cfg[keyTableInclude], TableExclude: cfg[keyTableExclude],
+		IgnoreBuiltin:   cfg["table.ignore.builtin"],
+		DatabaseInclude: cfg["database.include.list"], DatabaseExclude: cfg["database.exclude.list"],
+	}
+}
+
 // CheckCapturedTables checks that the tables ResolveTables computed are the
 // tables a pgoutput Debezium connector captures: its filter (computed) ANDed
 // with its publication. publication and mode are publication.name and
@@ -551,9 +570,7 @@ const debeziumDefaultPublication = "dbz_publication"
 // committed offset is the cutover's start, so the publication it ran with was
 // dropped since, and what it captured cannot be read back: fail closed.
 func CheckCapturedTables(ctx context.Context, q Querier, publication, mode string, computed []Table) error {
-	if publication == "" {
-		publication = debeziumDefaultPublication
-	}
+	publication = debeziumPublicationName(publication)
 	if mode == "" {
 		mode = PublicationModeAllTables
 	}

@@ -1128,3 +1128,142 @@ func TestConnectrest_RealWorker(t *testing.T) {
 	is.NoErr(cl.Delete(ctx, name))
 	is.NoErr(cl.WaitStopped(ctx, name, true, 30*time.Second, 200*time.Millisecond))
 }
+
+// Round 7 on #3591: a RUNNING Debezium 3.2.4.Final follows ALTER PUBLICATION
+// without a restart (after DROP TABLE, the dropped table's topic received
+// nothing more), so the publication Prepare checked can change before the
+// stop. A change made after the wait, before the stop request, is refused and
+// leaves Debezium running; dropping the table and adding it back lists the
+// same tables again and is refused too, by the publication's identity: the
+// table was not captured in between.
+func TestContinue_PublicationChangedBeforeTheStop_Refused(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		alter func(e *denv, pub string)
+	}{
+		{"drop table", func(e *denv, pub string) { e.exec("ALTER PUBLICATION " + pub + " DROP TABLE " + e.table) }},
+		{"drop and add back", func(e *denv, pub string) {
+			e.exec("ALTER PUBLICATION " + pub + " DROP TABLE " + e.table)
+			e.exec("ALTER PUBLICATION " + pub + " ADD TABLE " + e.table)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newDenv(t)
+			is := is.New(t)
+			ctx := context.Background()
+			stop := e.commits()
+			defer stop()
+			p := e.mustPrepare()
+			defer p.Close(ctx)
+			d := e.dparams()
+			// ValidateConfig runs after the wait and before the stop.
+			d.ValidateConfig = func(map[string]string) error {
+				tc.alter(e, e.p.DebeziumPublication)
+				return nil
+			}
+			_, err := p.Continue(ctx, d)
+			is.Equal(reason(err), "postgres.import.tables_not_captured")
+			is.True(strings.Contains(err.Error(), "changed during the cutover"))
+			is.True(strings.Contains(suggestion(err), "Nothing was stopped"))
+			st := e.status()
+			is.Equal(st.State, "RUNNING") // nothing was stopped
+			j, err := ReadJournal(e.dir, e.p.Pipeline)
+			is.NoErr(err)
+			is.True(j.Step.Before(StepStopped))
+		})
+	}
+}
+
+// The same change made once the stop has been requested, while Debezium's
+// walsender may still be streaming, is seen only by the check after the
+// stop: refused before stopped is journalled.
+func TestContinue_PublicationChangedAfterTheStopIssued_Refused(t *testing.T) {
+	e := newDenv(t)
+	is := is.New(t)
+	ctx := context.Background()
+	stop := e.commits()
+	defer stop()
+	p := e.mustPrepare()
+	defer p.Close(ctx)
+	testHookAfterStopIssued = func() {
+		e.exec("ALTER PUBLICATION " + e.p.DebeziumPublication + " DROP TABLE " + e.table)
+	}
+	t.Cleanup(func() { testHookAfterStopIssued = nil })
+	_, err := p.Continue(ctx, e.dparams())
+	is.Equal(reason(err), "postgres.import.tables_not_captured")
+	is.True(strings.Contains(suggestion(err), "Debezium is stopped"))
+	is.True(strings.Contains(suggestion(err), "--check-rollback"))
+	is.Equal(e.status().State, "STOPPED")
+	j, err := ReadJournal(e.dir, e.p.Pipeline)
+	is.NoErr(err)
+	is.Equal(j.Step, StepStopping)
+	is.True(j.Debezium.Stop == nil)
+
+	// A re-run refuses again (here in Prepare's own check, which reads the
+	// publication too): the publication is still not the one the cutover
+	// began with.
+	p.Close(ctx)
+	p2, err := Prepare(ctx, e.p)
+	if err == nil {
+		defer p2.Close(ctx)
+		_, err = p2.Continue(ctx, e.dparams())
+	}
+	is.Equal(reason(err), "postgres.import.tables_not_captured")
+}
+
+// Round 7 on #3584: "<n>.x".y and <n>."x.y" share the text <n>.x.y, which
+// Debezium's filter matches, but its publication holds relations. With a
+// FOR TABLE "<n>.x".y publication in all_tables mode, Debezium captures only
+// that table. A row goes into <n>."x.y" and then into a marker table; once
+// the marker's topic exists, the first row has been through Debezium, and the
+// <n>.x.y topic (both tables would write there) must not exist. A row into
+// "<n>.x".y then creates it. CheckCapturedTables must agree.
+func TestCheckCapturedTables_DottedNamesAgainstARealDebezium(t *testing.T) {
+	e := newDenv(t)
+	is := is.New(t)
+	ctx := context.Background()
+	name := e.id + "_dn"
+	dotSchema, dotName, marker := Table{name + ".x", "y"}, Table{name, "x.y"}, Table{"public", name + "_m"}
+	e.exec(`CREATE SCHEMA "` + name + `.x"`)
+	e.exec("CREATE SCHEMA " + name)
+	t.Cleanup(func() { _, _ = e.admin.Exec(ctx, `DROP SCHEMA IF EXISTS "`+name+`.x", `+name+" CASCADE") })
+	for _, tb := range []Table{dotSchema, dotName, marker} {
+		e.exec("CREATE TABLE " + tb.Quoted() + " (id int primary key)")
+	}
+	t.Cleanup(func() { _, _ = e.admin.Exec(ctx, "DROP TABLE IF EXISTS "+marker.Quoted()) })
+	e.exec("CREATE PUBLICATION " + name + "_p FOR TABLE " + dotSchema.Quoted() + ", " + marker.Quoted())
+	tc := TableFilter{TableInclude: name + `\.x\.y,public\.` + marker.Name}
+	e.startConnector(t, name, PublicationModeAllTables, tc)
+	is.Equal(e.taskState(t, name), "RUNNING")
+
+	waitTopic := func(topic string) []string {
+		var topics []string
+		deadline := time.Now().Add(30 * time.Second)
+		for time.Now().Before(deadline) {
+			if topics = e.topicsOf(t, name); slices.Contains(topics, topic) {
+				break
+			}
+			time.Sleep(300 * time.Millisecond)
+		}
+		return topics
+	}
+	dotTopic, markerTopic := name+"."+name+".x.y", name+".public."+marker.Name
+	e.exec("INSERT INTO " + dotName.Quoted() + " VALUES (1)")
+	e.exec("INSERT INTO " + marker.Quoted() + " VALUES (1)")
+	topics := waitTopic(markerTopic)
+	t.Logf("after %s and the marker: %v", dotName.Quoted(), topics)
+	is.True(slices.Contains(topics, markerTopic))
+	is.True(!slices.Contains(topics, dotTopic)) // Debezium did not capture <n>."x.y"
+	e.exec("INSERT INTO " + dotSchema.Quoted() + " VALUES (1)")
+	topics = waitTopic(dotTopic)
+	t.Logf("after %s: %v", dotSchema.Quoted(), topics)
+	is.True(slices.Contains(topics, dotTopic)) // it captured "<n>.x".y
+
+	computed, err := ResolveTables(ctx, e.admin, tc)
+	is.NoErr(err)
+	is.Equal(computed, []Table{dotName, dotSchema, marker}) // the filter selects both, as Debezium's does
+	err = CheckCapturedTables(ctx, e.admin, name+"_p", PublicationModeAllTables, computed)
+	is.Equal(reason(err), "postgres.import.tables_not_captured")
+	is.True(strings.Contains(err.Error(), quotedInMessage(dotName)))
+	is.NoErr(CheckCapturedTables(ctx, e.admin, name+"_p", PublicationModeAllTables, []Table{dotSchema, marker}))
+}
