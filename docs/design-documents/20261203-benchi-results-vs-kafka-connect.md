@@ -33,7 +33,11 @@ reproduction; a per-minor-release cadence; and honest-reporting rules that put l
 **Where the goal stands on Pass O: not demonstrated.** The goal is "5–10% better than Kafka Connect/Debezium on
 reproducible runs", and this document does not change it. The only like-for-like arm is **Kafka**: Debezium writes
 straight to the broker with no sink connector, and Conduit's Kafka destination does the same job. There Conduit is at
-**0.975, parity**: no better, and no worse beyond noise. The other three pairs are not like-for-like:
+**0.975**: Conduit's median is 2.5% below Connect's (per-round 0.979, 0.935, 0.975, so up to 6.5% below in one round),
+"within about 6.5% of Connect, no Connect A/A floor measured yet". That is not better, and it is not shown to be equal
+or worse beyond noise either, because Connect's own run-to-run spread (4.3% on this arm, 3 rounds) is unmeasured as an
+A/A. "Parity" below means only this. **Measuring the Connect A/A floor (P2) is a prerequisite for any public
+comparison**, this one included. The other three pairs are not like-for-like:
 
 - **File** compares Conduit's file destination with Apache's example `FileStreamSinkConnector` behind Debezium and a
   broker (README arm table). That is a demo sink, not a production-grade one, and its 1.661 must not be read as "faster
@@ -68,7 +72,7 @@ Data: `benchi/v021-cdc-parity/results-aws/20261203T010311-passO-v2-defaults-pg02
 | file | 143,437 | 86,425 | 1.661 | 1.571, 1.688, 1.661 | 2.10% | admissible; Connect spread 6.8%. **Not like-for-like**: Connect side is Apache's example `FileStreamSinkConnector` |
 | S3 | 60,295 | 35,724 | 1.677 | 1.677, 1.665, 1.715 | 1.20% | admissible; MinIO on tmpfs, so storage cost is absent on both sides; not production-shaped |
 | Postgres | 15,285 | 11,013 | 1.391 | 1.406, 1.388, 1.391 | 1.64% | **not for publication**: Connect fell from 17.7-18.8k to 11.0k, cause not established |
-| Kafka | 148,067 | 155,287 | **0.975** | 0.979, 0.935, 0.975 | 2.52% | **Parity.** The only like-for-like arm. Gap (2.5%) is about the Conduit A/A maximum and Connect's floor is unmeasured, so not resolved either way |
+| Kafka | 148,067 | 155,287 | **0.975** | 0.979, 0.935, 0.975 | 2.52% | **Parity, unresolved.** The only like-for-like arm. Conduit median 2.5% below Connect (up to 6.5% in a round); no Connect A/A floor measured yet, so neither "equal" nor "worse" is established |
 
 Environment (`environment.txt`): `c6i.8xlarge` (32 vCPU, 62 GiB), gp3 at 1192 MiB/s and 40,000 IOPS, 200 GiB, Postgres
 17.12 on EBS with `max_wal_size=32GB checkpoint_timeout=30min wal_init_zero=off`, `LOADER_WRITERS=8`,
@@ -117,8 +121,9 @@ table, not in a link.
   Postgres CDC input requires an Enterprise licence", with the error text.
 - **Headline.** Generated from the like-for-like pairs only (today Kafka, and Postgres once explained), per destination,
   from the verdict classes below, in the words "better", "parity" or "worse" and never more than the class supports.
-  Today it would read "parity on Kafka". There is no pooled "N% faster than Kafka Connect": a pooled number would
-  average a gain against a demo sink with a parity result into a figure that describes neither.
+  Today it would read "within about 6.5% on Kafka, Connect A/A floor not yet measured". There is no pooled "N% faster
+  than Kafka Connect": a pooled number would average a gain against a demo sink with a parity result into a figure that
+  describes neither.
 
 ## Environment spec
 
