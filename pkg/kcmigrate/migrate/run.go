@@ -341,16 +341,19 @@ func migrateConnector(cl rules.Classified, state string, workerDs []rules.Decisi
 	if err != nil {
 		return run, err
 	}
-	applied, err := emit.ApplyAll(plan, cl.Decisions, workerDs)
-	if err != nil {
-		return run, err
-	}
-	run.workerEntries = applied
+	// The config goes in first: a class with one source per database picks its
+	// plugin from connection.url, and its kinds read the other keys, so no key
+	// depends on the order the keys are applied in.
 	kvs := make([]kcmigrate.KV, 0, len(cl.Decisions))
 	for _, d := range cl.Decisions {
 		kvs = append(kvs, d.KV)
 	}
 	plan.SetConfig(kvs)
+	applied, err := emit.ApplyAll(plan, cl.Decisions, workerDs)
+	if err != nil {
+		return run, err
+	}
+	run.workerEntries = applied
 	finished, err := emit.Finish(plan, cl.Rules.Finish)
 	if err != nil {
 		return run, err
@@ -749,7 +752,7 @@ func (ct chainTranslator) env(plan *emit.Plan, path string, offset int, ds, work
 		env.Topic, _ = plan.Setting(topicSide, topicSetting)
 	}
 	switch {
-	case source && env.Source == postgresPlugin:
+	case source && env.Source == postgresPlugin && !plan.OpaqueSourceShape():
 		// Kafka Connect runs a Debezium source's SMTs over the Debezium
 		// Struct, and the native CDC source emits structured key and value.
 		env.SchemaMode, env.KeyShape, env.ValueShape = true, smt.ShapeStructured, smt.ShapeStructured
