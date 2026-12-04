@@ -120,6 +120,12 @@ exists, before it is shown or written. A configuration that does not pass is nev
 emitted; the command retries with the specific findings and, if it still cannot produce a
 valid pipeline, reports what was wrong.
 
+A request to remove or mask sensitive data (an ssn, a password, pii, ...) is checked too: if the
+pipeline has no processor that can change a field, the command fails with
+generate.sensitive_intent_unverified and writes nothing, rather than hand back a valid pipeline that
+still delivers the value. Name the field and the action, or add the processor the request asks for.
+With --json, the result's intent block reports what was verified.
+
 This command never deploys anything. It writes a file; deploying it is the same explicit
 'conduit pipelines deploy' step a hand-written pipeline needs.
 
@@ -183,6 +189,25 @@ type Result struct {
 	// Pipeline is the configuration itself, so a consumer never has to read
 	// the file back to see what was produced.
 	Pipeline string `json:"pipeline"`
+	// Intent reports what the intent check verified (design §6, drift G4).
+	Intent Intent `json:"intent"`
+}
+
+// Intent is the --json "intent" block. A candidate reaches output only when
+// the check passed, so Verified is true on every success; a request whose
+// protective step cannot be verified is the error
+// generate.sensitive_intent_unverified instead, and no file is written. The
+// block gives a consumer the evidence rather than leaving it to infer one from
+// the absence of an error.
+type Intent struct {
+	Verified bool `json:"verified"`
+	// Capabilities are the processor capabilities the request clearly asked
+	// for and the pipeline was checked to contain.
+	Capabilities []string `json:"capabilities"`
+	// SensitiveRequest is true when the request asked to remove or mask
+	// sensitive data. Verified then means a field-changing processor is
+	// present, not that it covers every field the request named.
+	SensitiveRequest bool `json:"sensitiveRequest"`
 }
 
 // Summary is the --json summary block.
@@ -265,6 +290,11 @@ func (c *Command) ExecuteWithResult(ctx context.Context) (cecdysis.Outcome, erro
 			Model:    c.flags.Model,
 			Path:     path,
 			Pipeline: generated.Candidate,
+			Intent: Intent{
+				Verified:         true,
+				Capabilities:     append([]string{}, generated.Intent.Capabilities...),
+				SensitiveRequest: generated.SensitiveRequest,
+			},
 		},
 	}, nil
 }
@@ -296,6 +326,10 @@ func (c *Command) Render(outcome cecdysis.Outcome) string {
 		fmt.Fprintf(&b, " · %d tokens", summary.TokensUsed)
 	}
 	fmt.Fprintf(&b, "\nWrote %s (not deployed).\n", result.Path)
+	if result.Intent.SensitiveRequest {
+		b.WriteString("Your request asked to remove or mask sensitive data. The pipeline has a processor that changes fields;\n" +
+			"check that it covers every field you meant before deploying.\n")
+	}
 
 	b.WriteString("\nNext steps:\n")
 	for _, step := range nextSteps {

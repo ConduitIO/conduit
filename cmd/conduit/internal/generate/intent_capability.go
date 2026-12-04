@@ -79,6 +79,9 @@ import (
 const (
 	wordDrop    = "drop"
 	wordExclude = "exclude"
+	wordRemove  = "remove"
+	wordStrip   = "strip"
+	wordRedact  = "redact"
 	wordInto    = "into"
 	typeString  = "string"
 )
@@ -113,8 +116,8 @@ type fieldActionRule struct {
 var fieldActionRules = []fieldActionRule{{
 	// field.exclude: "Remove a subset of fields from the record."
 	tag:        capMask,
-	verbs:      []string{wordExclude, "remove", wordDrop, "strip", "delete", "omit"},
-	standalone: []string{"mask", "redact"},
+	verbs:      []string{wordExclude, wordRemove, wordDrop, wordStrip, "delete", "omit"},
+	standalone: []string{capMask, wordRedact},
 }, {
 	// field.rename: "Rename a group of fields."
 	tag:        capRename,

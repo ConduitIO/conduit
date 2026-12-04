@@ -48,6 +48,12 @@ const procFilter = "filter"
 // capSplit for the same reason as procFilter.
 const procSplit = "split"
 
+// Field processors named in more than one table.
+const (
+	procFieldExclude = "field.exclude"
+	procFieldSet     = "field.set"
+)
+
 const (
 	capFilter             = "filter"
 	capMask               = "mask"
@@ -72,9 +78,9 @@ const (
 
 var capabilityProcessors = map[string]map[string]bool{
 	capFilter:             {procFilter: true},
-	capMask:               {"field.exclude": true},
+	capMask:               {procFieldExclude: true},
 	capRename:             {"field.rename": true},
-	capSet:                {"field.set": true},
+	capSet:                {procFieldSet: true},
 	capConvert:            {"field.convert": true},
 	capJSONEncode:         {"json.encode": true},
 	capJSONDecode:         {"json.decode": true},

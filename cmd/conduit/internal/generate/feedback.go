@@ -142,14 +142,23 @@ func FeedbackFromParseError(err error) RetryFeedback {
 func FeedbackFromSemantic(res SemanticResult) RetryFeedback {
 	fb := RetryFeedback{Problem: "the previous candidate was valid but did not match the request"}
 
-	issues := res.Issues
-	if len(issues) > MaxFeedbackFindings {
-		fb.Truncated = len(issues) - MaxFeedbackFindings
-		issues = issues[:MaxFeedbackFindings]
+	var items []FeedbackItem
+	if res.SensitiveIssue != "" {
+		// First, so the cap never drops it: it is the item that matters most.
+		items = append(items, FeedbackItem{
+			Code:       CodeSensitiveIntentUnverified.String(),
+			ConfigPath: "/pipelines/0/processors",
+			Suggestion: clip(res.SensitiveIssue),
+		})
 	}
-	for _, i := range issues {
-		fb.Items = append(fb.Items, FeedbackItem{Code: "generate.semantic_mismatch", Suggestion: clip(i)})
+	for _, i := range res.Issues {
+		items = append(items, FeedbackItem{Code: "generate.semantic_mismatch", Suggestion: clip(i)})
 	}
+	if len(items) > MaxFeedbackFindings {
+		fb.Truncated = len(items) - MaxFeedbackFindings
+		items = items[:MaxFeedbackFindings]
+	}
+	fb.Items = items
 	return fb
 }
 

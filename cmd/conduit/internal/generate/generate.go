@@ -88,6 +88,14 @@ type Generation struct {
 	Attempts []Attempt
 	// TokensUsed sums every attempt's reported usage.
 	TokensUsed int
+	// Intent is what extraction read from the request, which the final
+	// candidate was judged against.
+	Intent Intent
+	// SensitiveRequest is true when the request asked to remove or mask
+	// sensitive data (sensitive.go). On success it means a field-changing
+	// processor was present; on failure the error is
+	// generate.sensitive_intent_unverified.
+	SensitiveRequest bool
 }
 
 // Generate runs the grounded generation loop: prompt the provider, extract a
@@ -140,6 +148,8 @@ func Generate(ctx context.Context, in Input) (Generation, error) {
 	}
 
 	var res Generation
+	res.Intent = intent
+	res.SensitiveRequest = sensitiveCue(in.Prompt) != ""
 	var feedback RetryFeedback
 
 	for n := 1; n <= attempts; n++ {
@@ -220,6 +230,30 @@ func Generate(ctx context.Context, in Input) (Generation, error) {
 // candidate would punish exactly the informal phrasing the pre-call rule went
 // out of its way not to refuse.
 func semanticVerdict(ctx context.Context, prompt string, intent Intent, candidate string) SemanticResult {
+	res := baseSemanticVerdict(ctx, prompt, intent, candidate)
+
+	// Fail closed (drift section G4): a request to remove or mask sensitive
+	// data is never "matched" by a pipeline with no processor that can change
+	// a field, whatever extraction left unjudged. TestGenerate_SensitiveIntent
+	// FailsClosed fails if this branch is removed.
+	if cue := sensitiveCue(prompt); cue != "" && !candidateChangesFields(ctx, candidate) {
+		res.SensitiveIssue = sensitiveIssue(cue)
+		res.Match = false
+	}
+	return res
+}
+
+// candidateChangesFields reports whether candidate parses into a pipeline
+// with a field-changing processor. A candidate that does not parse has none.
+func candidateChangesFields(ctx context.Context, candidate string) bool {
+	pipelines, _ := yamlparser.NewParser(log.Nop()).Parse(ctx, strings.NewReader(candidate))
+	if len(pipelines) == 0 {
+		return false
+	}
+	return hasFieldChangingProcessor(allProcessors(pipelines[0]))
+}
+
+func baseSemanticVerdict(ctx context.Context, prompt string, intent Intent, candidate string) SemanticResult {
 	if !intent.IsEmpty() {
 		return scoreSemantic(ctx, intent.Expect(), candidate)
 	}
@@ -307,6 +341,18 @@ func exhaustedError(res Generation) error {
 	// different failure with a different fix: the config is usable, it just
 	// isn't what was asked for, so the user's next move is to say what they
 	// meant more precisely — not to debug findings.
+	if last := lastAttempt(res); last != nil && last.Report.OK() && last.Semantic.SensitiveIssue != "" {
+		// The more specific failure wins: other issues are listed, but the
+		// code and the fix are about the unverified protective step.
+		msg := "the generated pipeline did not match the request: " + last.Semantic.SensitiveIssue
+		if len(last.Semantic.Issues) > 0 {
+			msg += "; " + strings.Join(last.Semantic.Issues, "; ")
+		}
+		e := conduiterr.New(CodeSensitiveIntentUnverified, msg)
+		e.ConfigPath = "/pipelines/0/processors"
+		e.Suggestion = "name the field and the action, or add the processor the request asks for"
+		return e
+	}
 	if last := lastAttempt(res); last != nil && last.Report.OK() && !last.Semantic.Match {
 		msg := "the generated pipeline did not match the request"
 		if len(last.Semantic.Issues) > 0 {

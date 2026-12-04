@@ -51,6 +51,17 @@ var (
 	// code rather than hiding inside validate_failed.
 	CodeSemanticMismatch = conduiterr.Register("generate.semantic_mismatch", codes.FailedPrecondition)
 
+	// CodeSensitiveIntentUnverified: the request asked to remove or mask
+	// sensitive data (an ssn, a password, pii, ...) and no candidate within
+	// the retry budget carried a processor that changes a field, so the
+	// protective step could not be verified. FailedPrecondition (exit 2,
+	// validation), and a code of its own rather than semantic_mismatch,
+	// because the fix differs and the stake is exposure: a pipeline that
+	// validates and still delivers the field the user asked to protect. The
+	// candidate is never written or shown as a passing result; fix: name the
+	// field and the action, or add the processor the request asks for.
+	CodeSensitiveIntentUnverified = conduiterr.Register("generate.sensitive_intent_unverified", codes.FailedPrecondition)
+
 	// CodeAmbiguousPrompt: the request could not be pinned to a pipeline.
 	//
 	// Raised in two places, deliberately conservative pre-call (design §9):
