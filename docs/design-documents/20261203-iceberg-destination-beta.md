@@ -21,8 +21,8 @@ its snapshot summary: `conduit.commit-id` (a hash of the batch's records, conten
 snapshot counts as ours **only when all three match**, so another pipeline's batch can never be mistaken for ours,
 whatever its positions. The marker is checked **before every retry and after every error that is not a first-attempt
 rejection**, by walking the table's snapshot ancestry. Found: ack, and never touch the files. Not provably absent or
-ambiguous (ancestry incomplete, catalog unreachable, more than one match): nack with a coded error and delete nothing. The connector never deletes files it staged
-except after a first-attempt `ErrCommitRejected`.
+ambiguous (ancestry incomplete, catalog unreachable, more than one match): nack with a coded error and delete
+nothing. The connector never deletes files it staged except after a first-attempt `ErrCommitRejected`.
 
 `iceberg-go` is pinned to the **v0.8.0 tag** (`31c1c25`, 2026-11-27). Every line citation below is to that tag unless
 it says `main`.
