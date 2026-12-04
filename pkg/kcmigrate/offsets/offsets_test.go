@@ -18,6 +18,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -209,4 +210,39 @@ func TestEndTracker(t *testing.T) {
 func TestReadTopic_NeedsBrokersAndTopic(t *testing.T) {
 	_, err := ReadTopic(context.Background(), TopicConfig{}, "c1", "")
 	is.New(t).Equal(codeOf(err), "migrate.kafka_connect.offsets_unreachable")
+}
+
+// A connector name that needs escaping reaches the worker escaped once. The
+// double-escaping bug asked for "my%2520conn" and got a misleading 404, which
+// the command reported as offset_not_found for a connector that exists.
+func TestReadREST_EscapesTheConnectorNameOnce(t *testing.T) {
+	for _, name := range []string{"my conn", "a/b", "100%", "ünï", "a?b#c"} {
+		t.Run(name, func(t *testing.T) {
+			is := is.New(t)
+			var gotRaw []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotRaw = append(gotRaw, r.URL.EscapedPath())
+				if !strings.HasPrefix(r.URL.Path, "/connectors/"+name) { // the decoded path is the real name
+					w.WriteHeader(404)
+					return
+				}
+				switch strings.TrimPrefix(r.URL.Path, "/connectors/"+name) {
+				case "/offsets":
+					_, _ = w.Write([]byte(offsetsBody(entry("a", pgOffset))))
+				case "/status":
+					_, _ = w.Write([]byte(`{"connector":{"state":"STOPPED"}}`))
+				default:
+					w.WriteHeader(404)
+				}
+			}))
+			defer srv.Close()
+			f, err := ReadREST(context.Background(), srv.Client(), srv.URL, name, "")
+			is.NoErr(err)
+			is.Equal(string(f.Offset), pgOffset)
+			is.Equal(f.State, "STOPPED")
+			want := "/connectors/" + url.PathEscape(name) + "/offsets"
+			is.Equal(gotRaw[0], want)                                           // on the wire: escaped once
+			is.True(!strings.Contains(gotRaw[0], "%25"+"20") || name == "100%") // never "%2520" for a space
+		})
+	}
 }

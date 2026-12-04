@@ -231,8 +231,11 @@ func offsetsStatusError(root, connector string, code int, get func(string) (int,
 // restGet GETs {base}/connectors/{connector}{suffix}, bounded to MaxBytes.
 func restGet(ctx context.Context, client *http.Client, base *url.URL, connector, suffix string) (int, []byte, error) {
 	ref := *base
-	ref.Path = base.Path + "/connectors/" + url.PathEscape(connector) + suffix
-	ref.RawPath = ""
+	// Path holds the decoded path and RawPath the encoded one, so the name is
+	// escaped exactly once: setting Path to an escaped name makes String()
+	// escape the "%" again and the worker is asked for a different connector.
+	ref.Path = base.Path + "/connectors/" + connector + suffix
+	ref.RawPath = base.EscapedPath() + "/connectors/" + url.PathEscape(connector) + suffix
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ref.String(), nil)
 	if err != nil {
 		return 0, nil, err
