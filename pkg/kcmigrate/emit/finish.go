@@ -19,6 +19,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/kcmigrate"
@@ -218,7 +219,17 @@ func pgURL(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
 			parts = append(parts, Concat(Literal(name+"="), ref))
 			connection = connection || name != pgURLSearchPath
 		} else if v := p.pgURL[name]; v != "" {
-			parts = append(parts, Literal(name+"="+dsnQuote(v)))
+			q, err := dsnQuote(v)
+			if err != nil {
+				// Fail closed: the part cannot be written exactly, so no url
+				// is written and the pipeline is blocked (invariant 6).
+				return []kcmigrate.Note{{
+					Code: kcmigrate.CodeKeyUnsupported.Reason(), Blocking: true, Rule: FinishPGURL + "/" + name,
+					Reason: "The " + name + " part of the connection string cannot be written exactly: " + err.Error() + ".",
+					Fix:    "Fix the value in the Kafka Connect config, then re-run.",
+				}}, nil
+			}
+			parts = append(parts, Literal(name+"="+q))
 			connection = connection || name != pgURLSearchPath
 		}
 	}
@@ -240,17 +251,33 @@ func pgURL(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
 	return nil, nil
 }
 
-// dsnQuote single-quotes a libpq keyword/value value that needs it: a value
-// with whitespace, a single quote or a backslash. libpq reads an unquoted
-// value up to the next whitespace.
-func dsnQuote(v string) string {
-	if !strings.ContainsAny(v, " \t'\\") {
-		return v
+// dsnQuote returns v as a libpq keyword/value connection string value
+// (PostgreSQL docs, "Connection Strings", keyword/value form). An unquoted
+// value ends at the first whitespace character, so a value with whitespace,
+// or one that is empty, is single-quoted; inside quotes a backslash and a
+// single quote are escaped with a backslash. A value with '=' is quoted too:
+// libpq reads it unquoted, but nothing is gained by leaving it to a parser's
+// leniency. Whitespace is every character libpq and pgx treat as a separator
+// (space, \t, \n, \r, \v, \f), not only space and tab: a value with a line break
+// is otherwise a way to end its own part and start another (a database name
+// "shop\nhost=attacker.example").
+//
+// A value that no quoting represents (a NUL byte, which ends a C string, or
+// invalid UTF-8) returns an error; it is never truncated or altered.
+func dsnQuote(v string) (string, error) {
+	if !utf8.ValidString(v) || strings.ContainsRune(v, 0) {
+		return "", cerrors.New("value has a NUL byte or invalid UTF-8, which a connection string cannot hold")
+	}
+	if v != "" && !strings.ContainsAny(v, dsnSpecial) {
+		return v, nil
 	}
 	v = strings.ReplaceAll(v, `\`, `\\`)
 	v = strings.ReplaceAll(v, `'`, `\'`)
-	return "'" + v + "'"
+	return "'" + v + "'", nil
 }
+
+// dsnSpecial is every character that makes a keyword/value value need quotes.
+const dsnSpecial = " \t\n\r\v\f'\\="
 
 // defaultSetting writes value to setting name of side unless a key or the
 // worker set it: the upstream connector's own default, where Conduit's
