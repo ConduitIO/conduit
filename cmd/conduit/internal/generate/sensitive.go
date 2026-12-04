@@ -114,7 +114,8 @@ var sensitiveNounTable = []struct {
 	{nounAddress, "address"},
 	{nounIBAN, "iban"},
 	{nounAccount, "account number, account no, accountnumber, bank account"},
-	{nounToken, "token, jwt, auth header, authorization header"},
+	// "token" alone is ordinary ("token counts", "token bucket"): see bareToken.
+	{nounToken, "access token, auth token, authentication token, bearer token, refresh token, api token, session token, id token, oauth token, token secret, jwt, auth header, authorization header"},
 	{nounAPIKey, "api key, apikey, access key, accesskey"},
 	{nounSecret, "secret, client secret, clientsecret"},
 	{nounCredential, "credential"},
@@ -185,13 +186,25 @@ const wordBreak = "|"
 // mentionedSensitiveNouns returns the canonical sensitive nouns text mentions, in
 // order of first appearance, or nil. It is the floor's only question about a
 // request: verbs, negation and sentence structure are deliberately not read.
-func mentionedSensitiveNouns(text string) []string {
+func mentionedSensitiveNouns(text string) []string { return nounsIn(text, false) }
+
+// nounsIn is mentionedSensitiveNouns. fieldName is true when text is a field
+// name rather than a request, where a bare "token" is the token field.
+func nounsIn(text string, fieldName bool) []string {
 	words := sensitiveWords(text)
 	var out []string
 	add := func(n string) {
 		if !slices.Contains(out, n) {
 			out = append(out, n)
 		}
+	}
+	// Acronyms that are ordinary words in lower case (a pin, a sin) are bare
+	// sensitive terms only in capitals: "drop the PIN", "drop the SIN".
+	for _, m := range capsAcronym.FindAllString(text, -1) {
+		add(capsAcronymNoun[strings.TrimSuffix(m, "s")])
+	}
+	if bareToken(words, fieldName) {
+		add(nounToken)
 	}
 	for i := range words {
 		for _, p := range sensitivePhrases {
@@ -213,6 +226,52 @@ func mentionedSensitiveNouns(text string) []string {
 		add(nounPII)
 	}
 	return out
+}
+
+// capsAcronym matches the case-sensitive acronyms PIN, SIN, PHI and PAN.
+var capsAcronym = regexp.MustCompile(`\b(?:PIN|SIN|PHI|PAN)s?\b`)
+
+var capsAcronymNoun = map[string]string{"PIN": nounPassword, "SIN": nounNationalID, "PHI": nounHealth, "PAN": nounCard}
+
+// tokenVerbs remove or mask a value. A bare "token" next to one of them in the
+// same clause is the token field being removed ("remove the token column").
+// Without one it is ordinary ("token counts", "token bucket", "token usage").
+// This is chosen over compound-only: compound-only misses "drop the token
+// column" and "mask the token", the worse error; the cost here is that a
+// request that only mentions the field ("copy users with their tokens") is
+// not caught, which the compound forms and a "token field/column" cover.
+var tokenVerbs = inflectAll(strings.Fields(
+	"remove drop exclude strip delete omit erase purge suppress mask redact hide censor anonymize anonymise obfuscate scrub hash encrypt conceal"))
+
+// tokenOrdinaryFollowers make a bare "token" a count or a limit, not a value.
+var tokenOrdinaryFollowers = wordSet("count usage bucket limit rate metric budget quota")
+
+// tokenFieldHeads follow "token" when it names the field.
+var tokenFieldHeads = wordSet("field column value string attribute")
+
+// bareToken reports whether words hold a bare "token" that is the sensitive
+// field: a field name, "token field/column/...", or a removal or mask verb in
+// the same clause. A token followed by an ordinary follower never is.
+func bareToken(words []string, fieldName bool) bool {
+	for i, w := range words {
+		if w != nounToken {
+			continue
+		}
+		if i+1 < len(words) && tokenOrdinaryFollowers[words[i+1]] {
+			continue
+		}
+		if fieldName || (i+1 < len(words) && tokenFieldHeads[words[i+1]]) {
+			return true
+		}
+		for _, dir := range []int{-1, 1} {
+			for j := i + dir; j >= 0 && j < len(words) && words[j] != wordBreak; j += dir {
+				if tokenVerbs[words[j]] {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // ssHash matches the shorthand "SS#".
@@ -257,7 +316,7 @@ func isGenericCategory(words []string) bool {
 	for i, w := range words {
 		switch {
 		case genericHeads[w]:
-			if qualifierNear(words, i, genericQualifiers, -1) {
+			if qualifierNear(words, i, genericQualifiers, -1) || qualifierLinked(words, i) {
 				return true
 			}
 		case pronounHeads[w]:
@@ -266,6 +325,24 @@ func isGenericCategory(words []string) bool {
 			if qualifierNear(words, i, pronounQualifiers, -1) || (w != "one" && qualifierNear(words, i, pronounQualifiers, 1)) {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// linkingWords sit between a head and a following qualifier: "fields that are
+// confidential", "records marked as sensitive", "columns considered private".
+var linkingWords = wordSet("that which are is be marked considered deemed as to being flagged")
+
+// qualifierLinked reports whether a qualifier follows words[i] after at most
+// genericWindow linking words, all inside one clause.
+func qualifierLinked(words []string, i int) bool {
+	for j, n := i+1, 0; j < len(words) && n <= genericWindow && words[j] != wordBreak; j, n = j+1, n+1 {
+		if genericQualifiers[words[j]] {
+			return n > 0
+		}
+		if !linkingWords[words[j]] {
+			return false
 		}
 	}
 	return false
@@ -548,8 +625,20 @@ func segmentNouns(seg string, idents map[string]bool) []string {
 		}
 	}
 	if idents[identKey(seg)] {
-		for _, n := range mentionedSensitiveNouns(seg) {
+		for _, n := range nounsIn(seg, true) {
 			out = appendUnique(out, n)
+		}
+	}
+	// A field named exactly pin, sin or token is that value; the ambiguity
+	// of the bare words is a property of requests, not of field names.
+	if len(words) == 1 {
+		switch words[0] {
+		case "pin":
+			out = appendUnique(out, nounPassword)
+		case "sin":
+			out = appendUnique(out, nounNationalID)
+		case nounToken:
+			out = appendUnique(out, nounToken)
 		}
 	}
 	return out
@@ -625,7 +714,7 @@ func specificDataPath(ref string) bool {
 var nounField = map[string]string{
 	nounSSN: "ssn", nounEmail: "email", nounPassword: "password", nounPhone: "phone",
 	nounCard: "card_number", nounDOB: "date_of_birth", nounAddress: "address", nounIBAN: "iban",
-	nounAccount: "account_number", nounToken: "token", nounAPIKey: "api_key", nounSecret: nounSecret,
+	nounAccount: "account_number", nounToken: "access_token", nounAPIKey: "api_key", nounSecret: nounSecret,
 	nounCredential: "credential", nounPassport: "passport", nounLicense: "license_number",
 	nounNationalID: "national_id", nounRouting: "routing_number", nounTaxID: "tax_id",
 	nounHealth: "health_data", nounBiometric: "biometric", nounPrivateKey: "private_key",
