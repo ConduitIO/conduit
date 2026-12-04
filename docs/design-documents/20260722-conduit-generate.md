@@ -722,7 +722,8 @@ records stay unprotected). A generic category is detected structurally: a qualif
 confidential, protected, identifying, identifiable, regulated, contact, secret, restricted) within three
 words before a head (data, info, information, details, fields, columns, attributes, records, values), or
 "PII" and "PCI data", or a class verb such as "anonymize" with no field named. "customer records",
-"order details" and "user data" have no qualifier and do not match. A generic category names no field, so no processor can be shown to cover it: it always fails closed, and only
+"order details" and "user data" have no qualifier and do not match. A generic category names no
+field, so no processor can be shown to cover it: it always fails closed, and only
 `--allow-sensitive-passthrough` waives it. The error asks the user to name the fields. The suggested fix
 is one form the capability judge also accepts: `field.exclude` on `.Payload.After.<f>` and
 `.Payload.Before.<f>` (the judge maps a "mask" request to `field.exclude` alone, so a `field.set` mask

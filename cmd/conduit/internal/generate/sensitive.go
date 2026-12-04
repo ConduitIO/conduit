@@ -221,15 +221,18 @@ var ssHash = regexp.MustCompile(`(?i)\bss\s*#`)
 // "identifying". An ordinary request ("customer records", "order details",
 // "user data") has no qualifier and does not match.
 var (
-	genericQualifiers = map[string]bool{
-		"private": true, "personal": true, "sensitive": true, "confidential": true, "protected": true,
-		"identifying": true, "identifiable": true, "regulated": true, "contact": true, "secret": true, "restricted": true,
-	}
-	genericHeads = map[string]bool{
-		"data": true, "info": true, "information": true, "detail": true, "field": true,
-		"column": true, "attribute": true, "record": true, "value": true,
-	}
+	genericQualifiers = wordSet("private personal sensitive confidential protected identifying identifiable regulated contact secret restricted")
+	genericHeads      = wordSet("data info information detail field column attribute record value")
 )
+
+// wordSet builds a set from space-separated words.
+func wordSet(words string) map[string]bool {
+	out := map[string]bool{}
+	for _, w := range strings.Fields(words) {
+		out[w] = true
+	}
+	return out
+}
 
 // genericWindow is how many words may sit between a qualifier and its head,
 // counting the qualifier itself: the qualifier is within 3 words before.
