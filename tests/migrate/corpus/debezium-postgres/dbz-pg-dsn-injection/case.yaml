@@ -1,0 +1,28 @@
+schemaVersion: 1
+id: dbz-pg-dsn-injection
+family: debezium-postgres
+description: >-
+  A user holding a space and a database name holding a line break, each shaped
+  like an extra connection string parameter (sslmode=disable, host=...). The
+  source url is a libpq keyword/value string; migrate quotes each part exactly,
+  so pgx reads the user and database name back as written, sslmode stays
+  require and the host stays db.internal.example. Before the fix the line break
+  was not quoted and the database name moved the host to the attacker's.
+provenance:
+  source: synthetic
+  ref: written for the Postgres connection string quoting fix (kcmigrate)
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {debezium: "3.7.0.Final", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  entries:
+    - {key: database.user, status: translated}
+    - {key: database.dbname, status: translated}
+    - {key: database.sslmode, status: translated}
+covers:
+  - class: io.debezium.connector.postgresql.PostgresConnector
+    keys: [database.user, database.dbname, database.sslmode]
+emits:
+  - {plugin: builtin:postgres, role: source}
+run: {tier: offline}
