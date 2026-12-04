@@ -23,7 +23,7 @@ pipelines:
         processors:
           - id: smt-dropAudit
             plugin: filter
-            condition: '{{ regexMatch `^(?:audit-.*)$` (index .Metadata "opencdc.collection") }}'
+            condition: '{{ regexMatch "^(?:audit-.*)\x24" (index .Metadata "opencdc.collection") }}'
           - id: smt-keepTenant
             plugin: filter
             condition: '{{ not (or (contains (print "{" (toJson "kafka.header.tenant") ":") (toJson .Metadata)) (contains (print "," (toJson "kafka.header.tenant") ":") (toJson .Metadata))) }}'

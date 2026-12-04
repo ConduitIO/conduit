@@ -22,4 +22,4 @@ pipelines:
         plugin: builtin:kafka
         settings:
           servers: ${KC_ORDERS_CDC_DESTINATION_SERVERS}
-          topic: '{{ ternary (regexReplaceAll `^(?:shop\.public\.(.*))` (printf "shop.public.%s" (index .Metadata "opencdc.collection")) `cdc.${1}`) (printf "shop.public.%s" (index .Metadata "opencdc.collection")) (regexMatch `^(?:shop\.public\.(.*))$` (printf "shop.public.%s" (index .Metadata "opencdc.collection"))) }}'
+          topic: '{{ ternary (regexReplaceAll "^(?:shop\\.public\\.(.*))" (printf "shop.public.%s" (index .Metadata "opencdc.collection")) "cdc.\x24\x7b1\x7d") (printf "shop.public.%s" (index .Metadata "opencdc.collection")) (regexMatch "^(?:shop\\.public\\.(.*))\x24" (printf "shop.public.%s" (index .Metadata "opencdc.collection"))) }}'

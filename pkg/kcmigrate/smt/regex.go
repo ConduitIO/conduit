@@ -45,8 +45,8 @@ import (
 // with another meaning than Java or that Java rejects: flags other than
 // (?i), (?P<name>), POSIX classes, \p{...}, nested classes and class
 // intersections, \v, octal and back references, an empty first class
-// member, a brace that is not a quantifier, and backticks (the topic
-// expression writes the pattern as a raw string). What Java has and RE2
+// member, a brace that is not a quantifier, and backticks (Lit could write
+// one, but this version does not translate it). What Java has and RE2
 // lacks (lookaround, possessive and atomic forms, \h, \Z, \R, \G) does not
 // parse in RE2 and is refused with the construct named.
 
@@ -74,7 +74,7 @@ func translatePattern(p string) (regexTranslation, string) {
 		c := p[i]
 		switch {
 		case c == '`':
-			return regexTranslation{}, "it contains a backtick, which the topic expression cannot quote"
+			return regexTranslation{}, "it contains a backtick, which this version does not translate"
 		case c < 0x20 || c > 0x7E:
 			return regexTranslation{}, "it contains a character that is not printable ASCII; Java and RE2 fold case differently outside ASCII"
 		}
@@ -361,7 +361,7 @@ func translateReplacement(r string, t regexTranslation) (string, string) {
 		c := r[i]
 		switch {
 		case c == '`':
-			return "", "it contains a backtick, which the topic expression cannot quote"
+			return "", "it contains a backtick, which this version does not translate"
 		case c < 0x20 || c > 0x7E:
 			return "", "it contains a character that is not printable ASCII"
 		case c == '\\':

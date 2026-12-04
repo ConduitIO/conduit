@@ -15,8 +15,6 @@
 package smt
 
 import (
-	"strconv"
-
 	"github.com/conduitio/conduit/pkg/kcmigrate"
 	"github.com/conduitio/conduit/pkg/kcmigrate/rules"
 )
@@ -167,7 +165,7 @@ func translateTopicNameMatches(c *Chain, p *Predicate) (PredicateResult, error) 
 		}}, nil
 	}
 	return PredicateResult{
-		Condition: "regexMatch `^(?:" + re.pattern + ")$` (" + topic + ")",
+		Condition: "regexMatch " + Lit("^(?:"+re.pattern+")$") + " (" + topic + ")",
 		Claimed:   []string{optPattern},
 		Reads:     []Path{collectionPath},
 	}, nil
@@ -222,7 +220,7 @@ func translateHasHeaderKey(c *Chain, p *Predicate) (PredicateResult, error) {
 			Fix:    fixKeep,
 		}}, nil
 	}
-	key := strconv.Quote(prefix + name)
+	key := Lit(prefix + name)
 	return PredicateResult{
 		Condition: `or (contains (print "{" (toJson ` + key + `) ":") (toJson .Metadata)) (contains (print "," (toJson ` + key + `) ":") (toJson .Metadata))`,
 		Claimed:   []string{optHeaderName},

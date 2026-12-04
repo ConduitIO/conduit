@@ -116,6 +116,11 @@
 //     when Java's group-reference rules map exactly; anything else is refused
 //     with the construct named, never guessed. Fuzz targets (FuzzTranslatePattern,
 //     FuzzTranslateReplacement) check both against independent references.
+//   - Injection: a value of the Kafka Connect config becomes template source
+//     only through [Lit] (and [SettingValue], [TemplateText] for plain and
+//     message settings), in quote.go. A value can neither end its literal nor
+//     be read by the engine's ${VAR} resolver; injection_test.go parses every
+//     emitted template and compares the tree.
 //   - Determinism: output depends only on the keys and values, in
 //     transforms= order; permuting input keys changes nothing, and renaming
 //     aliases changes only the processor IDs (smt-<alias>).

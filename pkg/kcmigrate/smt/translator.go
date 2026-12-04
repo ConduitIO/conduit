@@ -15,7 +15,6 @@
 package smt
 
 import (
-	"strconv"
 	"strings"
 
 	"github.com/conduitio/conduit/pkg/kcmigrate"
@@ -418,7 +417,7 @@ func FieldPresent(s Side, name string) string {
 	if s.Field() == "" {
 		return ""
 	}
-	return `and (eq (printf "%T" ` + s.Field() + `) "opencdc.StructuredData") (hasKey ` + s.Field() + ` ` + strconv.Quote(name) + `)`
+	return `and (eq (printf "%T" ` + s.Field() + `) "opencdc.StructuredData") (hasKey ` + s.Field() + ` ` + Lit(name) + `)`
 }
 
 // FailRecord returns an error processor that fails every record matching
@@ -438,7 +437,7 @@ func FieldPresent(s Side, name string) string {
 func FailRecord(cond, message string) Processor {
 	return Processor{Plugin: "error", Condition: cond, Settings: map[string]string{
 		"code":    RecordRejectedCode,
-		"message": strings.ReplaceAll(strings.ReplaceAll(message, "{{", "{ {"), "}}", "} }"),
+		"message": TemplateText(message),
 	}}
 }
 
@@ -450,14 +449,15 @@ const RecordRejectedCode = "smt.record_rejected"
 
 // RegexRoute returns the topic pipeline of a RegexRouter over the topic
 // pipeline t: when the whole topic matches the pattern, the first match
-// from the start is replaced, as Kafka Connect's matches() then
-// replaceFirst() does (a|ab on ab replaces a, giving Xb); otherwise the topic
+// from the start is replaced, as Kafka Connect's matches() then replaceFirst()
+// does (a|ab on ab replaces a, giving Xb); otherwise the topic
 // is kept. Anchoring only at the start makes RE2's leftmost-first match the
 // one Java's replaceFirst finds. pattern and replacement must already be
-// translated to RE2 and Go's expansion syntax, and contain no backtick;
-// they are written as raw strings, since "\d" is a template parse error.
+// translated to RE2 and Go's expansion syntax; they are written as template
+// string literals by Lit, the one place a config value becomes template
+// source, so no value can end its literal and add template code.
 func RegexRoute(pattern, replacement, t string) string {
-	return "ternary (regexReplaceAll `^(?:" + pattern + ")` (" + t + ") `" + replacement + "`) (" + t + ") (regexMatch `^(?:" + pattern + ")$` (" + t + "))"
+	return "ternary (regexReplaceAll " + Lit("^(?:"+pattern+")") + " (" + t + ") " + Lit(replacement) + ") (" + t + ") (regexMatch " + Lit("^(?:"+pattern+")$") + " (" + t + "))"
 }
 
 // Not negates a condition pipeline.
@@ -499,7 +499,7 @@ func TopicPipeline(setting string) (string, bool) {
 	case s == "":
 		return "", false
 	case !strings.Contains(s, "{{") && !strings.Contains(s, "}}"):
-		return strconv.Quote(s), true // Go template string literals are Go string literals
+		return Lit(s), true
 	case strings.HasPrefix(s, "{{") && strings.HasSuffix(s, "}}") && strings.Count(s, "{{") == 1 && strings.Count(s, "}}") == 1:
 		inner := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(s, "{{"), "}}"))
 		if inner == "" || strings.HasPrefix(inner, "-") || strings.HasSuffix(inner, "-") {
