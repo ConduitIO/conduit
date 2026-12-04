@@ -66,6 +66,8 @@ type Plan struct {
 	dialectPlugins map[string]string
 	secrets        []Secret
 	envs           *EnvNames
+	declares       Declares          // what the plugins' specifications declare, for finishers
+	binary         Binary            // the binary running the migration, for finishers
 	sinkBlocked    map[string]bool   // worker keys the block-sinks kind blocked on this pipeline
 	protocol       map[keyRef]string // upper-cased security.protocol value each tls-from-protocol key wrote
 }
@@ -108,6 +110,10 @@ type connectorDef struct {
 	Plugin     string            `yaml:"plugin"`
 	Settings   map[string]string `yaml:"settings,omitempty"`
 	Processors []ProcessorDef    `yaml:"processors,omitempty"`
+	// pin is a connector version the rendered plugin reference is pinned to
+	// (plugin@pin). It is applied only when the file is rendered, so every
+	// lookup of the plan by plugin name keeps working.
+	pin string
 }
 
 // ProcessorDef is a connector processor of the generated pipeline.
@@ -508,10 +514,17 @@ func (p *Plan) YAML(status, description string) ([]byte, error) {
 	var buf bytes.Buffer
 	enc := yaml.NewEncoder(&buf)
 	enc.SetIndent(2)
+	conns := make([]connectorDef, len(p.connectors))
+	copy(conns, p.connectors)
+	for i := range conns {
+		if conns[i].pin != "" {
+			conns[i].Plugin += "@" + conns[i].pin
+		}
+	}
 	err := enc.Encode(pipelineFile{
 		Version: "2.2",
 		Pipelines: []pipelineDef{{
-			ID: p.ID, Status: status, Description: description, Connectors: p.connectors, DLQ: p.dlq,
+			ID: p.ID, Status: status, Description: description, Connectors: conns, DLQ: p.dlq,
 		}},
 	})
 	if err == nil {

@@ -15,6 +15,7 @@
 package migrate
 
 import (
+	"runtime/debug"
 	"sort"
 	"strings"
 
@@ -75,4 +76,58 @@ func BuiltinRequired(plugin, role string) []string {
 		return out
 	}
 	return nil
+}
+
+// BuiltinDeclares reports whether a built-in connector's source or destination
+// declares a setting, from the specification compiled into the binary. A
+// standalone connector or an unknown plugin declares nothing.
+func BuiltinDeclares(plugin, role, name string) bool {
+	n := strings.TrimPrefix(plugin, "builtin:")
+	if n == plugin {
+		return false
+	}
+	for _, c := range builtin.DefaultBuiltinConnectors {
+		spec := c.NewSpecification()
+		if spec.Name != n {
+			continue
+		}
+		params := spec.SourceParams
+		if role == roleDestination {
+			params = spec.DestinationParams
+		}
+		_, ok := params[name]
+		return ok
+	}
+	return false
+}
+
+// BuiltinConnectorVersion returns the version of a built-in connector compiled
+// into the binary, or "" for a standalone connector or an unknown plugin. It
+// resolves the version the way the plugin registry does (the module version of
+// the build, falling back to the specification's), because that is the version a
+// pinned "builtin:<name>@<version>" reference is matched against.
+func BuiltinConnectorVersion(plugin string) string {
+	n := strings.TrimPrefix(plugin, "builtin:")
+	if n == plugin {
+		return ""
+	}
+	for module, c := range builtin.DefaultBuiltinConnectors {
+		spec := c.NewSpecification()
+		if spec.Name != n {
+			continue
+		}
+		if bi, ok := debug.ReadBuildInfo(); ok {
+			for _, dep := range bi.Deps {
+				if dep.Path != module {
+					continue
+				}
+				if dep.Replace != nil {
+					return dep.Replace.Version
+				}
+				return dep.Version
+			}
+		}
+		return spec.Version
+	}
+	return ""
 }
