@@ -36,7 +36,10 @@ func (s *Service) Import(ctx context.Context, newConfig config.Pipeline) error {
 
 // importPipeline imports a pipeline config, tagging any newly created pipeline
 // with the given provision type.
-func (s *Service) importPipeline(ctx context.Context, newConfig config.Pipeline, provisionedBy pipeline.ProvisionType) error {
+//
+// An importOption can veto the import after the stored state has been read and
+// the actions built, and before the first one runs.
+func (s *Service) importPipeline(ctx context.Context, newConfig config.Pipeline, provisionedBy pipeline.ProvisionType, opts ...importOption) error {
 	oldConfig, err := s.Export(ctx, newConfig.ID)
 	if err != nil && !cerrors.Is(err, pipeline.ErrInstanceNotFound) {
 		return cerrors.Errorf("could not export pipeline with ID %v, this could mean the Conduit state is corrupted: %w", err)
@@ -45,6 +48,12 @@ func (s *Service) importPipeline(ctx context.Context, newConfig config.Pipeline,
 	builder := s.newActionsBuilder()
 	builder.pipelineProvisionType = provisionedBy
 	actions := builder.Build(oldConfig, newConfig)
+
+	for _, opt := range opts {
+		if err := opt(ctx, oldConfig, newConfig, actions); err != nil {
+			return err // nothing has been changed
+		}
+	}
 
 	failedActionIndex, err := s.executeActions(ctx, actions)
 	if err != nil {
@@ -101,6 +110,18 @@ func (s *Service) newActionsBuilder() actionsBuilder {
 		connectorPluginService: s.connectorPluginService,
 	}
 }
+
+// importOption inspects what an import is about to do. A non-nil error aborts
+// the import before any action runs.
+type importOption func(ctx context.Context, oldConfig, newConfig config.Pipeline, actions []action) error
+
+// equateEmpty makes a nil slice or map equal to an empty one in every config
+// comparison the planner makes. Export reads a stored pipeline back with nil
+// where nothing is set, while a document that came over the API (proto
+// repeated fields, Enrich's empty maps) carries empty non-nil values. Without
+// this the two compared unequal, so an unchanged file planned an update of the
+// pipeline and of every connector instead of an empty plan.
+var equateEmpty = cmpopts.EquateEmpty()
 
 type actionsBuilder struct {
 	pipelineProvisionType  pipeline.ProvisionType
@@ -232,6 +253,7 @@ func (ab actionsBuilder) preparePipelineActions(oldConfig, newConfig config.Pipe
 
 	// compare configs but ignore nested configs and some fields
 	opts := []cmp.Option{
+		equateEmpty,
 		cmpopts.IgnoreFields(config.Pipeline{}, config.PipelineIgnoredFields...),
 		cmp.Comparer(func(c1, c2 config.Connector) bool { return c1.ID == c2.ID }),
 		cmp.Comparer(func(c1, c2 config.Processor) bool { return c1.ID == c2.ID }),
@@ -270,6 +292,7 @@ func (ab actionsBuilder) prepareConnectorActions(oldConfig, newConfig config.Con
 
 	// first compare configs but ignore nested configs
 	opts := []cmp.Option{
+		equateEmpty,
 		cmp.Comparer(func(p1, p2 config.Processor) bool { return p1.ID == p2.ID }),
 	}
 	if cmp.Equal(oldConfig, newConfig, opts...) {
@@ -281,6 +304,7 @@ func (ab actionsBuilder) prepareConnectorActions(oldConfig, newConfig config.Con
 	// different an update is not possible, we have to entirely recreate the
 	// connector
 	opts = []cmp.Option{
+		equateEmpty,
 		cmpopts.IgnoreFields(config.Connector{}, config.ConnectorMutableFields...),
 	}
 	if cmp.Equal(oldConfig, newConfig, opts...) {
@@ -329,7 +353,7 @@ func (ab actionsBuilder) prepareProcessorActions(oldConfig, newConfig config.Pro
 	}
 
 	// configs match, no need to do anything
-	if cmp.Equal(oldConfig, newConfig) {
+	if cmp.Equal(oldConfig, newConfig, equateEmpty) {
 		return nil
 	}
 

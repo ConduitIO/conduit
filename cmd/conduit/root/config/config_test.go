@@ -23,7 +23,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/conduitio/conduit/cmd/conduit/root/run"
+	runcmd "github.com/conduitio/conduit/cmd/conduit/root/run"
 	"github.com/conduitio/ecdysis"
 	"github.com/matryer/is"
 )
@@ -167,6 +167,16 @@ func TestConfigWithFlags(t *testing.T) {
 			},
 		},
 		{
+			name: "position reset flag (operator opt-in, pipeline IDs)",
+			args: []string{
+				"--pipelines.allow-position-reset=orders,billing",
+				"--pipelines.allow-position-reset", "audit",
+			},
+			wantLines: []string{
+				"pipelines.allow-position-reset: [orders billing audit]",
+			},
+		},
+		{
 			name: "egress ceiling flags",
 			args: []string{
 				"--processors.egress.enabled=true",
@@ -194,7 +204,7 @@ func TestConfigWithFlags(t *testing.T) {
 			is.NoErr(err)
 
 			e := ecdysis.New()
-			cmd := e.MustBuildCobraCommand(&ConfigCommand{RunCmd: &run.RunCommand{}})
+			cmd := e.MustBuildCobraCommand(&ConfigCommand{RunCmd: &runcmd.RunCommand{}})
 			cmd.SetArgs(tc.args)
 			cmd.SetOut(writeTo)
 			cmd.SetErr(writeTo)
@@ -234,7 +244,7 @@ func TestConfigAmbientCredentialsFromEnv(t *testing.T) {
 	readFrom, writeTo, err := os.Pipe()
 	is.NoErr(err)
 	e := ecdysis.New()
-	cmd := e.MustBuildCobraCommand(&ConfigCommand{RunCmd: &run.RunCommand{}})
+	cmd := e.MustBuildCobraCommand(&ConfigCommand{RunCmd: &runcmd.RunCommand{}})
 	cmd.SetArgs([]string{})
 	cmd.SetOut(writeTo)
 	cmd.SetErr(writeTo)
@@ -272,7 +282,7 @@ func TestConfigRedactsAPIToken(t *testing.T) {
 
 			readFrom, writeTo, err := os.Pipe()
 			is.NoErr(err)
-			cmd := ecdysis.New().MustBuildCobraCommand(&ConfigCommand{RunCmd: &run.RunCommand{}})
+			cmd := ecdysis.New().MustBuildCobraCommand(&ConfigCommand{RunCmd: &runcmd.RunCommand{}})
 			cmd.SetArgs(args)
 			cmd.SetOut(writeTo)
 			cmd.SetErr(writeTo)
@@ -300,7 +310,7 @@ func TestConfigAllowUnsyncedCommitsFromFile(t *testing.T) {
 	readFrom, writeTo, err := os.Pipe()
 	is.NoErr(err)
 	e := ecdysis.New()
-	cmd := e.MustBuildCobraCommand(&ConfigCommand{RunCmd: &run.RunCommand{}})
+	cmd := e.MustBuildCobraCommand(&ConfigCommand{RunCmd: &runcmd.RunCommand{}})
 	cmd.SetArgs([]string{"--config.path", path})
 	cmd.SetOut(writeTo)
 	cmd.SetErr(writeTo)
@@ -311,4 +321,41 @@ func TestConfigAllowUnsyncedCommitsFromFile(t *testing.T) {
 	_, err = io.Copy(&buf, readFrom)
 	is.NoErr(err)
 	is.True(slices.Contains(strings.Split(buf.String(), "\n"), "db.allowUnsyncedCommits: true"))
+}
+
+// TestConfigPositionResetFromEnvAndFile checks that the operator opt-in
+// pipelines.allow-position-reset is settable through the environment variable
+// and the config file key the runbook names, not only the flag.
+func TestConfigPositionResetFromEnvAndFile(t *testing.T) {
+	run := func(t *testing.T, args ...string) []string {
+		t.Helper()
+		is := is.New(t)
+		readFrom, writeTo, err := os.Pipe()
+		is.NoErr(err)
+		e := ecdysis.New()
+		cmd := e.MustBuildCobraCommand(&ConfigCommand{RunCmd: &runcmd.RunCommand{}})
+		cmd.SetArgs(args)
+		cmd.SetOut(writeTo)
+		cmd.SetErr(writeTo)
+		is.NoErr(cmd.Execute())
+		is.NoErr(writeTo.Close())
+		var buf bytes.Buffer
+		_, err = io.Copy(&buf, readFrom)
+		is.NoErr(err)
+		return strings.Split(buf.String(), "\n")
+	}
+
+	t.Run("env", func(t *testing.T) {
+		t.Setenv("CONDUIT_PIPELINES_ALLOW_POSITION_RESET", "orders,billing")
+		if !slices.Contains(run(t), "pipelines.allow-position-reset: [orders billing]") {
+			t.Error("CONDUIT_PIPELINES_ALLOW_POSITION_RESET is not read")
+		}
+	})
+	t.Run("file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "conduit.yaml")
+		is.New(t).NoErr(os.WriteFile(path, []byte("pipelines:\n  allow-position-reset:\n    - orders\n    - billing\n"), 0o600))
+		if !slices.Contains(run(t, "--config.path", path), "pipelines.allow-position-reset: [orders billing]") {
+			t.Error("pipelines.allow-position-reset is not read from the config file")
+		}
+	})
 }

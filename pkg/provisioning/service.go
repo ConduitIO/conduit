@@ -43,6 +43,10 @@ type Service struct {
 	// pipelineLocks serializes ApplyPlan/ApplyPlanLive calls per pipeline ID
 	// — see lock.go's doc.
 	pipelineLocks *pipelineLocks
+
+	// allowPositionReset is the operator's list of pipeline IDs whose startup
+	// provisioning may delete a source's stored position (PositionResetFlag).
+	allowPositionReset map[string]bool
 }
 
 func NewService(
@@ -54,8 +58,9 @@ func NewService(
 	connPluginService ConnectorPluginService,
 	lifecycleService LifecycleService,
 	pipelinesDir string,
+	opts ...ServiceOption,
 ) *Service {
-	return &Service{
+	s := &Service{
 		db:                     db,
 		logger:                 logger.WithComponent("provisioning.Service"),
 		parser:                 yaml.NewParser(logger),
@@ -67,6 +72,10 @@ func NewService(
 		pipelinesPath:          pipelinesDir,
 		pipelineLocks:          newPipelineLocks(),
 	}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s
 }
 
 // Init provision pipelines defined in pipelinePath directory. should initialize pipeline service
@@ -137,6 +146,8 @@ func (s *Service) Init(ctx context.Context) error {
 		}
 		successPls = append(successPls, cfg.ID)
 	}
+
+	s.warnUnmatchedPositionReset(ctx, allPls)
 
 	// pipelines that were provisioned by config but are not in the config files anymore
 	deletedPls := s.deleteOldPipelines(ctx, allPls)
@@ -260,8 +271,18 @@ func (s *Service) provisionPipeline(ctx context.Context, cfg config.Pipeline) er
 
 	// config-file provisioning tags pipelines as ProvisionTypeConfig so they are
 	// reconciled (and removed if they disappear from the config files) on restart.
-	err = s.importPipeline(importCtx, cfg, pipeline.ProvisionTypeConfig)
+	err = s.importPipeline(importCtx, cfg, pipeline.ProvisionTypeConfig, s.positionGuard)
 	if err != nil {
+		if isPositionResetRefused(err) {
+			// Nothing was changed. The pipeline was running before the
+			// restart, so it is StatusSystemStopped and the lifecycle service
+			// would resume it under its old config; keep it stopped, with the
+			// reason, until the file is fixed (invariant 2).
+			txn.Discard()
+			if serr := s.stopRefused(ctx, cfg.ID, err); serr != nil {
+				return cerrors.Errorf("could not import pipeline: %w", cerrors.Join(err, serr))
+			}
+		}
 		return cerrors.Errorf("could not import pipeline: %w", err)
 	}
 
@@ -316,4 +337,18 @@ func (s *Service) deleteOldPipelines(ctx context.Context, keepIDs []string) []st
 		deletedIDs = append(deletedIDs, id)
 	}
 	return deletedIDs
+}
+
+// stopRefused marks a pipeline whose file change was refused as stopped, with
+// the refusal as its error, so it is not auto-resumed. If the status cannot be
+// persisted it returns the error: UpdateStatus has still changed the in-memory
+// instance that the lifecycle service reads, so the pipeline is not resumed in
+// this process, and the next start refuses again from the same state.
+func (s *Service) stopRefused(ctx context.Context, id string, refusal error) error {
+	if err := s.pipelineService.UpdateStatus(ctx, id, pipeline.StatusUserStopped,
+		CodePositionResetRefused.Reason()+": "+refusal.Error()); err != nil {
+		return cerrors.Errorf("%s: pipeline %q: a file change that drops a source position was refused, "+
+			"but marking the pipeline stopped failed: %w", CodePositionResetRefused.Reason(), id, err)
+	}
+	return nil
 }
