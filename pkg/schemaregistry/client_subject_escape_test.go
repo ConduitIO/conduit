@@ -30,7 +30,7 @@ import (
 // TestClient_SubjectIsAPathSegment pins that a hostile subject cannot change
 // which registry resource a request addresses: every request path keeps the
 // subject as one escaped segment ("/" becomes %2F, "?" %3F, "%" %25), for
-// registration. (The escaping is done by the franz-go
+// registration and for the latest lookup. (The escaping is done by the franz-go
 // client this wrapper uses; this test is what keeps an upgrade or a hand-built
 // path from silently dropping it.)
 func TestClient_SubjectIsAPathSegment(t *testing.T) {
@@ -61,6 +61,7 @@ func TestClient_SubjectIsAPathSegment(t *testing.T) {
 		paths = nil
 		mu.Unlock()
 		_, _ = c.RegisterSchema(ctx, subject, sr.Schema{Schema: `"string"`, Type: sr.TypeAvro})
+		_, _ = c.LatestSchema(ctx, subject, 0)
 
 		mu.Lock()
 		got := append([]string(nil), paths...)

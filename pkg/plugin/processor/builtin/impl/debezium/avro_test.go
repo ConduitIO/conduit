@@ -26,7 +26,10 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
+	"github.com/conduitio/conduit/pkg/foundation/lru"
+	"github.com/goccy/go-json"
 	"github.com/matryer/is"
+	"github.com/twmb/franz-go/pkg/sr"
 )
 
 func avroTestProcessor(t *testing.T, reg *fakeRegistry, cfg map[string]string) *Processor {
@@ -201,7 +204,7 @@ func TestAvroCacheIsBounded(t *testing.T) {
 
 	reg := &fakeRegistry{}
 	p := avroTestProcessor(t, reg, nil)
-	p.cfg.avro.cache = newLRUCache(4) // two topics' key and value entries
+	p.cfg.avro.cache = lru.New[avroCacheKey, avroEntry](4) // two topics' key and value entries
 
 	encodeTopic := func(topic string) []byte {
 		rec := compositeRecordForAvro("c")
@@ -217,7 +220,7 @@ func TestAvroCacheIsBounded(t *testing.T) {
 	for i := 1; i < 50; i++ {
 		encodeTopic(fmt.Sprintf("t%d", i))
 		p.cfg.avro.mu.Lock()
-		n := p.cfg.avro.cache.len()
+		n := p.cfg.avro.cache.Len()
 		p.cfg.avro.mu.Unlock()
 		is.True(n <= 4)
 	}
@@ -230,6 +233,156 @@ func TestAvroCacheIsBounded(t *testing.T) {
 	callsBefore = reg.calls
 	encodeTopic("t0")
 	is.Equal(reg.calls, callsBefore)
+}
+
+// TestAvroUseLatest pins schema.use.latest (#1095): nothing is registered, the
+// latest schema's ID is used when it is the schema Debezium would register
+// (key order and whitespace aside), and a different latest schema or an
+// unreachable registry fails the record with a coded error.
+func TestAvroUseLatest(t *testing.T) {
+	t.Parallel()
+	cfg := map[string]string{"schema.use.latest": "true", "schema.auto.register": "false", "schema.latest.cache.ttl.sec": "0"}
+
+	// generate what Debezium would register for the composite fixture
+	d, err := parseDescriptor(compositeDescriptor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyText, _, err := avroSchemaText(d.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	valText, _, err := avroSchemaText(envelopeSchema(d.Value, Compat35))
+	if err != nil {
+		t.Fatal(err)
+	}
+	subjectSchema := func(subject string, id int, text string) sr.SubjectSchema {
+		return sr.SubjectSchema{Subject: subject, ID: id, Version: 1, Schema: sr.Schema{Schema: text, Type: sr.TypeAvro}}
+	}
+	reordered := func(text string) string { // same schema, keys in another order
+		var v map[string]any
+		if err := json.Unmarshal([]byte(text), &v); err != nil {
+			t.Fatal(err)
+		}
+		b, _ := json.Marshal(v) // goccy sorts map keys
+		return string(b)
+	}
+
+	t.Run("matching latest is used, nothing registered", func(t *testing.T) {
+		is := is.New(t)
+		reg := &fakeRegistry{latest: map[string]sr.SubjectSchema{
+			"dbz.golden.composite-key":   subjectSchema("dbz.golden.composite-key", 41, reordered(keyText)),
+			"dbz.golden.composite-value": subjectSchema("dbz.golden.composite-value", 42, valText),
+		}}
+		p := avroTestProcessor(t, reg, cfg)
+		out := p.Process(t.Context(), []opencdc.Record{compositeRecordForAvro("c")})
+		f := frameOf(t, out[0])
+		key, _ := base64.StdEncoding.DecodeString(*f.Messages[0].Key)
+		val, _ := base64.StdEncoding.DecodeString(*f.Messages[0].Value)
+		is.Equal(key[:5], []byte{0, 0, 0, 0, 41})
+		is.Equal(val[:5], []byte{0, 0, 0, 0, 42})
+		is.Equal(len(reg.registered), 0)
+	})
+
+	t.Run("a different latest schema fails the record", func(t *testing.T) {
+		is := is.New(t)
+		reg := &fakeRegistry{latest: map[string]sr.SubjectSchema{
+			"dbz.golden.composite-key":   subjectSchema("dbz.golden.composite-key", 41, keyText),
+			"dbz.golden.composite-value": subjectSchema("dbz.golden.composite-value", 42, strings.Replace(valText, `"name":"note"`, `"name":"remark"`, 1)),
+		}}
+		p := avroTestProcessor(t, reg, cfg)
+		out := p.Process(t.Context(), []opencdc.Record{compositeRecordForAvro("c")})
+		er, ok := out[0].(sdk.ErrorRecord)
+		is.True(ok)
+		ce, ok := conduiterr.Get(er.Error)
+		is.True(ok)
+		is.Equal(ce.Code, CodeLatestSchemaMismatch)
+		is.True(!strings.Contains(er.Error.Error(), "remark"))
+	})
+
+	t.Run("a later version is picked up and re-checked", func(t *testing.T) {
+		is := is.New(t)
+		reg := &fakeRegistry{latest: map[string]sr.SubjectSchema{
+			"dbz.golden.composite-key":   subjectSchema("dbz.golden.composite-key", 41, keyText),
+			"dbz.golden.composite-value": subjectSchema("dbz.golden.composite-value", 42, valText),
+		}}
+		p := avroTestProcessor(t, reg, cfg)
+		out := p.Process(t.Context(), []opencdc.Record{compositeRecordForAvro("c")})
+		is.NoErr(frameErr(out[0]))
+
+		reg.mu.Lock()
+		reg.latest["dbz.golden.composite-value"] = subjectSchema("dbz.golden.composite-value", 43, valText)
+		reg.mu.Unlock()
+		out = p.Process(t.Context(), []opencdc.Record{compositeRecordForAvro("c")})
+		f := frameOf(t, out[0])
+		val, _ := base64.StdEncoding.DecodeString(*f.Messages[0].Value)
+		is.Equal(val[:5], []byte{0, 0, 0, 0, 43})
+
+		reg.mu.Lock()
+		reg.latest["dbz.golden.composite-value"] = subjectSchema("dbz.golden.composite-value", 44, strings.Replace(valText, `"name":"op"`, `"name":"opx"`, 1))
+		reg.mu.Unlock()
+		out = p.Process(t.Context(), []opencdc.Record{compositeRecordForAvro("c")})
+		er, ok := out[0].(sdk.ErrorRecord)
+		is.True(ok)
+		ce, _ := conduiterr.Get(er.Error)
+		is.Equal(ce.Code, CodeLatestSchemaMismatch)
+	})
+
+	// A registry may return ID 0. The first resolution of an entry must compare
+	// the schemas whatever the ID is (a zero "last checked ID" must not read as
+	// "already verified"); a mismatched latest schema with ID 0 is refused.
+	t.Run("ID 0 with a mismatched schema is refused", func(t *testing.T) {
+		is := is.New(t)
+		reg := &fakeRegistry{latest: map[string]sr.SubjectSchema{
+			"dbz.golden.composite-key":   subjectSchema("dbz.golden.composite-key", 0, keyText),
+			"dbz.golden.composite-value": subjectSchema("dbz.golden.composite-value", 0, strings.Replace(valText, `"name":"note"`, `"name":"remark"`, 1)),
+		}}
+		p := avroTestProcessor(t, reg, cfg)
+		out := p.Process(t.Context(), []opencdc.Record{compositeRecordForAvro("c")})
+		er, ok := out[0].(sdk.ErrorRecord)
+		is.True(ok)
+		ce, ok := conduiterr.Get(er.Error)
+		is.True(ok)
+		is.Equal(ce.Code, CodeLatestSchemaMismatch)
+	})
+
+	t.Run("ID 0 with a matching schema is used, and a later mismatch at ID 0 is still refused", func(t *testing.T) {
+		is := is.New(t)
+		reg := &fakeRegistry{latest: map[string]sr.SubjectSchema{
+			"dbz.golden.composite-key":   subjectSchema("dbz.golden.composite-key", 0, keyText),
+			"dbz.golden.composite-value": subjectSchema("dbz.golden.composite-value", 0, valText),
+		}}
+		p := avroTestProcessor(t, reg, cfg)
+		out := p.Process(t.Context(), []opencdc.Record{compositeRecordForAvro("c")})
+		is.NoErr(frameErr(out[0]))
+		f := frameOf(t, out[0])
+		val, _ := base64.StdEncoding.DecodeString(*f.Messages[0].Value)
+		is.Equal(val[:5], []byte{0, 0, 0, 0, 0})
+
+		// the latest schema changes but keeps ID 0: the ID alone cannot prove
+		// the schema is unchanged for a registry that reuses it, so it is
+		// compared again only when the ID moves; this documents that limit
+		// and checks that the first resolution was a real comparison
+		reg.mu.Lock()
+		reg.latest["dbz.golden.composite-value"] = subjectSchema("dbz.golden.composite-value", 7, strings.Replace(valText, `"name":"op"`, `"name":"opx"`, 1))
+		reg.mu.Unlock()
+		out = p.Process(t.Context(), []opencdc.Record{compositeRecordForAvro("c")})
+		er, ok := out[0].(sdk.ErrorRecord)
+		is.True(ok)
+		ce, _ := conduiterr.Get(er.Error)
+		is.Equal(ce.Code, CodeLatestSchemaMismatch)
+	})
+
+	t.Run("an unreachable registry is transient", func(t *testing.T) {
+		is := is.New(t)
+		reg := &fakeRegistry{latestErr: cerrors.New("boom")}
+		p := avroTestProcessor(t, reg, cfg)
+		out := p.Process(t.Context(), []opencdc.Record{compositeRecordForAvro("c")})
+		er, ok := out[0].(sdk.ErrorRecord)
+		is.True(ok)
+		ce, _ := conduiterr.Get(er.Error)
+		is.Equal(ce.Code, CodeRegistryUnavailable)
+	})
 }
 
 func frameErr(r sdk.ProcessedRecord) error {

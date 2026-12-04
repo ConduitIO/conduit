@@ -17,6 +17,7 @@ const (
 	encodeConfigKeyConverter                   = "key.converter"
 	encodeConfigKeyJsonSchemasEnable           = "key.json.schemas.enable"
 	encodeConfigSchemaAutoRegister             = "schema.auto.register"
+	encodeConfigSchemaLatestCacheTtlSec        = "schema.latest.cache.ttl.sec"
 	encodeConfigSchemaSubjectNameStrategyKey   = "schema.subject.name.strategy.key"
 	encodeConfigSchemaSubjectNameStrategyValue = "schema.subject.name.strategy.value"
 	encodeConfigSchemaUseLatest                = "schema.use.latest"
@@ -83,8 +84,14 @@ func (encodeConfig) Parameters() map[string]config.Parameter {
 		},
 		encodeConfigSchemaAutoRegister: {
 			Default:     "true",
-			Description: "AutoRegister mirrors auto.register.schemas. Only true is supported: the\nregistry client has no lookup of an existing schema by text yet.",
+			Description: "AutoRegister mirrors auto.register.schemas. false is supported only\ntogether with schema.use.latest: the registry client has no lookup of an\nexisting schema by its text.",
 			Type:        config.ParameterTypeBool,
+			Validations: []config.Validation{},
+		},
+		encodeConfigSchemaLatestCacheTtlSec: {
+			Default:     "-1",
+			Description: "LatestCacheTTLSeconds mirrors latest.cache.ttl.sec: how long a looked-up\nlatest schema is kept. -1 (the default) never refreshes, 0 asks the\nregistry for every record.",
+			Type:        config.ParameterTypeInt,
 			Validations: []config.Validation{},
 		},
 		encodeConfigSchemaSubjectNameStrategyKey: {
@@ -105,7 +112,7 @@ func (encodeConfig) Parameters() map[string]config.Parameter {
 		},
 		encodeConfigSchemaUseLatest: {
 			Default:     "false",
-			Description: "UseLatest mirrors use.latest.version. Not supported yet (#1095); true is\nrefused at configure time.",
+			Description: "UseLatest mirrors use.latest.version: instead of registering, the\nsubject's latest registered schema is looked up and its ID used. The\nlatest schema must equal the one Debezium would register for the record;\na different one fails the record with debezium.latest_schema_mismatch\n(converting the data to an arbitrary registered schema is not\nsupported).",
 			Type:        config.ParameterTypeBool,
 			Validations: []config.Validation{},
 		},

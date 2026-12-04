@@ -80,12 +80,21 @@ type encodeConfig struct {
 	KeySubjectStrategy string `json:"schema.subject.name.strategy.key" default:"TopicNameStrategy" validate:"inclusion=TopicNameStrategy|RecordNameStrategy|TopicRecordNameStrategy"`
 	// ValueSubjectStrategy is the value counterpart of KeySubjectStrategy.
 	ValueSubjectStrategy string `json:"schema.subject.name.strategy.value" default:"TopicNameStrategy" validate:"inclusion=TopicNameStrategy|RecordNameStrategy|TopicRecordNameStrategy"`
-	// AutoRegister mirrors auto.register.schemas. Only true is supported: the
-	// registry client has no lookup of an existing schema by text yet.
+	// AutoRegister mirrors auto.register.schemas. false is supported only
+	// together with schema.use.latest: the registry client has no lookup of an
+	// existing schema by its text.
 	AutoRegister bool `json:"schema.auto.register" default:"true"`
-	// UseLatest mirrors use.latest.version. Not supported yet (#1095); true is
-	// refused at configure time.
+	// UseLatest mirrors use.latest.version: instead of registering, the
+	// subject's latest registered schema is looked up and its ID used. The
+	// latest schema must equal the one Debezium would register for the record;
+	// a different one fails the record with debezium.latest_schema_mismatch
+	// (converting the data to an arbitrary registered schema is not
+	// supported).
 	UseLatest bool `json:"schema.use.latest" default:"false"`
+	// LatestCacheTTLSeconds mirrors latest.cache.ttl.sec: how long a looked-up
+	// latest schema is kept. -1 (the default) never refreshes, 0 asks the
+	// registry for every record.
+	LatestCacheTTLSeconds int `json:"schema.latest.cache.ttl.sec" default:"-1"`
 	// AvroConnectMetaData mirrors connect.meta.data. Only true is supported.
 	AvroConnectMetaData bool `json:"avro.connect.meta.data" default:"true"`
 	// AvroEnhancedSchemaSupport mirrors enhanced.avro.schema.support. Only

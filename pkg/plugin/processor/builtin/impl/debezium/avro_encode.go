@@ -16,16 +16,17 @@ package debezium
 
 import (
 	"bytes"
-	"container/list"
 	"context"
 	"encoding/binary"
 	"fmt"
 	"math"
+	"reflect"
 	"regexp"
 	"strconv"
 	"sync"
 	"time"
 
+	"github.com/conduitio/conduit/pkg/foundation/lru"
 	"github.com/goccy/go-json"
 	"github.com/twmb/franz-go/pkg/sr"
 )
@@ -37,6 +38,12 @@ import (
 // pointed at it is refused with debezium.registry_not_confluent.
 type schemaRegisterer interface {
 	RegisterSchema(ctx context.Context, subject string, s sr.Schema) (sr.SubjectSchema, error)
+}
+
+// schemaLatestGetter is the registry client's lookup of a subject's latest
+// schema, used by schema.use.latest (#1095).
+type schemaLatestGetter interface {
+	LatestSchema(ctx context.Context, subject string, maxAge time.Duration) (sr.SubjectSchema, error)
 }
 
 // Subject name strategies, as the Confluent serializers name them.
@@ -55,8 +62,13 @@ type avroSerializer struct {
 	keyStrategy   string
 	valueStrategy string
 
+	// latest, when set, replaces registration: the subject's latest schema is
+	// looked up (kept for latestTTL) and must equal the generated one.
+	latest    schemaLatestGetter
+	latestTTL time.Duration
+
 	mu    sync.Mutex
-	cache *lruCache
+	cache *lru.Cache[avroCacheKey, avroEntry]
 }
 
 type avroCacheKey struct {
@@ -67,6 +79,21 @@ type avroCacheKey struct {
 type avroEntry struct {
 	id     int
 	schema *schema
+	// text and subject are kept for schema.use.latest, which resolves the ID
+	// per use (the latest version can move) and compares the registered text
+	// with text. checked and checkedID record the last ID whose schema matched:
+	// checked is a separate flag because 0 is a valid registry ID, so a zero
+	// checkedID cannot mean "nothing verified yet".
+	text, subject string
+	checked       bool
+	checkedID     int
+}
+
+// useLatest switches the serializer from registering schemas to looking up the
+// subject's latest one.
+func (a *avroSerializer) useLatest(l schemaLatestGetter, ttl time.Duration) {
+	a.latest = l
+	a.latestTTL = ttl
 }
 
 // avroCacheMaxEntries bounds the schema cache. Each entry holds a generated
@@ -77,52 +104,8 @@ type avroEntry struct {
 const avroCacheMaxEntries = 1024
 
 func newAvroSerializer(reg schemaRegisterer, keyStrategy, valueStrategy string) *avroSerializer {
-	return &avroSerializer{reg: reg, keyStrategy: keyStrategy, valueStrategy: valueStrategy, cache: newLRUCache(avroCacheMaxEntries)}
+	return &avroSerializer{reg: reg, keyStrategy: keyStrategy, valueStrategy: valueStrategy, cache: lru.New[avroCacheKey, avroEntry](avroCacheMaxEntries)}
 }
-
-// lruCache is a fixed-capacity least-recently-used map. It is not safe for
-// concurrent use; avroSerializer guards it with its mutex. (The go-cache
-// package the registry client uses has age limits but no entry cap.)
-type lruCache struct {
-	max   int
-	order *list.List // front is most recently used
-	items map[avroCacheKey]*list.Element
-}
-
-type lruItem struct {
-	key   avroCacheKey
-	entry avroEntry
-}
-
-func newLRUCache(capacity int) *lruCache {
-	return &lruCache{max: capacity, order: list.New(), items: make(map[avroCacheKey]*list.Element, capacity)}
-}
-
-func (c *lruCache) get(k avroCacheKey) (avroEntry, bool) {
-	el, ok := c.items[k]
-	if !ok {
-		return avroEntry{}, false
-	}
-	c.order.MoveToFront(el)
-	return el.Value.(*lruItem).entry, true //nolint:forcetypeassert // only *lruItem is stored
-}
-
-// set stores e under k and evicts the least recently used entry beyond the cap.
-func (c *lruCache) set(k avroCacheKey, e avroEntry) {
-	if el, ok := c.items[k]; ok {
-		el.Value.(*lruItem).entry = e //nolint:forcetypeassert // only *lruItem is stored
-		c.order.MoveToFront(el)
-		return
-	}
-	c.items[k] = c.order.PushFront(&lruItem{key: k, entry: e})
-	for c.order.Len() > c.max {
-		last := c.order.Back()
-		c.order.Remove(last)
-		delete(c.items, last.Value.(*lruItem).key) //nolint:forcetypeassert // only *lruItem is stored
-	}
-}
-
-func (c *lruCache) len() int { return c.order.Len() }
 
 // registrySafeTopic is the charset Kafka allows in a topic name. A topic is
 // part of the registry subject, which becomes a URL path segment, so anything
@@ -157,8 +140,11 @@ func subjectName(strategy, topic, record string, isKey bool) (string, error) {
 // entry registers the Avro schema of s under its subject and caches the ID.
 func (a *avroSerializer) entry(ctx context.Context, k avroCacheKey, s *schema) (avroEntry, error) {
 	a.mu.Lock()
-	e, ok := a.cache.get(k)
+	e, ok := a.cache.Get(k)
 	a.mu.Unlock()
+	if ok && a.latest != nil {
+		return a.resolveLatest(ctx, k, e)
+	}
 	if ok {
 		return e, nil
 	}
@@ -174,6 +160,14 @@ func (a *avroSerializer) entry(ctx context.Context, k avroCacheKey, s *schema) (
 	if err != nil {
 		return avroEntry{}, err
 	}
+	if a.latest != nil {
+		// Latest mode: cache the generated text, resolve the ID per use.
+		e = avroEntry{schema: s, text: text, subject: subject}
+		a.mu.Lock()
+		a.cache.Set(k, e)
+		a.mu.Unlock()
+		return a.resolveLatest(ctx, k, e)
+	}
 	ss, err := a.reg.RegisterSchema(ctx, subject, sr.Schema{Schema: text, Type: sr.TypeAvro})
 	if err != nil {
 		// The registry error text can carry a URL or a schema; report only that
@@ -184,9 +178,49 @@ func (a *avroSerializer) entry(ctx context.Context, k avroCacheKey, s *schema) (
 	}
 	e = avroEntry{id: ss.ID, schema: s}
 	a.mu.Lock()
-	a.cache.set(k, e)
+	a.cache.Set(k, e)
 	a.mu.Unlock()
 	return e, nil
+}
+
+// resolveLatest returns e with the ID of the subject's latest schema, after
+// checking that schema equals the generated one. A latest schema that differs
+// fails the record (debezium.latest_schema_mismatch); an unreachable registry
+// is the transient debezium.registry_unavailable.
+func (a *avroSerializer) resolveLatest(ctx context.Context, k avroCacheKey, e avroEntry) (avroEntry, error) {
+	ss, err := a.latest.LatestSchema(ctx, e.subject, a.latestTTL)
+	if err != nil {
+		return avroEntry{}, newCoded(CodeRegistryUnavailable,
+			"failed to look up the latest Avro schema of subject "+e.subject,
+			"Check that the Confluent Schema Registry is reachable and that the subject exists; the record is retried.")
+	}
+	if !e.checked || ss.ID != e.checkedID {
+		if !sameAvroSchema(ss.Schema.Schema, e.text) {
+			// guard: latest_schema_matches tests=TestAvroUseLatest
+			// Invariant 6: never write data under an ID whose schema is not the
+			// one the data was encoded for.
+			return avroEntry{}, newCoded(CodeLatestSchemaMismatch,
+				"the latest registered schema of subject "+e.subject+" is not the schema Debezium would register for this record",
+				"Register the schema the source now produces under the subject, or set schema.use.latest to false so the processor registers it.")
+		}
+		e.checked, e.checkedID = true, ss.ID
+		a.mu.Lock()
+		a.cache.Set(k, e)
+		a.mu.Unlock()
+	}
+	e.id = ss.ID
+	return e, nil
+}
+
+// sameAvroSchema reports whether two Avro schema texts are the same schema:
+// equal as JSON values (object key order and whitespace do not matter, array
+// order does, which is where union order lives).
+func sameAvroSchema(a, b string) bool {
+	var av, bv any
+	if json.Unmarshal([]byte(a), &av) != nil || json.Unmarshal([]byte(b), &bv) != nil {
+		return false
+	}
+	return reflect.DeepEqual(av, bv)
 }
 
 func (pc *planCtx) avroKey(keySchema *schema, key map[string]any) (*string, error) {

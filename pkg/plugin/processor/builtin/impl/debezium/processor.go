@@ -69,10 +69,10 @@ func (p *Processor) configureAvro(cfg *encodeConfig) error {
 		return e
 	}
 	switch {
-	case !cfg.AutoRegister:
-		return refuse("schema.auto.register", "false is not supported yet: the registry client cannot look up an existing schema by its text", "Leave schema.auto.register at true; registering a schema the registry already holds returns its existing ID.")
-	case cfg.UseLatest:
-		return refuse("schema.use.latest", "true is not supported yet (#1095)", "Leave schema.use.latest at false.")
+	case !cfg.AutoRegister && !cfg.UseLatest:
+		return refuse("schema.auto.register", "false is supported only with schema.use.latest=true: the registry client cannot look up an existing schema by its text", "Set schema.use.latest to true, or leave schema.auto.register at true; registering a schema the registry already holds returns its existing ID.")
+	case cfg.LatestCacheTTLSeconds < -1:
+		return refuse("schema.latest.cache.ttl.sec", "must be -1 (never refresh), 0 (always ask) or positive", "Use -1, 0 or a number of seconds.")
 	case !cfg.AvroConnectMetaData:
 		return refuse("avro.connect.meta.data", "false is not supported: the connect.* schema properties are not removable yet", "Leave avro.connect.meta.data at true, as Debezium's Avro converter does by default.")
 	case cfg.AvroEnhancedSchemaSupport:
@@ -81,6 +81,10 @@ func (p *Processor) configureAvro(cfg *encodeConfig) error {
 		return refuse("avro.scrub.invalid.names", "true is not supported: a name that is not a valid Avro name fails with debezium.invalid_name", "Leave avro.scrub.invalid.names at false and use valid names (or the source's schema.name.adjustment.mode).")
 	}
 	reg, ok := p.registry.(schemaRegisterer)
+	var latest schemaLatestGetter
+	if cfg.UseLatest {
+		latest, ok = p.registry.(schemaLatestGetter)
+	}
 	if !ok {
 		e := conduiterr.New(CodeRegistryNotConfluent, "the Avro converter needs a Confluent Schema Registry, and the engine's schema registry is not one")
 		e.ConfigPath = "key.converter"
@@ -88,6 +92,9 @@ func (p *Processor) configureAvro(cfg *encodeConfig) error {
 		return e
 	}
 	cfg.avro = newAvroSerializer(reg, cfg.KeySubjectStrategy, cfg.ValueSubjectStrategy)
+	if cfg.UseLatest {
+		cfg.avro.useLatest(latest, time.Duration(cfg.LatestCacheTTLSeconds)*time.Second)
+	}
 	return nil
 }
 

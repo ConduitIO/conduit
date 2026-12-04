@@ -66,6 +66,29 @@ type fakeRegistry struct {
 	calls      int            // RegisterSchema calls
 	next       int
 	err        error
+
+	// latest answers LatestSchema; in golden mode (known set) a subject
+	// without an entry answers with its captured schema.
+	latest      map[string]sr.SubjectSchema
+	latestCalls int
+	latestErr   error
+}
+
+// LatestSchema serves schema.use.latest.
+func (r *fakeRegistry) LatestSchema(_ context.Context, subject string, _ time.Duration) (sr.SubjectSchema, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.latestCalls++
+	if r.latestErr != nil {
+		return sr.SubjectSchema{}, r.latestErr
+	}
+	if ss, ok := r.latest[subject]; ok {
+		return ss, nil
+	}
+	for text, id := range r.known[subject] {
+		return sr.SubjectSchema{Subject: subject, ID: id, Version: 1, Schema: sr.Schema{Schema: text, Type: sr.TypeAvro}}, nil
+	}
+	return sr.SubjectSchema{}, fmt.Errorf("subject %s not found", subject)
 }
 
 func (r *fakeRegistry) RegisterSchema(_ context.Context, subject string, s sr.Schema) (sr.SubjectSchema, error) {
@@ -400,6 +423,19 @@ func avroEventsAsJSON(t *testing.T, version string, descs map[string]string, com
 
 func TestAvroGoldenEncodeMatchesRealDebezium(t *testing.T) {
 	t.Parallel()
+	runAvroGoldenEncode(t, nil)
+}
+
+// TestAvroGoldenEncodeUseLatest runs the same byte comparison with
+// schema.use.latest: nothing is registered, the capture's registered schema is
+// looked up as the subject's latest, and the bytes are still Debezium's.
+func TestAvroGoldenEncodeUseLatest(t *testing.T) {
+	t.Parallel()
+	runAvroGoldenEncode(t, map[string]string{"schema.use.latest": "true", "schema.auto.register": "false"})
+}
+
+func runAvroGoldenEncode(t *testing.T, extra map[string]string) {
+	t.Helper()
 	for _, ver := range goldenVersions {
 		t.Run(ver.version, func(t *testing.T) {
 			t.Parallel()
@@ -417,6 +453,9 @@ func TestAvroGoldenEncodeMatchesRealDebezium(t *testing.T) {
 
 			reg := capture.registry()
 			cfg := map[string]string{"debezium.compat": ver.compat}
+			for k, v := range extra {
+				cfg[k] = v
+			}
 			compared := 0
 			for _, g := range groups {
 				p := NewProcessor(log.Nop())
@@ -456,6 +495,12 @@ func TestAvroGoldenEncodeMatchesRealDebezium(t *testing.T) {
 				}
 			}
 			is.Equal(compared+len(logical), len(events))
+			if extra != nil {
+				reg.mu.Lock()
+				defer reg.mu.Unlock()
+				is.Equal(len(reg.registered), 0) // use.latest registers nothing
+				is.True(reg.latestCalls > 0)
+			}
 		})
 	}
 }

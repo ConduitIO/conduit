@@ -282,7 +282,6 @@ func TestProcessorRefusesUnsupportedAvroSettings(t *testing.T) {
 	t.Parallel()
 	for path, val := range map[string]string{
 		"schema.auto.register":         "false",
-		"schema.use.latest":            "true",
 		"avro.connect.meta.data":       "false",
 		"avro.enhanced.schema.support": "true",
 		"avro.scrub.invalid.names":     "true",
