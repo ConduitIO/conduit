@@ -30,6 +30,7 @@ import (
 func realChain(t *rapid.T) []kv {
 	classes := []string{
 		kc + "Filter", kc + "RegexRouter", kc + "ReplaceField$Value", kc + "RegexRouter$Key", "com.example.Custom",
+		enrsClass, kc + "ExtractField$Value", kc + "Flatten$Value",
 	}
 	preds := []string{kcp + "TopicNameMatches", kcp + "HasHeaderKey", kcp + "RecordIsTombstone", "com.example.CustomPredicate"}
 	patterns := []string{"orders.*", "a|ab", "(?=x)", "CANARY-pattern", `dbz\.public\.(.*)`}
@@ -43,7 +44,25 @@ func realChain(t *rapid.T) []kv {
 		case strings.Contains(class, "RegexRouter"):
 			out = append(out, kv{"transforms." + al + ".regex", rapid.SampledFrom(patterns).Draw(t, "regex")}, kv{"transforms." + al + ".replacement", rapid.SampledFrom([]string{"x-$1", "y", "$2", "z$"}).Draw(t, "replacement")})
 		case strings.Contains(class, "ReplaceField"):
-			out = append(out, kv{"transforms." + al + ".exclude", "CANARY-field"})
+			out = append(out, kv{"transforms." + al + ".exclude", rapid.SampledFrom([]string{"CANARY-field", "CANARY_ok"}).Draw(t, "exclude")})
+			if rapid.Bool().Draw(t, "rename") {
+				out = append(out, kv{"transforms." + al + ".renames", rapid.SampledFrom([]string{"CANARY_a:CANARY_b", "CANARY_a:CANARY_b,CANARY_b:CANARY_a", "CANARY-a:b"}).Draw(t, "renames")})
+			}
+			if rapid.Bool().Draw(t, "nulls") {
+				out = append(out, kv{"transforms." + al + ".replace.null.with.default", "false"})
+			}
+		case class == enrsClass:
+			if rapid.Bool().Draw(t, "nulls") {
+				out = append(out, kv{"transforms." + al + ".replace.null.with.default", "false"})
+			}
+			if rapid.Bool().Draw(t, "option") {
+				out = append(out, kv{"transforms." + al + ".add.fields", "CANARY_field"})
+			}
+		case strings.Contains(class, "ExtractField"):
+			out = append(out, kv{"transforms." + al + ".field", rapid.SampledFrom([]string{"after", "CANARY_field"}).Draw(t, "field")})
+			if rapid.Bool().Draw(t, "nulls") {
+				out = append(out, kv{"transforms." + al + ".replace.null.with.default", "false"})
+			}
 		}
 		if rapid.IntRange(0, 2).Draw(t, "pred") == 0 {
 			out = append(out, kv{"transforms." + al + ".predicate", rapid.SampledFrom([]string{"p", "q"}).Draw(t, "which")})

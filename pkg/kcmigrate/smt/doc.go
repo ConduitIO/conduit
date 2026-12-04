@@ -36,7 +36,9 @@
 //   - [Translator] and [PredicateTranslator] turn one SMT or predicate
 //     into processors or a condition, or refuse it with a [Refusal]. They
 //     are registered by class without the $Key/$Value suffix. [Builtin] has
-//     Filter, RegexRouter, TopicNameMatches, HasHeaderKey and
+//     Filter, RegexRouter, ReplaceField (exclude and rename after an unwrap),
+//     ExtractNewRecordState (the default mode, no option set), ExtractField
+//     (field=after only), TopicNameMatches, HasHeaderKey and
 //     RecordIsTombstone (which refuses): a translator ships with the Kafka
 //     Connect oracle output that proves it exact
 //     (tests/migrate/smt-oracle/replay/translators_test.go fails when a chain
@@ -87,6 +89,27 @@
 //   - Nil sides: NilGuard is true only for a non-nil interface, so a
 //     delete's after-image or a tombstone never becomes an empty row
 //     (#3147); every Before copy of a value-side processor is nil-guarded.
+//   - Unwrap points: ExtractNewRecordState and ExtractField of after write no
+//     processor, because the Conduit Postgres source already emits the row and
+//     a delete's after-image is nil as Kafka Connect's value is null. They are
+//     what lets a value-side reshape translate: before the first one the value
+//     is the Debezium envelope, which native records do not have, so
+//     ReplaceField there is refused. Each needs replace.null.with.default=false
+//     (decision 19) and is refused when the value converter carries a schema.
+//     Flatten is refused on every class: the oracle shows Kafka Connect writing
+//     a column's default where Conduit writes NULL.
+//   - Both images: ReplaceField is emitted for .Payload.After and for
+//     .Payload.Before. An exclude from After alone fails every update since
+//     processor-sdk v0.10.0 (ErrFieldNotInSchema). The Before copy is always
+//     nil-guarded (decision 17) and a rename of it applies only where the image
+//     has the field and not the target, so it never fails a record Kafka Connect
+//     passes. A record that already has a rename target fails, as Kafka Connect
+//     fails it.
+//   - Conditions read the decoded row: the engine evaluates a processor's
+//     condition before the processor decodes the record, and builtin:postgres
+//     attaches a schema, so a field-reading condition (the rename guards) would
+//     see encoded bytes and be false. [Processor].NeedsDecoded makes the chain
+//     remove the side's schema keys under the SMT's predicate alone before it.
 //   - Schema metadata: before a processor that reshapes a side, the chain
 //     removes that side's schema subject and version under the same
 //     condition, once per distinct condition, so no widened schema is

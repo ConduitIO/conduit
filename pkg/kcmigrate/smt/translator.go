@@ -117,6 +117,17 @@ type Processor struct {
 	// a schema extracted from the reshaped data as a new version of the
 	// source's subject (design, "Schema metadata after reshaping").
 	Reshapes Side
+	// NeedsDecoded is the side whose fields the processor's Condition reads.
+	// A source that attaches a schema (builtin:postgres always does) hands
+	// the chain that side as raw encoded bytes, and the engine evaluates a
+	// condition on the record as it is, before the processor decodes it, so
+	// a condition that tests a field sees no structured data and is false.
+	// Before such a processor the chain removes the side's schema subject and
+	// version under the SMT's own predicate only, not the processor's
+	// condition: the first processor to drop them decodes the side for every
+	// processor after it, so the condition then sees the fields. The record
+	// leaves as structured data without a schema, as it does for Reshapes.
+	NeedsDecoded Side
 }
 
 // Refusal says why an SMT, or one of its keys, is not translated. Every
@@ -152,8 +163,11 @@ type Registry struct {
 func Builtin() *Registry {
 	return &Registry{
 		Transforms: map[string]Translator{
-			classFilter:      translateFilter,
-			classRegexRouter: translateRegexRouter,
+			classFilter:                translateFilter,
+			classRegexRouter:           translateRegexRouter,
+			classReplaceField:          translateReplaceField,
+			classExtractField:          translateExtractField,
+			classExtractNewRecordState: translateExtractNewRecordState,
 		},
 		Predicates: map[string]PredicateTranslator{
 			classTopicNameMatches:  translateTopicNameMatches,
@@ -418,6 +432,13 @@ func FieldPresent(s Side, name string) string {
 		return ""
 	}
 	return `and (eq (printf "%T" ` + s.Field() + `) "opencdc.StructuredData") (hasKey ` + s.Field() + ` ` + Lit(name) + `)`
+}
+
+// FieldPresentAt is FieldPresent for a record image reference such as
+// .Payload.Before: true when the image holds structured data with the
+// top-level field name. name must be a plain identifier (fieldName).
+func FieldPresentAt(image, name string) string {
+	return `and (eq (printf "%T" ` + image + `) "opencdc.StructuredData") (hasKey ` + image + ` ` + Lit(name) + `)`
 }
 
 // FailRecord returns an error processor that fails every record matching

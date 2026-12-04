@@ -118,14 +118,23 @@ var refusalGroups = []refusalGroup{
 			Fix:    "Keep this connector on Kafka Connect until a migrate release translates it (SMT compatibility pack, #2960), or replace it by hand with the equivalent processor and remove it from the Kafka Connect config.",
 		},
 		classes: []string{
-			"org.apache.kafka.connect.transforms.ExtractField",
-			"org.apache.kafka.connect.transforms.Flatten",
 			"org.apache.kafka.connect.transforms.HoistField",
 			"org.apache.kafka.connect.transforms.InsertField",
-			"org.apache.kafka.connect.transforms.ReplaceField",
 			"org.apache.kafka.connect.transforms.ValueToKey",
-			"io.debezium.transforms.ExtractNewRecordState",
 		},
+	},
+	{
+		// Drift check A1: the oracle shows what Flatten does on a defaulted
+		// nullable column of a Debezium source, so no later PR changes this
+		// without a new oracle result.
+		refusal: Refusal{
+			Code: kcmigrate.CodeSMTUnsupported.Reason(),
+			Reason: "Flatten is not translated on any connector class. On a Debezium source Kafka Connect's Flatten writes a nullable column's schema default in place of a NULL " +
+				"(the oracle shows \"none\" and 5 where Conduit writes NULL; tests/migrate/smt-oracle, README \"Findings\"), and the Conduit processor cannot reproduce that without a schema. " +
+				"On a sink or MirrorMaker chain the value is bytes, which Kafka Connect fails Flatten on.",
+			Fix: "Keep this connector on Kafka Connect, or remove the transform if consumers do not need flattened records. A schema-aware translation that reproduces the default is a later release's question.",
+		},
+		classes: []string{"org.apache.kafka.connect.transforms.Flatten"},
 	},
 	{
 		refusal: Refusal{
