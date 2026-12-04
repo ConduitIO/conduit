@@ -23,11 +23,29 @@ import (
 	"github.com/conduitio/conduit/pkg/pipeline"
 )
 
-// fileOriginKeyPrefix prefixes the store keys that record which pipelines the
-// config-file provisioner (Init) created from the pipelines directory. Do not
-// change it: a stored marker written by one version must be readable by the
-// next.
-const fileOriginKeyPrefix = "provisioning:file-origin:"
+// Store keys that record who created a pipeline. Do not change them: a record
+// written by one version must be readable by the next.
+const (
+	fileOriginKeyPrefix   = "provisioning:file-origin:"
+	deployOriginKeyPrefix = "provisioning:deploy-origin:"
+)
+
+// origin says what the store can prove about who owns a pipeline.
+type origin int
+
+const (
+	// originUnknown: no proof either way (a pipeline created by a version that
+	// did not record it, an unreadable or stale record, or a crash between the
+	// import commit and the record).
+	originUnknown origin = iota
+	// originFile: Init created or adopted the pipeline from the pipelines
+	// directory. Removing its file removes the pipeline.
+	originFile
+	// originDeploy: `conduit pipelines deploy` / `apply` / the MCP deploy tool
+	// created or last changed the pipeline. It has no file in the directory and
+	// is never removed because of that.
+	originDeploy
+)
 
 // Pipeline provenance.
 //
@@ -36,56 +54,90 @@ const fileOriginKeyPrefix = "provisioning:file-origin:"
 // directory) and transactionalImport (pipelines created by `conduit pipelines
 // deploy` / `apply` / the MCP deploy tool). Only the first may be removed when
 // the pipeline is no longer in the directory; the second never had a file
-// there. Before this record existed, deleteOldPipelines treated every
+// there. Before these records existed, deleteOldPipelines treated every
 // ProvisionTypeConfig pipeline that was not in the directory as removed, so
 // every server restart deleted every deployed pipeline together with its
 // connectors and stored positions (postmortem 20261204).
 //
-// The record is a separate key rather than a new ProvisionType value so the
-// pipeline's stored format does not change: an older binary ignores the key
-// and a newer binary reads old stores (which have no keys, so every existing
-// ProvisionTypeConfig pipeline is "origin unknown" and is kept).
+// Each record is a separate key rather than a new ProvisionType value so the
+// pipeline's stored format does not change: an older binary ignores the keys
+// and a newer binary reads old stores. A record holds the pipeline's CreatedAt,
+// so a record left behind for an earlier pipeline with the same ID proves
+// nothing about a later one. The last writer owns: a deploy clears the file
+// record, and Init adopting a pipeline from a file clears the deploy record.
 //
-// Invariant 3: the only evidence that lets Init delete a pipeline is this
-// marker, bound to the pipeline's CreatedAt so a marker left behind for an
-// earlier pipeline with the same ID cannot authorize deleting a later one.
-// Anything else (no marker, unreadable marker, marker for another incarnation)
-// keeps the pipeline and logs CodePipelineOriginUnknown.
-func fileOriginKey(id string) string { return fileOriginKeyPrefix + id }
+// Invariant 3 / fail closed. Init acts on a pipeline that is not in the
+// directory as follows (see reconcileOrphan):
+//
+//	file proof    -> delete it (its file was removed)
+//	deploy proof  -> keep it and let it resume
+//	no proof      -> keep it and its positions, do NOT resume it: mark it
+//	                 stopped with CodePipelineOriginUnknown. Resuming would keep
+//	                 data flowing that an operator may have removed the file to
+//	                 stop; deleting would drop positions that may belong to a
+//	                 deployed pipeline.
+func originKey(prefix, id string) string { return prefix + id }
 
 func originValue(pl *pipeline.Instance) []byte {
 	return []byte(pl.CreatedAt.UTC().Format(time.RFC3339Nano))
 }
 
+func (s *Service) setOrigin(ctx context.Context, set, drop, id string, pl *pipeline.Instance) error {
+	if err := s.db.Set(ctx, originKey(set, id), originValue(pl)); err != nil {
+		return cerrors.Errorf("could not record the origin of pipeline %q: %w", id, err)
+	}
+	if err := s.db.Set(ctx, originKey(drop, id), nil); err != nil {
+		return cerrors.Errorf("could not clear the previous origin of pipeline %q: %w", id, err)
+	}
+	return nil
+}
+
 // markFileProvisioned records that Init created or adopted pl from the
 // pipelines directory.
 func (s *Service) markFileProvisioned(ctx context.Context, id string, pl *pipeline.Instance) error {
-	err := s.db.Set(ctx, fileOriginKey(id), originValue(pl))
-	if err != nil {
-		return cerrors.Errorf("could not record the file origin of pipeline %q: %w", id, err)
-	}
-	return nil
+	return s.setOrigin(ctx, fileOriginKeyPrefix, deployOriginKeyPrefix, id, pl)
 }
 
-// clearFileProvisioned removes the marker of a pipeline that was deleted.
-func (s *Service) clearFileProvisioned(ctx context.Context, id string) error {
-	err := s.db.Set(ctx, fileOriginKey(id), nil)
-	if err != nil {
-		return cerrors.Errorf("could not clear the file origin of pipeline %q: %w", id, err)
-	}
-	return nil
+// markDeployed records that a deploy created or last changed pl.
+func (s *Service) markDeployed(ctx context.Context, id string, pl *pipeline.Instance) error {
+	return s.setOrigin(ctx, deployOriginKeyPrefix, fileOriginKeyPrefix, id, pl)
 }
 
-// isFileProvisioned reports whether the store proves that pl was provisioned
-// from the pipelines directory. A false result with a nil error means "no
-// proof", not "proved it was not": callers must keep the pipeline.
-func (s *Service) isFileProvisioned(ctx context.Context, pl *pipeline.Instance) (bool, error) {
-	raw, err := s.db.Get(ctx, fileOriginKey(pl.ID))
-	if err != nil {
-		if cerrors.Is(err, database.ErrKeyNotExist) {
-			return false, nil
+// clearOrigin removes both records of a pipeline that was deleted.
+func (s *Service) clearOrigin(ctx context.Context, id string) error {
+	for _, prefix := range []string{fileOriginKeyPrefix, deployOriginKeyPrefix} {
+		if err := s.db.Set(ctx, originKey(prefix, id), nil); err != nil {
+			return cerrors.Errorf("could not clear the origin of pipeline %q: %w", id, err)
 		}
-		return false, cerrors.Errorf("could not read the file origin of pipeline %q: %w", pl.ID, err)
 	}
-	return len(raw) > 0 && string(raw) == string(originValue(pl)), nil
+	return nil
+}
+
+// originOf reports what the store proves about pl. Any read problem is
+// originUnknown (the error is returned for the log).
+func (s *Service) originOf(ctx context.Context, pl *pipeline.Instance) (origin, error) {
+	has := func(prefix string) (bool, error) {
+		raw, err := s.db.Get(ctx, originKey(prefix, pl.ID))
+		if err != nil {
+			if cerrors.Is(err, database.ErrKeyNotExist) {
+				return false, nil
+			}
+			return false, err
+		}
+		return len(raw) > 0 && string(raw) == string(originValue(pl)), nil
+	}
+	file, ferr := has(fileOriginKeyPrefix)
+	deploy, derr := has(deployOriginKeyPrefix)
+	if err := cerrors.Join(ferr, derr); err != nil {
+		return originUnknown, cerrors.Errorf("could not read the origin of pipeline %q: %w", pl.ID, err)
+	}
+	switch {
+	case file && deploy:
+		return originUnknown, nil // both claim it: nobody can say who owns it
+	case file:
+		return originFile, nil
+	case deploy:
+		return originDeploy, nil
+	}
+	return originUnknown, nil
 }

@@ -16,6 +16,7 @@ package provisioning
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"slices"
 	"sort"
@@ -323,19 +324,18 @@ func (s *Service) deleteOldPipelines(ctx context.Context, keepIDs []string) []st
 		// `conduit pipelines deploy` writes, and a deployed pipeline was never
 		// in the pipelines directory. Delete only on proof that this one came
 		// from there; deleting drops its connectors and stored positions.
-		// guard: deploy-origin-kept tests=TestService_Init_KeepsPipelinesWithoutFileOrigin|TestService_Init_DeletesFileProvisionedPipelineWhenFileRemoved
-		fromFile, err := s.isFileProvisioned(ctx, pl)
-		if err != nil || !fromFile {
-			ev := s.logger.Warn(ctx).
-				Str("code", CodePipelineOriginUnknown.Reason()).
-				Str(log.PipelineIDField, id)
-			if err != nil {
-				ev = ev.Err(err)
-			}
-			ev.Msg("keeping a pipeline that is not in the pipelines directory: it was not provably created from a config file there " +
-				"(it was probably created by 'conduit pipelines deploy', or by a version that did not record the origin), " +
-				"so Conduit will not delete it or its stored positions. To remove it, delete it explicitly")
+		// guard: orphan-origin-checked tests=TestService_Init_KeepsDeployedPipeline|TestService_Init_StopsPipelineWithoutOriginProof|TestService_Init_DeletesFileProvisionedPipelineWhenFileRemoved
+		o, err := s.originOf(ctx, pl)
+		switch o {
+		case originDeploy:
+			s.logger.Debug(ctx).Str(log.PipelineIDField, id).
+				Msg("keeping a pipeline created by 'conduit pipelines deploy'")
 			continue
+		case originUnknown:
+			s.stopOrphan(ctx, pl, err)
+			continue
+		case originFile:
+			// proven: its file was removed, delete it below
 		}
 		err = s.Delete(ctx, id)
 		if err != nil {
@@ -345,11 +345,42 @@ func (s *Service) deleteOldPipelines(ctx context.Context, keepIDs []string) []st
 				Msg("failed to delete a pipeline provisioned by a config file, the pipeline is probably in a broken state, Conduit will try to remove it again next time it runs")
 			continue
 		}
-		if err := s.clearFileProvisioned(ctx, id); err != nil {
+		if err := s.clearOrigin(ctx, id); err != nil {
 			s.logger.Warn(ctx).Err(err).Str(log.PipelineIDField, id).
 				Msg("pipeline deleted, its stale origin record stays and is ignored")
 		}
 		deletedIDs = append(deletedIDs, id)
 	}
 	return deletedIDs
+}
+
+// stopOrphan keeps a pipeline that is not in the pipelines directory and has no
+// proof of who owns it, with its connectors and positions, and stops it from
+// being resumed: the lifecycle service resumes StatusSystemStopped pipelines
+// after provisioning, and this one becomes StatusUserStopped with a coded
+// error. readErr is the error from reading the origin, if there was one.
+func (s *Service) stopOrphan(ctx context.Context, pl *pipeline.Instance, readErr error) {
+	msg := originUnknownMessage(pl.ID)
+	ev := s.logger.Error(ctx).
+		Str("code", CodePipelineOriginUnknown.Reason()).
+		Str(log.PipelineIDField, pl.ID)
+	if readErr != nil {
+		ev = ev.Err(readErr)
+	}
+	if err := s.pipelineService.UpdateStatus(ctx, pl.ID, pipeline.StatusUserStopped, msg); err != nil {
+		// Without the status write the pipeline would be resumed. The
+		// stopped state is what makes keeping it safe, so say so loudly.
+		ev.Err(err).Msg("pipeline kept, but marking it stopped FAILED: it may resume. " + msg)
+		return
+	}
+	ev.Msg("pipeline kept and NOT started. " + msg)
+}
+
+func originUnknownMessage(id string) string {
+	return fmt.Sprintf("%s: pipeline %q is not in the pipelines directory and Conduit cannot tell whether it was created by "+
+		"'conduit pipelines deploy' or from a file that was since removed, so it keeps the pipeline and its stored positions "+
+		"and does not run it. To resume it, run 'conduit pipelines apply <file> --yes' with its config (this records it as "+
+		"deployed), or put its file back in the pipelines directory and restart. To delete it, put its file back, restart "+
+		"once, remove the file and restart again",
+		CodePipelineOriginUnknown.Reason(), id)
 }

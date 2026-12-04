@@ -50,6 +50,7 @@ import (
 
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
+	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/lifecycle"
 	"github.com/conduitio/conduit/pkg/pipeline"
 	"github.com/conduitio/conduit/pkg/provisioning/config"
@@ -351,7 +352,8 @@ func (s *Service) ApplyPlan(ctx context.Context, desired config.Pipeline, hash s
 	if fresh.Hash != hash {
 		ce := conduiterr.New(CodePlanStale, fmt.Sprintf(
 			"plan for pipeline %q is stale: the presented hash %q does not match the current plan hash %q; "+
-				"the config file or the live pipeline state changed since the plan was computed", desired.ID, hash, fresh.Hash))
+				"the config file or the live pipeline state changed since the plan was computed", desired.ID, hash, fresh.Hash,
+		))
 		ce.Suggestion = "re-run 'conduit pipelines deploy' to compute a fresh plan, review it, then apply its hash"
 		return fresh, ce
 	}
@@ -359,7 +361,10 @@ func (s *Service) ApplyPlan(ctx context.Context, desired config.Pipeline, hash s
 	if fresh.Empty() {
 		// Idempotent: desired already matches current state. No actions to
 		// run, so the running-pipeline guard below is also skipped — there
-		// is nothing that could mutate a live pipeline here.
+		// is nothing that could mutate a live pipeline here. Applying a plan
+		// is how an operator claims a pipeline whose origin Init could not
+		// prove (CodePipelineOriginUnknown), so record it.
+		s.recordDeployOrigin(ctx, desired.ID)
 		return fresh, nil
 	}
 
@@ -369,7 +374,8 @@ func (s *Service) ApplyPlan(ctx context.Context, desired config.Pipeline, hash s
 	}
 	if running {
 		ce := conduiterr.New(CodePipelineRunning, fmt.Sprintf(
-			"pipeline %q is running; apply refuses to mutate a live pipeline", desired.ID))
+			"pipeline %q is running; apply refuses to mutate a live pipeline", desired.ID,
+		))
 		ce.Suggestion = fmt.Sprintf("stop the pipeline first (conduit pipelines stop %s), then re-run apply", desired.ID)
 		return fresh, ce
 	}
@@ -410,10 +416,28 @@ func (s *Service) transactionalImport(ctx context.Context, desired config.Pipeli
 		return err
 	}
 
+	// Record in the same transaction that a deploy owns this pipeline, so Init
+	// never mistakes it for a pipeline whose file was removed (origin.go).
+	// Best effort: without the record the pipeline is kept but not resumed
+	// after a restart (fail closed), which is safe and says how to fix it.
+	s.recordDeployOrigin(importCtx, desired.ID)
+
 	if err := txn.Commit(); err != nil {
 		return cerrors.Errorf("could not commit db transaction: %w", err)
 	}
 	return nil
+}
+
+// recordDeployOrigin records, if the pipeline exists, that a deploy owns it.
+func (s *Service) recordDeployOrigin(ctx context.Context, id string) {
+	pl, err := s.pipelineService.Get(ctx, id)
+	if err == nil {
+		err = s.markDeployed(ctx, id, pl)
+	}
+	if err != nil && !cerrors.Is(err, pipeline.ErrInstanceNotFound) {
+		s.logger.Warn(ctx).Err(err).Str(log.PipelineIDField, id).
+			Msg("could not record that the pipeline was created by deploy; after a restart it is kept but not started until it is applied again")
+	}
 }
 
 // ApplyPlanLive is ApplyPlan's Tier-1 live-server counterpart (design doc §2,
@@ -500,7 +524,8 @@ func (s *Service) ApplyPlanLive(ctx context.Context, desired config.Pipeline, ha
 	if fresh.Hash != hash {
 		ce := conduiterr.New(CodePlanStale, fmt.Sprintf(
 			"plan for pipeline %q is stale: the presented hash %q does not match the current plan hash %q; "+
-				"the config file or the live pipeline state changed since the plan was computed", desired.ID, hash, fresh.Hash))
+				"the config file or the live pipeline state changed since the plan was computed", desired.ID, hash, fresh.Hash,
+		))
 		ce.Suggestion = "re-run 'conduit pipelines deploy' to compute a fresh plan, review it, then apply its hash"
 		return fresh, ce
 	}
@@ -508,6 +533,9 @@ func (s *Service) ApplyPlanLive(ctx context.Context, desired config.Pipeline, ha
 	if fresh.Empty() {
 		// Idempotent: desired already matches current state. Nothing to apply,
 		// so there is nothing that could disrupt a live pipeline here either.
+		// Applying is how an operator claims a pipeline whose origin Init
+		// could not prove (CodePipelineOriginUnknown), so record it.
+		s.recordDeployOrigin(ctx, desired.ID)
 		return fresh, nil
 	}
 
@@ -566,7 +594,8 @@ func (s *Service) ApplyPlanLive(ctx context.Context, desired config.Pipeline, ha
 	if running && !allowRestartOnRunning {
 		ce := conduiterr.New(CodeLiveApplyUnauthorized, fmt.Sprintf(
 			"pipeline %q is running; applying any change to it restarts it (a graceful, no-loss drain-and-restart), "+
-				"which requires operator authorization", desired.ID))
+				"which requires operator authorization", desired.ID,
+		))
 		ce.Suggestion = "have an operator restart the Conduit server with --api.allow-live-restart-apply (or the " +
 			"equivalent config/env setting) to authorize live applies, or stop the pipeline first and apply while " +
 			"it's stopped"
@@ -798,7 +827,8 @@ func runAdmittedErr(id string, committed bool) error {
 			"the pipeline is running with the new config saved but its nodes not rebuilt from it"
 	}
 	ce := conduiterr.Wrap(pipeline.CodePipelineRunning, fmt.Sprintf(
-		"pipeline %q was started again while its apply was draining it; %s", id, state), pipeline.ErrPipelineRunning)
+		"pipeline %q was started again while its apply was draining it; %s", id, state,
+	), pipeline.ErrPipelineRunning)
 	ce.Suggestion = "retry the apply; it will stop the pipeline again and rebuild it from the saved config"
 	return ce
 }

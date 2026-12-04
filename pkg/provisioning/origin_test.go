@@ -17,11 +17,14 @@ package provisioning
 import (
 	"bytes"
 	"context"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/pipeline"
+	"github.com/conduitio/conduit/pkg/provisioning/config"
 	p1 "github.com/conduitio/conduit/pkg/provisioning/test/pipelines1"
 	"github.com/matryer/is"
 	"github.com/rs/zerolog"
@@ -30,6 +33,10 @@ import (
 
 // configPipeline is a pipeline as `conduit pipelines deploy` leaves it:
 // tagged ProvisionTypeConfig, with no counterpart in the pipelines directory.
+func pipelineConfigFor(id string) config.Pipeline {
+	return config.Pipeline{ID: id, Name: id, DLQ: dlqFixture()}
+}
+
 func configPipeline(id string) *pipeline.Instance {
 	return &pipeline.Instance{
 		ID:            id,
@@ -39,41 +46,119 @@ func configPipeline(id string) *pipeline.Instance {
 	}
 }
 
-// TestService_Init_KeepsPipelinesWithoutFileOrigin is the regression test for
-// the sev-0 where every restart deleted the pipelines `conduit pipelines
-// deploy` had created, with their connectors and positions. The pipelines
-// directory is empty and the store holds ProvisionTypeConfig pipelines; with no
-// proof of file origin Init must not delete any of them and must say why, with
-// a stable code.
-func TestService_Init_KeepsPipelinesWithoutFileOrigin(t *testing.T) {
+// TestService_Init_KeepsDeployedPipeline is the regression test for the sev-0
+// where every restart deleted the pipelines `conduit pipelines deploy` had
+// created, with their connectors and positions. The pipelines directory is
+// empty and the store holds a deploy-owned ProvisionTypeConfig pipeline: Init
+// must not delete it, must not stop it (it resumes normally: strict mocks fail
+// on any UpdateStatus), and must not warn about it on this normal path.
+func TestService_Init_KeepsDeployedPipeline(t *testing.T) {
 	is := is.New(t)
 	ctrl := gomock.NewController(t)
 
 	var logs bytes.Buffer
-	logger := log.New(zerolog.New(&logs))
-	service, pipelineService, _, _, _, _ := newTestService(ctrl, logger)
+	service, pipelineService, _, _, _, _ := newTestService(ctrl, log.New(zerolog.New(&logs)))
 	service.pipelinesPath = t.TempDir()
 
 	deployed := configPipeline("deployed")
-	stale := configPipeline("stale-marker")
-	pipelineService.EXPECT().List(anyCtx).Return(map[string]*pipeline.Instance{
-		deployed.ID: deployed,
-		stale.ID:    stale,
-	})
-	// A marker left by an earlier pipeline with the same ID (different
-	// CreatedAt) must not authorize deleting this one.
-	earlier := configPipeline(stale.ID)
-	earlier.CreatedAt = stale.CreatedAt.Add(-time.Hour)
-	is.NoErr(service.markFileProvisioned(context.Background(), earlier.ID, earlier))
+	is.NoErr(service.markDeployed(context.Background(), deployed.ID, deployed))
+	pipelineService.EXPECT().List(anyCtx).Return(map[string]*pipeline.Instance{deployed.ID: deployed})
 
-	// No Delete, Get or connector/processor expectations: any attempt to
-	// delete fails the test through the mocks.
 	is.NoErr(service.Init(context.Background()))
+	is.True(!bytes.Contains(logs.Bytes(), []byte(CodePipelineOriginUnknown.Reason())))
+}
 
-	out := logs.String()
-	is.True(bytes.Contains([]byte(out), []byte(CodePipelineOriginUnknown.Reason())))
-	is.True(bytes.Contains([]byte(out), []byte(`"pipeline_id":"deployed"`)))
-	is.True(bytes.Contains([]byte(out), []byte(`"pipeline_id":"stale-marker"`)))
+// TestService_Init_StopsPipelineWithoutOriginProof: a pipeline that is not in
+// the directory and has no proof of origin (a pre-record file pipeline whose
+// file was removed, a deployed pipeline from an older version, a crash before
+// the record, a record left by an earlier pipeline with the same id, or both
+// records at once) is kept with its connectors and positions but NOT resumed:
+// it is marked user-stopped with the coded error. Resuming it would keep data
+// flowing that the operator may have removed the file to stop (fail closed).
+func TestService_Init_StopsPipelineWithoutOriginProof(t *testing.T) {
+	cases := map[string]func(t *testing.T, s *Service, pl *pipeline.Instance){
+		"no record": func(*testing.T, *Service, *pipeline.Instance) {},
+		"record of an earlier pipeline with the same id": func(t *testing.T, s *Service, pl *pipeline.Instance) {
+			earlier := configPipeline(pl.ID)
+			earlier.CreatedAt = pl.CreatedAt.Add(-time.Hour)
+			is.New(t).NoErr(s.markFileProvisioned(context.Background(), pl.ID, earlier))
+		},
+		"both records": func(t *testing.T, s *Service, pl *pipeline.Instance) {
+			is.New(t).NoErr(s.db.Set(context.Background(), originKey(fileOriginKeyPrefix, pl.ID), originValue(pl)))
+			is.New(t).NoErr(s.db.Set(context.Background(), originKey(deployOriginKeyPrefix, pl.ID), originValue(pl)))
+		},
+	}
+	for name, setup := range cases {
+		t.Run(name, func(t *testing.T) {
+			is := is.New(t)
+			ctrl := gomock.NewController(t)
+
+			var logs bytes.Buffer
+			service, pipelineService, _, _, _, _ := newTestService(ctrl, log.New(zerolog.New(&logs)))
+			service.pipelinesPath = t.TempDir()
+
+			orphan := configPipeline("orphan")
+			orphan.SetStatus(pipeline.StatusSystemStopped) // what Init's predecessor leaves a pipeline that was running
+			setup(t, service, orphan)
+			pipelineService.EXPECT().List(anyCtx).Return(map[string]*pipeline.Instance{orphan.ID: orphan})
+			// The stop is the whole point: this call is what keeps the lifecycle
+			// service from resuming it. Delete is not expected: strict mocks.
+			pipelineService.EXPECT().UpdateStatus(anyCtx, orphan.ID, pipeline.StatusUserStopped, gomock.Any()).
+				DoAndReturn(func(_ context.Context, _ string, _ pipeline.Status, msg string) error {
+					is.True(strings.Contains(msg, CodePipelineOriginUnknown.Reason()))
+					is.True(strings.Contains(msg, "pipelines apply")) // says how to resume it
+					is.True(strings.Contains(msg, "delete"))          // and how to delete it
+					return nil
+				})
+
+			is.NoErr(service.Init(context.Background()))
+			is.True(bytes.Contains(logs.Bytes(), []byte(CodePipelineOriginUnknown.Reason())))
+		})
+	}
+}
+
+// TestService_Init_FailedStopIsLoud: if marking the orphan stopped fails, the
+// pipeline is still not deleted, and the log says it may resume.
+func TestService_Init_FailedStopIsLoud(t *testing.T) {
+	is := is.New(t)
+	ctrl := gomock.NewController(t)
+
+	var logs bytes.Buffer
+	service, pipelineService, _, _, _, _ := newTestService(ctrl, log.New(zerolog.New(&logs)))
+	service.pipelinesPath = t.TempDir()
+
+	orphan := configPipeline("orphan")
+	pipelineService.EXPECT().List(anyCtx).Return(map[string]*pipeline.Instance{orphan.ID: orphan})
+	pipelineService.EXPECT().UpdateStatus(anyCtx, orphan.ID, pipeline.StatusUserStopped, gomock.Any()).Return(cerrors.New("disk full"))
+
+	is.NoErr(service.Init(context.Background()))
+	is.True(bytes.Contains(logs.Bytes(), []byte("it may resume")))
+}
+
+// TestApplyPlan_RecordsDeployOrigin: an apply (new pipeline, or an empty plan
+// against an existing one) records that a deploy owns the pipeline, which is
+// what lets Init keep it and resume it, and lets an operator claim an orphan.
+func TestApplyPlan_EmptyPlanClaimsOrphan(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+	srv, pipSrv, connSrv, procSrv, _, _ := newTestService(ctrl, log.Nop())
+
+	desired := configPipeline("orphan")
+	cfg := pipelineConfigFor(desired.ID)
+	expectExport(pipSrv, connSrv, procSrv, cfg)
+	// expectExport's pipeline Get returns an instance with a zero CreatedAt.
+	diff, err := srv.Plan(ctx, cfg)
+	is.NoErr(err)
+	is.True(diff.Empty())
+
+	_, err = srv.ApplyPlan(ctx, cfg, diff.Hash)
+	is.NoErr(err)
+
+	inst, _ := pipSrv.Get(ctx, cfg.ID)
+	o, err := srv.originOf(ctx, inst)
+	is.NoErr(err)
+	is.Equal(o, originDeploy)
 }
 
 // TestService_Init_DeletesFileProvisionedPipelineWhenFileRemoved keeps the
@@ -103,9 +188,9 @@ func TestService_Init_DeletesFileProvisionedPipelineWhenFileRemoved(t *testing.T
 
 	is.NoErr(service.Init(context.Background()))
 
-	fromFile, err := service.isFileProvisioned(context.Background(), pl)
+	o, err := service.originOf(context.Background(), pl)
 	is.NoErr(err)
-	is.True(!fromFile) // the marker goes with the pipeline
+	is.Equal(o, originUnknown) // the marker goes with the pipeline
 }
 
 // TestService_Init_StampsFileOrigin checks the write side: a pipeline Init
@@ -136,7 +221,7 @@ func TestService_Init_StampsFileOrigin(t *testing.T) {
 
 	is.NoErr(service.Init(context.Background()))
 
-	fromFile, err := service.isFileProvisioned(context.Background(), created)
+	o, err := service.originOf(context.Background(), created)
 	is.NoErr(err)
-	is.True(fromFile)
+	is.Equal(o, originFile)
 }
