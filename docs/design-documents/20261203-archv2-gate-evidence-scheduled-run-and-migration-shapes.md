@@ -3,7 +3,8 @@
 Roadmap: v0.23, "arch-v2 gate evidence, the rest of it". The v0.24 default-engine flip depends on it
 ([20261203-archv2-default-flip-plan](20261203-archv2-default-flip-plan.md), gap list (a), the last three rows). This
 document is design only: no product code. Risk tier of this PR: **Tier 2** (docs). Each implementation PR carries its
-own tier in _Effort estimate_; one of them is Tier 1 by the CODEOWNERS path floor (`.github/`).
+own tier in _Effort estimate_; two of them are Tier 1: the scheduled workflow by the CODEOWNERS path floor (`.github/`),
+and the AWS trust and policy bootstrap by judgment.
 
 ## Summary
 
@@ -27,9 +28,9 @@ remain:
    a decision rule fixed before measuring, then ask DeVaris to sign off a **disposition** (confirmed, narrowed or
    killed) instead of signing the staged-batch document as an implementation plan.
 
-Effort: **14.75 agent-days** for what the flip needs, **17.5** with the recommended first-wave Kafka mirror shape,
-**23.0** with the two gated shapes. Range 21.6 to 25.8 for the full set. AWS spend to build it is about $36 if nothing
-fails and $70 budgeted; steady state about $53 a month.
+Effort: **15.0 agent-days** for what the flip needs, **17.75** with the recommended first-wave Kafka mirror shape,
+**23.25** with the two gated shapes. Range 21.75 to 26.25 for the full set. AWS spend to build it is about $36 if
+nothing fails and $70 budgeted; steady state about $53 a month.
 
 ## Context
 
@@ -134,30 +135,57 @@ A/A control in the session, medians with spread, and **an unresolvable session i
 
 ### Credentials and the launcher
 
-The workflow runs on `schedule` and `workflow_dispatch` only, never on `pull_request`, so no PR code reaches the AWS
-role. Recommended shape:
+The workflow runs on `schedule` and `workflow_dispatch` only, never on `pull_request`. That is necessary and not
+sufficient: a fork PR's head is fetchable through `refs/pull/*`, so a dispatch pointed at that SHA would run unreviewed
+code on an instance with egress and an instance role. Recommended shape:
 
-- A GitHub OIDC provider and one IAM role whose trust policy is pinned to
-  `repo:ConduitIO/conduit:ref:refs/heads/main` and an `aws-perf` GitHub environment.
-- The role may `ec2:RunInstances` only with a tag condition and only for the two instance types,
-  `ec2:TerminateInstances` on instances carrying the run tag, and `s3:PutObject`/`GetObject`/`ListBucket` on one
-  pre-created bucket. It has **no `iam:*`**.
+- **Dispatch is restricted to `main`.** The workflow's first step, before the AWS role is assumed, checks out full
+  history and runs `git merge-base --is-ancestor <sha> origin/main`, failing otherwise. The default SHA is the tip of
+  `main`. The workflow does not accept `-fanout-pr` or `-harness-pr` (`aws/main.go:228-231`); the harness and both
+  engines are built from one `main` ancestor SHA. The job also refuses to run when `github.ref` is not
+  `refs/heads/main`.
+- **Trust policy, stated exactly.** A job that declares `environment: aws-perf` receives an OIDC token whose `sub` is
+  `repo:ConduitIO/conduit:environment:aws-perf`, not a `ref:` subject, so a trust that required both would match
+  nothing. The role trusts `token.actions.githubusercontent.com` with `aud = sts.amazonaws.com` and `sub =
+  repo:ConduitIO/conduit:environment:aws-perf`. The `ref` restriction moves to where it can be enforced: the `aws-perf`
+  environment's deployment-branch rule allows `main` only (GitHub settings, applied by DeVaris), and the ancestry check
+  above covers the SHA. An alternative, a customised OIDC `sub` template that includes `ref`, is a repository-wide
+  setting that changes every other workflow's subject and is not recommended.
+- **Permission policy, derived from the launcher's calls and not from prose.** The A2 PR derives it by enumerating the
+  API calls `-reuse-infra` mode makes and the tests record them. The classes it must contain, each scoped:
+  `ec2:RunInstances` on the instance resource with conditions on `aws:RequestTag/perf-run`, `ec2:InstanceType` (the two
+  types), and `aws:RequestedRegion`, plus the subnet, security-group, volume, network-interface and image resources it
+  touches; `ec2:CreateTags` conditioned on `ec2:CreateAction = RunInstances`; `ec2:DescribeInstances` and the other
+  describe calls (unscoped by nature); `ec2:TerminateInstances` and `ec2:StopInstances` on instances tagged `perf-run`;
+  `ssm:GetParameter` for the AMI lookup (`aws/main.go:369`); and `s3:PutObject`, `GetObject`, `ListBucket` on the one
+  bucket. **`iam:PassRole` is required**, because `RunInstances` with an instance profile needs it. It is allowed on the
+  one instance-role ARN only, with `iam:PassedToService = ec2.amazonaws.com`, and on nothing else. The role has no
+  `iam:Create*`, `Attach*`, `Put*` or `Update*`, so it cannot widen itself. Whether the launcher's current calls need
+  anything beyond this list is UNVERIFIED until A2 enumerates them.
+- **The instance role's own scope** is today SSM core plus `PutObject` on the run's prefix (`aws/main.go` package doc).
+  Reuse mode keeps that: no `iam`, no broader S3, and the bucket has all public access blocked.
 - The IAM role, instance profile, security group and bucket are created once by a documented, reviewed bootstrap, and
   the launcher gains a `-reuse-infra` mode that uses them. The current launcher creates all four per run
   (`aws/main.go:391-434,586`).
-- The metal job's instance halts itself at `-max-minutes` (`aws/main.go:225`); the workflow sets 150. **The CDC kit has
-  no such cap**: `benchi/v021-cdc-parity/run-aws.sh` has no `max-minutes` or shutdown (checked by grep) and destroys
-  through a `terraform destroy` trap (`:221`), and `scripts/should-destroy.sh` deliberately keeps a box whose results it
-  cannot confirm were collected. So the CDC job needs a hard cap (a `shutdown -h` scheduled on the instance at launch,
-  with terminate-on-shutdown) added in B1, and the sweeper below must skip an instance tagged `results-unread` and alert
-  on it instead of terminating it. A final `cleanup` step runs with `if: always()` on both jobs.
-- A repository variable `PERF_SCHEDULE_ENABLED` is the kill switch. A job-level cost cap is the `-max-minutes` hard
-  stop, not an AWS budget alarm, which this document does not assume exists (UNVERIFIED).
+- **Cost guards.** The metal job's instance halts itself at `-max-minutes` (`aws/main.go:225`); the workflow sets 150.
+  **The CDC kit has no such cap**: `benchi/v021-cdc-parity/run-aws.sh` has no `max-minutes` or shutdown (checked by
+  grep) and destroys through a `terraform destroy` trap (`:221`), and `scripts/should-destroy.sh` deliberately keeps a
+  box whose results it cannot confirm were collected. So the CDC job needs a hard cap (a `shutdown -h` scheduled on the
+  instance at launch, with terminate-on-shutdown) added in B1. The workflow declares a `concurrency` group so two runs
+  never overlap, and the launcher refuses to start when an instance tagged `perf-run` already exists. A2 creates an
+  **AWS Budgets** alarm on the account with a monthly threshold of twice the stated steady state, notifying DeVaris.
+- **The orphan sweeper is its own workflow on its own schedule** (hourly), not a step of the weekly job, because a
+  sweeper that runs only inside the weekly job leaves an orphaned metal host running for up to a week, about $720 at the
+  assumed $4.28 an hour (UNVERIFIED rate). It terminates `perf-run` instances older than 4 h. An instance tagged
+  `results-unread` is **stopped, not terminated, after 12 h** and raises an alert: a stopped instance costs only its EBS
+  volume, and the results are not lost. `terminate` for unread boxes is a manual step.
+- A repository variable `PERF_SCHEDULE_ENABLED` is the kill switch for both workflows.
 
-`.github/workflows/` is a CODEOWNERS Tier 1 path, so that PR is Tier 1 by the path floor.
-`workflow_permissions_test.go` allowlists `statuses`/`checks: write` and rejects `write-all`
-(`CLAUDE.md`, `go.mod` downgrade guard row); this workflow needs `id-token: write` and `issues: write` and no more, and
-the test's allowlist must be read before the PR, not assumed (UNVERIFIED whether it constrains `id-token`).
+`.github/workflows/` is a CODEOWNERS Tier 1 path, so the workflow PRs (A3, and the sweeper inside it) are Tier 1 by the
+path floor. `workflow_permissions_test.go` allowlists `statuses`/`checks: write` and rejects `write-all` (`CLAUDE.md`,
+`go.mod` downgrade guard row); the scheduled workflow needs `id-token: write` and `issues: write` and no more; the
+sweeper needs `id-token: write` only, and the test's allowlist must be read before the PR, not assumed (UNVERIFIED
+whether it constrains `id-token`).
 
 ### Cost
 
@@ -226,9 +254,10 @@ Two separate things have been bundled:
 
 ### The measurement, with its rule fixed first
 
-Run on current `main`, and again on #3498's head (it changes the ack path, so the verdict must name the SHA), in the
-in-process harness, both engines, same session, A/A floor reported, on a dedicated instance, n = 6 per cell, as the
-staged document did (`c5.xlarge` there; `c7i.4xlarge` is enough here):
+Run on current `main`, and again on #3498's head (it changes the ack path, so the verdict must name the SHA; if #3498's
+head moves before it merges, the verdict is for the SHA measured and is re-run, not carried over, and the disposition
+ADR states the SHA), in the in-process harness, both engines, same session, A/A floor reported, on a dedicated instance,
+n = 6 per cell, as the staged document did (`c5.xlarge` there; `c7i.4xlarge` is enough here):
 
 - ack latency 0, 100 us, 1 ms, 10 ms, at 1x1 and 2x2 (new shapes: `1x1-acklatency1ms`, `1x1-acklatency10ms`,
   `2x2-acklatency100us`, `2x2-acklatency1ms`; the first latency shape exists, `bench_test.go:64`);
@@ -246,7 +275,10 @@ staged document did (`c5.xlarge` there; `c7i.4xlarge` is enough here):
   session's A/A floor, **and** the worker goroutine's measured occupancy shows it blocked in the ack loop or on
   `sharedMu` for at least half of wall time.
 - **Killed** if, at every L and at both shapes, arch-v2's median is within the floor of v1's or above it, and the real
-  Kafka arm shows no ack-bound signature (CPU and queue depth idle while throughput is flat).
+  Kafka arm shows no ack-bound signature, defined as: the engine process's mean CPU is above 50% of one core's worth of
+  its pinned allotment at the knee, or the source-to-destination queue depth stays below 10% of its credit at the knee,
+  with throughput flat across the latency range within the floor (thresholds proposed; DeVaris may move them before
+  the run).
 - **Narrowed** otherwise: the diagnosis holds on the listed shapes only, which is the expected outcome given the code
   table above.
 
@@ -322,8 +354,8 @@ Killing on stale data repeats the retraction history in `benchi/METHODOLOGY.md`.
 
 | Failure | Effect | Mitigation |
 | --- | --- | --- |
-| OIDC role over-scoped | Anyone able to run a `main` workflow can launch instances | Trust pinned to `main` and an environment; no `iam:*`; tag-conditioned `RunInstances`; instance type allowlist; no `pull_request` trigger |
-| Instance not terminated | Metal at $4.28/h left running | Self-halt at `-max-minutes`, `InstanceInitiatedShutdownBehavior=terminate` (`aws/main.go` package doc), `cleanup` with `if: always()`, a sweeper that terminates tagged instances older than 4 h except those tagged `results-unread`, which it alerts on. The CDC job has no self-halt today (B1 adds one) |
+| OIDC role over-scoped | Anyone able to run a `main` workflow can launch instances | Trust pinned to the `aws-perf` environment (`sub` and `aud`) whose deployment rule allows `main` only; dispatch SHA must be an ancestor of `main`; `iam:PassRole` on the one role ARN only, no other `iam` write; tag-conditioned `RunInstances`; instance type allowlist; no `pull_request` trigger |
+| Instance not terminated | Metal at $4.28/h left running | Self-halt at `-max-minutes`, `InstanceInitiatedShutdownBehavior=terminate` (`aws/main.go` package doc), `cleanup` with `if: always()`, an hourly sweeper workflow that terminates `perf-run` instances older than 4 h, and stops (not terminates) `results-unread` ones after 12 h with an alert, plus a Budgets alarm and a `concurrency` group. The CDC job has no self-halt today (B1 adds one) |
 | Metal host not offered in the region | No evidence that week | Fails the run as `cannot-run`; the default is no fallback to shared hardware (`aws/main.go:221`) |
 | Floor wider than the effect | False pass | `cannot-resolve` fails the workflow, never green |
 | Baseline drifts (a slow regression accepted as the new baseline) | Gradual decay | The baseline SHA moves only on a green run and only forward by one release; `perf-regression` issues name the delta against the last **release** baseline too |
@@ -385,28 +417,31 @@ uncertainty is in the drivers below.
 | # | PR | Tier | Build | Review (point) | Total (point) | Range |
 | --- | --- | --- | --- | --- | --- | --- |
 | A1 | Harness: `-baseline-sha` third arm, `verdict.json`, `cannot-resolve` classes; launcher `-reuse-infra` | 2 | 3.0 | 0.25 | 3.25 | 3.125 - 3.5 |
-| A2 | One-time AWS bootstrap and teardown (OIDC role, scoped policy, bucket, profile, SG); needs DeVaris to apply | 2 | 1.5 | 0.25 | 1.75 | 1.625 - 2.0 |
-| A3 | `bench-scheduled.yml`: OIDC, two jobs, issue open/update, kill switch, sweeper (`.github/`, Tier 1 by path floor) | 1 | 2.0 | 0.5 | 2.5 | 2.25 - 3.0 |
+| A2 | One-time AWS bootstrap and teardown (OIDC role and trust, scoped permission policy with `iam:PassRole`, Budgets alarm, bucket, profile, SG); IAM trust and policy, Tier 1 by judgment; needs DeVaris to apply | 1 | 1.5 | 0.5 | 2.0 | 1.75 - 2.5 |
+| A3 | `bench-scheduled.yml` and the hourly sweeper workflow: OIDC, two jobs, ancestry check, concurrency, issue open/update, kill switch (`.github/`, Tier 1 by path floor) | 1 | 2.0 | 0.5 | 2.5 | 2.25 - 3.0 |
 | A4 | Runbook, `CLAUDE.md` Process-maturity row, ROADMAP tick | 2 | 0.75 | 0.25 | 1.0 | 0.875 - 1.25 |
 | B1 | CDC kit: paired-engine arms in one session, summariser support, Postgres CDC wave-1 shapes, hard runtime cap | 2 | 2.0 | 0.25 | 2.25 | 2.125 - 2.5 |
 | C1 | In-process latency shapes (1 ms, 10 ms; 2x2 variants) and block-profile capture | 2 | 1.5 | 0.25 | 1.75 | 1.625 - 2.0 |
 | C2 | The measurement session, write-up in the staged document, the disposition ADR draft | 2 | 2.0 | 0.25 | 2.25 | 2.125 - 2.5 |
-| | **Subtotal, what the flip needs** | | **12.75** | **2.0** | **14.75** | **13.5 - 16.75** |
+| | **Subtotal, what the flip needs** | | **12.75** | **2.25** | **15.0** | **13.875 - 17.25** |
 | B2 | Kafka-to-Kafka mirror shape (wave 1, recommended) | 2 | 2.5 | 0.25 | 2.75 | 2.625 - 3.0 |
-| | **Subtotal with B2** | | **15.25** | **2.25** | **17.5** | **16.1 - 19.75** |
+| | **Subtotal with B2** | | **15.25** | **2.5** | **17.75** | **16.5 - 20.25** |
 | B3 | MySQL CDC to Kafka shape (wave 2, gated on the MySQL output mode) | 2 | 3.0 | 0.25 | 3.25 | 3.125 - 3.5 |
 | B4 | SMT-chain shape (wave 2, gated on the B4/B5 translators) | 2 | 2.0 | 0.25 | 2.25 | 2.125 - 2.5 |
-| | **Total** | | **20.25** | **2.75** | **23.0** | **21.6 - 25.75** |
+| | **Total** | | **20.25** | **3.0** | **23.25** | **21.75 - 26.25** |
 
-Arithmetic. Reviews: one Tier 1 PR (A3) at 4 x 0.125 = 0.5; nine Tier 2 PRs at 2 x 0.125 = 0.25 each = 2.25; total
-2.75. Low: A3 at 4 x 0.0625 = 0.25 and nine at 2 x 0.0625 = 0.125 each = 1.125, so 1.375; high: A3 at 4 x 0.25 = 1.0 and
-nine at 2 x 0.25 = 0.5 each = 4.5, so 5.5. Builds sum to 20.25. Totals: 20.25 + 2.75 = 23.0; low 20.25 + 1.375 = 21.625;
-high 20.25 + 5.5 = 25.75.
+Arithmetic. Reviews: two Tier 1 PRs (A2, A3) at 4 x 0.125 = 0.5 each = 1.0; eight Tier 2 PRs at 2 x 0.125 = 0.25 each =
+2.0; total 3.0. Low: two at 4 x 0.0625 = 0.25 each = 0.5 and eight at 2 x 0.0625 = 0.125 each = 1.0, so 1.5; high: two
+at 4 x 0.25 = 1.0 each = 2.0 and eight at 2 x 0.25 = 0.5 each = 4.0, so 6.0. Builds sum to 20.25. Totals: 20.25 + 3.0 =
+23.25; low 20.25 + 1.5 = 21.75; high 20.25 + 6.0 = 26.25. The flip-needed subtotal is the row sums: builds 12.75,
+reviews 1.0 (A2, A3) + 1.25 (A1, A4, B1, C1, C2) = 2.25, total 15.0; low is the sum of the row lows, 3.125, 1.75, 2.25,
+0.875, 2.125, 1.625 and 2.125, which sum to 13.875; and the row highs sum to 17.25. With B2 (2.75, range
+2.625 to 3.0): 17.75, low 16.5, high 20.25.
 
-Order and critical path: A1 and C1 first, in parallel. A2 needs DeVaris and runs beside A1. A3 follows A1 and A2, A4
-follows A3. B1 runs beside the A track. C2 follows C1 and B1 (it uses the paired Kafka arm). Critical path A1, A3, A4 is
-3.25 + 2.5 + 1.0 = 6.75 agent-days; C2 is gated by C1 and B1 at 1.75 + 2.25 + 2.25 = 6.25. Two tracks, so the
-flip-needed subtotal is about 7 calendar agent-days with two agents, not 14.75.
+Order and critical path: A1 and C1 first, in parallel. A2 needs DeVaris (his apply, and the environment branch rule) and
+runs beside A1. A3 follows A1 and A2, A4 follows A3. B1 runs beside the A track. C2 follows C1 and B1 (it uses the
+paired Kafka arm). Critical path A1, A3, A4 is 3.25 + 2.5 + 1.0 = 6.75 agent-days; C2 is gated by C1 and B1 at 1.75 +
+2.25 + 2.25 = 6.25. Two tracks, so the flip-needed subtotal is about 7 calendar agent-days with two agents, not 15.0.
 
 **AWS instance-hours and cost to build**, per the _Cost_ table (prices UNVERIFIED): A1 and A3 shakedown, 3 clean metal
 runs of 1.33 h = 4.0 h, about $17; B1 and B2, 4 CDC runs of 2.1 h = 8.4 h on a c6i.8xlarge, about $11 plus about $3 of
