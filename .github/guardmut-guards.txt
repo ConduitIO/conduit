@@ -22,6 +22,7 @@ connector-restore-no-overwrite
 connector-restore-no-store-write-in-txn
 connector-source-delete-hook-marks-instance
 cutover-adopt-exact
+cutover-captured-tables-equal
 cutover-identity-recheck
 cutover-no-two-writers
 cutover-pattern-standalone

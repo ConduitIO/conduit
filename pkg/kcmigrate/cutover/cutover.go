@@ -51,6 +51,11 @@ type Params struct {
 	ConduitSlot, ConduitPublication string
 	// Tables are the pipeline's tables (ResolveTables).
 	Tables []Table
+	// DebeziumPublication is Debezium's publication.name. Set it only when
+	// the connector runs publication.autocreate.mode=filtered: Prepare then
+	// requires the publication's tables to equal Tables (CheckCapturedTables).
+	// Empty skips the check; the other modes leave nothing to compare with.
+	DebeziumPublication string
 	// LSNCommit is Lc, Debezium's committed lsn_commit.
 	LSNCommit pglogrepl.LSN
 
@@ -81,6 +86,10 @@ func (p *Prepared) Close(ctx context.Context) {
 	_ = p.Q.Close(ctx)
 }
 
+// testHookAfterPreflight, when set by a test, runs between the preflight and
+// the lock: the window in which another run can finish.
+var testHookAfterPreflight func()
+
 // Prepare runs the cutover's steps up to slot_created (design: "Crash-safe
 // cutover"): preflight, the locks, the publication, Conduit's slot. Every step
 // is journalled before it changes anything, so a killed CLI is resumed by
@@ -104,11 +113,6 @@ func Prepare(ctx context.Context, p Params) (_ *Prepared, err error) {
 		ce.Suggestion = "pass a postgres:// URL or a key=value connection string"
 		return nil, ce
 	}
-	journal, err := ReadJournal(p.JournalDir, p.Pipeline)
-	if err != nil {
-		return nil, err
-	}
-
 	qcfg := cfg.Copy()
 	if qcfg.RuntimeParams == nil {
 		qcfg.RuntimeParams = map[string]string{}
@@ -129,6 +133,10 @@ func Prepare(ctx context.Context, p Params) (_ *Prepared, err error) {
 		return nil, err
 	}
 
+	if testHookAfterPreflight != nil {
+		testHookAfterPreflight()
+	}
+
 	sess, err := OpenSession(ctx, cfg, p.Pipeline)
 	if err != nil {
 		return nil, err
@@ -142,6 +150,16 @@ func Prepare(ctx context.Context, p Params) (_ *Prepared, err error) {
 		return nil, err
 	}
 	sess.KeepAlive(10 * time.Second)
+
+	// Invariant 5: the journal is read only now that the lock is held. Read
+	// before it, a run that waited for the lock would act on a journal another
+	// run has since advanced or created, and write over its step.
+	// Held by TestPrepare_ConcurrentRun_ReadsTheJournalUnderTheLock; it is an
+	// assignment, which guardmut cannot mutate, so it carries no guard marker.
+	journal, err := ReadJournal(p.JournalDir, p.Pipeline)
+	if err != nil {
+		return nil, err
+	}
 
 	ident, err := sess.IdentifySystem(ctx)
 	if err != nil {
@@ -185,6 +203,13 @@ func serverPreflight(ctx context.Context, q *pgx.Conn, p Params) (ServerInfo, er
 			ce := conduiterr.New(kcmigrate.CodeTablesNotCapturedPG, fmt.Sprintf("table %s does not exist in database %q", t, si.Database))
 			ce.Suggestion = "check the table list against the catalog"
 			return si, ce
+		}
+	}
+	// Invariant 3: the computed set must be the set Debezium captures.
+	// guard: cutover-captured-tables-equal tests=^TestPrepare_CapturedTablesMustEqualDebeziumsFilteredPublication$
+	if p.DebeziumPublication != "" {
+		if err := CheckCapturedTables(ctx, q, p.DebeziumPublication, p.Tables); err != nil {
+			return si, err
 		}
 	}
 	existing, err := ReadSlot(ctx, q, si.VersionNum, p.ConduitSlot)

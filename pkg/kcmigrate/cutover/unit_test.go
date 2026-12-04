@@ -342,3 +342,21 @@ func suggestion(err error) string {
 	}
 	return ""
 }
+
+// Debezium compiles every list entry with Pattern.CASE_INSENSITIVE and matches
+// the whole name. A pattern cannot turn that off for the entries after it.
+func TestCompilePatterns_CaseInsensitive(t *testing.T) {
+	is := is.New(t)
+	res, err := compilePatterns(`PUBLIC\.Rev_Ci, public\.rev_(?-i:X)`)
+	is.NoErr(err)
+	is.Equal(len(res), 2)
+	for _, yes := range []string{"public.rev_ci", "PUBLIC.REV_CI", "Public.Rev_Ci", "public.rev_X"} {
+		is.True(matchAny(res, yes))
+	}
+	for _, no := range []string{"public.rev_cix", "public.rev_x", "xpublic.rev_ci"} {
+		is.True(!matchAny(res, no))
+	}
+	res, err = compilePatterns(`(?-i)abc, DEF`) // the flag stays inside its own entry
+	is.NoErr(err)
+	is.True(matchAny(res, "def"))
+}
