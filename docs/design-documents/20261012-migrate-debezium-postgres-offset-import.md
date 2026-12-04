@@ -940,10 +940,11 @@ Status: drift found
 
 Checked against `ConduitIO/conduit` origin/main at `160fdf6f944c82dda54e9ecebacc1ebf66aec5a6` and
 `ConduitIO/conduit-connector-postgres` origin/main at `7a4b3031e94c482a655aceb6bdcd061760a8d5fb` (v0.24.1), after
-`git fetch`. Re-checked against `7823a228` (conduit origin/main after #3521 merged); line numbers for
-`pkg/conduit/config.go` below are at that SHA. `conduit-connector-mysql` origin/main is `b08574f`. Citations are `path:line` at those SHAs. The
-design's approach holds; its scope, schedule, error-code mapping and one connector setting are stale. **Overall
-verdict: needs amendment. No redesign.** Nothing in the shipped code contradicts the cutover, journal or lock design.
+`git fetch`. Re-checked against `7823a228` (`conduit` origin/main after #3521 merged); line numbers for
+`pkg/conduit/config.go` below are at that SHA. `conduit-connector-mysql` origin/main is `b08574f`. Citations are
+`path:line` at those SHAs. The design's approach holds; its scope, schedule, error-code mapping and one connector
+setting are stale. **Overall verdict: needs amendment. No redesign.** Nothing in the shipped code contradicts the
+cutover, journal or lock design.
 
 ### What shipped, what did not
 
@@ -1030,7 +1031,8 @@ I ran no command against Postgres, Debezium, Kafka or Kafka Connect, so every ex
   after `DELETE`;
 - whether a connector `Open` refusal ends `degraded` or `recovering`, and whether the #3521 tracker counts it (A5);
 - whether beacons move Debezium's `lsn_commit` (A4); either answer can force a cutover redesign;
-- whether managed Postgres (RDS, Aurora, Cloud SQL) accepts the temporary physical slot lock (gate item 1); a platform that rejects it forces a different lock and a rework of the cutover's lock step;
+- whether managed Postgres (RDS, Aurora, Cloud SQL) accepts the temporary physical slot lock (gate item 1); a platform
+  that rejects it forces a different lock and a rework of the cutover's lock step;
 - whether the connector rejects an unknown config key (A2).
 
 Not checked: the connector design doc `docs/design-documents/20261012-debezium-offset-import.md` beyond its
@@ -1065,10 +1067,10 @@ and are not counted again in rows 4, 5 and 7.
 | | **Total** | | **8.75** | | **3.75/6.25/7.5** | **15** | **12.5-16.25** |
 
 Arithmetic. Tier 1 PRs (rows 1, 4, 5, 6, 7): 5. Tier 2/3 PRs (rows 2, 3, 8, 9, 10): 5. Build is 8.75. Review at point is
-5 x 4 rounds x 0.25 = 5.0 plus 5 x 1 round x 0.25 = 1.25, which is 6.25. Point: 8.75 + 6.25 = 15. Low: 8.75 +
-5 x 2 x 0.25 (2.5) + 5 x 1 x 0.25 (1.25) = 12.5. High: 8.75 + 5 x 4 x 0.25 (5.0) + 5 x 2 x 0.25 (2.5) = 16.25. Row sums
-at point: 1.25 + 1.25 + 0.75 + 2 + 2 + 1.75 + 2 + 2.75 + 0.75 + 0.5 = 15. Row 8 is the critical path: rows 4-7 cannot merge until its results are linked, and it
-needs rows 2 and 3 first.
+5 x 4 rounds x 0.25 = 5.0 plus 5 x 1 round x 0.25 = 1.25, which is 6.25. Point: 8.75 + 6.25 = 15. Low: 8.75 + 5 x 2 x
+0.25 (2.5) + 5 x 1 x 0.25 (1.25) = 12.5. High: 8.75 + 5 x 4 x 0.25 (5.0) + 5 x 2 x 0.25 (2.5) = 16.25. Row sums at
+point: 1.25 + 1.25 + 0.75 + 2 + 2 + 1.75 + 2 + 2.75 + 0.75 + 0.5 = 15. Row 8 is the critical path: rows 4-7 cannot merge
+until its results are linked, and it needs rows 2 and 3 first.
 
 **Point estimate: 15 agent-days (range 12.5-16.25), of which review is 6.25.**
 
