@@ -15,6 +15,7 @@ pipelines:
             plugin: error
             condition: '{{ not (ne (printf "%T" .Payload.After) "<nil>") }}'
             settings:
+              code: smt.record_rejected
               message: 'transform k (ValueToKey): the value is null, which Kafka Connect fails (only Struct values are supported)'
           - id: smt-schema-key
             plugin: field.exclude

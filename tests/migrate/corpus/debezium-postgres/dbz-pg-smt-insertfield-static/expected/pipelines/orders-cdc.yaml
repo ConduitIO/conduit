@@ -19,6 +19,7 @@ pipelines:
             plugin: error
             condition: '{{ and (eq (printf "%T" .Payload.After) "opencdc.StructuredData") (hasKey .Payload.After "source_system") }}'
             settings:
+              code: smt.record_rejected
               message: 'transform i (InsertField): the field source_system is already a field of the record, which Kafka Connect fails (duplicate field name)'
           - id: smt-i-2
             plugin: field.set
