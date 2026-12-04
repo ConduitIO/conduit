@@ -23,6 +23,7 @@ import (
 	"github.com/conduitio/conduit/pkg/kcmigrate"
 	"github.com/conduitio/conduit/pkg/kcmigrate/migrate"
 	"github.com/conduitio/conduit/pkg/kcmigrate/offsets"
+	"github.com/conduitio/conduit/pkg/kcmigrate/preflight"
 )
 
 // debeziumPostgresClass is the one connector class whose offset can be
@@ -65,7 +66,9 @@ func offsetImports(ctx context.Context, inputs []kcmigrate.Input, format kcmigra
 			return nil, err
 		}
 		o := offsets.Plan(found)
-		out[c.Name] = migrate.OffsetImport{Resume: o.Resume, Notes: o.Notes}
+		notes := append([]kcmigrate.Note{}, o.Notes...)
+		notes = append(notes, preflight.Notes(preflight.Check(c.Config))...)
+		out[c.Name] = migrate.OffsetImport{Resume: o.Resume, Notes: notes}
 	}
 	return out, nil
 }

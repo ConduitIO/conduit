@@ -140,6 +140,12 @@ var (
 // notes that need a named acceptance.
 const RuleOffsetImport = "dbzoffset"
 
+// RulePreflight is the Rule of the notes of the cutover preflight
+// (pkg/kcmigrate/preflight). A blocking note with this rule is never accepted
+// by --accept-gaps or --accept-gap-code: it is a refusal of the cutover, not a
+// gap in the translation.
+const RulePreflight = "dbzpreflight"
+
 // Offset import errors (`conduit migrate kafka-connect --import-offset`), the
 // `migrate.kafka_connect.*` family of the Debezium Postgres offset import
 // design. They are command errors, not report findings: the offset could not
@@ -160,6 +166,28 @@ var (
 	// CodeOffsetsUnreachable: Kafka Connect or the offsets topic could not be
 	// read (network, authentication, Kafka below 3.5 for the REST endpoint).
 	CodeOffsetsUnreachable = conduiterr.Register("migrate.kafka_connect.offsets_unreachable", codes.Unavailable)
+	// CodeSlotDropOnStop: Debezium's slot.drop.on.stop=true. Stopping Debezium
+	// would drop its slot, the only one that holds the WAL, before Conduit's
+	// slot is proven. Refused before the stop; never accepted.
+	CodeSlotDropOnStop = conduiterr.Register("migrate.kafka_connect.slot_drop_on_stop", codes.FailedPrecondition)
+	// CodeLSNFlushModeUnsupported: lsn.flush.mode manual or
+	// connector_and_driver, or flush.lsn.source=false. The driver mode flushes
+	// keepalive LSNs, which moves Debezium's slot past its committed offset,
+	// and a restarted Debezium resumes there, not at the offset.
+	CodeLSNFlushModeUnsupported = conduiterr.Register("migrate.kafka_connect.lsn_flush_mode_unsupported", codes.FailedPrecondition)
+	// CodeSlotAdvanceOnStartUnsupported: Debezium 3.4+ offset.mismatch.strategy
+	// trust_offset, trust_greater_lsn or trust_slot, or Debezium 2.7
+	// slot.seek.to.known.offset.on.start=true. Each advances Debezium's slot or
+	// moves its offset forward on start, which skips (Lc, F_d] on a rollback.
+	CodeSlotAdvanceOnStartUnsupported = conduiterr.Register("migrate.kafka_connect.slot_advance_on_start_unsupported", codes.FailedPrecondition)
+	// CodeConfigMasked: the connector config holds a masked secret ("[hidden]"),
+	// as workers older than Kafka 3.5 return it. A cutover saves Debezium's
+	// config to go back to it, and a masked config cannot restore the secret.
+	CodeConfigMasked = conduiterr.Register("migrate.kafka_connect.config_masked", codes.FailedPrecondition)
+	// CodeLossySourceConfig: a warning that Debezium's own configuration drops
+	// or filters changes, so the no-loss guarantee covers what Debezium
+	// processed under it, not every change in the database.
+	CodeLossySourceConfig = conduiterr.Register("migrate.kafka_connect.lossy_source_config", codes.InvalidArgument)
 	// CodeCutoverRequired: --import-offset without --dry-run. A pipeline that
 	// imports an offset needs the slot and the identity proof the cutover
 	// creates, and `--cutover` is not available in this version, so nothing

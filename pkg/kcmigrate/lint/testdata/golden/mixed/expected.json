@@ -113,6 +113,7 @@
     "kc.lint.migration_preview_failed",
     "kc.lint.plaintext_secret",
     "kc.lint.postgres_lsn_flush_mode",
+    "kc.lint.postgres_slot_advance_on_start",
     "kc.lint.postgres_slot_drop_on_stop",
     "kc.lint.tasks_max_exceeds_source_limit",
     "kc.lint.unknown_key"

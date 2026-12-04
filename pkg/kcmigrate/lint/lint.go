@@ -23,6 +23,7 @@ import (
 
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/kcmigrate"
+	"github.com/conduitio/conduit/pkg/kcmigrate/preflight"
 	"github.com/conduitio/conduit/pkg/kcmigrate/rules"
 )
 
@@ -136,6 +137,7 @@ var ruleTable = []RuleInfo{
 	{Code: CodeKIP1188OverrideRisk.Reason(), Severity: SeverityWarning, Summary: "client override risk under KIP-1188: Allowlist rejection, deprecated Principal, Kafka 5.0 default change, security-sensitive override"},
 	{Code: CodePostgresSlotDropOnStop.Reason(), Severity: SeverityWarning, ErrorForCutover: true, Summary: "Debezium Postgres drops its replication slot when the connector stops"},
 	{Code: CodePostgresLSNFlushMode.Reason(), Severity: SeverityWarning, ErrorForCutover: true, Summary: "Debezium Postgres LSN flushing the connector does not own"},
+	{Code: CodePostgresSlotAdvanceOnStart.Reason(), Severity: SeverityWarning, ErrorForCutover: true, Summary: "Debezium Postgres advances its slot or moves its offset forward on start"},
 	{Code: CodeDBZEventProcessingDrops.Reason(), Severity: SeverityWarning, Summary: "Debezium event processing mode that drops events"},
 	{Code: CodeJSONSchemasEnabled.Reason(), Severity: SeverityInfo, Summary: "JsonConverter with schemas.enable=true"},
 	{Code: CodeMigrationBlocker.Reason(), Severity: SeverityInfo, Summary: "key or note that conduit migrate kafka-connect reports as blocking (needs a preview; the CLI flag is --migration-blockers)"},
@@ -539,22 +541,27 @@ const keyClass = "connector.class"
 
 func (r *run) postgres(cc *connCtx) {
 	eff := cc.eff
-	if eff.is("slot.drop.on.stop", "true") {
+	// Every check below calls the predicate the cutover preflight uses
+	// (pkg/kcmigrate/preflight), so a lint finding and a cutover refusal
+	// cannot disagree.
+	pc := preflight.Config{}
+	for k, kv := range eff {
+		pc[k] = strings.TrimSpace(kv.Value.Reveal())
+	}
+	if k := preflight.SlotAdvanceOnStart(pc); k != "" {
+		r.add(cc, CodePostgresSlotAdvanceOnStart.Reason(), SeverityWarning, eff[k],
+			k+" advances Debezium's slot, or moves its offset forward to it, on start, so going back to Debezium after a cutover would skip changes",
+			"set offset.mismatch.strategy to no_validation or validation, and slot.seek.to.known.offset.on.start=false")
+	}
+	if preflight.SlotDropOnStop(pc) {
 		r.add(cc, CodePostgresSlotDropOnStop.Reason(), SeverityWarning, eff["slot.drop.on.stop"],
 			"Debezium drops its replication slot when the connector stops, so a restart re-snapshots or loses its position",
 			"set slot.drop.on.stop=false")
 	}
-	for _, k := range []string{"lsn.flush.mode", "flush.lsn.source"} {
-		kv, ok := eff[k]
-		if !ok {
-			continue
-		}
-		v := strings.ToLower(strings.TrimSpace(kv.Value.Reveal()))
-		if (k == "lsn.flush.mode" && (v == "manual" || v == "connector_and_driver" || v == "false")) || (k == "flush.lsn.source" && v == "false") {
-			r.add(cc, CodePostgresLSNFlushMode.Reason(), SeverityWarning, kv,
-				"the connector does not own the confirmed LSN, so the slot's position cannot be relied on for a cutover or a rollback",
-				"set lsn.flush.mode=connector and remove flush.lsn.source=false")
-		}
+	for _, k := range preflight.LSNFlushModeKeys(pc) {
+		r.add(cc, CodePostgresLSNFlushMode.Reason(), SeverityWarning, eff[k],
+			"the connector does not own the confirmed LSN, so the slot's position cannot be relied on for a cutover or a rollback",
+			"set lsn.flush.mode=connector and remove flush.lsn.source=false")
 	}
 }
 
