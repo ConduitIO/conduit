@@ -832,3 +832,82 @@ func TestSensitiveEdges(t *testing.T) {
 	})
 	is.NoErr(err)
 }
+
+// Round 7: a head before its qualifier, all-caps acronyms, and "token".
+func TestSensitiveRound7(t *testing.T) {
+	for _, tc := range []struct {
+		prompt string
+		want   []string
+	}{
+		// 1. Head, linking phrase, qualifier.
+		{"drop the fields that are confidential", []string{nounPII}},
+		{"drop the columns which are private", []string{nounPII}},
+		{"drop the data that is sensitive", []string{nounPII}},
+		{"remove records marked sensitive", []string{nounPII}},
+		{"remove records marked as sensitive", []string{nounPII}},
+		{"hide the values considered protected", []string{nounPII}},
+		{"hide the fields deemed confidential", []string{nounPII}},
+		{"hide the fields that are deemed confidential", []string{nounPII}},
+		{"hide the attributes that are considered to be regulated", nil}, // four links: past the window
+		{"copy the records that are active", nil},
+		{"copy the fields that are listed in the schema, private is fine", nil},
+		// 2. All-caps acronyms are bare; lowercase stays compound-only.
+		{"drop the PIN", []string{nounPassword}},
+		{"drop the SIN", []string{nounNationalID}},
+		{"drop the PHI", []string{nounHealth}},
+		{"drop the PAN", []string{nounCard}},
+		{"drop the PINs and the SINs", []string{nounPassword, nounNationalID}},
+		{"pin the version", nil},
+		{"drop the pin", nil},
+		{"compute the sin of each angle", nil},
+		// 3. Token: compounds always; bare only with a removal verb or a field head.
+		{"copy the token counts", nil},
+		{"copy the token bucket state", nil},
+		{"copy the token usage metrics", nil},
+		{"drop the token counts", nil},
+		{"include the token budget and the token limit", nil},
+		{"remove the token", []string{nounToken}},
+		{"drop the token column", []string{nounToken}},
+		{"mask the tokens", []string{nounToken}},
+		{"the token field is indexed", []string{nounToken}},
+		{"include the access token", []string{nounToken}},
+		{"include the refresh token and the bearer token", []string{nounToken}},
+		{"include the api token and the session token", []string{nounToken}},
+		{"include the token secret", []string{nounToken, nounSecret}},
+		{"remove user_token", []string{nounToken}},
+	} {
+		if got := mentionedSensitiveNouns(tc.prompt); !slices.Equal(got, tc.want) {
+			t.Errorf("mentionedSensitiveNouns(%q) = %v, want %v", tc.prompt, got, tc.want)
+		}
+	}
+
+	// "token counts" is accepted end to end; the new forms fail closed and are
+	// covered by an exclude of the field the request names.
+	is := is.New(t)
+	_, err := Generate(context.Background(), Input{
+		Prompt: "copy postgres customers to s3 including the token counts", MaxAttempts: 1,
+		Provider: &fakeProvider{replies: []string{sensitivePipeline("")}},
+	})
+	is.NoErr(err)
+	for _, tc := range []struct{ prompt, procs string }{
+		{"copy postgres customers to s3 and drop the PIN", bothSides("pin")},
+		{"copy postgres customers to s3 and drop the SIN", bothSides("sin")},
+		{"copy postgres customers to s3 and remove the token", bothSides("token")},
+		{"copy postgres customers to s3 and drop the fields that are confidential", ""},
+	} {
+		_, err := Generate(context.Background(), Input{
+			Prompt: tc.prompt, MaxAttempts: 1,
+			Provider: &fakeProvider{replies: []string{sensitivePipeline("")}},
+		})
+		ce, ok := conduiterr.Get(err)
+		is.True(ok)
+		is.Equal(ce.Code, CodeSensitiveIntentUnverified)
+		if tc.procs != "" {
+			_, err = Generate(context.Background(), Input{
+				Prompt: tc.prompt, MaxAttempts: 1,
+				Provider: &fakeProvider{replies: []string{sensitivePipeline(tc.procs)}},
+			})
+			is.NoErr(err) // a field named exactly pin, sin or token covers the acronym
+		}
+	}
+}
