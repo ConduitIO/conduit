@@ -44,15 +44,21 @@ var (
 	// debezium.old_key is missing or unparsable, so the delete and tombstone
 	// cannot be keyed.
 	CodeOldKeyUnavailable = conduiterr.Register("debezium.old_key_unavailable", codes.InvalidArgument)
-	// CodeAvroUnsupported is raised when key.converter or value.converter is
-	// "avro": the Confluent AvroConverter (AvroData port, subject naming,
-	// Confluent wire format) is not implemented yet. It fails at configure
-	// time, before any record is encoded, so a misconfigured pipeline never
-	// emits a half-encoded message.
-	CodeAvroUnsupported = conduiterr.Register("debezium.avro_unsupported", codes.Unimplemented)
-)
+	// CodeRegistryNotConfluent is raised at configure time when a converter
+	// is avro and the engine's schema registry is not a Confluent one.
+	// Consumers must fetch schema IDs from the registry the messages were
+	// registered in, and the builtin registry is not an endpoint they can
+	// reach.
+	CodeRegistryNotConfluent = conduiterr.Register("debezium.registry_not_confluent", codes.FailedPrecondition)
+	// CodeRegistryUnavailable is raised for a record when registering its
+	// Avro schema fails. It is transient: the same record can succeed once the
+	// registry answers, so it is not on the engine-fatal list.
+	CodeRegistryUnavailable = conduiterr.Register("debezium.registry_unavailable", codes.Unavailable)
+	// CodeInvalidName is raised when a Connect schema or field name is not a
+	// valid Avro name. The Avro converter's scrub.invalid.names is not
+	// supported, so the record fails instead of being renamed (invariant 6).
+	CodeInvalidName = conduiterr.Register("debezium.invalid_name", codes.InvalidArgument)
 
-var (
 	// CodeOperationUnsupported is raised for a record whose debezium.op this
 	// encoder does not encode: a truncate ("t"), a logical decoding message
 	// ("m") or an unknown operation. The record fails instead of being

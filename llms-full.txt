@@ -2420,7 +2420,7 @@ Author: Meroxa, Inc.
 | `sdk.schema.extract.key.enabled` | bool | true | no | Whether to extract and decode the record key with a schema. |  |
 | `sdk.schema.extract.payload.enabled` | bool | true | no | Whether to extract and decode the record payload with a schema. |  |
 
-## 3. Error codes (259)
+## 3. Error codes (261)
 
 | Reason | gRPC status | Description |
 | --- | --- | --- |
@@ -2467,13 +2467,15 @@ Author: Meroxa, Inc.
 | `connector.running` | FailedPrecondition | CodeConnectorRunning is raised when an operation requires the connector to not be running, but a connector instance for it already exists. |
 | `connector.standalone_not_allowlisted` | PermissionDenied | CodeStandaloneNotAllowlisted is raised when a pipeline references a standalone connector while connectors.egress.allow is set. Standalone connectors are separate processes that never receive the engine's dialer, so the allowlist cannot bind them; they are refused at dispatch (fail closed) rather than run unconstrained. |
 | `connector.state_persist_failed` | Unavailable | CodeConnectorStatePersistFailed is raised when a connector's state write (source position, last active config) could not be committed to the store. When one connector's write fails, only that connector receives this error and the rest of the batch is committed. When opening or committing the transaction fails, every connector still in that attempt receives it. A source that receives it has not acked the affected positions upstream, so a restart re-reads from the last stored position. |
-| `debezium.avro_unsupported` | Unimplemented | CodeAvroUnsupported is raised when key.converter or value.converter is "avro": the Confluent AvroConverter (AvroData port, subject naming, Confluent wire format) is not implemented yet. It fails at configure time, before any record is encoded, so a misconfigured pipeline never emits a half-encoded message. |
 | `debezium.config_invalid` | InvalidArgument | CodeConfigInvalid is raised when the processor settings are invalid. |
 | `debezium.descriptor_missing` | FailedPrecondition | CodeDescriptorMissing is raised when a record carries no debezium.descriptor, or a descriptor that does not match this format.version. |
 | `debezium.extended_headers_unsupported` | Unimplemented | CodeExtendedHeadersUnsupported is raised when debezium.extended.headers.enabled is true: the __debezium.context.* headers are not produced yet, and a consumer configured against a Debezium connector with them on would find them missing (issue #3384). It fails at configure time, before any record is encoded. |
+| `debezium.invalid_name` | InvalidArgument | CodeInvalidName is raised when a Connect schema or field name is not a valid Avro name. The Avro converter's scrub.invalid.names is not supported, so the record fails instead of being renamed (invariant 6). |
 | `debezium.old_key_unavailable` | InvalidArgument | CodeOldKeyUnavailable is raised on a primary-key change whose debezium.old_key is missing or unparsable, so the delete and tombstone cannot be keyed. |
 | `debezium.operation_unsupported` | Unimplemented | CodeOperationUnsupported is raised for a record whose debezium.op this encoder does not encode: a truncate ("t"), a logical decoding message ("m") or an unknown operation. The record fails instead of being dropped or encoded as something else (invariants 3 and 6, issue #3384). |
 | `debezium.record_schema_mismatch` | InvalidArgument | CodeRecordSchemaMismatch is raised when a record's key, before or after does not match the descriptor: a missing required field, an unknown field, or a value of the wrong type. It never coerces (invariant 6). |
+| `debezium.registry_not_confluent` | FailedPrecondition | CodeRegistryNotConfluent is raised at configure time when a converter is avro and the engine's schema registry is not a Confluent one. Consumers must fetch schema IDs from the registry the messages were registered in, and the builtin registry is not an endpoint they can reach. |
+| `debezium.registry_unavailable` | Unavailable | CodeRegistryUnavailable is raised for a record when registering its Avro schema fails. It is transient: the same record can succeed once the registry answers, so it is not on the engine-fatal list. |
 | `debezium.unsupported_type` | InvalidArgument | CodeUnsupportedType is raised when a descriptor names a Connect type this encoder cannot serialize. |
 | `debezium.value_out_of_range` | InvalidArgument | CodeValueOutOfRange is raised when a value does not fit its declared schema (a decimal wider than its scale, a timestamp outside the epoch microsecond range). |
 | `field.set.from_invalid` | InvalidArgument | CodeSetFromInvalid is raised at configure time when "from" is not a valid field reference (for example a Go template). |

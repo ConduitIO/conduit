@@ -32,6 +32,10 @@ import (
 	"github.com/matryer/is"
 )
 
+// jsonOnly keeps the processor on the JsonConverter: the Avro converter needs a
+// Confluent registry and these tests run against the builtin one.
+var jsonOnly = config.Config{"key.converter": "json", "value.converter": "json"}
+
 // debeziumEncodeDescriptor is a one-table descriptor: key {id int32}, value
 // {id int32, name string?}, as the Postgres source's Debezium mode writes it.
 const debeziumEncodeDescriptor = `{"version":1,` +
@@ -101,7 +105,7 @@ func TestDebeziumEncode_IsABuiltin(t *testing.T) {
 func TestDebeziumEncode_ThroughTheRegistry(t *testing.T) {
 	is := is.New(t)
 	ctx, _, p := newDebeziumEncode(t)
-	is.NoErr(p.Configure(ctx, config.Config{}))
+	is.NoErr(p.Configure(ctx, jsonOnly))
 	is.NoErr(p.Open(ctx))
 
 	out := p.Process(ctx, []opencdc.Record{debeziumEncodeRecord("c")})
@@ -148,7 +152,7 @@ func TestDebeziumEncode_RefusesWhatItCannotEncode(t *testing.T) {
 		t.Run("op_"+op, func(t *testing.T) {
 			is := is.New(t)
 			ctx, _, p := newDebeziumEncode(t)
-			is.NoErr(p.Configure(ctx, config.Config{}))
+			is.NoErr(p.Configure(ctx, jsonOnly))
 			is.NoErr(p.Open(ctx))
 
 			out := p.Process(ctx, []opencdc.Record{debeziumEncodeRecord(op)})
@@ -164,7 +168,7 @@ func TestDebeziumEncode_RefusesWhatItCannotEncode(t *testing.T) {
 	t.Run("extended_headers", func(t *testing.T) {
 		is := is.New(t)
 		ctx, _, p := newDebeziumEncode(t)
-		err := p.Configure(ctx, config.Config{"debezium.extended.headers.enabled": "true"})
+		err := p.Configure(ctx, config.Config{"key.converter": "json", "value.converter": "json", "debezium.extended.headers.enabled": "true"})
 		is.True(err != nil)
 		ce, ok := conduiterr.Get(err)
 		is.True(ok)
@@ -180,7 +184,7 @@ func TestDebeziumEncode_RefusesWhatItCannotEncode(t *testing.T) {
 func TestDebeziumEncode_SchemaMiddlewareStaysOut(t *testing.T) {
 	is := is.New(t)
 	ctx, _, p := newDebeziumEncode(t)
-	is.NoErr(p.Configure(ctx, config.Config{}))
+	is.NoErr(p.Configure(ctx, jsonOnly))
 	is.NoErr(p.Open(ctx))
 
 	rec := debeziumEncodeRecord("c")
@@ -199,4 +203,17 @@ func TestDebeziumEncode_SchemaMiddlewareStaysOut(t *testing.T) {
 	}
 	is.NoErr(json.Unmarshal(got.Payload.After.Bytes(), &frame))
 	is.Equal(frame.Version, 1)
+}
+
+// TestDebeziumEncode_AvroNeedsConfluentRegistry pins debezium.registry_not_confluent
+// through the real builtin registry: the default Avro converter is refused when
+// the engine's registry is the builtin one, at configure time.
+func TestDebeziumEncode_AvroNeedsConfluentRegistry(t *testing.T) {
+	is := is.New(t)
+	ctx, _, p := newDebeziumEncode(t)
+	err := p.Configure(ctx, config.Config{})
+	is.True(err != nil)
+	ce, ok := conduiterr.Get(err)
+	is.True(ok)
+	is.Equal(ce.Code.Reason(), "debezium.registry_not_confluent")
 }

@@ -22,7 +22,6 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -128,6 +127,9 @@ type goldenEvent struct {
 	Headers   []goldenHeader `json:"headers"`
 
 	used bool
+	// orig is the captured message a converted event came from (the Avro
+	// test decodes Avro into json-shaped events and compares against orig).
+	orig *goldenEvent
 }
 
 func (e *goldenEvent) header(name string) (string, bool) {
@@ -347,7 +349,10 @@ func decodeUseNumber(t *testing.T, raw []byte) any {
 type goldenGroup struct {
 	events []*goldenEvent
 	rec    opencdc.Record
-	now    time.Time
+	// nows are the capture instants of the group's value messages, in order:
+	// Debezium stamps every message with its own clock read, and the encoder
+	// reads its clock once per value message.
+	nows []time.Time
 }
 
 type goldenBuilder struct {
@@ -480,13 +485,13 @@ func (b *goldenBuilder) group(events []*goldenEvent) (groups []goldenGroup, txTo
 			continue // a tombstone: consumed with its delete below
 		}
 		op := opOf(ev)
+		if op == "" {
+			t.Fatalf("captured message at %s/%d/%d has no op", ev.Topic, ev.Partition, ev.Offset)
+		}
 		if op == "m" {
 			ev.used = true
 			logical = append(logical, ev)
 			continue
-		}
-		if op == "" {
-			t.Fatalf("captured message at %s/%d/%d has no op", ev.Topic, ev.Partition, ev.Offset)
 		}
 
 		if _, ok := ev.header(headerNewKey); ok && op == "d" {
@@ -497,25 +502,40 @@ func (b *goldenBuilder) group(events []*goldenEvent) (groups []goldenGroup, txTo
 			continue // the create of a primary-key change, consumed with its delete
 		}
 
-		rec, now := b.record(ev.Topic, op, ev, ev, ev, ev, "")
-		g := goldenGroup{events: []*goldenEvent{ev}, rec: rec, now: now}
-		ev.used = true
-		if op == "d" {
-			tomb := nextTombstone(ev)
-			if tomb == nil {
-				t.Fatalf("delete at %s/%d/%d has no tombstone", ev.Topic, ev.Partition, ev.Offset)
-			}
-			tomb.used = true
-			g.events = append(g.events, tomb)
-		}
+		g := b.simpleGroup(ev, op, nextTombstone)
 		groups = append(groups, g)
 	}
+	requireAllUsed(t, events)
+	return groups, txTopic, logical
+}
+
+// requireAllUsed fails when a captured message was grouped into no WAL change.
+func requireAllUsed(t *testing.T, events []*goldenEvent) {
+	t.Helper()
 	for _, ev := range events {
 		if !ev.used {
 			t.Fatalf("captured message at %s/%d/%d was grouped into no WAL change", ev.Topic, ev.Partition, ev.Offset)
 		}
 	}
-	return groups, txTopic, logical
+}
+
+// simpleGroup builds the group of a create, read, update or delete (a delete
+// takes its tombstone with it).
+func (b *goldenBuilder) simpleGroup(ev *goldenEvent, op string, nextTombstone func(*goldenEvent) *goldenEvent) goldenGroup {
+	t := b.t
+	t.Helper()
+	rec, now := b.record(ev.Topic, op, ev, ev, ev, ev, "")
+	g := goldenGroup{events: []*goldenEvent{ev}, rec: rec, nows: []time.Time{now}}
+	ev.used = true
+	if op == "d" {
+		tomb := nextTombstone(ev)
+		if tomb == nil {
+			t.Fatalf("delete at %s/%d/%d has no tombstone", ev.Topic, ev.Partition, ev.Offset)
+		}
+		tomb.used = true
+		g.events = append(g.events, tomb)
+	}
+	return g
 }
 
 // pkChangeGroup builds the group of a primary-key change starting at its
@@ -546,9 +566,10 @@ func (b *goldenBuilder) pkChangeGroup(events []*goldenEvent, ev *goldenEvent, op
 		t.Fatalf("primary-key change delete at %s/%d/%d has no matching create", ev.Topic, ev.Partition, ev.Offset)
 	}
 	oldHdr, _ := create.header(headerOldKey)
-	rec, now := b.record(ev.Topic, "u", create, ev, create, ev, oldHdr)
+	rec, delNow := b.record(ev.Topic, "u", create, ev, create, ev, oldHdr)
+	_, createNow := b.record(ev.Topic, "c", create, nil, create, create, "")
 	ev.used, tomb.used, create.used = true, true, true
-	return goldenGroup{events: []*goldenEvent{ev, tomb, create}, rec: rec, now: now}
+	return goldenGroup{events: []*goldenEvent{ev, tomb, create}, rec: rec, nows: []time.Time{delNow, createNow}}
 }
 
 // sourceSequence returns the source.sequence of a captured message, which
@@ -603,6 +624,8 @@ func TestGoldenEncodeMatchesRealDebezium(t *testing.T) {
 				}
 
 				cfg := map[string]string{
+					"key.converter":             converterJSON,
+					"value.converter":           converterJSON,
 					"debezium.compat":           ver.compat,
 					"key.json.schemas.enable":   strconv.FormatBool(v.schemas),
 					"value.json.schemas.enable": strconv.FormatBool(v.schemas),
@@ -612,24 +635,23 @@ func TestGoldenEncodeMatchesRealDebezium(t *testing.T) {
 				for _, g := range groups {
 					p := NewProcessor(log.Nop())
 					is.NoErr(p.Configure(t.Context(), cfg))
-					p.now = func() time.Time { return g.now }
+					next := 0
+					p.now = func() time.Time {
+						n := g.nows[next]
+						next++
+						return n
+					}
 					out := p.Process(t.Context(), []opencdc.Record{g.rec})
 					is.Equal(len(out), 1)
 					got := frameOf(t, out[0])
 
 					is.Equal(len(got.Messages), len(g.events))
-					// A primary-key change is three messages from one WAL
-					// change, and Debezium stamps each with its own clock read;
-					// the encoder stamps one instant (D1, volatile), so the
-					// envelope timestamps are not compared there. Every other
-					// byte is.
-					masked := len(g.events) == 3
 					for i, ev := range g.events {
 						where := ev.Topic + "/" + strconv.Itoa(ev.Partition) + "/" + strconv.Itoa(ev.Offset)
 						m := got.Messages[i]
 						is.Equal(m.Topic, ev.Topic)
-						compareBytes(t, where+" key", ev.Key, m.Key, false)
-						compareBytes(t, where+" value", ev.Value, m.Value, masked)
+						compareBytes(t, where+" key", ev.Key, m.Key)
+						compareBytes(t, where+" value", ev.Value, m.Value)
 						var wantHdrs []goldenHeader
 						for _, h := range ev.Headers {
 							if !strings.HasPrefix(h.Key, "__debezium.context.") {
@@ -639,7 +661,7 @@ func TestGoldenEncodeMatchesRealDebezium(t *testing.T) {
 						is.Equal(len(m.Headers), len(wantHdrs))
 						for j, h := range wantHdrs {
 							is.Equal(m.Headers[j].Key, h.Key)
-							compareBytes(t, where+" header "+h.Key, h.Value, m.Headers[j].Value, false)
+							compareBytes(t, where+" header "+h.Key, h.Value, m.Headers[j].Value)
 						}
 						compared++
 					}
@@ -682,15 +704,7 @@ func firstTableTopic(descs map[string]string) string {
 	return best
 }
 
-// envelopeTimes matches the envelope's own timestamps (the last fields of the
-// payload), not the source block's.
-var envelopeTimes = regexp.MustCompile(`("op":"[a-z]","ts_ms":)\d+(,"ts_us":)\d+(,"ts_ns":)\d+`)
-
-func maskEnvelopeTimes(b []byte) []byte {
-	return envelopeTimes.ReplaceAll(b, []byte(`${1}0${2}0${3}0`))
-}
-
-func compareBytes(t *testing.T, where string, want *goldenBytes, got *string, maskTimes bool) {
+func compareBytes(t *testing.T, where string, want *goldenBytes, got *string) {
 	t.Helper()
 	wantB := want.bytes(t)
 	if want == nil || (want.Text == nil && want.Base64 == nil) {
@@ -706,9 +720,6 @@ func compareBytes(t *testing.T, where string, want *goldenBytes, got *string, ma
 	gotB, err := base64.StdEncoding.DecodeString(*got)
 	if err != nil {
 		t.Fatalf("%s: base64: %v", where, err)
-	}
-	if maskTimes {
-		wantB, gotB = maskEnvelopeTimes(wantB), maskEnvelopeTimes(gotB)
 	}
 	if !bytes.Equal(wantB, gotB) {
 		i := 0
