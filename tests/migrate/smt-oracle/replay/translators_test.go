@@ -122,6 +122,37 @@ var (
 	}
 )
 
+// debeziumRuns are the oracle chains of the Debezium Postgres source suites
+// that translate, each replayed over every captured change and diffed against
+// Kafka Connect in TestTranslators_DebeziumChains: the unwrap points
+// (ExtractNewRecordState and ExtractField of after, with
+// replace.null.with.default=false), ReplaceField exclude and rename after an
+// unwrap, and RegexRouter ahead of an unwrap. Their topic is compared too.
+// Every other chain of these suites is refused: RecordIsTombstone after an
+// unwrap, the other delete modes and options, ExtractField of a column,
+// renames that swap, envelope-position reshapes, and the unwrap with its
+// option left at the default.
+var debeziumRuns = map[string]map[string]bool{
+	"pg-unwrap":   {"defaults-enrs-null-false": true},
+	"pg-envelope": {"extract-after": true},
+	"pg-reshape": {
+		"exclude": true, "rename-defaulted-column-false": true,
+		"regexrouter-alternation": true, "regexrouter-lazy": true, "regexrouter-table-to-topic": true,
+	},
+}
+
+// sameChainAs lists the pg-sink-default-converter runs whose chain is the
+// SMT configuration of a debeziumRuns chain: that suite replays them over
+// what a worker with converters at their default wrote (the column default
+// already on the wire, which the translation's converter refusal is about),
+// so it holds no input for a Debezium source chain. The translation depends
+// on the configuration alone, and the test checks the configurations match.
+var sameChainAs = map[string][2]string{
+	"pg-sink-default-converter/defaults-enrs-null-false": {"pg-unwrap", "defaults-enrs-null-false"},
+	"pg-sink-default-converter/exclude":                  {"pg-reshape", "exclude"},
+	"pg-sink-default-converter/rename-defaulted-column":  {"pg-reshape", "rename-defaulted-column-false"},
+}
+
 // classExpectation says, per connector class, which verified chains are
 // expected to translate there: a chain translates only where its predicates
 // and topic are defined. Everything not listed must be refused.
@@ -132,12 +163,14 @@ type classExpectation struct {
 	// a TopicNameMatches predicate does; headers: HasHeaderKey does; routers:
 	// a RegexRouter does.
 	plainFilter, topicPredicates, headers, routers bool
+	// debezium: the Debezium chains of debeziumRuns translate.
+	debezium bool
 }
 
 var classes = []classExpectation{
 	// Debezium Postgres: T is defined (table.include.list in one schema and a
 	// topic.prefix); HasHeaderKey is refused on a source chain.
-	{name: "debezium-postgres", base: debeziumBase, topicPredicates: true, routers: true, plainFilter: true},
+	{name: "debezium-postgres", base: debeziumBase, topicPredicates: true, routers: true, plainFilter: true, debezium: true},
 	// S3 sink: T is the Kafka topic; the S3 destination has no topic setting,
 	// so every router is refused.
 	{name: "s3-sink", base: s3Base, topicPredicates: true, headers: true, plainFilter: true},
@@ -189,6 +222,9 @@ func TestTranslators_EveryOtherChainIsRefused(t *testing.T) {
 
 // expect says whether run translates on the class.
 func (cl classExpectation) expect(suite string, run smtoracle.InputRun) bool {
+	if debeziumRuns[suite][run.Run] || sameChainAs[suite+"/"+run.Run] != ([2]string{}) {
+		return cl.debezium
+	}
 	if filterRuns[suite][run.Run] {
 		switch {
 		case hasPredicate(run, "HasHeaderKey"):
