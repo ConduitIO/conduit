@@ -60,3 +60,10 @@ var CodePipelineRunning = conduiterr.Register("provisioning.pipeline_running", c
 // pkg/http/api/pipeline_v1.go's ApplyPipeline handler, the only caller that
 // can set allowRestartOnRunning to true.
 var CodeLiveApplyUnauthorized = conduiterr.Register("provisioning.live_apply_unauthorized", codes.FailedPrecondition)
+
+// CodePipelineOriginUnknown is logged (as a warning, with the pipeline id) when
+// Init finds a ProvisionTypeConfig pipeline that is not in the pipelines
+// directory and cannot prove it was created from a file there. Init keeps such
+// a pipeline: it may have been created by `conduit pipelines deploy`, and
+// deleting it would drop its connectors and stored positions. See origin.go.
+var CodePipelineOriginUnknown = conduiterr.Register("provisioning.pipeline_origin_unknown", codes.FailedPrecondition)
