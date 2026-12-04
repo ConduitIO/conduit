@@ -21,6 +21,8 @@ import (
 	"testing"
 
 	"github.com/conduitio/conduit/cmd/conduit/cecdysis"
+	"github.com/conduitio/conduit/pkg/kcmigrate/smt"
+	"github.com/conduitio/conduit/pkg/kcmigrate/smt/smttest"
 	json "github.com/goccy/go-json"
 	"github.com/matryer/is"
 )
@@ -62,40 +64,91 @@ func pgChainJSON(chain string) string {
 "value.converter": "org.apache.kafka.connect.json.JsonConverter", "value.converter.schemas.enable": "false",` + chain + `}}`
 }
 
-// An SMT refusal runs the pipeline without the chain Kafka Connect applied,
-// so --accept-gaps alone does not accept it: the run exits 2 and the
-// pipeline is written stopped. Naming the code accepts it, and the report's
-// acceptedGaps lists the code.
+// mysqlChainJSON is a Debezium MySQL connector with a chain of a Filter and a
+// RecordIsTombstone predicate. Its own note (kc.output_shape_differs) needs a
+// name too, so the table below always names it, and the SMT code is the only
+// open item.
+const mysqlChainJSON = `{"name": "shop", "config": {"connector.class": "io.debezium.connector.mysql.MySqlConnector",
+"database.hostname": "db.internal.example", "database.user": "dbz", "database.password": "${env:DB_PASSWORD}",
+"topic.prefix": "app", "database.include.list": "shop", "database.ssl.mode": "disabled",
+"table.include.list": "shop.orders", "key.converter": "org.apache.kafka.connect.json.JsonConverter",
+"value.converter": "org.apache.kafka.connect.json.JsonConverter",
+"transforms": "f", "transforms.f.type": "org.apache.kafka.connect.transforms.Filter", "transforms.f.predicate": "tomb",
+"predicates": "tomb", "predicates.tomb.type": "org.apache.kafka.connect.transforms.predicates.RecordIsTombstone"}}`
+
+const (
+	outFlag        = "--out"
+	filterClass    = "org.apache.kafka.connect.transforms.Filter"
+	tombstoneClass = "org.apache.kafka.connect.transforms.predicates.RecordIsTombstone"
+)
+
+// An SMT code is accepted by naming it, never by --accept-gaps alone: the
+// pipeline would run without the chain (or, for the converter default, with
+// values that differ), so the run exits 2 and the pipeline is written
+// stopped. Naming the code accepts it, and the report's acceptedGaps lists
+// the code. Each case first names every other code it needs, so the SMT code
+// is the only thing left to accept.
+//
+// kc.smt_unsupported and kc.smt_class_unverified are reached through the
+// real command. kc.smt_converter_default needs a chain that translates, and
+// none does in the shipped registry, so a fixture translator is registered
+// for Filter. kc.smt_debezium_output has no production trigger yet (no
+// pipeline writes Debezium output), so a fixture translator refuses Filter
+// with that code: it proves the acceptance mechanism for the code, not its
+// trigger, which TestSMT_DebeziumOutput_NeedsNamedAcceptance covers.
 func TestKafkaConnect_AcceptGapCode_SMTCodes(t *testing.T) {
+	fixture := smttest.Aliased(map[string]string{filterClass: smttest.Drop}, map[string]string{tombstoneClass: smttest.Always})
 	tests := []struct {
-		code  string
-		chain string
+		code        string
+		connector   string
+		translators *smt.Registry
+		others      []string // codes the connector needs besides the SMT one
 	}{
 		{
 			code: "kc.smt_unsupported",
-			chain: `"transforms": "drop", "transforms.drop.type": "org.apache.kafka.connect.transforms.ReplaceField$Value",
-"transforms.drop.exclude": "ssn"`,
+			connector: pgChainJSON(`"transforms": "drop", "transforms.drop.type": "org.apache.kafka.connect.transforms.ReplaceField$Value",
+"transforms.drop.exclude": "ssn"`),
+		},
+		{code: "kc.smt_class_unverified", connector: mysqlChainJSON, others: []string{"kc.output_shape_differs"}},
+		{
+			code: "kc.smt_converter_default", translators: fixture,
+			connector: pgChainJSON(`"transforms": "f", "transforms.f.type": "` + filterClass + `", "transforms.f.predicate": "tomb",
+"predicates": "tomb", "predicates.tomb.type": "` + tombstoneClass + `"`),
+		},
+		{
+			code:        "kc.smt_debezium_output",
+			translators: &smt.Registry{Transforms: map[string]smt.Translator{filterClass: smttest.Refusing("kc.smt_debezium_output")}, AssumeSupported: true},
+			connector:   pgChainJSON(`"transforms": "f", "transforms.f.type": "` + filterClass + `"`),
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.code, func(t *testing.T) {
 			is := is.New(t)
 			dir := t.TempDir()
-			p := writeFile(t, dir, "orders.json", pgChainJSON(tt.chain))
+			p := writeFile(t, dir, "in.json", tt.connector)
+			named := []string{}
+			for _, o := range tt.others {
+				named = append(named, "--accept-gap-code", o)
+			}
 
 			out := filepath.Join(dir, "plain")
-			r := execute(t, "", p, "--out", out, "--accept-gaps")
+			args := append([]string{p, outFlag, out, "--accept-gaps"}, named...)
+			r := executeWith(t, tt.translators, "", args...)
 			is.NoErr(r.err)
 			code, recorded := cecdysis.ResultExitCode(r.cmd)
 			is.True(recorded && code == 2)
-			is.True(strings.Contains(r.stdout, "--accept-gap-code "+tt.code))
-			pipeline, err := os.ReadFile(filepath.Join(out, "pipelines", "orders-cdc.yaml"))
+			is.True(strings.Contains(r.stdout, "--accept-gap-code "+tt.code)) // the hint lists the code
+			is.True(!acceptedGapCodes(t, out)[tt.code])
+			matches, err := filepath.Glob(filepath.Join(out, "pipelines", "*.yaml"))
+			is.NoErr(err)
+			is.Equal(len(matches), 1)
+			pipeline, err := os.ReadFile(matches[0])
 			is.NoErr(err)
 			is.True(strings.Contains(string(pipeline), "status: stopped"))
-			is.True(!acceptedGapCodes(t, out)[tt.code])
 
 			out = filepath.Join(dir, "named")
-			r = execute(t, "", p, "--out", out, "--accept-gaps", "--accept-gap-code", tt.code)
+			args = append([]string{p, outFlag, out, "--accept-gaps", "--accept-gap-code", tt.code}, named...)
+			r = executeWith(t, tt.translators, "", args...)
 			is.NoErr(r.err)
 			_, recorded = cecdysis.ResultExitCode(r.cmd)
 			is.True(!recorded)

@@ -62,7 +62,7 @@ func decisions(t *testing.T, kvs ...string) []rules.Decision {
 
 var sourceEnv = smt.Env{
 	Scope: rules.ScopeSource, Source: "builtin:postgres", Destination: "builtin:kafka",
-	ProcessorPath: "/pipelines/0/connectors/0/processors",
+	ProcessorPath: "/pipelines/0/connectors/0/processors", Supported: true,
 }
 
 func apply(t *testing.T, reg *smt.Registry, env smt.Env, kvs ...string) (smt.Outcome, []rules.Decision) {

@@ -137,6 +137,11 @@ type Refusal struct {
 type Registry struct {
 	Transforms map[string]Translator
 	Predicates map[string]PredicateTranslator
+	// AssumeSupported is for tests with fixture translators on a fixture
+	// connector class: it marks every class Supported. Builtin never sets it,
+	// and neither the CLI nor the MCP tool can, so production keeps the
+	// default deny of Env.Supported.
+	AssumeSupported bool
 }
 
 // Builtin returns the translators this version ships. It has none yet: a

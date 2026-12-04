@@ -23,7 +23,7 @@ expect:
     - {key: table.include.list, status: translated, blocking: false}
     - {key: snapshot.locking.mode, status: approximated, blocking: false, code: kc.key_approximated}
     - {key: topic.prefix, status: approximated, blocking: true}
-    - {key: transforms, status: unsupported, blocking: true, code: kc.smt_unsupported}
+    - {key: transforms, status: unsupported, blocking: true, code: kc.smt_class_unverified}
     - {key: database.password, status: translated, secret: true}
 covers:
   - class: io.debezium.connector.mysql.MySqlConnector

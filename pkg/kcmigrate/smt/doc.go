@@ -62,6 +62,18 @@
 //     written, and every other link's entries name it. Under --accept-gaps
 //     with --accept-gap-code kc.smt_unsupported the pipeline runs with none
 //     of the chain's processors.
+//   - Default deny: [Env].Supported is true only for the Debezium Postgres
+//     source, the Kafka sink and the Kafka mirror source. On any other class
+//     every SMT is refused with kc.smt_class_unverified, including a Filter or
+//     a predicate that reshapes nothing, before any translator is consulted.
+//   - Converter default: a chain on a Debezium source that translates while a
+//     key or value converter may write a column default in place of NULL
+//     (Env.ConverterDefault, from the same predicates as kc.default_differs)
+//     carries a blocking kc.smt_converter_default entry on transforms. The
+//     processors are still emitted: accepting the code accepts the difference.
+//   - Debezium output: with Env.DebeziumOutput, an SMT that changes the key,
+//     the value or the topic, or that cannot say it does not, is refused with
+//     kc.smt_debezium_output; the encoder works from the source's schema.
 //   - Named acceptance: a refusal changes data if waved through (a dropped
 //     ReplaceField exclude delivers a column Kafka Connect removed), so every
 //     code in [RefusalCodes] is accepted only by naming it, never by
