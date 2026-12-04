@@ -351,7 +351,7 @@ func TestExecuteWithResult_SensitiveRequestWithProcessor_ReportsIntent(t *testin
         settings:
           fields: ".Payload.After.ssn,.Payload.Before.ssn"
 `
-	cmd, _ := newTestCommand(t, "anonymize customer records from postgres to s3", Flags{Out: out, MaxRetries: 2}, reply)
+	cmd, _ := newTestCommand(t, "copy customer records from postgres to s3 and remove the ssn", Flags{Out: out, MaxRetries: 2}, reply)
 
 	outcome, err := cmd.ExecuteWithResult(context.Background())
 
@@ -359,7 +359,7 @@ func TestExecuteWithResult_SensitiveRequestWithProcessor_ReportsIntent(t *testin
 	result, _ := outcome.Result.(Result)
 	is.True(result.Intent.Verified)
 	is.True(result.Intent.SensitiveRequest)
-	is.Equal(result.Intent.SensitiveNouns, []string{"pii"})
+	is.Equal(result.Intent.SensitiveNouns, []string{"ssn"})
 	is.True(!result.Intent.SensitivePassthrough)
 	is.True(strings.Contains(cmd.Render(outcome), "check that the field paths are the ones you meant"))
 }

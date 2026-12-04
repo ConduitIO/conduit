@@ -139,6 +139,10 @@ unless, for every such noun, either:
     that contains it (ssn_verified, .Metadata.ssn do not count). A standalone processor or a
     script never counts, because its name proves nothing about which field it touches; or
   - you pass --allow-sensitive-passthrough, which says that those fields flow through unmodified.
+A generic category (sensitive information, personal info, PII, confidential data, cardholder data,
+PCI data) names no field, so no processor can be shown to cover it: it always fails unless you pass
+--allow-sensitive-passthrough. Name the fields instead. The suggestion in the error is a field.exclude
+on .Payload.After.<field> and .Payload.Before.<field>.
 With --json, a failure is the error envelope (code, message, suggestion) and a success reports
 intent.sensitiveNouns and intent.sensitivePassthrough.
 

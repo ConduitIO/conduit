@@ -105,11 +105,11 @@ var sensitiveNounTable = []struct {
 	noun    string
 	phrases string // comma-separated
 }{
-	{nounSSN, "ssn, social security, social sec, soc sec"},
+	{nounSSN, "ssn, ss number, ss no, social security, social sec, soc sec"},
 	{nounEmail, "email, e mail, email address, emailaddress"},
 	{nounPassword, "password, passwd, pwd, passcode, passphrase, pin, otp, one time password"},
-	{nounPhone, "phone, telephone, mobile, cell number, cell phone, cellphone"},
-	{nounCard, "credit card, debit card, card number, card no, creditcard, cardnumber, cc, ccn, cvv, cvv2, cvc, cvc2, pan"},
+	{nounPhone, "phone, telephone, tel, tel number, tel no, contact number, mobile, cell number, cell phone, cellphone"},
+	{nounCard, "credit card, debit card, card number, card no, creditcard, cardnumber, cc, ccn, cvv, cvv2, cvc, cvc2, security code, pan"},
 	{nounDOB, "dob, date of birth, birth date, birthdate, birthday"},
 	{nounAddress, "address"},
 	{nounIBAN, "iban"},
@@ -129,7 +129,7 @@ var sensitiveNounTable = []struct {
 	{nounPrivateKey, "private key, privatekey"},
 	{nounSecurityAnswer, "security answer, security question, securityanswer"},
 	{nounIP, "ip address, ipaddress, ip addr"},
-	{nounPII, "pii, personal data, personal information, personal detail, personally identifiable, pci, sensitive data, sensitive field, sensitive column, confidential data, confidential field, confidential column"},
+	{nounPII, "pii, personal data, personal information, personal info, personal detail, personally identifiable, pci, pci data, cardholder data, cardholder information, cardholder, sensitive information, sensitive info, confidential information, confidential info, sensitive data, sensitive field, sensitive column, confidential data, confidential field, confidential column"},
 }
 
 // sensitivePhrases is sensitiveNounTable flattened for matching.
@@ -143,8 +143,9 @@ var sensitivePhrases = func() []sensitivePhrase {
 	return out
 }()
 
-// nounPII is the class-level noun: a request that protects "the data" or
-// "pii" without naming a field. A processor on any sensitive field covers it.
+// nounPII is the generic-category noun ("sensitive information", "PCI data",
+// "pii", or a class verb with no field named). It names no field, so nothing
+// covers it (nounCovered): only the opt-in waives it.
 const nounPII = "pii"
 
 // classLevelVerbs protect records without naming a field. They carry the pii
@@ -181,11 +182,16 @@ func mentionedSensitiveNouns(text string) []string {
 			}
 		}
 	}
-	if standaloneCue(promptWordsWithBreaks(text), classLevelVerbs) {
+	// A class-level verb with no field named ("anonymize the records")
+	// protects an unnamed set of fields: the generic category.
+	if len(out) == 0 && standaloneCue(promptWordsWithBreaks(text), classLevelVerbs) {
 		add(nounPII)
 	}
 	return out
 }
+
+// ssHash matches the shorthand "SS#".
+var ssHash = regexp.MustCompile(`(?i)\bss\s*#`)
 
 // dottedAcronym matches a spelled-out acronym: "D.O.B.", "S.S.N", "S-S-N".
 var dottedAcronym = regexp.MustCompile(`(?i)\b(?:[a-z][.\-]){2,}[a-z]\b`)
@@ -195,6 +201,7 @@ var dottedAcronym = regexp.MustCompile(`(?i)\b(?:[a-z][.\-]){2,}[a-z]\b`)
 // "customerEmail" and "CustomerSSN" yield their parts; hyphens, spaces and
 // apostrophes separate words, and any other punctuation is a wordBreak.
 func sensitiveWords(text string) []string {
+	text = ssHash.ReplaceAllString(text, "ssn")
 	text = dottedAcronym.ReplaceAllStringFunc(text, func(m string) string {
 		return strings.NewReplacer(".", "", "-", "").Replace(m)
 	})
@@ -321,12 +328,13 @@ func sourceEmitsBefore(p config.Pipeline) bool {
 	return false
 }
 
-// nounCovered reports whether n is among covered. The class noun pii is
-// covered by a processor on any sensitive field: the request names no field,
-// so no field can be matched to it more exactly.
+// nounCovered reports whether n is among covered. The generic category pii
+// ("sensitive information", "PCI data", "personal info") names no field, so no
+// processor can be shown to cover it: it is never covered, and only
+// --allow-sensitive-passthrough waives it.
 func nounCovered(n string, covered []string) bool {
 	if n == nounPII {
-		return len(covered) > 0
+		return false
 	}
 	return slices.Contains(covered, n) || slices.Contains(covered, wholeContainer)
 }
@@ -435,13 +443,14 @@ func fieldCovers(field string, isExclude bool, idents map[string]bool) (sd side,
 // "email_flag") is a different field and covers nothing.
 func segmentNouns(seg string, idents map[string]bool) []string {
 	words := sensitiveWords(seg)
-	var out []string
+	stripped := words
 	// A trailing "number" is the same field ("passport_number").
 	if n := len(words); n > 1 && (words[n-1] == "number" || words[n-1] == "no" || words[n-1] == "num") {
-		words = words[:n-1]
+		stripped = words[:n-1]
 	}
+	var out []string
 	for _, p := range sensitivePhrases {
-		if slices.Equal(words, p.words) && !slices.Contains(out, p.noun) {
+		if (slices.Equal(words, p.words) || slices.Equal(stripped, p.words)) && !slices.Contains(out, p.noun) {
 			out = append(out, p.noun)
 		}
 	}
@@ -517,31 +526,46 @@ func specificDataPath(ref string) bool {
 	return false
 }
 
-// maskVerbs and excludeVerbs only choose which processor the error
-// suggests. They never decide whether the floor applies.
-var (
-	maskVerbs = inflectAll([]string{
-		capMask, wordRedact, "hide", "censor", "anonymize", "anonymise", "obfuscate", "hash",
-		"encrypt", "tokenize", "tokenise", "conceal", "pseudonymize", "pseudonymise", "scramble",
-	})
-	excludeVerbs = inflectAll([]string{
-		wordRemove, wordDrop, wordExclude, wordStrip, "delete", "omit", "erase", "purge", "suppress", procFilter,
-	})
-)
+// nounField is the field name suggestedSensitiveFix proposes for each noun.
+// Each is a name segmentNouns reads back as that noun, so the suggested
+// processor satisfies the floor (TestSuggestedFix_RoundTrips holds that).
+var nounField = map[string]string{
+	nounSSN: "ssn", nounEmail: "email", nounPassword: "password", nounPhone: "phone",
+	nounCard: "card_number", nounDOB: "date_of_birth", nounAddress: "address", nounIBAN: "iban",
+	nounAccount: "account_number", nounToken: "token", nounAPIKey: "api_key", nounSecret: "secret",
+	nounCredential: "credential", nounPassport: "passport", nounLicense: "license_number",
+	nounNationalID: "national_id", nounRouting: "routing_number", nounTaxID: "tax_id",
+	nounHealth: "health", nounBiometric: "biometric", nounPrivateKey: "private_key",
+	nounSecurityAnswer: "security_answer", nounIP: "ip_address",
+}
 
-// suggestedSensitiveFix is the error's Suggestion: the processor the request's
-// verb points at, and the explicit opt-in. Both ways out are always named.
-func suggestedSensitiveFix(prompt string, nouns []string) string {
-	mask, exclude := false, false
-	for _, w := range promptWords(prompt) {
-		mask = mask || maskVerbs[w]
-		exclude = exclude || excludeVerbs[w]
+// suggestedSensitiveFix is the error's Suggestion. It is one concrete form:
+// an unconditional field.exclude on both the After and Before side of each
+// named noun's field, which is also the one form the capability judge accepts
+// for a "mask" request (capabilityProcessors maps mask to field.exclude, so a
+// field.set mask would pass this floor and fail the judge). The verb never
+// changes it. A generic category (pii) names no field, so the user is asked
+// to name them. The explicit opt-in is always named.
+func suggestedSensitiveFix(_ string, nouns []string) string {
+	var paths []string
+	generic := false
+	for _, n := range nouns {
+		f, ok := nounField[n]
+		if !ok {
+			generic = true
+			continue
+		}
+		paths = append(paths, ".Payload.After."+f, ".Payload.Before."+f)
 	}
-	step := "add a field.exclude processor whose fields setting names the field, to remove it"
-	if mask && !exclude {
-		step = "add a field.set processor on the field to overwrite it with a masked value, or a field.exclude processor to remove it"
+	var steps []string
+	if len(paths) > 0 {
+		steps = append(steps, "add a field.exclude processor with no condition and settings fields: \""+
+			strings.Join(paths, ",")+"\" (rename the fields to match your schema)")
 	}
-	return step + " (without a condition), or pass --allow-sensitive-passthrough to accept that " +
+	if generic {
+		steps = append(steps, "name the fields to remove instead of a category such as sensitive information, personal info or PII (for example \"remove the ssn and the email\"); no processor can be shown to cover an unnamed field")
+	}
+	return strings.Join(steps, "; ") + "; or pass --allow-sensitive-passthrough to accept that " +
 		strings.Join(nouns, ", ") + " flow through unmodified"
 }
 

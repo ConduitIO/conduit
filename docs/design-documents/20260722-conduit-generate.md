@@ -718,8 +718,13 @@ fails with `generate.sensitive_intent_unverified` unless, for every such noun:
 Nothing else waives it. Verbs only choose which processor the error suggests. A "keep" phrase does
 not waive it. A `standalone:` plugin name does not satisfy it (a name proves nothing about which
 field the plugin touches), nor does `custom.javascript`, nor a processor with a condition (the other
-records stay unprotected). A class-level request ("anonymize", "redact", "pii") carries the noun
-`pii`, covered by a processor on any sensitive field.
+records stay unprotected). A generic category ("sensitive information", "personal info", "PII",
+"confidential data", "cardholder data", "PCI data", or a class verb such as "anonymize" with no field
+named) names no field, so no processor can be shown to cover it: it always fails closed, and only
+`--allow-sensitive-passthrough` waives it. The error asks the user to name the fields. The suggested fix
+is one form the capability judge also accepts: `field.exclude` on `.Payload.After.<f>` and
+`.Payload.Before.<f>` (the judge maps a "mask" request to `field.exclude` alone, so a `field.set` mask
+would clear the floor and fail the judge).
 
 Failure modes: a request that mentions a noun with no masking intent ("copy users including emails")
 is refused until the flag is given. That false positive is the intended cost: one flag or one retry,
