@@ -88,15 +88,6 @@ func checkTemplateLines(t *testing.T, tmpl string) {
 	}
 }
 
-func runConnector(t *testing.T, name string, cfg map[string]string) Result {
-	t.Helper()
-	res, err := runConnectorErr(t, name, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return res
-}
-
 func runConnectorErr(t *testing.T, name string, cfg map[string]string) (Result, error) {
 	t.Helper()
 	b, err := json.Marshal(map[string]any{"name": name, "config": cfg})
