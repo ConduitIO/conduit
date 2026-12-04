@@ -15,7 +15,6 @@
 package smt
 
 import (
-	"strconv"
 	"strings"
 
 	"github.com/conduitio/conduit/pkg/kcmigrate"
@@ -144,12 +143,24 @@ type Registry struct {
 	AssumeSupported bool
 }
 
-// Builtin returns the translators this version ships. It has none yet: a
-// translator is added together with the Kafka Connect oracle output that
-// proves it exact (design, "Tests"), so until then every SMT class is
-// refused with its reason from the smt data.
+// Builtin returns the translators this version ships: Filter, the
+// predicates and RegexRouter (design B4a). A translator is added together
+// with the Kafka Connect oracle output that proves it exact (design, "Tests";
+// tests/migrate/smt-oracle/replay/translators_test.go refuses to let a class
+// be translated without its diff), so every other SMT class is refused with
+// its reason from the smt data. Builtin never sets AssumeSupported.
 func Builtin() *Registry {
-	return &Registry{Transforms: map[string]Translator{}, Predicates: map[string]PredicateTranslator{}}
+	return &Registry{
+		Transforms: map[string]Translator{
+			classFilter:      translateFilter,
+			classRegexRouter: translateRegexRouter,
+		},
+		Predicates: map[string]PredicateTranslator{
+			classTopicNameMatches:  translateTopicNameMatches,
+			classHasHeaderKey:      translateHasHeaderKey,
+			classRecordIsTombstone: translateRecordIsTombstone,
+		},
+	}
 }
 
 // Side is the part of a record an SMT operates on, from its class suffix.
@@ -263,6 +274,7 @@ type Chain struct {
 	topic     string
 	known     bool
 	unwrapped bool
+	topicRead bool // a translator asked for the topic: Env.TopicGuard applies
 }
 
 // Scope is rules.ScopeSource or rules.ScopeSink: whether the chain runs in
@@ -327,7 +339,28 @@ func (c *Chain) Capability(role string) Capability {
 // pipeline (without the braces), and false when the connector rules left it
 // unset or it cannot be read as one pipeline. A translator that reads the
 // topic must refuse when it is unknown.
-func (c *Chain) Topic() (string, bool) { return c.topic, c.known }
+func (c *Chain) Topic() (string, bool) {
+	c.topicRead = true
+	return c.topic, c.known
+}
+
+// TopicRefusal is the refusal of an SMT that reads or writes the topic when
+// Topic reports it unknown: Env.TopicUndefined says why.
+func (c *Chain) TopicRefusal() *Refusal {
+	why := c.env.TopicUndefined
+	if why == "" {
+		why = "The topic of the records this chain sees is not defined for this connector."
+	}
+	return &Refusal{
+		Code:   kcmigrate.CodeSMTUnsupported.Reason(),
+		Reason: why + " An SMT that reads or rewrites the topic cannot be translated without it.",
+		Fix:    "Keep this connector on Kafka Connect, or remove the transform if the destination's own naming is acceptable.",
+	}
+}
+
+// MirrorMetadata reports whether the Kafka source runs with
+// emitMirrorMetadata (Env.SourceMirror).
+func (c *Chain) MirrorMetadata() bool { return c.env.SourceMirror }
 
 // SetTopic replaces the topic expression for the transforms after this
 // one, as RegexRouter does. It takes effect only if the translator's result
@@ -384,7 +417,7 @@ func FieldPresent(s Side, name string) string {
 	if s.Field() == "" {
 		return ""
 	}
-	return `and (eq (printf "%T" ` + s.Field() + `) "opencdc.StructuredData") (hasKey ` + s.Field() + ` ` + strconv.Quote(name) + `)`
+	return `and (eq (printf "%T" ` + s.Field() + `) "opencdc.StructuredData") (hasKey ` + s.Field() + ` ` + Lit(name) + `)`
 }
 
 // FailRecord returns an error processor that fails every record matching
@@ -404,7 +437,7 @@ func FieldPresent(s Side, name string) string {
 func FailRecord(cond, message string) Processor {
 	return Processor{Plugin: "error", Condition: cond, Settings: map[string]string{
 		"code":    RecordRejectedCode,
-		"message": strings.ReplaceAll(strings.ReplaceAll(message, "{{", "{ {"), "}}", "} }"),
+		"message": TemplateText(message),
 	}}
 }
 
@@ -416,14 +449,15 @@ const RecordRejectedCode = "smt.record_rejected"
 
 // RegexRoute returns the topic pipeline of a RegexRouter over the topic
 // pipeline t: when the whole topic matches the pattern, the first match
-// from the start is replaced, as Kafka Connect's matches() then
-// replaceFirst() does (a|ab on ab replaces a, giving Xb); otherwise the topic
+// from the start is replaced, as Kafka Connect's matches() then replaceFirst()
+// does (a|ab on ab replaces a, giving Xb); otherwise the topic
 // is kept. Anchoring only at the start makes RE2's leftmost-first match the
 // one Java's replaceFirst finds. pattern and replacement must already be
-// translated to RE2 and Go's expansion syntax, and contain no backtick;
-// they are written as raw strings, since "\d" is a template parse error.
+// translated to RE2 and Go's expansion syntax; they are written as template
+// string literals by Lit, the one place a config value becomes template
+// source, so no value can end its literal and add template code.
 func RegexRoute(pattern, replacement, t string) string {
-	return "ternary (regexReplaceAll `^(?:" + pattern + ")` (" + t + ") `" + replacement + "`) (" + t + ") (regexMatch `^(?:" + pattern + ")$` (" + t + "))"
+	return "ternary (regexReplaceAll " + Lit("^(?:"+pattern+")") + " (" + t + ") " + Lit(replacement) + ") (" + t + ") (regexMatch " + Lit("^(?:"+pattern+")$") + " (" + t + "))"
 }
 
 // Not negates a condition pipeline.
@@ -465,7 +499,7 @@ func TopicPipeline(setting string) (string, bool) {
 	case s == "":
 		return "", false
 	case !strings.Contains(s, "{{") && !strings.Contains(s, "}}"):
-		return strconv.Quote(s), true // Go template string literals are Go string literals
+		return Lit(s), true
 	case strings.HasPrefix(s, "{{") && strings.HasSuffix(s, "}}") && strings.Count(s, "{{") == 1 && strings.Count(s, "}}") == 1:
 		inner := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(s, "{{"), "}}"))
 		if inner == "" || strings.HasPrefix(inner, "-") || strings.HasSuffix(inner, "-") {

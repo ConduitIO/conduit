@@ -187,7 +187,7 @@
             "pointer": "/config/transforms"
           },
           "code": "kc.smt_class_unverified",
-          "reason": "The transform chain is not translated, so no processor of it is written: transform route: Kafka Connect's transform behaviour is not verified for this connector (source plugin mysql). Even a transform that reshapes nothing, such as a Filter or a predicate, rests on premises about the records that are verified only for the Debezium Postgres source, the Kafka sink and the Kafka mirror source. This transform also has no translation: This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it.",
+          "reason": "The transform chain is not translated, so no processor of it is written: transform route: Kafka Connect's transform behaviour is not verified for this connector (source plugin mysql). Even a transform that reshapes nothing, such as a Filter or a predicate, rests on premises about the records that are verified only for the Debezium Postgres source, the Kafka sink and the Kafka mirror source.",
           "fix": "Make every transform of the chain translatable (see the entries of each), or keep this connector on Kafka Connect. With --accept-gaps the pipeline runs without any of the chain's transforms.",
           "blocking": true
         },
@@ -199,7 +199,7 @@
             "pointer": "/config/transforms.route.type"
           },
           "code": "kc.smt_class_unverified",
-          "reason": "Kafka Connect's transform behaviour is not verified for this connector (source plugin mysql). Even a transform that reshapes nothing, such as a Filter or a predicate, rests on premises about the records that are verified only for the Debezium Postgres source, the Kafka sink and the Kafka mirror source. This transform also has no translation: This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it.",
+          "reason": "Kafka Connect's transform behaviour is not verified for this connector (source plugin mysql). Even a transform that reshapes nothing, such as a Filter or a predicate, rests on premises about the records that are verified only for the Debezium Postgres source, the Kafka sink and the Kafka mirror source.",
           "fix": "Keep this connector on Kafka Connect until its class has a verified oracle suite, or run the pipeline without the chain with --accept-gaps and --accept-gap-code kc.smt_class_unverified.",
           "blocking": true
         },
@@ -211,7 +211,7 @@
             "pointer": "/config/transforms.route.regex"
           },
           "code": "kc.smt_class_unverified",
-          "reason": "Part of the transform route (org.apache.kafka.connect.transforms.RegexRouter), which is not translated. Kafka Connect's transform behaviour is not verified for this connector (source plugin mysql). Even a transform that reshapes nothing, such as a Filter or a predicate, rests on premises about the records that are verified only for the Debezium Postgres source, the Kafka sink and the Kafka mirror source. This transform also has no translation: This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it.",
+          "reason": "Part of the transform route (org.apache.kafka.connect.transforms.RegexRouter), which is not translated. Kafka Connect's transform behaviour is not verified for this connector (source plugin mysql). Even a transform that reshapes nothing, such as a Filter or a predicate, rests on premises about the records that are verified only for the Debezium Postgres source, the Kafka sink and the Kafka mirror source.",
           "fix": "Keep this connector on Kafka Connect until its class has a verified oracle suite, or run the pipeline without the chain with --accept-gaps and --accept-gap-code kc.smt_class_unverified.",
           "blocking": true
         },
@@ -223,7 +223,7 @@
             "pointer": "/config/transforms.route.replacement"
           },
           "code": "kc.smt_class_unverified",
-          "reason": "Part of the transform route (org.apache.kafka.connect.transforms.RegexRouter), which is not translated. Kafka Connect's transform behaviour is not verified for this connector (source plugin mysql). Even a transform that reshapes nothing, such as a Filter or a predicate, rests on premises about the records that are verified only for the Debezium Postgres source, the Kafka sink and the Kafka mirror source. This transform also has no translation: This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it.",
+          "reason": "Part of the transform route (org.apache.kafka.connect.transforms.RegexRouter), which is not translated. Kafka Connect's transform behaviour is not verified for this connector (source plugin mysql). Even a transform that reshapes nothing, such as a Filter or a predicate, rests on premises about the records that are verified only for the Debezium Postgres source, the Kafka sink and the Kafka mirror source.",
           "fix": "Keep this connector on Kafka Connect until its class has a verified oracle suite, or run the pipeline without the chain with --accept-gaps and --accept-gap-code kc.smt_class_unverified.",
           "blocking": true
         }

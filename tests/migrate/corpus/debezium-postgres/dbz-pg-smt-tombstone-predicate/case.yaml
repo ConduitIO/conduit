@@ -1,0 +1,27 @@
+schemaVersion: 1
+id: dbz-pg-smt-tombstone-predicate
+family: debezium-postgres
+description: >-
+  A Filter that drops tombstones, on a Debezium source. RecordIsTombstone is refused: what it matches depends on whether an unwrap transform ran before it and on that transform's delete mode, and no committed oracle case applies it to a real Debezium envelope before an unwrap point. The Filter is refused with it, and no processor is written.
+provenance:
+  source: synthetic
+  ref: written for the SMT translators B4a (design 20261110-kafka-connect-smt-pack.md, drift check A-5)
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {debezium: "3.7.0.Final", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  notes: [kc.output_shape_differs]
+  entries:
+    - {key: transforms, status: unsupported, blocking: true, code: kc.smt_unsupported}
+    - {key: transforms.dropTombstones.type, status: unsupported, blocking: true, code: kc.smt_unsupported}
+    - {key: predicates, status: unsupported, blocking: true, code: kc.smt_unsupported}
+    - {key: predicates.isTombstone.type, status: unsupported, blocking: true, code: kc.smt_unsupported}
+covers:
+  - class: io.debezium.connector.postgresql.PostgresConnector
+    keys: [database.hostname, table.include.list, topic.prefix]
+emits:
+  - {plugin: builtin:postgres, role: source}
+  - {plugin: builtin:kafka, role: destination}
+run: {tier: offline}

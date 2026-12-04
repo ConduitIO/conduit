@@ -2,6 +2,34 @@
 
 Design: `docs/design-documents/20261110-kafka-connect-smt-pack.md` (A2, A3, A5, A7 and A11).
 
+## What is translated
+
+Only transforms that `migrate` can reproduce exactly are translated, and only on the connector classes whose Kafka
+Connect behaviour is verified (the Debezium Postgres source, the Kafka sink and the Kafka mirror source). Each one ships
+with a Kafka Connect oracle case that it diffs clean against.
+
+| Transform | Becomes | Where | Refused when |
+| --- | --- | --- | --- |
+| `Filter` | a `filter` processor, with the predicate as its condition | every verified class | it has a `$Key` or `$Value` suffix (Kafka Connect has no such class) |
+| `TopicNameMatches` | a condition that matches the whole topic | Debezium Postgres (topic `<topic.prefix>.<schema>.<table>`), S3 sink (the Kafka topic) | the pattern uses a construct Java and Go read differently (lookaround, backreferences, possessive quantifiers, `\p{...}`, non-ASCII), or the topic is unknown |
+| `HasHeaderKey` | a condition on the `kafka.header.<name>` metadata the Kafka source writes | S3 sink | a source chain, mirror mode, a header name that is not printable ASCII |
+| `RegexRouter` | the Kafka destination's `topic` template | Debezium Postgres | the regex or replacement is outside the Java/Go subset, the topic is unknown, or the destination has no topic setting (the S3 destination has none) |
+| `RecordIsTombstone` | nothing yet | none | always: a Debezium tombstone depends on the unwrap SMTs, which are not translated yet, and a Kafka source cannot tell a null value from an empty one |
+
+The Debezium Postgres topic is known only when `table.include.list` lists tables of one schema, `topic.prefix` is a plain
+name, and `topic.delimiter` and `topic.naming.strategy` are not set. A chain that reads the topic then starts with an
+error processor, `smt-topic-guard`.
+
+### `smt-topic-guard` fails a record
+
+Symptom: the pipeline stops or retries a record with the error "The record's opencdc.collection is not the bare name of a
+table in the tables setting". Diagnosis: the record's `opencdc.collection` is `<schema>.<table>`. The Postgres source
+writes that for a table outside the `tables` setting that a wider publication streams (a publication of the same name that
+already existed), or for a table renamed while the pipeline ran. Kafka Connect would not have captured the table, and the
+topic it would have written is unknown, so the record is not written anywhere. Remediation: narrow the publication to the
+listed tables (or set `logrepl.publicationName` to a new name so Conduit creates its own), or finish the rename and
+restart the pipeline.
+
 ## Symptom
 
 `conduit migrate kafka-connect` exits 2, the pipeline is written `stopped`, and the report has blocking entries with one

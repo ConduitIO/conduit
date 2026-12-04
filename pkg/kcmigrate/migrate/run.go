@@ -761,15 +761,15 @@ func (ct chainTranslator) env(plan *emit.Plan, path string, offset int, ds, work
 		env.SchemaMode, env.KeyShape, env.ValueShape = true, smt.ShapeStructured, smt.ShapeStructured
 		env.Supported = true
 		env.ConverterDefault = converterDefault(ds, worker)
-		// The topic is undefined. builtin:postgres v0.21.1 gives snapshot and
-		// CDC records of a configured table the same opencdc.collection, the
-		// bare tables entry (table.include.list translates to bare names with
-		// search_path set to their schema), and names a table outside tables in
-		// a reused publication <schema>.<table>. Neither is the Kafka Connect
-		// topic <topic.prefix>.<schema>.<table>, which needs the schema, and no
-		// topic expression carries it yet (SMT pack design, "Topic expression").
-		// Topic-reading SMTs refuse until B4 defines it.
-		env.Topic = ""
+		// The topic is <topic.prefix>.<schema>.<table>. builtin:postgres gives
+		// snapshot and CDC records of a configured table the same
+		// opencdc.collection, the bare tables entry (table.include.list
+		// translates to bare names with search_path set to their schema, which
+		// the plan keeps), and names any other table <schema>.<table>; the
+		// topic guard fails such a record when a transform reads the topic
+		// (postgresTopic). Undefined when the schema or prefix is unknown.
+		env.Topic, env.TopicUndefined, env.TopicGuard = postgresTopic(plan, ds)
+		env.TopicGuardMessage = postgresTopicGuardMessage
 	case sink && env.Source == kafkaPlugin:
 		// A sink's SMTs run after its converter: they see bytes only with
 		// ByteArrayConverter (a Struct, map or String with any other), and
@@ -778,6 +778,7 @@ func (ct chainTranslator) env(plan *emit.Plan, path string, offset int, ds, work
 		env.KeyShape, env.ValueShape = keyConv.sinkShape(), valueConv.sinkShape()
 		env.Topic = collectionTopic
 		env.Supported = true
+		env.SourceMirror = sourceMirror(plan)
 	case source && env.Source == kafkaPlugin:
 		// A source's SMTs run before its converter, over what the connector
 		// produced: MirrorMaker's records are the replicated bytes.
@@ -788,8 +789,16 @@ func (ct chainTranslator) env(plan *emit.Plan, path string, offset int, ds, work
 		// undefined in this version, so topic-reading and -writing SMTs
 		// refuse (design decision 20).
 		env.Topic = ""
+		env.TopicUndefined = "MirrorMaker's transforms see the remote topic name after the replication policy, not the name the Kafka source records, so the topic is not defined for a mirror (v0.23, design decision 20)."
+		env.SourceMirror = sourceMirror(plan)
 	}
 	return env
+}
+
+// sourceMirror reports whether the Kafka source runs with emitMirrorMetadata.
+func sourceMirror(plan *emit.Plan) bool {
+	v, ok := plan.Setting(emit.SideSource, "emitMirrorMetadata")
+	return ok && strings.EqualFold(strings.TrimSpace(v), "true")
 }
 
 // debeziumEnabledSetting is the Postgres source setting of the

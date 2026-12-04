@@ -44,9 +44,27 @@ type Env struct {
 	Scope string
 	// Source and Destination are the pipeline's plugins.
 	Source, Destination string
-	// Topic is the topic setting the connector rules wrote, as a template
-	// (see TopicPipeline); empty when they left it unset.
+	// Topic is the topic the connector's records have where the chain
+	// starts, as a template (see TopicPipeline): the Kafka source's
+	// opencdc.collection on a sink chain, <topic.prefix>.<schema>.<table> on
+	// a Debezium Postgres chain. Empty when it is undefined.
 	Topic string
+	// TopicUndefined says why Topic is empty, for the refusal of an SMT that
+	// reads or writes the topic (Chain.TopicRefusal).
+	TopicUndefined string
+	// TopicGuard, when set, is a condition pipeline that is true for a record
+	// whose topic the Topic template does not describe (a Postgres record of a
+	// table outside table.include.list: its opencdc.collection is
+	// <schema>.<table>, not the bare name the template prefixes). A chain
+	// whose translators read the topic starts with an error processor on it
+	// (TopicGuardMessage), so such a record fails instead of reaching a topic
+	// Kafka Connect never wrote it to.
+	TopicGuard, TopicGuardMessage string
+	// SourceMirror is true when the Kafka source runs with
+	// emitMirrorMetadata: it then leaves out the kafka.header.<name> entry of a
+	// header that is not valid UTF-8, so a header-reading predicate cannot be
+	// translated.
+	SourceMirror bool
 	// ProcessorPath is the JSON pointer of the processors list the chain's
 	// processors are appended to, and ProcessorOffset the number of
 	// processors already on it.
@@ -198,6 +216,13 @@ type link struct {
 	refusedAt int   // decision the refusal is reported on; -1 for the transforms key
 	unknown   []int // options the translator did not claim
 	procs     []Processor
+	// predCond and predReads are the condition of the link's predicate,
+	// translated at the link's own position: a predicate that reads the topic
+	// (TopicNameMatches) or the chain position (RecordIsTombstone) means
+	// something else after a RegexRouter or an unwrap point, so a predicate
+	// that several transforms name is translated once per user.
+	predCond  string
+	predReads []Path
 	reason    string
 	reads     []Path
 	writes    []Path
@@ -216,7 +241,9 @@ type predState struct {
 	refusedAt int
 	unknown   []int
 	used      []string // aliases of the transforms that name it, in chain order
-	done      bool
+	// fixed is set for a predicate refused before any translator runs (a
+	// nested alias): its refusal does not depend on the position of its users.
+	fixed bool
 }
 
 func (a *applier) run() error {
@@ -364,7 +391,7 @@ func (a *applier) groupPredicates(pkeys []int, listRead bool) {
 		if others := nested[al]; len(others) > 0 {
 			why := nestedReason(keyPredicates, al, others)
 			a.predErrs = append(a.predErrs, strings.TrimSuffix(why, "."))
-			p.done, p.refusedAt = true, p.typeKey
+			p.fixed, p.refusedAt = true, p.typeKey
 			p.refusal = &Refusal{Code: kcmigrate.CodeSMTUnsupported.Reason(), Reason: why, Fix: "Rename the predicates so that no alias is a dotted prefix of another, then re-run."}
 		}
 	}
@@ -588,9 +615,7 @@ func (a *applier) translate(l *link) error {
 		return nil
 	}
 	if a.env.DebeziumOutput {
-		before, _ := a.chain.Topic()
-		after, _ := c.Topic()
-		if changesRecord(res, before != after) {
+		if changesRecord(res, a.chain.topic != c.topic) {
 			l.refuse(debeziumOutputRefusal(), l.typeKey)
 			return nil
 		}
@@ -609,7 +634,7 @@ func (a *applier) translate(l *link) error {
 	}
 	l.procs, l.reason, l.reads, l.writes = res.Processors, res.Reason, res.Reads, res.Writes
 	if res.UsesPredicate {
-		l.reads = append(l.reads, a.preds[t.Predicate].reads...)
+		l.reads = append(l.reads, l.predReads...)
 	}
 	a.chain = c
 	return nil
@@ -819,8 +844,9 @@ func keysOf(ds []rules.Decision, idx []int) string {
 	return strings.Join(ks, ", ")
 }
 
-// usePredicate translates the predicate l names (once per predicate) and
-// returns a refusal for l if it cannot be used.
+// usePredicate translates the predicate l names, at l's position in the
+// chain, and returns a refusal for l if it cannot be used. The predicate's
+// own entries keep the first refusal any of its users met.
 func (a *applier) usePredicate(l *link) (*Refusal, error) {
 	name := javaTrim(a.ds[l.predKey].KV.Value.Reveal())
 	l.smt.Predicate = name
@@ -839,19 +865,26 @@ func (a *applier) usePredicate(l *link) (*Refusal, error) {
 			Fix:    "Define the predicate in predicates, or remove transforms." + l.alias + ".predicate, then re-run.",
 		}, nil
 	}
-	if !p.done {
-		p.done = true
+	use := p.refusal // this user's verdict; p.refusal also keeps an earlier user's
+	if !p.fixed {
+		prev, prevAt, prevUnknown := p.refusal, p.refusedAt, p.unknown
+		p.refusal, p.refusedAt, p.unknown, p.cond, p.reads = nil, -1, nil, "", nil
 		if err := a.translatePredicate(p); err != nil {
 			return nil, err
 		}
+		use = p.refusal
+		if use == nil && prev != nil {
+			p.refusal, p.refusedAt, p.unknown = prev, prevAt, prevUnknown
+		}
 	}
-	if p.refusal != nil {
+	if use != nil {
 		return &Refusal{
 			Code:   kcmigrate.CodeSMTUnsupported.Reason(),
-			Reason: fmt.Sprintf("Its predicate %q is not translated. %s", name, p.refusal.Reason),
-			Fix:    p.refusal.Fix,
+			Reason: fmt.Sprintf("Its predicate %q is not translated. %s", name, use.Reason),
+			Fix:    use.Fix,
 		}, nil
 	}
+	l.predCond, l.predReads = p.cond, p.reads
 	l.smt.PredicateCondition = p.cond
 	if l.smt.Negate {
 		l.smt.PredicateCondition = Not(p.cond)
@@ -889,6 +922,9 @@ func (a *applier) translatePredicate(p *predState) error {
 	}
 	c := a.chain
 	res, err := tr(&c, p.pred)
+	if c.topicRead {
+		a.chain.topicRead = true // the guard is needed whichever way this user is decided; a refused chain emits nothing
+	}
 	switch {
 	case err != nil:
 		return cerrors.Errorf("predicate %s (%s): %w", p.alias, class, err)
@@ -947,10 +983,14 @@ func (a *applier) emit() {
 		return id
 	}
 	excluded := map[Side]map[string]bool{} // side -> conditions a schema exclude already ran under
+	if a.env.TopicGuard != "" && a.chain.topicRead {
+		g := FailRecord(a.env.TopicGuard, a.env.TopicGuardMessage)
+		a.append(Emitted{ID: uniq(processorIDPrefix + "topic-guard"), Plugin: g.Plugin, Condition: Template(g.Condition), Settings: g.Settings})
+	}
 	for _, l := range a.links {
 		var pred string
 		if l.smt.Predicate != "" {
-			pred = a.preds[l.smt.Predicate].cond
+			pred = l.predCond
 			if l.smt.Negate {
 				pred = Not(pred)
 			}
@@ -974,7 +1014,7 @@ func (a *applier) emit() {
 			l.emitted = append(l.emitted, a.append(Emitted{ID: uniq(id), Plugin: p.Plugin, Condition: cond, Settings: p.Settings}))
 		}
 	}
-	if topic, known := a.chain.Topic(); known {
+	if topic, known := a.chain.topic, a.chain.known; known {
 		if start, _ := TopicPipeline(a.env.Topic); topic != start {
 			a.out.Topic, a.out.TopicChanged = Template(topic), true
 		}
@@ -1062,11 +1102,15 @@ func (a *applier) chainTranslatedReason() string {
 	return fmt.Sprintf("The chain %s is translated to %d processor(s) on the %s connector, in transforms order.", strings.Join(a.aliases, ", "), n, side)
 }
 
+// firstPath is the path of the first processor an SMT of the chain became
+// (not the topic guard, which belongs to no SMT).
 func (a *applier) firstPath() string {
-	if len(a.out.Processors) == 0 {
-		return ""
+	for _, l := range a.links {
+		if len(l.emitted) > 0 {
+			return a.out.Processors[l.emitted[0]].Path
+		}
 	}
-	return a.out.Processors[0].Path
+	return ""
 }
 
 func (a *applier) decideLink(l *link, ok bool, refused []string, chainFix string) {
