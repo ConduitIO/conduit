@@ -99,6 +99,11 @@ const (
 `
 )
 
+// setSSN is a field.set on the ssn with the given value, quoted for YAML.
+func setSSN(value string) string {
+	return "      - id: mask-ssn\n        plugin: \"builtin:field.set\"\n        settings:\n          field: \".Payload.After.ssn\"\n          value: '" + value + "'\n"
+}
+
 // excludeFields is a field.exclude processor over the given fields.
 func excludeFields(fields string) string {
 	return "      - id: drop\n        plugin: \"builtin:field.exclude\"\n        settings:\n          fields: \"" + fields + "\"\n"
@@ -160,6 +165,22 @@ func TestMentionedSensitiveNouns(t *testing.T) {
 		{"include the api key and the access token", []string{nounAPIKey, nounToken}},
 		{"include the birthdate and the cc", []string{nounDOB, nounCard}},
 		{"include the e-mail and the mailing addresses", []string{nounEmail, nounAddress}},
+		// The widened table: plural, snake_case and camelCase forms.
+		{"include the passport and passports", []string{nounPassport}},
+		{"include the driver's license and the drivers_license", []string{nounLicense}},
+		{"include the license number", []string{nounLicense}},
+		{"include the driverLicense and licenceNumber", []string{nounLicense}},
+		{"include the national ID and the nationalId", []string{nounNationalID}},
+		{"include the SIN and the NINO", []string{nounNationalID}},
+		{"include the routing number and routingNumber", []string{nounRouting}},
+		{"include the tax ID, the taxId, the EIN and the ITIN", []string{nounTaxID}},
+		{"include the medical history and the health_status", []string{nounHealth}},
+		{"include the diagnosis and the diagnoses", []string{nounHealth}},
+		{"include the biometric template and the fingerprints", []string{nounBiometric}},
+		{"include the private key and the privateKeys", []string{nounPrivateKey}},
+		{"include the client secret and clientSecret", []string{nounSecret}},
+		{"include the security answer and securityAnswers", []string{nounSecurityAnswer}},
+		{"include the birthday", []string{nounDOB}},
 		// No sensitive noun.
 		{"read from postgres and write new rows to s3 as json", nil},
 		{"remove duplicates before writing to s3", nil},
@@ -246,6 +267,22 @@ func TestGenerate_SensitiveFloor(t *testing.T) {
 		{"redact pii, exclude on a sensitive field", copyTo + "redact pii", sensitivePipeline(excludeSSN), true},
 		{"redact pii, only a filter", copyTo + "redact pii", sensitivePipeline(onlyFilter), false},
 		{"anonymize, field.exclude", "anonymize customer records from postgres to s3", sensitivePipeline(excludeSSN), true},
+		// field.set counts only when its value masks.
+		{"mask ssn, constant literal", copyTo + "include the ssn", sensitivePipeline(setSSN("***")), true},
+		{"mask ssn, identity template", copyTo + "mask the ssn", sensitivePipeline(setSSN("{{ .Payload.After.ssn }}")), false},
+		{"mask ssn, identity template, odd spacing", copyTo + "mask the ssn", sensitivePipeline(setSSN("{{.Payload.After.ssn}}")), false},
+		{"mask ssn, template copying another sensitive field", copyTo + "mask the ssn", sensitivePipeline(setSSN("{{ .Payload.After.email }}")), false},
+		{"mask ssn, template inside a literal", copyTo + "mask the ssn", sensitivePipeline(setSSN("xxx-{{ .Payload.After.user_ssn }}")), false},
+		{"mask ssn, index reaches any field", copyTo + "mask the ssn", sensitivePipeline(setSSN(`{{ index .Payload.After "s" }}`)), false},
+		{"mask ssn, whole record", copyTo + "mask the ssn", sensitivePipeline(setSSN("{{ .Payload.After }}")), false},
+		{"mask ssn, bare dot", copyTo + "mask the ssn", sensitivePipeline(setSSN("{{ . }}")), false},
+		{"mask ssn, template on a non-sensitive field", copyTo + "include the ssn", sensitivePipeline(setSSN("{{ .Payload.After.id }}")), true},
+		{"field.exclude always counts", copyTo + "mask the ssn", sensitivePipeline(excludeSSN), true},
+		// The widened table, through the whole path.
+		{"passport, no processor", copyTo + "drop the passport numbers", sensitivePipeline(""), false},
+		{"passport, exclude", copyTo + "drop the passport", sensitivePipeline(excludeFields(".Payload.After.passport_number")), true},
+		{"tax id, exclude on taxId", copyTo + "remove the tax id", sensitivePipeline(excludeFields(".Payload.After.taxId")), true},
+		{"diagnosis, no processor", copyTo + "keep the diagnosis", sensitivePipeline(""), false},
 		// No noun: untouched.
 		{"no noun, no processor", "copy postgres customers to s3", sensitivePipeline(""), true},
 		{"no noun, filter", "copy postgres customers to s3 but drop test events", sensitivePipeline(onlyFilter), true},

@@ -16,6 +16,7 @@ package generate
 
 import (
 	"context"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode"
@@ -41,8 +42,10 @@ import (
 // mentions a sensitive noun, generation fails with
 // generate.sensitive_intent_unverified unless, for every such noun, either:
 //
-//	(a) the generated pipeline has an unconditional field.exclude or
-//	    field.set processor whose configured field names that noun; or
+//	(a) the generated pipeline has an unconditional field.exclude, or a
+//	    field.set whose value is a constant literal or a template that reads
+//	    no sensitive field (masksWithValue), whose configured field names
+//	    that noun; or
 //	(b) the caller passed Input.AllowSensitivePassthrough
 //	    (--allow-sensitive-passthrough), which says in its own name that the
 //	    sensitive fields flow through unmodified.
@@ -61,19 +64,28 @@ import (
 // Canonical sensitive nouns. mentionedSensitiveNouns returns these, the
 // --json intent block reports them, and the field match compares them.
 const (
-	nounSSN        = "ssn"
-	nounEmail      = "email"
-	nounPassword   = "password"
-	nounPhone      = "phone"
-	nounCard       = "card"
-	nounDOB        = "dob"
-	nounAddress    = "address"
-	nounIBAN       = "iban"
-	nounAccount    = "account"
-	nounToken      = "token"
-	nounAPIKey     = "apikey"
-	nounSecret     = "secret"
-	nounCredential = "credential"
+	nounSSN            = "ssn"
+	nounEmail          = "email"
+	nounPassword       = "password"
+	nounPhone          = "phone"
+	nounCard           = "card"
+	nounDOB            = "dob"
+	nounAddress        = "address"
+	nounIBAN           = "iban"
+	nounAccount        = "account"
+	nounToken          = "token"
+	nounAPIKey         = "apikey"
+	nounSecret         = "secret"
+	nounCredential     = "credential"
+	nounPassport       = "passport"
+	nounLicense        = "license"
+	nounNationalID     = "nationalid"
+	nounRouting        = "routing"
+	nounTaxID          = "taxid"
+	nounHealth         = "health"
+	nounBiometric      = "biometric"
+	nounPrivateKey     = "privatekey"
+	nounSecurityAnswer = "securityanswer"
 )
 
 // sensitivePhrase is a run of words (singular, lowercase) that names noun.
@@ -101,8 +113,18 @@ var sensitiveNounTable = []struct {
 	{nounAccount, "account number, accountnumber, bank account"},
 	{nounToken, "token"},
 	{nounAPIKey, "api key, apikey"},
-	{nounSecret, "secret"},
+	{nounSecret, "secret, client secret, clientsecret"},
 	{nounCredential, "credential"},
+	{nounPassport, "passport"},
+	{nounLicense, "driver license, driver s license, drivers license, driving license, driverslicense, license number, licence number, licensenumber"},
+	{nounNationalID, "national id, national identifier, national identification, nationalid, sin, nino, social insurance, national insurance"},
+	{nounRouting, "routing number, routingnumber, routing no"},
+	{nounTaxID, "tax id, taxid, tax identification, taxpayer id, ein, itin"},
+	// Health words are matched after singular(): "diagnosis" reads "diagnosi".
+	{nounHealth, "medical, health, diagnosi, diagnose, prescription"},
+	{nounBiometric, "biometric, fingerprint, faceprint"},
+	{nounPrivateKey, "private key, privatekey"},
+	{nounSecurityAnswer, "security answer, security question, securityanswer"},
 	{nounPII, "pii, personal data, personal information"},
 }
 
@@ -275,8 +297,14 @@ func nounCovered(n string, covered []string) bool {
 func coveredNouns(procs []config.Processor) []string {
 	var out []string
 	for _, p := range procs {
-		key, ok := maskingProcessors[builtinProcessorName(p.Plugin)]
+		name := builtinProcessorName(p.Plugin)
+		key, ok := maskingProcessors[name]
 		if !ok || strings.TrimSpace(p.Condition) != "" {
+			continue
+		}
+		// field.exclude always removes the field. field.set masks it only if
+		// the value does not carry the sensitive data back in.
+		if name == procFieldSet && !masksWithValue(p.Settings["value"]) {
 			continue
 		}
 		for _, n := range sensitiveNounsInField(p.Settings[key]) {
@@ -286,6 +314,48 @@ func coveredNouns(procs []config.Processor) []string {
 		}
 	}
 	return out
+}
+
+// templateAction matches one {{ ... }} action in a field.set value.
+var templateAction = regexp.MustCompile(`\{\{(.*?)\}\}`)
+
+// fieldReference matches a field reference such as .Payload.After.ssn.
+var fieldReference = regexp.MustCompile(`\.[A-Za-z_][A-Za-z0-9_.]*`)
+
+// wholeRecordRefs are references that can carry any field, including the
+// protected one: a template that reads them is not known to mask anything.
+var wholeRecordRefs = []string{".payload", ".payload.after", ".payload.before", ".key", ".metadata", ".position", ".operation"}
+
+// masksWithValue reports whether a field.set value overwrites the field
+// without carrying sensitive data back in. A constant literal ("***") does.
+// A template does only if it reads no sensitive field and no whole-record
+// reference, and uses neither index nor a bare dot, which can reach any field
+// by name or by position. "{{ .Payload.After.ssn }}" sets the field to
+// itself and masks nothing; neither does a template copying another
+// sensitive field.
+func masksWithValue(value string) bool {
+	actions := templateAction.FindAllStringSubmatch(value, -1)
+	if len(actions) == 0 {
+		return true
+	}
+	if len(sensitiveNounsInField(value)) > 0 {
+		return false
+	}
+	for _, a := range actions {
+		body := a[1]
+		for _, tok := range strings.Fields(body) {
+			switch strings.Trim(tok, "()|") {
+			case ".", "index", "slice", "call", "get", "printf", "with", "range":
+				return false
+			}
+		}
+		for _, ref := range fieldReference.FindAllString(body, -1) {
+			if slices.Contains(wholeRecordRefs, strings.ToLower(strings.TrimRight(ref, "."))) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // sensitiveNounsInField is sensitiveNouns for a configured field path. It

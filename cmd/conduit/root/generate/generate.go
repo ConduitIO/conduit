@@ -126,13 +126,15 @@ valid pipeline, reports what was wrong.
 
 A request that mentions sensitive data is held to a floor that fails closed. The words that count
 are ssn, social security, email, password (passwd, pwd), phone, credit card or card number, dob or
-date of birth, address, iban, account number, token, api key, secret, credential and pii, in plural,
-snake_case and camelCase forms (user_password, customerEmail). The check looks at those nouns, not at
+date of birth, address, iban, account number, token, api key, secret, credential, pii, passport,
+driver license, national id, routing number, tax id, health or medical terms, biometric data, private
+key and security answer, in plural, snake_case and camelCase forms (user_password, customerEmail). The check looks at those nouns, not at
 the verb: "remove the ssn", "keep everything except the password" and "copy users including emails"
 are all held to it. The command fails with generate.sensitive_intent_unverified and writes nothing
 unless, for every such noun, either:
-  - the pipeline has a field.exclude or field.set processor, with no condition, whose configured
-    field names that noun (a standalone processor or a script never counts, because its name proves
+  - the pipeline has a field.exclude processor, or a field.set whose value is a constant (such as
+    "***") rather than a template that reads the field, with no condition, whose configured field
+    names that noun (a standalone processor or a script never counts, because its name proves
     nothing about which field it touches); or
   - you pass --allow-sensitive-passthrough, which says that those fields flow through unmodified.
 With --json, a failure is the error envelope (code, message, suggestion) and a success reports

@@ -704,8 +704,10 @@ The floor is now keyed on the **noun** and fails closed. If the request mentions
 (plural, snake_case and camelCase forms included, e.g. `user_password`, `customerEmail`), generation
 fails with `generate.sensitive_intent_unverified` unless, for every such noun:
 
-- **(a)** the pipeline has a `field.exclude` or `field.set` processor with no `condition` whose
-  configured field (`fields` / `field`) names that noun; or
+- **(a)** the pipeline has a `field.exclude` processor, or a `field.set` whose `value` is a constant
+  literal (not a template that reads the field, another sensitive field, a whole-record reference,
+  `index` or a bare dot), with no `condition`, whose configured field (`fields` / `field`) names that
+  noun; or
 - **(b)** the caller passed `--allow-sensitive-passthrough`, which says in its own name that the
   sensitive fields flow through unmodified. `--json` then reports `intent.sensitivePassthrough: true`
   and the human output prints a warning.
