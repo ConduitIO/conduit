@@ -16,4 +16,4 @@ pipelines:
         type: destination
         plugin: builtin:postgres
         settings:
-          url: postgres://app:${KC_SINK_DOTTED_CONNECTION_PASSWORD}@postgres.internal.example:5432/shop
+          url: ${KC_SINK_DOTTED_DESTINATION_URL}

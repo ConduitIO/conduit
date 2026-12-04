@@ -73,9 +73,9 @@
           },
           "target": {
             "configPath": "/pipelines/0/connectors/0/settings/url",
-            "env": "KC_JDBC_SRC_CONFIG_PROVIDER_CONNECTION_USER"
+            "env": "KC_JDBC_SRC_CONFIG_PROVIDER_SOURCE_URL"
           },
-          "reason": "Becomes the user of the source's connection string. The value was the config-provider reference ${file:/etc/kafka-connect/db.properties:user}; populate KC_JDBC_SRC_CONFIG_PROVIDER_CONNECTION_USER from it.",
+          "reason": "Becomes the user of the source's connection string. The value was the config-provider reference ${file:/etc/kafka-connect/db.properties:user}; its value goes into the variable KC_JDBC_SRC_CONFIG_PROVIDER_SOURCE_URL, which holds the whole url (see secrets.env.template).",
           "blocking": false,
           "secret": true
         },
@@ -88,9 +88,9 @@
           },
           "target": {
             "configPath": "/pipelines/0/connectors/0/settings/url",
-            "env": "KC_JDBC_SRC_CONFIG_PROVIDER_CONNECTION_PASSWORD"
+            "env": "KC_JDBC_SRC_CONFIG_PROVIDER_SOURCE_URL"
           },
-          "reason": "Becomes the password of the source's connection string, as a variable. The variable's value is substituted into the connection string as written, so it must not contain @ : / ? # % or whitespace. The value was the config-provider reference ${file:/etc/kafka-connect/db.properties:password}; populate KC_JDBC_SRC_CONFIG_PROVIDER_CONNECTION_PASSWORD from it.",
+          "reason": "Becomes the password of the source's connection string, which is then one variable the operator writes whole, with the password percent-encoded in a url (see the connection-variable note). The value was the config-provider reference ${file:/etc/kafka-connect/db.properties:password}; its value goes into the variable KC_JDBC_SRC_CONFIG_PROVIDER_SOURCE_URL, which holds the whole url (see secrets.env.template).",
           "blocking": false,
           "secret": true
         },
@@ -152,6 +152,13 @@
           "fix": "Keep this connector on Kafka Connect until a recipe reproduces its value format, or accept it explicitly with --accept-gaps after checking that no consumer depends on the flat row format or on the original key encoding.",
           "blocking": true,
           "rule": "jdbc-source/notes/kc.output_shape_differs"
+        },
+        {
+          "code": "kc.setting_required",
+          "reason": "Parts of the source's url are not known to migrate (connection.user, connection.password: a secret, a config-provider reference or a value the operator decides), and migrate never puts a variable into one part of a connection string: Conduit substitutes a variable without encoding it, so a value with '@', '/', '?', a space or a quote would change the host or another part. The whole url is the variable KC_JDBC_SRC_CONFIG_PROVIDER_SOURCE_URL.",
+          "fix": "Set KC_JDBC_SRC_CONFIG_PROVIDER_SOURCE_URL to the complete url, `postgres://{connection.user}:{connection.password}@pg.internal.example:5432/shop?search_path=public`, with the placeholders filled in; percent-encode the user and the password (every character except letters, digits and -._~), or a '@', ':', '/', '?' or '#' in them changes the host, the port or the database (see secrets.env.template).",
+          "blocking": false,
+          "rule": "jdbc-source-pipeline/connection-variable"
         },
         {
           "code": "kc.setting_required",

@@ -109,9 +109,9 @@
           },
           "target": {
             "configPath": "/pipelines/0/connectors/1/settings/dsn",
-            "env": "KC_SINK_MYSQL_UPSERT_CONNECTION_PASSWORD"
+            "env": "KC_SINK_MYSQL_UPSERT_DESTINATION_DSN"
           },
-          "reason": "Becomes a variable in the destination's connection setting.",
+          "reason": "Becomes a variable in the destination's connection setting. The value goes into the variable KC_SINK_MYSQL_UPSERT_DESTINATION_DSN, which holds the whole dsn (see secrets.env.template).",
           "blocking": false,
           "secret": true
         },
@@ -205,6 +205,13 @@
           "fix": "Stop the Kafka Connect connector (PUT /connectors/<name>/stop, or delete it; pausing keeps its group membership) and wait until kafka-consumer-groups --describe --group connect-sink-mysql-upsert lists no members, then start the pipeline.",
           "blocking": false,
           "rule": "sink-consumer-defaults/cutover"
+        },
+        {
+          "code": "kc.setting_required",
+          "reason": "Parts of the destination's dsn are not known to migrate (connection.password: a secret, a config-provider reference or a value the operator decides), and migrate never puts a variable into one part of a connection string: Conduit substitutes a variable without encoding it, so a value with '@', '/', '?', a space or a quote would change the host or another part. The whole dsn is the variable KC_SINK_MYSQL_UPSERT_DESTINATION_DSN.",
+          "fix": "Set KC_SINK_MYSQL_UPSERT_DESTINATION_DSN to the complete dsn, `app:{connection.password}@tcp(mysql.internal.example:3306)/shop?tls=false`, with the placeholders filled in; write the password as it is (go-sql-driver reads it between the first ':' and the last '@' before the last '/'), a user without ':' and a database without '/', and query-escape every parameter value, or a parameter is added or changed (tls=false&...) (see secrets.env.template).",
+          "blocking": false,
+          "rule": "jdbc-sink/connection-variable"
         },
         {
           "code": "kc.delivery_semantics_differ",

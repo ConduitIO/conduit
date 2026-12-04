@@ -4,10 +4,14 @@ family: debezium-postgres
 description: >-
   A user holding a space and a database name holding a line break, each shaped
   like an extra connection string parameter (sslmode=disable, host=...). The
-  source url is a libpq keyword/value string; migrate quotes each part exactly,
-  so pgx reads the user and database name back as written, sslmode stays
-  require and the host stays db.internal.example. Before the fix the line break
-  was not quoted and the database name moved the host to the attacker's.
+  source url is a libpq keyword/value string. Before the quoting fix the line
+  break was not quoted and the database name moved the host to the attacker's.
+  The url's shape (its literal parts) goes into a secrets.env.template comment,
+  where the line break ended the comment and left an uncommented
+  host=attacker... line, so a part with a line break is now refused
+  (pg-url/line-break-in-part): no url is written, the url is the
+  required-settings variable, and every line of secrets.env.template is a
+  comment, blank or NAME=.
 provenance:
   source: synthetic
   ref: written for the Postgres connection string quoting fix (kcmigrate)

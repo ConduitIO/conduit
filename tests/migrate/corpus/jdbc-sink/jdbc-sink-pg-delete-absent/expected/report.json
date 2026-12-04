@@ -109,9 +109,9 @@
           },
           "target": {
             "configPath": "/pipelines/0/connectors/1/settings/url",
-            "env": "KC_SINK_DELETE_ABSENT_CONNECTION_PASSWORD"
+            "env": "KC_SINK_DELETE_ABSENT_DESTINATION_URL"
           },
-          "reason": "Becomes a variable in the destination's connection setting.",
+          "reason": "Becomes a variable in the destination's connection setting. The value goes into the variable KC_SINK_DELETE_ABSENT_DESTINATION_URL, which holds the whole url (see secrets.env.template).",
           "blocking": false,
           "secret": true
         },
@@ -168,6 +168,13 @@
           "fix": "Stop the Kafka Connect connector (PUT /connectors/<name>/stop, or delete it; pausing keeps its group membership) and wait until kafka-consumer-groups --describe --group connect-sink-delete-absent lists no members, then start the pipeline.",
           "blocking": false,
           "rule": "sink-consumer-defaults/cutover"
+        },
+        {
+          "code": "kc.setting_required",
+          "reason": "Parts of the destination's url are not known to migrate (connection.password: a secret, a config-provider reference or a value the operator decides), and migrate never puts a variable into one part of a connection string: Conduit substitutes a variable without encoding it, so a value with '@', '/', '?', a space or a quote would change the host or another part. The whole url is the variable KC_SINK_DELETE_ABSENT_DESTINATION_URL.",
+          "fix": "Set KC_SINK_DELETE_ABSENT_DESTINATION_URL to the complete url, `postgres://app:{connection.password}@postgres.internal.example:5432/shop`, with the placeholders filled in; percent-encode the user and the password (every character except letters, digits and -._~), or a '@', ':', '/', '?' or '#' in them changes the host, the port or the database (see secrets.env.template).",
+          "blocking": false,
+          "rule": "jdbc-sink/connection-variable"
         },
         {
           "code": "kc.default_differs",
