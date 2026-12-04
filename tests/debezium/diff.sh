@@ -1,7 +1,20 @@
 #!/usr/bin/env bash
 # Diff Conduit's Debezium-compatible output against real Debezium's.
 #
-#   tests/debezium/diff.sh <debezium-version> <converter>
+#   tests/debezium/diff.sh <debezium-version> <converter> [variant]
+#
+# variant (default main):
+#   main              the workload without its two logical decoding messages
+#                     (the source cannot write them yet, planned 6b); the
+#                     streaming events must match the golden.
+#   messages-refused  the full workload, debezium.skipLogicalMessages off: the
+#                     pipeline must stop with debezium.logical_message_unsupported
+#                     naming the message prefix and its LSN, and must not write
+#                     anything after the message.
+#   messages-skipped  the full workload with debezium.skipLogicalMessages on:
+#                     both messages must be logged as skipped and counted, the
+#                     pipeline must keep running, and the rest of the output
+#                     must match the golden exactly as in main.
 #
 # <debezium-version> and <converter> name a committed golden capture
 # (testdata/golden/<version>/<converter>, taken from real Debezium by
@@ -27,6 +40,11 @@ set -euo pipefail
 
 version=${1:?usage: diff.sh <2.7.4|3.7.0> <json|json-numeric|json-txmeta|json-noschema|avro>}
 converter=${2:?usage: diff.sh <2.7.4|3.7.0> <json|json-numeric|json-txmeta|json-noschema|avro>}
+variant=${3:-main}
+case $variant in
+  main|messages-refused|messages-skipped) ;;
+  *) echo "unknown variant $variant; known: main messages-refused messages-skipped" >&2; exit 2 ;;
+esac
 
 case $version in
   2.7.4) compat=2.6; extended=false ;;
@@ -40,7 +58,7 @@ golden="$here/testdata/golden/$version/$converter"
 [[ -f $golden/events.jsonl ]] || { echo "no golden capture at $golden" >&2; exit 2; }
 
 work=$(mktemp -d)
-project="dbzdiff-${version//./}-${converter}-$$"
+project="dbzdiff-${version//./}-${converter}-${variant//-/}-$$"
 conduit_pid=""
 
 free_port() {
@@ -114,6 +132,9 @@ case $converter in
 esac
 txmeta=false
 [[ $converter == json-txmeta ]] && txmeta=true
+# Only messages-skipped opts in to losing logical decoding messages.
+skip_messages=false
+[[ $variant == messages-skipped ]] && skip_messages=true
 
 mkdir -p "$work/pipelines"
 cat > "$work/pipelines/dbz.yaml" <<EOF
@@ -138,6 +159,7 @@ pipelines:
           debezium.compat: "$compat"
           debezium.topic.prefix: dbz
           debezium.provide.transaction.metadata: "$txmeta"
+          debezium.skipLogicalMessages: "$skip_messages"
       - id: kafka
         type: destination
         plugin: builtin:kafka
@@ -172,7 +194,38 @@ until psql_run -tAc "SELECT active FROM pg_replication_slots WHERE slot_name = '
 done
 sleep 3
 
-psql_run < "$here/sql/02-stream.sql"
+# The committed goldens were captured with the messages in the workload, so the
+# shared file keeps them. The main variant does not send them: the source
+# refuses them until they are built (6b), and -stream-only drops their topic from
+# the committed side anyway.
+if [[ $variant == main ]]; then
+  grep -v 'pg_logical_emit_message' "$here/sql/02-stream.sql" | psql_run
+else
+  psql_run < "$here/sql/02-stream.sql"
+fi
+
+if [[ $variant == messages-refused ]]; then
+  # The pipeline must stop at the first message with the coded error naming the
+  # prefix and the LSN, and nothing after it may be written (the sentinel is the
+  # last statement of the workload, after both messages).
+  deadline=$((SECONDS + 60))
+  until grep -Eq 'debezium\.logical_message_unsupported.*prefix [^a-z]*golden[^a-z]* at LSN [0-9A-F]+/[0-9A-F]+' "$work/conduit.log"; do
+    if (( SECONDS > deadline )); then echo "no debezium.logical_message_unsupported error naming the prefix and LSN in the log" >&2; exit 1; fi
+    sleep 1
+  done
+  status=STATUS_RUNNING
+  until [[ $status != STATUS_RUNNING ]]; do
+    if (( SECONDS > deadline )); then echo "pipeline kept running after a logical message" >&2; exit 1; fi
+    status=$(curl -sf "http://127.0.0.1:$http_port/v1/pipelines/dbz-diff" | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"]["status"])')
+    sleep 1
+  done
+  if compose exec -T kafka kafka-topics --bootstrap-server kafka:29092 --list | grep -qx dbz.golden.sentinel; then
+    echo "the pipeline wrote records after the logical message" >&2
+    exit 1
+  fi
+  echo "ok: pipeline status $status, debezium.logical_message_unsupported named the prefix and LSN, nothing written after the message"
+  exit 0
+fi
 
 fresh="$work/fresh/$version/$converter"
 mkdir -p "$fresh"
@@ -184,6 +237,19 @@ status=$(curl -sf "http://127.0.0.1:$http_port/v1/pipelines/dbz-diff" | python3 
 if [[ $status != STATUS_RUNNING ]]; then
   echo "pipeline status is $status after the workload" >&2
   exit 1
+fi
+
+if [[ $variant == messages-skipped ]]; then
+  # Both messages (one transactional, one not) skipped, logged and counted.
+  # The log is console formatted with colour codes; strip them before matching.
+  sed $'s/\x1b\\[[0-9;]*m//g' "$work/conduit.log" | grep 'skipping a logical decoding message' > "$work/skipped.log" || true
+  if [[ $(wc -l < "$work/skipped.log") -ne 2 ]] || ! grep -q 'prefix=golden' "$work/skipped.log" \
+    || ! grep -q 'skipped_total=1' "$work/skipped.log" || ! grep -q 'skipped_total=2' "$work/skipped.log"; then
+    echo "expected exactly two skipped-message log lines (prefix=golden, skipped_total=1 and 2); got:" >&2
+    cat "$work/skipped.log" >&2
+    exit 1
+  fi
+  echo "ok: 2 logical messages skipped and counted"
 fi
 
 mkdir -p "$work/committed/$version"
