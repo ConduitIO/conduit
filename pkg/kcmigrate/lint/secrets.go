@@ -57,17 +57,28 @@ func hasExtraSecretSuffix(k string) bool {
 	return false
 }
 
-// secretInValue matches a secret embedded in a value whose key is not
-// secret-typed: a URL with userinfo (jdbc:postgresql://u:pw@host/db,
-// https://u:pw@host) or a password=, secret= or token= parameter
-// (connection.url=jdbc:...?password=pw).
-var secretInValue = regexp.MustCompile(`(?i)(://[^/@\s:]+:[^/@\s]+@|[?&;\s](password|passwd|pwd|secret|token|apikey|api_key|accesskey)=)`)
+// secretInValue matches a URL with userinfo (jdbc:postgresql://u:pw@host/db,
+// https://u:pw@host); secretParam finds the name=value pairs of a query or a
+// property list, whose names kcmigrate.IsSecretParamName judges
+// (connection.url=jdbc:...?password=pw, ?token=..., ?api_key=...).
+var (
+	secretInValue = regexp.MustCompile(`://[^/@\s:]+:[^/@\s]+@`)
+	secretParam   = regexp.MustCompile(`[?&;\s]([^=&;\s?]+)=`)
+)
 
 // LooksSecret reports whether a value that is not under a secret-typed key
 // still carries a secret. It is conservative on purpose: a false positive
 // hides a value from a diff, a false negative prints a credential.
 func LooksSecret(value string) bool {
-	return secretInValue.MatchString(value)
+	if secretInValue.MatchString(value) {
+		return true
+	}
+	for _, m := range secretParam.FindAllStringSubmatch(value, -1) {
+		if kcmigrate.IsSecretParamName(m[1]) {
+			return true
+		}
+	}
+	return false
 }
 
 // safeName is the shape of a connector name that is shown as it is.

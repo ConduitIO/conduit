@@ -775,7 +775,7 @@ func blockSinks(p *Plan, d *rules.Decision) error {
 
 // URLHasLiteralSecret reports whether a connection URL carries a literal
 // secret: a password in the authority (user:password@host) or in a query
-// parameter whose name says password. It reads the string leniently and never
+// parameter whose name kcmigrate.IsSecretParamName accepts. It reads the string leniently and never
 // depends on the URL being valid or translatable; a config-provider reference
 // does not count. The value is compared only, never returned.
 func URLHasLiteralSecret(raw string) bool {
@@ -813,8 +813,7 @@ func URLHasLiteralSecret(raw string) bool {
 		if n, err := url.QueryUnescape(name); err == nil {
 			name = n
 		}
-		name = strings.ToLower(name)
-		if (strings.HasSuffix(name, "password") || strings.HasSuffix(name, "passwd") || name == "pwd" || strings.Contains(name, "secret")) && literal(v) {
+		if kcmigrate.IsSecretParamName(name) && literal(v) {
 			return true
 		}
 	}

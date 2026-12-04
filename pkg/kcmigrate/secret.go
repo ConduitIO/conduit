@@ -37,3 +37,23 @@ func IsSecretKey(key string) bool {
 	}
 	return false
 }
+
+// SecretParamNames are the names of URL query parameters and similar
+// name=value pairs inside a value that carry a secret. One list serves lint
+// (LooksSecret) and the emitter (URLHasLiteralSecret), so the two cannot
+// disagree about what is a credential. Names are compared lower-case with
+// "_", "-" and "." removed, as a suffix, so api_key, apiKey and X-Api-Key
+// all match "apikey".
+var SecretParamNames = []string{"password", "passwd", "pwd", "secret", "token", "apikey", "accesskey", "secretkey"}
+
+// IsSecretParamName reports whether a parameter name marks its value as a
+// secret, by the rules of SecretParamNames.
+func IsSecretParamName(name string) bool {
+	n := strings.NewReplacer("_", "", "-", "", ".", "").Replace(strings.ToLower(name))
+	for _, s := range SecretParamNames {
+		if strings.HasSuffix(n, s) {
+			return true
+		}
+	}
+	return false
+}

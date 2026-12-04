@@ -24,6 +24,7 @@ import (
 
 	"github.com/conduitio/conduit/pkg/kcmigrate"
 	"github.com/conduitio/conduit/pkg/kcmigrate/emit"
+	"github.com/conduitio/conduit/pkg/kcmigrate/lint"
 	"github.com/conduitio/conduit/pkg/kcmigrate/rules"
 	"github.com/conduitio/conduit/pkg/plugin/connector/builtin"
 	"github.com/goccy/go-json"
@@ -744,4 +745,48 @@ func TestJDBCSource_BlockedURLStillNotesLiteralPassword(t *testing.T) {
 		is.True(!emit.URLHasLiteralSecret("jdbc:postgresql://h:5432/db?user=a&sslmode=require"))
 		is.True(emit.URLHasLiteralSecret("jdbc:postgresql://h:5432/db?user=a&password=x"))
 	})
+}
+
+// Other credential-shaped URL parameters note the literal too, on a url that
+// translates and on one another parameter blocks.
+func TestJDBCSource_URLSecretParamNames(t *testing.T) {
+	for _, name := range []string{"token", "apiKey", "access_key"} {
+		for label, extra := range map[string]string{"translatable": "", "blocked": "&options=-c%20x"} {
+			t.Run(name+"/"+label, func(t *testing.T) {
+				is := is.New(t)
+				u := "jdbc:postgresql://pg.internal.example:5432/shop?" + name + "=PLACEHOLDER_SECRET_VALUE" + extra
+				_, rc, _ := jdbcRun(t, withKeys(jdbcPG, "connection.url", u, "connection.password", ""), true, "kc.output_shape_differs")
+				n := 0
+				for _, note := range rc.Notes {
+					if note.Code == kcmigrate.CodeSecretPlaintext.Reason() {
+						n++
+					}
+				}
+				is.Equal(n, 1) // exactly one kc.secret_plaintext note
+			})
+		}
+	}
+}
+
+// Lint and emit judge the same names: a name on the shared list (in any
+// spelling) is a secret to both, and a name off it to neither.
+func TestSecretParamNames_LintEmitParity(t *testing.T) {
+	spell := func(n string) []string {
+		return []string{n, strings.ToUpper(n), "x_" + n, "api_" + n, "x-" + n}
+	}
+	for _, base := range kcmigrate.SecretParamNames {
+		for _, name := range spell(base) {
+			is := is.New(t)
+			u := "jdbc:postgresql://h:5432/db?" + name + "=v"
+			is.True(lint.LooksSecret(u))               // lint
+			is.True(emit.URLHasLiteralSecret(u))       // emit
+			is.True(kcmigrate.IsSecretParamName(name)) // shared
+		}
+	}
+	for _, name := range []string{"user", "sslmode", "applicationName", "tokenizer", "keyspace"} {
+		is := is.New(t)
+		u := "jdbc:postgresql://h:5432/db?" + name + "=v"
+		is.True(!lint.LooksSecret(u))
+		is.True(!emit.URLHasLiteralSecret(u))
+	}
 }
