@@ -121,3 +121,35 @@ var (
 	// Blocking: starting fresh would skip or replay records.
 	CodeResumeUnavailable = conduiterr.Register("kc.resume_unavailable", codes.InvalidArgument)
 )
+
+// RuleOffsetImport is the Rule of the note that reports a Debezium offset the
+// import cannot take (kc.offsets_not_migrated). migrate lists it among the
+// notes that need a named acceptance.
+const RuleOffsetImport = "dbzoffset"
+
+// Offset import errors (`conduit migrate kafka-connect --import-offset`), the
+// `migrate.kafka_connect.*` family of the Debezium Postgres offset import
+// design. They are command errors, not report findings: the offset could not
+// be read, so no import plan exists. Each says what was looked at and the fix.
+// Public contracts from first release.
+var (
+	// CodeOffsetNotFound: Kafka Connect holds no offset for the connector
+	// (never committed one, a tombstone, or the connector does not exist).
+	// Importing nothing would start the pipeline from the current WAL or a
+	// snapshot, so the command stops.
+	CodeOffsetNotFound = conduiterr.Register("migrate.kafka_connect.offset_not_found", codes.NotFound)
+	// CodeAmbiguousPartition: more than one source partition holds an offset
+	// for the connector and the config does not say which one is current.
+	CodeAmbiguousPartition = conduiterr.Register("migrate.kafka_connect.ambiguous_partition", codes.FailedPrecondition)
+	// CodeConnectorRunning: the connector is RUNNING, so the offset read is a
+	// moving target. A dry run reports it as a warning; a cutover refuses.
+	CodeConnectorRunning = conduiterr.Register("migrate.kafka_connect.connector_running", codes.FailedPrecondition)
+	// CodeOffsetsUnreachable: Kafka Connect or the offsets topic could not be
+	// read (network, authentication, Kafka below 3.5 for the REST endpoint).
+	CodeOffsetsUnreachable = conduiterr.Register("migrate.kafka_connect.offsets_unreachable", codes.Unavailable)
+	// CodeCutoverRequired: --import-offset without --dry-run. A pipeline that
+	// imports an offset needs the slot and the identity proof the cutover
+	// creates, and `--cutover` is not available in this version, so nothing
+	// is written rather than a pipeline whose offset nobody proved.
+	CodeCutoverRequired = conduiterr.Register("migrate.kafka_connect.cutover_required", codes.FailedPrecondition)
+)
