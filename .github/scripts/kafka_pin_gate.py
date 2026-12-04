@@ -16,15 +16,17 @@ Two checks, both must pass:
      .github/kafka-mirror-min-version.txt. It is read from the build graph
      (`go list -m -json`), never from the text of a `require` line: a replace, a
      workspace or an indirect bump makes the two differ. A module that resolves
-     to a replace (a local path, a fork, another version), or a build that uses
-     a go.work workspace, fails unless the loudly named allow
-     `--i-accept-an-unverified-kafka-connector REASON` is given, which skips the
-     floor, still runs check 2 on the replacement and prints the reason;
+     to a replace, or a build that uses a go.work workspace, fails. The loudly
+     named `--i-accept-an-unverified-kafka-connector REASON` accepts a LOCAL-PATH
+     replace only (never a fork or another version of the module): it skips the
+     floor, still runs check 2 on the checkout and prints the reason;
   2. defence in depth, not the primary check: the source of that version wires
      both error codes in, not merely mentions them. Each code must be the
-     argument of `errors.New` in non-test Go code (comments and strings are
-     skipped by a small Go lexer), and the variable it initialises must be
-     referenced somewhere else in non-test code.
+     argument of `errors.New` in non-test Go code (comments are skipped by a
+     small Go lexer), and the variable it initialises must be returned, passed
+     to `errors.Is`, or wrapped with `%w` in an `Errorf`; a bare mention does
+     not count. A regex, not an AST: a control-flow check was considered and
+     rejected as out of proportion to the threat (an accidental downgrade).
 
 Anything that cannot be read fails (fail closed): a missing floor file, a module
 that cannot be resolved or downloaded, an unparsable version.
@@ -138,20 +140,40 @@ def go_sources(src):
     return texts
 
 
+# A "use" of an error variable, as a regex over comment-free source. No AST and no
+# control-flow analysis: that was considered and is out of proportion to this
+# gate's threat model (an accidental downgrade, not a hostile maintainer). A bare
+# mention does not count; these three shapes do. _STMT bounds a statement: it
+# does not cross a blank line or a closing brace at the start of a line.
+_STMT = r"(?:(?!\n\s*\n|\n\}).)"
+
+
+def _use_patterns(name):
+    n = r"\b" + re.escape(name) + r"\b"
+    return [
+        re.compile(r"\breturn\b" + _STMT + r"{0,500}?" + n, re.S),  # return ...<name>
+        re.compile(r"\berrors\.Is\([^)]*?" + n),  # errors.Is(..., <name>)
+        re.compile(r"\bErrorf\(" + _STMT + r"{0,600}?%w" + _STMT + r"{0,600}?" + n, re.S),  # Errorf("...%w...", <name>)
+    ]
+
+
 def wired_codes(src):
     """The codes in CODES that are declared as errors.New("<code>") in non-test
-    code, outside comments, and whose variable is referenced elsewhere."""
-    texts = go_sources(src)
-    joined = "\n".join(texts)
+    code, outside comments, and whose variable is used: returned, passed to
+    errors.Is, or wrapped with %w in an Errorf."""
+    joined = "\n".join(go_sources(src))
     found = set()
     for code in CODES:
         decl = re.compile(r'\b([A-Za-z_]\w*)\s*(?::=|=)\s*(?:errors|cerrors)\.New\(\s*"' + re.escape(code) + r'"\s*\)')
         for m in decl.finditer(joined):
-            name = m.group(1)
-            uses = len(re.findall(r"\b" + re.escape(name) + r"\b", joined))
-            if uses >= 2:  # the declaration, and at least one use
+            if any(pat.search(joined) for pat in _use_patterns(m.group(1))):
                 found.add(code)
     return found
+
+
+def is_local_path(path):
+    """A filesystem path as `replace` writes it: ./x, ../x or absolute."""
+    return path.startswith(("./", "../", "/")) or path in (".", "..")
 
 
 def check(info, floor, accept=None):
@@ -164,7 +186,13 @@ def check(info, floor, accept=None):
         where = replace.get("Path", "?") + (" " + replace["Version"] if replace.get("Version") else "")
         if not accept:
             problems.append(f"{MODULE} resolves to a replace ({where}): the version says nothing about the code that "
-                            "ships. Remove the replace, or accept the risk with --i-accept-an-unverified-kafka-connector REASON")
+                            "ships. Remove the replace, or, for a local checkout only, accept the risk with "
+                            "--i-accept-an-unverified-kafka-connector REASON")
+        elif not is_local_path(replace.get("Path", "")):
+            # Even with the accept flag: a fork, or another version of the module,
+            # is not what the floor is about, and is the accidental downgrade.
+            problems.append(f"{MODULE} is replaced by {where}, which is not a local path: the accept flag covers only "
+                            "a local checkout, never a fork or another version")
         else:
             print(f"kafka pin gate: WARNING: {MODULE} is replaced by {where}; the version floor is NOT checked. "
                   f"Accepted by the release engineer: {accept}", file=sys.stderr)
@@ -179,7 +207,7 @@ def check(info, floor, accept=None):
     missing = [c for c in CODES if c not in wired_codes(src)]
     if missing:
         problems.append(f"the source of {MODULE} {version or ''} does not wire in {', '.join(missing)} "
-                        "(each must be the argument of errors.New in non-test code, and the variable must be used)")
+                        "(each must be the argument of errors.New in non-test code, and the variable must be returned, passed to errors.Is, or wrapped with %w)")
     return problems, version
 
 

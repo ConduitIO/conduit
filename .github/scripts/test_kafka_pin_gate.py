@@ -26,7 +26,8 @@ class Fixture(unittest.TestCase):
         for name, body in files.items():
             path = os.path.join(root, name)
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            open(path, "w").write(body)
+            with open(path, "w") as fh:
+                fh.write(body)
         return root
 
     def wired(self, *codes):
@@ -35,7 +36,7 @@ class Fixture(unittest.TestCase):
         use = "package destination\n\nfunc f() error {\n"
         for i, c in enumerate(codes):
             decl += f'\tErrCode{i} = errors.New("{c}")\n'
-            use += f"\t_ = ErrCode{i}\n"
+            use += f"\tif false {{\n\t\treturn ErrCode{i}\n\t}}\n"
         return self.src({"destination/errors.go": decl + ")\n", "destination/use.go": use + "\treturn nil\n}\n"})
 
 
@@ -65,6 +66,15 @@ class TestVersionFromTheBuildGraph(Fixture):
         problems, _ = g.check(info("v0.19.0", "", rep), "v0.18.1")
         self.assertTrue(any("resolves to a replace" in p for p in problems))
 
+    def test_the_allow_flag_never_accepts_a_fork_or_another_version(self):
+        for rep in (
+            {"Path": "github.com/someone/conduit-ecosystem-fork", "Version": "v0.19.0"},
+            {"Path": MOD, "Version": "v0.17.0"},
+        ):
+            rep["Dir"] = self.wired(A, B)
+            problems, _ = g.check(info("v0.19.0", "", rep), "v0.18.1", accept="trust me")
+            self.assertTrue(any("not a local path" in p for p in problems), rep)
+
     def test_the_loud_allow_accepts_a_replace_but_still_checks_the_code(self):
         rep = {"Path": "../k", "Dir": self.wired(A)}  # only one code wired
         problems, _ = g.check(info("v0.19.0", "", rep), "v0.18.1", accept="testing a fix branch")
@@ -90,17 +100,18 @@ class TestRealGoResolution(Fixture):
 
     def module(self, gomod, extra_files=None):
         root = tempfile.mkdtemp(dir=self.d.name)
-        open(os.path.join(root, "go.mod"), "w").write(gomod)
-        open(os.path.join(root, "main.go"), "w").write(
-            f'package main\n\nimport _ "{MOD}"\n\nfunc main() {{}}\n')
-        for n, b in (extra_files or {}).items():
-            open(os.path.join(root, n), "w").write(b)
+        files = {"go.mod": gomod, "main.go": f'package main\n\nimport _ "{MOD}"\n\nfunc main() {{}}\n'}
+        files.update(extra_files or {})
+        for n, b in files.items():
+            with open(os.path.join(root, n), "w") as fh:
+                fh.write(b)
         return root
 
     def local_connector(self):
         root = self.wired(A, B)
-        open(os.path.join(root, "go.mod"), "w").write(f"module {MOD}\n\ngo 1.21\n")
-        open(os.path.join(root, "doc.go"), "w").write("package kafka\n")
+        for n, b in (("go.mod", f"module {MOD}\n\ngo 1.21\n"), ("doc.go", "package kafka\n")):
+            with open(os.path.join(root, n), "w") as fh:
+                fh.write(b)
         return root
 
     def resolve_in(self, root):
@@ -154,6 +165,30 @@ class TestCodesAreWiredNotMentioned(Fixture):
             f'package destination\n\nvar msg = "{A} and {B}"\n')})
         self.assertEqual(g.wired_codes(src), set())
 
+    def test_a_bare_second_mention_does_not_count(self):
+        src = self.src({"destination/errors.go": (
+            'package destination\n\nimport "errors"\n\n'
+            f'var ErrA = errors.New("{A}")\nvar ErrB = errors.New("{B}")\n'
+            'var all = []error{ErrA, ErrB}\nfunc f() { _ = ErrA; _ = ErrB }\n')})
+        self.assertEqual(g.wired_codes(src), set())
+
+    def test_each_of_the_three_use_shapes_counts(self):
+        decl = f'package d\n\nimport (\n\t"errors"\n\t"fmt"\n)\n\nvar ErrA = errors.New("{A}")\n\n'
+        for name, body in {
+            "return": "func f() error {\n\treturn ErrA\n}\n",
+            "return wrapped in a literal": "func f() (int, error) {\n\treturn 0, &T{\n\t\tcode: ErrA,\n\t}\n}\n",
+            "errors.Is": "func f(err error) bool {\n\tx := errors.Is(err, ErrA)\n\treturn x\n}\n",
+            "Errorf %w": "func f() {\n\terr := fmt.Errorf(\"%w: gone\",\n\t\tErrA)\n\t_ = err\n}\n",
+        }.items():
+            src = self.src({"d/e.go": decl + body})
+            self.assertEqual(g.wired_codes(src), {A}, name)
+
+    def test_errorf_without_w_does_not_count(self):
+        src = self.src({"d/e.go": (
+            f'package d\n\nimport (\n\t"errors"\n\t"fmt"\n)\n\nvar ErrA = errors.New("{A}")\n\n'
+            'func f() {\n\terr := fmt.Errorf("%v: gone", ErrA)\n\t_ = err\n}\n')})
+        self.assertEqual(g.wired_codes(src), set())
+
     def test_a_declared_but_unused_error_fails(self):
         src = self.src({"destination/errors.go": (
             f'package destination\n\nimport "errors"\n\nvar ErrUnused = errors.New("{A}")\n')})
@@ -179,7 +214,8 @@ class TestCodesAreWiredNotMentioned(Fixture):
 class TestFloor(Fixture):
     def write(self, text):
         p = os.path.join(self.d.name, "floor.txt")
-        open(p, "w").write(text)
+        with open(p, "w") as fh:
+            fh.write(text)
         return p
 
     def test_reads_one_version_with_comments(self):
@@ -201,7 +237,8 @@ class TestFloor(Fixture):
 class TestMain(Fixture):
     def floor(self):
         p = os.path.join(self.d.name, "floor.txt")
-        open(p, "w").write("v0.18.1\n")
+        with open(p, "w") as fh:
+            fh.write("v0.18.1\n")
         return p
 
     def test_exit_codes(self):
