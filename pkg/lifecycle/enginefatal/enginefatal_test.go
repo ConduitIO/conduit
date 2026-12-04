@@ -25,7 +25,7 @@ import (
 	"google.golang.org/grpc/codes"
 )
 
-// The list is closed: exactly one code, processor.panic. Adding one means changing this
+// The list is closed: processor.panic and processor.timeout. Adding one means changing this
 // test, which is where the determinism argument gets reviewed.
 func TestFatalCodes_ClosedList(t *testing.T) {
 	is := is.New(t)
@@ -34,11 +34,11 @@ func TestFatalCodes_ClosedList(t *testing.T) {
 		got = append(got, c.Reason())
 	}
 	sort.Strings(got)
-	is.Equal(got, []string{"processor.panic"})
+	is.Equal(got, []string{"processor.panic", "processor.timeout"})
 }
 
 func TestClassify_ListedCodeIsFatal(t *testing.T) {
-	for _, reason := range []string{"processor.panic"} {
+	for _, reason := range []string{"processor.panic", "processor.timeout"} {
 		t.Run(reason, func(t *testing.T) {
 			is := is.New(t)
 			code, ok := conduiterr.LookupCode(reason)

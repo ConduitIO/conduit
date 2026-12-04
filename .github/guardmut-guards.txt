@@ -1,11 +1,12 @@
 # Every `// guard:` marker in pkg/connector, pkg/lifecycle, pkg/lifecycle-poc,
-# pkg/pipeline, pkg/processor and pkg/conduit.
+# pkg/pipeline, pkg/processor, pkg/conduit and pkg/plugin/processor/standalone.
 # tools/guardmut fails when a name here has no marker (the guard was deleted or
 # renamed) and when a marker is missing here. The workflow also fails a PR that
 # removes a line from this file unless its body has `guardmut-removed: <reason>`.
 # Sorted; one name per line.
 classic-dlq-engine-fatal-code-degrades
 classic-processor-panic-nacks-and-stops
+classic-processor-unusable-result-degrades
 classic-reconfigure-refused-after-abandoned-teardown
 classic-stop-releases-ack-waiters
 classic-teardown-abandoned-marked
@@ -38,6 +39,7 @@ funnel-ordered-source-ack
 funnel-processor-panic-nacks-batch
 funnel-processor-panicked-refuses-more-records
 funnel-processor-teardown-bounded
+funnel-processor-unusable-result-degrades
 funnel-stop-drains-before-teardown
 funnel-teardown-abandoned-marked
 lifecycle-checkstartable-before-build
@@ -51,6 +53,7 @@ lifecycle-reconfigure-refused-runnable-torn-down
 lifecycle-reconfigure-refuses-before-build
 lifecycle-waitpipeline-chain
 lifecycle-waitpipeline-last
+live-runtime-close-on-done
 persister-no-ack-before-durable-commit
 pipeline-nack-without-reason-fails-closed
 processor-panic-recovered
@@ -81,4 +84,7 @@ source-ack-bytes-release-closed
 source-ack-bytes-release-delivered
 source-ack-bytes-release-unregistered
 source-teardown-refuses-new-plugin-calls
+wasm-process-timeout-bounds-call
+wasm-process-timeout-is-coded
+wasm-process-timeout-kills-guest
 worker-stop-releases-ack-waiters

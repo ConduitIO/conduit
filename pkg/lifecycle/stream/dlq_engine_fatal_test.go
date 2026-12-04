@@ -42,6 +42,7 @@ func TestDLQHandlerNode_Nack_EngineFatalCodes(t *testing.T) {
 		wantFatal bool
 	}{
 		{"processor.panic", conduiterr.New(panicguard.CodeProcessorPanic, "panicked"), true},
+		{"processor.timeout", conduiterr.New(panicguard.CodeProcessorTimeout, "guest timed out"), true},
 		{"schema.avro.limit_exceeded stays non-fatal", schemaregistry.ClassifyDecodeError(cerrors.New("Config.MaxSliceAllocSize")), false},
 		{"unavailable (registry_unavailable)", conduiterr.New(unavailable, "registry down"), false},
 		{"uncoded", cerrors.New("record rejected"), false},

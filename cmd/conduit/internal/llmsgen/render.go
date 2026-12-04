@@ -223,6 +223,10 @@ func renderLLMSTxt(d generatedData) string {
 	b.WriteString("- [Connector egress](https://github.com/ConduitIO/conduit/blob/main/docs/operations/connector-egress.md): " +
 		"built-in connectors never connect to a cloud metadata endpoint (`connector.egress_blocked`); API writers are trusted to choose other targets, " +
 		"and the operator can confine them with `connectors.egress.allow`.\n")
+	b.WriteString("- [Standalone processor timeout](https://github.com/ConduitIO/conduit/blob/main/docs/operations/processor-timeout.md): " +
+		"a standalone (WASM) processor's `Process` call is limited by the processor setting `sdk.process.timeout` (Go duration, default `5m`, read by Conduit and not sent to the processor). " +
+		"On timeout the guest is terminated, the records are nacked with `processor.timeout` and the pipeline degrades; an invalid value is `processor.invalid_process_timeout`. " +
+		"Conduit runs guests with wazero close-on-context-done so a hung guest can be stopped, which makes guest code about 3x to 5x slower per call.\n")
 	b.WriteString("- [Pipeline stuck in Recovering](https://github.com/ConduitIO/conduit/blob/main/docs/operations/pipeline-recovering.md): " +
 		"a `Recovering` pipeline's status error names the cause (`cause: nack_no_progress`, `cause: nack` or `cause: other`), the error that ended the last run and, " +
 		"for `nack_no_progress`, the source, position and count of consecutive recoveries with no new record acked; " +
