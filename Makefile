@@ -42,6 +42,7 @@ release-check:
 	@test -n "$(TAG)" || { echo "usage: make release-check TAG=vX.Y.Z"; exit 2; }
 	python3 .github/scripts/release_fixes.py $(TAG)
 	python3 .github/scripts/release_notes_check.py $(TAG)
+	python3 .github/scripts/kafka_pin_gate.py
 # guardmut removes each `// guard:` marked guard in turn and requires the
 # package tests to fail (tools/guardmut, docs/code_guidelines.md "Guard
 # markers"). Survivors fail unless baselined in .github/guardmut-baseline.txt.

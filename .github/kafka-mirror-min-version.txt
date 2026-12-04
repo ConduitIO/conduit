@@ -1,0 +1,6 @@
+# Floor of the conduit-connector-kafka version a Conduit release may pin (#3564).
+# v0.18.0 is the last release without KAFKA_TOPIC_CONFIG_UNREADABLE and
+# KAFKA_MIRROR_RECOVERY_UNBOUNDED, so the floor is the first release after it. The
+# source check in kafka_pin_gate.py is the real test; this floor is raised in the
+# same PR that bumps the pin.
+v0.18.1
