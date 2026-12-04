@@ -23,7 +23,14 @@ namespace.
 
 ## Remediation
 
-Remove the `conduit.`-prefixed key from the connector's settings. To bound recovery for a mirror
+Remove the `conduit.`-prefixed key from the connector's settings:
+
+- Connector created through the API or CLI: `PUT /v1/connectors/{id}` with the connector's settings
+  minus the reserved key. The update is accepted even though the stored settings still contain the
+  key, and the pipeline starts afterwards. Keeping the key in the update is refused.
+- Connector provisioned from a pipeline file: delete the key from the file and restart Conduit.
+
+ To bound recovery for a mirror
 pipeline, set `pipelines.error-recovery.max-same-record-retries` to 1 or more (10 is a reasonable
 start) in Conduit's own configuration (`conduit.yaml`, the flag
 `--pipelines.error-recovery.max-same-record-retries`, or the matching environment variable).

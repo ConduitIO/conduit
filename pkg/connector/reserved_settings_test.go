@@ -16,6 +16,7 @@ package connector
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/conduitio/conduit-commons/config"
@@ -190,4 +191,91 @@ func configureWith(t *testing.T, params config.Parameters, bound *int64, setting
 	seen, err := openDestination(t, params, bound, settings)
 	is.NoErr(err)
 	return seen
+}
+
+// Recovery path for a stored reserved key (written by a version that did not
+// refuse the namespace): the key cannot be removed if every update is judged
+// by what is stored. An update that drops it is accepted, and the connector
+// then starts, although its last active settings still hold the key.
+func TestService_Update_AcceptsRemovingAStoredReservedKey(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	db := &inmemory.DB{}
+	svc := NewService(log.Nop(), db, NewPersister(log.Nop(), db, DefaultPersisterDelayThreshold, 1))
+
+	conn, err := svc.Create(ctx, uuid.NewString(), TypeDestination, "test-plugin", uuid.NewString(),
+		Config{Name: "d", Settings: map[string]string{"a": "b"}}, ProvisionTypeAPI)
+	is.NoErr(err)
+	// What an older version stored.
+	conn.Config.Settings = map[string]string{"a": "b", RecoveryBoundSetting: "10"}
+
+	// Keeping the key is still refused...
+	_, err = svc.Update(ctx, conn.ID, "test-plugin", Config{Name: "d", Settings: map[string]string{"a": "b", RecoveryBoundSetting: "10"}})
+	isReserved(is, err)
+
+	// ...dropping it is accepted.
+	got, err := svc.Update(ctx, conn.ID, "test-plugin", Config{Name: "d", Settings: map[string]string{"a": "b"}})
+	is.NoErr(err)
+	is.Equal(got.Config.Settings, map[string]string{"a": "b"})
+}
+
+func TestResolveEventSettings_DropsStoredReservedKeys(t *testing.T) {
+	is := is.New(t)
+	i := &Instance{Plugin: "test-plugin"}
+
+	got, err := i.resolveEventSettings(map[string]string{"a": "b", " " + RecoveryBoundSetting: "10", "conduit.x": "y"})
+	is.NoErr(err)
+	is.Equal(got, map[string]string{"a": "b"})
+
+	got, err = i.resolveEventSettings(nil)
+	is.NoErr(err)
+	is.True(got == nil) // nil still tells the event kinds apart
+
+	// Configure is not lenient: the same settings are refused there.
+	_, err = i.resolveSettings(map[string]string{"a": "b", RecoveryBoundSetting: "10"})
+	isReserved(is, err)
+}
+
+// The stuck-pipeline case end to end: last active settings hold the stored
+// key, the operator replaced the settings without it, and the destination
+// opens. The plugin is configured without the reserved key from the user, and
+// the update event does not carry it.
+func TestDestination_Open_AfterTheStoredReservedKeyWasRemoved(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+
+	dest, destinationMock := newTestDestination(ctx, t, ctrl)
+	dest.Instance.LastActiveConfig = Config{Name: "n", Settings: map[string]string{"foo": "bar", RecoveryBoundSetting: "10"}}
+	dest.Instance.Config = Config{Name: "n", Settings: map[string]string{"foo": "baz"}}
+
+	var event [2]map[string]string
+	destinationMock.EXPECT().LifecycleOnUpdated(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ context.Context, req pconnector.DestinationLifecycleOnUpdatedRequest) (pconnector.DestinationLifecycleOnUpdatedResponse, error) {
+			event = [2]map[string]string{req.ConfigBefore, req.ConfigAfter}
+			return pconnector.DestinationLifecycleOnUpdatedResponse{}, nil
+		})
+	destinationMock.EXPECT().Configure(gomock.Any(), pconnector.DestinationConfigureRequest{
+		Config: map[string]string{"foo": "baz"},
+	}).Return(pconnector.DestinationConfigureResponse{}, nil)
+	destinationMock.EXPECT().Open(gomock.Any(), gomock.Any()).Return(pconnector.DestinationOpenResponse{}, nil)
+	stream := &builtin.InMemoryDestinationRunStream{}
+	destinationMock.EXPECT().NewStream().Return(stream)
+	destinationMock.EXPECT().Run(gomock.Any(), stream).DoAndReturn(func(ctx context.Context, _ pconnector.DestinationRunStream) error {
+		stream.Init(ctx)
+		return nil
+	})
+
+	is.NoErr(dest.Open(ctx))
+	is.Equal(event[0], map[string]string{"foo": "bar"})
+	is.Equal(event[1], map[string]string{"foo": "baz"})
+}
+
+func TestCheckReservedSettings_NamesTheFix(t *testing.T) {
+	is := is.New(t)
+	ce, ok := conduiterr.Get(CheckReservedSettings(map[string]string{RecoveryBoundSetting: "10"}))
+	is.True(ok)
+	for _, want := range []string{"PUT /v1/connectors/{id}", "pipeline file", "accepted even though the stored settings"} {
+		is.True(strings.Contains(ce.Suggestion, want))
+	}
 }

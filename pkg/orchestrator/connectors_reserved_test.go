@@ -80,4 +80,32 @@ func TestConnectorOrchestrator_RefusesReservedSettings(t *testing.T) {
 		is.True(ok)
 		is.Equal(ce.Code, connector.CodeConnectorReservedSetting)
 	})
+
+	// Recovery: a connector stored with the key by an older version can be
+	// updated through the API to drop it.
+	t.Run("update that drops a stored reserved key is accepted", func(t *testing.T) {
+		is := is.New(t)
+		ctx := context.Background()
+		db := &inmemory.DB{}
+		plsMock, _, procsMock, connPluginMock, procPluginMock, lifecycleMock := newMockServices(t)
+		lifecycleMock.EXPECT().IsActive(gomock.Any()).Return(false).AnyTimes()
+		expectMutation(t, lifecycleMock, gomock.Any(), true)
+		connService := connector.NewService(log.Nop(), db, connector.NewPersister(log.Nop(), db, connector.DefaultPersisterDelayThreshold, 1))
+
+		pl := &pipeline.Instance{ID: uuid.NewString()}
+		pl.SetStatus(pipeline.StatusSystemStopped)
+		conn, err := connService.Create(ctx, uuid.NewString(), connector.TypeDestination, "test-plugin", pl.ID,
+			connector.Config{Name: "d", Settings: map[string]string{"a": "b"}}, connector.ProvisionTypeAPI)
+		is.NoErr(err)
+		conn.Config.Settings = map[string]string{"a": "b", connector.RecoveryBoundSetting: "10"} // stored by an older version
+
+		clean := connector.Config{Name: "d", Settings: map[string]string{"a": "b"}}
+		plsMock.EXPECT().Get(gomock.Any(), pl.ID).Return(pl, nil)
+		connPluginMock.EXPECT().ValidateDestinationConfig(gomock.Any(), "test-plugin", clean.Settings).Return(nil)
+
+		orc := NewOrchestrator(db, log.Nop(), plsMock, connService, procsMock, connPluginMock, procPluginMock, lifecycleMock)
+		got, err := orc.Connectors.Update(ctx, conn.ID, "test-plugin", clean)
+		is.NoErr(err)
+		is.Equal(got.Config.Settings, clean.Settings)
+	})
 }

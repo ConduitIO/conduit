@@ -119,5 +119,10 @@ func (i *Instance) resolveEventSettings(settings map[string]string) (map[string]
 	if settings == nil {
 		return nil, nil
 	}
-	return i.resolveSettings(settings)
+	// A reserved key stored by an earlier version is dropped here, not refused:
+	// the event carries the previous settings, and refusing them would leave the
+	// pipeline unable to start after the operator removed the key, because the
+	// last active settings still contain it. The plugin is configured from the
+	// new settings, which resolveSettings (via configure) refuses if they have it.
+	return i.resolveSettings(stripReservedSettings(settings))
 }

@@ -64,10 +64,30 @@ func CheckReservedSettings(settings map[string]string) error {
 		"connector settings %q are reserved: the %q namespace is set by Conduit, not by pipeline configuration",
 		keys, ReservedSettingPrefix))
 	ce.ConfigPath = "/settings/" + strings.TrimSpace(keys[0])
-	ce.Suggestion = "remove the setting; Conduit passes it to connectors that declare it. " +
-		"To bound recovery for a mirror pipeline set pipelines.error-recovery.max-same-record-retries " +
-		"in Conduit's own configuration"
+	ce.Suggestion = "remove the setting. For a connector created through the API or CLI, update it without the key: " +
+		"PUT /v1/connectors/{id} with the settings minus the reserved key (an update that drops it is accepted even " +
+		"though the stored settings still contain it). For a connector provisioned from a pipeline file, delete the " +
+		"key from the file and restart Conduit. Conduit passes the value itself to connectors that declare it; to bound " +
+		"recovery for a mirror pipeline set pipelines.error-recovery.max-same-record-retries in Conduit's own configuration"
 	return ce
+}
+
+// stripReservedSettings returns settings without the reserved keys. It is used
+// only for lifecycle-event settings (the "old" side of an update event in
+// particular), which are context for the plugin, never what it is configured
+// with: a stored reserved key must not keep an operator from replacing it.
+// Configure never strips; it refuses (see resolveSettings).
+func stripReservedSettings(settings map[string]string) map[string]string {
+	if CheckReservedSettings(settings) == nil {
+		return settings
+	}
+	out := make(map[string]string, len(settings))
+	for k, v := range settings {
+		if !strings.HasPrefix(strings.TrimSpace(k), ReservedSettingPrefix) {
+			out[k] = v
+		}
+	}
+	return out
 }
 
 // withEngineSettings adds the engine-owned settings to settings, the resolved
