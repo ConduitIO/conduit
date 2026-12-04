@@ -73,6 +73,10 @@ type Instance struct {
 	// settingsResolver vets and expands the stored settings right before the
 	// plugin is configured. Set by the Service; nil resolves no ${VAR}.
 	settingsResolver SettingsResolver
+	// engineSettings are the engine-owned settings (see reserved_settings.go),
+	// added to a destination's settings when the plugin declares them. Set by
+	// the Service.
+	engineSettings map[string]string
 	// redactions are the environment values substituted into the settings the
 	// plugin was last configured with; see redactError.
 	redactMu   sync.Mutex
