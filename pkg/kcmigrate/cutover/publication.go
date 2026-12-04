@@ -96,32 +96,41 @@ func checkPublication(ctx context.Context, q Querier, versionNum int, name strin
 			return pubMismatch(name, "has a row filter or a column list, so it publishes less than the pipeline's tables")
 		}
 	}
-	rows, err := q.Query(ctx, `SELECT n.nspname || '.' || c.relname FROM pg_publication_rel r
+	// The tables are read and compared as (schema, name): "a.b".c and
+	// a."b.c" share the text a.b.c, so a string comparison would accept a
+	// publication of the other table.
+	rows, err := q.Query(ctx, `SELECT n.nspname, c.relname FROM pg_publication_rel r
 		JOIN pg_publication p ON p.oid = r.prpubid JOIN pg_class c ON c.oid = r.prrelid JOIN pg_namespace n ON n.oid = c.relnamespace
 		WHERE p.pubname = $1`, name)
 	if err != nil {
 		return pgErr(fmt.Sprintf("cannot read the tables of publication %q", name), err)
 	}
 	defer rows.Close()
-	var have []string
+	var have []Table
 	for rows.Next() {
-		var s string
-		if err := rows.Scan(&s); err != nil {
+		var t Table
+		if err := rows.Scan(&t.Schema, &t.Name); err != nil {
 			return pgErr("cannot read a publication table", err)
 		}
-		have = append(have, s)
+		have = append(have, t)
 	}
 	if err := rows.Err(); err != nil {
 		return pgErr("cannot read the tables of publication "+name, err)
 	}
-	want := make([]string, len(tables))
-	for i, t := range tables {
-		want[i] = t.String()
-	}
-	slices.Sort(have)
-	slices.Sort(want)
+	return comparePublicationTables(name, have, tables)
+}
+
+// comparePublicationTables is checkPublication's decision on the tables of
+// Conduit's publication (have) against the pipeline's (want), as relations.
+func comparePublicationTables(name string, have, want []Table) error {
+	have, want = slices.Clone(have), slices.Clone(want)
+	slices.SortFunc(have, compareTables)
+	slices.SortFunc(want, compareTables)
+	// Invariant 3: Conduit's slot streams what this publication lists, so it
+	// must list exactly the pipeline's tables, compared by (schema, name).
+	// guard: cutover-conduit-publication-tables tests=^TestComparePublicationTables$
 	if !slices.Equal(have, want) {
-		return pubMismatch(name, fmt.Sprintf("lists %v, and the pipeline's tables are %v", have, want))
+		return pubMismatch(name, fmt.Sprintf("lists [%s], and the pipeline's tables are [%s]", quotedList(have), quotedList(want)))
 	}
 	return nil
 }

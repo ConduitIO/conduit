@@ -24,6 +24,7 @@ connector-source-delete-hook-marks-instance
 cutover-adopt-exact
 cutover-captured-tables-equal
 cutover-captured-within-publication
+cutover-conduit-publication-tables
 cutover-list-set-without-pattern
 cutover-pattern-standalone
 cutover-publication-identity

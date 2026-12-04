@@ -37,7 +37,7 @@ func bigJournal(step Step, n int) *Journal {
 	j.Step = step
 	j.Publication.Tables = nil
 	for i := 0; i < n; i++ {
-		j.Publication.Tables = append(j.Publication.Tables, fmt.Sprintf("public.table_%05d_%s", i, strings.Repeat("x", 40)))
+		j.Publication.Tables = append(j.Publication.Tables, Table{"public", fmt.Sprintf("table_%05d_%s", i, strings.Repeat("x", 40))})
 	}
 	return j
 }
@@ -85,7 +85,7 @@ func TestJournal_KillMidWrite(t *testing.T) {
 			sawJournal = true
 			is.True(j.Step.Index() >= 0)
 			for _, tbl := range j.Publication.Tables { // every table of a complete write
-				is.True(strings.HasPrefix(tbl, "public.table_"))
+				is.True(tbl.Schema == "public" && strings.HasPrefix(tbl.Name, "table_"))
 			}
 			is.Equal(len(j.Publication.Tables), 3000)
 		}
@@ -124,10 +124,10 @@ func TestJournal_RoundTrip_Property(t *testing.T) {
 				Name: str.Draw(t, "slot"), ConsistentPoint: str.Draw(t, "c"), CreatingPID: rapid.Int32().Draw(t, "pid"),
 				CreatingBackendStart: str.Draw(t, "bs"),
 			},
-			Publication: JournalPublication{Name: str.Draw(t, "pub"), Tables: rapid.SliceOf(str).Draw(t, "tables"), Identity: str.Draw(t, "id")},
+			Publication: JournalPublication{Name: str.Draw(t, "pub"), Tables: rapid.SliceOf(rapid.Custom(func(t *rapid.T) Table { return Table{str.Draw(t, "schema"), str.Draw(t, "name")} })).Draw(t, "tables"), Identity: str.Draw(t, "id")},
 		}
 		if j.Publication.Tables == nil {
-			j.Publication.Tables = []string{}
+			j.Publication.Tables = []Table{}
 		}
 		dir, err := os.MkdirTemp(root, "j")
 		if err != nil {
