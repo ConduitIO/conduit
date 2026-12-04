@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -452,6 +453,63 @@ func TestContinue_ResumedAtStopping_DeleteNeedsTheTopicReader(t *testing.T) {
 	is.Equal(j2.Step, StepStopping) // the journal did not move
 }
 
+// debeziumCaptures starts a filtered-mode Debezium connector with the lists of
+// f and returns the tables of its publication, the set Debezium captures. It
+// is the reference ResolveTables is compared with: nothing about Debezium's
+// pattern syntax is assumed here.
+func (e *denv) debeziumCaptures(t *testing.T, name string, tc TableFilter) []Table {
+	t.Helper()
+	ctx := context.Background()
+	cfg := map[string]string{
+		"connector.class":   "io.debezium.connector.postgresql.PostgresConnector",
+		"database.hostname": "pg", "database.port": "5432", "database.user": "postgres", "database.password": "postgres",
+		"database.dbname": "inventory", "topic.prefix": name, "plugin.name": "pgoutput",
+		"slot.name": name + "_s", "publication.name": name + "_p", "publication.autocreate.mode": "filtered",
+		"snapshot.mode": "no_data", "tasks.max": "1",
+	}
+	for k, v := range map[string]string{
+		"schema.include.list": tc.SchemaInclude, "schema.exclude.list": tc.SchemaExclude,
+		"table.include.list": tc.TableInclude, "table.exclude.list": tc.TableExclude,
+	} {
+		if v != "" {
+			cfg[k] = v
+		}
+	}
+	e.post("/connectors", map[string]any{"name": name, "config": cfg}, http.StatusCreated)
+	t.Cleanup(func() {
+		_ = e.connect.Delete(ctx, name)
+		for i := 0; i < 100; i++ {
+			if _, err := e.admin.Exec(ctx, "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = $1", name+"_s"); err == nil {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		_, _ = e.admin.Exec(ctx, "DROP PUBLICATION IF EXISTS "+name+"_p")
+	})
+	var captured []Table
+	deadline := time.Now().Add(60 * time.Second)
+	for time.Now().Before(deadline) {
+		rows, err := e.admin.Query(ctx, "SELECT schemaname, tablename FROM pg_publication_tables WHERE pubname = $1 ORDER BY 1, 2", name+"_p")
+		if err != nil {
+			t.Fatal(err)
+		}
+		captured = nil
+		for rows.Next() {
+			var tb Table
+			if err := rows.Scan(&tb.Schema, &tb.Name); err != nil {
+				t.Fatal(err)
+			}
+			captured = append(captured, tb)
+		}
+		rows.Close()
+		if len(captured) > 0 {
+			break
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	return captured
+}
+
 // ResolveTables must select what Debezium captures. The expected set is not
 // written down here: a real Debezium 3.2 connector in filtered mode is given
 // each list and the tables in its publication are compared with ResolveTables.
@@ -478,53 +536,7 @@ func TestResolveTables_AgreesWithARealDebezium(t *testing.T) {
 		{TableExclude: "(?i)public\\." + e.id + "_orders|sc_" + e.id + ".*|public\\.mx_" + e.id},
 	} {
 		name := fmt.Sprintf("%s_%d", e.id, i)
-		cfg := map[string]string{
-			"connector.class":   "io.debezium.connector.postgresql.PostgresConnector",
-			"database.hostname": "pg", "database.port": "5432", "database.user": "postgres", "database.password": "postgres",
-			"database.dbname": "inventory", "topic.prefix": name, "plugin.name": "pgoutput",
-			"slot.name": name + "_s", "publication.name": name + "_p", "publication.autocreate.mode": "filtered",
-			"snapshot.mode": "no_data", "tasks.max": "1",
-		}
-		for k, v := range map[string]string{
-			"schema.include.list": tc.SchemaInclude, "schema.exclude.list": tc.SchemaExclude,
-			"table.include.list": tc.TableInclude, "table.exclude.list": tc.TableExclude,
-		} {
-			if v != "" {
-				cfg[k] = v
-			}
-		}
-		e.post("/connectors", map[string]any{"name": name, "config": cfg}, http.StatusCreated)
-		t.Cleanup(func() {
-			_ = e.connect.Delete(ctx, name)
-			for i := 0; i < 100; i++ {
-				if _, err := e.admin.Exec(ctx, "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = $1", name+"_s"); err == nil {
-					break
-				}
-				time.Sleep(100 * time.Millisecond)
-			}
-			_, _ = e.admin.Exec(ctx, "DROP PUBLICATION IF EXISTS "+name+"_p")
-		})
-		var captured []Table
-		deadline := time.Now().Add(60 * time.Second)
-		for time.Now().Before(deadline) {
-			rows, err := e.admin.Query(ctx, "SELECT schemaname, tablename FROM pg_publication_tables WHERE pubname = $1 ORDER BY 1, 2", name+"_p")
-			if err != nil {
-				t.Fatal(err)
-			}
-			captured = nil
-			for rows.Next() {
-				var tb Table
-				if err := rows.Scan(&tb.Schema, &tb.Name); err != nil {
-					t.Fatal(err)
-				}
-				captured = append(captured, tb)
-			}
-			rows.Close()
-			if len(captured) > 0 {
-				break
-			}
-			time.Sleep(300 * time.Millisecond)
-		}
+		captured := e.debeziumCaptures(t, name, tc)
 		t.Run(fmt.Sprintf("%+v", tc), func(t *testing.T) {
 			is := is.New(t)
 			is.True(len(captured) > 0) // Debezium created its filtered publication
@@ -534,6 +546,73 @@ func TestResolveTables_AgreesWithARealDebezium(t *testing.T) {
 			// Compare only the tables of this test and the pre-existing ones alike.
 			is.Equal(got, captured)
 			is.NoErr(CheckCapturedTables(ctx, e.admin, name+"_p", got))
+		})
+	}
+}
+
+// Debezium 3.2.4.Final captured rr_cb, rr_ci and rr_cx for
+// `public.<id>_rr_cb,public\.<id>_rr_c[a-z&&[^b]]` (Java's intersection class),
+// and the RE2 reading of that class matched none of them, so ResolveTables
+// returned only rr_cb with no error: in the default all_tables mode nothing
+// else catches it, and rr_ci would have left Conduit's publication. The
+// pattern is refused instead, and so is the rest of Java's class syntax.
+func TestResolveTables_RefusesWhatDebeziumReadsDifferently(t *testing.T) {
+	e := newDenv(t)
+	ctx := context.Background()
+	for _, n := range []string{"cb", "ci", "cx"} {
+		e.exec("CREATE TABLE public." + e.id + "_rr_" + n + " (id int primary key)")
+	}
+	t.Cleanup(func() {
+		for _, n := range []string{"cb", "ci", "cx"} {
+			_, _ = e.admin.Exec(ctx, "DROP TABLE IF EXISTS public."+e.id+"_rr_"+n)
+		}
+	})
+	for i, list := range []string{
+		"public." + e.id + "_rr_cb,public\\." + e.id + "_rr_c[a-z&&[^b]]",
+		"public\\." + e.id + "_rr_c[a-z&&[^b]]",
+		"public\\." + e.id + "_rr_c[a[i]]",
+	} {
+		tc := TableFilter{TableInclude: list}
+		t.Run(list, func(t *testing.T) {
+			is := is.New(t)
+			captured := e.debeziumCaptures(t, fmt.Sprintf("%s_rr%d", e.id, i), tc)
+			if i == 0 {
+				// The premise: Debezium captures all three.
+				is.Equal(len(captured), 3)
+			}
+			got, err := ResolveTables(ctx, e.admin, tc)
+			is.Equal(reason(err), "postgres.import.tables_not_captured")
+			is.Equal(len(got), 0)
+		})
+	}
+}
+
+// For the syntax the translator accepts, the tables ResolveTables selects are
+// the tables Debezium captures, including the edges where RE2 reads a pattern
+// differently: ASCII-only case folding (the Kelvin sign is not k, and [^k]
+// matches it), ASCII \d and \w, \W matching non-ASCII, a dot that excludes
+// every Java line terminator, and no folding of ss to the sharp s.
+func TestResolveTables_AcceptedSyntaxAgreesWithARealDebezium(t *testing.T) {
+	e := newDenv(t)
+	ctx := context.Background()
+	prefix := e.id + "_"
+	suffixes := []string{"\u212a", "\u017f", "\u0663", "\u00e9", "B", "b", "k", "7", "a\nb", "a\rb", "a\u0085b", "a\u2028b", "axb", "strasse", "stra\u00dfe"}
+	for _, s := range suffixes {
+		e.exec(`CREATE TABLE public."` + prefix + s + `" (id int primary key)`)
+	}
+	t.Cleanup(func() {
+		for _, s := range suffixes {
+			_, _ = e.admin.Exec(ctx, `DROP TABLE IF EXISTS public."`+prefix+s+`"`)
+		}
+	})
+	for i, pat := range []string{`[^k]`, `k`, `\W`, `\d`, `\w`, `a.b`, `[^b]`, `[a-c]`, `[^\d]`, `(?:a|b)`, `straSSe`, `a.?b`, `[a\-k]`} {
+		tc := TableFilter{TableInclude: `public\.` + prefix + pat}
+		t.Run(pat, func(t *testing.T) {
+			is := is.New(t)
+			captured := e.debeziumCaptures(t, fmt.Sprintf("%s_ac%d", e.id, i), tc)
+			got, err := ResolveTables(ctx, e.admin, tc)
+			is.NoErr(err)
+			is.Equal(got, captured)
 		})
 	}
 }
@@ -568,18 +647,57 @@ func TestHelperContinue(t *testing.T) {
 	time.Sleep(time.Minute)
 }
 
+// killSeed seeds the kill instants of TestContinue_KillMinus9_AtRandomInstants.
+// Zero (the default) takes the clock, so every run, CI included, probes
+// different instants; the seed is logged, and `-seed=<n>` replays a run.
+var killSeed = flag.Uint64("seed", 0, "seed of the kill instants in TestContinue_KillMinus9_AtRandomInstants (0: from the clock)")
+
+// killWindow is how long after its start the child may be killed. The child
+// needs a few tens of ms to exec; Prepare (preflight, publication, creating
+// the slot) and the steps to config_saved take a few hundred ms on a local
+// stack, Continue's waiting, stopping and stopped steps the following
+// seconds, and a run that has not finished by 5 s is in its tail.
+const killWindow = 5 * time.Second
+
+// killDelays draws n kill instants from [0, killWindow): one per stratum, with
+// the position inside a stratum random. The strata are quadratically spaced
+// (stratum i is [(i/n)^2, ((i+1)/n)^2) of the window), because the early steps
+// are packed into the first few hundred ms: even spacing put one stratum there
+// and every kill after it in waiting or later. With 12 rounds the first
+// three strata end at 35, 139 and 312 ms.
+func killDelays(seed uint64, n int) []time.Duration {
+	rng := rand.New(rand.NewPCG(seed, seed^0x9E3779B97F4A7C15))
+	out := make([]time.Duration, n)
+	at := func(x float64) float64 { return x * x * float64(killWindow) }
+	for i := range out {
+		lo, hi := at(float64(i)/float64(n)), at(float64(i+1)/float64(n))
+		out[i] = time.Duration(lo + rng.Float64()*(hi-lo))
+	}
+	return out
+}
+
 // SIGKILL at a random instant of Prepare and Continue, then run to completion:
 // whatever the kill interrupted, the re-run ends with Debezium stopped, one
 // Conduit slot, the same C the first run journalled, and a journal at stopped.
+// The instants come from killSeed, one per stratum of the first killWindow.
+// In 4 runs (48 kills) the kills landed before the first journal write and in
+// publication, slot_created, waiting, stopping and stopped; the step counts of
+// each run are logged.
 func TestContinue_KillMinus9_AtRandomInstants(t *testing.T) {
 	rounds := 12
 	if testing.Short() {
 		rounds = 3
 	}
-	rng := rand.New(rand.NewPCG(7, 11))
-	for i := 0; i < rounds; i++ {
-		delay := time.Duration(300+rng.IntN(4200)) * time.Millisecond
+	seed := *killSeed
+	if seed == 0 {
+		seed = uint64(time.Now().UnixNano())
+	}
+	t.Logf("kill instants seeded with -seed=%d; a failure reproduces with: go test -tags cutover_dbz -run '^TestContinue_KillMinus9_AtRandomInstants$' ./pkg/kcmigrate/cutover -seed=%d", seed, seed)
+	hit := map[Step]int{}
+	t.Cleanup(func() { t.Logf("seed %d: kills by journal step: %v", seed, hit) })
+	for i, delay := range killDelays(seed, rounds) {
 		t.Run(fmt.Sprintf("round %d kill after %s", i, delay.Round(time.Millisecond)), func(t *testing.T) {
+			t.Logf("seed %d", seed)
 			e := newDenv(t)
 			is := is.New(t)
 			ctx := context.Background()
@@ -620,6 +738,7 @@ func TestContinue_KillMinus9_AtRandomInstants(t *testing.T) {
 			stop()
 
 			t.Logf("killed with the journal at %q", killedAt)
+			hit[killedAt]++
 			j2, err := ReadJournal(e.dir, e.p.Pipeline)
 			is.NoErr(err)
 			is.Equal(j2.Step, StepStopped)

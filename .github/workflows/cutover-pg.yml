@@ -90,6 +90,9 @@ jobs:
     timeout-minutes: 30
     env:
       COMPOSE_PROJECT: cutover-dbz-${{ github.run_id }}
+      # The version the design's evidence (and every cited observation) is for,
+      # not a floating tag.
+      DBZ_VERSION: 3.2.4.Final
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
