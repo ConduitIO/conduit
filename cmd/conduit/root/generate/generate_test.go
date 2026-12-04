@@ -349,7 +349,7 @@ func TestExecuteWithResult_SensitiveRequestWithProcessor_ReportsIntent(t *testin
       - id: drop-ssn
         plugin: "builtin:field.exclude"
         settings:
-          fields: ".Payload.After.ssn"
+          fields: ".Payload.After.ssn,.Payload.Before.ssn"
 `
 	cmd, _ := newTestCommand(t, "anonymize customer records from postgres to s3", Flags{Out: out, MaxRetries: 2}, reply)
 

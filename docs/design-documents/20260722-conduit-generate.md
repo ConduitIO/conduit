@@ -706,8 +706,11 @@ fails with `generate.sensitive_intent_unverified` unless, for every such noun:
 
 - **(a)** the pipeline has a `field.exclude` processor, or a `field.set` whose `value` is a constant
   literal (not a template that reads the field, another sensitive field, a whole-record reference,
-  `index` or a bare dot), with no `condition`, whose configured field (`fields` / `field`) names that
-  noun; or
+  `index` or a bare dot; a template passes only if every reference is a specific non-sensitive path),
+  with no `condition`, on the data field the request names: `.Payload.After.<noun>`, and
+  `.Payload.Before.<noun>` too when the source may emit a before image (every source except
+  generator, file and s3). The path segment must be the noun (or the identifier the request wrote), not
+  a name that merely contains it: `.Metadata.ssn`, `.Key.ssn` and `ssn_verified` do not cover `ssn`; or
 - **(b)** the caller passed `--allow-sensitive-passthrough`, which says in its own name that the
   sensitive fields flow through unmodified. `--json` then reports `intent.sensitivePassthrough: true`
   and the human output prints a warning.
