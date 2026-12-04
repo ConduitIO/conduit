@@ -174,6 +174,8 @@ github.com/conduitio/conduit-connector-generator v0.11.0 h1:rli1Ji+j29xhUvRY4d4n
 github.com/conduitio/conduit-connector-generator v0.11.0/go.mod h1:wntqnk7FWdhcJ6DoOhT7ObBu9tdHkaR5dDwBJD/fqU0=
 github.com/conduitio/conduit-connector-kafka v0.18.0 h1:rvbE9tpmfHrXyzR62Pv0BxSalB5p5nHDooIMitkhCr8=
 github.com/conduitio/conduit-connector-kafka v0.18.0/go.mod h1:0/y8XguaGxNjRuivkOA4ZNBQSPQtW+1JpvR+MeTsIVU=
+github.com/conduitio/conduit-connector-kafka v0.18.2-0.20261204073025-aa99dc686496 h1:yDKpuu8fquwqoH2tAaEOyZ6ns2AeMmzjTgF1NFaOL2Y=
+github.com/conduitio/conduit-connector-kafka v0.18.2-0.20261204073025-aa99dc686496/go.mod h1:LWNwP2SmvucTPEmc+aEA6nZcwbKYuLqhBmYh2bS6ydc=
 github.com/conduitio/conduit-connector-log v0.9.0 h1:PSeuJ49C45c/wMUG2jQlgn2g4G3ydl5eHb0WORHMrZI=
 github.com/conduitio/conduit-connector-log v0.9.0/go.mod h1:VDxq8uZwVXc1MNa19ikqtlj6BGZQtO0jAfitKpBkzfc=
 github.com/conduitio/conduit-connector-postgres v0.24.1 h1:MprRRh57v45iTxR3x1F8+7lGO0qjOC8yI0N96Xi1Fpw=
@@ -666,6 +668,8 @@ github.com/twmb/franz-go/pkg/kfake v0.0.0-20261013022759-7b6cac30a57a h1:dUzXDhE
 github.com/twmb/franz-go/pkg/kfake v0.0.0-20261013022759-7b6cac30a57a/go.mod h1:7XoYdOMQWHU4FLD9qg991kFuEiUua9DqluFE+JVdXjM=
 github.com/twmb/franz-go/pkg/kmsg v1.15.1 h1:3sj7ekbH33t73nsBcHS0wtp/PyMIViHLNItZrE8V9zM=
 github.com/twmb/franz-go/pkg/kmsg v1.15.1/go.mod h1:sGkGxKexpRLBThFHJLjjywcyfkK09qB/g+X+wFWZQ/A=
+github.com/twmb/franz-go/pkg/kmsg v1.15.2 h1:uqpiNaTc2xbXNPXu1xFrOuUkQKwkwRmy43lOQINpqk0=
+github.com/twmb/franz-go/pkg/kmsg v1.15.2/go.mod h1:sGkGxKexpRLBThFHJLjjywcyfkK09qB/g+X+wFWZQ/A=
 github.com/twmb/franz-go/pkg/sr v1.8.0 h1:50iiB5/p9fEntgzd5S/FCd6v3Kkt0D26OtjBxNKjZcs=
 github.com/twmb/franz-go/pkg/sr v1.8.0/go.mod h1:64CsHlsQnyFRq1sYPcCmlRrEG3PlLPb6cDddx2wGr28=
 github.com/twmb/go-cache v1.4.0 h1:GH5epdpUr/I6VXTFlDw07wrzxvZiXbPAmVXmnB4fjXI=

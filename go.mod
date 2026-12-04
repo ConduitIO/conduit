@@ -13,7 +13,7 @@ require (
 	github.com/conduitio/conduit-commons v0.14.0
 	github.com/conduitio/conduit-connector-file v0.13.0
 	github.com/conduitio/conduit-connector-generator v0.11.0
-	github.com/conduitio/conduit-connector-kafka v0.18.0
+	github.com/conduitio/conduit-connector-kafka v0.18.2-0.20261204073025-aa99dc686496
 	github.com/conduitio/conduit-connector-log v0.9.0
 	github.com/conduitio/conduit-connector-postgres v0.24.1
 	github.com/conduitio/conduit-connector-protocol v0.12.1
@@ -63,7 +63,7 @@ require (
 	github.com/stretchr/testify v1.12.1
 	github.com/tetratelabs/wazero v1.12.0
 	github.com/twmb/franz-go v1.22.2
-	github.com/twmb/franz-go/pkg/kmsg v1.15.1
+	github.com/twmb/franz-go/pkg/kmsg v1.15.2
 	github.com/twmb/franz-go/pkg/sr v1.8.0
 	github.com/twmb/go-cache v1.4.0
 	go.uber.org/mock v0.6.0
