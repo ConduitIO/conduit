@@ -20,6 +20,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -31,6 +32,25 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
+
+// maxDisplay bounds a displayed value, in runes.
+const maxDisplay = 64
+
+// display formats text that came from somewhere the operator does not control
+// (pg_stat_activity: any client sets its application_name, and a role name or a
+// prepared transaction's gid can hold any character) for an error message: cut
+// to maxDisplay runes and quoted with strconv.Quote, which escapes control
+// characters, newlines, bidirectional overrides and line separators. A value
+// that is quoted cannot start a line of its own, clear the screen or close a
+// JSON string in the operator's output.
+func display(s string) string {
+	r := []rune(s)
+	cut := ""
+	if len(r) > maxDisplay {
+		r, cut = r[:maxDisplay], "…"
+	}
+	return strconv.Quote(string(r)) + cut
+}
 
 // lockPrefix starts the name of every lock slot.
 const lockPrefix = "conduit_migrate_lock_"
@@ -167,13 +187,13 @@ func heldError(ctx context.Context, q Querier, lock string, protected []string) 
 	if pid != nil {
 		holder = fmt.Sprintf("held by pid %d", *pid)
 		if app != nil {
-			holder += ", application_name " + *app
+			holder += ", application_name " + display(*app)
 		}
 		if addr != nil {
-			holder += ", client_addr " + *addr
+			holder += ", client_addr " + display(*addr)
 		}
 		if start != nil {
-			holder += ", backend_start " + *start
+			holder += ", backend_start " + display(*start)
 		}
 	}
 	ce := conduiterr.New(kcmigrate.CodeOperationInProgress, fmt.Sprintf("another operation holds the lock for %s (%s)", strings.Join(protected, ", "), holder))

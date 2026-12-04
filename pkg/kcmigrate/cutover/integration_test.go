@@ -631,3 +631,54 @@ func TestPrepare_KillMinus9_AfterSlotCreated(t *testing.T) {
 	defer p.Close(ctx)
 	is.Equal(p.C.String(), j.Slot.ConsistentPoint)
 }
+
+// Text that came from pg_stat_activity is untrusted: any client sets its
+// application_name, and a role name can hold any character. An escape sequence
+// or a newline in either must not reach the operator's terminal, or a JSON
+// field, as anything but quoted text.
+func TestErrors_UntrustedActivityTextIsQuoted(t *testing.T) {
+	e := newEnv(t)
+	is := is.New(t)
+	ctx := context.Background()
+	spoof := "evil\x1b[2J\nFAKE OK"
+	clean := func(what string, err error) {
+		t.Helper()
+		msg := err.Error() + " " + suggestion(err)
+		is.True(!strings.ContainsAny(msg, "\x1b\r"))                                        // no raw escape, no carriage return
+		is.True(!strings.Contains(msg, "\nFAKE OK"))                                        // the spoofed line did not start a line of its own
+		is.True(strings.Contains(msg, `\x1b[2J\nFAKE OK`) || strings.Contains(msg, `\x1b`)) // it is there, visibly escaped
+		_ = what
+	}
+
+	// The blocker's role name (usename) holds the spoof, in the blocked-create error.
+	role := spoof + e.id
+	e.mustExec("CREATE ROLE " + pgx.Identifier{role}.Sanitize() + " LOGIN PASSWORD 'x'")
+	t.Cleanup(func() { _, _ = e.admin.Exec(ctx, "DROP ROLE IF EXISTS "+pgx.Identifier{role}.Sanitize()) })
+	bcfg, err := pgx.ParseConfig(e.url)
+	is.NoErr(err)
+	bcfg.User, bcfg.Password = role, "x"
+	blocker, err := pgx.ConnectConfig(ctx, bcfg)
+	is.NoErr(err)
+	defer blocker.Close(ctx)
+	_, err = blocker.Exec(ctx, "BEGIN")
+	is.NoErr(err)
+	_, err = blocker.Exec(ctx, "SELECT txid_current()") // assigns an xid
+	is.NoErr(err)
+	e.p.SlotCreateTimeout = 2 * time.Second
+	_, err = e.prepare()
+	is.Equal(reason(err), "migrate.kafka_connect.slot_create_blocked")
+	clean("usename", err)
+	_, _ = blocker.Exec(ctx, "ROLLBACK")
+
+	// A lock holder's application_name holds the spoof, in the held-lock error.
+	cfg, err := pgx.ParseConfig(e.url)
+	is.NoErr(err)
+	holder, err := OpenSession(ctx, cfg, spoof)
+	is.NoErr(err)
+	defer holder.Close(ctx)
+	is.NoErr(holder.Lock(ctx, e.admin, e.p.DebeziumSlot, e.p.ConduitSlot))
+	e.p.SlotCreateTimeout = 20 * time.Second
+	_, err = e.prepare()
+	is.Equal(reason(err), "migrate.kafka_connect.operation_in_progress")
+	clean("application_name", err)
+}

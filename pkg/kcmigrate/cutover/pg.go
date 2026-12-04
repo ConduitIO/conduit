@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"regexp/syntax"
 	"slices"
 	"strings"
 
@@ -291,15 +292,44 @@ func compilePatterns(list string) ([]*regexp.Regexp, error) {
 		if p = strings.TrimSpace(p); p == "" {
 			continue
 		}
-		re, err := regexp.Compile("^(?:" + p + ")$")
+		re, err := anchoredPattern(p)
 		if err != nil {
 			ce := conduiterr.New(kcmigrate.CodeTablesNotCapturedPG, fmt.Sprintf("the table pattern %q is not a regular expression this command can evaluate (%v)", p, err))
-			ce.Suggestion = "Rewrite the pattern without Java-only regex features, or list the tables explicitly."
+			ce.Suggestion = "Rewrite the pattern without Java-only regex features or unbalanced parentheses, or list the tables explicitly."
 			return nil, ce
 		}
 		out = append(out, re)
 	}
 	return out, nil
+}
+
+// anchoredPattern compiles p so that it must match a whole name. The pattern
+// is the operator's, but it is wrapped in an anchor, and a pattern that is not
+// one self-contained expression can break out of the wrapper: `a)|(b` wrapped
+// as `^(?:a)|(b)$` is unanchored and would match any name containing "a" or
+// ending in "b", pulling extra tables into the cutover. So p must parse on its
+// own first (an unbalanced parenthesis does not), and the anchored whole must
+// be one concatenation that starts with the beginning of the text and ends
+// with the end of it.
+func anchoredPattern(p string) (*regexp.Regexp, error) {
+	// Invariant 3: a table pattern must not select more tables than it names.
+	// guard: cutover-pattern-standalone tests=^TestCompilePatterns_CannotEscapeTheAnchors$
+	if _, err := syntax.Parse(p, syntax.Perl); err != nil {
+		return nil, err
+	}
+	// Defense in depth: even a pattern that parses alone must come out as one
+	// anchored concatenation once wrapped.
+	wrapped := "^(?:" + p + ")$"
+	tree, err := syntax.Parse(wrapped, syntax.Perl)
+	if err != nil {
+		return nil, err
+	}
+	tree = tree.Simplify()
+	if tree.Op != syntax.OpConcat || len(tree.Sub) < 2 ||
+		tree.Sub[0].Op != syntax.OpBeginText || tree.Sub[len(tree.Sub)-1].Op != syntax.OpEndText {
+		return nil, cerrors.New("the pattern is not a single expression")
+	}
+	return regexp.Compile(wrapped)
 }
 
 func matchAny(res []*regexp.Regexp, s string) bool {

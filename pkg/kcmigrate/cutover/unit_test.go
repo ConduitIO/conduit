@@ -288,3 +288,47 @@ func TestMatchJournal(t *testing.T) {
 		})
 	}
 }
+
+// A table pattern cannot escape its anchors. `a)|(b` wrapped as `^(?:a)|(b)$`
+// is unanchored, matches any name containing "a" or ending in "b", and would
+// pull extra tables into the cutover. The pattern must parse on its own, and
+// the anchored whole must be one expression from the first to the last byte.
+func TestCompilePatterns_CannotEscapeTheAnchors(t *testing.T) {
+	// `a)(b` wraps to a valid anchored concatenation: only the standalone
+	// parse of the pattern rejects it.
+	for _, bad := range []string{`a)|(b`, `x)|.*|(y`, `a)(b`, `a)`, `(a`, `)(`, `a)|(b|c`, `\Qa`, `a)$|^(b`} {
+		t.Run(bad, func(t *testing.T) {
+			res, err := compilePatterns(bad)
+			is.New(t).Equal(reason(err), "postgres.import.tables_not_captured")
+			is.New(t).Equal(len(res), 0)
+		})
+	}
+
+	// A valid alternation stays anchored as a whole.
+	is := is.New(t)
+	res, err := compilePatterns(`public\.a|public\.b`)
+	is.NoErr(err)
+	is.Equal(len(res), 1)
+	for _, ok := range []string{"public.a", "public.b"} {
+		is.True(matchAny(res, ok))
+	}
+	for _, no := range []string{"public.ab", "xpublic.a", "public.bx", "public.a.b", "other.public.a", ""} {
+		is.True(!matchAny(res, no)) // not "contains", not "starts with", not "ends with"
+	}
+}
+
+// What a client or a role name can put in a display string never reaches the
+// operator's terminal or a JSON field as a control sequence.
+func TestDisplay_NeutralisesUntrustedText(t *testing.T) {
+	is := is.New(t)
+	spoof := "ok\x1b[2J\nFAKE OK"
+	got := display(spoof)
+	is.True(!strings.ContainsAny(got, "\x1b\n\r")) // no raw escape, newline or carriage return
+	is.True(strings.HasPrefix(got, `"`) && strings.HasSuffix(got, `"`))
+	is.True(strings.Contains(got, `\x1b`)) // visible, not executed
+
+	long := display(strings.Repeat("a", 500))
+	is.True(len([]rune(long)) <= 64+len(`"…"`)+2) // bounded
+	is.Equal(display(""), `""`)
+	is.True(!strings.ContainsAny(display("a‮b\x00c d"), "‮\x00 ")) // bidi override, NUL, line separator
+}

@@ -365,7 +365,7 @@ func (p *Prepared) blocked(ctx context.Context, why string) error {
 			var pid int32
 			var user, app, started, state string
 			if rows.Scan(&pid, &user, &app, &started, &state) == nil {
-				lines = append(lines, fmt.Sprintf("pid %d user %s application_name %q transaction since %s (%s)", pid, user, app, started, state))
+				lines = append(lines, fmt.Sprintf("pid %d user %s application_name %s transaction since %s (%s)", pid, display(user), display(app), display(started), display(state)))
 			}
 		}
 	}
@@ -375,7 +375,7 @@ func (p *Prepared) blocked(ctx context.Context, why string) error {
 		for prows.Next() {
 			var gid, prepared, owner string
 			if prows.Scan(&gid, &prepared, &owner) == nil {
-				lines = append(lines, fmt.Sprintf("prepared transaction %q by %s since %s", gid, owner, prepared))
+				lines = append(lines, fmt.Sprintf("prepared transaction %s by %s since %s", display(gid), display(owner), display(prepared)))
 			}
 		}
 	}
@@ -562,6 +562,6 @@ func (p *Prepared) orphan(ctx context.Context, s *SlotRow) error {
 		pid = *s.ActivePID
 	}
 	j := p.Journal.Slot
-	return p.blocked(ctx, fmt.Sprintf("slot %q is still being created by pid %d (application_name %q, backend_start %s, client_addr %s); the journal recorded pid %d, backend_start %s",
-		s.Name, pid, app, start, addr, j.CreatingPID, j.CreatingBackendStart))
+	return p.blocked(ctx, fmt.Sprintf("slot %q is still being created by pid %d (application_name %s, backend_start %s, client_addr %s); the journal recorded pid %d, backend_start %s",
+		s.Name, pid, display(app), display(start), display(addr), j.CreatingPID, display(j.CreatingBackendStart)))
 }

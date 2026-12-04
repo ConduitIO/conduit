@@ -22,6 +22,7 @@ connector-restore-no-overwrite
 connector-restore-no-store-write-in-txn
 connector-source-delete-hook-marks-instance
 cutover-adopt-exact
+cutover-pattern-standalone
 cutover-publication-identity
 cutover-slot-must-be-at-c
 cutover-slot-needs-journal
