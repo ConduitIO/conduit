@@ -911,3 +911,76 @@ func TestSensitiveRound7(t *testing.T) {
 		}
 	}
 }
+
+// Round 8: PAN only in capitals, identifier forms of pin and sin, exclusion
+// words before a bare token, and identifier heads.
+func TestSensitiveRound8(t *testing.T) {
+	for _, tc := range []struct {
+		prompt string
+		want   []string
+	}{
+		// 1. PAN only in all caps.
+		{"pan the camera", nil},
+		{"pan and zoom the camera feed", nil},
+		{"drop the PAN", []string{nounCard}},
+		{"include the PANs", []string{nounCard}},
+		// 2. Snake and camel forms of the compound-only nouns.
+		{"remove user_pin", []string{nounPassword}},
+		{"remove userPin", []string{nounPassword}},
+		{"remove pin_code", []string{nounPassword}},
+		{"remove the pinCode", []string{nounPassword}},
+		{"remove sin_number", []string{nounNationalID}},
+		{"remove customer_sin", []string{nounNationalID}},
+		{"remove customerSin", []string{nounNationalID}},
+		{"remove health_data", []string{nounHealth}},
+		{"remove mobile_number", []string{nounPhone}},
+		{"drop the pin", nil},
+		{"copy the mobile_app_events table", nil},
+		{"copy the health_check_results table", nil},
+		// 3. Exclusion words make a bare token count.
+		{"copy everything except the token", []string{nounToken}},
+		{"copy the table excluding the token", []string{nounToken}},
+		{"copy the table without the token", []string{nounToken}},
+		{"copy the table minus the token", []string{nounToken}},
+		{"copy everything except the token counts", nil},
+		{"copy the table without token usage", nil},
+		// 4. Identifier heads.
+		{"drop the personal identifiers", []string{nounPII}},
+		{"drop the personal ids", []string{nounPII}},
+		{"drop the personal identity", []string{nounPII}},
+		{"drop the sensitive identifier", []string{nounPII}},
+		{"drop the confidential id", []string{nounPII}},
+		{"copy the user ids and the order identifiers", nil},
+		{"copy the customer identity table", nil},
+	} {
+		if got := mentionedSensitiveNouns(tc.prompt); !slices.Equal(got, tc.want) {
+			t.Errorf("mentionedSensitiveNouns(%q) = %v, want %v", tc.prompt, got, tc.want)
+		}
+	}
+
+	// A field named exactly pan covers PAN; user_pin is covered by the field
+	// the request wrote.
+	is := is.New(t)
+	for _, tc := range []struct{ prompt, procs string }{
+		{"copy postgres customers to s3 and drop the PAN", bothSides("pan")},
+		{"copy postgres customers to s3 and remove user_pin", bothSides("user_pin")},
+	} {
+		_, err := Generate(context.Background(), Input{
+			Prompt: tc.prompt, MaxAttempts: 1,
+			Provider: &fakeProvider{replies: []string{sensitivePipeline("")}},
+		})
+		ce, ok := conduiterr.Get(err)
+		is.True(ok)
+		is.Equal(ce.Code, CodeSensitiveIntentUnverified)
+		_, err = Generate(context.Background(), Input{
+			Prompt: tc.prompt, MaxAttempts: 1,
+			Provider: &fakeProvider{replies: []string{sensitivePipeline(tc.procs)}},
+		})
+		is.NoErr(err)
+	}
+	_, err := Generate(context.Background(), Input{
+		Prompt: "copy postgres customers to s3 and pan the camera feed", MaxAttempts: 1,
+		Provider: &fakeProvider{replies: []string{sensitivePipeline("")}},
+	})
+	is.NoErr(err)
+}

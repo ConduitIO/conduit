@@ -109,7 +109,7 @@ var sensitiveNounTable = []struct {
 	{nounEmail, "email, e mail, email address, emailaddress"},
 	{nounPassword, "password, passwd, pwd, passcode, passphrase, pin code, pin number, otp, one time password"},
 	{nounPhone, "phone, telephone, tel, tel number, tel no, contact number, mobile number, mobile phone, cell number, cell phone, cellphone"},
-	{nounCard, "credit card, debit card, card number, card no, creditcard, cardnumber, cc, ccn, cvv, cvv2, cvc, cvc2, security code, pan"},
+	{nounCard, "credit card, debit card, card number, card no, creditcard, cardnumber, cc, ccn, cvv, cvv2, cvc, cvc2, security code"},
 	{nounDOB, "dob, date of birth, birth date, birthdate, birthday"},
 	{nounAddress, "address"},
 	{nounIBAN, "iban"},
@@ -203,6 +203,25 @@ func nounsIn(text string, fieldName bool) []string {
 	for _, m := range capsAcronym.FindAllString(text, -1) {
 		add(capsAcronymNoun[strings.TrimSuffix(m, "s")])
 	}
+	// "pin" and "sin" inside a snake_case or camelCase identifier (user_pin,
+	// userPin, customer_sin) are the field: the ambiguity is a property of
+	// prose words. The other compound-only nouns match through their
+	// compounds, which the identifier split already exposes (pin_code,
+	// health_data).
+	for _, tok := range identifierTokens.FindAllString(text, -1) {
+		parts := splitIdentifier([]rune(tok))
+		if len(parts) < 2 {
+			continue
+		}
+		for _, p := range parts {
+			switch p {
+			case "pin":
+				add(nounPassword)
+			case "sin":
+				add(nounNationalID)
+			}
+		}
+	}
 	if bareToken(words, fieldName) {
 		add(nounToken)
 	}
@@ -228,6 +247,10 @@ func nounsIn(text string, fieldName bool) []string {
 	return out
 }
 
+// identifierTokens matches word-shaped runs; those with an underscore or a
+// camelCase hump are identifiers.
+var identifierTokens = regexp.MustCompile(`[A-Za-z0-9_]+`)
+
 // capsAcronym matches the case-sensitive acronyms PIN, SIN, PHI and PAN.
 var capsAcronym = regexp.MustCompile(`\b(?:PIN|SIN|PHI|PAN)s?\b`)
 
@@ -241,7 +264,7 @@ var capsAcronymNoun = map[string]string{"PIN": nounPassword, "SIN": nounNational
 // request that only mentions the field ("copy users with their tokens") is
 // not caught, which the compound forms and a "token field/column" cover.
 var tokenVerbs = inflectAll(strings.Fields(
-	"remove drop exclude strip delete omit erase purge suppress mask redact hide censor anonymize anonymise obfuscate scrub hash encrypt conceal"))
+	"remove drop exclude except without minus strip delete omit erase purge suppress mask redact hide censor anonymize anonymise obfuscate scrub hash encrypt conceal"))
 
 // tokenOrdinaryFollowers make a bare "token" a count or a limit, not a value.
 var tokenOrdinaryFollowers = wordSet("count usage bucket limit rate metric budget quota")
@@ -284,7 +307,7 @@ var ssHash = regexp.MustCompile(`(?i)\bss\s*#`)
 // "user data") has no qualifier and does not match.
 var (
 	genericQualifiers = wordSet("private personal sensitive confidential protected identifying identifiable regulated contact secret restricted")
-	genericHeads      = wordSet("data info information detail field column attribute record value")
+	genericHeads      = wordSet("data info information detail field column attribute record value identifier id identity")
 )
 
 // pronounHeads stand for the fields a qualifier picks out: "remove anything
@@ -439,6 +462,8 @@ func singular(w string) string {
 		return "diagnosi"
 	case strings.HasSuffix(w, "sses"):
 		return w[:len(w)-2]
+	case strings.HasSuffix(w, "us"): // "minus", "status": not plurals
+		return w
 	case len(w) > 2 && strings.HasSuffix(w, "s") && !strings.HasSuffix(w, "ss"):
 		return w[:len(w)-1]
 	}
@@ -633,6 +658,8 @@ func segmentNouns(seg string, idents map[string]bool) []string {
 	// of the bare words is a property of requests, not of field names.
 	if len(words) == 1 {
 		switch words[0] {
+		case "pan":
+			out = appendUnique(out, nounCard)
 		case "pin":
 			out = appendUnique(out, nounPassword)
 		case "sin":
