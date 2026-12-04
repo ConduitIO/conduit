@@ -19,7 +19,7 @@ The decisions, in one paragraph. **Publish one document set, "Conduit Plugin Spe
 protocol v3.** Protocol v2 is an informative appendix ("what a v2 plugin does"), because it is removed no earlier
 than v0.24 and a normative spec for a protocol that disappears one release later is waste. **Version the spec
 separately from the wire protocol and from the suite revision**, with a rule that ties them together. **Four
-conformance levels**, L0 wire, L1 data, L2 crash, L3 verified, where only L3 involves a maintainer-controlled run and
+conformance levels**, L0 wire, L1 data, L2 crash, L3 reproduced, where only L3 involves a maintainer-controlled run and
 L0 to L2 are self-attested with signed evidence. **Run the conformance suite from `conduit-connector-sdk` first**
 (the seam already designed in the Rust SDK preview), wrapped later by `conduit plugins conformance`. **Do not move the
 proto files in v0.23.** And **rename the third-party mark**, because `certified` already means something else in the
@@ -150,7 +150,12 @@ bespoke DSL".
 | **Suite revision** (SemVer) | the cases and report | `2.0.1`, suite major `2` | a case is added, changed or removed |
 
 Rule: **a spec MAJOR bump if and only if the wire protocol version bumps** (spec 1.x describes protocol v3; spec 2.x
-would describe v4). **A spec MINOR adds an optional capability, a new feature ID or a new level-scoped case.** A spec
+would describe v4). **A spec MINOR adds an optional capability or a new feature ID, or a new case that codifies
+behavior the engine already has.** A MINOR never adds a MUST by decision of the spec alone: each new MUST in a MINOR names the existing
+engine behavior it codifies, with a test against the engine's own client (`pconnector/client`) that passes on the
+released engine before the text is written. A case that a previously conformant plugin could fail because the
+engine does not require it today changes the behavioral contract on an unchanged wire. That is a protocol
+versioning discussion with DeVaris, not a MINOR, and ships as a new wire version or an explicit optional capability. A spec
 PATCH is a clarification with no case change. The suite revision is recorded in every report with the case-set hash
 (it already is, in the SDK report), so "passes" always names the cases. The mapping `spec X.Y -> suite revisions
 that implement it` is a table in `features.yaml`.
@@ -170,7 +175,7 @@ Levels apply to a **plugin** (a connector binary) and, with a kitchen-sink plugi
 | **L0** | Wire | Handshake and version negotiation (including offering v3 and failing cleanly when the peer offers none), health service, `Specify` validity, config validation with stable error codes and config paths, lifecycle order, `Stop` and `Teardown`, `GRPCController.Shutdown`, stdio, oversize-record behavior, exit behavior | the binary only |
 | **L1** | Data | Everything in L0, plus the read/write contract over the real protocol: source `Run` emits records with positions and resumes from an acked position; destination acks only after the write is durable (the check acceptance v2 added for exactly this); ack ordering; mixed batch sizes; schema and large-record cases; graceful stop | a fixture config for a real or synthetic system |
 | **L2** | Crash | Everything in L1, plus `kill -9` of the plugin mid-read, mid-write and mid-ack, and a restart from the last acked position with at-least-once preserved and redelivery bounded by the connector's declared `MaxRedelivery` (or `ExactResume`) | a fixture config, and the plugin as a real process the runner can SIGKILL |
-| **L3** | Verified | L2, reproduced by a **maintainer-controlled run** from the published source at the release commit, with the report's case set matching, and the claims (idempotence, ordering, schema policy) accepted by a maintainer | a registry-side job, and a maintainer review of any exception |
+| **L3** | Reproduced | L2, reproduced by a **maintainer-controlled run** from the published source at the release commit, with the report's case set matching, and the claims (idempotence, ordering, schema policy) accepted by a maintainer | a registry-side job, and a maintainer review of any exception |
 
 The existing cases of acceptance suite v2 are assigned a level in the case table: the specification and
 configuration tests are L0 and L1, the data-path and ordering cases are L1, the crash and replay cases (the ones that
@@ -232,10 +237,14 @@ Three assurance levels, shown separately in the registry and the badge text:
    model the registry already uses for artifacts. The registry index CI checks the certificate identity and issuer
    against the entry's pinned publisher identity and re-verifies the digest. It proves **who ran it and on what**, not
    that the run was honest.
-3. **Registry-verified (L3).** A maintainer-controlled job rebuilds from the release commit with the pinned runner,
+3. **Registry-reproduced (L3).** A maintainer-controlled job rebuilds from the release commit with the pinned runner,
    runs the suite with fixtures (credentials held by the registry, not the author), and compares the case set,
    suite source hash and, where the build is reproducible, the binary hash, as the acceptance design's "registry-side
-   re-run" describes. A mismatch fails the listing. This is the only level that supports the word "verified".
+   re-run" describes. A mismatch fails the listing. This is the only level that may say "reproduced".
+
+Conformance levels and registry tiers are independent axes: a plugin's tier (`verified`, `community`, and so on) is
+assigned by the registry rules, and a level never implies a tier or the reverse. As a level or assurance name the word
+"verified" is not used; it names only the registry tier.
 
 Who builds the registry-side job is the acceptance suite design's open item and remains a decision here (open
 decision 3). Until it exists, nothing is shown above "provenance-attested", and the docs say why.
@@ -261,7 +270,7 @@ without special-casing, the levels or the runner are wrong.
   doc ("published as a conformance level"). Reason: a community-tier plugin would otherwise show "Certified" next to a
   tier that says it carries no support commitment, which is the confusion the tier system was written to avoid.
 - Use policy: the name "Conduit" and the conformance wording may be used for plugins whose registry claim is
-  provenance-attested or verified at that level and spec. A claim against a removed spec version is "stale".
+  provenance-attested or reproduced at that level and spec. A claim against a removed spec version is "stale".
   Who owns the trademark and whether a written policy is needed is **UNVERIFIED** (no trademark text was found in
   the repositories read); the open decision asks DeVaris.
 - The badge text states what it certifies: **protocol behavior at the stated level, not the quality of the integration
@@ -305,10 +314,10 @@ to change for another language. If DeVaris wants Ruby specifically, that is a do
 | Case | What happens | Mitigation and test |
 | --- | --- | --- |
 | The runner is wrong, so every SDK is wrong the same way | A false pass or a false fail repeated across plugins | Reference mutants per case; runner changes touching ack, position or crash are Tier 1; the Go in-process suite stays as a cross-check on the shared cases |
-| A report is forged or edited | A plugin shows a level it did not reach | Provenance-attested level binds report to identity and digest; only L3 uses the word "verified"; mismatch of `ExpectedCaseIDs` or case-set hash is a refusal |
+| A report is forged or edited | A plugin shows a level it did not reach | Provenance-attested level binds report to identity and digest; only L3 may say "reproduced"; mismatch of `ExpectedCaseIDs` or case-set hash is a refusal |
 | Author runs against a debug build or a different binary than released | Claim does not describe the shipped artifact | The report records the artifact SHA-256 and the workflow requires it to equal the release asset; the registry re-checks |
 | Spec and proto drift (the spec says X, the protocol repo does Y) | Authors implement the spec and break | The spec repository pins the protocol tag and BSR digest and a CI job fails on a mismatch; scenario IDs are executed against the real engine client in CI |
-| A spec MINOR adds a case that existing certified plugins fail | Plugins turn "stale" or "failing" overnight | New cases enter at a spec MINOR, a plugin keeps its claim against the old spec version until it re-runs, and the registry shows both; no retroactive de-listing |
+| A spec MINOR adds a case that existing conformant plugins fail | Plugins turn "stale" or "failing" overnight | A MINOR may only codify behavior the engine already enforces, proven by a passing engine-client test; anything stricter goes through the versioning discussion. A plugin keeps its claim against the old spec version until it re-runs, and the registry shows both; no retroactive de-listing |
 | Protocol v2 is removed while plugins still claim against it | Claims refer to a protocol the engine will not load | v2 is informative only; no new v2 claims are accepted from the spec's first release; existing claims show "stale" at removal |
 | Fixture credentials leak through reports | Secrets in public CI artifacts | The runner redacts configured secret keys in the report and refuses to write a report containing a fixture value marked secret; the report schema has no free-text config field |
 | Runner flakes (timing cases) fail honest plugins | Authors distrust the suite | Timing cases record a rate and fail only on a stall (acceptance v2 decision 7); every case runs in a flake-hunt job before it enters a released revision |
@@ -335,12 +344,12 @@ to change for another language. If DeVaris wants Ruby specifically, that is a do
 
 - **For authors:** a human summary table and `--json`; a failing case names its ID, level, features covered and the
   spec section (anchor) that states the MUST; exit codes follow the repository's deterministic exit-code ADR.
-- **For the registry:** each index build records, per entry, claimed and verified level, spec version, suite revision,
-  assurance level and the age of the evidence; a nightly job re-runs L3 for verified entries and opens an issue on a
+- **For the registry:** each index build records, per entry, claimed and reproduced level, spec version, suite revision,
+  assurance level and the age of the evidence; a nightly job re-runs L3 for reproduced entries and opens an issue on a
   regression (the same shape as the existing nightlies).
 - **For maintainers:** a public dashboard (`conduit.io/spec/status`) of suite revisions, cases per level, mutant
   kill rates and the count of plugins at each level and assurance. A case with no failing mutant is flagged.
-- **Runbooks** under `docs/operations/` for: runner disagreement between self-attested and verified results, a
+- **Runbooks** under `docs/operations/` for: runner disagreement between self-attested and reproduced results, a
   forged-report finding, an unsupported spec version in a claim.
 - **Metric on the engine side:** none new. The deprecation counter `conduit_plugin_protocol_deprecated` already
   exists and the spec docs link to it.
@@ -397,14 +406,17 @@ to change for another language. If DeVaris wants Ruby specifically, that is a do
    claims name all three. **Recommend.**
 6. **The mark.** Drop "Conduit Certified" for third parties and use `Conformant: L<n>`, because tier `certified`
    means project-maintained. **Recommend**, which means rewording the v0.23 roadmap line. The alternative is renaming
-   the tier, which touches the registry schema and every doc that uses it.
+   the tier, which touches the registry schema and every doc that uses it. No level or assurance name reuses a
+   registry tier word: levels are Wire, Data, Crash and Reproduced; assurance is self-attested, provenance-attested
+   and reproduced.
 7. **Walkthrough language.** Python on raw `grpcio` stubs instead of the parity design's Ruby, because of the "no
    speculative SDK for a community language" rule. **Recommend Python.**
 8. **IP and process.** Apache-2.0 for the spec text, vectors and code; confirm whether a CLA or DCO and a written
    trademark policy are needed before third parties contribute or display the mark. **Recommend writing both before
    the first external contribution**; neither was found in the repositories read.
-9. **Level names.** L0 Wire, L1 Data, L2 Crash, L3 Verified. **Recommend**; the words "crash" and "verified" say what
-   is exercised.
+9. **Level names.** L0 Wire, L1 Data, L2 Crash, L3 Reproduced. **Recommend**; the words say what is exercised. "Reproduced"
+   collides with none of the four registry tiers (`certified`, `verified`, `adapter`, `community`), which the earlier
+   name "Verified" did.
 
 ## Effort estimate
 
@@ -414,23 +426,28 @@ contingency. Build days are estimates from the scope above, not measurements.
 
 | PR | Tier | Build (days) | Review (days) | Total (days) |
 | --- | --- | --- | --- | --- |
-| SP1 spec repository and normative text | 2 | 5 to 7 | 0.13 to 0.5 | 5.1 to 7.5 |
-| SP2 protocol pin and digest check | 2 | 2 to 3 | 0.13 to 0.5 | 2.1 to 3.5 |
-| SP3 runner increments and report schema 2 | 2 | 3 to 4 | 0.13 to 0.5 | 3.1 to 4.5 |
-| SP4 L0 wire cases with mutants | 2 | 4 to 6 | 0.13 to 0.5 | 4.1 to 6.5 |
-| SP5 L2 crash cases over the wire | 1 | 4 to 6 | 0.25 to 1.0 | 4.3 to 7.0 |
-| SP6 self-certification and registry verification | 2 | 4 to 6 | 0.13 to 0.5 | 4.1 to 6.5 |
-| SP7 SDK manifests and kitchen-sink spec | 2 | 3 to 4 | 0.13 to 0.5 | 3.1 to 4.5 |
-| SP8 docs, `llms.txt`, walkthrough | 2 | 4 to 5 | 0.13 to 0.5 | 4.1 to 5.5 |
-| SP9 mark policy and wording | 2 | 1 to 2 | 0.13 to 0.5 | 1.1 to 2.5 |
-| **Total** | | **30 to 43** | | **31.2 to 48.1** |
+| SP1 spec repository and normative text | 2 | 3.5 to 4.5 | 0.13 to 0.50 | 3.6 to 5.0 |
+| SP2 protocol pin and digest check | 2 | 1 to 1.5 | 0.13 to 0.50 | 1.1 to 2.0 |
+| SP3 runner increments and report schema 2 | 2 | 2 to 3 | 0.13 to 0.50 | 2.1 to 3.5 |
+| SP4 L0 wire cases with mutants | 2 | 2.5 to 3.5 | 0.13 to 0.50 | 2.6 to 4.0 |
+| SP5 L2 crash cases over the wire | 1 | 3.5 to 4.5 | 0.25 to 1.00 | 3.8 to 5.5 |
+| SP6 self-certification and registry check | 2 | 3 to 3.5 | 0.13 to 0.50 | 3.1 to 4.0 |
+| SP7 SDK manifests and kitchen-sink spec | 2 | 2 to 2.5 | 0.13 to 0.50 | 2.1 to 3.0 |
+| SP8 docs, `llms.txt`, walkthrough | 2 | 2 to 2.5 | 0.13 to 0.50 | 2.1 to 3.0 |
+| SP9 mark policy and wording | 2 | 0.5 to 1 | 0.13 to 0.50 | 0.6 to 1.5 |
+| **Total** | | **20 to 26.5** | | **21.2 to 31.5** |
 
 Excluded: the runner seam itself (a launched binary as a `pconnector` plugin, `cmd/acceptance-runner`, record vectors
 generator) and the Rust connector SDK, both counted in the Rust SDK preview; the processor spec and a processor runner
-surface (v0.24); the L3 registry re-run job (open decision 3, about 5 to 8 days if pulled in); moving the protos;
-the Python SDK moving from its in-process harness to the runner (the Rust SDK preview says "no new code"). The swing is
+surface (v0.24); the L3 registry re-run job (open decision 3, about 5 to 8 days if pulled in); moving the protos; the
+Python SDK moving from its in-process harness to the runner (the Rust SDK preview says "no new code"). The swing is
 SP1: normative text is written only as fast as each MUST can be backed by a scenario that passes on two
-implementations, and the Rust implementation does not exist yet.
+implementations, and the Rust implementation does not exist yet. **Revision after review.** The estimate is the
+reviewer's, 21 to 32 days, adopted. SP2 (a digest-check CI job) is cut from 2 to 3 to 1 to 1.5 build days, SP9
+(wording) from 1 to 2 to 0.5 to 1, and SP8 from 4 to 5 to 2 to 2.5; SP1, SP3, SP4, SP5 and SP6 are trimmed at both
+ends so the total lands on the reviewer's figure. I do not fully agree with the SP1 and SP5 cuts: the new rule that
+every MUST codifies existing engine behavior with a passing engine-client test makes SP1 slower per MUST, and SP5 is
+the Tier 1 line. They are the lines most likely to move up.
 
 ## Verification ledger
 
