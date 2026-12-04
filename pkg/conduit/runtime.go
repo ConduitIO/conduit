@@ -50,6 +50,8 @@ import (
 	"github.com/conduitio/conduit/pkg/http/api"
 	"github.com/conduitio/conduit/pkg/http/apisec"
 	"github.com/conduitio/conduit/pkg/http/openapi"
+	"github.com/conduitio/conduit/pkg/kcmigrate/rules"
+	"github.com/conduitio/conduit/pkg/kcrest"
 	"github.com/conduitio/conduit/pkg/lifecycle"
 	lifecycle_v2 "github.com/conduitio/conduit/pkg/lifecycle-poc"
 	"github.com/conduitio/conduit/pkg/orchestrator"
@@ -949,6 +951,12 @@ func (r *Runtime) Run(ctx context.Context) (err error) {
 		r.logger.Info(ctx).Msg("API is disabled")
 	}
 
+	if r.Config.API.KafkaConnect.Address != "" {
+		if err := r.serveKafkaConnectAPI(ctx, t); err != nil {
+			return cerrors.Errorf("failed to serve kafka connect rest api: %w", err)
+		}
+	}
+
 	close(r.Ready)
 	return nil
 }
@@ -1567,6 +1575,35 @@ func (r *Runtime) serveGRPC(
 	return ln.Addr(), nil
 }
 
+// serveKafkaConnectAPI serves the Kafka Connect REST compatibility listener
+// on its own port. It is not mounted under the HTTP API: that API's Origin,
+// Host and content-type rules were written for browsers, and one auth policy
+// would have to serve two kinds of client.
+func (r *Runtime) serveKafkaConnectAPI(ctx context.Context, t *tomb.Tomb) error {
+	engine, err := rules.Builtin()
+	if err != nil {
+		return cerrors.Errorf("load kafka connect rules: %w", err)
+	}
+	srv := kcrest.New(
+		kcrest.Config{Token: r.apiToken, Version: Version(false)},
+		kcrest.NewStore(r.DB),
+		r.Orchestrator.Pipelines,
+		engine,
+		r.logger,
+		r.metricsRegisterer,
+	)
+	addr, err := r.serveHTTP(ctx, t, &http.Server{
+		Addr:              r.Config.API.KafkaConnect.Address,
+		Handler:           apisec.SecurityHeaders(srv.Handler()),
+		ReadHeaderTimeout: 10 * time.Second,
+	})
+	if err != nil {
+		return err
+	}
+	r.logger.Info(ctx).Str(log.ServerAddressField, addr.String()).Msg("kafka connect REST API started")
+	return nil
+}
+
 func (r *Runtime) serveHTTP(
 	ctx context.Context,
 	t *tomb.Tomb,
@@ -1579,7 +1616,7 @@ func (r *Runtime) serveHTTP(
 	if err != nil {
 		// Wrap-then-pass-the-wrapped-error, same reasoning as serveGRPC above
 		// (keeps the captured stack frame instead of discarding it).
-		wrapped := cerrors.Errorf("failed to listen on address %q: %w", r.Config.API.HTTP.Address, err)
+		wrapped := cerrors.Errorf("failed to listen on address %q: %w", srv.Addr, err)
 		// Tagged Unavailable, same reasoning as serveGRPC above.
 		return nil, conduiterr.Wrap(conduiterr.CodeUnavailable, wrapped.Error(), wrapped)
 	}
