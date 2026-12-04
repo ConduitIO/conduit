@@ -1,14 +1,19 @@
 import os
+import subprocess
 import tempfile
 import unittest
 
 import kafka_pin_gate as g
 
 MOD = g.MODULE
+A, B = g.CODES
 
 
-def gomod(version, extra=""):
-    return f"module x\n\nrequire (\n\t{MOD} {version}\n)\n{extra}"
+def info(version="v0.19.0", src="", replace=None):
+    d = {"Path": MOD, "Version": version, "Dir": src}
+    if replace:
+        d["Replace"] = replace
+    return d
 
 
 class Fixture(unittest.TestCase):
@@ -16,58 +21,159 @@ class Fixture(unittest.TestCase):
         self.d = tempfile.TemporaryDirectory()
         self.addCleanup(self.d.cleanup)
 
-    def src(self, *codes, test_only=()):
+    def src(self, files):
         root = tempfile.mkdtemp(dir=self.d.name)
-        os.makedirs(os.path.join(root, "destination"))
-        body = "package destination\n" + "".join(f'var _ = "{c}"\n' for c in codes)
-        open(os.path.join(root, "destination", "errors.go"), "w").write(body)
-        if test_only:
-            open(os.path.join(root, "destination", "x_test.go"), "w").write(
-                "package destination\n" + "".join(f'var _ = "{c}"\n' for c in test_only))
+        for name, body in files.items():
+            path = os.path.join(root, name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            open(path, "w").write(body)
         return root
 
+    def wired(self, *codes):
+        """A source tree that declares each code with errors.New and uses it."""
+        decl = "package destination\n\nimport \"errors\"\n\nvar (\n"
+        use = "package destination\n\nfunc f() error {\n"
+        for i, c in enumerate(codes):
+            decl += f'\tErrCode{i} = errors.New("{c}")\n'
+            use += f"\t_ = ErrCode{i}\n"
+        return self.src({"destination/errors.go": decl + ")\n", "destination/use.go": use + "\treturn nil\n}\n"})
 
-class TestCheck(Fixture):
-    def test_accepts_a_release_with_both_codes(self):
-        problems, pinned = g.check(gomod("v0.19.0"), "v0.18.1", self.src(*g.CODES))
+
+class TestVersionFromTheBuildGraph(Fixture):
+    def test_plain_require_at_or_above_the_floor_passes(self):
+        problems, version = g.check(info("v0.19.0", self.wired(A, B)), "v0.18.1")
         self.assertEqual(problems, [])
-        self.assertEqual(pinned, "v0.19.0")
+        self.assertEqual(version, "v0.19.0")
 
-    def test_rejects_below_the_floor(self):
-        problems, _ = g.check(gomod("v0.18.0"), "v0.18.1", self.src(*g.CODES))
+    def test_plain_require_below_the_floor_fails(self):
+        problems, _ = g.check(info("v0.18.0", self.wired(A, B)), "v0.18.1")
         self.assertTrue(any("below the floor" in p for p in problems))
 
-    def test_rejects_a_missing_code_whatever_the_floor(self):
-        for missing in g.CODES:
-            codes = [c for c in g.CODES if c != missing]
-            problems, _ = g.check(gomod("v0.19.0"), "v0.18.1", self.src(*codes))
-            self.assertTrue(any(missing in p for p in problems), missing)
+    def test_replace_to_an_older_version_fails(self):
+        # go.mod text may say v0.19.0 while the build compiles v0.17.0.
+        rep = {"Path": MOD, "Version": "v0.17.0", "Dir": self.wired(A, B)}
+        problems, _ = g.check(info("v0.19.0", "", rep), "v0.18.1")
+        self.assertTrue(any("resolves to a replace" in p for p in problems))
 
-    def test_codes_only_in_tests_do_not_count(self):
-        problems, _ = g.check(gomod("v0.19.0"), "v0.18.1", self.src(test_only=g.CODES))
+    def test_replace_to_a_local_path_fails(self):
+        rep = {"Path": "../conduit-connector-kafka", "Dir": self.wired(A, B)}
+        problems, _ = g.check(info("v0.19.0", "", rep), "v0.18.1")
+        self.assertTrue(any("resolves to a replace" in p for p in problems))
+
+    def test_replace_to_a_fork_fails(self):
+        rep = {"Path": "github.com/someone/conduit-connector-kafka", "Version": "v0.19.0", "Dir": self.wired(A, B)}
+        problems, _ = g.check(info("v0.19.0", "", rep), "v0.18.1")
+        self.assertTrue(any("resolves to a replace" in p for p in problems))
+
+    def test_the_loud_allow_accepts_a_replace_but_still_checks_the_code(self):
+        rep = {"Path": "../k", "Dir": self.wired(A)}  # only one code wired
+        problems, _ = g.check(info("v0.19.0", "", rep), "v0.18.1", accept="testing a fix branch")
         self.assertEqual(len(problems), 1)
-        self.assertIn("does not contain", problems[0])
-
-    def test_rejects_a_replace(self):
-        extra = f"replace {MOD} => ../conduit-connector-kafka\n"
-        problems, _ = g.check(gomod("v0.19.0", extra), "v0.18.1", self.src(*g.CODES))
-        self.assertTrue(any("replaces" in p for p in problems))
+        self.assertIn(B, problems[0])
+        rep = {"Path": "../k", "Dir": self.wired(A, B)}
+        problems, _ = g.check(info("v0.19.0", "", rep), "v0.18.1", accept="testing a fix branch")
+        self.assertEqual(problems, [])
 
     def test_pseudo_version_below_the_release_is_below(self):
-        problems, _ = g.check(gomod("v0.18.1-0.20261203000000-abcdef123456"), "v0.18.1", self.src(*g.CODES))
+        problems, _ = g.check(info("v0.18.1-0.20261203000000-abcdef123456", self.wired(A, B)), "v0.18.1")
         self.assertTrue(any("below the floor" in p for p in problems))
 
-    def test_missing_module_fails_closed(self):
+    def test_no_version_or_no_source_fails_closed(self):
+        problems, _ = g.check(info("", self.wired(A, B)), "v0.18.1")
+        self.assertTrue(problems)
         with self.assertRaises(g.GateError):
-            g.check("module x\n", "v0.18.1", self.src(*g.CODES))
+            g.check(info("v0.19.0", ""), "v0.18.1")
 
-    def test_missing_source_fails_closed(self):
-        with self.assertRaises(g.GateError):
-            g.check(gomod("v0.19.0"), "v0.18.1", os.path.join(self.d.name, "nope"))
 
-    def test_unparsable_version_fails_closed(self):
+class TestRealGoResolution(Fixture):
+    """The resolver against the real go tool, in throwaway modules."""
+
+    def module(self, gomod, extra_files=None):
+        root = tempfile.mkdtemp(dir=self.d.name)
+        open(os.path.join(root, "go.mod"), "w").write(gomod)
+        open(os.path.join(root, "main.go"), "w").write(
+            f'package main\n\nimport _ "{MOD}"\n\nfunc main() {{}}\n')
+        for n, b in (extra_files or {}).items():
+            open(os.path.join(root, n), "w").write(b)
+        return root
+
+    def local_connector(self):
+        root = self.wired(A, B)
+        open(os.path.join(root, "go.mod"), "w").write(f"module {MOD}\n\ngo 1.21\n")
+        open(os.path.join(root, "doc.go"), "w").write("package kafka\n")
+        return root
+
+    def resolve_in(self, root):
+        old = os.getcwd()
+        os.chdir(root)
+        try:
+            return g.resolve_from_build_graph()
+        finally:
+            os.chdir(old)
+
+    def test_replace_to_a_local_path_is_seen_whatever_the_require_says(self):
+        local = self.local_connector()
+        root = self.module(f"module x\n\ngo 1.21\n\nrequire {MOD} v0.19.0\n\nreplace {MOD} => {local}\n")
+        got = self.resolve_in(root)
+        self.assertEqual(got["Replace"]["Path"], local)
+        problems, _ = g.check(got, "v0.18.1")
+        self.assertTrue(any("resolves to a replace" in p for p in problems))
+
+    def test_a_workspace_fails_closed(self):
+        local = self.local_connector()
+        root = self.module(f"module x\n\ngo 1.21\n\nrequire {MOD} v0.0.0\n",
+                           {"go.work": f"go 1.21\n\nuse (\n\t.\n\t{local}\n)\n"})
         with self.assertRaises(g.GateError):
-            g.check(gomod("vNEXT"), "v0.18.1", self.src(*g.CODES))
+            self.resolve_in(root)
+
+    def test_the_repository_resolves_from_the_build_graph(self):
+        repo = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
+        try:
+            got = self.resolve_in(repo)
+        except g.GateError as e:  # offline and not cached
+            self.skipTest(str(e))
+        self.assertEqual(got["Path"], MOD)
+        self.assertRegex(got["Version"], r"^v\d+\.\d+\.\d+")
+
+
+class TestCodesAreWiredNotMentioned(Fixture):
+    def test_wired_in_passes(self):
+        self.assertEqual(g.wired_codes(self.wired(A, B)), {A, B})
+
+    def test_a_code_only_in_a_comment_fails(self):
+        src = self.src({"destination/errors.go": (
+            f'package destination\n\n// {A} is raised when the config cannot be read.\n'
+            f'/* ErrX = errors.New("{A}") */\n'
+            f'// ErrY = errors.New("{B}")\nfunc f() {{}}\n')})
+        self.assertEqual(g.wired_codes(src), set())
+        problems, _ = g.check(info("v0.19.0", src), "v0.18.1")
+        self.assertTrue(any("does not wire in" in p for p in problems))
+
+    def test_a_code_only_in_a_plain_string_fails(self):
+        src = self.src({"destination/log.go": (
+            f'package destination\n\nvar msg = "{A} and {B}"\n')})
+        self.assertEqual(g.wired_codes(src), set())
+
+    def test_a_declared_but_unused_error_fails(self):
+        src = self.src({"destination/errors.go": (
+            f'package destination\n\nimport "errors"\n\nvar ErrUnused = errors.New("{A}")\n')})
+        self.assertEqual(g.wired_codes(src), set())
+
+    def test_a_comment_marker_inside_a_string_does_not_hide_code(self):
+        src = self.src({"destination/errors.go": (
+            'package destination\n\nimport "errors"\n\nvar url = "http://x"\n'
+            f'var ErrA = errors.New("{A}")\nfunc f() error {{ return ErrA }}\n')})
+        self.assertEqual(g.wired_codes(src), {A})
+
+    def test_codes_only_in_tests_do_not_count(self):
+        src = self.src({"destination/errors_test.go": (
+            f'package destination\n\nvar ErrA = errors.New("{A}")\nvar _ = ErrA\n')})
+        self.assertEqual(g.wired_codes(src), set())
+
+    def test_one_missing_code_is_named(self):
+        problems, _ = g.check(info("v0.19.0", self.wired(A)), "v0.18.1")
+        self.assertEqual(len(problems), 1)
+        self.assertIn(B, problems[0])
 
 
 class TestFloor(Fixture):
@@ -79,33 +185,40 @@ class TestFloor(Fixture):
     def test_reads_one_version_with_comments(self):
         self.assertEqual(g.read_floor(self.write("# why\nv0.18.1\n")), "v0.18.1")
 
-    def test_missing_file_fails_closed(self):
+    def test_missing_empty_or_many_fail_closed(self):
         with self.assertRaises(g.GateError):
             g.read_floor(os.path.join(self.d.name, "missing"))
-
-    def test_empty_or_many_fail_closed(self):
         for text in ("", "# only a comment\n", "v0.18.1\nv0.19.0\n", "latest\n"):
             with self.assertRaises(g.GateError):
                 g.read_floor(self.write(text))
 
-
-class TestMain(Fixture):
-    def test_exit_codes(self):
-        floor = os.path.join(self.d.name, "floor.txt")
-        open(floor, "w").write("v0.18.1\n")
-        mod = os.path.join(self.d.name, "go.mod")
-        open(mod, "w").write(gomod("v0.19.0"))
-        ok = g.main(["--gomod", mod, "--floor", floor, "--source-dir", self.src(*g.CODES)])
-        bad = g.main(["--gomod", mod, "--floor", floor, "--source-dir", self.src(g.CODES[0])])
-        unreadable = g.main(["--gomod", mod, "--floor", os.path.join(self.d.name, "nope")])
-        self.assertEqual((ok, bad, unreadable), (0, 1, 1))
-
-
-class TestShippedFloor(unittest.TestCase):
-    def test_the_committed_floor_parses_and_is_above_v0_18_0(self):
+    def test_the_committed_floor_is_above_v0_18_0(self):
         here = os.path.dirname(os.path.abspath(__file__))
         floor = g.read_floor(os.path.join(here, "..", "kafka-mirror-min-version.txt"))
         self.assertGreater(g.parse_version(floor), g.parse_version("v0.18.0"))
+
+
+class TestMain(Fixture):
+    def floor(self):
+        p = os.path.join(self.d.name, "floor.txt")
+        open(p, "w").write("v0.18.1\n")
+        return p
+
+    def test_exit_codes(self):
+        ok = g.main(["--floor", self.floor()], resolve=lambda: info("v0.19.0", self.wired(A, B)))
+        below = g.main(["--floor", self.floor()], resolve=lambda: info("v0.18.0", self.wired(A, B)))
+        mention = g.main(["--floor", self.floor()], resolve=lambda: info("v0.19.0", self.src(
+            {"d/e.go": f'package d\n// {A} {B}\n'})))
+        unresolvable = g.main(["--floor", self.floor()], resolve=lambda: (_ for _ in ()).throw(g.GateError("no network")))
+        no_floor = g.main(["--floor", os.path.join(self.d.name, "nope")], resolve=lambda: info())
+        self.assertEqual((ok, below, mention, unresolvable, no_floor), (0, 1, 1, 1, 1))
+
+    def test_the_allow_flag_is_loudly_named(self):
+        rep = {"Path": "../k", "Dir": self.wired(A, B)}
+        argv = ["--floor", self.floor()]
+        self.assertEqual(g.main(argv, resolve=lambda: info("v0.19.0", "", rep)), 1)
+        self.assertEqual(g.main(argv + ["--i-accept-an-unverified-kafka-connector", "fix branch"],
+                                resolve=lambda: info("v0.19.0", "", rep)), 0)
 
 
 if __name__ == "__main__":

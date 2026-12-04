@@ -42,11 +42,15 @@ file is the curated summary a human would actually want to read.
 - **Kafka connector pin** (`.github/scripts/kafka_pin_gate.py`, #3564). `mirror` mode of `conduit-connector-kafka`
   v0.14.0 to v0.18.0 shipped without two fail-closed refusals, `KAFKA_TOPIC_CONFIG_UNREADABLE` and
   `KAFKA_MIRROR_RECOVERY_UNBOUNDED`, so a Conduit that pins one of them runs a mirror that can lose or duplicate
-  records silently. The gate fails when `go.mod` pins the connector below the floor in
-  `.github/kafka-mirror-min-version.txt`, replaces it, or when the source of the pinned version does not contain
-  both codes (it downloads the pinned module and reads it). It fails closed: a missing floor file, a module that
-  cannot be downloaded or an unparsable version fail the release. Raise the floor in the same PR that bumps the pin.
-  The same check is a line in the release issue template.
+  records silently. The gate reads the version that is compiled from the build graph (`go list -m -json`, not the
+  `require` line) and fails when it is below the floor in `.github/kafka-mirror-min-version.txt`, when the module
+  resolves to a `replace` (a local path, a fork or another version) or the build uses a `go.work` workspace, and, as
+  defence in depth, when the source of that version does not wire both codes in (each as the argument of
+  `errors.New` in non-test code, outside comments, with the variable used). A replace can be accepted only with the
+  loudly named `--i-accept-an-unverified-kafka-connector REASON`, which skips the floor and prints the reason. It
+  fails closed: a missing floor file, a module that cannot be resolved or downloaded or an unparsable version fail
+  the release. Raise the floor in the same PR that bumps the pin. The same check is a line in the release issue
+  template.
 
 ## Nightly builds
 
