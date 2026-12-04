@@ -275,12 +275,14 @@ func (s *Service) provisionPipeline(ctx context.Context, cfg config.Pipeline) er
 	// pipeline unmarked, which keeps it (fail closed) until the next Init
 	// stamps it again; the reverse order could mark a pipeline that does not
 	// exist yet.
-	pl, err := s.pipelineService.Get(ctx, cfg.ID)
-	if err != nil {
-		return cerrors.Errorf("could not get pipeline %q: %w", cfg.ID, err)
-	}
-	if err := s.markFileProvisioned(ctx, cfg.ID, pl); err != nil {
-		return err
+	// A failure here must not stop the pipeline from starting: the unmarked
+	// pipeline is simply kept at the next restart.
+	if pl, err := s.pipelineService.Get(ctx, cfg.ID); err != nil {
+		s.logger.Warn(ctx).Err(err).Str(log.PipelineIDField, cfg.ID).
+			Msg("could not record that the pipeline was provisioned from a config file; it is kept if its file is removed")
+	} else if err := s.markFileProvisioned(ctx, cfg.ID, pl); err != nil {
+		s.logger.Warn(ctx).Err(err).Str(log.PipelineIDField, cfg.ID).
+			Msg("could not record that the pipeline was provisioned from a config file; it is kept if its file is removed")
 	}
 
 	// check if pipeline should be running
