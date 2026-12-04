@@ -135,8 +135,11 @@ func TestBuiltin_ClaimsOnlyOracleCheckedSMTs(t *testing.T) {
 	slices.Sort(transforms)
 	slices.Sort(predicates)
 	is.Equal(transforms, []string{
+		"io.debezium.transforms.ExtractNewRecordState",
+		"org.apache.kafka.connect.transforms.ExtractField",
 		"org.apache.kafka.connect.transforms.Filter",
 		"org.apache.kafka.connect.transforms.RegexRouter",
+		"org.apache.kafka.connect.transforms.ReplaceField",
 	})
 	is.Equal(predicates, []string{
 		"org.apache.kafka.connect.transforms.predicates.HasHeaderKey",
@@ -304,8 +307,9 @@ func TestApply_RefusalsFromData(t *testing.T) {
 		class, code, mention string
 	}{
 		{"io.debezium.transforms.partitions.PartitionRouting", "kc.target_capability_missing", "partitions by key only"},
-		{"org.apache.kafka.connect.transforms.ReplaceField$Value", "kc.smt_unsupported", "until a migrate release translates it"},
-		{"org.apache.kafka.connect.transforms.ExtractField$Key", "kc.smt_unsupported", "until a migrate release translates it"},
+		{"org.apache.kafka.connect.transforms.InsertField$Value", "kc.smt_unsupported", "until a migrate release translates it"},
+		{"org.apache.kafka.connect.transforms.HoistField$Key", "kc.smt_unsupported", "until a migrate release translates it"},
+		{"org.apache.kafka.connect.transforms.Flatten$Value", "kc.smt_unsupported", "schema default in place of a NULL"},
 		{"org.apache.kafka.connect.transforms.Cast$Value", "kc.smt_unsupported", "v0.23"},
 		{"org.apache.kafka.connect.transforms.DropHeaders", "kc.smt_unsupported", "v0.23"},
 		{"com.example.CustomTransform", "kc.smt_unsupported", "processor SDK"},

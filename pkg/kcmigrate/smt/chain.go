@@ -1001,14 +1001,23 @@ func (a *applier) emit() {
 				id += fmt.Sprintf("-%d", j+1)
 			}
 			cond := Template(And(pred, p.Condition))
-			if p.Reshapes != SideNone && !excluded[p.Reshapes][cond] && !excluded[p.Reshapes][""] {
-				if excluded[p.Reshapes] == nil {
-					excluded[p.Reshapes] = map[string]bool{}
+			// The schema keys go under the condition the processor runs
+			// under, or, for a processor whose condition reads fields of the
+			// side, under the predicate alone (see Processor.NeedsDecoded).
+			side, exCond := p.Reshapes, cond
+			if p.NeedsDecoded != SideNone {
+				side, exCond = p.NeedsDecoded, Template(pred)
+			}
+			// An earlier removal under the predicate alone also covers every
+			// condition that implies it.
+			if side != SideNone && !excluded[side][exCond] && !excluded[side][""] && !excluded[side][Template(pred)] {
+				if excluded[side] == nil {
+					excluded[side] = map[string]bool{}
 				}
-				excluded[p.Reshapes][cond] = true
+				excluded[side][exCond] = true
 				a.append(Emitted{
-					ID: uniq(processorIDPrefix + "schema-" + string(p.Reshapes)), Plugin: "field.exclude",
-					Condition: cond, Settings: map[string]string{"fields": schemaFields(p.Reshapes)},
+					ID: uniq(processorIDPrefix + "schema-" + string(side)), Plugin: "field.exclude",
+					Condition: exCond, Settings: map[string]string{"fields": schemaFields(side)},
 				})
 			}
 			l.emitted = append(l.emitted, a.append(Emitted{ID: uniq(id), Plugin: p.Plugin, Condition: cond, Settings: p.Settings}))

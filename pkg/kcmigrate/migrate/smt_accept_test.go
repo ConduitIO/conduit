@@ -194,6 +194,8 @@ func TestSMT_RefusedChain_PlainAcceptGapsStaysBlocking(t *testing.T) {
 	const code = "kc.smt_unsupported"
 	chains := map[string]string{
 		"ReplaceField exclude": "transforms=drop\ntransforms.drop.type=org.apache.kafka.connect.transforms.ReplaceField$Value\ntransforms.drop.exclude=ssn\n",
+		"ReplaceField include after a valid unwrap": "transforms=u,inc\ntransforms.u.type=io.debezium.transforms.ExtractNewRecordState\ntransforms.u.replace.null.with.default=false\n" +
+			"transforms.inc.type=org.apache.kafka.connect.transforms.ReplaceField$Value\ntransforms.inc.include=id\ntransforms.inc.replace.null.with.default=false\n",
 		"PartitionRouting only": "transforms=route\ntransforms.route.type=io.debezium.transforms.partitions.PartitionRouting\n" +
 			"transforms.route.partition.payload.fields=change.customer_id\ntransforms.route.partition.topic.num=6\n",
 	}
