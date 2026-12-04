@@ -51,11 +51,14 @@ type Params struct {
 	ConduitSlot, ConduitPublication string
 	// Tables are the pipeline's tables (ResolveTables).
 	Tables []Table
-	// DebeziumPublication is Debezium's publication.name. Set it only when
-	// the connector runs publication.autocreate.mode=filtered: Prepare then
-	// requires the publication's tables to equal Tables (CheckCapturedTables).
-	// Empty skips the check; the other modes leave nothing to compare with.
-	DebeziumPublication string
+	// DebeziumPublication and DebeziumPublicationMode are publication.name
+	// and publication.autocreate.mode as the connector config holds them;
+	// empty is Debezium's default (dbz_publication, all_tables). Set them
+	// whatever the mode: unless Debezium's slot uses decoderbufs, Prepare
+	// checks Tables against the publication in every mode
+	// (CheckCapturedTables), since an existing publication narrows what
+	// Debezium captures in all of them.
+	DebeziumPublication, DebeziumPublicationMode string
 	// LSNCommit is Lc, Debezium's committed lsn_commit.
 	LSNCommit pglogrepl.LSN
 
@@ -191,7 +194,8 @@ func serverPreflight(ctx context.Context, q *pgx.Conn, p Params) (ServerInfo, er
 	if err := CheckServer(si, p.LSNCommit); err != nil {
 		return si, err
 	}
-	if err := CheckDebeziumSlot(ctx, q, si, p.DebeziumSlot, p.DebeziumPlugin); err != nil {
+	dbz, err := CheckDebeziumSlot(ctx, q, si, p.DebeziumSlot, p.DebeziumPlugin)
+	if err != nil {
 		return si, err
 	}
 	for _, t := range p.Tables {
@@ -205,10 +209,13 @@ func serverPreflight(ctx context.Context, q *pgx.Conn, p Params) (ServerInfo, er
 			return si, ce
 		}
 	}
-	// Invariant 3: the computed set must be the set Debezium captures
-	// (compareCaptured holds the guard; TestPrepare_CapturedTables... holds this call).
-	if p.DebeziumPublication != "" {
-		if err := CheckCapturedTables(ctx, q, p.DebeziumPublication, p.Tables); err != nil {
+	// Invariant 3: the computed set must be the set Debezium captures. With
+	// decoderbufs Debezium reads no publication and captures its filter; any
+	// other plugin is checked, so an unexpected one fails closed.
+	// (compareCaptured and decideCaptured hold the guards;
+	// TestPrepare_CapturedTables... holds this call.)
+	if dbz.Plugin != pluginDecoderbufs {
+		if err := CheckCapturedTables(ctx, q, p.DebeziumPublication, p.DebeziumPublicationMode, p.Tables); err != nil {
 			return si, err
 		}
 	}

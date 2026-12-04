@@ -580,3 +580,59 @@ func TestCompareCaptured(t *testing.T) {
 	is.Equal(reason(compareCaptured("p", set(), tb("a"))), "postgres.import.tables_not_captured")
 	is.Equal(reason(compareCaptured("p", set("a"), nil)), "postgres.import.tables_not_captured")
 }
+
+// Debezium uses an existing publication as it is outside filtered mode, so it
+// captures (publication ∩ filter): a computed table outside the publication is
+// refused in all_tables, disabled and no_tables modes (round 6: a FOR TABLE a
+// publication with an a,b include list wrote only a's topic on Debezium
+// 3.2.4.Final). Publication tables outside the filter do not matter there; in
+// filtered mode the publication must equal the computed set.
+func TestDecideCaptured(t *testing.T) {
+	tb := func(n ...string) []Table {
+		var out []Table
+		for _, x := range n {
+			out = append(out, Table{"public", x})
+		}
+		return out
+	}
+	set := func(n ...string) map[string]bool {
+		m := map[string]bool{}
+		for _, x := range n {
+			m["public."+x] = true
+		}
+		return m
+	}
+	const nc = "postgres.import.tables_not_captured"
+	for _, mode := range []string{PublicationModeAllTables, PublicationModeDisabled, PublicationModeNoTables} {
+		t.Run(mode, func(t *testing.T) {
+			is := is.New(t)
+			err := decideCaptured("p", mode, false, set("a"), tb("a", "b"))
+			is.Equal(reason(err), nc)
+			is.True(strings.Contains(err.Error(), "public.b"))
+			is.True(!strings.Contains(err.Error(), "public.a"))
+			is.Equal(reason(decideCaptured("p", mode, false, set(), tb("a"))), nc)
+			is.NoErr(decideCaptured("p", mode, false, set("a", "b"), tb("a", "b")))
+			is.NoErr(decideCaptured("p", mode, false, set("a", "b", "c"), tb("a", "b"))) // c is filtered out by Debezium
+			is.NoErr(decideCaptured("p", mode, true, nil, tb("a", "b")))                 // FOR ALL TABLES
+		})
+	}
+	t.Run(PublicationModeFiltered, func(t *testing.T) {
+		is := is.New(t)
+		is.NoErr(decideCaptured("p", PublicationModeFiltered, false, set("a", "b"), tb("a", "b")))
+		is.Equal(reason(decideCaptured("p", PublicationModeFiltered, false, set("a"), tb("a", "b"))), nc)
+		is.Equal(reason(decideCaptured("p", PublicationModeFiltered, false, set("a", "b", "c"), tb("a", "b"))), nc)
+		is.Equal(reason(decideCaptured("p", PublicationModeFiltered, true, nil, tb("a", "b"))), nc)
+	})
+}
+
+// RelationalTableFilters reads database.include.list and
+// database.exclude.list, which the model does not, so a set one is refused.
+func TestNewTableSelection_RefusesDatabaseLists(t *testing.T) {
+	is := is.New(t)
+	for _, f := range []TableFilter{{DatabaseInclude: "inventory"}, {DatabaseExclude: "other"}, {DatabaseInclude: ",", TableInclude: "public\\.a"}} {
+		_, err := newTableSelection(f)
+		is.Equal(reason(err), "postgres.import.tables_not_captured")
+	}
+	_, err := newTableSelection(TableFilter{DatabaseInclude: " \t", TableInclude: "public\\.a"}) // trims to unset
+	is.NoErr(err)
+}
