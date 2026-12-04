@@ -73,6 +73,10 @@ var kinds = map[string]Kind{
 	KindPGTables:      pgTables,
 	KindBlockSinks:    blockSinks,
 	KindSMT:           func(*Plan, *rules.Decision) error { return nil },
+
+	KindESHost:     esHost,
+	KindESLogin:    esLogin,
+	KindDurationMS: durationMS,
 }
 
 // Kinds returns the registered kind names, sorted. A test checks that every
@@ -264,6 +268,12 @@ func claimedSettings(a rules.Action) []string {
 		return []string{settingDSN}
 	case KindMySQLTopic:
 		return []string{"topic"}
+	case KindESHost:
+		return []string{"host"}
+	case KindESLogin:
+		return []string{a.Args["part"]}
+	case KindDurationMS:
+		return []string{a.Args["name"]}
 	}
 	return nil
 }
@@ -457,6 +467,12 @@ func CheckActions(refs []rules.ActionRef) error {
 		}
 		if a.Kind == KindMySQLDSN && !isMySQLDSNPart(a.Args["part"]) {
 			errs = append(errs, cerrors.Errorf("%s: key %s: mysql-dsn part %q is not one of %v", r.File, r.Key, a.Args["part"], mysqlDSNParts))
+		}
+		if a.Kind == KindESLogin && a.Args["part"] != ESPartUsername && a.Args["part"] != ESPartPassword {
+			errs = append(errs, cerrors.Errorf("%s: key %s: es-login part %q is not username or password", r.File, r.Key, a.Args["part"]))
+		}
+		if a.Kind == KindDurationMS && (a.Args["name"] == "" || a.Args["side"] == "") {
+			errs = append(errs, cerrors.Errorf("%s: key %s: duration-ms needs a side and a name", r.File, r.Key))
 		}
 		if a.Kind == KindPGURL && !isPGURLPart(a.Args["part"]) {
 			errs = append(errs, cerrors.Errorf("%s: key %s: pg-url part %q is not one of %v", r.File, r.Key, a.Args["part"], pgURLParts))

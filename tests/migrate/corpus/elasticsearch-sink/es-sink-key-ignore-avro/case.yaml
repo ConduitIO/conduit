@@ -1,0 +1,23 @@
+schemaVersion: 1
+id: es-sink-key-ignore-avro
+family: elasticsearch-sink
+description: >-
+  Elasticsearch sink with key.ignore=false and an Avro key converter: the document id Kafka Connect forms from the converted key is not the raw key bytes the destination uses, a blocking note that needs its code named.
+provenance:
+  source: synthetic
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {kafka-connect-elasticsearch: "16.0.0", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  notes: [kc.output_shape_differs, kc.setting_required]
+  entries:
+    - {key: key.ignore, status: translated}
+covers:
+  - class: io.confluent.connect.elasticsearch.ElasticsearchSinkConnector
+    keys: [key.ignore]
+emits:
+  - {plugin: builtin:kafka, role: source}
+  - {plugin: elasticsearch, role: destination}
+run: {tier: offline}

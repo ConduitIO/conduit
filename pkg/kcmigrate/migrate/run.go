@@ -322,6 +322,7 @@ func migrateConnector(cl rules.Classified, state string, workerDs []rules.Decisi
 	run.rc.Target = &kcmigrate.Target{Source: plan.Plugin(emit.SideSource), Destination: plan.Plugin(emit.SideDestination)}
 	run.rc.Notes = append(run.rc.Notes, converterNotes(cl.Decisions, workerDs)...)
 	run.rc.Notes = append(run.rc.Notes, nullDefaultNotes(cl, workerDs)...)
+	run.rc.Notes = append(run.rc.Notes, esNotes(cl, workerDs)...)
 	// From the input, not the plan: a literal in a key that ends up unused
 	// (overridden, an unused fallback cluster) is still in the input file.
 	// A worker literal the pipeline uses is noted here too.
@@ -484,7 +485,13 @@ func checkName(c kcmigrate.Connector, seen map[string]string) error {
 // same code, such as the Debezium Postgres one, stay under --accept-gaps
 // alone; widening this list is a behavior change per family. It is a Go
 // table, not rule data, so the report's JSON shape is unchanged.
-var NamedAcceptanceRules = []string{"debezium-mysql/notes/kc.output_shape_differs"}
+var NamedAcceptanceRules = []string{
+	"debezium-mysql/notes/kc.output_shape_differs",
+	// Elasticsearch sink: a merge where Kafka Connect replaced the document,
+	// and document ids that differ (invariant 6). See esNotes.
+	esRuleWriteMethod,
+	esRuleKeyID,
+}
 
 // NeedsNamedAcceptance reports whether --accept-gaps alone does not accept n.
 func NeedsNamedAcceptance(n kcmigrate.Note) bool {

@@ -87,6 +87,11 @@ var capabilities = []Capability{
 	{Plugin: "builtin:kafka", Role: roleDestination, TopicSetting: "topic"},
 	{Plugin: "builtin:postgres", Role: roleSource},
 	{Plugin: "builtin:s3", Role: roleDestination},
+	// The Elasticsearch sink's destination (standalone connector v0.6.1). Its
+	// index setting is a template over opencdc.collection, but no topic
+	// setting is claimed: a transform that changes the topic of an
+	// Elasticsearch sink chain is refused rather than written to an index.
+	{Plugin: "elasticsearch", Role: roleDestination},
 }
 
 const (
