@@ -278,6 +278,7 @@ func esSink(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
 	}
 	name := strings.Trim(envUnsafe.ReplaceAllString("KC_"+strings.ToUpper(p.ID+"_ES_VERSION"), "_"), "_")
 	env := p.envs.claim(name, p.ID+"\x00es version")
+	p.allowRef(env)
 	if _, _, err := p.Set(SideDestination, "version", "${"+env+"}", "(elasticsearch version)"); err != nil && !isConflict(err) {
 		return nil, cerrors.Errorf(FinishESSink+": %w", err)
 	}

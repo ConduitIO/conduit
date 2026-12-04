@@ -43,6 +43,9 @@ func setSASL(t *testing.T, p *Plan, side, env string) []kcmigrate.Entry {
 	for _, kv := range []struct{ name, value string }{
 		{"saslMechanism", "PLAIN"}, {"saslUsername", "u"}, {"saslPassword", "${" + env + "}"},
 	} {
+		if kv.name == "saslPassword" {
+			p.allowRef(env) // the real kinds record the secret before the value is set
+		}
 		path, _, err := p.Set(side, kv.name, kv.value, side+"."+kv.name)
 		if err != nil {
 			t.Fatal(err)

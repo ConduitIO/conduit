@@ -417,6 +417,7 @@ func RequireSettings(p *Plan, required Required) []kcmigrate.Note {
 			// left unset) still gets its variable; it writes only unset
 			// settings, so it never replaces a value.
 			p.origin, p.layer = OriginConnector, layerRequired
+			p.allowRef(env)
 			if _, _, err := p.Set(side, name, "${"+env+"}", "(required "+side+" "+name+")"); err != nil {
 				continue // cannot happen: the setting is unset
 			}
