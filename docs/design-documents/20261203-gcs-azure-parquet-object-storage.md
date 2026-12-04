@@ -28,7 +28,9 @@ Five decisions:
    service-computed checksum available: `key_exists`, nack (a duplicate is the safe side).
 5. **Fail closed on the store's state.** At Open the connector refuses a bucket or container it cannot show is
    protected against deletion (versioning, soft delete, retention or lock), refuses hierarchical-namespace accounts and
-   buckets, and (GCS) requires a bucket pin. The unsafe path is a loudly named opt-in.
+   buckets, and requires a **store pin**: a pin object, created once by conditional create, whose content and object
+   identity the operator writes into the config. A recreated bucket or container, and a copy-based restore, fail Open.
+   Every unsafe path is a loudly named opt-in.
 
 Roadmap item: v0.23, "Catalog: GCS and Azure Blob with Parquet, as object-storage family members alongside S3".
 Risk tier of this document: Tier 2 (docs only). Per-PR tiers are in _Risk tier per PR_.
@@ -364,14 +366,35 @@ logs at `warn` on every Open.
 | **Deletion protection** (case 13) | GCS: `VersioningEnabled`, or a `SoftDeletePolicy` with retention above zero, or a `RetentionPolicy` (`bucket.go:461,483,550`). Azure: blob versioning or blob soft delete, **and** container soft delete, or an immutability policy on the container | `<family>.config.bucket_unprotected` | `allowUnprotectedBucket: true` |
 | **Protection not evaluable** | the credentials may read the bucket or service properties | `<family>.config.bucket_unverifiable` (a SAS or a key scoped to the container often cannot read service properties) | `allowUnprotectedBucket: true` |
 | **Hierarchical namespace** (case 20) | GCS: `HierarchicalNamespace` is not enabled. Azure: `Get Account Information` says `x-ms-is-hns-enabled` is false | `<family>.config.hns_unsupported` | none until the real-account case is green (D10) |
-| **Bucket identity** (GCS, case 3) | `bucket.expectedCreated` (the bucket's creation time, RFC 3339) equals the bucket's | `<family>.config.bucket_unpinned` when empty, `<family>.destination.bucket_replaced` on mismatch | `allowUnpinnedBucket: true` |
+| **Store pin** (cases 3 and 17; all stores) | `store.expectedPin` is set and the pin object at `<prefix>/_conduit/pin` exists with that UUID **and** that object identity (see below) | `<family>.config.store_unpinned` when `store.expectedPin` is empty; `<family>.destination.bucket_replaced` when the pin object is missing or its UUID differs; `<family>.destination.store_restored_suspected` when the UUID matches but the identity differs; `<family>.config.pin_unreadable` when the pin cannot be read | `store.allowUnpinned: true` (cases 3 and 17 then have no detector) |
 | Bucket or container exists | | `<family>.destination.bucket_missing` | none; never created |
 
-What these checks do and do not give. Versioning, soft delete and retention make a delete or overwrite **recoverable**
-within the retention window; they do not prevent it, and they do not tell the connector it happened. The pin makes a
-replaced GCS bucket detectable at Open. Azure has no creation time on a container, so a recreated Azure container has
-no detector: that residual, and restore (case 17), are D6's. Whether the GCS `BucketAttrs` creation time is available
-to the credentials the connector holds is **UNVERIFIED**.
+**The store pin.** One small object that the connector creates once and then only reads.
+
+- **Creation.** `store.createPin: true` (a loudly named, first-run-only setting) writes `<prefix>/_conduit/pin` with
+  `PutIfAbsent`, content a random UUID, and logs at `warn`: `set store.expectedPin to <uuid>.<identity>`. If the object
+  already exists, it is read and compared like any pin; `createPin` never overwrites. The connector continues writing in
+  that run, because this is by definition the first run against this store.
+- **Identity.** The pin object's identity is what the store assigns on creation and changes on any rewrite: the GCS
+  object `generation`, the Azure blob `ETag` (or version id when versioning is on), the S3 `VersionId` or `ETag`.
+  `store.expectedPin` is `<uuid>.<identity>`.
+- **Every later Open** reads the pin and compares both parts. A recreated bucket or container has no pin object:
+  `bucket_replaced` (case 3, on Azure and GCS alike, with no dependence on a bucket creation time). A pin whose UUID
+  matches and whose identity differs was rewritten: a copy-based restore, a bucket migration or a manual re-upload gives
+  every object a new generation or ETag, so `store_restored_suspected` (case 17).
+- **Exit.** After an intended migration or restore the operator sets a new `store.expectedPin` from the value the
+  failing Open logged. That is a deliberate act, not an opt-out of the check.
+- **Placement.** The `_conduit/` prefix starts with an underscore, which Hive-style readers and Spark ignore, and it is
+  outside every partition directory the connector writes.
+- **Not a guarantee.** The pin is immutable and tiny, but it is only as good as the identity the store reports.
+  Whether Azure `ETag` and GCS `generation` stay unchanged across lifecycle tiering and storage-class changes, and
+  whether they change under Azure point-in-time restore and GCS bucket restore, is **UNVERIFIED** and is
+  `TestExternalState_PinIdentity_*` on real accounts. A false positive fails closed and has the exit above. A restore
+  that preserves the pin object's identity is not detected (case 17's residual).
+
+What the protection and pin checks do and do not give. Versioning, soft delete and retention make a delete or
+overwrite **recoverable** within the retention window; they do not prevent it, and they do not tell the connector it
+happened. The pin makes a replaced bucket or container, and a restore that rewrote objects, visible at Open.
 
 ### What is shared with S3, and what is not
 
@@ -517,7 +540,7 @@ is a written decision for DeVaris (D6).
 | --- | --- | --- | --- |
 | 1 | Bucket or container deleted between runs | `bucket_missing` at Open; never created | `TestExternalState_BucketDeletedBetweenRuns` |
 | 2 | Bucket or container deleted mid-run | write fails; nack | `TestExternalState_BucketDeletedMidRun` |
-| 3 | Bucket recreated empty (same name), across a restart | **GCS:** `bucket.expectedCreated` is required (`bucket_unpinned`, unless the opt-in), and a recreated bucket has a new creation time: `bucket_replaced` at Open. **Azure:** no creation time on a container, so no detector; the container-soft-delete check in the Open-time table makes the delete recoverable. Residual (Azure, and GCS with the opt-in): acked history is gone and the connector cannot know. D6 | `TestExternalState_BucketRecreated_GCSPinned`, `TestConfig_UnpinnedBucketRefused`, `TestExternalState_BucketRecreated_Azure` (XFAIL, residual) |
+| 3 | Bucket or container recreated empty (same name), across a restart | the pin object is gone: `bucket_replaced` at Open, on GCS and Azure alike, so Azure's lack of a container creation time no longer matters. `store.expectedPin` is required (`store_unpinned`) unless the loud opt-in. No residual except the opt-in | `TestExternalState_BucketRecreated_GCS`, `TestExternalState_BucketRecreated_Azure`, `TestExternalState_PinObjectDeleted`, `TestConfig_UnpinnedStoreRefused` |
 | 4 | Key the store forbids (Azure trailing `.`, over-long key, GCS reserved prefix) | `key_invalid` before any request, or `%2E` escape on Azure; never a changed key | `TestExternalState_KeyRules_*` |
 | 5 | Object already exists at our key, different content | `key_exists`; nack; nothing overwritten | `TestConformance_PutIfAbsent_DifferentContent` |
 | 6 | Object already exists at our key, same content (lost response) | `AlreadyIdentical`; ack; one object | `TestConformance_PutIfAbsent_LostResponse` |
@@ -531,16 +554,17 @@ is a written decision for DeVaris (D6).
 | 14 | Bucket versioning or soft delete on | no effect on correctness; unique keys are never overwritten | `TestExternalState_VersioningEnabled` |
 | 15 | Retention or immutability policy on the bucket | writes proceed; no deletes issued | `TestExternalState_RetentionPolicy` |
 | 16 | Endpoint redirected to another host | redirect not followed across hosts; coded error | `TestExternalState_CrossHostRedirect` |
-| 17 | Store restored from a backup or snapshot | restored objects are readable; objects acked after the backup are gone, are not redelivered, and the connector cannot know. **No cheap detector exists** for a stateless writer. Fail-closed interim: the case 13 protection check, which covers an overwritten or deleted state but not a bucket-level restore. Residual needs DeVaris's written acceptance (D6) | `TestExternalState_StoreRestored` (XFAIL, residual) |
+| 17 | Store restored from a backup or snapshot, across a restart | **Fail-closed interim:** the store pin. A copy-based restore (objects re-written) gives the pin object a new generation or ETag, so the UUID matches and the identity differs: `store_restored_suspected`, refused at Open; a restore that also drops the pin gives `bucket_replaced`. The operator's exit is re-pinning from the logged value. **Residual:** a restore that preserves object identity (a storage-layer snapshot or in-place point-in-time restore, **UNVERIFIED** which products do) is not detected; acked objects after the restore point are gone and not redelivered. The residual needs DeVaris's written decision (D6) | `TestExternalState_StoreRestored_CopyBased` (refused), `TestExternalState_PinIdentity_*` (real accounts), `TestExternalState_StoreRestored_IdentityPreserved` (XFAIL, residual) |
 | 18 | Schema version changes mid-run (compatible, then incompatible) | new object per version; incompatible follows policy | `TestExternalState_SchemaVersionChanged_*` |
 | 19 | `external_account` or file-path credentials supplied | refused at Open with `ambient_credentials_unsupported` | `TestConfig_RefusesAmbientCredentials` |
 | 20 | Hierarchical-namespace account (Azure) or bucket (GCS) | **refused at Open** with `hns_unsupported` until the real-account case below is green; no opt-in | `TestConfig_HNSRefused_GCS`, `TestConfig_HNSRefused_Azure`, `TestExternalState_HierarchicalNamespace` (real accounts only; flips the refusal when green) |
 
-The residuals of cases 3 (Azure, and GCS with the opt-in), 13 and 17 are carried as expected failures for a stated
-reason: a writer that keeps no durable state cannot see an operator delete, purge or restore of what it already acked.
-They are not accepted by being documented, and the interim is not a README paragraph: it is the Open-time refusal of
-an unprotected or unpinned store. What is left needs DeVaris's written acceptance on the PR that lands the suite (D6).
-The precedent is the postgres external-state suite's "snapshot restore on one timeline".
+The residuals of cases 13 and 17 are carried as expected failures for a stated reason: a writer that keeps no durable
+state cannot see an operator purge, or a restore that preserves object identity, of what it already acked. They are not
+accepted by being documented, and the interim is not a README paragraph: it is the Open-time refusal of an
+unprotected, unpinned or rewritten store. Case 3 has no residual beyond the loud opt-in. What is left needs DeVaris's
+written acceptance on the PR that lands the suite (D6). The precedent is the postgres external-state suite's "snapshot
+restore on one timeline".
 
 ## Upgrade and rollback
 
@@ -597,7 +621,8 @@ bucket lifecycle rules for abandoned uploads (GCS sessions, Azure uncommitted bl
 - **Acceptance v2** per connector (`opencdc` layout and `typed`), in CI, before the registry label changes.
 - **Guard mutation gate:** `// guard:` on stored-count-is-min-unstored-index, encoded-size-bound-before-put,
   put-if-absent-not-overwrite, read-back-before-already-identical, key-rules-before-write, refuse-ambient-credentials,
-  schema-per-object, protection-check-at-open, hns-refused, bucket-pin-required. Each mutant must be killed.
+  schema-per-object, protection-check-at-open, hns-refused, store-pin-required,
+  pin-identity-checked. Each mutant must be killed.
 - **Benchmarks:** benchi configs for `typed` Parquet and `json`, per store, committed; the batch defaults are set from
   them.
 - **Dependency gate:** `govulncheck` clean; `go mod why -m github.com/hamba/avro/v2` empty.
@@ -625,7 +650,7 @@ Tier 1 PRs need human sign-off with fresh context, failure-mode analysis and a v
 | D3 | **Cloud accounts for CI:** real GCS and Azure accounts, cost cap, repository secrets, scheduled and same-repo-PR runs. | Approve one account each with a cap. Without them the connectors cannot leave "emulator-tested", and the `beta` label must say so. Same decision as the v0.23 plan's item 3. |
 | D4 | **Avro `enum` mapping:** string with symbols in field metadata (proposed), or refuse. | String. Refusing blocks common schemas; the symbol list in metadata keeps the information. Revisit if a reader needs a dictionary type. |
 | D5 | **Duplicates after a crash** (one batch window) are the at-least-once floor, not the October rule's duplicate gap. | Confirm. Same question as the Iceberg document. The alternative needs offset-based names (s3#621) that a generic destination cannot have. |
-| D6 | **Residuals of cases 3, 13 and 17** after the Open-time interims: a recreated Azure container (or a GCS bucket under the opt-in), a purge of versions or a deletion past retention, and a bucket-level restore. Acked records are lost silently. | The interims ship in O4 and O5: refuse unprotected, unverifiable and unpinned stores. For the residual, accept in writing per case on the PR that lands the suite: **3 and 13 accept for beta** (the store's own retention is the control and the connector now refuses stores without it), **17 accept for beta, block GA on durable connector state**. Blocking all three instead means a stateful writer and its own design. |
+| D6 | **Residuals of cases 13 and 17** after the Open-time interims: a purge of versions or a deletion past retention, and a restore that preserves the pin object's identity. Acked records are lost silently. | The interims ship in O4 and O5: refuse unprotected, unverifiable, unpinned and rewritten stores (the pin closes case 3 entirely). For the residuals, accept in writing per case on the PR that lands the suite: **13 accept for beta** (the store's own retention is the control and the connector refuses stores without it), **17 accept for beta, block GA on durable connector state**. Blocking both means a stateful writer and its own design. |
 | D7 | **`typed` layout defaults:** flat `After` fields plus `_conduit_op` and `_conduit_ts`, `_conduit_before` opt-in. | Yes. Flat matches Kafka Connect and every reader; the op column is what makes deletes visible. |
 | D8 | **Where the new connectors live:** new `ConduitIO` repositories named `conduit-connector-gcs` and `conduit-connector-azure-blob` (proposed), with the labs source repositories left alone. | New repositories. The labs repos are sources, differently named (`google-cloudstorage`, `azure-storage`), and the Azure source is flaky in CI (v0.23 plan). Adopt or retire the sources separately. |
 | D9 | **O7 in v0.23 or later.** | Later unless there is slack. The core is useful without it, and the cost of waiting is three copies of the lifted code for one release, with the golden tests keeping them honest. |
@@ -635,22 +660,23 @@ Tier 1 PRs need human sign-off with fresh context, failure-mode analysis and a v
 
 Agent-days. Model: **build days** plus review rounds, **4 per Tier 1 PR and 2 per Tier 2 PR, 0.5 to 2 hours per
 round**, one agent-day = 8 hours. Review days are 0.25 to 1.00 for Tier 1 and 0.13 to 0.50 for Tier 2. Build days are
-the reviewer's re-derivation of the first draft's numbers (17 against 25), adopted here. What could move them is listed
+the reviewer's re-derivation of the first draft's numbers (17 against 25), adopted here, plus half a build day in O3
+for the store pin that the second review added (17.5). What could move them is listed
 after the table.
 
 | PR | Tier | Build (d) | Review rounds | Review (d) | Total (d) |
 | --- | --- | --- | --- | --- | --- |
 | O1 core module, lifted code, goldens, exact stored-count rule | 1 | 2.5 | 4 | 0.25-1.00 | 2.75-3.50 |
 | O2 Avro to Arrow, typed Parquet, row columns, schema policies | 1 | 4 | 4 | 0.25-1.00 | 4.25-5.00 |
-| O3 `Store`, GCS and Azure stores, idempotent create, size re-split, conformance (incl. the Azure no-block test) | 1 | 3 | 4 | 0.25-1.00 | 3.25-4.00 |
+| O3 `Store`, GCS and Azure stores, idempotent create, size re-split, store pin, conformance (incl. the Azure no-block test) | 1 | 3.5 | 4 | 0.25-1.00 | 3.75-4.50 |
 | O4 GCS connector, Open-time checks | 1 | 3 | 4 | 0.25-1.00 | 3.25-4.00 |
 | O5 Azure connector, Open-time checks | 2 | 2 | 2 | 0.13-0.50 | 2.13-2.50 |
 | O6 certification, registry, benchi, docs, parity matrices | 2 | 2.5 | 2 | 0.13-0.50 | 2.63-3.00 |
-| **Subtotal O1-O6** | | **17** | 20 | **1.25-5.00** | **18.3-22.0** |
+| **Subtotal O1-O6** | | **17.5** | 20 | **1.25-5.00** | **18.8-22.5** |
 | O7 `builtin:s3` adopts the core (optional, D9) | 1 | 2 | 4 | 0.25-1.00 | 2.25-3.00 |
-| **Total with O7** | | **19** | 24 | **1.50-6.00** | **20.5-25.0** |
+| **Total with O7** | | **19.5** | 24 | **1.50-6.00** | **21.0-25.5** |
 
-The core is O1 to O3: 10.3 to 12.5. Per member after it: GCS 3.3 to 4.0 (O4), Azure 2.1 to 2.5 (O5), certification 2.6
+The core is O1 to O3: 10.8 to 13.0. Per member after it: GCS 3.3 to 4.0 (O4), Azure 2.1 to 2.5 (O5), certification 2.6
 to 3.0 shared.
 
 Not in the number:
@@ -661,9 +687,9 @@ Not in the number:
 - **Real-account CI cost and setup** (D3) and wall-clock time waiting for Tier 1 sign-offs.
 - **UNVERIFIED items** that can change a PR's build days: whether Azure stores the request `Content-MD5` (decides
   whether idempotent create is live on Azure), real-service conditional create under HNS (refused until known), the
-  SAS and IAM permissions a conditional create and the protection reads need, whether the GCS creation time is readable
-  with the connector's credentials, and the `arrow-go` / hamba reachability check. A failing check changes the design
-  in the PR that finds it.
+  SAS and IAM permissions a conditional create and the protection reads need, whether the pin object's generation and
+  ETag behave as assumed under tiering and restore (`TestExternalState_PinIdentity_*`), and the `arrow-go` / hamba
+  reachability check. A failing check changes the design in the PR that finds it.
 - **The Kafka Connect GCS and Azure sink parity matrices** are in O6 as docs; the `migrate` rule data that consumes them
   is the migration lane's work.
 
