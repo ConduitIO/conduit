@@ -56,16 +56,16 @@ import (
 // quantifiers, named groups, any flag but `(?i)`, `^` and `$`, `\b`, `\s`,
 // `\h`, `\R`, `\X`, `\t`-style and `\x`/`\u` escapes.
 
-// patternRefusal is a pattern this command will not translate: what it uses,
+// patternRefusedError is a pattern this command will not translate: what it uses,
 // and how to say the same thing in the accepted syntax.
-type patternRefusal struct {
+type patternRefusedError struct {
 	construct string
 	fix       string
 }
 
-func (r *patternRefusal) Error() string { return r.construct }
+func (r *patternRefusedError) Error() string { return r.construct }
 
-func refuse(construct, fix string) *patternRefusal { return &patternRefusal{construct, fix} }
+func refuse(construct, fix string) *patternRefusedError { return &patternRefusedError{construct, fix} }
 
 // acceptedPatternSyntax is shown to the operator with every refusal.
 const acceptedPatternSyntax = "Accepted: literal characters, \\. style escapes of punctuation, ., \\d \\D \\w \\W, [...] classes of literals and a-z ranges (optionally with a leading ^), (...) and (?:...) groups, |, and the quantifiers * + ? {n} {n,} {n,m} (greedy or lazy)."
@@ -82,8 +82,8 @@ type patternTranslator struct {
 }
 
 // translatePattern returns the RE2 expression with the meaning p has in
-// Java, or a *patternRefusal.
-func translatePattern(p string) (string, *patternRefusal) {
+// Java, or a *patternRefusedError.
+func translatePattern(p string) (string, *patternRefusedError) {
 	if !utf8.ValidString(p) {
 		return "", refuse("bytes that are not valid UTF-8", "Spell the name with valid UTF-8 characters.")
 	}
@@ -93,7 +93,7 @@ func translatePattern(p string) (string, *patternRefusal) {
 
 // alternation reads up to the end of the pattern, or, inside a group, up to
 // the group's closing parenthesis, which it leaves unread for the caller.
-func (t *patternTranslator) alternation(depth int) (string, *patternRefusal) {
+func (t *patternTranslator) alternation(depth int) (string, *patternRefusedError) {
 	var out strings.Builder
 	hasAtom := false    // a quantifier may follow
 	quantified := false // the last item was a quantifier
@@ -146,7 +146,7 @@ func (t *patternTranslator) alternation(depth int) (string, *patternRefusal) {
 }
 
 // quantifier reads one quantifier at t.i and its lazy suffix.
-func (t *patternTranslator) quantifier() (string, *patternRefusal) {
+func (t *patternTranslator) quantifier() (string, *patternRefusedError) {
 	var q string
 	if c := t.s[t.i]; c == '{' {
 		m := countedRepeat.FindString(string(t.s[t.i:]))
@@ -179,7 +179,7 @@ func (t *patternTranslator) quantifier() (string, *patternRefusal) {
 }
 
 // atom reads one item. noop is true for a construct that changes nothing.
-func (t *patternTranslator) atom(depth int) (piece string, noop bool, r *patternRefusal) {
+func (t *patternTranslator) atom(depth int) (piece string, noop bool, r *patternRefusedError) {
 	c := t.s[t.i]
 	switch c {
 	case '(':
@@ -204,7 +204,7 @@ func (t *patternTranslator) atom(depth int) (piece string, noop bool, r *pattern
 }
 
 // group reads ( at t.i.
-func (t *patternTranslator) group(depth int) (string, bool, *patternRefusal) {
+func (t *patternTranslator) group(depth int) (string, bool, *patternRefusedError) {
 	t.i++ // (
 	if t.i < len(t.s) && t.s[t.i] == '?' {
 		rest := string(t.s[t.i:])
@@ -237,7 +237,7 @@ func (t *patternTranslator) group(depth int) (string, bool, *patternRefusal) {
 }
 
 // escape reads what follows a backslash outside a class.
-func (t *patternTranslator) escape() (string, *patternRefusal) {
+func (t *patternTranslator) escape() (string, *patternRefusedError) {
 	if t.i >= len(t.s) {
 		return "", refuse("a trailing backslash", `Escape it as \\.`)
 	}
@@ -252,89 +252,134 @@ func (t *patternTranslator) escape() (string, *patternRefusal) {
 	return "", escapeRefusal(e)
 }
 
+var (
+	errNestedClass  = refuse("a nested [ inside a class (Java union, or POSIX [:alpha:])", `Java reads [a[b]] as a union and RE2 reads it differently. Write one flat class ([ab]), or escape a literal [ as \[.`)
+	errIntersection = refuse("&& inside a class (Java intersection)", "RE2 has no intersection. State the allowed characters directly ([ac-z] instead of [a-z&&[^b]]), or use a (?:x|y) alternation, or list the tables explicitly.")
+	errTrailingBack = refuse("a trailing backslash", `Escape it as \\.`)
+)
+
 // class reads a bracket expression after its [.
-func (t *patternTranslator) class() (string, *patternRefusal) {
+func (t *patternTranslator) class() (string, *patternRefusedError) {
 	neg := false
 	if t.i < len(t.s) && t.s[t.i] == '^' {
 		neg = true
 		t.i++
 	}
 	var set []rng
-	items := 0
 	for {
 		if t.i >= len(t.s) {
 			return "", refuse("an unterminated [ class", `Close it with ], or escape a literal [ as \[.`)
 		}
-		c := t.s[t.i]
-		t.i++
-		switch {
-		case c == '[':
-			return "", refuse("a nested [ inside a class (Java union, or POSIX [:alpha:])", `Java reads [a[b]] as a union and RE2 reads it differently. Write one flat class ([ab]), or escape a literal [ as \[.`)
-		case c == '&' && t.i < len(t.s) && t.s[t.i] == '&':
-			return "", refuse("&& inside a class (Java intersection)", "RE2 has no intersection. State the allowed characters directly ([ac-z] instead of [a-z&&[^b]]), or use a (?:x|y) alternation, or list the tables explicitly.")
-		case c == ']':
-			if items == 0 {
-				return "", refuse("an empty class or a ] first in a class", `Escape a literal ] as \].`)
-			}
+		if t.s[t.i] == ']' && len(set) > 0 {
+			t.i++
 			return emitClass(set, neg), nil
-		case c == '-':
-			if items == 0 || (t.i < len(t.s) && t.s[t.i] == ']') {
-				set = append(set, rng{'-', '-'})
-				items++
-				continue
-			}
-			return "", refuse("a - that is not a plain range operator", `Write a range between two single characters (a-z), put the - first or last, or escape it as \-.`)
-		case c == '\\':
-			if t.i >= len(t.s) {
-				return "", refuse("a trailing backslash", `Escape it as \\.`)
-			}
-			e := t.s[t.i]
-			t.i++
-			if rs, n, ok := predefined(e); ok {
-				if n {
-					rs = complement(rs)
-				}
-				set = append(set, rs...)
-				items++
-				if t.i+1 < len(t.s) && t.s[t.i] == '-' && t.s[t.i+1] != ']' {
-					return "", refuse("a range that starts or ends at a \\d or \\w class", "Write the range between single characters.")
-				}
-				continue
-			}
-			if !isEscapablePunct(e) {
-				return "", escapeRefusal(e)
-			}
-			c = e
 		}
-		lo, hi := c, c
-		if t.i+1 < len(t.s) && t.s[t.i] == '-' && t.s[t.i+1] != ']' {
-			t.i++
-			h := t.s[t.i]
-			t.i++
-			switch {
-			case h == '[':
-				return "", refuse("a nested [ inside a class (Java union, or POSIX [:alpha:])", `Write one flat class, or escape a literal [ as \[.`)
-			case h == '&' && t.i < len(t.s) && t.s[t.i] == '&':
-				return "", refuse("&& inside a class (Java intersection)", "State the allowed characters directly, or list the tables explicitly.")
-			case h == '\\':
-				if t.i >= len(t.s) {
-					return "", refuse("a trailing backslash", `Escape it as \\.`)
-				}
-				e := t.s[t.i]
-				t.i++
-				if !isEscapablePunct(e) {
-					return "", escapeRefusal(e)
-				}
-				h = e
-			}
-			if h < lo {
-				return "", refuse("a class range whose end precedes its start", "Write the range in ascending order.")
-			}
-			hi = h
+		item, r := t.classItem(len(set) == 0)
+		if r != nil {
+			return "", r
 		}
-		set = append(set, rng{lo, hi})
-		items++
+		set = append(set, item...)
 	}
+}
+
+// classItem reads one member of a class: a character, an escaped punctuation
+// character, \d \D \w \W, or a range of two characters.
+func (t *patternTranslator) classItem(first bool) ([]rng, *patternRefusedError) {
+	c := t.s[t.i]
+	t.i++
+	switch {
+	case c == '[':
+		return nil, errNestedClass
+	case c == '&' && t.peek() == '&':
+		return nil, errIntersection
+	case c == ']': // only reachable first: a later ] closes the class
+		return nil, refuse("an empty class or a ] first in a class", `Escape a literal ] as \].`)
+	case c == '-':
+		if first || t.peek() == ']' {
+			return []rng{{'-', '-'}}, nil
+		}
+		return nil, refuse("a - that is not a plain range operator", `Write a range between two single characters (a-z), put the - first or last, or escape it as \-.`)
+	case c == '\\':
+		rs, lit, r := t.classEscape()
+		if r != nil || rs != nil {
+			return rs, r
+		}
+		c = lit
+	}
+	if t.peek() != '-' || t.peekAt(1) == ']' || t.peekAt(1) == 0 {
+		return []rng{{c, c}}, nil
+	}
+	t.i++ // -
+	h, r := t.rangeEnd()
+	if r != nil {
+		return nil, r
+	}
+	if h < c {
+		return nil, refuse("a class range whose end precedes its start", "Write the range in ascending order.")
+	}
+	return []rng{{c, h}}, nil
+}
+
+// classEscape reads what follows a backslash inside a class: the members of
+// \d \D \w \W, or one escaped punctuation character.
+func (t *patternTranslator) classEscape() (rs []rng, lit rune, r *patternRefusedError) {
+	e, ok := t.next()
+	if !ok {
+		return nil, 0, errTrailingBack
+	}
+	if rs, neg, ok := predefined(e); ok {
+		if neg {
+			rs = complement(rs)
+		}
+		if t.peek() == '-' && t.peekAt(1) != ']' && t.peekAt(1) != 0 {
+			return nil, 0, refuse("a range that starts at a \\d or \\w class", "Write the range between single characters.")
+		}
+		return rs, 0, nil
+	}
+	if !isEscapablePunct(e) {
+		return nil, 0, escapeRefusal(e)
+	}
+	return nil, e, nil
+}
+
+// rangeEnd reads the character after a range's hyphen.
+func (t *patternTranslator) rangeEnd() (rune, *patternRefusedError) {
+	h, _ := t.next()
+	switch {
+	case h == '[':
+		return 0, errNestedClass
+	case h == '&' && t.peek() == '&':
+		return 0, errIntersection
+	case h == '\\':
+		e, ok := t.next()
+		if !ok {
+			return 0, errTrailingBack
+		}
+		if !isEscapablePunct(e) {
+			return 0, escapeRefusal(e)
+		}
+		return e, nil
+	}
+	return h, nil
+}
+
+// next reads one rune.
+func (t *patternTranslator) next() (rune, bool) {
+	if t.i >= len(t.s) {
+		return 0, false
+	}
+	t.i++
+	return t.s[t.i-1], true
+}
+
+// peek and peekAt look ahead without reading; 0 means the end of the pattern.
+func (t *patternTranslator) peek() rune { return t.peekAt(0) }
+
+func (t *patternTranslator) peekAt(n int) rune {
+	if t.i+n >= len(t.s) {
+		return 0
+	}
+	return t.s[t.i+n]
 }
 
 // predefined returns the members of \d and \w, which are ASCII-only in Java
@@ -365,7 +410,7 @@ func isEscapablePunct(r rune) bool {
 	return r > ' ' && r < 0x7f && !alnum
 }
 
-func escapeRefusal(e rune) *patternRefusal {
+func escapeRefusal(e rune) *patternRefusedError {
 	esc := `\` + string(e)
 	switch e {
 	case 'p', 'P':

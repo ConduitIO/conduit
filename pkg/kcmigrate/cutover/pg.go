@@ -403,7 +403,7 @@ func compilePatterns(list string) ([]*regexp.Regexp, error) {
 		}
 		re, err := anchoredPattern(p)
 		if err != nil {
-			var pr *patternRefusal
+			var pr *patternRefusedError
 			if cerrors.As(err, &pr) {
 				ce := conduiterr.New(kcmigrate.CodeTablesNotCapturedPG, fmt.Sprintf(
 					"the table pattern %s uses %s, which Java (Debezium) and Go's regexp do not evaluate identically; it is refused rather than approximated, because a different reading would drop a table Debezium captures",
