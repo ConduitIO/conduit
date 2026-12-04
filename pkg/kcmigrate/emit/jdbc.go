@@ -566,7 +566,7 @@ func jdbcSetting(p *Plan, d *rules.Decision) error {
 		}
 		if first {
 			first = false
-			if err := set(p, d, SideSource, name, value, ""); err != nil {
+			if err := set(p, d, SideSource, name, Literal(value), ""); err != nil {
 				return err
 			}
 			if d.Entry.Target == nil || d.Entry.Blocking {
@@ -574,7 +574,7 @@ func jdbcSetting(p *Plan, d *rules.Decision) error {
 			}
 			continue
 		}
-		if err := p.setUnlessConflict(SideSource, name, value, d.KV.Key); err != nil {
+		if err := p.setUnlessConflict(SideSource, name, Literal(value), d.KV.Key); err != nil {
 			return err
 		}
 	}
@@ -603,7 +603,7 @@ func jdbcTopic(p *Plan, d *rules.Decision) error {
 		}
 		topic = prefix
 	}
-	return set(p, d, SideDestination, "topic", topic, "")
+	return set(p, d, SideDestination, "topic", Literal(topic), "")
 }
 
 // jdbcTables translates table.whitelist and table.include.list.
@@ -732,7 +732,7 @@ func jdbcMySQLTables(p *Plan, d *rules.Decision, entries []string, isRegex bool,
 			tables = append(tables, anchored)
 		}
 	}
-	if err := set(p, d, SideSource, settingTables, strings.Join(tables, ","), ""); err != nil {
+	if err := set(p, d, SideSource, settingTables, Literal(strings.Join(tables, ",")), ""); err != nil {
 		return err
 	}
 	if d.Entry.Blocking || d.Entry.Target == nil {
@@ -803,7 +803,7 @@ func jdbcSourceConnection(p *Plan) ([]kcmigrate.Note, error) {
 	if !hasWhitelist && !hasInclude && p.config["query"] == "" && p.config["query.masked"] == "" {
 		notes = append(notes, jdbcNoSelectorNote(dialect))
 		if dialect == DialectMySQL {
-			if err := p.setUnlessConflict(SideSource, settingTables, "*", "(default tables)"); err != nil {
+			if err := p.setUnlessConflict(SideSource, settingTables, Literal("*"), "(default tables)"); err != nil {
 				return nil, err
 			}
 		}
@@ -841,10 +841,12 @@ func (p *Plan) writeJDBCSourceConnection(dialect string, st *jdbcState, conn *jd
 		})
 		return append(notes, ns...), err
 	}
-	if n := p.refuseUnwritablePart(SideSource, setting, FinishJDBCSource, composed); n != nil {
+	// Every part is known and literal: the file text escapes a '$' as "$$".
+	written := Literal(composed)
+	if n := p.refuseUnwritablePart(SideSource, setting, FinishJDBCSource, written); n != nil {
 		return append(notes, n...), nil
 	}
-	if err := p.setUnlessConflict(SideSource, setting, composed, "(jdbc-url)"); err != nil {
+	if err := p.setUnlessConflict(SideSource, setting, written, "(jdbc-url)"); err != nil {
 		return nil, err
 	}
 	return notes, nil

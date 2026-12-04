@@ -21,6 +21,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
+	"github.com/conduitio/conduit/pkg/foundation/env"
 	"github.com/conduitio/conduit/pkg/kcmigrate"
 	"github.com/conduitio/conduit/pkg/kcmigrate/emit"
 	"github.com/conduitio/conduit/pkg/kcmigrate/rules"
@@ -28,27 +30,36 @@ import (
 	"github.com/goccy/go-json"
 )
 
-// A '$' in a literal part of the Debezium Postgres url is refused: Conduit
-// expands ${NAME} and $NAME at pipeline start, so the database name
-// sh${HOME}op or the host db$HOME would become the environment's value. With
-// refuseVariableInPart removed the url is written with the '$' in it.
-func TestPGURL_VariableInPartRefused(t *testing.T) {
-	for _, tc := range []struct{ key, value string }{
-		{"database.dbname", "sh${HOME}op"},
-		{"database.hostname", "db$HOME"},
+// A '$' in a literal part of the Debezium Postgres url is written as "$$":
+// Conduit expands ${NAME} and $NAME at pipeline start, so the database name
+// sh${HOME}op or the host db$HOME would otherwise become the environment's
+// value. The url resolves, with HOME set, to the string with the Kafka
+// Connect value in it, and no variable-in-part note is raised for a literal.
+// With the part written unescaped the url resolves to /home/conduit.
+func TestPGURL_LiteralDollarInPartIsEscaped(t *testing.T) {
+	t.Setenv("HOME", "/home/conduit")
+	allow, err := env.NewAllowlist([]string{"HOME"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ key, value, want string }{
+		{"database.dbname", "sh${HOME}op", "dbname=sh${HOME}op"},
+		{"database.hostname", "db$HOME", "host=db$HOME"},
 	} {
 		t.Run(tc.key, func(t *testing.T) {
 			rc, settings := connRun(t, dbzPGConfig(map[string]string{tc.key: tc.value}))
-			var found bool
 			for _, n := range rc.Notes {
-				found = found || (n.Rule == emit.FinishPGURL+"/variable-in-part" && n.Blocking && n.Code == kcmigrate.CodeKeyUnsupported.Reason())
+				if n.Rule == emit.FinishPGURL+"/variable-in-part" {
+					t.Errorf("a literal '$' is refused as a variable: %+v", n)
+				}
 			}
-			if !found {
-				t.Errorf("no blocking %s/variable-in-part note: %+v", emit.FinishPGURL, rc.Notes)
+			written := settings[config.TypeSource]["url"]
+			resolved, err := env.ResolveEnv(allow, written)
+			if err != nil {
+				t.Fatalf("Conduit cannot resolve the url %q: %v", written, err)
 			}
-			// The url is the required-settings variable, never the string.
-			if got, want := settings[config.TypeSource]["url"], "${KC_CS_SOURCE_URL}"; got != want {
-				t.Errorf("url = %q, want %q", got, want)
+			if !strings.Contains(resolved, tc.want) || strings.Contains(resolved, "/home/conduit") {
+				t.Errorf("url %q resolves to %q, want it to hold %q", written, resolved, tc.want)
 			}
 		})
 	}
@@ -58,9 +69,9 @@ func TestPGURL_VariableInPartRefused(t *testing.T) {
 // (emit.IsLineBreak).
 var lineBreaks = []rune{'\n', '\r', '\v', '\f', '\x1c', '\x1d', '\x1e', '\u0085', '\u2028', '\u2029'}
 
-// templateLine is a line secrets.env.template may hold: a comment, a blank
-// line, or an empty assignment.
-var templateLine = regexp.MustCompile(`^(#.*|[A-Za-z_][A-Za-z0-9_]*=)?$`)
+// templateLineShape is a line secrets.env.template may hold: a comment, a
+// blank line, or an empty assignment.
+var templateLineShape = regexp.MustCompile(`^(#.*|[A-Za-z_][A-Za-z0-9_]*=)?$`)
 
 // checkTemplateLines fails t unless every line of tmpl, split at every rune
 // any reader ends a line at, is a comment, blank, or NAME=.
@@ -71,13 +82,22 @@ func checkTemplateLines(t *testing.T, tmpl string) {
 	}
 	// FieldsFunc drops the blank lines, which are allowed.
 	for i, line := range strings.FieldsFunc(tmpl, emit.IsLineBreak) {
-		if !templateLine.MatchString(line) {
+		if !templateLineShape.MatchString(line) {
 			t.Errorf("line %d of secrets.env.template is not a comment, blank or NAME=: %q", i+1, line)
 		}
 	}
 }
 
 func runConnector(t *testing.T, name string, cfg map[string]string) Result {
+	t.Helper()
+	res, err := runConnectorErr(t, name, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res
+}
+
+func runConnectorErr(t *testing.T, name string, cfg map[string]string) (Result, error) {
 	t.Helper()
 	b, err := json.Marshal(map[string]any{"name": name, "config": cfg})
 	if err != nil {
@@ -91,10 +111,7 @@ func runConnector(t *testing.T, name string, cfg map[string]string) Result {
 		ConduitVersion: "v", RequiredSettings: BuiltinRequired,
 		Inputs: []kcmigrate.Input{{Name: "connector.json", Content: b}},
 	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return res
+	return res, err
 }
 
 // Text from the input reaches secrets.env.template comments: a connection
@@ -102,7 +119,10 @@ func runConnector(t *testing.T, name string, cfg map[string]string) Result {
 // and the connector name. A line break in any of them used to end the
 // comment, so the rest became a line an env file sets or a shell runs
 // (FOO=`id`). Each terminator, in each place, leaves every line a comment,
-// blank or NAME=, and REPORT.md gains no line from the input either.
+// blank or NAME=, and REPORT.md gains no line from the input either. A
+// connector name with a terminator is refused before anything is written
+// (checkName, migrate.connector_name_invalid); commentText is the second
+// layer for it (TestCommentText).
 func TestSecretsTemplate_InputCannotEndAComment(t *testing.T) {
 	for _, r := range lineBreaks {
 		lb := string(r)
@@ -116,7 +136,16 @@ func TestSecretsTemplate_InputCannotEndAComment(t *testing.T) {
 			{"connector name", "cs" + lb + "FOO=`id`", dbzPGConfig(map[string]string{"database.password": "PLACEHOLDER_SECRET_PW"})},
 		} {
 			t.Run(fmt.Sprintf("%s/%U", tc.name, r), func(t *testing.T) {
-				res := runConnector(t, tc.connector, tc.cfg)
+				res, err := runConnectorErr(t, tc.connector, tc.cfg)
+				if tc.connector != "cs" {
+					if ce, ok := conduiterr.Get(err); !ok || ce.Code != CodeConnectorNameInvalid {
+						t.Fatalf("want %s for a name with %U, got %v", CodeConnectorNameInvalid, r, err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
 				checkTemplateLines(t, file(res, SecretsTemplateFile))
 				md := file(res, ReportMarkdownFile)
 				if i := strings.IndexFunc(md, func(r rune) bool { return r != '\n' && emit.IsLineBreak(r) }); i >= 0 {

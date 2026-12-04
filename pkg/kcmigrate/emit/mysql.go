@@ -130,7 +130,12 @@ func mysqlDSNPart(p *Plan, d *rules.Decision) error {
 	}
 	env := ""
 	if d.Secret || kcmigrate.IsSecretKey(d.KV.Key) || rules.IsReference(value) {
-		value, env = p.secretRef(d)
+		// Invariant 6: the part is not written into the dsn; writeDSN makes
+		// the whole dsn one variable (writeConnectionVariable). The recorded
+		// part is the reference's text, so no raw secret is kept.
+		var ref Value
+		ref, env = p.secretRef(d)
+		value = ref.String()
 	} else {
 		bad := ""
 		switch part {
@@ -304,7 +309,7 @@ func mysqlTables(p *Plan, d *rules.Decision) error {
 			tables = append(tables, anchored)
 		}
 	}
-	if err := set(p, d, SideSource, settingTables, strings.Join(tables, ","), ""); err != nil {
+	if err := set(p, d, SideSource, settingTables, Literal(strings.Join(tables, ",")), ""); err != nil {
 		return err
 	}
 	if d.Entry.Blocking || d.Entry.Target == nil {
@@ -424,7 +429,7 @@ func (p *Plan) defaultTables(db string) error {
 	if _, ok := p.config["table.include.list"]; ok || db == "" {
 		return nil
 	}
-	return p.setUnlessConflict(SideSource, settingTables, "*", "(default tables)")
+	return p.setUnlessConflict(SideSource, settingTables, Literal("*"), "(default tables)")
 }
 
 // writeTopic writes the destination topic template, or a blocking note when
@@ -433,7 +438,7 @@ func (p *Plan) writeTopic(db string) ([]kcmigrate.Note, error) {
 	st := p.mysqlState()
 	if st.topic != "" && db != "" {
 		tmpl := st.topic + "." + db + "." + collectionTemplate
-		return nil, p.setUnlessConflict(SideDestination, "topic", tmpl, st.topicKey)
+		return nil, p.setUnlessConflict(SideDestination, "topic", Literal(tmpl), st.topicKey)
 	}
 	_, legacy := p.config["database.server.name"]
 	_, modern := p.config["topic.prefix"]
@@ -496,15 +501,17 @@ func (p *Plan) writeDSN(db string) ([]kcmigrate.Note, error) {
 			shape: dsn, encoding: encodingMySQLDSN, unknown: unknown,
 		})
 	}
-	if n := p.refuseUnwritablePart(SideSource, settingDSN, FinishMySQL, dsn); n != nil {
+	// Every part is known and literal: the file text escapes a '$' as "$$".
+	written := Literal(dsn)
+	if n := p.refuseUnwritablePart(SideSource, settingDSN, FinishMySQL, written); n != nil {
 		return n, nil
 	}
-	return nil, p.setUnlessConflict(SideSource, settingDSN, dsn, "(mysql-dsn)")
+	return nil, p.setUnlessConflict(SideSource, settingDSN, written, "(mysql-dsn)")
 }
 
 // setUnlessConflict writes a setting for the finisher. A conflict with a key
 // that already owns it is not an error: that key's entry says what happened.
-func (p *Plan) setUnlessConflict(side, name, value, key string) error {
+func (p *Plan) setUnlessConflict(side, name string, value Value, key string) error {
 	if _, _, err := p.Set(side, name, value, key); err != nil && !isConflict(err) {
 		return cerrors.Errorf(FinishMySQL+": %w", err)
 	}

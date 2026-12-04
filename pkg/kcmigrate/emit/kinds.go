@@ -369,15 +369,16 @@ func setting(p *Plan, d *rules.Decision) error {
 	if name == "" {
 		return cerrors.Errorf("key %s: emit kind setting needs a name", d.KV.Key)
 	}
-	var value, env string
+	var value Value
+	var env string
 	if v, ok := d.Emit.Args["value"]; ok {
-		value = v // a mapped value from rule data, for example acks=-1 -> all
+		value = Literal(v) // a mapped value from rule data, for example acks=-1 -> all
 	} else {
-		value = d.KV.Value.Reveal() // the one place a raw value enters a pipeline
-		if d.Secret || kcmigrate.IsSecretKey(d.KV.Key) || rules.IsReference(value) {
+		raw := d.KV.Value.Reveal() // the one place a raw value enters a pipeline
+		if d.Secret || kcmigrate.IsSecretKey(d.KV.Key) || rules.IsReference(raw) {
 			value, env = p.secretRef(d)
 		} else {
-			value = strings.TrimSpace(value) // ConfigDef.parseType trims string values
+			value = Literal(strings.TrimSpace(raw)) // ConfigDef.parseType trims string values
 		}
 	}
 	return set(p, d, side, name, value, env)
@@ -385,7 +386,7 @@ func setting(p *Plan, d *rules.Decision) error {
 
 // set writes one setting for d and records the target, turning a conflict
 // into a blocking finding and a missing side into a non-blocking one.
-func set(p *Plan, d *rules.Decision, side, name, value, env string) error {
+func set(p *Plan, d *rules.Decision, side, name string, value Value, env string) error {
 	path, overriddenBy, err := p.Set(side, name, value, d.KV.Key)
 	if err == nil && overriddenBy != "" {
 		markOverridden(d, overriddenBy)
@@ -444,7 +445,7 @@ func IsLiteralSecret(d rules.Decision) bool {
 // secretRef returns the ${VAR} that replaces d's value and records the
 // variable. ${env:NAME} keeps its variable; any other value, literal or
 // reference, gets KC_<CONNECTOR>_<KEY>.
-func (p *Plan) secretRef(d *rules.Decision) (ref, env string) {
+func (p *Plan) secretRef(d *rules.Decision) (ref Value, env string) {
 	raw := d.KV.Value.Reveal()
 	s := Secret{Connector: p.ID, Key: d.KV.Key, Origin: d.KV.Origin.String()}
 	if m := envReference.FindStringSubmatch(raw); m != nil {
@@ -465,7 +466,7 @@ func (p *Plan) secretRef(d *rules.Decision) (ref, env string) {
 		d.Entry.Reason = strings.TrimSpace(d.Entry.Reason + " The value was the config-provider reference " + s.Reference + "; populate " + s.Env + " from it.")
 	}
 	p.secrets = append(p.secrets, s)
-	return "${" + s.Env + "}", s.Env
+	return Ref(s.Env), s.Env
 }
 
 // checkESActions checks the arguments of the Elasticsearch sink's kinds. It is
@@ -530,7 +531,7 @@ func tlsFromProtocol(p *Plan, d *rules.Decision) error {
 	proto := strings.ToUpper(strings.TrimSpace(d.KV.Value.Reveal()))
 	switch proto {
 	case protocolSSL, protocolSASLSSL:
-		if err := set(p, d, d.Emit.Args["side"], "tls.enabled", "true", ""); err != nil {
+		if err := set(p, d, d.Emit.Args["side"], "tls.enabled", Literal("true"), ""); err != nil {
 			return err
 		}
 	case "SASL_PLAINTEXT":
@@ -541,7 +542,7 @@ func tlsFromProtocol(p *Plan, d *rules.Decision) error {
 		// Written explicitly, so a lower layer (a worker's
 		// producer.security.protocol=SSL) cannot turn TLS on under a
 		// connector's PLAINTEXT override.
-		if err := set(p, d, d.Emit.Args["side"], "tls.enabled", "false", ""); err != nil {
+		if err := set(p, d, d.Emit.Args["side"], "tls.enabled", Literal("false"), ""); err != nil {
 			return err
 		}
 	}
@@ -570,7 +571,7 @@ func saslJAAS(p *Plan, d *rules.Decision) error {
 	// A username and password are one login: a higher layer that set the
 	// username set the password too, and the entry is overridden as a
 	// whole, without a variable.
-	if err := set(p, d, side, "saslUsername", login.username, ""); err != nil || d.Entry.Code != "" || d.Entry.Target == nil {
+	if err := set(p, d, side, "saslUsername", Literal(login.username), ""); err != nil || d.Entry.Code != "" || d.Entry.Target == nil {
 		return err
 	}
 	ref, env := p.secretRef(d)
@@ -615,7 +616,7 @@ func listSetting(p *Plan, d *rules.Decision) error {
 			return nil
 		}
 	}
-	return set(p, d, d.Emit.Args["side"], d.Emit.Args["name"], strings.Join(parts, ","), "")
+	return set(p, d, d.Emit.Args["side"], d.Emit.Args["name"], Literal(strings.Join(parts, ",")), "")
 }
 
 var listSplit = regexp.MustCompile(`\s*,\s*`)
@@ -710,7 +711,7 @@ func pgTables(p *Plan, d *rules.Decision) error {
 			tables = append(tables, t)
 		}
 	}
-	if err := set(p, d, SideSource, settingTables, strings.Join(tables, ","), ""); err != nil {
+	if err := set(p, d, SideSource, settingTables, Literal(strings.Join(tables, ",")), ""); err != nil {
 		return err
 	}
 	if d.Entry.Blocking || d.Entry.Target == nil {
@@ -755,15 +756,18 @@ func pgURLPart(p *Plan, d *rules.Decision) error {
 	value := strings.TrimSpace(d.KV.Value.Reveal())
 	env := ""
 	if d.Secret || kcmigrate.IsSecretKey(d.KV.Key) || rules.IsReference(value) {
-		value, env = p.secretRef(d)
+		// Invariant 6: the part is not written into the url; the pg-url
+		// finisher makes the whole url one variable (writeConnectionVariable).
+		_, env = p.secretRef(d)
 		if p.pgURLVar == nil {
 			p.pgURLVar = map[string]connPart{}
 		}
 		p.pgURLVar[part] = connPart{key: d.KV.Key, env: env}
+		delete(p.pgURL, part)
 	} else {
+		p.pgURL[part] = value
 		delete(p.pgURLVar, part)
 	}
-	p.pgURL[part] = value
 	idx, err := p.sides(SideSource)
 	if err != nil {
 		return err // a source class always has a source; otherwise the pipeline has no url

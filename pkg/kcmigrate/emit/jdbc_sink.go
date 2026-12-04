@@ -583,7 +583,7 @@ func sinkTable(p *Plan, d *rules.Decision) error {
 		return nil
 	}
 	if res.write {
-		if err := set(p, d, SideDestination, "table", res.template, ""); err != nil {
+		if err := set(p, d, SideDestination, "table", Literal(res.template), ""); err != nil {
 			return err
 		}
 		if d.Entry.Target == nil {
@@ -802,10 +802,12 @@ func (p *Plan) writeSinkConnection(dialect string) ([]kcmigrate.Note, error) {
 			shape: shape, encoding: encoding, unknown: unknown,
 		})
 	}
-	if n := p.refuseUnwritablePart(SideDestination, setting, FinishJDBCSink, value); n != nil {
+	// Every part is known and literal: the file text escapes a '$' as "$$".
+	written := Literal(value)
+	if n := p.refuseUnwritablePart(SideDestination, setting, FinishJDBCSink, written); n != nil {
 		return n, nil
 	}
-	if _, _, err := p.Set(SideDestination, setting, value, "(jdbc connection)"); err != nil && !isConflict(err) {
+	if _, _, err := p.Set(SideDestination, setting, written, "(jdbc connection)"); err != nil && !isConflict(err) {
 		return nil, cerrors.Errorf(FinishJDBCSink+": %w", err)
 	}
 	return nil, nil

@@ -99,7 +99,7 @@ func (p *Plan) writeConnectionVariable(cs connString) ([]kcmigrate.Note, error) 
 		}
 		return n, nil
 	}
-	_, overriddenBy, err := p.Set(cs.side, cs.setting, "${"+env+"}", cs.key)
+	_, overriddenBy, err := p.Set(cs.side, cs.setting, Ref(env), cs.key)
 	switch {
 	case isConflict(err) || (err == nil && overriddenBy != ""):
 		// A key owns the setting (a refused key claims it, or a higher layer
@@ -202,12 +202,16 @@ func RetargetConnectionVariables(p *Plan, entryLists ...[]kcmigrate.Entry) {
 }
 
 // refuseVariableInPart is the fail-closed check on a connection string
-// composed from literal parts only: a '$' in it would be expanded by Conduit
-// at pipeline start (${NAME} or $NAME), which makes a part a variable after
-// all. Such a string is not written; the blocking note says why and names the
-// setting's config path. It returns nil when the string holds no '$'.
-func (p *Plan) refuseVariableInPart(side, setting, rule, composed string) []kcmigrate.Note {
-	if !strings.Contains(composed, "$") {
+// composed from literal parts only: the composed Value must hold no variable
+// reference. Every part is built with Literal, which writes a '$' of the
+// Kafka Connect value as "$$" (Conduit reads it back as '$'), so a reference
+// here means a part was built as one (Ref, or file text taken as a Value),
+// and Conduit would replace that part with an environment variable's value
+// at pipeline start. Such a string is not written; the blocking note says why
+// and names the setting's config path. It returns nil when LiteralText reads
+// the whole string back as literal text.
+func (p *Plan) refuseVariableInPart(side, setting, rule string, composed Value) []kcmigrate.Note {
+	if _, ok := LiteralText(composed.String()); ok {
 		return nil
 	}
 	path, err := p.settingPath(side, setting)
@@ -216,16 +220,17 @@ func (p *Plan) refuseVariableInPart(side, setting, rule, composed string) []kcmi
 	}
 	return []kcmigrate.Note{{
 		Code: kcmigrate.CodeKeyUnsupported.Reason(), Blocking: true, Rule: rule + "/variable-in-part",
-		Reason: fmt.Sprintf("A part of the %s's %s (%s) has a '$', which Conduit reads as a variable reference when the pipeline starts, so the part would be replaced by an environment variable's value. The %s is not written.", side, setting, path, setting),
-		Fix:    fmt.Sprintf("Remove the '$' from the Kafka Connect value, or set the %s's %s by hand, then re-run.", side, setting),
+		Reason: fmt.Sprintf("A part of the %s's %s (%s) is a variable reference, which Conduit replaces with an environment variable's value when the pipeline starts, without encoding it. migrate never puts a variable into one part of a connection string, so the %s is not written.", side, setting, path, setting),
+		Fix:    fmt.Sprintf("Set the %s's %s by hand, then re-run.", side, setting),
 	}}
 }
 
 // refuseUnwritablePart is the fail-closed check on a connection string
 // composed from literal parts only, before it is written: no part may end a
-// line (refuseLineBreakInPart) or hold a '$' (refuseVariableInPart).
-func (p *Plan) refuseUnwritablePart(side, setting, rule, composed string) []kcmigrate.Note {
-	if n := p.refuseLineBreakInPart(side, setting, rule, composed); n != nil {
+// line (refuseLineBreakInPart) or be a variable reference
+// (refuseVariableInPart).
+func (p *Plan) refuseUnwritablePart(side, setting, rule string, composed Value) []kcmigrate.Note {
+	if n := p.refuseLineBreakInPart(side, setting, rule, composed.String()); n != nil {
 		return n
 	}
 	return p.refuseVariableInPart(side, setting, rule, composed)

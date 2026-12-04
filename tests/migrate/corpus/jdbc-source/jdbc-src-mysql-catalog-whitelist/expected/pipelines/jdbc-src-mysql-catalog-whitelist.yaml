@@ -9,7 +9,7 @@ pipelines:
         plugin: mysql
         settings:
           dsn: ${KC_JDBC_SRC_MYSQL_CATALOG_WHITELIST_SOURCE_DSN}
-          tables: ^orders$,^Items$
+          tables: ^orders$$,^Items$$
       - id: destination
         type: destination
         plugin: builtin:kafka

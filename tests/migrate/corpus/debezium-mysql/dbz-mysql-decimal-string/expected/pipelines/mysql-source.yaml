@@ -9,7 +9,7 @@ pipelines:
         plugin: mysql
         settings:
           dsn: ${KC_MYSQL_SOURCE_SOURCE_DSN}
-          tables: (?i)^orders$,(?i)^customers$
+          tables: (?i)^orders$$,(?i)^customers$$
       - id: destination
         type: destination
         plugin: builtin:kafka

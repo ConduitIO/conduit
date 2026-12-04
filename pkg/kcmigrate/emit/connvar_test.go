@@ -119,18 +119,35 @@ func checkRefused(t *testing.T, p *Plan, b connBuilder, notes []kcmigrate.Note, 
 	}
 }
 
-// Invariant 6 and the October 2026 rule "fail closed at decision points":
-// Conduit expands ${NAME} and $NAME in a setting at pipeline start, so a '$'
-// in a literal part (a Debezium Postgres database.dbname sh${HOME}op) would
-// become the value of an environment variable. Each builder refuses the
-// string; with refuseVariableInPart removed (or returning nil) this fails.
-func TestConnectionBuilders_RefuseVariableInPart(t *testing.T) {
+// Invariant 6: Conduit expands ${NAME} and $NAME in a setting at pipeline
+// start and reads "$$" as a literal '$'. A '$' in a literal part (a Debezium
+// Postgres database.dbname sh${HOME}op) is written escaped, so Conduit reads
+// the part back as the Kafka Connect value and never as an environment
+// variable's value. Each builder writes the string, and LiteralText reads it
+// back as literal text with the '$' in it; with a part written unescaped (a
+// builder that sets its string without Literal) this fails.
+func TestConnectionBuilders_LiteralDollarInPartIsEscaped(t *testing.T) {
 	for _, b := range connBuilders {
 		for _, bad := range []string{"${HOME}", "$HOME"} {
 			t.Run(b.name+"/"+bad, func(t *testing.T) {
 				p := connBuilderPlan(t, b.plugin)
 				notes, err := b.run(p, bad)
-				checkRefused(t, p, b, notes, err, b.rule+"/variable-in-part", bad)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, n := range notes {
+					if n.Rule == b.rule+"/variable-in-part" {
+						t.Errorf("a literal '$' is refused as a variable: %+v", n)
+					}
+				}
+				v, ok := p.Setting(b.side, b.setting)
+				if !ok {
+					t.Fatalf("the %s %s was not written: %+v", b.side, b.setting, notes)
+				}
+				text, literal := LiteralText(v)
+				if !literal || !strings.Contains(text, "$") {
+					t.Errorf("the %s %s %q does not read back as literal text with the '$' (got %q, literal %v)", b.side, b.setting, v, text, literal)
+				}
 			})
 		}
 	}
@@ -223,7 +240,9 @@ func TestSinkConnection_RefusedPartNeverWritten(t *testing.T) {
 }
 
 // refuseVariableInPart and refuseLineBreakInPart themselves, with every
-// builder's arguments, including the JDBC sink's.
+// builder's arguments, including the JDBC sink's. A literal '$' is written as
+// "$$" and is not refused; a reference in the composed string, whether built
+// with Ref or taken from file text, is.
 func TestRefuseUnwritablePart(t *testing.T) {
 	sides := []struct{ side, setting, rule string }{
 		{SideSource, testPGURLSetting, FinishPGURL},
@@ -233,11 +252,20 @@ func TestRefuseUnwritablePart(t *testing.T) {
 	}
 	for _, s := range sides {
 		p := connBuilderPlan(t, "builtin:postgres")
-		if n := p.refuseUnwritablePart(s.side, s.setting, s.rule, "host=db dbname=shop"); n != nil {
-			t.Errorf("%s: a plain string is refused: %+v", s.rule, n)
+		for _, ok := range []Value{Literal("host=db dbname=shop"), Literal("host=db dbname=sh${HOME}op"), Literal("host=db dbname=sh$HOME$op$")} {
+			if n := p.refuseUnwritablePart(s.side, s.setting, s.rule, ok); n != nil {
+				t.Errorf("%s: the literal %q is refused: %+v", s.rule, ok, n)
+			}
 		}
-		for bad, rule := range map[string]string{"${HOME}": "/variable-in-part", "$HOME": "/variable-in-part", "\n": "/line-break-in-part", "\u2029": "/line-break-in-part"} {
-			n := p.refuseUnwritablePart(s.side, s.setting, s.rule, "host=db dbname=sh"+bad+"op")
+		for bad, rule := range map[Value]string{
+			Concat(Literal("host=db dbname=sh"), Ref("HOME"), Literal("op")): "/variable-in-part",
+			{text: "host=db dbname=sh$HOME"}:                                 "/variable-in-part",
+			{text: "host=db dbname=sh$$$HOME"}:                               "/variable-in-part",
+			Literal("host=db dbname=sh\n$op"):                                "/line-break-in-part",
+			Literal("host=db dbname=sh\u2029op"):                             "/line-break-in-part",
+			Concat(Literal("host=db dbname=sh\n"), Ref("HOME")):              "/line-break-in-part",
+		} {
+			n := p.refuseUnwritablePart(s.side, s.setting, s.rule, bad)
 			if len(n) != 1 || !n[0].Blocking || n[0].Rule != s.rule+rule {
 				t.Errorf("%s: %q is not refused with %s: %+v", s.rule, bad, rule, n)
 			}
