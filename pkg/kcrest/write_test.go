@@ -107,13 +107,48 @@ type fakeEngine struct {
 	calls     []string
 	importErr error
 	startErr  error
+	// positions says which pipelines hold a position; posErr makes the
+	// question fail.
+	positions map[string]bool
+	posErr    error
+	discarded []string
+	// posFlip makes the first HasPosition answer "none" and then give the
+	// pipeline a position, as a first ack landing right after the check.
+	posFlip bool
 	// gate, when set, blocks Import until it is closed; entered is signalled
 	// once Import is waiting.
 	gate    chan struct{}
 	entered chan struct{}
 }
 
-func newFakeEngine() *fakeEngine { return &fakeEngine{pipes: map[string]*pipeline.Instance{}} }
+func newFakeEngine() *fakeEngine {
+	return &fakeEngine{pipes: map[string]*pipeline.Instance{}, positions: map[string]bool{}}
+}
+
+func (f *fakeEngine) HasPosition(_ context.Context, id string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	has := f.positions[id]
+	if f.posFlip {
+		f.posFlip = false
+		f.positions[id] = true
+	}
+	return has, f.posErr
+}
+
+// Discard behaves like the real one: unless the loss is allowed it looks for a
+// position once more and deletes nothing if there is one.
+func (f *fakeEngine) Discard(_ context.Context, id string, allowPositionLoss bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !allowPositionLoss && f.positions[id] {
+		return ErrPositionHeld
+	}
+	f.discarded = append(f.discarded, id)
+	delete(f.pipes, id)
+	delete(f.positions, id)
+	return nil
+}
 
 func (f *fakeEngine) record(c string) { f.calls = append(f.calls, c) }
 
@@ -219,7 +254,7 @@ func newHarness(t testing.TB, engine *rules.Engine, db database.DB) *harness {
 		db = &inmemory.DB{}
 	}
 	eng := newFakeEngine()
-	s := New(Config{Version: "v9.9.9"}, Deps{Store: NewStore(db), Pipelines: eng, Importer: eng, Engine: engine, Logger: log.Nop(), Registry: promclient.NewRegistry()})
+	s := New(Config{Version: "v9.9.9"}, Deps{Store: NewStore(db), Pipelines: eng, Importer: eng, Positions: eng, Discarder: eng, Engine: engine, Logger: log.Nop(), Registry: promclient.NewRegistry()})
 	return &harness{Server: s, eng: eng, db: db}
 }
 
@@ -882,4 +917,32 @@ func TestBlockedMessageNamesTheFindings(t *testing.T) {
 	is.True(strings.Contains(b.Message, "see report"))
 	is.Equal(strings.Count(b.Message, "\n"), 3)
 	is.True(!strings.Contains(b.Message, "hunter2"))
+}
+
+func newRequest(method, path string) *http.Request {
+	r := httptest.NewRequestWithContext(context.Background(), method, path, http.NoBody)
+	r.Header.Set("Content-Type", "application/json")
+	return r
+}
+
+func newJSONRequest(method, path string, body any) *http.Request {
+	raw, _ := json.Marshal(body)
+	r := httptest.NewRequestWithContext(context.Background(), method, path, bytes.NewReader(raw))
+	r.Header.Set("Content-Type", "application/json")
+	return r
+}
+
+func (h *harness) serve(r *http.Request) *httptest.ResponseRecorder {
+	w := httptest.NewRecorder()
+	h.Handler().ServeHTTP(w, r)
+	return w
+}
+
+func contains(ss []string, s string) bool {
+	for _, x := range ss {
+		if x == s {
+			return true
+		}
+	}
+	return false
 }

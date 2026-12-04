@@ -80,8 +80,12 @@ type Record struct {
 	// CreatedAt is when the connector was created.
 	CreatedAt time.Time `json:"createdAt"`
 	// DeletedAt is set by a soft delete; a deleted connector is hidden from
-	// every read.
+	// every read, and its pipeline and position are kept.
 	DeletedAt *time.Time `json:"deletedAt,omitempty"`
+	// DeleteRefusedAt is set when the last request for the connector was a
+	// DELETE that was refused because it would discard offsets. It is cleared
+	// by the next request that changes the connector.
+	DeleteRefusedAt *time.Time `json:"deleteRefusedAt,omitempty"`
 }
 
 // Store keeps connector records in the Conduit database under kcrest/v1/.
@@ -116,6 +120,15 @@ func (s *Store) Put(ctx context.Context, r *Record) error {
 		return cerrors.Errorf("kcrest: encode record: %w", err)
 	}
 	if err := s.db.Set(ctx, recordKey(r.Name), b); err != nil {
+		return storeUnavailable(err)
+	}
+	return nil
+}
+
+// Delete removes the record of name. Deleting a record that does not exist is
+// not an error.
+func (s *Store) Delete(ctx context.Context, name string) error {
+	if err := s.db.Set(ctx, recordKey(name), nil); err != nil {
 		return storeUnavailable(err)
 	}
 	return nil

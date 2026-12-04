@@ -116,6 +116,17 @@ func (e *engine) ImportAPI(_ context.Context, cfg config.Pipeline, startAfter fu
 	return nil
 }
 
+// HasPosition is false: the fixtures' connectors never ran, so a delete
+// discards nothing (a delete that would is covered in pkg/kcrest).
+func (e *engine) HasPosition(context.Context, string) (bool, error) { return false, nil }
+
+func (e *engine) Discard(_ context.Context, id string, _ bool) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	delete(e.pipes, id)
+	return nil
+}
+
 func (e *engine) Get(_ context.Context, id string) (*pipeline.Instance, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -182,7 +193,7 @@ func TestGolden(t *testing.T) {
 				p.SetStatus(pipeline.StatusRunning)
 				eng.pipes[rec.PipelineID] = p
 			}
-			srv := kcrest.New(kcrest.Config{}, kcrest.Deps{Store: kcrest.NewStore(db), Pipelines: eng, Importer: eng, Engine: rulesEngine, Logger: log.Nop()})
+			srv := kcrest.New(kcrest.Config{}, kcrest.Deps{Store: kcrest.NewStore(db), Pipelines: eng, Importer: eng, Positions: eng, Discarder: eng, Engine: rulesEngine, Logger: log.Nop()})
 			for i, st := range sc.Steps {
 				var body io.Reader = http.NoBody
 				if len(st.Request.Body) > 0 {
@@ -201,6 +212,12 @@ func TestGolden(t *testing.T) {
 					if got := w.Header().Get(k); got != v {
 						t.Fatalf("step %d %s %s: header %s is %q, want %q (%s)", i, st.Request.Method, st.Request.Path, k, got, v, st.Source)
 					}
+				}
+				if len(st.Response.Body) == 0 {
+					if w.Body.Len() != 0 {
+						t.Fatalf("step %d %s %s: want an empty body, got %s (%s)", i, st.Request.Method, st.Request.Path, w.Body, st.Source)
+					}
+					continue
 				}
 				var got, want any
 				if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {

@@ -68,4 +68,19 @@ var (
 	// means "unchanged" and keeps the stored value. Fix: send the real value,
 	// or a config-provider reference.
 	CodeHiddenValue = conduiterr.Register("kc.rest.hidden_value", codes.InvalidArgument)
+	// CodeDeleteDiscardsOffsets is returned with HTTP 409 by DELETE of a
+	// connector whose pipeline holds a position, in the default delete mode.
+	// Deleting it would delete the position, and a connector created again
+	// under the same name would read its source from the start and deliver
+	// every row again with no error, where Kafka Connect resumes. Fix: retry
+	// with the header X-Conduit-Discard-Offsets: true to discard the position,
+	// or start Conduit with api.kafka-connect.delete-mode=soft to keep it.
+	CodeDeleteDiscardsOffsets = conduiterr.Register("kc.rest.delete_discards_offsets", codes.FailedPrecondition)
+	// CodeRetainedOffsetsMismatch is returned with HTTP 409 when a connector is
+	// created under the name of a soft-deleted one with a different config.
+	// The old pipeline's position belongs to the old config, so nothing starts
+	// from it and nothing starts fresh. Fix: send the original config to
+	// resume, or send X-Conduit-Discard-Offsets: true to discard the retained
+	// position, or DELETE /conduit/connectors/{name}/retained.
+	CodeRetainedOffsetsMismatch = conduiterr.Register("kc.rest.retained_offsets_mismatch", codes.FailedPrecondition)
 )

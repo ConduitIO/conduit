@@ -23,7 +23,10 @@ import (
 	promclient "github.com/prometheus/client_golang/prometheus"
 )
 
-const labelRoute = "route"
+const (
+	labelRoute = "route"
+	labelOther = "other"
+)
 
 // metrics are the listener's request metrics, on the engine's registry.
 type metrics struct {
@@ -33,6 +36,9 @@ type metrics struct {
 	// blocked or held a plain secret.
 	blocked *promclient.CounterVec
 	literal promclient.Counter
+	// deleteRefused counts DELETE requests refused because they would
+	// discard offsets.
+	deleteRefused promclient.Counter
 }
 
 func newMetrics(reg promclient.Registerer) *metrics {
@@ -50,6 +56,10 @@ func newMetrics(reg promclient.Registerer) *metrics {
 			Name: "conduit_kcrest_translation_blocked_total",
 			Help: "Create or update requests refused because the translation had a blocking finding, by connector class and code.",
 		}, []string{"class", "code"}),
+		deleteRefused: promclient.NewCounter(promclient.CounterOpts{
+			Name: "conduit_kcrest_delete_refused_total",
+			Help: "DELETE requests refused because the connector's pipeline holds a position that deleting would discard (kc.rest.delete_discards_offsets). A rising count with no operator action means a client keeps trying to delete a connector it cannot.",
+		}),
 		literal: promclient.NewCounter(promclient.CounterOpts{
 			Name: "conduit_kcrest_literal_secret_refused_total",
 			Help: "Create or update requests refused because a secret key held a plain value.",
@@ -73,6 +83,14 @@ func newMetrics(reg promclient.Registerer) *metrics {
 		if cerrors.As(err, &are) {
 			if existing, ok := are.ExistingCollector.(*promclient.CounterVec); ok {
 				m.blocked = existing
+			}
+		}
+	}
+	if err := reg.Register(m.deleteRefused); err != nil {
+		var are promclient.AlreadyRegisteredError
+		if cerrors.As(err, &are) {
+			if existing, ok := are.ExistingCollector.(promclient.Counter); ok {
+				m.deleteRefused = existing
 			}
 		}
 	}
@@ -106,7 +124,7 @@ func (m *metrics) observe(r *http.Request, code int, d time.Duration) {
 	switch method {
 	case http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch:
 	default:
-		method = "other" // keeps the label set bounded against arbitrary method tokens
+		method = labelOther // keeps the label set bounded against arbitrary method tokens
 	}
 	m.requests.WithLabelValues(route, method, strconv.Itoa(code)).Inc()
 	m.seconds.WithLabelValues(route).Observe(d.Seconds())
@@ -120,4 +138,22 @@ func (m *metrics) refused(code, class string) {
 		return
 	}
 	m.blocked.WithLabelValues(class, code).Inc()
+}
+
+// softDeleted registers the gauge of soft-deleted connectors. Their pipelines
+// still hold their sources' resources (a Postgres replication slot retains
+// WAL), so the count must be visible; it is read from the store on each
+// scrape.
+func (m *metrics) softDeleted(reg promclient.Registerer, count func() float64) {
+	if reg == nil {
+		return
+	}
+	g := promclient.NewGaugeFunc(promclient.GaugeOpts{
+		Name: "conduit_kcrest_soft_deleted_connectors",
+		Help: "Connectors deleted through the Kafka Connect REST API in soft mode, whose pipelines and positions are kept and whose sources' resources (a Postgres replication slot, a consumer group seat) stay held. List them at GET /conduit/connectors?state=deleted.",
+	}, count)
+	if err := reg.Register(g); err != nil {
+		var are promclient.AlreadyRegisteredError
+		_ = cerrors.As(err, &are) // several runtimes in one process: the first registration stays
+	}
 }
