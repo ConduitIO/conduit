@@ -78,7 +78,7 @@ Requirements checked when the pipeline starts (the codes are in the runbook abov
 Requirements that are **not** checked at start, and where each is enforced instead:
 
 - the Kafka destination's `acks` must be `all`. Nothing checks it when the pipeline starts. The destination refuses to
-  write a message plan otherwise and stops the pipeline with `KAFKA_ACKS_REQUIRED` on the first plan record. The design
+  write a message plan otherwise and fails with `KAFKA_ACKS_REQUIRED` on the first plan record. The design
   plans a `pipelines validate` rule (`debezium.acks_all_required`); it is not built.
 - for Avro, the engine's schema registry must be a Confluent one (`--schema-registry.type confluent`). Nothing checks it
   when the pipeline starts. The encoder refuses a registry of another type with `debezium.registry_not_confluent` on the
@@ -138,7 +138,7 @@ subject configuration; the registry's compatibility rules apply as for Debezium.
 | Kafka destination message plans | built (`conduit-connector-kafka#361`), not yet released |
 | Start-time placement checks | built |
 | Snapshot (`op: r`) in Debezium mode (planned 6c) | **not built**: use `snapshotMode: never` or resume from an imported Debezium offset |
-| Logical decoding messages from the source (planned 6b) | **not built; the source fails closed**: it stops with `debezium.logical_message_unsupported` on the first message, unless `debezium.skipLogicalMessages` is on, which skips and loses them (below) |
+| Logical decoding messages from the source (planned 6b) | **not built; the source fails closed**: it fails with `debezium.logical_message_unsupported` on the first message and the pipeline retries in `Recovering`, unless `debezium.skipLogicalMessages` is on, which skips and loses them (below) |
 | Truncate records, `tx_seq_m` position field | **not built**: the source does not emit `op: t`; the encoder refuses `op: t` with `debezium.operation_unsupported` |
 | `<prefix>.transaction` topic | not produced (decided: the per-event `transaction` field is filled with `debezium.provide.transaction.metadata`) |
 | `conduit migrate kafka-connect` rows for Debezium output shape (planned 9) | **not built**: the migrate rules do not rewrite for the Debezium output shape; every migration still carries the blocking `kc.output_shape_differs` note |
@@ -149,16 +149,24 @@ Until the Postgres and Kafka releases are in Conduit's `go.mod`, a pipeline that
 ## Logical decoding messages fail closed
 
 Debezium writes every `pg_logical_emit_message` message to `<prefix>.message`. The source of this version cannot, so in
-Debezium mode it does not run past one:
+Debezium mode it does not run past one: it fails with `debezium.logical_message_unsupported`, and nothing at or after
+the message is acknowledged.
+
+What the pipeline does next: the engine treats the error as recoverable, so the pipeline does **not** stop. It goes to
+`Recovering`, restarts, reads the same message from the WAL and fails again, with backoff, until you change the
+configuration. (Degrading it instead needs the code on the engine's fatal list; that is not done, and this page
+describes today.) Nothing is lost while it loops: the message and everything after it stay in the WAL, and the slot
+holds the WAL back, so a long loop grows the WAL on the database server.
 
 | Symptom | Diagnosis | Remediation |
 | --- | --- | --- |
-| The pipeline stops with `debezium.logical_message_unsupported`, naming the message prefix and its LSN. A restart stops at the same message. | A session or application called `pg_logical_emit_message` while the pipeline ran. The connector's own slot identity beacons (prefix `conduit.postgres.slot_identity`) are never refused. | Stop emitting messages while the pipeline runs and restart. Or, if nothing reads `<prefix>.message`, set `debezium.skipLogicalMessages: "true"` on the source. |
+| The pipeline is `Recovering` and its error names `debezium.logical_message_unsupported`, a message prefix and an LSN. | A session or application called `pg_logical_emit_message`. The message is already in the WAL, so restarting does not help, and neither does stopping new messages. The connector's own slot identity beacons (prefix `conduit.postgres.slot_identity`) are never refused. | Decide whether anything reads `<prefix>.message`. If nothing does: set `debezium.skipLogicalMessages: "true"` on the source connector, then restart the pipeline. The source reads the message again, skips it, and goes on with the changes after it. If something does, keep the pipeline as it is and keep Debezium for those consumers until the messages are supported. |
 
-`debezium.skipLogicalMessages` is the explicit opt-in to lose them. Each skipped message is logged at warn level with
-its prefix, LSN and a running `skipped_total`, and is not delivered anywhere. Leave it off unless you have checked that
-no consumer depends on `<prefix>.message`. Before Postgres 14 the server sends no messages to pgoutput, so none is
-refused and Debezium would not see them either. Support for the messages themselves comes in a later release.
+What the opt-in does to the message: it is **lost**. Each skipped message is logged at warn level with its prefix, LSN and
+a running `skipped_total`, and is written nowhere, not to `<prefix>.message` and not to a dead-letter queue. The setting
+stays on until you remove it, so later messages are skipped the same way; remove it to have them refused again. Before
+Postgres 14 the server sends no messages to pgoutput, so none is refused and Debezium would not see them either.
+Support for the messages themselves comes in a later release.
 
 ## Differences from Debezium that apply today
 
