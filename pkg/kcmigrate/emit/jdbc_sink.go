@@ -802,7 +802,7 @@ func (p *Plan) writeSinkConnection(dialect string) ([]kcmigrate.Note, error) {
 			shape: shape, encoding: encoding, unknown: unknown,
 		})
 	}
-	if n := p.refuseVariableInPart(SideDestination, setting, FinishJDBCSink, value); n != nil {
+	if n := p.refuseUnwritablePart(SideDestination, setting, FinishJDBCSink, value); n != nil {
 		return n, nil
 	}
 	if _, _, err := p.Set(SideDestination, setting, value, "(jdbc connection)"); err != nil && !isConflict(err) {

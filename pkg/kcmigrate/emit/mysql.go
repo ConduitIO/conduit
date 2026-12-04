@@ -496,7 +496,7 @@ func (p *Plan) writeDSN(db string) ([]kcmigrate.Note, error) {
 			shape: dsn, encoding: encodingMySQLDSN, unknown: unknown,
 		})
 	}
-	if n := p.refuseVariableInPart(SideSource, settingDSN, FinishMySQL, dsn); n != nil {
+	if n := p.refuseUnwritablePart(SideSource, settingDSN, FinishMySQL, dsn); n != nil {
 		return n, nil
 	}
 	return nil, p.setUnlessConflict(SideSource, settingDSN, dsn, "(mysql-dsn)")

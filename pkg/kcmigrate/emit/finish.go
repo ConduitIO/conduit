@@ -253,7 +253,7 @@ func pgURL(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
 		})
 	}
 	connStr := strings.Join(parts, " ")
-	if n := p.refuseVariableInPart(SideSource, "url", FinishPGURL, connStr); n != nil {
+	if n := p.refuseUnwritablePart(SideSource, "url", FinishPGURL, connStr); n != nil {
 		return n, nil
 	}
 	if _, _, err := p.Set(SideSource, "url", connStr, "(pg-url)"); err != nil {

@@ -841,7 +841,7 @@ func (p *Plan) writeJDBCSourceConnection(dialect string, st *jdbcState, conn *jd
 		})
 		return append(notes, ns...), err
 	}
-	if n := p.refuseVariableInPart(SideSource, setting, FinishJDBCSource, composed); n != nil {
+	if n := p.refuseUnwritablePart(SideSource, setting, FinishJDBCSource, composed); n != nil {
 		return append(notes, n...), nil
 	}
 	if err := p.setUnlessConflict(SideSource, setting, composed, "(jdbc-url)"); err != nil {

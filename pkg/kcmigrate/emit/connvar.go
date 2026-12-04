@@ -17,6 +17,7 @@ package emit
 import (
 	"fmt"
 	"strings"
+	"unicode"
 
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/kcmigrate"
@@ -88,6 +89,16 @@ func (p *Plan) writeConnectionVariable(cs connString) ([]kcmigrate.Note, error) 
 	// The same owner as the required-settings variable of the setting, so the
 	// setting has one name whichever path writes it.
 	env := p.envs.claim(name, p.ID+"\x00required "+cs.side+" "+cs.setting)
+	// The shape goes into a secrets.env.template comment and the report: a
+	// part that can end a line is refused before anything is written. The
+	// required-settings check then makes the setting the variable env (the
+	// same owner, so the same name), and the parts' entries point at it.
+	if n := p.refuseLineBreakInPart(cs.side, cs.setting, cs.rule, cs.shape); n != nil {
+		for _, u := range cs.unknown {
+			p.retargetPart(u, env, cs.setting)
+		}
+		return n, nil
+	}
 	_, overriddenBy, err := p.Set(cs.side, cs.setting, "${"+env+"}", cs.key)
 	switch {
 	case isConflict(err) || (err == nil && overriddenBy != ""):
@@ -105,10 +116,7 @@ func (p *Plan) writeConnectionVariable(cs connString) ([]kcmigrate.Note, error) 
 		if u.env == "" {
 			continue
 		}
-		if p.retarget == nil {
-			p.retarget = map[string]retarget{}
-		}
-		p.retarget[u.env] = retarget{env: env, setting: cs.setting}
+		p.retargetPart(u, env, cs.setting)
 		for _, s := range p.secrets {
 			literal = literal || (s.Env == u.env && s.Literal)
 		}
@@ -125,7 +133,7 @@ func (p *Plan) writeConnectionVariable(cs connString) ([]kcmigrate.Note, error) 
 		Code: kcmigrate.CodeSettingRequired.Reason(), Rule: cs.rule + "/connection-variable",
 		Reason: fmt.Sprintf("Parts of the %s's %s are not known to migrate (%s: a secret, a config-provider reference or a value the operator decides), and migrate never puts a variable into one part of a connection string: Conduit substitutes a variable without encoding it, so a value with '@', '/', '?', a space or a quote would change the host or another part. The whole %s is the variable %s.",
 			cs.side, cs.setting, strings.Join(keys, ", "), cs.setting, env),
-		Fix: fmt.Sprintf("Set %s to the complete %s, `%s`, with the placeholders filled in; %s (see secrets.env.template).", env, cs.setting, cs.shape, cs.encoding),
+		Fix: fmt.Sprintf("Set %s to the complete %s, %s, with the placeholders filled in; %s (see secrets.env.template).", env, cs.setting, CodeSpan(cs.shape), cs.encoding),
 	}}, nil
 }
 
@@ -151,6 +159,18 @@ func (p *Plan) secretSource(env string) string {
 
 type retarget struct {
 	env, setting string
+}
+
+// retargetPart marks the variable of part u for RetargetConnectionVariables:
+// its value goes into env, which holds the whole setting.
+func (p *Plan) retargetPart(u connPart, env, setting string) {
+	if u.env == "" {
+		return
+	}
+	if p.retarget == nil {
+		p.retarget = map[string]retarget{}
+	}
+	p.retarget[u.env] = retarget{env: env, setting: setting}
 }
 
 // RetargetConnectionVariables points the entries of the keys whose value went
@@ -199,4 +219,65 @@ func (p *Plan) refuseVariableInPart(side, setting, rule, composed string) []kcmi
 		Reason: fmt.Sprintf("A part of the %s's %s (%s) has a '$', which Conduit reads as a variable reference when the pipeline starts, so the part would be replaced by an environment variable's value. The %s is not written.", side, setting, path, setting),
 		Fix:    fmt.Sprintf("Remove the '$' from the Kafka Connect value, or set the %s's %s by hand, then re-run.", side, setting),
 	}}
+}
+
+// refuseUnwritablePart is the fail-closed check on a connection string
+// composed from literal parts only, before it is written: no part may end a
+// line (refuseLineBreakInPart) or hold a '$' (refuseVariableInPart).
+func (p *Plan) refuseUnwritablePart(side, setting, rule, composed string) []kcmigrate.Note {
+	if n := p.refuseLineBreakInPart(side, setting, rule, composed); n != nil {
+		return n
+	}
+	return p.refuseVariableInPart(side, setting, rule, composed)
+}
+
+// IsLineBreak reports whether r ends a line for some reader of a
+// line-oriented file: a POSIX shell, docker --env-file and systemd split on
+// \n, dotenv parsers also on \r, and Python's str.splitlines on \v, \f,
+// \x1c-\x1e, U+0085, U+2028 and U+2029. Every control character except tab
+// counts, so the set does not depend on which reader the operator uses.
+func IsLineBreak(r rune) bool {
+	return r != '\t' && unicode.IsControl(r) || r == '\u2028' || r == '\u2029'
+}
+
+// refuseLineBreakInPart refuses a connection string with a part that holds a
+// line break (IsLineBreak). Such a string's shape, which carries its literal
+// parts, goes into a secrets.env.template comment and the report, and a line
+// break there would end the comment: the rest of the part becomes a line the
+// env file sets or a shell runs ("shop\nFOO=`id`"). No connection string
+// needs one, so the string is not written and the blocking note names the
+// setting's config path. It returns nil when no part has a line break.
+func (p *Plan) refuseLineBreakInPart(side, setting, rule, composed string) []kcmigrate.Note {
+	if strings.IndexFunc(composed, IsLineBreak) < 0 {
+		return nil
+	}
+	path, err := p.settingPath(side, setting)
+	if err != nil {
+		path = side + " " + setting
+	}
+	return []kcmigrate.Note{{
+		Code: kcmigrate.CodeKeyUnsupported.Reason(), Blocking: true, Rule: rule + "/line-break-in-part",
+		Reason: fmt.Sprintf("A part of the %s's %s (%s) has a line break or another control character. migrate writes the parts of a connection string into secrets.env.template and the report, where a line break would end the line, so the %s is not written.", side, setting, path, setting),
+		Fix:    fmt.Sprintf("Remove the line break from the Kafka Connect value, or set the %s's %s by hand, then re-run.", side, setting),
+	}}
+}
+
+// CodeSpan returns s as a Markdown code span: the fence is one backtick longer
+// than the longest run of backticks in s, so a backtick in s cannot end the
+// span early (CommonMark, "Code spans").
+func CodeSpan(s string) string {
+	longest, run := 0, 0
+	for _, r := range s {
+		if r != '`' {
+			run = 0
+			continue
+		}
+		run++
+		longest = max(longest, run)
+	}
+	fence := strings.Repeat("`", longest+1)
+	if longest > 0 {
+		return fence + " " + s + " " + fence
+	}
+	return fence + s + fence
 }
