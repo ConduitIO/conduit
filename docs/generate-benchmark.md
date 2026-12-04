@@ -157,9 +157,19 @@ captured under the old prompt.
   8/39, the remaining work is in the retry feedback and in capability extraction.
 - **A missing processor is fed back by name** ("the request asks to split batched records; add a
   processor: `builtin:split`") instead of by the judge's internal tag.
-- **A request to remove or mask sensitive data fails closed.** With no processor that can change a
-  field, the result is `generate.sensitive_intent_unverified` and nothing is written, whatever the
-  capability judge extracted.
+- **A request that mentions sensitive data fails closed, keyed on the noun.** If the request names a
+  sensitive noun (ssn, email, password, phone, card number, dob, address, iban, account number,
+  token, api key, passport, national id, tax id, health terms, and others, in plural, snake_case and
+  camelCase forms), the result is `generate.sensitive_intent_unverified` and nothing is written,
+  whatever the capability judge extracted and whatever the verb is, unless a `field.exclude` (or a
+  `field.set` with a constant value) with no condition is configured on that exact data field,
+  `.Payload.After.<field>` and also `.Payload.Before.<field>` when the source may emit a before image,
+  or the user passed `--allow-sensitive-passthrough`, which accepts that the fields flow through
+  unmodified. A standalone plugin name, a script, a field that merely contains the noun and a
+  template that reads the record broadly never satisfy it. "Copy users including emails" is refused
+  without the flag; that false positive is intended. `--json` reports `sensitiveNouns` and
+  `sensitivePassthrough` on success and the coded error on failure. Non-English and homoglyph input
+  is tracked in #3603.
 - **The capability table knows `flatten`, `field.hoist`, a field copy (`field.set` with `from`) and
   the standalone `ai.embed`.** `debezium.encode` is not in the table: it is not registered as a
   built-in processor in this tree, and a capability the binary cannot satisfy would be permanently
