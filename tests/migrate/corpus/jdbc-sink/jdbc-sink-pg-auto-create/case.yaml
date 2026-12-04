@@ -1,0 +1,23 @@
+schemaVersion: 1
+id: jdbc-sink-pg-auto-create
+family: jdbc-sink
+description: >-
+  auto.create and auto.evolve true: the destination does not create or alter tables, so both keys block.
+provenance:
+  source: synthetic
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {kafka-connect-jdbc: "10.9.9", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  entries:
+    - {key: auto.create, status: unsupported, blocking: true}
+    - {key: auto.evolve, status: unsupported, blocking: true}
+covers:
+  - class: io.confluent.connect.jdbc.JdbcSinkConnector
+    keys: [auto.create, auto.evolve]
+emits:
+  - {plugin: builtin:kafka, role: source}
+  - {plugin: builtin:postgres, role: destination}
+run: {tier: offline}

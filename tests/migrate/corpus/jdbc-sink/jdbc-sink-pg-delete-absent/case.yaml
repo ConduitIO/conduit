@@ -1,0 +1,21 @@
+schemaVersion: 1
+id: jdbc-sink-pg-delete-absent
+family: jdbc-sink
+description: >-
+  A keyed upsert sink with delete.enabled not set. Kafka Connect's default deletes no row, so the absent key carries the blocking default note, which --accept-gaps alone does not accept.
+provenance:
+  source: synthetic
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {kafka-connect-jdbc: "10.9.9", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  notes: [kc.default_differs, kc.converter_unknown]
+covers:
+  - class: io.confluent.connect.jdbc.JdbcSinkConnector
+    keys: [pk.fields]
+emits:
+  - {plugin: builtin:kafka, role: source}
+  - {plugin: builtin:postgres, role: destination}
+run: {tier: offline}

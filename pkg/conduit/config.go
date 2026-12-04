@@ -31,6 +31,7 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/http/apisec"
+	"github.com/conduitio/conduit/pkg/kcrest"
 	"github.com/conduitio/conduit/pkg/lifecycle"
 	"github.com/conduitio/conduit/pkg/lifecycle/recoverytrack"
 	"github.com/conduitio/conduit/pkg/plugin/connector/builtin"
@@ -166,6 +167,15 @@ type Config struct {
 			// for the Conduit CLI.
 			Address string `long:"api.grpc.address" usage:"address for serving the gRPC API; defaults to loopback, a non-loopback address requires api.token or api.token-file"`
 		}
+		// KafkaConnect is the Kafka Connect REST API compatibility listener
+		// (docs/design-documents/20261203-kafka-connect-rest-api-compatibility.md).
+		// It is off by default and never shares the HTTP API's port.
+		KafkaConnect struct {
+			// Address is where the listener serves, for example :8083 (the port
+			// Strimzi expects). Empty, the default, serves nothing. A
+			// non-loopback address requires api.token or api.token-file.
+			Address string `long:"api.kafka-connect.address" mapstructure:"address" usage:"address for the Kafka Connect REST API compatibility listener, for example :8083; empty (the default) serves nothing; a non-loopback address requires api.token or api.token-file"`
+		} `mapstructure:"kafka-connect"`
 		// Token is the bearer token every HTTP, gRPC, inspector WebSocket and
 		// /metrics request must present. Prefer TokenFile or the
 		// CONDUIT_API_TOKEN environment variable: a flag value is visible in
@@ -462,6 +472,7 @@ type Config struct {
 		CPUProfile   string `long:"dev.cpuprofile" usage:"write CPU profile to file"`
 		MemProfile   string `long:"dev.memprofile" usage:"write memory profile to file"`
 		BlockProfile string `long:"dev.blockprofile" usage:"write block profile to file"`
+		MutexProfile string `long:"dev.mutexprofile" usage:"write mutex contention profile to file"`
 
 		// Enabled turns on the hot-reload dev watcher (see pkg/conduit/dev
 		// and docs/design-documents/20260712-pipeline-dev-hot-reload.md §4).
@@ -575,6 +586,17 @@ func (c Config) validateDBConfig() error {
 		}
 	}
 	return nil
+}
+
+func (c Config) validateKafkaConnectConfig() error {
+	if c.API.KafkaConnect.Address == "" {
+		return nil
+	}
+	token, err := c.APIToken()
+	if err != nil {
+		return err
+	}
+	return kcrest.ValidateBind(c.API.KafkaConnect.Address, token)
 }
 
 func (c Config) validateAPIConfig() error {
@@ -815,6 +837,9 @@ func (c Config) Validate() error {
 	}
 
 	if err := c.validateAPIConfig(); err != nil {
+		return err
+	}
+	if err := c.validateKafkaConnectConfig(); err != nil {
 		return err
 	}
 
