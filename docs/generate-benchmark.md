@@ -144,6 +144,53 @@ the topic name") confirms the extension adds no false demands.
 In `kafka-connect-unwrap-to-postgres`, `postgres-to-s3-mask-pii` and `kafka-to-s3-split-batches`,
 the model left the processor out on the first attempt and added it after the judge's feedback.
 
+### Changes since those numbers (v0.23), none of them measured yet
+
+The numbers above are the last measured ones. Four changes have landed since, and **no live run has
+measured any of them**: a live run needs a provider key in CI, and the committed transcripts were
+captured under the old prompt.
+
+- **The prompt lists the built-in processors** (registered names, required parameters, at most
+  three optional ones each, the rules for attaching one, and a worked example). Before this the
+  prompt told the model never to use a processor that was not listed and listed none. That is the
+  likeliest cause of the 8/39 above. It is a hypothesis: if processors in the prompt do not move
+  8/39, the remaining work is in the retry feedback and in capability extraction.
+- **A missing processor is fed back by name** ("the request asks to split batched records; add a
+  processor: `builtin:split`") instead of by the judge's internal tag.
+- **A request that mentions sensitive data fails closed, keyed on the noun.** If the request names a
+  sensitive noun (ssn, email, password, phone, card number, dob, address, iban, account number,
+  token, api key, passport, national id, tax id, health terms, and others, in plural, snake_case and
+  camelCase forms), the result is `generate.sensitive_intent_unverified` and nothing is written,
+  whatever the capability judge extracted and whatever the verb is, unless a `field.exclude` (or a
+  `field.set` with a constant value) with no condition is configured on that exact data field,
+  `.Payload.After.<field>` and also `.Payload.Before.<field>` when the source may emit a before image,
+  or the user passed `--allow-sensitive-passthrough`, which accepts that the fields flow through
+  unmodified. A standalone plugin name, a script, a field that merely contains the noun and a
+  template that reads the record broadly never satisfy it. "Copy users including emails" is refused
+  without the flag; that false positive is intended. A generic category (a qualifier such as
+  private, personal, sensitive, confidential, protected, identifying or contact within three words
+  before data, info, details, fields, columns or records; also PII and PCI data) names no field and
+  always fails unless the flag is passed; the error asks the user to name the fields, and its
+  suggested fix is a `field.exclude` on both the After and Before side, the form the capability judge
+  also accepts.
+  `--json` reports `sensitiveNouns` and `sensitivePassthrough` on success and the coded error on
+  failure. Non-English and homoglyph input is tracked in #3603.
+- **The capability table knows `flatten`, `field.hoist`, a field copy (`field.set` with `from`) and
+  the standalone `ai.embed`.** `debezium.encode` is not in the table: it is not registered as a
+  built-in processor in this tree, and a capability the binary cannot satisfy would be permanently
+  unsatisfiable.
+
+Because the prompt changed, every committed transcript is stale. The `test` job logs a warning and
+treats the replay golden as informational; the advisory `generate-eval (replay)` job, which runs
+strict, fails with "prompt changed; re-capture" until `generate-capture.yml` is run and the golden
+is regenerated in the same PR as the new transcripts. The live eval report now splits the pooled
+result into requests that need a processor and requests that need none, so the number the issue is
+about (#2937) is reported on its own.
+
+**Preview label.** `conduit generate` stays labelled preview. Semantic match was below its 70% floor
+in the last measured runs and nothing since has been measured. Reconsider the label against the
+first live run after the transcripts are re-captured, not before.
+
 ### Scores before and after the scorer fix are not comparable
 
 `hasCapability` compared a processor's plugin string verbatim, so `builtin:field.set`, the form the
@@ -247,5 +294,5 @@ the six real built-in connectors.
 - `docs/design-documents/20260722-conduit-generate.md` — the full design (provider model, the
   never-auto-apply boundary, the disk-seam decision this harness implements via the preferred
   `validate.RunBytes` in-memory seam rather than the temp-file fallback).
-- ROADMAP.md, Agent-native section — the v0.19 Workstream 1 item this PR advances (eval-harness
-  path only; the command implementation is v0.20+).
+- ROADMAP.md, Agent-native section — the `conduit generate` items: the command (v0.20, preview) and
+  the v0.23 processor-aware generation and intent-judge items.

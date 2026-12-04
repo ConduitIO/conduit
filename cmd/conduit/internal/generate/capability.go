@@ -74,6 +74,8 @@ const (
 	capWebhook            = "webhook"
 	capEmbed              = "embed"
 	capTextgen            = "textgen"
+	capFlatten            = "flatten"
+	capHoist              = "hoist"
 )
 
 var capabilityProcessors = map[string]map[string]bool{
@@ -96,6 +98,19 @@ var capabilityProcessors = map[string]map[string]bool{
 	capWebhook:            {"webhook.http": true},
 	capEmbed:              {"openai.embed": true, "cohere.embed": true},
 	capTextgen:            {"openai.textgen": true, "cohere.command": true, "ollama.request": true},
+	capFlatten:            {"flatten": true},
+	capHoist:              {"field.hoist": true},
+}
+
+// capabilityStandalone lists standalone processors, by bare plugin name, that
+// also satisfy a capability. A standalone reference is advisory to the
+// validate gate (it cannot be resolved offline), so this is the one place the
+// judge trusts one: ai.embed is the documented embedding processor (ROADMAP.md,
+// the embeddings consolidation) that the built-in openai.embed and
+// cohere.embed are being deprecated in favor of. A standalone name not listed
+// here still counts for nothing.
+var capabilityStandalone = map[string]map[string]bool{
+	capEmbed: {"ai.embed": true},
 }
 
 // hasCapability reports whether any processor in procs (pipeline-level or
@@ -113,8 +128,12 @@ func hasCapability(procs []config.Processor, tag string) bool {
 	if !ok {
 		return false
 	}
+	standalone := capabilityStandalone[tag]
 	for _, p := range procs {
 		if plugins[builtinProcessorName(p.Plugin)] {
+			return true
+		}
+		if fn := plugin.FullName(p.Plugin); fn.PluginType() == plugin.PluginTypeStandalone && standalone[fn.PluginName()] {
 			return true
 		}
 	}
