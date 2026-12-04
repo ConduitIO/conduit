@@ -89,7 +89,8 @@ All dates 2026.
 - **Bug E (observed on #3606 `46e6a834`).** `conduit run --dev`, a new `p.yaml` in `pipelines.path` (the watcher
   created the pipeline and it delivered 10 records), `p.yaml` removed (dev leaves the pipeline running, as documented),
   SIGTERM, 10 more records produced, restart without `--dev`: the pipeline was kept, `STATUS_RUNNING`, and
-  delivered the 10 new records (`"deleted":[]`), with no `pipeline_origin_unknown` and no warning. v0.22.0 deletes it in the same sequence.
+  delivered the 10 new records (`"deleted":[]`), with no `pipeline_origin_unknown` and no warning. v0.22.0 deletes it
+  in the same sequence.
   Only introduced by the first fix for A; it never shipped in a release.
 - **Affected versions.** v0.17.0 through v0.22.0 inclusive, including every v0.20.x and v0.21.x patch. Checked in the
   code of v0.17.0, v0.18.0, v0.19.0, v0.20.0, v0.20.7, v0.21.0, v0.21.2, v0.22.0, `release/v0.20.x` and
