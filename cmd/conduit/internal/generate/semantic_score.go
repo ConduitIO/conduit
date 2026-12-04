@@ -45,12 +45,18 @@ type SemanticResult struct {
 	// carries the same findings as text; this is what the retry feedback is
 	// built from.
 	MissingCapabilities []string
-	// SensitiveIssue is non-empty when the request asked to remove or mask
-	// sensitive data and the candidate has no processor able to change a
-	// field (sensitive.go). It forces Match false, and it is kept apart from
-	// Issues because it has its own error code and retry feedback: a missing
-	// protective step is not an ordinary mismatch.
+	// SensitiveIssue is non-empty when the request mentions a sensitive noun
+	// that no masking processor on a matching field covers (sensitive.go).
+	// It forces Match false, and it is kept apart from Issues because it has
+	// its own error code and retry feedback: a missing protective step is not
+	// an ordinary mismatch.
 	SensitiveIssue string
+	// SensitiveFix is the Suggestion for SensitiveIssue's error: the
+	// processor to add and the explicit opt-in, both named.
+	SensitiveFix string
+	// SensitivePassthrough is true when the floor was waived by
+	// AllowSensitivePassthrough for a noun nothing covers.
+	SensitivePassthrough bool
 }
 
 // scoreSemantic parses candidate with the SAME YAML parser validate.Run
