@@ -15,6 +15,7 @@
 package debezium
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -180,6 +181,12 @@ func TestExpandPlanErrors(t *testing.T) {
 			is.True(ok)
 			is.Equal(ce.Code, CodeOperationUnsupported)
 			is.True(ce.Suggestion != "")
+			// each refusal names its own feature, never another one's
+			text := ce.Message + " " + ce.Suggestion
+			is.True(!strings.Contains(strings.ToLower(text), "logical"))
+			if op == "t" {
+				is.True(strings.Contains(text, "truncate"))
+			}
 		})
 	}
 

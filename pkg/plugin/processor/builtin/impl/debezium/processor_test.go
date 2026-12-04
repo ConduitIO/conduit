@@ -17,6 +17,7 @@ package debezium
 import (
 	"bytes"
 	"encoding/base64"
+	"strings"
 	"testing"
 	"time"
 
@@ -441,5 +442,32 @@ func TestLogicalMessageErrors(t *testing.T) {
 			is.True(ok)
 			is.Equal(ce.Code, CodeRecordSchemaMismatch)
 		})
+	}
+}
+
+// TestCompatRefusalsAreCoded pins that an unsupported debezium.compat value,
+// including the 3.0.5 boundary the design lists, fails with debezium.config_invalid
+// carrying the config path and a reason, not an uncoded validation error.
+func TestCompatRefusalsAreCoded(t *testing.T) {
+	t.Parallel()
+	for _, compat := range []string{"3.0.5", "pre-2.6", "2.7", "x"} {
+		t.Run(compat, func(t *testing.T) {
+			is := is.New(t)
+			cfg := map[string]string{"key.converter": "json", "value.converter": "json", "debezium.compat": compat}
+			err := NewProcessor(log.Nop()).Configure(t.Context(), cfg)
+			is.True(err != nil)
+			ce, ok := conduiterr.Get(err)
+			is.True(ok)
+			is.Equal(ce.Code, CodeConfigInvalid)
+			is.Equal(ce.ConfigPath, "debezium.compat")
+			is.True(ce.Suggestion != "")
+			if compat == "3.0.5" {
+				is.True(strings.Contains(ce.Message, "DBZ-8496"))
+			}
+		})
+	}
+	for _, ok := range []string{Compat26, Compat35} {
+		cfg := map[string]string{"key.converter": "json", "value.converter": "json", "debezium.compat": ok}
+		is.New(t).NoErr(NewProcessor(log.Nop()).Configure(t.Context(), cfg))
 	}
 }

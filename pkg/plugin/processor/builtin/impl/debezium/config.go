@@ -65,8 +65,10 @@ type encodeConfig struct {
 	TombstonesOnDelete bool `json:"tombstones.on.delete" default:"true"`
 	// Compat selects the Debezium source-schema shape (the snapshot enum's
 	// allowed list, the source schema .version, and the origin/origin_lsn
-	// fields). It must match the source's debezium.compat.
-	Compat string `json:"debezium.compat" default:"3.5" validate:"inclusion=2.6|3.5"`
+	// fields). It must match the source's debezium.compat. Only "2.6" and "3.5"
+	// are supported, and the value is checked in Configure (not by an inclusion
+	// tag) so a refusal carries the code debezium.config_invalid and a reason.
+	Compat string `json:"debezium.compat" default:"3.5"`
 	// ExtendedHeaders mirrors extended.headers.enabled: the four
 	// __debezium.context.* headers on every table message. Debezium 3.3 and
 	// later turn it on by default, so the migration tooling sets it explicitly

@@ -241,10 +241,23 @@ func pkChangePlan(pc *planCtx, rec opencdc.Record, keySchema *schema, d *descrip
 }
 
 // unsupportedOp is the refusal for a debezium.op the encoder does not encode.
+// Each refusal names the feature it is about: a truncate is not a logical
+// message, and an unknown operation is neither.
 func unsupportedOp(op string) error {
-	return newCoded(CodeOperationUnsupported,
-		fmt.Sprintf("debezium.op %q is not supported by this encoder", op),
-		"This revision encodes create, read, update and delete events. Truncate (t) and logical decoding messages (m) are not encoded yet; do not route them to this processor.")
+	switch op {
+	case "t":
+		return newCoded(CodeOperationUnsupported,
+			`debezium.op "t" (truncate) is not supported by this encoder`,
+			"Truncate events are not encoded: Debezium skips them by default (skipped.operations=t) and no capture verifies the event. Keep skipped.operations at t on the source, or do not route truncate records to this processor.")
+	case "":
+		return newCoded(CodeOperationUnsupported,
+			"record has no debezium.op metadata",
+			"Run this processor only on records produced by the Postgres source in debezium mode.")
+	default:
+		return newCoded(CodeOperationUnsupported,
+			fmt.Sprintf("debezium.op %q is not a Debezium operation this encoder knows", op),
+			"This encoder handles c, r, u, d and m. Run it only on records produced by the Postgres source in debezium mode.")
+	}
 }
 
 // nextEventTx returns the transaction block of the event after the one tx
