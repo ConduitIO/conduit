@@ -461,7 +461,11 @@ will not make v0.23 moves on to v0.24 in the same way.
       and ExtractNewRecordState (Flatten is refused, see the drift check). `pkg/kcmigrate/smt` has
       the framework and the oracle. B4a (Filter, `TopicNameMatches`, `HasHeaderKey` on a sink chain,
       `RegexRouter` on Debezium Postgres, and the Java/RE2 regex gate) is built and waits on A-1 to
-      A-4; `RecordIsTombstone` stays refused until the unwrap SMTs (B4b) give it a position. The
+      A-4. B4b (`ReplaceField` exclude and rename, `ExtractNewRecordState` in its default mode and
+      `ExtractField` of `after`, all on Debezium Postgres after the unwrap, with
+      `replace.null.with.default=false`) is built and waits on the same prerequisites; each diffs
+      clean in the offline replay of the committed goldens. `RecordIsTombstone` stays refused
+      (its handling after an unwrap has no diff yet), and `Flatten` is refused on every class. The
       other SMTs still fall through to the placeholder outcome.
       Each translator ships only if it passes the oracle. Prerequisite A-2 (drift check 2026-12-03, A5 and
       A11): a refused chain is blocking under `--accept-gaps` alone and needs
