@@ -121,7 +121,7 @@ func TestFeedbackFromSemantic_MissingCapabilitiesKeepTheCapAndOrder(t *testing.T
 			`missing required capability "mask" (no matching processor present)`,
 			`expected source category "postgres", found "kafka"`,
 		},
-		SensitiveIssue: sensitiveIssue("ssn"),
+		SensitiveIssue: sensitiveIssue([]string{nounSSN}, "fix"),
 	}
 	fb := FeedbackFromSemantic(res)
 
