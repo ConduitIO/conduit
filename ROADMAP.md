@@ -464,7 +464,11 @@ will not make v0.23 moves on to v0.24 in the same way.
       A-4. B4b (`ReplaceField` exclude and rename, `ExtractNewRecordState` in its default mode and
       `ExtractField` of `after`, all on Debezium Postgres after the unwrap, with
       `replace.null.with.default=false`) is built and waits on the same prerequisites; each diffs
-      clean in the offline replay of the committed goldens. `RecordIsTombstone` stays refused
+      clean in the offline replay of the committed goldens. B5 (`HoistField`, `InsertField` static
+      field or topic, and `ValueToKey`, on Debezium Postgres after the unwrap; the `$Key` variants stay
+      refused) is built the same way, and cannot merge before A-4: `InsertField` and `ValueToKey` can
+      fail a record (a duplicate field, a delete), and under the default dead-letter queue that retries
+      without end until the engine-fatal codes land. `RecordIsTombstone` stays refused
       (its handling after an unwrap has no diff yet), and `Flatten` is refused on every class. The
       other SMTs still fall through to the placeholder outcome.
       Each translator ships only if it passes the oracle. Prerequisite A-2 (drift check 2026-12-03, A5 and
