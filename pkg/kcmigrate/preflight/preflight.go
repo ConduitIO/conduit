@@ -60,17 +60,18 @@ func (c Config) is(key string, want ...string) bool {
 // SlotDropOnStop reports slot.drop.on.stop=true.
 func SlotDropOnStop(c Config) bool { return c.is("slot.drop.on.stop", "true") }
 
-// LSNFlushMode returns the key that makes the connector not own the confirmed
-// LSN: lsn.flush.mode manual or connector_and_driver (or the 1.x false), or
-// flush.lsn.source=false. Empty when none does.
-func LSNFlushMode(c Config) string {
-	switch {
-	case c.is("lsn.flush.mode", "manual", "connector_and_driver", "false"):
-		return "lsn.flush.mode"
-	case c.is("flush.lsn.source", "false"):
-		return "flush.lsn.source"
+// LSNFlushModeKeys returns every key that makes the connector not own the
+// confirmed LSN: lsn.flush.mode manual or connector_and_driver (or the 1.x
+// false), and flush.lsn.source=false. Empty when none does.
+func LSNFlushModeKeys(c Config) []string {
+	var out []string
+	if c.is("lsn.flush.mode", "manual", "connector_and_driver", "false") {
+		out = append(out, "lsn.flush.mode")
 	}
-	return ""
+	if c.is("flush.lsn.source", "false") {
+		out = append(out, "flush.lsn.source")
+	}
+	return out
 }
 
 // SlotAdvanceOnStart returns the key that advances Debezium's slot, or moves
@@ -115,7 +116,8 @@ func Check(kvs []kcmigrate.KV) []Finding {
 			Fix:    "Set slot.drop.on.stop=false on the running connector, restart it so the setting is in effect, then re-run.",
 		})
 	}
-	if k := LSNFlushMode(c); k != "" {
+	if ks := LSNFlushModeKeys(c); len(ks) > 0 {
+		k := ks[0]
 		out = append(out, Finding{
 			Code: kcmigrate.CodeLSNFlushModeUnsupported.Reason(), Key: k, Refusal: true,
 			Reason: k + " means the connector does not own the confirmed LSN: the driver flushes keepalive LSNs, which moves Debezium's slot past its committed offset, and a restarted Debezium resumes there, skipping changes.",

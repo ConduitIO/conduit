@@ -23,6 +23,7 @@ import (
 
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/kcmigrate"
+	"github.com/conduitio/conduit/pkg/kcmigrate/preflight"
 	"github.com/conduitio/conduit/pkg/kcmigrate/rules"
 	"github.com/goccy/go-json"
 	"github.com/matryer/is"
@@ -455,37 +456,50 @@ func TestLint_KeyNamesAreShapeChecked(t *testing.T) {
 	is.True(ce.Suggestion == "" || !strings.Contains(ce.Suggestion, "MIIEvg"))
 }
 
-// The lint finding and the cutover refusal read the same predicates: every
-// config the preflight refuses for advancing the slot on start is a lint
-// finding, and the reverse.
-func TestLint_SlotAdvanceOnStartAgreesWithPreflight(t *testing.T) {
-	for _, tc := range []struct {
-		extra string
-		want  bool
-	}{
-		{"offset.mismatch.strategy=trust_slot\n", true},
-		{"offset.mismatch.strategy=trust_offset\n", true},
-		{"offset.mismatch.strategy=trust_greater_lsn\n", true},
-		{"slot.seek.to.known.offset.on.start=true\n", true},
-		{"offset.mismatch.strategy=no_validation\n", false},
-		{"slot.seek.to.known.offset.on.start=false\n", false},
-		{"", false},
+// The lint findings and the cutover refusals call the same functions: for
+// every config, lint reports a Postgres finding exactly when preflight.Check
+// refuses, per code. A new check added to one and not the other fails here.
+func TestLint_PostgresFindingsAgreeWithPreflight(t *testing.T) {
+	pairs := map[string]string{
+		"kc.lint.postgres_slot_drop_on_stop":     "migrate.kafka_connect.slot_drop_on_stop",
+		"kc.lint.postgres_lsn_flush_mode":        "migrate.kafka_connect.lsn_flush_mode_unsupported",
+		"kc.lint.postgres_slot_advance_on_start": "migrate.kafka_connect.slot_advance_on_start_unsupported",
+	}
+	eng, err := rules.Builtin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, extra := range []string{
+		"", "slot.drop.on.stop=true\n", "slot.drop.on.stop=TRUE\n", "slot.drop.on.stop=false\n",
+		"slot.drop.on.stop=true\nslot.drop.on.stop=false\n",
+		"lsn.flush.mode=manual\n", "lsn.flush.mode=connector_and_driver\n", "lsn.flush.mode=false\n", "lsn.flush.mode=connector\n",
+		"flush.lsn.source=false\n", "flush.lsn.source=true\n", "lsn.flush.mode=manual\nflush.lsn.source=false\n",
+		"offset.mismatch.strategy=trust_slot\n", "offset.mismatch.strategy=trust_offset\n", "offset.mismatch.strategy=trust_greater_lsn\n",
+		"offset.mismatch.strategy=no_validation\n", "slot.seek.to.known.offset.on.start=true\n", "slot.seek.to.known.offset.on.start=false\n",
+		"slot.drop.on.stop=true\nlsn.flush.mode=manual\noffset.mismatch.strategy=trust_slot\n",
 	} {
-		cfg := "name=pg\nconnector.class=" + postgresClass + "\ndatabase.dbname=shop\n" + tc.extra
-		eng, err := rules.Builtin()
-		if err != nil {
-			t.Fatal(err)
-		}
+		cfg := "name=pg\nconnector.class=" + postgresClass + "\ndatabase.dbname=shop\n" + extra
 		res, err := Lint(context.Background(), eng, Request{Inputs: []kcmigrate.Input{{Name: "pg.properties", Content: []byte(cfg)}}})
 		if err != nil {
 			t.Fatal(err)
 		}
-		var got bool
+		lintCodes := map[string]bool{}
 		for _, f := range res.Findings {
-			got = got || f.Code == CodePostgresSlotAdvanceOnStart.Reason()
+			lintCodes[f.Code] = true
 		}
-		if got != tc.want {
-			t.Errorf("%q: lint finding %v, want %v", tc.extra, got, tc.want)
+		var kvs []kcmigrate.KV
+		for _, line := range strings.Split(strings.TrimSpace(cfg), "\n") {
+			k, v, _ := strings.Cut(line, "=")
+			kvs = append(kvs, kcmigrate.KV{Key: k, Value: kcmigrate.NewValue(v)})
+		}
+		pfCodes := map[string]bool{}
+		for _, f := range preflight.Check(kvs) {
+			pfCodes[f.Code] = true
+		}
+		for lintCode, pfCode := range pairs {
+			if lintCodes[lintCode] != pfCodes[pfCode] {
+				t.Errorf("%q: lint %s=%v, preflight %s=%v", extra, lintCode, lintCodes[lintCode], pfCode, pfCodes[pfCode])
+			}
 		}
 	}
 }

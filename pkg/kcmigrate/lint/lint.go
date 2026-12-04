@@ -541,8 +541,9 @@ const keyClass = "connector.class"
 
 func (r *run) postgres(cc *connCtx) {
 	eff := cc.eff
-	// The same predicate the cutover preflight uses (pkg/kcmigrate/preflight),
-	// so the lint finding and the cutover refusal cannot disagree.
+	// Every check below calls the predicate the cutover preflight uses
+	// (pkg/kcmigrate/preflight), so a lint finding and a cutover refusal
+	// cannot disagree.
 	pc := preflight.Config{}
 	for k, kv := range eff {
 		pc[k] = strings.TrimSpace(kv.Value.Reveal())
@@ -552,22 +553,15 @@ func (r *run) postgres(cc *connCtx) {
 			k+" advances Debezium's slot, or moves its offset forward to it, on start, so going back to Debezium after a cutover would skip changes",
 			"set offset.mismatch.strategy to no_validation or validation, and slot.seek.to.known.offset.on.start=false")
 	}
-	if eff.is("slot.drop.on.stop", "true") {
+	if preflight.SlotDropOnStop(pc) {
 		r.add(cc, CodePostgresSlotDropOnStop.Reason(), SeverityWarning, eff["slot.drop.on.stop"],
 			"Debezium drops its replication slot when the connector stops, so a restart re-snapshots or loses its position",
 			"set slot.drop.on.stop=false")
 	}
-	for _, k := range []string{"lsn.flush.mode", "flush.lsn.source"} {
-		kv, ok := eff[k]
-		if !ok {
-			continue
-		}
-		v := strings.ToLower(strings.TrimSpace(kv.Value.Reveal()))
-		if (k == "lsn.flush.mode" && (v == "manual" || v == "connector_and_driver" || v == "false")) || (k == "flush.lsn.source" && v == "false") {
-			r.add(cc, CodePostgresLSNFlushMode.Reason(), SeverityWarning, kv,
-				"the connector does not own the confirmed LSN, so the slot's position cannot be relied on for a cutover or a rollback",
-				"set lsn.flush.mode=connector and remove flush.lsn.source=false")
-		}
+	for _, k := range preflight.LSNFlushModeKeys(pc) {
+		r.add(cc, CodePostgresLSNFlushMode.Reason(), SeverityWarning, eff[k],
+			"the connector does not own the confirmed LSN, so the slot's position cannot be relied on for a cutover or a rollback",
+			"set lsn.flush.mode=connector and remove flush.lsn.source=false")
 	}
 }
 
