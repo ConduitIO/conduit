@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/conduitio/conduit/pkg/foundation/log"
+	"github.com/conduitio/conduit/pkg/foundation/lru"
 	"github.com/matryer/is"
 	"github.com/twmb/franz-go/pkg/sr"
 )
@@ -101,4 +102,49 @@ func TestClient_LatestSchema(t *testing.T) {
 	got, err = c.LatestSchema(ctx, "s", -1)
 	is.NoErr(err)
 	is.Equal(got.ID, 3)
+}
+
+// TestClient_LatestCacheIsBounded pins that the latest-schema cache never holds
+// more than its cap under subject churn, and that an evicted subject is looked
+// up again and answered correctly.
+func TestClient_LatestCacheIsBounded(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/vnd.schemaregistry.v1+json")
+		_, _ = fmt.Fprintf(w, `{"subject":"s","id":%d,"version":1,"schema":"\"string\""}`, 5)
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(log.Nop(), sr.URLs(srv.URL))
+	is.NoErr(err)
+	c.latestCache = lru.New[string, latestEntry](4)
+
+	size := func() int {
+		c.latestMu.Lock()
+		defer c.latestMu.Unlock()
+		return c.latestCache.Len()
+	}
+	for i := range 50 {
+		_, err := c.LatestSchema(ctx, fmt.Sprintf("subject-%d", i), -1)
+		is.NoErr(err)
+		is.True(size() <= 4)
+	}
+	is.Equal(size(), 4)
+
+	// subject-0 was evicted long ago: it is fetched again, and still answers
+	before := hits.Load()
+	got, err := c.LatestSchema(ctx, "subject-0", -1)
+	is.NoErr(err)
+	is.Equal(got.ID, 5)
+	is.True(hits.Load() > before)
+
+	// a recent one is served from memory
+	before = hits.Load()
+	_, err = c.LatestSchema(ctx, "subject-0", -1)
+	is.NoErr(err)
+	is.Equal(hits.Load(), before)
 }

@@ -26,6 +26,7 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
+	"github.com/conduitio/conduit/pkg/foundation/lru"
 	"github.com/goccy/go-json"
 	"github.com/matryer/is"
 	"github.com/twmb/franz-go/pkg/sr"
@@ -203,7 +204,7 @@ func TestAvroCacheIsBounded(t *testing.T) {
 
 	reg := &fakeRegistry{}
 	p := avroTestProcessor(t, reg, nil)
-	p.cfg.avro.cache = newLRUCache(4) // two topics' key and value entries
+	p.cfg.avro.cache = lru.New[avroCacheKey, avroEntry](4) // two topics' key and value entries
 
 	encodeTopic := func(topic string) []byte {
 		rec := compositeRecordForAvro("c")
@@ -219,7 +220,7 @@ func TestAvroCacheIsBounded(t *testing.T) {
 	for i := 1; i < 50; i++ {
 		encodeTopic(fmt.Sprintf("t%d", i))
 		p.cfg.avro.mu.Lock()
-		n := p.cfg.avro.cache.len()
+		n := p.cfg.avro.cache.Len()
 		p.cfg.avro.mu.Unlock()
 		is.True(n <= 4)
 	}

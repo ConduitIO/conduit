@@ -27,6 +27,7 @@ import (
 
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/log"
+	"github.com/conduitio/conduit/pkg/foundation/lru"
 	"github.com/conduitio/conduit/pkg/foundation/urlredact"
 	"github.com/goccy/go-json"
 	"github.com/twmb/franz-go/pkg/sr"
@@ -47,8 +48,12 @@ type Client struct {
 	subjectVersionCache *cache.Cache[subjectVersion, sr.SubjectSchema]
 
 	latestMu    sync.Mutex
-	latestCache map[string]latestEntry
+	latestCache *lru.Cache[string, latestEntry]
 }
+
+// latestCacheMaxEntries bounds the latest-schema cache: subjects come from
+// topic names, which churn. An evicted subject is looked up again on next use.
+const latestCacheMaxEntries = 1024
 
 type latestEntry struct {
 	schema    sr.SubjectSchema
@@ -150,6 +155,7 @@ func NewClient(logger log.CtxLogger, opts ...sr.ClientOpt) (*Client, error) {
 		idCache:             cache.New[int, sr.Schema](cache.MaxErrorAge(0)),
 		subjectDigestCache:  cache.New[subjectDigest, sr.SubjectSchema](cache.MaxErrorAge(0)),
 		subjectVersionCache: cache.New[subjectVersion, sr.SubjectSchema](cache.MaxErrorAge(0)),
+		latestCache:         lru.New[string, latestEntry](latestCacheMaxEntries),
 	}, nil
 }
 
@@ -283,7 +289,7 @@ func (c *Client) SchemaBySubjectVersion(ctx context.Context, subject string, ver
 // "latest" key, which would go stale; only the resolved version is.
 func (c *Client) LatestSchema(ctx context.Context, subject string, maxAge time.Duration) (sr.SubjectSchema, error) {
 	c.latestMu.Lock()
-	e, ok := c.latestCache[subject]
+	e, ok := c.latestCache.Get(subject)
 	c.latestMu.Unlock()
 	if ok && (maxAge < 0 || (maxAge > 0 && time.Since(e.fetchedAt) < maxAge)) {
 		return e.schema, nil
@@ -297,10 +303,7 @@ func (c *Client) LatestSchema(ctx context.Context, subject string, maxAge time.D
 	c.subjectVersionCache.Set(newSubjectVersion(ss.Subject, ss.Version), ss)
 
 	c.latestMu.Lock()
-	if c.latestCache == nil {
-		c.latestCache = map[string]latestEntry{}
-	}
-	c.latestCache[subject] = latestEntry{schema: ss, fetchedAt: time.Now()}
+	c.latestCache.Set(subject, latestEntry{schema: ss, fetchedAt: time.Now()})
 	c.latestMu.Unlock()
 	return ss, nil
 }

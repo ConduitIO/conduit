@@ -16,7 +16,6 @@ package debezium
 
 import (
 	"bytes"
-	"container/list"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -27,6 +26,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/conduitio/conduit/pkg/foundation/lru"
 	"github.com/goccy/go-json"
 	"github.com/twmb/franz-go/pkg/sr"
 )
@@ -68,7 +68,7 @@ type avroSerializer struct {
 	latestTTL time.Duration
 
 	mu    sync.Mutex
-	cache *lruCache
+	cache *lru.Cache[avroCacheKey, avroEntry]
 }
 
 type avroCacheKey struct {
@@ -104,52 +104,8 @@ func (a *avroSerializer) useLatest(l schemaLatestGetter, ttl time.Duration) {
 const avroCacheMaxEntries = 1024
 
 func newAvroSerializer(reg schemaRegisterer, keyStrategy, valueStrategy string) *avroSerializer {
-	return &avroSerializer{reg: reg, keyStrategy: keyStrategy, valueStrategy: valueStrategy, cache: newLRUCache(avroCacheMaxEntries)}
+	return &avroSerializer{reg: reg, keyStrategy: keyStrategy, valueStrategy: valueStrategy, cache: lru.New[avroCacheKey, avroEntry](avroCacheMaxEntries)}
 }
-
-// lruCache is a fixed-capacity least-recently-used map. It is not safe for
-// concurrent use; avroSerializer guards it with its mutex. (The go-cache
-// package the registry client uses has age limits but no entry cap.)
-type lruCache struct {
-	max   int
-	order *list.List // front is most recently used
-	items map[avroCacheKey]*list.Element
-}
-
-type lruItem struct {
-	key   avroCacheKey
-	entry avroEntry
-}
-
-func newLRUCache(capacity int) *lruCache {
-	return &lruCache{max: capacity, order: list.New(), items: make(map[avroCacheKey]*list.Element, capacity)}
-}
-
-func (c *lruCache) get(k avroCacheKey) (avroEntry, bool) {
-	el, ok := c.items[k]
-	if !ok {
-		return avroEntry{}, false
-	}
-	c.order.MoveToFront(el)
-	return el.Value.(*lruItem).entry, true //nolint:forcetypeassert // only *lruItem is stored
-}
-
-// set stores e under k and evicts the least recently used entry beyond the cap.
-func (c *lruCache) set(k avroCacheKey, e avroEntry) {
-	if el, ok := c.items[k]; ok {
-		el.Value.(*lruItem).entry = e //nolint:forcetypeassert // only *lruItem is stored
-		c.order.MoveToFront(el)
-		return
-	}
-	c.items[k] = c.order.PushFront(&lruItem{key: k, entry: e})
-	for c.order.Len() > c.max {
-		last := c.order.Back()
-		c.order.Remove(last)
-		delete(c.items, last.Value.(*lruItem).key) //nolint:forcetypeassert // only *lruItem is stored
-	}
-}
-
-func (c *lruCache) len() int { return c.order.Len() }
 
 // registrySafeTopic is the charset Kafka allows in a topic name. A topic is
 // part of the registry subject, which becomes a URL path segment, so anything
@@ -184,7 +140,7 @@ func subjectName(strategy, topic, record string, isKey bool) (string, error) {
 // entry registers the Avro schema of s under its subject and caches the ID.
 func (a *avroSerializer) entry(ctx context.Context, k avroCacheKey, s *schema) (avroEntry, error) {
 	a.mu.Lock()
-	e, ok := a.cache.get(k)
+	e, ok := a.cache.Get(k)
 	a.mu.Unlock()
 	if ok && a.latest != nil {
 		return a.resolveLatest(ctx, k, e)
@@ -208,7 +164,7 @@ func (a *avroSerializer) entry(ctx context.Context, k avroCacheKey, s *schema) (
 		// Latest mode: cache the generated text, resolve the ID per use.
 		e = avroEntry{schema: s, text: text, subject: subject}
 		a.mu.Lock()
-		a.cache.set(k, e)
+		a.cache.Set(k, e)
 		a.mu.Unlock()
 		return a.resolveLatest(ctx, k, e)
 	}
@@ -222,7 +178,7 @@ func (a *avroSerializer) entry(ctx context.Context, k avroCacheKey, s *schema) (
 	}
 	e = avroEntry{id: ss.ID, schema: s}
 	a.mu.Lock()
-	a.cache.set(k, e)
+	a.cache.Set(k, e)
 	a.mu.Unlock()
 	return e, nil
 }
@@ -249,7 +205,7 @@ func (a *avroSerializer) resolveLatest(ctx context.Context, k avroCacheKey, e av
 		}
 		e.checked, e.checkedID = true, ss.ID
 		a.mu.Lock()
-		a.cache.set(k, e)
+		a.cache.Set(k, e)
 		a.mu.Unlock()
 	}
 	e.id = ss.ID
