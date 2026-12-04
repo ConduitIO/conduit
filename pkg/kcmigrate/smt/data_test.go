@@ -15,10 +15,47 @@
 package smt
 
 import (
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
 	"testing"
 
 	"github.com/conduitio/conduit/pkg/kcmigrate"
+	"github.com/matryer/is"
 )
+
+// TestRefusalCodes_CoverEverySourceUse: every kcmigrate.Code* the package's
+// own files write is in RefusalCodes, and a refusal with any other code is
+// rejected, so migrate's NamedAcceptanceCodes list cannot miss a code.
+func TestRefusalCodes_CoverEverySourceUse(t *testing.T) {
+	is := is.New(t)
+	byIdent := map[string]string{
+		"CodeSMTUnsupported":          kcmigrate.CodeSMTUnsupported.Reason(),
+		"CodeKeyUnknown":              kcmigrate.CodeKeyUnknown.Reason(),
+		"CodeTargetCapabilityMissing": kcmigrate.CodeTargetCapabilityMissing.Reason(),
+	}
+	files, err := filepath.Glob("*.go")
+	is.NoErr(err)
+	use := regexp.MustCompile(`kcmigrate\.(Code[A-Za-z]+)`)
+	for _, f := range files {
+		if filepath.Ext(f) != ".go" || len(f) > 8 && f[len(f)-8:] == "_test.go" {
+			continue
+		}
+		b, err := os.ReadFile(f)
+		is.NoErr(err)
+		for _, m := range use.FindAllStringSubmatch(string(b), -1) {
+			code, ok := byIdent[m[1]]
+			is.True(ok) // add the code to this test and to RefusalCodes
+			is.True(slices.Contains(RefusalCodes(), code))
+		}
+	}
+	for _, code := range byIdent {
+		is.True(slices.Contains(RefusalCodes(), code))
+	}
+	bad := Refusal{Code: kcmigrate.CodeConverterUnsupported.Reason(), Reason: "r", Fix: "f"}
+	is.True(bad.validate() != nil)
+}
 
 func TestNewData_Rejects(t *testing.T) {
 	good := Refusal{Code: kcmigrate.CodeSMTUnsupported.Reason(), Reason: "r", Fix: "f"}

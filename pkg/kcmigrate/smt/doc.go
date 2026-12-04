@@ -60,7 +60,14 @@
 //     under an unlisted alias or an unused predicate too.
 //   - All or nothing: one refused link means no processor of the chain is
 //     written, and every other link's entries name it. Under --accept-gaps
-//     the pipeline runs with none of the chain's processors.
+//     with --accept-gap-code kc.smt_unsupported the pipeline runs with none
+//     of the chain's processors.
+//   - Named acceptance: a refusal changes data if waved through (a dropped
+//     ReplaceField exclude delivers a column Kafka Connect removed), so every
+//     code in [RefusalCodes] is accepted only by naming it, never by
+//     --accept-gaps alone. A refusal whose code is not in [RefusalCodes] is
+//     a bug and fails the run; migrate.NamedAcceptanceCodes lists the codes
+//     and a test checks the two agree.
 //   - Nil sides: NilGuard is true only for a non-nil interface, so a
 //     delete's after-image or a tombstone never becomes an empty row
 //     (#3147); every Before copy of a value-side processor is nil-guarded.

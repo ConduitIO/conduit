@@ -62,10 +62,12 @@ type Request struct {
 	// AcceptGaps records blocking entries and notes in the report's
 	// acceptedGaps instead of failing the run.
 	AcceptGaps bool
-	// AcceptCodes names the codes of the notes in NamedAcceptanceCodes that
-	// the caller accepts. --accept-gaps alone never accepts those notes: they
-	// state silent data coercion, and a blanket flag would wave them through
-	// together with harmless gaps. It has no effect without AcceptGaps.
+	// AcceptCodes names the codes of the entries and notes in
+	// NamedAcceptanceCodes, and of the notes in NamedAcceptanceRules, that
+	// the caller accepts. --accept-gaps alone never accepts those: they state
+	// silent data coercion or a transform chain the pipeline runs without,
+	// and a blanket flag would wave them through together with harmless gaps.
+	// It has no effect without AcceptGaps.
 	AcceptCodes []string
 	// ConduitVersion goes into the report's generator.
 	ConduitVersion string
@@ -379,7 +381,7 @@ func pipelineStatus(rc kcmigrate.ReportConnector, state string, req Request, wor
 		return kcmigrate.PipelineStopped
 	}
 	if req.AcceptGaps {
-		if len(unacceptedNotes(rc, req)) > 0 {
+		if namedAcceptanceUnmet(rc, req) {
 			return kcmigrate.PipelineStopped
 		}
 		return kcmigrate.PipelineRunning
@@ -486,9 +488,28 @@ func checkName(c kcmigrate.Connector, seen map[string]string) error {
 // table, not rule data, so the report's JSON shape is unchanged.
 var NamedAcceptanceRules = []string{"debezium-mysql/notes/kc.output_shape_differs"}
 
+// NamedAcceptanceCodes are the codes of blocking entries, and of blocking
+// notes, that --accept-gaps alone does not accept. They are the SMT chain
+// refusals: accepting one lets the pipeline run without the chain Kafka
+// Connect applied (a dropped Filter delivers records Kafka Connect dropped, a
+// dropped ReplaceField delivers a column it removed, a dropped RegexRouter
+// writes another topic), so a blanket flag must not wave it through together
+// with harmless gaps. Such an entry is accepted by naming its code
+// (--accept-gap-code). Every code in smt.RefusalCodes is here unless it only
+// ever appears in a chain whose transforms entry carries one of these
+// (TestNamedAcceptance_EverySMTRefusalCodeIsListed). Like NamedAcceptanceRules
+// it is a Go table, not rule data, so the report's JSON shape is unchanged.
+var NamedAcceptanceCodes = []string{kcmigrate.CodeSMTUnsupported.Reason()}
+
 // NeedsNamedAcceptance reports whether --accept-gaps alone does not accept n.
 func NeedsNamedAcceptance(n kcmigrate.Note) bool {
-	return n.Blocking && slices.Contains(NamedAcceptanceRules, n.Rule)
+	return n.Blocking && (slices.Contains(NamedAcceptanceRules, n.Rule) || slices.Contains(NamedAcceptanceCodes, n.Code))
+}
+
+// NeedsNamedAcceptanceEntry reports whether --accept-gaps alone does not
+// accept e. It is the entry counterpart of NeedsNamedAcceptance.
+func NeedsNamedAcceptanceEntry(e kcmigrate.Entry) bool {
+	return e.Blocking && slices.Contains(NamedAcceptanceCodes, e.Code)
 }
 
 // unacceptedNotes returns the blocking notes of rc that need a named
@@ -503,11 +524,38 @@ func unacceptedNotes(rc kcmigrate.ReportConnector, req Request) []kcmigrate.Note
 	return out
 }
 
+// unacceptedEntries returns the blocking entries of rc that need a named
+// acceptance the request does not give. acceptedGaps, verdict and
+// pipelineStatus all ask it, so no path can treat an unaccepted code as
+// accepted.
+func unacceptedEntries(rc kcmigrate.ReportConnector, req Request) []kcmigrate.Entry {
+	var out []kcmigrate.Entry
+	for _, e := range rc.Entries {
+		if entryNeedsMoreAcceptance(e, req) {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// entryNeedsMoreAcceptance reports whether e needs a named acceptance the
+// request does not give.
+func entryNeedsMoreAcceptance(e kcmigrate.Entry, req Request) bool {
+	return NeedsNamedAcceptanceEntry(e) && !slices.Contains(req.AcceptCodes, e.Code)
+}
+
+// namedAcceptanceUnmet reports whether rc holds a blocking entry or note that
+// needs a named acceptance the request does not give. Plain AcceptGaps never
+// satisfies it.
+func namedAcceptanceUnmet(rc kcmigrate.ReportConnector, req Request) bool {
+	return len(unacceptedNotes(rc, req)) > 0 || len(unacceptedEntries(rc, req)) > 0
+}
+
 func acceptedGaps(rep *kcmigrate.Report, req Request) []kcmigrate.AcceptedGap {
 	gaps := []kcmigrate.AcceptedGap{}
 	for _, c := range rep.Connectors {
 		for _, e := range c.Entries {
-			if e.Blocking {
+			if e.Blocking && !entryNeedsMoreAcceptance(e, req) {
 				origin := e.Origin
 				gaps = append(gaps, kcmigrate.AcceptedGap{Connector: c.Name, Code: e.Code, Key: e.Key, Origin: &origin})
 			}
@@ -527,7 +575,7 @@ func verdict(rep *kcmigrate.Report, req Request) bool {
 		return false
 	}
 	for _, c := range rep.Connectors {
-		if len(unacceptedNotes(c, req)) > 0 {
+		if namedAcceptanceUnmet(c, req) {
 			return false
 		}
 	}
