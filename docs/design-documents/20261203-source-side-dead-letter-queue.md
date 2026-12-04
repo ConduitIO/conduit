@@ -354,8 +354,8 @@ Unit: agent-days, on the #3529 model so it compares with the other designs: 0.25
 
 Build 18.00, Tier 1 review 5 x 4 x 0.25 = 5.00, Tier 2 review 2 x 0.25 = 0.50. **Without PR 1 (done): 21.25.**
 
-Sequence: 2 first; 3 and 4 in parallel after it; 5 after 2 and 4; 6 after 5; 7 beside 6. About 15 agent-days on the critical
-path (2, 4, 5, 6, 7). Target v0.23 for PR 2 and 3 only if the open decisions are settled in the first days of the cycle;
+Sequence: 2 first; 3 and 4 in parallel after it; 5 after 2 and 4; 6 after 5; 7 beside 6. About 16.5 agent-days on the critical
+path (2, 4, 5, 6: 6.00 + 3.50 + 4.00 + 3.00; 7 runs beside 6). Target v0.23 for PR 2 and 3 only if the open decisions are settled in the first days of the cycle;
 the first adopter (PR 5) is realistically v0.24.
 
 ## Risk tier per PR
