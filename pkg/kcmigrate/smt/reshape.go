@@ -382,7 +382,7 @@ func translateExtractNewRecordState(c *Chain, t *SMT) (Result, error) {
 			res.Claimed = append(res.Claimed, o.Name)
 		case optDeleteMode:
 			if o.Value() != deleteTombstone {
-				return refuse(o.Name, fmt.Sprintf("%s=%s is mapped in v0.23 (only the default, tombstone, translates).", o.Name, o.Value()),
+				return refuse(o.Name, fmt.Sprintf("%s%s is mapped in v0.23 (only the default, tombstone, translates).", o.Name, shownValue(o.Value())),
 					"Keep this connector on Kafka Connect until v0.23, or use tombstone.")
 			}
 			res.Claimed = append(res.Claimed, o.Name)
@@ -396,6 +396,20 @@ func translateExtractNewRecordState(c *Chain, t *SMT) (Result, error) {
 	}
 	res.Reason = "No processor: the Conduit Postgres source already emits the row, and a delete's after-image is nil, as Kafka Connect's value is null in tombstone mode."
 	return res, nil
+}
+
+// plainWord is a config value that is safe to show in a report: a short word.
+var plainWord = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,32}$`)
+
+// shownValue returns "=<value>" for a value that is a short plain word, and
+// nothing otherwise. A report is printed to a terminal and rendered as
+// Markdown, and a value of the Kafka Connect config can hold escape
+// sequences, newlines and links, so a reason never quotes one.
+func shownValue(v string) string {
+	if plainWord.MatchString(v) {
+		return "=" + v
+	}
+	return ""
 }
 
 // translateExtractField translates ExtractField$Value with field=after on a

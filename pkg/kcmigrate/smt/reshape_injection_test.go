@@ -168,3 +168,35 @@ func TestExtractFields_HostileValues(t *testing.T) {
 		checkProcessors(t, t, out)
 	}
 }
+
+// TestExtractNewRecordState_ValueIsNotQuoted: the reason for an option value
+// that is not translated quotes a short plain word, and nothing else, because
+// the report goes to a terminal and to Markdown.
+func TestExtractNewRecordState_ValueIsNotQuoted(t *testing.T) {
+	check := func(f fatalf, value string) {
+		f.Helper()
+		_, ds := run(t, debeziumEnv, chainWith("u", append(unwrapKVs(), "transforms.u.delete.tombstone.handling.mode", value))...)
+		e := entry(ds, "transforms.u.delete.tombstone.handling.mode")
+		if !e.Blocking {
+			f.Fatalf("%q: not refused", value)
+		}
+		for _, r := range e.Reason {
+			if r < 0x20 || r == 0x7f {
+				f.Fatalf("%q: the reason holds a control character: %q", value, e.Reason)
+			}
+		}
+		if strings.TrimSpace(value) != "" && !plainWord.MatchString(strings.TrimSpace(value)) && strings.Contains(e.Reason, strings.TrimSpace(value)) {
+			f.Fatalf("%q: the reason quotes the value: %q", value, e.Reason)
+		}
+	}
+	check(t, "rewrite")
+	for _, h := range hostile {
+		check(t, "x"+h)
+	}
+	check(t, "x\x1b[31mRED|\n## injected\n[click](http://evil)")
+	rapid.Check(t, func(rt *rapid.T) {
+		check(rt, "x"+rapid.String().Draw(rt, "value"))
+	})
+}
+
+var plainWord = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,32}$`)
