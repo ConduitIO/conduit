@@ -151,13 +151,13 @@ bespoke DSL".
 
 Rule: **a spec MAJOR bump if and only if the wire protocol version bumps** (spec 1.x describes protocol v3; spec 2.x
 would describe v4). **A spec MINOR adds an optional capability or a new feature ID, or a new case that codifies
-behavior the engine already has.** A MINOR never adds a MUST by decision of the spec alone: each new MUST in a MINOR names the existing
-engine behavior it codifies, with a test against the engine's own client (`pconnector/client`) that passes on the
-released engine before the text is written. A case that a previously conformant plugin could fail because the
-engine does not require it today changes the behavioral contract on an unchanged wire. That is a protocol
-versioning discussion with DeVaris, not a MINOR, and ships as a new wire version or an explicit optional capability. A spec
-PATCH is a clarification with no case change. The suite revision is recorded in every report with the case-set hash
-(it already is, in the SDK report), so "passes" always names the cases. The mapping `spec X.Y -> suite revisions
+behavior the engine already has.** A MINOR never adds a MUST by decision of the spec alone: each new MUST in a MINOR
+names the existing engine behavior it codifies, with a test against the engine's own client (`pconnector/client`) that
+passes on the released engine before the text is written. A case that a previously conformant plugin could fail
+because the engine does not require it today changes the behavioral contract on an unchanged wire. That is a protocol
+versioning discussion with DeVaris, not a MINOR, and ships as a new wire version or an explicit optional capability. A
+spec PATCH is a clarification with no case change. The suite revision is recorded in every report with the case-set
+hash (it already is, in the SDK report), so "passes" always names the cases. The mapping `spec X.Y -> suite revisions
 that implement it` is a table in `features.yaml`.
 
 A conformance claim therefore reads: `spec 1.0, level L2, suite 2.1.0 (case-set sha256 ...)`. The words "v2" and "v3"
