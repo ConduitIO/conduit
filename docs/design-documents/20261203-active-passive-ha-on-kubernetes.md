@@ -37,7 +37,11 @@ The pieces:
 4. **A fence in the store, as defence in depth for positions.** A one-row epoch table and a trigger on every table the
    engine writes, with the epoch passed in the connection string. It guarantees that positions never regress even if a
    timing assumption above fails. It does not stop destination writes and is not presented as doing so.
-5. **Postgres as the state store** in HA mode. Badger stays the single-instance default.
+5. **Closing late writes at destinations.** Even after the old engine is proven dead, a write it already sent can land later. Where a
+   destination can check a fencing epoch (Postgres, verified; Kafka transactions, to verify) it does, and HA mode **refuses** keyed-upsert
+   destinations that cannot, unless an explicit, loudly named opt-in is set. The supervisor also refuses to run unless the engine cannot
+   outlive the container's reported termination (its own PID namespace).
+6. **Postgres as the state store** in HA mode. Badger stays the single-instance default.
 
 What this buys and what it costs. Planned handover costs about the engine's drain time plus the termination
 confirmation. A crash costs the lease duration plus the termination confirmation plus engine start and resume. **None of
@@ -157,6 +161,24 @@ API server answered `TLS handshake timeout` on most calls. I got one observation
 `resourceVersion: 642` succeeded and moved it to 759. I could not complete the stale-`resourceVersion` conflict test, and I
 ran no election. The cluster was deleted. Everything below about Lease semantics, client-go timings and pod behavior is
 from documentation and memory, is labeled as such, and is what PR 5 verifies before anything is promised.
+
+**6. A write delayed on the server lands after the successor's newer write, and a destination-side epoch check closes it.**
+PostgreSQL 18.0, a keyed upsert table `dest(k primary key, v, ts)` and the same fence table and trigger shape as fact 1, with the
+epoch carried by `PGOPTIONS="-c conduit.epoch=N"`. The old instance's upsert of `v=1` is delayed two seconds before it commits
+(standing in for a buffered or server-side write that outlives the client); the successor upserts `v=2` half a second in.
+
+```
+1) no fence:                  final: k=k1 v=1        (the successor wrote v=2, the later record: a stale final value)
+2) trigger, successor bumped: old: ERROR: conduit.fence: epoch 1 stale, current 2      final: k=k1 v=2
+3) old write already past the check when the successor bumps:
+                              bump waited 1.31 s for the in-flight old write            final: k=k1 v=2
+```
+
+Case 1 is the lost update, reproduced: nothing later corrects it. Cases 2 and 3 are the closure: a late write is refused, and a write
+that had already passed the check commits before the bump returns, so it is ordered before the successor's. This is the same mechanism
+as fact 1 applied to a destination table, so it needs no drain bound. That the Postgres **connector** accepts the `options` parameter
+in its URL and uses a connection pool that applies it to every connection is **UNVERIFIED** (fact 2 shows it for `pgx/v5` in the engine's
+own store, not for the connector); PR 1b checks it.
 
 ## Constraints
 
@@ -287,7 +309,7 @@ proof in the previous revision are **not** accepted, and the reason is on record
 Let `H` be the previous holder in the Lease. The holder string is `<pod>/<pod-uid>/<container-id>`, written by the supervisor
 from its own pod status when it acquires.
 
-*A. Positive evidence that the old process is dead.* Either:
+*A. Positive evidence that the old process is dead.* A1 and A2 are valid only under the **PID namespace requirement** below. Either:
 
 - **A1, the kubelet reported the container terminated.** Observed through a watch the successor opens at the moment it wins the
   Lease: the pod with `H`'s UID shows `containerStatuses[].state.terminated` or `lastState.terminated` for container ID
@@ -342,6 +364,33 @@ The cases: a crashed or OOM-killed engine on a healthy node resolves through A1 
 resolves after the graceful delete and the grace period; a node loss or partition **blocks** until A2 or the node returns and the
 kubelet reports (or, with B on, until the deadline). That is the cost, and open decision 1.
 
+**PID namespace requirement.** A1 reports what the kubelet knows: that the container's main process exited. It is proof the engine
+stopped only if the engine cannot outlive that process. With `shareProcessNamespace: true` the container's main process is not the
+init of the namespace, so when it exits its children are re-parented and keep running while the container is reported terminated; with
+`hostPID: true` the same holds against the host's init. In either case A1 would be false evidence, and a late engine could keep writing
+to destinations after the successor started.
+
+So the supervisor **refuses to run** unless all of these hold, checked at startup before it touches the Lease:
+
+1. it is PID 1 (`getpid() == 1`), so the container has its own PID namespace whose init is the supervisor, and the kernel kills every
+   process in that namespace when PID 1 exits;
+2. `/proc/self/status` shows a single `NSpid` entry (no nested or shared namespace is visible), and `/proc/1/cmdline` is its own;
+3. its own pod spec, read through the API, has neither `hostPID` nor `shareProcessNamespace`;
+4. it starts the engine as its direct child with the parent-death signal set (`PR_SET_PDEATHSIG` with SIGKILL), so an engine whose
+   supervisor dies is killed by the kernel even if the namespace check were wrong.
+
+Failure ends startup with the coded error `ha.pid_namespace_unsafe`, naming which check failed and the fix (remove the pod-spec
+field, run the supervisor as the container's entrypoint), with `--json`. The chart sets neither field and a chart test asserts it. The
+engine is not itself PID 1, because the supervisor must be: the property required is that **nothing in the namespace outlives its
+init**, and the engine is a child of that init. If DeVaris wants the engine literally as PID 1 the alternative is a supervisor in a sidecar,
+which loses the namespace-wide kill and is not recommended (open decision 12).
+
+Tests: `TestSupervisor_RefusesSharedOrHostPIDNamespace` (unit; fake `/proc` and pod spec; each of the four checks failing, each ending in
+`ha.pid_namespace_unsafe`, none touching the Lease), and in `tests/ha` a pod with `shareProcessNamespace: true`, which must be refused,
+plus a demonstration pod where the supervisor's check is disabled by a test-only switch showing the engine outliving the container's
+reported termination, so the test proves it can fail. Linux kernel behavior (children die with PID 1 of the namespace, `NSpid`
+semantics) is documented and **UNVERIFIED** here; PR 1b checks it on a kind node.
+
 **Self-fencing of the old instance.** The old instance must stop on its own, because the successor may never be able to
 reach its node. Two independent layers:
 
@@ -368,6 +417,67 @@ for longer than the lease (SIGSTOP, VM pause) resumes with stale timers, and for
 still run. That residual window is the reason for the confirmed-termination rule, not instead of it: the successor does not
 start while that pod may still exist, so there is no second engine to overlap with. A frozen process on a live node is killed by
 the successor's graceful delete. On a partitioned node it is the case that blocks.
+
+### Late writes after takeover
+
+A1, A2 and B establish that the old **engine** stopped. They do not establish that its **writes** stopped arriving. A destination may
+still be holding data the dead engine sent: a client-side buffer flushed by the kernel, a request already in the network, a
+server-side queue, an asynchronous API that applies a request after it returns. At a keyed upsert destination such a write, landing after
+the successor's write for the same key, leaves a stale final value, which is a silent change of a record (invariant 6), reproduced in
+fact 6. It is not stated as a residual. It is closed where a mechanism exists, and every destination without one is listed.
+
+**Mechanism 1: a fencing epoch in each write (closes it completely, no timing assumption).**
+
+- *Postgres destination.* The destination table gets the same trigger as the store, checking a fence row the successor bumps. The
+  engine's pipeline config puts the epoch in the destination URL through the supervisor's environment
+  (`...?options=-c%20conduit.epoch%3D${CONDUIT_HA_EPOCH}`; env references in pipeline config exist). Fact 6 shows the whole chain: a late
+  write is refused, and a write already past the check commits before the bump returns. `conduit-ha fence install --destination <url>`
+  creates it, and the supervisor verifies the trigger is present before the child starts. No connector change.
+- *Kafka destination.* A transactional producer with a stable `transactional.id` per pipeline and destination: a new producer that
+  initializes the same id bumps the producer epoch and the broker fences the old one (documented behavior of Kafka transactions, KIP-98,
+  **UNVERIFIED** here). Idempotence alone does not fence, because a new session gets a new producer id; only the transactional id does.
+  This needs the Kafka destination connector to produce inside transactions, which is a connector change (PR 9) and a throughput
+  question. Not verified; PR 1b runs it on a real broker.
+- *Candidates, UNVERIFIED and not scheduled:* Elasticsearch and OpenSearch external versioning (`version_type=external`, with a version
+  derived from epoch and position), MongoDB conditional update on an epoch field, S3 conditional put. Each needs a connector change and a
+  verified premise before it moves to the closed table.
+
+**Mechanism 2: a drain bound enforced by the destination (closes it only if the bound is enforced server-side).** After A1 or A2 the
+successor waits the destination's drain bound before it bumps the fence and starts. The bound is meaningful only where the **server**
+limits how long a write from a dead client can still take: a Postgres `statement_timeout` set in the URL options is such a limit. A
+client-side request timeout is not: the server may apply the request after the client gave up. So the drain bound is accepted for a
+destination only when it names a server-enforced limit, and it is the sum of that limit and a network allowance, configured per
+destination as `ha.drainBound`. The default is 0, which means "no drain bound claimed", never "no wait needed".
+
+**Classification of the destinations that exist today** (`go.mod` pins `file`, `generator`, `kafka`, `log`, `postgres`, `s3`;
+`generator` is a source). Every row is a claim from reading the connector or its documentation unless marked verified, and PR 1b and
+PR 3c turn each into a run.
+
+| Destination | Class | Why | Status |
+| --- | --- | --- | --- |
+| Postgres | **F: fenced** | Trigger plus epoch in the URL; in-flight write ordered before the bump | Mechanism verified (fact 6); connector accepts `options`: UNVERIFIED |
+| Kafka, with transactional producer | **F: fenced** | Producer epoch fencing | Needs PR 9; UNVERIFIED |
+| Kafka, today (non-transactional) | **C or U** | Append: a late record is a duplicate or an out-of-order record. On a **compacted** topic it is keyed upsert and a stale last value is possible, so it is U there | Whether a topic is compacted is `cleanup.policy`; checking it is PR 3c |
+| File (`O_APPEND`) | **C: append-only** | A late write is an out-of-order or duplicate line; no final value to corrupt | By reading |
+| Log | **C** | Same | By reading |
+| S3 | **U unless the key is unique per write** | An overwrite of the same object key after the successor wrote it leaves the stale object; unique keys per batch make it append-only | UNVERIFIED which key schemes the connector produces |
+| MySQL | **U** | `max_execution_time` limits only `SELECT`, so there is no server-enforced write bound; no epoch mechanism identified | UNVERIFIED |
+| MongoDB, Elasticsearch, OpenSearch | **U, with a candidate** | See candidates above | UNVERIFIED |
+| Vector databases, search and warehouse destinations, SaaS and REST APIs, Iceberg | **U** | Writes can be applied asynchronously after the client is gone; no fencing token in the protocol, and no server-enforced bound Conduit can set | By reading; per connector in PR 3c |
+| Any standalone destination | **U** | Conduit knows nothing about its semantics | By construction |
+
+Classes. **F** (fenced): closed. **C** (append-only): no final-value corruption, but a late write can be ordered after the successor's
+and a duplicate can appear; that is an invariant 4 exception and needs sign-off. **U** (unfenced keyed upsert): the stale-final-value case
+stays open. **U is the list that goes to DeVaris**, with decisions 10 and 11.
+
+**Policy.** HA mode **fails closed on U**: the supervisor reads the effective, config-provisioned pipelines before it starts the engine and
+refuses with `ha.destination_unfenced` (naming the connector, its class, the config path and the fix) when any destination is U. The
+unsafe path is an explicit, loudly named opt-in per connector in the HA config,
+`ha.acknowledgeLateWriteLostUpdate: [{connector: <id>, reason: <text>, acknowledgedBy: <name>}]`, which is logged at every start, shown
+in `conduit_ha_unfenced_destinations`, and appears in the runbook. A pipeline created through the API after start cannot be checked
+by a supervisor that reads files, so HA mode runs only with config-provisioned pipelines (pipelines from the ConfigMap or git-sync, the
+chart's model), and PR 2 determines whether an existing setting makes the API read-only for pipeline creation or whether a small engine
+setting is needed; it is UNVERIFIED which.
 
 ### The supervisor
 
@@ -606,6 +716,7 @@ The suite is the design's evidence. Each item names where it runs.
   still running: the successor waits and the lost-update test still passes; stale-epoch write is fatal and the pipeline is not
   restarted; two engines against one Postgres store without a fence both write (the premise the fence rests on).
 - **Takeover-rule tests.** Unit (fake clientset): `TestTakeover_ForcedPodDelete_DoesNotConfirm` (the pod disappears with grace 0 and no terminal status was observed: the successor stays waiting, in both modes' A path); `TestTakeover_NodeObjectDeleted_DoesNotConfirm`; `TestTakeover_ContainerTerminatedStatus_Confirms` (A1, matching container ID, and not a different container ID); `TestTakeover_OutOfServiceTaint_Confirms` (A2); `TestTakeover_DeadlineBound` (B: the bound arithmetic, reset when the Lease changes, never below `LeaseDuration`, monotonic clock only). Chaos (`tests/ha`): `forced-delete-on-partitioned-node` and `node-object-delete-on-running-node`, each asserting the successor does not start the engine in the default mode and the lost-update test passes; with B on, a frozen-then-thawed old engine is an **expected failure** documenting the residual, with the reason. Guard `ha-takeover-requires-evidence`, killed by a mutant that accepts "pod not found".
+- **Late-write tests** (`tests/ha`): a keyed upsert Postgres destination with a write delayed server-side across a failover: with the destination fence, the final value per key equals the last record's and the old write is refused (fact 6 as an automated case); the same case with the fence removed loses an update and is asserted to, so the test can fail. A U-class destination: the supervisor refuses with `ha.destination_unfenced` (`TestSupervisor_RefusesUnfencedKeyedDestination`), and starts with the explicit acknowledgement, logging it (`TestSupervisor_AcknowledgedUnfencedDestinationStartsAndIsLogged`). An unclassified or standalone destination is U. A compacted Kafka topic is classified U and an uncompacted one C. A drain bound is accepted only with a named server-enforced limit (`TestDrainBound_RequiresServerEnforcedLimit`). Guards `ha-refuse-unfenced-destination`, `ha-fence-present-at-destination`.
 - **Engine unit and chaos tests** (PR 3b): the heartbeat watchdog exits within the timeout under a stale and a missing file; a
   stale-epoch error is fatal and never reaches the recovery arm on both engines (classic and arch v2); `kill -9` equivalence
   preserves invariants 1 to 7 on a real position store.
@@ -635,6 +746,10 @@ The suite is the design's evidence. Each item names where it runs.
 | Out-of-service taint behavior | UNVERIFIED; gate before build |
 | Two engines on one Postgres store both write | UNVERIFIED by a run; gate before build |
 | Zombie lost update at an upsert destination | Argued from the write path; UNVERIFIED by a test; PR 5 |
+| PID 1 and `shareProcessNamespace` semantics | UNVERIFIED; gate before build |
+| A delayed write lands after the successor's and leaves a stale final value | Verified, PostgreSQL 18.0 (fact 6, case 1) |
+| Destination epoch trigger refuses it, and orders an in-flight write before the bump | Verified, PostgreSQL 18.0 (fact 6, cases 2 and 3) |
+| Kafka transactional fencing; ES external versioning; S3 conditional put | UNVERIFIED |
 | Failover times | Not measured |
 
 ## Pre-build gate
@@ -654,6 +769,8 @@ under `docs/design-documents/` with the commands and outputs. It must show, each
 7. two engines on one Postgres store both write positions (the premise that the fence is needed).
 
 8. the A1 evidence itself: after a container is killed, `state.terminated` / `lastState.terminated` with the matching container ID appears in the pod status, and how long it takes; and the 20 s bound of rule B against the observed gap between a supervisor's last renew and its engine's exit, for a stopped renew and a stopped API server.
+9. the PID namespace claims on a Linux node: children die with PID 1 of the namespace; `shareProcessNamespace: true` lets a child outlive the container's reported termination (the case A1 must not trust); `NSpid` and `PR_SET_PDEATHSIG` behave as the check assumes.
+10. destination fencing: the Postgres connector accepts `options` in its URL and applies it to every pooled connection; Kafka transactional-id fencing on a real broker, with its throughput cost measured; S3 key schemes; whether a Kafka topic's `cleanup.policy` is readable by the supervisor.
 
 A result that contradicts a premise changes this document before anything is built.
 
@@ -664,22 +781,26 @@ Unit: agent-days, on the #3529 model so it compares with the other designs: 0.25
 
 | PR | Scope | Tier | Build | Review | Total |
 | --- | --- | --- | --- | --- | --- |
-| 1 | This design doc, including its revisions (already written; counted for comparison) | 2 | 2.75 | 0.25 | 3.00 |
-| 1b | Pre-build gate: real-cluster verification (list above, including forced pod delete and Node-object deletion), scripts, committed results | 2 | 2.50 | 0.25 | 2.75 |
+| 1 | This design doc, including its revisions (already written; counted for comparison) | 2 | 3.25 | 0.25 | 3.50 |
+| 1b | Pre-build gate: real-cluster and Linux-node verification (list above: Lease, termination evidence, forced delete, Node-object deletion, PID namespace, destination fencing on Postgres connector and Kafka), scripts, committed results | 2 | 3.00 | 0.25 | 3.25 |
 | 2 | Fence: DDL for every engine table, SQLSTATE `CF001`, `conduit-ha fence install, status, bump, uninstall` with `--json`, resolved-config and all-tables check, real-Postgres tests, trigger benchmark, CODEOWNERS entry for `ha/` | 1 | 2.50 | 1.00 | 3.50 |
-| 3 | Supervisor: Lease election, takeover rule A1, A2 and opt-in B, child management, probe, renew-tied heartbeat, kill paths, label, metrics, unit and property tests, `guardmut` scope | 1 | 5.50 | 1.00 | 6.50 |
+| 3 | Supervisor: Lease election, takeover rule A1, A2 and opt-in B, PID namespace refusal (`ha.pid_namespace_unsafe`), child management with parent-death signal, probe, renew-tied heartbeat, kill paths, label, metrics, unit and property tests, `guardmut` scope | 1 | 6.00 | 1.00 | 7.00 |
 | 3b | Engine: parent-heartbeat dead-man switch and stale-epoch fatal on both engines, guards, chaos tests | 1 | 2.50 | 1.00 | 3.50 |
+| 3c | Destinations: classification F, C, U, `ha.destination_unfenced` refusal and the loud acknowledgement, `fence install --destination`, trigger check at the destination, drain bound with its server-enforced-limit rule, Kafka `cleanup.policy` check, config-provisioned-only enforcement | 1 | 3.50 | 1.00 | 4.50 |
 | 4 | Module boundary: `ha/go.mod`, import-boundary test, second binary in the image, release signing path | 1 | 1.50 | 1.00 | 2.50 |
-| 5 | `tests/ha` kind chaos suite with the review scenarios (forced delete, Node-object delete, supervisor hang, engine freeze, lost update), nightly workflow, failover-phase measurements, published results | 1 | 5.00 | 1.00 | 6.00 |
-| 6 | Helm HA mode (after the chart's first release), including the taint procedure and RBAC guidance | 2 | 1.50 | 0.25 | 1.75 |
+| 5 | `tests/ha` kind chaos suite with the review scenarios (forced delete, Node-object delete, supervisor hang, engine freeze, shared PID namespace, late write at an upsert destination with and without the fence), nightly workflow, failover-phase measurements, published results | 1 | 5.50 | 1.00 | 6.50 |
+| 6 | Helm HA mode (after the chart's first release), including the taint procedure, RBAC guidance, and a test that no `hostPID` or `shareProcessNamespace` is set | 2 | 1.50 | 0.25 | 1.75 |
 | 7 | Upgrade, downgrade and disable-HA tests | 1 | 1.00 | 1.00 | 2.00 |
-| 8 | Runbooks (including "never force-delete a Conduit HA pod"), guarantees page, error codes, `llms.txt`, changelog | 2 | 1.00 | 0.25 | 1.25 |
-| | **Total** | | | | **32.75** |
+| 8 | Runbooks (including "never force-delete a Conduit HA pod" and the unfenced-destination acknowledgement), guarantees page, error codes, `llms.txt`, changelog | 2 | 1.00 | 0.25 | 1.25 |
+| 9 | Kafka destination transactional-id fencing (`conduit-connector-kafka`), with a throughput measurement | 1 | 3.00 | 1.00 | 4.00 |
+| | **Total** | | | | **43.25** |
 
-Build 25.75, Tier 1 review 6 x 4 x 0.25 = 6.00, Tier 2 review 4 x 0.25 = 1.00. **Without PR 1 (done): 29.75.**
+Build 34.25, Tier 1 review 8 x 4 x 0.25 = 8.00, Tier 2 review 4 x 0.25 = 1.00. **Without PR 1 (done): 39.75.** The previous 32.75 grew by
+the PID namespace check (0.5 in PR 3, 0.5 in PR 5), destination work (PR 3c, and PR 9 for Kafka) and more gate verification (0.5 in 1b),
+on the same #3529 pricing.
 
-Sequence: 1b first (gate); then 2, 3b and 4 in parallel; 3 after 2; 5 and 7 after 3 and 3b; then 6 and 8. About 24 agent-days on
-the critical path (1b, 2, 3, 5, 8). The v0.24 target is at risk: build cannot start until the gate passes, and PR 5 is the long pole.
+Sequence: 1b first (gate); then 2, 3b and 4 in parallel; 3 after 2; 5 and 7 after 3 and 3b; then 6 and 8. About 29 agent-days on
+the critical path (1b, 2, 3, 3c, 5, 8) (1b, 2, 3, 5, 8). The v0.24 target is at risk: build cannot start until the gate passes, and PR 5 is the long pole.
 
 ## Risk tier per PR
 
@@ -689,11 +810,13 @@ the critical path (1b, 2, 3, 5, 8). The v0.24 target is at risk: build cannot st
 | 2 | 1 | Position store write path, new serialized object, delivery under failover |
 | 3 | 1 | Decides whether an engine may run; the data-integrity argument rests on it |
 | 3b | 1 | Engine process lifecycle and the persist error path (`pkg/conduit`, `pkg/connector`, `pkg/lifecycle*`) |
+| 3c | 1 | Decides which destinations may run under HA; the late-write closure rests on it |
 | 4 | 1 | `.github/` and the image and release path are CODEOWNERS Tier 1; self-certified by author is acceptable for CI and packaging, with the stamp |
 | 5 | 1 | New chaos suite for invariants 1 to 4 and 6 |
 | 6 | 2 | Chart |
 | 7 | 1 | `tests/upgrade` is a CODEOWNERS Tier 1 path |
 | 8 | 2 | Docs |
+| 9 | 1 | Connector write path and delivery semantics (`conduit-connector-kafka`) |
 
 ## Open decisions for DeVaris
 
@@ -722,6 +845,25 @@ the critical path (1b, 2, 3, 5, 8). The v0.24 target is at risk: build cannot st
    rests on and none of them has been run.
 
 9. **Default takeover mode.** Recommend `takeover: positive-evidence` (A1 or A2 only) as the default and the only mode in v0.24 GA; `self-fence-deadline` (B) ships opt-in, documented with its frozen-process residual, because B's guarantee depends on the old process being scheduled and its clock being right, which nothing in the engine can prove. The alternative is B on by default, which restores availability on partition at the cost of that residual.
+
+10. **The late-write residual: unfenced keyed-upsert destinations (class U).** Written decision needed. Today's U list, precisely: S3 unless
+    object keys are unique per write; MySQL; MongoDB; Elasticsearch and OpenSearch; vector databases, search and warehouse destinations;
+    SaaS and REST APIs; Iceberg; every standalone destination; and Kafka on a compacted topic until PR 9. For these a write the dead
+    engine already sent can land after the successor's and leave a stale final value, a silent change of a record (invariant 6), and the
+    design has no mechanism that closes it. Recommend: **HA refuses to run them** (`ha.destination_unfenced`) unless an explicit
+    per-connector opt-in, `ha.acknowledgeLateWriteLostUpdate`, is set with a reason and a name, logged at every start and exported as a
+    metric. This is fail-closed with a loudly named unsafe path, and the opt-in is DeVaris's to allow or to forbid outright. If you
+    forbid it, those destinations cannot run in HA mode at all until a fencing mechanism exists for them.
+11. **Class C: append-only destinations (file, log, uncompacted Kafka, S3 with unique keys).** A late write is duplicated or ordered
+    after the successor's; there is no final value to corrupt. This is an invariant 4 exception and CLAUDE.md requires your sign-off.
+    Recommend allow by default, documented on the guarantees page with the metric that counts failovers; the alternative is to treat
+    C like U, which would make most current built-in destinations refuse HA.
+12. **PID 1 shape.** The supervisor is PID 1 and the engine its child with a parent-death signal, which satisfies "nothing in the namespace
+    outlives its init". Recommend this over the engine literally as PID 1 with the supervisor in a sidecar, which loses the namespace-wide
+    kill. The check refuses `hostPID`, `shareProcessNamespace` and any non-PID-1 supervisor with `ha.pid_namespace_unsafe`.
+13. **Kafka destination under HA (PR 9).** Recommend building transactional-id fencing before v0.24 GA of HA, because Kafka is the most
+    likely destination and otherwise it is U on compacted topics and C elsewhere. It carries a throughput cost to be measured in PR 1b and
+    reported before the connector is changed; if the cost is high, HA ships with Kafka as C (documented) and PR 9 moves later.
 
 ## Related
 
