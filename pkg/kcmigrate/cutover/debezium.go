@@ -1,0 +1,483 @@
+// Copyright © 2026 Meroxa, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package cutover
+
+import (
+	"context"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/conduitio/conduit-connector-postgres/source/dbzoffset"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
+	"github.com/conduitio/conduit/pkg/kcmigrate"
+	"github.com/conduitio/conduit/pkg/kcmigrate/connectrest"
+	"github.com/conduitio/conduit/pkg/kcmigrate/offsets"
+	"github.com/goccy/go-json"
+	"github.com/jackc/pglogrepl"
+)
+
+// Connector states and stop methods.
+const (
+	stateRunning     = "RUNNING"
+	stateStopped     = "STOPPED"
+	stopMethodStop   = "stop"
+	stopMethodDelete = "delete"
+)
+
+// Defaults of the Debezium-side steps.
+const (
+	DefaultWaitTimeout = 30 * time.Minute
+	DefaultStopTimeout = 2 * time.Minute
+	defaultPoll        = time.Second
+)
+
+// DebeziumParams is what the Debezium-side steps need.
+type DebeziumParams struct {
+	// Connect is the worker's client; Server is Debezium's topic.prefix, which
+	// names the source partition among the connector's offsets.
+	Connect *connectrest.Client
+	Server  string
+	// StopConnector lets the cutover stop the connector (--stop-connector).
+	// Without it the connector must already be stopped when the stop step is
+	// reached, and the step refuses otherwise.
+	StopConnector bool
+	// WaitTimeout bounds the wait for Debezium to pass C (--cutover-wait-timeout)
+	// and StopTimeout the wait for the stop to finish. Poll is the polling interval.
+	WaitTimeout, StopTimeout, Poll time.Duration
+	// ReadFinalOffset reads Debezium's offset after the stop. nil means REST,
+	// which a worker older than Kafka 3.5 cannot serve after a delete: the
+	// command passes the offsets-topic reader there.
+	ReadFinalOffset func(context.Context) (offsets.Found, error)
+	// ValidateConfig re-checks Debezium's settings on the config saved at
+	// config_saved, before the stop. The command passes the preflight; nil
+	// means no further check.
+	ValidateConfig func(map[string]string) error
+}
+
+func (d *DebeziumParams) defaults() {
+	if d.WaitTimeout == 0 {
+		d.WaitTimeout = DefaultWaitTimeout
+	}
+	if d.StopTimeout == 0 {
+		d.StopTimeout = DefaultStopTimeout
+	}
+	if d.Poll == 0 {
+		d.Poll = defaultPoll
+	}
+}
+
+// Observed is what the Debezium-side steps found out, for the next steps.
+type Observed struct {
+	// Offset is Debezium's final offset O, unchanged; Lc is its lsn_commit.
+	Offset json.RawMessage
+	Lc     pglogrepl.LSN
+	// FlushAtWait is Debezium's slot's confirmed_flush_lsn when the wait ended.
+	FlushAtWait pglogrepl.LSN
+	// FStop and RStop are Debezium's slot's confirmed_flush_lsn and restart_lsn
+	// after the stop.
+	FStop, RStop pglogrepl.LSN
+	// Warnings are conditions that do not block (identity_ahead).
+	Warnings []string
+}
+
+// StopMethodFor returns how a worker of the given Kafka version stops a
+// connector: "stop" (PUT /stop) from Kafka 3.5, "delete" before.
+func StopMethodFor(kafkaVersion string) string {
+	parts := strings.SplitN(kafkaVersion, ".", 3)
+	if len(parts) >= 2 {
+		maj, err1 := strconv.Atoi(parts[0])
+		minor, err2 := strconv.Atoi(parts[1])
+		if err1 == nil && err2 == nil && (maj > 3 || (maj == 3 && minor >= 5)) {
+			return stopMethodStop
+		}
+	}
+	return stopMethodDelete
+}
+
+// Continue runs the steps after slot_created up to stopped: waiting, config_saved
+// and stopping. It is resumable: a journal at any of them continues where the
+// last run stopped, and one at stopped or later only re-reads what was observed.
+//
+// Invariant 3: Debezium is stopped only once Conduit's slot is proven to cover
+// everything Debezium has not yet delivered: Debezium's committed lsn_commit
+// and its slot have both passed C, so every change after C is in Conduit's slot
+// and every change before the committed offset is in Kafka.
+func (p *Prepared) Continue(ctx context.Context, d DebeziumParams) (*Observed, error) {
+	d.defaults()
+	j, pp := p.Journal, p.params
+	if err := p.refuseRunning(ctx, d); err != nil {
+		return nil, err
+	}
+	if !j.Step.Before(StepStopped) { // stopped or later: nothing to do but report
+		return p.observedFromJournal()
+	}
+
+	if j.Step.Before(StepConfigSaved) {
+		if j.Step == StepSlotCreated {
+			j.Step = StepWaiting
+			if err := j.Write(pp.JournalDir); err != nil {
+				return nil, err
+			}
+		}
+		if err := p.waitForDebezium(ctx, d); err != nil {
+			return nil, err
+		}
+		if err := p.saveConfig(ctx, d); err != nil {
+			return nil, err
+		}
+	}
+	return p.stopDebezium(ctx, d)
+}
+
+// refuseRunning: past the stop, a connector that is RUNNING again was restarted
+// by someone, most likely a manual rollback. Two writers are never allowed.
+func (p *Prepared) refuseRunning(ctx context.Context, d DebeziumParams) error {
+	if p.Journal.Step.Before(StepStopped) {
+		return nil
+	}
+	st, found, err := d.Connect.Status(ctx, p.params.Connector)
+	if err != nil {
+		return err
+	}
+	return checkNoTwoWriters(p.params.Connector, st, found)
+}
+
+// checkNoTwoWriters refuses a connector that is running after the cutover
+// stopped it. Pure.
+func checkNoTwoWriters(name string, st connectrest.Status, found bool) error {
+	// Invariant 3: never two writers.
+	// guard: cutover-no-two-writers tests=^TestCheckNoTwoWriters$
+	if found && (st.State == stateRunning || len(st.Tasks) > 0) {
+		return connectorRunning(name, "was stopped by this cutover and is running again")
+	}
+	return nil
+}
+
+func connectorRunning(name, why string) error {
+	ce := conduiterr.New(kcmigrate.CodeConnectorRunning, fmt.Sprintf("Debezium connector %q %s", name, why))
+	ce.Suggestion = "Never two writers: stop it (or follow the manual rollback runbook if you meant to go back), then re-run"
+	return ce
+}
+
+func (p *Prepared) observedFromJournal() (*Observed, error) {
+	st := p.Journal.Debezium.Stop
+	if st == nil {
+		return nil, invalidJournal(p.params.JournalDir+"/"+p.params.Pipeline+".cutover.json", "is at stopped or later and has no observation of the stop")
+	}
+	o := &Observed{Offset: st.Offset}
+	var err error
+	if o.FStop, err = pglogrepl.ParseLSN(st.FStop); err != nil {
+		return nil, invalidJournal(p.params.JournalDir+"/"+p.params.Pipeline+".cutover.json", "has no valid fStop")
+	}
+	if o.RStop, err = pglogrepl.ParseLSN(st.RStop); err != nil {
+		return nil, invalidJournal(p.params.JournalDir+"/"+p.params.Pipeline+".cutover.json", "has no valid rStop")
+	}
+	if o.FlushAtWait, err = pglogrepl.ParseLSN(p.Journal.Debezium.FlushAtWait); err != nil {
+		return nil, invalidJournal(p.params.JournalDir+"/"+p.params.Pipeline+".cutover.json", "has no valid flushAtWait")
+	}
+	off, err := dbzoffset.ParseOffset(st.Offset)
+	if err != nil {
+		return nil, cerrors.Errorf("journalled final offset: %w", err)
+	}
+	o.Lc = off.LSNCommit
+	return o, nil
+}
+
+// passed decides whether Debezium has passed C: its committed lsn_commit and
+// its slot's confirmed_flush_lsn are both at or above it. Pure.
+func passed(lc, flush *pglogrepl.LSN, c pglogrepl.LSN) bool {
+	if lc == nil || flush == nil {
+		return false
+	}
+	// Invariant 3: stopping Debezium before both have passed C could leave
+	// changes that are in neither Kafka (Debezium has not produced them) nor
+	// Conduit's slot (it starts at C, after them).
+	// guard: cutover-wait-passes-c tests=^TestPassed$
+	if *lc < c || *flush < c {
+		return false
+	}
+	return true
+}
+
+// waitForDebezium polls until Debezium's committed offset and its slot have
+// both passed C, recording the slot's flush position as the identity proof.
+func (p *Prepared) waitForDebezium(ctx context.Context, d DebeziumParams) error {
+	pp, j := p.params, p.Journal
+	wctx, cancel := context.WithTimeout(ctx, d.WaitTimeout)
+	defer cancel()
+	for {
+		if err := p.Session.Verify(ctx, p.Q); err != nil {
+			return err
+		}
+		lc, err := currentLc(wctx, d, pp.Connector)
+		if err != nil && wctx.Err() == nil {
+			return err
+		}
+		slot, serr := ReadSlot(ctx, p.Q, p.Server.VersionNum, pp.DebeziumSlot)
+		if serr != nil {
+			return serr
+		}
+		if slot == nil || slot.Lost() {
+			return identityMismatch(fmt.Sprintf("Debezium's slot %q is missing or lost while waiting", pp.DebeziumSlot))
+		}
+		if passed(lc, slot.ConfirmedFlush, p.C) {
+			j.Debezium.FlushAtWait = slot.ConfirmedFlush.String()
+			j.Debezium.ConnectURL = d.Connect.Redacted()
+			return j.Write(pp.JournalDir)
+		}
+		select {
+		case <-wctx.Done():
+			return cutoverTimeout(p.C, lc, slot.ConfirmedFlush, d.WaitTimeout)
+		case <-time.After(d.Poll):
+		}
+	}
+}
+
+// currentLc reads Debezium's committed lsn_commit, or nil when the connector
+// has committed no offset with one yet (the first transaction writes none).
+func currentLc(ctx context.Context, d DebeziumParams, connector string) (*pglogrepl.LSN, error) {
+	f, err := offsets.ReadREST(ctx, nil, d.Connect.URL(), connector, d.Server)
+	if err != nil {
+		if reasonOf(err) == kcmigrate.CodeOffsetNotFound.Reason() {
+			return nil, nil //nolint:nilnil // no offset yet is "not passed"
+		}
+		return nil, err
+	}
+	off, err := dbzoffset.ParseOffset(f.Offset)
+	if err != nil {
+		var de *dbzoffset.Error
+		if cerrors.As(err, &de) && de.Code == dbzoffset.CodeOffsetUnsupported {
+			return nil, nil //nolint:nilnil // no lsn_commit yet is "not passed"
+		}
+		return nil, cerrors.Errorf("Debezium's committed offset cannot be imported: %w", err)
+	}
+	lc := off.LSNCommit
+	return &lc, nil
+}
+
+func reasonOf(err error) string {
+	if ce, ok := conduiterr.Get(err); ok {
+		return ce.Code.Reason()
+	}
+	return ""
+}
+
+func cutoverTimeout(c pglogrepl.LSN, lc, flush *pglogrepl.LSN, after time.Duration) error {
+	show := func(l *pglogrepl.LSN) string {
+		if l == nil {
+			return "none"
+		}
+		return l.String()
+	}
+	ce := conduiterr.New(kcmigrate.CodeCutoverTimeout, fmt.Sprintf(
+		"Debezium's committed lsn_commit (%s) and its slot's confirmed_flush_lsn (%s) did not both pass Conduit's slot's start %s within %s",
+		show(lc), show(flush), c, after))
+	ce.Suggestion = "Debezium is still running and nothing was stopped. On an idle database nothing commits: write to a captured table in two separate transactions " +
+		"(one write is not enough, its record carries the commit before it), or set a heartbeat.action.query that writes to a captured table, then re-run; the cutover resumes"
+	return ce
+}
+
+func identityMismatch(why string) error {
+	ce := conduiterr.New(kcmigrate.CodeIdentityMismatch, why)
+	ce.Suggestion = "The offset and Debezium's slot are not the stream Conduit's slot was proven against (a clone, a restore or a promoted standby has the same system identifier). " +
+		"If Debezium is still running nothing is lost: start over. After the stop, `--cutover --without-import` starts Conduit from its slot with no skip rule"
+	return ce
+}
+
+// secretRedacted replaces secret-typed values of a connector config with a
+// placeholder; a config-provider reference stays, it holds no secret.
+const secretRedacted = "<redacted>"
+
+func redactConfig(cfg map[string]string) map[string]string {
+	out := make(map[string]string, len(cfg))
+	for k, v := range cfg {
+		if kcmigrate.IsSecretKey(k) && v != "" && !isReference(v) {
+			v = secretRedacted
+		}
+		out[k] = v
+	}
+	return out
+}
+
+func isReference(v string) bool {
+	v = strings.TrimSpace(v)
+	return strings.HasPrefix(v, "${") && strings.HasSuffix(v, "}")
+}
+
+// saveConfig records the connector's config before anything is stopped, after
+// the caller's check on it. The journal's copy is redacted; the CLI never
+// resubmits it.
+func (p *Prepared) saveConfig(ctx context.Context, d DebeziumParams) error {
+	pp, j := p.params, p.Journal
+	cfg, err := d.Connect.Config(ctx, pp.Connector)
+	if err != nil {
+		return err
+	}
+	if d.ValidateConfig != nil {
+		if err := d.ValidateConfig(cfg); err != nil {
+			return err
+		}
+	}
+	j.Debezium.Config = &JournalConfig{Name: pp.Connector, Config: redactConfig(cfg), Redacted: true}
+	j.Step = StepConfigSaved
+	return j.Write(pp.JournalDir)
+}
+
+// stopDebezium stops the connector (or finishes a stop a killed run began) and
+// observes it: the final offset, Debezium's slot, the identity re-check. The
+// stop method is journalled before the call.
+func (p *Prepared) stopDebezium(ctx context.Context, d DebeziumParams) (*Observed, error) {
+	pp, j := p.params, p.Journal
+	if j.Step == StepConfigSaved {
+		v, err := d.Connect.Version(ctx)
+		if err != nil {
+			return nil, err
+		}
+		method := StopMethodFor(v)
+		if method == stopMethodDelete && d.ReadFinalOffset == nil {
+			// Before the delete, not after: a deleted connector's offsets are not
+			// served over REST, so the topic reader must exist first.
+			ce := conduiterr.New(kcmigrate.CodeOffsetsUnreachable, fmt.Sprintf("the worker is Kafka %s, which stops a connector by deleting it, and a deleted connector's offsets are not served over REST", v))
+			ce.Suggestion = "pass --offsets-from topic (with --bootstrap-servers) so the final offset can be read after the delete. Nothing was stopped"
+			return nil, ce
+		}
+		j.Debezium.StopMethod = method
+		j.Step = StepStopping
+		if err := j.Write(pp.JournalDir); err != nil {
+			return nil, err
+		}
+	}
+	deleted := j.Debezium.StopMethod == stopMethodDelete
+	st, found, err := d.Connect.Status(ctx, pp.Connector)
+	if err != nil {
+		return nil, err
+	}
+	alreadyStopped := (deleted && !found) || (found && st.State == stateStopped && len(st.Tasks) == 0)
+	if !alreadyStopped {
+		if err := p.issueStop(ctx, d, deleted, found && st.State == stateStopped); err != nil {
+			return nil, err
+		}
+	}
+	return p.observeStopped(ctx, d)
+}
+
+// issueStop stops the connector and waits until it has. A connector that is
+// STOPPED but still has a task is finishing: it is waited for, not stopped
+// again. A RUNNING one is stopped only on request (--stop-connector).
+func (p *Prepared) issueStop(ctx context.Context, d DebeziumParams, deleted, finishing bool) error {
+	pp := p.params
+	if !finishing && !d.StopConnector {
+		return connectorRunning(pp.Connector, "is running, and --stop-connector was not given")
+	}
+	if err := p.Session.Verify(ctx, p.Q); err != nil {
+		return err
+	}
+	if !finishing {
+		var err error
+		if deleted {
+			err = d.Connect.Delete(ctx, pp.Connector)
+		} else {
+			err = d.Connect.Stop(ctx, pp.Connector)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return d.Connect.WaitStopped(ctx, pp.Connector, deleted, d.StopTimeout, d.Poll)
+}
+
+// observeStopped reads the final offset and Debezium's slot once the connector
+// has stopped, checks the identity again, and journals stopped.
+func (p *Prepared) observeStopped(ctx context.Context, d DebeziumParams) (*Observed, error) {
+	pp, j := p.params, p.Journal
+	var found offsets.Found
+	var err error
+	if d.ReadFinalOffset != nil {
+		found, err = d.ReadFinalOffset(ctx)
+	} else {
+		found, err = offsets.ReadREST(ctx, nil, d.Connect.URL(), pp.Connector, d.Server)
+	}
+	if err != nil {
+		return nil, err
+	}
+	off, err := dbzoffset.ParseOffset(found.Offset)
+	if err != nil {
+		ce := conduiterr.Wrap(kcmigrate.CodeOffsetNotImportable, "Debezium's final offset cannot be imported: "+err.Error(), err)
+		ce.Suggestion = "Debezium is stopped. Resume it with the manual runbook (`--check-rollback` first), or start Conduit from its slot with `--cutover --without-import`"
+		return nil, ce
+	}
+
+	// Debezium's walsender can outlive the stop by a moment; its last flush
+	// happens as it exits, so read the slot only once it is inactive.
+	var slot *SlotRow
+	deadline := time.Now().Add(d.StopTimeout)
+	for {
+		if slot, err = ReadSlot(ctx, p.Q, p.Server.VersionNum, pp.DebeziumSlot); err != nil {
+			return nil, err
+		}
+		if slot == nil || !slot.Active {
+			break
+		}
+		if time.Now().After(deadline) {
+			ce := conduiterr.New(kcmigrate.CodeStopTimeout, fmt.Sprintf("Debezium's slot %q is still active after the connector stopped", pp.DebeziumSlot))
+			ce.Suggestion = "its walsender has not exited; check pg_stat_activity, never terminate it from here, and re-run --cutover, which finishes the stop"
+			return nil, ce
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(d.Poll):
+		}
+	}
+	obs, err := checkStopped(off.LSNCommit, slot, p.C)
+	if err != nil {
+		return nil, err
+	}
+	obs.Offset = found.Offset
+	if obs.FlushAtWait, err = pglogrepl.ParseLSN(j.Debezium.FlushAtWait); err != nil {
+		return nil, invalidJournal(pp.JournalDir+"/"+pp.Pipeline+".cutover.json", "has no valid flushAtWait")
+	}
+	j.Debezium.Stop = &JournalStopped{Offset: found.Offset, FStop: obs.FStop.String(), RStop: obs.RStop.String()}
+	j.Step = StepStopped
+	if err := j.Write(pp.JournalDir); err != nil {
+		return nil, err
+	}
+	return obs, nil
+}
+
+// checkStopped is the identity re-check after the stop, the only two checks that
+// can still fail once Debezium is stopped: Lc has not fallen behind C, and
+// Debezium's slot still exists with F at or above C. F above Lc is a warning:
+// the import re-delivers (Lc, F] and loses nothing, and a rollback must wait
+// until Conduit has durably passed it. Pure.
+func checkStopped(lc pglogrepl.LSN, slot *SlotRow, c pglogrepl.LSN) (*Observed, error) {
+	if slot == nil || slot.Lost() || slot.ConfirmedFlush == nil || slot.RestartLSN == nil {
+		return nil, identityMismatch("Debezium's slot is gone or unusable after the stop")
+	}
+	// Invariant 3: an offset or a slot behind C is not the stream the proof was
+	// made against.
+	// guard: cutover-identity-recheck tests=^TestCheckStopped_
+	if lc < c || *slot.ConfirmedFlush < c {
+		return nil, identityMismatch(fmt.Sprintf("after the stop Debezium's lsn_commit is %s and its slot is at %s, behind Conduit's slot's start %s", lc, slot.ConfirmedFlush, c))
+	}
+	obs := &Observed{Lc: lc, FStop: *slot.ConfirmedFlush, RStop: *slot.RestartLSN}
+	if obs.FStop > lc {
+		obs.Warnings = append(obs.Warnings, fmt.Sprintf("identity_ahead: Debezium's slot is at %s, past its committed offset %s: the import re-delivers (%s, %s] and loses nothing, and going back to Debezium must wait until Conduit has durably delivered past %s", obs.FStop, lc, lc, obs.FStop, obs.FStop))
+	}
+	return obs, nil
+}

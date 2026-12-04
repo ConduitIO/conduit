@@ -28,8 +28,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/conduitio/conduit/pkg/foundation/cerrors"
-	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/jackc/pglogrepl"
 	"github.com/jackc/pgx/v5"
 	"github.com/matryer/is"
@@ -153,14 +151,6 @@ func (e *env) waitNoLock(slot string) bool {
 		time.Sleep(50 * time.Millisecond)
 	}
 	return false
-}
-
-func suggestion(err error) string {
-	var ce *conduiterr.ConduitError
-	if cerrors.As(err, &ce) {
-		return ce.Suggestion
-	}
-	return ""
 }
 
 func (e *env) lockSlots() []string {

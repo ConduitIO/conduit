@@ -334,3 +334,11 @@ func TestDisplay_NeutralisesUntrustedText(t *testing.T) {
 		is.True(!strings.ContainsRune(display("a"+string(r)+"b"), r))
 	}
 }
+
+func suggestion(err error) string {
+	var ce *conduiterr.ConduitError
+	if cerrors.As(err, &ce) {
+		return ce.Suggestion
+	}
+	return ""
+}

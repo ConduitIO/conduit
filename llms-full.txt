@@ -2420,7 +2420,7 @@ Author: Meroxa, Inc.
 | `sdk.schema.extract.key.enabled` | bool | true | no | Whether to extract and decode the record key with a schema. |  |
 | `sdk.schema.extract.payload.enabled` | bool | true | no | Whether to extract and decode the record payload with a schema. |  |
 
-## 3. Error codes (278)
+## 3. Error codes (282)
 
 | Reason | gRPC status | Description |
 | --- | --- | --- |
@@ -2560,9 +2560,12 @@ Author: Meroxa, Inc.
 | `migrate.kafka_connect.ambiguous_partition` | FailedPrecondition | CodeAmbiguousPartition: more than one source partition holds an offset for the connector and the config does not say which one is current. |
 | `migrate.kafka_connect.connector_running` | FailedPrecondition | CodeConnectorRunning: the connector is RUNNING, so the offset read is a moving target. A dry run reports it as a warning; a cutover refuses. |
 | `migrate.kafka_connect.cutover_required` | FailedPrecondition | CodeCutoverRequired: --import-offset without --dry-run. A pipeline that imports an offset needs the slot and the identity proof the cutover creates, and `--cutover` is not available in this version, so nothing is written rather than a pipeline whose offset nobody proved. |
+| `migrate.kafka_connect.cutover_timeout` | DeadlineExceeded | CodeCutoverTimeout: Debezium's committed lsn_commit, or its slot, did not pass Conduit's slot's start in time (an idle database commits nothing). Debezium is still running; nothing was stopped. |
+| `migrate.kafka_connect.identity_mismatch` | FailedPrecondition | CodeIdentityMismatch: the offset or the slot Debezium shows after the stop is not the stream Conduit's slot was proven against (Debezium's slot is gone or behind C, or lsn_commit is behind C). |
 | `migrate.kafka_connect.journal_invalid` | FailedPrecondition | CodeJournalInvalid: the journal cannot be read or does not match this cutover (another pipeline, another database, a format this version does not know). It is never repaired by guessing. |
 | `migrate.kafka_connect.lock_unavailable` | Unavailable | CodeLockUnavailable: the lock could not be taken for a reason other than "held" (no replication privilege, no free walsender or slot, a platform that rejects the command, a pooler). Fail closed: no lock, no cutover. |
 | `migrate.kafka_connect.offset_not_found` | NotFound | CodeOffsetNotFound: Kafka Connect holds no offset for the connector (never committed one, a tombstone, or the connector does not exist). Importing nothing would start the pipeline from the current WAL or a snapshot, so the command stops. |
+| `migrate.kafka_connect.offset_not_importable` | FailedPrecondition | CodeOffsetNotImportable: Debezium's offset, read after the stop, fails the connector's own offset checks. Debezium is stopped; the fix says how to go back or to start without the import. |
 | `migrate.kafka_connect.offsets_unreachable` | Unavailable | CodeOffsetsUnreachable: Kafka Connect or the offsets topic could not be read (network, authentication, Kafka below 3.5 for the REST endpoint). |
 | `migrate.kafka_connect.operation_in_progress` | FailedPrecondition | CodeOperationInProgress: another cutover holds the lock for this slot (a temporary replication slot named after it exists). |
 | `migrate.kafka_connect.postgres_unreachable` | Unavailable | CodePostgresUnreachable: the source database could not be read. |
@@ -2571,6 +2574,7 @@ Author: Meroxa, Inc.
 | `migrate.kafka_connect.slot_in_use` | FailedPrecondition | CodeSlotInUse: the journalled slot is streamed from by someone. |
 | `migrate.kafka_connect.slot_missing` | FailedPrecondition | CodeSlotMissing: the journal says Conduit's slot was created and it no longer exists. Before the stop nothing is lost: Debezium still runs. |
 | `migrate.kafka_connect.slot_unowned` | FailedPrecondition | CodeSlotUnowned: a slot with Conduit's name exists and no journal says this cutover created it, or it is not a slot the cutover may adopt. |
+| `migrate.kafka_connect.stop_timeout` | DeadlineExceeded | CodeStopTimeout: Kafka Connect did not finish stopping the connector in time. The cutover does not go on: Debezium may still be writing. |
 | `migrate.output_exists` | AlreadyExists | CodeOutputExists is raised when the output directory is not empty and overwriting was not requested. |
 | `migrate.output_unwritable` | Unavailable | CodeOutputUnwritable is raised when the output directory or a file in it cannot be written. |
 | `orchestrator.connector_has_processors_attached` | FailedPrecondition | CodeConnectorHasProcessorsAttached is raised when a connector cannot be deleted because it still has processors attached. |

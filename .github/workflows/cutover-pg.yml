@@ -1,6 +1,6 @@
 name: cutover-pg
 
-# Runs the Postgres tests of the Debezium cutover (pkg/kcmigrate/cutover,
+# Runs the Postgres and Debezium tests of the Debezium cutover (pkg/kcmigrate/cutover,
 # build tag cutover_pg) against a real Postgres 16 with wal_level=logical, the
 # Debezium image so pgoutput and decoderbufs are both there: the replication
 # slot locks, the journal's crash recovery with SIGKILL, slot creation blocked
@@ -18,6 +18,7 @@ on:
   pull_request:
     paths:
       - 'pkg/kcmigrate/cutover/**'
+      - 'pkg/kcmigrate/connectrest/**'
       - 'pkg/kcmigrate/codes.go'
       - 'go.mod'
       - 'go.sum'
@@ -79,3 +80,38 @@ jobs:
       - name: Remove the containers
         if: always()
         run: docker rm -f cutover-pg cutover-pg-small
+
+  cutover-debezium:
+    # The Debezium side (build tag cutover_dbz): a real Kafka Connect with
+    # Debezium 3.2 on Kafka 4.0, in a compose project of its own with ephemeral
+    # ports. Stop and resume of a connector, the final offset, the identity
+    # re-check and SIGKILL at random instants.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      COMPOSE_PROJECT: cutover-dbz-${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: 'go.mod'
+
+      - name: Start Postgres, Kafka and Kafka Connect with Debezium
+        run: docker compose -p "$COMPOSE_PROJECT" -f pkg/kcmigrate/cutover/testdata/docker-compose.yml up --quiet-pull -d --wait --wait-timeout 600 pg kafka connect
+
+      - name: Test (race detector on)
+        run: |
+          export CUTOVER_PG_URL="postgres://postgres:postgres@127.0.0.1:$(docker compose -p "$COMPOSE_PROJECT" -f pkg/kcmigrate/cutover/testdata/docker-compose.yml port pg 5432 | sed 's/.*://')/inventory"
+          export CUTOVER_CONNECT_URL="http://127.0.0.1:$(docker compose -p "$COMPOSE_PROJECT" -f pkg/kcmigrate/cutover/testdata/docker-compose.yml port connect 8083 | sed 's/.*://')"
+          go test -race -tags cutover_dbz -count=1 -timeout 25m -v ./pkg/kcmigrate/cutover/...
+
+      - name: Logs on failure
+        if: failure()
+        run: docker compose -p "$COMPOSE_PROJECT" -f pkg/kcmigrate/cutover/testdata/docker-compose.yml logs --no-color --tail 200 connect
+
+      - name: Remove the stack
+        if: always()
+        run: docker compose -p "$COMPOSE_PROJECT" -f pkg/kcmigrate/cutover/testdata/docker-compose.yml down --volumes --remove-orphans
+

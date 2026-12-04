@@ -22,10 +22,13 @@ connector-restore-no-overwrite
 connector-restore-no-store-write-in-txn
 connector-source-delete-hook-marks-instance
 cutover-adopt-exact
+cutover-identity-recheck
+cutover-no-two-writers
 cutover-pattern-standalone
 cutover-publication-identity
 cutover-slot-must-be-at-c
 cutover-slot-needs-journal
+cutover-wait-passes-c
 dlq-engine-fatal-code-degrades
 engine-fatal-code-classified
 funnel-ack-rejects-empty-position

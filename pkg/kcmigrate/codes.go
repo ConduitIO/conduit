@@ -197,4 +197,20 @@ var (
 	CodePublicationMismatch = conduiterr.Register("postgres.import.publication_mismatch", codes.FailedPrecondition)
 	CodePluginUnsupported   = conduiterr.Register("postgres.import.plugin_unsupported", codes.FailedPrecondition)
 	CodeTablesNotCapturedPG = conduiterr.Register("postgres.import.tables_not_captured", codes.FailedPrecondition)
+
+	// CodeStopTimeout: Kafka Connect did not finish stopping the connector in
+	// time. The cutover does not go on: Debezium may still be writing.
+	CodeStopTimeout = conduiterr.Register("migrate.kafka_connect.stop_timeout", codes.DeadlineExceeded)
+	// CodeCutoverTimeout: Debezium's committed lsn_commit, or its slot, did not
+	// pass Conduit's slot's start in time (an idle database commits nothing).
+	// Debezium is still running; nothing was stopped.
+	CodeCutoverTimeout = conduiterr.Register("migrate.kafka_connect.cutover_timeout", codes.DeadlineExceeded)
+	// CodeIdentityMismatch: the offset or the slot Debezium shows after the
+	// stop is not the stream Conduit's slot was proven against (Debezium's slot
+	// is gone or behind C, or lsn_commit is behind C).
+	CodeIdentityMismatch = conduiterr.Register("migrate.kafka_connect.identity_mismatch", codes.FailedPrecondition)
+	// CodeOffsetNotImportable: Debezium's offset, read after the stop, fails the
+	// connector's own offset checks. Debezium is stopped; the fix says how to
+	// go back or to start without the import.
+	CodeOffsetNotImportable = conduiterr.Register("migrate.kafka_connect.offset_not_importable", codes.FailedPrecondition)
 )

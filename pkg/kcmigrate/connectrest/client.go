@@ -1,0 +1,253 @@
+// Copyright © 2026 Meroxa, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Package connectrest is the small Kafka Connect REST client of `conduit
+// migrate kafka-connect --cutover`: the calls that stop a Debezium connector
+// and observe that it has stopped.
+//
+// It reads, stops and deletes; it never creates, updates, resumes or patches a
+// connector. Putting Debezium back is the operator's runbook, gated by
+// --check-rollback, so this client has no verb for it.
+//
+// # Invariants
+//
+// Invariant 3: "stopped" is established by observation, never assumed. Kafka
+// Connect 4.0.0 reports the connector STOPPED while its task is still RUNNING
+// for a moment after PUT /stop (observed against Debezium 3.2.4), so
+// [Client.WaitStopped] requires STOPPED and an empty task list before the
+// caller may read the final offset. A worker that does not answer, answers
+// with an unexpected shape or answers 5xx is an error, not "stopped".
+package connectrest
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"time"
+
+	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
+	"github.com/conduitio/conduit/pkg/kcmigrate"
+	"github.com/goccy/go-json"
+)
+
+// MaxBytes bounds every response.
+const MaxBytes = 8 << 20
+
+// Client talks to one Kafka Connect worker.
+type Client struct {
+	raw  string
+	base *url.URL
+	http *http.Client
+}
+
+// New returns a client for the worker at base (http or https). hc may be nil.
+func New(base string, hc *http.Client) (*Client, error) {
+	u, err := url.Parse(base)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, unreachable("--connect-url is not an http(s) URL", "pass the worker's REST URL, for example http://connect:8083")
+	}
+	if hc == nil {
+		hc = &http.Client{Timeout: 30 * time.Second}
+	}
+	return &Client{raw: base, base: u, http: hc}, nil
+}
+
+func unreachable(msg, fix string) error {
+	ce := conduiterr.New(kcmigrate.CodeOffsetsUnreachable, msg)
+	ce.Suggestion = fix
+	return ce
+}
+
+// URL is the worker URL as given, credentials included; never print it.
+func (c *Client) URL() string { return c.raw }
+
+// Redacted is the worker's URL without a password, for messages.
+func (c *Client) Redacted() string { return c.base.Redacted() }
+
+// do sends a request for /connectors/<name><suffix> (or the root when name is
+// empty) and returns the status and the bounded body. The name is escaped once:
+// Path holds the decoded name and RawPath the encoded one.
+func (c *Client) do(ctx context.Context, method, name, suffix string) (int, []byte, error) {
+	ref := *c.base
+	if name == "" {
+		ref.Path = c.base.Path + "/"
+		ref.RawPath = ""
+	} else {
+		ref.Path = c.base.Path + "/connectors/" + name + suffix
+		ref.RawPath = c.base.EscapedPath() + "/connectors/" + url.PathEscape(name) + suffix
+	}
+	req, err := http.NewRequestWithContext(ctx, method, ref.String(), nil)
+	if err != nil {
+		return 0, nil, err
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return 0, nil, err // net/http strips a URL password from its errors
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, MaxBytes+1))
+	if err != nil {
+		return 0, nil, err
+	}
+	if len(b) > MaxBytes {
+		return 0, nil, cerrors.New("response larger than 8 MiB")
+	}
+	return resp.StatusCode, b, nil
+}
+
+func (c *Client) fail(op string, err error) error {
+	return unreachable(fmt.Sprintf("Kafka Connect %s: %v", op, err), "check --connect-url and that the worker is up")
+}
+
+func (c *Client) unexpected(op string, code int) error {
+	return unreachable(fmt.Sprintf("Kafka Connect %s answered HTTP %d", op, code), "check the worker's log")
+}
+
+// Version returns the worker's Kafka version (GET /).
+func (c *Client) Version(ctx context.Context) (string, error) {
+	code, b, err := c.do(ctx, http.MethodGet, "", "")
+	if err != nil {
+		return "", c.fail("version", err)
+	}
+	if code != http.StatusOK {
+		return "", c.unexpected("version", code)
+	}
+	var v struct {
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal(b, &v); err != nil || v.Version == "" {
+		return "", unreachable("the worker's root answer has no version", "check that --connect-url is a Kafka Connect worker")
+	}
+	return v.Version, nil
+}
+
+// Task is one task of a connector.
+type Task struct {
+	ID    int    `json:"id"`
+	State string `json:"state"`
+}
+
+// Status is GET /connectors/<name>/status.
+type Status struct {
+	State string
+	Tasks []Task
+}
+
+// Status returns the connector's status. A connector the worker does not know
+// is (Status{}, false, nil).
+func (c *Client) Status(ctx context.Context, name string) (Status, bool, error) {
+	code, b, err := c.do(ctx, http.MethodGet, name, "/status")
+	if err != nil {
+		return Status{}, false, c.fail("status", err)
+	}
+	switch code {
+	case http.StatusOK:
+	case http.StatusNotFound:
+		return Status{}, false, nil
+	default:
+		return Status{}, false, c.unexpected("status", code)
+	}
+	var s struct {
+		Connector struct {
+			State string `json:"state"`
+		} `json:"connector"`
+		Tasks []Task `json:"tasks"`
+	}
+	if err := json.Unmarshal(b, &s); err != nil || s.Connector.State == "" {
+		return Status{}, false, unreachable("the connector's status has a shape this command does not read", "check that --connect-url is a Kafka Connect worker")
+	}
+	return Status{State: s.Connector.State, Tasks: s.Tasks}, true, nil
+}
+
+// Config returns the connector's config as the worker holds it. Secrets are
+// returned in clear by Kafka Connect 4.0.0, so the caller redacts before it
+// stores or prints any of it.
+func (c *Client) Config(ctx context.Context, name string) (map[string]string, error) {
+	code, b, err := c.do(ctx, http.MethodGet, name, "/config")
+	if err != nil {
+		return nil, c.fail("config", err)
+	}
+	if code != http.StatusOK {
+		return nil, c.unexpected("config", code)
+	}
+	var m map[string]string
+	dec := json.NewDecoder(bytes.NewReader(b))
+	if err := dec.Decode(&m); err != nil {
+		return nil, unreachable("the connector's config has a shape this command does not read", "check that --connect-url is a Kafka Connect worker")
+	}
+	return m, nil
+}
+
+// Stop sends PUT /connectors/<name>/stop (Kafka 3.5+). It does not wait: the
+// call returns 204 before the task has stopped. A missing connector is an
+// error here (it was there a moment ago).
+func (c *Client) Stop(ctx context.Context, name string) error {
+	code, _, err := c.do(ctx, http.MethodPut, name, "/stop")
+	if err != nil {
+		return c.fail("stop", err)
+	}
+	switch code {
+	case http.StatusNoContent, http.StatusAccepted, http.StatusOK:
+		return nil
+	case http.StatusNotFound:
+		return unreachable(fmt.Sprintf("Kafka Connect has no connector %q to stop", name), "check the connector name")
+	default:
+		return c.unexpected("stop", code)
+	}
+}
+
+// Delete sends DELETE /connectors/<name>, the stop of a worker older than Kafka
+// 3.5. A connector that is already gone counts as deleted.
+func (c *Client) Delete(ctx context.Context, name string) error {
+	code, _, err := c.do(ctx, http.MethodDelete, name, "")
+	if err != nil {
+		return c.fail("delete", err)
+	}
+	switch code {
+	case http.StatusNoContent, http.StatusOK, http.StatusNotFound:
+		return nil
+	default:
+		return c.unexpected("delete", code)
+	}
+}
+
+// WaitStopped polls until the connector is STOPPED and has no task (or, after
+// a delete, until the worker no longer knows it). A connector that is RUNNING
+// again, or still has a task after the timeout, is an error.
+func (c *Client) WaitStopped(ctx context.Context, name string, deleted bool, timeout, every time.Duration) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	for {
+		st, found, err := c.Status(ctx, name)
+		switch {
+		case err != nil && ctx.Err() == nil:
+			return err
+		case err == nil && deleted && !found:
+			return nil
+		case err == nil && !deleted && found && st.State == "STOPPED" && len(st.Tasks) == 0:
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			ce := conduiterr.New(kcmigrate.CodeStopTimeout, fmt.Sprintf("Kafka Connect did not finish stopping %q within %s (state %s, %d tasks)", name, timeout, st.State, len(st.Tasks)))
+			ce.Suggestion = "Debezium may still be writing. Check the worker's log; do not continue until the connector is STOPPED with no tasks, then re-run --cutover, which finishes the stop"
+			return ce
+		case <-time.After(every):
+		}
+	}
+}

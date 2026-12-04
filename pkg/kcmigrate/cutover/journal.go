@@ -90,11 +90,39 @@ type JournalPostgres struct {
 	Timeline         int32  `json:"timeline"`
 }
 
-// JournalDebezium names the connector and its slot.
+// JournalDebezium names the connector and its slot, and what the cutover
+// observed of it. StopMethod is "stop" (Kafka 3.5+) or "delete", recorded at
+// stopping. FlushAtWait is Debezium's slot's confirmed_flush_lsn when the wait
+// ended (the identity proof, at least C). Config is the connector's config as
+// saved before the stop, secrets redacted. Stop is what was observed once it
+// had stopped.
 type JournalDebezium struct {
-	Connector       string `json:"connector"`
-	SlotName        string `json:"slotName"`
-	PublicationName string `json:"publicationName"`
+	Connector       string          `json:"connector"`
+	SlotName        string          `json:"slotName"`
+	PublicationName string          `json:"publicationName"`
+	ConnectURL      string          `json:"connectUrl,omitempty"`
+	StopMethod      string          `json:"stopMethod,omitempty"`
+	FlushAtWait     string          `json:"flushAtWait,omitempty"`
+	Config          *JournalConfig  `json:"debeziumConfig,omitempty"`
+	Stop            *JournalStopped `json:"stopped,omitempty"`
+}
+
+// JournalConfig is the saved Debezium connector config, the body POST
+// /connectors takes. Redacted says secret-typed values were replaced by
+// "<redacted>". The CLI never resubmits it: it is the runbook's record.
+type JournalConfig struct {
+	Name     string            `json:"name"`
+	Config   map[string]string `json:"config"`
+	Redacted bool              `json:"redacted"`
+}
+
+// JournalStopped is what was observed after Debezium stopped: the final
+// offset O (unchanged), and Debezium's slot's confirmed_flush_lsn (F_stop) and
+// restart_lsn (R_stop) at that point.
+type JournalStopped struct {
+	Offset json.RawMessage `json:"offset"`
+	FStop  string          `json:"fStop"`
+	RStop  string          `json:"rStop"`
 }
 
 // JournalSlot is Conduit's slot. CreatingPID and CreatingBackendStart are

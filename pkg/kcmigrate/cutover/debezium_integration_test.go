@@ -1,0 +1,562 @@
+//go:build cutover_dbz
+
+// Copyright © 2026 Meroxa, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package cutover
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math/rand/v2"
+	"net/http"
+	"os"
+	"os/exec"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/conduitio/conduit-connector-postgres/source/dbzoffset"
+	"github.com/conduitio/conduit/pkg/kcmigrate/connectrest"
+	"github.com/jackc/pgx/v5"
+	"github.com/matryer/is"
+)
+
+// These tests run against a real Postgres and a real Kafka Connect with
+// Debezium (testdata/docker-compose.yml, or any stack with Debezium 2.7 or
+// later). A missing variable is a failure, never a skip.
+//
+//	CUTOVER_PG_URL=postgres://postgres:postgres@127.0.0.1:<port>/inventory
+//	CUTOVER_CONNECT_URL=http://127.0.0.1:<port>
+//	go test -tags cutover_dbz ./pkg/kcmigrate/cutover
+func dbzURLs(t testing.TB) (pg, connect string) {
+	t.Helper()
+	pg, connect = os.Getenv("CUTOVER_PG_URL"), os.Getenv("CUTOVER_CONNECT_URL")
+	if pg == "" || connect == "" {
+		t.Fatal("INFRA: CUTOVER_PG_URL and CUTOVER_CONNECT_URL must be set (see testdata/docker-compose.yml)")
+	}
+	return pg, connect
+}
+
+type denv struct {
+	t       *testing.T
+	admin   *pgx.Conn
+	connect *connectrest.Client
+	url     string
+	curl    string
+	id      string
+	dir     string
+	version int
+	table   string
+	p       Params
+	cancel  context.CancelFunc
+}
+
+func newDenv(t *testing.T) *denv {
+	t.Helper()
+	ctx := context.Background()
+	pgu, cu := dbzURLs(t)
+	admin, err := pgx.Connect(ctx, pgu)
+	if err != nil {
+		t.Fatalf("INFRA: %v", err)
+	}
+	cl, err := connectrest.New(cu, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &denv{t: t, admin: admin, connect: cl, url: pgu, curl: cu, dir: t.TempDir()}
+	e.id = fmt.Sprintf("d%d", time.Now().UnixNano()%1_000_000_000)
+	e.table = e.id + "_orders"
+	if err := admin.QueryRow(ctx, "SELECT current_setting('server_version_num')::int").Scan(&e.version); err != nil {
+		t.Fatal(err)
+	}
+	e.exec("CREATE TABLE " + e.table + " (id serial primary key, v text)")
+
+	cfg := map[string]string{
+		"connector.class":   "io.debezium.connector.postgresql.PostgresConnector",
+		"database.hostname": "pg", "database.port": "5432", "database.user": "postgres", "database.password": "postgres",
+		"database.dbname": "inventory", "topic.prefix": e.id, "plugin.name": "pgoutput",
+		"slot.name": e.id + "_dbz", "publication.name": e.id + "_dbzpub", "publication.autocreate.mode": "filtered",
+		"table.include.list": "public." + e.table, "snapshot.mode": "never", "tasks.max": "1",
+	}
+	e.post("/connectors", map[string]any{"name": e.id, "config": cfg}, http.StatusCreated)
+	t.Cleanup(e.cleanup)
+	e.waitRunning()
+
+	e.p = Params{
+		Pipeline: "p-" + e.id, Connector: e.id, PGURL: pgu, JournalDir: e.dir,
+		DebeziumSlot: e.id + "_dbz", DebeziumPlugin: "pgoutput",
+		ConduitSlot: e.id + "_cdc", ConduitPublication: e.id + "_pub",
+		Tables: []Table{{"public", e.table}}, SlotCreateTimeout: 30 * time.Second,
+	}
+	// Two committed transactions, so Debezium has an offset with lsn_commit.
+	e.insert(1)
+	time.Sleep(300 * time.Millisecond)
+	e.insert(1)
+	e.waitLc()
+	return e
+}
+
+func (e *denv) exec(sql string, args ...any) {
+	e.t.Helper()
+	if _, err := e.admin.Exec(context.Background(), sql, args...); err != nil {
+		e.t.Fatalf("%s: %v", sql, err)
+	}
+}
+
+func (e *denv) insert(n int) {
+	e.t.Helper()
+	for i := 0; i < n; i++ {
+		e.exec("INSERT INTO " + e.table + " (v) VALUES ('x')")
+	}
+}
+
+func (e *denv) post(path string, body any, want int) {
+	e.t.Helper()
+	b, _ := json.Marshal(body)
+	resp, err := http.Post(e.curl+path, "application/json", bytes.NewReader(b))
+	if err != nil {
+		e.t.Fatalf("INFRA: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != want {
+		raw, _ := io.ReadAll(resp.Body)
+		e.t.Fatalf("POST %s: %d %s", path, resp.StatusCode, raw)
+	}
+}
+
+func (e *denv) waitRunning() {
+	e.t.Helper()
+	deadline := time.Now().Add(60 * time.Second)
+	for time.Now().Before(deadline) {
+		st, found, err := e.connect.Status(context.Background(), e.id)
+		if err == nil && found && st.State == "RUNNING" && len(st.Tasks) == 1 && st.Tasks[0].State == "RUNNING" {
+			if s, _ := ReadSlot(context.Background(), e.admin, e.version, e.id+"_dbz"); s != nil && s.Active {
+				return
+			}
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	e.t.Fatal("the Debezium connector did not reach RUNNING with an active slot")
+}
+
+// waitLc waits for Debezium to commit an offset with lsn_commit and sets
+// Params.LSNCommit from it, as the command does from its first read.
+func (e *denv) waitLc() {
+	e.t.Helper()
+	d := DebeziumParams{Connect: e.connect, Server: e.id}
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		if lc, err := currentLc(context.Background(), d, e.id); err == nil && lc != nil {
+			e.p.LSNCommit = *lc
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	e.t.Fatal("Debezium committed no offset with lsn_commit")
+}
+
+func (e *denv) cleanup() {
+	ctx := context.Background()
+	_ = e.connect.Delete(ctx, e.id)
+	for _, s := range []string{e.p.ConduitSlot, e.id + "_dbz"} {
+		for i := 0; i < 100; i++ {
+			if _, err := e.admin.Exec(ctx, "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = $1", s); err == nil {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+	_, _ = e.admin.Exec(ctx, "DROP PUBLICATION IF EXISTS "+e.id+"_pub")
+	_, _ = e.admin.Exec(ctx, "DROP PUBLICATION IF EXISTS "+e.id+"_dbzpub")
+	_, _ = e.admin.Exec(ctx, "DROP TABLE IF EXISTS "+e.table)
+	_ = e.admin.Close(ctx)
+}
+
+// commits writes a row every 100 ms until stopped, so Debezium keeps
+// committing offsets.
+func (e *denv) commits() (stop func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c, err := pgx.Connect(ctx, e.url)
+		if err != nil {
+			return
+		}
+		defer c.Close(context.Background())
+		for ctx.Err() == nil {
+			_, _ = c.Exec(ctx, "INSERT INTO "+e.table+" (v) VALUES ('w')")
+			time.Sleep(100 * time.Millisecond)
+		}
+	}()
+	return func() { cancel(); <-done }
+}
+
+func (e *denv) dparams() DebeziumParams {
+	return DebeziumParams{
+		Connect: e.connect, Server: e.id, StopConnector: true,
+		WaitTimeout: 30 * time.Second, StopTimeout: 30 * time.Second, Poll: 200 * time.Millisecond,
+	}
+}
+
+func (e *denv) mustPrepare() *Prepared {
+	e.t.Helper()
+	p, err := Prepare(context.Background(), e.p)
+	if err != nil {
+		e.t.Fatalf("Prepare: %v", err)
+	}
+	return p
+}
+
+func (e *denv) status() connectrest.Status {
+	e.t.Helper()
+	st, found, err := e.connect.Status(context.Background(), e.id)
+	if err != nil || !found {
+		e.t.Fatalf("status: %v %v", found, err)
+	}
+	return st
+}
+
+// The whole Debezium side, against a real Debezium: wait until its committed
+// offset and its slot pass C, save the config, stop it, observe it.
+func TestContinue_Flow(t *testing.T) {
+	e := newDenv(t)
+	is := is.New(t)
+	ctx := context.Background()
+	stop := e.commits()
+	defer stop()
+
+	p := e.mustPrepare()
+	defer p.Close(ctx)
+	obs, err := p.Continue(ctx, e.dparams())
+	is.NoErr(err)
+	stop()
+
+	is.True(obs.Lc >= p.C)
+	is.True(obs.FStop >= p.C)
+	is.True(obs.FlushAtWait >= p.C)
+	st := e.status()
+	is.Equal(st.State, "STOPPED")
+	is.Equal(len(st.Tasks), 0) // observed stopped: no task left
+
+	// Debezium's slot is inactive, and the final offset parses with the
+	// connector's own code and has Lc = obs.Lc.
+	s, err := ReadSlot(ctx, e.admin, e.version, e.id+"_dbz")
+	is.NoErr(err)
+	is.True(s != nil && !s.Active)
+	off, err := dbzoffset.ParseOffset(obs.Offset)
+	is.NoErr(err)
+	is.Equal(off.LSNCommit, obs.Lc)
+
+	// The journal: stopped, the config redacted, the method recorded.
+	j, err := ReadJournal(e.dir, e.p.Pipeline)
+	is.NoErr(err)
+	is.Equal(j.Step, StepStopped)
+	is.Equal(j.Debezium.StopMethod, "stop")
+	is.True(j.Debezium.Config != nil && j.Debezium.Config.Redacted)
+	is.Equal(j.Debezium.Config.Config["database.password"], "<redacted>")
+	is.Equal(j.Debezium.Config.Config["database.user"], "postgres")
+	is.Equal(j.Debezium.Stop.FStop, obs.FStop.String())
+
+	// A re-run past stopped only reports, and refuses nothing.
+	p.Close(ctx)
+	p2 := e.mustPrepare()
+	defer p2.Close(ctx)
+	obs2, err := p2.Continue(ctx, e.dparams())
+	is.NoErr(err)
+	is.Equal(obs2.FStop, obs.FStop)
+	is.Equal(obs2.Lc, obs.Lc)
+}
+
+// An idle database commits nothing: the wait times out with cutover_timeout,
+// Debezium is untouched and still running, and once it commits again the re-run
+// continues from the journal.
+func TestContinue_IdleTimeout_ThenResumes(t *testing.T) {
+	e := newDenv(t)
+	is := is.New(t)
+	ctx := context.Background()
+	p := e.mustPrepare()
+	d := e.dparams()
+	d.WaitTimeout = 2 * time.Second
+	_, err := p.Continue(ctx, d)
+	is.Equal(reason(err), "migrate.kafka_connect.cutover_timeout")
+	is.True(strings.Contains(suggestion(err), "nothing was stopped"))
+	is.Equal(e.status().State, "RUNNING") // Debezium was not touched
+	j, err := ReadJournal(e.dir, e.p.Pipeline)
+	is.NoErr(err)
+	is.Equal(j.Step, StepWaiting)
+	p.Close(ctx)
+
+	// Two separate transactions, as the fix text says, then the re-run.
+	e.insert(1)
+	time.Sleep(300 * time.Millisecond)
+	e.insert(1)
+	p2 := e.mustPrepare()
+	defer p2.Close(ctx)
+	d.WaitTimeout = 30 * time.Second
+	obs, err := p2.Continue(ctx, d)
+	is.NoErr(err)
+	is.True(obs.Lc >= p2.C)
+	is.Equal(e.status().State, "STOPPED")
+}
+
+// Without --stop-connector the cutover never stops Debezium: a running
+// connector is connector_running, left running, and the journal is resumable.
+func TestContinue_WithoutStopConnector_RefusesARunningConnector(t *testing.T) {
+	e := newDenv(t)
+	is := is.New(t)
+	ctx := context.Background()
+	stop := e.commits()
+	defer stop()
+	p := e.mustPrepare()
+	defer p.Close(ctx)
+	d := e.dparams()
+	d.StopConnector = false
+	_, err := p.Continue(ctx, d)
+	is.Equal(reason(err), "migrate.kafka_connect.connector_running")
+	stop()
+	is.Equal(e.status().State, "RUNNING") // not stopped behind the operator's back
+	j, _ := ReadJournal(e.dir, e.p.Pipeline)
+	is.Equal(j.Step, StepStopping)
+
+	// The operator stops it; the re-run observes. The stop is asynchronous: an
+	// immediate status read can still say RUNNING, so wait for it as the CLI does.
+	is.NoErr(e.connect.Stop(ctx, e.id))
+	is.NoErr(e.connect.WaitStopped(ctx, e.id, false, 30*time.Second, 100*time.Millisecond))
+	obs, err := p.Continue(ctx, d)
+	is.NoErr(err)
+	is.True(obs.FStop >= p.C)
+}
+
+// A connector someone resumed after the stop is refused: never two writers.
+func TestContinue_RestartedAfterStop_Refused(t *testing.T) {
+	e := newDenv(t)
+	is := is.New(t)
+	ctx := context.Background()
+	stop := e.commits()
+	p := e.mustPrepare()
+	_, err := p.Continue(ctx, e.dparams())
+	stop()
+	is.NoErr(err)
+	p.Close(ctx)
+
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPut, e.curl+"/connectors/"+e.id+"/resume", nil)
+	resp, err := http.DefaultClient.Do(req)
+	is.NoErr(err)
+	resp.Body.Close()
+
+	p2 := e.mustPrepare()
+	defer p2.Close(ctx)
+	_, err = p2.Continue(ctx, e.dparams())
+	is.Equal(reason(err), "migrate.kafka_connect.connector_running")
+}
+
+// The journal says stopping and the connector is STOPPED (the CLI died after
+// the stop call): the re-run observes, it does not stop again. With the
+// connector still RUNNING (the CLI died before the call): it stops it.
+func TestContinue_ResumesAtStopping(t *testing.T) {
+	for _, alreadyStopped := range []bool{true, false} {
+		t.Run(fmt.Sprintf("already stopped=%v", alreadyStopped), func(t *testing.T) {
+			e := newDenv(t)
+			is := is.New(t)
+			ctx := context.Background()
+			stop := e.commits()
+			defer stop()
+			p := e.mustPrepare()
+			_, err := p.Continue(ctx, e.dparams())
+			is.NoErr(err)
+			stop()
+			c := p.C
+			j := *p.Journal
+			p.Close(ctx)
+
+			// Rewind to what a kill between the journal write and the observation leaves.
+			j.Step, j.Debezium.Stop = StepStopping, nil
+			is.NoErr(j.Write(e.dir))
+			if !alreadyStopped {
+				req, _ := http.NewRequestWithContext(ctx, http.MethodPut, e.curl+"/connectors/"+e.id+"/resume", nil)
+				resp, err := http.DefaultClient.Do(req)
+				is.NoErr(err)
+				resp.Body.Close()
+				e.waitRunning()
+			}
+			p2 := e.mustPrepare()
+			defer p2.Close(ctx)
+			obs, err := p2.Continue(ctx, e.dparams())
+			is.NoErr(err)
+			is.Equal(p2.C, c)
+			is.True(obs.FStop >= c)
+			is.Equal(e.status().State, "STOPPED")
+			j2, err := ReadJournal(e.dir, e.p.Pipeline)
+			is.NoErr(err)
+			is.Equal(j2.Step, StepStopped)
+		})
+	}
+}
+
+// TestHelperContinue is the child of the crash test.
+func TestHelperContinue(t *testing.T) {
+	raw := os.Getenv("CUTOVER_CHILD_PARAMS")
+	if raw == "" {
+		t.Skip("helper process")
+	}
+	var in struct {
+		P Params
+		D string
+	}
+	if err := json.Unmarshal([]byte(raw), &in); err != nil {
+		t.Fatal(err)
+	}
+	cl, err := connectrest.New(in.D, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	p, err := Prepare(ctx, in.P)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "child Prepare:", err)
+		os.Exit(3)
+	}
+	if _, err := p.Continue(ctx, DebeziumParams{Connect: cl, Server: in.P.Connector, StopConnector: true, WaitTimeout: 30 * time.Second, StopTimeout: 30 * time.Second, Poll: 100 * time.Millisecond}); err != nil {
+		fmt.Fprintln(os.Stderr, "child Continue:", err)
+		os.Exit(4)
+	}
+	time.Sleep(time.Minute)
+}
+
+// SIGKILL at a random instant of Prepare and Continue, then run to completion:
+// whatever the kill interrupted, the re-run ends with Debezium stopped, one
+// Conduit slot, the same C the first run journalled, and a journal at stopped.
+func TestContinue_KillMinus9_AtRandomInstants(t *testing.T) {
+	rounds := 12
+	if testing.Short() {
+		rounds = 3
+	}
+	rng := rand.New(rand.NewPCG(7, 11))
+	for i := 0; i < rounds; i++ {
+		delay := time.Duration(300+rng.IntN(4200)) * time.Millisecond
+		t.Run(fmt.Sprintf("round %d kill after %s", i, delay.Round(time.Millisecond)), func(t *testing.T) {
+			e := newDenv(t)
+			is := is.New(t)
+			ctx := context.Background()
+			stop := e.commits()
+			defer stop()
+
+			raw, _ := json.Marshal(map[string]any{"P": e.p, "D": e.curl})
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestHelperContinue$")
+			cmd.Env = append(os.Environ(), "CUTOVER_CHILD_PARAMS="+string(raw))
+			is.NoErr(cmd.Start())
+			time.Sleep(delay)
+			is.NoErr(cmd.Process.Signal(syscall.SIGKILL))
+			_ = cmd.Wait()
+
+			j1, err := ReadJournal(e.dir, e.p.Pipeline)
+			is.NoErr(err) // never a torn journal
+			var killedAt Step
+			if j1 != nil {
+				killedAt = j1.Step
+			}
+
+			// Run to completion; a lock the dead session still holds clears as
+			// Postgres notices its client is gone.
+			var p *Prepared
+			var obs *Observed
+			deadline := time.Now().Add(60 * time.Second)
+			for time.Now().Before(deadline) {
+				if p, err = Prepare(ctx, e.p); err == nil {
+					if obs, err = p.Continue(ctx, e.dparams()); err == nil {
+						break
+					}
+					p.Close(ctx)
+				}
+				time.Sleep(300 * time.Millisecond)
+			}
+			is.NoErr(err)
+			defer p.Close(ctx)
+			stop()
+
+			t.Logf("killed with the journal at %q", killedAt)
+			j2, err := ReadJournal(e.dir, e.p.Pipeline)
+			is.NoErr(err)
+			is.Equal(j2.Step, StepStopped)
+			if j1 != nil && j1.Slot.ConsistentPoint != "" {
+				is.Equal(j2.Slot.ConsistentPoint, j1.Slot.ConsistentPoint) // C never changes once journalled
+			}
+			var n int
+			is.NoErr(e.admin.QueryRow(ctx, "SELECT count(*) FROM pg_replication_slots WHERE slot_name = $1", e.p.ConduitSlot).Scan(&n))
+			is.Equal(n, 1)
+			st := e.status()
+			is.Equal(st.State, "STOPPED")
+			is.Equal(len(st.Tasks), 0)
+			is.True(obs.Lc >= p.C && obs.FStop >= p.C)
+		})
+	}
+}
+
+// The REST client against a real worker: a connector name that needs escaping,
+// a missing connector, the version, the config.
+func TestConnectrest_RealWorker(t *testing.T) {
+	_, cu := dbzURLs(t)
+	is := is.New(t)
+	ctx := context.Background()
+	cl, err := connectrest.New(cu, nil)
+	is.NoErr(err)
+
+	v, err := cl.Version(ctx)
+	is.NoErr(err)
+	is.True(v != "")
+	t.Logf("Kafka Connect %s: stop method %s", v, StopMethodFor(v))
+
+	_, found, err := cl.Status(ctx, "no such connector")
+	is.NoErr(err)
+	is.True(!found)
+	is.NoErr(cl.Delete(ctx, "no such connector")) // already gone counts as deleted
+	is.True(cl.Stop(ctx, "no such connector") != nil)
+
+	// A name with a space and a slash-free symbol: created, read, stopped, deleted.
+	name := fmt.Sprintf("my conn %d", time.Now().UnixNano()%1_000_000)
+	body := map[string]any{"name": name, "config": map[string]string{
+		"connector.class": "org.apache.kafka.connect.mirror.MirrorHeartbeatConnector", "tasks.max": "1",
+		"source.cluster.alias": "a", "target.cluster.alias": "b", "source.cluster.bootstrap.servers": "kafka:9092", "target.cluster.bootstrap.servers": "kafka:9092",
+	}}
+	b, _ := json.Marshal(body)
+	resp, err := http.Post(cu+"/connectors", "application/json", bytes.NewReader(b))
+	is.NoErr(err)
+	resp.Body.Close()
+	is.True(resp.StatusCode == http.StatusCreated || resp.StatusCode == http.StatusConflict)
+	defer func() { _ = cl.Delete(ctx, name) }()
+
+	// A created connector's status is not visible at once (observed: an
+	// immediate GET can be 404), so poll.
+	var st connectrest.Status
+	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
+		if st, found, err = cl.Status(ctx, name); err != nil || found {
+			break
+		}
+	}
+	is.NoErr(err)
+	is.True(found && st.State != "")
+	cfg, err := cl.Config(ctx, name)
+	is.NoErr(err)
+	is.Equal(cfg["tasks.max"], "1")
+	is.NoErr(cl.Stop(ctx, name))
+	is.NoErr(cl.WaitStopped(ctx, name, false, 30*time.Second, 200*time.Millisecond))
+	is.NoErr(cl.Delete(ctx, name))
+	is.NoErr(cl.WaitStopped(ctx, name, true, 30*time.Second, 200*time.Millisecond))
+}
