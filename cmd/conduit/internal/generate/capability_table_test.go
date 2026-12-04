@@ -99,8 +99,8 @@ func TestSemanticVerdict_EmbedRequest(t *testing.T) {
 		"          servers: \"localhost:9092\"\n          topics: \"docs\"\n", 1)
 
 	with := base + "    processors:\n      - id: embed\n        plugin: \"standalone:ai.embed\"\n"
-	is.True(semanticVerdict(context.Background(), prompt, intent, with).Match)
-	is.True(!semanticVerdict(context.Background(), prompt, intent, base).Match)
+	is.True(semanticVerdict(context.Background(), prompt, intent, with, false).Match)
+	is.True(!semanticVerdict(context.Background(), prompt, intent, base, false).Match)
 }
 
 // The retry names every processor that satisfies a capability, the
