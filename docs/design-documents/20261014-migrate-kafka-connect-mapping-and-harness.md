@@ -1328,14 +1328,14 @@ each is added to the named table when its rule file lands:
 The MCP tools still never accept gaps. Verdict: needs amendment.
 
 **3. JDBC sink, Postgres destination: dotted table names (needs amendment, blocking for the main use case).** The
-`table.name.format` row says `${topic}` is `translated` for `postgres`. The Postgres destination quotes the table
-as a single identifier (`conduit-connector-postgres` `destination.go:1608-1609`, `pgx.Identifier{name}.Sanitize()`),
-and the source does not accept schema-qualified names (issue `conduit-connector-postgres#277`, open, which
-#3353 handled for Debezium with the `pg-tables` emit kind, `pkg/kcmigrate/emit/kinds.go:47,567-670`). The Kafka
-source sets `opencdc.collection` to the topic name verbatim (`conduit-connector-kafka` `source.go:184`). A topic
-such as `server.public.orders`, the normal Debezium name, therefore writes to a table literally named
-`server.public.orders`, not to schema `public`. How Kafka Connect splits such a name is UNVERIFIED (not run, docs
-not fetched). Amendment, replacing the `table.name.format` row for `postgres`:
+`table.name.format` row says `${topic}` is `translated` for `postgres`. The Postgres destination quotes the table as a
+single identifier (`conduit-connector-postgres` `destination.go:1608-1609`, `pgx.Identifier{name}.Sanitize()`), and the
+source does not accept schema-qualified names (issue `conduit-connector-postgres#277`, open, which #3353 handled for
+Debezium with the `pg-tables` emit kind, `pkg/kcmigrate/emit/kinds.go:47,567-670`). The Kafka source sets
+`opencdc.collection` to the topic name verbatim (`conduit-connector-kafka` `source.go:184`). A topic such as
+`server.public.orders`, the normal Debezium name, therefore writes to a table literally named `server.public.orders`,
+not to schema `public`. How Kafka Connect splits such a name is UNVERIFIED (not run, docs not fetched). Amendment,
+replacing the `table.name.format` row for `postgres`:
 
 | Upstream key | Status | Conduit | Notes |
 | --- | --- | --- | --- |
@@ -1394,18 +1394,19 @@ bad document can degrade a pipeline early. Amendment, replacing both rows:
 | `behavior.on.malformed.documents` | `fail` T; `warn`, `ignore`: A! with `kc.target_capability_missing` | none | Reason: a rejected item sends the rest of its batch to the DLQ too. Unblocks to `A` when the connector nacks per item |
 | `drop.invalid.message` | `false` T; `true` A! with the same note | none | Same |
 
-With the default DLQ (window 1, threshold 0) a rejected item stops the pipeline: a nack at threshold 0 is returned
-as a recoverable error unless its code is on the engine-fatal list, which holds only `processor.panic`
-(`pkg/lifecycle/enginefatal/enginefatal.go`, #3486), so `Recovering` replays the same batch. #3521 (merged) adds an always-on per-source no-progress tracker
-(`pkg/lifecycle/recoverytrack/tracker.go`, both engines) behind `pipelines.error-recovery.max-same-record-retries`
-(`pkg/conduit/config.go:387-392`). The default is -1 (off), so the replay described here is unchanged unless an
-operator sets K >= 1; 0 and values below -1 are refused at startup (`config.go:799-800`). With K >= 1 the (K+1)-th
-counted recovery degrades the pipeline with `pipeline.record_recovery_exhausted`, without acking or dropping. At
--1 the only change is reporting (the Recovering status shows source, position hash and count; metric
-`conduit_pipeline_recoveries_total` has cause `nack_no_progress|nack|other`). The default moves to 10 in a future
-release, two minor versions after introduction at the earliest, which would turn this replay loop into a coded
-stop; that is better for the rejected-item case and needs no row change. Per-item nack in the
-connector is a Tier 1 change in another repository and is not part of this lane's estimate.
+With the default DLQ (window 1, threshold 0) a rejected item stops the pipeline: a nack at threshold 0 is returned as a
+recoverable error unless its code is on the engine-fatal list, which holds only `processor.panic`
+(`pkg/lifecycle/enginefatal/enginefatal.go`, #3486), so `Recovering` replays the same batch. #3521 (merged) adds an
+always-on per-source no-progress tracker (`pkg/lifecycle/recoverytrack/tracker.go`, both engines) behind
+`pipelines.error-recovery.max-same-record-retries` (`pkg/conduit/config.go:387-392`). The default is -1 (off), so the
+replay described here is unchanged unless an operator sets K >= 1; 0 and values below -1 are refused at startup
+(`config.go:799-800`). With K >= 1 the (K+1)-th counted recovery degrades the pipeline with
+`pipeline.record_recovery_exhausted`, without acking or dropping. At -1 the only change is reporting (the Recovering
+status shows source, position hash and count; metric `conduit_pipeline_recoveries_total` has cause
+`nack_no_progress|nack|other`). The default moves to 10 in a future release, two minor versions after introduction at
+the earliest, which would turn this replay loop into a coded stop; that is better for the rejected-item case and needs
+no row change. Per-item nack in the connector is a Tier 1 change in another repository and is not part of this lane's
+estimate.
 
 **9. Elasticsearch sink: null values, ids, OpenSearch (holds).** `behavior.on.null.values` stays `A!`: the Kafka
 source emits every record as a create (`NewRecordCreate`, `conduit-connector-kafka` `source.go:204`) and never as a
@@ -1417,12 +1418,12 @@ elasticsearch/v5..v8/client.go`), so `write.method` as written is right. A 404 c
 accepts 5, 6, 7 or 8 (`destination/config.go`), so the Aiven class stays `kc.connector_class_unsupported`. New
 destination settings exist that the table could mention but need no row: `APIKey`, `serviceToken`, `cloudID`.
 
-**10. Certification and harness (holds).** `tests/migrate/corpus/certification.yaml` lists `builtin:postgres
->=0.16.0`, `mysql >=0.5.0`, `builtin:kafka >=0.14.0`, `builtin:s3 >=0.11.0` and `elasticsearch >=0.6.0`, all
-`certified`, so the JDBC and Elasticsearch families need no new entry. The `elasticsearch` entry claims `certified`
-while #3007 is open and OpenSearch is not covered: fine for rule 4 (it checks the plugin, not OpenSearch), but the
-per-connector guide must say Elasticsearch only. The harness corpus layout, rules 1-8 and the nightly index
-comparison are unchanged by anything above.
+**10. Certification and harness (holds).** `tests/migrate/corpus/certification.yaml` lists `builtin:postgres >=0.16.0`,
+`mysql >=0.5.0`, `builtin:kafka >=0.14.0`, `builtin:s3 >=0.11.0` and `elasticsearch >=0.6.0`, all `certified`, so the
+JDBC and Elasticsearch families need no new entry. The `elasticsearch` entry claims `certified` while #3007 is open and
+OpenSearch is not covered: fine for rule 4 (it checks the plugin, not OpenSearch), but the per-connector guide must say
+Elasticsearch only. The harness corpus layout, rules 1-8 and the nightly index comparison are unchanged by anything
+above.
 
 **11. JDBC sink destination data-integrity items (improved, holds).** The sink path items in
 `docs/catalog/v0.21-certification-gaps.md` moved: `conduit-connector-postgres#415` and `conduit-connector-mysql#193`
@@ -1438,14 +1439,14 @@ item that could change the lane plan; DeVaris decides.
 
 ### Changes that do not affect these families
 
-Checked and found not to matter here: arch-v2 shared DLQ (#3508: the JDBC and Elasticsearch pipelines have one
-source, so window and threshold are unchanged; the doc's `errors.*` rows only name `dead-letter-queue`); durable
-state commits (#3485), source ack byte cap (#3471), bounded processor teardown (#3483), recovery bound (#3521, merged as `7823a228`; see below),
-engine-fatal list (#3486; `processor.timeout` #3487 is still open and not on the list), `debezium.encode` (#3183,
-only the Debezium families use it; D1 for JDBC source is unchanged because it emits a Debezium envelope, not flat
-rows), protocol v2 deprecation (#3505; the emitted connectors are on the swept v3 releases), the classic-engine
-schedule (v0.24 flip, v0.25 delete: a migrated pipeline carries no engine setting), Postgres v0.24.1 position
-envelopes and the MySQL v3/v4 envelopes (offset import is Postgres-only and JDBC offsets are never imported).
+Checked and found not to matter here: arch-v2 shared DLQ (#3508: the JDBC and Elasticsearch pipelines have one source,
+so window and threshold are unchanged; the doc's `errors.*` rows only name `dead-letter-queue`); durable state commits
+(#3485), source ack byte cap (#3471), bounded processor teardown (#3483), recovery bound (#3521, merged as `7823a228`;
+see below), engine-fatal list (#3486; `processor.timeout` #3487 is still open and not on the list), `debezium.encode`
+(#3183, only the Debezium families use it; D1 for JDBC source is unchanged because it emits a Debezium envelope, not
+flat rows), protocol v2 deprecation (#3505; the emitted connectors are on the swept v3 releases), the classic-engine
+schedule (v0.24 flip, v0.25 delete: a migrated pipeline carries no engine setting), Postgres v0.24.1 position envelopes
+and the MySQL v3/v4 envelopes (offset import is Postgres-only and JDBC offsets are never imported).
 
 ### UNVERIFIED
 

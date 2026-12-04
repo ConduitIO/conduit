@@ -142,12 +142,12 @@ nothing is written to the store.
 
 Status: major
 
-Checked against `origin/main` at `160fdf6f` (conduit). Re-checked against `7823a228` (after #3521 merged,
-2026-12-03 22:08 UTC); the cited lines in `pkg/connector/source.go` were re-read at that SHA. Method: `git grep`/`git show` on that SHA and on the
-tags `v0.20.2`, `v0.20.7`, plus `gh` reads of the PRs and issues cited. Nothing was executed against a
-running Conduit, database or external system. This doc has no external-system premise (no KMS, keyring,
-file-mode or server claim), so there was nothing of that kind to run; every verdict below is from code and
-PR text, and the items I could not run are listed under UNVERIFIED.
+Checked against `origin/main` at `160fdf6f` (`conduit`). Re-checked against `7823a228` (after #3521 merged, 2026-12-03
+22:08 UTC); the cited lines in `pkg/connector/source.go` were re-read at that SHA. Method: `git grep`/`git show` on that
+SHA and on the tags `v0.20.2`, `v0.20.7`, plus `gh` reads of the PRs and issues cited. Nothing was executed against a
+running Conduit, database or external system. This doc has no external-system premise (no KMS, keyring, file-mode or
+server claim), so there was nothing of that kind to run; every verdict below is from code and PR text, and the items I
+could not run are listed under UNVERIFIED.
 
 ### Relationship to `20261014-secrets-at-rest.md`
 
@@ -462,21 +462,19 @@ not built, and only its downgrade guard shipped. Recommend marking 1014 "superse
 
 ### Changes that do not affect this doc
 
-Checked, no impact: arch-v2 shared DLQ (#3508; still `connectors.Create` with `DLQ.Settings`, same
-resolver), durable state commits (#3485), source ack byte cap (#3471), bounded processor teardown (#3483),
-recovery bound (#3521, merged as `7823a228`: `pkg/lifecycle/recoverytrack/tracker.go`, key
-`pipelines.error-recovery.max-same-record-retries`, default -1 = off, refused values 0 and below -1 at
-`pkg/conduit/config.go:799-800`; it degrades a pipeline with `pipeline.record_recovery_exhausted` and touches
-no stored config, so no effect here), engine-fatal closed list (#3486; #3487, `processor.timeout`, is still open and also unrelated), kcmigrate `--accept-gaps`
-(#3506; the migrator emits `${VAR}` references via `pkg/kcmigrate/emit/kinds.go:409`, which depend on the
-allowlist, not on this doc), protocol v2 deprecation (#3505), classic-engine schedule. The classic-engine
-deletion (v0.25) means `pkg/lifecycle` and `pkg/lifecycle-poc` both carry the guard today and the marker work
-must cover both until then. The ambient-credentials and standalone-plugin-env designs shipped: 1014's
-"plugins inherit the host environment, tracked separately" is stale
-(`docs/operations/standalone-plugin-environment.md`), and the `CONDUIT_SECRET_*` resolver is unrelated.
-Shipped since: connector delete with unresolvable settings is refused with
-`connector.delete_hook_unresolvable` plus a `force` option (`pkg/connector/delete_force.go:67`; #3058 closed
-2026-11-19), which replaces 1014's strict-mode delete preflight.
+Checked, no impact: arch-v2 shared DLQ (#3508; still `connectors.Create` with `DLQ.Settings`, same resolver), durable
+state commits (#3485), source ack byte cap (#3471), bounded processor teardown (#3483), recovery bound (#3521, merged as
+`7823a228`: `pkg/lifecycle/recoverytrack/tracker.go`, key `pipelines.error-recovery.max-same-record-retries`, default
+-1 = off, refused values 0 and below -1 at `pkg/conduit/config.go:799-800`; it degrades a pipeline with
+`pipeline.record_recovery_exhausted` and touches no stored config, so no effect here), engine-fatal closed list
+(#3486; #3487, `processor.timeout`, is still open and also unrelated), kcmigrate `--accept-gaps` (#3506; the migrator
+emits `${VAR}` references via `pkg/kcmigrate/emit/kinds.go:409`, which depend on the allowlist, not on this doc),
+protocol v2 deprecation (#3505), classic-engine schedule. The classic-engine deletion (v0.25) means `pkg/lifecycle` and
+`pkg/lifecycle-poc` both carry the guard today and the marker work must cover both until then. The ambient-credentials
+and standalone-plugin-env designs shipped: 1014's "plugins inherit the host environment, tracked separately" is stale
+(`docs/operations/standalone-plugin-environment.md`), and the `CONDUIT_SECRET_*` resolver is unrelated. Shipped since:
+connector delete with unresolvable settings is refused with `connector.delete_hook_unresolvable` plus a `force` option
+(`pkg/connector/delete_force.go:67`; #3058 closed 2026-11-19), which replaces 1014's strict-mode delete preflight.
 
 ### 1014 premises that drifted (list only, 1014 not edited)
 
@@ -495,22 +493,21 @@ Shipped since: connector delete with unresolvable settings is refused with
 
 ### Overall verdict
 
-The core decision holds and shipped: keep the reference, no encryption, no key management, redaction
-unchanged. The doc as written does not describe the system: resolution point, failure behaviour, allowlist and
-migration need amendment (items 1-4, 6). The downgrade section must be redesigned (item 5): its premise is
-false, the shipped guard is inert, and it covers only v0.20.2 and later. Item 6 is a deterministic exposure
-gap, not a contingent one: plaintext stays in `LastActiveConfig` of every stopped or degraded pipeline after
-the upgrade, and the doc's "re-provision once" does not fix it (a start refusal would not either, for a
-pipeline that never starts). It is closed by the required amendment (a
+The core decision holds and shipped: keep the reference, no encryption, no key management, redaction unchanged. The doc
+as written does not describe the system: resolution point, failure behaviour, allowlist and migration need amendment
+(items 1-4, 6). The downgrade section must be redesigned (item 5): its premise is false, the shipped guard is inert, and
+it covers only v0.20.2 and later. Item 6 is a deterministic exposure gap, not a contingent one: plaintext stays in
+`LastActiveConfig` of every stopped or degraded pipeline after the upgrade, and the doc's "re-provision once" does not
+fix it (a start refusal would not either, for a pipeline that never starts). It is closed by the required amendment (a
 store migration that scrubs every stored connector, processor and DLQ record in every branch, warns with
-`store.plaintext_secret_unmigrated` where the reference cannot be resolved, and refuses start only if the
-migration itself could not complete or the final verification scan finds plaintext, with provisioning split into a
-store-write phase and a start phase, the migration and scan run between them, and `Start` in both lifecycle engines refuses with that code until both pass (the guard, which also covers the
-embed `StartPipeline` called before `Run`), so a direct v0.20 upgrade cannot write plaintext back
-behind a completed marker; PR F, Tier 1), not by deferral. API-created literal values have no
-reference, are not touched and predate this design. Only the `$name`-inside-old-plaintext case
-(item 7) stays contingent. No external-secret-store claim is made, so v0.22 scope is unaffected. No
-SettingRefs decision should be taken from 1014 without a superseding ADR, since 1014 and the code disagree.
+`store.plaintext_secret_unmigrated` where the reference cannot be resolved, and refuses start only if the migration
+itself could not complete or the final verification scan finds plaintext, with provisioning split into a store-write
+phase and a start phase, the migration and scan run between them, and `Start` in both lifecycle engines refuses with
+that code until both pass (the guard, which also covers the embed `StartPipeline` called before `Run`), so a direct
+v0.20 upgrade cannot write plaintext back behind a completed marker; PR F, Tier 1), not by deferral. API-created literal
+values have no reference, are not touched and predate this design. Only the `$name`-inside-old-plaintext case (item 7)
+stays contingent. No external-secret-store claim is made, so v0.22 scope is unaffected. No SettingRefs decision should
+be taken from 1014 without a superseding ADR, since 1014 and the code disagree.
 
 ### UNVERIFIED
 
@@ -536,8 +533,8 @@ Model: build days per PR plus review rounds at 0.25 day per round (a review-plus
 2 h of agent time on 2026-12-03; #3521 took 5 verdicts in about 2.7 h). Tier 1 PRs: 4 rounds (point), range
 2 to 4. Tier 2/3 PRs: 1 round (point), range 1 to 2. Human sign-off wait is not counted. Unit is agent-days.
 
-Build days are small because observed throughput is high (#3471 Tier 1 open-to-merge 18 h; #3521 3 h;
-#3183 +2.9k lines 6 h; pg#341 +3.1k 6 h; kafka#330 minutes). Each test is owned by one PR.
+Build days are small because observed throughput is high (#3471 Tier 1 open-to-merge 18 h; #3521 3 h; #3183 +2.9k lines
+6 h; pg#341 +3.1k 6 h; kafka#330 minutes). Each test is owned by one PR.
 
 | PR | Scope | Tier | Build days | Rounds (low/point/high) | Review days (point) | Total point | Range |
 | --- | --- | --- | --- | --- | --- | --- | --- |

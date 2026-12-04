@@ -61,15 +61,20 @@ type Plan struct {
 	config     map[string]string // the connector's values, for finishers
 	pgURL      map[string]string // Postgres connection URL parts, assembled by the pg-url finisher
 	mysql      *mysqlState       // what the MySQL kinds recorded, for the mysql-pipeline finisher
+	jdbc       *jdbcState        // what the JDBC source kinds recorded, for the jdbc-source-pipeline finisher
 	sinkConn   *sinkState        // what the JDBC sink kinds recorded, for the jdbc-sink finisher
 	// literalSecret: a kind saw a literal secret inside a value that is not a
 	// secret key (a password in a JDBC URL), see SawLiteralSecret.
 	literalSecret bool
-	altDest       []string // the destination plugins a file may choose between, when it emits several
-	secrets       []Secret
-	envs          *EnvNames
-	sinkBlocked   map[string]bool   // worker keys the block-sinks kind blocked on this pipeline
-	protocol      map[keyRef]string // upper-cased security.protocol value each tls-from-protocol key wrote
+	// altDest: the destination plugins a file may choose between, when it emits several.
+	altDest []string
+	// dialectPlugins maps a JDBC dialect to the source plugin a class with
+	// several sources emits; SetConfig picks one from connection.url.
+	dialectPlugins map[string]string
+	secrets        []Secret
+	envs           *EnvNames
+	sinkBlocked    map[string]bool   // worker keys the block-sinks kind blocked on this pipeline
+	protocol       map[keyRef]string // upper-cased security.protocol value each tls-from-protocol key wrote
 }
 
 // Secret is an environment variable a pipeline references instead of a
@@ -246,22 +251,36 @@ func NewPlan(name, scope string, emits []rules.Emit, envs *EnvNames) (*Plan, err
 	for _, side := range []string{SideSource, SideDestination} {
 		var plugin string
 		for _, e := range emits {
-			if e.Role == side {
-				if plugin != "" {
-					// Only a destination may be chosen between (the JDBC
-					// sink's postgres and mysql, by the scheme of
-					// connection.url); the first one emitted is the default,
-					// and a kind switches it with useDestination.
-					if side != SideDestination {
-						return nil, cerrors.Errorf("rule file emits two %s plugins", side)
-					}
-					p.altDest = append(p.altDest, e.Plugin)
-					continue
+			if e.Role != side {
+				continue
+			}
+			if e.Dialect != "" {
+				// A class whose source depends on the database its config
+				// names. The first listed is the default until SetConfig
+				// reads connection.url.
+				if p.dialectPlugins == nil {
+					p.dialectPlugins = map[string]string{}
 				}
-				plugin = e.Plugin
-				if side == SideDestination {
-					p.altDest = []string{e.Plugin}
+				p.dialectPlugins[e.Dialect] = e.Plugin
+				if plugin == "" {
+					plugin = e.Plugin
 				}
+				continue
+			}
+			if plugin != "" {
+				// Only a destination may be chosen between (the JDBC
+				// sink's postgres and mysql, by the scheme of
+				// connection.url); the first one emitted is the default,
+				// and a kind switches it with useDestination.
+				if side != SideDestination {
+					return nil, cerrors.Errorf("rule file emits two %s plugins", side)
+				}
+				p.altDest = append(p.altDest, e.Plugin)
+				continue
+			}
+			plugin = e.Plugin
+			if side == SideDestination {
+				p.altDest = []string{e.Plugin}
 			}
 		}
 		if plugin == "" {

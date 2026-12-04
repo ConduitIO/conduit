@@ -80,11 +80,26 @@ type Request struct {
 	// a pipeline never silently lacks it. The CLI passes the built-in
 	// connectors' specifications.
 	RequiredSettings emit.Required
+	// OffsetImports adds the outcome of reading a connector's Debezium offset
+	// (`--import-offset`), by connector name: the resume description, and for
+	// an offset the import cannot take the blocking kc.offsets_not_migrated
+	// note. They are applied before --accept-gaps and the verdict are
+	// computed, so an unimportable offset blocks the run like any other
+	// blocking note. Nil means no offset import was requested.
+	OffsetImports map[string]OffsetImport
 	// Translators are the SMT translators; nil means smt.Builtin(). The CLI
 	// and the MCP tool leave it nil. Tests set it to run the chain framework
 	// with fixture translators, so no SMT is claimed supported before its
 	// translator ships with oracle goldens.
 	Translators *smt.Registry
+}
+
+// OffsetImport is what reading one connector's offset adds to its report
+// entry. It carries only report types, so this package does not depend on the
+// code that reads Kafka Connect.
+type OffsetImport struct {
+	Resume *kcmigrate.Resume
+	Notes  []kcmigrate.Note
 }
 
 // File is an output file, with a path relative to the output directory.
@@ -152,6 +167,7 @@ func Run(ctx context.Context, engine *rules.Engine, req Request) (Result, error)
 	if err != nil {
 		return Result{}, err
 	}
+	applyOffsetImports(runs, req.OffsetImports)
 	workerBlocks := recordWorkerDowngrades(rep, runs, req.Worker != nil)
 	var classes []string
 	for _, r := range runs {
@@ -202,6 +218,40 @@ func Run(ctx context.Context, engine *rules.Engine, req Request) (Result, error)
 		out = append(out, File{Path: SecretsTemplateFile, Content: tmpl})
 	}
 	return Result{Report: rep, Files: out, OK: verdict(rep, req)}, nil
+}
+
+// applyOffsetImports adds the offset import outcomes to the connectors they
+// are for, before --accept-gaps and the verdict are computed.
+func applyOffsetImports(runs []connectorRun, imports map[string]OffsetImport) {
+	for i := range runs {
+		oi, ok := imports[runs[i].rc.Name]
+		if !ok {
+			continue
+		}
+		runs[i].rc.Resume = oi.Resume
+		runs[i].rc.Notes = append(runs[i].rc.Notes, oi.Notes...)
+		if oi.Resume != nil {
+			resolveResumeUnavailable(runs[i].rc.Entries)
+		}
+	}
+}
+
+// resolveResumeUnavailable turns the blocking kc.resume_unavailable entries of
+// a connector whose Debezium offset was read and passed the connector's own
+// offset checks into approximated ones that say where the resume is. The
+// entry blocked because "the offset import was not requested"; it was, and the
+// offset is importable. When the offset is not importable (no Resume) the
+// entry stays blocking, next to the blocking kc.offsets_not_migrated note.
+func resolveResumeUnavailable(entries []kcmigrate.Entry) {
+	for i := range entries {
+		e := &entries[i]
+		if e.Code != kcmigrate.CodeResumeUnavailable.Reason() || !e.Blocking {
+			continue
+		}
+		e.Blocking = false
+		e.Reason = "Starting without a snapshot resumes from Debezium's committed offset, which --import-offset read and the Postgres connector's offset checks accepted (see resume). The checks that need Postgres have not run, and this version does not write a pipeline that imports the offset."
+		e.Fix = "Run the cutover once it is available; until then keep this connector on Kafka Connect."
+	}
 }
 
 // migrateInputs parses, classifies and plans every connector of the inputs,
@@ -291,9 +341,10 @@ func migrateConnector(cl rules.Classified, state string, workerDs []rules.Decisi
 	if err != nil {
 		return run, err
 	}
-	// Before the keys are applied, so a kind that depends on other keys (the
-	// JDBC sink's table.name.format reads topics and connection.url) sees the
-	// whole config whatever order the input lists them in.
+	// The config goes in first: a class with one source per database picks its
+	// plugin from connection.url, and its kinds (the JDBC sink's
+	// table.name.format reads topics and connection.url) read the other keys,
+	// so no key depends on the order the keys are applied in.
 	kvs := make([]kcmigrate.KV, 0, len(cl.Decisions))
 	for _, d := range cl.Decisions {
 		kvs = append(kvs, d.KV)
@@ -487,11 +538,18 @@ func checkName(c kcmigrate.Connector, seen map[string]string) error {
 // same code, such as the Debezium Postgres one, stay under --accept-gaps
 // alone; widening this list is a behavior change per family. It is a Go
 // table, not rule data, so the report's JSON shape is unchanged.
+//
+// "dbzoffset" is the note for a Debezium offset the import cannot take
+// (kc.offsets_not_migrated, with the connector's postgres.import.* code as the
+// cause). Accepting it re-snapshots the pipeline, so it takes the loud per-code
+// opt-in: --accept-gaps --accept-gap-code kc.offsets_not_migrated.
+//
+// The JDBC sink entries each say a stored row silently differs from what
+// Kafka Connect left, or that a delete or key change does not do what it did
+// (invariant 6). The rule is the finisher's, see emit.FinishJDBCSink.
 var NamedAcceptanceRules = []string{
 	"debezium-mysql/notes/kc.output_shape_differs",
-	// JDBC sink: each of these says a stored row silently differs from what
-	// Kafka Connect left, or that a delete or key change does not do what it
-	// did (invariant 6). The rule is the finisher's, see emit.FinishJDBCSink.
+	kcmigrate.RuleOffsetImport,
 	emit.FinishJDBCSink + "/delete-not-enabled",
 	emit.FinishJDBCSink + "/delete-enabled",
 	emit.FinishJDBCSink + "/pk-mode-none",
@@ -706,7 +764,7 @@ func (ct chainTranslator) env(plan *emit.Plan, path string, offset int, ds, work
 		env.Topic, _ = plan.Setting(topicSide, topicSetting)
 	}
 	switch {
-	case source && env.Source == postgresPlugin:
+	case source && env.Source == postgresPlugin && !plan.OpaqueSourceShape():
 		// Kafka Connect runs a Debezium source's SMTs over the Debezium
 		// Struct, and the native CDC source emits structured key and value.
 		env.SchemaMode, env.KeyShape, env.ValueShape = true, smt.ShapeStructured, smt.ShapeStructured

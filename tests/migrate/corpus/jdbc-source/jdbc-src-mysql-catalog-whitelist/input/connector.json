@@ -1,0 +1,13 @@
+{
+    "name": "jdbc-src-mysql-catalog-whitelist",
+    "config": {
+        "connector.class": "io.confluent.connect.jdbc.JdbcSourceConnector",
+        "connection.url": "jdbc:mysql://mysql.internal.example:3306/shop?sslMode=DISABLED",
+        "connection.user": "conduit",
+        "connection.password": "PLACEHOLDER_SECRET_DB_PASSWORD",
+        "catalog.pattern": "shop",
+        "table.whitelist": "orders,Items",
+        "mode": "bulk",
+        "topic.prefix": "shop-"
+    }
+}

@@ -69,6 +69,9 @@ const (
 	sinkDialectMySQL    = "mysql"
 	sinkSettingURL      = "url"
 	sinkSSLModeParam    = "sslmode"
+	// MySQL Connector/J URL parameters, shared with the JDBC source kinds.
+	mysqlSSLModeParam = "sslMode"
+	mysqlUseSSLParam  = "useSSL"
 )
 
 // sinkPart is one recorded connection part and the key that set it.
@@ -278,7 +281,7 @@ func parseSinkURL(raw, dialect string) (sinkConn, *sinkRefusal) {
 	case !hasDB || !sinkName.MatchString(db):
 		return sinkConn{}, &sinkRefusal{
 			"connection.url does not name exactly one database in plain letters, digits, '_' and '-'. The driver would pick a default that migrate cannot know.",
-			"Name the database in the URL (jdbc:" + map[string]string{sinkDialectPostgres: "postgresql", sinkDialectMySQL: "mysql"}[dialect] + "://host:port/database) and re-run.",
+			"Name the database in the URL (jdbc:" + map[string]string{sinkDialectPostgres: "postgresql", sinkDialectMySQL: DialectMySQL}[dialect] + "://host:port/database) and re-run.",
 		}
 	}
 	for _, cp := range [][2]string{{partHost, host}, {partPort, port}, {sinkPartDatabase, db}} {
@@ -423,13 +426,13 @@ func sinkParamParts(dialect string, params map[string]string) (map[string]string
 				return nil, "connection.url sets sslmode to a value that is not one of " + strings.Join(sinkPGSSLMode, ", ") + "."
 			}
 			out[sinkSSLModeParam] = v
-		case dialect == sinkDialectMySQL && (k == "sslMode" || k == "useSSL"):
+		case dialect == sinkDialectMySQL && (k == mysqlSSLModeParam || k == mysqlUseSSLParam):
 			// Only an explicit "off" decides TLS; everything else is a
 			// variable the operator sets (see sinkDSN), as for Debezium MySQL.
-			if k == "sslMode" && !slices.Contains([]string{"DISABLED", "PREFERRED", "REQUIRED", "VERIFY_CA", "VERIFY_IDENTITY"}, v) {
+			if k == mysqlSSLModeParam && !slices.Contains([]string{"DISABLED", "PREFERRED", "REQUIRED", "VERIFY_CA", "VERIFY_IDENTITY"}, v) {
 				return nil, "connection.url sets sslMode to a value migrate does not know."
 			}
-			if k == "useSSL" && v != sinkTrue && v != sinkFalse {
+			if k == mysqlUseSSLParam && v != sinkTrue && v != sinkFalse {
 				return nil, "connection.url sets useSSL to a value that is not true or false."
 			}
 		default:
@@ -437,8 +440,8 @@ func sinkParamParts(dialect string, params map[string]string) (map[string]string
 		}
 	}
 	if dialect == sinkDialectMySQL {
-		switch ssl, hasSSL := params["sslMode"]; {
-		case hasSSL && ssl == "DISABLED", !hasSSL && params["useSSL"] == sinkFalse:
+		switch ssl, hasSSL := params[mysqlSSLModeParam]; {
+		case hasSSL && ssl == "DISABLED", !hasSSL && params[mysqlUseSSLParam] == sinkFalse:
 			out[partTLS] = sinkFalse
 		}
 	}
@@ -787,7 +790,7 @@ func (p *Plan) writeSinkConnection(dialect string) ([]kcmigrate.Note, error) {
 			u.User = url.User(user.value)
 		}
 		if m := parts[sinkSSLModeParam].value; m != "" {
-			u.RawQuery = url.Values{"sslmode": {m}}.Encode()
+			u.RawQuery = url.Values{sinkSSLModeParam: {m}}.Encode()
 		}
 		setting, value = sinkSettingURL, u.String()
 	}

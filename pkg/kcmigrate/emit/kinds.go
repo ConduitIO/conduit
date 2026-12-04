@@ -66,12 +66,19 @@ var kinds = map[string]Kind{
 	KindStopped:    pipelineStopped,
 	KindPGURL:      pgURLPart,
 
-	KindMySQLDSN:      mysqlDSNPart,
-	KindMySQLDatabase: mysqlDatabase,
-	KindMySQLTables:   mysqlTables,
-	KindMySQLTopic:    mysqlTopic,
-	KindPGTables:      pgTables,
-	KindBlockSinks:    blockSinks,
+	KindMySQLDSN:       mysqlDSNPart,
+	KindMySQLDatabase:  mysqlDatabase,
+	KindMySQLTables:    mysqlTables,
+	KindMySQLTopic:     mysqlTopic,
+	KindPGTables:       pgTables,
+	KindJDBCURL:        jdbcURL,
+	KindJDBCCredential: jdbcCredential,
+	KindJDBCTables:     jdbcTables,
+	KindJDBCTopic:      jdbcTopic,
+	KindJDBCSetting:    jdbcSetting,
+	KindJDBCDialect:    jdbcDialectCheck,
+	KindJDBCScope:      jdbcScope,
+	KindBlockSinks:     blockSinks,
 
 	KindSinkURL:        sinkURL,
 	KindSinkLogin:      sinkLogin,
@@ -260,8 +267,22 @@ func claimedSettings(a rules.Action) []string {
 		return []string{settingSASLUsername, settingSASLPassword}
 	case KindPGURL:
 		return []string{"url"}
-	case KindPGTables, KindMySQLTables:
+	case KindPGTables, KindMySQLTables, KindJDBCTables:
 		return []string{settingTables}
+	case KindJDBCURL, KindJDBCCredential:
+		return []string{settingURL, settingDSN}
+	case KindJDBCTopic:
+		return []string{"topic"}
+	case KindJDBCSetting:
+		var names []string
+		for _, spec := range []string{a.Args["pg"], a.Args["mysql"]} {
+			for _, kv := range strings.Split(spec, ",") {
+				if name, _, _ := strings.Cut(kv, "="); name != "" {
+					names = append(names, name)
+				}
+			}
+		}
+		return names
 	case KindMySQLDSN, KindMySQLDatabase:
 		if a.Args["part"] == partTLS {
 			// A refused ssl.mode must not own the dsn: the finisher writes the
@@ -464,6 +485,9 @@ func CheckActions(refs []rules.ActionRef) error {
 		}
 		if a.Kind == KindMySQLDSN && !isMySQLDSNPart(a.Args["part"]) {
 			errs = append(errs, cerrors.Errorf("%s: key %s: mysql-dsn part %q is not one of %v", r.File, r.Key, a.Args["part"], mysqlDSNParts))
+		}
+		if a.Kind == KindJDBCCredential && a.Args["part"] != partUser && a.Args["part"] != partPassword {
+			errs = append(errs, cerrors.Errorf("%s: key %s: jdbc-credential part %q is not user or password", r.File, r.Key, a.Args["part"]))
 		}
 		if a.Kind == KindPGURL && !isPGURLPart(a.Args["part"]) {
 			errs = append(errs, cerrors.Errorf("%s: key %s: pg-url part %q is not one of %v", r.File, r.Key, a.Args["part"], pgURLParts))
@@ -681,7 +705,7 @@ func pgTables(p *Plan, d *rules.Decision) error {
 // pgURLParts are the Postgres connection string parts the pg-url kind
 // accepts, in the order the finisher assembles them. A part outside this
 // list is a rule-data error, caught by CheckActions.
-var pgURLParts = []string{partHost, partPort, partUser, partPassword, "dbname", "sslmode", "sslcert", "sslkey", "sslrootcert", "sslpassword", pgURLSearchPath}
+var pgURLParts = []string{partHost, partPort, partUser, partPassword, "dbname", sinkSSLModeParam, "sslcert", "sslkey", "sslrootcert", "sslpassword", pgURLSearchPath}
 
 // pgURLSearchPath is the connection string part pgTables sets: a run-time
 // parameter, which pgx sends to the server as the session's search_path.
