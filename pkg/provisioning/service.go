@@ -271,6 +271,20 @@ func (s *Service) provisionPipeline(ctx context.Context, cfg config.Pipeline) er
 		return cerrors.Errorf("could not commit db transaction: %w", err)
 	}
 
+	// Record the origin after the commit. A crash between the two leaves the
+	// pipeline unmarked, which keeps it (fail closed) until the next Init
+	// stamps it again; the reverse order could mark a pipeline that does not
+	// exist yet.
+	// A failure here must not stop the pipeline from starting: the unmarked
+	// pipeline is simply kept at the next restart.
+	if pl, err := s.pipelineService.Get(ctx, cfg.ID); err != nil {
+		s.logger.Warn(ctx).Err(err).Str(log.PipelineIDField, cfg.ID).
+			Msg("could not record that the pipeline was provisioned from a config file; it is kept if its file is removed")
+	} else if err := s.markFileProvisioned(ctx, cfg.ID, pl); err != nil {
+		s.logger.Warn(ctx).Err(err).Str(log.PipelineIDField, cfg.ID).
+			Msg("could not record that the pipeline was provisioned from a config file; it is kept if its file is removed")
+	}
+
 	// check if pipeline should be running
 	switch cfg.Status {
 	case config.StatusRunning:
@@ -305,13 +319,35 @@ func (s *Service) deleteOldPipelines(ctx context.Context, keepIDs []string) []st
 		if slices.Contains(keepIDs, id) || pl.ProvisionedBy != pipeline.ProvisionTypeConfig {
 			continue
 		}
-		err := s.Delete(ctx, id)
+		// Invariant 3 / fail closed: ProvisionTypeConfig is also what
+		// `conduit pipelines deploy` writes, and a deployed pipeline was never
+		// in the pipelines directory. Delete only on proof that this one came
+		// from there; deleting drops its connectors and stored positions.
+		// guard: deploy-origin-kept tests=TestService_Init_KeepsPipelinesWithoutFileOrigin|TestService_Init_DeletesFileProvisionedPipelineWhenFileRemoved
+		fromFile, err := s.isFileProvisioned(ctx, pl)
+		if err != nil || !fromFile {
+			ev := s.logger.Warn(ctx).
+				Str("code", CodePipelineOriginUnknown.Reason()).
+				Str(log.PipelineIDField, id)
+			if err != nil {
+				ev = ev.Err(err)
+			}
+			ev.Msg("keeping a pipeline that is not in the pipelines directory: it was not provably created from a config file there " +
+				"(it was probably created by 'conduit pipelines deploy', or by a version that did not record the origin), " +
+				"so Conduit will not delete it or its stored positions. To remove it, delete it explicitly")
+			continue
+		}
+		err = s.Delete(ctx, id)
 		if err != nil {
 			s.logger.Warn(ctx).
 				Err(err).
 				Str(log.PipelineIDField, id).
 				Msg("failed to delete a pipeline provisioned by a config file, the pipeline is probably in a broken state, Conduit will try to remove it again next time it runs")
 			continue
+		}
+		if err := s.clearFileProvisioned(ctx, id); err != nil {
+			s.logger.Warn(ctx).Err(err).Str(log.PipelineIDField, id).
+				Msg("pipeline deleted, its stale origin record stays and is ignored")
 		}
 		deletedIDs = append(deletedIDs, id)
 	}
