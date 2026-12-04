@@ -154,7 +154,7 @@
             "file": "connector.json",
             "pointer": "/config/key.ignore"
           },
-          "reason": "Documents are named after the record key. Whether the destination names them the same way depends on the key converter, which the connector-level key-id note checks.",
+          "reason": "Documents are named after the record key. Whether the destination names them the same way depends on the key converter, which the connector-level note kc.document_id_differs checks.",
           "blocking": false
         },
         {
@@ -226,16 +226,16 @@
           "rule": "shared/converters/value.converter"
         },
         {
-          "code": "kc.default_differs",
-          "reason": "write.method is absent, so Kafka Connect uses INSERT, which replaces the whole document with the record value. The elasticsearch destination always writes an update with doc_as_upsert, which merges the record into the stored document, so a field a later record no longer has stays in the stored document.",
-          "fix": "Set write.method=upsert on the Kafka Connect connector (it merges the same way) and run it long enough to see the effect, then re-run migrate; or accept the difference with --accept-gaps --accept-gap-code kc.default_differs.",
+          "code": "kc.write_method_differs",
+          "reason": "write.method is absent, so Kafka Connect uses INSERT, which replaces the whole document with the record value. The elasticsearch destination has no replace mode: it always writes an update with doc_as_upsert, which merges the record into the stored document, so a field a later record no longer has stays in the stored document.",
+          "fix": "Set write.method=upsert on the Kafka Connect connector (it merges the same way) and re-run migrate; or accept the difference with --accept-gaps --accept-gap-code kc.write_method_differs.",
           "blocking": true,
           "rule": "elasticsearch-sink/notes/write-method"
         },
         {
-          "code": "kc.output_shape_differs",
+          "code": "kc.document_id_differs",
           "reason": "Kafka Connect names each document after the converted record key. key.converter is not set on the connector or the worker, so the key bytes are not the text Kafka Connect used (a JSON key keeps its JSON encoding, an Avro or Protobuf key keeps its framing and binary form), and the elasticsearch destination names the document after the raw key bytes. Documents would be stored under new ids next to the old ones, and later updates and deletes would miss them.",
-          "fix": "Use a StringConverter for the key on the Kafka Connect connector and re-run, or accept the new document ids with --accept-gaps --accept-gap-code kc.output_shape_differs.",
+          "fix": "Use a StringConverter for the key on the Kafka Connect connector and re-run, or accept the new document ids with --accept-gaps --accept-gap-code kc.document_id_differs.",
           "blocking": true,
           "rule": "elasticsearch-sink/notes/key-id"
         },

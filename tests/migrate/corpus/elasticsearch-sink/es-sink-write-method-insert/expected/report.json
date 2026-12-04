@@ -131,7 +131,7 @@
             "pointer": "/config/write.method"
           },
           "code": "kc.key_approximated",
-          "reason": "INSERT replaces the whole document; the destination merges. The blocking write-method note says what changes.",
+          "reason": "INSERT replaces the whole document; the destination has no replace mode and merges (doc_as_upsert). This entry does not block on its own: the connector-level note kc.write_method_differs always accompanies it (also when write.method is absent), is blocking, and is accepted only by --accept-gaps together with --accept-gap-code kc.write_method_differs.",
           "blocking": false
         },
         {
@@ -187,9 +187,9 @@
           "rule": "required/source/servers"
         },
         {
-          "code": "kc.delivery_semantics_differ",
-          "reason": "write.method is INSERT, which replaces the whole document with the record value. The elasticsearch destination always writes an update with doc_as_upsert, which merges the record into the stored document, so a field a later record no longer has stays in the stored document.",
-          "fix": "Set write.method=upsert on the Kafka Connect connector (it merges the same way) and run it long enough to see the effect, then re-run migrate; or accept the difference with --accept-gaps --accept-gap-code kc.delivery_semantics_differ.",
+          "code": "kc.write_method_differs",
+          "reason": "write.method is INSERT, which replaces the whole document with the record value. The elasticsearch destination has no replace mode: it always writes an update with doc_as_upsert, which merges the record into the stored document, so a field a later record no longer has stays in the stored document.",
+          "fix": "Set write.method=upsert on the Kafka Connect connector (it merges the same way) and re-run migrate; or accept the difference with --accept-gaps --accept-gap-code kc.write_method_differs.",
           "blocking": true,
           "rule": "elasticsearch-sink/notes/write-method"
         },

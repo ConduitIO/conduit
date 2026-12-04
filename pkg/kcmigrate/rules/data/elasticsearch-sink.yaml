@@ -229,12 +229,12 @@ keys:
     values:
       - match: ["false"]
         status: translated
-        reason: "Documents are named after the record key. Whether the destination names them the same way depends on the key converter, which the connector-level key-id note checks."
+        reason: "Documents are named after the record key. Whether the destination names them the same way depends on the key converter, which the connector-level note kc.document_id_differs checks."
         emit: {kind: none}
       - match: ["true"]
         status: approximated
         code: kc.key_approximated
-        reason: "Kafka Connect names each document topic+partition+offset; the destination names it after the record key. The blocking key-id note says what changes."
+        reason: "Kafka Connect names each document topic+partition+offset; the destination names it after the record key. This entry does not block on its own: the connector-level note kc.document_id_differs always accompanies it, is blocking, and is accepted only by --accept-gaps together with --accept-gap-code kc.document_id_differs."
         emit: {kind: none}
       - otherwise: true
         status: unsupported
@@ -253,7 +253,7 @@ keys:
       - match: [insert]
         status: approximated
         code: kc.key_approximated
-        reason: "INSERT replaces the whole document; the destination merges. The blocking write-method note says what changes."
+        reason: "INSERT replaces the whole document; the destination has no replace mode and merges (doc_as_upsert). This entry does not block on its own: the connector-level note kc.write_method_differs always accompanies it (also when write.method is absent), is blocking, and is accepted only by --accept-gaps together with --accept-gap-code kc.write_method_differs."
         emit: {kind: none}
       - otherwise: true
         status: unsupported

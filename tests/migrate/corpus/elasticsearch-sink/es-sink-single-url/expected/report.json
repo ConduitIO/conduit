@@ -140,7 +140,7 @@
             "file": "connector.json",
             "pointer": "/config/key.ignore"
           },
-          "reason": "Documents are named after the record key. Whether the destination names them the same way depends on the key converter, which the connector-level key-id note checks.",
+          "reason": "Documents are named after the record key. Whether the destination names them the same way depends on the key converter, which the connector-level note kc.document_id_differs checks.",
           "blocking": false
         },
         {
