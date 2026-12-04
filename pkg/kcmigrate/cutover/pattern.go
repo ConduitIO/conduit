@@ -48,7 +48,9 @@ import (
 //   - groups `(...)` and `(?:...)`, and `(?i)` / `(?i:...)`, which change
 //     nothing because every entry is already case-insensitive;
 //   - alternation `|`;
-//   - the quantifiers `*` `+` `?` `{n}` `{n,}` `{n,m}`, greedy or lazy.
+//   - the quantifiers `*` `+` `?` `{n}` `{n,}` `{n,m}`, greedy or lazy. A
+//     list entry cannot carry `{n,}` or `{n,m}`: Debezium splits the list at
+//     every comma, and the fragments (`a{1`, `3}`) are refused.
 //
 // Everything else is refused: nested classes and `&&`, POSIX `[:alpha:]`,
 // `\p{...}` and `\P{...}` (including `\p{javaLowerCase}`), `\Q...\E`,
@@ -68,7 +70,7 @@ func (r *patternRefusedError) Error() string { return r.construct }
 func refuse(construct, fix string) *patternRefusedError { return &patternRefusedError{construct, fix} }
 
 // acceptedPatternSyntax is shown to the operator with every refusal.
-const acceptedPatternSyntax = "Accepted: literal characters, \\. style escapes of punctuation, ., \\d \\D \\w \\W, [...] classes of literals and a-z ranges (optionally with a leading ^), (...) and (?:...) groups, |, and the quantifiers * + ? {n} {n,} {n,m} (greedy or lazy)."
+const acceptedPatternSyntax = "Accepted: literal characters, \\. style escapes of punctuation, ., \\d \\D \\w \\W, [...] classes of literals and a-z ranges (optionally with a leading ^), (...) and (?:...) groups, |, and the quantifiers * + ? {n} (greedy or lazy). {n,} and {n,m} cannot appear in a list entry: Debezium splits the list at every comma, so the pattern shown may be a fragment of what was written."
 
 const maxRune = 0x10FFFF
 
@@ -151,7 +153,7 @@ func (t *patternTranslator) quantifier() (string, *patternRefusedError) {
 	if c := t.s[t.i]; c == '{' {
 		m := countedRepeat.FindString(string(t.s[t.i:]))
 		if m == "" {
-			return "", refuse("a { that is not a counted repetition", `Write {n}, {n,} or {n,m}, or escape a literal brace as \{.`)
+			return "", refuse("a { that is not a counted repetition", `Write {n}, or escape a literal brace as \{. If the list has {n,} or {n,m}, Debezium splits it at that comma too, so this is a fragment: repeat the atom instead (aa? for a{1,2}).`)
 		}
 		q = m
 		t.i += utf8.RuneCountInString(m)

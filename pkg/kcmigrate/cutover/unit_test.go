@@ -16,6 +16,7 @@ package cutover
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -109,7 +110,45 @@ func TestCompilePatterns(t *testing.T) {
 	is.True(!matchAny(res, "public.orders_old")) // the whole name must match, as in Debezium
 	is.True(!matchAny(res, "xpublic.orders"))
 	_, err = compilePatterns("public\\.(?=orders)") // a Java lookahead RE2 lacks is refused, not approximated
-	is.Equal(reason(err), "postgres.import.tables_not_captured")
+	is.Equal(reason(err), "postgres.import.table_pattern_unsupported")
+}
+
+// Debezium trims each list entry with Java's String.trim(), which removes the
+// code points up to U+0020 and nothing else. On Debezium 3.2.4.Final,
+// `public\.u,public\.v\x1f` captured u and v, and `public\.t\u00a0` captured
+// the table named "t\u00a0". strings.TrimSpace kept the \x1f (v matched
+// nothing, so it was dropped with no error) and removed the no-break space
+// (selecting t, a different table).
+func TestCompilePatterns_TrimsLikeJava(t *testing.T) {
+	for _, tc := range []struct {
+		list     string
+		match    []string
+		notMatch []string
+	}{
+		{"public\\.u,public\\.v\x1f", []string{"public.u", "public.v"}, []string{"public.v\x1f"}},
+		{"\x05public\\.w\x00", []string{"public.w"}, nil},
+		{"\x1f,public\\.u", []string{"public.u"}, []string{""}},
+		{"public\\.t\u00a0", []string{"public.t\u00a0"}, []string{"public.t"}},
+		{"\u3000public\\.t", []string{"\u3000public.t"}, []string{"public.t"}},
+		{"public\\.t\u0085", []string{"public.t\u0085"}, []string{"public.t"}},
+	} {
+		t.Run(fmt.Sprintf("%q", tc.list), func(t *testing.T) {
+			is := is.New(t)
+			res, err := compilePatterns(tc.list)
+			is.NoErr(err)
+			for _, n := range tc.match {
+				is.True(matchAny(res, n))
+			}
+			for _, n := range tc.notMatch {
+				is.True(!matchAny(res, n))
+			}
+		})
+	}
+	// Kafka Connect trims a STRING config value the same way, so a list of
+	// only C0 controls is empty, and one of only a no-break space is set.
+	is := is.New(t)
+	is.Equal(javaTrim("\x1f \t"), "")
+	is.Equal(javaTrim("\u00a0"), "\u00a0")
 }
 
 func TestJournalPath_RefusesUnsafeNames(t *testing.T) {
@@ -309,7 +348,7 @@ func TestCompilePatterns_CannotEscapeTheAnchors(t *testing.T) {
 	for _, bad := range []string{`a)|(b`, `x)|.*|(y`, `a)(b`, `a)`, `(a`, `)(`, `a)|(b|c`, `\Qa`, `a)$|^(b`} {
 		t.Run(bad, func(t *testing.T) {
 			res, err := compilePatterns(bad)
-			is.New(t).Equal(reason(err), "postgres.import.tables_not_captured")
+			is.New(t).Equal(reason(err), "postgres.import.table_pattern_unsupported")
 			is.New(t).Equal(len(res), 0)
 		})
 	}
@@ -369,7 +408,7 @@ func TestCompilePatterns_CaseInsensitive(t *testing.T) {
 	}
 	for _, bad := range []string{`public\.rev_(?-i:X)`, `(?-i)abc`, `(?s)a`, `(?u)a`} {
 		_, err = compilePatterns(bad)
-		is.Equal(reason(err), "postgres.import.tables_not_captured")
+		is.Equal(reason(err), "postgres.import.table_pattern_unsupported")
 	}
 	res, err = compilePatterns(`(?i)abc, DEF`)
 	is.NoErr(err)
@@ -396,7 +435,7 @@ func TestCompilePatterns_FoldsAsciiOnly(t *testing.T) {
 // rr_ci without an error. The pattern is refused instead.
 func TestCompilePatterns_RefusesJavaCharacterClasses(t *testing.T) {
 	_, err := compilePatterns(`public.rr_cb,public\.rr_c[a-z&&[^b]]`)
-	is.New(t).Equal(reason(err), "postgres.import.tables_not_captured")
+	is.New(t).Equal(reason(err), "postgres.import.table_pattern_unsupported")
 	for _, tc := range []struct{ name, pattern, construct string }{
 		{"nested class, union", `public\.rr_c[a[i]]`, "nested ["},
 		{"nested class, intersection with nested negation", `public\.rr_c[a-z&&[^b]]`, "&&"},
@@ -455,7 +494,7 @@ func TestCompilePatterns_RefusesJavaCharacterClasses(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			is := is.New(t)
 			res, err := compilePatterns(tc.pattern)
-			is.Equal(reason(err), "postgres.import.tables_not_captured")
+			is.Equal(reason(err), "postgres.import.table_pattern_unsupported")
 			is.Equal(len(res), 0)
 			msg := err.Error() + " " + conduitSuggestion(err)
 			is.True(strings.Contains(msg, tc.construct)) // says what it refused
