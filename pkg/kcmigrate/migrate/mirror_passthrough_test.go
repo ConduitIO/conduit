@@ -19,9 +19,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/kcmigrate"
 	"github.com/conduitio/conduit/pkg/kcmigrate/emit"
 	"github.com/conduitio/conduit/pkg/kcmigrate/rules"
+	"github.com/conduitio/conduit/pkg/plugin"
+	"github.com/conduitio/conduit/pkg/plugin/connector/builtin"
 	"github.com/matryer/is"
 )
 
@@ -37,14 +40,29 @@ func declaring(names ...string) emit.Declares {
 	return func(plugin, _, name string) bool { return plugin == kafkaPlugin && set[name] }
 }
 
+// protectedVersion is the Kafka connector version the fake binary ships.
+const protectedVersion = "v0.19.0"
+
+func versionOf(plugin string) string {
+	if plugin == kafkaPlugin {
+		return protectedVersion
+	}
+	return ""
+}
+
 func mmRunDeclaring(t *testing.T, d emit.Declares) Result {
+	t.Helper()
+	return mmRunBinary(t, d, emit.Binary{ConduitVersion: "v0.23.0", ConnectorVersion: versionOf})
+}
+
+func mmRunBinary(t *testing.T, d emit.Declares, bin emit.Binary) Result {
 	t.Helper()
 	e, err := rules.Builtin()
 	if err != nil {
 		t.Fatal(err)
 	}
 	req := Request{
-		ConduitVersion: "v", RequiredSettings: BuiltinRequired, Declares: d,
+		ConduitVersion: "v0.23.0", RequiredSettings: BuiltinRequired, Declares: d, Binary: bin,
 		Inputs: []kcmigrate.Input{in("mm.properties", mmBase+"topics=orders\nsource.cluster.alias=src\n")},
 	}
 	res, err := Run(context.Background(), e, withValidator(req))
@@ -75,7 +93,7 @@ func TestMirror_PassthroughWhenTheConnectorIsProtected(t *testing.T) {
 	is.Equal(src["emitMirrorMetadata"], "true")
 	is.Equal(dst["mirror"], "true")
 	// The user never sets the engine-owned setting: migrate does not write it.
-	is.True(!strings.Contains(file(res, "pipelines/mm.yaml"), "conduit."))
+	is.True(!strings.Contains(file(res, "pipelines/mm.yaml"), "conduit.pipeline"))
 
 	notes := noteCodes(res)
 	_, shape := notes["kc.output_shape_differs"]
@@ -143,4 +161,62 @@ func TestMirror_FollowsTheBuiltinKafkaConnector(t *testing.T) {
 	}
 	is.True(strings.Contains(p, "emitMirrorMetadata"))
 	is.True(strings.Contains(p, "mirror: "))
+}
+
+// A migrated file can be loaded into a Conduit other than the one that ran
+// migrate. Conduit before the protections (built-in Kafka v0.14 to v0.18.0)
+// declares "mirror" and would run it with neither refusal, so the plugin
+// reference of both sides is pinned to the protected version: a Conduit with
+// another built-in Kafka connector refuses a builtin reference with a version it
+// does not hold (plugin-not-found). Without the pin this test fails.
+func TestMirror_PinsThePluginToTheProtectedVersion(t *testing.T) {
+	is := is.New(t)
+	res := mmRunDeclaring(t, declaring(recoveryBound, "mirror", "emitMirrorMetadata"))
+	p := file(res, "pipelines/mm.yaml")
+	is.Equal(strings.Count(p, "plugin: builtin:kafka@"+protectedVersion+"\n"), 2) // source and destination
+	is.True(!strings.Contains(p, "plugin: builtin:kafka\n"))
+
+	// The compatibility report states the minimum Conduit version.
+	req := noteCodes(res)["kc.mirror_requirements"]
+	is.True(strings.Contains(req.Reason, "Minimum Conduit version: v0.23.0"))
+	is.True(strings.Contains(req.Reason, "builtin:kafka@"+protectedVersion))
+}
+
+// Without the pin the mirror settings must not be written either: a binary that
+// cannot name the connector version it proved protected fails closed to the
+// output it always produced.
+func TestMirror_NoVersionNoMirrorSettings(t *testing.T) {
+	for name, bin := range map[string]emit.Binary{
+		"no version function": {ConduitVersion: "v0.23.0"},
+		"unknown version":     {ConduitVersion: "v0.23.0", ConnectorVersion: func(string) string { return "" }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			is := is.New(t)
+			res := mmRunBinary(t, declaring(recoveryBound, "mirror", "emitMirrorMetadata"), bin)
+			p := file(res, "pipelines/mm.yaml")
+			is.True(!strings.Contains(p, "emitMirrorMetadata") && !strings.Contains(p, "mirror: ") && !strings.Contains(p, "@"))
+			shape, ok := noteCodes(res)["kc.output_shape_differs"]
+			is.True(ok)
+			is.True(shape.Blocking)
+		})
+	}
+}
+
+// The version the pin names is the one the plugin registry matches a builtin
+// reference against.
+func TestBuiltinConnectorVersion_MatchesTheRegistry(t *testing.T) {
+	is := is.New(t)
+	reg := builtin.NewRegistry(log.Nop(), builtin.DefaultBuiltinConnectors, nil)
+	reg.Init(context.Background())
+	n := 0
+	for full, spec := range reg.List() {
+		if full.PluginVersion() == plugin.PluginVersionLatest {
+			continue
+		}
+		n++
+		is.Equal(BuiltinConnectorVersion("builtin:"+spec.Name), spec.Version)
+	}
+	is.True(n > 0)
+	is.Equal(BuiltinConnectorVersion("standalone:kafka"), "")
+	is.Equal(BuiltinConnectorVersion("builtin:no-such"), "")
 }

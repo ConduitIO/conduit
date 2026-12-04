@@ -440,6 +440,19 @@ func RequireSettings(p *Plan, required Required) []kcmigrate.Note {
 // means nothing is known, which finishers treat as "not declared".
 func (p *Plan) SetDeclares(d Declares) { p.declares = d }
 
+// Binary describes the Conduit binary that runs the migration.
+type Binary struct {
+	// ConduitVersion is the version of that binary.
+	ConduitVersion string
+	// ConnectorVersion returns the version of a built-in connector compiled into
+	// it, or "" when it is not known (a standalone plugin, an unknown name). Nil
+	// means nothing is known.
+	ConnectorVersion func(plugin string) string
+}
+
+// SetBinary tells the plan which binary runs the migration.
+func (p *Plan) SetBinary(b Binary) { p.binary = b }
+
 // Declares reports whether a plugin's source or destination declares a setting,
 // from its specification.
 type Declares func(plugin, role, name string) bool
@@ -480,6 +493,14 @@ func kafkaMirror(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
 		p.declares(dst.Plugin, SideDestination, settingRecoveryBound) &&
 		p.declares(dst.Plugin, SideDestination, settingMirror) &&
 		p.declares(src.Plugin, SideSource, settingEmitMirrorMetadata)
+	var srcVer, dstVer string
+	if capable && p.binary.ConnectorVersion != nil {
+		srcVer, dstVer = p.binary.ConnectorVersion(src.Plugin), p.binary.ConnectorVersion(dst.Plugin)
+	}
+	// Fail closed: the settings are written only together with a pin to the
+	// connector version this binary proved to carry the protections. A binary that
+	// cannot name that version cannot make the pin, so it writes no mirror settings.
+	capable = capable && srcVer != "" && dstVer != ""
 	if !capable {
 		return []kcmigrate.Note{{
 			// The rule name the class note carried, so that reports, corpus expectations and goldens
@@ -495,6 +516,13 @@ func kafkaMirror(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
 	if _, _, err := p.Set(SideDestination, settingMirror, tlsOn, "(kafka mirror "+SideDestination+")"); err != nil {
 		return nil, cerrors.Errorf(FinishKafkaMirror+": %w", err)
 	}
+	// Invariant 3: the file may be loaded into a Conduit other than the one that ran
+	// this migration. An older built-in Kafka connector (v0.14 to v0.18.0) declares
+	// "mirror" and would run it without the fail-closed refusals, so the plugin
+	// reference is pinned to the version proved here. Conduit resolves a builtin
+	// reference by exact version, so any other bundled version refuses the file
+	// with plugin-not-found instead of substituting its own.
+	src.pin, dst.pin = srcVer, dstVer
 	return []kcmigrate.Note{{
 		Code: kcmigrate.CodeMirrorRequirements.Reason(), Blocking: false, Rule: FinishKafkaMirror,
 		Reason: "The pipeline writes the Kafka mirror settings (emitMirrorMetadata on the source, mirror on the destination), so records keep their partition, headers and timestamp. Mirror mode has requirements that no Kafka Connect key can carry: " +
@@ -502,7 +530,12 @@ func kafkaMirror(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
 			"(2) Conduit's own configuration pipelines.error-recovery.max-same-record-retries must be 1 or more, or the destination refuses to open (KAFKA_MIRROR_RECOVERY_UNBOUNDED); " +
 			"(3) the destination topic's retention.ms must exceed the age of the records you copy, its message.timestamp.type must be CreateTime, and the connector must be allowed to describe its configuration, or records are refused (KAFKA_TIMESTAMP_OLDER_THAN_RETENTION, KAFKA_TIMESTAMP_TYPE_LOG_APPEND, KAFKA_TOPIC_CONFIG_UNREADABLE); " +
 			"(4) keep the default dead-letter queue (window-size 1, window-nack-threshold 0). " +
-			"The destination also does not sync topic configuration, ACLs or consumer offsets, as migrate already reports for MirrorMaker.",
+			"The destination also does not sync topic configuration, ACLs or consumer offsets, as migrate already reports for MirrorMaker. " +
+			fmt.Sprintf("Minimum Conduit version: %s, the release this migration ran on, whose built-in Kafka connector is %s. "+
+				"Both plugin references are pinned to builtin:kafka@%s: a Conduit whose built-in Kafka connector is any other version refuses the file with a plugin-not-found error, "+
+				"because an older connector (v0.14 to v0.18.0) would run mirror mode without the protections. "+
+				"To run the file on a newer Conduit, run migrate again with that Conduit, or check that its built-in Kafka connector is %s or newer and change the version after @.",
+				p.binary.ConduitVersion, srcVer, srcVer, srcVer),
 		Fix: "Create the destination topic, set pipelines.error-recovery.max-same-record-retries (10 is a reasonable start) in Conduit's configuration, and check the destination topic's retention and timestamp type. See docs/operations/kafka-mirror.md in conduit-connector-kafka.",
 	}}, nil
 }

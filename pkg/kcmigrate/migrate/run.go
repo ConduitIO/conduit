@@ -88,6 +88,12 @@ type Request struct {
 	// what it always did. The CLI and the MCP tool pass the built-in
 	// connectors' specifications.
 	Declares emit.Declares
+	// Binary says which Conduit binary runs the migration and which built-in
+	// connector versions are compiled into it. The Kafka-to-Kafka translation
+	// pins both plugin references to the connector version it proved protected, so
+	// an older Conduit refuses the file; without a version it writes no mirror
+	// settings. The CLI and the MCP tool pass this binary's own.
+	Binary emit.Binary
 	// OffsetImports adds the outcome of reading a connector's Debezium offset
 	// (`--import-offset`), by connector name: the resume description, and for
 	// an offset the import cannot take the blocking kc.offsets_not_migrated
@@ -300,7 +306,7 @@ func migrateInputs(ctx context.Context, engine *rules.Engine, req Request, worke
 		if err := checkName(c, names); err != nil {
 			return nil, err
 		}
-		run, err := migrateConnector(engine.Classify(c), c.State, workerDs, envs, req.RequiredSettings, req.Declares, ct)
+		run, err := migrateConnector(engine.Classify(c), c.State, workerDs, envs, req.RequiredSettings, req.Declares, req.Binary, ct)
 		if err == nil && run.plan != nil {
 			run.rc.Notes = append(run.rc.Notes, engine.DefaultNotes(c, keysOf(workerDs))...)
 		}
@@ -330,7 +336,7 @@ type connectorRun struct {
 	workerEntries []kcmigrate.Entry
 }
 
-func migrateConnector(cl rules.Classified, state string, workerDs []rules.Decision, envs *emit.EnvNames, required emit.Required, declares emit.Declares, ct chainTranslator) (connectorRun, error) {
+func migrateConnector(cl rules.Classified, state string, workerDs []rules.Decision, envs *emit.EnvNames, required emit.Required, declares emit.Declares, binary emit.Binary, ct chainTranslator) (connectorRun, error) {
 	run := connectorRun{rc: cl.Connector, state: state}
 	if cl.Rules == nil {
 		return run, nil
@@ -358,6 +364,7 @@ func migrateConnector(cl rules.Classified, state string, workerDs []rules.Decisi
 	}
 	plan.SetConfig(kvs)
 	plan.SetDeclares(declares)
+	plan.SetBinary(binary)
 	applied, err := emit.ApplyAll(plan, cl.Decisions, workerDs)
 	if err != nil {
 		return run, err
