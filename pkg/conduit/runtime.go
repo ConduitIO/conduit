@@ -1591,7 +1591,7 @@ func (r *Runtime) serveKafkaConnectAPI(ctx context.Context, t *tomb.Tomb) error 
 			Pipelines: kcPipelines{PipelineOrchestrator: r.Orchestrator.Pipelines, lifecycle: r.lifecycleService},
 			Importer:  r.ProvisionService,
 			Positions: kcPositions{r.Orchestrator},
-			Discarder: kcDiscarder{r.Orchestrator},
+			Discarder: kcDiscarder{o: r.Orchestrator, p: r.ProvisionService},
 			Engine:    engine,
 			Logger:    r.logger,
 			Registry:  r.metricsRegisterer,

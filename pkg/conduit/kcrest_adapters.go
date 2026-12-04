@@ -18,7 +18,6 @@ import (
 	"context"
 
 	"github.com/conduitio/conduit/pkg/connector"
-	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/kcrest"
 	"github.com/conduitio/conduit/pkg/orchestrator"
 )
@@ -77,51 +76,38 @@ func (k kcPositions) HasPosition(ctx context.Context, pipelineID string) (bool, 
 	return false, nil
 }
 
-// kcDiscarder deletes a pipeline with everything under it, through the
-// orchestrator, so its admission rules (a running pipeline is refused) and
-// its connector delete hooks (a slot cleanup) apply.
-type kcDiscarder struct{ o *orchestrator.Orchestrator }
+// kcDiscarder deletes a pipeline with everything under it through the
+// provisioning service's DeleteAPI, which holds the pipeline lock and the
+// lifecycle's mutation mark from the position check to the last delete, in one
+// store transaction, with each connector's delete hook (a slot cleanup) run.
+type kcDiscarder struct {
+	o *orchestrator.Orchestrator
+	p interface {
+		DeleteAPI(ctx context.Context, id string, guard func(ctx context.Context) error) error
+	}
+}
 
-// Discard deletes the processors of the pipeline's connectors, the
-// connectors, the pipeline's own processors, then the pipeline. The caller
-// has stopped the pipeline and waited for it.
+// Discard deletes the pipeline, its connectors and processors.
 //
-// Unless allowPositionLoss is set, it first looks for a position now that the
-// pipeline has stopped and returns kcrest.ErrPositionHeld, deleting nothing,
-// if there is one. An error from that look is returned as it is: no answer is
-// not "no position".
+// Unless allowPositionLoss is set, DeleteAPI first runs a check for a position
+// under the mutation mark, after the pipeline has stopped and with every Start
+// refused, and returns kcrest.ErrPositionHeld, deleting nothing, if there is
+// one. A Start therefore cannot run, ack a record and move a position between
+// the check and the delete of any of the pipeline's sources. An error from the
+// check is returned as it is: no answer is not "no position".
 func (k kcDiscarder) Discard(ctx context.Context, pipelineID string, allowPositionLoss bool) error {
+	var guard func(context.Context) error
 	if !allowPositionLoss {
-		has, err := kcPositions(k).HasPosition(ctx, pipelineID)
-		if err != nil {
-			return err
-		}
-		if has {
-			return kcrest.ErrPositionHeld
-		}
-	}
-	p, err := k.o.Pipelines.Get(ctx, pipelineID)
-	if err != nil {
-		return err
-	}
-	for _, id := range p.ConnectorIDs {
-		c, err := k.o.Connectors.Get(ctx, id)
-		if err != nil {
-			return err
-		}
-		for _, pid := range c.ProcessorIDs {
-			if err := k.o.Processors.Delete(ctx, pid); err != nil {
-				return cerrors.Errorf("delete processor %s: %w", pid, err)
+		guard = func(ctx context.Context) error {
+			has, err := kcPositions{k.o}.HasPosition(ctx, pipelineID)
+			if err != nil {
+				return err
 			}
-		}
-		if err := k.o.Connectors.Delete(ctx, id); err != nil {
-			return cerrors.Errorf("delete connector %s: %w", id, err)
-		}
-	}
-	for _, pid := range p.ProcessorIDs {
-		if err := k.o.Processors.Delete(ctx, pid); err != nil {
-			return cerrors.Errorf("delete processor %s: %w", pid, err)
+			if has {
+				return kcrest.ErrPositionHeld
+			}
+			return nil
 		}
 	}
-	return k.o.Pipelines.Delete(ctx, pipelineID)
+	return k.p.DeleteAPI(ctx, pipelineID, guard)
 }

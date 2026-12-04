@@ -110,8 +110,9 @@ and deliver every row again, with no error. Nothing here does that unless the ca
 `--api.kafka-connect.delete-mode` picks what `DELETE /connectors/{name}` does to a connector whose pipeline holds a
 position. A connector that never ran is deleted normally (`204`) in both modes. A connector whose pipeline is running
 counts as holding a position, because a young connector can show none and hold one a moment later; and a position
-that appears between that check and the delete is found after the pipeline has stopped, and keeps the delete from
-happening.
+that appears between that check and the delete is found after the pipeline has stopped, while every start of it is
+refused (the lifecycle's mutation mark is held from that last look through the delete of every connector, in one store
+transaction), and keeps the delete from happening.
 
 | Mode | `DELETE` of a connector that has run |
 | --- | --- |

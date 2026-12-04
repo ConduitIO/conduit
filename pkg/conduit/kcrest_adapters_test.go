@@ -207,17 +207,75 @@ func TestKCDiscarder(t *testing.T) {
 
 	// With a position and no permission to lose it: nothing is deleted.
 	src.State = connector.SourceState{Position: []byte("p1")}
-	err := kcDiscarder{a.r.Orchestrator}.Discard(ctx, id, false)
+	err := kcDiscarder{o: a.r.Orchestrator, p: a.r.ProvisionService}.Discard(ctx, id, false)
 	is.True(cerrors.Is(err, kcrest.ErrPositionHeld))
 	is.Equal(a.pipelineCount(), before)
 	_, err = a.r.Orchestrator.Pipelines.Get(ctx, id)
 	is.NoErr(err)
 
 	// With permission it goes, connectors and all.
-	is.NoErr(kcDiscarder{a.r.Orchestrator}.Discard(ctx, id, true))
+	is.NoErr(kcDiscarder{o: a.r.Orchestrator, p: a.r.ProvisionService}.Discard(ctx, id, true))
 
 	is.Equal(a.pipelineCount(), before-1)
 	_, err = a.r.Orchestrator.Pipelines.Get(ctx, id)
 	is.True(err != nil)
 	is.Equal(len(a.r.Orchestrator.Connectors.List(ctx)), 0) // and its connectors went with it
+}
+
+// TestKCDiscardIsAllOrNothingAgainstRacingStarts runs the adapter's delete
+// against the real orchestrator, lifecycle and store while another goroutine
+// calls Start on the pipeline as fast as it can, as the main API or the CLI
+// would. Whatever the interleaving, the delete either removes the pipeline and
+// every connector under it, or removes nothing, and a start that wins the race
+// is reported as a refusal, never as a pipeline half deleted. (The ordering of
+// the check, the mark and each delete is pinned deterministically by
+// TestDeleteAPI_* in pkg/provisioning, which fires the Start from inside the
+// window; this test is the same code on the real services.)
+func TestKCDiscardIsAllOrNothingAgainstRacingStarts(t *testing.T) {
+	dir := t.TempDir()
+	a := startSecureAPI(t, func(c *Config) { c.Connectors.File.AllowedDirs = []string{dir} })
+	r := a.r
+	ctx := context.Background()
+	d := kcDiscarder{o: r.Orchestrator, p: r.ProvisionService}
+	is := is.New(t)
+
+	var deleted, refused int
+	for i := 0; i < 15; i++ {
+		cfg := raceConfig(dir, i)
+		is.NoErr(r.ProvisionService.ImportAPI(ctx, cfg, nil))
+
+		stop := make(chan struct{})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					_ = r.Orchestrator.Pipelines.Start(ctx, cfg.ID)
+					runtime.Gosched()
+				}
+			}
+		}()
+		err := d.Discard(ctx, cfg.ID, false)
+		close(stop)
+		<-done
+
+		p, getErr := r.Orchestrator.Pipelines.Get(ctx, cfg.ID)
+		if err == nil {
+			deleted++
+			is.True(getErr != nil)                                // the pipeline is gone
+			is.Equal(len(r.Orchestrator.Connectors.List(ctx)), 0) // and so is every connector under it
+			continue
+		}
+		refused++
+		is.NoErr(getErr) // refused: still there
+		is.Equal(len(p.ConnectorIDs), len(cfg.Connectors))
+		is.Equal(len(r.Orchestrator.Connectors.List(ctx)), len(cfg.Connectors))
+		// Clean up for the next round, with the discard the caller would have
+		// to ask for explicitly.
+		is.NoErr(d.Discard(ctx, cfg.ID, true))
+	}
+	t.Logf("discards: %d deleted, %d refused", deleted, refused)
 }
