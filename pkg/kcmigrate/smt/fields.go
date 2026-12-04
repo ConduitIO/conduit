@@ -17,7 +17,6 @@ package smt
 import (
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/conduitio/conduit/pkg/kcmigrate"
@@ -201,7 +200,7 @@ func translateInsertField(c *Chain, t *SMT) (Result, error) {
 			return refuse(at, "static.value is not set or is empty; Kafka Connect rejects a static field without a value, and an empty value is not verified.",
 				"Set transforms."+t.Alias+".static.value to a non-empty string, then re-run.")
 		}
-		value = "{{ " + strconv.Quote(staticValue) + " }}"
+		value = "{{ " + Lit(staticValue) + " }}"
 		claimed = append(claimed, optStaticField, optStaticValue)
 	} else {
 		topic, known := c.Topic()

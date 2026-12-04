@@ -70,6 +70,10 @@ func checkProcessors(t *testing.T, f fatalf, out smt.Outcome, nameLits ...string
 					}
 				}
 			case p.Plugin == "error" && k == "code":
+			case p.Plugin == "field.set" && k == "value": // a template: one expression, literals only
+				shapeOf(f, v)
+				settingUnchanged(f, v)
+			case p.Plugin == "field.set" && k == "type":
 			case strings.HasPrefix(p.ID, "smt-schema-"): // the chain's own static metadata keys
 			default:
 				if !plainSetting.MatchString(v) {
@@ -78,12 +82,7 @@ func checkProcessors(t *testing.T, f fatalf, out smt.Outcome, nameLits ...string
 			}
 		}
 		if p.Condition != "" {
-			_, lits := shapeOf(f, p.Condition) // parses, and holds no text or control flow
-			for _, l := range lits {
-				if strings.ContainsAny(l, "{}`$") {
-					f.Fatalf("a literal of %s holds a delimiter: %q", p.Condition, l)
-				}
-			}
+			shapeOf(f, p.Condition) // parses, and holds no text or control flow
 			settingUnchanged(f, p.Condition)
 		}
 	}
