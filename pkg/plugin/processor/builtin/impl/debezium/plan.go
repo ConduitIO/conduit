@@ -61,11 +61,52 @@ const (
 // would have produced for that WAL change, each with its serialized key,
 // value and headers (design table "One WAL change, several messages").
 func expandPlan(ctx context.Context, rec opencdc.Record, d *descriptor, cfg encodeConfig, now func() time.Time) ([]message, error) {
+	msgs, err := expandPlanMessages(ctx, rec, d, cfg, now)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.ExtendedHeaders && rec.Metadata[metaOp] != "m" {
+		addContextHeaders(msgs, rec.Metadata, cfg.runID)
+	}
+	return msgs, nil
+}
+
+// context header names (extended.headers.enabled).
+const (
+	headerContextLogicalName = "__debezium.context.connectorLogicalName"
+	headerContextTaskID      = "__debezium.context.taskId"
+	headerContextName        = "__debezium.context.connectorName"
+	headerContextRunID       = "__debezium.context.runId"
+)
+
+// addContextHeaders appends the four __debezium.context.* headers to every
+// message of a table event, after any key header, in Debezium's order (the
+// 3.7.0 capture: connectorLogicalName, taskId, connectorName, runId). The
+// logical name is the topic prefix (source.name), the connector name the
+// connector type (source.connector), the task id is 0 (one task), and the run
+// id identifies this processor run (volatile, D1). Values are plain UTF-8
+// text, as the default SimpleHeaderConverter writes strings. A logical message
+// event carries none.
+func addContextHeaders(msgs []message, md opencdc.Metadata, runID string) {
+	vals := [][2]string{
+		{headerContextLogicalName, md[metaSourcePfx+srcName]},
+		{headerContextTaskID, "0"},
+		{headerContextName, md[metaSourcePfx+srcConnector]},
+		{headerContextRunID, runID},
+	}
+	for i := range msgs {
+		for _, kv := range vals {
+			msgs[i].Headers = append(msgs[i].Headers, planHeader{Key: kv[0], Value: b64(kv[1])})
+		}
+	}
+}
+
+func expandPlanMessages(ctx context.Context, rec opencdc.Record, d *descriptor, cfg encodeConfig, now func() time.Time) ([]message, error) {
 	op := rec.Metadata[metaOp]
 	// Refuse an operation this encoder does not encode before reading anything
 	// else, so the code is the same whatever else the record carries.
 	switch op {
-	case "c", "r", "u", "d":
+	case "c", "r", "u", "d", "m":
 	default:
 		// Invariant 3: a record this encoder cannot encode fails; it is never
 		// dropped and never encoded as another operation.
@@ -80,19 +121,27 @@ func expandPlan(ctx context.Context, rec opencdc.Record, d *descriptor, cfg enco
 	// The descriptor's Decimal defaults are rendered for decimal.format once
 	// per record, so every schema written below is the one the converter would
 	// have produced.
-	d, err := d.forDecimalFormat(cfg.DecimalFormat)
-	if err != nil {
-		return nil, err
+	var err error
+	if d != nil {
+		if d, err = d.forDecimalFormat(cfg.DecimalFormat); err != nil {
+			return nil, err
+		}
 	}
 	pc := &planCtx{ctx: ctx, cfg: cfg, topic: topic, descText: rec.Metadata[metaDescriptor], now: now}
-	keySchema := d.Key
-	src, err := sourcePayload(rec.Metadata)
+	var keySchema *schema
+	if d != nil {
+		keySchema = d.Key
+	}
+	src, err := sourcePayload(rec.Metadata, op == "m")
 	if err != nil {
 		return nil, err
 	}
 	tx := transactionPayload(rec.Metadata)
 
 	switch op {
+	case "m":
+		return messagePlan(pc, rec, src, tx)
+
 	case "c", "r":
 		key, err := serializeKey(pc, keySchema, rec.Key)
 		if err != nil {

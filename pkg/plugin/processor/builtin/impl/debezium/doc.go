@@ -49,11 +49,17 @@
 // converter renders it as base64 unless json.decimal.format is NUMERIC, and the
 // Avro converter writes its unscaled bytes.
 //
-// What the encoder refuses, with a stable code, rather than drop or guess
-// (issue #3384): a truncate or logical decoding message record
-// (debezium.operation_unsupported) and debezium.extended.headers.enabled=true
-// (debezium.extended_headers_unsupported, at configure time), because the
-// __debezium.context.* headers of Debezium 3.3 and later are not produced yet.
+// Logical decoding messages (op m, issue #3384) are encoded to <prefix>.message
+// with their fixed key and value schemas (message.go documents the record
+// shape), and debezium.extended.headers.enabled adds the four
+// __debezium.context.* headers to every table message (not to a logical
+// message), after any key header. Both are compared byte for byte with the
+// captures, in JSON and Avro. header.converter accepts only
+// SimpleHeaderConverter, the one verified.
+//
+// What the encoder refuses, with a stable code, rather than drop or guess: a
+// truncate record or an unknown operation (debezium.operation_unsupported; no
+// capture verifies a truncate event, since Debezium skips truncates by default).
 //
 // Converters. The JsonConverter (schemas.enable true and false, decimal.format
 // BASE64 and NUMERIC) and the Confluent AvroConverter are implemented, and Avro

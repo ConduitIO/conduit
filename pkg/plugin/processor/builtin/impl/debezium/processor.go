@@ -26,6 +26,7 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/schemaregistry"
+	"github.com/google/uuid"
 )
 
 // Processor is the debezium.encode built-in processor. It turns one
@@ -127,9 +128,11 @@ func (p *Processor) Configure(ctx context.Context, c config.Config) error {
 		return err
 	}
 	if cfg.ExtendedHeaders {
-		return newCoded(CodeExtendedHeadersUnsupported,
-			"debezium.extended.headers.enabled is not supported yet: the __debezium.context.* headers are not produced",
-			"Set debezium.extended.headers.enabled to false. Debezium 3.3 and later enable it by default, so consumers that read the context headers cannot be served by this release.")
+		id, err := uuid.NewV7()
+		if err != nil {
+			return cerrors.Errorf("failed generating the run id: %w", err)
+		}
+		cfg.runID = id.String()
 	}
 	if cfg.Compat != Compat26 && cfg.Compat != Compat35 {
 		return newCoded(CodeConfigInvalid,
@@ -155,9 +158,13 @@ func (p *Processor) Process(ctx context.Context, records []opencdc.Record) []sdk
 }
 
 func (p *Processor) processRecord(ctx context.Context, rec opencdc.Record) (sdk.ProcessedRecord, error) {
-	d, err := parseDescriptor(rec.Metadata[metaDescriptor])
-	if err != nil {
-		return nil, err
+	// A logical decoding message has no per-table descriptor.
+	var d *descriptor
+	if rec.Metadata[metaOp] != "m" {
+		var err error
+		if d, err = parseDescriptor(rec.Metadata[metaDescriptor]); err != nil {
+			return nil, err
+		}
 	}
 
 	msgs, err := expandPlan(ctx, rec, d, p.cfg, p.now)

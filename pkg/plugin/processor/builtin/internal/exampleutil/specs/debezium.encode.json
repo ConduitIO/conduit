@@ -37,9 +37,20 @@
       },
       "debezium.extended.headers.enabled": {
         "default": "false",
-        "description": "ExtendedHeaders mirrors extended.headers.enabled: the\n__debezium.context.* headers on every message. They are not produced\nyet, so true is refused at configure time with\ndebezium.extended_headers_unsupported instead of being ignored. Debezium\n3.3 and later turn it on by default, so a migrated pipeline must set it\nto false explicitly or wait for the headers (issue #3384).",
+        "description": "ExtendedHeaders mirrors extended.headers.enabled: the four\n__debezium.context.* headers on every table message. Debezium 3.3 and\nlater turn it on by default, so the migration tooling sets it explicitly\nfrom the connector config (true for 3.3 and later); a hand-written\npipeline gets the design's default, false (issue #3384).",
         "type": "bool",
         "validations": []
+      },
+      "header.converter": {
+        "default": "SimpleHeaderConverter",
+        "description": "HeaderConverter mirrors header.converter, which serializes the\n__debezium.newkey / __debezium.oldkey and context header values. Only\nSimpleHeaderConverter, the default, is verified against real Debezium;\nStringConverter and JsonConverter would produce other bytes and are\nrejected instead of guessed.",
+        "type": "string",
+        "validations": [
+          {
+            "type": "inclusion",
+            "value": "SimpleHeaderConverter"
+          }
+        ]
       },
       "json.decimal.format": {
         "default": "BASE64",
@@ -190,6 +201,7 @@
         "avro.scrub.invalid.names": "false",
         "debezium.compat": "3.5",
         "debezium.extended.headers.enabled": "false",
+        "header.converter": "SimpleHeaderConverter",
         "json.decimal.format": "BASE64",
         "key.converter": "json",
         "key.json.schemas.enable": "false",
@@ -274,6 +286,7 @@
         "avro.scrub.invalid.names": "false",
         "debezium.compat": "3.5",
         "debezium.extended.headers.enabled": "false",
+        "header.converter": "SimpleHeaderConverter",
         "json.decimal.format": "BASE64",
         "key.converter": "json",
         "key.json.schemas.enable": "false",

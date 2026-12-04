@@ -25,7 +25,6 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -52,8 +51,8 @@ import (
 //
 // The descriptors come from the json-numeric capture of the same version,
 // whose schemas carry the same Connect structure. The two logical decoding
-// message subjects (dbz.message-*) are not generated: the encoder refuses op m
-// (issue #3384) and no descriptor for them exists.
+// message subjects (dbz.message-*) have fixed schemas (message.go), checked the
+// same way.
 
 // fakeRegistry is a schema registry for tests. In golden mode (known set) it
 // answers only schemas the capture registered, naming the first differing byte
@@ -196,9 +195,16 @@ func TestAvroGoldenSchemaText(t *testing.T) {
 				requireSameText(t, topic+"-value", wantVal[0].Schema, text)
 				checked++
 			}
-			// every captured subject is accounted for: generated, or one of the
-			// two logical-message subjects.
-			is.Equal(checked+2, len(c.Subjects))
+			// the logical-message subjects: fixed schemas, not descriptor-derived
+			keyText, _, err := avroSchemaText(messageKeySchema())
+			is.NoErr(err)
+			requireSameText(t, "dbz.message-key", c.Subjects["dbz.message-key"][0].Schema, keyText)
+			valText, _, err := avroSchemaText(messageValueSchema(ver.compat))
+			is.NoErr(err)
+			requireSameText(t, "dbz.message-value", c.Subjects["dbz.message-value"][0].Schema, valText)
+			checked += 2
+			// every captured subject is accounted for
+			is.Equal(checked, len(c.Subjects))
 		})
 	}
 }
@@ -380,10 +386,23 @@ func avroEventsAsJSON(t *testing.T, version string, descs map[string]string, com
 		orig := e
 		e.orig = &orig
 		if e.Topic == goldenMessageTopic {
-			// logical message: only its kind matters to the test
-			e.Key = nil
-			txt := `{"payload":{"op":"m"}}`
-			e.Value = &goldenBytes{Text: &txt}
+			// logical message: fixed key and value schemas
+			ks, vs := messageKeySchema(), messageValueSchema(compat)
+			_, kv := decodeWire(t, orig.Key.bytes(t), ks)
+			_, vv := decodeWire(t, orig.Value.bytes(t), vs)
+			var kb, vb bytes.Buffer
+			kb.WriteString(`{"payload":`)
+			if err := writeValue(&kb, ks, kv, decimalNumeric); err != nil {
+				t.Fatalf("render message key: %v", err)
+			}
+			kb.WriteByte('}')
+			vb.WriteString(`{"payload":`)
+			if err := writeValue(&vb, vs, vv, decimalNumeric); err != nil {
+				t.Fatalf("render message value: %v", err)
+			}
+			vb.WriteByte('}')
+			ktxt, vtxt := kb.String(), vb.String()
+			e.Key, e.Value = &goldenBytes{Text: &ktxt}, &goldenBytes{Text: &vtxt}
 			out = append(out, &e)
 			continue
 		}
@@ -452,7 +471,12 @@ func runAvroGoldenEncode(t *testing.T, extra map[string]string) {
 			is.Equal(len(logical), goldenMessageEvents)
 
 			reg := capture.registry()
-			cfg := map[string]string{"debezium.compat": ver.compat}
+			cfg := map[string]string{
+				"debezium.compat":                   ver.compat,
+				"debezium.extended.headers.enabled": strconv.FormatBool(ver.contextHeaders),
+			}
+			runID := goldenRunID(events)
+			is.Equal(runID != "", ver.contextHeaders)
 			for k, v := range extra {
 				cfg[k] = v
 			}
@@ -461,6 +485,7 @@ func runAvroGoldenEncode(t *testing.T, extra map[string]string) {
 				p := NewProcessor(log.Nop())
 				p.SetSchemaRegistry(reg)
 				is.NoErr(p.Configure(t.Context(), cfg))
+				p.cfg.runID = runID
 				next := 0
 				p.now = func() time.Time {
 					n := g.nows[next]
@@ -480,12 +505,7 @@ func runAvroGoldenEncode(t *testing.T, extra map[string]string) {
 					is.Equal(m.Topic, ev.Topic)
 					compareBytes(t, where+" key", ev.orig.Key, m.Key)
 					compareBytes(t, where+" value", ev.orig.Value, m.Value)
-					var wantHdrs []goldenHeader
-					for _, h := range ev.Headers {
-						if !strings.HasPrefix(h.Key, "__debezium.context.") {
-							wantHdrs = append(wantHdrs, h)
-						}
-					}
+					wantHdrs := ev.Headers
 					is.Equal(len(m.Headers), len(wantHdrs))
 					for j, h := range wantHdrs {
 						is.Equal(m.Headers[j].Key, h.Key)
@@ -494,7 +514,7 @@ func runAvroGoldenEncode(t *testing.T, extra map[string]string) {
 					compared++
 				}
 			}
-			is.Equal(compared+len(logical), len(events))
+			is.Equal(compared, len(events))
 			if extra != nil {
 				reg.mu.Lock()
 				defer reg.mu.Unlock()

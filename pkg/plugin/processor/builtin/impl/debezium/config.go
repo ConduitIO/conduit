@@ -67,13 +67,18 @@ type encodeConfig struct {
 	// allowed list, the source schema .version, and the origin/origin_lsn
 	// fields). It must match the source's debezium.compat.
 	Compat string `json:"debezium.compat" default:"3.5" validate:"inclusion=2.6|3.5"`
-	// ExtendedHeaders mirrors extended.headers.enabled: the
-	// __debezium.context.* headers on every message. They are not produced
-	// yet, so true is refused at configure time with
-	// debezium.extended_headers_unsupported instead of being ignored. Debezium
-	// 3.3 and later turn it on by default, so a migrated pipeline must set it
-	// to false explicitly or wait for the headers (issue #3384).
+	// ExtendedHeaders mirrors extended.headers.enabled: the four
+	// __debezium.context.* headers on every table message. Debezium 3.3 and
+	// later turn it on by default, so the migration tooling sets it explicitly
+	// from the connector config (true for 3.3 and later); a hand-written
+	// pipeline gets the design's default, false (issue #3384).
 	ExtendedHeaders bool `json:"debezium.extended.headers.enabled" default:"false"`
+	// HeaderConverter mirrors header.converter, which serializes the
+	// __debezium.newkey / __debezium.oldkey and context header values. Only
+	// SimpleHeaderConverter, the default, is verified against real Debezium;
+	// StringConverter and JsonConverter would produce other bytes and are
+	// rejected instead of guessed.
+	HeaderConverter string `json:"header.converter" default:"SimpleHeaderConverter" validate:"inclusion=SimpleHeaderConverter"`
 
 	// KeySubjectStrategy and ValueSubjectStrategy mirror key.subject.name.strategy
 	// and value.subject.name.strategy (Avro only).
@@ -106,6 +111,8 @@ type encodeConfig struct {
 
 	// avro is the Avro serializer, set by Configure when a converter is avro.
 	avro *avroSerializer
+	// runID identifies this processor run in the context headers.
+	runID string
 }
 
 func parseConfig(ctx context.Context, c config.Config) (encodeConfig, error) {
