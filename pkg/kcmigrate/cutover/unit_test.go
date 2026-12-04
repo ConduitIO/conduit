@@ -352,3 +352,30 @@ func TestCompilePatterns_CaseInsensitive(t *testing.T) {
 	is.NoErr(err)
 	is.True(matchAny(res, "def"))
 }
+
+func TestCompareCaptured(t *testing.T) {
+	tb := func(n ...string) []Table {
+		var out []Table
+		for _, x := range n {
+			out = append(out, Table{"public", x})
+		}
+		return out
+	}
+	set := func(n ...string) map[string]bool {
+		m := map[string]bool{}
+		for _, x := range n {
+			m["public."+x] = true
+		}
+		return m
+	}
+	is := is.New(t)
+	is.NoErr(compareCaptured("p", set("a", "b"), tb("a", "b")))
+	err := compareCaptured("p", set("a", "b"), tb("a")) // Debezium captures b, the computed set drops it
+	is.Equal(reason(err), "postgres.import.tables_not_captured")
+	is.True(strings.Contains(err.Error(), "public.b"))
+	err = compareCaptured("p", set("a"), tb("a", "b")) // computed b is not captured
+	is.Equal(reason(err), "postgres.import.tables_not_captured")
+	is.True(strings.Contains(err.Error(), "public.b"))
+	is.Equal(reason(compareCaptured("p", set(), tb("a"))), "postgres.import.tables_not_captured")
+	is.Equal(reason(compareCaptured("p", set("a"), nil)), "postgres.import.tables_not_captured")
+}

@@ -205,8 +205,8 @@ func serverPreflight(ctx context.Context, q *pgx.Conn, p Params) (ServerInfo, er
 			return si, ce
 		}
 	}
-	// Invariant 3: the computed set must be the set Debezium captures.
-	// guard: cutover-captured-tables-equal tests=^TestPrepare_CapturedTablesMustEqualDebeziumsFilteredPublication$
+	// Invariant 3: the computed set must be the set Debezium captures
+	// (compareCaptured holds the guard; TestPrepare_CapturedTables... holds this call).
 	if p.DebeziumPublication != "" {
 		if err := CheckCapturedTables(ctx, q, p.DebeziumPublication, p.Tables); err != nil {
 			return si, err
