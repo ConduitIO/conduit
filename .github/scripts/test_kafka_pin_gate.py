@@ -232,6 +232,15 @@ class TestCodesAreWiredNotMentioned(Fixture):
             '\t_ = ErrA\n\tlog(fmt.Errorf("%w", err), ErrA)\n}\n')})
         self.assertEqual(g.wired_codes(src), set())
 
+    def test_a_return_inside_a_string_literal_does_not_count(self):
+        decl = f'package d\n\nimport "errors"\n\nvar ErrA = errors.New("{A}")\n\n'
+        for name, body in {
+            "string": 'func f() {\n\tmsg := "please return ErrA properly"\n\t_ = msg\n}\n',
+            "raw string": 'func f() {\n\tmsg := `please return ErrA properly`\n\t_ = msg\n}\n',
+            "errors.Is in a string": 'func f() {\n\tmsg := "errors.Is(err, ErrA)"\n\t_ = msg\n}\n',
+        }.items():
+            self.assertEqual(g.wired_codes(self.src({"d/e.go": decl + body})), set(), name)
+
     def test_errorf_counts_only_the_argument_the_w_verb_consumes(self):
         decl = f'package d\n\nimport (\n\t"errors"\n\t"fmt"\n)\n\nvar ErrA = errors.New("{A}")\n\n'
         wrapped = decl + 'func f(err error) {\n\t_ = fmt.Errorf("%v: %w", ErrA, err)\n}\n'

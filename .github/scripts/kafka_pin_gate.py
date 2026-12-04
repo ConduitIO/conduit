@@ -163,6 +163,24 @@ def _skip_string(text, i):
     return j + 1
 
 
+def _mask_literals(text):
+    """text with the contents of every string, rune and raw-string literal
+    replaced by same-length placeholders, so offsets line up with the original
+    and a keyword inside a literal is not code. Comments are already gone."""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        c = text[i]
+        if c in "\"'`":
+            j = min(_skip_string(text, i), n)
+            body = max(j - i - 2, 0)
+            out.append(c + "x" * body + (c if j - i >= 2 else ""))
+            i = j
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
 def _statement(text, start):
     """text[start:end] where end is the first newline or ';' at bracket depth 0,
     or the bracket that closes the enclosing block."""
@@ -231,16 +249,21 @@ def _w_args(args):
 
 
 def is_used(joined, name):
+    """Whether name is used in joined (comment-free Go source). The patterns run
+    on a masked copy; the original is read only for an Errorf format string."""
+    masked = _mask_literals(joined)
     n = re.compile(r"\b" + re.escape(name) + r"\b")
-    for m in re.finditer(r"\breturn\b", joined):
-        if n.search(_statement(joined, m.end())):
+    for m in re.finditer(r"\breturn\b", masked):
+        if n.search(_statement(masked, m.end())):
             return True
-    for m in re.finditer(r"\berrors\.Is\(", joined):
-        args = _call_args(joined, m.end() - 1)
+    for m in re.finditer(r"\berrors\.Is\(", masked):
+        args = _call_args(masked, m.end() - 1)
         if len(args) >= 2 and args[1] == name:
             return True
-    for m in re.finditer(r"\bErrorf\(", joined):
-        if name in _w_args(_call_args(joined, m.end() - 1)):
+    for m in re.finditer(r"\bErrorf\(", masked):
+        paren = m.end() - 1
+        margs, oargs = _call_args(masked, paren), _call_args(joined, paren)
+        if margs and name in _w_args(oargs[:1] + margs[1:]):
             return True
     return False
 
