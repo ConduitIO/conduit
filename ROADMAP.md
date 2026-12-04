@@ -466,7 +466,11 @@ will not make v0.23 moves on to v0.24 in the same way.
       refuses every SMT on a class it has not verified (`kc.smt_class_unverified`, Debezium MySQL), a translated
       Debezium chain whose converter may write a default in place of NULL blocks (`kc.smt_converter_default`), and
       Debezium output mode refuses data-changing SMTs (`kc.smt_debezium_output`); each needs its own
-      `--accept-gap-code`
+      `--accept-gap-code`. A-4 (A4 of the drift check): a record a migrated chain fails halts the pipeline under the
+      default DLQ instead of replaying in `Recovering`: `flatten.key_collision`, `flatten.not_structured`,
+      `field.set.from_missing`, `field.set.side_not_structured` and the new `smt.record_rejected` (the `error`
+      processor's new `code` setting, set by `migrate`) join the engine-fatal list, each with a written argument; the
+      translators that can fail a record do not merge before it
 - [ ] _Moved from v0.22._ **Rest of the Kafka Connect SMT pack**: Cast, TimestampConverter,
       TimezoneConverter, ExtractChangedRecordState, EventRouter, PartitionRouting,
       DropHeaders/InsertHeader/HeaderFrom, ReplaceField include, and the schema-carrying sides
