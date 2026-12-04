@@ -244,16 +244,19 @@ func isEncoder(env Env, where string, p *processor.Instance) (bool, error) {
 		return false, nil
 	}
 	standalone, ok := processorKind(env, p.Plugin)
-	if ok && !standalone {
-		return true, nil
+	// Invariant 3: a name match is not trusted; only a built-in resolution is
+	// the encoder, anything else is refused.
+	// guard: startcheck-encoder-must-resolve-builtin tests=^TestCheck_EncoderIsResolvedNotTrustedByName$
+	if !ok || standalone {
+		why := "resolves to a standalone plugin, which would run instead of the built-in encoder"
+		if !ok {
+			why = "cannot be resolved to the built-in encoder"
+		}
+		return false, refuse(CodeEncodeNotBuiltin, where,
+			fmt.Sprintf("processor %q (%s) is named like the built-in %s but %s", p.ID, p.Plugin, encodePlugin, why),
+			"use builtin:debezium.encode, and rename or remove any standalone processor called debezium.encode")
 	}
-	why := "resolves to a standalone plugin, which would run instead of the built-in encoder"
-	if !ok {
-		why = "cannot be resolved to the built-in encoder"
-	}
-	return false, refuse(CodeEncodeNotBuiltin, where,
-		fmt.Sprintf("processor %q (%s) is named like the built-in %s but %s", p.ID, p.Plugin, encodePlugin, why),
-		"use builtin:debezium.encode, and rename or remove any standalone processor called debezium.encode")
+	return true, nil
 }
 
 func (t *topology) encoders(env Env) ([]located, error) {
@@ -317,6 +320,9 @@ func debeziumEnabledSources(pl *pipeline.Instance, t *topology) (map[int]bool, e
 			continue
 		}
 		v, err := strconv.ParseBool(raw)
+		// Invariant 3: a value that is not a boolean is refused, never read as
+		// "off" (ParseBool returns false with the error).
+		// guard: startcheck-enabled-must-be-boolean tests=^TestCheck_DebeziumEnabledMustBeABoolean$
 		if err != nil {
 			return nil, refuse(CodeEnabledInvalid,
 				fmt.Sprintf("/connectors/%d/settings/%s", i, debeziumEnabledSetting),
