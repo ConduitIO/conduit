@@ -652,26 +652,8 @@ const (
 )
 
 func fieldVerbOwners(tokens []string) fieldOwners {
-	claim := map[string]bool{}
-	for _, r := range fieldActionRules {
-		for f := range inflectAll(r.verbs) {
-			claim[f] = true
-		}
-		for f := range inflectAll(r.standalone) {
-			claim[f] = true
-		}
-	}
-	for f := range inflectAll(keepVerbs) {
-		claim[f] = true
-	}
+	claim, exposure := ownerVerbSets()
 	keep := inflectAll(keepVerbs)
-	exposure := map[string]bool{}
-	for f := range inflectAll(fieldActionRules[0].verbs) { // the mask rule's verbs
-		exposure[f] = true
-	}
-	for f := range inflectAll(fieldActionRules[0].standalone) {
-		exposure[f] = true
-	}
 	nouns := pluralize(fieldNouns)
 	fo := fieldOwners{words: tokens}
 	for n, w := range tokens {
@@ -704,6 +686,26 @@ func fieldVerbOwners(tokens []string) fieldOwners {
 		}
 	}
 	return fo
+}
+
+// ownerVerbSets returns every verb that can claim a field noun (field
+// actions, standalone cues and keep verbs) and the subset on the exposure
+// side (the mask rule's verbs, which hide or drop a value).
+func ownerVerbSets() (claim, exposure map[string]bool) {
+	claim, exposure = map[string]bool{}, map[string]bool{}
+	for _, r := range fieldActionRules {
+		for f := range inflectAll(append(append([]string{}, r.verbs...), r.standalone...)) {
+			claim[f] = true
+		}
+	}
+	for f := range inflectAll(keepVerbs) {
+		claim[f] = true
+	}
+	mask := fieldActionRules[0] // field.exclude, the capMask rule
+	for f := range inflectAll(append(append([]string{}, mask.verbs...), mask.standalone...)) {
+		exposure[f] = true
+	}
+	return claim, exposure
 }
 
 // contrastBetween reports whether a contrast cue sits between tokens a and b.
