@@ -820,6 +820,21 @@ var secretShapes = map[string]string{
 	"signature":                    "https://h/c?signature=PLACEHOLDER_SECRET_PW",
 	"auth":                         "https://h/c?auth=PLACEHOLDER_SECRET_PW",
 	"mongodb uri":                  "mongodb://u:PLACEHOLDER_SECRET_PW@h",
+	"gcp service account json":     `{"type":"service_account","private_key_id":"k1","private_key":"-----BEGIN PRIVATE KEY-----PLACEHOLDER_SECRET_KEY-----END PRIVATE KEY-----"}`,
+	"json client_secret":           `{"client_id":"c","client_secret":"PLACEHOLDER_SECRET_PW"}`,
+	"json password":                `{"password": "PLACEHOLDER_SECRET_PW"}`,
+	"json single quotes":           `{'password':'PLACEHOLDER_SECRET_PW'}`,
+	"yaml colon":                   "password: PLACEHOLDER_SECRET_PW",
+	"spaced equals":                "host=h password = PLACEHOLDER_SECRET_PW",
+	"slash in url password":        "https://u:PLACEHOLDER/SECRET@h/x",
+	"question mark in password":    "https://u:PLACEHOLDER?SECRET@h/x",
+	"hash in password":             "https://u:PLACEHOLDER#SECRET@h/x",
+	"oracle slash in password":     "jdbc:oracle:thin:scott/PLACEHOLDER/SECRET@//h:1521/svc",
+	"oracle colon in password":     "jdbc:oracle:thin:scott/PLACEHOLDER:SECRET@h:1521:sid",
+	"go mysql tcp dsn":             "u:PLACEHOLDER_SECRET_PW@tcp(h:3306)/db",
+	"go mysql unix dsn":            "u:PLACEHOLDER_SECRET_PW@unix(/var/run/mysqld.sock)/db",
+	"short name pw":                "jdbc:postgresql://h/db?pw=PLACEHOLDER_SECRET_PW",
+	"short name suffix":            "jdbc:postgresql://h/db?db_pw=PLACEHOLDER_SECRET_PW",
 }
 
 func TestSecretShapes_LintEmitAgree(t *testing.T) {
@@ -833,6 +848,9 @@ func TestSecretShapes_LintEmitAgree(t *testing.T) {
 	for _, v := range []string{
 		"jdbc:postgresql://h:5432/db?user=a&sslmode=require", "https://h1:9200,https://h2:9200",
 		"jdbc:oracle:thin:@//h:1521/svc", "a@b.example", "/etc/conf@x/y",
+		"mongodb://h/db?authSource=admin&authMechanism=SCRAM-SHA-256", "jdbc:postgresql://h/db?signal=1&passive=true",
+		"https://h:9200/x?email=a@b.example", `{"type":"service_account","private_key":"${file:/etc/k.json:private_key}"}`,
+		`{"password": ""}`, "pwd_policy=strict", "authSource=admin",
 		"jdbc:postgresql://h/db?password=${env:PG_PW}", "https://h/c?sig=${file:/etc/x:sig}",
 	} {
 		is := is.New(t)
@@ -920,5 +938,18 @@ func TestSecretDetector_CorpusParity(t *testing.T) {
 	}
 	if len(values) < 100 || pos == 0 || neg == 0 {
 		t.Fatalf("corpus walk found %d values (%d secret, %d not)", len(values), pos, neg)
+	}
+}
+
+// Short names ("auth", "sig", "pw", "pass") match only whole or delimited,
+// never inside another word: authSource, signal and passive are not secrets.
+// conduit kc lint reports a plaintext secret as an error, so a miss here breaks
+// users on every MongoDB url.
+func TestIsSecretParamName_ShortNamesAreNotSubstrings(t *testing.T) {
+	for _, n := range []string{"authSource", "authMechanism", "signal", "passive", "bypass", "design", "passthrough", "pwned"} {
+		is.New(t).True(!kcmigrate.IsSecretParamName(n)) // not a secret name
+	}
+	for _, n := range []string{"auth", "AUTH", "sig", "pw", "pass", "x_sig", "db.auth", "my-pw", "Authorization", "private_key", "client_secret"} {
+		is.New(t).True(kcmigrate.IsSecretParamName(n)) // a secret name
 	}
 }

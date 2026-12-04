@@ -42,49 +42,79 @@ func IsSecretKey(key string) bool {
 	return false
 }
 
-// SecretParamNames are the names of URL query parameters and similar
-// name=value pairs inside a value that carry a secret. One list serves lint
-// (LooksSecret) and the emitter (URLHasLiteralSecret), so the two cannot
-// disagree about what is a credential. Names are compared lower-case with
-// "_", "-" and "." removed, as a substring, so api_key, apiKey, X-Api-Key and secretId
-// all match. It errs wide: a false positive costs a note or a hidden diff
-// value, a miss leaks a secret.
-var SecretParamNames = []string{
-	"password", "passwd", "passphrase", "pwd", "pass", "secret", "token", "apikey", "accesskey",
-	"secretkey", "privatekey", "pvtkey", "sig", "signature", "credential", "auth",
-}
+// SecretParamNames are the long, unambiguous words that mark a parameter name
+// as a secret wherever they appear in it: they are matched as a substring of
+// the name lower-cased with "_", "-" and "." removed, so api_key, apiKey,
+// X-Api-Key, secretId and OAuthPvtKey all match.
+//
+// ShortSecretParamNames are too short to match inside other words ("authSource"
+// is not a credential, nor are "signal" or "passive"): they match only as the
+// whole name after the same normalization, or as a suffix delimited by "_",
+// "-" or "." (x_sig, db.auth). One pair of lists serves lint (LooksSecret)
+// and the emitter (IsLiteralSecret), so the two cannot disagree. Gaps in this
+// heuristic are tracked in the follow-up issue linked from #3587.
+var (
+	SecretParamNames = []string{
+		"password", "passwd", "passphrase", "secret", "token", "apikey", "accesskey",
+		"privatekey", "pvtkey", "credential", "authorization", "signature",
+	}
+	ShortSecretParamNames = []string{"pw", "pwd", "pass", "auth", "sig"}
+)
 
 // IsSecretParamName reports whether a parameter name marks its value as a
-// secret, by the rules of SecretParamNames.
+// secret, by the rules of SecretParamNames and ShortSecretParamNames.
 func IsSecretParamName(name string) bool {
-	n := strings.NewReplacer("_", "", "-", "", ".", "").Replace(strings.ToLower(name))
+	lower := strings.ToLower(name)
+	n := strings.NewReplacer("_", "", "-", "", ".", "").Replace(lower)
 	for _, s := range SecretParamNames {
 		if strings.Contains(n, s) {
+			return true
+		}
+	}
+	for _, s := range ShortSecretParamNames {
+		if n == s || strings.HasSuffix(lower, "_"+s) || strings.HasSuffix(lower, "-"+s) || strings.HasSuffix(lower, "."+s) {
 			return true
 		}
 	}
 	return false
 }
 
-var providerReference = regexp.MustCompile(`^\$\{[^}]*?:[^}]*\}$`)
+var (
+	providerReference = regexp.MustCompile(`^\$\{[^}]*?:[^}]*\}$`)
+	// pairPattern reads name=value, name = value, name: value, "name": "value"
+	// and 'name':'value'. The value is quoted, brace-quoted (SQL Server) or runs
+	// to a delimiter of URLs and property lists.
+	pairPattern  = regexp.MustCompile(`["']?([A-Za-z0-9_.%-]+)["']?\s*[:=]\s*("[^"]*"|'[^']*'|\{[^}]*\}|[^\s&;,()?"'{}][^\s&;,()?"']*)`)
+	oraclePrefix = regexp.MustCompile(`(?i)^jdbc:oracle:[a-z0-9]+:`)
+)
 
 // HoldsLiteralSecret is the one detector for a secret embedded in a value
 // whose key is not secret-typed. Lint (LooksSecret) and the emitter
-// (IsLiteralSecret, on every config value) both call it, so they cannot
-// disagree. It reads leniently and never needs the value to be a valid or
-// translatable URL or DSN. A value is split on commas (a host list), and each
-// part is searched for
-//   - userinfo: user:pw@host, :pw@host (empty user), and Oracle thin
-//     user/pw@host (jdbc:oracle:thin:scott/tiger@//h:1521/svc), and
-//   - name=value pairs separated by ? & ; ( ) or white space (query
-//     parameters, SQL Server properties, MySQL address=(password=pw)),
-//     whose name IsSecretParamName accepts.
+// (IsLiteralSecret, on every config value) both call it. It reads leniently and
+// never needs the value to be a valid or translatable URL, DSN or document. It
+// looks for
+//   - userinfo in every comma-separated part: user:pw@host, :pw@host, a raw
+//     / ? # inside the password (the last @ before the host wins), Go MySQL
+//     user:pw@tcp(host)/db, and Oracle thin user/pw@host;
+//   - name/value pairs in any of the forms of pairPattern (query parameters,
+//     SQL Server and DB2 properties, MySQL address=(password=pw), YAML, JSON
+//     key files such as a GCP service account) whose name IsSecretParamName
+//     accepts.
 //
 // A config-provider reference is not a literal. It returns a bool only; the
 // value is never returned or logged.
 func HoldsLiteralSecret(value string) bool {
 	for _, seg := range strings.Split(value, ",") {
-		if segmentHoldsSecret(strings.TrimSpace(seg)) {
+		if userinfoHoldsSecret(strings.TrimSpace(seg)) {
+			return true
+		}
+	}
+	for _, m := range pairPattern.FindAllStringSubmatch(value, -1) {
+		name := m[1]
+		if n, err := url.QueryUnescape(name); err == nil {
+			name = n
+		}
+		if IsSecretParamName(name) && literalValue(m[2]) {
 			return true
 		}
 	}
@@ -96,58 +126,56 @@ func literalValue(v string) bool {
 	if u, err := url.QueryUnescape(v); err == nil {
 		v = u
 	}
+	if len(v) >= 2 && (v[0] == '"' || v[0] == '\'') && v[len(v)-1] == v[0] {
+		v = strings.TrimSpace(v[1 : len(v)-1])
+	}
 	return v != "" && !providerReference.MatchString(v)
-}
-
-func segmentHoldsSecret(seg string) bool {
-	if userinfoHoldsSecret(seg) {
-		return true
-	}
-	pieces := strings.FieldsFunc(seg, func(r rune) bool {
-		return strings.ContainsRune("?&;() \t\r\n", r)
-	})
-	for _, pc := range pieces {
-		name, v, ok := strings.Cut(pc, "=")
-		if !ok {
-			continue
-		}
-		if n, err := url.QueryUnescape(name); err == nil {
-			name = n
-		}
-		if IsSecretParamName(name) && literalValue(v) {
-			return true
-		}
-	}
-	return false
 }
 
 // userinfoHoldsSecret finds a password before the "@" that ends the credentials.
 func userinfoHoldsSecret(seg string) bool {
 	if i := strings.Index(seg, "://"); i >= 0 {
 		rest := seg[i+3:]
-		end := strings.IndexAny(rest, "/?#")
-		if end < 0 {
-			end = len(rest)
+		at := strings.LastIndex(rest, "@")
+		if at < 0 {
+			return false
 		}
-		authority := rest[:end]
-		if at := strings.LastIndex(authority, "@"); at >= 0 {
-			_, pw, ok := strings.Cut(authority[:at], ":")
-			return ok && literalValue(pw)
+		cred := rest[:at]
+		if strings.ContainsAny(cred, "=&") {
+			// The @ sits in a query or path (?email=a@b): only the authority counts.
+			end := strings.IndexAny(rest, "/?#")
+			if end < 0 {
+				end = len(rest)
+			}
+			at = strings.LastIndex(rest[:end], "@")
+			if at < 0 {
+				return false
+			}
+			cred = rest[:at]
 		}
-		return false
+		user, pw, ok := strings.Cut(cred, ":")
+		return ok && !strings.ContainsAny(user, "/?#@") && literalValue(pw)
 	}
-	// No "://": Oracle thin, jdbc:oracle:thin:user/password@host.
-	if !strings.HasPrefix(strings.ToLower(seg), "jdbc:") {
-		return false
+	// Go MySQL driver: user:pw@tcp(host:3306)/db, user:pw@unix(/path)/db.
+	for _, proto := range []string{"@tcp(", "@unix("} {
+		if at := strings.LastIndex(seg, proto); at >= 0 {
+			user, pw, ok := strings.Cut(seg[:at], ":")
+			return ok && !strings.ContainsAny(user, "/?#@ ") && literalValue(pw)
+		}
 	}
-	at := strings.Index(seg, "@")
-	if at < 0 {
-		return false
+	// Oracle thin: jdbc:oracle:thin:user/password@host. The password may hold
+	// : or /, so the credentials run to the last @ (or the @// of an easy-connect url).
+	if loc := oraclePrefix.FindStringIndex(seg); loc != nil {
+		rest := seg[loc[1]:]
+		at := strings.Index(rest, "@//")
+		if at < 0 {
+			at = strings.LastIndex(rest, "@")
+		}
+		if at < 0 {
+			return false
+		}
+		_, pw, ok := strings.Cut(rest[:at], "/")
+		return ok && literalValue(pw)
 	}
-	cred := seg[:at]
-	if c := strings.LastIndex(cred, ":"); c >= 0 {
-		cred = cred[c+1:]
-	}
-	_, pw, ok := strings.Cut(cred, "/")
-	return ok && literalValue(pw)
+	return false
 }
