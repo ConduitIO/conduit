@@ -20,12 +20,17 @@ reproduced both bugs below on released v0.17.0 and v0.22.0.
   first one again. Fix: #3605 at `c8ad31b9`.
 
 Fresh-context review of the fixes (#3606 at `55939930`, #3605 at `c8ad31b9`) found two more gaps of the same classes,
-both fixed in the same PRs (see "Gaps found in review of the fixes"):
+and the next round (#3606 at `46e6a834`, #3605 at `5084a3a8`) one more, plus a design objection to the fix for C. All are
+fixed in the same PRs (see "Gaps found in review of the fixes"):
 
 - **Bug C. File reconciliation dropped positions the same way as B2.** Renaming a source connector in a `pipelines.path`
   file and restarting ran the same actions builder with no gate (#3605 `5084a3a8`).
 - **Bug D. A pipeline of unknown origin was kept and then resumed.** A pipeline a pre-v0.23 release provisioned from a
   file, whose file was removed, kept consuming and writing after the restart with only a warning (#3606 `46e6a834`).
+- **Bug E. The `conduit run --dev` watcher recorded a deploy origin for file pipelines.** The fix for A recorded
+  "deployed" in every apply, and the dev watcher applies the files of `pipelines.path` through the same apply path. A
+  pipeline the watcher created from a file, with its file later removed, was resumed silently after a restart without
+  `--dev`, where v0.22.0 deleted it (#3606 `f1b86c89`).
 
 No production report is known. Anyone who deployed a pipeline with `conduit pipelines deploy` (or `apply`, or the MCP
 deploy tool) on v0.17.0 to v0.22.0 and then restarted `conduit run` lost the pipeline and its positions at that restart.
@@ -46,6 +51,7 @@ All dates 2026.
 | 11-25 | v0.22.0 ships with both bugs. |
 | 12-04 | #3605 opened for the doubled connector id. The review (changes-needed @ `176c42a3`) reproduces Bug A on v0.17.0 and v0.22.0 and shows the head CLI resetting a position against an older server. |
 | 12-04 | Fixes written: #3606 (A), #3605 `c8ad31b9` (B). This postmortem. |
+| 12-04 | Review of #3606 `46e6a834` finds Bug E (dev watcher). Review of #3605 `5084a3a8` objects to config version 2.3 as the opt-in for C and recommends an operator flag. Both fixed (#3606 `f1b86c89`, #3605 `c00fda55`). |
 
 ## Impact
 
@@ -80,6 +86,11 @@ All dates 2026.
 - **Bug D (observed on #3606 `55939930`).** A pipeline file-provisioned by v0.22.0 and running, file removed, server
   restarted on the fix: the pipeline was kept, `STATUS_RUNNING`, consumed 10 new Kafka records and wrote them to its
   destination (20 delivered), with a warning as the only signal. The operator had removed the file to stop that data flow.
+- **Bug E (observed on #3606 `46e6a834`).** `conduit run --dev`, a new `p.yaml` in `pipelines.path` (the watcher
+  created the pipeline and it delivered 10 records), `p.yaml` removed (dev leaves the pipeline running, as documented),
+  SIGTERM, 10 more records produced, restart without `--dev`: the pipeline was kept, `STATUS_RUNNING`, and
+  delivered the 10 new records (`"deleted":[]`), with no `pipeline_origin_unknown` and no warning. v0.22.0 deletes it in the same sequence.
+  Only introduced by the first fix for A; it never shipped in a release.
 - **Affected versions.** v0.17.0 through v0.22.0 inclusive, including every v0.20.x and v0.21.x patch. Checked in the
   code of v0.17.0, v0.18.0, v0.19.0, v0.20.0, v0.20.7, v0.21.0, v0.21.2, v0.22.0, `release/v0.20.x` and
   `release/v0.22.x`: `transactionalImport` imports with `ProvisionTypeConfig` and `deleteOldPipelines` deletes on
@@ -143,6 +154,14 @@ right; resuming was not: `lifecycleService.Init` runs after provisioning and res
 pipeline, so "kept" meant "running". CLAUDE.md names the case: where code cannot tell whether continuing is safe, stop
 with a coded error, never log a warning and go on.
 
+### E. A second writer of the same tag, behind the same function
+
+The fix for A made `transactionalImport` record "deployed" because it believed its callers were deploy, `apply` and the
+MCP tool. The `--dev` watcher is a fourth caller: it applies the files of `pipelines.path` through `ApplyPlanLive`, so a
+pipeline the watcher creates from a file got the deploy record and lost its file record. That is the same shape as A (one
+marker, two origins) one level down, and it was missed for the same reason: the author listed the callers of the apply
+function that the postmortem named, not every caller of the function that writes the record.
+
 ## Detection
 
 Neither bug had a test, an alert or a user report. A is a missing-restart blind spot of the test suite. Both were found
@@ -151,7 +170,9 @@ by the fresh-context review that CLAUDE.md requires for Tier 1, which read the e
 run the apply path against a live server and verified positions across an apply, but not across a restart, and
 had listed the older-server case as a known gap instead of a blocker. The second review round ran real Kafka 4.0.0 and
 Postgres 16 and the released binary, and found C and D by exercising the paths next to the diff (a restart after a rename;
-a restart after a file removal) rather than by reading it.
+a restart after a file removal) rather than by reading it. The third round found E the same way (`--dev`, add a file,
+remove it, restart) and objected to the opt-in chosen for C: a config-schema field is a public contract (CLAUDE.md), needs
+an ADR, and as a standing field in the file is a weaker opt-in than the one the apply side has.
 
 ## Fixes
 
@@ -160,20 +181,35 @@ a restart after a file removal) rather than by reading it.
 | A, D | `Init` decides on proof of origin, recorded under separate store keys bound to the pipeline's `CreatedAt` (a stale record proves nothing; the last writer owns). **File proof** (`provisioning:file-origin:<id>`, written when Init creates or adopts the pipeline) deletes it when its file is gone. **Deploy proof** (`provisioning:deploy-origin:<id>`, written in the same transaction as every apply; an empty-plan apply also writes it) keeps it and lets it resume, without a warning. **No proof** (an older release, a crash between import and record, an unreadable or stale record, or both records) keeps the pipeline and its positions and does **not** resume it: it is marked stopped with `provisioning.pipeline_origin_unknown`, which says how to resume (apply its config) or delete it (file back, restart, remove, restart). The pipeline's stored format and `ProvisionType` values do not change. | #3606 (`45f89b4de`, `0bf42883e`, `46e6a834b`; `55939930c` only regenerates `llms*.txt`) |
 | B1 | `pipelineDocument` removes the prefixes `Enrich` added; the planner compares with `cmpopts.EquateEmpty()`. | #3605 `176c42a3` |
 | B2 | `Plan` marks every delete of a source connector that has a stored position (`Change.DropsPosition`, code `provisioning.connector.delete_drops_position`; an unreadable or unknown position is marked). `ApplyPlan` and `ApplyPlanLive` refuse such a plan with `provisioning.position_reset_refused` unless `WithPositionReset` is passed; the CLI flag is `--allow-position-reset` on `deploy` and `apply`. The plan (text and `--json`: `changes[].dropsPosition`, `summary.dropsPosition`) names the drop. The MCP `apply` tool cannot set the flag. | #3605 `c8ad31b9` |
-| C | `importPipeline` takes optional vetoes that run after the stored state is read and before the first action. `provisionPipeline` passes `positionGuard`, which marks drops like `Plan` does and refuses with `provisioning.position_reset_refused`: nothing is applied, the pipeline is marked stopped with the reason so it is not resumed under its old config, and for a pure rename (same type, plugin and settings) the suggestion names the id to keep. Per-pipeline opt-in in the YAML: `allow-position-reset: true`, config version 2.3, read only by startup provisioning. | #3605 `5084a3a82` |
+| C | `importPipeline` takes optional vetoes that run after the stored state is read and before the first action. `provisionPipeline` passes `positionGuard`, which marks drops like `Plan` does and refuses with `provisioning.position_reset_refused`: nothing is applied, the pipeline is marked stopped with the reason so it is not resumed under its old config, and for a pure rename (same type, plugin and settings) the suggestion names the id to keep. Opt-in: the operator-level server flag `--pipelines.allow-position-reset=<id1,id2>` (config key `pipelines.allow-position-reset`, env `CONDUIT_PIPELINES_ALLOW_POSITION_RESET`), read only by startup provisioning and only for the listed pipeline ids; it logs the connectors whose positions it deletes and warns about a listed id that is not in the directory. The first version of this fix used a pipeline-level `allow-position-reset` field in config version 2.3; that was removed (see "Gaps found in review of the fixes"). | #3605 `5084a3a82` (gate), `c00fda55d` (flag replaces 2.3) |
+| E | The dev watcher marks its applies with `provisioning.WithFileOrigin(ctx)`, a context value that only in-process code can set (the API cannot). `recordApplyOrigin` (was `recordDeployOrigin`) then records the file origin instead of the deploy origin, so a watcher-created pipeline keeps file semantics: file removed and restarted without `--dev`, it is deleted, as on v0.22.0. If the record cannot be written the pipeline has no proof and is stopped with `provisioning.pipeline_origin_unknown`, so an origin that cannot be told apart is never resumed. | #3606 `f1b86c890` |
 | B3 | The CLI detects an older server from `Diff.position_accounting` (proto field 4) in the `PlanPipeline` response, which only servers with B2 set, and refuses plan and apply with `provisioning.server_too_old` before sending `ApplyPipeline`. Not a version-string compare: nightlies and development builds break those. `GetInfo`'s version is used only in the message. | #3605 `c8ad31b9` |
 
 ### Gaps found in review of the fixes
 
 Both are fixed, not deferred.
 
-- **C. Position drop on file reconciliation** (#3605 `5084a3a82`). Refused at startup, pipeline left as stored and
-  stopped, `allow-position-reset: true` per pipeline as the explicit opt-in, rename hint when the new connector has the
-  same type, plugin and settings. The test `TestKafka_RenamedSourceInPipelinesPath_RefusedAtRestart` runs a real build
+- **C. Position drop on file reconciliation** (#3605 `5084a3a82`, opt-in changed in `c00fda55d`). Refused at startup,
+  pipeline left as stored and stopped, rename hint when the new connector has the same type, plugin and settings. The
+  explicit opt-in is the server flag `--pipelines.allow-position-reset=<ids>`, not a pipeline config field (below). The test
+  `TestKafka_RenamedSourceInPipelinesPath_RefusedAtRestart` runs a real build
   against real Kafka and fails on `c8ad31b9`.
 - **D. Orphaned legacy file pipeline resumed** (#3606 `46e6a834b`). Three-state decision above. The first-version text
   said "kept (warning)" and omitted that the pipeline kept running; that was wrong. `TestKafka_OrphanFilePipelineIsKeptButNotResumed`
   fails on `55939930c`.
+- **E. Dev-watcher pipelines recorded as deployed** (#3606 `f1b86c890`). See the table. `TestKafka_DevWatcherPipelineKeepsFileSemantics`
+  runs the reviewer's exact sequence with a real build and real Kafka and fails on `46e6a834`; unit tests
+  `TestApply_MarksFileOrigin` and `TestApplyPlan_FileOriginIsRecordedAsFile` fail without the mark. The same round made
+  a failed "mark stopped" write return an error from `Init` (`stopOrphan` and `stopRefused` no longer log "it may resume"
+  and carry on); the in-memory status is already changed when the write fails, so the pipeline is not resumed in that
+  process.
+- **Config 2.3 replaced by the operator flag** (#3605 `c00fda55d`). A new pipeline config version is a public schema
+  change: it needs an ADR and a versioning plan, newly written files warn and fall back on v0.22 and older, and it cannot
+  go into the v0.22.x and v0.20.x patches. A field left in a file is also a standing opt-in: every later rename resets
+  positions with no refusal. The flag needs no schema change, backports cleanly, and follows the `allowLiveRestartApply`
+  model (an operator setting, not something a file or an API caller carries). Decision: flag, no ADR, config version stays
+  2.2 (the files are identical to the merge base). The CLI's `--allow-position-reset` stays: it binds one reviewed plan by
+  hash on a live apply, a different surface, and the two do not interact.
 - A side effect of the D fix: pipelines deployed on v0.17 to v0.22 have no record, so they come up **stopped, once**, after
   the upgrade, with `provisioning.pipeline_origin_unknown`. `conduit pipelines apply <file> --yes` claims them. This is
   the price of fail-closed and needs a line in the release notes.
@@ -188,14 +224,19 @@ Known remaining gaps, stated rather than deferred away:
   `--allow-position-reset`.
 - Downgrade: an older binary ignores the records and deletes deployed pipelines at restart again (Bug A), and does not
   gate file renames (Bug C).
-- `--allow-position-reset` crosses the wire as a request field, not as an operator-level server switch like
-  `allowLiveRestartApply`. It names one reviewed plan (the hash binds it); the MCP tool never sets it.
+- `--allow-position-reset` (apply side) crosses the wire as a request field, not as an operator-level server switch like
+  `allowLiveRestartApply`. It names one reviewed plan (the hash binds it); the MCP tool never sets it. The restart-side
+  opt-in is the operator flag `--pipelines.allow-position-reset`, which has no plan to bind to: if the id stays in the
+  flag, every later rename or removal in that pipeline's file resets its position without a refusal. It warns on every
+  use and the runbook says to remove it after the one start; that is a mitigation, not a guarantee.
 - The empty-plan apply that claims an orphan, and an in-place live apply, are the only ways to write the deploy record
   after the pipeline exists; an in-place live apply of a legacy pipeline does not write it (an empty or restart-class
   apply does).
-- `allow-position-reset` needs config version 2.3, a new schema version. That is a public config contract change; no ADR
-  was written for it (CLAUDE.md asks for a design doc or ADR for config-schema changes). DeVaris to decide whether one is
-  required before merge.
+- The restart opt-in is an operator flag, not a pipeline config field, so there is no config-schema change and no ADR
+  question for it. The 2.3 version was removed before any release (decision 7 below).
+- The dev watcher's pipelines and the `--dev` hot-reload now depend on `WithFileOrigin` being passed by every in-process
+  caller that applies a file from `pipelines.path`. Today the watcher is the only one; a future caller must pass it or its
+  pipelines are recorded as deployed (Bug E again). The runbook and `origin.go` say so.
 - The two PRs conflict with each other (`plan.go`, `service.go`, `llms*.txt`; checked with a trial merge). The resolution
   is mechanical: keep both sides (`planForApply` plus the deploy-origin call in the empty-plan branch; both sets of helpers
   in `service.go`), regenerate `llms*.txt`.
@@ -212,8 +253,11 @@ Known remaining gaps, stated rather than deferred away:
 | `TestDeployCommand_Plan_ListsPositionDrop`, `..._Apply_RefusesPositionDropWithoutFlag` | The plan names the drop (text and `--json`, envelope-schema valid); no apply without the flag. | in #3605 |
 | `TestService_Init_KeepsDeployedPipeline`, `TestService_Init_StopsPipelineWithoutOriginProof`, `..._FailedStopIsLoud`, `TestApplyPlan_EmptyPlanClaimsOrphan` | Deploy proof keeps and resumes; no proof stops with the code; a failed stop is loud; an empty apply claims. The stop fails with the veto removed (verified). | in #3606 |
 | `tests/deployrestart` Kafka tests (`TestKafka_DeployedPipelineResumesAfterRestart`, `TestKafka_OrphanFilePipelineIsKeptButNotResumed`) | Real build, real Kafka 4.0.0: a deployed pipeline resumes and delivers 1..100 with nothing skipped (fails on v0.22.0); an orphan is kept, stopped, claimable and resumes from its position (fails on `55939930c`). `CONDUIT_TEST_KAFKA`, `CONDUIT_DEPLOYRESTART_OLD_BIN`. | in #3606, **not in CI** |
-| `TestService_Init_RefusesPositionDrop`, `TestPositionGuard`, `TestParse_AllowPositionReset` | The Init path refuses, stops, hints; the guard table; the 2.3 field and its warning. Fails with the guard removed (verified). | in #3605 |
-| `tests/deployposition` Kafka test (`TestKafka_RenamedSourceInPipelinesPath_RefusedAtRestart`) | Real build, real Kafka: rename in a `pipelines.path` file refused at restart, old connector and position kept, then allowed by the flag. Fails on `c8ad31b9`. | in #3605, **not in CI** |
+| `TestService_Init_RefusesPositionDrop`, `TestPositionGuard`, `TestService_Init_PositionResetFlagIsLoud`, `TestService_Init_RefusalStopFailureIsReported` | The Init path refuses, stops, hints and names `--pipelines.allow-position-reset`; the guard table (allowed by the flag, another pipeline listed, never started); the flag's warnings; a failed stop is returned. Fails with the guard removed (verified). | in #3605 |
+| `TestConfigWithFlags` (position reset case), `TestConfigPositionResetFromEnvAndFile` | The flag, the config key and `CONDUIT_PIPELINES_ALLOW_POSITION_RESET` all reach `Config.Pipelines.AllowPositionReset`. | in #3605 |
+| `TestApply_MarksFileOrigin`, `TestApplyPlan_FileOriginIsRecordedAsFile`, `TestService_Init_FailedStopIsReported` | The dev watcher marks its applies as file-owned; an apply with the mark records the file origin; a failed orphan stop is returned. Fail at `46e6a834` (verified for the dev test by reverting the mark). | in #3606 |
+| `tests/deployrestart` `TestKafka_DevWatcherPipelineKeepsFileSemantics` | Real build, real Kafka 4.0.0: `run --dev`, add a file, 50 records, remove the file, SIGTERM, 50 more, restart without `--dev`: the pipeline is deleted and nothing more is delivered. Fails on a build of `46e6a834`; passes on v0.22.0 and on the fix. | in #3606, **not in CI** |
+| `tests/deployposition` Kafka test (`TestKafka_RenamedSourceInPipelinesPath_RefusedAtRestart`) | Real build, real Kafka: rename in a `pipelines.path` file refused at restart, old connector and position kept; a flag listing another pipeline does not unlock it; `--pipelines.allow-position-reset=kp` applies it. Fails on `c8ad31b9`, and on `5084a3a8` (no such flag). | in #3605, **not in CI** |
 | `tests/deployposition` | Real binaries: renamed source refused, position intact, then allowed with the flag; v0.22.0 server refused (`CONDUIT_DEPLOYPOSITION_OLD_BIN`). The rename test fails on `176c42a3`. | in #3605, **not in CI** |
 
 Open actions (none done by these PRs):
@@ -222,8 +266,9 @@ Open actions (none done by these PRs):
    the always-report/fail-closed detector
    (path: `pkg/provisioning`, `cmd/conduit/internal/deploy`, `pkg/http/api`), then make them required after a green
    history. Until then they are checks that exist and are run by hand.
-2. Add `pkg/provisioning` to the `tools/guardmut` scope so the two new guards are killed by the mutation gate rather
-   than checked by hand (`guard: deploy-origin-kept`, `guard: position-reset-refused`).
+2. Add `pkg/provisioning` to the `tools/guardmut` scope so the guards are killed by the mutation gate rather than
+   checked by hand (`orphan-origin-checked`, `position-reset-refused`, `init-position-reset-refused`; the dev watcher's
+   `dev-file-origin` is in `pkg/conduit/dev`, also outside the scope).
 3. Add "restart" and "next reconciliation" to the design-doc template's failure-mode list for any feature that
    creates persisted entities, and a line to the Tier 1 review checklist: for each new writer of a tag, list every
    reader of the tag.
@@ -231,9 +276,20 @@ Open actions (none done by these PRs):
    policy; the #3605 author session did not apply it).
 5. Decide the doubled-id migration and a whole-pipeline delete verb (see the gaps above).
 6. Decide (f): the fail-closed behavior for origin-unknown pipelines (stopped once after upgrade, claimed by `apply`).
-7. Decide (g): the per-pipeline `allow-position-reset` YAML field and config version 2.3, including whether it needs an ADR.
+7. Decision (g), made in review of #3605 `5084a3a8`: no config version 2.3 and no pipeline-level field; the opt-in is the
+   operator flag `--pipelines.allow-position-reset=<ids>` (flag, config key, env), which needs no ADR and no schema
+   change. Open for DeVaris: accept the flag in writing on #3605, and whether the sticky-flag residual risk (see the
+   gaps) is acceptable or the flag should expire (for example only honor an id once per store).
 8. Whenever code decides to delete something, review every caller of the code that decides, not only the entry points
    that call it (C was the gate sitting one level above the planner).
+9. Create the release-notes draft for the next release (v0.23, and for each patch line that gets these fixes) and put these
+   required lines in it: **deployed pipelines come up stopped once after the upgrade (no origin record yet), with
+   `provisioning.pipeline_origin_unknown`; run `conduit pipelines apply <file> --yes` and start them**; a source renamed
+   or removed in `pipelines.path` is refused at startup unless `--pipelines.allow-position-reset=<id>` is set for that one
+   start; `apply` refuses a plan that drops a source position unless `--allow-position-reset`. No draft exists today, and
+   the release-notes gate checks the tagged tree, so this action is the owner of the line until the draft is created.
+10. Every in-process caller that applies a file from `pipelines.path` through `ApplyPlan*` must pass
+    `provisioning.WithFileOrigin`; add a test or lint that fails when a new caller does not (today only the dev watcher).
 
 ## Release and backport plan (prepared, not executed; no branch or tag was created)
 
@@ -241,8 +297,14 @@ Open actions (none done by these PRs):
 branch, so a patch line needs a new branch from tag `v0.21.2`. Cherry-picks were tried on detached checkouts of the
 release refs (nothing committed or pushed). Commits, from the PR branches:
 
-- Fix A and D (#3606): `45f89b4de`, `0bf42883e`, `46e6a834b` (`55939930c` only regenerates `llms*.txt`; skip it).
-- Fix B and C (#3605): `176c42a39`, `c8ad31b96`, `5084a3a82`.
+- Fix A, D and E (#3606): `45f89b4de`, `0bf42883e`, `46e6a834b`, `f1b86c890` (`55939930c` only regenerates `llms*.txt`;
+  skip it).
+- Fix B and C (#3605): `176c42a39`, `c8ad31b96`, `5084a3a82`, `c00fda55d` (the last replaces config 2.3 with the operator
+  flag; it must go in with `5084a3a82`, so no release line ever has the 2.3 version).
+
+The cherry-pick trial below was run on the earlier commits only. `f1b86c890` and `c00fda55d` were not tried on the
+release lines, and the conflict statement was not re-run after the review fixes; redo the trial before backporting. The
+flag has no schema or wire change, so unlike the 2.3 field it can go into v0.22.x and v0.20.x.
 
 | Line | Has #3241? | Result of `cherry-pick -x`, B then A (`176c42a39 c8ad31b96 5084a3a82 45f89b4de 0bf42883e 46e6a834b`) |
 | --- | --- | --- |
