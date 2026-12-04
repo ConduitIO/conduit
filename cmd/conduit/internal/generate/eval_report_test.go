@@ -244,6 +244,64 @@ func summarize(records []evalRecord) evalSummary {
 	return s
 }
 
+// processorSplit reports the requests that need at least one processor apart
+// from the ones that need none (#2937: "report the processor-requiring subset
+// separately from the overall number"). The overall rate hides it: the no-
+// processor requests pass almost always, so a model that never uses a
+// processor still scores well on the pool.
+//
+// It is deliberately not part of evalSummary, which the replay golden
+// serializes: the golden stays comparable across this change.
+type processorSplit struct {
+	// Required are requests with at least one required capability (every
+	// capability tag in the corpus is a processor).
+	Required categoryScore `json:"required"`
+	// None are requests that need no processor.
+	None categoryScore `json:"none"`
+}
+
+func splitByProcessor(records []evalRecord) processorSplit {
+	s := processorSplit{
+		Required: categoryScore{Dimension: "processors", Value: "required"},
+		None:     categoryScore{Dimension: "processors", Value: "none"},
+	}
+	for _, r := range records {
+		cs := &s.None
+		if len(r.Capabilities) > 0 {
+			cs = &s.Required
+		}
+		cs.Total++
+		if r.ValidatePass {
+			cs.ValidatePass++
+		}
+		if r.SemanticMatch {
+			cs.SemanticMatch++
+		}
+		if r.GenerateOK {
+			cs.GenerateOK++
+		}
+	}
+	return s
+}
+
+// renderProcessorSplit renders the split as a markdown table.
+func renderProcessorSplit(s processorSplit) string {
+	var b strings.Builder
+	b.WriteString("| Requests | Count | Validate pass | Semantic match | Generate OK |\n")
+	b.WriteString("| --- | ---: | ---: | ---: | ---: |\n")
+	for _, c := range []categoryScore{s.Required, s.None} {
+		label := "need a processor"
+		if c.Value == "none" {
+			label = "need no processor"
+		}
+		fmt.Fprintf(&b, "| %s | %d | %d (%s) | %d (%s) | %d (%s) |\n", label, c.Total,
+			c.ValidatePass, pct(c.ValidatePass, c.Total),
+			c.SemanticMatch, pct(c.SemanticMatch, c.Total),
+			c.GenerateOK, pct(c.GenerateOK, c.Total))
+	}
+	return b.String()
+}
+
 // pct renders n/d as a percentage with one decimal, and "n/a" for d == 0.
 func pct(n, d int) string {
 	if d == 0 {

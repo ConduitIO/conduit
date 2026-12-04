@@ -211,6 +211,13 @@ func CatalogNames(cat []ConnectorInfo) []string {
 // touches it: an unsorted iteration would make the prompt — and therefore
 // every eval run — nondeterministic.
 func groundedParams(params config.Parameters) []ParamInfo {
+	return boundedParams(params, MaxOptionalParamsPerRole, MaxParamDescriptionLen)
+}
+
+// boundedParams is groundedParams with explicit caps: every required
+// parameter, then at most maxOptional optional ones, descriptions clipped to
+// maxDesc.
+func boundedParams(params config.Parameters, maxOptional, maxDesc int) []ParamInfo {
 	if len(params) == 0 {
 		return nil
 	}
@@ -222,7 +229,7 @@ func groundedParams(params config.Parameters) []ParamInfo {
 			Type:        p.Type.String(),
 			Default:     p.Default,
 			Required:    paramRequired(p),
-			Description: clipDescription(p.Description),
+			Description: clipTo(p.Description, maxDesc),
 		})
 	}
 	sort.Slice(all, func(i, j int) bool { return all[i].Key < all[j].Key })
@@ -238,7 +245,7 @@ func groundedParams(params config.Parameters) []ParamInfo {
 		if p.Required {
 			continue
 		}
-		if optional == MaxOptionalParamsPerRole {
+		if optional == maxOptional {
 			break
 		}
 		out = append(out, p)
@@ -260,12 +267,15 @@ func paramRequired(p config.Parameter) bool {
 // clipDescription flattens a parameter description to one line and truncates
 // it. Descriptions are authored prose with newlines and examples; unclipped
 // they dominate the prompt without adding grounding value.
-func clipDescription(s string) string {
+func clipDescription(s string) string { return clipTo(s, MaxParamDescriptionLen) }
+
+// clipTo is clipDescription with an explicit length.
+func clipTo(s string, n int) string {
 	s = strings.Join(strings.Fields(s), " ")
-	if len(s) <= MaxParamDescriptionLen {
+	if len(s) <= n {
 		return s
 	}
-	return s[:MaxParamDescriptionLen] + "…"
+	return s[:n] + "…"
 }
 
 // BuildSystemPrompt renders the grounding: the config version the parser
@@ -276,6 +286,12 @@ func clipDescription(s string) string {
 // is read from a file at runtime, so the same binary always grounds the same
 // way.
 func BuildSystemPrompt(cat []ConnectorInfo) string {
+	return buildSystemPrompt(cat, BuiltinProcessorCatalog())
+}
+
+// buildSystemPrompt is BuildSystemPrompt over an explicit processor catalog,
+// so a test can render a synthetic one.
+func buildSystemPrompt(cat []ConnectorInfo, procs []ProcessorInfo) string {
 	var b strings.Builder
 
 	b.WriteString("You generate Conduit pipeline configuration files.\n\n")
@@ -283,12 +299,15 @@ func BuildSystemPrompt(cat []ConnectorInfo) string {
 	fmt.Fprintf(&b, "- Output ONLY a pipeline config YAML document with version %q. No prose, no explanation.\n", GroundedConfigVersion)
 	b.WriteString("- Use ONLY the connectors listed below, referenced as \"builtin:<name>\" (e.g. \"builtin:postgres\").\n")
 	b.WriteString("- Never invent a connector, a processor, or a configuration parameter that is not listed.\n")
-	b.WriteString("- Set every required parameter of every connector you use.\n")
+	b.WriteString("- Set every required parameter of every connector and processor you use.\n")
+	b.WriteString(processorRules)
 	b.WriteString("- Never put a real credential in the output. Where a secret is needed, emit the literal placeholder TODO.\n")
 	b.WriteString("- A pipeline needs an id, at least one source connector, and at least one destination connector.\n\n")
 
 	b.WriteString("Shape:\n\n")
 	b.WriteString(groundingExample)
+	b.WriteString("\nShape with processors (this one drops records whose kind is test, then removes the ssn field):\n\n")
+	b.WriteString(groundingProcessorExample)
 	b.WriteString("\nAvailable connectors:\n")
 
 	for _, c := range cat {
@@ -303,6 +322,7 @@ func BuildSystemPrompt(cat []ConnectorInfo) string {
 		writeRole(&b, "destination", c.DestinationParams)
 	}
 
+	writeProcessors(&b, procs)
 	return b.String()
 }
 
@@ -364,4 +384,32 @@ pipelines:
         plugin: "builtin:log"
         settings:
           level: info
+`
+
+// groundingProcessorExample shows a processor in each place it can sit, with a
+// condition. It uses only processors every build has, and the same
+// generator and log connectors as groundingExample.
+const groundingProcessorExample = `version: "2.2"
+pipelines:
+  - id: example-with-processors
+    status: running
+    connectors:
+      - id: source
+        type: source
+        plugin: "builtin:generator"
+        settings:
+          format.type: structured
+      - id: destination
+        type: destination
+        plugin: "builtin:log"
+        settings:
+          level: info
+    processors:
+      - id: drop-test-records
+        plugin: "builtin:filter"
+        condition: '{{ eq .Payload.After.kind "test" }}'
+      - id: remove-ssn
+        plugin: "builtin:field.exclude"
+        settings:
+          fields: ".Payload.After.ssn"
 `
