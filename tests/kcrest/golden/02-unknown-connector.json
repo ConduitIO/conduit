@@ -1,0 +1,26 @@
+{
+  "name": "reads of a connector that does not exist",
+  "worker": "Apache Kafka Connect 4.0.0, connect-debezium:3.2 (Debezium 3.2.4.Final), captured 2026-12-03",
+  "steps": [
+    {
+      "source": "captured: GET /connectors/nope/status",
+      "request": {"method": "GET", "path": "/connectors/nope/status"},
+      "response": {"status": 404, "body": {"error_code": 404, "message": "No status found for connector nope"}}
+    },
+    {
+      "source": "Kafka Connect source wording, not captured on this worker",
+      "request": {"method": "GET", "path": "/connectors/nope"},
+      "response": {"status": 404, "body": {"error_code": 404, "message": "Connector nope not found"}}
+    },
+    {
+      "source": "Kafka Connect source wording, not captured on this worker",
+      "request": {"method": "GET", "path": "/connectors/nope/config"},
+      "response": {"status": 404, "body": {"error_code": 404, "message": "Connector nope not found"}}
+    },
+    {
+      "source": "Kafka Connect REST reference: an empty cluster lists no connectors (not captured)",
+      "request": {"method": "GET", "path": "/connectors"},
+      "response": {"status": 200, "body": []}
+    }
+  ]
+}
