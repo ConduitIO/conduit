@@ -24,10 +24,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
-	"unicode"
+	"unicode/utf8"
 
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
@@ -217,8 +218,8 @@ func Run(ctx context.Context, engine *rules.Engine, req Request) (Result, error)
 		return Result{}, err
 	}
 	out = append(out, pipelines...)
-	if tmpl := secretsTemplate(runs); tmpl != nil {
-		out = append(out, File{Path: SecretsTemplateFile, Content: tmpl})
+	if out, err = appendSecretsTemplate(out, runs); err != nil {
+		return Result{}, err
 	}
 	return Result{Report: rep, Files: out, OK: verdict(rep, req)}, nil
 }
@@ -375,6 +376,7 @@ func migrateConnector(cl rules.Classified, state string, workerDs []rules.Decisi
 	run.plan = plan
 	run.rc.Entries = rules.Entries(cl.Decisions) // Apply refines entries in place
 	emit.DropUnprotectedSASL(plan, run.rc.Entries, run.workerEntries)
+	emit.RetargetConnectionVariables(plan, run.rc.Entries, run.workerEntries)
 	run.rc.Pipeline = plan.File
 	run.rc.Target = &kcmigrate.Target{Source: plan.Plugin(emit.SideSource), Destination: plan.Plugin(emit.SideDestination)}
 	run.rc.Notes = append(run.rc.Notes, converterNotes(cl.Decisions, workerDs)...)
@@ -484,7 +486,14 @@ func renderPipelines(runs []connectorRun, rcs []kcmigrate.ReportConnector, req R
 
 // secretsTemplate lists every variable the pipelines reference, once, with
 // the keys it stands for. It never contains a value.
-func secretsTemplate(runs []connectorRun) []byte {
+//
+// The file is meant to be filled in and loaded as an env file or sourced by a
+// shell, so every line is a comment, blank, or NAME=. The comments carry text
+// from the input (the connector name, a key, a config-provider reference, a
+// connection string's literal parts), and commentText escapes everything in
+// it that could end the line. A variable name that is not a shell name is a
+// bug: the file is not written.
+func secretsTemplate(runs []connectorRun) ([]byte, error) {
 	var order []string
 	refs := map[string][]emit.Secret{}
 	for _, r := range runs {
@@ -499,42 +508,67 @@ func secretsTemplate(runs []connectorRun) []byte {
 		}
 	}
 	if len(order) == 0 {
-		return nil
+		return nil, nil
 	}
 	var b strings.Builder
 	b.WriteString("# Environment variables the migrated pipelines reference. migrate never writes their values.\n")
 	for _, env := range order {
+		if !shellName.MatchString(env) {
+			return nil, conduiterr.New(conduiterr.CodeInternal, fmt.Sprintf("migrate produced the variable name %q, which is not a shell variable name", env))
+		}
 		b.WriteString("\n")
 		for _, s := range refs[env] {
-			fmt.Fprintf(&b, "# %s: %s (%s)", commentText(s.Connector), commentText(s.Key), commentText(s.Origin))
+			line := fmt.Sprintf("%s: %s (%s)", s.Connector, s.Key, s.Origin)
 			if s.Reference != "" {
-				fmt.Fprintf(&b, ", from %s", commentText(s.Reference))
+				line += ", from " + s.Reference
 			}
-			b.WriteString("\n")
+			b.WriteString("# " + commentText(line) + "\n")
 		}
 		fmt.Fprintf(&b, "%s=\n", env)
 	}
-	return []byte(b.String())
+	return []byte(b.String()), nil
 }
 
-// commentText makes v safe inside one comment line of secrets.env.template.
-// Input text (a connector name, a key, a config-provider reference) may hold a
-// line break, and a line break ends the comment: whatever follows would be a
-// line of the file the user loads as an environment file. Text with a control
-// or line-separator character is written as a Go-quoted string, so it stays on
-// one line and stays readable; nothing is dropped or altered.
-func commentText(v string) string {
-	if strings.IndexFunc(v, unsafeInComment) < 0 {
-		return v
+// appendSecretsTemplate appends secrets.env.template to out when a pipeline
+// references a variable.
+func appendSecretsTemplate(out []File, runs []connectorRun) ([]File, error) {
+	tmpl, err := secretsTemplate(runs)
+	if err != nil || tmpl == nil {
+		return out, err
 	}
-	return strconv.QuoteToGraphic(v)
+	return append(out, File{Path: SecretsTemplateFile, Content: tmpl}), nil
+}
+
+// shellName is a POSIX shell variable name, which every env-file reader
+// accepts.
+var shellName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// commentText makes s safe as the rest of one comment line: every rune that
+// ends a line for some reader (emit.IsLineBreak), tab, and every byte that is
+// not UTF-8 is written as its Go escape (\n, \u2028, \xff), so the comment
+// cannot start a line the env file sets or a shell runs.
+func commentText(s string) string {
+	var b strings.Builder
+	for i, r := range s {
+		switch {
+		case r == utf8.RuneError && !strings.HasPrefix(s[i:], "\uFFFD"):
+			fmt.Fprintf(&b, `\x%02x`, s[i])
+		case r == '\t' || emit.IsLineBreak(r):
+			q := strconv.QuoteRune(r)
+			b.WriteString(q[1 : len(q)-1])
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 // unsafeInComment reports a rune that can end a comment line in some
-// env-file parser: any control character (CR, LF, VT, FF, NEL) and the Unicode
-// line and paragraph separators.
+// env-file parser, or that commentText would escape: every control character
+// (tab, CR, LF, VT, FF, NEL, ...) and the Unicode line and paragraph
+// separators.
 func unsafeInComment(r rune) bool {
-	return unicode.IsControl(r) || r == '\u2028' || r == '\u2029'
+	return r == '\t' || emit.IsLineBreak(r)
 }
 
 func checkName(c kcmigrate.Connector, seen map[string]string) error {

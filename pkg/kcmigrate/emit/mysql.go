@@ -84,16 +84,16 @@ var (
 
 // mysqlState is what the MySQL kinds recorded for the finisher.
 type mysqlState struct {
-	parts     map[string]string // dsn parts (literal)
-	refs      map[string]Value  // dsn parts that are a secret's reference
-	databases map[string]string // key -> database it names (database.include.list, table.include.list)
-	topic     string            // topic.prefix value, "" if none
+	parts     map[string]string   // dsn parts
+	vars      map[string]connPart // the dsn parts that are a variable: a secret or a reference
+	databases map[string]string   // key -> database it names (database.include.list, table.include.list)
+	topic     string              // topic.prefix value, "" if none
 	topicKey  string
 }
 
 func (p *Plan) mysqlState() *mysqlState {
 	if p.mysql == nil {
-		p.mysql = &mysqlState{parts: map[string]string{}, refs: map[string]Value{}, databases: map[string]string{}}
+		p.mysql = &mysqlState{parts: map[string]string{}, databases: map[string]string{}}
 	}
 	return p.mysql
 }
@@ -129,11 +129,13 @@ func mysqlDSNPart(p *Plan, d *rules.Decision) error {
 		value = v // a fixed value the rule decided (tls from database.ssl.mode)
 	}
 	env := ""
-	var ref *Value
 	if d.Secret || kcmigrate.IsSecretKey(d.KV.Key) || rules.IsReference(value) {
-		var r Value
-		r, env = p.secretRef(d)
-		ref = &r
+		// Invariant 6: the part is not written into the dsn; writeDSN makes
+		// the whole dsn one variable (writeConnectionVariable). The recorded
+		// part is the reference's text, so no raw secret is kept.
+		var ref Value
+		ref, env = p.secretRef(d)
+		value = ref.String()
 	} else {
 		bad := ""
 		switch part {
@@ -163,12 +165,15 @@ func mysqlDSNPart(p *Plan, d *rules.Decision) error {
 			return nil
 		}
 	}
-	if ref != nil {
-		p.mysqlState().refs[part] = *ref
-		delete(p.mysqlState().parts, part)
+	st := p.mysqlState()
+	st.parts[part] = value
+	if env != "" {
+		if st.vars == nil {
+			st.vars = map[string]connPart{}
+		}
+		st.vars[part] = connPart{key: d.KV.Key, env: env}
 	} else {
-		p.mysqlState().parts[part] = value
-		delete(p.mysqlState().refs, part)
+		delete(st.vars, part)
 	}
 	path, err := p.settingPath(SideSource, settingDSN)
 	if err != nil {
@@ -372,10 +377,11 @@ func mysqlPipeline(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
 		return nil, err
 	}
 	notes = append(notes, topicNotes...)
-	if err := p.writeDSN(db); err != nil {
+	dsnNotes, err := p.writeDSN(db)
+	if err != nil {
 		return nil, err
 	}
-	return notes, nil
+	return append(notes, dsnNotes...), nil
 }
 
 // database returns the one database the keys name. Keys that name different
@@ -446,48 +452,61 @@ func (p *Plan) writeTopic(db string) ([]kcmigrate.Note, error) {
 	}}, nil
 }
 
-// writeDSN assembles the dsn from the recorded parts. The tls parameter is a
-// variable unless database.ssl.mode decided it.
-func (p *Plan) writeDSN(db string) error {
+// writeDSN assembles the dsn from the recorded parts. When a part is a
+// variable (the password, a config-provider reference, or the tls parameter
+// that database.ssl.mode did not decide), the whole dsn is one variable (see
+// writeConnectionVariable): a variable is never substituted into one part.
+func (p *Plan) writeDSN(db string) ([]kcmigrate.Note, error) {
 	st := p.mysqlState()
-	// part is the recorded part as file text: its reference, or the literal.
-	part := func(name string) (Value, bool) {
-		if ref, ok := st.refs[name]; ok {
-			return ref, true
+	parts := st.parts
+	if parts[partHost] == "" || parts[partUser] == "" {
+		return nil, nil // the require-key notes say what is missing; no dsn is guessed
+	}
+	// part is the recorded part, or its placeholder in the dsn's shape when
+	// it is a variable.
+	var unknown []connPart
+	part := func(name string) string {
+		if u, ok := st.vars[name]; ok {
+			unknown = append(unknown, u)
+			return "{" + u.key + "}"
 		}
-		v := st.parts[name]
-		return Literal(v), v != ""
+		return parts[name]
 	}
-	host, okHost := part(partHost)
-	user, okUser := part(partUser)
-	if !okHost || !okUser {
-		return nil // the require-key notes say what is missing; no dsn is guessed
+	cred := part(partUser)
+	if parts[partPassword] != "" {
+		cred += ":" + part(partPassword)
 	}
-	tls, ok := part(partTLS)
-	if !ok {
+	host := part(partHost)
+	port := part(partPort)
+	if port == "" {
+		port = "3306" // Debezium's default for database.port
+	}
+	tls := part(partTLS)
+	if tls == "" {
 		// No TLS decision (database.ssl.mode absent or not disabled; the entry
-		// or the default note says why it is blocking). The dsn's tls is a
-		// variable the operator must set, so the pipeline never starts with a
-		// transport the migration chose. The other parts stay translated.
-		name := strings.Trim(envUnsafe.ReplaceAllString("KC_"+strings.ToUpper(p.ID+"_SOURCE_TLS"), "_"), "_")
-		env := p.envs.claim(name, p.ID+"\x00mysql tls")
-		p.secrets = append(p.secrets, Secret{Env: env, Connector: p.ID, Key: partTLS, Origin: "the tls parameter of the mysql source's dsn, decided by database.ssl.mode"})
-		tls = Ref(env)
+		// or the default note says why it is blocking). The operator writes
+		// the tls parameter, so the pipeline never starts with a transport the
+		// migration chose.
+		tls = "{tls: true, skip-verify, preferred or false}"
+		unknown = append(unknown, connPart{key: partTLS})
 	}
-	port, ok := part(partPort)
-	if !ok {
-		port = Literal("3306") // Debezium's default for database.port
+	params := []string{"tls=" + tls}
+	if t := part("timeout"); t != "" {
+		params = append(params, "timeout="+t)
 	}
-	cred := user
-	if pw, ok := part(partPassword); ok {
-		cred = Concat(cred, Literal(":"), pw)
+	dsn := cred + "@tcp(" + host + ":" + port + ")/" + db + "?" + strings.Join(params, "&")
+	if len(unknown) > 0 {
+		return p.writeConnectionVariable(connString{
+			side: SideSource, setting: settingDSN, key: "(mysql-dsn)", rule: FinishMySQL,
+			shape: dsn, encoding: encodingMySQLDSN, unknown: unknown,
+		})
 	}
-	params := []Value{Concat(Literal("tls="), tls)}
-	if t, ok := part("timeout"); ok {
-		params = append(params, Concat(Literal("timeout="), t))
+	// Every part is known and literal: the file text escapes a '$' as "$$".
+	written := Literal(dsn)
+	if n := p.refuseUnwritablePart(SideSource, settingDSN, FinishMySQL, written); n != nil {
+		return n, nil
 	}
-	dsn := Concat(cred, Literal("@tcp("), host, Literal(":"), port, Literal(")/"+db+"?"), Join(params, "&"))
-	return p.setUnlessConflict(SideSource, settingDSN, dsn, "(mysql-dsn)")
+	return nil, p.setUnlessConflict(SideSource, settingDSN, written, "(mysql-dsn)")
 }
 
 // setUnlessConflict writes a setting for the finisher. A conflict with a key

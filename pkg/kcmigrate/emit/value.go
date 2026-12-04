@@ -14,11 +14,7 @@
 
 package emit
 
-import (
-	"maps"
-	"slices"
-	"strings"
-)
+import "strings"
 
 // Value is the text of a setting as the pipeline file holds it.
 //
@@ -32,8 +28,7 @@ import (
 //
 // Value keeps them apart by construction. Literal escapes every "$", Ref
 // writes a reference, and nothing else in this package turns a string into a
-// Value (Join, Concat and withPlaceholders combine Values or escape their
-// input first). Whether a ${NAME} resolves therefore depends on which
+// Value (Join and Concat combine Values). Whether a ${NAME} resolves therefore depends on which
 // constructor built it, never on what its text spells: a Kafka Connect
 // literal ${ES_PASSWORD} next to a password migrate wrote as ${ES_PASSWORD}
 // stays a literal (invariant 6: a value is never silently changed, here into
@@ -69,22 +64,6 @@ func Join(vs []Value, sep string) Value {
 
 // String is the file text: escaped literals and references.
 func (v Value) String() string { return v.text }
-
-// withPlaceholders is s as literal text in which each placeholder is replaced
-// by its Value. It is for strings a library composed (net/url, the mysql
-// Config) around placeholder tokens. The placeholders contain no "$", so
-// escaping s leaves them intact, and the kinds refuse any input value that
-// contains one (jdbc.go, jdbc_sink.go), so a placeholder in s is one migrate
-// put there. The replacement is one pass, so a reference whose name happens
-// to contain a placeholder is not replaced again.
-func withPlaceholders(s string, refs map[string]Value) Value {
-	phs := slices.Sorted(maps.Keys(refs))
-	pairs := make([]string, 0, 2*len(phs))
-	for _, ph := range phs {
-		pairs = append(pairs, ph, refs[ph].text)
-	}
-	return Value{text: strings.NewReplacer(pairs...).Replace(Literal(s).text)}
-}
 
 // LiteralText is the text Conduit reads for a setting's file text s when s
 // holds no reference: each "$$" is one "$". ok is false when s holds a

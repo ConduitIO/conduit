@@ -16,4 +16,4 @@ pipelines:
         type: destination
         plugin: mysql
         settings:
-          dsn: mysqluser:${KC_SINK_JDBC_MYSQL_00_CONNECTION_PASSWORD}@tcp(mysql.internal.example:3306)/demo?tls=${KC_SINK_JDBC_MYSQL_00_DESTINATION_TLS}
+          dsn: ${KC_SINK_JDBC_MYSQL_00_DESTINATION_DSN}

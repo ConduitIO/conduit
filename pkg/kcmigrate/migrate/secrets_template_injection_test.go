@@ -109,7 +109,9 @@ func TestRun_SecretsTemplateInjection(t *testing.T) {
 					t.Errorf("secrets.env.template has a line that is neither a comment nor NAME=: %q\n%s", sc.Text(), tmpl)
 				}
 			}
-			if !strings.Contains(tmpl, ": connection.password (") {
+			// The password is a part of the url, so the template lists the
+			// url's variable, whose shape names the key (connvar.go).
+			if !strings.Contains(tmpl, ": url (") || !strings.Contains(tmpl, "{connection.password}") {
 				t.Errorf("the comment for the key is missing:\n%s", tmpl)
 			}
 			// \r and   are not line breaks to bufio, but shells and

@@ -60,9 +60,9 @@
           },
           "target": {
             "configPath": "/pipelines/0/connectors/0/settings/dsn",
-            "env": "KC_JDBC_SRC_URL_PARAM_PASSWORD_CONNECTION_URL"
+            "env": "KC_JDBC_SRC_URL_PARAM_PASSWORD_SOURCE_DSN"
           },
-          "reason": "A jdbc:postgresql:// or jdbc:mysql:// url becomes the url of the postgres source or the dsn of the mysql source, built from its parsed parts (host, port, database, sslmode). Any other parameter of the url blocks.",
+          "reason": "A jdbc:postgresql:// or jdbc:mysql:// url becomes the url of the postgres source or the dsn of the mysql source, built from its parsed parts (host, port, database, sslmode). Any other parameter of the url blocks. The value goes into the variable KC_JDBC_SRC_URL_PARAM_PASSWORD_SOURCE_DSN, which holds the whole dsn (see secrets.env.template).",
           "blocking": false,
           "secret": true
         },
@@ -122,6 +122,13 @@
           "fix": "Keep this connector on Kafka Connect until a recipe reproduces its value format, or accept it explicitly with --accept-gaps after checking that no consumer depends on the flat row format or on the original key encoding.",
           "blocking": true,
           "rule": "jdbc-source/notes/kc.output_shape_differs"
+        },
+        {
+          "code": "kc.setting_required",
+          "reason": "Parts of the source's dsn are not known to migrate (connection.url password parameter: a secret, a config-provider reference or a value the operator decides), and migrate never puts a variable into one part of a connection string: Conduit substitutes a variable without encoding it, so a value with '@', '/', '?', a space or a quote would change the host or another part. The whole dsn is the variable KC_JDBC_SRC_URL_PARAM_PASSWORD_SOURCE_DSN.",
+          "fix": "Set KC_JDBC_SRC_URL_PARAM_PASSWORD_SOURCE_DSN to the complete dsn, `conduit:{connection.url password parameter}@tcp(mysql.internal.example:3306)/shop?tls=false`, with the placeholders filled in; write the password as it is (go-sql-driver reads it between the first ':' and the last '@' before the last '/'), a user without ':' and a database without '/', and query-escape every parameter value, or a parameter is added or changed (tls=false&...) (see secrets.env.template).",
+          "blocking": false,
+          "rule": "jdbc-source-pipeline/connection-variable"
         },
         {
           "code": "kc.setting_required",

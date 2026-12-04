@@ -55,18 +55,19 @@ type Plan struct {
 	File       string
 	connectors []connectorDef
 	dlq        *dlqDef
-	stopped    bool              // a key requires the pipeline stopped
-	scope      string            // rules.ScopeSource or rules.ScopeSink: which client Kafka Connect runs
-	owner      map[string]owner  // config path -> origin, key and layer that set it
-	superseded map[keyRef]string // origin and key -> the higher-layer key that replaced its value
-	origin     string            // origin of the action being applied
-	layer      int               // layer of the action being applied
-	config     map[string]string // the connector's values, for finishers
-	pgURL      map[string]string // Postgres connection URL parts (literal), assembled by the pg-url finisher
-	pgURLRefs  map[string]Value  // Postgres connection URL parts that are a secret's reference
-	mysql      *mysqlState       // what the MySQL kinds recorded, for the mysql-pipeline finisher
-	jdbc       *jdbcState        // what the JDBC source kinds recorded, for the jdbc-source-pipeline finisher
-	sinkConn   *sinkState        // what the JDBC sink kinds recorded, for the jdbc-sink finisher
+	stopped    bool                // a key requires the pipeline stopped
+	scope      string              // rules.ScopeSource or rules.ScopeSink: which client Kafka Connect runs
+	owner      map[string]owner    // config path -> origin, key and layer that set it
+	superseded map[keyRef]string   // origin and key -> the higher-layer key that replaced its value
+	origin     string              // origin of the action being applied
+	layer      int                 // layer of the action being applied
+	config     map[string]string   // the connector's values, for finishers
+	pgURL      map[string]string   // Postgres connection URL parts (literal), assembled by the pg-url finisher
+	pgURLVar   map[string]connPart // the pgURL parts that are a variable: a secret or a reference
+	retarget   map[string]retarget // part variable -> the whole-connection-string variable it went into
+	mysql      *mysqlState         // what the MySQL kinds recorded, for the mysql-pipeline finisher
+	jdbc       *jdbcState          // what the JDBC source kinds recorded, for the jdbc-source-pipeline finisher
+	sinkConn   *sinkState          // what the JDBC sink kinds recorded, for the jdbc-sink finisher
 	// literalSecret: a kind saw a literal secret inside a value that is not a
 	// secret key (a password in a JDBC URL), see SawLiteralSecret.
 	literalSecret bool

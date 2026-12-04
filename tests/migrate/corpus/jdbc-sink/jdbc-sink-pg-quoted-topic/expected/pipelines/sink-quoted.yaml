@@ -17,4 +17,4 @@ pipelines:
         plugin: builtin:postgres
         settings:
           table: '{{ index .Metadata "opencdc.collection" }}'
-          url: postgres://app:${KC_SINK_QUOTED_CONNECTION_PASSWORD}@postgres.internal.example:5432/shop?sslmode=require
+          url: ${KC_SINK_QUOTED_DESTINATION_URL}

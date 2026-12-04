@@ -105,21 +105,23 @@ func sinkDestPlugin(p string) string {
 
 // connection.url selects the destination and its connection setting, and
 // only host, port, database, user, password and the TLS parameters are
-// translated. A password never reaches the pipeline.
+// translated. A password never reaches the pipeline, and a connection string
+// with a part migrate does not know (the password, an undecided tls) is one
+// variable whose shape the report gives.
 func TestJDBCSink_Connection(t *testing.T) {
-	const pw = "${KC_SINK_CONNECTION_URL_PASSWORD}"
+	const pw = "{connection.url}"
 	tests := []struct {
 		name   string
 		extra  []string
 		plugin string
-		want   string // the connection setting, "" when the URL blocks
+		want   string // the connection setting or the shape of its variable (connOut), "" when the URL blocks
 		reason string // substring of the blocking reason
 	}{
-		{"postgres keys", nil, "builtin:postgres", "postgres://app:${KC_SINK_CONNECTION_PASSWORD}@db.internal.example:5432/shop", ""},
-		{"postgres sslmode", []string{"connection.url", sinkPG + "?sslmode=verify-full"}, "builtin:postgres", "postgres://app:${KC_SINK_CONNECTION_PASSWORD}@db.internal.example:5432/shop?sslmode=verify-full", ""},
-		{"postgres default port", []string{"connection.url", "jdbc:postgresql://db.internal.example/shop"}, "builtin:postgres", "postgres://app:${KC_SINK_CONNECTION_PASSWORD}@db.internal.example:5432/shop", ""},
+		{"postgres keys", nil, "builtin:postgres", "postgres://app:{connection.password}@db.internal.example:5432/shop", ""},
+		{"postgres sslmode", []string{"connection.url", sinkPG + "?sslmode=verify-full"}, "builtin:postgres", "postgres://app:{connection.password}@db.internal.example:5432/shop?sslmode=verify-full", ""},
+		{"postgres default port", []string{"connection.url", "jdbc:postgresql://db.internal.example/shop"}, "builtin:postgres", "postgres://app:{connection.password}@db.internal.example:5432/shop", ""},
 		{"postgres credentials in the url", []string{"connection.url", sinkPG + "?user=app&password=PLACEHOLDER_SECRET_URLPW", "connection.user", "-", "connection.password", "-"}, "builtin:postgres", "postgres://app:" + pw + "@db.internal.example:5432/shop", ""},
-		{"postgres same user twice", []string{"connection.url", sinkPG + "?user=app"}, "builtin:postgres", "postgres://app:${KC_SINK_CONNECTION_PASSWORD}@db.internal.example:5432/shop", ""},
+		{"postgres same user twice", []string{"connection.url", sinkPG + "?user=app"}, "builtin:postgres", "postgres://app:{connection.password}@db.internal.example:5432/shop", ""},
 		{"postgres user twice, differing", []string{"connection.url", sinkPG + "?user=other"}, "builtin:postgres", "", "both give the user"},
 		{"postgres currentSchema", []string{"connection.url", sinkPG + "?currentSchema=inventory"}, "builtin:postgres", "", "currentSchema"},
 		{"postgres ssl=true", []string{"connection.url", sinkPG + "?ssl=true"}, "builtin:postgres", "", "driver parameter ssl"},
@@ -128,10 +130,10 @@ func TestJDBCSink_Connection(t *testing.T) {
 		{"postgres user in the authority", []string{"connection.url", "jdbc:postgresql://app@db.internal.example:5432/shop"}, "builtin:postgres", "", "user in the authority"},
 		{"postgres no database", []string{"connection.url", "jdbc:postgresql://db.internal.example:5432/"}, "builtin:postgres", "", "exactly one database"},
 		{"postgres percent escape", []string{"connection.url", sinkPG + "?password=a%40b"}, "builtin:postgres", "", "ends a part of a connection string"},
-		{"mysql tls off", []string{"connection.url", sinkMy + "?sslMode=DISABLED"}, "mysql", "app:${KC_SINK_CONNECTION_PASSWORD}@tcp(db.internal.example:3306)/shop?tls=false", ""},
-		{"mysql useSSL false", []string{"connection.url", sinkMy + "?useSSL=false"}, "mysql", "app:${KC_SINK_CONNECTION_PASSWORD}@tcp(db.internal.example:3306)/shop?tls=false", ""},
-		{"mysql tls is a variable", []string{"connection.url", sinkMy}, "mysql", "app:${KC_SINK_CONNECTION_PASSWORD}@tcp(db.internal.example:3306)/shop?tls=${KC_SINK_DESTINATION_TLS}", ""},
-		{"mysql sslMode required stays a variable", []string{"connection.url", sinkMy + "?sslMode=REQUIRED"}, "mysql", "app:${KC_SINK_CONNECTION_PASSWORD}@tcp(db.internal.example:3306)/shop?tls=${KC_SINK_DESTINATION_TLS}", ""},
+		{"mysql tls off", []string{"connection.url", sinkMy + "?sslMode=DISABLED"}, "mysql", "app:{connection.password}@tcp(db.internal.example:3306)/shop?tls=false", ""},
+		{"mysql useSSL false", []string{"connection.url", sinkMy + "?useSSL=false"}, "mysql", "app:{connection.password}@tcp(db.internal.example:3306)/shop?tls=false", ""},
+		{"mysql tls is a variable", []string{"connection.url", sinkMy}, "mysql", "app:{connection.password}@tcp(db.internal.example:3306)/shop?tls={tls: true, skip-verify, preferred or false}", ""},
+		{"mysql sslMode required stays a variable", []string{"connection.url", sinkMy + "?sslMode=REQUIRED"}, "mysql", "app:{connection.password}@tcp(db.internal.example:3306)/shop?tls={tls: true, skip-verify, preferred or false}", ""},
 		{"mysql serverTimezone", []string{"connection.url", sinkMy + "?serverTimezone=UTC"}, "mysql", "", "serverTimezone"},
 		{"oracle", []string{"connection.url", "jdbc:oracle:thin:@db.internal.example:1521:orcl"}, "builtin:postgres", "", "PostgreSQL and MySQL only"},
 	}
@@ -158,7 +160,7 @@ func TestJDBCSink_Connection(t *testing.T) {
 				return
 			}
 			is.True(!e.Blocking)
-			is.Equal(setting(t, conn, p), tt.want)
+			is.Equal(connOut(t, rc, setting(t, conn, p)), tt.want)
 		})
 	}
 }
@@ -190,9 +192,10 @@ func TestJDBCSink_URLPasswordBecomesVariable(t *testing.T) {
 	rc, p, _ := jdbcSinkRun(t, "connection.url", sinkPG+"?user=app&password=PLACEHOLDER_SECRET_URLPW", "connection.user", "-", "connection.password", "-")
 	e := entryFor(rc, "connection.url")
 	is.True(e.Secret)
-	is.Equal(e.Target.Env, "KC_SINK_CONNECTION_URL_PASSWORD")
+	is.Equal(e.Target.Env, "KC_SINK_DESTINATION_URL") // the whole url holds the password
 	is.Equal(e.Target.ConfigPath, "/pipelines/0/connectors/1/settings/url")
-	is.True(strings.Contains(setting(t, urlLine, p), "${KC_SINK_CONNECTION_URL_PASSWORD}"))
+	is.Equal(setting(t, urlLine, p), "${KC_SINK_DESTINATION_URL}")
+	is.Equal(connOut(t, rc, setting(t, urlLine, p)), "postgres://app:{connection.url}@db.internal.example:5432/shop")
 }
 
 // table.name.format: the table template is written only when it names the
@@ -520,8 +523,9 @@ func TestJDBCSink_Secrets(t *testing.T) {
 	rc, p, _ := jdbcSinkRun(t)
 	e := entryFor(rc, "connection.password")
 	is.True(e.Secret)
-	is.Equal(e.Target.Env, "KC_SINK_CONNECTION_PASSWORD")
-	is.True(strings.Contains(p, "${KC_SINK_CONNECTION_PASSWORD}"))
+	is.Equal(e.Target.Env, "KC_SINK_DESTINATION_URL") // the whole url holds the password
+	is.True(strings.Contains(p, "${KC_SINK_DESTINATION_URL}"))
+	is.True(!strings.Contains(p, "KC_SINK_CONNECTION_PASSWORD"))
 	_, ok := noteWith(rc, "secrets")
 	is.True(ok)
 	// A password without a user cannot be written without guessing the user.
@@ -796,13 +800,13 @@ func TestJDBCSink_HostileConnectionParts(t *testing.T) {
 }
 
 // A value the central check accepts is written with the destination's own
-// encoder, and the host of what is emitted is the host of the URL.
+// encoder, and the host of the shape the report gives is the host of the URL.
 func TestJDBCSink_AcceptedPartsKeepTheHost(t *testing.T) {
 	is := is.New(t)
-	_, p, _ := sinkRunJSON(t, "connection.url", sinkPG+"?sslmode=require", "connection.user", "app.user-1")
-	const ref = "${KC_SINK_CONNECTION_PASSWORD}"
-	raw := setting(t, urlLine, p)
-	is.True(strings.Contains(raw, ":"+ref+"@")) // restored after the string was built
+	rc, p, _ := sinkRunJSON(t, "connection.url", sinkPG+"?sslmode=require", "connection.user", "app.user-1")
+	const ref = "{connection.password}"
+	raw := connOut(t, rc, setting(t, urlLine, p))
+	is.True(strings.Contains(raw, ":"+ref+"@")) // placed after the string was built
 	u, err := url.Parse(strings.Replace(raw, ref, "PW", 1))
 	is.NoErr(err)
 	is.Equal(u.Host, "db.internal.example:5432")
@@ -811,11 +815,11 @@ func TestJDBCSink_AcceptedPartsKeepTheHost(t *testing.T) {
 	is.Equal(pw, "PW")
 	is.Equal(u.Path, "/shop")
 
-	_, p, _ = sinkRunJSON(t, "connection.url", sinkMy+"?sslMode=DISABLED", "connection.user", "app.user-1")
-	cfg, err := mysql.ParseDSN(setting(t, dsnLineSink, p))
+	rc, p, _ = sinkRunJSON(t, "connection.url", sinkMy+"?sslMode=DISABLED", "connection.user", "app.user-1")
+	cfg, err := mysql.ParseDSN(connOut(t, rc, setting(t, dsnLineSink, p)))
 	is.NoErr(err)
 	is.Equal(cfg.Addr, "db.internal.example:3306")
 	is.Equal(cfg.User, "app.user-1")
 	is.Equal(cfg.DBName, "shop")
-	is.Equal(cfg.Passwd, "${KC_SINK_CONNECTION_PASSWORD}")
+	is.Equal(cfg.Passwd, "{connection.password}")
 }

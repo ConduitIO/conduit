@@ -8,7 +8,7 @@ pipelines:
         type: source
         plugin: mysql
         settings:
-          dsn: connect_user:${KC_JDBC_SOURCE_MYSQL_00_CONNECTION_PASSWORD}@tcp(mysql.internal.example:3306)/demo?tls=${KC_JDBC_SOURCE_MYSQL_00_SOURCE_TLS}
+          dsn: ${KC_JDBC_SOURCE_MYSQL_00_SOURCE_DSN}
           tables: ^customers$$
       - id: destination
         type: destination

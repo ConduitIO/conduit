@@ -16,5 +16,5 @@ pipelines:
         type: destination
         plugin: mysql
         settings:
-          dsn: app:${KC_SINK_MYSQL_UPSERT_CONNECTION_PASSWORD}@tcp(mysql.internal.example:3306)/shop?tls=false
+          dsn: ${KC_SINK_MYSQL_UPSERT_DESTINATION_DSN}
           sdk.batch.size: "1000"

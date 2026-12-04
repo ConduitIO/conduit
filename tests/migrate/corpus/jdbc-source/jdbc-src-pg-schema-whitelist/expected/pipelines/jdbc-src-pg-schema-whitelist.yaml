@@ -10,7 +10,7 @@ pipelines:
         settings:
           snapshot.fetchSize: "500"
           tables: orders,items
-          url: postgres://conduit:${KC_JDBC_SRC_PG_SCHEMA_WHITELIST_CONNECTION_PASSWORD}@pg.internal.example:5432/shop?search_path=public&sslmode=require
+          url: ${KC_JDBC_SRC_PG_SCHEMA_WHITELIST_SOURCE_URL}
       - id: destination
         type: destination
         plugin: builtin:kafka
