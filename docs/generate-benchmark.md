@@ -167,10 +167,12 @@ captured under the old prompt.
   or the user passed `--allow-sensitive-passthrough`, which accepts that the fields flow through
   unmodified. A standalone plugin name, a script, a field that merely contains the noun and a
   template that reads the record broadly never satisfy it. "Copy users including emails" is refused
-  without the flag; that false positive is intended. A generic category (sensitive information,
-  personal info, PII, confidential data, cardholder data, PCI data) names no field and always fails
-  unless the flag is passed; the error asks the user to name the fields, and its suggested fix is a
-  `field.exclude` on both the After and Before side, the form the capability judge also accepts.
+  without the flag; that false positive is intended. A generic category (a qualifier such as
+  private, personal, sensitive, confidential, protected, identifying or contact within three words
+  before data, info, details, fields, columns or records; also PII and PCI data) names no field and
+  always fails unless the flag is passed; the error asks the user to name the fields, and its
+  suggested fix is a `field.exclude` on both the After and Before side, the form the capability judge
+  also accepts.
   `--json` reports `sensitiveNouns` and `sensitivePassthrough` on success and the coded error on
   failure. Non-English and homoglyph input is tracked in #3603.
 - **The capability table knows `flatten`, `field.hoist`, a field copy (`field.set` with `from`) and
