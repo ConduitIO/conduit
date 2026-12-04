@@ -24,6 +24,9 @@
 //     ${VAR} reference and listed, without its value, in
 //     secrets.env.template.
 //   - Output is deterministic: settings are written in sorted order.
+//   - A value from the Kafka Connect config is written so Conduit reads it
+//     back unchanged: every "$" in it is "$$". Only the references migrate
+//     builds with Ref expand at pipeline start (see Value).
 package emit
 
 import (
@@ -59,7 +62,8 @@ type Plan struct {
 	origin     string            // origin of the action being applied
 	layer      int               // layer of the action being applied
 	config     map[string]string // the connector's values, for finishers
-	pgURL      map[string]string // Postgres connection URL parts, assembled by the pg-url finisher
+	pgURL      map[string]string // Postgres connection URL parts (literal), assembled by the pg-url finisher
+	pgURLRefs  map[string]Value  // Postgres connection URL parts that are a secret's reference
 	mysql      *mysqlState       // what the MySQL kinds recorded, for the mysql-pipeline finisher
 	jdbc       *jdbcState        // what the JDBC source kinds recorded, for the jdbc-source-pipeline finisher
 	sinkConn   *sinkState        // what the JDBC sink kinds recorded, for the jdbc-sink finisher
@@ -72,7 +76,6 @@ type Plan struct {
 	// several sources emits; SetConfig picks one from connection.url.
 	dialectPlugins map[string]string
 	secrets        []Secret
-	ownRefs        map[string]bool // variables migrate wrote before their Secret was recorded
 	envs           *EnvNames
 	sinkBlocked    map[string]bool   // worker keys the block-sinks kind blocked on this pipeline
 	protocol       map[keyRef]string // upper-cased security.protocol value each tls-from-protocol key wrote
@@ -148,9 +151,11 @@ func (p *Plan) AppendProcessor(side string, def ProcessorDef) (string, error) {
 		}
 	}
 	if len(def.Settings) > 0 {
+		// The settings are translated from the Kafka Connect transforms:
+		// literal text, resolved by the processor at Open (see Value).
 		escaped := make(map[string]string, len(def.Settings))
 		for k, v := range def.Settings {
-			escaped[k] = p.escapeDollar(v)
+			escaped[k] = Literal(v).String()
 		}
 		def.Settings = escaped
 	}
@@ -168,7 +173,8 @@ func (p *Plan) Processors(side string) (string, int, error) {
 	return fmt.Sprintf("/pipelines/0/connectors/%d/processors", idx[0]), len(p.connectors[idx[0]].Processors), nil
 }
 
-// Setting returns the value of a setting of side's first connector.
+// Setting returns the value of a setting of side's first connector as the
+// file holds it: escaped literals and references (see Value, LiteralText).
 func (p *Plan) Setting(side, name string) (string, bool) {
 	idx, err := p.sides(side)
 	if err != nil {
@@ -193,7 +199,7 @@ const layerTransforms = 90
 // the run marks overridden.
 func (p *Plan) SetTransformedTopic(side, name, value string) (string, error) {
 	p.origin, p.layer = OriginConnector, layerTransforms
-	path, _, err := p.Set(side, name, value, "transforms")
+	path, _, err := p.Set(side, name, Literal(value), "transforms")
 	if err != nil {
 		return "", cerrors.Errorf("write the transformed topic: %w", err)
 	}
@@ -440,8 +446,12 @@ const (
 // written and overriddenBy names that key. Two keys at the same layer fail
 // with *ConflictError. ErrNoSide when the side does not exist in this
 // pipeline; an error for an unknown side.
-func (p *Plan) Set(side, setting, value, key string) (path, overriddenBy string, err error) {
-	return p.put(side, setting, &value, key)
+//
+// The value is a Value, so the caller decides at construction which text is a
+// literal from the Kafka Connect config and which is a reference migrate wrote.
+func (p *Plan) Set(side, setting string, value Value, key string) (path, overriddenBy string, err error) {
+	text := value.String()
+	return p.put(side, setting, &text, key)
 }
 
 // claim takes setting for key, like Set, but leaves it unset: the key is
@@ -485,10 +495,6 @@ func (p *Plan) put(side, setting string, value *string, key string) (path, overr
 		return fmt.Sprintf("/pipelines/0/connectors/%d/settings/%s", idx[0], escapePointer(setting)), overriddenBy, nil
 	}
 	me := keyRef{origin: p.origin, key: key}
-	if value != nil {
-		v := p.escapeDollar(*value)
-		value = &v
-	}
 	for j, i := range write {
 		if o, ok := p.owner[paths[j]]; ok && o.keyRef != me {
 			p.superseded[o.keyRef] = key
@@ -581,75 +587,4 @@ func escapePointer(s string) string {
 func (p *Plan) HaltOnFailure() string {
 	p.dlq = &dlqDef{WindowSize: 1, WindowNackThreshold: 0}
 	return "/pipelines/0/dead-letter-queue"
-}
-
-// escapeDollar makes v a setting value Conduit resolves back to v. Conduit
-// expands ${NAME} and $NAME in every connector and processor setting when the
-// pipeline starts (env.ResolveEnv, called by the engine's settings resolver and
-// by runnable processors), and reads "$$" as a literal "$"
-// (pkg/foundation/env/env.go, "$$ is a literal $"). A Kafka Connect value with a
-// "$" is a literal, so each "$" becomes "$$": without it pa$word is read as a
-// reference to the variable word, ${HOME} is replaced by the Conduit
-// process's HOME, and a ${AWS_SECRET_ACCESS_KEY} in a topic name would pull an
-// unrelated secret into a setting (invariant 6: a value is never silently
-// changed). The only "$" left alone starts a ${NAME} that migrate itself wrote
-// for this pipeline: a variable of p.secrets, or one marked with allowRef.
-func (p *Plan) escapeDollar(v string) string {
-	if !strings.Contains(v, "$") {
-		return v
-	}
-	var b strings.Builder
-	for i := 0; i < len(v); i++ {
-		if v[i] == '$' {
-			if name, n, ok := leadingRef(v[i:]); ok && p.isOwnRef(name) {
-				b.WriteString(v[i : i+n])
-				i += n - 1
-				continue
-			}
-			b.WriteString("$$")
-			continue
-		}
-		b.WriteByte(v[i])
-	}
-	return b.String()
-}
-
-// leadingRef parses "${NAME}" at the start of s and returns NAME and the length
-// of the reference.
-func leadingRef(s string) (name string, n int, ok bool) {
-	if !strings.HasPrefix(s, "${") {
-		return "", 0, false
-	}
-	end := strings.IndexByte(s, '}')
-	if end < 0 {
-		return "", 0, false
-	}
-	name = s[2:end]
-	if !envName.MatchString(name) {
-		return "", 0, false
-	}
-	return name, end + 1, true
-}
-
-var envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-
-// allowRef marks env as a variable migrate wrote into this pipeline, before
-// its Secret is recorded.
-func (p *Plan) allowRef(env string) {
-	if p.ownRefs == nil {
-		p.ownRefs = map[string]bool{}
-	}
-	p.ownRefs[env] = true
-}
-
-func (p *Plan) isOwnRef(name string) bool {
-	if p.ownRefs[name] {
-		return true
-	}
-	for _, s := range p.secrets {
-		if s.Env == name {
-			return true
-		}
-	}
-	return false
 }

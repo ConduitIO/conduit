@@ -211,7 +211,7 @@ func esHost(p *Plan, d *rules.Decision) error {
 			"Set connection.url to one http or https URL with a host and an optional port, put credentials in connection.username and connection.password, then re-run.")
 		return nil
 	}
-	return set(p, d, SideDestination, "host", rebuilt, "")
+	return set(p, d, SideDestination, "host", Literal(rebuilt), "")
 }
 
 // esLogin writes the username or the password.
@@ -239,7 +239,7 @@ func esLogin(p *Plan, d *rules.Decision) error {
 		blockEntry(d, kcmigrate.CodeKeyUnsupported.Reason(), d.KV.Key+" is not written: "+reason+".", "Change the username, or keep this connector on Kafka Connect, then re-run.")
 		return nil
 	}
-	return set(p, d, SideDestination, part, rebuilt, "")
+	return set(p, d, SideDestination, part, Literal(rebuilt), "")
 }
 
 // durationMS writes the value, milliseconds, as a Go duration.
@@ -252,7 +252,7 @@ func durationMS(p *Plan, d *rules.Decision) error {
 	if _, err := strconv.ParseUint(v, 10, 63); err != nil {
 		return cerrors.Errorf("key %s: rule data let a value that is not a number reach %s: %w", d.KV.Key, KindDurationMS, err)
 	}
-	return set(p, d, side, name, v+"ms", "")
+	return set(p, d, side, name, Literal(v+"ms"), "")
 }
 
 // esSink writes the destination's required version setting as a variable:
@@ -278,8 +278,7 @@ func esSink(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
 	}
 	name := strings.Trim(envUnsafe.ReplaceAllString("KC_"+strings.ToUpper(p.ID+"_ES_VERSION"), "_"), "_")
 	env := p.envs.claim(name, p.ID+"\x00es version")
-	p.allowRef(env)
-	if _, _, err := p.Set(SideDestination, "version", "${"+env+"}", "(elasticsearch version)"); err != nil && !isConflict(err) {
+	if _, _, err := p.Set(SideDestination, "version", Ref(env), "(elasticsearch version)"); err != nil && !isConflict(err) {
 		return nil, cerrors.Errorf(FinishESSink+": %w", err)
 	}
 	p.secrets = append(p.secrets, Secret{Env: env, Connector: p.ID, Key: "version", Origin: "required by the elasticsearch destination: the major version of the Elasticsearch cluster (5, 6, 7 or 8)"})

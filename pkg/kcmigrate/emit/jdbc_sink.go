@@ -584,7 +584,7 @@ func sinkTable(p *Plan, d *rules.Decision) error {
 		return nil
 	}
 	if res.write {
-		if err := set(p, d, SideDestination, "table", res.template, ""); err != nil {
+		if err := set(p, d, SideDestination, "table", Literal(res.template), ""); err != nil {
 			return err
 		}
 		if d.Entry.Target == nil {
@@ -765,7 +765,7 @@ func (p *Plan) writeSinkConnection(dialect string) ([]kcmigrate.Note, error) {
 			return nil, cerrors.Errorf(FinishJDBCSink+": a recorded user was not checked: %s", r)
 		}
 	}
-	var setting, value string
+	var setting, composed string
 	switch dialect {
 	case sinkDialectMySQL:
 		cfg := mysql.NewConfig()
@@ -780,7 +780,7 @@ func (p *Plan) writeSinkConnection(dialect string) ([]kcmigrate.Note, error) {
 			st.tlsEnv = p.envs.claim(name, p.ID+"\x00jdbc tls")
 			p.secrets = append(p.secrets, Secret{Env: st.tlsEnv, Connector: p.ID, Key: partTLS, Origin: "the tls parameter of the mysql destination's dsn, decided by the sslMode or useSSL parameter of connection.url"})
 		}
-		setting, value = settingDSN, cfg.FormatDSN()
+		setting, composed = settingDSN, cfg.FormatDSN()
 	default:
 		u := url.URL{Scheme: "postgres", Host: net.JoinHostPort(host, port), Path: "/" + db}
 		switch {
@@ -792,28 +792,29 @@ func (p *Plan) writeSinkConnection(dialect string) ([]kcmigrate.Note, error) {
 		if m := parts[sinkSSLModeParam].value; m != "" {
 			u.RawQuery = url.Values{sinkSSLModeParam: {m}}.Encode()
 		}
-		setting, value = sinkSettingURL, u.String()
+		setting, composed = sinkSettingURL, u.String()
 	}
-	value = restoreSinkVariables(value, st)
-	if _, _, err := p.Set(SideDestination, setting, value, "(jdbc connection)"); err != nil && !isConflict(err) {
+	if _, _, err := p.Set(SideDestination, setting, restoreSinkVariables(composed, st), "(jdbc connection)"); err != nil && !isConflict(err) {
 		return nil, cerrors.Errorf(FinishJDBCSink+": %w", err)
 	}
 	return nil, nil
 }
 
 // restoreSinkVariables replaces the placeholders with ${VAR} references in a
-// string net/url or the mysql Config has already escaped.
-func restoreSinkVariables(s string, st *sinkState) string {
+// string net/url or the mysql Config has already escaped. The rest of s is
+// literal text (see withPlaceholders).
+func restoreSinkVariables(s string, st *sinkState) Value {
+	refs := map[string]Value{}
 	if u := st.parts[partUser]; u.env != "" {
-		s = strings.ReplaceAll(s, phSinkUser, "${"+u.env+"}")
+		refs[phSinkUser] = Ref(u.env)
 	}
 	if pw := st.parts[partPassword]; pw.env != "" {
-		s = strings.ReplaceAll(s, phSinkPassword, "${"+pw.env+"}")
+		refs[phSinkPassword] = Ref(pw.env)
 	}
 	if st.tlsEnv != "" {
-		s = strings.ReplaceAll(s, phSinkTLS, "${"+st.tlsEnv+"}")
+		refs[phSinkTLS] = Ref(st.tlsEnv)
 	}
-	return s
+	return withPlaceholders(s, refs)
 }
 
 func sinkDeleteNotes(p *Plan, dialect string) []kcmigrate.Note {

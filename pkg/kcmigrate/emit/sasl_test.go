@@ -40,12 +40,12 @@ func saslTestPlan(t *testing.T) *Plan {
 func setSASL(t *testing.T, p *Plan, side, env string) []kcmigrate.Entry {
 	t.Helper()
 	var entries []kcmigrate.Entry
-	for _, kv := range []struct{ name, value string }{
-		{"saslMechanism", "PLAIN"}, {"saslUsername", "u"}, {"saslPassword", "${" + env + "}"},
+	for _, kv := range []struct {
+		name  string
+		value Value
+	}{
+		{"saslMechanism", Literal("PLAIN")}, {"saslUsername", Literal("u")}, {"saslPassword", Ref(env)},
 	} {
-		if kv.name == "saslPassword" {
-			p.allowRef(env) // the real kinds record the secret before the value is set
-		}
 		path, _, err := p.Set(side, kv.name, kv.value, side+"."+kv.name)
 		if err != nil {
 			t.Fatal(err)
@@ -67,7 +67,7 @@ func setProtocol(t *testing.T, p *Plan, side, protocol string) {
 	if protocol == protocolSSL || protocol == protocolSASLSSL {
 		tls = "true"
 	}
-	if _, _, err := p.Set(side, "tls.enabled", tls, side+".security.protocol"); err != nil {
+	if _, _, err := p.Set(side, "tls.enabled", Literal(tls), side+".security.protocol"); err != nil {
 		t.Fatal(err)
 	}
 	p.protocol[keyRef{origin: p.origin, key: side + ".security.protocol"}] = protocol
