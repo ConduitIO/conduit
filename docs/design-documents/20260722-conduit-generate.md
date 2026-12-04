@@ -1055,7 +1055,7 @@ today. Tests: the 15 #2935 candidates and the #2935 `mask` corpus rows must now 
 | §4 never auto-apply, MCP read-only | Not re-read in this pass beyond grepping for the wiring; no engine change since touches it. UNVERIFIED. |
 | §1 provider calls | The provider adapters (`provider/http.go`) make their own HTTP calls. ADR 20261021 (deny-by-default outbound access) governs engine plugins; it never mentions `generate` or the CLI. Whether the ADR is meant to cover CLI-side calls is UNVERIFIED and is a question for DeVaris, not an assumption here. |
 | Secrets in generated pipelines: "emit the literal placeholder TODO" (`grounding.go:287`) | Holds, and is unaffected by secrets-at-rest (#3180): nothing generated carries `${VAR}`, so the `env.allow` allowlist (ADR 20261021) does not apply. The doc's example that tells a user to export a key is not changed. |
-| Engine changes since November (`debezium.encode` #3183, per-code `--accept-gaps` #3506, kc lint/diff #3507, recovery bound #3521, processor timeout #3487, enginefatal, shared DLQ #3508) | None touches `cmd/conduit/internal/generate`. `generate` does not run a pipeline. `debezium.encode` and the new `flatten`/`field.hoist` only matter as G3 capability tags. #3487 is open. |
+| Engine changes since November (`debezium.encode` #3183, per-code `--accept-gaps` #3506, kc lint/diff #3507, recovery bound #3521, processor timeout #3487, enginefatal, shared DLQ #3508) | None touches `cmd/conduit/internal/generate`. `generate` does not run a pipeline. `debezium.encode` and the new `flatten`/`field.hoist` only matter as G3 capability tags. #3487 (`processor.timeout`) merged on 2026-12-04 (`3161e55c`) and bounds standalone WASM processors only, so it does not touch `generate`. |
 | §10 corpus of >= 25 requests and the 90% and 70% floors | The corpus is on `main` (`testdata/eval_requests.yaml`); the floors are in `docs/generate-benchmark.md`. Whether they are met is #2928's claim (overall 64-68%, UNVERIFIED). |
 
 ### Overall verdict
@@ -1083,15 +1083,17 @@ PRs here are Tier 2 or 3 (`generate` never touches the data path).
 
 | PR | Scope | Tier | Build days | Rounds | Review days (point) | Total point |
 | --- | --- | --- | --- | --- | --- | --- |
-| G-0 | Re-land #2928 onto `main`: rebase 404 commits, re-run the replay golden, keep or drop the two workflows' secrets wiring | 3 | 1.0 | 2 | 0.25 | 1.25 |
+| G-0 | Re-land #2928 onto `main`: rebase 404 commits, re-run the replay golden, keep or drop the two workflows' secrets wiring | 3 | 0.75 | 2 | 0.25 | 1.0 |
 | G-1 | Re-land #2939 rebased; the five #2943 cases as negative rows; #2935 and #2936 regression tests; golden regeneration | 2 | 1.5 | 2 | 0.25 | 1.75 |
 | G-2 | G4: `generate.sensitive_intent_unverified`, cue table, `--json` field, confirm text, tests | 2 | 1.0 | 2 | 0.25 | 1.25 |
-| G-3 | G2: processor grounding from specs, example with a processor, budget, `prompt_drift_test` update, transcripts re-captured by the dispatch workflow, eval report with the processor subset separate | 2 | 2.0 | 2 | 0.25 | 2.25 |
+| G-3 | G2: processor grounding from specs, example with a processor, budget, `prompt_drift_test` update, transcripts re-captured by the dispatch workflow, eval report with the processor subset separate | 2 | 1.75 | 2 | 0.25 | 2.0 |
 | G-4 | #2937 step 2: missing-capability findings as specific retry feedback | 2 | 1.0 | 2 | 0.25 | 1.25 |
 | G-5 | G3: capability table (`ai.embed`, `flatten`, `field.hoist`, `field.set from`), `doc.go` and `docs/generate-benchmark.md` status text, benchmark numbers, preview-label decision | 3 | 0.5 | 2 | 0.25 | 0.75 |
-| Total | 6 PRs, all Tier 2/3 (12 rounds) | | 7.0 | 12 | 1.5 | 8.5 |
+| Total | 6 PRs, all Tier 2/3 (12 rounds) | | 6.5 | 12 | 1.5 | 8.0 |
 
-Range: 12 rounds at 0.0625 to 0.25 day, 0.75 to 3.0 review days, so 7.75 to 10.0. G-0 to G-1 first, G-2 before or
+Range: 12 rounds at 0.0625 to 0.25 day, 0.75 to 3.0 review days, so 7.25 to 9.5. The 8.0 total is the review figure of
+this PR, adopted (G-0 and G-3 lowered).
+G-0 to G-1 first, G-2 before or
 with G-1; G-3 needs G-0 (the drift test and the live workflow) and G-5 needs G-3's numbers.
 
 Uncertainty drivers:

@@ -695,7 +695,8 @@ a resolution. Required amendment (fail closed, no new flag): a Debezium-source c
 effective `key.converter` and `value.converter` keep NULL explicitly (`replace.null.with.default=false` for
 `JsonConverter`, `ignore.default.for.nullables=true` for the Confluent converters, the same predicates
 `nullDefaultSide` already evaluates, `nulldefault.go:96-127`). Any other converter, or the setting left unset, is
-blocking with `kc.default_differs`'s fix text. The unchanged rule for connectors with no SMT chain stays a note.
+blocking with the new code `kc.smt_converter_default` (fix text from `kc.default_differs`), which plain
+`--accept-gaps` does **not** accept (see A11). The unchanged rule for connectors with no SMT chain stays a note.
 Implementation: one more field on `smt.Env` set from `nullDefaultSide`, checked in the shared pre-translation
 refusals, with the corpus case "chain translates, converter default left on".
 
@@ -709,8 +710,9 @@ native CDC emits no tombstones, so `RecordIsTombstone` is constant false before 
 `debezium-mysql.yaml:13-39`), and its tombstone behaviour is UNVERIFIED. Required amendment: the SMT pass
 refuses every SMT, including non-reshaping ones, on a class whose `Env` does not set an explicit
 `Supported: true` (default deny), and `Supported` is set for `builtin:postgres`, the Kafka sink and the Kafka
-mirror source only. A MySQL oracle suite is the entry condition for turning it on. Test: a MySQL case with
-`Filter` + `RecordIsTombstone` must stay blocking.
+mirror source only. A MySQL oracle suite is the entry condition for turning it on. The refusal is the new blocking code
+`kc.smt_class_unverified`, not accepted by plain `--accept-gaps` (see A11). Test: a MySQL case with
+`Filter` + `RecordIsTombstone` must stay blocking, also under `--accept-gaps` alone.
 
 **A4. "KC fails the record, the emitted chain fails it too: to the DLQ, or halting per `errors.tolerance`" is
 false under the default DLQ. Changed.** `errors.tolerance=all` is still blocking in migrate
@@ -720,7 +722,8 @@ false under the default DLQ. Changed.** `errors.tolerance=all` is still blocking
 both engines go `Recovering` and read the same record again without end (#2997). The shipped bound
 (#3521, `pipelines.error-recovery.max-same-record-retries`, `pkg/conduit/config.go:385-392`) is **off by
 default** (-1). The engine-fatal closed list (#3486, `pkg/lifecycle/enginefatal/enginefatal.go:58`) holds
-`processor.panic` only. Every runtime refusal this doc relies on is therefore a livelock, not a halt:
+`processor.panic` and, since #3487 merged, `processor.timeout`. Every runtime refusal this doc relies on is therefore
+a livelock, not a halt:
 `flatten.key_collision`, `flatten.not_structured` (`impl/flatten/codes.go:27,31`), `field.set.from_missing`,
 `field.set.side_not_structured` (`field/set_codes.go:41,47`), and the `error` processor, whose error is an
 uncoded `cerrors.New(...)` (`impl/error.go:88`). Nothing is lost (invariants 1 and 3 hold), but "fails the record
@@ -774,8 +777,9 @@ not cover the other case: `debezium.encode` reads the source's in-record schema 
 when the payload no longer fits it. So **any** value-reshaping SMT in output mode (`ReplaceField`, `InsertField`,
 `HoistField`) either breaks the encoder or is silently ignored, and the topic the encoder writes per message
 (frame header, `doc.go`) is not the destination `topic` setting the doc says the chain ends with. Amendment: in
-output mode, every SMT that changes Key or Payload, and every topic-writing SMT, is blocking with the reason
-"Debezium output encodes from the source's schema". Whether the encoder tolerates `.Metadata` or topic
+output mode, every SMT that changes Key or Payload, and every topic-writing SMT, is blocking with the new code
+`kc.smt_debezium_output` and the reason "Debezium output encodes from the source's schema"; plain
+`--accept-gaps` does not accept it (see A11). Whether the encoder tolerates `.Metadata` or topic
 changes is UNVERIFIED; the Kafka connector at v0.18.0 does not yet read message frames (no `kafka.messages`
 match under `destination/`).
 
@@ -805,10 +809,49 @@ inserts. The doc's schema-key exclude placement still applies to `infer`; see Pa
 **A10. Other premises checked, no change.** `#3507` kc lint/diff (`pkg/kcmigrate/lint`, `diff`) reads the KC
 config and never calls `pkg/kcmigrate/smt`; the only coupling is `diff/subjects.go:162-167`, which flags any
 `*Router` alias, consistent with `RegexRouter` being a topic rewriter. Per-code `--accept-gaps` (#3506) and the
-case fix (#3527) are covered by A5 and A3. The recovery bound #3521 is covered by A4. The processor timeout #3487 is
-still **open**; the emitted processors are pure Go built-ins with no I/O, so it changes nothing here.
+case fix (#3527) are covered by A5 and A3. The recovery bound #3521 is covered by A4. The processor timeout #3487
+is **merged** (`3161e55c`, 2026-12-04): `processor.timeout` is on the engine-fatal list beside `processor.panic`
+(`enginefatal.go:60-72`). It bounds standalone WASM processors only; the emitted processors are Go built-ins with
+no I/O, so it changes nothing here.
 The arch-v2 shared DLQ (#3508) keeps the same default window and threshold, so A4 applies to both engines.
 Protocol v2 deprecation (#3505) does not touch built-in connectors.
+
+**A11. Named acceptance for every new refusal. Required by the review of this PR.** A5 extends #3506's per-code
+mechanism from notes to entries. A2, A3 and A7 each add a refusal that, like A5's, changes data if waved through,
+so each is a blocking code in the same named set. Plain `--accept-gaps` leaves it blocking, the report `stopped`
+and the exit code non-zero:
+
+| Code | From | Accepting it means |
+| --- | --- | --- |
+| `kc.smt_unsupported` | A5 | the pipeline runs without the chain (all-or-nothing), `acceptedGaps` lists every link |
+| `kc.smt_converter_default` | A2 | the chain is emitted; the operator accepts that Kafka Connect's converter wrote a column default where Conduit writes NULL |
+| `kc.smt_class_unverified` | A3 | the pipeline runs without the chain, as for `kc.smt_unsupported` |
+| `kc.smt_debezium_output` | A7 | the pipeline runs without the chain, as for `kc.smt_unsupported` |
+
+Mechanism: `NamedAcceptanceRules` (`run.go:487`) grows a code list that applies to entries as well as notes.
+`unacceptedNotes` gains an entry counterpart that `acceptedGaps`, `verdict` and `pipelineStatus`
+(`run.go:372-400`, `506-538`) all consult, so no path can treat an unaccepted code as accepted. The CLI flag is the
+existing `--accept-gap-code` (`kafka_connect.go:53`); the hint at `kafka_connect.go:243` lists the codes. The MCP
+tool still exposes neither flag (`tools_migrate.go:38`). An accepted code is written into `acceptedGaps` with its
+code, so the report shows what was accepted. The check lives in migrate itself, not only in the CLI.
+
+Tests, written in the PR that adds each code (the names are the contract; none exists on `main`):
+
+- `pkg/kcmigrate/migrate/smt_accept_test.go`:
+  - `TestNamedAcceptance_CoversEntries`: unit over `acceptedGaps`, `verdict` and `pipelineStatus` with an entry
+    whose code is named. Plain `AcceptGaps` leaves it blocking and the status `stopped`; `AcceptGaps` plus
+    `AcceptCodes` accepts it and lists it in `acceptedGaps`.
+  - `TestNamedAcceptance_EverySMTRefusalCodeIsListed`: every refusal code the `smt` package can return is in the
+    named set, so a new code cannot ship accepted by default.
+  - `TestSMT_RefusedChain_PlainAcceptGapsStaysBlocking` (A5, `ReplaceField` exclude).
+  - `TestSMT_ConverterDefault_NeedsNamedAcceptance` (A2: JsonConverter default left on, a translatable chain).
+  - `TestSMT_MySQLChain_NeedsNamedAcceptance` (A3: `Filter` + `RecordIsTombstone` on debezium-mysql).
+  - `TestSMT_DebeziumOutput_NeedsNamedAcceptance` (A7: a reshaping SMT with `Env.DebeziumOutput` set).
+- `cmd/conduit/root/migrate/accept_gap_code_test.go`: `TestKafkaConnect_AcceptGapCode_SMTCodes`, a table over the
+  four codes. `--accept-gaps` alone exits non-zero and writes no pipeline; with `--accept-gap-code <code>` it exits
+  zero and `acceptedGaps` lists the code. It sits beside `TestKafkaConnect_AcceptGapCode`.
+- `cmd/conduit/internal/mcp`: `TestKCMigrate_ExposesNoAcceptanceFlags`, so the tool cannot turn a blocking report
+  into a running pipeline.
 
 ### Part B: the rest of the pack (v0.23)
 
@@ -863,16 +906,20 @@ not comparable to these without that change.)
 | PR | Scope | Tier | Build days | Rounds | Review days (point) | Total point |
 | --- | --- | --- | --- | --- | --- | --- |
 | A-1 | Oracle precondition (A6): mirror the four images, re-capture at the `go.mod` versions, provenance-vs-`go.mod` test | 3 | 0.75 | 2 | 0.25 | 1.0 |
-| A-2 | Named acceptance for entries, `kc.smt_unsupported` behind `--accept-gap-code`; CLI, MCP parity, corpus and docs (A5) | 2 | 0.75 | 2 | 0.25 | 1.0 |
-| A-3 | `Env.Supported` default deny, MySQL case, converter-default rule (A2, A3) | 2 | 0.75 | 2 | 0.25 | 1.0 |
+| A-2 | Named acceptance for entries and the four codes (A5, A11): mechanism, CLI hint, MCP test, the tests named in A11, corpus and docs | 2 | 0.75 | 2 | 0.25 | 1.0 |
+| A-3 | `Env.Supported` default deny, MySQL case, converter-default rule, their codes (A2, A3, A11) | 2 | 0.75 | 2 | 0.25 | 1.0 |
 | A-4 | Halting: engine-fatal codes with written arguments, `error` processor `code`, `smt.record_rejected`, chaos case under the default DLQ (A4) | 1 | 0.75 | 4 | 0.5 | 1.25 |
-| A-5 | B4a: `Filter`, predicates, regex translator and `RegexRouter`, Postgres T accessor, regex fuzz targets | 2 | 2.5 | 2 | 0.25 | 2.75 |
-| A-6 | B4b: `ReplaceField` exclude/rename, `ExtractNewRecordState`, `ExtractField after` | 2 | 2.0 | 2 | 0.25 | 2.25 |
-| A-7 | B5: `InsertField`, `ValueToKey`, `HoistField` (`Flatten` removed, A1) | 2 | 1.75 | 2 | 0.25 | 2.0 |
+| A-5 | B4a: `Filter`, predicates, regex translator and `RegexRouter`, Postgres T accessor, regex fuzz targets | 2 | 2.25 | 2 | 0.25 | 2.5 |
+| A-6 | B4b: `ReplaceField` exclude/rename, `ExtractNewRecordState`, `ExtractField after` | 2 | 1.75 | 2 | 0.25 | 2.0 |
+| A-7 | B5: `InsertField`, `ValueToKey`, `HoistField` (`Flatten` removed, A1) | 2 | 1.5 | 2 | 0.25 | 1.75 |
 | A-8 | B10: cross-cutting docs, matrix, ROADMAP line, `llms.txt` | 3 | 0.75 | 2 | 0.25 | 1.0 |
-| Total | 1 Tier 1, 7 Tier 2/3 (18 rounds) | | 10.0 | 18 | 2.25 | 12.25 |
+| Total | 1 Tier 1, 7 Tier 2/3 (18 rounds) | | 9.25 | 18 | 2.25 | 11.5 |
 
-Range: review days are 18 rounds at 0.0625 to 0.25 day, 1.125 to 4.5, so the total is 11.1 to 14.5. A-1 first;
+The totals (11.5 and 24.0) are the review figures of this PR, adopted; the per-row build days were set to
+reach them. A-2 and A-3 absorb the A11 tests inside their 0.75 build days each, which is tight and is the first
+place the figure could grow.
+
+Range: review days are 18 rounds at 0.0625 to 0.25 day, 1.125 to 4.5, so the total is 10.4 to 13.75. A-1 first;
 A-5 to A-7 cannot merge before A-1, A-2, A-3 and A-4 (A-4 before any translator that emits a failing
 processor).
 
@@ -888,14 +935,16 @@ processor).
 | B-D1 | Oracle suites for `Cast`, `TimestampConverter`, `TimezoneConverter` (new suites, fixtures with numeric, timestamp, date) | 3 | 1.0 | 2 | 0.25 | 1.25 |
 | B-D2 | Type-gated cast and timestamp processors with halting failure codes | 2 | 2.0 | 2 | 0.25 | 2.25 |
 | B-D3 | The three translators with runtime type gates, corpus and offline replay | 2 | 2.0 | 2 | 0.25 | 2.25 |
-| B-E | `EventRouter` translator | 2 | 2.5 | 2 | 0.25 | 2.75 |
-| B-F | `field.include` processor and `ReplaceField include` translator (B-6) | 2 | 1.5 | 2 | 0.25 | 1.75 |
-| B-G | Schema-carrying sides for `exclude` via the SDK `extend` strategy (B-8), oracle cases | 2 | 2.5 | 2 | 0.25 | 2.75 |
-| B-H | `ExtractNewRecordState` options (`add.fields`, `add.headers`, `rewrite*`) | 2 | 2.0 | 2 | 0.25 | 2.25 |
+| B-E | `EventRouter` translator | 2 | 2.0 | 2 | 0.25 | 2.25 |
+| B-F | `field.include` processor and `ReplaceField include` translator (B-6) | 2 | 1.25 | 2 | 0.25 | 1.5 |
+| B-G | Schema-carrying sides for `exclude` via the SDK `extend` strategy (B-8), oracle cases | 2 | 2.0 | 2 | 0.25 | 2.25 |
+| B-H | `ExtractNewRecordState` options (`add.fields`, `add.headers`, `rewrite*`) | 2 | 1.5 | 2 | 0.25 | 1.75 |
 | B-I | Cross-cutting docs for the v0.23 SMTs | 3 | 1.0 | 2 | 0.25 | 1.25 |
-| Total | 3 Tier 1, 10 Tier 2/3 (32 rounds) | | 21.75 | 32 | 4.0 | 25.75 |
+| Total | 3 Tier 1, 10 Tier 2/3 (32 rounds) | | 20.0 | 32 | 4.0 | 24.0 |
 
-Range: 32 rounds at 0.0625 to 0.25 day gives 2.0 to 8.0 review days, so 23.75 to 29.75. If B-C3 and
+The 24.0 is the reviewer's figure, adopted the same way (B-E, B-F, B-G and B-H lowered).
+
+Range: 32 rounds at 0.0625 to 0.25 day gives 2.0 to 8.0 review days, so 22.0 to 28.0. If B-C3 and
 B-D1 to B-D3 are not done, subtract 5.75 build + 1.0 review (PartitionRouting stays blocking; `Cast` family
 stays blocking).
 
@@ -911,4 +960,4 @@ Uncertainty drivers:
   type adds an oracle fixture.
 - **B-A and B-C2 are connector-repo work** with their own release and the `conduit` `go.mod` bump, which
   makes the PR Tier 1 only if a listed module moves (`.github/tier1-modules.txt`); not counted.
-- **The `Flatten` removal (A1) lowers B5**; the 1.75 days for A-7 already exclude it.
+- **The `Flatten` removal (A1) lowers B5**; the 1.5 build days for A-7 already exclude it.

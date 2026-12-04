@@ -138,6 +138,16 @@ and `conduitio-labs` repositories (fetched 2026-12-03).
    `sdk.egress.*`. Detecting a closed ceiling at pipeline start (so the failure is one coded error and not one
    per record) is the engine's job for every standalone processor and is out of scope here; it is listed as a
    dependency of the v0.25 removal because without it the migration's likeliest mistake is a livelock.
+   A second prerequisite is the process timeout (#3487, merged 2026-12-04, `3161e55c`): a standalone processor's
+   `Process` runs under `sdk.process.timeout`, default 5m, host-reserved and never forwarded to the guest. On expiry
+   the guest is terminated, `processor.timeout` is returned per record and both engines degrade the pipeline (the
+   code is on the engine-fatal list). `ai.embed` can reach that: one sub-batch can spend 6 attempts x 30s
+   `requestTimeout` plus about 15.5s of backoff, about 195s at the defaults, and a `Process` call holding more
+   than 96 records runs sub-batches one after another, so two slow sub-batches pass 5m. The built-ins are not WASM
+   and have no such bound. The recipe therefore sets `sdk.process.timeout` explicitly from `maxTexts` per call and
+   `requestTimeout` x `maxRetries`, and the lint rule warns when the product exceeds the timeout in force.
+   Degrading is fail closed (the batch is unacked and replays), but a pipeline that degraded on a slow provider
+   was working before the migration. Computed from the configuration and the PR text, not run (UNVERIFIED).
 6. **Bug fix before announce.** `openai.embed` returns a coded error (`processor.embedding_empty`) instead of
    writing `null` when the response has no data. It ships with its regression test. It is fixed, not documented,
    because the deprecation period is two minor versions long.
@@ -215,6 +225,7 @@ and resume would still need a new position format. A per-record stream is O(1) a
 | Failure | Effect | Prevention or detection |
 | --- | --- | --- |
 | A user switches to `ai.embed` and drops the output shape change | Downstream reads an array where it expected JSON text or zstd bytes | The lint rule refuses whole-side outputs and states the shape change; the recipe names the consumer change |
+| Process timeout shorter than the provider calls | `processor.timeout`, guest terminated, pipeline degraded (fatal, unacked records replay) | Recipe sets `sdk.process.timeout`; lint compares it with `requestTimeout` x `maxRetries` x sub-batches (UNVERIFIED by a run) |
 | Egress ceiling closed | Every embed call fails; the default DLQ livelocks on the first record | The recipe and the lint warning; engine-level fail-fast at start is a dependency of v0.25 (UNVERIFIED that no such check exists beyond `egress/service.go:298`) |
 | `dimensions` silently dropped | Vector size differs from a pgvector `dimension` | `openai.dimensions` is added first; `dimensions` set on a config that cannot map is refused |
 | Built-in `openai.embed` writes `null` on an empty response | A record with no vector, ack'd | `processor.embedding_empty` and a regression test (decision, Embeddings point 6) |
@@ -315,9 +326,10 @@ registry or a running Conduit.
 
 Engine changes since November (`debezium.encode` #3183, per-code `--accept-gaps` #3506 and #3527, kc lint/diff #3507,
 the recovery bound #3521, the processor timeout #3487, the engine-fatal list, the shared DLQ #3508):
-none changes a premise here. #3521's bound is off by default, which is why the egress livelock is a failure
-mode and why the lint step carries the warning. #3487 is open; `ai.embed` is a standalone WASM processor, so a
-per-call timeout will apply to it (its own `requestTimeout` already bounds each call).
+only #3487 changes a premise here. #3521's bound is off by default, which is why the egress livelock is a failure
+mode and why the lint step carries the warning. #3487 merged 2026-12-04 and **does** change a premise: `ai.embed` is a
+standalone WASM processor, so `sdk.process.timeout` (default 5m) now bounds its whole `Process` call, which the
+retry settings can exceed (Decision, Embeddings point 5). The built-ins are Go and unaffected.
 
 UNVERIFIED:
 
@@ -337,25 +349,28 @@ No PR here is Tier 1.
 | PR | Scope | Tier | Build days | Rounds | Review days (point) | Total point |
 | --- | --- | --- | --- | --- | --- | --- |
 | E-0 | `openai.embed` empty-response error, regression test | 2 | 0.25 | 2 | 0.25 | 0.5 |
-| E-1 | `ai.embed` `openai.dimensions`, SDK rebuild, v0.2.0, registry publish | 2 | 2.0 | 2 | 0.25 | 2.25 |
+| E-1 | `ai.embed` `openai.dimensions`, SDK rebuild, v0.2.0, registry publish | 2 | 1.5 | 2 | 0.25 | 1.75 |
 | E-2 | Announce: docs, `llms.txt`, descriptions, inventory, ROADMAP, capability table | 3 | 0.75 | 2 | 0.25 | 1.0 |
-| E-3 | Mapping table, lint rule and recipe, equivalence pins | 2 | 2.0 | 2 | 0.25 | 2.25 |
-| E-4 | Warn: runtime warning, gauge, runbook | 2 | 1.25 | 2 | 0.25 | 1.5 |
+| E-3 | Mapping table, lint rule and recipe, equivalence pins | 2 | 1.5 | 2 | 0.25 | 1.75 |
+| E-4 | Warn: runtime warning, gauge, runbook | 2 | 1.0 | 2 | 0.25 | 1.25 |
 | E-5 | Remove: registrations, `processor.removed`, dependency cleanup | 2 | 1.5 | 2 | 0.25 | 1.75 |
 | F-1 | Generator case fix, coded unknown-type error, regression test | 2 | 0.5 | 2 | 0.25 | 0.75 |
-| F-2 | `seed`, per-record stream, property test, `benchi` run | 2 | 2.0 | 2 | 0.25 | 2.25 |
-| F-3 | New field types, acceptance test, README | 2 | 2.5 | 2 | 0.25 | 2.75 |
+| F-2 | `seed`, per-record stream, property test, `benchi` run | 2 | 1.5 | 2 | 0.25 | 1.75 |
+| F-3 | New field types, acceptance test, README | 2 | 2.0 | 2 | 0.25 | 2.25 |
 | F-4 | `go.mod` bump, `make check`, docs and `llms.txt`, `enhanced-generator` pointer and archive | 3 | 0.5 | 2 | 0.25 | 0.75 |
-| Total | 10 PRs, all Tier 2/3 (20 rounds) | | 13.25 | 20 | 2.5 | 15.75 |
+| Total | 10 PRs, all Tier 2/3 (20 rounds) | | 11.0 | 20 | 2.5 | 13.5 |
 
-Range: 20 rounds at 0.0625 to 0.25 day, 1.25 to 5.0 review days, so 14.5 to 18.25. Embeddings alone (E-0 to E-5):
-7.75 build + 1.5 review = 9.25 (8.5 to 10.75 at the range ends); generator alone (F-1 to F-4): 5.5 + 1.0 = 6.5.
+Range: 20 rounds at 0.0625 to 0.25 day, 1.25 to 5.0 review days, so 12.25 to 16.0. Embeddings alone (E-0 to E-5):
+6.5 build + 1.5 review = 8.0 (7.25 to 9.5 at the range ends); generator alone (F-1 to F-4): 4.5 + 1.0 = 5.5.
+The 13.5 total is the review figure of this PR, adopted (E-1, E-3, E-4, F-2 and F-3 lowered).
 
 Priced separately and not in the total: schema-driven generation (own design 0.75 build, Tier 3, 1.0 total; then
 about 4.0 build, Tier 2, 4.25 total), not scheduled.
 
 Uncertainty drivers:
 
+- **#3487's default (5m) against `ai.embed`'s retry budget** is computed, not measured; if a provider's real
+  latency makes the lint rule noisy, E-3 grows by about 0.5 day.
 - **E-1 depends on the registry signing key and a rebuild of the WASM artifact.** A missing deploy key blocks
   publish; the cost of getting access is not counted.
 - **E-5 depends on the egress fail-fast decision** (open question 1). If the engine work is added to this plan it
