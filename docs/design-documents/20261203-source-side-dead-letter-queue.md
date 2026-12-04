@@ -60,14 +60,28 @@ halting)". This document is that future version, for decode failures first.
 ### What the engine does
 
 One shared function in a new small package (`pkg/lifecycle/rejectmark`, with a `doc.go`) classifies a record read from a source.
-It takes the record and the **source connector's plugin name as resolved by the engine** (`plugin.PluginTypeBuiltin` or
-`PluginTypeStandalone`, `pkg/plugin/name.go`), which a plugin cannot influence. Its decision table:
+It takes the record and the **registry that actually served the source connector's plugin**, never a name.
+
+Why not the name. `plugin.FullName(name).PluginType()` only parses the configured string. An unprefixed `plugin: postgres`
+parses as `any`, and `PluginService.newDispenser` (`pkg/plugin/connector/service.go`, the `PluginTypeAny` branch) tries the
+**standalone registry first** and falls back to the built-in registry only on `plugin.ErrPluginNotFound`. So a standalone
+binary that registers as `postgres` in the connectors directory serves an unprefixed `postgres` pipeline, and a check that
+matched on the configured name, or on the specification name the plugin reports, would honor its markers as if they came
+from `builtin:postgres`. Neither string is evidence of provenance.
+
+The rule: **provenance is recorded where the dispenser is produced.** `newDispenser` knows which registry returned the
+dispenser. It wraps the result in a small provenance carrier, `Registry() plugin.PluginType`, with value `builtin` only when
+`builtinReg.NewDispenser` produced it and `standalone` when `standaloneReg` did. The wrap sits outside `DispenserWithCleanup`
+in `NewDispenser` so it survives it, and a test asserts that. The engine reads the carrier when it builds the source (arch v2 and
+classic), stores the value on the source task, and passes it to the classifier. A dispenser with no carrier, an `any` value, or
+anything but `builtin` is **untrusted**. Fail closed: a dispenser type added later without a carrier is untrusted until it
+declares one. The configured name is used only to look the plugin up on the list, after the registry is known to be built-in.
 
 | Record carries `conduit.source.reject.code` | Source plugin | Result |
 | --- | --- | --- |
 | no | any | ordinary record, no change |
-| yes | built-in and on the engine's closed reject-capable list (`builtin:postgres` first) | **reject**, honored |
-| yes | built-in but not on the list, or standalone, or version unknown | **fatal coded error** `source.reject_marker_untrusted`, record not delivered, not acked, the run is not recovered |
+| yes | served by the **built-in registry** and the plugin is on the engine's closed reject-capable list (`postgres` first) | **reject**, honored |
+| yes | served by the standalone registry, or by any dispenser without a built-in provenance carrier, or built-in but not on the list, or version unknown | **fatal coded error** `source.reject_marker_untrusted`, record not delivered, not acked, the run is not recovered |
 
 The list is a closed slice in the engine's code, like `enginefatal.fatalCodes`, and a connector joins it in a PR that states
 its position granularity and the transient-versus-deterministic argument. A standalone plugin can never join it, whatever it
@@ -171,13 +185,17 @@ separate versioning discussion.
 
 The hazards of a convention, and how each is closed:
 
-- **Spoofing.** The engine does not trust the key from a source because the key is present. Only a built-in connector on the
+- **Spoofing.** The engine does not trust the key from a source because the key is present. Only a connector served by the built-in registry and on the
   closed reject-capable list can produce a reject, and the same key from any other source stops the run with
   `source.reject_marker_untrusted`. Metadata derived from data (Kafka headers, tags) therefore cannot divert a valid record to the
   DLQ and ack it past the destination. The built-in Kafka connector is not on the list. By its own documentation
   (`conduit-connector-kafka@v0.18.0/connector.yaml:18-21`, read, not run) a header is emitted as `kafka.header.<key>`, so a header
   named `conduit.source.reject.code` becomes `kafka.header.conduit.source.reject.code`, not the marker. Both layers apply
   independently: the prefix, and the allowlist.
+- **A standalone plugin that takes a built-in's name.** A standalone binary registered as `postgres` serves an unprefixed
+  `postgres` pipeline because the standalone registry is tried first. It is untrusted because trust keys on the registry that
+  produced the dispenser, not on the name, so its marker ends the run with `source.reject_marker_untrusted`. The same applies to
+  a standalone plugin that reports a built-in's specification name.
 - **Capable connector relaying data.** A listed connector must strip reserved keys from data-derived metadata (obligation 5), and
   the acceptance suite checks it.
 - **Standalone connector on an older engine.** An older engine does not know the marker and would deliver the record as data.
@@ -282,6 +300,13 @@ Every test below is verified to fail without the change and pass with it where t
 - **Upgrade and downgrade.** As above, including the downgrade refusal.
 - **Fuzz**: the reject contract parser (code pattern, version, sizes) with a seed corpus, in the repo's native Go fuzzing, short in
   CI and long on the nightly. The raw bytes are never parsed, so there is no payload fuzz target.
+- **Name collision, both engines (`TestRejectMarker_StandalonePluginNamedPostgres_IsUntrusted`).** A real standalone-registry
+  plugin registered as `postgres`, a pipeline configured with the unprefixed `plugin: postgres`, the plugin emits a record with the
+  marker: the run ends with `source.reject_marker_untrusted`, nothing delivered, nothing acked, no `Recovering`. Variants: the
+  prefixed `standalone:postgres`; a standalone plugin whose reported specification name is `builtin:postgres`; and the same pipeline
+  with the standalone plugin removed, where the built-in serves it and the marker is honored. The provenance carrier survives
+  `DispenserWithCleanup` (`TestDispenser_ProvenanceSurvivesCleanupWrap`). Guard
+  `reject-trust-keyed-on-serving-registry`, killed by a mutant that matches on the name.
 - **Trust enforcement, both engines.** The marker from a standalone source, from a built-in source not on the list, and with an
   unknown version: each ends the run with `source.reject_marker_untrusted`, nothing delivered, nothing acked, no `Recovering`.
   The marker from the listed source is honored. A processor that sets the key changes nothing. Guard
@@ -313,20 +338,21 @@ Every test below is verified to fail without the change and pass with it where t
 
 ## Effort estimate
 
-Unit: agent-days. One agent-day is a focused day of author-session work with tests and local CI. A review round is a
-fresh-context review, fixes and a CI re-run: 0.4 for Tier 1, 0.25 for Tier 2. Rounds are counted per PR within the 2 to 4 range
-for Tier 1.
+Unit: agent-days, on the #3529 model so it compares with the other designs: 0.25 days per review round, 4 rounds for Tier 1 and
+1 for Tier 2, build time separate. This replaces the earlier 0.4-per-round pricing and the earlier total of 25.05.
 
-| PR | Scope | Tier | Build | Rounds | Review | Total |
-| --- | --- | --- | --- | --- | --- | --- |
-| 1 | This design doc, with the two reproductions and its revision after review | 2 | 2.00 | 2 | 0.50 | 2.50 |
-| 2 | `rejectmark` package with the trust decision table and the reject-capable list, `source.record_rejected` and `source.reject_marker_untrusted` codes (the first on the closed fatal list), arch v2 path, ordering, shared-DLQ, trust and #2997 tests, Kafka-header run on a real broker, guards, hot-path measurement | 1 | 4.50 | 4 | 1.60 | 6.10 |
-| 3 | Classic engine: classification and nack in `SourceAckerNode` after the handlers, ordering and failure tests, guard | 1 | 2.50 | 3 | 1.20 | 3.70 |
-| 4 | Acceptance cases `SRC-REJ-*` including position granularity and reserved-key stripping, and an internal (unpublished) SDK helper | 1 | 2.50 | 3 | 1.20 | 3.70 |
-| 5 | Postgres connector as first adopter: classify each decode path, position granularity check, key stripping, opt-in setting, add to the reject-capable list, real-server tests | 1 | 3.00 | 4 | 1.60 | 4.60 |
-| 6 | Chaos, upgrade, downgrade and property tests | 1 | 2.00 | 3 | 1.20 | 3.20 |
-| 7 | Runbook, error code docs, `llms.txt`, `conduit.io` docs, changelog, guarantees page | 2 | 1.00 | 1 | 0.25 | 1.25 |
-| | **Total** | | | | | **25.05** |
+| PR | Scope | Tier | Build | Review | Total |
+| --- | --- | --- | --- | --- | --- |
+| 1 | This design doc (already written; counted for comparison) | 2 | 2.00 | 0.25 | 2.25 |
+| 2 | `rejectmark` package and trust table, registry provenance carrier in `newDispenser` and its wiring on both engines, codes (`source.record_rejected` on the closed fatal list, `source.reject_marker_untrusted`), arch v2 path, ordering, shared-DLQ, trust, name-collision and #2997 tests, Kafka-header run on a real broker, guards, hot-path measurement | 1 | 5.00 | 1.00 | 6.00 |
+| 3 | Classic engine: classification and nack in `SourceAckerNode` after the handlers, ordering and failure tests, guard | 1 | 2.50 | 1.00 | 3.50 |
+| 4 | Acceptance cases `SRC-REJ-*` including position granularity and reserved-key stripping, and an internal (unpublished) SDK helper | 1 | 2.50 | 1.00 | 3.50 |
+| 5 | Postgres connector as first adopter: classify each decode path, position granularity, key stripping, opt-in setting, reject-capable list entry, real-server tests | 1 | 3.00 | 1.00 | 4.00 |
+| 6 | Chaos, upgrade, downgrade and property tests | 1 | 2.00 | 1.00 | 3.00 |
+| 7 | Runbook, error code docs, `llms.txt`, `conduit.io` docs, changelog, guarantees page | 2 | 1.00 | 0.25 | 1.25 |
+| | **Total** | | | | **23.50** |
+
+Build 18.00, Tier 1 review 5 x 4 x 0.25 = 5.00, Tier 2 review 2 x 0.25 = 0.50. **Without PR 1 (done): 21.25.**
 
 Sequence: 2 first; 3 and 4 in parallel after it; 5 after 2 and 4; 6 after 5; 7 beside 6. About 15 agent-days on the critical
 path (2, 4, 5, 6, 7). Target v0.23 for PR 2 and 3 only if the open decisions are settled in the first days of the cycle;
