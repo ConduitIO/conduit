@@ -35,6 +35,23 @@ type PluginService interface {
 	NewProcessor(ctx context.Context, pluginName string, id string, egressPolicy egress.Policy) (sdk.Processor, error)
 }
 
+// standaloneResolver is implemented by a PluginService that can say, without
+// creating a processor, whether a plugin name resolves to a standalone plugin.
+type standaloneResolver interface {
+	IsStandalone(name string) (standalone, ok bool)
+}
+
+// IsStandalonePlugin reports whether a processor plugin name resolves to a
+// standalone plugin, and whether it resolved at all. ok is false when the
+// registry cannot say (a PluginService that does not implement the lookup), so
+// a caller that needs the answer must treat that as unknown.
+func (s *Service) IsStandalonePlugin(name string) (standalone, ok bool) {
+	if r, can := s.registry.(standaloneResolver); can {
+		return r.IsStandalone(name)
+	}
+	return false, false
+}
+
 type Service struct {
 	logger log.CtxLogger
 

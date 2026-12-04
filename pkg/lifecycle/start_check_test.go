@@ -1,0 +1,165 @@
+// Copyright © 2026 Meroxa, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package lifecycle
+
+import (
+	"context"
+	"sync/atomic"
+	"testing"
+
+	commonsconfig "github.com/conduitio/conduit-commons/config"
+	"github.com/conduitio/conduit-commons/database/inmemory"
+	"github.com/conduitio/conduit-connector-protocol/pconnector"
+	"github.com/conduitio/conduit/pkg/connector"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
+	"github.com/conduitio/conduit/pkg/foundation/log"
+	"github.com/conduitio/conduit/pkg/lifecycle/startcheck"
+	"github.com/conduitio/conduit/pkg/pipeline"
+	"github.com/conduitio/conduit/pkg/plugin"
+	connectorPlugin "github.com/conduitio/conduit/pkg/plugin/connector"
+	"github.com/conduitio/conduit/pkg/processor"
+	"github.com/google/uuid"
+	"github.com/matryer/is"
+	"github.com/rs/zerolog"
+)
+
+// startCheckPlugins is a connector plugin service that counts dispenses and
+// resolves plugin names the way the real PluginService does: a destination
+// named kafka declares the message-plan capability, anything else does not.
+type startCheckPlugins struct{ dispensed atomic.Int32 }
+
+func (s *startCheckPlugins) NewDispenser(log.CtxLogger, string, string) (connectorPlugin.Dispenser, error) {
+	s.dispensed.Add(1)
+	return nil, plugin.ErrPluginNotFound
+}
+
+func (s *startCheckPlugins) Resolve(name string) (pconnector.Specification, bool, bool) {
+	if name == "builtin:kafka" {
+		return pconnector.Specification{DestinationParams: commonsconfig.Parameters{"conduit.capability.messages.version": {Default: "1"}}}, false, true
+	}
+	return pconnector.Specification{}, false, true
+}
+
+// startCheckService builds a service over a one-source, one-destination
+// pipeline whose processors are given by id and plugin; destProcs are attached
+// to the destination.
+func startCheckService(t *testing.T, procs map[string]string, pipelineProcs, destProcs []string) (*Service, *pipeline.Instance, *startCheckPlugins) {
+	t.Helper()
+	is := is.New(t)
+	ctx := context.Background()
+	logger := log.New(zerolog.Nop())
+	ps := pipeline.NewService(logger, &inmemory.DB{})
+	pl, err := ps.Create(ctx, uuid.NewString(), pipeline.Config{Name: "start-check"}, pipeline.ProvisionTypeConfig)
+	is.NoErr(err)
+
+	pi := testProcessorService{}
+	for id, plug := range procs {
+		pi[id] = &processor.Instance{ID: id, Plugin: plug}
+	}
+	src := &connector.Instance{ID: "src", Type: connector.TypeSource, Plugin: "builtin:postgres", Config: connector.Config{Settings: map[string]string{"debezium.enabled": "true"}}}
+	dst := &connector.Instance{ID: "dst", Type: connector.TypeDestination, Plugin: "builtin:kafka", ProcessorIDs: destProcs}
+	for _, id := range []string{"src", "dst"} {
+		_, err = ps.AddConnector(ctx, pl.ID, id)
+		is.NoErr(err)
+	}
+	for _, id := range pipelineProcs {
+		_, err = ps.AddProcessor(ctx, pl.ID, id)
+		is.NoErr(err)
+	}
+	plugins := &startCheckPlugins{}
+	return NewService(logger, testErrRecoveryCfg(), testConnectorService{"src": src, "dst": dst}, pi, plugins, ps), pl, plugins
+}
+
+// TestStart_RefusesMisplacedDebeziumEncode: a pipeline whose processors break a
+// placement rule is refused by Start with the rule's code, before any plugin
+// is dispensed (nothing is built, so nothing is read or acked: invariants 1
+// and 3).
+func TestStart_RefusesMisplacedDebeziumEncode(t *testing.T) {
+	for name, tc := range map[string]struct {
+		procs         map[string]string
+		pipelineProcs []string
+		destProcs     []string
+		mutate        func(*pipeline.Instance)
+		want          string
+	}{
+		"a processor after the encoder": {
+			procs:     map[string]string{"enc": "builtin:debezium.encode", "mask": "builtin:field.set"},
+			destProcs: []string{"enc", "mask"},
+			want:      "debezium.encode_not_last",
+		},
+		"a standalone processor before the encoder": {
+			procs:         map[string]string{"enc": "builtin:debezium.encode", "sa": "standalone:thing"},
+			pipelineProcs: []string{"sa"},
+			destProcs:     []string{"enc"},
+			want:          "debezium.standalone_before_encode",
+		},
+		"a dead-letter queue that does not halt": {
+			procs:     map[string]string{"enc": "builtin:debezium.encode"},
+			destProcs: []string{"enc"},
+			mutate:    func(pl *pipeline.Instance) { pl.DLQ.WindowSize = 0 },
+			want:      "debezium.dlq_not_halting",
+		},
+		"a source in debezium mode with no encoder": {
+			procs: map[string]string{"mask": "builtin:field.set"},
+			want:  "debezium.encode_missing",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			is := is.New(t)
+			ls, pl, plugins := startCheckService(t, tc.procs, tc.pipelineProcs, tc.destProcs)
+			if tc.mutate != nil {
+				tc.mutate(pl)
+			}
+			err := ls.Start(context.Background(), pl.ID)
+			is.True(err != nil)
+			ce, ok := conduiterr.Get(err)
+			is.True(ok)
+			is.Equal(ce.Code.Reason(), tc.want)
+			is.Equal(plugins.dispensed.Load(), int32(0)) // nothing was built or opened
+			is.True(!cerrors.IsFatalError(err))          // a plain Start refusal is not fatal
+		})
+	}
+}
+
+// TestCheckStart_WiresTheRegistries: a correctly placed pipeline passes with the
+// plugin service's Resolve and the processor service's kind lookup in use, and
+// the same refusal on a recovery restart is fatal so the pipeline degrades
+// instead of looping through backoff.
+func TestCheckStart_WiresTheRegistries(t *testing.T) {
+	is := is.New(t)
+	ls, pl, _ := startCheckService(t,
+		map[string]string{"enc": "builtin:debezium.encode"}, nil, []string{"enc"})
+	is.NoErr(ls.checkStart(context.Background(), pl, false))
+
+	// break it
+	pl.DLQ.WindowSize = 0
+	err := ls.checkStart(context.Background(), pl, false)
+	is.True(err != nil)
+	is.True(!cerrors.IsFatalError(err))
+	err = ls.checkStart(context.Background(), pl, true)
+	is.True(err != nil)
+	is.True(cerrors.IsFatalError(err))
+	ce, ok := conduiterr.Get(err)
+	is.True(ok) // the code survives the fatal wrapping
+	is.Equal(ce.Code.Reason(), startcheck.CodeDLQNotHalting.Reason())
+
+	// a lookup failure is not a placement refusal and stays retriable
+	ls2, pl2, _ := startCheckService(t, map[string]string{"enc": "builtin:debezium.encode"}, nil, []string{"enc"})
+	ls2.processors = testProcessorService{} // the processors vanished
+	err = ls2.checkStart(context.Background(), pl2, true)
+	is.True(err != nil)
+	is.True(!cerrors.IsFatalError(err))
+}
