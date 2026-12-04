@@ -1,0 +1,35 @@
+# Kafka Connect migration report
+
+1 connectors, 12 keys: 7 translated, 5 approximated, 0 unsupported, 5 blocking.
+
+## sink-mysql-upsert
+
+- Class: `io.confluent.connect.jdbc.JdbcSinkConnector`
+- Role: sink
+- Pipeline: `pipelines/sink-mysql-upsert.yaml`, written stopped
+
+7 of 12 keys translated with no remark.
+
+| | Key | Location | Code | Reason | Fix |
+| --- | --- | --- | --- | --- | --- |
+| approximated | `pk.mode` | connector.json#/pk.mode | `kc.key_approximated` | The mysql destination takes no key setting: it writes a keyed record with ON DUPLICATE KEY UPDATE, which matches on the table's primary and unique keys, not on the record key fields. | Check that the table's primary key columns are the fields of the record key. |
+| approximated | `pk.fields` | connector.json#/pk.fields | `kc.key_approximated` | No setting: the key columns are the fields of the record key. Check that they are the table's primary key columns. | Compare the key fields of the topic with the table's primary key. |
+| approximated | `insert.mode` | connector.json#/insert.mode | `kc.key_approximated` | Conduit's destinations upsert a keyed record (postgres: ON CONFLICT, mysql: ON DUPLICATE KEY UPDATE). A record whose key changes leaves the old row: see the blocking note jdbc-sink/upsert-key-change. | - |
+| approximated | `delete.enabled` | connector.json#/delete.enabled | `kc.key_approximated` | Not translated as a delete: a tombstone is not applied as a delete. See the blocking note jdbc-sink/delete-enabled. | - |
+| approximated | `batch.size` | connector.json#/batch.size | `kc.key_approximated` | Kafka Connect batches up to this many records per statement batch; the destination batches by sdk.batch.size. | - |
+
+## Before you deploy
+
+| | Connector | Code | Difference | Fix |
+| --- | --- | --- | --- | --- |
+| note | sink-mysql-upsert | `kc.default_differs` | Kafka Connect reads a sink's topics in the consumer group connect-&lt;name>, and the Kafka source defaults to a new random group. groupID is set to connect-sink-mysql-upsert, so the pipeline resumes from the offsets the Kafka Connect sink committed to that group. | - |
+| note | sink-mysql-upsert | `kc.default_differs` | Kafka Connect's consumer defaults auto.offset.reset to earliest, and the Kafka source defaults to the end of each partition. readFromBeginning is set to true: a partition the group has no committed offset for is read from its first record, as Kafka Connect does, and a partition with a committed offset resumes from it. | - |
+| note | sink-mysql-upsert | `kc.consumer_group_shared` | The pipeline's Kafka source reads in the consumer group connect-sink-mysql-upsert, the group the Kafka Connect sink commits its offsets to, and resumes from them. While the Kafka Connect connector is still running, both consumers are in the group and Kafka splits the partitions between them, so neither sees every record. Records the sink processed after its last committed offset are read again, so they can reach the destination twice. | Stop the Kafka Connect connector (PUT /connectors/&lt;name>/stop, or delete it; pausing keeps its group membership) and wait until kafka-consumer-groups --describe --group connect-sink-mysql-upsert lists no members, then start the pipeline. |
+| blocking | sink-mysql-upsert | `kc.delivery_semantics_differ` | delete.enabled=true makes Kafka Connect delete the row of a tombstone (a record with a key and no value). The Kafka source emits every Kafka record as a create, and a tombstone arrives as a create with an empty payload, which the postgres destination rejects (postgres.destination.payload_empty, read from `conduit-connector-postgres v0.24.1`, not run). The pipeline stops at the first tombstone, and with a dead-letter queue configured the tombstone goes to the queue and the row stays: the table silently differs from the one Kafka Connect kept. The mysql destination's handling of that record is not verified. The mysql destination refuses a delete on a table with no primary key (mysql.destination.delete_without_primary_key), which is a fail-closed outcome Kafka Connect does not have. | Keep this connector on Kafka Connect while its topics carry tombstones, or add a processor that turns an empty-value record into a delete operation and check it against a copy of the table. Accept with --accept-gaps --accept-gap-code kc.delivery_semantics_differ only after checking that no topic carries tombstones and the dead-letter queue is off. |
+| blocking | sink-mysql-upsert | `kc.delivery_semantics_differ` | insert.mode=upsert: a record whose key differs from the key of the row it updates is written as a new row, and the row under the old key stays (`conduit-connector-postgres#386`, open). Whether Kafka Connect leaves the old row too is not verified. With the Kafka source every record is a create, so the case is a topic that carries a key change as a plain record rather than as a delete and a create. The mysql destination upserts the same way (ON DUPLICATE KEY UPDATE) and is not verified. | Fix `conduit-connector-postgres#386` first, or keep this connector on Kafka Connect, or accept with --accept-gaps --accept-gap-code kc.delivery_semantics_differ after checking that keys of existing rows never change. |
+| blocking | sink-mysql-upsert | `kc.setting_required` | The builtin:kafka source requires servers, and no key of the Kafka Connect config sets it; the pipeline references ${KC_SINK_MYSQL_UPSERT_SOURCE_SERVERS} instead. | Set KC_SINK_MYSQL_UPSERT_SOURCE_SERVERS in the environment (see secrets.env.template), or pass the worker file with --worker if it holds bootstrap.servers. |
+| blocking | sink-mysql-upsert | `kc.converter_unknown` | Neither the connector nor a worker file sets key.converter, so the format Kafka Connect used is unknown. | Pass the worker properties with --worker, or set key.converter on the connector, then re-run. |
+| blocking | sink-mysql-upsert | `kc.converter_unknown` | Neither the connector nor a worker file sets value.converter, so the format Kafka Connect used is unknown. | Pass the worker properties with --worker, or set value.converter on the connector, then re-run. |
+| note | sink-mysql-upsert | `kc.secret_plaintext` | The input holds at least one secret as a literal value. Where migrate used the setting it wrote a variable reference instead (a dropped setting has no variable), but the input file itself contains the secret. | Fill the variables in secrets.env.template from your secret store, and replace the literal in the Kafka Connect config with a config-provider reference. |
+| note | sink-mysql-upsert | `kc.default_differs` | Kafka Connect does not retry a failed operation by default (errors.retry.timeout=0). Conduit restarts a failed pipeline through pipeline recovery, so a transient failure that stopped the connector may not stop the pipeline. | - |
+| note | sink-mysql-upsert | `kc.default_differs` | Kafka Connect's default header converter types header values; Conduit carries headers as metadata strings. | - |

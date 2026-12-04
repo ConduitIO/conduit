@@ -1,0 +1,19 @@
+version: "2.2"
+pipelines:
+  - id: sink-pk-none
+    status: stopped
+    description: Migrated from Kafka Connect connector "sink-pk-none" (io.confluent.connect.jdbc.JdbcSinkConnector) by conduit <VERSION>; report sha256:<REPORT_SHA256>
+    connectors:
+      - id: source
+        type: source
+        plugin: builtin:kafka
+        settings:
+          groupID: connect-sink-pk-none
+          readFromBeginning: "true"
+          servers: ${KC_SINK_PK_NONE_SOURCE_SERVERS}
+          topics: events
+      - id: destination
+        type: destination
+        plugin: builtin:postgres
+        settings:
+          url: postgres://app:${KC_SINK_PK_NONE_CONNECTION_PASSWORD}@postgres.internal.example:5432/shop

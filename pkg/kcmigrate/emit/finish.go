@@ -16,6 +16,7 @@ package emit
 
 import (
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -63,6 +64,8 @@ var finishers = map[string]Finisher{
 	FinishRequireKey: requireKey,
 	FinishPGURL:      pgURL,
 	FinishMySQL:      mysqlPipeline,
+	FinishJDBCSink:   sinkPipeline,
+	FinishESSink:     esSink,
 	FinishJDBCSource: jdbcSourcePipeline,
 
 	FinishSinkConsumer: sinkConsumerDefaults,
@@ -165,7 +168,7 @@ func sinkConsumerDefaults(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
 			"Kafka Connect's consumer defaults auto.offset.reset to earliest, and the Kafka source defaults to the end of each partition. readFromBeginning is set to true: a partition the group has no committed offset for is read from its first record, as Kafka Connect does, and a partition with a committed offset resumes from it.",
 		},
 	} {
-		_, overriddenBy, err := p.Set(SideConsumer, d.name, d.value, d.key)
+		_, overriddenBy, err := p.Set(SideConsumer, d.name, Literal(d.value), d.key)
 		if err != nil {
 			return nil, cerrors.Errorf(FinishSinkConsumer+": %w", err)
 		}
@@ -178,14 +181,20 @@ func sinkConsumerDefaults(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
 		})
 	}
 	// Read back what the pipeline has: the group may come from a key.
-	actual, ok := p.connectors[idx[0]].Settings[settingGroupID]
+	written, ok := p.connectors[idx[0]].Settings[settingGroupID]
 	if !ok {
 		return notes, nil // a blocked key owns groupID; its entry blocks the pipeline
+	}
+	// The setting holds file text, where a "$" of the group is "$$"; the
+	// report names the group itself.
+	actual, literal := LiteralText(written)
+	if !literal {
+		actual = written // a variable: the report names it, and the operator knows its value
 	}
 	return append(notes, kcmigrate.Note{
 		Code: kcmigrate.CodeConsumerGroupShared.Reason(), Rule: FinishSinkConsumer + "/cutover",
 		Reason: "The pipeline's Kafka source reads in the consumer group " + actual + ", the group the Kafka Connect sink commits its offsets to, and resumes from them. While the Kafka Connect connector is still running, both consumers are in the group and Kafka splits the partitions between them, so neither sees every record. Records the sink processed after its last committed offset are read again, so they can reach the destination twice.",
-		Fix:    "Stop the Kafka Connect connector (PUT /connectors/<name>/stop, or delete it; pausing keeps its group membership) and wait until kafka-consumer-groups --describe --group " + actual + " lists no members, then start the pipeline.",
+		Fix:    "Stop the Kafka Connect connector (PUT /connectors/<name>/stop, or delete it; pausing keeps its group membership) and wait until kafka-consumer-groups --describe --group " + shellQuote(actual) + " lists no members, then start the pipeline.",
 	}), nil
 }
 
@@ -200,13 +209,16 @@ func sinkConsumerDefaults(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
 // it a variable. The search_path the tables depend on would then be lost
 // when the user fills the variable, so a blocking note carries it.
 func pgURL(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
-	if len(p.pgURL) == 0 {
+	if len(p.pgURL) == 0 && len(p.pgURLRefs) == 0 {
 		return nil, nil
 	}
-	var parts []string
+	var parts []Value
 	connection := false // a part other than search_path names the server
 	for _, name := range pgURLParts {
-		if v := p.pgURL[name]; v != "" {
+		if ref, ok := p.pgURLRefs[name]; ok {
+			parts = append(parts, Concat(Literal(name+"="), ref))
+			connection = connection || name != pgURLSearchPath
+		} else if v := p.pgURL[name]; v != "" {
 			q, err := dsnQuote(v)
 			if err != nil {
 				// Fail closed: the part cannot be written exactly, so no url
@@ -217,7 +229,7 @@ func pgURL(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
 					Fix:    "Fix the value in the Kafka Connect config, then re-run.",
 				}}, nil
 			}
-			parts = append(parts, name+"="+q)
+			parts = append(parts, Literal(name+"="+q))
 			connection = connection || name != pgURLSearchPath
 		}
 	}
@@ -233,7 +245,7 @@ func pgURL(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
 		}
 		return nil, nil
 	}
-	if _, _, err := p.Set(SideSource, "url", strings.Join(parts, " "), "(pg-url)"); err != nil {
+	if _, _, err := p.Set(SideSource, "url", Join(parts, " "), "(pg-url)"); err != nil {
 		return nil, cerrors.Errorf(FinishPGURL+": %w", err)
 	}
 	return nil, nil
@@ -285,7 +297,7 @@ func defaultSetting(p *Plan, a rules.Action) ([]kcmigrate.Note, error) {
 			return nil, nil
 		}
 	}
-	if _, _, err := p.Set(side, name, value, "(default "+side+" "+name+")"); err != nil {
+	if _, _, err := p.Set(side, name, Literal(value), "(default "+side+" "+name+")"); err != nil {
 		return nil, cerrors.Errorf(FinishDefault+": %w", err)
 	}
 	return nil, nil
@@ -390,7 +402,7 @@ func mm2Topic(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
 	default:
 		return nil, nil
 	}
-	if _, _, err := p.Set(SideDestination, "topic", tmpl, "replication.policy"); err != nil {
+	if _, _, err := p.Set(SideDestination, "topic", Literal(tmpl), "replication.policy"); err != nil {
 		return nil, cerrors.Errorf(FinishMM2Topic+": %w", err)
 	}
 	return nil, nil
@@ -442,7 +454,7 @@ func RequireSettings(p *Plan, required Required) []kcmigrate.Note {
 			// left unset) still gets its variable; it writes only unset
 			// settings, so it never replaces a value.
 			p.origin, p.layer = OriginConnector, layerRequired
-			if _, _, err := p.Set(side, name, "${"+env+"}", "(required "+side+" "+name+")"); err != nil {
+			if _, _, err := p.Set(side, name, Ref(env), "(required "+side+" "+name+")"); err != nil {
 				continue // cannot happen: the setting is unset
 			}
 			p.secrets = append(p.secrets, Secret{Env: env, Connector: p.ID, Key: name, Origin: fmt.Sprintf("required by %s (%s)", c.Plugin, side)})
@@ -454,4 +466,15 @@ func RequireSettings(p *Plan, required Required) []kcmigrate.Note {
 		}
 	}
 	return notes
+}
+
+var shellSafe = regexp.MustCompile(`^[A-Za-z0-9._/:=@+-]+$`)
+
+// shellQuote quotes s for a POSIX shell when it has a character the shell
+// would interpret, so a command in the report runs with s as written.
+func shellQuote(s string) string {
+	if shellSafe.MatchString(s) {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }

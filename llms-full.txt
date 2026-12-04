@@ -2420,7 +2420,7 @@ Author: Meroxa, Inc.
 | `sdk.schema.extract.key.enabled` | bool | true | no | Whether to extract and decode the record key with a schema. |  |
 | `sdk.schema.extract.payload.enabled` | bool | true | no | Whether to extract and decode the record payload with a schema. |  |
 
-## 3. Error codes (266)
+## 3. Error codes (268)
 
 | Reason | gRPC status | Description |
 | --- | --- | --- |
@@ -2519,6 +2519,7 @@ Author: Meroxa, Inc.
 | `kc.diff.subject_orphaned` | InvalidArgument | CodeSubjectOrphaned: a subject only the old version wrote; its consumers stop receiving new schemas. |
 | `kc.diff.subjects_underivable` | InvalidArgument | CodeSubjectsUnderivable: the subjects of a connector cannot be derived from its config (a regex topic list, a topic-routing transform, a record-name strategy), so drift was not assessed for it. |
 | `kc.diff.tuning_changed` | InvalidArgument | CodeTuningChanged: a batch size, interval or timeout changed. |
+| `kc.document_id_differs` | InvalidArgument | CodeDocumentIDDiffers: a connector-level note that the Elasticsearch sink's document ids differ (Kafka Connect names a document from the converted key or topic+partition+offset; the destination uses the raw key bytes), so documents land under new ids next to the old ones. Blocking, accepted only by naming this code. |
 | `kc.key_approximated` | InvalidArgument | CodeKeyApproximated: translated with a documented difference. |
 | `kc.key_conflict` | InvalidArgument | CodeKeyConflict: two keys map onto one Conduit setting. Blocking, since either value could be the one Kafka Connect used. |
 | `kc.key_deprecated` | InvalidArgument | CodeKeyDeprecated: a legacy key name, handled as its current name. |
@@ -2555,9 +2556,10 @@ Author: Meroxa, Inc.
 | `kc.smt_unsupported` | InvalidArgument | CodeSMTUnsupported: a single message transform or predicate outside the subset migrate translates exactly. Blocking: transforms change data. |
 | `kc.target_capability_missing` | InvalidArgument | CodeTargetCapabilityMissing: a key maps to a Conduit setting the target plugin does not provide yet (a requires-gate param or capability the connector lane has not shipped). Blocking: writing nothing would drop the setting, so the migration stops until the lane lands. |
 | `kc.topic_name_unsupported` | InvalidArgument | CodeTopicNameUnsupported: a connector-level note that the connector's topic naming cannot be written as the destination's topic template. Blocking: the destination topic must be set by hand. |
+| `kc.write_method_differs` | InvalidArgument | CodeWriteMethodDiffers: a connector-level note that the Elasticsearch sink's write method differs: Kafka Connect INSERT replaces the whole document (also when write.method is absent), the elasticsearch destination merges, so fields removed at the source stay in the index. Blocking, and accepted only by naming this code (--accept-gap-code): its own code, so naming it accepts nothing else. |
 | `lifecycle_v2.partial_graceful_stop_escalated` | Aborted | CodePartialGracefulStopEscalated is returned by Stop/StopAndWait for an N-source pipeline (slice 3b of the arch-v2 multi-connector epic) when a graceful stop arms some sources within the deadline but not others. See stopRunnablePipeline's doc and the adversarial-review finding this closes (H1, docs/design-documents/20260801-archv2-multiconnector-nsource.md).  Leaving that state unresolved would strand the pipeline reporting StatusRunning indefinitely: the still-unarmed worker(s) keep reading, workersWg never drains, and runPipeline's cleanup goroutine (the only thing that ever writes a terminal status) never runs - invisible to an operator except as an error return that may go to a disconnected caller. Instead the pipeline's tomb is force-killed with this code so every still-unarmed worker's next context check observes cancellation and unwinds, guaranteeing the pipeline reaches a terminal (Degraded) status instead of a silent, half-stopped one. At-least-once is preserved: this never acks anything, so an interrupted worker's in-flight, unacked batch simply replays on the pipeline's next start (invariant 3). |
 | `lifecycle_v2.stop_and_wait_timeout` | DeadlineExceeded | lifecycle v2: stop and wait timeout |
-| `migrate.connector_name_invalid` | InvalidArgument | CodeConnectorNameInvalid is raised when a connector has no name, or two connectors of one run share a name. Each connector becomes one pipeline named after it, so either case would leave a pipeline unnamed or written over another. |
+| `migrate.connector_name_invalid` | InvalidArgument | CodeConnectorNameInvalid is raised when a connector has no name, holds a control or line-break character in its name, or two connectors of one run share a name. Each connector becomes one pipeline named after it, so either case would leave a pipeline unnamed or written over another. |
 | `migrate.input_too_large` | InvalidArgument | CodeInputTooLarge is raised when the inputs exceed [MaxInputBytes] in total, [MaxInputs] in number, or [MaxJSONDepth] in JSON nesting. |
 | `migrate.input_unreadable` | InvalidArgument | CodeInputUnreadable is raised when an input cannot be parsed in the format it was detected or declared as: a properties syntax error, a JSON syntax error, or JSON that is not valid UTF-8. ConfigPath carries the location. |
 | `migrate.input_unrecognized` | InvalidArgument | CodeInputUnrecognized is raised when an input parses but is not a shape this package reads: format detection failed, a JSON config value is not a scalar, or the input is a MirrorMaker dedicated-mode mm2.properties. |

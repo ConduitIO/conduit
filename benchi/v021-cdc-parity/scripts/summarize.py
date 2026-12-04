@@ -505,7 +505,7 @@ def main(dirs):
             print(f"| {a} vs {b} | {statistics.median(rs):.3f}{note} | {', '.join(f'{x:.3f}' for x in rs)} |")
     print()
 
-    for a in ("conduit", "conduit-pg", "conduit-s3", "conduit-kafka",
+    for a in ("conduit", "conduit-pg", "conduit-s3", "conduit-kafka", "connect-kafka",
               "conduit-50t", "conduit-kafka-50t",
               # Byte-cap controls; scripts/ackbytes-gate.py gates B/D on these.
               "ackbytes-a-50t", "ackbytes-c-200t",

@@ -25,7 +25,9 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
@@ -39,7 +41,8 @@ import (
 // Command errors of a migration run, in addition to the input codes of
 // package kcmigrate.
 var (
-	// CodeConnectorNameInvalid is raised when a connector has no name, or two
+	// CodeConnectorNameInvalid is raised when a connector has no name, holds a
+	// control or line-break character in its name, or two
 	// connectors of one run share a name. Each connector becomes one pipeline
 	// named after it, so either case would leave a pipeline unnamed or written
 	// over another.
@@ -342,8 +345,9 @@ func migrateConnector(cl rules.Classified, state string, workerDs []rules.Decisi
 		return run, err
 	}
 	// The config goes in first: a class with one source per database picks its
-	// plugin from connection.url, and its kinds read the other keys, so no key
-	// depends on the order the keys are applied in.
+	// plugin from connection.url, and its kinds (the JDBC sink's
+	// table.name.format reads topics and connection.url) read the other keys,
+	// so no key depends on the order the keys are applied in.
 	kvs := make([]kcmigrate.KV, 0, len(cl.Decisions))
 	for _, d := range cl.Decisions {
 		kvs = append(kvs, d.KV)
@@ -375,10 +379,11 @@ func migrateConnector(cl rules.Classified, state string, workerDs []rules.Decisi
 	run.rc.Target = &kcmigrate.Target{Source: plan.Plugin(emit.SideSource), Destination: plan.Plugin(emit.SideDestination)}
 	run.rc.Notes = append(run.rc.Notes, converterNotes(cl.Decisions, workerDs)...)
 	run.rc.Notes = append(run.rc.Notes, nullDefaultNotes(cl, workerDs)...)
+	run.rc.Notes = append(run.rc.Notes, esNotes(cl, workerDs)...)
 	// From the input, not the plan: a literal in a key that ends up unused
 	// (overridden, an unused fallback cluster) is still in the input file.
 	// A worker literal the pipeline uses is noted here too.
-	literal := hasLiteralSecret(cl.Decisions)
+	literal := hasLiteralSecret(cl.Decisions) || plan.SawLiteralSecret()
 	for _, s := range plan.Secrets() {
 		literal = literal || s.Literal
 	}
@@ -501,9 +506,9 @@ func secretsTemplate(runs []connectorRun) []byte {
 	for _, env := range order {
 		b.WriteString("\n")
 		for _, s := range refs[env] {
-			fmt.Fprintf(&b, "# %s: %s (%s)", s.Connector, s.Key, s.Origin)
+			fmt.Fprintf(&b, "# %s: %s (%s)", commentText(s.Connector), commentText(s.Key), commentText(s.Origin))
 			if s.Reference != "" {
-				fmt.Fprintf(&b, ", from %s", s.Reference)
+				fmt.Fprintf(&b, ", from %s", commentText(s.Reference))
 			}
 			b.WriteString("\n")
 		}
@@ -512,11 +517,39 @@ func secretsTemplate(runs []connectorRun) []byte {
 	return []byte(b.String())
 }
 
+// commentText makes v safe inside one comment line of secrets.env.template.
+// Input text (a connector name, a key, a config-provider reference) may hold a
+// line break, and a line break ends the comment: whatever follows would be a
+// line of the file the user loads as an environment file. Text with a control
+// or line-separator character is written as a Go-quoted string, so it stays on
+// one line and stays readable; nothing is dropped or altered.
+func commentText(v string) string {
+	if strings.IndexFunc(v, unsafeInComment) < 0 {
+		return v
+	}
+	return strconv.QuoteToGraphic(v)
+}
+
+// unsafeInComment reports a rune that can end a comment line in some
+// env-file parser: any control character (CR, LF, VT, FF, NEL) and the Unicode
+// line and paragraph separators.
+func unsafeInComment(r rune) bool {
+	return unicode.IsControl(r) || r == '\u2028' || r == '\u2029'
+}
+
 func checkName(c kcmigrate.Connector, seen map[string]string) error {
 	if c.Name == "" {
 		ce := conduiterr.New(CodeConnectorNameInvalid, c.File+": a connector has no name")
 		ce.ConfigPath = c.File
 		ce.Suggestion = `set "name" in the connector config`
+		return ce
+	}
+	// The name is the pipeline id and is written into comments of generated
+	// files; a control character in it cannot be represented faithfully.
+	if strings.IndexFunc(c.Name, unsafeInComment) >= 0 {
+		ce := conduiterr.New(CodeConnectorNameInvalid, fmt.Sprintf("%s: connector name %s holds a control or line-break character", c.File, strconv.QuoteToGraphic(c.Name)))
+		ce.ConfigPath = c.File
+		ce.Suggestion = `rename the connector in "name" to plain text without control or line-break characters`
 		return ce
 	}
 	if first, ok := seen[c.Name]; ok {
@@ -542,7 +575,23 @@ func checkName(c kcmigrate.Connector, seen map[string]string) error {
 // (kc.offsets_not_migrated, with the connector's postgres.import.* code as the
 // cause). Accepting it re-snapshots the pipeline, so it takes the loud per-code
 // opt-in: --accept-gaps --accept-gap-code kc.offsets_not_migrated.
-var NamedAcceptanceRules = []string{"debezium-mysql/notes/kc.output_shape_differs", kcmigrate.RuleOffsetImport}
+//
+// The JDBC sink entries each say a stored row silently differs from what
+// Kafka Connect left, or that a delete or key change does not do what it did
+// (invariant 6). The rule is the finisher's, see emit.FinishJDBCSink.
+//
+// The Elasticsearch sink entries: a merge where Kafka Connect replaced the
+// document, and document ids that differ (invariant 6). See esNotes.
+var NamedAcceptanceRules = []string{
+	"debezium-mysql/notes/kc.output_shape_differs",
+	kcmigrate.RuleOffsetImport,
+	emit.FinishJDBCSink + "/delete-not-enabled",
+	emit.FinishJDBCSink + "/delete-enabled",
+	emit.FinishJDBCSink + "/pk-mode-none",
+	emit.FinishJDBCSink + "/upsert-key-change",
+	esRuleWriteMethod,
+	esRuleKeyID,
+}
 
 // NeedsNamedAcceptance reports whether --accept-gaps alone does not accept n.
 func NeedsNamedAcceptance(n kcmigrate.Note) bool {
@@ -749,7 +798,11 @@ func (ct chainTranslator) env(plan *emit.Plan, path string, offset int, ds, work
 	keyConv, valueConv := effectiveConverter(ds, worker, "key"), effectiveConverter(ds, worker, "value")
 	env.KeySchema, env.ValueSchema = keyConv.carriesSchema(), valueConv.carriesSchema()
 	if topicSide, topicSetting := ct.topicSetting(plan); topicSetting != "" {
-		env.Topic, _ = plan.Setting(topicSide, topicSetting)
+		// The setting is file text; a topic that is a variable is unknown
+		// here, and topic-reading SMTs refuse an unknown topic.
+		if written, ok := plan.Setting(topicSide, topicSetting); ok {
+			env.Topic, _ = emit.LiteralText(written)
+		}
 	}
 	switch {
 	case source && env.Source == postgresPlugin && !plan.OpaqueSourceShape():

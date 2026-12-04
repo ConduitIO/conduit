@@ -1,0 +1,19 @@
+version: "2.2"
+pipelines:
+  - id: sink-delete-absent
+    status: stopped
+    description: Migrated from Kafka Connect connector "sink-delete-absent" (io.confluent.connect.jdbc.JdbcSinkConnector) by conduit <VERSION>; report sha256:<REPORT_SHA256>
+    connectors:
+      - id: source
+        type: source
+        plugin: builtin:kafka
+        settings:
+          groupID: connect-sink-delete-absent
+          readFromBeginning: "true"
+          servers: ${KC_SINK_DELETE_ABSENT_SOURCE_SERVERS}
+          topics: orders
+      - id: destination
+        type: destination
+        plugin: builtin:postgres
+        settings:
+          url: postgres://app:${KC_SINK_DELETE_ABSENT_CONNECTION_PASSWORD}@postgres.internal.example:5432/shop

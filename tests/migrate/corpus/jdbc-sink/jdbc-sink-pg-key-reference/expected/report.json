@@ -1,0 +1,459 @@
+{
+  "reportVersion": 1,
+  "generator": {
+    "conduit": "<VERSION>",
+    "rules": [
+      {
+        "class": "(shared)",
+        "rulesVersion": 1,
+        "upstream": {
+          "name": "kafka",
+          "version": "4.2"
+        }
+      },
+      {
+        "class": "io.confluent.connect.jdbc.JdbcSinkConnector",
+        "rulesVersion": 1,
+        "upstream": {
+          "name": "confluent",
+          "version": "10.9.9"
+        }
+      }
+    ]
+  },
+  "summary": {
+    "connectors": 1,
+    "keys": 30,
+    "translated": 13,
+    "approximated": 6,
+    "unsupported": 11,
+    "blocking": 10
+  },
+  "connectors": [
+    {
+      "name": "sink-all-keys",
+      "class": "io.confluent.connect.jdbc.JdbcSinkConnector",
+      "role": "sink",
+      "pipeline": "pipelines/sink-all-keys.yaml",
+      "pipelineStatus": "stopped",
+      "target": {
+        "source": "builtin:kafka",
+        "destination": "builtin:postgres"
+      },
+      "entries": [
+        {
+          "key": "name",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/name"
+          },
+          "reason": "The connector name becomes the pipeline id and file name.",
+          "blocking": false
+        },
+        {
+          "key": "connector.class",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/connector.class"
+          },
+          "reason": "Selects the rule file and the Conduit plugins.",
+          "blocking": false
+        },
+        {
+          "key": "topics",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/topics"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/topics"
+          },
+          "reason": "Kafka Connect trims the list and splits it on commas with surrounding whitespace; written the same way.",
+          "blocking": false
+        },
+        {
+          "key": "connection.url",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/connection.url"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/1/settings/url"
+          },
+          "reason": "Host, port, database and the user, password and TLS parameters become the destination's url (postgres) or dsn (mysql); a password in the URL becomes a variable. Any other URL parameter makes this entry blocking.",
+          "blocking": false
+        },
+        {
+          "key": "connection.user",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/connection.user"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/1/settings/url"
+          },
+          "reason": "Becomes the user of the destination's connection setting.",
+          "blocking": false
+        },
+        {
+          "key": "connection.password",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/connection.password"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/1/settings/url",
+            "env": "KC_SINK_ALL_KEYS_CONNECTION_PASSWORD"
+          },
+          "reason": "Becomes a variable in the destination's connection setting.",
+          "blocking": false,
+          "secret": true
+        },
+        {
+          "key": "jdbc.credentials.provider.class",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/jdbc.credentials.provider.class"
+          },
+          "reason": "The default provider reads connection.user and connection.password.",
+          "blocking": false
+        },
+        {
+          "key": "dialect.name",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/dialect.name"
+          },
+          "reason": "The PostgreSQL dialect, consistent with a jdbc:postgresql:// URL.",
+          "blocking": false
+        },
+        {
+          "key": "connection.attempts",
+          "status": "approximated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/connection.attempts"
+          },
+          "code": "kc.key_approximated",
+          "reason": "Non-blocking. The postgres destination retries a batch up to three times for schema changes and unsent batches only (`conduit-connector-postgres v0.24.1`, maxWriteRetries); any other error stops the pipeline and pipeline recovery restarts it. The mysql destination rolls back and returns the error. This key has no counterpart, and neither has its default.",
+          "blocking": false
+        },
+        {
+          "key": "connection.backoff.ms",
+          "status": "approximated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/connection.backoff.ms"
+          },
+          "code": "kc.key_approximated",
+          "reason": "Non-blocking. The postgres destination retries a batch up to three times for schema changes and unsent batches only (`conduit-connector-postgres v0.24.1`, maxWriteRetries); any other error stops the pipeline and pipeline recovery restarts it. The mysql destination rolls back and returns the error. This key has no counterpart, and neither has its default.",
+          "blocking": false
+        },
+        {
+          "key": "max.retries",
+          "status": "approximated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/max.retries"
+          },
+          "code": "kc.key_approximated",
+          "reason": "Non-blocking. The postgres destination retries a batch up to three times for schema changes and unsent batches only (`conduit-connector-postgres v0.24.1`, maxWriteRetries); any other error stops the pipeline and pipeline recovery restarts it. The mysql destination rolls back and returns the error. This key has no counterpart, and neither has its default.",
+          "blocking": false
+        },
+        {
+          "key": "retry.backoff.ms",
+          "status": "approximated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/retry.backoff.ms"
+          },
+          "code": "kc.key_approximated",
+          "reason": "Non-blocking. The postgres destination retries a batch up to three times for schema changes and unsent batches only (`conduit-connector-postgres v0.24.1`, maxWriteRetries); any other error stops the pipeline and pipeline recovery restarts it. The mysql destination rolls back and returns the error. This key has no counterpart, and neither has its default.",
+          "blocking": false
+        },
+        {
+          "key": "pk.mode",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/pk.mode"
+          },
+          "reason": "The postgres destination upserts on the record key.",
+          "blocking": false
+        },
+        {
+          "key": "insert.mode",
+          "status": "approximated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/insert.mode"
+          },
+          "code": "kc.key_approximated",
+          "reason": "Kafka Connect inserts, and a record that is delivered twice fails on the duplicate key. Conduit's destinations write a record that carries a key as an upsert, so a replay succeeds instead of failing.",
+          "blocking": false
+        },
+        {
+          "key": "delete.enabled",
+          "status": "approximated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/delete.enabled"
+          },
+          "code": "kc.key_approximated",
+          "reason": "Kafka Connect deletes no row. See the blocking note jdbc-sink/delete-not-enabled.",
+          "blocking": false
+        },
+        {
+          "key": "table.types",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/table.types"
+          },
+          "reason": "Rows are written to a table, the only target Conduit's destinations write to.",
+          "blocking": false
+        },
+        {
+          "key": "fields.whitelist",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/fields.whitelist"
+          },
+          "reason": "Empty, the upstream default: every field is written.",
+          "blocking": false
+        },
+        {
+          "key": "quote.sql.identifiers",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/quote.sql.identifiers"
+          },
+          "reason": "The destinations quote the table and column names, as Kafka Connect does by default.",
+          "blocking": false
+        },
+        {
+          "key": "db.timezone",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/db.timezone"
+          },
+          "code": "kc.key_unsupported",
+          "reason": "Type handling: the destination writes values with the types of the table's columns, whatever this key says. Never translated, even at the default: representation parity is established only by a harness case, and none covers it.",
+          "fix": "Keep this connector on Kafka Connect until a harness case covers the representation, or accept it with --accept-gaps.",
+          "blocking": true
+        },
+        {
+          "key": "date.timezone",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/date.timezone"
+          },
+          "code": "kc.key_unsupported",
+          "reason": "Type handling: the destination writes values with the types of the table's columns, whatever this key says. Never translated, even at the default: representation parity is established only by a harness case, and none covers it.",
+          "fix": "Keep this connector on Kafka Connect until a harness case covers the representation, or accept it with --accept-gaps.",
+          "blocking": true
+        },
+        {
+          "key": "timestamp.precision.mode",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/timestamp.precision.mode"
+          },
+          "code": "kc.key_unsupported",
+          "reason": "Type handling: the destination writes values with the types of the table's columns, whatever this key says. Never translated, even at the default: representation parity is established only by a harness case, and none covers it.",
+          "fix": "Keep this connector on Kafka Connect until a harness case covers the representation, or accept it with --accept-gaps.",
+          "blocking": true
+        },
+        {
+          "key": "timestamp.fields.list",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/timestamp.fields.list"
+          },
+          "code": "kc.key_unsupported",
+          "reason": "Type handling: the destination writes values with the types of the table's columns, whatever this key says. Never translated, even at the default: representation parity is established only by a harness case, and none covers it.",
+          "fix": "Keep this connector on Kafka Connect until a harness case covers the representation, or accept it with --accept-gaps.",
+          "blocking": true
+        },
+        {
+          "key": "date.calendar.system",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/date.calendar.system"
+          },
+          "code": "kc.key_unsupported",
+          "reason": "Type handling: the destination writes values with the types of the table's columns, whatever this key says. Never translated, even at the default: representation parity is established only by a harness case, and none covers it.",
+          "fix": "Keep this connector on Kafka Connect until a harness case covers the representation, or accept it with --accept-gaps.",
+          "blocking": true
+        },
+        {
+          "key": "string.output.value.column.name",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/string.output.value.column.name"
+          },
+          "code": "kc.key_unsupported",
+          "reason": "Type handling: the destination writes values with the types of the table's columns, whatever this key says. Never translated, even at the default: representation parity is established only by a harness case, and none covers it.",
+          "fix": "Keep this connector on Kafka Connect until a harness case covers the representation, or accept it with --accept-gaps.",
+          "blocking": true
+        },
+        {
+          "key": "replace.null.with.default",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/replace.null.with.default"
+          },
+          "code": "kc.key_unsupported",
+          "reason": "Non-blocking. Differs only if value schemas define defaults.",
+          "fix": "None needed unless the table columns rely on defaults for NULL values; check them.",
+          "blocking": false
+        },
+        {
+          "key": "mssql.use.merge.holdlock",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/mssql.use.merge.holdlock"
+          },
+          "code": "kc.key_unsupported",
+          "reason": "Non-blocking. Applies to SQL Server only.",
+          "fix": "None needed: this destination is not SQL Server.",
+          "blocking": false
+        },
+        {
+          "key": "trim.sensitive.log",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/trim.sensitive.log"
+          },
+          "code": "kc.key_unsupported",
+          "reason": "Non-blocking. Conduit's own logs do not print record values at the default level.",
+          "fix": "None needed.",
+          "blocking": false
+        },
+        {
+          "key": "csfle.enabled",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/csfle.enabled"
+          },
+          "reason": "No client-side field-level encryption.",
+          "blocking": false
+        },
+        {
+          "key": "auto.register.schemas",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/auto.register.schemas"
+          },
+          "code": "kc.key_unsupported",
+          "reason": "Non-blocking. A CSFLE setting; it has no effect while csfle.enabled is false, and csfle.enabled=true is blocking.",
+          "fix": "None needed while csfle.enabled is false.",
+          "blocking": false
+        },
+        {
+          "key": "use.latest.version",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/use.latest.version"
+          },
+          "code": "kc.key_unsupported",
+          "reason": "Non-blocking. A CSFLE setting; it has no effect while csfle.enabled is false, and csfle.enabled=true is blocking.",
+          "fix": "None needed while csfle.enabled is false.",
+          "blocking": false
+        }
+      ],
+      "notes": [
+        {
+          "code": "kc.default_differs",
+          "reason": "Kafka Connect reads a sink's topics in the consumer group connect-<name>, and the Kafka source defaults to a new random group. groupID is set to connect-sink-all-keys, so the pipeline resumes from the offsets the Kafka Connect sink committed to that group.",
+          "blocking": false,
+          "rule": "sink-consumer-defaults/groupID"
+        },
+        {
+          "code": "kc.default_differs",
+          "reason": "Kafka Connect's consumer defaults auto.offset.reset to earliest, and the Kafka source defaults to the end of each partition. readFromBeginning is set to true: a partition the group has no committed offset for is read from its first record, as Kafka Connect does, and a partition with a committed offset resumes from it.",
+          "blocking": false,
+          "rule": "sink-consumer-defaults/readFromBeginning"
+        },
+        {
+          "code": "kc.consumer_group_shared",
+          "reason": "The pipeline's Kafka source reads in the consumer group connect-sink-all-keys, the group the Kafka Connect sink commits its offsets to, and resumes from them. While the Kafka Connect connector is still running, both consumers are in the group and Kafka splits the partitions between them, so neither sees every record. Records the sink processed after its last committed offset are read again, so they can reach the destination twice.",
+          "fix": "Stop the Kafka Connect connector (PUT /connectors/<name>/stop, or delete it; pausing keeps its group membership) and wait until kafka-consumer-groups --describe --group connect-sink-all-keys lists no members, then start the pipeline.",
+          "blocking": false,
+          "rule": "sink-consumer-defaults/cutover"
+        },
+        {
+          "code": "kc.default_differs",
+          "reason": "delete.enabled is false or not set, so Kafka Connect deletes no row: a tombstone fails its task (Confluent JDBC sink docs, fetched 2026-12-03). Conduit's destinations apply a delete operation to the table, and migrate does not know which operations the topics' records turn into once an SMT or a later pipeline processor has run. With the Kafka source alone a tombstone is a create with an empty payload, which the postgres destination rejects, so the pipeline stops where Kafka Connect stopped (read from `conduit-connector-postgres v0.24.1`, not run; the mysql destination is not verified).",
+          "fix": "Check that no processor in the pipeline sets the operation to delete, then accept with --accept-gaps --accept-gap-code kc.default_differs. To keep deletes out of the destination regardless, add a filter processor that drops delete operations.",
+          "blocking": true,
+          "rule": "jdbc-sink/delete-not-enabled"
+        },
+        {
+          "code": "kc.setting_required",
+          "reason": "The builtin:kafka source requires servers, and no key of the Kafka Connect config sets it; the pipeline references ${KC_SINK_ALL_KEYS_SOURCE_SERVERS} instead.",
+          "fix": "Set KC_SINK_ALL_KEYS_SOURCE_SERVERS in the environment (see secrets.env.template), or pass the worker file with --worker if it holds bootstrap.servers.",
+          "blocking": true,
+          "rule": "required/source/servers"
+        },
+        {
+          "code": "kc.converter_unknown",
+          "reason": "Neither the connector nor a worker file sets key.converter, so the format Kafka Connect used is unknown.",
+          "fix": "Pass the worker properties with --worker, or set key.converter on the connector, then re-run.",
+          "blocking": true,
+          "rule": "shared/converters/key.converter"
+        },
+        {
+          "code": "kc.converter_unknown",
+          "reason": "Neither the connector nor a worker file sets value.converter, so the format Kafka Connect used is unknown.",
+          "fix": "Pass the worker properties with --worker, or set value.converter on the connector, then re-run.",
+          "blocking": true,
+          "rule": "shared/converters/value.converter"
+        },
+        {
+          "code": "kc.secret_plaintext",
+          "reason": "The input holds at least one secret as a literal value. Where migrate used the setting it wrote a variable reference instead (a dropped setting has no variable), but the input file itself contains the secret.",
+          "fix": "Fill the variables in secrets.env.template from your secret store, and replace the literal in the Kafka Connect config with a config-provider reference.",
+          "blocking": false,
+          "rule": "secrets"
+        },
+        {
+          "code": "kc.default_differs",
+          "reason": "Kafka Connect does not retry a failed operation by default (errors.retry.timeout=0). Conduit restarts a failed pipeline through pipeline recovery, so a transient failure that stopped the connector may not stop the pipeline.",
+          "blocking": false,
+          "rule": "shared/defaults/errors.retry.timeout"
+        },
+        {
+          "code": "kc.default_differs",
+          "reason": "Kafka Connect's default header converter types header values; Conduit carries headers as metadata strings.",
+          "blocking": false,
+          "rule": "shared/defaults/header.converter"
+        }
+      ],
+      "transforms": []
+    }
+  ],
+  "acceptedGaps": []
+}
