@@ -601,6 +601,46 @@ worker sets them (resolved 2026-10-20, #3089: the `sink-consumer-defaults` finis
 Notes: `kc.default_differs` (blocking, absent `delete.enabled`): "Kafka Connect ignored delete records; Conduit
 deletes the row".
 
+As built (added 2026-12-04, `rules/data/jdbc-sink.yaml`, written against the Confluent JDBC sink 10.9.9 docs
+fetched 2026-12-03 and the destinations at `go.mod` versions; the drift amendments above are folded in and the
+fetched docs correct four rows):
+
+- **Destination.** The scheme of `connection.url` selects `builtin:postgres` (`url`) or `mysql` (`dsn`). Only
+  host, port, database, user, password and the TLS parameter are translated; any other URL parameter, several
+  hosts, or another database makes `connection.url` blocking with `kc.key_unsupported` (not
+  `kc.connector_class_unsupported`: the class is known and a pipeline is still written, stopped). A password in
+  the URL query is a variable. For `mysql` the `tls` parameter of the `dsn` is a variable unless the URL says
+  `sslMode=DISABLED` or `useSSL=false`, as for Debezium MySQL.
+- **`delete.enabled` (corrects the table).** Kafka Connect with `delete.enabled=false` does not ignore a tombstone:
+  it fails the task (Confluent docs, "Delete mode"). The Kafka source emits every record as a create, and a
+  tombstone arrives as a create with an empty payload, which the `postgres` destination rejects with
+  `postgres.destination.payload_empty` (read from `conduit-connector-postgres` v0.24.1 and
+  `conduit-connector-kafka` v0.18.0 in the module cache, not run against a server). So `delete.enabled=true` is
+  not "translated": Kafka Connect deletes the row, the pipeline stops at the tombstone, and with a dead-letter
+  queue the tombstone goes to the queue and the row stays. The `mysql` destination's handling of that record is
+  UNVERIFIED. Both outcomes are blocking connector-level notes that `--accept-gaps` does not accept on its own:
+  `kc.default_differs` (absent or `false`, rule `jdbc-sink/delete-not-enabled`) and
+  `kc.delivery_semantics_differ` (`true`, rule `jdbc-sink/delete-enabled`). The `mysql` notes name the refusal of
+  a delete on a table with no primary key (`mysql.destination.delete_without_primary_key`).
+- **`table.name.format` (corrects drift item 3).** Kafka Connect splits an unquoted `${topic}` on `.` into
+  catalog, schema and table, and a quoted `"${topic}"` keeps the topic as one table name (docs, "Table
+  parsing"). `postgres`: translated to the `table` template only when no literal `topics` entry has a dot, or the
+  placeholder is quoted; otherwise blocking, and `topics.regex` is blocking. An absent key is `${topic}`, so the
+  same rule produces the blocking note `jdbc-sink/table-name` (`kc.default_differs`). `mysql` takes no table
+  setting: a dotted topic and any format other than `${topic}` block.
+- **`pk.mode`.** `none` (or absent, the Kafka Connect default) is the blocking, named note
+  `jdbc-sink/pk-mode-none` (`kc.default_differs`): rows Kafka Connect appended are overwritten on a repeated key.
+- **`insert.mode=upsert` (drift item 11).** Fail-closed interim for `conduit-connector-postgres#386`: a blocking,
+  named note `jdbc-sink/upsert-key-change` (`kc.delivery_semantics_differ`), with the entry itself approximated.
+  Whether Kafka Connect leaves the old row on a key change is UNVERIFIED. With `builtin:kafka` as the source every
+  record is a create, so the case needs a topic that carries a key change as a plain record; the maintainer decides
+  whether to fix #386 instead and lift the note.
+- **Retries.** As drift item 4. `--accept-gap-code` is per code, so `kc.default_differs` accepts every named note of
+  that code on the connector.
+- Still UNVERIFIED against upstream: `date.calendar.system`, `string.output.value.column.name`, `trim.sensitive.log`,
+  `replace.null.with.default` and `timestamp.fields.list` (in the table, not on the fetched page), and how the
+  `mysql` destination splits a dotted collection.
+
 #### S3 sink
 
 `io.confluent.connect.s3.S3SinkConnector` to `builtin:kafka` source and `builtin:s3` destination. Every S3
@@ -677,6 +717,47 @@ group; the target selector is owned by #3007. Until the destination's spec lists
 | Legacy (Confluent below 11): `type.name` | T | `type` | ES 5 and 6 only |
 | Legacy: `topic.index.map`, `auto.create.indices.at.start`, `flush.timeout.ms` (old default) | U! / U / U | none | `topic.index.map`: fix "use the `index` template" |
 | `csfle.enabled` | U! when `true` | none | |
+
+As built (added 2026-12-04, `rules/data/elasticsearch-sink.yaml`, written against the Confluent Elasticsearch sink
+configuration reference fetched 2026-12-03 (connector 16.x docs, page dated 2026-11-19) and
+`conduit-connector-elasticsearch` v0.6.1, whose `connector.yaml` is committed under `pkg/kcmigrate/emit/testdata`).
+The drift amendments above are folded in. Where the file differs from the table or adds to it:
+
+- **Class and keys.** Only `io.confluent.connect.elasticsearch.ElasticsearchSinkConnector` has a file; the Aiven
+  OpenSearch class stays `kc.connector_class_unsupported`. Every key of the fetched reference is classified;
+  the legacy keys of the table are kept; `index.write.method` is not (the fetched reference does not list it, so
+  it reports `kc.key_unknown`, which blocks).
+- **`connection.url`.** One checked URL becomes `host`; a list, credentials in the URL (the reference says they are
+  removed and never used to authenticate, so translating them would invent a login), a query, a fragment, a path,
+  a backslash or an escape are refused, blocking, with `host` left to a variable. The check is one function,
+  `emit.RefuseESConnectionPart`, and the URL is rebuilt from its checked scheme and host. `connection.username` and
+  `connection.password` are separate destination settings (`internal/elasticsearch/v*/client.go` sets `Addresses`
+  and `Username` apart in v0.6.1), never joined into a URL; the password is a variable. A whole config-provider
+  reference as the URL becomes a variable.
+- **`version`.** Not derivable offline: `${KC_<ID>_ES_VERSION}` with the blocking `kc.setting_required` note,
+  written by the `elasticsearch-sink` finisher. `elastic.security.protocol=SSL` with an `http` URL is refused (the
+  finisher takes the host back, `kc.key_conflict`) rather than written as a TLS downgrade.
+- **Error handling.** `behavior.on.malformed.documents` `warn`/`ignore` and `drop.invalid.message=true` are blocking
+  `kc.target_capability_missing`; there is no `bulk-item-nack` capability and no DLQ is written for them.
+- **Batching.** `batch.size` becomes `sdk.batch.size` and `linger.ms` becomes `sdk.batch.delay`; `bulkSize` and
+  `retries` are never written. Absent, they are non-blocking default notes (Kafka Connect 2000 records and 1 ms
+  against 1000 records and 1 s).
+- **Notes computed from several keys** (`migrate/elasticsearch.go`). `write-method`: `write.method` absent
+  (`kc.default_differs`) or `insert` (`kc.delivery_semantics_differ`) is blocking, because Kafka Connect replaces
+  the document and the destination merges. `key-id`: `key.ignore=true`, or `false` with a key converter that is not
+  `StringConverter` (the worker's counts when the connector names none), is blocking `kc.output_shape_differs`,
+  because the document ids differ. A `JsonConverter` key is treated like any other non-string key: whether the
+  keys are JSON primitives cannot be known offline, and a JSON string key keeps its quotes in the raw bytes the
+  destination uses. `index-name`: a topic that is not a valid index name as written (uppercase, or characters
+  outside `[a-z0-9._-]`, or a leading symbol) is blocking `kc.output_shape_differs`, because Kafka Connect
+  rewrites such a name and the destination uses the topic verbatim; the rewrite itself is not verified against the
+  connector source. Elasticsearch refuses an uppercase index name, so a missed case fails loudly, not silently.
+- **Per-code acceptance.** `write-method` and `key-id` are in `migrate.NamedAcceptanceRules`: `--accept-gaps` alone
+  does not accept them (exit 2, pipeline `stopped`); `--accept-gap-code` with the note's code does. `index-name`
+  stays under `--accept-gaps` alone. The MCP tools never accept gaps.
+- **Not verified.** No Elasticsearch, Kafka Connect or Conduit pipeline was run for this file. Kafka Connect's index
+  name rewrite, the id the Confluent sink writes for each converter, and the SDK's handling of a zero
+  `sdk.batch.delay` are UNVERIFIED.
 
 #### MirrorMaker-style Kafka to Kafka
 

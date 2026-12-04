@@ -63,6 +63,8 @@ var finishers = map[string]Finisher{
 	FinishRequireKey: requireKey,
 	FinishPGURL:      pgURL,
 	FinishMySQL:      mysqlPipeline,
+	FinishJDBCSink:   sinkPipeline,
+	FinishESSink:     esSink,
 	FinishJDBCSource: jdbcSourcePipeline,
 
 	FinishSinkConsumer: sinkConsumerDefaults,

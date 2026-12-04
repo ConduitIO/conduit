@@ -71,7 +71,7 @@ const (
 )
 
 // jdbcScheme is the url scheme after "jdbc:" of each dialect.
-var jdbcScheme = map[string]string{DialectPostgreSQL: "postgresql", DialectMySQL: "mysql"}
+var jdbcScheme = map[string]string{DialectPostgreSQL: "postgresql", DialectMySQL: DialectMySQL}
 
 // Placeholders for variables inside an assembled url or dsn. net/url and
 // go-sql-driver escape what they are given, and a ${VAR} would be escaped
@@ -317,21 +317,21 @@ func applyJDBCParam(c *jdbcConn, name, v string) (known bool, reason string) {
 		} else {
 			c.password, c.hasPassword = v, true
 		}
-	case c.dialect == DialectPostgreSQL && name == "sslmode":
+	case c.dialect == DialectPostgreSQL && name == sinkSSLModeParam:
 		if !slices.Contains(pgSSLModes, v) {
 			return true, "connection.url sslmode is not one of " + strings.Join(pgSSLModes, ", ")
 		}
 		c.sslmode = v
-	case c.dialect == DialectMySQL && name == "sslMode":
+	case c.dialect == DialectMySQL && name == mysqlSSLModeParam:
 		switch {
 		case strings.EqualFold(v, "DISABLED"):
 			c.tls = tlsOff
 		case !slices.ContainsFunc(mysqlSSLModes, func(m string) bool { return strings.EqualFold(m, v) }):
 			return true, "connection.url sslMode is not a recognized MySQL Connector/J mode"
 		}
-	case c.dialect == DialectMySQL && name == "useSSL" && v == tlsOff:
+	case c.dialect == DialectMySQL && name == mysqlUseSSLParam && v == tlsOff:
 		c.tls = tlsOff
-	case c.dialect == DialectMySQL && name == "useSSL" && v == tlsOn:
+	case c.dialect == DialectMySQL && name == mysqlUseSSLParam && v == tlsOn:
 	default:
 		return false, ""
 	}
