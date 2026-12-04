@@ -16,6 +16,7 @@ package generate
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 
@@ -68,49 +69,143 @@ const (
 	standaloneProc = `      - id: scrub
         plugin: "standalone:my-scrubber"
 `
+	standaloneEmbed = `      - id: embed
+        plugin: "standalone:ai.embed"
+`
+	// setUnrelated is field-changing and touches no sensitive field, so it
+	// must never clear a request about one.
+	setUnrelated = `      - id: stamp
+        plugin: "builtin:field.set"
+        settings:
+          field: ".Metadata.processed_at"
+          value: "now"
+`
+	maskEmail = `      - id: mask-email
+        plugin: "builtin:field.set"
+        settings:
+          field: ".Payload.After.customerEmail"
+          value: "redacted"
+`
+	conditionalExclude = `      - id: drop-ssn-sometimes
+        plugin: "builtin:field.exclude"
+        condition: '{{ eq .Payload.After.vip "no" }}'
+        settings:
+          fields: ".Payload.After.ssn"
+`
+	scriptProc = `      - id: js
+        plugin: "builtin:custom.javascript"
+        settings:
+          script: "function process(r) { delete r.Payload.After.ssn; return r; }"
+`
 )
 
-// The cue table: what counts as a request to remove or mask sensitive data,
-// and the near-misses that must not. A false positive rejects a correct
-// pipeline (#2943's failure); a false negative lets a masking request through
-// with no protective step (#2935's).
-func TestSensitiveCue(t *testing.T) {
+// setSSN is a field.set on the ssn with the given value, quoted for YAML.
+func setSSN(value string) string {
+	return "      - id: mask-ssn\n        plugin: \"builtin:field.set\"\n        settings:\n          field: \".Payload.After.ssn\"\n          value: '" + value + "'\n"
+}
+
+// excludeFields is a field.exclude processor over the given fields.
+func excludeFields(fields string) string {
+	return "      - id: drop\n        plugin: \"builtin:field.exclude\"\n        settings:\n          fields: \"" + fields + "\"\n"
+}
+
+// The noun table. The floor is noun-based: any sensitive noun in the request
+// requires a covering processor or the opt-in, whatever verb sits beside it.
+// A request that names no sensitive noun is not touched. Every sentence the
+// reviewer of #3589 found leaking is a row here.
+func TestMentionedSensitiveNouns(t *testing.T) {
 	for _, tc := range []struct {
 		prompt string
-		want   bool
+		want   []string
 	}{
-		// Cues.
-		{"export postgres customers to s3, but remove the ssn field before writing", true},
-		{"drop the password column before writing to kafka", true},
-		{"strip out the email and phone fields", true},
-		{"redact pii before publishing", true},
-		{"mask the credit card number", true},
-		{"anonymize the customer data on its way to s3", true},
-		{"anonymise customer records", true},
-		{"hash the user's ssn before it is written", true},
-		{"scrub the token from each record", true},
-		{"export the customers table to s3 without the password column", true},
-		{"exclude the secret from every record", true},
-		{"delete passwords from the export", true},
-		// Exposure-side regressions from the security scan: a sensitive noun
-		// with a mask verb is a cue whatever else sits in the clause.
-		{"mask the topic name and the email field", true},
-		{"remove the ssn and keep the id field", true},
-		{"keep the id field, the user_id column and every other attribute, but remove the ssn", true},
-		{"redact the kafka topic and the password column", true},
-		// Near misses: no cue.
-		{"read from postgres and write new rows to s3 as json", false},
-		{"drop emails flagged as spam", false},
-		{"remove duplicates before writing to s3", false},
-		{"send an email when the pipeline fails", false},
-		{"filter out test events", false},
-		{"mask the topic name in the logs", false},
-		{"the ssn column is indexed, copy the table to s3", false},
-		{"rename the token field to api_token", false},
-		{"use hash partitioning for the topic", false},
+		// The reviewer's sentences.
+		{"copy postgres customers to s3 and strip the phone numbers", []string{nounPhone}},
+		{"copy postgres customers to s3 and remove the credit cards", []string{nounCard}},
+		{"copy postgres customers to s3 and drop the dob", []string{nounDOB}},
+		{"drop the date of birth", []string{nounDOB}},
+		{"removing the social security number", []string{nounSSN}},
+		{"remove the api_key", []string{nounAPIKey}},
+		{"remove the credentials", []string{nounCredential}},
+		{"remove user_password", []string{nounPassword}},
+		{"the user_ssn column", []string{nounSSN}},
+		{"strip the home address", []string{nounAddress}},
+		{"remove customer emails", []string{nounEmail}},
+		{"hide customer emails", []string{nounEmail}},
+		{"The ssn is sensitive. Drop it.", []string{nounSSN}},
+		{"keep everything except the password", []string{nounPassword}},
+		{"pass everything through except the password", []string{nounPassword}},
+		{"minus the password", []string{nounPassword}},
+		{"with no ssn", []string{nounSSN}},
+		{"don't include the ssn", []string{nounSSN}},
+		{"do not forward the password", []string{nounPassword}},
+		{"keep the ssn out of the output", []string{nounSSN}},
+		{"leave out the password", []string{nounPassword}},
+		{"filter out the password", []string{nounPassword}},
+		{"censor the ssn", []string{nounSSN}},
+		{"erase the password", []string{nounPassword}},
+		{"encrypt the credit card number", []string{nounCard}},
+		{"tokenize the card number", []string{nounCard}},
+		{"null out the dob", []string{nounDOB}},
+		{"hide the ssn", []string{nounSSN}},
+		{"remove SSN's", []string{nounSSN}},
+		{"with SSNs removed", []string{nounSSN}},
+		{"excluding passwords", []string{nounPassword}},
+		{"Strip PII.", []string{nounPII}},
+		// No masking intent at all: the noun alone is enough.
+		{"copy users including emails", []string{nounEmail}},
+		{"export customers with their phone and address", []string{nounPhone, nounAddress}},
+		{"send an email when the pipeline fails", []string{nounEmail}},
+		{"rename the token field to api_token", []string{nounToken}},
+		{"the ssn column is indexed, copy the table to s3", []string{nounSSN}},
+		// Forms.
+		{"copy the customerEmail and userPassword fields", []string{nounEmail, nounPassword}},
+		{"copy the CustomerSSN field", []string{nounSSN}},
+		{"keep the passwd, pwd and passwords", []string{nounPassword}},
+		{"include the iban and the account number", []string{nounIBAN, nounAccount}},
+		{"include the api key and the access token", []string{nounAPIKey, nounToken}},
+		{"include the birthdate and the cc", []string{nounDOB, nounCard}},
+		{"include the e-mail and the mailing addresses", []string{nounEmail, nounAddress}},
+		// The widened table: plural, snake_case and camelCase forms.
+		{"include the passport and passports", []string{nounPassport}},
+		{"include the driver's license and the drivers_license", []string{nounLicense}},
+		{"include the license number", []string{nounLicense}},
+		{"include the driverLicense and licenceNumber", []string{nounLicense}},
+		{"include the national ID and the nationalId", []string{nounNationalID}},
+		{"include the SIN and the NINO", []string{nounNationalID}},
+		{"include the routing number and routingNumber", []string{nounRouting}},
+		{"include the tax ID, the taxId, the EIN and the ITIN", []string{nounTaxID}},
+		{"include the medical history and the health_status", []string{nounHealth}},
+		{"include the diagnosis and the diagnoses", []string{nounHealth}},
+		{"include the biometric template and the fingerprints", []string{nounBiometric}},
+		{"include the private key and the privateKeys", []string{nounPrivateKey}},
+		{"include the client secret and clientSecret", []string{nounSecret}},
+		{"include the security answer and securityAnswers", []string{nounSecurityAnswer}},
+		{"include the birthday", []string{nounDOB}},
+		// No sensitive noun.
+		{"read from postgres and write new rows to s3 as json", nil},
+		{"remove duplicates before writing to s3", nil},
+		{"filter out test events", nil},
+		{"use hash partitioning for the topic", nil},
+		{"mask the topic name in the logs", nil},
+		{"copy postgres customers to s3", nil},
+		{"include the status and the customer id", nil},
 	} {
-		if got := sensitiveCue(tc.prompt) != ""; got != tc.want {
-			t.Errorf("sensitiveCue(%q) = %v, want %v", tc.prompt, got, tc.want)
+		if got := mentionedSensitiveNouns(tc.prompt); !slices.Equal(got, tc.want) {
+			t.Errorf("mentionedSensitiveNouns(%q) = %v, want %v", tc.prompt, got, tc.want)
+		}
+	}
+}
+
+// Class-level requests carry no noun but protect the whole record; they take
+// the floor too, covered by a processor on any sensitive field.
+func TestMentionedSensitiveNouns_ClassLevelVerbsImplyPII(t *testing.T) {
+	for _, p := range []string{
+		"anonymize customer records from postgres to s3",
+		"copy postgres customers to s3 and redact the data",
+		"anonymise customer records",
+	} {
+		if got := mentionedSensitiveNouns(p); !slices.Equal(got, []string{nounPII}) {
+			t.Errorf("mentionedSensitiveNouns(%q) = %v, want [pii]", p, got)
 		}
 	}
 }
@@ -119,56 +214,153 @@ func TestSensitiveCue(t *testing.T) {
 // or the check would silently accept nothing (or reject a real processor).
 func TestFieldChangingProcessors_AreRealBuiltins(t *testing.T) {
 	known := BuiltinProcessorRefs()
-	for name := range fieldChangingProcessors {
+	for name := range maskingProcessors {
 		if _, ok := known[name]; !ok {
 			t.Errorf("%q is not a builtin processor in this binary", name)
 		}
 	}
 }
 
-// Drift section G4. A request to remove or mask sensitive data is not
-// matched by a pipeline that has no processor able to change a field, even
-// when extraction learned nothing about it. The rows with no processor are
-// the exposure: before this check they validated, matched and were handed
-// back.
-func TestGenerate_SensitiveIntentFailsClosed(t *testing.T) {
+// Drift section G4. Any sensitive noun in the request fails closed unless a
+// masking, exclusion or redaction processor is configured on a field that
+// matches that noun, or the user passed --allow-sensitive-passthrough. The
+// verb, the keep phrases and a standalone plugin name never waive it.
+func TestGenerate_SensitiveFloor(t *testing.T) {
+	const copyTo = "copy postgres customers to s3 and "
 	for _, tc := range []struct {
 		name      string
 		prompt    string
 		candidate string
 		wantOK    bool
 	}{
-		{"remove ssn, no processor", "export postgres customer records to s3, but remove the ssn field before writing", sensitivePipeline(""), false},
-		{"remove ssn, field.exclude", "export postgres customer records to s3, but remove the ssn field before writing", sensitivePipeline(excludeSSN), true},
-		// Extraction learns nothing from "anonymize": the capability judge
-		// alone accepted this.
-		{"anonymize, no processor", "anonymize customer records from postgres to s3", sensitivePipeline(""), false},
+		// The reviewer's sentences, no processor: each shipped unchecked.
+		{"strip the phone numbers", copyTo + "strip the phone numbers", sensitivePipeline(""), false},
+		{"remove the credit cards", copyTo + "remove the credit cards", sensitivePipeline(""), false},
+		{"drop the dob", copyTo + "drop the dob", sensitivePipeline(""), false},
+		{"remove customer emails", copyTo + "remove customer emails", sensitivePipeline(""), false},
+		{"remove user_password", copyTo + "remove user_password", sensitivePipeline(""), false},
+		{"keep everything except the password", copyTo + "keep everything except the password", sensitivePipeline(""), false},
+		{"don't include the ssn", copyTo + "don't include the ssn", sensitivePipeline(""), false},
+		{"sentence break and pronoun", copyTo + "write json. The ssn is sensitive. Drop it.", sensitivePipeline(""), false},
+		{"censor", copyTo + "censor the ssn", sensitivePipeline(""), false},
+		{"erase", copyTo + "erase the password", sensitivePipeline(""), false},
+		{"encrypt", copyTo + "encrypt the credit card number", sensitivePipeline(""), false},
+		{"tokenize", copyTo + "tokenize the card number", sensitivePipeline(""), false},
+		{"null out", copyTo + "null out the dob", sensitivePipeline(""), false},
+		// Weak passes the reviewer demonstrated.
+		{"hide the ssn, unrelated field.set", copyTo + "hide the ssn", sensitivePipeline(setUnrelated), false},
+		{"anonymize, standalone ai.embed", "anonymize customer records from postgres to s3", sensitivePipeline(standaloneEmbed), false},
+		{"anonymize the data, standalone scrubber", copyTo + "anonymize the data", sensitivePipeline(standaloneProc), false},
+		// No masking intent: the noun alone fails closed.
+		{"including emails, no processor", "copy postgres users to s3 including emails", sensitivePipeline(""), false},
+		{"including emails, unrelated processor", "copy postgres users to s3 including emails", sensitivePipeline(onlyFilter), false},
+		// Field-level matching.
+		{"ssn requested, email excluded", copyTo + "remove the ssn", sensitivePipeline(excludeFields(".Payload.After.email")), false},
+		{"ssn and email requested, only ssn excluded", copyTo + "remove the ssn and the email", sensitivePipeline(excludeSSN), false},
+		{"conditional exclude does not cover every record", copyTo + "remove the ssn", sensitivePipeline(conditionalExclude), false},
+		{"javascript cannot be matched to a field", copyTo + "remove the ssn", sensitivePipeline(scriptProc), false},
+		{"remove the ssn, field.exclude", copyTo + "remove the ssn", sensitivePipeline(excludeSSN), true},
+		{"social security, field.exclude on ssn", copyTo + "drop the social security number", sensitivePipeline(excludeSSN), true},
+		{"snake_case field", copyTo + "remove user_password", sensitivePipeline(excludeFields(".Payload.After.user_password")), true},
+		{"several fields in one exclude", copyTo + "remove the ssn and the email", sensitivePipeline(excludeFields(".Payload.After.ssn,.Payload.After.email")), true},
+		{"hide the email, field.set mask", copyTo + "hide the email", sensitivePipeline(maskEmail), true},
+		{"redact pii, exclude on a sensitive field", copyTo + "redact pii", sensitivePipeline(excludeSSN), true},
+		{"redact pii, only a filter", copyTo + "redact pii", sensitivePipeline(onlyFilter), false},
 		{"anonymize, field.exclude", "anonymize customer records from postgres to s3", sensitivePipeline(excludeSSN), true},
-		{"redact pii, only a filter", "copy postgres customers to s3 and redact pii", sensitivePipeline(onlyFilter), false},
-		{"anonymize, standalone processor", "copy postgres customers to s3 and anonymize the data", sensitivePipeline(standaloneProc), true},
-		{"keep and mask verbs, no processor", "copy postgres customers to s3, remove the ssn and keep the id field", sensitivePipeline(""), false},
-		{"mask beside a denied object, no processor", "copy postgres customers to s3 and mask the topic name and the email field", sensitivePipeline(""), false},
-		{"no cue, no processor", "copy postgres customers to s3", sensitivePipeline(""), true},
-		{"no cue, spam emails filtered", "copy postgres customers to s3 but drop emails flagged as spam", sensitivePipeline(onlyFilter), true},
+		// field.set counts only when its value masks.
+		{"mask ssn, constant literal", copyTo + "include the ssn", sensitivePipeline(setSSN("***")), true},
+		{"mask ssn, identity template", copyTo + "mask the ssn", sensitivePipeline(setSSN("{{ .Payload.After.ssn }}")), false},
+		{"mask ssn, identity template, odd spacing", copyTo + "mask the ssn", sensitivePipeline(setSSN("{{.Payload.After.ssn}}")), false},
+		{"mask ssn, template copying another sensitive field", copyTo + "mask the ssn", sensitivePipeline(setSSN("{{ .Payload.After.email }}")), false},
+		{"mask ssn, template inside a literal", copyTo + "mask the ssn", sensitivePipeline(setSSN("xxx-{{ .Payload.After.user_ssn }}")), false},
+		{"mask ssn, index reaches any field", copyTo + "mask the ssn", sensitivePipeline(setSSN(`{{ index .Payload.After "s" }}`)), false},
+		{"mask ssn, whole record", copyTo + "mask the ssn", sensitivePipeline(setSSN("{{ .Payload.After }}")), false},
+		{"mask ssn, bare dot", copyTo + "mask the ssn", sensitivePipeline(setSSN("{{ . }}")), false},
+		{"mask ssn, template on a non-sensitive field", copyTo + "include the ssn", sensitivePipeline(setSSN("{{ .Payload.After.id }}")), true},
+		{"field.exclude always counts", copyTo + "mask the ssn", sensitivePipeline(excludeSSN), true},
+		// The widened table, through the whole path.
+		{"passport, no processor", copyTo + "drop the passport numbers", sensitivePipeline(""), false},
+		{"passport, exclude", copyTo + "drop the passport", sensitivePipeline(excludeFields(".Payload.After.passport_number")), true},
+		{"tax id, exclude on taxId", copyTo + "remove the tax id", sensitivePipeline(excludeFields(".Payload.After.taxId")), true},
+		{"diagnosis, no processor", copyTo + "keep the diagnosis", sensitivePipeline(""), false},
+		// No noun: untouched.
+		{"no noun, no processor", "copy postgres customers to s3", sensitivePipeline(""), true},
+		{"no noun, filter", "copy postgres customers to s3 but drop test events", sensitivePipeline(onlyFilter), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			is := is.New(t)
 			p := &fakeProvider{replies: []string{tc.candidate}}
 			res, err := Generate(context.Background(), Input{Prompt: tc.prompt, Provider: p, MaxAttempts: 1})
-			is.True(res.Attempts[0].Report.OK()) // validates either way; only the judge differs
+			is.True(res.Attempts[0].Report.OK()) // validates either way; only the floor differs
 			if tc.wantOK {
 				is.NoErr(err)
-				is.Equal(res.SensitiveRequest, sensitiveCue(tc.prompt) != "")
+				is.Equal(res.SensitiveRequest, len(mentionedSensitiveNouns(tc.prompt)) > 0)
 				return
 			}
 			ce, ok := conduiterr.Get(err)
 			is.True(ok)
 			is.Equal(ce.Code, CodeSensitiveIntentUnverified)
 			is.Equal(ce.ConfigPath, "/pipelines/0/processors")
-			is.True(ce.Suggestion != "")
 			is.True(!res.Attempts[0].Semantic.Match)
 			is.True(res.Attempts[0].Semantic.SensitiveIssue != "")
+			// The fix names both ways out.
+			is.True(strings.Contains(ce.Suggestion, "field.exclude"))
+			is.True(strings.Contains(ce.Suggestion, "--allow-sensitive-passthrough"))
 		})
+	}
+}
+
+// The explicit opt-in waives the floor, loudly: the result still says the
+// request carried sensitive nouns and that they flow through unmodified.
+func TestGenerate_AllowSensitivePassthrough(t *testing.T) {
+	is := is.New(t)
+	p := &fakeProvider{replies: []string{sensitivePipeline("")}}
+
+	res, err := Generate(context.Background(), Input{
+		Prompt:                    "copy postgres users to s3 including emails",
+		Provider:                  p,
+		MaxAttempts:               1,
+		AllowSensitivePassthrough: true,
+	})
+
+	is.NoErr(err)
+	is.True(res.SensitiveRequest)
+	is.True(res.SensitivePassthrough)
+	is.Equal(res.SensitiveNouns, []string{nounEmail})
+}
+
+// The opt-in is only reported when it was used: a request with no noun, or
+// one a processor covers, is not a passthrough.
+func TestGenerate_PassthroughOnlyReportedWhenUsed(t *testing.T) {
+	is := is.New(t)
+
+	res, err := Generate(context.Background(), Input{
+		Prompt:                    "copy postgres customers to s3",
+		Provider:                  &fakeProvider{replies: []string{sensitivePipeline("")}},
+		MaxAttempts:               1,
+		AllowSensitivePassthrough: true,
+	})
+	is.NoErr(err)
+	is.True(!res.SensitivePassthrough)
+
+	res, err = Generate(context.Background(), Input{
+		Prompt:                    "copy postgres customers to s3 and remove the ssn",
+		Provider:                  &fakeProvider{replies: []string{sensitivePipeline(excludeSSN)}},
+		MaxAttempts:               1,
+		AllowSensitivePassthrough: true,
+	})
+	is.NoErr(err)
+	is.True(!res.SensitivePassthrough)
+}
+
+// The processor to suggest follows the verb; the floor does not.
+func TestSuggestedSensitiveFix(t *testing.T) {
+	is := is.New(t)
+	is.True(strings.Contains(suggestedSensitiveFix("remove the ssn", []string{nounSSN}), "field.exclude"))
+	is.True(strings.Contains(suggestedSensitiveFix("mask the ssn", []string{nounSSN}), "field.set"))
+	is.True(strings.Contains(suggestedSensitiveFix("copy users including emails", []string{nounEmail}), "field.exclude"))
+	for _, s := range []string{"remove the ssn", "mask the ssn", "copy users including emails"} {
+		is.True(strings.Contains(suggestedSensitiveFix(s, []string{nounSSN}), "--allow-sensitive-passthrough"))
 	}
 }
 
@@ -195,7 +387,7 @@ func TestFeedbackFromSemantic_SensitiveIssueSurvivesTheCap(t *testing.T) {
 	for i := range issues {
 		issues[i] = "missing required capability"
 	}
-	fb := FeedbackFromSemantic(SemanticResult{Issues: issues, SensitiveIssue: sensitiveIssue("ssn")})
+	fb := FeedbackFromSemantic(SemanticResult{Issues: issues, SensitiveIssue: sensitiveIssue([]string{nounSSN}, "fix")})
 
 	is.Equal(len(fb.Items), MaxFeedbackFindings)
 	is.Equal(fb.Items[0].Code, CodeSensitiveIntentUnverified.String())
@@ -203,20 +395,8 @@ func TestFeedbackFromSemantic_SensitiveIssueSurvivesTheCap(t *testing.T) {
 }
 
 // A candidate that cannot be parsed has no processor, so it fails closed.
-func TestCandidateChangesFields(t *testing.T) {
-	ctx := context.Background()
-	for _, tc := range []struct {
-		name, candidate string
-		want            bool
-	}{
-		{"field.exclude", sensitivePipeline(excludeSSN), true},
-		{"filter only", sensitivePipeline(onlyFilter), false},
-		{"standalone", sensitivePipeline(standaloneProc), true},
-		{"none", sensitivePipeline(""), false},
-		{"garbage", ": : not yaml [", false},
-	} {
-		if got := candidateChangesFields(ctx, tc.candidate); got != tc.want {
-			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
-		}
-	}
+func TestUncoveredSensitiveNouns_UnparsableCandidate(t *testing.T) {
+	is := is.New(t)
+	is.Equal(uncoveredSensitiveNouns(context.Background(), []string{nounSSN}, ": : not yaml ["), []string{nounSSN})
+	is.Equal(len(uncoveredSensitiveNouns(context.Background(), []string{nounSSN}, sensitivePipeline(excludeSSN))), 0)
 }

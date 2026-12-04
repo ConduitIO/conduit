@@ -618,6 +618,7 @@ New codes, registered the existing way (`conduiterr.Register`, one `codes.go` in
 | `generate.parse_failed` | `Internal` | 1 (runtime) | The provider replied, but the response could not be parsed into a pipeline config after retries — an unclassified failure of the boundary, not a bad user request. |
 | `generate.validate_failed` | `FailedPrecondition` | 2 | The parsed candidate never passed `validate` within `--max-retries` attempts. The **last** attempt's `validate.Report` is attached in full (never discarded). |
 | `generate.semantic_mismatch` | `FailedPrecondition` | 2 | The candidate passed `validate` but failed the semantic-intent checker (§4 of the generation pipeline, e.g. wrong direction, a clearly-requested connector/filter missing) within the retry budget. |
+| `generate.sensitive_intent_unverified` | `FailedPrecondition` | 2 | The request mentions a sensitive noun (ssn, email, password, phone, card number, dob, address, iban, account number, token, api key, secret, credential, pii) and no candidate carried an unconditional `field.exclude` or `field.set` processor whose configured field names it, and `--allow-sensitive-passthrough` was not passed. See "Sensitive-noun floor" below. |
 | `generate.destination_exists` | `AlreadyExists` | 2 | The resolved output path already exists and `--force` was not passed. Added by amendment (see below); the `Suggestion` names `--force` and `--out`. |
 
 Exit codes fall out of the existing classifier (`fromGRPCCode`, `pkg/conduit/exitcode/exitcode.go`)
@@ -690,6 +691,39 @@ match is deterministic, cheap, fully auditable in a code review, and directly ta
 review's named failure mode ("validates and confidently does the wrong thing" — wrong connector,
 wrong direction, missing an explicitly-requested filter). It will miss subtler mismatches; that's
 an accepted v1 scope limit, not a hidden gap — see Alternatives.
+
+#### Sensitive-noun floor (`generate.sensitive_intent_unverified`)
+
+The capability judge only checks what extraction learned, so a request about sensitive data could
+validate, match and deliver the column the user meant to protect. A first floor looked for a
+protective verb next to a sensitive noun. Verb and word-window heuristics kept leaking ("strip the
+phone numbers", "keep everything except the password", "The ssn is sensitive. Drop it.", "censor the
+ssn"), and weak passes cleared the floor (an unrelated `field.set`, a bare `standalone:` name).
+
+The floor is now keyed on the **noun** and fails closed. If the request mentions a sensitive noun
+(plural, snake_case and camelCase forms included, e.g. `user_password`, `customerEmail`), generation
+fails with `generate.sensitive_intent_unverified` unless, for every such noun:
+
+- **(a)** the pipeline has a `field.exclude` processor, or a `field.set` whose `value` is a constant
+  literal (not a template that reads the field, another sensitive field, a whole-record reference,
+  `index` or a bare dot), with no `condition`, whose configured field (`fields` / `field`) names that
+  noun; or
+- **(b)** the caller passed `--allow-sensitive-passthrough`, which says in its own name that the
+  sensitive fields flow through unmodified. `--json` then reports `intent.sensitivePassthrough: true`
+  and the human output prints a warning.
+
+Nothing else waives it. Verbs only choose which processor the error suggests. A "keep" phrase does
+not waive it. A `standalone:` plugin name does not satisfy it (a name proves nothing about which
+field the plugin touches), nor does `custom.javascript`, nor a processor with a condition (the other
+records stay unprotected). A class-level request ("anonymize", "redact", "pii") carries the noun
+`pii`, covered by a processor on any sensitive field.
+
+Failure modes: a request that mentions a noun with no masking intent ("copy users including emails")
+is refused until the flag is given. That false positive is the intended cost: one flag or one retry,
+against shipping the value the user named. With `--json`, the refusal is the error envelope (code,
+message listing the nouns, `configPath: /pipelines/0/processors`, and a suggestion that names both the
+processor and the flag). Rollback is removing the check in `semanticVerdict`; no serialized format is
+involved.
 
 ### 10. Eval / benchmark harness: the committed ≥25-request semantic-intent set
 
