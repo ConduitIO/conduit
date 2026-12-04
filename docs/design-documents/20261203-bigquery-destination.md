@@ -9,7 +9,7 @@ only: no product code.
 Build a Go BigQuery destination on the **Storage Write API default stream**, with two modes: `upsert` (keyed, uses
 BigQuery's native change data capture: `_CHANGE_TYPE` = `UPSERT`/`DELETE` and an optional `_CHANGE_SEQUENCE_NUMBER`) and
 `append` (insert only). Both modes ack a batch only after every `AppendRows` response for it has succeeded. `upsert`
-converges under redelivery because ordering never depends on the host clock or on `opencdc.readAt` (the SDK re-stamps `readAt` with `time.Now()` on every read, so it differs on a replay): the default, `ordering: source`, uses an order the source supplies (a log sequence number in metadata, or a payload column), which is stable across replays. `ordering: ingest` (BigQuery's own ingest time, with serialized appends and one record per key per batch) is an explicit opt-in that rests on an assumption Google does not document, and the connector checks it at runtime.
+converges under redelivery because ordering never depends on the host clock or on `opencdc.readAt` (the SDK re-stamps `readAt` with `time.Now()` on every read, so it differs on a replay): the default, `ordering: source`, uses an order the source supplies (a log sequence number in metadata, or a payload column), which is stable across replays. `ordering: ingest-unverified` (BigQuery's own ingest time, with serialized appends and one record per key per batch) is an explicit opt-in that rests on an assumption Google does not document, and the connector checks it at runtime.
 `append` is at-least-once and says so: a redelivered batch is written twice, and the connector offers a position column
 so downstream views can deduplicate. Exactly-once append (committed streams with offsets) is deliberately not in v0.23:
 it needs the destination to remember a stream offset across restarts, and a Conduit destination has no state to put it in.
@@ -155,10 +155,10 @@ delete-semantics problems (see the Snowflake audit in `20261203-certify-snowflak
   (invariant 6). There is no "merge" option: if B3 shows `UPSERT` updates only the columns sent, relaxing the refusal becomes
   a separate decision with its own test, not an assumption.
 
-  **Ordering (`ordering`, default `source`; `ingest` is an explicit opt-in):** with no `ordering` set the connector requires
+  **Ordering (`ordering`, default `source`; `ingest-unverified` is an explicit opt-in):** with no `ordering` set the connector requires
   `ordering.from`; if neither is configured, `Open` fails with `BIGQUERY_ORDERING_UNDEFINED` and says to set `ordering.from` or
-  to choose `ordering: ingest` knowingly.
-  - `ingest` (explicit opt-in, **its core assumption is UNVERIFIED**): no `_CHANGE_SEQUENCE_NUMBER`; BigQuery orders by the system time at which each row was ingested ("the record
+  to choose `ordering: ingest-unverified` knowingly.
+  - `ingest-unverified` (explicit opt-in, **its core assumption is UNVERIFIED**): no `_CHANGE_SEQUENCE_NUMBER`; BigQuery orders by the system time at which each row was ingested ("the record
     most recently ingested with the latest timestamp takes precedence", CDC documentation). That clock is Google's, so a
     host clock step, an NTP correction or a pipeline moved to another node cannot make a re-sent record lose to a stale one.
     This is only sound under three connector rules, each a guard with a test: (1) appends are **serialized**: the next
@@ -172,7 +172,7 @@ delete-semantics problems (see the Snowflake audit in `20261203-certify-snowflak
     **The assumption nothing documents.** This mode is correct only if BigQuery assigns ingest times that increase across
     sequential requests on one connection. I found no statement of that in Google's documentation, and a violation would
     be silent: a re-sent record could lose to a stale row with no error anywhere. So the mode is opt-in, and the connector
-    verifies the assumption while it runs (**ingest-order probe**). In `ingest` mode the connector also owns a small
+    verifies the assumption while it runs (**ingest-order probe**). In `ingest-unverified` mode the connector also owns a small
     append-only probe table `<table>__conduit_ingest_probe` (not a CDC table, so rows stay readable), with a connector-assigned
     `probe_seq` (monotonic per process start, with a per-start random run id) and a `TIMESTAMP` column whose default is
     `CURRENT_TIMESTAMP()`, left out of the written row so BigQuery fills it at ingestion (the missing-value interpretation
@@ -184,6 +184,15 @@ delete-semantics problems (see the Snowflake audit in `20261203-certify-snowflak
     assumption failed and to move to `ordering: source`. This is a sampling check on a sibling table, not a proof about the CDC
     table: it can miss a violation that falls between probes. That limit is stated in the README and is the reason `source` stays
     the default and the recommendation.
+
+    **Residual risk, in plain words (used verbatim in the README, the config parameter description and a startup warning).**
+    "`ordering: ingest-unverified` orders rows by BigQuery's own ingest time, and Google does not document that this time
+    always increases. Conduit samples it, but records can be reordered undetected between samples: an older version of a row can
+    silently replace a newer one. Use `ordering: source` unless your source provides no order." The connector logs that text at
+    WARN on every start in this mode (code `BIGQUERY_INGEST_UNVERIFIED_ORDERING`), once per start, not once per batch. The
+    config description for the `ordering` parameter carries the same sentence, and the README states it in the first paragraph
+    of the ordering section and again beside the `ingest-unverified` example. A test (`TestIngestUnverified_WarnsAtStart`) asserts
+    the warning is logged and that the parameter description contains the text.
   - `source`: `_CHANGE_SEQUENCE_NUMBER` is set from a source-provided order named in config, `ordering.from:
     metadata:<key>` (for example a log sequence number or binlog coordinate that the source writes into record metadata) or
     `payload:<column>`. It must be monotonic per key and identical on every re-read of the same change. It is encoded in
@@ -197,7 +206,7 @@ delete-semantics problems (see the Snowflake audit in `20261203-certify-snowflak
 
 ### Components
 
-1. `config`: `project`, `dataset`, `table`, `mode`, `auth.*`, `ordering` (`ingest` or `source`) and `ordering.from`, `batch.maxBytes` (default 8 MiB, below the documented 20 MB,
+1. `config`: `project`, `dataset`, `table`, `mode`, `auth.*`, `ordering` (`source` or `ingest-unverified`) and `ordering.from`, `batch.maxBytes` (default 8 MiB, below the documented 20 MB,
    hard-capped at 16 MiB), `schema.evolve` (`halt`, `add`), `location` (checked against the dataset at Open).
 2. `auth`: see below.
 3. `schema`: `bigquery.Table.Metadata` at Open, a pinned `storagepb.TableSchema`, `adapt.StorageSchemaToProto2Descriptor`
@@ -276,13 +285,13 @@ the first instance; DuckDB is the second. Extracting a Go package happens after 
   a **different** `readAt` than its first attempt, and nothing in this design uses it for identity or order. Convergence
   comes from elsewhere. With `ordering: source`, the sequence number is the source's own order value, identical on a replay:
   a replayed record rewrites its row with itself, a replayed delete deletes again, and BigQuery keeps the larger sequence
-  number, so a stale replay cannot win. With `ordering: ingest`, BigQuery's ingest time decides; the replay of the unacked
+  number, so a stale replay cannot win. With `ordering: ingest-unverified`, BigQuery's ingest time decides; the replay of the unacked
   tail is ingested after everything already applied and in its original order (rules 1-3 above), so the key's final row is
   the last record of the tail, which is the correct state. The failure to name: if rule 1 were violated (two requests in
   flight for overlapping keys) ingest order could differ from arrival order; the serialization guard and a test
   (`TestUpsertIngestOrder_SerializedAppends`) cover it, and whether BigQuery assigns strictly increasing ingest times to
   rows of sequential requests on one connection is **UNVERIFIED and undocumented** (B4 tests it against a real table, and the
-  runtime ingest-order probe keeps checking it in production; if the B4 test fails, `ingest` is removed and `ordering` must be
+  runtime ingest-order probe keeps checking it in production; if the B4 test fails, `ingest-unverified` is removed and `ordering` must be
   `source`). With either mode a clock step on the host changes nothing, because neither reads the
   host clock.
 - **`append` duplicates.** A redelivered batch is written again. The documented contract is at-least-once with duplicates
@@ -352,7 +361,7 @@ of 1 day so a crashed run cannot leave cost behind.
 - **Network partition / `Unavailable`.** Bounded exponential backoff with jitter, then a coded error; the SDK retries the
   batch. No partial ack beyond the durable prefix.
 - **Duplicate delivery.** See delivery semantics.
-- **Out of order within a key.** `ordering: source` resolves it by the source's order; `ordering: ingest` by serialized appends and per-batch dedup. `append` stores both.
+- **Out of order within a key.** `ordering: source` resolves it by the source's order; `ordering: ingest-unverified` by serialized appends and per-batch dedup. `append` stores both.
 - **Malformed record.** Coded error and stop (or DLQ per pipeline policy); never skipped.
 - **Disk full.** Not applicable (no local state). BigQuery storage quota errors are coded.
 - **Descriptor stale after table change.** `UpdatedSchema` or a schema-mismatch error triggers a rebuild; if the rebuild shows
@@ -388,7 +397,7 @@ plus one for "acked but not yet visible" (staleness) and one for quota exhaustio
 2. **External-state suite**, one test per catalogue row (names above).
 3. **Property tests** (`pgregory.net/rapid`): record-to-row round trip for every supported type (value in equals value out
    after a query), the `_CHANGE_SEQUENCE_NUMBER` encoding is order-preserving under **numeric** (unsigned) comparison of each
-   section and, because sections are fixed at 16 hex characters, under string comparison too; `ordering: ingest` serialization
+   section and, because sections are fixed at 16 hex characters, under string comparison too; `ordering: ingest-unverified` serialization
    (no two requests in flight); partial records are refused for every column of the table, batch split preserves order and the
    durable-prefix return value.
 4. **Fuzz**: the descriptor builder and record encoder, the config parser, the sequence-number encoder.
@@ -420,7 +429,7 @@ plus one for "acked but not yet visible" (staleness) and one for quota exhaustio
 | `opencdc.readAt` is re-stamped with `time.Now()` on every read | read `conduit-connector-sdk@v0.18.1/source.go:531,553,576,599` | Confirmed (source read) |
 | `_CHANGE_SEQUENCE_NUMBER` sections compare as unsigned numbers; mixing rows with and without it gives unpredictable order | CDC documentation, per the fresh-context review | Confirmed (documentation) |
 | A CDC `UPSERT` replaces the whole row | not stated on the page read | **UNVERIFIED**; B3 test (refusal of partial rows stands either way) |
-| BigQuery ingest time is strictly increasing across sequential requests on one connection | not documented anywhere I read | **UNVERIFIED**; B4 test gates `ordering: ingest`, a runtime probe checks it while running, and `ingest` is opt-in |
+| BigQuery ingest time is strictly increasing across sequential requests on one connection | not documented anywhere I read | **UNVERIFIED**; B4 test gates `ordering: ingest-unverified`, a runtime probe checks it while running, and `ingest-unverified` is opt-in |
 | A `DEFAULT CURRENT_TIMESTAMP()` column is filled at ingestion (missing-value interpretation `DEFAULT_VALUE`) and shares the CDC ordering clock | not read | **UNVERIFIED**; B4 |
 | Sources write a usable per-key order value into metadata | not checked | **UNVERIFIED**; B4 prerequisite |
 | The labs source authenticates with inline service-account JSON only | read `googlesource/source.go:115`, `config/config.go` at `44bfc6f` | Confirmed (source read) |
@@ -444,7 +453,7 @@ PR and 2 per Tier 2 PR at 0.5 to 2 hours a round**: Tier 1 is 0.25 to 1.0 days, 
 | B1 | conduit | This design doc | 2 | 1.00 | 0.125-0.50 | 1.13-1.50 |
 | B2 | bigquery | Migrate the source to SDK v0.18.1 and `connector.yaml`, hamba swap, repo CI, shared auth package, coded errors, acceptance for the source against the real project | 1 | 1.50 | 0.25-1.00 | 1.75-2.50 |
 | B3 | bigquery | Destination core: config, auth (service account, gated ADC), schema pinning, descriptor and type map, default-stream `append`, durable-prefix `Write`, coded errors; runs every UNVERIFIED line against a real project | 1 | 3.00 | 0.25-1.00 | 3.25-4.00 |
-| B4 | bigquery | `upsert`: CDC columns, `ordering` (`source` default and encoding; opt-in `ingest` with guards and the runtime ingest-order probe), full-row refusal, primary-key checks at Open, delete, apply-watermark metric | 1 | 2.50 | 0.25-1.00 | 2.75-3.50 |
+| B4 | bigquery | `upsert`: CDC columns, `ordering` (`source` default and encoding; opt-in `ingest-unverified` with guards and the runtime ingest-order probe), full-row refusal, primary-key checks at Open, delete, apply-watermark metric | 1 | 2.50 | 0.25-1.00 | 2.75-3.50 |
 | B5 | bigquery | Schema evolution (`halt`, `add`), descriptor rebuild on `UpdatedSchema`, drift tests | 1 | 1.50 | 0.25-1.00 | 1.75-2.50 |
 | B6 | bigquery | CI: real-project nightly and same-repo PR job, budget cap and cleanup, acceptance v2, external-state suite | 1 | 2.00 | 0.25-1.00 | 2.25-3.00 |
 | B7 | bigquery | Chaos kill -9, property and fuzz tests, guard mutation, benchi baseline | 1 | 1.50 | 0.25-1.00 | 1.75-2.50 |
@@ -458,7 +467,7 @@ and its `adapt` descriptor package already exist, and most of the cost is tests.
 UNVERIFIED ingest-order test fails and `source` ordering must become the only mode.
 
 Sequence: B1, B2, B3, then B4 and B5 in either order, B6 once B3 exists (it can start with `append` and gain `upsert` cases as B4
-lands), B7 after B4/B5/B6, B8 last. Critical path about 10 build days. The estimate assumes a Google Cloud project, a
+lands), B7 after B4/B5/B6, B8 last. Critical path about 9.5 build days (B2, B3, B4, B7, B8; B1 is this document). The estimate assumes a Google Cloud project, a
 budget cap and a service account exist for CI (decision 3); without them B6 and B7 cannot produce certification evidence.
 It does not include moving the repository to `ConduitIO` (decision 1) or a shared warehouse package (decision 4).
 
@@ -497,7 +506,7 @@ It does not include moving the repository to `ConduitIO` (decision 1) or a share
    the shape the ambient-credentials ADR rejected for built-ins.
 6. **`schema.evolve` default.** Recommend `halt`. `add` is available and tested. A default of `add` would make a source typo
    a permanent table change.
-7. **Ordering default.** Recommend `ordering: source` as the default and `ordering: ingest` as an explicit opt-in with the runtime probe, as above; and removal of `ingest` if the B4 test of ingest-time monotonicity fails. Because `source` needs a source that writes an order value (UNVERIFIED which do), a pipeline whose source writes none cannot run `upsert` until its owner chooses `ingest` knowingly. The alternative, keeping `ingest` as the default, is easier to start with and rests on an undocumented guarantee with no way to see a violation except the sampling probe.
+7. **Ordering default.** Recommend `ordering: source` as the default and `ordering: ingest-unverified` as an explicit opt-in with the runtime probe, as above; and removal of `ingest-unverified` if the B4 test of ingest-time monotonicity fails. Because `source` needs a source that writes an order value (UNVERIFIED which do), a pipeline whose source writes none cannot run `upsert` until its owner chooses `ingest-unverified` knowingly. The alternative, keeping `ingest-unverified` as the default, is easier to start with and rests on an undocumented guarantee with no way to see a violation except the sampling probe.
 8. **Table creation.** Recommend the connector never creates a keyed table (it will not guess a primary key) and only creates
    `append` tables behind `table.autoCreate`. A helper `conduit connector bigquery ddl` that prints the DDL is cheap and
    out of v0.23.
