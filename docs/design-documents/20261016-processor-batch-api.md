@@ -104,7 +104,7 @@ Status: drift found
 Checked against `ConduitIO/conduit` origin/main `160fdf6f944c82dda54e9ecebacc1ebf66aec5a6` and
 `ConduitIO/conduit-processor-sdk` origin/main `5c22b13b67692011bffb78389c4a01654cb2d8a7`
 (both fetched today). Code citations are at those SHAs. Re-checked against `7823a228`
-(conduit origin/main after #3521 merged, 2026-12-03 22:08 UTC); the citations below that moved
+(`conduit` origin/main after #3521 merged, 2026-12-03 22:08 UTC); the citations below that moved
 are updated to it. PR and issue states come from
 `gh pr view` / `gh issue view` run today; only titles and states were read, not the diffs.
 
@@ -147,18 +147,16 @@ are updated to it. PR and issue states come from
 
 ### 3. Wrong-length handling does not match the doc, in the engine
 
-- **What changed.** (Line numbers in this item are at `7823a228`.) The failure mode says a wrong-length slice means "the batch is not committed,
-  the error is surfaced, and the records are retried". The engine's `ProcessorTask.Do` does this
-  for a **short** result only: missing entries become nil and are classified as retry
-  (`funnel/processor.go:173-176`, `funnel/worker.go:548-550`, with a no-progress bound).
-  For a **long** result there is no length check in `Do` (`processor.go:~133-200`; `to := len(recsOut)`
-  at `:187`), and `markBatchRecords` is driven by `len(recsOut)`.
+- **What changed.** (Line numbers in this item are at `7823a228`.) The failure mode says a wrong-length slice means "the
+  batch is not committed, the error is surfaced, and the records are retried". The engine's `ProcessorTask.Do` does this
+  for a **short** result only: missing entries become nil and are classified as retry (`funnel/processor.go:173-176`,
+  `funnel/worker.go:548-550`, with a no-progress bound). For a **long** result there is no length check in `Do`
+  (`processor.go:~133-200`; `to := len(recsOut)` at `:187`), and `markBatchRecords` is driven by `len(recsOut)`.
   **Verified by the review of this PR (read at `7823a228`):** the unconditional path in
-  `pkg/processor/runnable_processor.go:103-105` (`outRecs = p.proc.Process(ctx, records)`) has no length
-  check; only the conditional path at `:134-138` rejects "more records than input". So a long result
-  from a processor with no condition reaches the engine unchecked. What `Batch.SetRecords`/`Nack` then
-  do with it is still UNVERIFIED (read, not run): a possible index fault or a silently mis-marked
-  record, which is an invariant 3 and 6 concern.
+  `pkg/processor/runnable_processor.go:103-105` (`outRecs = p.proc.Process(ctx, records)`) has no length check; only the
+  conditional path at `:134-138` rejects "more records than input". So a long result from a processor with no condition
+  reaches the engine unchecked. What `Batch.SetRecords`/`Nack` then do with it is still UNVERIFIED (read, not run): a
+  possible index fault or a silently mis-marked record, which is an invariant 3 and 6 concern.
 - **Impact.** With `ProcessBatch`, the SDK guest enforces length and returns an error
   (`batch.go:44-50`, called from the guest at `run.go:224`), but a built-in or an out-of-tree Go
   caller of `ProcessBatch` is not covered. The engine must enforce it itself, fail closed.
@@ -250,6 +248,7 @@ instances). Nothing in the doc is invalidated by classic-engine deprecation or t
 deprecation.
 
 UNVERIFIED items:
+
 - Behaviour of `Batch.SetRecords`/`Nack` on a `Process` result longer than the input (read, not run).
   The absence of a length check on the unconditional path is verified (item 3).
 - Interaction with the shared DLQ (#3508) and engine-fatal list (#3486) beyond titles and the
@@ -294,6 +293,7 @@ Tier 2/3). No residual difference to explain. The batch-only subset is 4.6 here 
 round, which counted build only for PR 1, 3, 4, 5 (2.35) and no review rounds.
 
 Uncertainty drivers:
+
 - **Concurrency design (PR 2) dominates.** How instances are scheduled and how acks and positions stay
   monotonic when batches finish out of order is not settled. It may need a decision from DeVaris, and a
   4-round Tier 1 review could become 5-6 (+0.25 to +0.5 each).

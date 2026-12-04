@@ -58,7 +58,7 @@ it as the regression test) builds the real `pipeline.Service` and `connector.Ser
 passes its "no connectors attached" check and takes its mark, then blocks. `Connectors.Create` runs to completion on
 the same pipeline. Delete is released.
 
-```
+```text
 $ go test ./pkg/orchestrator/ -run TestRepro2992 -count=1 -v        # inmemory DB, then Badger v4.9.6
     Connectors.Create while Pipelines.Delete is between check and delete: err=<nil>
     Pipelines.Delete: err=<nil>
@@ -271,13 +271,14 @@ writers and the lock removes it. What a crash can leave is the pre-existing dama
 
 Orphans may already exist in stores written by v0.20 through v0.22, so recovery is part of the fix.
 
-1. **Detect, read-only, at startup.** After `initServices` has finished, which includes `ProvisionService.Init` (it writes, `pkg/conduit/runtime.go:1722`), and before the API serves, one pass finds
-   connectors whose `PipelineID` has no pipeline, processors whose parent pipeline or connector has none, and (the
-   reverse) pipeline or connector lists naming a child that does not exist. The reverse should be impossible given the
-   single transactions above; the scan states it rather than assuming it. No writer is running, so the scan needs no lock
-   and cannot misreport a record that is mid-create. Result: a coded warning per record
-   (`orchestrator.orphaned_record`, with kind, ID, parent ID and suggestion), a gauge
-   `conduit_orphaned_config_records{kind}`, and a finding in `conduit doctor` (which already supports `--json`).
+1. **Detect, read-only, at startup.** After `initServices` has finished, which includes `ProvisionService.Init` (it
+   writes, `pkg/conduit/runtime.go:1722`), and before the API serves, one pass finds connectors whose `PipelineID` has
+   no pipeline, processors whose parent pipeline or connector has none, and (the reverse) pipeline or connector lists
+   naming a child that does not exist. The reverse should be impossible given the single transactions above; the scan
+   states it rather than assuming it. No writer is running, so the scan needs no lock and cannot misreport a record that
+   is mid-create. Result: a coded warning per record (`orchestrator.orphaned_record`, with kind, ID, parent ID and
+   suggestion), a gauge `conduit_orphaned_config_records{kind}`, and a finding in `conduit doctor` (which already
+   supports `--json`).
 2. **Remove through the existing calls.** `Connectors.Delete` and `Processors.Delete` treat "parent not found" as the
    orphan case. They skip only the parent lookup and `RemoveConnector`, which have nothing to act on. **They still run
    the run check.** `IsActive(pipelineID)` and `TryLockForMutation(pipelineID)` key on the ID alone and cost nothing, and
@@ -351,7 +352,8 @@ Backport: not recommended. The fix changes orchestrator behavior and adds an err
   guideline, no log for the normal path.
 - `conduit doctor` finding with `--json`, stable code `orchestrator.orphaned_record`.
 - Runbook `docs/operations/orphaned-config-records.md`: symptom (gauge above zero, or a connector that exists but whose
-  pipeline does not), diagnosis (`doctor`), remediation (delete through the existing call, with `force` if the hook cannot run).
+  pipeline does not), diagnosis (`doctor`), remediation (delete through the existing call, with `force` if the hook
+  cannot run).
 
 ## Test plan
 
@@ -431,14 +433,14 @@ follows 3; 5 follows 4. Target v0.23. The critical path is about 10 agent-days; 
 
 ## Open decisions for DeVaris
 
-1. **Wait or refuse when the pipeline is already being written.** Recommendation, and the reviewer agrees: a bounded wait of 5 seconds, then refuse with
-   `orchestrator.pipeline_config_busy`. The alternative is an immediate refusal, like `TryLockForMutation`. Immediate
-   refusal is simpler and cannot hold a request, but it turns two ordinary near-simultaneous calls from a UI, a CLI
-   and an agent into retry loops the caller has to write. A bounded wait costs a goroutine for at most 5 seconds.
-   The 5 seconds is a constant, not a config key.
-2. **Delete an orphan through the existing calls.** Recommend yes, with the run check kept (see above), hook first, and `force` as designed for
-   `20261118-connector-force-delete-and-orphan-ledger.md`. The alternative is a new `repair` verb, which adds a surface for a
-   case that should shrink to zero.
+1. **Wait or refuse when the pipeline is already being written.** Recommendation, and the reviewer agrees: a bounded
+   wait of 5 seconds, then refuse with `orchestrator.pipeline_config_busy`. The alternative is an immediate refusal,
+   like `TryLockForMutation`. Immediate refusal is simpler and cannot hold a request, but it turns two ordinary
+   near-simultaneous calls from a UI, a CLI and an agent into retry loops the caller has to write. A bounded wait costs
+   a goroutine for at most 5 seconds. The 5 seconds is a constant, not a config key.
+2. **Delete an orphan through the existing calls.** Recommend yes, with the run check kept (see above), hook first, and
+   `force` as designed for `20261118-connector-force-delete-and-orphan-ledger.md`. The alternative is a new `repair`
+   verb, which adds a surface for a case that should shrink to zero.
 3. **Startup with orphans present.** Recommend warn, gauge and `doctor`, and start. The rule is fail-closed where
    continuing could skip, duplicate or change records, which an orphan cannot. If you want the stricter reading, the
    alternative is a refusal to start with a coded error, which turns an inert record into an outage, and needs the

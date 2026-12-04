@@ -10,8 +10,8 @@ alert on. This document specifies:
 - nine engine-owned metrics for how far behind the source is, how much the source system is retaining on Conduit's behalf,
   and whether the number is fresh;
 - where each number comes from. Kafka consumer lag, Postgres slot lag and MySQL binlog lag can only be read by the
-  connector, so this needs one **additive, optional** connector-protocol RPC, `Source.Lag` (module release v0.13.0, a minor bump). Record age is engine-derived and needs
-  no protocol change;
+  connector, so this needs one **additive, optional** connector-protocol RPC, `Source.Lag` (module release v0.13.0, a
+  minor bump). Record age is engine-derived and needs no protocol change;
 - the label set and a hard cardinality bound;
 - exposure in `conduit pipelines inspect`, `--json`, the API and MCP, including **stall reasons**, which carry over from
   #2990 and #3498;
@@ -46,8 +46,8 @@ _Effort estimate_; three of the eight are Tier 2.
   (`conduit-commons/opencdc/metadata.go`). The MySQL connector sets `createdAt` from the binlog event header timestamp
   (`cdc_iterator.go:538` at `conduit-connector-mysql` main). The binlog header timestamp has one-second resolution, so
   MySQL record age is coarse; `source-lag.md` says so.
-- Built-in connectors (Postgres, Kafka) run in the engine process (`pkg/plugin/connector/builtin/registry.go`). MySQL is a
-  standalone plugin, as are all community connectors. Any design that only works in-process fails for MySQL.
+- Built-in connectors (Postgres, Kafka) run in the engine process (`pkg/plugin/connector/builtin/registry.go`). MySQL is
+  a standalone plugin, as are all community connectors. Any design that only works in-process fails for MySQL.
 
 ### What an operator needs
 
@@ -94,7 +94,8 @@ The following are **UNVERIFIED** and are called out where they matter:
    the worst result an alert can get.
 3. Cardinality is bounded by the number of connector instances, not by the data or the source system's shape. No metric
    is labelled by table, topic, partition, slot or consumer group.
-4. The protocol change is additive and optional. An old plugin on a new engine, and a new plugin on an old engine, both work, and so does an in-process connector that does not implement the optional interface.
+4. The protocol change is additive and optional. An old plugin on a new engine, and a new plugin on an old engine, both
+   work, and so does an in-process connector that does not implement the optional interface.
 5. Open source in full. No lag feature, metric, runbook or alert rule is gated, in this document or after it.
 
 ## Decision
@@ -194,10 +195,11 @@ space as `conduit_connector_records_total`, so dashboards join on it.
 | `conduit_source_lag_measured_timestamp_seconds` | Gauge | none | Unix time of the last successful `Source.Lag`. A stale value means the numbers above are stale |
 | `conduit_source_lag_poll_errors_total` | Counter | `reason` in `unsupported`, `timeout`, `error` | Failed polls. `unsupported` is expected for old plugins |
 
-**Cardinality.** Per source connector: 7 single-series gauges plus 3 `retention_state` series plus up to 3 counter series is at most 13
-series. There is no label whose value comes from the data. A test (below) enumerates every family registered by the new
-code and fails if a label name outside the table appears or a label value set is unbounded. For 500 source connectors in
-one engine the worst case is 6,500 series, which is small next to the per-record histograms already exported.
+**Cardinality.** Per source connector: 7 single-series gauges plus 3 `retention_state` series plus up to 3 counter
+series is at most 13 series. There is no label whose value comes from the data. A test (below) enumerates every family
+registered by the new code and fails if a label name outside the table appears or a label value set is unbounded. For
+500 source connectors in one engine the worst case is 6,500 series, which is small next to the per-record histograms
+already exported.
 
 **What each connector reports.**
 
@@ -215,11 +217,12 @@ string maps to `unspecified`, which the engine exports as absent, and the raw st
 
 There is no cheap source-side "timestamp of the head" for Postgres or MySQL. The engine-derived
 `conduit_source_record_age_seconds` is `now - createdAt` of the last record read, which equals the time lag only while
-records are flowing. At idle it grows without bound although nothing is behind. Rather than export a number that is wrong
-half the time under the name "lag", the doc exports it as **record age**, pairs it with `last_read_timestamp_seconds`,
-and tells the runbook to alert on `lag_bytes` or `lag_records` first. `conduit_source_lag_seconds` is exported only when a
-connector reports it, which today means Kafka at the head (`0`) and nothing else. This is a deliberate narrowing: the
-alternative is a metric whose first operator-visible behaviour is a false page on every quiet table.
+records are flowing. At idle it grows without bound although nothing is behind. Rather than export a number that is
+wrong half the time under the name "lag", the doc exports it as **record age**, pairs it with
+`last_read_timestamp_seconds`, and tells the runbook to alert on `lag_bytes` or `lag_records` first.
+`conduit_source_lag_seconds` is exported only when a connector reports it, which today means Kafka at the head (`0`) and
+nothing else. This is a deliberate narrowing: the alternative is a metric whose first operator-visible behaviour is a
+false page on every quiet table.
 
 The idle false positive is not only a time-lag problem. The verified Postgres row above shows `lag_bytes` of 1.6 MB
 immediately after the slot was advanced to the head, because unrelated writes moved the head. The Postgres runbook
@@ -394,13 +397,16 @@ runbook for them. An engine with every poll failing for 5 minutes should alert o
 
 Tier 1 PRs follow the baseline in CLAUDE.md: unit, integration, race detector, lint, guard marks.
 
-1. **Protocol (PR 1):** generated-code diff reviewed; `pconnector.SourcePlugin` is unchanged (a compile test builds a minimal old-style implementer against the new module); `SourceLagger` is a separate interface; a compatibility test where a v3 plugin built from the previous
-   release serves `Source` without `Lag` and the new engine client gets `UNIMPLEMENTED`; and the reverse (new plugin, old
-   engine client) never calls. Fuzz the `Lag.Response` decoder with the repo's native fuzzing (a parser at a protocol
-   boundary).
-2. **SDK and in-process path (PR 2, and PR 3 for the engine side):** a built-in connector that does not implement `SourceLagger` compiles and reports `unsupported`; a test lists every wrapper of a source plugin and asserts the assertion passes through each, with a mutant that drops one; acceptance-suite cases: connector without `Lag` passes unchanged; with `Lag`, absent fields stay absent
-   through the server (property test with `rapid`: any subset of fields set round-trips as that subset); `scopes` over 20
-   is truncated; a deadline is honoured.
+1. **Protocol (PR 1):** generated-code diff reviewed; `pconnector.SourcePlugin` is unchanged (a compile test builds a
+   minimal old-style implementer against the new module); `SourceLagger` is a separate interface; a compatibility test
+   where a v3 plugin built from the previous release serves `Source` without `Lag` and the new engine client gets
+   `UNIMPLEMENTED`; and the reverse (new plugin, old engine client) never calls. Fuzz the `Lag.Response` decoder with
+   the repo's native fuzzing (a parser at a protocol boundary).
+2. **SDK and in-process path (PR 2, and PR 3 for the engine side):** a built-in connector that does not implement
+   `SourceLagger` compiles and reports `unsupported`; a test lists every wrapper of a source plugin and asserts the
+   assertion passes through each, with a mutant that drops one; acceptance-suite cases: connector without `Lag` passes
+   unchanged; with `Lag`, absent fields stay absent through the server (property test with `rapid`: any subset of fields
+   set round-trips as that subset); `scopes` over 20 is truncated; a deadline is honoured.
 3. **Engine (PR 3):**
    - `TestLagAbsentIsNeverZero`, with the guard mutated by `tools/guardmut`.
    - A cardinality test that registers every new family and asserts the label names and bounded value sets in the table.
