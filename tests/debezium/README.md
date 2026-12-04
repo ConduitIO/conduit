@@ -184,7 +184,7 @@ every subject the pipeline registered.
 | variant | workload | asserts |
 | --- | --- | --- |
 | `main` (default) | the committed workload without its two `pg_logical_emit_message` calls | the streaming events equal the golden |
-| `messages-refused` | the full workload, `debezium.skipLogicalMessages` off | the pipeline stops with `debezium.logical_message_unsupported` naming the prefix and the LSN, and writes nothing after the message |
+| `messages-refused` | the full workload, `debezium.skipLogicalMessages` off | the source fails with `debezium.logical_message_unsupported` naming the prefix and the LSN; the pipeline leaves `RUNNING` and sits in `RECOVERING` (the engine retries a source error; it is not stopped and not degraded), and nothing is written after the message |
 | `messages-skipped` | the full workload, `debezium.skipLogicalMessages: "true"` | both messages are logged as skipped and counted (`skipped_total` 2), the pipeline keeps running, and the rest equals the golden |
 
 The source cannot write logical decoding messages yet (planned 6b) and fails closed on them, so `main` does not send

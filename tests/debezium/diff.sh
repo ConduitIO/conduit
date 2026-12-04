@@ -8,9 +8,11 @@
 #                     (the source cannot write them yet, planned 6b); the
 #                     streaming events must match the golden.
 #   messages-refused  the full workload, debezium.skipLogicalMessages off: the
-#                     pipeline must stop with debezium.logical_message_unsupported
-#                     naming the message prefix and its LSN, and must not write
-#                     anything after the message.
+#                     pipeline must fail with debezium.logical_message_unsupported
+#                     naming the message prefix and its LSN, leave RUNNING (the
+#                     engine treats a source error as recoverable, so the
+#                     terminal state today is RECOVERING, not stopped or
+#                     degraded), and must not write anything after the message.
 #   messages-skipped  the full workload with debezium.skipLogicalMessages on:
 #                     both messages must be logged as skipped and counted, the
 #                     pipeline must keep running, and the rest of the output
@@ -205,9 +207,11 @@ else
 fi
 
 if [[ $variant == messages-refused ]]; then
-  # The pipeline must stop at the first message with the coded error naming the
-  # prefix and the LSN, and nothing after it may be written (the sentinel is the
-  # last statement of the workload, after both messages).
+  # The source must fail at the first message with the coded error naming the
+  # prefix and the LSN. The pipeline does not stop: the engine retries a source
+  # error, so it sits in RECOVERING (not degraded; that needs the code on the
+  # engine's fatal list). Nothing after the message may be written (the sentinel
+  # is the last statement of the workload, after both messages).
   deadline=$((SECONDS + 60))
   until grep -Eq 'debezium\.logical_message_unsupported.*prefix [^a-z]*golden[^a-z]* at LSN [0-9A-F]+/[0-9A-F]+' "$work/conduit.log"; do
     if (( SECONDS > deadline )); then echo "no debezium.logical_message_unsupported error naming the prefix and LSN in the log" >&2; exit 1; fi
