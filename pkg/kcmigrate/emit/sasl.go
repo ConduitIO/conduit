@@ -27,6 +27,7 @@ const (
 	settingSASLUsername  = "saslUsername"
 	settingSASLPassword  = "saslPassword"
 	tlsOn                = "true"
+	tlsOff               = "false"
 	protocolSSL          = "SSL"
 	protocolSASLSSL      = "SASL_SSL"
 )

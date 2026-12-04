@@ -50,7 +50,7 @@ type KafkaConnectFlags struct {
 	Format     string   `long:"format" usage:"input format instead of detection: properties, json or rest-export"`
 	Strict     bool     `long:"strict" usage:"also fail (exit 2) on approximated entries and accepted gaps"`
 	AcceptGaps bool     `long:"accept-gaps" usage:"do not fail on blocking entries; record them in the report's acceptedGaps"`
-	AcceptCode []string `long:"accept-gap-code" usage:"with --accept-gaps, also accept the note with this code (repeatable); kc.output_shape_differs needs it, because --accept-gaps alone does not accept a note that reports silent data coercion"`
+	AcceptCode []string `long:"accept-gap-code" usage:"with --accept-gaps, also accept the note with this code (repeatable); a note that reports a silent change of stored data needs it (kc.output_shape_differs for Debezium MySQL; kc.default_differs and kc.delivery_semantics_differ for the JDBC sink), because --accept-gaps alone does not accept it"`
 	Verbose    bool     `long:"verbose" usage:"also list keys that were translated with no remark"`
 	Quiet      bool     `long:"quiet" short:"q" usage:"print only findings and the summary"`
 	NoColor    bool     `long:"no-color" usage:"disable colored/glyph output even on a color-capable terminal"`
@@ -240,7 +240,7 @@ func (c *KafkaConnectCommand) renderNextStep(b *strings.Builder, rep *kcmigrate.
 	case rep.Summary.Blocking > 0 && !c.flags.AcceptGaps:
 		fmt.Fprintln(b, "Fix the ✗ items above, then re-run.")
 	case c.flags.AcceptGaps && namedAcceptanceMissing(rep, c.flags.AcceptCode):
-		fmt.Fprintln(b, "--accept-gaps does not accept a note that reports silent data coercion; accept it by code with --accept-gap-code (see the ✗ notes above).")
+		fmt.Fprintln(b, "--accept-gaps does not accept a note that reports a silent change of stored data; accept it by code with --accept-gap-code (see the ✗ notes above).")
 	default:
 		fmt.Fprintln(b, "--strict: the ⚠ items above and any accepted gaps fail the run.")
 	}

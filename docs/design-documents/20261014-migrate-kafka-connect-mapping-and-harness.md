@@ -601,6 +601,46 @@ worker sets them (resolved 2026-10-20, #3089: the `sink-consumer-defaults` finis
 Notes: `kc.default_differs` (blocking, absent `delete.enabled`): "Kafka Connect ignored delete records; Conduit
 deletes the row".
 
+As built (added 2026-12-04, `rules/data/jdbc-sink.yaml`, written against the Confluent JDBC sink 10.9.9 docs
+fetched 2026-12-03 and the destinations at `go.mod` versions; the drift amendments above are folded in and the
+fetched docs correct four rows):
+
+- **Destination.** The scheme of `connection.url` selects `builtin:postgres` (`url`) or `mysql` (`dsn`). Only
+  host, port, database, user, password and the TLS parameter are translated; any other URL parameter, several
+  hosts, or another database makes `connection.url` blocking with `kc.key_unsupported` (not
+  `kc.connector_class_unsupported`: the class is known and a pipeline is still written, stopped). A password in
+  the URL query is a variable. For `mysql` the `tls` parameter of the `dsn` is a variable unless the URL says
+  `sslMode=DISABLED` or `useSSL=false`, as for Debezium MySQL.
+- **`delete.enabled` (corrects the table).** Kafka Connect with `delete.enabled=false` does not ignore a tombstone:
+  it fails the task (Confluent docs, "Delete mode"). The Kafka source emits every record as a create, and a
+  tombstone arrives as a create with an empty payload, which the `postgres` destination rejects with
+  `postgres.destination.payload_empty` (read from `conduit-connector-postgres` v0.24.1 and
+  `conduit-connector-kafka` v0.18.0 in the module cache, not run against a server). So `delete.enabled=true` is
+  not "translated": Kafka Connect deletes the row, the pipeline stops at the tombstone, and with a dead-letter
+  queue the tombstone goes to the queue and the row stays. The `mysql` destination's handling of that record is
+  UNVERIFIED. Both outcomes are blocking connector-level notes that `--accept-gaps` does not accept on its own:
+  `kc.default_differs` (absent or `false`, rule `jdbc-sink/delete-not-enabled`) and
+  `kc.delivery_semantics_differ` (`true`, rule `jdbc-sink/delete-enabled`). The `mysql` notes name the refusal of
+  a delete on a table with no primary key (`mysql.destination.delete_without_primary_key`).
+- **`table.name.format` (corrects drift item 3).** Kafka Connect splits an unquoted `${topic}` on `.` into
+  catalog, schema and table, and a quoted `"${topic}"` keeps the topic as one table name (docs, "Table
+  parsing"). `postgres`: translated to the `table` template only when no literal `topics` entry has a dot, or the
+  placeholder is quoted; otherwise blocking, and `topics.regex` is blocking. An absent key is `${topic}`, so the
+  same rule produces the blocking note `jdbc-sink/table-name` (`kc.default_differs`). `mysql` takes no table
+  setting: a dotted topic and any format other than `${topic}` block.
+- **`pk.mode`.** `none` (or absent, the Kafka Connect default) is the blocking, named note
+  `jdbc-sink/pk-mode-none` (`kc.default_differs`): rows Kafka Connect appended are overwritten on a repeated key.
+- **`insert.mode=upsert` (drift item 11).** Fail-closed interim for `conduit-connector-postgres#386`: a blocking,
+  named note `jdbc-sink/upsert-key-change` (`kc.delivery_semantics_differ`), with the entry itself approximated.
+  Whether Kafka Connect leaves the old row on a key change is UNVERIFIED. With `builtin:kafka` as the source every
+  record is a create, so the case needs a topic that carries a key change as a plain record; the maintainer decides
+  whether to fix #386 instead and lift the note.
+- **Retries.** As drift item 4. `--accept-gap-code` is per code, so `kc.default_differs` accepts every named note of
+  that code on the connector.
+- Still UNVERIFIED against upstream: `date.calendar.system`, `string.output.value.column.name`, `trim.sensitive.log`,
+  `replace.null.with.default` and `timestamp.fields.list` (in the table, not on the fetched page), and how the
+  `mysql` destination splits a dotted collection.
+
 #### S3 sink
 
 `io.confluent.connect.s3.S3SinkConnector` to `builtin:kafka` source and `builtin:s3` destination. Every S3

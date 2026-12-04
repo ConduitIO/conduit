@@ -72,7 +72,14 @@ var kinds = map[string]Kind{
 	KindMySQLTopic:    mysqlTopic,
 	KindPGTables:      pgTables,
 	KindBlockSinks:    blockSinks,
-	KindSMT:           func(*Plan, *rules.Decision) error { return nil },
+
+	KindJDBCURL:        jdbcURL,
+	KindJDBCLogin:      jdbcLogin,
+	KindJDBCDialect:    jdbcDialectCheck,
+	KindJDBCTable:      jdbcTable,
+	KindJDBCPKMode:     jdbcPKMode,
+	KindJDBCInsertMode: jdbcInsertMode,
+	KindSMT:            func(*Plan, *rules.Decision) error { return nil },
 }
 
 // Kinds returns the registered kind names, sorted. A test checks that every

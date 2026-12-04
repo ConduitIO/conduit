@@ -291,16 +291,19 @@ func migrateConnector(cl rules.Classified, state string, workerDs []rules.Decisi
 	if err != nil {
 		return run, err
 	}
-	applied, err := emit.ApplyAll(plan, cl.Decisions, workerDs)
-	if err != nil {
-		return run, err
-	}
-	run.workerEntries = applied
+	// Before the keys are applied, so a kind that depends on other keys (the
+	// JDBC sink's table.name.format reads topics and connection.url) sees the
+	// whole config whatever order the input lists them in.
 	kvs := make([]kcmigrate.KV, 0, len(cl.Decisions))
 	for _, d := range cl.Decisions {
 		kvs = append(kvs, d.KV)
 	}
 	plan.SetConfig(kvs)
+	applied, err := emit.ApplyAll(plan, cl.Decisions, workerDs)
+	if err != nil {
+		return run, err
+	}
+	run.workerEntries = applied
 	finished, err := emit.Finish(plan, cl.Rules.Finish)
 	if err != nil {
 		return run, err
@@ -325,7 +328,7 @@ func migrateConnector(cl rules.Classified, state string, workerDs []rules.Decisi
 	// From the input, not the plan: a literal in a key that ends up unused
 	// (overridden, an unused fallback cluster) is still in the input file.
 	// A worker literal the pipeline uses is noted here too.
-	literal := hasLiteralSecret(cl.Decisions)
+	literal := hasLiteralSecret(cl.Decisions) || plan.SawLiteralSecret()
 	for _, s := range plan.Secrets() {
 		literal = literal || s.Literal
 	}
@@ -484,7 +487,16 @@ func checkName(c kcmigrate.Connector, seen map[string]string) error {
 // same code, such as the Debezium Postgres one, stay under --accept-gaps
 // alone; widening this list is a behavior change per family. It is a Go
 // table, not rule data, so the report's JSON shape is unchanged.
-var NamedAcceptanceRules = []string{"debezium-mysql/notes/kc.output_shape_differs"}
+var NamedAcceptanceRules = []string{
+	"debezium-mysql/notes/kc.output_shape_differs",
+	// JDBC sink: each of these says a stored row silently differs from what
+	// Kafka Connect left, or that a delete or key change does not do what it
+	// did (invariant 6). The rule is the finisher's, see emit.FinishJDBCSink.
+	emit.FinishJDBCSink + "/delete-not-enabled",
+	emit.FinishJDBCSink + "/delete-enabled",
+	emit.FinishJDBCSink + "/pk-mode-none",
+	emit.FinishJDBCSink + "/upsert-key-change",
+}
 
 // NeedsNamedAcceptance reports whether --accept-gaps alone does not accept n.
 func NeedsNamedAcceptance(n kcmigrate.Note) bool {

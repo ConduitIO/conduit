@@ -1,6 +1,6 @@
 # Cutting a Kafka Connect sink over to Conduit
 
-`conduit migrate kafka-connect` turns a sink connector (the S3 sink today) into a pipeline whose
+`conduit migrate kafka-connect` turns a sink connector (the S3 sink and the JDBC sink today) into a pipeline whose
 `builtin:kafka` source reads in the consumer group Kafka Connect used for the sink, so the pipeline
 resumes from the offsets the sink committed. This page is the cutover procedure and what goes wrong
 when it is skipped. The report carries the same warning as the note `kc.consumer_group_shared`.

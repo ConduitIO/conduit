@@ -30,6 +30,7 @@ import (
 	"bytes"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
@@ -48,22 +49,27 @@ type Plan struct {
 	// ID is the pipeline id, the connector name.
 	ID string
 	// File is the pipeline file path relative to the output directory.
-	File        string
-	connectors  []connectorDef
-	dlq         *dlqDef
-	stopped     bool              // a key requires the pipeline stopped
-	scope       string            // rules.ScopeSource or rules.ScopeSink: which client Kafka Connect runs
-	owner       map[string]owner  // config path -> origin, key and layer that set it
-	superseded  map[keyRef]string // origin and key -> the higher-layer key that replaced its value
-	origin      string            // origin of the action being applied
-	layer       int               // layer of the action being applied
-	config      map[string]string // the connector's values, for finishers
-	pgURL       map[string]string // Postgres connection URL parts, assembled by the pg-url finisher
-	mysql       *mysqlState       // what the MySQL kinds recorded, for the mysql-pipeline finisher
-	secrets     []Secret
-	envs        *EnvNames
-	sinkBlocked map[string]bool   // worker keys the block-sinks kind blocked on this pipeline
-	protocol    map[keyRef]string // upper-cased security.protocol value each tls-from-protocol key wrote
+	File       string
+	connectors []connectorDef
+	dlq        *dlqDef
+	stopped    bool              // a key requires the pipeline stopped
+	scope      string            // rules.ScopeSource or rules.ScopeSink: which client Kafka Connect runs
+	owner      map[string]owner  // config path -> origin, key and layer that set it
+	superseded map[keyRef]string // origin and key -> the higher-layer key that replaced its value
+	origin     string            // origin of the action being applied
+	layer      int               // layer of the action being applied
+	config     map[string]string // the connector's values, for finishers
+	pgURL      map[string]string // Postgres connection URL parts, assembled by the pg-url finisher
+	mysql      *mysqlState       // what the MySQL kinds recorded, for the mysql-pipeline finisher
+	jdbc       *jdbcState        // what the JDBC sink kinds recorded, for the jdbc-sink finisher
+	// literalSecret: a kind saw a literal secret inside a value that is not a
+	// secret key (a password in a JDBC URL), see SawLiteralSecret.
+	literalSecret bool
+	altDest       []string // the destination plugins a file may choose between, when it emits several
+	secrets       []Secret
+	envs          *EnvNames
+	sinkBlocked   map[string]bool   // worker keys the block-sinks kind blocked on this pipeline
+	protocol      map[keyRef]string // upper-cased security.protocol value each tls-from-protocol key wrote
 }
 
 // Secret is an environment variable a pipeline references instead of a
@@ -242,9 +248,20 @@ func NewPlan(name, scope string, emits []rules.Emit, envs *EnvNames) (*Plan, err
 		for _, e := range emits {
 			if e.Role == side {
 				if plugin != "" {
-					return nil, cerrors.Errorf("rule file emits two %s plugins", side)
+					// Only a destination may be chosen between (the JDBC
+					// sink's postgres and mysql, by the scheme of
+					// connection.url); the first one emitted is the default,
+					// and a kind switches it with useDestination.
+					if side != SideDestination {
+						return nil, cerrors.Errorf("rule file emits two %s plugins", side)
+					}
+					p.altDest = append(p.altDest, e.Plugin)
+					continue
 				}
 				plugin = e.Plugin
+				if side == SideDestination {
+					p.altDest = []string{e.Plugin}
+				}
 			}
 		}
 		if plugin == "" {
@@ -253,6 +270,23 @@ func NewPlan(name, scope string, emits []rules.Emit, envs *EnvNames) (*Plan, err
 		p.connectors = append(p.connectors, connectorDef{ID: side, Type: side, Plugin: plugin})
 	}
 	return p, nil
+}
+
+// SawLiteralSecret reports whether a kind found a literal secret inside the
+// value of a key whose name does not mark it secret (a password in the query
+// of connection.url). The input file itself holds it, so the run adds the
+// kc.secret_plaintext note.
+func (p *Plan) SawLiteralSecret() bool { return p.literalSecret }
+
+// useDestination switches the destination to plugin, one of the plugins the
+// rule file emits for it. A plugin the file does not emit is a bug in the rule
+// data or the kind.
+func (p *Plan) useDestination(plugin string) error {
+	if !slices.Contains(p.altDest, plugin) {
+		return cerrors.Errorf("rule file does not emit %s as the destination", plugin)
+	}
+	p.connector(SideDestination).Plugin = plugin
+	return nil
 }
 
 // Plugin returns the plugin of side.
