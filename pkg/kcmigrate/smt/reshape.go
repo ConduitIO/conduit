@@ -227,7 +227,7 @@ func translateReplaceField(c *Chain, t *SMT) (Result, error) {
 				fields[i] = img + "." + f
 				res.Writes = append(res.Writes, Path(fields[i]))
 			}
-			p := Processor{Plugin: "field.exclude", Settings: map[string]string{"fields": strings.Join(fields, ",")}, From: []string{optExclude}, Reshapes: SideValue}
+			p := Processor{Plugin: pluginFieldExclude, Settings: map[string]string{settingFields: strings.Join(fields, ",")}, From: []string{optExclude}, Reshapes: SideValue}
 			if img == AfterImage {
 				p.Condition = NilGuard(SideValue) // Kafka Connect passes a null value through
 			}

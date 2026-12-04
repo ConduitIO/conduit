@@ -15,6 +15,9 @@ with a Kafka Connect oracle case that it diffs clean against.
 | `HasHeaderKey` | a condition on the `kafka.header.<name>` metadata the Kafka source writes | S3 sink | a source chain, mirror mode, a header name that is not printable ASCII |
 | `RegexRouter` | the Kafka destination's `topic` template | Debezium Postgres | the regex or replacement is outside the Java/Go subset, the topic is unknown, or the destination has no topic setting (the S3 destination has none) |
 | `ReplaceField` (`exclude`, `renames`) | `field.exclude` of each field on `.Payload.After` (skipping a delete) and on `.Payload.Before` (only when there is one), and one `field.rename` per mapping on each image. A record that already has a rename target fails, as Kafka Connect fails it | Debezium Postgres, after an unwrap | `include` (v0.23), `ReplaceField$Key`, renames that swap, chain, repeat or rename a field to itself, a name that is also in `exclude`, a name with a dot or a space, `replace.null.with.default` unset or `true`, a schema-carrying value converter, or no unwrap before it (the value would be the Debezium envelope) |
+| `HoistField$Value` | `field.hoist` on `.Payload.After` (a delete's nil after-image is wrapped, as Kafka Connect wraps a null) and on `.Payload.Before` (only when there is one). Cannot fail a record | Debezium Postgres, after an unwrap | `HoistField$Key`, a field name that is not letters, digits and underscores, a schema-carrying value converter, a sink or mirror chain (the value is bytes), or no unwrap before it |
+| `InsertField$Value` (`static.field` with `static.value`, or `topic.field`) | a string `field.set` on `.Payload.After` (skipping a delete) and on `.Payload.Before` (only an existing image that lacks the field), after an `error` processor that fails a record that already has the field, as Kafka Connect throws on the duplicate. **Can fail a record** (see below) | Debezium Postgres, after an unwrap | `replace.null.with.default` unset or `true`, `partition.field`, `offset.field`, `timestamp.field` (v0.23), `static.field` with `topic.field` in one transform, an empty `static.value`, `InsertField$Key`, a name that is not letters, digits and underscores, an undefined topic, a schema-carrying value converter, or no unwrap before it |
+| `ValueToKey` | an `error` processor on a nil after-image, `field.exclude` of `.Key`, then one `field.set` with `from` per field. **Can fail a record, deletes included** (see below) | Debezium Postgres, after an unwrap | `replace.null.with.default` unset or `true`, a field listed twice, a name that is not letters, digits and underscores, a schema-carrying key or value converter, or no unwrap before it |
 | `ExtractNewRecordState` | nothing: the Conduit Postgres source already emits the row, and a delete's after-image is nil as Kafka Connect's value is null | Debezium Postgres | `replace.null.with.default` unset or `true`, any `delete.tombstone.handling.mode` but `tombstone`, `add.fields`, `add.headers`, `route.by.field`, `drop.fields.*`, a predicate on it, a schema-carrying value converter, a sink chain (the value is bytes) |
 | `ExtractField$Value` (`field=after`) | nothing, for the same reason | Debezium Postgres, as the first unwrap | every other field (a column is a scalar), `replace.null.with.default` unset or `true`, `ExtractField$Key`, a second unwrap point |
 | `Flatten` | nothing | none | always: on a Debezium source Kafka Connect writes a column's default where Conduit writes NULL, and on a sink chain the value is bytes |
@@ -23,6 +26,16 @@ with a Kafka Connect oracle case that it diffs clean against.
 The Debezium Postgres topic is known only when `table.include.list` lists tables of one schema, `topic.prefix` is a plain
 name, and `topic.delimiter` and `topic.naming.strategy` are not set. A chain that reads the topic then starts with an
 error processor, `smt-topic-guard`.
+
+### Translations that can fail a record
+
+`InsertField` (a record that already has the field), `ValueToKey` (a null value, which every delete is after the
+unwrap; a record that lacks a listed field) and the topic guard fail the record, as Kafka Connect fails it (its task
+stops). Nothing is lost and nothing is written downstream (invariants 1 and 3). Until the engine treats these errors as
+fatal (drift check A4), the default dead-letter queue (window 1, threshold 0) retries the same record without end, so
+the pipeline stalls on it instead of halting with the error. Set `pipelines.error-recovery.max-same-record-retries` to
+bound the retries, or keep the chain on Kafka Connect if the table has deletes (`ValueToKey`) or a column of the same
+name (`InsertField`).
 
 ### `smt-topic-guard` fails a record
 

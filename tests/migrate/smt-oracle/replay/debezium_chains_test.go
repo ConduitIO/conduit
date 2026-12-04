@@ -37,8 +37,13 @@ import (
 // debeziumErrors pairs the Kafka Connect failures of a Debezium chain with
 // the Conduit error the translation fails the record with.
 var debeziumErrors = []ErrorMatch{
-	// ReplaceField onto an existing field: a duplicate field, or the reverse
-	// lookup of the target finding no source.
+	// ValueToKey: a record that lacks a listed field (field.set from), and a
+	// null value (the error processor on a nil after-image). They come first:
+	// the entries below match a DataException on its class alone.
+	{KCClass: "DataException", KCMessage: "Field does not exist", Conduit: "does not exist in this record"},
+	{KCClass: "DataException", KCMessage: "Only Struct objects supported", Conduit: "the value is null"},
+	// ReplaceField and InsertField onto an existing field: a duplicate field,
+	// or the reverse lookup of the target finding no source.
 	{KCClass: "DataException", Conduit: "is already a field of the record"},
 	{KCClass: "SchemaBuilderException", KCMessage: "field name duplication", Conduit: "is already a field of the record"},
 }
@@ -106,6 +111,7 @@ func diffDebezium(t *testing.T, suiteName, run string, rc replayedChain, recs []
 			t.Fatal(err)
 		}
 		opts := PostgresOptions(p.Table)
+		opts.Wrapper = hoistedUnder(ir)
 		opts.ErrorMatch = debeziumErrors
 		ds, err := Compare(kc, cd, opts)
 		if err != nil {
@@ -166,6 +172,17 @@ func TestTranslators_DebeziumChains(t *testing.T) {
 			}
 		})
 	}
+}
+
+// hoistedUnder returns the field a run's last HoistField$Value wraps the row
+// in, or "" (Options.Wrapper).
+func hoistedUnder(run smtoracle.InputRun) (name string) {
+	for _, tr := range run.Chain {
+		if strings.HasPrefix(tr.Type, "HoistField$Value") {
+			name = tr.Config["field"]
+		}
+	}
+	return name
 }
 
 // excluded returns the fields a run's ReplaceField excludes, and renamed its

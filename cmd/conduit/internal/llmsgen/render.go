@@ -260,7 +260,7 @@ func renderLLMSTxt(d generatedData) string {
 	b.WriteString("- [Transform chains migrate does not translate](https://github.com/ConduitIO/conduit/blob/main/docs/operations/kafka-connect-smt-refusals.md): " +
 		"`conduit migrate kafka-connect` translates a transform chain all or nothing, and only transforms it reproduces exactly: " +
 		"`Filter`, `TopicNameMatches` (Debezium Postgres, S3 sink), `HasHeaderKey` (S3 sink), `RegexRouter` (Debezium Postgres), " +
-		"and on Debezium Postgres `ExtractNewRecordState` (default mode), `ExtractField` of `after` and `ReplaceField` exclude and rename after the unwrap; " +
+		"and on Debezium Postgres `ExtractNewRecordState` (default mode), `ExtractField` of `after`, `ReplaceField` exclude and rename, `HoistField`, `InsertField` (static field or topic) and `ValueToKey` after the unwrap; " +
 		"`RecordIsTombstone`, `Flatten` and every other transform are refused. A chain it cannot translate exactly is blocking " +
 		"(`kc.smt_unsupported`, `kc.smt_class_unverified`, `kc.smt_debezium_output`), or translates while a converter may write a " +
 		"column default where Conduit writes NULL (`kc.smt_converter_default`). `--accept-gaps` alone accepts none of them, because " +

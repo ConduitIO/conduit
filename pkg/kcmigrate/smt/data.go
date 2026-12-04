@@ -112,18 +112,6 @@ type refusalGroup struct {
 
 var refusalGroups = []refusalGroup{
 	{
-		refusal: Refusal{
-			Code:   kcmigrate.CodeSMTUnsupported.Reason(),
-			Reason: "This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it.",
-			Fix:    "Keep this connector on Kafka Connect until a migrate release translates it (SMT compatibility pack, #2960), or replace it by hand with the equivalent processor and remove it from the Kafka Connect config.",
-		},
-		classes: []string{
-			"org.apache.kafka.connect.transforms.HoistField",
-			"org.apache.kafka.connect.transforms.InsertField",
-			"org.apache.kafka.connect.transforms.ValueToKey",
-		},
-	},
-	{
 		// Drift check A1: the oracle shows what Flatten does on a defaulted
 		// nullable column of a Debezium source, so no later PR changes this
 		// without a new oracle result.

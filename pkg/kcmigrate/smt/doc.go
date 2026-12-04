@@ -38,7 +38,9 @@
 //     are registered by class without the $Key/$Value suffix. [Builtin] has
 //     Filter, RegexRouter, ReplaceField (exclude and rename after an unwrap),
 //     ExtractNewRecordState (the default mode, no option set), ExtractField
-//     (field=after only), TopicNameMatches, HasHeaderKey and
+//     (field=after only), HoistField$Value, InsertField$Value (one static
+//     field or the topic) and ValueToKey (all three after an unwrap),
+//     TopicNameMatches, HasHeaderKey and
 //     RecordIsTombstone (which refuses): a translator ships with the Kafka
 //     Connect oracle output that proves it exact
 //     (tests/migrate/smt-oracle/replay/translators_test.go fails when a chain
@@ -98,6 +100,14 @@
 //     (decision 19) and is refused when the value converter carries a schema.
 //     Flatten is refused on every class: the oracle shows Kafka Connect writing
 //     a column's default where Conduit writes NULL.
+//   - Processors that can fail a record: InsertField (a record that already
+//     has the field, as Kafka Connect throws on the duplicate: an error
+//     processor), ValueToKey (a null value, an error processor; a missing
+//     field, field.set from) and the topic guard. HoistField cannot fail a
+//     record. Kafka Connect stops its task on the same records; until the
+//     engine-fatal codes of drift check A4 land, the default dead-letter
+//     queue retries such a record without end, so these translators must not
+//     reach a release before A4.
 //   - Both images: ReplaceField is emitted for .Payload.After and for
 //     .Payload.Before. An exclude from After alone fails every update since
 //     processor-sdk v0.10.0 (ErrFieldNotInSchema). The Before copy is always
