@@ -254,9 +254,10 @@ func renderLLMSTxt(d generatedData) string {
 		"MCP: `kc_lint`, `kc_diff` (config diff only).\n")
 	b.WriteString("- [Transform chains migrate does not translate](https://github.com/ConduitIO/conduit/blob/main/docs/operations/kafka-connect-smt-refusals.md): " +
 		"`conduit migrate kafka-connect` translates a transform chain all or nothing. A chain it cannot translate exactly is blocking " +
-		"(`kc.smt_unsupported`), and `--accept-gaps` alone does not accept it, because the pipeline would run without the chain " +
-		"(a dropped `ReplaceField` exclude delivers a column Kafka Connect removed). Accept it by code with " +
-		"`--accept-gap-code kc.smt_unsupported`; the MCP tool `kc_migrate` exposes neither flag.\n\n")
+		"(`kc.smt_unsupported`, `kc.smt_class_unverified`, `kc.smt_debezium_output`), or translates while a converter may write a " +
+		"column default where Conduit writes NULL (`kc.smt_converter_default`). `--accept-gaps` alone accepts none of them, because " +
+		"the pipeline would run without the chain (a dropped `ReplaceField` exclude delivers a column Kafka Connect removed). " +
+		"Accept each by code with `--accept-gap-code <code>`; the MCP tool `kc_migrate` exposes neither flag.\n\n")
 
 	// Static, like Deployment: the suite lives in conduit-connector-sdk, not in
 	// this module, so there is nothing here to derive it from.

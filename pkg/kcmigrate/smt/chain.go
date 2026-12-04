@@ -69,9 +69,37 @@ type Env struct {
 	// for the new shape, and Conduit would register one with widened types.
 	KeySchema, ValueSchema bool
 	// DebeziumOutput is true when the pipeline writes Debezium-compatible
-	// output (decision 5: SMTs that reshape the envelope are refused then).
+	// output (decision 5: SMTs that reshape the envelope are refused then,
+	// and so is every SMT that changes the key, the value or the topic: the
+	// encoder works from the source's schema, kc.smt_debezium_output).
 	DebeziumOutput bool
+	// Supported is true only for a connector class whose Kafka Connect
+	// reference behaviour is verified: the Postgres source, the Kafka sink
+	// and the Kafka mirror source. It is a default deny: on any other class
+	// every SMT is refused, including those that reshape nothing, because
+	// even a Filter or a predicate rests on premises about the records (for
+	// one, that no tombstones are emitted before an unwrap) that are
+	// verified for those classes only (kc.smt_class_unverified).
+	Supported bool
+	// ConverterDefault is set when a key or value converter may write a
+	// column's schema default in place of NULL on a chain that reads a
+	// Debezium source. An SMT chain that is exact per SMT still hands the
+	// consumer a default where Conduit writes NULL, so a translated chain
+	// then carries a blocking kc.smt_converter_default entry.
+	ConverterDefault ConverterDefault
 }
+
+// ConverterDefault says that, and how, a converter may write a default where
+// Conduit writes NULL. The zero value means the converters keep NULL.
+type ConverterDefault struct {
+	// Found says which side and setting, for the report's reason.
+	Found string
+	// Fix is the setting that keeps NULL, for the report's fix.
+	Fix string
+}
+
+// set reports whether a converter may write a default.
+func (c ConverterDefault) set() bool { return c.Found != "" }
 
 // Shape is what a record side is known to hold.
 type Shape string
@@ -506,6 +534,16 @@ func (a *applier) prepare(l *link) (*SMT, error) {
 }
 
 func (a *applier) translate(l *link) error {
+	// Default deny (drift check A3): a class whose Env is not Supported has no
+	// verified reference behaviour, so every SMT is refused, a Filter and a
+	// predicate too. It runs before prepare so that no structural or predicate
+	// refusal, which carries kc.smt_unsupported, pre-empts it: naming
+	// kc.smt_class_unverified must be enough to accept the chain. No
+	// translator is consulted.
+	if !a.env.Supported {
+		a.refuseUnverified(l)
+		return nil
+	}
 	t, err := a.prepare(l)
 	if t == nil || err != nil {
 		return err
@@ -549,6 +587,14 @@ func (a *applier) translate(l *link) error {
 		}, l.typeKey)
 		return nil
 	}
+	if a.env.DebeziumOutput {
+		before, _ := a.chain.Topic()
+		after, _ := c.Topic()
+		if changesRecord(res, before != after) {
+			l.refuse(debeziumOutputRefusal(), l.typeKey)
+			return nil
+		}
+	}
 	c.unwrapped = c.unwrapped || res.Unwraps
 	if len(res.Processors) == 0 && t.Predicate != "" && !res.UsesPredicate {
 		// The predicate would become the condition of the SMT's processors,
@@ -567,6 +613,90 @@ func (a *applier) translate(l *link) error {
 	}
 	a.chain = c
 	return nil
+}
+
+// refuseUnverified refuses l with kc.smt_class_unverified. It keeps the class
+// for the report's wording and, for a class without a translator, adds that
+// reason too.
+func (a *applier) refuseUnverified(l *link) {
+	r := classUnverifiedRefusal(a.env)
+	if l.typeKey >= 0 {
+		v := a.ds[l.typeKey].KV.Value.Reveal()
+		if class := javaTrim(v); class != "" && !rules.IsReference(v) {
+			base, side := splitClass(class)
+			l.smt = &SMT{Alias: l.alias, Class: class, Base: base, Side: side}
+			if _, ok := a.reg.Transforms[base]; !ok {
+				r.Reason += " This transform also has no translation: " + a.data.refusal(base).Reason
+			}
+		}
+	}
+	l.refuse(r, l.typeKey)
+}
+
+// classUnverifiedRefusal is the refusal of every SMT on a class that Env does
+// not mark Supported.
+func classUnverifiedRefusal(env Env) Refusal {
+	return Refusal{
+		Code: kcmigrate.CodeSMTClassUnverified.Reason(),
+		Reason: fmt.Sprintf("Kafka Connect's transform behaviour is not verified for this connector (source plugin %s). "+
+			"Even a transform that reshapes nothing, such as a Filter or a predicate, rests on premises about the records that are verified only for the Debezium Postgres source, the Kafka sink and the Kafka mirror source.", env.Source),
+		Fix: "Keep this connector on Kafka Connect until its class has a verified oracle suite, or run the pipeline without the chain with --accept-gaps and --accept-gap-code kc.smt_class_unverified.",
+	}
+}
+
+// readOnlyPlugins are the processors that never change a record's key, value
+// or metadata: a filter drops it, the error processor fails it.
+var readOnlyPlugins = []string{"filter", "error"}
+
+// changesRecord reports whether an SMT's result changes the key, the value
+// or the topic of a record, or cannot say that it does not: every other
+// processor, any write that overlaps .Key or .Payload, a reshaped side and an
+// unwrap point count. It fails closed.
+func changesRecord(res Result, topicChanged bool) bool {
+	if topicChanged || res.Unwraps {
+		return true
+	}
+	for _, w := range res.Writes {
+		if w.overlaps(".Key") || w.overlaps(".Payload") {
+			return true
+		}
+	}
+	for _, p := range res.Processors {
+		if p.Reshapes != SideNone || !slices.Contains(readOnlyPlugins, p.Plugin) {
+			return true
+		}
+	}
+	return false
+}
+
+// debeziumOutputRefusal is the refusal of an SMT that changes the key, the
+// value or the topic when the pipeline writes Debezium-compatible output.
+func debeziumOutputRefusal() Refusal {
+	return Refusal{
+		Code: kcmigrate.CodeSMTDebeziumOutput.Reason(),
+		Reason: "Debezium output encodes from the source's schema. The debezium.encode processor reads the source's in-record schema descriptor and writes the topic of each message itself, " +
+			"so a transform that changes the key, the value or the topic either breaks the encoder or is silently ignored.",
+		Fix: "Keep this connector on Kafka Connect, or run the pipeline without the chain with --accept-gaps and --accept-gap-code kc.smt_debezium_output.",
+	}
+}
+
+// chainCode is the code of the entries that refuse a chain as a whole (the
+// transforms key, the links that could be translated on their own, the
+// predicates). It is the code of the first link refused with one of the
+// refusals that drop the whole chain on purpose, so naming that one code
+// accepts the chain; kc.smt_unsupported otherwise. A chain refused for two
+// different reasons still needs both names.
+func (a *applier) chainCode() string {
+	for _, l := range a.links {
+		if l.refusal == nil {
+			continue
+		}
+		switch l.refusal.Code {
+		case kcmigrate.CodeSMTClassUnverified.Reason(), kcmigrate.CodeSMTDebeziumOutput.Reason():
+			return l.refusal.Code
+		}
+	}
+	return kcmigrate.CodeSMTUnsupported.Reason()
 }
 
 // checkLaterWrites refuses an SMT whose logic is evaluated against the
@@ -885,10 +1015,12 @@ func (a *applier) decide(refused []string) {
 		switch {
 		case len(a.aliases) == 0 && len(a.chainErrs) == 0:
 			a.translated(a.transforms, "No transforms.", "")
+		case ok && len(a.aliases) > 0 && a.env.ConverterDefault.set():
+			a.convertedDefault(a.transforms)
 		case ok:
 			a.translated(a.transforms, a.chainTranslatedReason(), a.firstPath())
 		default:
-			a.refuse(a.transforms, kcmigrate.CodeSMTUnsupported.Reason(), chainWhy, chainFix)
+			a.refuse(a.transforms, a.chainCode(), chainWhy, chainFix)
 		}
 	}
 	if a.predicates >= 0 {
@@ -903,7 +1035,7 @@ func (a *applier) decide(refused []string) {
 		case len(a.predAliases) == 0:
 			a.translated(a.predicates, "No predicates.", "")
 		case anyUsed && !ok:
-			a.refuse(a.predicates, kcmigrate.CodeSMTUnsupported.Reason(),
+			a.refuse(a.predicates, a.chainCode(),
 				"The predicates are used by transforms of a chain that is not translated; the transforms entry says why.", chainFix)
 		default:
 			a.translated(a.predicates, "Each predicate becomes the condition of the processors of the transforms that name it.", "")
@@ -949,7 +1081,7 @@ func (a *applier) decideLink(l *link, ok bool, refused []string, chainFix string
 			why = "the transform " + strings.Join(others, ", ") + " in the same chain is not, and a partial chain would hand the later transforms different records than Kafka Connect does"
 		}
 		for _, i := range l.keys {
-			a.refuse(i, kcmigrate.CodeSMTUnsupported.Reason(),
+			a.refuse(i, a.chainCode(),
 				"The transform "+l.alias+" could be translated on its own, but "+why+", so no processor of the chain is written.", chainFix)
 		}
 		return
@@ -1048,7 +1180,7 @@ func (a *applier) decidePredicate(p *predState, ok bool, chainFix string) {
 	}
 	if p.refusal == nil {
 		for _, i := range p.keys {
-			a.refuse(i, kcmigrate.CodeSMTUnsupported.Reason(),
+			a.refuse(i, a.chainCode(),
 				"The predicate is used by "+strings.Join(p.used, ", ")+", whose chain is not translated.", chainFix)
 		}
 		return
@@ -1105,6 +1237,27 @@ func (a *applier) translated(i int, reason, path string) {
 	d := &a.ds[i]
 	d.Entry = kcmigrate.Entry{Key: d.Entry.Key, Status: kcmigrate.StatusTranslated, Origin: d.Entry.Origin, Reason: reason}
 	if path != "" {
+		d.Entry.Target = &kcmigrate.EntryTarget{ConfigPath: path}
+	}
+	a.decided[i] = true
+}
+
+// convertedDefault decides the transforms entry of a chain that translates
+// while a converter may write a default in place of NULL: approximated, and
+// blocking under kc.smt_converter_default. The chain's processors are
+// emitted; accepting the code accepts the difference in values.
+func (a *applier) convertedDefault(i int) {
+	d := &a.ds[i]
+	cd := a.env.ConverterDefault
+	d.Entry = kcmigrate.Entry{
+		Key: d.Entry.Key, Status: kcmigrate.StatusApproximated, Origin: d.Entry.Origin,
+		Code: kcmigrate.CodeSMTConverterDefault.Reason(), Blocking: true,
+		Reason: a.chainTranslatedReason() + " Kafka Connect's converter writes a column's schema default, when it has one, in place of NULL, " +
+			"and the translated chain writes NULL, so the pipeline delivers different values than Kafka Connect did. " + cd.Found,
+		Fix: "Keep NULL on the Kafka Connect side and re-run: " + cd.Fix +
+			" Or accept the difference with --accept-gaps and --accept-gap-code kc.smt_converter_default.",
+	}
+	if path := a.firstPath(); path != "" {
 		d.Entry.Target = &kcmigrate.EntryTarget{ConfigPath: path}
 	}
 	a.decided[i] = true

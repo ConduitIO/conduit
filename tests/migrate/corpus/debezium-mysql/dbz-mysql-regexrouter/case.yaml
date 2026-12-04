@@ -21,10 +21,10 @@ expect:
   exitCode: 2
   notes: [kc.output_shape_differs, kc.converter_unknown]
   entries:
-    - {key: transforms, status: unsupported, blocking: true, code: kc.smt_unsupported}
-    - {key: transforms.route.type, status: unsupported, blocking: true, code: kc.smt_unsupported}
-    - {key: transforms.route.regex, status: unsupported, blocking: true, code: kc.smt_unsupported}
-    - {key: transforms.route.replacement, status: unsupported, blocking: true, code: kc.smt_unsupported}
+    - {key: transforms, status: unsupported, blocking: true, code: kc.smt_class_unverified}
+    - {key: transforms.route.type, status: unsupported, blocking: true, code: kc.smt_class_unverified}
+    - {key: transforms.route.regex, status: unsupported, blocking: true, code: kc.smt_class_unverified}
+    - {key: transforms.route.replacement, status: unsupported, blocking: true, code: kc.smt_class_unverified}
 covers:
   - class: io.debezium.connector.mysql.MySqlConnector
     keys: [transforms, transforms.route.type, transforms.route.regex, transforms.route.replacement]

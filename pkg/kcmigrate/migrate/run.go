@@ -499,7 +499,12 @@ var NamedAcceptanceRules = []string{"debezium-mysql/notes/kc.output_shape_differ
 // ever appears in a chain whose transforms entry carries one of these
 // (TestNamedAcceptance_EverySMTRefusalCodeIsListed). Like NamedAcceptanceRules
 // it is a Go table, not rule data, so the report's JSON shape is unchanged.
-var NamedAcceptanceCodes = []string{kcmigrate.CodeSMTUnsupported.Reason()}
+var NamedAcceptanceCodes = []string{
+	kcmigrate.CodeSMTUnsupported.Reason(),
+	kcmigrate.CodeSMTClassUnverified.Reason(),
+	kcmigrate.CodeSMTConverterDefault.Reason(),
+	kcmigrate.CodeSMTDebeziumOutput.Reason(),
+}
 
 // NeedsNamedAcceptance reports whether --accept-gaps alone does not accept n.
 func NeedsNamedAcceptance(n kcmigrate.Note) bool {
@@ -732,8 +737,16 @@ func (ct chainTranslator) env(plan *emit.Plan, path string, offset int, ds, work
 	env := smt.Env{
 		Scope: plan.Scope(), Source: plan.Plugin(emit.SideSource), Destination: plan.Plugin(emit.SideDestination),
 		ProcessorPath: path, ProcessorOffset: offset,
-		// No pipeline writes Debezium-compatible output yet (#3033).
-		DebeziumOutput: false,
+		// Default deny: a class below sets it once its reference behaviour is
+		// verified. Only fixture translators in tests set it for every class.
+		Supported: ct.reg.AssumeSupported,
+	}
+	// No released Postgres source writes Debezium-compatible output yet
+	// (#3033), and topic.prefix, which needs it, is refused, so no
+	// production run sets this; it follows the setting once the output mode
+	// ships.
+	if v, ok := plan.Setting(emit.SideSource, debeziumEnabledSetting); ok {
+		env.DebeziumOutput = strings.EqualFold(strings.TrimSpace(v), "true")
 	}
 	source, sink := plan.Scope() == rules.ScopeSource, plan.Scope() == rules.ScopeSink
 	keyConv, valueConv := effectiveConverter(ds, worker, "key"), effectiveConverter(ds, worker, "value")
@@ -746,6 +759,8 @@ func (ct chainTranslator) env(plan *emit.Plan, path string, offset int, ds, work
 		// Kafka Connect runs a Debezium source's SMTs over the Debezium
 		// Struct, and the native CDC source emits structured key and value.
 		env.SchemaMode, env.KeyShape, env.ValueShape = true, smt.ShapeStructured, smt.ShapeStructured
+		env.Supported = true
+		env.ConverterDefault = converterDefault(ds, worker)
 		// The topic is undefined. builtin:postgres v0.21.1 gives snapshot and
 		// CDC records of a configured table the same opencdc.collection, the
 		// bare tables entry (table.include.list translates to bare names with
@@ -762,10 +777,12 @@ func (ct chainTranslator) env(plan *emit.Plan, path string, offset int, ds, work
 		// same. It names each record's topic in opencdc.collection.
 		env.KeyShape, env.ValueShape = keyConv.sinkShape(), valueConv.sinkShape()
 		env.Topic = collectionTopic
+		env.Supported = true
 	case source && env.Source == kafkaPlugin:
 		// A source's SMTs run before its converter, over what the connector
 		// produced: MirrorMaker's records are the replicated bytes.
 		env.KeyShape, env.ValueShape = smt.ShapeRaw, smt.ShapeRaw
+		env.Supported = true
 		// MirrorMaker: its SMTs see the remote topic name after the
 		// replication policy, which a finisher writes; the topic is
 		// undefined in this version, so topic-reading and -writing SMTs
@@ -774,6 +791,10 @@ func (ct chainTranslator) env(plan *emit.Plan, path string, offset int, ds, work
 	}
 	return env
 }
+
+// debeziumEnabledSetting is the Postgres source setting of the
+// Debezium-compatible output mode.
+const debeziumEnabledSetting = "debezium.enabled"
 
 // converter is the Kafka Connect converter a side of a connector uses.
 type converter struct {

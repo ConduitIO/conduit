@@ -265,7 +265,8 @@ func (d *Data) refusal(base string) Refusal {
 }
 
 // RefusalCodes returns every code the chain pass writes on an entry of a
-// transforms or predicates key. A refusal that carries any other code is a
+// transforms or predicates key (the refusals of a chain, and the blocking
+// kc.smt_converter_default entry of a chain that translates). A refusal that carries any other code is a
 // bug: the run fails instead of reporting it. Package migrate lists the
 // codes that --accept-gaps alone does not accept (migrate.NamedAcceptanceCodes)
 // and tests that every code here is in that list, or is one of the two that
@@ -274,6 +275,9 @@ func (d *Data) refusal(base string) Refusal {
 func RefusalCodes() []string {
 	return []string{
 		kcmigrate.CodeSMTUnsupported.Reason(),
+		kcmigrate.CodeSMTClassUnverified.Reason(),
+		kcmigrate.CodeSMTConverterDefault.Reason(),
+		kcmigrate.CodeSMTDebeziumOutput.Reason(),
 		kcmigrate.CodeKeyUnknown.Reason(),
 		kcmigrate.CodeTargetCapabilityMissing.Reason(),
 	}
