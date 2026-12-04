@@ -186,6 +186,33 @@ func (c *Client) CreateSchema(ctx context.Context, subject string, schema sr.Sch
 	return ss, nil
 }
 
+// RegisterSchema registers a schema under a subject like CreateSchema, but
+// never writes subject configuration. CreateSchema sets compatibility NONE on a
+// subject it creates, which suits Conduit's own subjects; the Debezium-compatible
+// output registers subjects that consumers and operators own, and Debezium
+// leaves their compatibility alone, so this path must too (design:
+// "Changing Schema Registry compatibility settings. Conduit never writes
+// subject config."). Results are cached separately from CreateSchema's.
+func (c *Client) RegisterSchema(ctx context.Context, subject string, schema sr.Schema) (sr.SubjectSchema, error) {
+	// The marker keeps this path's cache entries apart from CreateSchema's: a
+	// schema created there with the compatibility side effect must not be
+	// reported here, and the reverse.
+	sd := newSubjectDigest("register\x00"+subject, schema)
+	ss, err, _ := c.subjectDigestCache.Get(sd, func() (sr.SubjectSchema, error) {
+		ss, err := c.client.CreateSchema(ctx, subject, schema)
+		if err != nil {
+			return ss, cerrors.Errorf("failed to register schema with subject %q: %w", subject, urlredact.Error(err))
+		}
+		c.idCache.Set(ss.ID, ss.Schema)
+		c.subjectVersionCache.Set(newSubjectVersion(ss.Subject, ss.Version), ss)
+		return ss, nil
+	})
+	if err != nil {
+		return sr.SubjectSchema{}, err
+	}
+	return ss, nil
+}
+
 // SchemaByID checks if the schema is already registered in the cache and
 // returns the associated sr.Schema if it is found. Otherwise, the schema is
 // retrieved from the schema registry and stored in the cache.

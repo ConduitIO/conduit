@@ -130,7 +130,7 @@ func expandPlanErr(t *testing.T, rec opencdc.Record, cfg encodeConfig) error {
 	if err != nil {
 		t.Fatalf("parseDescriptor: %v", err)
 	}
-	_, err = expandPlan(rec, d, cfg, time.UnixMilli(1792045811910))
+	_, err = expandPlan(t.Context(), rec, d, cfg, fixedClock(time.UnixMilli(1792045811910)))
 	return err
 }
 
@@ -226,3 +226,6 @@ func TestTransactionPayload(t *testing.T) {
 	is.Equal(tx["total_order"], int64(10))
 	is.Equal(tx["data_collection_order"], int64(5))
 }
+
+// fixedClock returns a clock that always reads t.
+func fixedClock(t time.Time) func() time.Time { return func() time.Time { return t } }

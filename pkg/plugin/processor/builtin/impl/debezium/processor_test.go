@@ -103,7 +103,7 @@ func encodeRecord(t *testing.T, rec opencdc.Record, cfg encodeConfig) []message 
 	if err != nil {
 		t.Fatalf("parseDescriptor: %v", err)
 	}
-	msgs, err := expandPlan(rec, d, cfg, time.UnixMilli(1792045811910))
+	msgs, err := expandPlan(t.Context(), rec, d, cfg, fixedClock(time.UnixMilli(1792045811910)))
 	if err != nil {
 		t.Fatalf("expandPlan: %v", err)
 	}
@@ -253,20 +253,52 @@ func TestSchemasDisabledOmitsSchemaWrapper(t *testing.T) {
 	is.Equal(val["op"], "r")
 }
 
-func TestProcessorRejectsAvro(t *testing.T) {
+// TestProcessorAvroNeedsConfluentRegistry pins debezium.registry_not_confluent:
+// without a Confluent registry (here none at all, as with the builtin one) the
+// default Avro converter is refused at configure time, and json is not.
+func TestProcessorAvroNeedsConfluentRegistry(t *testing.T) {
 	t.Parallel()
 	is := is.New(t)
 
-	p := NewProcessor(log.Nop())
-	cfg := map[string]string{
-		"key.converter":   "avro",
-		"value.converter": "avro",
+	for _, cfg := range []map[string]string{
+		{}, // avro is the default
+		{"key.converter": "json", "value.converter": "avro"},
+		{"key.converter": "avro", "value.converter": "json"},
+	} {
+		err := NewProcessor(log.Nop()).Configure(t.Context(), cfg)
+		is.True(err != nil)
+		ce, ok := conduiterr.Get(err)
+		is.True(ok)
+		is.Equal(ce.Code, CodeRegistryNotConfluent)
+		is.True(ce.Suggestion != "")
 	}
-	err := p.Configure(t.Context(), cfg)
-	is.True(err != nil)
-	ce, ok := conduiterr.Get(err)
-	is.True(ok)
-	is.Equal(ce.Code, CodeAvroUnsupported)
+	is.NoErr(NewProcessor(log.Nop()).Configure(t.Context(), map[string]string{"key.converter": "json", "value.converter": "json"}))
+}
+
+// TestProcessorRefusesUnsupportedAvroSettings pins that Avro settings the
+// encoder does not implement fail at configure time with the setting's path
+// instead of being ignored.
+func TestProcessorRefusesUnsupportedAvroSettings(t *testing.T) {
+	t.Parallel()
+	for path, val := range map[string]string{
+		"schema.auto.register":         "false",
+		"schema.use.latest":            "true",
+		"avro.connect.meta.data":       "false",
+		"avro.enhanced.schema.support": "true",
+		"avro.scrub.invalid.names":     "true",
+	} {
+		t.Run(path, func(t *testing.T) {
+			is := is.New(t)
+			p := NewProcessor(log.Nop())
+			p.SetSchemaRegistry(&fakeRegistry{})
+			err := p.Configure(t.Context(), map[string]string{path: val})
+			is.True(err != nil)
+			ce, ok := conduiterr.Get(err)
+			is.True(ok)
+			is.Equal(ce.Code, CodeConfigInvalid)
+			is.Equal(ce.ConfigPath, path)
+		})
+	}
 }
 
 func TestProcessorDescriptorMissing(t *testing.T) {
@@ -278,7 +310,7 @@ func TestProcessorDescriptorMissing(t *testing.T) {
 	is.NoErr(err)
 
 	rec := opencdc.Record{Metadata: opencdc.Metadata{}}
-	_, err = p.processRecord(rec)
+	_, err = p.processRecord(t.Context(), rec)
 	is.True(err != nil)
 	ce, ok := conduiterr.Get(err)
 	is.True(ok)
@@ -293,7 +325,7 @@ func TestProcessorRefusesExtendedHeaders(t *testing.T) {
 	is := is.New(t)
 
 	p := NewProcessor(log.Nop())
-	err := p.Configure(t.Context(), map[string]string{"debezium.extended.headers.enabled": "true"})
+	err := p.Configure(t.Context(), map[string]string{"key.converter": "json", "value.converter": "json", "debezium.extended.headers.enabled": "true"})
 	is.True(err != nil)
 	ce, ok := conduiterr.Get(err)
 	is.True(ok)
@@ -301,6 +333,6 @@ func TestProcessorRefusesExtendedHeaders(t *testing.T) {
 	is.True(ce.Suggestion != "")
 
 	// off, explicitly or by default, configures.
-	is.NoErr(NewProcessor(log.Nop()).Configure(t.Context(), map[string]string{"debezium.extended.headers.enabled": "false"}))
-	is.NoErr(NewProcessor(log.Nop()).Configure(t.Context(), map[string]string{}))
+	is.NoErr(NewProcessor(log.Nop()).Configure(t.Context(), map[string]string{"key.converter": "json", "value.converter": "json", "debezium.extended.headers.enabled": "false"}))
+	is.NoErr(NewProcessor(log.Nop()).Configure(t.Context(), map[string]string{"key.converter": "json", "value.converter": "json"}))
 }

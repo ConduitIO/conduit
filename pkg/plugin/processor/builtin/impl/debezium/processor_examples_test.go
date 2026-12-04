@@ -33,6 +33,8 @@ const exampleDescriptor = `{"version":1,` +
 // exampleConfig keeps the examples short: the JsonConverter's schemas.enable
 // is off for key and value, so the messages carry no schema wrapper.
 var exampleConfig = config.Config{
+	"key.converter":             "json",
+	"value.converter":           "json",
 	"key.json.schemas.enable":   "false",
 	"value.json.schemas.enable": "false",
 }

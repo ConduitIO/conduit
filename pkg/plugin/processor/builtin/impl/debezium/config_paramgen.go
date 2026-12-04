@@ -8,11 +8,18 @@ import (
 )
 
 const (
+	encodeConfigAvroConnectMetaData            = "avro.connect.meta.data"
+	encodeConfigAvroEnhancedSchemaSupport      = "avro.enhanced.schema.support"
+	encodeConfigAvroScrubInvalidNames          = "avro.scrub.invalid.names"
 	encodeConfigDebeziumCompat                 = "debezium.compat"
 	encodeConfigDebeziumExtendedHeadersEnabled = "debezium.extended.headers.enabled"
 	encodeConfigJsonDecimalFormat              = "json.decimal.format"
 	encodeConfigKeyConverter                   = "key.converter"
 	encodeConfigKeyJsonSchemasEnable           = "key.json.schemas.enable"
+	encodeConfigSchemaAutoRegister             = "schema.auto.register"
+	encodeConfigSchemaSubjectNameStrategyKey   = "schema.subject.name.strategy.key"
+	encodeConfigSchemaSubjectNameStrategyValue = "schema.subject.name.strategy.value"
+	encodeConfigSchemaUseLatest                = "schema.use.latest"
 	encodeConfigTombstonesOnDelete             = "tombstones.on.delete"
 	encodeConfigValueConverter                 = "value.converter"
 	encodeConfigValueJsonSchemasEnable         = "value.json.schemas.enable"
@@ -20,6 +27,24 @@ const (
 
 func (encodeConfig) Parameters() map[string]config.Parameter {
 	return map[string]config.Parameter{
+		encodeConfigAvroConnectMetaData: {
+			Default:     "true",
+			Description: "AvroConnectMetaData mirrors connect.meta.data. Only true is supported.",
+			Type:        config.ParameterTypeBool,
+			Validations: []config.Validation{},
+		},
+		encodeConfigAvroEnhancedSchemaSupport: {
+			Default:     "false",
+			Description: "AvroEnhancedSchemaSupport mirrors enhanced.avro.schema.support. Only\nfalse is supported.",
+			Type:        config.ParameterTypeBool,
+			Validations: []config.Validation{},
+		},
+		encodeConfigAvroScrubInvalidNames: {
+			Default:     "false",
+			Description: "AvroScrubInvalidNames mirrors scrub.invalid.names. Only false is\nsupported: an invalid name fails with debezium.invalid_name.",
+			Type:        config.ParameterTypeBool,
+			Validations: []config.Validation{},
+		},
 		encodeConfigDebeziumCompat: {
 			Default:     "3.5",
 			Description: "Compat selects the Debezium source-schema shape (the snapshot enum's\nallowed list, the source schema .version, and the origin/origin_lsn\nfields). It must match the source's debezium.compat.",
@@ -43,8 +68,8 @@ func (encodeConfig) Parameters() map[string]config.Parameter {
 			},
 		},
 		encodeConfigKeyConverter: {
-			Default:     "json",
-			Description: "KeyConverter selects the key converter (\"json\" or \"avro\").\n\nThe Debezium-compatible output design (#3033) makes \"avro\" the default;\nthis revision implements the JsonConverter first and defaults to \"json\"\nuntil the Confluent AvroConverter port lands.",
+			Default:     "avro",
+			Description: "KeyConverter selects the key converter (\"json\" or \"avro\").\n\n\"avro\" is the Confluent AvroConverter against a Confluent Schema Registry\n(the engine's --schema-registry.type must be confluent) and is the\ndefault, as in the design.",
 			Type:        config.ParameterTypeString,
 			Validations: []config.Validation{
 				config.ValidationInclusion{List: []string{"json", "avro"}},
@@ -56,6 +81,34 @@ func (encodeConfig) Parameters() map[string]config.Parameter {
 			Type:        config.ParameterTypeBool,
 			Validations: []config.Validation{},
 		},
+		encodeConfigSchemaAutoRegister: {
+			Default:     "true",
+			Description: "AutoRegister mirrors auto.register.schemas. Only true is supported: the\nregistry client has no lookup of an existing schema by text yet.",
+			Type:        config.ParameterTypeBool,
+			Validations: []config.Validation{},
+		},
+		encodeConfigSchemaSubjectNameStrategyKey: {
+			Default:     "TopicNameStrategy",
+			Description: "KeySubjectStrategy and ValueSubjectStrategy mirror key.subject.name.strategy\nand value.subject.name.strategy (Avro only).",
+			Type:        config.ParameterTypeString,
+			Validations: []config.Validation{
+				config.ValidationInclusion{List: []string{"TopicNameStrategy", "RecordNameStrategy", "TopicRecordNameStrategy"}},
+			},
+		},
+		encodeConfigSchemaSubjectNameStrategyValue: {
+			Default:     "TopicNameStrategy",
+			Description: "ValueSubjectStrategy is the value counterpart of KeySubjectStrategy.",
+			Type:        config.ParameterTypeString,
+			Validations: []config.Validation{
+				config.ValidationInclusion{List: []string{"TopicNameStrategy", "RecordNameStrategy", "TopicRecordNameStrategy"}},
+			},
+		},
+		encodeConfigSchemaUseLatest: {
+			Default:     "false",
+			Description: "UseLatest mirrors use.latest.version. Not supported yet (#1095); true is\nrefused at configure time.",
+			Type:        config.ParameterTypeBool,
+			Validations: []config.Validation{},
+		},
 		encodeConfigTombstonesOnDelete: {
 			Default:     "true",
 			Description: "TombstonesOnDelete mirrors tombstones.on.delete: a delete expands into a\ndelete event followed by a tombstone (same key, null value).",
@@ -63,7 +116,7 @@ func (encodeConfig) Parameters() map[string]config.Parameter {
 			Validations: []config.Validation{},
 		},
 		encodeConfigValueConverter: {
-			Default:     "json",
+			Default:     "avro",
 			Description: "ValueConverter selects the value converter (\"json\" or \"avro\").",
 			Type:        config.ParameterTypeString,
 			Validations: []config.Validation{
