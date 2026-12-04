@@ -15,16 +15,21 @@ Catalogs in the beta: **REST** (which includes Nessie through its Iceberg REST e
 **AWS Glue**. Hive, SQL, DynamoDB and Hadoop catalogs are out.
 
 The one rule everything else follows from: **`Write` returns, and so the engine acks, only after the catalog has
-accepted the snapshot that contains the records** (invariant 1). Every commit carries a unique commit token in its
-snapshot summary. When the catalog's answer is ambiguous (5xx, timeout, cancelled context), the connector does not
-guess: it reloads the table and looks for its token. Found: ack. Not found: nack. Catalog unreachable: nack with
-a coded error.
+accepted the snapshot that contains the records** (invariant 1). Every commit carries an idempotency marker in
+its snapshot summary, `conduit.commit-id`: a hash of the batch's ordered record positions. The marker is checked
+**before every retry and after every error that is not a first-attempt rejection**, by walking the table's snapshot
+ancestry. Found: ack, and never touch the files. Not provably absent (ancestry incomplete, catalog unreachable): nack
+with a coded error and delete nothing. The connector never deletes files it staged except after a first-attempt
+`ErrCommitRejected`.
+
+`iceberg-go` is pinned to the **v0.8.0 tag** (`31c1c25`, 2026-11-27). Every line citation below is to that tag unless
+it says `main`.
 
 Roadmap item: v0.23, "Apache Iceberg destination beta — a new Go-native build (the labs Java connector is a behavior
 reference only): upserts, compaction-friendly writes, REST/Glue/Nessie catalogs". Risk tier of this document:
 Tier 2 (docs only). Per-PR tiers are in _Risk tier per PR_.
 
-Five findings from reading the sources shape the design, and each changes what a naive build would do:
+Six findings from reading the sources shape the design, and each changes what a naive build would do:
 
 1. An equality delete applies only to data files with a **strictly lower** sequence number than the delete
    (`spec.md:1420`). A delete cannot remove a row inserted in the same commit. A batch with `insert(k)` then
@@ -34,14 +39,21 @@ Five findings from reading the sources shape the design, and each changes what a
    under an unpartitioned spec, when it is global (`spec.md:1421-1425`). If an update moves a row to another
    partition, the delete lands in the new partition and the old row survives: silent stale data. `upsert` therefore
    requires every partition source column to be a key column, checked when the connector opens.
-3. `iceberg-go` classifies commit failures, but its "state unknown" error type is unexported
-   (`table/table.go:1124`). The connector must reproduce the classification with `errors.Is` on the exported
-   sentinels, and treat everything that is not provably rejected as unknown.
+3. `iceberg-go`'s commit errors **overlap**. `ErrConflictingDataFiles` and `ErrConflictingDeleteFiles` wrap
+   `ErrCommitFailed` (`table/conflict_validation.go:148,160`), while `doCommit` wraps retry-time validation failures,
+   `ErrDuplicateDataFiles` included, in `ErrTransactionUnusable` (`table/table.go:940,943`). One error can match three
+   rows of a naive classification. If a gateway replays a commit that already landed, the client sees 409, the library
+   finds our own snapshot among the "concurrent" ones and fails validation. Acting on that as "we lost" would delete
+   files a committed snapshot references or re-add them. The "state unknown" type is also unexported
+   (`table.go:982`). The connector therefore decides by looking at the table, not by classifying errors.
 4. Format v4 prohibits equality deletes (`spec.md:1720`, `spec.md:1794`). `upsert` is a v2/v3 mechanism with a known
    end of life. The design keeps the delete writer behind one function so a deletion-vector writer can replace it.
 5. The labs Java connector deletes and then inserts in separate operations and says in its README that a record
    "might be lost" if the insert fails after the delete. That is a documented data-loss gap, and the one thing this
    build must not copy. The delete and the insert are one snapshot here.
+6. **An update that changes the key leaves the old row behind** unless the old key is deleted too. The old key exists
+   only in the record's `Before`. The Postgres source does not emit it under the default replica identity (see
+   _Upsert_). The connector refuses an update without a key-bearing `Before` by default.
 
 ## Problem
 
@@ -79,79 +91,78 @@ A usable Iceberg destination for CDC has to answer four things that a file write
   it is durable.
 - **The Avro library rule.** The archived `hamba/avro` must not enter the dependency graph
   (`20260823-avro-codec-archived-decoder-advisories.md`; govulncheck baseline). `iceberg-go` uses
-  `github.com/twmb/avro v1.9.1` (`go.mod:54`) and its `go.sum` has no `hamba`. `arrow-go` v18.9.0 still lists
+  `github.com/twmb/avro v1.9.0` (`go.mod:54` at v0.8.0) and its `go.sum` has no `hamba`. `arrow-go` v18.9.0 still lists
   `github.com/hamba/avro/v2 v2.31.0` in its `go.mod` (line 36) although `arrow/avro/schema.go` imports
   `twmb/avro`. Whether any hamba package is reachable from the packages this connector imports is **UNVERIFIED**;
   PR I1 runs `go mod why -m github.com/hamba/avro/v2` and `govulncheck` and fails the PR if it is reachable.
-- **Go 1.26.3** is what `iceberg-go` requires (`go.mod:20`), which matches the v0.23 "Go 1.26 toolchain" item.
+- **Go 1.26.3** is what `iceberg-go` v0.8.0 requires (`go.mod:20`), which matches the v0.23 "Go 1.26 toolchain" item.
 
 ## Context: what exists, verified
 
-All `iceberg-go` references are to `apache/iceberg-go` `main` at `603718b4` (2026-12-03), shallow-cloned for this
-document. The latest release is **v0.8.0, published 2026-11-27**; v0.7.0 was 2026-10-01. The module is pre-1.0 and
-cut two minors in eight weeks. Whether every cited line is identical at the v0.8.0 tag is **UNVERIFIED**; PR I1 pins
-a tag and re-runs the checks below as tests against it.
+`apache/iceberg-go` **v0.8.0**, tag `31c1c25` (published 2026-11-27), shallow-cloned at the tag for this revision.
+v0.7.0 was 2026-10-01: the module is pre-1.0 and cut two minors in eight weeks, and the commit path differs between
+the tag and `main` (at the tag, `ErrCommitStateUnknown` is in `catalog/rest`, not `table`, and idempotency keys are in
+`catalog/rest/rest.go` at 402-417 and 685-690, not in a separate file). The pin is the tag. PR I1 adds tests that
+assert the behaviour cited below, so a bump that changes it fails.
 
-### iceberg-go write paths today
+### iceberg-go write paths at v0.8.0
 
 | Capability | Evidence |
 | --- | --- |
-| Parquet data-file writes, rolling files, partition fan-out | `README.md:296-311` (Parquet: reads and writes); `table/write_records.go:169` (`WriteRecords`); `table/rolling_data_writer.go`; `table/partitioned_fanout_writer.go` |
-| Append (stream, table, pre-written files) | `README.md` "Supported Write Operations"; `Transaction.Append`, `AppendTable`, `AddDataFiles` (`table/transaction.go:1008,1018,1736`). `AddDataFiles` fails with `ErrDuplicateDataFiles` if a concurrent commit added the same path (`transaction.go:1730-1733`) |
-| Overwrite, copy-on-write delete, rewrite files | `transaction.go:2586,2656,1840,1985`; `table/transaction_delete.go` |
-| **Equality-delete writer** | `table/equality_delete_writer.go:107` (`WriteEqualityDeletes`, needs format v2+ at `:119-122`; floating-point key columns rejected at `:76-80`) |
-| **Position-delete writer, deletion vectors (v3)** | `table/delete_record_writer.go`, `table/pos_delete_collect.go`, `table/dv/`; README "Write Pos Delete" |
-| **Row delta** (data files + delete files in one snapshot) | `table/row_delta.go:23-62`, `NewRowDelta` at `:87`. "primary API for CDC/streaming workloads". Operation is derived: data only is append, deletes only is delete, both is overwrite |
-| Client-side conflict validation | `row_delta.go:36-52`: position-delete targets must still be reachable; on retry, added paths concurrent snapshots already hold are rejected; equality deletes under `write.delete.isolation-level=serializable` (the default) reject concurrent data files in the same partitions |
-| Compaction and maintenance | `table/rewrite_data_files.go:99,472`, `table/compaction/`, `table/convert_equality_deletes_to_dv.go`, `table/maintenance/orphan_cleanup.go`, `Transaction.ExpireSnapshots` (`transaction.go:817`) |
-| Schema evolution in the same transaction | `Transaction.UpdateSchema` (`transaction.go:688`); `Transaction.Commit` sends all staged updates in one `CommitTable` call (`transaction.go:2816-2840`) |
-| Table-identity guard | `Commit` always adds `AssertTableUUID(meta.uuid)` (`transaction.go:2833`) |
+| Parquet data-file writes, rolling files, partition fan-out | `README.md` "Read/Write Data Support"; `table/write_records.go:169` (`WriteRecords`), `WithClusteredWrite` at `:105`; `table/rolling_data_writer.go`, `table/partitioned_fanout_writer.go` |
+| Append (stream, pre-written files) | `Transaction.Append` (`table/transaction.go:1025`), `AddDataFiles` (`:1723`); `AddDataFiles` commits fail with `ErrDuplicateDataFiles` if a concurrent commit added the same path |
+| Overwrite, copy-on-write delete, rewrite files | `transaction.go:2611,1820`; `table/transaction_delete.go` |
+| **Equality-delete writer** | `table/equality_delete_writer.go:107` (`WriteEqualityDeletes`); needs format v2+ (`:113`); floating-point key columns rejected (`:65`) |
+| **Position deletes and deletion vectors (v3)** | `table/delete_record_writer.go`, `table/pos_delete_collect.go`, `table/dv/` |
+| **Row delta**: data files and delete files in one snapshot | `table/row_delta.go`, `NewRowDelta` at `:88`. Operation is derived: data only is append, deletes only is delete, both is overwrite. Client-side validation: position-delete targets must be reachable; on retry, paths concurrent snapshots added are rejected; equality deletes under `write.delete.isolation-level=serializable` (the default) reject concurrent data files in the same partitions |
+| Compaction and maintenance | `table/rewrite_data_files.go:99,472`, `table/compaction/`, `table/convert_equality_deletes_to_dv.go`, `table/maintenance/`; snapshot expiry `Transaction.ExpireSnapshots` (`:818`) |
+| Schema evolution in the same transaction | `Transaction.UpdateSchema` (`:688`); `Commit` sends all staged updates in one `CommitTable` (`:2759`) |
+| Table-identity guard | `Commit` always adds `AssertTableUUID(meta.uuid)` (`:2776`) |
+| Snapshot ancestry helpers | `table.AncestorsOf`, `AncestorsOfChecked`, `AncestorsBetween` (`table/snapshot_ancestry.go:125,146,170`). What the `bool` of the checked forms means is read in PR I2; until then **UNVERIFIED**, and the connector treats a `false` as "incomplete ancestry" |
 
-What does **not** exist: a Nessie-native catalog (`grep -i nessie` over the repository returns nothing; Nessie is
-reached through REST), a streaming "sink" abstraction (the library gives transactions and writers; the connector
-owns batching, folding and the commit protocol), and anything about Conduit positions.
+What does **not** exist: a Nessie-native catalog (reached through REST), a streaming sink abstraction (the library
+gives transactions and writers; the connector owns batching, folding and the commit protocol), a way to list a table's
+metadata directory through `iceberg-go`'s FileIO (`io/io.go` has no list call; **UNVERIFIED** how the connector lists
+for case 17(b), see the catalogue), and anything about Conduit positions.
 
-Catalog support (`README.md:248-274`): REST, Hive, Glue, SQL, Hadoop, DynamoDB. The Hadoop catalog refuses
-object-store warehouses unless `allow-unsafe-commits` is set, with the message "this implementation is not atomic
-and can lose data with concurrent commits" (`catalog/hadoop/hadoop.go:231`). The beta therefore rejects it at
-configuration time, with a coded error, and offers no way to override.
+Catalog support (`README.md` "Catalog Support"): REST, Hive, Glue, SQL, Hadoop, DynamoDB. The Hadoop catalog refuses
+object-store warehouses unless `allow-unsafe-commits` is set, with the message "this implementation is not atomic and
+can lose data with concurrent commits" (`catalog/hadoop/hadoop.go:231`). The beta rejects it at configuration time,
+with a coded error, and offers no way to override.
 
 ### Commit protocol of the libraries
 
 - Retries: `commit.retry.num-retries` default 4, min wait 100 ms, max wait 60 s, total timeout 30 min
-  (`table/properties.go:191-225`). A retry reloads the catalog state and replays the update
-  (`table/table.go:925-1010`).
-- Classification in `doCommit` (`table/table.go:977-990`): a failure that matches `ErrCommitFailed` is a lost race
-  and is retried; `ErrCommitRejected` returns at once (nothing was written); **anything else is treated as "commit
-  state unknown"**: no retry, no orphan cleanup, because "the commit may have actually succeeded". The error is
+  (`table/properties.go:210-225`). A retry reloads the catalog state and replays the update (`table/table.go`
+  `doCommit`).
+- `doCommit` (`table.go:940-982`): a retry-time validator failure that matches `ErrCommitFailed` returns
+  `ErrTransactionUnusable` ("validation conflict"); `ErrDataFilesMissing` and `ErrDuplicateDataFiles` return
+  `ErrTransactionUnusable` ("validation failed"); a catalog error that matches `ErrCommitFailed` is retried;
+  `ErrCommitRejected` returns at once; **anything else is "commit state unknown"**: no retry, no orphan cleanup,
   wrapped in the unexported `commitStateUnknownError`.
-- REST: 409 maps to `ErrCommitFailed`; 500, 502, 503, 504 map to `ErrCommitStateUnknown`
-  (`catalog/rest/rest.go:1895-1898`). The REST spec says the same: 409 `CommitFailedException`, "The client may
-  retry"; 500, 502, 504 "the commit state is unknown" (`rest-catalog-open-api.yaml:1224-1271`, fetched 2026-12-03).
-  Commit requests are keyed with an `Idempotency-Key` when the server advertises `idempotency-key-lifetime`
-  (`rest.go:416,1243`, `catalog/rest/idempotency.go`); a key cannot be resent after an ambiguous commit failure
-  (`idempotency.go`, `withCommitState`), so a keyed commit also ends in `ErrCommitStateUnknown`.
-- Glue: the update is a compare-and-swap on the Glue table `VersionId`; a `ConcurrentModificationException` is
-  wrapped as `ErrCommitFailed`, every other error is returned raw (`catalog/glue/glue.go:587-610`) and so is
-  "unknown" to `doCommit`.
-- Nessie: reached through its Iceberg REST endpoint. Nessie's own documentation states "Support for Iceberg REST is
+- REST: 409 maps to `ErrCommitFailed` and 500, 502, 503, 504 map to `ErrCommitStateUnknown`
+  (`catalog/rest/rest.go:1898-1902`). The REST spec says the same: 409 `CommitFailedException`, "The client may
+  retry"; 500, 502, 504 "the commit state is unknown" (`rest-catalog-open-api.yaml`, fetched 2026-12-03). A gateway
+  that replays a request after losing the response is exactly how a 409 can follow a commit that landed.
+- Glue: the update is a compare-and-swap on the Glue table `VersionId`; a `ConcurrentModificationException` is wrapped
+  as `ErrCommitFailed`, every other error is returned raw (`catalog/glue/glue.go:603-607`), so is "unknown" to
+  `doCommit`.
+- Nessie: reached through its Iceberg REST endpoint. Nessie's documentation states "Support for Iceberg REST is
   currently considered experimental in Nessie!" (`projectnessie/nessie`, `site/docs/guides/iceberg-rest.md:3-4`,
   Nessie 0.110.1, 2026-11-21). A Nessie warehouse needs an object store configured on the Nessie side; vended
-  credentials and remote signing are the supported way for the client to reach it. `iceberg-go` implements
-  remote signing (`catalog/rest/remote_signing.go`) and credential refresh
-  (`catalog/rest/refresh_table_credentials_test.go` exercises it). Whether the Nessie server's signing and
-  credential endpoints interoperate with that client is **UNVERIFIED** and is test E-NESSIE in PR I5.
+  credentials and remote signing are the supported way for the client to reach it. `iceberg-go` has
+  `catalog/rest/remote_signing.go`. Interoperability with the Nessie server's signing and credential endpoints is
+  **UNVERIFIED** and is test E-NESSIE in PR I5.
 
 ### The Iceberg spec points the design depends on
 
 From `apache/iceberg` `format/spec.md` (fetched 2026-12-03):
 
-- Equality delete applies to a data file when the file's data sequence number is _strictly less than_ the delete's,
-  and the partitions are equal or the delete's spec is unpartitioned (`:1419-1422`).
+- An equality delete applies to a data file when the file's data sequence number is _strictly less than_ the
+  delete's, and the partitions are equal or the delete's spec is unpartitioned (`:1419-1422`).
 - Position deletes and deletion vectors apply to data files from the same commit (`:1424`). Equality deletes do not.
 - A `null` in an equality column matches `IS NULL` (`:1800`).
-- Equality deletes "may be created in v2 and v3 tables only" (`:124`), and "must not be added to v4 tables"
-  (`:1794`).
+- Equality deletes "may be created in v2 and v3 tables only" (`:124`), and "must not be added to v4 tables" (`:1794`).
 
 ### Reference behaviour of the labs connector
 
@@ -167,12 +178,14 @@ quoted above (README "Known Limitations"). It is a behaviour reference for the s
 Conduit batch (engine-owned, sdk.batch.*)
   -> Write(records)
        1. validate + map schema           (invariant 6; failures nack the prefix, see below)
-       2. fold to one op per key          (upsert only)
-       3. write data files + delete files (iceberg-go writers; invisible to readers)
-       4. stage one RowDelta / AddDataFiles in one Transaction (+ schema update if policy says evolve)
-       5. Commit with snapshot summary {conduit.commit-token, ...}
-       6. resolve ambiguity by token lookup
-       7. return n = records durably committed
+       2. compute commit-id               (hash of the ordered record positions)
+       3. check commit-id in the ancestry (already committed? then ack, touch nothing)
+       4. fold to effects per key         (upsert only)
+       5. write data files + delete files (iceberg-go writers; invisible to readers)
+       6. stage one RowDelta / AddDataFiles in one Transaction (+ schema update if policy says evolve)
+       7. Commit with snapshot summary {conduit.commit-id, conduit.writer-id, ...}
+       8. on any error but a first-attempt rejection: look the marker up before doing anything else
+       9. return n = records durably committed
 ```
 
 A single goroutine commits; `Write` is called sequentially by the SDK, so there is at most one in-flight commit
@@ -187,14 +200,19 @@ per connector instance.
 | `catalog.auth` | `none`, `bearer`, `oauth2` | `none` | explicit token or client credentials only |
 | `catalog.glue.region`, `catalog.glue.catalogId` | | | Glue |
 | `table` | `namespace.name` | required | |
+| `table.expectedUUID` | UUID | **required** | the table's identity; mismatch fails closed (case 3) |
+| `table.allowUnpinned` | bool | `false` | loudly named opt-in that lets `table.expectedUUID` be empty; each Open logs the UUID it found at `warn` |
+| `writer.id` | string | required | stable across restarts; written to every snapshot as `conduit.writer-id` |
 | `mode` | `append`, `upsert` | `append` | |
 | `key.columns` | comma-separated | required for `upsert` | must resolve to table columns; float columns rejected |
-| `createTable` | bool | `false` | loudly named opt-in; see E-MISSING |
-| `table.expectedUUID` | UUID | none | optional pin; mismatch fails closed |
+| `upsert.beforeMissing` | `refuse`, `assumeKeyUnchanged` | `refuse` | what to do with an update that has no key-bearing `Before` (see _Upsert_). `assumeKeyUnchanged` is the unsafe opt-in |
+| `metadata.columns` | bool | `true` | write `_conduit_*` row columns (see _Delivery semantics_) |
+| `createTable` | bool | `false` | loudly named opt-in; see case 1 |
 | `schema.onUnknownField` | `halt`, `dlq`, `evolve` | `halt` | invariant 6 policy |
 | `schema.onTypeMismatch` | `halt`, `dlq` | `halt` | never coerces beyond Iceberg promotions |
 | `files.targetSizeBytes` | | table property, else 512 MiB | `write.target-file-size-bytes` (`properties.go:165`) |
 | `commit.retries`, `commit.timeout` | | library defaults | passed as table properties for this writer |
+| `commit.lookback` | snapshots | 200 | how far the marker lookup walks; see _Commit and ack_ |
 
 Credentials for the catalog and for object storage are explicit settings (secrets), with the same redaction rules as
 the S3 connector. There is no ambient fallback (D2).
@@ -206,74 +224,100 @@ the S3 connector. There is no ambient fallback (D2).
 // guard: ack-after-catalog-commit tests=TestExternalState_CommitFails|TestKill_
 ```
 
-`Write` returns `len(records)` only when one of two things is true: `Transaction.Commit` returned `nil`, or the
-token lookup found the commit. Everything else returns `0, err`. There is no partial success inside one `Write`: a
-batch is one snapshot, so it commits whole or not at all. (Records the schema policy refuses before step 3 are the
-exception; see _Schema handling_.)
+**The idempotency marker.** `conduit.commit-id` = hex SHA-256 over the batch's record positions, in order, each
+length-prefixed. It is written into the snapshot summary through the `snapshotProps` argument of `Append`,
+`AddDataFiles` and `NewRowDelta`; `rebaseSummary` copies caller properties into the summary
+(`table/snapshot_producers.go:1449-1450`). Two batches with the same ordered positions are the same records, so a
+snapshot carrying the id is proof that exactly these records are committed. `conduit.writer-id` (the `writer.id`
+setting) is written next to it.
 
-Classification, mirroring `doCommit` with only exported sentinels:
+**The lookup.** Reload the table, then walk the ancestry of the target branch from its head back to the snapshot the
+attempt started from (or `commit.lookback` snapshots, whichever is shorter), comparing `conduit.commit-id`. The result
+has three values: _present_, _absent_ (the walk reached the base snapshot, or the start of history, with a successful
+reload), and _indeterminate_ (the reload failed, the base snapshot is no longer an ancestor, the lookback ran out, or
+the ancestry is reported incomplete).
 
-| `errors.Is` | Meaning | Connector action |
+**The rule.**
+
+> The connector deletes no file and rebuilds no transaction except on a lookup that returned _absent_. The only
+> exception is `ErrCommitRejected` on the first attempt, where the catalog wrote nothing.
+
+Order of decisions, evaluated top to bottom, first match wins. Overlapping `errors.Is` matches are therefore harmless:
+the lookup, not the error type, decides.
+
+| # | Condition | Action |
 | --- | --- | --- |
-| `table.ErrCommitRejected` | catalog wrote nothing | delete this batch's files; nack |
-| `table.ErrCommitFailed` after the library's retries | lost every race; CAS failed, so nothing was written | delete this batch's files; nack (the engine retries or stops) |
-| `table.ErrTransactionUnusable`, `ErrConflictingDataFiles`, `ErrConflictingDeleteFiles` | validator conflict with a concurrent writer or compaction | reload, revalidate schema and spec, rebuild the transaction **reusing the written files** (files are immutable), up to `commit.retries`; then nack |
-| `table.ErrDuplicateDataFiles` on a retry | our own files are already in the table: the first attempt landed (a gateway retried it) | token lookup; found: ack |
-| none of the above (5xx, timeout, `context.Canceled`, Glue raw error, anything unclassified) | **unknown** | do not delete files; token lookup (below) |
+| 0 | Before the first send: lookup finds `conduit.commit-id` (a redelivered, identical batch whose first run landed) | ack; no file is written |
+| 1 | `Commit` returned `nil` | ack |
+| 2 | `errors.Is(err, table.ErrCommitRejected)` and this is the first attempt | delete this batch's staged files; nack |
+| 3 | any other error, including every `ErrCommitFailed`, `ErrTransactionUnusable`, `ErrConflictingDataFiles`, `ErrConflictingDeleteFiles`, `ErrDuplicateDataFiles`, `rest.ErrCommitStateUnknown`, a Glue raw error, a timeout, `context.Canceled` | run the lookup, then 4 to 6 |
+| 4 | lookup _present_ | ack. **Delete nothing, rebuild nothing** (the commit landed; the error was a replay or a lost response) |
+| 5 | lookup _indeterminate_ | nack with `iceberg.destination.commit_state_unknown`; delete nothing |
+| 6 | lookup _absent_, and the error chain contains `ErrCommitFailed` or a validator conflict | reload, revalidate schema and spec, rebuild the transaction **reusing the written files**, up to `commit.retries`; run the lookup again before each send. Out of retries: nack with `iceberg.destination.commit_conflict`; **delete nothing** |
+| 7 | lookup _absent_, any other error | nack with the error's code; delete nothing |
 
-Token lookup: reload the table, walk the ancestors of the `main` ref (or the configured branch) and compare the
-`conduit.commit-token` summary property against this batch's token. The token is a random 128-bit value per batch
-attempt chain, written in the summary through the `snapshotProps` argument that `AddDataFiles`, `Append` and
-`NewRowDelta` take. The summary carries it unchanged: `snapshot_producers.go:1454-1455` (`rebaseSummary`) copies caller
-properties into the summary. Found: ack. Not found after a successful reload: nack with
-`iceberg.destination.commit_not_found`. Reload fails: nack with `iceberg.destination.commit_state_unknown`.
+Staged files are deleted in exactly one case (row 2). Every other failure leaves them, because on a failure the
+connector cannot prove that no snapshot references them: a late landing (below) can still make them live. They are the
+table owner's orphan-file job, counted by `iceberg_files_orphaned_total`.
 
 Two residual cases, stated rather than hidden:
 
-- **A late landing.** A slow server can apply a request after the gateway timed out and after our lookup found
-  nothing. The batch is then nacked and redelivered, and its rows exist twice (append) or converge (upsert).
-  A duplicate, never a loss (invariant 3). The window is bounded by the catalog's request timeout, and the lookup
-  runs only after the client's own timeout has elapsed.
-- **Expired snapshot.** If snapshot expiry removes our commit before the lookup, the lookup says not found; same
-  outcome. The default retention makes this a window of seconds against hours or days.
-
-Orphan files from a definite failure are deleted by the connector (the library deletes only files it wrote itself,
-`table/table.go:726-731`; ours are staged by the caller). Orphans from an unknown outcome are left alone, because
-one of them may be the committed snapshot's content, and are the table owner's orphan-file job to clean.
+- **A late landing.** A slow catalog can apply a request after the client timed out and after the lookup found nothing.
+  Row 0 catches a redelivery that lands later (same ids), but only if the batch boundaries repeat. Otherwise the
+  records exist twice (`append`) or converge (`upsert`). A duplicate, never a loss (invariant 3). Every commit asserts
+  its base snapshot, so a late landing cannot apply on top of a newer batch of ours.
+- **Expired snapshot.** If expiry removes our commit before the lookup, the lookup says _absent_ or _indeterminate_;
+  same outcome. Default retention makes this a window of seconds against hours or days.
 
 ### Upsert
 
 Mechanism: equality deletes in a `RowDelta`. Alternatives are in _Alternatives considered_.
 
-**Fold.** Within a batch, keep only the **last** record per key (batch order = delivery order = per-partition order,
-invariant 4). For each surviving key:
+**Effects per record.** Each record yields effects in order, on keys:
 
-| Last op | Data file | Equality-delete file |
+| Record | Needs | Effects |
 | --- | --- | --- |
-| create, update, snapshot read | the `After` row | the key |
-| delete | none | the key |
+| create, snapshot read | key from `After` (or `Record.Key`) | `upsert(k_new, After)` |
+| update | `k_new`, and a key-bearing `Before` | if `k_old != k_new`: `delete(k_old)`; then `upsert(k_new, After)` |
+| update without a key-bearing `Before` | the same | by `upsert.beforeMissing`: `refuse` fails the record with `iceberg.destination.update_before_missing`; `assumeKeyUnchanged` treats it as `k_old == k_new` |
+| delete | key from `Record.Key`, else `Before` | `delete(k)` |
 
-The equality delete for an update removes every older row with that key; the new row has the same sequence number as
-the delete and so survives (`spec.md:1420`). Folding is also what makes the batch's net effect equal to applying its
-records one by one. It drops intermediate versions of a key that lived and died inside one batch; they were never
-observable in the table, and an `append`-mode table (or the source's own history) is where intermediate states belong.
-A `delete` for a key with no live row writes a harmless delete.
+"Key-bearing `Before`" means a structured `Before` that contains every key column. A `Before` that lacks a key
+column, or holds a null in one, is not key-bearing.
 
-**Keys.** `key.columns` names table columns. A record's key comes from `Record.Key` when it is structured, else from
-the same fields of `Payload.After` (or `Payload.Before` for a delete without a key). A raw key, a missing key column,
-a null in a column the table marks required, or a float key column fails the record with
-`iceberg.destination.key` (invariant 6): never a delete on a partial key, which would delete too much.
+**Fold.** Within a batch, keep the **last effect per key**; the effects of one record count in the order above. For
+each surviving key: an `upsert` writes the row to a data file and the key to the equality-delete file; a `delete`
+writes the key to the equality-delete file only. A key-changing update therefore always deletes its old key, and an
+old key that a later record in the same batch re-creates folds away correctly. The equality delete removes every older
+row with that key; the new row shares the delete's sequence number and survives (`spec.md:1420`). Folding makes the
+batch's net effect equal to applying its records one by one. It drops intermediate versions of a key that lived and
+died inside one batch; they were never observable in the table, and `append` mode (or the source's own history) is
+where intermediate states belong.
 
-**Partition rule (finding 2).** In `upsert` mode every partition source column must be one of `key.columns`. Checked
-when the connector opens, and re-checked whenever the table's partition spec changes under us. Violation fails closed
-with `iceberg.destination.partition_not_in_key`, naming the spec field and the fix (partition on a key column, or
-use `append`). An unpartitioned table is allowed, with a startup warning
-`iceberg.destination.global_equality_deletes`: its deletes apply to every data file, which is correct and gets slow
-as data grows.
+**What the sources actually send, read from source and not yet run.** `conduit-connector-postgres` at `8ab8b0d`,
+`source/logrepl/handler.go:840-862` (`buildRecordBefore`): with `REPLICA IDENTITY FULL`, `Before` is the whole old row;
+under `DEFAULT` or `USING INDEX`, "Before is left empty", including for an UPDATE that changes the key. The comment
+says why: emitting the key-only tuple would report NULL for other columns (invariant 6) and break the Avro encode
+(postgres#379). So **a Postgres source on default replica identity gives the destination no old key**, and with
+`upsert.beforeMissing: refuse` every update on such a table is refused. That is the correct fail-closed behaviour
+(silently keeping stale rows is the alternative) and it has a cost: `upsert` from Postgres needs
+`ALTER TABLE ... REPLICA IDENTITY FULL`, or a source change (D7). The behaviour has not been run against a server for
+this document; PR I3 adds a Postgres key-change test against a real server and cites the output. Other sources are
+unverified until the same test exists for them.
 
-**Read cost.** Every upsert commit adds delete files that readers must apply, and unpartitioned equality deletes
-are global. The writer's contribution is to keep each delete file partition-local and small. Compaction is what
-turns them back into data files (D4).
+**Keys.** `key.columns` names table columns. A record's key comes from `Record.Key` when structured, else from the same
+fields of `Payload.After` (`Payload.Before` for a delete without a key). A raw key, a missing key column, a null in a
+column the table marks required, or a float key column fails the record with `iceberg.destination.key` (invariant 6):
+never a delete on a partial key, which would delete too much.
+
+**Partition rule.** In `upsert` mode every partition source column must be one of `key.columns`. Checked when the
+connector opens, and re-checked whenever the table's partition spec changes under us. Violation fails closed with
+`iceberg.destination.partition_not_in_key`, naming the spec field and the fix. An unpartitioned table is allowed, with
+a startup warning `iceberg.destination.global_equality_deletes`: its deletes apply to every data file, which is
+correct and gets slower as data grows.
+
+**Read cost.** Every upsert commit adds delete files that readers must apply, and unpartitioned equality deletes are
+global. The writer keeps each delete file partition-local and small; compaction turns them back into data files (D4).
 
 ### Compaction-friendly writes
 
@@ -299,10 +343,15 @@ Fail closed, each with a stable code and the setting path:
 | --- | --- |
 | Hadoop, Hive, SQL or DynamoDB catalog type | `iceberg.config.catalog_type` |
 | Table does not exist and `createTable` is false | `iceberg.destination.table_missing` |
+| `table.expectedUUID` empty without `table.allowUnpinned` | `iceberg.config.table_unpinned` |
 | `table.expectedUUID` set and different | `iceberg.destination.table_replaced` |
+| Snapshots carrying our `conduit.writer-id` exist but are not ancestors of the head (branch rolled back) | `iceberg.destination.lineage_lost` |
+| Metadata files newer than the catalog's pointer exist under the table location (catalog restored) | `iceberg.destination.lineage_lost` |
+| Cannot evaluate either lineage check (no list permission, no snapshot history) | `iceberg.destination.lineage_unverifiable`, unless `lineage.allowUnverified: true` |
 | Format version 1 in `upsert` mode | `iceberg.destination.format_version` |
 | `upsert` with partition source columns outside the key | `iceberg.destination.partition_not_in_key` |
 | `key.columns` not resolvable, or a floating-point column | `iceberg.config.key_columns` |
+| `metadata.columns: true`, table lacks the `_conduit_*` columns, `createTable` false | `iceberg.config.metadata_columns` |
 | Table has a sort order or write mode this build cannot honor (UNVERIFIED which; found by test) | `iceberg.destination.unsupported_table` |
 | Static credentials absent while the catalog needs auth | `iceberg.config.credentials` |
 
@@ -341,24 +390,40 @@ Fail closed, each with a stable code and the setting path:
 ## Delivery semantics
 
 **Commit and ack line up** by construction: one `Write` is one snapshot; the ack follows the catalog's acceptance
-or the token lookup. This is invariant 1 enforced at one place.
+or a lookup that found the batch's `conduit.commit-id`. This is invariant 1 enforced at one place.
 
-**Duplicates.**
+**Duplicates, stated plainly.** `append` mode is **at-least-once with duplicates**: after a crash between commit and
+ack, the batch is redelivered and its rows are written again. The window is one batch. When the redelivered batch has
+the same ordered positions as the committed one, row 0 of the commit table finds the first run's `conduit.commit-id`
+and acks without writing; batch boundaries depend on timing, so this is best effort, not a guarantee.
 
-| Mode | Crash after commit, before ack | Late-landing request | Gateway-retried commit |
+**Readers can dedupe.** With `metadata.columns: true` (the default), every row carries:
+
+| Column | Type | Meaning |
+| --- | --- | --- |
+| `_conduit_op` | string | `create`, `update`, `delete`, `snapshot` |
+| `_conduit_position` | binary | the record's position, opaque, unique per source record: **the dedupe key** |
+| `_conduit_commit_id` | string | the `conduit.commit-id` of the snapshot that holds the row |
+| `_conduit_written_at` | timestamp (micros, UTC) | when the batch was written |
+
+A reader that wants each source record once takes one row per `_conduit_position`, preferring the earliest
+`_conduit_written_at`. A reader that wants latest-per-key in an `append` table orders by the source's own ordering
+(for example a commit timestamp in the payload); positions are opaque and the connector does not claim an order from
+them. For an exact latest-per-key table use `upsert`.
+
+| Mode | Crash after commit, before ack | Late-landing request | Gateway-replayed commit |
 | --- | --- | --- | --- |
-| `append` | batch redelivered: rows twice | batch redelivered: rows twice | detected (`ErrDuplicateDataFiles`) and resolved by token: no duplicate |
-| `upsert` | redelivered batch re-applies the same final state per key: converges, snapshot history shows two commits | same | same as append |
+| `append` | batch redelivered: rows twice (dedupe on `_conduit_position`); no duplicate if the batch repeats exactly (row 0) | batch redelivered: rows twice | one snapshot: lookup finds the id, ack, files untouched |
+| `upsert` | redelivered batch re-applies the same final state per key: converges, history shows two commits | same | same as append |
 
-At-least-once is the floor (invariant 3) and the duplicate window in `append` mode is one batch. I read the October
-rule ("a gap that can ... duplicate a record is fixed, failed closed, or the release is blocked") as aimed at
-duplicates and drops the delivery guarantees do not permit, not at the at-least-once floor itself, which the S3
-connector already documents. D5 asks DeVaris to confirm. The recommendation for CDC pipelines is `upsert`, where
-the duplicate converges.
+At-least-once is the floor (invariant 3). Whether it satisfies the October rule's wording ("a gap that can ... duplicate
+a record is fixed, failed closed, or the release is blocked") is DeVaris's decision (D5), not mine: the duplicate
+window above is neither fixed nor failed closed, and `append` stays a documented at-least-once log until D5 says
+otherwise. The recommendation for CDC pipelines is `upsert`, where the duplicate converges.
 
 **A cross-restart watermark is not offered.** Storing the last committed Conduit position in the snapshot summary
 and skipping redelivered records up to it is unsafe: positions are opaque and ordering is the source's business, so a
-watermark that is never seen again would drop every later record (invariant 3). Not a beta feature; see D5.
+watermark that is never seen again would drop every later record (invariant 3). Not a beta feature.
 
 **Ordering (invariant 4).** Batch order is delivery order. The fold keeps the last record per key. Commits are
 serial, so key order is preserved across batches. Two pipelines writing the same key to one table have no defined
@@ -410,15 +475,15 @@ decision is recorded in the PR.
 | Failure | Effect | Detection |
 | --- | --- | --- |
 | Crash after data files written, before commit | orphan files; records unacked and redelivered | orphan-file job; connector logs `files_written` vs `snapshots_committed` |
-| Crash after commit, before ack | records redelivered; duplicates in `append`, convergence in `upsert` | duplicate rows in `append` tables; two snapshots with different tokens carrying the same source positions (not logged) |
-| Catalog 409 (lost race) | retried up to the limit, then nack | `iceberg.destination.commit_conflict_total` |
-| Catalog 5xx or timeout | token lookup, then ack or nack; never a guess | `commit_state_unknown_total`, `commit_resolved_total{outcome}` |
-| Object-store write fails | nack; partial files removed best effort | `iceberg.destination.write_files` |
+| Crash after commit, before ack | records redelivered; duplicates in `append`, convergence in `upsert` | duplicate `_conduit_position` values in `append` tables |
+| Catalog 409 (lost race, or a replay of a commit that landed) | lookup first: found means ack and no file is touched; absent means rebuild with the same files up to the limit, then nack; no file is deleted | `iceberg_commits_total{result}` |
+| Catalog 5xx or timeout | lookup, then ack, or nack with `commit_state_unknown`; never a guess | `iceberg_commits_total{result}` |
+| Object-store write fails | nack; files from a failed write are left for the orphan job (only a first-attempt rejection deletes) | `iceberg.destination.write_files` |
 | Disk full (local Parquet spool, if one is used) | the connector writes straight to the table's file IO; no local spool | n/a |
 | Malformed record | prefix acked, record nacked | `iceberg.destination.schema_*`, `.key` |
 | Unpartitioned `upsert` growth | slow reads, not wrong ones | startup warning; table's delete-file count |
-| Compaction commit races ours | validator conflict, rebuild with the same files | `commit_conflict_total` |
-| Two Conduit pipelines on one table and partition | CAS contention; livelock in the worst case, never a wrong ack | `commit_conflict_total` rising; test E-CONTENTION |
+| Compaction commit races ours | validator conflict; lookup, then rebuild with the same files | `iceberg_commits_total{result="conflict"}` |
+| Two Conduit pipelines on one table and partition | CAS contention; livelock in the worst case, never a wrong ack | `iceberg_commits_total{result="conflict"}` rising; test E-CONTENTION |
 
 ## External-state catalogue
 
@@ -431,26 +496,26 @@ fails when an XFAIL case starts passing.
 | --- | --- | --- | --- |
 | 1 | Table dropped between runs | `iceberg.destination.table_missing`, pipeline stops; recreated only with `createTable: true` | `TestExternalState_TableDroppedBetweenRuns` |
 | 2 | Table dropped mid-run | next commit fails (404 or `AssertTableUUID`); nack; no ack | `TestExternalState_TableDroppedMidRun` |
-| 3 | Table dropped and recreated (new UUID) mid-run | commit refused by the UUID requirement (`transaction.go:2833`); nack; with `table.expectedUUID` set, also refused at Open after restart. Without the pin, a restart writes into the new empty table: records are delivered, not lost; the old table's history is the operator's act | `TestExternalState_TableRecreatedMidRun`, `TestExternalState_TableRecreatedAfterRestart` |
+| 3 | Table dropped and recreated (new UUID), mid-run or across a restart | `Commit` always asserts the table UUID (`transaction.go:2776`), so mid-run the commit is refused and nacked. Across a restart, `table.expectedUUID` is **required** (`iceberg.config.table_unpinned` without it, unless the loud opt-in `table.allowUnpinned`), and a mismatch at Open is `table_replaced`. A pipeline that was started with the opt-in and never pinned is the operator's explicit choice, and each Open logs the UUID it found | `TestExternalState_TableRecreatedMidRun`, `TestExternalState_TableRecreatedAfterRestart`, `TestConfig_UnpinnedTableRefused` |
 | 4 | Metadata file deleted or corrupted | load fails; coded error; stops | `TestExternalState_MetadataFileMissing` |
 | 5 | Schema changed externally mid-run (column dropped, renamed, type changed) | schema requirement fails the commit; connector reloads, revalidates the batch against the new schema, then writes or refuses by policy | `TestExternalState_SchemaChangedMidRun` |
 | 6 | Partition spec evolved mid-run | requirement fails; files rewritten under the new spec; `upsert` re-checks the partition rule and fails closed if it no longer holds | `TestExternalState_PartitionSpecEvolvedMidRun` |
 | 7 | Concurrent writer appends to the same partition | CAS conflict; library retries; under `serializable` an equality delete conflicts and the transaction is rebuilt; bounded; no wrong ack | `TestExternalState_ConcurrentWriter` |
 | 8 | Concurrent compaction rewrites data files | validator conflict; rebuild reusing our files; commit lands or nacks | `TestExternalState_ConcurrentCompaction` |
-| 9 | Commit response lost (server applied it, client saw 5xx or timeout) | token lookup finds it; ack; no duplicate rows | `TestExternalState_CommitAppliedResponseLost` |
-| 10 | Gateway retries the commit | `ErrDuplicateDataFiles` or lost CAS, resolved by token; one snapshot | `TestExternalState_GatewayRetriedCommit` |
+| 9 | Commit response lost (server applied it, client saw 5xx or timeout) | lookup finds `conduit.commit-id`; ack; no duplicate rows; no file touched | `TestExternalState_CommitAppliedResponseLost` |
+| 10 | Gateway replays the commit after it landed, then the replay gets a 409 | the library refreshes, finds our own snapshot among the concurrent ones and fails validation as `ErrConflictingDataFiles` (upsert) or `ErrDuplicateDataFiles` (append). The connector looks the id up, finds it, acks, and **deletes nothing and rebuilds nothing**. The assertion is that every data and delete file of the committed snapshot still exists and is referenced, and the row count is exact. Both modes, both error shapes | `TestExternalState_GatewayReplayedCommit409_Append`, `TestExternalState_GatewayReplayedCommit409_Upsert` |
 | 11 | Commit applied after the lookup (late landing) | batch redelivered; `append` duplicates, `upsert` converges; no loss | `TestExternalState_LateLandingCommit` |
 | 12 | Catalog unreachable, half-open connection | context deadline; unknown; lookup fails; `iceberg.destination.commit_state_unknown`; nack | `TestExternalState_CatalogHalfOpen` |
 | 13 | Credentials revoked or vended credentials expired mid-run | write or commit error; nack; credentials refreshed where the catalog vends them; stops with a coded error otherwise | `TestExternalState_CredentialsRevoked` |
-| 14 | Our uncommitted data files deleted by an orphan-file job before the commit | commit must not produce a snapshot referencing missing files: the library check is UNVERIFIED, so the connector verifies the files exist (a `HEAD` per file) before `Commit` | `TestExternalState_StagedFilesRemoved` |
+| 14 | Our uncommitted data files deleted by an orphan-file job before the commit | the connector verifies that each staged file exists before every `Commit` send (a `HEAD` per file; the library's own check is **UNVERIFIED**) and rebuilds from the records if one is gone, never committing a snapshot with a missing file | `TestExternalState_StagedFilesRemoved` |
 | 15 | Snapshot holding our commit expired before the lookup | lookup says not found; nack; duplicate possible, loss not | `TestExternalState_SnapshotExpiredBeforeLookup` |
-| 16 | Catalog restored from an older backup or the branch moved back to an earlier snapshot, in the same process | the connector remembers its last committed snapshot id and checks that it is still an ancestor of the head before every commit; if not, `iceberg.destination.lineage_lost`, stop | `TestExternalState_BranchRolledBackMidRun` |
-| 17 | Same restore, **across a restart** | **XFAIL.** The connector keeps no durable state, so it cannot know what it acked before the restart. Acked records that the restore dropped are not detected. Interim: none possible without durable connector state; the gap is in an operator action on the system of record, as in the postgres suite's "snapshot restore on one timeline" XFAIL. Needs DeVaris's written acceptance (D6) | `TestExternalState_CatalogRestoredAcrossRestart` (XFAIL) |
+| 16 | Branch moved back to an earlier snapshot, or the catalog restored, **in the same process** | the connector remembers its last committed snapshot id and checks it is still an ancestor of the head before every commit; if not, `iceberg.destination.lineage_lost`, stop | `TestExternalState_BranchRolledBackMidRun` |
+| 17 | Same restore or rollback, **across a restart** | **Fail-closed interim at Open, residual needs a written decision.** (a) If snapshots carrying our `conduit.writer-id` exist in the snapshot list or `snapshot-log` but are not ancestors of the head, the branch was rolled back: `lineage_lost`. (b) If metadata files newer than the catalog's pointer exist under the table's `metadata/` location, the catalog was restored from an older state: `lineage_lost`. If neither check can be evaluated, `lineage_unverifiable` unless the loud opt-in `lineage.allowUnverified`. Not detected: a restore that also removed the newer metadata files and the snapshots. Acked records in that window are lost without a trace and are not redelivered. That residual is not accepted by this document; D6 puts it to DeVaris with a recommendation. Feasibility of (b): `iceberg-go`'s FileIO has no list call, so it needs the object-store client and the list permission: **UNVERIFIED**, and if it cannot be built, (a) alone ships and D6 says so | `TestExternalState_CatalogRestoredAcrossRestart_RolledBackSnapshots` (a), `..._MetadataNewerThanPointer` (b), `..._Unverifiable`, `..._ResidualUndetected` (XFAIL) |
 | 18 | Branch or tag `main` replaced by a tag, or configured branch deleted | requirement fails; coded error `iceberg.destination.branch`; stops | `TestExternalState_BranchDeleted` |
 | 19 | Table format upgraded (v2 to v3) or downgraded externally | upgrade is fine; a table that now prohibits equality deletes (v4) fails `upsert` at the next Open with `iceberg.destination.format_version` | `TestExternalState_FormatVersionChanged` |
 | 20 | Pooler or proxy between connector and REST catalog replays a stale `GET` | commit's requirements fail; refresh; no ack on stale state | `TestExternalState_StaleCatalogRead` |
 
-Cases 2, 5 to 13, 16 and 20 need a fault-injecting proxy in front of the REST catalog (a small in-repo Go proxy;
+Cases 2, 5 to 13, 16, 17 and 20 need a fault-injecting proxy in front of the REST catalog (a small in-repo Go proxy;
 no new dependency). Cases that need Glue (12 and 13 against Glue, plus the `VersionId` race) run on a schedule against
 a real AWS account because Glue has no emulator in the open-source LocalStack tier (**UNVERIFIED**; the claim is
 from memory, not from the LocalStack documentation).
@@ -460,7 +525,7 @@ from memory, not from the LocalStack documentation).
 Nothing to migrate: the connector has no state of its own. Table state lives in Iceberg.
 
 - A new connector version must read tables the previous one wrote. The summary property names
-  (`conduit.commit-token`, `conduit.connector-id`, `conduit.mode`) are a public contract from the first beta:
+  (`conduit.commit-id`, `conduit.writer-id`, `conduit.mode`) are a public contract from the first beta:
   renaming one is a breaking change that needs a migration note.
 - Settings follow the deprecation rule in `CLAUDE.md` (announce, warn, remove, two minors).
 - **Rollback of the connector** is safe at any point: stop, install the previous version. Tables stay valid Iceberg.
@@ -470,7 +535,7 @@ Nothing to migrate: the connector has no state of its own. Table state lives in 
   mode's history, not silently reinterpreted (`iceberg.destination.mode_changed`; the summary property
   `conduit.mode` is what it checks).
 - iceberg-go minor bumps are Tier 1 when they touch `table`, `catalog/rest` or `catalog/glue`, because the commit
-  classification above depends on them, and the commit-classification tests (`TestClassify_*`) run against every
+  decision table above depends on them, and the decision-table tests (`TestCommitDecision_*`) run against every
   bump.
 
 ## Observability
@@ -497,8 +562,12 @@ thousands of small files" (symptom, diagnosis, compaction guidance).
 
 - **Unit and property** (`pgregory.net/rapid`): the fold. Property: applying a folded batch to a model table equals
   applying the unfolded records in order, for any sequence of create, update, delete over a small key space. Also:
-  key extraction round-trips, the commit classification table (`TestClassify_*`) over wrapped and unwrapped
-  sentinels, Avro-to-Iceberg mapping against the lossless rules.
+  key extraction round-trips, the commit decision table (`TestCommitDecision_*`): every row, with errors wrapped in
+  every combination that `iceberg-go` v0.8.0 produces (`ErrConflictingDataFiles` inside `ErrTransactionUnusable`,
+  `ErrDuplicateDataFiles` inside `ErrTransactionUnusable`, `ErrCommitFailed` alone, `ErrCommitStateUnknown`), asserting
+  that no combination reaches a file deletion without a lookup returning _absent_. Key-change property: for any
+  sequence of create, update (with and without key changes) and delete, the folded table equals the model.
+  Avro-to-Iceberg mapping against the lossless rules.
 - **Integration** against `apache/iceberg-rest-fixture` (the image the `iceberg-go` README uses,
   `README.md:318-323`) and MinIO: append, upsert, delete, schema evolve, partitioned and unpartitioned, read back
   with `iceberg-go`'s own scan **and** an independent reader (DuckDB's `iceberg` extension, or PyIceberg in a
@@ -512,9 +581,13 @@ thousands of small files" (symptom, diagnosis, compaction guidance).
 - **External-state suite:** the catalogue above, one named test per row.
 - **Acceptance v2** (SDK conformance suite) with `mode: append` and a second run with `upsert` and a key. Running
   it is the precondition for the registry label.
-- **Guard mutation gate:** `// guard: <name> tests=<regexp>` on: ack-after-commit, token lookup before ack on
-  unknown, partition-not-in-key, fold-last-wins, lineage check, staged-file existence check, key-must-be-complete.
-  The mutant that removes each must be killed.
+- **Guard mutation gate:** `// guard: <name> tests=<regexp>` on: ack-after-commit, lookup-before-any-delete,
+  lookup-before-retry, delete-only-on-first-attempt-rejection, old-key-delete-on-key-change,
+  update-without-before-refused, partition-not-in-key, fold-last-wins, lineage checks, table-pin-required,
+  staged-file existence check, key-must-be-complete. The mutant that removes each must be killed.
+- **Source premise test:** an update that changes the primary key, from a real Postgres under `REPLICA IDENTITY
+  DEFAULT` and `FULL`, through Conduit into an `upsert` table: the output is cited in PR I3 (it is the check that
+  the `buildRecordBefore` reading above is true).
 - **Upgrade:** write a table with version N, upgrade to N+1, resume, read back.
 - **Benchmarks:** benchi config committed; throughput and commit latency at a fixed batch shape. The sdk batch
   defaults above are set from it.
@@ -524,9 +597,9 @@ thousands of small files" (symptom, diagnosis, compaction guidance).
 
 | PR | Scope | Tier | Why |
 | --- | --- | --- | --- |
-| I1 | Scaffold, config, REST and Glue clients, Open-time checks, `createTable`, test harness and fault proxy | Tier 2 | No record flow; all fail-closed checks live here and are tested |
-| I2 | `append` write path, commit and ack, classification, token lookup, orphan handling, kill test | **Tier 1** | Ack logic and commit protocol (invariant 1) |
-| I3 | `upsert`: fold, key extraction, equality-delete row delta, partition rule | **Tier 1** | Record flow and what the table contains (invariants 3, 4, 6) |
+| I1 | Scaffold, config, REST and Glue clients, Open-time checks (table pin, lineage), `createTable`, test harness and fault proxy | Tier 2 | No record flow; all fail-closed checks live here and are tested |
+| I2 | `append` write path, commit and ack, `conduit.commit-id` marker and lookup, the decision table, orphan handling, `_conduit_*` columns, kill test | **Tier 1** | Ack logic and commit protocol (invariant 1) |
+| I3 | `upsert`: fold, key extraction, key-change deletes, `upsert.beforeMissing`, equality-delete row delta, partition rule, Postgres key-change test | **Tier 1** | Record flow and what the table contains (invariants 3, 4, 6) |
 | I4 | Schema policy and evolution, type mapping | **Tier 1** | Invariant 6 on data written |
 | I5 | External-state suite remainder, Nessie and Glue lanes, guard marks, chaos | Tier 2 | Tests and CI; the Tier 1 PRs ship the tests for their own behaviour |
 | I6 | Acceptance v2, registry entry (`beta`), benchi, docs, `llms.txt`, runbooks, example pipeline | Tier 2 | Docs and certification |
@@ -539,49 +612,49 @@ status before I2 merges.
 
 | # | Decision | Recommendation |
 | --- | --- | --- |
-| D1 | **Depend on iceberg-go at v0.8.0**, a pre-1.0 module released six days before this document, with two minors in eight weeks. | Yes, pinned to a tag, with the classification tests run on every bump. The alternatives (own metadata writer, JVM sidecar) cost more and fail more. Mark the connector `beta` until iceberg-go reaches 1.0 or has three releases without a commit-path change. |
+| D1 | **Depend on iceberg-go at the v0.8.0 tag**, a pre-1.0 module released six days before the first draft, with two minors in eight weeks, and a commit path that already differs between the tag and `main`. | Yes, pinned to the tag, with the decision-table tests run on every bump. The alternatives (own metadata writer, JVM sidecar) cost more and fail more. Mark the connector `beta` until iceberg-go reaches 1.0 or has three releases without a commit-path change. |
 | D2 | **Standalone with explicit credentials only**, or built in with the ambient-credentials operator policy. | Standalone, explicit only. The policy covers built-ins only (#3043 is open for standalone), and the engine binary stays small. Revisit ambient for standalone after #3043. |
 | D3 | **Cloud accounts for CI.** Glue needs a real AWS account on schedule; Nessie needs only a container. Needs a budget cap and repository secrets (same decision as the v0.23 plan's item 3). | Approve one AWS account with a cap; run Glue on a schedule and on same-repo PRs. |
 | D4 | **Compaction.** Ship none in the beta, or an opt-in `maintenance.*` that runs `RewriteDataFiles` and `ExpireSnapshots` from the connector. | None in the beta. Document external compaction (Spark, Trino, the catalog's optimizer). A maintenance loop competes for the same CAS and ties a data-path component to a schedule; decide it for GA from beta feedback. |
 | D5 | **Duplicates in `append` after a crash** (one batch window) count as the at-least-once floor, not as the October rule's duplicate gap. And no cross-restart watermark. | Confirm yes. Point CDC users at `upsert`. If you read the rule the other way, `append` cannot ship and the connector offers `upsert` only. |
-| D6 | **Accept case 17 as an XFAIL** (catalog restored across a restart; the connector has no durable state). | Accept in writing on the PR that lands it, with the in-process check (case 16) as the interim. The only fix is durable connector state (a persisted last-snapshot id), which needs its own design. |
-| D7 | **`upsert` partition rule.** Require partition columns to be key columns (fails closed) or allow arbitrary partitioning with a `Before` image requirement. | Fail closed on the key rule. Requiring `Before` images pushes `REPLICA IDENTITY FULL` onto every source and still cannot be proven per record. |
+| D6 | **Residual of case 17**: a catalog restore or branch rollback across a restart that the Open-time checks cannot see (the restore also removed the newer metadata files and snapshots). Acked records are lost silently. | The Open-time checks (a) and (b) and the required table pin are the fail-closed interim and ship with I1. For the residual, accept in writing on I5's PR, or block GA on durable connector state (a persisted last-snapshot id with its own design). Recommendation: accept for beta, block GA. |
+| D7 | **Key-changing updates need the old key, and the Postgres source drops it under default replica identity** (`handler.go:840-862`). Options: refuse updates without a key-bearing `Before` (the default here), require `REPLICA IDENTITY FULL` on source tables, or change the Postgres source to carry the old key (Tier 1 in that repository, with the Avro nullability problem of postgres#379). | Keep `refuse` as the default and document `REPLICA IDENTITY FULL`. Open a separate design for the source to emit the old key. Do not ship `assumeKeyUnchanged` as a recommendation. |
 | D8 | **Order of work.** Iceberg depends on the family's Avro-to-Arrow converter (O2 in the object-storage doc). | Build the converter once, in the family core, and land it first. If the family doc is not approved, add the converter to this estimate (see below). |
+| D9 | **`table.expectedUUID` required.** It makes every pipeline config carry a UUID and a create-then-pin step. | Required, with the `table.allowUnpinned` opt-in. Without a pin a replaced table is not detectable after a restart, and the October rule says fail closed at a replaced resource. |
 
 ## Effort estimate
 
 Agent-days. Model: **build days** plus review rounds, **4 per Tier 1 PR and 2 per Tier 2 PR, 0.5 to 2 hours per
 round**, one agent-day = 8 hours. Review days are therefore 0.25 to 1.00 for Tier 1 and 0.13 to 0.50 for Tier 2.
-Build days are the author's own estimate with no padding; the unknowns that could move them are listed after the
-table instead of being folded in.
+Build days are the reviewer's re-derivation of the first draft's numbers (20 against 29), adopted here. The unknowns
+that could move them are listed after the table instead of being folded in.
 
 | PR | Tier | Build (d) | Review rounds | Review (d) | Total (d) |
 | --- | --- | --- | --- | --- | --- |
-| I1 scaffold, catalogs, Open checks, harness | 2 | 5 | 2 | 0.13-0.50 | 5.13-5.50 |
-| I2 append write path, commit protocol, kill test | 1 | 6 | 4 | 0.25-1.00 | 6.25-7.00 |
-| I3 upsert | 1 | 5 | 4 | 0.25-1.00 | 5.25-6.00 |
-| I4 schema policy and evolution | 1 | 4 | 4 | 0.25-1.00 | 4.25-5.00 |
-| I5 external-state suite, Nessie and Glue lanes | 2 | 5 | 2 | 0.13-0.50 | 5.13-5.50 |
-| I6 acceptance, registry, benchi, docs, runbooks | 2 | 4 | 2 | 0.13-0.50 | 4.13-4.50 |
-| **Total** | | **29** | | **1.13-4.50** | **30.1-33.5** |
+| I1 scaffold, catalogs, Open checks (pin, lineage), harness | 2 | 3 | 2 | 0.13-0.50 | 3.13-3.50 |
+| I2 append write path, commit marker and lookup, decision table, kill test | 1 | 4 | 4 | 0.25-1.00 | 4.25-5.00 |
+| I3 upsert, including the key-change fix | 1 | 3.5 | 4 | 0.25-1.00 | 3.75-4.50 |
+| I4 schema policy and evolution | 1 | 3 | 4 | 0.25-1.00 | 3.25-4.00 |
+| I5 external-state suite, Nessie and Glue lanes | 2 | 4 | 2 | 0.13-0.50 | 4.13-4.50 |
+| I6 acceptance, registry, benchi, docs, runbooks | 2 | 2.5 | 2 | 0.13-0.50 | 2.63-3.00 |
+| **Total** | | **20** | 18 | **1.13-4.50** | **21.1-24.5** |
 
-Midpoint about 32 agent-days. Not in the number:
+Not in the number:
 
-- **The Avro-to-Arrow converter and Parquet type map.** About 3 build days plus one Tier 1 review (0.25 to 1.00),
-  built once in the object-storage family (O2). If that document is not approved, add it here: 3.25 to 4.00 days.
+- **The Avro-to-Arrow converter and Parquet type map**, charged to the object-storage family document (its PR O2). If
+  that document is not approved and this one is, this connector carries it: about 3 build days plus one Tier 1 review.
 - **Real-cloud CI cost and account setup** (D3), and wall-clock time waiting for DeVaris's Tier 1 sign-offs.
-- **iceberg-go surprises.** The two named spikes (staged-schema writes, the Nessie signing interop) and the
-  unknown "unsupported table" list (Open-time checks) are where the build days are least certain. A spike that fails
-  changes the design in the PR that finds it, not the estimate.
-- **In-connector compaction** (D4): not estimated; roughly a Tier 1 PR of its own if chosen.
-- **GA** (the `postgres-iceberg` template, OpenLineage): later roadmap items.
+- **iceberg-go surprises.** The named spikes (staged-schema writes, the Nessie signing interop, listing metadata files
+  for case 17(b), the meaning of the checked ancestry helpers) are where the build days are least certain. A spike that
+  fails changes the design in the PR that finds it, not the estimate.
+- **Source change for old keys** (D7): a separate design and a Tier 1 PR in `conduit-connector-postgres`, not estimated.
+- **In-connector compaction** (D4) and **GA** (the `postgres-iceberg` template, OpenLineage): later.
 
-These are agent-days, not the engineer-weeks in `docs/catalog-inventory.md` ("8-12 engineer-weeks"); the two
-are not comparable and the inventory figure is not restated here.
+These are agent-days, not the engineer-weeks in `docs/catalog-inventory.md`; the two are not comparable.
 
-Realistic shape: I1 and I2 can show a working `append` pipeline in roughly 11 agent-days; `upsert` and schema policy
-follow; the item is "beta" when I1 to I6 are merged and the chaos and external-state suites are green on `main`.
-The v0.23 catalog plan expects this item to slip to v0.24; this estimate does not contradict that.
+Shape: I1 and I2 give a working `append` pipeline in roughly 8 agent-days; `upsert` and schema policy follow; the item
+is "beta" when I1 to I6 are merged and the chaos and external-state suites are green on `main`. The v0.23 catalog plan
+expects this item to slip to v0.24; this estimate does not contradict that.
 
 ## Related
 
@@ -595,5 +668,5 @@ The v0.23 catalog plan expects this item to slip to v0.24; this estimate does no
 - `20261103-archv2-destination-batch-timing.md` (engine-owned batching)
 - `20261014-s3-sink-parity.md` (write-count and ack pattern this document follows)
 - `20260823-avro-codec-archived-decoder-advisories.md`
-- `apache/iceberg-go` `603718b4`, v0.8.0; Iceberg spec `format/spec.md` and `rest-catalog-open-api.yaml` (2026-12-03);
+- `apache/iceberg-go` v0.8.0 (`31c1c25`); Iceberg spec `format/spec.md` and `rest-catalog-open-api.yaml` (2026-12-03);
   `conduitio-labs/conduit-connector-s3-iceberg` README; Nessie `site/docs/guides/iceberg-rest.md`
