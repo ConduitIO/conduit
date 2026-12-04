@@ -1050,6 +1050,23 @@ func (r *Runtime) initProfiling(ctx context.Context) (deferred func(), err error
 			}
 		})
 	}
+	if r.Config.Dev.MutexProfile != "" {
+		// Fraction 1 records every contention event. Diagnostic only: it
+		// slows a contended hot path, so no measured benchmark rate may come
+		// from a run that sets it.
+		runtime.SetMutexProfileFraction(1)
+		deferFunc(func() {
+			f, err := os.Create(r.Config.Dev.MutexProfile)
+			if err != nil {
+				r.logger.Err(ctx, err).Msg("could not create mutex profile")
+				return
+			}
+			defer f.Close()
+			if err := pprof.Lookup("mutex").WriteTo(f, 0); err != nil {
+				r.logger.Err(ctx, err).Msg("could not write mutex profile")
+			}
+		})
+	}
 	return
 }
 
