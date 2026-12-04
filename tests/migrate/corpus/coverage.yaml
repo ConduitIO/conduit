@@ -10,7 +10,7 @@ schemaVersion: 1
 families:
   debezium-postgres:  {run: offline}
   debezium-mysql:     {run: offline}
-  jdbc-source:        {run: none, reason: "no case yet; owned by #3006"}
+  jdbc-source:        {run: offline}
   jdbc-sink:          {run: offline}
   s3-sink:            {run: offline}
   elasticsearch-sink: {run: offline}

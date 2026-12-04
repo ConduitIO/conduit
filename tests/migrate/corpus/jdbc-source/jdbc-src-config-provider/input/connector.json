@@ -1,0 +1,13 @@
+{
+    "name": "jdbc-src-config-provider",
+    "config": {
+        "connector.class": "io.confluent.connect.jdbc.JdbcSourceConnector",
+        "connection.url": "jdbc:postgresql://pg.internal.example:5432/shop",
+        "connection.user": "${file:/etc/kafka-connect/db.properties:user}",
+        "connection.password": "${file:/etc/kafka-connect/db.properties:password}",
+        "mode": "timestamp",
+        "timestamp.column.name": "updated_at",
+        "table.include.list": "public.orders,public.items",
+        "topic.prefix": "shop-"
+    }
+}

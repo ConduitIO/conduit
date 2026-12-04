@@ -1143,7 +1143,7 @@ Separately, the doc's central "the pipeline halts" premise does not hold on eith
 | Chaos suite for Kafka | Shipped: `test/chaos/sigkill_test.go` (`TestSIGKILL_ResumeNoGap`), `.github/workflows/chaos.yml`, both brokers. The "does not exist yet" line in _Test plan_ is out of date | holds (doc stale) |
 | Position format | Unchanged: JSON `{GroupID, Topic, Partition, Offset}` (`source/position.go:23-28`) | holds |
 
-### Premise 1: "the pipeline halts" (Error policy, Failure modes, Ordering sign-off, Decision 6). Must be redesigned.
+### Premise 1: "the pipeline halts" (Error policy, Failure modes, Ordering sign-off, Decision 6). Must be redesigned
 
 The doc says that every mirror code, and every post-enqueue broker error, "halts the pipeline", and that the damage
 from an out-of-order partition is therefore "bounded". That is not what the engine does under the default DLQ.
@@ -1248,17 +1248,18 @@ Layer (b) is a Tier 1 change under either option (option 1: the engine start pat
 both engines and the `Open` check). Layer (a) is Tier 1 in the connector because it changes `Open` for a data-path
 feature.
 
-### Premise 2: "documented limitation" for timestamp, retention and size checks. Must be fixed, not documented.
+### Premise 2: "documented limitation" for timestamp, retention and size checks. Must be fixed, not documented
 
 The shipped README paragraph ("Timestamp topic-config checks are not yet enforced") describes the retention case, which
 the design itself calls "a silent loss from the mirror's point of view" (_Timestamp preconditions_, spike 7: records
 with a 10-day-old CreateTime on a topic with `retention.ms=90000` were deleted within the first sample while the broker
 acked the write). CLAUDE.md, "Rules from the October 2026 data-loss incidents", says a documented limitation is never a
-resolution for data loss, and that where code cannot tell whether continuing is safe it fails closed. Verdict:
-`mirror` as shipped has a data-loss gap that the design had closed and the code does not. The checks in
-_Timestamp preconditions_, _Topic configuration checks_ and _Record size_ are not optional follow-ups. REQUIRED AMENDMENT. Mirror mode enforces the checks, or refuses to start with a coded error. The shipped Kafka
-connector (`conduit-connector-kafka` `README.md:221-225`) documents the checks as not yet enforced, which loses data
-silently, so a README note is not an interim and every sentence that offered one is withdrawn. Two stages:
+resolution for data loss, and that where code cannot tell whether continuing is safe it fails closed. Verdict: `mirror`
+as shipped has a data-loss gap that the design had closed and the code does not. The checks in _Timestamp
+preconditions_, _Topic configuration checks_ and _Record size_ are not optional follow-ups. REQUIRED AMENDMENT. Mirror
+mode enforces the checks, or refuses to start with a coded error. The shipped Kafka connector (`conduit-connector-kafka`
+`README.md:221-225`) documents the checks as not yet enforced, which loses data silently, so a README note is not an
+interim and every sentence that offered one is withdrawn. Two stages:
 
 - Fail-closed interim, until PR 1 lands. With `mirror` enabled, `Open` fails with `KAFKA_TOPIC_CONFIG_UNREADABLE`
   (the existing code name; nothing reads the config yet, so nothing can be verified) unless the explicit, loudly named
@@ -1303,7 +1304,7 @@ Two gates, described here and not written here:
   the same PR that bumps the pin, and the check fails closed if it cannot read either version. Per CLAUDE.md the
   Process maturity table gets a row for it in the PR that adds it.
 
-### Premise 3: shutdown reading (_Shutdown_ section). Holds in substance, line references and one open question changed.
+### Premise 3: shutdown reading (_Shutdown_ section). Holds in substance, line references and one open question changed
 
 Re-read at `160fdf6f`. The doc's `file:line` references have moved:
 
@@ -1327,7 +1328,7 @@ re-read v0.18.1's `destination.go`, so the `1 m` waits and `settleTimeout` inter
 | --- | --- | --- |
 | Source ack byte cap (#3471, merged) | Bounds unacked source bytes in the engine (`DefaultSourceAckBacklogBytes = 128 MiB`, a waiter flushes the persister). A stalled mirror destination backs the Kafka source up at the cap instead of growing memory. The Kafka source's `Ack` still calls `CommitRecords` for the acked prefix (`source/franz.go:361`). Records with `emitMirrorMetadata` are larger (base64 headers), so they reach the byte cap sooner; no behaviour change, no new failure | holds |
 | Arch-v2 shared DLQ (#3508) | Same default (window 1, threshold 0), now one DLQ per pipeline on arch-v2. Does not change the recovery loop above. "DLQs do not apply" advice stands | holds, see Premise 1 |
-| Durable state commits (#3485, conduit-commons v0.14.0) | Engine position and state persistence. The mirror keeps no state and its position format is unchanged. Kafka offsets are committed by the connector with `CommitRecords`, not by the engine store | holds |
+| Durable state commits (#3485, `conduit-commons` v0.14.0) | Engine position and state persistence. The mirror keeps no state and its position format is unchanged. Kafka offsets are committed by the connector with `CommitRecords`, not by the engine store | holds |
 | Bounded processor teardown (#3483), `processor.timeout` (#3487, open) | Processors only; the mirror path has none | holds |
 | Recovery bound (#2997 via #3521, merged `7823a228`) and closed fatal list (#3486) | Central to Premise 1. The bound exists but is off by default, so the design fails closed on it (two layers, Premise 1) | must be redesigned |
 | `debezium.encode` (#3183) | No overlap: `mirror` rejects any `sdk.record.format` other than the default, so a Debezium format is a config error (`destination/config.go:151-185`) | holds |
@@ -1366,8 +1367,8 @@ Status: major. The record-shape design holds and is implemented. Three things do
 3. Bounded enqueue, `ForceMetadataRefresh` retry, metrics and runbooks **need amendment** as listed.
 
 Nothing in the data-loss class is made worse than the design allowed by anything merged since (the ack byte cap, durable
-commits, shared DLQ and the #3521 tracker do not make it worse; #3521 gives the bound, off by default). `mirror` should not be certified or emitted by `migrate` until
-items 1 and 2 are closed.
+commits, shared DLQ and the #3521 tracker do not make it worse; #3521 gives the bound, off by default). `mirror` should
+not be certified or emitted by `migrate` until items 1 and 2 are closed.
 
 ### UNVERIFIED in this pass
 
@@ -1390,8 +1391,9 @@ Model: build days per PR plus review rounds at 0.25 day per round (a review-plus
 time on 2026-12-03; #3521 took 5 verdicts in about 2.7 h). Tier 1 PRs: 4 rounds (point), range 2 to 4. Tier 2/3 PRs: 1
 round (point), range 1 to 2. Human sign-off wait is not counted. Unit: agent-days. Build days include the tests,
 real-broker runs (Kafka and Redpanda) and docs for that PR; each gate or test is owned by exactly one PR. Build figures
-are small on purpose: they are calibrated on observed throughput (#3471 Tier 1 open to merge 18 h; #3521 3 h; #3183 +2.9k
-lines 6 h; postgres #341 +3.1k lines 6 h; kafka #330 minutes). The doc-only drift amendment (this section) is already done and not counted.
+are small on purpose: they are calibrated on observed throughput (#3471 Tier 1 open to merge 18 h; #3521 3 h; #3183
++2.9k lines 6 h; postgres #341 +3.1k lines 6 h; kafka #330 minutes). The doc-only drift amendment (this section) is
+already done and not counted.
 
 | PR | Scope | Tier | Build days | Rounds (low/point/high) | Review days (low/point/high) | Total, point | Range |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -1399,14 +1401,14 @@ lines 6 h; postgres #341 +3.1k lines 6 h; kafka #330 minutes). The doc-only drif
 | 2. kafka | Refresh interval and failure budget, record size and `batchBytes` checks, timer covers the enqueue loop, `ForceMetadataRefresh` bounded retry, topic check at `Open` | 1 | 1.25 | 2 / 4 / 4 | 0.5 / 1.0 / 1.0 | 1.25 + 1.0 = 2.25 | 1.75 to 2.25 |
 | 3. kafka | Prometheus metrics (post-enqueue errors and the rest), runbooks under `docs/operations/`, README and `conduit.io` docs and `llms.txt`, drop the README limitation | 2 | 0.75 | 1 / 1 / 2 | 0.25 / 0.25 / 0.5 | 0.75 + 0.25 = 1.0 | 1.0 to 1.25 |
 | 4. kafka | External-state catalogue beyond PR 1: destination topic dropped and recreated, stale partition cache, source reset, failover mid-batch, expected failures | 1 | 0.75 | 2 / 4 / 4 | 0.5 / 1.0 / 1.0 | 0.75 + 1.0 = 1.75 | 1.25 to 1.75 |
-| 5. conduit | Superseding ADR re-taking Decision 6 (docs; DeVaris signs it) | 2/3 | 0.25 | 1 / 1 / 2 | 0.25 / 0.25 / 0.5 | 0.25 + 0.25 = 0.5 | 0.5 to 0.75 |
-| 6. conduit | Engine side of layer (b): under option 1 the refusal `pipeline.recovery_bound_required` at start; under option 2 the setting injection in both engines (same build figure, UNVERIFIED). Chaos under the default DLQ | 1 | 1.0 | 2 / 4 / 4 | 0.5 / 1.0 / 1.0 | 1.0 + 1.0 = 2.0 | 1.5 to 2.0 |
+| 5. `conduit` | Superseding ADR re-taking Decision 6 (docs; DeVaris signs it) | 2/3 | 0.25 | 1 / 1 / 2 | 0.25 / 0.25 / 0.5 | 0.25 + 0.25 = 0.5 | 0.5 to 0.75 |
+| 6. `conduit` | Engine side of layer (b): under option 1 the refusal `pipeline.recovery_bound_required` at start; under option 2 the setting injection in both engines (same build figure, UNVERIFIED). Chaos under the default DLQ | 1 | 1.0 | 2 / 4 / 4 | 0.5 / 1.0 / 1.0 | 1.0 + 1.0 = 2.0 | 1.5 to 2.0 |
 
-Arithmetic. Build: 1.25 + 1.25 + 0.75 + 0.75 + 0.25 + 1.0 = 5.25. Review, point: four Tier 1 PRs (1, 2, 4, 6) at 4 x 0.25 =
-1.0 each is 4.0, plus two Tier 2/3 PRs (3, 5) at 1 x 0.25 = 0.25 each is 0.5, so 4.5. Point total 5.25 + 4.5 = **9.75
-agent-days**. Low: 5.25 + (4 x 0.5 + 2 x 0.25) = 5.25 + 2.5 = 7.75. High: 5.25 + (4 x 1.0 + 2 x 0.5) = 5.25 + 5.0 = 10.25.
-Range **7.75 to 10.25**. The release-pin CI check and checklist item (Drift check, Release pin) are small; they ride in
-PR 5's chore scope and add no separate line, which is a judgement, not a measurement.
+Arithmetic. Build: 1.25 + 1.25 + 0.75 + 0.75 + 0.25 + 1.0 = 5.25. Review, point: four Tier 1 PRs (1, 2, 4, 6) at 4 x
+0.25 = 1.0 each is 4.0, plus two Tier 2/3 PRs (3, 5) at 1 x 0.25 = 0.25 each is 0.5, so 4.5. Point total 5.25 + 4.5 =
+**9.75 agent-days**. Low: 5.25 + (4 x 0.5 + 2 x 0.25) = 5.25 + 2.5 = 7.75. High: 5.25 + (4 x 1.0 + 2 x 0.5) = 5.25 +
+5.0 = 10.25. Range **7.75 to 10.25**. The release-pin CI check and checklist item (Drift check, Release pin) are small;
+they ride in PR 5's chore scope and add no separate line, which is a judgement, not a measurement.
 
 PRs 1, 2 and 4 are connector-only and can run in parallel; PR 1 carries both fail-closed interims and goes first; PR 6
 is the critical path and is gated on PR 5 and on the protocol decision below. Calendar time is longer than the
