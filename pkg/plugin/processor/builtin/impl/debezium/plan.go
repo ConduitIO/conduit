@@ -61,12 +61,28 @@ const (
 // value and headers (design table "One WAL change, several messages").
 func expandPlan(rec opencdc.Record, d *descriptor, cfg encodeConfig, now time.Time) ([]message, error) {
 	op := rec.Metadata[metaOp]
+	// Refuse an operation this encoder does not encode before reading anything
+	// else, so the code is the same whatever else the record carries.
+	switch op {
+	case "c", "r", "u", "d":
+	default:
+		// Invariant 3: a record this encoder cannot encode fails; it is never
+		// dropped and never encoded as another operation.
+		return nil, unsupportedOp(op)
+	}
 	topic := rec.Metadata[metaTopic]
 	if topic == "" {
 		return nil, newCoded(CodeDescriptorMissing, "record has no debezium.topic metadata",
 			"Run this processor only on records produced by the Postgres source in debezium mode.")
 	}
 
+	// The descriptor's Decimal defaults are rendered for decimal.format once
+	// per record, so every schema written below is the one the converter would
+	// have produced.
+	d, err := d.forDecimalFormat(cfg.DecimalFormat)
+	if err != nil {
+		return nil, err
+	}
 	keySchema := d.Key
 	src, err := sourcePayload(rec.Metadata)
 	if err != nil {
@@ -116,9 +132,7 @@ func expandPlan(rec opencdc.Record, d *descriptor, cfg encodeConfig, now time.Ti
 		return msgs, nil
 
 	default:
-		return nil, newCoded(CodeUnsupportedType,
-			fmt.Sprintf("debezium.op %q is not supported by this encoder", op),
-			"This revision encodes create, read, update and delete events; truncate and logical-decoding messages arrive in a later revision.")
+		return nil, unsupportedOp(op) // unreachable: refused above
 	}
 }
 
@@ -159,7 +173,10 @@ func pkChangePlan(rec opencdc.Record, keySchema *schema, d *descriptor, cfg enco
 	if err != nil {
 		return nil, err
 	}
-	createVal, err := serializeValue(nil, rec.Payload.After, d, cfg, src, tx, "c", now)
+	// Debezium counts the create as the next event of the transaction: in the
+	// goldens the delete carries total_order and data_collection_order n and
+	// the create n+1. The record carries the delete's counters.
+	createVal, err := serializeValue(nil, rec.Payload.After, d, cfg, src, nextEventTx(tx), "c", now)
 	if err != nil {
 		return nil, err
 	}
@@ -169,6 +186,32 @@ func pkChangePlan(rec opencdc.Record, keySchema *schema, d *descriptor, cfg enco
 		{Topic: topic, Key: oldKeyBytes, Value: nil, Headers: []planHeader{{Key: headerNewKey, Value: &newKeyHeader}}},
 		{Topic: topic, Key: newKeyBytes, Value: createVal, Headers: []planHeader{{Key: headerOldKey, Value: &oldKeyHeader}}},
 	}, nil
+}
+
+// unsupportedOp is the refusal for a debezium.op the encoder does not encode.
+func unsupportedOp(op string) error {
+	return newCoded(CodeOperationUnsupported,
+		fmt.Sprintf("debezium.op %q is not supported by this encoder", op),
+		"This revision encodes create, read, update and delete events. Truncate (t) and logical decoding messages (m) are not encoded yet; do not route them to this processor.")
+}
+
+// nextEventTx returns the transaction block of the event after the one tx
+// describes: both order counters advance by one. nil stays nil (transaction
+// metadata off).
+func nextEventTx(tx map[string]any) map[string]any {
+	if tx == nil {
+		return nil
+	}
+	out := make(map[string]any, len(tx))
+	for k, v := range tx {
+		out[k] = v
+	}
+	for _, k := range []string{"total_order", "data_collection_order"} {
+		if n, ok := out[k].(int64); ok {
+			out[k] = n + 1
+		}
+	}
+	return out
 }
 
 // recordKey extracts the record key as a map.

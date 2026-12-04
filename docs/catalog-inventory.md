@@ -217,6 +217,7 @@ Registered in `pkg/plugin/processor/builtin/registry.go`. All have unit tests an
 | `clone` | Emit N copies of each record | None | |
 | `cohere.command`, `cohere.embed`, `cohere.rerank` | Text generation, embeddings and reranking through Cohere | Cohere API | Overlaps `ai.embed` (Cohere provider) |
 | `custom.javascript` | Run user JavaScript per record | None | In-process JavaScript VM; any state a script keeps lives in memory and is lost on restart |
+| `debezium.encode` | Encode a Postgres Debezium-mode record into the Debezium envelope and message plan (JsonConverter; Avro, truncate, logical messages and the context headers are refused with coded errors until later PRs) | None | Opposite direction of `unwrap.debezium`; byte-compared against real Debezium goldens |
 | `error` | Fail records (routes them to the DLQ) | None | |
 | `field.convert` | Convert a field to `string`, `int`, `float`, `bool` or `time` | None | Key and payload only |
 | `field.exclude` | Remove fields, including metadata | None | |

@@ -8,13 +8,14 @@ import (
 )
 
 const (
-	encodeConfigDebeziumCompat         = "debezium.compat"
-	encodeConfigJsonDecimalFormat      = "json.decimal.format"
-	encodeConfigKeyConverter           = "key.converter"
-	encodeConfigKeyJsonSchemasEnable   = "key.json.schemas.enable"
-	encodeConfigTombstonesOnDelete     = "tombstones.on.delete"
-	encodeConfigValueConverter         = "value.converter"
-	encodeConfigValueJsonSchemasEnable = "value.json.schemas.enable"
+	encodeConfigDebeziumCompat                 = "debezium.compat"
+	encodeConfigDebeziumExtendedHeadersEnabled = "debezium.extended.headers.enabled"
+	encodeConfigJsonDecimalFormat              = "json.decimal.format"
+	encodeConfigKeyConverter                   = "key.converter"
+	encodeConfigKeyJsonSchemasEnable           = "key.json.schemas.enable"
+	encodeConfigTombstonesOnDelete             = "tombstones.on.delete"
+	encodeConfigValueConverter                 = "value.converter"
+	encodeConfigValueJsonSchemasEnable         = "value.json.schemas.enable"
 )
 
 func (encodeConfig) Parameters() map[string]config.Parameter {
@@ -26,6 +27,12 @@ func (encodeConfig) Parameters() map[string]config.Parameter {
 			Validations: []config.Validation{
 				config.ValidationInclusion{List: []string{"2.6", "3.5"}},
 			},
+		},
+		encodeConfigDebeziumExtendedHeadersEnabled: {
+			Default:     "false",
+			Description: "ExtendedHeaders mirrors extended.headers.enabled: the\n__debezium.context.* headers on every message. They are not produced\nyet, so true is refused at configure time with\ndebezium.extended_headers_unsupported instead of being ignored. Debezium\n3.3 and later turn it on by default, so a migrated pipeline must set it\nto false explicitly or wait for the headers (issue #3384).",
+			Type:        config.ParameterTypeBool,
+			Validations: []config.Validation{},
 		},
 		encodeConfigJsonDecimalFormat: {
 			Default:     "BASE64",
