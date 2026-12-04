@@ -69,6 +69,7 @@ func TestExtractCapabilities_Paraphrases(t *testing.T) {
 			"exclude the internal_notes field from every record",
 			"mask the credit card number",
 			"redact pii before publishing",
+			"remove only the ssn field from every record", // #2943 case 1: still a mask
 		},
 		not: []string{
 			"remove duplicates before writing to s3",
@@ -81,6 +82,12 @@ func TestExtractCapabilities_Paraphrases(t *testing.T) {
 			"archive kafka messages to s3, renaming the 'ts' field to 'timestamp' before writing", // corpus
 			"rename ts to timestamp",
 			"the user_id column gets renamed to customer_id",
+			"rename the id field to user_id",
+		},
+		not: []string{
+			"rename the topic to orders_v2",            // #2943 case 5
+			"rename the kafka topic and the s3 bucket", // same
+			"rename the pipeline once it is running",   // same
 		},
 	}, {
 		tag: capSet,
@@ -93,6 +100,9 @@ func TestExtractCapabilities_Paraphrases(t *testing.T) {
 		not: []string{
 			"set up a pipeline from postgres to kafka",
 			"add more partitions to the kafka topic",
+			"set retries to 3 and keep the id field",          // #2943 case 4: the field belongs to "keep"
+			"keep the id field and set retries to 3",          // same, noun first
+			"retain the email column, then set the log level", // same
 		},
 	}, {
 		tag: capConvert,
@@ -100,9 +110,13 @@ func TestExtractCapabilities_Paraphrases(t *testing.T) {
 			"stream postgres orders to kafka, converting the amount field to a floating point number before publishing", // corpus
 			"convert the price field to an integer",
 			"cast the quantity column to a string",
+			"change the age field from string to int",
+			"convert the age field from string to integer",
 		},
 		not: []string{
 			"convert this kafka connect setup to conduit",
+			"convert the payload field to json", // #2943 case 3: json.encode alone
+			"cast the body field as base64",     // same, other codec
 		},
 	}, {
 		tag: capSplit,
@@ -120,10 +134,13 @@ func TestExtractCapabilities_Paraphrases(t *testing.T) {
 			"consume kafka connect formatted messages from a topic and upsert them into postgres, unwrapping the kafka connect envelope first", // corpus
 			"strip the kafka connect envelope and write the rows to postgres",
 			"unwrap kafkaconnect records before the s3 sink",
+			"unwrap the kafka connect envelope, then write to postgres",
 		},
 		not: []string{
 			"migrate my kafka connect deployment to conduit",
 			"read from kafka and connect it to postgres",
+			"read from kafka, connect it to postgres and unwrap the envelope", // #2943 case 2
+			"consume kafka; connect to postgres and unwrap the envelope",
 		},
 	}, {
 		tag: capUnwrapDebezium,
@@ -143,8 +160,12 @@ func TestExtractCapabilities_Paraphrases(t *testing.T) {
 			"filter out test events",
 			"only keep rows where status is active",
 			"skipping heartbeat messages, copy kafka to s3",
+			"only include orders over 100 euros",
 		},
 		not: []string{
+			"remove only the ssn field from every record", // #2943 case 1: "only" scopes a field action
+			"only drop the password column",
+			"mask only the email attribute",
 			"tap postgres change events and print them to the log for debugging, don't write them anywhere else", // corpus
 			"read new objects from an s3 bucket and print an audit line to the log for each one, don't store them anywhere",
 			"unwrap the debezium envelope so the topic only has the actual row data",
@@ -153,6 +174,7 @@ func TestExtractCapabilities_Paraphrases(t *testing.T) {
 	}, {
 		tag: capJSONEncode,
 		want: []string{
+			"convert the payload field to json",                                 // #2943 case 3: the codec is the request
 			"export all customer records from postgres to an s3 bucket as json", // corpus
 			"archive every message from kafka into an s3 bucket as json files",  // corpus
 			"encode the payload to json before publishing",
@@ -234,6 +256,39 @@ func TestExtractCapabilities_Base64Direction(t *testing.T) {
 		if !slices.Equal(got, tc.want) {
 			t.Errorf("got %v, want %v\n  prompt=%q", got, tc.want, tc.prompt)
 		}
+	}
+}
+
+// #2943: the five known false positives, with the exact capability set each
+// prompt must extract. An extra capability rejects a correct pipeline and
+// sends retry feedback asking for a processor nobody requested; the rows
+// that still require something are the recall guard, so the fix cannot be a
+// rule that extracts nothing.
+func TestExtractCapabilities_KnownFalsePositives(t *testing.T) {
+	for _, tc := range []struct {
+		name, prompt string
+		want         []string
+	}{
+		{"1 only scopes a field action", "export postgres customers to s3 and remove only the ssn field", []string{capMask}},
+		{"1 only still filters records", "export postgres orders to s3, only orders over 100", []string{capFilter}},
+		{"2 comma between kafka and connect", "read from kafka, connect it to postgres and unwrap the envelope", nil},
+		{"2 adjacent kafka connect", "read kafka connect messages and unwrap the envelope", []string{capUnwrapKafkaconnect}},
+		{"3 convert to a codec", "read from postgres, convert the payload field to json, write to kafka", []string{capJSONEncode}},
+		{"3 convert to a type", "read from postgres, convert the age field to an integer, write to kafka", []string{capConvert}},
+		{"4 verb and field from different clauses", "set retries to 3 and keep the id field", nil},
+		{"4 field first", "keep the id field and set retries to 3", nil},
+		{"4 verb and field together", "set the status field to active", []string{capSet}},
+		{"4 list of fields", "remove the email, phone and ssn fields", []string{capMask}},
+		{"4 chained verbs share the field", "convert and rename the id field to a string", []string{capConvert, capRename}},
+		{"5 rename a topic", "rename the topic to orders_v2", nil},
+		{"5 rename a field", "rename ts to timestamp", []string{capRename}},
+		{"5 mask a value", "mask the credit card number", []string{capMask}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := extractCapabilities(tc.prompt); !slices.Equal(got, tc.want) {
+				t.Errorf("got %v, want %v\n  prompt=%q", got, tc.want, tc.prompt)
+			}
+		})
 	}
 }
 
