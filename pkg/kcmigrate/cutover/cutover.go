@@ -17,6 +17,7 @@ package cutover
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -223,11 +224,15 @@ func matchJournal(j *Journal, p Params, si ServerInfo, systemID string) error {
 	add("Conduit's publication", j.Publication.Name, p.ConduitPublication)
 	add("Debezium's slot", j.Debezium.SlotName, p.DebeziumSlot)
 	add("the connector", j.Debezium.Connector, p.Connector)
+	// The set of tables, not the order they were listed in.
 	want := make([]string, len(p.Tables))
 	for i, t := range p.Tables {
 		want[i] = t.String()
 	}
-	add("the table list", strings.Join(j.Publication.Tables, ","), strings.Join(want, ","))
+	have := slices.Clone(j.Publication.Tables)
+	slices.Sort(want)
+	slices.Sort(have)
+	add("the table list", strings.Join(have, ","), strings.Join(want, ","))
 	if len(diff) == 0 {
 		return nil
 	}

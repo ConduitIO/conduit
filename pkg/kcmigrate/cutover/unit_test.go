@@ -265,6 +265,13 @@ func TestMatchJournal(t *testing.T) {
 	si := ServerInfo{Database: "shop"}
 	j := sampleJournal()
 	is.NoErr(matchJournal(j, p, si, "7123"))
+
+	// The same tables in another order are the same cutover.
+	j2 := sampleJournal()
+	j2.Publication.Tables = []string{"public.b", "public.a"}
+	p2 := p
+	p2.Tables = []Table{{"public", "a"}, {"public", "b"}}
+	is.NoErr(matchJournal(j2, p2, si, "7123"))
 	for name, mod := range map[string]func(*Params, *ServerInfo, *string){
 		"other database":  func(_ *Params, s *ServerInfo, _ *string) { s.Database = "x" },
 		"other server":    func(_ *Params, _ *ServerInfo, id *string) { *id = "999" },
