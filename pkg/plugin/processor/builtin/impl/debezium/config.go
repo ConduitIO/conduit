@@ -67,6 +67,13 @@ type encodeConfig struct {
 	// allowed list, the source schema .version, and the origin/origin_lsn
 	// fields). It must match the source's debezium.compat.
 	Compat string `json:"debezium.compat" default:"3.5" validate:"inclusion=2.6|3.5"`
+	// ExtendedHeaders mirrors extended.headers.enabled: the
+	// __debezium.context.* headers on every message. They are not produced
+	// yet, so true is refused at configure time with
+	// debezium.extended_headers_unsupported instead of being ignored. Debezium
+	// 3.3 and later turn it on by default, so a migrated pipeline must set it
+	// to false explicitly or wait for the headers (issue #3384).
+	ExtendedHeaders bool `json:"debezium.extended.headers.enabled" default:"false"`
 }
 
 func parseConfig(ctx context.Context, c config.Config) (encodeConfig, error) {

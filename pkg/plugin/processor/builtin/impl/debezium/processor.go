@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/conduitio/conduit-commons/config"
+	"github.com/conduitio/conduit-commons/lang"
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-processor-sdk"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
@@ -74,6 +75,11 @@ func (p *Processor) Configure(ctx context.Context, c config.Config) error {
 			"the Avro converter is not implemented yet; use key.converter=json and value.converter=json",
 			"The Confluent AvroConverter (AvroData port, subject naming, Confluent wire format) is the design's default and lands in the next revision.")
 	}
+	if cfg.ExtendedHeaders {
+		return newCoded(CodeExtendedHeadersUnsupported,
+			"debezium.extended.headers.enabled is not supported yet: the __debezium.context.* headers are not produced",
+			"Set debezium.extended.headers.enabled to false. Debezium 3.3 and later enable it by default, so consumers that read the context headers cannot be served by this release.")
+	}
 	if cfg.Compat != Compat26 && cfg.Compat != Compat35 {
 		return newCoded(CodeConfigInvalid,
 			"debezium.compat must be 2.6 or 3.5",
@@ -121,6 +127,25 @@ func (p *Processor) processRecord(rec opencdc.Record) (sdk.ProcessedRecord, erro
 	}
 	rec.Metadata[metaPlanVersion] = planVersion
 	return sdk.SingleRecord(rec), nil
+}
+
+// MiddlewareOptions turns the SDK's schema middleware off. The source's Debezium
+// mode carries its own Connect descriptor in the record and turns schema
+// extraction off, and the plan this processor writes into Payload.After is a
+// frame, not a row: the middleware decoding the key and payload on the way in,
+// or encoding the frame against a payload schema on the way out, would corrupt
+// the message bytes (invariant 6).
+func (*Processor) MiddlewareOptions() []sdk.ProcessorMiddlewareOption {
+	return []sdk.ProcessorMiddlewareOption{
+		sdk.ProcessorWithSchemaEncodeConfig{
+			PayloadEnabled: lang.Ptr(false),
+			KeyEnabled:     lang.Ptr(false),
+		},
+		sdk.ProcessorWithSchemaDecodeConfig{
+			PayloadEnabled: lang.Ptr(false),
+			KeyEnabled:     lang.Ptr(false),
+		},
+	}
 }
 
 // Teardown is a no-op.

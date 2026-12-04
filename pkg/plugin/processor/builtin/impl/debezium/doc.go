@@ -36,6 +36,24 @@
 // (invariant 1), so positions, change keys and the source's flush gate stay
 // one-record-per-change (invariant 2).
 //
+// Byte compatibility is checked against real Debezium: golden_test.go replays
+// every message of the committed captures (tests/debezium/testdata/golden,
+// Debezium 2.7.4 and 3.7.0, the four JSON converter settings) through this
+// processor and requires the same bytes. Three captured facts it pinned, each
+// differing from what the first revision wrote: the JsonConverter writes U+2028
+// and U+2029 raw; it writes NaN and the infinities as quoted strings and floats
+// the way JDK 19+ Double.toString does (4.9E-324, 1.0E7, 9999999.999); and a
+// primary-key change's create is the next event of the transaction, so its
+// transaction.total_order and data_collection_order are the delete's plus one.
+// A Decimal schema default in the descriptor is the numeric literal and is
+// rendered as base64 unless json.decimal.format is NUMERIC.
+//
+// What the encoder refuses, with a stable code, rather than drop or guess
+// (issue #3384): a truncate or logical decoding message record
+// (debezium.operation_unsupported) and debezium.extended.headers.enabled=true
+// (debezium.extended_headers_unsupported, at configure time), because the
+// __debezium.context.* headers of Debezium 3.3 and later are not produced yet.
+//
 // This revision implements the JsonConverter (schemas.enable true and false,
 // decimal.format BASE64 and NUMERIC). The Confluent AvroConverter (AvroData
 // port, subject naming, Confluent wire format) is the design's default and is

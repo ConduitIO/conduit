@@ -166,13 +166,19 @@ func TestExpandPlanErrors(t *testing.T) {
 		is.Equal(ce.Code, CodeDescriptorMissing)
 	})
 
-	t.Run("unsupported_op", func(t *testing.T) {
-		md := compositeMetadata("x", "")
-		err := expandPlanErr(t, opencdc.Record{Metadata: md}, cfg)
-		ce, ok := conduiterr.Get(err)
-		is.True(ok)
-		is.Equal(ce.Code, CodeUnsupportedType)
-	})
+	// Issue #3384: truncate and logical decoding messages are refused with a
+	// stable code, never dropped, never encoded as another operation.
+	for _, op := range []string{"t", "m", "x", ""} {
+		t.Run("unsupported_op_"+op, func(t *testing.T) {
+			is := is.New(t)
+			md := compositeMetadata(op, "")
+			err := expandPlanErr(t, opencdc.Record{Metadata: md}, cfg)
+			ce, ok := conduiterr.Get(err)
+			is.True(ok)
+			is.Equal(ce.Code, CodeOperationUnsupported)
+			is.True(ce.Suggestion != "")
+		})
+	}
 
 	t.Run("bad_old_key", func(t *testing.T) {
 		md := compositeMetadata("u", "not-json")

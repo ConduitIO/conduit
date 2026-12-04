@@ -51,3 +51,17 @@ var (
 	// emits a half-encoded message.
 	CodeAvroUnsupported = conduiterr.Register("debezium.avro_unsupported", codes.Unimplemented)
 )
+
+var (
+	// CodeOperationUnsupported is raised for a record whose debezium.op this
+	// encoder does not encode: a truncate ("t"), a logical decoding message
+	// ("m") or an unknown operation. The record fails instead of being
+	// dropped or encoded as something else (invariants 3 and 6, issue #3384).
+	CodeOperationUnsupported = conduiterr.Register("debezium.operation_unsupported", codes.Unimplemented)
+	// CodeExtendedHeadersUnsupported is raised when
+	// debezium.extended.headers.enabled is true: the __debezium.context.*
+	// headers are not produced yet, and a consumer configured against a
+	// Debezium connector with them on would find them missing (issue #3384).
+	// It fails at configure time, before any record is encoded.
+	CodeExtendedHeadersUnsupported = conduiterr.Register("debezium.extended_headers_unsupported", codes.Unimplemented)
+)

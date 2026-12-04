@@ -284,3 +284,23 @@ func TestProcessorDescriptorMissing(t *testing.T) {
 	is.True(ok)
 	is.Equal(ce.Code, CodeDescriptorMissing)
 }
+
+// TestProcessorRefusesExtendedHeaders pins issue #3384, item 2: the
+// __debezium.context.* headers are not produced, so asking for them fails at
+// configure time instead of being ignored.
+func TestProcessorRefusesExtendedHeaders(t *testing.T) {
+	t.Parallel()
+	is := is.New(t)
+
+	p := NewProcessor(log.Nop())
+	err := p.Configure(t.Context(), map[string]string{"debezium.extended.headers.enabled": "true"})
+	is.True(err != nil)
+	ce, ok := conduiterr.Get(err)
+	is.True(ok)
+	is.Equal(ce.Code, CodeExtendedHeadersUnsupported)
+	is.True(ce.Suggestion != "")
+
+	// off, explicitly or by default, configures.
+	is.NoErr(NewProcessor(log.Nop()).Configure(t.Context(), map[string]string{"debezium.extended.headers.enabled": "false"}))
+	is.NoErr(NewProcessor(log.Nop()).Configure(t.Context(), map[string]string{}))
+}
