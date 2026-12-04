@@ -2420,7 +2420,7 @@ Author: Meroxa, Inc.
 | `sdk.schema.extract.key.enabled` | bool | true | no | Whether to extract and decode the record key with a schema. |  |
 | `sdk.schema.extract.payload.enabled` | bool | true | no | Whether to extract and decode the record payload with a schema. |  |
 
-## 3. Error codes (285)
+## 3. Error codes (286)
 
 | Reason | gRPC status | Description |
 | --- | --- | --- |
@@ -2622,6 +2622,7 @@ Author: Meroxa, Inc.
 | `plugin.standalone_env_stripped` | FailedPrecondition | CodeEnvStripped is the stable code on the startup log event that lists the host environment variable names standalone plugins no longer receive. Like CodeEnvPassedToPlugins it is a log/finding code, not an API error code. |
 | `postgres.import.database_mismatch` | FailedPrecondition | postgres: import.database mismatch |
 | `postgres.import.offset_from_future` | FailedPrecondition | postgres: import.offset from future |
+| `postgres.import.partitioned_table_unsupported` | FailedPrecondition | CodePartitionedTableUnsupportedPG: the connector's schema and table lists select a partitioned table or a partition. Debezium filters a partitioned table's rows by the partition's own name (and publish.via.partition.root changes that), while a publication on a parent streams every partition, so the cutover cannot prove it captures the same rows and refuses before it creates anything. Exclude the partitioned tables and their partitions from the migration and move them by another route, or keep the connector on Debezium. Raised by the CLI itself, not passed through from the connector. |
 | `postgres.import.plugin_unsupported` | FailedPrecondition | postgres: import.plugin unsupported |
 | `postgres.import.publication_mismatch` | FailedPrecondition | postgres: import.publication mismatch |
 | `postgres.import.server_unpatched` | FailedPrecondition | The connector's refusals the CLI repeats before it creates anything, under the connector's own codes (the CLI passes them through unchanged). A server that cannot be proven safe fails closed here, not at Open. |

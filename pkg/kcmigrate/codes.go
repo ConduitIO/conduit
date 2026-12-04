@@ -220,4 +220,15 @@ var (
 	// accepted syntax the error lists, or list the tables explicitly. Raised by
 	// the CLI itself, not passed through from the connector.
 	CodeTablePatternUnsupportedPG = conduiterr.Register("postgres.import.table_pattern_unsupported", codes.FailedPrecondition)
+
+	// CodePartitionedTableUnsupportedPG: the connector's schema and table
+	// lists select a partitioned table or a partition. Debezium filters a
+	// partitioned table's rows by the partition's own name (and
+	// publish.via.partition.root changes that), while a publication on a
+	// parent streams every partition, so the cutover cannot prove it captures
+	// the same rows and refuses before it creates anything. Exclude the
+	// partitioned tables and their partitions from the migration and move them
+	// by another route, or keep the connector on Debezium. Raised by the CLI
+	// itself, not passed through from the connector.
+	CodePartitionedTableUnsupportedPG = conduiterr.Register("postgres.import.partitioned_table_unsupported", codes.FailedPrecondition)
 )
