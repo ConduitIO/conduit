@@ -457,9 +457,12 @@ will not make v0.23 moves on to v0.24 in the same way.
       groundwork is in; the MySQL mode below builds on this one
 - [ ] _Moved from v0.22._ **`migrate` translators for the SMT pack (B4/B5)**: the `migrate`
       translators for the SMTs the oracle proves exact — Filter with predicates, RegexRouter,
-      ReplaceField exclude/rename, ExtractField, HoistField, InsertField static/topic, ValueToKey,
-      Flatten and ExtractNewRecordState. `pkg/kcmigrate/smt` has the framework and the oracle;
-      `Registry.Transforms` is still empty, so every SMT falls through to the placeholder outcome.
+      ReplaceField exclude/rename, ExtractField, HoistField, InsertField static/topic, ValueToKey
+      and ExtractNewRecordState (Flatten is refused, see the drift check). `pkg/kcmigrate/smt` has
+      the framework and the oracle. B4a (Filter, `TopicNameMatches`, `HasHeaderKey` on a sink chain,
+      `RegexRouter` on Debezium Postgres, and the Java/RE2 regex gate) is built and waits on A-1 to
+      A-4; `RecordIsTombstone` stays refused until the unwrap SMTs (B4b) give it a position. The
+      other SMTs still fall through to the placeholder outcome.
       Each translator ships only if it passes the oracle. Prerequisite A-2 (drift check 2026-12-03, A5 and
       A11): a refused chain is blocking under `--accept-gaps` alone and needs
       `--accept-gap-code kc.smt_unsupported`; named acceptance now covers entries as well as notes. A-3: the SMT pass
