@@ -119,6 +119,10 @@ type Upstream struct {
 type Emit struct {
 	Plugin string `yaml:"plugin"`
 	Role   string `yaml:"role"`
+	// Dialect, when set, makes the plugin one of several the class can emit
+	// for a role, chosen by the database the connector's config names (the JDBC
+	// source: postgresql or mysql). Every emit of that role carries one.
+	Dialect string `yaml:"dialect"`
 }
 
 // Rule classifies the keys its Key matches.

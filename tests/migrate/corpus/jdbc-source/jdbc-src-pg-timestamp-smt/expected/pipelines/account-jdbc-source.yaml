@@ -1,0 +1,18 @@
+version: "2.2"
+pipelines:
+  - id: account-jdbc-source
+    status: stopped
+    description: Migrated from Kafka Connect connector "account-jdbc-source" (io.confluent.connect.jdbc.JdbcSourceConnector) by conduit <VERSION>; report sha256:<REPORT_SHA256>
+    connectors:
+      - id: source
+        type: source
+        plugin: builtin:postgres
+        settings:
+          tables: ${KC_ACCOUNT_JDBC_SOURCE_SOURCE_TABLES}
+          url: postgres://account-store:${KC_ACCOUNT_JDBC_SOURCE_CONNECTION_PASSWORD}@account-db.internal.example:5432/account-store
+      - id: destination
+        type: destination
+        plugin: builtin:kafka
+        settings:
+          servers: ${KC_ACCOUNT_JDBC_SOURCE_DESTINATION_SERVERS}
+          topic: '{{ index .Metadata "opencdc.collection" }}'

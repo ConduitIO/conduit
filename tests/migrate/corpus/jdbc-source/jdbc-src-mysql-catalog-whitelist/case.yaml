@@ -1,0 +1,27 @@
+schemaVersion: 1
+id: jdbc-src-mysql-catalog-whitelist
+family: jdbc-source
+description: >-
+  MySQL with catalog.pattern equal to the url's database and a bare table.whitelist: the tables become anchored, case-sensitive patterns over the dsn's database. sslMode=DISABLED decides the dsn's tls (false). bulk mode is approximated and blocks.
+provenance:
+  source: synthetic
+  ref: written for the JDBC source rules (migrate kafka-connect, v0.23)
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {kafka-connect-jdbc: "10.9.10", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  notes: [kc.output_shape_differs, kc.setting_required, kc.converter_unknown, kc.secret_plaintext]
+  entries:
+    - {key: connection.url, status: translated, blocking: false}
+    - {key: catalog.pattern, status: translated, blocking: false}
+    - {key: table.whitelist, status: translated, blocking: false}
+    - {key: topic.prefix, status: translated, blocking: false}
+covers:
+  - class: io.confluent.connect.jdbc.JdbcSourceConnector
+    keys: [connection.url, connection.user, connection.password, catalog.pattern, table.whitelist, mode, topic.prefix]
+emits:
+  - {plugin: mysql, role: source}
+  - {plugin: builtin:kafka, role: destination}
+run: {tier: offline}

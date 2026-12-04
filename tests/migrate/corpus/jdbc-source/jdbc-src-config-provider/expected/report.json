@@ -1,0 +1,194 @@
+{
+  "reportVersion": 1,
+  "generator": {
+    "conduit": "<VERSION>",
+    "rules": [
+      {
+        "class": "(shared)",
+        "rulesVersion": 1,
+        "upstream": {
+          "name": "kafka",
+          "version": "4.2"
+        }
+      },
+      {
+        "class": "io.confluent.connect.jdbc.JdbcSourceConnector",
+        "rulesVersion": 1,
+        "upstream": {
+          "name": "confluent-kafka-connect-jdbc",
+          "version": "10.9.10"
+        }
+      }
+    ]
+  },
+  "summary": {
+    "connectors": 1,
+    "keys": 8,
+    "translated": 6,
+    "approximated": 1,
+    "unsupported": 1,
+    "blocking": 5
+  },
+  "connectors": [
+    {
+      "name": "jdbc-src-config-provider",
+      "class": "io.confluent.connect.jdbc.JdbcSourceConnector",
+      "role": "source",
+      "pipeline": "pipelines/jdbc-src-config-provider.yaml",
+      "pipelineStatus": "stopped",
+      "target": {
+        "source": "builtin:postgres",
+        "destination": "builtin:kafka"
+      },
+      "entries": [
+        {
+          "key": "connector.class",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/connector.class"
+          },
+          "reason": "Selects the rule file and the Conduit plugins.",
+          "blocking": false
+        },
+        {
+          "key": "connection.url",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/connection.url"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/url"
+          },
+          "reason": "A jdbc:postgresql:// or jdbc:mysql:// url becomes the url of the postgres source or the dsn of the mysql source, built from its parsed parts (host, port, database, sslmode). Any other parameter of the url blocks.",
+          "blocking": false
+        },
+        {
+          "key": "connection.user",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/connection.user"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/url",
+            "env": "KC_JDBC_SRC_CONFIG_PROVIDER_CONNECTION_USER"
+          },
+          "reason": "Becomes the user of the source's connection string. The value was the config-provider reference ${file:/etc/kafka-connect/db.properties:user}; populate KC_JDBC_SRC_CONFIG_PROVIDER_CONNECTION_USER from it.",
+          "blocking": false,
+          "secret": true
+        },
+        {
+          "key": "connection.password",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/connection.password"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/url",
+            "env": "KC_JDBC_SRC_CONFIG_PROVIDER_CONNECTION_PASSWORD"
+          },
+          "reason": "Becomes the password of the source's connection string, as a variable. The variable's value is substituted into the connection string as written, so it must not contain @ : / ? # % or whitespace. The value was the config-provider reference ${file:/etc/kafka-connect/db.properties:password}; populate KC_JDBC_SRC_CONFIG_PROVIDER_CONNECTION_PASSWORD from it.",
+          "blocking": false,
+          "secret": true
+        },
+        {
+          "key": "mode",
+          "status": "approximated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/mode"
+          },
+          "code": "kc.key_approximated",
+          "reason": "The connector detects new rows (incrementing), or new and modified rows (timestamp) by polling a column and never sees a delete. Conduit takes a snapshot and then streams every change, so it also delivers updates (incrementing) and deletes, and a row the connector would have missed (committed late with an older timestamp or id) is delivered. Change capture needs wal_level=logical (Postgres) or binlog access (MySQL), and the pipeline's first start re-snapshots: no offset import for JDBC offsets.",
+          "fix": "Check that every consumer can take updates and delete records, that the database has logical replication or the binlog enabled for the user, then accept with --accept-gaps, or keep this connector on Kafka Connect.",
+          "blocking": true
+        },
+        {
+          "key": "timestamp.column.name",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/timestamp.column.name"
+          },
+          "code": "kc.key_unsupported",
+          "reason": "Subsumed by mode: change capture needs no tracking column. A row committed late with an older timestamp is delivered, which the connector would have skipped.",
+          "fix": "None needed.",
+          "blocking": false
+        },
+        {
+          "key": "table.include.list",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/table.include.list"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/tables"
+          },
+          "reason": "Every entry is in schema public: the source reads the tables by their bare names, which become opencdc.collection, and url sets search_path=public so that no same-name table of another schema is read in their place. Debezium matches case-insensitively and the source reads the lowercase table only, so a table whose name differs only in case (created with a quoted name) is not read. A connection pooler must pass search_path to the server: one that ignores it (PgBouncer ignore_startup_parameters) makes the server's search_path apply. The connector matches table names case-sensitively and by exact name; so does the source.",
+          "blocking": false
+        },
+        {
+          "key": "topic.prefix",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/topic.prefix"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/1/settings/topic"
+          },
+          "reason": "Becomes the kafka destination's topic template <prefix><table>, where the table is the bare table name (opencdc.collection). The connector names a topic prefix plus the bare table name.",
+          "blocking": false
+        }
+      ],
+      "notes": [
+        {
+          "code": "kc.output_shape_differs",
+          "reason": "The pipeline publishes OpenCDC records, not the flat rows the Confluent JDBC source writes, and no recipe reproduces the original topic's value format yet. A row is delivered as a change record (a payload with before and after, an operation, metadata), the value types follow the Conduit source (not the connector's Connect schema: numeric.mapping, timestamp.granularity and db.timezone have no counterpart), the key is encoded differently, and the Kafka destination partitions by a hash of the key, so a key can move to another partition across the cutover (invariant 4: per-partition order). Consumers of the connector's topics break. The pipeline starts with a new snapshot: no JDBC offset is imported, so every row is delivered again.",
+          "fix": "Keep this connector on Kafka Connect until a recipe reproduces its value format, or accept it explicitly with --accept-gaps after checking that no consumer depends on the flat row format or on the original key encoding.",
+          "blocking": true,
+          "rule": "jdbc-source/notes/kc.output_shape_differs"
+        },
+        {
+          "code": "kc.setting_required",
+          "reason": "The builtin:kafka destination requires servers, and no key of the Kafka Connect config sets it; the pipeline references ${KC_JDBC_SRC_CONFIG_PROVIDER_DESTINATION_SERVERS} instead.",
+          "fix": "Set KC_JDBC_SRC_CONFIG_PROVIDER_DESTINATION_SERVERS in the environment (see secrets.env.template), or pass the worker file with --worker if it holds bootstrap.servers.",
+          "blocking": true,
+          "rule": "required/destination/servers"
+        },
+        {
+          "code": "kc.converter_unknown",
+          "reason": "Neither the connector nor a worker file sets key.converter, so the format Kafka Connect used is unknown.",
+          "fix": "Pass the worker properties with --worker, or set key.converter on the connector, then re-run.",
+          "blocking": true,
+          "rule": "shared/converters/key.converter"
+        },
+        {
+          "code": "kc.converter_unknown",
+          "reason": "Neither the connector nor a worker file sets value.converter, so the format Kafka Connect used is unknown.",
+          "fix": "Pass the worker properties with --worker, or set value.converter on the connector, then re-run.",
+          "blocking": true,
+          "rule": "shared/converters/value.converter"
+        },
+        {
+          "code": "kc.default_differs",
+          "reason": "Kafka Connect does not retry a failed operation by default (errors.retry.timeout=0). Conduit restarts a failed pipeline through pipeline recovery, so a transient failure that stopped the connector may not stop the pipeline.",
+          "blocking": false,
+          "rule": "shared/defaults/errors.retry.timeout"
+        },
+        {
+          "code": "kc.default_differs",
+          "reason": "Kafka Connect's default header converter types header values; Conduit carries headers as metadata strings.",
+          "blocking": false,
+          "rule": "shared/defaults/header.converter"
+        }
+      ],
+      "transforms": []
+    }
+  ],
+  "acceptedGaps": []
+}

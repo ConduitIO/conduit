@@ -411,7 +411,9 @@ will not make v0.23 moves on to v0.24 in the same way.
       sink, and Elasticsearch and OpenSearch sink. Until they land the command reports these
       classes as unsupported and blocking. Debezium MySQL has landed: every key is classified, and a
       migration carries the blocking `kc.output_shape_differs` note until the MySQL Debezium output
-      mode ships. JDBC source and sink and Elasticsearch and OpenSearch sink remain
+      mode ships. JDBC source has landed for PostgreSQL and MySQL URLs (any other database is
+      refused): every key is classified, and a migration carries the blocking
+      `kc.output_shape_differs` note. JDBC sink and Elasticsearch and OpenSearch sink remain
 - [ ] _Moved from v0.22._ **Kafka→Kafka through `migrate`**: preserve partition, headers and
       timestamp, and confirm the Redpanda profile. Per-partition ordering depends on the partition
       being kept
