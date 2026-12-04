@@ -39,6 +39,7 @@ pipelines:
             plugin: error
             condition: '{{ and (eq (printf "%T" .Payload.After) "opencdc.StructuredData") (hasKey .Payload.After "remark") }}'
             settings:
+              code: smt.record_rejected
               message: 'transform rename (ReplaceField): the rename target remark is already a field of the record, which Kafka Connect fails'
           - id: smt-rename-2
             plugin: field.rename
