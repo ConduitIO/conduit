@@ -267,7 +267,8 @@ advance past an unacked earlier record.
 **Tombstones and deletes.** A record whose value is `null` is a delete: it is emitted as an OpenCDC `delete` with
 the key and no payload, never dropped. If the connector's `SourceRecord` has a `null` key as well, the record is
 refused with `kcjar.record_without_key_or_value` and the stream stops (fail closed, coded, with the connector class
-and source partition in the error). Dropping is the wrapper's behavior and is a data-loss bug. With Debezium's default `tombstones.on.delete=true`, a row
+and source partition in the error). Dropping is the wrapper's behavior and is a data-loss bug. With Debezium's
+default `tombstones.on.delete=true`, a row
 delete is a `d` event followed by a tombstone, so one delete becomes two OpenCDC deletes of the same key. That is
 at-least-once compatible and idempotent for key-based destinations; the docs say so, and `tombstones.on.delete=false`
 is the operator's choice.
