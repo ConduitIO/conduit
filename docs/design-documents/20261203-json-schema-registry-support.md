@@ -95,14 +95,14 @@ Read at `conduit` `origin/main` (go.mod: `conduit-commons` v0.14.0, which is `or
 
 ### What the real registry does
 
-Captured on 2026-12-03. Registry: `confluentinc/cp-schema-registry:7.9.0`
-(`GET /v1/metadata/version` → `{"version":"7.9.0","commitId":"52f833498a83c686d8c1d00cd68628ef075c53bd"}`),
-Kafka-backed against `apache/kafka:4.2.0`, on my own Docker network, `GET /schemas/types` →
-`["JSON","PROTOBUF","AVRO"]`, default `GET /config` → `{"compatibilityLevel":"BACKWARD"}`. The image ships
-`everit-json-schema-1.14.3.jar` and `kafka-json-schema-provider-7.9.0.jar`
-(`ls /usr/share/java/schema-registry`; **that listing did not mean everit is the only validator**, see pass 2). Requests with `curl -i`; `Date`, `Server`, `Content-Length` dropped.
+Captured on 2026-12-03. Registry: `confluentinc/cp-schema-registry:7.9.0` (`GET /v1/metadata/version` →
+`{"version":"7.9.0","commitId":"52f833498a83c686d8c1d00cd68628ef075c53bd"}`), Kafka-backed against `apache/kafka:4.2.0`,
+on my own Docker network, `GET /schemas/types` → `["JSON","PROTOBUF","AVRO"]`, default `GET /config` →
+`{"compatibilityLevel":"BACKWARD"}`. The image ships `everit-json-schema-1.14.3.jar` and
+`kafka-json-schema-provider-7.9.0.jar` (`ls /usr/share/java/schema-registry`; **that listing did not mean everit is the
+only validator**, see pass 2). Requests with `curl -i`; `Date`, `Server`, `Content-Length` dropped.
 
-**Registration and lookup**
+#### Registration and lookup
 
 ```text
 > POST /subjects/orders-value/versions
@@ -167,8 +167,9 @@ is the same shape as Protobuf's, and `schema.Reference{Name, Subject, Version}` 
 | adds optional `name`, open | **FORWARD** | **true** | |
 
 `POST /subjects/orders-value/versions` with the narrowing `id: string` under BACKWARD returned
-`409 {"error_code":409,"message":"Schema being registered is incompatible with an earlier schema for subject ... details: [{errorType:\"TYPE_CHANGED\", ...}]"}`,
-and an Avro schema posted to the JSON subject returned 409 `Incompatible because of different schema type`.
+`409 {"error_code":409,"message":"Schema being registered is incompatible with an earlier schema for subject ...
+details: [{errorType:\"TYPE_CHANGED\", ...}]"}`, and an Avro schema posted to the JSON subject returned 409
+`Incompatible because of different schema type`.
 
 **The wire format and producer validation**, from Confluent's own `kafka-json-schema-console-producer` (bytes
 read back with `kafka-console-consumer ... | od -c`):
@@ -223,13 +224,13 @@ stable across Confluent producers** (a Jackson `DoubleNode` normalises it), so n
 | `$ref` to `https://example.invalid/x.json`, default loader | load error, no network access (`invalid file url`) |
 | `{"id":1,"id":2}` through `encoding/json` and `jsonschema.UnmarshalJSON` | both give `id: 2`, **no error** |
 
-**Not run, so UNVERIFIED:** which release between 7.6.0 and 7.9.0 made the serializer enforce 2019-09 and 2020-12
-(only the three versions above were run); the 7.5.0 serializer rows for `id:"abc"`; a registry **REST** run at 7.6 and
-7.9 beyond pass 1's single 7.9.0 run; how the Java deserializer treats a record that fails validation on read (it validates only
-when `json.fail.invalid.schema` is set on the consumer, per Confluent's documentation, not observed); behaviour
-of the registry for `$dynamicRef`, `$anchor` and cross-subject `$ref` with a URL-form `name`; any JSON Schema
-registry other than Confluent's (Apicurio, Redpanda, Karapace); and `JsonSchemaConverter`'s on-the-wire
-difference from the serializer (it uses the same serializer class; not run).
+**Not run, so UNVERIFIED:** which release between 7.6.0 and 7.9.0 made the serializer enforce 2019-09 and 2020-12 (only
+the three versions above were run); the 7.5.0 serializer rows for `id:"abc"`; a registry **REST** run at 7.6 and 7.9
+beyond pass 1's single 7.9.0 run; how the Java deserializer treats a record that fails validation on read (it validates
+only when `json.fail.invalid.schema` is set on the consumer, per Confluent's documentation, not observed); behaviour of
+the registry for `$dynamicRef`, `$anchor` and cross-subject `$ref` with a URL-form `name`; any JSON Schema registry
+other than Confluent's (Apicurio, Redpanda, Karapace); and `JsonSchemaConverter`'s on-the-wire difference from the
+serializer (it uses the same serializer class; not run).
 
 Cleanup: pass 1's registry, broker and network were mine and were removed, and so was the registry image I
 pulled (2.67 GB); `apache/kafka:4.2.0` was already on the machine and was left. Pass 2 created no containers; its
@@ -536,14 +537,14 @@ each checked below.
 
 | PR | Repo | Scope | Tier | Build | Rounds | Review | Total | Why this build figure |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| JS-1 | conduit-commons | `TYPE_JSON = 3`, `schema/jsonschema` Serde: parse, drafts, embedded metaschemas, no-network loader, references through `Resolver`, duplicate-key tokenizer, validate then decode, the number rules, draft-04 integer refusal, per-draft `format`, limits, fuzz, property and suite tests, enum-compat test | 1 | 3.0 | 4 | 1.0 | 4.0 | about 2.5k lines with tests over a library that validates; the suite run and the Confluent fixtures are the bulk. 4.0 if the suite exposes library gaps |
-| JS-2 | conduit | `toschema`/`fromschema` for JSON, wiring to the built-in and Confluent registries, acceptance on both | 1 (floor: `pkg/schemaregistry`) | 1.0 | 4 | 1.0 | 2.0 | two small mapping functions and an acceptance case |
-| JS-3 | conduit | `jsonschema.decode`, codes, `schema_type_mismatch` in `avro.decode` and (if needed) `protobuf.decode`, docs in the spec text | 2 | 1.5 | 1 | 0.25 | 1.75 | the processor mirrors `avro.decode`; 2.5 if `protobuf.decode` has no type check and needs its own tests |
-| JS-4 | conduit | `jsonschema.encode`, pre-registered, validate-before-encode | 2 | 1.0 | 1 | 0.25 | 1.25 | mirrors `avro.encode`'s `preRegistered` |
-| JS-5 | conduit | `migrate` rule for `JsonSchemaConverter`, `kc diff` JSON compatibility golden against the real registry | 1 (floor: `pkg/kcmigrate`) | 1.5 | 4 | 1.0 | 2.5 | one rule file plus its harness cases |
-| JS-6a | conduit-processor-sdk, conduit-connector-sdk, conduit | SDK bumps, repo-wide sweep for direct `SerdeFactory` and `schema.Type` casts, `llms.txt`, `conduit.io` docs, runbook | 3 | 1.0 | 1 | 0.25 | 1.25 | the PB-6 sweep and docs |
-| JS-6b | conduit | Real-registry e2e CI job (nightly), then promoted to required | 1 (floor: `.github`) | 0.75 | 4 | 1.0 | 1.75 | a compose file and a job; promotion is a settings change |
-| | | | | **9.75** | | **4.75** | **14.5** |
+| JS-1 | `conduit-commons` | `TYPE_JSON = 3`, `schema/jsonschema` Serde: parse, drafts, embedded metaschemas, no-network loader, references through `Resolver`, duplicate-key tokenizer, validate then decode, the number rules, draft-04 integer refusal, per-draft `format`, limits, fuzz, property and suite tests, enum-compat test | 1 | 3.0 | 4 | 1.0 | 4.0 | about 2.5k lines with tests over a library that validates; the suite run and the Confluent fixtures are the bulk. 4.0 if the suite exposes library gaps |
+| JS-2 | `conduit` | `toschema`/`fromschema` for JSON, wiring to the built-in and Confluent registries, acceptance on both | 1 (floor: `pkg/schemaregistry`) | 1.0 | 4 | 1.0 | 2.0 | two small mapping functions and an acceptance case |
+| JS-3 | `conduit` | `jsonschema.decode`, codes, `schema_type_mismatch` in `avro.decode` and (if needed) `protobuf.decode`, docs in the spec text | 2 | 1.5 | 1 | 0.25 | 1.75 | the processor mirrors `avro.decode`; 2.5 if `protobuf.decode` has no type check and needs its own tests |
+| JS-4 | `conduit` | `jsonschema.encode`, pre-registered, validate-before-encode | 2 | 1.0 | 1 | 0.25 | 1.25 | mirrors `avro.encode`'s `preRegistered` |
+| JS-5 | `conduit` | `migrate` rule for `JsonSchemaConverter`, `kc diff` JSON compatibility golden against the real registry | 1 (floor: `pkg/kcmigrate`) | 1.5 | 4 | 1.0 | 2.5 | one rule file plus its harness cases |
+| JS-6a | `conduit-processor-sdk`, `conduit-connector-sdk`, `conduit` | SDK bumps, repo-wide sweep for direct `SerdeFactory` and `schema.Type` casts, `llms.txt`, `conduit.io` docs, runbook | 3 | 1.0 | 1 | 0.25 | 1.25 | the PB-6 sweep and docs |
+| JS-6b | `conduit` | Real-registry e2e CI job (nightly), then promoted to required | 1 (floor: `.github`) | 0.75 | 4 | 1.0 | 1.75 | a compose file and a job; promotion is a settings change |
+| | | | | **9.75** | | **4.75** | **14.5** | |
 
 Decode (JS-1 to JS-3, the unblocker for reading existing topics) is **7.75 agent-days**; encode and migrate
 follow. Dropping the `schema.draft` override saved no line item. The `format` per-draft handling and the
