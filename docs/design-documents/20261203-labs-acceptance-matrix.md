@@ -1,0 +1,363 @@
+# Labs acceptance matrix: which labs connectors pass, and how the list is published
+
+## Summary
+
+**Status: Proposed (2026-12-03).** Design only. No code until DeVaris decides the items in _Open decisions_.
+
+Roadmap item (moved from v0.21, now v0.23): "Catalog: list every labs connector that passes the acceptance suite in the
+registry as Community tier with license metadata (from the nine listed today to roughly 30)".
+
+This is a process and tooling design. It builds a **matrix runner** in `ConduitIO/conduit` that, for each
+`conduitio-labs` Go connector, checks out a **pinned commit**, runs the connector's acceptance test in an ephemeral job
+that has no secrets, and records a machine-readable result. A connector is listed only on a result that says the suite
+**ran, was not skipped, and passed, against the real system**. Results are published as a generated page and JSON file,
+and as an optional `conformance` evidence block on the registry entry. The registry **tier stays `community`**: there is
+no new tier.
+
+Measured on 2026-12-03 (primary data below): of the 61 Go connectors in labs, **32** call the v1 acceptance suite and
+**none** call v2; **53** are on an old `conduit-commons`, and the same 53 carry the archived `hamba/avro` library. The
+Go 1.26 / SDK v0.18.1 sweep is what moves a connector from v1 to v2 and off the archived library. This design runs
+the matrix **first**, so the sweep is aimed at connectors the evidence says are worth sweeping.
+
+## Problem
+
+The roadmap wants roughly 30 labs connectors listed instead of nine, but nothing today can say which connectors pass.
+The catalog inventory (2026-10-08) notes why that is hard: labs test workflows ran on pull requests only, tests that
+need credentials skip themselves when the secret is absent, and a green run can contain a skipped acceptance test. The
+catalog plan (2026-12-03) read individual logs and found the same: Snowflake, ClickHouse and BigQuery skip in CI;
+Redis passes only against `miniredis`, an in-memory fake; NATS JetStream's resume tests are flaky.
+
+A list built from workflow conclusions would publish connectors whose acceptance suite never ran. `CLAUDE.md`: "Never
+mark a connector supported without acceptance tests passing in CI", and the registry's community admission bar already
+says the suite must run "and passes, not skips" on the commit the release was built from
+([registry license and tier](20261008-registry-license-and-tier.md)). Nothing enforces it.
+
+## Constraints
+
+- A skip is not a pass, and a fake is not the real system. The catalog plan's rule is kept: a test that calls `t.Skip` in
+  CI does not count, and neither does one that runs against a fake of the system.
+- The runner executes **third-party code** (labs repositories, their compose files, their images). It must hold no
+  secrets, no signing identity and no write tokens.
+- The registry index is signed; adding anything to an entry is a signed-content change (Tier 1) and must be additive
+  under `schemaVersion` 1.
+- Tier is display and filter metadata, never a trust input (registry license and tier document, constraint 4).
+- The result must say which commit, which suite and which SDK it ran, and must be reproducible by a maintainer.
+- No new tier unless one is needed: Community already means "passes the conformance suite" (`ROADMAP.md`, Catalog track).
+- Docker was unavailable while this was written. Nothing below has been executed against a real system; counts are
+  static analysis of source. Anything about runtime outcome is UNVERIFIED.
+
+## Verified premises (measured 2026-12-03)
+
+Method: `gh repo list conduitio-labs`, a depth-1 clone of every non-archived `conduit-connector-*` repository, then
+static analysis of `go.mod`, `_test.go` files, `.github/workflows` and compose files. Scripts were run in a scratch
+directory; the numbers are reproducible by the matrix runner's own `inventory` subcommand (PR 1).
+
+| # | Fact | Value |
+| --- | --- | --- |
+| L1 | `conduit-connector-*` repositories in labs | 67, of which 1 archived; 61 Go, 4 Java, 1 shell, 1 with no language |
+| L2 | Go repositories that call `AcceptanceTest(` (v1) / `AcceptanceTestV2(` | **32** / **0** |
+| L3 | Go repositories with no acceptance test | 29 (including `http`, `salesforce`, `dynamodb`, `cassandra`, `spanner`, `benthos`) |
+| L4 | `conduit-connector-sdk` pinned | v0.12.0 x 32, v0.14.1 x 19, v0.7.x x 4, v0.6.0, v0.8.0, v0.11.0, v0.13.3, two 2022 pre-release pins. Current is v0.18.1 |
+| L5 | `conduit-commons` pinned | v0.6.0 x 46, v0.5.x x 7, none x 8. Current is v0.14.0. So **53 on an old commons** |
+| L6 | `hamba/avro` (archived upstream 2026-01-18) in `go.mod` | **53**, and it is the **same 53** as L5 (set equality checked). Direct dependency in one (`snowflake`); indirect through `conduit-commons` in the rest. Current commons uses `iskorotkov/avro/v2` |
+| L7 | `go` directive | 1.24.2 x 51, 1.23.2 x 4, older x 6. Conduit itself is on 1.26.11 |
+| L8 | Of the 32 v1 callers: with a compose file or workflow `services:` | 17 (`activemq-artemis`, `activemq-classic`, `azure-storage` (Azurite), `db2`, `kinesis`, `materialize`, `mongo`, `nats-jetstream`, `nats-pubsub`, `neo4j`, `oracle`, `pulsar`, `rabbitmq`, `sftp`, `sqs`, `vitess`, `zeromq`) |
+| L9 | Of the 32: no compose, workflow uses repository secrets | 11 (`bigquery`, `firebolt`, `gcp-pubsub`, `google-cloudstorage`, `google-sheets`, `marketo`, `redshift`, `snowflake`, `sql-server`, `stripe`, `zendesk`) |
+| L10 | Of the 32: neither | 4 (`clickhouse`, `hubspot`, `redis`, `sap-hana`). `redis` is known to use `miniredis`; `clickhouse` skips (catalog plan) |
+| L11 | Repositories with a `LICENSE` / `LICENSE.md` file | 55 of 61; 6 without |
+| L12 | Repositories whose workflows mention cosign, attest or SLSA | 24 of 61. Registry community entries need a `publish.yml` identity (`registry/index/connectors/kinesis.json`) |
+| L13 | Labs connectors in the registry index today | 9: `activemq-artemis`, `kinesis`, `materialize`, `mongo`, `neo4j`, `pulsar`, `rabbitmq`, `redis`, `sqs` (18 index files; the other 9 are `ConduitIO`). `redis` is listed `community` though its only passing acceptance run is against a fake |
+| L14 | Test workflows that run on push / on a schedule | 58 / 49 of 61 (heuristic: workflow mentions `go test` or `make test`) |
+| L15 | Acceptance v2 emits a JSON report when `CONDUIT_ACCEPTANCE_REPORT` is set: suite revision (2.0.1), case-set hash, SDK version, capabilities, exceptions and waivers, run id, test binary hash. It says: "The report is evidence that a run happened, not proof"; a registry should re-run in CI it controls. | `ConduitIO/conduit-connector-sdk@b1f581a` `acceptance_v2.go:44-50, 413-500` |
+| L16 | The v0.12 to v0.13 SDK step changed the connector API (`Config()`, `connector.yaml`, `ReadN`). One data point for a sweep PR: `nats-jetstream#211` (SDK v0.12.0 to v0.18.1, a ~2.8k-line connector): +1218/-1579 over 20 files, 4 commits, opened and closed the same day (superseded by a source rewrite, not merged). | catalog plan; `gh pr view 211` |
+| L17 | Community admission bar (registry): suite runs and passes on the release commit or a later commit with no Go or `go.mod` change; keyless cosign signature from the repository's own publish workflow plus SLSA provenance; a license file at the tag; no spec-name collision. | [registry license and tier](20261008-registry-license-and-tier.md) |
+
+UNVERIFIED: how many of the 32 actually pass; L8 to L10 are source-level heuristics (a compose file existing does not
+mean the test uses it), L12 is a text search, L14 is a text search. The first matrix run (PR 2) replaces these with
+results. My expectation from L8 to L10 and the catalog plan is that no more than about 17 are evaluable without
+secrets and the number that pass is lower, which is below the roadmap's "roughly 30"; the 32 callers is where "roughly
+30" most likely came from, and 11 of them cannot be evaluated centrally (below).
+
+## What "passes" means
+
+A connector **passes** at a pinned commit when all of these hold, recorded per run:
+
+1. **Ran.** `go test -json` for the acceptance test(s) reports `pass` for the top-level test and **no `skip`** event for
+   any test whose name matches `Acceptance` (v1: the SDK's v1 test names; v2: the report's `expected_case_ids`).
+   Zero events counts as "did not run", never a pass.
+2. **Complete (v2).** The v2 report's results cover every `expected_case_ids` entry, and `case_set_hash` and
+   `suite_revision` match the runner's pinned SDK for that revision.
+3. **Real system.** The test ran against the real system, not a fake. The manifest entry declares
+   `system: real` with the compose file or service container used. A connector whose only passing run uses an in-memory
+   fake (`miniredis`) is `fake` and is not listed. The runner flags known fake libraries by import (`miniredis`,
+   `sqlmock`, `go-sqlmock`) as a cross-check on the declaration, not as the definition.
+4. **No exceptions.** For v2: `exceptions` is empty, or each is a maintainer-approved waiver recorded in the manifest.
+   `goleak` `unreviewable` is false.
+5. **Pinned.** The commit is the one the manifest pins, with the SDK version from that commit's `go.mod`; the runner never
+   bumps dependencies to make a test pass.
+6. **Repeatable.** Two consecutive runs on the pinned commit agree (a flaky connector, like `nats-jetstream` today, is
+   `flaky`, not `pass`). Flaky is reported separately and is not listed.
+
+Outcomes: `pass`, `fail`, `skipped` (suite skipped itself), `no-test`, `fake`, `flaky`, `needs-secrets` (not evaluable
+centrally), `build-failed`, `timeout`. **Only `pass` is listed.** Suite level: `v1` (SDK acceptance v1) or `v2`.
+
+The two lists are published together but must not be confused: **v1-pass** is what the roadmap item means by Community;
+**v2-pass** is the registry's Verified bar ([registry license and tier](20261008-registry-license-and-tier.md): `verified`
+= acceptance suite v2 in CI plus signed publish). A v1 pass says the connector can be written to and read from through
+the SDK interfaces one call at a time (acceptance suite v2 document, "What v1 catches and what it lets through"). It
+says nothing about acks, crashes, ordering or schema drift. The page and the registry block state the suite so users
+do not read a v1 pass as safe for production.
+
+## Design
+
+### 1. Manifest
+
+`catalog/labs-acceptance.yaml` in `ConduitIO/conduit`. One entry per labs Go repository, edited by PR:
+
+```yaml
+- repo: conduitio-labs/conduit-connector-nats-jetstream
+  commit: <40-hex>             # pinned; bumped by PR or by the nightly's proposal PR
+  command: make test           # or go test ./... -run Acceptance
+  suite: v1
+  system: real
+  services: compose            # compose | service-container | none | secrets
+  timeout: 15m
+```
+
+A manifest PR is the only way a repository enters the matrix or its commit changes. Entries are never generated from a
+repository's own CI config at run time.
+
+### 2. Runner
+
+`tools/labsaccept` (Go) plus `.github/workflows/labs-acceptance.yml`. Per connector, in a matrix job:
+
+- `permissions: contents: read`; **no secrets**; ephemeral GitHub-hosted runner; the job never runs on `pull_request_target`.
+  Fork PRs run only the manifest linter, never connector code.
+- Clone the pinned commit (verify the SHA), run `command` with `go test -json` piped to the runner, set
+  `CONDUIT_ACCEPTANCE_REPORT` for v2, and bring compose services up with a cap on time and size.
+- Parse the JSON event stream for the rules in _What passes means_, run twice, and write `result.json`:
+  `{repo, commit, suite, outcome, sdk_version, go_version, test_events, skips, report?, run_url, ran_at, runner}`.
+- Upload results as a workflow artifact; a final job merges them into `labs-acceptance.json` and the generated page.
+- Cost control: compose-based connectors run nightly; the rest are `needs-secrets` and do not start a job.
+
+**Why not read each repository's own CI?** Alternative B below.
+
+### 3. Cloud and secret-bound connectors
+
+11 of the 32 callers (L9) need credentials (Snowflake, BigQuery, GCS, Redshift, SaaS APIs). The central runner has none
+and must not. Their outcome is `needs-secrets` and they are **not listed** from this matrix. They can be listed by one of
+two routes, both decisions for DeVaris (decision 4): the connector's repository runs its own scheduled workflow with its
+own secret and uploads a v2 report that the matrix verifies (header hash, case-set hash, run id tied to the workflow
+run through the GitHub API); or they stay unlisted until the catalog plan's cloud-credentials decision (its decision 3)
+gives them a funded account. Recommendation: stay unlisted; list only what the project can reproduce.
+
+### 4. Publication
+
+Three outputs, all generated, none hand-edited:
+
+1. `docs/catalog/labs-acceptance.md` and `docs/catalog/labs-acceptance.json` in `ConduitIO/conduit`: every labs repository,
+   its outcome, suite, commit, run link and date, and a column naming the blocker for each non-pass. The existing
+   [scorecard](../catalog/scorecard.md) links to it. `docs/data/catalog-inventory.csv` gains `acceptance_outcome` and
+   `acceptance_suite` columns from the same data (the CSV is regenerated, never hand-edited, per the inventory).
+2. The registry. The tier stays **`community`** for a listed v1-pass connector and `verified` for a v2-pass connector
+   (the tier definitions already say this). Each listed entry gets an optional, additive, display-only `conformance`
+   object in the signed payload: `{suite, suiteRevision, caseSetHash?, commit, checkedAt, runURL}`. It is not a trust
+   input. Alternative A below says why this beats a `community-tested` tier.
+3. `conduit connectors` and the registry web UI can show the block (follow-up, not in this estimate).
+
+Admission to the registry additionally needs the rest of the community bar (L17): a `publish.yml` with a keyless
+signature and provenance, and a license file. Passing the matrix is necessary, not sufficient. That is why the number of
+registry entries will be below the number of passing connectors (L11, L12).
+
+### 5. Lifecycle and the ratchet
+
+- A connector is **de-listed** after 3 consecutive nightly runs that are not `pass` (a connector that regresses must
+  not keep its badge), by an automated PR that removes the `conformance` block and sets the entry to
+  unlisted. The registry change is a Tier 1 PR but pre-approved in kind: DeVaris approves the _policy_ once (decision 5),
+  not each removal.
+- `labs-acceptance.json` is checked by a ratchet in the same shape as the coverage ratchet: the number of listed
+  connectors may not drop without a matching manifest removal in the PR, and no connector may be marked `pass` in the
+  committed file unless the nightly produced it (the file is only written by the workflow's bot commit).
+- Nightly, not per-PR: labs repositories are not this repository's PRs. The workflow is **not** a required check.
+
+### 6. How the Go 1.26 / SDK v0.18.1 sweep fits
+
+The sweep (roadmap v0.23: "Go 1.26 toolchain across the connector fleet, and the archived Avro library removed from
+every connector") touches **53** labs repositories (L5, L6) and is the step from v1 to v2 (v2 needs SDK v0.16.0 or
+later; protocol v3 and ordered destination acks arrived in v0.17 and v0.18; L16 shows the v0.12 step is a real
+migration, not a version bump). Its three relationships to this design:
+
+1. **Baseline first.** Run the matrix on every connector **as it is today** (v1, old SDK) before any sweep PR. That is
+   the roadmap's "list" and it ships without waiting for the sweep. It also tells the sweep which connectors are worth
+   the effort.
+2. **The matrix is the sweep's verification.** A sweep PR for a connector is accepted when the matrix shows the
+   connector's outcome did not get worse (before and after at the pinned commits), and the target is `suite: v2` with
+   `pass`. A bump that turns `pass` into `fail` is the suite working, as the catalog plan says; it is fixed, not pinned
+   around.
+3. **Sweep by evidence, not by headcount.** Sweeping all 53 is the expensive reading. The matrix gives three tiers:
+   (i) v1-pass connectors: sweep to v2, publish as verified when it passes; (ii) connectors with an acceptance test that
+   fails, skips or is flaky: sweep only on demand, since a fix is real work; (iii) the 29 with no acceptance test:
+   write one only for connectors someone asks for. All 53 still carry the archived avro library; that part is a
+   security matter (govulncheck baseline holds 3 `hamba/avro` findings in `conduit` itself) and is done as a plain
+   mechanical bump for **every** repository that is listed or is kept in the registry, whatever its test status. A
+   connector that stays unlisted and unmaintained is left alone and its README says so.
+
+The sweep itself (per-repository PRs in labs) is **not** in this document's estimate; it is sized separately below as a
+lever for DeVaris.
+
+## Alternatives considered
+
+A. **A new tier, `community-tested`.** Lost: `community` already means "passes the conformance suite" in the roadmap and
+   the registry's admission bar; a second name for the same fact splits the enum, needs a schema and every client's
+   handling of a new value (the Go type tolerates it; the web UI and docs would not), and still cannot say which suite
+   or when. The evidence block says more with one additive field and no new meaning.
+B. **Read each labs repository's own latest CI result through the Actions API.** Lost: self-attested by workflows the
+   project does not control per commit; logs expire (GitHub keeps them 90 days by default, UNVERIFIED for these
+   repositories' settings); a green workflow can contain a skipped test (the inventory's finding) so the result needs the
+   log parsed anyway; workflows differ in what they run. It is useful as a _cross-check_, not the source.
+C. **Make each repository upload a v2 report and have the registry consume it.** Lost for now: zero repositories call v2
+   (L2), and the report is "evidence, not proof" (L15). It is the right shape for the v2 phase and for secret-bound
+   connectors (section 3), so the report format is what the matrix ingests.
+D. **Wait for the sweep, then list v2-pass connectors only.** Lost: it delays the roadmap item behind about 50
+   repository migrations, and gives no evidence about which migrations matter.
+E. **List every labs connector that has a green `main` build.** Lost: the finding that started this (skips and fakes).
+F. **Run the connectors' tests unmodified inside the registry repository.** Lost: the registry repository holds the
+   signing environment; it should not execute third-party test code.
+
+## Failure modes
+
+1. **A skipped suite reported as a pass.** The skip rule (zero skip events, expected events present) plus the v2 case-set
+   check. Test: a fixture connector whose acceptance test calls `t.Skip`.
+2. **A fake counted as real.** The manifest declares `system`; the import check flags fakes. Test: a `miniredis` fixture.
+3. **Malicious or compromised labs repository.** Runs with no secrets, read-only token, ephemeral runner, pinned SHA
+   reviewed by PR. It can still exhaust the runner or reach the network: timeouts, size caps and no persistent runner
+   are the mitigation; GitHub-hosted runners do not restrict egress (UNVERIFIED for any restriction we can apply).
+4. **Flaky connector listed on a lucky run.** Two consecutive passes required; de-listing after 3 non-passes.
+5. **Pinned commit drifts from the released tag.** The registry entry's `conformance.commit` is compared with the
+   release's tag commit at registry-PR time; a mismatch blocks the entry unless the later commit changed no Go or
+   `go.mod` file (the registry rule L17).
+6. **v1 pass read as production-safe.** The suite is named on the page and in the block; docs say what v1 does not
+   check.
+7. **Stale list.** Each result carries `ran_at`; the page shows age; the existing freshness style of alarm (the registry
+   already has a staleness alarm for the index) applies to the JSON: no nightly success in 3 days opens an issue.
+8. **Registry change re-signs the index and breaks older clients.** The block is additive under schema version 1, with
+   the same compatibility tests as `license` and `tier` (that design's failure mode 1 to 7, including the content-hash
+   caveat); PR 3b repeats them.
+9. **Cloud connector listed without evidence.** `needs-secrets` is not listable; only decision 4's route changes that.
+10. **The sweep changes behavior and the matrix does not notice.** Acceptance v1 does not test acks or crashes. The
+    sweep's gate is v2 `pass`; for connectors that stay on v1, no sweep claim is made.
+11. **Runner cost or Docker unavailability.** Compose connectors are bounded by timeouts and run nightly; an
+    unavailable Docker daemon marks the whole run `infra-failed` and never `fail` or `pass` for any connector.
+12. **Repository transferred, renamed or archived.** The manifest check fails closed: an unresolvable repo is `build-failed`,
+    and three in a row de-list.
+
+### External-state catalogue (October rule)
+
+The "system behind it" here is the runner's own environment and the repositories it checks out:
+
+| Case | Expected |
+| --- | --- |
+| Labs repository force-pushed, deleted, transferred or archived | pinned SHA unreachable: `build-failed`; never run a different commit |
+| A compose image tag moved upstream (`latest`) | the result records the image digests used; a changed digest is shown on the page, a connector is not re-listed on a different digest silently |
+| Docker unavailable or the daemon hangs (as during this design) | `infra-failed` for the whole run, no per-connector outcome written |
+| GitHub Actions outage or runner shortage | no result written; the previous results stay with their `ran_at` and the staleness alarm fires |
+| SDK version in the pinned commit is below the minimum for the manifest's suite | the manifest linter refuses `suite: v2` there |
+| Registry changed under the runner (entry removed, tier edited by hand) | the registry-side check in PR 3b compares entries with `labs-acceptance.json` and fails on drift |
+
+## Upgrade and rollback
+
+New tooling and an additive registry field. Nothing in the engine changes. The registry block is optional and ignored by
+older clients; rolling it back means removing the block and re-signing, which restores the previous bytes (the same
+property the license and tier fields have). The manifest and the generated files roll back with a revert; the nightly
+bot never force-pushes. The runner is disabled by removing the workflow; nothing depends on it at runtime.
+
+## Observability
+
+Per run: counts by outcome, connectors listed, listed-and-de-listed delta, runner duration per connector, `infra-failed`
+runs, result age. The job summary prints the outcome table with the blocker per non-pass (same shape as the coverage
+ratchet summary). A red nightly is a bug to fix and not a merge block (the nightly jobs are not in branch protection).
+Runbook entry under `docs/operations/`: "labs acceptance run is red or stale".
+
+## Test plan
+
+- Runner tests against fixture connectors in `tools/labsaccept/testdata`: passes, skips, fake, flaky, fails to build,
+  times out, v2 report with a missing case, v2 report with a waiver, v2 report with an unreviewable goleak.
+- Manifest linter tests: unpinned commit, unreachable SHA, unknown suite, `suite: v2` on an SDK older than v0.16.0.
+- Property test (`rapid`) on the event-stream parser: for any interleaving of `run/pass/skip/fail` events, `pass` is
+  produced only when the top-level test passes, no `Acceptance` test skipped, and at least the expected tests ran.
+- The generated files are deterministic (regenerate twice, compare).
+- A dry run of the full matrix on the 61 repositories (PR 2) with the results reviewed by hand for the first 10 per
+  class to check the classifier against what the logs say. Requires Docker; not run yet.
+- Registry side (PR 3b): the same forward-compatibility tests as `license` and `tier` (older clients `v0.18.0`,
+  `v0.19.0`, `v0.20.0` verify and install an index that carries the block), schema rejection of a malformed block, and a
+  drift test between the registry entries and `labs-acceptance.json`.
+
+## Risk tier per PR
+
+See _Effort estimate_. PR 1 is Tier 1 by path (`.github/` is in the CODEOWNERS Tier 1 block) and because it runs
+third-party code; PR 3b changes signed index content, so it is Tier 1. The rest are Tier 2. No PR here touches the data
+path.
+
+## Open decisions for DeVaris
+
+1. **Tier name.** Recommend **keep `community`**, add the `conformance` evidence block. Alternative: a new
+   `community-tested` tier (rejected, A).
+2. **What counts for Community.** Recommend **v1 pass against the real system** for `community`, **v2 pass** for
+   `verified`, with the suite named wherever the tier is shown. Alternative: require v2 for any listing; that makes the
+   list start at zero (L2) and needs the sweep first (rejected, D).
+3. **Where the matrix and manifest live.** Recommend `ConduitIO/conduit` (it owns `docs/catalog/` and the scorecard).
+   Alternative: the registry repository; rejected, it holds the signing environment (F).
+4. **Secret-bound connectors (11).** Recommend **stay unlisted** until the cloud-credentials decision in the catalog plan.
+   Alternative: let a repository upload a v2 report from its own secret-backed scheduled run, verified against the case
+   set; allowed later for connectors someone maintains.
+5. **De-listing policy.** Recommend automatic de-listing after 3 consecutive non-pass nightlies, with you approving the
+   policy once. Alternative: manual removal; it leaves badges on connectors that no longer pass.
+6. **Sweep scope.** Recommend: mechanical go/commons/avro bump for every connector that is listed or kept in the registry,
+   v2 migration only for connectors the matrix shows as v1-pass. Alternative: sweep all 53 now (about 40 agent-days,
+   below).
+7. **Orphans.** Recommend marking the unmaintained, untested labs repositories (29 without an acceptance test, most
+   deps-only) "unlisted, no support" in the generated page rather than archiving them. Archiving is your call.
+8. **Fake-backed tests.** Recommend that `redis` (miniredis) is delisted from `community` until a real-Redis run passes,
+   consistent with the catalog plan, even though it is in the registry today. This changes a published entry; I did not
+   do it.
+
+## Effort estimate
+
+Model (set by the request): build days plus review rounds, **4 per Tier 1 PR and 2 per Tier 2 PR**, 0.5 to 2 h per round.
+At 8 h to the agent-day and 1 h per round at the point, one round is 0.125 day (0.0625 to 0.25). Tier 1 review = 0.50 day
+(0.25 to 1.0), Tier 2 = 0.25 day (0.125 to 0.5). This is lighter than the 0.25-day-per-round figure in other recent
+design docs; rounds were not re-measured. Human sign-off wait is not counted. Build days include tests and docs for that
+PR and are my estimates (UNVERIFIED), sized against the throughput other docs cite.
+
+| # | PR | Repo | Tier | Build | Review point | Total point |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | `tools/labsaccept` (inventory, manifest linter, runner, event-stream classifier, v1 and v2 handling), `labs-acceptance.yml` nightly with no secrets, fixtures and property tests | `conduit` | 1 | 3.0 | 0.50 | 3.50 |
+| 2 | Manifest bootstrap for 61 repositories, first full run, triage of the 61 results, classifier corrections, the first generated page and JSON | `conduit` | 2 | 2.5 | 0.25 | 2.75 |
+| 3a | Generated `docs/catalog/labs-acceptance.*`, scorecard and inventory CSV columns, docs, `llms.txt`, runbook | `conduit` | 2 | 1.5 | 0.25 | 1.75 |
+| 3b | Registry: additive `conformance` block in the schema and Go type, entries for the connectors that pass the whole community bar, drift check, old-client compatibility tests | `conduit`, `registry` | 1 | 2.0 | 0.50 | 2.50 |
+| 4 | Sweep tooling: a script that bumps go, commons, SDK and the avro library, runs `specgen`, opens a PR, and gates on matrix before and after | `conduit` | 2 | 2.5 | 0.25 | 2.75 |
+| 5 | Nightly operations: de-listing automation, the ratchet, staleness alarm, summary | `conduit` | 2 | 1.5 | 0.25 | 1.75 |
+| | **Total (this design)** | | | **13.0** | **2.00** | **15.00** |
+
+Review arithmetic: Tier 1 PRs 1 and 3b = 2 x 0.50 = 1.00; Tier 2 PRs 2, 3a, 4, 5 = 4 x 0.25 = 1.00; 2.00.
+Low: 2 x 0.25 + 4 x 0.125 =
+1.00, so 14.00. High: 2 x 1.0 + 4 x 0.5 = 4.00, so 17.00. Range **14.0 to 17.0 agent-days, point 15.0.**
+
+Order: 1, then 2 (the roadmap's list can ship from PR 2 plus 3a, about 7.5 days in), then 3b and 4 in parallel, then 5.
+The Docker-dependent triage in PR 2 is the main schedule risk: Docker was hung while this was written.
+
+**Sweep, separate and not included above (a lever, not a commitment).** One data point (L16: `nats-jetstream#211`,
+about a 2.8k-line connector, 20 files, 4 commits, with generated `connector.yaml` and docs in the diff) suggests about
+0.75 build days per repository plus 2 Tier 2 review rounds (0.25 day) once the PR 4 tooling exists: about **1.0
+agent-day per repository**. That is a single observation of a PR that was closed, so UNVERIFIED. All 53 would be about 53
+days; the 32 v1 callers about 32; only the v1-pass connectors (my expectation is under 17, UNVERIFIED) about 10 to 17.
+This is why decision 6 recommends sweeping by evidence.
+
+## Related
+
+- `ROADMAP.md`, "Catalog track", "v0.23 — Drop-in" (the list item and the Go 1.26 sweep item)
+- [v0.23 catalog plan](20261203-v023-catalog-plan.md), [catalog inventory](../catalog-inventory.md),
+  [scorecard](../catalog/scorecard.md)
+- [Registry license and tier](20261008-registry-license-and-tier.md), [acceptance suite v2](20261013-acceptance-suite-v2.md)
+- [Avro codec archived decoder advisories](20260823-avro-codec-archived-decoder-advisories.md)
+- `conduitio-labs` repositories at depth 1, 2026-12-03; `ConduitIO/conduit-connector-sdk@b1f581a`
