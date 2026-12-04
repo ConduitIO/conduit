@@ -16,8 +16,13 @@ tier is `adapter`. Three rules carry the design:
    delivery class and the settings that make that class true. Everything else is refused at `Open` with a coded error.
 2. **Ack is Conduit's.** A Bento `AckFunc` is called with `nil` only after Conduit delivers the record's `Ack`
    (invariant 1). Nothing else, including a timer, a full buffer or a shutdown, ever calls it with `nil`.
+   This holds because of how Bento is embedded (rule 4).
 3. **No Bloblang.** Static configuration only. Interpolated fields, Bloblang fields, processors and batch `check`
    expressions are rejected from the component's own field schema.
+4. **Direct component mode, never a stream.** The adapter drives one Bento component through
+   `service.OwnedInput` / `service.OwnedOutput` and holds the `AckFunc` itself. It never builds or runs a
+   `service.Stream` or `StreamBuilder`: a stream acks its input as soon as its consumer function returns nil, which is
+   the 2022 bug (invariant 1). See _Design, 1a_.
 
 Recommendation on the host library: **Bento** (`github.com/warpstreamlabs/bento`, MIT). Reasons are in _Licensing_.
 Phase 1 (preview) ships the mechanism and a starter set. Phase 2 (GA) widens the set, adds the gates GA needs and
@@ -83,9 +88,15 @@ specific broker is marked UNVERIFIED.
 | P15 | The Redpanda Connect "free" bundle (`public/components/community`) is **not source-pure**: following its imports reaches 79 non-test RCL-headered files (`internal/impl/mysql`, `postgresql/pglogicalstream`, `aws/dynamodb`, `otlp`, `gateway`, `internal/license`, ...). The enterprise inputs register, then refuse to run without a license. `shared_service.go:39-42` says so: "the community bundle can import enterprise components". | script over the import graph; `internal/license/shared_service.go:38-54`; `internal/impl/mysql/input_mysql_stream.go:229` |
 | P16 | RCL section 2(d): enterprise use must not be "a Streaming or Queuing Service", and redistribution carries conditions (license copy, modified-file notices). | `redpanda-data/connect/licenses/rcl.md:105-122, 177-190` |
 | P17 | Activity on 2026-12-03: Bento v1.23.0 (2026-11-16), v1.22.0 (2026-10-09), 29 distinct authors in the last 100 commits; Redpanda Connect v4.120.0 (2026-11-27). Bento's `go.mod` says `go 1.27.4`. | GitHub API |
+| P19 | `OwnedInput.ReadBatch` returns the batch **and** a closure that calls `tran.Ack(ctx, err)` on the component's own transaction: the ack is exactly what the caller invokes, nothing earlier. `ParsedConfig.FieldInput(path)` builds an `OwnedInput` from a spec that holds one input field (`NewInputField`), and `FieldOutput` an `OwnedOutput` (`NewOutputField`). `OwnedInput.Close` stops consuming and waits for the component to close. | Bento `public/service/input.go:263-286` (`ReadBatch`, `Close`); `config_input.go:27-49`; `config_output.go:14-23` |
+| P20 | `StreamBuilder.AddConsumerFunc` and `AddBatchConsumerFunc` add an output to a **stream**; the closure's nil return is that output's success, so the stream acks the input without any caller deciding. Only one consumer func per builder. This is the mechanism the 2022 connector used (its Benthos output returned nil after a channel send). | Bento `public/service/stream_builder.go:362-400, 401-416`; `conduit-connector-benthos@dfde7b7` `source.go:154-158` |
+| P21 | A component built through `FieldInput` is constructed by its own registered constructor, and constructors that offer the toggle wrap the input with `AutoRetryNacksToggled` (field `auto_replay_nacks`, **default true**). So a nack passed to the `AckFunc` may be replayed to `ReadBatch` inside the component, not go upstream. `OwnedInput` itself adds no batcher or retry. A component-level `batching` field, where a component has one, is applied inside its constructor. | `config_input.go:12-23`; `input_auto_retry.go:13`; `input_kafka_franz.go:97`, `redis/input_list.go:30` (Bento) |
 | P18 | Bento's `http_server` input returns HTTP 408 on its `timeout` after it has already handed the message to the pipeline (`h.transactions <-` at `:617`, timeout while waiting for the result at `:641`). The message continues in flight. It also creates `&http.Server{Addr: ...}` with no read timeouts (`:402`) and has no HMAC code. | `internal/impl/io/input_http_server.go:402, 617-644` |
 
-UNVERIFIED (not run): redelivery and ack behavior of each hosted component against a real broker; what Bento's
+UNVERIFIED (not run): that `OwnedInput` / `OwnedOutput` can be built outside a running stream without a `Stream`'s
+resource manager being started (`FieldInput` takes the manager from `ParsedConfig`; the construction path is
+read, not run, and PR 1 begins with a spike that proves it, see _Effort estimate_);
+redelivery and ack behavior of each hosted component against a real broker; what Bento's
 `Close` does with outstanding acks for each input (P3 shows `kafka_franz` waits on its shutdown signal; others not
 read); whether an AckFunc that is never called blocks `Close` in any input; whether the Go version Bento's `go.mod`
 requires (1.27.4) is available to the Conduit toolchain (Conduit is on Go 1.26.11).
@@ -105,8 +116,8 @@ requires (1.27.4) is available to the Conduit toolchain (Conduit is on Go 1.26.1
 a use restriction (P16) in a project whose rule is that nothing open ever goes behind a restriction. The "free" bundle
 does not avoid that (P15). Importing individual Apache-only Redpanda packages is possible but needs a per-package
 license audit on every bump, for components whose value is mostly overlap with Bento's. Bento's cost is the missing
-allow-list API, which the adapter can do itself (it parses the YAML before building the stream and checks the type
-name against the manifest, and then builds with only that component in the config).
+allow-list API, which the adapter can do itself: it parses the component's YAML as a plain map, checks the type name
+against the manifest, and only then constructs that one component in direct mode (_Design, 1a_). No stream is built.
 
 The host API the adapter touches is two interfaces (`service.Input`/`BatchInput`, `service.Output`/`BatchOutput`) whose
 signatures are identical in both libraries (P1, P9). The adapter keeps its hosting code behind a small internal
@@ -125,25 +136,58 @@ if any dependency file carries the RCL header (PR 5 below).
 - One component per connector instance. No `broker`, `switch`, `fallback`, `batched`, `resource`, `read_until`,
   `sequence`, `inproc`, `dynamic` wrappers: they hide which child owns an ack.
 
+### 1a. Embedding: direct component mode
+
+**Mechanism.** The adapter registers a private, one-field config spec (`NewInputField("input")` for the source,
+`NewOutputField("output")` for the destination), parses the user's component YAML against it, and calls
+`ParsedConfig.FieldInput("input")` / `FieldOutput("output")` to get a `*service.OwnedInput` / `*service.OwnedOutput`
+(P19). The environment is the full Bento environment (no allow-list API, P12); admission is the manifest check done
+before construction.
+
+- **Source.** The ledger holds the closure returned by `OwnedInput.ReadBatch`. That closure is the only way to ack the
+  component, and the adapter calls it only from the ack path in section 3. There is no consumer function, no output
+  component and no pipeline between the input and the adapter, so nothing can ack on the adapter's behalf.
+  `maxPending` bounds records read and not yet acked; it is enforced by the pump not calling `ReadBatch` (section 3).
+- **Destination.** `OwnedOutput.Write` / `WriteBatch` block until the output reports success or failure (P19's
+  sibling in `output.go:241-300`), which is what section 4 needs. Batching is done by Conduit, not by `BatchedWith`.
+- **Forbidden: `StreamBuilder`, `Stream`, `AddConsumerFunc`, `AddBatchConsumerFunc`, `AddProducerFunc`, and any
+  `inproc` input or output.** A stream acks its input when its consumer returns nil (P20). If a future component
+  can only be built inside a stream, it is not admitted; the exception path "block the consumer function until
+  Conduit's `Ack`" is **not** offered, because it makes `maxPending` mean in-flight consumer calls and turns the
+  one safe ack site into a synchronization protocol that has to be proven for every component.
+- **Enforcement.** A `depguard`-style lint rule fails the build on any import of `StreamBuilder`/`Stream` construction
+  symbols outside a `_test.go` file, and a test `TestNoStreamMode` walks the package's AST for the forbidden
+  identifiers (`NewStreamBuilder`, `AddConsumerFunc`, `AddBatchConsumerFunc`, `AddProducerFunc`, `AddInputYAML`,
+  `AddOutputYAML`, `Build`/`Run` on a stream). Behavioral test `TestSourceNeverAcksOnRead`: a fake component whose
+  `AckFunc` records its argument; read a thousand batches with no Conduit ack and assert the fake saw **zero** calls.
+  // guard: bento-direct-mode tests=TestNoStreamMode|TestSourceNeverAcksOnRead
+- **Retry and batching wrappers.** `OwnedInput` adds neither (P21). The component's own constructor may add
+  `AutoRetryNacksToggled`. The manifest therefore sets `auto_replay_nacks: false` for every input that offers the field
+  (a `forbid: { auto_replay_nacks: true }` rule), so a teardown nack goes to the upstream's own nack and not into a
+  silent in-process replay loop. For components without the field, the replay behavior is part of the entry's
+  conformance test (kill after read; expect redelivery). A component-level `batching` field is rejected by the linter
+  (the adapter's ledger works per `ReadBatch` result, so a component batcher would only change batch sizes, but its
+  `check`/`processors` can carry Bloblang).
+
 ### 2. Admission manifest (default-deny)
 
 `manifest/inputs.yaml` and `outputs.yaml` in the repository, embedded in the binary and published in the connector
 README. One entry per component:
 
 ```yaml
-kafka_franz:               # illustrative shape, not a proposal to host it (Conduit has a native kafka connector)
+nats_jetstream:            # illustrative shape, not a proposal to host it (Conduit will have a native connector)
   class: A                 # A | B | C, see below
-  identity: [seed_brokers, topics, consumer_group]
-  require: { consumer_group: non-empty }
-  forbid:  { auto_replay_nacks: false }
-  conformance: tests/inputs/kafka_franz   # a real-system test; entry is invalid without it
+  identity: [urls, stream, durable]
+  require: { durable: non-empty }
+  forbid:  { auto_replay_nacks: true }
+  conformance: tests/inputs/nats_jetstream   # a real-system test; entry is invalid without it
 ```
 
 Delivery classes for inputs:
 
 | Class | Meaning | Examples (from P3 to P8) | Admission |
 | --- | --- | --- | --- |
-| **A** | The upstream owns delivery state and moves it on ack; an unacked record is redelivered after restart. | `nats_jetstream` (durable), `aws_sqs` (delete on ack), `gcp_pubsub`, `amqp_0_9`/`amqp_1`, `redis_streams` (consumer group), `azure_service_bus_queue`, `azure_queue_storage`, `kafka_franz` (consumer group) | Admitted at-least-once, only with the manifest's `require` settings. |
+| **A** | The upstream owns delivery state and moves it on ack; an unacked record is redelivered after restart. | `nats_jetstream` (durable), `aws_sqs` (delete on ack), `gcp_pubsub`, `amqp_0_9`/`amqp_1`, `redis_streams` (consumer group), `azure_service_bus_queue`, `azure_queue_storage` (`kafka_franz` is deliberately **not** here, see the external-state table: it resets silently on an expired offset, P4) | Admitted at-least-once, only with the manifest's `require` settings. |
 | **B** | Bento (or a file) owns resume state that Conduit's checkpoint cannot cover atomically. | `cockroachdb_changefeed` with a `cursor_cache`, `aws_kinesis` (DynamoDB checkpoint), `gcp_spanner_cdc` | **Refused in preview.** The state is not committed with the Conduit checkpoint (invariant 5). Reconsidered in GA only with a design per component. |
 | **C** | The act of reading consumes or forgets the record; no replay. | `redis_list`, `redis_pubsub`, `nats` (core), `mqtt` QoS 0, `file` with `delete_on_finish`, `file_tail`, `socket*`, `stdin`, `websocket`, `generate`, `http_server`, `http_client` | **Refused** unless Phase 2 decision 3 admits a named opt-in (below). |
 
@@ -171,8 +215,10 @@ State: a ledger of read batches in order `seq`: `{seq, ackFn, records, remaining
   needs an explicit `acceptIdentityChange` value equal to the new hash, the "loudly named opt-in" shape from
   `logrepl.allowWALGap`. // guard: bento-identity-change-refused
 - **Teardown and failure.** Every ledger entry still open is nacked with a sentinel error, then the Bento input is
-  closed with `shutdownGrace`. Nacks never become acks (P2: the retry wrapper re-delivers in process and the input
-  then closes, which leaves the upstream unacked). If Close does not return within the grace period the connector
+  closed with `shutdownGrace`. Nacks never become acks (P21: with `auto_replay_nacks` forced off, the nack goes to
+  the component's own nack, which asks the upstream to redeliver; the input then closes, which leaves the upstream
+  unacked. Whether a given component's `Close` with outstanding un-called AckFuncs acks anything is UNVERIFIED per
+  entry and is a conformance test, see GA). If Close does not return within the grace period the connector
   returns an error and exits non-zero: the upstream still holds the unacked records (class A), so this is slow, not
   lossy. // Invariant 7: drain, then stop. // guard: bento-nack-never-acks
 - **Stream errors.** If the Bento stream stops with an error, `Read` returns it. It is never converted to
@@ -243,10 +289,12 @@ All of these hold, each checkable:
 6. A benchi baseline for the adapter overhead against the component run natively in Bento on the same host (committed
    configuration; results as medians with variance; no claim without it).
 7. A 24h soak without goroutine or memory growth.
-8. The licence check (no RCL header in the dependency tree) is a required CI job.
-9. Docs: connector README with the delivery-class table, runbook entries under `docs/operations/`, `conduit.io` docs and
+8. For every entry, a test that `Close` with outstanding, never-called `AckFunc`s does **not** ack (kill the process
+   afterwards and assert redelivery); `kafka_franz`-style graceful drains are not assumed for any component.
+9. The licence check (no RCL header in the dependency tree) is a required CI job.
+10. Docs: connector README with the delivery-class table, runbook entries under `docs/operations/`, `conduit.io` docs and
    `llms.txt` together.
-10. At least one release of the preview has been out for a full release train with no open data-integrity issue.
+11. At least one release of the preview has been out for a full release train with no open data-integrity issue.
 
 GA is a promise about the mechanism and the listed entries. It is not a promise about every Bento component.
 
@@ -263,7 +311,11 @@ GA is a promise about the mechanism and the listed entries. It is not a promise 
    transport boundary between the Bento output and Conduit needs its own end-to-end ack protocol, which the embedded
    model gets for free through the `AckFunc`.
 5. **A Bloblang subset for routing.** Lost: a bespoke DSL by another name, forbidden.
-6. **Allow class C by default with a warning.** Lost: "log a warning and go on" at a point where continuing can drop
+6. **Embed through a Bento stream and block the consumer function until Conduit's `Ack`.** Lost: it can be made
+   correct, but only by a synchronization protocol between the consumer closure and the ack path that must be proven
+   for every component, and `maxPending` then counts in-flight consumer calls. `OwnedInput` hands over the ack closure
+   directly (P19) and needs none of it. A stream with a non-blocking consumer is the 2022 bug (P20).
+7. **Allow class C by default with a warning.** Lost: "log a warning and go on" at a point where continuing can drop
    records is exactly what the October rules forbid.
 
 ## Failure modes
@@ -287,7 +339,9 @@ GA is a promise about the mechanism and the listed entries. It is not a promise 
 11. **License regression** (a dependency bump brings in an RCL file). The CI licence job fails.
 12. **Destination partial failure with `max_in_flight` > 1.** Mapped to the successful prefix; entries that cannot
     guarantee prefix semantics run with `max_in_flight: 1`.
-13. **Secrets in config.** Config YAML is redacted in logs and errors; values come through the engine's secret
+13. **Someone reintroduces a stream.** `TestNoStreamMode` and the lint rule fail the build; `TestSourceNeverAcksOnRead`
+    fails if any path acks on read (guard `bento-direct-mode`).
+14. **Secrets in config.** Config YAML is redacted in logs and errors; values come through the engine's secret
     references.
 
 ## Upgrade and rollback
@@ -344,33 +398,34 @@ See _Effort estimate_. PRs touching ack, position, the manifest or the Bento ver
 
 ## Effort estimate
 
-Model (set by the request): build days plus review rounds, with **4 rounds per Tier 1 PR and 2 per Tier 2 PR**, each
-round 0.5 to 2 h of agent time. I convert at 8 h to the agent-day, point 1 h per round: one round is 0.125 day (range
-0.0625 to 0.25). Tier 1 PR review = 0.5 day (0.25 to 1.0); Tier 2 PR review = 0.25 day (0.125 to 0.5). This is lighter than
-the 0.25-day-per-round figure in other recent design docs; I did not re-measure rounds. Human sign-off wait is not
-counted. Build days include each PR's tests and docs and are my estimates, not measurements (UNVERIFIED), sized against
-the throughput other docs cite (a 3k-line connector PR in about a day of agent time).
+Model (set by the request): build days plus review rounds, **4 rounds per Tier 1 PR and 2 per Tier 2 PR**, each round
+0.5 to 2 h of agent time. Point: the midpoint, 1.25 h per round, at 8 h to the agent-day: one round is 0.156 day, so a
+Tier 1 PR's review is **0.625 day** (range 0.25 to 1.0) and a Tier 2 PR's is **0.3125 day** (range 0.125 to 0.5). This
+adopts the fresh-context reviewer's re-derivation of this table on PR #3547; my first draft used 1 h per round and padded
+build days by about 1.5x, which the reviewer corrected. Wall-clock work (the 24 h soak, the 10-night chaos record, the
+one-train preview soak) is not build time and is not counted. Human sign-off wait is not counted. Build days are
+estimates (UNVERIFIED), sized against the throughput other docs cite.
 
 | # | PR | Tier | Build | Review point | Total point |
 | --- | --- | --- | --- | --- | --- |
 | **Phase 1: preview** | | | | | |
-| 1 | Repo, host core: stream embed, source ledger, position codec, teardown nacks, bounded pending, linter, error codes, guards | 1 | 3.0 | 0.50 | 3.50 |
-| 2 | Destination: record/message mapping, blocking write, prefix mapping, ordering rule | 1 | 2.0 | 0.50 | 2.50 |
-| 3 | Manifest and starter set: classification evidence, real-system conformance tests (compose), external-state cases | 1 | 2.5 | 0.50 | 3.00 |
-| 4 | Acceptance v2, kill -9 chaos, property tests, guardmut wiring, nightly | 1 | 2.5 | 0.50 | 3.00 |
-| 5 | Release and registry (`adapter` tier), licence CI job, docs, `llms.txt`, runbooks | 2 | 1.5 | 0.25 | 1.75 |
-| | **Phase 1 subtotal** | | **11.5** | **2.25** | **13.75** |
+| 1 | Repo; **a first-hour spike proving `FieldInput`/`FieldOutput` build outside a stream (P21 UNVERIFIED)**; direct-mode source ledger, position codec, teardown nacks, bounded pending, linter, error codes, guards, `TestNoStreamMode` | 1 | 2.0 | 0.625 | 2.625 |
+| 2 | Destination: record/message mapping, blocking write, prefix mapping, ordering rule | 1 | 1.0 | 0.625 | 1.625 |
+| 3 | Manifest and starter set: classification evidence, real-system conformance tests (compose), external-state cases | 1 | 2.0 | 0.625 | 2.625 |
+| 4 | Acceptance v2, kill -9 chaos, property tests, guardmut wiring, nightly | 1 | 1.5 | 0.625 | 2.125 |
+| 5 | Release and registry (`adapter` tier), licence CI job, docs, `llms.txt`, runbooks | 2 | 0.75 | 0.3125 | 1.0625 |
+| | **Phase 1 subtotal** | | **7.25** | **2.8125** | **10.06** |
 | **Phase 2: GA** | | | | | |
-| 6 | At-most-once named opt-in, metadata marking, `inspect` (only if decision 3 says yes) | 1 | 1.0 | 0.50 | 1.50 |
-| 7 | Widen the manifest to the GA set (about 12 inputs, 10 outputs), each with real-system tests | 1 | 3.0 | 0.50 | 3.50 |
-| 8 | GA gates: position upgrade test, benchi baseline, 24h soak, 10-night chaos record, GA docs | 2 | 2.0 | 0.25 | 2.25 |
-| | **Phase 2 subtotal** | | **6.0** | **1.25** | **7.25** |
-| | **Total** | | **17.5** | **3.50** | **21.00** |
+| 6 | At-most-once named opt-in, metadata marking, `inspect` (only if decision 3 says yes) | 1 | 0.5 | 0.625 | 1.125 |
+| 7 | Widen the manifest to the GA set (about 12 inputs, 10 outputs), each with real-system tests and the `Close` test | 1 | 2.5 | 0.625 | 3.125 |
+| 8 | GA gates: position upgrade test, benchi baseline, soak harness, chaos record harness, GA docs | 2 | 1.0 | 0.3125 | 1.3125 |
+| | **Phase 2 subtotal** | | **4.0** | **1.5625** | **5.56** |
+| | **Total** | | **11.25** | **4.375** | **15.63** |
 
-Review arithmetic: Tier 1 PRs 1, 2, 3, 4, 6, 7 = 6 x 0.50 = 3.00; Tier 2 PRs 5, 8 = 2 x 0.25 = 0.50; 3.50. Range: low
-review 6 x 0.25 + 2 x 0.125 = 1.75, high 6 x 1.0 + 2 x 0.5 = 7.0, so the total is **21.0 agent-days (19.25 to 24.5)**.
-Phase 1 alone: **13.75 (12.6 to 16.0)**: low 11.5 + (4 x 0.25 + 0.125) = 12.625, high 11.5 + (4 x 1.0 + 0.5) = 16.0.
-Without PR 6 (decision 3 = no): 19.5.
+Review arithmetic: Tier 1 PRs 1, 2, 3, 4, 6, 7 = 6 x 0.625 = 3.75; Tier 2 PRs 5, 8 = 2 x 0.3125 = 0.625; 4.375. Point
+total 11.25 + 4.375 = **about 15.6 agent-days; preview about 10.1**. Ranges: preview low 7.25 + (4 x 0.25 + 0.125) = 8.4,
+high 7.25 + (4 x 1.0 + 0.5) = 11.75; full low 11.25 + (6 x 0.25 + 2 x 0.125) = 13.0, high 11.25 + (6 x 1.0 + 2 x 0.5) =
+18.25. Without PR 6 (decision 3 = no): 14.5.
 
 Order: 1, then 2 and 3 in parallel, then 4, then 5; Phase 2 starts after one preview release. PR 7 is the long tail and
 the most likely to be cut to the number of entries that pass their conformance tests.
