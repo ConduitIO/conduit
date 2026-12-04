@@ -140,21 +140,109 @@ def go_sources(src):
     return texts
 
 
-# A "use" of an error variable, as a regex over comment-free source. No AST and no
-# control-flow analysis: that was considered and is out of proportion to this
-# gate's threat model (an accidental downgrade, not a hostile maintainer). A bare
-# mention does not count; these three shapes do. _STMT bounds a statement: it
-# does not cross a blank line or a closing brace at the start of a line.
-_STMT = r"(?:(?!\n\s*\n|\n\}).)"
+# A "use" of an error variable, over comment-free source. No AST and no
+# control-flow analysis: a full AST check was considered and rejected as out of
+# proportion to this gate's threat model (an accidental downgrade, not a hostile
+# maintainer). What it does is regex to find the call or statement, then a small
+# bracket-depth scan to bound it, so a mention outside that statement or call does
+# not count. Three shapes count: `return ...<name>` within the return statement,
+# `errors.Is(x, <name>)`, and `fmt.Errorf("...%w...", ..., <name>)` where <name>
+# is the argument the %w verb consumes.
+_OPEN, _CLOSE = "([{", ")]}"
 
 
-def _use_patterns(name):
-    n = r"\b" + re.escape(name) + r"\b"
-    return [
-        re.compile(r"\breturn\b" + _STMT + r"{0,500}?" + n, re.S),  # return ...<name>
-        re.compile(r"\berrors\.Is\([^)]*?" + n),  # errors.Is(..., <name>)
-        re.compile(r"\bErrorf\(" + _STMT + r"{0,600}?%w" + _STMT + r"{0,600}?" + n, re.S),  # Errorf("...%w...", <name>)
-    ]
+def _skip_string(text, i):
+    """Index just past the string or rune literal that starts at text[i]."""
+    c, n = text[i], len(text)
+    if c == "`":
+        j = text.find("`", i + 1)
+        return n if j < 0 else j + 1
+    j = i + 1
+    while j < n and text[j] != c:
+        j += 2 if text[j] == "\\" else 1
+    return j + 1
+
+
+def _statement(text, start):
+    """text[start:end] where end is the first newline or ';' at bracket depth 0,
+    or the bracket that closes the enclosing block."""
+    depth, i, n = 0, start, len(text)
+    while i < n:
+        c = text[i]
+        if c in "\"'`":
+            i = _skip_string(text, i)
+            continue
+        if c in _OPEN:
+            depth += 1
+        elif c in _CLOSE:
+            if depth == 0:
+                break
+            depth -= 1
+        elif depth == 0 and c in "\n;":
+            break
+        i += 1
+    return text[start:i]
+
+
+def _call_args(text, open_paren):
+    """The top-level arguments of the call whose '(' is at text[open_paren]."""
+    args, depth, cur, i, n = [], 0, [], open_paren + 1, len(text)
+    while i < n:
+        c = text[i]
+        if c in "\"'`":
+            j = _skip_string(text, i)
+            cur.append(text[i:j])
+            i = j
+            continue
+        if c in _OPEN:
+            depth += 1
+        elif c in _CLOSE:
+            if depth == 0:
+                break
+            depth -= 1
+        elif c == "," and depth == 0:
+            args.append("".join(cur).strip())
+            cur = []
+            i += 1
+            continue
+        cur.append(c)
+        i += 1
+    tail = "".join(cur).strip()
+    if tail:
+        args.append(tail)
+    return args
+
+
+_VERB = re.compile(r"%[-+# 0-9.]*([a-zA-Z%])")
+
+
+def _w_args(args):
+    """The arguments an Errorf's %w verbs consume."""
+    if not args or not args[0].startswith('"'):
+        return []
+    out, k = [], 0
+    for m in _VERB.finditer(args[0]):
+        if m.group(1) == "%":
+            continue
+        k += 1
+        if m.group(1) == "w" and k < len(args):
+            out.append(args[k])
+    return out
+
+
+def is_used(joined, name):
+    n = re.compile(r"\b" + re.escape(name) + r"\b")
+    for m in re.finditer(r"\breturn\b", joined):
+        if n.search(_statement(joined, m.end())):
+            return True
+    for m in re.finditer(r"\berrors\.Is\(", joined):
+        args = _call_args(joined, m.end() - 1)
+        if len(args) >= 2 and args[1] == name:
+            return True
+    for m in re.finditer(r"\bErrorf\(", joined):
+        if name in _w_args(_call_args(joined, m.end() - 1)):
+            return True
+    return False
 
 
 def wired_codes(src):
@@ -166,7 +254,7 @@ def wired_codes(src):
     for code in CODES:
         decl = re.compile(r'\b([A-Za-z_]\w*)\s*(?::=|=)\s*(?:errors|cerrors)\.New\(\s*"' + re.escape(code) + r'"\s*\)')
         for m in decl.finditer(joined):
-            if any(pat.search(joined) for pat in _use_patterns(m.group(1))):
+            if is_used(joined, m.group(1)):
                 found.add(code)
     return found
 

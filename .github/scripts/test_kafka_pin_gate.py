@@ -205,6 +205,45 @@ class TestCodesAreWiredNotMentioned(Fixture):
             f'package destination\n\nvar ErrA = errors.New("{A}")\nvar _ = ErrA\n')})
         self.assertEqual(g.wired_codes(src), set())
 
+    def test_a_commented_out_declaration_is_not_a_declaration(self):
+        # The live var has another code and is returned. Only the commented
+        # declaration names A, so A counts only if comment stripping is removed.
+        src = self.src({"d/e.go": (
+            'package d\n\nimport "errors"\n\n'
+            f'// ErrA = errors.New("{A}")\nvar ErrA = errors.New("other")\n\n'
+            'func f() error {\n\treturn ErrA\n}\n')})
+        self.assertEqual(g.wired_codes(src), set())
+
+    def test_a_declaration_in_a_test_file_is_not_a_declaration(self):
+        # The test file declares and returns ErrA; non-test code has its own
+        # unrelated ErrA. A counts only if the _test.go filter is removed.
+        src = self.src({
+            "d/e_test.go": (
+                'package d\n\nimport "errors"\n\n'
+                f'var ErrA = errors.New("{A}")\n\nfunc g() error {{\n\treturn ErrA\n}}\n'),
+            "d/e.go": 'package d\n\nfunc f() error {\n\treturn nil\n}\n'})
+        self.assertEqual(g.wired_codes(src), set())
+
+    def test_a_mention_after_an_unrelated_return_does_not_count(self):
+        src = self.src({"d/e.go": (
+            'package d\n\nimport (\n\t"errors"\n\t"fmt"\n)\n\n'
+            f'var ErrA = errors.New("{A}")\n\n'
+            'func f(x bool, err error) {\n\tif x {\n\t\treturn\n\t}\n'
+            '\t_ = ErrA\n\tlog(fmt.Errorf("%w", err), ErrA)\n}\n')})
+        self.assertEqual(g.wired_codes(src), set())
+
+    def test_errorf_counts_only_the_argument_the_w_verb_consumes(self):
+        decl = f'package d\n\nimport (\n\t"errors"\n\t"fmt"\n)\n\nvar ErrA = errors.New("{A}")\n\n'
+        wrapped = decl + 'func f(err error) {\n\t_ = fmt.Errorf("%v: %w", ErrA, err)\n}\n'
+        self.assertEqual(g.wired_codes(self.src({"d/e.go": wrapped})), set())
+        ok = decl + 'func f(err error) {\n\t_ = fmt.Errorf("%v: %w", err, ErrA)\n}\n'
+        self.assertEqual(g.wired_codes(self.src({"d/e.go": ok})), {A})
+
+    def test_errors_is_counts_only_as_the_target(self):
+        decl = f'package d\n\nimport "errors"\n\nvar ErrA = errors.New("{A}")\n\n'
+        first = decl + 'func f(err error) bool {\n\tx := errors.Is(ErrA, err)\n\treturn x\n}\n'
+        self.assertEqual(g.wired_codes(self.src({"d/e.go": first})), set())
+
     def test_one_missing_code_is_named(self):
         problems, _ = g.check(info("v0.19.0", self.wired(A)), "v0.18.1")
         self.assertEqual(len(problems), 1)
