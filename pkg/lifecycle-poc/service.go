@@ -2063,7 +2063,7 @@ func (s *Service) runPipeline(rp *runnablePipeline) error {
 			// failed DLQ write, an exceeded nack threshold) still degrades the
 			// pipeline instead of entering recovery.
 			stopWatch := w.WatchConnectorErrors(ctx, func(err error) {
-				rp.t.Kill(cerrors.Errorf("worker for source %s stopped with error: %w", sourceID, err))
+				rp.t.Kill(cerrors.Errorf("worker for source %s stopped with error: %w", failedSource(sourceID, err), err))
 			})
 			doErr := w.Do(ctx)
 			stopWatch()
@@ -2109,7 +2109,7 @@ func (s *Service) runPipeline(rp *runnablePipeline) error {
 			closeErr := w.Close(context.Background())
 			err := cerrors.Join(doErr, closeErr)
 			if err != nil {
-				err = cerrors.Errorf("worker for source %s stopped with error: %w", sourceID, err)
+				err = cerrors.Errorf("worker for source %s stopped with error: %w", failedSource(sourceID, err), err)
 				// Record the reason on the tomb synchronously, before returning (and
 				// thus before the deferred workersWg.Done() above fires). Without
 				// this, tomb.v2 only records a t.Go'd function's return value in its
@@ -2880,4 +2880,16 @@ func (s *Service) newDLQMetrics(pipelineName string, plugin string) funnel.Conne
 	}
 
 	return funnel.NewDLQMetrics(pipelineName, plugin)
+}
+
+// failedSource is the source a worker's error is about. A destination shared by
+// several sources hands a failed source nack to whichever worker next touches it,
+// so the worker that returns the error is not always the one that owns the
+// failed record: the error then carries the owner (funnel.SourceOwnedError) and
+// the message names that source, not the worker that happened to return it.
+func failedSource(workerSource string, err error) string {
+	if owner, ok := funnel.OwnerSourceID(err); ok {
+		return owner
+	}
+	return workerSource
 }

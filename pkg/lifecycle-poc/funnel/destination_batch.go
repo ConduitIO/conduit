@@ -726,7 +726,7 @@ func (t *DestinationTask) ackPending(ctx context.Context, p pendingBatch) error 
 	}
 	b := p.batch
 	if !b.tainted {
-		return p.acker.Ack(ctx, b)
+		return ownedBy(p.acker, p.acker.Ack(ctx, b))
 	}
 
 	idx := 0
@@ -739,11 +739,11 @@ func (t *DestinationTask) ackPending(ctx context.Context, p pendingBatch) error 
 		switch sub.recordStatuses[0].Flag {
 		case RecordFlagAck, RecordFlagFilter:
 			if err := p.acker.Ack(ctx, sub); err != nil {
-				return err
+				return ownedBy(p.acker, err)
 			}
 		case RecordFlagNack:
 			if err := p.acker.Nack(ctx, sub, t.id); err != nil {
-				return err
+				return ownedBy(p.acker, err)
 			}
 		case RecordFlagRetry:
 			// A destination never marks records for retry; reaching here is a
