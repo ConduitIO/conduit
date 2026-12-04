@@ -454,6 +454,37 @@ func TestResolveTables(t *testing.T) {
 	is.Equal(reason(err), "postgres.import.tables_not_captured")
 }
 
+// Debezium 3.2.4.Final (Kafka Connect 4.0.0, PG 16.16, filtered mode) captured
+// public.rr_cb and public.rr_ci (and rr_cx) for
+// `public.rr_cb,public\.rr_c[a-z&&[^b]]`, and the RE2 reading of the second
+// pattern matched none of them, so ResolveTables returned [rr_cb] with no
+// error: rr_ci silently left Conduit's publication (invariant 3). Java class
+// syntax RE2 reads differently is now refused, and the mixed list fails closed.
+func TestResolveTables_RefusesJavaClassSyntax(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	for _, n := range []string{"cb", "ci", "cx"} {
+		e.mustExec("CREATE TABLE public." + e.id + "_rr_" + n + " (id int primary key)")
+	}
+	t.Cleanup(func() {
+		for _, n := range []string{"cb", "ci", "cx"} {
+			_, _ = e.admin.Exec(ctx, "DROP TABLE IF EXISTS public."+e.id+"_rr_"+n)
+		}
+	})
+	for _, list := range []string{
+		"public." + e.id + "_rr_cb,public\\." + e.id + "_rr_c[a-z&&[^b]]",
+		"public\\." + e.id + "_rr_c[a[i]]",
+		"public\\." + e.id + "_rr_c[[:alpha:]]",
+	} {
+		got, err := ResolveTables(ctx, e.admin, TableFilter{TableInclude: list})
+		is.New(t).Equal(reason(err), "postgres.import.tables_not_captured")
+		is.New(t).Equal(len(got), 0)
+	}
+	// The same refusal applies to an exclude list.
+	_, err := ResolveTables(ctx, e.admin, TableFilter{TableExclude: "public\\." + e.id + "_rr_c[a-z&&[^b]]"})
+	is.New(t).Equal(reason(err), "postgres.import.tables_not_captured")
+}
+
 // Debezium 3.2.4 matches table patterns case-insensitively (Pattern.
 // CASE_INSENSITIVE), against the unquoted schema.table. With a mixed-case list
 // a case-sensitive match kept one table and dropped the other without an error
@@ -702,6 +733,13 @@ func TestHelperPrepare(t *testing.T) {
 // re-run must not terminate the orphan, must not create a second slot, and
 // once the blocking transaction ends and the orphan finishes, adopts the slot
 // the orphan created.
+func deref(s *string) string {
+	if s == nil {
+		return "<none>"
+	}
+	return *s
+}
+
 func TestPrepare_KillMinus9_DuringSlotCreate(t *testing.T) {
 	e := newEnv(t)
 	is := is.New(t)
@@ -718,18 +756,40 @@ func TestPrepare_KillMinus9_DuringSlotCreate(t *testing.T) {
 	cmd := exec.CommandContext(context.Background(), os.Args[0], "-test.run=^TestHelperPrepare$")
 	cmd.Env = append(os.Environ(), "CUTOVER_CHILD_PARAMS="+string(raw))
 	is.NoErr(cmd.Start())
-	// Wait until the child's slot creation is in flight: the slot shows up
-	// active with no confirmed_flush_lsn.
-	deadline := time.Now().Add(20 * time.Second)
+	// Wait until the child's slot creation is in flight AND its walsender is
+	// parked in the lock wait: the slot is active with no confirmed_flush_lsn
+	// and pg_stat_activity shows Lock/transactionid for the slot's pid.
+	// Killing earlier is a race: while the walsender is still reading WAL in
+	// DecodingContextFindStartpoint it notices the dead client's EOF and
+	// exits, taking its ephemeral slot and both lock slots with it, so the
+	// re-run finds nothing, creates a slot and blocks (slot_create_blocked).
+	// That is correct product behaviour for a different scenario, not the one
+	// this test is about. The failure under CPU throttling is the evidence.
+	var orphanPID int32
+	deadline := time.Now().Add(30 * time.Second)
+	var lastSlot, lastWait string
 	for time.Now().Before(deadline) {
-		if s := e.slot(e.p.ConduitSlot); s != nil && s.Active && s.ConfirmedFlush == nil {
+		s := e.slot(e.p.ConduitSlot)
+		if s == nil || !s.Active || s.ConfirmedFlush != nil || s.ActivePID == nil {
+			lastSlot = fmt.Sprintf("slot=%+v", s)
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		var n int
+		var wt, we *string
+		err := e.admin.QueryRow(ctx, `SELECT count(*) FILTER (WHERE wait_event_type = 'Lock' AND wait_event = 'transactionid'),
+			max(wait_event_type), max(wait_event) FROM pg_stat_activity WHERE pid = $1`, *s.ActivePID).Scan(&n, &wt, &we)
+		is.NoErr(err)
+		if n == 1 {
+			orphanPID = *s.ActivePID
 			break
 		}
-		time.Sleep(50 * time.Millisecond)
+		lastWait = fmt.Sprintf("pid %d wait_event_type=%v wait_event=%v", *s.ActivePID, deref(wt), deref(we))
+		time.Sleep(10 * time.Millisecond)
 	}
-	s := e.slot(e.p.ConduitSlot)
-	is.True(s != nil && s.Active && s.ConfirmedFlush == nil) // in flight
-	orphanPID := *s.ActivePID
+	if orphanPID == 0 {
+		t.Fatalf("the child's walsender never reached wait_event_type='Lock' AND wait_event='transactionid' within 30s (last slot state: %s; last wait: %s); the test cannot kill it at the point it is about", lastSlot, lastWait)
+	}
 	is.NoErr(cmd.Process.Signal(syscall.SIGKILL))
 	_ = cmd.Wait()
 

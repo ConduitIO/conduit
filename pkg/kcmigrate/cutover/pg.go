@@ -256,8 +256,9 @@ type TableFilter struct {
 // the tables it captures (verified on 3.2.4.Final, see the PR; the source is
 // io.debezium.relational.Selectors and io.debezium.function.Predicates):
 //
-//   - every pattern is matched case-insensitively (Java CASE_INSENSITIVE) and
-//     must match the whole name, so PUBLIC.REV_CI selects public.rev_ci;
+//   - every pattern is matched case-insensitively (Java CASE_INSENSITIVE, ASCII
+//     only) and must match the whole name, so PUBLIC.REV_CI selects
+//     public.rev_ci;
 //   - a table pattern is matched against the unquoted "schema.table" text, a
 //     schema pattern against the schema name, so a pattern that spells the
 //     identifier quoted (public."T") matches nothing, as it does in Debezium;
@@ -266,8 +267,10 @@ type TableFilter struct {
 //   - an include list and the exclude list of the same kind may not both be
 //     set: Debezium refuses that configuration (HTTP 400), so this does too.
 //
-// A pattern this engine cannot compile (Java regex features RE2 lacks) is
-// refused rather than approximated.
+// A pattern is read against an allowlist of regex syntax with the same meaning
+// in Java and in Go (pattern.go); anything else, including the Java-only
+// character-class syntax, is refused with a coded error rather than
+// approximated, since a different reading drops a table Debezium captures.
 func ResolveTables(ctx context.Context, q Querier, f TableFilter) ([]Table, error) {
 	for _, pair := range [][4]string{
 		{"schema.include.list", f.SchemaInclude, "schema.exclude.list", f.SchemaExclude},
@@ -400,8 +403,16 @@ func compilePatterns(list string) ([]*regexp.Regexp, error) {
 		}
 		re, err := anchoredPattern(p)
 		if err != nil {
+			var pr *patternRefusal
+			if cerrors.As(err, &pr) {
+				ce := conduiterr.New(kcmigrate.CodeTablesNotCapturedPG, fmt.Sprintf(
+					"the table pattern %s uses %s, which Java (Debezium) and Go's regexp do not evaluate identically; it is refused rather than approximated, because a different reading would drop a table Debezium captures",
+					display(p), pr.construct))
+				ce.Suggestion = pr.fix + " " + acceptedPatternSyntax
+				return nil, ce
+			}
 			ce := conduiterr.New(kcmigrate.CodeTablesNotCapturedPG, fmt.Sprintf("the table pattern %s is not a regular expression this command can evaluate (%s)", display(p), display(err.Error())))
-			ce.Suggestion = "Rewrite the pattern without Java-only regex features or unbalanced parentheses, or list the tables explicitly."
+			ce.Suggestion = "Rewrite the pattern with the accepted syntax, or list the tables explicitly. " + acceptedPatternSyntax
 			return nil, ce
 		}
 		out = append(out, re)
@@ -409,30 +420,26 @@ func compilePatterns(list string) ([]*regexp.Regexp, error) {
 	return out, nil
 }
 
-// anchoredPattern compiles p so that it must match a whole name,
-// case-insensitively like Debezium's Pattern.CASE_INSENSITIVE. The pattern
-// is the operator's, but it is wrapped in an anchor, and a pattern that is not
-// one self-contained expression can break out of the wrapper: `a)|(b` wrapped
-// as `^(?:a)|(b)$` is unanchored and would match any name containing "a" or
-// ending in "b", pulling extra tables into the cutover. So p must parse on its
-// own first (an unbalanced parenthesis does not), and the anchored whole must
-// be one concatenation that starts with the beginning of the text and ends
-// with the end of it.
+// anchoredPattern compiles p so that it must match a whole name with the
+// meaning Java gives it (see translatePattern). The pattern is the operator's,
+// but it is wrapped in an anchor, and a pattern that is not one
+// self-contained expression can break out of the wrapper: `a)|(b` wrapped as
+// `^(?:a)|(b)$` is unanchored and would match any name containing "a" or
+// ending in "b", pulling extra tables into the cutover. translatePattern
+// refuses an unbalanced parenthesis, and the anchored whole must still be one
+// concatenation that starts with the beginning of the text and ends with the
+// end of it.
 //
-// One known difference stays: RE2's (?i) folds Unicode case, Java's flag folds
-// ASCII only, so a non-ASCII pattern can match one more name here than in
-// Debezium. That selects a table Debezium did not capture, never drops one, and
-// CheckCapturedTables catches it when the publication is observable.
+// Case folding is Java's, ASCII only, spelled out by translatePattern rather
+// than left to RE2's (?i), which folds Unicode.
 func anchoredPattern(p string) (*regexp.Regexp, error) {
-	// Invariant 3: a table pattern must not select more tables than it names.
-	// guard: cutover-pattern-standalone tests=^TestCompilePatterns_CannotEscapeTheAnchors$
-	if _, err := syntax.Parse(p, syntax.Perl); err != nil {
-		return nil, err
+	translated, refusal := translatePattern(p)
+	if refusal != nil {
+		return nil, refusal
 	}
-	// Defense in depth: even a pattern that parses alone must come out as one
-	// anchored concatenation once wrapped. The flag group wraps the whole, so
-	// a pattern cannot switch it off for the rest of the list.
-	wrapped := "^(?i:" + p + ")$"
+	// Defense in depth: even a translated pattern must come out as one
+	// anchored concatenation once wrapped.
+	wrapped := "^(?:" + translated + ")$"
 	tree, err := syntax.Parse(wrapped, syntax.Perl)
 	if err != nil {
 		return nil, err
