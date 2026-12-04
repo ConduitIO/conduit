@@ -8,8 +8,8 @@ only: no product code.
 
 Build a Go BigQuery destination on the **Storage Write API default stream**, with two modes: `upsert` (keyed, uses
 BigQuery's native change data capture: `_CHANGE_TYPE` = `UPSERT`/`DELETE` and an optional `_CHANGE_SEQUENCE_NUMBER`) and
-`append` (insert only). Both modes ack a batch only after every `AppendRows` response for it has succeeded. `upsert` is
-idempotent under redelivery because the ordering key is derived from `opencdc.readAt`, which is identical on a replay.
+`append` (insert only). Both modes ack a batch only after every `AppendRows` response for it has succeeded. `upsert`
+converges under redelivery because ordering never depends on the host clock or on `opencdc.readAt` (the SDK re-stamps `readAt` with `time.Now()` on every read, so it differs on a replay): the default orders by BigQuery's own ingest time with serialized appends and one record per key per batch, and where the source supplies a real order (a log sequence number in metadata, or a payload column) `ordering: source` uses it, which is stable across replays.
 `append` is at-least-once and says so: a redelivered batch is written twice, and the connector offers a position column
 so downstream views can deduplicate. Exactly-once append (committed streams with offsets) is deliberately not in v0.23:
 it needs the destination to remember a stream offset across restarts, and a Conduit destination has no state to put it in.
@@ -23,7 +23,7 @@ CI cannot rely on an emulator: BigQuery CDC is a server-side feature and I found
 it (UNVERIFIED). Certification evidence comes from a real project, nightly and on same-repo PRs, with a capped budget and
 self-expiring test tables.
 
-Estimate: **25.0 to 30.3 agent-days** (8 PRs). See _Effort estimate_.
+Estimate: **15.3 to 20.5 agent-days** (8 PRs), the fresh-context reviewer's build-day figures, adopted. See _Effort estimate_.
 
 Everything about BigQuery's behavior below is from Google's documentation fetched 2026-12-03 (cited) or from reading the
 Go client source in the module cache (`cloud.google.com/go/bigquery@v1.72.0`, `storage/managedwriter`). Nothing was run
@@ -143,17 +143,43 @@ delete-semantics problems (see the Snowflake audit in `20261203-certify-snowflak
 
 - **`upsert`** (default when the record key is present). Requires a table with `PRIMARY KEY NOT ENFORCED` on the key
   columns. `create`, `snapshot` and `update` records append a row with `_CHANGE_TYPE = UPSERT`; `delete` appends a row
-  with the key and `_CHANGE_TYPE = DELETE`. `_CHANGE_SEQUENCE_NUMBER` is always set to
-  `hex(readAt_micros) / hex(index_in_batch)` (two sections), so replays and cross-batch order for one key are
-  well defined and do not depend on BigQuery ingest time. If the target is not a CDC-ready table the connector stops at
-  Open with `BIGQUERY_PRIMARY_KEY_MISSING` and the DDL needed. It never creates a table with an unenforced key silently
-  (see _Schema handling_).
+  with the key and `_CHANGE_TYPE = DELETE`. If the target is not a CDC-ready table the connector stops at Open with
+  `BIGQUERY_PRIMARY_KEY_MISSING` and the DDL needed. It never creates a table with an unenforced key silently
+  (see _Schema handling_). **Upserts need full row images:** every table column must be present in the record's payload
+  (an explicit `null` for a nullable column is a value; an absent key is not). A record that lacks a column is refused
+  with `BIGQUERY_PARTIAL_ROW`, naming the column. Reason: whether a CDC `UPSERT` replaces the whole row or only the
+  columns sent is not stated on the documentation page I read (UNVERIFIED; PR B3 tests it), and the Storage Write API's
+  missing-value interpretation (`managedwriter.WithMissingValueInterpretations`) fills an omitted column with NULL or its
+  default, never with "keep the old value". If it replaces the row, a partial record (a Postgres TOASTed value left out of a
+  logical-replication update, a Mongo update description) would blank the columns it omitted: silent data change
+  (invariant 6). There is no "merge" option: if B3 shows `UPSERT` updates only the columns sent, relaxing the refusal becomes
+  a separate decision with its own test, not an assumption.
+
+  **Ordering (`ordering`, default `ingest`):**
+  - `ingest`: no `_CHANGE_SEQUENCE_NUMBER`; BigQuery orders by the system time at which each row was ingested ("the record
+    most recently ingested with the latest timestamp takes precedence", CDC documentation). That clock is Google's, so a
+    host clock step, an NTP correction or a pipeline moved to another node cannot make a re-sent record lose to a stale one.
+    This is only sound under three connector rules, each a guard with a test: (1) appends are **serialized**: the next
+    `AppendRows` request starts only after the previous one succeeded, so two requests never race for ingest order; (2) the
+    batch is **deduplicated to the last record per key** (by arrival order) before sending, so a key appears once per batch
+    and the rows of one request never tie; (3) on a failed request the whole unacked tail is re-sent in order, so
+    after a restart the replay is ingested later than anything already applied. A second writer on the same table
+    that sets `_CHANGE_SEQUENCE_NUMBER` makes ordering undefined (the CDC page: mixing rows with and without it gives
+    "unpredictable ordering"), so the connector assumes it is the only writer of its keys.
+  - `source`: `_CHANGE_SEQUENCE_NUMBER` is set from a source-provided order named in config, `ordering.from:
+    metadata:<key>` (for example a log sequence number or binlog coordinate that the source writes into record metadata) or
+    `payload:<column>`. It must be monotonic per key and identical on every re-read of the same change. It is encoded in
+    the documented grammar with **each section at a fixed width of 16 hexadecimal characters**, so a replay writes the
+    same sequence number and an older record can never overwrite a newer one, whatever the clock does. BigQuery compares
+    sections "as unsigned numeric values"; fixed width makes string order agree with numeric order as well. A record
+    without the value is `BIGQUERY_ORDER_KEY_MISSING`; there is no clock fallback. Whether the Postgres and MySQL sources
+    write a usable order value into metadata is UNVERIFIED and is a B4 prerequisite check. Prefer this mode wherever one exists.
 - **`append`**. Insert only; `update` and `delete` records are refused (`BIGQUERY_OP_UNSUPPORTED_IN_APPEND`). Optional
-  `append.positionColumn` writes the record's position (base64) and `readAt` so a downstream view can deduplicate.
+  `append.positionColumn` writes the record's position (base64; the same when the source re-reads the record) so a downstream view can deduplicate. `readAt` is never used as an identity or an order.
 
 ### Components
 
-1. `config`: `project`, `dataset`, `table`, `mode`, `auth.*`, `batch.maxBytes` (default 8 MiB, below the documented 20 MB,
+1. `config`: `project`, `dataset`, `table`, `mode`, `auth.*`, `ordering` (`ingest` or `source`) and `ordering.from`, `batch.maxBytes` (default 8 MiB, below the documented 20 MB,
    hard-capped at 16 MiB), `schema.evolve` (`halt`, `add`), `location` (checked against the dataset at Open).
 2. `auth`: see below.
 3. `schema`: `bigquery.Table.Metadata` at Open, a pinned `storagepb.TableSchema`, `adapt.StorageSchemaToProto2Descriptor`
@@ -162,7 +188,9 @@ delete-semantics problems (see the Snowflake audit in `20261203-certify-snowflak
    (retry policy is the connector's, so an ack is never inferred from a retry that the library swallowed), appends split by
    `batch.maxBytes`, results awaited in order. `Write` returns `n` for the longest prefix whose `AppendResult.GetResult`
    succeeded. A batch is split into requests; if request k fails, requests `0..k-1` are already durable, and the
-   connector returns the record count of those requests, not zero.
+   connector returns the record count of those requests, not zero. Requests after k may also have landed (they were in
+   flight); that is harmless for `upsert` (same rows, convergent) and gives duplicates in `append`, which its contract
+   already states.
 5. `errors`: coded errors (`BIGQUERY_*`) with the failing config path and a suggested fix.
 
 ### Type map (exact or refuse)
@@ -217,7 +245,7 @@ Policy is `schema.evolve: halt` (default) or `add`.
 A warehouse destination, in this org, must: (1) take a batch and return `n` for the durable prefix; (2) key rows by the
 record key and apply `create`/`update` as upsert and `delete` as a documented delete mode; (3) be idempotent for a replayed
 batch, or say that it is not; (4) refuse silent coercion, with a coded error per refusal; (5) have an additive-only
-schema policy with `halt` as the default; (6) state its commit visibility (when a read sees an acked row). This document is
+schema policy with `halt` as the default; (6) state its commit visibility (when a read sees an acked row); (7) treat a record as a full row image or a partial one explicitly: an `upsert` must never blank a column a record did not carry, so a partial record is applied column-by-column or refused with a coded error. This document is
 the first instance; DuckDB is the second. Extracting a Go package happens after both land (decision 4).
 
 ## Delivery semantics
@@ -225,15 +253,19 @@ the first instance; DuckDB is the second. Extracting a Go package happens after 
 - **At-least-once.** `Write` returns `n` only for records whose `AppendRows` result succeeded. A failure mid-batch returns
   the durable prefix. SIGTERM drains in-flight appends before the connector exits; the SDK calls `Teardown`, which waits for
   outstanding `AppendResult`s up to a bound and returns an error if any is unknown (never acked as written).
-- **`upsert` idempotency.** The same record replayed carries the same `readAt` (it is in record metadata) and the same
-  `index_in_batch` only if batch boundaries are identical, which they are not after a restart. So the second section is not
-  relied on for equality; the first (`readAt` in microseconds) plus the key already makes a replay of the *same record* write
-  the *same* sequence number. Two different records for one key with equal `readAt` microseconds are ordered by the
-  second section, which is their order in the batch. Result: a replay overwrites a row with itself, a delete replays as a
-  delete, and a late replay of an older record cannot overwrite a newer one because BigQuery keeps the larger
-  `_CHANGE_SEQUENCE_NUMBER`. This relies on `readAt` being monotonic per key within a source partition; a pipeline that
-  feeds one key from two sources with unsynchronized clocks needs the second source's records re-stamped (documented, and a
-  property test checks monotonicity per key within one source).
+- **`upsert` idempotency and convergence.** A replay re-sends the unacked tail. The SDK re-stamps `opencdc.readAt` with
+  `time.Now()` when it reads a record (`conduit-connector-sdk@v0.18.1/source.go:531,553,576,599`), so a re-read record carries
+  a **different** `readAt` than its first attempt, and nothing in this design uses it for identity or order. Convergence
+  comes from elsewhere. With `ordering: source`, the sequence number is the source's own order value, identical on a replay:
+  a replayed record rewrites its row with itself, a replayed delete deletes again, and BigQuery keeps the larger sequence
+  number, so a stale replay cannot win. With `ordering: ingest`, BigQuery's ingest time decides; the replay of the unacked
+  tail is ingested after everything already applied and in its original order (rules 1-3 above), so the key's final row is
+  the last record of the tail, which is the correct state. The failure to name: if rule 1 were violated (two requests in
+  flight for overlapping keys) ingest order could differ from arrival order; the serialization guard and a test
+  (`TestUpsertIngestOrder_SerializedAppends`) cover it, and whether BigQuery assigns strictly increasing ingest times to
+  rows of sequential requests on one connection is UNVERIFIED (B4 tests it against a real table; if it fails, `ingest` is
+  removed and `ordering` must be `source`). With either mode a clock step on the host changes nothing, because neither reads the
+  host clock.
 - **`append` duplicates.** A redelivered batch is written again. The documented contract is at-least-once with duplicates
   possible after a crash between the append and the ack; `append.positionColumn` makes them findable. This is not data loss;
   it is the stated floor.
@@ -251,7 +283,8 @@ the first instance; DuckDB is the second. Extracting a Go package happens after 
 | Case | Behavior |
 | --- | --- |
 | Record field not in the table | `BIGQUERY_SCHEMA_DRIFT`; `add` evolves additively |
-| Table column not in the record | NULL if nullable; `BIGQUERY_NULL_VIOLATION` if `REQUIRED` |
+| Table column not in the record, `upsert` | `BIGQUERY_PARTIAL_ROW`; not written (never NULL-filled) |
+| Table column not in the record, `append` | NULL if nullable; `BIGQUERY_NULL_VIOLATION` if `REQUIRED` |
 | Type does not fit the column | `BIGQUERY_VALUE_UNSUPPORTED`, never cast |
 | Key field missing from a record in `upsert` | `BIGQUERY_KEY_MISSING`; not written; no placeholder |
 | Key columns of the record differ from the table's primary key | `BIGQUERY_PRIMARY_KEY_MISMATCH` at Open and on the first record |
@@ -294,13 +327,13 @@ of 1 day so a crashed run cannot leave cost behind.
 
 ## Failure modes
 
-- **Crash after append, before ack.** Redelivery. `upsert`: same sequence, same row. `append`: duplicate, by contract.
+- **Crash after append, before ack.** Redelivery. `upsert`: the row converges to the same state (see delivery semantics). `append`: duplicate, by contract.
 - **Crash mid-batch (split requests).** The durable prefix is already in BigQuery; the ack covers only what returned
   success, so the replay re-sends the whole unacked tail. `upsert`: idempotent. `append`: duplicates of the prefix.
 - **Network partition / `Unavailable`.** Bounded exponential backoff with jitter, then a coded error; the SDK retries the
   batch. No partial ack beyond the durable prefix.
 - **Duplicate delivery.** See delivery semantics.
-- **Out of order within a key.** `_CHANGE_SEQUENCE_NUMBER` resolves it in `upsert`. `append` stores both.
+- **Out of order within a key.** `ordering: source` resolves it by the source's order; `ordering: ingest` by serialized appends and per-batch dedup. `append` stores both.
 - **Malformed record.** Coded error and stop (or DLQ per pipeline policy); never skipped.
 - **Disk full.** Not applicable (no local state). BigQuery storage quota errors are coded.
 - **Descriptor stale after table change.** `UpdatedSchema` or a schema-mismatch error triggers a rebuild; if the rebuild shows
@@ -335,8 +368,9 @@ plus one for "acked but not yet visible" (staleness) and one for quota exhaustio
    ones that bind this design.
 2. **External-state suite**, one test per catalogue row (names above).
 3. **Property tests** (`pgregory.net/rapid`): record-to-row round trip for every supported type (value in equals value out
-   after a query), `_CHANGE_SEQUENCE_NUMBER` encoding is order-preserving (string compare of two encodings matches numeric
-   compare, for the documented hex grammar and the 16-hex-per-section limit), batch split preserves order and the
+   after a query), the `_CHANGE_SEQUENCE_NUMBER` encoding is order-preserving under **numeric** (unsigned) comparison of each
+   section and, because sections are fixed at 16 hex characters, under string comparison too; `ordering: ingest` serialization
+   (no two requests in flight); partial records are refused for every column of the table, batch split preserves order and the
    durable-prefix return value.
 4. **Fuzz**: the descriptor builder and record encoder, the config parser, the sequence-number encoder.
 5. **Chaos (`kill -9`)**: SIGKILL mid-`AppendRows` stream of N records with deletes interleaved; after restart and drain, query
@@ -364,6 +398,11 @@ plus one for "acked but not yet visible" (staleness) and one for quota exhaustio
 | 20 MB `AppendRows`; 3 GB/s multi-region and 300 MB/s regional throughput; 10,000 and 1,000 connection defaults; 10,000 streams per batch commit | [quotas](https://cloud.google.com/bigquery/quotas) | Confirmed (documentation) |
 | `CreateWriteStream` latency above 40-50 calls/s | best practices | Confirmed (documentation) |
 | `managedwriter` exposes `WithType`, `WithOffset`, `EnableWriteRetries`, `AppendResult.UpdatedSchema`, and an `adapt` descriptor package | read `cloud.google.com/go/bigquery@v1.72.0/storage/managedwriter/{options.go,appendresult.go}`, `adapt/protoconversion.go` | Confirmed (source read, not run) |
+| `opencdc.readAt` is re-stamped with `time.Now()` on every read | read `conduit-connector-sdk@v0.18.1/source.go:531,553,576,599` | Confirmed (source read) |
+| `_CHANGE_SEQUENCE_NUMBER` sections compare as unsigned numbers; mixing rows with and without it gives unpredictable order | CDC documentation, per the fresh-context review | Confirmed (documentation) |
+| A CDC `UPSERT` replaces the whole row | not stated on the page read | **UNVERIFIED**; B3 test (refusal of partial rows stands either way) |
+| BigQuery ingest time is strictly increasing across sequential requests on one connection | not read | **UNVERIFIED**; B4 test gates `ordering: ingest` |
+| Sources write a usable per-key order value into metadata | not checked | **UNVERIFIED**; B4 prerequisite |
 | The labs source authenticates with inline service-account JSON only | read `googlesource/source.go:115`, `config/config.go` at `44bfc6f` | Confirmed (source read) |
 | Wire encoding of NUMERIC, TIMESTAMP, DATE, JSON in the descriptor | not fetched | **UNVERIFIED** |
 | Additive table schema update is accepted immediately by an open default-stream connection | not run | **UNVERIFIED** |
@@ -382,18 +421,24 @@ PR and 2 per Tier 2 PR at 0.5 to 2 hours a round**: Tier 1 is 0.25 to 1.0 days, 
 
 | PR | Repo | Scope | Tier | Build | Review (lo-hi) | Total (lo-hi) |
 | --- | --- | --- | --- | --- | --- | --- |
-| B1 | conduit | This design doc | 2 | 1.25 | 0.125-0.50 | 1.38-1.75 |
-| B2 | bigquery | Migrate the source to SDK v0.18.1 and `connector.yaml`, hamba swap, repo CI, shared auth package, coded errors, acceptance for the source against the real project | 1 | 2.00 | 0.25-1.00 | 2.25-3.00 |
-| B3 | bigquery | Destination core: config, auth (service account, gated ADC), schema pinning, descriptor and type map, default-stream `append`, durable-prefix `Write`, coded errors; runs every UNVERIFIED line against a real project | 1 | 5.00 | 0.25-1.00 | 5.25-6.00 |
-| B4 | bigquery | `upsert`: CDC columns, `_CHANGE_SEQUENCE_NUMBER`, primary-key checks at Open, delete, apply-watermark metric | 1 | 4.00 | 0.25-1.00 | 4.25-5.00 |
-| B5 | bigquery | Schema evolution (`halt`, `add`), descriptor rebuild on `UpdatedSchema`, drift tests | 1 | 3.00 | 0.25-1.00 | 3.25-4.00 |
-| B6 | bigquery | CI: real-project nightly and same-repo PR job, budget cap and cleanup, acceptance v2, external-state suite | 1 | 4.00 | 0.25-1.00 | 4.25-5.00 |
-| B7 | bigquery | Chaos kill -9, property and fuzz tests, guard mutation, benchi baseline | 1 | 2.50 | 0.25-1.00 | 2.75-3.50 |
-| B8 | bigquery + conduit | README, runbooks, `llms.txt`/docs entry, registry entry, a CDC-to-BigQuery cookbook recipe | 2 | 1.50 | 0.125-0.50 | 1.63-2.00 |
-| | | **Total** | | **23.25** | **1.75-7.00** | **25.0-30.3** |
+| B1 | conduit | This design doc | 2 | 1.00 | 0.125-0.50 | 1.13-1.50 |
+| B2 | bigquery | Migrate the source to SDK v0.18.1 and `connector.yaml`, hamba swap, repo CI, shared auth package, coded errors, acceptance for the source against the real project | 1 | 1.50 | 0.25-1.00 | 1.75-2.50 |
+| B3 | bigquery | Destination core: config, auth (service account, gated ADC), schema pinning, descriptor and type map, default-stream `append`, durable-prefix `Write`, coded errors; runs every UNVERIFIED line against a real project | 1 | 3.00 | 0.25-1.00 | 3.25-4.00 |
+| B4 | bigquery | `upsert`: CDC columns, `ordering` (`ingest` guards, `source` encoding), full-row refusal, primary-key checks at Open, delete, apply-watermark metric | 1 | 2.00 | 0.25-1.00 | 2.25-3.00 |
+| B5 | bigquery | Schema evolution (`halt`, `add`), descriptor rebuild on `UpdatedSchema`, drift tests | 1 | 1.50 | 0.25-1.00 | 1.75-2.50 |
+| B6 | bigquery | CI: real-project nightly and same-repo PR job, budget cap and cleanup, acceptance v2, external-state suite | 1 | 2.00 | 0.25-1.00 | 2.25-3.00 |
+| B7 | bigquery | Chaos kill -9, property and fuzz tests, guard mutation, benchi baseline | 1 | 1.50 | 0.25-1.00 | 1.75-2.50 |
+| B8 | bigquery + conduit | README, runbooks, `llms.txt`/docs entry, registry entry, a CDC-to-BigQuery cookbook recipe | 2 | 1.00 | 0.125-0.50 | 1.13-1.50 |
+| | | **Total** | | **13.50** | **1.75-7.00** | **15.3-20.5** |
+
+Build days are the fresh-context reviewer's re-derivation (B1 1, B2 1.5, B3 3, B4 2, B5 1.5, B6 2, B7 1.5, B8 1), adopted in
+place of my earlier 23.25. The earlier figures priced a first-of-kind build; the labs source, the `managedwriter` library
+and its `adapt` descriptor package already exist, and most of the cost is tests. The scope added by this revision (the
+`ordering` modes and the full-row refusal) lives in B4 at 2 days; B4 is where the estimate would grow first if the
+UNVERIFIED ingest-order test fails and `source` ordering must become the only mode.
 
 Sequence: B1, B2, B3, then B4 and B5 in either order, B6 once B3 exists (it can start with `append` and gain `upsert` cases as B4
-lands), B7 after B4/B5/B6, B8 last. Critical path about 18 build days. The estimate assumes a Google Cloud project, a
+lands), B7 after B4/B5/B6, B8 last. Critical path about 10 build days. The estimate assumes a Google Cloud project, a
 budget cap and a service account exist for CI (decision 3); without them B6 and B7 cannot produce certification evidence.
 It does not include moving the repository to `ConduitIO` (decision 1) or a shared warehouse package (decision 4).
 
@@ -432,7 +477,8 @@ It does not include moving the repository to `ConduitIO` (decision 1) or a share
    the shape the ambient-credentials ADR rejected for built-ins.
 6. **`schema.evolve` default.** Recommend `halt`. `add` is available and tested. A default of `add` would make a source typo
    a permanent table change.
-7. **Table creation.** Recommend the connector never creates a keyed table (it will not guess a primary key) and only creates
+7. **Ordering default.** Recommend `ordering: ingest` as the default (works for every source, immune to host clock steps) with `ordering: source` strongly preferred and documented wherever a source writes an LSN or binlog coordinate; and removal of `ingest` if the B4 test of ingest-time monotonicity fails. The alternative, `source` required, is the strictest and unusable for sources that provide no order.
+8. **Table creation.** Recommend the connector never creates a keyed table (it will not guess a primary key) and only creates
    `append` tables behind `table.autoCreate`. A helper `conduit connector bigquery ddl` that prints the DDL is cheap and
    out of v0.23.
 
