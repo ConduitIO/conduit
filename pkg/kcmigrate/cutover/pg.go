@@ -276,7 +276,7 @@ func ResolveTables(ctx context.Context, q Querier, f TableFilter) ([]Table, erro
 		{"schema.include.list", f.SchemaInclude, "schema.exclude.list", f.SchemaExclude},
 		{"table.include.list", f.TableInclude, "table.exclude.list", f.TableExclude},
 	} {
-		if strings.TrimSpace(pair[1]) != "" && strings.TrimSpace(pair[3]) != "" {
+		if javaTrim(pair[1]) != "" && javaTrim(pair[3]) != "" {
 			ce := conduiterr.New(kcmigrate.CodeTablesNotCapturedPG, fmt.Sprintf("%s and %s are both set; Debezium refuses that configuration, so the tables it captures cannot be derived", pair[0], pair[2]))
 			ce.Suggestion = "Check the connector's configuration (GET /connectors/<name>/config); one of the two must be empty."
 			return nil, ce
@@ -395,23 +395,38 @@ func compareCaptured(publication string, captured map[string]bool, computed []Ta
 	return nil
 }
 
+// javaTrim is Java's String.trim(): it removes the code points up to U+0020
+// from both ends and nothing else. Kafka Connect trims a STRING config value
+// with it, and Debezium (io.debezium.util.Strings.setOfRegex) trims each list
+// entry with it. strings.TrimSpace removes a different set: it keeps the C0
+// controls other than \t\n\v\f\r and removes the Unicode spaces. On Debezium
+// 3.2.4.Final, `public\.u,public\.v\x1f` captured u and v, and TrimSpace kept
+// the \x1f so v matched nothing; `public\.t\u00a0` captured the table "t\u00a0",
+// and TrimSpace selected t instead.
+func javaTrim(s string) string {
+	return strings.TrimFunc(s, func(r rune) bool { return r <= ' ' })
+}
+
 func compilePatterns(list string) ([]*regexp.Regexp, error) {
 	var out []*regexp.Regexp
 	for _, p := range strings.Split(list, ",") {
-		if p = strings.TrimSpace(p); p == "" {
+		// Invariant 3: an entry trimmed differently from Debezium selects a
+		// different table, and the one Debezium captures is dropped
+		// (TestCompilePatterns_TrimsLikeJava).
+		if p = javaTrim(p); p == "" {
 			continue
 		}
 		re, err := anchoredPattern(p)
 		if err != nil {
 			var pr *patternRefusedError
 			if cerrors.As(err, &pr) {
-				ce := conduiterr.New(kcmigrate.CodeTablesNotCapturedPG, fmt.Sprintf(
+				ce := conduiterr.New(kcmigrate.CodeTablePatternUnsupportedPG, fmt.Sprintf(
 					"the table pattern %s uses %s, which Java (Debezium) and Go's regexp do not evaluate identically; it is refused rather than approximated, because a different reading would drop a table Debezium captures",
 					display(p), pr.construct))
 				ce.Suggestion = pr.fix + " " + acceptedPatternSyntax
 				return nil, ce
 			}
-			ce := conduiterr.New(kcmigrate.CodeTablesNotCapturedPG, fmt.Sprintf("the table pattern %s is not a regular expression this command can evaluate (%s)", display(p), display(err.Error())))
+			ce := conduiterr.New(kcmigrate.CodeTablePatternUnsupportedPG, fmt.Sprintf("the table pattern %s is not a regular expression this command can evaluate (%s)", display(p), display(err.Error())))
 			ce.Suggestion = "Rewrite the pattern with the accepted syntax, or list the tables explicitly. " + acceptedPatternSyntax
 			return nil, ce
 		}

@@ -2420,7 +2420,7 @@ Author: Meroxa, Inc.
 | `sdk.schema.extract.key.enabled` | bool | true | no | Whether to extract and decode the record key with a schema. |  |
 | `sdk.schema.extract.payload.enabled` | bool | true | no | Whether to extract and decode the record payload with a schema. |  |
 
-## 3. Error codes (284)
+## 3. Error codes (285)
 
 | Reason | gRPC status | Description |
 | --- | --- | --- |
@@ -2626,6 +2626,7 @@ Author: Meroxa, Inc.
 | `postgres.import.publication_mismatch` | FailedPrecondition | postgres: import.publication mismatch |
 | `postgres.import.server_unpatched` | FailedPrecondition | The connector's refusals the CLI repeats before it creates anything, under the connector's own codes (the CLI passes them through unchanged). A server that cannot be proven safe fails closed here, not at Open. |
 | `postgres.import.server_unsupported` | FailedPrecondition | postgres: import.server unsupported |
+| `postgres.import.table_pattern_unsupported` | FailedPrecondition | CodeTablePatternUnsupportedPG: a pattern in the connector's schema.include.list, schema.exclude.list, table.include.list or table.exclude.list uses regex syntax that Java (Debezium) and Go do not evaluate identically, or that Go cannot compile. The pattern is refused rather than approximated, and nothing was evaluated: it says nothing about which tables Debezium captures. Rewrite the pattern with the accepted syntax the error lists, or list the tables explicitly. Raised by the CLI itself, not passed through from the connector. |
 | `postgres.import.tables_not_captured` | FailedPrecondition | postgres: import.tables not captured |
 | `processor.avro_encode.registry_unavailable` | Unavailable | CodeRegistryUnavailable is returned by avro.encode with schema.strategy fromRecord when the schema registry could not return the schema the record carries, or could not register the schema used to encode it. The record is not encoded with an inferred schema instead. |
 | `processor.avro_encode.schema_incompatible` | FailedPrecondition | CodeSchemaIncompatible is returned by avro.encode with schema.strategy fromRecord when the schema registry refuses the encoding schema under the compatibility rule of schema.fromRecord.subject, for example because the subject holds earlier autoRegister versions. Use a new subject, or change that subject's compatibility setting deliberately. |

@@ -210,4 +210,14 @@ var (
 	CodePublicationMismatch = conduiterr.Register("postgres.import.publication_mismatch", codes.FailedPrecondition)
 	CodePluginUnsupported   = conduiterr.Register("postgres.import.plugin_unsupported", codes.FailedPrecondition)
 	CodeTablesNotCapturedPG = conduiterr.Register("postgres.import.tables_not_captured", codes.FailedPrecondition)
+
+	// CodeTablePatternUnsupportedPG: a pattern in the connector's
+	// schema.include.list, schema.exclude.list, table.include.list or
+	// table.exclude.list uses regex syntax that Java (Debezium) and Go do not
+	// evaluate identically, or that Go cannot compile. The pattern is refused
+	// rather than approximated, and nothing was evaluated: it says nothing
+	// about which tables Debezium captures. Rewrite the pattern with the
+	// accepted syntax the error lists, or list the tables explicitly. Raised by
+	// the CLI itself, not passed through from the connector.
+	CodeTablePatternUnsupportedPG = conduiterr.Register("postgres.import.table_pattern_unsupported", codes.FailedPrecondition)
 )

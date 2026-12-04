@@ -18,7 +18,6 @@ package cutover
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -31,6 +30,7 @@ import (
 
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
+	"github.com/goccy/go-json"
 	"github.com/jackc/pglogrepl"
 	"github.com/jackc/pgx/v5"
 	"github.com/matryer/is"
@@ -477,12 +477,12 @@ func TestResolveTables_RefusesJavaClassSyntax(t *testing.T) {
 		"public\\." + e.id + "_rr_c[[:alpha:]]",
 	} {
 		got, err := ResolveTables(ctx, e.admin, TableFilter{TableInclude: list})
-		is.New(t).Equal(reason(err), "postgres.import.tables_not_captured")
+		is.New(t).Equal(reason(err), "postgres.import.table_pattern_unsupported")
 		is.New(t).Equal(len(got), 0)
 	}
 	// The same refusal applies to an exclude list.
 	_, err := ResolveTables(ctx, e.admin, TableFilter{TableExclude: "public\\." + e.id + "_rr_c[a-z&&[^b]]"})
-	is.New(t).Equal(reason(err), "postgres.import.tables_not_captured")
+	is.New(t).Equal(reason(err), "postgres.import.table_pattern_unsupported")
 }
 
 // Debezium 3.2.4 matches table patterns case-insensitively (Pattern.
