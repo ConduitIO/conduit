@@ -17,6 +17,8 @@ package migrate
 import (
 	"context"
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -796,5 +798,127 @@ func TestSecretParamNames_LintEmitParity(t *testing.T) {
 		u := "jdbc:postgresql://h:5432/db?" + name + "=v"
 		is.True(!lint.LooksSecret(u))
 		is.True(!emit.URLHasLiteralSecret(u))
+	}
+}
+
+// Every literal credential shape the 9f0cf6a14 review found missing: each must
+// be seen by the shared detector (so lint and emit agree) and end in exactly one
+// kc.secret_plaintext note, whether the url translates or not, and under any key.
+var secretShapes = map[string]string{
+	"sqlserver semicolon property": "jdbc:sqlserver://h:1433;databaseName=db;user=u;password=PLACEHOLDER_SECRET_PW",
+	"oracle service":               "jdbc:oracle:thin:scott/PLACEHOLDER_SECRET_PW@//h:1521/svc",
+	"oracle sid":                   "jdbc:oracle:thin:scott/PLACEHOLDER_SECRET_PW@h:1521:sid",
+	"es host list, second host":    "https://h1:9200,https://u:PLACEHOLDER_SECRET_PW@h2:9200",
+	"empty user":                   "jdbc:postgresql://:PLACEHOLDER_SECRET_PW@h/db",
+	"mysql address form":           "jdbc:mysql://address=(host=h)(port=3306)(password=PLACEHOLDER_SECRET_PW)/db",
+	"sslpassphrase":                "jdbc:postgresql://h/db?sslpassphrase=PLACEHOLDER_SECRET_PW",
+	"privateKey":                   "jdbc:postgresql://h/db?privateKey=PLACEHOLDER_SECRET_PW",
+	"OAuthPvtKey":                  "jdbc:sqlserver://h;OAuthPvtKey=PLACEHOLDER_SECRET_PW",
+	"pass":                         "jdbc:postgresql://h/db?pass=PLACEHOLDER_SECRET_PW",
+	"credential":                   "jdbc:postgresql://h/db?credential=PLACEHOLDER_SECRET_PW",
+	"azure sas sig":                "https://h/c?sv=1&sig=PLACEHOLDER_SECRET_PW",
+	"signature":                    "https://h/c?signature=PLACEHOLDER_SECRET_PW",
+	"auth":                         "https://h/c?auth=PLACEHOLDER_SECRET_PW",
+	"mongodb uri":                  "mongodb://u:PLACEHOLDER_SECRET_PW@h",
+}
+
+func TestSecretShapes_LintEmitAgree(t *testing.T) {
+	for name, v := range secretShapes {
+		t.Run(name, func(t *testing.T) {
+			is := is.New(t)
+			is.True(lint.LooksSecret(v))
+			is.True(emit.URLHasLiteralSecret(v))
+		})
+	}
+	for _, v := range []string{
+		"jdbc:postgresql://h:5432/db?user=a&sslmode=require", "https://h1:9200,https://h2:9200",
+		"jdbc:oracle:thin:@//h:1521/svc", "a@b.example", "/etc/conf@x/y",
+		"jdbc:postgresql://h/db?password=${env:PG_PW}", "https://h/c?sig=${file:/etc/x:sig}",
+	} {
+		is := is.New(t)
+		is.True(!lint.LooksSecret(v))
+		is.True(!emit.URLHasLiteralSecret(v))
+	}
+}
+
+func TestSecretShapes_EmitNotesUnderAnyKey(t *testing.T) {
+	count := func(rc kcmigrate.ReportConnector) (n int) {
+		for _, note := range rc.Notes {
+			if note.Code == kcmigrate.CodeSecretPlaintext.Reason() {
+				n++
+			}
+		}
+		return n
+	}
+	for name, v := range secretShapes {
+		t.Run(name+"/connection.url", func(t *testing.T) {
+			_, rc, _ := jdbcRun(t, withKeys(jdbcPG, "connection.url", v, "connection.password", ""), true, "kc.output_shape_differs")
+			is.New(t).Equal(count(rc), 1)
+		})
+		t.Run(name+"/other key", func(t *testing.T) {
+			_, rc, _ := jdbcRun(t, withKeys(strings.Replace(jdbcPG, "connection.password=PLACEHOLDER_SECRET_PW\n", "", 1), "custom.endpoint.setting", v), true, "kc.output_shape_differs")
+			is.New(t).Equal(count(rc), 1)
+		})
+	}
+}
+
+// Lint and emit run one function, so agreement is checked on real input: every
+// value of every corpus input must get the same answer from both, and the
+// corpus must hold at least one value each way.
+func TestSecretDetector_CorpusParity(t *testing.T) {
+	root := filepath.Join("..", "..", "..", "tests", "migrate", "corpus")
+	var values []string
+	err := filepath.Walk(root, func(p string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() || !strings.Contains(filepath.ToSlash(p), "/input/") {
+			return err
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		var doc map[string]any
+		if json.Unmarshal(b, &doc) == nil {
+			var walk func(any)
+			walk = func(v any) {
+				switch x := v.(type) {
+				case string:
+					values = append(values, x)
+				case map[string]any:
+					for _, e := range x {
+						walk(e)
+					}
+				case []any:
+					for _, e := range x {
+						walk(e)
+					}
+				}
+			}
+			walk(doc)
+			return nil
+		}
+		for _, l := range strings.Split(string(b), "\n") {
+			if _, v, ok := strings.Cut(l, "="); ok {
+				values = append(values, v)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pos, neg := 0, 0
+	for _, v := range values {
+		a, b := lint.LooksSecret(v), emit.URLHasLiteralSecret(v)
+		if a != b {
+			t.Fatalf("lint and emit disagree on a corpus value (lint=%v emit=%v)", a, b)
+		}
+		if a {
+			pos++
+		} else {
+			neg++
+		}
+	}
+	if len(values) < 100 || pos == 0 || neg == 0 {
+		t.Fatalf("corpus walk found %d values (%d secret, %d not)", len(values), pos, neg)
 	}
 }

@@ -16,7 +16,6 @@ package emit
 
 import (
 	"fmt"
-	"net/url"
 	"regexp"
 	"slices"
 	"sort"
@@ -419,11 +418,10 @@ var envUnsafe = regexp.MustCompile(`[^A-Z0-9]+`)
 // and the variables agree.
 func IsLiteralSecret(d rules.Decision) bool {
 	raw := d.KV.Value.Reveal() // compared only
-	// Fail closed on secret detection: a password inside connection.url is a
-	// literal in the input file whether or not the rest of the URL translates.
-	// The URL kinds only record a secret once the whole URL has been accepted,
-	// so a URL that another parameter blocks would otherwise hide it.
-	if d.KV.Key == "connection.url" && URLHasLiteralSecret(raw) {
+	// Fail closed on secret detection: a password inside any value (a URL, a
+	// DSN, a host list) is a literal in the input file whether or not the value
+	// translates, and whatever the key is called. The same detector as lint.
+	if kcmigrate.HoldsLiteralSecret(raw) {
 		return true
 	}
 	if !d.Secret && !kcmigrate.IsSecretKey(d.KV.Key) || strings.TrimSpace(raw) == "" {
@@ -773,49 +771,6 @@ func blockSinks(p *Plan, d *rules.Decision) error {
 	return nil
 }
 
-// URLHasLiteralSecret reports whether a connection URL carries a literal
-// secret: a password in the authority (user:password@host) or in a query
-// parameter whose name kcmigrate.IsSecretParamName accepts. It reads the string leniently and never
-// depends on the URL being valid or translatable; a config-provider reference
-// does not count. The value is compared only, never returned.
-func URLHasLiteralSecret(raw string) bool {
-	literal := func(v string) bool {
-		v = strings.TrimSpace(v)
-		if u, err := url.QueryUnescape(v); err == nil {
-			v = u
-		}
-		return v != "" && envReference.FindStringSubmatch(v) == nil && !wholeReference.MatchString(v)
-	}
-	rest := raw
-	if i := strings.Index(rest, "://"); i >= 0 {
-		rest = rest[i+3:]
-	}
-	authority, query := rest, ""
-	if i := strings.IndexAny(rest, "?"); i >= 0 {
-		authority, query = rest[:i], rest[i+1:]
-	}
-	if i := strings.IndexAny(authority, "/"); i >= 0 {
-		authority = authority[:i]
-	}
-	if i := strings.LastIndex(authority, "@"); i >= 0 {
-		if _, pw, ok := strings.Cut(authority[:i], ":"); ok && literal(pw) {
-			return true
-		}
-	}
-	if i := strings.Index(query, "#"); i >= 0 {
-		query = query[:i]
-	}
-	for _, pair := range strings.FieldsFunc(query, func(r rune) bool { return r == '&' || r == ';' }) {
-		name, v, ok := strings.Cut(pair, "=")
-		if !ok {
-			continue
-		}
-		if n, err := url.QueryUnescape(name); err == nil {
-			name = n
-		}
-		if kcmigrate.IsSecretParamName(name) && literal(v) {
-			return true
-		}
-	}
-	return false
-}
+// URLHasLiteralSecret reports whether a connection URL or DSN carries a
+// literal secret. It is kcmigrate.HoldsLiteralSecret.
+func URLHasLiteralSecret(raw string) bool { return kcmigrate.HoldsLiteralSecret(raw) }
