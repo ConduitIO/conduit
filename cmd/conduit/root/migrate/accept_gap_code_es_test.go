@@ -55,7 +55,8 @@ func TestKafkaConnect_AcceptGapCode_ElasticsearchSink(t *testing.T) {
 		avro           = "io.confluent.connect.avro.AvroConverter"
 		defaultDiffers = "kc.default_differs"
 		deliveryDiffer = "kc.delivery_semantics_differ"
-		shapeDiffers   = "kc.output_shape_differs"
+		writeMethod    = "kc.write_method_differs"
+		shapeDiffers   = "kc.document_id_differs"
 	)
 	tests := []struct {
 		name   string
@@ -66,17 +67,17 @@ func TestKafkaConnect_AcceptGapCode_ElasticsearchSink(t *testing.T) {
 	}{
 		{"upsert, string key, accept-gaps alone", esSinkJSON("upsert", str, ""), nil, true, true},
 		{"insert, accept-gaps alone", esSinkJSON("insert", str, ""), nil, true, false},
-		{"insert, wrong code", esSinkJSON("insert", str, ""), []string{defaultDiffers}, true, false},
-		{"insert, code without accept-gaps", esSinkJSON("insert", str, ""), []string{deliveryDiffer}, false, false},
-		{"insert, named", esSinkJSON("insert", str, ""), []string{deliveryDiffer}, true, true},
+		{"insert, the old shared codes", esSinkJSON("insert", str, ""), []string{defaultDiffers, deliveryDiffer}, true, false},
+		{"insert, code without accept-gaps", esSinkJSON("insert", str, ""), []string{writeMethod}, false, false},
+		{"insert, named", esSinkJSON("insert", str, ""), []string{writeMethod}, true, true},
 		{"write.method absent, accept-gaps alone", esSinkJSON("", str, ""), nil, true, false},
-		{"write.method absent, named", esSinkJSON("", str, ""), []string{defaultDiffers}, true, true},
+		{"write.method absent, named", esSinkJSON("", str, ""), []string{writeMethod}, true, true},
 		{"avro key, accept-gaps alone", esSinkJSON("upsert", avro, ""), nil, true, false},
 		{"avro key, named", esSinkJSON("upsert", avro, ""), []string{shapeDiffers}, true, true},
 		{"key.ignore true, accept-gaps alone", esSinkJSON("upsert", str, "true"), nil, true, false},
 		{"key.ignore true, named", esSinkJSON("upsert", str, "true"), []string{shapeDiffers}, true, true},
-		{"insert and avro key, one code", esSinkJSON("insert", avro, ""), []string{deliveryDiffer}, true, false},
-		{"insert and avro key, both codes", esSinkJSON("insert", avro, ""), []string{deliveryDiffer, shapeDiffers}, true, true},
+		{"insert and avro key, one code", esSinkJSON("insert", avro, ""), []string{writeMethod}, true, false},
+		{"insert and avro key, both codes", esSinkJSON("insert", avro, ""), []string{writeMethod, shapeDiffers}, true, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

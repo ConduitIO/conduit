@@ -68,19 +68,24 @@ func esNotes(cl rules.Classified, worker []rules.Decision) []kcmigrate.Note {
 // differs (invariant 6). UPSERT merges in both.
 func esWriteMethodNote(ds []rules.Decision) (kcmigrate.Note, bool) {
 	v, ok := lastValue(ds, "write.method")
-	code, what := kcmigrate.CodeDefaultDiffers.Reason(), "write.method is absent, so Kafka Connect uses INSERT"
+	what := "write.method is absent, so Kafka Connect uses INSERT"
 	switch {
 	case ok && strings.EqualFold(v, "upsert"):
 		return kcmigrate.Note{}, false
 	case ok && strings.EqualFold(v, "insert"):
-		code, what = kcmigrate.CodeDeliverySemanticsDiffer.Reason(), "write.method is INSERT"
+		what = "write.method is INSERT"
 	case ok:
 		return kcmigrate.Note{}, false // another value: the key's own entry blocks
 	}
+	// The destination has no replace mode: every write is an update with
+	// doc_as_upsert (internal/elasticsearch/v5..v8/client.go, v0.6.1) and its
+	// spec has no setting that changes that, so there is nothing to translate
+	// INSERT to. The code is this note's own, so naming it accepts nothing else.
+	code := kcmigrate.CodeWriteMethodDiffers.Reason()
 	return kcmigrate.Note{
 		Code: code, Blocking: true, Rule: esRuleWriteMethod,
-		Reason: what + ", which replaces the whole document with the record value. The elasticsearch destination always writes an update with doc_as_upsert, which merges the record into the stored document, so a field a later record no longer has stays in the stored document.",
-		Fix:    "Set write.method=upsert on the Kafka Connect connector (it merges the same way) and run it long enough to see the effect, then re-run migrate; or accept the difference with --accept-gaps --accept-gap-code " + code + ".",
+		Reason: what + ", which replaces the whole document with the record value. The elasticsearch destination has no replace mode: it always writes an update with doc_as_upsert, which merges the record into the stored document, so a field a later record no longer has stays in the stored document.",
+		Fix:    "Set write.method=upsert on the Kafka Connect connector (it merges the same way) and re-run migrate; or accept the difference with --accept-gaps --accept-gap-code " + code + ".",
 	}, true
 }
 
@@ -108,9 +113,9 @@ func esKeyIDNote(connector, worker []rules.Decision) (kcmigrate.Note, bool) {
 		reason = "Kafka Connect names each document after the converted record key. " + which + ", so the key bytes are not the text Kafka Connect used (a JSON key keeps its JSON encoding, an Avro or Protobuf key keeps its framing and binary form), and the elasticsearch destination names the document after the raw key bytes. Documents would be stored under new ids next to the old ones, and later updates and deletes would miss them."
 	}
 	return kcmigrate.Note{
-		Code: kcmigrate.CodeOutputShapeDiffers.Reason(), Blocking: true, Rule: esRuleKeyID,
+		Code: kcmigrate.CodeDocumentIDDiffers.Reason(), Blocking: true, Rule: esRuleKeyID,
 		Reason: reason,
-		Fix:    "Use a StringConverter for the key on the Kafka Connect connector and re-run, or accept the new document ids with --accept-gaps --accept-gap-code " + kcmigrate.CodeOutputShapeDiffers.Reason() + ".",
+		Fix:    "Use a StringConverter for the key on the Kafka Connect connector and re-run, or accept the new document ids with --accept-gaps --accept-gap-code " + kcmigrate.CodeDocumentIDDiffers.Reason() + ".",
 	}, true
 }
 

@@ -358,7 +358,8 @@ func TestES_NamedAcceptance(t *testing.T) {
 	const (
 		defaultDiffers = "kc.default_differs"
 		delivery       = "kc.delivery_semantics_differ"
-		shape          = "kc.output_shape_differs"
+		shape          = "kc.document_id_differs"
+		writeMethod    = "kc.write_method_differs"
 	)
 	// converters are blocking in the shared rules; every other blocking
 	// finding is accepted by --accept-gaps in these runs.
@@ -375,19 +376,20 @@ func TestES_NamedAcceptance(t *testing.T) {
 	}{
 		{"insert, accept-gaps alone", insertCfg, nil, true, false},
 		{"insert, wrong code", insertCfg, []string{defaultDiffers}, true, false},
-		{"insert, code without accept-gaps", insertCfg, []string{delivery}, false, false},
-		{"insert, named", insertCfg, []string{delivery}, true, true},
+		{"insert, code without accept-gaps", insertCfg, []string{writeMethod}, false, false},
+		{"insert, the old shared codes", insertCfg, []string{delivery, defaultDiffers}, true, false},
+		{"insert, named", insertCfg, []string{writeMethod}, true, true},
 		{"write.method absent, accept-gaps alone", absentCfg, nil, true, false},
-		{"write.method absent, wrong code", absentCfg, []string{delivery}, true, false},
-		{"write.method absent, named", absentCfg, []string{defaultDiffers}, true, true},
+		{"write.method absent, wrong code", absentCfg, []string{delivery, defaultDiffers}, true, false},
+		{"write.method absent, named", absentCfg, []string{writeMethod}, true, true},
 		{"upsert, accept-gaps alone", esBase, nil, true, true},
 		{"avro key, accept-gaps alone", avroKey, nil, true, false},
-		{"avro key, wrong code", avroKey, []string{delivery}, true, false},
+		{"avro key, wrong code", avroKey, []string{writeMethod}, true, false},
 		{"avro key, named", avroKey, []string{shape}, true, true},
 		{"key.ignore true, accept-gaps alone", ignoreTrue, nil, true, false},
 		{"key.ignore true, named", ignoreTrue, []string{shape}, true, true},
-		{"insert and avro key need both codes", strings.Replace(avroKey, "write.method=upsert", "write.method=INSERT", 1), []string{delivery}, true, false},
-		{"insert and avro key, both codes", strings.Replace(avroKey, "write.method=upsert", "write.method=INSERT", 1), []string{delivery, shape}, true, true},
+		{"insert and avro key need both codes", strings.Replace(avroKey, "write.method=upsert", "write.method=INSERT", 1), []string{writeMethod}, true, false},
+		{"insert and avro key, both codes", strings.Replace(avroKey, "write.method=upsert", "write.method=INSERT", 1), []string{writeMethod, shape}, true, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -501,4 +503,48 @@ func TestStandaloneSpecs_Elasticsearch(t *testing.T) {
 	for _, ref := range e.Actions() {
 		is.True(ref.Action.Args["name"] != "bulkSize" && ref.Action.Args["name"] != "retries")
 	}
+}
+
+// The write-method note is the gate for the key row that does not block on its
+// own: it exists, blocks, carries its own code, and lists in acceptedGaps only
+// when that code is named. For insert, absent and case variants alike; never
+// for upsert.
+func TestES_WriteMethodNoteIsTheGate(t *testing.T) {
+	is := is.New(t)
+	for _, wm := range []string{"INSERT", "insert", " Insert ", ""} {
+		cfg := strings.Replace(esBase, "write.method=upsert\n", "", 1)
+		if wm != "" {
+			cfg += "write.method=" + wm + "\n"
+		}
+		res, rc, _ := esRunResult(t, cfg, true)
+		n, ok := noteWith(rc, esRuleWriteMethod)
+		is.True(ok)
+		is.True(n.Blocking)
+		is.Equal(n.Code, "kc.write_method_differs")
+		is.True(!res.OK)
+		is.Equal(rc.PipelineStatus, kcmigrate.PipelineStopped)
+		for _, g := range res.Report.AcceptedGaps {
+			is.True(g.Code != "kc.write_method_differs") // not accepted by the blanket flag
+		}
+		res, rc, _ = esRunResult(t, cfg, true, "kc.write_method_differs")
+		is.True(res.OK)
+		is.Equal(rc.PipelineStatus, kcmigrate.PipelineRunning)
+		listed := false
+		for _, g := range res.Report.AcceptedGaps {
+			listed = listed || g.Code == "kc.write_method_differs"
+		}
+		is.True(listed)
+	}
+	rc, _ := esRun(t, esBase) // upsert
+	_, ok := noteWith(rc, esRuleWriteMethod)
+	is.True(!ok)
+	// No other note of the run carries the code, so naming it accepts only this.
+	rc, _ = esRun(t, strings.Replace(esBase, "write.method=upsert", "write.method=insert", 1))
+	count := 0
+	for _, n := range rc.Notes {
+		if n.Code == "kc.write_method_differs" {
+			count++
+		}
+	}
+	is.Equal(count, 1)
 }

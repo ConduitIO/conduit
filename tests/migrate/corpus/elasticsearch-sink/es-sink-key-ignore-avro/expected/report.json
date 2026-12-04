@@ -150,7 +150,7 @@
             "file": "connector.json",
             "pointer": "/config/key.ignore"
           },
-          "reason": "Documents are named after the record key. Whether the destination names them the same way depends on the key converter, which the connector-level key-id note checks.",
+          "reason": "Documents are named after the record key. Whether the destination names them the same way depends on the key converter, which the connector-level note kc.document_id_differs checks.",
           "blocking": false
         },
         {
@@ -208,9 +208,9 @@
           "rule": "required/source/servers"
         },
         {
-          "code": "kc.output_shape_differs",
+          "code": "kc.document_id_differs",
           "reason": "Kafka Connect names each document after the converted record key. key.converter is io.confluent.connect.avro.AvroConverter, so the key bytes are not the text Kafka Connect used (a JSON key keeps its JSON encoding, an Avro or Protobuf key keeps its framing and binary form), and the elasticsearch destination names the document after the raw key bytes. Documents would be stored under new ids next to the old ones, and later updates and deletes would miss them.",
-          "fix": "Use a StringConverter for the key on the Kafka Connect connector and re-run, or accept the new document ids with --accept-gaps --accept-gap-code kc.output_shape_differs.",
+          "fix": "Use a StringConverter for the key on the Kafka Connect connector and re-run, or accept the new document ids with --accept-gaps --accept-gap-code kc.document_id_differs.",
           "blocking": true,
           "rule": "elasticsearch-sink/notes/key-id"
         },

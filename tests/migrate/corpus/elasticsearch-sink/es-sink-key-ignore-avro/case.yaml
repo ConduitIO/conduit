@@ -11,7 +11,7 @@ upstream: {kafka-connect-elasticsearch: "16.0.0", connect: "4.2"}
 command: {args: [migrate, kafka-connect, input/connector.json]}
 expect:
   exitCode: 2
-  notes: [kc.output_shape_differs, kc.setting_required]
+  notes: [kc.document_id_differs, kc.setting_required]
   entries:
     - {key: key.ignore, status: translated}
 covers:

@@ -2,7 +2,7 @@ schemaVersion: 1
 id: es-sink-write-method-insert
 family: elasticsearch-sink
 description: >-
-  Elasticsearch sink with write.method=INSERT. Kafka Connect replaces the document, the destination merges: a blocking note that --accept-gaps alone does not accept.
+  Elasticsearch sink with write.method=INSERT. Kafka Connect replaces the document, the destination merges: a blocking note with its own code, kc.write_method_differs, that --accept-gaps alone does not accept (exit 2, pipeline stopped, no acceptedGaps entry for it).
 provenance:
   source: synthetic
   license: Apache-2.0
@@ -11,7 +11,8 @@ upstream: {kafka-connect-elasticsearch: "16.0.0", connect: "4.2"}
 command: {args: [migrate, kafka-connect, input/connector.json]}
 expect:
   exitCode: 2
-  notes: [kc.delivery_semantics_differ, kc.setting_required]
+  notes: [kc.write_method_differs, kc.setting_required]
+  pipelines: 1
   entries:
     - {key: write.method, status: approximated, blocking: false}
 covers:
