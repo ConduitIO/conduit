@@ -677,7 +677,8 @@ func TestRefuseSinkConnectionPart(t *testing.T) {
 		"a@evil.com:5432/x#", "a@b", "a:b", "a/b", "a?b", "a#b", "a%b", "a;b", "a b", "a\tb", "a\nb", "a\x00b", "a\u200bb",
 		"a\u00a0b", "a\x7fb",
 	}
-	for _, part := range []string{"host", "port", "database", "user", "password"} {
+	const hostPart = "host"
+	for _, part := range []string{hostPart, "port", "database", "user", "password"} {
 		for _, v := range bad {
 			if emit.RefuseSinkConnectionPart(part, v) == "" {
 				t.Errorf("%s %q was not refused", part, v)

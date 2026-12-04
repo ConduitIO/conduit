@@ -376,6 +376,7 @@ func migrateConnector(cl rules.Classified, state string, workerDs []rules.Decisi
 	run.rc.Target = &kcmigrate.Target{Source: plan.Plugin(emit.SideSource), Destination: plan.Plugin(emit.SideDestination)}
 	run.rc.Notes = append(run.rc.Notes, converterNotes(cl.Decisions, workerDs)...)
 	run.rc.Notes = append(run.rc.Notes, nullDefaultNotes(cl, workerDs)...)
+	run.rc.Notes = append(run.rc.Notes, esNotes(cl, workerDs)...)
 	// From the input, not the plan: a literal in a key that ends up unused
 	// (overridden, an unused fallback cluster) is still in the input file.
 	// A worker literal the pipeline uses is noted here too.
@@ -547,6 +548,9 @@ func checkName(c kcmigrate.Connector, seen map[string]string) error {
 // The JDBC sink entries each say a stored row silently differs from what
 // Kafka Connect left, or that a delete or key change does not do what it did
 // (invariant 6). The rule is the finisher's, see emit.FinishJDBCSink.
+//
+// The Elasticsearch sink entries: a merge where Kafka Connect replaced the
+// document, and document ids that differ (invariant 6). See esNotes.
 var NamedAcceptanceRules = []string{
 	"debezium-mysql/notes/kc.output_shape_differs",
 	kcmigrate.RuleOffsetImport,
@@ -554,6 +558,8 @@ var NamedAcceptanceRules = []string{
 	emit.FinishJDBCSink + "/delete-enabled",
 	emit.FinishJDBCSink + "/pk-mode-none",
 	emit.FinishJDBCSink + "/upsert-key-change",
+	esRuleWriteMethod,
+	esRuleKeyID,
 }
 
 // NeedsNamedAcceptance reports whether --accept-gaps alone does not accept n.

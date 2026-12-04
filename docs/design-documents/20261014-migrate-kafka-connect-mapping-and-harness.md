@@ -718,6 +718,47 @@ group; the target selector is owned by #3007. Until the destination's spec lists
 | Legacy: `topic.index.map`, `auto.create.indices.at.start`, `flush.timeout.ms` (old default) | U! / U / U | none | `topic.index.map`: fix "use the `index` template" |
 | `csfle.enabled` | U! when `true` | none | |
 
+As built (added 2026-12-04, `rules/data/elasticsearch-sink.yaml`, written against the Confluent Elasticsearch sink
+configuration reference fetched 2026-12-03 (connector 16.x docs, page dated 2026-11-19) and
+`conduit-connector-elasticsearch` v0.6.1, whose `connector.yaml` is committed under `pkg/kcmigrate/emit/testdata`).
+The drift amendments above are folded in. Where the file differs from the table or adds to it:
+
+- **Class and keys.** Only `io.confluent.connect.elasticsearch.ElasticsearchSinkConnector` has a file; the Aiven
+  OpenSearch class stays `kc.connector_class_unsupported`. Every key of the fetched reference is classified;
+  the legacy keys of the table are kept; `index.write.method` is not (the fetched reference does not list it, so
+  it reports `kc.key_unknown`, which blocks).
+- **`connection.url`.** One checked URL becomes `host`; a list, credentials in the URL (the reference says they are
+  removed and never used to authenticate, so translating them would invent a login), a query, a fragment, a path,
+  a backslash or an escape are refused, blocking, with `host` left to a variable. The check is one function,
+  `emit.RefuseESConnectionPart`, and the URL is rebuilt from its checked scheme and host. `connection.username` and
+  `connection.password` are separate destination settings (`internal/elasticsearch/v*/client.go` sets `Addresses`
+  and `Username` apart in v0.6.1), never joined into a URL; the password is a variable. A whole config-provider
+  reference as the URL becomes a variable.
+- **`version`.** Not derivable offline: `${KC_<ID>_ES_VERSION}` with the blocking `kc.setting_required` note,
+  written by the `elasticsearch-sink` finisher. `elastic.security.protocol=SSL` with an `http` URL is refused (the
+  finisher takes the host back, `kc.key_conflict`) rather than written as a TLS downgrade.
+- **Error handling.** `behavior.on.malformed.documents` `warn`/`ignore` and `drop.invalid.message=true` are blocking
+  `kc.target_capability_missing`; there is no `bulk-item-nack` capability and no DLQ is written for them.
+- **Batching.** `batch.size` becomes `sdk.batch.size` and `linger.ms` becomes `sdk.batch.delay`; `bulkSize` and
+  `retries` are never written. Absent, they are non-blocking default notes (Kafka Connect 2000 records and 1 ms
+  against 1000 records and 1 s).
+- **Notes computed from several keys** (`migrate/elasticsearch.go`). `write-method`: `write.method` absent
+  (`kc.default_differs`) or `insert` (`kc.delivery_semantics_differ`) is blocking, because Kafka Connect replaces
+  the document and the destination merges. `key-id`: `key.ignore=true`, or `false` with a key converter that is not
+  `StringConverter` (the worker's counts when the connector names none), is blocking `kc.output_shape_differs`,
+  because the document ids differ. A `JsonConverter` key is treated like any other non-string key: whether the
+  keys are JSON primitives cannot be known offline, and a JSON string key keeps its quotes in the raw bytes the
+  destination uses. `index-name`: a topic that is not a valid index name as written (uppercase, or characters
+  outside `[a-z0-9._-]`, or a leading symbol) is blocking `kc.output_shape_differs`, because Kafka Connect
+  rewrites such a name and the destination uses the topic verbatim; the rewrite itself is not verified against the
+  connector source. Elasticsearch refuses an uppercase index name, so a missed case fails loudly, not silently.
+- **Per-code acceptance.** `write-method` and `key-id` are in `migrate.NamedAcceptanceRules`: `--accept-gaps` alone
+  does not accept them (exit 2, pipeline `stopped`); `--accept-gap-code` with the note's code does. `index-name`
+  stays under `--accept-gaps` alone. The MCP tools never accept gaps.
+- **Not verified.** No Elasticsearch, Kafka Connect or Conduit pipeline was run for this file. Kafka Connect's index
+  name rewrite, the id the Confluent sink writes for each converter, and the SDK's handling of a zero
+  `sdk.batch.delay` are UNVERIFIED.
+
 #### MirrorMaker-style Kafka to Kafka
 
 `org.apache.kafka.connect.mirror.MirrorSourceConnector` to `builtin:kafka` source (source cluster) and

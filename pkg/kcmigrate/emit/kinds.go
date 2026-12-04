@@ -87,6 +87,10 @@ var kinds = map[string]Kind{
 	KindSinkPKMode:     sinkPKMode,
 	KindSinkInsertMode: sinkInsertMode,
 	KindSMT:            func(*Plan, *rules.Decision) error { return nil },
+
+	KindESHost:     esHost,
+	KindESLogin:    esLogin,
+	KindDurationMS: durationMS,
 }
 
 // Kinds returns the registered kind names, sorted. A test checks that every
@@ -292,6 +296,12 @@ func claimedSettings(a rules.Action) []string {
 		return []string{settingDSN}
 	case KindMySQLTopic:
 		return []string{"topic"}
+	case KindESHost:
+		return []string{"host"}
+	case KindESLogin:
+		return []string{a.Args["part"]}
+	case KindDurationMS:
+		return []string{a.Args["name"]}
 	}
 	return nil
 }
@@ -458,6 +468,20 @@ func (p *Plan) secretRef(d *rules.Decision) (ref, env string) {
 	return "${" + s.Env + "}", s.Env
 }
 
+// checkESActions checks the arguments of the Elasticsearch sink's kinds. It is
+// its own function so CheckActions stays under the cyclomatic limit.
+func checkESActions(r rules.ActionRef) []error {
+	a := r.Action
+	var errs []error
+	if a.Kind == KindESLogin && a.Args["part"] != ESPartUsername && a.Args["part"] != ESPartPassword {
+		errs = append(errs, cerrors.Errorf("%s: key %s: es-login part %q is not username or password", r.File, r.Key, a.Args["part"]))
+	}
+	if a.Kind == KindDurationMS && (a.Args["name"] == "" || a.Args["side"] == "") {
+		errs = append(errs, cerrors.Errorf("%s: key %s: duration-ms needs a side and a name", r.File, r.Key))
+	}
+	return errs
+}
+
 // CheckActions returns an error naming every action that has no registered
 // kind or lacks the arguments its kind needs. Rule data is checked with it
 // in tests, so a bad action fails the build instead of a run.
@@ -486,6 +510,7 @@ func CheckActions(refs []rules.ActionRef) error {
 		if a.Kind == KindMySQLDSN && !isMySQLDSNPart(a.Args["part"]) {
 			errs = append(errs, cerrors.Errorf("%s: key %s: mysql-dsn part %q is not one of %v", r.File, r.Key, a.Args["part"], mysqlDSNParts))
 		}
+		errs = append(errs, checkESActions(r)...)
 		if a.Kind == KindJDBCCredential && a.Args["part"] != partUser && a.Args["part"] != partPassword {
 			errs = append(errs, cerrors.Errorf("%s: key %s: jdbc-credential part %q is not user or password", r.File, r.Key, a.Args["part"]))
 		}
