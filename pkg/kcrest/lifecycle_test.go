@@ -26,7 +26,7 @@ import (
 	"github.com/conduitio/conduit/pkg/pipeline"
 	"github.com/matryer/is"
 	promclient "github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/rs/zerolog"
 )
 
@@ -220,13 +220,13 @@ func TestDeleteRefusesWhenPositionExists(t *testing.T) {
 	}
 	// Loud: an ERROR log naming the fix, a metric, and the orphaned listing.
 	is.True(strings.Contains(logs.String(), `"level":"error"`) && strings.Contains(logs.String(), "delete-mode=soft"))
-	is.Equal(testutil.ToFloat64(h.metrics.deleteRefused), 1.0)
+	is.Equal(counterValue(t, h.metrics.deleteRefused), 1.0)
 	items := decode[[]retainedItem](t, h.send("GET", "/conduit/connectors?state=orphaned", ""))
 	is.Equal(len(items), 1)
 	is.Equal(items[0].Name, "c")
 	// Every retry is refused again and counted.
 	is.Equal(h.send("DELETE", "/connectors/c", "").Code, http.StatusConflict)
-	is.Equal(testutil.ToFloat64(h.metrics.deleteRefused), 2.0)
+	is.Equal(counterValue(t, h.metrics.deleteRefused), 2.0)
 
 	// Any later change to the connector clears the mark.
 	is.Equal(h.send("PUT", "/connectors/c/pause", "").Code, http.StatusAccepted)
@@ -455,7 +455,17 @@ func TestSoftDeletedGaugeIsRegistered(t *testing.T) {
 	h := created(t)
 	reg := promclient.NewRegistry()
 	h.metrics.softDeleted(reg, h.countSoftDeleted)
-	n, err := testutil.GatherAndCount(reg, "conduit_kcrest_soft_deleted_connectors")
+	mfs, err := reg.Gather()
 	is.NoErr(err)
-	is.Equal(n, 1)
+	is.Equal(len(mfs), 1)
+	is.Equal(mfs[0].GetName(), "conduit_kcrest_soft_deleted_connectors")
+}
+
+func counterValue(t *testing.T, c promclient.Counter) float64 {
+	t.Helper()
+	var m dto.Metric
+	if err := c.Write(&m); err != nil {
+		t.Fatal(err)
+	}
+	return m.GetCounter().GetValue()
 }
