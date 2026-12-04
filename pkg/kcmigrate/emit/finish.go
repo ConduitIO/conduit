@@ -62,6 +62,7 @@ var finishers = map[string]Finisher{
 	FinishRequireKey: requireKey,
 	FinishPGURL:      pgURL,
 	FinishMySQL:      mysqlPipeline,
+	FinishJDBCSource: jdbcSourcePipeline,
 
 	FinishSinkConsumer: sinkConsumerDefaults,
 }
@@ -271,7 +272,29 @@ func (p *Plan) SetConfig(kvs []kcmigrate.KV) {
 	for _, kv := range kvs {
 		p.config[kv.Key] = strings.TrimSpace(kv.Value.Reveal())
 	}
+	p.selectDialectSource()
 }
+
+// selectDialectSource picks the source plugin of a class that has one per
+// database (the JDBC source) from connection.url. A url naming another
+// database keeps the default plugin; its entry and the finisher's note say no
+// source is configured. Call it before any key is applied.
+func (p *Plan) selectDialectSource() {
+	if p.dialectPlugins == nil {
+		return
+	}
+	if d, ok := JDBCDialect(p.config["connection.url"]); ok {
+		if c := p.connector(SideSource); c != nil && p.dialectPlugins[d] != "" {
+			c.Plugin = p.dialectPlugins[d]
+		}
+	}
+}
+
+// OpaqueSourceShape reports whether the source's records are not shaped the
+// way the plugin's native change capture shapes them: a JDBC source's SMTs run
+// over flat rows, while the plugin emits OpenCDC change records, so a
+// transform that reads or reshapes fields must refuse.
+func (p *Plan) OpaqueSourceShape() bool { return p.dialectPlugins != nil }
 
 // Finish runs the class's finish actions.
 func Finish(p *Plan, actions []rules.Action) ([]kcmigrate.Note, error) {

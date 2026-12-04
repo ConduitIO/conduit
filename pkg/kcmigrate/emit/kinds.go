@@ -66,13 +66,20 @@ var kinds = map[string]Kind{
 	KindStopped:    pipelineStopped,
 	KindPGURL:      pgURLPart,
 
-	KindMySQLDSN:      mysqlDSNPart,
-	KindMySQLDatabase: mysqlDatabase,
-	KindMySQLTables:   mysqlTables,
-	KindMySQLTopic:    mysqlTopic,
-	KindPGTables:      pgTables,
-	KindBlockSinks:    blockSinks,
-	KindSMT:           func(*Plan, *rules.Decision) error { return nil },
+	KindMySQLDSN:       mysqlDSNPart,
+	KindMySQLDatabase:  mysqlDatabase,
+	KindMySQLTables:    mysqlTables,
+	KindMySQLTopic:     mysqlTopic,
+	KindPGTables:       pgTables,
+	KindJDBCURL:        jdbcURL,
+	KindJDBCCredential: jdbcCredential,
+	KindJDBCTables:     jdbcTables,
+	KindJDBCTopic:      jdbcTopic,
+	KindJDBCSetting:    jdbcSetting,
+	KindJDBCDialect:    jdbcDialectCheck,
+	KindJDBCScope:      jdbcScope,
+	KindBlockSinks:     blockSinks,
+	KindSMT:            func(*Plan, *rules.Decision) error { return nil },
 }
 
 // Kinds returns the registered kind names, sorted. A test checks that every
@@ -253,8 +260,22 @@ func claimedSettings(a rules.Action) []string {
 		return []string{settingSASLUsername, settingSASLPassword}
 	case KindPGURL:
 		return []string{"url"}
-	case KindPGTables, KindMySQLTables:
+	case KindPGTables, KindMySQLTables, KindJDBCTables:
 		return []string{settingTables}
+	case KindJDBCURL, KindJDBCCredential:
+		return []string{settingURL, settingDSN}
+	case KindJDBCTopic:
+		return []string{"topic"}
+	case KindJDBCSetting:
+		var names []string
+		for _, spec := range []string{a.Args["pg"], a.Args["mysql"]} {
+			for _, kv := range strings.Split(spec, ",") {
+				if name, _, _ := strings.Cut(kv, "="); name != "" {
+					names = append(names, name)
+				}
+			}
+		}
+		return names
 	case KindMySQLDSN, KindMySQLDatabase:
 		if a.Args["part"] == partTLS {
 			// A refused ssl.mode must not own the dsn: the finisher writes the
@@ -457,6 +478,9 @@ func CheckActions(refs []rules.ActionRef) error {
 		}
 		if a.Kind == KindMySQLDSN && !isMySQLDSNPart(a.Args["part"]) {
 			errs = append(errs, cerrors.Errorf("%s: key %s: mysql-dsn part %q is not one of %v", r.File, r.Key, a.Args["part"], mysqlDSNParts))
+		}
+		if a.Kind == KindJDBCCredential && a.Args["part"] != partUser && a.Args["part"] != partPassword {
+			errs = append(errs, cerrors.Errorf("%s: key %s: jdbc-credential part %q is not user or password", r.File, r.Key, a.Args["part"]))
 		}
 		if a.Kind == KindPGURL && !isPGURLPart(a.Args["part"]) {
 			errs = append(errs, cerrors.Errorf("%s: key %s: pg-url part %q is not one of %v", r.File, r.Key, a.Args["part"], pgURLParts))

@@ -48,22 +48,26 @@ type Plan struct {
 	// ID is the pipeline id, the connector name.
 	ID string
 	// File is the pipeline file path relative to the output directory.
-	File        string
-	connectors  []connectorDef
-	dlq         *dlqDef
-	stopped     bool              // a key requires the pipeline stopped
-	scope       string            // rules.ScopeSource or rules.ScopeSink: which client Kafka Connect runs
-	owner       map[string]owner  // config path -> origin, key and layer that set it
-	superseded  map[keyRef]string // origin and key -> the higher-layer key that replaced its value
-	origin      string            // origin of the action being applied
-	layer       int               // layer of the action being applied
-	config      map[string]string // the connector's values, for finishers
-	pgURL       map[string]string // Postgres connection URL parts, assembled by the pg-url finisher
-	mysql       *mysqlState       // what the MySQL kinds recorded, for the mysql-pipeline finisher
-	secrets     []Secret
-	envs        *EnvNames
-	sinkBlocked map[string]bool   // worker keys the block-sinks kind blocked on this pipeline
-	protocol    map[keyRef]string // upper-cased security.protocol value each tls-from-protocol key wrote
+	File       string
+	connectors []connectorDef
+	dlq        *dlqDef
+	stopped    bool              // a key requires the pipeline stopped
+	scope      string            // rules.ScopeSource or rules.ScopeSink: which client Kafka Connect runs
+	owner      map[string]owner  // config path -> origin, key and layer that set it
+	superseded map[keyRef]string // origin and key -> the higher-layer key that replaced its value
+	origin     string            // origin of the action being applied
+	layer      int               // layer of the action being applied
+	config     map[string]string // the connector's values, for finishers
+	pgURL      map[string]string // Postgres connection URL parts, assembled by the pg-url finisher
+	mysql      *mysqlState       // what the MySQL kinds recorded, for the mysql-pipeline finisher
+	jdbc       *jdbcState        // what the JDBC source kinds recorded, for the jdbc-source-pipeline finisher
+	// dialectPlugins maps a JDBC dialect to the source plugin a class with
+	// several sources emits; SetConfig picks one from connection.url.
+	dialectPlugins map[string]string
+	secrets        []Secret
+	envs           *EnvNames
+	sinkBlocked    map[string]bool   // worker keys the block-sinks kind blocked on this pipeline
+	protocol       map[keyRef]string // upper-cased security.protocol value each tls-from-protocol key wrote
 }
 
 // Secret is an environment variable a pipeline references instead of a
@@ -240,12 +244,26 @@ func NewPlan(name, scope string, emits []rules.Emit, envs *EnvNames) (*Plan, err
 	for _, side := range []string{SideSource, SideDestination} {
 		var plugin string
 		for _, e := range emits {
-			if e.Role == side {
-				if plugin != "" {
-					return nil, cerrors.Errorf("rule file emits two %s plugins", side)
-				}
-				plugin = e.Plugin
+			if e.Role != side {
+				continue
 			}
+			if e.Dialect != "" {
+				// A class whose source depends on the database its config
+				// names. The first listed is the default until SetConfig
+				// reads connection.url.
+				if p.dialectPlugins == nil {
+					p.dialectPlugins = map[string]string{}
+				}
+				p.dialectPlugins[e.Dialect] = e.Plugin
+				if plugin == "" {
+					plugin = e.Plugin
+				}
+				continue
+			}
+			if plugin != "" {
+				return nil, cerrors.Errorf("rule file emits two %s plugins", side)
+			}
+			plugin = e.Plugin
 		}
 		if plugin == "" {
 			return nil, cerrors.Errorf("rule file emits no %s plugin", side)

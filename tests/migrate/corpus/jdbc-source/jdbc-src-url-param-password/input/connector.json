@@ -1,0 +1,11 @@
+{
+    "name": "jdbc-src-url-param-password",
+    "config": {
+        "connector.class": "io.confluent.connect.jdbc.JdbcSourceConnector",
+        "connection.url": "jdbc:mysql://mysql.internal.example:3306/shop?user=conduit&password=PLACEHOLDER_SECRET_URL_PASSWORD&sslMode=DISABLED",
+        "mode": "bulk",
+        "catalog.pattern": "shop",
+        "table.whitelist": "orders",
+        "topic.prefix": "shop-"
+    }
+}

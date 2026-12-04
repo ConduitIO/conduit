@@ -1,0 +1,26 @@
+schemaVersion: 1
+id: jdbc-src-config-provider
+family: jdbc-source
+description: >-
+  Credentials from a config provider: connection.user and connection.password are whole ${file:...} references, so each becomes a variable (the user too) and the connection string never carries a value. table.include.list lists two qualified Postgres tables of one schema.
+provenance:
+  source: synthetic
+  ref: written for the JDBC source rules (migrate kafka-connect, v0.23)
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {kafka-connect-jdbc: "10.9.10", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  notes: [kc.output_shape_differs, kc.setting_required, kc.converter_unknown]
+  entries:
+    - {key: connection.user, status: translated, blocking: false, secret: true}
+    - {key: connection.password, status: translated, blocking: false, secret: true}
+    - {key: table.include.list, status: translated, blocking: false}
+covers:
+  - class: io.confluent.connect.jdbc.JdbcSourceConnector
+    keys: [connection.user, connection.password, table.include.list, timestamp.column.name]
+emits:
+  - {plugin: builtin:postgres, role: source}
+  - {plugin: builtin:kafka, role: destination}
+run: {tier: offline}

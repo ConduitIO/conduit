@@ -1,0 +1,10 @@
+{
+    "name": "jdbc-src-url-param-credentials",
+    "config": {
+        "connector.class": "io.confluent.connect.jdbc.JdbcSourceConnector",
+        "connection.url": "jdbc:postgresql://pg.internal.example:5432/shop?user=a%40evil.internal.example%3A5432%2Fx&password=PLACEHOLDER_SECRET_URL_PASSWORD",
+        "mode": "bulk",
+        "table.whitelist": "public.orders",
+        "topic.prefix": "shop-"
+    }
+}

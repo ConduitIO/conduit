@@ -68,6 +68,7 @@ import (
 	_ "github.com/conduitio/conduit/pkg/kcmigrate/diff"
 	_ "github.com/conduitio/conduit/pkg/kcmigrate/lint"
 	_ "github.com/conduitio/conduit/pkg/kcmigrate/migrate"
+	_ "github.com/conduitio/conduit/pkg/kcrest"
 	_ "github.com/conduitio/conduit/pkg/lifecycle-poc"
 	_ "github.com/conduitio/conduit/pkg/orchestrator"
 	_ "github.com/conduitio/conduit/pkg/pipeline"
