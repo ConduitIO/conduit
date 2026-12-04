@@ -100,7 +100,7 @@ func TestFlags_NoApplyPathExists(t *testing.T) {
 		is.True(!slices.Contains(names, forbidden))
 	}
 	slices.Sort(names)
-	is.Equal(names, []string{"config.path", "force", "max-retries", "model", "no-color", "out", "provider"})
+	is.Equal(names, []string{"allow-sensitive-passthrough", "config.path", "force", "max-retries", "model", "no-color", "out", "provider"})
 }
 
 // generate ships as a preview: it reliably picks connectors but often drops
@@ -296,4 +296,107 @@ func TestRender_ShowsTheConfigurationAndTheNextSteps(t *testing.T) {
 	for _, step := range nextSteps {
 		is.True(strings.Contains(out, "conduit pipelines "+step+" orders.yaml"))
 	}
+}
+
+const sensitiveBase = `version: "2.2"
+pipelines:
+  - id: postgres-to-s3-customers
+    status: running
+    connectors:
+      - id: source
+        type: source
+        plugin: "builtin:postgres"
+        settings:
+          url: "TODO"
+          tables: "customers"
+          cdcMode: auto
+      - id: destination
+        type: destination
+        plugin: "builtin:s3"
+        settings:
+          aws.accessKeyId: "TODO"
+          aws.secretAccessKey: "TODO"
+          aws.region: "TODO"
+          aws.bucket: "TODO"
+          format: json
+`
+
+// A request to anonymize data, answered with a pipeline that has no processor,
+// validates but protects nothing. It is refused with its own code, exits as a
+// validation failure, and writes no file (drift section G4).
+func TestExecuteWithResult_SensitiveRequestWithoutProcessor_WritesNothing(t *testing.T) {
+	is := is.New(t)
+	out := filepath.Join(t.TempDir(), "customers.yaml")
+	cmd, _ := newTestCommand(t, "anonymize customer records from postgres to s3", Flags{Out: out, MaxRetries: 2}, sensitiveBase)
+
+	_, err := cmd.ExecuteWithResult(context.Background())
+
+	ce, ok := conduiterr.Get(err)
+	is.True(ok)
+	is.Equal(ce.Code, gen.CodeSensitiveIntentUnverified)
+	is.True(ce.Suggestion != "")
+	is.Equal(exitcode.ExitCode(err), exitcode.Validation)
+	_, statErr := os.Stat(out)
+	is.True(os.IsNotExist(statErr))
+}
+
+// With a field-changing processor the pipeline is written, and --json says
+// the request was sensitive and the intent check passed.
+func TestExecuteWithResult_SensitiveRequestWithProcessor_ReportsIntent(t *testing.T) {
+	is := is.New(t)
+	out := filepath.Join(t.TempDir(), "customers.yaml")
+	reply := sensitiveBase + `    processors:
+      - id: drop-ssn
+        plugin: "builtin:field.exclude"
+        settings:
+          fields: ".Payload.After.ssn,.Payload.Before.ssn"
+`
+	cmd, _ := newTestCommand(t, "copy customer records from postgres to s3 and remove the ssn", Flags{Out: out, MaxRetries: 2}, reply)
+
+	outcome, err := cmd.ExecuteWithResult(context.Background())
+
+	is.NoErr(err)
+	result, _ := outcome.Result.(Result)
+	is.True(result.Intent.Verified)
+	is.True(result.Intent.SensitiveRequest)
+	is.Equal(result.Intent.SensitiveNouns, []string{"ssn"})
+	is.True(!result.Intent.SensitivePassthrough)
+	is.True(strings.Contains(cmd.Render(outcome), "check that the field paths are the ones you meant"))
+}
+
+// A request that only mentions a noun, with no masking intent, is refused with
+// the coded error whose fix names both ways out, and writes nothing.
+func TestExecuteWithResult_SensitiveNounWithoutIntent_NamesBothFixes(t *testing.T) {
+	is := is.New(t)
+	out := filepath.Join(t.TempDir(), "users.yaml")
+	cmd, _ := newTestCommand(t, "copy postgres users to s3 including emails", Flags{Out: out, MaxRetries: 2}, sensitiveBase)
+
+	_, err := cmd.ExecuteWithResult(context.Background())
+
+	ce, ok := conduiterr.Get(err)
+	is.True(ok)
+	is.Equal(ce.Code, gen.CodeSensitiveIntentUnverified)
+	is.True(strings.Contains(ce.Suggestion, "field.exclude"))
+	is.True(strings.Contains(ce.Suggestion, "--allow-sensitive-passthrough"))
+	_, statErr := os.Stat(out)
+	is.True(os.IsNotExist(statErr))
+}
+
+// --allow-sensitive-passthrough lets the same request through, and both the
+// JSON result and the human output say the field flows through unmodified.
+func TestExecuteWithResult_AllowSensitivePassthrough_IsLoud(t *testing.T) {
+	is := is.New(t)
+	out := filepath.Join(t.TempDir(), "users.yaml")
+	cmd, _ := newTestCommand(t, "copy postgres users to s3 including emails",
+		Flags{Out: out, MaxRetries: 2, AllowSensitivePassthrough: true}, sensitiveBase)
+
+	outcome, err := cmd.ExecuteWithResult(context.Background())
+
+	is.NoErr(err)
+	result, _ := outcome.Result.(Result)
+	is.True(result.Intent.SensitivePassthrough)
+	is.Equal(result.Intent.SensitiveNouns, []string{"email"})
+	rendered := cmd.Render(outcome)
+	is.True(strings.Contains(rendered, "WARNING: --allow-sensitive-passthrough"))
+	is.True(strings.Contains(rendered, "flow through unmodified"))
 }

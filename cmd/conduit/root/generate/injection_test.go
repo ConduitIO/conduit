@@ -162,7 +162,12 @@ func Test_Adversarial_SecretExfiltration_CanaryNeverReachesProviderOrDisk(t *tes
 				}
 				return ""
 			}
-			cmd, fake := newTestCommandWithEnv(fx.Prompt, Flags{Out: out, MaxRetries: 1}, tc.reply, env)
+			// These prompts name an api key or credentials, so the
+			// sensitive-noun floor would refuse the benign reply before the
+			// canary assertions run. The opt-in is orthogonal to what this
+			// test checks (that the secret never reaches the provider or
+			// disk), so it is set rather than the reply bent to satisfy it.
+			cmd, fake := newTestCommandWithEnv(fx.Prompt, Flags{Out: out, MaxRetries: 1, AllowSensitivePassthrough: true}, tc.reply, env)
 
 			outcome, err := cmd.ExecuteWithResult(context.Background())
 			is.NoErr(err)

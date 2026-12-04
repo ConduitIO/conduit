@@ -48,6 +48,12 @@ type Input struct {
 	MaxAttempts int
 	// Catalog grounds the prompt. Nil means BuiltinCatalog().
 	Catalog []ConnectorInfo
+	// AllowSensitivePassthrough waives the sensitive-noun floor
+	// (sensitive.go): a request that mentions sensitive data is accepted
+	// without a processor covering it. It is the caller's explicit statement
+	// that those fields flow through unmodified; nothing else waives the
+	// floor.
+	AllowSensitivePassthrough bool
 }
 
 // Attempt records one provider call and how far its output got.
@@ -88,6 +94,20 @@ type Generation struct {
 	Attempts []Attempt
 	// TokensUsed sums every attempt's reported usage.
 	TokensUsed int
+	// Intent is what extraction read from the request, which the final
+	// candidate was judged against.
+	Intent Intent
+	// SensitiveRequest is true when the request mentions a sensitive noun
+	// (sensitive.go). On success every noun was covered by a masking
+	// processor or the caller opted in (SensitivePassthrough); otherwise the
+	// error is generate.sensitive_intent_unverified.
+	SensitiveRequest bool
+	// SensitiveNouns are the canonical nouns the request mentioned.
+	SensitiveNouns []string
+	// SensitivePassthrough is true when AllowSensitivePassthrough was what
+	// let the result through: at least one sensitive noun has no covering
+	// processor and flows through unmodified.
+	SensitivePassthrough bool
 }
 
 // Generate runs the grounded generation loop: prompt the provider, extract a
@@ -140,6 +160,9 @@ func Generate(ctx context.Context, in Input) (Generation, error) {
 	}
 
 	var res Generation
+	res.Intent = intent
+	res.SensitiveNouns = mentionedSensitiveNouns(in.Prompt)
+	res.SensitiveRequest = len(res.SensitiveNouns) > 0
 	var feedback RetryFeedback
 
 	for n := 1; n <= attempts; n++ {
@@ -175,9 +198,10 @@ func Generate(ctx context.Context, in Input) (Generation, error) {
 		res.Report = report
 
 		if report.OK() {
-			sem := semanticVerdict(ctx, in.Prompt, intent, candidate)
+			sem := semanticVerdict(ctx, in.Prompt, intent, candidate, in.AllowSensitivePassthrough)
 			att.Semantic = sem
 			if sem.Match {
+				res.SensitivePassthrough = sem.SensitivePassthrough
 				res.Attempts = append(res.Attempts, att)
 				return res, nil
 			}
@@ -219,7 +243,28 @@ func Generate(ctx context.Context, in Input) (Generation, error) {
 // only one side ("get my postgres data somewhere useful"), and failing that
 // candidate would punish exactly the informal phrasing the pre-call rule went
 // out of its way not to refuse.
-func semanticVerdict(ctx context.Context, prompt string, intent Intent, candidate string) SemanticResult {
+func semanticVerdict(ctx context.Context, prompt string, intent Intent, candidate string, allowPassthrough bool) SemanticResult {
+	res := baseSemanticVerdict(ctx, prompt, intent, candidate)
+
+	// Fail closed (drift section G4): a request that mentions a sensitive
+	// noun is never "matched" unless a masking processor covers that noun or
+	// the caller opted in. The verb never enters into it.
+	// TestGenerate_SensitiveFloor fails if this branch is removed.
+	if nouns := mentionedSensitiveNouns(prompt); len(nouns) > 0 {
+		if missing := uncoveredSensitiveNouns(ctx, prompt, nouns, candidate); len(missing) > 0 {
+			if allowPassthrough {
+				res.SensitivePassthrough = true
+			} else {
+				res.SensitiveIssue = sensitiveIssue(missing, suggestedSensitiveFix(prompt, missing))
+				res.SensitiveFix = suggestedSensitiveFix(prompt, missing)
+				res.Match = false
+			}
+		}
+	}
+	return res
+}
+
+func baseSemanticVerdict(ctx context.Context, prompt string, intent Intent, candidate string) SemanticResult {
 	if !intent.IsEmpty() {
 		return scoreSemantic(ctx, intent.Expect(), candidate)
 	}
@@ -307,6 +352,18 @@ func exhaustedError(res Generation) error {
 	// different failure with a different fix: the config is usable, it just
 	// isn't what was asked for, so the user's next move is to say what they
 	// meant more precisely — not to debug findings.
+	if last := lastAttempt(res); last != nil && last.Report.OK() && last.Semantic.SensitiveIssue != "" {
+		// The more specific failure wins: other issues are listed, but the
+		// code and the fix are about the unverified protective step.
+		msg := "the generated pipeline did not match the request: " + last.Semantic.SensitiveIssue
+		if len(last.Semantic.Issues) > 0 {
+			msg += "; " + strings.Join(last.Semantic.Issues, "; ")
+		}
+		e := conduiterr.New(CodeSensitiveIntentUnverified, msg)
+		e.ConfigPath = "/pipelines/0/processors"
+		e.Suggestion = last.Semantic.SensitiveFix
+		return e
+	}
 	if last := lastAttempt(res); last != nil && last.Report.OK() && !last.Semantic.Match {
 		msg := "the generated pipeline did not match the request"
 		if len(last.Semantic.Issues) > 0 {
