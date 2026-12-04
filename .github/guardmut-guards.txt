@@ -26,8 +26,10 @@ cutover-captured-tables-equal
 cutover-captured-tables-unchanged
 cutover-captured-within-publication
 cutover-conduit-publication-tables
+cutover-connector-config-unchanged
 cutover-connector-name-one-segment
 cutover-debezium-publication-unchanged
+cutover-debezium-task-not-restarted
 cutover-delete-needs-offset-reader
 cutover-identity-recheck
 cutover-list-set-without-pattern
@@ -36,6 +38,7 @@ cutover-pattern-standalone
 cutover-publication-identity
 cutover-recheck-after-stop
 cutover-recheck-before-stop
+cutover-recheck-connector
 cutover-redact-unless-reference
 cutover-refuse-partitioned
 cutover-slot-must-be-at-c

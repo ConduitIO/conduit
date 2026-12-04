@@ -226,6 +226,16 @@ var (
 	// stop is not the stream Conduit's slot was proven against (Debezium's slot
 	// is gone or behind C, or lsn_commit is behind C).
 	CodeIdentityMismatch = conduiterr.Register("migrate.kafka_connect.identity_mismatch", codes.FailedPrecondition)
+	// CodeConnectorChanged: the Debezium connector changed during the cutover.
+	// Its config, read live from Kafka Connect, differs from the config saved
+	// at config_saved (the error names the keys), or its task was restarted
+	// while it ran (its slot's walsender is not the one recorded when the wait
+	// began), which is how a config changed and changed back shows, or it has
+	// no walsender when the wait begins. Kafka Connect restarts the task with
+	// the new config, so Debezium may have captured other tables, columns or
+	// operations from then on, and rows it skipped would be skipped by the
+	// import too. Never resumed.
+	CodeConnectorChanged = conduiterr.Register("migrate.kafka_connect.connector_changed", codes.FailedPrecondition)
 	// CodeOffsetNotImportable: Debezium's offset, read after the stop, fails the
 	// connector's own offset checks. Debezium is stopped; the fix says how to
 	// go back or to start without the import.

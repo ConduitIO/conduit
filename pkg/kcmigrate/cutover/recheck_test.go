@@ -17,6 +17,7 @@ package cutover
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -29,6 +30,7 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/kcmigrate/connectrest"
 	"github.com/conduitio/conduit/pkg/kcmigrate/offsets"
+	"github.com/goccy/go-json"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -47,6 +49,8 @@ type fakeCatalog struct {
 	pubRels   string
 	catalog   []Table
 	plugin    string
+	// activePID is the walsender streaming Debezium's slot; nil is inactive.
+	activePID *int32
 }
 
 func (f *fakeCatalog) rows(sql string) [][]any {
@@ -54,7 +58,11 @@ func (f *fakeCatalog) rows(sql string) [][]any {
 	defer f.mu.Unlock()
 	switch {
 	case strings.Contains(sql, "FROM pg_replication_slots WHERE slot_name"):
-		return [][]any{{"dbz", f.plugin, "logical", "inventory", false, false, false, nil, "0/200", "0/100", "reserved", nil}}
+		var pid any
+		if f.activePID != nil {
+			pid = *f.activePID
+		}
+		return [][]any{{"dbz", f.plugin, "logical", "inventory", false, f.activePID != nil, false, pid, "0/200", "0/100", "reserved", nil}}
 	case strings.Contains(sql, "server_version_num"):
 		return [][]any{{160000}}
 	case strings.Contains(sql, "pg_publication_namespace"):
@@ -152,13 +160,25 @@ func (r *fakeRows) TypeMap() *pgtype.Map                         { return nil }
 
 // recheckFixture is a cutover past config_saved whose Debezium captures
 // public.a and public.b through a FOR TABLE publication, with a fake worker
-// that counts stop requests.
+// that serves the connector's live config and counts stop requests. A
+// RUNNING connector's slot is streamed by walsender pid 42, the one the
+// journal recorded.
 type recheckFixture struct {
 	cat    *fakeCatalog
 	p      *Prepared
 	d      DebeziumParams
 	stops  *atomic.Int32
 	status string
+	mu     sync.Mutex
+	config map[string]string
+}
+
+const fixturePID int32 = 42
+
+func (f *recheckFixture) setConfig(k, v string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.config[k] = v
 }
 
 func newRecheckFixture(t *testing.T, step Step, status string) *recheckFixture {
@@ -168,6 +188,11 @@ func newRecheckFixture(t *testing.T, step Step, status string) *recheckFixture {
 		cat:    &fakeCatalog{pubTables: []Table{a, b}, pubRels: "10:1,11:1", catalog: []Table{a, b}, plugin: "pgoutput"},
 		stops:  &atomic.Int32{},
 		status: status,
+		config: map[string]string{"name": "c", "table.include.list": `public\.a,public\.b`, "database.password": "secret"},
+	}
+	if status == stateRunning {
+		pid := fixturePID
+		f.cat.activePID = &pid
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -179,6 +204,11 @@ func newRecheckFixture(t *testing.T, step Step, status string) *recheckFixture {
 				tasks = `[]`
 			}
 			_, _ = fmt.Fprintf(w, `{"name":"c","connector":{"state":%q},"tasks":%s}`, f.status, tasks)
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/config"):
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			b, _ := json.Marshal(f.config)
+			_, _ = w.Write(b)
 		case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/stop"):
 			f.stops.Add(1)
 			w.WriteHeader(http.StatusAccepted)
@@ -199,8 +229,8 @@ func newRecheckFixture(t *testing.T, step Step, status string) *recheckFixture {
 		Pipeline: "p", Step: step,
 		Debezium: JournalDebezium{
 			Connector: "c", SlotName: "dbz", PublicationName: "dbzpub", PublicationIdentity: id, FlushAtWait: "0/200",
-			StopMethod: stopMethodStop,
-			Config:     &JournalConfig{Name: "c", Config: map[string]string{"table.include.list": `public\.a,public\.b`}},
+			StopMethod: stopMethodStop, WalsenderPID: fixturePID,
+			Config: &JournalConfig{Name: "c", Config: redactConfig(f.config), Redacted: true},
 		},
 		Publication: JournalPublication{Name: "conduitpub", Tables: []Table{a, b}},
 	}
@@ -217,27 +247,47 @@ func newRecheckFixture(t *testing.T, step Step, status string) *recheckFixture {
 	return f
 }
 
-// The changes recheckCaptured must refuse, each made to the fixture's
-// catalog after Prepare recorded it.
-var capturedChanges = map[string]func(*fakeCatalog){
-	"table dropped from the publication": func(c *fakeCatalog) { c.pubTables = c.pubTables[:1]; c.pubRels = "10:1" },
-	"table dropped and added back":       func(c *fakeCatalog) { c.pubRels = "10:1,11:9" },
+// capturedChange is a change recheckCaptured must refuse, made to the
+// fixture after the cutover recorded what Debezium captures, and the code it
+// is refused with.
+type capturedChange struct {
+	change func(*recheckFixture)
+	reason string
+}
+
+const (
+	reasonNotCaptured      = "postgres.import.tables_not_captured"
+	reasonConnectorChanged = "migrate.kafka_connect.connector_changed"
+)
+
+var capturedChanges = map[string]capturedChange{
+	"table dropped from the publication": {func(f *recheckFixture) { f.cat.pubTables = f.cat.pubTables[:1]; f.cat.pubRels = "10:1" }, reasonNotCaptured},
+	"table dropped and added back":       {func(f *recheckFixture) { f.cat.pubRels = "10:1,11:9" }, reasonNotCaptured},
 	// Debezium's patterns match case-insensitively, so Public.a is selected.
-	"new table the filter selects": func(c *fakeCatalog) { c.catalog = append(c.catalog, Table{"Public", "a"}) },
+	"new table the filter selects": {func(f *recheckFixture) { f.cat.catalog = append(f.cat.catalog, Table{"Public", "a"}) }, reasonNotCaptured},
+	// Round 8 on #3591: a narrower include list PUT after config_saved. The
+	// tables computed from the saved config are unchanged.
+	"connector config narrowed":  {func(f *recheckFixture) { f.setConfig("table.include.list", `public\.a`) }, reasonConnectorChanged},
+	"connector config key added": {func(f *recheckFixture) { f.setConfig("skipped.operations", "u") }, reasonConnectorChanged},
 }
 
 // Invariant 3: with Debezium still running, a change since Prepare in what it
-// captures is refused before the stop request, and the connector is left
-// running (round 7 on #3591).
+// captures, or in the connector, is refused before the stop request, and the
+// connector is left running (rounds 7 and 8 on #3591).
 func TestStopDebezium_RechecksWhatDebeziumCaptures(t *testing.T) {
-	for name, change := range capturedChanges {
+	changes := maps.Clone(capturedChanges)
+	// A task restarted during the wait (its config changed and changed back)
+	// streams Debezium's slot from another walsender.
+	changes["task restarted"] = capturedChange{func(f *recheckFixture) { pid := fixturePID + 1; f.cat.activePID = &pid }, reasonConnectorChanged}
+	changes["task not streaming"] = capturedChange{func(f *recheckFixture) { f.cat.activePID = nil }, reasonConnectorChanged}
+	for name, c := range changes {
 		t.Run(name, func(t *testing.T) {
 			is := is.New(t)
 			f := newRecheckFixture(t, StepConfigSaved, stateRunning)
-			change(f.cat)
+			c.change(f)
 			_, err := f.p.stopDebezium(context.Background(), f.d)
-			is.Equal(reason(err), "postgres.import.tables_not_captured")
-			is.True(strings.Contains(err.Error(), "changed during the cutover"))
+			is.Equal(reason(err), c.reason)
+			is.True(strings.Contains(err.Error(), "during the cutover") || strings.Contains(err.Error(), "differs from the config saved"))
 			is.True(strings.Contains(suggestion(err), "Nothing was stopped"))
 			is.Equal(f.stops.Load(), int32(0))
 			is.True(f.p.Journal.Step.Before(StepStopped))
@@ -248,7 +298,7 @@ func TestStopDebezium_RechecksWhatDebeziumCaptures(t *testing.T) {
 // Invariant 3: a change that only the check after the stop can see (made
 // once the stop was requested) is refused before stopped is journalled.
 func TestObserveStopped_RechecksWhatDebeziumCaptured(t *testing.T) {
-	for name, change := range capturedChanges {
+	for name, c := range capturedChanges {
 		t.Run(name, func(t *testing.T) {
 			is := is.New(t)
 			f := newRecheckFixture(t, StepStopping, stateStopped)
@@ -257,14 +307,89 @@ func TestObserveStopped_RechecksWhatDebeziumCaptured(t *testing.T) {
 			is.Equal(f.p.Journal.Step, StepStopped)
 
 			f = newRecheckFixture(t, StepStopping, stateStopped)
-			change(f.cat)
+			c.change(f)
 			_, err = f.p.stopDebezium(context.Background(), f.d)
-			is.Equal(reason(err), "postgres.import.tables_not_captured")
+			is.Equal(reason(err), c.reason)
 			is.True(strings.Contains(suggestion(err), "Debezium is stopped"))
 			is.True(strings.Contains(suggestion(err), "--check-rollback"))
 			is.Equal(f.p.Journal.Step, StepStopping)
 			is.True(f.p.Journal.Debezium.Stop == nil)
 		})
+	}
+}
+
+// The check before the stop passes for an unchanged running connector, and a
+// secret's literal value changed is not a change (both sides are redacted).
+func TestRecheckCaptured_RunningUnchanged(t *testing.T) {
+	is := is.New(t)
+	f := newRecheckFixture(t, StepConfigSaved, stateRunning)
+	f.setConfig("database.password", "rotated")
+	is.NoErr(f.p.recheckCaptured(context.Background(), f.d, false, true))
+	// A stopped connector has no walsender, and none is compared.
+	f.cat.activePID = nil
+	is.NoErr(f.p.recheckCaptured(context.Background(), f.d, true, false))
+}
+
+// After a DELETE (Kafka before 3.5) the connector has no config to read; the
+// check before the DELETE was its last.
+func TestRecheckCaptured_AfterDeleteReadsNoConfig(t *testing.T) {
+	is := is.New(t)
+	f := newRecheckFixture(t, StepStopping, stateStopped)
+	f.p.Journal.Debezium.StopMethod = stopMethodDelete
+	f.setConfig("table.include.list", `public\.a`) // never read
+	is.NoErr(f.p.recheckCaptured(context.Background(), f.d, true, false))
+	f.p.Journal.Debezium.StopMethod = stopMethodStop
+	is.Equal(reason(f.p.recheckCaptured(context.Background(), f.d, true, false)), reasonConnectorChanged)
+}
+
+func TestChangedConfigKeys(t *testing.T) {
+	is := is.New(t)
+	saved := redactConfig(map[string]string{
+		"name": "c", "table.include.list": "public.a,public.b", "slot.name": "dbz",
+		"database.password": "pw", "database.user": "${file:/s.properties:user}",
+	})
+	same := map[string]string{
+		"name": "c", "table.include.list": "public.a,public.b", "slot.name": "dbz",
+		"database.password": "other", "database.user": "${file:/s.properties:user}",
+	}
+	is.Equal(len(changedConfigKeys(saved, same)), 0)
+
+	live := maps.Clone(same)
+	live["table.include.list"] = "public.a"
+	delete(live, "slot.name")
+	live["publication.autocreate.mode"] = "filtered"
+	live["database.user"] = "${file:/other.properties:user}"
+	live["snapshot.mode"] = ""
+	is.Equal(changedConfigKeys(saved, live), []string{"database.user", "publication.autocreate.mode", "slot.name", "snapshot.mode", "table.include.list"})
+	// A reference replaced by a literal secret is a change; the literal is
+	// compared redacted and never shown.
+	live = maps.Clone(same)
+	live["database.user"] = "bob"
+	is.Equal(changedConfigKeys(saved, live), []string{"database.user"})
+}
+
+func TestDecideConnectorUnchanged(t *testing.T) {
+	is := is.New(t)
+	pid := func(v int32) *int32 { return &v }
+	is.NoErr(decideConnectorUnchanged(false, "c", nil, true, 7, pid(7)))
+	is.NoErr(decideConnectorUnchanged(true, "c", nil, false, 7, nil)) // stopped: no walsender compared
+	is.NoErr(decideConnectorUnchanged(false, "c", nil, false, 0, nil))
+
+	err := decideConnectorUnchanged(false, "c", []string{"table.include.list", "slot.name"}, true, 7, pid(7))
+	is.Equal(reason(err), reasonConnectorChanged)
+	is.True(strings.Contains(err.Error(), "table.include.list, slot.name"))
+	is.True(strings.Contains(suggestion(err), "Nothing was stopped"))
+	err = decideConnectorUnchanged(true, "c", []string{"snapshot.mode"}, false, 7, nil)
+	is.Equal(reason(err), reasonConnectorChanged)
+	is.True(strings.Contains(suggestion(err), "Debezium is stopped"))
+
+	for _, tc := range []struct {
+		recorded int32
+		live     *int32
+	}{{7, pid(8)}, {7, nil}, {0, pid(7)}, {0, nil}} {
+		err := decideConnectorUnchanged(false, "c", nil, true, tc.recorded, tc.live)
+		is.Equal(reason(err), reasonConnectorChanged)
+		is.True(strings.Contains(err.Error(), "restarted"))
 	}
 }
 
@@ -275,9 +400,9 @@ func TestRecheckCaptured_Decoderbufs(t *testing.T) {
 	f.cat.plugin = pluginDecoderbufs
 	f.p.Journal.Debezium.PublicationIdentity = ""
 	f.cat.pubTables = nil
-	is.NoErr(f.p.recheckCaptured(context.Background(), true))
+	is.NoErr(f.p.recheckCaptured(context.Background(), f.d, true, false))
 	f.cat.catalog = append(f.cat.catalog, Table{"PUBLIC", "B"})
-	is.Equal(reason(f.p.recheckCaptured(context.Background(), true)), "postgres.import.tables_not_captured")
+	is.Equal(reason(f.p.recheckCaptured(context.Background(), f.d, true, false)), "postgres.import.tables_not_captured")
 }
 
 func TestDecideCapturedUnchanged(t *testing.T) {

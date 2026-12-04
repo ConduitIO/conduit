@@ -2420,7 +2420,7 @@ Author: Meroxa, Inc.
 | `sdk.schema.extract.key.enabled` | bool | true | no | Whether to extract and decode the record key with a schema. |  |
 | `sdk.schema.extract.payload.enabled` | bool | true | no | Whether to extract and decode the record payload with a schema. |  |
 
-## 3. Error codes (291)
+## 3. Error codes (292)
 
 | Reason | gRPC status | Description |
 | --- | --- | --- |
@@ -2564,6 +2564,7 @@ Author: Meroxa, Inc.
 | `migrate.input_unreadable` | InvalidArgument | CodeInputUnreadable is raised when an input cannot be parsed in the format it was detected or declared as: a properties syntax error, a JSON syntax error, or JSON that is not valid UTF-8. ConfigPath carries the location. |
 | `migrate.input_unrecognized` | InvalidArgument | CodeInputUnrecognized is raised when an input parses but is not a shape this package reads: format detection failed, a JSON config value is not a scalar, or the input is a MirrorMaker dedicated-mode mm2.properties. |
 | `migrate.kafka_connect.ambiguous_partition` | FailedPrecondition | CodeAmbiguousPartition: more than one source partition holds an offset for the connector and the config does not say which one is current. |
+| `migrate.kafka_connect.connector_changed` | FailedPrecondition | CodeConnectorChanged: the Debezium connector changed during the cutover. Its config, read live from Kafka Connect, differs from the config saved at config_saved (the error names the keys), or its task was restarted while it ran (its slot's walsender is not the one recorded when the wait began), which is how a config changed and changed back shows, or it has no walsender when the wait begins. Kafka Connect restarts the task with the new config, so Debezium may have captured other tables, columns or operations from then on, and rows it skipped would be skipped by the import too. Never resumed. |
 | `migrate.kafka_connect.connector_name_invalid` | InvalidArgument | CodeConnectorNameInvalid: the connector name cannot be put in a Kafka Connect request path safely (a "/", "..", a control character, or empty). Nothing is sent: the name must not depend on how a worker normalises paths. |
 | `migrate.kafka_connect.connector_running` | FailedPrecondition | CodeConnectorRunning: the connector is RUNNING, so the offset read is a moving target. A dry run reports it as a warning; a cutover refuses. |
 | `migrate.kafka_connect.cutover_required` | FailedPrecondition | CodeCutoverRequired: --import-offset without --dry-run. A pipeline that imports an offset needs the slot and the identity proof the cutover creates, and `--cutover` is not available in this version, so nothing is written rather than a pipeline whose offset nobody proved. |

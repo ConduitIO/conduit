@@ -22,6 +22,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"math/rand/v2"
 	"net/http"
 	"os"
@@ -414,6 +415,19 @@ func TestContinue_ResumesAtStopping(t *testing.T) {
 				is.NoErr(err)
 				resp.Body.Close()
 				e.waitRunning()
+
+				// The resume started a new task, which a real kill before the
+				// stop request does not: the walsender is not the one the wait
+				// began with, and the re-run refuses with Debezium running.
+				p1 := e.mustPrepare()
+				_, err = p1.Continue(ctx, e.dparams())
+				is.Equal(reason(err), "migrate.kafka_connect.connector_changed")
+				is.Equal(e.status().State, "RUNNING")
+				p1.Close(ctx)
+
+				// What the kill leaves: the task the wait began with still streams.
+				j.Debezium.WalsenderPID = e.walsender()
+				is.NoErr(j.Write(e.dir))
 			}
 			p2 := e.mustPrepare()
 			defer p2.Close(ctx)
@@ -1266,4 +1280,169 @@ func TestCheckCapturedTables_DottedNamesAgainstARealDebezium(t *testing.T) {
 	is.Equal(reason(err), "postgres.import.tables_not_captured")
 	is.True(strings.Contains(err.Error(), quotedInMessage(dotName)))
 	is.NoErr(CheckCapturedTables(ctx, e.admin, name+"_p", PublicationModeAllTables, []Table{dotSchema, marker}))
+}
+
+// putConfig replaces the connector's config (PUT /connectors/{name}/config).
+func (e *denv) putConfig(cfg map[string]string) {
+	e.t.Helper()
+	b, err := json.Marshal(cfg)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPut, e.curl+"/connectors/"+e.id+"/config", bytes.NewReader(b))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		e.t.Fatalf("INFRA: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(resp.Body)
+		e.t.Fatalf("PUT config: %d %s", resp.StatusCode, raw)
+	}
+}
+
+// walsender is the pid streaming Debezium's slot, or 0.
+func (e *denv) walsender() int32 {
+	e.t.Helper()
+	s, err := ReadSlot(context.Background(), e.admin, e.version, e.id+"_dbz")
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if s == nil || !s.Active || s.ActivePID == nil {
+		return 0
+	}
+	return *s.ActivePID
+}
+
+// reconfigure PUTs cfg and waits until Kafka Connect has restarted the task
+// with it: the task is RUNNING and a new walsender streams Debezium's slot.
+func (e *denv) reconfigure(cfg map[string]string) {
+	e.t.Helper()
+	old := e.walsender()
+	e.putConfig(cfg)
+	deadline := time.Now().Add(60 * time.Second)
+	for time.Now().Before(deadline) {
+		st, found, err := e.connect.Status(context.Background(), e.id)
+		if pid := e.walsender(); err == nil && found && st.State == "RUNNING" && len(st.Tasks) == 1 && st.Tasks[0].State == "RUNNING" && pid != 0 && pid != old {
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	e.t.Fatal("the task did not restart with the new config")
+}
+
+// allTablesDenv is the setup of round 8 on #3591: Debezium in all_tables mode
+// on a publication that holds orders and other, with orders in its include
+// list, so it captures orders. In all_tables mode the publication is not
+// rewritten when the config changes, so a narrower include list changes what
+// Debezium captures and nothing in Postgres.
+func allTablesDenv(t *testing.T) (*denv, map[string]string) {
+	t.Helper()
+	e := newDenv(t)
+	other := e.id + "_other"
+	e.exec("CREATE TABLE " + other + " (id serial primary key, v text)")
+	t.Cleanup(func() { _, _ = e.admin.Exec(context.Background(), "DROP TABLE IF EXISTS "+other) })
+	e.exec("ALTER PUBLICATION " + e.p.DebeziumPublication + " ADD TABLE " + other)
+	cfg, err := e.connect.Config(context.Background(), e.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg["publication.autocreate.mode"] = PublicationModeAllTables
+	e.reconfigure(cfg)
+	e.p.DebeziumPublicationMode = PublicationModeAllTables
+	e.waitLc()
+	narrower := maps.Clone(cfg)
+	narrower[keyTableInclude] = "public." + other
+	return e, narrower
+}
+
+// Round 8 on #3591: with Debezium 3.2.4.Final on PG 16, a narrower
+// table.include.list PUT after config_saved restarted the task, Continue
+// returned nil, and the orders rows between the restart and Lc were in
+// neither Kafka nor Conduit's stream: every check read the saved config. The
+// live config is now compared with the saved one, before the stop and after
+// it, and the task's walsender with the one the wait began with.
+func TestContinue_ConnectorConfigChangedBeforeTheStop_Refused(t *testing.T) {
+	e, narrower := allTablesDenv(t)
+	is := is.New(t)
+	ctx := context.Background()
+	stop := e.commits()
+	defer stop()
+	p := e.mustPrepare()
+	defer p.Close(ctx)
+	d := e.dparams()
+	// ValidateConfig runs after saveConfig has read the config, before the stop.
+	d.ValidateConfig = func(map[string]string) error {
+		e.reconfigure(narrower)
+		return nil
+	}
+	_, err := p.Continue(ctx, d)
+	is.Equal(reason(err), "migrate.kafka_connect.connector_changed")
+	is.True(strings.Contains(err.Error(), keyTableInclude))
+	is.True(strings.Contains(suggestion(err), "Nothing was stopped"))
+	is.Equal(e.status().State, "RUNNING")
+	j, err := ReadJournal(e.dir, e.p.Pipeline)
+	is.NoErr(err)
+	is.True(j.Step.Before(StepStopped))
+
+	// A resumed cutover refuses again: the journal keeps the saved config.
+	p.Close(ctx)
+	p2 := e.mustPrepare()
+	defer p2.Close(ctx)
+	_, err = p2.Continue(ctx, e.dparams())
+	is.Equal(reason(err), "migrate.kafka_connect.connector_changed")
+	is.Equal(e.status().State, "RUNNING")
+}
+
+// The config changed and changed back during the wait: the config compares
+// equal, and the task ran with the narrower one in between. Its walsender is
+// not the one the wait began with.
+func TestContinue_ConnectorConfigChangedAndBack_Refused(t *testing.T) {
+	e, narrower := allTablesDenv(t)
+	is := is.New(t)
+	ctx := context.Background()
+	stop := e.commits()
+	defer stop()
+	p := e.mustPrepare()
+	defer p.Close(ctx)
+	d := e.dparams()
+	d.ValidateConfig = func(saved map[string]string) error {
+		e.reconfigure(narrower)
+		e.reconfigure(saved)
+		return nil
+	}
+	_, err := p.Continue(ctx, d)
+	is.Equal(reason(err), "migrate.kafka_connect.connector_changed")
+	is.True(strings.Contains(err.Error(), "restarted"))
+	is.True(strings.Contains(suggestion(err), "Nothing was stopped"))
+	is.Equal(e.status().State, "RUNNING")
+}
+
+// The config changed once the stop has been requested is seen by the check
+// after the stop (Kafka Connect serves a STOPPED connector's config):
+// refused before stopped is journalled.
+func TestContinue_ConnectorConfigChangedAfterTheStopIssued_Refused(t *testing.T) {
+	e, narrower := allTablesDenv(t)
+	is := is.New(t)
+	ctx := context.Background()
+	stop := e.commits()
+	defer stop()
+	p := e.mustPrepare()
+	defer p.Close(ctx)
+	testHookAfterStopIssued = func() { e.putConfig(narrower) }
+	t.Cleanup(func() { testHookAfterStopIssued = nil })
+	_, err := p.Continue(ctx, e.dparams())
+	is.Equal(reason(err), "migrate.kafka_connect.connector_changed")
+	is.True(strings.Contains(err.Error(), keyTableInclude))
+	is.True(strings.Contains(suggestion(err), "Debezium is stopped"))
+	is.True(strings.Contains(suggestion(err), "--check-rollback"))
+	is.Equal(e.status().State, "STOPPED")
+	j, err := ReadJournal(e.dir, e.p.Pipeline)
+	is.NoErr(err)
+	is.Equal(j.Step, StepStopping)
+	is.True(j.Debezium.Stop == nil)
 }

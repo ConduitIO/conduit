@@ -102,12 +102,18 @@ type JournalDebezium struct {
 	PublicationName string `json:"publicationName"`
 	// PublicationIdentity is dbzoffset.PublicationIdentity of Debezium's
 	// publication as Prepare checked it, "" for decoderbufs.
-	PublicationIdentity string          `json:"publicationIdentity,omitempty"`
-	ConnectURL          string          `json:"connectUrl,omitempty"`
-	StopMethod          string          `json:"stopMethod,omitempty"`
-	FlushAtWait         string          `json:"flushAtWait,omitempty"`
-	Config              *JournalConfig  `json:"debeziumConfig,omitempty"`
-	Stop                *JournalStopped `json:"stopped,omitempty"`
+	PublicationIdentity string `json:"publicationIdentity,omitempty"`
+	ConnectURL          string `json:"connectUrl,omitempty"`
+	StopMethod          string `json:"stopMethod,omitempty"`
+	FlushAtWait         string `json:"flushAtWait,omitempty"`
+	// WalsenderPID is the pid of the walsender streaming Debezium's slot when
+	// the wait began. Each start of Debezium's task opens a new replication
+	// connection, so a different pid at the check before the stop means the
+	// task was restarted (most often by a config change) during the cutover.
+	// 0 means not recorded, which that check refuses.
+	WalsenderPID int32           `json:"walsenderPid,omitempty"`
+	Config       *JournalConfig  `json:"debeziumConfig,omitempty"`
+	Stop         *JournalStopped `json:"stopped,omitempty"`
 }
 
 // JournalConfig is the saved Debezium connector config, the body POST

@@ -273,10 +273,37 @@ PG 16, after `ALTER PUBLICATION ... DROP TABLE` the dropped table's topic
 received nothing more, and the task stayed RUNNING. A check made only before
 slot creation therefore does not cover the wait. Prepare records the identity
 of Debezium's publication (`dbzoffset.PublicationIdentity`), read before it
-checks the tables, in the journal. The same three checks run right before the
+checks the tables, in the journal. The same checks run right before the
 stop request, and again once Debezium's slot is inactive after the stop, before
 `stopped` is journalled:
 
+- the connector itself (round 8 on #3591). Kafka Connect restarts the task on
+  `PUT /connectors/{name}/config`, and the task captures with the new config
+  from then on. With Debezium 3.2.4.Final on PG 16, in `all_tables` mode, a
+  narrower `table.include.list` PUT after `config_saved` left the `orders`
+  rows between the restart and Lc in neither Kafka nor Conduit's stream, and
+  every check below passed, because they read the saved config. So the live
+  config (`GET /connectors/{name}/config`, served for a STOPPED connector too)
+  must equal the saved one, compared key by key after the same redaction. The
+  whole config is compared, not a list: the keys Prepare reads (`slot.name`,
+  `plugin.name`, `publication.name`, `publication.autocreate.mode`,
+  `topic.prefix`, the schema, table and database include and exclude lists,
+  `table.ignore.builtin`) are a subset, and others change what is captured as
+  well (column lists, `snapshot.mode`, `skipped.operations`, `transforms`). A
+  difference is refused with `migrate.kafka_connect.connector_changed`, which
+  names the changed keys (never their values). A secret changed from one
+  literal to another compares equal, since both are redacted;
+- while the connector is RUNNING (the check before the stop), the walsender
+  streaming Debezium's slot must be the one recorded when the wait began
+  (`walsenderPid` in the journal, `pg_replication_slots.active_pid`). A config
+  changed and changed back compares equal, but the task ran with the other
+  config in between. Kafka Connect exposes no task generation or config hash
+  over REST: on Kafka 4.0.0, `GET /connectors/{name}/status` returns the
+  connector's and each task's `state` and `worker_id`, and
+  `GET /connectors/{name}/tasks` each task's `id` and `config`, none of which
+  changes on a restart with the same config. Each task start opens a new
+  replication connection, so the pid does. A restart for any other reason
+  (a rebalance, a task failure and its restart) is refused too: fail closed;
 - the publication still holds the journalled tables (`CheckCapturedTables`);
 - its identity is still the recorded one. On PG 16.16 the identity changes
   when a table is dropped and added back, when a row filter is set, and when
@@ -298,6 +325,17 @@ and only the filters are checked.
 
 What remains after the last check:
 
+- On a worker older than Kafka 3.5 the connector is stopped by DELETE, and a
+  deleted connector has no config to read: the check before the DELETE is its
+  last. A config PUT between that check and the DELETE request (one REST
+  round trip) is not seen. Open for DeVaris's decision on #3591: keep the
+  delete path with this window, or refuse it before anything is stopped.
+- The walsender is compared by pid. A restarted task that gets the same pid
+  as the recorded walsender (the OS reused it within the cutover) is not seen.
+- A config changed and changed back between the check before the stop and the
+  stop request leaves the config equal and is not seen after the stop, when no
+  walsender is left to compare. Both restarts would have to fit in one REST
+  round trip.
 - A change made after Debezium's walsender has exited cannot change what
   Debezium captured, but the check cannot tell it from one made just before
   the exit. It is refused too: fail closed.
