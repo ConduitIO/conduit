@@ -391,9 +391,28 @@ func FieldPresent(s Side, name string) string {
 // cond, with a fixed message (no record value), for a record Kafka Connect
 // fails too: the record goes to the DLQ or halts the pipeline per
 // errors.tolerance, never silently through (invariant 3).
+//
+// The processor carries the code smt.record_rejected, which is on the
+// engine-fatal list (pkg/lifecycle/enginefatal): under the default DLQ
+// (threshold 0) the pipeline degrades with the code, as a Kafka Connect task
+// with errors.tolerance=none stops, instead of reading the record again
+// forever (A4 of docs/design-documents/20261110-kafka-connect-smt-pack.md).
+// Every migrate pipeline's reference behaviour is errors.tolerance=none
+// (errors.tolerance=all is blocking). message must name the transform alias,
+// so the degraded status says which link rejected the record. cond must read
+// only the record: the engine-fatal argument for the code rests on it.
 func FailRecord(cond, message string) Processor {
-	return Processor{Plugin: "error", Condition: cond, Settings: map[string]string{"message": strings.ReplaceAll(strings.ReplaceAll(message, "{{", "{ {"), "}}", "} }")}}
+	return Processor{Plugin: "error", Condition: cond, Settings: map[string]string{
+		"code":    RecordRejectedCode,
+		"message": strings.ReplaceAll(strings.ReplaceAll(message, "{{", "{ {"), "}}", "} }"),
+	}}
 }
+
+// RecordRejectedCode is the value of the error processor's "code" setting
+// that FailRecord emits. It is the reason of impl.CodeSMTRecordRejected; a
+// test pins the two together, so this package does not import the processor
+// implementations.
+const RecordRejectedCode = "smt.record_rejected"
 
 // RegexRoute returns the topic pipeline of a RegexRouter over the topic
 // pipeline t: when the whole topic matches the pattern, the first match
