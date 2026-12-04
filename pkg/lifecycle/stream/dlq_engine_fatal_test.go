@@ -22,6 +22,8 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/lifecycle/stream/mock"
+	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/debezium"
+	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/debezium/dbzcodes"
 	"github.com/conduitio/conduit/pkg/processor/panicguard"
 	"github.com/conduitio/conduit/pkg/schemaregistry"
 	"github.com/matryer/is"
@@ -43,6 +45,13 @@ func TestDLQHandlerNode_Nack_EngineFatalCodes(t *testing.T) {
 	}{
 		{"processor.panic", conduiterr.New(panicguard.CodeProcessorPanic, "panicked"), true},
 		{"processor.timeout", conduiterr.New(panicguard.CodeProcessorTimeout, "guest timed out"), true},
+		// debezium.encode's deterministic record errors are fatal under the
+		// halting DLQ the pipeline-start hook requires for the encoder; its
+		// registry and operator-fixable codes are not.
+		{"debezium.record_schema_mismatch", conduiterr.New(dbzcodes.RecordSchemaMismatch, "bad record"), true},
+		{"debezium.operation_unsupported", conduiterr.New(dbzcodes.OperationUnsupported, "truncate"), true},
+		{"debezium.registry_unavailable stays non-fatal", conduiterr.New(debezium.CodeRegistryUnavailable, "registry down"), false},
+		{"debezium.latest_schema_mismatch stays non-fatal", conduiterr.New(debezium.CodeLatestSchemaMismatch, "registry has another schema"), false},
 		{"schema.avro.limit_exceeded stays non-fatal", schemaregistry.ClassifyDecodeError(cerrors.New("Config.MaxSliceAllocSize")), false},
 		{"unavailable (registry_unavailable)", conduiterr.New(unavailable, "registry down"), false},
 		{"uncoded", cerrors.New("record rejected"), false},

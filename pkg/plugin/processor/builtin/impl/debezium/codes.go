@@ -16,6 +16,7 @@ package debezium
 
 import (
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
+	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/debezium/dbzcodes"
 	"google.golang.org/grpc/codes"
 )
 
@@ -28,22 +29,22 @@ var (
 	// CodeDescriptorMissing is raised when a record carries no
 	// debezium.descriptor, or a descriptor that does not match this
 	// format.version.
-	CodeDescriptorMissing = conduiterr.Register("debezium.descriptor_missing", codes.FailedPrecondition)
+	CodeDescriptorMissing = dbzcodes.DescriptorMissing
 	// CodeRecordSchemaMismatch is raised when a record's key, before or after
 	// does not match the descriptor: a missing required field, an unknown
 	// field, or a value of the wrong type. It never coerces (invariant 6).
-	CodeRecordSchemaMismatch = conduiterr.Register("debezium.record_schema_mismatch", codes.InvalidArgument)
+	CodeRecordSchemaMismatch = dbzcodes.RecordSchemaMismatch
 	// CodeValueOutOfRange is raised when a value does not fit its declared
 	// schema (a decimal wider than its scale, a timestamp outside the epoch
 	// microsecond range).
-	CodeValueOutOfRange = conduiterr.Register("debezium.value_out_of_range", codes.InvalidArgument)
+	CodeValueOutOfRange = dbzcodes.ValueOutOfRange
 	// CodeUnsupportedType is raised when a descriptor names a Connect type
 	// this encoder cannot serialize.
-	CodeUnsupportedType = conduiterr.Register("debezium.unsupported_type", codes.InvalidArgument)
+	CodeUnsupportedType = dbzcodes.UnsupportedType
 	// CodeOldKeyUnavailable is raised on a primary-key change whose
 	// debezium.old_key is missing or unparsable, so the delete and tombstone
 	// cannot be keyed.
-	CodeOldKeyUnavailable = conduiterr.Register("debezium.old_key_unavailable", codes.InvalidArgument)
+	CodeOldKeyUnavailable = dbzcodes.OldKeyUnavailable
 	// CodeRegistryNotConfluent is raised at configure time when a converter
 	// is avro and the engine's schema registry is not a Confluent one.
 	// Consumers must fetch schema IDs from the registry the messages were
@@ -64,11 +65,11 @@ var (
 	// CodeInvalidName is raised when a Connect schema or field name is not a
 	// valid Avro name. The Avro converter's scrub.invalid.names is not
 	// supported, so the record fails instead of being renamed (invariant 6).
-	CodeInvalidName = conduiterr.Register("debezium.invalid_name", codes.InvalidArgument)
+	CodeInvalidName = dbzcodes.InvalidName
 
 	// CodeOperationUnsupported is raised for a record whose debezium.op this
 	// encoder does not encode: a truncate ("t"), a logical decoding message
 	// ("m") or an unknown operation. The record fails instead of being
 	// dropped or encoded as something else (invariants 3 and 6, issue #3384).
-	CodeOperationUnsupported = conduiterr.Register("debezium.operation_unsupported", codes.Unimplemented)
+	CodeOperationUnsupported = dbzcodes.OperationUnsupported
 )
