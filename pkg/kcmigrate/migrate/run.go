@@ -546,12 +546,20 @@ func NeedsNamedAcceptance(n kcmigrate.Note) bool {
 	return n.Blocking && slices.Contains(NamedAcceptanceRules, n.Rule)
 }
 
+// IsCutoverRefusal reports whether n is a blocking refusal of the Debezium
+// cutover preflight. Nothing accepts it: it names a setting under which the
+// cutover, or going back, can skip changes (invariant 3), not a gap in the
+// translation, so neither --accept-gaps nor --accept-gap-code applies.
+func IsCutoverRefusal(n kcmigrate.Note) bool {
+	return n.Blocking && n.Rule == kcmigrate.RulePreflight
+}
+
 // unacceptedNotes returns the blocking notes of rc that need a named
 // acceptance the request does not give.
 func unacceptedNotes(rc kcmigrate.ReportConnector, req Request) []kcmigrate.Note {
 	var out []kcmigrate.Note
 	for _, n := range rc.Notes {
-		if NeedsNamedAcceptance(n) && !slices.Contains(req.AcceptCodes, n.Code) {
+		if IsCutoverRefusal(n) || (NeedsNamedAcceptance(n) && !slices.Contains(req.AcceptCodes, n.Code)) {
 			out = append(out, n)
 		}
 	}

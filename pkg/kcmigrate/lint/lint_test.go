@@ -454,3 +454,38 @@ func TestLint_KeyNamesAreShapeChecked(t *testing.T) {
 	is.True(!strings.Contains(ce.Message, "PEMLINE") && !strings.Contains(ce.ConfigPath, "MIIEvg") && !strings.Contains(ce.Message, "MIIEvg"))
 	is.True(ce.Suggestion == "" || !strings.Contains(ce.Suggestion, "MIIEvg"))
 }
+
+// The lint finding and the cutover refusal read the same predicates: every
+// config the preflight refuses for advancing the slot on start is a lint
+// finding, and the reverse.
+func TestLint_SlotAdvanceOnStartAgreesWithPreflight(t *testing.T) {
+	for _, tc := range []struct {
+		extra string
+		want  bool
+	}{
+		{"offset.mismatch.strategy=trust_slot\n", true},
+		{"offset.mismatch.strategy=trust_offset\n", true},
+		{"offset.mismatch.strategy=trust_greater_lsn\n", true},
+		{"slot.seek.to.known.offset.on.start=true\n", true},
+		{"offset.mismatch.strategy=no_validation\n", false},
+		{"slot.seek.to.known.offset.on.start=false\n", false},
+		{"", false},
+	} {
+		cfg := "name=pg\nconnector.class=" + postgresClass + "\ndatabase.dbname=shop\n" + tc.extra
+		eng, err := rules.Builtin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := Lint(context.Background(), eng, Request{Inputs: []kcmigrate.Input{{Name: "pg.properties", Content: []byte(cfg)}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got bool
+		for _, f := range res.Findings {
+			got = got || f.Code == CodePostgresSlotAdvanceOnStart.Reason()
+		}
+		if got != tc.want {
+			t.Errorf("%q: lint finding %v, want %v", tc.extra, got, tc.want)
+		}
+	}
+}
