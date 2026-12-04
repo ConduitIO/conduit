@@ -727,7 +727,12 @@ all, whatever, stuff, "the sensitive ones") counts with a qualifier before it, o
 words ("remove anything sensitive"). Ambiguous bare words are sensitive only in compounds: mobile number
 or phone, health data/record/info/condition/history/insurance, pin code or number, sin number,
 fingerprint data. "mobile app events", "health check results", "pin the version" and "sin(x)" are
-ordinary. A generic category names no field, so no processor can be shown to cover it: it always fails
+ordinary. A head followed by a qualifier through linking words ("fields that are confidential", "records marked as
+sensitive") counts. PIN, SIN, PHI and PAN in capitals are bare sensitive terms; lower-case pin and sin
+stay compound-only. A bare "token" counts only next to a removal or mask verb or before
+field/column/value; "access token", "bearer token" and the like always count, and "token counts" is
+ordinary. Compound-only would miss "drop the token column", the worse error.
+A generic category names no field, so no processor can be shown to cover it: it always fails
 closed, and only `--allow-sensitive-passthrough` waives it. The error asks the user to name the fields.
 The suggested fix is one form the capability judge also accepts: `field.exclude` on `.Payload.After.<f>`
 and `.Payload.Before.<f>` (the judge maps a "mask" request to `field.exclude` alone, so a `field.set`
