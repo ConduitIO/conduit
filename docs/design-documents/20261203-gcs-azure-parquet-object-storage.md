@@ -9,18 +9,26 @@ the batch-to-object write loop that decides how many records a `Write` may repor
 only what differs: the client, authentication, the "create this object only if it does not exist" call, and error
 classification.
 
-Four decisions:
+Five decisions:
 
 1. **A Go module, `conduit-objectstore`, holds the core.** Shared by three connectors, so the interface at its
    seam (`Store`) has three real implementations.
-2. **The commit point is one conditional create.** An object is durable when `PutIfAbsent` returns success, which
-   on all three stores is a single atomic, conditional request (or a finalized upload). `Write` returns, and the
-   engine acks, after every object of the batch is stored. No private buffer behind the engine.
+2. **The commit point is one conditional create per object, and it differs by store.** S3: one `PutObject` with
+   `If-None-Match: *`. GCS: the `Writer.Close()` that finalizes the (possibly multi-chunk, resumable) upload, with
+   `DoesNotExist`. Azure: one `Put Blob` with `If-None-Match: *`, **not** the library's default. `gocloud.dev`'s Azure
+   writer always streams in 8 MiB blocks, so any object above 8 MiB commits with `Put Block List`; the Azure `Store`
+   therefore uses the native `azblob` SDK and a hard object-size bound under the 256 MiB single-request limit, so the
+   block-list path is never used. `Write` returns, and the engine acks, after every object of the batch is stored. No
+   private buffer behind the engine.
 3. **Typed Parquet through `arrow-go`'s `pqarrow`**, replacing `xitongsys/parquet-go` for new layouts. Columns come
    from the record's attached schema, never from inference. The existing `opencdc` layout stays the S3 default.
 4. **Idempotent create.** When the conditional create reports "already exists", the connector compares the stored
-   object's size and checksum with its own bytes. Identical: its earlier attempt, whose response was lost, did
-   succeed, so the batch is stored and acked, with no duplicate object. Different: a real collision, `key_exists`.
+   object's size and a checksum **the service computed** with its own bytes. Identical: its earlier attempt, whose
+   response was lost, did succeed, so the batch is stored and acked, with no duplicate object. Different, or no
+   service-computed checksum available: `key_exists`, nack (a duplicate is the safe side).
+5. **Fail closed on the store's state.** At Open the connector refuses a bucket or container it cannot show is
+   protected against deletion (versioning, soft delete, retention or lock), refuses hierarchical-namespace accounts and
+   buckets, and (GCS) requires a bucket pin. The unsafe path is a loudly named opt-in.
 
 Roadmap item: v0.23, "Catalog: GCS and Azure Blob with Parquet, as object-storage family members alongside S3".
 Risk tier of this document: Tier 2 (docs only). Per-PR tiers are in _Risk tier per PR_.
@@ -112,6 +120,11 @@ All fetched 2026-12-03.
 | GCS: a failed precondition is HTTP 412 | `cloud.google.com/storage/docs/request-preconditions` |
 | GCS: a resumable-upload session URI expires after one week | GCS resumable-uploads docs |
 | GCS object names: 1-1024 bytes UTF-8 (flat namespace), no CR or LF, not `.` or `..`, must not start with `.well-known/acme-challenge/` | `cloud.google.com/storage/docs/objects` |
+| **The `gocloud.dev` Azure writer always calls `UploadStream`** with an 8 MiB default block size (`blob/azureblob/azureblob.go:152,1114,1218`, `master`; v0.49.0 is the latest tag), so an object above 8 MiB is `StageBlock` + `CommitBlockList` and is committed by `Put Block List`. The conditional (`IfNoneMatch: *`) is on the commit, so it is still atomic, but the commit is not a `Put Blob`. | `azureblob.go:1142-1159` (the condition), as cited by the review of this document |
+| Azure native SDK: `blockblob.Client.Upload` is the single-request `Put Blob`, with `AccessConditions` (`IfNoneMatch`) and `TransactionalContentMD5` plumbed to the request | `azblob/blockblob/client.go:161`, `models.go:57-72` (`master`) |
+| Azure `Put Blob`: the `Content-MD5` request header is checked by the service against the arriving bytes and a mismatch is a 400. Whether the service **stores** that value as the blob's MD5 property is **UNVERIFIED** (the page does not say) | `learn.microsoft.com/rest/api/storageservices/put-blob` |
+| Azure `Get Account Information` returns `x-ms-is-hns-enabled` (version 2019-07-07 and later); the Go SDK exposes it as `IsHierarchicalNamespaceEnabled` (**UNVERIFIED** in the SDK: the symbol was searched, not found in `service/responses.go`) | `learn.microsoft.com/rest/api/storageservices/get-account-information` |
+| GCS `BucketAttrs` has `VersioningEnabled`, `RetentionPolicy`, `SoftDeletePolicy` and `HierarchicalNamespace` | `google-cloud-go/storage/bucket.go:461,483,550,557` |
 | Azure: one `Put Blob` up to 256 MiB; larger uploads are `StageBlock` then `CommitBlockList`, up to 50,000 blocks of 4000 MiB; the access condition is plumbed to both the single-shot and the commit call | `azblob/blockblob/constants.go:14-21`; `blockblob/models.go:73,158,355` |
 | Azure blob names: up to 1,024 characters, at most 254 path segments (63 with a hierarchical namespace), "no path segments should end with a dot" | `learn.microsoft.com/rest/api/storageservices/naming-and-referencing-containers--blobs--and-metadata` |
 | Azurite 3.38.0 answers `If-None-Match: *` on an existing blob with `BlobAlreadyExists` (409) | `Azurite/src/blob/conditions/BlobCreateConditionsAndLeaseSync.ts:24`; `WriteConditionalHeadersValidator.ts:123-128` |
@@ -133,7 +146,8 @@ against real accounts).
 ```text
 objectstore/
   store/        Store interface, PutIfAbsent contract, error taxonomy
-  gocloudstore/ Store over gocloud.dev/blob (GCS, Azure)
+  gocloudstore/ Store for GCS over gocloud.dev/blob (gcsblob)
+  azurestore/   Store for Azure over the native azblob SDK
   writer/       batch -> groups -> objects -> stored count (the ack logic)
   format/       json, bytearray, parquet (opencdc layout), parquet (typed layout)
   partitioner/  default, field, time, hourly, daily (from S3)
@@ -147,16 +161,18 @@ objectstore/
 type Store interface {
     // PutIfAbsent stores body under key if no object exists there.
     // Created:          this call created the object.
-    // AlreadyIdentical: an object exists whose size and checksum equal body's (an earlier attempt of this write).
-    // ErrKeyExists:     an object exists with different content.
+    // AlreadyIdentical: an object exists whose size and service-computed checksum equal body's.
+    // ErrKeyExists:     an object exists with different content, or whose checksum cannot be compared.
     PutIfAbsent(ctx context.Context, key string, body []byte, o Options) (Outcome, error)
-    Rules() KeyRules // max length, max segments, forbidden suffixes and prefixes
+    MaxObjectBytes() int64 // hard bound; the writer re-splits above it
+    Rules() KeyRules       // max length, max segments, forbidden suffixes and prefixes
+    Protection(ctx context.Context) (ProtectionState, error) // for the Open-time checks
 }
 ```
 
-Three implementations from day one: S3 (native AWS SDK, as today), GCS and Azure (both over `gocloud.dev/blob`,
-which owns the conditional-write plumbing verified above, with the client built by us so that credentials,
-endpoint rules and timeouts stay under our control; D1).
+Three implementations from day one: S3 (native AWS SDK, as today), GCS (over `gocloud.dev/blob`, which owns the
+conditional-write plumbing verified above) and Azure (native `azblob`, see below). The client is built by us so that
+credentials, endpoint rules and timeouts stay under our control (D1).
 
 The S3 connector keeps its own SDK use. The first PRs create the core by lifting code from S3; S3 adopts the core in
 a later, separate Tier 1 PR behind golden tests, so GCS and Azure are not blocked on a change to a built-in
@@ -169,26 +185,37 @@ connector.
 1. `Encoder.Check` each record in batch order; the first refused record bounds the batch (`limit`).
 2. Group records `[0, limit)` by `(directory, schema fingerprint)`, in first-appearance order.
 3. Split each group into objects at the rollover bounds (below).
-4. For each object, encode and call `PutIfAbsent`. Sequential, in first-appearance order.
+4. For each object, encode, **check the encoded size against `MaxObjectBytes()`**, and call `PutIfAbsent`.
+   Sequential, in first-appearance order.
 5. Return `n = min { index(r) : r not durably stored }`, with the refusal error if any.
 
 ```go
 // Invariant 1: report as stored only records whose object PutIfAbsent confirmed (Created or AlreadyIdentical).
 // guard: stored-count-is-min-unstored-index tests=TestWriterProperty_StoredPrefix
+// guard: encoded-size-bound-before-put tests=TestWriter_EncodedOverBoundIsResplit
 ```
 
-Commit on each store:
+**Hard size bound.** The rollover estimate (below) is uncompressed and checked per row group, so the encoded object
+can overshoot it. After encoding, an object larger than `MaxObjectBytes()` is not sent: the writer splits that
+object's records in half and encodes again, recursively, until each piece fits. A single record that does not fit on
+its own fails with `<family>.destination.record_too_large`. This is the guarantee that the Azure path stays a single
+`Put Blob`, and it holds for every store.
 
-| Store | One request or finalized upload | Atomic visibility | Conflict answer |
-| --- | --- | --- | --- |
-| S3 | `PutObject` with `If-None-Match: *` | yes | 412; 409 `ConditionalRequestConflict` (transient) |
-| GCS | `Writer.Close()` with `DoesNotExist` | the object exists only after `Close` succeeds | 412 |
-| Azure | `Put Blob` (<= 256 MiB) or `Put Block List` with `If-None-Match: *` | uncommitted blocks are not part of the blob | 409 `BlobAlreadyExists`, or `ConditionNotMet` |
+**Commit on each store.**
 
-Objects above the single-request limit are not a goal of the beta: the rollover bound keeps every object well under
-256 MiB, so the Azure path is always a single `Put Blob` and the block-list path is not exercised. If a record is
-larger than the bound on its own, the connector fails it (`<family>.destination.record_too_large`) rather than
-splitting a record or switching protocols.
+| Store | Request that commits | Atomic visibility | `MaxObjectBytes` | Conflict answer |
+| --- | --- | --- | --- | --- |
+| S3 | `PutObject` with `If-None-Match: *` | yes | 5 GiB single request; core default bound 256 MiB | 412; 409 `ConditionalRequestConflict` (transient) |
+| GCS | `Writer.Close()` with `DoesNotExist`. Objects above the writer's chunk size (default 16 MiB) are a multi-chunk resumable upload; the object does not exist until `Close` returns success | yes, at finalize | 256 MiB (core bound) | 412 |
+| Azure | `blockblob.Client.Upload` = one `Put Blob`, with `IfNoneMatch: *` and `TransactionalContentMD5` | yes | **200 MiB**, under the 256 MiB single-request limit (`blockblob/constants.go:14`, `MaxUploadBlobBytes`) | 409 `BlobAlreadyExists` or `ConditionNotMet` |
+
+**Why not the `gocloud` Azure writer.** It would work, and the commit would still be atomic, but it commits through
+`Put Block List`: uncommitted blocks sit on the service until a commit or until the service garbage-collects them (the
+retention of uncommitted blocks is **UNVERIFIED**; the documented figure was not fetched), `Content-MD5` on that path is
+a header we set ourselves (`BlobContentMD5`, `azureblob.go:1151`, per the review), and the conformance suite, kill test
+and case 8 would each need a block-list variant. The single `Put Blob` has one request, one commit and one
+checksum the service verifies. The cost is that the Azure `Store` is bespoke (error classification and checksum
+read-back); the conformance suite is the same.
 
 ### Idempotent create
 
@@ -197,12 +224,21 @@ was lost, then the SDK retried it. The S3 connector documents this and nacks the
 on redelivery (`writer/s3.go` `conditionalWriteError`: "the AWS SDK retried this writer's own PutObject after its
 response was lost and the first attempt had succeeded").
 
-The core instead reads back the object's size and checksum (GCS: `ObjectAttrs.CRC32C` and `MD5`; Azure: the stored
-`Content-MD5`, which the connector sets on upload; S3: a `SHA-256` checksum requested on upload, an S3 change in the
-adoption PR; whether every S3-compatible store returns it is **UNVERIFIED**) and compares them with its own.
-Equal bytes under the connector's own unique key are the records the
-connector was about to store, so acking is truthful whoever wrote them. Unequal is a genuine collision and fails
-(`key_exists`). If the read-back itself fails, the write fails (nack): no guess.
+The core instead reads back the stored object and compares **size and a checksum the service computed** with its own:
+
+| Store | Size | Checksum compared | Why it counts |
+| --- | --- | --- | --- |
+| GCS | `ObjectAttrs.Size` | `CRC32C` (and `MD5` when present), computed by GCS at finalize | server-computed |
+| Azure | `Content-Length` | blob `Content-MD5`, with our `Content-MD5` request header checked by the service on arrival (400 on mismatch) | the service verified the arriving bytes against our hash; whether it stores that value as the blob's MD5 is **UNVERIFIED**, see below |
+| S3 | `ContentLength` | `ChecksumSHA256` requested on upload (an S3 change in the adoption PR; whether every S3-compatible store returns it is **UNVERIFIED**) | server-computed |
+
+Equal size and checksum under the connector's own unique key are the records it was about to store, so acking is
+truthful whoever wrote them. Anything else fails closed: unequal is `key_exists`; **no checksum available (an
+Azure blob without an MD5 property, an S3-compatible store without `ChecksumSHA256`) is `key_exists` too**, which
+nacks the batch and writes it again under a new key. That duplicates objects on a lost response and never loses a
+record. If the read-back itself fails, the write fails (nack). `TestConformance_AzureStoredChecksum` runs against
+Azurite and a real account to find out whether the stored MD5 property is set; until it is green on a real account
+the Azure idempotent create is the fail-closed fallback above.
 
 This narrows, and does not remove, the duplicate window: a crash between a successful `PutIfAbsent` and the ack still
 redelivers the batch under a new key.
@@ -211,9 +247,10 @@ redelivers the batch under a new key.
 
 A `Write` produces, per group, one or more objects. Within a group, records are encoded in order and a new object
 starts when the next record would push the encoded size estimate past `file.maxBytes` (default 128 MiB uncompressed
-for Parquet, 64 MiB for line formats) or the object holds `file.maxRecords`. The estimate for Parquet is the Arrow
+for Parquet, 64 MiB for line formats; refused above the store's `MaxObjectBytes`) or the object holds
+`file.maxRecords`. The estimate for Parquet is the Arrow
 batch's buffer size, checked per row group; the bound is deliberately conservative because the final size depends on
-compression.
+compression, which is why the hard post-encode check above exists.
 
 File sizing for downstream engines is therefore decided by batch size and delay, which the engine owns, not by a
 rollover timer. The connector declares spec defaults `sdk.batch.size` 10,000 and `sdk.batch.delay` 5 s (arch-v2
@@ -255,7 +292,7 @@ Arrow record batches), so one schema converter and one test oracle serve both.
 | `layout` | Columns | When |
 | --- | --- | --- |
 | `opencdc` (default, today's S3 layout) | `operation`, `position`, `payload`, `key` (strings), `metadata` (string map) | schemaless pipelines, backward compatibility |
-| `typed` | the record's `After` fields as top-level columns, plus `_conduit_op` (string) and `_conduit_ts` (timestamp, micros, UTC); optionally `_conduit_before` (a struct, `format.parquet.includeBefore`) | schema-attached pipelines; what a lake user wants |
+| `typed` | the record's `After` fields as top-level columns, plus the `_conduit_*` row columns below; optionally `_conduit_before` (a struct, `format.parquet.includeBefore`) | schema-attached pipelines; what a lake user wants |
 
 Why top-level (flat) fields: it is what Kafka Connect's `ParquetFormat` produces, so a table over a migrated
 pipeline's prefix keeps working, and it is what BigQuery, Athena and DuckDB expect. `_conduit_op` is always
@@ -263,6 +300,21 @@ present: without it a delete record (whose `After` is empty) is a row of nulls t
 silent mangling (invariant 6). In `typed` layout every non-key column is written `OPTIONAL` regardless of the Avro
 type, because a delete row cannot fill them; this is a documented difference from the source schema. A payload field
 whose name starts with `_conduit_` is refused at Open (`<family>.config.reserved_column`).
+
+**Row columns for readers (`typed` layout; the `opencdc` layout already has `position`).**
+
+| Column | Type | Meaning |
+| --- | --- | --- |
+| `_conduit_op` | string | `create`, `update`, `delete`, `snapshot` |
+| `_conduit_ts` | timestamp (micros, UTC) | the record's own time (`opencdc.createdAt`) |
+| `_conduit_position` | binary | the record's position, opaque, unique per source record: **the dedupe key** |
+| `_conduit_writer` | string | the writer id of the object (random per connector start) |
+| `_conduit_seq` | long | the writer's object counter, as in the file name |
+| `_conduit_row` | int | the row index inside the object |
+| `_conduit_written_at` | timestamp (micros, UTC) | when the object was written |
+
+A reader that wants each source record once keeps one row per `_conduit_position`, the earliest by
+`_conduit_written_at`. See _Delivery semantics_ for what ordering the columns do and do not give.
 
 **Avro to Arrow to Parquet type map** (owned by `schemamap`, shared with Iceberg):
 
@@ -301,6 +353,26 @@ execute or fetch is **UNVERIFIED** (not read for this document), so the rule is 
 
 Neither connector creates the bucket or the container. Missing: `<family>.destination.bucket_missing` at Open.
 
+### Store state checked at Open (fail closed)
+
+The connector keeps no state, so the store itself has to be shown safe before the first write. Each check refuses
+with a coded error that names the setting and the fix. Each unsafe path is a loudly named opt-in, off by default, and
+logs at `warn` on every Open.
+
+| Check | Passes when | Refusal | Opt-in |
+| --- | --- | --- | --- |
+| **Deletion protection** (case 13) | GCS: `VersioningEnabled`, or a `SoftDeletePolicy` with retention above zero, or a `RetentionPolicy` (`bucket.go:461,483,550`). Azure: blob versioning or blob soft delete, **and** container soft delete, or an immutability policy on the container | `<family>.config.bucket_unprotected` | `allowUnprotectedBucket: true` |
+| **Protection not evaluable** | the credentials may read the bucket or service properties | `<family>.config.bucket_unverifiable` (a SAS or a key scoped to the container often cannot read service properties) | `allowUnprotectedBucket: true` |
+| **Hierarchical namespace** (case 20) | GCS: `HierarchicalNamespace` is not enabled. Azure: `Get Account Information` says `x-ms-is-hns-enabled` is false | `<family>.config.hns_unsupported` | none until the real-account case is green (D10) |
+| **Bucket identity** (GCS, case 3) | `bucket.expectedCreated` (the bucket's creation time, RFC 3339) equals the bucket's | `<family>.config.bucket_unpinned` when empty, `<family>.destination.bucket_replaced` on mismatch | `allowUnpinnedBucket: true` |
+| Bucket or container exists | | `<family>.destination.bucket_missing` | none; never created |
+
+What these checks do and do not give. Versioning, soft delete and retention make a delete or overwrite **recoverable**
+within the retention window; they do not prevent it, and they do not tell the connector it happened. The pin makes a
+replaced GCS bucket detectable at Open. Azure has no creation time on a container, so a recreated Azure container has
+no detector: that residual, and restore (case 17), are D6's. Whether the GCS `BucketAttrs` creation time is available
+to the credentials the connector holds is **UNVERIFIED**.
+
 ### What is shared with S3, and what is not
 
 | Shared (core) | Per connector |
@@ -325,12 +397,16 @@ Neither connector creates the bucket or the container. Missing: `<family>.destin
 **The storage seam.**
 
 1. **`gocloud.dev/blob` for all three, including S3.** One interface, `IfNotExist` verified in all three drivers.
-   Lost for S3: it would replace the AWS SDK path that already handles `ConditionalRequestConflict`, SSE-KMS
-   errors, ambient-credential scrubbing and the dialer, which is Tier 1 behaviour we would then re-prove. Kept for
-   GCS and Azure.
+   Lost for S3: it would replace the AWS SDK path that already handles `ConditionalRequestConflict`, SSE-KMS errors,
+   ambient-credential scrubbing and the dialer, which is Tier 1 behaviour we would then re-prove. Lost for Azure: its
+   writer commits through `Put Block List` above 8 MiB and its checksum is client-set (see _Commit point and ack_).
+   Kept for GCS, where one `Writer.Close()` is the finalize and the server computes the checksums.
 2. **Native SDKs for GCS and Azure** (`cloud.google.com/go/storage`, `azblob`). Finer control: exact error codes,
-   checksum on upload, the block-list path. Costs two more bespoke classifiers. Not chosen for the beta, and kept as
-   the escape hatch: `Store` hides the choice, and the conformance suite is the same either way (D1).
+   checksum on upload. Chosen for Azure. For GCS it costs one more bespoke classifier and is the escape hatch if the
+   real-account suite finds a gap in `gcsblob` (D1).
+3. **Keep `gocloud` for Azure and cover the block-list path in the conformance suite.** Possible, and it keeps one
+   code path for both clouds. Lost: it leaves the commit on `Put Block List` with a client-set `Content-MD5`, so
+   idempotent create would compare a header we set against itself or be disabled, and every Azure test doubles.
 
 **Parquet writer.**
 
@@ -366,6 +442,17 @@ is acknowledged from a buffer.
 | `Write` fails on object j of a multi-object batch | objects before j are stored; records past `n` are redelivered, so objects written for records `>= n` in earlier groups duplicate. Never a loss |
 | SDK retry after a lost response | **no duplicate**: `AlreadyIdentical` |
 | A retry loop in the engine after a nack | new keys: duplicates of anything stored past `n` |
+
+**Stated plainly: object-storage output, `opencdc` and `typed`, is at-least-once with duplicates.** It is an append
+log. Readers dedupe on `_conduit_position` (`position` in the `opencdc` layout), keeping the earliest by
+`_conduit_written_at`.
+
+**What ordering the columns give.** Within one writer's lifetime, `(_conduit_seq, _conduit_row)` is the write order.
+Across objects there is no order, a rollover can split one key's records across objects, and after a restart the
+writer id changes, so `_conduit_written_at` (wall clock) is the only cross-writer order and it is subject to clock
+skew. A reader that resolves latest-per-key from these files can therefore pick a stale version around a restart or a
+redelivery. **Readers must not treat this output as a keyed, merge-ready table.** Take the latest version from the
+source's own ordering (a commit timestamp in the payload) or use the Iceberg `upsert` destination, which converges.
 
 Duplicates are bounded by one batch and are the at-least-once floor that the S3 connector already documents. Whether
 the October rule's "duplicate" wording covers that floor is D5; the same question is D5 of the Iceberg document. If
@@ -410,8 +497,9 @@ the bucket's lifecycle rule, documented in the README.
 | Real key collision | `key_exists`, nack | counter and error code |
 | Bucket or container deleted | write fails with `bucket_missing`; nack | error code |
 | Object store rejects `If-None-Match` or precondition (older S3-compatible store) | `conditional_writes_unsupported`; setting `conditionalWrites: false` is S3 only, and not offered for GCS or Azure, whose conditions are core features | error code |
-| Process killed mid-upload | no object; or a stored object not acked | redelivery |
-| Memory: batch too large for the encoder | rollover bounds and `sdk.batch.size` cap it; a single record above the bound fails `record_too_large` | error code |
+| Process killed mid-upload | no object (GCS finalizes on `Close`; Azure is one `Put Blob`, no staged blocks); or a stored object not acked | redelivery |
+| Encoded object over the store's bound (estimate undershot) | re-split in halves and re-encode; a single record over the bound fails `record_too_large` | `objectstore_object_resplit_total`, error code |
+| Bucket unprotected, unpinned, HNS or unverifiable at Open | refused with a coded error; opt-in logs a warning each Open | error code |
 | Partition explosion (high-cardinality field) | one object per value per batch: many small objects | `objectstore_objects_per_write` histogram; README guidance |
 | Clock stepped back | keys carry writer id and a counter; conditional create fails instead of overwriting | `key_exists` |
 | Credentials expire or are revoked | write error; nack; stops with a coded error | `<family>.destination.auth` |
@@ -420,36 +508,39 @@ the bucket's lifecycle rule, documented in the README.
 
 What can happen to the store while Conduit is not looking, and the test for each. The conformance suite
 (`conduit-objectstore/conformance`) runs the store-level cases against MinIO, fake-gcs-server and Azurite; the
-connector-level tests run the full pipeline in each connector repository (`test/externalstate`). A case that cannot
-be fixed yet stays as an expected failure (XFAIL); the runner fails when it starts passing.
+connector-level tests run the full pipeline in each connector repository (`test/externalstate`). A case that has a
+fail-closed interim ships the interim and its tests; only the **residual** that the interim cannot see stays as an
+expected failure (XFAIL), and the runner fails when it starts passing. An XFAIL is not a resolution: each residual is a written
+decision for DeVaris (D6).
 
 | # | Case | Required behaviour | Test |
 | --- | --- | --- | --- |
 | 1 | Bucket or container deleted between runs | `bucket_missing` at Open; never created | `TestExternalState_BucketDeletedBetweenRuns` |
 | 2 | Bucket or container deleted mid-run | write fails; nack | `TestExternalState_BucketDeletedMidRun` |
-| 3 | Bucket recreated empty (same name) | writes proceed into the new bucket; the records are stored. Pre-existing history is the operator's act, and the connector holds no state to detect it | `TestExternalState_BucketRecreated` |
+| 3 | Bucket recreated empty (same name), across a restart | **GCS:** `bucket.expectedCreated` is required (`bucket_unpinned`, unless the opt-in), and a recreated bucket has a new creation time: `bucket_replaced` at Open. **Azure:** no creation time on a container, so no detector; the container-soft-delete check in the Open-time table makes the delete recoverable. Residual (Azure, and GCS with the opt-in): acked history is gone and the connector cannot know. D6 | `TestExternalState_BucketRecreated_GCSPinned`, `TestConfig_UnpinnedBucketRefused`, `TestExternalState_BucketRecreated_Azure` (XFAIL, residual) |
 | 4 | Key the store forbids (Azure trailing `.`, over-long key, GCS reserved prefix) | `key_invalid` before any request, or `%2E` escape on Azure; never a changed key | `TestExternalState_KeyRules_*` |
 | 5 | Object already exists at our key, different content | `key_exists`; nack; nothing overwritten | `TestConformance_PutIfAbsent_DifferentContent` |
 | 6 | Object already exists at our key, same content (lost response) | `AlreadyIdentical`; ack; one object | `TestConformance_PutIfAbsent_LostResponse` |
 | 7 | Two writers race for the same key | exactly one `Created`; the other `AlreadyIdentical` or `key_exists` | `TestConformance_PutIfAbsent_Race` |
-| 8 | Upload aborted before finalize or commit (connection cut, process killed) | no object is visible; nothing acked | `TestConformance_AbortedUploadLeavesNoObject`, `TestKill_MidUpload` |
+| 8 | Upload aborted before finalize or commit (connection cut, process killed): GCS mid-chunk of a resumable upload; Azure mid-`Put Blob` | no object is visible; nothing acked. For Azure the design uses a single `Put Blob`, so there are no staged blocks; the test asserts that no `Put Block` is ever sent | `TestConformance_AbortedUploadLeavesNoObject`, `TestKill_MidUpload`, `TestAzureStore_NeverStagesBlocks` |
 | 9 | Response lost after the store committed | as case 6 | `TestExternalState_ResponseLostAfterCommit` |
 | 10 | Half-open connection, request hangs | context deadline; nack; no ack | `TestExternalState_HalfOpenConnection` |
 | 11 | Credentials revoked or expired mid-run | `auth` error; nack; stop | `TestExternalState_CredentialsRevoked` |
 | 12 | Permission reduced to read-only or delete-only | write error classified as `auth`; nack | `TestExternalState_PermissionRevoked` |
-| 13 | Object overwritten or deleted by another process after we acked | not detectable by a stateless writer. Versioning, retention and object lock are the operator's controls, listed in the README. **XFAIL** | `TestExternalState_ObjectDeletedAfterAck` (XFAIL) |
+| 13 | Objects deleted or overwritten by another process after we acked | **Fail-closed interim at Open:** the bucket must show versioning, soft delete, retention or lock (table above), else `bucket_unprotected`, unless the loud opt-in. With protection the loss is recoverable inside the retention window. Not detected by the connector: a deletion by a principal that can also purge versions, or after the window. That residual needs a written decision (D6) | `TestConfig_UnprotectedBucketRefused`, `TestConfig_ProtectionUnverifiableRefused`, `TestExternalState_ObjectDeletedAfterAck_Recoverable`, `TestExternalState_ObjectPurgedAfterAck` (XFAIL, residual) |
 | 14 | Bucket versioning or soft delete on | no effect on correctness; unique keys are never overwritten | `TestExternalState_VersioningEnabled` |
 | 15 | Retention or immutability policy on the bucket | writes proceed; no deletes issued | `TestExternalState_RetentionPolicy` |
 | 16 | Endpoint redirected to another host | redirect not followed across hosts; coded error | `TestExternalState_CrossHostRedirect` |
-| 17 | Store restored from a backup or snapshot | restored objects are readable; objects acked after the backup are gone and the connector cannot know. Same XFAIL class as case 13 | `TestExternalState_StoreRestored` (XFAIL) |
+| 17 | Store restored from a backup or snapshot | restored objects are readable; objects acked after the backup are gone, are not redelivered, and the connector cannot know. **No cheap detector exists** for a stateless writer. Fail-closed interim: the case 13 protection check, which covers an overwritten or deleted state but not a bucket-level restore. Residual needs DeVaris's written acceptance (D6) | `TestExternalState_StoreRestored` (XFAIL, residual) |
 | 18 | Schema version changes mid-run (compatible, then incompatible) | new object per version; incompatible follows policy | `TestExternalState_SchemaVersionChanged_*` |
 | 19 | `external_account` or file-path credentials supplied | refused at Open with `ambient_credentials_unsupported` | `TestConfig_RefusesAmbientCredentials` |
-| 20 | Hierarchical-namespace account (Azure) or HNS bucket (GCS) | key rules for HNS limits applied; behaviour of conditional create under HNS **UNVERIFIED** | `TestExternalState_HierarchicalNamespace` (runs on real accounts only) |
+| 20 | Hierarchical-namespace account (Azure) or bucket (GCS) | **refused at Open** with `hns_unsupported` until the real-account case below is green; no opt-in | `TestConfig_HNSRefused_GCS`, `TestConfig_HNSRefused_Azure`, `TestExternalState_HierarchicalNamespace` (real accounts only; flips the refusal when green) |
 
-Cases 13 and 17 are carried as expected failures for a stated reason: a writer that keeps no durable state cannot see
-an operator delete or restore what it already acked. They are not accepted by being documented; they need DeVaris's
-written acceptance on the PR (D6), with the interim being the operator controls in the README (versioning,
-retention, object lock). The precedent is the postgres external-state suite's "snapshot restore on one timeline".
+The residuals of cases 3 (Azure, and GCS with the opt-in), 13 and 17 are carried as expected failures for a stated
+reason: a writer that keeps no durable state cannot see an operator delete, purge or restore of what it already acked.
+They are not accepted by being documented, and the interim is not a README paragraph: it is the Open-time refusal of
+an unprotected or unpinned store. What is left needs DeVaris's written acceptance on the PR that lands the suite (D6).
+The precedent is the postgres external-state suite's "snapshot restore on one timeline".
 
 ## Upgrade and rollback
 
@@ -497,11 +588,16 @@ bucket lifecycle rules for abandoned uploads (GCS sessions, Azure uncommitted bl
   only by `arrow-go`, so a bug symmetric between our writer and our reader does not hide.
 - **Chaos** (`test/chaos`, per connector): SIGKILL mid-batch, mid-object, and between the last object and the ack;
   restart; every acked record is in the bucket (invariant 1), every record at least once (invariant 3).
-- **External-state suite:** the catalogue, one named test per row.
+- **External-state suite:** the catalogue, one named test per row, including the Open-time refusals for protection,
+  pin and HNS, and `TestAzureStore_NeverStagesBlocks` (a fake Azure endpoint that fails the test on any `Put Block`).
+- **Writer property:** `TestWriter_EncodedOverBoundIsResplit`: for any records and any bound, no `PutIfAbsent` receives
+  a body over `MaxObjectBytes()` and the stored set still contains `[0, n)`.
+- **Azure checksum:** `TestConformance_AzureStoredChecksum` on Azurite and a real account decides whether the idempotent
+  create is live on Azure or in its fail-closed fallback.
 - **Acceptance v2** per connector (`opencdc` layout and `typed`), in CI, before the registry label changes.
-- **Guard mutation gate:** `// guard:` on stored-count-is-min-unstored-index, put-if-absent-not-overwrite,
-  read-back-before-already-identical, key-rules-before-write, refuse-ambient-credentials, schema-per-object. Each
-  mutant must be killed.
+- **Guard mutation gate:** `// guard:` on stored-count-is-min-unstored-index, encoded-size-bound-before-put,
+  put-if-absent-not-overwrite, read-back-before-already-identical, key-rules-before-write, refuse-ambient-credentials,
+  schema-per-object, protection-check-at-open, hns-refused, bucket-pin-required. Each mutant must be killed.
 - **Benchmarks:** benchi configs for `typed` Parquet and `json`, per store, committed; the batch defaults are set from
   them.
 - **Dependency gate:** `govulncheck` clean; `go mod why -m github.com/hamba/avro/v2` empty.
@@ -511,10 +607,10 @@ bucket lifecycle rules for abandoned uploads (GCS sessions, Azure uncommitted bl
 | PR | Scope | Tier | Why |
 | --- | --- | --- | --- |
 | O1 | Create `conduit-objectstore`: lift `format`, `partitioner`, `keys`, error taxonomy; S3 golden tests; the exact stored-count rule and its property test | **Tier 1** | Ack logic and serialization (invariants 1, 3) |
-| O2 | `schemamap` (Avro to Arrow) and typed Parquet via `pqarrow`, `schema.on*` policies | **Tier 1** | Serialized format and invariant 6 |
-| O3 | `Store` interface, `gocloudstore`, idempotent create, conformance suite | **Tier 1** | The commit point and what counts as stored |
-| O4 | `conduit-connector-gcs`: config, credentials, wiring, chaos, external-state tests | **Tier 1** | First consumer of the core's ack logic on a new store, with the kill test |
-| O5 | `conduit-connector-azure-blob`: same wiring on Azure | Tier 2 | All ack logic is in O1 and O3; this adds the client, credentials and error classification. Escalates to Tier 1 if it touches `Write` |
+| O2 | `schemamap` (Avro to Arrow), typed Parquet via `pqarrow`, `_conduit_*` row columns, `schema.on*` policies | **Tier 1** | Serialized format and invariant 6 |
+| O3 | `Store` interface, `gocloudstore` (GCS), `azurestore` (native, single `Put Blob`), idempotent create, size-bound re-split, conformance suite including the Azure no-block test | **Tier 1** | The commit point and what counts as stored |
+| O4 | `conduit-connector-gcs`: config, credentials, Open-time checks (protection, pin, HNS), wiring, chaos, external-state tests | **Tier 1** | First consumer of the core's ack logic on a new store, with the kill test |
+| O5 | `conduit-connector-azure-blob`: same wiring on Azure, with its Open-time checks | Tier 2 | All ack logic is in O1 and O3; this adds the client, credentials and error classification. Escalates to Tier 1 if it touches `Write` |
 | O6 | Certification: acceptance v2, registry entries (`beta`), benchi, docs, `llms.txt`, runbooks, Kafka Connect GCS and Azure sink parity matrices | Tier 2 | Docs and certification |
 | O7 | `builtin:s3` adopts the core, adds the SHA-256 read-back | **Tier 1** | Changes the write path of a built-in; golden tests are the gate. Optional for v0.23 |
 
@@ -524,50 +620,52 @@ Tier 1 PRs need human sign-off with fresh context, failure-mode analysis and a v
 
 | # | Decision | Recommendation |
 | --- | --- | --- |
-| D1 | **Seam for GCS and Azure:** `gocloud.dev/blob`, or the native SDKs. | `gocloud.dev/blob` behind `Store`. The conditional create is implemented and classified in the three drivers (verified), the Azure driver records that `BlobAlreadyExists` is what the real service returns, and we keep control of the client. Switch a store to its native SDK only if the real-account suite finds a gap. |
+| D1 | **Seam for GCS and Azure.** | GCS over `gocloud.dev/blob` behind `Store`; Azure over the native `azblob` SDK with a single `Put Blob`. The `gocloud` Azure writer commits through `Put Block List` above 8 MiB with a client-set MD5; the native path has one commit and a checksum the service verifies. Switch GCS to its native SDK only if the real-account suite finds a gap. |
 | D2 | **Credentials for standalone connectors:** explicit only, or build ambient support for standalone first (#3043). | Explicit only for the beta. Do not build a second ambient-credentials policy for plugins in this item. |
 | D3 | **Cloud accounts for CI:** real GCS and Azure accounts, cost cap, repository secrets, scheduled and same-repo-PR runs. | Approve one account each with a cap. Without them the connectors cannot leave "emulator-tested", and the `beta` label must say so. Same decision as the v0.23 plan's item 3. |
 | D4 | **Avro `enum` mapping:** string with symbols in field metadata (proposed), or refuse. | String. Refusing blocks common schemas; the symbol list in metadata keeps the information. Revisit if a reader needs a dictionary type. |
 | D5 | **Duplicates after a crash** (one batch window) are the at-least-once floor, not the October rule's duplicate gap. | Confirm. Same question as the Iceberg document. The alternative needs offset-based names (s3#621) that a generic destination cannot have. |
-| D6 | **Accept cases 13 and 17 as XFAIL** (objects deleted or restored after ack; a stateless writer cannot know). | Accept in writing on the PR that lands the suite, with the README controls as the interim. |
+| D6 | **Residuals of cases 3, 13 and 17** after the Open-time interims: a recreated Azure container (or a GCS bucket under the opt-in), a purge of versions or a deletion past retention, and a bucket-level restore. Acked records are lost silently. | The interims ship in O4 and O5: refuse unprotected, unverifiable and unpinned stores. For the residual, accept in writing per case on the PR that lands the suite: **3 and 13 accept for beta** (the store's own retention is the control and the connector now refuses stores without it), **17 accept for beta, block GA on durable connector state**. Blocking all three instead means a stateful writer and its own design. |
 | D7 | **`typed` layout defaults:** flat `After` fields plus `_conduit_op` and `_conduit_ts`, `_conduit_before` opt-in. | Yes. Flat matches Kafka Connect and every reader; the op column is what makes deletes visible. |
 | D8 | **Where the new connectors live:** new `ConduitIO` repositories named `conduit-connector-gcs` and `conduit-connector-azure-blob` (proposed), with the labs source repositories left alone. | New repositories. The labs repos are sources, differently named (`google-cloudstorage`, `azure-storage`), and the Azure source is flaky in CI (v0.23 plan). Adopt or retire the sources separately. |
 | D9 | **O7 in v0.23 or later.** | Later unless there is slack. The core is useful without it, and the cost of waiting is three copies of the lifted code for one release, with the golden tests keeping them honest. |
+| D10 | **HNS.** Refused at Open until a real-account test shows `If-None-Match` and `DoesNotExist` are honoured there. | Keep refused for the beta; revisit with the real accounts of D3. |
 
 ## Effort estimate
 
 Agent-days. Model: **build days** plus review rounds, **4 per Tier 1 PR and 2 per Tier 2 PR, 0.5 to 2 hours per
 round**, one agent-day = 8 hours. Review days are 0.25 to 1.00 for Tier 1 and 0.13 to 0.50 for Tier 2. Build days are
-the author's estimate with no padding; what could move them is listed after the table.
+the reviewer's re-derivation of the first draft's numbers (17 against 25), adopted here. What could move them is listed
+after the table.
 
 | PR | Tier | Build (d) | Review rounds | Review (d) | Total (d) |
 | --- | --- | --- | --- | --- | --- |
-| O1 core module, lifted code, goldens, exact stored-count rule | 1 | 3 | 4 | 0.25-1.00 | 3.25-4.00 |
-| O2 Avro to Arrow, typed Parquet, schema policies | 1 | 6 | 4 | 0.25-1.00 | 6.25-7.00 |
-| O3 `Store`, gocloud backend, idempotent create, conformance suite | 1 | 3 | 4 | 0.25-1.00 | 3.25-4.00 |
-| O4 GCS connector | 1 | 5 | 4 | 0.25-1.00 | 5.25-6.00 |
-| O5 Azure connector | 2 | 4 | 2 | 0.13-0.50 | 4.13-4.50 |
-| O6 certification, registry, benchi, docs, parity matrices | 2 | 4 | 2 | 0.13-0.50 | 4.13-4.50 |
-| **Subtotal O1-O6** | | **25** | | **1.25-5.00** | **26.3-30.0** |
-| O7 `builtin:s3` adopts the core (optional, D9) | 1 | 3 | 4 | 0.25-1.00 | 3.25-4.00 |
-| **Total with O7** | | **28** | | **1.50-6.00** | **29.5-34.0** |
+| O1 core module, lifted code, goldens, exact stored-count rule | 1 | 2.5 | 4 | 0.25-1.00 | 2.75-3.50 |
+| O2 Avro to Arrow, typed Parquet, row columns, schema policies | 1 | 4 | 4 | 0.25-1.00 | 4.25-5.00 |
+| O3 `Store`, GCS and Azure stores, idempotent create, size re-split, conformance (incl. the Azure no-block test) | 1 | 3 | 4 | 0.25-1.00 | 3.25-4.00 |
+| O4 GCS connector, Open-time checks | 1 | 3 | 4 | 0.25-1.00 | 3.25-4.00 |
+| O5 Azure connector, Open-time checks | 2 | 2 | 2 | 0.13-0.50 | 2.13-2.50 |
+| O6 certification, registry, benchi, docs, parity matrices | 2 | 2.5 | 2 | 0.13-0.50 | 2.63-3.00 |
+| **Subtotal O1-O6** | | **17** | 20 | **1.25-5.00** | **18.3-22.0** |
+| O7 `builtin:s3` adopts the core (optional, D9) | 1 | 2 | 4 | 0.25-1.00 | 2.25-3.00 |
+| **Total with O7** | | **19** | 24 | **1.50-6.00** | **20.5-25.0** |
 
-Per member after the core, the incremental cost of a backend is the connector PR plus its share of certification:
-GCS about 5.3 to 6.0 (O4), Azure about 4.1 to 4.5 (O5), certification 4.1 to 4.5 shared. The core is O1 to O3:
-12.8 to 15.0.
+The core is O1 to O3: 10.3 to 12.5. Per member after it: GCS 3.3 to 4.0 (O4), Azure 2.1 to 2.5 (O5), certification 2.6
+to 3.0 shared.
 
 Not in the number:
 
 - **O2 also serves Iceberg.** About half of O2 (the converter and type map, about 3 build days) is the Avro-to-Arrow
-  work the Iceberg connector needs. Built once here, it is not charged to Iceberg; if this document is not approved
-  and Iceberg is, Iceberg carries it (3.25 to 4.00 days there).
+  work the Iceberg connector needs. Built once here, it is charged here and not to Iceberg; if this document is not
+  approved and Iceberg is, Iceberg carries it.
 - **Real-account CI cost and setup** (D3) and wall-clock time waiting for Tier 1 sign-offs.
-- **UNVERIFIED items** that can change a PR's build days: real-service behaviour of conditional create under HNS
-  (case 20), the `gocloud` Azure writer's behaviour at the 256 MiB boundary (avoided by the rollover bound), the
-  `arrow-go` / hamba reachability check, and the SAS and IAM permissions a conditional create needs. A failing
-  check changes the design in the PR that finds it.
-- **The Kafka Connect GCS and Azure sink parity matrices** are in O6 as docs; the `migrate` rule data that consumes
-  them is the migration lane's work.
+- **UNVERIFIED items** that can change a PR's build days: whether Azure stores the request `Content-MD5` (decides
+  whether idempotent create is live on Azure), real-service conditional create under HNS (refused until known), the
+  SAS and IAM permissions a conditional create and the protection reads need, whether the GCS creation time is readable
+  with the connector's credentials, and the `arrow-go` / hamba reachability check. A failing check changes the design
+  in the PR that finds it.
+- **The Kafka Connect GCS and Azure sink parity matrices** are in O6 as docs; the `migrate` rule data that consumes them
+  is the migration lane's work.
 
 The v0.23 plan sized GCS and Azure at "M each after the core", with the core designed first. This estimate agrees on
 shape: core first (O1 to O3), then one backend each (O4, O5), certification last (O6).
