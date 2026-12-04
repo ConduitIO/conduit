@@ -251,7 +251,7 @@ func semanticVerdict(ctx context.Context, prompt string, intent Intent, candidat
 	// the caller opted in. The verb never enters into it.
 	// TestGenerate_SensitiveFloor fails if this branch is removed.
 	if nouns := mentionedSensitiveNouns(prompt); len(nouns) > 0 {
-		if missing := uncoveredSensitiveNouns(ctx, nouns, candidate); len(missing) > 0 {
+		if missing := uncoveredSensitiveNouns(ctx, prompt, nouns, candidate); len(missing) > 0 {
 			if allowPassthrough {
 				res.SensitivePassthrough = true
 			} else {

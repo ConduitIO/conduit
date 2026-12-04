@@ -59,6 +59,11 @@ const (
 	excludeSSN = `      - id: drop-ssn
         plugin: "builtin:field.exclude"
         settings:
+          fields: ".Payload.After.ssn,.Payload.Before.ssn"
+`
+	excludeSSNAfterOnly = `      - id: drop-ssn-after
+        plugin: "builtin:field.exclude"
+        settings:
           fields: ".Payload.After.ssn"
 `
 	onlyFilter = `      - id: keep-active
@@ -80,17 +85,22 @@ const (
           field: ".Metadata.processed_at"
           value: "now"
 `
-	maskEmail = `      - id: mask-email
+	maskEmail = `      - id: mask-email-after
         plugin: "builtin:field.set"
         settings:
-          field: ".Payload.After.customerEmail"
+          field: ".Payload.After.email"
+          value: "redacted"
+      - id: mask-email-before
+        plugin: "builtin:field.set"
+        settings:
+          field: ".Payload.Before.email"
           value: "redacted"
 `
 	conditionalExclude = `      - id: drop-ssn-sometimes
         plugin: "builtin:field.exclude"
         condition: '{{ eq .Payload.After.vip "no" }}'
         settings:
-          fields: ".Payload.After.ssn"
+          fields: ".Payload.After.ssn,.Payload.Before.ssn"
 `
 	scriptProc = `      - id: js
         plugin: "builtin:custom.javascript"
@@ -99,14 +109,100 @@ const (
 `
 )
 
-// setSSN is a field.set on the ssn with the given value, quoted for YAML.
+// setAt is a field.set on field with the given value, quoted for YAML.
+func setAt(id, field, value string) string {
+	return "      - id: " + id + "\n        plugin: \"builtin:field.set\"\n        settings:\n          field: \"" + field + "\"\n          value: '" + value + "'\n"
+}
+
+// setSSN is a field.set on the ssn on both sides of the record.
 func setSSN(value string) string {
-	return "      - id: mask-ssn\n        plugin: \"builtin:field.set\"\n        settings:\n          field: \".Payload.After.ssn\"\n          value: '" + value + "'\n"
+	return setAt("mask-ssn-after", ".Payload.After.ssn", value) + setAt("mask-ssn-before", ".Payload.Before.ssn", value)
+}
+
+// bothSides is a field.exclude over .Payload.After.<f> and .Payload.Before.<f>
+// for each name.
+func bothSides(names ...string) string {
+	var paths []string
+	for _, n := range names {
+		paths = append(paths, ".Payload.After."+n, ".Payload.Before."+n)
+	}
+	return excludeFields(strings.Join(paths, ","))
 }
 
 // excludeFields is a field.exclude processor over the given fields.
 func excludeFields(fields string) string {
 	return "      - id: drop\n        plugin: \"builtin:field.exclude\"\n        settings:\n          fields: \"" + fields + "\"\n"
+}
+
+// A source that never emits a .Payload.Before image needs only the After side.
+func TestGenerate_SensitiveFloor_SourceWithoutBefore(t *testing.T) {
+	filePipeline := func(processors string) string {
+		p := sensitivePipeline(processors)
+		p = strings.Replace(p, `plugin: "builtin:postgres"`, `plugin: "builtin:file"`, 1)
+		p = strings.Replace(p, "          url: \"TODO\"\n          tables: \"customers\"\n          cdcMode: auto\n", "          path: \"TODO\"\n", 1)
+		return p
+	}
+	for _, tc := range []struct {
+		name, processors string
+		wantOK           bool
+	}{
+		{"after only, file source", excludeSSNAfterOnly, true},
+		{"before only, file source", excludeFields(".Payload.Before.ssn"), false},
+		{"nothing, file source", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			is := is.New(t)
+			p := &fakeProvider{replies: []string{filePipeline(tc.processors)}}
+			res, err := Generate(context.Background(), Input{Prompt: "copy file customers to s3 and drop the ssn", Provider: p, MaxAttempts: 1})
+			is.True(res.Attempts[0].Report.OK())
+			if tc.wantOK {
+				is.NoErr(err)
+				return
+			}
+			ce, ok := conduiterr.Get(err)
+			is.True(ok)
+			is.Equal(ce.Code, CodeSensitiveIntentUnverified)
+		})
+	}
+}
+
+// masksWithValue is an allowlist: only a constant, or a template whose every
+// field reference is a specific non-sensitive path, counts.
+func TestMasksWithValue(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		want  bool
+	}{
+		{"***", true},
+		{"", true},
+		{"redacted", true},
+		{`{{ "***" }}`, true},
+		{"{{ .Payload.After.id }}", true},
+		{"{{ upper .Payload.After.id }}", true},
+		{`{{ printf "%s-x" .Metadata.source }}`, true},
+		{"{{ $ }}", false},
+		{"{{ toJson $ }}", false},
+		{"{{ $ | toJson }}", false},
+		{"{{ ( $ ) }}", false},
+		{"{{ . }}", false},
+		{"{{ .Payload }}", false},
+		{"{{ .Payload.After }}", false},
+		{"{{ .Key }}", false},
+		{"{{ toJson .Payload.After }}", false},
+		{`{{ index .Payload.After "ssn" }}`, false},
+		{"{{ .Payload.After.ssn }}", false},
+		{"{{ .Payload.Before.email }}", false},
+		{"a{{ .Payload.After.id }}b{{ . }}", false},
+		{"{{ if . }}x{{ end }}", false},
+		{"{{ range . }}x{{ end }}", false},
+		{"{{ $x := .Payload.After.id }}", false},
+		{"{{ nope .Payload.After.id }}", false},
+		{"{{ .Payload.After.id", false},
+	} {
+		if got := masksWithValue(tc.value); got != tc.want {
+			t.Errorf("masksWithValue(%q) = %v, want %v", tc.value, got, tc.want)
+		}
+	}
 }
 
 // The noun table. The floor is noun-based: any sensitive noun in the request
@@ -181,6 +277,27 @@ func TestMentionedSensitiveNouns(t *testing.T) {
 		{"include the client secret and clientSecret", []string{nounSecret}},
 		{"include the security answer and securityAnswers", []string{nounSecurityAnswer}},
 		{"include the birthday", []string{nounDOB}},
+		// Item 3: common English phrasing.
+		{"include the mobile number and the cell number", []string{nounPhone}},
+		{"include the CVV, the CVC and the cvv2", []string{nounCard}},
+		{"include the PAN and the card no", []string{nounCard}},
+		{"include the PHI", []string{nounHealth}},
+		{"include the access key and the accessKey", []string{nounAPIKey}},
+		{"include the drivers licence and the driving licence", []string{nounLicense}},
+		{"include the licence number", []string{nounLicense}},
+		{"include the IP address", []string{nounIP, nounAddress}},
+		{"include the ipAddress", []string{nounIP, nounAddress}},
+		{"include the account no", []string{nounAccount}},
+		{"include the personally identifiable information", []string{nounPII}},
+		{"include the PCI data", []string{nounPII}},
+		{"include the sensitive fields and confidential columns", []string{nounPII}},
+		{"include the personal details", []string{nounPII}},
+		{"include the JWT and the authorization header", []string{nounToken}},
+		{"include the PIN and the OTP", []string{nounPassword}},
+		{"include the D.O.B. and the S.S.N.", []string{nounDOB, nounSSN}},
+		{"include the S-S-N", []string{nounSSN}},
+		{"include the soc sec and the social sec no", []string{nounSSN}},
+		{"include the emailaddress", []string{nounEmail}},
 		// No sensitive noun.
 		{"read from postgres and write new rows to s3 as json", nil},
 		{"remove duplicates before writing to s3", nil},
@@ -255,14 +372,14 @@ func TestGenerate_SensitiveFloor(t *testing.T) {
 		{"including emails, no processor", "copy postgres users to s3 including emails", sensitivePipeline(""), false},
 		{"including emails, unrelated processor", "copy postgres users to s3 including emails", sensitivePipeline(onlyFilter), false},
 		// Field-level matching.
-		{"ssn requested, email excluded", copyTo + "remove the ssn", sensitivePipeline(excludeFields(".Payload.After.email")), false},
+		{"ssn requested, email excluded", copyTo + "remove the ssn", sensitivePipeline(bothSides("email")), false},
 		{"ssn and email requested, only ssn excluded", copyTo + "remove the ssn and the email", sensitivePipeline(excludeSSN), false},
 		{"conditional exclude does not cover every record", copyTo + "remove the ssn", sensitivePipeline(conditionalExclude), false},
 		{"javascript cannot be matched to a field", copyTo + "remove the ssn", sensitivePipeline(scriptProc), false},
 		{"remove the ssn, field.exclude", copyTo + "remove the ssn", sensitivePipeline(excludeSSN), true},
 		{"social security, field.exclude on ssn", copyTo + "drop the social security number", sensitivePipeline(excludeSSN), true},
-		{"snake_case field", copyTo + "remove user_password", sensitivePipeline(excludeFields(".Payload.After.user_password")), true},
-		{"several fields in one exclude", copyTo + "remove the ssn and the email", sensitivePipeline(excludeFields(".Payload.After.ssn,.Payload.After.email")), true},
+		{"snake_case field", copyTo + "remove user_password", sensitivePipeline(bothSides("user_password")), true},
+		{"several fields in one exclude", copyTo + "remove the ssn and the email", sensitivePipeline(bothSides("ssn", "email")), true},
 		{"hide the email, field.set mask", copyTo + "hide the email", sensitivePipeline(maskEmail), true},
 		{"redact pii, exclude on a sensitive field", copyTo + "redact pii", sensitivePipeline(excludeSSN), true},
 		{"redact pii, only a filter", copyTo + "redact pii", sensitivePipeline(onlyFilter), false},
@@ -278,10 +395,39 @@ func TestGenerate_SensitiveFloor(t *testing.T) {
 		{"mask ssn, bare dot", copyTo + "mask the ssn", sensitivePipeline(setSSN("{{ . }}")), false},
 		{"mask ssn, template on a non-sensitive field", copyTo + "include the ssn", sensitivePipeline(setSSN("{{ .Payload.After.id }}")), true},
 		{"field.exclude always counts", copyTo + "mask the ssn", sensitivePipeline(excludeSSN), true},
+		// Item 1: nothing that reads the record broadly counts as masking.
+		{"toJson $", copyTo + "set the ssn field to a placeholder", sensitivePipeline(setSSN("{{ toJson $ }}")), false},
+		{"$ alone", copyTo + "mask the ssn", sensitivePipeline(setSSN("{{ $ }}")), false},
+		{"$ piped to toJson", copyTo + "mask the ssn", sensitivePipeline(setSSN("{{ $ | toJson }}")), false},
+		{"$ in parentheses", copyTo + "mask the ssn", sensitivePipeline(setSSN("{{ ( $ ) }}")), false},
+		{"toJson on .Payload", copyTo + "mask the ssn", sensitivePipeline(setSSN("{{ toJson .Payload }}")), false},
+		{"unknown function", copyTo + "mask the ssn", sensitivePipeline(setSSN("{{ sha256 .Payload.After.id }}")), false},
+		{"variable assignment", copyTo + "mask the ssn", sensitivePipeline(setSSN("{{ $x := .Payload.After.id }}{{ $x }}")), false},
+		{"if reads broadly", copyTo + "mask the ssn", sensitivePipeline(setSSN("{{ if . }}x{{ end }}")), false},
+		{"unterminated action", copyTo + "mask the ssn", sensitivePipeline(setSSN("{{ .Payload.After.id")), false},
+		{"specific path with a safe function", copyTo + "include the ssn", sensitivePipeline(setSSN(`{{ upper .Payload.After.id }}`)), true},
+		// Item 2: the covered field is the data field the request names.
+		{"exclude on .Metadata.ssn", copyTo + "drop the ssn", sensitivePipeline(excludeFields(".Metadata.ssn")), false},
+		{"exclude on .Key.ssn", copyTo + "drop the ssn", sensitivePipeline(excludeFields(".Key.ssn")), false},
+		{"exclude on .Payload.Before.ssn only", copyTo + "drop the ssn", sensitivePipeline(excludeFields(".Payload.Before.ssn")), false},
+		{"exclude on .Payload.After.ssn_verified", copyTo + "drop the ssn", sensitivePipeline(bothSides("ssn_verified")), false},
+		{"exclude on a prefixed ssn field", copyTo + "drop the ssn", sensitivePipeline(bothSides("old_ssn")), false},
+		{"set on .Metadata.ssn_masked", copyTo + "hide the ssn", sensitivePipeline(setAt("m", ".Metadata.ssn_masked", "***")), false},
+		{"pii cleared by .Metadata.email_flag", "anonymize customer records from postgres to s3", sensitivePipeline(excludeFields(".Metadata.email_flag")), false},
+		{"nested path covers a nested value", copyTo + "drop the ssn", sensitivePipeline(excludeFields(".Payload.After.profile.ssn,.Payload.Before.profile.ssn")), false},
+		{"exclude on .Payload.After only, CDC source", copyTo + "drop the ssn", sensitivePipeline(excludeSSNAfterOnly), false},
+		{"set on After only, CDC source", copyTo + "hide the ssn", sensitivePipeline(setAt("m", ".Payload.After.ssn", "***")), false},
+		{"exclude on both sides, CDC source", copyTo + "drop the ssn", sensitivePipeline(excludeSSN), true},
+		{"exclude of the whole After and Before", copyTo + "drop the ssn", sensitivePipeline(excludeFields(".Payload.After,.Payload.Before")), true},
+		{"exclude of the whole payload", copyTo + "drop the ssn", sensitivePipeline(excludeFields(".Payload")), true},
+		{"set of the whole After is not an exclude", copyTo + "hide the ssn", sensitivePipeline(setAt("m", ".Payload.After", "***")), false},
+		{"snake_case field named by the request only", copyTo + "drop the ssn", sensitivePipeline(bothSides("user_ssn")), false},
+		{"camelCase field named by the request", copyTo + "drop customerEmail", sensitivePipeline(bothSides("customerEmail")), true},
+		{"social_security field covers ssn", copyTo + "drop the ssn", sensitivePipeline(bothSides("social_security")), true},
 		// The widened table, through the whole path.
 		{"passport, no processor", copyTo + "drop the passport numbers", sensitivePipeline(""), false},
-		{"passport, exclude", copyTo + "drop the passport", sensitivePipeline(excludeFields(".Payload.After.passport_number")), true},
-		{"tax id, exclude on taxId", copyTo + "remove the tax id", sensitivePipeline(excludeFields(".Payload.After.taxId")), true},
+		{"passport, exclude", copyTo + "drop the passport", sensitivePipeline(bothSides("passport_number")), true},
+		{"tax id, exclude on taxId", copyTo + "remove the tax id", sensitivePipeline(bothSides("taxId")), true},
 		{"diagnosis, no processor", copyTo + "keep the diagnosis", sensitivePipeline(""), false},
 		// No noun: untouched.
 		{"no noun, no processor", "copy postgres customers to s3", sensitivePipeline(""), true},
@@ -397,6 +543,6 @@ func TestFeedbackFromSemantic_SensitiveIssueSurvivesTheCap(t *testing.T) {
 // A candidate that cannot be parsed has no processor, so it fails closed.
 func TestUncoveredSensitiveNouns_UnparsableCandidate(t *testing.T) {
 	is := is.New(t)
-	is.Equal(uncoveredSensitiveNouns(context.Background(), []string{nounSSN}, ": : not yaml ["), []string{nounSSN})
-	is.Equal(len(uncoveredSensitiveNouns(context.Background(), []string{nounSSN}, sensitivePipeline(excludeSSN))), 0)
+	is.Equal(uncoveredSensitiveNouns(context.Background(), "", []string{nounSSN}, ": : not yaml ["), []string{nounSSN})
+	is.Equal(len(uncoveredSensitiveNouns(context.Background(), "", []string{nounSSN}, sensitivePipeline(excludeSSN))), 0)
 }
