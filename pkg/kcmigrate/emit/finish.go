@@ -194,8 +194,10 @@ func sinkConsumerDefaults(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
 // pgURL assembles the Postgres connection URL from the parts the pg-url kind
 // recorded (see pgURLPart) and writes it to the source's url setting. It
 // writes nothing when no part was recorded, so the required-settings check
-// reports the missing url as kc.setting_required. A secret part is already a
-// ${VAR} reference, so the assembled URL carries no plaintext secret.
+// reports the missing url as kc.setting_required. When a part is a variable
+// (a secret or a config-provider reference), the whole url is one variable
+// (see writeConnectionVariable): a variable is never substituted into one
+// part, and the url carries no plaintext secret.
 //
 // When the only recorded part is search_path (table.include.list translated,
 // no database.* key), no url is written and the required-settings check makes
@@ -205,9 +207,17 @@ func pgURL(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
 	if len(p.pgURL) == 0 {
 		return nil, nil
 	}
-	var parts []string
+	var parts, shape []string
+	var unknown []connPart
 	connection := false // a part other than search_path names the server
 	for _, name := range pgURLParts {
+		if u, ok := p.pgURLVar[name]; ok {
+			// Invariant 6: never substitute a variable into one part.
+			shape = append(shape, name+"={"+u.key+"}")
+			unknown = append(unknown, u)
+			connection = connection || name != pgURLSearchPath
+			continue
+		}
 		if v := p.pgURL[name]; v != "" {
 			q, err := dsnQuote(v)
 			if err != nil {
@@ -220,6 +230,7 @@ func pgURL(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
 				}}, nil
 			}
 			parts = append(parts, name+"="+q)
+			shape = append(shape, name+"="+q)
 			connection = connection || name != pgURLSearchPath
 		}
 	}
@@ -235,7 +246,17 @@ func pgURL(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
 		}
 		return nil, nil
 	}
-	if _, _, err := p.Set(SideSource, "url", strings.Join(parts, " "), "(pg-url)"); err != nil {
+	if len(unknown) > 0 {
+		return p.writeConnectionVariable(connString{
+			side: SideSource, setting: "url", key: "(pg-url)", rule: FinishPGURL,
+			shape: strings.Join(shape, " "), encoding: encodingPGKeyValue, unknown: unknown,
+		})
+	}
+	connStr := strings.Join(parts, " ")
+	if n := p.refuseVariableInPart(SideSource, "url", FinishPGURL, connStr); n != nil {
+		return n, nil
+	}
+	if _, _, err := p.Set(SideSource, "url", connStr, "(pg-url)"); err != nil {
 		return nil, cerrors.Errorf(FinishPGURL+": %w", err)
 	}
 	return nil, nil

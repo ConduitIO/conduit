@@ -290,7 +290,7 @@ func claimedSettings(a rules.Action) []string {
 	case KindMySQLDSN, KindMySQLDatabase:
 		if a.Args["part"] == partTLS {
 			// A refused ssl.mode must not own the dsn: the finisher writes the
-			// dsn with the tls parameter as a variable instead.
+			// dsn as one variable the operator fills in with a tls parameter.
 			return nil
 		}
 		return []string{settingDSN}
@@ -756,6 +756,12 @@ func pgURLPart(p *Plan, d *rules.Decision) error {
 	env := ""
 	if d.Secret || kcmigrate.IsSecretKey(d.KV.Key) || rules.IsReference(value) {
 		value, env = p.secretRef(d)
+		if p.pgURLVar == nil {
+			p.pgURLVar = map[string]connPart{}
+		}
+		p.pgURLVar[part] = connPart{key: d.KV.Key, env: env}
+	} else {
+		delete(p.pgURLVar, part)
 	}
 	p.pgURL[part] = value
 	idx, err := p.sides(SideSource)

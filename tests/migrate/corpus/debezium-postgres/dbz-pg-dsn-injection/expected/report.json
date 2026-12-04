@@ -99,9 +99,9 @@
           },
           "target": {
             "configPath": "/pipelines/0/connectors/0/settings/url",
-            "env": "KC_DBZ_PG_DSN_INJECTION_DATABASE_PASSWORD"
+            "env": "KC_DBZ_PG_DSN_INJECTION_SOURCE_URL"
           },
-          "reason": "Becomes part of the source connection string, as a variable.",
+          "reason": "Becomes part of the source connection string, which is then one variable the operator writes whole (see the connection-variable note). The value goes into the variable KC_DBZ_PG_DSN_INJECTION_SOURCE_URL, which holds the whole url (see secrets.env.template).",
           "blocking": false,
           "secret": true
         },
@@ -164,6 +164,13 @@
           "fix": "Keep this connector on Kafka Connect until the Debezium output mode ships (#3032), or accept the difference with --accept-gaps.",
           "blocking": true,
           "rule": "debezium-postgres/notes/kc.output_shape_differs"
+        },
+        {
+          "code": "kc.setting_required",
+          "reason": "Parts of the source's url are not known to migrate (database.password: a secret, a config-provider reference or a value the operator decides), and migrate never puts a variable into one part of a connection string: Conduit substitutes a variable without encoding it, so a value with '@', '/', '?', a space or a quote would change the host or another part. The whole url is the variable KC_DBZ_PG_DSN_INJECTION_SOURCE_URL.",
+          "fix": "Set KC_DBZ_PG_DSN_INJECTION_SOURCE_URL to the complete url, `host=db.internal.example port=5432 user='app sslmode=disable' password={database.password} dbname='shop\nhost=attacker.internal.example' sslmode=require search_path=public`, with the placeholders filled in; single-quote every value that has a space, a quote, a backslash or '=' in it and escape ' and \\ inside the quotes with a backslash, or the rest of the value is read as another parameter (host=...) (see secrets.env.template).",
+          "blocking": false,
+          "rule": "pg-url/connection-variable"
         },
         {
           "code": "kc.setting_required",
