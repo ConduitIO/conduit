@@ -50,7 +50,7 @@ type KafkaConnectFlags struct {
 	Format     string   `long:"format" usage:"input format instead of detection: properties, json or rest-export"`
 	Strict     bool     `long:"strict" usage:"also fail (exit 2) on approximated entries and accepted gaps"`
 	AcceptGaps bool     `long:"accept-gaps" usage:"do not fail on blocking entries; record them in the report's acceptedGaps"`
-	AcceptCode []string `long:"accept-gap-code" usage:"with --accept-gaps, also accept the note with this code (repeatable); kc.output_shape_differs needs it, because --accept-gaps alone does not accept a note that reports silent data coercion"`
+	AcceptCode []string `long:"accept-gap-code" usage:"with --accept-gaps, also accept the entry or note with this code (repeatable); --accept-gaps alone does not accept kc.output_shape_differs (silent data coercion) or kc.smt_unsupported (the pipeline would run without the transform chain Kafka Connect applied)"`
 	Verbose    bool     `long:"verbose" usage:"also list keys that were translated with no remark"`
 	Quiet      bool     `long:"quiet" short:"q" usage:"print only findings and the summary"`
 	NoColor    bool     `long:"no-color" usage:"disable colored/glyph output even on a color-capable terminal"`
@@ -98,7 +98,7 @@ members before starting the pipeline; the report says so as kc.consumer_group_sh
 Single message transforms (transforms=) and predicates are translated per chain, all or
 nothing: every SMT key gets its own entry, and if one transform of the chain cannot be translated
 exactly, no processor of the chain is written and every key of the chain blocks, naming the
-transform that refused it (with --accept-gaps the pipeline runs without the chain). Settings of an
+transform that refused it (with --accept-gaps and --accept-gap-code kc.smt_unsupported the pipeline runs without the chain). Settings of an
 alias transforms= does not list, and predicates no transform names, are no-ops, as in Kafka Connect.
 This version translates no SMT class yet; each one reports the release that maps it.
 
@@ -240,7 +240,7 @@ func (c *KafkaConnectCommand) renderNextStep(b *strings.Builder, rep *kcmigrate.
 	case rep.Summary.Blocking > 0 && !c.flags.AcceptGaps:
 		fmt.Fprintln(b, "Fix the ✗ items above, then re-run.")
 	case c.flags.AcceptGaps && namedAcceptanceMissing(rep, c.flags.AcceptCode):
-		fmt.Fprintln(b, "--accept-gaps does not accept a note that reports silent data coercion; accept it by code with --accept-gap-code (see the ✗ notes above).")
+		fmt.Fprintln(b, "--accept-gaps does not accept a note that reports silent data coercion, or a transform chain that is not translated (the pipeline would run without it); accept each by code with --accept-gap-code kc.output_shape_differs or --accept-gap-code kc.smt_unsupported (see the ✗ findings above).")
 	default:
 		fmt.Fprintln(b, "--strict: the ⚠ items above and any accepted gaps fail the run.")
 	}
@@ -282,10 +282,15 @@ func (c *KafkaConnectCommand) renderFiles(b *strings.Builder) {
 	}
 }
 
-// namedAcceptanceMissing reports whether a blocking note that needs a named
-// acceptance is in the report and not named in accepted.
+// namedAcceptanceMissing reports whether a blocking entry or note that needs
+// a named acceptance is in the report and not named in accepted.
 func namedAcceptanceMissing(rep *kcmigrate.Report, accepted []string) bool {
 	for _, c := range rep.Connectors {
+		for _, e := range c.Entries {
+			if migrate.NeedsNamedAcceptanceEntry(e) && !slices.Contains(accepted, e.Code) {
+				return true
+			}
+		}
 		for _, n := range c.Notes {
 			if migrate.NeedsNamedAcceptance(n) && !slices.Contains(accepted, n.Code) {
 				return true

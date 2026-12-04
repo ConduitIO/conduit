@@ -15,6 +15,7 @@
 package smt
 
 import (
+	"slices"
 	"sort"
 	"strings"
 
@@ -263,9 +264,27 @@ func (d *Data) refusal(base string) Refusal {
 	return d.unknown
 }
 
+// RefusalCodes returns every code the chain pass writes on an entry of a
+// transforms or predicates key. A refusal that carries any other code is a
+// bug: the run fails instead of reporting it. Package migrate lists the
+// codes that --accept-gaps alone does not accept (migrate.NamedAcceptanceCodes)
+// and tests that every code here is in that list, or is one of the two that
+// only ever appear in a chain whose transforms entry already carries one of
+// them, so a code added here cannot be accepted by default by accident.
+func RefusalCodes() []string {
+	return []string{
+		kcmigrate.CodeSMTUnsupported.Reason(),
+		kcmigrate.CodeKeyUnknown.Reason(),
+		kcmigrate.CodeTargetCapabilityMissing.Reason(),
+	}
+}
+
 func (r Refusal) validate() error {
 	if r.Reason == "" || r.Fix == "" || !strings.HasPrefix(r.Code, "kc.") {
 		return cerrors.New("a refusal needs a kc.* code, a reason and a fix")
+	}
+	if !slices.Contains(RefusalCodes(), r.Code) {
+		return cerrors.Errorf("code %q is not in smt.RefusalCodes; add it there, and to migrate.NamedAcceptanceCodes if accepting it changes data", r.Code)
 	}
 	if _, ok := conduiterr.LookupCode(r.Code); !ok {
 		return cerrors.Errorf("code %q is not registered", r.Code)

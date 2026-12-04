@@ -460,7 +460,9 @@ will not make v0.23 moves on to v0.24 in the same way.
       ReplaceField exclude/rename, ExtractField, HoistField, InsertField static/topic, ValueToKey,
       Flatten and ExtractNewRecordState. `pkg/kcmigrate/smt` has the framework and the oracle;
       `Registry.Transforms` is still empty, so every SMT falls through to the placeholder outcome.
-      Each translator ships only if it passes the oracle
+      Each translator ships only if it passes the oracle. Prerequisite A-2 (drift check 2026-12-03, A5 and
+      A11): a refused chain is blocking under `--accept-gaps` alone and needs
+      `--accept-gap-code kc.smt_unsupported`; named acceptance now covers entries as well as notes
 - [ ] _Moved from v0.22._ **Rest of the Kafka Connect SMT pack**: Cast, TimestampConverter,
       TimezoneConverter, ExtractChangedRecordState, EventRouter, PartitionRouting,
       DropHeaders/InsertHeader/HeaderFrom, ReplaceField include, and the schema-carrying sides

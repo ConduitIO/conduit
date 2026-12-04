@@ -1,0 +1,31 @@
+schemaVersion: 1
+id: dbz-pg-smt-refused-accept-gaps
+family: debezium-postgres
+description: >-
+  A Debezium Postgres connector whose ReplaceField exclude is not translated,
+  run with --accept-gaps alone. The excluded column is one Kafka Connect
+  removed; running the pipeline without the chain would deliver it. The chain
+  is refused as a whole, kc.smt_unsupported needs --accept-gap-code, so the run
+  exits 2 and the pipeline is written stopped. The connector's other blocking
+  entry (topic.prefix) is accepted by --accept-gaps alone.
+provenance:
+  source: synthetic
+  ref: written for the named acceptance of SMT refusals (design 20261110-kafka-connect-smt-pack.md, A5 and A11)
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {debezium: "3.7.0.Final", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json, --accept-gaps]}
+expect:
+  exitCode: 2
+  notes: [kc.output_shape_differs]
+  entries:
+    - {key: transforms, status: unsupported, blocking: true, code: kc.smt_unsupported}
+    - {key: transforms.dropSsn.type, status: unsupported, blocking: true, code: kc.smt_unsupported}
+    - {key: transforms.dropSsn.exclude, status: unsupported, blocking: true, code: kc.smt_unsupported}
+covers:
+  - class: io.debezium.connector.postgresql.PostgresConnector
+    keys: [database.hostname, table.include.list, topic.prefix]
+emits:
+  - {plugin: builtin:postgres, role: source}
+  - {plugin: builtin:kafka, role: destination}
+run: {tier: offline}

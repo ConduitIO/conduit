@@ -64,6 +64,8 @@ var (
 	CodeKeyConflict = conduiterr.Register("kc.key_conflict", codes.InvalidArgument)
 	// CodeSMTUnsupported: a single message transform or predicate outside the
 	// subset migrate translates exactly. Blocking: transforms change data.
+	// --accept-gaps alone does not accept it, because the pipeline would run
+	// without the chain; it needs --accept-gap-code kc.smt_unsupported.
 	CodeSMTUnsupported = conduiterr.Register("kc.smt_unsupported", codes.InvalidArgument)
 	// CodeConverterUnsupported: a converter with no Conduit equivalent in
 	// this version. Blocking: the wire format would differ.
