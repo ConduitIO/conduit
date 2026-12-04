@@ -170,9 +170,9 @@ captured under the old prompt.
   without the flag; that false positive is intended. A generic category (sensitive information,
   personal info, PII, confidential data, cardholder data, PCI data) names no field and always fails
   unless the flag is passed; the error asks the user to name the fields, and its suggested fix is a
-  `field.exclude` on both the After and Before side, the form the capability judge also accepts. `--json` reports `sensitiveNouns` and
-  `sensitivePassthrough` on success and the coded error on failure. Non-English and homoglyph input
-  is tracked in #3603.
+  `field.exclude` on both the After and Before side, the form the capability judge also accepts.
+  `--json` reports `sensitiveNouns` and `sensitivePassthrough` on success and the coded error on
+  failure. Non-English and homoglyph input is tracked in #3603.
 - **The capability table knows `flatten`, `field.hoist`, a field copy (`field.set` with `from`) and
   the standalone `ai.embed`.** `debezium.encode` is not in the table: it is not registered as a
   built-in processor in this tree, and a capability the binary cannot satisfy would be permanently
