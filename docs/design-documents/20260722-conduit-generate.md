@@ -722,7 +722,11 @@ records stay unprotected). A generic category is detected structurally: a qualif
 confidential, protected, identifying, identifiable, regulated, contact, secret, restricted) within three
 words before a head (data, info, information, details, fields, columns, attributes, records, values), or
 "PII" and "PCI data", or a class verb such as "anonymize" with no field named. "customer records",
-"order details" and "user data" have no qualifier and do not match. A generic category names no
+"order details" and "user data" have no qualifier and do not match. A pronoun head (anything, everything,
+all, whatever, stuff, "the sensitive ones") counts with a qualifier before it, or after it within three
+words ("remove anything sensitive"). Ambiguous bare words are sensitive only in compounds: mobile number or
+phone, health data/record/info/condition/history/insurance, pin code or number, sin number, fingerprint
+data. "mobile app events", "health check results", "pin the version" and "sin(x)" are ordinary. A generic category names no
 field, so no processor can be shown to cover it: it always fails closed, and only
 `--allow-sensitive-passthrough` waives it. The error asks the user to name the fields. The suggested fix
 is one form the capability judge also accepts: `field.exclude` on `.Payload.After.<f>` and
