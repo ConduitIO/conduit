@@ -18,12 +18,14 @@ One capture run, against one fixture database (`pg/*.sql`), produces three kinds
 | --- | --- | --- |
 | `fixtures/debezium-postgres.json` | every message real Debezium Postgres 3.7.0.Final wrote to a real Kafka 4.2.0 broker, with the worker's JsonConverter at `schemas.enable=true`, `replace.null.with.default=false`: key and value with their Connect schemas | `java/Consume.java` |
 | `fixtures/debezium-postgres-default-converter.json` | the same changes from a second connector whose converters keep their defaults (`replace.null.with.default=true`): the column default is on the wire in place of a NULL | `java/Consume.java` |
-| `fixtures/conduit-postgres.json`, `fixtures/conduit-schemas.json` | every OpenCDC record Conduit's built-in Postgres source (connector v0.21.0, built from this checkout) produced for the same snapshot and changes, and every schema it registered | `cmd/normalize`, `cmd/registry` |
+| `fixtures/conduit-postgres.json`, `fixtures/conduit-schemas.json` | every OpenCDC record Conduit's built-in Postgres source (connector at the version `go.mod` pins, built from this checkout) produced for the same snapshot and changes, and every schema it registered | `cmd/normalize`, `cmd/registry` |
 | `goldens/<suite>.json` | the output of the Kafka Connect 4.2.0 and Debezium 3.7.0.Final SMT classes for each chain in `cases/<suite>.json`, over hand-written records and over the Debezium messages above | `java/Oracle.java` |
 
 `fixtures/` are the inputs of a translator case, `goldens/` the expected output. Both are
 committed. `goldens/provenance.json` names the image digests and the Conduit connector versions they
-came from: a connector bump changes what the fixtures hold, so it needs a re-capture.
+came from: a connector bump changes what the fixtures hold, so it needs a re-capture. `TestProvenanceMatchesGoMod`
+(offline, in the `test` job) fails when the versions here differ from `go.mod`, and `TestProvenanceMatchesCapturePins`
+when the digests or versions differ from the pins in `capture.sh`.
 
 Only what differs on every capture is normalized when the fixtures are written: Debezium's
 `ts_ms`/`ts_us`/`ts_ns`, `lsn`, `txId`, `xmin` and `sequence`, the Kafka record timestamp, the
@@ -101,11 +103,11 @@ otherwise it is blocking with that fix, the same pattern as the per-SMT option. 
 converter always uses `false`; that is its stated configuration, not a default.
 
 **The jsonb fixture matches.** Debezium writes jsonb as a string holding the JSON text; Conduit's
-connector v0.21.0 writes a string too (its Avro schema carries `connect.name`
+connector v0.24.1 writes a string too (its Avro schema carries `connect.name`
 `io.debezium.data.Json`, as Debezium's does). With `Options.JSONFields` both parse to the same value for
 `items.attrs` and `strict.attrs` in every captured change (`TestReplay_NativeSourceEqualsUnwrap`).
 
-**Conduit's Postgres source, connector v0.21.0.** Re-checked against the version in `go.mod`; each
+**Conduit's Postgres source, connector v0.24.1.** Re-captured 2026-12-03 at the version in `go.mod` (v0.21.0 to v0.24.1 changed no committed fixture byte); each
 line is why the fixture database is split the way it is.
 
 - Nullable columns, jsonb, `numeric` and `timestamptz` now carry Avro schemas (`["null", T]`), so
