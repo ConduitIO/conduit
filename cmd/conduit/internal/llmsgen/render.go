@@ -233,6 +233,15 @@ func renderLLMSTxt(d generatedData) string {
 		"`conduit_pipeline_recoveries_total{pipeline_name,cause}` counts recoveries. A rising `nack_no_progress` count means a record the destination rejects " +
 		"and the default dead-letter queue does not take. `pipelines.error-recovery.max-same-record-retries` (default `-1`, off; the default will change to `10` " +
 		"in a future release) degrades the pipeline with `pipeline.record_recovery_exhausted` after that many such recoveries of one source; nothing is acked or dropped.\n")
+	b.WriteString("- [Debezium-compatible output](https://github.com/ConduitIO/conduit/blob/main/docs/operations/debezium-compatible-output.md): " +
+		"the built-in Postgres source with `debezium.enabled`, a last `debezium.encode` processor and the Kafka destination write Debezium's topics, keys, envelope, " +
+		"Schema Registry subjects and tombstones (compat `2.6` and `3.5`, Avro or JSON). The pipeline is checked when it starts " +
+		"(`debezium.encode_not_last`, `debezium.encode_destination_unsupported`, `debezium.dlq_not_halting`, `debezium.encode_missing`, " +
+		"`debezium.standalone_before_encode`, and the others in " +
+		"[docs/operations/debezium-output-start-checks.md](https://github.com/ConduitIO/conduit/blob/main/docs/operations/debezium-output-start-checks.md)). " +
+		"Not built yet: the snapshot (6c), the `<prefix>.message` events and truncate from the source, and the migrate rules (9). " +
+		"In Debezium mode the source fails with `debezium.logical_message_unsupported` on a logical decoding message and the pipeline retries in `Recovering` while the replication slot holds WAL on the database server (watch `pg_replication_slots` with `pg_wal_lsn_diff`; the disk can fill); setting `debezium.skipLogicalMessages` and restarting (a YAML-provisioned pipeline: restart Conduit; an API pipeline: stop, `PUT` the full connector config with `plugin`, start) skips (and loses) the message. " +
+		"`acks: all` and a Confluent registry are enforced at run time (`KAFKA_ACKS_REQUIRED`, `debezium.registry_not_confluent`), not at start.\n")
 	b.WriteString("- [File access](https://github.com/ConduitIO/conduit/blob/main/docs/operations/file-access.md): " +
 		"the `file` connector and `custom.javascript` (`script.path`, `require()`) are confined to the operator's " +
 		"`connectors.file.allowed-dirs` and `processors.javascript.allowed-dirs` (`config.path_not_allowed`).\n")
