@@ -132,12 +132,27 @@ var sensitiveNounTable = []struct {
 	{nounPII, "pii, personal data, personal information, personal info, personal detail, personally identifiable, pci, pci data, cardholder data, cardholder information, cardholder, sensitive information, sensitive info, confidential information, confidential info, sensitive data, sensitive field, sensitive column, confidential data, confidential field, confidential column"},
 }
 
+// canonicalWord folds the abbreviations of "number" ("no", "num", "nbr", and
+// "#" via sensitiveWords) into it, so "card no", "card #" and "account num"
+// are the phrases "card number" and "account number".
+func canonicalWord(w string) string {
+	switch w {
+	case "no", "num", "nbr":
+		return "number"
+	}
+	return w
+}
+
 // sensitivePhrases is sensitiveNounTable flattened for matching.
 var sensitivePhrases = func() []sensitivePhrase {
 	var out []sensitivePhrase
 	for _, e := range sensitiveNounTable {
 		for _, p := range strings.Split(e.phrases, ",") {
-			out = append(out, sensitivePhrase{noun: e.noun, words: strings.Fields(p)})
+			words := strings.Fields(p)
+			for i := range words {
+				words[i] = canonicalWord(words[i])
+			}
+			out = append(out, sensitivePhrase{noun: e.noun, words: words})
 		}
 	}
 	return out
@@ -182,6 +197,13 @@ func mentionedSensitiveNouns(text string) []string {
 			}
 		}
 	}
+	// Structural generic category: a qualifier within genericWindow words
+	// before a head ("private data", "contact details", "identifying
+	// information") names a class of fields, not a field. This replaces
+	// listing the phrases one by one.
+	if isGenericCategory(words) {
+		add(nounPII)
+	}
 	// A class-level verb with no field named ("anonymize the records")
 	// protects an unnamed set of fields: the generic category.
 	if len(out) == 0 && standaloneCue(promptWordsWithBreaks(text), classLevelVerbs) {
@@ -193,6 +215,43 @@ func mentionedSensitiveNouns(text string) []string {
 // ssHash matches the shorthand "SS#".
 var ssHash = regexp.MustCompile(`(?i)\bss\s*#`)
 
+// genericQualifiers and genericHeads (singular forms, as sensitiveWords
+// produces them) make a generic category when a qualifier stands within
+// genericWindow words before a head. "customer-identifying" is covered by
+// "identifying". An ordinary request ("customer records", "order details",
+// "user data") has no qualifier and does not match.
+var (
+	genericQualifiers = map[string]bool{
+		"private": true, "personal": true, "sensitive": true, "confidential": true, "protected": true,
+		"identifying": true, "identifiable": true, "regulated": true, "contact": true, "secret": true, "restricted": true,
+	}
+	genericHeads = map[string]bool{
+		"data": true, "info": true, "information": true, "detail": true, "field": true,
+		"column": true, "attribute": true, "record": true, "value": true,
+	}
+)
+
+// genericWindow is how many words may sit between a qualifier and its head,
+// counting the qualifier itself: the qualifier is within 3 words before.
+const genericWindow = 3
+
+// isGenericCategory reports whether words (from sensitiveWords) contain a
+// qualifier within genericWindow words before a head, without crossing a
+// clause break.
+func isGenericCategory(words []string) bool {
+	for i, w := range words {
+		if !genericHeads[w] {
+			continue
+		}
+		for j := i - 1; j >= 0 && j >= i-genericWindow && words[j] != wordBreak; j-- {
+			if genericQualifiers[words[j]] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // dottedAcronym matches a spelled-out acronym: "D.O.B.", "S.S.N", "S-S-N".
 var dottedAcronym = regexp.MustCompile(`(?i)\b(?:[a-z][.\-]){2,}[a-z]\b`)
 
@@ -202,6 +261,7 @@ var dottedAcronym = regexp.MustCompile(`(?i)\b(?:[a-z][.\-]){2,}[a-z]\b`)
 // apostrophes separate words, and any other punctuation is a wordBreak.
 func sensitiveWords(text string) []string {
 	text = ssHash.ReplaceAllString(text, "ssn")
+	text = strings.ReplaceAll(text, "#", " number ")
 	text = dottedAcronym.ReplaceAllStringFunc(text, func(m string) string {
 		return strings.NewReplacer(".", "", "-", "").Replace(m)
 	})
@@ -212,7 +272,7 @@ func sensitiveWords(text string) []string {
 			return
 		}
 		for _, w := range splitIdentifier(raw) {
-			out = append(out, singular(w))
+			out = append(out, canonicalWord(singular(w)))
 		}
 		raw = raw[:0]
 	}

@@ -642,3 +642,103 @@ func TestGenerate_MaskRequestWithFieldSetFailsTheJudge(t *testing.T) {
 	is.True(err != nil)
 	is.True(!strings.Contains(suggestedSensitiveFix("mask the ssn", []string{nounSSN}), "field.set"))
 }
+
+// Generic categories are detected structurally: a qualifier within three words
+// before a head. One table covers the full cross product, the reviewer's
+// phrases, the number-suffix forms, the window edge and ordinary requests that
+// must not trip it.
+func TestGenericCategory_Structural(t *testing.T) {
+	qualifiers := []string{
+		"private", "personal", "sensitive", "confidential", "protected", "identifying", "identifiable",
+		"regulated", "contact", "customer-identifying", "secret", "restricted",
+	}
+	heads := []string{"data", "info", "information", "details", "fields", "columns", "attributes", "records", "values"}
+
+	type row struct {
+		prompt string
+		want   []string
+	}
+	var rows []row
+	for _, q := range qualifiers {
+		for _, h := range heads {
+			rows = append(rows, row{"copy postgres customers to s3 including the " + q + " " + h, nil}) // want filled below
+		}
+	}
+	for i := range rows {
+		rows[i].want = []string{nounPII}
+	}
+	// "secret" is also a noun on its own.
+	for i := range rows {
+		if strings.Contains(rows[i].prompt, " secret ") {
+			rows[i].want = []string{nounSecret, nounPII}
+		}
+	}
+	rows = append(rows,
+		// The reviewer's phrases.
+		row{"include the private data", []string{nounPII}},
+		row{"include the contact details", []string{nounPII}},
+		row{"include the contact info", []string{nounPII}},
+		row{"include the protected data", []string{nounPII}},
+		row{"include the identifying information", []string{nounPII}},
+		row{"include the card #", []string{nounCard}},
+		// Number-suffix forms for nouns already in the table.
+		row{"include the card no", []string{nounCard}},
+		row{"include the card num", []string{nounCard}},
+		row{"include the ssn #", []string{nounSSN}},
+		row{"include the account no", []string{nounAccount}},
+		row{"include the account #", []string{nounAccount}},
+		row{"include the account num", []string{nounAccount}},
+		row{"include the routing #", []string{nounRouting}},
+		row{"include the passport no", []string{nounPassport}},
+		// The window: up to two words between, not three.
+		row{"include the sensitive customer data", []string{nounPII}},
+		row{"include the sensitive and other data", []string{nounPII}},
+		row{"include the sensitive and also other data", nil},
+		row{"keep sensitive. copy the data", nil}, // a sentence break ends the window
+		// Ordinary requests do not trip it.
+		row{"copy the customer records", nil},
+		row{"copy the order details", nil},
+		row{"copy the user data", nil},
+		row{"copy the customer records and order details to s3", nil},
+		row{"copy the product values and the order attributes", nil},
+		row{"read the log records from kafka", nil},
+		row{"contact the team about the data", nil},
+	)
+	for _, tc := range rows {
+		if got := mentionedSensitiveNouns(tc.prompt); !slices.Equal(got, tc.want) {
+			t.Errorf("mentionedSensitiveNouns(%q) = %v, want %v", tc.prompt, got, tc.want)
+		}
+	}
+
+	// The reviewer's phrases fail closed end to end, with or without a
+	// processor, and are waived only by the opt-in.
+	for _, phrase := range []string{"private data", "contact details", "contact info", "protected data", "identifying information"} {
+		for _, procs := range []string{"", excludeSSN, bothSides("ssn", "email")} {
+			is := is.New(t)
+			prompt := "copy postgres customers to s3 including the " + phrase
+			_, err := Generate(context.Background(), Input{
+				Prompt: prompt, MaxAttempts: 1,
+				Provider: &fakeProvider{replies: []string{sensitivePipeline(procs)}},
+			})
+			ce, ok := conduiterr.Get(err)
+			is.True(ok)
+			is.Equal(ce.Code, CodeSensitiveIntentUnverified)
+			is.True(strings.Contains(ce.Suggestion, "name the fields"))
+
+			_, err = Generate(context.Background(), Input{
+				Prompt: prompt, MaxAttempts: 1, AllowSensitivePassthrough: true,
+				Provider: &fakeProvider{replies: []string{sensitivePipeline(procs)}},
+			})
+			is.NoErr(err)
+		}
+	}
+	// "card #" is the card field: covered by an exclude of it, on both sides.
+	is := is.New(t)
+	_, err := Generate(context.Background(), Input{
+		Prompt: "copy postgres customers to s3 including the card #", MaxAttempts: 1,
+		Provider: &fakeProvider{replies: []string{sensitivePipeline("")}},
+	})
+	ce, ok := conduiterr.Get(err)
+	is.True(ok)
+	is.Equal(ce.Code, CodeSensitiveIntentUnverified)
+}
