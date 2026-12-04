@@ -573,7 +573,7 @@ Supervisor metrics on their own port, names fixed:
 - Also: `conduit_ha_waiting_for_termination` (0 or 1) with an alert after 5 minutes, and `conduit_ha_child_unhealthy_kills_total`.
 - Alerts: no leader for more than two lease durations; lease transitions above N per hour (flapping); a fence bump over 10 s;
   any `fence_watch_kills`; the pod label out of agreement with the Lease holder.
-- Runbooks under `docs/operations/` (symptom, diagnosis, remediation): no leader, flapping, fence refused writes, how to
+- Runbooks under `docs/operations/` (symptom, diagnosis, remediation), including **never force-delete a Conduit HA pod and never delete its Node object to speed a failover**: no leader, flapping, fence refused writes, how to
   turn HA off, Postgres down during failover.
 - The engine's existing `/readyz` and `conduit_pipeline_*` metrics are unchanged and still describe the leader.
 
