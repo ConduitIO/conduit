@@ -15,9 +15,14 @@
 package emit
 
 import (
+	"net"
+	"net/url"
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
+
+	"github.com/go-sql-driver/mysql"
 
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/kcmigrate"
@@ -31,24 +36,24 @@ import (
 // source sets to the topic name; only the postgres destination has a table
 // template.
 const (
-	// KindJDBCURL records the parts of connection.url (host, port, database,
+	// KindSinkURL records the parts of connection.url (host, port, database,
 	// user, password, the TLS decision) and selects the destination plugin.
-	KindJDBCURL = "jdbc-url"
-	// KindJDBCLogin records connection.user or connection.password.
+	KindSinkURL = "jdbc-sink-url"
+	// KindSinkLogin records connection.user or connection.password.
 	// Argument: part (user or password).
-	KindJDBCLogin = "jdbc-login"
-	// KindJDBCDialect checks dialect.name against the scheme of
+	KindSinkLogin = "jdbc-sink-login"
+	// KindSinkDialect checks dialect.name against the scheme of
 	// connection.url. Argument: dialect (postgres or mysql).
-	KindJDBCDialect = "jdbc-dialect"
-	// KindJDBCTable translates table.name.format into the postgres
+	KindSinkDialect = "jdbc-sink-dialect"
+	// KindSinkTable translates table.name.format into the postgres
 	// destination's table template, only when that writes the table Kafka
-	// Connect wrote (jdbcTable).
-	KindJDBCTable = "jdbc-table"
-	// KindJDBCPKMode refines pk.mode=record_key per destination.
-	KindJDBCPKMode = "jdbc-pk-mode"
-	// KindJDBCInsertMode decides insert.mode=upsert, which needs
+	// Connect wrote (sinkTable).
+	KindSinkTable = "jdbc-sink-table"
+	// KindSinkPKMode refines pk.mode=record_key per destination.
+	KindSinkPKMode = "jdbc-sink-pk-mode"
+	// KindSinkInsertMode decides insert.mode=upsert, which needs
 	// pk.mode=record_key.
-	KindJDBCInsertMode = "jdbc-insert-mode"
+	KindSinkInsertMode = "jdbc-sink-insert-mode"
 
 	// FinishJDBCSink assembles the destination's connection setting and
 	// writes the connector-level notes of the family.
@@ -57,105 +62,179 @@ const (
 
 // Destination plugins of the JDBC sink and the dialects that select them.
 const (
-	jdbcPostgresPlugin = "builtin:postgres"
-	jdbcMySQLPlugin    = "mysql"
-	dialectPostgres    = "postgres"
-	dialectMySQL       = "mysql"
-	settingURL         = "url"
-	sslModeParam       = "sslmode"
+	sinkPartDatabase    = "database"
+	sinkPostgresPlugin  = "builtin:postgres"
+	sinkMySQLPlugin     = "mysql"
+	sinkDialectPostgres = "postgres"
+	sinkDialectMySQL    = "mysql"
+	sinkSettingURL      = "url"
+	sinkSSLModeParam    = "sslmode"
 )
 
-// jdbcPart is one recorded connection part and the key that set it.
-type jdbcPart struct {
-	value string // as written into the setting: a ${VAR} for a secret
+// sinkPart is one recorded connection part and the key that set it.
+type sinkPart struct {
+	value string // a validated literal, or a placeholder (phSink*) when env is set
 	raw   string // compared only, never written
 	key   string
+	env   string // the variable that stands for the value, "" for a literal
 }
 
-type jdbcState struct {
-	parts map[string]jdbcPart
-	// conflict is set when two keys gave one credential two values. No
-	// connection setting is written then: which value Kafka Connect uses is
-	// not verified, and --accept-gaps must not run a pipeline that guessed.
-	conflict bool
+type sinkState struct {
+	parts map[string]sinkPart
+	// withheld is set when a credential-derived part was refused or two keys
+	// gave one credential two values. No connection setting is written then:
+	// which value Kafka Connect uses is not verified, and --accept-gaps must
+	// not run a pipeline that guessed or that carries a refused value.
+	withheld bool
+	tlsEnv   string // the variable of a mysql dsn's tls parameter
 }
 
-func (p *Plan) jdbcState() *jdbcState {
-	if p.jdbc == nil {
-		p.jdbc = &jdbcState{parts: map[string]jdbcPart{}}
+func (p *Plan) sinkConnState() *sinkState {
+	if p.sinkConn == nil {
+		p.sinkConn = &sinkState{parts: map[string]sinkPart{}}
 	}
-	return p.jdbc
+	return p.sinkConn
 }
 
-// jdbcDialectOf returns the destination dialect connection.url selects, ""
+// sinkDialectOf returns the destination dialect connection.url selects, ""
 // when the key is absent or names another database. It reads the config, so
 // a key that is applied before connection.url sees the same answer.
-func (p *Plan) jdbcDialectOf() string {
-	return jdbcDialectOfURL(p.config["connection.url"])
+func (p *Plan) sinkDialectOf() string {
+	return sinkDialectOfURL(p.config["connection.url"])
 }
 
-func jdbcDialectOfURL(u string) string {
+func sinkDialectOfURL(u string) string {
 	lower := strings.ToLower(strings.TrimSpace(u))
 	switch {
 	case strings.HasPrefix(lower, "jdbc:postgresql://"):
-		return dialectPostgres
+		return sinkDialectPostgres
 	case strings.HasPrefix(lower, "jdbc:mysql://"):
-		return dialectMySQL
+		return sinkDialectMySQL
 	}
 	return ""
 }
 
-func jdbcPluginOf(dialect string) string {
-	if dialect == dialectMySQL {
-		return jdbcMySQLPlugin
+func sinkPluginOf(dialect string) string {
+	if dialect == sinkDialectMySQL {
+		return sinkMySQLPlugin
 	}
-	return jdbcPostgresPlugin
+	return sinkPostgresPlugin
 }
 
-func jdbcSettingOf(dialect string) string {
-	if dialect == dialectMySQL {
+func sinkSettingOf(dialect string) string {
+	if dialect == sinkDialectMySQL {
 		return settingDSN
 	}
-	return settingURL
+	return sinkSettingURL
 }
 
 var (
-	jdbcHost = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
-	jdbcName = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
-	jdbcUser = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
-	// jdbcParamName is a JDBC URL parameter name that is safe to repeat in a
+	sinkHost = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
+	sinkName = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+	sinkUser = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+	// sinkParamName is a JDBC URL parameter name that is safe to repeat in a
 	// report. A value is never repeated.
-	jdbcParamName = regexp.MustCompile(`^[A-Za-z0-9_.]{1,64}$`)
-	jdbcTableLit  = regexp.MustCompile(`^[A-Za-z0-9_-]*$`)
-	jdbcPGSSLMode = []string{"disable", "allow", "prefer", "require", "verify-ca", "verify-full"}
+	sinkParamName = regexp.MustCompile(`^[A-Za-z0-9_.]{1,64}$`)
+	sinkTableLit  = regexp.MustCompile(`^[A-Za-z0-9_-]*$`)
+	sinkPGSSLMode = []string{"disable", "allow", "prefer", "require", "verify-ca", "verify-full"}
 )
 
 const (
-	jdbcDotFix = `Add a field.set processor to the destination that sets .Metadata."opencdc.collection" to the bare table name, or create a table whose name contains the dots, then re-run.`
+	sinkDotFix = `Add a field.set processor to the destination that sets .Metadata."opencdc.collection" to the bare table name, or create a table whose name contains the dots, then re-run.`
 )
 
-// jdbcRefuse turns d into a blocking, unsupported entry and records nothing.
-func jdbcRefuse(d *rules.Decision, reason, fix string) {
+// Placeholders for variables inside an assembled url or dsn. net/url and
+// go-sql-driver escape what they are given, and a ${VAR} would be escaped into
+// something Conduit no longer substitutes, so a variable is written as a
+// letters-only placeholder and replaced with ${VAR} after the string is built.
+// Literal parts that contain "KCMIGRATE" are refused.
+const (
+	phSinkUser     = "KCMIGRATESINKPHUSER"
+	phSinkPassword = "KCMIGRATESINKPHPASSWORD" //nolint:gosec // a placeholder name, not a credential
+	phSinkTLS      = "KCMIGRATESINKPHTLS"
+	phSinkPrefix   = "KCMIGRATE"
+
+	sinkTrue  = "true"
+	sinkFalse = "false"
+)
+
+// RefuseSinkConnectionPart is the one check every credential-derived part of
+// a JDBC sink connection string passes before it is written, for both
+// destinations and wherever the value came from: connection.user,
+// connection.password, or a user, password, host, port or database taken from
+// connection.url (after its query parameters were percent-decoded, so a user
+// a%40evil.example:5432%2Fx is seen as what it decodes to). part is host,
+// port, database, user or password. It returns the reason the value cannot be
+// written, or "".
+//
+// A value is refused when it is empty (a password may be), has whitespace,
+// control or non-printable characters, has any of @ : / ? # % ; (the
+// delimiters of a connection string; a % left after decoding is a double
+// encoding), or, for anything but a password, has any of $ { } \ ' " or a
+// backtick, or the reserved placeholder prefix. The strings are then built
+// with net/url and the mysql Config, never by concatenation: this check is
+// the second line, not the only one. A sibling, RefuseConnectionPart, exists
+// on the JDBC source branch; consolidate the two after both land.
+func RefuseSinkConnectionPart(part, value string) string {
+	if value == "" {
+		if part == partPassword {
+			return ""
+		}
+		return part + " is empty"
+	}
+	for _, r := range value {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || !unicode.IsPrint(r) {
+			return part + " has whitespace or a control character"
+		}
+	}
+	if strings.ContainsAny(value, "@:/?#%;") {
+		return part + " has a character (one of @ : / ? # % ;) that ends a part of a connection string"
+	}
+	if part == partPassword {
+		return ""
+	}
+	if strings.ContainsAny(value, "${}\\'\"`") {
+		return part + " has a character (one of $ { } \\ ' \" `) that is not written into a connection string"
+	}
+	if strings.Contains(value, phSinkPrefix) {
+		return part + " contains a reserved placeholder"
+	}
+	return ""
+}
+
+// sinkRefuseCredential blocks d for a credential-derived part the central
+// check refused, and withholds the connection setting.
+func sinkRefuseCredential(p *Plan, d *rules.Decision, source, part, reason string) {
+	p.sinkConnState().withheld = true
+	sinkRefuse(d, source+": "+reason+". The value is not written into the destination's connection setting.",
+		"Remove the character from the "+part+" (or set the destination's connection setting by hand), then re-run.")
+}
+
+// sinkRefuse turns d into a blocking, unsupported entry and records nothing.
+func sinkRefuse(d *rules.Decision, reason, fix string) {
 	blockEntry(d, kcmigrate.CodeKeyUnsupported.Reason(), reason, fix)
 }
 
-// jdbcURLParams splits a JDBC URL query. It refuses a value with a percent
-// escape (not decoded here, so never guessed), a repeated parameter and a
-// parameter without a value. The returned error text names a parameter, never
+// sinkURLParams splits and percent-decodes a JDBC URL query. It refuses a
+// repeated parameter, a parameter without a value and invalid encoding. The
+// decoded values are checked by RefuseSinkConnectionPart (user and password)
+// or by an enum (the rest). The returned error text names a parameter, never
 // a value.
-func jdbcURLParams(q string) (map[string]string, string) {
+func sinkURLParams(q string) (map[string]string, string) {
 	out := map[string]string{}
 	if q == "" {
 		return out, ""
 	}
 	for _, kv := range strings.Split(q, "&") {
 		k, v, ok := strings.Cut(kv, "=")
-		switch {
-		case !ok || k == "" || !jdbcParamName.MatchString(k):
+		if !ok || k == "" || !sinkParamName.MatchString(k) {
 			return nil, "a query parameter has no name or no value"
-		case strings.Contains(v, "%"):
-			return nil, "the value of " + k + " has a percent escape, which migrate does not decode"
 		}
+		dec, err := url.QueryUnescape(v)
+		if err != nil {
+			return nil, "the value of " + k + " is not valid percent-encoding"
+		}
+		v = dec
 		if _, dup := out[k]; dup {
 			return nil, k + " appears twice"
 		}
@@ -164,59 +243,67 @@ func jdbcURLParams(q string) (map[string]string, string) {
 	return out, ""
 }
 
-// jdbcRefusal is why a URL is not translated.
-type jdbcRefusal struct{ reason, fix string }
+// sinkRefusal is why a URL is not translated.
+type sinkRefusal struct{ reason, fix string }
 
-// jdbcConn is a connection.url that is exactly host, port, database and
+// sinkConn is a connection.url that is exactly host, port, database and
 // the parameters the translation understands.
-type jdbcConn struct {
+type sinkConn struct {
 	host, port, db string
 	params         map[string]string // every query parameter, user and password included
 	decided        map[string]string // the parts the parameters decide (the TLS choice)
 }
 
-// parseJDBCURL reads a connection.url of the given dialect. Nothing it
+// parseSinkURL reads a connection.url of the given dialect. Nothing it
 // returns or says repeats a parameter value.
-func parseJDBCURL(raw, dialect string) (jdbcConn, *jdbcRefusal) {
+func parseSinkURL(raw, dialect string) (sinkConn, *sinkRefusal) {
 	rest := raw[strings.Index(raw, "://")+3:]
 	rest, query, _ := strings.Cut(rest, "?")
 	authority, db, hasDB := strings.Cut(rest, "/")
 	host, port, _ := strings.Cut(authority, ":")
-	setting := jdbcSettingOf(dialect)
+	setting := sinkSettingOf(dialect)
 	switch {
 	case strings.Contains(authority, ","):
-		return jdbcConn{}, &jdbcRefusal{
+		return sinkConn{}, &sinkRefusal{
 			"connection.url lists several hosts (failover), which the destination's connection setting cannot carry.",
 			"Name one host, or keep this connector on Kafka Connect.",
 		}
-	case !jdbcHost.MatchString(host):
-		return jdbcConn{}, &jdbcRefusal{
+	case !sinkHost.MatchString(host):
+		return sinkConn{}, &sinkRefusal{
 			"connection.url has no host, a user in the authority or a host that is not a plain name or IPv4 address, so it cannot be written into the destination's connection setting.",
 			"Set the destination's " + setting + " by hand, or fix the URL and re-run.",
 		}
-	case port != "" && !validPort(port):
-		return jdbcConn{}, &jdbcRefusal{"connection.url has a port that is not a port number.", "Fix the port and re-run."}
-	case !hasDB || !jdbcName.MatchString(db):
-		return jdbcConn{}, &jdbcRefusal{
+	case port != "" && !sinkValidPort(port):
+		return sinkConn{}, &sinkRefusal{"connection.url has a port that is not a port number.", "Fix the port and re-run."}
+	case !hasDB || !sinkName.MatchString(db):
+		return sinkConn{}, &sinkRefusal{
 			"connection.url does not name exactly one database in plain letters, digits, '_' and '-'. The driver would pick a default that migrate cannot know.",
-			"Name the database in the URL (jdbc:" + map[string]string{dialectPostgres: "postgresql", dialectMySQL: "mysql"}[dialect] + "://host:port/database) and re-run.",
+			"Name the database in the URL (jdbc:" + map[string]string{sinkDialectPostgres: "postgresql", sinkDialectMySQL: "mysql"}[dialect] + "://host:port/database) and re-run.",
 		}
 	}
-	params, bad := jdbcURLParams(query)
-	if bad != "" {
-		return jdbcConn{}, &jdbcRefusal{"connection.url cannot be read: " + bad + ".", "Fix the URL and re-run."}
+	for _, cp := range [][2]string{{partHost, host}, {partPort, port}, {sinkPartDatabase, db}} {
+		if cp[1] == "" && cp[0] == partPort {
+			continue
+		}
+		if r := RefuseSinkConnectionPart(cp[0], cp[1]); r != "" {
+			return sinkConn{}, &sinkRefusal{"connection.url: " + r + ".", "Fix the URL and re-run."}
+		}
 	}
-	decided, reason := jdbcParamParts(dialect, params)
+	params, bad := sinkURLParams(query)
+	if bad != "" {
+		return sinkConn{}, &sinkRefusal{"connection.url cannot be read: " + bad + ".", "Fix the URL and re-run."}
+	}
+	decided, reason := sinkParamParts(dialect, params)
 	if reason != "" {
-		return jdbcConn{}, &jdbcRefusal{reason, "Remove the parameter from the URL if it has no effect, or keep this connector on Kafka Connect. Set the destination's " + setting + " by hand if you migrate anyway."}
+		return sinkConn{}, &sinkRefusal{reason, "Remove the parameter from the URL if it has no effect, or keep this connector on Kafka Connect. Set the destination's " + setting + " by hand if you migrate anyway."}
 	}
 	if port == "" {
-		port = map[string]string{dialectPostgres: "5432", dialectMySQL: "3306"}[dialect]
+		port = map[string]string{sinkDialectPostgres: "5432", sinkDialectMySQL: "3306"}[dialect]
 	}
-	return jdbcConn{host: host, port: port, db: db, params: params, decided: decided}, nil
+	return sinkConn{host: host, port: port, db: db, params: params, decided: decided}, nil
 }
 
-func jdbcConflict(d *rules.Decision, other, part string) {
+func sinkConflict(d *rules.Decision, other, part string) {
 	d.Entry = kcmigrate.Entry{
 		Key: d.Entry.Key, Status: kcmigrate.StatusUnsupported, Origin: d.Entry.Origin, Blocking: true,
 		Code:   kcmigrate.CodeKeyConflict.Reason(),
@@ -225,24 +312,24 @@ func jdbcConflict(d *rules.Decision, other, part string) {
 	}
 }
 
-// jdbcURL records the parts of connection.url. The URL is translated only
+// sinkURL records the parts of connection.url. The URL is translated only
 // when it is exactly host, port, database and the user, password and TLS
 // parameters of its driver: any other parameter changes how Kafka Connect
 // connects (schema, timezone, encoding, failover hosts) in a way the Conduit
 // destination's connection setting cannot carry, so it blocks. A password in
 // the query becomes a ${VAR} reference and never reaches the pipeline.
-func jdbcURL(p *Plan, d *rules.Decision) error {
+func sinkURL(p *Plan, d *rules.Decision) error {
 	raw := strings.TrimSpace(d.KV.Value.Reveal())
-	dialect := jdbcDialectOfURL(raw)
+	dialect := sinkDialectOfURL(raw)
 	if dialect == "" {
-		jdbcRefuse(d, "connection.url is not a jdbc:postgresql:// or jdbc:mysql:// URL. Conduit has a destination for PostgreSQL and MySQL only.",
+		sinkRefuse(d, "connection.url is not a jdbc:postgresql:// or jdbc:mysql:// URL. Conduit has a destination for PostgreSQL and MySQL only.",
 			"Keep this connector on Kafka Connect if it writes to another database.")
 		return nil
 	}
 	// The destination plugin follows the dialect even when the rest of the
 	// URL is refused, so the required-settings check asks for the right
 	// connection setting.
-	if err := p.useDestination(jdbcPluginOf(dialect)); err != nil {
+	if err := p.useDestination(sinkPluginOf(dialect)); err != nil {
 		return err
 	}
 	// A password in the query is a literal secret in the input whether or
@@ -253,40 +340,48 @@ func jdbcURL(p *Plan, d *rules.Decision) error {
 			p.literalSecret = true
 		}
 	}
-	c, refusal := parseJDBCURL(raw, dialect)
+	c, refusal := parseSinkURL(raw, dialect)
 	if refusal != nil {
-		jdbcRefuse(d, refusal.reason, refusal.fix)
+		sinkRefuse(d, refusal.reason, refusal.fix)
 		return nil
 	}
-	st := p.jdbcState()
+	st := p.sinkConnState()
+	for _, name := range []string{partUser, partPassword} {
+		if v, ok := c.params[name]; ok {
+			if r := RefuseSinkConnectionPart(name, v); r != "" {
+				sinkRefuseCredential(p, d, "the "+name+" parameter of connection.url", name, r)
+				return nil
+			}
+		}
+	}
 	// Kafka Connect's behavior when connection.user (or .password) and the
 	// URL both give a credential is not verified, so two different values
 	// block instead of one being picked.
 	for _, name := range []string{partUser, partPassword} {
 		if v, ok := c.params[name]; ok {
 			if old, set := st.parts[name]; set && old.raw != v {
-				st.conflict = true
-				jdbcConflict(d, old.key, name)
+				st.withheld = true
+				sinkConflict(d, old.key, name)
 				return nil
 			}
 		}
 	}
-	for part, v := range map[string]string{partHost: c.host, partPort: c.port, "database": c.db} {
-		st.parts[part] = jdbcPart{value: v, raw: v, key: d.KV.Key}
+	for part, v := range map[string]string{partHost: c.host, partPort: c.port, sinkPartDatabase: c.db} {
+		st.parts[part] = sinkPart{value: v, raw: v, key: d.KV.Key}
 	}
 	for k, v := range c.decided {
-		st.parts[k] = jdbcPart{value: v, raw: v, key: d.KV.Key}
+		st.parts[k] = sinkPart{value: v, raw: v, key: d.KV.Key}
 	}
 	env := ""
 	if v, ok := c.params[partUser]; ok {
-		st.parts[partUser] = jdbcPart{value: v, raw: v, key: d.KV.Key}
+		st.parts[partUser] = sinkPart{value: v, raw: v, key: d.KV.Key}
 	}
 	if v, ok := c.params[partPassword]; ok {
-		ref, e := p.secretPart(d, partPassword)
-		st.parts[partPassword] = jdbcPart{value: ref, raw: v, key: d.KV.Key}
+		_, e := p.secretPart(d, partPassword)
+		st.parts[partPassword] = sinkPart{value: phSinkPassword, raw: v, key: d.KV.Key, env: e}
 		env = e
 	}
-	path, err := p.settingPath(SideDestination, jdbcSettingOf(dialect))
+	path, err := p.settingPath(SideDestination, sinkSettingOf(dialect))
 	if err != nil {
 		return err
 	}
@@ -295,7 +390,7 @@ func jdbcURL(p *Plan, d *rules.Decision) error {
 	return nil
 }
 
-func validPort(s string) bool {
+func sinkValidPort(s string) bool {
 	if len(s) == 0 || len(s) > 5 {
 		return false
 	}
@@ -309,10 +404,10 @@ func validPort(s string) bool {
 	return n >= 1 && n <= 65535
 }
 
-// jdbcParamParts reads the query parameters the translation understands and
+// sinkParamParts reads the query parameters the translation understands and
 // returns the parts they decide (the TLS decision), or the reason a parameter
 // blocks. user and password are read by the caller.
-func jdbcParamParts(dialect string, params map[string]string) (map[string]string, string) {
+func sinkParamParts(dialect string, params map[string]string) (map[string]string, string) {
 	out := map[string]string{}
 	var names []string
 	for k := range params {
@@ -323,28 +418,28 @@ func jdbcParamParts(dialect string, params map[string]string) (map[string]string
 		v := params[k]
 		switch {
 		case k == partUser || k == partPassword:
-		case dialect == dialectPostgres && k == sslModeParam:
-			if !slices.Contains(jdbcPGSSLMode, v) {
-				return nil, "connection.url sets sslmode to a value that is not one of " + strings.Join(jdbcPGSSLMode, ", ") + "."
+		case dialect == sinkDialectPostgres && k == sinkSSLModeParam:
+			if !slices.Contains(sinkPGSSLMode, v) {
+				return nil, "connection.url sets sslmode to a value that is not one of " + strings.Join(sinkPGSSLMode, ", ") + "."
 			}
-			out[sslModeParam] = v
-		case dialect == dialectMySQL && (k == "sslMode" || k == "useSSL"):
+			out[sinkSSLModeParam] = v
+		case dialect == sinkDialectMySQL && (k == "sslMode" || k == "useSSL"):
 			// Only an explicit "off" decides TLS; everything else is a
-			// variable the operator sets (see jdbcDSN), as for Debezium MySQL.
+			// variable the operator sets (see sinkDSN), as for Debezium MySQL.
 			if k == "sslMode" && !slices.Contains([]string{"DISABLED", "PREFERRED", "REQUIRED", "VERIFY_CA", "VERIFY_IDENTITY"}, v) {
 				return nil, "connection.url sets sslMode to a value migrate does not know."
 			}
-			if k == "useSSL" && v != tlsOn && v != tlsOff {
+			if k == "useSSL" && v != sinkTrue && v != sinkFalse {
 				return nil, "connection.url sets useSSL to a value that is not true or false."
 			}
 		default:
 			return nil, "connection.url sets the driver parameter " + k + ", which the destination's connection setting does not carry. Only host, port, database, user, password and the TLS parameters are translated: a schema, timezone, encoding or failover parameter changes where or how rows are written."
 		}
 	}
-	if dialect == dialectMySQL {
+	if dialect == sinkDialectMySQL {
 		switch ssl, hasSSL := params["sslMode"]; {
-		case hasSSL && ssl == "DISABLED", !hasSSL && params["useSSL"] == "false":
-			out[partTLS] = tlsOff
+		case hasSSL && ssl == "DISABLED", !hasSSL && params["useSSL"] == sinkFalse:
+			out[partTLS] = sinkFalse
 		}
 	}
 	return out, ""
@@ -362,31 +457,44 @@ func (p *Plan) secretPart(d *rules.Decision, part string) (ref, env string) {
 	return "${" + env + "}", env
 }
 
-// jdbcLogin records connection.user or connection.password. A password
+// sinkLogin records connection.user or connection.password. A password
 // (or a config-provider reference) becomes a ${VAR} reference.
-func jdbcLogin(p *Plan, d *rules.Decision) error {
+func sinkLogin(p *Plan, d *rules.Decision) error {
 	part := d.Emit.Args["part"]
 	if part != partUser && part != partPassword {
 		return cerrors.Errorf("key %s: jdbc-login part %q is not user or password", d.KV.Key, part)
 	}
 	raw := strings.TrimSpace(d.KV.Value.Reveal())
 	value, env := raw, ""
+	// A config-provider reference is replaced by a variable, so its text is
+	// never written; anything else is checked before it is used, a password
+	// too, because the operator's value replaces a variable in the same
+	// string.
+	if !rules.IsReference(raw) {
+		if r := RefuseSinkConnectionPart(part, raw); r != "" {
+			sinkRefuseCredential(p, d, d.KV.Key, part, r)
+			return nil
+		}
+	}
 	if part == partPassword || d.Secret || kcmigrate.IsSecretKey(d.KV.Key) || rules.IsReference(raw) {
-		value, env = p.secretRef(d)
-	} else if !jdbcUser.MatchString(raw) {
-		jdbcRefuse(d, d.KV.Key+" has characters that cannot be written into a connection setting without escaping.",
-			"Set the destination's connection setting by hand, or fix the value and re-run.")
+		_, env = p.secretRef(d)
+		value = phSinkPassword
+		if part == partUser {
+			value = phSinkUser
+		}
+	} else if !sinkUser.MatchString(raw) {
+		sinkRefuseCredential(p, d, d.KV.Key, part, part+" has characters other than letters, digits, '.', '_' and '-'")
 		return nil
 	}
-	st := p.jdbcState()
+	st := p.sinkConnState()
 	if old, ok := st.parts[part]; ok && old.raw != raw {
-		st.conflict = true
-		jdbcConflict(d, old.key, part)
+		st.withheld = true
+		sinkConflict(d, old.key, part)
 		return nil
 	}
-	st.parts[part] = jdbcPart{value: value, raw: raw, key: d.KV.Key}
-	dialect := p.jdbcDialectOf()
-	path, err := p.settingPath(SideDestination, jdbcSettingOf(dialect))
+	st.parts[part] = sinkPart{value: value, raw: raw, key: d.KV.Key, env: env}
+	dialect := p.sinkDialectOf()
+	path, err := p.settingPath(SideDestination, sinkSettingOf(dialect))
 	if err != nil {
 		return err
 	}
@@ -395,23 +503,23 @@ func jdbcLogin(p *Plan, d *rules.Decision) error {
 	return nil
 }
 
-// jdbcDialectCheck blocks a dialect.name that disagrees with connection.url:
+// sinkDialectCheck blocks a dialect.name that disagrees with connection.url:
 // Kafka Connect would write with one dialect's SQL to the other's server, or
 // refuse, and migrate cannot tell which.
-func jdbcDialectCheck(p *Plan, d *rules.Decision) error {
+func sinkDialectCheck(p *Plan, d *rules.Decision) error {
 	want := d.Emit.Args["dialect"]
-	if got := p.jdbcDialectOf(); got != want {
-		jdbcRefuse(d, "dialect.name names the "+want+" dialect, but connection.url does not select it.",
+	if got := p.sinkDialectOf(); got != want {
+		sinkRefuse(d, "dialect.name names the "+want+" dialect, but connection.url does not select it.",
 			"Make dialect.name and connection.url agree, then re-run.")
 		return nil
 	}
 	return nil
 }
 
-// jdbcPKMode refines pk.mode=record_key: the postgres destination upserts on
+// sinkPKMode refines pk.mode=record_key: the postgres destination upserts on
 // the record key; the mysql destination uses the table's own keys.
-func jdbcPKMode(p *Plan, d *rules.Decision) error {
-	if p.jdbcDialectOf() == dialectMySQL {
+func sinkPKMode(p *Plan, d *rules.Decision) error {
+	if p.sinkDialectOf() == sinkDialectMySQL {
 		d.Entry.Status, d.Entry.Code = kcmigrate.StatusApproximated, kcmigrate.CodeKeyApproximated.Reason()
 		d.Entry.Reason = "The mysql destination takes no key setting: it writes a keyed record with ON DUPLICATE KEY UPDATE, which matches on the table's primary and unique keys, not on the record key fields."
 		d.Entry.Fix = "Check that the table's primary key columns are the fields of the record key."
@@ -419,10 +527,10 @@ func jdbcPKMode(p *Plan, d *rules.Decision) error {
 	return nil
 }
 
-// jdbcInsertMode decides insert.mode=upsert. Upsert needs pk.mode=record_key
+// sinkInsertMode decides insert.mode=upsert. Upsert needs pk.mode=record_key
 // to be what the destination does (pk.mode kafka or record_value are blocked
 // on their own entries).
-func jdbcInsertMode(p *Plan, d *rules.Decision) error {
+func sinkInsertMode(p *Plan, d *rules.Decision) error {
 	if strings.EqualFold(p.config["pk.mode"], "record_key") {
 		return nil
 	}
@@ -432,8 +540,8 @@ func jdbcInsertMode(p *Plan, d *rules.Decision) error {
 	return nil
 }
 
-// jdbcTableResult is what the table naming of a JDBC sink comes to.
-type jdbcTableResult struct {
+// sinkTableResult is what the table naming of a JDBC sink comes to.
+type sinkTableResult struct {
 	// refuse, with fix, is set when no table can be written: the entry or note
 	// blocks.
 	refuse, fix string
@@ -444,7 +552,7 @@ type jdbcTableResult struct {
 	reason string
 }
 
-// jdbcTable translates table.name.format.
+// sinkTable translates table.name.format.
 //
 // Kafka Connect splits a topic name on every unquoted '.' into catalog,
 // schema and table, and a quoted placeholder ("${topic}") keeps the whole
@@ -460,16 +568,16 @@ type jdbcTableResult struct {
 // and splits db.table itself, which is not verified to match Kafka Connect's
 // split, so a dotted topic blocks there too and any format other than
 // ${topic} is refused.
-func jdbcTable(p *Plan, d *rules.Decision) error {
-	dialect := p.jdbcDialectOf()
+func sinkTable(p *Plan, d *rules.Decision) error {
+	dialect := p.sinkDialectOf()
 	if dialect == "" {
-		jdbcRefuse(d, "table.name.format depends on the destination database, which connection.url does not give as PostgreSQL or MySQL.",
+		sinkRefuse(d, "table.name.format depends on the destination database, which connection.url does not give as PostgreSQL or MySQL.",
 			"Fix connection.url, then re-run.")
 		return nil
 	}
-	res := p.jdbcTableFor(dialect, strings.TrimSpace(d.KV.Value.Reveal()))
+	res := p.sinkTableFor(dialect, strings.TrimSpace(d.KV.Value.Reveal()))
 	if res.refuse != "" {
-		jdbcRefuse(d, res.refuse, res.fix)
+		sinkRefuse(d, res.refuse, res.fix)
 		return nil
 	}
 	if res.write {
@@ -484,9 +592,9 @@ func jdbcTable(p *Plan, d *rules.Decision) error {
 	return nil
 }
 
-// jdbcTableFor decides the table of a destination for a table.name.format
+// sinkTableFor decides the table of a destination for a table.name.format
 // value; the default is "${topic}".
-func (p *Plan) jdbcTableFor(dialect, format string) jdbcTableResult {
+func (p *Plan) sinkTableFor(dialect, format string) sinkTableResult {
 	const placeholder = "${topic}"
 	quoted := format == `"`+placeholder+`"`
 	if quoted {
@@ -496,9 +604,9 @@ func (p *Plan) jdbcTableFor(dialect, format string) jdbcTableResult {
 	var topics []string
 	if usesTopic {
 		var reason string
-		topics, reason = p.jdbcLiteralTopics()
+		topics, reason = p.sinkLiteralTopics()
 		if reason != "" {
-			return jdbcTableResult{refuse: "table.name.format uses ${topic}, but " + reason, fix: "List the topics in topics as literal names, then re-run."}
+			return sinkTableResult{refuse: "table.name.format uses ${topic}, but " + reason, fix: "List the topics in topics as literal names, then re-run."}
 		}
 	}
 	dotted := ""
@@ -508,24 +616,24 @@ func (p *Plan) jdbcTableFor(dialect, format string) jdbcTableResult {
 			break
 		}
 	}
-	if dialect == dialectMySQL {
+	if dialect == sinkDialectMySQL {
 		switch {
 		case format != placeholder:
-			return jdbcTableResult{
+			return sinkTableResult{
 				refuse: "The mysql destination takes the table from opencdc.collection and has no table setting, so a table.name.format other than ${topic} cannot be written.",
 				fix:    `Add a field.set processor to the destination that sets .Metadata."opencdc.collection" to the table name, then re-run.`,
 			}
 		case dotted != "":
-			return jdbcTableResult{
+			return sinkTableResult{
 				refuse: "The topic " + dotted + " has a '.'. Kafka Connect splits an unquoted ${topic} on it (and from version 10.7.7 fills the missing catalog and schema from the connection); a quoted one keeps it as one table name. The mysql destination splits db.table itself, and whether that matches Kafka Connect's split is not verified.",
-				fix:    jdbcDotFix,
+				fix:    sinkDotFix,
 			}
 		}
-		return jdbcTableResult{reason: "The mysql destination writes each record to the table named by its opencdc.collection, which the Kafka source sets to the topic name; it has no table setting."}
+		return sinkTableResult{reason: "The mysql destination writes each record to the table named by its opencdc.collection, which the Kafka source sets to the topic name; it has no table setting."}
 	}
 	// postgres
 	if strings.ContainsAny(format, "\"`") {
-		return jdbcTableResult{
+		return sinkTableResult{
 			refuse: "table.name.format contains a quote character other than the whole-placeholder form \"${topic}\", so which table it names is not translated.",
 			fix:    "Use a plain table name or ${topic} in the format, then re-run.",
 		}
@@ -535,21 +643,21 @@ func (p *Plan) jdbcTableFor(dialect, format string) jdbcTableResult {
 		if i > 0 {
 			tmpl.WriteString(collectionTemplate)
 		}
-		if !jdbcTableLit.MatchString(lit) {
-			return jdbcTableResult{
+		if !sinkTableLit.MatchString(lit) {
+			return sinkTableResult{
 				refuse: "table.name.format has text around ${topic} with characters other than letters, digits, '_' and '-'. Kafka Connect splits such a name on '.' or treats another placeholder or quote its own way, which the postgres destination (one quoted identifier) does not.",
-				fix:    jdbcDotFix,
+				fix:    sinkDotFix,
 			}
 		}
 		tmpl.WriteString(lit)
 	}
 	if usesTopic && !quoted && dotted != "" {
-		return jdbcTableResult{
+		return sinkTableResult{
 			refuse: "The topic " + dotted + " has a '.', and Kafka Connect splits an unquoted ${topic} on it into catalog, schema and table. The postgres destination quotes the table as one identifier and does not split schema.table, so it would write to a table literally named " + dotted + ", not to the table and schema Kafka Connect resolved.",
-			fix:    jdbcDotFix,
+			fix:    sinkDotFix,
 		}
 	}
-	res := jdbcTableResult{template: tmpl.String(), write: true}
+	res := sinkTableResult{template: tmpl.String(), write: true}
 	switch {
 	case !usesTopic:
 		res.reason = "Written as the postgres destination's table: every record goes to this one table."
@@ -561,10 +669,10 @@ func (p *Plan) jdbcTableFor(dialect, format string) jdbcTableResult {
 	return res
 }
 
-// jdbcLiteralTopics returns the literal topics of the connector, or the
+// sinkLiteralTopics returns the literal topics of the connector, or the
 // reason they are not known: topics.regex selects topics by pattern, and an
 // empty list names none.
-func (p *Plan) jdbcLiteralTopics() ([]string, string) {
+func (p *Plan) sinkLiteralTopics() ([]string, string) {
 	if p.config["topics.regex"] != "" {
 		return nil, "topics.regex selects the topics by pattern, so migrate cannot tell whether one of them has a '.'."
 	}
@@ -585,18 +693,18 @@ func (p *Plan) jdbcLiteralTopics() ([]string, string) {
 	return out, ""
 }
 
-// jdbcSink is the finisher of the JDBC sink family.
+// sinkPipeline is the finisher of the JDBC sink family.
 //
 // It writes the destination's connection setting from the recorded parts and
 // returns the family's connector-level notes. The notes carry the outcomes
 // that --accept-gaps alone does not accept (migrate.NamedAcceptanceRules):
 // each says a stored row would differ silently from what Kafka Connect left,
 // or a delete or key change would not do what it did (invariant 6).
-func jdbcSink(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
-	dialect := p.jdbcDialectOf()
+func sinkPipeline(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
+	dialect := p.sinkDialectOf()
 	var notes []kcmigrate.Note
 	if dialect != "" {
-		n, err := p.writeJDBCConnection(dialect)
+		n, err := p.writeSinkConnection(dialect)
 		if err != nil {
 			return nil, err
 		}
@@ -605,7 +713,7 @@ func jdbcSink(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
 	if _, set := p.config["table.name.format"]; !set && dialect != "" {
 		// An absent key has no entry to block. Kafka Connect's default is
 		// ${topic}, unquoted, so the same dotted-topic rule applies.
-		if res := p.jdbcTableFor(dialect, "${topic}"); res.refuse != "" {
+		if res := p.sinkTableFor(dialect, "${topic}"); res.refuse != "" {
 			notes = append(notes, kcmigrate.Note{
 				Code: kcmigrate.CodeDefaultDiffers.Reason(), Blocking: true, Rule: FinishJDBCSink + "/table-name",
 				Reason: "table.name.format is absent, so Kafka Connect uses ${topic}. " + res.refuse,
@@ -613,76 +721,101 @@ func jdbcSink(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
 			})
 		}
 	}
-	notes = append(notes, jdbcDeleteNotes(p, dialect)...)
-	notes = append(notes, jdbcKeyNotes(p, dialect)...)
+	notes = append(notes, sinkDeleteNotes(p, dialect)...)
+	notes = append(notes, sinkKeyNotes(p, dialect)...)
 	return notes, nil
 }
 
-// writeJDBCConnection assembles url (postgres) or dsn (mysql). A missing
+// writeSinkConnection assembles url (postgres) or dsn (mysql). A missing
 // host or database leaves the setting unset, and the required-settings check
 // reports it. The TLS parameter of a MySQL dsn is a variable unless the URL
 // switched TLS off explicitly: the go-sql-driver default is plaintext, and
 // the JDBC driver's default depends on the server, so a pipeline is never
 // given a transport the migration chose by default.
-func (p *Plan) writeJDBCConnection(dialect string) ([]kcmigrate.Note, error) {
-	if p.jdbcState().conflict {
+func (p *Plan) writeSinkConnection(dialect string) ([]kcmigrate.Note, error) {
+	st := p.sinkConnState()
+	if st.withheld {
 		return nil, nil // the entries say why; the required-settings check asks for the setting
 	}
-	parts := p.jdbcState().parts
-	val := func(n string) string { return parts[n].value }
-	if val(partHost) == "" || val("database") == "" {
+	parts := st.parts
+	host, port, db := parts[partHost].value, parts[partPort].value, parts[sinkPartDatabase].value
+	if host == "" || db == "" {
 		return nil, nil
 	}
-	user, password := val(partUser), val(partPassword)
-	if password != "" && user == "" {
+	user, password := parts[partUser], parts[partPassword]
+	if password.value != "" && user.value == "" {
 		return []kcmigrate.Note{{
 			Code: kcmigrate.CodeKeyRequired.Reason(), Blocking: true, Rule: FinishJDBCSink + "/user",
 			Reason: "The config gives a password but no user (connection.user or a user parameter in connection.url), so the connection setting cannot be written without guessing the user.",
 			Fix:    "Set connection.user in the Kafka Connect config, then re-run.",
 		}}, nil
 	}
-	var setting, value string
-	switch dialect {
-	case dialectMySQL:
-		cred := user
-		if password != "" {
-			cred += ":" + password
-		}
-		if cred != "" {
-			cred += "@"
-		}
-		tls := val(partTLS)
-		if tls == "" {
-			name := strings.Trim(envUnsafe.ReplaceAllString("KC_"+strings.ToUpper(p.ID+"_DESTINATION_TLS"), "_"), "_")
-			env := p.envs.claim(name, p.ID+"\x00jdbc tls")
-			p.secrets = append(p.secrets, Secret{Env: env, Connector: p.ID, Key: partTLS, Origin: "the tls parameter of the mysql destination's dsn, decided by the sslMode or useSSL parameter of connection.url"})
-			tls = "${" + env + "}"
-		}
-		setting = settingDSN
-		value = cred + "tcp(" + val(partHost) + ":" + val(partPort) + ")/" + val("database") + "?tls=" + tls
-	default:
-		cred := user
-		if password != "" {
-			cred += ":" + password
-		}
-		if cred != "" {
-			cred += "@"
-		}
-		setting = settingURL
-		value = "postgres://" + cred + val(partHost) + ":" + val(partPort) + "/" + val("database")
-		if m := val(sslModeParam); m != "" {
-			value += "?sslmode=" + m
+	// Defence in depth: every value is checked again where the string is
+	// built, so no path that records a part can skip RefuseSinkConnectionPart.
+	for _, cp := range []struct{ part, value string }{{partHost, host}, {partPort, port}, {sinkPartDatabase, db}} {
+		if r := RefuseSinkConnectionPart(cp.part, cp.value); r != "" {
+			return nil, cerrors.Errorf(FinishJDBCSink+": a recorded %s was not checked: %s", cp.part, r)
 		}
 	}
+	if user.env == "" && user.value != "" {
+		if r := RefuseSinkConnectionPart(partUser, user.value); r != "" {
+			return nil, cerrors.Errorf(FinishJDBCSink+": a recorded user was not checked: %s", r)
+		}
+	}
+	var setting, value string
+	switch dialect {
+	case sinkDialectMySQL:
+		cfg := mysql.NewConfig()
+		cfg.User, cfg.Passwd, cfg.Net = user.value, password.value, "tcp"
+		cfg.Addr = net.JoinHostPort(host, port)
+		cfg.DBName = db
+		if parts[partTLS].value == sinkFalse {
+			cfg.TLSConfig = sinkFalse
+		} else {
+			cfg.TLSConfig = phSinkTLS
+			name := strings.Trim(envUnsafe.ReplaceAllString("KC_"+strings.ToUpper(p.ID+"_DESTINATION_TLS"), "_"), "_")
+			st.tlsEnv = p.envs.claim(name, p.ID+"\x00jdbc tls")
+			p.secrets = append(p.secrets, Secret{Env: st.tlsEnv, Connector: p.ID, Key: partTLS, Origin: "the tls parameter of the mysql destination's dsn, decided by the sslMode or useSSL parameter of connection.url"})
+		}
+		setting, value = settingDSN, cfg.FormatDSN()
+	default:
+		u := url.URL{Scheme: "postgres", Host: net.JoinHostPort(host, port), Path: "/" + db}
+		switch {
+		case password.value != "":
+			u.User = url.UserPassword(user.value, password.value)
+		case user.value != "":
+			u.User = url.User(user.value)
+		}
+		if m := parts[sinkSSLModeParam].value; m != "" {
+			u.RawQuery = url.Values{"sslmode": {m}}.Encode()
+		}
+		setting, value = sinkSettingURL, u.String()
+	}
+	value = restoreSinkVariables(value, st)
 	if _, _, err := p.Set(SideDestination, setting, value, "(jdbc connection)"); err != nil && !isConflict(err) {
 		return nil, cerrors.Errorf(FinishJDBCSink+": %w", err)
 	}
 	return nil, nil
 }
 
-func jdbcDeleteNotes(p *Plan, dialect string) []kcmigrate.Note {
+// restoreSinkVariables replaces the placeholders with ${VAR} references in a
+// string net/url or the mysql Config has already escaped.
+func restoreSinkVariables(s string, st *sinkState) string {
+	if u := st.parts[partUser]; u.env != "" {
+		s = strings.ReplaceAll(s, phSinkUser, "${"+u.env+"}")
+	}
+	if pw := st.parts[partPassword]; pw.env != "" {
+		s = strings.ReplaceAll(s, phSinkPassword, "${"+pw.env+"}")
+	}
+	if st.tlsEnv != "" {
+		s = strings.ReplaceAll(s, phSinkTLS, "${"+st.tlsEnv+"}")
+	}
+	return s
+}
+
+func sinkDeleteNotes(p *Plan, dialect string) []kcmigrate.Note {
 	var mysqlPK string
-	if dialect == dialectMySQL {
+	if dialect == sinkDialectMySQL {
 		mysqlPK = " The mysql destination refuses a delete on a table with no primary key (mysql.destination.delete_without_primary_key), which is a fail-closed outcome Kafka Connect does not have."
 	}
 	switch v, set := p.config["delete.enabled"]; {
@@ -702,7 +835,7 @@ func jdbcDeleteNotes(p *Plan, dialect string) []kcmigrate.Note {
 	return nil
 }
 
-func jdbcKeyNotes(p *Plan, dialect string) []kcmigrate.Note {
+func sinkKeyNotes(p *Plan, dialect string) []kcmigrate.Note {
 	var notes []kcmigrate.Note
 	if v, set := p.config["pk.mode"]; !set || strings.EqualFold(v, "none") {
 		notes = append(notes, kcmigrate.Note{
@@ -713,7 +846,7 @@ func jdbcKeyNotes(p *Plan, dialect string) []kcmigrate.Note {
 	}
 	if v := p.config["insert.mode"]; strings.EqualFold(v, "upsert") {
 		reason := "insert.mode=upsert: a record whose key differs from the key of the row it updates is written as a new row, and the row under the old key stays (`conduit-connector-postgres#386`, open). Whether Kafka Connect leaves the old row too is not verified. With the Kafka source every record is a create, so the case is a topic that carries a key change as a plain record rather than as a delete and a create."
-		if dialect == dialectMySQL {
+		if dialect == sinkDialectMySQL {
 			reason += " The mysql destination upserts the same way (ON DUPLICATE KEY UPDATE) and is not verified."
 		}
 		notes = append(notes, kcmigrate.Note{

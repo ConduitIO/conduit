@@ -62,7 +62,7 @@ var finishers = map[string]Finisher{
 	FinishRequireKey: requireKey,
 	FinishPGURL:      pgURL,
 	FinishMySQL:      mysqlPipeline,
-	FinishJDBCSink:   jdbcSink,
+	FinishJDBCSink:   sinkPipeline,
 
 	FinishSinkConsumer: sinkConsumerDefaults,
 }
@@ -98,7 +98,7 @@ func mm2Offsets(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
 	switch v, ok := src.Settings["readFromBeginning"]; {
 	case ok && v == tlsOn:
 		start = "The pipeline reads every partition from the beginning (readFromBeginning: true), so the records MirrorMaker already copied are copied again."
-	case ok && v == tlsOff:
+	case ok && v == "false":
 		start = "The pipeline starts every partition at the end (readFromBeginning: false, from auto.offset.reset=latest), so the records written before it starts are skipped."
 	default:
 		start = "readFromBeginning is not written (a blocked auto.offset.reset owns it), so the Kafka source's default applies: it starts every partition at the end, and the records written before it starts are skipped."
@@ -160,7 +160,7 @@ func sinkConsumerDefaults(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
 			"Kafka Connect reads a sink's topics in the consumer group connect-<name>, and the Kafka source defaults to a new random group. groupID is set to " + group + ", so the pipeline resumes from the offsets the Kafka Connect sink committed to that group.",
 		},
 		{
-			settingReadFromBeginning, tlsOn, "(default consumer auto.offset.reset)",
+			settingReadFromBeginning, "true", "(default consumer auto.offset.reset)",
 			"Kafka Connect's consumer defaults auto.offset.reset to earliest, and the Kafka source defaults to the end of each partition. readFromBeginning is set to true: a partition the group has no committed offset for is read from its first record, as Kafka Connect does, and a partition with a committed offset resumes from it.",
 		},
 	} {

@@ -61,7 +61,7 @@ type Plan struct {
 	config     map[string]string // the connector's values, for finishers
 	pgURL      map[string]string // Postgres connection URL parts, assembled by the pg-url finisher
 	mysql      *mysqlState       // what the MySQL kinds recorded, for the mysql-pipeline finisher
-	jdbc       *jdbcState        // what the JDBC sink kinds recorded, for the jdbc-sink finisher
+	sinkConn   *sinkState        // what the JDBC sink kinds recorded, for the jdbc-sink finisher
 	// literalSecret: a kind saw a literal secret inside a value that is not a
 	// secret key (a password in a JDBC URL), see SawLiteralSecret.
 	literalSecret bool

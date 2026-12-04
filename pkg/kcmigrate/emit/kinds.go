@@ -73,12 +73,12 @@ var kinds = map[string]Kind{
 	KindPGTables:      pgTables,
 	KindBlockSinks:    blockSinks,
 
-	KindJDBCURL:        jdbcURL,
-	KindJDBCLogin:      jdbcLogin,
-	KindJDBCDialect:    jdbcDialectCheck,
-	KindJDBCTable:      jdbcTable,
-	KindJDBCPKMode:     jdbcPKMode,
-	KindJDBCInsertMode: jdbcInsertMode,
+	KindSinkURL:        sinkURL,
+	KindSinkLogin:      sinkLogin,
+	KindSinkDialect:    sinkDialectCheck,
+	KindSinkTable:      sinkTable,
+	KindSinkPKMode:     sinkPKMode,
+	KindSinkInsertMode: sinkInsertMode,
 	KindSMT:            func(*Plan, *rules.Decision) error { return nil },
 }
 

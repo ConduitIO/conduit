@@ -56,7 +56,7 @@ keys:
       - pattern: '(?i)^jdbc:(postgresql|mysql)://'
         status: translated
         reason: "Host, port, database and the user, password and TLS parameters become the destination's url (postgres) or dsn (mysql); a password in the URL becomes a variable. Any other URL parameter makes this entry blocking."
-        emit: {kind: jdbc-url}
+        emit: {kind: jdbc-sink-url}
       - otherwise: true
         status: unsupported
         blocking: true
@@ -67,13 +67,13 @@ keys:
     diff: identity
     status: translated
     reason: "Becomes the user of the destination's connection setting."
-    emit: {kind: jdbc-login, part: user}
+    emit: {kind: jdbc-sink-login, part: user}
   - key: connection.password
     diff: secret
     secret: true
     status: translated
     reason: "Becomes a variable in the destination's connection setting."
-    emit: {kind: jdbc-login, part: password}
+    emit: {kind: jdbc-sink-login, part: password}
   - key: {prefix: "connection."}
     diff: behavior
     status: unsupported
@@ -110,11 +110,11 @@ keys:
       - match: [PostgreSqlDatabaseDialect]
         status: translated
         reason: "The PostgreSQL dialect, consistent with a jdbc:postgresql:// URL."
-        emit: {kind: jdbc-dialect, dialect: postgres}
+        emit: {kind: jdbc-sink-dialect, dialect: postgres}
       - match: [MySqlDatabaseDialect]
         status: translated
         reason: "The MySQL dialect, consistent with a jdbc:mysql:// URL."
-        emit: {kind: jdbc-dialect, dialect: mysql}
+        emit: {kind: jdbc-sink-dialect, dialect: mysql}
       - otherwise: true
         status: unsupported
         blocking: true
@@ -161,7 +161,7 @@ keys:
         status: approximated
         code: kc.key_approximated
         reason: "Conduit's destinations upsert a keyed record (postgres: ON CONFLICT, mysql: ON DUPLICATE KEY UPDATE). A record whose key changes leaves the old row: see the blocking note jdbc-sink/upsert-key-change."
-        emit: {kind: jdbc-insert-mode}
+        emit: {kind: jdbc-sink-insert-mode}
       - match: [update]
         status: unsupported
         blocking: true
@@ -181,7 +181,7 @@ keys:
       - match: [record_key]
         status: translated
         reason: "The postgres destination upserts on the record key."
-        emit: {kind: jdbc-pk-mode}
+        emit: {kind: jdbc-sink-pk-mode}
       - match: [none]
         status: approximated
         code: kc.key_approximated
@@ -231,7 +231,7 @@ keys:
     diff: behavior
     status: translated
     reason: "Written as the postgres destination's table template. The mysql destination takes the table from opencdc.collection."
-    emit: {kind: jdbc-table}
+    emit: {kind: jdbc-sink-table}
   - key: table.types
     diff: behavior
     values:

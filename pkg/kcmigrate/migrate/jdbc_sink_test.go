@@ -16,6 +16,7 @@ package migrate
 
 import (
 	"context"
+	"net/url"
 	"regexp"
 	"slices"
 	"strings"
@@ -27,21 +28,22 @@ import (
 	"github.com/conduitio/conduit/pkg/kcmigrate/emit"
 	"github.com/conduitio/conduit/pkg/kcmigrate/rules"
 	"github.com/conduitio/conduit/pkg/plugin/connector/builtin"
+	"github.com/go-sql-driver/mysql"
 	"github.com/matryer/is"
 )
 
 const (
-	jdbcPG    = "jdbc:postgresql://db.internal.example:5432/shop"
-	jdbcMy    = "jdbc:mysql://db.internal.example:3306/shop"
-	jdbcClass = "io.confluent.connect.jdbc.JdbcSinkConnector"
+	sinkPG    = "jdbc:postgresql://db.internal.example:5432/shop"
+	sinkMy    = "jdbc:mysql://db.internal.example:3306/shop"
+	sinkClass = "io.confluent.connect.jdbc.JdbcSinkConnector"
 )
 
-// jdbcBase is a sink with every key that would add a connector-level note set
+// jdbcSinkBase is a sink with every key that would add a connector-level note set
 // to a value that adds none, so a test sees only the note it provokes. The
 // table, credentials and converters are plain.
-func jdbcBase(extra ...string) string {
+func jdbcSinkBase(extra ...string) string {
 	cfg := map[string]string{
-		"name": "sink", "connector.class": jdbcClass, "connection.url": jdbcPG,
+		"name": "sink", "connector.class": sinkClass, "connection.url": sinkPG,
 		"connection.user": "app", "connection.password": "PLACEHOLDER_SECRET_PW",
 		"topics": "orders", "pk.mode": "record_key", "insert.mode": "insert", "delete.enabled": "false",
 		"key.converter": "org.apache.kafka.connect.json.JsonConverter", "value.converter": "org.apache.kafka.connect.json.JsonConverter",
@@ -65,7 +67,7 @@ func jdbcBase(extra ...string) string {
 	return b.String()
 }
 
-func jdbcRun(t *testing.T, extra ...string) (kcmigrate.ReportConnector, string, Result) {
+func jdbcSinkRun(t *testing.T, extra ...string) (kcmigrate.ReportConnector, string, Result) {
 	t.Helper()
 	e, err := rules.Builtin()
 	if err != nil {
@@ -73,7 +75,7 @@ func jdbcRun(t *testing.T, extra ...string) (kcmigrate.ReportConnector, string, 
 	}
 	res, err := Run(context.Background(), e, withValidator(Request{
 		ConduitVersion: "v", RequiredSettings: BuiltinRequired,
-		Inputs: []kcmigrate.Input{in("sink.properties", jdbcBase(extra...))},
+		Inputs: []kcmigrate.Input{in("sink.properties", jdbcSinkBase(extra...))},
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -89,11 +91,11 @@ func jdbcRun(t *testing.T, extra ...string) (kcmigrate.ReportConnector, string, 
 }
 
 var (
-	dsnLineJDBC   = regexp.MustCompile(`(?m)^\s+dsn: (.*)$`)
-	tableLineJDBC = regexp.MustCompile(`(?m)^\s+table: (.*)$`)
+	dsnLineSink   = regexp.MustCompile(`(?m)^\s+dsn: (.*)$`)
+	tableLineSink = regexp.MustCompile(`(?m)^\s+table: (.*)$`)
 )
 
-func destPlugin(p string) string {
+func sinkDestPlugin(p string) string {
 	m := regexp.MustCompile(`(?s)type: destination\n\s+plugin: (\S+)`).FindStringSubmatch(p)
 	if m == nil {
 		return ""
@@ -114,31 +116,31 @@ func TestJDBCSink_Connection(t *testing.T) {
 		reason string // substring of the blocking reason
 	}{
 		{"postgres keys", nil, "builtin:postgres", "postgres://app:${KC_SINK_CONNECTION_PASSWORD}@db.internal.example:5432/shop", ""},
-		{"postgres sslmode", []string{"connection.url", jdbcPG + "?sslmode=verify-full"}, "builtin:postgres", "postgres://app:${KC_SINK_CONNECTION_PASSWORD}@db.internal.example:5432/shop?sslmode=verify-full", ""},
+		{"postgres sslmode", []string{"connection.url", sinkPG + "?sslmode=verify-full"}, "builtin:postgres", "postgres://app:${KC_SINK_CONNECTION_PASSWORD}@db.internal.example:5432/shop?sslmode=verify-full", ""},
 		{"postgres default port", []string{"connection.url", "jdbc:postgresql://db.internal.example/shop"}, "builtin:postgres", "postgres://app:${KC_SINK_CONNECTION_PASSWORD}@db.internal.example:5432/shop", ""},
-		{"postgres credentials in the url", []string{"connection.url", jdbcPG + "?user=app&password=PLACEHOLDER_SECRET_URLPW", "connection.user", "-", "connection.password", "-"}, "builtin:postgres", "postgres://app:" + pw + "@db.internal.example:5432/shop", ""},
-		{"postgres same user twice", []string{"connection.url", jdbcPG + "?user=app"}, "builtin:postgres", "postgres://app:${KC_SINK_CONNECTION_PASSWORD}@db.internal.example:5432/shop", ""},
-		{"postgres user twice, differing", []string{"connection.url", jdbcPG + "?user=other"}, "builtin:postgres", "", "both give the user"},
-		{"postgres currentSchema", []string{"connection.url", jdbcPG + "?currentSchema=inventory"}, "builtin:postgres", "", "currentSchema"},
-		{"postgres ssl=true", []string{"connection.url", jdbcPG + "?ssl=true"}, "builtin:postgres", "", "driver parameter ssl"},
-		{"postgres unknown sslmode", []string{"connection.url", jdbcPG + "?sslmode=maybe"}, "builtin:postgres", "", "sslmode"},
+		{"postgres credentials in the url", []string{"connection.url", sinkPG + "?user=app&password=PLACEHOLDER_SECRET_URLPW", "connection.user", "-", "connection.password", "-"}, "builtin:postgres", "postgres://app:" + pw + "@db.internal.example:5432/shop", ""},
+		{"postgres same user twice", []string{"connection.url", sinkPG + "?user=app"}, "builtin:postgres", "postgres://app:${KC_SINK_CONNECTION_PASSWORD}@db.internal.example:5432/shop", ""},
+		{"postgres user twice, differing", []string{"connection.url", sinkPG + "?user=other"}, "builtin:postgres", "", "both give the user"},
+		{"postgres currentSchema", []string{"connection.url", sinkPG + "?currentSchema=inventory"}, "builtin:postgres", "", "currentSchema"},
+		{"postgres ssl=true", []string{"connection.url", sinkPG + "?ssl=true"}, "builtin:postgres", "", "driver parameter ssl"},
+		{"postgres unknown sslmode", []string{"connection.url", sinkPG + "?sslmode=maybe"}, "builtin:postgres", "", "sslmode"},
 		{"postgres two hosts", []string{"connection.url", "jdbc:postgresql://a.internal.example:5432,b.internal.example:5432/shop"}, "builtin:postgres", "", "several hosts"},
 		{"postgres user in the authority", []string{"connection.url", "jdbc:postgresql://app@db.internal.example:5432/shop"}, "builtin:postgres", "", "user in the authority"},
 		{"postgres no database", []string{"connection.url", "jdbc:postgresql://db.internal.example:5432/"}, "builtin:postgres", "", "exactly one database"},
-		{"postgres percent escape", []string{"connection.url", jdbcPG + "?password=a%40b"}, "builtin:postgres", "", "percent escape"},
-		{"mysql tls off", []string{"connection.url", jdbcMy + "?sslMode=DISABLED"}, "mysql", "app:${KC_SINK_CONNECTION_PASSWORD}@tcp(db.internal.example:3306)/shop?tls=false", ""},
-		{"mysql useSSL false", []string{"connection.url", jdbcMy + "?useSSL=false"}, "mysql", "app:${KC_SINK_CONNECTION_PASSWORD}@tcp(db.internal.example:3306)/shop?tls=false", ""},
-		{"mysql tls is a variable", []string{"connection.url", jdbcMy}, "mysql", "app:${KC_SINK_CONNECTION_PASSWORD}@tcp(db.internal.example:3306)/shop?tls=${KC_SINK_DESTINATION_TLS}", ""},
-		{"mysql sslMode required stays a variable", []string{"connection.url", jdbcMy + "?sslMode=REQUIRED"}, "mysql", "app:${KC_SINK_CONNECTION_PASSWORD}@tcp(db.internal.example:3306)/shop?tls=${KC_SINK_DESTINATION_TLS}", ""},
-		{"mysql serverTimezone", []string{"connection.url", jdbcMy + "?serverTimezone=UTC"}, "mysql", "", "serverTimezone"},
+		{"postgres percent escape", []string{"connection.url", sinkPG + "?password=a%40b"}, "builtin:postgres", "", "ends a part of a connection string"},
+		{"mysql tls off", []string{"connection.url", sinkMy + "?sslMode=DISABLED"}, "mysql", "app:${KC_SINK_CONNECTION_PASSWORD}@tcp(db.internal.example:3306)/shop?tls=false", ""},
+		{"mysql useSSL false", []string{"connection.url", sinkMy + "?useSSL=false"}, "mysql", "app:${KC_SINK_CONNECTION_PASSWORD}@tcp(db.internal.example:3306)/shop?tls=false", ""},
+		{"mysql tls is a variable", []string{"connection.url", sinkMy}, "mysql", "app:${KC_SINK_CONNECTION_PASSWORD}@tcp(db.internal.example:3306)/shop?tls=${KC_SINK_DESTINATION_TLS}", ""},
+		{"mysql sslMode required stays a variable", []string{"connection.url", sinkMy + "?sslMode=REQUIRED"}, "mysql", "app:${KC_SINK_CONNECTION_PASSWORD}@tcp(db.internal.example:3306)/shop?tls=${KC_SINK_DESTINATION_TLS}", ""},
+		{"mysql serverTimezone", []string{"connection.url", sinkMy + "?serverTimezone=UTC"}, "mysql", "", "serverTimezone"},
 		{"oracle", []string{"connection.url", "jdbc:oracle:thin:@db.internal.example:1521:orcl"}, "builtin:postgres", "", "PostgreSQL and MySQL only"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			is := is.New(t)
-			rc, p, _ := jdbcRun(t, tt.extra...)
-			is.Equal(destPlugin(p), tt.plugin)
-			conn := dsnLineJDBC
+			rc, p, _ := jdbcSinkRun(t, tt.extra...)
+			is.Equal(sinkDestPlugin(p), tt.plugin)
+			conn := dsnLineSink
 			if tt.plugin == "builtin:postgres" {
 				conn = urlLine
 			}
@@ -147,7 +149,7 @@ func TestJDBCSink_Connection(t *testing.T) {
 				if tt.reason == "" {
 					t.Fatal("a blocked case names its reason")
 				}
-				if !strings.Contains(e.Reason, tt.reason) && !hasEntryReason(rc, tt.reason) {
+				if !strings.Contains(e.Reason, tt.reason) && !sinkEntryReason(rc, tt.reason) {
 					t.Fatalf("no entry says %q:\n%+v", tt.reason, rc.Entries)
 				}
 				is.Equal(rc.PipelineStatus, kcmigrate.PipelineStopped)
@@ -161,7 +163,7 @@ func TestJDBCSink_Connection(t *testing.T) {
 	}
 }
 
-func hasEntryReason(rc kcmigrate.ReportConnector, sub string) bool {
+func sinkEntryReason(rc kcmigrate.ReportConnector, sub string) bool {
 	for _, e := range rc.Entries {
 		if strings.Contains(e.Reason, sub) {
 			return true
@@ -175,7 +177,7 @@ func hasEntryReason(rc kcmigrate.ReportConnector, sub string) bool {
 // URL that is not written.
 func TestJDBCSink_URLPasswordIsReportedEvenWhenRefused(t *testing.T) {
 	is := is.New(t)
-	rc, _, _ := jdbcRun(t, "connection.url", jdbcPG+"?currentSchema=x&password=PLACEHOLDER_SECRET_URLPW")
+	rc, _, _ := jdbcSinkRun(t, "connection.url", sinkPG+"?currentSchema=x&password=PLACEHOLDER_SECRET_URLPW")
 	is.True(entryFor(rc, "connection.url").Blocking)
 	_, ok := noteWith(rc, "secrets")
 	is.True(ok) // kc.secret_plaintext
@@ -185,7 +187,7 @@ func TestJDBCSink_URLPasswordIsReportedEvenWhenRefused(t *testing.T) {
 // entry is marked secret.
 func TestJDBCSink_URLPasswordBecomesVariable(t *testing.T) {
 	is := is.New(t)
-	rc, p, _ := jdbcRun(t, "connection.url", jdbcPG+"?user=app&password=PLACEHOLDER_SECRET_URLPW", "connection.user", "-", "connection.password", "-")
+	rc, p, _ := jdbcSinkRun(t, "connection.url", sinkPG+"?user=app&password=PLACEHOLDER_SECRET_URLPW", "connection.user", "-", "connection.password", "-")
 	e := entryFor(rc, "connection.url")
 	is.True(e.Secret)
 	is.Equal(e.Target.Env, "KC_SINK_CONNECTION_URL_PASSWORD")
@@ -228,7 +230,7 @@ func TestJDBCSink_TableName(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			is := is.New(t)
-			rc, p, _ := jdbcRun(t, tt.extra...)
+			rc, p, _ := jdbcSinkRun(t, tt.extra...)
 			note, hasNote := noteWith(rc, "jdbc-sink/table-name")
 			e := entryFor(rc, "table.name.format")
 			switch {
@@ -236,21 +238,21 @@ func TestJDBCSink_TableName(t *testing.T) {
 				is.True(hasNote && note.Blocking && note.Code == "kc.default_differs")
 				is.True(strings.Contains(note.Reason, tt.block))
 				is.True(note.Fix != "")
-				is.True(!tableLineJDBC.MatchString(p))
+				is.True(!tableLineSink.MatchString(p))
 			case tt.absent:
 				is.True(!hasNote)
-				is.True(!tableLineJDBC.MatchString(p))
+				is.True(!tableLineSink.MatchString(p))
 			case tt.block != "":
 				is.True(!hasNote)
 				is.True(e.Blocking && e.Status == kcmigrate.StatusUnsupported && e.Code == "kc.key_unsupported")
 				is.True(strings.Contains(e.Reason, tt.block))
 				is.True(e.Fix != "")
-				is.True(!tableLineJDBC.MatchString(p)) // nothing written for a table that is not the one Kafka Connect wrote
+				is.True(!tableLineSink.MatchString(p)) // nothing written for a table that is not the one Kafka Connect wrote
 				is.Equal(rc.PipelineStatus, kcmigrate.PipelineStopped)
 			default:
 				is.True(!hasNote)
 				is.True(!e.Blocking)
-				is.Equal(setting(t, tableLineJDBC, p), tt.table)
+				is.Equal(setting(t, tableLineSink, p), tt.table)
 			}
 		})
 	}
@@ -259,7 +261,7 @@ func TestJDBCSink_TableName(t *testing.T) {
 // The dotted-topic fix names both ways out the design amendment lists.
 func TestJDBCSink_DottedTopicFix(t *testing.T) {
 	is := is.New(t)
-	rc, _, _ := jdbcRun(t, "topics", "server.public.orders", "table.name.format", "${topic}")
+	rc, _, _ := jdbcSinkRun(t, "topics", "server.public.orders", "table.name.format", "${topic}")
 	e := entryFor(rc, "table.name.format")
 	is.True(strings.Contains(e.Fix, "field.set"))
 	is.True(strings.Contains(e.Fix, `.Metadata."opencdc.collection"`))
@@ -273,18 +275,18 @@ func TestJDBCSink_MySQLTable(t *testing.T) {
 		extra []string
 		block string
 	}{
-		{"default", []string{"connection.url", jdbcMy, "table.name.format", "${topic}"}, ""},
-		{"dotted topic", []string{"connection.url", jdbcMy, "topics", "shop.orders", "table.name.format", "${topic}"}, "splits db.table itself"},
-		{"dotted topic, quoted", []string{"connection.url", jdbcMy, "topics", "shop.orders", "table.name.format", `"${topic}"`}, "splits db.table itself"},
-		{"prefix", []string{"connection.url", jdbcMy, "table.name.format", "kafka_${topic}"}, "has no table setting"},
-		{"literal", []string{"connection.url", jdbcMy, "table.name.format", "customers"}, "has no table setting"},
-		{"absent, dotted topic", []string{"connection.url", jdbcMy, "topics", "shop.orders", "table.name.format", "-"}, "splits db.table itself"},
+		{"default", []string{"connection.url", sinkMy, "table.name.format", "${topic}"}, ""},
+		{"dotted topic", []string{"connection.url", sinkMy, "topics", "shop.orders", "table.name.format", "${topic}"}, "splits db.table itself"},
+		{"dotted topic, quoted", []string{"connection.url", sinkMy, "topics", "shop.orders", "table.name.format", `"${topic}"`}, "splits db.table itself"},
+		{"prefix", []string{"connection.url", sinkMy, "table.name.format", "kafka_${topic}"}, "has no table setting"},
+		{"literal", []string{"connection.url", sinkMy, "table.name.format", "customers"}, "has no table setting"},
+		{"absent, dotted topic", []string{"connection.url", sinkMy, "topics", "shop.orders", "table.name.format", "-"}, "splits db.table itself"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			is := is.New(t)
-			rc, p, _ := jdbcRun(t, tt.extra...)
-			is.True(!tableLineJDBC.MatchString(p)) // the mysql destination has no table setting
+			rc, p, _ := jdbcSinkRun(t, tt.extra...)
+			is.True(!tableLineSink.MatchString(p)) // the mysql destination has no table setting
 			e := entryFor(rc, "table.name.format")
 			note, hasNote := noteWith(rc, "jdbc-sink/table-name")
 			switch {
@@ -325,13 +327,13 @@ func TestJDBSink_NamedNotes(t *testing.T) {
 		{"pk.mode absent", []string{"pk.mode", "-", "delete.enabled", "true"}, map[string]string{pkNone: def, deleteOn: del}},
 		{"pk.mode NONE", []string{"pk.mode", "NONE", "delete.enabled", "true"}, map[string]string{pkNone: def, deleteOn: del}},
 		{"upsert", []string{"insert.mode", "upsert", "delete.enabled", "true"}, map[string]string{upsert: del, deleteOn: del}},
-		{"upsert, mysql", []string{"connection.url", jdbcMy, "insert.mode", "upsert", "delete.enabled", "true"}, map[string]string{upsert: del, deleteOn: del}},
+		{"upsert, mysql", []string{"connection.url", sinkMy, "insert.mode", "upsert", "delete.enabled", "true"}, map[string]string{upsert: del, deleteOn: del}},
 		{"everything", []string{"pk.mode", "none", "insert.mode", "upsert"}, map[string]string{pkNone: def, upsert: del, deleteAbsent: def}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			is := is.New(t)
-			rc, _, _ := jdbcRun(t, tt.extra...)
+			rc, _, _ := jdbcSinkRun(t, tt.extra...)
 			got := map[string]string{}
 			for _, n := range rc.Notes {
 				if slices.Contains(named, n.Rule) {
@@ -350,7 +352,7 @@ func TestJDBSink_NamedNotes(t *testing.T) {
 // The reasons say what was checked and what was not, and name the issue.
 func TestJDBCSink_NoteTexts(t *testing.T) {
 	is := is.New(t)
-	rc, _, _ := jdbcRun(t, "insert.mode", "upsert", "delete.enabled", "true", "pk.mode", "none")
+	rc, _, _ := jdbcSinkRun(t, "insert.mode", "upsert", "delete.enabled", "true", "pk.mode", "none")
 	up, _ := noteWith(rc, "jdbc-sink/upsert-key-change")
 	is.True(strings.Contains(up.Reason, "`conduit-connector-postgres#386`"))
 	is.True(strings.Contains(up.Reason, "not verified"))
@@ -362,14 +364,14 @@ func TestJDBCSink_NoteTexts(t *testing.T) {
 	is.True(strings.Contains(pk.Fix, "--accept-gap-code kc.default_differs"))
 
 	// mysql: a delete without a primary key is refused by the destination.
-	rc, _, _ = jdbcRun(t, "connection.url", jdbcMy, "delete.enabled", "true")
+	rc, _, _ = jdbcSinkRun(t, "connection.url", sinkMy, "delete.enabled", "true")
 	del, _ = noteWith(rc, "jdbc-sink/delete-enabled")
 	is.True(strings.Contains(del.Reason, "mysql.destination.delete_without_primary_key"))
-	rc, _, _ = jdbcRun(t, "connection.url", jdbcMy, "delete.enabled", "-")
+	rc, _, _ = jdbcSinkRun(t, "connection.url", sinkMy, "delete.enabled", "-")
 	absent, _ := noteWith(rc, "jdbc-sink/delete-not-enabled")
 	is.True(strings.Contains(absent.Reason, "mysql.destination.delete_without_primary_key"))
 	// The postgres reason does not name the mysql code.
-	rc, _, _ = jdbcRun(t, "delete.enabled", "-")
+	rc, _, _ = jdbcSinkRun(t, "delete.enabled", "-")
 	absent, _ = noteWith(rc, "jdbc-sink/delete-not-enabled")
 	is.True(!strings.Contains(absent.Reason, "mysql.destination"))
 }
@@ -392,7 +394,7 @@ func TestJDBCSink_Entries(t *testing.T) {
 		{"update", []string{"insert.mode", "update"}, "insert.mode", kcmigrate.StatusUnsupported, true},
 		{"pk kafka", []string{"pk.mode", "kafka"}, "pk.mode", kcmigrate.StatusUnsupported, true},
 		{"pk record_value", []string{"pk.mode", "record_value"}, "pk.mode", kcmigrate.StatusUnsupported, true},
-		{"pk record_key mysql", []string{"connection.url", jdbcMy}, "pk.mode", kcmigrate.StatusApproximated, false},
+		{"pk record_key mysql", []string{"connection.url", sinkMy}, "pk.mode", kcmigrate.StatusApproximated, false},
 		{"pk record_key postgres", nil, "pk.mode", kcmigrate.StatusTranslated, false},
 		{"auto.create true", []string{"auto.create", "true"}, "auto.create", kcmigrate.StatusUnsupported, true},
 		{"auto.evolve true", []string{"auto.evolve", "true"}, "auto.evolve", kcmigrate.StatusUnsupported, true},
@@ -413,7 +415,7 @@ func TestJDBCSink_Entries(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			is := is.New(t)
-			rc, _, _ := jdbcRun(t, tt.extra...)
+			rc, _, _ := jdbcSinkRun(t, tt.extra...)
 			e := entryFor(rc, tt.key)
 			is.Equal(e.Status, tt.status)
 			is.Equal(e.Blocking, tt.blocking)
@@ -428,7 +430,7 @@ func TestJDBCSink_Entries(t *testing.T) {
 // postgres destination does not make.
 func TestJDBCSink_RetryText(t *testing.T) {
 	is := is.New(t)
-	rc, _, _ := jdbcRun(t, "max.retries", "5", "retry.backoff.ms", "100", "connection.attempts", "2", "connection.backoff.ms", "1")
+	rc, _, _ := jdbcSinkRun(t, "max.retries", "5", "retry.backoff.ms", "100", "connection.attempts", "2", "connection.backoff.ms", "1")
 	for _, k := range []string{"max.retries", "retry.backoff.ms", "connection.attempts", "connection.backoff.ms"} {
 		e := entryFor(rc, k)
 		is.True(!e.Blocking)
@@ -441,7 +443,7 @@ func TestJDBCSink_RetryText(t *testing.T) {
 // failed, and does not block.
 func TestJDBCSink_InsertModeDefaultNote(t *testing.T) {
 	is := is.New(t)
-	rc, _, _ := jdbcRun(t, "insert.mode", "-")
+	rc, _, _ := jdbcSinkRun(t, "insert.mode", "-")
 	n, ok := noteWith(rc, "jdbc-sink/defaults/insert.mode")
 	is.True(ok && !n.Blocking && n.Code == "kc.default_differs")
 }
@@ -457,7 +459,7 @@ func TestJDBCSink_NamedAcceptance(t *testing.T) {
 		}
 		res, err := Run(context.Background(), e, withValidator(Request{
 			ConduitVersion: "v", RequiredSettings: BuiltinRequired, AcceptGaps: accept, AcceptCodes: codes,
-			Inputs: []kcmigrate.Input{in("sink.properties", jdbcBase("insert.mode", "upsert", "delete.enabled", "true"))},
+			Inputs: []kcmigrate.Input{in("sink.properties", jdbcSinkBase("insert.mode", "upsert", "delete.enabled", "true"))},
 		}))
 		if err != nil {
 			t.Fatal(err)
@@ -515,7 +517,7 @@ func TestJDBCSink_NamedAcceptanceTable(t *testing.T) {
 // variable, and so is a password in a URL parameter.
 func TestJDBCSink_Secrets(t *testing.T) {
 	is := is.New(t)
-	rc, p, _ := jdbcRun(t)
+	rc, p, _ := jdbcSinkRun(t)
 	e := entryFor(rc, "connection.password")
 	is.True(e.Secret)
 	is.Equal(e.Target.Env, "KC_SINK_CONNECTION_PASSWORD")
@@ -523,7 +525,7 @@ func TestJDBCSink_Secrets(t *testing.T) {
 	_, ok := noteWith(rc, "secrets")
 	is.True(ok)
 	// A password without a user cannot be written without guessing the user.
-	rc, p, _ = jdbcRun(t, "connection.user", "-")
+	rc, p, _ = jdbcSinkRun(t, "connection.user", "-")
 	n, ok := noteWith(rc, "jdbc-sink/user")
 	is.True(ok && n.Blocking && n.Code == "kc.key_required")
 	is.True(strings.Contains(setting(t, urlLine, p), "${KC_SINK_DESTINATION_URL}"))
@@ -537,7 +539,7 @@ func TestJDBCSink_KeyOrderDoesNotMatter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := jdbcBase("topics", "server.public.orders", "table.name.format", `"${topic}"`, "connection.url", jdbcPG+"?sslmode=require")
+	cfg := jdbcSinkBase("topics", "server.public.orders", "table.name.format", `"${topic}"`, "connection.url", sinkPG+"?sslmode=require")
 	lines := strings.Split(strings.TrimSpace(cfg), "\n")
 	reversed := make([]string, len(lines))
 	for i, l := range lines {
@@ -629,4 +631,190 @@ func TestStandaloneSpecs_JDBCSink(t *testing.T) {
 		}
 	}
 	is.Equal(plugins, []string{"mysql"})
+}
+
+// sinkRunJSON runs the sink with a JSON input, which can carry a newline or a
+// NUL in a value; overrides is key, value pairs applied over jdbcSinkBase's
+// config, "-" removing a key.
+func sinkRunJSON(t *testing.T, overrides ...string) (kcmigrate.ReportConnector, string, string) {
+	t.Helper()
+	cfg := map[string]string{}
+	for _, l := range strings.Split(strings.TrimSpace(jdbcSinkBase()), "\n") {
+		k, v, _ := strings.Cut(l, "=")
+		cfg[k] = v
+	}
+	for i := 0; i+1 < len(overrides); i += 2 {
+		if overrides[i+1] == "-" {
+			delete(cfg, overrides[i])
+		} else {
+			cfg[overrides[i]] = overrides[i+1]
+		}
+	}
+	b, err := json.Marshal(map[string]any{"name": "sink", "config": cfg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := rules.Builtin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := Run(context.Background(), e, withValidator(Request{
+		ConduitVersion: "v", RequiredSettings: BuiltinRequired,
+		Inputs: []kcmigrate.Input{in("sink.json", string(b))},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := file(res, "pipelines/sink.yaml")
+	checkPipeline(t, p)
+	rep, _ := json.Marshal(res.Report)
+	return res.Report.Connectors[0], p, string(rep)
+}
+
+// RefuseSinkConnectionPart refuses what ends a part of a connection string.
+func TestRefuseSinkConnectionPart(t *testing.T) {
+	bad := []string{
+		"a@evil.com:5432/x#", "a@b", "a:b", "a/b", "a?b", "a#b", "a%b", "a;b", "a b", "a\tb", "a\nb", "a\x00b", "a\u200bb",
+		"a\u00a0b", "a\x7fb",
+	}
+	for _, part := range []string{"host", "port", "database", "user", "password"} {
+		for _, v := range bad {
+			if emit.RefuseSinkConnectionPart(part, v) == "" {
+				t.Errorf("%s %q was not refused", part, v)
+			}
+		}
+	}
+	for _, v := range []string{"", "a$b", "a{b", "a'b", "a\"b", "a`b", "a\\b", "xKCMIGRATEx"} {
+		if emit.RefuseSinkConnectionPart("user", v) == "" {
+			t.Errorf("user %q was not refused", v)
+		}
+	}
+	// A password may be empty and may hold quotes; the operator's value never
+	// reaches the file.
+	for _, v := range []string{"", "a$b", "a'b"} {
+		if r := emit.RefuseSinkConnectionPart("password", v); r != "" {
+			t.Errorf("password %q refused: %s", v, r)
+		}
+	}
+	for _, ok := range []string{"app", "app.user-1", "db_1"} {
+		if r := emit.RefuseSinkConnectionPart("user", ok); r != "" {
+			t.Errorf("user %q refused: %s", ok, r)
+		}
+	}
+}
+
+// Hostile credential, host and database values, from connection.user,
+// connection.password and the parameters of connection.url, for both
+// destinations: each is refused as a blocking, coded entry with a fix, no
+// connection setting is written (it stays the required variable), and nothing
+// hostile reaches the pipeline file or the report.
+func TestJDBCSink_HostileConnectionParts(t *testing.T) {
+	hostile := []struct{ name, raw, query string }{
+		{"redirect", "a@evil.com:5432/x#", "a@evil.com:5432/x#"},
+		{"encoded at", "a%40b", "a%40b"},
+		{"encoded redirect", "a%40evil.com%3A5432%2Fx%23", "a%40evil.com%3A5432%2Fx%23"},
+		{"double encoded", "a%2540b", "a%2540b"},
+		{"plus is a space", "a+b", "a+b"},
+		{"space", "a%20b", "a%20b"},
+		{"newline", "a%0Ab", "a%0Ab"},
+		{"nul", "a%00b", "a%00b"},
+		{"semicolon", "a;b", "a;b"},
+	}
+	type dialect struct{ name, url, conn, plugin string }
+	dialects := []dialect{
+		{"postgres", sinkPG, "url", "builtin:postgres"},
+		{"mysql", sinkMy, "dsn", "mysql"},
+	}
+	refused := func(t *testing.T, rc kcmigrate.ReportConnector, p, rep string, d dialect, key string) {
+		t.Helper()
+		e := entryFor(rc, key)
+		if !e.Blocking || e.Code == "" || e.Fix == "" {
+			t.Fatalf("%s not refused as a blocking coded entry with a fix: %+v", key, e)
+		}
+		if got := sinkDestPlugin(p); got != d.plugin {
+			t.Fatalf("destination %s, want %s", got, d.plugin)
+		}
+		conn := dsnLineSink
+		if d.conn == "url" {
+			conn = urlLine
+		}
+		if got := setting(t, conn, p); !strings.HasPrefix(got, "${KC_SINK_DESTINATION_") {
+			t.Fatalf("a connection setting was written for a refused part: %s", got)
+		}
+		for _, bad := range []string{"evil", "\x00", "a b", "a%40b"} {
+			if strings.Contains(p, bad) || strings.Contains(rep, bad) {
+				t.Fatalf("hostile text %q reached the output", bad)
+			}
+		}
+	}
+	for _, d := range dialects {
+		for _, h := range hostile {
+			t.Run(d.name+"/url user/"+h.name, func(t *testing.T) {
+				rc, p, rep := sinkRunJSON(t, "connection.url", d.url+"?user="+h.query, "connection.user", "-", "connection.password", "-")
+				refused(t, rc, p, rep, d, "connection.url")
+			})
+			t.Run(d.name+"/url password/"+h.name, func(t *testing.T) {
+				rc, p, rep := sinkRunJSON(t, "connection.url", d.url+"?password="+h.query)
+				refused(t, rc, p, rep, d, "connection.url")
+			})
+			t.Run(d.name+"/connection.user/"+h.name, func(t *testing.T) {
+				dec, err := url.QueryUnescape(h.raw)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rc, p, rep := sinkRunJSON(t, "connection.url", d.url, "connection.user", dec)
+				refused(t, rc, p, rep, d, "connection.user")
+			})
+			t.Run(d.name+"/connection.password/"+h.name, func(t *testing.T) {
+				dec, err := url.QueryUnescape(h.raw)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rc, p, rep := sinkRunJSON(t, "connection.url", d.url, "connection.password", dec)
+				refused(t, rc, p, rep, d, "connection.password")
+			})
+		}
+		// Host and database taken from connection.url.
+		scheme := strings.SplitN(d.url, "//", 2)[0] + "//"
+		for name, u := range map[string]string{
+			"host redirect":     scheme + "db.internal.example%2F@evil.com/shop",
+			"host fragment":     scheme + "evil.com%23@db.internal.example/shop",
+			"host userinfo":     scheme + "a@evil.com:5432/shop",
+			"host space":        scheme + "db.internal.example%20x/shop",
+			"database fragment": scheme + "db.internal.example:5432/shop%23x",
+			"database slash":    scheme + "db.internal.example:5432/shop/evil.com",
+			"database encoded":  scheme + "db.internal.example:5432/shop%2F%40evil.com",
+			"port":              scheme + "db.internal.example:5432@evil.com/shop",
+		} {
+			t.Run(d.name+"/"+name, func(t *testing.T) {
+				rc, p, rep := sinkRunJSON(t, "connection.url", u, "connection.user", "-", "connection.password", "-")
+				refused(t, rc, p, rep, d, "connection.url")
+			})
+		}
+	}
+}
+
+// A value the central check accepts is written with the destination's own
+// encoder, and the host of what is emitted is the host of the URL.
+func TestJDBCSink_AcceptedPartsKeepTheHost(t *testing.T) {
+	is := is.New(t)
+	_, p, _ := sinkRunJSON(t, "connection.url", sinkPG+"?sslmode=require", "connection.user", "app.user-1")
+	const ref = "${KC_SINK_CONNECTION_PASSWORD}"
+	raw := setting(t, urlLine, p)
+	is.True(strings.Contains(raw, ":"+ref+"@")) // restored after the string was built
+	u, err := url.Parse(strings.Replace(raw, ref, "PW", 1))
+	is.NoErr(err)
+	is.Equal(u.Host, "db.internal.example:5432")
+	is.Equal(u.User.Username(), "app.user-1")
+	pw, _ := u.User.Password()
+	is.Equal(pw, "PW")
+	is.Equal(u.Path, "/shop")
+
+	_, p, _ = sinkRunJSON(t, "connection.url", sinkMy+"?sslMode=DISABLED", "connection.user", "app.user-1")
+	cfg, err := mysql.ParseDSN(setting(t, dsnLineSink, p))
+	is.NoErr(err)
+	is.Equal(cfg.Addr, "db.internal.example:3306")
+	is.Equal(cfg.User, "app.user-1")
+	is.Equal(cfg.DBName, "shop")
+	is.Equal(cfg.Passwd, "${KC_SINK_CONNECTION_PASSWORD}")
 }
