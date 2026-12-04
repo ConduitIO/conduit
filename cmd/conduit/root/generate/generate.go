@@ -77,7 +77,11 @@ type Flags struct {
 	Out        string `long:"out" usage:"path to write the generated pipeline to; defaults to a filename derived from the pipeline id, in the working directory"`
 	MaxRetries int    `long:"max-retries" usage:"how many provider calls a single generate may make, including the first"`
 	Force      bool   `long:"force" usage:"overwrite the output file if it already exists"`
-	NoColor    bool   `long:"no-color" usage:"disable colored/glyph output even on a color-capable terminal"`
+	// AllowSensitivePassthrough is the only way past the sensitive-noun
+	// floor without a covering processor. The name is deliberately long and
+	// says what it does; there is no short form.
+	AllowSensitivePassthrough bool `long:"allow-sensitive-passthrough" usage:"accept a request that mentions sensitive data (ssn, email, password, card number, ...) without a processor that removes or masks it; those fields flow through unmodified"`
+	NoColor                   bool `long:"no-color" usage:"disable colored/glyph output even on a color-capable terminal"`
 	// ConfigPath is the conduit.yaml generate reads generate.provider from.
 	// Same flag name and default as every other command that reads it.
 	ConfigPath string `long:"config.path" usage:"global conduit configuration file; generate reads generate.provider from it"`
@@ -120,11 +124,19 @@ exists, before it is shown or written. A configuration that does not pass is nev
 emitted; the command retries with the specific findings and, if it still cannot produce a
 valid pipeline, reports what was wrong.
 
-A request to remove or mask sensitive data (an ssn, a password, pii, ...) is checked too: if the
-pipeline has no processor that can change a field, the command fails with
-generate.sensitive_intent_unverified and writes nothing, rather than hand back a valid pipeline that
-still delivers the value. Name the field and the action, or add the processor the request asks for.
-With --json, the result's intent block reports what was verified.
+A request that mentions sensitive data is held to a floor that fails closed. The words that count
+are ssn, social security, email, password (passwd, pwd), phone, credit card or card number, dob or
+date of birth, address, iban, account number, token, api key, secret, credential and pii, in plural,
+snake_case and camelCase forms (user_password, customerEmail). The check looks at those nouns, not at
+the verb: "remove the ssn", "keep everything except the password" and "copy users including emails"
+are all held to it. The command fails with generate.sensitive_intent_unverified and writes nothing
+unless, for every such noun, either:
+  - the pipeline has a field.exclude or field.set processor, with no condition, whose configured
+    field names that noun (a standalone processor or a script never counts, because its name proves
+    nothing about which field it touches); or
+  - you pass --allow-sensitive-passthrough, which says that those fields flow through unmodified.
+With --json, a failure is the error envelope (code, message, suggestion) and a success reports
+intent.sensitiveNouns and intent.sensitivePassthrough.
 
 This command never deploys anything. It writes a file; deploying it is the same explicit
 'conduit pipelines deploy' step a hand-written pipeline needs.
@@ -204,10 +216,18 @@ type Intent struct {
 	// Capabilities are the processor capabilities the request clearly asked
 	// for and the pipeline was checked to contain.
 	Capabilities []string `json:"capabilities"`
-	// SensitiveRequest is true when the request asked to remove or mask
-	// sensitive data. Verified then means a field-changing processor is
-	// present, not that it covers every field the request named.
+	// SensitiveRequest is true when the request mentions a sensitive noun.
 	SensitiveRequest bool `json:"sensitiveRequest"`
+	// SensitiveNouns are the canonical nouns (ssn, email, password, phone,
+	// card, dob, address, iban, account, token, apikey, secret, credential,
+	// pii) the request mentioned. Verified means each one is covered by a
+	// field.exclude or field.set processor on a field that names it, unless
+	// SensitivePassthrough says otherwise.
+	SensitiveNouns []string `json:"sensitiveNouns"`
+	// SensitivePassthrough is true when --allow-sensitive-passthrough is what
+	// let the result through: a sensitive noun has no covering processor and
+	// its field flows through unmodified.
+	SensitivePassthrough bool `json:"sensitivePassthrough"`
 }
 
 // Summary is the --json summary block.
@@ -261,10 +281,11 @@ func (c *Command) ExecuteWithResult(ctx context.Context) (cecdysis.Outcome, erro
 	}
 
 	generated, err := gen.Generate(ctx, gen.Input{
-		Prompt:      c.args.Prompt,
-		Provider:    p,
-		Model:       c.flags.Model,
-		MaxAttempts: c.flags.MaxRetries,
+		Prompt:                    c.args.Prompt,
+		Provider:                  p,
+		Model:                     c.flags.Model,
+		MaxAttempts:               c.flags.MaxRetries,
+		AllowSensitivePassthrough: c.flags.AllowSensitivePassthrough,
 	})
 	if err != nil {
 		return cecdysis.Outcome{}, err
@@ -291,9 +312,11 @@ func (c *Command) ExecuteWithResult(ctx context.Context) (cecdysis.Outcome, erro
 			Path:     path,
 			Pipeline: generated.Candidate,
 			Intent: Intent{
-				Verified:         true,
-				Capabilities:     append([]string{}, generated.Intent.Capabilities...),
-				SensitiveRequest: generated.SensitiveRequest,
+				Verified:             true,
+				Capabilities:         append([]string{}, generated.Intent.Capabilities...),
+				SensitiveRequest:     generated.SensitiveRequest,
+				SensitiveNouns:       append([]string{}, generated.SensitiveNouns...),
+				SensitivePassthrough: generated.SensitivePassthrough,
 			},
 		},
 	}, nil
@@ -326,9 +349,15 @@ func (c *Command) Render(outcome cecdysis.Outcome) string {
 		fmt.Fprintf(&b, " · %d tokens", summary.TokensUsed)
 	}
 	fmt.Fprintf(&b, "\nWrote %s (not deployed).\n", result.Path)
-	if result.Intent.SensitiveRequest {
-		b.WriteString("Your request asked to remove or mask sensitive data. The pipeline has a processor that changes fields;\n" +
-			"check that it covers every field you meant before deploying.\n")
+	switch {
+	case result.Intent.SensitivePassthrough:
+		b.WriteString("WARNING: --allow-sensitive-passthrough was set. Your request mentions sensitive data (" +
+			strings.Join(result.Intent.SensitiveNouns, ", ") + ") and the pipeline does not remove or mask all of it:\n" +
+			"those fields flow through unmodified.\n")
+	case result.Intent.SensitiveRequest:
+		b.WriteString("Your request mentions sensitive data (" + strings.Join(result.Intent.SensitiveNouns, ", ") +
+			"). Each is named by a field.exclude or field.set processor;\n" +
+			"check that the field paths are the ones you meant before deploying.\n")
 	}
 
 	b.WriteString("\nNext steps:\n")

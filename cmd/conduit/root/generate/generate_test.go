@@ -100,7 +100,7 @@ func TestFlags_NoApplyPathExists(t *testing.T) {
 		is.True(!slices.Contains(names, forbidden))
 	}
 	slices.Sort(names)
-	is.Equal(names, []string{"config.path", "force", "max-retries", "model", "no-color", "out", "provider"})
+	is.Equal(names, []string{"allow-sensitive-passthrough", "config.path", "force", "max-retries", "model", "no-color", "out", "provider"})
 }
 
 // generate ships as a preview: it reliably picks connectors but often drops
@@ -359,5 +359,44 @@ func TestExecuteWithResult_SensitiveRequestWithProcessor_ReportsIntent(t *testin
 	result, _ := outcome.Result.(Result)
 	is.True(result.Intent.Verified)
 	is.True(result.Intent.SensitiveRequest)
-	is.True(strings.Contains(cmd.Render(outcome), "check that it covers every field"))
+	is.Equal(result.Intent.SensitiveNouns, []string{"pii"})
+	is.True(!result.Intent.SensitivePassthrough)
+	is.True(strings.Contains(cmd.Render(outcome), "check that the field paths are the ones you meant"))
+}
+
+// A request that only mentions a noun, with no masking intent, is refused with
+// the coded error whose fix names both ways out, and writes nothing.
+func TestExecuteWithResult_SensitiveNounWithoutIntent_NamesBothFixes(t *testing.T) {
+	is := is.New(t)
+	out := filepath.Join(t.TempDir(), "users.yaml")
+	cmd, _ := newTestCommand(t, "copy postgres users to s3 including emails", Flags{Out: out, MaxRetries: 2}, sensitiveBase)
+
+	_, err := cmd.ExecuteWithResult(context.Background())
+
+	ce, ok := conduiterr.Get(err)
+	is.True(ok)
+	is.Equal(ce.Code, gen.CodeSensitiveIntentUnverified)
+	is.True(strings.Contains(ce.Suggestion, "field.exclude"))
+	is.True(strings.Contains(ce.Suggestion, "--allow-sensitive-passthrough"))
+	_, statErr := os.Stat(out)
+	is.True(os.IsNotExist(statErr))
+}
+
+// --allow-sensitive-passthrough lets the same request through, and both the
+// JSON result and the human output say the field flows through unmodified.
+func TestExecuteWithResult_AllowSensitivePassthrough_IsLoud(t *testing.T) {
+	is := is.New(t)
+	out := filepath.Join(t.TempDir(), "users.yaml")
+	cmd, _ := newTestCommand(t, "copy postgres users to s3 including emails",
+		Flags{Out: out, MaxRetries: 2, AllowSensitivePassthrough: true}, sensitiveBase)
+
+	outcome, err := cmd.ExecuteWithResult(context.Background())
+
+	is.NoErr(err)
+	result, _ := outcome.Result.(Result)
+	is.True(result.Intent.SensitivePassthrough)
+	is.Equal(result.Intent.SensitiveNouns, []string{"email"})
+	rendered := cmd.Render(outcome)
+	is.True(strings.Contains(rendered, "WARNING: --allow-sensitive-passthrough"))
+	is.True(strings.Contains(rendered, "flow through unmodified"))
 }
