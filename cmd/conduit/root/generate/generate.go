@@ -128,14 +128,16 @@ A request that mentions sensitive data is held to a floor that fails closed. The
 are ssn, social security, email, password (passwd, pwd), phone, credit card or card number, dob or
 date of birth, address, iban, account number, token, api key, secret, credential, pii, passport,
 driver license, national id, routing number, tax id, health or medical terms, biometric data, private
-key and security answer, in plural, snake_case and camelCase forms (user_password, customerEmail). The check looks at those nouns, not at
+key, security answer, mobile, cvv, pan, ip address, access key and sensitive/personal data wording, in plural, snake_case and camelCase forms (user_password, customerEmail). The check looks at those nouns, not at
 the verb: "remove the ssn", "keep everything except the password" and "copy users including emails"
 are all held to it. The command fails with generate.sensitive_intent_unverified and writes nothing
 unless, for every such noun, either:
   - the pipeline has a field.exclude processor, or a field.set whose value is a constant (such as
-    "***") rather than a template that reads the field, with no condition, whose configured field
-    names that noun (a standalone processor or a script never counts, because its name proves
-    nothing about which field it touches); or
+    "***") or a template of specific non-sensitive paths, with no condition, on the data field the
+    request names: .Payload.After.<field>, and .Payload.Before.<field> too unless the source never
+    emits a before image (generator, file, s3). The segment must be the noun itself, not a name
+    that contains it (ssn_verified, .Metadata.ssn do not count). A standalone processor or a
+    script never counts, because its name proves nothing about which field it touches; or
   - you pass --allow-sensitive-passthrough, which says that those fields flow through unmodified.
 With --json, a failure is the error envelope (code, message, suggestion) and a success reports
 intent.sensitiveNouns and intent.sensitivePassthrough.

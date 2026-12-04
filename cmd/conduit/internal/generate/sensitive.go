@@ -43,9 +43,11 @@ import (
 // generate.sensitive_intent_unverified unless, for every such noun, either:
 //
 //	(a) the generated pipeline has an unconditional field.exclude, or a
-//	    field.set whose value is a constant literal or a template that reads
-//	    no sensitive field (masksWithValue), whose configured field names
-//	    that noun; or
+//	    field.set whose value is a constant or a template made only of
+//	    specific non-sensitive paths (masksWithValue), on the data field the
+//	    request names: .Payload.After.<noun>, and .Payload.Before.<noun> too
+//	    when the source may emit a before image (noBeforeSources), matching
+//	    whole path segments, never substrings (fieldCovers); or
 //	(b) the caller passed Input.AllowSensitivePassthrough
 //	    (--allow-sensitive-passthrough), which says in its own name that the
 //	    sensitive fields flow through unmodified.
@@ -86,6 +88,7 @@ const (
 	nounBiometric      = "biometric"
 	nounPrivateKey     = "privatekey"
 	nounSecurityAnswer = "securityanswer"
+	nounIP             = "ip"
 )
 
 // sensitivePhrase is a run of words (singular, lowercase) that names noun.
@@ -102,30 +105,31 @@ var sensitiveNounTable = []struct {
 	noun    string
 	phrases string // comma-separated
 }{
-	{nounSSN, "ssn, social security"},
-	{nounEmail, "email, e mail"},
-	{nounPassword, "password, passwd, pwd, passcode, passphrase"},
-	{nounPhone, "phone, telephone"},
-	{nounCard, "credit card, debit card, card number, creditcard, cardnumber, cc, ccn"},
+	{nounSSN, "ssn, social security, social sec, soc sec"},
+	{nounEmail, "email, e mail, email address, emailaddress"},
+	{nounPassword, "password, passwd, pwd, passcode, passphrase, pin, otp, one time password"},
+	{nounPhone, "phone, telephone, mobile, cell number, cell phone, cellphone"},
+	{nounCard, "credit card, debit card, card number, card no, creditcard, cardnumber, cc, ccn, cvv, cvv2, cvc, cvc2, pan"},
 	{nounDOB, "dob, date of birth, birth date, birthdate, birthday"},
 	{nounAddress, "address"},
 	{nounIBAN, "iban"},
-	{nounAccount, "account number, accountnumber, bank account"},
-	{nounToken, "token"},
-	{nounAPIKey, "api key, apikey"},
+	{nounAccount, "account number, account no, accountnumber, bank account"},
+	{nounToken, "token, jwt, auth header, authorization header"},
+	{nounAPIKey, "api key, apikey, access key, accesskey"},
 	{nounSecret, "secret, client secret, clientsecret"},
 	{nounCredential, "credential"},
 	{nounPassport, "passport"},
-	{nounLicense, "driver license, driver s license, drivers license, driving license, driverslicense, license number, licence number, licensenumber"},
+	{nounLicense, "driver license, driver s license, drivers license, driving license, driverslicense, license number, licensenumber, driver licence, driver s licence, drivers licence, driving licence, licence number, licencenumber"},
 	{nounNationalID, "national id, national identifier, national identification, nationalid, sin, nino, social insurance, national insurance"},
 	{nounRouting, "routing number, routingnumber, routing no"},
 	{nounTaxID, "tax id, taxid, tax identification, taxpayer id, ein, itin"},
 	// Health words are matched after singular(): "diagnosis" reads "diagnosi".
-	{nounHealth, "medical, health, diagnosi, diagnose, prescription"},
+	{nounHealth, "medical, health, diagnosi, diagnose, prescription, phi"},
 	{nounBiometric, "biometric, fingerprint, faceprint"},
 	{nounPrivateKey, "private key, privatekey"},
 	{nounSecurityAnswer, "security answer, security question, securityanswer"},
-	{nounPII, "pii, personal data, personal information"},
+	{nounIP, "ip address, ipaddress, ip addr"},
+	{nounPII, "pii, personal data, personal information, personal detail, personally identifiable, pci, sensitive data, sensitive field, sensitive column, confidential data, confidential field, confidential column"},
 }
 
 // sensitivePhrases is sensitiveNounTable flattened for matching.
@@ -183,11 +187,17 @@ func mentionedSensitiveNouns(text string) []string {
 	return out
 }
 
+// dottedAcronym matches a spelled-out acronym: "D.O.B.", "S.S.N", "S-S-N".
+var dottedAcronym = regexp.MustCompile(`(?i)\b(?:[a-z][.\-]){2,}[a-z]\b`)
+
 // sensitiveWords splits text into lowercase singular words. Identifiers are
 // split at underscores and camelCase humps, so "user_password",
 // "customerEmail" and "CustomerSSN" yield their parts; hyphens, spaces and
 // apostrophes separate words, and any other punctuation is a wordBreak.
 func sensitiveWords(text string) []string {
+	text = dottedAcronym.ReplaceAllStringFunc(text, func(m string) string {
+		return strings.NewReplacer(".", "", "-", "").Replace(m)
+	})
 	var out []string
 	var raw []rune
 	flush := func() {
@@ -258,26 +268,57 @@ func singular(w string) string {
 	return w
 }
 
+// side is where a field lives in a record.
+type side int
+
+const (
+	sideAfter side = iota
+	sideBefore
+)
+
+// noBeforeSources are builtin sources known to emit records with no
+// .Payload.Before image. Any other source (a CDC source, a standalone plugin,
+// a name this table does not know) is assumed to emit one, so the floor asks
+// for both sides: masking only .After leaves .Before exposed.
+var noBeforeSources = map[string]bool{connGenerator: true, connFile: true, "s3": true}
+
 // uncoveredSensitiveNouns returns the nouns no processor in candidate covers
 // (condition (a) of the floor), in the order given. A candidate that does not
 // parse covers nothing. Every pipeline in the candidate must cover a noun, so
 // a second pipeline cannot leak what the first protects.
-func uncoveredSensitiveNouns(ctx context.Context, nouns []string, candidate string) []string {
+//
+// prompt supplies the compound identifiers the request wrote out
+// ("user_password", "customerEmail"): a field whose whole name is one of them
+// is the field the request named.
+func uncoveredSensitiveNouns(ctx context.Context, prompt string, nouns []string, candidate string) []string {
 	pipelines, _ := yamlparser.NewParser(log.Nop()).Parse(ctx, strings.NewReader(candidate))
 	if len(pipelines) == 0 {
 		return slices.Clone(nouns)
 	}
+	idents := promptIdentifiers(prompt)
 	var missing []string
 	for _, p := range pipelines {
-		covered := coveredNouns(allProcessors(p))
+		after, before := coveredNouns(allProcessors(p), idents)
+		needBefore := sourceEmitsBefore(p)
 		for _, n := range nouns {
-			if !nounCovered(n, covered) && !slices.Contains(missing, n) {
+			covered := nounCovered(n, after) && (!needBefore || nounCovered(n, before))
+			if !covered && !slices.Contains(missing, n) {
 				missing = append(missing, n)
 			}
 		}
 	}
-	// Keep the request's order.
 	return slices.DeleteFunc(slices.Clone(nouns), func(n string) bool { return !slices.Contains(missing, n) })
+}
+
+// sourceEmitsBefore reports whether any source of p may emit a .Payload.Before
+// image: every source not in noBeforeSources.
+func sourceEmitsBefore(p config.Pipeline) bool {
+	for _, c := range p.Connectors {
+		if c.Type == config.TypeSource && !noBeforeSources[builtinProcessorName(c.Plugin)] {
+			return true
+		}
+	}
+	return false
 }
 
 // nounCovered reports whether n is among covered. The class noun pii is
@@ -287,15 +328,41 @@ func nounCovered(n string, covered []string) bool {
 	if n == nounPII {
 		return len(covered) > 0
 	}
-	return slices.Contains(covered, n)
+	return slices.Contains(covered, n) || slices.Contains(covered, wholeContainer)
 }
 
-// coveredNouns returns the sensitive nouns named by the configured field of
-// every unconditional masking processor in procs. Only maskingProcessors
-// count, only through their field setting, and a processor with a condition
-// protects only the records it matches, so it covers nothing.
-func coveredNouns(procs []config.Processor) []string {
-	var out []string
+// wholeContainer stands in a covered set for a field.exclude of the whole
+// .Payload.After (or .Before) image, which removes every field on that side.
+const wholeContainer = "*"
+
+// promptIdentifiers returns the compound identifiers in prompt (words with an
+// underscore or a camelCase hump), normalized by identKey.
+func promptIdentifiers(prompt string) map[string]bool {
+	out := map[string]bool{}
+	for _, w := range strings.FieldsFunc(prompt, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_'
+	}) {
+		if strings.Contains(w, "_") || len(splitIdentifier([]rune(w))) > 1 {
+			out[identKey(w)] = true
+		}
+	}
+	return out
+}
+
+// identKey lowercases an identifier and drops its underscores.
+func identKey(s string) string {
+	return strings.ReplaceAll(strings.ToLower(s), "_", "")
+}
+
+// coveredNouns returns the sensitive nouns covered on the After and Before
+// side by the unconditional masking processors in procs. Only maskingProcessors
+// count, only through their field setting; a processor with a condition
+// protects only the records it matches, so it covers nothing; and a field.set
+// counts only if masksWithValue proves its value masks. A covering path is
+// .Payload.After.<field> or .Payload.Before.<field> where the whole segment
+// is the noun (fieldCovers): .Metadata.ssn, .Key.ssn, ssn_verified and
+// .Payload.Before.ssn alone (for the After side) do not cover it.
+func coveredNouns(procs []config.Processor, idents map[string]bool) (after, before []string) {
 	for _, p := range procs {
 		name := builtinProcessorName(p.Plugin)
 		key, ok := maskingProcessors[name]
@@ -307,10 +374,80 @@ func coveredNouns(procs []config.Processor) []string {
 		if name == procFieldSet && !masksWithValue(p.Settings["value"]) {
 			continue
 		}
-		for _, n := range sensitiveNounsInField(p.Settings[key]) {
-			if !slices.Contains(out, n) {
-				out = append(out, n)
+		for _, f := range strings.Split(p.Settings[key], ",") {
+			sd, nouns, ok := fieldCovers(strings.TrimSpace(f), name == procFieldExclude, idents)
+			if !ok {
+				continue
 			}
+			if sd == sideAfter || sd < 0 {
+				after = appendUnique(after, nouns...)
+			}
+			if sd == sideBefore || sd < 0 {
+				before = appendUnique(before, nouns...)
+			}
+		}
+	}
+	return after, before
+}
+
+func appendUnique(dst []string, v ...string) []string {
+	for _, x := range v {
+		if !slices.Contains(dst, x) {
+			dst = append(dst, x)
+		}
+	}
+	return dst
+}
+
+// fieldCovers parses a configured field path. It returns the side (or -1 for
+// both, from an exclude of the whole .Payload) and the nouns the path covers.
+// ok is false for any path it does not recognize as a data field, which
+// covers nothing.
+func fieldCovers(field string, isExclude bool, idents map[string]bool) (sd side, nouns []string, ok bool) {
+	segs := strings.Split(strings.TrimPrefix(field, "."), ".")
+	if len(segs) < 1 || !strings.EqualFold(segs[0], "Payload") {
+		return 0, nil, false
+	}
+	if len(segs) == 1 {
+		return -1, []string{wholeContainer}, isExclude
+	}
+	switch {
+	case strings.EqualFold(segs[1], "After"):
+		sd = sideAfter
+	case strings.EqualFold(segs[1], "Before"):
+		sd = sideBefore
+	default:
+		return 0, nil, false
+	}
+	if len(segs) == 2 {
+		return sd, []string{wholeContainer}, isExclude
+	}
+	if len(segs) > 3 {
+		return 0, nil, false // a nested path covers a nested value, not the field
+	}
+	return sd, segmentNouns(segs[2], idents), true
+}
+
+// segmentNouns returns the nouns a single field name is, as a whole: its
+// words equal one noun phrase exactly ("ssn", "social_security",
+// "date_of_birth", with an optional trailing "number"), or the name is a compound identifier the request itself
+// wrote ("user_password"). A name that only contains a noun ("ssn_verified",
+// "email_flag") is a different field and covers nothing.
+func segmentNouns(seg string, idents map[string]bool) []string {
+	words := sensitiveWords(seg)
+	var out []string
+	// A trailing "number" is the same field ("passport_number").
+	if n := len(words); n > 1 && (words[n-1] == "number" || words[n-1] == "no" || words[n-1] == "num") {
+		words = words[:n-1]
+	}
+	for _, p := range sensitivePhrases {
+		if slices.Equal(words, p.words) && !slices.Contains(out, p.noun) {
+			out = append(out, p.noun)
+		}
+	}
+	if idents[identKey(seg)] {
+		for _, n := range mentionedSensitiveNouns(seg) {
+			out = appendUnique(out, n)
 		}
 	}
 	return out
@@ -319,38 +456,46 @@ func coveredNouns(procs []config.Processor) []string {
 // templateAction matches one {{ ... }} action in a field.set value.
 var templateAction = regexp.MustCompile(`\{\{(.*?)\}\}`)
 
-// fieldReference matches a field reference such as .Payload.After.ssn.
-var fieldReference = regexp.MustCompile(`\.[A-Za-z_][A-Za-z0-9_.]*`)
+// fieldReference matches a field reference such as .Payload.After.id.
+var fieldReference = regexp.MustCompile(`\.[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*`)
 
-// wholeRecordRefs are references that can carry any field, including the
-// protected one: a template that reads them is not known to mask anything.
-var wholeRecordRefs = []string{".payload", ".payload.after", ".payload.before", ".key", ".metadata", ".position", ".operation"}
+// literalOrString matches a quoted string or a number inside an action.
+var literalOrString = regexp.MustCompile("\"(?:[^\"\\\\]|\\\\.)*\"|`[^`]*`|\\b[0-9]+(?:\\.[0-9]+)?\\b")
+
+// safeFunctions are the only functions an action may call. They transform
+// their arguments and cannot read the record on their own.
+var safeFunctions = map[string]bool{"upper": true, "lower": true, "trim": true, "print": true, "printf": true, "toString": true}
 
 // masksWithValue reports whether a field.set value overwrites the field
-// without carrying sensitive data back in. A constant literal ("***") does.
-// A template does only if it reads no sensitive field and no whole-record
-// reference, and uses neither index nor a bare dot, which can reach any field
-// by name or by position. "{{ .Payload.After.ssn }}" sets the field to
-// itself and masks nothing; neither does a template copying another
-// sensitive field.
+// without carrying sensitive data back in. It is an allowlist: a constant
+// literal passes, and a template passes only if every field reference it
+// makes is a specific, non-sensitive path (.Payload.After.<field>,
+// .Payload.Before.<field>, .Metadata.<key> or .Key.<field>) and every other
+// word is a quoted string, a number, punctuation or a safeFunctions name.
+// Anything it cannot prove safe does not count: `$`, `.`, `.Payload`,
+// `.Payload.After`, `toJson`, `index`, `if`, `range`, variables and unknown
+// functions all read the record broadly.
 func masksWithValue(value string) bool {
 	actions := templateAction.FindAllStringSubmatch(value, -1)
 	if len(actions) == 0 {
-		return true
+		return !strings.Contains(value, "{{")
 	}
-	if len(sensitiveNounsInField(value)) > 0 {
+	// Text outside the actions is literal; an unterminated "{{" is not.
+	if strings.Contains(templateAction.ReplaceAllString(value, ""), "{{") {
 		return false
 	}
 	for _, a := range actions {
-		body := a[1]
-		for _, tok := range strings.Fields(body) {
-			switch strings.Trim(tok, "()|") {
-			case ".", "index", "slice", "call", "get", "printf", "with", "range":
+		body := literalOrString.ReplaceAllString(a[1], " ")
+		for _, ref := range fieldReference.FindAllString(body, -1) {
+			if !specificDataPath(ref) || len(mentionedSensitiveNouns(ref)) > 0 {
 				return false
 			}
 		}
-		for _, ref := range fieldReference.FindAllString(body, -1) {
-			if slices.Contains(wholeRecordRefs, strings.ToLower(strings.TrimRight(ref, "."))) {
+		rest := fieldReference.ReplaceAllString(body, " ")
+		for _, tok := range strings.FieldsFunc(rest, func(r rune) bool {
+			return unicode.IsSpace(r) || r == '(' || r == ')' || r == '|'
+		}) {
+			if !safeFunctions[tok] {
 				return false
 			}
 		}
@@ -358,19 +503,18 @@ func masksWithValue(value string) bool {
 	return true
 }
 
-// sensitiveNounsInField is sensitiveNouns for a configured field path. It
-// skips the class-level verb rule, which is about prompts.
-func sensitiveNounsInField(field string) []string {
-	words := sensitiveWords(field)
-	var out []string
-	for i := range words {
-		for _, p := range sensitivePhrases {
-			if p.noun != nounPII && i+len(p.words) <= len(words) && slices.Equal(words[i:i+len(p.words)], p.words) && !slices.Contains(out, p.noun) {
-				out = append(out, p.noun)
-			}
-		}
+// specificDataPath reports whether ref names one specific value rather than a
+// container: at least a field under .Payload.After/.Before, or a key under
+// .Metadata or .Key.
+func specificDataPath(ref string) bool {
+	segs := strings.Split(strings.TrimPrefix(ref, "."), ".")
+	switch strings.ToLower(segs[0]) {
+	case "payload":
+		return len(segs) >= 3 && (strings.EqualFold(segs[1], "After") || strings.EqualFold(segs[1], "Before"))
+	case "metadata", "key":
+		return len(segs) >= 2
 	}
-	return out
+	return false
 }
 
 // maskVerbs and excludeVerbs only choose which processor the error
