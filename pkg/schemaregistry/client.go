@@ -22,6 +22,8 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"sync"
+	"time"
 
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/log"
@@ -43,6 +45,14 @@ type Client struct {
 	idCache             *cache.Cache[int, sr.Schema]
 	subjectDigestCache  *cache.Cache[subjectDigest, sr.SubjectSchema]
 	subjectVersionCache *cache.Cache[subjectVersion, sr.SubjectSchema]
+
+	latestMu    sync.Mutex
+	latestCache map[string]latestEntry
+}
+
+type latestEntry struct {
+	schema    sr.SubjectSchema
+	fetchedAt time.Time
 }
 
 type (
@@ -261,6 +271,37 @@ func (c *Client) SchemaBySubjectVersion(ctx context.Context, subject string, ver
 		return sr.SubjectSchema{}, err
 	}
 	logEvent.Msg("schema cache hit")
+	return ss, nil
+}
+
+// LatestSchema returns the latest version of a subject (#1095). The answer is
+// kept for maxAge: an answer fetched less than maxAge ago is served from
+// memory, maxAge 0 always asks the registry, and a negative maxAge never asks
+// again once an answer is held (Confluent's latest.cache.ttl.sec of -1).
+// A failed lookup is not cached, so a transient registry error does not stick.
+// The latest version is never stored in the by-version cache under a
+// "latest" key, which would go stale; only the resolved version is.
+func (c *Client) LatestSchema(ctx context.Context, subject string, maxAge time.Duration) (sr.SubjectSchema, error) {
+	c.latestMu.Lock()
+	e, ok := c.latestCache[subject]
+	c.latestMu.Unlock()
+	if ok && (maxAge < 0 || (maxAge > 0 && time.Since(e.fetchedAt) < maxAge)) {
+		return e.schema, nil
+	}
+
+	ss, err := c.client.SchemaByVersion(ctx, subject, -1)
+	if err != nil {
+		return sr.SubjectSchema{}, cerrors.Errorf("failed to get the latest schema of subject %q: %w", subject, urlredact.Error(err))
+	}
+	c.idCache.Set(ss.ID, ss.Schema)
+	c.subjectVersionCache.Set(newSubjectVersion(ss.Subject, ss.Version), ss)
+
+	c.latestMu.Lock()
+	if c.latestCache == nil {
+		c.latestCache = map[string]latestEntry{}
+	}
+	c.latestCache[subject] = latestEntry{schema: ss, fetchedAt: time.Now()}
+	c.latestMu.Unlock()
 	return ss, nil
 }
 

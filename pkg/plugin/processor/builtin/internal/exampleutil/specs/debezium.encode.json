@@ -71,8 +71,14 @@
       },
       "schema.auto.register": {
         "default": "true",
-        "description": "AutoRegister mirrors auto.register.schemas. Only true is supported: the\nregistry client has no lookup of an existing schema by text yet.",
+        "description": "AutoRegister mirrors auto.register.schemas. false is supported only\ntogether with schema.use.latest: the registry client has no lookup of an\nexisting schema by its text.",
         "type": "bool",
+        "validations": []
+      },
+      "schema.latest.cache.ttl.sec": {
+        "default": "-1",
+        "description": "LatestCacheTTLSeconds mirrors latest.cache.ttl.sec: how long a looked-up\nlatest schema is kept. -1 (the default) never refreshes, 0 asks the\nregistry for every record.",
+        "type": "int",
         "validations": []
       },
       "schema.subject.name.strategy.key": {
@@ -99,7 +105,7 @@
       },
       "schema.use.latest": {
         "default": "false",
-        "description": "UseLatest mirrors use.latest.version. Not supported yet (#1095); true is\nrefused at configure time.",
+        "description": "UseLatest mirrors use.latest.version: instead of registering, the\nsubject's latest registered schema is looked up and its ID used. The\nlatest schema must equal the one Debezium would register for the record;\na different one fails the record with debezium.latest_schema_mismatch\n(converting the data to an arbitrary registered schema is not\nsupported).",
         "type": "bool",
         "validations": []
       },
@@ -188,6 +194,7 @@
         "key.converter": "json",
         "key.json.schemas.enable": "false",
         "schema.auto.register": "true",
+        "schema.latest.cache.ttl.sec": "-1",
         "schema.subject.name.strategy.key": "TopicNameStrategy",
         "schema.subject.name.strategy.value": "TopicNameStrategy",
         "schema.use.latest": "false",
@@ -271,6 +278,7 @@
         "key.converter": "json",
         "key.json.schemas.enable": "false",
         "schema.auto.register": "true",
+        "schema.latest.cache.ttl.sec": "-1",
         "schema.subject.name.strategy.key": "TopicNameStrategy",
         "schema.subject.name.strategy.value": "TopicNameStrategy",
         "schema.use.latest": "false",

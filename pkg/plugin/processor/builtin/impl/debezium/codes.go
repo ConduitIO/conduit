@@ -54,6 +54,13 @@ var (
 	// Avro schema fails. It is transient: the same record can succeed once the
 	// registry answers, so it is not on the engine-fatal list.
 	CodeRegistryUnavailable = conduiterr.Register("debezium.registry_unavailable", codes.Unavailable)
+	// CodeLatestSchemaMismatch is raised for a record when schema.use.latest is
+	// on and the subject's latest registered schema is not the schema Debezium
+	// would register for it (a schema changed in the source and not in the
+	// registry, or one registered by hand). The record fails: converting the
+	// data to a different schema is not supported, and writing under an ID
+	// whose schema differs from the data would corrupt it (invariant 6).
+	CodeLatestSchemaMismatch = conduiterr.Register("debezium.latest_schema_mismatch", codes.FailedPrecondition)
 	// CodeInvalidName is raised when a Connect schema or field name is not a
 	// valid Avro name. The Avro converter's scrub.invalid.names is not
 	// supported, so the record fails instead of being renamed (invariant 6).

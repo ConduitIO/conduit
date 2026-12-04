@@ -21,6 +21,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"reflect"
 	"regexp"
 	"strconv"
 	"sync"
@@ -39,6 +40,12 @@ type schemaRegisterer interface {
 	RegisterSchema(ctx context.Context, subject string, s sr.Schema) (sr.SubjectSchema, error)
 }
 
+// schemaLatestGetter is the registry client's lookup of a subject's latest
+// schema, used by schema.use.latest (#1095).
+type schemaLatestGetter interface {
+	LatestSchema(ctx context.Context, subject string, maxAge time.Duration) (sr.SubjectSchema, error)
+}
+
 // Subject name strategies, as the Confluent serializers name them.
 const (
 	strategyTopicName       = "TopicNameStrategy"
@@ -55,6 +62,11 @@ type avroSerializer struct {
 	keyStrategy   string
 	valueStrategy string
 
+	// latest, when set, replaces registration: the subject's latest schema is
+	// looked up (kept for latestTTL) and must equal the generated one.
+	latest    schemaLatestGetter
+	latestTTL time.Duration
+
 	mu    sync.Mutex
 	cache *lruCache
 }
@@ -67,6 +79,18 @@ type avroCacheKey struct {
 type avroEntry struct {
 	id     int
 	schema *schema
+	// text and subject are kept for schema.use.latest, which resolves the ID
+	// per use (the latest version can move) and compares the registered text
+	// with text. checkedID is the last registered ID that matched.
+	text, subject string
+	checkedID     int
+}
+
+// useLatest switches the serializer from registering schemas to looking up the
+// subject's latest one.
+func (a *avroSerializer) useLatest(l schemaLatestGetter, ttl time.Duration) {
+	a.latest = l
+	a.latestTTL = ttl
 }
 
 // avroCacheMaxEntries bounds the schema cache. Each entry holds a generated
@@ -159,6 +183,9 @@ func (a *avroSerializer) entry(ctx context.Context, k avroCacheKey, s *schema) (
 	a.mu.Lock()
 	e, ok := a.cache.get(k)
 	a.mu.Unlock()
+	if ok && a.latest != nil {
+		return a.resolveLatest(ctx, k, e)
+	}
 	if ok {
 		return e, nil
 	}
@@ -174,6 +201,14 @@ func (a *avroSerializer) entry(ctx context.Context, k avroCacheKey, s *schema) (
 	if err != nil {
 		return avroEntry{}, err
 	}
+	if a.latest != nil {
+		// Latest mode: cache the generated text, resolve the ID per use.
+		e = avroEntry{schema: s, text: text, subject: subject}
+		a.mu.Lock()
+		a.cache.set(k, e)
+		a.mu.Unlock()
+		return a.resolveLatest(ctx, k, e)
+	}
 	ss, err := a.reg.RegisterSchema(ctx, subject, sr.Schema{Schema: text, Type: sr.TypeAvro})
 	if err != nil {
 		// The registry error text can carry a URL or a schema; report only that
@@ -187,6 +222,46 @@ func (a *avroSerializer) entry(ctx context.Context, k avroCacheKey, s *schema) (
 	a.cache.set(k, e)
 	a.mu.Unlock()
 	return e, nil
+}
+
+// resolveLatest returns e with the ID of the subject's latest schema, after
+// checking that schema equals the generated one. A latest schema that differs
+// fails the record (debezium.latest_schema_mismatch); an unreachable registry
+// is the transient debezium.registry_unavailable.
+func (a *avroSerializer) resolveLatest(ctx context.Context, k avroCacheKey, e avroEntry) (avroEntry, error) {
+	ss, err := a.latest.LatestSchema(ctx, e.subject, a.latestTTL)
+	if err != nil {
+		return avroEntry{}, newCoded(CodeRegistryUnavailable,
+			"failed to look up the latest Avro schema of subject "+e.subject,
+			"Check that the Confluent Schema Registry is reachable and that the subject exists; the record is retried.")
+	}
+	if ss.ID != e.checkedID {
+		if !sameAvroSchema(ss.Schema.Schema, e.text) {
+			// guard: latest_schema_matches tests=TestAvroUseLatest
+			// Invariant 6: never write data under an ID whose schema is not the
+			// one the data was encoded for.
+			return avroEntry{}, newCoded(CodeLatestSchemaMismatch,
+				"the latest registered schema of subject "+e.subject+" is not the schema Debezium would register for this record",
+				"Register the schema the source now produces under the subject, or set schema.use.latest to false so the processor registers it.")
+		}
+		e.checkedID = ss.ID
+		a.mu.Lock()
+		a.cache.set(k, e)
+		a.mu.Unlock()
+	}
+	e.id = ss.ID
+	return e, nil
+}
+
+// sameAvroSchema reports whether two Avro schema texts are the same schema:
+// equal as JSON values (object key order and whitespace do not matter, array
+// order does, which is where union order lives).
+func sameAvroSchema(a, b string) bool {
+	var av, bv any
+	if json.Unmarshal([]byte(a), &av) != nil || json.Unmarshal([]byte(b), &bv) != nil {
+		return false
+	}
+	return reflect.DeepEqual(av, bv)
 }
 
 func (pc *planCtx) avroKey(keySchema *schema, key map[string]any) (*string, error) {
