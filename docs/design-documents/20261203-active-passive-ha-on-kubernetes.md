@@ -39,8 +39,8 @@ The pieces:
    timing assumption above fails. It does not stop destination writes and is not presented as doing so.
 5. **Closing late writes at destinations, enforced in the engine.** Even after the old engine is proven dead, a write it already sent can
    land later. Where a destination can check a fencing epoch (Postgres, verified; Kafka transactions, to verify) it does. An engine-level
-   **HA policy setting** refuses, at every pipeline create, update and start, whatever path created the pipeline (API, config files, dev
-   hot reload, recovery restart), any pipeline with a keyed-upsert destination that cannot be fenced, unless an explicit, loudly named
+   **HA policy setting** refuses, at every pipeline create, update and run start, including recovery restarts, whatever path created the pipeline (API, config files, dev
+   hot reload), any pipeline with a keyed-upsert destination that cannot be fenced, unless an explicit, loudly named
    per-plugin opt-in is set. The supervisor also refuses to run unless the engine cannot outlive the container's reported termination
    (its own PID namespace). The check is not in the supervisor, because a supervisor that reads files cannot see pipelines created after
    start, and with the API off it cannot probe at all.
@@ -477,7 +477,7 @@ stays open. **U is the list that goes to DeVaris**, with decisions 10 and 11.
 
 **Policy, enforced in the engine.** HA mode **fails closed on U**, and the check lives in the engine, not the supervisor. Three paths
 add or change destinations after the supervisor has looked: pipelines created through the API after start, hot reload under `dev.enabled`
-(which applies new and changed pipeline files to a running engine), and any change on a running engine; and with `api.enabled=false`
+(which applies new and changed pipeline files to a running engine), and the recovery restart, which re-enters the engine without going through `Start`; and with `api.enabled=false`
 there is nothing for a supervisor to probe. A supervisor-side file check cannot be fail-closed, so it is demoted to early, friendly feedback
 at boot and is not the authority.
 
@@ -485,9 +485,15 @@ at boot and is not the authority.
 
 - `ha.enabled` (default false). It is a **destination-safety policy**, not a clustering primitive: it knows no peers, elects nothing and
   holds no lease, so it stays inside `20260704-single-node-engine.md`. With it off, nothing in the engine changes.
-- `ha.acknowledge-unfenced-plugins`: a list of `{plugin, reason, acknowledged-by}`. The opt-in is **per plugin name**, not per
-  connector ID, because connector IDs of API-created pipelines are generated and cannot be declared in advance. It is the loudly named
-  unsafe path. It is logged at every start, exported as `conduit_ha_acknowledged_unfenced_plugins{plugin}`, and listed by `conduit doctor`.
+- `ha.acknowledge-unfenced-plugins`: a list of `{plugin, reason, acknowledged-by}`. The opt-in is per **plugin**, not per connector ID,
+  because connector IDs of API-created pipelines are generated and cannot be declared in advance. **Each entry names the registry as
+  well as the plugin: `builtin:postgres` and `standalone:postgres` are different entries**, and an entry without a prefix is refused at
+  configuration validation with `ha.acknowledge_entry_invalid`, so there is no spelling that matches both. An entry matches a connector
+  only when **the registry that served that connector's dispenser** (the provenance carrier of the source-DLQ design, set in
+  `newDispenser`) equals the entry's registry **and** the plugin name equals the entry's name. The configured string a pipeline uses
+  (`postgres`, which resolves standalone-first) is never what is compared. So acknowledging `builtin:s3` does not cover a standalone
+  binary named `s3`, and acknowledging `standalone:acme` does not cover a built-in. It is the loudly named unsafe path: logged at every
+  start with the registry and name, exported as `conduit_ha_acknowledged_unfenced_plugins{registry,plugin}`, and listed by `conduit doctor`.
 
 *The check.* One function in a new engine package, `pkg/hapolicy` (with a `doc.go`), takes a pipeline's destination connectors **and its
 DLQ plugin** (a DLQ is a destination) and returns `ha.destination_unfenced`, with the connector, its class, the config path
@@ -503,14 +509,16 @@ first.
 
 | Point | Why it is covered | Behavior on refusal |
 | --- | --- | --- |
-| `lifecycle.Service.Start`, both engines (`pkg/lifecycle`, `pkg/lifecycle-poc`) | **The authority.** Every run admission goes through it: API start, config-provisioned autostart, `dev.enabled` ensure-running, recovery restart, a live-apply restart | `Start` returns the coded error, nothing is opened, no record is read; a provisioned pipeline ends `Degraded` with the code while other pipelines keep running |
+| **`startRun`, both engines** (`pkg/lifecycle/service.go`, `pkg/lifecycle-poc/service.go`), **immediately after `buildRunnablePipeline` returns and before the run is registered or opened** | **The authority.** `startRun` is the one function every run goes through. `Start` calls it, and so does the recovery restart, which does **not** go through `Start`: on `origin/main` it calls `startRun` directly (`pkg/lifecycle/service.go:509`, `pkg/lifecycle-poc/service.go:2781`, while `Start` calls it at `:362` and `:529`). A check in `Start` would miss every recovery. Placing it after the dispensers are built is what makes registry provenance available, since the carrier is on the dispenser | Returns the coded error as a **fatal** error, so the recovery arm does not retry it in a loop; the admission reservation is released as on any build failure; nothing is opened, no record is read. A provisioned pipeline ends `Degraded` with the code while other pipelines keep running |
 | `ConnectorOrchestrator.Create`, `Update`; `PipelineOrchestrator.UpdateDLQ` | Early, friendly refusal for API callers, under the per-pipeline write lock of `20261203-serialized-config-writes.md` | The write is refused before anything is stored |
 | Provisioning import and `ApplyPlanLive`, before the stop | Config files and hot reload: a refused change is rejected on the **desired** config before the running pipeline is drained, so a refused edit leaves the running pipeline untouched and never persists the refused config | The apply reports the error; with `--json` the event carries the code |
-| Engine start with `ha.enabled` | Pipelines already in the store when HA is switched on are checked when they start | As for `Start` |
+| Engine start with `ha.enabled` | Pipelines already in the store when HA is switched on are checked when they start | As for `startRun` |
 
-Because `Start` is the authority, a path that forgets the earlier points still cannot run an unfenced destination. A test enumerates the
-callers of `Start` and fails when a new one appears without going through the guarded method, and the guard `ha-start-checks-destinations`
-is killed by a mutant that removes the check.
+Because `startRun` is the authority, a path that forgets the earlier points still cannot run an unfenced destination, and neither can a
+recovery restart of a pipeline that was admitted before the policy, the plugin or the acknowledgement changed. The earlier orchestrator and
+provisioning checks are kept as **early rejections**: they give the API caller or the author of a pipeline file an immediate error and keep
+a refused configuration from being stored, but nothing relies on them. A test enumerates the callers of `startRun` and fails when a new one
+appears that does not pass through the guarded function, and the guard `ha-startrun-checks-destinations` is killed by a mutant that removes the check.
 
 *What stays advisory.* The supervisor's boot-time look at config files, kept only so an operator sees the refusal in the supervisor's
 log immediately.
@@ -752,7 +760,7 @@ The suite is the design's evidence. Each item names where it runs.
   still running: the successor waits and the lost-update test still passes; stale-epoch write is fatal and the pipeline is not
   restarted; two engines against one Postgres store without a fence both write (the premise the fence rests on).
 - **Takeover-rule tests.** Unit (fake clientset): `TestTakeover_ForcedPodDelete_DoesNotConfirm` (the pod disappears with grace 0 and no terminal status was observed: the successor stays waiting, in both modes' A path); `TestTakeover_NodeObjectDeleted_DoesNotConfirm`; `TestTakeover_ContainerTerminatedStatus_Confirms` (A1, matching container ID, and not a different container ID); `TestTakeover_OutOfServiceTaint_Confirms` (A2); `TestTakeover_DeadlineBound` (B: the bound arithmetic, reset when the Lease changes, never below `LeaseDuration`, monotonic clock only). Chaos (`tests/ha`): `forced-delete-on-partitioned-node` and `node-object-delete-on-running-node`, each asserting the successor does not start the engine in the default mode and the lost-update test passes; with B on, a frozen-then-thawed old engine is an **expected failure** documenting the residual, with the reason. Guard `ha-takeover-requires-evidence`, killed by a mutant that accepts "pod not found".
-- **Engine-enforced policy tests** (`pkg/conduit` and `pkg/hapolicy`, `-race`, both engines): `TestHAPolicy_APICreateAfterStart_Refused` (runtime started with `ha.enabled`; the API creates a pipeline and an S3 or MySQL destination after start: `Connectors.Create` is refused with `ha.destination_unfenced`, and a variant that bypasses the orchestrator by writing the connector through the service is still refused at `Start`, with the destination fake seeing zero writes); `TestHAPolicy_DevEnabled_HotReloadAddsUnfencedDestination_Refused` (`dev.enabled` plus `ha.enabled`, a watched pipelines directory: a new file with an unfenced destination never runs, and an edit that swaps a fenced destination for an unfenced one is rejected on the desired config before the drain, so the running pipeline keeps running and writing; the `--json` apply event carries the code); `TestHAPolicy_APIDisabled_ConfigProvisionedUnfenced_RefusedAtStart` (`api.enabled=false`, so nothing external can probe); `TestHAPolicy_DLQPluginCounts`; `TestHAPolicy_StandalonePluginNamedPostgres_IsUnfenced` (name collision, as in the source-DLQ design); `TestHAPolicy_FencedPluginWithoutFencingSetting_IsUnfenced`; `TestHAPolicy_AcknowledgedPluginStartsAndIsLogged`; `TestHAPolicy_RecoveryRestartRechecks`; `TestHAPolicy_EveryStartCallerIsGuarded` (enumerates callers of `Start`). With `ha.enabled` off all of these pass with no behavior change. Guards `ha-start-checks-destinations`, `ha-provisioning-checks-desired-config`.
+- **Engine-enforced policy tests** (`pkg/conduit` and `pkg/hapolicy`, `-race`, both engines): `TestHAPolicy_APICreateAfterStart_Refused` (runtime started with `ha.enabled`; the API creates a pipeline and an S3 or MySQL destination after start: `Connectors.Create` is refused with `ha.destination_unfenced`, and a variant that bypasses the orchestrator by writing the connector through the service is still refused at `Start`, with the destination fake seeing zero writes); `TestHAPolicy_DevEnabled_HotReloadAddsUnfencedDestination_Refused` (`dev.enabled` plus `ha.enabled`, a watched pipelines directory: a new file with an unfenced destination never runs, and an edit that swaps a fenced destination for an unfenced one is rejected on the desired config before the drain, so the running pipeline keeps running and writing; the `--json` apply event carries the code); `TestHAPolicy_APIDisabled_ConfigProvisionedUnfenced_RefusedAtStart` (`api.enabled=false`, so nothing external can probe); `TestHAPolicy_DLQPluginCounts`; `TestHAPolicy_StandalonePluginNamedPostgres_IsUnfenced` (name collision, as in the source-DLQ design); **`TestHAPolicy_AckNamedBuiltinPostgres_DoesNotCoverStandalonePostgres`** (the impersonation test: `ha.acknowledge-unfenced-plugins` holds `builtin:postgres`, a real standalone-registry plugin registered as `postgres` serves an unprefixed `plugin: postgres` pipeline, and the pipeline is refused with `ha.destination_unfenced`; the mirror case acknowledges `standalone:postgres` and the built-in is still judged on its own class; an unprefixed entry fails config validation with `ha.acknowledge_entry_invalid`; the match uses the dispenser's provenance carrier, so a standalone plugin that reports a built-in's specification name is also refused); **`TestHAPolicy_RecoveryRestart_Refused`** (both engines: a pipeline with a fenced destination runs; the acknowledgement is removed and the policy reloaded or the destination is swapped to an unfenced plugin in the store, then the run is failed so that the recovery arm calls `startRun` directly without `Start`: the restart is refused with a fatal `ha.destination_unfenced`, the pipeline ends `Degraded` and is **not** retried in a loop, the destination fake sees no writes after the swap, and the reservation is released; the same test with the check moved to `Start` fails, which is what justifies the placement); `TestHAPolicy_FencedPluginWithoutFencingSetting_IsUnfenced`; `TestHAPolicy_AcknowledgedPluginStartsAndIsLogged`; `TestHAPolicy_EveryStartRunCallerIsGuarded` (enumerates callers of `startRun`). With `ha.enabled` off all of these pass with no behavior change. Guards `ha-startrun-checks-destinations`, `ha-ack-matches-serving-registry`, `ha-provisioning-checks-desired-config`.
 - **Late-write tests** (`tests/ha`): a keyed upsert Postgres destination with a write delayed server-side across a failover: with the destination fence, the final value per key equals the last record's and the old write is refused (fact 6 as an automated case); the same case with the fence removed loses an update and is asserted to, so the test can fail. A U-class destination: the engine refuses it (tests above), and runs with the explicit acknowledgement. An unclassified or standalone destination is U, and so is Kafka until PR 9. A drain bound is accepted only with a named server-enforced limit (`TestDrainBound_RequiresServerEnforcedLimit`). Guards `ha-fence-present-at-destination` (in the Postgres connector, PR 10).
 - **Engine unit and chaos tests** (PR 3b): the heartbeat watchdog exits within the timeout under a stale and a missing file; a
   stale-epoch error is fatal and never reaches the recovery arm on both engines (classic and arch v2); `kill -9` equivalence
@@ -823,7 +831,7 @@ Unit: agent-days, on the #3529 model so it compares with the other designs: 0.25
 | 2 | Fence: DDL for every engine table, SQLSTATE `CF001`, `conduit-ha fence install, status, bump, uninstall` with `--json`, resolved-config and all-tables check, real-Postgres tests, trigger benchmark, CODEOWNERS entry for `ha/` | 1 | 2.50 | 1.00 | 3.50 |
 | 3 | Supervisor: Lease election, takeover rule A1, A2 and opt-in B, PID namespace refusal (`ha.pid_namespace_unsafe`), child management with parent-death signal, probe, renew-tied heartbeat, kill paths, label, metrics, `fence install --destination`, advisory boot-time config look, unit and property tests, `guardmut` scope | 1 | 6.50 | 1.00 | 7.50 |
 | 3b | Engine: parent-heartbeat dead-man switch and stale-epoch fatal on both engines, guards, chaos tests | 1 | 2.50 | 1.00 | 3.50 |
-| 3c | **Engine HA policy**: `ha.enabled`, `ha.acknowledge-unfenced-plugins`, `pkg/hapolicy` with the closed F, C classification and registry provenance, the check in `Start` on both engines, in the orchestrator and in provisioning and live apply, doctor and metric, the policy tests above, guards. Depends on the provenance carrier from the source-DLQ design | 1 | 4.50 | 1.00 | 5.50 |
+| 3c | **Engine HA policy**: `ha.enabled`, `ha.acknowledge-unfenced-plugins`, `pkg/hapolicy` with the closed F, C classification, registry provenance and registry-qualified acknowledgements, the check in `startRun` on both engines (after the dispensers are built), in the orchestrator and in provisioning and live apply, doctor and metric, the policy tests above, guards. Depends on the provenance carrier from the source-DLQ design | 1 | 4.75 | 1.00 | 5.75 |
 | 4 | Module boundary: `ha/go.mod`, import-boundary test, second binary in the image, release signing path | 1 | 1.50 | 1.00 | 2.50 |
 | 5 | `tests/ha` kind chaos suite with the review scenarios (forced delete, Node-object delete, supervisor hang, engine freeze, shared PID namespace, late write at an upsert destination with and without the fence, API create after start, `dev.enabled`), nightly workflow, failover-phase measurements, published results | 1 | 6.00 | 1.00 | 7.00 |
 | 6 | Helm HA mode (after the chart's first release), including the taint procedure, RBAC guidance, and a test that no `hostPID` or `shareProcessNamespace` is set | 2 | 1.50 | 0.25 | 1.75 |
@@ -831,9 +839,9 @@ Unit: agent-days, on the #3529 model so it compares with the other designs: 0.25
 | 8 | Runbooks (including "never force-delete a Conduit HA pod" and the unfenced-plugin acknowledgement), guarantees page, error codes, `llms.txt`, changelog | 2 | 1.00 | 0.25 | 1.25 |
 | 9 | Kafka destination transactional-id fencing (`conduit-connector-kafka`), with a throughput measurement | 1 | 3.00 | 1.00 | 4.00 |
 | 10 | Postgres destination: fence-trigger check at `Open` with a coded error (`conduit-connector-postgres`), real-server tests, guard | 1 | 2.00 | 1.00 | 3.00 |
-| | **Total** | | | | **48.75** |
+| | **Total** | | | | **49.00** |
 
-Build 38.75, Tier 1 review 9 x 4 x 0.25 = 9.00, Tier 2 review 4 x 0.25 = 1.00. **Without PR 1 (done): 44.75.** The previous 43.25 grew by the
+Build 39.00, Tier 1 review 9 x 4 x 0.25 = 9.00, Tier 2 review 4 x 0.25 = 1.00. **Without PR 1 (done): 45.00.** The previous 48.75 grew by 0.25 for the `startRun` placement and registry-qualified opt-ins in PR 3c. The previous 43.25 grew by the
 engine-level policy (PR 3c +1.0 build), the Postgres connector check (PR 10), more chaos scenarios (PR 5 +0.5), supervisor work moved from
 3c (PR 3 +0.5) and this document's revision (+0.5), on the same #3529 pricing.
 
@@ -848,7 +856,7 @@ the critical path (1b, 2, 3, 3c, 5, 8, with the provenance carrier ahead of 3c) 
 | 2 | 1 | Position store write path, new serialized object, delivery under failover |
 | 3 | 1 | Decides whether an engine may run; the data-integrity argument rests on it |
 | 3b | 1 | Engine process lifecycle and the persist error path (`pkg/conduit`, `pkg/connector`, `pkg/lifecycle*`) |
-| 3c | 1 | Engine change in `Start`, orchestrator and provisioning (CODEOWNERS Tier 1 paths); decides which destinations may run under HA, and the late-write closure rests on it |
+| 3c | 1 | Engine change in `startRun`, orchestrator and provisioning (CODEOWNERS Tier 1 paths); decides which destinations may run under HA, and the late-write closure rests on it |
 | 4 | 1 | `.github/` and the image and release path are CODEOWNERS Tier 1; self-certified by author is acceptable for CI and packaging, with the stamp |
 | 5 | 1 | New chaos suite for invariants 1 to 4 and 6 |
 | 6 | 2 | Chart |
@@ -910,7 +918,7 @@ the critical path (1b, 2, 3, 3c, 5, 8, with the provenance carrier ahead of 3c) 
     check, was shown not to be fail-closed (it cannot see pipelines created after start, and cannot probe with the API off). If you
     reject the engine change, HA cannot offer a guarantee about destinations, and the late-write case moves back to a documented
     residual, which the October rules do not allow.
-15. **Opt-in granularity.** Recommend per plugin name, because connector IDs of API-created pipelines do not exist in advance; the cost is
+15. **Opt-in granularity.** Recommend per plugin, qualified by registry (`builtin:x` or `standalone:x`, matched on the registry that served the dispenser), because connector IDs of API-created pipelines do not exist in advance; the cost is
     that one acknowledgement covers every pipeline using that plugin. The alternative, per connector ID, cannot be declared for API-created
     pipelines and would force HA to run config-provisioned pipelines only.
 
