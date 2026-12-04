@@ -79,6 +79,13 @@ var kinds = map[string]Kind{
 	KindJDBCDialect:    jdbcDialectCheck,
 	KindJDBCScope:      jdbcScope,
 	KindBlockSinks:     blockSinks,
+
+	KindSinkURL:        sinkURL,
+	KindSinkLogin:      sinkLogin,
+	KindSinkDialect:    sinkDialectCheck,
+	KindSinkTable:      sinkTable,
+	KindSinkPKMode:     sinkPKMode,
+	KindSinkInsertMode: sinkInsertMode,
 	KindSMT:            func(*Plan, *rules.Decision) error { return nil },
 
 	KindESHost:     esHost,
@@ -723,7 +730,7 @@ func pgTables(p *Plan, d *rules.Decision) error {
 // pgURLParts are the Postgres connection string parts the pg-url kind
 // accepts, in the order the finisher assembles them. A part outside this
 // list is a rule-data error, caught by CheckActions.
-var pgURLParts = []string{partHost, partPort, partUser, partPassword, "dbname", "sslmode", "sslcert", "sslkey", "sslrootcert", "sslpassword", pgURLSearchPath}
+var pgURLParts = []string{partHost, partPort, partUser, partPassword, "dbname", sinkSSLModeParam, "sslcert", "sslkey", "sslrootcert", "sslpassword", pgURLSearchPath}
 
 // pgURLSearchPath is the connection string part pgTables sets: a run-time
 // parameter, which pgx sends to the server as the session's search_path.

@@ -342,8 +342,9 @@ func migrateConnector(cl rules.Classified, state string, workerDs []rules.Decisi
 		return run, err
 	}
 	// The config goes in first: a class with one source per database picks its
-	// plugin from connection.url, and its kinds read the other keys, so no key
-	// depends on the order the keys are applied in.
+	// plugin from connection.url, and its kinds (the JDBC sink's
+	// table.name.format reads topics and connection.url) read the other keys,
+	// so no key depends on the order the keys are applied in.
 	kvs := make([]kcmigrate.KV, 0, len(cl.Decisions))
 	for _, d := range cl.Decisions {
 		kvs = append(kvs, d.KV)
@@ -379,7 +380,7 @@ func migrateConnector(cl rules.Classified, state string, workerDs []rules.Decisi
 	// From the input, not the plan: a literal in a key that ends up unused
 	// (overridden, an unused fallback cluster) is still in the input file.
 	// A worker literal the pipeline uses is noted here too.
-	literal := hasLiteralSecret(cl.Decisions)
+	literal := hasLiteralSecret(cl.Decisions) || plan.SawLiteralSecret()
 	for _, s := range plan.Secrets() {
 		literal = literal || s.Literal
 	}
@@ -544,11 +545,19 @@ func checkName(c kcmigrate.Connector, seen map[string]string) error {
 // cause). Accepting it re-snapshots the pipeline, so it takes the loud per-code
 // opt-in: --accept-gaps --accept-gap-code kc.offsets_not_migrated.
 //
+// The JDBC sink entries each say a stored row silently differs from what
+// Kafka Connect left, or that a delete or key change does not do what it did
+// (invariant 6). The rule is the finisher's, see emit.FinishJDBCSink.
+//
 // The Elasticsearch sink entries: a merge where Kafka Connect replaced the
 // document, and document ids that differ (invariant 6). See esNotes.
 var NamedAcceptanceRules = []string{
 	"debezium-mysql/notes/kc.output_shape_differs",
 	kcmigrate.RuleOffsetImport,
+	emit.FinishJDBCSink + "/delete-not-enabled",
+	emit.FinishJDBCSink + "/delete-enabled",
+	emit.FinishJDBCSink + "/pk-mode-none",
+	emit.FinishJDBCSink + "/upsert-key-change",
 	esRuleWriteMethod,
 	esRuleKeyID,
 }
