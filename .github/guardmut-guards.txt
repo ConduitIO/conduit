@@ -23,8 +23,10 @@ connector-restore-no-store-write-in-txn
 connector-source-delete-hook-marks-instance
 cutover-adopt-exact
 cutover-captured-tables-equal
+cutover-list-set-without-pattern
 cutover-pattern-standalone
 cutover-publication-identity
+cutover-refuse-partitioned
 cutover-slot-must-be-at-c
 cutover-slot-needs-journal
 dlq-engine-fatal-code-degrades
