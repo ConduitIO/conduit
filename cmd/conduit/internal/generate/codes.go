@@ -27,6 +27,11 @@ import (
 // Provider-resolution and provider-call codes live in the provider
 // subpackage; these are the two the loop itself raises when a model's output
 // never clears a gate within the retry budget.
+// candidateProcessorsPath is the JSON pointer, into a generated pipeline file,
+// of the pipeline's processors: the config path generate's findings point at
+// when a processor is missing.
+const candidateProcessorsPath = "/pipelines/0/processors"
+
 var (
 	// CodeParseFailed: the provider replied, but nothing in the reply could
 	// be read as a pipeline config within the retry budget. Internal (exit 1,

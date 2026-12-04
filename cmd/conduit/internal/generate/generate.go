@@ -360,7 +360,7 @@ func exhaustedError(res Generation) error {
 			msg += "; " + strings.Join(last.Semantic.Issues, "; ")
 		}
 		e := conduiterr.New(CodeSensitiveIntentUnverified, msg)
-		e.ConfigPath = "/pipelines/0/processors"
+		e.ConfigPath = candidateProcessorsPath
 		e.Suggestion = last.Semantic.SensitiveFix
 		return e
 	}
