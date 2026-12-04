@@ -76,3 +76,26 @@ func BuiltinRequired(plugin, role string) []string {
 	}
 	return nil
 }
+
+// BuiltinDeclares reports whether a built-in connector's source or destination
+// declares a setting, from the specification compiled into the binary. A
+// standalone connector or an unknown plugin declares nothing.
+func BuiltinDeclares(plugin, role, name string) bool {
+	n := strings.TrimPrefix(plugin, "builtin:")
+	if n == plugin {
+		return false
+	}
+	for _, c := range builtin.DefaultBuiltinConnectors {
+		spec := c.NewSpecification()
+		if spec.Name != n {
+			continue
+		}
+		params := spec.SourceParams
+		if role == roleDestination {
+			params = spec.DestinationParams
+		}
+		_, ok := params[name]
+		return ok
+	}
+	return false
+}

@@ -63,5 +63,8 @@ func Run(ctx context.Context, req migrate.Request) (migrate.Result, error) {
 	if req.RequiredSettings == nil {
 		req.RequiredSettings = migrate.BuiltinRequired
 	}
+	if req.Declares == nil {
+		req.Declares = migrate.BuiltinDeclares
+	}
 	return migrate.Run(ctx, engine, req)
 }

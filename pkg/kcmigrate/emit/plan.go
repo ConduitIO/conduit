@@ -66,6 +66,7 @@ type Plan struct {
 	dialectPlugins map[string]string
 	secrets        []Secret
 	envs           *EnvNames
+	declares       Declares          // what the plugins' specifications declare, for finishers
 	sinkBlocked    map[string]bool   // worker keys the block-sinks kind blocked on this pipeline
 	protocol       map[keyRef]string // upper-cased security.protocol value each tls-from-protocol key wrote
 }
