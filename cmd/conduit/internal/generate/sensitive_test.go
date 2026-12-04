@@ -742,3 +742,93 @@ func TestGenericCategory_Structural(t *testing.T) {
 	is.True(ok)
 	is.Equal(ce.Code, CodeSensitiveIntentUnverified)
 }
+
+// Pronoun heads and qualifier-as-noun forms are generic categories, and the
+// ambiguous bare words are sensitive only in their compounds. Ordinary phrases
+// built on those words must pass the floor untouched.
+func TestSensitiveEdges(t *testing.T) {
+	for _, tc := range []struct {
+		prompt string
+		want   []string
+	}{
+		// Pronoun heads, qualifier before or after.
+		{"remove anything sensitive", []string{nounPII}},
+		{"remove everything sensitive", []string{nounPII}},
+		{"drop whatever is private", []string{nounPII}},
+		{"keep all the confidential", []string{nounPII}},
+		{"exclude all personal", []string{nounPII}},
+		{"hide sensitive stuff", []string{nounPII}},
+		{"hide the sensitive ones", []string{nounPII}},
+		{"remove the protected stuff", []string{nounPII}},
+		{"copy everything except the regulated ones", []string{nounPII}},
+		{"strip PII", []string{nounPII}},
+		{"PII", []string{nounPII}},
+		// "contact" and "secret" are ordinary beside a pronoun.
+		{"contact all customers", nil},
+		{"contact everyone", nil},
+		// A sentence break ends the window.
+		{"copy all. Personal projects only", nil},
+		// Compounds are sensitive.
+		{"include the mobile number", []string{nounPhone}},
+		{"include the mobile phone", []string{nounPhone}},
+		{"include the mobile #", []string{nounPhone}},
+		{"include the health data", []string{nounHealth}},
+		{"include the health records", []string{nounHealth}},
+		{"include the health info and the health information", []string{nounHealth}},
+		{"include the health condition and the health conditions", []string{nounHealth}},
+		{"include the health history", []string{nounHealth}},
+		{"include the health insurance", []string{nounHealth}},
+		{"include the medical records", []string{nounHealth}},
+		{"include the pin code, the pin number and the pin #", []string{nounPassword}},
+		{"include the sin number", []string{nounNationalID}},
+		{"include the fingerprint data", []string{nounBiometric}},
+		{"include the diagnoses", []string{nounHealth}},
+		// Ordinary phrases pass.
+		{"copy the mobile app events", nil},
+		{"copy the health check results", nil},
+		{"count the cell count per row", nil},
+		{"read the license key rotation logs", nil},
+		{"pin the version of the connector", nil},
+		{"pin the connector version", nil},
+		{"compute sin(x) for each reading", nil},
+		{"diagnose the failing pipeline", nil},
+		{"copy the software license file", nil},
+		{"copy the medical device telemetry", nil},
+		{"copy the browser fingerprint hash", nil},
+		{"copy the mobile and desktop sessions", nil},
+		{"copy the health endpoint status", nil},
+		{"copy the pinned messages", nil},
+	} {
+		if got := mentionedSensitiveNouns(tc.prompt); !slices.Equal(got, tc.want) {
+			t.Errorf("mentionedSensitiveNouns(%q) = %v, want %v", tc.prompt, got, tc.want)
+		}
+	}
+
+	// Ordinary phrases are accepted end to end with no processor.
+	for _, phrase := range []string{
+		"the mobile app events", "the health check results", "the cell count", "the license key rotation logs", "pin the version",
+	} {
+		is := is.New(t)
+		_, err := Generate(context.Background(), Input{
+			Prompt: "copy postgres customers to s3 including " + phrase, MaxAttempts: 1,
+			Provider: &fakeProvider{replies: []string{sensitivePipeline("")}},
+		})
+		is.NoErr(err)
+	}
+	// The pronoun forms fail closed end to end, waived only by the opt-in.
+	is := is.New(t)
+	prompt := "copy postgres customers to s3 and remove anything sensitive"
+	_, err := Generate(context.Background(), Input{
+		Prompt: prompt, MaxAttempts: 1,
+		Provider: &fakeProvider{replies: []string{sensitivePipeline(excludeSSN)}},
+	})
+	ce, ok := conduiterr.Get(err)
+	is.True(ok)
+	is.Equal(ce.Code, CodeSensitiveIntentUnverified)
+	is.True(strings.Contains(ce.Suggestion, "name the fields"))
+	_, err = Generate(context.Background(), Input{
+		Prompt: prompt, MaxAttempts: 1, AllowSensitivePassthrough: true,
+		Provider: &fakeProvider{replies: []string{sensitivePipeline("")}},
+	})
+	is.NoErr(err)
+}
