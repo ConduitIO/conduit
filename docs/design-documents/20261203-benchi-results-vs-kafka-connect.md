@@ -1,7 +1,7 @@
 # Published, reproducible benchi results against Kafka Connect and Debezium
 
-Roadmap: v0.23, "Published, reproducible benchi results vs Kafka Connect". The project's benchmark goal is Conduit 5 to
-10% better than Kafka Connect and Debezium on reproducible runs
+Roadmap: v0.23, "Published, reproducible benchi results vs Kafka Connect". The project's benchmark goal, as written, is
+"5–10% better than Kafka Connect/Debezium on reproducible runs"
 ([20261130-cdc-position-encoding-and-the-ack-path](20261130-cdc-position-encoding-and-the-ack-path.md), "What the
 three-item program is worth"). This document is design only: no product code. Risk tier of this PR: **Tier 2** (docs).
 Each implementation PR carries its own tier in _Effort estimate_.
@@ -15,7 +15,8 @@ to be, for reasons the repo already records and one it does not:
   default until v0.24 (ROADMAP v0.24, default engine flip).
 - Its Postgres-destination ratio (1.391) is marked "not for publication" until Connect's drop from about 17.7 to 18.8k
   rows/s to 11.0k is explained.
-- **Conduit loses or ties on Kafka**: 0.975, with the A/A pair's maximum spread (2.52%) as wide as the gap.
+- **Parity on Kafka**, the only like-for-like arm: 0.975, with the Conduit A/A pair's maximum spread (2.52%) as wide as
+  the gap.
 - The loader ceiling is 2.3x the fastest arm, under the kit's own 3x target.
 - **Connect has no A/A twin.** Every Conduit arm has one (`conduit-aa`, `conduit-pg-aa`, ...); no Connect arm does
   (`benchi/v021-cdc-parity/scripts/summarize.py:42-49` maps only Conduit twins, and no `connect-aa` exists in
@@ -27,9 +28,20 @@ to be, for reasons the repo already records and one it does not:
 
 This document proposes: a **publication gate enforced by a script**, not by discipline; the harness changes that close
 the gaps above; a generated results page, with the raw results in the repo as the source of truth; a one-command
-reproduction; a per-minor-release cadence; and honest-reporting rules that put losses in the table by construction. It
-does not claim the 5 to 10% goal is met. On Pass O it is met on two of four destinations by a wide margin (file 1.661,
-S3 1.677), unresolved on one (Postgres), and not met on one (Kafka).
+reproduction; a per-minor-release cadence; and honest-reporting rules that put losses in the table by construction.
+
+**Where the goal stands on Pass O: not demonstrated.** The goal is "5–10% better than Kafka Connect/Debezium on
+reproducible runs", and this document does not change it. The only like-for-like arm is **Kafka**: Debezium writes
+straight to the broker with no sink connector, and Conduit's Kafka destination does the same job. There Conduit is at
+**0.975, parity**: no better, and no worse beyond noise. The other three pairs are not like-for-like:
+
+- **File** compares Conduit's file destination with Apache's example `FileStreamSinkConnector` behind Debezium and a
+  broker (README arm table). That is a demo sink, not a production-grade one, and its 1.661 must not be read as "faster
+  than Kafka Connect".
+- **S3** runs on MinIO on tmpfs, so storage cost is removed on both sides.
+- **Postgres** is withheld until the Connect drop is explained.
+
+No Pass O pair is **resolved** under rule 3 below, because Connect has no A/A floor and n is 3.
 
 Effort: **19.75 agent-days** (range 18.4 to 22.5), about **24 instance-hours and $52** of AWS to build it, then about
 **0.75 agent-day and $10.5** per release to keep it current. Prices UNVERIFIED.
@@ -53,10 +65,10 @@ Data: `benchi/v021-cdc-parity/results-aws/20261203T010311-passO-v2-defaults-pg02
 
 | destination | Conduit median/s | Connect median/s | ratio | per-round ratios | Conduit A/A max | status |
 | --- | --- | --- | --- | --- | --- | --- |
-| file | 143,437 | 86,425 | 1.661 | 1.571, 1.688, 1.661 | 2.10% | admissible; Connect spread 6.8% |
-| S3 | 60,295 | 35,724 | 1.677 | 1.677, 1.665, 1.715 | 1.20% | admissible; MinIO on tmpfs |
+| file | 143,437 | 86,425 | 1.661 | 1.571, 1.688, 1.661 | 2.10% | admissible; Connect spread 6.8%. **Not like-for-like**: Connect side is Apache's example `FileStreamSinkConnector` |
+| S3 | 60,295 | 35,724 | 1.677 | 1.677, 1.665, 1.715 | 1.20% | admissible; MinIO on tmpfs, so storage cost is absent on both sides; not production-shaped |
 | Postgres | 15,285 | 11,013 | 1.391 | 1.406, 1.388, 1.391 | 1.64% | **not for publication**: Connect fell from 17.7-18.8k to 11.0k, cause not established |
-| Kafka | 148,067 | 155,287 | **0.975** | 0.979, 0.935, 0.975 | 2.52% | Conduit behind; gap about the A/A maximum, so unresolved in size |
+| Kafka | 148,067 | 155,287 | **0.975** | 0.979, 0.935, 0.975 | 2.52% | **Parity.** The only like-for-like arm. Gap (2.5%) is about the Conduit A/A maximum and Connect's floor is unmeasured, so not resolved either way |
 
 Environment (`environment.txt`): `c6i.8xlarge` (32 vCPU, 62 GiB), gp3 at 1192 MiB/s and 40,000 IOPS, 200 GiB, Postgres
 17.12 on EBS with `max_wal_size=32GB checkpoint_timeout=30min wal_init_zero=off`, `LOADER_WRITERS=8`,
@@ -73,7 +85,7 @@ Connect 4.0.0, JDBC sink 10.9.6, S3 sink 12.1.11, broker `apache/kafka:4.0.0`. I
 | Harness: ground truth, A/A twin per Conduit arm, ceiling rule, defaults audit | Done | `README.md`, "The A/A floor rule", "The ceiling rule", "What shipped defaults means here" |
 | Disk and WAL artefacts that made earlier file/S3 ratios meaningless | Fixed 2026-12-02 and 2026-12-03; earlier ratios superseded | `README.md`, "The disk limit"; `results-arch-v2-capacity.md` lines 27-35 |
 | A qualified result | One (Pass O), n = 3 | `NOTES.md` |
-| Goal met | File and S3 yes (about +66% and +68%, far above 10%); Postgres unresolved; **Kafka no** | table above |
+| Goal ("5–10% better than Kafka Connect/Debezium on reproducible runs") | **Not demonstrated.** Kafka, the only like-for-like arm, is parity (0.975). File is against an example sink, S3 on tmpfs MinIO, Postgres withheld | table above |
 | Kafka gap closing | A model, not a measurement: removing the position parse leaves the next single-goroutine wall at about 172,000/s, about 9% above Debezium's measured 158,017. Needs a serialized-format change, and the doc says "reaching 5-10% better on the Kafka arm needs more than this document contains" | `20261130-cdc-position-encoding-and-the-ack-path.md:405-440` |
 | 50-table arms | Committed (`results-aws/20261202T010719-multitable-50t-v5`, `...-v6`, and earlier) | UNVERIFIED: I did not read their results; this document makes no claim from them |
 | Publication-grade claim about "shipped defaults" | **Blocked until v0.24** | ROADMAP v0.24 flip item: until it ships the default engine is v1, "so any 'Conduit at shipped defaults' claim measured before the flip measures v1 and would have to be withdrawn" |
@@ -99,10 +111,14 @@ table, not in a link.
   versions, broker, Postgres. Competitor versions are the latest stable on the run date, pinned by digest, and bumped at
   each publication. The version that was current when the run happened is stated, since a newer one may exist by reading
   time.
-- **Destinations.** File, S3, Postgres, Kafka. Redpanda Connect appears as a row reading "not measured: the Postgres CDC
-  input requires an Enterprise licence", with the error text.
-- **Headline.** Generated, per destination, from the verdict classes below. There is no pooled "N% faster than Kafka
-  Connect". A pooled number would average a +68% and a -2.5% into a figure that describes neither.
+- **Destinations.** File, S3, Postgres, Kafka. The file row is labelled in the table as "vs Kafka Connect's example
+  FileStreamSink" and **is excluded from the generated headline**; it stays in the table as the harness's ground-truth
+  arm. The S3 row carries its MinIO-on-tmpfs label. Redpanda Connect appears as a row reading "not measured: the
+  Postgres CDC input requires an Enterprise licence", with the error text.
+- **Headline.** Generated from the like-for-like pairs only (today Kafka, and Postgres once explained), per destination,
+  from the verdict classes below, in the words "better", "parity" or "worse" and never more than the class supports.
+  Today it would read "parity on Kafka". There is no pooled "N% faster than Kafka Connect": a pooled number would
+  average a gain against a demo sink with a parity result into a figure that describes neither.
 
 ## Environment spec
 
@@ -146,7 +162,9 @@ Recommended, in order of authority:
    `published.json` naming the run directories behind each page, and a **generated**
    `docs/benchmarks/vs-kafka-connect.md`. CI regenerates the page and fails on a diff, as `validate-generated-files`
    does for other generated files. A number on the page that is not in a committed result cannot exist.
-2. **The Conduit docs site** (`conduit.io`) carries the same generated page, and `llms.txt` links it (`CLAUDE.md`:
+2. **The Conduit docs site** (`conduit.io`) carries the same generated page, and `llms.txt` links it, **only once a
+   shipped-default run exists (v0.24)**; until then the page lives in the repo, labelled preview, and is not linked from
+   the site or `llms.txt` (`CLAUDE.md`:
    "Update `conduit.io` docs source AND `llms.txt` when behavior changes"). The docs source is the separate
    `conduit-site` repository; the path convention seen in the staged-batch document is `0-what-is/...mdx`. The PR there
    is separate and UNVERIFIED against that repo's current layout.
@@ -199,15 +217,17 @@ the person publishing:
 ### A. Publish Pass O now as a blog post (rejected)
 
 Fastest, and the numbers are real. Lost because it would publish a 3-round result on a preview engine with an
-unexplained ratio, an unmeasured Connect floor and a Kafka loss, and the project has a retraction on file for publishing
-numbers before the method was sound (`benchi/METHODOLOGY.md`, #2748). A post cannot be withdrawn the way a generated
-page can.
+unexplained ratio, an unmeasured Connect floor and a Kafka result at parity rather than ahead, and the project has a
+retraction on file for publishing numbers before the method was sound (`benchi/METHODOLOGY.md`, #2748). A post cannot be
+withdrawn the way a generated page can.
 
-### B. Publish nothing until the v0.24 flip (considered, not recommended)
+### B. Hold the public page until the v0.24 flip (recommended, open decision 1)
 
-Safest against "shipped defaults" being wrong. Lost because the roadmap item is v0.23, the gaps above take about three
-weeks of agent time to close anyway, and a labelled "preview engine" page costs nothing in honesty. It is decision 1; if
-DeVaris prefers it, the page is built and held.
+Safest against "shipped defaults" being wrong, and consistent with the standing rule that public numbers come only from
+shipped-default runs. The v0.23 work still ships what the roadmap's "reproducible results" bar needs: the committed run
+directories, `publish_check.py`, the Connect A/A twins, 5 rounds, the two-host layout, and the generated in-repo page
+labelled preview. Only the public link (site, `llms.txt`, any post) is held. The cost is that the roadmap item's public
+half lands one release later. It is DeVaris's decision.
 
 ### C. Run the comparison on GitHub-hosted runners and publish from CI (rejected)
 
@@ -240,8 +260,8 @@ in a fresh account and a different region is in the test plan.
 | A noisy Connect arm hides or creates a ratio | A false win or loss | Connect A/A twin, 5 rounds, "resolved" rule, steal disqualification |
 | Loader co-located with the system under test | Harness is the limiter | Second host, ceiling at least 3x the fastest arm, the existing inadmissibility rule |
 | Postgres-destination ratio reflects fsync cost on Connect's JDBC sink, not engine efficiency | Misattributed result | PR P5 explains it before the ratio is published; until then the pair is withheld by rule 4 |
-| The Kafka loss is the lone loss and gets buried | Dishonest headline | Rule 5, generated headline; a loss is first in the sentence order, not last |
-| Preview-engine numbers read as "what you get by default" | A claim to withdraw at v0.24 | Rule 6 and the header label; the v0.24 re-run is the headline |
+| The only like-for-like result is parity and a demo-sink win is quoted instead | Dishonest headline | File excluded from the headline and labelled in the table; headline generated from like-for-like pairs; rule 5 |
+| Preview-engine numbers read as "what you get by default" | A claim to withdraw at v0.24 | Rule 6 and the header label; the public link is held until the v0.24 re-run (decision 1) |
 | Competitor version moves on | Stale comparison | Version and date on the page; staleness check; re-run per minor |
 | Connect tuned by someone who knows it better than we do | A legitimate objection | Vendor-documented tuning only, cited per setting; an issue template to propose a setting; re-run if accepted |
 | Reproduction disagrees | Credibility | Stated tolerance, issue template, raw results public; a disagreement beyond the floors triggers a re-run, not a defence |
@@ -341,16 +361,20 @@ No failed-run padding beyond P10's rerun. The passes before O include unqualifie
 
 ## Open decisions for DeVaris
 
-1. **What to publish at v0.23: a page labelled "arch-v2 preview" with every pair including the Kafka loss (recommended),
-   or hold everything until the v0.24 flip.** The label makes the claim true; the flip makes it the default. Recommend
-   publish at v0.23, headline re-run at v0.24, no announcement before then.
-2. **The claim: per destination, with the generated headline (recommended), or a single "5 to 10% better" statement.**
-   Pass O supports about +66% on two destinations, is unresolved on one and negative on one. A pooled claim is false.
-   Recommend per destination, and restate the goal as "not slower than Connect beyond noise on every destination, and at
-   least 5% faster on the destinations where the architecture allows it".
-3. **Kafka.** The loss is real and the closing path is a model, not a measurement. Recommend publishing it as is, and
-   not delaying publication for it. Whether to commit the serialized-format change that the position-encoding document
-   says closes it is a separate Tier 1 decision this document does not make.
+1. **Open, DeVaris's decision. Recommendation: hold the public page until the v0.24 flip.** At v0.23 commit the run
+   directories and the generated in-repo page, labelled preview, with `publish_check.py`, the Connect A/A twins, 5
+   rounds and the two-host layout, and do not link it from `conduit.io` or `llms.txt` until a shipped-default run
+   exists. The alternative is a public page at v0.23 labelled "arch-v2 preview": the label makes each statement true,
+   but v0.23's default engine is v1, and a public number is the thing a withdrawal cannot recall. P7 (the site page) is
+   held with the public link; it stays in the estimate because it is built either way.
+2. **The claim: report against the goal as written, per like-for-like destination (recommended).** The goal stays "5–10%
+   better than Kafka Connect/Debezium on reproducible runs"; this document does not reword it. Pass O says parity on the
+   only like-for-like arm, so the honest status is "not demonstrated". Reporting against a goal moved after the numbers
+   are in is the fitting the graduation-gate ADR was written to prevent.
+3. **Kafka.** The result is parity (0.975, not resolved either way: Connect's floor is unmeasured) and the path to
+   "better" is a model, not a measurement. Recommend reporting it as parity and not delaying publication for it. Whether
+   to commit the serialized-format change that the position-encoding document says closes it is a separate Tier 1
+   decision this document does not make.
 4. **Instance layout: loader on a second host (recommended, adds about $3 a run), a larger single host, or a metal
    host.** Metal removes the steal question, costs about $4.28/h versus $1.67 for the single host (UNVERIFIED), and was
    used for the engine gate. Recommend the two-host layout with the steal check; move to metal if steal is ever above
