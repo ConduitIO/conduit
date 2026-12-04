@@ -35,3 +35,15 @@ pipeline, set `pipelines.error-recovery.max-same-record-retries` to 1 or more (1
 start) in Conduit's own configuration (`conduit.yaml`, the flag
 `--pipelines.error-recovery.max-same-record-retries`, or the matching environment variable).
 Conduit passes it to the connector.
+
+## Migration note (upgrading to the release that introduces this)
+
+Starting with this release, a connector whose settings contain any key that starts with `conduit.`
+is refused at create and update, and a stored one makes the pipeline refuse to start. Before
+upgrading, search your pipeline files and stored connector settings for keys starting with
+`conduit.`; no built-in connector uses one. If you find one, remove it as above. You can also do it
+after the upgrade: the pipeline then fails to start with `connector.reserved_setting`, and nothing
+else breaks. Removal always works, whatever is stored: an update that drops the key is accepted, a
+connector that still holds the key can be deleted (the delete hook runs without it), and the
+settings sent to the plugin in lifecycle events never contain it. Keeping the key in an update is
+still refused.

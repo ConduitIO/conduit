@@ -76,7 +76,7 @@ func CheckReservedSettings(settings map[string]string) error {
 // only for lifecycle-event settings (the "old" side of an update event in
 // particular), which are context for the plugin, never what it is configured
 // with: a stored reserved key must not keep an operator from replacing it.
-// Configure never strips; it refuses (see resolveSettings).
+// Configure never strips; it refuses (see pluginSettings).
 func stripReservedSettings(settings map[string]string) map[string]string {
 	if CheckReservedSettings(settings) == nil {
 		return settings

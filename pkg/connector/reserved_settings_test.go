@@ -16,8 +16,14 @@ package connector
 
 import (
 	"context"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
 	"strings"
 	"testing"
+
+	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 
 	"github.com/conduitio/conduit-commons/config"
 	"github.com/conduitio/conduit-commons/database/inmemory"
@@ -83,14 +89,14 @@ func TestService_Update_RefusesReservedSettings(t *testing.T) {
 
 // Settings stored by a version that did not refuse the namespace are refused
 // when the connector is configured.
-func TestInstance_ResolveSettings_RefusesReserved(t *testing.T) {
+func TestPluginSettings_RefusesReservedWhenConfiguring(t *testing.T) {
 	is := is.New(t)
 	i := &Instance{Plugin: "test-plugin"}
 
-	_, err := i.resolveSettings(map[string]string{RecoveryBoundSetting: "10"})
+	_, err := i.pluginSettings(map[string]string{RecoveryBoundSetting: "10"}, useConfigure, nil)
 	isReserved(is, err)
 
-	got, err := i.resolveSettings(map[string]string{"a": "b"})
+	got, err := i.pluginSettings(map[string]string{"a": "b"}, useConfigure, nil)
 	is.NoErr(err)
 	is.Equal(got, map[string]string{"a": "b"})
 }
@@ -219,21 +225,83 @@ func TestService_Update_AcceptsRemovingAStoredReservedKey(t *testing.T) {
 	is.Equal(got.Config.Settings, map[string]string{"a": "b"})
 }
 
-func TestResolveEventSettings_DropsStoredReservedKeys(t *testing.T) {
+func TestPluginSettings_DropsReservedForEvents(t *testing.T) {
 	is := is.New(t)
 	i := &Instance{Plugin: "test-plugin"}
 
-	got, err := i.resolveEventSettings(map[string]string{"a": "b", " " + RecoveryBoundSetting: "10", "conduit.x": "y"})
+	got, err := i.pluginSettings(map[string]string{"a": "b", " " + RecoveryBoundSetting: "10", "conduit.x": "y"}, useEvent, nil)
 	is.NoErr(err)
 	is.Equal(got, map[string]string{"a": "b"})
 
-	got, err = i.resolveEventSettings(nil)
+	got, err = i.pluginSettings(nil, useEvent, nil)
 	is.NoErr(err)
 	is.True(got == nil) // nil still tells the event kinds apart
+}
 
-	// Configure is not lenient: the same settings are refused there.
-	_, err = i.resolveSettings(map[string]string{"a": "b", RecoveryBoundSetting: "10"})
-	isReserved(is, err)
+// A user value never reaches the plugin, whatever the engine does and in
+// whatever order the steps run: for every input, in both uses, the reserved
+// keys of the result are exactly the engine's own values. The last two cases
+// feed a resolver that injects a reserved key itself, which stands for a future
+// change that reorders the steps; the final check still refuses it.
+func TestPluginSettings_ResultCarriesOnlyEngineValues(t *testing.T) {
+	declared := config.Parameters{RecoveryBoundSetting: {}}
+	inputs := []map[string]string{
+		nil,
+		{},
+		{"a": "b"},
+		{RecoveryBoundSetting: "99"},
+		{" " + RecoveryBoundSetting + " ": "99", "conduit.other": "x"},
+		{"a": "b", "conduit.": "x"},
+	}
+	for _, use := range []settingsUse{useConfigure, useEvent} {
+		for n, in := range inputs {
+			is := is.New(t)
+			i := &Instance{Plugin: "test-plugin", engineSettings: recoveryBoundSettings(3)}
+			out, err := i.pluginSettings(in, use, declared)
+			if err != nil {
+				isReserved(is, err) // only the reserved-key refusal is allowed
+				continue
+			}
+			for k, v := range out {
+				if len(k) >= len(ReservedSettingPrefix) && k[:len(ReservedSettingPrefix)] == ReservedSettingPrefix {
+					is.True(use == useConfigure)      // events never carry one
+					is.Equal(k, RecoveryBoundSetting) // only the declared engine key
+					is.Equal(v, "3")                  // and only the engine's value
+				}
+			}
+			_ = n
+		}
+	}
+
+	// Configure: the engine's value overwrites the injected one. Event: an
+	// injected reserved key is refused, since events never carry one.
+	{
+		is := is.New(t)
+		i := &Instance{
+			Plugin: "test-plugin", engineSettings: recoveryBoundSettings(3),
+			settingsResolver: injectingResolver{key: RecoveryBoundSetting, value: "99"},
+		}
+		out, err := i.pluginSettings(map[string]string{"a": "b"}, useConfigure, declared)
+		is.NoErr(err)
+		is.Equal(out[RecoveryBoundSetting], "3")
+
+		_, err = i.pluginSettings(map[string]string{"a": "b"}, useEvent, declared)
+		isReserved(is, err)
+
+		// An undeclared key injected the same way is refused when configuring.
+		_, err = i.pluginSettings(map[string]string{"a": "b"}, useConfigure, nil)
+		isReserved(is, err)
+	}
+}
+
+type injectingResolver struct{ key, value string }
+
+func (r injectingResolver) ResolveSettings(_ string, s map[string]string) (map[string]string, error) {
+	out := map[string]string{r.key: r.value}
+	for k, v := range s {
+		out[k] = v
+	}
+	return out, nil
 }
 
 // The stuck-pipeline case end to end: last active settings hold the stored
@@ -277,5 +345,112 @@ func TestCheckReservedSettings_NamesTheFix(t *testing.T) {
 	is.True(ok)
 	for _, want := range []string{"PUT /v1/connectors/{id}", "pipeline file", "accepted even though the stored settings"} {
 		is.True(strings.Contains(ce.Suggestion, want))
+	}
+}
+
+// TestPluginSettings_IsTheOnlyRoute pins the structure: no code in this package
+// except settings.go may call expandSettings (the raw resolver) or read a
+// connector's stored settings into a plugin request without going through
+// pluginSettings. A new call site that bypasses the strip, the refusal and the
+// result check fails here.
+func TestPluginSettings_IsTheOnlyRoute(t *testing.T) {
+	fset := token.NewFileSet()
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]*ast.File{}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") || strings.HasSuffix(e.Name(), "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, e.Name(), nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files[e.Name()] = f
+	}
+	var pluginSettingsCalls int
+	for name, f := range files {
+		pluginSettingsCalls += checkSettingsCalls(t, fset, name, f)
+		checkConfigureRequests(t, fset, f)
+	}
+	if pluginSettingsCalls < 6 {
+		t.Errorf("expected pluginSettings at every configure and event site (source and destination), found %d calls", pluginSettingsCalls)
+	}
+}
+
+// checkSettingsCalls reports calls that bypass pluginSettings and returns the
+// number of pluginSettings calls in f.
+func checkSettingsCalls(t *testing.T, fset *token.FileSet, name string, f *ast.File) int {
+	t.Helper()
+	calls := 0
+	ast.Inspect(f, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		switch sel.Sel.Name {
+		case "expandSettings", "withEngineSettings":
+			if name != "settings.go" {
+				t.Errorf("%s: calls %s directly; use pluginSettings", fset.Position(call.Pos()), sel.Sel.Name)
+			}
+		case "pluginSettings":
+			calls++
+		}
+		return true
+	})
+	return calls
+}
+
+// checkConfigureRequests requires that a configure request carries only the
+// settings pluginSettings returned.
+func checkConfigureRequests(t *testing.T, fset *token.FileSet, f *ast.File) {
+	t.Helper()
+	ast.Inspect(f, func(n ast.Node) bool {
+		cl, ok := n.(*ast.CompositeLit)
+		if !ok {
+			return true
+		}
+		id, ok := cl.Type.(*ast.SelectorExpr)
+		if !ok || (id.Sel.Name != "SourceConfigureRequest" && id.Sel.Name != "DestinationConfigureRequest") {
+			return true
+		}
+		for _, e := range cl.Elts {
+			kv, ok := e.(*ast.KeyValueExpr)
+			if !ok {
+				continue
+			}
+			if v, ok := kv.Value.(*ast.Ident); !ok || v.Name != "settings" {
+				t.Errorf("%s: a configure request must carry the settings returned by pluginSettings", fset.Position(kv.Pos()))
+			}
+		}
+		return true
+	})
+}
+
+// Delete of a connector whose last active settings still hold a reserved key
+// (stored by an earlier version): the delete-hook check and the deleted event
+// drop the key instead of refusing, so the delete goes through.
+func TestService_Delete_WithAStoredReservedKey(t *testing.T) {
+	for _, typ := range []Type{TypeSource, TypeDestination} {
+		t.Run(typ.String(), func(t *testing.T) {
+			is := is.New(t)
+			ctx := context.Background()
+			ctrl := gomock.NewController(t)
+			db := &inmemory.DB{}
+			svc := NewService(log.Nop(), db, nil)
+			conn := startedDeleteTestConnector(t, ctx, svc, typ)
+			conn.LastActiveConfig = Config{Name: "conn", Settings: map[string]string{"table": "orders", RecoveryBoundSetting: "10"}}
+
+			is.NoErr(svc.Delete(ctx, conn.ID, fakePluginFetcher{conn.Plugin: hookDispenser(ctrl, typ, true, nil)}))
+			_, err := svc.Get(ctx, conn.ID)
+			is.True(cerrors.Is(err, ErrInstanceNotFound))
+			is.True(!stored(t, ctx, db, conn.ID))
+		})
 	}
 }

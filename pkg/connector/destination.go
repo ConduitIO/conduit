@@ -19,6 +19,8 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/conduitio/conduit-commons/config"
+
 	"github.com/conduitio/conduit-commons/opencdc"
 	"github.com/conduitio/conduit-connector-protocol/pconnector"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
@@ -413,7 +415,11 @@ func (d *Destination) preparePluginCall() (func(), error) {
 
 func (d *Destination) configure(ctx context.Context) error {
 	d.Instance.logger.Trace(ctx).Msg("configuring destination connector plugin")
-	settings, err := d.Instance.resolveSettings(d.Instance.Config.Settings)
+	var params config.Parameters
+	if spec, ok := d.Specification(); ok {
+		params = spec.DestinationParams
+	}
+	settings, err := d.Instance.pluginSettings(d.Instance.Config.Settings, useConfigure, params)
 	if err != nil {
 		return cerrors.Errorf("could not resolve destination connector settings: %w", err)
 	}
@@ -423,11 +429,6 @@ func (d *Destination) configure(ctx context.Context) error {
 	// source). "0" keeps it off on every SDK release; deleting the key would
 	// bring the connector's own default back.
 	settings = applyPluginBatchingOverrides(settings, d.pluginBatchingOverrides)
-	// Engine-owned settings (the recovery bound) go in last, and only for keys
-	// the plugin declares. resolveSettings already refused any user value.
-	if spec, ok := d.Specification(); ok {
-		settings = d.Instance.withEngineSettings(settings, spec.DestinationParams)
-	}
 	_, err = d.plugin.Configure(ctx, pconnector.DestinationConfigureRequest{Config: settings})
 	if err != nil {
 		return cerrors.Errorf("could not configure destination connector plugin: %w", d.Instance.redactError(err))
@@ -466,7 +467,7 @@ func (d *Destination) triggerLifecycleEvent(ctx context.Context, oldConfig, newC
 	// Invariant (settings boundary): the plugin gets the same vetted, resolved
 	// settings it gets in Configure, never the raw stored text. A refusal here
 	// (for example a ${VAR} the operator has not allowed) fails the event.
-	oldConfig, err = d.Instance.resolveEventSettings(oldConfig)
+	oldConfig, err = d.Instance.pluginSettings(oldConfig, useEvent, nil)
 	if err != nil {
 		if newConfig == nil {
 			// "deleted": a setting that no longer resolves (a ${VAR} that left
@@ -481,7 +482,7 @@ func (d *Destination) triggerLifecycleEvent(ctx context.Context, oldConfig, newC
 		}
 		return false, cerrors.Errorf("could not resolve the previous connector settings for the lifecycle event: %w", err)
 	}
-	newConfig, err = d.Instance.resolveEventSettings(newConfig)
+	newConfig, err = d.Instance.pluginSettings(newConfig, useEvent, nil)
 	if err != nil {
 		return false, cerrors.Errorf("could not resolve the connector settings for the lifecycle event: %w", err)
 	}
