@@ -73,6 +73,10 @@ type Record struct {
 	// Generation counts config changes. The pipeline carries the generation it
 	// was built from, so a crash between the two writes is repaired at start.
 	Generation int64 `json:"generation"`
+	// Report is the compatibility report of the translation (report.json of
+	// migrate), served at /conduit/connectors/{name}/report. It holds no
+	// secret values: migrate redacts them.
+	Report json.RawMessage `json:"report,omitempty"`
 	// CreatedAt is when the connector was created.
 	CreatedAt time.Time `json:"createdAt"`
 	// DeletedAt is set by a soft delete; a deleted connector is hidden from

@@ -1586,12 +1586,20 @@ func (r *Runtime) serveKafkaConnectAPI(ctx context.Context, t *tomb.Tomb) error 
 	}
 	srv := kcrest.New(
 		kcrest.Config{Token: r.apiToken, Version: Version(false)},
-		kcrest.NewStore(r.DB),
-		r.Orchestrator.Pipelines,
-		engine,
-		r.logger,
-		r.metricsRegisterer,
+		kcrest.Deps{
+			Store:     kcrest.NewStore(r.DB),
+			Pipelines: r.Orchestrator.Pipelines,
+			Importer:  r.ProvisionService,
+			Engine:    engine,
+			Logger:    r.logger,
+			Registry:  r.metricsRegisterer,
+		},
 	)
+	// Before the listener serves: finish a config change that a crash left
+	// half done. A failure here is logged per connector, never fatal.
+	if err := srv.Reconcile(ctx); err != nil {
+		return err
+	}
 	// Same Host and Origin policy as the HTTP API (see serveHTTPAPI): on a
 	// loopback bind a Host that is not a loopback name can only come from DNS
 	// rebinding, and a browser origin is refused (none is allowlisted). The

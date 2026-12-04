@@ -52,11 +52,38 @@ Errors use Kafka Connect's body, `{"error_code": 404, "message": "..."}`. Refusa
 
 A connector has exactly one task: Conduit runs one source or one destination per pipeline.
 
+## Creating and changing a connector
+
+`POST /connectors` and `PUT /connectors/{name}/config` translate the connector config with the rules of
+`conduit migrate kafka-connect` and create or update one pipeline, `kc-<name>` (the name lowercased, runs of other
+characters as one dash). The response shapes and status codes are Kafka Connect's: `201` with a `Location` header for
+a create (a `PUT` of an unknown name creates), `200` for an update, `409` for a `POST` of a name that exists.
+`GET .../config` returns the config exactly as it was sent, plus `name`.
+
+A request is **refused, never accepted and run as something else**:
+
+- the class is not one `GET /connector-plugins` lists: `400`, `kc.connector_class_unsupported` (Kafka Connect answers
+  `500`; `400` is deliberate, since a `500` tells a client to retry);
+- the translation has a blocking finding: `400`, `kc.rest.translation_blocked`, with each finding (code, config path,
+  reason, fix) in `report`. There is no way to accept a gap through REST; run `conduit migrate kafka-connect
+  --accept-gaps` and provision the result instead;
+- a secret key holds a plain value: `400`, `kc.rest.literal_secret`.
+
+Most real connector classes are blocked today, because migrate does not translate their converters or reproduce their
+output shape yet. Run `conduit migrate kafka-connect` on the same config to see the same findings as a report.
+
+An update of a running connector stops its pipeline gracefully (in-flight records are drained and checkpointed),
+updates it, and starts it again. An update of a stopped connector leaves it stopped. An update the translation
+refuses touches nothing.
+
+`GET /conduit/connectors/{name}/report` serves the compatibility report stored with the connector. A request that is
+accepted with approximated entries carries a `Warning: 199 conduit "kc.translation_approximated"` header, and
+`tasks.max` above 1 carries `kc.tasks_max_reduced` (a connector runs one task).
+
 ## Not served yet
 
-`POST /connectors`, `PUT /connectors/{name}/config`, pause, resume, stop, restart and `DELETE` are not served in this
-release, so no connector can be created through the listener yet. A call to one answers `404` or `405` in Kafka
-Connect's error body (`HTTP 404 Not Found`, `HTTP 405 Method Not Allowed`).
+Pause, resume, stop, restart and `DELETE` are not served in this release. A call to one answers `404` or `405` in
+Kafka Connect's error body (`HTTP 404 Not Found`, `HTTP 405 Method Not Allowed`).
 
 These exist in Kafka Connect and are deliberately deferred. They answer `501` with `kc.rest.not_implemented`:
 
@@ -66,6 +93,44 @@ These exist in Kafka Connect and are deliberately deferred. They answer `501` wi
 - `PUT /connectors/{name}/topics/reset`
 
 ## Errors
+
+### `kc.rest.connector_class_missing`, `kc.rest.name_invalid`: HTTP 400
+
+**Symptom.** A create is refused with one of these codes.
+
+**Diagnosis.** The config has no `connector.class`; or the name is empty, longer than 100 characters, has no letter
+or digit, or maps to a pipeline that belongs to another connector (`A_b` and `a-b` both become `kc-a-b`).
+
+**Remediation.** Set `connector.class` to a class `GET /connector-plugins` lists, or choose a name that differs from
+the other connector's by more than case and punctuation.
+
+### `kc.connector_class_unsupported`, `kc.rest.translation_blocked`: HTTP 400
+
+**Symptom.** A create or update is refused and no pipeline was created or changed.
+
+**Diagnosis.** The class has no mapping, or the translation has a blocking finding. The body's `report` lists each
+finding with its code, config path, reason and fix. The same findings come from `conduit migrate kafka-connect`.
+
+**Remediation.** Fix the config path the finding names, or keep the connector on Kafka Connect.
+
+### `kc.rest.literal_secret`: HTTP 400
+
+**Symptom.** A create is refused, naming a key such as `config.database.password`.
+
+**Diagnosis.** A secret key holds the secret itself. Conduit does not write it into a pipeline or its database.
+
+**Remediation.** Use a config-provider reference, for example `${file:/path/to/secrets.properties:password}`, and
+mount that file where Conduit runs.
+
+### `kc.rest.conflict_retry`: HTTP 409
+
+**Symptom.** A write is refused with `409` and this code.
+
+**Diagnosis.** Another request for the connector is in progress, or its pipeline is starting or recovering.
+Nothing was changed by this request.
+
+**Remediation.** Retry; Strimzi and the Terraform client do. If it persists, check `GET /connectors/{name}/status`
+and the pipeline's recovery runbook.
 
 ### `kc.rest.insecure_bind`: Conduit exits at startup
 

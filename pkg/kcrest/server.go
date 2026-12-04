@@ -28,6 +28,8 @@ import (
 	"github.com/conduitio/conduit/pkg/http/apisec"
 	"github.com/conduitio/conduit/pkg/kcmigrate/rules"
 	"github.com/conduitio/conduit/pkg/pipeline"
+	"github.com/conduitio/conduit/pkg/provisioning/config"
+	"github.com/conduitio/conduit/pkg/provisioning/config/yaml"
 	promclient "github.com/prometheus/client_golang/prometheus"
 )
 
@@ -50,16 +52,41 @@ type Config struct {
 // GET /: Conduit is one worker in one "cluster".
 const defaultWorkerID = "conduit"
 
-// PipelineReader is the part of the orchestrator the read endpoints use.
-type PipelineReader interface {
+// Pipelines is the part of the orchestrator the adapter uses. The adapter
+// calls it and changes none of its behavior: Stop(force=false) drains and
+// checkpoints, Start resumes from the stored position.
+type Pipelines interface {
 	Get(ctx context.Context, id string) (*pipeline.Instance, error)
+	List(ctx context.Context) map[string]*pipeline.Instance
+	Start(ctx context.Context, id string) error
+	Stop(ctx context.Context, id string, force bool) error
+}
+
+// Importer creates or updates a pipeline from a config, tagged as
+// provisioned by the API. *provisioning.Service satisfies it.
+type Importer interface {
+	Import(ctx context.Context, cfg config.Pipeline) error
+}
+
+// Deps are what a [Server] works with.
+type Deps struct {
+	Store     *Store
+	Pipelines Pipelines
+	Importer  Importer
+	Engine    *rules.Engine
+	Logger    log.CtxLogger
+	// Registry may be nil, which skips metrics.
+	Registry promclient.Registerer
 }
 
 // Server is the Kafka Connect REST handler. It is safe for concurrent use.
 type Server struct {
 	cfg       Config
 	store     *Store
-	pipelines PipelineReader
+	pipelines Pipelines
+	importer  Importer
+	parser    *yaml.Parser
+	locks     nameLocks
 	engine    *rules.Engine
 	logger    log.CtxLogger
 	metrics   *metrics
@@ -67,8 +94,8 @@ type Server struct {
 	handler   http.Handler
 }
 
-// New builds a Server. reg may be nil, which skips metrics.
-func New(cfg Config, store *Store, pipelines PipelineReader, engine *rules.Engine, logger log.CtxLogger, reg promclient.Registerer) *Server {
+// New builds a Server.
+func New(cfg Config, d Deps) *Server {
 	if cfg.WorkerID == "" {
 		cfg.WorkerID = defaultWorkerID
 	}
@@ -76,9 +103,10 @@ func New(cfg Config, store *Store, pipelines PipelineReader, engine *rules.Engin
 		cfg.Commit = vcsRevision()
 	}
 	s := &Server{
-		cfg: cfg, store: store, pipelines: pipelines, engine: engine,
-		logger:  logger.WithComponent("kcrest.Server"),
-		metrics: newMetrics(reg),
+		cfg: cfg, store: d.Store, pipelines: d.Pipelines, importer: d.Importer, engine: d.Engine,
+		parser:  yaml.NewParser(d.Logger),
+		logger:  d.Logger.WithComponent("kcrest.Server"),
+		metrics: newMetrics(d.Registry),
 		token:   sha256.Sum256([]byte(cfg.Token)),
 	}
 	s.handler = s.routes()
@@ -122,9 +150,10 @@ func (s *Server) routes() http.Handler {
 	add("/{$}", handlers{http.MethodGet: s.getRoot})
 	add("/health", handlers{http.MethodGet: s.getHealth})
 	add("/connector-plugins", handlers{http.MethodGet: s.getPlugins})
-	add("/connectors", handlers{http.MethodGet: s.listConnectors})
+	add("/connectors", handlers{http.MethodGet: s.listConnectors, http.MethodPost: s.createConnector})
 	add("/connectors/{name}", handlers{http.MethodGet: s.getConnector})
-	add("/connectors/{name}/config", handlers{http.MethodGet: s.getConfig})
+	add("/connectors/{name}/config", handlers{http.MethodGet: s.getConfig, http.MethodPut: s.putConfig})
+	add("/conduit/connectors/{name}/report", handlers{http.MethodGet: s.getReport})
 	add("/connectors/{name}/status", handlers{http.MethodGet: s.getStatus})
 	add("/connectors/{name}/tasks", handlers{http.MethodGet: s.getTasks})
 	add("/connectors/{name}/tasks/{task}/status", handlers{http.MethodGet: s.getTaskStatus})

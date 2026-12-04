@@ -29,6 +29,10 @@ const labelRoute = "route"
 type metrics struct {
 	requests *promclient.CounterVec
 	seconds  *promclient.HistogramVec
+	// blocked and literal count requests refused because the translation was
+	// blocked or held a plain secret.
+	blocked *promclient.CounterVec
+	literal promclient.Counter
 }
 
 func newMetrics(reg promclient.Registerer) *metrics {
@@ -42,6 +46,14 @@ func newMetrics(reg promclient.Registerer) *metrics {
 			Help:    "Duration of requests served by the Kafka Connect REST listener, by route.",
 			Buckets: promclient.DefBuckets,
 		}, []string{labelRoute}),
+		blocked: promclient.NewCounterVec(promclient.CounterOpts{
+			Name: "conduit_kcrest_translation_blocked_total",
+			Help: "Create or update requests refused because the translation had a blocking finding, by connector class and code.",
+		}, []string{"class", "code"}),
+		literal: promclient.NewCounter(promclient.CounterOpts{
+			Name: "conduit_kcrest_literal_secret_refused_total",
+			Help: "Create or update requests refused because a secret key held a plain value.",
+		}),
 	}
 	if reg == nil {
 		return m
@@ -53,6 +65,22 @@ func newMetrics(reg promclient.Registerer) *metrics {
 		if cerrors.As(err, &are) {
 			if existing, ok := are.ExistingCollector.(*promclient.CounterVec); ok {
 				m.requests = existing
+			}
+		}
+	}
+	if err := reg.Register(m.blocked); err != nil {
+		var are promclient.AlreadyRegisteredError
+		if cerrors.As(err, &are) {
+			if existing, ok := are.ExistingCollector.(*promclient.CounterVec); ok {
+				m.blocked = existing
+			}
+		}
+	}
+	if err := reg.Register(m.literal); err != nil {
+		var are promclient.AlreadyRegisteredError
+		if cerrors.As(err, &are) {
+			if existing, ok := are.ExistingCollector.(promclient.Counter); ok {
+				m.literal = existing
 			}
 		}
 	}
@@ -82,4 +110,14 @@ func (m *metrics) observe(r *http.Request, code int, d time.Duration) {
 	}
 	m.requests.WithLabelValues(route, method, strconv.Itoa(code)).Inc()
 	m.seconds.WithLabelValues(route).Observe(d.Seconds())
+}
+
+// refused counts a refused translation. The class label is bounded: a class
+// that is not one the rules know is "unknown", never client text.
+func (m *metrics) refused(code, class string) {
+	if code == CodeLiteralSecret.Reason() {
+		m.literal.Inc()
+		return
+	}
+	m.blocked.WithLabelValues(class, code).Inc()
 }

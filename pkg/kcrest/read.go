@@ -69,6 +69,11 @@ type taskStatus struct {
 	Trace    string `json:"trace,omitempty"`
 }
 
+const (
+	jsonConfig = "config"
+	keyTopics  = "topics"
+)
+
 // keyConnectorClass is the config key that names the connector class.
 const keyConnectorClass = "connector.class"
 
@@ -285,8 +290,8 @@ func (s *Server) getStatus(w http.ResponseWriter, req *http.Request) {
 func (s *Server) getTasks(w http.ResponseWriter, req *http.Request) {
 	if r, ok := s.lookup(w, req, "Connector %s not found"); ok {
 		writeJSON(w, http.StatusOK, []map[string]any{{
-			"id":     taskID{Connector: r.Name, Task: 0},
-			"config": s.visibleConfig(r),
+			"id":       taskID{Connector: r.Name, Task: 0},
+			jsonConfig: s.visibleConfig(r),
 		}})
 	}
 }
@@ -315,7 +320,7 @@ func (s *Server) getTopics(w http.ResponseWriter, req *http.Request) {
 		if topics == nil {
 			topics = []string{}
 		}
-		writeJSON(w, http.StatusOK, map[string]any{r.Name: map[string][]string{"topics": topics}})
+		writeJSON(w, http.StatusOK, map[string]any{r.Name: map[string][]string{keyTopics: topics}})
 	}
 }
 
