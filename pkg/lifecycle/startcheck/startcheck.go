@@ -149,9 +149,18 @@ func Check(ctx context.Context, pl *pipeline.Instance, env Env) error {
 		return err
 	}
 
-	encoders := t.encoders()
+	encoders, err := t.encoders(env)
+	if err != nil {
+		return err
+	}
+	// A debezium.enabled that is not a boolean is refused whether or not the
+	// pipeline has an encoder: a typo must not read as "off".
+	enabled, err := debeziumEnabledSources(pl, t)
+	if err != nil {
+		return err
+	}
 	if len(encoders) == 0 {
-		return checkMissing(pl, t)
+		return checkMissing(pl, t, enabled)
 	}
 
 	for _, rule := range []func(*pipeline.Instance, *topology, Env, []located) error{
@@ -222,37 +231,63 @@ type located struct {
 	pos   int
 }
 
-func isEncoder(p *processor.Instance) bool {
+// isEncoder reports whether p is the built-in debezium.encode. The name alone
+// is not trusted: with an unprefixed name a standalone processor of the same
+// name shadows the built-in one at run time (standalone plugins take
+// precedence), so a name match is resolved through the registry like
+// processorKind does, and anything that is not a built-in result is refused:
+// a standalone plugin with the encoder's name, or a name that cannot be
+// resolved, fails closed with debezium.encode_not_builtin.
+func isEncoder(env Env, where string, p *processor.Instance) (bool, error) {
 	fn := plugin.FullName(p.Plugin)
 	if fn.PluginName() != encodePlugin {
-		return false
+		return false, nil
 	}
-	typ := fn.PluginType()
-	return typ == plugin.PluginTypeBuiltin || typ == plugin.PluginTypeAny
+	standalone, ok := processorKind(env, p.Plugin)
+	if ok && !standalone {
+		return true, nil
+	}
+	why := "resolves to a standalone plugin, which would run instead of the built-in encoder"
+	if !ok {
+		why = "cannot be resolved to the built-in encoder"
+	}
+	return false, refuse(CodeEncodeNotBuiltin, where,
+		fmt.Sprintf("processor %q (%s) is named like the built-in %s but %s", p.ID, p.Plugin, encodePlugin, why),
+		"use builtin:debezium.encode, and rename or remove any standalone processor called debezium.encode")
 }
 
-func (t *topology) encoders() []located {
+func (t *topology) encoders(env Env) ([]located, error) {
 	var out []located
+	add := func(s stage, scope string, idx, pos int) error {
+		is, err := isEncoder(env, s.where, s.inst)
+		if err != nil {
+			return err
+		}
+		if is {
+			out = append(out, located{stage: s, scope: scope, idx: idx, pos: pos})
+		}
+		return nil
+	}
 	for i, ps := range t.srcProcs {
 		for j, s := range ps {
-			if isEncoder(s.inst) {
-				out = append(out, located{stage: s, scope: scopeSource, idx: i, pos: j})
+			if err := add(s, scopeSource, i, j); err != nil {
+				return nil, err
 			}
 		}
 	}
 	for j, s := range t.pipeProcs {
-		if isEncoder(s.inst) {
-			out = append(out, located{stage: s, scope: scopePipeline, pos: j})
+		if err := add(s, scopePipeline, 0, j); err != nil {
+			return nil, err
 		}
 	}
 	for i, ps := range t.destProcs {
 		for j, s := range ps {
-			if isEncoder(s.inst) {
-				out = append(out, located{stage: s, scope: scopeDestination, idx: i, pos: j})
+			if err := add(s, scopeDestination, i, j); err != nil {
+				return nil, err
 			}
 		}
 	}
-	return out
+	return out, nil
 }
 
 func refuse(code conduiterr.Code, path, msg, suggestion string) error {
@@ -262,9 +297,12 @@ func refuse(code conduiterr.Code, path, msg, suggestion string) error {
 	return e
 }
 
-// checkMissing is the one rule keyed on the source: a source in Debezium mode
-// needs an encoder.
-func checkMissing(pl *pipeline.Instance, t *topology) error {
+// debeziumEnabledSources returns, per source, whether debezium.enabled is on,
+// and refuses a value that is not a boolean (debezium.enabled_invalid). A
+// non-literal value (an environment reference) cannot be evaluated here and is
+// treated as enabled, which fails closed: it then needs an encoder.
+func debeziumEnabledSources(pl *pipeline.Instance, t *topology) (map[int]bool, error) {
+	on := map[int]bool{}
 	for i, src := range t.sources {
 		src.RLock()
 		raw, set := src.Config.Settings[debeziumEnabledSetting]
@@ -274,15 +312,32 @@ func checkMissing(pl *pipeline.Instance, t *topology) error {
 			continue
 		}
 		raw = strings.TrimSpace(raw)
-		enabled, err := strconv.ParseBool(raw)
-		// A non-literal value (an environment reference) cannot be evaluated
-		// here: fail closed and treat it as enabled.
-		if err != nil && strings.Contains(raw, "${") {
-			enabled = true
-		}
-		if !enabled {
+		if strings.Contains(raw, "${") {
+			on[i] = true
 			continue
 		}
+		v, err := strconv.ParseBool(raw)
+		if err != nil {
+			return nil, refuse(CodeEnabledInvalid,
+				fmt.Sprintf("/connectors/%d/settings/%s", i, debeziumEnabledSetting),
+				fmt.Sprintf("pipeline %s: source connector %q has %s set to a value that is not a boolean (%d bytes)", pl.ID, id, debeziumEnabledSetting, len(raw)),
+				"set debezium.enabled to true or false")
+		}
+		on[i] = v
+	}
+	return on, nil
+}
+
+// checkMissing is the one rule keyed on the source: a source in Debezium mode
+// needs an encoder.
+func checkMissing(pl *pipeline.Instance, t *topology, enabled map[int]bool) error {
+	for i, src := range t.sources {
+		if !enabled[i] {
+			continue
+		}
+		src.RLock()
+		id := src.ID
+		src.RUnlock()
 		return refuse(CodeEncodeMissing,
 			fmt.Sprintf("/connectors/%d/settings/%s", i, debeziumEnabledSetting),
 			fmt.Sprintf("pipeline %s: source connector %q runs in Debezium mode but the pipeline has no %s processor, so typed records would reach the destination unencoded", pl.ID, id, encodePlugin),

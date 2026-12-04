@@ -163,3 +163,55 @@ func TestCheckStart_WiresTheRegistries(t *testing.T) {
 	is.True(err != nil)
 	is.True(!cerrors.IsFatalError(err))
 }
+
+// mutationProbe is a processor service that, each time the start check reads a
+// processor, asks whether a config write could take the pipeline's mutation
+// mark at that moment.
+type mutationProbe struct {
+	testProcessorService
+	ls         *Service
+	pipelineID string
+	attempts   []bool
+}
+
+func (p *mutationProbe) Get(ctx context.Context, id string) (*processor.Instance, error) {
+	unlock, ok := p.ls.TryLockForMutation(p.pipelineID)
+	if ok {
+		unlock()
+	}
+	p.attempts = append(p.attempts, ok)
+	// Fail the lookup: Start returns here, before it builds anything, which is
+	// all the test needs from it.
+	return nil, cerrors.New("probe: stop the start here")
+}
+
+// TestStart_ConfigCannotChangeBetweenTheCheckAndTheBuild pins the guard that
+// makes checking the stored pipeline and then building it from the stored
+// pipeline one atomic step: the check runs while the Start holds its
+// reservation, and a reservation refuses every config write (the orchestrator's
+// and the provisioner's mutation mark, TryLockForMutation). So the topology the
+// check read is the one the build reads.
+func TestStart_ConfigCannotChangeBetweenTheCheckAndTheBuild(t *testing.T) {
+	is := is.New(t)
+	ls, pl, _ := startCheckService(t, map[string]string{"enc": "builtin:debezium.encode"}, nil, []string{"enc"})
+	probe := &mutationProbe{testProcessorService: ls.processors.(testProcessorService), ls: ls, pipelineID: pl.ID}
+	ls.processors = probe
+
+	// Outside a Start a write is admitted: the probe would see true.
+	unlock, ok := ls.TryLockForMutation(pl.ID)
+	is.True(ok)
+	unlock()
+
+	// Start reserves, then the check reads the processors through the probe,
+	// which records whether a config write would be admitted and stops the start.
+	is.True(ls.Start(context.Background(), pl.ID) != nil)
+	is.True(len(probe.attempts) > 0) // the check read the processors
+	for _, admitted := range probe.attempts {
+		is.True(!admitted) // a config write is refused for the whole check
+	}
+
+	// And the reservation is released, so a write is admitted again.
+	unlock, ok = ls.TryLockForMutation(pl.ID)
+	is.True(ok)
+	unlock()
+}

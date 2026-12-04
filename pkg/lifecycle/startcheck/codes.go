@@ -53,4 +53,13 @@ var (
 	// so the encoder would refuse them (debezium.record_schema_mismatch) or,
 	// worse, a processor could reshape them: the check refuses at start instead.
 	CodeStandaloneBeforeEncode = conduiterr.Register("debezium.standalone_before_encode", codes.FailedPrecondition)
+	// CodeEncodeNotBuiltin: a processor named debezium.encode is not the
+	// built-in one (it resolves to a standalone plugin, or cannot be resolved).
+	// The placement rules would treat it as the encoder, or miss it, so the
+	// pipeline is refused instead.
+	CodeEncodeNotBuiltin = conduiterr.Register("debezium.encode_not_builtin", codes.FailedPrecondition)
+	// CodeEnabledInvalid: a source's debezium.enabled is not a boolean. An
+	// unparsable value (a typo, "yes", "on") would otherwise read as "off" and
+	// skip the checks that protect the mode.
+	CodeEnabledInvalid = conduiterr.Register("debezium.enabled_invalid", codes.InvalidArgument)
 )

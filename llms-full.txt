@@ -2420,7 +2420,7 @@ Author: Meroxa, Inc.
 | `sdk.schema.extract.key.enabled` | bool | true | no | Whether to extract and decode the record key with a schema. |  |
 | `sdk.schema.extract.payload.enabled` | bool | true | no | Whether to extract and decode the record payload with a schema. |  |
 
-## 3. Error codes (268)
+## 3. Error codes (270)
 
 | Reason | gRPC status | Description |
 | --- | --- | --- |
@@ -2471,9 +2471,11 @@ Author: Meroxa, Inc.
 | `debezium.config_invalid` | InvalidArgument | CodeConfigInvalid is raised when the processor settings are invalid. |
 | `debezium.descriptor_missing` | FailedPrecondition | DescriptorMissing is raised when a record carries no debezium.descriptor, or a descriptor that does not match this format.version. |
 | `debezium.dlq_not_halting` | FailedPrecondition | CodeDLQNotHalting: a pipeline with debezium.encode must halt on the first failed record (dead-letter-queue window-size 1, window-nack-threshold 0): dead-lettering one event of a key breaks per-key order for consumers. |
+| `debezium.enabled_invalid` | InvalidArgument | CodeEnabledInvalid: a source's debezium.enabled is not a boolean. An unparsable value (a typo, "yes", "on") would otherwise read as "off" and skip the checks that protect the mode. |
 | `debezium.encode_condition_unsupported` | FailedPrecondition | CodeEncodeConditionUnsupported: debezium.encode has a condition, so a record that skips it would reach the Kafka destination as an ordinary message with typed values on a topic consumers read as Avro. |
 | `debezium.encode_destination_unsupported` | FailedPrecondition | CodeEncodeDestinationUnsupported: a destination fed by debezium.encode does not declare that it reads message plans (or its declaration cannot be checked), so it would write the plan frame as a record. |
 | `debezium.encode_missing` | FailedPrecondition | CodeEncodeMissing: a source runs in Debezium mode (debezium.enabled) but the pipeline has no debezium.encode, so typed records would reach the destination unencoded. |
+| `debezium.encode_not_builtin` | FailedPrecondition | CodeEncodeNotBuiltin: a processor named debezium.encode is not the built-in one (it resolves to a standalone plugin, or cannot be resolved). The placement rules would treat it as the encoder, or miss it, so the pipeline is refused instead. |
 | `debezium.encode_not_last` | FailedPrecondition | CodeEncodeNotLast: something runs after debezium.encode on the path to a destination, and would see opaque converter bytes instead of a record. |
 | `debezium.invalid_name` | InvalidArgument | InvalidName is raised when a Connect schema or field name is not a valid Avro name or a topic is not registry-safe. The Avro converter's scrub.invalid.names is not supported, so the record fails instead of being renamed (invariant 6). |
 | `debezium.latest_schema_mismatch` | FailedPrecondition | CodeLatestSchemaMismatch is raised for a record when schema.use.latest is on and the subject's latest registered schema is not the schema Debezium would register for it (a schema changed in the source and not in the registry, or one registered by hand). The record fails: converting the data to a different schema is not supported, and writing under an ID whose schema differs from the data would corrupt it (invariant 6). |

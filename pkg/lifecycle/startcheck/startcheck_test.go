@@ -89,7 +89,7 @@ func newWorld() *world {
 		},
 		ProcessorStandalone: func(name string) (bool, bool) {
 			switch name {
-			case "mask", "field.set":
+			case "mask", "field.set", "debezium.encode":
 				return false, true
 			case "wasm-thing":
 				return true, true
@@ -173,6 +173,90 @@ func TestCheck_PipelineWithoutDebeziumIsUntouched(t *testing.T) {
 	w.source("src", "builtin:postgres", map[string]string{"debezium.enabled": "false"})
 	w.dest("dst", "builtin:file", nil)
 	is.NoErr(w.check())
+}
+
+// TestCheck_EncoderIsResolvedNotTrustedByName: a processor named like the
+// encoder must resolve to the built-in one. With an unprefixed name a standalone
+// plugin of the same name shadows the built-in at run time, so a name match
+// alone would let it pass as the encoder.
+func TestCheck_EncoderIsResolvedNotTrustedByName(t *testing.T) {
+	place := func(plug string, mutate func(*world)) *world {
+		w := good()
+		w.proc("enc", plug, "")
+		if mutate != nil {
+			mutate(w)
+		}
+		return w
+	}
+	t.Run("an unprefixed name that resolves to a standalone plugin", func(t *testing.T) {
+		w := place("debezium.encode", func(w *world) {
+			w.env.ProcessorStandalone = func(name string) (bool, bool) { return name == "debezium.encode", true }
+		})
+		wantCode(t, w.check(), CodeEncodeNotBuiltin)
+	})
+	t.Run("an explicit standalone processor with the encoder's name", func(t *testing.T) {
+		wantCode(t, place("standalone:debezium.encode", nil).check(), CodeEncodeNotBuiltin)
+	})
+	t.Run("an unprefixed name the registry cannot resolve fails closed", func(t *testing.T) {
+		w := place("debezium.encode", func(w *world) {
+			w.env.ProcessorStandalone = func(string) (bool, bool) { return false, false }
+		})
+		wantCode(t, w.check(), CodeEncodeNotBuiltin)
+	})
+	t.Run("no registry at all fails closed for an unprefixed name", func(t *testing.T) {
+		w := place("debezium.encode", func(w *world) { w.env.ProcessorStandalone = nil })
+		wantCode(t, w.check(), CodeEncodeNotBuiltin)
+	})
+	t.Run("an explicit builtin needs no registry", func(t *testing.T) {
+		w := place("builtin:debezium.encode", func(w *world) { w.env.ProcessorStandalone = nil })
+		is.New(t).NoErr(w.check())
+	})
+	t.Run("a standalone impostor is refused even in a pipeline with no debezium source", func(t *testing.T) {
+		w := newWorld()
+		w.proc("enc", "standalone:debezium.encode", "")
+		w.source("src", "builtin:postgres", nil)
+		w.dest("dst", "builtin:file", nil, "enc")
+		wantCode(t, w.check(), CodeEncodeNotBuiltin)
+	})
+	t.Run("a versioned name resolves like the plain one", func(t *testing.T) {
+		is.New(t).NoErr(place("builtin:debezium.encode@v0.1.0", nil).check())
+	})
+}
+
+// TestCheck_DebeziumEnabledMustBeABoolean: a value ParseBool rejects (a typo,
+// "yes", "on", an empty string) is refused with its own code, with or without an
+// encoder, instead of reading as "off" and skipping the checks.
+func TestCheck_DebeziumEnabledMustBeABoolean(t *testing.T) {
+	for _, v := range []string{"yes", "on", "ture", "", "2", "enabled", "true false"} {
+		t.Run("without an encoder/"+v, func(t *testing.T) {
+			w := newWorld()
+			w.source("src", "builtin:postgres", map[string]string{"debezium.enabled": v})
+			w.dest("dst", "builtin:kafka", nil)
+			wantCode(t, w.check(), CodeEnabledInvalid)
+		})
+		t.Run("with an encoder/"+v, func(t *testing.T) {
+			w := good()
+			w.conns["src"].Config.Settings["debezium.enabled"] = v
+			wantCode(t, w.check(), CodeEnabledInvalid)
+		})
+	}
+	// every literal ParseBool accepts is a decision: false does not need an encoder
+	for _, v := range []string{"false", "FALSE", "0", "f", "F", " false "} {
+		t.Run("off/"+v, func(t *testing.T) {
+			w := newWorld()
+			w.source("src", "builtin:postgres", map[string]string{"debezium.enabled": v})
+			w.dest("dst", "builtin:file", nil)
+			is.New(t).NoErr(w.check())
+		})
+	}
+	for _, v := range []string{"true", "TRUE", "1", "t", "T", " true "} {
+		t.Run("on/"+v, func(t *testing.T) {
+			w := newWorld()
+			w.source("src", "builtin:postgres", map[string]string{"debezium.enabled": v})
+			w.dest("dst", "builtin:kafka", nil)
+			wantCode(t, w.check(), CodeEncodeMissing)
+		})
+	}
 }
 
 func TestCheck_EncodeMissing(t *testing.T) {
