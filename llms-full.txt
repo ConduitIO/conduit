@@ -2420,7 +2420,7 @@ Author: Meroxa, Inc.
 | `sdk.schema.extract.key.enabled` | bool | true | no | Whether to extract and decode the record key with a schema. |  |
 | `sdk.schema.extract.payload.enabled` | bool | true | no | Whether to extract and decode the record payload with a schema. |  |
 
-## 3. Error codes (266)
+## 3. Error codes (272)
 
 | Reason | gRPC status | Description |
 | --- | --- | --- |
@@ -2545,10 +2545,16 @@ Author: Meroxa, Inc.
 | `kc.lint.unknown_key` | InvalidArgument | CodeUnknownKey: a key no rule data claims for the connector's class, typically a typo such as tasks.maxx. Not emitted for a class without rule data (see CodeClassUnchecked). |
 | `kc.offsets_not_migrated` | InvalidArgument | CodeOffsetsNotMigrated: a connector-level note that the connector resumes from offsets Kafka Connect stored, which migrate does not carry over; the note says where the pipeline starts instead. Blocking: records are copied again or skipped. |
 | `kc.output_shape_differs` | InvalidArgument | CodeOutputShapeDiffers: a connector-level note that records, objects or topics differ in shape or layout from the original connector's. |
+| `kc.rest.conflict_retry` | Aborted | CodeConflictRetry is returned with HTTP 409 while another request for the same connector is in progress, or while its pipeline is starting or in recovery backoff. The request changed nothing; retry it. Strimzi and the Terraform client retry 409. |
+| `kc.rest.connector_class_missing` | InvalidArgument | CodeConnectorClassMissing is returned with HTTP 400 when a request has no connector.class. Kafka Connect refuses it the same way. |
+| `kc.rest.hidden_value` | InvalidArgument | CodeHiddenValue is returned with HTTP 400 when a create carries the placeholder [hidden], which GET returns in place of a secret, and no stored value exists for that key to keep. On an update the placeholder means "unchanged" and keeps the stored value. Fix: send the real value, or a config-provider reference. |
 | `kc.rest.insecure_bind` | FailedPrecondition | CodeInsecureBind is raised at startup when the Kafka Connect listener is bound to an address reachable from the network and no API token is configured. Fix: set api.token-file, or bind the listener to 127.0.0.1. |
+| `kc.rest.literal_secret` | InvalidArgument | CodeLiteralSecret is returned with HTTP 400 when a secret key (a password, key or token) has a plain value instead of a config-provider reference. Fix: use a reference such as ${file:/path/to/secrets:password}. |
+| `kc.rest.name_invalid` | InvalidArgument | CodeNameInvalid is returned with HTTP 400 for a connector name Conduit cannot use as a pipeline name: empty, longer than 100 characters, without a letter or digit, or one that maps to the pipeline of another connector. Fix: use a name with letters or digits that differs from the other connector's name by more than punctuation and case. |
 | `kc.rest.not_implemented` | Unimplemented | CodeNotImplemented is returned with HTTP 501 by a Kafka Connect endpoint that exists in Kafka Connect and is deliberately not served yet: offsets, plugin config validation, admin loggers, topic reset. |
 | `kc.rest.store_unavailable` | Unavailable | CodeStoreUnavailable is returned with HTTP 503 when the Conduit database cannot be read or written. No partial state is left behind: the record write is the last step of a create. |
 | `kc.rest.store_version_unsupported` | FailedPrecondition | CodeStoreVersionUnsupported is returned when a connector's record was written by a newer version than this one reads. The connector is not served instead of being guessed at. |
+| `kc.rest.translation_blocked` | InvalidArgument | CodeTranslationBlocked is returned with HTTP 400 when the connector class is supported but the translation has a blocking finding. No pipeline is created and the body carries the blocking entries, each with its code, config path and suggested fix. There is no accept-gaps path through REST. |
 | `kc.resume_unavailable` | InvalidArgument | CodeResumeUnavailable: a key needs the Debezium offset import (or another cutover mechanism) to resume where the original connector stopped, and that mechanism was not requested or is not available. Blocking: starting fresh would skip or replay records. |
 | `kc.secret_plaintext` | InvalidArgument | CodeSecretPlaintext: a connector-level note that the input holds a secret as a literal value. The value is not copied anywhere, but the input file is itself a leak. |
 | `kc.setting_required` | InvalidArgument | CodeSettingRequired: a connector-level note for a setting the Conduit plugin requires that no Kafka Connect key provides; it is written as an environment variable to fill. Blocking: the pipeline cannot run as is. |

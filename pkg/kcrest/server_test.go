@@ -42,6 +42,10 @@ import (
 // fakePipelines serves pipeline instances by ID.
 type fakePipelines map[string]*pipeline.Instance
 
+func (f fakePipelines) List(context.Context) map[string]*pipeline.Instance { return f }
+func (f fakePipelines) Start(context.Context, string) error                { return nil }
+func (f fakePipelines) StopAndWait(context.Context, string) error          { return nil }
+
 func (f fakePipelines) Get(_ context.Context, id string) (*pipeline.Instance, error) {
 	if p, ok := f[id]; ok {
 		return p, nil
@@ -55,13 +59,13 @@ func instance(id string, s pipeline.Status, errMsg string) *pipeline.Instance {
 	return p
 }
 
-func newTestServer(t *testing.T, token string, db database.DB, pls PipelineReader) *Server {
+func newTestServer(t *testing.T, token string, db database.DB, pls Pipelines) *Server {
 	t.Helper()
 	engine, err := rules.Builtin()
 	if err != nil {
 		t.Fatal(err)
 	}
-	return New(Config{Token: token, Version: "v9.9.9", Commit: "abc123"}, NewStore(db), pls, engine, log.Nop(), promclient.NewRegistry())
+	return New(Config{Token: token, Version: "v9.9.9", Commit: "abc123"}, Deps{Store: NewStore(db), Pipelines: pls, Engine: engine, Logger: log.Nop(), Registry: promclient.NewRegistry()})
 }
 
 func seed(t *testing.T, db database.DB, r *Record) {
@@ -344,7 +348,7 @@ func TestStoreErrorDoesNotLeakTheCause(t *testing.T) {
 	is := is.New(t)
 	var logs bytes.Buffer
 	engine, _ := rules.Builtin()
-	s := New(Config{}, NewStore(brokenDB{}), fakePipelines{}, engine, log.New(zerolog.New(&logs)), nil)
+	s := New(Config{}, Deps{Store: NewStore(brokenDB{}), Pipelines: fakePipelines{}, Engine: engine, Logger: log.New(zerolog.New(&logs))})
 
 	for _, path := range []string{"/connectors", "/connectors/a", "/connectors?expand=status"} {
 		w := do(s.Handler(), "GET", path, nil)
@@ -478,7 +482,7 @@ func TestMetricLabelsAreBounded(t *testing.T) {
 	is := is.New(t)
 	reg := promclient.NewRegistry()
 	engine, _ := rules.Builtin()
-	s := New(Config{}, NewStore(&inmemory.DB{}), fakePipelines{}, engine, log.Nop(), reg)
+	s := New(Config{}, Deps{Store: NewStore(&inmemory.DB{}), Pipelines: fakePipelines{}, Engine: engine, Logger: log.Nop(), Registry: reg})
 	for _, name := range []string{"a", "b", "c"} {
 		do(s.Handler(), "GET", "/connectors/"+name+"/status", nil)
 	}

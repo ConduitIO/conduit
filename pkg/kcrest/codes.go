@@ -39,4 +39,33 @@ var (
 	// written by a newer version than this one reads. The connector is not
 	// served instead of being guessed at.
 	CodeStoreVersionUnsupported = conduiterr.Register("kc.rest.store_version_unsupported", codes.FailedPrecondition)
+	// CodeNameInvalid is returned with HTTP 400 for a connector name Conduit
+	// cannot use as a pipeline name: empty, longer than 100 characters,
+	// without a letter or digit, or one that maps to the pipeline of another
+	// connector. Fix: use a name with letters or digits that differs from
+	// the other connector's name by more than punctuation and case.
+	CodeNameInvalid = conduiterr.Register("kc.rest.name_invalid", codes.InvalidArgument)
+	// CodeConnectorClassMissing is returned with HTTP 400 when a request has
+	// no connector.class. Kafka Connect refuses it the same way.
+	CodeConnectorClassMissing = conduiterr.Register("kc.rest.connector_class_missing", codes.InvalidArgument)
+	// CodeTranslationBlocked is returned with HTTP 400 when the connector class
+	// is supported but the translation has a blocking finding. No pipeline is
+	// created and the body carries the blocking entries, each with its code,
+	// config path and suggested fix. There is no accept-gaps path through REST.
+	CodeTranslationBlocked = conduiterr.Register("kc.rest.translation_blocked", codes.InvalidArgument)
+	// CodeLiteralSecret is returned with HTTP 400 when a secret key (a
+	// password, key or token) has a plain value instead of a config-provider
+	// reference. Fix: use a reference such as ${file:/path/to/secrets:password}.
+	CodeLiteralSecret = conduiterr.Register("kc.rest.literal_secret", codes.InvalidArgument)
+	// CodeConflictRetry is returned with HTTP 409 while another request for the
+	// same connector is in progress, or while its pipeline is starting or in
+	// recovery backoff. The request changed nothing; retry it. Strimzi and the
+	// Terraform client retry 409.
+	CodeConflictRetry = conduiterr.Register("kc.rest.conflict_retry", codes.Aborted)
+	// CodeHiddenValue is returned with HTTP 400 when a create carries the
+	// placeholder [hidden], which GET returns in place of a secret, and no
+	// stored value exists for that key to keep. On an update the placeholder
+	// means "unchanged" and keeps the stored value. Fix: send the real value,
+	// or a config-provider reference.
+	CodeHiddenValue = conduiterr.Register("kc.rest.hidden_value", codes.InvalidArgument)
 )
