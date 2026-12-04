@@ -453,6 +453,11 @@ func processorInstanceFor(cfg config.Processor) *processor.Instance {
 // current state is X" directly in config.Pipeline terms instead of hand
 // -building instances.
 func expectExport(pipSrv *mock.PipelineService, connSrv *mock.ConnectorService, procSrv *mock.ProcessorService, cfg config.Pipeline) {
+	expectExportAs(pipSrv, connSrv, procSrv, cfg, pipeline.ProvisionTypeAPI)
+}
+
+// expectExportAs is expectExport with the stored pipeline's provision type.
+func expectExportAs(pipSrv *mock.PipelineService, connSrv *mock.ConnectorService, procSrv *mock.ProcessorService, cfg config.Pipeline, by pipeline.ProvisionType) {
 	connIDs := make([]string, len(cfg.Connectors))
 	for i, c := range cfg.Connectors {
 		connIDs[i] = c.ID
@@ -463,10 +468,11 @@ func expectExport(pipSrv *mock.PipelineService, connSrv *mock.ConnectorService, 
 	}
 
 	instance := &pipeline.Instance{
-		ID:           cfg.ID,
-		Config:       pipeline.Config{Name: cfg.Name, Description: cfg.Description},
-		ConnectorIDs: connIDs,
-		ProcessorIDs: procIDs,
+		ID:            cfg.ID,
+		Config:        pipeline.Config{Name: cfg.Name, Description: cfg.Description},
+		ConnectorIDs:  connIDs,
+		ProcessorIDs:  procIDs,
+		ProvisionedBy: by,
 	}
 	if cfg.DLQ.WindowSize != nil && cfg.DLQ.WindowNackThreshold != nil {
 		instance.DLQ = pipeline.DLQ{

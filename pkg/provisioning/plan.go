@@ -359,7 +359,8 @@ func (s *Service) planForApply(ctx context.Context, desired config.Pipeline, has
 	if fresh.Hash != hash {
 		ce := conduiterr.New(CodePlanStale, fmt.Sprintf(
 			"plan for pipeline %q is stale: the presented hash %q does not match the current plan hash %q; "+
-				"the config file or the live pipeline state changed since the plan was computed", desired.ID, hash, fresh.Hash))
+				"the config file or the live pipeline state changed since the plan was computed", desired.ID, hash, fresh.Hash,
+		))
 		ce.Suggestion = "re-run 'conduit pipelines deploy' to compute a fresh plan, review it, then apply its hash"
 		return fresh, ce
 	}
@@ -416,7 +417,8 @@ func (s *Service) ApplyPlan(ctx context.Context, desired config.Pipeline, hash s
 	}
 	if running {
 		ce := conduiterr.New(CodePipelineRunning, fmt.Sprintf(
-			"pipeline %q is running; apply refuses to mutate a live pipeline", desired.ID))
+			"pipeline %q is running; apply refuses to mutate a live pipeline", desired.ID,
+		))
 		ce.Suggestion = fmt.Sprintf("stop the pipeline first (conduit pipelines stop %s), then re-run apply", desired.ID)
 		return fresh, ce
 	}
@@ -605,7 +607,8 @@ func (s *Service) ApplyPlanLive(ctx context.Context, desired config.Pipeline, ha
 	if running && !allowRestartOnRunning {
 		ce := conduiterr.New(CodeLiveApplyUnauthorized, fmt.Sprintf(
 			"pipeline %q is running; applying any change to it restarts it (a graceful, no-loss drain-and-restart), "+
-				"which requires operator authorization", desired.ID))
+				"which requires operator authorization", desired.ID,
+		))
 		ce.Suggestion = "have an operator restart the Conduit server with --api.allow-live-restart-apply (or the " +
 			"equivalent config/env setting) to authorize live applies, or stop the pipeline first and apply while " +
 			"it's stopped"
@@ -837,7 +840,8 @@ func runAdmittedErr(id string, committed bool) error {
 			"the pipeline is running with the new config saved but its nodes not rebuilt from it"
 	}
 	ce := conduiterr.Wrap(pipeline.CodePipelineRunning, fmt.Sprintf(
-		"pipeline %q was started again while its apply was draining it; %s", id, state), pipeline.ErrPipelineRunning)
+		"pipeline %q was started again while its apply was draining it; %s", id, state,
+	), pipeline.ErrPipelineRunning)
 	ce.Suggestion = "retry the apply; it will stop the pipeline again and rebuild it from the saved config"
 	return ce
 }

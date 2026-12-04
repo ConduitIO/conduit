@@ -10,7 +10,8 @@
 ### Versions
 - 2.0
 - 2.1
-- 2.2 (latest)
+- 2.2
+- 2.3 (latest)
 
 ### Configuration
 
@@ -30,6 +31,7 @@
 | Connectors | `connectors` | `[]Connector` | yes |
 | Processors | `processors` | `[]Processor` | yes |
 | DLQ | `dead-letter-queue` | `DLQ` | yes |
+| AllowPositionReset | `allow-position-reset` | `bool` | yes |
 
 ### Connector
 

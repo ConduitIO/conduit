@@ -392,8 +392,8 @@ func TestConfigSchemaFieldsPresent(t *testing.T) {
 	}
 
 	cfg := gatherConfigSchema()
-	is.Equal(cfg.LatestVersion, "2.2")
+	is.Equal(cfg.LatestVersion, "2.3")
 	is.Equal(cfg.LegacyVersion, "1.1")
-	is.True(strings.Contains(fullStr, "2.2 (latest)"))
+	is.True(strings.Contains(fullStr, "2.3 (latest)"))
 	is.True(strings.Contains(fullStr, "Legacy v1 (1.1)"))
 }

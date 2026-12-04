@@ -17,6 +17,7 @@ package provisioning
 import (
 	"context"
 	"fmt"
+	"maps"
 	"strings"
 
 	"github.com/conduitio/conduit/pkg/connector"
@@ -91,7 +92,8 @@ func (d Diff) CheckPositionReset(opts ...ApplyOption) error {
 	ce := conduiterr.New(CodePositionResetRefused, fmt.Sprintf(
 		"plan for pipeline %q deletes the stored source position of %s: the replacement connector starts with no "+
 			"position and re-reads the source (duplicates) or, for a source that starts at the end without one, skips records",
-		d.PipelineID, strings.Join(ids, ", ")))
+		d.PipelineID, strings.Join(ids, ", "),
+	))
 	ce.Suggestion = "keep the connector id unchanged to keep its position; if the reset is intended, re-run with " +
 		"--allow-position-reset (a plan that is not reviewed, with --yes, is how positions were lost before)"
 	return ce
@@ -109,6 +111,9 @@ func (s *Service) markPositionDrops(ctx context.Context, oldConfig config.Pipeli
 		if c.Resource != ResourceConnector || c.Action != ChangeActionDelete {
 			continue
 		}
+		// Only a connector the stored config says is a destination is skipped;
+		// one that is not found there is checked by its stored state like a
+		// source (fail closed).
 		var old config.Connector
 		for _, oc := range oldConfig.Connectors {
 			if oc.ID == c.ID {
@@ -116,7 +121,7 @@ func (s *Service) markPositionDrops(ctx context.Context, oldConfig config.Pipeli
 				break
 			}
 		}
-		if old.Type != config.TypeSource {
+		if old.ID != "" && old.Type == config.TypeDestination {
 			continue
 		}
 		if s.hasStoredPosition(ctx, c.ID) {
@@ -138,7 +143,88 @@ func (s *Service) hasStoredPosition(ctx context.Context, connectorID string) boo
 		return false
 	case connector.SourceState:
 		return len(st.Position) > 0
+	case connector.DestinationState:
+		return false
 	default:
 		return true
 	}
+}
+
+// positionGuard is the importOption config-file provisioning (Init) passes: the
+// pipelines-directory counterpart of Plan's marking and ApplyPlan's refusal.
+// Init runs the same actions builder as deploy, so a source connector that was
+// removed from the file, or renamed in it (a delete of the old id and a create
+// of the new one), deleted its stored position and the new connector started
+// from nothing: with a Kafka source, at the end of the topic, so every record
+// produced while Conduit was down was skipped (postmortem 20261204, observed:
+// records 11-20). Unless the file sets allow-position-reset, such an import is
+// refused with CodePositionResetRefused, before any change.
+//
+// Invariant 2: the stored position is the only thing that lets the source
+// resume where it stopped.
+func (s *Service) positionGuard(ctx context.Context, oldConfig, newConfig config.Pipeline, actions []action) error {
+	changes := make([]Change, 0, len(actions))
+	for _, a := range actions {
+		changes = append(changes, a.Describe())
+	}
+	s.markPositionDrops(ctx, oldConfig, changes)
+	d := Diff{PipelineID: newConfig.ID, Changes: changes}
+	drops := d.PositionDrops()
+	// guard: init-position-reset-refused tests=TestService_Init_RefusesPositionDrop
+	if len(drops) == 0 || newConfig.AllowPositionReset {
+		return nil
+	}
+	var hints []string
+	for _, c := range drops {
+		if to, ok := renamedTo(oldConfig, newConfig, c.ID); ok {
+			hints = append(hints, fmt.Sprintf("%s looks like a renamed %s (same type, plugin and settings): "+
+				"keep the id %s in the file to keep its position", to, c.ID, c.ID))
+		}
+	}
+	err := d.CheckPositionReset()
+	ce, ok := conduiterr.Get(err)
+	if !ok {
+		return err
+	}
+	ce.Message += fmt.Sprintf(" (config file provisioning of pipeline %q)", newConfig.ID)
+	ce.Suggestion = "keep the connector id unchanged to keep its position"
+	if len(hints) > 0 {
+		ce.Suggestion = strings.Join(hints, "; ") + ". There is no way to carry a position over to a new id"
+	}
+	ce.Suggestion += "; if the reset is intended, set 'allow-position-reset: true' on the pipeline in the file " +
+		"(config version 2.3), restart, then remove it. The pipeline was left as it was and is not started"
+	return ce
+}
+
+// renamedTo finds, for the dropped source connector id, a connector in the new
+// config that is not in the old one and has the same type, plugin and
+// settings: a rename.
+func renamedTo(oldConfig, newConfig config.Pipeline, id string) (string, bool) {
+	var old config.Connector
+	for _, c := range oldConfig.Connectors {
+		if c.ID == id {
+			old = c
+		}
+	}
+	for _, nc := range newConfig.Connectors {
+		if nc.Type != old.Type || nc.Plugin != old.Plugin || !maps.Equal(nc.Settings, old.Settings) {
+			continue
+		}
+		inOld := false
+		for _, oc := range oldConfig.Connectors {
+			if oc.ID == nc.ID {
+				inOld = true
+			}
+		}
+		if !inOld {
+			return nc.ID, true
+		}
+	}
+	return "", false
+}
+
+// isPositionResetRefused reports whether err carries CodePositionResetRefused.
+func isPositionResetRefused(err error) bool {
+	ce, ok := conduiterr.Get(err)
+	return ok && ce.Code.Reason() == CodePositionResetRefused.Reason()
 }

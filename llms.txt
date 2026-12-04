@@ -6,7 +6,7 @@
 > over gRPC/WASM; embeddable; agent-legible with stable error codes and an MCP server.
 
 ## Pipeline configuration
-- [Config schema (v2, latest 2.2)](llms-full.txt): version, pipelines, connectors, processors, dead-letter-queue. Legacy v1 (1.1) still parsed.
+- [Config schema (v2, latest 2.3)](llms-full.txt): version, pipelines, connectors, processors, dead-letter-queue. Legacy v1 (1.1) still parsed.
 
 ## Built-in connectors
 - file — A file source and destination plugin for Conduit.

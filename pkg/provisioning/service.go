@@ -260,8 +260,16 @@ func (s *Service) provisionPipeline(ctx context.Context, cfg config.Pipeline) er
 
 	// config-file provisioning tags pipelines as ProvisionTypeConfig so they are
 	// reconciled (and removed if they disappear from the config files) on restart.
-	err = s.importPipeline(importCtx, cfg, pipeline.ProvisionTypeConfig)
+	err = s.importPipeline(importCtx, cfg, pipeline.ProvisionTypeConfig, s.positionGuard)
 	if err != nil {
+		if isPositionResetRefused(err) {
+			// Nothing was changed. The pipeline was running before the
+			// restart, so it is StatusSystemStopped and the lifecycle service
+			// would resume it under its old config; keep it stopped, with the
+			// reason, until the file is fixed (invariant 2).
+			txn.Discard()
+			s.stopRefused(ctx, cfg.ID, err)
+		}
 		return cerrors.Errorf("could not import pipeline: %w", err)
 	}
 
@@ -316,4 +324,14 @@ func (s *Service) deleteOldPipelines(ctx context.Context, keepIDs []string) []st
 		deletedIDs = append(deletedIDs, id)
 	}
 	return deletedIDs
+}
+
+// stopRefused marks a pipeline whose file change was refused as stopped, with
+// the refusal as its error, so it is not auto-resumed.
+func (s *Service) stopRefused(ctx context.Context, id string, refusal error) {
+	if err := s.pipelineService.UpdateStatus(ctx, id, pipeline.StatusUserStopped,
+		CodePositionResetRefused.Reason()+": "+refusal.Error()); err != nil {
+		s.logger.Error(ctx).Err(err).Str(log.PipelineIDField, id).
+			Msg("a file change that drops a source position was refused, but marking the pipeline stopped FAILED: it may resume under its old config")
+	}
 }

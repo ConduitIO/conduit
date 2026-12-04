@@ -217,3 +217,34 @@ pipelines:
 	is.Equal(got.Fix, orig.Fix)
 	is.Equal(got.Code.Reason(), orig.Code.Reason())
 }
+
+// TestParse_AllowPositionReset: the pipeline-level opt-in to a position reset
+// is read from a 2.3 file, defaults to false, and in an older-version file it
+// is read but warned about (the field was introduced in 2.3).
+func TestParse_AllowPositionReset(t *testing.T) {
+	is := is.New(t)
+	file := func(version, field string) string {
+		return "version: \"" + version + "\"\npipelines:\n  - id: p1\n    status: running\n" + field
+	}
+
+	cfgs, warns, err := NewParser(log.Nop()).ParseWithWarnings(context.Background(),
+		strings.NewReader(file("2.3", "    allow-position-reset: true\n")))
+	is.NoErr(err)
+	is.True(cfgs[0].AllowPositionReset)
+	is.Equal(len(warns), 0)
+
+	cfgs, _, err = NewParser(log.Nop()).ParseWithWarnings(context.Background(), strings.NewReader(file("2.3", "")))
+	is.NoErr(err)
+	is.True(!cfgs[0].AllowPositionReset)
+
+	_, warns, err = NewParser(log.Nop()).ParseWithWarnings(context.Background(),
+		strings.NewReader(file("2.2", "    allow-position-reset: true\n")))
+	is.NoErr(err)
+	found := false
+	for _, w := range warns {
+		if strings.Contains(w.Message, "allow-position-reset was introduced in version 2.3") {
+			found = true
+		}
+	}
+	is.True(found)
+}

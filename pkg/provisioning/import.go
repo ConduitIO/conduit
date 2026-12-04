@@ -36,7 +36,10 @@ func (s *Service) Import(ctx context.Context, newConfig config.Pipeline) error {
 
 // importPipeline imports a pipeline config, tagging any newly created pipeline
 // with the given provision type.
-func (s *Service) importPipeline(ctx context.Context, newConfig config.Pipeline, provisionedBy pipeline.ProvisionType) error {
+//
+// An importOption can veto the import after the stored state has been read and
+// the actions built, and before the first one runs.
+func (s *Service) importPipeline(ctx context.Context, newConfig config.Pipeline, provisionedBy pipeline.ProvisionType, opts ...importOption) error {
 	oldConfig, err := s.Export(ctx, newConfig.ID)
 	if err != nil && !cerrors.Is(err, pipeline.ErrInstanceNotFound) {
 		return cerrors.Errorf("could not export pipeline with ID %v, this could mean the Conduit state is corrupted: %w", err)
@@ -45,6 +48,12 @@ func (s *Service) importPipeline(ctx context.Context, newConfig config.Pipeline,
 	builder := s.newActionsBuilder()
 	builder.pipelineProvisionType = provisionedBy
 	actions := builder.Build(oldConfig, newConfig)
+
+	for _, opt := range opts {
+		if err := opt(ctx, oldConfig, newConfig, actions); err != nil {
+			return err // nothing has been changed
+		}
+	}
 
 	failedActionIndex, err := s.executeActions(ctx, actions)
 	if err != nil {
@@ -101,6 +110,10 @@ func (s *Service) newActionsBuilder() actionsBuilder {
 		connectorPluginService: s.connectorPluginService,
 	}
 }
+
+// importOption inspects what an import is about to do. A non-nil error aborts
+// the import before any action runs.
+type importOption func(ctx context.Context, oldConfig, newConfig config.Pipeline, actions []action) error
 
 // equateEmpty makes a nil slice or map equal to an empty one in every config
 // comparison the planner makes. Export reads a stored pipeline back with nil
