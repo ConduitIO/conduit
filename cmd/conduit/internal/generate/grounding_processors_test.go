@@ -135,7 +135,7 @@ func TestGroundingProcessorExample_UsesListedProcessors(t *testing.T) {
 func TestGroundingProcessorExample_SatisfiesTheJudgeForItsRequest(t *testing.T) {
 	is := is.New(t)
 	prompt := "read from the generator and write to the log, drop test records, and remove the ssn field"
-	res := semanticVerdict(context.Background(), prompt, ExtractIntent(prompt, CatalogNames(BuiltinCatalog())), groundingProcessorExample)
+	res := semanticVerdict(context.Background(), prompt, ExtractIntent(prompt, CatalogNames(BuiltinCatalog())), groundingProcessorExample, false)
 	is.True(res.Match)
 }
 
