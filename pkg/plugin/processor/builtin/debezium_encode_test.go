@@ -143,12 +143,11 @@ func TestDebeziumEncode_ThroughTheRegistry(t *testing.T) {
 	is.Equal(env.Payload.After["name"], "a")
 }
 
-// TestDebeziumEncode_RefusesWhatItCannotEncode pins issue #3384 end to end: a
-// truncate or logical message record, and a configuration asking for the
-// extended headers, fail with a stable code through the registry. Nothing is
-// dropped and nothing is encoded as something else.
+// TestDebeziumEncode_RefusesWhatItCannotEncode pins that a truncate record,
+// which no capture verifies yet, fails with a stable code through the registry.
+// Nothing is dropped and nothing is encoded as something else.
 func TestDebeziumEncode_RefusesWhatItCannotEncode(t *testing.T) {
-	for _, op := range []string{"t", "m"} {
+	for _, op := range []string{"t"} {
 		t.Run("op_"+op, func(t *testing.T) {
 			is := is.New(t)
 			ctx, _, p := newDebeziumEncode(t)
@@ -164,16 +163,6 @@ func TestDebeziumEncode_RefusesWhatItCannotEncode(t *testing.T) {
 			is.Equal(ce.Code.Reason(), "debezium.operation_unsupported")
 		})
 	}
-
-	t.Run("extended_headers", func(t *testing.T) {
-		is := is.New(t)
-		ctx, _, p := newDebeziumEncode(t)
-		err := p.Configure(ctx, config.Config{"key.converter": "json", "value.converter": "json", "debezium.extended.headers.enabled": "true"})
-		is.True(err != nil)
-		ce, ok := conduiterr.Get(err)
-		is.True(ok)
-		is.Equal(ce.Code.Reason(), "debezium.extended_headers_unsupported")
-	})
 }
 
 // TestDebeziumEncode_SchemaMiddlewareStaysOut pins that the SDK schema

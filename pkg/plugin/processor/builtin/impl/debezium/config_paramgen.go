@@ -13,6 +13,7 @@ const (
 	encodeConfigAvroScrubInvalidNames          = "avro.scrub.invalid.names"
 	encodeConfigDebeziumCompat                 = "debezium.compat"
 	encodeConfigDebeziumExtendedHeadersEnabled = "debezium.extended.headers.enabled"
+	encodeConfigHeaderConverter                = "header.converter"
 	encodeConfigJsonDecimalFormat              = "json.decimal.format"
 	encodeConfigKeyConverter                   = "key.converter"
 	encodeConfigKeyJsonSchemasEnable           = "key.json.schemas.enable"
@@ -48,17 +49,23 @@ func (encodeConfig) Parameters() map[string]config.Parameter {
 		},
 		encodeConfigDebeziumCompat: {
 			Default:     "3.5",
-			Description: "Compat selects the Debezium source-schema shape (the snapshot enum's\nallowed list, the source schema .version, and the origin/origin_lsn\nfields). It must match the source's debezium.compat.",
+			Description: "Compat selects the Debezium source-schema shape (the snapshot enum's\nallowed list, the source schema .version, and the origin/origin_lsn\nfields). It must match the source's debezium.compat. Only \"2.6\" and \"3.5\"\nare supported, and the value is checked in Configure (not by an inclusion\ntag) so a refusal carries the code debezium.config_invalid and a reason.",
 			Type:        config.ParameterTypeString,
-			Validations: []config.Validation{
-				config.ValidationInclusion{List: []string{"2.6", "3.5"}},
-			},
+			Validations: []config.Validation{},
 		},
 		encodeConfigDebeziumExtendedHeadersEnabled: {
 			Default:     "false",
-			Description: "ExtendedHeaders mirrors extended.headers.enabled: the\n__debezium.context.* headers on every message. They are not produced\nyet, so true is refused at configure time with\ndebezium.extended_headers_unsupported instead of being ignored. Debezium\n3.3 and later turn it on by default, so a migrated pipeline must set it\nto false explicitly or wait for the headers (issue #3384).",
+			Description: "ExtendedHeaders mirrors extended.headers.enabled: the four\n__debezium.context.* headers on every table message. Debezium 3.3 and\nlater turn it on by default, so the migration tooling sets it explicitly\nfrom the connector config (true for 3.3 and later); a hand-written\npipeline gets the design's default, false (issue #3384).",
 			Type:        config.ParameterTypeBool,
 			Validations: []config.Validation{},
+		},
+		encodeConfigHeaderConverter: {
+			Default:     "SimpleHeaderConverter",
+			Description: "HeaderConverter mirrors header.converter, which serializes the\n__debezium.newkey / __debezium.oldkey and context header values. Only\nSimpleHeaderConverter, the default, is verified against real Debezium;\nStringConverter and JsonConverter would produce other bytes and are\nrejected instead of guessed.",
+			Type:        config.ParameterTypeString,
+			Validations: []config.Validation{
+				config.ValidationInclusion{List: []string{"SimpleHeaderConverter"}},
+			},
 		},
 		encodeConfigJsonDecimalFormat: {
 			Default:     "BASE64",

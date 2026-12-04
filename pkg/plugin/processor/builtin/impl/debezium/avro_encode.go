@@ -232,6 +232,17 @@ func (pc *planCtx) avroKey(keySchema *schema, key map[string]any) (*string, erro
 	return avroWire(e, key)
 }
 
+// avroGeneric serializes a value against a schema that does not come from a
+// per-table descriptor (a logical message's), keyed by topic and compat.
+func (pc *planCtx) avroGeneric(s *schema, values map[string]any) (*string, error) {
+	cfg := pc.cfg
+	e, err := cfg.avro.entry(pc.ctx, avroCacheKey{topic: pc.topic, descriptor: "generic:" + s.Name, compat: cfg.Compat}, s)
+	if err != nil {
+		return nil, err
+	}
+	return avroWire(e, values)
+}
+
 func (pc *planCtx) avroValue(d *descriptor, before, after any, src, tx map[string]any, op string, now time.Time) (*string, error) {
 	cfg := pc.cfg
 	env := envelopeSchema(d.Value, cfg.Compat)

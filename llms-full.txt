@@ -2420,7 +2420,7 @@ Author: Meroxa, Inc.
 | `sdk.schema.extract.key.enabled` | bool | true | no | Whether to extract and decode the record key with a schema. |  |
 | `sdk.schema.extract.payload.enabled` | bool | true | no | Whether to extract and decode the record payload with a schema. |  |
 
-## 3. Error codes (262)
+## 3. Error codes (261)
 
 | Reason | gRPC status | Description |
 | --- | --- | --- |
@@ -2469,7 +2469,6 @@ Author: Meroxa, Inc.
 | `connector.state_persist_failed` | Unavailable | CodeConnectorStatePersistFailed is raised when a connector's state write (source position, last active config) could not be committed to the store. When one connector's write fails, only that connector receives this error and the rest of the batch is committed. When opening or committing the transaction fails, every connector still in that attempt receives it. A source that receives it has not acked the affected positions upstream, so a restart re-reads from the last stored position. |
 | `debezium.config_invalid` | InvalidArgument | CodeConfigInvalid is raised when the processor settings are invalid. |
 | `debezium.descriptor_missing` | FailedPrecondition | CodeDescriptorMissing is raised when a record carries no debezium.descriptor, or a descriptor that does not match this format.version. |
-| `debezium.extended_headers_unsupported` | Unimplemented | CodeExtendedHeadersUnsupported is raised when debezium.extended.headers.enabled is true: the __debezium.context.* headers are not produced yet, and a consumer configured against a Debezium connector with them on would find them missing (issue #3384). It fails at configure time, before any record is encoded. |
 | `debezium.invalid_name` | InvalidArgument | CodeInvalidName is raised when a Connect schema or field name is not a valid Avro name. The Avro converter's scrub.invalid.names is not supported, so the record fails instead of being renamed (invariant 6). |
 | `debezium.latest_schema_mismatch` | FailedPrecondition | CodeLatestSchemaMismatch is raised for a record when schema.use.latest is on and the subject's latest registered schema is not the schema Debezium would register for it (a schema changed in the source and not in the registry, or one registered by hand). The record fails: converting the data to a different schema is not supported, and writing under an ID whose schema differs from the data would corrupt it (invariant 6). |
 | `debezium.old_key_unavailable` | InvalidArgument | CodeOldKeyUnavailable is raised on a primary-key change whose debezium.old_key is missing or unparsable, so the delete and tombstone cannot be keyed. |

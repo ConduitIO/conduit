@@ -15,6 +15,7 @@
 package debezium
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -126,11 +127,14 @@ func TestUpdateWithoutOldKey(t *testing.T) {
 
 func expandPlanErr(t *testing.T, rec opencdc.Record, cfg encodeConfig) error {
 	t.Helper()
-	d, err := parseDescriptor(rec.Metadata[metaDescriptor])
-	if err != nil {
-		t.Fatalf("parseDescriptor: %v", err)
+	var d *descriptor
+	if rec.Metadata[metaOp] != "m" { // a logical message has no descriptor
+		var err error
+		if d, err = parseDescriptor(rec.Metadata[metaDescriptor]); err != nil {
+			t.Fatalf("parseDescriptor: %v", err)
+		}
 	}
-	_, err = expandPlan(t.Context(), rec, d, cfg, fixedClock(time.UnixMilli(1792045811910)))
+	_, err := expandPlan(t.Context(), rec, d, cfg, fixedClock(time.UnixMilli(1792045811910)))
 	return err
 }
 
@@ -166,9 +170,9 @@ func TestExpandPlanErrors(t *testing.T) {
 		is.Equal(ce.Code, CodeDescriptorMissing)
 	})
 
-	// Issue #3384: truncate and logical decoding messages are refused with a
+	// Truncate (not golden-verified) and unknown operations are refused with a
 	// stable code, never dropped, never encoded as another operation.
-	for _, op := range []string{"t", "m", "x", ""} {
+	for _, op := range []string{"t", "x", ""} {
 		t.Run("unsupported_op_"+op, func(t *testing.T) {
 			is := is.New(t)
 			md := compositeMetadata(op, "")
@@ -177,6 +181,12 @@ func TestExpandPlanErrors(t *testing.T) {
 			is.True(ok)
 			is.Equal(ce.Code, CodeOperationUnsupported)
 			is.True(ce.Suggestion != "")
+			// each refusal names its own feature, never another one's
+			text := ce.Message + " " + ce.Suggestion
+			is.True(!strings.Contains(strings.ToLower(text), "logical"))
+			if op == "t" {
+				is.True(strings.Contains(text, "truncate"))
+			}
 		})
 	}
 
