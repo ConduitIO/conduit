@@ -270,7 +270,7 @@ var (
 
 // filterVerbs and filterPhrases ask for the filter processor.
 var (
-	filterVerbs   = []string{"filter", "skip"}
+	filterVerbs   = []string{procFilter, "skip"}
 	filterPhrases = [][]string{{"where"}, {"exclude", "rows"}}
 	// "only" asks for a filter when it restricts what flows ("only orders
 	// over $100", "only include pending orders") and not when it describes
