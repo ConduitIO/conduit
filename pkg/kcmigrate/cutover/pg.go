@@ -244,19 +244,48 @@ func Headroom(ctx context.Context, q Querier, conduitSlotExists bool) error {
 	return nil
 }
 
-// ResolveTables resolves Debezium's table.include.list and table.exclude.list
-// (comma-separated regular expressions that must match the whole
-// schema.table) against the catalog. An empty include list matches every
-// user table. A pattern this engine cannot compile (Java regex features RE2
-// lacks) is refused rather than approximated.
-func ResolveTables(ctx context.Context, q Querier, include, exclude string) ([]Table, error) {
-	inc, err := compilePatterns(include)
-	if err != nil {
-		return nil, err
+// TableFilter is the table selection of a Debezium connector: its
+// schema.include.list, schema.exclude.list, table.include.list and
+// table.exclude.list, each a comma-separated list of regular expressions.
+type TableFilter struct {
+	SchemaInclude, SchemaExclude string
+	TableInclude, TableExclude   string
+}
+
+// ResolveTables resolves f against the catalog the way Debezium 3.2 selects
+// the tables it captures (verified on 3.2.4.Final, see the PR; the source is
+// io.debezium.relational.Selectors and io.debezium.function.Predicates):
+//
+//   - every pattern is matched case-insensitively (Java CASE_INSENSITIVE) and
+//     must match the whole name, so PUBLIC.REV_CI selects public.rev_ci;
+//   - a table pattern is matched against the unquoted "schema.table" text, a
+//     schema pattern against the schema name, so a pattern that spells the
+//     identifier quoted (public."T") matches nothing, as it does in Debezium;
+//   - a table is selected when it passes the schema filter and the table
+//     filter, and an empty filter passes everything;
+//   - an include list and the exclude list of the same kind may not both be
+//     set: Debezium refuses that configuration (HTTP 400), so this does too.
+//
+// A pattern this engine cannot compile (Java regex features RE2 lacks) is
+// refused rather than approximated.
+func ResolveTables(ctx context.Context, q Querier, f TableFilter) ([]Table, error) {
+	for _, pair := range [][4]string{
+		{"schema.include.list", f.SchemaInclude, "schema.exclude.list", f.SchemaExclude},
+		{"table.include.list", f.TableInclude, "table.exclude.list", f.TableExclude},
+	} {
+		if strings.TrimSpace(pair[1]) != "" && strings.TrimSpace(pair[3]) != "" {
+			ce := conduiterr.New(kcmigrate.CodeTablesNotCapturedPG, fmt.Sprintf("%s and %s are both set; Debezium refuses that configuration, so the tables it captures cannot be derived", pair[0], pair[2]))
+			ce.Suggestion = "Check the connector's configuration (GET /connectors/<name>/config); one of the two must be empty."
+			return nil, ce
+		}
 	}
-	exc, err := compilePatterns(exclude)
-	if err != nil {
-		return nil, err
+	var sel [4]*selector
+	for i, list := range []string{f.SchemaInclude, f.SchemaExclude, f.TableInclude, f.TableExclude} {
+		res, err := compilePatterns(list)
+		if err != nil {
+			return nil, err
+		}
+		sel[i] = &selector{res: res}
 	}
 	rows, err := q.Query(ctx, `SELECT schemaname, tablename FROM pg_tables
 		WHERE schemaname NOT IN ('pg_catalog', 'information_schema') AND schemaname !~ '^pg_toast' ORDER BY 1, 2`)
@@ -270,8 +299,7 @@ func ResolveTables(ctx context.Context, q Querier, include, exclude string) ([]T
 		if err := rows.Scan(&t.Schema, &t.Name); err != nil {
 			return nil, pgErr("cannot list the tables", err)
 		}
-		full := t.String()
-		if (len(inc) == 0 || matchAny(inc, full)) && !matchAny(exc, full) {
+		if sel[0].include(t.Schema) && sel[1].exclude(t.Schema) && sel[2].include(t.String()) && sel[3].exclude(t.String()) {
 			out = append(out, t)
 		}
 	}
@@ -279,11 +307,81 @@ func ResolveTables(ctx context.Context, q Querier, include, exclude string) ([]T
 		return nil, pgErr("cannot list the tables", err)
 	}
 	if len(out) == 0 {
-		ce := conduiterr.New(kcmigrate.CodeTablesNotCapturedPG, "table.include.list and table.exclude.list match no table in this database")
-		ce.Suggestion = "Check them against the catalog (schema.table, regular expressions that match the whole name)."
+		ce := conduiterr.New(kcmigrate.CodeTablesNotCapturedPG, "the connector's schema and table lists match no table in this database")
+		ce.Suggestion = "Check them against the catalog (schema.table, regular expressions that match the whole name, case-insensitively)."
 		return nil, ce
 	}
 	return out, nil
+}
+
+// selector is one compiled list. An empty list passes everything.
+type selector struct{ res []*regexp.Regexp }
+
+func (s *selector) include(name string) bool { return len(s.res) == 0 || matchAny(s.res, name) }
+func (s *selector) exclude(name string) bool { return !matchAny(s.res, name) }
+
+// CheckCapturedTables compares the tables ResolveTables computed with the
+// tables Debezium captures, where the catalog shows the latter. With
+// publication.autocreate.mode=filtered Debezium creates its publication from
+// its own selection and rewrites it at every start, so the publication's tables
+// are exactly the captured set. Any difference means this engine's reading of
+// the filter is wrong, and publishing the computed set would drop a captured
+// table (invariant 3), so it fails closed. A missing publication, or one that
+// is FOR ALL TABLES, cannot be what filtered mode left behind and is refused
+// for the same reason. The other modes keep no observable record, so the caller
+// does not ask.
+func CheckCapturedTables(ctx context.Context, q Querier, publication string, computed []Table) error {
+	var all bool
+	if err := q.QueryRow(ctx, `SELECT puballtables FROM pg_publication WHERE pubname = $1`, publication).Scan(&all); err != nil {
+		if cerrors.Is(err, pgx.ErrNoRows) {
+			ce := conduiterr.New(kcmigrate.CodeTablesNotCapturedPG, fmt.Sprintf("Debezium's publication %q does not exist, so the tables it captures cannot be verified", publication))
+			ce.Suggestion = "Start the connector once (publication.autocreate.mode=filtered creates it), or check publication.name."
+			return ce
+		}
+		return pgErr("cannot read Debezium's publication", err)
+	}
+	if all {
+		ce := conduiterr.New(kcmigrate.CodeTablesNotCapturedPG, fmt.Sprintf("Debezium's publication %q is FOR ALL TABLES, which is not what publication.autocreate.mode=filtered leaves, so the tables it captures cannot be verified", publication))
+		ce.Suggestion = "Check publication.autocreate.mode in the connector's configuration."
+		return ce
+	}
+	rows, err := q.Query(ctx, `SELECT schemaname, tablename FROM pg_publication_tables WHERE pubname = $1`, publication)
+	if err != nil {
+		return pgErr("cannot read Debezium's publication", err)
+	}
+	defer rows.Close()
+	captured := map[string]bool{}
+	for rows.Next() {
+		var t Table
+		if err := rows.Scan(&t.Schema, &t.Name); err != nil {
+			return pgErr("cannot read Debezium's publication", err)
+		}
+		captured[t.String()] = true
+	}
+	if err := rows.Err(); err != nil {
+		return pgErr("cannot read Debezium's publication", err)
+	}
+	var missing []string // captured by Debezium, not computed: the loss direction
+	var extra []string   // computed, not captured
+	for _, t := range computed {
+		if !captured[t.String()] {
+			extra = append(extra, t.String())
+		}
+		delete(captured, t.String())
+	}
+	for n := range captured {
+		missing = append(missing, n)
+	}
+	if len(missing) == 0 && len(extra) == 0 {
+		return nil
+	}
+	slices.Sort(missing)
+	slices.Sort(extra)
+	ce := conduiterr.New(kcmigrate.CodeTablesNotCapturedPG, fmt.Sprintf(
+		"the tables computed from the connector's filters differ from the tables Debezium captures (its publication %q): captured but not computed %s, computed but not captured %s",
+		publication, display(strings.Join(missing, ", ")), display(strings.Join(extra, ", "))))
+	ce.Suggestion = "Nothing was changed. Report this: the filter evaluation disagrees with Debezium; list the tables explicitly with --tables."
+	return ce
 }
 
 func compilePatterns(list string) ([]*regexp.Regexp, error) {
@@ -294,7 +392,7 @@ func compilePatterns(list string) ([]*regexp.Regexp, error) {
 		}
 		re, err := anchoredPattern(p)
 		if err != nil {
-			ce := conduiterr.New(kcmigrate.CodeTablesNotCapturedPG, fmt.Sprintf("the table pattern %q is not a regular expression this command can evaluate (%v)", p, err))
+			ce := conduiterr.New(kcmigrate.CodeTablesNotCapturedPG, fmt.Sprintf("the table pattern %s is not a regular expression this command can evaluate (%s)", display(p), display(err.Error())))
 			ce.Suggestion = "Rewrite the pattern without Java-only regex features or unbalanced parentheses, or list the tables explicitly."
 			return nil, ce
 		}
@@ -303,7 +401,8 @@ func compilePatterns(list string) ([]*regexp.Regexp, error) {
 	return out, nil
 }
 
-// anchoredPattern compiles p so that it must match a whole name. The pattern
+// anchoredPattern compiles p so that it must match a whole name,
+// case-insensitively like Debezium's Pattern.CASE_INSENSITIVE. The pattern
 // is the operator's, but it is wrapped in an anchor, and a pattern that is not
 // one self-contained expression can break out of the wrapper: `a)|(b` wrapped
 // as `^(?:a)|(b)$` is unanchored and would match any name containing "a" or
@@ -311,6 +410,11 @@ func compilePatterns(list string) ([]*regexp.Regexp, error) {
 // own first (an unbalanced parenthesis does not), and the anchored whole must
 // be one concatenation that starts with the beginning of the text and ends
 // with the end of it.
+//
+// One known difference stays: RE2's (?i) folds Unicode case, Java's flag folds
+// ASCII only, so a non-ASCII pattern can match one more name here than in
+// Debezium. That selects a table Debezium did not capture, never drops one, and
+// CheckCapturedTables catches it when the publication is observable.
 func anchoredPattern(p string) (*regexp.Regexp, error) {
 	// Invariant 3: a table pattern must not select more tables than it names.
 	// guard: cutover-pattern-standalone tests=^TestCompilePatterns_CannotEscapeTheAnchors$
@@ -318,8 +422,9 @@ func anchoredPattern(p string) (*regexp.Regexp, error) {
 		return nil, err
 	}
 	// Defense in depth: even a pattern that parses alone must come out as one
-	// anchored concatenation once wrapped.
-	wrapped := "^(?:" + p + ")$"
+	// anchored concatenation once wrapped. The flag group wraps the whole, so
+	// a pattern cannot switch it off for the rest of the list.
+	wrapped := "^(?i:" + p + ")$"
 	tree, err := syntax.Parse(wrapped, syntax.Perl)
 	if err != nil {
 		return nil, err

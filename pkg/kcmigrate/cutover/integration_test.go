@@ -24,6 +24,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -441,11 +442,184 @@ func TestResolveTables(t *testing.T) {
 	e := newEnv(t)
 	is := is.New(t)
 	ctx := context.Background()
-	got, err := ResolveTables(ctx, e.admin, "public\\."+e.id+"_.*", "public\\."+e.id+"_cust")
+	got, err := ResolveTables(ctx, e.admin, TableFilter{TableInclude: "public\\." + e.id + "_.*"})
 	is.NoErr(err)
-	is.Equal(got, []Table{{"public", e.id + "_orders"}})
-	_, err = ResolveTables(ctx, e.admin, "nothing\\.here", "")
+	is.Equal(got, []Table{{"public", e.id + "_cust"}, {"public", e.id + "_orders"}})
+	got, err = ResolveTables(ctx, e.admin, TableFilter{TableExclude: "public\\." + e.id + "_cust"})
+	is.NoErr(err)
+	for _, tb := range got {
+		is.True(tb.Name != e.id+"_cust")
+	}
+	_, err = ResolveTables(ctx, e.admin, TableFilter{TableInclude: "nothing\\.here"})
 	is.Equal(reason(err), "postgres.import.tables_not_captured")
+}
+
+// Debezium 3.2.4 matches table patterns case-insensitively (Pattern.
+// CASE_INSENSITIVE), against the unquoted schema.table. With a mixed-case list
+// a case-sensitive match kept one table and dropped the other without an error
+// (invariant 3). Expected sets were read from pg_publication_tables of a
+// filtered-mode Debezium 3.2.4.Final connector given the same lists; see the PR.
+func TestResolveTables_MatchesDebeziumCaseInsensitively(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	mixed, plain := "Mixed_"+e.id, e.id+"_plain"
+	e.mustExec(`CREATE TABLE public."` + mixed + `" (id int primary key)`)
+	e.mustExec(`CREATE TABLE public.` + plain + ` (id int primary key)`)
+	e.mustExec(`CREATE SCHEMA "Sch_` + e.id + `"`)
+	e.mustExec(`CREATE TABLE "Sch_` + e.id + `".t (id int primary key)`)
+	t.Cleanup(func() {
+		_, _ = e.admin.Exec(ctx, `DROP TABLE IF EXISTS public."`+mixed+`", public.`+plain)
+		_, _ = e.admin.Exec(ctx, `DROP SCHEMA IF EXISTS "Sch_`+e.id+`" CASCADE`)
+	})
+	tbl := func(s, n string) Table { return Table{s, n} }
+	for _, tc := range []struct {
+		name string
+		f    TableFilter
+		want []Table
+	}{
+		{"mixed list, upper and lower", TableFilter{TableInclude: "PUBLIC." + strings.ToUpper(plain) + ",public." + strings.ToLower(mixed)}, []Table{tbl("public", mixed), tbl("public", plain)}},
+		{"upper pattern, mixed-case table", TableFilter{TableInclude: strings.ToUpper("public\\." + mixed)}, []Table{tbl("public", mixed)}},
+		{"mixed-case schema", TableFilter{TableInclude: "sch_" + e.id + "\\.T"}, []Table{tbl("Sch_"+e.id, "t")}},
+		{"schema list, any case", TableFilter{SchemaInclude: "SCH_" + e.id}, []Table{tbl("Sch_"+e.id, "t")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ResolveTables(ctx, e.admin, tc.f)
+			is.New(t).NoErr(err)
+			is.New(t).Equal(got, tc.want)
+		})
+	}
+	t.Run("exclude list, any case", func(t *testing.T) {
+		got, err := ResolveTables(ctx, e.admin, TableFilter{TableExclude: "PUBLIC\\." + strings.ToUpper(mixed) + "|public\\.c.*"})
+		is.New(t).NoErr(err)
+		for _, g := range got {
+			is.New(t).True(g.Name != mixed)
+		}
+	})
+	t.Run("a quoted spelling matches nothing, as in Debezium", func(t *testing.T) {
+		_, err := ResolveTables(ctx, e.admin, TableFilter{TableInclude: `public."` + mixed + `"`})
+		is.New(t).Equal(reason(err), "postgres.import.tables_not_captured")
+	})
+}
+
+// A connector with both lists of one kind is refused by Kafka Connect (HTTP
+// 400, verified on Debezium 3.2.4.Final), so the tables it captures cannot be
+// derived and nothing is guessed.
+func TestResolveTables_RefusesIncludeAndExcludeTogether(t *testing.T) {
+	e := newEnv(t)
+	for _, f := range []TableFilter{
+		{TableInclude: "public\\..*", TableExclude: "public\\.x"},
+		{SchemaInclude: "public", SchemaExclude: "hr"},
+	} {
+		_, err := ResolveTables(context.Background(), e.admin, f)
+		is.New(t).Equal(reason(err), "postgres.import.tables_not_captured")
+	}
+}
+
+// Debezium's filtered publication is the captured set, so a computed set that
+// differs from it in either direction is refused by Prepare, before any lock.
+func TestPrepare_CapturedTablesMustEqualDebeziumsFilteredPublication(t *testing.T) {
+	e := newEnv(t)
+	is := is.New(t)
+	pub := e.id + "_dbzpub"
+	e.mustExec("CREATE PUBLICATION " + pub + " FOR TABLE " + e.id + "_orders")
+	t.Cleanup(func() { _, _ = e.admin.Exec(context.Background(), "DROP PUBLICATION IF EXISTS "+pub) })
+	e.p.DebeziumPublication = pub
+
+	_, err := e.prepare() // computed orders+cust, captured orders: cust would be published but not captured
+	is.Equal(reason(err), "postgres.import.tables_not_captured")
+	is.True(strings.Contains(err.Error(), e.id+"_cust"))
+
+	e.mustExec("ALTER PUBLICATION " + pub + " ADD TABLE " + e.id + "_cust")
+	e.mustExec("CREATE TABLE " + e.id + "_extra (id int primary key)")
+	e.mustExec("ALTER PUBLICATION " + pub + " ADD TABLE " + e.id + "_extra")
+	_, err = e.prepare() // captured extra, not computed: the loss direction
+	is.Equal(reason(err), "postgres.import.tables_not_captured")
+	is.True(strings.Contains(err.Error(), e.id+"_extra"))
+	is.Equal(e.slot(e.p.ConduitSlot) == nil, true) // refused before anything was created
+
+	e.mustExec("ALTER PUBLICATION " + pub + " DROP TABLE " + e.id + "_extra")
+	e.mustPrepare().Close(context.Background())
+
+	e.mustExec("DROP PUBLICATION " + pub)
+	_, err = e.prepare()
+	is.Equal(reason(err), "postgres.import.tables_not_captured") // not observable: fail closed
+}
+
+// Invariant 5: the journal is read under the lock. Run B passes the preflight,
+// then run A completes and releases the lock; B must then see A's journal and
+// resume at A's C. Read before the lock, B saw no journal, wrote
+// step=publication over A's slot_created entry and lost C.
+func TestPrepare_ConcurrentRun_ReadsTheJournalUnderTheLock(t *testing.T) {
+	e := newEnv(t)
+	is := is.New(t)
+	reached, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	testHookAfterPreflight = func() {
+		once.Do(func() { close(reached); <-release })
+	}
+	t.Cleanup(func() { testHookAfterPreflight = nil })
+
+	type result struct {
+		p   *Prepared
+		err error
+	}
+	bc := make(chan result, 1)
+	go func() {
+		p, err := e.prepare()
+		bc <- result{p, err}
+	}()
+	<-reached // B is past its preflight and holds nothing
+	testHookAfterPreflight = nil
+	a := e.mustPrepare()
+	c := a.C
+	a.Close(context.Background())
+	is.True(e.waitNoLock(e.p.ConduitSlot))
+	close(release)
+	b := <-bc
+	is.NoErr(b.err)
+	defer b.p.Close(context.Background())
+	is.Equal(b.p.C, c)
+	is.Equal(b.p.Journal.Step, StepSlotCreated)
+	j, err := ReadJournal(e.dir, e.p.Pipeline)
+	is.NoErr(err)
+	is.Equal(j.Step, StepSlotCreated)
+	is.Equal(j.Slot.ConsistentPoint, c.String())
+}
+
+// Two runs started together: whichever takes the lock first completes, the
+// other is refused or resumes; the journal and the slot stay one consistent
+// pair either way.
+func TestPrepare_TwoConcurrentRuns(t *testing.T) {
+	e := newEnv(t)
+	is := is.New(t)
+	var wg sync.WaitGroup
+	res := make([]*Prepared, 2)
+	errs := make([]error, 2)
+	for i := range res {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res[i], errs[i] = e.prepare()
+		}()
+	}
+	wg.Wait()
+	ok := 0
+	for i := range res {
+		if errs[i] == nil {
+			ok++
+			defer res[i].Close(context.Background())
+			continue
+		}
+		r := reason(errs[i])
+		is.True(r == "migrate.kafka_connect.lock_unavailable" || r == "migrate.kafka_connect.operation_in_progress")
+	}
+	is.True(ok >= 1)
+	j, err := ReadJournal(e.dir, e.p.Pipeline)
+	is.NoErr(err)
+	is.Equal(j.Step, StepSlotCreated)
+	row := e.slot(e.p.ConduitSlot)
+	is.True(row != nil)
+	is.Equal(j.Slot.ConsistentPoint, row.ConfirmedFlush.String())
 }
 
 func TestHeadroom(t *testing.T) {
