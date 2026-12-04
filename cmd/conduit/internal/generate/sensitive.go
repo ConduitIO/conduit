@@ -107,8 +107,8 @@ var sensitiveNounTable = []struct {
 }{
 	{nounSSN, "ssn, ss number, ss no, social security, social sec, soc sec"},
 	{nounEmail, "email, e mail, email address, emailaddress"},
-	{nounPassword, "password, passwd, pwd, passcode, passphrase, pin, otp, one time password"},
-	{nounPhone, "phone, telephone, tel, tel number, tel no, contact number, mobile, cell number, cell phone, cellphone"},
+	{nounPassword, "password, passwd, pwd, passcode, passphrase, pin code, pin number, otp, one time password"},
+	{nounPhone, "phone, telephone, tel, tel number, tel no, contact number, mobile number, mobile phone, cell number, cell phone, cellphone"},
 	{nounCard, "credit card, debit card, card number, card no, creditcard, cardnumber, cc, ccn, cvv, cvv2, cvc, cvc2, security code, pan"},
 	{nounDOB, "dob, date of birth, birth date, birthdate, birthday"},
 	{nounAddress, "address"},
@@ -120,12 +120,15 @@ var sensitiveNounTable = []struct {
 	{nounCredential, "credential"},
 	{nounPassport, "passport"},
 	{nounLicense, "driver license, driver s license, drivers license, driving license, driverslicense, license number, licensenumber, driver licence, driver s licence, drivers licence, driving licence, licence number, licencenumber"},
-	{nounNationalID, "national id, national identifier, national identification, nationalid, sin, nino, social insurance, national insurance"},
+	{nounNationalID, "national id, national identifier, national identification, nationalid, sin number, nino, social insurance, national insurance"},
 	{nounRouting, "routing number, routingnumber, routing no"},
 	{nounTaxID, "tax id, taxid, tax identification, taxpayer id, ein, itin"},
 	// Health words are matched after singular(): "diagnosis" reads "diagnosi".
-	{nounHealth, "medical, health, diagnosi, diagnose, prescription, phi"},
-	{nounBiometric, "biometric, fingerprint, faceprint"},
+	// Ambiguous bare words ("mobile", "health", "medical", "pin", "sin",
+	// "fingerprint") are sensitive only in these compounds: "mobile app events",
+	// "health check results", "pin the version" and "sin(x)" are ordinary.
+	{nounHealth, "health data, health record, health info, health information, health condition, health history, health insurance, medical data, medical record, medical info, medical information, medical condition, medical history, medical insurance, diagnosi, prescription, phi"},
+	{nounBiometric, "biometric, fingerprint data, fingerprint template, fingerprint scan, fingerprint image, fingerprint record, fingerprint info, faceprint"},
 	{nounPrivateKey, "private key, privatekey"},
 	{nounSecurityAnswer, "security answer, security question, securityanswer"},
 	{nounIP, "ip address, ipaddress, ip addr"},
@@ -225,6 +228,15 @@ var (
 	genericHeads      = wordSet("data info information detail field column attribute record value")
 )
 
+// pronounHeads stand for the fields a qualifier picks out: "remove anything
+// sensitive", "keep the sensitive ones". pronounQualifiers drop "contact" and
+// "secret", which are ordinary verbs or nouns beside these words ("contact
+// all customers").
+var (
+	pronounHeads      = wordSet("anything everything all whatever stuff one")
+	pronounQualifiers = wordSet("private personal sensitive confidential protected identifying identifiable regulated restricted")
+)
+
 // wordSet builds a set from space-separated words.
 func wordSet(words string) map[string]bool {
 	out := map[string]bool{}
@@ -243,13 +255,29 @@ const genericWindow = 3
 // clause break.
 func isGenericCategory(words []string) bool {
 	for i, w := range words {
-		if !genericHeads[w] {
-			continue
-		}
-		for j := i - 1; j >= 0 && j >= i-genericWindow && words[j] != wordBreak; j-- {
-			if genericQualifiers[words[j]] {
+		switch {
+		case genericHeads[w]:
+			if qualifierNear(words, i, genericQualifiers, -1) {
 				return true
 			}
+		case pronounHeads[w]:
+			// "sensitive stuff", "the sensitive ones", "anything sensitive",
+			// "everything that is private". "one" takes only a qualifier before.
+			if qualifierNear(words, i, pronounQualifiers, -1) || (w != "one" && qualifierNear(words, i, pronounQualifiers, 1)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// qualifierNear reports whether a word of quals sits within genericWindow
+// words of words[i] in direction dir (-1 before, 1 after), without crossing a
+// clause break.
+func qualifierNear(words []string, i int, quals map[string]bool, dir int) bool {
+	for j, n := i+dir, 0; j >= 0 && j < len(words) && n < genericWindow && words[j] != wordBreak; j, n = j+dir, n+1 {
+		if quals[words[j]] {
+			return true
 		}
 	}
 	return false
@@ -330,6 +358,8 @@ func splitIdentifier(raw []rune) []string {
 // singular strips a plural: "ssns", "emails", "addresses", "credentials".
 func singular(w string) string {
 	switch {
+	case w == "diagnoses": // not the verb "diagnose"
+		return "diagnosi"
 	case strings.HasSuffix(w, "sses"):
 		return w[:len(w)-2]
 	case len(w) > 2 && strings.HasSuffix(w, "s") && !strings.HasSuffix(w, "ss"):
@@ -598,7 +628,7 @@ var nounField = map[string]string{
 	nounAccount: "account_number", nounToken: "token", nounAPIKey: "api_key", nounSecret: nounSecret,
 	nounCredential: "credential", nounPassport: "passport", nounLicense: "license_number",
 	nounNationalID: "national_id", nounRouting: "routing_number", nounTaxID: "tax_id",
-	nounHealth: "health", nounBiometric: "biometric", nounPrivateKey: "private_key",
+	nounHealth: "health_data", nounBiometric: "biometric", nounPrivateKey: "private_key",
 	nounSecurityAnswer: "security_answer", nounIP: "ip_address",
 }
 
