@@ -442,6 +442,42 @@ func TestResolveTables(t *testing.T) {
 	}
 	_, err = ResolveTables(ctx, e.admin, TableFilter{TableInclude: "nothing\\.here"})
 	is.Equal(reason(err), "postgres.import.tables_not_captured")
+	// A list that is set but holds no pattern includes nothing in Debezium.
+	for _, list := range []string{",", "\t,"} {
+		_, err = ResolveTables(ctx, e.admin, TableFilter{TableInclude: list})
+		is.Equal(reason(err), "postgres.import.tables_not_captured")
+		_, err = ResolveTables(ctx, e.admin, TableFilter{SchemaInclude: list})
+		is.Equal(reason(err), "postgres.import.tables_not_captured")
+	}
+}
+
+// The catalog read carries the partition flags: a partitioned parent
+// (relkind p) and its partitions (relispartition) are refused whether the
+// pattern names the parent only or the parent and its partitions, and a plain
+// table next to them is not. On PG 16 with Debezium 3.2.4.Final the parent-only
+// pattern captured nothing from the partition, while a publication on the
+// parent streams the partition's rows (the cutover_dbz test
+// TestResolveTables_PartitionsAgainstARealDebezium, #3591, records what
+// Debezium captures in each case).
+func TestResolveTables_RefusesPartitionedTables(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	parent := e.id + "_pt"
+	e.mustExec("CREATE TABLE public." + parent + " (id int, PRIMARY KEY (id)) PARTITION BY RANGE (id)")
+	t.Cleanup(func() { _, _ = e.admin.Exec(ctx, "DROP TABLE IF EXISTS public."+parent+" CASCADE") })
+	e.mustExec("CREATE TABLE public." + parent + "_1 PARTITION OF public." + parent + " FOR VALUES FROM (0) TO (100)")
+	for _, list := range []string{`public\.` + parent, `public\.` + parent + `.*`, `public\.` + parent + `_1`} {
+		t.Run(list, func(t *testing.T) {
+			is := is.New(t)
+			got, err := ResolveTables(ctx, e.admin, TableFilter{TableInclude: list})
+			is.Equal(reason(err), "postgres.import.partitioned_table_unsupported")
+			is.Equal(len(got), 0)
+		})
+	}
+	is := is.New(t)
+	got, err := ResolveTables(ctx, e.admin, TableFilter{TableInclude: "public\\." + e.id + "_cust"})
+	is.NoErr(err)
+	is.Equal(got, []Table{{"public", e.id + "_cust"}})
 }
 
 // Debezium 3.2.4.Final (Kafka Connect 4.0.0, PG 16.16, filtered mode) captured

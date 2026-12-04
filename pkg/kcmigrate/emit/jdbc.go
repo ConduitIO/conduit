@@ -565,7 +565,7 @@ func jdbcSetting(p *Plan, d *rules.Decision) error {
 		}
 		if first {
 			first = false
-			if err := set(p, d, SideSource, name, value, ""); err != nil {
+			if err := set(p, d, SideSource, name, Literal(value), ""); err != nil {
 				return err
 			}
 			if d.Entry.Target == nil || d.Entry.Blocking {
@@ -573,7 +573,7 @@ func jdbcSetting(p *Plan, d *rules.Decision) error {
 			}
 			continue
 		}
-		if err := p.setUnlessConflict(SideSource, name, value, d.KV.Key); err != nil {
+		if err := p.setUnlessConflict(SideSource, name, Literal(value), d.KV.Key); err != nil {
 			return err
 		}
 	}
@@ -602,7 +602,7 @@ func jdbcTopic(p *Plan, d *rules.Decision) error {
 		}
 		topic = prefix
 	}
-	return set(p, d, SideDestination, "topic", topic, "")
+	return set(p, d, SideDestination, "topic", Literal(topic), "")
 }
 
 // jdbcTables translates table.whitelist and table.include.list.
@@ -731,7 +731,7 @@ func jdbcMySQLTables(p *Plan, d *rules.Decision, entries []string, isRegex bool,
 			tables = append(tables, anchored)
 		}
 	}
-	if err := set(p, d, SideSource, settingTables, strings.Join(tables, ","), ""); err != nil {
+	if err := set(p, d, SideSource, settingTables, Literal(strings.Join(tables, ",")), ""); err != nil {
 		return err
 	}
 	if d.Entry.Blocking || d.Entry.Target == nil {
@@ -800,7 +800,7 @@ func jdbcSourceConnection(p *Plan) ([]kcmigrate.Note, error) {
 	if !hasWhitelist && !hasInclude && p.config["query"] == "" && p.config["query.masked"] == "" {
 		notes = append(notes, jdbcNoSelectorNote(dialect))
 		if dialect == DialectMySQL {
-			if err := p.setUnlessConflict(SideSource, settingTables, "*", "(default tables)"); err != nil {
+			if err := p.setUnlessConflict(SideSource, settingTables, Literal("*"), "(default tables)"); err != nil {
 				return nil, err
 			}
 		}
@@ -808,7 +808,7 @@ func jdbcSourceConnection(p *Plan) ([]kcmigrate.Note, error) {
 	if !st.user.set {
 		return notes, nil
 	}
-	var written string
+	var written Value
 	switch dialect {
 	case DialectPostgreSQL:
 		written = p.jdbcPostgresURL(st, conn)
@@ -849,7 +849,7 @@ func jdbcCredentialParts(st *jdbcState) (user, password string) {
 }
 
 // jdbcPostgresURL builds the Postgres url with net/url.
-func (p *Plan) jdbcPostgresURL(st *jdbcState, conn *jdbcConn) string {
+func (p *Plan) jdbcPostgresURL(st *jdbcState, conn *jdbcConn) Value {
 	user, password := jdbcCredentialParts(st)
 	u := url.URL{Scheme: "postgres", Host: net.JoinHostPort(conn.host, conn.port), Path: "/" + conn.db}
 	if password != "" {
@@ -869,7 +869,7 @@ func (p *Plan) jdbcPostgresURL(st *jdbcState, conn *jdbcConn) string {
 }
 
 // jdbcMySQLDSN builds the MySQL dsn with the driver's Config.
-func (p *Plan) jdbcMySQLDSN(st *jdbcState, conn *jdbcConn) (string, []kcmigrate.Note) {
+func (p *Plan) jdbcMySQLDSN(st *jdbcState, conn *jdbcConn) (Value, []kcmigrate.Note) {
 	user, password := jdbcCredentialParts(st)
 	cfg := mysql.NewConfig()
 	cfg.User, cfg.Passwd, cfg.Net = user, password, "tcp"
@@ -894,16 +894,18 @@ func (p *Plan) jdbcMySQLDSN(st *jdbcState, conn *jdbcConn) (string, []kcmigrate.
 }
 
 // restoreVariables replaces the placeholders with ${VAR} references, in a
-// string that net/url or the mysql Config has already escaped.
-func (p *Plan) restoreVariables(s string, st *jdbcState) string {
+// string that net/url or the mysql Config has already escaped. The rest of s
+// is literal text (see withPlaceholders).
+func (p *Plan) restoreVariables(s string, st *jdbcState) Value {
+	refs := map[string]Value{}
 	if st.user.env != "" {
-		s = strings.ReplaceAll(s, phUser, "${"+st.user.env+"}")
+		refs[phUser] = Ref(st.user.env)
 	}
 	if st.password.set {
-		s = strings.ReplaceAll(s, phPassword, "${"+st.password.env+"}")
+		refs[phPassword] = Ref(st.password.env)
 	}
 	if st.tlsEnv != "" {
-		s = strings.ReplaceAll(s, phTLS, "${"+st.tlsEnv+"}")
+		refs[phTLS] = Ref(st.tlsEnv)
 	}
-	return s
+	return withPlaceholders(s, refs)
 }

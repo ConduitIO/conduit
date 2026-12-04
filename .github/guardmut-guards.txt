@@ -26,10 +26,12 @@ cutover-captured-tables-equal
 cutover-connector-name-one-segment
 cutover-delete-needs-offset-reader
 cutover-identity-recheck
+cutover-list-set-without-pattern
 cutover-no-two-writers
 cutover-pattern-standalone
 cutover-publication-identity
 cutover-redact-unless-reference
+cutover-refuse-partitioned
 cutover-slot-must-be-at-c
 cutover-slot-needs-journal
 cutover-wait-passes-c

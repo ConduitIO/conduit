@@ -20,6 +20,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/conduitio/conduit/pkg/foundation/env"
 	"github.com/conduitio/conduit/pkg/kcmigrate"
 	"github.com/conduitio/conduit/pkg/kcmigrate/rules"
 	"github.com/matryer/is"
@@ -57,7 +58,14 @@ var (
 	urlLine    = regexp.MustCompile(`(?m)^\s+url: (.*)$`)
 )
 
+// setting returns a setting as Conduit reads it at pipeline start: "$$" in the
+// file is a literal "$" (env.ResolveEnv). settingRaw returns the file's text.
 func setting(t *testing.T, re *regexp.Regexp, p string) string {
+	t.Helper()
+	return env.CollapseEscapes(settingRaw(t, re, p))
+}
+
+func settingRaw(t *testing.T, re *regexp.Regexp, p string) string {
 	t.Helper()
 	m := re.FindStringSubmatch(p)
 	if m == nil {

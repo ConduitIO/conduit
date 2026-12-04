@@ -433,6 +433,7 @@ skips after an ungraceful stop, and the check warns about them. Automated reset 
 | `rollback_in_progress` | `--cutover` while a rollback watch log exists (Crash-safe cutover) |
 | `postgres.import.*`, `postgres.logrepl.*` (passed through) | the connector's import refusals, and its slot preconditions outside the import (`slot_missing`, `slot_invalidated`, `slot_plugin`, `publication_missing`), with the connector's fix texts (#341 S13) |
 | `postgres.import.table_pattern_unsupported` | raised by the CLI, not passed through: a Debezium schema or table list pattern uses regex syntax Java and Go do not read identically, so it is refused, not evaluated (#3584) |
+| `postgres.import.partitioned_table_unsupported` | raised by the CLI, not passed through: the schema and table lists select a partitioned table or a partition; Debezium filters partition rows by the partition's own name and a publication on the parent streams every partition, so the cutover refuses rather than guess (#3584) |
 | `offset_not_found`, `ambiguous_partition`, `offsets_unreachable`, `cutover_timeout`, `cutover_marker_unsupported`, `lossy_source_config` (warning) | reading offsets and the cutover wait |
 | `connector_running` | Debezium is in any state other than exactly `STOPPED` or a 404 when the journal records `debezium.stopMethod: delete` (#341 D11). Used by: `--cutover` without `--stop-connector`; a `--cutover` re-run that finds Debezium running again after the stop; `--cutover --without-import`; `--check-rollback --abandon` |
 
