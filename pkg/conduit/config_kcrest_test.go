@@ -109,6 +109,34 @@ func TestRuntime_KafkaConnectListener(t *testing.T) {
 	is.True(strings.TrimSpace(body) != "[]")
 }
 
+// A loopback-bound listener refuses a request whose Host is not a loopback
+// name: that can only be DNS rebinding, a web page reaching the listener
+// through an attacker's name that resolves to 127.0.0.1. The check is the main
+// API's (apisec.BrowserPolicy), and runs before authentication.
+func TestRuntime_KafkaConnectListenerRefusesRebindingHost(t *testing.T) {
+	is := is.New(t)
+	a := startSecureAPI(t, func(c *Config) { c.API.KafkaConnect.Address = "127.0.0.1:0" })
+	kcAddr := waitForAddress(t, a.logs, "kafka connect REST API started")
+
+	send := func(host, origin string) int {
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://"+kcAddr+"/connectors", nil)
+		is.NoErr(err)
+		req.Host = host
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		is.NoErr(err)
+		defer resp.Body.Close()
+		return resp.StatusCode
+	}
+	is.Equal(send("attacker.example:8083", ""), http.StatusForbidden)
+	is.Equal(send("attacker.example", ""), http.StatusForbidden)
+	is.Equal(send(kcAddr, "https://attacker.example"), http.StatusForbidden) // a browser origin
+	is.Equal(send(kcAddr, ""), http.StatusOK)
+	is.Equal(send("localhost:8083", ""), http.StatusOK)
+}
+
 func TestRuntime_KafkaConnectListenerOffByDefault(t *testing.T) {
 	a := startSecureAPI(t, nil)
 	if strings.Contains(a.logs.String(), "kafka connect REST API started") {

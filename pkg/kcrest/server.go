@@ -214,6 +214,24 @@ func (s *Server) instrument(next http.Handler) http.Handler {
 	})
 }
 
+// Guard refuses a request that check refuses, with Connect's error envelope
+// and the check's own code. pkg/conduit passes the main API's
+// apisec.BrowserPolicy.CheckRequest, so this listener gets the same Host
+// (DNS rebinding) and Origin (CSRF) checks on a loopback bind. It does not
+// apply the main API's Content-Type rule: Strimzi sends pause, resume and
+// restart with no body and no content type, and the rule was written for
+// browsers. Guard sits outside authentication, so a rebinding attempt is
+// refused before any credential is considered.
+func Guard(check func(*http.Request) error, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := check(r); err != nil {
+			writeCoded(w, http.StatusForbidden, err)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 // ValidateBind refuses an address that is reachable from the network when no
 // token is configured. It is the startup check behind kc.rest.insecure_bind;
 // pkg/conduit calls it from Config.Validate.

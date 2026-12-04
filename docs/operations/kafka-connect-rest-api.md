@@ -29,6 +29,17 @@ Credentials are `Authorization: Bearer <token>`, or HTTP Basic with any user nam
 pod probe cannot send a token. With no token configured, the listener accepts any client, which is only allowed on a
 loopback address.
 
+The listener applies the HTTP API's Host and Origin checks: on a loopback bind a request whose `Host` is not a
+loopback name (DNS rebinding) or that carries a browser `Origin` is refused with `403` and `api.host_forbidden` or
+`api.origin_forbidden`, before any credential is considered. Use `api.http.allowed-hosts` to allow another host name
+behind a local proxy. The HTTP API's `Content-Type` rule is not applied, because Strimzi sends pause, resume and
+restart with no body.
+
+Secrets are not returned. A config value under a secret key (a name ending in `password`, `secret`, `token`, `key`
+and the like, the same list `conduit kc lint` and `kc diff` use) or holding a credential (a URL with `user:password@`)
+is shown as `[hidden]` in `GET /connectors/{name}`, `/config`, `/tasks` and `expand=info`. A config-provider
+reference such as `${file:/secrets/db:password}` is a pointer, not a secret, and is returned as it was sent.
+
 ## Served in this release
 
 `GET /`, `GET /health`, `GET /connector-plugins` (the connector classes `conduit migrate kafka-connect` can
@@ -99,6 +110,16 @@ upgrade). It is not served rather than guessed at.
 
 **Remediation.** Run the Conduit version that wrote it. The connector's pipeline is an ordinary pipeline and keeps
 running either way.
+
+### `api.host_forbidden` and `api.origin_forbidden`: HTTP 403
+
+**Symptom.** A call returns `403` although the token is right.
+
+**Diagnosis.** The request's `Host` header is not a loopback name on a loopback bind, or it carries a browser
+`Origin`. A tool reaching Conduit through a name such as `conduit.internal` or a tunnel sends such a `Host`.
+
+**Remediation.** Add the name to `api.http.allowed-hosts`, or bind the listener to a non-loopback address with an API
+token, where the token is the protection.
 
 ### `api.unauthenticated`: HTTP 401
 

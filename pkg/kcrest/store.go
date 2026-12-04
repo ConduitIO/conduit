@@ -160,6 +160,10 @@ func decodeRecord(name string, b []byte) (*Record, error) {
 	return &r, nil
 }
 
+// storeUnavailable is the error of a failed database call. The message is
+// fixed: the cause (a driver or file system error that can name hosts, paths
+// or SQL) stays in the error chain for the server log and never reaches a
+// client.
 func storeUnavailable(err error) error {
-	return conduiterr.Wrap(CodeStoreUnavailable, "the Conduit database is unavailable: "+err.Error(), err)
+	return conduiterr.Wrap(CodeStoreUnavailable, "the Conduit database is unavailable", err)
 }

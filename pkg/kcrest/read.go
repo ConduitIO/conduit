@@ -15,6 +15,7 @@
 package kcrest
 
 import (
+	"context"
 	"net/http"
 	"strconv"
 	"strings"
@@ -22,6 +23,8 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/kcmigrate"
+	"github.com/conduitio/conduit/pkg/kcmigrate/lint"
+	"github.com/conduitio/conduit/pkg/kcmigrate/rules"
 	"github.com/conduitio/conduit/pkg/pipeline"
 )
 
@@ -66,11 +69,31 @@ type taskStatus struct {
 	Trace    string `json:"trace,omitempty"`
 }
 
-// configWithName returns the config as the client sent it plus the name,
-// which Kafka Connect adds on the way out. The map is a copy.
-func configWithName(r *Record) map[string]string {
+// keyConnectorClass is the config key that names the connector class.
+const keyConnectorClass = "connector.class"
+
+// hiddenValue is what Kafka Connect shows in place of a password-typed value.
+const hiddenValue = "[hidden]"
+
+// visibleConfig returns the config as the client sent it plus the name, which
+// Kafka Connect adds on the way out. The map is a copy.
+//
+// A value that is a secret is shown as [hidden]. What counts as a secret is
+// what `conduit kc lint` and `kc diff` hide: the rule data says so, or the key
+// name does (lint.IsSecret), or the value carries one (lint.LooksSecret, a URL
+// with userinfo or a password= parameter). A config-provider reference
+// (${file:...}, ${env:...}) is a pointer, not a secret, and is returned as it
+// was sent: Strimzi compares what it sent with what it reads and would
+// rewrite the connector on every reconcile otherwise. A plain secret value is
+// refused at create (kc.rest.literal_secret), so a record holds only
+// references under secret keys; this hides what the refusal does not catch.
+func (s *Server) visibleConfig(r *Record) map[string]string {
+	class := r.Config[keyConnectorClass]
 	out := make(map[string]string, len(r.Config)+1)
 	for k, v := range r.Config {
+		if !rules.IsReference(v) && (lint.IsSecret(s.engine.KeyInfo(class, k), k) || lint.LooksSecret(v)) && strings.TrimSpace(v) != "" {
+			v = hiddenValue
+		}
 		out[k] = v
 	}
 	out["name"] = r.Name
@@ -78,7 +101,7 @@ func configWithName(r *Record) map[string]string {
 }
 
 func (s *Server) infoOf(r *Record) info {
-	return info{Name: r.Name, Config: configWithName(r), Tasks: []taskID{{Connector: r.Name, Task: 0}}, Type: r.Type}
+	return info{Name: r.Name, Config: s.visibleConfig(r), Tasks: []taskID{{Connector: r.Name, Task: 0}}, Type: r.Type}
 }
 
 // lookup returns the record of the {name} path value, or writes the answer
@@ -99,6 +122,8 @@ func (s *Server) lookup(w http.ResponseWriter, req *http.Request, notFound strin
 }
 
 func (s *Server) writeStoreError(w http.ResponseWriter, err error) {
+	// The client gets a coded, generic message; the full cause is logged here.
+	s.logger.Error(context.Background()).Err(err).AnErr("cause", rootCause(err)).Msg("kafka connect REST: store error")
 	if ce, ok := conduiterr.Get(err); ok {
 		code := http.StatusServiceUnavailable
 		if ce.Code == CodeStoreVersionUnsupported {
@@ -127,7 +152,8 @@ func (s *Server) statusOf(r *Record, p *pipeline.Instance, err error) status {
 		st.Tasks = []taskStatus{{ID: 0, State: state, WorkerID: s.cfg.WorkerID, Trace: trace}}
 	}
 	if err != nil {
-		task(stateFailed, "the pipeline "+r.PipelineID+" of this connector cannot be read: "+err.Error())
+		// The cause is not shown to the client: it is the engine's own error.
+		task(stateFailed, "the pipeline "+r.PipelineID+" of this connector cannot be read")
 		return st
 	}
 	switch p.GetStatus() {
@@ -243,7 +269,7 @@ func (s *Server) getConnector(w http.ResponseWriter, req *http.Request) {
 
 func (s *Server) getConfig(w http.ResponseWriter, req *http.Request) {
 	if r, ok := s.lookup(w, req, "Connector %s not found"); ok {
-		writeJSON(w, http.StatusOK, configWithName(r))
+		writeJSON(w, http.StatusOK, s.visibleConfig(r))
 	}
 }
 
@@ -260,7 +286,7 @@ func (s *Server) getTasks(w http.ResponseWriter, req *http.Request) {
 	if r, ok := s.lookup(w, req, "Connector %s not found"); ok {
 		writeJSON(w, http.StatusOK, []map[string]any{{
 			"id":     taskID{Connector: r.Name, Task: 0},
-			"config": configWithName(r),
+			"config": s.visibleConfig(r),
 		}})
 	}
 }
@@ -290,5 +316,17 @@ func (s *Server) getTopics(w http.ResponseWriter, req *http.Request) {
 			topics = []string{}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{r.Name: map[string][]string{"topics": topics}})
+	}
+}
+
+// rootCause returns the innermost error of a chain. A ConduitError's Error is
+// its client-safe message, so the log needs the cause itself.
+func rootCause(err error) error {
+	for {
+		next := cerrors.Unwrap(err)
+		if next == nil {
+			return err
+		}
+		err = next
 	}
 }

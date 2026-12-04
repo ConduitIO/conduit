@@ -15,6 +15,7 @@
 package kcrest
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
@@ -28,11 +29,13 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
+	"github.com/conduitio/conduit/pkg/http/apisec"
 	"github.com/conduitio/conduit/pkg/kcmigrate/rules"
 	"github.com/conduitio/conduit/pkg/pipeline"
 	"github.com/goccy/go-json"
 	"github.com/matryer/is"
 	promclient "github.com/prometheus/client_golang/prometheus"
+	"github.com/rs/zerolog"
 	"pgregory.net/rapid"
 )
 
@@ -334,6 +337,86 @@ func (brokenDB) GetKeys(context.Context, string) ([]string, error) {
 	return nil, cerrors.New("disk gone")
 }
 func (brokenDB) Set(context.Context, string, []byte) error { return cerrors.New("disk gone") }
+
+// The client message of a store failure is fixed. The cause (a driver or file
+// system error) can name hosts, paths or SQL, and goes to the log only.
+func TestStoreErrorDoesNotLeakTheCause(t *testing.T) {
+	is := is.New(t)
+	var logs bytes.Buffer
+	engine, _ := rules.Builtin()
+	s := New(Config{}, NewStore(brokenDB{}), fakePipelines{}, engine, log.New(zerolog.New(&logs)), nil)
+
+	for _, path := range []string{"/connectors", "/connectors/a", "/connectors?expand=status"} {
+		w := do(s.Handler(), "GET", path, nil)
+		is.Equal(w.Code, http.StatusServiceUnavailable)
+		is.True(!strings.Contains(w.Body.String(), "disk gone")) // the cause stays out of the response
+		is.Equal(decode[errorBody](t, w).Message, "the Conduit database is unavailable")
+	}
+	is.True(strings.Contains(logs.String(), "disk gone")) // and in the log
+}
+
+func TestSecretsAreHiddenInResponses(t *testing.T) {
+	is := is.New(t)
+	db := &inmemory.DB{}
+	r := rec("c")
+	r.Config = map[string]string{
+		"connector.class":                         "io.debezium.connector.mysql.MySqlConnector",
+		"database.password":                       "hunter2",                      // a plain secret that reached the record
+		"database.history.kafka.sasl.jaas.config": "plain pw",                     // secret by key name
+		"connection.url":                          "jdbc:mysql://u:pw@db/x",       // secret inside a value
+		"snapshot.password":                       "${file:/secrets/db:password}", // a reference stays
+		"database.hostname":                       "db.internal",
+		"tasks.max":                               "1",
+		"database.ssl.keystore.password":          "",
+	}
+	seed(t, db, r)
+	s := newTestServer(t, "", db, fakePipelines{"kc-c": instance("kc-c", pipeline.StatusRunning, "")})
+
+	for _, path := range []string{"/connectors/c", "/connectors/c/config", "/connectors/c/tasks", "/connectors?expand=info"} {
+		w := do(s.Handler(), "GET", path, nil)
+		is.Equal(w.Code, http.StatusOK)
+		body := w.Body.String()
+		for _, secret := range []string{"hunter2", "plain pw", "u:pw@"} {
+			is.True(!strings.Contains(body, secret)) // the value never leaves
+		}
+		is.True(strings.Contains(body, "[hidden]"))
+		is.True(strings.Contains(body, "${file:/secrets/db:password}")) // a pointer is not a secret
+		is.True(strings.Contains(body, "db.internal"))
+	}
+	cfg := decode[map[string]string](t, do(s.Handler(), "GET", "/connectors/c/config", nil))
+	is.Equal(cfg["database.password"], "[hidden]")
+	is.Equal(cfg["database.ssl.keystore.password"], "") // nothing to hide
+	// The stored record is untouched: hiding is a property of the response.
+	got, err := NewStore(db).Get(context.Background(), "c")
+	is.NoErr(err)
+	is.Equal(got.Config["database.password"], "hunter2")
+}
+
+func TestGuardRefusesWithTheConnectEnvelope(t *testing.T) {
+	is := is.New(t)
+	s := newTestServer(t, "", &inmemory.DB{}, fakePipelines{})
+	h := Guard(func(r *http.Request) error {
+		if r.Host == "evil.example" {
+			return codedError(apisec.CodeHostForbidden, "host not allowed", "", "use a loopback name")
+		}
+		return nil
+	}, s.Handler())
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(context.Background(), "GET", "/connectors", nil)
+	req.Host = "evil.example"
+	h.ServeHTTP(w, req)
+	is.Equal(w.Code, http.StatusForbidden)
+	b := decode[errorBody](t, w)
+	is.Equal(b.ErrorCode, 403)
+	is.Equal(b.ConduitCode, "api.host_forbidden")
+
+	w = httptest.NewRecorder()
+	req = httptest.NewRequestWithContext(context.Background(), "GET", "/connectors", nil)
+	req.Host = "localhost:8083"
+	h.ServeHTTP(w, req)
+	is.Equal(w.Code, http.StatusOK)
+}
 
 func TestStoreUnavailableIs503(t *testing.T) {
 	s := newTestServer(t, "", brokenDB{}, fakePipelines{})

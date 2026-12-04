@@ -1592,9 +1592,18 @@ func (r *Runtime) serveKafkaConnectAPI(ctx context.Context, t *tomb.Tomb) error 
 		r.logger,
 		r.metricsRegisterer,
 	)
+	// Same Host and Origin policy as the HTTP API (see serveHTTPAPI): on a
+	// loopback bind a Host that is not a loopback name can only come from DNS
+	// rebinding, and a browser origin is refused (none is allowlisted). The
+	// token is enforced by the handler, as on the main API.
+	policy := apisec.BrowserPolicy{
+		ValidateHost: isLoopbackBind(r.Config.API.KafkaConnect.Address),
+		AllowedHosts: r.Config.API.HTTP.AllowedHosts,
+		Rejections:   r.apiRejections(),
+	}
 	addr, err := r.serveHTTP(ctx, t, &http.Server{
 		Addr:              r.Config.API.KafkaConnect.Address,
-		Handler:           apisec.SecurityHeaders(srv.Handler()),
+		Handler:           apisec.SecurityHeaders(kcrest.Guard(policy.CheckRequest, srv.Handler())),
 		ReadHeaderTimeout: 10 * time.Second,
 	})
 	if err != nil {
