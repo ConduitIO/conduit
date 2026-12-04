@@ -1,0 +1,191 @@
+#!/usr/bin/env bash
+# Diff Conduit's Debezium-compatible output against real Debezium's.
+#
+#   tests/debezium/diff.sh <debezium-version> <converter>
+#
+# <debezium-version> and <converter> name a committed golden capture
+# (testdata/golden/<version>/<converter>, taken from real Debezium by
+# capture.sh). The script runs the same workload through a Conduit pipeline,
+# builtin Postgres source in Debezium mode -> debezium.encode -> Kafka
+# destination, reads every message the pipeline wrote, and compares it with the
+# golden using goldendiff -stream-only.
+#
+# Every run uses its own compose project and ephemeral host ports and tears the
+# stack down on exit. It starts Postgres, Kafka and, for avro, Schema Registry;
+# Debezium itself is not started: the goldens are its output.
+#
+# What is compared is what the pipeline produces today: the streaming events of
+# the tables. The committed snapshot reads, the transaction topic and the
+# logical messages are dropped from the committed side and reported by
+# goldendiff on stderr. Everything else, topic, key, value bytes, headers,
+# partition and order per partition, must match, wall-clock fields aside.
+#
+# CONDUIT_BIN selects the Conduit binary (default: built from this checkout).
+# The binary must carry a Postgres connector with debezium.enabled and a Kafka
+# connector that declares conduit.capability.messages.version.
+set -euo pipefail
+
+version=${1:?usage: diff.sh <2.7.4|3.7.0> <json|json-numeric|json-txmeta|json-noschema|avro>}
+converter=${2:?usage: diff.sh <2.7.4|3.7.0> <json|json-numeric|json-txmeta|json-noschema|avro>}
+
+case $version in
+  2.7.4) compat=2.6; extended=false ;;
+  3.7.0) compat=3.5; extended=true ;;
+  *) echo "unknown Debezium version $version; known: 2.7.4 3.7.0" >&2; exit 2 ;;
+esac
+
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../.." && pwd)
+golden="$here/testdata/golden/$version/$converter"
+[[ -f $golden/events.jsonl ]] || { echo "no golden capture at $golden" >&2; exit 2; }
+
+work=$(mktemp -d)
+project="dbzdiff-${version//./}-${converter}-$$"
+conduit_pid=""
+
+free_port() {
+  python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()'
+}
+
+export COMPOSE_PROJECT_NAME=$project
+# compose.yaml names the Debezium image for the connect service, which this
+# script never starts; the variable only has to be set.
+export DEBEZIUM_IMAGE=unused
+export KAFKA_HOST_PORT
+KAFKA_HOST_PORT=$(free_port)
+
+compose() { docker compose -p "$project" -f "$here/compose.yaml" "$@"; }
+
+cleanup() {
+  status=$?
+  if [[ -n $conduit_pid ]] && kill -0 "$conduit_pid" 2>/dev/null; then
+    kill "$conduit_pid" 2>/dev/null || true
+    wait "$conduit_pid" 2>/dev/null || true
+  fi
+  if (( status != 0 )) && [[ -f $work/conduit.log ]]; then
+    echo "--- conduit log (tail) ---" >&2
+    tail -n 60 "$work/conduit.log" >&2 || true
+  fi
+  compose down -v --remove-orphans >/dev/null 2>&1 || true
+  rm -rf "$work"
+}
+trap cleanup EXIT
+
+services=(postgres kafka)
+[[ $converter == avro ]] && services+=(schema-registry)
+compose up -d --wait "${services[@]}"
+
+port_of() { compose port "$1" "$2" | sed 's/.*://'; }
+pg_port=$(port_of postgres 5432)
+psql_run() { compose exec -T postgres psql -v ON_ERROR_STOP=1 -q -U postgres -d golden "$@"; }
+psql_run < "$here/sql/01-schema.sql"
+
+if [[ -n ${CONDUIT_BIN:-} ]]; then
+  bin=$CONDUIT_BIN
+else
+  bin=$work/conduit
+  go -C "$root" build -o "$bin" ./cmd/conduit
+fi
+
+# The tables of the workload, in the order Debezium sees them.
+tables=$(grep -o 'CREATE TABLE golden\.[a-z_]*' "$here/sql/01-schema.sql" | sed 's/CREATE TABLE golden\.//' | paste -sd, -)
+
+# The encoder settings that mirror the converter of the golden capture.
+enc=""
+registry_args=()
+registry_flag=()
+case $converter in
+  json)          enc='key.converter: json
+              value.converter: json' ;;
+  json-numeric)  enc='key.converter: json
+              value.converter: json
+              json.decimal.format: NUMERIC' ;;
+  json-txmeta)   enc='key.converter: json
+              value.converter: json' ;;
+  json-noschema) enc='key.converter: json
+              value.converter: json
+              key.json.schemas.enable: "false"
+              value.json.schemas.enable: "false"' ;;
+  avro)
+    sr_port=$(port_of schema-registry 8081)
+    registry_args=(--schema-registry.type confluent --schema-registry.confluent.connection-string "http://127.0.0.1:$sr_port")
+    registry_flag=(-registry "http://127.0.0.1:$sr_port") ;;
+  *) echo "unknown converter $converter" >&2; exit 2 ;;
+esac
+txmeta=false
+[[ $converter == json-txmeta ]] && txmeta=true
+
+mkdir -p "$work/pipelines"
+cat > "$work/pipelines/dbz.yaml" <<EOF
+version: 2.2
+pipelines:
+  - id: dbz-diff
+    status: running
+    connectors:
+      - id: pg
+        type: source
+        plugin: builtin:postgres
+        settings:
+          url: postgres://postgres:golden@127.0.0.1:$pg_port/golden?sslmode=disable&search_path=golden,public
+          tables: $tables
+          cdcMode: logrepl
+          snapshotMode: never
+          logrepl.slotName: dbz_golden
+          logrepl.publicationName: dbz_golden
+          sdk.schema.extract.key.enabled: "false"
+          sdk.schema.extract.payload.enabled: "false"
+          debezium.enabled: "true"
+          debezium.compat: "$compat"
+          debezium.topic.prefix: dbz
+          debezium.provide.transaction.metadata: "$txmeta"
+      - id: kafka
+        type: destination
+        plugin: builtin:kafka
+        settings:
+          servers: 127.0.0.1:$KAFKA_HOST_PORT
+          topic: unused
+          acks: all
+        processors:
+          - id: enc
+            plugin: debezium.encode
+            settings:
+              debezium.compat: "$compat"
+              debezium.extended.headers.enabled: "$extended"
+              $enc
+EOF
+
+http_port=$(free_port)
+grpc_port=$(free_port)
+"$bin" run \
+  --db.type badger --db.badger.path "$work/db" \
+  --pipelines.path "$work/pipelines" \
+  --api.http.address "127.0.0.1:$http_port" --api.grpc.address "127.0.0.1:$grpc_port" \
+  "${registry_args[@]}" > "$work/conduit.log" 2>&1 &
+conduit_pid=$!
+
+# The slot is active once the source streams.
+deadline=$((SECONDS + 120))
+until psql_run -tAc "SELECT active FROM pg_replication_slots WHERE slot_name = 'dbz_golden'" | grep -qx t; do
+  if ! kill -0 "$conduit_pid" 2>/dev/null; then echo "conduit exited before streaming" >&2; exit 1; fi
+  if (( SECONDS > deadline )); then echo "replication slot never became active" >&2; exit 1; fi
+  sleep 1
+done
+sleep 3
+
+psql_run < "$here/sql/02-stream.sql"
+
+fresh="$work/fresh/$version/$converter"
+mkdir -p "$fresh"
+go -C "$root" run ./tests/debezium/cmd/capture \
+  -brokers "127.0.0.1:$KAFKA_HOST_PORT" "${registry_flag[@]}" -out "$fresh"
+
+# The pipeline must still be running: a degraded pipeline wrote a prefix.
+status=$(curl -sf "http://127.0.0.1:$http_port/v1/pipelines/dbz-diff" | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"]["status"])')
+if [[ $status != STATUS_RUNNING ]]; then
+  echo "pipeline status is $status after the workload" >&2
+  exit 1
+fi
+
+mkdir -p "$work/committed/$version"
+cp -R "$golden" "$work/committed/$version/"
+go -C "$root" run ./tests/debezium/cmd/goldendiff -stream-only "$work/committed" "$work/fresh"
