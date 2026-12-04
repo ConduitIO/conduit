@@ -732,6 +732,9 @@ sensitive") counts. PIN, SIN, PHI and PAN in capitals are bare sensitive terms; 
 stay compound-only. A bare "token" counts only next to a removal or mask verb or before
 field/column/value; "access token", "bearer token" and the like always count, and "token counts" is
 ordinary. Compound-only would miss "drop the token column", the worse error.
+"pin" and "sin" inside a snake_case or camelCase identifier (`user_pin`, `customerSin`) count; PAN counts
+only in capitals; except, excluding, without and minus join the removal verbs that make a bare "token"
+count; identifier, id and identity are generic heads.
 A generic category names no field, so no processor can be shown to cover it: it always fails
 closed, and only `--allow-sensitive-passthrough` waives it. The error asks the user to name the fields.
 The suggested fix is one form the capability judge also accepts: `field.exclude` on `.Payload.After.<f>`
