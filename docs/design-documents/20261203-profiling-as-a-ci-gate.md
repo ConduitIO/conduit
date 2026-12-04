@@ -102,12 +102,12 @@ v0.23. Prices UNVERIFIED.
 | Where | Hosted runner, every engine PR | Same job | Same job, separate pass | Dedicated AWS host, weekly |
 | Metric | records/s | allocs/record, B/record | top-N flat and cum by package | CPU, alloc, block per pipeline |
 | Noise | 2x A/A floor, must be under 5% | Expected near zero, to be measured (P1) | High: few samples | Low: 30,000 samples per arm |
-| Effect | Blocks the PR | Blocks the PR | Comment only | Opens a `perf-regression` issue |
+| Effect | Fails the job (not a required context) | Fails the job (not a required context) | Comment only | Opens a `perf-regression` issue |
 | Baseline | Base in same job | Base in same job | Base in same job | `v2@baseline` SHA in same session |
 
 ## Design
 
-### Layer 1: allocations per record, a blocking gate
+### Layer 1: allocations per record, a failing gate
 
 - `go test -bench` already prints `allocs/op` and `B/op` for the engine benchmark. The benchmark's `op` is one full
   pipeline run of `records * sources` records (`bench_test.go:133-165`), so the gate converts to **allocations and bytes
@@ -119,13 +119,20 @@ v0.23. Prices UNVERIFIED.
   rise by more than 10% under the same condition. If P1 shows the allocation A/A range is not near zero on the hosted
   runner, the thresholds move to what the data supports and DeVaris is told; the numbers above are a starting point and
   are not asserted. `MIN_DELTA` stays at 2%.
+- **What "gate" means here.** `bench-engine.yml` is path-filtered and **not** in `main`'s required contexts
+  (`CLAUDE.md`, Process-maturity row), and layer 1 lives in the same job. A regression turns the PR red; it does not
+  stop a merge, because a path-filtered workflow cannot be required (it never reports on other PRs). Making it blocking
+  in the merge sense needs the always-report/fail-closed restructure `chaos.yml` uses, which is outside this document
+  and is open decision 2. The row in `CLAUDE.md` must say "fails the job, not required" until then.
 - **Cannot resolve** (base without allocation columns, a floor above the threshold, a missing benchmark) fails closed in
   the scheduled layer and **reports without failing** in the PR layer, as `bench-engine` does: no comparison is not a
   regression. A crashing benchmark binary fails the job.
 - **Waiver.** `CLAUDE.md` allows waiving a regression "in the PR with justification". Proposed mechanism: a
   `perf-waiver` label plus a justification in the PR description, with the label read from the event payload in the
-  comment workflow, never interpolated into a shell. Solo reality: the maintainer applies it. The comment states
-  "waived" and the numbers anyway.
+  comment workflow, never interpolated into a shell. A label applied after the run takes effect only if the workflows
+  trigger on `labeled` or the job is re-run; the proposal is a `labeled` trigger on the comment workflow that
+  re-evaluates the stored result without re-running the benchmark. Solo reality: the maintainer applies it. The comment
+  states "waived" and the numbers anyway.
 
 ### Layer 2: profile diffs, advisory
 
@@ -146,9 +153,10 @@ v0.23. Prices UNVERIFIED.
 - **Why advisory.** The Go CPU profiler samples at 100 Hz by default. The in-process benchmark spends about 13 s per
   round on all shapes and both engines together (`bench-engine.yml` header: about 3 x 5 x 13 s), so each
   shape-and-engine cell gets roughly 0.6 s, about 60 samples, and about 300 over five rounds. The standard deviation of
-  a 10% share over 300 samples is about 3 points. A two-point shift cannot be seen. This is arithmetic from the default
-  rate and the header, not a measurement; P1 counts the real samples and the number may move the layer from advisory to
-  gating for shapes that run long enough.
+  a 10% share over 300 samples is sqrt(0.1 x 0.9 / 300), about 1.7 points (about 3.9 points for one round's 60 samples).
+  A two-point shift is within that spread and cannot be called against the A/A variation. This is arithmetic from the
+  default rate and the header, not a measurement; P1 counts the real samples and the number may move the layer from
+  advisory to gating for shapes that run long enough.
 - Block profiles use a sampling rate chosen by P1, not rate 1, and the report is **per-worker occupancy** (time a
   goroutine was blocked divided by wall time), not a share of total blocked time.
 
@@ -209,9 +217,9 @@ v0.23. Prices UNVERIFIED.
 ### A. Gate CPU profile shape on the hosted runner (rejected)
 
 Gives the "where" on every PR. Lost on samples: about 60 per cell per round (arithmetic above), a standard deviation of
-about 3 points on a 10% share, and a hosted runner shared with other tenants. A blocking gate that cannot resolve what
-it gates trains people to ignore it, the failure `bench_engine_compare.py` already designs against ("a bare floor calls
-identical code a change often enough to train people to ignore the comment").
+about 3.9 points on a 10% share for one round (1.7 over five), and a hosted runner shared with other tenants. A blocking
+gate that cannot resolve what it gates trains people to ignore it, the failure `bench_engine_compare.py` already designs
+against ("a bare floor calls identical code a change often enough to train people to ignore the comment").
 
 ### B. A continuous-profiling service (Pyroscope, Parca, a hosted product) (rejected for v0.23)
 
@@ -247,7 +255,7 @@ when someone suspects a problem, which is after the problem. It stays as the way
 
 | Failure | Effect | Mitigation |
 | --- | --- | --- |
-| Allocation floor on a hosted runner is not near zero | False blocks, or a gate too loose to matter | P1 measures 20 interleaved A/A runs and the thresholds are set from the data, with DeVaris told if they differ from the proposal |
+| Allocation floor on a hosted runner is not near zero | False failures, or a gate too loose to matter | P1 measures 20 interleaved A/A runs and the thresholds are set from the data, with DeVaris told if they differ from the proposal |
 | A legitimate change adds allocations (a correctness fix) | Blocked PR | `perf-waiver` label with a justification; the comment states the waiver and the numbers; the waiver is visible in the PR history |
 | Inlining or compiler change moves samples between functions | False CPU findings | Group by package; layer 2 advisory |
 | A GC change shifts cost into `runtime` | CPU share moves with no code change in the engine | `runtime` is shown as its own row so it is attributable; Go toolchain bumps are `go.mod` PRs and reviewed as such |
@@ -294,6 +302,9 @@ the optional pprof listener (PR 6), which would be Tier 1 and fail-closed on a n
   `benchi/profile-gate/noise/`, reporting allocation range, byte range, throughput range, profile overhead (with and
   without `-test.cpuprofile`), and real sample counts per cell. Thresholds are set from this and the file is the
   evidence.
+- **Standing layer-1 canary**: a fixture pair of benchmark outputs (base, and head with one extra allocation per record)
+  in `comparer-selftest`, run on every change to the comparer, so the failing gate has a test that needs it every time
+  and not only the weekly layer-3 canary.
 - **Gate mutation test**: a draft PR (never merged) that adds one allocation per record in a test-only path must fail
   layer 1; a refactor with the same allocation count must pass. Repeated weekly by the canary patch in layer 3.
 - **Layer 3**: a shortened session on the AWS host with a canary applied; then three `shakedown` scheduled runs that
@@ -352,8 +363,9 @@ harness would then report `cannot resolve` for that arm.
 1. **Scope for v0.23: layers 1 and 2 now, layer 3 when the scheduled run exists (recommended), or all three, or layer 1
    only.** Layer 1 alone is 5.0 days with its characterisation and catches the likeliest class. Recommend layers 1 and 2
    (8.5 days), with layer 3 landing behind the sibling document's PRs.
-2. **Should allocation per record block PRs?** Yes (recommended), at thresholds set from P1's data, with the
-   `perf-waiver` label. The alternative is advisory-only, which is not a gate and would leave the roadmap item unmet.
+2. **Should allocation per record fail the PR job?** Yes (recommended), at thresholds set from P1's data, with the
+   `perf-waiver` label. Merge-blocking additionally needs the always-report restructure and branch protection, which is
+   a separate decision; recommend not before a green history. The alternative is advisory-only, which is not a gate.
 3. **Is the waiver a label plus a justification (recommended) or a line in the PR body?** The label can be read from the
    event payload without trusting PR-controlled text; the body is PR-controlled. Recommend the label.
 4. **pprof listener (P6): not for v0.23 (recommended), or yes.** Without it, layer 3 profiles include startup and
