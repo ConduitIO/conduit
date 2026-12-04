@@ -153,3 +153,48 @@ var (
 	// is written rather than a pipeline whose offset nobody proved.
 	CodeCutoverRequired = conduiterr.Register("migrate.kafka_connect.cutover_required", codes.FailedPrecondition)
 )
+
+// Cutover errors (`conduit migrate kafka-connect --cutover`), the slot, lock
+// and journal part. Each is a coded refusal that says what was looked at and
+// what to do; none is accepted by --accept-gaps.
+var (
+	// CodeOperationInProgress: another cutover holds the lock for this slot
+	// (a temporary replication slot named after it exists).
+	CodeOperationInProgress = conduiterr.Register("migrate.kafka_connect.operation_in_progress", codes.FailedPrecondition)
+	// CodeLockUnavailable: the lock could not be taken for a reason other than
+	// "held" (no replication privilege, no free walsender or slot, a platform
+	// that rejects the command, a pooler). Fail closed: no lock, no cutover.
+	CodeLockUnavailable = conduiterr.Register("migrate.kafka_connect.lock_unavailable", codes.Unavailable)
+	// CodeSlotUnowned: a slot with Conduit's name exists and no journal says
+	// this cutover created it, or it is not a slot the cutover may adopt.
+	CodeSlotUnowned = conduiterr.Register("migrate.kafka_connect.slot_unowned", codes.FailedPrecondition)
+	// CodeSlotInUse: the journalled slot is streamed from by someone.
+	CodeSlotInUse = conduiterr.Register("migrate.kafka_connect.slot_in_use", codes.FailedPrecondition)
+	// CodeSlotCreateBlocked: CREATE_REPLICATION_SLOT did not finish (open or
+	// prepared transactions), or a slot still being created is held by an
+	// orphaned walsender. The CLI never terminates a backend.
+	CodeSlotCreateBlocked = conduiterr.Register("migrate.kafka_connect.slot_create_blocked", codes.FailedPrecondition)
+	// CodeSlotAdvanced: Conduit's slot is not where the journal says it
+	// started, so something consumed it.
+	CodeSlotAdvanced = conduiterr.Register("migrate.kafka_connect.slot_advanced", codes.FailedPrecondition)
+	// CodeSlotMissing: the journal says Conduit's slot was created and it no
+	// longer exists. Before the stop nothing is lost: Debezium still runs.
+	CodeSlotMissing = conduiterr.Register("migrate.kafka_connect.slot_missing", codes.FailedPrecondition)
+	// CodeJournalInvalid: the journal cannot be read or does not match this
+	// cutover (another pipeline, another database, a format this version does
+	// not know). It is never repaired by guessing.
+	CodeJournalInvalid = conduiterr.Register("migrate.kafka_connect.journal_invalid", codes.FailedPrecondition)
+	// CodePostgresUnreachable: the source database could not be read.
+	CodePostgresUnreachable = conduiterr.Register("migrate.kafka_connect.postgres_unreachable", codes.Unavailable)
+
+	// The connector's refusals the CLI repeats before it creates anything,
+	// under the connector's own codes (the CLI passes them through unchanged).
+	// A server that cannot be proven safe fails closed here, not at Open.
+	CodeServerUnpatched     = conduiterr.Register("postgres.import.server_unpatched", codes.FailedPrecondition)
+	CodeServerUnsupported   = conduiterr.Register("postgres.import.server_unsupported", codes.FailedPrecondition)
+	CodeOffsetFromFuture    = conduiterr.Register("postgres.import.offset_from_future", codes.FailedPrecondition)
+	CodeDatabaseMismatch    = conduiterr.Register("postgres.import.database_mismatch", codes.FailedPrecondition)
+	CodePublicationMismatch = conduiterr.Register("postgres.import.publication_mismatch", codes.FailedPrecondition)
+	CodePluginUnsupported   = conduiterr.Register("postgres.import.plugin_unsupported", codes.FailedPrecondition)
+	CodeTablesNotCapturedPG = conduiterr.Register("postgres.import.tables_not_captured", codes.FailedPrecondition)
+)

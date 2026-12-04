@@ -1,5 +1,5 @@
 # Every `// guard:` marker in pkg/connector, pkg/lifecycle, pkg/lifecycle-poc,
-# pkg/pipeline, pkg/processor, pkg/conduit and pkg/plugin/processor/standalone.
+# pkg/pipeline, pkg/processor, pkg/conduit, pkg/plugin/processor/standalone and pkg/kcmigrate/cutover.
 # tools/guardmut fails when a name here has no marker (the guard was deleted or
 # renamed) and when a marker is missing here. The workflow also fails a PR that
 # removes a line from this file unless its body has `guardmut-removed: <reason>`.
@@ -21,6 +21,10 @@ connector-persister-split-commits-prefix
 connector-restore-no-overwrite
 connector-restore-no-store-write-in-txn
 connector-source-delete-hook-marks-instance
+cutover-adopt-exact
+cutover-publication-identity
+cutover-slot-must-be-at-c
+cutover-slot-needs-journal
 dlq-engine-fatal-code-degrades
 engine-fatal-code-classified
 funnel-ack-rejects-empty-position
