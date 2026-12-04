@@ -783,7 +783,15 @@ func TestSecretParamNames_LintEmitParity(t *testing.T) {
 			is.True(kcmigrate.IsSecretParamName(name)) // shared
 		}
 	}
-	for _, name := range []string{"user", "sslmode", "applicationName", "tokenizer", "keyspace"} {
+	// The keyword anywhere in the name counts, not only as its end.
+	for _, name := range []string{"secretId", "oauth_secret_path", "x_token_value", "myApiKeyRef"} {
+		is := is.New(t)
+		u := "jdbc:postgresql://h:5432/db?" + name + "=v"
+		is.True(lint.LooksSecret(u))
+		is.True(emit.URLHasLiteralSecret(u))
+		is.True(kcmigrate.IsSecretParamName(name))
+	}
+	for _, name := range []string{"user", "sslmode", "applicationName", "keyspace", "currentSchema"} {
 		is := is.New(t)
 		u := "jdbc:postgresql://h:5432/db?" + name + "=v"
 		is.True(!lint.LooksSecret(u))
