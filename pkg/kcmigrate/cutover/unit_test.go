@@ -330,5 +330,7 @@ func TestDisplay_NeutralisesUntrustedText(t *testing.T) {
 	long := display(strings.Repeat("a", 500))
 	is.True(len([]rune(long)) <= 64+len(`"…"`)+2) // bounded
 	is.Equal(display(""), `""`)
-	is.True(!strings.ContainsAny(display("a‮b\x00c d"), "‮\x00 ")) // bidi override, NUL, line separator
+	for _, r := range []rune{0x202e, 0x0, 0x2028, 0x2029, 0x85} { // bidi override, NUL, line and paragraph separators, NEL
+		is.True(!strings.ContainsRune(display("a"+string(r)+"b"), r))
+	}
 }
