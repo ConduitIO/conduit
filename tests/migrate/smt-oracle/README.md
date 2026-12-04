@@ -338,7 +338,7 @@ control. Two fallbacks, in order:
    checks each copied digest. It has to be run once by someone who can trigger it with `packages:
    write`; after that, set the four `*_IMAGE` defaults in `capture.sh` to
    `ghcr.io/conduitio/mirror/<name>@sha256:<same digest>` and make the packages public. Re-run it
-   whenever a pin is bumped. The Postgres pin was the first to vanish (`16f982a4...`, gone from
+   whenever a pin is bumped, after adding the new digest to the allowlist in the workflow (it runs from `main` only and refuses any digest not listed there). The Postgres pin was the first to vanish (`16f982a4...`, gone from
    quay.io by 2026-11-12, #3355); a digest that is already gone cannot be mirrored, so the repin to
    the then-current `16` tag was a re-capture check, not a copy.
 2. **Jars.** The SMT stage needs only jars. Fetch `org.apache.kafka:connect-api`,

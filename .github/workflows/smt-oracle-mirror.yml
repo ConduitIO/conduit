@@ -10,20 +10,34 @@ name: smt oracle image mirror
 on:
   workflow_dispatch:
 
+# Trust model: this job holds `packages: write` for ghcr.io/conduitio, so it must
+# never publish what a branch says. It runs only from main, checks out main
+# explicitly, and refuses any source digest not in the allowlist below. Bumping a
+# pin in capture.sh therefore also needs the allowlist edited here, in a reviewed
+# change to a file under /.github/ (Tier 1 by CODEOWNERS).
+
 permissions:
   contents: read
 
 jobs:
   mirror:
     name: mirror pinned images
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read
       packages: write
     steps:
+      - name: Refuse to run off main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "smt-oracle-mirror runs only from refs/heads/main (got $GITHUB_REF)" >&2
+          exit 1
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: main
           persist-credentials: false
 
       - name: Set up Buildx
@@ -40,9 +54,17 @@ jobs:
         run: |
           set -euo pipefail
           pin() { sed -n "s/^$1=\${$1:-\([^}]*\)}.*/\1/p" tests/migrate/smt-oracle/capture.sh; }
+          # Digests this job may publish. Not read from the checkout.
+          allowed="
+            sha256:9516fb7634bad307d17c33b589fde9023003b0cb761374f500002b980a3149b9
+            sha256:ebfbb18d11ff163ee83b21258acf12248af48d22a0fdfdc68fa1a1516c05976a
+            sha256:b9b983eda59570c526ddffa86ff73e56c53180d2676158ba5a5184cfd1b59a79
+            sha256:7387ab8cad38e59e2d73f68c9d4007de6e042d1414450587797a58220ce7a86e
+          "
           mirror() { # name, source ref
             src=$2; digest=${src##*@}
             [[ $digest == sha256:* ]] || { echo "no digest in $src" >&2; exit 1; }
+            grep -qx "[[:space:]]*$digest" <<<"$allowed" || { echo "refusing $src: digest not on the allowlist" >&2; exit 1; }
             dst=ghcr.io/conduitio/mirror/$1
             # Same manifest list in, same digest out; a mismatch means the copy is not the pin.
             docker buildx imagetools create --tag "$dst:${digest#sha256:}" "$src"
