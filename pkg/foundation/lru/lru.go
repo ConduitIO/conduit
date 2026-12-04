@@ -12,9 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package lru is a fixed-capacity least-recently-used map. It exists because
-// the go-cache package the schema registry client uses bounds entries by age
-// only, so a key space that churns (topics, subjects) would grow without end.
 package lru
 
 import "container/list"
