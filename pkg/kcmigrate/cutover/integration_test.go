@@ -79,6 +79,9 @@ func newEnv(t *testing.T) *env {
 	}
 	dbz := e.id + "_dbz"
 	e.mustExec("SELECT pg_create_logical_replication_slot('" + dbz + "', 'pgoutput')")
+	// Debezium's publication in all_tables mode (the default), holding both
+	// tables, so the captured set is the computed one.
+	e.mustExec("CREATE PUBLICATION " + e.id + "_dbzpub FOR TABLE " + e.id + "_orders, " + e.id + "_cust")
 	e.mustExec("INSERT INTO " + e.id + "_orders VALUES (1, 'a')")
 	var wal string
 	if err := admin.QueryRow(ctx, "SELECT pg_current_wal_lsn()::text").Scan(&wal); err != nil {
@@ -87,7 +90,7 @@ func newEnv(t *testing.T) *env {
 	lc, _ := pglogrepl.ParseLSN(wal)
 	e.p = Params{
 		Pipeline: "orders-" + e.id, Connector: "inventory", PGURL: url, JournalDir: e.dir,
-		DebeziumSlot: dbz, DebeziumPlugin: "pgoutput",
+		DebeziumSlot: dbz, DebeziumPlugin: "pgoutput", DebeziumPublication: e.id + "_dbzpub",
 		ConduitSlot: e.id + "_cdc", ConduitPublication: e.id + "_pub",
 		Tables:    []Table{{"public", e.id + "_orders"}, {"public", e.id + "_cust"}},
 		LSNCommit: lc, SlotCreateTimeout: 20 * time.Second,
@@ -114,6 +117,7 @@ func (e *env) cleanup() {
 		}
 	}
 	_, _ = e.admin.Exec(ctx, "DROP PUBLICATION IF EXISTS "+e.p.ConduitPublication)
+	_, _ = e.admin.Exec(ctx, "DROP PUBLICATION IF EXISTS "+e.id+"_dbzpub")
 	_, _ = e.admin.Exec(ctx, "DROP TABLE IF EXISTS "+e.id+"_orders, "+e.id+"_cust, "+e.id+"_extra")
 	_ = e.admin.Close(ctx)
 }
@@ -577,10 +581,9 @@ func TestResolveTables_RefusesIncludeAndExcludeTogether(t *testing.T) {
 func TestPrepare_CapturedTablesMustEqualDebeziumsFilteredPublication(t *testing.T) {
 	e := newEnv(t)
 	is := is.New(t)
-	pub := e.id + "_dbzpub"
-	e.mustExec("CREATE PUBLICATION " + pub + " FOR TABLE " + e.id + "_orders")
-	t.Cleanup(func() { _, _ = e.admin.Exec(context.Background(), "DROP PUBLICATION IF EXISTS "+pub) })
-	e.p.DebeziumPublication = pub
+	pub := e.p.DebeziumPublication
+	e.p.DebeziumPublicationMode = PublicationModeFiltered
+	e.mustExec("ALTER PUBLICATION " + pub + " DROP TABLE " + e.id + "_cust")
 
 	_, err := e.prepare() // computed orders+cust, captured orders: cust would be published but not captured
 	is.Equal(reason(err), "postgres.import.tables_not_captured")
@@ -600,6 +603,60 @@ func TestPrepare_CapturedTablesMustEqualDebeziumsFilteredPublication(t *testing.
 	e.mustExec("DROP PUBLICATION " + pub)
 	_, err = e.prepare()
 	is.Equal(reason(err), "postgres.import.tables_not_captured") // not observable: fail closed
+}
+
+// Outside filtered mode Debezium uses an existing publication as it is and
+// captures (publication ∩ filter) (round 6, Debezium 3.2.4.Final). Prepare
+// must refuse a computed table the publication lacks in every such mode, accept
+// publication tables outside the filter and a FOR ALL TABLES publication, and
+// refuse a missing publication. The check runs with the publication name
+// unset too: it then reads Debezium's default, dbz_publication.
+func TestPrepare_CapturedTablesWithinAnExistingPublication(t *testing.T) {
+	for _, mode := range []string{"", PublicationModeAllTables, PublicationModeDisabled, PublicationModeNoTables} {
+		t.Run("mode="+mode, func(t *testing.T) {
+			e := newEnv(t)
+			is := is.New(t)
+			pub := e.p.DebeziumPublication
+			e.p.DebeziumPublicationMode = mode
+			e.mustExec("ALTER PUBLICATION " + pub + " DROP TABLE " + e.id + "_cust")
+
+			_, err := e.prepare()
+			is.Equal(reason(err), "postgres.import.tables_not_captured")
+			is.True(strings.Contains(err.Error(), e.id+"_cust"))
+			is.True(!strings.Contains(err.Error(), e.id+"_orders"))
+			is.Equal(e.slot(e.p.ConduitSlot) == nil, true)
+
+			e.mustExec("CREATE TABLE " + e.id + "_extra (id int primary key)")
+			e.mustExec("ALTER PUBLICATION " + pub + " ADD TABLE " + e.id + "_cust, " + e.id + "_extra")
+			e.mustPrepare().Close(context.Background()) // extra is outside the filter: Debezium drops it
+
+			e.mustExec("DROP PUBLICATION " + pub)
+			_, err = e.prepare()
+			is.Equal(reason(err), "postgres.import.tables_not_captured") // missing: fail closed
+
+			e.mustExec("CREATE PUBLICATION " + pub + " FOR ALL TABLES")
+			e.mustPrepare().Close(context.Background())
+		})
+	}
+	t.Run("unknown mode", func(t *testing.T) {
+		e := newEnv(t)
+		e.p.DebeziumPublicationMode = "ALL_TABLES"
+		_, err := e.prepare()
+		is.New(t).Equal(reason(err), "postgres.import.tables_not_captured")
+	})
+	t.Run("default publication name", func(t *testing.T) {
+		e := newEnv(t)
+		is := is.New(t)
+		e.p.DebeziumPublication = ""
+		var exists bool
+		is.NoErr(e.admin.QueryRow(context.Background(), "SELECT EXISTS (SELECT 1 FROM pg_publication WHERE pubname = 'dbz_publication')").Scan(&exists))
+		if exists {
+			t.Fatal("INFRA: dbz_publication exists on this server; the default-name case needs it absent")
+		}
+		_, err := e.prepare()
+		is.Equal(reason(err), "postgres.import.tables_not_captured")
+		is.True(strings.Contains(err.Error(), `"dbz_publication"`))
+	})
 }
 
 // Invariant 5: the journal is read under the lock. Run B passes the preflight,

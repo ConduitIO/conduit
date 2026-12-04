@@ -56,9 +56,10 @@ func CheckServerVersion(versionNum int) error {
 
 // Names Postgres and the connector agree on.
 const (
-	pluginPGOutput  = "pgoutput"
-	slotTypeLogical = "logical"
-	walStatusLost   = "lost"
+	pluginPGOutput    = "pgoutput"
+	pluginDecoderbufs = "decoderbufs"
+	slotTypeLogical   = "logical"
+	walStatusLost     = "lost"
 )
 
 // Table is a schema-qualified table.
@@ -192,16 +193,17 @@ func parseOptLSN(s *string, slot string) (*pglogrepl.LSN, error) {
 // CheckDebeziumSlot checks that Debezium's slot is on this server, in this
 // database, with Debezium's plugin and usable: the first half of the identity
 // proof (a clone or a promoted standby has the same system identifier and not
-// the slot). The rest of the proof is the wait and the stop.
-func CheckDebeziumSlot(ctx context.Context, q Querier, si ServerInfo, name, plugin string) error {
+// the slot). The rest of the proof is the wait and the stop. It returns the
+// slot, whose plugin says whether Debezium reads a publication.
+func CheckDebeziumSlot(ctx context.Context, q Querier, si ServerInfo, name, plugin string) (*SlotRow, error) {
 	r, err := ReadSlot(ctx, q, si.VersionNum, name)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	fail := func(why string) error {
+	fail := func(why string) (*SlotRow, error) {
 		ce := conduiterr.New(kcmigrate.CodeDatabaseMismatch, fmt.Sprintf("Debezium's slot %q %s", name, why))
 		ce.Suggestion = "Point the connection string at the database Debezium reads, and check slot.name in the connector config."
-		return ce
+		return nil, ce
 	}
 	switch {
 	case r == nil:
@@ -213,7 +215,7 @@ func CheckDebeziumSlot(ctx context.Context, q Querier, si ServerInfo, name, plug
 	case r.Lost():
 		return fail("is lost or invalidated, so it no longer holds Debezium's WAL")
 	}
-	return nil
+	return r, nil
 }
 
 // Headroom checks that the server has the walsenders and replication slots the
@@ -254,6 +256,11 @@ type TableFilter struct {
 	// IgnoreBuiltin is table.ignore.builtin. Empty means unset, which is
 	// Debezium's default, true.
 	IgnoreBuiltin string
+	// DatabaseInclude and DatabaseExclude are database.include.list and
+	// database.exclude.list. Debezium's RelationalTableFilters applies them to
+	// a table's catalog, which this model does not read, so a set one is
+	// refused.
+	DatabaseInclude, DatabaseExclude string
 }
 
 // The Debezium connector config keys of the four filter lists.
@@ -373,6 +380,13 @@ type tableSelection struct {
 }
 
 func newTableSelection(f TableFilter) (*tableSelection, error) {
+	for _, l := range [][2]string{{"database.include.list", f.DatabaseInclude}, {"database.exclude.list", f.DatabaseExclude}} {
+		if javaTrim(l[1]) != "" {
+			ce := conduiterr.New(kcmigrate.CodeTablesNotCapturedPG, fmt.Sprintf("%s is set; the cutover does not model Debezium's database filter, so the tables it captures cannot be derived", l[0]))
+			ce.Suggestion = "Remove " + l[0] + " from the connector's configuration (a Postgres connector reads one database, database.dbname) and restart the connector before migrating."
+			return nil, ce
+		}
+	}
 	for _, pair := range [][4]string{
 		{keySchemaInclude, f.SchemaInclude, keySchemaExclude, f.SchemaExclude},
 		{keyTableInclude, f.TableInclude, keyTableExclude, f.TableExclude},
@@ -457,52 +471,137 @@ type selector struct {
 func (s *selector) include(name string) bool { return !s.set || matchAny(s.res, name) }
 func (s *selector) exclude(name string) bool { return !matchAny(s.res, name) }
 
-// CheckCapturedTables compares the tables ResolveTables computed with the
-// tables Debezium captures, where the catalog shows the latter. With
-// publication.autocreate.mode=filtered Debezium creates its publication from
-// its own selection and rewrites it at every start, so the publication's tables
-// are exactly the captured set. Any difference means this engine's reading of
-// the filter is wrong, and publishing the computed set would drop a captured
-// table (invariant 3), so it fails closed. A missing publication, or one that
-// is FOR ALL TABLES, cannot be what filtered mode left behind and is refused
-// for the same reason. The other modes keep no observable record, so the caller
-// does not ask.
-func CheckCapturedTables(ctx context.Context, q Querier, publication string, computed []Table) error {
+// Debezium's publication.autocreate.mode values (PostgresConnectorConfig.
+// AutoCreateMode, v3.2.4.Final).
+const (
+	PublicationModeAllTables = "all_tables"
+	PublicationModeDisabled  = "disabled"
+	PublicationModeFiltered  = "filtered"
+	PublicationModeNoTables  = "no_tables"
+)
+
+// debeziumDefaultPublication is Debezium's default publication.name.
+const debeziumDefaultPublication = "dbz_publication"
+
+// CheckCapturedTables checks that the tables ResolveTables computed are the
+// tables a pgoutput Debezium connector captures: its filter (computed) ANDed
+// with its publication. publication and mode are publication.name and
+// publication.autocreate.mode as the connector config holds them; empty is
+// Debezium's default (dbz_publication, all_tables).
+//
+// What Debezium does with the publication at start
+// (PostgresReplicationConnection.initPublication, v3.2.4.Final; each case run
+// on PG 16.16 with a two-table include list, see the PR):
+//
+//   - an existing publication is used as it is in all_tables, disabled and
+//     no_tables modes, so Debezium captures (publication ∩ filter): with a
+//     FOR TABLE a publication and an a,b include list only a's topic was
+//     written. A FOR ALL TABLES publication captures the whole filter;
+//   - filtered mode rewrites an existing publication to the filter's tables at
+//     every start, and fails (DebeziumException, "can not be altered") on a
+//     FOR ALL TABLES one;
+//   - a missing publication is created FOR ALL TABLES in all_tables mode, from
+//     the filter in filtered mode and with no table in no_tables mode (nothing
+//     captured); in disabled mode the task fails ("Publication autocreation is
+//     disabled").
+//
+// So the captured set is the computed set exactly when the publication is FOR
+// ALL TABLES (outside filtered mode) or holds every computed table; in
+// filtered mode it must hold no other table either. Anything else is refused
+// with tables_not_captured: a computed table outside the publication would be
+// published by Conduit though Debezium never captured it, and a table Debezium
+// captures that the computed set lacks would be dropped (invariant 3).
+//
+// A missing publication is refused in every mode. Debezium has run, since its
+// committed offset is the cutover's start, so the publication it ran with was
+// dropped since, and what it captured cannot be read back: fail closed.
+func CheckCapturedTables(ctx context.Context, q Querier, publication, mode string, computed []Table) error {
+	if publication == "" {
+		publication = debeziumDefaultPublication
+	}
+	if mode == "" {
+		mode = PublicationModeAllTables
+	}
+	switch mode {
+	case PublicationModeAllTables, PublicationModeDisabled, PublicationModeFiltered, PublicationModeNoTables:
+	default:
+		ce := conduiterr.New(kcmigrate.CodeTablesNotCapturedPG, fmt.Sprintf("publication.autocreate.mode is %s, which Debezium 3.2 does not define, so the tables it captures cannot be derived", display(mode)))
+		ce.Suggestion = "Check publication.autocreate.mode in the connector's configuration: all_tables, disabled, filtered or no_tables."
+		return ce
+	}
 	var all bool
 	if err := q.QueryRow(ctx, `SELECT puballtables FROM pg_publication WHERE pubname = $1`, publication).Scan(&all); err != nil {
 		if cerrors.Is(err, pgx.ErrNoRows) {
-			ce := conduiterr.New(kcmigrate.CodeTablesNotCapturedPG, fmt.Sprintf("Debezium's publication %q does not exist, so the tables it captures cannot be verified", publication))
-			ce.Suggestion = "Start the connector once (publication.autocreate.mode=filtered creates it), or check publication.name."
+			ce := conduiterr.New(kcmigrate.CodeTablesNotCapturedPG, fmt.Sprintf("Debezium's publication %q does not exist, so the tables it captured cannot be verified", publication))
+			ce.Suggestion = "Nothing was changed. Check publication.name in the connector's configuration; if the publication was dropped, restart the connector so it streams again (it recreates the publication in all_tables and filtered modes), then migrate."
 			return ce
 		}
 		return pgErr("cannot read Debezium's publication", err)
 	}
-	if all {
-		ce := conduiterr.New(kcmigrate.CodeTablesNotCapturedPG, fmt.Sprintf("Debezium's publication %q is FOR ALL TABLES, which is not what publication.autocreate.mode=filtered leaves, so the tables it captures cannot be verified", publication))
-		ce.Suggestion = "Check publication.autocreate.mode in the connector's configuration."
-		return ce
-	}
-	rows, err := q.Query(ctx, `SELECT schemaname, tablename FROM pg_publication_tables WHERE pubname = $1`, publication)
-	if err != nil {
-		return pgErr("cannot read Debezium's publication", err)
-	}
-	defer rows.Close()
-	captured := map[string]bool{}
-	for rows.Next() {
-		var t Table
-		if err := rows.Scan(&t.Schema, &t.Name); err != nil {
+	var tables map[string]bool
+	if !all {
+		rows, err := q.Query(ctx, `SELECT schemaname, tablename FROM pg_publication_tables WHERE pubname = $1`, publication)
+		if err != nil {
 			return pgErr("cannot read Debezium's publication", err)
 		}
-		captured[t.String()] = true
+		defer rows.Close()
+		tables = map[string]bool{}
+		for rows.Next() {
+			var t Table
+			if err := rows.Scan(&t.Schema, &t.Name); err != nil {
+				return pgErr("cannot read Debezium's publication", err)
+			}
+			tables[t.String()] = true
+		}
+		if err := rows.Err(); err != nil {
+			return pgErr("cannot read Debezium's publication", err)
+		}
 	}
-	if err := rows.Err(); err != nil {
-		return pgErr("cannot read Debezium's publication", err)
-	}
-	return compareCaptured(publication, captured, computed)
+	return decideCaptured(publication, mode, all, tables, computed)
 }
 
-// compareCaptured is CheckCapturedTables' decision on the two sets, apart from
-// the catalog reads so a unit test can drive it. captured is consumed.
+// decideCaptured is CheckCapturedTables' decision on the publication, apart
+// from the catalog reads so a unit test can drive it. all is puballtables;
+// tables are the publication's tables when it is not FOR ALL TABLES, and are
+// consumed.
+func decideCaptured(publication, mode string, all bool, tables map[string]bool, computed []Table) error {
+	if mode == PublicationModeFiltered {
+		if all {
+			ce := conduiterr.New(kcmigrate.CodeTablesNotCapturedPG, fmt.Sprintf("Debezium's publication %q is FOR ALL TABLES, which publication.autocreate.mode=filtered cannot run with (Debezium fails to alter it), so the tables it captures cannot be verified", publication))
+			ce.Suggestion = "Check publication.autocreate.mode in the connector's configuration and that the connector is running."
+			return ce
+		}
+		// Filtered mode rewrote the publication to the filter's tables, so
+		// it must equal the computed set.
+		return compareCaptured(publication, tables, computed)
+	}
+	if all {
+		return nil // Debezium captures its whole filter
+	}
+	// Debezium uses this publication as it is: it captures (publication ∩
+	// filter), so every computed table must be in it. Publication tables
+	// outside the filter are not captured and do not matter.
+	var outside []string
+	for _, t := range computed {
+		if !tables[t.String()] {
+			outside = append(outside, t.String())
+		}
+	}
+	// Invariant 3: a computed table outside Debezium's publication is one
+	// Debezium never captured; publishing it changes the stream.
+	// guard: cutover-captured-within-publication tests=^TestDecideCaptured$
+	if len(outside) != 0 {
+		ce := conduiterr.New(kcmigrate.CodeTablesNotCapturedPG, fmt.Sprintf(
+			"Debezium's publication %q does not hold %s, which the connector's filters select; publication.autocreate.mode=%s uses an existing publication as it is, so Debezium does not capture them",
+			publication, display(strings.Join(outside, ", ")), mode))
+		ce.Suggestion = "Nothing was changed. Either add the tables to the publication and restart the connector, so Debezium captures them before the cutover, or narrow the connector's table.include.list to the publication's tables."
+		return ce
+	}
+	return nil
+}
+
+// compareCaptured is filtered mode's decision: the publication's tables
+// (captured, consumed) must equal the computed set.
 func compareCaptured(publication string, captured map[string]bool, computed []Table) error {
 	var missing []string // captured by Debezium, not computed: the loss direction
 	var extra []string   // computed, not captured

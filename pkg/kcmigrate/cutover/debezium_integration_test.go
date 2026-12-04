@@ -103,6 +103,7 @@ func newDenv(t *testing.T) *denv {
 	e.p = Params{
 		Pipeline: "p-" + e.id, Connector: e.id, PGURL: pgu, JournalDir: e.dir,
 		DebeziumSlot: e.id + "_dbz", DebeziumPlugin: "pgoutput",
+		DebeziumPublication: e.id + "_dbzpub", DebeziumPublicationMode: PublicationModeFiltered,
 		ConduitSlot: e.id + "_cdc", ConduitPublication: e.id + "_pub",
 		Tables: []Table{{"public", e.table}}, SlotCreateTimeout: 30 * time.Second,
 	}
@@ -576,7 +577,7 @@ func TestResolveTables_AgreesWithARealDebezium(t *testing.T) {
 			// Debezium's filter sees every table in the database; ours does too.
 			// Compare only the tables of this test and the pre-existing ones alike.
 			is.Equal(got, captured)
-			is.NoErr(CheckCapturedTables(ctx, e.admin, name+"_p", got))
+			is.NoErr(CheckCapturedTables(ctx, e.admin, name+"_p", PublicationModeFiltered, got))
 		})
 	}
 	// A list that is set but holds no pattern ("," or "\t,") includes nothing:

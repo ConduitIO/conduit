@@ -23,6 +23,7 @@ connector-restore-no-store-write-in-txn
 connector-source-delete-hook-marks-instance
 cutover-adopt-exact
 cutover-captured-tables-equal
+cutover-captured-within-publication
 cutover-connector-name-one-segment
 cutover-delete-needs-offset-reader
 cutover-identity-recheck
