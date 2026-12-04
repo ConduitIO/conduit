@@ -81,8 +81,11 @@ type avroEntry struct {
 	schema *schema
 	// text and subject are kept for schema.use.latest, which resolves the ID
 	// per use (the latest version can move) and compares the registered text
-	// with text. checkedID is the last registered ID that matched.
+	// with text. checked and checkedID record the last ID whose schema matched:
+	// checked is a separate flag because 0 is a valid registry ID, so a zero
+	// checkedID cannot mean "nothing verified yet".
 	text, subject string
+	checked       bool
 	checkedID     int
 }
 
@@ -235,7 +238,7 @@ func (a *avroSerializer) resolveLatest(ctx context.Context, k avroCacheKey, e av
 			"failed to look up the latest Avro schema of subject "+e.subject,
 			"Check that the Confluent Schema Registry is reachable and that the subject exists; the record is retried.")
 	}
-	if ss.ID != e.checkedID {
+	if !e.checked || ss.ID != e.checkedID {
 		if !sameAvroSchema(ss.Schema.Schema, e.text) {
 			// guard: latest_schema_matches tests=TestAvroUseLatest
 			// Invariant 6: never write data under an ID whose schema is not the
@@ -244,7 +247,7 @@ func (a *avroSerializer) resolveLatest(ctx context.Context, k avroCacheKey, e av
 				"the latest registered schema of subject "+e.subject+" is not the schema Debezium would register for this record",
 				"Register the schema the source now produces under the subject, or set schema.use.latest to false so the processor registers it.")
 		}
-		e.checkedID = ss.ID
+		e.checked, e.checkedID = true, ss.ID
 		a.mu.Lock()
 		a.cache.set(k, e)
 		a.mu.Unlock()

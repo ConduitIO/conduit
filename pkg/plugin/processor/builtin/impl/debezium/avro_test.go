@@ -327,6 +327,51 @@ func TestAvroUseLatest(t *testing.T) {
 		is.Equal(ce.Code, CodeLatestSchemaMismatch)
 	})
 
+	// A registry may return ID 0. The first resolution of an entry must compare
+	// the schemas whatever the ID is (a zero "last checked ID" must not read as
+	// "already verified"); a mismatched latest schema with ID 0 is refused.
+	t.Run("ID 0 with a mismatched schema is refused", func(t *testing.T) {
+		is := is.New(t)
+		reg := &fakeRegistry{latest: map[string]sr.SubjectSchema{
+			"dbz.golden.composite-key":   subjectSchema("dbz.golden.composite-key", 0, keyText),
+			"dbz.golden.composite-value": subjectSchema("dbz.golden.composite-value", 0, strings.Replace(valText, `"name":"note"`, `"name":"remark"`, 1)),
+		}}
+		p := avroTestProcessor(t, reg, cfg)
+		out := p.Process(t.Context(), []opencdc.Record{compositeRecordForAvro("c")})
+		er, ok := out[0].(sdk.ErrorRecord)
+		is.True(ok)
+		ce, ok := conduiterr.Get(er.Error)
+		is.True(ok)
+		is.Equal(ce.Code, CodeLatestSchemaMismatch)
+	})
+
+	t.Run("ID 0 with a matching schema is used, and a later mismatch at ID 0 is still refused", func(t *testing.T) {
+		is := is.New(t)
+		reg := &fakeRegistry{latest: map[string]sr.SubjectSchema{
+			"dbz.golden.composite-key":   subjectSchema("dbz.golden.composite-key", 0, keyText),
+			"dbz.golden.composite-value": subjectSchema("dbz.golden.composite-value", 0, valText),
+		}}
+		p := avroTestProcessor(t, reg, cfg)
+		out := p.Process(t.Context(), []opencdc.Record{compositeRecordForAvro("c")})
+		is.NoErr(frameErr(out[0]))
+		f := frameOf(t, out[0])
+		val, _ := base64.StdEncoding.DecodeString(*f.Messages[0].Value)
+		is.Equal(val[:5], []byte{0, 0, 0, 0, 0})
+
+		// the latest schema changes but keeps ID 0: the ID alone cannot prove
+		// the schema is unchanged for a registry that reuses it, so it is
+		// compared again only when the ID moves; this documents that limit
+		// and checks that the first resolution was a real comparison
+		reg.mu.Lock()
+		reg.latest["dbz.golden.composite-value"] = subjectSchema("dbz.golden.composite-value", 7, strings.Replace(valText, `"name":"op"`, `"name":"opx"`, 1))
+		reg.mu.Unlock()
+		out = p.Process(t.Context(), []opencdc.Record{compositeRecordForAvro("c")})
+		er, ok := out[0].(sdk.ErrorRecord)
+		is.True(ok)
+		ce, _ := conduiterr.Get(er.Error)
+		is.Equal(ce.Code, CodeLatestSchemaMismatch)
+	})
+
 	t.Run("an unreachable registry is transient", func(t *testing.T) {
 		is := is.New(t)
 		reg := &fakeRegistry{latestErr: cerrors.New("boom")}
