@@ -670,6 +670,116 @@ func (e *denv) taskTrace(t *testing.T, name string) string {
 	return ""
 }
 
+// taskState waits until the connector's task is RUNNING or FAILED and returns
+// that state.
+func (e *denv) taskState(t *testing.T, name string) string {
+	t.Helper()
+	deadline := time.Now().Add(60 * time.Second)
+	for time.Now().Before(deadline) {
+		var st struct {
+			Tasks []struct {
+				State string `json:"state"`
+			} `json:"tasks"`
+		}
+		if err := e.getJSON("/connectors/"+name+"/status", &st); err == nil && len(st.Tasks) == 1 &&
+			(st.Tasks[0].State == "RUNNING" || st.Tasks[0].State == "FAILED") {
+			return st.Tasks[0].State
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	t.Fatalf("the task of %s neither ran nor failed", name)
+	return ""
+}
+
+// topicsOf returns the topics the connector has written, sorted.
+func (e *denv) topicsOf(t *testing.T, name string) []string {
+	t.Helper()
+	var v map[string]struct {
+		Topics []string `json:"topics"`
+	}
+	if err := e.getJSON("/connectors/"+name+"/topics", &v); err != nil {
+		t.Fatal(err)
+	}
+	out := v[name].Topics
+	slices.Sort(out)
+	return out
+}
+
+// CheckCapturedTables must accept exactly when Debezium captures the computed
+// set, in every publication.autocreate.mode and whatever publication exists
+// before the connector starts (round 6: in all_tables, disabled and no_tables
+// modes Debezium uses an existing publication as it is, so a FOR TABLE a
+// publication with an a,b include list captured only a). The reference is the
+// topics Debezium writes: a row goes into b and then into a, so once a's topic
+// exists b's row has been through Debezium's filter. Where Debezium captures
+// neither table, the row is given 15 seconds.
+//
+// Pinned, Debezium 3.2.4.Final on PG 16.16:
+//
+//	mode        no publication            FOR TABLE a        FOR ALL TABLES
+//	all_tables  creates FOR ALL: a, b     used as is: a      a, b
+//	disabled    task fails: none          used as is: a      a, b
+//	no_tables   creates empty: none       used as is: a      a, b
+//	filtered    creates from filter: a,b  rewritten: a, b    task fails: none
+func TestCheckCapturedTables_AgreesWithARealDebeziumInEveryMode(t *testing.T) {
+	e := newDenv(t)
+	ctx := context.Background()
+	want := map[string]map[string]int{ // tables captured (of a, b), by mode and publication
+		PublicationModeAllTables: {"missing": 2, "narrow": 1, "all": 2},
+		PublicationModeDisabled:  {"missing": 0, "narrow": 1, "all": 2},
+		PublicationModeNoTables:  {"missing": 0, "narrow": 1, "all": 2},
+		PublicationModeFiltered:  {"missing": 2, "narrow": 2, "all": 0},
+	}
+	i := 0
+	for _, mode := range []string{PublicationModeAllTables, PublicationModeDisabled, PublicationModeNoTables, PublicationModeFiltered} {
+		for _, pub := range []string{"missing", "narrow", "all"} {
+			name := fmt.Sprintf("%s_m%d", e.id, i)
+			i++
+			t.Run(mode+"/"+pub, func(t *testing.T) {
+				is := is.New(t)
+				a, b := name+"a", name+"b"
+				e.exec("CREATE TABLE " + a + " (id int primary key)")
+				e.exec("CREATE TABLE " + b + " (id int primary key)")
+				t.Cleanup(func() { _, _ = e.admin.Exec(ctx, "DROP TABLE IF EXISTS "+a+", "+b) })
+				switch pub {
+				case "narrow":
+					e.exec("CREATE PUBLICATION " + name + "_p FOR TABLE " + a)
+				case "all":
+					e.exec("CREATE PUBLICATION " + name + "_p FOR ALL TABLES")
+				}
+				tc := TableFilter{TableInclude: `public\.` + a + `,public\.` + b}
+				e.startConnector(t, name, mode, tc)
+				state := e.taskState(t, name)
+				var topics []string
+				if state == "RUNNING" {
+					e.exec("INSERT INTO " + b + " VALUES (1)")
+					e.exec("INSERT INTO " + a + " VALUES (1)")
+					deadline := time.Now().Add(15 * time.Second)
+					for time.Now().Before(deadline) {
+						if topics = e.topicsOf(t, name); slices.Contains(topics, name+".public."+a) {
+							break
+						}
+						time.Sleep(300 * time.Millisecond)
+					}
+				}
+				t.Logf("mode=%s publication=%s task=%s topics=%v", mode, pub, state, topics)
+				is.Equal(len(topics), want[mode][pub]) // the pinned observation above
+				captured := len(topics) == 2
+
+				computed, err := ResolveTables(ctx, e.admin, tc)
+				is.NoErr(err)
+				is.Equal(computed, []Table{{"public", a}, {"public", b}})
+				err = CheckCapturedTables(ctx, e.admin, name+"_p", mode, computed)
+				if captured {
+					is.NoErr(err)
+				} else {
+					is.Equal(reason(err), "postgres.import.tables_not_captured")
+				}
+			})
+		}
+	}
+}
+
 // What Debezium 3.2.4.Final captures from a partitioned table, for a pattern
 // that names the parent only and one that names the parent and its
 // partitions, in all_tables mode (a FOR ALL TABLES publication) and filtered
