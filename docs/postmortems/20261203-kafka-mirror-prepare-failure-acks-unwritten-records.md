@@ -11,21 +11,34 @@ The SDK acks `batch[:n]` for a returned `n`, so `records[:i]` were acked without
 while building kafka#355. Fix: kafka#356 (return 0), approved, not merged. Issue: kafka#357. Standalone Kafka users
 and Conduit users on the releases below are exposed until the patch releases are cut. No production report is known.
 
-**Workaround (corrected, verified by reading code, not yet by running a pipeline).** The first workaround posted
-on kafka#357, `sdk.batch.size: 1` alone, did not work and was replaced. Mirror pipelines must have no multi-record
-`Write`:
+**Workaround (corrected twice; verified by reading code, not yet by running a pipeline).** The first workaround
+posted on kafka#357, `sdk.batch.size: 1` alone, did not work. The second (destination settings plus source batch
+size 1) still missed fan-out processors on arch-v2. Both were incomplete and both were replaced. The simplest
+complete workaround is:
 
-- Classic engine (the default): on the mirror destination set `sdk.batch.size: 0` **and** `sdk.batch.delay: 0`
-  (both explicit). Kafka v0.18.0 defaults `sdk.batch.delay` to 100ms (`destination.go:60-61`), and the SDK raises a
+**Run mirror pipelines on the classic engine (the default) and set both `sdk.batch.size: 0` and `sdk.batch.delay: 0`
+explicitly on the mirror destination.**
+
+- Why both keys: kafka v0.18.0 defaults `sdk.batch.delay` to 100ms (`destination.go:60-61`), and the SDK raises a
   size of 1 or less to 1000 when the delay is above 0 (`conduit-connector-sdk` `destination.go:197-203`, v0.18.1).
-- arch-v2 (`--preview.pipeline-arch-v2`): the destination settings do not control it. The funnel writes the whole
-  batch the source read in one `Write` (`pkg/lifecycle-poc/funnel/destination.go:387-436`), and buffers up to 3000
-  when `batchDelay > 0` (`funnel/destination_batch.go:101-114`). Set the destination settings above **and** the
-  paired Kafka source's `sdk.batch.size: 1`.
-- Or do not use mirror mode, or pin kafka v0.13.x (no mirror mode).
+- Why classic is enough: `DestinationNode` sends one record per request (`pkg/lifecycle/stream/destination.go:119`)
+  and the classic engine refuses fan-out processors (`CodeFanOutRequiresArchV2`), so each `Write` holds one record.
+- On arch-v2 (`--preview.pipeline-arch-v2`) all three are required: (1) the destination's explicit 0/0, because the
+  engine reads the destination's `sdk.batch.*`, pipeline value first and connector default second, and coalesces
+  with them (`pkg/lifecycle-poc/destination_batching.go:91`); (2) the paired Kafka source's `sdk.batch.size: 1`,
+  because the funnel writes the whole batch the source read in one `Write`
+  (`funnel/destination.go:387-436`); (3) **no fan-out processor (`split`, `clone`, `ai.chunk`, or any standalone
+  processor that returns several records) between the source and a mirror destination**, because the funnel puts
+  the parts of one record into one batch (`funnel/processor.go:161-193`, `Batch.SplitRecord`). On a prepare
+  failure at part i, parts 0..i-1 are acked unwritten; with a DLQ that tolerates nacks the failed part goes to the
+  DLQ and the source record is acked, so the earlier parts are lost. With the default DLQ the pipeline stops and
+  the record is redelivered.
+- Or do not use mirror mode (`mirror: false` is unaffected but drops partition, header and timestamp
+  preservation), or pin kafka v0.13.x (no mirror mode).
 
 Defaults: v0.14.x to v0.17.x do not enable destination batching by default (the SDK default is 0), v0.18.0 does
-(1000 records, 100ms), so v0.18.0 is exposed on defaults.
+(1000 records, 100ms), so v0.18.0 is exposed on defaults. Standalone users of kafka v0.14.x or v0.15.x get no patch
+line (below); the advisory tells them to move to v0.16.1 or later.
 
 ## Timeline
 
@@ -39,17 +52,17 @@ Dates are the commit or tag times in Pacific time, from `git log`. Items not yet
 | 2026-11-29 10:26 | kafka v0.18.0 tagged; makes batching the default, so mirror pipelines on defaults write batches |
 | 2026-12-03 17:57 | kafka#355 opened; reading `produceMirror` there shows the bug. **Found.** |
 | 2026-12-03 18:18 | kafka#356 (fix) and kafka#357 (issue) opened |
-| 2026-12-03 | kafka#356 approved at `9335f18`; postmortem (this PR) and sdk#445 (the new check) opened; workaround on kafka#357 corrected |
+| 2026-12-03 | kafka#356 approved at `9335f18`; postmortem (this PR) and [sdk#445](https://github.com/ConduitIO/conduit-connector-sdk/pull/445) (the new check) opened; workaround on kafka#357 corrected |
 | not yet | kafka#356 merged |
 | not yet | kafka v0.18.1, v0.17.1, v0.16.1 tagged (DeVaris's approval) |
 | not yet | Conduit v0.22.1 and v0.21.3 tagged; `main` bumped |
 | not yet | Advisory published (after the workaround is verified against a running pipeline) |
 
 Conduit releases that bundle an affected connector (from each tag's `go.mod`), with their dates in the repo's tags:
-v0.21.0, v0.21.1, v0.21.2 (kafka v0.16.0), v0.22.0 (kafka v0.17.0), and nightlies from `v0.21.0-nightly.20261020`
-(v0.14.1) on, except `20261014` to `20261017` (v0.13.0). `main` and the v0.23.0 nightlies from 20261201 bundle
-v0.18.0. v0.20.x (kafka v0.12.x) is not affected. Exposure window in the connector: 47 days at the time of
-discovery.
+v0.21.0, v0.21.1, v0.21.2 (kafka v0.16.0), v0.22.0 (kafka v0.17.0), and the nightlies built from `main` after
+`193446f1` (2026-10-18, the first bump to kafka v0.14.0; most of those nightly tags are no longer in the repo).
+`main` and the v0.23.0 nightlies from 20261201 bundle v0.18.0. v0.20.x (kafka v0.12.x) is not affected.
+Exposure window in the connector: 47 days at the time of discovery.
 
 ## Impact
 
@@ -91,8 +104,8 @@ workaround is a claim about behavior and needs the same code citations as a fix.
 | --- | --- | --- |
 | Return 0 on prepare failure, regression test (fails without the fix, verified at the pre-fix code) | kafka#356 | approved, not merged |
 | Document `acks: none` as unsafe | kafka#358 | open |
-| SDK acceptance case DST-12 `write_count_contract` (poison record at position N; no ack past the last stored record), reference mutant `dest_acks_unwritten_on_reject` | sdk#445 | open |
-| Kafka driver implements `GeneratePoisonRecord` so DST-12 runs for the connector | DeVaris/Claude, after sdk#445 releases | not started |
+| SDK acceptance case DST-12 `write_count_contract` (poison record at position N; no ack past the last stored record), reference mutant `dest_acks_unwritten_on_reject` | [sdk#445](https://github.com/ConduitIO/conduit-connector-sdk/pull/445) | open |
+| Kafka driver implements `GeneratePoisonRecord` so DST-12 runs for the connector | DeVaris/Claude, after [sdk#445](https://github.com/ConduitIO/conduit-connector-sdk/pull/445) releases | not started |
 | Kafka count-contract oracle test over every `Produce` return site, both modes | kafka, follow-up issue to file after #356 merges | not started |
 | Adopt `tools/guardmut` in the kafka repo and mark the guard (`// guard:` is in #356) | kafka follow-up | not started |
 | Patch releases and Conduit bumps (below) | DeVaris approves each tag | not started |
@@ -100,7 +113,9 @@ workaround is a claim about behavior and needs the same code citations as a fix.
 
 ## Automated checks that prevent a repeat
 
-1. **SDK acceptance case DST-12 `write_count_contract` (sdk#445).** The compatibility contract gains a case that
+1. **SDK acceptance case DST-12 `write_count_contract`
+   ([sdk#445](https://github.com/ConduitIO/conduit-connector-sdk/pull/445)).**
+   The compatibility contract gains a case that
    fails the first, a middle and the last record of a batch with a driver-supplied poison record and asserts the
    poison record is not acked and every acked record is stored. It fails any connector whose `n` over-reports.
    A driver without `AcceptancePoisonRecordGenerator` is reported as skipped with the reason that the write-count
