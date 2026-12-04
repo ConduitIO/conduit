@@ -26,12 +26,14 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/conduitio/conduit-connector-postgres/source/dbzoffset"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/kcmigrate/connectrest"
 	"github.com/goccy/go-json"
 	"github.com/jackc/pgx/v5"
@@ -538,6 +540,10 @@ func TestResolveTables_AgreesWithARealDebezium(t *testing.T) {
 	e.exec(`CREATE TABLE public.` + other + ` (id int primary key)`)
 	e.exec(`CREATE SCHEMA "Sc_` + e.id + `"`)
 	e.exec(`CREATE TABLE "Sc_` + e.id + `".t (id int primary key)`)
+	// Debezium's SystemTablesPredicate never captures a table named
+	// spatial_ref_sys (any case, any schema): the schema-only case below
+	// selects t and not this one.
+	e.exec(`CREATE TABLE "Sc_` + e.id + `".spatial_ref_sys (id int primary key)`)
 	// Debezium trims each entry with Java's String.trim() (code points up to
 	// U+0020 only): it captured u and v for `u,v\x1f`, and the table "t\u00a0"
 	// for `t\u00a0`, where strings.TrimSpace dropped v and selected t.
@@ -572,6 +578,186 @@ func TestResolveTables_AgreesWithARealDebezium(t *testing.T) {
 			is.Equal(got, captured)
 			is.NoErr(CheckCapturedTables(ctx, e.admin, name+"_p", got))
 		})
+	}
+	// A list that is set but holds no pattern ("," or "\t,") includes nothing:
+	// in filtered mode the task fails with "No table filters found for
+	// filtered publication" (PostgresReplicationConnection.
+	// createOrUpdatePublicationModeFiltered), so Debezium captures no table.
+	// ResolveTables read such a list as unset and selected every table; it now
+	// selects none and refuses the empty set.
+	for i, tc := range []TableFilter{{TableInclude: ","}, {TableInclude: "\t,"}, {SchemaInclude: ","}} {
+		t.Run(fmt.Sprintf("%+v", tc), func(t *testing.T) {
+			is := is.New(t)
+			name := fmt.Sprintf("%s_e%d", e.id, i)
+			e.startConnector(t, name, "filtered", tc)
+			is.True(strings.Contains(e.taskTrace(t, name), "No table filters found for filtered publication"))
+			got, err := ResolveTables(ctx, e.admin, tc)
+			is.Equal(reason(err), "postgres.import.tables_not_captured")
+			is.Equal(len(got), 0)
+		})
+	}
+}
+
+// getJSON GETs path from the Connect worker and decodes the body into v.
+func (e *denv) getJSON(path string, v any) error {
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, e.curl+path, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return cerrors.Errorf("GET %s: %d", path, resp.StatusCode)
+	}
+	return json.NewDecoder(resp.Body).Decode(v)
+}
+
+// startConnector starts a Debezium connector named name with the lists of tc
+// and the given publication.autocreate.mode, and removes it, its slot and its
+// publication at cleanup.
+func (e *denv) startConnector(t *testing.T, name, mode string, tc TableFilter) {
+	t.Helper()
+	ctx := context.Background()
+	cfg := map[string]string{
+		"connector.class":   "io.debezium.connector.postgresql.PostgresConnector",
+		"database.hostname": "pg", "database.port": "5432", "database.user": dbzPGCredential, "database.password": dbzPGCredential,
+		"database.dbname": "inventory", "topic.prefix": name, "plugin.name": "pgoutput",
+		"slot.name": name + "_s", "publication.name": name + "_p", "publication.autocreate.mode": mode,
+		"snapshot.mode": "no_data", "tasks.max": "1",
+	}
+	for k, v := range map[string]string{
+		keySchemaInclude: tc.SchemaInclude, keySchemaExclude: tc.SchemaExclude,
+		keyTableInclude: tc.TableInclude, keyTableExclude: tc.TableExclude,
+	} {
+		if v != "" {
+			cfg[k] = v
+		}
+	}
+	e.post("/connectors", map[string]any{"name": name, "config": cfg}, http.StatusCreated)
+	t.Cleanup(func() {
+		_ = e.connect.Delete(ctx, name)
+		for i := 0; i < 100; i++ {
+			if _, err := e.admin.Exec(ctx, "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = $1", name+"_s"); err == nil {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		_, _ = e.admin.Exec(ctx, "DROP PUBLICATION IF EXISTS "+name+"_p")
+	})
+}
+
+// taskTrace waits for the connector's task to fail and returns its trace.
+func (e *denv) taskTrace(t *testing.T, name string) string {
+	t.Helper()
+	deadline := time.Now().Add(60 * time.Second)
+	for time.Now().Before(deadline) {
+		var st struct {
+			Tasks []struct {
+				State string `json:"state"`
+				Trace string `json:"trace"`
+			} `json:"tasks"`
+		}
+		if err := e.getJSON("/connectors/"+name+"/status", &st); err == nil && len(st.Tasks) == 1 && st.Tasks[0].State == "FAILED" {
+			return st.Tasks[0].Trace
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	t.Fatalf("the task of %s did not fail", name)
+	return ""
+}
+
+// What Debezium 3.2.4.Final captures from a partitioned table, for a pattern
+// that names the parent only and one that names the parent and its
+// partitions, in all_tables mode (a FOR ALL TABLES publication) and filtered
+// mode. A row is inserted through the parent (so it lands in the partition)
+// and then into a plain marker table; once the marker's topic exists, the
+// partition's row has been through Debezium's filter. The observations are
+// logged (go test -v) and pinned below, and ResolveTables refuses both patterns: the
+// publication the import creates for the parent streams the partition's rows,
+// which is not what Debezium does for the parent-only pattern, and nothing
+// here proves the parent-and-partitions case identical either.
+func TestResolveTables_PartitionsAgainstARealDebezium(t *testing.T) {
+	e := newDenv(t)
+	ctx := context.Background()
+	parent, plain := e.id+"_pt", e.id+"_pl"
+	e.exec("CREATE TABLE public." + parent + " (id int primary key) PARTITION BY RANGE (id)")
+	e.exec("CREATE TABLE public." + parent + "_1 PARTITION OF public." + parent + " FOR VALUES FROM (0) TO (1000000)")
+	e.exec("CREATE TABLE public." + plain + " (id int primary key)")
+	t.Cleanup(func() {
+		_, _ = e.admin.Exec(ctx, "DROP TABLE IF EXISTS public."+parent+" CASCADE")
+		_, _ = e.admin.Exec(ctx, "DROP TABLE IF EXISTS public."+plain)
+	})
+	row := 0
+	for i, pc := range []struct{ desc, list string }{
+		{"parent only", `public\.` + parent + `,public\.` + plain},
+		{"parent and partitions", `public\.` + parent + `.*,public\.` + plain},
+	} {
+		for _, mode := range []string{"all_tables", "filtered"} {
+			t.Run(pc.desc+"/"+mode, func(t *testing.T) {
+				is := is.New(t)
+				name := fmt.Sprintf("%s_pa%d%c", e.id, i, mode[0])
+				tc := TableFilter{TableInclude: pc.list}
+				e.startConnector(t, name, mode, tc)
+				deadline := time.Now().Add(60 * time.Second)
+				for {
+					s, _ := ReadSlot(ctx, e.admin, e.version, name+"_s")
+					if s != nil && s.Active {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatal("the connector's slot did not become active")
+					}
+					time.Sleep(200 * time.Millisecond)
+				}
+				row++
+				e.exec(fmt.Sprintf("INSERT INTO public.%s VALUES (%d)", parent, row))
+				e.exec(fmt.Sprintf("INSERT INTO public.%s VALUES (%d)", plain, row))
+				var topics map[string]struct {
+					Topics []string `json:"topics"`
+				}
+				marker := name + ".public." + plain
+				deadline = time.Now().Add(60 * time.Second)
+				for !slices.Contains(topics[name].Topics, marker) {
+					if time.Now().After(deadline) {
+						t.Fatalf("Debezium produced no record for the marker table (topics %v)", topics[name].Topics)
+					}
+					time.Sleep(300 * time.Millisecond)
+					topics = nil
+					_ = e.getJSON("/connectors/"+name+"/topics", &topics)
+				}
+				var pub []string
+				rows, err := e.admin.Query(ctx, "SELECT schemaname || '.' || tablename FROM pg_publication_tables WHERE pubname = $1 ORDER BY 1", name+"_p")
+				is.NoErr(err)
+				for rows.Next() {
+					var s string
+					is.NoErr(rows.Scan(&s))
+					pub = append(pub, strings.TrimPrefix(s, "public."+e.id))
+				}
+				rows.Close()
+				var captured []string
+				for _, tp := range topics[name].Topics {
+					captured = append(captured, strings.TrimPrefix(tp, name+".public."+e.id))
+				}
+				slices.Sort(captured)
+				t.Logf("Debezium 3.2.4.Final, %s, %s: topics %v; its publication lists %d tables, of this test's %v",
+					mode, pc.list, captured, len(pub), slices.DeleteFunc(pub, func(s string) bool { return strings.Contains(s, ".") }))
+
+				// Observed on PG 16.16: the parent-only pattern captured
+				// nothing from the partition (in filtered mode the publication
+				// lists the partition, and Debezium still drops its rows), and
+				// the pattern matching the partitions captured the row under
+				// the partition's own topic, never the parent's.
+				is.True(!slices.Contains(captured, "_pt"))
+				is.Equal(slices.Contains(captured, "_pt_1"), i == 1)
+
+				got, err := ResolveTables(ctx, e.admin, tc)
+				is.Equal(reason(err), "postgres.import.partitioned_table_unsupported")
+				is.Equal(len(got), 0)
+			})
+		}
 	}
 }
 
