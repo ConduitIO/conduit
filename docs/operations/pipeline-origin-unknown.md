@@ -12,6 +12,9 @@ is one of three things, and Conduit acts on what the store can prove:
 
 - **Created from a file there, file since removed** (record `provisioning:file-origin:<id>`):
   the pipeline is deleted, with its connectors and stored positions.
+- **Created by the `conduit run --dev` watcher from a file in `pipelines.path`** is a file pipeline
+  (record `provisioning:file-origin:<id>`), not a deployed one: if its file is removed, a restart
+  without `--dev` deletes it, as for any file pipeline.
 - **Created by `conduit pipelines deploy` / `apply` / the MCP deploy tool** (record
   `provisioning:deploy-origin:<id>`): kept, and resumed normally. Nothing is logged at warning level.
 - **No proof either way** (a pipeline created by a version older than v0.23, which recorded

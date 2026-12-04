@@ -364,7 +364,7 @@ func (s *Service) ApplyPlan(ctx context.Context, desired config.Pipeline, hash s
 		// is nothing that could mutate a live pipeline here. Applying a plan
 		// is how an operator claims a pipeline whose origin Init could not
 		// prove (CodePipelineOriginUnknown), so record it.
-		s.recordDeployOrigin(ctx, desired.ID)
+		s.recordApplyOrigin(ctx, desired.ID)
 		return fresh, nil
 	}
 
@@ -420,7 +420,7 @@ func (s *Service) transactionalImport(ctx context.Context, desired config.Pipeli
 	// never mistakes it for a pipeline whose file was removed (origin.go).
 	// Best effort: without the record the pipeline is kept but not resumed
 	// after a restart (fail closed), which is safe and says how to fix it.
-	s.recordDeployOrigin(importCtx, desired.ID)
+	s.recordApplyOrigin(importCtx, desired.ID)
 
 	if err := txn.Commit(); err != nil {
 		return cerrors.Errorf("could not commit db transaction: %w", err)
@@ -428,15 +428,21 @@ func (s *Service) transactionalImport(ctx context.Context, desired config.Pipeli
 	return nil
 }
 
-// recordDeployOrigin records, if the pipeline exists, that a deploy owns it.
-func (s *Service) recordDeployOrigin(ctx context.Context, id string) {
+// recordApplyOrigin records, if the pipeline exists, who owns it after an
+// apply: a deploy (the default), or the pipelines directory when the apply was
+// made on behalf of a file there (WithFileOrigin, the `--dev` watcher).
+func (s *Service) recordApplyOrigin(ctx context.Context, id string) {
 	pl, err := s.pipelineService.Get(ctx, id)
 	if err == nil {
-		err = s.markDeployed(ctx, id, pl)
+		if IsFileOrigin(ctx) {
+			err = s.markFileProvisioned(ctx, id, pl)
+		} else {
+			err = s.markDeployed(ctx, id, pl)
+		}
 	}
 	if err != nil && !cerrors.Is(err, pipeline.ErrInstanceNotFound) {
 		s.logger.Warn(ctx).Err(err).Str(log.PipelineIDField, id).
-			Msg("could not record that the pipeline was created by deploy; after a restart it is kept but not started until it is applied again")
+			Msg("could not record who created the pipeline; after a restart it is kept but not started until it is applied again")
 	}
 }
 
@@ -535,7 +541,7 @@ func (s *Service) ApplyPlanLive(ctx context.Context, desired config.Pipeline, ha
 		// so there is nothing that could disrupt a live pipeline here either.
 		// Applying is how an operator claims a pipeline whose origin Init
 		// could not prove (CodePipelineOriginUnknown), so record it.
-		s.recordDeployOrigin(ctx, desired.ID)
+		s.recordApplyOrigin(ctx, desired.ID)
 		return fresh, nil
 	}
 

@@ -117,22 +117,48 @@ func TestService_Init_StopsPipelineWithoutOriginProof(t *testing.T) {
 	}
 }
 
-// TestService_Init_FailedStopIsLoud: if marking the orphan stopped fails, the
-// pipeline is still not deleted, and the log says it may resume.
-func TestService_Init_FailedStopIsLoud(t *testing.T) {
+// TestService_Init_FailedStopIsReported: if marking the orphan stopped fails,
+// the pipeline is still not deleted and Init returns the coded error instead of
+// logging "it may resume" and carrying on.
+func TestService_Init_FailedStopIsReported(t *testing.T) {
 	is := is.New(t)
 	ctrl := gomock.NewController(t)
 
-	var logs bytes.Buffer
-	service, pipelineService, _, _, _, _ := newTestService(ctrl, log.New(zerolog.New(&logs)))
+	service, pipelineService, _, _, _, _ := newTestService(ctrl, log.Nop())
 	service.pipelinesPath = t.TempDir()
 
 	orphan := configPipeline("orphan")
 	pipelineService.EXPECT().List(anyCtx).Return(map[string]*pipeline.Instance{orphan.ID: orphan})
 	pipelineService.EXPECT().UpdateStatus(anyCtx, orphan.ID, pipeline.StatusUserStopped, gomock.Any()).Return(cerrors.New("disk full"))
 
-	is.NoErr(service.Init(context.Background()))
-	is.True(bytes.Contains(logs.Bytes(), []byte("it may resume")))
+	err := service.Init(context.Background())
+	is.True(err != nil)
+	is.True(strings.Contains(err.Error(), CodePipelineOriginUnknown.Reason()))
+	is.True(strings.Contains(err.Error(), "disk full"))
+}
+
+// TestApplyPlan_FileOriginIsRecordedAsFile: an apply made on behalf of a file in
+// the pipelines directory (the --dev watcher) is recorded as file-owned, not
+// deploy-owned. Otherwise removing the file and restarting resumes the pipeline
+// silently, where v0.22.0 removed it (postmortem 20261204, dev-watcher gap).
+func TestApplyPlan_FileOriginIsRecordedAsFile(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+	srv, pipSrv, connSrv, procSrv, _, _ := newTestService(ctrl, log.Nop())
+
+	cfg := pipelineConfigFor("devfile")
+	expectExport(pipSrv, connSrv, procSrv, cfg)
+	diff, err := srv.Plan(ctx, cfg)
+	is.NoErr(err)
+
+	_, err = srv.ApplyPlan(WithFileOrigin(ctx), cfg, diff.Hash)
+	is.NoErr(err)
+
+	inst, _ := pipSrv.Get(ctx, cfg.ID)
+	o, err := srv.originOf(ctx, inst)
+	is.NoErr(err)
+	is.Equal(o, originFile)
 }
 
 // TestApplyPlan_RecordsDeployOrigin: an apply (new pipeline, or an empty plan

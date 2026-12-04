@@ -140,7 +140,8 @@ func (s *Service) Init(ctx context.Context) error {
 	}
 
 	// pipelines that were provisioned by config but are not in the config files anymore
-	deletedPls := s.deleteOldPipelines(ctx, allPls)
+	deletedPls, orphanErrs := s.deleteOldPipelines(ctx, allPls)
+	errs = append(errs, orphanErrs...)
 	s.logger.Info(ctx).
 		Strs("created", successPls).
 		Strs("deleted", deletedPls).
@@ -313,8 +314,7 @@ func (s *Service) provisionPipeline(ctx context.Context, cfg config.Pipeline) er
 	return nil
 }
 
-func (s *Service) deleteOldPipelines(ctx context.Context, keepIDs []string) []string {
-	var deletedIDs []string
+func (s *Service) deleteOldPipelines(ctx context.Context, keepIDs []string) (deletedIDs []string, errs []error) {
 	pipelines := s.pipelineService.List(ctx)
 	for id, pl := range pipelines {
 		if slices.Contains(keepIDs, id) || pl.ProvisionedBy != pipeline.ProvisionTypeConfig {
@@ -332,7 +332,9 @@ func (s *Service) deleteOldPipelines(ctx context.Context, keepIDs []string) []st
 				Msg("keeping a pipeline created by 'conduit pipelines deploy'")
 			continue
 		case originUnknown:
-			s.stopOrphan(ctx, pl, err)
+			if serr := s.stopOrphan(ctx, pl, err); serr != nil {
+				errs = append(errs, serr)
+			}
 			continue
 		case originFile:
 			// proven: its file was removed, delete it below
@@ -351,7 +353,7 @@ func (s *Service) deleteOldPipelines(ctx context.Context, keepIDs []string) []st
 		}
 		deletedIDs = append(deletedIDs, id)
 	}
-	return deletedIDs
+	return deletedIDs, errs
 }
 
 // stopOrphan keeps a pipeline that is not in the pipelines directory and has no
@@ -359,7 +361,12 @@ func (s *Service) deleteOldPipelines(ctx context.Context, keepIDs []string) []st
 // being resumed: the lifecycle service resumes StatusSystemStopped pipelines
 // after provisioning, and this one becomes StatusUserStopped with a coded
 // error. readErr is the error from reading the origin, if there was one.
-func (s *Service) stopOrphan(ctx context.Context, pl *pipeline.Instance, readErr error) {
+//
+// If the status cannot be persisted, UpdateStatus has still changed the
+// in-memory instance (which the lifecycle service reads), so the pipeline is
+// not resumed in this process; the error is returned so Init reports it, and
+// the next start decides again from the same proof.
+func (s *Service) stopOrphan(ctx context.Context, pl *pipeline.Instance, readErr error) error {
 	msg := originUnknownMessage(pl.ID)
 	ev := s.logger.Error(ctx).
 		Str("code", CodePipelineOriginUnknown.Reason()).
@@ -368,12 +375,11 @@ func (s *Service) stopOrphan(ctx context.Context, pl *pipeline.Instance, readErr
 		ev = ev.Err(readErr)
 	}
 	if err := s.pipelineService.UpdateStatus(ctx, pl.ID, pipeline.StatusUserStopped, msg); err != nil {
-		// Without the status write the pipeline would be resumed. The
-		// stopped state is what makes keeping it safe, so say so loudly.
-		ev.Err(err).Msg("pipeline kept, but marking it stopped FAILED: it may resume. " + msg)
-		return
+		return cerrors.Errorf("%s: pipeline %q has no proof of its origin and could not be marked stopped: %w",
+			CodePipelineOriginUnknown.Reason(), pl.ID, err)
 	}
 	ev.Msg("pipeline kept and NOT started. " + msg)
+	return nil
 }
 
 func originUnknownMessage(id string) string {

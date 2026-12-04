@@ -61,9 +61,13 @@ var CodePipelineRunning = conduiterr.Register("provisioning.pipeline_running", c
 // can set allowRestartOnRunning to true.
 var CodeLiveApplyUnauthorized = conduiterr.Register("provisioning.live_apply_unauthorized", codes.FailedPrecondition)
 
-// CodePipelineOriginUnknown is logged (as a warning, with the pipeline id) when
-// Init finds a ProvisionTypeConfig pipeline that is not in the pipelines
-// directory and cannot prove it was created from a file there. Init keeps such
-// a pipeline: it may have been created by `conduit pipelines deploy`, and
-// deleting it would drop its connectors and stored positions. See origin.go.
+// CodePipelineOriginUnknown is reported (logged at error level with the pipeline
+// id, and set as the pipeline's error) when Init finds a ProvisionTypeConfig
+// pipeline that is not in the pipelines directory and cannot prove who created
+// it. Init keeps the pipeline with its connectors and stored positions and
+// marks it stopped (StatusUserStopped): it is neither deleted nor resumed, since
+// deleting could drop a deployed pipeline's positions and resuming could keep
+// data flowing that someone removed the file to stop. `conduit pipelines apply
+// <file> --yes` records the pipeline as deployed, after which it can be started.
+// See origin.go.
 var CodePipelineOriginUnknown = conduiterr.Register("provisioning.pipeline_origin_unknown", codes.FailedPrecondition)

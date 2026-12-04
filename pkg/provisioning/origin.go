@@ -30,6 +30,25 @@ const (
 	deployOriginKeyPrefix = "provisioning:deploy-origin:"
 )
 
+type fileOriginCtxKey struct{}
+
+// WithFileOrigin marks an apply as made on behalf of a file in the pipelines
+// directory, so the pipeline is recorded as file-owned and not deploy-owned.
+// The `conduit run --dev` watcher applies pipelines from that directory through
+// ApplyPlanLive; without this mark they would be recorded as deployed, and a
+// restart after the file is removed would resume them silently where a
+// file-provisioned pipeline is deleted (postmortem 20261204, dev-watcher gap).
+// Only code in this process can set it: the API cannot.
+func WithFileOrigin(ctx context.Context) context.Context {
+	return context.WithValue(ctx, fileOriginCtxKey{}, true)
+}
+
+// IsFileOrigin reports whether ctx carries the WithFileOrigin mark.
+func IsFileOrigin(ctx context.Context) bool {
+	v, _ := ctx.Value(fileOriginCtxKey{}).(bool)
+	return v
+}
+
 // origin says what the store can prove about who owns a pipeline.
 type origin int
 
@@ -52,7 +71,9 @@ const (
 // pipeline.ProvisionTypeConfig does not say where a pipeline came from. Two
 // writers use it: Init (pipelines created from files in the pipelines
 // directory) and transactionalImport (pipelines created by `conduit pipelines
-// deploy` / `apply` / the MCP deploy tool). Only the first may be removed when
+// deploy` / `apply` / the MCP deploy tool, and the `--dev` watcher, which
+// marks its applies with WithFileOrigin so they are recorded as file-owned).
+// Only the first may be removed when
 // the pipeline is no longer in the directory; the second never had a file
 // there. Before these records existed, deleteOldPipelines treated every
 // ProvisionTypeConfig pipeline that was not in the directory as removed, so

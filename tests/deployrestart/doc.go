@@ -37,7 +37,9 @@
 // kafka_test.go repeats the scenario with a real Kafka source (a source that
 // starts at the end, so a lost position is lost records) and adds the orphan
 // case: a pipeline an older release provisioned from a file whose file was then
-// removed must be kept but not resumed. Set CONDUIT_TEST_KAFKA to a broker
+// removed must be kept but not resumed, and the dev-watcher case: a pipeline
+// `conduit run --dev` created from a file must be deleted, not resumed, when its
+// file is removed and the server restarts without --dev. Set CONDUIT_TEST_KAFKA to a broker
 // address (for example localhost:59092) and, for the orphan test,
 // CONDUIT_DEPLOYRESTART_OLD_BIN to a v0.22.0 binary.
 //

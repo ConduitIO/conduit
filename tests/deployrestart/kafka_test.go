@@ -283,3 +283,54 @@ func TestKafka_OrphanFilePipelineIsKeptButNotResumed(t *testing.T) {
 	}
 	srv3.stop(t)
 }
+
+// TestKafka_DevWatcherPipelineKeepsFileSemantics: a pipeline that the
+// `conduit run --dev` watcher creates from a file in pipelines.path is a file
+// pipeline, not a deployed one. Removing its file and restarting without --dev
+// must remove it, as v0.22.0 does; it must not resume silently and deliver
+// records 51..100 (the fail-open the #3606 re-review reproduced, when the
+// watcher recorded a deploy origin).
+func TestKafka_DevWatcherPipelineKeepsFileSemantics(t *testing.T) {
+	addr := kafkaAddr(t)
+	e := env{bin: binary(t), dir: t.TempDir(), grpc: freeAddr(t), http: freeAddr(t)}
+	e.kafkaLayout(t)
+	topic := "dev-" + fmt.Sprint(time.Now().UnixNano())
+	out := filepath.Join(e.dir, "output.txt")
+	file := filepath.Join(e.dir, "pipelines", "dev.yaml")
+
+	createTopic(t, addr, topic)
+	srv := e.startServerWith(t, "--dev")
+	// The watcher creates the pipeline from the new file.
+	if err := os.WriteFile(file, []byte(kafkaPipelineYAML("devp", topic, addr, out, "running")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(waitTimeout)
+	for time.Now().Before(deadline) {
+		if o, _ := e.cli(t, "pipelines", "ls"); strings.Contains(o, "devp") {
+			break
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	settle()
+	produce(t, addr, topic, 1, 50)
+	waitDelivered(t, out, 50, srv)
+
+	// Dev leaves the pipeline running when its file is removed (documented).
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * time.Second)
+	srv.stop(t)
+	produce(t, addr, topic, 51, 100)
+
+	srv2 := e.startServer(t) // without --dev
+	o, _ := e.cli(t, "pipelines", "ls")
+	if strings.Contains(o, "devp") {
+		t.Fatalf("a dev-watcher pipeline whose file was removed must be deleted by the restart, as for any file pipeline:\n%s\nserver:\n%s", o, srv2.output())
+	}
+	time.Sleep(10 * time.Second)
+	if got := len(delivered(t, out)); got != 50 {
+		t.Fatalf("the pipeline kept running without its file: %d records delivered, want 50\n%s", got, srv2.output())
+	}
+	srv2.stop(t)
+}
