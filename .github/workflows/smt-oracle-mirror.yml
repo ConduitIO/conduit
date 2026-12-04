@@ -1,8 +1,8 @@
 name: smt oracle image mirror
 
-# Copies the four images the SMT oracle pins (tests/migrate/smt-oracle/capture.sh)
+# Copies the Debezium Connect image the SMT oracle pins (tests/migrate/smt-oracle/capture.sh)
 # to ghcr.io/conduitio/mirror/*, keeping each manifest-list digest, so a registry
-# garbage-collecting an old digest (quay.io/debezium/postgres did, 2026-11-12, #3355)
+# garbage-collecting an old digest (quay.io/debezium/postgres did, 2026-11-12; Connect is the one pin with no Docker Hub copy, #3355)
 # cannot break the nightly again. Manual only: run it once, then point capture.sh
 # at the mirror (see "If an image disappears" in tests/migrate/smt-oracle/README.md).
 # The digests are read from capture.sh, so a bump there is mirrored by re-running this.
@@ -56,10 +56,7 @@ jobs:
           pin() { sed -n "s/^$1=\${$1:-\([^}]*\)}.*/\1/p" tests/migrate/smt-oracle/capture.sh; }
           # Digests this job may publish. Not read from the checkout.
           allowed="
-            sha256:9516fb7634bad307d17c33b589fde9023003b0cb761374f500002b980a3149b9
-            sha256:ebfbb18d11ff163ee83b21258acf12248af48d22a0fdfdc68fa1a1516c05976a
             sha256:b9b983eda59570c526ddffa86ff73e56c53180d2676158ba5a5184cfd1b59a79
-            sha256:7387ab8cad38e59e2d73f68c9d4007de6e042d1414450587797a58220ce7a86e
           "
           mirror() { # name, source ref
             src=$2; digest=${src##*@}
@@ -72,7 +69,4 @@ jobs:
             [[ $got == "$digest" ]] || { echo "digest mismatch for $1: want $digest got $got" >&2; exit 1; }
             echo "$1 $digest ok"
           }
-          mirror kafka "$(pin KAFKA_IMAGE)"
-          mirror temurin "$(pin JDK_IMAGE)"
           mirror debezium-connect "$(pin DEBEZIUM_IMAGE)"
-          mirror debezium-postgres "$(pin POSTGRES_IMAGE)"
