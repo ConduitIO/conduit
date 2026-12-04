@@ -320,6 +320,8 @@ func (s *Server) deleteConnector(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		case s.cfg.DeleteMode == DeleteSoft:
+			// Invariant 3: soft delete keeps the pipeline and its position.
+			// guard: kc-soft-delete-keeps-position tests=TestSoftDeleteKeepsPipelineAndPosition
 			s.softDelete(w, r, rec)
 			return
 		default:
@@ -363,10 +365,9 @@ func (s *Server) softDelete(w http.ResponseWriter, r *http.Request, rec *Record)
 		s.writeRefusal(ctx, w, rf)
 		return
 	}
-	// Invariant 3 (design: DELETE, soft): the one place soft delete must not
-	// call the pipeline delete. The position stays, so a connector created
-	// again with the same config resumes.
-	// guard: kc-soft-delete-keeps-position tests=TestSoftDeleteKeepsPipelineAndPosition
+	// Invariant 3 (design: DELETE, soft): this path never calls the pipeline
+	// delete. The position stays, so a connector created again with the same
+	// config resumes.
 	now := time.Now().UTC()
 	next := *rec
 	next.DeletedAt, next.DeleteRefusedAt, next.RequestedState = &now, nil, StateStopped

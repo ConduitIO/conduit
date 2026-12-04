@@ -92,7 +92,7 @@ type kcDiscarder struct{ o *orchestrator.Orchestrator }
 // not "no position".
 func (k kcDiscarder) Discard(ctx context.Context, pipelineID string, allowPositionLoss bool) error {
 	if !allowPositionLoss {
-		has, err := kcPositions{k.o}.HasPosition(ctx, pipelineID)
+		has, err := kcPositions(k).HasPosition(ctx, pipelineID)
 		if err != nil {
 			return err
 		}

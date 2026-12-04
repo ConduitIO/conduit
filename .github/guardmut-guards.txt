@@ -1,5 +1,6 @@
 # Every `// guard:` marker in pkg/connector, pkg/lifecycle, pkg/lifecycle-poc,
-# pkg/pipeline, pkg/processor, pkg/conduit, pkg/plugin/processor/standalone and pkg/provisioning.
+# pkg/pipeline, pkg/processor, pkg/conduit, pkg/plugin/processor/standalone, pkg/provisioning and pkg/kcrest.
+# pkg/pipeline, pkg/processor, pkg/conduit, pkg/plugin/processor/standalone, pkg/provisioning and pkg/kcrest.
 # tools/guardmut fails when a name here has no marker (the guard was deleted or
 # renamed) and when a marker is missing here. The workflow also fails a PR that
 # removes a line from this file unless its body has `guardmut-removed: <reason>`.
@@ -42,6 +43,9 @@ funnel-processor-teardown-bounded
 funnel-processor-unusable-result-degrades
 funnel-stop-drains-before-teardown
 funnel-teardown-abandoned-marked
+kc-delete-keeps-offsets
+kc-delete-rechecks-position
+kc-soft-delete-keeps-position
 lifecycle-checkstartable-before-build
 lifecycle-dlq-drops-record-content
 lifecycle-poc-checkstartable-before-build

@@ -183,6 +183,7 @@ to keep. On an update of an existing key `[hidden]` is accepted and keeps the st
 
 **Remediation.** Send the real value as a config-provider reference, for example
 `${file:/path/to/secrets.properties:password}`.
+
 ### `kc.rest.delete_discards_offsets`: HTTP 409
 
 **Symptom.** `DELETE` answers `409`; a Terraform `destroy` fails with "timeout on deleting connector sync", or a
