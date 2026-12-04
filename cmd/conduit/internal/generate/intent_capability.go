@@ -57,6 +57,16 @@ import (
 //     and stay conservative: "hash partitioning" and "drop duplicate
 //     records" demand nothing.
 //
+// Four refinements came from #2943, each a request the judge used to
+// misread. A field noun belongs to ONE verb (the nearest before it, else the
+// nearest after), so "set retries and keep the id field" gives the field to
+// "keep" (fieldOwners). "only" next to a field action scopes the field, not
+// the record stream. A convert verb whose field goes "to json" asks for the
+// codec, not a type conversion. A format phrase does not span a comma or
+// sentence break ("kafka, connect it"). A standalone "rename" or "mask"
+// aimed at a topic, table or the like is not a field action. None adds
+// recall; each removes a way to reject a correct pipeline.
+//
 // Verbs are matched in every inflection inflect generates, so "split",
 // "splits" and "splitting" are the same cue. Everything is a fixed table and
 // a linear scan: the same prompt always yields the same tags.
@@ -91,8 +101,13 @@ type fieldActionRule struct {
 	// verbs are lemmas; every inflection is matched.
 	verbs []string
 	// standalone are words that name the capability on their own, with no
-	// field noun needed ("redact", "mask", "rename").
+	// field noun needed ("redact", "mask", "rename"). They do not count when
+	// the word's object is plainly something else ("rename the topic").
 	standalone []string
+	// notToCodec: a verb whose field is being turned into a codec format
+	// ("convert the payload field to json") asks for that codec's processor,
+	// not for a type conversion (#2943).
+	notToCodec bool
 }
 
 var fieldActionRules = []fieldActionRule{{
@@ -111,9 +126,29 @@ var fieldActionRules = []fieldActionRule{{
 	verbs: []string{"set", "add", "populate"},
 }, {
 	// field.convert: "Convert the type of a field."
-	tag:   capConvert,
-	verbs: []string{"convert", "cast"},
+	tag:        capConvert,
+	verbs:      []string{"convert", "cast"},
+	notToCodec: true,
 }}
+
+// keepVerbs say a field is being left alone. They are not field actions, but
+// they claim a field noun, so "set retries and keep the id field" does not
+// read "set" as acting on "the id field" (#2943).
+var keepVerbs = []string{"keep", "retain", "preserve", "leave", "include", "copy", "pass", "forward"}
+
+// nonFieldObjects are things a standalone "rename" or "mask" is plainly
+// aimed at when no field or sensitive noun sits beside it ("rename the topic
+// to orders_v2"). Deny-list on purpose: a miss here only restores today's
+// behavior, while a wrong entry would hide a real masking request, so the
+// list holds only nouns that are never fields.
+var nonFieldObjects = []string{
+	"topic", "table", "pipeline", "connector", connFile, "bucket", "stream", "queue",
+	"collection", "index", "directory", "folder", "database", "schema", "cluster", "server",
+}
+
+// sensitiveNouns are the sensitive-value words that make a "mask" or
+// "hash" request about data (also used by maskObscureRule).
+var sensitiveNouns = []string{"email", "phone", "ssn", "password", "card", "pii", "secret", "token"}
 
 // splitRule recognizes the split processor ("Split records."): the verb with
 // a record-ish object near it. "split the traffic between two topics" is not
@@ -137,7 +172,7 @@ var maskObscureRule = struct {
 	window         int
 }{
 	verbs:   []string{"hash", "obfuscate", "scrub"},
-	objects: append([]string{"email", "phone", "ssn", "password", "card", "pii", "secret", "token"}, fieldNouns...),
+	objects: append(append([]string{}, sensitiveNouns...), fieldNouns...),
 	window:  4,
 }
 
@@ -259,8 +294,10 @@ func extractCapabilities(prompt string) []string {
 	seen := map[string]bool{}
 	add := func(tag string) { seen[tag] = true }
 
+	broken := promptWordsWithBreaks(prompt)
+	claimed := fieldVerbOwners(broken)
 	for _, r := range fieldActionRules {
-		if anyWord(words, r.standalone, true) || verbNear(words, r.verbs, fieldNouns, fieldActionWindow) {
+		if standaloneCue(words, r.standalone) || claimed.has(r) {
 			add(r.tag)
 		}
 	}
@@ -281,12 +318,15 @@ func extractCapabilities(prompt string) []string {
 		add(tag)
 	}
 	hasUnwrapCue := anyWord(words, unwrapVerbs, true) || anyWord(words, unwrapNouns, false)
+	// Format phrases are matched across the punctuation-preserving tokens:
+	// "read from kafka, connect it to postgres" is not "kafka connect"
+	// (#2943).
 	for _, f := range envelopeFormats {
-		if hasUnwrapCue && len(phrasePositions(words, f.phrases)) > 0 {
+		if hasUnwrapCue && len(phrasePositions(broken, f.phrases)) > 0 {
 			add(f.tag)
 		}
 	}
-	if hasFilterCue(words) {
+	if hasFilterCue(words, claimed) {
 		add(capFilter)
 	}
 	for _, r := range wordRules {
@@ -384,17 +424,21 @@ func abs(x int) int {
 }
 
 // hasFilterCue reports whether the prompt asks for records to be dropped.
-func hasFilterCue(words []string) bool {
+func hasFilterCue(words []string, claimed fieldOwners) bool {
 	if anyWord(words, filterVerbs, true) || len(phrasePositions(words, filterPhrases)) > 0 ||
 		hasRecordDrop(words) {
 		return true
 	}
-	for i, w := range words {
+	// The "only" scan reads the break-preserving tokens held by claimed.
+	for i, w := range claimed.words {
 		if w != "only" {
 			continue
 		}
-		if i+1 < len(words) && containsWord(onlyStativeNext, words[i+1]) {
+		if i+1 < len(claimed.words) && containsWord(onlyStativeNext, claimed.words[i+1]) {
 			continue
+		}
+		if claimed.scopedByField(i) {
+			continue // "remove only the ssn field": "only" scopes a field action (#2943)
 		}
 		return true
 	}
@@ -538,6 +582,200 @@ func containsWord(list []string, w string) bool {
 		}
 	}
 	return false
+}
+
+// standaloneWindow is how many words after a standalone cue ("rename",
+// "mask") are read for its object.
+const standaloneWindow = 3
+
+// standaloneCue reports whether a word that names a capability by itself is
+// present and not aimed at a non-field object: "rename the topic" is not a
+// field.rename request, "rename ts to timestamp" and "mask the credit card
+// number" are.
+func standaloneCue(words, standalone []string) bool {
+	forms := inflectAll(standalone)
+	fields := pluralize(append(append([]string{}, fieldNouns...), sensitiveNouns...))
+	denied := pluralize(nonFieldObjects)
+	for i, w := range words {
+		if !forms[w] {
+			continue
+		}
+		deniedObject, fieldish := false, false
+		for j := i + 1; j < len(words) && j <= i+standaloneWindow; j++ {
+			deniedObject = deniedObject || denied[words[j]]
+			fieldish = fieldish || fields[words[j]]
+		}
+		if !deniedObject || fieldish {
+			return true
+		}
+	}
+	return false
+}
+
+// fieldOwners records, for every field noun in a prompt, the verb that owns
+// it. A field noun belongs to the nearest verb before it (within
+// fieldActionWindow words, stopping at a sentence break) or, when none comes
+// before, to the nearest after it ("the ssn field should be removed"). A
+// verb owns only what claims it, so "set retries and keep the id field"
+// gives the field to "keep" and requires no field.set (#2943 case 4). Verbs
+// chained with "and"/"or" ("convert and rename the id field") share it.
+type fieldOwners struct {
+	words  []string
+	owners []int // indices into words, one entry per (noun, owner) pair
+}
+
+// owner-scan tokens. promptWordsWithBreaks puts a breakComma token for each
+// comma-like pause and a breakStop token for each sentence break.
+const (
+	breakComma = ","
+	breakStop  = "."
+)
+
+func fieldVerbOwners(tokens []string) fieldOwners {
+	claim := map[string]bool{}
+	for _, r := range fieldActionRules {
+		for f := range inflectAll(r.verbs) {
+			claim[f] = true
+		}
+		for f := range inflectAll(r.standalone) {
+			claim[f] = true
+		}
+	}
+	for f := range inflectAll(keepVerbs) {
+		claim[f] = true
+	}
+	nouns := pluralize(fieldNouns)
+	fo := fieldOwners{words: tokens}
+	for n, w := range tokens {
+		if !nouns[w] {
+			continue
+		}
+		k := fo.scan(claim, n, -1)
+		if k < 0 {
+			k = fo.scan(claim, n, +1)
+		}
+		for k >= 0 {
+			fo.owners = append(fo.owners, k)
+			// Chain: "convert and rename", "convert, rename".
+			m := k - 1
+			for m >= 0 && (tokens[m] == "and" || tokens[m] == "or" || tokens[m] == "then" || tokens[m] == breakComma) {
+				m--
+			}
+			if m < 0 || !claim[tokens[m]] {
+				break
+			}
+			k = m
+		}
+	}
+	return fo
+}
+
+// scan walks from noun position n in direction dir for the nearest claiming
+// verb within fieldActionWindow words (commas do not count as words), and
+// returns its index or -1.
+func (fo fieldOwners) scan(claim map[string]bool, n, dir int) int {
+	steps := 0
+	for i := n + dir; i >= 0 && i < len(fo.words); i += dir {
+		switch w := fo.words[i]; {
+		case w == breakStop:
+			return -1
+		case w == breakComma:
+			continue
+		case claim[w]:
+			return i
+		}
+		if steps++; steps >= fieldActionWindow {
+			return -1
+		}
+	}
+	return -1
+}
+
+// has reports whether one of verbs (any inflection) owns a field noun.
+func (fo fieldOwners) has(rule fieldActionRule) bool {
+	forms := inflectAll(rule.verbs)
+	for _, k := range fo.owners {
+		if forms[fo.words[k]] && (!rule.notToCodec || !fo.toCodec(k)) {
+			return true
+		}
+	}
+	return false
+}
+
+// toCodec reports whether the verb at k is followed, in the same sentence,
+// by "to"/"into"/"as" and a codec format name ("convert the payload field to
+// json").
+func (fo fieldOwners) toCodec(k int) bool {
+	for i := k + 1; i+1 < len(fo.words) && fo.words[i] != breakStop; i++ {
+		if !containsWord(encodePrepositions, fo.words[i]) {
+			continue
+		}
+		for _, f := range codecFormats {
+			if fo.words[i+1] == f.format {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// scopedByField reports whether the "only" at position i narrows a field
+// action ("remove only the ssn field") rather than restricting which records
+// flow. It needs a field-action verb within two words of "only" that owns a
+// field noun.
+func (fo fieldOwners) scopedByField(pos int) bool {
+	verbs := map[string]bool{}
+	for _, r := range fieldActionRules {
+		for f := range inflectAll(append(append([]string{}, r.verbs...), r.standalone...)) {
+			verbs[f] = true
+		}
+	}
+	// A field-action verb within a few tokens of "only", with a field noun
+	// near that verb ("remove only the ssn field", "mask only the email
+	// attribute", "only drop the password column").
+	nouns := pluralize(fieldNouns)
+	for j := max(0, pos-3); j <= min(len(fo.words)-1, pos+3); j++ {
+		if !verbs[fo.words[j]] {
+			continue
+		}
+		for m := max(0, j-fieldActionWindow); m <= min(len(fo.words)-1, j+fieldActionWindow); m++ {
+			if nouns[fo.words[m]] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// promptWordsWithBreaks is promptWords that keeps clause boundaries as
+// tokens: breakComma for a comma, colon or dash-pause, breakStop for a
+// sentence break (period, semicolon, "!", "?", newline). Hyphens and quotes
+// stay word separators with no token.
+func promptWordsWithBreaks(prompt string) []string {
+	var out []string
+	var cur []rune
+	flush := func() {
+		if len(cur) > 0 {
+			out = append(out, string(cur))
+			cur = cur[:0]
+		}
+	}
+	for _, r := range strings.ToLower(prompt) {
+		switch {
+		case unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_':
+			cur = append(cur, r)
+		case r == ',' || r == ':' || r == '(' || r == ')':
+			flush()
+			out = append(out, breakComma)
+		case r == '.' || r == ';' || r == '!' || r == '?' || r == '\n':
+			flush()
+			out = append(out, breakStop)
+		default:
+			flush()
+		}
+	}
+	flush()
+	return out
 }
 
 // promptWords lowercases prompt and splits it into words: runs of letters,
