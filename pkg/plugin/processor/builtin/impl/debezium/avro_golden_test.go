@@ -62,6 +62,8 @@ type fakeRegistry struct {
 	mu         sync.Mutex
 	known      map[string]map[string]int // subject -> schema text -> id
 	registered map[string]string
+	ids        map[string]int // subject+schema -> id, so registering twice returns the same ID
+	calls      int            // RegisterSchema calls
 	next       int
 	err        error
 }
@@ -69,6 +71,7 @@ type fakeRegistry struct {
 func (r *fakeRegistry) RegisterSchema(_ context.Context, subject string, s sr.Schema) (sr.SubjectSchema, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.calls++
 	if r.err != nil {
 		return sr.SubjectSchema{}, r.err
 	}
@@ -82,8 +85,17 @@ func (r *fakeRegistry) RegisterSchema(_ context.Context, subject string, s sr.Sc
 		}
 		return sr.SubjectSchema{}, fmt.Errorf("subject %s: schema not in the capture", subject)
 	}
-	r.next++
-	return sr.SubjectSchema{Subject: subject, ID: r.next, Version: 1, Schema: s}, nil
+	if r.ids == nil {
+		r.ids = map[string]int{}
+	}
+	idKey := subject + "\x00" + s.Schema
+	id, ok := r.ids[idKey]
+	if !ok {
+		r.next++
+		id = r.next
+		r.ids[idKey] = id
+	}
+	return sr.SubjectSchema{Subject: subject, ID: id, Version: 1, Schema: s}, nil
 }
 
 func (r *fakeRegistry) CreateSchema(ctx context.Context, subject string, s sr.Schema) (sr.SubjectSchema, error) {

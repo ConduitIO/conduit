@@ -16,10 +16,12 @@ package debezium
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"encoding/binary"
 	"fmt"
 	"math"
+	"regexp"
 	"strconv"
 	"sync"
 	"time"
@@ -54,7 +56,7 @@ type avroSerializer struct {
 	valueStrategy string
 
 	mu    sync.Mutex
-	cache map[avroCacheKey]avroEntry
+	cache *lruCache
 }
 
 type avroCacheKey struct {
@@ -67,30 +69,95 @@ type avroEntry struct {
 	schema *schema
 }
 
+// avroCacheMaxEntries bounds the schema cache. Each entry holds a generated
+// schema and is keyed by a descriptor text, so unbounded topic or schema churn
+// (a source that creates tables or drifts schemas without end) would grow memory
+// without end. An evicted entry is regenerated and registered again on its next
+// use, which the registry answers with the existing ID.
+const avroCacheMaxEntries = 1024
+
 func newAvroSerializer(reg schemaRegisterer, keyStrategy, valueStrategy string) *avroSerializer {
-	return &avroSerializer{reg: reg, keyStrategy: keyStrategy, valueStrategy: valueStrategy, cache: map[avroCacheKey]avroEntry{}}
+	return &avroSerializer{reg: reg, keyStrategy: keyStrategy, valueStrategy: valueStrategy, cache: newLRUCache(avroCacheMaxEntries)}
 }
 
-// subject names the registry subject of a schema.
-func subjectName(strategy, topic, record string, isKey bool) string {
+// lruCache is a fixed-capacity least-recently-used map. It is not safe for
+// concurrent use; avroSerializer guards it with its mutex. (The go-cache
+// package the registry client uses has age limits but no entry cap.)
+type lruCache struct {
+	max   int
+	order *list.List // front is most recently used
+	items map[avroCacheKey]*list.Element
+}
+
+type lruItem struct {
+	key   avroCacheKey
+	entry avroEntry
+}
+
+func newLRUCache(capacity int) *lruCache {
+	return &lruCache{max: capacity, order: list.New(), items: make(map[avroCacheKey]*list.Element, capacity)}
+}
+
+func (c *lruCache) get(k avroCacheKey) (avroEntry, bool) {
+	el, ok := c.items[k]
+	if !ok {
+		return avroEntry{}, false
+	}
+	c.order.MoveToFront(el)
+	return el.Value.(*lruItem).entry, true //nolint:forcetypeassert // only *lruItem is stored
+}
+
+// set stores e under k and evicts the least recently used entry beyond the cap.
+func (c *lruCache) set(k avroCacheKey, e avroEntry) {
+	if el, ok := c.items[k]; ok {
+		el.Value.(*lruItem).entry = e //nolint:forcetypeassert // only *lruItem is stored
+		c.order.MoveToFront(el)
+		return
+	}
+	c.items[k] = c.order.PushFront(&lruItem{key: k, entry: e})
+	for c.order.Len() > c.max {
+		last := c.order.Back()
+		c.order.Remove(last)
+		delete(c.items, last.Value.(*lruItem).key) //nolint:forcetypeassert // only *lruItem is stored
+	}
+}
+
+func (c *lruCache) len() int { return c.order.Len() }
+
+// registrySafeTopic is the charset Kafka allows in a topic name. A topic is
+// part of the registry subject, which becomes a URL path segment, so anything
+// else ("../", "/", "?", "%", spaces) is refused before it can reach the
+// registry.
+var registrySafeTopic = regexp.MustCompile(`^[A-Za-z0-9._-]{1,249}$`)
+
+// subjectName names the registry subject of a schema. The topic must be
+// registry-safe whatever the strategy, because it is also the cache key and
+// the Kafka topic: a topic outside [A-Za-z0-9._-]{1,249}, or "." or "..", is
+// refused with debezium.invalid_name and never reaches the registry.
+func subjectName(strategy, topic, record string, isKey bool) (string, error) {
+	if !registrySafeTopic.MatchString(topic) || topic == "." || topic == ".." {
+		return "", newCoded(CodeInvalidName,
+			fmt.Sprintf("debezium.topic is not a registry-safe topic name (%d bytes)", len(topic)),
+			"Use topic names of letters, digits, '.', '_' and '-' up to 249 characters; check debezium.topic.prefix on the Postgres source.")
+	}
 	suffix := "-value"
 	if isKey {
 		suffix = "-key"
 	}
 	switch strategy {
 	case strategyRecordName:
-		return record
+		return record, nil
 	case strategyTopicRecordName:
-		return topic + "-" + record
+		return topic + "-" + record, nil
 	default:
-		return topic + suffix
+		return topic + suffix, nil
 	}
 }
 
 // entry registers the Avro schema of s under its subject and caches the ID.
 func (a *avroSerializer) entry(ctx context.Context, k avroCacheKey, s *schema) (avroEntry, error) {
 	a.mu.Lock()
-	e, ok := a.cache[k]
+	e, ok := a.cache.get(k)
 	a.mu.Unlock()
 	if ok {
 		return e, nil
@@ -103,7 +170,10 @@ func (a *avroSerializer) entry(ctx context.Context, k avroCacheKey, s *schema) (
 	if k.key {
 		strategy = a.keyStrategy
 	}
-	subject := subjectName(strategy, k.topic, record, k.key)
+	subject, err := subjectName(strategy, k.topic, record, k.key)
+	if err != nil {
+		return avroEntry{}, err
+	}
 	ss, err := a.reg.RegisterSchema(ctx, subject, sr.Schema{Schema: text, Type: sr.TypeAvro})
 	if err != nil {
 		// The registry error text can carry a URL or a schema; report only that
@@ -114,7 +184,7 @@ func (a *avroSerializer) entry(ctx context.Context, k avroCacheKey, s *schema) (
 	}
 	e = avroEntry{id: ss.ID, schema: s}
 	a.mu.Lock()
-	a.cache[k] = e
+	a.cache.set(k, e)
 	a.mu.Unlock()
 	return e, nil
 }

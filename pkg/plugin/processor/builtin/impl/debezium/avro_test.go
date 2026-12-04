@@ -16,6 +16,8 @@ package debezium
 
 import (
 	"encoding/base64"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -51,7 +53,9 @@ func TestSubjectName(t *testing.T) {
 		{strategyTopicRecordName, false, "t-a.b.Rec"},
 	}
 	for _, c := range cases {
-		is.New(t).Equal(subjectName(c.strategy, "t", "a.b.Rec", c.isKey), c.want)
+		got, err := subjectName(c.strategy, "t", "a.b.Rec", c.isKey)
+		is.New(t).NoErr(err)
+		is.New(t).Equal(got, c.want)
 	}
 }
 
@@ -153,4 +157,84 @@ func compositeRecordForAvro(op string) opencdc.Record {
 		Metadata:  compositeMetadata(op, ""),
 		Operation: opencdc.OperationCreate,
 	}
+}
+
+// TestAvroHostileTopicsAreRefused pins that a topic outside the registry-safe
+// charset never reaches the registry: it would become part of a subject, which
+// is a URL path segment.
+func TestAvroHostileTopicsAreRefused(t *testing.T) {
+	t.Parallel()
+	for _, topic := range []string{
+		"../x", "..", ".", "a/b", "/", "a?b", "a%2Fb", "%", "a b", "a#b", "a\\b", "a\nb", "t\x00", "é",
+		strings.Repeat("a", 250),
+	} {
+		t.Run(fmt.Sprintf("%q", topic), func(t *testing.T) {
+			is := is.New(t)
+			reg := &fakeRegistry{}
+			p := avroTestProcessor(t, reg, nil)
+			rec := compositeRecordForAvro("c")
+			rec.Metadata[metaTopic] = topic
+			out := p.Process(t.Context(), []opencdc.Record{rec})
+			er, ok := out[0].(sdk.ErrorRecord)
+			is.True(ok)
+			ce, ok := conduiterr.Get(er.Error)
+			is.True(ok)
+			is.Equal(ce.Code, CodeInvalidName)
+			is.Equal(reg.calls, 0) // never reached the registry
+		})
+	}
+	// the boundary: 249 characters of the allowed charset is accepted
+	reg := &fakeRegistry{}
+	p := avroTestProcessor(t, reg, nil)
+	rec := compositeRecordForAvro("c")
+	rec.Metadata[metaTopic] = strings.Repeat("a", 249)
+	out := p.Process(t.Context(), []opencdc.Record{rec})
+	is.New(t).NoErr(frameErr(out[0]))
+}
+
+// TestAvroCacheIsBounded pins that the schema cache never exceeds its cap under
+// topic churn, that the least recently used entry is the one evicted, and that
+// an evicted entry registers again and gets the same ID.
+func TestAvroCacheIsBounded(t *testing.T) {
+	t.Parallel()
+	is := is.New(t)
+
+	reg := &fakeRegistry{}
+	p := avroTestProcessor(t, reg, nil)
+	p.cfg.avro.cache = newLRUCache(4) // two topics' key and value entries
+
+	encodeTopic := func(topic string) []byte {
+		rec := compositeRecordForAvro("c")
+		rec.Metadata[metaTopic] = topic
+		out := p.Process(t.Context(), []opencdc.Record{rec})
+		is.NoErr(frameErr(out[0]))
+		f := frameOf(t, out[0])
+		val, err := base64.StdEncoding.DecodeString(*f.Messages[0].Value)
+		is.NoErr(err)
+		return val[:5]
+	}
+	first := encodeTopic("t0")
+	for i := 1; i < 50; i++ {
+		encodeTopic(fmt.Sprintf("t%d", i))
+		p.cfg.avro.mu.Lock()
+		n := p.cfg.avro.cache.len()
+		p.cfg.avro.mu.Unlock()
+		is.True(n <= 4)
+	}
+	callsBefore := reg.calls
+	again := encodeTopic("t0") // evicted long ago: registers again
+	is.True(reg.calls > callsBefore)
+	is.Equal(again, first) // the registry returns the existing ID
+
+	// a recently used entry stays: two uses in a row register once
+	callsBefore = reg.calls
+	encodeTopic("t0")
+	is.Equal(reg.calls, callsBefore)
+}
+
+func frameErr(r sdk.ProcessedRecord) error {
+	if er, ok := r.(sdk.ErrorRecord); ok {
+		return er.Error
+	}
+	return nil
 }
