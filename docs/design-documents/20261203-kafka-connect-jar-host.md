@@ -138,8 +138,14 @@ Read in full for the paths below. Lines are in `src/main/java/io/conduit/` unles
 - Protocol v3 is current; v2 negotiates with a warning (`docs/operations/plugin-protocol-deprecated.md`).
 - The source ack path delivers acks in ascending `nextAckSeq` order, one `Ack` call's positions at a time
   ([DBZ-2 correctness suite](20260726-dbz2-cdc-correctness-suite.md), Q4). Ack **call** order is not derived from
-  position. The host tolerates any order (see [Design 3](#3-offsets-to-positions-and-the-ack-contract)) rather than
-  relying on it.
+  position. The host tolerates any order for `commitRecord` (see
+  [Design 3](#3-offsets-to-positions-and-the-ack-contract)). **The checkpoint is a different matter.** The
+  cumulative-map position is safe only because the engine persists positions in ack-sequence order
+  (`onPersistFlushed` drains by `nextAckSeq`). If a future ack path persisted an older position after a newer one,
+  a restart would resume behind or, worse, with a partition map that does not match what was committed. That is an
+  engine-side dependency of this design, pinned by the DBZ-2 engine-seam test for Property 3 and by the KC6 chaos
+  case `RestartResumesFromLatestAckedPosition`, and it must be named in the PR description of any change to the
+  engine's ack persistence.
 - Source acks are bounded by
   [the bounded ack backlog design](20261130-bounded-source-ack-backlog.md) (40,000 positions). The host's own
   unacked deque is bounded the same way (see [Failure modes](#failure-modes)).
@@ -261,7 +267,10 @@ advance past an unacked earlier record.
 **Tombstones and deletes.** A record whose value is `null` is a delete: it is emitted as an OpenCDC `delete` with
 the key and no payload, never dropped. If the connector's `SourceRecord` has a `null` key as well, the record is
 refused with `kcjar.record_without_key_or_value` and the stream stops (fail closed, coded, with the connector class
-and source partition in the error). Dropping is the wrapper's behavior and is a data-loss bug.
+and source partition in the error). Dropping is the wrapper's behavior and is a data-loss bug. With Debezium's default `tombstones.on.delete=true`, a row
+delete is a `d` event followed by a tombstone, so one delete becomes two OpenCDC deletes of the same key. That is
+at-least-once compatible and idempotent for key-based destinations; the docs say so, and `tombstones.on.delete=false`
+is the operator's choice.
 
 **`commit`/`commitRecord` failures.** Connect logs and continues (`AbstractWorkerSourceTask.java:581-593`). The
 hooks are advisory and a failed hook means redelivery after restart, which at-least-once allows. The host logs,
@@ -283,24 +292,62 @@ tuned with benchi, not here.
 
 ### 4. The sink side
 
-- Conduit `Write(batch)` becomes `put(batch)` then `preCommit(currentOffsets)`. **The records are acked only up to
-  the offsets `preCommit` returns.** An empty map acks nothing. The unacked tail stays pending, and the host calls
-  `preCommit` again on a timer (`kcjar.sink.flush-interval`, default 1 s) until every record is covered. This
-  removes the wrapper's ack-before-durable behavior (`DefaultDestinationStream.java:85-90`).
+- Conduit `Write(batch)` becomes `put(batch)` then `preCommit(currentOffsets)`.
+- **`preCommit` semantics, stated exactly.** Connect's offsets are _the next offset to consume_, not the last one
+  processed: the runtime builds the committable map as `msg.offset() + 1`
+  (`WorkerSinkTask.java:536`, `apache/kafka` 4.2.0). The host therefore passes `currentOffsets` as last offset + 1 per
+  `(topic, partition)`, and a record is **covered if and only if `record.offset < returned.offset(tp)`**, strictly
+  less. A record whose offset equals the returned value is **not** covered. A partition missing from the returned map
+  covers nothing. An empty map acks nothing. Reading the returned value as inclusive acks the last record before the
+  connector has made it durable, which is invariant 1 broken by one. The wrapper does not do this arithmetic at all:
+  it passes the record's own offset (`DefaultDestinationStream.java:86-89`) and ignores the result
+  (`:85-90`). The uncovered tail stays pending and the host calls `preCommit` again on a timer
+  (`kcjar.sink.flush-interval`, default 1 s) until every record is covered. Enforcement site:
+  `// Invariant 1: ack only records the connector's preCommit covers (offset < returned)` with
+  `// guard: sink-coverage-strict tests=SinkCoverageTest#recordAtReturnedOffsetIsNotCovered`.
+  Tests: `SinkCoverageTest#recordAtReturnedOffsetIsNotCovered`, `#recordBelowReturnedOffsetIsCovered`,
+  `#absentPartitionCoversNothing`, `#emptyMapAcksNothing`; the jqwik property
+  `SinkCoverageProperty#neverAcksAtOrAboveReturnedOffset` over random offsets and random returned maps; and the
+  chaos case `SinkPreCommitHoldsBackAckChaos` (a fixture sink whose `preCommit` lags `put` by N records: no ack
+  may precede its coverage, and a `kill -9` between `put` and `preCommit` loses nothing).
 - **A connector that never reports coverage cannot ack.** If a record is still unacked after
   `kcjar.sink.ack-timeout` (default 60 s), the host nacks it and the pipeline's error policy and DLQ apply
   (invariant 3). It does not ack, and it does not wait forever.
-- `SinkRecord` carries `(topic, partition, offset)`. When the record came from a Conduit Kafka source, the real
-  values are used (the exact OpenCDC metadata keys are fixed in KC4 from the Kafka connector's source, UNVERIFIED
-  here). Otherwise the topic is the configured `kcjar.sink.topic` or `opencdc.collection`, the partition is `0`,
-  and the offset is a counter per `(topic, partition)`.
-- **Synthetic offsets are the sink's risk, and there is no durable counter to give it.** A sink that derives output
-  names or idempotence from the offset (the Confluent S3 and HDFS sinks do; verified only by their documented
-  behavior, UNVERIFIED by running them) can overwrite earlier output if the counter restarts lower. v0.24 therefore
-  ships with a **sink allowlist** of connectors whose correctness does not depend on offset continuity (JDBC
-  sinks, Elasticsearch). Anything else fails `Configure` with `kcjar.sink_needs_durable_offsets` until the state layer
-  (v0.25) can persist the counter atomically with the checkpoint. A flag that turns the guard off is an explicit,
-  loudly named opt-in, not a default (CLAUDE.md "Fail closed at decision points").
+- `SinkRecord` carries `(topic, partition, offset)`. **Real offsets** are used when the record came from a Conduit
+  Kafka source: the Kafka source's own topic, partition and offset travel in record metadata (the exact keys are
+  fixed in KC4 from the Kafka connector's source, UNVERIFIED here). Otherwise the topic is `kcjar.sink.topic` or
+  `opencdc.collection`, the partition is `0`, and the offset is a per-`(topic, partition)` **synthetic** counter.
+- **Offset-keyed sink configurations are refused at `Open`.** Whether a sink is safe is a predicate on the connector
+  class **and its settings**, not a property of the class. Both families that a class-level allowlist would admit use
+  `(topic, partition, offset)` as identity in common configurations, and a synthetic counter that restarts lower
+  overwrites earlier output silently:
+
+  | Class and setting | Use of the offset | Verdict with synthetic offsets |
+  | --- | --- | --- |
+  | Confluent and Aiven JDBC sink, `pk.mode=kafka` | the offset is part of the primary key | **refused** |
+  | Elasticsearch sink, `key.ignore=true` | `topic+partition+offset` is the document id | **refused** |
+  | S3, HDFS and other storage sinks | offset in object names | **refused** (class not in the table) |
+  | JDBC sink, `pk.mode` in `none`, `record_key`, `record_value`; ES sink, `key.ignore=false` | not used for identity | accepted |
+  | any class not in the table | unknown | **refused** |
+
+  The table is a **positive list**: a class or a mode not in it is refused, so a new offset-keyed mode in a future
+  connector release is refused by default. The configurations above are the reviewer-confirmed and documented
+  behavior of those connectors; they have not been run against the host (UNVERIFIED by execution until KC4).
+  The check runs at `Open`, the enforcement site, and the same predicate runs at `Configure` for early feedback. A
+  refusal is the coded error `kcjar.sink_needs_durable_offsets`, naming the class, the setting (config path) and the
+  fix ("use `pk.mode=record_key`, or feed this sink from a Conduit Kafka source so real offsets are preserved").
+  **The exception is a provably continuous offset:** when every record carries a real Kafka offset in its metadata
+  for one stable `(topic, partition)` mapping, the host uses it, and offset-keyed modes are accepted, because the
+  offset is the source's own and cannot restart lower. A record missing that metadata mid-stream stops the stream
+  with `kcjar.sink_offset_missing`; the host never mixes real and synthetic offsets. There is no opt-in flag to
+  accept a synthetic counter for an offset-keyed sink: that would be a data-loss path behind a switch (CLAUDE.md,
+  October 2026 rules), and the state layer (v0.25) is the way to a durable counter.
+  Tests (`// guard: sink-offset-gate tests=SinkOffsetGateTest#jdbcPkModeKafkaRefusedAtOpen`):
+  `SinkOffsetGateTest#jdbcPkModeKafkaRefusedAtOpen`, `#elasticsearchKeyIgnoreTrueRefusedAtOpen`,
+  `#unknownSinkClassRefusedAtOpen`, `#storageSinkRefusedAtOpen`, `#recordKeyModeAcceptedWithSyntheticOffsets`,
+  `#realKafkaOffsetsAcceptOffsetKeyedModes`, `#missingOffsetMetadataMidStreamStopsTheStream`; and the chaos case
+  `SinkSyntheticOffsetRestartDoesNotOverwrite` (restart the host between two batches against a real Postgres: with
+  `pk.mode=kafka` the second `Open` is refused and the first batch's rows are unchanged).
 - `ErrantRecordReporter.report(record, error)` returns a `Future`. The host turns a report into a **nack** of that
   record, carrying the connector's error as the reason, and acks nothing for it. The Future completes when the
   engine has taken the nack (routed to the DLQ or failed the pipeline per policy). A reported record is never
@@ -498,6 +545,9 @@ input, disk full.
 | Disk full on the journal | `fsync` fails, the entry is not written, the record that depends on it is not emitted, the stream stops with `kcjar.history_write_failed` | fault injection |
 | Connector hangs in `poll` | `task.stop()` from a separate thread; if `poll` does not return within `kcjar.stop-timeout` the JVM exits non-zero. The engine treats it as a plugin failure. | stop-timeout test |
 | Sink: `preCommit` never covers a record | nack after `ack-timeout`; never acked | sink unit and chaos |
+| Sink: `preCommit` returns exactly the offset of a record | that record is **not** covered (strict `<`); acked only when a later return passes it | `SinkCoverageTest#recordAtReturnedOffsetIsNotCovered` |
+| Sink: offset-keyed mode with a synthetic counter after a restart | refused at `Open` with `kcjar.sink_needs_durable_offsets`; no overwrite | `SinkOffsetGateTest`, `SinkSyntheticOffsetRestartDoesNotOverwrite` |
+| Engine persists an older position after a newer one | out of the host's control; resume would be behind. Pinned engine-side | DBZ-2 Property 3 seam test, `RestartResumesFromLatestAckedPosition` |
 | Sink: connector throws mid-batch | batch fails, nacks, DLQ per policy | sink unit |
 | Operator installs a connector JAR that is not the version Debezium history expects | The journal's records name the connector version; a major mismatch is `kcjar.connector_version_changed` and refuses to start | journal unit |
 | Hosted connector reads a file or URL it was not meant to | Not prevented inside the JVM; see Security isolation | documented residual risk |
@@ -572,10 +622,10 @@ input, disk full.
 | KC2 | Protocol v3 server, go-plugin handshake, `Specify`/`Configure` from `ConfigDef`, health, stdio, no records | 2 | contract implementation, no record flow; the protocol itself is unchanged |
 | KC3 | Source bridge: tracker, position codec, commit rules, tombstones, null keys, typed mapping, JVM transform chain | 1 | ack, position, record flow, serialization |
 | KC3b | Converter-bytes mode (optional) | 1 | record serialization |
-| KC4 | Sink bridge: `put`/`preCommit` coverage, nack on timeout, errant reporter, offset synthesis and allowlist | 1 | ack path |
+| KC4 | Sink bridge: `put`/`preCommit` coverage, nack on timeout, errant reporter, offset gate and synthesis | 1 | ack path |
 | KC5 | Debezium schema-history journal and fail-closed checks | 1 | state, atomicity, serialization |
 | KC6 | Acceptance over the wire, chaos, external-state suite, goldens, guard gate | 1 | test infrastructure for Tier 1 invariants (the PR changes tests, but the tier follows the surface it certifies) |
-| KC7 | Engine and registry integration: allowlist, env, coded errors, `--json`, docs | 2 | CLI and config |
+| KC7 | Engine and registry integration: class allowlist, env, coded errors, `--json`, docs | 2 | CLI and config |
 | KC8 | Packaging: container variant, NOTICE and license gate, runbooks, llms.txt and docs | 2 | docs-adjacent |
 | KC9 | `migrate` rules for hosted classes and report entries | 2 | CLI and rule data |
 
@@ -587,10 +637,10 @@ input, disk full.
 2. **Scope of "preview" for v0.24.** Debezium Postgres and the Aiven JDBC source and sink first, Debezium SQL Server
    second, Oracle and Db2 after the preview. **Recommend exactly that**, and correct the roadmap sentence about HANA
    (no Debezium HANA connector exists in the main repository).
-3. **Sink allowlist and synthetic offsets.** Ship v0.24 sinks only for connectors that do not depend on offset
-   continuity, and fail `Configure` for the rest, until the state layer (v0.25) can persist the counter.
-   **Recommend the allowlist, with an explicit opt-in flag named `kcjar.sink.allow-synthetic-offsets` for operators
-   who accept the risk**, not a default.
+3. **Sink gate.** A positive predicate on connector class and settings (the table in Design 4), enforced at `Open`:
+   offset-keyed modes (`pk.mode=kafka`, `key.ignore=true`) and unknown classes are refused with
+   `kcjar.sink_needs_durable_offsets` unless real Kafka offsets are provably continuous. No opt-in flag for a synthetic
+   counter. **Recommend**; durable synthetic offsets wait for the state layer (v0.25).
 4. **Position and journal shape.** The cumulative map with a 256-source-partition bound, and a host-managed journal
    file for Debezium history. **Recommend both**, with the limit to be set from a benchi run before the v0.24 cut.
 5. **Protocol floor.** Host v3-only, with `v:0` wrapper positions readable for two minors. **Recommend**, since v1 is
@@ -618,22 +668,28 @@ contingency; the range is the uncertainty. Build days are an estimate from the s
 
 | PR | Tier | Build (days) | Review (days) | Total (days) |
 | --- | --- | --- | --- | --- |
-| KC1 repository rework | 2 | 2 to 3 | 0.13 to 0.5 | 2.1 to 3.5 |
-| KC2 protocol v3 server | 2 | 3 to 4 | 0.13 to 0.5 | 3.1 to 4.5 |
-| KC3 source bridge | 1 | 5 to 7 | 0.25 to 1.0 | 5.3 to 8.0 |
-| KC4 sink bridge | 1 | 4 to 6 | 0.25 to 1.0 | 4.3 to 7.0 |
-| KC5 schema-history journal | 1 | 5 to 8 | 0.25 to 1.0 | 5.3 to 9.0 |
-| KC6 conformance, chaos, external-state | 1 | 5 to 7 | 0.25 to 1.0 | 5.3 to 8.0 |
-| KC7 engine and registry integration | 2 | 3 to 4 | 0.13 to 0.5 | 3.1 to 4.5 |
-| KC8 packaging, license gate, docs | 2 | 3 to 4 | 0.13 to 0.5 | 3.1 to 4.5 |
-| KC9 `migrate` integration | 2 | 3 to 4 | 0.13 to 0.5 | 3.1 to 4.5 |
-| **Total** | | **33 to 47** | | **34.6 to 53.5** |
+| KC1 repository rework | 2 | 1 to 2 | 0.13 to 0.50 | 1.1 to 2.5 |
+| KC2 protocol v3 server | 2 | 2 to 3 | 0.13 to 0.50 | 2.1 to 3.5 |
+| KC3 source bridge | 1 | 5 to 6 | 0.25 to 1.00 | 5.2 to 7.0 |
+| KC4 sink bridge and gate | 1 | 4 to 5 | 0.25 to 1.00 | 4.2 to 6.0 |
+| KC5 schema-history journal | 1 | 5 to 6 | 0.25 to 1.00 | 5.2 to 7.0 |
+| KC6 conformance, chaos, external-state | 1 | 4 to 5 | 0.25 to 1.00 | 4.2 to 6.0 |
+| KC7 engine and registry integration | 2 | 2 to 3 | 0.13 to 0.50 | 2.1 to 3.5 |
+| KC8 packaging, license gate, docs | 2 | 1 to 2 | 0.13 to 0.50 | 1.1 to 2.5 |
+| KC9 `migrate` integration | 2 | 1.5 to 2.5 | 0.13 to 0.50 | 1.6 to 3.0 |
+| **Total** | | **25.5 to 34.5** | | **27.1 to 41.0** |
 
-Excluded: KC3b (converter-bytes mode, Tier 1, about 3 to 4 build days plus 0.25 to 1.0 review); per-database
-hardening beyond Postgres and SQL Server (Oracle, Db2: about 3 to 5 days each for driver supply, setup docs and a CI
-container, plus the journal behavior those connectors need); the runner seam in `conduit-connector-sdk` that KC6
-depends on, which is counted in the Rust SDK preview. The biggest swing is KC5: if Debezium's recovery needs more
-than the offset-bounded replay verified here, it grows. The v0.23 cost of this document is not included.
+Excluded: KC3b (converter-bytes mode, Tier 1, about 3 to 4 build days plus 0.25 to 1.0 review); per-database hardening
+beyond Postgres and SQL Server (Oracle, Db2: about 3 to 5 days each for driver supply, setup docs and a CI container,
+plus the journal behavior those connectors need); the runner seam in `conduit-connector-sdk` that KC6 depends on,
+which is counted in the Rust SDK preview. **Revision after review.** The estimate is the reviewer's, 27 to 41 days,
+adopted. KC1, KC2 and KC7 to KC9 were padded and are cut (KC1 3 to 2, KC2 4 to 3, KC7 4 to 3, KC8 4 to 2, KC9 4 to 2.5
+build days at the high end). I also took the high ends of KC3 (7 to 6), KC4 (6 to 5), KC5 (8 to 6) and KC6 (7 to 5)
+down so the total lands on the reviewer's figure. I do not fully agree with the KC5 and KC6 cuts: KC5 depends on
+whether Debezium's recovery needs more than the offset-bounded replay verified here, and KC6 now carries the sink-gate
+chaos case and the engine-order case added in this revision. They are left at the reviewer's figure and flagged as the
+lines most likely to move up. The biggest swing is KC5: if Debezium's recovery needs more than the offset-bounded
+replay verified here, it grows. The v0.23 cost of this document is not included.
 
 ## Verification ledger
 
@@ -652,7 +708,9 @@ than the offset-bounded replay verified here, it grows. The v0.23 cost of this d
 | Which Connect connector is meant for HANA | **UNVERIFIED** | no Debezium HANA connector in the main repo |
 | JVM memory per host instance; throughput; the 256-partition bound | **UNVERIFIED** | needs benchi |
 | OpenCDC Kafka metadata key names for sink offsets | **UNVERIFIED** | to be read from the Kafka connector in KC4 |
-| Sinks that name output by offset (S3, HDFS) | documented behavior only, **UNVERIFIED** by running | |
+| Sinks that name output by offset (S3, HDFS) and offset-keyed modes (`pk.mode=kafka`, `key.ignore=true`) | reviewer-confirmed, documented behavior; **UNVERIFIED** by running | |
+| `preCommit` offsets are next-to-consume (offset + 1) | Verified | `WorkerSinkTask.java:536`, `apache/kafka` 4.2.0 |
+| The checkpoint relies on the engine persisting positions in ack-sequence order | Verified by reading | DBZ-2 Q4 (`onPersistFlushed` drains by `nextAckSeq`) |
 | Jazzer availability in CI; JRE base image license | **UNVERIFIED** | |
 | CVE-2023-25194 title | Verified | `kafka.apache.org/community/cve-list` |
 | A real Docker or JVM run | Not done this session | Docker not used; no JVM run. All Java findings are from source |
