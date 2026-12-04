@@ -76,6 +76,13 @@ func (r EnvSettingsResolver) ResolveSettings(_ string, settings map[string]strin
 // resolveSettings resolves the instance's settings through its resolver and
 // remembers which values were substituted, for redactError.
 func (i *Instance) resolveSettings(settings map[string]string) (map[string]string, error) {
+	// Invariant 3: the "conduit." namespace is the engine's. Settings stored by
+	// a version that did not refuse it are refused here, before the plugin is
+	// configured, so no stored value can pose as an engine-provided one.
+	// guard: connector-reserved-setting-configure tests=^TestInstance_ResolveSettings_RefusesReserved$
+	if err := CheckReservedSettings(settings); err != nil {
+		return nil, err
+	}
 	r := i.settingsResolver
 	if r == nil {
 		r = DefaultSettingsResolver{}

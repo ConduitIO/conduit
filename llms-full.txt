@@ -2420,7 +2420,7 @@ Author: Meroxa, Inc.
 | `sdk.schema.extract.key.enabled` | bool | true | no | Whether to extract and decode the record key with a schema. |  |
 | `sdk.schema.extract.payload.enabled` | bool | true | no | Whether to extract and decode the record payload with a schema. |  |
 
-## 3. Error codes (257)
+## 3. Error codes (258)
 
 | Reason | gRPC status | Description |
 | --- | --- | --- |
@@ -2463,6 +2463,7 @@ Author: Meroxa, Inc.
 | `connector.protocol_deprecated` | FailedPrecondition | CodeProtocolDeprecated is logged as a warning (it is never returned) when a standalone connector plugin negotiates a connector protocol version older than the current one (protocol v2 or v1; the current one is v3). Protocol v1 is first announced by this warning and is removed no earlier than v0.25. It is not an error: the plugin loads and runs exactly as before.  Protocol v2 follows the announce, warn, remove policy: announced in the v0.21 notes, warned about from v0.23, removed no earlier than v0.24, after which such a plugin is refused at load. The warning names the plugin, its version, the negotiated protocol and the removal release. Rebuild the plugin with a conduit-connector-sdk release that supports protocol v3 (v0.17.0 or later; the Python SDK and the Kafka Connect wrapper have no v3 release yet, see #3512). See docs/operations/plugin-protocol-deprecated.md. |
 | `connector.proxy_not_allowed` | PermissionDenied | CodeProxyNotAllowed is raised when a proxy variable is set and the operator has not set connectors.ambient-credentials.allow-proxy. |
 | `connector.redirect_refused` | PermissionDenied | CodeRedirectRefused is raised when a server redirects an ambient-credential request to another host or a non-https URL. |
+| `connector.reserved_setting` | InvalidArgument | CodeConnectorReservedSetting is raised when a connector's settings contain a key in the engine's reserved namespace. It is refused at create, update and provisioning, and again at configure for settings stored by an older version. |
 | `connector.resource_not_allowed` | PermissionDenied | CodeResourceNotAllowed is raised when a resource (an S3 bucket) is not an exact allow-resources entry, or is an ARN or alias form. |
 | `connector.running` | FailedPrecondition | CodeConnectorRunning is raised when an operation requires the connector to not be running, but a connector instance for it already exists. |
 | `connector.standalone_not_allowlisted` | PermissionDenied | CodeStandaloneNotAllowlisted is raised when a pipeline references a standalone connector while connectors.egress.allow is set. Standalone connectors are separate processes that never receive the engine's dialer, so the allowlist cannot bind them; they are refused at dispatch (fail closed) rather than run unconstrained. |

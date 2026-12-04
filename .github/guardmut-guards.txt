@@ -1,9 +1,9 @@
 # Every `// guard:` marker in pkg/connector, pkg/lifecycle, pkg/lifecycle-poc,
-# pkg/pipeline, pkg/processor, pkg/conduit and pkg/plugin/processor/standalone.
-# tools/guardmut fails when a name here has no marker (the guard was deleted or
-# renamed) and when a marker is missing here. The workflow also fails a PR that
-# removes a line from this file unless its body has `guardmut-removed: <reason>`.
 # Sorted; one name per line.
+# pkg/pipeline, pkg/processor, pkg/conduit and pkg/plugin/processor/standalone.
+# removes a line from this file unless its body has `guardmut-removed: <reason>`.
+# renamed) and when a marker is missing here. The workflow also fails a PR that
+# tools/guardmut fails when a name here has no marker (the guard was deleted or
 classic-dlq-engine-fatal-code-degrades
 classic-processor-panic-nacks-and-stops
 classic-processor-unusable-result-degrades
@@ -18,6 +18,9 @@ connector-destination-delete-hook-marks-instance
 connector-persister-missing-result-fails-closed
 connector-persister-oversized-write-fails-closed
 connector-persister-split-commits-prefix
+connector-reserved-setting-configure
+connector-reserved-setting-create
+connector-reserved-setting-update
 connector-restore-no-overwrite
 connector-restore-no-store-write-in-txn
 connector-source-delete-hook-marks-instance

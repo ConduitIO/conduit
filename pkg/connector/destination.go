@@ -423,6 +423,11 @@ func (d *Destination) configure(ctx context.Context) error {
 	// source). "0" keeps it off on every SDK release; deleting the key would
 	// bring the connector's own default back.
 	settings = applyPluginBatchingOverrides(settings, d.pluginBatchingOverrides)
+	// Engine-owned settings (the recovery bound) go in last, and only for keys
+	// the plugin declares. resolveSettings already refused any user value.
+	if spec, ok := d.Specification(); ok {
+		settings = d.Instance.withEngineSettings(settings, spec.DestinationParams)
+	}
 	_, err = d.plugin.Configure(ctx, pconnector.DestinationConfigureRequest{Config: settings})
 	if err != nil {
 		return cerrors.Errorf("could not configure destination connector plugin: %w", d.Instance.redactError(err))
