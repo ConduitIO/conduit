@@ -36,8 +36,12 @@
 //   - [Translator] and [PredicateTranslator] turn one SMT or predicate
 //     into processors or a condition, or refuse it with a [Refusal]. They
 //     are registered by class without the $Key/$Value suffix. [Builtin] has
-//     none yet: a translator ships with the Kafka Connect oracle output that
-//     proves it exact. Package smttest holds fixtures for tests only.
+//     Filter, RegexRouter, TopicNameMatches, HasHeaderKey and
+//     RecordIsTombstone (which refuses): a translator ships with the Kafka
+//     Connect oracle output that proves it exact
+//     (tests/migrate/smt-oracle/replay/translators_test.go fails when a chain
+//     translates without its diff). Package smttest holds fixtures for tests
+//     only.
 //   - [Chain] is what a translator reads: chain side, schema mode, record
 //     shapes and whether each side's converter carries a schema (both from
 //     the effective converter, connector over worker), plugin [Capability]
@@ -88,7 +92,30 @@
 //     condition, once per distinct condition, so no widened schema is
 //     registered under the source's subject.
 //   - Topic: the topic expression is evaluated against the final record, so
-//     an SMT whose topic reads what a later SMT writes is refused.
+//     an SMT whose topic reads what a later SMT writes is refused. It is
+//     defined only where the connector pins it: the Kafka source's
+//     opencdc.collection on a sink chain, <topic.prefix>.<schema>.<table> on
+//     a Debezium Postgres chain whose table.include.list is in one schema
+//     and whose topic.delimiter and naming strategy are the default. Elsewhere
+//     (MirrorMaker, an unknown prefix) every SMT that reads or writes it is
+//     refused with the reason ([Env].TopicUndefined). A RegexRouter needs a
+//     destination with a topic setting (the Kafka destination); the S3
+//     destination has none.
+//   - Predicates are translated per user: TopicNameMatches reads the topic at
+//     the position of the transform that names it, so one predicate named
+//     before and after a RegexRouter becomes two conditions.
+//   - Topic guard: a Debezium Postgres record of a table outside
+//     table.include.list carries <schema>.<table> in opencdc.collection, not
+//     the bare name the topic template prefixes (postgres connector v0.24.1,
+//     a publication wider than tables, or a table renamed while running). A
+//     chain whose translators read the topic starts with an error processor
+//     on such a record ([Env].TopicGuard), so it fails instead of reaching a
+//     topic Kafka Connect never wrote it to.
+//   - Regex: a pattern is translated only when every construct means the same
+//     in Java and RE2 over Kafka topic names (regex.go), a replacement only
+//     when Java's group-reference rules map exactly; anything else is refused
+//     with the construct named, never guessed. Fuzz targets (FuzzTranslatePattern,
+//     FuzzTranslateReplacement) check both against independent references.
 //   - Determinism: output depends only on the keys and values, in
 //     transforms= order; permuting input keys changes nothing, and renaming
 //     aliases changes only the processor IDs (smt-<alias>).

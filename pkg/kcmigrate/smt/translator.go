@@ -144,12 +144,24 @@ type Registry struct {
 	AssumeSupported bool
 }
 
-// Builtin returns the translators this version ships. It has none yet: a
-// translator is added together with the Kafka Connect oracle output that
-// proves it exact (design, "Tests"), so until then every SMT class is
-// refused with its reason from the smt data.
+// Builtin returns the translators this version ships: Filter, the
+// predicates and RegexRouter (design B4a). A translator is added together
+// with the Kafka Connect oracle output that proves it exact (design, "Tests";
+// tests/migrate/smt-oracle/replay/translators_test.go refuses to let a class
+// be translated without its diff), so every other SMT class is refused with
+// its reason from the smt data. Builtin never sets AssumeSupported.
 func Builtin() *Registry {
-	return &Registry{Transforms: map[string]Translator{}, Predicates: map[string]PredicateTranslator{}}
+	return &Registry{
+		Transforms: map[string]Translator{
+			classFilter:      translateFilter,
+			classRegexRouter: translateRegexRouter,
+		},
+		Predicates: map[string]PredicateTranslator{
+			classTopicNameMatches:  translateTopicNameMatches,
+			classHasHeaderKey:      translateHasHeaderKey,
+			classRecordIsTombstone: translateRecordIsTombstone,
+		},
+	}
 }
 
 // Side is the part of a record an SMT operates on, from its class suffix.
@@ -263,6 +275,7 @@ type Chain struct {
 	topic     string
 	known     bool
 	unwrapped bool
+	topicRead bool // a translator asked for the topic: Env.TopicGuard applies
 }
 
 // Scope is rules.ScopeSource or rules.ScopeSink: whether the chain runs in
@@ -327,7 +340,28 @@ func (c *Chain) Capability(role string) Capability {
 // pipeline (without the braces), and false when the connector rules left it
 // unset or it cannot be read as one pipeline. A translator that reads the
 // topic must refuse when it is unknown.
-func (c *Chain) Topic() (string, bool) { return c.topic, c.known }
+func (c *Chain) Topic() (string, bool) {
+	c.topicRead = true
+	return c.topic, c.known
+}
+
+// TopicRefusal is the refusal of an SMT that reads or writes the topic when
+// Topic reports it unknown: Env.TopicUndefined says why.
+func (c *Chain) TopicRefusal() *Refusal {
+	why := c.env.TopicUndefined
+	if why == "" {
+		why = "The topic of the records this chain sees is not defined for this connector."
+	}
+	return &Refusal{
+		Code:   kcmigrate.CodeSMTUnsupported.Reason(),
+		Reason: why + " An SMT that reads or rewrites the topic cannot be translated without it.",
+		Fix:    "Keep this connector on Kafka Connect, or remove the transform if the destination's own naming is acceptable.",
+	}
+}
+
+// MirrorMetadata reports whether the Kafka source runs with
+// emitMirrorMetadata (Env.SourceMirror).
+func (c *Chain) MirrorMetadata() bool { return c.env.SourceMirror }
 
 // SetTopic replaces the topic expression for the transforms after this
 // one, as RegexRouter does. It takes effect only if the translator's result

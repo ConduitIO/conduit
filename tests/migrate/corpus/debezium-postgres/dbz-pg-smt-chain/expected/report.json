@@ -197,7 +197,7 @@
             "pointer": "/config/transforms"
           },
           "code": "kc.smt_unsupported",
-          "reason": "The transform chain is not translated, so no processor of it is written: transform unwrap: This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it; transform onlyOrders: Its predicate \"isOrders\" is not translated. This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it; transform route: The Kafka destination partitions by key only; explicit partition writing is v0.23 (per-partition ordering, invariant 4).",
+          "reason": "The transform chain is not translated, so no processor of it is written: transform unwrap: This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it; transform route: The Kafka destination partitions by key only; explicit partition writing is v0.23 (per-partition ordering, invariant 4).",
           "fix": "Make every transform of the chain translatable (see the entries of each), or keep this connector on Kafka Connect. With --accept-gaps the pipeline runs without any of the chain's transforms.",
           "blocking": true
         },
@@ -233,8 +233,8 @@
             "pointer": "/config/transforms.onlyOrders.type"
           },
           "code": "kc.smt_unsupported",
-          "reason": "Part of the transform onlyOrders (org.apache.kafka.connect.transforms.Filter), which is not translated. Its predicate \"isOrders\" is not translated. This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it.",
-          "fix": "Keep this connector on Kafka Connect until a migrate release translates it (SMT compatibility pack, #2960), or replace it by hand with the equivalent processor and remove it from the Kafka Connect config.",
+          "reason": "The transform onlyOrders could be translated on its own, but the transform unwrap, route in the same chain is not, and a partial chain would hand the later transforms different records than Kafka Connect does, so no processor of the chain is written.",
+          "fix": "Make every transform of the chain translatable (see the entries of each), or keep this connector on Kafka Connect. With --accept-gaps the pipeline runs without any of the chain's transforms.",
           "blocking": true
         },
         {
@@ -245,8 +245,8 @@
             "pointer": "/config/transforms.onlyOrders.predicate"
           },
           "code": "kc.smt_unsupported",
-          "reason": "Its predicate \"isOrders\" is not translated. This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it.",
-          "fix": "Keep this connector on Kafka Connect until a migrate release translates it (SMT compatibility pack, #2960), or replace it by hand with the equivalent processor and remove it from the Kafka Connect config.",
+          "reason": "The transform onlyOrders could be translated on its own, but the transform unwrap, route in the same chain is not, and a partial chain would hand the later transforms different records than Kafka Connect does, so no processor of the chain is written.",
+          "fix": "Make every transform of the chain translatable (see the entries of each), or keep this connector on Kafka Connect. With --accept-gaps the pipeline runs without any of the chain's transforms.",
           "blocking": true
         },
         {
@@ -257,8 +257,8 @@
             "pointer": "/config/transforms.onlyOrders.negate"
           },
           "code": "kc.smt_unsupported",
-          "reason": "Part of the transform onlyOrders (org.apache.kafka.connect.transforms.Filter), which is not translated. Its predicate \"isOrders\" is not translated. This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it.",
-          "fix": "Keep this connector on Kafka Connect until a migrate release translates it (SMT compatibility pack, #2960), or replace it by hand with the equivalent processor and remove it from the Kafka Connect config.",
+          "reason": "The transform onlyOrders could be translated on its own, but the transform unwrap, route in the same chain is not, and a partial chain would hand the later transforms different records than Kafka Connect does, so no processor of the chain is written.",
+          "fix": "Make every transform of the chain translatable (see the entries of each), or keep this connector on Kafka Connect. With --accept-gaps the pipeline runs without any of the chain's transforms.",
           "blocking": true
         },
         {
@@ -327,8 +327,8 @@
             "pointer": "/config/predicates.isOrders.type"
           },
           "code": "kc.smt_unsupported",
-          "reason": "This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it.",
-          "fix": "Keep this connector on Kafka Connect until a migrate release translates it (SMT compatibility pack, #2960), or replace it by hand with the equivalent processor and remove it from the Kafka Connect config.",
+          "reason": "The predicate is used by onlyOrders, whose chain is not translated.",
+          "fix": "Make every transform of the chain translatable (see the entries of each), or keep this connector on Kafka Connect. With --accept-gaps the pipeline runs without any of the chain's transforms.",
           "blocking": true
         },
         {
@@ -339,8 +339,8 @@
             "pointer": "/config/predicates.isOrders.pattern"
           },
           "code": "kc.smt_unsupported",
-          "reason": "Part of the predicate isOrders, which is not translated. This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it.",
-          "fix": "Keep this connector on Kafka Connect until a migrate release translates it (SMT compatibility pack, #2960), or replace it by hand with the equivalent processor and remove it from the Kafka Connect config.",
+          "reason": "The predicate is used by onlyOrders, whose chain is not translated.",
+          "fix": "Make every transform of the chain translatable (see the entries of each), or keep this connector on Kafka Connect. With --accept-gaps the pipeline runs without any of the chain's transforms.",
           "blocking": true
         },
         {

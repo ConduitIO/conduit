@@ -680,6 +680,16 @@ var pgURLParts = []string{partHost, partPort, partUser, partPassword, "dbname", 
 // parameter, which pgx sends to the server as the session's search_path.
 const pgURLSearchPath = "search_path"
 
+// PostgresSchema returns the one schema every table of the source's tables
+// setting is in, which pgTables wrote to the connection's search_path, and
+// false when no translated table.include.list set it. The SMT pass needs it
+// to name a record's Kafka Connect topic, <topic.prefix>.<schema>.<table>
+// (design, "Topic expression"): the records carry the bare table name only.
+func (p *Plan) PostgresSchema() (string, bool) {
+	s, ok := p.pgURL[pgURLSearchPath]
+	return s, ok && s != ""
+}
+
 // isPGURLPart reports whether name is a connection string part.
 func isPGURLPart(name string) bool { return slices.Contains(pgURLParts, name) }
 

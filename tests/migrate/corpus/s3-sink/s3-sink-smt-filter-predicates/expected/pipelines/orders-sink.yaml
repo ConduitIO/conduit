@@ -1,0 +1,29 @@
+version: "2.2"
+pipelines:
+  - id: orders-sink
+    status: stopped
+    description: Migrated from Kafka Connect connector "orders-sink" (io.confluent.connect.s3.S3SinkConnector) by conduit <VERSION>; report sha256:<REPORT_SHA256>
+    connectors:
+      - id: source
+        type: source
+        plugin: builtin:kafka
+        settings:
+          groupID: connect-orders-sink
+          readFromBeginning: "true"
+          servers: ${KC_ORDERS_SINK_SOURCE_SERVERS}
+          topics: orders,audit-events
+      - id: destination
+        type: destination
+        plugin: builtin:s3
+        settings:
+          aws.bucket: example-bucket
+          aws.region: us-east-1
+          format: ${KC_ORDERS_SINK_DESTINATION_FORMAT}
+          sdk.batch.size: "100"
+        processors:
+          - id: smt-dropAudit
+            plugin: filter
+            condition: '{{ regexMatch `^(?:audit-.*)$` (index .Metadata "opencdc.collection") }}'
+          - id: smt-keepTenant
+            plugin: filter
+            condition: '{{ not (or (contains (print "{" (toJson "kafka.header.tenant") ":") (toJson .Metadata)) (contains (print "," (toJson "kafka.header.tenant") ":") (toJson .Metadata))) }}'

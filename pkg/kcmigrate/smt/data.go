@@ -59,7 +59,7 @@ type Capability struct {
 //
 // Known and not yet claimed, for the translator PRs (checked in the
 // connector sources at the go.mod versions):
-//   - builtin:kafka source v0.17.0 writes header N as metadata
+//   - builtin:kafka source v0.18.0 writes header N as metadata
 //     kafka.header.N (the last value wins) and the value as
 //     opencdc.RawData(value): a null Kafka value is RawData(nil) and an
 //     empty one RawData{}, which differ only in the nil-ness of the slice,
@@ -84,7 +84,7 @@ type Capability struct {
 //     template, which no SMT of a chain changes yet.
 var capabilities = []Capability{
 	{Plugin: "mysql", Role: roleSource},
-	{Plugin: "builtin:kafka", Role: roleSource},
+	{Plugin: "builtin:kafka", Role: roleSource, HeaderPrefix: kafkaHeaderPrefix},
 	{Plugin: "builtin:kafka", Role: roleDestination, TopicSetting: "topic"},
 	{Plugin: "builtin:postgres", Role: roleSource},
 	{Plugin: "builtin:s3", Role: roleDestination},
@@ -93,6 +93,14 @@ var capabilities = []Capability{
 const (
 	roleSource      = "source"
 	roleDestination = "destination"
+
+	// kafkaHeaderPrefix is the metadata key prefix under which the Kafka
+	// source writes a record's headers outside mirror mode: header N becomes
+	// metadata kafka.header.<name> (source.go at v0.18.0:
+	// metadata[MetadataKafkaHeaderPrefix+h.Key] = string(h.Value)), the last
+	// value of a repeated name winning, and a null value written as "".
+	// TestCapabilities_KafkaHeaderPrefix pins it to the connector's constant.
+	kafkaHeaderPrefix = "kafka.header."
 )
 
 // refusalGroup gives classes without a translator in this version their
@@ -111,16 +119,11 @@ var refusalGroups = []refusalGroup{
 		},
 		classes: []string{
 			"org.apache.kafka.connect.transforms.ExtractField",
-			"org.apache.kafka.connect.transforms.Filter",
 			"org.apache.kafka.connect.transforms.Flatten",
 			"org.apache.kafka.connect.transforms.HoistField",
 			"org.apache.kafka.connect.transforms.InsertField",
-			"org.apache.kafka.connect.transforms.RegexRouter",
 			"org.apache.kafka.connect.transforms.ReplaceField",
 			"org.apache.kafka.connect.transforms.ValueToKey",
-			"org.apache.kafka.connect.transforms.predicates.HasHeaderKey",
-			"org.apache.kafka.connect.transforms.predicates.RecordIsTombstone",
-			"org.apache.kafka.connect.transforms.predicates.TopicNameMatches",
 			"io.debezium.transforms.ExtractNewRecordState",
 		},
 	},
