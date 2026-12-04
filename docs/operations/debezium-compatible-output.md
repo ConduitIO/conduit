@@ -148,25 +148,106 @@ Until the Postgres and Kafka releases are in Conduit's `go.mod`, a pipeline that
 
 ## Logical decoding messages fail closed
 
+> **Warning: the database's disk can fill.** While the pipeline is `Recovering` on this error, the replication slot holds
+> back WAL on the **database server**: nothing past the message is acknowledged, so Postgres keeps every WAL segment from
+> the slot's `restart_lsn` on, for as long as the loop lasts. Act on it the same day, and watch it on the database:
+>
+> ```sql
+> SELECT slot_name, active,
+>        pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)) AS retained_wal
+> FROM pg_replication_slots;
+> ```
+>
+> `retained_wal` for the pipeline's slot (`logrepl.slotName`) grows while the pipeline loops, and `active` flips between
+> `t` and `f` on each retry. Alert on it, and on free disk where the database's `pg_wal` lives.
+
 Debezium writes every `pg_logical_emit_message` message to `<prefix>.message`. The source of this version cannot, so in
-Debezium mode it does not run past one: it fails with `debezium.logical_message_unsupported`, and nothing at or after
-the message is acknowledged.
+Debezium mode it does not run past one: it fails with `debezium.logical_message_unsupported`, which names the message
+prefix and its LSN, and nothing at or after the message is acknowledged.
 
 What the pipeline does next: the engine treats the error as recoverable, so the pipeline does **not** stop. It goes to
 `Recovering`, restarts, reads the same message from the WAL and fails again, with backoff, until you change the
 configuration. (Degrading it instead needs the code on the engine's fatal list; that is not done, and this page
-describes today.) Nothing is lost while it loops: the message and everything after it stay in the WAL, and the slot
-holds the WAL back, so a long loop grows the WAL on the database server.
+describes today.) No change is lost while it loops: the message and everything after it stay in the WAL.
 
-| Symptom | Diagnosis | Remediation |
-| --- | --- | --- |
-| The pipeline is `Recovering` and its error names `debezium.logical_message_unsupported`, a message prefix and an LSN. | A session or application called `pg_logical_emit_message`. The message is already in the WAL, so restarting does not help, and neither does stopping new messages. The connector's own slot identity beacons (prefix `conduit.postgres.slot_identity`) are never refused. | Decide whether anything reads `<prefix>.message`. If nothing does: set `debezium.skipLogicalMessages: "true"` on the source connector, then restart the pipeline. The source reads the message again, skips it, and goes on with the changes after it. If something does, keep the pipeline as it is and keep Debezium for those consumers until the messages are supported. |
+| Symptom | Diagnosis |
+| --- | --- |
+| `conduit pipelines list` shows `recovering`; `conduit pipelines describe <id>` has an error naming `debezium.logical_message_unsupported`, a prefix and an LSN. `retained_wal` grows. | A session or application called `pg_logical_emit_message`. The message is already in the WAL, so restarting alone does not help, and neither does stopping new messages. The connector's own slot identity beacons (prefix `conduit.postgres.slot_identity`) are never refused. |
 
-What the opt-in does to the message: it is **lost**. Each skipped message is logged at warn level with its prefix, LSN and
-a running `skipped_total`, and is written nowhere, not to `<prefix>.message` and not to a dead-letter queue. The setting
-stays on until you remove it, so later messages are skipped the same way; remove it to have them refused again. Before
-Postgres 14 the server sends no messages to pgoutput, so none is refused and Debezium would not see them either.
-Support for the messages themselves comes in a later release.
+**Decide first.** If anything reads `<prefix>.message`, do not continue: keep Debezium for those consumers until the
+messages are supported. If nothing does, set `debezium.skipLogicalMessages: "true"` on the source connector and restart
+the pipeline, as below. The source then reads the message again, skips it, and goes on with the changes after it.
+
+What the opt-in does to the message: it is **lost**. Each skipped message is logged at warn level with its prefix, LSN
+and a running `skipped_total`, and is written nowhere, not to `<prefix>.message` and not to a dead-letter queue. The
+setting stays on until you remove it, so later messages are skipped the same way; remove it, using the same steps, to
+have them refused again. Before Postgres 14 the server sends no messages to pgoutput, so none is refused and Debezium
+would not see them either. Support for the messages themselves comes in a later release.
+
+The steps differ by how the pipeline was created. Both sequences below were run against a real Conduit build, Postgres
+and Kafka (the commands are in the pull request that added this page).
+
+### The pipeline is provisioned from a YAML file (`--pipelines.path`)
+
+A file-provisioned pipeline cannot be changed through the API (it is read-only there), and Conduit does not watch the
+file in a normal run. The change takes effect when Conduit starts:
+
+1. Add the setting to the source connector's `settings` in the YAML:
+
+   ```yaml
+   settings:
+     # ... the existing settings ...
+     debezium.skipLogicalMessages: "true"
+   ```
+
+2. Stop the Conduit process (SIGTERM; it exited in about 2 seconds with the pipeline `Recovering`) and start it again
+   with the same flags:
+
+   ```sh
+   kill <conduit-pid>
+   conduit run --pipelines.path ./pipelines   # plus the flags you started it with
+   ```
+
+   On start it logs `pipeline configs provisioned`, the pipeline goes to `running`, the source logs
+   `debezium.skipLogicalMessages is on: skipping a logical decoding message`, and the changes after the message are
+   delivered.
+
+Do not use `conduit pipelines apply` for this. It refuses to touch a running pipeline unless
+`--api.allow-live-restart-apply` is set, and the plan it printed for this file deleted and recreated the connectors
+instead of updating the source. `conduit run --dev` (the hot-reload watcher) would pick the file edit up, but it is a
+development mode and was not run for this page.
+
+### The pipeline was created through the API
+
+An API-created connector can only be changed while its pipeline is stopped, and a `Recovering` pipeline counts as running
+(`pipeline.running`). A graceful `stop` works on a `Recovering` pipeline; `--force` was not needed.
+
+1. Stop the pipeline:
+
+   ```sh
+   conduit pipelines stop <pipeline-id> --api.grpc.address <host:port>
+   ```
+
+2. Update the source connector. The update **replaces the whole connector config**, so send every setting, and send
+   `plugin` too: leaving `plugin` out sets it to the empty string and the connector can no longer be updated or
+   started. The API shows every setting value as `***` in a `GET`, and refuses `***` in an update that changes anything
+   else, so send the real values (the connection URL included):
+
+   ```sh
+   curl -X PUT -H 'Content-Type: application/json' http://<host>:<http-port>/v1/connectors/<source-connector-id> -d '{
+     "plugin": "builtin:postgres",
+     "config": {"name": "<name>", "settings": {
+       "url": "<real connection URL>", "tables": "...", "cdcMode": "logrepl", "...": "... every existing setting ...",
+       "debezium.skipLogicalMessages": "true"}}}'
+   ```
+
+3. Start the pipeline:
+
+   ```sh
+   conduit pipelines start <pipeline-id> --api.grpc.address <host:port>
+   ```
+
+The pipeline goes to `running`, the source logs the skipped message, and the changes after it are delivered.
 
 ## Differences from Debezium that apply today
 
