@@ -21,8 +21,8 @@ acceptance suite v2 against the real system in CI, a fix PR per gap class with a
 (the catalogue below, one named test per case), a kill -9 chaos test, a benchi baseline, and docs. The two templates
 ship last. Snowflake's `hamba/avro` import is replaced in the SDK-migration PR.
 
-Estimate: **36.6 to 44.5 agent-days** for everything (Snowflake 20.4 to 24.5, ClickHouse 14.6 to 18.0, this document
-1.6 to 2.0). Reviewed estimates are in _Effort estimate_.
+Estimate: **26.6 to 34.5 agent-days** for everything (Snowflake 14.9 to 19.0, ClickHouse 10.6 to 14.0, this document
+1.1 to 1.5). The build days are the fresh-context reviewer's re-derivation, which I adopt (see _Effort estimate_). Reviewed estimates are in _Effort estimate_.
 
 Nothing in this document was run against a live Snowflake account or a live ClickHouse server. Docker is hung and disk is
 tight, and no Snowflake account exists. Every connector behavior below is "by reading the code at the SHA above"; every
@@ -80,6 +80,13 @@ audit tables say "by reading" and every row names the test that will confirm or 
 
 ## The gaps (read from the code)
 
+Line references below were confirmed by a fresh-context review against the cited SHAs: SD-1 `csv.go:174`, `writer.go:143`;
+SD-2 `csv.go:382`; SD-4 `csv.go:370,382`, `writer.go:626`; SD-6 `csv.go:269-270`; SD-7 `csv.go:458,479`; SD-10 `writer.go:614`
+(`CREATE OR REPLACE STAGE`), `writer.go:119` (`DROP STAGE`); SS-1 `repository/snowflake.go:296-298,307,312`; CD-1
+`destination/writer/writer.go:114-117,190-193` and `destination/destination.go:131-151`; CD-2 `writer.go:36-37` (`updateFmt`,
+`deleteFmt`, no `mutations_sync` anywhere); CD-4 `writer.go:257`; acceptance skips `acceptance_test.go:103-105` and
+`.github/workflows/build.yml:25-29` (Snowflake), `acceptance_test.go:94-96` (ClickHouse).
+
 Severity: **LOSS** = a record is acked and not delivered, or delivered as different data, with no error. **LOUD** = the
 pipeline stops with an error and no loss (not a data-integrity gap, but an operability one). Each LOSS row is a
 regression test in the fix PR.
@@ -92,7 +99,7 @@ regression test in the fix PR.
 | SD-2 | **Nested values written with Go formatting.** `getColumnValue` default branch is `fmt.Sprint(data[c])`; maps and slices are typed `VARCHAR` (`default:` in the type switch). `{"a":1}` is stored as `map[a:1]`, `[1,2]` as `[1 2]`, `[]byte` as `[104 105]`. Same bug class as Redis #205. | LOSS (silent corruption) |
 | SD-3 | **Avro decimal becomes FLOAT; avro bytes become VARCHAR.** `mapAvroToSnowflake` (`csv.go`) maps `avro.Decimal` to `FLOAT` and `avro.Bytes` to `VARCHAR`. Decimals lose precision above 15-17 digits; bytes lose their meaning. | LOSS (silent coercion) |
 | SD-4 | **Empty string becomes NULL.** Rows are staged as CSV and read with a `FILE_FORMAT` created with `FIELD_OPTIONALLY_ENCLOSED_BY='"'` and no `EMPTY_FIELD_AS_NULL = FALSE` (`initFormats`). Snowflake's documented default for `EMPTY_FIELD_AS_NULL` is `TRUE` ([CREATE FILE FORMAT](https://docs.snowflake.com/en/sql-reference/sql/create-file-format), TYPE = CSV). Whether the same default applies when querying a staged file in `MERGE ... USING (SELECT $1 ... FROM @stage/file (FILE_FORMAT => ...))` is UNVERIFIED. The connector also cannot distinguish `null` from `""` on the way in (both are the empty CSV field). | LOSS (probable; test decides) |
-| SD-5 | **Timestamps are staged as epoch microsecond integers** (`getColumnValue`: `fmt.Sprint(t.UTC().UnixMicro())`) and parsed by Snowflake's `TIMESTAMP_INPUT_FORMAT`. Snowflake interprets an integer timestamp as seconds, milliseconds, microseconds or nanoseconds by magnitude, so values near the epoch can be read at the wrong unit. UNVERIFIED (I could not fetch the section of the date/time input documentation that states the thresholds); the test writes 1960, 1970-01-02, 2024 and year 9999. | LOSS (suspected) |
+| SD-5 | **Timestamps are staged as epoch microsecond integers** (`getColumnValue`: `fmt.Sprint(t.UTC().UnixMicro())`) and parsed by Snowflake's `TIMESTAMP_INPUT_FORMAT`. Snowflake interprets an integer timestamp as seconds, milliseconds, microseconds or nanoseconds by magnitude, so values near the epoch can be read at the wrong unit. UNVERIFIED (I could not fetch the section of the date/time input documentation that states the thresholds); the test writes 1960, 1970-01-02, 2024 and year 9999. The same path also parses `opencdc.readAt` with `time.UnixMicro` (`csv.go:263-267`), but `Metadata.SetReadAt` stores `UnixNano` (`conduit-commons` `opencdc/metadata.go:168-169`), so `created_at`/`updated_at` carry a wrongly scaled value; the test asserts those columns too. | LOSS (suspected) |
 | SD-6 | **A key field missing from the record key collapses the batch.** `key := fmt.Sprint(k[primaryKey])` (`MakeCSVBytes`): a missing key yields `<nil>`, all records with it dedup into one row. With a `VARCHAR` key column the load succeeds with one row. Composite keys are worse: only the single configured `primaryKey` column deduplicates, so two records that differ only in the second key column merge into one. The error check on `extractKey` comes after the use of `k`. | LOSS (conditional on a `VARCHAR` key or composite key) |
 | SD-7 | **Raw payloads decode into the wrong variable.** `extractPayload` unmarshals `RawData` into `&payload` (the `opencdc.Change` argument) and returns the still-empty `data` map; `extractKey` does the same into `&key`. A raw JSON payload therefore yields a row of NULLs when the columns come from Avro metadata (`postgres.avro.schema`) and a loud error otherwise (empty schema, no key column). | LOSS (when Avro metadata is present) / LOUD |
 | SD-8 | **`DELETE` is a soft delete that also inserts.** The delete branch of the second `MERGE` is `UPDATE SET <prefix>_deleted_at, <prefix>_operation` and, when the key does not exist, `INSERT` a row of NULLs with only the key and the delete markers (`WHEN NOT MATCHED AND ... = 'delete' THEN INSERT`). The row is never removed. This is a defensible CDC-history design, but a user who expects `DELETE` to remove the row gets stale rows, and consumers have to filter. It must be an explicit mode, not the only behavior. | Semantic (decision 3) |
@@ -221,18 +228,47 @@ which the connector can check at Open, and it makes inserts idempotent for free.
    engine cannot take them is `CLICKHOUSE_ENGINE_UNSUPPORTED_OP`, not a warning. `write.mode`: `mutation` (plain MergeTree;
    `mutations_sync = 2` on the statement so the ack follows application; a failed mutation surfaces as the statement's
    error) or `versioned` (ReplacingMergeTree with a version and `is_deleted` column, verified at Open; updates and deletes
-   are inserts). Inserts are batched per `Write` into one `INSERT ... VALUES` batch via the driver's batch API with an
-   `insert_deduplication_token` derived from the batch's first and last position, which makes a redelivered identical batch
-   a no-op where ClickHouse honors it; for tables where it does not (non-replicated without
-   `non_replicated_deduplication_window`), `write.mode: versioned` is required for exactly-once-effect, and `plain` mode
-   documents duplicates as the delivery contract (see _Delivery semantics_). Numbers are never routed through `float64`
-   (decode with `UseNumber` and convert per column type; a value that cannot fit the column is
-   `CLICKHOUSE_VALUE_UNSUPPORTED`). `DateTime64(n)` keeps its fractional digits to `n`; strings are converted to UTC.
-   `clickhouse.table` metadata is honored only when it equals the configured table or an allow-list entry, and column
-   types are loaded per table. Tier 1.
-3. **Source fixes (C3).** Ordering column must be unique or a `(ordering, key...)` tuple is used for the cursor
-   (`WHERE (ordering, key) > (last_ordering, last_key)`), so ties cannot skip; position stores typed values with a type tag
-   and a version; the mode is renamed in docs and spec to "append-only tail". Result sets are closed. Tier 1.
+   are inserts).
+
+   **Ordering within a key is preserved (invariant 4).** The batch is processed in order. Only a *run of consecutive
+   inserts* is sent as one batched `INSERT`; that run is flushed (and its result awaited) before the next update or delete
+   is issued, and a mutation is awaited before the next run starts. Records for one key therefore reach ClickHouse in
+   arrival order whatever the batching. (Batching across a mutation would put, for example, `create k, update k, delete k,
+   create k` in the wrong final state.) A property test (`pgregory.net/rapid`) generates random operation sequences over a
+   small key space, splits them into random batches, runs them against a real ClickHouse and compares the final table with an
+   in-memory model; it is the gate for this PR.
+
+   **What `versioned` mode stores in the version column.** Not the record's position (opaque bytes, no order across sources
+   or restarts) and not `opencdc.readAt` (the SDK re-stamps it with `time.Now()` every time a record is read, so a record
+   re-read after a restart gets a newer value than the original: `conduit-connector-sdk@v0.18.1/source.go:531,553,576,599`).
+   The version is **a source-provided order that is monotonic per key and identical on every re-read of the same change**,
+   named in config as `version.from: metadata:<key>` (for example a log sequence number or binlog coordinate the source
+   writes into record metadata) or `version.from: payload:<column>` (a column the application keeps monotonic per key, such as
+   a row version). It is converted to `UInt64` (or `DateTime64` for an event-time column) exactly, never through `float64`. A
+   delete takes its version from the delete record's own order value, which a CDC source assigns to the delete event, so a
+   delete outranks the last upsert of its key. A redelivered record carries the same version and collapses at merge; a
+   re-snapshot after a restart carries order values at or below the current rows, so it cannot overwrite newer rows. If
+   `version.from` is not set, or a record lacks the value, `versioned` mode refuses with `CLICKHOUSE_VERSION_UNDEFINED`; there is
+   no wall-clock fallback. Whether the Postgres, MySQL and other connectors write a usable order value into metadata is
+   UNVERIFIED and is a prerequisite check in C2 (the template pairs `kafka-clickhouse`, whose source is Kafka: there the Kafka
+   offset is per partition and not an order across partitions, so Kafka-sourced `versioned` pipelines must use a payload
+   column or stay in `mutation`/`plain`). Numbers are never routed through `float64` (decode with `UseNumber` and convert per
+   column type; a value that cannot fit the column is `CLICKHOUSE_VALUE_UNSUPPORTED`). `DateTime64(n)` keeps its fractional
+   digits to `n`; strings are converted to UTC. `clickhouse.table` metadata is honored only when it equals the configured
+   table or an allow-list entry, and column types are loaded per table. There is **no `insert_deduplication_token`**: a token
+   derived from a batch's first and last position cannot work, because batch boundaries change after a restart, so a redelivered
+   batch is a different block; `plain` mode states duplicates as its contract. Tier 1.
+3. **Source fixes (C3).** The source **refuses to start** unless the table's ordering column is declared with
+   `ordering.guarantee: insert-monotonic` (no default; absent is `CLICKHOUSE_SOURCE_ORDERING_UNDECLARED` at Open). The
+   declaration is the stated contract that every new row has an ordering value strictly greater than all rows already
+   visible, which a polling cursor needs and which ClickHouse cannot enforce or verify. The connector checks what it can
+   check at Open (the column exists, is not `Nullable`, and is the leading column of the sorting key or a documented
+   exception) and says in the README that a wrong declaration is the user's. No detector is claimed to catch a violation: a
+   `count() WHERE ordering <= cursor` comparison can be masked by concurrent deletes, TTL or ReplacingMergeTree merges, so it
+   exists only as a warning counter and is never relied on. Ties are removed by a `(ordering, key)` tuple cursor
+   (`WHERE (ordering, key) > (last_ordering, last_key)`). Position stores typed values with a type tag and a version. The mode
+   is renamed in docs and spec to "append-only tail". Result sets are closed. For sources that cannot give the guarantee the
+   answer is not this connector. Tier 1.
 4. **Verification (C4).** Acceptance v2, the external-state suite, kill -9 chaos, upgrade test. Tier 1.
 5. **Template, benchi, docs (C5).** `kafka-clickhouse` template with its e2e, benchi baseline, README, registry. Tier 2.
 
@@ -249,8 +285,10 @@ which the connector can check at Open, and it makes inserts idempotent for free.
   kept, with the missing-key hole (SD-6) closed.
 - **Delete.** `soft` or `hard` per `delete.mode`; see SD-8.
 - **Idempotency.** `MERGE` by key is idempotent for redelivery: a redelivered batch writes the same final row per key,
-  because the batch is the unacked tail and no later batch has run. `created_at`/`updated_at` columns use `opencdc.readAt`
-  from metadata, which is the same on redelivery.
+  because the batch is the unacked tail and no later batch has run. `created_at`/`updated_at` columns are written from
+  `opencdc.readAt`, which the SDK re-stamps on every read, so a replayed record writes a newer timestamp than the first
+  attempt; that is a value difference in bookkeeping columns, not in data columns, and the README says so. In-batch ordering
+  by `readAt` is replaced by arrival order, which is stable.
 - **At-least-once.** `Write` returns `len(records)` only after the `MERGE` transaction commits. A failure returns `(0, err)`;
   the whole batch is retried. No partial progress is acked.
 - **Duplicates at the destination.** None for keyed tables. For a keyless pipeline the connector refuses to start
@@ -270,10 +308,13 @@ drain sequence, which follows stream order within a drain and drain order across
   Idempotent by key (the same mutation twice yields the same state). Throughput is bounded (mutations rewrite parts); the
   mode is for low-rate corrections, which the documentation says outright ("a heavy operation not designed for frequent
   use").
-- **`versioned` mode.** Every record is an insert with a version taken from the source position order and an `is_deleted`
-  flag; readers use `FINAL` or `argMax`. Idempotent: a redelivered record has the same version and is collapsed by merge.
+- **`versioned` mode.** Every record is an insert with `version` taken from the configured source order (`version.from`, see
+  _Decision_) and an `is_deleted` flag; readers use `FINAL` or `argMax`. Idempotent: a redelivered record has the same
+  version and is collapsed by merge. Undefined order is refused.
 - **`plain` mode (insert only).** Duplicates on redelivery are the contract unless the table dedups the batch. The
   connector refuses `update`/`delete` records in this mode with `CLICKHOUSE_ENGINE_UNSUPPORTED_OP`.
+- **Ordering.** Per key, arrival order: consecutive inserts are batched, and the run is flushed and awaited before any
+  update or delete.
 - **At-least-once.** A record is acked only after its statement returns (`mutations_sync = 2` for mutations; the insert
   batch returns). `Write` returns `i` for the first failed record.
 
@@ -336,7 +377,10 @@ starts passing for another reason.
 | Table engine without mutations (`Log`, `Memory`, `Null`) with update/delete records | warn and ack, dropped (CD-1) | `CLICKHOUSE_ENGINE_UNSUPPORTED_OP` | `TestDestinationExternalState_EngineNoMutations` | yes (compose) |
 | Mutation accepted and later fails (`system.mutations` has `latest_fail_reason`) | acked, never seen (CD-2) | statement error with `mutations_sync = 2` | `TestDestinationExternalState_MutationFails` | yes |
 | Mutation queued behind a long mutation, connector killed after ack | change not applied (CD-2) | ack follows application | `TestDestinationChaos_KillAfterMutationAck` | yes |
-| Redelivery after crash: duplicate inserts | duplicates (CD-3) | per `write.mode` contract | `TestDestinationRedelivery_Plain`, `..._Versioned`, `..._Dedup` | yes |
+| Redelivery after crash: duplicate inserts | duplicates (CD-3) | per `write.mode` contract | `TestDestinationRedelivery_Plain`, `..._Versioned` | yes |
+| `versioned` mode with no `version.from`, or a record missing the value | undefined | `CLICKHOUSE_VERSION_UNDEFINED`, stop | `TestDestinationVersioned_UndefinedRefused` | yes |
+| `versioned`: re-snapshot or re-read after a restart carries older or re-stamped values | n/a today | an older order value cannot overwrite a newer row; `readAt` is never used | `TestDestinationVersioned_ReSnapshotAfterRestart` | yes |
+| Insert batched across an update or delete of the same key | n/a today (per-record) | runs flushed before mutations; final state equals the model | `TestDestinationOrdering_RandomOpsMatchModel` | yes |
 | Table dropped and recreated while running | `INSERT` fails (loud); cached `columnTypes` stale if recreated with new types | refresh `DESCRIBE` on error; `CLICKHOUSE_SCHEMA_DRIFT` | `TestDestinationExternalState_TableRecreated` | yes |
 | Column type changed (`ALTER ... MODIFY COLUMN`) | `columnTypes` cached at Open: conversions use old types (CD-5) | re-describe on drift | `TestDestinationExternalState_ColumnModified` | yes |
 | Column added/dropped | INSERT of unknown column fails (loud) | drift error | `TestDestinationExternalState_ColumnAdded` | yes |
@@ -347,7 +391,7 @@ starts passing for another reason.
 | Large int / decimal / `DateTime64` / tz string | rounded or shifted (CD-4, CD-5) | exact or error | `TestDestinationValues_*` | yes |
 | `clickhouse.table` metadata names another table | wrong conversions (CD-6) | refused unless allow-listed | `TestDestinationExternalState_MetadataTable` | yes |
 | Source: ordering ties at a batch boundary | skipped (CS-1) | tuple cursor | `TestSourceResume_TiedOrdering` | yes |
-| Source: row inserted below the cursor | never read (CS-1) | documented as inherent; `ordering` guidance; coded warning is not acceptable, so the mode is "append-only tail with monotonic ordering" and a check at each poll compares `min(ordering)` of new rows to the cursor via `count() WHERE ordering <= cursor` growth and raises `CLICKHOUSE_SOURCE_LATE_ROW` | `TestSourceExternalState_LateRow` | yes |
+| Source: row inserted below the cursor (late insert, replica lag, same-second `DateTime`) | never read (CS-1); no detector can see it soundly (deletes, TTL and merges mask a count-based check) | source refuses to start without `ordering.guarantee: insert-monotonic`; a violation is the declarer's, stated in the README; warning counter only | `TestSourceExternalState_OrderingUndeclaredRefused`, `TestSourceExternalState_LateRowNotClaimedDetected` (asserts the counter is advisory and the row is still skipped, so the limitation stays visible) | yes |
 | Source: table truncated or recreated | cursor ahead of data; new rows below it are skipped | `CLICKHOUSE_SOURCE_REWOUND` (max(ordering) below cursor) | `TestSourceExternalState_TableTruncated` | yes |
 | Source: large int / `DateTime64` position round trip | precision loss (CS-2) | typed position | `TestSourcePosition_TypedRoundTrip` | yes |
 
@@ -402,7 +446,8 @@ Per connector, in its repo:
    the stated reason.
 3. **Property tests** (`pgregory.net/rapid`): position round-trip (Snowflake sequence, ClickHouse typed tuple), record to
    CSV/row round-trip for every supported type (no value changes between the record and the stored column), in-batch dedup
-   equals last-wins model.
+   equals last-wins model, and (ClickHouse destination) random create/update/delete sequences split into random batches end
+   in the same table state as an in-memory model.
 4. **Fuzz**: the CSV writer input, the position parser, the DDL-from-record path.
 5. **Chaos (`kill -9`)**: destination mid-`PUT`/`MERGE`/insert/mutation, source mid-drain/mid-poll; count loss and duplicates;
    the pass criterion is zero loss and duplicates only where the mode's contract allows.
@@ -430,7 +475,9 @@ Per connector, in its repo:
 | `gosnowflake v1.19.1` returns `NUMBER(38,x)` as float by default | not read | **UNVERIFIED** |
 | ClickHouse `Array` insert through `ArraySet` | not run | **UNVERIFIED** |
 | `iskorotkov/avro` keeps the `hamba` API surface used | `go.mod:40` shows the module; source not in the cache | **UNVERIFIED** |
-| Insert deduplication needs replicated tables or `non_replicated_deduplication_window` | [ClickHouse deduplication guide](https://clickhouse.com/docs/guides/developer/deduplication) states block dedup and the token; the non-replicated window setting name is from memory | Partly confirmed; setting name **UNVERIFIED** |
+| Insert block deduplication cannot help here | [ClickHouse deduplication guide](https://clickhouse.com/docs/guides/developer/deduplication) describes block-level dedup and `insert_deduplication_token`; batch boundaries change after a restart (reasoning), so the token is not used | Confirmed (documentation + reasoning) |
+| `opencdc.readAt` is re-stamped on every read, as `UnixNano` | read `conduit-connector-sdk@v0.18.1/source.go:531,553,576,599` and `conduit-commons@v0.13.1/opencdc/metadata.go:168-169` | Confirmed (source read) |
+| Source connectors put a usable per-key order value in metadata | not checked | **UNVERIFIED**; C2 prerequisite |
 
 ## Effort estimate
 
@@ -440,27 +487,33 @@ The two ends are shown instead of one number because the round length is the unk
 
 | PR | Repo | Scope | Tier | Build | Review (lo-hi) | Total (lo-hi) |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | conduit | This design doc | 2 | 1.50 | 0.125-0.50 | 1.63-2.00 |
-| S1 | snowflake | SDK v0.18.1, hamba swap, CI env fix, acceptance v1 on the account, coded errors, `external-state.md` | 1 | 3.00 | 0.25-1.00 | 3.25-4.00 |
-| S2 | snowflake | Destination: union schema, exact values, key handling, quoting, pinned connection | 1 | 4.00 | 0.25-1.00 | 4.25-5.00 |
-| S3 | snowflake | `delete.mode`, stage isolation, staged-file verification | 1 | 1.50 | 0.25-1.00 | 1.75-2.50 |
-| S4 | snowflake | Source: sequence position, control table, foreign-state guards, trim, position migration and upgrade test | 1 | 4.00 | 0.25-1.00 | 4.25-5.00 |
-| S5 | snowflake | Acceptance v2, external-state suite, chaos | 1 | 4.00 | 0.25-1.00 | 4.25-5.00 |
-| S6 | snowflake + conduit | benchi, docs, runbooks, registry, `mysql-snowflake` template and e2e | 2 | 2.50 | 0.125-0.50 | 2.63-3.00 |
-| C1 | clickhouse | SDK v0.18.1, compose and CI service, acceptance v1, coded errors, `external-state.md` | 1 | 2.50 | 0.25-1.00 | 2.75-3.50 |
-| C2 | clickhouse | Destination: engine check, `write.mode`, sync mutations, batching, exact values | 1 | 4.00 | 0.25-1.00 | 4.25-5.00 |
-| C3 | clickhouse | Source: tuple cursor, typed position, rewound/late-row checks | 1 | 2.00 | 0.25-1.00 | 2.25-3.00 |
-| C4 | clickhouse | Acceptance v2, external-state suite, chaos, upgrade test | 1 | 3.00 | 0.25-1.00 | 3.25-4.00 |
-| C5 | clickhouse + conduit | benchi, docs, runbooks, registry, `kafka-clickhouse` template and e2e | 2 | 2.00 | 0.125-0.50 | 2.13-2.50 |
-| | | **Total** | | **34.00** | **2.63-10.50** | **36.6-44.5** |
+| 1 | conduit | This design doc | 2 | 1.00 | 0.125-0.50 | 1.13-1.50 |
+| S1 | snowflake | SDK v0.18.1, hamba swap, CI env fix, acceptance v1 on the account, coded errors, `external-state.md` | 1 | 2.00 | 0.25-1.00 | 2.25-3.00 |
+| S2 | snowflake | Destination: union schema, exact values, key handling, quoting, pinned connection | 1 | 3.00 | 0.25-1.00 | 3.25-4.00 |
+| S3 | snowflake | `delete.mode`, stage isolation, staged-file verification | 1 | 1.00 | 0.25-1.00 | 1.25-2.00 |
+| S4 | snowflake | Source: sequence position, control table, foreign-state guards, trim, position migration and upgrade test | 1 | 3.00 | 0.25-1.00 | 3.25-4.00 |
+| S5 | snowflake | Acceptance v2, external-state suite, chaos | 1 | 3.00 | 0.25-1.00 | 3.25-4.00 |
+| S6 | snowflake + conduit | benchi, docs, runbooks, registry, `mysql-snowflake` template and e2e | 2 | 1.50 | 0.125-0.50 | 1.63-2.00 |
+| C1 | clickhouse | SDK v0.18.1, compose and CI service, acceptance v1, coded errors, `external-state.md` | 1 | 1.50 | 0.25-1.00 | 1.75-2.50 |
+| C2 | clickhouse | Destination: engine check, `write.mode`, ordered insert runs, versioned mode, sync mutations, exact values, model-based property test | 1 | 3.00 | 0.25-1.00 | 3.25-4.00 |
+| C3 | clickhouse | Source: ordering declaration, tuple cursor, typed position | 1 | 1.50 | 0.25-1.00 | 1.75-2.50 |
+| C4 | clickhouse | Acceptance v2, external-state suite, chaos, upgrade test | 1 | 2.00 | 0.25-1.00 | 2.25-3.00 |
+| C5 | clickhouse + conduit | benchi, docs, runbooks, registry, `kafka-clickhouse` template and e2e | 2 | 1.50 | 0.125-0.50 | 1.63-2.00 |
+| | | **Total** | | **24.00** | **2.63-10.50** | **26.6-34.5** |
 
-Subtotals: Snowflake (S1-S6) 20.4 to 24.5; ClickHouse (C1-C5) 14.6 to 18.0; this document 1.6 to 2.0.
+Build days are the fresh-context reviewer's re-derivation (S1 2, S2 3, S3 1, S4 3, S5 3, S6 1.5, C1 1.5, C2 3, C3 1.5, C4 2,
+C5 1.5, this document 1). I adopt them in place of my earlier 34.0: the earlier figures priced each PR as a first-of-kind
+build, while the Redis migration (#201) and fix PRs (#202-#206) show the recipe repeating, and the per-PR code in each fix
+is small next to its tests. The added scope from this revision (ordered insert runs, the version definition, the ordering
+declaration) fits inside C2 and C3 at these numbers; if the model-based property test needs more than a day, C2 grows first.
+
+Subtotals: Snowflake (S1-S6) 14.9 to 19.0; ClickHouse (C1-C5) 10.6 to 14.0; this document 1.1 to 1.5.
 
 Sequence: C1 then C2, C3 (independent), then C4, C5. S1 first, then S2, S3 and S4 (independent of each other), S5, S6. The two
-connectors run in parallel. Critical path for ClickHouse about 11 build days; for Snowflake about 14, and S5/S6 cannot start
+connectors run in parallel. Critical path for ClickHouse about 8 build days (C1, C2, C4, C5); for Snowflake about 9.5 (S1, S4, S5, S6), and S5/S6 cannot start
 before decision 1 (the account). S6's template needs MySQL GA (v0.23 plan, item 4) and is the item most likely to slip.
 The estimate assumes the account exists; without it S1 to S6 do not reach `verified` and the Snowflake total is S1-S4 only
-(13.5 build days) with no tier.
+(9.0 build days) with no tier.
 
 ## Risk tier per PR
 
