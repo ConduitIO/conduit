@@ -14,6 +14,11 @@ that has no secrets, and records a machine-readable result. A connector is liste
 and as an optional `conformance` evidence block on the registry entry. The registry **tier stays `community`**: there is
 no new tier.
 
+Two rules were added after review. **An open data-integrity gap blocks listing** whatever the test says (section 1a,
+outcome `data-integrity-open`, immediate de-listing). **The matrix runs in a separate, empty repository**
+(`ConduitIO/labs-acceptance`), never in `conduit`'s Actions context, and its results are untrusted, schema-validated
+input to the bot commit (sections 1b and 2).
+
 Measured on 2026-12-03 (primary data below): of the 61 Go connectors in labs, **32** call the v1 acceptance suite and
 **none** call v2; **53** are on an old `conduit-commons`, and the same 53 carry the archived `hamba/avro` library. The
 Go 1.26 / SDK v0.18.1 sweep is what moves a connector from v1 to v2 and off the archived library. This design runs
@@ -98,8 +103,14 @@ A connector **passes** at a pinned commit when all of these hold, recorded per r
 6. **Repeatable.** Two consecutive runs on the pinned commit agree (a flaky connector, like `nats-jetstream` today, is
    `flaky`, not `pass`). Flaky is reported separately and is not listed.
 
-Outcomes: `pass`, `fail`, `skipped` (suite skipped itself), `no-test`, `fake`, `flaky`, `needs-secrets` (not evaluable
-centrally), `build-failed`, `timeout`. **Only `pass` is listed.** Suite level: `v1` (SDK acceptance v1) or `v2`.
+7. **No open data-integrity gap.** A connector with any open data-integrity gap is **never** listed as passing, whatever
+   its test outcome. See _Integrity gate_ below. Acceptance v1 checks nothing about acks, crashes or ordering (the
+   acceptance suite v2 document's own finding), so a green suite is not evidence against a loss path.
+
+Outcomes: `data-integrity-open` (rule 7; takes precedence over every other outcome including `pass`), `pass`, `fail`,
+`skipped` (suite skipped itself), `no-test`, `fake`, `flaky`, `needs-secrets` (not evaluable centrally), `build-failed`,
+`timeout`. **Only `pass` is listed**, and `pass` is not assigned while a gap is open. Suite level: `v1` (SDK acceptance
+v1) or `v2`.
 
 The two lists are published together but must not be confused: **v1-pass** is what the roadmap item means by Community;
 **v2-pass** is the registry's Verified bar ([registry license and tier](20261008-registry-license-and-tier.md): `verified`
@@ -127,20 +138,78 @@ do not read a v1 pass as safe for production.
 A manifest PR is the only way a repository enters the matrix or its commit changes. Entries are never generated from a
 repository's own CI config at run time.
 
-### 2. Runner
+### 1a. Integrity gate (open data-loss gaps block the badge)
 
-`tools/labsaccept` (Go) plus `.github/workflows/labs-acceptance.yml`. Per connector, in a matrix job:
+A badge on a known-lossy connector is exposure by documentation, which the October rules forbid. The gate:
 
-- `permissions: contents: read`; **no secrets**; ephemeral GitHub-hosted runner; the job never runs on `pull_request_target`.
-  Fork PRs run only the manifest linter, never connector code.
-- Clone the pinned commit (verify the SHA), run `command` with `go test -json` piped to the runner, set
-  `CONDUIT_ACCEPTANCE_REPORT` for v2, and bring compose services up with a cap on time and size.
-- Parse the JSON event stream for the rules in _What passes means_, run twice, and write `result.json`:
-  `{repo, commit, suite, outcome, sdk_version, go_version, test_events, skips, report?, run_url, ran_at, runner}`.
-- Upload results as a workflow artifact; a final job merges them into `labs-acceptance.json` and the generated page.
+- **Source of truth:** `catalog/integrity-gaps.yaml` in `ConduitIO/conduit`, one entry per gap:
+  `{connector, id, class: LOSS|CORRUPTION|EXPOSURE, issue, source, status: open|fixed, fixedIn?}`. `source` is the
+  issue or audit that found it. Seed content: the 13 Snowflake and 8 ClickHouse LOSS-class gaps from the audit in
+  #3541 (each filed as an issue in the labs repository first; an audit item with no issue is an `open` entry linking
+  the audit), the `nats-jetstream` resume question, and the open `mysql` GA issues (ConduitIO, not labs, listed for the
+  same mechanism).
+- **Cross-check, so the file cannot silently lag:** the nightly also queries each labs repository's open issues carrying
+  the label `data-integrity` (to be created in each repository; label names are conventions, so the YAML is the
+  authority and the label is only a trigger to add a row) and fails the run if an open labelled issue has no row.
+- **Effect:** any `open` row for a connector sets its outcome to `data-integrity-open`. It is **not** listed, the
+  registry `conformance` block is removed, and the generated page names the row and links the issue. This happens on
+  the next run **immediately**, not after three nightlies (unlike an ordinary regression, section 5): the gap is known,
+  so there is nothing to wait out.
+- **Closing a row** needs the fix merged **and** a regression test named in the row (the October rule: every bug fix
+  ships the test that would have caught it); a human reviews the YAML change (Tier 2 PR, DeVaris-owned decision for
+  Tier 1 data-path gaps). A row cannot be closed by changing its `class` or by "documented limitation" (October rule).
+- Neither Snowflake (`needs-secrets`) nor ClickHouse (skips) is listable today; the gate is there so the first
+  clean-looking run does not list them while the #3541 gaps are open.
+
+### 1b. Trust model for results
+
+`pass` is **self-reported** by code the project does not control: `go test -json` is produced by `test2json`, which
+parses the test binary's standard output, so test code can print `--- PASS` lines. Results are display metadata, not a
+trust input (as the registry tier is), and the runner cross-checks rather than trusts:
+
+1. The runner **compiles the test binary itself** (`go test -c -trimpath`) from the pinned commit, hashes it, runs it
+   directly, and requires **exit status 0** from the process, not only `pass` events on stdout.
+2. For v2, the report's `test_binary_sha256` and `suite_source_hash` must equal the runner's own hash of the binary it
+   built and the pinned SDK's suite source hash, and `case_set_hash` must match the pinned revision.
+3. Event-stream and exit status must agree; any disagreement is `fail`, not `pass`.
+4. These checks stop an accident or a naive spoof, not a determined hostile repository (it can emit a matching report
+   from inside the binary). That is acceptable only because a listing is a display fact plus an evidence link; nothing
+   installs or trusts on it, and the registry's signing and identity rules stay the trust path. The page says
+   "reproduced by the project's runner, not independently attested".
+
+### 2. Runner and isolation
+
+**Decision: the matrix runs in a separate, empty repository, `ConduitIO/labs-acceptance`, not in `ConduitIO/conduit`.**
+Rationale: `contents: read` does not stop a job writing to the repository's Actions cache scope, which other
+workflows (for example `release.yml`) restore, and runners and artifacts of one repository share its trust boundary.
+Untrusted labs code must not execute where a cache, an artifact or a token is consumed by anything that builds a
+release. Rejected: running it per labs repository in each repository's own CI (self-attested, differing workflows, no
+pinned commit, nothing the project controls; Alternative B).
+
+- `ConduitIO/labs-acceptance` holds only the runner workflow and the pinned manifest copy. It has **no secrets, no
+  deploy keys, no environments, no packages**; `default_workflow_permissions: read`; `can_approve_pull_request_reviews:
+  false`; workflows declare `permissions: contents: read` and nothing more; **no workflow in it restores or saves a cache
+  that another repository reads, and none of its artifacts is consumed except through the pull step below**. Fork PRs
+  run only the manifest linter, never connector code, and `pull_request_target` is never used.
+- The manifest in `conduit` is the source of truth; the empty repository reads it by pinned `conduit` commit and
+  refuses to run an entry whose commit is not in the manifest at that pin.
+- Per connector, in a matrix job on an ephemeral GitHub-hosted runner: clone the pinned commit and verify the SHA, build
+  the test binary as in section 1b, run it with `go test -json` semantics, set `CONDUIT_ACCEPTANCE_REPORT` for v2, bring
+  compose services up with a cap on time and size, run twice, and write `result.json`:
+  `{repo, commit, suite, outcome, sdk_version, go_version, test_events, skips, report?, binary_sha256, image_digests,
+  run_url, ran_at}`.
+- **Publishing is a pull, and the result is untrusted input.** A job in `ConduitIO/conduit` (which holds no connector
+  code) downloads the results through the GitHub API by run id, validates every `result.json` against a strict JSON
+  Schema (size caps, enum outcomes, SHA and URL shapes, `run_url` must be a run of `ConduitIO/labs-acceptance`), merges
+  them with `catalog/integrity-gaps.yaml`, and makes the bot commit. Nothing from a result is executed or templated into
+  a shell, a workflow or Markdown without escaping. A `result.json` that fails the schema is `build-failed` for that
+  connector.
 - Cost control: compose-based connectors run nightly; the rest are `needs-secrets` and do not start a job.
 
 **Why not read each repository's own CI?** Alternative B below.
+
+`tools/labsaccept` (Go, in `conduit`) is the one codebase: the runner and classifier used by `labs-acceptance`, and
+the pull-and-validate job in `conduit`.
 
 ### 3. Cloud and secret-bound connectors
 
@@ -171,12 +240,16 @@ registry entries will be below the number of passing connectors (L11, L12).
 
 ### 5. Lifecycle and the ratchet
 
-- A connector is **de-listed** after 3 consecutive nightly runs that are not `pass` (a connector that regresses must
+- A connector is **de-listed immediately** when the integrity gate opens a row for it (section 1a), and after 3
+  consecutive nightly runs that are not `pass` for ordinary regressions (a connector that regresses must
   not keep its badge), by an automated PR that removes the `conformance` block and sets the entry to
   unlisted. The registry change is a Tier 1 PR but pre-approved in kind: DeVaris approves the _policy_ once (decision 5),
   not each removal.
 - `labs-acceptance.json` is checked by a ratchet in the same shape as the coverage ratchet: the number of listed
-  connectors may not drop without a matching manifest removal in the PR, and no connector may be marked `pass` in the
+  connectors may not drop without a matching manifest removal **or a matching `delisted:` record** in the PR. The
+  de-listing bot's PRs (ordinary regressions and `data-integrity-open`) write that record and carry the label
+  `delist-bot`; the ratchet accepts exactly those and checks that every drop has one, so automation can lower the count
+  and a hand edit cannot, and no connector may be marked `pass` in the
   committed file unless the nightly produced it (the file is only written by the workflow's bot commit).
 - Nightly, not per-PR: labs repositories are not this repository's PRs. The workflow is **not** a required check.
 
@@ -229,9 +302,15 @@ F. **Run the connectors' tests unmodified inside the registry repository.** Lost
 1. **A skipped suite reported as a pass.** The skip rule (zero skip events, expected events present) plus the v2 case-set
    check. Test: a fixture connector whose acceptance test calls `t.Skip`.
 2. **A fake counted as real.** The manifest declares `system`; the import check flags fakes. Test: a `miniredis` fixture.
-3. **Malicious or compromised labs repository.** Runs with no secrets, read-only token, ephemeral runner, pinned SHA
-   reviewed by PR. It can still exhaust the runner or reach the network: timeouts, size caps and no persistent runner
-   are the mitigation; GitHub-hosted runners do not restrict egress (UNVERIFIED for any restriction we can apply).
+3. **Malicious or compromised labs repository.** Runs in the separate empty `ConduitIO/labs-acceptance` repository: no
+   secrets, read-only token, no cache or artifact consumed elsewhere, ephemeral runner, pinned SHA reviewed by PR. It can
+   still exhaust the runner or reach the network: timeouts, size caps and no persistent runner are the mitigation;
+   GitHub-hosted runners do not restrict egress (UNVERIFIED for any restriction we can apply). Its result is untrusted
+   input to the pull job (schema-validated).
+3a. **Spoofed `pass`.** Test code can print `--- PASS`. The runner builds the binary, requires exit status 0 and, for v2,
+   matching binary and suite hashes (section 1b). A determined hostile repository can still forge a matching report;
+   the listing is display-only for that reason.
+3b. **Listed connector with a known loss path.** The integrity gate removes it on the next run (section 1a).
 4. **Flaky connector listed on a lucky run.** Two consecutive passes required; de-listing after 3 non-passes.
 5. **Pinned commit drifts from the released tag.** The registry entry's `conformance.commit` is compared with the
    release's tag commit at registry-PR time; a mismatch blocks the entry unless the later commit changed no Go or
@@ -285,6 +364,13 @@ Runbook entry under `docs/operations/`: "labs acceptance run is red or stale".
 - Manifest linter tests: unpinned commit, unreachable SHA, unknown suite, `suite: v2` on an SDK older than v0.16.0.
 - Property test (`rapid`) on the event-stream parser: for any interleaving of `run/pass/skip/fail` events, `pass` is
   produced only when the top-level test passes, no `Acceptance` test skipped, and at least the expected tests ran.
+- Integrity gate: a connector with an `open` row and a clean `pass` run is `data-integrity-open` and unlisted; closing
+  a row without a named regression test is refused; an open `data-integrity`-labelled issue with no row fails the run.
+- Trust model: a fixture test that prints `--- PASS` and exits 1 is `fail`; a fixture v2 report with a wrong binary hash
+  is `fail`; a `result.json` that violates the schema (oversized, wrong `run_url` origin) is rejected by the pull job.
+- Isolation: a workflow-lint test over `ConduitIO/labs-acceptance` asserts no `secrets.` reference, no `cache` action, no
+  `pull_request_target`, and `permissions` limited to `contents: read`.
+- Ratchet: a de-list bot PR with a `delisted:` record passes; the same drop by hand fails.
 - The generated files are deterministic (regenerate twice, compare).
 - A dry run of the full matrix on the 61 repositories (PR 2) with the results reviewed by hand for the first 10 per
   class to check the classifier against what the logs say. Requires Docker; not run yet.
@@ -295,7 +381,8 @@ Runbook entry under `docs/operations/`: "labs acceptance run is red or stale".
 ## Risk tier per PR
 
 See _Effort estimate_. PR 1 is Tier 1 by path (`.github/` is in the CODEOWNERS Tier 1 block) and because it runs
-third-party code; PR 3b changes signed index content, so it is Tier 1. The rest are Tier 2. No PR here touches the data
+third-party code (it includes creating the isolated repository and its workflow-lint test); PR 3b changes signed index
+content, so it is Tier 1. The rest are Tier 2. No PR here touches the data
 path.
 
 ## Open decisions for DeVaris
@@ -310,48 +397,58 @@ path.
 4. **Secret-bound connectors (11).** Recommend **stay unlisted** until the cloud-credentials decision in the catalog plan.
    Alternative: let a repository upload a v2 report from its own secret-backed scheduled run, verified against the case
    set; allowed later for connectors someone maintains.
-5. **De-listing policy.** Recommend automatic de-listing after 3 consecutive non-pass nightlies, with you approving the
-   policy once. Alternative: manual removal; it leaves badges on connectors that no longer pass.
+5. **De-listing policy.** Recommend automatic de-listing after 3 consecutive non-pass nightlies, and **immediately** on
+   an open integrity row, with you approving the policy once. Alternative: manual removal; it leaves badges on
+   connectors that no longer pass.
 6. **Sweep scope.** Recommend: mechanical go/commons/avro bump for every connector that is listed or kept in the registry,
-   v2 migration only for connectors the matrix shows as v1-pass. Alternative: sweep all 53 now (about 40 agent-days,
+   v2 migration only for connectors the matrix shows as v1-pass. Alternative: sweep all 53 now (about 43 agent-days,
    below).
 7. **Orphans.** Recommend marking the unmaintained, untested labs repositories (29 without an acceptance test, most
    deps-only) "unlisted, no support" in the generated page rather than archiving them. Archiving is your call.
-8. **Fake-backed tests.** Recommend that `redis` (miniredis) is delisted from `community` until a real-Redis run passes,
-   consistent with the catalog plan, even though it is in the registry today. This changes a published entry; I did not
-   do it.
+8. **Fake-backed tests: `redis` is the default de-list.** Under rule 3 (real system) `redis` does not qualify, so PR 3b
+   includes removing its `community` entry until a real-Redis run passes, consistent with the catalog plan. It changes a
+   published entry; it is the default and you may veto it before PR 3b merges. This design does not do it itself.
+9. **Integrity gap register.** Recommend `catalog/integrity-gaps.yaml` as the authority, seeded from #3541, with a
+   `data-integrity` label as a trigger. Alternative: labels only; labels are per-repository conventions the project does
+   not control.
+10. **Where untrusted code runs.** Recommend the separate empty repository `ConduitIO/labs-acceptance`. Alternative: an
+    isolated workflow inside `conduit` with no secrets; rejected because the Actions cache scope is shared with
+    release workflows.
 
 ## Effort estimate
 
-Model (set by the request): build days plus review rounds, **4 per Tier 1 PR and 2 per Tier 2 PR**, 0.5 to 2 h per round.
-At 8 h to the agent-day and 1 h per round at the point, one round is 0.125 day (0.0625 to 0.25). Tier 1 review = 0.50 day
-(0.25 to 1.0), Tier 2 = 0.25 day (0.125 to 0.5). This is lighter than the 0.25-day-per-round figure in other recent
-design docs; rounds were not re-measured. Human sign-off wait is not counted. Build days include tests and docs for that
-PR and are my estimates (UNVERIFIED), sized against the throughput other docs cite.
+Model (set by the request): build days plus review rounds, **4 rounds per Tier 1 PR and 2 per Tier 2 PR**, each round
+0.5 to 2 h of agent time. Point: the midpoint, 1.25 h per round, at 8 h to the agent-day: one round is 0.156 day, so a
+Tier 1 PR's review is **0.625 day** (range 0.25 to 1.0) and a Tier 2 PR's is **0.3125 day** (range 0.125 to 0.5). This
+adopts the fresh-context reviewer's re-derivation on PR #3549 (lower build days; my first draft used 1 h per round and 15
+days). The integrity gate (section 1a), the isolated repository and the trust-model checks added in this revision fall
+inside PR 1 (isolation, trust checks), PR 2 (seeding the register) and PR 5 (the gate's nightly behavior and the
+ratchet record) and are **absorbed in the reviewer's build figures, not added to them**; that absorption is a judgement
+I could not measure (UNVERIFIED). Human sign-off wait is not counted.
 
 | # | PR | Repo | Tier | Build | Review point | Total point |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | `tools/labsaccept` (inventory, manifest linter, runner, event-stream classifier, v1 and v2 handling), `labs-acceptance.yml` nightly with no secrets, fixtures and property tests | `conduit` | 1 | 3.0 | 0.50 | 3.50 |
-| 2 | Manifest bootstrap for 61 repositories, first full run, triage of the 61 results, classifier corrections, the first generated page and JSON | `conduit` | 2 | 2.5 | 0.25 | 2.75 |
-| 3a | Generated `docs/catalog/labs-acceptance.*`, scorecard and inventory CSV columns, docs, `llms.txt`, runbook | `conduit` | 2 | 1.5 | 0.25 | 1.75 |
-| 3b | Registry: additive `conformance` block in the schema and Go type, entries for the connectors that pass the whole community bar, drift check, old-client compatibility tests | `conduit`, `registry` | 1 | 2.0 | 0.50 | 2.50 |
-| 4 | Sweep tooling: a script that bumps go, commons, SDK and the avro library, runs `specgen`, opens a PR, and gates on matrix before and after | `conduit` | 2 | 2.5 | 0.25 | 2.75 |
-| 5 | Nightly operations: de-listing automation, the ratchet, staleness alarm, summary | `conduit` | 2 | 1.5 | 0.25 | 1.75 |
-| | **Total (this design)** | | | **13.0** | **2.00** | **15.00** |
+| 1 | `tools/labsaccept` (inventory, manifest linter, runner that builds and hashes the test binary, event-stream classifier, v1 and v2 handling, pull-and-validate job), the isolated `ConduitIO/labs-acceptance` repository and its workflow-lint test, fixtures and property tests | `conduit`, `labs-acceptance` | 1 | 2.0 | 0.625 | 2.625 |
+| 2 | Manifest bootstrap for 61 repositories, first full run, triage of the 61 results, classifier corrections, `catalog/integrity-gaps.yaml` seeded from #3541, first generated page and JSON (Docker triage is the main risk) | `conduit` | 2 | 2.0 | 0.3125 | 2.3125 |
+| 3a | Generated `docs/catalog/labs-acceptance.*`, scorecard and inventory CSV columns, docs, `llms.txt`, runbook | `conduit` | 2 | 0.75 | 0.3125 | 1.0625 |
+| 3b | Registry: additive `conformance` block in the schema and Go type, entries for connectors that pass the whole community bar, the `redis` removal, drift check, old-client compatibility tests | `conduit`, `registry` | 1 | 1.5 | 0.625 | 2.125 |
+| 4 | Sweep tooling: a script that bumps go, commons, SDK and the avro library, runs `specgen`, opens a PR, and gates on the matrix before and after | `conduit` | 2 | 1.5 | 0.3125 | 1.8125 |
+| 5 | Nightly operations: integrity-gate and de-listing automation, the ratchet with `delisted:` records, staleness alarm, summary | `conduit` | 2 | 1.0 | 0.3125 | 1.3125 |
+| | **Total (this design)** | | | **8.75** | **2.5** | **11.25** |
 
-Review arithmetic: Tier 1 PRs 1 and 3b = 2 x 0.50 = 1.00; Tier 2 PRs 2, 3a, 4, 5 = 4 x 0.25 = 1.00; 2.00.
-Low: 2 x 0.25 + 4 x 0.125 =
-1.00, so 14.00. High: 2 x 1.0 + 4 x 0.5 = 4.00, so 17.00. Range **14.0 to 17.0 agent-days, point 15.0.**
+Review arithmetic: Tier 1 PRs 1 and 3b = 2 x 0.625 = 1.25; Tier 2 PRs 2, 3a, 4, 5 = 4 x 0.3125 = 1.25; 2.5.
+Point 8.75 + 2.5 =
+**11.25 agent-days**. Low: 2 x 0.25 + 4 x 0.125 = 1.0, so 9.75. High: 2 x 1.0 + 4 x 0.5 = 4.0, so 12.75. Range **9.75 to
+12.75**.
 
-Order: 1, then 2 (the roadmap's list can ship from PR 2 plus 3a, about 7.5 days in), then 3b and 4 in parallel, then 5.
+Order: 1, then 2 (the roadmap's list can ship from PR 2 plus 3a, about 5.5 days in), then 3b and 4 in parallel, then 5.
 The Docker-dependent triage in PR 2 is the main schedule risk: Docker was hung while this was written.
 
-**Sweep, separate and not included above (a lever, not a commitment).** One data point (L16: `nats-jetstream#211`,
-about a 2.8k-line connector, 20 files, 4 commits, with generated `connector.yaml` and docs in the diff) suggests about
-0.75 build days per repository plus 2 Tier 2 review rounds (0.25 day) once the PR 4 tooling exists: about **1.0
-agent-day per repository**. That is a single observation of a PR that was closed, so UNVERIFIED. All 53 would be about 53
-days; the 32 v1 callers about 32; only the v1-pass connectors (my expectation is under 17, UNVERIFIED) about 10 to 17.
-This is why decision 6 recommends sweeping by evidence.
+**Sweep, separate and not included above (a lever, not a commitment).** The reviewer's figure is about **0.8 agent-day
+per repository** once the PR 4 tooling exists (one data point behind it, `nats-jetstream#211`, a closed PR, so
+UNVERIFIED): about **43 agent-days for all 53**, about 26 for the 32 v1 callers, and about **14 for the roughly 17
+connectors evaluable without secrets** (my expectation of how many are worth sweeping; UNVERIFIED until the first
+matrix run). This is why decision 6 recommends sweeping by evidence.
 
 ## Related
 
