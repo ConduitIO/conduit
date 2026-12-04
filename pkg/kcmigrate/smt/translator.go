@@ -438,7 +438,7 @@ func FieldPresent(s Side, name string) string {
 // .Payload.Before: true when the image holds structured data with the
 // top-level field name. name must be a plain identifier (fieldName).
 func FieldPresentAt(image, name string) string {
-	return `and (eq (printf "%T" ` + image + `) "opencdc.StructuredData") (hasKey ` + image + ` ` + strconv.Quote(name) + `)`
+	return `and (eq (printf "%T" ` + image + `) "opencdc.StructuredData") (hasKey ` + image + ` ` + Lit(name) + `)`
 }
 
 // FailRecord returns an error processor that fails every record matching
