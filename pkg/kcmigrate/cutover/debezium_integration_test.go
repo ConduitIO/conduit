@@ -19,7 +19,6 @@ package cutover
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -34,6 +33,7 @@ import (
 
 	"github.com/conduitio/conduit-connector-postgres/source/dbzoffset"
 	"github.com/conduitio/conduit/pkg/kcmigrate/connectrest"
+	"github.com/goccy/go-json"
 	"github.com/jackc/pgx/v5"
 	"github.com/matryer/is"
 )
@@ -65,7 +65,6 @@ type denv struct {
 	version int
 	table   string
 	p       Params
-	cancel  context.CancelFunc
 }
 
 func newDenv(t *testing.T) *denv {
@@ -90,10 +89,10 @@ func newDenv(t *testing.T) *denv {
 
 	cfg := map[string]string{
 		"connector.class":   "io.debezium.connector.postgresql.PostgresConnector",
-		"database.hostname": "pg", "database.port": "5432", "database.user": "postgres", "database.password": "postgres",
+		"database.hostname": "pg", "database.port": "5432", "database.user": dbzPGCredential, "database.password": dbzPGCredential,
 		"database.dbname": "inventory", "topic.prefix": e.id, "plugin.name": "pgoutput",
 		"slot.name": e.id + "_dbz", "publication.name": e.id + "_dbzpub", "publication.autocreate.mode": "filtered",
-		"table.include.list": "public." + e.table, "snapshot.mode": "never", "tasks.max": "1",
+		keyTableInclude: "public." + e.table, "snapshot.mode": "never", "tasks.max": "1",
 	}
 	e.post("/connectors", map[string]any{"name": e.id, "config": cfg}, http.StatusCreated)
 	t.Cleanup(e.cleanup)
@@ -127,10 +126,26 @@ func (e *denv) insert(n int) {
 	}
 }
 
+// dbzPGCredential is the user and password of the compose stack's Postgres.
+const dbzPGCredential = "postgres"
+
+// postJSON POSTs body as JSON to url.
+func postJSON(ctx context.Context, url string, body any) (*http.Response, error) {
+	b, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(b))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	return http.DefaultClient.Do(req)
+}
+
 func (e *denv) post(path string, body any, want int) {
 	e.t.Helper()
-	b, _ := json.Marshal(body)
-	resp, err := http.Post(e.curl+path, "application/json", bytes.NewReader(b))
+	resp, err := postJSON(context.Background(), e.curl+path, body)
 	if err != nil {
 		e.t.Fatalf("INFRA: %v", err)
 	}
@@ -272,7 +287,7 @@ func TestContinue_Flow(t *testing.T) {
 	is.Equal(j.Debezium.StopMethod, "stop")
 	is.True(j.Debezium.Config != nil && j.Debezium.Config.Redacted)
 	is.Equal(j.Debezium.Config.Config["database.password"], "<redacted>")
-	is.Equal(j.Debezium.Config.Config["database.user"], "postgres")
+	is.Equal(j.Debezium.Config.Config["database.user"], dbzPGCredential)
 	is.Equal(j.Debezium.Stop.FStop, obs.FStop.String())
 
 	// A re-run past stopped only reports, and refuses nothing.
@@ -462,14 +477,14 @@ func (e *denv) debeziumCaptures(t *testing.T, name string, tc TableFilter) []Tab
 	ctx := context.Background()
 	cfg := map[string]string{
 		"connector.class":   "io.debezium.connector.postgresql.PostgresConnector",
-		"database.hostname": "pg", "database.port": "5432", "database.user": "postgres", "database.password": "postgres",
+		"database.hostname": "pg", "database.port": "5432", "database.user": dbzPGCredential, "database.password": dbzPGCredential,
 		"database.dbname": "inventory", "topic.prefix": name, "plugin.name": "pgoutput",
 		"slot.name": name + "_s", "publication.name": name + "_p", "publication.autocreate.mode": "filtered",
 		"snapshot.mode": "no_data", "tasks.max": "1",
 	}
 	for k, v := range map[string]string{
-		"schema.include.list": tc.SchemaInclude, "schema.exclude.list": tc.SchemaExclude,
-		"table.include.list": tc.TableInclude, "table.exclude.list": tc.TableExclude,
+		keySchemaInclude: tc.SchemaInclude, keySchemaExclude: tc.SchemaExclude,
+		keyTableInclude: tc.TableInclude, keyTableExclude: tc.TableExclude,
 	} {
 		if v != "" {
 			cfg[k] = v
@@ -523,9 +538,17 @@ func TestResolveTables_AgreesWithARealDebezium(t *testing.T) {
 	e.exec(`CREATE TABLE public.` + other + ` (id int primary key)`)
 	e.exec(`CREATE SCHEMA "Sc_` + e.id + `"`)
 	e.exec(`CREATE TABLE "Sc_` + e.id + `".t (id int primary key)`)
+	// Debezium trims each entry with Java's String.trim() (code points up to
+	// U+0020 only): it captured u and v for `u,v\x1f`, and the table "t\u00a0"
+	// for `t\u00a0`, where strings.TrimSpace dropped v and selected t.
+	nbsp := e.id + "t\u00a0"
+	for _, n := range []string{e.id + "t", nbsp, e.id + "u", e.id + "v"} {
+		e.exec(`CREATE TABLE public."` + n + `" (id int primary key)`)
+	}
 	t.Cleanup(func() {
 		_, _ = e.admin.Exec(ctx, `DROP TABLE IF EXISTS public."`+mixed+`", public.`+other)
 		_, _ = e.admin.Exec(ctx, `DROP SCHEMA IF EXISTS "Sc_`+e.id+`" CASCADE`)
+		_, _ = e.admin.Exec(ctx, `DROP TABLE IF EXISTS public."`+e.id+`t", public."`+nbsp+`", public."`+e.id+`u", public."`+e.id+`v"`)
 	})
 	for i, tc := range []TableFilter{
 		{TableInclude: "PUBLIC." + strings.ToUpper(mixed) + ",public." + strings.ToUpper(other)},
@@ -534,6 +557,8 @@ func TestResolveTables_AgreesWithARealDebezium(t *testing.T) {
 		{SchemaInclude: "SC_" + e.id},
 		{SchemaInclude: "public", TableInclude: "public\\.(" + mixed + "|" + other + ")"},
 		{TableExclude: "(?i)public\\." + e.id + "_orders|sc_" + e.id + ".*|public\\.mx_" + e.id},
+		{TableInclude: "public\\." + e.id + "u,public\\." + e.id + "v\x1f"},
+		{TableInclude: "\x05public\\." + nbsp},
 	} {
 		name := fmt.Sprintf("%s_%d", e.id, i)
 		captured := e.debeziumCaptures(t, name, tc)
@@ -581,7 +606,7 @@ func TestResolveTables_RefusesWhatDebeziumReadsDifferently(t *testing.T) {
 				is.Equal(len(captured), 3)
 			}
 			got, err := ResolveTables(ctx, e.admin, tc)
-			is.Equal(reason(err), "postgres.import.tables_not_captured")
+			is.Equal(reason(err), "postgres.import.table_pattern_unsupported")
 			is.Equal(len(got), 0)
 		})
 	}
@@ -782,8 +807,7 @@ func TestConnectrest_RealWorker(t *testing.T) {
 		"connector.class": "org.apache.kafka.connect.mirror.MirrorHeartbeatConnector", "tasks.max": "1",
 		"source.cluster.alias": "a", "target.cluster.alias": "b", "source.cluster.bootstrap.servers": "kafka:9092", "target.cluster.bootstrap.servers": "kafka:9092",
 	}}
-	b, _ := json.Marshal(body)
-	resp, err := http.Post(cu+"/connectors", "application/json", bytes.NewReader(b))
+	resp, err := postJSON(ctx, cu+"/connectors", body)
 	is.NoErr(err)
 	resp.Body.Close()
 	is.True(resp.StatusCode == http.StatusCreated || resp.StatusCode == http.StatusConflict)

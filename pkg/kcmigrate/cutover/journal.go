@@ -273,10 +273,13 @@ func invalidJournal(path, why string) error {
 	return ce
 }
 
+// postgresScheme is the URL scheme RedactedURL writes.
+const postgresScheme = "postgres"
+
 // RedactedURL returns the connection string without its password, query
 // parameters or options: user, host, port and database only.
 func RedactedURL(cfg *pgx.ConnConfig) string {
-	u := url.URL{Scheme: "postgres", Host: fmt.Sprintf("%s:%d", cfg.Host, cfg.Port), Path: "/" + cfg.Database}
+	u := url.URL{Scheme: postgresScheme, Host: fmt.Sprintf("%s:%d", cfg.Host, cfg.Port), Path: "/" + cfg.Database}
 	if cfg.User != "" {
 		u.User = url.User(cfg.User)
 	}

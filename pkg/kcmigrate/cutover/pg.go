@@ -252,6 +252,14 @@ type TableFilter struct {
 	TableInclude, TableExclude   string
 }
 
+// The Debezium connector config keys of the four filter lists.
+const (
+	keySchemaInclude = "schema.include.list"
+	keySchemaExclude = "schema.exclude.list"
+	keyTableInclude  = "table.include.list"
+	keyTableExclude  = "table.exclude.list"
+)
+
 // ResolveTables resolves f against the catalog the way Debezium 3.2 selects
 // the tables it captures (verified on 3.2.4.Final, see the PR; the source is
 // io.debezium.relational.Selectors and io.debezium.function.Predicates):
@@ -273,8 +281,8 @@ type TableFilter struct {
 // approximated, since a different reading drops a table Debezium captures.
 func ResolveTables(ctx context.Context, q Querier, f TableFilter) ([]Table, error) {
 	for _, pair := range [][4]string{
-		{"schema.include.list", f.SchemaInclude, "schema.exclude.list", f.SchemaExclude},
-		{"table.include.list", f.TableInclude, "table.exclude.list", f.TableExclude},
+		{keySchemaInclude, f.SchemaInclude, keySchemaExclude, f.SchemaExclude},
+		{keyTableInclude, f.TableInclude, keyTableExclude, f.TableExclude},
 	} {
 		if javaTrim(pair[1]) != "" && javaTrim(pair[3]) != "" {
 			ce := conduiterr.New(kcmigrate.CodeTablesNotCapturedPG, fmt.Sprintf("%s and %s are both set; Debezium refuses that configuration, so the tables it captures cannot be derived", pair[0], pair[2]))
