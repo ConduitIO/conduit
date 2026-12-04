@@ -1,0 +1,24 @@
+{
+  "name": "endpoints Kafka Connect serves and this version does not",
+  "worker": "Apache Kafka Connect 4.0.0, connect-debezium:3.2 (Debezium 3.2.4.Final), captured 2026-12-03",
+  "steps": [
+    {
+      "source": "Strimzi 1.3.1 calls GET .../offsets; the design defers it to the offset-import design",
+      "request": {"method": "GET", "path": "/connectors/dbz-mysql/offsets"},
+      "response": {"status": 501, "body": {"error_code": 501, "message": "GET /connectors/dbz-mysql/offsets is not served by Conduit's Kafka Connect REST API yet", "conduit_code": "kc.rest.not_implemented", "suggestion": "use the Conduit API or CLI for this operation; see docs/operations/kafka-connect-rest-api.md for what is served"}},
+      "divergence": "Connect answers offsets; Conduit refuses with a coded 501 until the offset-import design lands"
+    },
+    {
+      "source": "the design lists /admin/loggers as not called by Strimzi 1.3.1 and answers it 501",
+      "request": {"method": "GET", "path": "/admin/loggers"},
+      "response": {"status": 501, "body": {"error_code": 501, "message": "GET /admin/loggers is not served by Conduit's Kafka Connect REST API yet", "conduit_code": "kc.rest.not_implemented", "suggestion": "use the Conduit API or CLI for this operation; see docs/operations/kafka-connect-rest-api.md for what is served"}},
+      "divergence": "Connect serves /admin/loggers; Conduit does not, and Strimzi 1.3.1 does not call it"
+    },
+    {
+      "source": "the design's deferred list: plugin config validation (Kafka UI's create form uses it)",
+      "request": {"method": "PUT", "path": "/connector-plugins/io.debezium.connector.mysql.MySqlConnector/config/validate"},
+      "response": {"status": 501, "body": {"error_code": 501, "message": "PUT /connector-plugins/io.debezium.connector.mysql.MySqlConnector/config/validate is not served by Conduit's Kafka Connect REST API yet", "conduit_code": "kc.rest.not_implemented", "suggestion": "use the Conduit API or CLI for this operation; see docs/operations/kafka-connect-rest-api.md for what is served"}},
+      "divergence": "validate is KR-6"
+    }
+  ]
+}

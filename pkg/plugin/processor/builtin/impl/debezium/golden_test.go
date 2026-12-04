@@ -435,37 +435,61 @@ func jsonText(v any) string {
 	}
 }
 
+// opOf returns the Debezium op of a captured message, "" for a tombstone.
+func (b *goldenBuilder) opOf(ev *goldenEvent) string {
+	if ev.Value == nil {
+		return ""
+	}
+	env := unwrapGolden(b.t, ev.Value.bytes(b.t), b.schemas)
+	p := decodeUseNumber(b.t, env.payload).(map[string]any)
+	op, _ := p["op"].(string)
+	return op
+}
+
+// keyText returns the compact JSON of a captured message's key.
+func (b *goldenBuilder) keyText(ev *goldenEvent) string {
+	if ev.Key == nil {
+		return ""
+	}
+	return compactJSON(b.t, unwrapGolden(b.t, ev.Key.bytes(b.t), b.schemas).payload)
+}
+
+// nextTombstone finds the tombstone that follows a delete: same topic,
+// partition and key, the first one not yet used.
+func (b *goldenBuilder) nextTombstone(events []*goldenEvent, del *goldenEvent) *goldenEvent {
+	for _, e := range events {
+		if !e.used && e.Value == nil && e.Topic == del.Topic && e.Partition == del.Partition &&
+			e.Offset > del.Offset && b.keyText(e) == b.keyText(del) {
+			return e
+		}
+	}
+	return nil
+}
+
+// plainGroup builds the group of an ordinary change, with its tombstone for
+// a delete.
+func (b *goldenBuilder) plainGroup(events []*goldenEvent, ev *goldenEvent, op string) goldenGroup {
+	rec, now := b.record(ev.Topic, op, ev, ev, ev, ev, "")
+	g := goldenGroup{events: []*goldenEvent{ev}, rec: rec, now: now}
+	ev.used = true
+	if op == "d" {
+		tomb := b.nextTombstone(events, ev)
+		if tomb == nil {
+			b.t.Fatalf("delete at %s/%d/%d has no tombstone", ev.Topic, ev.Partition, ev.Offset)
+		}
+		tomb.used = true
+		g.events = append(g.events, tomb)
+	}
+	return g
+}
+
 // group collects the captured messages into WAL-change groups. It returns the
 // groups and the messages it deliberately did not group, by reason.
 func (b *goldenBuilder) group(events []*goldenEvent) (groups []goldenGroup, txTopic, logical []*goldenEvent) {
 	t := b.t
 	t.Helper()
-	opOf := func(ev *goldenEvent) string {
-		if ev.Value == nil {
-			return ""
-		}
-		env := unwrapGolden(t, ev.Value.bytes(t), b.schemas)
-		p := decodeUseNumber(t, env.payload).(map[string]any)
-		op, _ := p["op"].(string)
-		return op
-	}
-	keyText := func(ev *goldenEvent) string {
-		if ev.Key == nil {
-			return ""
-		}
-		return compactJSON(t, unwrapGolden(t, ev.Key.bytes(t), b.schemas).payload)
-	}
-	// nextTombstone finds the tombstone that follows a delete: same topic,
-	// partition and key, the first one not yet used.
-	nextTombstone := func(del *goldenEvent) *goldenEvent {
-		for _, e := range events {
-			if !e.used && e.Value == nil && e.Topic == del.Topic && e.Partition == del.Partition &&
-				e.Offset > del.Offset && keyText(e) == keyText(del) {
-				return e
-			}
-		}
-		return nil
-	}
+	opOf := b.opOf
+	nextTombstone := func(del *goldenEvent) *goldenEvent { return b.nextTombstone(events, del) }
 
 	for _, ev := range events {
 		if ev.used {
@@ -497,17 +521,7 @@ func (b *goldenBuilder) group(events []*goldenEvent) (groups []goldenGroup, txTo
 			continue // the create of a primary-key change, consumed with its delete
 		}
 
-		rec, now := b.record(ev.Topic, op, ev, ev, ev, ev, "")
-		g := goldenGroup{events: []*goldenEvent{ev}, rec: rec, now: now}
-		ev.used = true
-		if op == "d" {
-			tomb := nextTombstone(ev)
-			if tomb == nil {
-				t.Fatalf("delete at %s/%d/%d has no tombstone", ev.Topic, ev.Partition, ev.Offset)
-			}
-			tomb.used = true
-			g.events = append(g.events, tomb)
-		}
+		g := b.plainGroup(events, ev, op)
 		groups = append(groups, g)
 	}
 	for _, ev := range events {

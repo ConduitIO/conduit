@@ -1,0 +1,164 @@
+{
+  "reportVersion": 1,
+  "generator": {
+    "conduit": "<VERSION>",
+    "rules": [
+      {
+        "class": "(shared)",
+        "rulesVersion": 1,
+        "upstream": {
+          "name": "kafka",
+          "version": "4.2"
+        }
+      },
+      {
+        "class": "io.confluent.connect.jdbc.JdbcSourceConnector",
+        "rulesVersion": 1,
+        "upstream": {
+          "name": "confluent-kafka-connect-jdbc",
+          "version": "10.9.10"
+        }
+      }
+    ]
+  },
+  "summary": {
+    "connectors": 1,
+    "keys": 5,
+    "translated": 2,
+    "approximated": 1,
+    "unsupported": 2,
+    "blocking": 9
+  },
+  "connectors": [
+    {
+      "name": "jdbc-src-url-param-credentials",
+      "class": "io.confluent.connect.jdbc.JdbcSourceConnector",
+      "role": "source",
+      "pipeline": "pipelines/jdbc-src-url-param-credentials.yaml",
+      "pipelineStatus": "stopped",
+      "target": {
+        "source": "builtin:postgres",
+        "destination": "builtin:kafka"
+      },
+      "entries": [
+        {
+          "key": "connector.class",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/connector.class"
+          },
+          "reason": "Selects the rule file and the Conduit plugins.",
+          "blocking": false
+        },
+        {
+          "key": "connection.url",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/connection.url"
+          },
+          "code": "kc.key_unsupported",
+          "reason": "connection.url parameter user has a character (one of @ : / ? # %) that ends a part of a connection string, so it is not written into the source's connection string.",
+          "fix": "Use a url of the form jdbc:postgresql://host[:port]/database with no other parameters than sslmode (user and password may go in connection.user and connection.password), or keep this connector on Kafka Connect.",
+          "blocking": true
+        },
+        {
+          "key": "mode",
+          "status": "approximated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/mode"
+          },
+          "code": "kc.key_approximated",
+          "reason": "bulk re-reads the whole table every poll interval, so a consumer sees every row again and again. Conduit takes one snapshot and then streams changes, so rows are delivered once and updates and deletes are delivered too. Consumers that rely on the periodic full reload (to repair a lost message, to see a delete as a missing row) get something else. Change capture needs wal_level=logical (Postgres) or binlog access (MySQL), and the pipeline's first start re-snapshots: no offset import for JDBC offsets.",
+          "fix": "Check that no consumer depends on repeated full reads, that the database has logical replication or the binlog enabled for the user, then accept with --accept-gaps, or keep this connector on Kafka Connect.",
+          "blocking": true
+        },
+        {
+          "key": "table.whitelist",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/table.whitelist"
+          },
+          "code": "kc.key_unsupported",
+          "reason": "table.whitelist cannot be written: connection.url is not translated (see its entry), so the pipeline has no configured source for it.",
+          "fix": "Fix connection.url first, then re-run.",
+          "blocking": true
+        },
+        {
+          "key": "topic.prefix",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/topic.prefix"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/1/settings/topic"
+          },
+          "reason": "Becomes the kafka destination's topic template <prefix><table>, where the table is the bare table name (opencdc.collection). The connector names a topic prefix plus the bare table name.",
+          "blocking": false
+        }
+      ],
+      "notes": [
+        {
+          "code": "kc.output_shape_differs",
+          "reason": "The pipeline publishes OpenCDC records, not the flat rows the Confluent JDBC source writes, and no recipe reproduces the original topic's value format yet. A row is delivered as a change record (a payload with before and after, an operation, metadata), the value types follow the Conduit source (not the connector's Connect schema: numeric.mapping, timestamp.granularity and db.timezone have no counterpart), the key is encoded differently, and the Kafka destination partitions by a hash of the key, so a key can move to another partition across the cutover (invariant 4: per-partition order). Consumers of the connector's topics break. The pipeline starts with a new snapshot: no JDBC offset is imported, so every row is delivered again.",
+          "fix": "Keep this connector on Kafka Connect until a recipe reproduces its value format, or accept it explicitly with --accept-gaps after checking that no consumer depends on the flat row format or on the original key encoding.",
+          "blocking": true,
+          "rule": "jdbc-source/notes/kc.output_shape_differs"
+        },
+        {
+          "code": "kc.setting_required",
+          "reason": "The builtin:postgres source requires tables, and no key of the Kafka Connect config sets it; the pipeline references ${KC_JDBC_SRC_URL_PARAM_CREDENTIALS_SOURCE_TABLES} instead.",
+          "fix": "Set KC_JDBC_SRC_URL_PARAM_CREDENTIALS_SOURCE_TABLES in the environment (see secrets.env.template).",
+          "blocking": true,
+          "rule": "required/source/tables"
+        },
+        {
+          "code": "kc.setting_required",
+          "reason": "The builtin:postgres source requires url, and no key of the Kafka Connect config sets it; the pipeline references ${KC_JDBC_SRC_URL_PARAM_CREDENTIALS_SOURCE_URL} instead.",
+          "fix": "Set KC_JDBC_SRC_URL_PARAM_CREDENTIALS_SOURCE_URL in the environment (see secrets.env.template).",
+          "blocking": true,
+          "rule": "required/source/url"
+        },
+        {
+          "code": "kc.setting_required",
+          "reason": "The builtin:kafka destination requires servers, and no key of the Kafka Connect config sets it; the pipeline references ${KC_JDBC_SRC_URL_PARAM_CREDENTIALS_DESTINATION_SERVERS} instead.",
+          "fix": "Set KC_JDBC_SRC_URL_PARAM_CREDENTIALS_DESTINATION_SERVERS in the environment (see secrets.env.template), or pass the worker file with --worker if it holds bootstrap.servers.",
+          "blocking": true,
+          "rule": "required/destination/servers"
+        },
+        {
+          "code": "kc.converter_unknown",
+          "reason": "Neither the connector nor a worker file sets key.converter, so the format Kafka Connect used is unknown.",
+          "fix": "Pass the worker properties with --worker, or set key.converter on the connector, then re-run.",
+          "blocking": true,
+          "rule": "shared/converters/key.converter"
+        },
+        {
+          "code": "kc.converter_unknown",
+          "reason": "Neither the connector nor a worker file sets value.converter, so the format Kafka Connect used is unknown.",
+          "fix": "Pass the worker properties with --worker, or set value.converter on the connector, then re-run.",
+          "blocking": true,
+          "rule": "shared/converters/value.converter"
+        },
+        {
+          "code": "kc.default_differs",
+          "reason": "Kafka Connect does not retry a failed operation by default (errors.retry.timeout=0). Conduit restarts a failed pipeline through pipeline recovery, so a transient failure that stopped the connector may not stop the pipeline.",
+          "blocking": false,
+          "rule": "shared/defaults/errors.retry.timeout"
+        },
+        {
+          "code": "kc.default_differs",
+          "reason": "Kafka Connect's default header converter types header values; Conduit carries headers as metadata strings.",
+          "blocking": false,
+          "rule": "shared/defaults/header.converter"
+        }
+      ],
+      "transforms": []
+    }
+  ],
+  "acceptedGaps": []
+}
