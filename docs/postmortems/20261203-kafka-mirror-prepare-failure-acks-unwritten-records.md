@@ -127,9 +127,9 @@ It deliberately does not pull v0.18.0 into older lines: v0.18.0 turns batching o
 | kafka | `main` | v0.18.0 plus kafka#353 | merge kafka#356, then `chore(release): v0.18.1` (the v0.18.0 release PR, kafka#352, changed only `connector.yaml`) | **v0.18.1** |
 | kafka | `release/v0.17.x` (new) | tag v0.17.0 | `git cherry-pick -x` the kafka#356 commit, release PR | **v0.17.1** |
 | kafka | `release/v0.16.x` (new) | tag v0.16.0 | same | **v0.16.1** |
-| conduit | `main` | | bump `conduit-connector-kafka` to v0.18.1; `make check` (llms-full.txt embeds connector versions; tidy the downgrade module) | next v0.23.0 nightly, in v0.23.0 |
-| conduit | `release/v0.22.x` | existing | pin-bump PR: kafka v0.17.0 to **v0.17.1**; `cherry-pick -x` of the `main` bump is not possible (different version), so the PR says so; Tier 1, label `backport: #<main bump PR>`, hand-written release notes | **v0.22.1** |
-| conduit | `release/v0.21.x` (new, from tag v0.21.2) | tag v0.21.2 | pin-bump PR: kafka v0.16.0 to **v0.16.1**; same rules | **v0.21.3** |
+| Conduit | `main` | | bump `conduit-connector-kafka` to v0.18.1; `make check` (llms-full.txt embeds connector versions; tidy the downgrade module) | next v0.23.0 nightly, in v0.23.0 |
+| Conduit | `release/v0.22.x` | existing | pin-bump PR: kafka v0.17.0 to **v0.17.1**; `cherry-pick -x` of the `main` bump is not possible (different version), so the PR says so; Tier 1, label `backport: #<main bump PR>`, hand-written release notes | **v0.22.1** |
+| Conduit | `release/v0.21.x` (new, from tag v0.21.2) | tag v0.21.2 | pin-bump PR: kafka v0.16.0 to **v0.16.1**; same rules | **v0.21.3** |
 
 Decisions recorded here, not deferred: v0.21.x gets this patch (it bundles an affected connector and nothing
 declares it unsupported), and the older kafka lines get the fix-only patch, not v0.18.1. The one thing that needs
