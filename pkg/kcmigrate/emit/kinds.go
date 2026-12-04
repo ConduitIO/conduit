@@ -66,13 +66,20 @@ var kinds = map[string]Kind{
 	KindStopped:    pipelineStopped,
 	KindPGURL:      pgURLPart,
 
-	KindMySQLDSN:      mysqlDSNPart,
-	KindMySQLDatabase: mysqlDatabase,
-	KindMySQLTables:   mysqlTables,
-	KindMySQLTopic:    mysqlTopic,
-	KindPGTables:      pgTables,
-	KindBlockSinks:    blockSinks,
-	KindSMT:           func(*Plan, *rules.Decision) error { return nil },
+	KindMySQLDSN:       mysqlDSNPart,
+	KindMySQLDatabase:  mysqlDatabase,
+	KindMySQLTables:    mysqlTables,
+	KindMySQLTopic:     mysqlTopic,
+	KindPGTables:       pgTables,
+	KindJDBCURL:        jdbcURL,
+	KindJDBCCredential: jdbcCredential,
+	KindJDBCTables:     jdbcTables,
+	KindJDBCTopic:      jdbcTopic,
+	KindJDBCSetting:    jdbcSetting,
+	KindJDBCDialect:    jdbcDialectCheck,
+	KindJDBCScope:      jdbcScope,
+	KindBlockSinks:     blockSinks,
+	KindSMT:            func(*Plan, *rules.Decision) error { return nil },
 
 	KindESHost:     esHost,
 	KindESLogin:    esLogin,
@@ -257,8 +264,22 @@ func claimedSettings(a rules.Action) []string {
 		return []string{settingSASLUsername, settingSASLPassword}
 	case KindPGURL:
 		return []string{"url"}
-	case KindPGTables, KindMySQLTables:
+	case KindPGTables, KindMySQLTables, KindJDBCTables:
 		return []string{settingTables}
+	case KindJDBCURL, KindJDBCCredential:
+		return []string{settingURL, settingDSN}
+	case KindJDBCTopic:
+		return []string{"topic"}
+	case KindJDBCSetting:
+		var names []string
+		for _, spec := range []string{a.Args["pg"], a.Args["mysql"]} {
+			for _, kv := range strings.Split(spec, ",") {
+				if name, _, _ := strings.Cut(kv, "="); name != "" {
+					names = append(names, name)
+				}
+			}
+		}
+		return names
 	case KindMySQLDSN, KindMySQLDatabase:
 		if a.Args["part"] == partTLS {
 			// A refused ssl.mode must not own the dsn: the finisher writes the
@@ -440,6 +461,20 @@ func (p *Plan) secretRef(d *rules.Decision) (ref, env string) {
 	return "${" + s.Env + "}", s.Env
 }
 
+// checkESActions checks the arguments of the Elasticsearch sink's kinds. It is
+// its own function so CheckActions stays under the cyclomatic limit.
+func checkESActions(r rules.ActionRef) []error {
+	a := r.Action
+	var errs []error
+	if a.Kind == KindESLogin && a.Args["part"] != ESPartUsername && a.Args["part"] != ESPartPassword {
+		errs = append(errs, cerrors.Errorf("%s: key %s: es-login part %q is not username or password", r.File, r.Key, a.Args["part"]))
+	}
+	if a.Kind == KindDurationMS && (a.Args["name"] == "" || a.Args["side"] == "") {
+		errs = append(errs, cerrors.Errorf("%s: key %s: duration-ms needs a side and a name", r.File, r.Key))
+	}
+	return errs
+}
+
 // CheckActions returns an error naming every action that has no registered
 // kind or lacks the arguments its kind needs. Rule data is checked with it
 // in tests, so a bad action fails the build instead of a run.
@@ -468,11 +503,9 @@ func CheckActions(refs []rules.ActionRef) error {
 		if a.Kind == KindMySQLDSN && !isMySQLDSNPart(a.Args["part"]) {
 			errs = append(errs, cerrors.Errorf("%s: key %s: mysql-dsn part %q is not one of %v", r.File, r.Key, a.Args["part"], mysqlDSNParts))
 		}
-		if a.Kind == KindESLogin && a.Args["part"] != ESPartUsername && a.Args["part"] != ESPartPassword {
-			errs = append(errs, cerrors.Errorf("%s: key %s: es-login part %q is not username or password", r.File, r.Key, a.Args["part"]))
-		}
-		if a.Kind == KindDurationMS && (a.Args["name"] == "" || a.Args["side"] == "") {
-			errs = append(errs, cerrors.Errorf("%s: key %s: duration-ms needs a side and a name", r.File, r.Key))
+		errs = append(errs, checkESActions(r)...)
+		if a.Kind == KindJDBCCredential && a.Args["part"] != partUser && a.Args["part"] != partPassword {
+			errs = append(errs, cerrors.Errorf("%s: key %s: jdbc-credential part %q is not user or password", r.File, r.Key, a.Args["part"]))
 		}
 		if a.Kind == KindPGURL && !isPGURLPart(a.Args["part"]) {
 			errs = append(errs, cerrors.Errorf("%s: key %s: pg-url part %q is not one of %v", r.File, r.Key, a.Args["part"], pgURLParts))

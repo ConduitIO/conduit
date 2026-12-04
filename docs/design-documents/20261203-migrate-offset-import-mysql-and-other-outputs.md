@@ -120,10 +120,10 @@ absent: `{"ts_sec":1796337412,"file":"binlog.000002","pos":2107,"row":1,"server_
 | non-GTID `pos 1682`, `row 1`, `event 4` | `Anonymous_Gtid` 1603, **`BEGIN` 1682**, `Table_map`, `Write_rows` (2 rows), `Table_map`, `Update_rows` (1 row), `Xid`. | `event 4` is two `Table_map`/rows pairs; `row 1` is the one row of the last event. |
 | non-GTID after `stop`: `pos 2107`, `row 1`, `event 2` | a one-row insert: `Anonymous_Gtid` 2028, **`BEGIN` 2107**. | same |
 
-Consistent with the four offsets above that carry counters, though only inferred (not read from Debezium source): `event` counts
-the binlog events after `BEGIN` that were processed (each `Table_map` and each rows event), `row` counts the
-rows of the last rows event. It was not checked for DDL, multi-statement transactions, rows events split by
-size, compressed transactions or XA; those are **UNVERIFIED** and the design does not depend on them.
+Consistent with the four offsets above that carry counters, though only inferred (not read from Debezium source):
+`event` counts the binlog events after `BEGIN` that were processed (each `Table_map` and each rows event), `row` counts
+the rows of the last rows event. It was not checked for DDL, multi-statement transactions, rows events split by size,
+compressed transactions or XA; those are **UNVERIFIED** and the design does not depend on them.
 
 **Other behaviour that decides the design:**
 
@@ -188,7 +188,7 @@ A crash before the first ack recomputes the same plan, so the import is idempote
 setting would, with `snapshot.enabled=false` and no position, start at the server's current binlog position
 and skip everything between Debezium's offset and now. Two guards, one preferred:
 
-1. *The SDK refuses unknown parameters (preferred).* `config.Config.Validate` fails with
+1. _The SDK refuses unknown parameters (preferred)._ `config.Config.Validate` fails with
    `ErrUnrecognizedParameter` for a key that the connector's parameters neither list nor match with a `*`
    pattern (`conduit-commons/config/config.go:89-109`), and `sdk.Util.ParseConfig` calls it
    (`conduit-connector-sdk/util.go:86`). An `origin/main` MySQL build has no `cdc.import.debeziumOffset`, so it
@@ -196,7 +196,7 @@ and skip everything between Debezium's offset and now. Two guards, one preferred
    a scratch module failed on the local Go toolchain (the module needs Go 1.26.11 and the local SDK directory
    is incomplete), and I did not read whether the MySQL source's `Configure` path reaches that validation. MO-2
    owns the test: an `origin/main` build must refuse a config carrying the key.
-2. *A version pin, only if the test in 1 fails.* `builtin.Registry.NewDispenser` refuses a version it does not
+2. _A version pin, only if the test in 1 fails._ `builtin.Registry.NewDispenser` refuses a version it does not
    have with `CodeConnectorPluginNotFound` (`pkg/plugin/connector/builtin/registry.go:229-241`, read at
    `origin/main`; this replaces the earlier "not verified"). The match is exact, so a pin that stays would make
    **every Conduit upgrade that bumps the built-in MySQL connector refuse to start every migrated pipeline**. So
@@ -343,8 +343,8 @@ So:
   `snapshot.enabled=false` Conduit delivers and skips exactly the same records whatever is attested, so an
   over-attestation mislabels a gap Debezium already had; it does not introduce a loss. The refusal without it
   is the default, and the attestation is recorded in the report and in the position.
-- The attestation and the proof are recorded in the compatibility report (what was proved, what was passed), and the position carries the sets,
-  so a later table added to `tables` is detected by the existing check
+- The attestation and the proof are recorded in the compatibility report (what was proved, what was passed), and the
+  position carries the sets, so a later table added to `tables` is detected by the existing check
   (`mysql.snapshot.tables_added_after_cdc`).
 
 ### Reading offsets
@@ -450,6 +450,7 @@ position and lost offsets (today silent skip, then a coded refusal), so the rele
 `startOnMissingOffsets`.
 
 Guards, each `// guard: <name> tests=<regexp>`:
+
 - `kafka-committed-offsets-known` (cases A and C) `tests=TestSource_Open_RefusesWhenCommittedOffsetsMissingOrIncomplete`
 - `kafka-import-requires-committed-offsets` (case B) `tests=TestSource_Open_ImportRefusesWithoutCommittedOffsets`
 - `kafka-offsets-unreadable-fail-closed` `tests=TestSource_Open_RefusesWhenCommittedOffsetsUnreadable`
@@ -465,11 +466,11 @@ partition's offset** (`kafka-consumer-groups --delete-offsets`), then start the 
 
 `mysql.import.*` from the connector: `offset_unrecognized`, `snapshot_in_progress`, `other_server`,
 `not_in_server_history`, `server_unprovable`, `binlog_purged`, `position_not_boundary`, `setting_invalid`,
-`coverage_unproven`. `kafka.import.*`: `offsets_missing`, `group_active`, `group_exists`. `kafka.source.*` (KF-1): `committed_offsets_missing`, `committed_offsets_incomplete`, `committed_offsets_unreadable`.
-`migrate.kafka_connect.*` from the CLI: the existing list plus `table_coverage_unproven`,
-`offset_import_unsupported`. Each carries the config path and a fix, passes through the CLI unchanged, and is
-listed in `llms.txt` and the docs. Exit codes follow `20260706-deterministic-cli-exit-codes.md`. Every mode
-supports `--json`.
+`coverage_unproven`. `kafka.import.*`: `offsets_missing`, `group_active`, `group_exists`. `kafka.source.*` (KF-1):
+`committed_offsets_missing`, `committed_offsets_incomplete`, `committed_offsets_unreadable`. `migrate.kafka_connect.*`
+from the CLI: the existing list plus `table_coverage_unproven`, `offset_import_unsupported`. Each carries the config
+path and a fix, passes through the CLI unchanged, and is listed in `llms.txt` and the docs. Exit codes follow
+`20260706-deterministic-cli-exit-codes.md`. Every mode supports `--json`.
 
 ## Alternatives considered
 
@@ -527,7 +528,7 @@ stays in the suite and fails by design until fixed.
 | Kafka sink group has no committed offset for a partition | `offsets_missing`; the Kafka source would start at the end | delete group offsets for one partition |
 
 Existing behaviour on the touched path, to read with the diff: `Open` already runs the server identity, GTID
-subset and anchor checks on the *saved* position and refuses an unanchored one; the import path must not reach
+subset and anchor checks on the _saved_ position and refuses an unanchored one; the import path must not reach
 those checks with an imported position that is unanchored, so it is the import plan, not a position, that
 `Open` passes through, and the first ack writes the anchored one (this is the part most worth a review: a
 second reader of `plan.cdcPosition` would otherwise see an unanchored position and either refuse or, with the
@@ -610,14 +611,14 @@ to 3k lines with tests is 1.5 to 3 build days. I adopt the reviewer's build figu
 
 | PR | Repo | Scope | Tier | Build | Rounds | Review | Total | Why this build figure |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| MO-1 | conduit-connector-mysql | `source/dbzoffset`: parse, shape and offline checks, GTID-set arithmetic, plan, errors, golden and fuzz and property tests. No I/O. Written to #268's types | 1 | 1.5 | 4 | 1.0 | 2.5 | about 1.5k lines, the shape of `pg#411` |
-| MO-2 | conduit-connector-mysql | `cdc.import.debeziumOffset` in `Open`, live checks (identity, GTID subset, purge, GTID-event find with scan fallback, `gtid_not_next`), the anchoring rules and guard, table coverage, SDK-refusal test, chaos and external-state tests, real-Debezium e2e incl. T1b. Needs #268 merged | 1 | 3.5 | 4 | 1.0 | 4.5 | the largest: wiring, the anchor work and three test suites; the tests dominate. 4.5 if T4 forces a handled snapshot-offset shape |
-| MO-3 | conduit | CLI for MySQL: stop, read, dry run (`--peek` row count), proof from the change topic and `--attest-snapshotted-tables`, cutover, `--check-rollback`, report fields, harness goldens; `--finish-import` and the pin only if MO-2's SDK-refusal test fails. Needs the CLI design's shared surface (#3004) | 1 | 2.5 | 4 | 1.0 | 3.5 | glue over MO-1's package and the Postgres CLI's journal and offset readers. +2.0 build if #3004 has not landed |
-| KF-1 | conduit-connector-kafka | **Kafka source never starts from an unestablished position** (design below, _KF-1: the Kafka source guard_): saved-position case, no-position case with an incomplete group, and the explicit `import.requireCommittedOffsets` setting the CLI writes on every imported Kafka pipeline. Coded errors, guards, chaos and upgrade tests, runbook | 1 | 1.5 | 4 | 1.0 | 2.5 | the logic is one committed-offsets read and three branches; the tests (six cases, a deleted-offset race, upgrade) are the bulk. 2.0 if the broker admin client needs wiring the source does not have |
-| MO-4 | conduit | Sink group import: CLI preflight (`offsets_missing`, `group_active`), and writes `groupID` and `import.requireCommittedOffsets: true` on the pipeline. Needs KF-1 | 1 | 1.5 | 4 | 1.0 | 2.5 | a preflight over the Kafka admin client the CLI already uses for the topic reader, plus two settings in the emitted pipeline |
-| MO-5 | conduit | MirrorMaker 2: read `connect-offsets`, commit `N+1` to a new group, refuse an existing one; writes `groupID` and `import.requireCommittedOffsets: true` on the pipeline. Needs KF-1 | 1 | 1.5 | 4 | 1.0 | 2.5 | one reader, one group commit, refusals |
-| MO-6 | conduit | Runbooks, `llms.txt`, `conduit.io` docs, `--json` goldens, harness promotion, release notes text | 2 | 0.75 | 1 | 0.25 | 1.0 | docs and goldens |
-| | | | | **12.75** | | **6.25** | **19.0** |
+| MO-1 | `conduit-connector-mysql` | `source/dbzoffset`: parse, shape and offline checks, GTID-set arithmetic, plan, errors, golden and fuzz and property tests. No I/O. Written to #268's types | 1 | 1.5 | 4 | 1.0 | 2.5 | about 1.5k lines, the shape of `pg#411` |
+| MO-2 | `conduit-connector-mysql` | `cdc.import.debeziumOffset` in `Open`, live checks (identity, GTID subset, purge, GTID-event find with scan fallback, `gtid_not_next`), the anchoring rules and guard, table coverage, SDK-refusal test, chaos and external-state tests, real-Debezium e2e incl. T1b. Needs #268 merged | 1 | 3.5 | 4 | 1.0 | 4.5 | the largest: wiring, the anchor work and three test suites; the tests dominate. 4.5 if T4 forces a handled snapshot-offset shape |
+| MO-3 | `conduit` | CLI for MySQL: stop, read, dry run (`--peek` row count), proof from the change topic and `--attest-snapshotted-tables`, cutover, `--check-rollback`, report fields, harness goldens; `--finish-import` and the pin only if MO-2's SDK-refusal test fails. Needs the CLI design's shared surface (#3004) | 1 | 2.5 | 4 | 1.0 | 3.5 | glue over MO-1's package and the Postgres CLI's journal and offset readers. +2.0 build if #3004 has not landed |
+| KF-1 | `conduit-connector-kafka` | **Kafka source never starts from an unestablished position** (design below, _KF-1: the Kafka source guard_): saved-position case, no-position case with an incomplete group, and the explicit `import.requireCommittedOffsets` setting the CLI writes on every imported Kafka pipeline. Coded errors, guards, chaos and upgrade tests, runbook | 1 | 1.5 | 4 | 1.0 | 2.5 | the logic is one committed-offsets read and three branches; the tests (six cases, a deleted-offset race, upgrade) are the bulk. 2.0 if the broker admin client needs wiring the source does not have |
+| MO-4 | `conduit` | Sink group import: CLI preflight (`offsets_missing`, `group_active`), and writes `groupID` and `import.requireCommittedOffsets: true` on the pipeline. Needs KF-1 | 1 | 1.5 | 4 | 1.0 | 2.5 | a preflight over the Kafka admin client the CLI already uses for the topic reader, plus two settings in the emitted pipeline |
+| MO-5 | `conduit` | MirrorMaker 2: read `connect-offsets`, commit `N+1` to a new group, refuse an existing one; writes `groupID` and `import.requireCommittedOffsets: true` on the pipeline. Needs KF-1 | 1 | 1.5 | 4 | 1.0 | 2.5 | one reader, one group commit, refusals |
+| MO-6 | `conduit` | Runbooks, `llms.txt`, `conduit.io` docs, `--json` goldens, harness promotion, release notes text | 2 | 0.75 | 1 | 0.25 | 1.0 | docs and goldens |
+| | | | | **12.75** | | **6.25** | **19.0** | |
 
 Ranges and assumptions: MO-3 is 3.5 only if the shared CLI surface (#3004) has merged; add 2.0 build if its
 flags, offset readers and journal are still to be written. The exact-skip option adds about 1 build day to MO-2
