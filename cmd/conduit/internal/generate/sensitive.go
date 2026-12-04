@@ -595,7 +595,7 @@ func specificDataPath(ref string) bool {
 var nounField = map[string]string{
 	nounSSN: "ssn", nounEmail: "email", nounPassword: "password", nounPhone: "phone",
 	nounCard: "card_number", nounDOB: "date_of_birth", nounAddress: "address", nounIBAN: "iban",
-	nounAccount: "account_number", nounToken: "token", nounAPIKey: "api_key", nounSecret: "secret",
+	nounAccount: "account_number", nounToken: "token", nounAPIKey: "api_key", nounSecret: nounSecret,
 	nounCredential: "credential", nounPassport: "passport", nounLicense: "license_number",
 	nounNationalID: "national_id", nounRouting: "routing_number", nounTaxID: "tax_id",
 	nounHealth: "health", nounBiometric: "biometric", nounPrivateKey: "private_key",
