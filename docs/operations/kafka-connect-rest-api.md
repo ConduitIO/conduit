@@ -22,6 +22,7 @@ conduit run --api.kafka-connect.address 127.0.0.1:8083
 | Setting | Meaning |
 | --- | --- |
 | `api.kafka-connect.address` | Where the listener serves. Empty (the default) serves nothing. `8083` is the port Strimzi and most tools expect. |
+| `api.kafka-connect.delete-mode` | `refuse` (default) or `soft`; see _Deleting a connector_. |
 | `api.token`, `api.token-file` | The same token as the other APIs. A non-loopback address needs one. |
 
 Credentials are `Authorization: Bearer <token>`, or HTTP Basic with any user name and the token as the password
@@ -88,10 +89,53 @@ read followed by a write can never store the placeholder. A `[hidden]` with noth
 accepted with approximated entries carries a `Warning: 199 conduit "kc.translation_approximated"` header, and
 `tasks.max` above 1 carries `kc.tasks_max_reduced` (a connector runs one task).
 
-## Not served yet
+## Pause, resume, stop, restart
 
-Pause, resume, stop, restart and `DELETE` are not served in this release. A call to one answers `404` or `405` in
-Kafka Connect's error body (`HTTP 404 Not Found`, `HTTP 405 Method Not Allowed`).
+`PUT .../pause` and `.../stop` stop the pipeline gracefully and wait for it: when they answer, in-flight records are
+drained and the positions are durably checkpointed.
+Conduit has one graceful stop, so the two differ only in what the status reports (`PAUSED` or `STOPPED`; a stopped
+connector lists no tasks). In Kafka Connect, pause keeps tasks assigned and stop releases them. `PUT .../resume`
+starts the pipeline from its stored position. `POST .../restart` and `.../tasks/0/restart` stop and start it again;
+with `includeTasks` or `onlyFailed` in the query it answers `202` with the status, otherwise `204`. A connector that
+was paused or stopped is not started by a restart. Restarting a pipeline in recovery backoff answers `409`
+`kc.rest.conflict_retry`: its own recovery proceeds. State changes are reported from the pipeline, so a pipeline
+stopped from the web UI shows as `STOPPED`.
+
+## Deleting a connector
+
+Kafka Connect keeps the offsets of a deleted connector, so a connector created again under the same name resumes.
+Deleting a Conduit pipeline deletes its position, so a connector created again would read its source from the start
+and deliver every row again, with no error. Nothing here does that unless the caller says so.
+
+`--api.kafka-connect.delete-mode` picks what `DELETE /connectors/{name}` does to a connector whose pipeline holds a
+position. A connector that never ran is deleted normally (`204`) in both modes. A connector whose pipeline is running
+counts as holding a position, because a young connector can show none and hold one a moment later; and a position
+that appears between that check and the delete is found after the pipeline has stopped, and keeps the delete from
+happening.
+
+| Mode | `DELETE` of a connector that has run |
+| --- | --- |
+| `refuse` (default) | `409` `kc.rest.delete_discards_offsets`. Nothing is stopped or deleted; the pipeline keeps running. |
+| `soft` | Stops the pipeline gracefully, keeps the pipeline and its position, hides the connector (`404` on every read), answers `204`. |
+
+Either mode takes the header `X-Conduit-Discard-Offsets: true`, which deletes the pipeline and its position (the
+answer carries `Warning: 299 conduit "offsets discarded"`).
+
+**Strimzi and Terraform cannot delete a connector that has run in `refuse` mode**, because neither can send the
+header. For Strimzi it is worse than a failed call: a `KafkaConnector` has no finalizer, so deleting the resource
+removes it from Kubernetes at once, the operator's reconcile keeps sending `DELETE` and getting `409`, and the
+pipeline keeps running and delivering with no resource describing it. No data is lost or duplicated, but the intent
+(stop it) is not carried out, which is why the refusal is loud: an ERROR log line per refused call,
+`conduit_kcrest_delete_refused_total`, and `GET /conduit/connectors?state=orphaned`. Use `soft` for these tools.
+
+In `soft` mode, creating the connector again (`POST` or `PUT .../config`) with an identical config un-deletes it and
+starts it from the retained position. A different config answers `409` `kc.rest.retained_offsets_mismatch`, naming
+the keys that differ, and starts nothing; send the original config, or `X-Conduit-Discard-Offsets: true`, or
+`DELETE /conduit/connectors/{name}/retained`, which discards the old pipeline and position and logs it. A
+soft-deleted pipeline is still a pipeline: a Postgres source keeps its replication slot (and, with
+`logrepl.autoCleanup` off, retains WAL), a Kafka source keeps its consumer-group seat. Check
+`conduit_kcrest_soft_deleted_connectors` and `GET /conduit/connectors?state=deleted`. A soft-deleted connector is
+never reaped automatically, and retained offsets never expire, so nothing starts fresh on its own at any age.
 
 These exist in Kafka Connect and are deliberately deferred. They answer `501` with `kc.rest.not_implemented`:
 
@@ -139,6 +183,28 @@ to keep. On an update of an existing key `[hidden]` is accepted and keeps the st
 
 **Remediation.** Send the real value as a config-provider reference, for example
 `${file:/path/to/secrets.properties:password}`.
+### `kc.rest.delete_discards_offsets`: HTTP 409
+
+**Symptom.** `DELETE` answers `409`; a Terraform `destroy` fails with "timeout on deleting connector sync", or a
+deleted Strimzi `KafkaConnector` leaves a pipeline that keeps running.
+
+**Diagnosis.** The connector has run, so its pipeline holds a position, and the listener is in `refuse` mode.
+`GET /conduit/connectors?state=orphaned` lists the connectors whose last request was a refused delete.
+
+**Remediation.** To keep the offsets (what Kafka Connect does), start Conduit with
+`--api.kafka-connect.delete-mode=soft`. To delete and discard them, repeat the `DELETE` with
+`X-Conduit-Discard-Offsets: true`. To stop an orphaned pipeline without deleting it, `PUT .../stop` or
+`conduit pipelines stop`.
+
+### `kc.rest.retained_offsets_mismatch`: HTTP 409
+
+**Symptom.** A create is refused after the connector was deleted in `soft` mode; a Strimzi resource shows
+`NotReady` with this message.
+
+**Diagnosis.** The retained position belongs to the old config, and this one differs in the keys the message names.
+
+**Remediation.** Send the original config to resume. To start over, `DELETE /conduit/connectors/{name}/retained`
+(logged), then create it.
 
 ### `kc.rest.conflict_retry`: HTTP 409
 

@@ -24,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/http/apisec"
 	"github.com/conduitio/conduit/pkg/kcmigrate/rules"
@@ -46,6 +47,8 @@ type Config struct {
 	// WorkerID is the worker_id reported in statuses; Conduit is one worker.
 	// Defaults to "conduit".
 	WorkerID string
+	// DeleteMode is DeleteRefuse (the default when empty) or DeleteSoft.
+	DeleteMode string
 }
 
 // defaultWorkerID is the worker_id of statuses and the kafka_cluster_id of
@@ -66,6 +69,38 @@ type Pipelines interface {
 	StopAndWait(ctx context.Context, id string) error
 }
 
+// Positions says whether a pipeline holds a position that a delete would
+// discard. An error is treated as "holds one": the adapter fails closed.
+type Positions interface {
+	HasPosition(ctx context.Context, pipelineID string) (bool, error)
+}
+
+// ErrPositionHeld is returned by a [Discarder] that was not allowed to discard
+// a position and found one.
+var ErrPositionHeld = cerrors.New("kcrest: the pipeline holds a position")
+
+// Discarder deletes a pipeline with its connectors, processors and positions.
+//
+// allowPositionLoss is true only when the caller said, in so many words, to
+// discard offsets. When it is false the Discarder checks, after the pipeline
+// has stopped and before it deletes anything, that no position exists, and
+// returns [ErrPositionHeld] if one does: a position can appear between the
+// adapter's own check and the delete (a young connector's first ack lands
+// while its run drains), and that check cannot see it.
+type Discarder interface {
+	Discard(ctx context.Context, pipelineID string, allowPositionLoss bool) error
+}
+
+// Delete modes, the values of api.kafka-connect.delete-mode.
+const (
+	// DeleteRefuse is the default: DELETE of a connector whose pipeline holds
+	// a position is refused.
+	DeleteRefuse = "refuse"
+	// DeleteSoft stops and hides the connector and keeps its pipeline and
+	// position, so a connector created again under the name resumes.
+	DeleteSoft = "soft"
+)
+
 // Importer creates or updates a pipeline from a config, tagged as
 // provisioned by the API, as one atomic change: see
 // provisioning.Service.ImportAPI, which satisfies it.
@@ -78,6 +113,8 @@ type Deps struct {
 	Store     *Store
 	Pipelines Pipelines
 	Importer  Importer
+	Positions Positions
+	Discarder Discarder
 	Engine    *rules.Engine
 	Logger    log.CtxLogger
 	// Registry may be nil, which skips metrics.
@@ -90,6 +127,8 @@ type Server struct {
 	store     *Store
 	pipelines Pipelines
 	importer  Importer
+	positions Positions
+	discarder Discarder
 	parser    *yaml.Parser
 	locks     nameLocks
 	engine    *rules.Engine
@@ -104,16 +143,20 @@ func New(cfg Config, d Deps) *Server {
 	if cfg.WorkerID == "" {
 		cfg.WorkerID = defaultWorkerID
 	}
+	if cfg.DeleteMode == "" {
+		cfg.DeleteMode = DeleteRefuse
+	}
 	if cfg.Commit == "" {
 		cfg.Commit = vcsRevision()
 	}
 	s := &Server{
-		cfg: cfg, store: d.Store, pipelines: d.Pipelines, importer: d.Importer, engine: d.Engine,
+		cfg: cfg, store: d.Store, pipelines: d.Pipelines, importer: d.Importer, positions: d.Positions, discarder: d.Discarder, engine: d.Engine,
 		parser:  yaml.NewParser(d.Logger),
 		logger:  d.Logger.WithComponent("kcrest.Server"),
 		metrics: newMetrics(d.Registry),
 		token:   sha256.Sum256([]byte(cfg.Token)),
 	}
+	s.metrics.softDeleted(d.Registry, s.countSoftDeleted)
 	s.handler = s.routes()
 	return s
 }
@@ -156,7 +199,14 @@ func (s *Server) routes() http.Handler {
 	add("/health", handlers{http.MethodGet: s.getHealth})
 	add("/connector-plugins", handlers{http.MethodGet: s.getPlugins})
 	add("/connectors", handlers{http.MethodGet: s.listConnectors, http.MethodPost: s.createConnector})
-	add("/connectors/{name}", handlers{http.MethodGet: s.getConnector})
+	add("/connectors/{name}", handlers{http.MethodGet: s.getConnector, http.MethodDelete: s.deleteConnector})
+	add("/connectors/{name}/pause", handlers{http.MethodPut: s.pause})
+	add("/connectors/{name}/resume", handlers{http.MethodPut: s.resume})
+	add("/connectors/{name}/stop", handlers{http.MethodPut: s.stop})
+	add("/connectors/{name}/restart", handlers{http.MethodPost: s.restart})
+	add("/connectors/{name}/tasks/{task}/restart", handlers{http.MethodPost: s.restartTask})
+	add("/conduit/connectors", handlers{http.MethodGet: s.listRetained})
+	add("/conduit/connectors/{name}/retained", handlers{http.MethodDelete: s.discardRetained})
 	add("/connectors/{name}/config", handlers{http.MethodGet: s.getConfig, http.MethodPut: s.putConfig})
 	add("/conduit/connectors/{name}/report", handlers{http.MethodGet: s.getReport})
 	add("/connectors/{name}/status", handlers{http.MethodGet: s.getStatus})

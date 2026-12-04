@@ -1585,11 +1585,13 @@ func (r *Runtime) serveKafkaConnectAPI(ctx context.Context, t *tomb.Tomb) error 
 		return cerrors.Errorf("load kafka connect rules: %w", err)
 	}
 	srv := kcrest.New(
-		kcrest.Config{Token: r.apiToken, Version: Version(false)},
+		kcrest.Config{Token: r.apiToken, Version: Version(false), DeleteMode: r.Config.API.KafkaConnect.DeleteMode},
 		kcrest.Deps{
 			Store:     kcrest.NewStore(r.DB),
 			Pipelines: kcPipelines{PipelineOrchestrator: r.Orchestrator.Pipelines, lifecycle: r.lifecycleService},
 			Importer:  r.ProvisionService,
+			Positions: kcPositions{r.Orchestrator},
+			Discarder: kcDiscarder{r.Orchestrator},
 			Engine:    engine,
 			Logger:    r.logger,
 			Registry:  r.metricsRegisterer,

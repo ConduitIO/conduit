@@ -124,6 +124,8 @@ func (c *RunCommand) Flags() []ecdysis.Flag {
 	flags.SetDefault("api.http.cors.allowed-origins", c.Cfg.API.HTTP.CORS.AllowedOrigins)
 	flags.SetDefault("api.http.ui.enabled", c.Cfg.API.HTTP.UI.Enabled)
 	flags.SetDefault("api.grpc.address", c.Cfg.API.GRPC.Address)
+	flags.SetDefault("api.kafka-connect.address", c.Cfg.API.KafkaConnect.Address)
+	flags.SetDefault("api.kafka-connect.delete-mode", c.Cfg.API.KafkaConnect.DeleteMode)
 	flags.SetDefault("api.allow-live-restart-apply", c.Cfg.API.AllowLiveRestartApply)
 	flags.SetDefault("log.level", c.Cfg.Log.Level)
 	flags.SetDefault("log.format", c.Cfg.Log.Format)

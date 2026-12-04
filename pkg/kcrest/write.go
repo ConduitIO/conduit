@@ -230,10 +230,17 @@ func (s *Server) write(w http.ResponseWriter, r *http.Request, name string, cfg 
 		s.writeRefusal(ctx, w, rf)
 		return
 	}
+	if err == nil && rec.DeletedAt != nil {
+		// A soft-deleted connector: an identical config revives it, a
+		// different one is refused, and a discard header starts over.
+		if s.reviveOrRefuse(w, r, rec, cfg, state, tr) {
+			return
+		}
+		rec, err = nil, ErrNotFound
+	}
 	switch {
-	case err == nil && (!put || rec.DeletedAt != nil):
+	case err == nil && !put:
 		writeConnectError(w, http.StatusConflict, "Connector "+name+" already exists")
-		return
 	case err == nil:
 		s.update(w, r, rec, cfg, tr)
 	case cerrors.Is(err, ErrNotFound):
@@ -356,6 +363,7 @@ func (s *Server) update(w http.ResponseWriter, r *http.Request, rec *Record, cfg
 	next := *rec
 	next.Config, next.Type, next.Topics, next.Report = cfg, tr.role, tr.topics, tr.report
 	next.Generation = rec.Generation + 1
+	next.DeleteRefusedAt = nil // the connector has been dealt with since
 	tr.pipeline.Description = marker(rec.Name, next.Generation) + tr.pipeline.Description
 
 	// Record first, then the pipeline (design, failure modes): a crash

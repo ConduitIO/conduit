@@ -23,6 +23,7 @@ import (
 
 	"github.com/conduitio/conduit/pkg/connector"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/conduitio/conduit/pkg/kcrest"
 	"github.com/conduitio/conduit/pkg/pipeline"
 	"github.com/conduitio/conduit/pkg/provisioning/config"
 	"github.com/matryer/is"
@@ -147,4 +148,76 @@ func TestKCUpdateIsAtomicAgainstRacingStarts(t *testing.T) {
 	defer mu.Unlock()
 	t.Logf("racing Starts: %d succeeded, %d refused", started, refused)
 	is.Equal(len(torn), 0) // no run was ever started on a half-applied config
+}
+
+// newPipelineWithSource creates, through the orchestrator, a pipeline with a
+// generator source and a log destination and returns its ID and the source.
+func newPipelineWithSource(t *testing.T, a *secAPI) (string, *connector.Instance) {
+	t.Helper()
+	is := is.New(t)
+	ctx := context.Background()
+	o := a.r.Orchestrator
+	pl, err := o.Pipelines.Create(ctx, pipeline.Config{Name: "kc-adapters"})
+	is.NoErr(err)
+	src, err := o.Connectors.Create(ctx, connector.TypeSource, "builtin:generator", pl.ID, connector.Config{
+		Name: "src", Settings: map[string]string{"format.type": "structured", "format.options.id": "int"},
+	})
+	is.NoErr(err)
+	_, err = o.Connectors.Create(ctx, connector.TypeDestination, "builtin:log", pl.ID, connector.Config{Name: "dst"})
+	is.NoErr(err)
+	return pl.ID, src
+}
+
+func TestKCPositions(t *testing.T) {
+	is := is.New(t)
+	a := startSecureAPI(t, nil)
+	id, src := newPipelineWithSource(t, a)
+	pos := kcPositions{a.r.Orchestrator}
+	ctx := context.Background()
+
+	has, err := pos.HasPosition(ctx, id)
+	is.NoErr(err)
+	is.True(!has) // a pipeline that never ran holds none
+
+	src.State = connector.SourceState{Position: []byte("p1")}
+	has, err = pos.HasPosition(ctx, id)
+	is.NoErr(err)
+	is.True(has)
+
+	src.State = &connector.SourceState{Position: []byte("p1")}
+	has, _ = pos.HasPosition(ctx, id)
+	is.True(has)
+
+	// A state shape the code does not know is assumed to hold a position.
+	src.State = struct{ Unknown int }{1}
+	has, _ = pos.HasPosition(ctx, id)
+	is.True(has)
+
+	// An error is returned, not swallowed: the adapter then refuses to delete.
+	_, err = pos.HasPosition(ctx, "no-such-pipeline")
+	is.True(err != nil)
+}
+
+func TestKCDiscarder(t *testing.T) {
+	is := is.New(t)
+	a := startSecureAPI(t, nil)
+	id, src := newPipelineWithSource(t, a)
+	ctx := context.Background()
+	before := a.pipelineCount()
+
+	// With a position and no permission to lose it: nothing is deleted.
+	src.State = connector.SourceState{Position: []byte("p1")}
+	err := kcDiscarder{a.r.Orchestrator}.Discard(ctx, id, false)
+	is.True(cerrors.Is(err, kcrest.ErrPositionHeld))
+	is.Equal(a.pipelineCount(), before)
+	_, err = a.r.Orchestrator.Pipelines.Get(ctx, id)
+	is.NoErr(err)
+
+	// With permission it goes, connectors and all.
+	is.NoErr(kcDiscarder{a.r.Orchestrator}.Discard(ctx, id, true))
+
+	is.Equal(a.pipelineCount(), before-1)
+	_, err = a.r.Orchestrator.Pipelines.Get(ctx, id)
+	is.True(err != nil)
+	is.Equal(len(a.r.Orchestrator.Connectors.List(ctx)), 0) // and its connectors went with it
 }
