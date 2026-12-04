@@ -1,0 +1,23 @@
+schemaVersion: 1
+id: es-sink-url-list
+family: elasticsearch-sink
+description: >-
+  Elasticsearch sink whose connection.url lists two nodes. The destination takes one host, so the entry is refused and the host is a variable.
+provenance:
+  source: synthetic
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {kafka-connect-elasticsearch: "16.0.0", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  notes: [kc.setting_required]
+  entries:
+    - {key: connection.url, status: unsupported, blocking: true, code: kc.key_unsupported}
+covers:
+  - class: io.confluent.connect.elasticsearch.ElasticsearchSinkConnector
+    keys: [connection.url]
+emits:
+  - {plugin: builtin:kafka, role: source}
+  - {plugin: elasticsearch, role: destination}
+run: {tier: offline}

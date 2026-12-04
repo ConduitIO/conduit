@@ -1,0 +1,21 @@
+schemaVersion: 1
+id: es-sink-uppercase-topic
+family: elasticsearch-sink
+description: >-
+  A topic with uppercase letters: Kafka Connect rewrites it to a valid index name, the destination uses it verbatim, so the index name differs. Blocking, accepted by --accept-gaps.
+provenance:
+  source: synthetic
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {kafka-connect-elasticsearch: "16.0.0", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  notes: [kc.output_shape_differs]
+covers:
+  - class: io.confluent.connect.elasticsearch.ElasticsearchSinkConnector
+    keys: [topics]
+emits:
+  - {plugin: builtin:kafka, role: source}
+  - {plugin: elasticsearch, role: destination}
+run: {tier: offline}
