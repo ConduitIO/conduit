@@ -27,8 +27,15 @@ Three consequences are the point.
   the #2997 counter.
 - **The skip is explicit.** A record is acked past only after the DLQ has durably taken it, and only if the operator
   configured a DLQ that tolerates rejects. Nothing is dropped, coerced or truncated.
-- **No protocol change, no new config key in the engine.** The wire form is two metadata keys. That is also the main
-  risk, and it is why the first adopter must be a built-in connector (see _Compatibility_ and open decision 1).
+- **No protocol change, no new config key in the engine, and the engine enforces who may use the marker.** The wire form is
+  two metadata keys. This is **not a protocol change**: it is a convention on top of metadata, and a typed protocol field
+  (Alternative B) is the follow-up. Because a convention can be spoofed, the engine honors the marker **only from built-in
+  connectors that it lists as reject-capable**, and treats the marker on any other source as a fatal coded error. That is
+  enforcement in the engine, not a rule about who emits it.
+
+The feature runs on **both engines**, with the classic path specified in full (the nack goes in `SourceAckerNode`, where the
+ack and nack handlers and the ordering semaphore are registered). Open decision 3 offers arch v2 only, refused on classic with a
+coded error, as the alternative.
 
 ## Context
 
@@ -50,158 +57,46 @@ carries the new schema state, checkpoints before it, and then halts once the mar
 `ErrorCodeSchemaDriftPolicyUnsupported`: "reserved for a future version (route drifted records to a DLQ instead of
 halting)". This document is that future version, for decode failures first.
 
-### What the engine does with such an error
-
-`SourceTask.Do` (arch v2, `pkg/lifecycle-poc/funnel/source.go`) wraps a read error as `failed to read from source: %w`;
-the classic `SourceNode` (`pkg/lifecycle/stream/source.go:88-90`) wraps it as `error reading from source: %w`. Neither
-marks it fatal, so the run is recovered with backoff (`pkg/lifecycle/service.go`, `pkg/lifecycle-poc/service.go`).
-
-Reproduction. Commit `7823a228` (`origin/main`, 2026-12-03). Throwaway copy of the #3484 test
-`TestPoisonRecord_DefaultDLQ_RecoversForever` in each engine's package, with the source plugin mock changed to fail its
-stream with `decode failed: unsupported column type` and the destination left healthy (not committed):
-
-```
-$ go test ./pkg/lifecycle/ -run TestReproSourceReadError -count=1 -v          # classic
-    runs=8 statuses=[Running Recovering Running Recovering ... Running]
-$ go test ./pkg/lifecycle-poc/ -run TestReproSourceReadError -count=1 -v      # arch v2
-    runs=8 statuses=[Running Recovering Running Recovering ... Recovering]
-```
-
-Eight runs in 0.06 s, never `Degraded`, on both engines. With the production backoff it is the same loop slowed to the
-10-minute `max-delay`. A CDC source that hits one undecodable event blocks every later change behind it and never tells
-the operator why in the status.
-
-The #2997 counter does not bound it. PR #3521 counts a run only when it "ends in a nack" with no progress ack; its own
-description says "other causes neither count nor reset". A source read failure is an "other".
-
-### The DLQ path a reject would join
-
-- **Arch v2.** `Worker.Nack` calls `DLQ.Nack` and then acks to the source only the positions the DLQ took
-  (`pkg/lifecycle-poc/funnel/worker.go:1330`, `dlq.go:150`). `DLQ.Nack` applies the pipeline-wide window, takes `writeMu`,
-  writes synchronously (`sendToDLQ`), and returns a fatal error if the write fails, because "recovering could lead to an
-  endless loop of restarts". With threshold 0 it takes nothing and returns the record's error, **except** that an error
-  carrying a code on the closed list is made fatal (`enginefatal.Classify`, `pkg/lifecycle/enginefatal/enginefatal.go`).
-- **Classic.** `DLQHandlerNode.Nack` (`pkg/lifecycle/stream/dlq.go:135`) does the same on the message path, and a node that
-  creates a message can nack it directly: `SourceNode.Run` already does `msg.Nack(err, n.ID())` when a send fails (line 168).
-- **One DLQ per pipeline on arch v2** (#3508): window and threshold are pipeline-wide, DLQ writes go through one connector
-  one at a time (`writeMu`), open and close are reference counted, and the DLQ holds no positions, so a worker acks only
-  its own source.
-- **The DLQ record.** `dlqRecord` builds `Position`, `Operation = create`, `After = StructuredData(r.Map())` with the whole
-  failed record inside, plus `conduit.dlq.nack.error` and `conduit.dlq.nack.node.id` (the task or node ID) in metadata
-  (`dlq.go:257`, keys defined in `conduit-commons@v0.14.0/opencdc/metadata.go:103-106`). Processor input isolation (#3190) keeps
-  that record faithful to what reached the processor.
-- **Ack after durable position.** The source plugin is told about an ack only after the position write has flushed
-  (`Source.onPersistFlushed`, `docs/architecture/guarantees.md`, Guarantee 1). Acks are released in order and the backlog is
-  bounded (#3446).
-- **The recovery bound** (#3481 design, merged; #3521 implementation, open) counts nack-driven recoveries per source that made
-  no progress, and treats a DLQ-taken ack as a progress ack.
-
-## Constraints
-
-- **Invariant 1.** A reject's position is acked upstream only after the DLQ has durably taken the record. No component
-  acks it early to keep up.
-- **Invariants 2 and 3.** Positions stay monotonic. A reject is never dropped without delivery or a DLQ write, in the
-  error, shutdown and rebalance paths too. A DLQ write that fails halts and acks nothing past the previous position.
-- **Invariant 4.** Ordering per source partition. A reject occupies its place in the position order. Acks are released in
-  that order.
-- **Invariant 6.** No silent coercion. The connector never substitutes a null, a default or a lossy value for what it
-  could not decode, and never truncates the raw bytes. The engine never parses them.
-- **Fail closed** (October 2026 rules). Where the engine cannot tell whether continuing is safe, it stops with a coded
-  error. A skip is a loudly named opt-in, here the operator's DLQ configuration.
-- **"Documented limitation" is not available** for data loss. Anything in this design that could drop a record is fixed
-  or fails closed.
-- **The connector protocol is breaking-change territory.** This design adds no protocol field.
-- **The fatal list is closed on purpose** (`enginefatal.go`): a code joins only if it recurs for the same record and
-  configuration independent of any external system, and the engine must mint it, not take it from connector text.
-- **No new config key in the engine, no DSL.** The DLQ's existing window and threshold are the policy.
-- **Backward compatibility.** Pipeline configs, DLQ configs and the DLQ record shape are readable by N+1 unchanged.
-- **Official SDKs are Go, Python, TypeScript and Rust.** A wire form that is two metadata keys needs no SDK release to be
-  correct. A helper in each SDK is convenience.
-
-## Alternatives considered
-
-### A. A reject record, recognized at the source boundary and nacked there (chosen)
-
-The source emits a record in the event's place with the raw bytes and the two metadata keys. The engine turns it into a
-nack at the source task. Wire form: metadata, additive, no protocol version.
-
-### B. A typed field in the protocol
-
-A `rejection` message on `opencdc.v2.Record` (in `conduit-commons`) or a side list on `Source.Run.Response`, plus capability
-negotiation through the protocol version.
-
-Not now, and probably the end state. A side list loses the order between records and rejects, so it has to be a field of
-the record, which means changing `opencdc.v2.Record`: the one contract every SDK, the Kafka Connect wrapper and the engine
-share. It needs the protocol versioning discussion CLAUDE.md requires and parity across the full-tier SDKs. What it buys is
-real: a typed contract, and a handshake that makes an older engine refuse the newer plugin. Option A is designed so that
-moving to B changes the carrier and nothing else: the semantics, the codes and the DLQ shape are the same.
-
-### C. Each connector skips or dead-letters on its own
-
-A per-connector option such as `onDecodeError: skip | dlq` where the connector writes its own DLQ.
-
-Rejected. It bypasses the engine's window and threshold, the pipeline's DLQ target, the shared-DLQ write lock and the
-ordering of acks. Each connector would reinvent those, and `skip` is a silent drop, which is invariant 3. An opt-in flag
-that is off by default is also the shape CLAUDE.md names as not a resolution.
-
-### D. A "skip this record" error in the SDK
-
-`sdk.ErrSkipRecord`, handled in the SDK's run loop.
-
-Rejected. The SDK has no DLQ and no way to hand the bytes to one, so the only thing it can do with a skip is drop it.
-
-### E. Only bound the loop (the #2997 counter) and let the operator fix the data
-
-This is complementary, and it is what an unmarked source error keeps. It is not enough alone. For CDC, one poison event
-blocks every later change until a human edits the source. Some pipelines want the poison event set aside and the stream to
-continue. The explicit DLQ is how they say so.
-
-## Decision
-
-### The reject record
-
-A record is a **reject record** when its metadata contains a non-empty `conduit.source.reject.code`. The contract:
-
-| Field | Requirement |
-| --- | --- |
-| `Metadata["conduit.source.reject.code"]` | The connector's stable code, matching `^[a-z0-9_.]{1,64}$`, such as `postgres.decode_failed`. Never a secret, never record data |
-| `Metadata["conduit.source.reject.reason"]` | Human text, at most 1 KiB, no record data |
-| `Metadata["conduit.source.reject.version"]` | `"1"`. The engine honors only a version it knows |
-| `Position` | Non-empty. "Resume after this event": acking it moves the source past the event |
-| `Operation` | `create` |
-| `Payload.After` | `RawData` holding **exactly** the bytes the connector received and could not decode. No decoding, no re-encoding, no truncation |
-| `Key` | Optional. Only if the connector could read it without decoding the failed part |
-
-Obligations on the connector, and the acceptance suite checks them (`SRC-REJ-*`, PR 4):
-
-1. **Deterministic only.** Emit a reject only for a failure that recurs for the same bytes and configuration: malformed
-   input, an unsupported type. A transient failure (network, authentication, a registry timeout) stays an error and recovers,
-   as today. A connector that rejects a transient failure turns a retryable fault into a skipped record.
-2. **Reproducible.** After a restart from the previous position the source produces the same reject for the same event, so
-   a replayed DLQ copy is identical and can be de-duplicated by position and code.
-3. **No truncation.** If the bytes cannot be carried whole, the connector halts with an error instead.
-4. **Opt-in.** The connector exposes a setting (its own name; for Postgres, the reserved `dlq` value of
-   `logrepl.schemaDrift.policy` is a model, but decode failures need their own setting) whose default is the current
-   behavior, an error. Nothing changes for an existing pipeline.
-
 ### What the engine does
 
-At one place, right after `Read` returns and before any processor or destination sees a record, the engine checks each
-record for `conduit.source.reject.code`. A reject record is marked **nacked at the source task** with an error that carries
-the engine-minted code `source.record_rejected`, with the connector's code and reason as detail text. The check runs once. A
-processor that later sets the key has no effect, and a reject record never reaches a processor or a destination.
+One shared function in a new small package (`pkg/lifecycle/rejectmark`, with a `doc.go`) classifies a record read from a source.
+It takes the record and the **source connector's plugin name as resolved by the engine** (`plugin.PluginTypeBuiltin` or
+`PluginTypeStandalone`, `pkg/plugin/name.go`), which a plugin cannot influence. Its decision table:
 
-From there it is the existing nack:
+| Record carries `conduit.source.reject.code` | Source plugin | Result |
+| --- | --- | --- |
+| no | any | ordinary record, no change |
+| yes | built-in and on the engine's closed reject-capable list (`builtin:postgres` first) | **reject**, honored |
+| yes | built-in but not on the list, or standalone, or version unknown | **fatal coded error** `source.reject_marker_untrusted`, record not delivered, not acked, the run is not recovered |
 
-- **Arch v2.** The record's status is set to nack in `SourceTask.Do`'s batch, so later tasks skip it and `Worker.Nack` hands
-  it to `DLQ.Nack` with the source connector's ID as the task ID. The window, the write lock, the fatal-on-write-failure
-  rule and the ack of only what the DLQ took all apply unchanged.
-- **Classic.** `SourceNode.Run` calls `msg.Nack(rejectErr, n.ID())` for a reject record, instead of `Send`, as it already
-  does for a failed send. `DLQHandlerNode.Nack` does the rest.
+The list is a closed slice in the engine's code, like `enginefatal.fatalCodes`, and a connector joins it in a PR that states
+its position granularity and the transient-versus-deterministic argument. A standalone plugin can never join it, whatever it
+emits. The check runs once, at the source boundary, before any processor or destination sees the record. A processor that later
+sets the key has no effect, and a reject record never reaches a processor or a destination. The check is one map lookup of one
+key per record on the hot path, which the benchi gate covers; no performance claim is made until PR 2 has measured it.
 
-Both engines, or arch v2 only? Classic is still the default engine until the flip in v0.24 and is deleted in v0.25, so a
-feature in v0.23 that works on only one engine is a footgun. Classic support is small (one check, one `Nack`), so I plan
-both (open decision 3).
+A reject is turned into a nack carrying the engine-minted code `source.record_rejected`, with the connector's code and reason as
+detail text. From there it is the existing nack. The two engines reach it differently.
+
+- **Arch v2.** The record's status is set to nack inside `SourceTask.Do`'s batch, so later tasks skip it and `Worker.Nack` hands it
+  to `DLQ.Nack` with the source connector's ID as the task ID. The window, the write lock, the fatal-on-write-failure rule and the
+  ack of only what the DLQ took all apply unchanged.
+- **Classic.** The nack **cannot** be made in `SourceNode.Run`. The ack and nack handlers, the DLQ forward and the ordered
+  semaphore ticket are registered downstream in `SourceAckerNode.Run` (`pkg/lifecycle/stream/source_acker.go:73-77`), and
+  `Message.Nack` with no nack handler becomes `no nack handler on message ...` (`message.go:231-233`), a run error and so the
+  recovery loop again, with ack order lost. The classic handler is specified as follows:
+  1. `SourceNode` does not classify. It sends every record on, as today.
+  2. In `SourceAckerNode.Run`, after `sem.Enqueue()`, `DLQHandlerNode.Add(1)`, `registerAckHandler` and `registerNackHandler`
+     (lines 73-77) and **instead of** `base.Send`, a record classified as a reject is nacked with `msg.Nack(rejectErr, n.ID())`.
+     The nack handler takes the semaphore in ticket order, calls `DLQHandlerNode.Nack` (window, synchronous DLQ write, fatal on
+     failure), and on success forwards the ack of that position to the source, exactly as for any nack that arrives from
+     downstream.
+  3. The untrusted-marker case returns the fatal coded error from the same place, after the handlers are registered so the
+     message is accounted for, and ends the run without recovery.
+  4. The reject never enters the node chain after `SourceAckerNode`, so no processor or destination sees it.
+
+  Because the ticket was taken before the nack, ack order across a reject is preserved by the existing semaphore, which is
+  what the ordering test (PR 3) asserts: `[r1, x2, r3]` acks `p1, p2, p3` in order even when the DLQ write of `x2` is delayed.
 
 ### The three outcomes
 
@@ -265,27 +160,37 @@ shared destination's `sharedMu`, so the documented order `sharedMu` then `writeM
 held while taking another lock. That is a claim from code reading of `doTask` and `DLQ.Nack`, not a run; PR 2 tests it with
 several sources, a shared destination and concurrent rejects and destination nacks.
 
-### Compatibility, and the hazard in it
+### Compatibility, and what the engine enforces
 
-The metadata form is additive and every existing pipeline is unchanged. There is one real hazard: **an older engine does not
-know the marker and would deliver a reject record to the destination as an ordinary record**, raw undecodable bytes in the
-payload, silently. That is a data-change gap, and it cannot be documented away.
+The metadata form is additive and every existing pipeline is unchanged. **This is not a protocol change.** It is a convention in
+opaque metadata, and nothing about `conduit-connector-protocol`, `opencdc.v2.Record` or the SDKs is altered, so the "never change the
+protocol without a versioning discussion" rule is not triggered by this document. Its limit is real: a convention is not a
+contract. The follow-up is Alternative B, a typed field on the record with negotiation through the protocol version, which gives a
+real handshake, lets standalone connectors use rejects, and replaces the engine's allowlist. That is a separate design and a
+separate versioning discussion.
 
-How it is closed, and where it is not yet:
+The hazards of a convention, and how each is closed:
 
-- **Old connector, new engine.** Fine. An old connector has no setting to enable rejects, and the commons config validation
-  rejects an unrecognized parameter at `Configure` (`conduit-commons@v0.14.0/config/config.go:89-112`), so a pipeline that sets
-  it fails to start. That is fail closed.
-- **New built-in connector, old engine.** Impossible. A built-in connector ships inside the engine, so they move together; a
-  downgrade of the engine downgrades the connector, and the pipeline's new setting is then unrecognized and the pipeline refuses
-  to start.
-- **New standalone connector, old engine.** **Not closed.** The standalone binary of the same connector, dropped into an older
-  engine with the option enabled, would emit rejects that the engine delivers as data. No protocol-free handshake exists:
-  the engine cannot inject a capability key into a connector's config, because the same validation would reject the key.
-  So the interim is a rule, not a hope: **the first release exposes rejects only in built-in connectors**, the standalone build
-  of the connector does not declare the setting, and the SDK helper is not published as supported API. Standalone adoption waits
-  for option B's protocol negotiation, which gives the handshake. This is a constraint I am asking to confirm, not a deferral
-  of a fix. If it is not acceptable, the alternative is to wait for B before shipping anything (open decision 1).
+- **Spoofing.** The engine does not trust the key from a source because the key is present. Only a built-in connector on the
+  closed reject-capable list can produce a reject, and the same key from any other source stops the run with
+  `source.reject_marker_untrusted`. Metadata derived from data (Kafka headers, tags) therefore cannot divert a valid record to the
+  DLQ and ack it past the destination. The built-in Kafka connector is not on the list. By its own documentation
+  (`conduit-connector-kafka@v0.18.0/connector.yaml:18-21`, read, not run) a header is emitted as `kafka.header.<key>`, so a header
+  named `conduit.source.reject.code` becomes `kafka.header.conduit.source.reject.code`, not the marker. Both layers apply
+  independently: the prefix, and the allowlist.
+- **Capable connector relaying data.** A listed connector must strip reserved keys from data-derived metadata (obligation 5), and
+  the acceptance suite checks it.
+- **Standalone connector on an older engine.** An older engine does not know the marker and would deliver the record as data.
+  Standalone connectors are not allowed to emit rejects, the SDK helper is not published as supported API, and a standalone
+  build of a listed connector does not declare the setting, so the setting is refused at `Configure` by commons' unrecognized-
+  parameter validation (`conduit-commons@v0.14.0/config/config.go:89-112`, read, not run). A third party that emits the key anyway
+  is not protected on an old engine; on a new engine it is stopped. This residual is outside what an engine-side check can close,
+  and it is why standalone adoption waits for B.
+- **New built-in connector on an old engine.** Impossible: built-in connectors ship in the engine, so they move together, and a
+  downgrade makes the setting unrecognized, so the pipeline refuses to start (fail closed).
+- **A producer halting a pipeline.** Where a non-listed source copies a data-derived key onto the reserved name (not the case for
+  Kafka per above), the fatal error makes it possible for an upstream producer to halt the pipeline. That is the safe direction
+  (nothing is diverted or skipped) and is the deliberate trade, listed in the failure modes.
 
 ## Failure modes
 
@@ -299,7 +204,11 @@ How it is closed, and where it is not yet:
 | Reject record has an empty position | Fatal, stored position untouched | existing guard |
 | Connector rejects a transient failure | The record is quarantined and acked: a connector bug. The acceptance case that injects a transient fault must see an error, not a reject. The DLQ copy allows a replay | SRC-REJ-1 |
 | Reject payload larger than the DLQ can take | DLQ write fails: fatal, nothing acked. The connector may not truncate | `Degraded` |
-| A record from data carries `conduit.source.reject.code` (foreign headers copied into metadata) | The engine treats it as a reject: it goes to the DLQ or halts. That fails in the closed direction: more records set aside, none passed silently. Whether the built-in Kafka source copies headers into metadata is UNVERIFIED | reject counter |
+| Marker on a record from a standalone or unlisted source | Fatal `source.reject_marker_untrusted`, not delivered, not acked, no recovery. A spoof cannot divert a record to the DLQ and ack it | coded error, `Degraded` |
+| Upstream data produces the reserved key through a listed connector | The connector strips it (obligation 5); the acceptance case injects it on every metadata path | SRC-REJ-5 |
+| Upstream producer makes an unlisted source emit the key | Halts the pipeline, the safe direction; the built-in Kafka source prefixes headers (`kafka.header.`), so it is not exposed by reading its documentation | coded error |
+| Classic: marker nacked before the handlers exist | Not possible by construction: classification and nack are in `SourceAckerNode` after `registerNackHandler` | PR 3 test, guard |
+| Reject with a position coarser than one event | Would let an ack skip undelivered records. Prevented by the contract and the per-connector acceptance case, and the connector halts instead when it cannot give a fine position | SRC-REJ-2 |
 | A processor sets the key | Ignored. The check runs once, at the source boundary | test |
 | Unknown `version` value | Not honored as a reject; the connector's contract is wrong, so the engine fails the run with a coded error rather than passing the record on | coded error |
 | Mixed batch `[r, x, r]` on arch v2 | Ack order `p1, p2, p3` preserved; `x` skips every task after the source | ordering test |
@@ -373,7 +282,14 @@ Every test below is verified to fail without the change and pass with it where t
 - **Upgrade and downgrade.** As above, including the downgrade refusal.
 - **Fuzz**: the reject contract parser (code pattern, version, sizes) with a seed corpus, in the repo's native Go fuzzing, short in
   CI and long on the nightly. The raw bytes are never parsed, so there is no payload fuzz target.
-- **Acceptance** (`SRC-REJ-*` in suite v2): a deterministic bad event produces a reject at the right position; a transient
+- **Trust enforcement, both engines.** The marker from a standalone source, from a built-in source not on the list, and with an
+  unknown version: each ends the run with `source.reject_marker_untrusted`, nothing delivered, nothing acked, no `Recovering`.
+  The marker from the listed source is honored. A processor that sets the key changes nothing. Guard
+  `reject-marker-trusted-only-from-listed-builtin`.
+- **Classic handler.** `[r1, x2, r3]` through the real `SourceAckerNode` with the DLQ write of `x2` delayed: acks arrive `p1, p2, p3`;
+  a DLQ write failure acks `p1` only; the same test fails if the nack is moved back into `SourceNode` (it hits `no nack handler`).
+  Guard `classic-reject-nacked-in-source-acker`.
+- **Acceptance** (`SRC-REJ-*` in suite v2): a deterministic bad event produces a reject at the right position (SRC-REJ-2: strictly between its neighbours, resume yields the next undelivered event; SRC-REJ-5: reserved keys injected through every data-derived metadata path never reach the engine as a marker); a transient
   fault produces an error, not a reject; replay after restart gives the same reject; no truncation; no record data in the reason.
 - **Guards**, marked `// guard: <name> tests=<regexp>`: `source-reject-checked-before-processors`,
   `source-reject-acked-after-dlq`, `source-reject-code-is-fatal-under-default-dlq`. The guard mutation gate must kill each.
@@ -391,7 +307,8 @@ Every test below is verified to fail without the change and pass with it where t
 | Config validation rejects an unrecognized parameter | Read `conduit-commons@v0.14.0/config/config.go:89-112` | Confirmed by reading; not run against a connector |
 | The nack from the source task is outside the shared destination's lock | Read `funnel/worker.go` and `dlq.go` as of `origin/main` | Code reading only: UNVERIFIED by test |
 | Ack order across a reject on arch v2 | Roadmap states acks are released in order; `Worker.Nack` acks a prefix | UNVERIFIED by test for a reject in the middle of a batch; PR 2 |
-| The built-in Kafka source copies record headers into metadata | Not checked | UNVERIFIED |
+| Kafka source emits headers as `kafka.header.<key>` | Read `conduit-connector-kafka@v0.18.0/connector.yaml:18-21`, the version pinned in `go.mod` | Documented behavior, read not run: UNVERIFIED by execution; PR 2 runs it against a real broker before relying on it |
+| Classic nack in `SourceNode` hits no handler | Read `source_acker.go:73-77` and `message.go:231-233` at `origin/main`, per the review | Confirmed by reading; the PR 3 test is the run |
 | An engine without this feature delivers a reject record as data | By construction (metadata is opaque to it) | Not run |
 
 ## Effort estimate
@@ -402,14 +319,14 @@ for Tier 1.
 
 | PR | Scope | Tier | Build | Rounds | Review | Total |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | This design doc, with the two reproductions | 2 | 1.50 | 1 | 0.25 | 1.75 |
-| 2 | Shared contract, `source.record_rejected` on the closed fatal list, arch v2 path, ordering, shared-DLQ and #2997 tests, guards | 1 | 3.50 | 4 | 1.60 | 5.10 |
-| 3 | Classic engine path | 1 | 2.00 | 3 | 1.20 | 3.20 |
-| 4 | Acceptance cases `SRC-REJ-*` in suite v2, and an internal (unpublished) SDK helper | 1 | 2.00 | 3 | 1.20 | 3.20 |
-| 5 | Postgres connector as first adopter: classify each decode path, opt-in setting, built-in-only gating, real-server tests | 1 | 3.00 | 4 | 1.60 | 4.60 |
+| 1 | This design doc, with the two reproductions and its revision after review | 2 | 2.00 | 2 | 0.50 | 2.50 |
+| 2 | `rejectmark` package with the trust decision table and the reject-capable list, `source.record_rejected` and `source.reject_marker_untrusted` codes (the first on the closed fatal list), arch v2 path, ordering, shared-DLQ, trust and #2997 tests, Kafka-header run on a real broker, guards, hot-path measurement | 1 | 4.50 | 4 | 1.60 | 6.10 |
+| 3 | Classic engine: classification and nack in `SourceAckerNode` after the handlers, ordering and failure tests, guard | 1 | 2.50 | 3 | 1.20 | 3.70 |
+| 4 | Acceptance cases `SRC-REJ-*` including position granularity and reserved-key stripping, and an internal (unpublished) SDK helper | 1 | 2.50 | 3 | 1.20 | 3.70 |
+| 5 | Postgres connector as first adopter: classify each decode path, position granularity check, key stripping, opt-in setting, add to the reject-capable list, real-server tests | 1 | 3.00 | 4 | 1.60 | 4.60 |
 | 6 | Chaos, upgrade, downgrade and property tests | 1 | 2.00 | 3 | 1.20 | 3.20 |
 | 7 | Runbook, error code docs, `llms.txt`, `conduit.io` docs, changelog, guarantees page | 2 | 1.00 | 1 | 0.25 | 1.25 |
-| | **Total** | | | | | **22.30** |
+| | **Total** | | | | | **25.05** |
 
 Sequence: 2 first; 3 and 4 in parallel after it; 5 after 2 and 4; 6 after 5; 7 beside 6. About 15 agent-days on the critical
 path (2, 4, 5, 6, 7). Target v0.23 for PR 2 and 3 only if the open decisions are settled in the first days of the cycle;
@@ -429,25 +346,29 @@ the first adopter (PR 5) is realistically v0.24.
 
 ## Open decisions for DeVaris
 
-1. **Metadata convention now, built-in connectors only, or wait for a typed protocol field.** Recommend the metadata
-   convention, with the first release exposing rejects only in built-in connectors, because it needs no protocol change,
-   ships in v0.23 and v0.24, and moves unchanged to a typed field later. The cost is that standalone connectors cannot use it
-   until a handshake exists, because an older engine would deliver a reject as data and nothing protocol-free can prevent that.
-   If you will not accept that interim, the alternative is to hold the whole feature for the protocol discussion.
+1. **Metadata convention now, with engine-enforced built-in-only trust, or wait for a typed protocol field.** Recommend the metadata
+   convention with enforcement: the engine honors the marker only from built-in connectors on a closed list and treats it as a
+   fatal coded error anywhere else. It is not a protocol change, it ships in v0.23 and v0.24, and it moves to a typed field later
+   without changing semantics. A typed field is the follow-up and the only way standalone connectors can use rejects. Waiting
+   for it leaves the source-side poison loop open for another cycle with nothing in return.
 2. **Do rejects count in the same DLQ window as nacks.** Recommend yes: one pipeline-wide window, so "25 bad of the last 30"
    means 25 bad records, whatever stage refused them. A separate window would be a second knob and a second config key.
-3. **Both engines.** Recommend yes. Classic is the default until the flip and the support is one check and one `Nack`. The
-   alternative is arch v2 only, which makes the feature disappear for anyone who has not set the preview flag.
+3. **Both engines, or arch v2 only.** Recommend both, with the classic handler specified above (classification and nack in
+   `SourceAckerNode`, after the handlers). Classic is the default until the flip in v0.24. The alternative is arch v2 only, with the
+   feature **refused on classic with a coded error** (`source.reject_unsupported_engine`) at pipeline start when a connector's
+   reject setting is on, saving about 3.7 agent-days (PR 3) and leaving classic users with the loop. If you prefer that, say so and
+   PR 3 becomes a small refusal.
 4. **Extend the #2997 counter to unmarked source read failures.** Recommend yes, as a follow-up to #3521 with its own cause
    `source_read_error`, because the loop reproduced above is the same defect from the other side and stays unbounded
    otherwise. It changes a signed-off design and an open PR, so I am not folding it in.
 5. **Add `source.record_rejected` to the closed fatal list.** Recommend yes. It meets the entry rule: the engine mints it from
    the marker, and for a deterministic failure it recurs. The alternative is to leave the default DLQ looping on it, which is
    the bug.
-6. **First adopter and order.** Recommend Postgres CDC first, because it has the marker precedent and the reserved `dlq`
+6. **A producer can halt an unlisted source that copies data onto the reserved key.** Recommend accept (safe direction, and not the case for Kafka by its documentation). The alternative is to strip the reserved keys in the engine for non-listed sources, which silently edits records and is not recommended.
+7. **First adopter and order.** Recommend Postgres CDC first, because it has the marker precedent and the reserved `dlq`
    policy, then MySQL, then the file and S3 sources for malformed lines. The Kafka source passes bytes through and decodes
    nothing, so decode failures there are processor nacks and the existing DLQ already covers them.
-7. **Does drift get a `dlq` policy.** Out of scope here. The drift marker halts today and `dlq` stays reserved. It has its own
+8. **Does drift get a `dlq` policy.** Out of scope here. The drift marker halts today and `dlq` stays reserved. It has its own
    questions (a schema change is not one bad record), and the roadmap's "engine-wide schema contracts and drift policy" item
    in v0.24 is where it belongs.
 
