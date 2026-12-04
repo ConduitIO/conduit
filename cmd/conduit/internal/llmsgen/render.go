@@ -239,7 +239,9 @@ func renderLLMSTxt(d generatedData) string {
 		"(`debezium.encode_not_last`, `debezium.encode_destination_unsupported`, `debezium.dlq_not_halting`, `debezium.encode_missing`, " +
 		"`debezium.standalone_before_encode`, and the others in " +
 		"[docs/operations/debezium-output-start-checks.md](https://github.com/ConduitIO/conduit/blob/main/docs/operations/debezium-output-start-checks.md)). " +
-		"Not built yet: the snapshot, logical messages and truncate from the source, and the migrate rows.\n")
+		"Not built yet: the snapshot (6c), the `<prefix>.message` events and truncate from the source, and the migrate rules (9). " +
+		"In Debezium mode the source stops with `debezium.logical_message_unsupported` on a logical decoding message; `debezium.skipLogicalMessages` skips (and loses) them. " +
+		"`acks: all` and a Confluent registry are enforced at run time (`KAFKA_ACKS_REQUIRED`, `debezium.registry_not_confluent`), not at start.\n")
 	b.WriteString("- [File access](https://github.com/ConduitIO/conduit/blob/main/docs/operations/file-access.md): " +
 		"the `file` connector and `custom.javascript` (`script.path`, `require()`) are confined to the operator's " +
 		"`connectors.file.allowed-dirs` and `processors.javascript.allowed-dirs` (`config.path_not_allowed`).\n")

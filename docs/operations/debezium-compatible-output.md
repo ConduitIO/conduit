@@ -1,9 +1,12 @@
 # Debezium-compatible output for Postgres
 
-A team that runs Debezium Postgres on Kafka Connect can move to Conduit without touching a consumer: the
-Postgres source in Debezium mode, a `debezium.encode` processor and the Kafka destination write the topics, keys,
-envelope, Schema Registry subjects and tombstones Debezium would write. The default output of the Postgres
-connector does not change. The design is
+A team that runs Debezium Postgres on Kafka Connect can have Conduit write the streaming change events it writes,
+for the tables and settings this page lists, so a consumer of those events does not change: the Postgres source in
+Debezium mode, a `debezium.encode` processor and the Kafka destination write the topics, keys, envelope, Schema
+Registry subjects and tombstones Debezium would write. It is not a full replacement yet. The initial snapshot, the
+`<prefix>.transaction` topic, heartbeats and logical decoding messages are missing (see [Status today](#status-today)),
+so a consumer that reads any of them still needs Debezium. The default output of the Postgres connector does not
+change. The design is
 [the Debezium-compatible output design](../design-documents/20261012-debezium-compatible-output.md) and the
 decision record is
 [the placement ADR](../architecture-decision-records/20261203-debezium-output-placement.md).
@@ -62,16 +65,24 @@ pipelines:
 This is the shape the end-to-end diff runs (see below); with Avro, start Conduit with
 `--schema-registry.type confluent` pointed at the registry your consumers use.
 
-Requirements, each checked when the pipeline starts (the codes are in the runbook above):
+Requirements checked when the pipeline starts (the codes are in the runbook above):
 
 - the source is the built-in Postgres connector (a standalone one is refused: records would cross the plugin
   protocol and lose int64 and bytes fidelity), and so are all processors before the encoder;
 - `debezium.encode` is the last processor on the path to the destination and has no `condition`;
 - the destination declares it reads message plans (the Kafka destination does, from the release that adds
-  `conduit.capability.messages.version`), and its `acks` is `all`;
+  `conduit.capability.messages.version`);
 - the dead-letter queue halts on the first failed record (`window-size: 1`, `window-nack-threshold: 0`, the
-  default);
-- for Avro, the engine's schema registry is a Confluent one.
+  default).
+
+Requirements that are **not** checked at start, and where each is enforced instead:
+
+- the Kafka destination's `acks` must be `all`. Nothing checks it when the pipeline starts. The destination refuses to
+  write a message plan otherwise and stops the pipeline with `KAFKA_ACKS_REQUIRED` on the first plan record. The design
+  plans a `pipelines validate` rule (`debezium.acks_all_required`); it is not built.
+- for Avro, the engine's schema registry must be a Confluent one (`--schema-registry.type confluent`). Nothing checks it
+  when the pipeline starts. The encoder refuses a registry of another type with `debezium.registry_not_confluent` on the
+  first Avro record.
 
 ## Debezium versions
 
@@ -115,30 +126,45 @@ subject configuration; the registry's compatibility rules apply as for Debezium.
 - A NULL in a column that has a DEFAULT is written as the default, as Debezium does.
 - With `debezium.extended.headers.enabled`, `__debezium.context.connectorLogicalName`, `taskId`, `connectorName`
   and `runId` on every table message.
-- Logical decoding messages (`pg_logical_emit_message`) as `<prefix>.message` events: the encoder produces them;
-  see the status table.
+- The encoder can build `<prefix>.message` events from logical decoding messages, but the source does not emit them
+  yet; see [Logical decoding messages](#logical-decoding-messages-fail-closed).
 
 ## Status today
 
 | Piece | State |
 | --- | --- |
-| `debezium.encode`: JSON and Avro, tombstones, primary-key changes, context headers, logical messages | built, byte-checked against real Debezium |
+| `debezium.encode`: JSON and Avro, tombstones, primary-key changes, context headers, `op: m` events | built, byte-checked against real Debezium |
 | Postgres source CDC records, composite keys, schema-qualified topics | built (`conduit-connector-postgres#499`), not yet released |
 | Kafka destination message plans | built (`conduit-connector-kafka#361`), not yet released |
 | Start-time placement checks | built |
-| Snapshot (`op: r`) in Debezium mode | **not built**: use `snapshotMode: never` or resume from an imported Debezium offset |
-| Logical decoding messages from the source, truncate records, `tx_seq_m` position field | **not built**: the source does not emit `op: m` or `op: t`; the encoder refuses `op: t` with `debezium.operation_unsupported` |
+| Snapshot (`op: r`) in Debezium mode (planned 6c) | **not built**: use `snapshotMode: never` or resume from an imported Debezium offset |
+| Logical decoding messages from the source (planned 6b) | **not built; the source fails closed**: it stops with `debezium.logical_message_unsupported` on the first message, unless `debezium.skipLogicalMessages` is on, which skips and loses them (below) |
+| Truncate records, `tx_seq_m` position field | **not built**: the source does not emit `op: t`; the encoder refuses `op: t` with `debezium.operation_unsupported` |
 | `<prefix>.transaction` topic | not produced (decided: the per-event `transaction` field is filled with `debezium.provide.transaction.metadata`) |
-| `conduit migrate kafka-connect` rows for Debezium output shape | not rewritten yet: every migration still carries the blocking `kc.output_shape_differs` note |
+| `conduit migrate kafka-connect` rows for Debezium output shape (planned 9) | **not built**: the migrate rules do not rewrite for the Debezium output shape; every migration still carries the blocking `kc.output_shape_differs` note |
 
 Until the Postgres and Kafka releases are in Conduit's `go.mod`, a pipeline that uses the mode is refused at start
 (`debezium.encode_destination_unsupported` for a Kafka destination that does not declare plans).
+
+## Logical decoding messages fail closed
+
+Debezium writes every `pg_logical_emit_message` message to `<prefix>.message`. The source of this version cannot, so in
+Debezium mode it does not run past one:
+
+| Symptom | Diagnosis | Remediation |
+| --- | --- | --- |
+| The pipeline stops with `debezium.logical_message_unsupported`, naming the message prefix and its LSN. A restart stops at the same message. | A session or application called `pg_logical_emit_message` while the pipeline ran. The connector's own slot identity beacons (prefix `conduit.postgres.slot_identity`) are never refused. | Stop emitting messages while the pipeline runs and restart. Or, if nothing reads `<prefix>.message`, set `debezium.skipLogicalMessages: "true"` on the source. |
+
+`debezium.skipLogicalMessages` is the explicit opt-in to lose them. Each skipped message is logged at warn level with
+its prefix, LSN and a running `skipped_total`, and is not delivered anywhere. Leave it off unless you have checked that
+no consumer depends on `<prefix>.message`. Before Postgres 14 the server sends no messages to pgoutput, so none is
+refused and Debezium would not see them either. Support for the messages themselves comes in a later release.
 
 ## Differences from Debezium that apply today
 
 - The envelope timestamps (`ts_ms`, `ts_us`, `ts_ns`) are the encode wall clock; the Kafka record timestamp is
   send time. `source.version` is the configured emulated version.
-- No heartbeat topic and no `<prefix>.transaction` topic.
+- No snapshot, no heartbeat topic and no `<prefix>.transaction` topic.
 - Incompatible DDL halts at the source's schema-drift policy instead of at the registry.
 - Producer behavior (batching, compression, `acks`) is the Kafka destination's, not the Connect worker's.
 - The delivery guarantee is at-least-once: after a crash the whole set of messages of a change is written again,
