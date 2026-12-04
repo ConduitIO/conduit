@@ -283,6 +283,16 @@ func TestExtractCapabilities_KnownFalsePositives(t *testing.T) {
 		{"5 rename a topic", "rename the topic to orders_v2", nil},
 		{"5 rename a field", "rename ts to timestamp", []string{capRename}},
 		{"5 mask a value", "mask the credit card number", []string{capMask}},
+		// Exposure-side regressions from the security scan: each is a masking
+		// or exclusion request that an over-eager suppression rule let through.
+		{"scan 1 denied object before a field noun", "rename the kafka topic and the user_id field to customer_id", []string{capRename}},
+		{"scan 1 mask beside a topic and an email field", "mask the topic name and the email field", []string{capMask}},
+		{"scan 1 denied object alone still suppresses", "rename the kafka topic to orders_v2", nil},
+		{"scan 2 codec in a later clause", "convert the age field to an integer, then write the records as json", []string{capConvert, capJSONEncode}},
+		{"scan 2 codec far from the noun", "convert the age field to an integer and write every record as json", []string{capConvert, capJSONEncode}},
+		{"scan 3 sensitive field near keep and mask", "remove the ssn and keep the id field", []string{capMask}},
+		{"scan 3 mask verb before keep verb", "drop the password and retain the user_id column", []string{capMask}},
+		{"scan 3 contrastive cue hands the field to keep", "remove the ssn but keep the id field", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := extractCapabilities(tc.prompt); !slices.Equal(got, tc.want) {

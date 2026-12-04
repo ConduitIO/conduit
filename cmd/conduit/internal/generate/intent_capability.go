@@ -297,7 +297,7 @@ func extractCapabilities(prompt string) []string {
 	broken := promptWordsWithBreaks(prompt)
 	claimed := fieldVerbOwners(broken)
 	for _, r := range fieldActionRules {
-		if standaloneCue(words, r.standalone) || claimed.has(r) {
+		if standaloneCue(broken, r.standalone) || claimed.has(r) {
 			add(r.tag)
 		}
 	}
@@ -584,26 +584,38 @@ func containsWord(list []string, w string) bool {
 	return false
 }
 
-// standaloneWindow is how many words after a standalone cue ("rename",
-// "mask") are read for its object.
+// standaloneWindow is how many tokens after a standalone cue ("rename",
+// "mask") are read for a non-field object.
 const standaloneWindow = 3
 
 // standaloneCue reports whether a word that names a capability by itself is
 // present and not aimed at a non-field object: "rename the topic" is not a
 // field.rename request, "rename ts to timestamp" and "mask the credit card
 // number" are.
-func standaloneCue(words, standalone []string) bool {
+//
+// A field or sensitive noun ANYWHERE in the cue's clause (tokens up to a
+// sentence break) wins over a denied object: "rename the kafka topic and the
+// user_id field" renames a field. Only a clause with no such noun is
+// suppressed, and only by a denied object right after the verb. A miss here
+// lets a masking request through unchecked, so doubt resolves to "cue".
+func standaloneCue(tokens, standalone []string) bool {
 	forms := inflectAll(standalone)
 	fields := pluralize(append(append([]string{}, fieldNouns...), sensitiveNouns...))
 	denied := pluralize(nonFieldObjects)
-	for i, w := range words {
+	for i, w := range tokens {
 		if !forms[w] {
 			continue
 		}
-		deniedObject, fieldish := false, false
-		for j := i + 1; j < len(words) && j <= i+standaloneWindow; j++ {
-			deniedObject = deniedObject || denied[words[j]]
-			fieldish = fieldish || fields[words[j]]
+		fieldish := false
+		for j := i - 1; j >= 0 && tokens[j] != breakStop; j-- {
+			fieldish = fieldish || fields[tokens[j]]
+		}
+		for j := i + 1; j < len(tokens) && tokens[j] != breakStop; j++ {
+			fieldish = fieldish || fields[tokens[j]]
+		}
+		deniedObject := false
+		for j := i + 1; j < len(tokens) && j <= i+standaloneWindow && tokens[j] != breakStop; j++ {
+			deniedObject = deniedObject || denied[tokens[j]]
 		}
 		if !deniedObject || fieldish {
 			return true
@@ -621,8 +633,16 @@ func standaloneCue(words, standalone []string) bool {
 // chained with "and"/"or" ("convert and rename the id field") share it.
 type fieldOwners struct {
 	words  []string
-	owners []int // indices into words, one entry per (noun, owner) pair
+	owners []fieldOwner
 }
+
+// fieldOwner pairs a verb with a field noun it owns, both as token indices.
+type fieldOwner struct{ verb, noun int }
+
+// contrastCues hand a field to a keep verb even when a mask or exclude verb
+// stands behind it: "remove the ssn but keep the id field". Without one, the
+// doubt resolves to the exposure side (see ownerScan).
+var contrastCues = []string{"but", "except", "however", "while", "whereas", "instead", "although"}
 
 // owner-scan tokens. promptWordsWithBreaks puts a breakComma token for each
 // comma-like pause and a breakStop token for each sentence break.
@@ -644,6 +664,14 @@ func fieldVerbOwners(tokens []string) fieldOwners {
 	for f := range inflectAll(keepVerbs) {
 		claim[f] = true
 	}
+	keep := inflectAll(keepVerbs)
+	exposure := map[string]bool{}
+	for f := range inflectAll(fieldActionRules[0].verbs) { // the mask rule's verbs
+		exposure[f] = true
+	}
+	for f := range inflectAll(fieldActionRules[0].standalone) {
+		exposure[f] = true
+	}
 	nouns := pluralize(fieldNouns)
 	fo := fieldOwners{words: tokens}
 	for n, w := range tokens {
@@ -653,9 +681,17 @@ func fieldVerbOwners(tokens []string) fieldOwners {
 		k := fo.scan(claim, n, -1)
 		if k < 0 {
 			k = fo.scan(claim, n, +1)
+		} else if keep[tokens[k]] {
+			// A keep verb is nearest, but a mask or exclude verb behind it in
+			// the same window also owns the noun unless a contrast cue
+			// separates them: when the judge cannot tell, it demands the
+			// protective processor.
+			if m := fo.scan(exposure, k, -1); m >= 0 && !fo.contrastBetween(m, k) {
+				fo.owners = append(fo.owners, fieldOwner{m, n})
+			}
 		}
 		for k >= 0 {
-			fo.owners = append(fo.owners, k)
+			fo.owners = append(fo.owners, fieldOwner{k, n})
 			// Chain: "convert and rename", "convert, rename".
 			m := k - 1
 			for m >= 0 && (tokens[m] == "and" || tokens[m] == "or" || tokens[m] == "then" || tokens[m] == breakComma) {
@@ -668,6 +704,16 @@ func fieldVerbOwners(tokens []string) fieldOwners {
 		}
 	}
 	return fo
+}
+
+// contrastBetween reports whether a contrast cue sits between tokens a and b.
+func (fo fieldOwners) contrastBetween(a, b int) bool {
+	for i := a + 1; i < b; i++ {
+		if containsWord(contrastCues, fo.words[i]) {
+			return true
+		}
+	}
+	return false
 }
 
 // scan walks from noun position n in direction dir for the nearest claiming
@@ -694,19 +740,28 @@ func (fo fieldOwners) scan(claim map[string]bool, n, dir int) int {
 // has reports whether one of verbs (any inflection) owns a field noun.
 func (fo fieldOwners) has(rule fieldActionRule) bool {
 	forms := inflectAll(rule.verbs)
-	for _, k := range fo.owners {
-		if forms[fo.words[k]] && (!rule.notToCodec || !fo.toCodec(k)) {
+	for _, o := range fo.owners {
+		if forms[fo.words[o.verb]] && (!rule.notToCodec || !fo.codecAfter(o.noun)) {
 			return true
 		}
 	}
 	return false
 }
 
-// toCodec reports whether the verb at k is followed, in the same sentence,
-// by "to"/"into"/"as" and a codec format name ("convert the payload field to
-// json").
-func (fo fieldOwners) toCodec(k int) bool {
-	for i := k + 1; i+1 < len(fo.words) && fo.words[i] != breakStop; i++ {
+// codecWindow is how many tokens after the field noun may hold the
+// preposition of "to json": "the payload field to json" is 2.
+const codecWindow = 3
+
+// codecAfter reports whether the field noun at n is followed, within
+// codecWindow tokens and the same clause, by "to"/"into"/"as" and a codec
+// format name ("convert the payload field to json"). A codec mentioned in a
+// later clause or far from the noun is a separate request and must not cancel
+// the conversion.
+func (fo fieldOwners) codecAfter(n int) bool {
+	for i := n + 1; i+1 < len(fo.words) && i <= n+codecWindow; i++ {
+		if fo.words[i] == breakStop || fo.words[i] == breakComma {
+			return false
+		}
 		if !containsWord(encodePrepositions, fo.words[i]) {
 			continue
 		}
