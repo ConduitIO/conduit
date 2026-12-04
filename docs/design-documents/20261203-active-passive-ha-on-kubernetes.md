@@ -26,7 +26,7 @@ The pieces:
    and no election code.
 2. **Confirmed termination before start.** After it wins the Lease, the successor deletes the previous holder's pod
    gracefully and waits until the API server confirms that exact pod (by UID) is gone or terminal, before it bumps the
-   fence and starts the engine. On node loss it blocks until the node is deleted or tainted out of service. **Availability
+   fence and starts the engine. On node loss it blocks until the node is tainted out of service or the kubelet reports (never on a forced pod delete or a deleted Node object). **Availability
    is sacrificed for safety** here: a partitioned node can hold the system down until an operator or an automated
    out-of-service taint acts. That trade is open decision 1.
 3. **Self-fencing of the old instance, in two layers, so it does not depend on the supervisor alone.** The supervisor
@@ -281,27 +281,66 @@ for correctness of the primary design and I do not build them speculatively.
 The successor's engine starts only after step 3 below succeeds. The rule is stated in terms of what is observed, not
 of elapsed time, because time alone cannot rule out a paused process.
 
-**Confirmation of termination.** Let `P` be the previous holder named in the Lease (`holderIdentity`, which also records the
-pod UID in the holder string as `<pod>/<uid>`). The successor, after winning the Lease, accepts exactly one of:
+**Takeover rule.** The successor starts its engine only when it holds one of two kinds of proof. Two signals that looked like
+proof in the previous revision are **not** accepted, and the reason is on record below.
 
-1. **The pod is gone:** a `GET` of pod `P` returns not found, or returns a pod with a different UID (a restarted pod of the
-   same name is a new incarnation and the old container is gone).
-2. **The pod is terminal:** its phase is `Succeeded` or `Failed`. Kubernetes documents that a terminal phase means all
-   containers have terminated. (**UNVERIFIED** on a real cluster.)
-3. **The node is confirmed lost:** the pod's node has been deleted from the API, or carries the `node.kubernetes.io/out-of-service`
-   taint, which an operator applies only after confirming the node is shut down or isolated, and which triggers force
-   detach and deletion of the pods on it. (**UNVERIFIED**; the taint's exact semantics are documented behavior, not tested here.)
+Let `H` be the previous holder in the Lease. The holder string is `<pod>/<pod-uid>/<container-id>`, written by the supervisor
+from its own pod status when it acquires.
 
-If none holds, the successor sends a graceful delete for `P` (with its grace period, so a healthy node's kubelet sends
-SIGTERM and then SIGKILL, which also kills a hung PID 1), and waits. It does not force-delete: a force delete removes the
-API object without the kubelet's confirmation and so does **not** prove the container stopped. It does not start the
-engine on a timer. While it waits, the pipelines are down and the metric `conduit_ha_waiting_for_termination` is 1, with a
-Kubernetes Event naming the pod and the node.
+*A. Positive evidence that the old process is dead.* Either:
 
-So the cases are: a crashed or OOM-killed engine on a healthy node resolves in seconds (the kubelet reports the pod gone or
-restarted); a hung engine on a healthy node is killed by the delete and resolves in the grace period; a node loss or
-partition **blocks** until the node is deleted, tainted out of service, or comes back and the kubelet confirms. That last case is
-the cost, and the reason open decision 1 exists.
+- **A1, the kubelet reported the container terminated.** Observed through a watch the successor opens at the moment it wins the
+  Lease: the pod with `H`'s UID shows `containerStatuses[].state.terminated` or `lastState.terminated` for container ID
+  `H.container-id`, or its phase is `Succeeded` or `Failed`. Only the kubelet writes these. A pod object that merely
+  **disappears** is not evidence, because a graceful removal (kubelet-confirmed) and a `--force --grace-period=0` removal both
+  end with the object gone and cannot be told apart afterwards. (**UNVERIFIED** on a real cluster; PR 1b.)
+- **A2, the node is fenced out of service.** The pod's node carries the `node.kubernetes.io/out-of-service` taint, which by
+  documented procedure an operator applies only after confirming the node is shut down or isolated from the network and
+  storage. (**UNVERIFIED**.) The taint is an operator's assertion, and this document says so rather than treating it as a
+  measurement.
+
+*B. The old engine's self-fence deadline has passed (opt-in, `takeover: self-fence-deadline`, off by default).* Defined exactly:
+
+```
+Old side, by construction:
+  the supervisor writes the engine's heartbeat file only after a Lease renew has succeeded, never on a timer;
+  R  = the supervisor's renew request timeout (5 s default)       -> heartbeat is at most R after the renew was written
+  D  = the engine's dead-man timeout (10 s default, = RenewDeadline)
+  W  = the engine watchdog's check period plus its scheduling slack (2 s default)
+  => the old engine has stopped processing by  T_renew + R + D + W   on the old process's clock, if the process is scheduled.
+
+Successor side:
+  t_o = the successor's monotonic-clock time at which it last observed the Lease record change
+        (observation happens after the write, so t_o >= T_renew in real time; a late observation only makes the wait longer)
+  e   = clock-rate skew margin, 5 % (rate, not offset; wall clocks are never compared between nodes)
+  m   = fixed margin, 2 s
+  takeover is allowed when   monotonic_now - t_o  >=  (R + D + W) * (1 + e) + m          = 17 s * 1.05 + 2 s = 19.85 s -> 20 s
+```
+
+It is never shorter than `LeaseDuration`. If the Lease record changes while the successor waits, `t_o` resets. The guarantee is
+conditional, and the condition is stated rather than hidden: the old process must be **scheduled** and its clock rate within `e`.
+A process frozen across the deadline (SIGSTOP, a VM pause) is not self-fencing while frozen and resumes with stale timers, so
+B cannot guarantee it, and its first milliseconds after waking can reach a destination before the watchdog runs. That is why B is
+opt-in and A is the default (open decision 9). Positions are fenced regardless.
+
+**What does not count as confirmation, and why.**
+
+- **A forced pod delete** (`kubectl delete --force`, `--grace-period=0`) removes the API object without the kubelet confirming
+  anything. A GET then returns not found, and a recreated pod of the same name has a new UID, so "not found or a different UID"
+  passed while the old container could still run on a partitioned node. Removed as a signal. The successor's own deletes are
+  graceful, never forced.
+- **Deletion of the Node object** does not stop the machine. A human, the cluster autoscaler or a cloud node controller can
+  delete it while the node still runs and still reaches its destination. Removed as a signal. A node that has been unreachable
+  contributes only through B's elapsed-time rule or through A2's taint.
+
+If neither A nor (when enabled) B holds, the successor sends a **graceful** delete for `H`'s pod (so a healthy node's kubelet
+sends SIGTERM and then SIGKILL, also killing a hung PID 1, after which A1 holds) and waits. It never force-deletes and never starts
+on a timer other than B's. While it waits, the pipelines are down, `conduit_ha_waiting_for_termination` is 1, and a Kubernetes Event
+names the pod and node.
+
+The cases: a crashed or OOM-killed engine on a healthy node resolves through A1 in seconds; a hung engine on a healthy node
+resolves after the graceful delete and the grace period; a node loss or partition **blocks** until A2 or the node returns and the
+kubelet reports (or, with B on, until the deadline). That is the cost, and open decision 1.
 
 **Self-fencing of the old instance.** The old instance must stop on its own, because the successor may never be able to
 reach its node. Two independent layers:
@@ -313,8 +352,8 @@ reach its node. Two independent layers:
   until the child is dead, and then releases the Lease so the other pod leads. A frozen engine under a healthy supervisor
   therefore no longer holds the Lease forever.
 - *Engine dead-man switch:* a generic, Kubernetes-free option, `--parent-heartbeat <path>` with
-  `--parent-heartbeat-timeout <duration>` (the supervisor sets the timeout to the lease duration). The engine watches the
-  file's modification time, written by the supervisor each second, and on a stale heartbeat it **exits immediately with no
+  `--parent-heartbeat-timeout <duration>` (the supervisor sets the timeout to `RenewDeadline`, 10 s). The engine watches the
+  file's modification time, written by the supervisor after each successful renew, and on a stale heartbeat it **exits immediately with no
   drain**, equivalent to `kill -9`, which invariant 7 already requires to be recoverable. A hung or dead PID 1 therefore
   cannot leave an engine running past the lease duration. This is not a clustering primitive: it knows no peers, elects
   nothing, and has no notion of a lease. It is a process-liveness check, like a systemd watchdog. It is a small engine
@@ -344,18 +383,18 @@ a candidate and loops:
    `20261202-durable-state-commits.md`) or a future state layer adds. `fence status` lists the tables it found and the
    tables the engine reports writing; a difference is `ha.fence_incomplete` and the supervisor does not start the child.
    An engine that reports no table list is refused rather than assumed (fail closed).
-3. **Confirm termination** of the previous holder (rule above). Timeout: none; the wait is the point. It is visible.
+3. **Apply the takeover rule** (A1, A2, or B if enabled). Timeout: none; the wait is the point. It is visible.
 4. **Bump the fence:** `UPDATE conduit_fence SET epoch = epoch + 1 RETURNING epoch`. The epoch comes from the table that enforces
    it, not from a Lease field. The statement waits for any in-flight store transaction of the old epoch (1.72 s observed
    against a 3 s transaction). Timeout 30 s, then `ha.fence_timeout`, Lease released.
 5. **Start the child** with the epoch in the connection string (`options=-c conduit.epoch=<n>`) through
    `CONDUIT_DB_POSTGRES_CONNECTION_STRING`, and with the heartbeat option set.
 6. **Mark the leader** once the child's `/readyz` is ready: label the pod.
-7. **Stay leader:** renew; write the heartbeat every second; probe `/healthz` every second; watch `conduit_fence` every second
+7. **Stay leader:** renew; write the heartbeat after each successful renew, never on a timer (the takeover bound depends on it); probe `/healthz` every second; watch `conduit_fence` every second
    (an epoch that is not its own means a successor exists: SIGKILL). On any failure kill the child first, drop the label, and
    only then release the Lease.
 8. **On SIGTERM** (planned handover): forward SIGTERM, wait for the drain, release the Lease, exit. The standby then runs
-   steps 2 to 6; confirmation is immediate because the old pod is terminating and reports terminal or gone. A drain that overruns
+   steps 2 to 6; confirmation (A1) follows as soon as the kubelet reports the old container terminated, which a terminating pod does. A drain that overruns
    the grace period is killed by the kubelet and recovers like a crash (invariant 7).
 9. If the child exits by itself, the supervisor drops the label, releases the Lease and exits non-zero.
 
@@ -417,7 +456,7 @@ fence    = the longest in-flight store transaction of the old epoch (seen: 1.72 
 start    = process start + connector open
 resume   = replay from the last durable position at the connector's rate
 
-node loss or partition:  unbounded until the node is deleted, tainted out of service, or returns
+node loss or partition:  unbounded until the node is tainted out of service (A2), or returns and the kubelet reports (A1); with takeover B on, the 20 s bound
 planned:  drain (SIGTERM, bounded by 30 s) + acquire (RetryPeriod, 2 s) + confirm (immediate) + fence + start + resume
 ```
 
@@ -439,9 +478,11 @@ public docs.
 | **Only the supervisor hangs** (PID 1 stuck, engine running) | The engine's dead-man switch fires within the lease duration and it hard-exits with no drain. If it does not (engine also stuck), the successor's graceful delete kills the container. Positions are fenced regardless. A stale-epoch write is fatal, so the engine cannot loop | none, given the confirmation rule |
 | **Only the engine freezes** (supervisor healthy) | `/healthz` probe fails, supervisor kills the child, drops the label, releases the Lease | none |
 | Leader process frozen past the lease, then resumes | Killed by the supervisor, the heartbeat check or the fence watch. The successor does not start until the pod is confirmed gone or replaced, so there is no second engine | none by the confirmation rule; the frozen process's first milliseconds after waking are the residual |
-| Node lost or partitioned from the API server | The old pod may be running and cannot be reached. The successor **waits**; it starts only on node deletion, out-of-service taint, or the kubelet's confirmation | none; availability lost until confirmed |
+| Node lost or partitioned from the API server, no taint | The old pod may be running and cannot be reached. The successor **waits**: no A1, no A2, and B is off by default. With B on it starts after the 20 s bound, which holds only if the old process is scheduled | none by default; availability lost until A2 or the node returns |
+| **A human force-deletes the pod** (`--force --grace-period=0`) while the node is partitioned | The object vanishes with no kubelet report. A1 does **not** hold (no terminal status observed), so the default successor keeps waiting. With B on, takeover happens after the deadline; the old engine has self-fenced by then unless it is frozen | none by default; with B, only an old process that is not self-fencing (frozen, or with a wrong clock) defeats it, the same class as the Lease-edit row below |
+| **The Node object is deleted** (a human, the autoscaler or a cloud controller) while the machine still runs | Not a signal. The successor keeps waiting. The still-running node's supervisor and engine self-fence on their own timers if they can reach neither the API server nor Postgres | none by default; same residual as above with B |
 | Standby acquires but cannot reach Postgres | Cannot bump, does not start the engine; keeps the Lease and retries | none |
-| A human edits the Lease so two pods think they lead | Both run confirmation against each other's pod; each tries to delete the other, and the fence bumps serialize; the later epoch wins and the other's writes are fatal | at most one fence-watch interval of a second engine, since neither pod was confirmed gone: **this is the one case where a human defeats the rule**; RBAC limits who can edit the Lease |
+| A human edits the Lease so two pods think they lead | Both run confirmation against each other's pod; each tries to delete the other, and the fence bumps serialize; the later epoch wins and the other's writes are fatal | at most one fence-watch interval of a second engine, since neither pod was confirmed gone: **this is the one case where a human defeats the rule**; RBAC limits who can edit the Lease, and the same RBAC note covers pod and node deletion: grant `leases update`, `pods delete` and `nodes delete` only to the identities that must have them, and never to routine user roles |
 | Engine started by hand with no epoch | Every position write is refused, fatal | none |
 
 ### External-state catalogue
@@ -492,7 +533,7 @@ The split-brain table and the external-state catalogue cover the dangerous ones.
 | Leader and standby flap | Each failover costs a restart; a slow API server turns into repeated elections | `conduit_ha_lease_transitions_total` rate |
 | Fence bump times out | Lease released, `ha.fence_timeout`, the other pod tries | log, code, metric |
 | Fence trigger cost under load | Unmeasured; PR 2 benchmark | benchmark |
-| Successor waits for a node that never returns | Pipelines stay down by design until the node is deleted or tainted; no timer starts the engine | `conduit_ha_waiting_for_termination`, Event, alert |
+| Successor waits for a node that never returns | Pipelines stay down by design until A1 or A2 (B opt-in); no other timer starts the engine | `conduit_ha_waiting_for_termination`, Event, alert |
 | Fence missing on a table the engine added later | `fence status` finds the difference and the supervisor refuses to start the child | `ha.fence_incomplete` |
 | Supervisor crashes while the engine runs | The child dies with the container (same cgroup), the Lease expires, the standby takes over | pod restart count |
 | Engine crashes, supervisor alive | Supervisor releases the Lease and exits; failover at the next retry | child exit metric |
@@ -564,6 +605,7 @@ The suite is the design's evidence. Each item names where it runs.
   the rule disabled (a test-only switch) does lose an update, so the test proves it can fail; node partition with the pod
   still running: the successor waits and the lost-update test still passes; stale-epoch write is fatal and the pipeline is not
   restarted; two engines against one Postgres store without a fence both write (the premise the fence rests on).
+- **Takeover-rule tests.** Unit (fake clientset): `TestTakeover_ForcedPodDelete_DoesNotConfirm` (the pod disappears with grace 0 and no terminal status was observed: the successor stays waiting, in both modes' A path); `TestTakeover_NodeObjectDeleted_DoesNotConfirm`; `TestTakeover_ContainerTerminatedStatus_Confirms` (A1, matching container ID, and not a different container ID); `TestTakeover_OutOfServiceTaint_Confirms` (A2); `TestTakeover_DeadlineBound` (B: the bound arithmetic, reset when the Lease changes, never below `LeaseDuration`, monotonic clock only). Chaos (`tests/ha`): `forced-delete-on-partitioned-node` and `node-object-delete-on-running-node`, each asserting the successor does not start the engine in the default mode and the lost-update test passes; with B on, a frozen-then-thawed old engine is an **expected failure** documenting the residual, with the reason. Guard `ha-takeover-requires-evidence`, killed by a mutant that accepts "pod not found".
 - **Engine unit and chaos tests** (PR 3b): the heartbeat watchdog exits within the timeout under a stale and a missing file; a
   stale-epoch error is fatal and never reaches the recovery arm on both engines (classic and arch v2); `kill -9` equivalence
   preserves invariants 1 to 7 on a real position store.
@@ -604,37 +646,39 @@ under `docs/design-documents/` with the commands and outputs. It must show, each
 2. client-go `leaderelection` timing: the observed time from the leader's last renew to a successor's acquire, for a crash and
    for `ReleaseOnCancel`, and that expiry is judged by observed time;
 3. a StatefulSet rolling update waits for Ready, so a Ready standby does not stall it;
-4. pod deletion and termination confirmation: a graceful delete of a pod with a hung PID 1 ends with the container killed after
+4. pod deletion and termination confirmation, including **forced pod delete** (`--force --grace-period=0`) and **deletion of the Node object while the node runs**: record what the API shows afterwards and that neither produces a terminal container status; a graceful delete of a pod with a hung PID 1 ends with the container killed after
    the grace period and the API object gone; a restarted pod has a new UID; a terminal phase after the containers stop;
 5. the default eviction time on node loss, and the out-of-service taint's effect (on a `kind` multi-node cluster, by stopping a
    worker's container);
 6. slot release after a network partition (`wal_sender_timeout`), and Kafka consumer-group overlap on a real broker;
 7. two engines on one Postgres store both write positions (the premise that the fence is needed).
 
+8. the A1 evidence itself: after a container is killed, `state.terminated` / `lastState.terminated` with the matching container ID appears in the pod status, and how long it takes; and the 20 s bound of rule B against the observed gap between a supervisor's last renew and its engine's exit, for a stopped renew and a stopped API server.
+
 A result that contradicts a premise changes this document before anything is built.
 
 ## Effort estimate
 
-Unit: agent-days. One agent-day is a focused day of author-session work with tests and local CI. A review round is a
-fresh-context review, fixes and a CI re-run: 0.4 for Tier 1, 0.25 for Tier 2. Rounds are counted per PR within the 2 to 4 range
-for Tier 1. This replaces the earlier estimate of 23.60: the no-overlap design adds an engine change, a verification gate,
-termination confirmation and larger chaos coverage.
+Unit: agent-days, on the #3529 model so it compares with the other designs: 0.25 days per review round, 4 rounds for Tier 1 and
+1 for Tier 2, build time separate. This replaces the earlier pricing (0.4 per round and 2 to 3 rounds) and the earlier total of 34.30.
 
-| PR | Scope | Tier | Build | Rounds | Review | Total |
-| --- | --- | --- | --- | --- | --- | --- |
-| 1 | This design doc, with its revision after review | 2 | 2.75 | 2 | 0.50 | 3.25 |
-| 1b | Pre-build gate: the real-cluster verification above, scripts and committed results | 2 | 2.50 | 2 | 0.50 | 3.00 |
-| 2 | Fence: DDL for every engine table, SQLSTATE `CF001`, `conduit-ha fence install, status, bump, uninstall` with `--json`, resolved-config and all-tables check, real-Postgres tests, trigger benchmark, CODEOWNERS entry for `ha/` | 1 | 2.50 | 3 | 1.20 | 3.70 |
-| 3 | Supervisor: Lease election, termination confirmation, child management, probe, heartbeat, both kill paths, label, metrics, unit and property tests, `guardmut` scope | 1 | 5.50 | 4 | 1.60 | 7.10 |
-| 3b | Engine: parent-heartbeat dead-man switch and stale-epoch fatal on both engines, with guards and chaos tests | 1 | 2.50 | 3 | 1.20 | 3.70 |
-| 4 | Module boundary: `ha/go.mod`, import-boundary test, second binary in the image, release signing path | 1 | 1.50 | 2 | 0.80 | 2.30 |
-| 5 | `tests/ha` kind chaos suite with the review's scenarios, nightly workflow, failover-phase measurements, published results | 1 | 5.00 | 3 | 1.20 | 6.20 |
-| 6 | Helm HA mode (after the chart's first release), including the out-of-service taint procedure | 2 | 1.50 | 2 | 0.50 | 2.00 |
-| 7 | Upgrade, downgrade and disable-HA tests | 1 | 1.00 | 2 | 0.80 | 1.80 |
-| 8 | Runbooks, guarantees page, error codes, `llms.txt`, changelog | 2 | 1.00 | 1 | 0.25 | 1.25 |
-| | **Total** | | | | | **34.30** |
+| PR | Scope | Tier | Build | Review | Total |
+| --- | --- | --- | --- | --- | --- |
+| 1 | This design doc, including its revisions (already written; counted for comparison) | 2 | 2.75 | 0.25 | 3.00 |
+| 1b | Pre-build gate: real-cluster verification (list above, including forced pod delete and Node-object deletion), scripts, committed results | 2 | 2.50 | 0.25 | 2.75 |
+| 2 | Fence: DDL for every engine table, SQLSTATE `CF001`, `conduit-ha fence install, status, bump, uninstall` with `--json`, resolved-config and all-tables check, real-Postgres tests, trigger benchmark, CODEOWNERS entry for `ha/` | 1 | 2.50 | 1.00 | 3.50 |
+| 3 | Supervisor: Lease election, takeover rule A1, A2 and opt-in B, child management, probe, renew-tied heartbeat, kill paths, label, metrics, unit and property tests, `guardmut` scope | 1 | 5.50 | 1.00 | 6.50 |
+| 3b | Engine: parent-heartbeat dead-man switch and stale-epoch fatal on both engines, guards, chaos tests | 1 | 2.50 | 1.00 | 3.50 |
+| 4 | Module boundary: `ha/go.mod`, import-boundary test, second binary in the image, release signing path | 1 | 1.50 | 1.00 | 2.50 |
+| 5 | `tests/ha` kind chaos suite with the review scenarios (forced delete, Node-object delete, supervisor hang, engine freeze, lost update), nightly workflow, failover-phase measurements, published results | 1 | 5.00 | 1.00 | 6.00 |
+| 6 | Helm HA mode (after the chart's first release), including the taint procedure and RBAC guidance | 2 | 1.50 | 0.25 | 1.75 |
+| 7 | Upgrade, downgrade and disable-HA tests | 1 | 1.00 | 1.00 | 2.00 |
+| 8 | Runbooks (including "never force-delete a Conduit HA pod"), guarantees page, error codes, `llms.txt`, changelog | 2 | 1.00 | 0.25 | 1.25 |
+| | **Total** | | | | **32.75** |
 
-Sequence: 1b first (gate); then 2, 3b and 4 in parallel; 3 after 2; 5 and 7 after 3 and 3b; then 6 and 8. About 25 agent-days on
+Build 25.75, Tier 1 review 6 x 4 x 0.25 = 6.00, Tier 2 review 4 x 0.25 = 1.00. **Without PR 1 (done): 29.75.**
+
+Sequence: 1b first (gate); then 2, 3b and 4 in parallel; 3 after 2; 5 and 7 after 3 and 3b; then 6 and 8. About 24 agent-days on
 the critical path (1b, 2, 3, 5, 8). The v0.24 target is at risk: build cannot start until the gate passes, and PR 5 is the long pole.
 
 ## Risk tier per PR
@@ -654,7 +698,7 @@ the critical path (1b, 2, 3, 5, 8). The v0.24 target is at risk: build cannot st
 ## Open decisions for DeVaris
 
 1. **Availability versus no-overlap on node loss.** The primary design never starts a second engine until the old one is confirmed
-   gone. On a lost or partitioned node that means the pipelines stay down until the node is deleted or tainted out of service. That
+   gone. On a lost or partitioned node that means the pipelines stay down until the node is tainted out of service or the kubelet reports. That
    can be minutes to hours without automation. Recommend accept, because the alternative is a window in which two engines deliver and a
    stale write can overwrite a newer value at an upsert destination, which is a silent data change we cannot document away. Offer, as
    later work, an opt-in `overlap: bounded` mode (Alternative H) for deployments whose destinations are append-only or token-fenced,
@@ -676,6 +720,8 @@ the critical path (1b, 2, 3, 5, 8). The v0.24 target is at risk: build cannot st
    guess about node state into the safety argument.
 8. **Do not start the build until PR 1b passes.** Recommend yes. The verification list above is the set of premises the design
    rests on and none of them has been run.
+
+9. **Default takeover mode.** Recommend `takeover: positive-evidence` (A1 or A2 only) as the default and the only mode in v0.24 GA; `self-fence-deadline` (B) ships opt-in, documented with its frozen-process residual, because B's guarantee depends on the old process being scheduled and its clock being right, which nothing in the engine can prove. The alternative is B on by default, which restores availability on partition at the cost of that residual.
 
 ## Related
 
