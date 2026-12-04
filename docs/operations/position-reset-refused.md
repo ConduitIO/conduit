@@ -50,18 +50,28 @@ the topic: every record produced while Conduit was down is skipped). Conduit ref
 - when the new connector has the same type, plugin and settings as the removed one, the error says
   it looks like a rename and which id to keep.
 
-To fix it, keep the connector id unchanged in the file and restart. If the reset is intended, set
-the pipeline-level opt-in in the file (config version 2.3) and restart, then remove it:
+To fix it, keep the connector id unchanged in the file and restart. If the reset is intended, name
+the pipeline in the operator-level server flag for that one start, then remove it:
 
-```yaml
-version: "2.3"
-pipelines:
-  - id: orders
-    allow-position-reset: true # applies the removal or rename, DELETING the source's stored position
-    connectors:
-      # ...
+```shell
+conduit run --pipelines.allow-position-reset=orders
 ```
 
-`allow-position-reset` is read only by startup provisioning. For `conduit pipelines deploy` and
-`apply` the opt-in is the `--allow-position-reset` flag; the file field is ignored there.
+- `--pipelines.allow-position-reset=<id1,id2>` takes pipeline ids (comma-separated or repeated).
+  The same setting is the config-file key `pipelines.allow-position-reset` (a list) and the
+  environment variable `CONDUIT_PIPELINES_ALLOW_POSITION_RESET` (comma-separated).
+- It applies only to startup provisioning of the pipelines in `pipelines.path`, and only to the ids
+  listed. A start that lists `orders` does not unlock `billing`. Conduit logs a warning naming the
+  connectors whose positions it deletes, and a warning for a listed id that is not in the directory
+  (a typo).
+- It is an opt-in for one start, not a setting to leave on: while the id stays in the flag, every
+  later rename or removal of a source in that pipeline's file resets its position without a
+  refusal. Remove the id after the start that needed it.
+- It changes no file format: the pipeline config version is unchanged, and the flag works the same
+  on every release that has it, including patch releases.
+- `conduit pipelines deploy`, `apply` and the API never read it. Their opt-in is the
+  `--allow-position-reset` CLI flag, which applies to the one plan you reviewed (the plan hash
+  binds it). The two do not interact: the server flag covers restarts, the CLI flag covers
+  applies.
+
 There is no way to carry a position over to a new connector id.

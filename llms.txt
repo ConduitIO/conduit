@@ -6,7 +6,7 @@
 > over gRPC/WASM; embeddable; agent-legible with stable error codes and an MCP server.
 
 ## Pipeline configuration
-- [Config schema (v2, latest 2.3)](llms-full.txt): version, pipelines, connectors, processors, dead-letter-queue. Legacy v1 (1.1) still parsed.
+- [Config schema (v2, latest 2.2)](llms-full.txt): version, pipelines, connectors, processors, dead-letter-queue. Legacy v1 (1.1) still parsed.
 
 ## Built-in connectors
 - file — A file source and destination plugin for Conduit.
@@ -22,6 +22,7 @@
 ## Error codes
 - 268 stable error codes, dotted `domain.name` reasons, each with a gRPC status class. Full list with descriptions in llms-full.txt.
 - CLI `--json`: a failing command prints one JSON object on stdout whose `error` carries `code`, `message`, `suggestion` and `configPath`; the exit code is 2 (validation), 3 (environment) or 1 (runtime).
+- `provisioning.position_reset_refused`: a plan, or a source removed from or renamed in `pipelines.path`, would delete a stored source position. `pipelines apply` and `deploy` need `--allow-position-reset` for the reviewed plan; a restart refuses and leaves the pipeline stopped unless the server is started with `--pipelines.allow-position-reset=<pipeline id>` for that one start.
 
 ## MCP tools
 - Read: deploy, doctor, dry_run, inspect, kc_diff, kc_lint, kc_migrate, lint, repair, validate

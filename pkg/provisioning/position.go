@@ -18,11 +18,13 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 
 	"github.com/conduitio/conduit/pkg/connector"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
+	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/provisioning/config"
 	"google.golang.org/grpc/codes"
 )
@@ -41,10 +43,15 @@ import (
 // stored source position, in place of "provisioning.connector.delete".
 const CodeConnectorDropsPosition = "provisioning.connector.delete_drops_position"
 
-// CodePositionResetRefused is raised by ApplyPlan and ApplyPlanLive when the
-// plan deletes a stored source position and the caller did not pass
-// WithPositionReset (the CLI's --allow-position-reset). FailedPrecondition:
-// the fix is on the caller's side, and the plan itself says what is dropped.
+// CodePositionResetRefused is raised when a plan or a pipelines.path change
+// would delete a stored source position and the operator did not opt in.
+// ApplyPlan and ApplyPlanLive raise it unless the caller passed WithPositionReset
+// (the CLI's --allow-position-reset, per reviewed plan). Startup provisioning
+// raises it unless the pipeline is listed in the server flag
+// --pipelines.allow-position-reset (config key pipelines.allow-position-reset,
+// environment variable CONDUIT_PIPELINES_ALLOW_POSITION_RESET), and then leaves
+// the pipeline stopped. FailedPrecondition: the fix is on the operator's side,
+// and the plan itself says what is dropped.
 var CodePositionResetRefused = conduiterr.Register("provisioning.position_reset_refused", codes.FailedPrecondition)
 
 // ApplyOption changes how ApplyPlan and ApplyPlanLive treat a plan. The zero
@@ -150,6 +157,46 @@ func (s *Service) hasStoredPosition(ctx context.Context, connectorID string) boo
 	}
 }
 
+// PositionResetFlag is the operator-level server flag that lets startup
+// provisioning apply a pipelines.path change that deletes a source's stored
+// position, for the pipeline IDs it lists. It is also the config-file key
+// (pipelines.allow-position-reset) and, as an environment variable,
+// CONDUIT_PIPELINES_ALLOW_POSITION_RESET. It is not a field of the pipeline
+// config: the pipeline config schema is a public contract and an opt-in left in
+// a file would be a standing one. It does not affect `conduit pipelines
+// deploy|apply` or the API, which have their own per-plan --allow-position-reset.
+const PositionResetFlag = "pipelines.allow-position-reset"
+
+// ServiceOption configures a Service.
+type ServiceOption func(*Service)
+
+// WithStartupPositionReset lists the pipeline IDs for which startup
+// provisioning (Init) may delete a source's stored position because the source
+// was removed from, or renamed in, the pipelines directory. It is the operator's
+// explicit opt-in (PositionResetFlag) and applies only to Init.
+func WithStartupPositionReset(pipelineIDs []string) ServiceOption {
+	return func(s *Service) {
+		s.allowPositionReset = make(map[string]bool, len(pipelineIDs))
+		for _, id := range pipelineIDs {
+			if id = strings.TrimSpace(id); id != "" {
+				s.allowPositionReset[id] = true
+			}
+		}
+	}
+}
+
+// warnUnmatchedPositionReset warns about listed IDs that match no pipeline in
+// the pipelines directory (a typo would otherwise leave the refusal in place
+// with no hint why the flag did nothing).
+func (s *Service) warnUnmatchedPositionReset(ctx context.Context, seen []string) {
+	for id := range s.allowPositionReset {
+		if !slices.Contains(seen, id) {
+			s.logger.Warn(ctx).Str(log.PipelineIDField, id).
+				Msg(PositionResetFlag + " lists a pipeline ID that is not in the pipelines directory; it has no effect")
+		}
+	}
+}
+
 // positionGuard is the importOption config-file provisioning (Init) passes: the
 // pipelines-directory counterpart of Plan's marking and ApplyPlan's refusal.
 // Init runs the same actions builder as deploy, so a source connector that was
@@ -157,8 +204,9 @@ func (s *Service) hasStoredPosition(ctx context.Context, connectorID string) boo
 // of the new one), deleted its stored position and the new connector started
 // from nothing: with a Kafka source, at the end of the topic, so every record
 // produced while Conduit was down was skipped (postmortem 20261204, observed:
-// records 11-20). Unless the file sets allow-position-reset, such an import is
-// refused with CodePositionResetRefused, before any change.
+// records 11-20). Unless the operator lists the pipeline in
+// --pipelines.allow-position-reset, such an import is refused with
+// CodePositionResetRefused, before any change.
 //
 // Invariant 2: the stored position is the only thing that lets the source
 // resume where it stopped.
@@ -170,8 +218,18 @@ func (s *Service) positionGuard(ctx context.Context, oldConfig, newConfig config
 	s.markPositionDrops(ctx, oldConfig, changes)
 	d := Diff{PipelineID: newConfig.ID, Changes: changes}
 	drops := d.PositionDrops()
+	if len(drops) == 0 {
+		return nil
+	}
 	// guard: init-position-reset-refused tests=TestService_Init_RefusesPositionDrop
-	if len(drops) == 0 || newConfig.AllowPositionReset {
+	if s.allowPositionReset[newConfig.ID] {
+		ids := make([]string, len(drops))
+		for i, c := range drops {
+			ids[i] = c.ID
+		}
+		s.logger.Warn(ctx).Str(log.PipelineIDField, newConfig.ID).Strs("connectors", ids).
+			Msg("deleting the stored source position of " + strings.Join(ids, ", ") + " because " +
+				PositionResetFlag + " lists this pipeline; remove it from the flag before the next restart")
 		return nil
 	}
 	var hints []string
@@ -187,12 +245,14 @@ func (s *Service) positionGuard(ctx context.Context, oldConfig, newConfig config
 		return err
 	}
 	ce.Message += fmt.Sprintf(" (config file provisioning of pipeline %q)", newConfig.ID)
+	ce.ConfigPath = PositionResetFlag
 	ce.Suggestion = "keep the connector id unchanged to keep its position"
 	if len(hints) > 0 {
 		ce.Suggestion = strings.Join(hints, "; ") + ". There is no way to carry a position over to a new id"
 	}
-	ce.Suggestion += "; if the reset is intended, set 'allow-position-reset: true' on the pipeline in the file " +
-		"(config version 2.3), restart, then remove it. The pipeline was left as it was and is not started"
+	ce.Suggestion += fmt.Sprintf("; if the reset is intended, restart Conduit with --%s=%s (or set %s in the "+
+		"config file, or CONDUIT_PIPELINES_ALLOW_POSITION_RESET) for that one start, then remove it. "+
+		"The pipeline was left as it was and is not started", PositionResetFlag, newConfig.ID, PositionResetFlag)
 	return ce
 }
 

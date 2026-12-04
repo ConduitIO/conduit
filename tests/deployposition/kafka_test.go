@@ -107,16 +107,12 @@ func wantSequence(t *testing.T, got []string, n int) {
 	}
 }
 
-func kafkaPipelineYAML(id, topic, addr, out, status, sourceID, extra string) string {
-	version := "2.2"
-	if extra != "" {
-		version = "2.3"
-	}
-	return fmt.Sprintf(`version: %q
+func kafkaPipelineYAML(id, topic, addr, out, status, sourceID string) string {
+	return fmt.Sprintf(`version: "2.2"
 pipelines:
   - id: %s
     status: %s
-%s    connectors:
+    connectors:
       - id: %s
         type: source
         plugin: builtin:kafka
@@ -129,7 +125,7 @@ pipelines:
         plugin: builtin:file
         settings:
           path: %q
-`, version, id, status, extra, sourceID, addr, topic, out)
+`, id, status, sourceID, addr, topic, out)
 }
 
 func (e env) kafkaLayout(t *testing.T) {
@@ -174,9 +170,10 @@ func waitDelivered(t *testing.T, out string, n int, srv *server) {
 // would start at the end of the topic and skip 11..20 with no warning (observed
 // at c8ad31b9). The restart must instead refuse the change with
 // provisioning.position_reset_refused, keep the old connector and its position,
-// and not start the pipeline. With allow-position-reset in the file the rename
-// goes through, and the consequence is the one the flag names: 11..20 are
-// skipped.
+// and not start the pipeline. A server flag that lists another pipeline does not
+// unlock it. With --pipelines.allow-position-reset=kp the rename goes through,
+// and the consequence is the one the flag names: 11..20 are skipped. The pipeline
+// config schema is unchanged (version 2.2 throughout).
 func TestKafka_RenamedSourceInPipelinesPath_RefusedAtRestart(t *testing.T) {
 	addr := kafkaAddr(t)
 	e := env{bin: binary(t), dir: t.TempDir(), grpc: freeAddr(t), http: freeAddr(t)}
@@ -184,12 +181,12 @@ func TestKafka_RenamedSourceInPipelinesPath_RefusedAtRestart(t *testing.T) {
 	topic := "rename-" + fmt.Sprint(time.Now().UnixNano())
 	out := filepath.Join(e.dir, "output.txt")
 	file := filepath.Join(e.dir, "pipelines", "kp.yaml")
-	write := func(sourceID, extra string) {
-		if err := os.WriteFile(file, []byte(kafkaPipelineYAML("kp", topic, addr, out, "running", sourceID, extra)), 0o600); err != nil {
+	write := func(sourceID string) {
+		if err := os.WriteFile(file, []byte(kafkaPipelineYAML("kp", topic, addr, out, "running", sourceID)), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	write("src", "")
+	write("src")
 
 	createTopic(t, addr, topic)
 	srv := e.startServer(t)
@@ -198,7 +195,7 @@ func TestKafka_RenamedSourceInPipelinesPath_RefusedAtRestart(t *testing.T) {
 	waitDelivered(t, out, 10, srv)
 	srv.stop(t)
 
-	write("src2", "") // the rename
+	write("src2") // the rename
 	produce(t, addr, topic, 11, 20)
 
 	srv2 := e.startServer(t)
@@ -216,15 +213,21 @@ func TestKafka_RenamedSourceInPipelinesPath_RefusedAtRestart(t *testing.T) {
 	wantSequence(t, delivered(t, out), 10)
 	srv2.stop(t)
 
-	// The explicit opt-in applies the rename; 11..20 are skipped, as named.
-	write("src2", "    allow-position-reset: true\n")
-	srv3 := e.startServer(t)
+	// A flag that lists a different pipeline does not unlock this one.
+	srvOther := e.startServerWith(t, "--pipelines.allow-position-reset=other")
+	if o, _ := e.cli(t, "pipelines", "describe", "kp"); !strings.Contains(o, "provisioning.position_reset_refused") {
+		t.Fatalf("a flag listing another pipeline must not unlock kp:\n%s", o)
+	}
+	srvOther.stop(t)
+
+	// The operator flag applies the rename; 11..20 are skipped, as named.
+	srv3 := e.startServerWith(t, "--pipelines.allow-position-reset=kp")
 	settle()
 	produce(t, addr, topic, 21, 25)
 	waitDelivered(t, out, 15, srv3)
 	got := delivered(t, out)
 	if got[10] != "21" {
-		t.Fatalf("with allow-position-reset the renamed source starts at the end: got %v", got)
+		t.Fatalf("with --pipelines.allow-position-reset the renamed source starts at the end: got %v", got)
 	}
 	srv3.stop(t)
 }

@@ -105,9 +105,14 @@ func (e env) common() []string {
 	}
 }
 
-func (e env) startServer(t *testing.T) *server {
+func (e env) startServer(t *testing.T) *server { return e.startServerWith(t) }
+
+// startServerWith starts `conduit run` with extra flags (for example
+// --pipelines.allow-position-reset=kp).
+func (e env) startServerWith(t *testing.T, extra ...string) *server {
 	t.Helper()
 	args := append([]string{"run", "--log.format", "json", "--log.level", "info"}, e.common()...)
+	args = append(args, extra...)
 	cmd := exec.CommandContext(context.Background(), e.bin, args...)
 	cmd.Dir = e.dir
 	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + e.dir}

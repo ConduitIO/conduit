@@ -194,7 +194,11 @@ func renderLLMSTxt(d generatedData) string {
 		"class. Full list with descriptions in llms-full.txt.\n", len(d.ErrorCodes))
 	b.WriteString("- CLI `--json`: a failing command prints one JSON object on stdout whose `error` carries " +
 		"`code`, `message`, `suggestion` and `configPath`; the exit code is 2 (validation), 3 (environment) " +
-		"or 1 (runtime).\n\n")
+		"or 1 (runtime).\n")
+	b.WriteString("- `provisioning.position_reset_refused`: a plan, or a source removed from or renamed in " +
+		"`pipelines.path`, would delete a stored source position. `pipelines apply` and `deploy` need " +
+		"`--allow-position-reset` for the reviewed plan; a restart refuses and leaves the pipeline stopped unless " +
+		"the server is started with `--pipelines.allow-position-reset=<pipeline id>` for that one start.\n\n")
 
 	b.WriteString("## MCP tools\n")
 	fmt.Fprintf(&b, "- Read: %s\n", joinToolNames(d.readTools()))

@@ -35,17 +35,6 @@ type Pipeline struct {
 	Connectors  []Connector
 	Processors  []Processor
 	DLQ         DLQ
-
-	// AllowPositionReset is the pipeline's explicit, per-pipeline opt-in to a
-	// config-file change that deletes the stored position of a source
-	// connector (the connector was removed from the file, or renamed, which is
-	// a delete of the old id and a create of the new one). Without it Init
-	// refuses to apply such a change (provisioning.position_reset_refused),
-	// leaves the stored pipeline untouched and does not start it. YAML:
-	// pipeline-level "allow-position-reset: true", config version 2.3.
-	// It is a property of the file, not of the stored pipeline, so it is not
-	// exported and not compared (PipelineIgnoredFields).
-	AllowPositionReset bool
 }
 
 type Connector struct {
@@ -78,7 +67,7 @@ type DLQ struct {
 // except "ID" need to be added to exactly one slice.
 var (
 	PipelineMutableFields = []string{"Name", "Description", "Connectors", "Processors", "DLQ"}
-	PipelineIgnoredFields = []string{"Status", "AllowPositionReset"}
+	PipelineIgnoredFields = []string{"Status"}
 
 	ConnectorImmutableFields = []string{"Type"}
 	ConnectorMutableFields   = []string{"Name", "Settings", "Processors", "Plugin"}

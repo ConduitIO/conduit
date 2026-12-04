@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	LatestVersion = "2.3"
+	LatestVersion = "2.2"
 	MajorVersion  = "2"
 )
 
@@ -68,13 +68,6 @@ var Changelog = internal.Changelog{
 			RenamedTo:  "plugin",
 		},
 	},
-	"2.3": {
-		{
-			Field:      "pipelines.*.allow-position-reset",
-			ChangeType: internal.FieldIntroduced,
-			Message:    "field allow-position-reset was introduced in version 2.3, please update the pipeline config version",
-		},
-	},
 }
 
 type Configuration struct {
@@ -90,9 +83,6 @@ type Pipeline struct {
 	Connectors  []Connector `yaml:"connectors" json:"connectors"`
 	Processors  []Processor `yaml:"processors" json:"processors"`
 	DLQ         DLQ         `yaml:"dead-letter-queue" json:"dead-letter-queue"`
-	// AllowPositionReset (config version 2.3) lets a restart apply a file
-	// change that deletes a source connector's stored position.
-	AllowPositionReset bool `yaml:"allow-position-reset,omitempty" json:"allow-position-reset,omitempty"`
 }
 
 type Connector struct {
@@ -141,8 +131,6 @@ func (p Pipeline) ToConfig() config.Pipeline {
 		Connectors:  p.connectorsToConfig(),
 		Processors:  p.processorsToConfig(),
 		DLQ:         p.DLQ.ToConfig(),
-
-		AllowPositionReset: p.AllowPositionReset,
 	}
 }
 

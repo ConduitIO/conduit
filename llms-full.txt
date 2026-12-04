@@ -10,8 +10,7 @@
 ### Versions
 - 2.0
 - 2.1
-- 2.2
-- 2.3 (latest)
+- 2.2 (latest)
 
 ### Configuration
 
@@ -31,7 +30,6 @@
 | Connectors | `connectors` | `[]Connector` | yes |
 | Processors | `processors` | `[]Processor` | yes |
 | DLQ | `dead-letter-queue` | `DLQ` | yes |
-| AllowPositionReset | `allow-position-reset` | `bool` | yes |
 
 ### Connector
 
@@ -2637,7 +2635,7 @@ Author: Meroxa, Inc.
 | `provisioning.pipeline_id_duplicate` | InvalidArgument | CodePipelineIDDuplicate is raised when two pipeline documents — in the same file or across files — declare the same pipeline ID.  It is distinct from config.CodeIDDuplicate, which config.Validate raises for a connector/processor ID collision *within* a single pipeline document: that check has the whole document in hand. A pipeline-ID collision spans documents (and files), which config.Validate never sees (it validates one config.Pipeline at a time) — detecting it is the job of whatever collects pipelines across a directory: today that's Service.findDuplicateIDs (a bare sentinel, ErrDuplicatedPipelineID, since it only needs to skip the offending pipelines during provisioning) and the offline `conduit pipelines validate` engine (cmd/conduit/internal/validate, which needs a real code + configPath per finding for its report). |
 | `provisioning.pipeline_running` | FailedPrecondition | CodePipelineRunning is raised by ApplyPlan when it refuses to mutate a pipeline that is currently running (Invariant 7 — see plan.go's isRunningStatus and the design doc's AC-13). The fix is on the caller's side (stop the pipeline first), matching FailedPrecondition's exit-code-2 classification (pkg/conduit/exitcode), not an environment failure. |
 | `provisioning.plan_stale` | FailedPrecondition | CodePlanStale is raised by ApplyPlan when the caller-presented plan hash does not match the hash of the freshly recomputed Plan — the config file or the live pipeline state changed since the plan was shown and approved. See docs/design-documents/20260708-cli-pipeline-deploy-apply.md §2 ("Token replay / TOCTOU"): this is the safety gate that makes the plan-hash token real rather than theater. |
-| `provisioning.position_reset_refused` | FailedPrecondition | CodePositionResetRefused is raised by ApplyPlan and ApplyPlanLive when the plan deletes a stored source position and the caller did not pass WithPositionReset (the CLI's --allow-position-reset). FailedPrecondition: the fix is on the caller's side, and the plan itself says what is dropped. |
+| `provisioning.position_reset_refused` | FailedPrecondition | CodePositionResetRefused is raised when a plan or a pipelines.path change would delete a stored source position and the operator did not opt in. ApplyPlan and ApplyPlanLive raise it unless the caller passed WithPositionReset (the CLI's --allow-position-reset, per reviewed plan). Startup provisioning raises it unless the pipeline is listed in the server flag --pipelines.allow-position-reset (config key pipelines.allow-position-reset, environment variable CONDUIT_PIPELINES_ALLOW_POSITION_RESET), and then leaves the pipeline stopped. FailedPrecondition: the fix is on the operator's side, and the plan itself says what is dropped. |
 | `provisioning.server_too_old` | FailedPrecondition | CodeServerTooOld is raised when the Conduit server answers a plan without position accounting: it predates this CLI's connector id format and cannot say whether a plan drops a source position. FailedPrecondition: the fix is to upgrade the server (or use the CLI version that matches it). |
 | `provisioning.standalone_unsafe` | FailedPrecondition | CodeStandaloneUnsafe is raised when NewLocalService refuses to construct a standalone PlanApplier because it cannot make apply's running-pipeline safety check (Invariant 7 / AC-13) trustworthy for the configured store — see NewLocalService's doc. |
 | `registry.ambiguous_uninstall` | InvalidArgument | CodeAmbiguousUninstall is raised when "uninstall <name>" is given with no version and more than one version of that name is installed (§3.1 — a new behavior versus every original step-plan, introduced by the manifest's name@version key change). |
