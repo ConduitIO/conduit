@@ -18,6 +18,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -31,6 +32,14 @@ func reason(err error) string {
 	var ce *conduiterr.ConduitError
 	if cerrors.As(err, &ce) {
 		return ce.Code.Reason()
+	}
+	return ""
+}
+
+func conduitSuggestion(err error) string {
+	var ce *conduiterr.ConduitError
+	if cerrors.As(err, &ce) {
+		return ce.Suggestion
 	}
 	return ""
 }
@@ -345,21 +354,174 @@ func suggestion(err error) string {
 }
 
 // Debezium compiles every list entry with Pattern.CASE_INSENSITIVE and matches
-// the whole name. A pattern cannot turn that off for the entries after it.
+// the whole name. A pattern cannot turn that off for the entries after it:
+// the one construct that could, a flag group, is refused.
 func TestCompilePatterns_CaseInsensitive(t *testing.T) {
 	is := is.New(t)
-	res, err := compilePatterns(`PUBLIC\.Rev_Ci, public\.rev_(?-i:X)`)
+	res, err := compilePatterns(`PUBLIC\.Rev_Ci, public\.rev_(?i:X)`)
 	is.NoErr(err)
 	is.Equal(len(res), 2)
-	for _, yes := range []string{"public.rev_ci", "PUBLIC.REV_CI", "Public.Rev_Ci", "public.rev_X"} {
+	for _, yes := range []string{"public.rev_ci", "PUBLIC.REV_CI", "Public.Rev_Ci", "public.rev_X", "public.rev_x"} {
 		is.True(matchAny(res, yes))
 	}
-	for _, no := range []string{"public.rev_cix", "public.rev_x", "xpublic.rev_ci"} {
+	for _, no := range []string{"public.rev_cix", "xpublic.rev_ci"} {
 		is.True(!matchAny(res, no))
 	}
-	res, err = compilePatterns(`(?-i)abc, DEF`) // the flag stays inside its own entry
+	for _, bad := range []string{`public\.rev_(?-i:X)`, `(?-i)abc`, `(?s)a`, `(?u)a`} {
+		_, err = compilePatterns(bad)
+		is.Equal(reason(err), "postgres.import.tables_not_captured")
+	}
+	res, err = compilePatterns(`(?i)abc, DEF`)
 	is.NoErr(err)
-	is.True(matchAny(res, "def"))
+	is.True(matchAny(res, "def") && matchAny(res, "ABC"))
+}
+
+// Java folds ASCII case only (CASE_INSENSITIVE without UNICODE_CASE); RE2's
+// (?i) also folds U+212A (Kelvin sign) to k, and a folded negated class then
+// excludes it. Both directions are spelled out so the match set is Java's.
+func TestCompilePatterns_FoldsAsciiOnly(t *testing.T) {
+	is := is.New(t)
+	res, err := compilePatterns(`public\.k, public\.[^k]`)
+	is.NoErr(err)
+	is.True(matchAny(res, "public.K") && matchAny(res, "public.k"))
+	is.True(matchAny(res, "public.\u212a")) // [^k] matches the Kelvin sign in Java (Debezium 3.2.4.Final, see the PR)
+	res, err = compilePatterns(`public\.k`)
+	is.NoErr(err)
+	is.True(!matchAny(res, "public.\u212a")) // and the literal k does not
+}
+
+// Debezium captured public.rr_cb and public.rr_ci for
+// `public.rr_cb,public\.rr_c[a-z&&[^b]]` (3.2.4.Final, filtered mode); the
+// RE2 reading of the second pattern matched neither, so ResolveTables dropped
+// rr_ci without an error. The pattern is refused instead.
+func TestCompilePatterns_RefusesJavaCharacterClasses(t *testing.T) {
+	_, err := compilePatterns(`public.rr_cb,public\.rr_c[a-z&&[^b]]`)
+	is.New(t).Equal(reason(err), "postgres.import.tables_not_captured")
+	for _, tc := range []struct{ name, pattern, construct string }{
+		{"nested class, union", `public\.rr_c[a[i]]`, "nested ["},
+		{"nested class, intersection with nested negation", `public\.rr_c[a-z&&[^b]]`, "&&"},
+		{"intersection without nesting", `public\.rr_c[a-z&&b-d]`, "&&"},
+		{"POSIX class", `public\.[[:alpha:]]x`, "nested ["},
+		{"nested class after a range", `public\.[a-c[x]]`, "nested ["},
+		{"nested class as a range end", `public\.[a-[x]]`, "nested ["},
+		{"possessive star", `public\.a*+`, "possessive"},
+		{"possessive plus", `public\.a++`, "possessive"},
+		{"possessive question", `public\.a?+`, "possessive"},
+		{"possessive counted", `public\.a{2}+`, "possessive"},
+		{"comma inside braces (Debezium splits the list there and answers HTTP 400)", `public\.a{1,2}`, "counted repetition"},
+		{"javaLowerCase", `public\.\p{javaLowerCase}+`, `\p{`},
+		{"Unicode property", `public\.\p{L}+`, `\p{`},
+		{"negated property", `public\.\P{Alpha}`, `\p{`},
+		{"POSIX property", `public\.\p{Lower}`, `\p{`},
+		{"quote", `public\.\Qa.b\E`, `\Q`},
+		{"lookahead", `public\.(?=a)a`, "lookahead"},
+		{"negative lookahead", `public\.(?!a).*`, "lookahead"},
+		{"lookbehind", `public\.(?<=c)a`, "lookbehind"},
+		{"negative lookbehind", `public\.(?<!c)a`, "lookbehind"},
+		{"backreference", `public\.(a)\1`, "backreference"},
+		{"named group", `public\.(?<n>a)`, "named group"},
+		{"named backreference", `public\.(?<n>a)\k<n>`, "named"},
+		{"atomic group", `public\.(?>a+)a`, "atomic"},
+		{"flag off", `public\.(?-i:a)`, "flag"},
+		{"dotall flag", `(?s)public\..*`, "flag"},
+		{"multiline flag", `(?m)public\..*`, "flag"},
+		{"comments flag", `(?x)public\.a`, "flag"},
+		{"unicode case flag", `(?u)public\.a`, "flag"},
+		{"unicode character class flag", `(?U)public\.\w+`, "flag"},
+		{"whitespace", `public\.a\sb`, `\s`},
+		{"word boundary", `public\.\ba`, "boundary"},
+		{"caret", `^public\.a`, "anchor"},
+		{"dollar", `public\.a$`, "anchor"},
+		{"hex escape", `public\.\x41`, "character escape"},
+		{"unicode escape", `public\.\u0041`, "character escape"},
+		{"tab escape", `public\.a\tb`, "character escape"},
+		{"octal escape", `public\.\0101`, "backreference or octal"},
+		{"horizontal whitespace", `public\.a\hb`, `\h`},
+		{"linebreak", `public\.\R`, `\R`},
+		{"unknown letter escape", `public\.\y`, "escape"},
+		{"brace that is not a repetition", `public\.a{,3}`, "counted repetition"},
+		{"brace at the start", `{2}a`, "nothing to repeat"},
+		{"stacked quantifiers", `public\.a**`, "stacked"},
+		{"quantifier with nothing before it", `*public`, "nothing to repeat"},
+		{"hyphen after a range", `public\.[a-c-e]`, "range operator"},
+		{"empty class", `public\.[]`, "empty class"},
+		{"leading bracket in a class", `public\.[]a]`, "empty class"},
+		{"unterminated class", `public\.[ab`, "unterminated"},
+		{"reversed range", `public\.[z-a]`, "precedes"},
+		{"range from a predefined class", `public\.[\d-z]`, "range"},
+		{"trailing backslash", `public\.a\`, "trailing backslash"},
+		{"invalid UTF-8", "public\\.\xff", "UTF-8"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			is := is.New(t)
+			res, err := compilePatterns(tc.pattern)
+			is.Equal(reason(err), "postgres.import.tables_not_captured")
+			is.Equal(len(res), 0)
+			msg := err.Error() + " " + conduitSuggestion(err)
+			is.True(strings.Contains(msg, tc.construct)) // says what it refused
+			is.True(strings.Contains(conduitSuggestion(err), "Accepted:") || strings.Contains(conduitSuggestion(err), "explicitly"))
+		})
+	}
+}
+
+// The accepted syntax means the same here as in Java, including at the edges
+// where RE2 differs.
+func TestCompilePatterns_AcceptedSyntaxMatchesJava(t *testing.T) {
+	for _, tc := range []struct {
+		pattern string
+		yes, no []string
+	}{
+		{`public\.orders_\d+`, []string{"public.orders_1", "public.ORDERS_42"}, []string{"public.orders_", "public.orders_a", "public.orders_\u0663"}}, // ASCII digits only
+		{`public\.\w+`, []string{"public.a_1"}, []string{"public.", "public.a-b", "public.\u00e9", "public.\u017f", "public.\u212a"}},
+		{`public\.\W`, []string{"public.-", "public.\u212a"}, []string{"public.a", "public.K"}}, // \W has no case folding
+		{`public\.\D`, []string{"public.a"}, []string{"public.1"}},
+		{`public\.a.b`, []string{"public.axb", "public.a\u00e9b"}, []string{"public.a\nb", "public.a\rb", "public.a\u0085b", "public.a\u2028b", "public.a\u2029b"}}, // Java's dot excludes every line terminator
+		{`public\.[a-c]`, []string{"public.a", "public.B", "public.c"}, []string{"public.d", "public.ab"}},
+		{`public\.[^a-c]`, []string{"public.d", "public.9"}, []string{"public.a", "public.B"}},
+		{`public\.[^b]`, []string{"public.a", "public.c", "public.\u212a"}, []string{"public.b", "public.B"}},
+		{`public\.[a-c-]`, []string{"public.-", "public.a"}, []string{"public.d"}},
+		{`public\.[-a]`, []string{"public.-", "public.A"}, []string{"public.b"}},
+		{`public\.[a\-z]`, []string{"public.-", "public.z"}, []string{"public.b"}},
+		{`public\.[\d_]`, []string{"public.7", "public._"}, []string{"public.a"}},
+		{`public\.[^\W]`, []string{"public.a"}, []string{"public.-"}},
+		{`public\.[\W]`, []string{"public.-"}, []string{"public.a"}},
+		{`public\.[a^&]`, []string{"public.^", "public.&", "public.A"}, []string{"public.b"}},
+		{`public\.[.]`, []string{"public.."}, []string{"public.a"}}, // a dot in a class is a dot
+		{`public\.(a|b)c`, []string{"public.ac", "public.BC"}, []string{"public.c", "public.abc"}},
+		{`public\.(?:a|b)+`, []string{"public.abba"}, []string{"public."}},
+		{`public\.a{2}`, []string{"public.aa"}, []string{"public.a", "public.aaa"}},
+		{`public\.a{2,}`, []string{"public.aa", "public.aaaa"}, []string{"public.a"}},
+		{`public\.a{1,2}`, []string{"public.a", "public.aa"}, []string{"public.aaa"}},
+		{`public\.a*?b`, []string{"public.b", "public.aab"}, []string{"public.aa"}}, // lazy selects the same names
+		{`public\.a+?`, []string{"public.aaa"}, []string{"public."}},
+		{`public\.(?i)ab`, []string{"public.AB"}, nil},
+		{`public\.(?i:a)b`, []string{"public.Ab"}, nil},
+		{`public\.a\|b`, []string{"public.a|b"}, []string{"public.a", "public.b"}},
+		{`public\.a\.b`, []string{"public.a.b"}, []string{"public.axb"}},
+		{`public\.a\\b`, []string{`public.a\b`}, []string{"public.ab"}},
+		{`public\.a b`, []string{"public.a b"}, nil},
+		{`public\.a\ b`, []string{"public.a b"}, nil},
+		{`public\.a}b]c`, []string{"public.a}b]c"}, nil},
+		{`public\.café`, []string{"public.café", "public.CAFé"}, []string{"public.CAFÉ"}}, // only ASCII folds
+		{`public\.straSSe`, []string{"public.strasse"}, []string{"public.straße"}},
+		{`public\.a||b`, []string{"public.a", "b", ""}, []string{"public.c", "public.b"}},
+		{`public\.()`, []string{"public."}, []string{"public.a"}},
+	} {
+		t.Run(tc.pattern, func(t *testing.T) {
+			is := is.New(t)
+			// anchoredPattern, not compilePatterns: the list is split at
+			// every comma, as Debezium does (it refuses {1,2} with HTTP 400).
+			re, err := anchoredPattern(tc.pattern)
+			is.NoErr(err)
+			res := []*regexp.Regexp{re}
+			for _, y := range tc.yes {
+				is.True(matchAny(res, y)) // matches
+			}
+			for _, n := range tc.no {
+				is.True(!matchAny(res, n)) // does not match
+			}
+		})
+	}
 }
 
 // A connector name that is not one path segment is refused before Prepare

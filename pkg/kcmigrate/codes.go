@@ -86,6 +86,19 @@ var (
 	// Connect delivery guarantee is not reproduced, for example the S3 sink's
 	// deterministic object names, which give exactly-once object keys.
 	CodeDeliverySemanticsDiffer = conduiterr.Register("kc.delivery_semantics_differ", codes.InvalidArgument)
+	// CodeWriteMethodDiffers: a connector-level note that the Elasticsearch
+	// sink's write method differs: Kafka Connect INSERT replaces the whole
+	// document (also when write.method is absent), the elasticsearch
+	// destination merges, so fields removed at the source stay in the index.
+	// Blocking, and accepted only by naming this code (--accept-gap-code):
+	// its own code, so naming it accepts nothing else.
+	CodeWriteMethodDiffers = conduiterr.Register("kc.write_method_differs", codes.InvalidArgument)
+	// CodeDocumentIDDiffers: a connector-level note that the Elasticsearch
+	// sink's document ids differ (Kafka Connect names a document from the
+	// converted key or topic+partition+offset; the destination uses the raw
+	// key bytes), so documents land under new ids next to the old ones.
+	// Blocking, accepted only by naming this code.
+	CodeDocumentIDDiffers = conduiterr.Register("kc.document_id_differs", codes.InvalidArgument)
 	// CodeTopicNameUnsupported: a connector-level note that the connector's
 	// topic naming cannot be written as the destination's topic template.
 	// Blocking: the destination topic must be set by hand.

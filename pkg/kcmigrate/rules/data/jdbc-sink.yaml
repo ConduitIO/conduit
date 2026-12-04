@@ -1,0 +1,407 @@
+# Confluent JDBC sink (io.confluent.connect.jdbc.JdbcSinkConnector) to
+# builtin:kafka source and the builtin:postgres or the standalone mysql
+# destination. Mapping design
+# docs/design-documents/20261014-migrate-kafka-connect-mapping-and-harness.md,
+# "JDBC sink", as amended by "Drift check (2026-12-03)" items 1 to 5 and 11.
+# Key list: Confluent JDBC sink configuration reference, fetched 2026-12-03
+# (https://docs.confluent.io/kafka-connectors/jdbc/current/sink-connector/sink_config_options.html),
+# plus the keys the design table lists that page does not (date.calendar.system,
+# string.output.value.column.name, trim.sensitive.log, replace.null.with.default,
+# timestamp.fields.list: UNVERIFIED against upstream).
+#
+# The destination follows the scheme of connection.url: jdbc:postgresql://
+# selects builtin:postgres (setting url), jdbc:mysql:// the mysql connector
+# (setting dsn, ConduitIO/conduit-connector-mysql v0.6.0). Any other URL is a
+# blocking connection.url entry. Both destinations take the table from the
+# record's opencdc.collection, which the Kafka source sets to the topic name;
+# only the postgres destination has a table template.
+#
+# Connector-level notes come from the jdbc-sink finisher (pkg/kcmigrate/emit/
+# jdbc.go), not from this file, because each depends on several keys and on the
+# absence of a key. Every one is blocking and named: --accept-gaps alone does
+# not accept it (migrate.NamedAcceptanceRules), because each says a stored row
+# silently differs from what Kafka Connect left.
+#   jdbc-sink/delete-not-enabled  kc.default_differs   delete.enabled absent or false
+#   jdbc-sink/delete-enabled      kc.delivery_semantics_differ  delete.enabled=true
+#   jdbc-sink/pk-mode-none        kc.default_differs   pk.mode none or absent
+#   jdbc-sink/upsert-key-change   kc.delivery_semantics_differ  insert.mode=upsert
+#                                  (conduit-connector-postgres#386; the fail-closed
+#                                  interim, see the design document)
+rulesVersion: 1
+scope: sink
+class: io.confluent.connect.jdbc.JdbcSinkConnector
+upstream: {name: confluent, version: "10.9.9"}
+emits:
+  - {plugin: builtin:kafka, role: source}
+  - {plugin: builtin:postgres, role: destination}
+  - {plugin: mysql, role: destination}
+finish:
+  # Kafka Connect's consumer for a sink reads in group connect-<name> from
+  # earliest unless consumer.override.* or the worker's consumer.* say
+  # otherwise (see s3-sink.yaml). Every sink family's file carries this line.
+  - {kind: sink-consumer-defaults}
+  - {kind: jdbc-sink}
+defaults:
+  - key: insert.mode
+    default: "insert"
+    note:
+      code: kc.default_differs
+      reason: "insert.mode is absent, so Kafka Connect uses insert: a record that is delivered twice (a replay after a failure) fails on the duplicate key. Conduit's destinations write a record that carries a key as an upsert, so the replay succeeds."
+      fix: "None needed if rows are keyed; set insert.mode=upsert in Kafka Connect first if you want both systems to behave the same."
+keys:
+  # --- Connection ---
+  - key: connection.url
+    diff: identity
+    values:
+      - pattern: '(?i)^jdbc:(postgresql|mysql)://'
+        status: translated
+        reason: "Host, port, database and the user, password and TLS parameters become the destination's url (postgres) or dsn (mysql); a password in the URL becomes a variable. Any other URL parameter makes this entry blocking."
+        emit: {kind: jdbc-sink-url}
+      - otherwise: true
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "Conduit has a JDBC sink destination for PostgreSQL and MySQL only."
+        fix: "Keep this connector on Kafka Connect if it writes to another database."
+  - key: connection.user
+    diff: identity
+    status: translated
+    reason: "Becomes the user of the destination's connection setting."
+    emit: {kind: jdbc-sink-login, part: user}
+  - key: connection.password
+    diff: secret
+    secret: true
+    status: translated
+    reason: "Becomes a variable in the destination's connection setting."
+    emit: {kind: jdbc-sink-login, part: password}
+  - key: {prefix: "connection."}
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "A JDBC driver property (connection.*), passed to the driver by the Kafka Connect connector. The destination's connection setting carries no driver properties, so a timeout, a schema or a TLS option set here would be lost."
+    fix: "Remove the property if it has no effect, or keep this connector on Kafka Connect."
+  - key: jdbc.credentials.provider.class
+    diff: behavior
+    values:
+      - match: [io.confluent.connect.jdbc.util.DefaultJdbcCredentialsProvider]
+        status: translated
+        reason: "The default provider reads connection.user and connection.password."
+        emit: {kind: none}
+      - otherwise: true
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "A custom credentials provider runs code Conduit cannot run, so the credentials it supplies are unknown."
+        fix: "Give the credentials in connection.user and connection.password, or keep this connector on Kafka Connect."
+  - key: {prefix: "jdbc.credentials.provider."}
+    diff: behavior
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "Configuration of a custom credentials provider. It has no effect while jdbc.credentials.provider.class is the default, and a custom class is blocking on its own entry."
+    fix: "None needed while the provider class is the default."
+  - key: dialect.name
+    diff: behavior
+    values:
+      - match: [""]
+        status: translated
+        reason: "Empty, the upstream default: the dialect follows the connection URL."
+        emit: {kind: none}
+      - match: [PostgreSqlDatabaseDialect]
+        status: translated
+        reason: "The PostgreSQL dialect, consistent with a jdbc:postgresql:// URL."
+        emit: {kind: jdbc-sink-dialect, dialect: postgres}
+      - match: [MySqlDatabaseDialect]
+        status: translated
+        reason: "The MySQL dialect, consistent with a jdbc:mysql:// URL."
+        emit: {kind: jdbc-sink-dialect, dialect: mysql}
+      - otherwise: true
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "A dialect Conduit has no destination for."
+        fix: "Keep this connector on Kafka Connect if it writes with another dialect."
+  # Retries. The same text on all four: neither the retry count nor the backoff
+  # has a counterpart.
+  - key: connection.attempts
+    diff: tuning
+    status: approximated
+    code: kc.key_approximated
+    reason: "Non-blocking. The postgres destination retries a batch up to three times for schema changes and unsent batches only (`conduit-connector-postgres v0.24.1`, maxWriteRetries); any other error stops the pipeline and pipeline recovery restarts it. The mysql destination rolls back and returns the error. This key has no counterpart, and neither has its default."
+    emit: {kind: none}
+  - key: connection.backoff.ms
+    diff: tuning
+    status: approximated
+    code: kc.key_approximated
+    reason: "Non-blocking. The postgres destination retries a batch up to three times for schema changes and unsent batches only (`conduit-connector-postgres v0.24.1`, maxWriteRetries); any other error stops the pipeline and pipeline recovery restarts it. The mysql destination rolls back and returns the error. This key has no counterpart, and neither has its default."
+    emit: {kind: none}
+  - key: max.retries
+    diff: tuning
+    status: approximated
+    code: kc.key_approximated
+    reason: "Non-blocking. The postgres destination retries a batch up to three times for schema changes and unsent batches only (`conduit-connector-postgres v0.24.1`, maxWriteRetries); any other error stops the pipeline and pipeline recovery restarts it. The mysql destination rolls back and returns the error. This key has no counterpart, and neither has its default."
+    emit: {kind: none}
+  - key: retry.backoff.ms
+    diff: tuning
+    status: approximated
+    code: kc.key_approximated
+    reason: "Non-blocking. The postgres destination retries a batch up to three times for schema changes and unsent batches only (`conduit-connector-postgres v0.24.1`, maxWriteRetries); any other error stops the pipeline and pipeline recovery restarts it. The mysql destination rolls back and returns the error. This key has no counterpart, and neither has its default."
+    emit: {kind: none}
+  # --- Writes ---
+  - key: insert.mode
+    diff: behavior
+    ignoreCase: true
+    values:
+      - match: [insert]
+        status: approximated
+        code: kc.key_approximated
+        reason: "Kafka Connect inserts, and a record that is delivered twice fails on the duplicate key. Conduit's destinations write a record that carries a key as an upsert, so a replay succeeds instead of failing."
+        emit: {kind: none}
+      - match: [upsert]
+        status: approximated
+        code: kc.key_approximated
+        reason: "Conduit's destinations upsert a keyed record (postgres: ON CONFLICT, mysql: ON DUPLICATE KEY UPDATE). A record whose key changes leaves the old row: see the blocking note jdbc-sink/upsert-key-change."
+        emit: {kind: jdbc-sink-insert-mode}
+      - match: [update]
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "Conduit's destinations insert or upsert; they have no update-only mode that skips a row that does not exist."
+        fix: "Keep this connector on Kafka Connect if rows must only be updated."
+      - otherwise: true
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "An insert mode Conduit does not know."
+        fix: "Use insert or upsert, or keep this connector on Kafka Connect."
+  - key: pk.mode
+    diff: behavior
+    ignoreCase: true
+    values:
+      - match: [record_key]
+        status: translated
+        reason: "The postgres destination upserts on the record key."
+        emit: {kind: jdbc-sink-pk-mode}
+      - match: [none]
+        status: approximated
+        code: kc.key_approximated
+        reason: "Not translated: see the blocking note jdbc-sink/pk-mode-none. Kafka Connect appends rows, and Conduit's destinations overwrite on a repeated key."
+        emit: {kind: none}
+      - match: [kafka, record_value]
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "Conduit's destinations key rows on the record key, not on the Kafka coordinates or on value fields."
+        fix: "Use pk.mode=record_key, or keep this connector on Kafka Connect."
+      - otherwise: true
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "A primary key mode Conduit does not know."
+        fix: "Use pk.mode=record_key, or keep this connector on Kafka Connect."
+  - key: pk.fields
+    diff: behavior
+    status: approximated
+    code: kc.key_approximated
+    reason: "No setting: the key columns are the fields of the record key. Check that they are the table's primary key columns."
+    fix: "Compare the key fields of the topic with the table's primary key."
+    emit: {kind: none}
+  - key: delete.enabled
+    diff: behavior
+    ignoreCase: true
+    values:
+      - match: ["true"]
+        status: approximated
+        code: kc.key_approximated
+        reason: "Not translated as a delete: a tombstone is not applied as a delete. See the blocking note jdbc-sink/delete-enabled."
+        emit: {kind: none}
+      - match: ["false"]
+        status: approximated
+        code: kc.key_approximated
+        reason: "Kafka Connect deletes no row. See the blocking note jdbc-sink/delete-not-enabled."
+        emit: {kind: none}
+      - otherwise: true
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "Not true or false."
+        fix: "Set delete.enabled to true or false."
+  # --- Data mapping ---
+  - key: table.name.format
+    diff: behavior
+    status: translated
+    reason: "Written as the postgres destination's table template. The mysql destination takes the table from opencdc.collection."
+    emit: {kind: jdbc-sink-table}
+  - key: table.types
+    diff: behavior
+    values:
+      - match: ["TABLE"]
+        status: translated
+        reason: "Rows are written to a table, the only target Conduit's destinations write to."
+        emit: {kind: none}
+      - otherwise: true
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "Conduit's destinations write to tables; whether they write to a view or a partitioned table is not covered."
+        fix: "Write to a table, or keep this connector on Kafka Connect."
+  - key: fields.whitelist
+    diff: behavior
+    values:
+      - match: [""]
+        status: translated
+        reason: "Empty, the upstream default: every field is written."
+        emit: {kind: none}
+      - otherwise: true
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "Conduit's destinations have no include list: every field of the record is written."
+        fix: "Remove the other fields with a processor before the destination, or keep this connector on Kafka Connect."
+  - key: batch.size
+    diff: tuning
+    values:
+      - pattern: '^[1-9][0-9]*$'
+        status: approximated
+        code: kc.key_approximated
+        reason: "Kafka Connect batches up to this many records per statement batch; the destination batches by sdk.batch.size."
+        emit: {kind: setting, side: destination, name: sdk.batch.size}
+      - otherwise: true
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "Not a positive batch size."
+        fix: "Set a positive batch.size."
+  - key: auto.create
+    diff: behavior
+    ignoreCase: true
+    values:
+      - match: ["false"]
+        status: translated
+        reason: "The table is not created or altered."
+        emit: {kind: none}
+      - otherwise: true
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "Conduit's destinations do not create or alter the table, and a column type Kafka Connect would have chosen is not the one a table created by hand has (invariant 6)."
+        fix: "Create the table ahead of time, or keep this connector on Kafka Connect."
+  - key: auto.evolve
+    diff: behavior
+    ignoreCase: true
+    values:
+      - match: ["false"]
+        status: translated
+        reason: "The table is not created or altered."
+        emit: {kind: none}
+      - otherwise: true
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "Conduit's destinations do not create or alter the table, and a column type Kafka Connect would have chosen is not the one a table created by hand has (invariant 6)."
+        fix: "Create the table ahead of time, or keep this connector on Kafka Connect."
+  - key: db.timezone
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Type handling: the destination writes values with the types of the table's columns, whatever this key says. Never translated, even at the default: representation parity is established only by a harness case, and none covers it."
+    fix: "Keep this connector on Kafka Connect until a harness case covers the representation, or accept it with --accept-gaps."
+  - key: date.timezone
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Type handling: the destination writes values with the types of the table's columns, whatever this key says. Never translated, even at the default: representation parity is established only by a harness case, and none covers it."
+    fix: "Keep this connector on Kafka Connect until a harness case covers the representation, or accept it with --accept-gaps."
+  - key: timestamp.precision.mode
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Type handling: the destination writes values with the types of the table's columns, whatever this key says. Never translated, even at the default: representation parity is established only by a harness case, and none covers it."
+    fix: "Keep this connector on Kafka Connect until a harness case covers the representation, or accept it with --accept-gaps."
+  - key: timestamp.fields.list
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Type handling: the destination writes values with the types of the table's columns, whatever this key says. Never translated, even at the default: representation parity is established only by a harness case, and none covers it."
+    fix: "Keep this connector on Kafka Connect until a harness case covers the representation, or accept it with --accept-gaps."
+  - key: date.calendar.system
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Type handling: the destination writes values with the types of the table's columns, whatever this key says. Never translated, even at the default: representation parity is established only by a harness case, and none covers it."
+    fix: "Keep this connector on Kafka Connect until a harness case covers the representation, or accept it with --accept-gaps."
+  - key: string.output.value.column.name
+    diff: behavior
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Type handling: the destination writes values with the types of the table's columns, whatever this key says. Never translated, even at the default: representation parity is established only by a harness case, and none covers it."
+    fix: "Keep this connector on Kafka Connect until a harness case covers the representation, or accept it with --accept-gaps."
+  - key: replace.null.with.default
+    diff: behavior
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "Non-blocking. Differs only if value schemas define defaults."
+    fix: "None needed unless the table columns rely on defaults for NULL values; check them."
+  - key: quote.sql.identifiers
+    diff: behavior
+    ignoreCase: true
+    values:
+      - match: [always]
+        status: translated
+        reason: "The destinations quote the table and column names, as Kafka Connect does by default."
+        emit: {kind: none}
+      - match: [never]
+        status: approximated
+        code: kc.key_approximated
+        reason: "Kafka Connect leaves names unquoted, so the database folds their case; the destinations quote them exactly. A table or column whose case differs from the topic's or the record's field names is not found, and the write fails."
+        emit: {kind: none}
+      - otherwise: true
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "A quoting mode Conduit does not know."
+        fix: "Use always or never, or keep this connector on Kafka Connect."
+  - key: mssql.use.merge.holdlock
+    diff: tuning
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "Non-blocking. Applies to SQL Server only."
+    fix: "None needed: this destination is not SQL Server."
+  - key: trim.sensitive.log
+    diff: behavior
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "Non-blocking. Conduit's own logs do not print record values at the default level."
+    fix: "None needed."
+  - key: csfle.enabled
+    diff: behavior
+    ignoreCase: true
+    values:
+      - match: ["false"]
+        status: translated
+        reason: "No client-side field-level encryption."
+        emit: {kind: none}
+      - otherwise: true
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "Client-side field-level encryption has no Conduit counterpart in this destination."
+        fix: "Keep this connector on Kafka Connect if fields are encrypted."
+  - key: auto.register.schemas
+    diff: behavior
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "Non-blocking. A CSFLE setting; it has no effect while csfle.enabled is false, and csfle.enabled=true is blocking."
+    fix: "None needed while csfle.enabled is false."
+  - key: use.latest.version
+    diff: behavior
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "Non-blocking. A CSFLE setting; it has no effect while csfle.enabled is false, and csfle.enabled=true is blocking."
+    fix: "None needed while csfle.enabled is false."
