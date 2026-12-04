@@ -16,6 +16,7 @@ package deploy
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/conduitio/conduit/cmd/conduit/api"
@@ -87,19 +88,28 @@ func (s *RemoteService) ApplyPlan(ctx context.Context, desired config.Pipeline, 
 }
 
 // pipelineDocument converts a config.Pipeline (the parsed/enriched/validated
-// desired state deploy.ParseSinglePipeline produces) to its wire shape —
-// the exact inverse of pkg/http/api/fromproto.PipelineDocument, which the
-// server-side handler applies to get back the same config.Pipeline this
-// function started from.
+// desired state deploy.ParseSinglePipeline produces) to its wire shape.
+//
+// The wire document is the file's shape, not the enriched one: the server's
+// enrichAndValidate runs config.Enrich over it, and Enrich is not idempotent,
+// it prefixes every connector id with "<pipeline id>:" and every processor id
+// with its parent's id and ":". Sending the enriched ids made the server
+// prefix them again, so a file whose connector was "pg" was planned as
+// "dbz-rb:dbz-rb:pg" against a stored "dbz-rb:pg": an unchanged file planned
+// to delete and recreate every connector, and apply would have done it.
+// Invariant 2: a connector's identity is the key its position is stored
+// under; the plan must never rename it. So the prefixes Enrich added are
+// taken off here, exactly inverting it, and
+// TestPipelineDocument_RoundTripsThroughServerEnrich holds the pair together.
 func pipelineDocument(in config.Pipeline) *apiv1.PipelineDocument {
 	connectors := make([]*apiv1.PipelineDocument_Connector, len(in.Connectors))
 	for i, c := range in.Connectors {
 		processors := make([]*apiv1.PipelineDocument_Processor, len(c.Processors))
 		for j, p := range c.Processors {
-			processors[j] = pipelineDocumentProcessor(p)
+			processors[j] = pipelineDocumentProcessor(p, c.ID)
 		}
 		connectors[i] = &apiv1.PipelineDocument_Connector{
-			Id:         c.ID,
+			Id:         unprefixID(c.ID, in.ID),
 			Type:       c.Type,
 			Plugin:     c.Plugin,
 			Name:       c.Name,
@@ -110,7 +120,7 @@ func pipelineDocument(in config.Pipeline) *apiv1.PipelineDocument {
 
 	processors := make([]*apiv1.PipelineDocument_Processor, len(in.Processors))
 	for i, p := range in.Processors {
-		processors[i] = pipelineDocumentProcessor(p)
+		processors[i] = pipelineDocumentProcessor(p, in.ID)
 	}
 
 	var dlq *apiv1.PipelineDocument_DLQ
@@ -138,14 +148,23 @@ func pipelineDocument(in config.Pipeline) *apiv1.PipelineDocument {
 	}
 }
 
-func pipelineDocumentProcessor(in config.Processor) *apiv1.PipelineDocument_Processor {
+// pipelineDocumentProcessor converts an enriched processor; parentID is the
+// enriched id of its parent (the pipeline's or the connector's).
+func pipelineDocumentProcessor(in config.Processor, parentID string) *apiv1.PipelineDocument_Processor {
 	return &apiv1.PipelineDocument_Processor{
-		Id:        in.ID,
+		Id:        unprefixID(in.ID, parentID),
 		Plugin:    in.Plugin,
 		Settings:  in.Settings,
 		Workers:   int32(in.Workers), //nolint:gosec // no risk of overflow, already-validated config
 		Condition: in.Condition,
 	}
+}
+
+// unprefixID inverts the id prefixing in config.Enrich: it removes
+// "<parentID>:" from id. An empty id (Enrich leaves it empty so validation can
+// report it) and an id without the prefix are returned as they are.
+func unprefixID(id, parentID string) string {
+	return strings.TrimPrefix(id, parentID+":")
 }
 
 // diffFromProto converts an *apiv1.Diff back to provisioning.Diff — the

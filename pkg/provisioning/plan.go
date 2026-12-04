@@ -899,7 +899,7 @@ func diffPipelineFields(oldCfg, newCfg config.Pipeline) []string {
 	if !equalProcessorIDs(oldCfg.Processors, newCfg.Processors) {
 		paths = append(paths, configPathProcessors)
 	}
-	if !cmp.Equal(oldCfg.DLQ, newCfg.DLQ) {
+	if !cmp.Equal(oldCfg.DLQ, newCfg.DLQ, equateEmpty) {
 		paths = append(paths, configPathDLQ)
 	}
 	return paths

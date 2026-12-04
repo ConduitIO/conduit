@@ -500,3 +500,47 @@ func expectExport(pipSrv *mock.PipelineService, connSrv *mock.ConnectorService, 
 		procSrv.EXPECT().Get(gomock.Any(), p.ID).Return(processorInstanceFor(p), nil).AnyTimes()
 	}
 }
+
+// An unchanged file must plan nothing, whichever way its empty collections
+// reach the planner. Export reads a stored pipeline back with nil Processors
+// and Settings where nothing is set; a document that came over the API (proto
+// repeated fields, config.Enrich's empty maps) carries empty non-nil ones.
+// Compared with cmp.Equal alone these differ, so the planner planned an update
+// of the pipeline and of every connector for a file that had not changed. The
+// delete and create of every connector that the deploy command printed came
+// from a different cause, the doubled id prefix (see
+// TestPipelineDocument_RoundTripsThroughServerEnrich); this one is the
+// remaining in-place noise that kept the plan from being empty.
+func TestPlan_UnchangedFile_NilVersusEmptyCollections_PlansNothing(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+	srv, pipSrv, connSrv, procSrv, _, _ := newTestService(ctrl, log.Nop())
+
+	stored := config.Pipeline{
+		ID:   "p1",
+		Name: "p1",
+		DLQ:  dlqFixture(),
+		Connectors: []config.Connector{
+			{ID: "p1:pg", Name: "pg", Type: config.TypeSource, Plugin: "builtin:generator"},
+			{ID: "p1:out", Name: "out", Type: config.TypeDestination, Plugin: "builtin:file"},
+		},
+	}
+	expectExport(pipSrv, connSrv, procSrv, stored)
+
+	desired := config.Pipeline{
+		ID:         "p1",
+		Name:       "p1",
+		DLQ:        dlqFixture(),
+		Processors: []config.Processor{},
+		Connectors: []config.Connector{
+			{ID: "p1:pg", Name: "pg", Type: config.TypeSource, Plugin: "builtin:generator", Settings: map[string]string{}, Processors: []config.Processor{}},
+			{ID: "p1:out", Name: "out", Type: config.TypeDestination, Plugin: "builtin:file", Settings: map[string]string{}, Processors: []config.Processor{}},
+		},
+	}
+
+	diff, err := srv.Plan(ctx, desired)
+	is.NoErr(err)
+	is.Equal(diff.Changes, []Change{}) // no changes at all, in particular no connector delete or create
+	is.True(diff.Empty())
+}

@@ -23,8 +23,11 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/http/api"
+	"github.com/conduitio/conduit/pkg/http/api/fromproto"
 	"github.com/conduitio/conduit/pkg/provisioning/config"
 	apiv1 "github.com/conduitio/conduit/proto/api/v1"
+	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/matryer/is"
 	"google.golang.org/grpc"
 	healthgrpc "google.golang.org/grpc/health/grpc_health_v1"
@@ -124,4 +127,39 @@ func TestNewService_FallsBackToStandalone_WhenNoServerReachable(t *testing.T) {
 	ce, ok := conduiterr.Get(err)
 	is.True(ok)
 	is.Equal(ce.Code, CodeStandaloneUnsafe) // only NewLocalService's path raises this
+}
+
+// The wire document must be the file's shape. The server runs config.Enrich
+// over it, and Enrich is not idempotent: if pipelineDocument sent the already
+// enriched ids, the server prefixed them again and an unchanged file planned
+// to delete and recreate every connector (dbz-rb:pg -> dbz-rb:dbz-rb:pg).
+func TestPipelineDocument_RoundTripsThroughServerEnrich(t *testing.T) {
+	file := config.Pipeline{
+		ID: "dbz-rb",
+		Connectors: []config.Connector{
+			{
+				ID: "pg", Type: config.TypeSource, Plugin: "builtin:generator",
+				Processors: []config.Processor{{ID: "mask", Plugin: "field.set"}},
+			},
+			{ID: "out", Type: config.TypeDestination, Plugin: "builtin:file"},
+			{ID: "dbz-rb:odd", Type: config.TypeDestination, Plugin: "builtin:file"},
+		},
+		Processors: []config.Processor{{ID: "p1", Plugin: "field.set"}},
+	}
+	enriched := config.Enrich(file)
+	is := is.New(t)
+	is.Equal(enriched.Connectors[0].ID, "dbz-rb:pg") // what the store holds
+
+	doc := pipelineDocument(enriched)
+	is.Equal(doc.Connectors[0].Id, "pg")
+	is.Equal(doc.Connectors[0].Processors[0].Id, "mask")
+	is.Equal(doc.Connectors[2].Id, "dbz-rb:odd") // only the prefix Enrich added is removed
+	is.Equal(doc.Processors[0].Id, "p1")
+
+	// What the server does with the document (enrichAndValidate).
+	got := config.Enrich(fromproto.PipelineDocument(doc))
+	// nil and empty slices are the same thing here, the proto has no nil.
+	if diff := cmp.Diff(enriched, got, cmpopts.EquateEmpty()); diff != "" {
+		t.Fatalf("server-side Enrich(document) differs from the enriched file (-want +got):\n%s", diff)
+	}
 }
