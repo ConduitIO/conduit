@@ -65,13 +65,21 @@ func (s *Service) ImportAPI(ctx context.Context, desired config.Pipeline, startA
 		if err != nil {
 			return err
 		}
+		// Invariant 7: StopAndWait, not Stop, proves the pipeline has fully
+		// drained and its positions are durable before anything mutates it.
+		// guard: provisioning-importapi-stop-and-wait tests=^TestImportAPI_
 		if running {
 			if err := s.lifecycleService.StopAndWait(ctx, desired.ID); err != nil {
 				return cerrors.Errorf("could not stop pipeline %q to change it: %w", desired.ID, err)
 			}
 		}
+		// The mutation mark refuses every Start until the import has
+		// committed (#2961), so no run is built from a half-applied config.
+		// A refusal means a run was admitted after the stop: stop again.
 		var ok bool
-		if unlockMark, ok = s.lifecycleService.TryLockForMutation(desired.ID); ok {
+		unlockMark, ok = s.lifecycleService.TryLockForMutation(desired.ID)
+		// guard: provisioning-importapi-mark-required tests=^TestImportAPI_
+		if ok {
 			break
 		}
 		if attempt+1 >= importAPIAttempts {
@@ -83,7 +91,9 @@ func (s *Service) ImportAPI(ctx context.Context, desired config.Pipeline, startA
 	if err := s.transactionalImportAs(ctx, desired, pipeline.ProvisionTypeAPI); err != nil {
 		return err // the pipeline stays stopped; the transaction left the store as it was
 	}
-	unlockMark() // Start is refused while the mark is held
+	// Start is refused while the mark is held, so it is released first.
+	// guard: provisioning-importapi-mark-released-before-start tests=^TestImportAPI_
+	unlockMark()
 	if startAfter == nil || !startAfter(wasRunning) {
 		return nil
 	}

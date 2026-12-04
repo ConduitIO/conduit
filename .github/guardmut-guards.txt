@@ -1,5 +1,5 @@
 # Every `// guard:` marker in pkg/connector, pkg/lifecycle, pkg/lifecycle-poc,
-# pkg/pipeline, pkg/processor, pkg/conduit and pkg/plugin/processor/standalone.
+# pkg/pipeline, pkg/processor, pkg/conduit, pkg/plugin/processor/standalone and pkg/provisioning.
 # tools/guardmut fails when a name here has no marker (the guard was deleted or
 # renamed) and when a marker is missing here. The workflow also fails a PR that
 # removes a line from this file unless its body has `guardmut-removed: <reason>`.
@@ -61,6 +61,9 @@ processor-restore-no-overwrite
 processor-restore-no-store-write-in-txn
 processor-teardown-abandoned-coded
 processor-teardown-bounded
+provisioning-importapi-mark-released-before-start
+provisioning-importapi-mark-required
+provisioning-importapi-stop-and-wait
 recovery-bound-allows-limit-restarts
 recovery-bound-degrade-classic
 recovery-bound-degrade-v2
