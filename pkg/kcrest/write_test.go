@@ -153,34 +153,54 @@ func (f *fakeEngine) Start(_ context.Context, id string) error {
 	return nil
 }
 
-func (f *fakeEngine) Stop(_ context.Context, id string, force bool) error {
+func (f *fakeEngine) StopAndWait(_ context.Context, id string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	return f.stopLocked(id)
+}
+
+func (f *fakeEngine) stopLocked(id string) error {
 	f.record("stop " + id)
-	if force {
-		return cerrors.New("the adapter never force-stops")
-	}
 	f.pipes[id].SetStatus(pipeline.StatusUserStopped)
 	return nil
 }
 
-func (f *fakeEngine) Import(_ context.Context, cfg config.Pipeline) error {
+// ImportAPI behaves like provisioning.Service.ImportAPI: a running pipeline is
+// stopped and waited for first, the import is all or nothing, and the pipeline
+// is started afterwards only if startAfter says so. It never refuses a
+// running pipeline, because the real one stops it.
+func (f *fakeEngine) ImportAPI(_ context.Context, cfg config.Pipeline, startAfter func(bool) bool) error {
 	if f.gate != nil {
 		f.entered <- struct{}{}
 		<-f.gate
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	wasRunning := false
+	if p, ok := f.pipes[cfg.ID]; ok && p.GetStatus() == pipeline.StatusRunning {
+		wasRunning = true
+		if err := f.stopLocked(cfg.ID); err != nil {
+			return err
+		}
+	}
 	f.record("import " + cfg.ID)
 	if f.importErr != nil {
 		return f.importErr
 	}
-	if p, ok := f.pipes[cfg.ID]; ok && p.GetStatus() == pipeline.StatusRunning {
-		return pipeline.ErrPipelineRunning
+	p, ok := f.pipes[cfg.ID]
+	if !ok {
+		p = &pipeline.Instance{ID: cfg.ID}
+		f.pipes[cfg.ID] = p
 	}
-	p := &pipeline.Instance{ID: cfg.ID, Config: pipeline.Config{Name: cfg.Name, Description: cfg.Description}}
+	p.Config = pipeline.Config{Name: cfg.Name, Description: cfg.Description}
 	p.SetStatus(pipeline.StatusUserStopped)
-	f.pipes[cfg.ID] = p
+	if startAfter != nil && startAfter(wasRunning) {
+		f.record("start " + cfg.ID)
+		if f.startErr != nil {
+			return f.startErr
+		}
+		p.SetStatus(pipeline.StatusRunning)
+	}
 	return nil
 }
 
@@ -748,4 +768,118 @@ func TestPipelineID(t *testing.T) {
 			t.Errorf("%q: got %q %v, want %q", name, id, rf, want)
 		}
 	}
+}
+
+// A UI reads the config, edits one field and writes it back. GET shows a secret
+// as [hidden]; the write must not store that text over the real value.
+func TestPutOfTheHiddenPlaceholderKeepsTheStoredSecret(t *testing.T) {
+	is := is.New(t)
+	h := newHarness(t, nil, nil)
+	is.Equal(h.post("c", okConfig()).Code, http.StatusCreated)
+	// A secret in the store (a record an earlier version accepted).
+	st := NewStore(h.db)
+	rec, _ := st.Get(context.Background(), "c")
+	rec.Config["target.cluster.password"] = "hunter2"
+	is.NoErr(st.Put(context.Background(), rec))
+
+	got := decode[map[string]string](t, h.send("GET", "/connectors/c/config", ""))
+	is.Equal(got["target.cluster.password"], "[hidden]")
+	got["topics"] = "edited" // the edit
+	delete(got, "name")
+	w := h.send("PUT", "/connectors/c/config", got)
+	is.Equal(w.Code, http.StatusOK)
+	is.True(!strings.Contains(w.Body.String(), "hunter2"))
+
+	rec, _ = st.Get(context.Background(), "c")
+	is.Equal(rec.Config["target.cluster.password"], "hunter2") // the secret survived
+	is.Equal(rec.Config["topics"], "edited")                   // and the edit landed
+
+	// Writing the same thing back changes nothing at all.
+	n := len(h.eng.Calls())
+	is.Equal(h.send("PUT", "/connectors/c/config", got).Code, http.StatusOK)
+	is.Equal(len(h.eng.Calls()), n)
+}
+
+func TestHiddenPlaceholderWithNothingToKeepIsRefused(t *testing.T) {
+	is := is.New(t)
+	h := newHarness(t, nil, nil)
+	cfg := okConfig()
+	cfg["target.cluster.password"] = "[hidden]"
+	w := h.post("c", cfg) // a create has nothing stored
+	is.Equal(w.Code, http.StatusBadRequest)
+	b := decode[errorBody](t, w)
+	is.Equal(b.ConduitCode, "kc.rest.hidden_value")
+	is.Equal(b.ConfigPath, "config.target.cluster.password")
+	is.Equal(len(h.eng.Calls()), 0)
+
+	is.Equal(h.post("c", okConfig()).Code, http.StatusCreated)
+	cfg["topics"] = "x" // an update that adds a secret key it does not have
+	w = h.send("PUT", "/connectors/c/config", cfg)
+	is.Equal(w.Code, http.StatusBadRequest)
+	is.Equal(decode[errorBody](t, w).ConduitCode, "kc.rest.hidden_value")
+}
+
+// A write accepts exactly what a read would not hide, so a read-modify-write
+// round trip can never turn a stored value into the placeholder.
+func TestWriteRefusesWhatReadWouldHide(t *testing.T) {
+	for name, tc := range map[string]struct{ key, value string }{
+		"secret by key name":      {"target.cluster.password", "hunter2"},
+		"credentials in a URL":    {"source.cluster.bootstrap.servers", "sasl://alice:s3cret@src:9092"},
+		"password in a parameter": {"source.cluster.bootstrap.servers", "src:9092?password=s3cret"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			is := is.New(t)
+			h := newHarness(t, nil, nil)
+			cfg := okConfig()
+			cfg[tc.key] = tc.value
+			w := h.post("c", cfg)
+			is.Equal(w.Code, http.StatusBadRequest)
+			b := decode[errorBody](t, w)
+			is.Equal(b.ConduitCode, "kc.rest.literal_secret")
+			is.Equal(b.ConfigPath, "config."+tc.key)
+			is.True(!strings.Contains(w.Body.String(), "s3cret") && !strings.Contains(w.Body.String(), "hunter2"))
+			is.Equal(len(h.eng.Calls()), 0)
+		})
+	}
+	// And what is accepted comes back unchanged, never as the placeholder.
+	is := is.New(t)
+	h := newHarness(t, nil, nil)
+	cfg := okConfig()
+	cfg["target.cluster.password"] = "${file:/secrets/kafka.properties:password}"
+	is.Equal(h.post("c", cfg).Code, http.StatusCreated)
+	got := decode[map[string]string](t, h.send("GET", "/connectors/c/config", ""))
+	for k, v := range cfg {
+		is.Equal(got[k], v)
+	}
+}
+
+// Terraform and Kafka UI show only the message of an error, so it must name
+// the blocking findings.
+func TestBlockedMessageNamesTheFindings(t *testing.T) {
+	is := is.New(t)
+	h := newHarness(t, rulesBuiltin(t), nil)
+	cfg := map[string]string{
+		"connector.class": "io.debezium.connector.mysql.MySqlConnector", "tasks.max": "1",
+		"database.hostname": "mysql.internal", "database.port": "3306", "database.user": "${file:/s:u}", "database.password": "${file:/s:p}",
+		"database.server.id": "184054", "topic.prefix": "dbserver1",
+	}
+	w := h.post("dbz", cfg)
+	is.Equal(w.Code, http.StatusBadRequest)
+	b := decode[struct {
+		errorBody
+		Report []blockingFinding `json:"report"`
+	}](t, w)
+	is.True(len(b.Report) > 3)
+	is.True(strings.HasPrefix(b.Message, "the connector config of dbz cannot be translated exactly"))
+	for _, f := range b.Report[:3] {
+		is.True(strings.Contains(b.Message, f.Code)) // each listed finding is in the message
+		path := f.ConfigPath
+		if path != "" {
+			is.True(strings.Contains(b.Message, path))
+		}
+	}
+	is.True(strings.Contains(b.Message, "and ")) // the rest are counted, not dropped
+	is.True(strings.Contains(b.Message, "see report"))
+	is.Equal(strings.Count(b.Message, "\n"), 3)
+	is.True(!strings.Contains(b.Message, "hunter2"))
 }

@@ -96,13 +96,25 @@ func (s *Server) visibleConfig(r *Record) map[string]string {
 	class := r.Config[keyConnectorClass]
 	out := make(map[string]string, len(r.Config)+1)
 	for k, v := range r.Config {
-		if !rules.IsReference(v) && (lint.IsSecret(s.engine.KeyInfo(class, k), k) || lint.LooksSecret(v)) && strings.TrimSpace(v) != "" {
+		if s.isSecretValue(class, k, v) {
 			v = hiddenValue
 		}
 		out[k] = v
 	}
 	out["name"] = r.Name
 	return out
+}
+
+// isSecretValue is the one predicate for "this value is a secret": a read
+// hides what it accepts and a write refuses it, so the two cannot disagree. A
+// value that would be hidden on read but accepted on write would be stored
+// and then overwritten by the placeholder when a UI reads and writes the
+// config back.
+func (s *Server) isSecretValue(class, key, value string) bool {
+	if strings.TrimSpace(value) == "" || value == hiddenValue || rules.IsReference(value) {
+		return false
+	}
+	return lint.IsSecret(s.engine.KeyInfo(class, key), key) || lint.LooksSecret(value)
 }
 
 func (s *Server) infoOf(r *Record) info {

@@ -44,7 +44,7 @@ type fakePipelines map[string]*pipeline.Instance
 
 func (f fakePipelines) List(context.Context) map[string]*pipeline.Instance { return f }
 func (f fakePipelines) Start(context.Context, string) error                { return nil }
-func (f fakePipelines) Stop(context.Context, string, bool) error           { return nil }
+func (f fakePipelines) StopAndWait(context.Context, string) error          { return nil }
 
 func (f fakePipelines) Get(_ context.Context, id string) (*pipeline.Instance, error) {
 	if p, ok := f[id]; ok {

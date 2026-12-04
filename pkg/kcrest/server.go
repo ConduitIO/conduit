@@ -59,13 +59,18 @@ type Pipelines interface {
 	Get(ctx context.Context, id string) (*pipeline.Instance, error)
 	List(ctx context.Context) map[string]*pipeline.Instance
 	Start(ctx context.Context, id string) error
-	Stop(ctx context.Context, id string, force bool) error
+	// StopAndWait stops the pipeline gracefully and returns only once it has
+	// fully drained and its positions are durably persisted. The adapter never
+	// uses the asynchronous Stop: a change made while a pipeline still drains
+	// races its last acks.
+	StopAndWait(ctx context.Context, id string) error
 }
 
 // Importer creates or updates a pipeline from a config, tagged as
-// provisioned by the API. *provisioning.Service satisfies it.
+// provisioned by the API, as one atomic change: see
+// provisioning.Service.ImportAPI, which satisfies it.
 type Importer interface {
-	Import(ctx context.Context, cfg config.Pipeline) error
+	ImportAPI(ctx context.Context, cfg config.Pipeline, startAfter func(wasRunning bool) bool) error
 }
 
 // Deps are what a [Server] works with.

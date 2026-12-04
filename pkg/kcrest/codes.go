@@ -62,4 +62,10 @@ var (
 	// recovery backoff. The request changed nothing; retry it. Strimzi and the
 	// Terraform client retry 409.
 	CodeConflictRetry = conduiterr.Register("kc.rest.conflict_retry", codes.Aborted)
+	// CodeHiddenValue is returned with HTTP 400 when a create carries the
+	// placeholder [hidden], which GET returns in place of a secret, and no
+	// stored value exists for that key to keep. On an update the placeholder
+	// means "unchanged" and keeps the stored value. Fix: send the real value,
+	// or a config-provider reference.
+	CodeHiddenValue = conduiterr.Register("kc.rest.hidden_value", codes.InvalidArgument)
 )

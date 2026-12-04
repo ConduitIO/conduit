@@ -1,0 +1,94 @@
+// Copyright © 2026 Meroxa, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package provisioning
+
+import (
+	"context"
+
+	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/conduitio/conduit/pkg/pipeline"
+	"github.com/conduitio/conduit/pkg/provisioning/config"
+)
+
+// importAPIAttempts bounds how often ImportAPI stops a pipeline again after a
+// Start was admitted in the gap between the stop and the mutation mark.
+const importAPIAttempts = 3
+
+// ImportAPI creates or updates a pipeline from desired and tags it as
+// provisioned by the API, so it is an ordinary pipeline: it is not removed by
+// the config-file reconciliation at startup and the API may change it. It is
+// the live sequence of ApplyPlanLive with the API provision type, for callers
+// that apply a config the user did not write in a file (the Kafka Connect REST
+// adapter):
+//
+//   - the pipeline's lock is held for the whole call, so concurrent applies
+//     for one ID cannot interleave;
+//   - a running pipeline is stopped with StopAndWait, not Stop: only
+//     StopAndWait proves it has fully drained and its positions are durably
+//     persisted before anything mutates it (invariant 7);
+//   - the lifecycle's mutation mark is held across the import, which refuses
+//     every Start until the import has committed (#2961), so no run can be
+//     built from a half-applied config. A refusal means a run was admitted
+//     after the stop; the pipeline is stopped again, at most importAPIAttempts
+//     times, and the call then fails with pipeline.ErrPipelineRunning, having
+//     changed nothing;
+//   - the import is one store transaction (invariant 5): a failure or a crash
+//     leaves the store as it was, and the pipeline stopped.
+//
+// startAfter is called once the import has committed, with whether the
+// pipeline was running when the call began; it returns whether to start the
+// pipeline. A nil startAfter never starts it. A failed start leaves the new
+// config committed and the pipeline stopped, and is returned.
+func (s *Service) ImportAPI(ctx context.Context, desired config.Pipeline, startAfter func(wasRunning bool) bool) error {
+	unlock := s.pipelineLocks.Lock(desired.ID)
+	defer unlock()
+
+	wasRunning, err := s.isRunning(ctx, desired.ID)
+	if err != nil {
+		return err
+	}
+	var unlockMark func()
+	for attempt := 0; ; attempt++ {
+		running, err := s.isRunning(ctx, desired.ID)
+		if err != nil {
+			return err
+		}
+		if running {
+			if err := s.lifecycleService.StopAndWait(ctx, desired.ID); err != nil {
+				return cerrors.Errorf("could not stop pipeline %q to change it: %w", desired.ID, err)
+			}
+		}
+		var ok bool
+		if unlockMark, ok = s.lifecycleService.TryLockForMutation(desired.ID); ok {
+			break
+		}
+		if attempt+1 >= importAPIAttempts {
+			return runAdmittedErr(desired.ID, false)
+		}
+	}
+	defer unlockMark() // idempotent; released explicitly below, before Start
+
+	if err := s.transactionalImportAs(ctx, desired, pipeline.ProvisionTypeAPI); err != nil {
+		return err // the pipeline stays stopped; the transaction left the store as it was
+	}
+	unlockMark() // Start is refused while the mark is held
+	if startAfter == nil || !startAfter(wasRunning) {
+		return nil
+	}
+	if err := s.startAfterApply(ctx, desired.ID); err != nil {
+		return cerrors.Errorf("pipeline %q was updated but failed to start, it remains stopped with the new config: %w", desired.ID, err)
+	}
+	return nil
+}

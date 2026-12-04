@@ -56,7 +56,7 @@ func (s *Server) Reconcile(ctx context.Context) error {
 		if ok && gen == rec.Generation {
 			continue
 		}
-		tr, rf := s.translate(ctx, rec.Name, rec.Config)
+		tr, rf := s.translate(ctx, rec.Name, rec.Config, allKeys(rec.Config))
 		if rf != nil {
 			s.logger.Error(ctx).Str("connector", rec.Name).Str("pipeline", rec.PipelineID).
 				Msg("kafka connect REST: the stored config of a connector no longer translates; its pipeline was not updated")
@@ -79,4 +79,14 @@ func (s *Server) Reconcile(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// allKeys is every key of cfg: a stored config was accepted when it was
+// written, so re-translating it at startup does not check it as new input.
+func allKeys(cfg map[string]string) map[string]bool {
+	out := make(map[string]bool, len(cfg))
+	for k := range cfg {
+		out[k] = true
+	}
+	return out
 }

@@ -1588,7 +1588,7 @@ func (r *Runtime) serveKafkaConnectAPI(ctx context.Context, t *tomb.Tomb) error 
 		kcrest.Config{Token: r.apiToken, Version: Version(false)},
 		kcrest.Deps{
 			Store:     kcrest.NewStore(r.DB),
-			Pipelines: r.Orchestrator.Pipelines,
+			Pipelines: kcPipelines{PipelineOrchestrator: r.Orchestrator.Pipelines, lifecycle: r.lifecycleService},
 			Importer:  r.ProvisionService,
 			Engine:    engine,
 			Logger:    r.logger,

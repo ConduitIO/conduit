@@ -64,17 +64,25 @@ A request is **refused, never accepted and run as something else**:
 
 - the class is not one `GET /connector-plugins` lists: `400`, `kc.connector_class_unsupported` (Kafka Connect answers
   `500`; `400` is deliberate, since a `500` tells a client to retry);
-- the translation has a blocking finding: `400`, `kc.rest.translation_blocked`, with each finding (code, config path,
-  reason, fix) in `report`. There is no way to accept a gap through REST; run `conduit migrate kafka-connect
+- the translation has a blocking finding: `400`, `kc.rest.translation_blocked`. The first three findings are in the
+  error `message` itself (Terraform and Kafka UI show only that), and every finding (code, config path, reason, fix)
+  is in `report`. There is no way to accept a gap through REST; run `conduit migrate kafka-connect
   --accept-gaps` and provision the result instead;
 - a secret key holds a plain value: `400`, `kc.rest.literal_secret`.
 
 Most real connector classes are blocked today, because migrate does not translate their converters or reproduce their
 output shape yet. Run `conduit migrate kafka-connect` on the same config to see the same findings as a report.
 
-An update of a running connector stops its pipeline gracefully (in-flight records are drained and checkpointed),
-updates it, and starts it again. An update of a stopped connector leaves it stopped. An update the translation
-refuses touches nothing.
+An update of a running connector is one atomic change: the pipeline is stopped and waited for (in-flight records
+drained, positions durably checkpointed), the new config is imported in one store transaction while the lifecycle
+refuses every start of that pipeline, and the pipeline is started again. A start from the HTTP API or the CLI during
+the change is refused, so no run is ever built from a half-applied config. An update of a stopped connector leaves it
+stopped. An update the translation refuses touches nothing.
+
+`GET .../config` shows a secret as `[hidden]`, and a `PUT` that sends `[hidden]` back means "leave it as it is": the
+stored value is kept. A write is refused when it carries a value a read would hide (`kc.rest.literal_secret`), so a
+read followed by a write can never store the placeholder. A `[hidden]` with nothing stored to keep is refused with
+`kc.rest.hidden_value`.
 
 `GET /conduit/connectors/{name}/report` serves the compatibility report stored with the connector. A request that is
 accepted with approximated entries carries a `Warning: 199 conduit "kc.translation_approximated"` header, and
@@ -121,6 +129,16 @@ finding with its code, config path, reason and fix. The same findings come from 
 
 **Remediation.** Use a config-provider reference, for example `${file:/path/to/secrets.properties:password}`, and
 mount that file where Conduit runs.
+
+### `kc.rest.hidden_value`: HTTP 400
+
+**Symptom.** A create, or an update that adds a key, is refused naming a key such as `config.database.password`.
+
+**Diagnosis.** The value is `[hidden]`, the placeholder a read returns in place of a secret, and no stored value exists
+to keep. On an update of an existing key `[hidden]` is accepted and keeps the stored value.
+
+**Remediation.** Send the real value as a config-provider reference, for example
+`${file:/path/to/secrets.properties:password}`.
 
 ### `kc.rest.conflict_retry`: HTTP 409
 

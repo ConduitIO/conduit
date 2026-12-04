@@ -127,7 +127,7 @@ func restExport(name string, cfg map[string]string) ([]byte, error) {
 // else a client could trip over (a bad class with an existing name is an
 // error about the class, not a conflict), and the caller checks for an
 // existing connector after this function has accepted the class.
-func (s *Server) translate(ctx context.Context, name string, cfg map[string]string) (*translation, *refusal) {
+func (s *Server) translate(ctx context.Context, name string, cfg map[string]string, kept map[string]bool) (*translation, *refusal) {
 	id, rf := pipelineID(name)
 	if rf != nil {
 		return nil, rf
@@ -152,7 +152,7 @@ func (s *Server) translate(ctx context.Context, name string, cfg map[string]stri
 		return nil, internalRefusal(err)
 	}
 	in := kcmigrate.Input{Name: name, Content: body}
-	if rf := s.refuseLiteralSecrets(in); rf != nil {
+	if rf := s.refuseLiteralSecrets(in, kept); rf != nil {
 		return nil, rf
 	}
 
@@ -176,11 +176,12 @@ func (s *Server) translate(ctx context.Context, name string, cfg map[string]stri
 	}
 	reportJSON := fileContent(res, migrate.ReportFile)
 	if !res.OK {
-		blocking, _ := json.Marshal(blockingFindings(res.Report, name))
+		findings := blockingFindings(res.Report, name)
+		blocking, _ := json.Marshal(findings)
 		return nil, &refusal{
 			status: http.StatusBadRequest,
 			err: codedError(CodeTranslationBlocked,
-				"the connector config of "+name+" cannot be translated exactly, so no pipeline was created",
+				blockedMessage(name, findings),
 				keyConnectorClass, "fix each blocking finding in report, or migrate with `conduit migrate kafka-connect --accept-gaps` and provision the result"),
 			report: blocking,
 		}
@@ -228,14 +229,17 @@ func (s *Server) classList() string {
 // config-provider reference. Kafka Connect would store it and return it in
 // clear from GET .../config; Conduit does not write a secret value into a
 // pipeline or its own database in clear. The key is named, the value never.
-func (s *Server) refuseLiteralSecrets(in kcmigrate.Input) *refusal {
+func (s *Server) refuseLiteralSecrets(in kcmigrate.Input, kept map[string]bool) *refusal {
 	cs, err := kcmigrate.ParseConnectors(in, kcmigrate.FormatJSON)
 	if err != nil {
 		return &refusal{status: http.StatusBadRequest, err: err}
 	}
 	for _, c := range cs {
 		for _, d := range s.engine.Classify(c).Decisions {
-			if emit.IsLiteralSecret(d) {
+			if kept[d.KV.Key] {
+				continue // a stored value the client asked to leave as it is
+			}
+			if emit.IsLiteralSecret(d) || s.isSecretValue(c.Class, d.KV.Key, d.KV.Value.Reveal()) {
 				return refuse(http.StatusBadRequest, CodeLiteralSecret,
 					"the config key "+d.KV.Key+" holds a secret as a plain value", "config."+d.KV.Key,
 					"use a config-provider reference instead, for example ${file:/path/to/secrets.properties:"+d.KV.Key+"}")
@@ -243,6 +247,37 @@ func (s *Server) refuseLiteralSecrets(in kcmigrate.Input) *refusal {
 		}
 	}
 	return nil
+}
+
+// blockedMessage names the blocking findings in the message itself. Terraform
+// and Kafka UI show only the message of an error, so a message that says
+// "cannot be translated" and leaves the findings in report tells their user
+// nothing. The first findings are listed, each as the config path and its
+// reason, the way Kafka Connect's own 400 lists its validation errors; the
+// whole list is in report.
+func blockedMessage(name string, fs []blockingFinding) string {
+	const (
+		listed    = 3
+		maxReason = 200
+	)
+	var sb strings.Builder
+	sb.WriteString("the connector config of " + name + " cannot be translated exactly, so no pipeline was created. Blocking findings:")
+	for i, f := range fs {
+		if i == listed {
+			fmt.Fprintf(&sb, " (and %d more, see report)", len(fs)-listed)
+			break
+		}
+		reason := f.Reason
+		if len(reason) > maxReason {
+			reason = reason[:maxReason] + "..."
+		}
+		where := f.ConfigPath
+		if where == "" {
+			where = f.Code
+		}
+		fmt.Fprintf(&sb, "\n%s [%s]: %s", where, f.Code, reason)
+	}
+	return sb.String()
 }
 
 // blockingFinding is one entry of the report field of a blocked translation.

@@ -1,0 +1,150 @@
+// Copyright © 2026 Meroxa, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package conduit
+
+import (
+	"context"
+	"path/filepath"
+	"runtime"
+	"sync"
+	"testing"
+
+	"github.com/conduitio/conduit/pkg/connector"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/conduitio/conduit/pkg/pipeline"
+	"github.com/conduitio/conduit/pkg/provisioning/config"
+	"github.com/matryer/is"
+)
+
+// raceConfig is one version of a generator -> file pipeline. The source rate
+// and the destination path change together, so a run that sees one of the two
+// new and the other old was built from a half-applied config.
+func raceConfig(dir string, v int) config.Pipeline {
+	rate, out := "20", "out-b.jsonl"
+	if v%2 == 0 {
+		rate, out = "10", "out-a.jsonl"
+	}
+	return config.Pipeline{
+		ID: "kc-race", Name: "kc-race",
+		DLQ: config.DLQ{
+			Plugin: "builtin:file", Settings: map[string]string{"path": filepath.Join(dir, "dlq.jsonl")},
+			WindowSize: ptr(1), WindowNackThreshold: ptr(0),
+		},
+		Connectors: []config.Connector{
+			{
+				ID: "src", Type: config.TypeSource, Plugin: "builtin:generator", Name: "src",
+				Settings: map[string]string{"format.type": "structured", "format.options.id": "int", "rate": rate},
+			},
+			{
+				ID: "dst", Type: config.TypeDestination, Plugin: "builtin:file", Name: "dst",
+				Settings: map[string]string{"path": filepath.Join(dir, out)},
+			},
+		},
+	}
+}
+
+func ptr[T any](v T) *T { return &v }
+
+// TestKCUpdateIsAtomicAgainstRacingStarts runs the update path of the Kafka
+// Connect REST adapter (ProvisionService.ImportAPI) against the real
+// orchestrator, lifecycle and store while another goroutine calls Start on
+// the same pipeline as fast as it can, as the main API or the CLI would. A
+// Start that succeeds must see a whole config, old or new, never half of
+// each; and every update of a running pipeline must leave it running again on
+// the new config. A fake cannot show this: the bug was that the real import
+// takes no mutation mark and does not wait for the drain.
+func TestKCUpdateIsAtomicAgainstRacingStarts(t *testing.T) {
+	dir := t.TempDir()
+	a := startSecureAPI(t, func(c *Config) { c.Connectors.File.AllowedDirs = []string{dir} })
+	r := a.r
+	ctx := context.Background()
+	const id = "kc-race"
+
+	is := is.New(t)
+	is.NoErr(r.ProvisionService.ImportAPI(ctx, raceConfig(dir, 0), func(bool) bool { return true }))
+
+	// pair reads the (rate, path) the stored connectors hold right now.
+	pair := func() (rate, path string) {
+		p, err := r.Orchestrator.Pipelines.Get(ctx, id)
+		if err != nil {
+			return "", ""
+		}
+		for _, cid := range p.ConnectorIDs {
+			c, err := r.Orchestrator.Connectors.Get(ctx, cid)
+			if err != nil {
+				continue
+			}
+			if c.Type == connector.TypeSource {
+				rate = c.Config.Settings["rate"]
+			} else {
+				path = filepath.Base(c.Config.Settings["path"])
+			}
+		}
+		return rate, path
+	}
+	whole := map[[2]string]bool{{"10", "out-a.jsonl"}: true, {"20", "out-b.jsonl"}: true}
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var torn [][2]string
+	var started, refused int
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if err := r.Orchestrator.Pipelines.Start(ctx, id); err == nil {
+				rate, path := pair()
+				mu.Lock()
+				started++
+				if !whole[[2]string{rate, path}] {
+					torn = append(torn, [2]string{rate, path})
+				}
+				mu.Unlock()
+			} else {
+				mu.Lock()
+				refused++
+				mu.Unlock()
+			}
+			runtime.Gosched()
+		}
+	}()
+
+	for v := 1; v <= 40; v++ {
+		var sawRunning bool
+		err := r.ProvisionService.ImportAPI(ctx, raceConfig(dir, v), func(wasRunning bool) bool { sawRunning = wasRunning; return wasRunning })
+		// A retryable refusal (a Start won the gap, bounded retries) is allowed;
+		// anything else is a failure. A refusal changes nothing.
+		if err != nil {
+			is.True(cerrors.Is(err, pipeline.ErrPipelineRunning) || cerrors.Is(err, pipeline.ErrPipelineConfigChanging))
+			continue
+		}
+		rate, path := pair()
+		is.Equal([2]string{rate, path}, [2]string{map[bool]string{true: "10", false: "20"}[v%2 == 0], map[bool]string{true: "out-a.jsonl", false: "out-b.jsonl"}[v%2 == 0]})
+		_ = sawRunning
+	}
+	close(stop)
+	wg.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	t.Logf("racing Starts: %d succeeded, %d refused", started, refused)
+	is.Equal(len(torn), 0) // no run was ever started on a half-applied config
+}

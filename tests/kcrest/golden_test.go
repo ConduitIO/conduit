@@ -92,22 +92,27 @@ func (e *engine) Start(_ context.Context, id string) error {
 	return nil
 }
 
-func (e *engine) Stop(_ context.Context, id string, _ bool) error {
+func (e *engine) StopAndWait(_ context.Context, id string) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.pipes[id].SetStatus(pipeline.StatusUserStopped)
 	return nil
 }
 
-func (e *engine) Import(_ context.Context, cfg config.Pipeline) error {
+func (e *engine) ImportAPI(_ context.Context, cfg config.Pipeline, startAfter func(bool) bool) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if _, ok := e.pipes[cfg.ID]; !ok {
-		p := &pipeline.Instance{ID: cfg.ID}
-		p.SetStatus(pipeline.StatusUserStopped)
+	p, ok := e.pipes[cfg.ID]
+	wasRunning := ok && p.GetStatus() == pipeline.StatusRunning
+	if !ok {
+		p = &pipeline.Instance{ID: cfg.ID}
 		e.pipes[cfg.ID] = p
 	}
-	e.pipes[cfg.ID].Config = pipeline.Config{Name: cfg.Name, Description: cfg.Description}
+	p.Config = pipeline.Config{Name: cfg.Name, Description: cfg.Description}
+	p.SetStatus(pipeline.StatusUserStopped)
+	if startAfter != nil && startAfter(wasRunning) {
+		p.SetStatus(pipeline.StatusRunning)
+	}
 	return nil
 }
 

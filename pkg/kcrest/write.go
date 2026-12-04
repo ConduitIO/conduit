@@ -210,13 +210,26 @@ func (s *Server) write(w http.ResponseWriter, r *http.Request, name string, cfg 
 	}
 	defer unlock()
 
-	tr, rf := s.translate(ctx, name, cfg)
+	rec, err := s.store.Get(ctx, name)
+	if err != nil && !cerrors.Is(err, ErrNotFound) {
+		s.writeStoreError(w, err)
+		return
+	}
+	var stored map[string]string
+	if err == nil {
+		stored = rec.Config
+	}
+	kept, rf := restoreHidden(cfg, stored)
+	if rf != nil {
+		s.writeRefusal(ctx, w, rf)
+		return
+	}
+	tr, rf := s.translate(ctx, name, cfg, kept)
 	if rf != nil {
 		s.countRefusal(rf, cfg)
 		s.writeRefusal(ctx, w, rf)
 		return
 	}
-	rec, err := s.store.Get(ctx, name)
 	switch {
 	case err == nil && (!put || rec.DeletedAt != nil):
 		writeConnectError(w, http.StatusConflict, "Connector "+name+" already exists")
@@ -228,6 +241,32 @@ func (s *Server) write(w http.ResponseWriter, r *http.Request, name string, cfg 
 	default:
 		s.writeStoreError(w, err)
 	}
+}
+
+// restoreHidden keeps what a UI's read-modify-write would otherwise destroy.
+// GET returns a secret as [hidden]; a client that sends that back means "leave
+// it", not "set the secret to the text [hidden]". The stored value is put
+// back into cfg and reported in kept, which is not checked again as a new
+// secret: the client did not send it. With nothing stored to keep (a create, or a key the stored
+// config does not have) the placeholder is refused, naming the key.
+func restoreHidden(cfg, stored map[string]string) (kept map[string]bool, rf *refusal) {
+	for k, v := range cfg {
+		if v != hiddenValue {
+			continue
+		}
+		old, ok := stored[k]
+		if !ok {
+			return nil, refuse(http.StatusBadRequest, CodeHiddenValue,
+				"the value of config."+k+" is "+hiddenValue+", the placeholder GET returns in place of a secret, and there is no stored value to keep",
+				"config."+k, "send the real value, or a config-provider reference such as ${file:/path/to/secrets.properties:"+k+"}")
+		}
+		cfg[k] = old
+		if kept == nil {
+			kept = map[string]bool{}
+		}
+		kept[k] = true
+	}
+	return kept, nil
 }
 
 func (s *Server) countRefusal(rf *refusal, cfg map[string]string) {
@@ -336,52 +375,32 @@ func (s *Server) update(w http.ResponseWriter, r *http.Request, rec *Record, cfg
 	writeJSON(w, http.StatusOK, s.createdInfo(&next))
 }
 
-// applyPipeline imports tr.pipeline. A pipeline that exists and is running is
-// stopped gracefully first, which drains in-flight records and checkpoints
-// (invariant 7); startAfter then decides, given whether it was running, if it
-// is started after the import. An update restarts only what was running; a
-// create restarts per the requested state.
+// applyPipeline creates or updates the pipeline of tr through the
+// provisioning service's ImportAPI, which holds the pipeline's lock and the
+// lifecycle's mutation mark for the whole change, stops a running pipeline
+// with StopAndWait (drained, positions durable: invariant 7), imports in one
+// store transaction (invariant 5), and starts it again when startAfter says
+// so, given whether it was running. An update restarts only what was running;
+// a create starts per the requested state.
 //
-// The import is the provisioning service's, tagged as API-provisioned, so
-// the pipeline is an ordinary one: `conduit pipelines ls` shows it and a
-// restart does not remove it.
+// Nothing here stops, imports or starts on its own: a Start from the main API
+// or the CLI is refused by the mark until the import has committed, so no run
+// is ever built from a half-applied config.
 func (s *Server) applyPipeline(ctx context.Context, tr *translation, startAfter func(wasRunning bool) bool) *refusal {
-	var wasRunning bool
-	{
-		p, err := s.pipelines.Get(ctx, tr.pipeline.ID)
-		switch {
-		case err == nil:
-			wasRunning = p.GetStatus() == pipeline.StatusRunning
-			if wasRunning {
-				if err := s.pipelines.Stop(ctx, tr.pipeline.ID, false); err != nil {
-					return pipelineRefusal(err)
-				}
-			}
-		case cerrors.Is(err, pipeline.ErrInstanceNotFound):
-			// The pipeline is gone; the import recreates it, stopped.
-		default:
-			return &refusal{status: http.StatusServiceUnavailable, err: storeUnavailable(err)}
-		}
-	}
-	if err := s.importer.Import(ctx, tr.pipeline); err != nil {
+	if err := s.importer.ImportAPI(ctx, tr.pipeline, startAfter); err != nil {
 		return pipelineRefusal(err)
-	}
-	if startAfter(wasRunning) {
-		if err := s.pipelines.Start(ctx, tr.pipeline.ID); err != nil {
-			return pipelineRefusal(err)
-		}
 	}
 	return nil
 }
 
-// pipelineRefusal maps an engine error to the answer: a pipeline that is
-// starting, running or recovering is a retryable 409, anything else is an
-// internal error carrying the engine's own code when it has one.
 // restoreState starts a pipeline after an update only if it was running.
 func restoreState(wasRunning bool) bool { return wasRunning }
 
+// pipelineRefusal maps an engine error to the answer: a pipeline that is
+// starting, running or recovering is a retryable 409, anything else is an
+// internal error carrying the engine's own code when it has one.
 func pipelineRefusal(err error) *refusal {
-	if cerrors.Is(err, pipeline.ErrPipelineRunning) {
+	if cerrors.Is(err, pipeline.ErrPipelineRunning) || cerrors.Is(err, pipeline.ErrPipelineConfigChanging) {
 		return refuse(http.StatusConflict, CodeConflictRetry,
 			"the pipeline is starting, running or recovering, so it cannot be changed now", "", "retry the request")
 	}
