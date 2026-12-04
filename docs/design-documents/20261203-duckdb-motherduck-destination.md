@@ -9,7 +9,7 @@ implementation PR below carries its own tier in _Risk tier per PR_. This documen
 
 Build a standalone Go connector, `conduit-connector-duckdb`, that writes OpenCDC records into DuckDB. One code path serves
 two targets: a **local DuckDB file** (embedded) and **MotherDuck** (remote, `md:` connection). Upsert and delete go through
-one transaction per batch: the batch is deduplicated in Go to one record per key, staged in a temporary table, and applied
+one transaction per batch: the batch is folded in Go to one effective record per key (carrying only the columns the records had), staged in a table, and applied
 with a single `MERGE INTO` (update, insert, delete). A batch commits, or does not, as a unit; `Write` returns the batch
 length only after `COMMIT` returns. Replays are idempotent by key.
 
@@ -19,9 +19,9 @@ reads" and a good "pipeline into a file that is queried when the pipeline stops,
 story for concurrent readers is MotherDuck (or DuckDB 2.0's Quack remote protocol / DuckLake, which I document but do not
 build in v0.23). Second, DuckDB's own `INSERT ... ON CONFLICT DO UPDATE` does not give last-writer-wins when one statement
 contains several rows for one key (the documentation says so), and its `MERGE INTO` errors in that case; the connector must
-never let a statement see duplicate keys. Both are handled by deduplicating the batch and staging it.
+never let a statement see duplicate keys. Both are handled by folding the batch to one effective record per key and staging it. A third fact: records may be **partial** (a Postgres update that leaves out an unchanged TOASTed value), and an upsert that writes NULL for the missing columns would silently blank them; the connector updates only the columns a record carries, and refuses a partial record that has no existing row to patch.
 
-Estimate: **22.3 to 27.5 agent-days** (8 PRs). See _Effort estimate_.
+Estimate: **13.8 to 19.0 agent-days** (8 PRs), the fresh-context reviewer's build-day figures, adopted. See _Effort estimate_.
 
 Everything about DuckDB and MotherDuck below is from their documentation fetched 2026-12-03 (cited, DuckDB documentation
 version 2.0) or from the Go driver README. Nothing was run: Docker is hung, disk is tight, and there is no MotherDuck account
@@ -43,7 +43,8 @@ and (for the MotherDuck lines) a real account, and citing the command and output
 - The parallel BigQuery design (`20261203-bigquery-destination.md`) defines the "warehouse destination contract"
   (durable-prefix `Write`, keyed upsert and a delete mode, idempotent replays or a stated duplicate contract, no silent
   coercion with coded errors, additive-only schema policy with `halt` default, stated visibility after ack). This connector is
-  the second instance of it.
+  the second instance of it, including its item (7): a record is a full row image or a partial one, explicitly, and an
+  upsert never blanks a column the record did not carry.
 
 ### DuckDB facts this design relies on
 
@@ -120,7 +121,7 @@ Kept for the `append` mode into an unconstrained table.
 
 ### D. `INSERT OR REPLACE`
 
-Replaces every column of the existing row. Lost: a record that carries a subset of columns would null the rest; the
+Replaces every column of the existing row. Lost: a record that carries a subset of columns would null the rest (the chosen design avoids exactly this with per-column presence); the
 same last-row-in-statement issue as B; and delete is not expressible.
 
 ### E. Bulk path through Parquet files and `read_parquet`
@@ -155,19 +156,52 @@ plus a test suite, not a rewrite (UNVERIFIED until run).
 ### Write path (per `Write(records)`)
 
 1. Validate every record against the pinned table schema and the type map. Any refusal returns the **durable prefix**
-   (zero, since nothing in this batch is committed before step 5) and a coded error.
-2. Deduplicate to the last record per key *by arrival order within the batch*. Compound keys are the tuple of key columns.
-   A missing key field is `DUCKDB_KEY_MISSING`; no placeholder key is ever substituted.
+   (zero, since nothing in this batch is committed before step 6) and a coded error. A `create` or `snapshot` record must
+   carry **every** table column (an explicit `null` is a value; an absent key is not) or it is refused with
+   `DUCKDB_PARTIAL_ROW`, naming the column. An `update` record may be partial: a column it does not carry means "unchanged".
+   A raw payload with no record schema is refused.
+2. **Fold** the records of each key, in arrival order, into one effective record. A `delete` makes the effective record a
+   delete. A `create`/`snapshot` makes it a `replace` (all columns from that record). An `update` after a `replace` overlays
+   its columns on the replace (still a full image); an `update` with no earlier record in the batch is a `patch` (only
+   its columns); an `update` after a `patch` overlays the patch (later columns win). An `update` after a `delete` of the same
+   key with no `create` between is `DUCKDB_UPDATE_AFTER_DELETE` (an impossible order from a CDC source; refused rather than
+   guessed). Folding, not "keep the last", is what stops a partial update from erasing the columns of an earlier update to the
+   same key in the same batch. Compound keys are the tuple of key columns. A missing key field is `DUCKDB_KEY_MISSING`; no
+   placeholder key is ever substituted.
 3. `BEGIN`.
-4. Stage: `CREATE TEMP TABLE batch_N` (no constraints) filled by the Appender, columns = target columns plus `_op` (`upsert` or
-   `delete`) and `_seq`.
-5. Apply with one `MERGE INTO target USING batch_N ON <key equality> WHEN MATCHED AND _op = 'delete' THEN DELETE WHEN MATCHED
-   THEN UPDATE ... WHEN NOT MATCHED AND _op <> 'delete' THEN INSERT ...` (exact clause syntax UNVERIFIED; PR D3 confirms it
-   against a real build). A delete for a missing key is a no-op (documented, tested).
-6. `COMMIT`; `DROP TABLE batch_N`. Return `len(records)`.
-7. Any error before `COMMIT` rolls back; the batch is not acked and the SDK retries it.
+4. Stage the folded records in a staging table (no constraints) filled by the Appender: target columns, `_kind`
+   (`replace`, `patch`, `delete`) and one presence flag `_has_<column>` per column. Where the staging table lives, and
+   whether it can be a `TEMP` table, is the **staging gate** below.
+5. Pre-check inside the transaction: `SELECT count(*)` of staged `patch` rows whose key is absent from the target. If any, roll
+   back with `DUCKDB_PATCH_NO_TARGET` (an update for a row the table does not have is refused, not turned into an insert of a
+   half-empty row).
+6. Apply with one `MERGE INTO target USING staging ON <key equality>`: `WHEN MATCHED AND _kind = 'delete' THEN DELETE`;
+   `WHEN MATCHED THEN UPDATE SET <c> = CASE WHEN _kind = 'replace' OR _has_<c> THEN staging.<c> ELSE target.<c> END` for every
+   non-key column; `WHEN NOT MATCHED AND _kind = 'replace' THEN INSERT`. Exact clause syntax is UNVERIFIED; PR D3 confirms it
+   against a real build. A delete for a missing key is a no-op (documented, tested).
+7. `COMMIT`; drop or truncate the staging table. Return `len(records)`.
+8. Any error before `COMMIT` rolls back; the batch is not acked and the SDK retries it.
 
-In `append` mode steps 2 and 5 are replaced by an Appender straight into the target.
+### Staging gate (build-time verification, blocks the PRs that depend on it)
+
+The atomic-batch design stages into a table and `MERGE`s from it inside one transaction. Three premises are **UNVERIFIED** and each
+has to hold on the real target, with the command and output cited in the PR, before D3 (local) and D5 (MotherDuck) can merge:
+
+1. A `TEMP` table can be created and written inside a transaction that also writes the target table. Local DuckDB: expected
+   (the temp catalog is in-process) but not read. MotherDuck: whether a temp table lives locally or remotely, and whether one
+   transaction may write both the temp catalog and an attached remote database, is not on any page I read.
+2. `saas_mode=true`, which "disables reading or writing local database access" per the MotherDuck page, does not block the temp
+   table (if temp tables are local, it may).
+3. The Appender can fill the staging table in the same connection and transaction, and `MERGE INTO ... USING` can read it.
+
+**Fallback if any fails (named now so the design does not collapse):** a permanent staging table in the **target database**,
+named `_conduit_stage_<connector id>`, created at `Open` if absent (owner check: a table of that name with a different
+shape is `DUCKDB_STAGE_FOREIGN`), emptied with `DELETE FROM` as the first statement inside each batch's transaction and
+filled by `INSERT` (or the Appender if premise 3 holds), so the emptying, the fill and the `MERGE` commit or roll back together.
+Costs: one extra table in the user's database and slower fills on MotherDuck. Local-file mode can keep `TEMP` if only the
+MotherDuck premises fail; the two targets may then differ in staging, and the test suite runs both.
+
+In `append` mode steps 2 and 4-6 are replaced by an Appender straight into the target (creates only; `update` and `delete` records are refused).
 
 ### File locking and process model
 
@@ -188,17 +222,35 @@ In `append` mode steps 2 and 5 are replaced by an Appender straight into the tar
 
 ### MotherDuck auth
 
-- The token is read from `motherduck_token` in the connector process environment first (documented best practice), then from
-  `motherduck.token` config, which is `sensitive` so the SDK redacts it. The DSN logged by the connector never contains the
-  token; the connection string is built in memory, and the token is passed as a separate parameter where the driver allows
-  (UNVERIFIED: whether `duckdb-go` can take the token other than in the DSN). If it can only be in the DSN, the DSN is never
-  logged or placed in an error.
+- **The token is explicit config only: `motherduck.token` (a `sensitive` parameter, so the SDK redacts it).** The connector
+  never reads it from the host environment. A pipeline author who sets `target: motherduck` with no token gets
+  `DUCKDB_MOTHERDUCK_TOKEN_REQUIRED` at Open, not a write under the operator's account. That closes the exposure that an ambient
+  `motherduck_token` would open: any pipeline author could name any database and write as the account whose token happens to be in
+  the plugin's environment.
+- Because the MotherDuck client reads `motherduck_token` from the environment by itself (the authentication page's documented
+  use: set the variable, then `duckdb "md:my_db"`), the connector **removes `motherduck_token` from its own process
+  environment before it opens anything** and passes the configured token explicitly. If both are present, the config token is the
+  only one used. Whether the client has other ambient token sources (a file in the home directory, for example) is UNVERIFIED; D5's
+  first test starts the plugin with an environment token and a home-directory token set to a *different* account and asserts that
+  only the config token authenticates, and that an absent config token fails even when both ambient tokens are valid. A
+  rejected alternative: an operator opt-in `CONDUIT_MOTHERDUCK_ALLOW_ENV_TOKEN` (the BigQuery ADC gate). It is more convenient
+  and still lets a pipeline borrow the host's account once enabled; for a token (unlike Workload Identity) there is no reason to.
+  Pipeline configs reference the secret through the secrets mechanism like any other sensitive parameter.
+- The DSN logged by the connector never contains the token; the connection string is built in memory, and the token is passed as
+  a separate parameter where the driver allows (UNVERIFIED: whether `duckdb-go` can take the token other than in the DSN). If it can
+  only be in the DSN, the DSN is never logged or placed in an error.
 - `attach_mode=single` and `saas_mode=true` are the defaults, so a connector pointed at one database cannot attach the user's
   other databases and cannot read host files. `saas_mode: false` is an explicit opt-out.
-- The ambient-credentials rule applies by analogy: a pipeline config cannot make the connector use a token that the config did
-  not supply or that the connector environment did not deliberately set. The environment variable is set by the operator on
-  the plugin process; documented, same posture as the BigQuery design.
-- Token rotation or revocation: see the catalogue.
+- The ambient-credentials rule applies in full: a pipeline config cannot make the connector use a credential it did not
+  supply.
+- **MotherDuck extension loading.** The connector bundles the MotherDuck extension where the driver allows it and disables
+  runtime extension install and autoload (`autoinstall_known_extensions` and `autoload_known_extensions` off), so air-gapped and
+  supply-chain-sensitive installs never fetch code at runtime. Whether the driver's prebuilt library includes the MotherDuck extension
+  or has to download it on first connect is UNVERIFIED; if it must download, that is documented, the extension version is pinned,
+  and the README says the first `md:` connect needs network access to the extension repository. D5 settles it.
+- **`file` target path.** `path` must resolve under an operator-set base directory (`CONDUIT_DUCKDB_DATA_DIR` in the plugin's
+  environment, default `./data` next to the plugin's working directory); absolute paths outside it, `..` escapes and symlink
+  escapes are refused (`DUCKDB_PATH_OUTSIDE_BASE`). A pipeline author therefore cannot create a database file anywhere the plugin can write.
 
 ### Schema evolution
 
@@ -251,7 +303,8 @@ read here: UNVERIFIED, and PR D2/D3 prove each row with a round-trip test before
 - **Upsert idempotency.** The same batch replayed yields the same rows: `MERGE` by key writes the same values; a replayed
   delete deletes an absent key (no-op). A replay of an *older* record after a newer one was applied would overwrite; that cannot
   happen within a pipeline because redelivery covers only the unacked tail and later batches have not run. For the same
-  reason there is no per-row sequence column in the target by default; `ordering.column` (optional) adds a monotonic
+  reason there is no per-row sequence column in the target by default; `ordering.from` (optional; a source-provided order value named as `metadata:<key>` or `payload:<column>`, never
+  `opencdc.readAt`, which the SDK re-stamps with `time.Now()` on every read: `conduit-connector-sdk@v0.18.1/source.go:531,553,576,599`) adds a monotonic
   `_conduit_seq` column and a `WHEN MATCHED AND source._seq > target._seq` guard, for pipelines where a second writer or a
   re-snapshot can reintroduce old rows.
 - **Delete.** Hard delete by key (`delete.mode: hard`, default) or `soft` (`_deleted_at` timestamp, row kept). Hard is the
@@ -261,10 +314,10 @@ read here: UNVERIFIED, and PR D2/D3 prove each row with a round-trip test before
 - **Duplicates at the destination.** None for keyed upsert (primary key plus `MERGE`). In `append` mode the stated contract is
   at-least-once with duplicates after a crash between commit and ack; `append.positionColumn` records the position for
   downstream dedup.
-- **Ordering.** Per key, last in the batch wins; across batches, pipeline order. DuckDB's own in-statement hazard (one update per
-  conflicting key, not necessarily the last) cannot occur because the batch is deduplicated before staging, and `MERGE` fails loudly
-  if the dedup were ever wrong. That failure is a guard (`// guard: batch-dedup tests=...`), and its test feeds duplicate
-  keys past the dedup step to prove the loud error.
+- **Ordering.** Per key, the batch is folded in arrival order (later columns and later ops win); across batches, pipeline order. DuckDB's own in-statement hazard (one update per
+  conflicting key, not necessarily the last) cannot occur because the batch is folded to one effective record per key before staging, and `MERGE` fails loudly
+  if the fold were ever wrong. That failure is a guard (`// guard: batch-fold tests=...`), and its test feeds duplicate
+  keys past the fold step to prove the loud error.
 - **Visibility.** After `COMMIT`, the batch is visible to the next statement in the same process and to other processes
   (MotherDuck) at the service's commit visibility, which is UNVERIFIED for MotherDuck.
 
@@ -273,7 +326,11 @@ read here: UNVERIFIED, and PR D2/D3 prove each row with a round-trip test before
 | Case | Behavior |
 | --- | --- |
 | Record field not in the table | `DUCKDB_SCHEMA_DRIFT`; `add` evolves additively inside the batch transaction |
-| Table column not in the record | NULL if nullable; `DUCKDB_NULL_VIOLATION` if `NOT NULL` without default |
+| `create`/`snapshot` record missing a table column | `DUCKDB_PARTIAL_ROW`; not written (an explicit `null` is a value, an absent key is not) |
+| `update` record missing a column | the column is left unchanged (per-column presence); never NULL-filled |
+| `update` for a key with no existing row | `DUCKDB_PATCH_NO_TARGET`; batch rolled back |
+| `update` after `delete` with no `create` | `DUCKDB_UPDATE_AFTER_DELETE` |
+| NULL into a `NOT NULL` column | `DUCKDB_NULL_VIOLATION` |
 | Type does not fit | `DUCKDB_VALUE_UNSUPPORTED`, never cast |
 | Key field missing | `DUCKDB_KEY_MISSING` |
 | Key columns differ from the table's primary key | `DUCKDB_PRIMARY_KEY_MISMATCH` at Open and on the first record |
@@ -323,7 +380,7 @@ lands. Names are fixed here.
 - **Network partition (MotherDuck).** A `COMMIT` whose outcome is unknown is retried as a whole batch; idempotent by key. The
   connector never infers success from a timeout.
 - **Duplicate delivery.** Covered.
-- **Out-of-order within a key.** Last-by-arrival within a batch; `ordering.column` guards cross-batch reintroduction.
+- **Out-of-order within a key.** Folded in arrival order within a batch; `ordering.from` guards cross-batch reintroduction.
 - **Malformed input.** Coded error and stop (or DLQ per pipeline policy).
 - **Disk full.** Rollback and coded error; the WAL and temp staging tables share the disk, so the connector checks free space
   at `Open` against `disk.minFreeBytes` (default 256 MiB) and refuses to start below it.
@@ -358,13 +415,14 @@ for each `DUCKDB_*` code in the docs PR, plus "file locked", "disk full" and "Mo
    and on same-repo PRs. DST-01/02 (ordered acks), DST-04 (at-least-once after crash), DST-06 (same key stored in write order),
    DST-07 (schema evolution follows policy), DST-08 (1 MiB record intact) bind this design.
 2. **External-state suite**, one test per catalogue row.
-3. **Property tests** (`pgregory.net/rapid`): batch dedup equals a last-wins model; record to row round trip for every supported
+3. **Property tests** (`pgregory.net/rapid`): batch fold equals a per-column last-wins model; record to row round trip for every supported
    type; `MERGE` result equals a map-based oracle for random sequences of upserts and deletes split into random batches (the
-   oracle is the strongest test of the delete path).
+   oracle is the strongest test of the delete and partial-update paths); the generator **emits partial update records** (random
+   column subsets) and update-after-delete sequences, and the oracle applies per-column patch semantics.
 4. **Fuzz**: the type-map and DDL builder, the config parser (paths, DSNs, tokens), the key extractor.
 5. **Chaos (`kill -9`)**: SIGKILL mid-stage, mid-`MERGE`, after `COMMIT`; reopen; compare to the oracle; zero loss, zero duplicate
    keys.
-6. **Guard mutation**: guards marked `// guard: <name> tests=<regexp>` (batch dedup, durable-prefix return, key-missing refusal,
+6. **Guard mutation**: guards marked `// guard: <name> tests=<regexp>` (batch fold, durable-prefix return, key-missing refusal,
    file-identity check, token redaction); template `conduit-connector-postgres#452`.
 7. **Template e2e**: Postgres CDC to DuckDB file, Postgres CDC to MotherDuck (scheduled). Insert, update, delete in Postgres and
    assert the DuckDB table equals the Postgres table.
@@ -383,12 +441,16 @@ for each `DUCKDB_*` code in the docs PR, plus "file locked", "disk full" and "Mo
 | `MERGE INTO` supports `DELETE` in a `WHEN MATCHED` clause, with a condition | the page names UPDATE or DELETE as applicable clauses; conditional-clause syntax not shown in the part read | Partly confirmed; syntax **UNVERIFIED** |
 | Appender checks constraints at flush; a conflict fails the whole append | [Appender](https://duckdb.org/docs/2.0/data/appender.html) | Confirmed (documentation) |
 | Go driver moved to `github.com/duckdb/duckdb-go` from v2.5.0; needs CGO; cross-compile disables CGO | go-duckdb README | Confirmed (documentation); current version and platform matrix **UNVERIFIED** |
-| MotherDuck token via `motherduck_token` env or connection string; `attach_mode=single`; `saas_mode` | [MotherDuck auth](https://motherduck.com/docs/key-tasks/authenticating-and-connecting-to-motherduck/authenticating-to-motherduck/) | Confirmed (documentation) |
+| MotherDuck token via `motherduck_token` env or connection string (documented usage; this design uses neither ambiently); `attach_mode=single`; `saas_mode` | [MotherDuck auth](https://motherduck.com/docs/key-tasks/authenticating-and-connecting-to-motherduck/authenticating-to-motherduck/) | Confirmed (documentation) |
 | Per-user dedicated compute (Ducklings), read scaling | [MotherDuck architecture](https://motherduck.com/docs/concepts/architecture-and-capabilities/) | Confirmed (documentation) |
 | A committed DuckDB transaction survives `kill -9` | not found in the pages read | **UNVERIFIED**; the chaos test is the evidence |
 | DDL (`ADD COLUMN`) participates in the batch transaction | not read | **UNVERIFIED** |
 | Concurrent writers to one MotherDuck database; conflict behavior | not on the pages read | **UNVERIFIED** |
 | `duckdb-go` can take the MotherDuck token outside the DSN | not read | **UNVERIFIED** |
+| Staging: a `TEMP` table can be written in one transaction with the target, locally and on MotherDuck; `saas_mode=true` does not block it; Appender can fill it | not read | **UNVERIFIED; build-time gate** (D3 local, D5 MotherDuck); fallback named in _Staging gate_ |
+| The MotherDuck client has no ambient token source other than `motherduck_token` | not read | **UNVERIFIED**; D5 first test |
+| The MotherDuck extension is bundled in the driver's library, not downloaded at connect | not read | **UNVERIFIED**; D5 |
+| `opencdc.readAt` is re-stamped on every read | read `conduit-connector-sdk@v0.18.1/source.go:531,553,576,599` | Confirmed (source read) |
 | DuckDB storage-format compatibility across releases | not read | **UNVERIFIED** |
 | Appender type coverage (`DECIMAL`, `TIMESTAMPTZ`, `HUGEINT`, nested) | not read | **UNVERIFIED** |
 | How the driver sees cgroup memory limits | not read | **UNVERIFIED** |
@@ -400,18 +462,24 @@ PR and 2 per Tier 2 PR at 0.5 to 2 hours a round**: Tier 1 is 0.25 to 1.0 days, 
 
 | PR | Repo | Scope | Tier | Build | Review (lo-hi) | Total (lo-hi) |
 | --- | --- | --- | --- | --- | --- | --- |
-| D1 | conduit | This design doc | 2 | 1.00 | 0.125-0.50 | 1.13-1.50 |
-| D2 | duckdb | New repo from the SDK template (v0.18.1), cgo build and native-runner release matrix, config, `file` and `memory` targets, `append` mode via Appender, durable-prefix `Write`, coded errors; runs every UNVERIFIED DuckDB line against a real build | 1 | 4.00 | 0.25-1.00 | 4.25-5.00 |
-| D3 | duckdb | Upsert and delete: dedup, staging table, `MERGE INTO`, hard and soft delete, primary-key checks, optional `ordering.column` guard, oracle property test | 1 | 3.50 | 0.25-1.00 | 3.75-4.50 |
-| D4 | duckdb | Schema evolution (`halt`, `add`), type map, `table.autoCreate`, drift tests | 1 | 2.50 | 0.25-1.00 | 2.75-3.50 |
-| D5 | duckdb | MotherDuck target: token handling and redaction, `attach_mode`, `saas_mode`, retries and commit-outcome-unknown handling | 1 | 2.00 | 0.25-1.00 | 2.25-3.00 |
-| D6 | duckdb | File locking: lock detection and coded errors, file-identity check, disk and WAL guards, network-fs refusal, `checkpoint.interval` | 1 | 1.50 | 0.25-1.00 | 1.75-2.50 |
-| D7 | duckdb | CI: per-PR local acceptance v2, nightly MotherDuck job with token and cleanup, external-state suite, chaos kill -9, guard mutation, benchi baseline | 1 | 4.00 | 0.25-1.00 | 4.25-5.00 |
-| D8 | duckdb + conduit | Postgres CDC to DuckDB/MotherDuck template with e2e, README (leading with the file-lock fact), runbooks, `llms.txt`/docs entry, registry entry | 2 | 2.00 | 0.125-0.50 | 2.13-2.50 |
-| | | **Total** | | **20.50** | **1.75-7.00** | **22.3-27.5** |
+| D1 | conduit | This design doc | 2 | 0.75 | 0.125-0.50 | 0.88-1.25 |
+| D2 | duckdb | New repo from the SDK template (v0.18.1), cgo build and native-runner release matrix, config, `file` (base directory) and `memory` targets, `append` mode via Appender, durable-prefix `Write`, coded errors; runs every UNVERIFIED DuckDB line against a real build | 1 | 2.50 | 0.25-1.00 | 2.75-3.50 |
+| D3 | duckdb | Upsert and delete: fold, staging table (local half of the staging gate), presence-mask `MERGE INTO`, patch pre-check, hard and soft delete, primary-key checks, optional `ordering.from` guard, oracle property test with partial records | 1 | 2.00 | 0.25-1.00 | 2.25-3.00 |
+| D4 | duckdb | Schema evolution (`halt`, `add`), type map, `table.autoCreate`, drift tests | 1 | 1.50 | 0.25-1.00 | 1.75-2.50 |
+| D5 | duckdb | MotherDuck target: explicit-token-only auth and env scrubbing, redaction, `attach_mode`, `saas_mode`, extension bundling, **MotherDuck half of the staging gate (and fallback if it fails)**, commit-outcome-unknown handling | 1 | 1.00 | 0.25-1.00 | 1.25-2.00 |
+| D6 | duckdb | File locking: lock detection and coded errors, file-identity check, disk and WAL guards, network-fs refusal, `checkpoint.interval` | 1 | 1.00 | 0.25-1.00 | 1.25-2.00 |
+| D7 | duckdb | CI: per-PR local acceptance v2, nightly MotherDuck job with token and cleanup, external-state suite, chaos kill -9, guard mutation, benchi baseline | 1 | 2.00 | 0.25-1.00 | 2.25-3.00 |
+| D8 | duckdb + conduit | Postgres CDC to DuckDB/MotherDuck template with e2e, README (leading with the file-lock fact), runbooks, `llms.txt`/docs entry, registry entry | 2 | 1.25 | 0.125-0.50 | 1.38-1.75 |
+| | | **Total** | | **12.00** | **1.75-7.00** | **13.8-19.0** |
+
+Build days are the fresh-context reviewer's re-derivation (D1 0.75, D2 2.5, D3 2, D4 1.5, D5 1, D6 1, D7 2, D8 1.25), adopted in
+place of my earlier 20.5. The earlier numbers priced each PR as a first-of-kind build; once D2 has the repository, driver and
+release matrix, each later PR is a small change with a large test. This revision's added scope (the fold with per-column
+presence, the patch pre-check, token scrubbing, the staging gate) sits in D3 and D5; those two are where the estimate grows if the
+staging gate fails and the fallback table has to be built.
 
 Sequence: D1, D2, then D3, then D4, D5 and D6 (independent of each other, all after D3), D7 after D3 and growing as D4 to D6 land,
-D8 last. Critical path about 15 build days. The estimate assumes a MotherDuck account and token for CI (decision 3) and a
+D8 last. Critical path about 9 build days (D2, D3, D5, D7, D8). The estimate assumes a MotherDuck account and token for CI (decision 3) and a
 build matrix on native runners; without the account D5's evidence and D7's MotherDuck job cannot exist, and MotherDuck stays
 unverified while the local-file target can still reach `verified`. It does not include DuckLake or Quack targets.
 
@@ -446,7 +514,10 @@ unverified while the local-file target can still reach `verified`. It does not i
 6. **Quack and DuckLake.** Recommend naming them in config validation and docs now, building neither in v0.23, and revisiting when
    the roadmap's "DuckLake support, on demand" item fires. If a design partner needs concurrent readers on a self-hosted
    server before MotherDuck is an option, Quack is the first thing to characterize; its maturity is UNVERIFIED.
-7. **Warehouse family core.** Recommend extracting a shared package only after BigQuery and DuckDB both exist, per the BigQuery
+7. **MotherDuck token.** Recommend explicit config only, never ambient, with the plugin scrubbing `motherduck_token` from its environment (above). The alternative, an operator opt-in environment token like the BigQuery ADC gate, is rejected for the reason given under _MotherDuck auth_.
+8. **`file` path restriction and extension loading.** Recommend the operator-set base directory (`CONDUIT_DUCKDB_DATA_DIR`) for `file` targets and a bundled, pinned MotherDuck extension with runtime install disabled. The alternative of any writable path and runtime-fetched extensions is easier to try and is the supply-chain and path-escape surface a pipeline author should not get.
+9. **Partial `update` for an absent row.** Recommend refuse (`DUCKDB_PATCH_NO_TARGET`). The alternative, insert a row with the columns carried and NULLs for the rest, is exactly the silent partial image this design exists to prevent.
+10. **Warehouse family core.** Recommend extracting a shared package only after BigQuery and DuckDB both exist, per the BigQuery
    document's decision 4. The parts both already share are the durable-prefix `Write` helper, the type-map table and the
    schema-policy enum; nothing else.
 
