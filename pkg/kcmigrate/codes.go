@@ -246,9 +246,10 @@ var (
 	// is lost when it is returned: Conduit's slot holds everything after C.
 	CodeConnectorChanged = conduiterr.Register("migrate.kafka_connect.connector_changed", codes.FailedPrecondition)
 	// CodeConnectorNotStreaming: no walsender streams Debezium's slot at
-	// Prepare or at the pass (the task is FAILED, PAUSED, or between
-	// restarts), so there is no identity to prove that the task ran without a
-	// break between the two. Resume Debezium and re-run.
+	// Prepare or at the pass (the connector is STOPPED or FAILED, or its task
+	// is between restarts), so there is no identity to prove that the task ran
+	// without a break between the two. Resume Debezium and re-run. A PAUSED
+	// task keeps its walsender (Kafka Connect 4.0.0, Debezium 3.2.4).
 	CodeConnectorNotStreaming = conduiterr.Register("migrate.kafka_connect.connector_not_streaming", codes.FailedPrecondition)
 	// CodeWalsenderIdentityUnreadable: a walsender streams Debezium's slot,
 	// and its backend_start is not visible to the cutover's role, so the

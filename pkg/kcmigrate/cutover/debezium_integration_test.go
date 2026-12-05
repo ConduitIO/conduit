@@ -1220,10 +1220,13 @@ func allTablesDenv(t *testing.T) (*denv, map[string]string) {
 // changeAndBack is the reviewer's sequence (round 9 on #3591): the include
 // list narrowed to other, a marker row into orders that the narrowed task
 // does not capture, then the saved config put back. Both PUTs restart the
-// task; the config compares equal afterwards.
+// task; the config compares equal afterwards. The narrowed task runs for 3 s
+// after the marker, so it commits offsets past it: with no hold, the
+// restored task can restart from an offset before the marker and deliver it
+// after all (seen on this stack), and the sequence would test nothing.
 func (e *denv) changeAndBack(narrower, saved map[string]string) {
 	e.t.Helper()
-	e.changeAndBackHolding(narrower, saved, 0)
+	e.changeAndBackHolding(narrower, saved, 3*time.Second)
 }
 
 // changeAndBackHolding is changeAndBack with the narrowed task left running
@@ -1657,13 +1660,17 @@ func TestPrepare_RefusesAWorkerWhosePolicyRejectsTheOverride(t *testing.T) {
 	}
 }
 
-// No walsender streams Debezium's slot (the connector is PAUSED): there is no
-// identity to compare at the pass, so Prepare refuses before anything is
-// created.
+// No walsender streams Debezium's slot (the connector is STOPPED, so it has
+// no task): there is no identity to compare at the pass, so Prepare refuses
+// before anything is created. A PAUSED connector is not this case: on Kafka
+// Connect 4.0.0 with Debezium 3.2.4 its task keeps the walsender (the same
+// active_pid before and 12 s after PUT /pause), so its identity is read and
+// compared as a RUNNING one's; while paused its offset does not move and the
+// wait does not pass.
 func TestPrepare_RefusesAConnectorThatIsNotStreaming(t *testing.T) {
 	e := newDenv(t)
 	is := is.New(t)
-	e.rest(http.MethodPut, "/connectors/"+e.id+"/pause")
+	e.stopByHand()
 	for deadline := time.Now().Add(30 * time.Second); e.walsender() != 0; time.Sleep(100 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatal("the walsender did not exit")
@@ -1877,16 +1884,18 @@ func TestContinue_ConfigChangedAndBack_BetweenPassAndResume_Accepted(t *testing.
 	e.markerOnlyInConduit()
 }
 
-// The config changed and changed back and paused: a PAUSED connector is not
-// stopped, so the handoff waits and ends in stop_timeout. Nothing is lost.
+// The config changed and changed back after the pass, then the connector
+// PAUSED before the handoff looks at it: a PAUSED connector is not stopped,
+// and the CLI stops only a RUNNING one, so the handoff waits and ends in
+// stop_timeout. Nothing is lost.
 func TestContinue_ConfigChangedAndBack_ThenPaused_StopTimeout(t *testing.T) {
 	e, narrower := allTablesDenv(t)
 	is := is.New(t)
 	stop := e.commits()
 	defer stop()
 	saved := e.savedConfig()
-	testHookBeforeStop = func() {
-		testHookBeforeStop = nil
+	testHookBeforeWaited = func() {
+		testHookBeforeWaited = nil
 		e.changeAndBack(narrower, saved)
 		e.rest(http.MethodPut, "/connectors/"+e.id+"/pause")
 		for deadline := time.Now().Add(30 * time.Second); e.status().State != "PAUSED"; time.Sleep(100 * time.Millisecond) {
@@ -1895,12 +1904,12 @@ func TestContinue_ConfigChangedAndBack_ThenPaused_StopTimeout(t *testing.T) {
 			}
 		}
 	}
-	t.Cleanup(func() { testHookBeforeStop = nil })
+	t.Cleanup(func() { testHookBeforeWaited = nil })
 	d := e.dparams()
 	d.StopTimeout = 3 * time.Second
 	_, err := e.run(d)
 	is.Equal(reason(err), "migrate.kafka_connect.stop_timeout")
-	is.Equal(e.status().State, "PAUSED") // the CLI stops only a RUNNING connector
+	is.Equal(e.status().State, "PAUSED")
 	is.Equal(e.journal().Step, StepHandingOff)
 }
 

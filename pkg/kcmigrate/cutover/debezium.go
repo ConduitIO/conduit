@@ -528,8 +528,8 @@ func readWalsender(ctx context.Context, q Querier, slot string) (*WalsenderIdent
 // one Prepare journalled (nil at Prepare itself). Pure.
 func decideWalsender(connector, at string, recorded, first, second *WalsenderIdentity) error {
 	// Invariant 3: with no walsender there is no identity to prove that the
-	// task ran without a break; a FAILED or PAUSED task, or one between
-	// restarts.
+	// task ran without a break; a STOPPED or FAILED connector, or a task
+	// between restarts. (A PAUSED task keeps its walsender.)
 	// guard: cutover-connector-streaming tests=^TestDecideWalsender$
 	if first == nil || second == nil {
 		ce := conduiterr.New(kcmigrate.CodeConnectorNotStreaming, fmt.Sprintf(
