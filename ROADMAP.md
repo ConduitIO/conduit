@@ -451,7 +451,7 @@ will not make v0.23 moves on to v0.24 in the same way.
 - [ ] _Moved from v0.22._ Go 1.26 toolchain across the connector fleet, and the archived Avro
       library removed from every connector
       ([design](docs/design-documents/20260823-avro-codec-archived-decoder-advisories.md))
-- [ ] _Moved from v0.22._ A connector scaffold (`conduit connector new`) that passes acceptance v2
+- [x] _Moved from v0.22._ A connector scaffold (`conduit connector new`) that passes acceptance v2
 - [ ] _Moved from v0.22._ One merged Python distribution with `conduit.connector` and
       `conduit.client` namespaces, published to PyPI as a pre-release early in the cycle. The
       v0.21 `--lang python` scaffold depends on it, so scaffolded Python projects do not install

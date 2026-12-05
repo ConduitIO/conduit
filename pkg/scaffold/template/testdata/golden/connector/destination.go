@@ -11,6 +11,9 @@ type Destination struct {
 	sdk.UnimplementedDestination
 
 	config DestinationConfig
+	// store is the in-memory stand-in for the system the destination writes
+	// to, see store.go. Replace it with your client.
+	store *Store
 }
 
 type DestinationConfig struct {
@@ -39,15 +42,19 @@ func (d *Destination) Open(_ context.Context) error {
 	// Open is called after Configure to signal the plugin it can prepare to
 	// start writing records. If needed, the plugin should open connections in
 	// this function.
+	d.store = GetStore(d.config.Store)
 	return nil
 }
 
-func (d *Destination) Write(_ context.Context, _ []opencdc.Record) (int, error) {
+func (d *Destination) Write(_ context.Context, recs []opencdc.Record) (int, error) {
 	// Write writes len(r) records from r to the destination right away without
 	// caching. It should return the number of records written from r
 	// (0 <= n <= len(r)) and any error encountered that caused the write to
 	// stop early. Write must return a non-nil error if it returns n < len(r).
-	return 0, nil
+	// Records are acked to the source only after Write returns, so they must
+	// be durably stored by then.
+	d.store.Append(recs...)
+	return len(recs), nil
 }
 
 func (d *Destination) Teardown(_ context.Context) error {
