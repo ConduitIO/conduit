@@ -17,8 +17,14 @@ run:
   # round-5 review of #2814: `go vet`, not `go build` - `go build` never
   # compiles `_test.go` files at all and so cannot catch a break in this
   # tagged _test.go file; see that step's own comment).
+  #
+  # cutover_pg: pkg/kcmigrate/cutover's Postgres integration and kill -9
+  # tests. Round-3 review of #3584 found a lint finding in them that no CI
+  # run reported, because nothing linted the tag; the cutover-pg workflow
+  # runs them, and test.yml's `test` job vets them.
   build-tags:
     - generate_capture
+    - cutover_pg
 linters:
   default: none
   enable:

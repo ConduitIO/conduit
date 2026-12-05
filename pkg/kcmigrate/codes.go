@@ -166,3 +166,69 @@ var (
 	// is written rather than a pipeline whose offset nobody proved.
 	CodeCutoverRequired = conduiterr.Register("migrate.kafka_connect.cutover_required", codes.FailedPrecondition)
 )
+
+// Cutover errors (`conduit migrate kafka-connect --cutover`), the slot, lock
+// and journal part. Each is a coded refusal that says what was looked at and
+// what to do; none is accepted by --accept-gaps.
+var (
+	// CodeOperationInProgress: another cutover holds the lock for this slot
+	// (a temporary replication slot named after it exists).
+	CodeOperationInProgress = conduiterr.Register("migrate.kafka_connect.operation_in_progress", codes.FailedPrecondition)
+	// CodeLockUnavailable: the lock could not be taken for a reason other than
+	// "held" (no replication privilege, no free walsender or slot, a platform
+	// that rejects the command, a pooler). Fail closed: no lock, no cutover.
+	CodeLockUnavailable = conduiterr.Register("migrate.kafka_connect.lock_unavailable", codes.Unavailable)
+	// CodeSlotUnowned: a slot with Conduit's name exists and no journal says
+	// this cutover created it, or it is not a slot the cutover may adopt.
+	CodeSlotUnowned = conduiterr.Register("migrate.kafka_connect.slot_unowned", codes.FailedPrecondition)
+	// CodeSlotInUse: the journalled slot is streamed from by someone.
+	CodeSlotInUse = conduiterr.Register("migrate.kafka_connect.slot_in_use", codes.FailedPrecondition)
+	// CodeSlotCreateBlocked: CREATE_REPLICATION_SLOT did not finish (open or
+	// prepared transactions), or a slot still being created is held by an
+	// orphaned walsender. The CLI never terminates a backend.
+	CodeSlotCreateBlocked = conduiterr.Register("migrate.kafka_connect.slot_create_blocked", codes.FailedPrecondition)
+	// CodeSlotAdvanced: Conduit's slot is not where the journal says it
+	// started, so something consumed it.
+	CodeSlotAdvanced = conduiterr.Register("migrate.kafka_connect.slot_advanced", codes.FailedPrecondition)
+	// CodeSlotMissing: the journal says Conduit's slot was created and it no
+	// longer exists. Before the stop nothing is lost: Debezium still runs.
+	CodeSlotMissing = conduiterr.Register("migrate.kafka_connect.slot_missing", codes.FailedPrecondition)
+	// CodeJournalInvalid: the journal cannot be read or does not match this
+	// cutover (another pipeline, another database, a format this version does
+	// not know). It is never repaired by guessing.
+	CodeJournalInvalid = conduiterr.Register("migrate.kafka_connect.journal_invalid", codes.FailedPrecondition)
+	// CodePostgresUnreachable: the source database could not be read.
+	CodePostgresUnreachable = conduiterr.Register("migrate.kafka_connect.postgres_unreachable", codes.Unavailable)
+
+	// The connector's refusals the CLI repeats before it creates anything,
+	// under the connector's own codes (the CLI passes them through unchanged).
+	// A server that cannot be proven safe fails closed here, not at Open.
+	CodeServerUnpatched     = conduiterr.Register("postgres.import.server_unpatched", codes.FailedPrecondition)
+	CodeServerUnsupported   = conduiterr.Register("postgres.import.server_unsupported", codes.FailedPrecondition)
+	CodeOffsetFromFuture    = conduiterr.Register("postgres.import.offset_from_future", codes.FailedPrecondition)
+	CodeDatabaseMismatch    = conduiterr.Register("postgres.import.database_mismatch", codes.FailedPrecondition)
+	CodePublicationMismatch = conduiterr.Register("postgres.import.publication_mismatch", codes.FailedPrecondition)
+	CodePluginUnsupported   = conduiterr.Register("postgres.import.plugin_unsupported", codes.FailedPrecondition)
+	CodeTablesNotCapturedPG = conduiterr.Register("postgres.import.tables_not_captured", codes.FailedPrecondition)
+
+	// CodeTablePatternUnsupportedPG: a pattern in the connector's
+	// schema.include.list, schema.exclude.list, table.include.list or
+	// table.exclude.list uses regex syntax that Java (Debezium) and Go do not
+	// evaluate identically, or that Go cannot compile. The pattern is refused
+	// rather than approximated, and nothing was evaluated: it says nothing
+	// about which tables Debezium captures. Rewrite the pattern with the
+	// accepted syntax the error lists, or list the tables explicitly. Raised by
+	// the CLI itself, not passed through from the connector.
+	CodeTablePatternUnsupportedPG = conduiterr.Register("postgres.import.table_pattern_unsupported", codes.FailedPrecondition)
+
+	// CodePartitionedTableUnsupportedPG: the connector's schema and table
+	// lists select a partitioned table or a partition. Debezium filters a
+	// partitioned table's rows by the partition's own name (and
+	// publish.via.partition.root changes that), while a publication on a
+	// parent streams every partition, so the cutover cannot prove it captures
+	// the same rows and refuses before it creates anything. Exclude the
+	// partitioned tables and their partitions from the migration and move them
+	// by another route, or keep the connector on Debezium. Raised by the CLI
+	// itself, not passed through from the connector.
+	CodePartitionedTableUnsupportedPG = conduiterr.Register("postgres.import.partitioned_table_unsupported", codes.FailedPrecondition)
+)
