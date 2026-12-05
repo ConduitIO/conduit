@@ -1916,35 +1916,40 @@ func TestContinue_ConfigChangedAndBack_ThenPaused_StopTimeout(t *testing.T) {
 // Round 11 on #3591, flipped: during the cutover's own stop, the operator
 // resumes the connector, narrows its include list, writes the marker row,
 // puts the config back and stops it by hand; "burst" sends the calls back to
-// back. Whatever the cutover sees, it ends with Debezium STOPPED and nothing
-// lost; a scope check that saw the narrowed config left in place refuses,
-// and the re-run, with the config back, completes.
+// back. The CLI stops a RUNNING connector again on its next poll (design doc
+// 20261204, (f)), so the operator and the CLI can interleave in any order;
+// the operator's calls here therefore never fail the test, and the sequence
+// always ends with the saved config and a stop. Whatever the cutover sees,
+// nothing is lost: a scope check that saw the narrowed config refuses, and
+// the re-run, with the config back, completes.
 func TestContinue_ResumedChangedAndStoppedByHandDuringItsOwnStop_Accepted(t *testing.T) {
 	for _, burst := range []bool{false, true} {
 		t.Run(fmt.Sprintf("burst=%v", burst), func(t *testing.T) {
 			e, narrower := allTablesDenv(t)
-			is := is.New(t)
 			ctx := context.Background()
 			stop := e.commits()
 			defer stop()
 			saved := e.savedConfig()
+			pause := func(d time.Duration) {
+				if !burst {
+					time.Sleep(d)
+				}
+			}
 			done := make(chan struct{})
 			testHookAfterStop = func() {
 				testHookAfterStop = nil
 				go func() {
 					defer close(done)
-					if burst {
-						e.rest(http.MethodPut, "/connectors/"+e.id+"/resume")
-						e.putConfig(narrower)
-						e.exec("INSERT INTO " + e.table + " (v) VALUES ('MARKER')")
-						e.putConfig(saved)
-						e.rest(http.MethodPut, "/connectors/"+e.id+"/stop")
-						is.NoErr(e.connect.WaitStopped(ctx, e.id, 30*time.Second, 100*time.Millisecond))
-						return
-					}
-					e.resume()
-					e.changeAndBackHolding(narrower, saved, 3*time.Second)
-					e.stopByHand()
+					e.operator(http.MethodPut, "/connectors/"+e.id+"/resume", nil)
+					pause(2 * time.Second)
+					e.operator(http.MethodPut, "/connectors/"+e.id+"/config", narrower)
+					pause(time.Second)
+					_, _ = e.admin.Exec(ctx, "INSERT INTO "+e.table+" (v) VALUES ('MARKER')")
+					pause(3 * time.Second)
+					e.operator(http.MethodPut, "/connectors/"+e.id+"/config", saved)
+					pause(2 * time.Second)
+					e.operator(http.MethodPut, "/connectors/"+e.id+"/stop", nil)
+					_ = e.connect.WaitStopped(ctx, e.id, 60*time.Second, 100*time.Millisecond)
 				}()
 			}
 			t.Cleanup(func() { testHookAfterStop = nil })
@@ -1957,19 +1962,42 @@ func TestContinue_ResumedChangedAndStoppedByHandDuringItsOwnStop_Accepted(t *tes
 			switch reason(err) {
 			case "":
 			case "migrate.kafka_connect.connector_changed", "postgres.import.tables_not_captured":
-				is.True(strings.Contains(suggestion(err), "nothing is lost"))
-			case "migrate.kafka_connect.connector_running":
-				// The handoff completed before the resume: the re-run refuses
-				// two writers until the operator's stop lands.
+				is.New(t).True(strings.Contains(suggestion(err), "nothing is lost"))
 			default:
 				t.Fatalf("unexpected: %v", err)
 			}
 			if err != nil {
 				obs = e.runToHandoff()
+			} else if st := e.status(); st.State != "STOPPED" || len(st.Tasks) > 0 {
+				t.Fatalf("handed off, then the operator's sequence left %s", st.State)
 			}
 			e.unionCheck(e.mustC(), obs)
 		})
 	}
+}
+
+// operator sends one REST call as an operator would, logging the answer and
+// never failing the test: under the overlap the CLI may stop the connector
+// in between, and nothing the operator does here can lose a row.
+func (e *denv) operator(method, path string, body map[string]string) {
+	var rd io.Reader
+	if body != nil {
+		b, _ := json.Marshal(body)
+		rd = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(context.Background(), method, e.curl+path, rd)
+	if err != nil {
+		e.t.Logf("operator %s %s: %v", method, path, err)
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		e.t.Logf("operator %s %s: %v", method, path, err)
+		return
+	}
+	resp.Body.Close()
+	e.t.Logf("operator %s %s: %d", method, path, resp.StatusCode)
 }
 
 // Round 7 on #3591, flipped: Debezium's publication changed after the pass.
@@ -2215,7 +2243,13 @@ func TestCutover_KillMinus9_ConnectWorkerBetweenPassAndStop(t *testing.T) {
 	st := e.status()
 	is.Equal(st.State, "STOPPED")
 	is.Equal(len(st.Tasks), 0)
-	e.unionCheck(e.mustC(), obs)
+	t.Logf("final offset %s, txId %d", obs.Lc, obs.TxID)
+	// No range check here: records the killed worker had sent but whose
+	// offsets it had not committed are in Kafka past O, so duplicates can
+	// commit after O's transaction (seen on this stack: a duplicate at
+	// 0/226ECC8 with O's transaction committed at 0/2268BD8). The per-event
+	// rule still drops only rows that are in the topic, and nothing is lost.
+	e.unionCheck(e.mustC(), nil)
 }
 
 // killSeed seeds the kill instants of TestContinue_KillMinus9_AtRandomInstants.
