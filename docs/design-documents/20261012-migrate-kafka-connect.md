@@ -426,6 +426,9 @@ skips after an ungraceful stop, and the check warns about them. Automated reset 
 | --- | --- |
 | `slot_drop_on_stop`, `lsn_flush_mode_unsupported`, `slot_advance_on_start_unsupported`, `config_masked`, `pipeline_exists` | before the stop |
 | `identity_mismatch`; `identity_ahead` (warning) | after the stop (Identity proof) |
+| `failure_skips_records` | `--cutover`, at `Prepare`, at the pass and after the stop: `errors.tolerance` other than `none`, `event.processing.failure.handling.mode` (or its legacy name) other than `fail`, `producer.override.acks` other than `all`/`-1`, or no `producer.override.acks` (a worker whose override policy rejects it is named, from `PUT /connector-plugins/<class>/config/validate`). No opt-in (overlap handoff design, 20261204, Decision 5 (a)) |
+| `connector_not_streaming`, `walsender_identity_unreadable`, `connector_changed` | `--cutover`: no walsender streams Debezium's slot at `Prepare` or at the pass; its `backend_start` is hidden from the cutover's role (needs `pg_read_all_stats`); Debezium's task restarted between `Prepare` and the pass (walsender `(pid, backend_start)`), or its config changed (at the pass, and in the scope check after the stop) (20261204) |
+| `cutover_timeout`, `cutover_marker_unsupported`, `cutover_marker_failed`, `stop_timeout`, `stop_unsupported` | `--cutover`: the wait did not pass; markers cannot end the wait (`decoderbufs`, or an excluded prefix with no heartbeat), refused before anything is created; a marker could not be written; Debezium was not STOPPED with no task in time; the worker is older than Kafka 3.5 (20261204) |
 | `slot_advanced`, `slot_in_use`, `slot_unowned`, `slot_create_blocked` | slot and journal checks, including re-runs |
 | `start_failed`, `import_pending` | starting the pipeline |
 | `operation_in_progress`, `lock_unavailable` | `--cutover`, while another holds the per-slot lock, or when the lock cannot be taken or is lost (Mutual exclusion) |

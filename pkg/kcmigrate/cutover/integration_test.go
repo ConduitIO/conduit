@@ -19,6 +19,8 @@ package cutover
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,11 +30,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/conduitio/conduit/pkg/foundation/cerrors"
-	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/goccy/go-json"
 	"github.com/jackc/pglogrepl"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/matryer/is"
 )
 
@@ -91,14 +92,93 @@ func newEnv(t *testing.T) *env {
 	}
 	lc, _ := pglogrepl.ParseLSN(wal)
 	e.p = Params{
-		Pipeline: "orders-" + e.id, Connector: "inventory", PGURL: url, JournalDir: e.dir,
+		Pipeline: "orders-" + e.id, Connector: "inventory", PGURL: url, JournalDir: e.dir, ConnectURL: connectWorker(t, dbz),
 		DebeziumSlot: dbz, DebeziumPlugin: "pgoutput", DebeziumPublication: e.id + "_dbzpub",
 		ConduitSlot: e.id + "_cdc", ConduitPublication: e.id + "_pub",
 		Tables:    []Table{{"public", e.id + "_orders"}, {"public", e.id + "_cust"}},
 		LSNCommit: lc, SlotCreateTimeout: 20 * time.Second,
 	}
 	t.Cleanup(func() { e.cleanup() })
+	streamSlot(t, url, dbz, e.id+"_dbzpub")
 	return e
+}
+
+// connectWorker is a stand-in Kafka Connect 4.0.0 worker for the Postgres-only
+// suite: Prepare reads the worker's version and the connector's config, which
+// passes the failure-mode refusals (producer.override.acks=all).
+func connectWorker(t *testing.T, slot string) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/":
+			_, _ = w.Write([]byte(`{"version":"4.0.0"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/connectors/inventory/config":
+			_, _ = fmt.Fprintf(w, `{"name":"inventory","connector.class":"io.debezium.connector.postgresql.PostgresConnector","slot.name":%q,"producer.override.acks":"all"}`, slot)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+// streamSlot stands in for Debezium's task in the Postgres-only suite: a
+// walsender streams slot (pgoutput, protocol 1, as Debezium 3.2.4 does) until
+// the test ends, so Prepare reads a walsender identity on it. It confirms
+// nothing, so the slot does not move.
+func streamSlot(t *testing.T, url, slot, publication string) {
+	t.Helper()
+	cfg, err := pgconn.ParseConfig(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.RuntimeParams["replication"] = "database"
+	cfg.RuntimeParams["application_name"] = "fake-debezium"
+	ctx, cancel := context.WithCancel(context.Background())
+	conn, err := pgconn.ConnectConfig(ctx, cfg)
+	if err != nil {
+		cancel()
+		t.Fatalf("INFRA: %v", err)
+	}
+	err = pglogrepl.StartReplication(ctx, conn, slot, 0, pglogrepl.StartReplicationOptions{
+		PluginArgs: []string{"proto_version '1'", "publication_names '" + publication + "'"},
+	})
+	if err != nil {
+		cancel()
+		t.Fatalf("INFRA: START_REPLICATION %s: %v", slot, err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for ctx.Err() == nil {
+			rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
+			_, err := conn.ReceiveMessage(rctx)
+			rcancel()
+			if err != nil && !pgconn.Timeout(err) {
+				return
+			}
+			_ = pglogrepl.SendStandbyStatusUpdate(ctx, conn, pglogrepl.StandbyStatusUpdate{WALWritePosition: 0})
+		}
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+		_ = conn.Close(context.Background())
+	})
+	// Wait until the slot shows the walsender.
+	admin, err := pgx.Connect(context.Background(), url)
+	if err != nil {
+		t.Fatalf("INFRA: %v", err)
+	}
+	defer admin.Close(context.Background())
+	for i := 0; i < 100; i++ {
+		var active bool
+		if admin.QueryRow(context.Background(), "SELECT active FROM pg_replication_slots WHERE slot_name = $1", slot).Scan(&active) == nil && active {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("INFRA: slot %s did not become active", slot)
 }
 
 func (e *env) mustExec(sql string, args ...any) {
@@ -158,14 +238,6 @@ func (e *env) waitNoLock(slot string) bool {
 		time.Sleep(50 * time.Millisecond)
 	}
 	return false
-}
-
-func suggestion(err error) string {
-	var ce *conduiterr.ConduitError
-	if cerrors.As(err, &ce) {
-		return ce.Suggestion
-	}
-	return ""
 }
 
 func (e *env) lockSlots() []string {
