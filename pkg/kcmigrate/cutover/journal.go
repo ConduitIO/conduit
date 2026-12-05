@@ -44,9 +44,9 @@ const (
 	StepCreatingSlot    Step = "creating_slot"
 	StepSlotCreated     Step = "slot_created"
 	StepWaiting         Step = "waiting"
-	StepConfigSaved     Step = "config_saved"
-	StepStopping        Step = "stopping"
-	StepStopped         Step = "stopped"
+	StepWaited          Step = "waited"
+	StepHandingOff      Step = "handing_off"
+	StepHandedOff       Step = "handed_off"
 	StepPipelineWritten Step = "pipeline_written"
 	StepStarting        Step = "starting"
 	StepStarted         Step = "started"
@@ -54,8 +54,8 @@ const (
 )
 
 var stepOrder = []Step{
-	StepPreflight, StepPublication, StepCreatingSlot, StepSlotCreated, StepWaiting, StepConfigSaved,
-	StepStopping, StepStopped, StepPipelineWritten, StepStarting, StepStarted, StepComplete,
+	StepPreflight, StepPublication, StepCreatingSlot, StepSlotCreated, StepWaiting, StepWaited,
+	StepHandingOff, StepHandedOff, StepPipelineWritten, StepStarting, StepStarted, StepComplete,
 }
 
 // Index is the position of s in the order, or -1 for an unknown step.
@@ -90,11 +90,54 @@ type JournalPostgres struct {
 	Timeline         int32  `json:"timeline"`
 }
 
-// JournalDebezium names the connector and its slot.
+// JournalDebezium names the connector and its slot, and what the cutover
+// observed of it (design doc 20261204, "The journal shrinks").
+//
+// Config (redacted) and Walsender are read by Prepare before Conduit's slot
+// exists, recorded with the journal before creating_slot, and never again:
+// the pass compares the live config and walsender with them. Plugin is the
+// plugin of Debezium's slot then. Waited is what the wait saw when it passed;
+// HandedOff is what was observed once Debezium had stopped.
 type JournalDebezium struct {
-	Connector       string `json:"connector"`
-	SlotName        string `json:"slotName"`
-	PublicationName string `json:"publicationName"`
+	Connector       string             `json:"connector"`
+	SlotName        string             `json:"slotName"`
+	PublicationName string             `json:"publicationName"`
+	Plugin          string             `json:"plugin,omitempty"`
+	ConnectURL      string             `json:"connectUrl,omitempty"`
+	Walsender       *WalsenderIdentity `json:"walsender,omitempty"`
+	Config          *JournalConfig     `json:"debeziumConfig,omitempty"`
+	Waited          *JournalWaited     `json:"waited,omitempty"`
+	HandedOff       *JournalHandedOff  `json:"handedOff,omitempty"`
+}
+
+// JournalConfig is the Debezium connector config read at Prepare, the body
+// POST /connectors takes. Redacted says secret-typed values were replaced by
+// "<redacted>". The CLI never resubmits it: it is the runbook's record and
+// what the pass and the scope check compare with.
+type JournalConfig struct {
+	Name     string            `json:"name"`
+	Config   map[string]string `json:"config"`
+	Redacted bool              `json:"redacted"`
+}
+
+// JournalWaited is the pass: Debezium's committed lsn_commit and its slot's
+// confirmed_flush_lsn, both at or past C, and when they were seen. The pass
+// is a fact about the past: nothing Debezium does later undoes it.
+type JournalWaited struct {
+	LSNCommit string    `json:"lsnCommit"`
+	Flush     string    `json:"flush"`
+	At        time.Time `json:"at"`
+}
+
+// JournalHandedOff is what was observed once Debezium was stopped for the
+// handoff: its final offset O (unchanged), its slot's confirmed_flush_lsn
+// (F_stop) and restart_lsn, empty when the slot is gone, and who stopped it
+// ("cli" or "operator"; informational).
+type JournalHandedOff struct {
+	Offset    json.RawMessage `json:"offset"`
+	FStop     string          `json:"fStop,omitempty"`
+	RStop     string          `json:"rStop,omitempty"`
+	StoppedBy string          `json:"stoppedBy"`
 }
 
 // JournalSlot is Conduit's slot. CreatingPID and CreatingBackendStart are
@@ -245,10 +288,13 @@ func invalidJournal(path, why string) error {
 	return ce
 }
 
+// postgresScheme is the URL scheme RedactedURL writes.
+const postgresScheme = "postgres"
+
 // RedactedURL returns the connection string without its password, query
 // parameters or options: user, host, port and database only.
 func RedactedURL(cfg *pgx.ConnConfig) string {
-	u := url.URL{Scheme: "postgres", Host: fmt.Sprintf("%s:%d", cfg.Host, cfg.Port), Path: "/" + cfg.Database}
+	u := url.URL{Scheme: postgresScheme, Host: fmt.Sprintf("%s:%d", cfg.Host, cfg.Port), Path: "/" + cfg.Database}
 	if cfg.User != "" {
 		u.User = url.User(cfg.User)
 	}

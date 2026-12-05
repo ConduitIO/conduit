@@ -197,6 +197,10 @@ var (
 	// cutover (another pipeline, another database, a format this version does
 	// not know). It is never repaired by guessing.
 	CodeJournalInvalid = conduiterr.Register("migrate.kafka_connect.journal_invalid", codes.FailedPrecondition)
+	// CodeConnectorNameInvalid: the connector name cannot be put in a Kafka
+	// Connect request path safely (a "/", "..", a control character, or empty).
+	// Nothing is sent: the name must not depend on how a worker normalises paths.
+	CodeConnectorNameInvalid = conduiterr.Register("migrate.kafka_connect.connector_name_invalid", codes.InvalidArgument)
 	// CodePostgresUnreachable: the source database could not be read.
 	CodePostgresUnreachable = conduiterr.Register("migrate.kafka_connect.postgres_unreachable", codes.Unavailable)
 
@@ -210,6 +214,68 @@ var (
 	CodePublicationMismatch = conduiterr.Register("postgres.import.publication_mismatch", codes.FailedPrecondition)
 	CodePluginUnsupported   = conduiterr.Register("postgres.import.plugin_unsupported", codes.FailedPrecondition)
 	CodeTablesNotCapturedPG = conduiterr.Register("postgres.import.tables_not_captured", codes.FailedPrecondition)
+
+	// CodeStopTimeout: the Debezium connector was not STOPPED with no task,
+	// and its slot released, within the stop timeout of the handoff, whoever
+	// was to stop it (the CLI with --stop-connector, or the operator). The
+	// cutover does not go on: Debezium may still be writing. A re-run waits
+	// again.
+	CodeStopTimeout = conduiterr.Register("migrate.kafka_connect.stop_timeout", codes.DeadlineExceeded)
+	// CodeCutoverTimeout: Debezium's committed lsn_commit, or its slot, did not
+	// pass Conduit's slot's start in time (an idle database commits nothing).
+	// Debezium is still running; nothing was stopped.
+	CodeCutoverTimeout = conduiterr.Register("migrate.kafka_connect.cutover_timeout", codes.DeadlineExceeded)
+	// CodeIdentityMismatch: Debezium's slot is missing or lost while the
+	// cutover waits for it to pass Conduit's slot's start, so its offset cannot
+	// be proven to belong to this server's stream.
+	CodeIdentityMismatch = conduiterr.Register("migrate.kafka_connect.identity_mismatch", codes.FailedPrecondition)
+	// CodeStopUnsupported: the Kafka Connect worker cannot stop a connector
+	// and keep it (PUT /connectors/{name}/stop, KIP-875, Kafka 3.5): its
+	// version is older than 3.5, or is not a plain Apache Kafka version this
+	// command can compare. Before 3.5 the only stop is DELETE, after which the
+	// connector's config is gone and the scope check after the stop cannot
+	// read it. Refused before anything is created.
+	CodeStopUnsupported = conduiterr.Register("migrate.kafka_connect.stop_unsupported", codes.FailedPrecondition)
+	// CodeConnectorChanged: the Debezium connector changed during the cutover.
+	// At the pass: its config differs from the config read at Prepare (the
+	// error names the keys), or its task restarted since Prepare (the
+	// walsender streaming its slot is not the one Prepare read, by pid and
+	// backend_start), which is how a config changed and changed back shows;
+	// at Prepare, the task restarted while its config was being read. After
+	// the stop: its config differs from Prepare's (the scope check). Nothing
+	// is lost when it is returned: Conduit's slot holds everything after C.
+	CodeConnectorChanged = conduiterr.Register("migrate.kafka_connect.connector_changed", codes.FailedPrecondition)
+	// CodeConnectorNotStreaming: no walsender streams Debezium's slot at
+	// Prepare or at the pass (the connector is STOPPED or FAILED, or its task
+	// is between restarts), so there is no identity to prove that the task ran
+	// without a break between the two. Resume Debezium and re-run. A PAUSED
+	// task keeps its walsender (Kafka Connect 4.0.0, Debezium 3.2.4).
+	CodeConnectorNotStreaming = conduiterr.Register("migrate.kafka_connect.connector_not_streaming", codes.FailedPrecondition)
+	// CodeWalsenderIdentityUnreadable: a walsender streams Debezium's slot,
+	// and its backend_start is not visible to the cutover's role, so the
+	// walsender's identity (pid, backend_start) cannot be read. Postgres
+	// hides backend_start of another role's backend unless the role has the
+	// privileges of pg_read_all_stats.
+	CodeWalsenderIdentityUnreadable = conduiterr.Register("migrate.kafka_connect.walsender_identity_unreadable", codes.PermissionDenied)
+	// CodeFailureSkipsRecords: Debezium is configured so that it can skip a
+	// record and still move its committed offset past it: errors.tolerance
+	// other than none, event.processing.failure.handling.mode (or its legacy
+	// name event.deserialization.failure.handling.mode) other than fail,
+	// producer.override.acks other than all or -1, or no
+	// producer.override.acks at all (the worker's producer.acks applies, and
+	// Kafka Connect REST does not show it). The wait on Debezium's offset
+	// proves delivery only when a record cannot be skipped. Checked at
+	// Prepare, at the pass and after the stop. No opt-in.
+	CodeFailureSkipsRecords = conduiterr.Register("migrate.kafka_connect.failure_skips_records", codes.FailedPrecondition)
+	// CodeCutoverMarkerUnsupported: --emit-cutover-marker cannot end the wait:
+	// Debezium's slot uses decoderbufs (no logical messages), or the marker
+	// prefix is excluded from what Debezium emits and it has no heartbeat.
+	// Refused before anything is created.
+	CodeCutoverMarkerUnsupported = conduiterr.Register("migrate.kafka_connect.cutover_marker_unsupported", codes.FailedPrecondition)
+	// CodeCutoverMarkerFailed: writing a cutover marker
+	// (pg_logical_emit_message) failed, most often because a managed provider
+	// revoked EXECUTE on it. Debezium is still running; nothing was stopped.
+	CodeCutoverMarkerFailed = conduiterr.Register("migrate.kafka_connect.cutover_marker_failed", codes.FailedPrecondition)
 
 	// CodeTablePatternUnsupportedPG: a pattern in the connector's
 	// schema.include.list, schema.exclude.list, table.include.list or
