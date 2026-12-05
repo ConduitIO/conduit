@@ -38,6 +38,7 @@ import (
 	proc_plugin "github.com/conduitio/conduit/pkg/plugin/processor"
 	proc_builtin "github.com/conduitio/conduit/pkg/plugin/processor/builtin"
 	"github.com/conduitio/conduit/pkg/processor"
+	"github.com/conduitio/conduit/pkg/provisioning/mock"
 	p1 "github.com/conduitio/conduit/pkg/provisioning/test/pipelines1"
 	p2 "github.com/conduitio/conduit/pkg/provisioning/test/pipelines2"
 	p3 "github.com/conduitio/conduit/pkg/provisioning/test/pipelines3"
@@ -162,6 +163,7 @@ func TestService_Init_Create(t *testing.T) {
 			// start pipeline
 			lifecycleService.EXPECT().Start(anyCtx, p1.P1.ID)
 
+			stubOriginStamp(pipelineService)
 			err := service.Init(context.Background())
 			is.NoErr(err)
 		})
@@ -199,6 +201,7 @@ func TestService_Init_Update(t *testing.T) {
 	// start pipeline
 	lifecycleService.EXPECT().Start(anyCtx, p1.P1.ID)
 
+	stubOriginStamp(pipelineService)
 	err := service.Init(context.Background())
 	is.NoErr(err)
 }
@@ -248,6 +251,7 @@ func TestService_Init_NoRollbackOnFailedStart(t *testing.T) {
 	wantErr := cerrors.New("error")
 	lifecycleService.EXPECT().Start(anyCtx, p1.P1.ID).Return(wantErr)
 
+	stubOriginStamp(pipelineService)
 	err := service.Init(context.Background())
 	is.True(cerrors.Is(err, wantErr))
 }
@@ -356,6 +360,7 @@ func TestService_Init_MultiplePipelinesDuplicatedPipelineID(t *testing.T) {
 
 	lifecycleService.EXPECT().Start(anyCtx, p2.P2.ID)
 
+	stubOriginStamp(pipelineService)
 	err := service.Init(context.Background())
 	is.True(cerrors.Is(err, ErrDuplicatedPipelineID)) // duplicated pipeline id
 }
@@ -398,6 +403,7 @@ func TestService_Init_MultiplePipelines(t *testing.T) {
 
 	lifecycleService.EXPECT().Start(anyCtx, p3.P2.ID)
 
+	stubOriginStamp(pipelineService)
 	err := service.Init(context.Background())
 	is.NoErr(err)
 }
@@ -456,6 +462,7 @@ func TestService_Init_PipelineProvisionedFromAPI_Error(t *testing.T) {
 	// start pipeline
 	lifecycleService.EXPECT().Start(anyCtx, p1.P1.ID)
 
+	stubOriginStamp(pipelineService)
 	err := service.Init(context.Background())
 	is.True(cerrors.Is(err, otherErr))
 }
@@ -703,4 +710,14 @@ func TestService_getYamlFiles_FilePaths(t *testing.T) {
 			is.Equal(tc.want, got) // expected a different pipeline
 		})
 	}
+}
+
+// stubOriginStamp lets the tests that count PipelineService.Get calls absorb the
+// one read provisionPipeline makes after a commit to record the pipeline's file
+// origin (origin.go). It is declared last so that every explicit expectation
+// is consumed first.
+func stubOriginStamp(ps *mock.PipelineService) {
+	ps.EXPECT().Get(anyCtx, gomock.Any()).
+		Return(&pipeline.Instance{CreatedAt: time.Unix(1, 0)}, nil).
+		AnyTimes()
 }
