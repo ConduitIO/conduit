@@ -2420,7 +2420,7 @@ Author: Meroxa, Inc.
 | `sdk.schema.extract.key.enabled` | bool | true | no | Whether to extract and decode the record key with a schema. |  |
 | `sdk.schema.extract.payload.enabled` | bool | true | no | Whether to extract and decode the record payload with a schema. |  |
 
-## 3. Error codes (300)
+## 3. Error codes (301)
 
 | Reason | gRPC status | Description |
 | --- | --- | --- |
@@ -2595,6 +2595,7 @@ Author: Meroxa, Inc.
 | `orchestrator.invalid_processor_parent_type` | InvalidArgument | CodeInvalidProcessorParentType is raised when a processor's parent is neither a pipeline nor a connector. |
 | `orchestrator.pipeline_has_connectors_attached` | FailedPrecondition | CodePipelineHasConnectorsAttached is raised when a pipeline cannot be deleted because it still has connectors attached. |
 | `orchestrator.pipeline_has_processors_attached` | FailedPrecondition | CodePipelineHasProcessorsAttached is raised when a pipeline cannot be deleted because it still has processors attached. |
+| `orchestrator.plugin_required` | InvalidArgument | CodePluginRequired is raised when an update names no plugin and the entity has none stored to keep, so the update would leave it with an empty plugin that can be neither started nor updated. |
 | `orchestrator.redacted_setting_plugin_changed` | InvalidArgument | CodeRedactedSettingPluginChanged is raised when an update sends "***" for a setting while changing the plugin (including only its version). A stored value, typically a credential, is never carried to a different plugin; the update must send real values. |
 | `orchestrator.redacted_setting_with_other_changes` | InvalidArgument | CodeRedactedSettingWithOtherChanges is raised when an update sends "***" (keep the stored value) for a setting while any other setting in the same update changes: a different value, an added key, or a removed key. A stored value is kept only by a pure round trip, so an update that repoints a host or URL cannot also ask Conduit to send the stored credential there. The update must send real values. |
 | `orchestrator.redacted_setting_without_stored_value` | InvalidArgument | CodeRedactedSettingWithoutStoredValue is raised when an update sends the redacted placeholder "***" for a setting that has no stored value. "***" in an update means "keep the stored value"; with nothing stored there is nothing to keep, and storing "***" itself would silently break the setting. |
