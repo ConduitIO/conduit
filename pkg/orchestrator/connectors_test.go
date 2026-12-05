@@ -24,6 +24,7 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
+	"github.com/conduitio/conduit/pkg/orchestrator/mock"
 	"github.com/conduitio/conduit/pkg/pipeline"
 	"github.com/google/uuid"
 	"github.com/matryer/is"
@@ -575,6 +576,7 @@ func TestConnectorOrchestrator_Update_Fail(t *testing.T) {
 
 	conn := &connector.Instance{
 		ID:         uuid.NewString(),
+		Plugin:     "test-plugin",
 		Type:       connector.TypeDestination,
 		PipelineID: pl.ID,
 	}
@@ -659,4 +661,113 @@ func TestConnectorOrchestrator_CreateUpdate_ValidateCollapsesDollarEscape(t *tes
 		is.NoErr(err)
 		is.Equal(newCfg.Settings["topic"], stored)
 	})
+}
+
+// updateFixture arranges the mocks for an update of an API-provisioned source
+// connector with the given stored plugin on a stopped pipeline.
+func updateFixture(t *testing.T, storedPlugin string, mutates bool) (*Orchestrator, *mock.ConnectorService, *mock.ConnectorPluginService, *connector.Instance) {
+	t.Helper()
+	db := &inmemory.DB{}
+	plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock := newMockServices(t)
+	lifecycleMock.EXPECT().IsActive(gomock.Any()).Return(false).AnyTimes()
+	if mutates {
+		expectMutation(t, lifecycleMock, gomock.Any(), true)
+	}
+
+	pl := &pipeline.Instance{ID: uuid.NewString()}
+	pl.SetStatus(pipeline.StatusSystemStopped)
+	conn := &connector.Instance{
+		ID:         uuid.NewString(),
+		Plugin:     storedPlugin,
+		PipelineID: pl.ID,
+		Type:       connector.TypeSource,
+		Config: connector.Config{
+			Name:     "c",
+			Settings: map[string]string{"password": "s3cret", "host": "h"},
+		},
+	}
+	consMock.EXPECT().Get(gomock.Any(), conn.ID).Return(conn, nil).AnyTimes()
+	plsMock.EXPECT().Get(gomock.Any(), pl.ID).Return(pl, nil).AnyTimes()
+	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
+	return orc, consMock, connPluginMock, conn
+}
+
+// An update that omits "plugin" must keep the stored plugin. Before the fix it
+// stored "" and the connector could be neither started nor updated again.
+func TestConnectorOrchestrator_Update_OmittedPluginKeepsStored(t *testing.T) {
+	is := is.New(t)
+	orc, cons, plugins, conn := updateFixture(t, "builtin:generator", true)
+	newCfg := connector.Config{Name: "c", Settings: map[string]string{"password": "s3cret", "host": "h2"}}
+
+	plugins.EXPECT().ValidateSourceConfig(gomock.Any(), "builtin:generator", newCfg.Settings).Return(nil)
+	cons.EXPECT().
+		Update(gomock.Any(), conn.ID, "builtin:generator", newCfg).
+		Return(&connector.Instance{ID: conn.ID, Plugin: "builtin:generator", Config: newCfg}, nil)
+
+	got, err := orc.Connectors.Update(context.Background(), conn.ID, "", newCfg)
+	is.NoErr(err)
+	is.Equal(got.Plugin, "builtin:generator")
+}
+
+// The redacted GET -> PUT round trip also works when the client leaves the
+// plugin out: before the fix this was refused as a plugin change, a
+// misleading error because the plugin was not meant to change.
+func TestConnectorOrchestrator_Update_OmittedPluginRedactedRoundTrip(t *testing.T) {
+	is := is.New(t)
+	orc, cons, plugins, conn := updateFixture(t, "builtin:generator", true)
+	sent := connector.Config{Name: "c", Settings: map[string]string{"password": "***", "host": "***"}}
+	want := connector.Config{Name: "c", Settings: map[string]string{"password": "s3cret", "host": "h"}}
+
+	plugins.EXPECT().ValidateSourceConfig(gomock.Any(), "builtin:generator", want.Settings).Return(nil)
+	cons.EXPECT().
+		Update(gomock.Any(), conn.ID, "builtin:generator", want).
+		Return(&connector.Instance{ID: conn.ID, Plugin: "builtin:generator", Config: want}, nil)
+
+	_, err := orc.Connectors.Update(context.Background(), conn.ID, "", sent)
+	is.NoErr(err)
+}
+
+// No plugin in the request and none stored: refuse with a coded error rather
+// than storing "" again, and store nothing.
+func TestConnectorOrchestrator_Update_NoPluginAnywhere(t *testing.T) {
+	is := is.New(t)
+	orc, _, _, conn := updateFixture(t, "", false)
+
+	_, err := orc.Connectors.Update(context.Background(), conn.ID, "", connector.Config{Name: "c"})
+	is.True(err != nil)
+	var ce *conduiterr.ConduitError
+	is.True(cerrors.As(err, &ce))
+	is.Equal(ce.Code, CodePluginRequired)
+	is.Equal(ce.ConfigPath, "/plugin")
+}
+
+// A connector an earlier version blanked (stored plugin "") is repaired by an
+// update that names the plugin. Before the fix the update validated against
+// the stored empty plugin and failed with plugin-not-found.
+func TestConnectorOrchestrator_Update_RecoversEmptyStoredPlugin(t *testing.T) {
+	is := is.New(t)
+	orc, cons, plugins, conn := updateFixture(t, "", true)
+	newCfg := connector.Config{Name: "c", Settings: map[string]string{"host": "h"}}
+
+	plugins.EXPECT().ValidateSourceConfig(gomock.Any(), "builtin:generator", newCfg.Settings).Return(nil)
+	cons.EXPECT().
+		Update(gomock.Any(), conn.ID, "builtin:generator", newCfg).
+		Return(&connector.Instance{ID: conn.ID, Plugin: "builtin:generator", Config: newCfg}, nil)
+
+	got, err := orc.Connectors.Update(context.Background(), conn.ID, "builtin:generator", newCfg)
+	is.NoErr(err)
+	is.Equal(got.Plugin, "builtin:generator")
+}
+
+// A plugin change is validated against the new plugin, not the one replaced.
+func TestConnectorOrchestrator_Update_PluginChangeValidatesNewPlugin(t *testing.T) {
+	is := is.New(t)
+	orc, _, plugins, conn := updateFixture(t, "builtin:generator", false)
+	newCfg := connector.Config{Name: "c", Settings: map[string]string{"host": "h"}}
+	wantErr := cerrors.New("no such plugin")
+
+	plugins.EXPECT().ValidateSourceConfig(gomock.Any(), "builtin:nope", newCfg.Settings).Return(wantErr)
+
+	_, err := orc.Connectors.Update(context.Background(), conn.ID, "builtin:nope", newCfg)
+	is.True(cerrors.Is(err, wantErr))
 }
