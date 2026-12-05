@@ -6,8 +6,8 @@ power loss and not only a process crash, the commit has to be on stable storage 
 Design:
 [`20261202-durable-state-commits.md`](../design-documents/20261202-durable-state-commits.md), issue #3470.
 
-Durable commits are the default from the Conduit release that bumps `conduit-commons` to v0.14.0
-(v0.23). Earlier releases open badger and SQLite non-durably and have none of the setting, the
+Durable commits are the default from v0.22.1 (backported, `conduit-commons` v0.13.2) and from v0.23
+(`conduit-commons` v0.14.0). Earlier releases, including v0.22.0, open badger and SQLite non-durably and have none of the setting, the
 error codes or the Postgres check below.
 
 ## Symptom
