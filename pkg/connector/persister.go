@@ -547,6 +547,13 @@ func (p *Persister) writeAttempt(ctx context.Context, batch map[string]persistDa
 			)
 		}
 	}
+	// Invariants 1, 2, 3 and 5: the ack for these positions is released only
+	// after Commit returned nil, and Commit returning nil means the write is on
+	// stable storage (conduit-commons v0.13.2 badger and SQLite, a Postgres
+	// that passed the startup durability check). A failed commit, including a
+	// failed fsync, reaches every callback as an error and no ack is released.
+	// See docs/design-documents/20261202-durable-state-commits.md.
+	// guard: persister-no-ack-before-durable-commit tests=^TestPersister_AckedPositionsSurviveCrash$
 	if commitErr := tx.Commit(); commitErr != nil {
 		return "", statePersistError("failed to commit connector batch", commitErr)
 	}
