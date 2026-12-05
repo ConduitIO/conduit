@@ -19,6 +19,7 @@ import (
 	"strings"
 
 	"github.com/conduitio/conduit/pkg/kcmigrate"
+	"github.com/conduitio/conduit/pkg/kcmigrate/emit"
 )
 
 // RenderMarkdown renders REPORT.md: the report for a human reader, one
@@ -114,10 +115,21 @@ func mdText(s string) string {
 	if s == "" {
 		return "-"
 	}
-	return strings.NewReplacer("|", `\|`, "\n", " ", "\r", " ", "<", "&lt;").Replace(s)
+	return strings.NewReplacer("|", `\|`, "<", "&lt;").Replace(oneLine(s))
+}
+
+// oneLine replaces every rune that could end a line (emit.IsLineBreak) with a
+// space, so input text in a table cell cannot end the row.
+func oneLine(s string) string {
+	return strings.Map(func(r rune) rune {
+		if emit.IsLineBreak(r) {
+			return ' '
+		}
+		return r
+	}, s)
 }
 
 // mdCode makes text safe inside a code span in a table cell.
 func mdCode(s string) string {
-	return strings.NewReplacer("`", "'", "|", `\|`, "\n", " ", "\r", " ").Replace(s)
+	return strings.NewReplacer("`", "'", "|", `\|`).Replace(oneLine(s))
 }

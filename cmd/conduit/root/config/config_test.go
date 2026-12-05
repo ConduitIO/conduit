@@ -91,6 +91,7 @@ func TestConfigWithFlags(t *testing.T) {
 				"--dev.blockprofile", "/tmp/block.prof",
 				"--dev.cpuprofile", "/tmp/cpu.prof",
 				"--dev.memprofile", "/tmp/mem.prof",
+				"--dev.mutexprofile", "/tmp/mutex.prof",
 			},
 			wantLines: []string{
 				"db.type: badger",
@@ -116,6 +117,7 @@ func TestConfigWithFlags(t *testing.T) {
 				"dev.cpuprofile: /tmp/cpu.prof",
 				"dev.memprofile: /tmp/mem.prof",
 				"dev.blockprofile: /tmp/block.prof",
+				"dev.mutexprofile: /tmp/mutex.prof",
 			},
 		},
 		{

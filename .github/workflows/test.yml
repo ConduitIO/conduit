@@ -180,6 +180,17 @@ jobs:
             -skip '^TestCaptureTranscripts$' \
             ./cmd/conduit/internal/generate/...
 
+      - name: cutover build-tag vet gate
+        # pkg/kcmigrate/cutover's integration tests carry build tags
+        # (cutover_pg, and cutover_dbz for the Debezium side) and run only in
+        # their own path-filtered workflows, which need Postgres or Debezium.
+        # .golangci.yml lints them under the same tags; this compiles and vets
+        # them on every PR, with no database, so a break is not found only
+        # when a cutover workflow next runs.
+        run: |
+          go vet -tags=cutover_pg ./pkg/kcmigrate/cutover/...
+          go vet -tags=cutover_dbz ./pkg/kcmigrate/cutover/...
+
   build-cross:
     # Cross-compile for the 32-bit release target. Regular CI only builds on
     # 64-bit, so a dependency that fails to compile on 32-bit (e.g. one using

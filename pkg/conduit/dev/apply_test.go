@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
@@ -513,4 +514,30 @@ func TestApplyFile_ParseError_NeverCallsApply(t *testing.T) {
 	events := readEvents(t, buf)
 	is.True(len(events) >= 1)
 	is.Equal(events[0].Outcome, OutcomeError)
+}
+
+// TestApply_MarksFileOrigin: the watcher applies pipelines that live in
+// pipelines.path, so it must say so. A deploy record on such a pipeline makes a
+// restart without --dev, after its file was removed, resume it silently where a
+// file-provisioned pipeline is deleted (postmortem 20261204, dev-watcher gap).
+func TestApply_MarksFileOrigin(t *testing.T) {
+	is := is.New(t)
+	var marked atomic.Bool
+	prov := &fakeProvisioner{
+		PlanFn: func(_ context.Context, d config.Pipeline) (provisioning.Diff, error) {
+			return provisioning.Diff{PipelineID: d.ID, Hash: "h", Changes: []provisioning.Change{{}}}, nil
+		},
+		ApplyFn: func(ctx context.Context, d config.Pipeline, hash string, _ bool, _ ...provisioning.ApplyOption) (provisioning.Diff, error) {
+			marked.Store(provisioning.IsFileOrigin(ctx))
+			return provisioning.Diff{PipelineID: d.ID, Hash: hash}, nil
+		},
+	}
+	dir := t.TempDir()
+	path := writeFile(t, dir, "p.yaml", validPipelineYAML)
+	w, _ := newTestWatcher(t, dir, prov, &fakeLifecycle{}, nil)
+
+	w.applyFile(context.Background(), path)
+
+	is.Equal(prov.applyCallCount(), 1)
+	is.True(marked.Load())
 }

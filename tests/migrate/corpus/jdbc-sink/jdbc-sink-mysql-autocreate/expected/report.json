@@ -1,0 +1,226 @@
+{
+  "reportVersion": 1,
+  "generator": {
+    "conduit": "<VERSION>",
+    "rules": [
+      {
+        "class": "(shared)",
+        "rulesVersion": 1,
+        "upstream": {
+          "name": "kafka",
+          "version": "4.2"
+        }
+      },
+      {
+        "class": "io.confluent.connect.jdbc.JdbcSinkConnector",
+        "rulesVersion": 1,
+        "upstream": {
+          "name": "confluent",
+          "version": "10.9.9"
+        }
+      }
+    ]
+  },
+  "summary": {
+    "connectors": 1,
+    "keys": 7,
+    "translated": 5,
+    "approximated": 1,
+    "unsupported": 1,
+    "blocking": 6
+  },
+  "connectors": [
+    {
+      "name": "sink-jdbc-mysql-00",
+      "class": "io.confluent.connect.jdbc.JdbcSinkConnector",
+      "role": "sink",
+      "pipeline": "pipelines/sink-jdbc-mysql-00.yaml",
+      "pipelineStatus": "stopped",
+      "target": {
+        "source": "builtin:kafka",
+        "destination": "mysql"
+      },
+      "entries": [
+        {
+          "key": "connector.class",
+          "status": "translated",
+          "origin": {
+            "file": "sink-jdbc-mysql-00.json",
+            "pointer": "/connector.class"
+          },
+          "reason": "Selects the rule file and the Conduit plugins.",
+          "blocking": false
+        },
+        {
+          "key": "connection.url",
+          "status": "translated",
+          "origin": {
+            "file": "sink-jdbc-mysql-00.json",
+            "pointer": "/connection.url"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/1/settings/dsn"
+          },
+          "reason": "Host, port, database and the user, password and TLS parameters become the destination's url (postgres) or dsn (mysql); a password in the URL becomes a variable. Any other URL parameter makes this entry blocking.",
+          "blocking": false
+        },
+        {
+          "key": "connection.user",
+          "status": "translated",
+          "origin": {
+            "file": "sink-jdbc-mysql-00.json",
+            "pointer": "/connection.user"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/1/settings/dsn"
+          },
+          "reason": "Becomes the user of the destination's connection setting.",
+          "blocking": false
+        },
+        {
+          "key": "connection.password",
+          "status": "translated",
+          "origin": {
+            "file": "sink-jdbc-mysql-00.json",
+            "pointer": "/connection.password"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/1/settings/dsn",
+            "env": "KC_SINK_JDBC_MYSQL_00_DESTINATION_DSN"
+          },
+          "reason": "Becomes a variable in the destination's connection setting. The value goes into the variable KC_SINK_JDBC_MYSQL_00_DESTINATION_DSN, which holds the whole dsn (see secrets.env.template).",
+          "blocking": false,
+          "secret": true
+        },
+        {
+          "key": "topics",
+          "status": "translated",
+          "origin": {
+            "file": "sink-jdbc-mysql-00.json",
+            "pointer": "/topics"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/topics"
+          },
+          "reason": "Kafka Connect trims the list and splits it on commas with surrounding whitespace; written the same way.",
+          "blocking": false
+        },
+        {
+          "key": "tasks.max",
+          "status": "approximated",
+          "origin": {
+            "file": "sink-jdbc-mysql-00.json",
+            "pointer": "/tasks.max"
+          },
+          "code": "kc.key_approximated",
+          "reason": "A Conduit pipeline reads its source with one reader; Kafka Connect ran several tasks. Parallel readers arrive with partition claims (v0.24).",
+          "fix": "For sinks, raise sdk.batch.size on the destination if throughput falls short.",
+          "blocking": false
+        },
+        {
+          "key": "auto.create",
+          "status": "unsupported",
+          "origin": {
+            "file": "sink-jdbc-mysql-00.json",
+            "pointer": "/auto.create"
+          },
+          "code": "kc.key_unsupported",
+          "reason": "Conduit's destinations do not create or alter the table, and a column type Kafka Connect would have chosen is not the one a table created by hand has (invariant 6).",
+          "fix": "Create the table ahead of time, or keep this connector on Kafka Connect.",
+          "blocking": true
+        }
+      ],
+      "notes": [
+        {
+          "code": "kc.default_differs",
+          "reason": "Kafka Connect reads a sink's topics in the consumer group connect-<name>, and the Kafka source defaults to a new random group. groupID is set to connect-sink-jdbc-mysql-00, so the pipeline resumes from the offsets the Kafka Connect sink committed to that group.",
+          "blocking": false,
+          "rule": "sink-consumer-defaults/groupID"
+        },
+        {
+          "code": "kc.default_differs",
+          "reason": "Kafka Connect's consumer defaults auto.offset.reset to earliest, and the Kafka source defaults to the end of each partition. readFromBeginning is set to true: a partition the group has no committed offset for is read from its first record, as Kafka Connect does, and a partition with a committed offset resumes from it.",
+          "blocking": false,
+          "rule": "sink-consumer-defaults/readFromBeginning"
+        },
+        {
+          "code": "kc.consumer_group_shared",
+          "reason": "The pipeline's Kafka source reads in the consumer group connect-sink-jdbc-mysql-00, the group the Kafka Connect sink commits its offsets to, and resumes from them. While the Kafka Connect connector is still running, both consumers are in the group and Kafka splits the partitions between them, so neither sees every record. Records the sink processed after its last committed offset are read again, so they can reach the destination twice.",
+          "fix": "Stop the Kafka Connect connector (PUT /connectors/<name>/stop, or delete it; pausing keeps its group membership) and wait until kafka-consumer-groups --describe --group connect-sink-jdbc-mysql-00 lists no members, then start the pipeline.",
+          "blocking": false,
+          "rule": "sink-consumer-defaults/cutover"
+        },
+        {
+          "code": "kc.setting_required",
+          "reason": "Parts of the destination's dsn are not known to migrate (connection.password, tls: a secret, a config-provider reference or a value the operator decides), and migrate never puts a variable into one part of a connection string: Conduit substitutes a variable without encoding it, so a value with '@', '/', '?', a space or a quote would change the host or another part. The whole dsn is the variable KC_SINK_JDBC_MYSQL_00_DESTINATION_DSN.",
+          "fix": "Set KC_SINK_JDBC_MYSQL_00_DESTINATION_DSN to the complete dsn, `mysqluser:{connection.password}@tcp(mysql.internal.example:3306)/demo?tls={tls: true, skip-verify, preferred or false}`, with the placeholders filled in; write the password as it is (go-sql-driver reads it between the first ':' and the last '@' before the last '/'), a user without ':' and a database without '/', and query-escape every parameter value, or a parameter is added or changed (tls=false&...) (see secrets.env.template).",
+          "blocking": false,
+          "rule": "jdbc-sink/connection-variable"
+        },
+        {
+          "code": "kc.default_differs",
+          "reason": "delete.enabled is false or not set, so Kafka Connect deletes no row: a tombstone fails its task (Confluent JDBC sink docs, fetched 2026-12-03). Conduit's destinations apply a delete operation to the table, and migrate does not know which operations the topics' records turn into once an SMT or a later pipeline processor has run. With the Kafka source alone a tombstone is a create with an empty payload, which the postgres destination rejects, so the pipeline stops where Kafka Connect stopped (read from `conduit-connector-postgres v0.24.1`, not run; the mysql destination is not verified). The mysql destination refuses a delete on a table with no primary key (mysql.destination.delete_without_primary_key), which is a fail-closed outcome Kafka Connect does not have.",
+          "fix": "Check that no processor in the pipeline sets the operation to delete, then accept with --accept-gaps --accept-gap-code kc.default_differs. To keep deletes out of the destination regardless, add a filter processor that drops delete operations.",
+          "blocking": true,
+          "rule": "jdbc-sink/delete-not-enabled"
+        },
+        {
+          "code": "kc.default_differs",
+          "reason": "pk.mode is none (set, or Kafka Connect's default when the key is absent), so Kafka Connect appends every record as a new row with a plain INSERT and never matches an existing row. Conduit's destinations write a record that carries a key as an upsert on that key, so a later record with the same key overwrites the row Kafka Connect would have kept next to it. Rows differ silently (invariant 6).",
+          "fix": "Set pk.mode=record_key and pk.fields (with insert.mode=upsert) in the Kafka Connect connector before migrating, so both systems upsert on the key, or accept the overwrite with --accept-gaps --accept-gap-code kc.default_differs after checking that no record key repeats on purpose.",
+          "blocking": true,
+          "rule": "jdbc-sink/pk-mode-none"
+        },
+        {
+          "code": "kc.setting_required",
+          "reason": "The builtin:kafka source requires servers, and no key of the Kafka Connect config sets it; the pipeline references ${KC_SINK_JDBC_MYSQL_00_SOURCE_SERVERS} instead.",
+          "fix": "Set KC_SINK_JDBC_MYSQL_00_SOURCE_SERVERS in the environment (see secrets.env.template), or pass the worker file with --worker if it holds bootstrap.servers.",
+          "blocking": true,
+          "rule": "required/source/servers"
+        },
+        {
+          "code": "kc.converter_unknown",
+          "reason": "Neither the connector nor a worker file sets key.converter, so the format Kafka Connect used is unknown.",
+          "fix": "Pass the worker properties with --worker, or set key.converter on the connector, then re-run.",
+          "blocking": true,
+          "rule": "shared/converters/key.converter"
+        },
+        {
+          "code": "kc.converter_unknown",
+          "reason": "Neither the connector nor a worker file sets value.converter, so the format Kafka Connect used is unknown.",
+          "fix": "Pass the worker properties with --worker, or set value.converter on the connector, then re-run.",
+          "blocking": true,
+          "rule": "shared/converters/value.converter"
+        },
+        {
+          "code": "kc.secret_plaintext",
+          "reason": "The input holds at least one secret as a literal value. Where migrate used the setting it wrote a variable reference instead (a dropped setting has no variable), but the input file itself contains the secret.",
+          "fix": "Fill the variables in secrets.env.template from your secret store, and replace the literal in the Kafka Connect config with a config-provider reference.",
+          "blocking": false,
+          "rule": "secrets"
+        },
+        {
+          "code": "kc.default_differs",
+          "reason": "insert.mode is absent, so Kafka Connect uses insert: a record that is delivered twice (a replay after a failure) fails on the duplicate key. Conduit's destinations write a record that carries a key as an upsert, so the replay succeeds.",
+          "fix": "None needed if rows are keyed; set insert.mode=upsert in Kafka Connect first if you want both systems to behave the same.",
+          "blocking": false,
+          "rule": "jdbc-sink/defaults/insert.mode"
+        },
+        {
+          "code": "kc.default_differs",
+          "reason": "Kafka Connect does not retry a failed operation by default (errors.retry.timeout=0). Conduit restarts a failed pipeline through pipeline recovery, so a transient failure that stopped the connector may not stop the pipeline.",
+          "blocking": false,
+          "rule": "shared/defaults/errors.retry.timeout"
+        },
+        {
+          "code": "kc.default_differs",
+          "reason": "Kafka Connect's default header converter types header values; Conduit carries headers as metadata strings.",
+          "blocking": false,
+          "rule": "shared/defaults/header.converter"
+        }
+      ],
+      "transforms": []
+    }
+  ],
+  "acceptedGaps": []
+}

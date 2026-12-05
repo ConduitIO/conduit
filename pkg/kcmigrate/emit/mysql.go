@@ -84,9 +84,10 @@ var (
 
 // mysqlState is what the MySQL kinds recorded for the finisher.
 type mysqlState struct {
-	parts     map[string]string // dsn parts
-	databases map[string]string // key -> database it names (database.include.list, table.include.list)
-	topic     string            // topic.prefix value, "" if none
+	parts     map[string]string   // dsn parts
+	vars      map[string]connPart // the dsn parts that are a variable: a secret or a reference
+	databases map[string]string   // key -> database it names (database.include.list, table.include.list)
+	topic     string              // topic.prefix value, "" if none
 	topicKey  string
 }
 
@@ -129,7 +130,12 @@ func mysqlDSNPart(p *Plan, d *rules.Decision) error {
 	}
 	env := ""
 	if d.Secret || kcmigrate.IsSecretKey(d.KV.Key) || rules.IsReference(value) {
-		value, env = p.secretRef(d)
+		// Invariant 6: the part is not written into the dsn; writeDSN makes
+		// the whole dsn one variable (writeConnectionVariable). The recorded
+		// part is the reference's text, so no raw secret is kept.
+		var ref Value
+		ref, env = p.secretRef(d)
+		value = ref.String()
 	} else {
 		bad := ""
 		switch part {
@@ -159,7 +165,16 @@ func mysqlDSNPart(p *Plan, d *rules.Decision) error {
 			return nil
 		}
 	}
-	p.mysqlState().parts[part] = value
+	st := p.mysqlState()
+	st.parts[part] = value
+	if env != "" {
+		if st.vars == nil {
+			st.vars = map[string]connPart{}
+		}
+		st.vars[part] = connPart{key: d.KV.Key, env: env}
+	} else {
+		delete(st.vars, part)
+	}
 	path, err := p.settingPath(SideSource, settingDSN)
 	if err != nil {
 		return err
@@ -294,7 +309,7 @@ func mysqlTables(p *Plan, d *rules.Decision) error {
 			tables = append(tables, anchored)
 		}
 	}
-	if err := set(p, d, SideSource, settingTables, strings.Join(tables, ","), ""); err != nil {
+	if err := set(p, d, SideSource, settingTables, Literal(strings.Join(tables, ",")), ""); err != nil {
 		return err
 	}
 	if d.Entry.Blocking || d.Entry.Target == nil {
@@ -362,10 +377,11 @@ func mysqlPipeline(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
 		return nil, err
 	}
 	notes = append(notes, topicNotes...)
-	if err := p.writeDSN(db); err != nil {
+	dsnNotes, err := p.writeDSN(db)
+	if err != nil {
 		return nil, err
 	}
-	return notes, nil
+	return append(notes, dsnNotes...), nil
 }
 
 // database returns the one database the keys name. Keys that name different
@@ -413,7 +429,7 @@ func (p *Plan) defaultTables(db string) error {
 	if _, ok := p.config["table.include.list"]; ok || db == "" {
 		return nil
 	}
-	return p.setUnlessConflict(SideSource, settingTables, "*", "(default tables)")
+	return p.setUnlessConflict(SideSource, settingTables, Literal("*"), "(default tables)")
 }
 
 // writeTopic writes the destination topic template, or a blocking note when
@@ -422,7 +438,7 @@ func (p *Plan) writeTopic(db string) ([]kcmigrate.Note, error) {
 	st := p.mysqlState()
 	if st.topic != "" && db != "" {
 		tmpl := st.topic + "." + db + "." + collectionTemplate
-		return nil, p.setUnlessConflict(SideDestination, "topic", tmpl, st.topicKey)
+		return nil, p.setUnlessConflict(SideDestination, "topic", Literal(tmpl), st.topicKey)
 	}
 	_, legacy := p.config["database.server.name"]
 	_, modern := p.config["topic.prefix"]
@@ -436,43 +452,66 @@ func (p *Plan) writeTopic(db string) ([]kcmigrate.Note, error) {
 	}}, nil
 }
 
-// writeDSN assembles the dsn from the recorded parts. The tls parameter is a
-// variable unless database.ssl.mode decided it.
-func (p *Plan) writeDSN(db string) error {
-	parts := p.mysqlState().parts
+// writeDSN assembles the dsn from the recorded parts. When a part is a
+// variable (the password, a config-provider reference, or the tls parameter
+// that database.ssl.mode did not decide), the whole dsn is one variable (see
+// writeConnectionVariable): a variable is never substituted into one part.
+func (p *Plan) writeDSN(db string) ([]kcmigrate.Note, error) {
+	st := p.mysqlState()
+	parts := st.parts
 	if parts[partHost] == "" || parts[partUser] == "" {
-		return nil // the require-key notes say what is missing; no dsn is guessed
+		return nil, nil // the require-key notes say what is missing; no dsn is guessed
 	}
-	tls := parts[partTLS]
-	if tls == "" {
-		// No TLS decision (database.ssl.mode absent or not disabled; the entry
-		// or the default note says why it is blocking). The dsn's tls is a
-		// variable the operator must set, so the pipeline never starts with a
-		// transport the migration chose. The other parts stay translated.
-		name := strings.Trim(envUnsafe.ReplaceAllString("KC_"+strings.ToUpper(p.ID+"_SOURCE_TLS"), "_"), "_")
-		env := p.envs.claim(name, p.ID+"\x00mysql tls")
-		p.secrets = append(p.secrets, Secret{Env: env, Connector: p.ID, Key: partTLS, Origin: "the tls parameter of the mysql source's dsn, decided by database.ssl.mode"})
-		tls = "${" + env + "}"
+	// part is the recorded part, or its placeholder in the dsn's shape when
+	// it is a variable.
+	var unknown []connPart
+	part := func(name string) string {
+		if u, ok := st.vars[name]; ok {
+			unknown = append(unknown, u)
+			return "{" + u.key + "}"
+		}
+		return parts[name]
 	}
-	port := parts[partPort]
+	cred := part(partUser)
+	if parts[partPassword] != "" {
+		cred += ":" + part(partPassword)
+	}
+	host := part(partHost)
+	port := part(partPort)
 	if port == "" {
 		port = "3306" // Debezium's default for database.port
 	}
-	cred := parts[partUser]
-	if pw := parts[partPassword]; pw != "" {
-		cred += ":" + pw
+	tls := part(partTLS)
+	if tls == "" {
+		// No TLS decision (database.ssl.mode absent or not disabled; the entry
+		// or the default note says why it is blocking). The operator writes
+		// the tls parameter, so the pipeline never starts with a transport the
+		// migration chose.
+		tls = "{tls: true, skip-verify, preferred or false}"
+		unknown = append(unknown, connPart{key: partTLS})
 	}
 	params := []string{"tls=" + tls}
-	if t := parts["timeout"]; t != "" {
+	if t := part("timeout"); t != "" {
 		params = append(params, "timeout="+t)
 	}
-	dsn := cred + "@tcp(" + parts[partHost] + ":" + port + ")/" + db + "?" + strings.Join(params, "&")
-	return p.setUnlessConflict(SideSource, settingDSN, dsn, "(mysql-dsn)")
+	dsn := cred + "@tcp(" + host + ":" + port + ")/" + db + "?" + strings.Join(params, "&")
+	if len(unknown) > 0 {
+		return p.writeConnectionVariable(connString{
+			side: SideSource, setting: settingDSN, key: "(mysql-dsn)", rule: FinishMySQL,
+			shape: dsn, encoding: encodingMySQLDSN, unknown: unknown,
+		})
+	}
+	// Every part is known and literal: the file text escapes a '$' as "$$".
+	written := Literal(dsn)
+	if n := p.refuseUnwritablePart(SideSource, settingDSN, FinishMySQL, written); n != nil {
+		return n, nil
+	}
+	return nil, p.setUnlessConflict(SideSource, settingDSN, written, "(mysql-dsn)")
 }
 
 // setUnlessConflict writes a setting for the finisher. A conflict with a key
 // that already owns it is not an error: that key's entry says what happened.
-func (p *Plan) setUnlessConflict(side, name, value, key string) error {
+func (p *Plan) setUnlessConflict(side, name string, value Value, key string) error {
 	if _, _, err := p.Set(side, name, value, key); err != nil && !isConflict(err) {
 		return cerrors.Errorf(FinishMySQL+": %w", err)
 	}
