@@ -58,8 +58,8 @@ github.com/bufbuild/protocompile v0.14.2-0.20260127163740-a85d2ef77713 h1:owghT7
 github.com/bufbuild/protocompile v0.14.2-0.20260127163740-a85d2ef77713/go.mod h1:cxhE8h+14t0Yxq2H9MV/UggzQ1L0gh0t2tJobITWsBE=
 github.com/cespare/xxhash/v2 v2.3.0 h1:UL815xU9SqsFlibzuggzjXhog7bL6oX9BbNZnL2UFvs=
 github.com/cespare/xxhash/v2 v2.3.0/go.mod h1:VGX0DQ3Q6kWi7AoAeZDth3/j3BFtOZR5XLFGgcrjCOs=
-github.com/conduitio/conduit-commons v0.13.1 h1:dl6Eh75ITkIvfh15cbkjShIqQPgnWsY6ykFNRRh3VYA=
-github.com/conduitio/conduit-commons v0.13.1/go.mod h1:X83259XSGWUoNPF8t6+RLfC4dls12LoxGdHczx2sMms=
+github.com/conduitio/conduit-commons v0.13.2-0.20261205211154-67fec8a918af h1:zxqr9Oj5lqSblxxpUfDVN9xp+v71W0aQ1qRtgUmPcFo=
+github.com/conduitio/conduit-commons v0.13.2-0.20261205211154-67fec8a918af/go.mod h1:jF8iC+LHDVECm/OcymFsuY5cFC3oMNLnpey2sCQ3AI0=
 github.com/conduitio/conduit-connector-file v0.13.0 h1:EfgEsN8ewpJeC+220qHZ0B0zkr+J3mFMd8SiJOMT76Q=
 github.com/conduitio/conduit-connector-file v0.13.0/go.mod h1:QYflOY2IoXgCB3bT3GM8dawUgHiWWW6nskDqFnGVsH4=
 github.com/conduitio/conduit-connector-generator v0.11.0 h1:rli1Ji+j29xhUvRY4d4nycIMywgbI8Yd4OR7K7hGknI=

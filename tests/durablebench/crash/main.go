@@ -15,6 +15,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"encoding/binary"
 	"errors"
@@ -26,7 +27,11 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/conduitio/conduit-commons/database"
+	cbadger "github.com/conduitio/conduit-commons/database/badger"
+	csqlite "github.com/conduitio/conduit-commons/database/sqlite"
 	"github.com/dgraph-io/badger/v4"
+	"github.com/rs/zerolog"
 	_ "modernc.org/sqlite"
 )
 
@@ -34,7 +39,7 @@ func main() {
 	var (
 		cmd   = flag.String("cmd", "write", "write or verify")
 		store = flag.String("store", "badger", "badger or sqlite")
-		mode  = flag.String("mode", "default", "badger: default|syncwrites|sync ; sqlite: normal|full")
+		mode  = flag.String("mode", "default", "badger: default|syncwrites|sync ; sqlite: normal|full ; either: commons (conduit-commons store with its default options, i.e. what Conduit opens)")
 		dir   = flag.String("dir", "", "store directory")
 		ack   = flag.String("ack", "", "ack log path (on a healthy filesystem)")
 		big   = flag.Bool("big", false, "badger: small memtable and vlog files plus filler writes, so memtables flush to new .sst files and vlog files rotate; sqlite: bigger rows and a forced WAL checkpoint every 200 commits")
@@ -45,7 +50,7 @@ func main() {
 	case "write":
 		err = write(*store, *mode, *dir, *ack, *big)
 	case "verify":
-		err = verify(*store, *dir, *ack)
+		err = verify(*store, *mode, *dir, *ack)
 	default:
 		err = fmt.Errorf("unknown cmd %q", *cmd)
 	}
@@ -71,8 +76,37 @@ func write(store, mode, dir, ackPath string, big bool) error {
 	defer af.Close()
 	var commit func(pos uint64) error
 	checkpoints := 0
-	switch store {
-	case "badger":
+	switch {
+	case mode == "commons":
+		// The store as Conduit opens it: conduit-commons with no options. If a
+		// commons or badger/sqlite bump stops making a commit durable, this
+		// mode loses acked positions in the power cut and the run fails.
+		db, err := openCommons(store, dir)
+		if err != nil {
+			return err
+		}
+		commit = func(pos uint64) error {
+			ctx := context.Background()
+			tx, txCtx, err := db.NewTransaction(ctx, true)
+			if err != nil {
+				return err
+			}
+			defer tx.Discard()
+			if err := db.Set(txCtx, key, state(pos)); err != nil {
+				return err
+			}
+			if big {
+				n := 8 << 10
+				if pos%10 == 0 {
+					n = 100 << 10
+				}
+				if err := db.Set(txCtx, fmt.Sprintf("filler:%d", pos%64), make([]byte, n)); err != nil {
+					return err
+				}
+			}
+			return tx.Commit()
+		}
+	case store == "badger":
 		opt := badger.DefaultOptions(dir).WithLogger(nil).WithSyncWrites(mode == "syncwrites")
 		if big {
 			opt = opt.WithMemTableSize(256 << 10).WithValueThreshold(32 << 10).WithValueLogFileSize(1 << 20)
@@ -107,7 +141,7 @@ func write(store, mode, dir, ackPath string, big bool) error {
 			}
 			return nil
 		}
-	case "sqlite":
+	case store == "sqlite":
 		db, err := openSQLite(dir, strings.ToUpper(mode))
 		if err != nil {
 			return err
@@ -152,10 +186,33 @@ func write(store, mode, dir, ackPath string, big bool) error {
 	}
 }
 
-func verify(store, dir, ackPath string) error {
-	var restored uint64
+func openCommons(store, dir string) (database.DB, error) {
 	switch store {
 	case "badger":
+		return cbadger.New(zerolog.Nop(), dir)
+	case "sqlite":
+		return csqlite.New(context.Background(), zerolog.Nop(), filepath.Join(dir, "db.sqlite"), "kv")
+	}
+	return nil, fmt.Errorf("unknown store %q", store)
+}
+
+func verify(store, mode, dir, ackPath string) error {
+	var restored uint64
+	switch {
+	case mode == "commons":
+		db, err := openCommons(store, dir)
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		v, err := db.Get(context.Background(), key)
+		if err != nil && !errors.Is(err, database.ErrKeyNotExist) {
+			return err
+		}
+		if len(v) >= 8 {
+			restored = binary.BigEndian.Uint64(v)
+		}
+	case store == "badger":
 		db, err := badger.Open(badger.DefaultOptions(dir).WithLogger(nil))
 		if err != nil {
 			return err
@@ -171,7 +228,7 @@ func verify(store, dir, ackPath string) error {
 		if err != nil && !errors.Is(err, badger.ErrKeyNotFound) {
 			return err
 		}
-	case "sqlite":
+	case store == "sqlite":
 		db, err := openSQLite(dir, "NORMAL")
 		if err != nil {
 			return err

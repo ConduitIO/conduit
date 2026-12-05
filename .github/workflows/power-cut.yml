@@ -1,0 +1,73 @@
+name: power-cut
+
+# Power-loss run for issue #3470 (docs/design-documents/
+# 20261202-durable-state-commits.md, "Tests and guards" item 4).
+#
+# tests/durablebench/crash commits an increasing position to a store on an ext4
+# filesystem on a loop device behind device-mapper, "acks" it to a log on a
+# healthy filesystem, then cuts the power: the dm table is switched to the error
+# target, the writer is SIGKILLed, the mount, dm and loop devices are torn down,
+# caches are dropped and the store is reopened from what the medium holds.
+#
+# The stores are opened through conduit-commons with its default options, i.e.
+# the way Conduit opens them, so a commons, badger or sqlite bump (or a changed
+# default) that stops making a commit durable fails here, which no unit test
+# can see. Two controls (the non-durable settings Conduit shipped before #3470)
+# must LOSE positions; if they do not, the cut is not reaching the medium and
+# the run fails instead of passing vacuously.
+#
+# Runs as root on the ephemeral hosted runner (loop and dm devices need it).
+# Nightly and on demand only: NOT a pull-request check and NOT in main's
+# required contexts; a red nightly is a bug to fix, not a merge block.
+
+on:
+  schedule:
+    - cron: '35 5 * * *'
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: 'repetitions of the case set'
+        required: false
+        default: '3'
+
+permissions:
+  contents: read
+
+env:
+  GOPRIVATE: github.com/conduitio/*
+  GONOSUMDB: github.com/conduitio/*
+
+jobs:
+  power-cut:
+    name: power-cut (durable commits survive)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: 'tests/durablebench/go.mod'
+
+      - name: Build the crash binary
+        working-directory: tests/durablebench
+        run: go build -o "$RUNNER_TEMP/crash" ./crash
+
+      - name: Check the runner can do device-mapper and loop
+        run: |
+          sudo apt-get install -y -qq dmsetup e2fsprogs util-linux >/dev/null
+          sudo modprobe dm_mod || true
+          sudo modprobe loop || true
+          uname -r
+          sudo dmsetup version
+          sudo losetup -f
+
+      - name: Harness self-test (RUNS validation and case count)
+        run: sh tests/durablebench/crash/crash.sh --self-test
+
+      - name: Power cut, durable stores must lose nothing
+        env:
+          RUNS: ${{ github.event.inputs.runs || '3' }}
+        run: |
+          sudo env CRASH_CI=1 BIN="$RUNNER_TEMP/crash" sh tests/durablebench/crash/crash.sh "$RUNS"
