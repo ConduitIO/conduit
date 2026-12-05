@@ -47,7 +47,7 @@ import (
 
 // elevated permissions nothing in this repository may take without being named
 // here. `statuses` and `checks` are the two that can write a required context.
-var guardedPermissions = []string{"statuses", "checks"}
+var guardedPermissions = []string{"statuses", "checks", "packages"}
 
 // workflowsAllowedTo lists, per guarded permission, the workflows that may hold
 // it at `write`. Adding a line is granting a workflow the power to write a
@@ -60,6 +60,10 @@ var workflowsAllowedTo = map[string][]string{
 	// Nothing posts check runs yet. The GitHub App that will (#3400) replaces
 	// the status rather than adding to it.
 	"checks": {},
+	// Publishing to ghcr.io/conduitio. release and trigger-nightly publish the
+	// engine images; smt-oracle-mirror copies the oracle's pinned third-party
+	// images, runs only from main, and checks its sources against an allowlist.
+	"packages": {"release.yml", "trigger-nightly.yml", "smt-oracle-mirror.yml"},
 }
 
 type workflowFile struct {
