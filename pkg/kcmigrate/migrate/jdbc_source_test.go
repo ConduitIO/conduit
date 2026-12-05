@@ -17,6 +17,8 @@ package migrate
 import (
 	"context"
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -24,6 +26,7 @@ import (
 
 	"github.com/conduitio/conduit/pkg/kcmigrate"
 	"github.com/conduitio/conduit/pkg/kcmigrate/emit"
+	"github.com/conduitio/conduit/pkg/kcmigrate/lint"
 	"github.com/conduitio/conduit/pkg/kcmigrate/rules"
 	"github.com/conduitio/conduit/pkg/plugin/connector/builtin"
 	"github.com/goccy/go-json"
@@ -714,5 +717,243 @@ func TestRefuseConnectionPart(t *testing.T) {
 	}
 	for _, bad := range []string{"p@ss", "p:ss", "p/ss", "p?ss", "p#ss", "p%ss", "p ss", "p\nss"} {
 		is.True(emit.RefuseConnectionPart("password", bad) != "")
+	}
+}
+
+// A password inside connection.url is a literal secret in the input file
+// whether or not the URL translates. The URL kinds record a secret only after
+// the whole URL is accepted, so a URL another parameter blocks used to lose the
+// kc.secret_plaintext note (fail-open secret detection).
+func TestJDBCSource_BlockedURLStillNotesLiteralPassword(t *testing.T) {
+	const hostile = "a%40evil.internal.example%3A5432%2Fx"
+	for name, u := range map[string]string{
+		"blocked by user param":    "jdbc:postgresql://pg.internal.example:5432/shop?user=" + hostile + "&password=PLACEHOLDER_SECRET_URL_PASSWORD",
+		"blocked by unknown param": "jdbc:postgresql://pg.internal.example:5432/shop?options=-c%20x&password=PLACEHOLDER_SECRET_URL_PASSWORD",
+		"mysql blocked":            "jdbc:mysql://mysql.internal.example:3306/shop?serverTimezone=UTC&password=PLACEHOLDER_SECRET_URL_PASSWORD",
+		"authority password":       "jdbc:postgresql://u:PLACEHOLDER_SECRET_URL_PASSWORD@pg.internal.example:5432/shop",
+		"translatable":             "jdbc:postgresql://pg.internal.example:5432/shop?password=PLACEHOLDER_SECRET_URL_PASSWORD",
+	} {
+		t.Run(name, func(t *testing.T) {
+			is := is.New(t)
+			_, rc, _ := jdbcRun(t, withKeys(jdbcPG, "connection.url", u, "connection.password", ""), true, "kc.output_shape_differs")
+			n := 0
+			for _, note := range rc.Notes {
+				if note.Code == kcmigrate.CodeSecretPlaintext.Reason() {
+					n++
+				}
+			}
+			is.Equal(n, 1) // exactly one kc.secret_plaintext note
+		})
+	}
+	t.Run("reference is not a literal", func(t *testing.T) {
+		is := is.New(t)
+		is.True(!emit.URLHasLiteralSecret("jdbc:postgresql://h:5432/db?password=${env:PG_PW}"))
+		is.True(!emit.URLHasLiteralSecret("jdbc:postgresql://h:5432/db?user=a&sslmode=require"))
+		is.True(emit.URLHasLiteralSecret("jdbc:postgresql://h:5432/db?user=a&password=x"))
+	})
+}
+
+// Other credential-shaped URL parameters note the literal too, on a url that
+// translates and on one another parameter blocks.
+func TestJDBCSource_URLSecretParamNames(t *testing.T) {
+	for _, name := range []string{"token", "apiKey", "access_key"} {
+		for label, extra := range map[string]string{"translatable": "", "blocked": "&options=-c%20x"} {
+			t.Run(name+"/"+label, func(t *testing.T) {
+				is := is.New(t)
+				u := "jdbc:postgresql://pg.internal.example:5432/shop?" + name + "=PLACEHOLDER_SECRET_VALUE" + extra
+				_, rc, _ := jdbcRun(t, withKeys(jdbcPG, "connection.url", u, "connection.password", ""), true, "kc.output_shape_differs")
+				n := 0
+				for _, note := range rc.Notes {
+					if note.Code == kcmigrate.CodeSecretPlaintext.Reason() {
+						n++
+					}
+				}
+				is.Equal(n, 1) // exactly one kc.secret_plaintext note
+			})
+		}
+	}
+}
+
+// Lint and emit judge the same names: a name on the shared list (in any
+// spelling) is a secret to both, and a name off it to neither.
+func TestSecretParamNames_LintEmitParity(t *testing.T) {
+	spell := func(n string) []string {
+		return []string{n, strings.ToUpper(n), "x_" + n, "api_" + n, "x-" + n}
+	}
+	for _, base := range kcmigrate.SecretParamNames {
+		for _, name := range spell(base) {
+			is := is.New(t)
+			u := "jdbc:postgresql://h:5432/db?" + name + "=v"
+			is.True(lint.LooksSecret(u))               // lint
+			is.True(emit.URLHasLiteralSecret(u))       // emit
+			is.True(kcmigrate.IsSecretParamName(name)) // shared
+		}
+	}
+	// The keyword anywhere in the name counts, not only as its end.
+	for _, name := range []string{"secretId", "oauth_secret_path", "x_token_value", "myApiKeyRef"} {
+		is := is.New(t)
+		u := "jdbc:postgresql://h:5432/db?" + name + "=v"
+		is.True(lint.LooksSecret(u))
+		is.True(emit.URLHasLiteralSecret(u))
+		is.True(kcmigrate.IsSecretParamName(name))
+	}
+	for _, name := range []string{"user", "sslmode", "applicationName", "keyspace", "currentSchema"} {
+		is := is.New(t)
+		u := "jdbc:postgresql://h:5432/db?" + name + "=v"
+		is.True(!lint.LooksSecret(u))
+		is.True(!emit.URLHasLiteralSecret(u))
+	}
+}
+
+// Every literal credential shape the 9f0cf6a14 review found missing: each must
+// be seen by the shared detector (so lint and emit agree) and end in exactly one
+// kc.secret_plaintext note, whether the url translates or not, and under any key.
+var secretShapes = map[string]string{
+	"sqlserver semicolon property": "jdbc:sqlserver://h:1433;databaseName=db;user=u;password=PLACEHOLDER_SECRET_PW",
+	"oracle service":               "jdbc:oracle:thin:scott/PLACEHOLDER_SECRET_PW@//h:1521/svc",
+	"oracle sid":                   "jdbc:oracle:thin:scott/PLACEHOLDER_SECRET_PW@h:1521:sid",
+	"es host list, second host":    "https://h1:9200,https://u:PLACEHOLDER_SECRET_PW@h2:9200",
+	"empty user":                   "jdbc:postgresql://:PLACEHOLDER_SECRET_PW@h/db",
+	"mysql address form":           "jdbc:mysql://address=(host=h)(port=3306)(password=PLACEHOLDER_SECRET_PW)/db",
+	"sslpassphrase":                "jdbc:postgresql://h/db?sslpassphrase=PLACEHOLDER_SECRET_PW",
+	"privateKey":                   "jdbc:postgresql://h/db?privateKey=PLACEHOLDER_SECRET_PW",
+	"OAuthPvtKey":                  "jdbc:sqlserver://h;OAuthPvtKey=PLACEHOLDER_SECRET_PW",
+	"pass":                         "jdbc:postgresql://h/db?pass=PLACEHOLDER_SECRET_PW",
+	"credential":                   "jdbc:postgresql://h/db?credential=PLACEHOLDER_SECRET_PW",
+	"azure sas sig":                "https://h/c?sv=1&sig=PLACEHOLDER_SECRET_PW",
+	"signature":                    "https://h/c?signature=PLACEHOLDER_SECRET_PW",
+	"auth":                         "https://h/c?auth=PLACEHOLDER_SECRET_PW",
+	"mongodb uri":                  "mongodb://u:PLACEHOLDER_SECRET_PW@h",
+	"gcp service account json":     `{"type":"service_account","private_key_id":"k1","private_key":"-----BEGIN PRIVATE KEY-----PLACEHOLDER_SECRET_KEY-----END PRIVATE KEY-----"}`,
+	"json client_secret":           `{"client_id":"c","client_secret":"PLACEHOLDER_SECRET_PW"}`,
+	"json password":                `{"password": "PLACEHOLDER_SECRET_PW"}`,
+	"json single quotes":           `{'password':'PLACEHOLDER_SECRET_PW'}`,
+	"yaml colon":                   "password: PLACEHOLDER_SECRET_PW",
+	"spaced equals":                "host=h password = PLACEHOLDER_SECRET_PW",
+	"slash in url password":        "https://u:PLACEHOLDER/SECRET@h/x",
+	"question mark in password":    "https://u:PLACEHOLDER?SECRET@h/x",
+	"hash in password":             "https://u:PLACEHOLDER#SECRET@h/x",
+	"oracle slash in password":     "jdbc:oracle:thin:scott/PLACEHOLDER/SECRET@//h:1521/svc",
+	"oracle colon in password":     "jdbc:oracle:thin:scott/PLACEHOLDER:SECRET@h:1521:sid",
+	"go mysql tcp dsn":             "u:PLACEHOLDER_SECRET_PW@tcp(h:3306)/db",
+	"go mysql unix dsn":            "u:PLACEHOLDER_SECRET_PW@unix(/var/run/mysqld.sock)/db",
+	"short name pw":                "jdbc:postgresql://h/db?pw=PLACEHOLDER_SECRET_PW",
+	"short name suffix":            "jdbc:postgresql://h/db?db_pw=PLACEHOLDER_SECRET_PW",
+}
+
+func TestSecretShapes_LintEmitAgree(t *testing.T) {
+	for name, v := range secretShapes {
+		t.Run(name, func(t *testing.T) {
+			is := is.New(t)
+			is.True(lint.LooksSecret(v))
+			is.True(emit.URLHasLiteralSecret(v))
+		})
+	}
+	for _, v := range []string{
+		"jdbc:postgresql://h:5432/db?user=a&sslmode=require", "https://h1:9200,https://h2:9200",
+		"jdbc:oracle:thin:@//h:1521/svc", "a@b.example", "/etc/conf@x/y",
+		"mongodb://h/db?authSource=admin&authMechanism=SCRAM-SHA-256", "jdbc:postgresql://h/db?signal=1&passive=true",
+		"https://h:9200/x?email=a@b.example", `{"type":"service_account","private_key":"${file:/etc/k.json:private_key}"}`,
+		`{"password": ""}`, "pwd_policy=strict", "authSource=admin",
+		"jdbc:postgresql://h/db?password=${env:PG_PW}", "https://h/c?sig=${file:/etc/x:sig}",
+	} {
+		is := is.New(t)
+		is.True(!lint.LooksSecret(v))
+		is.True(!emit.URLHasLiteralSecret(v))
+	}
+}
+
+func TestSecretShapes_EmitNotesUnderAnyKey(t *testing.T) {
+	count := func(rc kcmigrate.ReportConnector) (n int) {
+		for _, note := range rc.Notes {
+			if note.Code == kcmigrate.CodeSecretPlaintext.Reason() {
+				n++
+			}
+		}
+		return n
+	}
+	for name, v := range secretShapes {
+		t.Run(name+"/connection.url", func(t *testing.T) {
+			_, rc, _ := jdbcRun(t, withKeys(jdbcPG, "connection.url", v, "connection.password", ""), true, "kc.output_shape_differs")
+			is.New(t).Equal(count(rc), 1)
+		})
+		t.Run(name+"/other key", func(t *testing.T) {
+			_, rc, _ := jdbcRun(t, withKeys(strings.Replace(jdbcPG, "connection.password=PLACEHOLDER_SECRET_PW\n", "", 1), "custom.endpoint.setting", v), true, "kc.output_shape_differs")
+			is.New(t).Equal(count(rc), 1)
+		})
+	}
+}
+
+// Lint and emit run one function, so agreement is checked on real input: every
+// value of every corpus input must get the same answer from both, and the
+// corpus must hold at least one value each way.
+func TestSecretDetector_CorpusParity(t *testing.T) {
+	root := filepath.Join("..", "..", "..", "tests", "migrate", "corpus")
+	var values []string
+	err := filepath.Walk(root, func(p string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() || !strings.Contains(filepath.ToSlash(p), "/input/") {
+			return err
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		var doc map[string]any
+		if json.Unmarshal(b, &doc) == nil {
+			var walk func(any)
+			walk = func(v any) {
+				switch x := v.(type) {
+				case string:
+					values = append(values, x)
+				case map[string]any:
+					for _, e := range x {
+						walk(e)
+					}
+				case []any:
+					for _, e := range x {
+						walk(e)
+					}
+				}
+			}
+			walk(doc)
+			return nil
+		}
+		for _, l := range strings.Split(string(b), "\n") {
+			if _, v, ok := strings.Cut(l, "="); ok {
+				values = append(values, v)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pos, neg := 0, 0
+	for _, v := range values {
+		a, b := lint.LooksSecret(v), emit.URLHasLiteralSecret(v)
+		if a != b {
+			t.Fatalf("lint and emit disagree on a corpus value (lint=%v emit=%v)", a, b)
+		}
+		if a {
+			pos++
+		} else {
+			neg++
+		}
+	}
+	if len(values) < 100 || pos == 0 || neg == 0 {
+		t.Fatalf("corpus walk found %d values (%d secret, %d not)", len(values), pos, neg)
+	}
+}
+
+// Short names ("auth", "sig", "pw", "pass") match only whole or delimited,
+// never inside another word: authSource, signal and passive are not secrets.
+// conduit kc lint reports a plaintext secret as an error, so a miss here breaks
+// users on every MongoDB url.
+func TestIsSecretParamName_ShortNamesAreNotSubstrings(t *testing.T) {
+	for _, n := range []string{"authSource", "authMechanism", "signal", "passive", "bypass", "design", "passthrough", "pwned"} {
+		is.New(t).True(!kcmigrate.IsSecretParamName(n)) // not a secret name
+	}
+	for _, n := range []string{"auth", "AUTH", "sig", "pw", "pass", "x_sig", "db.auth", "my-pw", "Authorization", "private_key", "client_secret"} {
+		is.New(t).True(kcmigrate.IsSecretParamName(n)) // a secret name
 	}
 }
