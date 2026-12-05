@@ -33,9 +33,9 @@ import (
 //
 // The persister releases an upstream ack after a store commit returns, so a
 // commit that returns must be on stable storage. The conduit-commons badger and
-// SQLite stores do that by default (v0.14.0 and later) and
-// db.allowUnsyncedCommits is the one named opt-out. Postgres is durable unless
-// the server is configured otherwise, which is checked at startup.
+// SQLite stores do that by default (v0.13.2 on the v0.13 line, v0.14.0 and
+// later) and db.allowUnsyncedCommits is the one named opt-out. Postgres is
+// durable unless the server is configured otherwise, which is checked at startup.
 
 const (
 	// AllowUnsyncedCommitsKey is the config path of the opt-out.
@@ -64,8 +64,8 @@ var (
 )
 
 // badgerStoreOptions returns the options for the badger store. With none, the
-// store commits durably (conduit-commons v0.14.0). The only way to get another
-// behavior is db.allowUnsyncedCommits.
+// store commits durably (conduit-commons v0.13.2 on this release line). The
+// only way to get another behavior is db.allowUnsyncedCommits.
 func badgerStoreOptions(cfg Config) []badger.Option {
 	// Invariants 1, 2 and 3: durable commits are the default; the opt-out is
 	// explicit and named.

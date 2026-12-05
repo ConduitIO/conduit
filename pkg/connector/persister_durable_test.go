@@ -37,7 +37,7 @@ import (
 // The persister's half of the durability contract: an upstream ack (the
 // persister callback receiving nil) follows a Commit that returned nil. The
 // store's half, that a Commit which returned is on stable storage, is the
-// conduit-commons stores' (v0.14.0 and later) and is not tested here.
+// conduit-commons stores' (v0.13.2 and later) and is not tested here.
 //
 // crashDB models a power loss without depending on any store internals: a
 // transaction's writes become part of the state a restart would restore only
