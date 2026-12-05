@@ -226,6 +226,14 @@ var (
 	// stop is not the stream Conduit's slot was proven against (Debezium's slot
 	// is gone or behind C, or lsn_commit is behind C).
 	CodeIdentityMismatch = conduiterr.Register("migrate.kafka_connect.identity_mismatch", codes.FailedPrecondition)
+	// CodeStopUnsupported: the Kafka Connect worker cannot stop a connector
+	// and keep it (PUT /connectors/{name}/stop, KIP-875, Kafka 3.5): its
+	// version is older than 3.5, or is not a plain Apache Kafka version this
+	// command can compare. Before 3.5 the only stop is DELETE, after which the
+	// connector's config is gone, so a config change made between the last
+	// check and the DELETE could never be seen, and rows Debezium skipped
+	// because of it would be lost. Refused before anything is created.
+	CodeStopUnsupported = conduiterr.Register("migrate.kafka_connect.stop_unsupported", codes.FailedPrecondition)
 	// CodeConnectorChanged: the Debezium connector changed during the cutover.
 	// Its config, read live from Kafka Connect, differs from the config saved
 	// at config_saved (the error names the keys), or its task was restarted

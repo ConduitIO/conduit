@@ -44,6 +44,10 @@ type Params struct {
 	PGURL string
 	// JournalDir holds <pipeline>.cutover.json. It must outlive the run.
 	JournalDir string
+	// ConnectURL is the Kafka Connect worker's REST URL (--connect-url).
+	// Prepare reads the worker's version from it (GET /) and refuses a worker
+	// that cannot stop a connector and keep it (checkStopSupported).
+	ConnectURL string
 
 	// DebeziumSlot is slot.name, DebeziumPlugin is plugin.name (pgoutput or
 	// decoderbufs; empty skips the plugin comparison).
@@ -102,6 +106,20 @@ func (p *Prepared) Close(ctx context.Context) {
 	_ = p.Q.Close(ctx)
 }
 
+// connectStopSupported reads the worker's version and checks it can stop a
+// connector and keep it. A worker that cannot be read is refused as well.
+func connectStopSupported(ctx context.Context, connectURL string) error {
+	cl, err := connectrest.New(connectURL, nil)
+	if err != nil {
+		return err
+	}
+	v, err := cl.Version(ctx)
+	if err != nil {
+		return err
+	}
+	return checkStopSupported(v)
+}
+
 // testHookAfterPreflight, when set by a test, runs between the preflight and
 // the lock: the window in which another run can finish.
 var testHookAfterPreflight func()
@@ -128,6 +146,11 @@ func Prepare(ctx context.Context, p Params) (_ *Prepared, err error) {
 		ce := conduiterr.New(kcmigrate.CodeSlotUnowned, fmt.Sprintf("Conduit's slot %q is Debezium's slot; reusing it is not supported by the fresh strategy", p.ConduitSlot))
 		ce.Suggestion = "choose another logrepl.slotName"
 		return nil, ce
+	}
+	// Refused before any connection to Postgres or anything is created: a
+	// worker that can only stop by DELETE leaves a config change unseen.
+	if err := connectStopSupported(ctx, p.ConnectURL); err != nil {
+		return nil, err
 	}
 	cfg, err := pgx.ParseConfig(p.PGURL)
 	if err != nil {

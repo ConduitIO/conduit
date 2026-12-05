@@ -102,7 +102,7 @@ func newDenv(t *testing.T) *denv {
 	e.waitRunning()
 
 	e.p = Params{
-		Pipeline: "p-" + e.id, Connector: e.id, PGURL: pgu, JournalDir: e.dir,
+		Pipeline: "p-" + e.id, Connector: e.id, PGURL: pgu, JournalDir: e.dir, ConnectURL: cu,
 		DebeziumSlot: e.id + "_dbz", DebeziumPlugin: "pgoutput",
 		DebeziumPublication: e.id + "_dbzpub", DebeziumPublicationMode: PublicationModeFiltered,
 		ConduitSlot: e.id + "_cdc", ConduitPublication: e.id + "_pub",
@@ -358,7 +358,7 @@ func TestContinue_WithoutStopConnector_RefusesARunningConnector(t *testing.T) {
 	// The operator stops it; the re-run observes. The stop is asynchronous: an
 	// immediate status read can still say RUNNING, so wait for it as the CLI does.
 	is.NoErr(e.connect.Stop(ctx, e.id))
-	is.NoErr(e.connect.WaitStopped(ctx, e.id, false, 30*time.Second, 100*time.Millisecond))
+	is.NoErr(e.connect.WaitStopped(ctx, e.id, 30*time.Second, 100*time.Millisecond))
 	obs, err := p.Continue(ctx, d)
 	is.NoErr(err)
 	is.True(obs.FStop >= p.C)
@@ -443,12 +443,10 @@ func TestContinue_ResumesAtStopping(t *testing.T) {
 	}
 }
 
-// Invariant 3: a delete-style stop needs a way to read the final offset after
-// the delete, and the check is made on every path to the delete. A run resumed at
-// stopping, with a journal that says "delete" and without --offsets-from topic,
-// used to call Delete anyway and fail at the REST read, with the connector gone.
-// Now it refuses, and the connector is untouched and still running.
-func TestContinue_ResumedAtStopping_DeleteNeedsTheTopicReader(t *testing.T) {
+// Invariant 3: a journal from an earlier build that recorded the delete stop
+// method, resumed at stopping with the connector running, is refused against a
+// real worker: the connector is neither deleted nor stopped.
+func TestContinue_ResumedAtStopping_JournalledDeleteRefused(t *testing.T) {
 	e := newDenv(t)
 	is := is.New(t)
 	ctx := context.Background()
@@ -461,9 +459,7 @@ func TestContinue_ResumedAtStopping_DeleteNeedsTheTopicReader(t *testing.T) {
 	j := *p.Journal
 	p.Close(ctx)
 
-	// A journal a worker older than Kafka 3.5 would have left at stopping, and
-	// a connector that is running (nothing was deleted yet).
-	j.Step, j.Debezium.Stop, j.Debezium.StopMethod = StepStopping, nil, stopMethodDelete
+	j.Step, j.Debezium.Stop, j.Debezium.StopMethod = StepStopping, nil, "delete"
 	is.NoErr(j.Write(e.dir))
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPut, e.curl+"/connectors/"+e.id+"/resume", nil)
 	resp, err := http.DefaultClient.Do(req)
@@ -473,9 +469,8 @@ func TestContinue_ResumedAtStopping_DeleteNeedsTheTopicReader(t *testing.T) {
 
 	p2 := e.mustPrepare()
 	defer p2.Close(ctx)
-	_, err = p2.Continue(ctx, e.dparams()) // ReadFinalOffset is nil: no --offsets-from topic
-	is.Equal(reason(err), "migrate.kafka_connect.offsets_unreachable")
-	is.True(strings.Contains(err.Error(), "deleting"))
+	_, err = p2.Continue(ctx, e.dparams())
+	is.Equal(reason(err), "migrate.kafka_connect.stop_unsupported")
 	st, found, serr := e.connect.Status(ctx, e.id)
 	is.NoErr(serr)
 	is.True(found)                // not deleted
@@ -1104,7 +1099,8 @@ func TestConnectrest_RealWorker(t *testing.T) {
 	v, err := cl.Version(ctx)
 	is.NoErr(err)
 	is.True(v != "")
-	t.Logf("Kafka Connect %s: stop method %s", v, StopMethodFor(v))
+	t.Logf("Kafka Connect %s", v)
+	is.NoErr(checkStopSupported(v)) // the stack is a 3.5+ worker
 
 	_, found, err := cl.Status(ctx, "no such connector")
 	is.NoErr(err)
@@ -1138,9 +1134,23 @@ func TestConnectrest_RealWorker(t *testing.T) {
 	is.NoErr(err)
 	is.Equal(cfg["tasks.max"], "1")
 	is.NoErr(cl.Stop(ctx, name))
-	is.NoErr(cl.WaitStopped(ctx, name, false, 30*time.Second, 200*time.Millisecond))
+	is.NoErr(cl.WaitStopped(ctx, name, 30*time.Second, 200*time.Millisecond))
 	is.NoErr(cl.Delete(ctx, name))
-	is.NoErr(cl.WaitStopped(ctx, name, true, 30*time.Second, 200*time.Millisecond))
+	// The delete is asynchronous: a status read right after it can still show
+	// the connector STOPPED. Once it is gone, it is not "stopped": the cutover
+	// cannot check a connector that has no config.
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(200 * time.Millisecond) {
+		_, found, err := cl.Status(ctx, name)
+		is.NoErr(err)
+		if !found {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the deleted connector is still listed")
+		}
+	}
+	err = cl.WaitStopped(ctx, name, 2*time.Second, 200*time.Millisecond)
+	is.Equal(reason(err), "migrate.kafka_connect.stop_timeout")
 }
 
 // Round 7 on #3591: a RUNNING Debezium 3.2.4.Final follows ALTER PUBLICATION

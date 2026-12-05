@@ -2420,7 +2420,7 @@ Author: Meroxa, Inc.
 | `sdk.schema.extract.key.enabled` | bool | true | no | Whether to extract and decode the record key with a schema. |  |
 | `sdk.schema.extract.payload.enabled` | bool | true | no | Whether to extract and decode the record payload with a schema. |  |
 
-## 3. Error codes (292)
+## 3. Error codes (293)
 
 | Reason | gRPC status | Description |
 | --- | --- | --- |
@@ -2583,6 +2583,7 @@ Author: Meroxa, Inc.
 | `migrate.kafka_connect.slot_missing` | FailedPrecondition | CodeSlotMissing: the journal says Conduit's slot was created and it no longer exists. Before the stop nothing is lost: Debezium still runs. |
 | `migrate.kafka_connect.slot_unowned` | FailedPrecondition | CodeSlotUnowned: a slot with Conduit's name exists and no journal says this cutover created it, or it is not a slot the cutover may adopt. |
 | `migrate.kafka_connect.stop_timeout` | DeadlineExceeded | CodeStopTimeout: Kafka Connect did not finish stopping the connector in time. The cutover does not go on: Debezium may still be writing. |
+| `migrate.kafka_connect.stop_unsupported` | FailedPrecondition | CodeStopUnsupported: the Kafka Connect worker cannot stop a connector and keep it (PUT /connectors/{name}/stop, KIP-875, Kafka 3.5): its version is older than 3.5, or is not a plain Apache Kafka version this command can compare. Before 3.5 the only stop is DELETE, after which the connector's config is gone, so a config change made between the last check and the DELETE could never be seen, and rows Debezium skipped because of it would be lost. Refused before anything is created. |
 | `migrate.output_exists` | AlreadyExists | CodeOutputExists is raised when the output directory is not empty and overwriting was not requested. |
 | `migrate.output_unwritable` | Unavailable | CodeOutputUnwritable is raised when the output directory or a file in it cannot be written. |
 | `orchestrator.connector_has_processors_attached` | FailedPrecondition | CodeConnectorHasProcessorsAttached is raised when a connector cannot be deleted because it still has processors attached. |

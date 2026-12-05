@@ -16,6 +16,7 @@ package cutover
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -98,13 +99,23 @@ func TestCheckStopped_Table(t *testing.T) {
 	}
 }
 
-func TestStopMethodFor(t *testing.T) {
+// Invariant 3: only a worker that can stop a connector and keep it (Kafka
+// 3.5+) is accepted; an older one, or a version that cannot be compared, is
+// refused.
+func TestCheckStopSupported(t *testing.T) {
 	is := is.New(t)
-	for v, want := range map[string]string{
-		"4.0.0": "stop", "3.9.1": "stop", "3.5.0": "stop", "3.5.2": "stop", "3.4.1": "delete", "3.0.0": "delete", "2.8.0": "delete",
-		"": "delete", "x": "delete", "3": "delete", "3.x.1": "delete",
+	for _, v := range []string{"3.5.0", "3.5.2", "3.9.1", "4.0.0", "4.1.0", "10.0.0"} {
+		is.NoErr(checkStopSupported(v))
+	}
+	for _, v := range []string{
+		"3.4.1", "3.4.0", "3.0.0", "2.8.2", // older than 3.5: stop by DELETE only
+		"", "x", "3", "3.5", "3.x.1", " 3.5.0", "3.5.0-SNAPSHOT", // missing or unparseable
+		"7.5.0-ccs", "7.4.0-ce", // Confluent Platform numbers, not Kafka's
 	} {
-		is.Equal(StopMethodFor(v), want)
+		err := checkStopSupported(v)
+		is.Equal(reason(err), "migrate.kafka_connect.stop_unsupported")
+		is.True(strings.Contains(err.Error(), "3.5 or later"))
+		is.True(strings.Contains(suggestion(err), "Nothing was created or stopped"))
 	}
 }
 
@@ -165,26 +176,70 @@ func TestRedactConfig_OnlyStrictReferencesSurvive(t *testing.T) {
 	}
 }
 
-// Invariant 3: a delete-style stop reached on a resume (the journal says
-// "delete"; this run has no way to read the offset after it) is refused before
-// the worker is asked anything, let alone told to delete the connector.
-func TestStopDebezium_DeleteNeedsTheTopicReader_OnResume(t *testing.T) {
-	var reqs atomic.Int32
+// versionWorker is an httptest Kafka Connect worker that answers GET / with
+// version and counts every other request.
+func versionWorker(t *testing.T, version string) (url string, others *atomic.Int32) {
+	t.Helper()
+	others = &atomic.Int32{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		reqs.Add(1)
+		if r.Method == http.MethodGet && r.URL.Path == "/" {
+			_, _ = fmt.Fprintf(w, `{"version":%q}`, version)
+			return
+		}
+		others.Add(1)
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
-	defer srv.Close()
-	cl, err := connectrest.New(srv.URL, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Cleanup(srv.Close)
+	return srv.URL, others
+}
+
+// Invariant 3: Prepare refuses a worker older than Kafka 3.5, one whose
+// version cannot be compared, and one it cannot reach, before it connects to
+// Postgres (the URL here has nothing listening) or asks the worker anything
+// else.
+func TestPrepare_RefusesAWorkerThatCannotStop(t *testing.T) {
 	is := is.New(t)
-	j := &Journal{Pipeline: "p", Step: StepStopping, Debezium: JournalDebezium{Connector: "c", StopMethod: stopMethodDelete}}
-	p := &Prepared{Journal: j, params: Params{Pipeline: "p", Connector: "c", JournalDir: t.TempDir()}}
-	_, err = p.stopDebezium(context.Background(), DebeziumParams{Connect: cl, StopConnector: true})
-	is.Equal(reason(err), "migrate.kafka_connect.offsets_unreachable")
-	is.True(strings.Contains(err.Error(), "deleting"))
-	is.Equal(reqs.Load(), int32(0))
-	is.Equal(j.Step, StepStopping)
+	for _, v := range []string{"3.4.1", "", "7.5.0-ccs"} {
+		u, others := versionWorker(t, v)
+		_, err := Prepare(context.Background(), Params{Pipeline: "p", Connector: "c", ConduitSlot: "cdc", DebeziumSlot: "dbz", ConnectURL: u, PGURL: "postgres://127.0.0.1:1/x", JournalDir: t.TempDir()})
+		if v == "" {
+			is.Equal(reason(err), "migrate.kafka_connect.offsets_unreachable") // no version in the answer
+		} else {
+			is.Equal(reason(err), "migrate.kafka_connect.stop_unsupported")
+		}
+		is.Equal(others.Load(), int32(0))
+	}
+	_, err := Prepare(context.Background(), Params{Pipeline: "p", Connector: "c", ConduitSlot: "cdc", DebeziumSlot: "dbz", PGURL: "postgres://127.0.0.1:1/x", JournalDir: t.TempDir()})
+	is.Equal(reason(err), "migrate.kafka_connect.offsets_unreachable") // no --connect-url
+	// A 3.5+ worker passes the gate and Prepare goes on to Postgres.
+	u, _ := versionWorker(t, "3.5.0")
+	_, err = Prepare(context.Background(), Params{Pipeline: "p", Connector: "c", ConduitSlot: "cdc", DebeziumSlot: "dbz", ConnectURL: u, PGURL: "postgres://127.0.0.1:1/x", JournalDir: t.TempDir()})
+	is.Equal(reason(err), "migrate.kafka_connect.postgres_unreachable")
+}
+
+// Invariant 3: a worker that cannot stop a connector and keep it is refused
+// again at the stop (it can have been replaced since Prepare), and a journal
+// from an earlier build that records "delete" is never acted on. Neither asks
+// the worker for anything but its version.
+func TestStopDebezium_RefusesAJournalledDelete(t *testing.T) {
+	is := is.New(t)
+	for _, tc := range []struct {
+		version, method string
+		step            Step
+	}{
+		{"4.0.0", "delete", StepStopping},
+		{"4.0.0", "", StepStopping},
+		{"3.4.1", "", StepConfigSaved},
+		{"3.4.1", stopMethodStop, StepStopping},
+	} {
+		u, others := versionWorker(t, tc.version)
+		cl, err := connectrest.New(u, nil)
+		is.NoErr(err)
+		j := &Journal{Pipeline: "p", Step: tc.step, Debezium: JournalDebezium{Connector: "c", StopMethod: tc.method}}
+		p := &Prepared{Journal: j, params: Params{Pipeline: "p", Connector: "c", JournalDir: t.TempDir()}}
+		_, err = p.stopDebezium(context.Background(), DebeziumParams{Connect: cl, StopConnector: true})
+		is.Equal(reason(err), "migrate.kafka_connect.stop_unsupported")
+		is.Equal(others.Load(), int32(0))
+		is.Equal(j.Step, tc.step)
+	}
 }

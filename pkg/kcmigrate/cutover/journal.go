@@ -91,8 +91,8 @@ type JournalPostgres struct {
 }
 
 // JournalDebezium names the connector and its slot, and what the cutover
-// observed of it. StopMethod is "stop" (Kafka 3.5+) or "delete", recorded at
-// stopping. FlushAtWait is Debezium's slot's confirmed_flush_lsn when the wait
+// observed of it. StopMethod is "stop" (PUT /stop, Kafka 3.5+), recorded at
+// stopping; any other value is refused. FlushAtWait is Debezium's slot's confirmed_flush_lsn when the wait
 // ended (the identity proof, at least C). Config is the connector's config as
 // saved before the stop, secrets redacted. Stop is what was observed once it
 // had stopped.

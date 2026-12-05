@@ -19,6 +19,8 @@ package cutover
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -89,7 +91,7 @@ func newEnv(t *testing.T) *env {
 	}
 	lc, _ := pglogrepl.ParseLSN(wal)
 	e.p = Params{
-		Pipeline: "orders-" + e.id, Connector: "inventory", PGURL: url, JournalDir: e.dir,
+		Pipeline: "orders-" + e.id, Connector: "inventory", PGURL: url, JournalDir: e.dir, ConnectURL: connectWorker(t),
 		DebeziumSlot: dbz, DebeziumPlugin: "pgoutput", DebeziumPublication: e.id + "_dbzpub",
 		ConduitSlot: e.id + "_cdc", ConduitPublication: e.id + "_pub",
 		Tables:    []Table{{"public", e.id + "_orders"}, {"public", e.id + "_cust"}},
@@ -97,6 +99,21 @@ func newEnv(t *testing.T) *env {
 	}
 	t.Cleanup(func() { e.cleanup() })
 	return e
+}
+
+// connectWorker is a stand-in Kafka Connect 4.0.0 worker for the Postgres-only
+// suite: Prepare reads the worker's version and nothing else.
+func connectWorker(t *testing.T) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/" {
+			_, _ = w.Write([]byte(`{"version":"4.0.0"}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
 }
 
 func (e *env) mustExec(sql string, args ...any) {

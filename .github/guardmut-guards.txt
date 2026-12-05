@@ -30,7 +30,6 @@ cutover-connector-config-unchanged
 cutover-connector-name-one-segment
 cutover-debezium-publication-unchanged
 cutover-debezium-task-not-restarted
-cutover-delete-needs-offset-reader
 cutover-identity-recheck
 cutover-list-set-without-pattern
 cutover-no-two-writers
@@ -43,6 +42,8 @@ cutover-redact-unless-reference
 cutover-refuse-partitioned
 cutover-slot-must-be-at-c
 cutover-slot-needs-journal
+cutover-stop-method-is-stop
+cutover-stop-supported
 cutover-wait-passes-c
 dlq-engine-fatal-code-degrades
 engine-fatal-code-classified

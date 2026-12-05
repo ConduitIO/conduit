@@ -16,7 +16,8 @@
 // migrate kafka-connect --cutover`: the calls that stop a Debezium connector
 // and observe that it has stopped.
 //
-// It reads, stops and deletes; it never creates, updates, resumes or patches a
+// It reads, stops and deletes (the cutover only stops: it refuses a worker
+// older than Kafka 3.5, whose only stop is a delete); it never creates, updates, resumes or patches a
 // connector. Putting Debezium back is the operator's runbook, gated by
 // --check-rollback, so this client has no verb for it.
 //
@@ -255,8 +256,9 @@ func (c *Client) Stop(ctx context.Context, name string) error {
 	}
 }
 
-// Delete sends DELETE /connectors/<name>, the stop of a worker older than Kafka
-// 3.5. A connector that is already gone counts as deleted.
+// Delete sends DELETE /connectors/<name>. A connector that is already gone
+// counts as deleted. The cutover never deletes a connector: a worker that
+// cannot stop one with PUT /stop is refused. Tests use it to clean up.
 func (c *Client) Delete(ctx context.Context, name string) error {
 	code, _, err := c.do(ctx, http.MethodDelete, name, "")
 	if err != nil {
@@ -270,10 +272,10 @@ func (c *Client) Delete(ctx context.Context, name string) error {
 	}
 }
 
-// WaitStopped polls until the connector is STOPPED and has no task (or, after
-// a delete, until the worker no longer knows it). A connector that is RUNNING
-// again, or still has a task after the timeout, is an error.
-func (c *Client) WaitStopped(ctx context.Context, name string, deleted bool, timeout, every time.Duration) error {
+// WaitStopped polls until the connector is STOPPED and has no task. A
+// connector that is RUNNING again, gone, or still has a task after the
+// timeout, is an error.
+func (c *Client) WaitStopped(ctx context.Context, name string, timeout, every time.Duration) error {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	for {
@@ -281,9 +283,7 @@ func (c *Client) WaitStopped(ctx context.Context, name string, deleted bool, tim
 		switch {
 		case err != nil && ctx.Err() == nil:
 			return err
-		case err == nil && deleted && !found:
-			return nil
-		case err == nil && !deleted && found && st.State == "STOPPED" && len(st.Tasks) == 0:
+		case err == nil && found && st.State == "STOPPED" && len(st.Tasks) == 0:
 			return nil
 		}
 		select {

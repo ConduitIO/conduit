@@ -325,11 +325,24 @@ and only the filters are checked.
 
 What remains after the last check:
 
-- On a worker older than Kafka 3.5 the connector is stopped by DELETE, and a
-  deleted connector has no config to read: the check before the DELETE is its
-  last. A config PUT between that check and the DELETE request (one REST
-  round trip) is not seen. Open for DeVaris's decision on #3591: keep the
-  delete path with this window, or refuse it before anything is stopped.
+- **Closed by refusal: workers older than Kafka 3.5.** Such a worker can only
+  stop a connector by `DELETE`, and a deleted connector has no config to
+  read, so a config PUT between the last check and the `DELETE` would not be
+  seen. The cutover therefore requires Kafka Connect 3.5 or later
+  (`PUT /connectors/{name}/stop`, KIP-875). `Prepare` reads the worker's
+  version (`GET /`, `version`) before it connects to Postgres, and the stop
+  step reads it again before the connector is touched. A version older than
+  3.5, a missing one, or one that is not a plain Apache Kafka `x.y.z` (a
+  vendor suffix such as Confluent Platform's `7.5.0-ccs`, a snapshot) is
+  refused with `migrate.kafka_connect.stop_unsupported`. A journal that
+  records any stop method other than `stop` is refused the same way. There
+  is no opt-in. Confluent Platform's version-to-Kafka mapping (see the
+  `--check-rollback` notes) is used for diagnosis only; it has not been
+  verified against a real Confluent worker, so a Confluent worker is refused
+  until it is. The cutover has no `DELETE` stop and no `--offsets-from topic`
+  read of the final offset. Where this document still describes the `delete`
+  stop method, an older worker, or re-creating a deleted connector, that path
+  is superseded by this refusal (#3591, round 8).
 - The walsender is compared by pid. A restarted task that gets the same pid
   as the recorded walsender (the OS reused it within the cutover) is not seen.
 - A config changed and changed back between the check before the stop and the

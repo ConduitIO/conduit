@@ -29,7 +29,6 @@ import (
 	"github.com/conduitio/conduit-connector-postgres/source/dbzoffset"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/kcmigrate/connectrest"
-	"github.com/conduitio/conduit/pkg/kcmigrate/offsets"
 	"github.com/goccy/go-json"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -204,6 +203,8 @@ func newRecheckFixture(t *testing.T, step Step, status string) *recheckFixture {
 				tasks = `[]`
 			}
 			_, _ = fmt.Fprintf(w, `{"name":"c","connector":{"state":%q},"tasks":%s}`, f.status, tasks)
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/offsets"):
+			_, _ = w.Write([]byte(`{"offsets":[{"partition":{"server":"c"},"offset":{"lsn_proc":512,"lsn_commit":512,"lsn":512,"txId":7,"ts_usec":1760000000000000}}]}`))
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/config"):
 			f.mu.Lock()
 			defer f.mu.Unlock()
@@ -240,9 +241,6 @@ func newRecheckFixture(t *testing.T, step Step, status string) *recheckFixture {
 	}
 	f.d = DebeziumParams{
 		Connect: cl, StopConnector: true, Poll: 1,
-		ReadFinalOffset: func(context.Context) (offsets.Found, error) {
-			return offsets.Found{Offset: []byte(`{"lsn_proc":512,"lsn_commit":512,"lsn":512,"txId":7,"ts_usec":1760000000000000}`)}, nil
-		},
 	}
 	return f
 }
@@ -328,18 +326,6 @@ func TestRecheckCaptured_RunningUnchanged(t *testing.T) {
 	// A stopped connector has no walsender, and none is compared.
 	f.cat.activePID = nil
 	is.NoErr(f.p.recheckCaptured(context.Background(), f.d, true, false))
-}
-
-// After a DELETE (Kafka before 3.5) the connector has no config to read; the
-// check before the DELETE was its last.
-func TestRecheckCaptured_AfterDeleteReadsNoConfig(t *testing.T) {
-	is := is.New(t)
-	f := newRecheckFixture(t, StepStopping, stateStopped)
-	f.p.Journal.Debezium.StopMethod = stopMethodDelete
-	f.setConfig("table.include.list", `public\.a`) // never read
-	is.NoErr(f.p.recheckCaptured(context.Background(), f.d, true, false))
-	f.p.Journal.Debezium.StopMethod = stopMethodStop
-	is.Equal(reason(f.p.recheckCaptured(context.Background(), f.d, true, false)), reasonConnectorChanged)
 }
 
 func TestChangedConfigKeys(t *testing.T) {

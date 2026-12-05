@@ -33,12 +33,13 @@ import (
 	"github.com/jackc/pglogrepl"
 )
 
-// Connector states and stop methods.
+// Connector states and the stop method. The only stop method is "stop"
+// (PUT /connectors/{name}/stop): a worker that cannot stop a connector and
+// keep it is refused (checkStopSupported).
 const (
-	stateRunning     = "RUNNING"
-	stateStopped     = "STOPPED"
-	stopMethodStop   = "stop"
-	stopMethodDelete = "delete"
+	stateRunning   = "RUNNING"
+	stateStopped   = "STOPPED"
+	stopMethodStop = "stop"
 )
 
 // Defaults of the Debezium-side steps.
@@ -61,10 +62,6 @@ type DebeziumParams struct {
 	// WaitTimeout bounds the wait for Debezium to pass C (--cutover-wait-timeout)
 	// and StopTimeout the wait for the stop to finish. Poll is the polling interval.
 	WaitTimeout, StopTimeout, Poll time.Duration
-	// ReadFinalOffset reads Debezium's offset after the stop. nil means REST,
-	// which a worker older than Kafka 3.5 cannot serve after a delete: the
-	// command passes the offsets-topic reader there.
-	ReadFinalOffset func(context.Context) (offsets.Found, error)
 	// ValidateConfig re-checks Debezium's settings on the config saved at
 	// config_saved, before the stop. The command passes the preflight; nil
 	// means no further check.
@@ -97,18 +94,49 @@ type Observed struct {
 	Warnings []string
 }
 
-// StopMethodFor returns how a worker of the given Kafka version stops a
-// connector: "stop" (PUT /stop) from Kafka 3.5, "delete" before.
-func StopMethodFor(kafkaVersion string) string {
-	parts := strings.SplitN(kafkaVersion, ".", 3)
-	if len(parts) >= 2 {
-		maj, err1 := strconv.Atoi(parts[0])
-		minor, err2 := strconv.Atoi(parts[1])
-		if err1 == nil && err2 == nil && (maj > 3 || (maj == 3 && minor >= 5)) {
-			return stopMethodStop
-		}
+// minStopVersion is the first Kafka version whose Connect REST API can stop a
+// connector and keep it (PUT /connectors/{name}/stop, KIP-875).
+const minStopMajor, minStopMinor = 3, 5
+
+// apacheVersion is a plain Apache Kafka version, as GET / reports it. Anything
+// else (a vendor suffix such as Confluent Platform's "7.5.0-ccs", whose
+// numbers are not Kafka's, a snapshot, an empty answer) is not compared.
+var apacheVersion = regexp.MustCompile(`^(\d+)\.(\d+)\.(\d+)$`)
+
+// checkStopSupported refuses a worker that cannot stop a connector and keep
+// it. Pure.
+//
+// Before Kafka 3.5 the only stop is DELETE /connectors/{name}. A deleted
+// connector has no config to read, so the check after the stop cannot compare
+// it, and a config PUT between the check before the stop and the DELETE would
+// go unseen: Debezium would have captured with another config, and the rows it
+// skipped would be in neither Kafka nor Conduit's stream (round 8 on #3591).
+// So such a worker is refused, before anything is created or stopped.
+func checkStopSupported(kafkaVersion string) error {
+	m := apacheVersion.FindStringSubmatch(kafkaVersion)
+	ok := false
+	if m != nil {
+		maj, err1 := strconv.Atoi(m[1])
+		minor, err2 := strconv.Atoi(m[2])
+		ok = err1 == nil && err2 == nil && (maj > minStopMajor || (maj == minStopMajor && minor >= minStopMinor))
 	}
-	return stopMethodDelete
+	// Invariant 3: a worker that can only stop by DELETE leaves a window in
+	// which a config change is not seen; refused, never run.
+	// guard: cutover-stop-supported tests=^TestCheckStopSupported$
+	if !ok {
+		why := fmt.Sprintf("the Kafka Connect worker reports version %q", kafkaVersion)
+		if m != nil {
+			why += ", older than 3.5"
+		} else {
+			why += ", which is not a plain Apache Kafka version this command can compare"
+		}
+		ce := conduiterr.New(kcmigrate.CodeStopUnsupported, why+
+			": a safe cutover needs Kafka Connect 3.5 or later, which can stop a connector and keep its config (PUT /connectors/{name}/stop). "+
+			"An older worker can only delete the connector, and then a config change made just before the delete cannot be detected, so rows Debezium skipped could be lost")
+		ce.Suggestion = "Nothing was created or stopped. Upgrade the Kafka Connect worker to Apache Kafka 3.5 or later (a vendor build must report the Apache version), then run the cutover"
+		return ce
+	}
+	return nil
 }
 
 // Continue runs the steps after slot_created up to stopped: waiting, config_saved
@@ -388,39 +416,34 @@ func (p *Prepared) saveConfig(ctx context.Context, d DebeziumParams) error {
 // stop method is journalled before the call.
 func (p *Prepared) stopDebezium(ctx context.Context, d DebeziumParams) (*Observed, error) {
 	pp, j := p.params, p.Journal
+	// Prepare refused a worker that cannot stop a connector and keep it. The
+	// worker is asked again here, on every path to the stop (it can have been
+	// replaced since), before the connector is touched.
+	v, err := d.Connect.Version(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkStopSupported(v); err != nil {
+		return nil, err
+	}
 	if j.Step == StepConfigSaved {
-		v, err := d.Connect.Version(ctx)
-		if err != nil {
-			return nil, err
-		}
-		method := StopMethodFor(v)
-		if method == stopMethodDelete && d.ReadFinalOffset == nil {
-			// Before the delete, not after: a deleted connector's offsets are not
-			// served over REST, so the topic reader must exist first.
-			return nil, deleteNeedsTopicReader(v)
-		}
-		j.Debezium.StopMethod = method
+		j.Debezium.StopMethod = stopMethodStop
 		j.Step = StepStopping
 		if err := j.Write(pp.JournalDir); err != nil {
 			return nil, err
 		}
 	}
-	deleted := j.Debezium.StopMethod == stopMethodDelete
-	// Invariant 3: the check above runs once, on the config_saved transition. A
-	// run resumed at stopping, or one whose flags changed since the journal
-	// recorded "delete", reaches the Delete without it, and a deleted
-	// connector's final offset is not served over REST: the connector would be
-	// gone and the offset unreadable. So it is repeated here, on every path, before
-	// the connector is touched.
-	// guard: cutover-delete-needs-offset-reader tests=^TestStopDebezium_DeleteNeedsTheTopicReader_OnResume$
-	if deleted && d.ReadFinalOffset == nil {
-		return nil, deleteNeedsTopicReader("")
+	// Invariant 3: a journal from an earlier build may record "delete", a stop
+	// after which the connector's config cannot be checked. Never issued.
+	// guard: cutover-stop-method-is-stop tests=^TestStopDebezium_RefusesAJournalledDelete$
+	if j.Debezium.StopMethod != stopMethodStop {
+		return nil, checkStopSupportedJournal(pp, j.Debezium.StopMethod)
 	}
 	st, found, err := d.Connect.Status(ctx, pp.Connector)
 	if err != nil {
 		return nil, err
 	}
-	alreadyStopped := (deleted && !found) || (found && st.State == stateStopped && len(st.Tasks) == 0)
+	alreadyStopped := found && st.State == stateStopped && len(st.Tasks) == 0
 	if !alreadyStopped {
 		// Invariant 3: Debezium follows its publication while it runs, and
 		// Prepare checked it before C. A change since then is refused while
@@ -430,14 +453,14 @@ func (p *Prepared) stopDebezium(ctx context.Context, d DebeziumParams) (*Observe
 		if err := p.recheckCaptured(ctx, d, false, found && st.State == stateRunning); err != nil {
 			return nil, err
 		}
-		if err := p.issueStop(ctx, d, deleted, found && st.State == stateStopped); err != nil {
+		if err := p.issueStop(ctx, d, found && st.State == stateStopped); err != nil {
 			return nil, err
 		}
 	}
 	return p.observeStopped(ctx, d)
 }
 
-// testHookAfterStopIssued runs right after the stop or delete request
+// testHookAfterStopIssued runs right after the stop request
 // returns, before the cutover waits for the connector to stop. Set only by
 // tests.
 var testHookAfterStopIssued func()
@@ -510,18 +533,16 @@ func (p *Prepared) recheckCaptured(ctx context.Context, d DebeziumParams, stoppe
 // table.ignore.builtin) is a subset, and other keys change what is captured
 // as well (column lists, snapshot.mode, skipped.operations, transforms).
 //
-// A connector stopped by DELETE (Kafka before 3.5) has no config to read
-// after the stop: the check before the DELETE is its last.
+// Kafka Connect serves a STOPPED connector's config, so the check after the
+// stop reads it too; a worker that could only DELETE the connector is refused
+// at Prepare (checkStopSupported).
 func (p *Prepared) checkConnectorUnchanged(ctx context.Context, d DebeziumParams, stopped, running bool, slot *SlotRow) error {
 	pp, j := p.params, p.Journal
-	var changed []string
-	if !stopped || j.Debezium.StopMethod != stopMethodDelete {
-		live, err := d.Connect.Config(ctx, pp.Connector)
-		if err != nil {
-			return err
-		}
-		changed = changedConfigKeys(j.Debezium.Config.Config, live)
+	live, err := d.Connect.Config(ctx, pp.Connector)
+	if err != nil {
+		return err
 	}
+	changed := changedConfigKeys(j.Debezium.Config.Config, live)
 	var livePID *int32
 	if slot.Active {
 		livePID = slot.ActivePID
@@ -657,22 +678,21 @@ func capturedChanged(stopped bool, cause error) error {
 	return ce
 }
 
-// deleteNeedsTopicReader is the refusal for a delete-style stop without a way
-// to read the final offset. Nothing has been stopped when it is returned.
-func deleteNeedsTopicReader(kafkaVersion string) error {
-	why := "this connector is stopped by deleting it (the worker is older than Kafka 3.5), and a deleted connector's offsets are not served over REST"
-	if kafkaVersion != "" {
-		why = fmt.Sprintf("the worker is Kafka %s, which stops a connector by deleting it, and a deleted connector's offsets are not served over REST", kafkaVersion)
-	}
-	ce := conduiterr.New(kcmigrate.CodeOffsetsUnreachable, why)
-	ce.Suggestion = "pass --offsets-from topic (with --bootstrap-servers) so the final offset can be read after the delete. Nothing was stopped"
+// checkStopSupportedJournal is the refusal for a journal whose stop method is
+// not "stop". Nothing is stopped when it is returned.
+func checkStopSupportedJournal(pp Params, method string) error {
+	ce := conduiterr.New(kcmigrate.CodeStopUnsupported, fmt.Sprintf(
+		"the cutover journal %s/%s.cutover.json records the stop method %q; only \"stop\" (PUT /connectors/{name}/stop, Kafka Connect 3.5+) is safe: "+
+			"after a delete the connector's config cannot be checked", pp.JournalDir, pp.Pipeline, method))
+	ce.Suggestion = "Nothing was stopped by this run. If Debezium is still running, start the cutover over (the manual reset, \"Going back to Debezium\") on a Kafka Connect 3.5+ worker. " +
+		"If it was deleted, go back to Debezium with the manual runbook (`--check-rollback` first)"
 	return ce
 }
 
 // issueStop stops the connector and waits until it has. A connector that is
 // STOPPED but still has a task is finishing: it is waited for, not stopped
 // again. A RUNNING one is stopped only on request (--stop-connector).
-func (p *Prepared) issueStop(ctx context.Context, d DebeziumParams, deleted, finishing bool) error {
+func (p *Prepared) issueStop(ctx context.Context, d DebeziumParams, finishing bool) error {
 	pp := p.params
 	if !finishing && !d.StopConnector {
 		return connectorRunning(pp.Connector, "is running, and --stop-connector was not given")
@@ -681,33 +701,21 @@ func (p *Prepared) issueStop(ctx context.Context, d DebeziumParams, deleted, fin
 		return err
 	}
 	if !finishing {
-		var err error
-		if deleted {
-			err = d.Connect.Delete(ctx, pp.Connector)
-		} else {
-			err = d.Connect.Stop(ctx, pp.Connector)
-		}
-		if err != nil {
+		if err := d.Connect.Stop(ctx, pp.Connector); err != nil {
 			return err
 		}
 		if testHookAfterStopIssued != nil {
 			testHookAfterStopIssued()
 		}
 	}
-	return d.Connect.WaitStopped(ctx, pp.Connector, deleted, d.StopTimeout, d.Poll)
+	return d.Connect.WaitStopped(ctx, pp.Connector, d.StopTimeout, d.Poll)
 }
 
 // observeStopped reads the final offset and Debezium's slot once the connector
 // has stopped, checks the identity again, and journals stopped.
 func (p *Prepared) observeStopped(ctx context.Context, d DebeziumParams) (*Observed, error) {
 	pp, j := p.params, p.Journal
-	var found offsets.Found
-	var err error
-	if d.ReadFinalOffset != nil {
-		found, err = d.ReadFinalOffset(ctx)
-	} else {
-		found, err = offsets.ReadREST(ctx, nil, d.Connect.URL(), pp.Connector, d.Server)
-	}
+	found, err := offsets.ReadREST(ctx, nil, d.Connect.URL(), pp.Connector, d.Server)
 	if err != nil {
 		return nil, err
 	}
