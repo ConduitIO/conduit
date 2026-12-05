@@ -32,6 +32,7 @@ import (
 	"github.com/conduitio/conduit/pkg/kcmigrate/offsets"
 	"github.com/goccy/go-json"
 	"github.com/jackc/pglogrepl"
+	"github.com/jackc/pgx/v5"
 )
 
 // Connector states and the stop method. The only stop method is "stop"
@@ -474,25 +475,246 @@ func (p *Prepared) stopDebezium(ctx context.Context, d DebeziumParams) (*Observe
 	if err := j.Write(pp.JournalDir); err != nil {
 		return nil, err
 	}
+	w, err := p.newStopWatch(ctx)
+	if err != nil {
+		return nil, err
+	}
 	if err := d.Connect.Stop(ctx, pp.Connector); err != nil {
 		return nil, err
 	}
 	if testHookAfterStopIssued != nil {
 		testHookAfterStopIssued()
 	}
-	if err := d.Connect.WaitStopped(ctx, pp.Connector, d.StopTimeout, d.Poll); err != nil {
+	if err := p.waitOwnStop(ctx, d, w); err != nil {
 		return nil, err
 	}
 	// This run sent PUT /stop and has now seen the connector STOPPED with no
-	// task. That is held in this call only, never journalled: a run killed
-	// from here on leaves a stop that no later run can prove was this one.
+	// task, its slot with no walsender, and nothing in between that only a
+	// resume or another task does. That is held in this call only, never
+	// journalled: a run killed from here on leaves a stop that no later run
+	// can prove was this one.
 	if st, found, err = d.Connect.Status(ctx, pp.Connector); err != nil {
 		return nil, err
 	}
 	if _, err := decideStopAction(pp, st, found, true, true); err != nil {
 		return nil, err
 	}
-	return p.observeStopped(ctx, d)
+	return p.observeStopped(ctx, d, w)
+}
+
+// stopPollMax caps the poll of the cutover's own stop wait, whatever
+// DebeziumParams.Poll is. Each poll is one REST GET and one read of
+// pg_replication_slots. What the wait cannot see is a sequence that starts
+// and ends between two polls (design doc, "Accepted residual ... during this
+// run's own stop wait").
+const stopPollMax = 100 * time.Millisecond
+
+// stopPhase is how far the cutover's own stop has been seen to go.
+type stopPhase int
+
+const (
+	// phaseRequested: PUT /stop returned and no poll has seen the connector
+	// leave RUNNING yet.
+	phaseRequested stopPhase = iota
+	// phaseStopping: a poll saw it STOPPED; its task may still be RUNNING.
+	phaseStopping
+	// phaseStopped: a poll saw it STOPPED with no task.
+	phaseStopped
+)
+
+// stopWatch is what the cutover's own stop wait has seen since PUT /stop.
+//
+// Kafka Connect 4.0.0 with Debezium 3.2.4.Final, PG 16 (round 11 on #3591,
+// status and slot read every 3 ms, 5 runs) goes through exactly this, in this
+// order: RUNNING with its task RUNNING and the slot held by the walsender the
+// check before the stop compared, until 8 to 14 ms after PUT /stop returns;
+// then STOPPED with the task still RUNNING and the same walsender; the slot
+// released (no walsender) 630 to 840 ms later; STOPPED with no task 9 to 14 ms
+// after that. Nothing else is our own stop, so nothing else is accepted:
+//
+//   - the connector gone, or in any state but RUNNING (before it was seen
+//     STOPPED) or STOPPED: PAUSED, UNASSIGNED, FAILED, RESTARTING;
+//   - the connector in any state but STOPPED once a poll saw it STOPPED: a
+//     resume;
+//   - a task in any state but RUNNING, or a task once a poll saw none;
+//   - Debezium's slot held by any walsender but the one the check before the
+//     stop compared, or by any walsender once a poll saw it released: every
+//     task a resume or a config change starts opens a new walsender;
+//   - the slot released while the connector is still RUNNING: its task is
+//     being restarted;
+//   - the slot's confirmed_flush_lsn behind its value at PUT /stop, or moved
+//     once a poll saw the slot released: only a walsender moves it.
+type stopWatch struct {
+	// walsender is the pid the check before the stop compared, Prepare's.
+	walsender int32
+	// flushAtPut is the slot's confirmed_flush_lsn right before PUT /stop.
+	flushAtPut pglogrepl.LSN
+	phase      stopPhase
+	// released is the slot's confirmed_flush_lsn at the first poll that saw
+	// it with no walsender, nil before.
+	released *pglogrepl.LSN
+}
+
+// newStopWatch starts the watch of this run's own stop, right before PUT
+// /stop: the walsender the check before the stop compared, and the slot's
+// flush position now, which the stop wait never lets it fall behind (a slot
+// dropped and recreated under the same name).
+func (p *Prepared) newStopWatch(ctx context.Context) (*stopWatch, error) {
+	pp := p.params
+	slot, err := ReadSlot(ctx, p.querier(), p.Server.VersionNum, pp.DebeziumSlot)
+	if err != nil {
+		return nil, err
+	}
+	if slot == nil || slot.Lost() || slot.ConfirmedFlush == nil {
+		return nil, identityMismatch(fmt.Sprintf("Debezium's slot %q is missing or lost before the stop", pp.DebeziumSlot))
+	}
+	return &stopWatch{walsender: p.Journal.Debezium.WalsenderPID, flushAtPut: *slot.ConfirmedFlush}, nil
+}
+
+// next takes one poll's status and slot, and reports whether the stop is
+// complete: STOPPED with no task, and the slot released. It refuses whatever
+// only someone else's action explains (stopWatch). Not pure: it advances w.
+func (w *stopWatch) next(pp Params, st connectrest.Status, found bool, slot *SlotRow) (bool, error) {
+	if err := w.nextConnector(pp, st, found); err != nil {
+		return false, err
+	}
+	if err := w.nextSlot(pp, slot); err != nil {
+		return false, err
+	}
+	return w.phase == phaseStopped && w.released != nil, nil
+}
+
+// nextConnector is next for the connector's status; it advances w.phase.
+func (w *stopWatch) nextConnector(pp Params, st connectrest.Status, found bool) error {
+	// Invariant 3: a connector gone during the stop cannot be checked.
+	// guard: cutover-stop-wait-gone tests=^TestStopWatch$
+	if !found {
+		return uncheckedAfterStop(pp, "is gone (the worker does not know it) while this run waited for its own stop")
+	}
+	// Invariant 3: once seen STOPPED, a connector in any other state was
+	// resumed or changed by someone, and ran a task the cutover did not check
+	// (round 11 on #3591: a resume, a narrower config, the saved config back
+	// and a manual stop inside this wait lost a row).
+	// guard: cutover-stop-wait-no-resume tests=^TestStopWatch$
+	if w.phase != phaseRequested && st.State != stateStopped {
+		return uncheckedAfterStop(pp, fmt.Sprintf("is %s after this run saw it STOPPED, so someone resumed or changed it", st.State))
+	}
+	// Invariant 3: before it is seen STOPPED, only RUNNING with every task
+	// RUNNING is our own stop not yet visible.
+	// guard: cutover-stop-wait-states tests=^TestStopWatch$
+	if w.phase == phaseRequested && st.State != stateStopped && (st.State != stateRunning || !allTasksRunning(st.Tasks)) {
+		return uncheckedAfterStop(pp, fmt.Sprintf("is %s (tasks: %s) while this run waited for its own stop", st.State, taskStates(st.Tasks)))
+	}
+	// Invariant 3: a task once a poll saw none is a task someone started.
+	// guard: cutover-stop-wait-no-task-again tests=^TestStopWatch$
+	if w.phase == phaseStopped && len(st.Tasks) > 0 {
+		return uncheckedAfterStop(pp, fmt.Sprintf("has a task again (tasks: %s) after this run saw it STOPPED with none", taskStates(st.Tasks)))
+	}
+	// Invariant 3: while STOPPED, only the old task winding down is ours,
+	// and it is RUNNING until it is gone.
+	// guard: cutover-stop-wait-task-states tests=^TestStopWatch$
+	if st.State == stateStopped && !allTasksRunning(st.Tasks) && len(st.Tasks) > 0 {
+		return uncheckedAfterStop(pp, fmt.Sprintf("is STOPPED with a task that is not RUNNING (tasks: %s) while this run waited for its own stop", taskStates(st.Tasks)))
+	}
+	if st.State == stateStopped && w.phase == phaseRequested {
+		w.phase = phaseStopping
+	}
+	if st.State == stateStopped && len(st.Tasks) == 0 {
+		w.phase = phaseStopped
+	}
+	return nil
+}
+
+// nextSlot is next for Debezium's slot; it records the release.
+func (w *stopWatch) nextSlot(pp Params, slot *SlotRow) error {
+	if slot == nil || slot.Lost() || slot.ConfirmedFlush == nil {
+		return identityMismatch(fmt.Sprintf("Debezium's slot %q is missing or lost while the cutover waited for its stop", pp.DebeziumSlot))
+	}
+	// Invariant 3: every task a resume or a config change starts opens a new
+	// walsender on Debezium's slot.
+	// guard: cutover-stop-wait-foreign-walsender tests=^TestStopWatch$
+	if slot.Active && (slot.ActivePID == nil || *slot.ActivePID != w.walsender) {
+		return uncheckedAfterStop(pp, fmt.Sprintf("has its slot %q streamed by %s while this run waited for its own stop, and the cutover checked walsender pid %d: another task ran",
+			pp.DebeziumSlot, pidText(slot.ActivePID), w.walsender))
+	}
+	// Invariant 3: a walsender on the slot after it was released is not the
+	// one that was stopped, whatever its pid.
+	// guard: cutover-stop-wait-walsender-back tests=^TestStopWatch$
+	if slot.Active && w.released != nil {
+		return uncheckedAfterStop(pp, fmt.Sprintf("has its slot %q streamed again by %s after this run saw it released: another task ran", pp.DebeziumSlot, pidText(slot.ActivePID)))
+	}
+	// Invariant 3: our own stop releases the slot only after the connector
+	// is STOPPED; released while RUNNING, its task is being restarted.
+	// guard: cutover-stop-wait-released-while-running tests=^TestStopWatch$
+	if !slot.Active && w.phase == phaseRequested {
+		return uncheckedAfterStop(pp, fmt.Sprintf("is RUNNING and its slot %q has no walsender while this run waited for its own stop: its task is being restarted", pp.DebeziumSlot))
+	}
+	// Invariant 3: confirmed_flush_lsn only moves forward on the same slot.
+	// guard: cutover-stop-wait-flush-not-behind tests=^TestStopWatch$
+	if *slot.ConfirmedFlush < w.flushAtPut {
+		return identityMismatch(fmt.Sprintf("Debezium's slot %q is at %s, behind %s where it was when the cutover stopped the connector: it is not the same slot", pp.DebeziumSlot, slot.ConfirmedFlush, w.flushAtPut))
+	}
+	// Invariant 3: only a walsender moves confirmed_flush_lsn. Once the
+	// slot is released, a move means a task streamed it between two polls.
+	// guard: cutover-stop-wait-flush-frozen tests=^TestStopWatch$
+	if !slot.Active && w.released != nil && *slot.ConfirmedFlush != *w.released {
+		return uncheckedAfterStop(pp, fmt.Sprintf("has its slot %q moved from %s to %s with no walsender seen, after this run saw it released: another task streamed it between two polls",
+			pp.DebeziumSlot, w.released, slot.ConfirmedFlush))
+	}
+	if !slot.Active && w.released == nil {
+		f := *slot.ConfirmedFlush
+		w.released = &f
+	}
+	return nil
+}
+
+func pidText(pid *int32) string {
+	if pid == nil {
+		return "a walsender with no pid"
+	}
+	return fmt.Sprintf("walsender pid %d", *pid)
+}
+
+// waitOwnStop polls the connector's status and Debezium's slot after this
+// run's PUT /stop, every min(Poll, stopPollMax), until the stop is complete
+// (stopWatch.next) or StopTimeout passes.
+func (p *Prepared) waitOwnStop(ctx context.Context, d DebeziumParams, w *stopWatch) error {
+	pp := p.params
+	every := min(d.Poll, stopPollMax)
+	deadline := time.Now().Add(d.StopTimeout)
+	for {
+		st, found, err := d.Connect.Status(ctx, pp.Connector)
+		if err != nil {
+			return err
+		}
+		slot, err := ReadSlot(ctx, p.querier(), p.Server.VersionNum, pp.DebeziumSlot)
+		if err != nil {
+			return err
+		}
+		done, err := w.next(pp, st, found, slot)
+		if err != nil || done {
+			return err
+		}
+		if time.Now().After(deadline) {
+			ce := conduiterr.New(kcmigrate.CodeStopTimeout, fmt.Sprintf("Kafka Connect did not finish stopping %q within %s (state %s, tasks: %s, slot %s)",
+				pp.Connector, d.StopTimeout, st.State, taskStates(st.Tasks), slotText(slot)))
+			ce.Suggestion = "Debezium may still be writing. Check the worker's log and pg_stat_activity, and never terminate Debezium's walsender from here. This run did not see the stop finish, " +
+				"so a re-run refuses the STOPPED connector with migrate.kafka_connect.connector_unchecked; follow that refusal's recovery (resume, reset, start over)"
+			return ce
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(every):
+		}
+	}
+}
+
+func slotText(s *SlotRow) string {
+	if s == nil || !s.Active {
+		return "released"
+	}
+	return "held by " + pidText(s.ActivePID)
 }
 
 // stopAction is what stopDebezium does with the connector it finds.
@@ -587,16 +809,34 @@ func taskStates(tasks []connectrest.Task) string {
 // is the recovery, with the names filled in: resume the connector, reset the
 // cutover, run it again from Prepare.
 func connectorUnchecked(pp Params, why string) error {
+	return uncheckedWith(pp, why, "Nothing was stopped by this run. ")
+}
+
+// uncheckedAfterStop is connectorUnchecked for what this run saw after its
+// own PUT /stop: the connector was asked to stop, and something else acted
+// on it or its slot before the stop was complete.
+func uncheckedAfterStop(pp Params, why string) error {
+	return uncheckedWith(pp, why, "This run asked the connector to stop (PUT /stop), and before the stop was complete it saw what only a resume, a config change or another task does. ")
+}
+
+func uncheckedWith(pp Params, why, lead string) error {
 	ce := conduiterr.New(kcmigrate.CodeConnectorUnchecked, fmt.Sprintf("Debezium connector %q %s", pp.Connector, why))
 	journal, _ := JournalPath(pp.JournalDir, pp.Pipeline)
-	ce.Suggestion = "Nothing was stopped by this run. Do not continue this cutover: its proof covers only a connector that kept running with the task it began with, until this run stopped it. " +
+	ce.Suggestion = lead + "Do not continue this cutover: its proof covers only a connector that kept running with the task it began with, until this run stopped it. " +
 		"Start it over: " +
 		fmt.Sprintf("(1) if the connector is STOPPED or PAUSED, resume it (PUT /connectors/%s/resume) and wait until it and its task are RUNNING; ", url.PathEscape(pp.Connector)) +
-		fmt.Sprintf("(2) reset the cutover (runbook \"Going back to Debezium\", reset before the stop): drop Conduit's slot and publication, never Debezium's (SELECT pg_drop_replication_slot('%s'); DROP PUBLICATION IF EXISTS %s;), and archive the journal %s; ", pp.ConduitSlot, pp.ConduitPublication, journal) +
+		fmt.Sprintf("(2) reset the cutover (runbook \"Going back to Debezium\", reset before the stop): drop Conduit's slot and publication, never Debezium's (SELECT pg_drop_replication_slot(%s); DROP PUBLICATION IF EXISTS %s;), and archive the journal %s; ",
+			sqlLiteral(pp.ConduitSlot), pgx.Identifier{pp.ConduitPublication}.Sanitize(), journal) +
 		"(3) run --cutover --stop-connector again: it starts from Prepare with a new consistent point, and the cutover stops the connector itself. " +
 		"Debezium resumes from its committed offset and delivers again what followed it (at-least-once)"
 	return ce
 }
+
+// sqlLiteral quotes s as an SQL string literal, for SQL printed for an
+// operator to paste. Postgres limits slot names to lower-case letters,
+// digits and underscores, so a real slot name never needs it; a name that
+// reached the error text anyway must not break the statement.
+func sqlLiteral(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
 
 // testHookAfterStopIssued runs right after the stop request
 // returns, before the cutover waits for the connector to stop. Set only by
@@ -839,9 +1079,12 @@ func checkStopSupportedJournal(pp Params, method string) error {
 	return ce
 }
 
-// observeStopped reads the final offset and Debezium's slot once the connector
-// has stopped, checks the identity again, and journals stopped.
-func (p *Prepared) observeStopped(ctx context.Context, d DebeziumParams) (*Observed, error) {
+// observeStopped reads the final offset once this run's own stop is
+// complete (w), checks the identity and what Debezium captured again, and
+// journals stopped. Right before the journal write it takes one more poll
+// through w: still STOPPED with no task, the slot still released and not
+// moved, so nothing ran between the end of the wait and the observation.
+func (p *Prepared) observeStopped(ctx context.Context, d DebeziumParams, w *stopWatch) (*Observed, error) {
 	pp, j := p.params, p.Journal
 	found, err := offsets.ReadREST(ctx, nil, d.Connect.URL(), pp.Connector, d.Server)
 	if err != nil {
@@ -853,40 +1096,33 @@ func (p *Prepared) observeStopped(ctx context.Context, d DebeziumParams) (*Obser
 		ce.Suggestion = "Debezium is stopped. Resume it with the manual runbook (`--check-rollback` first), or start Conduit from its slot with `--cutover --without-import`"
 		return nil, ce
 	}
-
-	// Debezium's walsender can outlive the stop by a moment; its last flush
-	// happens as it exits, so read the slot only once it is inactive.
-	var slot *SlotRow
-	deadline := time.Now().Add(d.StopTimeout)
-	for {
-		if slot, err = ReadSlot(ctx, p.querier(), p.Server.VersionNum, pp.DebeziumSlot); err != nil {
-			return nil, err
-		}
-		if slot == nil || !slot.Active {
-			break
-		}
-		if time.Now().After(deadline) {
-			ce := conduiterr.New(kcmigrate.CodeStopTimeout, fmt.Sprintf("Debezium's slot %q is still active after the connector stopped", pp.DebeziumSlot))
-			ce.Suggestion = "its walsender has not exited; check pg_stat_activity and never terminate it from here. This run did not finish the observation, " +
-				"so a re-run refuses the STOPPED connector with migrate.kafka_connect.connector_unchecked; follow that refusal's recovery (resume, reset, start over)"
-			return nil, ce
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(d.Poll):
-		}
-	}
-	obs, err := checkStopped(off.LSNCommit, slot, p.C)
-	if err != nil {
-		return nil, err
-	}
 	// Invariant 3: the state Debezium finished with. A change between the
 	// check before the stop and the walsender's exit is seen only here; one
 	// after the exit cannot change what Debezium captured, but cannot be
 	// told apart, so it is refused too.
 	// guard: cutover-recheck-after-stop tests=^TestObserveStopped_RechecksWhatDebeziumCaptured$
 	if err := p.recheckCaptured(ctx, d, true); err != nil {
+		return nil, err
+	}
+	st, present, err := d.Connect.Status(ctx, pp.Connector)
+	if err != nil {
+		return nil, err
+	}
+	slot, err := ReadSlot(ctx, p.querier(), p.Server.VersionNum, pp.DebeziumSlot)
+	if err != nil {
+		return nil, err
+	}
+	// Invariant 3: nothing ran between the end of the stop wait and the
+	// offset read: still stopped, the slot still released where it was.
+	// guard: cutover-observe-still-stopped tests=^TestObserveStopped_RefusesWhatRanAfterTheWait$
+	if done, err := w.next(pp, st, present, slot); err != nil || !done {
+		if err == nil {
+			err = uncheckedAfterStop(pp, "was not still stopped with its slot released when the final offset was read")
+		}
+		return nil, err
+	}
+	obs, err := checkStopped(off.LSNCommit, slot, p.C)
+	if err != nil {
 		return nil, err
 	}
 	obs.Offset = found.Offset

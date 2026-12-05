@@ -320,7 +320,8 @@ stop request, and again once Debezium's slot is inactive after the stop, before
 - the connector is stopped only by the cutover itself, right after that
   check passes, and a STOPPED connector is observed only by the run that
   sent `PUT /stop` and then saw it STOPPED with no task, in the same call,
-  without a restart. That is held in memory and never journalled. A
+  without a restart, a resume or another walsender on Debezium's slot in
+  between (the stop wait, below: round 11 on #3591). That is held in memory and never journalled. A
   connector found STOPPED at the start of a run is refused with
   `migrate.kafka_connect.connector_unchecked`, whether it was stopped by hand
   or by an earlier run of the cutover that was killed before it journalled
@@ -408,12 +409,78 @@ What remains after the last check:
   1.29 s (3 runs). So a change and change back issued within about one
   second before `PUT /stop`, with that timing, is accepted. This is not
   closed, and the cutover claims nothing beyond it.
-- **Accepted residual, for DeVaris: the same, during this run's own stop
-  wait.** Between `PUT /stop` and the poll that sees the connector STOPPED
-  with no task (every `Poll`, 200 ms by default), a resume, a change and
-  change back, and a stop by hand would all have to complete before the
-  connector reports STOPPED. The config compare after the stop catches any
-  change that is not changed back.
+- **Closed by refusal (round 11 on #3591): a resume, a change and change
+  back, and a stop by hand during this run's own stop wait.** The stop wait
+  used to be `connectrest.WaitStopped`, which ignored every state but STOPPED
+  with no task until `StopTimeout` (2 minutes by default) and polled every
+  `Poll`, whose production default is 1 s (an earlier version of this
+  document said 200 ms; that was the test suite's value). On the reviewer's
+  stack (PG 16, Kafka 4.0.0, Debezium 3.2.4.Final, no kill) an operator
+  resumed the connector right after `PUT /stop` returned, narrowed its
+  include list, wrote a marker row, put the saved config back and stopped it
+  by hand, 5.25 s after the PUT; `Continue` returned nil, and the marker
+  (C `0/1A94F28` < marker ≤ Lc `0/1A980A0`) was in neither Kafka nor
+  Conduit's slot. The cutover now has a stop wait of its own
+  (`stopWatch`). It polls the connector's status and Debezium's slot every
+  `min(Poll, 100 ms)` and accepts only what our own stop looks like. Measured
+  on the test stack (status and slot read every 3 ms, 5 runs): RUNNING with
+  its task RUNNING and the slot held by the walsender the check before the
+  stop compared, until 8 to 14 ms after `PUT /stop` returns; then STOPPED
+  with the task still RUNNING and the same walsender; the slot released 630
+  to 840 ms later; STOPPED with no task 9 to 14 ms after that. It refuses
+  with `connector_unchecked`, as soon as a poll sees it:
+  - the connector gone, or PAUSED, UNASSIGNED, FAILED, RESTARTING;
+  - any state but STOPPED once a poll saw it STOPPED (a resume);
+  - a task that is not RUNNING, or any task once a poll saw none;
+  - the slot held by a walsender other than the one the check before the
+    stop compared, or by any walsender once a poll saw it released: every
+    task a resume or a config change starts opens a new one;
+  - the slot released while the connector is still RUNNING (its task is
+    being restarted);
+  - the slot's `confirmed_flush_lsn` moved once a poll saw the slot
+    released: only a walsender moves it.
+
+  A slot behind its `confirmed_flush_lsn` at `PUT /stop` (read right before
+  it), missing or lost is `identity_mismatch`. After the wait, the final
+  offset is read and what Debezium captured is checked again, and right
+  before `stopped` is journalled one more poll must still see STOPPED with
+  no task and the slot released at the same position. The refusal's
+  suggestion says that this run sent `PUT /stop`; the recovery is the one
+  above (resume, reset before the stop, `--cutover` again), and its SQL
+  quotes the publication as an identifier and the slot as a string literal.
+  `TestContinue_ResumedChangedAndStoppedByHandDuringItsOwnStop_Refused` runs
+  the reviewer's sequence with the production poll and `StopTimeout`, and the
+  same REST calls sent back to back with no wait: at ca559480 both returned
+  nil, now both are refused (308 to 413 ms after the PUT) and recovered.
+  `WaitStopped` itself now refuses a connector that leaves STOPPED once it
+  was seen there, as its godoc says; the cutover no longer uses it.
+- **Not exact: how far `confirmed_flush_lsn` may move during our own stop.**
+  The position records where a client confirmed, not which task did. Our
+  own task keeps streaming and confirming after `PUT /stop` until its
+  walsender exits (630 to 840 ms later on the test stack, with writes
+  committing all the while), and the exit is visible only at poll
+  granularity. Any position our task could confirm before it exits is one a
+  task started by someone else could confirm too, and no position can pass
+  the WAL end, so no LSN bound tells the two apart. What is exact, and
+  enforced: never behind the value at the PUT, and not moving at all once
+  the slot is seen released.
+- **Accepted residual, for DeVaris: a whole sequence between two polls of
+  this run's own stop wait.** What the wait cannot see is a resume, a change
+  and change back, and a stop by hand that all start and end between two
+  consecutive polls, 100 ms apart, with every foreign walsender gone and the
+  connector STOPPED with no task again at the next poll, and the slot's
+  `confirmed_flush_lsn` unchanged since the poll before if that poll already
+  saw it released. Measured on the test stack (5 runs, status and slot read
+  every 3 ms), with the four REST calls (resume, narrower config, saved
+  config, stop) sent back to back and no wait at all, the fastest an operator
+  can be: something other than STOPPED with no task and a released slot was
+  visible for 693 to 1220 ms without a gap, and the walsender of the last
+  task alone held the slot for 523 to 531 ms while it stopped. Both are
+  above 100 ms by a factor of five or more. This is a measurement on one
+  stack with Debezium's default settings, not a proof: a Debezium task that
+  stops faster, or a worker that reports state differently, shrinks it. It
+  is not closed, and the cutover claims nothing beyond it. DeVaris's
+  acceptance of the residual before the PUT (above) does not cover this one.
 - **Closed by refusal (round 10 on #3591): a run killed after
   `stopRequested` is journalled and before `PUT /stop`.** The connector is
   left RUNNING; the re-run checks it again, pid included. If, before that

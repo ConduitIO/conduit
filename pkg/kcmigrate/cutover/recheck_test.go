@@ -31,6 +31,7 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/kcmigrate/connectrest"
 	"github.com/goccy/go-json"
+	"github.com/jackc/pglogrepl"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -51,6 +52,8 @@ type fakeCatalog struct {
 	plugin    string
 	// activePID is the walsender streaming Debezium's slot; nil is inactive.
 	activePID *int32
+	// flush is the slot's confirmed_flush_lsn; "" is 0/200.
+	flush string
 }
 
 func (f *fakeCatalog) rows(sql string) [][]any {
@@ -62,7 +65,11 @@ func (f *fakeCatalog) rows(sql string) [][]any {
 		if f.activePID != nil {
 			pid = *f.activePID
 		}
-		return [][]any{{"dbz", f.plugin, "logical", "inventory", false, f.activePID != nil, false, pid, "0/200", "0/100", "reserved", nil}}
+		flush := f.flush
+		if flush == "" {
+			flush = "0/200"
+		}
+		return [][]any{{"dbz", f.plugin, "logical", "inventory", false, f.activePID != nil, false, pid, flush, "0/100", "reserved", nil}}
 	case strings.Contains(sql, "server_version_num"):
 		return [][]any{{160000}}
 	case strings.Contains(sql, "pg_publication_namespace"):
@@ -174,6 +181,9 @@ type recheckFixture struct {
 	mu        sync.Mutex
 	config    map[string]string
 	afterStop func(*recheckFixture)
+	// onOffsets, when set, runs when the final offset is read, after the
+	// stop wait has ended.
+	onOffsets func(*recheckFixture)
 }
 
 const fixturePID int32 = 42
@@ -211,6 +221,9 @@ func newRecheckFixture(t *testing.T, step Step, status string) *recheckFixture {
 			}
 			_, _ = fmt.Fprintf(w, `{"name":"c","connector":{"state":%q},"tasks":%s}`, status, tasks)
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/offsets"):
+			if f.onOffsets != nil {
+				f.onOffsets(f)
+			}
 			_, _ = w.Write([]byte(`{"offsets":[{"partition":{"server":"c"},"offset":{"lsn_proc":512,"lsn_commit":512,"lsn":512,"txId":7,"ts_usec":1760000000000000}}]}`))
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/config"):
 			f.mu.Lock()
@@ -497,7 +510,7 @@ func TestDecideStopAction(t *testing.T) {
 				"Nothing was stopped by this run",
 				"PUT /connectors/c/resume",
 				"SELECT pg_drop_replication_slot('conduit_slot');",
-				"DROP PUBLICATION IF EXISTS conduit_pub;",
+				`DROP PUBLICATION IF EXISTS "conduit_pub";`,
 				"/j/p.cutover.json",
 				"--cutover --stop-connector",
 			} {
@@ -527,5 +540,148 @@ func TestStopDebezium_RefusesAConnectorItCannotCheck(t *testing.T) {
 			is.Equal(f.p.Journal.Debezium.StopRequested, tc.requested)
 			is.True(f.p.Journal.Debezium.Stop == nil)
 		})
+	}
+}
+
+// The cutover's own stop wait (round 11 on #3591). Each refusal below is
+// what only someone else's action explains, between PUT /stop and the stop
+// being complete; the accepted sequence is the one Kafka Connect 4.0.0 and
+// Debezium 3.2.4.Final go through for our own stop (stopWatch).
+func TestStopWatch(t *testing.T) {
+	const own int32 = 42
+	pp := Params{Pipeline: "p", Connector: "c", JournalDir: "/j", DebeziumSlot: "dbz", ConduitSlot: "conduit_slot", ConduitPublication: "conduit_pub"}
+	task := func(s string) []connectrest.Task { return []connectrest.Task{{ID: 0, State: s}} }
+	running := connectrest.Status{State: stateRunning, Tasks: task(stateRunning)}
+	stopping := connectrest.Status{State: stateStopped, Tasks: task(stateRunning)}
+	stopped := connectrest.Status{State: stateStopped}
+	held := func(pid int32, f string) *SlotRow {
+		l, _ := pglogrepl.ParseLSN(f)
+		return &SlotRow{Active: true, ActivePID: &pid, ConfirmedFlush: &l}
+	}
+	free := func(f string) *SlotRow {
+		l, _ := pglogrepl.ParseLSN(f)
+		return &SlotRow{ConfirmedFlush: &l}
+	}
+	type poll struct {
+		st    connectrest.Status
+		found bool
+		slot  *SlotRow
+	}
+	ok := func(st connectrest.Status, slot *SlotRow) poll { return poll{st, true, slot} }
+
+	// Our own stop, as measured: accepted, done only at the last poll.
+	ours := []poll{
+		ok(running, held(own, "0/300")),
+		ok(stopping, held(own, "0/380")), // the old task still flushes
+		ok(stopping, free("0/400")),
+		ok(stopped, free("0/400")),
+	}
+	w := &stopWatch{walsender: own, flushAtPut: 0x300}
+	for i, pl := range ours {
+		done, err := w.next(pp, pl.st, pl.found, pl.slot)
+		is.New(t).NoErr(err)
+		is.New(t).Equal(done, i == len(ours)-1)
+	}
+	// One step at a time, too: STOPPED with no task and released at the first poll.
+	w = &stopWatch{walsender: own, flushAtPut: 0x300}
+	done, err := w.next(pp, stopped, true, free("0/300"))
+	is.New(t).NoErr(err)
+	is.New(t).True(done)
+
+	for name, tc := range map[string]struct {
+		polls  []poll
+		reason string
+		why    string
+	}{
+		"gone": {[]poll{ok(running, held(own, "0/300")), {stopped, false, free("0/300")}}, reasonUnchecked, "is gone"},
+		// The reviewer's sequence: resumed after our stop was seen.
+		"resumed after STOPPED": {[]poll{ok(stopping, held(own, "0/300")), ok(running, held(own, "0/300"))}, reasonUnchecked, "is RUNNING after this run saw it STOPPED"},
+		"paused after STOPPED":  {[]poll{ok(stopped, free("0/300")), ok(connectrest.Status{State: "PAUSED"}, free("0/300"))}, reasonUnchecked, "is PAUSED after"},
+		"paused":                {[]poll{ok(connectrest.Status{State: "PAUSED", Tasks: task("PAUSED")}, held(own, "0/300"))}, reasonUnchecked, "PAUSED"},
+		"unassigned":            {[]poll{ok(connectrest.Status{State: "UNASSIGNED", Tasks: task("UNASSIGNED")}, held(own, "0/300"))}, reasonUnchecked, "UNASSIGNED"},
+		"failed":                {[]poll{ok(connectrest.Status{State: "FAILED", Tasks: task("FAILED")}, held(own, "0/300"))}, reasonUnchecked, "FAILED"},
+		"running, task failed":  {[]poll{ok(connectrest.Status{State: stateRunning, Tasks: task("FAILED")}, held(own, "0/300"))}, reasonUnchecked, "0 FAILED"},
+		"task again":            {[]poll{ok(stopped, free("0/300")), ok(stopping, free("0/300"))}, reasonUnchecked, "has a task again"},
+		"stopping, task unassigned": {
+			[]poll{ok(stopping, held(own, "0/300")), ok(connectrest.Status{State: stateStopped, Tasks: task("UNASSIGNED")}, held(own, "0/300"))},
+			reasonUnchecked, "task that is not RUNNING",
+		},
+		"foreign walsender, running":  {[]poll{ok(running, held(own+1, "0/300"))}, reasonUnchecked, "walsender pid 43"},
+		"foreign walsender, stopping": {[]poll{ok(stopping, held(own, "0/300")), ok(stopping, held(own+7, "0/300"))}, reasonUnchecked, "walsender pid 49"},
+		"foreign walsender, stopped":  {[]poll{ok(stopping, free("0/300")), ok(stopped, held(own+1, "0/300"))}, reasonUnchecked, "walsender pid 43"},
+		// The pid of the stopped walsender, reused: still not the one that stopped.
+		"walsender back after release": {[]poll{ok(stopping, free("0/300")), ok(stopping, held(own, "0/300"))}, reasonUnchecked, "streamed again"},
+		"released while running":       {[]poll{ok(running, held(own, "0/300")), ok(running, free("0/300"))}, reasonUnchecked, "is being restarted"},
+		"flush behind the PUT":         {[]poll{ok(running, held(own, "0/2FF"))}, "migrate.kafka_connect.identity_mismatch", "behind 0/300"},
+		"flush moved after release":    {[]poll{ok(stopping, free("0/300")), ok(stopped, free("0/310"))}, reasonUnchecked, "moved from 0/300 to 0/310"},
+		"slot gone":                    {[]poll{ok(stopping, nil)}, "migrate.kafka_connect.identity_mismatch", "missing or lost"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			is := is.New(t)
+			w := &stopWatch{walsender: own, flushAtPut: 0x300}
+			var err error
+			for i, pl := range tc.polls {
+				_, err = w.next(pp, pl.st, pl.found, pl.slot)
+				if i < len(tc.polls)-1 {
+					is.NoErr(err)
+				}
+			}
+			is.Equal(reason(err), tc.reason)
+			is.True(strings.Contains(err.Error(), tc.why))
+			if tc.reason == reasonUnchecked {
+				is.True(strings.Contains(suggestion(err), "This run asked the connector to stop"))
+				is.True(strings.Contains(suggestion(err), "PUT /connectors/c/resume"))
+			}
+		})
+	}
+}
+
+const reasonUnchecked = "migrate.kafka_connect.connector_unchecked"
+
+// Through stopDebezium: a resume or another task during the stop wait, and a
+// change once the wait ended and before the final offset was read, are
+// refused, and stopped is not journalled.
+func TestObserveStopped_RefusesWhatRanAfterTheWait(t *testing.T) {
+	for name, change := range map[string]func(*recheckFixture){
+		"resumed": func(f *recheckFixture) { f.mu.Lock(); f.status = stateRunning; f.mu.Unlock() },
+		"another walsender": func(f *recheckFixture) {
+			pid := fixturePID + 1
+			f.cat.mu.Lock()
+			f.cat.activePID = &pid
+			f.cat.mu.Unlock()
+		},
+		"slot moved, no walsender": func(f *recheckFixture) { f.cat.mu.Lock(); f.cat.flush = "0/280"; f.cat.mu.Unlock() },
+	} {
+		for _, when := range []string{"during the wait", "after the wait"} {
+			if name == "slot moved, no walsender" && when == "during the wait" {
+				continue // before the release is seen, our own task still flushes
+			}
+			t.Run(name+" "+when, func(t *testing.T) {
+				is := is.New(t)
+				f := newRecheckFixture(t, StepConfigSaved, stateRunning)
+				if when == "during the wait" {
+					f.afterStop = change
+				} else {
+					f.onOffsets = change
+				}
+				_, err := f.p.stopDebezium(context.Background(), f.d)
+				is.Equal(reason(err), reasonUnchecked)
+				is.True(strings.Contains(suggestion(err), "This run asked the connector to stop"))
+				is.Equal(f.stops.Load(), int32(1))
+				is.Equal(f.p.Journal.Step, StepStopping)
+				is.True(f.p.Journal.Debezium.Stop == nil)
+			})
+		}
+	}
+}
+
+// The recovery SQL in connector_unchecked's suggestion is pasted by an
+// operator: the publication is quoted as an identifier and the slot as a
+// string literal, so a name that needs quoting still makes valid SQL.
+func TestConnectorUnchecked_QuotesTheRecoverySQL(t *testing.T) {
+	is := is.New(t)
+	pp := Params{Pipeline: "p", Connector: "c", JournalDir: "/j", ConduitSlot: "slot'x", ConduitPublication: `Conduit Pub"1`}
+	for _, err := range []error{connectorUnchecked(pp, "x"), uncheckedAfterStop(pp, "x")} {
+		is.True(strings.Contains(suggestion(err), `SELECT pg_drop_replication_slot('slot''x'); DROP PUBLICATION IF EXISTS "Conduit Pub""1";`))
 	}
 }

@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
@@ -72,4 +73,53 @@ func TestClient_RefusesUnsafeConnectorNames(t *testing.T) {
 	is.New(t).NoErr(err)
 	is.New(t).True(!found)
 	is.New(t).Equal(path, "/connectors/inventory%20v1.2/status")
+}
+
+// WaitStopped does what its godoc says: STOPPED with no task is the stop,
+// RUNNING before it is waited through, and anything but STOPPED once STOPPED
+// was seen is refused at once (round 11 on #3591: it used to wait through a
+// resume until the timeout). A gone connector times out.
+func TestClient_WaitStopped(t *testing.T) {
+	for name, tc := range map[string]struct {
+		seq    []string // connector state, then "+" for one RUNNING task; "" is 404
+		reason string
+	}{
+		"stops":                      {[]string{"RUNNING+", "STOPPED+", "STOPPED"}, ""},
+		"resumed after STOPPED":      {[]string{"RUNNING+", "STOPPED+", "RUNNING+", "STOPPED"}, "migrate.kafka_connect.connector_unchecked"},
+		"paused after STOPPED":       {[]string{"STOPPED+", "PAUSED", "STOPPED"}, "migrate.kafka_connect.connector_unchecked"},
+		"gone":                       {[]string{"RUNNING+", ""}, "migrate.kafka_connect.stop_timeout"},
+		"never stops within timeout": {[]string{"RUNNING+"}, "migrate.kafka_connect.stop_timeout"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			is := is.New(t)
+			var n atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				i := int(n.Add(1)) - 1
+				if i >= len(tc.seq) {
+					i = len(tc.seq) - 1
+				}
+				s := tc.seq[i]
+				if s == "" {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				tasks := "[]"
+				if strings.HasSuffix(s, "+") {
+					s, tasks = strings.TrimSuffix(s, "+"), `[{"id":0,"state":"RUNNING"}]`
+				}
+				_, _ = w.Write([]byte(`{"name":"c","connector":{"state":"` + s + `"},"tasks":` + tasks + `}`))
+			}))
+			defer srv.Close()
+			c, err := New(srv.URL, nil)
+			is.NoErr(err)
+			err = c.WaitStopped(context.Background(), "c", 300*time.Millisecond, time.Millisecond)
+			if tc.reason == "" {
+				is.NoErr(err)
+				return
+			}
+			var ce *conduiterr.ConduitError
+			is.True(cerrors.As(err, &ce))
+			is.Equal(ce.Code.Reason(), tc.reason)
+		})
+	}
 }

@@ -34,6 +34,7 @@ cutover-debezium-task-not-restarted
 cutover-identity-recheck
 cutover-list-set-without-pattern
 cutover-no-two-writers
+cutover-observe-still-stopped
 cutover-pattern-standalone
 cutover-publication-identity
 cutover-recheck-after-stop
@@ -45,6 +46,16 @@ cutover-slot-must-be-at-c
 cutover-slot-needs-journal
 cutover-stop-method-is-stop
 cutover-stop-supported
+cutover-stop-wait-flush-frozen
+cutover-stop-wait-flush-not-behind
+cutover-stop-wait-foreign-walsender
+cutover-stop-wait-gone
+cutover-stop-wait-no-resume
+cutover-stop-wait-no-task-again
+cutover-stop-wait-released-while-running
+cutover-stop-wait-states
+cutover-stop-wait-task-states
+cutover-stop-wait-walsender-back
 cutover-stopped-only-seen-by-this-run
 cutover-wait-passes-c
 dlq-engine-fatal-code-degrades

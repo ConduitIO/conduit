@@ -27,6 +27,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"regexp"
 	"slices"
 	"strings"
 	"syscall"
@@ -442,7 +443,7 @@ func TestContinue_ResumesAtStopping(t *testing.T) {
 				is.Equal(reason(err), "migrate.kafka_connect.connector_unchecked")
 				is.True(strings.Contains(err.Error(), "earlier run"))
 				p1.Close(ctx)
-				e.recoverUnchecked()
+				e.recoverUnchecked(err)
 				return
 			}
 			p2 := e.mustPrepare()
@@ -1089,6 +1090,7 @@ func TestContinue_KillMinus9_AtRandomInstants(t *testing.T) {
 				// and only that. The recovery in the refusal then finishes.
 				p.Close(ctx)
 				stop()
+				refused := err
 				j, err := ReadJournal(e.dir, e.p.Pipeline)
 				is.NoErr(err)
 				is.Equal(j.Step, StepStopping)
@@ -1096,7 +1098,7 @@ func TestContinue_KillMinus9_AtRandomInstants(t *testing.T) {
 				is.True(j.Debezium.Stop == nil)
 				is.Equal(e.status().State, "STOPPED")
 				hit["refused after the stop, recovered"]++
-				e.recoverUnchecked()
+				e.recoverUnchecked(refused)
 				return
 			}
 			is.NoErr(err)
@@ -1646,7 +1648,7 @@ func (e *denv) stopByHand() {
 // at-least-once: Debezium's committed offset Lc is at or past the new C, so
 // every row before C is at or below Lc and in Kafka, and Conduit's slot holds
 // every row committed after C, each once.
-func (e *denv) recoverUnchecked() {
+func (e *denv) recoverUnchecked(refusal error) {
 	e.t.Helper()
 	t, ctx := e.t, context.Background()
 	is := is.New(t)
@@ -1656,18 +1658,23 @@ func (e *denv) recoverUnchecked() {
 		e.resume()
 	}
 	// (2) Reset before the stop: Conduit's slot and publication, never
-	// Debezium's, then the journal archived.
+	// Debezium's, then the journal archived. The SQL is the SQL the refusal
+	// prints, run as it is.
 	is.True(e.p.ConduitSlot != e.p.DebeziumSlot && e.p.ConduitPublication != e.p.DebeziumPublication)
+	m := recoverySQL.FindStringSubmatch(suggestion(refusal))
+	if m == nil {
+		t.Fatalf("the refusal prints no recovery SQL: %q", suggestion(refusal))
+	}
 	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(200 * time.Millisecond) {
-		_, err := e.admin.Exec(ctx, "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = $1", e.p.ConduitSlot)
+		_, err := e.admin.Exec(ctx, m[1])
 		if err == nil {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("drop Conduit's slot: %v", err)
+			t.Fatalf("drop Conduit's slot with %q: %v", m[1], err)
 		}
 	}
-	e.exec("DROP PUBLICATION IF EXISTS " + e.p.ConduitPublication)
+	e.exec(m[2])
 	path, err := JournalPath(e.dir, e.p.Pipeline)
 	is.NoErr(err)
 	is.NoErr(os.Rename(path, path+".archived"))
@@ -1719,6 +1726,10 @@ func (e *denv) recoverUnchecked() {
 	t.Logf("recovered: C %s, Lc %s, F_stop %s; %d rows before C (at or below Lc), %d after C in Conduit's slot", c, obs.Lc, obs.FStop, before, inserts)
 }
 
+// recoverySQL finds the two statements connector_unchecked's suggestion
+// prints.
+var recoverySQL = regexp.MustCompile(`\((SELECT pg_drop_replication_slot\(.*?\)); (DROP PUBLICATION IF EXISTS .*?);\)`)
+
 // Round 10 on #3591, window 1: a run killed right after it journalled
 // stopRequested, before PUT /stop. Before the re-run, the operator changes the
 // config, changes it back (the narrowed task commits offsets past the marker)
@@ -1755,6 +1766,7 @@ func TestContinue_KilledAfterStopRequested_ThenChangedAndStoppedByHand_Refused(t
 	is.Equal(reason(err), "migrate.kafka_connect.connector_unchecked")
 	is.True(strings.Contains(err.Error(), "earlier run"))
 	is.True(strings.Contains(suggestion(err), "/resume"))
+	refused := err
 	j, err = ReadJournal(e.dir, e.p.Pipeline)
 	is.NoErr(err)
 	is.Equal(j.Step, StepStopping)
@@ -1762,7 +1774,7 @@ func TestContinue_KilledAfterStopRequested_ThenChangedAndStoppedByHand_Refused(t
 	is.Equal(e.status().State, "STOPPED") // nothing resumed or stopped by the re-run
 
 	stop()
-	e.recoverUnchecked()
+	e.recoverUnchecked(refused)
 }
 
 // Round 10 on #3591, window 2: a run killed after its own PUT /stop, before
@@ -1802,6 +1814,7 @@ func TestContinue_KilledAfterItsOwnStop_ThenResumedChangedAndStoppedByHand_Refus
 	p2.Close(ctx)
 	is.Equal(reason(err), "migrate.kafka_connect.connector_unchecked")
 	is.True(strings.Contains(err.Error(), "earlier run"))
+	refused := err
 	j, err = ReadJournal(e.dir, e.p.Pipeline)
 	is.NoErr(err)
 	is.Equal(j.Step, StepStopping)
@@ -1809,5 +1822,98 @@ func TestContinue_KilledAfterItsOwnStop_ThenResumedChangedAndStoppedByHand_Refus
 	is.Equal(e.status().State, "STOPPED")
 
 	stop()
-	e.recoverUnchecked()
+	e.recoverUnchecked(refused)
+}
+
+// Round 11 on #3591, no kill: while this run waits for its own stop, the
+// operator resumes the connector right after PUT /stop returns, narrows its
+// include list, writes the marker row, holds, puts the saved config back and
+// stops it by hand. At ca559480 the stop wait ignored every state but
+// STOPPED with no task for the whole StopTimeout, the config compared equal
+// afterwards, and Continue returned nil with the marker after C and at or
+// below Lc in neither Kafka nor Conduit's slot. The production poll (1 s) and
+// StopTimeout (2 min) are used: the stop wait polls every 100 ms whatever
+// Poll is. "burst" sends the same REST calls back to back, with no wait at
+// all, the fastest an operator can be.
+func TestContinue_ResumedChangedAndStoppedByHandDuringItsOwnStop_Refused(t *testing.T) {
+	for _, burst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("burst=%v", burst), func(t *testing.T) {
+			e, narrower := allTablesDenv(t)
+			is := is.New(t)
+			ctx := context.Background()
+			stop := e.commits()
+			defer stop()
+			saved := e.savedConfig()
+			p := e.mustPrepare()
+			defer p.Close(ctx)
+			d := e.dparams()
+			d.Poll, d.StopTimeout = defaultPoll, DefaultStopTimeout
+
+			var put time.Time
+			done := make(chan time.Duration, 1)
+			testHookAfterStopIssued = func() {
+				put = time.Now()
+				go func() {
+					defer func() { done <- time.Since(put) }()
+					if burst {
+						e.rest(http.MethodPut, "/connectors/"+e.id+"/resume")
+						e.putConfig(narrower)
+						e.exec("INSERT INTO " + e.table + " (v) VALUES ('MARKER')")
+						e.putConfig(saved)
+						e.rest(http.MethodPut, "/connectors/"+e.id+"/stop")
+						is.NoErr(e.connect.WaitStopped(ctx, e.id, 30*time.Second, 100*time.Millisecond))
+						return
+					}
+					e.resume()
+					e.changeAndBackHolding(narrower, saved, 3*time.Second)
+					e.stopByHand()
+				}()
+			}
+			t.Cleanup(func() { testHookAfterStopIssued = nil })
+			_, err := p.Continue(ctx, d)
+			refusedAfter := time.Since(put)
+			testHookAfterStopIssued = nil
+			operator := <-done
+			t.Logf("Continue returned %v after PUT /stop; the operator's sequence ended %v after it: %v", refusedAfter, operator, err)
+			// Which check refuses depends on where the resume lands: inside
+			// the stop wait it is connector_unchecked; when our own stop
+			// completed between two polls just before the resume showed,
+			// the narrowed config is seen by the check after the stop
+			// (connector_changed). Both refuse, and stopped is not journalled.
+			switch reason(err) {
+			case "migrate.kafka_connect.connector_unchecked":
+				is.True(strings.Contains(suggestion(err), "This run asked the connector to stop"))
+			case "migrate.kafka_connect.connector_changed":
+				is.True(strings.Contains(suggestion(err), "Debezium is stopped"))
+			default:
+				t.Fatalf("not refused: %v", err)
+			}
+			j, jerr := ReadJournal(e.dir, e.p.Pipeline)
+			is.NoErr(jerr)
+			is.Equal(j.Step, StepStopping)
+			is.True(j.Debezium.Stop == nil)
+			is.Equal(e.status().State, "STOPPED")
+
+			stop()
+			p.Close(ctx)
+			if reason(err) != "migrate.kafka_connect.connector_unchecked" {
+				err = connectorUnchecked(e.p, "") // the same reset, from the before-the-stop recovery
+			}
+			e.recoverUnchecked(err)
+		})
+	}
+}
+
+// rest sends a bodiless request to the worker.
+func (e *denv) rest(method, path string) {
+	e.t.Helper()
+	req, err := http.NewRequestWithContext(context.Background(), method, e.curl+path, nil)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		e.t.Fatalf("INFRA: %v", err)
+	}
+	resp.Body.Close()
 }

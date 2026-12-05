@@ -26,8 +26,8 @@
 // Invariant 3: "stopped" is established by observation, never assumed. Kafka
 // Connect 4.0.0 reports the connector STOPPED while its task is still RUNNING
 // for a moment after PUT /stop (observed against Debezium 3.2.4), so
-// [Client.WaitStopped] requires STOPPED and an empty task list before the
-// caller may read the final offset. A worker that does not answer, answers
+// [Client.WaitStopped] requires STOPPED and an empty task list, and refuses a
+// connector that leaves STOPPED once it was seen there. A worker that does not answer, answers
 // with an unexpected shape or answers 5xx is an error, not "stopped".
 package connectrest
 
@@ -48,6 +48,9 @@ import (
 	"github.com/conduitio/conduit/pkg/kcmigrate"
 	"github.com/goccy/go-json"
 )
+
+// stateStopped is Kafka Connect's state of a stopped connector.
+const stateStopped = "STOPPED"
 
 // MaxBytes bounds every response.
 const MaxBytes = 8 << 20
@@ -272,19 +275,36 @@ func (c *Client) Delete(ctx context.Context, name string) error {
 	}
 }
 
-// WaitStopped polls until the connector is STOPPED and has no task. A
-// connector that is RUNNING again, gone, or still has a task after the
-// timeout, is an error.
+// WaitStopped polls every interval until a poll sees the connector STOPPED
+// with no task, and returns nil then. A poll that sees it in any other state
+// after an earlier poll saw it STOPPED is refused at once with
+// migrate.kafka_connect.connector_unchecked: something resumed or changed it
+// after it stopped. RUNNING before any STOPPED is waited through (Kafka
+// Connect 4.0.0 still reports RUNNING for 8 to 14 ms after PUT /stop
+// returns). A connector that is gone, or that is not STOPPED with no task
+// within the timeout, is migrate.kafka_connect.stop_timeout.
+//
+// It sees only what its polls see, and it does not look at Postgres. The
+// cutover does not use it for its own stop: it has a wait of its own that
+// also watches Debezium's slot (cutover.stopWatch). Tests and the operator
+// helpers use it.
 func (c *Client) WaitStopped(ctx context.Context, name string, timeout, every time.Duration) error {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	seenStopped := false
 	for {
 		st, found, err := c.Status(ctx, name)
 		switch {
 		case err != nil && ctx.Err() == nil:
 			return err
-		case err == nil && found && st.State == "STOPPED" && len(st.Tasks) == 0:
+		case err == nil && found && st.State == stateStopped && len(st.Tasks) == 0:
 			return nil
+		case err == nil && found && st.State == stateStopped:
+			seenStopped = true
+		case err == nil && found && seenStopped:
+			ce := conduiterr.New(kcmigrate.CodeConnectorUnchecked, fmt.Sprintf("Kafka Connect reports %q %s after it was seen STOPPED: something resumed or changed it", name, st.State))
+			ce.Suggestion = "Whatever was waiting for this stop cannot take it as its own. For a cutover, follow the recovery of migrate.kafka_connect.connector_unchecked (resume, reset, start over)"
+			return ce
 		}
 		select {
 		case <-ctx.Done():
