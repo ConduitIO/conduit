@@ -359,6 +359,58 @@ func TestSourceRename_RefusedWithoutFlag_KeepsPosition(t *testing.T) {
 	srv.stop(t)
 }
 
+// TestRestartThenRedeployUnchanged_PlansNothingKeepsPosition is the
+// interaction of the two deploy fixes (#3605, planner and connector identity;
+// #3606, origin tracking across restarts). A deployed pipeline reads 100
+// records, the server restarts (the pipeline must be kept, not deleted), 50
+// more records arrive, and the same file is deployed again. The plan must be
+// empty: no delete, no create, no dropped position. After the apply and a
+// start, the output is exactly the 150 input lines in order.
+func TestRestartThenRedeployUnchanged_PlansNothingKeepsPosition(t *testing.T) {
+	e := env{bin: binary(t), dir: t.TempDir(), grpc: freeAddr(t), http: freeAddr(t)}
+	in, out := e.layout(t)
+	srv := e.startServer(t)
+
+	spec := e.spec(t, "v1.yaml", "src", in, out)
+	if o, err := e.cli(t, "pipelines", "deploy", spec, "--apply", "--yes"); err != nil {
+		t.Fatalf("deploy: %v\n%s", err, o)
+	}
+	e.startAndDrain(t, srv, out, firstBatch)
+	srv.stop(t)
+
+	appendLines(t, in, firstBatch+1, firstBatch+50)
+	srv2 := e.startServer(t)
+	defer srv2.stop(t)
+
+	o, err := e.cli(t, "pipelines", "deploy", spec, "--json")
+	if err != nil {
+		t.Fatalf("plan after restart: %v\n%s\nserver:\n%s", err, o, srv2.output())
+	}
+	var plan struct {
+		Changes []json.RawMessage `json:"changes"`
+		Summary struct {
+			DropsPosition []string `json:"dropsPosition"`
+		} `json:"summary"`
+	}
+	if err := json.Unmarshal([]byte(o), &plan); err != nil {
+		t.Fatalf("plan is not JSON: %v\n%s", err, o)
+	}
+	if len(plan.Changes) != 0 || len(plan.Summary.DropsPosition) != 0 {
+		t.Fatalf("an unchanged file after a restart plans %d changes, dropsPosition=%v, want none\n%s",
+			len(plan.Changes), plan.Summary.DropsPosition, o)
+	}
+	if o, err := e.cli(t, "pipelines", "deploy", spec, "--apply", "--yes"); err != nil {
+		t.Fatalf("apply of an unchanged file after a restart: %v\n%s", err, o)
+	}
+
+	total := firstBatch + 50
+	e.startAndDrain(t, srv2, out, total)
+	time.Sleep(2 * time.Second) // give a replay time to show up
+	if got := readLines(out); len(got) != total {
+		t.Fatalf("output has %d lines, want %d (a replay means the position was lost)", len(got), total)
+	}
+}
+
 // TestNewCLIRefusesOlderServer covers bug B's first problem: this tree's CLI
 // against a server that predates position accounting (set
 // CONDUIT_DEPLOYPOSITION_OLD_BIN to a v0.22.0 binary; skipped otherwise). The
