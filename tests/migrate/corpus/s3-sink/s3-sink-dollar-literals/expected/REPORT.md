@@ -1,0 +1,32 @@
+# Kafka Connect migration report
+
+1 connectors, 8 keys: 4 translated, 2 approximated, 2 unsupported, 6 blocking.
+
+## s3-sink-dollar-literals
+
+- Class: `io.confluent.connect.s3.S3SinkConnector`
+- Role: sink
+- Pipeline: `pipelines/s3-sink-dollar-literals.yaml`, written stopped
+
+4 of 8 keys translated with no remark.
+
+| | Key | Location | Code | Reason | Fix |
+| --- | --- | --- | --- | --- | --- |
+| blocking | `format.class` | connector.json#/config/format.class | `kc.key_approximated` | Conduit's json format writes one OpenCDC-shaped object per line (Operation, Position, Payload, Key, Metadata); Kafka Connect's JsonFormat writes the bare record value. | Keep this connector on Kafka Connect if consumers read the bare-value JSON lines, or accept the difference with --accept-gaps. |
+| approximated | `flush.size` | connector.json#/config/flush.size | `kc.key_approximated` | Kafka Connect rotates a file after flush.size records; Conduit writes one object per batch, so sdk.batch.size bounds the records per object instead. | - |
+| blocking | `key.converter` | connector.json#/config/key.converter | `kc.key_unsupported` | This converter is not translated by this version of migrate; the wire format of keys would differ. | Keep this connector on Kafka Connect until migrate translates the converter. |
+| blocking | `value.converter` | connector.json#/config/value.converter | `kc.key_unsupported` | This converter is not translated by this version of migrate; the wire format of values would differ. | Keep this connector on Kafka Connect until migrate translates the converter. |
+
+## Before you deploy
+
+| | Connector | Code | Difference | Fix |
+| --- | --- | --- | --- | --- |
+| blocking | s3-sink-dollar-literals | `kc.output_shape_differs` | Conduit writes one object per batch as &lt;prefix>/&lt;UnixNano>.&lt;ext>; the Kafka Connect S3 sink names and lays out objects by its partitioner, and its JsonFormat writes the bare record value where Conduit's json format writes one OpenCDC-shaped object per line. Consumers of the exact object keys or line shape break. | Keep this connector on Kafka Connect if consumers read the object keys or the bare-value JSON lines, or accept the difference with --accept-gaps. |
+| note | s3-sink-dollar-literals | `kc.delivery_semantics_differ` | Object names are not deterministic, so a batch that is retried after a failure or a restart is written again as a new object. A reader can see a record twice, never zero times; Kafka Connect's deterministic naming gives exactly-once object keys. | None needed; consumers should tolerate duplicate objects. |
+| note | s3-sink-dollar-literals | `kc.default_differs` | Kafka Connect reads a sink's topics in the consumer group connect-&lt;name>, and the Kafka source defaults to a new random group. groupID is set to connect-s3-sink-dollar-literals, so the pipeline resumes from the offsets the Kafka Connect sink committed to that group. | - |
+| note | s3-sink-dollar-literals | `kc.default_differs` | Kafka Connect's consumer defaults auto.offset.reset to earliest, and the Kafka source defaults to the end of each partition. readFromBeginning is set to true: a partition the group has no committed offset for is read from its first record, as Kafka Connect does, and a partition with a committed offset resumes from it. | - |
+| note | s3-sink-dollar-literals | `kc.consumer_group_shared` | The pipeline's Kafka source reads in the consumer group connect-s3-sink-dollar-literals, the group the Kafka Connect sink commits its offsets to, and resumes from them. While the Kafka Connect connector is still running, both consumers are in the group and Kafka splits the partitions between them, so neither sees every record. Records the sink processed after its last committed offset are read again, so they can reach the destination twice. | Stop the Kafka Connect connector (PUT /connectors/&lt;name>/stop, or delete it; pausing keeps its group membership) and wait until kafka-consumer-groups --describe --group connect-s3-sink-dollar-literals lists no members, then start the pipeline. |
+| blocking | s3-sink-dollar-literals | `kc.setting_required` | The builtin:kafka source requires servers, and no key of the Kafka Connect config sets it; the pipeline references ${KC_S3_SINK_DOLLAR_LITERALS_SOURCE_SERVERS} instead. | Set KC_S3_SINK_DOLLAR_LITERALS_SOURCE_SERVERS in the environment (see secrets.env.template), or pass the worker file with --worker if it holds bootstrap.servers. |
+| blocking | s3-sink-dollar-literals | `kc.setting_required` | The builtin:s3 destination requires format, and no key of the Kafka Connect config sets it; the pipeline references ${KC_S3_SINK_DOLLAR_LITERALS_DESTINATION_FORMAT} instead. | Set KC_S3_SINK_DOLLAR_LITERALS_DESTINATION_FORMAT in the environment (see secrets.env.template). |
+| note | s3-sink-dollar-literals | `kc.default_differs` | Kafka Connect does not retry a failed operation by default (errors.retry.timeout=0). Conduit restarts a failed pipeline through pipeline recovery, so a transient failure that stopped the connector may not stop the pipeline. | - |
+| note | s3-sink-dollar-literals | `kc.default_differs` | Kafka Connect's default header converter types header values; Conduit carries headers as metadata strings. | - |

@@ -8,7 +8,7 @@ pipelines:
         type: source
         plugin: mysql
         settings:
-          dsn: ${KC_INVENTORY_CONNECTOR_DATABASE_USER}:${KC_INVENTORY_CONNECTOR_DATABASE_PASSWORD}@tcp(mysql.internal.example:3306)/inventory?tls=${KC_INVENTORY_CONNECTOR_SOURCE_TLS}
+          dsn: ${KC_INVENTORY_CONNECTOR_SOURCE_DSN}
           tables: '*'
       - id: destination
         type: destination
