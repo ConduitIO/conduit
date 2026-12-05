@@ -357,8 +357,9 @@ What remains after the last check:
   version (`GET /`, `version`) before it connects to Postgres, and the stop
   step reads it again before the connector is touched. A version older than
   3.5, a missing one, or one that is neither a plain Apache Kafka `x.y.z`
-  nor a Confluent Platform `7.y.z-ccs` with y ≥ 5 (below) is refused with `migrate.kafka_connect.stop_unsupported`. A journal that
-  records any stop method other than `stop` is refused the same way. There
+  nor a Confluent Platform `7.y.z-ccs` with y ≥ 5 (below) is refused with
+  `migrate.kafka_connect.stop_unsupported`. A journal that records any stop
+  method other than `stop` is refused the same way. There
   is no opt-in. Confluent Platform 7.y reports its own number with `-ccs`
   and ships Kafka 3.y. Checked on `confluentinc/cp-kafka-connect` (round 9 on
   #3591): 7.5.0 reports `7.5.0-ccs`, and `PUT /stop` answers 204 and leaves the
