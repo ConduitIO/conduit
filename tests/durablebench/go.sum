@@ -1,7 +1,7 @@
 github.com/cespare/xxhash/v2 v2.3.0 h1:UL815xU9SqsFlibzuggzjXhog7bL6oX9BbNZnL2UFvs=
 github.com/cespare/xxhash/v2 v2.3.0/go.mod h1:VGX0DQ3Q6kWi7AoAeZDth3/j3BFtOZR5XLFGgcrjCOs=
-github.com/conduitio/conduit-commons v0.13.2-0.20261205211154-67fec8a918af h1:zxqr9Oj5lqSblxxpUfDVN9xp+v71W0aQ1qRtgUmPcFo=
-github.com/conduitio/conduit-commons v0.13.2-0.20261205211154-67fec8a918af/go.mod h1:jF8iC+LHDVECm/OcymFsuY5cFC3oMNLnpey2sCQ3AI0=
+github.com/conduitio/conduit-commons v0.13.2 h1:Y3mf0eYUfK7m+I7I1CyX+wkoCS4NDJm6wwtKMDZ01l8=
+github.com/conduitio/conduit-commons v0.13.2/go.mod h1:jF8iC+LHDVECm/OcymFsuY5cFC3oMNLnpey2sCQ3AI0=
 github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc h1:U9qPSI2PIWSS1VwoXQT9A3Wy9MM3WgvqSxFWenqJduM=
 github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
 github.com/dgraph-io/badger/v4 v4.9.6 h1:IQqMPVGLNCQr1b4Mu8lHkYm/xyqFRsyKaFEtyLi9CCQ=

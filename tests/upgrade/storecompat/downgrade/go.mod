@@ -4,7 +4,7 @@ go 1.26.11
 
 require (
 	github.com/conduitio/conduit v0.0.0
-	github.com/conduitio/conduit-commons v0.13.2-0.20261205211154-67fec8a918af
+	github.com/conduitio/conduit-commons v0.13.2
 	github.com/matryer/is v1.4.1
 	github.com/rs/zerolog v1.35.1
 )
