@@ -420,7 +420,7 @@ func TestService_deleteOldPipelines_SkipsNonConfig(t *testing.T) {
 	})
 
 	// keepIDs is empty: the pipeline is in no config file, yet must survive.
-	deleted := srv.deleteOldPipelines(ctx, nil)
+	deleted, _ := srv.deleteOldPipelines(ctx, nil)
 	is.Equal(len(deleted), 0)
 }
 

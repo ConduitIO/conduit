@@ -194,7 +194,10 @@ func renderLLMSTxt(d generatedData) string {
 		"class. Full list with descriptions in llms-full.txt.\n", len(d.ErrorCodes))
 	b.WriteString("- CLI `--json`: a failing command prints one JSON object on stdout whose `error` carries " +
 		"`code`, `message`, `suggestion` and `configPath`; the exit code is 2 (validation), 3 (environment) " +
-		"or 1 (runtime).\n\n")
+		"or 1 (runtime).\n")
+	b.WriteString("- `provisioning.pipeline_origin_unknown`: after a restart a pipeline that is not in `pipelines.path` " +
+		"and has no recorded origin is kept with its connectors and positions but stopped, never resumed. " +
+		"Resolve it with `conduit pipelines apply <file> --yes` and then start it.\n\n")
 
 	b.WriteString("## MCP tools\n")
 	fmt.Fprintf(&b, "- Read: %s\n", joinToolNames(d.readTools()))
