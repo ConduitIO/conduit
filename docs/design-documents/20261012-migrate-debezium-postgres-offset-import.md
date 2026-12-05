@@ -2,6 +2,10 @@
 
 > Drift status (2026-12-03): drift found; amendments A1 to A6 are applied in place below. See "Drift check
 > (2026-12-03)" at the end.
+>
+> Superseded in part (2026-12-04): the `--cutover` steps after `slot_created` (wait, stop, start at Lc with the
+> offset import) are replaced by the overlap handoff in `20261204-debezium-postgres-cutover-overlap-handoff.md`.
+> That document lists what of this one still applies.
 
 ## Summary
 
@@ -159,6 +163,10 @@ continuity rules and kept as a runbook warning.
   - `--emit-cutover-marker` writes a non-transactional message:
     `pg_logical_emit_message(false, 'conduit.migrate.cutover', …)`. Debezium
     treats it as a commit and advances `lsn_commit` to the message's end.
+    Amended 2026-12-04 by `20261204-debezium-postgres-cutover-overlap-handoff.md`:
+    the message is transactional (`true`), which is what was measured there,
+    with the same prefix; in `message.prefix.exclude.list` (regular
+    expressions) write it as `conduit\.migrate\.cutover`.
   - It works only if Debezium's pgoutput `messages` option is on and the
     prefix passes `message.prefix.include.list` and
     `message.prefix.exclude.list`. It also produces a record on Debezium's
@@ -941,7 +949,10 @@ had that it does not cover (11–15):
 
 ### Other review fixes on the CLI side
 
-- **The compatibility report** warns with `lossy_source_config` on:
+- **The compatibility report** warns with `lossy_source_config` on (for
+  `--cutover`, `errors.tolerance` other than `none` and a Debezium
+  `event.processing.failure.handling.mode` other than `fail` are refusals,
+  `failure_skips_records`, per the overlap handoff doc):
   - `errors.tolerance=all`;
   - Filter SMTs;
   - non-empty `skipped.operations` (including the 2.x default `t`);

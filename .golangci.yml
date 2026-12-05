@@ -17,8 +17,16 @@ run:
   # round-5 review of #2814: `go vet`, not `go build` - `go build` never
   # compiles `_test.go` files at all and so cannot catch a break in this
   # tagged _test.go file; see that step's own comment).
+  #
+  # cutover_pg: pkg/kcmigrate/cutover's Postgres integration and kill -9
+  # tests, and cutover_dbz: its Debezium integration tests. Round-3 review
+  # of #3584 and #3591 found lint findings in them that no CI run reported,
+  # because nothing linted the tags; the cutover-pg workflow runs them, and
+  # test.yml's `test` job vets them.
   build-tags:
     - generate_capture
+    - cutover_pg
+    - cutover_dbz
 linters:
   default: none
   enable:
