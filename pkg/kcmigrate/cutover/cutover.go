@@ -24,6 +24,7 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/kcmigrate"
+	"github.com/conduitio/conduit/pkg/kcmigrate/connectrest"
 	"github.com/jackc/pglogrepl"
 	"github.com/jackc/pgx/v5"
 )
@@ -42,6 +43,17 @@ type Params struct {
 	PGURL string
 	// JournalDir holds <pipeline>.cutover.json. It must outlive the run.
 	JournalDir string
+	// ConnectURL is the Kafka Connect worker's REST URL (--connect-url).
+	// Prepare reads the worker's version from it (GET /) and refuses a worker
+	// that cannot stop a connector and keep it (checkStopSupported), and
+	// reads the connector's config between two reads of its walsender's
+	// identity (readDebeziumAtPrepare).
+	ConnectURL string
+	// EmitCutoverMarker writes a logical message with MarkerPrefix on every
+	// poll of the wait (--emit-cutover-marker), so an idle database still
+	// moves Debezium's offset. Prepare refuses it when markers cannot end
+	// the wait (checkMarkerSupported).
+	EmitCutoverMarker bool
 
 	// DebeziumSlot is slot.name, DebeziumPlugin is plugin.name (pgoutput or
 	// decoderbufs; empty skips the plugin comparison).
@@ -81,6 +93,19 @@ type Prepared struct {
 	Session *Session
 
 	params Params
+	// reads, when set, replaces Q for the Debezium-side reads of Continue;
+	// only unit tests set it.
+	reads Querier
+	// markers counts the cutover markers this run wrote.
+	markers int
+}
+
+// querier is the connection the Debezium-side reads of Continue use.
+func (p *Prepared) querier() Querier {
+	if p.reads != nil {
+		return p.reads
+	}
+	return p.Q
 }
 
 // Close ends the lock session (which drops the locks) and the connection.
@@ -89,9 +114,28 @@ func (p *Prepared) Close(ctx context.Context) {
 	_ = p.Q.Close(ctx)
 }
 
+// connectStopSupported reads the worker's version and checks it can stop a
+// connector and keep it. A worker that cannot be read is refused as well.
+func connectStopSupported(ctx context.Context, connectURL string) (*connectrest.Client, error) {
+	cl, err := connectrest.New(connectURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	v, err := cl.Version(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cl, checkStopSupported(v)
+}
+
 // testHookAfterPreflight, when set by a test, runs between the preflight and
-// the lock: the window in which another run can finish.
-var testHookAfterPreflight func()
+// the lock: the window in which another run can finish. testHookAfterSlotCreate
+// runs once CREATE_REPLICATION_SLOT has returned, before C is journalled
+// (TestCutover_KillMinus9_AfterSlotCreatedBeforeCJournalled).
+var (
+	testHookAfterPreflight  func()
+	testHookAfterSlotCreate func()
+)
 
 // Prepare runs the cutover's steps up to slot_created (design: "Crash-safe
 // cutover"): preflight, the locks, the publication, Conduit's slot. Every step
@@ -105,10 +149,22 @@ func Prepare(ctx context.Context, p Params) (_ *Prepared, err error) {
 	if p.SlotCreateTimeout == 0 {
 		p.SlotCreateTimeout = DefaultSlotCreateTimeout
 	}
+	// Invariant 3: refused before any connection or lock. Stop and Delete would
+	// send the name in a request path; it must not climb out of /connectors.
+	// guard: cutover-connector-name-one-segment tests=^TestPrepare_RefusesUnsafeConnectorNames$
+	if err := connectrest.CheckName(p.Connector); err != nil {
+		return nil, err
+	}
 	if p.ConduitSlot == p.DebeziumSlot {
 		ce := conduiterr.New(kcmigrate.CodeSlotUnowned, fmt.Sprintf("Conduit's slot %q is Debezium's slot; reusing it is not supported by the fresh strategy", p.ConduitSlot))
 		ce.Suggestion = "choose another logrepl.slotName"
 		return nil, ce
+	}
+	// Refused before any connection to Postgres or anything is created: a
+	// worker that can only stop by DELETE leaves the scope check no config.
+	cl, err := connectStopSupported(ctx, p.ConnectURL)
+	if err != nil {
+		return nil, err
 	}
 	cfg, err := pgx.ParseConfig(p.PGURL)
 	if err != nil {
@@ -131,10 +187,14 @@ func Prepare(ctx context.Context, p Params) (_ *Prepared, err error) {
 		}
 	}()
 
-	si, err := serverPreflight(ctx, q, p)
+	si, dbzPlugin, err := serverPreflight(ctx, q, p)
 	if err != nil {
 		return nil, err
 	}
+	// Before the lock: Debezium's walsender identity, its config, the
+	// identity again. They are decided on once the journal is read under the
+	// lock (acceptDebeziumAtPrepare), before anything is written.
+	dbzReads := readDebeziumAtPrepare(ctx, q, cl, p)
 
 	if testHookAfterPreflight != nil {
 		testHookAfterPreflight()
@@ -176,6 +236,9 @@ func Prepare(ctx context.Context, p Params) (_ *Prepared, err error) {
 		journal = newJournal(p, cfg, si, ident.SystemID, ident.Timeline)
 	}
 	pr := &Prepared{Journal: journal, Server: si, Q: q, Session: sess, params: p}
+	if err := pr.acceptDebeziumAtPrepare(ctx, cl, dbzReads, dbzPlugin); err != nil {
+		return nil, err
+	}
 
 	if err := pr.run(ctx); err != nil {
 		return nil, err
@@ -185,28 +248,29 @@ func Prepare(ctx context.Context, p Params) (_ *Prepared, err error) {
 
 // serverPreflight runs the checks that need only the server, before any lock or
 // object exists: the version, a primary, Lc not ahead of the WAL, Debezium's
-// slot on this server, the tables, and room for the locks and the slot.
-func serverPreflight(ctx context.Context, q *pgx.Conn, p Params) (ServerInfo, error) {
+// slot on this server, the tables, and room for the locks and the slot. It
+// returns the plugin of Debezium's slot.
+func serverPreflight(ctx context.Context, q *pgx.Conn, p Params) (ServerInfo, string, error) {
 	si, err := ReadServerInfo(ctx, q)
 	if err != nil {
-		return si, err
+		return si, "", err
 	}
 	if err := CheckServer(si, p.LSNCommit); err != nil {
-		return si, err
+		return si, "", err
 	}
 	dbz, err := CheckDebeziumSlot(ctx, q, si, p.DebeziumSlot, p.DebeziumPlugin)
 	if err != nil {
-		return si, err
+		return si, "", err
 	}
 	for _, t := range p.Tables {
 		var found bool
 		if err := q.QueryRow(ctx, "SELECT to_regclass($1) IS NOT NULL", t.Quoted()).Scan(&found); err != nil {
-			return si, pgErr("cannot look up table "+t.String(), err)
+			return si, "", pgErr("cannot look up table "+t.String(), err)
 		}
 		if !found {
 			ce := conduiterr.New(kcmigrate.CodeTablesNotCapturedPG, fmt.Sprintf("table %s does not exist in database %q", t, si.Database))
 			ce.Suggestion = "check the table list against the catalog"
-			return si, ce
+			return si, "", ce
 		}
 	}
 	// Invariant 3: the computed set must be the set Debezium captures. With
@@ -216,14 +280,14 @@ func serverPreflight(ctx context.Context, q *pgx.Conn, p Params) (ServerInfo, er
 	// TestPrepare_CapturedTables... holds this call.)
 	if dbz.Plugin != pluginDecoderbufs {
 		if err := CheckCapturedTables(ctx, q, p.DebeziumPublication, p.DebeziumPublicationMode, p.Tables); err != nil {
-			return si, err
+			return si, "", err
 		}
 	}
 	existing, err := ReadSlot(ctx, q, si.VersionNum, p.ConduitSlot)
 	if err != nil {
-		return si, err
+		return si, "", err
 	}
-	return si, Headroom(ctx, q, existing != nil)
+	return si, dbz.Plugin, Headroom(ctx, q, existing != nil)
 }
 
 func newJournal(p Params, cfg *pgx.ConnConfig, si ServerInfo, systemID string, timeline int32) *Journal {
@@ -231,7 +295,7 @@ func newJournal(p Params, cfg *pgx.ConnConfig, si ServerInfo, systemID string, t
 	return &Journal{
 		Pipeline: p.Pipeline, Step: StepPreflight,
 		Postgres:    JournalPostgres{URL: RedactedURL(cfg), Database: si.Database, SystemIdentifier: systemID, Timeline: timeline},
-		Debezium:    JournalDebezium{Connector: p.Connector, SlotName: p.DebeziumSlot},
+		Debezium:    JournalDebezium{Connector: p.Connector, SlotName: p.DebeziumSlot, PublicationName: debeziumPublicationName(p.DebeziumPublication)},
 		Slot:        JournalSlot{Name: p.ConduitSlot},
 		Publication: JournalPublication{Name: p.ConduitPublication, Tables: tables},
 	}
@@ -343,6 +407,9 @@ func (p *Prepared) createSlot(ctx context.Context) error {
 		return pgErr("cannot read the session's backend_start", err)
 	}
 	j.Slot.CreatingPID, j.Slot.CreatingBackendStart = int32(p.Session.PID), start //nolint:gosec // pid fits
+	// Invariant 3: Debezium's walsender identity and config, read by Prepare,
+	// are journalled with this step, before C exists, and never replaced
+	// after it (acceptDebeziumAtPrepare): the pass compares with them.
 	j.Step = StepCreatingSlot
 	if err := j.Write(pp.JournalDir); err != nil {
 		return err
@@ -363,6 +430,9 @@ func (p *Prepared) createSlot(ctx context.Context) error {
 	c, err := pglogrepl.ParseLSN(string(rows[0][1]))
 	if err != nil {
 		return lockUnavailable("CREATE_REPLICATION_SLOT returned an unparsable consistent point", "re-run")
+	}
+	if testHookAfterSlotCreate != nil {
+		testHookAfterSlotCreate()
 	}
 	return p.recordCreated(ctx, c)
 }

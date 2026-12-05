@@ -15,6 +15,7 @@
 package cutover
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -229,9 +230,9 @@ func TestJournal_ReadRefusesWhatItDoesNotKnow(t *testing.T) {
 func TestStepOrder(t *testing.T) {
 	is := is.New(t)
 	is.True(StepPreflight.Before(StepSlotCreated))
-	is.True(StepSlotCreated.Before(StepStopped))
+	is.True(StepSlotCreated.Before(StepHandedOff))
 	is.True(!StepSlotCreated.Before(StepSlotCreated))
-	is.True(!StepStopped.Before(StepPublication))
+	is.True(!StepHandedOff.Before(StepPublication))
 	is.True(!Step("x").Before(StepComplete) && !StepComplete.Before(Step("x")))
 }
 
@@ -391,6 +392,14 @@ func TestDisplay_NeutralisesUntrustedText(t *testing.T) {
 	for _, r := range []rune{0x202e, 0x0, 0x2028, 0x2029, 0x85} { // bidi override, NUL, line and paragraph separators, NEL
 		is.True(!strings.ContainsRune(display("a"+string(r)+"b"), r))
 	}
+}
+
+func suggestion(err error) string {
+	var ce *conduiterr.ConduitError
+	if cerrors.As(err, &ce) {
+		return ce.Suggestion
+	}
+	return ""
 }
 
 // Debezium compiles every list entry with Pattern.CASE_INSENSITIVE and matches
@@ -561,6 +570,15 @@ func TestCompilePatterns_AcceptedSyntaxMatchesJava(t *testing.T) {
 				is.True(!matchAny(res, n)) // does not match
 			}
 		})
+	}
+}
+
+// A connector name that is not one path segment is refused before Prepare
+// opens a connection: Stop and Delete put it in a request path.
+func TestPrepare_RefusesUnsafeConnectorNames(t *testing.T) {
+	for _, name := range []string{"", "..", ".", "a/b", "../x", `a\b`, "a..b", "a\nb", "a\x00b", "a\x1bb"} {
+		_, err := Prepare(context.Background(), Params{Pipeline: "p", Connector: name, PGURL: "postgres://127.0.0.1:1/x", JournalDir: t.TempDir()})
+		is.New(t).Equal(reason(err), "migrate.kafka_connect.connector_name_invalid")
 	}
 }
 
