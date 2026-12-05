@@ -2,6 +2,10 @@
 
 > Drift status (2026-12-03): drift found; amendments A1 to A6 are applied in place below. See "Drift check
 > (2026-12-03)" at the end.
+>
+> Superseded in part (2026-12-04): the `--cutover` steps after `slot_created` (wait, stop, start at Lc with the
+> offset import) are replaced by the overlap handoff in `20261204-debezium-postgres-cutover-overlap-handoff.md`.
+> That document lists what of this one still applies.
 
 ## Summary
 
