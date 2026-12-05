@@ -89,9 +89,9 @@ func sourcePlugin(p string) string {
 }
 
 // The class has two sources, chosen by the database in connection.url, and the
-// connection string is built from parsed parts: a Postgres URL with the
-// password as a variable (not percent-escaped), a MySQL dsn whose tls the url
-// decided.
+// connection string is built from parsed parts: a Postgres URL, a MySQL dsn
+// whose tls the url decided. The password makes either one variable, and the
+// report gives its shape with a placeholder for the password.
 func TestJDBCSource_DialectAndConnectionString(t *testing.T) {
 	is := is.New(t)
 
@@ -102,10 +102,10 @@ func TestJDBCSource_DialectAndConnectionString(t *testing.T) {
 	is.Equal(sourcePlugin(p), "builtin:postgres")
 	is.Equal(rc.Target.Source, "builtin:postgres")
 	got := setting(t, urlLine, p)
-	is.Equal(got, "postgres://conduit:${KC_MY_CONNECTION_PASSWORD}@pg.internal.example:5432/shop?search_path=public")
+	is.Equal(got, "${KC_MY_SOURCE_URL}")
+	is.Equal(connOut(t, rc, got), "postgres://conduit:{connection.password}@pg.internal.example:5432/shop?search_path=public")
 	is.True(!strings.Contains(p, "PLACEHOLDER_SECRET_PW"))
-	is.True(!strings.Contains(p, "%7B")) // the variable is not escaped into something Conduit would not substitute
-	is.Equal(entryFor(rc, "connection.password").Target.Env, "KC_MY_CONNECTION_PASSWORD")
+	is.Equal(entryFor(rc, "connection.password").Target.Env, "KC_MY_SOURCE_URL")
 
 	rc, p = func() (kcmigrate.ReportConnector, string) {
 		_, rc, p := jdbcRun(t, withKeys(jdbcMySQL, "table.whitelist", "orders"), false)
@@ -113,17 +113,18 @@ func TestJDBCSource_DialectAndConnectionString(t *testing.T) {
 	}()
 	is.Equal(sourcePlugin(p), "mysql")
 	is.Equal(rc.Target.Source, "mysql")
-	is.Equal(setting(t, dsnLine, p), "conduit:${KC_MY_CONNECTION_PASSWORD}@tcp(mysql.internal.example:3306)/shop?tls=false")
+	is.Equal(setting(t, dsnLine, p), "${KC_MY_SOURCE_DSN}")
+	is.Equal(connOut(t, rc, setting(t, dsnLine, p)), "conduit:{connection.password}@tcp(mysql.internal.example:3306)/shop?tls=false")
 	is.Equal(setting(t, tablesLine, p), "^orders$")
 }
 
 // MySQL TLS is decided only by the url disabling it: otherwise the dsn's tls is
-// a variable and a blocking note says why, so no pipeline starts with a
+// the operator's to write (the dsn is one variable) and a blocking note says why, so no pipeline starts with a
 // transport the migration chose (go-sql-driver's default is plaintext).
 func TestJDBCSource_MySQLTLSIsAVariableUnlessDisabled(t *testing.T) {
 	is := is.New(t)
 	_, rc, p := jdbcRun(t, withKeys(jdbcMySQL, "connection.url", "jdbc:mysql://mysql.internal.example:3306/shop", "table.whitelist", "orders"), false)
-	is.Equal(setting(t, dsnLine, p), "conduit:${KC_MY_CONNECTION_PASSWORD}@tcp(mysql.internal.example:3306)/shop?tls=${KC_MY_SOURCE_TLS}")
+	is.Equal(connOut(t, rc, setting(t, dsnLine, p)), "conduit:{connection.password}@tcp(mysql.internal.example:3306)/shop?tls={tls: true, skip-verify, preferred or false}")
 	n, ok := noteWith(rc, "jdbc-source-pipeline/tls")
 	is.True(ok)
 	is.True(n.Blocking)
@@ -135,12 +136,12 @@ func TestJDBCSource_MySQLTLSIsAVariableUnlessDisabled(t *testing.T) {
 func TestJDBCSource_URLParameters(t *testing.T) {
 	tests := []struct {
 		name, url string
-		want      string // url setting, when translated
+		want      string // shape of the url variable (connOut), when translated
 		reason    string // substring of the connection.url reason, when blocking
 	}{
 		{
 			name: "sslmode", url: "jdbc:postgresql://pg.internal.example/shop?sslmode=verify-full",
-			want: "postgres://conduit:${KC_MY_CONNECTION_PASSWORD}@pg.internal.example:5432/shop?search_path=public&sslmode=verify-full",
+			want: "postgres://conduit:{connection.password}@pg.internal.example:5432/shop?search_path=public&sslmode=verify-full",
 		},
 		{name: "bad sslmode", url: "jdbc:postgresql://pg.internal.example/shop?sslmode=bogus", reason: "sslmode is not one of"},
 		{name: "ssl", url: "jdbc:postgresql://pg.internal.example/shop?ssl=true", reason: "driver parameters with no equivalent (ssl)"},
@@ -166,7 +167,7 @@ func TestJDBCSource_URLParameters(t *testing.T) {
 			if tt.reason == "" {
 				is.Equal(e.Status, kcmigrate.StatusTranslated)
 				is.True(!e.Blocking)
-				is.Equal(setting(t, urlLine, p), tt.want)
+				is.Equal(connOut(t, rc, setting(t, urlLine, p)), tt.want)
 				return
 			}
 			is.True(e.Blocking)
@@ -297,18 +298,19 @@ func assertNothingHostile(t *testing.T, res Result, pipeline, raw, encoded strin
 
 // A safe user and password in the url's parameters are used as if they were
 // connection.user and connection.password: the user is validated, the password
-// becomes a variable, and the connection string is rebuilt without them. A
+// makes the url one variable, and its shape is rebuilt without them. A
 // parameter that disagrees with the key is a conflict, never a guess.
 func TestJDBCSource_URLCredentials(t *testing.T) {
 	is := is.New(t)
 	cfg := withKeys(jdbcPG, "connection.url", "jdbc:postgresql://pg.internal.example:5432/shop?user=bob&password=PLACEHOLDER_SECRET_URL", "table.whitelist", "public.orders")
 	cfg = strings.ReplaceAll(strings.ReplaceAll(cfg, "connection.user=conduit\n", ""), "connection.password=PLACEHOLDER_SECRET_PW\n", "")
 	res, rc, p := jdbcRun(t, cfg, false)
-	is.Equal(setting(t, urlLine, p), "postgres://bob:${KC_MY_CONNECTION_URL}@pg.internal.example:5432/shop?search_path=public")
+	is.Equal(setting(t, urlLine, p), "${KC_MY_SOURCE_URL}")
+	is.Equal(connOut(t, rc, setting(t, urlLine, p)), "postgres://bob:{connection.url password parameter}@pg.internal.example:5432/shop?search_path=public")
 	is.True(!strings.Contains(p, "PLACEHOLDER_SECRET_URL"))
 	e := entryFor(rc, "connection.url")
 	is.True(e.Secret)
-	is.Equal(e.Target.Env, "KC_MY_CONNECTION_URL")
+	is.Equal(e.Target.Env, "KC_MY_SOURCE_URL")
 	is.True(!strings.Contains(jsonOf(t, res.Report), "PLACEHOLDER_SECRET_URL"))
 
 	// Disagreeing user.
@@ -328,19 +330,21 @@ func jsonOf(t *testing.T, v any) string {
 	return string(b)
 }
 
-// A user or password that is a whole config-provider reference becomes a
-// variable, the user too, and nothing of the reference's value is guessed.
+// A user or password that is a whole config-provider reference is not known
+// to migrate, the user too: the connection string is one variable, and nothing
+// of the reference's value is guessed.
 func TestJDBCSource_ReferencesAreVariables(t *testing.T) {
 	is := is.New(t)
 	cfg := withKeys(jdbcPG, "connection.user", "${file:/etc/kc/db.properties:user}", "connection.password", "${file:/etc/kc/db.properties:password}", "table.whitelist", "public.orders")
 	_, rc, p := jdbcRun(t, cfg, false)
-	is.Equal(setting(t, urlLine, p), "postgres://${KC_MY_CONNECTION_USER}:${KC_MY_CONNECTION_PASSWORD}@pg.internal.example:5432/shop?search_path=public")
+	is.Equal(setting(t, urlLine, p), "${KC_MY_SOURCE_URL}")
+	is.Equal(connOut(t, rc, setting(t, urlLine, p)), "postgres://{connection.user}:{connection.password}@pg.internal.example:5432/shop?search_path=public")
 	is.True(entryFor(rc, "connection.user").Secret)
 	is.True(!strings.Contains(p, "/etc/kc"))
 
 	cfg = withKeys(jdbcMySQL, "connection.user", "${file:/etc/kc/db.properties:user}", "table.whitelist", "orders")
-	_, _, p = jdbcRun(t, cfg, false)
-	is.Equal(setting(t, dsnLine, p), "${KC_MY_CONNECTION_USER}:${KC_MY_CONNECTION_PASSWORD}@tcp(mysql.internal.example:3306)/shop?tls=false")
+	_, rc, p = jdbcRun(t, cfg, false)
+	is.Equal(connOut(t, rc, setting(t, dsnLine, p)), "{connection.user}:{connection.password}@tcp(mysql.internal.example:3306)/shop?tls=false")
 }
 
 // Without a user the source would connect as the user the client library picks
@@ -420,7 +424,7 @@ func TestJDBCSource_Tables(t *testing.T) {
 			is.True(!e.Blocking)
 			is.Equal(setting(t, tablesLine, p), tt.tables)
 			if tt.dialect == "pg" {
-				is.True(strings.Contains(setting(t, urlLine, p), "search_path="+tt.path))
+				is.True(strings.Contains(connOut(t, rc, setting(t, urlLine, p)), "search_path="+tt.path))
 			}
 			// MySQL: the source reads each entry as an unanchored Go regexp over bare
 			// table names (source.go processTableRule, v0.6.0), so anchoring is what

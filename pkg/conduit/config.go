@@ -472,6 +472,7 @@ type Config struct {
 		CPUProfile   string `long:"dev.cpuprofile" usage:"write CPU profile to file"`
 		MemProfile   string `long:"dev.memprofile" usage:"write memory profile to file"`
 		BlockProfile string `long:"dev.blockprofile" usage:"write block profile to file"`
+		MutexProfile string `long:"dev.mutexprofile" usage:"write mutex contention profile to file"`
 
 		// Enabled turns on the hot-reload dev watcher (see pkg/conduit/dev
 		// and docs/design-documents/20260712-pipeline-dev-hot-reload.md §4).

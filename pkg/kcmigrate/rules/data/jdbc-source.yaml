@@ -64,7 +64,7 @@ keys:
     secret: true
     diff: secret
     status: translated
-    reason: "Becomes the password of the source's connection string, as a variable. The variable's value is substituted into the connection string as written, so it must not contain @ : / ? # % or whitespace."
+    reason: "Becomes the password of the source's connection string, which is then one variable the operator writes whole, with the password percent-encoded in a url (see the connection-variable note)."
     emit: {kind: jdbc-credential, part: password}
   - key: jdbc.credentials.provider.class
     diff: behavior

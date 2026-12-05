@@ -1,0 +1,22 @@
+version: "2.2"
+pipelines:
+  - id: es-single-url
+    status: stopped
+    description: Migrated from Kafka Connect connector "es-single-url" (io.confluent.connect.elasticsearch.ElasticsearchSinkConnector) by conduit <VERSION>; report sha256:<REPORT_SHA256>
+    connectors:
+      - id: source
+        type: source
+        plugin: builtin:kafka
+        settings:
+          groupID: connect-es-single-url
+          readFromBeginning: "true"
+          servers: ${KC_ES_SINGLE_URL_SOURCE_SERVERS}
+          topics: orders
+      - id: destination
+        type: destination
+        plugin: elasticsearch
+        settings:
+          host: http://es.internal.example:9200
+          sdk.batch.delay: 20ms
+          sdk.batch.size: "500"
+          version: ${KC_ES_SINGLE_URL_ES_VERSION}

@@ -86,9 +86,9 @@
           },
           "target": {
             "configPath": "/pipelines/0/connectors/0/settings/dsn",
-            "env": "KC_JDBC_SOURCE_MYSQL_01_CONNECTION_PASSWORD"
+            "env": "KC_JDBC_SOURCE_MYSQL_01_SOURCE_DSN"
           },
-          "reason": "Becomes the password of the source's connection string, as a variable. The variable's value is substituted into the connection string as written, so it must not contain @ : / ? # % or whitespace.",
+          "reason": "Becomes the password of the source's connection string, which is then one variable the operator writes whole, with the password percent-encoded in a url (see the connection-variable note). The value goes into the variable KC_JDBC_SOURCE_MYSQL_01_SOURCE_DSN, which holds the whole dsn (see secrets.env.template).",
           "blocking": false,
           "secret": true
         },
@@ -147,10 +147,17 @@
         },
         {
           "code": "kc.default_differs",
-          "reason": "connection.url does not disable TLS (sslMode=DISABLED or useSSL=false), so the connection is encrypted when the server offers it. migrate does not write a dsn without a TLS decision: the default dsn is plaintext, which would be a TLS downgrade. The tls parameter of the dsn is a variable.",
-          "fix": "Set the tls variable of the pipeline (see secrets.env.template) to true, skip-verify, preferred or false and check that the connection is encrypted, or add sslMode=DISABLED to connection.url to accept plaintext.",
+          "reason": "connection.url does not disable TLS (sslMode=DISABLED or useSSL=false), so the connection is encrypted when the server offers it. migrate does not write a dsn without a TLS decision: the default dsn is plaintext, which would be a TLS downgrade. The tls parameter of the dsn is the operator's to set.",
+          "fix": "Set the tls parameter of the source's dsn (see secrets.env.template) to true, skip-verify, preferred or false and check that the connection is encrypted, or add sslMode=DISABLED to connection.url to accept plaintext.",
           "blocking": true,
           "rule": "jdbc-source-pipeline/tls"
+        },
+        {
+          "code": "kc.setting_required",
+          "reason": "Parts of the source's dsn are not known to migrate (connection.password, tls: a secret, a config-provider reference or a value the operator decides), and migrate never puts a variable into one part of a connection string: Conduit substitutes a variable without encoding it, so a value with '@', '/', '?', a space or a quote would change the host or another part. The whole dsn is the variable KC_JDBC_SOURCE_MYSQL_01_SOURCE_DSN.",
+          "fix": "Set KC_JDBC_SOURCE_MYSQL_01_SOURCE_DSN to the complete dsn, `connect_user:{connection.password}@tcp(mysql.internal.example:3306)/demo?tls={tls: true, skip-verify, preferred or false}`, with the placeholders filled in; write the password as it is (go-sql-driver reads it between the first ':' and the last '@' before the last '/'), a user without ':' and a database without '/', and query-escape every parameter value, or a parameter is added or changed (tls=false&...) (see secrets.env.template).",
+          "blocking": false,
+          "rule": "jdbc-source-pipeline/connection-variable"
         },
         {
           "code": "kc.setting_required",

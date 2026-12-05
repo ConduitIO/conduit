@@ -1,0 +1,27 @@
+| arm | n | median rate/s | min-max rate/s | spread (max-min)/median | median lag start -> end (events) | WAL MB/s | walsender CPU% | admissibility |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| conduit-kafka | 5 | 152,708 | 149,830 - 153,080 | 2.1% | 677,861 -> 2,039,830 | 34.3 | 40 | ok |
+| conduit-kafka-aa | 5 | 152,616 | 152,159 - 152,713 | 0.4% | 684,472 -> 2,063,942 | 34.3 | 40 | ok |
+| connect-kafka | 5 | 158,777 | 157,962 - 161,898 | 2.5% | 690,924 -> 1,607,279 | 34.2 | 41 | ok |
+| connect-kafka-aa | 5 | 160,372 | 157,955 - 161,300 | 2.1% | 641,567 -> 1,534,385 | 34.2 | 41 | ok |
+| loader-ceiling | 5 | 365,125 | 364,050 - 367,512 | 0.9% | 105,000 -> 94,000 | 70.8 | n/a | ceiling (not an arm) |
+
+## Liveness
+
+All arms delivered rows in every measured round, and the loader met its target in all 25 round(s) it reported on. See ../README.md, "The ceiling rule", for what this check is and is not.
+
+## Admissibility
+
+Measured loader ceiling (`loader-ceiling`, no CDC arm attached, flat out): **365,125 ops/s**, WAL **70.8 MB/s**. Margin 5%.
+
+- conduit-kafka: admissible — 152,708 ops/s is 42% of the loader ceiling.
+- conduit-kafka-aa: admissible — 152,616 ops/s is 42% of the loader ceiling.
+- connect-kafka: admissible — 158,777 ops/s is 43% of the loader ceiling.
+- connect-kafka-aa: admissible — 160,372 ops/s is 44% of the loader ceiling.
+
+| pair | median ratio (conduit / connect) | per-round ratios |
+| --- | --- | --- |
+| conduit-kafka vs connect-kafka | 0.962 | 0.964, 0.969, 0.962, 0.939, 0.946 |
+| conduit-kafka-aa vs connect-kafka | 0.958 | 0.964, 0.964, 0.958, 0.957, 0.943 |
+
+A/A (conduit-kafka vs conduit-kafka-aa): per-round |delta| median 0.36%, max 1.83%

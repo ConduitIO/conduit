@@ -9,7 +9,7 @@ pipelines:
         plugin: builtin:postgres
         settings:
           tables: orders,items
-          url: postgres://${KC_JDBC_SRC_CONFIG_PROVIDER_CONNECTION_USER}:${KC_JDBC_SRC_CONFIG_PROVIDER_CONNECTION_PASSWORD}@pg.internal.example:5432/shop?search_path=public
+          url: ${KC_JDBC_SRC_CONFIG_PROVIDER_SOURCE_URL}
       - id: destination
         type: destination
         plugin: builtin:kafka
