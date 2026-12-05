@@ -18,6 +18,7 @@ import (
 	"context"
 
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/pipeline"
 	"github.com/conduitio/conduit/pkg/processor"
 	"github.com/conduitio/conduit/pkg/provisioning/config"
@@ -46,7 +47,15 @@ func (s *Service) importPipeline(ctx context.Context, newConfig config.Pipeline,
 	}
 
 	// A pipeline deployed by v0.17 to v0.22 stores doubled ids (legacy_ids.go).
-	newConfig = alignLegacyIDs(oldConfig, newConfig)
+	// Without this, a restart with the pipeline's file in pipelines.path plans
+	// a delete and create of every connector and is refused for the dropped
+	// source position.
+	// guard: init-legacy-id-alias tests=TestService_Init_LegacyDoubledIDs
+	if aligned := alignLegacyIDs(oldConfig, newConfig); aliasedIDs(newConfig, aligned) != nil {
+		s.logger.Info(ctx).Str(log.PipelineIDField, newConfig.ID).Strs("ids", aliasedIDs(newConfig, aligned)).
+			Msg("matched the ids in the config to the ids a v0.17 to v0.22 deploy stored (<pipeline>:<pipeline>:<id>); the stored ids are kept")
+		newConfig = aligned
+	}
 
 	builder := s.newActionsBuilder()
 	builder.pipelineProvisionType = provisionedBy

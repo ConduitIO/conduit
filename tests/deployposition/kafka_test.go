@@ -231,3 +231,61 @@ func TestKafka_RenamedSourceInPipelinesPath_RefusedAtRestart(t *testing.T) {
 	}
 	srv3.stop(t)
 }
+
+// TestKafka_UpgradedDeploy_FileInPipelinesPath_RestartKeepsPosition is the
+// second documented remedy of provisioning.pipeline_origin_unknown on real
+// binaries: a Kafka pipeline deployed by v0.22.0 (connectors stored as
+// kp:kp:src, delivered 1..10, source starts at the end), the server replaced by
+// this tree's binary, 11..20 produced while it was down, and the pipeline's
+// file put into pipelines.path. The restart must match the file's ids to the
+// stored ones (no delete, no refusal): 11..20 arrive, then 21..30, so the
+// output is exactly 1..30 and the stored connector id is still kp:kp:src.
+// Without the alignment in importPipeline the restart is refused with
+// position_reset_refused. Needs CONDUIT_DEPLOYPOSITION_OLD_BIN (v0.22.0).
+func TestKafka_UpgradedDeploy_FileInPipelinesPath_RestartKeepsPosition(t *testing.T) {
+	addr := kafkaAddr(t)
+	oldBin := os.Getenv(oldBinEnvVar)
+	if oldBin == "" {
+		t.Skipf("set %s to a binary built from v0.22.0", oldBinEnvVar)
+	}
+	e := env{bin: oldBin, dir: t.TempDir(), grpc: freeAddr(t), http: freeAddr(t)}
+	e.kafkaLayout(t)
+	topic := "upgrade-" + fmt.Sprint(time.Now().UnixNano())
+	out := filepath.Join(e.dir, "output.txt")
+	spec := filepath.Join(e.dir, "deploy.yaml")
+	if err := os.WriteFile(spec, []byte(kafkaPipelineYAML("kp", topic, addr, out, "stopped", "src")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	createTopic(t, addr, topic)
+	oldSrv := e.startServer(t)
+	if o, err := e.cli(t, "pipelines", "deploy", spec, "--apply", "--yes"); err != nil {
+		t.Fatalf("deploy with v0.22.0: %v\n%s", err, o)
+	}
+	if o, err := e.cli(t, "pipelines", "start", "kp"); err != nil {
+		t.Fatalf("start: %v\n%s", err, o)
+	}
+	settle()
+	produce(t, addr, topic, 1, 10)
+	waitDelivered(t, out, 10, oldSrv)
+	oldSrv.stop(t)
+	produce(t, addr, topic, 11, 20)
+
+	// The upgrade, and the file put back.
+	file := filepath.Join(e.dir, "pipelines", "kp.yaml")
+	if err := os.WriteFile(file, []byte(kafkaPipelineYAML("kp", topic, addr, out, "running", "src")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.bin = binary(t)
+	srv := e.startServer(t)
+	defer srv.stop(t)
+
+	waitDelivered(t, out, 20, srv)
+	if o, err := e.cli(t, "pipelines", "describe", "kp"); err != nil || strings.Contains(o, "position_reset_refused") || !strings.Contains(o, "kp:kp:src") {
+		t.Fatalf("the restart must keep the stored connector kp:kp:src and not refuse: err=%v\n%s\nserver:\n%s", err, o, srv.output())
+	}
+	produce(t, addr, topic, 21, 30)
+	waitDelivered(t, out, 30, srv)
+	time.Sleep(2 * time.Second) // give a replay time to show up
+	wantSequence(t, delivered(t, out), 30)
+}

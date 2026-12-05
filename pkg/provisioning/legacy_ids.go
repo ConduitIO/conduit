@@ -112,3 +112,24 @@ func (s *Service) alignedToStored(ctx context.Context, desired config.Pipeline) 
 	}
 	return alignLegacyIDs(old, desired)
 }
+
+// aliasedIDs lists "desired -> stored" for every id alignLegacyIDs changed, for
+// the log line that makes the mapping auditable. It is nil when none changed.
+func aliasedIDs(before, after config.Pipeline) []string {
+	var out []string
+	add := func(a, b string) {
+		if a != b {
+			out = append(out, a+" -> "+b)
+		}
+	}
+	for i, c := range before.Connectors {
+		add(c.ID, after.Connectors[i].ID)
+		for j, p := range c.Processors {
+			add(p.ID, after.Connectors[i].Processors[j].ID)
+		}
+	}
+	for i, p := range before.Processors {
+		add(p.ID, after.Processors[i].ID)
+	}
+	return out
+}

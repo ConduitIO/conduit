@@ -15,12 +15,19 @@
 package provisioning
 
 import (
+	"bytes"
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 
+	"github.com/conduitio/conduit-commons/opencdc"
+	"github.com/conduitio/conduit/pkg/connector"
 	"github.com/conduitio/conduit/pkg/foundation/log"
+	"github.com/conduitio/conduit/pkg/pipeline"
 	"github.com/conduitio/conduit/pkg/provisioning/config"
 	"github.com/matryer/is"
+	"github.com/rs/zerolog"
 	"go.uber.org/mock/gomock"
 )
 
@@ -139,6 +146,88 @@ func TestPlan_LegacyDoubledIDs_ChangeKeepsStoredID(t *testing.T) {
 	is.NoErr(err)
 	is.Equal(len(diff.Changes), 1)
 	is.Equal(diff.Changes[0].ID, "p1:p1:src")
+	is.Equal(diff.Changes[0].Action, ChangeActionUpdate)
+	is.Equal(len(diff.PositionDrops()), 0)
+}
+
+const legacyFile = `version: "2.2"
+pipelines:
+  - id: p1
+    status: stopped
+    name: p1
+    connectors:
+      - id: src
+        type: source
+        plugin: builtin:generator
+      - id: dst
+        type: destination
+        plugin: builtin:log
+`
+
+// TestService_Init_LegacyDoubledIDs: a pipeline deployed by v0.17 to v0.22 is
+// stored as p1:p1:src and p1:p1:dst. Its file is put back in pipelines.path
+// (the second documented remedy of pipeline_origin_unknown) and Conduit
+// restarts. Init must match the file's ids to the stored ones: no delete, no
+// create (the strict mocks have no expectation for either) and no
+// position_reset_refused for the source, whose position is stored. Without the
+// alignment in importPipeline the restart plans delete p1:p1:src and create
+// p1:src and is refused.
+func TestService_Init_LegacyDoubledIDs(t *testing.T) {
+	is := is.New(t)
+	ctrl := gomock.NewController(t)
+	var logs bytes.Buffer
+	service, pipSrv, connSrv, procSrv, _, _ := newTestService(ctrl, log.New(zerolog.New(&logs)))
+	dir := t.TempDir()
+	is.NoErr(os.WriteFile(filepath.Join(dir, "p1.yaml"), []byte(legacyFile), 0o600))
+	service.pipelinesPath = dir
+
+	dlq := dlqFixture()
+	dlq.Settings = map[string]string{"level": "warn", "message": "record delivery failed"} // the defaults the file gets
+	stored := config.Pipeline{
+		ID: "p1", Name: "p1", Status: config.StatusStopped, DLQ: dlq,
+		Connectors: []config.Connector{
+			{ID: "p1:p1:src", Name: "src", Type: config.TypeSource, Plugin: "builtin:generator"},
+			{ID: "p1:p1:dst", Name: "dst", Type: config.TypeDestination, Plugin: "builtin:log"},
+		},
+	}
+	connSrv.EXPECT().Get(gomock.Any(), "p1:p1:src").Return(&connector.Instance{
+		ID: "p1:p1:src", Type: connector.TypeSource, PipelineID: "p1", Plugin: "builtin:generator",
+		Config: connector.Config{Name: "src"},
+		State:  connector.SourceState{Position: opencdc.Position("10")},
+	}, nil).AnyTimes()
+	expectExportAs(pipSrv, connSrv, procSrv, stored, pipeline.ProvisionTypeConfig)
+	pipSrv.EXPECT().List(gomock.Any()).Return(map[string]*pipeline.Instance{})
+
+	is.NoErr(service.Init(context.Background()))
+	is.True(bytes.Contains(logs.Bytes(), []byte("p1:src -> p1:p1:src"))) // the mapping is logged
+}
+
+// TestPlan_LiteralPipelinePrefixedID_ChangedToPlainID_UpdatesInPlace pins a
+// known ambiguity (see alignLegacyIDs): a file id that is literally `p1:x` is
+// stored as `p1:p1:x`, the same as a legacy `x`. Changing that id to `x` plans
+// an in-place update of the stored connector, never a delete, so its position
+// is kept (as for any settings edit on an unchanged id). Do not turn this into
+// a drop by accident.
+func TestPlan_LiteralPipelinePrefixedID_ChangedToPlainID_UpdatesInPlace(t *testing.T) {
+	is := is.New(t)
+	ctrl := gomock.NewController(t)
+	srv, pipSrv, connSrv, procSrv, _, _ := newTestService(ctrl, log.Nop())
+	stored := config.Pipeline{
+		ID: "p1", DLQ: dlqFixture(),
+		Connectors: []config.Connector{
+			{ID: "p1:p1:x", Type: config.TypeSource, Plugin: "builtin:file", Settings: map[string]string{"path": "/a"}},
+		},
+	}
+	expectExport(pipSrv, connSrv, procSrv, stored)
+
+	desired := stored
+	desired.Connectors = []config.Connector{
+		{ID: "p1:x", Type: config.TypeSource, Plugin: "builtin:file", Settings: map[string]string{"path": "/b"}},
+	}
+	diff, err := srv.Plan(context.Background(), desired)
+	is.NoErr(err)
+	is.Equal(len(diff.Changes), 1)
+	is.Equal(diff.Changes[0].ID, "p1:p1:x")
 	is.Equal(diff.Changes[0].Action, ChangeActionUpdate)
 	is.Equal(len(diff.PositionDrops()), 0)
 }
