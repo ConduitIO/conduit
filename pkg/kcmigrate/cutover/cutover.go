@@ -397,6 +397,19 @@ func (p *Prepared) createSlot(ctx context.Context) error {
 		return pgErr("cannot read the session's backend_start", err)
 	}
 	j.Slot.CreatingPID, j.Slot.CreatingBackendStart = int32(p.Session.PID), start //nolint:gosec // pid fits
+	// Invariant 3: the walsender Debezium streams with is recorded before C
+	// exists, and never again: a task restart from here on (a config changed
+	// and changed back) gets another pid, which the check before the stop
+	// refuses, however long a killed run waits before it is resumed (round 9
+	// on #3591). None streaming records 0, refused at Continue.
+	dbz, err := ReadSlot(ctx, p.Q, p.Server.VersionNum, pp.DebeziumSlot)
+	if err != nil {
+		return err
+	}
+	j.Debezium.WalsenderPID = 0
+	if dbz != nil && dbz.Active && dbz.ActivePID != nil {
+		j.Debezium.WalsenderPID = *dbz.ActivePID
+	}
 	j.Step = StepCreatingSlot
 	if err := j.Write(pp.JournalDir); err != nil {
 		return err

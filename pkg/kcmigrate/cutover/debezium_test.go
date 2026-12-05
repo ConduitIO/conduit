@@ -104,13 +104,24 @@ func TestCheckStopped_Table(t *testing.T) {
 // refused.
 func TestCheckStopSupported(t *testing.T) {
 	is := is.New(t)
-	for _, v := range []string{"3.5.0", "3.5.2", "3.9.1", "4.0.0", "4.1.0", "10.0.0"} {
+	for _, v := range []string{
+		"3.5.0", "3.5.2", "3.9.1", "4.0.0", "4.1.0", "10.0.0",
+		// Confluent Platform 7.y ships Kafka 3.y. Observed on
+		// confluentinc/cp-kafka-connect 7.5.0: GET / {"version":"7.5.0-ccs"},
+		// PUT /connectors/hb/stop 204, then STOPPED with tasks [] and
+		// GET /config 200 (round 9 on #3591).
+		"7.5.0-ccs", "7.5.3-ccs", "7.9.0-ccs",
+	} {
 		is.NoErr(checkStopSupported(v))
 	}
 	for _, v := range []string{
 		"3.4.1", "3.4.0", "3.0.0", "2.8.2", // older than 3.5: stop by DELETE only
 		"", "x", "3", "3.5", "3.x.1", " 3.5.0", "3.5.0-SNAPSHOT", // missing or unparseable
-		"7.5.0-ccs", "7.4.0-ce", // Confluent Platform numbers, not Kafka's
+		// Observed on cp-kafka-connect 7.4.0: GET / {"version":"7.4.0-ccs"},
+		// PUT /connectors/{name}/stop 404 (round 9 on #3591).
+		"7.4.0-ccs", "7.0.1-ccs", "6.2.0-ccs",
+		// Not checked against a real worker, or another vendor's suffix.
+		"8.0.0-ccs", "7.5.0-ce", "7.5.0-ccs-1", "7.5-ccs", "3.6.0-ccs", "3.6.0-redhat-00001",
 	} {
 		err := checkStopSupported(v)
 		is.Equal(reason(err), "migrate.kafka_connect.stop_unsupported")
@@ -199,7 +210,7 @@ func versionWorker(t *testing.T, version string) (url string, others *atomic.Int
 // else.
 func TestPrepare_RefusesAWorkerThatCannotStop(t *testing.T) {
 	is := is.New(t)
-	for _, v := range []string{"3.4.1", "", "7.5.0-ccs"} {
+	for _, v := range []string{"3.4.1", "", "7.4.0-ccs"} {
 		u, others := versionWorker(t, v)
 		_, err := Prepare(context.Background(), Params{Pipeline: "p", Connector: "c", ConduitSlot: "cdc", DebeziumSlot: "dbz", ConnectURL: u, PGURL: "postgres://127.0.0.1:1/x", JournalDir: t.TempDir()})
 		if v == "" {

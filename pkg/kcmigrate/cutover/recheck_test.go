@@ -198,7 +198,7 @@ func newRecheckFixture(t *testing.T, step Step, status string) *recheckFixture {
 		case r.Method == http.MethodGet && r.URL.Path == "/":
 			_, _ = w.Write([]byte(`{"version":"4.0.0"}`))
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/status"):
-			tasks := `[{"id":0,"state":"RUNNING"}]`
+			tasks := fmt.Sprintf(`[{"id":0,"state":%q}]`, f.status)
 			if f.status == stateStopped {
 				tasks = `[]`
 			}
@@ -230,7 +230,7 @@ func newRecheckFixture(t *testing.T, step Step, status string) *recheckFixture {
 		Pipeline: "p", Step: step,
 		Debezium: JournalDebezium{
 			Connector: "c", SlotName: "dbz", PublicationName: "dbzpub", PublicationIdentity: id, FlushAtWait: "0/200",
-			StopMethod: stopMethodStop, WalsenderPID: fixturePID,
+			StopMethod: stopMethodStop, WalsenderPID: fixturePID, StopRequested: status == stateStopped,
 			Config: &JournalConfig{Name: "c", Config: redactConfig(f.config), Redacted: true},
 		},
 		Publication: JournalPublication{Name: "conduitpub", Tables: []Table{a, b}},
@@ -322,10 +322,10 @@ func TestRecheckCaptured_RunningUnchanged(t *testing.T) {
 	is := is.New(t)
 	f := newRecheckFixture(t, StepConfigSaved, stateRunning)
 	f.setConfig("database.password", "rotated")
-	is.NoErr(f.p.recheckCaptured(context.Background(), f.d, false, true))
+	is.NoErr(f.p.recheckCaptured(context.Background(), f.d, false))
 	// A stopped connector has no walsender, and none is compared.
 	f.cat.activePID = nil
-	is.NoErr(f.p.recheckCaptured(context.Background(), f.d, true, false))
+	is.NoErr(f.p.recheckCaptured(context.Background(), f.d, true))
 }
 
 func TestChangedConfigKeys(t *testing.T) {
@@ -357,15 +357,15 @@ func TestChangedConfigKeys(t *testing.T) {
 func TestDecideConnectorUnchanged(t *testing.T) {
 	is := is.New(t)
 	pid := func(v int32) *int32 { return &v }
-	is.NoErr(decideConnectorUnchanged(false, "c", nil, true, 7, pid(7)))
-	is.NoErr(decideConnectorUnchanged(true, "c", nil, false, 7, nil)) // stopped: no walsender compared
-	is.NoErr(decideConnectorUnchanged(false, "c", nil, false, 0, nil))
+	is.NoErr(decideConnectorUnchanged(false, "c", nil, 7, pid(7)))
+	is.NoErr(decideConnectorUnchanged(true, "c", nil, 7, nil)) // after the cutover's stop: no walsender compared
+	is.NoErr(decideConnectorUnchanged(true, "c", nil, 0, nil))
 
-	err := decideConnectorUnchanged(false, "c", []string{"table.include.list", "slot.name"}, true, 7, pid(7))
+	err := decideConnectorUnchanged(false, "c", []string{"table.include.list", "slot.name"}, 7, pid(7))
 	is.Equal(reason(err), reasonConnectorChanged)
 	is.True(strings.Contains(err.Error(), "table.include.list, slot.name"))
 	is.True(strings.Contains(suggestion(err), "Nothing was stopped"))
-	err = decideConnectorUnchanged(true, "c", []string{"snapshot.mode"}, false, 7, nil)
+	err = decideConnectorUnchanged(true, "c", []string{"snapshot.mode"}, 7, nil)
 	is.Equal(reason(err), reasonConnectorChanged)
 	is.True(strings.Contains(suggestion(err), "Debezium is stopped"))
 
@@ -373,9 +373,10 @@ func TestDecideConnectorUnchanged(t *testing.T) {
 		recorded int32
 		live     *int32
 	}{{7, pid(8)}, {7, nil}, {0, pid(7)}, {0, nil}} {
-		err := decideConnectorUnchanged(false, "c", nil, true, tc.recorded, tc.live)
+		err := decideConnectorUnchanged(false, "c", nil, tc.recorded, tc.live)
 		is.Equal(reason(err), reasonConnectorChanged)
 		is.True(strings.Contains(err.Error(), "restarted"))
+		is.True(strings.Contains(err.Error(), "network blip")) // the known false refusal is named
 	}
 }
 
@@ -386,9 +387,9 @@ func TestRecheckCaptured_Decoderbufs(t *testing.T) {
 	f.cat.plugin = pluginDecoderbufs
 	f.p.Journal.Debezium.PublicationIdentity = ""
 	f.cat.pubTables = nil
-	is.NoErr(f.p.recheckCaptured(context.Background(), f.d, true, false))
+	is.NoErr(f.p.recheckCaptured(context.Background(), f.d, true))
 	f.cat.catalog = append(f.cat.catalog, Table{"PUBLIC", "B"})
-	is.Equal(reason(f.p.recheckCaptured(context.Background(), f.d, true, false)), "postgres.import.tables_not_captured")
+	is.Equal(reason(f.p.recheckCaptured(context.Background(), f.d, true)), "postgres.import.tables_not_captured")
 }
 
 func TestDecideCapturedUnchanged(t *testing.T) {
@@ -410,4 +411,67 @@ func TestDecideCapturedUnchanged(t *testing.T) {
 	is.True(strings.Contains(err.Error(), "added back"))
 	is.True(strings.Contains(suggestion(err), "Debezium is stopped"))
 	is.Equal(reason(decideCapturedUnchanged(false, "p", []Table{a}, []Table{a}, "v1:x", "")), nc)
+}
+
+// Invariant 3: only a RUNNING connector with every task RUNNING is checked
+// and stopped, and only a STOPPED one this cutover stopped is observed
+// (round 9 on #3591: a manual stop and a pause each hid a config changed and
+// changed back on a real Debezium).
+func TestDecideStopAction(t *testing.T) {
+	is := is.New(t)
+	run := func(s string) []connectrest.Task { return []connectrest.Task{{ID: 0, State: s}} }
+	a, err := decideStopAction("c", connectrest.Status{State: stateRunning, Tasks: run(stateRunning)}, true, false)
+	is.NoErr(err)
+	is.Equal(a, actionCheckAndStop)
+	a, err = decideStopAction("c", connectrest.Status{State: stateRunning, Tasks: run(stateRunning)}, true, true) // killed before the PUT
+	is.NoErr(err)
+	is.Equal(a, actionCheckAndStop)
+	a, err = decideStopAction("c", connectrest.Status{State: stateStopped}, true, true)
+	is.NoErr(err)
+	is.Equal(a, actionAwaitStop)
+	a, err = decideStopAction("c", connectrest.Status{State: stateStopped, Tasks: run(stateRunning)}, true, true) // finishing
+	is.NoErr(err)
+	is.Equal(a, actionAwaitStop)
+
+	for name, tc := range map[string]struct {
+		st            connectrest.Status
+		found, stopRq bool
+	}{
+		"stopped by hand":            {connectrest.Status{State: stateStopped}, true, false},
+		"stopped by hand, finishing": {connectrest.Status{State: stateStopped, Tasks: run(stateRunning)}, true, false},
+		"paused":                     {connectrest.Status{State: "PAUSED", Tasks: run("PAUSED")}, true, false},
+		"paused after our request":   {connectrest.Status{State: "PAUSED", Tasks: run("PAUSED")}, true, true},
+		"unassigned":                 {connectrest.Status{State: "UNASSIGNED", Tasks: run("UNASSIGNED")}, true, false},
+		"restarting":                 {connectrest.Status{State: "RESTARTING", Tasks: run("RESTARTING")}, true, false},
+		"failed":                     {connectrest.Status{State: "FAILED", Tasks: run("FAILED")}, true, false},
+		"task failed":                {connectrest.Status{State: stateRunning, Tasks: run("FAILED")}, true, false},
+		"task unassigned":            {connectrest.Status{State: stateRunning, Tasks: run("UNASSIGNED")}, true, false},
+		"no task":                    {connectrest.Status{State: stateRunning}, true, false},
+		"gone":                       {connectrest.Status{}, false, true},
+	} {
+		_, err := decideStopAction("c", tc.st, tc.found, tc.stopRq)
+		is.Equal(reason(err), "migrate.kafka_connect.connector_unchecked") // name
+		is.True(strings.Contains(suggestion(err), "start the cutover over"))
+		_ = name
+	}
+}
+
+// Through stopDebezium: a PAUSED connector, and a STOPPED one this cutover did
+// not stop, are refused and nothing is stopped or journalled as stopped.
+func TestStopDebezium_RefusesAConnectorItCannotCheck(t *testing.T) {
+	for _, tc := range []struct {
+		status    string
+		requested bool
+	}{{"PAUSED", false}, {stateStopped, false}, {"UNASSIGNED", false}} {
+		t.Run(tc.status, func(t *testing.T) {
+			is := is.New(t)
+			f := newRecheckFixture(t, StepStopping, tc.status)
+			f.p.Journal.Debezium.StopRequested = tc.requested
+			_, err := f.p.stopDebezium(context.Background(), f.d)
+			is.Equal(reason(err), "migrate.kafka_connect.connector_unchecked")
+			is.Equal(f.stops.Load(), int32(0))
+			is.Equal(f.p.Journal.Step, StepStopping)
+			is.True(!f.p.Journal.Debezium.StopRequested)
+		})
+	}
 }

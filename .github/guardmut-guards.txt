@@ -25,6 +25,7 @@ cutover-adopt-exact
 cutover-captured-tables-equal
 cutover-captured-tables-unchanged
 cutover-captured-within-publication
+cutover-check-only-running
 cutover-conduit-publication-tables
 cutover-connector-config-unchanged
 cutover-connector-name-one-segment
@@ -44,6 +45,7 @@ cutover-slot-must-be-at-c
 cutover-slot-needs-journal
 cutover-stop-method-is-stop
 cutover-stop-supported
+cutover-stopped-by-cutover-only
 cutover-wait-passes-c
 dlq-engine-fatal-code-degrades
 engine-fatal-code-classified

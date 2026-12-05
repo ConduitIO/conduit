@@ -293,17 +293,41 @@ stop request, and again once Debezium's slot is inactive after the stop, before
   difference is refused with `migrate.kafka_connect.connector_changed`, which
   names the changed keys (never their values). A secret changed from one
   literal to another compares equal, since both are redacted;
-- while the connector is RUNNING (the check before the stop), the walsender
-  streaming Debezium's slot must be the one recorded when the wait began
-  (`walsenderPid` in the journal, `pg_replication_slots.active_pid`). A config
-  changed and changed back compares equal, but the task ran with the other
-  config in between. Kafka Connect exposes no task generation or config hash
-  over REST: on Kafka 4.0.0, `GET /connectors/{name}/status` returns the
-  connector's and each task's `state` and `worker_id`, and
-  `GET /connectors/{name}/tasks` each task's `id` and `config`, none of which
-  changes on a restart with the same config. Each task start opens a new
-  replication connection, so the pid does. A restart for any other reason
-  (a rebalance, a task failure and its restart) is refused too: fail closed;
+- at the check before the stop, the connector must be RUNNING with every task
+  RUNNING, and the walsender streaming Debezium's slot must be the one
+  recorded by `Prepare` (`walsenderPid` in the journal,
+  `pg_replication_slots.active_pid`). `Prepare` records it right before
+  Conduit's slot is created, with the `creating_slot` step, so before C
+  exists, and a resumed run never records it again (round 9 on #3591: a pid
+  recorded by `Continue` missed a config changed and changed back while a
+  killed run waited to be resumed). A config changed and changed back
+  compares equal, but the task ran with the other config in between. Kafka
+  Connect exposes no task generation or config hash over REST: on Kafka
+  4.0.0, `GET /connectors/{name}/status` returns the connector's and each
+  task's `state` and `worker_id`, and `GET /connectors/{name}/tasks` each
+  task's `id` and `config`, none of which changes on a restart with the same
+  config. Each task start opens a new replication connection, so the pid
+  does: on the test stack a task restart, a connector restart and a stop and
+  resume each changed it, and an identical config PUT (no restart) did not.
+  A new task cannot take the slot while the old walsender holds it, so an
+  unchanged pid is the same task. A restart for any other reason (a
+  rebalance, a task failure and its restart) is refused too: fail closed;
+- **known false refusal:** a walsender that reconnects with the connector
+  still RUNNING (a network blip; `pg_terminate_backend` on the test stack
+  changed the pid from 750 to 892) is refused the same way, because the
+  cutover cannot tell it from a restart. That is acceptable fail-closed
+  behaviour, and the error text says so;
+- the connector is stopped only by the cutover itself, right after that
+  check passes: `debezium.stopRequested` is journalled after the check and
+  before `PUT /stop`. A connector found STOPPED without it (stopped by hand),
+  PAUSED, UNASSIGNED, FAILED, RESTARTING, with a task that is not RUNNING, or
+  gone, is refused with `migrate.kafka_connect.connector_unchecked` and
+  nothing is stopped. None of them can be checked for a restart: a paused
+  connector's walsender was never compared, and a stopped one has none
+  (round 9 on #3591: a manual stop and a pause each lost a row on a real
+  Debezium). `--stop-connector` is therefore needed to finish a cutover; a
+  slot with no walsender when `Prepare` records it is refused at `Continue`;
+
 - the publication still holds the journalled tables (`CheckCapturedTables`);
 - its identity is still the recorded one. On PG 16.16 the identity changes
   when a table is dropped and added back, when a row filter is set, and when
@@ -332,14 +356,16 @@ What remains after the last check:
   (`PUT /connectors/{name}/stop`, KIP-875). `Prepare` reads the worker's
   version (`GET /`, `version`) before it connects to Postgres, and the stop
   step reads it again before the connector is touched. A version older than
-  3.5, a missing one, or one that is not a plain Apache Kafka `x.y.z` (a
-  vendor suffix such as Confluent Platform's `7.5.0-ccs`, a snapshot) is
-  refused with `migrate.kafka_connect.stop_unsupported`. A journal that
+  3.5, a missing one, or one that is neither a plain Apache Kafka `x.y.z`
+  nor a Confluent Platform `7.y.z-ccs` with y ≥ 5 (below) is refused with `migrate.kafka_connect.stop_unsupported`. A journal that
   records any stop method other than `stop` is refused the same way. There
-  is no opt-in. Confluent Platform's version-to-Kafka mapping (see the
-  `--check-rollback` notes) is used for diagnosis only; it has not been
-  verified against a real Confluent worker, so a Confluent worker is refused
-  until it is. The cutover has no `DELETE` stop and no `--offsets-from topic`
+  is no opt-in. Confluent Platform 7.y reports its own number with `-ccs`
+  and ships Kafka 3.y. Checked on `confluentinc/cp-kafka-connect` (round 9 on
+  #3591): 7.5.0 reports `7.5.0-ccs`, and `PUT /stop` answers 204 and leaves the
+  connector STOPPED with no tasks and its config served; 7.4.0 reports
+  `7.4.0-ccs`, and `PUT /stop` answers 404. So `7.y.z-ccs` with y ≥ 5 is
+  accepted as Kafka 3.y. Every other `-ccs` version (CP 8 and later has not
+  been checked) and every other vendor suffix is refused. The cutover has no `DELETE` stop and no `--offsets-from topic`
   read of the final offset. Where this document still describes the `delete`
   stop method, an older worker, or re-creating a deleted connector, that path
   is superseded by this refusal (#3591, round 8).
@@ -349,6 +375,12 @@ What remains after the last check:
   stop request leaves the config equal and is not seen after the stop, when no
   walsender is left to compare. Both restarts would have to fit in one REST
   round trip.
+- A run killed after `stopRequested` is journalled and before `PUT /stop` is
+  sent leaves the connector RUNNING, and the re-run checks it again. If,
+  before that re-run, someone changes the config, changes it back and stops
+  the connector by hand, the re-run finds it STOPPED with `stopRequested` set
+  and takes the stop as its own. That needs a kill inside one journal write
+  and a REST request, then three operator actions.
 - A change made after Debezium's walsender has exited cannot change what
   Debezium captured, but the check cannot tell it from one made just before
   the exit. It is refused too: fail closed.

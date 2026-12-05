@@ -98,10 +98,34 @@ type Observed struct {
 // connector and keep it (PUT /connectors/{name}/stop, KIP-875).
 const minStopMajor, minStopMinor = 3, 5
 
-// apacheVersion is a plain Apache Kafka version, as GET / reports it. Anything
-// else (a vendor suffix such as Confluent Platform's "7.5.0-ccs", whose
-// numbers are not Kafka's, a snapshot, an empty answer) is not compared.
-var apacheVersion = regexp.MustCompile(`^(\d+)\.(\d+)\.(\d+)$`)
+// apacheVersion is a plain Apache Kafka version, as GET / reports it.
+// confluent7Version is Confluent Platform 7.y's Kafka build, which reports
+// its own number with "-ccs": CP 7.y ships Apache Kafka 3.y. Observed on
+// confluentinc/cp-kafka-connect (round 9 on #3591): 7.5.0 reports
+// "7.5.0-ccs" and PUT /stop answers 204 and leaves the connector STOPPED with
+// no tasks, its config still served; 7.4.0 reports "7.4.0-ccs" and PUT /stop
+// answers 404. Anything else (another vendor suffix, CP 8 and later, which
+// has not been checked, a snapshot, an empty answer) is not compared.
+var (
+	apacheVersion     = regexp.MustCompile(`^(\d+)\.(\d+)\.(\d+)$`)
+	confluent7Version = regexp.MustCompile(`^7\.(\d+)\.(\d+)-ccs$`)
+)
+
+// kafkaVersionOf returns the Apache Kafka major and minor version a worker's
+// reported version stands for, and false when it is not one this command
+// compares. Pure.
+func kafkaVersionOf(v string) (major, minor int, ok bool) {
+	if m := apacheVersion.FindStringSubmatch(v); m != nil {
+		maj, err1 := strconv.Atoi(m[1])
+		mn, err2 := strconv.Atoi(m[2])
+		return maj, mn, err1 == nil && err2 == nil
+	}
+	if m := confluent7Version.FindStringSubmatch(v); m != nil {
+		mn, err := strconv.Atoi(m[1])
+		return 3, mn, err == nil
+	}
+	return 0, 0, false
+}
 
 // checkStopSupported refuses a worker that cannot stop a connector and keep
 // it. Pure.
@@ -113,27 +137,22 @@ var apacheVersion = regexp.MustCompile(`^(\d+)\.(\d+)\.(\d+)$`)
 // skipped would be in neither Kafka nor Conduit's stream (round 8 on #3591).
 // So such a worker is refused, before anything is created or stopped.
 func checkStopSupported(kafkaVersion string) error {
-	m := apacheVersion.FindStringSubmatch(kafkaVersion)
-	ok := false
-	if m != nil {
-		maj, err1 := strconv.Atoi(m[1])
-		minor, err2 := strconv.Atoi(m[2])
-		ok = err1 == nil && err2 == nil && (maj > minStopMajor || (maj == minStopMajor && minor >= minStopMinor))
-	}
+	maj, minor, known := kafkaVersionOf(kafkaVersion)
+	ok := known && (maj > minStopMajor || (maj == minStopMajor && minor >= minStopMinor))
 	// Invariant 3: a worker that can only stop by DELETE leaves a window in
 	// which a config change is not seen; refused, never run.
 	// guard: cutover-stop-supported tests=^TestCheckStopSupported$
 	if !ok {
 		why := fmt.Sprintf("the Kafka Connect worker reports version %q", kafkaVersion)
-		if m != nil {
-			why += ", older than 3.5"
+		if known {
+			why += fmt.Sprintf(", which is Kafka %d.%d, older than 3.5", maj, minor)
 		} else {
-			why += ", which is not a plain Apache Kafka version this command can compare"
+			why += ", which is neither a plain Apache Kafka version nor a Confluent Platform 7.y build (7.y.z-ccs) this command can compare"
 		}
 		ce := conduiterr.New(kcmigrate.CodeStopUnsupported, why+
 			": a safe cutover needs Kafka Connect 3.5 or later, which can stop a connector and keep its config (PUT /connectors/{name}/stop). "+
 			"An older worker can only delete the connector, and then a config change made just before the delete cannot be detected, so rows Debezium skipped could be lost")
-		ce.Suggestion = "Nothing was created or stopped. Upgrade the Kafka Connect worker to Apache Kafka 3.5 or later (a vendor build must report the Apache version), then run the cutover"
+		ce.Suggestion = "Nothing was created or stopped. Upgrade the Kafka Connect worker to Apache Kafka 3.5 or later, or Confluent Platform 7.5 or later, then run the cutover"
 		return ce
 	}
 	return nil
@@ -160,12 +179,13 @@ func (p *Prepared) Continue(ctx context.Context, d DebeziumParams) (*Observed, e
 	}
 
 	if j.Step.Before(StepConfigSaved) {
+		// No walsender was streaming Debezium's slot when Prepare recorded it:
+		// the check before the stop would refuse, so refuse now, before the wait.
+		if j.Debezium.WalsenderPID == 0 {
+			return nil, connectorUnchecked(pp.Connector,
+				"had no walsender streaming its slot when the cutover began, so a restart of its task cannot be detected")
+		}
 		if j.Step == StepSlotCreated {
-			pid, err := p.debeziumWalsender(ctx)
-			if err != nil {
-				return nil, err
-			}
-			j.Debezium.WalsenderPID = pid
 			j.Step = StepWaiting
 			if err := j.Write(pp.JournalDir); err != nil {
 				return nil, err
@@ -179,31 +199,6 @@ func (p *Prepared) Continue(ctx context.Context, d DebeziumParams) (*Observed, e
 		}
 	}
 	return p.stopDebezium(ctx, d)
-}
-
-// debeziumWalsender returns the pid of the walsender streaming Debezium's
-// slot, recorded when the wait begins so that the check before the stop can
-// tell a restarted task. Kafka Connect exposes no task generation or config
-// hash over REST (GET /connectors/{name}/status and /tasks carry the state,
-// the worker and the task configs, nothing that changes on a restart with the
-// same config), so the replication connection is the signal: a task start
-// opens a new one.
-func (p *Prepared) debeziumWalsender(ctx context.Context) (int32, error) {
-	pp := p.params
-	slot, err := ReadSlot(ctx, p.querier(), p.Server.VersionNum, pp.DebeziumSlot)
-	if err != nil {
-		return 0, err
-	}
-	if slot == nil || slot.Lost() {
-		return 0, identityMismatch(fmt.Sprintf("Debezium's slot %q is missing or lost", pp.DebeziumSlot))
-	}
-	if !slot.Active || slot.ActivePID == nil {
-		ce := conduiterr.New(kcmigrate.CodeConnectorChanged, fmt.Sprintf(
-			"Debezium's slot %q has no walsender: the connector's task is not streaming, so the cutover cannot record which task it watches", pp.DebeziumSlot))
-		ce.Suggestion = "Nothing was stopped. Check that the connector and its task are RUNNING (GET /connectors/{name}/status), then re-run --cutover; it resumes"
-		return 0, ce
-	}
-	return *slot.ActivePID, nil
 }
 
 // refuseRunning: past the stop, a connector that is RUNNING again was restarted
@@ -443,21 +438,125 @@ func (p *Prepared) stopDebezium(ctx context.Context, d DebeziumParams) (*Observe
 	if err != nil {
 		return nil, err
 	}
-	alreadyStopped := found && st.State == stateStopped && len(st.Tasks) == 0
-	if !alreadyStopped {
-		// Invariant 3: Debezium follows its publication while it runs, and
-		// Prepare checked it before C. A change since then is refused while
-		// Debezium still runs, so nothing is stopped for a cutover that
-		// cannot finish. observeStopped checks again once it has stopped.
+	action, err := decideStopAction(pp.Connector, st, found, j.Debezium.StopRequested)
+	if err != nil {
+		return nil, err
+	}
+	if action == actionCheckAndStop {
+		// Invariant 3: Debezium follows its publication and its config while
+		// it runs, and Prepare checked them before C. A change since then,
+		// or a restart of its task, is refused while Debezium still runs, so
+		// nothing is stopped for a cutover that cannot finish.
+		// observeStopped checks again once it has stopped.
 		// guard: cutover-recheck-before-stop tests=^TestStopDebezium_RechecksWhatDebeziumCaptures$
-		if err := p.recheckCaptured(ctx, d, false, found && st.State == stateRunning); err != nil {
+		if err := p.recheckCaptured(ctx, d, false); err != nil {
 			return nil, err
 		}
-		if err := p.issueStop(ctx, d, found && st.State == stateStopped); err != nil {
+		if !d.StopConnector {
+			ce := conduiterr.New(kcmigrate.CodeConnectorRunning, fmt.Sprintf("Debezium connector %q is running, and --stop-connector was not given", pp.Connector))
+			ce.Suggestion = "Nothing was stopped. Re-run with --stop-connector: the cutover stops the connector itself, right after it checks it. " +
+				"Do not stop it by hand: a connector this cutover did not stop cannot be checked, and is refused"
+			return nil, ce
+		}
+		if err := p.Session.Verify(ctx, p.Q); err != nil {
+			return nil, err
+		}
+		// Journalled after the check and before the request: a re-run that
+		// finds the connector STOPPED knows the stop was this cutover's.
+		j.Debezium.StopRequested = true
+		if err := j.Write(pp.JournalDir); err != nil {
+			return nil, err
+		}
+		if err := d.Connect.Stop(ctx, pp.Connector); err != nil {
+			return nil, err
+		}
+		if testHookAfterStopIssued != nil {
+			testHookAfterStopIssued()
+		}
+	}
+	// A STOPPED connector that still has a task is finishing: waited for,
+	// not stopped again.
+	if action == actionCheckAndStop || len(st.Tasks) > 0 {
+		if err := d.Connect.WaitStopped(ctx, pp.Connector, d.StopTimeout, d.Poll); err != nil {
 			return nil, err
 		}
 	}
 	return p.observeStopped(ctx, d)
+}
+
+// stopAction is what stopDebezium does with the connector it finds.
+type stopAction int
+
+const (
+	// actionCheckAndStop: RUNNING; check it, then stop it.
+	actionCheckAndStop stopAction = iota + 1
+	// actionAwaitStop: STOPPED by this cutover's own request; wait for it to
+	// finish, then observe.
+	actionAwaitStop
+)
+
+// decideStopAction decides what to do with the connector found at the stop
+// step. Only two states can be acted on: RUNNING with every task RUNNING,
+// which the check before the stop can examine (its walsender is compared with
+// the one Prepare recorded), and STOPPED after this cutover's own stop
+// request, which followed a passing check. Anything else could hide a task
+// restart, a config changed and changed back, that no check can see any more:
+// a connector stopped by hand, PAUSED, UNASSIGNED, FAILED, a task that is not
+// RUNNING (round 9 on #3591: a manual stop and a pause each lost a row on a
+// real Debezium). Pure.
+func decideStopAction(connector string, st connectrest.Status, found, stopRequested bool) (stopAction, error) {
+	if !found {
+		return 0, connectorUnchecked(connector, "is gone (the worker does not know it), so it cannot be checked")
+	}
+	if st.State == stateStopped {
+		// Invariant 3: a connector stopped by someone else may have run
+		// with another config between the last check and its stop.
+		// guard: cutover-stopped-by-cutover-only tests=^TestDecideStopAction$
+		if !stopRequested {
+			return 0, connectorUnchecked(connector, "is STOPPED, and this cutover did not stop it, so whether its task was restarted before the stop cannot be checked")
+		}
+		return actionAwaitStop, nil
+	}
+	// Invariant 3: only a RUNNING connector with every task RUNNING can be
+	// checked for a restart; a PAUSED one keeps no walsender to compare.
+	// guard: cutover-check-only-running tests=^TestDecideStopAction$
+	if st.State != stateRunning || !allTasksRunning(st.Tasks) {
+		return 0, connectorUnchecked(connector, fmt.Sprintf("is %s (tasks: %s), and only a RUNNING connector can be checked for a restart of its task", st.State, taskStates(st.Tasks)))
+	}
+	return actionCheckAndStop, nil
+}
+
+func allTasksRunning(tasks []connectrest.Task) bool {
+	if len(tasks) == 0 {
+		return false
+	}
+	for _, t := range tasks {
+		if t.State != stateRunning {
+			return false
+		}
+	}
+	return true
+}
+
+func taskStates(tasks []connectrest.Task) string {
+	if len(tasks) == 0 {
+		return "none"
+	}
+	out := make([]string, len(tasks))
+	for i, t := range tasks {
+		out[i] = fmt.Sprintf("%d %s", t.ID, t.State)
+	}
+	return strings.Join(out, ", ")
+}
+
+// connectorUnchecked is the refusal for a connector the cutover cannot check
+// before the stop. Nothing has been stopped by this run when it is returned.
+func connectorUnchecked(name, why string) error {
+	ce := conduiterr.New(kcmigrate.CodeConnectorUnchecked, fmt.Sprintf("Debezium connector %q %s", name, why))
+	ce.Suggestion = "Nothing was stopped by this run. Do not continue this cutover: its proof covers only a connector that kept running with the task it began with. " +
+		"Resume the connector if it is STOPPED or PAUSED (PUT /connectors/{name}/resume), then start the cutover over from the beginning " +
+		"(the manual reset, \"Going back to Debezium\", then --cutover --stop-connector), and let the cutover stop the connector itself"
+	return ce
 }
 
 // testHookAfterStopIssued runs right after the stop request
@@ -478,9 +577,10 @@ var testHookAfterStopIssued func()
 // Debezium reads its publication while it runs (round 7 on #3591: after
 // ALTER PUBLICATION ... DROP TABLE on a RUNNING Debezium 3.2.4.Final, the
 // dropped table's topic received nothing more), so a check made only at
-// Prepare does not cover the wait. running says the connector is RUNNING,
-// so its walsender is compared with the recorded one.
-func (p *Prepared) recheckCaptured(ctx context.Context, d DebeziumParams, stopped, running bool) error {
+// Prepare does not cover the wait. Before the stop (stopped false), the
+// connector is RUNNING (decideStopAction) and its walsender is compared with
+// the one Prepare recorded.
+func (p *Prepared) recheckCaptured(ctx context.Context, d DebeziumParams, stopped bool) error {
 	pp, j, q := p.params, p.Journal, p.querier()
 	if j.Debezium.Config == nil {
 		return invalidJournal(pp.JournalDir+"/"+pp.Pipeline+".cutover.json", "is past config_saved and has no saved Debezium config")
@@ -495,7 +595,7 @@ func (p *Prepared) recheckCaptured(ctx context.Context, d DebeziumParams, stoppe
 	// Invariant 3: the tables below are computed from the saved config; a
 	// config changed since (round 8 on #3591) passes them all.
 	// guard: cutover-recheck-connector tests=^Test(StopDebezium_RechecksWhatDebeziumCaptures|ObserveStopped_RechecksWhatDebeziumCaptured)$
-	if err := p.checkConnectorUnchanged(ctx, d, stopped, running, slot); err != nil {
+	if err := p.checkConnectorUnchanged(ctx, d, stopped, slot); err != nil {
 		return err
 	}
 	pub := debeziumPublicationName(pp.DebeziumPublication)
@@ -519,8 +619,9 @@ func (p *Prepared) recheckCaptured(ctx context.Context, d DebeziumParams, stoppe
 }
 
 // checkConnectorUnchanged reads the connector's live config and compares it
-// with the config saved at config_saved, and, when the connector is running,
-// compares its slot's walsender with the one recorded when the wait began.
+// with the config saved at config_saved, and, before the stop, compares its
+// slot's walsender with the one Prepare recorded. After the cutover's own
+// stop there is no walsender to compare: the config compare still applies.
 //
 // Kafka Connect restarts the task on PUT /connectors/{name}/config, and the
 // task captures with the new config from then on: with Debezium 3.2.4.Final on
@@ -536,7 +637,7 @@ func (p *Prepared) recheckCaptured(ctx context.Context, d DebeziumParams, stoppe
 // Kafka Connect serves a STOPPED connector's config, so the check after the
 // stop reads it too; a worker that could only DELETE the connector is refused
 // at Prepare (checkStopSupported).
-func (p *Prepared) checkConnectorUnchanged(ctx context.Context, d DebeziumParams, stopped, running bool, slot *SlotRow) error {
+func (p *Prepared) checkConnectorUnchanged(ctx context.Context, d DebeziumParams, stopped bool, slot *SlotRow) error {
 	pp, j := p.params, p.Journal
 	live, err := d.Connect.Config(ctx, pp.Connector)
 	if err != nil {
@@ -547,7 +648,7 @@ func (p *Prepared) checkConnectorUnchanged(ctx context.Context, d DebeziumParams
 	if slot.Active {
 		livePID = slot.ActivePID
 	}
-	return decideConnectorUnchanged(stopped, pp.Connector, changed, running, j.Debezium.WalsenderPID, livePID)
+	return decideConnectorUnchanged(stopped, pp.Connector, changed, j.Debezium.WalsenderPID, livePID)
 }
 
 // changedConfigKeys returns, sorted, the keys whose values differ between the
@@ -573,10 +674,19 @@ func changedConfigKeys(saved, live map[string]string) []string {
 }
 
 // decideConnectorUnchanged is checkConnectorUnchanged's decision. changed are
-// the config keys that differ from the saved config. When running, livePID is
-// the walsender streaming Debezium's slot now (nil when none) and recordedPID
-// the one recorded when the wait began (0 when none). Pure.
-func decideConnectorUnchanged(stopped bool, connector string, changed []string, running bool, recordedPID int32, livePID *int32) error {
+// the config keys that differ from the saved config. Before the stop, livePID
+// is the walsender streaming Debezium's slot now (nil when none) and
+// recordedPID the one Prepare recorded (0 when none). Pure.
+//
+// The walsender pid is the restart signal because Kafka Connect exposes none
+// over REST. On a real stack (round 9 on #3591) a task restart, a connector
+// restart and a stop and resume each changed the pid, and an identical config
+// PUT did not (no restart). A new task cannot take the slot while the old
+// walsender holds it, so an unchanged pid is the same connection and the same
+// task. A walsender that reconnects with the connector still RUNNING (a
+// network blip, pg_terminate_backend) also gets a new pid and is refused: a
+// false refusal, accepted because it fails closed.
+func decideConnectorUnchanged(stopped bool, connector string, changed []string, recordedPID int32, livePID *int32) error {
 	// Invariant 3: a config changed since config_saved restarted the task with
 	// it; what that task captured is not what the cutover proved.
 	// guard: cutover-connector-config-unchanged tests=^TestDecideConnectorUnchanged$
@@ -588,7 +698,7 @@ func decideConnectorUnchanged(stopped bool, connector string, changed []string, 
 	// Invariant 3: a task restarted during the wait may have run with another
 	// config, changed and changed back, which the comparison above cannot see.
 	// guard: cutover-debezium-task-not-restarted tests=^TestDecideConnectorUnchanged$
-	if running && (recordedPID == 0 || livePID == nil || *livePID != recordedPID) {
+	if !stopped && (recordedPID == 0 || livePID == nil || *livePID != recordedPID) {
 		now, was := "no walsender", "none recorded"
 		if livePID != nil {
 			now = fmt.Sprintf("walsender pid %d", *livePID)
@@ -597,7 +707,8 @@ func decideConnectorUnchanged(stopped bool, connector string, changed []string, 
 			was = fmt.Sprintf("pid %d", recordedPID)
 		}
 		return connectorChanged(stopped, fmt.Sprintf(
-			"the task of Debezium connector %q was restarted during the cutover: its slot has %s, and the wait began with %s (a config changed and changed back restarts the task twice)",
+			"the task of Debezium connector %q was restarted during the cutover, or its replication connection was: its slot has %s, and the cutover began with %s. "+
+				"A config changed and changed back restarts the task twice, which no config compare can see. A walsender that only reconnected (a network blip) is refused too: the cutover cannot tell the two apart, so it fails closed",
 			connector, now, was))
 	}
 	return nil
@@ -689,28 +800,6 @@ func checkStopSupportedJournal(pp Params, method string) error {
 	return ce
 }
 
-// issueStop stops the connector and waits until it has. A connector that is
-// STOPPED but still has a task is finishing: it is waited for, not stopped
-// again. A RUNNING one is stopped only on request (--stop-connector).
-func (p *Prepared) issueStop(ctx context.Context, d DebeziumParams, finishing bool) error {
-	pp := p.params
-	if !finishing && !d.StopConnector {
-		return connectorRunning(pp.Connector, "is running, and --stop-connector was not given")
-	}
-	if err := p.Session.Verify(ctx, p.Q); err != nil {
-		return err
-	}
-	if !finishing {
-		if err := d.Connect.Stop(ctx, pp.Connector); err != nil {
-			return err
-		}
-		if testHookAfterStopIssued != nil {
-			testHookAfterStopIssued()
-		}
-	}
-	return d.Connect.WaitStopped(ctx, pp.Connector, d.StopTimeout, d.Poll)
-}
-
 // observeStopped reads the final offset and Debezium's slot once the connector
 // has stopped, checks the identity again, and journals stopped.
 func (p *Prepared) observeStopped(ctx context.Context, d DebeziumParams) (*Observed, error) {
@@ -757,7 +846,7 @@ func (p *Prepared) observeStopped(ctx context.Context, d DebeziumParams) (*Obser
 	// after the exit cannot change what Debezium captured, but cannot be
 	// told apart, so it is refused too.
 	// guard: cutover-recheck-after-stop tests=^TestObserveStopped_RechecksWhatDebeziumCaptured$
-	if err := p.recheckCaptured(ctx, d, true, false); err != nil {
+	if err := p.recheckCaptured(ctx, d, true); err != nil {
 		return nil, err
 	}
 	obs.Offset = found.Offset

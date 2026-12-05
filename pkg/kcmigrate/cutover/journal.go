@@ -106,14 +106,20 @@ type JournalDebezium struct {
 	ConnectURL          string `json:"connectUrl,omitempty"`
 	StopMethod          string `json:"stopMethod,omitempty"`
 	FlushAtWait         string `json:"flushAtWait,omitempty"`
-	// WalsenderPID is the pid of the walsender streaming Debezium's slot when
-	// the wait began. Each start of Debezium's task opens a new replication
-	// connection, so a different pid at the check before the stop means the
-	// task was restarted (most often by a config change) during the cutover.
-	// 0 means not recorded, which that check refuses.
-	WalsenderPID int32           `json:"walsenderPid,omitempty"`
-	Config       *JournalConfig  `json:"debeziumConfig,omitempty"`
-	Stop         *JournalStopped `json:"stopped,omitempty"`
+	// WalsenderPID is the pid of the walsender streaming Debezium's slot,
+	// recorded by Prepare right before Conduit's slot is created (with the
+	// creating_slot step), never again. Each start of Debezium's task opens a
+	// new replication connection, so a different pid at the check before the
+	// stop means the task was restarted (most often by a config change)
+	// during the cutover. 0 means none was streaming, which is refused.
+	WalsenderPID int32 `json:"walsenderPid,omitempty"`
+	// StopRequested says the cutover's own stop request follows a passing
+	// check before the stop: it is journalled after the check and before
+	// PUT /stop. A STOPPED connector without it was not stopped by this
+	// cutover, and is refused.
+	StopRequested bool            `json:"stopRequested,omitempty"`
+	Config        *JournalConfig  `json:"debeziumConfig,omitempty"`
+	Stop          *JournalStopped `json:"stopped,omitempty"`
 }
 
 // JournalConfig is the saved Debezium connector config, the body POST

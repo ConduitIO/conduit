@@ -355,13 +355,18 @@ func TestContinue_WithoutStopConnector_RefusesARunningConnector(t *testing.T) {
 	j, _ := ReadJournal(e.dir, e.p.Pipeline)
 	is.Equal(j.Step, StepStopping)
 
-	// The operator stops it; the re-run observes. The stop is asynchronous: an
-	// immediate status read can still say RUNNING, so wait for it as the CLI does.
+	// The operator stops it by hand: the re-run cannot check a connector it
+	// did not stop (round 9 on #3591) and refuses. With --stop-connector it
+	// is refused too: the cutover never adopts a stop it did not make.
 	is.NoErr(e.connect.Stop(ctx, e.id))
 	is.NoErr(e.connect.WaitStopped(ctx, e.id, 30*time.Second, 100*time.Millisecond))
-	obs, err := p.Continue(ctx, d)
-	is.NoErr(err)
-	is.True(obs.FStop >= p.C)
+	_, err = p.Continue(ctx, d)
+	is.Equal(reason(err), "migrate.kafka_connect.connector_unchecked")
+	d.StopConnector = true
+	_, err = p.Continue(ctx, d)
+	is.Equal(reason(err), "migrate.kafka_connect.connector_unchecked")
+	j, _ = ReadJournal(e.dir, e.p.Pipeline)
+	is.Equal(j.Step, StepStopping)
 }
 
 // A connector someone resumed after the stop is refused: never two writers.
@@ -1455,4 +1460,116 @@ func TestContinue_ConnectorConfigChangedAfterTheStopIssued_Refused(t *testing.T)
 	is.NoErr(err)
 	is.Equal(j.Step, StepStopping)
 	is.True(j.Debezium.Stop == nil)
+}
+
+// changeAndBack is the reviewer's sequence (round 9 on #3591): the include
+// list narrowed to other, a marker row into orders that the narrowed task
+// does not capture, then the saved config put back. Both PUTs restart the
+// task; the config compares equal afterwards.
+func (e *denv) changeAndBack(narrower, saved map[string]string) {
+	e.t.Helper()
+	e.reconfigure(narrower)
+	e.exec("INSERT INTO " + e.table + " (v) VALUES ('MARKER')")
+	for i := 0; i < 3; i++ {
+		e.exec("INSERT INTO " + e.id + "_other (v) VALUES ('o')")
+	}
+	e.reconfigure(saved)
+}
+
+// savedConfig is the connector's config as Kafka Connect holds it now.
+func (e *denv) savedConfig() map[string]string {
+	e.t.Helper()
+	cfg, err := e.connect.Config(context.Background(), e.id)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return cfg
+}
+
+// Round 9 on #3591, case a: the config changed and changed back, then the
+// operator stops the connector by hand. Before the fix, stopDebezium took the
+// STOPPED connector as already stopped, the walsender was never compared, the
+// config compared equal, Continue returned nil, and the marker row (after C,
+// before Lc) was in neither Kafka nor Conduit's stream.
+func TestContinue_ConfigChangedAndBack_ThenStoppedByHand_Refused(t *testing.T) {
+	e, narrower := allTablesDenv(t)
+	is := is.New(t)
+	ctx := context.Background()
+	stop := e.commits()
+	defer stop()
+	p := e.mustPrepare()
+	defer p.Close(ctx)
+	d := e.dparams()
+	d.ValidateConfig = func(saved map[string]string) error {
+		e.changeAndBack(narrower, saved)
+		is.NoErr(e.connect.Stop(ctx, e.id))
+		return e.connect.WaitStopped(ctx, e.id, 30*time.Second, 100*time.Millisecond)
+	}
+	_, err := p.Continue(ctx, d)
+	is.Equal(reason(err), "migrate.kafka_connect.connector_unchecked")
+	is.True(strings.Contains(err.Error(), "did not stop it"))
+	j, err := ReadJournal(e.dir, e.p.Pipeline)
+	is.NoErr(err)
+	is.True(j.Step.Before(StepStopped))
+	is.True(!j.Debezium.StopRequested)
+}
+
+// Case b: the config changed and changed back, then the connector is PAUSED.
+// Before the fix the walsender was compared only for a RUNNING connector, and
+// the cutover stopped the paused one and returned nil. Now it is refused, and
+// nothing is stopped.
+func TestContinue_ConfigChangedAndBack_ThenPaused_Refused(t *testing.T) {
+	e, narrower := allTablesDenv(t)
+	is := is.New(t)
+	ctx := context.Background()
+	stop := e.commits()
+	defer stop()
+	p := e.mustPrepare()
+	defer p.Close(ctx)
+	d := e.dparams()
+	d.ValidateConfig = func(saved map[string]string) error {
+		e.changeAndBack(narrower, saved)
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPut, e.curl+"/connectors/"+e.id+"/pause", nil)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return err
+		}
+		resp.Body.Close()
+		for deadline := time.Now().Add(30 * time.Second); e.status().State != "PAUSED"; time.Sleep(100 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal("the connector did not pause")
+			}
+		}
+		return nil
+	}
+	_, err := p.Continue(ctx, d)
+	is.Equal(reason(err), "migrate.kafka_connect.connector_unchecked")
+	is.True(strings.Contains(err.Error(), "PAUSED"))
+	is.Equal(e.status().State, "PAUSED") // nothing was stopped
+}
+
+// Case c: a run killed after Prepare, the config changed and changed back,
+// then the cutover resumed. Before the fix the resumed Continue recorded the
+// walsender after both restarts and returned nil. The walsender is now
+// recorded by the first Prepare, before C, and never again.
+func TestContinue_ConfigChangedAndBack_BetweenPrepareAndResume_Refused(t *testing.T) {
+	e, narrower := allTablesDenv(t)
+	is := is.New(t)
+	ctx := context.Background()
+	stop := e.commits()
+	defer stop()
+	p := e.mustPrepare()
+	recorded := p.Journal.Debezium.WalsenderPID
+	is.True(recorded != 0)
+	p.Close(ctx) // the run dies here
+
+	e.changeAndBack(narrower, e.savedConfig())
+
+	p2 := e.mustPrepare()
+	defer p2.Close(ctx)
+	is.Equal(p2.Journal.Debezium.WalsenderPID, recorded) // not recorded again
+	_, err := p2.Continue(ctx, e.dparams())
+	is.Equal(reason(err), "migrate.kafka_connect.connector_changed")
+	is.True(strings.Contains(err.Error(), "restarted"))
+	is.Equal(e.status().State, "RUNNING") // nothing was stopped
 }
