@@ -17,9 +17,11 @@ removed, renamed (the old id is deleted, a new id created) or recreated because 
 The replacement starts with no position: it re-reads the source (duplicates) or, for a source that
 starts at the end without one (for example Kafka without `readFromBeginning`), skips records.
 
-The pipeline deployed by a CLI older than v0.23 stores connector ids with the pipeline prefix twice
-(`<pipeline>:<pipeline>:<id>`). A current CLI plans to delete those and create `<pipeline>:<id>`,
-which is a position drop for every source. That plan is refused as above.
+A pipeline deployed by a CLI older than v0.23 stores connector ids with the pipeline prefix twice
+(`<pipeline>:<pipeline>:<id>`). The planner treats that exact shape as the same connector as the
+file's `<id>` (same type and plugin) and keeps the stored id, so an unchanged file plans no
+changes and keeps its position. Only a plan that really removes, renames or retypes a source is
+refused.
 
 `server_too_old`: the server's plan does not carry `position_accounting` (it predates this
 check), so it cannot report position drops and does not enforce the refusal. The CLI will not plan
@@ -30,11 +32,16 @@ against it.
 - Unintended drop: undo the rename or type change in the file. An unchanged connector id keeps its
   position.
 - Intended drop (the source should start over, or you accept the duplicates or the gap): re-run
-  with `--allow-position-reset`. The flag applies to the plan you reviewed; the plan hash binds it.
+  with `--allow-position-reset`. The flag deletes the stored position: the new connector re-reads
+  from the start (duplicates) or, for a source that starts at the end (Kafka without
+  `readFromBeginning`), skips every record produced since. Never use it just to get past the
+  refusal. The flag applies to the plan you reviewed; the plan hash binds it.
   The MCP tool cannot set it: run the CLI.
-- Pipelines deployed by an older CLI: the ids need migrating, and there is no automatic migration.
-  Keep deploying with the CLI version that created them, or accept the reset with the flag after
-  checking that duplicates are harmless for that source.
+- Pipelines deployed by an older CLI: no migration is needed; deploy the unchanged file. If the
+  refused plan still lists such a pipeline, the file differs from what was deployed: restore it,
+  apply, and make the change in a separate apply. A pipeline that is stopped with
+  `provisioning.pipeline_origin_unknown` is resumed with `conduit pipelines apply <file> --yes`
+  (see [pipeline-origin-unknown](pipeline-origin-unknown.md)).
 - `server_too_old`: upgrade the server to the CLI's version, or use the CLI that matches the server.
 
 ## Restart with a changed `pipelines.path` file

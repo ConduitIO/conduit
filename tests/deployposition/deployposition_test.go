@@ -19,6 +19,7 @@ package deployposition
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"fmt"
 	"net"
 	"os"
@@ -366,6 +367,11 @@ func TestSourceRename_RefusedWithoutFlag_KeepsPosition(t *testing.T) {
 // more records arrive, and the same file is deployed again. The plan must be
 // empty: no delete, no create, no dropped position. After the apply and a
 // start, the output is exactly the 150 input lines in order.
+//
+// This is a regression pin for the combination of #3605 and #3606, not a test
+// of either planner fix: it also passes on a main without #3605, because a
+// pipeline deployed and re-deployed by the same CLI stores and sends the same
+// (doubled) ids. The upgrade test below is the one that needs the planner.
 func TestRestartThenRedeployUnchanged_PlansNothingKeepsPosition(t *testing.T) {
 	e := env{bin: binary(t), dir: t.TempDir(), grpc: freeAddr(t), http: freeAddr(t)}
 	in, out := e.layout(t)
@@ -408,6 +414,99 @@ func TestRestartThenRedeployUnchanged_PlansNothingKeepsPosition(t *testing.T) {
 	time.Sleep(2 * time.Second) // give a replay time to show up
 	if got := readLines(out); len(got) != total {
 		t.Fatalf("output has %d lines, want %d (a replay means the position was lost)", len(got), total)
+	}
+}
+
+// TestUpgradedDeploy_V022DoubledIDs_ApplyKeepsPositionNoDeletes is the upgrade
+// path of #3605 and #3606 together, on real binaries and one store. A pipeline
+// is deployed by v0.22.0 (server and CLI): its connectors are stored as
+// `deployed:deployed:src` and `deployed:deployed:dst`, 100 records are
+// delivered. The server is replaced by this tree's binary, 50 more records
+// arrive. The pipeline must come up kept and stopped (origin unknown, nothing
+// deleted), the documented remedy `conduit pipelines apply <file> --yes` must
+// plan zero changes (no delete, no create, no dropped position) and claim the
+// pipeline, and after a restart and start the output is exactly the 150 input
+// lines in order: no replay, no skip. Set CONDUIT_DEPLOYPOSITION_OLD_BIN to a
+// v0.22.0 binary; skipped otherwise.
+func TestUpgradedDeploy_V022DoubledIDs_ApplyKeepsPositionNoDeletes(t *testing.T) {
+	oldBin := os.Getenv(oldBinEnvVar)
+	if oldBin == "" {
+		t.Skipf("set %s to a binary built from v0.22.0", oldBinEnvVar)
+	}
+	oldEnv := env{bin: oldBin, dir: t.TempDir(), grpc: freeAddr(t), http: freeAddr(t)}
+	in, out := oldEnv.layout(t)
+	spec := oldEnv.spec(t, "v1.yaml", "src", in, out)
+
+	oldSrv := oldEnv.startServer(t)
+	if o, err := oldEnv.cli(t, "pipelines", "deploy", spec, "--apply", "--yes"); err != nil {
+		t.Fatalf("deploy with v0.22.0: %v\n%s", err, o)
+	}
+	oldEnv.startAndDrain(t, oldSrv, out, firstBatch)
+	oldSrv.stop(t)
+	appendLines(t, in, firstBatch+1, firstBatch+50)
+
+	e := oldEnv
+	e.bin = binary(t)
+	srv := e.startServer(t)
+
+	// Kept, not deleted, not resumed.
+	if o, err := e.cli(t, "pipelines", "describe", pipelineID); err != nil || !strings.Contains(o, "provisioning.pipeline_origin_unknown") {
+		t.Fatalf("after the upgrade the pipeline is not kept and stopped with pipeline_origin_unknown: err=%v\n%s\nserver:\n%s", err, o, srv.output())
+	}
+
+	// The unchanged file plans nothing.
+	o, err := e.cli(t, "pipelines", "deploy", spec, "--json")
+	if err != nil {
+		t.Fatalf("plan after the upgrade: %v\n%s", err, o)
+	}
+	var plan struct {
+		Changes []json.RawMessage `json:"changes"`
+		Summary struct {
+			DropsPosition []string `json:"dropsPosition"`
+		} `json:"summary"`
+	}
+	if err := json.Unmarshal([]byte(o), &plan); err != nil {
+		t.Fatalf("plan is not JSON: %v\n%s", err, o)
+	}
+	if len(plan.Changes) != 0 || len(plan.Summary.DropsPosition) != 0 {
+		t.Fatalf("the unchanged file plans %d changes, dropsPosition=%v, want none (the stored connector must be kept)\n%s",
+			len(plan.Changes), plan.Summary.DropsPosition, o)
+	}
+
+	// The documented remedy: apply, not deploy --apply.
+	if o, err := e.cli(t, "pipelines", "apply", spec, "--yes"); err != nil {
+		t.Fatalf("pipelines apply of the unchanged file: %v\n%s", err, o)
+	}
+	srv.stop(t)
+	srv2 := e.startServer(t)
+	defer srv2.stop(t)
+	// describe still shows the old stopped error until the pipeline starts;
+	// what matters is that the restart no longer finds the origin unknown.
+	if strings.Contains(srv2.output(), "pipeline_origin_unknown") {
+		t.Fatalf("after apply and a restart the pipeline is still origin-unknown:\n%s", srv2.output())
+	}
+
+	total := firstBatch + 50
+	e.startAndDrain(t, srv2, out, total)
+	time.Sleep(2 * time.Second) // give a replay time to show up
+	got := readLines(out)
+	want := readLines(in)
+	if len(got) != total || len(want) != total {
+		t.Fatalf("output has %d lines, want %d (more is a replay, fewer a skip)", len(got), total)
+	}
+	for i := range want {
+		var rec struct {
+			Payload struct {
+				After string `json:"after"`
+			} `json:"payload"`
+		}
+		if err := json.Unmarshal([]byte(got[i]), &rec); err != nil {
+			t.Fatalf("output line %d is not a record: %v\n%s", i+1, err, got[i])
+		}
+		v, err := base64.StdEncoding.DecodeString(rec.Payload.After)
+		if err != nil || string(v) != want[i] {
+			t.Fatalf("output record %d has payload %q, want %q (order or replay)", i+1, v, want[i])
+		}
 	}
 }
 

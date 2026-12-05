@@ -101,8 +101,10 @@ func (d Diff) CheckPositionReset(opts ...ApplyOption) error {
 			"position and re-reads the source (duplicates) or, for a source that starts at the end without one, skips records",
 		d.PipelineID, strings.Join(ids, ", "),
 	))
-	ce.Suggestion = "keep the connector id unchanged to keep its position; if the reset is intended, re-run with " +
-		"--allow-position-reset (a plan that is not reviewed, with --yes, is how positions were lost before)"
+	ce.Suggestion = "keep the connector id unchanged to keep its position. --allow-position-reset deletes the position: " +
+		"the replacement re-reads the source from its start (duplicates) or, for a source that starts at the end, " +
+		"skips every record produced since; use it only if that is intended, never to get past this error " +
+		"(see docs/operations/position-reset-refused.md)"
 	return ce
 }
 
@@ -221,7 +223,6 @@ func (s *Service) positionGuard(ctx context.Context, oldConfig, newConfig config
 	if len(drops) == 0 {
 		return nil
 	}
-	// guard: init-position-reset-refused tests=TestService_Init_RefusesPositionDrop
 	if s.allowPositionReset[newConfig.ID] {
 		ids := make([]string, len(drops))
 		for i, c := range drops {
@@ -232,6 +233,16 @@ func (s *Service) positionGuard(ctx context.Context, oldConfig, newConfig config
 				PositionResetFlag + " lists this pipeline; remove it from the flag before the next restart")
 		return nil
 	}
+	// guard: init-position-reset-refused tests=TestService_Init_RefusesPositionDrop
+	if err := d.CheckPositionReset(); err != nil {
+		return initRefusal(err, oldConfig, newConfig, drops)
+	}
+	return nil
+}
+
+// initRefusal adds the config-file context and the way out to the refusal
+// CheckPositionReset raised for an Init import.
+func initRefusal(err error, oldConfig, newConfig config.Pipeline, drops []Change) error {
 	var hints []string
 	for _, c := range drops {
 		if to, ok := renamedTo(oldConfig, newConfig, c.ID); ok {
@@ -239,7 +250,6 @@ func (s *Service) positionGuard(ctx context.Context, oldConfig, newConfig config
 				"keep the id %s in the file to keep its position", to, c.ID, c.ID))
 		}
 	}
-	err := d.CheckPositionReset()
 	ce, ok := conduiterr.Get(err)
 	if !ok {
 		return err
@@ -250,7 +260,8 @@ func (s *Service) positionGuard(ctx context.Context, oldConfig, newConfig config
 	if len(hints) > 0 {
 		ce.Suggestion = strings.Join(hints, "; ") + ". There is no way to carry a position over to a new id"
 	}
-	ce.Suggestion += fmt.Sprintf("; if the reset is intended, restart Conduit with --%s=%s (or set %s in the "+
+	ce.Suggestion += fmt.Sprintf("; only if the reset is intended (the new connector re-reads from its start, or skips "+
+		"every record produced since if the source starts at the end), restart Conduit with --%s=%s (or set %s in the "+
 		"config file, or CONDUIT_PIPELINES_ALLOW_POSITION_RESET) for that one start, then remove it. "+
 		"The pipeline was left as it was and is not started", PositionResetFlag, newConfig.ID, PositionResetFlag)
 	return ce

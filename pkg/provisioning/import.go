@@ -45,6 +45,9 @@ func (s *Service) importPipeline(ctx context.Context, newConfig config.Pipeline,
 		return cerrors.Errorf("could not export pipeline with ID %v, this could mean the Conduit state is corrupted: %w", err)
 	}
 
+	// A pipeline deployed by v0.17 to v0.22 stores doubled ids (legacy_ids.go).
+	newConfig = alignLegacyIDs(oldConfig, newConfig)
+
 	builder := s.newActionsBuilder()
 	builder.pipelineProvisionType = provisionedBy
 	actions := builder.Build(oldConfig, newConfig)

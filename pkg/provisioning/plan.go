@@ -308,6 +308,11 @@ func (s *Service) Plan(ctx context.Context, desired config.Pipeline) (Diff, erro
 		return Diff{}, cerrors.Errorf("could not export current state of pipeline %v, this could mean the Conduit state is corrupted: %w", desired.ID, err)
 	}
 
+	// A pipeline deployed by v0.17 to v0.22 stores doubled ids; plan against
+	// the stored ids so an unchanged file does not delete the connector and
+	// its position. The hash below covers the aligned config.
+	desired = alignLegacyIDs(oldConfig, desired)
+
 	actions := s.newActionsBuilder().Build(oldConfig, desired)
 
 	changes := make([]Change, 0, len(actions))
@@ -399,6 +404,9 @@ func (s *Service) ApplyPlan(ctx context.Context, desired config.Pipeline, hash s
 	// pipeline ID — see lock.go's doc and pipelineLocks.
 	unlock := s.pipelineLocks.Lock(desired.ID)
 	defer unlock()
+
+	// Use the stored ids for a pipeline an older client deployed (legacy_ids.go).
+	desired = s.alignedToStored(ctx, desired)
 
 	fresh, err := s.planForApply(ctx, desired, hash, opts)
 	if err != nil {
@@ -568,6 +576,9 @@ func (s *Service) ApplyPlanLive(ctx context.Context, desired config.Pipeline, ha
 	// check before either starts mutating.
 	unlock := s.pipelineLocks.Lock(desired.ID)
 	defer unlock()
+
+	// Use the stored ids for a pipeline an older client deployed (legacy_ids.go).
+	desired = s.alignedToStored(ctx, desired)
 
 	fresh, err := s.planForApply(ctx, desired, hash, opts)
 	if err != nil {
