@@ -26,6 +26,10 @@ no longer has to watch Debezium. Ten Tier 1 verdicts on #3591 (rounds 2 to 11 in
 check to close a window in which an operator could change Debezium. In this design those windows produce
 duplicates, not loss.
 
+The proof needs Debezium configured not to skip records: `errors.tolerance=none` and
+`event.processing.failure.handling.mode=fail`, both the defaults. The cutover refuses anything else at preflight, at
+the pass and after the stop.
+
 Measured on PG 16.16, Kafka 4.0.0 and Debezium 3.2.4.Final, at about 9 commits/s: 16 to 21 duplicates with a 1 s
 offset flush interval, and 386 to 488 with Kafka's default of 60 s. The window is the offset flush interval plus the
 stop, about 1 s.
@@ -81,6 +85,42 @@ that the offset belongs to a stream from this server: Debezium confirms a positi
 commit. A connector that is stopped or paused before the pass makes the wait run until `cutover_timeout`. Nothing is
 lost meanwhile, and the fix is to resume it.
 
+The first leg proves delivery **only when Debezium cannot skip a record and still move its offset**. Under
+`errors.tolerance=all`, Kafka Connect acks a record whose send, conversion or transform failed, and the offset moves
+past it (KIP-298, KIP-779). Debezium's `event.processing.failure.handling.mode=warn|skip` does the same inside the
+connector. Either way the wait passes over a row committed before C that is in neither Kafka nor Conduit's slot.
+The review of def34727 reproduced the first case (premise b). Hence these preflight refusals.
+
+**Preflight refusals** (before the lock, the publication or the slot, so nothing changes):
+
+| Setting | Why | Code |
+| --- | --- | --- |
+| `errors.tolerance` other than `none` (the default) | a failed produce, conversion or SMT is acked and skipped; the wait passes over it | `migrate.kafka_connect.failure_skips_records` (new) |
+| `event.processing.failure.handling.mode` other than `fail` (the default), and its legacy name `event.deserialization.failure.handling.mode` | Debezium skips the event and advances the offset | `migrate.kafka_connect.failure_skips_records` |
+| `flush.lsn.source=false`, `lsn.flush.mode=manual` or `connector_and_driver` | Debezium's slot never moves (or moves on keepalives), so the second leg never passes or proves nothing; refused with a name instead of a `cutover_timeout` whose fix would be "wait longer" | `lsn_flush_mode_unsupported` (parent doc, row 3) |
+| `--emit-cutover-marker` with the marker prefix excluded and `heartbeat.interval.ms=0`, or with `decoderbufs` | markers cannot end the wait | `cutover_marker_unsupported` |
+
+These replace the `lossy_source_config` **warning** for the first two settings (parent doc, "Other review fixes on
+the CLI side", which #3562 implements as a warning): for a cutover they are refusals. The fix text names the default
+value and says a cutover proves nothing about records Debezium has been allowed to skip. No opt-in. The same rule
+runs again in the scope check after the stop, on the live config, so a setting changed after Prepare and left in
+place is refused with this code rather than only as `connector_changed`.
+
+**A setting changed and reverted before the pass** is closed at the pass. While such a setting was in place, Debezium
+could have skipped rows committed before C, and those rows would be in neither stream. The rows that matter are the
+ones Debezium processes between Prepare and the pass: by the pass, every row committed before C has been processed.
+Anything earlier is Debezium's own history from before the cutover began. Kafka Connect restarts a task on every
+config update, and each task start opens a new replication connection. So when the wait passes, the cutover requires
+two things, and refuses with `connector_changed` otherwise:
+
+- the live config, redacted, equals the config from Prepare;
+- Debezium's slot is held by the walsender pid recorded at Prepare (#3591 round 9 recorded it for the stop instead).
+
+A restart for any other reason (a rebalance, a network blip) is refused too: fail closed, and the fix is to start the
+cutover over. Debezium is untouched at that point. The remaining residual is OS pid reuse inside the
+interval, as PR #3591 stated it. A guard (`cutover-no-restart-before-pass`) and a harness case enforce this: set
+tolerance to `all`, send an oversized row before C, revert, and expect a refusal.
+
 **The start condition.** Conduit's pipeline starts only after Debezium is STOPPED with no task and Debezium's slot has
 no walsender. The overlap is safe only if the two writers do not interleave. If they did, a consumer could read
 Conduit's v3 of a key and then Debezium's late v2, and finish at v2. Once Debezium's task is gone, Kafka Connect has
@@ -106,12 +146,18 @@ This check is about scope. It does not guard against loss. A permanent change be
 pipeline Conduit would run was translated from a stale config. A table added to Debezium would stop being captured
 at the handoff. A table removed from Debezium would be exported by Conduit, which is an exposure. A change that is
 reverted before the stop passes this check, and that is correct: premise (e) shows such a change costs duplicates
-only. It no longer needs the walsender pid, the publication identity of Debezium's publication, or a check before the
-stop.
+only. It no longer needs the publication identity of Debezium's publication or a check before the stop. The
+walsender pid is still recorded at Prepare, but it is compared once, at the pass (above), not across the stop.
 
 **Cutover markers** (`--emit-cutover-marker`, opt-in as before). While waiting, the CLI runs
-`SELECT pg_logical_emit_message(true, 'conduit-cutover', <journal id>)` once per poll until the wait passes. Premise
-(c) shows what it takes:
+`SELECT pg_logical_emit_message(true, 'conduit.migrate.cutover', <journal id>)` once per poll until the wait passes.
+The prefix is the parent doc's (Q3, "Pipelines the CLI writes"), so the exclude-list guidance and Conduit's own
+pipeline use one name. In Debezium's `message.prefix.exclude.list`, which is a list of regular expressions, write it
+as `conduit\.migrate\.cutover`. The message is transactional (`true`), not the parent doc's `false`, because `true`
+is what premise (c) measured; the parent doc's Q3 is amended to match. `pg_logical_emit_message` is executable by
+PUBLIC on PG 16.16 (`proacl` NULL; a plain `LOGIN` role ran it in the review of def34727). A managed provider may
+revoke it, so a failed marker call is the coded error `cutover_marker_failed`, never a timeout. Premise (c) shows
+what it takes:
 
 - **Debezium has `heartbeat.interval.ms` > 0:** one marker is enough. If the prefix is in Debezium's
   `message.prefix.exclude.list`, nothing shows up in Kafka. Otherwise each marker is one record in
@@ -129,13 +175,28 @@ captured table.
 **What the report says about duplicates.** The journal and `--json` report record C, O (`lsn`, `lsn_commit`,
 `txId`) and the commit LSN of transaction `O.txId` as Conduit's stream delivers it. Every duplicate has a commit LSN in
 `[C, commit of O.txId]`. A Conduit record outside that range is not a duplicate. Inside it, a record is a duplicate
-only if Debezium's topic holds the same event (`source.lsn` and `source.txId` in Debezium's envelope, which
-Conduit's Debezium-compatible output also writes, `20261012-debezium-compatible-output.md`). **An LSN threshold
-alone is not a safe dedupe rule.** In the premise (e) run, 55 of the 137 Conduit records with a commit LSN at or
-below O's `lsn_commit` were not in Kafka, because Debezium had skipped them while its include list was narrowed. A
-consumer that dropped everything at or below O would have lost all 55. Dropping at O's `lsn_commit` also misses
-duplicates: Debezium's last record (transaction `O.txId`) commits after O's `lsn_commit`. The CLI therefore reports
-the range and the rule, and never filters or flags records itself (see Alternatives).
+only if Debezium wrote the same **event**. The identity of an event is (topic, `source.lsn`, record key, `op`).
+`source.lsn` and `txId` alone are not enough. An UPDATE that changes the primary key gives a delete and a create with
+the same `source.lsn` and `txId` (review of def34727: key 5 `op d` and key 1005 `op c`, both at lsn 31974736 in
+txId 918). A rule on `(source.lsn, txId)` keeps the delete and drops the create, so the row is gone. A multi-table
+TRUNCATE is one WAL record with one `op t` event per table, so the topic is part of the identity. Without the `op`,
+this is `20261012-debezium-compatible-output.md`'s `(source.lsn, key)` (its "Position compatibility" and "Rollback of
+a cutover" paragraphs). With the `op` and the topic it is per event.
+
+- **Tombstones.** A tombstone has a key and no value, so no `source` block. It belongs to the delete immediately
+  before it with the same topic and key, and it is a duplicate exactly when that delete is. A consumer keeps or drops
+  the pair together, never a tombstone on its own.
+- **Plain OpenCDC output** (the Debezium-compatible mode off) carries no `source.lsn`, so its records cannot be
+  matched with Debezium's. Its consumers need an idempotent apply: upsert and delete by key. That converges because
+  Conduit's copies come after Debezium's last record (the start condition). The alternative is to run the cutover
+  pipeline in Debezium-compatible mode, which a consumer of Debezium's topics needs anyway so that the format stays
+  the same at the handoff.
+
+**An LSN threshold alone is not a safe dedupe rule.** In the premise (e) run, 55 of the 137 Conduit records with a
+commit LSN at or below O's `lsn_commit` were not in Kafka, because Debezium had skipped them while its include list was
+narrowed. A consumer that dropped everything at or below O would have lost all 55. Dropping at O's `lsn_commit` also
+misses duplicates: Debezium's last record (transaction `O.txId`) commits after O's `lsn_commit`. The CLI therefore
+reports the range and the rule, and never filters or flags records itself (see Alternatives).
 
 ### What changes against the current design
 
@@ -143,7 +204,7 @@ the range and the rule, and never filters or flags records itself (see Alternati
 | --- | --- | --- |
 | Start position | Debezium's Lc via `logrepl.import.debeziumOffset`; skip ≤ Lc | C; no import setting, no skip rule (what `--without-import` did) |
 | Delivery at the seam | exactly once, if Debezium delivered all of (C, Lc] | at least once; duplicates in (C, Debezium's last write] |
-| Debezium after C | must be watched until the stop: config, pid, state, slot, publication identity | irrelevant to loss; one scope check after the stop |
+| Debezium after C | must be watched until the stop: config, pid, state, slot, publication identity | irrelevant to loss after the pass; one restart check at the pass, one scope check after the stop |
 | Who stops Debezium | only this run's own `PUT /stop` (`connector_unchecked` otherwise) | the CLI or the operator, any time after the wait |
 | Stop wait | `stopWatch`, 100 ms polls, 10 guards | STOPPED with no task and slot inactive, then the scope check |
 | `--without-import` | fallback after `identity_mismatch` | removed: it is the only mode |
@@ -155,11 +216,12 @@ the range and the rule, and never filters or flags records itself (see Alternati
 
 Stack: compose project `ovl-dbz`, ports bound to random loopback ports, torn down at the end. Images:
 `quay.io/debezium/postgres:16` (`PostgreSQL 16.16 (Debian 16.16-1.pgdg12+1) on aarch64-unknown-linux-gnu`),
-`apache/kafka:4.0.0`, `quay.io/debezium/connect:3.2.4.Final` (`GET /` → `{"version":"4.0.0","commit":"985bc99521dd22bb"}`,
-`GET /connector-plugins` → `io.debezium.connector.postgresql.PostgresConnector` `3.2.4.Final`). Connector:
-`plugin.name=pgoutput`, `publication.autocreate.mode=filtered`, `table.include.list=public.orders,public.other`,
-`snapshot.mode=no_data`. Offset flush 1 s unless stated. Commands were run with `psql` inside the Postgres container
-and `curl` against the worker. The LSNs below are from those runs.
+`apache/kafka:4.0.0`, `quay.io/debezium/connect:3.2.4.Final` (`GET /` →
+`{"version":"4.0.0","commit":"985bc99521dd22bb"}`, `GET /connector-plugins` →
+`io.debezium.connector.postgresql.PostgresConnector` `3.2.4.Final`). Connector: `plugin.name=pgoutput`,
+`publication.autocreate.mode=filtered`, `table.include.list=public.orders,public.other`, `snapshot.mode=no_data`. Offset
+flush 1 s unless stated. Commands were run with `psql` inside the Postgres container and `curl` against the worker. The
+LSNs below are from those runs.
 
 ### (a) Which transactions the new slot gets: verified
 
@@ -167,11 +229,11 @@ Postgres decodes a transaction at its commit record. A slot skips every transact
 the slot's start point (`SnapBuildXactNeedsSkip`, `src/backend/replication/logical/snapbuild.c` in PG 16; the
 header comment of that file describes the BUILDING → FULL_SNAPSHOT → CONSISTENT states). The protocol docs define
 `consistent_point` as "the WAL location at which the slot became consistent. This is the earliest location from
-which streaming can start on this replication slot" (PG 16, "Streaming Replication Protocol", `CREATE_REPLICATION_SLOT`).
-Slot creation waits for every transaction that holds an xid while it builds its snapshot, including one that took
-its xid after creation started (Y below). A transaction that takes its first xid later is decoded in full. So C
-never splits a transaction: one that commits before C is not in the slot at all, and one that commits at or after C
-is in it with every change.
+which streaming can start on this replication slot" (PG 16, "Streaming Replication Protocol",
+`CREATE_REPLICATION_SLOT`). Slot creation waits for every transaction that holds an xid while it builds its snapshot,
+including one that took its xid after creation started (Y below). A transaction that takes its first xid later is
+decoded in full. So C never splits a transaction: one that commits before C is not in the slot at all, and one that
+commits at or after C is in it with every change.
 
 Test: a `test_decoding` reference slot was created first, to see every commit. Three transactions ran on `orders`
 (in `ovl_a_pub`):
@@ -194,6 +256,26 @@ X and Y (committed before C) are absent. Z, which opened its transaction before 
 after C, is decoded in full, and so is everything after. C is the end of Y's commit record. `snapshot` semantics do not
 matter here: the cutover uses no exported snapshot, because Debezium already covers everything before C.
 Prepared transactions also hold an xid, so they block creation too (`slot_create_blocked`, #3584).
+
+The review of def34727 confirmed this on the same images with `max_prepared_transactions=10` and
+`logical_decoding_work_mem=64kB`. Creation (8.6 s) waited for three transactions, all committed before
+C = 0/1B79DA0, and none of them is in the slot:
+
+- a subtransaction that took its xid inside a `SAVEPOINT` (xid 753);
+- a prepared transaction committed with `COMMIT PREPARED` 9 s later (xid 752);
+- a 3000-row transaction spilled to disk (xid 755).
+
+A 3000-row transaction that began before creation and took its first xid after C (C = 0/1D76A70) was decoded in full:
+`B 1, R 1, I 3000, C 1`, from 0/1D76E28 to 0/1E71848.
+
+**Neither side streams in-progress transactions.** This matters: with streaming, a slot sends chunks of in-progress
+and later-aborted transactions, and the two slots would no longer see the same committed transactions in the same
+order. Debezium 3.2.4's walsender runs `START_REPLICATION SLOT … LOGICAL … ("proto_version" '1',
+"publication_names" …, "messages" 'true')`. Under the 64 kB work memory, `pg_stat_replication_slots` showed
+`spill_txns 4, stream_txns 0` for Debezium's slot. Conduit's connector also sends `proto_version '1'` with no
+`streaming` option (`conduit-connector-postgres` `source/logrepl/internal/subscription.go:821`). Both slots therefore
+decode a large transaction at its commit. Row 8 adds a test that fails if Conduit ever requests `proto_version` ≥ 2
+with `streaming`, and a preflight that refuses a Debezium configured to stream, if a later Debezium version can.
 
 ### (b) Debezium's offset proves delivery before C: verified
 
@@ -230,6 +312,21 @@ Results:
 
 After the topic limit was raised and the task restarted, Debezium re-sent from that offset. `behind-blocked-1` and
 `-2` are in the topic twice. A wait on a C between those positions would have timed out, not passed.
+
+**The proof holds only under the defaults** `errors.tolerance=none` and
+`event.processing.failure.handling.mode=fail`. The review of def34727 re-ran the oversized-record test with
+`errors.tolerance=all` (plus `errors.log.enable=true` and `errors.deadletterqueue.topic.name=rr_dlq`):
+
+- the 2 kB row went into `other` (commit 0/1E71A20), then C = 0/1E71A58, then three commits to `orders`;
+- the worker logged `failed to send record to ovl.public.other: RecordTooLargeException`, and the task stayed
+  RUNNING;
+- `lsn_commit` 0x1E71BC8 ≥ C, and Debezium's slot `confirmed_flush_lsn` 0/1E71BC8 ≥ C;
+- `ovl.public.other:0:0`, so the row is not in Kafka, and there was no `rr_dlq` topic: Kafka Connect's DLQ applies to
+  sink connectors only.
+
+Both legs passed and the row is in neither stream. `event.processing.failure.handling.mode=warn|skip` is the same
+case by Debezium's documented behaviour (the event is skipped and the offset advances). **That case was reasoned, not
+run.** The harness row runs both and expects the preflight refusal. The refusals are under "Preflight refusals".
 
 **Flush interval against records.** Offsets are committed every `offset.flush.interval.ms`, not per record. The
 wait took 1.3 to 2.0 s at 1 s and 40.9 to 50.9 s at 60 s (g). A heartbeat record is an ordinary record whose offset
@@ -274,7 +371,8 @@ Changed: round 7's re-check of what Debezium captures, before and after the stop
 after the stop, and it drops the identity of **Debezium's** publication. A DROP and re-add there after C is now
 harmless, because Conduit's slot has the changes.
 
-Deleted with no replacement: rounds 8 to 11 (live config before the stop, walsender pid, `connector_unchecked`,
+Reduced to one comparison at the pass: round 8's live config and round 9's walsender pid (above). Deleted with no
+replacement: the rest of rounds 8 to 11 (the live config compared before the stop, `connector_unchecked`,
 `stopRequested`, the stop watch).
 
 Changes to Debezium **before** C stay out of scope, as round 7 said for "a drop and re-add before Prepare". A gap that
@@ -319,8 +417,8 @@ they are at or below Lc. Under overlap, Conduit delivers them. What a change to 
 
 ### (f) Crash safety on Conduit's side
 
-Reasoned, and carried from the merged #3584 tests (`TestPrepare_KillMinus9_DuringSlotCreate`, `TestJournal_KillMidWrite`,
-the adoption table tests). It was not re-run for this document.
+Reasoned, and carried from the merged #3584 tests (`TestPrepare_KillMinus9_DuringSlotCreate`,
+`TestJournal_KillMidWrite`, the adoption table tests). It was not re-run for this document.
 
 | Crash point | Re-run |
 | --- | --- |
@@ -331,15 +429,34 @@ the adoption table tests). It was not re-run for this document.
 | `handing_off` (PUT sent or not) | any STOPPED with no task is accepted, whoever stopped it: the stop is no longer evidence of anything. RUNNING: stop it again with `--stop-connector`, or wait. PAUSED or FAILED: wait, then `stop_timeout` |
 | after `handed_off` | as today's rows for `stopped` and later, minus the Lc rules: position empty means F_c = C; non-empty means the pipeline has delivered |
 
+**Required crash tests, release-blocking.** The reasoning above is not enough, because #3584 named
+`TestPrepare_KillMinus9_DuringSlotCreate` for its crash point. Each crash point below gets a named `kill -9` test, in
+addition to the random-instant test. Each test passes the **union check**: no committed row is missing from both
+Debezium's topic and Conduit's output, every row before C is in the topic, Conduit's output holds every row after C,
+and the dedupe rule from "What the report says about duplicates" drops 0 rows that are not in the topic. Rows 5a, 5b
+and 6 do not merge without the tests for their steps:
+
+| Test | Crash point | Row |
+| --- | --- | --- |
+| `TestCutover_KillMinus9_AfterSlotCreatedBeforeCJournalled` | `CREATE_REPLICATION_SLOT` returned, C not journalled: adopt, slot unconsumed | 5a |
+| `TestCutover_KillMinus9_AfterPassBeforeWaited` | the wait passed, `waited` not journalled | 5a |
+| `TestCutover_KillMinus9_HandingOffBeforeStop` | `handing_off` journalled, `PUT /stop` not sent | 5a |
+| `TestCutover_KillMinus9_HandingOffAfterStop` | `PUT /stop` sent, STOPPED not yet observed | 5a |
+| `TestCutover_KillMinus9_AfterHandedOffBeforePipelineWritten` | `handed_off` journalled, no pipeline | 5b |
+| `TestCutover_KillMinus9_AfterPipelineWrittenBeforeStart` | pipeline written, not started | 5b |
+| `TestCutover_KillMinus9_AfterStartBeforeFirstAck` | started, position empty: F_c = C | 6 |
+| `TestCutover_KillMinus9_ConnectWorkerBetweenPassAndStop` | the Kafka Connect worker is killed between the pass and the stop: duplicates only, and Conduit still starts only after STOPPED with no task | 5a |
+
 **Slot leaks.** A cutover abandoned before the pipeline starts leaves Conduit's slot holding WAL from C. This is the
 same as today. The leak is visible (below), it is never silently recreated (`slot_unowned` without a journal), and it
 is removed with the manual reset in the runbook. A Conduit slot dropped by someone after C, before the pipeline
 starts, is `slot_missing` at the start. Debezium's slot still holds everything from O, so the fix is to resume
 Debezium and start over.
 
-**The journal shrinks.** These fields go: `debezium.stopMethod`, `stopRequested`, `walsenderPid`, Debezium's
+**The journal shrinks.** These fields go: `debezium.stopMethod`, `stopRequested`, Debezium's
 `publicationIdentity`, `flushAtWait`, and the `stopped` observation with F_stop and R_stop. These stay or are added:
-the redacted config (now from Prepare), `waited` (offset and slot flush seen), `handedOff` (O, F_stop for the
+the redacted config and Debezium's walsender pid (both from Prepare, compared at the pass), `waited` (offset and
+slot flush seen), `handedOff` (O, F_stop for the
 rollback check), and the duplicate range. The format is still 1, because no journal has been released.
 
 ### (g) The duplicate window: measured
@@ -354,18 +471,37 @@ A writer committed about 9 transactions/s (`pg_sleep(0.1)` between commits). Eac
 
 The window is about `offset.flush.interval.ms + poll + stop`, at most about 62 s with Kafka's defaults. Duplicates
 scale with the commit rate in that window. The cutover cannot shorten it: Kafka Connect has no "commit offsets now"
-call. An operator can lower the worker's `offset.flush.interval.ms` before the cutover. Stopping Debezium later only
-widens it.
+call. Stopping Debezium later only widens it. The interval is documented, not required. It is a worker setting that
+Kafka Connect REST does not expose, so the CLI can neither read nor enforce it, and duplicates are not loss. The
+runbook's cutover step says to lower it before a cutover to shrink the window. `--dry-run` and the report state the
+expected window from the measured wait.
 
 The window can be bounded and reported (above), but not flagged safely by LSN alone (e). The report gives the range
-`[C, commit of O.txId]` and the identity rule. A consumer that wants no duplicates dedupes on `(source.lsn,
-source.txId)` inside that range.
+`[C, commit of O.txId]` and the per-event rule. A consumer that wants no duplicates dedupes inside that range on
+(topic, `source.lsn`, key, `op`), with tombstones following their delete.
+
+### The same exposure elsewhere
+
+The `errors.tolerance=all` gap (B1 of the review of def34727) is not new with the overlap:
+
+- **The no-overlap design and #3591 (unmerged)** used the same two wait legs and had no check of
+  `errors.tolerance` or the failure mode. The parent doc only warns, with `lossy_source_config`. So they had the same
+  gap, and a wider one: their import also skipped every row in (C, Lc] that Debezium had skipped after C.
+- **#3584 (merged)** creates the publication and the slot and makes no delivery claim. It is not exposed. No CLI
+  surface reaches it yet.
+- **The shipped connector setting `logrepl.import.debeziumOffset`** (`conduit-connector-postgres`, since v0.15.0,
+  pinned v0.24.1) is exposed. It skips everything at or below the imported offset and sees only the offset, never
+  the Kafka Connect config. An offset taken while `errors.tolerance=all` or a skipping failure mode was in effect
+  turns a row Debezium skipped into a permanent gap: a re-snapshot would have recovered it, the import does not. No
+  CLI path writes the setting today, but a user can set it by hand. This needs a follow-up issue: at minimum the
+  connector docs and the `--dry-run` path must refuse or flag it, because the connector cannot check it itself.
 
 ## Alternatives considered
 
 1. **No overlap: start at Lc with the offset import (the current design, #3591).** Exactly once at the seam. It
    lost because its correctness depends on Debezium's state between C and the stop. After ten Tier 1 verdicts
-   and about 5.1k lines, it still had a measured residual for DeVaris (#3591 round 11). Every new Debezium or Kafka Connect
+   and about 5.1k lines, it still had a measured residual for DeVaris (#3591 round 11). Every new Debezium or Kafka
+   Connect
    behaviour (a rebalance, a REST call between two polls, a new connector state) can reopen it. Overlap removes that
    dependency and pays for it with a duplicate window that has already been measured.
 2. **Overlap, with Conduit flagging or dropping duplicates itself.** The connector would mark records whose commit LSN
@@ -384,7 +520,12 @@ source.txId)` inside that range.
 | --- | --- | --- | --- |
 | Idle database, no markers | wait never passes | `cutover_timeout`, Debezium untouched | the fix text: markers, heartbeat query, or two commits |
 | Debezium stopped or paused before the pass | wait never passes | `cutover_timeout` | resume Debezium; nothing lost |
-| Producer cannot write a record (b, negative test) | offset stops before it | `cutover_timeout`; the connector FAILED | fix Debezium; the wait resumes |
+| Producer cannot write a record, `errors.tolerance=none` (b, negative test) | offset stops before it | `cutover_timeout`; the connector FAILED | fix Debezium; the wait resumes |
+| Producer, converter or SMT failure under `errors.tolerance=all` (reproduced in the review of def34727) | the record is skipped and the offset passes it; a pre-C row is in neither stream | prevented: `failure_skips_records` at preflight and in the scope check | set `errors.tolerance=none` |
+| Debezium `event.processing.failure.handling.mode=warn\|skip` (reasoned, not run) | the event is skipped and the offset advances | prevented: `failure_skips_records` at preflight and in the scope check | set `fail` |
+| Either setting changed and reverted between Prepare and the pass | pre-C rows skipped in that interval are in neither stream | at the pass: config equal to Prepare's and the same walsender pid, otherwise `connector_changed` | start over; residual: OS pid reuse |
+| `flush.lsn.source=false` or a non-default `lsn.flush.mode` | the second leg never passes or proves nothing | `lsn_flush_mode_unsupported` at preflight | use the default |
+| Marker call denied (managed provider revoked `pg_logical_emit_message`) | no marker | `cutover_marker_failed` | grant it, or commit two captured transactions |
 | Debezium narrowed, widened or reverted after C | duplicates only (e) | — | none needed |
 | Debezium's scope permanently changed by the stop | stale translation, or a table dropped or exposed | scope check: `connector_changed` / `tables_not_captured` | resume Debezium, reset, re-run |
 | Debezium resumed after `handed_off` | two writers, interleaving | `connector_running` before the start and on every re-run | stop it; the cutover continues |
@@ -418,7 +559,9 @@ source.txId)` inside that range.
 - Slot lag for both slots while the cutover runs (`pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)`), in
   progress events and in the `cutover_timeout` text.
 - The runbook gains a "duplicates after a cutover" entry: symptom (records repeated after the cutover), diagnosis (the
-  range in the report), remediation (dedupe on `(source.lsn, source.txId)`, or accept the replay).
+  range in the report), remediation (dedupe on (topic, `source.lsn`, key, `op`) with tombstones following their
+  delete, or apply by key, or
+accept the replay).
 
 ## What happens to #3591
 
@@ -436,7 +579,9 @@ Do not continue that branch. Its body carries ten rounds of findings that no lon
   - `currentLc`, `cutoverTimeout` (new fix text with the marker rule), `identityMismatch` for the wait;
   - `checkStopSupported`, guard `cutover-stop-supported`. The CLI's stop still needs Kafka 3.5+;
   - `redactConfig` and `isReference`, guard `cutover-redact-unless-reference`;
-  - `changedConfigKeys`, `connectorChanged` (after the stop only);
+  - `changedConfigKeys`, `connectorChanged` (at the pass and after the stop);
+  - the walsender pid read in `createSlot` (`debezium.walsenderPid`) and the pid branch of `decideConnectorUnchanged`,
+    now compared once at the pass, guard renamed `cutover-no-restart-before-pass`;
   - `checkNoTwoWriters` and `refuseRunning`, guard `cutover-no-two-writers`.
 
   Tests: `TestPassed`, `TestCheckNoTwoWriters`, `TestCheckStopSupported`, `TestRedactConfig*`,
@@ -450,8 +595,7 @@ Do not continue that branch. Its body carries ten rounds of findings that no lon
 
 **Keep the sequence, flip the assertion.** These #3591 tests drive the operator sequences that lose rows under the
 no-overlap design. Under overlap each one must complete, or be refused only by the scope check when the change is
-left in place. Each must then pass a **union check**: every committed row is in Debezium's topic or in Conduit's
-output, every row before C is in the topic, and Conduit's output holds every row after C.
+left in place. Each must then pass the **union check** from (f), the dedupe-rule part included.
 
 - `TestContinue_ConnectorConfigChangedAndBack_*`;
 - `TestContinue_ConfigChangedAndBack_ThenStoppedByHand_*` (now accepted);
@@ -473,21 +617,22 @@ output, every row before C is in the topic, and Conduit's output holds every row
   `cutover-check-only-running`; `TestDecideStopAction`, `TestStopDebezium_RefusesAConnectorItCannotCheck`;
 - `connectorUnchecked`, `uncheckedAfterStop`, `uncheckedWith`, `sqlLiteral`, `pidText` and the code
   `connector_unchecked`; `TestConnectorUnchecked_QuotesTheRecoverySQL`;
-- the check before the stop in `recheckCaptured` (guard `cutover-recheck-before-stop`), the pid branch of
-  `decideConnectorUnchanged` (guard `cutover-debezium-task-not-restarted`), and the Debezium publication identity in
-  `decideCapturedUnchanged` (guard `cutover-debezium-publication-unchanged`). `TestStopDebezium_RechecksWhatDebeziumCaptures`
-  goes; `TestObserveStopped_RechecksWhatDebeziumCaptured` becomes the scope-check test;
+- the check before the stop in `recheckCaptured` (guard `cutover-recheck-before-stop`), the pid comparison during
+  the stop, and the Debezium publication identity in
+  `decideCapturedUnchanged` (guard `cutover-debezium-publication-unchanged`).
+  `TestStopDebezium_RechecksWhatDebeziumCaptures` goes;
+  `TestObserveStopped_RechecksWhatDebeziumCaptured` becomes the scope-check test;
 - `checkStopped` and the `identity_ahead` warning (guard `cutover-identity-recheck`), and the code
   `offset_not_importable`; `TestCheckStopped_Table`;
 - `checkStopSupportedJournal` and `debezium.stopMethod` (guard `cutover-stop-method-is-stop`),
   `TestStopDebezium_RefusesAJournalledDelete`, `TestContinue_ResumedAtStopping_JournalledDeleteRefused`;
 - the `observeStopped` re-poll (guard `cutover-observe-still-stopped`) and
   `TestObserveStopped_RefusesWhatRanAfterTheWait`;
-- the walsender pid read in `createSlot` and `debezium.walsenderPid`;
 - `testHookAfterStopIssued`, which is kept only if a flipped test still needs it.
 
-Roughly 2.3k of #3591's 5.1k lines go: about 600 of `debezium.go`'s 1160 and about 1000 of the 1919-line integration
-file.
+Roughly 2.3k of #3591's 5.1k lines go: about 600 of `debezium.go`'s 1160, about 1000 of the 1919-line integration
+file, about 600 of `recheck_test.go`'s 687 (`TestStopWatch`, `TestDecideStopAction` and the stop-time recheck tests),
+and the `stopMethod`, `stopRequested` and `stopped` fields with their handling in `journal.go`.
 
 ## Revised estimate
 
@@ -499,27 +644,28 @@ overlap rows, 2 to 4 as the range, and the connector row stays at 4. Tier 2 is a
 | --- | --- | --- | --- | --- | --- | --- |
 | 1 | pg#498 `logrepl.requireExistingSlot` (open; unchanged) | 1 | 0.25 | 2/4/4 | 1.25 | 0.75-1.25 |
 | 2 | offset readers, `--dry-run` (now prints the expected duplicate window), codes, `--json` | 2 | 0.75 | 1/1/2 | 1.0 | 1.0-1.25 |
-| 3 | Debezium-settings preflight (#3562, in review), minus `config_masked` | 2 | 0.5 | 1/1/2 | 0.75 | 0.75-1.0 |
-| 5a | #3591 reworked: the wait, markers, the stop by anyone, the scope check, `handed_off`, the flipped tests | 1 | 0.75 | 2/3/4 | 1.5 | 1.25-1.75 |
+| 3 | Debezium-settings preflight (#3562, in review), minus `config_masked`; `errors.tolerance` and the failure mode become refusals for `--cutover` | 2 | 0.5 | 1/1/2 | 0.75 | 0.75-1.0 |
+| 5a | #3591 reworked: the wait, the restart check at the pass, failure-mode refusals, markers, the stop by anyone, the scope check, `handed_off`, the flipped tests, the named `kill -9` tests | 1 | 1.0 | 2/3/4 | 1.75 | 1.5-2.0 |
 | 5b | pipeline write and start with no import, durable signal, `start_failed`, `--cutover` wiring | 1 | 0.75 | 2/3/4 | 1.5 | 1.25-1.75 |
 | 6 | re-run rules without the Lc rows, `rollback_in_progress`, abandon table | 1 | 0.5 | 2/3/4 | 1.25 | 1.0-1.5 |
 | 7 | `--check-rollback` without R5 and `conduit_behind` | 1 | 0.75 | 2/3/4 | 1.5 | 1.25-1.75 |
-| 8 | harness: the union-check property test (random changes, stops and kills), PG 14-18, markers on and off | 2 | 2.0 | 1/1/2 | 2.25 | 2.25-2.5 |
+| 8 | harness: the union-check property test (random changes, stops and kills; a PK-changing update and a multi-table TRUNCATE in the window), `errors.tolerance=all` and `event.processing.failure.handling.mode=skip` refusals including change-and-revert, the no-streaming test, PG 14-18, markers on and off | 2 | 2.25 | 1/1/2 | 2.5 | 2.5-2.75 |
 | 9 | runbook (with the duplicates entry), `conduit.io` docs, `llms.txt`, release notes | 2 | 0.5 | 1/1/2 | 0.75 | 0.75-1.0 |
-| | **Total** | | **6.75** | | **11.75** | **10.25-13.75** |
+| | **Total** | | **7.25** | | **12.25** | **10.75-14.25** |
 
 Arithmetic:
 
-- Build: 0.25 + 0.75 + 0.5 + 0.75 + 0.75 + 0.5 + 0.75 + 2.0 + 0.5 = 6.75.
+- Build: 0.25 + 0.75 + 0.5 + 1.0 + 0.75 + 0.5 + 0.75 + 2.25 + 0.5 = 7.25.
 - Review at point: row 1 at 4 × 0.25 = 1.0; rows 5a, 5b, 6 and 7 at 4 × 3 × 0.25 = 3.0; rows 2, 3, 8 and 9 at
-  4 × 1 × 0.25 = 1.0. That is 5.0, and 6.75 + 5.0 = 11.75.
-- Low: 6.75 + 5 × 2 × 0.25 + 4 × 1 × 0.25 = 6.75 + 2.5 + 1.0 = 10.25.
-- High: 6.75 + 5 × 4 × 0.25 + 4 × 2 × 0.25 = 6.75 + 5.0 + 2.0 = 13.75.
+  4 × 1 × 0.25 = 1.0. That is 5.0, and 7.25 + 5.0 = 12.25.
+- Low: 7.25 + 5 × 2 × 0.25 + 4 × 1 × 0.25 = 7.25 + 2.5 + 1.0 = 10.75.
+- High: 7.25 + 5 × 4 × 0.25 + 4 × 2 × 0.25 = 7.25 + 5.0 + 2.0 = 14.25.
 
-**Point estimate: 11.75 agent-days (range 10.25-13.75).** For comparison, the same rows under the no-overlap design
-were 12.5 at point, and that assumed 4 rounds for row 5. Row 5's first half alone has used 10 rounds without
-converging. The saving is mostly the open-ended risk: the overlap rows have no window left to close, so a round is
-more likely to find bugs in the code than holes in the protocol.
+**Point estimate: 12.25 agent-days (range 10.75-14.25)**, up 0.5 from def34727 for the failure-mode refusals, the
+restart check at the pass and the named crash tests (rows 5a and 8). For comparison, the same rows under the no-overlap
+design were 12.5 at point, and that assumed 4 rounds for row 5. Row 5's first half alone has used 10 rounds without
+converging. The saving is mostly the open-ended risk: the overlap rows have no window left to close, so a round is more
+likely to find bugs in the code than holes in the protocol.
 
 The main uncertainties:
 
@@ -538,6 +684,8 @@ The main uncertainties:
 3. **Markers stay opt-in** (`--emit-cutover-marker`), because without exclusion they write records to
    `<topic.prefix>.message`. Alternative: on by default when Debezium excludes the prefix and has a heartbeat,
    since nothing then reaches Kafka.
+4. **The `logrepl.import.debeziumOffset` exposure** ("The same exposure elsewhere"). The shipped setting is open to
+   the `errors.tolerance=all` gap, and needs a follow-up issue and a fail-closed interim.
 
 ## Related
 
