@@ -1,5 +1,5 @@
 # Every `// guard:` marker in pkg/connector, pkg/lifecycle, pkg/lifecycle-poc,
-# pkg/pipeline, pkg/processor, pkg/conduit and pkg/plugin/processor/standalone.
+# pkg/pipeline, pkg/processor, pkg/conduit, pkg/plugin/processor/standalone and pkg/kcmigrate/cutover.
 # tools/guardmut fails when a name here has no marker (the guard was deleted or
 # renamed) and when a marker is missing here. The workflow also fails a PR that
 # removes a line from this file unless its body has `guardmut-removed: <reason>`.
@@ -21,6 +21,43 @@ connector-persister-split-commits-prefix
 connector-restore-no-overwrite
 connector-restore-no-store-write-in-txn
 connector-source-delete-hook-marks-instance
+cutover-adopt-exact
+cutover-captured-tables-equal
+cutover-captured-tables-unchanged
+cutover-captured-within-publication
+cutover-conduit-publication-tables
+cutover-config-check-at-pass
+cutover-config-recheck-at-rerun
+cutover-connector-config-unchanged
+cutover-connector-name-one-segment
+cutover-connector-streaming
+cutover-failure-modes-after-stop
+cutover-failure-modes-at-pass
+cutover-failure-modes-at-prepare
+cutover-handoff-no-task
+cutover-handoff-slot-released
+cutover-list-set-without-pattern
+cutover-marker-can-end-wait
+cutover-marker-check-at-prepare
+cutover-no-restart-before-pass
+cutover-no-two-writers
+cutover-pattern-standalone
+cutover-publication-identity
+cutover-recheck-at-rerun
+cutover-redact-unless-reference
+cutover-refuse-errors-tolerance
+cutover-refuse-failure-mode
+cutover-refuse-partitioned
+cutover-refuse-producer-acks
+cutover-require-acks-override
+cutover-restart-check-at-pass
+cutover-restart-check-at-prepare
+cutover-scope-config-unchanged
+cutover-scope-publication
+cutover-slot-must-be-at-c
+cutover-slot-needs-journal
+cutover-stop-supported
+cutover-wait-passes-c
 dest-ack-position-validated
 dest-stall-excludes-downstream
 dest-stall-fails-closed

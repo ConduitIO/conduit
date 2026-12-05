@@ -24,12 +24,16 @@
 //     ${VAR} reference and listed, without its value, in
 //     secrets.env.template.
 //   - Output is deterministic: settings are written in sorted order.
+//   - A value from the Kafka Connect config is written so Conduit reads it
+//     back unchanged: every "$" in it is "$$". Only the references migrate
+//     builds with Ref expand at pipeline start (see Value).
 package emit
 
 import (
 	"bytes"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
@@ -48,22 +52,34 @@ type Plan struct {
 	// ID is the pipeline id, the connector name.
 	ID string
 	// File is the pipeline file path relative to the output directory.
-	File        string
-	connectors  []connectorDef
-	dlq         *dlqDef
-	stopped     bool              // a key requires the pipeline stopped
-	scope       string            // rules.ScopeSource or rules.ScopeSink: which client Kafka Connect runs
-	owner       map[string]owner  // config path -> origin, key and layer that set it
-	superseded  map[keyRef]string // origin and key -> the higher-layer key that replaced its value
-	origin      string            // origin of the action being applied
-	layer       int               // layer of the action being applied
-	config      map[string]string // the connector's values, for finishers
-	pgURL       map[string]string // Postgres connection URL parts, assembled by the pg-url finisher
-	mysql       *mysqlState       // what the MySQL kinds recorded, for the mysql-pipeline finisher
-	secrets     []Secret
-	envs        *EnvNames
-	sinkBlocked map[string]bool   // worker keys the block-sinks kind blocked on this pipeline
-	protocol    map[keyRef]string // upper-cased security.protocol value each tls-from-protocol key wrote
+	File       string
+	connectors []connectorDef
+	dlq        *dlqDef
+	stopped    bool                // a key requires the pipeline stopped
+	scope      string              // rules.ScopeSource or rules.ScopeSink: which client Kafka Connect runs
+	owner      map[string]owner    // config path -> origin, key and layer that set it
+	superseded map[keyRef]string   // origin and key -> the higher-layer key that replaced its value
+	origin     string              // origin of the action being applied
+	layer      int                 // layer of the action being applied
+	config     map[string]string   // the connector's values, for finishers
+	pgURL      map[string]string   // Postgres connection URL parts (literal), assembled by the pg-url finisher
+	pgURLVar   map[string]connPart // the pgURL parts that are a variable: a secret or a reference
+	retarget   map[string]retarget // part variable -> the whole-connection-string variable it went into
+	mysql      *mysqlState         // what the MySQL kinds recorded, for the mysql-pipeline finisher
+	jdbc       *jdbcState          // what the JDBC source kinds recorded, for the jdbc-source-pipeline finisher
+	sinkConn   *sinkState          // what the JDBC sink kinds recorded, for the jdbc-sink finisher
+	// literalSecret: a kind saw a literal secret inside a value that is not a
+	// secret key (a password in a JDBC URL), see SawLiteralSecret.
+	literalSecret bool
+	// altDest: the destination plugins a file may choose between, when it emits several.
+	altDest []string
+	// dialectPlugins maps a JDBC dialect to the source plugin a class with
+	// several sources emits; SetConfig picks one from connection.url.
+	dialectPlugins map[string]string
+	secrets        []Secret
+	envs           *EnvNames
+	sinkBlocked    map[string]bool   // worker keys the block-sinks kind blocked on this pipeline
+	protocol       map[keyRef]string // upper-cased security.protocol value each tls-from-protocol key wrote
 }
 
 // Secret is an environment variable a pipeline references instead of a
@@ -135,6 +151,15 @@ func (p *Plan) AppendProcessor(side string, def ProcessorDef) (string, error) {
 			return "", cerrors.Errorf("processor id %q is already used on the %s connector", def.ID, side)
 		}
 	}
+	if len(def.Settings) > 0 {
+		// The settings are translated from the Kafka Connect transforms:
+		// literal text, resolved by the processor at Open (see Value).
+		escaped := make(map[string]string, len(def.Settings))
+		for k, v := range def.Settings {
+			escaped[k] = Literal(v).String()
+		}
+		def.Settings = escaped
+	}
 	c.Processors = append(c.Processors, def)
 	return fmt.Sprintf("/pipelines/0/connectors/%d/processors/%d", idx[0], len(c.Processors)-1), nil
 }
@@ -149,7 +174,8 @@ func (p *Plan) Processors(side string) (string, int, error) {
 	return fmt.Sprintf("/pipelines/0/connectors/%d/processors", idx[0]), len(p.connectors[idx[0]].Processors), nil
 }
 
-// Setting returns the value of a setting of side's first connector.
+// Setting returns the value of a setting of side's first connector as the
+// file holds it: escaped literals and references (see Value, LiteralText).
 func (p *Plan) Setting(side, name string) (string, bool) {
 	idx, err := p.sides(side)
 	if err != nil {
@@ -174,7 +200,7 @@ const layerTransforms = 90
 // the run marks overridden.
 func (p *Plan) SetTransformedTopic(side, name, value string) (string, error) {
 	p.origin, p.layer = OriginConnector, layerTransforms
-	path, _, err := p.Set(side, name, value, "transforms")
+	path, _, err := p.Set(side, name, Literal(value), "transforms")
 	if err != nil {
 		return "", cerrors.Errorf("write the transformed topic: %w", err)
 	}
@@ -240,11 +266,36 @@ func NewPlan(name, scope string, emits []rules.Emit, envs *EnvNames) (*Plan, err
 	for _, side := range []string{SideSource, SideDestination} {
 		var plugin string
 		for _, e := range emits {
-			if e.Role == side {
-				if plugin != "" {
+			if e.Role != side {
+				continue
+			}
+			if e.Dialect != "" {
+				// A class whose source depends on the database its config
+				// names. The first listed is the default until SetConfig
+				// reads connection.url.
+				if p.dialectPlugins == nil {
+					p.dialectPlugins = map[string]string{}
+				}
+				p.dialectPlugins[e.Dialect] = e.Plugin
+				if plugin == "" {
+					plugin = e.Plugin
+				}
+				continue
+			}
+			if plugin != "" {
+				// Only a destination may be chosen between (the JDBC
+				// sink's postgres and mysql, by the scheme of
+				// connection.url); the first one emitted is the default,
+				// and a kind switches it with useDestination.
+				if side != SideDestination {
 					return nil, cerrors.Errorf("rule file emits two %s plugins", side)
 				}
-				plugin = e.Plugin
+				p.altDest = append(p.altDest, e.Plugin)
+				continue
+			}
+			plugin = e.Plugin
+			if side == SideDestination {
+				p.altDest = []string{e.Plugin}
 			}
 		}
 		if plugin == "" {
@@ -253,6 +304,23 @@ func NewPlan(name, scope string, emits []rules.Emit, envs *EnvNames) (*Plan, err
 		p.connectors = append(p.connectors, connectorDef{ID: side, Type: side, Plugin: plugin})
 	}
 	return p, nil
+}
+
+// SawLiteralSecret reports whether a kind found a literal secret inside the
+// value of a key whose name does not mark it secret (a password in the query
+// of connection.url). The input file itself holds it, so the run adds the
+// kc.secret_plaintext note.
+func (p *Plan) SawLiteralSecret() bool { return p.literalSecret }
+
+// useDestination switches the destination to plugin, one of the plugins the
+// rule file emits for it. A plugin the file does not emit is a bug in the rule
+// data or the kind.
+func (p *Plan) useDestination(plugin string) error {
+	if !slices.Contains(p.altDest, plugin) {
+		return cerrors.Errorf("rule file does not emit %s as the destination", plugin)
+	}
+	p.connector(SideDestination).Plugin = plugin
+	return nil
 }
 
 // Plugin returns the plugin of side.
@@ -379,8 +447,12 @@ const (
 // written and overriddenBy names that key. Two keys at the same layer fail
 // with *ConflictError. ErrNoSide when the side does not exist in this
 // pipeline; an error for an unknown side.
-func (p *Plan) Set(side, setting, value, key string) (path, overriddenBy string, err error) {
-	return p.put(side, setting, &value, key)
+//
+// The value is a Value, so the caller decides at construction which text is a
+// literal from the Kafka Connect config and which is a reference migrate wrote.
+func (p *Plan) Set(side, setting string, value Value, key string) (path, overriddenBy string, err error) {
+	text := value.String()
+	return p.put(side, setting, &text, key)
 }
 
 // claim takes setting for key, like Set, but leaves it unset: the key is

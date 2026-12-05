@@ -1,0 +1,275 @@
+{
+  "reportVersion": 1,
+  "generator": {
+    "conduit": "<VERSION>",
+    "rules": [
+      {
+        "class": "(shared)",
+        "rulesVersion": 1,
+        "upstream": {
+          "name": "kafka",
+          "version": "4.2"
+        }
+      },
+      {
+        "class": "io.confluent.connect.jdbc.JdbcSinkConnector",
+        "rulesVersion": 1,
+        "upstream": {
+          "name": "confluent",
+          "version": "10.9.9"
+        }
+      }
+    ]
+  },
+  "summary": {
+    "connectors": 1,
+    "keys": 12,
+    "translated": 7,
+    "approximated": 5,
+    "unsupported": 0,
+    "blocking": 5
+  },
+  "connectors": [
+    {
+      "name": "sink-mysql-upsert",
+      "class": "io.confluent.connect.jdbc.JdbcSinkConnector",
+      "role": "sink",
+      "pipeline": "pipelines/sink-mysql-upsert.yaml",
+      "pipelineStatus": "stopped",
+      "target": {
+        "source": "builtin:kafka",
+        "destination": "mysql"
+      },
+      "entries": [
+        {
+          "key": "name",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/name"
+          },
+          "reason": "The connector name becomes the pipeline id and file name.",
+          "blocking": false
+        },
+        {
+          "key": "connector.class",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/connector.class"
+          },
+          "reason": "Selects the rule file and the Conduit plugins.",
+          "blocking": false
+        },
+        {
+          "key": "topics",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/topics"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/topics"
+          },
+          "reason": "Kafka Connect trims the list and splits it on commas with surrounding whitespace; written the same way.",
+          "blocking": false
+        },
+        {
+          "key": "connection.url",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/connection.url"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/1/settings/dsn"
+          },
+          "reason": "Host, port, database and the user, password and TLS parameters become the destination's url (postgres) or dsn (mysql); a password in the URL becomes a variable. Any other URL parameter makes this entry blocking.",
+          "blocking": false
+        },
+        {
+          "key": "connection.user",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/connection.user"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/1/settings/dsn"
+          },
+          "reason": "Becomes the user of the destination's connection setting.",
+          "blocking": false
+        },
+        {
+          "key": "connection.password",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/connection.password"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/1/settings/dsn",
+            "env": "KC_SINK_MYSQL_UPSERT_DESTINATION_DSN"
+          },
+          "reason": "Becomes a variable in the destination's connection setting. The value goes into the variable KC_SINK_MYSQL_UPSERT_DESTINATION_DSN, which holds the whole dsn (see secrets.env.template).",
+          "blocking": false,
+          "secret": true
+        },
+        {
+          "key": "pk.mode",
+          "status": "approximated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/pk.mode"
+          },
+          "code": "kc.key_approximated",
+          "reason": "The mysql destination takes no key setting: it writes a keyed record with ON DUPLICATE KEY UPDATE, which matches on the table's primary and unique keys, not on the record key fields.",
+          "fix": "Check that the table's primary key columns are the fields of the record key.",
+          "blocking": false
+        },
+        {
+          "key": "pk.fields",
+          "status": "approximated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/pk.fields"
+          },
+          "code": "kc.key_approximated",
+          "reason": "No setting: the key columns are the fields of the record key. Check that they are the table's primary key columns.",
+          "fix": "Compare the key fields of the topic with the table's primary key.",
+          "blocking": false
+        },
+        {
+          "key": "insert.mode",
+          "status": "approximated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/insert.mode"
+          },
+          "code": "kc.key_approximated",
+          "reason": "Conduit's destinations upsert a keyed record (postgres: ON CONFLICT, mysql: ON DUPLICATE KEY UPDATE). A record whose key changes leaves the old row: see the blocking note jdbc-sink/upsert-key-change.",
+          "blocking": false
+        },
+        {
+          "key": "delete.enabled",
+          "status": "approximated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/delete.enabled"
+          },
+          "code": "kc.key_approximated",
+          "reason": "Not translated as a delete: a tombstone is not applied as a delete. See the blocking note jdbc-sink/delete-enabled.",
+          "blocking": false
+        },
+        {
+          "key": "batch.size",
+          "status": "approximated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/batch.size"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/1/settings/sdk.batch.size"
+          },
+          "code": "kc.key_approximated",
+          "reason": "Kafka Connect batches up to this many records per statement batch; the destination batches by sdk.batch.size.",
+          "blocking": false
+        },
+        {
+          "key": "table.name.format",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/table.name.format"
+          },
+          "reason": "The mysql destination writes each record to the table named by its opencdc.collection, which the Kafka source sets to the topic name; it has no table setting.",
+          "blocking": false
+        }
+      ],
+      "notes": [
+        {
+          "code": "kc.default_differs",
+          "reason": "Kafka Connect reads a sink's topics in the consumer group connect-<name>, and the Kafka source defaults to a new random group. groupID is set to connect-sink-mysql-upsert, so the pipeline resumes from the offsets the Kafka Connect sink committed to that group.",
+          "blocking": false,
+          "rule": "sink-consumer-defaults/groupID"
+        },
+        {
+          "code": "kc.default_differs",
+          "reason": "Kafka Connect's consumer defaults auto.offset.reset to earliest, and the Kafka source defaults to the end of each partition. readFromBeginning is set to true: a partition the group has no committed offset for is read from its first record, as Kafka Connect does, and a partition with a committed offset resumes from it.",
+          "blocking": false,
+          "rule": "sink-consumer-defaults/readFromBeginning"
+        },
+        {
+          "code": "kc.consumer_group_shared",
+          "reason": "The pipeline's Kafka source reads in the consumer group connect-sink-mysql-upsert, the group the Kafka Connect sink commits its offsets to, and resumes from them. While the Kafka Connect connector is still running, both consumers are in the group and Kafka splits the partitions between them, so neither sees every record. Records the sink processed after its last committed offset are read again, so they can reach the destination twice.",
+          "fix": "Stop the Kafka Connect connector (PUT /connectors/<name>/stop, or delete it; pausing keeps its group membership) and wait until kafka-consumer-groups --describe --group connect-sink-mysql-upsert lists no members, then start the pipeline.",
+          "blocking": false,
+          "rule": "sink-consumer-defaults/cutover"
+        },
+        {
+          "code": "kc.setting_required",
+          "reason": "Parts of the destination's dsn are not known to migrate (connection.password: a secret, a config-provider reference or a value the operator decides), and migrate never puts a variable into one part of a connection string: Conduit substitutes a variable without encoding it, so a value with '@', '/', '?', a space or a quote would change the host or another part. The whole dsn is the variable KC_SINK_MYSQL_UPSERT_DESTINATION_DSN.",
+          "fix": "Set KC_SINK_MYSQL_UPSERT_DESTINATION_DSN to the complete dsn, `app:{connection.password}@tcp(mysql.internal.example:3306)/shop?tls=false`, with the placeholders filled in; write the password as it is (go-sql-driver reads it between the first ':' and the last '@' before the last '/'), a user without ':' and a database without '/', and query-escape every parameter value, or a parameter is added or changed (tls=false&...) (see secrets.env.template).",
+          "blocking": false,
+          "rule": "jdbc-sink/connection-variable"
+        },
+        {
+          "code": "kc.delivery_semantics_differ",
+          "reason": "delete.enabled=true makes Kafka Connect delete the row of a tombstone (a record with a key and no value). The Kafka source emits every Kafka record as a create, and a tombstone arrives as a create with an empty payload, which the postgres destination rejects (postgres.destination.payload_empty, read from `conduit-connector-postgres v0.24.1`, not run). The pipeline stops at the first tombstone, and with a dead-letter queue configured the tombstone goes to the queue and the row stays: the table silently differs from the one Kafka Connect kept. The mysql destination's handling of that record is not verified. The mysql destination refuses a delete on a table with no primary key (mysql.destination.delete_without_primary_key), which is a fail-closed outcome Kafka Connect does not have.",
+          "fix": "Keep this connector on Kafka Connect while its topics carry tombstones, or add a processor that turns an empty-value record into a delete operation and check it against a copy of the table. Accept with --accept-gaps --accept-gap-code kc.delivery_semantics_differ only after checking that no topic carries tombstones and the dead-letter queue is off.",
+          "blocking": true,
+          "rule": "jdbc-sink/delete-enabled"
+        },
+        {
+          "code": "kc.delivery_semantics_differ",
+          "reason": "insert.mode=upsert: a record whose key differs from the key of the row it updates is written as a new row, and the row under the old key stays (`conduit-connector-postgres#386`, open). Whether Kafka Connect leaves the old row too is not verified. With the Kafka source every record is a create, so the case is a topic that carries a key change as a plain record rather than as a delete and a create. The mysql destination upserts the same way (ON DUPLICATE KEY UPDATE) and is not verified.",
+          "fix": "Fix `conduit-connector-postgres#386` first, or keep this connector on Kafka Connect, or accept with --accept-gaps --accept-gap-code kc.delivery_semantics_differ after checking that keys of existing rows never change.",
+          "blocking": true,
+          "rule": "jdbc-sink/upsert-key-change"
+        },
+        {
+          "code": "kc.setting_required",
+          "reason": "The builtin:kafka source requires servers, and no key of the Kafka Connect config sets it; the pipeline references ${KC_SINK_MYSQL_UPSERT_SOURCE_SERVERS} instead.",
+          "fix": "Set KC_SINK_MYSQL_UPSERT_SOURCE_SERVERS in the environment (see secrets.env.template), or pass the worker file with --worker if it holds bootstrap.servers.",
+          "blocking": true,
+          "rule": "required/source/servers"
+        },
+        {
+          "code": "kc.converter_unknown",
+          "reason": "Neither the connector nor a worker file sets key.converter, so the format Kafka Connect used is unknown.",
+          "fix": "Pass the worker properties with --worker, or set key.converter on the connector, then re-run.",
+          "blocking": true,
+          "rule": "shared/converters/key.converter"
+        },
+        {
+          "code": "kc.converter_unknown",
+          "reason": "Neither the connector nor a worker file sets value.converter, so the format Kafka Connect used is unknown.",
+          "fix": "Pass the worker properties with --worker, or set value.converter on the connector, then re-run.",
+          "blocking": true,
+          "rule": "shared/converters/value.converter"
+        },
+        {
+          "code": "kc.secret_plaintext",
+          "reason": "The input holds at least one secret as a literal value. Where migrate used the setting it wrote a variable reference instead (a dropped setting has no variable), but the input file itself contains the secret.",
+          "fix": "Fill the variables in secrets.env.template from your secret store, and replace the literal in the Kafka Connect config with a config-provider reference.",
+          "blocking": false,
+          "rule": "secrets"
+        },
+        {
+          "code": "kc.default_differs",
+          "reason": "Kafka Connect does not retry a failed operation by default (errors.retry.timeout=0). Conduit restarts a failed pipeline through pipeline recovery, so a transient failure that stopped the connector may not stop the pipeline.",
+          "blocking": false,
+          "rule": "shared/defaults/errors.retry.timeout"
+        },
+        {
+          "code": "kc.default_differs",
+          "reason": "Kafka Connect's default header converter types header values; Conduit carries headers as metadata strings.",
+          "blocking": false,
+          "rule": "shared/defaults/header.converter"
+        }
+      ],
+      "transforms": []
+    }
+  ],
+  "acceptedGaps": []
+}

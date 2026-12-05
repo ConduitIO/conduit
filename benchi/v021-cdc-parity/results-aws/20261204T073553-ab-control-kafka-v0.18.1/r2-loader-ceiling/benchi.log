@@ -1,0 +1,1310 @@
+time=2026-12-04T08:05:09.469Z level=INFO msg="Results directory" path=/home/ubuntu/conduit/benchi/v021-cdc-parity/results/20261204T073553-ab-control-kafka-v0.18.1/r2-loader-ceiling
+time=2026-12-04T08:05:09.469Z level=INFO msg="Config file" path=/home/ubuntu/conduit/benchi/v021-cdc-parity/bench.yml
+time=2026-12-04T08:05:09.471Z level=INFO msg="Parsed config" path=/home/ubuntu/conduit/benchi/v021-cdc-parity/bench.yml
+time=2026-12-04T08:05:09.471Z level=INFO msg="Creating docker client"
+time=2026-12-04T08:05:09.472Z level=INFO msg="Creating docker network" network=benchi
+time=2026-12-04T08:05:09.472Z level=INFO msg="Docker network not found, creating it" network=benchi
+time=2026-12-04T08:05:10.497Z level=INFO msg="Network created" network-id=bedc745a9b47ed9b79f0d098f6df32ee32e74bf413de8bf2942a3ada67f33a38
+time=2026-12-04T08:05:10.498Z level=INFO msg="Using network" network=benchi network-id=bedc745a9b47ed9b79f0d098f6df32ee32e74bf413de8bf2942a3ada67f33a38
+time=2026-12-04T08:05:10.498Z level=DEBUG msg="Executing command" command="/usr/bin/docker compose -f ./infra/compose.yml config --format json"
+time=2026-12-04T08:05:10.559Z level=INFO msg="Skipping tool" test=cdc-parity tool=ackbytes-a-50t
+time=2026-12-04T08:05:10.559Z level=INFO msg="Skipping tool" test=cdc-parity tool=ackbytes-a-50t-aa
+time=2026-12-04T08:05:10.559Z level=INFO msg="Skipping tool" test=cdc-parity tool=ackbytes-b-50t
+time=2026-12-04T08:05:10.559Z level=INFO msg="Skipping tool" test=cdc-parity tool=ackbytes-c-200t
+time=2026-12-04T08:05:10.559Z level=INFO msg="Skipping tool" test=cdc-parity tool=ackbytes-c-200t-aa
+time=2026-12-04T08:05:10.559Z level=INFO msg="Skipping tool" test=cdc-parity tool=ackbytes-d-200t
+time=2026-12-04T08:05:10.559Z level=INFO msg="Skipping tool" test=cdc-parity tool=ackbytes-e256-200t
+time=2026-12-04T08:05:10.559Z level=INFO msg="Skipping tool" test=cdc-parity tool=ackbytes-e512-200t
+time=2026-12-04T08:05:10.559Z level=INFO msg="Skipping tool" test=cdc-parity tool=ackbytes-e64-200t
+time=2026-12-04T08:05:10.559Z level=INFO msg="Skipping tool" test=cdc-parity tool=ackbytes-f-200t
+time=2026-12-04T08:05:10.559Z level=INFO msg="Skipping tool" test=cdc-parity tool=ackbytes-kafka-a-50t
+time=2026-12-04T08:05:10.559Z level=INFO msg="Skipping tool" test=cdc-parity tool=ackbytes-kafka-a-50t-aa
+time=2026-12-04T08:05:10.559Z level=INFO msg="Skipping tool" test=cdc-parity tool=ackbytes-kafka-b-50t
+time=2026-12-04T08:05:10.559Z level=INFO msg="Skipping tool" test=cdc-parity tool=ackbytes-kafka-c-200t
+time=2026-12-04T08:05:10.559Z level=INFO msg="Skipping tool" test=cdc-parity tool=ackbytes-kafka-c-200t-aa
+time=2026-12-04T08:05:10.559Z level=INFO msg="Skipping tool" test=cdc-parity tool=ackbytes-kafka-d-200t
+time=2026-12-04T08:05:10.559Z level=INFO msg="Skipping tool" test=cdc-parity tool=ackbytes-kafka-e256-200t
+time=2026-12-04T08:05:10.559Z level=INFO msg="Skipping tool" test=cdc-parity tool=ackbytes-kafka-e512-200t
+time=2026-12-04T08:05:10.559Z level=INFO msg="Skipping tool" test=cdc-parity tool=ackbytes-kafka-e64-200t
+time=2026-12-04T08:05:10.559Z level=INFO msg="Skipping tool" test=cdc-parity tool=ackbytes-kafka-f-200t
+time=2026-12-04T08:05:10.559Z level=INFO msg="Skipping tool" test=cdc-parity tool=conduit
+time=2026-12-04T08:05:10.559Z level=INFO msg="Skipping tool" test=cdc-parity tool=conduit-50t
+time=2026-12-04T08:05:10.559Z level=INFO msg="Skipping tool" test=cdc-parity tool=conduit-50t-aa
+time=2026-12-04T08:05:10.559Z level=INFO msg="Skipping tool" test=cdc-parity tool=conduit-aa
+time=2026-12-04T08:05:10.559Z level=INFO msg="Skipping tool" test=cdc-parity tool=conduit-kafka
+time=2026-12-04T08:05:10.559Z level=INFO msg="Skipping tool" test=cdc-parity tool=conduit-kafka-50t
+time=2026-12-04T08:05:10.559Z level=INFO msg="Skipping tool" test=cdc-parity tool=conduit-kafka-50t-aa
+time=2026-12-04T08:05:10.559Z level=INFO msg="Skipping tool" test=cdc-parity tool=conduit-kafka-aa
+time=2026-12-04T08:05:10.559Z level=INFO msg="Skipping tool" test=cdc-parity tool=conduit-pg
+time=2026-12-04T08:05:10.559Z level=INFO msg="Skipping tool" test=cdc-parity tool=conduit-pg-aa
+time=2026-12-04T08:05:10.560Z level=INFO msg="Skipping tool" test=cdc-parity tool=conduit-s3
+time=2026-12-04T08:05:10.560Z level=INFO msg="Skipping tool" test=cdc-parity tool=conduit-s3-aa
+time=2026-12-04T08:05:10.560Z level=INFO msg="Skipping tool" test=cdc-parity tool=connect
+time=2026-12-04T08:05:10.560Z level=INFO msg="Skipping tool" test=cdc-parity tool=connect-50t
+time=2026-12-04T08:05:10.560Z level=INFO msg="Skipping tool" test=cdc-parity tool=connect-kafka
+time=2026-12-04T08:05:10.560Z level=INFO msg="Skipping tool" test=cdc-parity tool=connect-kafka-50t
+time=2026-12-04T08:05:10.560Z level=INFO msg="Skipping tool" test=cdc-parity tool=connect-kafka-aa
+time=2026-12-04T08:05:10.560Z level=INFO msg="Skipping tool" test=cdc-parity tool=connect-pg
+time=2026-12-04T08:05:10.560Z level=INFO msg="Skipping tool" test=cdc-parity tool=connect-s3
+time=2026-12-04T08:05:10.560Z level=DEBUG msg="Executing command" command="/usr/bin/docker compose -f ./tools/compose-loader-ceiling.yml config --format json"
+time=2026-12-04T08:05:10.614Z level=INFO msg="Skipping tool" test=cdc-parity tool=redpanda-connect
+time=2026-12-04T08:05:10.615Z level=INFO msg="Running step" test=cdc-parity tool=loader-ceiling step=pre-infrastructure
+time=2026-12-04T08:05:10.615Z level=INFO msg="Pulling docker images for infrastructure containers" test=cdc-parity tool=loader-ceiling step=pre-infrastructure containers="map[postgres:[cdcparity-counter cdcparity-loader cdcparity-minio cdcparity-postgres]]"
+time=2026-12-04T08:05:10.615Z level=DEBUG msg="Executing command" command="/usr/bin/docker compose -f ./infra/compose.yml pull"
+time=2026-12-04T08:05:11.115Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:11.115Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:11.115Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:11.115Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:11.115Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:11.115Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:11.115Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:11.116Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:11.116Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:11.116Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:11.579Z level=INFO msg="Pulling docker images for tool containers" test=cdc-parity tool=loader-ceiling step=pre-infrastructure containers=[cdcparity-idle]
+time=2026-12-04T08:05:11.579Z level=DEBUG msg="Executing command" command="/usr/bin/docker compose -f ./tools/compose-loader-ceiling.yml pull"
+time=2026-12-04T08:05:11.616Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:11.616Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:11.617Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:11.617Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:11.617Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:11.617Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:11.617Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:11.617Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:11.617Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:11.617Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:12.117Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:12.117Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:12.118Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:12.118Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:12.118Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:12.118Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:12.118Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:12.118Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:12.118Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:12.119Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:12.286Z level=INFO msg="Pulling docker images for hooks" test=cdc-parity tool=loader-ceiling step=pre-infrastructure images=[alpine:latest]
+time=2026-12-04T08:05:12.619Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:12.619Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:12.619Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:12.619Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:12.619Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:12.620Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:12.620Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:12.620Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:12.620Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:12.620Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:12.764Z level=INFO msg="image pull response" test=cdc-parity tool=loader-ceiling step=pre-infrastructure status="Pulling from library/alpine" id=latest
+time=2026-12-04T08:05:12.915Z level=INFO msg="image pull response" test=cdc-parity tool=loader-ceiling step=pre-infrastructure status="Digest: sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc"
+time=2026-12-04T08:05:12.915Z level=INFO msg="image pull response" test=cdc-parity tool=loader-ceiling step=pre-infrastructure status="Status: Image is up to date for alpine:latest"
+time=2026-12-04T08:05:12.917Z level=DEBUG msg="Running hooks" test=cdc-parity tool=loader-ceiling step=pre-infrastructure count=0
+time=2026-12-04T08:05:12.917Z level=INFO msg="Step successful" test=cdc-parity tool=loader-ceiling step=pre-infrastructure
+time=2026-12-04T08:05:12.917Z level=INFO msg="Running step" test=cdc-parity tool=loader-ceiling step=infrastructure
+time=2026-12-04T08:05:12.917Z level=INFO msg="Running infrastructure" test=cdc-parity tool=loader-ceiling step=infrastructure name=postgres log-path=/home/ubuntu/conduit/benchi/v021-cdc-parity/results/20261204T073553-ab-control-kafka-v0.18.1/r2-loader-ceiling/cdc-parity_loader-ceiling/infra_postgres.log
+time=2026-12-04T08:05:12.917Z level=INFO msg="Waiting for container status to be healthy" test=cdc-parity tool=loader-ceiling step=infrastructure container=cdcparity-counter status=N/A
+time=2026-12-04T08:05:12.918Z level=INFO msg="Waiting for container status to be healthy" test=cdc-parity tool=loader-ceiling step=infrastructure container=cdcparity-loader status=N/A
+time=2026-12-04T08:05:12.918Z level=INFO msg="Waiting for container status to be healthy" test=cdc-parity tool=loader-ceiling step=infrastructure container=cdcparity-minio status=N/A
+time=2026-12-04T08:05:12.918Z level=INFO msg="Waiting for container status to be healthy" test=cdc-parity tool=loader-ceiling step=infrastructure container=cdcparity-postgres status=N/A
+time=2026-12-04T08:05:12.918Z level=DEBUG msg="Executing command" command="/usr/bin/docker compose -f ./infra/compose.yml up"
+time=2026-12-04T08:05:13.119Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:13.120Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:13.121Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:13.122Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:13.123Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:13.123Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:13.124Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:13.620Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:13.620Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:13.626Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:13.626Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:13.626Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:13.627Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:13.918Z level=DEBUG msg="Inspected container" test=cdc-parity tool=loader-ceiling step=infrastructure container=cdcparity-loader response="{ContainerJSONBase:0xc000662f20 Mounts:[{Type:bind Name: Source:/home/ubuntu/conduit/benchi/v021-cdc-parity/loader/loader Destination:/loader/loader Driver: Mode:ro RW:false Propagation:rprivate}] Config:0xc0008a7180 NetworkSettings:0xc000830d00 ImageManifestDescriptor:0xc000754500}" state="{Status:created Running:false Paused:false Restarting:false OOMKilled:false Dead:false Pid:0 ExitCode:0 Error: StartedAt:0001-01-01T00:00:00Z FinishedAt:0001-01-01T00:00:00Z Health:<nil>}"
+time=2026-12-04T08:05:13.918Z level=DEBUG msg="Inspected container" test=cdc-parity tool=loader-ceiling step=infrastructure container=cdcparity-counter response="{ContainerJSONBase:0xc000512000 Mounts:[{Type:volume Name:cdcparity-sink Source:/var/lib/docker/volumes/cdcparity-sink/_data Destination:/sink Driver:local Mode:rw RW:true Propagation:} {Type:bind Name: Source:/home/ubuntu/conduit/benchi/v021-cdc-parity/scripts/sink-count.sh Destination:/bench/sink-count.sh Driver: Mode:ro RW:false Propagation:rprivate}] Config:0xc00065a000 NetworkSettings:0xc00069e100 ImageManifestDescriptor:0xc000996050}" state="{Status:running Running:true Paused:false Restarting:false OOMKilled:false Dead:false Pid:316957 ExitCode:0 Error: StartedAt:2026-12-04T08:05:13.290949996Z FinishedAt:0001-01-01T00:00:00Z Health:<nil>}"
+time=2026-12-04T08:05:13.919Z level=INFO msg="Container is running (consider adding a health check!)" test=cdc-parity tool=loader-ceiling step=infrastructure container=/cdcparity-counter
+time=2026-12-04T08:05:13.919Z level=WARN msg="Container exited with code 0 (assuming it's an init container)" test=cdc-parity tool=loader-ceiling step=infrastructure container=/cdcparity-loader
+time=2026-12-04T08:05:13.918Z level=DEBUG msg="Inspected container" test=cdc-parity tool=loader-ceiling step=infrastructure container=cdcparity-postgres response="{ContainerJSONBase:0xc0004dedc0 Mounts:[{Type:bind Name: Source:/home/ubuntu/conduit/benchi/v021-cdc-parity/infra/init.sql Destination:/docker-entrypoint-initdb.d/init.sql Driver: Mode:ro RW:false Propagation:rprivate} {Type:volume Name:cdcparity-pgdata Source:/var/lib/docker/volumes/cdcparity-pgdata/_data Destination:/var/lib/postgresql/data Driver:local Mode:rw RW:true Propagation:}] Config:0xc000751540 NetworkSettings:0xc00004f100 ImageManifestDescriptor:0xc00053e5f0}" state="{Status:running Running:true Paused:false Restarting:false OOMKilled:false Dead:false Pid:317021 ExitCode:0 Error: StartedAt:2026-12-04T08:05:13.417813356Z FinishedAt:0001-01-01T00:00:00Z Health:0xc00072f080}"
+time=2026-12-04T08:05:13.919Z level=INFO msg="Waiting for container status to be healthy" test=cdc-parity tool=loader-ceiling step=infrastructure container=cdcparity-postgres status=starting
+time=2026-12-04T08:05:13.918Z level=DEBUG msg="Inspected container" test=cdc-parity tool=loader-ceiling step=infrastructure container=cdcparity-minio response="{ContainerJSONBase:0xc00018cf20 Mounts:[] Config:0xc0001b2c80 NetworkSettings:0xc0001b4800 ImageManifestDescriptor:0xc000168640}" state="{Status:running Running:true Paused:false Restarting:false OOMKilled:false Dead:false Pid:316813 ExitCode:0 Error: StartedAt:2026-12-04T08:05:13.169028846Z FinishedAt:0001-01-01T00:00:00Z Health:0xc0004f6750}"
+time=2026-12-04T08:05:13.919Z level=INFO msg="Waiting for container status to be healthy" test=cdc-parity tool=loader-ceiling step=infrastructure container=cdcparity-minio status=starting
+time=2026-12-04T08:05:14.121Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:14.122Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:14.128Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:14.128Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:14.129Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:14.129Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:14.623Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:14.623Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:14.630Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:14.631Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:14.631Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:14.631Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:14.919Z level=DEBUG msg="Inspected container" test=cdc-parity tool=loader-ceiling step=infrastructure container=cdcparity-minio response="{ContainerJSONBase:0xc0006d6580 Mounts:[] Config:0xc0006d0b40 NetworkSettings:0xc000831e00 ImageManifestDescriptor:0xc000754be0}" state="{Status:running Running:true Paused:false Restarting:false OOMKilled:false Dead:false Pid:316813 ExitCode:0 Error: StartedAt:2026-12-04T08:05:13.169028846Z FinishedAt:0001-01-01T00:00:00Z Health:0xc0007250e0}"
+time=2026-12-04T08:05:14.919Z level=INFO msg="Container is healthy" test=cdc-parity tool=loader-ceiling step=infrastructure container=/cdcparity-minio
+time=2026-12-04T08:05:14.919Z level=DEBUG msg="Inspected container" test=cdc-parity tool=loader-ceiling step=infrastructure container=cdcparity-postgres response="{ContainerJSONBase:0xc0004df4a0 Mounts:[{Type:bind Name: Source:/home/ubuntu/conduit/benchi/v021-cdc-parity/infra/init.sql Destination:/docker-entrypoint-initdb.d/init.sql Driver: Mode:ro RW:false Propagation:rprivate} {Type:volume Name:cdcparity-pgdata Source:/var/lib/docker/volumes/cdcparity-pgdata/_data Destination:/var/lib/postgresql/data Driver:local Mode:rw RW:true Propagation:}] Config:0xc0007517c0 NetworkSettings:0xc00004f600 ImageManifestDescriptor:0xc00053e690}" state="{Status:running Running:true Paused:false Restarting:false OOMKilled:false Dead:false Pid:317021 ExitCode:0 Error: StartedAt:2026-12-04T08:05:13.417813356Z FinishedAt:0001-01-01T00:00:00Z Health:0xc00072f350}"
+time=2026-12-04T08:05:14.920Z level=INFO msg="Container is healthy" test=cdc-parity tool=loader-ceiling step=infrastructure container=/cdcparity-postgres
+time=2026-12-04T08:05:14.920Z level=INFO msg="Infrastructure started" test=cdc-parity tool=loader-ceiling step=infrastructure
+time=2026-12-04T08:05:14.920Z level=INFO msg="Step successful" test=cdc-parity tool=loader-ceiling step=infrastructure
+time=2026-12-04T08:05:14.920Z level=INFO msg="Running step" test=cdc-parity tool=loader-ceiling step=post-infrastructure
+time=2026-12-04T08:05:14.920Z level=DEBUG msg="Running hooks" test=cdc-parity tool=loader-ceiling step=post-infrastructure count=2
+time=2026-12-04T08:05:14.920Z level=DEBUG msg="Skipping hook" test=cdc-parity tool=loader-ceiling step=post-infrastructure hook=reset-sink tools="[conduit conduit-aa connect redpanda-connect conduit-50t conduit-50t-aa connect-50t ackbytes-a-50t ackbytes-a-50t-aa ackbytes-b-50t ackbytes-c-200t ackbytes-c-200t-aa ackbytes-d-200t ackbytes-e64-200t ackbytes-e256-200t ackbytes-e512-200t ackbytes-f-200t]"
+time=2026-12-04T08:05:14.920Z level=DEBUG msg="Skipping hook" test=cdc-parity tool=loader-ceiling step=post-infrastructure hook=reset-s3 tools="[conduit-s3 conduit-s3-aa connect-s3]"
+time=2026-12-04T08:05:14.920Z level=INFO msg="Step successful" test=cdc-parity tool=loader-ceiling step=post-infrastructure
+time=2026-12-04T08:05:14.920Z level=INFO msg="Running step" test=cdc-parity tool=loader-ceiling step=pre-tool
+time=2026-12-04T08:05:14.920Z level=DEBUG msg="Running hooks" test=cdc-parity tool=loader-ceiling step=pre-tool count=0
+time=2026-12-04T08:05:14.920Z level=INFO msg="Step successful" test=cdc-parity tool=loader-ceiling step=pre-tool
+time=2026-12-04T08:05:14.920Z level=INFO msg="Running step" test=cdc-parity tool=loader-ceiling step=tool
+time=2026-12-04T08:05:14.920Z level=INFO msg="Waiting for container status to be healthy" test=cdc-parity tool=loader-ceiling step=tool container=cdcparity-idle status=N/A
+time=2026-12-04T08:05:14.920Z level=DEBUG msg="Executing command" command="/usr/bin/docker compose -f ./tools/compose-loader-ceiling.yml up"
+time=2026-12-04T08:05:15.123Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:15.123Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:15.136Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:15.136Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:15.169Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:15.169Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:15.624Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:15.670Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:15.672Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:15.672Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:15.673Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:15.921Z level=DEBUG msg="Inspected container" test=cdc-parity tool=loader-ceiling step=tool container=cdcparity-idle response="{ContainerJSONBase:0xc0008f7340 Mounts:[] Config:0xc000a1af00 NetworkSettings:0xc00004ee00 ImageManifestDescriptor:0xc00053e460}" state="{Status:running Running:true Paused:false Restarting:false OOMKilled:false Dead:false Pid:317691 ExitCode:0 Error: StartedAt:2026-12-04T08:05:15.312260843Z FinishedAt:0001-01-01T00:00:00Z Health:<nil>}"
+time=2026-12-04T08:05:15.921Z level=INFO msg="Container is running (consider adding a health check!)" test=cdc-parity tool=loader-ceiling step=tool container=/cdcparity-idle
+time=2026-12-04T08:05:15.921Z level=INFO msg="Tools started" test=cdc-parity tool=loader-ceiling step=tool
+time=2026-12-04T08:05:15.921Z level=INFO msg="Step successful" test=cdc-parity tool=loader-ceiling step=tool
+time=2026-12-04T08:05:15.921Z level=INFO msg="Running step" test=cdc-parity tool=loader-ceiling step=post-tool
+time=2026-12-04T08:05:15.921Z level=DEBUG msg="Running hooks" test=cdc-parity tool=loader-ceiling step=post-tool count=9
+time=2026-12-04T08:05:15.921Z level=DEBUG msg="Skipping hook" test=cdc-parity tool=loader-ceiling step=post-tool hook=register-connect-connectors tools=[connect]
+time=2026-12-04T08:05:15.921Z level=DEBUG msg="Skipping hook" test=cdc-parity tool=loader-ceiling step=post-tool hook=register-connect-pg-connectors tools=[connect-pg]
+time=2026-12-04T08:05:15.921Z level=DEBUG msg="Skipping hook" test=cdc-parity tool=loader-ceiling step=post-tool hook=register-connect-s3-connectors tools=[connect-s3]
+time=2026-12-04T08:05:15.921Z level=DEBUG msg="Skipping hook" test=cdc-parity tool=loader-ceiling step=post-tool hook=register-connect-kafka-connectors tools="[connect-kafka connect-kafka-aa]"
+time=2026-12-04T08:05:15.921Z level=DEBUG msg="Skipping hook" test=cdc-parity tool=loader-ceiling step=post-tool hook=register-connect-50t-connectors tools=[connect-50t]
+time=2026-12-04T08:05:15.921Z level=DEBUG msg="Skipping hook" test=cdc-parity tool=loader-ceiling step=post-tool hook=register-connect-kafka-50t-connectors tools=[connect-kafka-50t]
+time=2026-12-04T08:05:15.921Z level=DEBUG msg="Skipping hook" test=cdc-parity tool=loader-ceiling step=post-tool hook=ackbytes-wait-pipeline tools="[ackbytes-a-50t ackbytes-a-50t-aa ackbytes-b-50t ackbytes-c-200t ackbytes-c-200t-aa ackbytes-d-200t ackbytes-e64-200t ackbytes-e256-200t ackbytes-e512-200t ackbytes-f-200t ackbytes-kafka-a-50t ackbytes-kafka-a-50t-aa ackbytes-kafka-b-50t ackbytes-kafka-c-200t ackbytes-kafka-c-200t-aa ackbytes-kafka-d-200t ackbytes-kafka-e64-200t ackbytes-kafka-e256-200t ackbytes-kafka-e512-200t ackbytes-kafka-f-200t]"
+time=2026-12-04T08:05:15.921Z level=DEBUG msg="Skipping hook" test=cdc-parity tool=loader-ceiling step=post-tool hook=ackbytes-gauge-check tools="[ackbytes-b-50t ackbytes-d-200t ackbytes-e64-200t ackbytes-e256-200t ackbytes-e512-200t ackbytes-f-200t ackbytes-kafka-b-50t ackbytes-kafka-d-200t ackbytes-kafka-e64-200t ackbytes-kafka-e256-200t ackbytes-kafka-e512-200t ackbytes-kafka-f-200t]"
+time=2026-12-04T08:05:15.921Z level=DEBUG msg="Skipping hook" test=cdc-parity tool=loader-ceiling step=post-tool hook=ackbytes-release-load tools="[ackbytes-a-50t ackbytes-a-50t-aa ackbytes-b-50t ackbytes-c-200t ackbytes-c-200t-aa ackbytes-d-200t ackbytes-e64-200t ackbytes-e256-200t ackbytes-e512-200t ackbytes-f-200t ackbytes-kafka-a-50t ackbytes-kafka-a-50t-aa ackbytes-kafka-b-50t ackbytes-kafka-c-200t ackbytes-kafka-c-200t-aa ackbytes-kafka-d-200t ackbytes-kafka-e64-200t ackbytes-kafka-e256-200t ackbytes-kafka-e512-200t ackbytes-kafka-f-200t]"
+time=2026-12-04T08:05:15.921Z level=INFO msg="Step successful" test=cdc-parity tool=loader-ceiling step=post-tool
+time=2026-12-04T08:05:15.921Z level=INFO msg="Running step" test=cdc-parity tool=loader-ceiling step=pre-test
+time=2026-12-04T08:05:15.921Z level=DEBUG msg="Running hooks" test=cdc-parity tool=loader-ceiling step=pre-test count=7
+time=2026-12-04T08:05:15.921Z level=DEBUG msg="Skipping hook" test=cdc-parity tool=loader-ceiling step=pre-test hook=wait-and-snapshot-before tools="[conduit conduit-aa connect redpanda-connect conduit-50t conduit-50t-aa connect-50t ackbytes-a-50t ackbytes-a-50t-aa ackbytes-b-50t ackbytes-c-200t ackbytes-c-200t-aa ackbytes-d-200t ackbytes-e64-200t ackbytes-e256-200t ackbytes-e512-200t ackbytes-f-200t]"
+time=2026-12-04T08:05:15.921Z level=DEBUG msg="Skipping hook" test=cdc-parity tool=loader-ceiling step=pre-test hook=wait-and-count-before-pg tools="[conduit-pg conduit-pg-aa connect-pg]"
+time=2026-12-04T08:05:15.921Z level=DEBUG msg="Skipping hook" test=cdc-parity tool=loader-ceiling step=pre-test hook=wait-and-count-before-s3 tools="[conduit-s3 conduit-s3-aa connect-s3]"
+time=2026-12-04T08:05:15.921Z level=DEBUG msg="Skipping hook" test=cdc-parity tool=loader-ceiling step=pre-test hook=wait-and-count-before-kafka tools="[conduit-kafka conduit-kafka-aa connect-kafka connect-kafka-aa conduit-kafka-50t conduit-kafka-50t-aa connect-kafka-50t ackbytes-kafka-a-50t ackbytes-kafka-a-50t-aa ackbytes-kafka-b-50t ackbytes-kafka-c-200t ackbytes-kafka-c-200t-aa ackbytes-kafka-d-200t ackbytes-kafka-e64-200t ackbytes-kafka-e256-200t ackbytes-kafka-e512-200t ackbytes-kafka-f-200t]"
+time=2026-12-04T08:05:15.921Z level=INFO msg="Running command in existing container" container=cdcparity-counter command="count() {\n  c=$(PGPASSWORD=bench psql -h cdcparity-postgres -U bench -d bench -tAc \"SELECT COALESCE(sum(n_tup_ins+n_tup_upd+n_tup_del),0)::bigint FROM pg_stat_user_tables WHERE relname LIKE 'bench_source_%'\" 2>/dev/null | tr -d ' ')\n  echo \"${c:-0}\"\n}\nn=0\nwhile [ \"$n\" -lt 180 ]; do\n  a=$(count)\n  sleep 1\n  if [ \"$(count)\" -gt \"$a\" ]; then break; fi\n  n=$((n+1))\ndone\nsleep 15\necho \"ROWS_BEFORE=$(count)\"\n"
+time=2026-12-04T08:05:15.922Z level=DEBUG msg="Executing command" test=cdc-parity tool=loader-ceiling step=pre-test hook=wait-and-count-before-ceiling command="/usr/bin/docker exec --interactive cdcparity-counter sh -c count() {\n  c=$(PGPASSWORD=bench psql -h cdcparity-postgres -U bench -d bench -tAc \"SELECT COALESCE(sum(n_tup_ins+n_tup_upd+n_tup_del),0)::bigint FROM pg_stat_user_tables WHERE relname LIKE 'bench_source_%'\" 2>/dev/null | tr -d ' ')\n  echo \"${c:-0}\"\n}\nn=0\nwhile [ \"$n\" -lt 180 ]; do\n  a=$(count)\n  sleep 1\n  if [ \"$(count)\" -gt \"$a\" ]; then break; fi\n  n=$((n+1))\ndone\nsleep 15\necho \"ROWS_BEFORE=$(count)\"\n"
+time=2026-12-04T08:05:16.125Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:16.174Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:16.175Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:16.175Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:16.175Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:16.627Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:16.677Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:16.677Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:16.678Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:16.678Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:17.128Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:17.180Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:17.180Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:17.181Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:17.181Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:17.629Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:17.682Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:17.683Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:17.683Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:17.684Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:18.130Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:18.185Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:18.186Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:18.186Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:18.187Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:18.631Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:18.687Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:18.688Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:18.689Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:18.689Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:19.133Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:19.190Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:19.191Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:19.191Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:19.192Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:19.633Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:19.693Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:19.693Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:19.694Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:19.694Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:20.135Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:20.196Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:20.196Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:20.197Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:20.198Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:20.636Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:20.698Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:20.699Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:20.699Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:20.700Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:21.137Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:21.200Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:21.201Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:21.201Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:21.202Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:21.639Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:21.703Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:21.703Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:21.705Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:21.705Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:22.140Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:22.207Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:22.208Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:22.209Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:22.209Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:22.642Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:22.710Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:22.711Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:22.711Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:22.712Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:23.143Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:23.212Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:23.213Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:23.213Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:23.215Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:23.644Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:23.716Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:23.716Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:23.717Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:23.717Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:24.145Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:24.218Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:24.219Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:24.219Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:24.220Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:24.646Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:24.721Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:24.721Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:24.722Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:24.722Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:25.148Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:25.223Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:25.224Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:25.226Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:25.227Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:25.649Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:25.728Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:25.729Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:25.729Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:25.729Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:26.151Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:26.230Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:26.231Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:26.231Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:26.231Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:26.652Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:26.732Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:26.733Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:26.734Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:26.734Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:27.153Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:27.235Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:27.235Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:27.236Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:27.236Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:27.654Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:27.737Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:27.738Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:27.739Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:27.739Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:28.155Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:28.240Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:28.241Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:28.241Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:28.242Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:28.656Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:28.743Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:28.744Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:28.744Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:28.745Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:29.157Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:29.246Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:29.247Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:29.247Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:29.247Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:29.659Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:29.748Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:29.749Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:29.749Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:29.750Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:30.160Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:30.251Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:30.252Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:30.252Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:30.253Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:30.662Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:30.753Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:30.754Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:30.755Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:30.755Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:31.163Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:31.256Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:31.257Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:31.258Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:31.258Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:31.664Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:31.759Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:31.760Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:31.760Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:31.761Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:32.028Z level=INFO msg="ROWS_BEFORE=6340000" test=cdc-parity tool=loader-ceiling step=pre-test hook=wait-and-count-before-ceiling container=cdcparity-counter stream=stdout
+time=2026-12-04T08:05:32.031Z level=INFO msg="Running command in existing container" container=cdcparity-counter command="PGPASSWORD=bench psql -h cdcparity-postgres -U bench -d bench -tA -F ' ' -c \"SELECT 'TS_BEFORE_MS=' || (extract(epoch from clock_timestamp())*1000)::bigint, 'SRC_EVENTS_BEFORE=' || COALESCE(sum(n_tup_ins+n_tup_upd+n_tup_del),0)::bigint, 'SRC_NET_BEFORE=' || COALESCE(sum(n_tup_ins-n_tup_del),0)::bigint FROM pg_stat_user_tables WHERE relname LIKE 'bench_source_%'\"\n"
+time=2026-12-04T08:05:32.031Z level=DEBUG msg="Executing command" test=cdc-parity tool=loader-ceiling step=pre-test hook=mark-before command="/usr/bin/docker exec --interactive cdcparity-counter sh -c PGPASSWORD=bench psql -h cdcparity-postgres -U bench -d bench -tA -F ' ' -c \"SELECT 'TS_BEFORE_MS=' || (extract(epoch from clock_timestamp())*1000)::bigint, 'SRC_EVENTS_BEFORE=' || COALESCE(sum(n_tup_ins+n_tup_upd+n_tup_del),0)::bigint, 'SRC_NET_BEFORE=' || COALESCE(sum(n_tup_ins-n_tup_del),0)::bigint FROM pg_stat_user_tables WHERE relname LIKE 'bench_source_%'\"\n"
+time=2026-12-04T08:05:32.102Z level=INFO msg="TS_BEFORE_MS=1796371532102 SRC_EVENTS_BEFORE=6340000 SRC_NET_BEFORE=3807974" test=cdc-parity tool=loader-ceiling step=pre-test hook=mark-before container=cdcparity-counter stream=stdout
+time=2026-12-04T08:05:32.106Z level=DEBUG msg="Skipping hook" test=cdc-parity tool=loader-ceiling step=pre-test hook=count-before tools="[conduit conduit-aa connect redpanda-connect conduit-50t conduit-50t-aa connect-50t ackbytes-a-50t ackbytes-a-50t-aa ackbytes-b-50t ackbytes-c-200t ackbytes-c-200t-aa ackbytes-d-200t ackbytes-e64-200t ackbytes-e256-200t ackbytes-e512-200t ackbytes-f-200t]"
+time=2026-12-04T08:05:32.107Z level=INFO msg="Step successful" test=cdc-parity tool=loader-ceiling step=pre-test
+time=2026-12-04T08:05:32.107Z level=INFO msg="Running step" test=cdc-parity tool=loader-ceiling step=test
+time=2026-12-04T08:05:32.107Z level=INFO msg="Running collector" test=cdc-parity tool=loader-ceiling step=test name=docker type=docker
+time=2026-12-04T08:05:32.107Z level=INFO msg="Test in progress" test=cdc-parity tool=loader-ceiling step=test time-left=1m0s
+time=2026-12-04T08:05:32.107Z level=DEBUG msg="Collecting stats" test=cdc-parity tool=loader-ceiling collector=docker type=docker collector=docker type=docker container=cdcparity-postgres
+time=2026-12-04T08:05:32.107Z level=DEBUG msg="Collecting stats" test=cdc-parity tool=loader-ceiling collector=docker type=docker collector=docker type=docker container=cdcparity-loader
+time=2026-12-04T08:05:32.165Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:32.262Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:32.263Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:32.263Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:32.264Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:32.667Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:32.765Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:32.766Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:32.766Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:32.767Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:33.168Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:33.268Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:33.269Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:33.269Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:33.270Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:33.670Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:33.771Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:33.772Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:33.772Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:33.773Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:34.172Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:34.274Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:34.275Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:34.275Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:34.276Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:34.673Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:34.777Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:34.777Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:34.778Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:34.778Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:35.174Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:35.279Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:35.280Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:35.280Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:35.281Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:35.675Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:35.782Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:35.782Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:35.783Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:35.783Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:36.177Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:36.284Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:36.285Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:36.285Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:36.286Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:36.678Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:36.786Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:36.787Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:36.788Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:36.788Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:37.107Z level=INFO msg="Test in progress" test=cdc-parity tool=loader-ceiling step=test time-left=55s
+time=2026-12-04T08:05:37.179Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:37.289Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:37.290Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:37.290Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:37.291Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:37.681Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:37.792Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:37.792Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:37.793Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:37.793Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:38.182Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:38.295Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:38.295Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:38.296Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:38.296Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:38.683Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:38.797Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:38.798Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:38.798Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:38.799Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:39.185Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:39.300Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:39.301Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:39.301Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:39.302Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:39.686Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:39.803Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:39.803Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:39.804Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:39.805Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:40.187Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:40.305Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:40.306Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:40.307Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:40.307Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:40.688Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:40.808Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:40.809Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:40.810Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:40.811Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:41.189Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:41.312Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:41.313Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:41.313Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:41.314Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:41.690Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:41.815Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:41.816Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:41.816Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:41.817Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:42.107Z level=INFO msg="Test in progress" test=cdc-parity tool=loader-ceiling step=test time-left=50s
+time=2026-12-04T08:05:42.192Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:42.318Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:42.319Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:42.320Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:42.320Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:42.694Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:42.821Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:42.822Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:42.823Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:42.823Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:43.195Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:43.324Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:43.325Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:43.325Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:43.326Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:43.697Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:43.826Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:43.827Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:43.827Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:43.828Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:44.198Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:44.329Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:44.330Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:44.330Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:44.331Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:44.699Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:44.832Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:44.832Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:44.833Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:44.833Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:45.199Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:45.334Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:45.335Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:45.336Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:45.336Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:45.701Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:45.837Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:45.838Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:45.838Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:45.838Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:46.202Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:46.340Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:46.340Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:46.341Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:46.341Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:46.703Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:46.843Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:46.843Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:46.844Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:46.844Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:47.108Z level=INFO msg="Test in progress" test=cdc-parity tool=loader-ceiling step=test time-left=45s
+time=2026-12-04T08:05:47.204Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:47.346Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:47.347Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:47.347Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:47.348Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:47.705Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:47.848Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:47.849Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:47.850Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:47.850Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:48.207Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:48.351Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:48.351Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:48.352Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:48.352Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:48.708Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:48.853Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:48.854Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:48.855Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:48.855Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:49.209Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:49.356Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:49.357Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:49.357Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:49.358Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:49.711Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:49.859Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:49.859Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:49.860Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:49.861Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:50.211Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:50.362Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:50.362Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:50.363Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:50.363Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:50.713Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:50.864Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:50.865Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:50.865Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:50.866Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:51.215Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:51.367Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:51.367Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:51.368Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:51.368Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:51.716Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:51.869Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:51.870Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:51.871Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:51.871Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:52.108Z level=INFO msg="Test in progress" test=cdc-parity tool=loader-ceiling step=test time-left=40s
+time=2026-12-04T08:05:52.217Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:52.372Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:52.372Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:52.373Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:52.374Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:52.719Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:52.875Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:52.876Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:52.877Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:52.877Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:53.220Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:53.378Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:53.379Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:53.379Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:53.380Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:53.721Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:53.881Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:53.881Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:53.882Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:53.884Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:54.222Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:54.385Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:54.386Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:54.386Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:54.387Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:54.723Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:54.889Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:54.890Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:54.890Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:54.891Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:55.224Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:55.391Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:55.392Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:55.392Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:55.393Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:55.726Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:55.894Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:55.894Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:55.895Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:55.895Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:56.227Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:56.397Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:56.397Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:56.398Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:56.398Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:56.728Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:56.900Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:56.900Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:56.901Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:56.901Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:57.108Z level=INFO msg="Test in progress" test=cdc-parity tool=loader-ceiling step=test time-left=35s
+time=2026-12-04T08:05:57.230Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:57.403Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:57.404Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:57.404Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:57.404Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:57.731Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:57.905Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:57.906Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:57.907Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:57.907Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:58.232Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:58.408Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:58.409Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:58.410Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:58.410Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:58.733Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:58.911Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:58.912Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:58.912Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:58.913Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:59.234Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:59.413Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:59.414Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:59.415Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:59.415Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:05:59.736Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:05:59.916Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:05:59.917Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:05:59.917Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:05:59.918Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:00.237Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:00.418Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:00.419Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:00.419Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:00.420Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:00.739Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:00.921Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:00.921Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:00.922Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:00.922Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:01.239Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:01.424Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:01.424Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:01.425Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:01.425Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:01.741Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:01.926Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:01.927Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:01.928Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:01.928Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:02.108Z level=INFO msg="Test in progress" test=cdc-parity tool=loader-ceiling step=test time-left=30s
+time=2026-12-04T08:06:02.242Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:02.429Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:02.430Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:02.430Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:02.431Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:02.743Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:02.932Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:02.932Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:02.933Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:02.934Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:03.244Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:03.436Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:03.436Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:03.437Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:03.437Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:03.745Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:03.939Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:03.939Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:03.940Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:03.940Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:04.246Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:04.441Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:04.441Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:04.442Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:04.442Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:04.748Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:04.943Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:04.944Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:04.945Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:04.945Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:05.249Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:05.446Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:05.447Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:05.448Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:05.448Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:05.750Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:05.949Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:05.950Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:05.951Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:05.951Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:06.251Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:06.452Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:06.453Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:06.453Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:06.454Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:06.752Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:06.955Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:06.955Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:06.957Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:06.958Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:07.108Z level=INFO msg="Test in progress" test=cdc-parity tool=loader-ceiling step=test time-left=25s
+time=2026-12-04T08:06:07.254Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:07.459Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:07.460Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:07.460Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:07.461Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:07.755Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:07.963Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:07.963Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:07.964Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:07.964Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:08.256Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:08.465Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:08.466Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:08.467Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:08.467Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:08.757Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:08.968Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:08.969Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:08.969Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:08.970Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:09.259Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:09.471Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:09.471Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:09.472Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:09.472Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:09.760Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:09.973Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:09.974Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:09.974Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:09.975Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:10.261Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:10.476Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:10.477Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:10.477Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:10.478Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:10.763Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:10.979Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:10.979Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:10.980Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:10.981Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:11.264Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:11.482Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:11.482Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:11.483Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:11.484Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:11.765Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:11.985Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:11.985Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:11.986Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:11.987Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:12.107Z level=INFO msg="Test in progress" test=cdc-parity tool=loader-ceiling step=test time-left=20s
+time=2026-12-04T08:06:12.266Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:12.488Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:12.488Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:12.489Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:12.489Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:12.767Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:12.990Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:12.991Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:12.991Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:12.992Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:13.268Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:13.493Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:13.494Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:13.494Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:13.495Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:13.769Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:13.996Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:13.997Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:13.997Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:13.998Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:14.270Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:14.499Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:14.499Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:14.500Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:14.500Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:14.772Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:15.001Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:15.002Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:15.002Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:15.003Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:15.272Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:15.504Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:15.505Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:15.505Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:15.506Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:15.773Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:16.007Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:16.008Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:16.008Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:16.009Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:16.274Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:16.510Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:16.511Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:16.511Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:16.512Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:16.776Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:17.013Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:17.013Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:17.014Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:17.014Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:17.107Z level=INFO msg="Test in progress" test=cdc-parity tool=loader-ceiling step=test time-left=15s
+time=2026-12-04T08:06:17.277Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:17.516Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:17.517Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:17.517Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:17.518Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:17.778Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:18.019Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:18.019Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:18.020Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:18.021Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:18.279Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:18.522Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:18.522Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:18.523Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:18.523Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:18.780Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:19.024Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:19.025Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:19.026Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:19.027Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:19.282Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:19.528Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:19.529Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:19.529Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:19.530Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:19.783Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:20.031Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:20.031Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:20.032Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:20.032Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:20.284Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:20.534Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:20.534Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:20.535Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:20.535Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:20.785Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:21.036Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:21.037Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:21.037Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:21.037Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:21.286Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:21.539Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:21.540Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:21.540Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:21.540Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:21.787Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:22.041Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:22.042Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:22.043Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:22.043Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:22.107Z level=INFO msg="Test in progress" test=cdc-parity tool=loader-ceiling step=test time-left=10s
+time=2026-12-04T08:06:22.288Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:22.544Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:22.544Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:22.545Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:22.546Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:22.789Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:23.046Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:23.047Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:23.048Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:23.048Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:23.290Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:23.549Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:23.550Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:23.550Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:23.551Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:23.792Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:24.052Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:24.052Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:24.053Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:24.053Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:24.293Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:24.554Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:24.555Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:24.555Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:24.556Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:24.794Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:25.057Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:25.058Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:25.059Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:25.059Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:25.295Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:25.561Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:25.561Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:25.562Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:25.562Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:25.797Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:26.063Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:26.064Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:26.064Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:26.065Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:26.298Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:26.566Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:26.567Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:26.567Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:26.568Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:26.800Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:27.069Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:27.070Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:27.070Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:27.070Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:27.108Z level=INFO msg="Test in progress" test=cdc-parity tool=loader-ceiling step=test time-left=5s
+time=2026-12-04T08:06:27.301Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:27.572Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:27.572Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:27.573Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:27.573Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:27.802Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:28.074Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:28.075Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:28.076Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:28.076Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:28.304Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:28.577Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:28.578Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:28.578Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:28.579Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:28.806Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:29.080Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:29.080Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:29.082Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:29.082Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:29.307Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:29.583Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:29.584Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:29.584Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:29.585Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:29.808Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:30.086Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:30.086Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:30.087Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:30.087Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:30.310Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:30.588Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:30.588Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:30.589Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:30.589Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:30.811Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:31.090Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:31.091Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:31.092Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:31.093Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:31.312Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:31.593Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:31.594Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:31.594Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:31.595Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:31.814Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:32.096Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:32.097Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:32.097Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:32.097Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:32.107Z level=INFO msg="Test in progress" test=cdc-parity tool=loader-ceiling step=test time-left=0s
+time=2026-12-04T08:06:32.315Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:32.600Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:32.600Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:32.601Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:32.601Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:32.608Z level=INFO msg="Step successful" test=cdc-parity tool=loader-ceiling step=test
+time=2026-12-04T08:06:32.608Z level=INFO msg="Running step" test=cdc-parity tool=loader-ceiling step=post-test
+time=2026-12-04T08:06:32.608Z level=INFO msg="Exporting metrics" test=cdc-parity tool=loader-ceiling step=post-test collector=docker path=/home/ubuntu/conduit/benchi/v021-cdc-parity/results/20261204T073553-ab-control-kafka-v0.18.1/r2-loader-ceiling/cdc-parity_loader-ceiling/docker.csv
+time=2026-12-04T08:06:32.610Z level=DEBUG msg="Running hooks" test=cdc-parity tool=loader-ceiling step=post-test count=7
+time=2026-12-04T08:06:32.610Z level=DEBUG msg="Skipping hook" test=cdc-parity tool=loader-ceiling step=post-test hook=snapshot-after tools="[conduit conduit-aa connect redpanda-connect conduit-50t conduit-50t-aa connect-50t ackbytes-a-50t ackbytes-a-50t-aa ackbytes-b-50t ackbytes-c-200t ackbytes-c-200t-aa ackbytes-d-200t ackbytes-e64-200t ackbytes-e256-200t ackbytes-e512-200t ackbytes-f-200t]"
+time=2026-12-04T08:06:32.610Z level=DEBUG msg="Skipping hook" test=cdc-parity tool=loader-ceiling step=post-test hook=count-after-pg tools="[conduit-pg conduit-pg-aa connect-pg]"
+time=2026-12-04T08:06:32.610Z level=DEBUG msg="Skipping hook" test=cdc-parity tool=loader-ceiling step=post-test hook=count-after-s3 tools="[conduit-s3 conduit-s3-aa connect-s3]"
+time=2026-12-04T08:06:32.610Z level=DEBUG msg="Skipping hook" test=cdc-parity tool=loader-ceiling step=post-test hook=count-after-kafka tools="[conduit-kafka conduit-kafka-aa connect-kafka connect-kafka-aa conduit-kafka-50t conduit-kafka-50t-aa connect-kafka-50t ackbytes-kafka-a-50t ackbytes-kafka-a-50t-aa ackbytes-kafka-b-50t ackbytes-kafka-c-200t ackbytes-kafka-c-200t-aa ackbytes-kafka-d-200t ackbytes-kafka-e64-200t ackbytes-kafka-e256-200t ackbytes-kafka-e512-200t ackbytes-kafka-f-200t]"
+time=2026-12-04T08:06:32.610Z level=INFO msg="Running command in existing container" container=cdcparity-counter command="c=$(PGPASSWORD=bench psql -h cdcparity-postgres -U bench -d bench -tAc \"SELECT COALESCE(sum(n_tup_ins+n_tup_upd+n_tup_del),0)::bigint FROM pg_stat_user_tables WHERE relname LIKE 'bench_source_%'\" 2>/dev/null | tr -d ' ')\necho \"ROWS_AFTER=${c:-0}\"\n"
+time=2026-12-04T08:06:32.610Z level=DEBUG msg="Executing command" test=cdc-parity tool=loader-ceiling step=post-test hook=count-after-ceiling command="/usr/bin/docker exec --interactive cdcparity-counter sh -c c=$(PGPASSWORD=bench psql -h cdcparity-postgres -U bench -d bench -tAc \"SELECT COALESCE(sum(n_tup_ins+n_tup_upd+n_tup_del),0)::bigint FROM pg_stat_user_tables WHERE relname LIKE 'bench_source_%'\" 2>/dev/null | tr -d ' ')\necho \"ROWS_AFTER=${c:-0}\"\n"
+time=2026-12-04T08:06:32.690Z level=INFO msg="ROWS_AFTER=28339000" test=cdc-parity tool=loader-ceiling step=post-test hook=count-after-ceiling container=cdcparity-counter stream=stdout
+time=2026-12-04T08:06:32.693Z level=INFO msg="Running command in existing container" container=cdcparity-counter command="PGPASSWORD=bench psql -h cdcparity-postgres -U bench -d bench -tA -F ' ' -c \"SELECT 'TS_AFTER_MS=' || (extract(epoch from clock_timestamp())*1000)::bigint, 'SRC_EVENTS_AFTER=' || COALESCE(sum(n_tup_ins+n_tup_upd+n_tup_del),0)::bigint, 'SRC_NET_AFTER=' || COALESCE(sum(n_tup_ins-n_tup_del),0)::bigint FROM pg_stat_user_tables WHERE relname LIKE 'bench_source_%'\"\n"
+time=2026-12-04T08:06:32.693Z level=DEBUG msg="Executing command" test=cdc-parity tool=loader-ceiling step=post-test hook=mark-after command="/usr/bin/docker exec --interactive cdcparity-counter sh -c PGPASSWORD=bench psql -h cdcparity-postgres -U bench -d bench -tA -F ' ' -c \"SELECT 'TS_AFTER_MS=' || (extract(epoch from clock_timestamp())*1000)::bigint, 'SRC_EVENTS_AFTER=' || COALESCE(sum(n_tup_ins+n_tup_upd+n_tup_del),0)::bigint, 'SRC_NET_AFTER=' || COALESCE(sum(n_tup_ins-n_tup_del),0)::bigint FROM pg_stat_user_tables WHERE relname LIKE 'bench_source_%'\"\n"
+time=2026-12-04T08:06:32.767Z level=INFO msg="TS_AFTER_MS=1796371592768 SRC_EVENTS_AFTER=28339000 SRC_NET_AFTER=17004180" test=cdc-parity tool=loader-ceiling step=post-test hook=mark-after container=cdcparity-counter stream=stdout
+time=2026-12-04T08:06:32.770Z level=DEBUG msg="Skipping hook" test=cdc-parity tool=loader-ceiling step=post-test hook=count-after tools="[conduit conduit-aa connect redpanda-connect conduit-50t conduit-50t-aa connect-50t ackbytes-a-50t ackbytes-a-50t-aa ackbytes-b-50t ackbytes-c-200t ackbytes-c-200t-aa ackbytes-d-200t ackbytes-e64-200t ackbytes-e256-200t ackbytes-e512-200t ackbytes-f-200t]"
+time=2026-12-04T08:06:32.770Z level=INFO msg="Step successful" test=cdc-parity tool=loader-ceiling step=post-test
+time=2026-12-04T08:06:32.770Z level=INFO msg="Running step" test=cdc-parity tool=loader-ceiling step=pre-cleanup
+time=2026-12-04T08:06:32.770Z level=DEBUG msg="Running hooks" test=cdc-parity tool=loader-ceiling step=pre-cleanup count=0
+time=2026-12-04T08:06:32.770Z level=INFO msg="Step successful" test=cdc-parity tool=loader-ceiling step=pre-cleanup
+time=2026-12-04T08:06:32.770Z level=INFO msg="Running step" test=cdc-parity tool=loader-ceiling step=cleanup
+time=2026-12-04T08:06:32.770Z level=INFO msg="Stopping containers" test=cdc-parity tool=loader-ceiling step=tool
+time=2026-12-04T08:06:32.770Z level=DEBUG msg="Executing command" command="/usr/bin/docker compose -f ./tools/compose-loader-ceiling.yml down"
+time=2026-12-04T08:06:32.816Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:33.103Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:33.104Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:33.104Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:33.105Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:33.317Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:33.605Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:33.606Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:33.607Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:33.607Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:33.818Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:34.108Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:34.109Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:34.110Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:34.110Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:34.319Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:34.611Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:34.612Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:34.612Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:34.613Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:34.821Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:35.114Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:35.115Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:35.116Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:35.116Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:35.322Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:35.617Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:35.618Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:35.618Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:35.619Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:35.823Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:36.119Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:36.120Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:36.120Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:36.121Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:36.324Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:36.622Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:36.622Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:36.623Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:36.623Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:36.826Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:37.124Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:37.125Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:37.125Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:37.126Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:37.326Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:37.627Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:37.628Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:37.628Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:37.629Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:37.828Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:38.130Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:38.130Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:38.131Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:38.131Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:38.330Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:38.632Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:38.633Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:38.633Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:38.634Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:38.831Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:39.135Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:39.136Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:39.136Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:39.137Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:39.332Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:39.638Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:39.638Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:39.639Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:39.639Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:39.834Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:40.140Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:40.141Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:40.142Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:40.142Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:40.335Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:40.643Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:40.644Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:40.644Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:40.645Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:40.837Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:41.145Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:41.146Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:41.146Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:41.147Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:41.338Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:41.648Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:41.649Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:41.649Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:41.650Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:41.839Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:42.151Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:42.152Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:42.152Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:42.153Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:42.341Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:42.654Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:42.655Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:42.655Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:42.655Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:42.842Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:43.157Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:43.157Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:43.158Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:43.158Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:43.344Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:43.659Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:43.660Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:43.660Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:43.661Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:44.162Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:44.163Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:44.163Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:44.164Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:44.665Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:44.666Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:44.667Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:44.668Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:45.169Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:45.170Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:45.170Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:45.171Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:45.673Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:45.674Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:45.674Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:45.675Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:46.176Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:46.177Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:46.177Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:46.178Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:46.679Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:46.679Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:46.680Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:46.680Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:47.182Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:47.182Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:47.183Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:47.183Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:47.685Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:47.685Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:47.686Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:47.686Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:48.187Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:48.188Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:48.189Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:48.189Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:48.636Z level=INFO msg="Stopping containers" test=cdc-parity tool=loader-ceiling step=infrastructure
+time=2026-12-04T08:06:48.636Z level=DEBUG msg="Executing command" command="/usr/bin/docker compose -f ./infra/compose.yml down"
+time=2026-12-04T08:06:48.690Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:48.691Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:48.692Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:48.692Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:49.113Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:49.114Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:49.194Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:49.194Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:49.614Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:49.615Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:50.115Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:50.116Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:50.616Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:50.617Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:51.118Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:51.118Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:51.236Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:51.244Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:51.618Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:51.619Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:51.745Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:51.746Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:51.746Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:51.746Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:51.746Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:51.746Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:52.120Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:52.120Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:52.247Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:52.248Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:52.248Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:52.248Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:52.248Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:52.248Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:52.621Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:52.621Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:52.750Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:52.750Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:52.751Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:52.751Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:52.751Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:52.751Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:52.751Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:53.122Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:53.123Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:53.252Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:53.253Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:53.253Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:53.253Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:53.253Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:53.253Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:53.253Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:53.623Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:53.624Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:53.753Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:53.754Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:53.754Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:53.754Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:53.754Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:53.754Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:53.754Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:54.124Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:54.124Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:54.255Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:54.255Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:54.256Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:54.256Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:54.256Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:54.256Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:54.256Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:54.625Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:54.626Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:54.756Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:54.757Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:54.757Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:54.757Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:54.757Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:54.757Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:54.757Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:55.127Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:55.127Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:55.259Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:55.259Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:55.259Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:55.259Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:55.259Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:55.259Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:55.259Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:55.628Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:55.628Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:55.760Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:55.760Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:55.761Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:55.761Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:55.761Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:55.761Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:55.761Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:56.129Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:56.130Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:56.262Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:56.262Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:56.263Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:56.263Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:56.263Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:56.263Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:56.263Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:56.630Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:56.631Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:56.763Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:56.763Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:56.764Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:56.764Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:56.764Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:56.764Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:56.764Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:57.131Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:57.132Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:57.265Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:57.265Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:57.266Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:57.266Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:57.266Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:57.266Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:57.266Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:57.632Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:57.633Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:57.766Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:57.767Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:57.767Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:57.767Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:57.767Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:57.767Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:57.767Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:58.133Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:58.134Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:58.267Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:58.268Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:58.268Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:58.268Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:58.268Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:58.268Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:58.268Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:58.635Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:58.635Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-idle
+time=2026-12-04T08:06:58.768Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-counter
+time=2026-12-04T08:06:58.843Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:58.843Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-loader
+time=2026-12-04T08:06:58.843Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:58.843Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-minio
+time=2026-12-04T08:06:58.843Z level=DEBUG msg="Inspecting container" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:58.844Z level=DEBUG msg="Container not found" model=container-monitor name=cdcparity-postgres
+time=2026-12-04T08:06:58.945Z level=INFO msg="Step successful" test=cdc-parity tool=loader-ceiling step=cleanup
+time=2026-12-04T08:06:58.946Z level=INFO msg="Running step" test=cdc-parity tool=loader-ceiling step=post-cleanup
+time=2026-12-04T08:06:58.946Z level=DEBUG msg="Running hooks" test=cdc-parity tool=loader-ceiling step=post-cleanup count=0
+time=2026-12-04T08:06:58.946Z level=INFO msg="Step successful" test=cdc-parity tool=loader-ceiling step=post-cleanup
+time=2026-12-04T08:06:58.946Z level=INFO msg="Exporting aggregated metrics" path=/home/ubuntu/conduit/benchi/v021-cdc-parity/results/20261204T073553-ab-control-kafka-v0.18.1/r2-loader-ceiling/aggregated-results.csv
+time=2026-12-04T08:06:58.946Z level=INFO msg="Removing docker network" network=benchi
+time=2026-12-04T08:06:58.946Z level=INFO msg="Removing network" network=benchi
+time=2026-12-04T08:06:59.046Z level=INFO msg="Network removed" network=benchi
