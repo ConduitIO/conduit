@@ -788,9 +788,9 @@ The main uncertainties:
    - **(d) End-to-end Kafka read-back.** Emit a marker (or use the last pre-C record), and before accepting the pass
      consume Debezium's topics up to the offset's position to confirm the pre-C records are there. Checks the outcome
      rather than a setting, and also covers `min.insync.replicas=1`, replication factor 1 and unclean leader
-     election. Costs a Kafka client, credentials and topic ACLs in the CLI, and with `acks=0` a missing record is only detectable if the CLI knows what
-     it should find, which means enumerating pre-C commits: close to Alternative 2's "the cutover becomes a Kafka
-     consumer". Largest build, roughly 1.5 to 2 agent-days more on row 5a.
+     election. Costs a Kafka client, credentials and topic ACLs in the CLI, and with `acks=0` a missing record is
+     only detectable if the CLI knows what it should find, which means enumerating pre-C commits: close to
+     Alternative 2's "the cutover becomes a Kafka consumer". Largest build, roughly 1.5 to 2 agent-days more on row 5a.
 
    **Decided (DeVaris, 2026-12-05): (a).** The cutover requires `producer.override.acks=all` (or `-1`) in the
    connector config and refuses any connector without it with `failure_skips_records`. There is no escape for workers
