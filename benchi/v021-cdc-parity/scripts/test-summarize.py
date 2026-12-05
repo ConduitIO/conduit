@@ -271,7 +271,7 @@ def gate(arms, rounds=3, gauge=None, extra="", env="loader_rate 60000\n", logs=N
             label = "r%d-%s" % (r, arm)
             labels.append(label)
             text += row(label, arm, delta)
-            control = "-a-50t" in arm or "-c-200t" in arm
+            control = "-a-50t" in arm or "-c-200t" in arm or "-a-1t" in arm
             v = (gauge or {}).get(label, "exempt" if control else "pass")
             if v is not None:
                 gtext += "%s,%s,%s\n" % (label, arm, v)
@@ -355,6 +355,18 @@ expect(gate(clean_b), 0, "**Gate: pass**", "run at 60,000 offered")
 expect(gate({"ackbytes-kafka-c-200t": A, "ackbytes-kafka-c-200t-aa": A,
              "ackbytes-kafka-d-200t": int(A * 0.80)}), 1,
        "**Gate: FAIL** (D vs C (Kafka, 200 tables))", "Kafka D 20% below C")
+
+# B vs A on the Postgres destination (one table; #3498) is gated the same way,
+# and a run holding only that pair resolves on it.
+pg_a = {"ackbytes-pg-a-1t": [A, A + 6000, A - 6000], "ackbytes-pg-a-1t-aa": A + 3000}
+expect(gate(dict(pg_a, **{"ackbytes-pg-b-1t": int(A * 0.85)})), 1,
+       "**Gate: FAIL** (B vs A (Postgres, 1 table))", "Postgres B 15% below A, tight floor")
+expect(gate(dict(pg_a, **{"ackbytes-pg-b-1t": int(A * 1.20)})), 0,
+       "**Gate: pass**", "Postgres B 20% above A")
+expect(gate(dict(pg_a, **{"ackbytes-pg-b-1t": A}), gauge={"r1-ackbytes-pg-b-1t": "fail"}), 2,
+       "r1-ackbytes-pg-b-1t: gauge check fail", "Postgres B round with a failed gauge check")
+expect(gate({"ackbytes-pg-a-1t": A, "ackbytes-pg-b-1t": int(A * 0.5)}), 2,
+       "ackbytes-pg-a-1t-aa has 0 measured rounds", "Postgres arms with no A/A twin")
 
 # An implementation round whose gauge check failed is not known to have run the
 # build it names: cannot resolve, whatever its rate.

@@ -111,6 +111,9 @@ for _arm in ("a-50t", "a-50t-aa", "b-50t", "c-200t", "c-200t-aa", "d-200t",
              "e64-200t", "e256-200t", "e512-200t", "f-200t"):
     DESTINATION["ackbytes-" + _arm] = "file"
     DESTINATION["ackbytes-kafka-" + _arm] = "kafka"
+# ...and the Postgres-destination shape (conduit-pg.yml at one table; #3498).
+for _arm in ("a-1t", "a-1t-aa", "b-1t"):
+    DESTINATION["ackbytes-pg-" + _arm] = "postgres"
 
 # arm -> its Kafka Connect counterpart, for the paired table. Kept separate
 # from summarize.py's PAIRS on purpose: that map pairs arms whose THROUGHPUT is
