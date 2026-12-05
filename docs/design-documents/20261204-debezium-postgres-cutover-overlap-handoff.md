@@ -776,8 +776,8 @@ The main uncertainties:
      worker whose `connector.client.config.override.policy` does not allow `acks` (`None`, and `Principal`, which
      allows only `sasl.jaas.config`, `sasl.mechanism` and `security.protocol`) rejects the key at config validation,
      and that is also a refusal, with the policy named. Cost: the operator changes Debezium's config before the
-     cutover, which restarts the task (harmless before Prepare) and is a change they must keep or revert after. Covers the producer
-     only, not broker durability.
+     cutover, which restarts the task (harmless before Prepare) and is a change they must keep or revert after.
+     Covers the producer only, not broker durability.
    - **(b) A required acknowledgement flag**, for example `--worker-producer-acks-all`, naming the worker setting;
      refused without it unless the connector has the override from (a). Cheapest to build, changes nothing on
      Debezium, but it is the operator's word, not a check: a wrong answer still loses rows silently.
