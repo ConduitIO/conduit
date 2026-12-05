@@ -39,6 +39,20 @@ file is the curated summary a human would actually want to read.
   `.github/release-fixes.txt` must be named in `## Fixed`, by its 7-character commit prefix or by its note as a whole
   phrase of 12 or more characters (no substring matching), so the notes and the fixes gate describe the same set.
 
+- **Kafka connector pin** (`.github/scripts/kafka_pin_gate.py`, #3564). `mirror` mode of `conduit-connector-kafka`
+  v0.14.0 to v0.18.0 shipped without two fail-closed refusals, `KAFKA_TOPIC_CONFIG_UNREADABLE` and
+  `KAFKA_MIRROR_RECOVERY_UNBOUNDED`, so a Conduit that pins one of them runs a mirror that can lose or duplicate
+  records silently. The gate reads the version that is compiled from the build graph (`go list -m -json`, not the
+  `require` line) and fails when it is below the floor in `.github/kafka-mirror-min-version.txt`, when the module
+  resolves to a `replace` or the build uses a `go.work` workspace, and, as defence in depth, when the source of that
+  version does not wire both codes in (each as the argument of `errors.New` in non-test code, outside comments, with
+  the variable returned, passed to `errors.Is` or wrapped with `%w`). A replace to a local path can be accepted with
+  the loudly named `--i-accept-an-unverified-kafka-connector REASON`, which skips the floor and prints the reason; a
+  fork or another version of the module is never accepted. It
+  fails closed: a missing floor file, a module that cannot be resolved or downloaded or an unparsable version fail
+  the release. Raise the floor in the same PR that bumps the pin. The same check is a line in the release issue
+  template.
+
 ## Nightly builds
 
 We provide nightly builds (binaries and Docker images). The last 5 nightly releases are kept, and nightly Docker images
