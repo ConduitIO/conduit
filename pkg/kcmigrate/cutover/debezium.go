@@ -17,6 +17,7 @@ package cutover
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
@@ -182,7 +183,7 @@ func (p *Prepared) Continue(ctx context.Context, d DebeziumParams) (*Observed, e
 		// No walsender was streaming Debezium's slot when Prepare recorded it:
 		// the check before the stop would refuse, so refuse now, before the wait.
 		if j.Debezium.WalsenderPID == 0 {
-			return nil, connectorUnchecked(pp.Connector,
+			return nil, connectorUnchecked(pp,
 				"had no walsender streaming its slot when the cutover began, so a restart of its task cannot be detected")
 		}
 		if j.Step == StepSlotCreated {
@@ -406,9 +407,13 @@ func (p *Prepared) saveConfig(ctx context.Context, d DebeziumParams) error {
 	return j.Write(pp.JournalDir)
 }
 
-// stopDebezium stops the connector (or finishes a stop a killed run began) and
-// observes it: the final offset, Debezium's slot, the identity re-check. The
-// stop method is journalled before the call.
+// stopDebezium checks the RUNNING connector, stops it and observes it: the
+// final offset, Debezium's slot, the identity re-check. The stop method is
+// journalled before the call. It never finishes a stop an earlier run began:
+// a STOPPED connector is observed only in the call that stopped it, so a run
+// killed between PUT /stop and the stopped journal write leaves a connector
+// that every later run refuses (connector_unchecked) until it is resumed and
+// the cutover is reset (round 10 on #3591).
 func (p *Prepared) stopDebezium(ctx context.Context, d DebeziumParams) (*Observed, error) {
 	pp, j := p.params, p.Journal
 	// Prepare refused a worker that cannot stop a connector and keep it. The
@@ -438,48 +443,54 @@ func (p *Prepared) stopDebezium(ctx context.Context, d DebeziumParams) (*Observe
 	if err != nil {
 		return nil, err
 	}
-	action, err := decideStopAction(pp.Connector, st, found, j.Debezium.StopRequested)
-	if err != nil {
+	// A run starts without having seen a stop of its own. What the journal
+	// says about an earlier run's stop request is not proof that the
+	// connector found now is that stop (round 10 on #3591).
+	if _, err := decideStopAction(pp, st, found, j.Debezium.StopRequested, false); err != nil {
 		return nil, err
 	}
-	if action == actionCheckAndStop {
-		// Invariant 3: Debezium follows its publication and its config while
-		// it runs, and Prepare checked them before C. A change since then,
-		// or a restart of its task, is refused while Debezium still runs, so
-		// nothing is stopped for a cutover that cannot finish.
-		// observeStopped checks again once it has stopped.
-		// guard: cutover-recheck-before-stop tests=^TestStopDebezium_RechecksWhatDebeziumCaptures$
-		if err := p.recheckCaptured(ctx, d, false); err != nil {
-			return nil, err
-		}
-		if !d.StopConnector {
-			ce := conduiterr.New(kcmigrate.CodeConnectorRunning, fmt.Sprintf("Debezium connector %q is running, and --stop-connector was not given", pp.Connector))
-			ce.Suggestion = "Nothing was stopped. Re-run with --stop-connector: the cutover stops the connector itself, right after it checks it. " +
-				"Do not stop it by hand: a connector this cutover did not stop cannot be checked, and is refused"
-			return nil, ce
-		}
-		if err := p.Session.Verify(ctx, p.Q); err != nil {
-			return nil, err
-		}
-		// Journalled after the check and before the request: a re-run that
-		// finds the connector STOPPED knows the stop was this cutover's.
-		j.Debezium.StopRequested = true
-		if err := j.Write(pp.JournalDir); err != nil {
-			return nil, err
-		}
-		if err := d.Connect.Stop(ctx, pp.Connector); err != nil {
-			return nil, err
-		}
-		if testHookAfterStopIssued != nil {
-			testHookAfterStopIssued()
-		}
+	// Invariant 3: Debezium follows its publication and its config while it
+	// runs, and Prepare checked them before C. A change since then, or a
+	// restart of its task, is refused while Debezium still runs, so nothing
+	// is stopped for a cutover that cannot finish. observeStopped checks
+	// again once it has stopped.
+	// guard: cutover-recheck-before-stop tests=^TestStopDebezium_RechecksWhatDebeziumCaptures$
+	if err := p.recheckCaptured(ctx, d, false); err != nil {
+		return nil, err
 	}
-	// A STOPPED connector that still has a task is finishing: waited for,
-	// not stopped again.
-	if action == actionCheckAndStop || len(st.Tasks) > 0 {
-		if err := d.Connect.WaitStopped(ctx, pp.Connector, d.StopTimeout, d.Poll); err != nil {
-			return nil, err
-		}
+	if !d.StopConnector {
+		ce := conduiterr.New(kcmigrate.CodeConnectorRunning, fmt.Sprintf("Debezium connector %q is running, and --stop-connector was not given", pp.Connector))
+		ce.Suggestion = "Nothing was stopped. Re-run with --stop-connector: the cutover stops the connector itself, right after it checks it. " +
+			"Do not stop it by hand: a connector this cutover did not stop cannot be checked, and is refused"
+		return nil, ce
+	}
+	if err := p.Session.Verify(ctx, p.Q); err != nil {
+		return nil, err
+	}
+	// Journalled after the check and before the request. It only words the
+	// refusal of a later run that finds the connector STOPPED; it is never
+	// taken as proof that the stop was this cutover's.
+	j.Debezium.StopRequested = true
+	if err := j.Write(pp.JournalDir); err != nil {
+		return nil, err
+	}
+	if err := d.Connect.Stop(ctx, pp.Connector); err != nil {
+		return nil, err
+	}
+	if testHookAfterStopIssued != nil {
+		testHookAfterStopIssued()
+	}
+	if err := d.Connect.WaitStopped(ctx, pp.Connector, d.StopTimeout, d.Poll); err != nil {
+		return nil, err
+	}
+	// This run sent PUT /stop and has now seen the connector STOPPED with no
+	// task. That is held in this call only, never journalled: a run killed
+	// from here on leaves a stop that no later run can prove was this one.
+	if st, found, err = d.Connect.Status(ctx, pp.Connector); err != nil {
+		return nil, err
+	}
+	if _, err := decideStopAction(pp, st, found, true, true); err != nil {
+		return nil, err
 	}
 	return p.observeStopped(ctx, d)
 }
@@ -490,40 +501,61 @@ type stopAction int
 const (
 	// actionCheckAndStop: RUNNING; check it, then stop it.
 	actionCheckAndStop stopAction = iota + 1
-	// actionAwaitStop: STOPPED by this cutover's own request; wait for it to
-	// finish, then observe.
-	actionAwaitStop
+	// actionObserve: STOPPED with no task, after this run's own stop request,
+	// in the same run; observe it.
+	actionObserve
 )
 
 // decideStopAction decides what to do with the connector found at the stop
 // step. Only two states can be acted on: RUNNING with every task RUNNING,
 // which the check before the stop can examine (its walsender is compared with
-// the one Prepare recorded), and STOPPED after this cutover's own stop
-// request, which followed a passing check. Anything else could hide a task
-// restart, a config changed and changed back, that no check can see any more:
-// a connector stopped by hand, PAUSED, UNASSIGNED, FAILED, a task that is not
-// RUNNING (round 9 on #3591: a manual stop and a pause each lost a row on a
-// real Debezium). Pure.
-func decideStopAction(connector string, st connectrest.Status, found, stopRequested bool) (stopAction, error) {
+// the one Prepare recorded), and STOPPED with no task once this run has sent
+// its own stop request and seen the connector stop (stoppedByThisRun, held in
+// memory by the caller, never read from the journal). Anything else could
+// hide a task restart, a config changed and changed back, that no check can
+// see any more: a connector stopped by hand, PAUSED, UNASSIGNED, FAILED, a
+// task that is not RUNNING (round 9 on #3591: a manual stop and a pause each
+// lost a row on a real Debezium), and a STOPPED connector an earlier, killed
+// run asked to stop (round 10: after the kill, a resume, a config changed and
+// changed back and a manual stop lost a row). stopRequested, from the
+// journal, only words that refusal. Pure.
+func decideStopAction(pp Params, st connectrest.Status, found, stopRequested, stoppedByThisRun bool) (stopAction, error) {
 	if !found {
-		return 0, connectorUnchecked(connector, "is gone (the worker does not know it), so it cannot be checked")
+		return 0, connectorUnchecked(pp, "is gone (the worker does not know it), so it cannot be checked")
 	}
 	if st.State == stateStopped {
-		// Invariant 3: a connector stopped by someone else may have run
-		// with another config between the last check and its stop.
-		// guard: cutover-stopped-by-cutover-only tests=^TestDecideStopAction$
-		if !stopRequested {
-			return 0, connectorUnchecked(connector, "is STOPPED, and this cutover did not stop it, so whether its task was restarted before the stop cannot be checked")
+		// Invariant 3: a STOPPED connector this run did not see stop may
+		// have run with another config between the last check and its stop,
+		// whatever the journal says about an earlier run's stop request.
+		// guard: cutover-stopped-only-seen-by-this-run tests=^Test(DecideStopAction|StopDebezium_RefusesAConnectorItCannotCheck)$
+		if !stoppedByThisRun {
+			return 0, connectorUnchecked(pp, stoppedNotSeen(stopRequested))
 		}
-		return actionAwaitStop, nil
+		if len(st.Tasks) > 0 {
+			return 0, connectorUnchecked(pp, fmt.Sprintf("is STOPPED with a task again (tasks: %s) after this run saw it stop with none", taskStates(st.Tasks)))
+		}
+		return actionObserve, nil
+	}
+	if stoppedByThisRun {
+		return 0, connectorUnchecked(pp, fmt.Sprintf("is %s after this run saw it stop, so someone resumed or changed it", st.State))
 	}
 	// Invariant 3: only a RUNNING connector with every task RUNNING can be
 	// checked for a restart; a PAUSED one keeps no walsender to compare.
 	// guard: cutover-check-only-running tests=^TestDecideStopAction$
 	if st.State != stateRunning || !allTasksRunning(st.Tasks) {
-		return 0, connectorUnchecked(connector, fmt.Sprintf("is %s (tasks: %s), and only a RUNNING connector can be checked for a restart of its task", st.State, taskStates(st.Tasks)))
+		return 0, connectorUnchecked(pp, fmt.Sprintf("is %s (tasks: %s), and only a RUNNING connector can be checked for a restart of its task", st.State, taskStates(st.Tasks)))
 	}
 	return actionCheckAndStop, nil
+}
+
+// stoppedNotSeen is why a STOPPED connector this run did not see stop is
+// refused.
+func stoppedNotSeen(stopRequested bool) string {
+	if stopRequested {
+		return "is STOPPED, and this run did not see it stop: an earlier run of this cutover asked it to stop and ended before it saw the stop, " +
+			"and what was done to the connector since (a resume, a config changed and changed back, a stop by hand) cannot be checked"
+	}
+	return "is STOPPED, and this cutover did not stop it, so whether its task was restarted before the stop cannot be checked"
 }
 
 func allTasksRunning(tasks []connectrest.Task) bool {
@@ -550,12 +582,19 @@ func taskStates(tasks []connectrest.Task) string {
 }
 
 // connectorUnchecked is the refusal for a connector the cutover cannot check
-// before the stop. Nothing has been stopped by this run when it is returned.
-func connectorUnchecked(name, why string) error {
-	ce := conduiterr.New(kcmigrate.CodeConnectorUnchecked, fmt.Sprintf("Debezium connector %q %s", name, why))
-	ce.Suggestion = "Nothing was stopped by this run. Do not continue this cutover: its proof covers only a connector that kept running with the task it began with. " +
-		"Resume the connector if it is STOPPED or PAUSED (PUT /connectors/{name}/resume), then start the cutover over from the beginning " +
-		"(the manual reset, \"Going back to Debezium\", then --cutover --stop-connector), and let the cutover stop the connector itself"
+// before the stop, or a stop it did not see. This run has stopped nothing
+// when it is returned, though an earlier, killed run may have. The suggestion
+// is the recovery, with the names filled in: resume the connector, reset the
+// cutover, run it again from Prepare.
+func connectorUnchecked(pp Params, why string) error {
+	ce := conduiterr.New(kcmigrate.CodeConnectorUnchecked, fmt.Sprintf("Debezium connector %q %s", pp.Connector, why))
+	journal, _ := JournalPath(pp.JournalDir, pp.Pipeline)
+	ce.Suggestion = "Nothing was stopped by this run. Do not continue this cutover: its proof covers only a connector that kept running with the task it began with, until this run stopped it. " +
+		"Start it over: " +
+		fmt.Sprintf("(1) if the connector is STOPPED or PAUSED, resume it (PUT /connectors/%s/resume) and wait until it and its task are RUNNING; ", url.PathEscape(pp.Connector)) +
+		fmt.Sprintf("(2) reset the cutover (runbook \"Going back to Debezium\", reset before the stop): drop Conduit's slot and publication, never Debezium's (SELECT pg_drop_replication_slot('%s'); DROP PUBLICATION IF EXISTS %s;), and archive the journal %s; ", pp.ConduitSlot, pp.ConduitPublication, journal) +
+		"(3) run --cutover --stop-connector again: it starts from Prepare with a new consistent point, and the cutover stops the connector itself. " +
+		"Debezium resumes from its committed offset and delivers again what followed it (at-least-once)"
 	return ce
 }
 
@@ -828,7 +867,8 @@ func (p *Prepared) observeStopped(ctx context.Context, d DebeziumParams) (*Obser
 		}
 		if time.Now().After(deadline) {
 			ce := conduiterr.New(kcmigrate.CodeStopTimeout, fmt.Sprintf("Debezium's slot %q is still active after the connector stopped", pp.DebeziumSlot))
-			ce.Suggestion = "its walsender has not exited; check pg_stat_activity, never terminate it from here, and re-run --cutover, which finishes the stop"
+			ce.Suggestion = "its walsender has not exited; check pg_stat_activity and never terminate it from here. This run did not finish the observation, " +
+				"so a re-run refuses the STOPPED connector with migrate.kafka_connect.connector_unchecked; follow that refusal's recovery (resume, reset, start over)"
 			return nil, ce
 		}
 		select {

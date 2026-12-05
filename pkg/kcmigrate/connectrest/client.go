@@ -289,7 +289,8 @@ func (c *Client) WaitStopped(ctx context.Context, name string, timeout, every ti
 		select {
 		case <-ctx.Done():
 			ce := conduiterr.New(kcmigrate.CodeStopTimeout, fmt.Sprintf("Kafka Connect did not finish stopping %q within %s (state %s, %d tasks)", name, timeout, st.State, len(st.Tasks)))
-			ce.Suggestion = "Debezium may still be writing. Check the worker's log; do not continue until the connector is STOPPED with no tasks, then re-run --cutover, which finishes the stop"
+			ce.Suggestion = "Debezium may still be writing. Check the worker's log. The caller did not see the stop finish, so the cutover will not take it as its own: " +
+				"a re-run refuses the connector with migrate.kafka_connect.connector_unchecked, whose suggestion is the recovery (resume, reset, start over)"
 			return ce
 		case <-time.After(every):
 		}

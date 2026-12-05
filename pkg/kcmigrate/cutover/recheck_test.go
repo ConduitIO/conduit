@@ -25,6 +25,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/conduitio/conduit-connector-postgres/source/dbzoffset"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
@@ -161,15 +162,18 @@ func (r *fakeRows) TypeMap() *pgtype.Map                         { return nil }
 // public.a and public.b through a FOR TABLE publication, with a fake worker
 // that serves the connector's live config and counts stop requests. A
 // RUNNING connector's slot is streamed by walsender pid 42, the one the
-// journal recorded.
+// journal recorded. PUT /stop stops it: the status turns STOPPED with no
+// task, the walsender exits, and afterStop, when set, runs before the
+// response.
 type recheckFixture struct {
-	cat    *fakeCatalog
-	p      *Prepared
-	d      DebeziumParams
-	stops  *atomic.Int32
-	status string
-	mu     sync.Mutex
-	config map[string]string
+	cat       *fakeCatalog
+	p         *Prepared
+	d         DebeziumParams
+	stops     *atomic.Int32
+	status    string
+	mu        sync.Mutex
+	config    map[string]string
+	afterStop func(*recheckFixture)
 }
 
 const fixturePID int32 = 42
@@ -198,11 +202,14 @@ func newRecheckFixture(t *testing.T, step Step, status string) *recheckFixture {
 		case r.Method == http.MethodGet && r.URL.Path == "/":
 			_, _ = w.Write([]byte(`{"version":"4.0.0"}`))
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/status"):
-			tasks := fmt.Sprintf(`[{"id":0,"state":%q}]`, f.status)
-			if f.status == stateStopped {
+			f.mu.Lock()
+			status := f.status
+			f.mu.Unlock()
+			tasks := fmt.Sprintf(`[{"id":0,"state":%q}]`, status)
+			if status == stateStopped {
 				tasks = `[]`
 			}
-			_, _ = fmt.Fprintf(w, `{"name":"c","connector":{"state":%q},"tasks":%s}`, f.status, tasks)
+			_, _ = fmt.Fprintf(w, `{"name":"c","connector":{"state":%q},"tasks":%s}`, status, tasks)
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/offsets"):
 			_, _ = w.Write([]byte(`{"offsets":[{"partition":{"server":"c"},"offset":{"lsn_proc":512,"lsn_commit":512,"lsn":512,"txId":7,"ts_usec":1760000000000000}}]}`))
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/config"):
@@ -212,6 +219,15 @@ func newRecheckFixture(t *testing.T, step Step, status string) *recheckFixture {
 			_, _ = w.Write(b)
 		case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/stop"):
 			f.stops.Add(1)
+			f.mu.Lock()
+			f.status = stateStopped
+			f.mu.Unlock()
+			f.cat.mu.Lock()
+			f.cat.activePID = nil
+			f.cat.mu.Unlock()
+			if f.afterStop != nil {
+				f.afterStop(f)
+			}
 			w.WriteHeader(http.StatusAccepted)
 		default:
 			w.WriteHeader(http.StatusInternalServerError)
@@ -236,11 +252,14 @@ func newRecheckFixture(t *testing.T, step Step, status string) *recheckFixture {
 		Publication: JournalPublication{Name: "conduitpub", Tables: []Table{a, b}},
 	}
 	f.p = &Prepared{
-		Journal: j, C: 0x100, Server: ServerInfo{VersionNum: 160000}, reads: f.cat,
-		params: Params{Pipeline: "p", Connector: "c", DebeziumSlot: "dbz", DebeziumPublication: "dbzpub", JournalDir: t.TempDir()},
+		Journal: j, C: 0x100, Server: ServerInfo{VersionNum: 160000}, reads: f.cat, Session: &Session{},
+		params: Params{
+			Pipeline: "p", Connector: "c", DebeziumSlot: "dbz", DebeziumPublication: "dbzpub", JournalDir: t.TempDir(),
+			ConduitSlot: "conduit", ConduitPublication: "conduitpub",
+		},
 	}
 	f.d = DebeziumParams{
-		Connect: cl, StopConnector: true, Poll: 1,
+		Connect: cl, StopConnector: true, Poll: 1, StopTimeout: 10 * time.Second,
 	}
 	return f
 }
@@ -294,22 +313,26 @@ func TestStopDebezium_RechecksWhatDebeziumCaptures(t *testing.T) {
 }
 
 // Invariant 3: a change that only the check after the stop can see (made
-// once the stop was requested) is refused before stopped is journalled.
+// once this run's stop request returned) is refused before stopped is
+// journalled. Without a change, the run that stopped the connector observes
+// it and journals stopped.
 func TestObserveStopped_RechecksWhatDebeziumCaptured(t *testing.T) {
 	for name, c := range capturedChanges {
 		t.Run(name, func(t *testing.T) {
 			is := is.New(t)
-			f := newRecheckFixture(t, StepStopping, stateStopped)
+			f := newRecheckFixture(t, StepConfigSaved, stateRunning)
 			_, err := f.p.stopDebezium(context.Background(), f.d) // unchanged: completes
 			is.NoErr(err)
+			is.Equal(f.stops.Load(), int32(1))
 			is.Equal(f.p.Journal.Step, StepStopped)
 
-			f = newRecheckFixture(t, StepStopping, stateStopped)
-			c.change(f)
+			f = newRecheckFixture(t, StepConfigSaved, stateRunning)
+			f.afterStop = c.change
 			_, err = f.p.stopDebezium(context.Background(), f.d)
 			is.Equal(reason(err), c.reason)
 			is.True(strings.Contains(suggestion(err), "Debezium is stopped"))
 			is.True(strings.Contains(suggestion(err), "--check-rollback"))
+			is.Equal(f.stops.Load(), int32(1))
 			is.Equal(f.p.Journal.Step, StepStopping)
 			is.True(f.p.Journal.Debezium.Stop == nil)
 		})
@@ -414,56 +437,86 @@ func TestDecideCapturedUnchanged(t *testing.T) {
 }
 
 // Invariant 3: only a RUNNING connector with every task RUNNING is checked
-// and stopped, and only a STOPPED one this cutover stopped is observed
-// (round 9 on #3591: a manual stop and a pause each hid a config changed and
-// changed back on a real Debezium).
+// and stopped, and a STOPPED one is observed only by the run that stopped it
+// and saw it stop (round 9 on #3591: a manual stop and a pause each hid a
+// config changed and changed back on a real Debezium; round 10: so did a
+// manual stop after a run killed past its own stop request, whatever the
+// journal said).
 func TestDecideStopAction(t *testing.T) {
 	is := is.New(t)
+	pp := Params{Pipeline: "p", Connector: "c", JournalDir: "/j", ConduitSlot: "conduit_slot", ConduitPublication: "conduit_pub"}
 	run := func(s string) []connectrest.Task { return []connectrest.Task{{ID: 0, State: s}} }
-	a, err := decideStopAction("c", connectrest.Status{State: stateRunning, Tasks: run(stateRunning)}, true, false)
+	running := connectrest.Status{State: stateRunning, Tasks: run(stateRunning)}
+	stopped := connectrest.Status{State: stateStopped}
+
+	a, err := decideStopAction(pp, running, true, false, false)
 	is.NoErr(err)
 	is.Equal(a, actionCheckAndStop)
-	a, err = decideStopAction("c", connectrest.Status{State: stateRunning, Tasks: run(stateRunning)}, true, true) // killed before the PUT
+	a, err = decideStopAction(pp, running, true, true, false) // killed before the PUT
 	is.NoErr(err)
 	is.Equal(a, actionCheckAndStop)
-	a, err = decideStopAction("c", connectrest.Status{State: stateStopped}, true, true)
+	a, err = decideStopAction(pp, stopped, true, true, true) // this run's own stop, seen
 	is.NoErr(err)
-	is.Equal(a, actionAwaitStop)
-	a, err = decideStopAction("c", connectrest.Status{State: stateStopped, Tasks: run(stateRunning)}, true, true) // finishing
-	is.NoErr(err)
-	is.Equal(a, actionAwaitStop)
+	is.Equal(a, actionObserve)
 
 	for name, tc := range map[string]struct {
-		st            connectrest.Status
-		found, stopRq bool
+		st                    connectrest.Status
+		found, stopRq, byThis bool
+		why                   string
 	}{
-		"stopped by hand":            {connectrest.Status{State: stateStopped}, true, false},
-		"stopped by hand, finishing": {connectrest.Status{State: stateStopped, Tasks: run(stateRunning)}, true, false},
-		"paused":                     {connectrest.Status{State: "PAUSED", Tasks: run("PAUSED")}, true, false},
-		"paused after our request":   {connectrest.Status{State: "PAUSED", Tasks: run("PAUSED")}, true, true},
-		"unassigned":                 {connectrest.Status{State: "UNASSIGNED", Tasks: run("UNASSIGNED")}, true, false},
-		"restarting":                 {connectrest.Status{State: "RESTARTING", Tasks: run("RESTARTING")}, true, false},
-		"failed":                     {connectrest.Status{State: "FAILED", Tasks: run("FAILED")}, true, false},
-		"task failed":                {connectrest.Status{State: stateRunning, Tasks: run("FAILED")}, true, false},
-		"task unassigned":            {connectrest.Status{State: stateRunning, Tasks: run("UNASSIGNED")}, true, false},
-		"no task":                    {connectrest.Status{State: stateRunning}, true, false},
-		"gone":                       {connectrest.Status{}, false, true},
+		"stopped by hand":            {stopped, true, false, false, "this cutover did not stop it"},
+		"stopped by hand, finishing": {connectrest.Status{State: stateStopped, Tasks: run(stateRunning)}, true, false, false, "this cutover did not stop it"},
+		// Round 10: the journal says an earlier run asked for the stop, and
+		// that run was killed. A resume, a change and change back and a
+		// manual stop may have come between, which no run can see.
+		"stopped after an earlier run's request":            {stopped, true, true, false, "an earlier run of this cutover asked it to stop"},
+		"stopped after an earlier run's request, finishing": {connectrest.Status{State: stateStopped, Tasks: run(stateRunning)}, true, true, false, "an earlier run"},
+		"paused":                   {connectrest.Status{State: "PAUSED", Tasks: run("PAUSED")}, true, false, false, "PAUSED"},
+		"paused after our request": {connectrest.Status{State: "PAUSED", Tasks: run("PAUSED")}, true, true, false, "PAUSED"},
+		"unassigned":               {connectrest.Status{State: "UNASSIGNED", Tasks: run("UNASSIGNED")}, true, false, false, "UNASSIGNED"},
+		"restarting":               {connectrest.Status{State: "RESTARTING", Tasks: run("RESTARTING")}, true, false, false, "RESTARTING"},
+		"failed":                   {connectrest.Status{State: "FAILED", Tasks: run("FAILED")}, true, false, false, "FAILED"},
+		"task failed":              {connectrest.Status{State: stateRunning, Tasks: run("FAILED")}, true, false, false, "0 FAILED"},
+		"task unassigned":          {connectrest.Status{State: stateRunning, Tasks: run("UNASSIGNED")}, true, false, false, "0 UNASSIGNED"},
+		"no task":                  {connectrest.Status{State: stateRunning}, true, false, false, "tasks: none"},
+		"gone":                     {connectrest.Status{}, false, true, false, "is gone"},
+		// After this run saw its own stop: anything but STOPPED with no
+		// task means someone acted on the connector since.
+		"seen stopped, task again": {connectrest.Status{State: stateStopped, Tasks: run(stateRunning)}, true, true, true, "with a task again"},
+		"seen stopped, resumed":    {running, true, true, true, "after this run saw it stop"},
+		"seen stopped, paused":     {connectrest.Status{State: "PAUSED", Tasks: run("PAUSED")}, true, true, true, "after this run saw it stop"},
+		"seen stopped, gone":       {connectrest.Status{}, false, true, true, "is gone"},
 	} {
-		_, err := decideStopAction("c", tc.st, tc.found, tc.stopRq)
-		is.Equal(reason(err), "migrate.kafka_connect.connector_unchecked") // name
-		is.True(strings.Contains(suggestion(err), "start the cutover over"))
-		_ = name
+		t.Run(name, func(t *testing.T) {
+			is := is.New(t)
+			_, err := decideStopAction(pp, tc.st, tc.found, tc.stopRq, tc.byThis)
+			is.Equal(reason(err), "migrate.kafka_connect.connector_unchecked")
+			is.True(strings.Contains(err.Error(), tc.why))
+			// The suggestion is the recovery, with the names filled in.
+			for _, want := range []string{
+				"Nothing was stopped by this run",
+				"PUT /connectors/c/resume",
+				"SELECT pg_drop_replication_slot('conduit_slot');",
+				"DROP PUBLICATION IF EXISTS conduit_pub;",
+				"/j/p.cutover.json",
+				"--cutover --stop-connector",
+			} {
+				is.True(strings.Contains(suggestion(err), want))
+			}
+		})
 	}
 }
 
-// Through stopDebezium: a PAUSED connector, and a STOPPED one this cutover did
-// not stop, are refused and nothing is stopped or journalled as stopped.
+// Through stopDebezium: a PAUSED connector, a STOPPED one this cutover did
+// not stop, and a STOPPED one an earlier, killed run asked to stop
+// (stopRequested journalled; round 10 on #3591) are refused, nothing is
+// stopped or journalled as stopped, and the journal is left as it was.
 func TestStopDebezium_RefusesAConnectorItCannotCheck(t *testing.T) {
 	for _, tc := range []struct {
 		status    string
 		requested bool
-	}{{"PAUSED", false}, {stateStopped, false}, {"UNASSIGNED", false}} {
-		t.Run(tc.status, func(t *testing.T) {
+	}{{"PAUSED", false}, {stateStopped, false}, {stateStopped, true}, {"UNASSIGNED", false}} {
+		t.Run(fmt.Sprintf("%s stopRequested=%v", tc.status, tc.requested), func(t *testing.T) {
 			is := is.New(t)
 			f := newRecheckFixture(t, StepStopping, tc.status)
 			f.p.Journal.Debezium.StopRequested = tc.requested
@@ -471,7 +524,8 @@ func TestStopDebezium_RefusesAConnectorItCannotCheck(t *testing.T) {
 			is.Equal(reason(err), "migrate.kafka_connect.connector_unchecked")
 			is.Equal(f.stops.Load(), int32(0))
 			is.Equal(f.p.Journal.Step, StepStopping)
-			is.True(!f.p.Journal.Debezium.StopRequested)
+			is.Equal(f.p.Journal.Debezium.StopRequested, tc.requested)
+			is.True(f.p.Journal.Debezium.Stop == nil)
 		})
 	}
 }

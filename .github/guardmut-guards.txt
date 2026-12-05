@@ -45,7 +45,7 @@ cutover-slot-must-be-at-c
 cutover-slot-needs-journal
 cutover-stop-method-is-stop
 cutover-stop-supported
-cutover-stopped-by-cutover-only
+cutover-stopped-only-seen-by-this-run
 cutover-wait-passes-c
 dlq-engine-fatal-code-degrades
 engine-fatal-code-classified

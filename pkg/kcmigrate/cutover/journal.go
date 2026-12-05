@@ -113,10 +113,12 @@ type JournalDebezium struct {
 	// stop means the task was restarted (most often by a config change)
 	// during the cutover. 0 means none was streaming, which is refused.
 	WalsenderPID int32 `json:"walsenderPid,omitempty"`
-	// StopRequested says the cutover's own stop request follows a passing
-	// check before the stop: it is journalled after the check and before
-	// PUT /stop. A STOPPED connector without it was not stopped by this
-	// cutover, and is refused.
+	// StopRequested says a run sent, or was about to send, the cutover's own
+	// stop request after a passing check: it is journalled after the check
+	// and before PUT /stop. It is not proof of anything: a later run that
+	// finds the connector STOPPED refuses it either way, because after a
+	// kill no run can tell what was done to the connector in between. It
+	// only words that refusal (round 10 on #3591).
 	StopRequested bool            `json:"stopRequested,omitempty"`
 	Config        *JournalConfig  `json:"debeziumConfig,omitempty"`
 	Stop          *JournalStopped `json:"stopped,omitempty"`

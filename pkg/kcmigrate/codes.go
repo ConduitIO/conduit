@@ -236,11 +236,14 @@ var (
 	CodeStopUnsupported = conduiterr.Register("migrate.kafka_connect.stop_unsupported", codes.FailedPrecondition)
 	// CodeConnectorUnchecked: the Debezium connector is in a state the cutover
 	// cannot check before the stop: PAUSED, UNASSIGNED, FAILED, a task that is
-	// not RUNNING, gone, or STOPPED by someone other than this cutover. Only a
-	// RUNNING connector whose slot is streamed by the walsender recorded at
-	// Prepare can be checked for a restart (a config changed and changed back),
-	// so the cutover stops the connector itself, right after that check, and
-	// refuses anything else. Nothing is stopped when it is returned.
+	// not RUNNING, gone, or STOPPED when the run did not see it stop, including
+	// a stop an earlier, killed run of the cutover requested. Only a RUNNING
+	// connector whose slot is streamed by the walsender recorded at Prepare
+	// can be checked for a restart (a config changed and changed back), so the
+	// cutover stops the connector itself, right after that check, observes it
+	// in the same run, and refuses anything else. The run that returns it has
+	// stopped nothing; the recovery is to resume the connector, reset the
+	// cutover and run it again from Prepare.
 	CodeConnectorUnchecked = conduiterr.Register("migrate.kafka_connect.connector_unchecked", codes.FailedPrecondition)
 	// CodeConnectorChanged: the Debezium connector changed during the cutover.
 	// Its config, read live from Kafka Connect, differs from the config saved

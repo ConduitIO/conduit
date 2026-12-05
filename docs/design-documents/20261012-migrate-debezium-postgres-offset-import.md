@@ -318,15 +318,33 @@ stop request, and again once Debezium's slot is inactive after the stop, before
   cutover cannot tell it from a restart. That is acceptable fail-closed
   behaviour, and the error text says so;
 - the connector is stopped only by the cutover itself, right after that
-  check passes: `debezium.stopRequested` is journalled after the check and
-  before `PUT /stop`. A connector found STOPPED without it (stopped by hand),
-  PAUSED, UNASSIGNED, FAILED, RESTARTING, with a task that is not RUNNING, or
-  gone, is refused with `migrate.kafka_connect.connector_unchecked` and
-  nothing is stopped. None of them can be checked for a restart: a paused
+  check passes, and a STOPPED connector is observed only by the run that
+  sent `PUT /stop` and then saw it STOPPED with no task, in the same call,
+  without a restart. That is held in memory and never journalled. A
+  connector found STOPPED at the start of a run is refused with
+  `migrate.kafka_connect.connector_unchecked`, whether it was stopped by hand
+  or by an earlier run of the cutover that was killed before it journalled
+  `stopped`. So are PAUSED, UNASSIGNED, FAILED, RESTARTING, a task that is
+  not RUNNING, and gone. None of them can be checked for a restart: a paused
   connector's walsender was never compared, and a stopped one has none
   (round 9 on #3591: a manual stop and a pause each lost a row on a real
-  Debezium). `--stop-connector` is therefore needed to finish a cutover; a
-  slot with no walsender when `Prepare` records it is refused at `Continue`;
+  Debezium; round 10: so did a manual stop after a killed run, below).
+  `debezium.stopRequested` is still journalled after the check and before
+  `PUT /stop`, but only to word that refusal ("an earlier run of this
+  cutover asked it to stop"); it is not proof. The run that returns
+  `connector_unchecked` has stopped nothing. Its suggestion is the recovery,
+  with the names filled in: resume the connector if it is STOPPED or PAUSED
+  and wait for its task, reset the cutover (drop Conduit's slot and
+  publication, archive the journal: "Reset before the stop" in the runbook),
+  and run `--cutover --stop-connector` again, which starts from `Prepare`
+  with a new C. Debezium resumes from its committed offset and delivers again
+  what followed it, so the recovery adds only at-least-once duplicates
+  (`recoverUnchecked` in the `cutover_dbz` suite runs it on the real stack
+  and checks it). It cannot bring back rows that Debezium itself skipped
+  while someone ran it with another config: those were never in Kafka, with
+  or without a cutover. `--stop-connector` is therefore needed to finish a
+  cutover; a slot with no walsender when `Prepare` records it is refused at
+  `Continue`;
 
 - the publication still holds the journalled tables (`CheckCapturedTables`);
 - its identity is still the recorded one. On PG 16.16 the identity changes
@@ -372,16 +390,53 @@ What remains after the last check:
   is superseded by this refusal (#3591, round 8).
 - The walsender is compared by pid. A restarted task that gets the same pid
   as the recorded walsender (the OS reused it within the cutover) is not seen.
-- A config changed and changed back between the check before the stop and the
-  stop request leaves the config equal and is not seen after the stop, when no
-  walsender is left to compare. Both restarts would have to fit in one REST
-  round trip.
-- A run killed after `stopRequested` is journalled and before `PUT /stop` is
-  sent leaves the connector RUNNING, and the re-run checks it again. If,
-  before that re-run, someone changes the config, changes it back and stops
-  the connector by hand, the re-run finds it STOPPED with `stopRequested` set
-  and takes the stop as its own. That needs a kill inside one journal write
-  and a REST request, then three operator actions.
+- **Accepted residual, for DeVaris: a config changed and changed back just
+  before `PUT /stop`.** The check before the stop reads the connector's
+  status, then the walsender of Debezium's slot, then the live config, the
+  publication and the tables; then come the lock check, the journal write
+  (with fsync) and `PUT /stop`. A task restart that has replaced the
+  walsender before the walsender read is caught by the pid, and a single
+  change that is not changed back is caught by the config compare after the
+  stop. What is not caught: a change **and** a change back whose first task
+  restart replaces the walsender only after the walsender read, and whose
+  second restart has put the saved config back before the stop takes effect.
+  The config then compares equal, and once the connector is stopped no
+  walsender is left to compare. Measured on the test stack (PG 16, Kafka
+  Connect 4.0.0, Debezium 3.2.4.Final): from the start of the check to
+  `PUT /stop` returning took 35 to 42 ms (5 runs), and a change and change
+  back, each waited until the new task streamed the slot, took 1.10 to
+  1.29 s (3 runs). So a change and change back issued within about one
+  second before `PUT /stop`, with that timing, is accepted. This is not
+  closed, and the cutover claims nothing beyond it.
+- **Accepted residual, for DeVaris: the same, during this run's own stop
+  wait.** Between `PUT /stop` and the poll that sees the connector STOPPED
+  with no task (every `Poll`, 200 ms by default), a resume, a change and
+  change back, and a stop by hand would all have to complete before the
+  connector reports STOPPED. The config compare after the stop catches any
+  change that is not changed back.
+- **Closed by refusal (round 10 on #3591): a run killed after
+  `stopRequested` is journalled and before `PUT /stop`.** The connector is
+  left RUNNING; the re-run checks it again, pid included. If, before that
+  re-run, someone changes the config, changes it back and stops the
+  connector by hand, the re-run finds it STOPPED. It used to take that stop
+  as its own because `stopRequested` was set; on Debezium 3.2.4.Final the
+  marker row after C and before Lc was then in neither Kafka nor Conduit's
+  slot, and `Continue` returned nil. It is now refused with
+  `connector_unchecked` (`TestContinue_KilledAfterStopRequested_ThenChangedAndStoppedByHand_Refused`).
+- **Closed by refusal (round 10 on #3591): a run killed after its own
+  `PUT /stop`, before `stopped` is journalled.** This window is open for the
+  whole stop wait plus however long the killed CLI stays down, not one REST
+  request. If, before the re-run, someone resumes the connector, changes the
+  config and changes it back, and stops it by hand, the resume starts a new
+  task with a new walsender that nothing compares afterwards. The re-run used
+  to take the STOPPED connector as the cutover's own stop and returned nil,
+  with the marker row lost the same way. It is now refused with
+  `connector_unchecked`
+  (`TestContinue_KilledAfterItsOwnStop_ThenResumedChangedAndStoppedByHand_Refused`).
+  The cost is availability only: every kill between `PUT /stop` and the
+  `stopped` write needs the recovery above, even when nobody touched the
+  connector (`TestContinue_KillMinus9_AtRandomInstants` accepts the refusal
+  for exactly those kills, then runs the recovery to completion).
 - A change made after Debezium's walsender has exited cannot change what
   Debezium captured, but the check cannot tell it from one made just before
   the exit. It is refused too: fail closed.
@@ -637,12 +692,14 @@ The re-run reads the R7 snapshot from the newest archive (#341 S9):
 | pipeline deleted after it ran, no snapshot | — | `slot_advanced` |
 
 **Finishing `stopping`.** A re-run of `--cutover` that finds the journal at
-`stopping` finishes the observation first. If Debezium is exactly `STOPPED`,
-or 404 after the delete the journal records (`debezium.stopMethod: delete`),
-it reads O, F_stop and R_stop and journals `stopped`; a missing Debezium slot
-is `identity_mismatch`. If Debezium is RUNNING, the stop did not take effect
-or is still pending (Kafka Connect's stop is asynchronous), and the re-run
-issues the stop again and waits for STOPPED.
+`stopping` never finishes a stop an earlier run began (superseded, round 10
+on #3591). If Debezium is RUNNING with every task RUNNING, the earlier run
+was killed before its stop took effect: the re-run runs the check before the
+stop again, pid included, stops the connector itself and observes it. If
+Debezium is STOPPED, gone, or in any other state, it is refused with
+`connector_unchecked`, and the recovery is the one that refusal names
+(resume, reset before the stop, `--cutover` again). The `delete` stop method
+is refused (`stop_unsupported`).
 
 **Re-run rules for `--cutover` (step-aware),** where F_c is Conduit's slot's
 `confirmed_flush_lsn`:
@@ -891,7 +948,12 @@ because step 5 may re-create the connector from it. Keep the journal at mode
 Debezium's or Conduit's slot while going back.
 
 **Reset before the stop** (the check reports the journal at step 6 or
-earlier: Debezium was never stopped, and no pipeline exists yet):
+earlier: Debezium was never stopped, and no pipeline exists yet). It is also
+the reset after `connector_unchecked` at `stopping`, once the connector has
+been resumed and its task streams Debezium's slot: no pipeline exists and
+nothing was imported, so `--check-rollback` must return `ready_to_drop` for
+a journal at `stopping` with no `stopped` observation and the connector
+RUNNING (#3591, round 10):
 
 1. Run `conduit migrate kafka-connect --check-rollback --pipeline <name>
    --journal-dir <dir>`. It must return `ready_to_drop`.
