@@ -245,6 +245,13 @@ func contractCorpus() []contractCase {
 			migrated: false,
 		},
 		{
+			name:     "not yet migrated: pipeline.ErrInvalidDLQConfig",
+			fn:       PipelineError,
+			err:      cerrors.Errorf("DLQ plugin must be provided: %w", pipeline.ErrInvalidDLQConfig),
+			wantCode: codes.InvalidArgument,
+			migrated: false,
+		},
+		{
 			name:     "not yet migrated: connector.ValidationError",
 			fn:       ConnectorError,
 			err:      &conn_plugin.ValidationError{Err: cerrors.New("bad config")},

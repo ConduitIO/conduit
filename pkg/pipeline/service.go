@@ -218,16 +218,16 @@ func (s *Service) UpdateDLQ(ctx context.Context, pipelineID string, cfg DLQ) (*I
 	}
 
 	if cfg.Plugin == "" {
-		return nil, cerrors.New("DLQ plugin must be provided")
+		return nil, cerrors.Errorf("DLQ plugin must be provided: %w", ErrInvalidDLQConfig)
 	}
 	if cfg.WindowSize < 0 {
-		return nil, cerrors.New("DLQ window size must be non-negative")
+		return nil, cerrors.Errorf("DLQ window size must be non-negative: %w", ErrInvalidDLQConfig)
 	}
 	if cfg.WindowNackThreshold < 0 {
-		return nil, cerrors.New("DLQ window nack threshold must be non-negative")
+		return nil, cerrors.Errorf("DLQ window nack threshold must be non-negative: %w", ErrInvalidDLQConfig)
 	}
 	if cfg.WindowSize > 0 && cfg.WindowSize <= cfg.WindowNackThreshold {
-		return nil, cerrors.New("DLQ window nack threshold must be lower than window size")
+		return nil, cerrors.Errorf("DLQ window nack threshold must be lower than window size: %w", ErrInvalidDLQConfig)
 	}
 
 	pl.DLQ = cfg
