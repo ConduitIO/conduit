@@ -30,7 +30,7 @@ The proof needs Debezium configured not to skip records: `errors.tolerance=none`
 `event.processing.failure.handling.mode=fail`, both the defaults, and a producer that reports a record as sent only
 once Kafka has it (`acks=all`, Kafka Connect's default). The cutover refuses a connector-level setting that breaks
 this at preflight, at the pass and after the stop. A worker-level `producer.acks` cannot be read over Kafka Connect
-REST; how to close that is Decision 5.
+REST, so the cutover requires the connector override `producer.override.acks=all` (Decision 5, decided: (a)).
 
 Measured on PG 16.16, Kafka 4.0.0 and Debezium 3.2.4.Final, at about 9 commits/s: 16 to 21 duplicates with a 1 s
 offset flush interval, and 386 to 488 with Kafka's default of 60 s. The window is the offset flush interval plus the
@@ -103,7 +103,7 @@ the offset moves whether or not the broker kept it. The review of 14aa40ae repro
 | `errors.tolerance` other than `none` (the default) | a failed produce, conversion or SMT is acked and skipped; the wait passes over it | `migrate.kafka_connect.failure_skips_records` (new) |
 | `event.processing.failure.handling.mode` other than `fail` (the default), and its legacy name `event.deserialization.failure.handling.mode` | Debezium skips the event and advances the offset | `migrate.kafka_connect.failure_skips_records` |
 | `producer.override.acks` other than `all` or `-1` (`0`, `1`) | the producer reports a record sent before Kafka has it durably, so the offset moves past a record the broker may not have; reproduced for `0` in the review of 14aa40ae | `migrate.kafka_connect.failure_skips_records` |
-| no `producer.override.acks` in the connector config | the worker's `producer.acks` applies, and Kafka Connect REST does not expose it; see "Producer settings" below and Decision 5 | `failure_skips_records` until Decision 5 is made (proposed: require the override) |
+| no `producer.override.acks` in the connector config | the worker's `producer.acks` applies, and Kafka Connect REST does not expose it; see "Producer settings" below and Decision 5 | `failure_skips_records` (Decision 5 (a): the override is required) |
 | `flush.lsn.source=false`, `lsn.flush.mode=manual` or `connector_and_driver` | Debezium's slot never moves (or moves on keepalives), so the second leg never passes or proves nothing; refused with a name instead of a `cutover_timeout` whose fix would be "wait longer" | `lsn_flush_mode_unsupported` (parent doc, row 3) |
 | `--emit-cutover-marker` with the marker prefix excluded and `heartbeat.interval.ms=0`, or with `decoderbufs` | markers cannot end the wait | `cutover_marker_unsupported` |
 
@@ -129,16 +129,18 @@ with `errors.tolerance=none`, a producer setting can lose a record silently only
 | `acks=1` | success once the leader has it; lost if the leader fails before a follower copies it (not run) | refuse: it does not prove durability |
 | `retries=0`, any `max.in.flight.requests.per.connection` | a retriable error reaches the callback as an error, the task fails, the offset stays behind the record; with more than one in flight, a later record can be written while the failed one is not, but `SubmittedRecords` commits only the acked prefix | allowed: fails closed |
 | `delivery.timeout.ms` or `request.timeout.ms` lowered | an expired batch is an error in the callback; the task fails | allowed: fails closed |
-| `max.block.ms` lowered | `send` throws `TimeoutException`, a `KafkaException`; the task fails | allowed: fails closed |
+| `max.block.ms` lowered | `KafkaProducer.doSend` catches the `TimeoutException` (an `ApiException`) and passes it to the send callback (4.0.0, L1029-1035), so it is an error in the callback and the task fails; a retriable exception thrown synchronously from `send` would be retried by `sendRecords`, not skipped | allowed: fails closed |
 | `enable.idempotence=false` with `retries` > 0 (Kafka Connect's own default is `false`) | a retried batch can be written twice; with more than one in flight, a retry can be reordered behind a later batch | allowed: duplicates and pre-existing reordering in Debezium's topic, not loss. Reordering is Debezium's own behaviour before the cutover; the cutover does not change it |
 | `transactional.id`, `exactly.once.source.support` | the exactly-once source path; its offsets are committed in the producer transaction | allowed; not in the measured premises, so the harness runs one case with it |
 
 A worker-level `producer.acks=0` or `1` is the same loss as the override, and Kafka Connect REST cannot show it: `GET
 /connectors/<n>/config` returns only the connector's own keys, and there is no endpoint for the worker config (the
 reason the offset flush interval is documented rather than enforced, (g)). That premise is stated here and is
-Decision 5. Broker and topic durability (`min.insync.replicas=1`, `unclean.leader.election.enable=true`) make
-`acks=all` as weak as `acks=1`; they are readable with the Kafka admin API but not through Connect REST, and they fall
-under the same decision.
+Decision 5. Broker and topic durability (`min.insync.replicas=1`, replication factor 1,
+`unclean.leader.election.enable=true`) make `acks=all` as weak as `acks=1`. On a 4.0.0 broker a topic with
+`min.insync.replicas=2` and replication factor 1 accepted `acks=all` writes, so the effective minimum ISR is capped at
+the replication factor (review of 325d2825). These settings are readable with the Kafka admin API but not through
+Connect REST; under Decision 5 (a) they stay a stated premise about the operator's Kafka.
 
 **A setting changed and reverted before the pass** is closed at the pass. While such a setting was in place, Debezium
 could have skipped rows committed before C, and those rows would be in neither stream. The rows that matter are the
@@ -265,7 +267,7 @@ reports the range and the rule, and never filters or flags records itself (see A
 | `--without-import` | fallback after `identity_mismatch` | removed: it is the only mode |
 | `identity_ahead` (F_stop > Lc) | warning; rollback waits for Conduit to pass F_stop | gone: nothing is skipped, so there is no F_stop to pass |
 | Rollback to Debezium | needs Conduit's durable progress ≥ F_stop (R5) | stop Conduit, resume Debezium; it re-delivers from O (duplicates only) |
-| Accepted residuals for DeVaris | two (a change-and-back before the PUT; a sequence between two polls) | none for loss; the duplicate window is the accepted cost; the worker-level `producer.acks` is open as Decision 5, refused meanwhile |
+| Accepted residuals for DeVaris | two (a change-and-back before the PUT; a sequence between two polls) | none for loss; the duplicate window is the accepted cost; the worker-level `producer.acks` is closed by Decision 5 (a): the connector override is required; broker-side durability stays a stated premise |
 
 ## Premises, verified on a real stack
 
@@ -597,7 +599,7 @@ not new with the overlap:
 | Producer, converter or SMT failure under `errors.tolerance=all` (reproduced in the review of def34727) | the record is skipped and the offset passes it; a pre-C row is in neither stream | prevented: `failure_skips_records` at preflight and in the scope check | set `errors.tolerance=none` |
 | Debezium `event.processing.failure.handling.mode=warn\|skip` (reasoned, not run) | the event is skipped and the offset advances | prevented: `failure_skips_records` at preflight and in the scope check | set `fail` |
 | `producer.override.acks=0` or `1` (reproduced for `0` in the review of 14aa40ae, with `errors.tolerance=none`) | the producer reports a record sent that the broker dropped or may lose; the offset passes it; a pre-C row is in neither stream, nothing logged | prevented: `failure_skips_records` at preflight, at the pass and in the scope check | set `producer.override.acks=all` |
-| Worker-level `producer.acks=0` or `1`, no connector override | same as above | not visible over Connect REST; meanwhile a connector without `producer.override.acks=all` is refused with `failure_skips_records` (Decision 5) | add the override, or as Decision 5 settles |
+| Worker-level `producer.acks=0` or `1`, no connector override | same as above | not visible over Connect REST, so a connector without `producer.override.acks=all` is refused with `failure_skips_records` (Decision 5 (a)) | add `producer.override.acks=all` |
 | A skipping setting (any of the above) changed and reverted between Prepare and the pass | pre-C rows skipped in that interval are in neither stream | at the pass: config equal to Prepare's and the walsender identity `(pid, backend_start)` unchanged across both reads at Prepare and both at the pass, otherwise `connector_changed` | start over |
 | Debezium's slot has no active walsender at Prepare or at the pass (task FAILED, PAUSED or restarting) | no identity to compare | `connector_not_streaming` | resume Debezium and re-run |
 | `flush.lsn.source=false` or a non-default `lsn.flush.mode` | the second leg never passes or proves nothing | `lsn_flush_mode_unsupported` at preflight | use the default |
@@ -768,12 +770,13 @@ The main uncertainties:
    config, not the worker's (no endpoint returns worker `producer.*`), so the CLI cannot see `producer.acks=0` or `1`
    set in the worker properties, and the wait would pass over a dropped record exactly as in premise (b). A sentence
    telling the operator to check is not a resolution. Options:
-   - **(a) Require `producer.override.acks=all` in the connector config** (proposed, cheapest). The connector
+   - **(a) Require `producer.override.acks=all` in the connector config** (chosen, cheapest). The connector
      override is applied after the worker's settings, so it wins, and REST shows it. A connector without it is
      refused with `failure_skips_records`; the fix text gives the exact `PUT /connectors/<n>/config` change. A
-     worker whose `connector.client.config.override.policy` is `None` rejects the key at config validation, and that
-     is also a refusal, with the policy named. Cost: the operator changes Debezium's config before the cutover, which
-     restarts the task (harmless before Prepare) and is a change they must keep or revert after. Covers the producer
+     worker whose `connector.client.config.override.policy` does not allow `acks` (`None`, and `Principal`, which
+     allows only `sasl.jaas.config`, `sasl.mechanism` and `security.protocol`) rejects the key at config validation,
+     and that is also a refusal, with the policy named. Cost: the operator changes Debezium's config before the
+     cutover, which restarts the task (harmless before Prepare) and is a change they must keep or revert after. Covers the producer
      only, not broker durability.
    - **(b) A required acknowledgement flag**, for example `--worker-producer-acks-all`, naming the worker setting;
      refused without it unless the connector has the override from (a). Cheapest to build, changes nothing on
@@ -784,14 +787,17 @@ The main uncertainties:
      degrades to (a) or (b).
    - **(d) End-to-end Kafka read-back.** Emit a marker (or use the last pre-C record), and before accepting the pass
      consume Debezium's topics up to the offset's position to confirm the pre-C records are there. Checks the outcome
-     rather than a setting, and also covers `min.insync.replicas=1` and unclean leader election. Costs a Kafka client,
-     credentials and topic ACLs in the CLI, and with `acks=0` a missing record is only detectable if the CLI knows what
+     rather than a setting, and also covers `min.insync.replicas=1`, replication factor 1 and unclean leader
+     election. Costs a Kafka client, credentials and topic ACLs in the CLI, and with `acks=0` a missing record is only detectable if the CLI knows what
      it should find, which means enumerating pre-C commits: close to Alternative 2's "the cutover becomes a Kafka
      consumer". Largest build, roughly 1.5 to 2 agent-days more on row 5a.
 
-   The proposal is (a), with (b) as an escape for workers that forbid overrides. The broker-side durability settings
-   stay out unless (d) is chosen. This is DeVaris's decision; until it is made, the cutover refuses any connector
-   without the override, which is (a).
+   **Decided (DeVaris, 2026-12-05): (a).** The cutover requires `producer.override.acks=all` (or `-1`) in the
+   connector config and refuses any connector without it with `failure_skips_records`. There is no escape for workers
+   whose override policy rejects `acks`: (b) is not adopted, because a wrong answer loses rows silently, so such a
+   worker is refused with the policy named. Broker-side durability (`min.insync.replicas`, replication factor,
+   unclean leader election) stays a stated premise about the operator's Kafka; (d) is the only check for it and can
+   follow later as its own change.
 
 ## Related
 
