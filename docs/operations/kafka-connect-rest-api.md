@@ -4,9 +4,8 @@ Conduit can serve the part of the Kafka Connect REST API that the Kafka Connect 
 call, so those tools keep working when the runtime behind them is Conduit. The design is
 [`20261203-kafka-connect-rest-api-compatibility.md`](../design-documents/20261203-kafka-connect-rest-api-compatibility.md).
 
-This page covers what is served in this release and what to do when a call is refused. It grows with each part of
-the feature; the endpoints for creating, changing, pausing, restarting and deleting connectors are listed under
-_Not served yet_ until they ship.
+This page covers what is served in this release and what to do when a call is refused. The endpoints Conduit does
+not serve are listed under _Not served_.
 
 Strimzi `KafkaConnector` resources are **not** supported yet. Strimzi reconciles a `KafkaConnector` only against a
 `KafkaConnect` cluster it deploys itself, which needs a container image that is a later part of this feature.
@@ -138,6 +137,8 @@ soft-deleted pipeline is still a pipeline: a Postgres source keeps its replicati
 `conduit_kcrest_soft_deleted_connectors` and `GET /conduit/connectors?state=deleted`. A soft-deleted connector is
 never reaped automatically, and retained offsets never expire, so nothing starts fresh on its own at any age.
 
+## Not served
+
 These exist in Kafka Connect and are deliberately deferred. They answer `501` with `kc.rest.not_implemented`:
 
 - `GET`, `PATCH` and `DELETE /connectors/{name}/offsets`
@@ -265,7 +266,7 @@ Kubernetes, bind to the pod address and restrict the Service with a NetworkPolic
 
 **Symptom.** A tool's call returns `501` with `conduit_code: kc.rest.not_implemented`.
 
-**Diagnosis.** The endpoint exists in Kafka Connect and is not served by this version (see _Not served yet_).
+**Diagnosis.** The endpoint exists in Kafka Connect and is not served by this version (see _Not served_).
 
 **Remediation.** Use the Conduit API or CLI for that operation. If the tool cannot work without the endpoint, it
 is not supported against Conduit yet; the response names the path.

@@ -70,8 +70,8 @@ Requirements checked when the pipeline starts (the codes are in the runbook abov
 - the source is the built-in Postgres connector (a standalone one is refused: records would cross the plugin
   protocol and lose int64 and bytes fidelity), and so are all processors before the encoder;
 - `debezium.encode` is the last processor on the path to the destination and has no `condition`;
-- the destination declares it reads message plans (the Kafka destination does, from the release that adds
-  `conduit.capability.messages.version`);
+- the destination declares it reads message plans (the Kafka destination does, from connector v0.20.0, which
+  `go.mod` pins, through `conduit.capability.messages.version`);
 - the dead-letter queue halts on the first failed record (`window-size: 1`, `window-nack-threshold: 0`, the
   default).
 
@@ -134,8 +134,8 @@ subject configuration; the registry's compatibility rules apply as for Debezium.
 | Piece | State |
 | --- | --- |
 | `debezium.encode`: JSON and Avro, tombstones, primary-key changes, context headers, `op: m` events | built, byte-checked against real Debezium |
-| Postgres source CDC records, composite keys, schema-qualified topics | built (`conduit-connector-postgres#499`), not yet released |
-| Kafka destination message plans | built (`conduit-connector-kafka#361`), not yet released |
+| Postgres source CDC records, composite keys, schema-qualified topics | built (`conduit-connector-postgres#499`), released in connector v0.25.0; the built-in Postgres connector is still v0.24.1, which lacks it |
+| Kafka destination message plans | built (`conduit-connector-kafka#361`), released in connector v0.20.0, the built-in version |
 | Start-time placement checks | built |
 | Snapshot (`op: r`) in Debezium mode (planned 6c) | **not built**: use `snapshotMode: never` or resume from an imported Debezium offset |
 | Logical decoding messages from the source (planned 6b) | **not built; the source fails closed**: it fails with `debezium.logical_message_unsupported` on the first message and the pipeline retries in `Recovering`, unless `debezium.skipLogicalMessages` is on, which skips and loses them (below) |
@@ -275,10 +275,11 @@ The design lists the full set (D1 to D19) with each comparison rule.
   Registry, compared with the goldens by `goldendiff -stream-only`. It compares the streaming events; snapshot
   reads, the transaction topic and logical messages are dropped from the expected side and reported. All ten
   version and converter combinations reproduced the goldens when it was introduced, with a Conduit binary built
-  with `go mod edit -replace` onto the unreleased branches of `conduit-connector-postgres#499` and
-  `conduit-connector-kafka#361`, not the connector versions pinned in `go.mod`, which lack the feature. The
-  commit SHAs of that run were not recorded. The branch heads on 2026-12-04 were `7ba2bc53` (postgres#499) and
-  `222b97f2` (kafka#361); to reproduce, build with those and run `tests/debezium/diff.sh`. Once both connectors
-  are released and `go.mod` is bumped, the `debezium-diff.yml` workflow runs this on the pinned versions.
+  with `go mod edit -replace` onto what were then the unreleased branches of `conduit-connector-postgres#499` and
+  `conduit-connector-kafka#361`. The commit SHAs of that run were not recorded. The branch heads on 2026-12-04 were
+  `7ba2bc53` (postgres#499) and `222b97f2` (kafka#361); to reproduce, build with those and run
+  `tests/debezium/diff.sh`. The Kafka change is in the pinned connector v0.20.0; the Postgres change is in connector
+  v0.25.0, which `go.mod` does not pin yet. Once it does, the `debezium-diff.yml` workflow runs this on the pinned
+  versions.
 - `.github/workflows/debezium-golden.yml`: re-captures the goldens from the pinned Debezium images weekly and
   fails if they stop reproducing.
