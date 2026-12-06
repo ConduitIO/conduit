@@ -650,13 +650,16 @@ func TestInvariant1_WithSDKBatching_AckOnlyAfterDestinationAck(t *testing.T) {
 }
 
 // Invariant 7, the half the engines leave open: a graceful stop while the
-// destination withholds acks never completes on either engine (v1's Stop returns
-// and the run does not end; v2's Stop blocks). #2990 tracks it. The assertion is
-// what must hold when it is fixed: Stop and Wait finish within a bound, with the
-// run ending in a coded error or a clean stop, and nothing acked that was not
-// acked downstream.
-func TestInvariant7_GracefulStopWithWithheldAcksIsBounded(t *testing.T) {
-	t.Skip("an engine-level Stop(ctx) is bounded by its caller; the process exit is bounded by Service.Shutdown (docs/design-documents/20261202-archv2-withheld-acks-and-bounded-shutdown.md): #2990")
+// destination withholds acks does not complete on either engine (v1's Stop
+// returns and the run does not end; v2's Stop blocks), so the bound belongs to
+// the caller. The process-exit caller is Service.Shutdown on v2
+// (pkg/lifecycle-poc: TestService_Shutdown_WedgedDestination_IsBoundedAndForced
+// drives it, and tests/chaos TestSIGTERM_DestinationWithholdingAcks_ExitsWithinBound
+// drives the real binary); this is the engine-level half it relies on, on both
+// engines. The caller gives the graceful stop a budget, then cancels the run
+// (Shutdown's forced stop): the run must then end within a bound, and nothing
+// may have been acked upstream, so the held records replay (invariants 1, 3).
+func TestInvariant7_GracefulStopWithWithheldAcks_CallerBoundedByCancel(t *testing.T) {
 	eachEngine(t, func(t *testing.T, eng engines.Engine) {
 		is := is.New(t)
 		ctx := testCtx(t)
@@ -670,12 +673,29 @@ func TestInvariant7_GracefulStopWithWithheldAcksIsBounded(t *testing.T) {
 		})
 		is.NoErr(dst.WaitWritten(ctx, 1))
 
-		bound, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		_ = run.Stop(bound)
-		is.NoErr(bound.Err()) // Stop returned inside the bound
-		_ = run.Wait(bound)
-		is.NoErr(bound.Err()) // and so did the run
-		is.Equal(src.AckedCount(), 0)
+		// The graceful stop is asked for and does not finish.
+		stopBound, cancelStop := context.WithTimeout(ctx, 500*time.Millisecond)
+		defer cancelStop()
+		stopDone := make(chan struct{})
+		go func() {
+			defer close(stopDone)
+			_ = run.Stop(stopBound)
+		}()
+		waitBound, cancelWait := context.WithTimeout(ctx, 300*time.Millisecond)
+		defer cancelWait()
+		is.True(run.Wait(waitBound) != nil) // the graceful stop did not end the run on its own
+
+		// The forced stop: cancel the run. It must end within the bound.
+		run.Kill()
+		endBound, cancelEnd := context.WithTimeout(ctx, 5*time.Second)
+		defer cancelEnd()
+		_ = run.Wait(endBound)
+		is.NoErr(endBound.Err()) // the run ended after the cancel
+		select {
+		case <-stopDone:
+		case <-endBound.Done():
+			t.Fatal("Stop stayed parked after the run was cancelled")
+		}
+		is.Equal(src.AckedCount(), 0) // invariant 1: nothing acked that was not acked downstream
 	})
 }

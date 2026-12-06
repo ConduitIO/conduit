@@ -124,6 +124,12 @@ type Service struct {
 	// production: only this package's tests set it.
 	testWaitPipelineLookedUp func(live bool)
 
+	// testGracefulStopReturned, if set, is called by Shutdown's graceful-stop
+	// goroutine right after its StopAll returns. It lets a test hold that
+	// goroutine open to show whether Shutdown joins it (#3492). Nil in
+	// production: only this package's tests set it.
+	testGracefulStopReturned func()
+
 	// testWorkersReleased, if set, is called synchronously from runPipeline
 	// immediately after this run's worker goroutines are released (i.e.
 	// right after close(registered)) — the earliest instant a worker could

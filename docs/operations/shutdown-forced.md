@@ -1,0 +1,37 @@
+# Forced stop at shutdown (`lifecycle_v2.shutdown_forced`)
+
+`conduit run --preview.pipeline-arch-v2` exits with status 1 and prints `code: lifecycle_v2.shutdown_forced` after a
+SIGTERM or SIGINT when the pipelines did not drain inside the shutdown budget (#3492). A clean drain exits 0.
+
+Nothing is lost. A forced stop acks nothing: records the destination had not acknowledged stay unacknowledged at the
+source and are delivered again on the next start, the same as after `kill -9`. Expect duplicates at the destination for
+those records.
+
+## Symptom
+
+- Exit status 1 after SIGTERM, with this on stderr:
+
+  ```text
+  error: conduit runtime error: pipelines did not drain gracefully within the shutdown budget and were stopped forcefully; ...
+  code: lifecycle_v2.shutdown_forced
+  ```
+
+- The log has `waiting for pipelines to stop running (time left: ...)` lines, then
+  `pipelines did not drain gracefully, they were stopped forcefully`.
+- Exit comes 25 s after the signal (the forced stop starts in the last sixth of the 30 s budget), or at 30 s when
+  something had not stopped even then (the message says so).
+
+## Diagnosis
+
+1. Which destination was still writing when the signal arrived? A destination that buffers and acks only on a flush the
+   engine cannot request, or a write stuck on the network, holds the graceful stop until the forced one.
+2. Is the drain simply longer than 25 s (a large batch, a slow destination)? Then a healthy pipeline is cut short on
+   every stop.
+
+## Remediation
+
+- Unblock or fix the destination (a stuck write, a flush that never comes). Set `sdk.batch.delay` on destinations that
+  buffer so the buffer flushes by time.
+- If the drain is healthy but long, reduce the work in flight (smaller batches or `sdk.batch.size`), or give the
+  supervisor a stop timeout above 30 s so it does not SIGKILL a drain that would finish.
+- Supervisors: treat exit 1 here as "stopped, will redeliver", not as a crash loop trigger.
