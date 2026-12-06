@@ -335,7 +335,8 @@ the rest of the page is not read as promising them.
 - **Poison record, default settings.** A record the default DLQ refuses cycles the pipeline through `Recovering`
   until `pipelines.error-recovery.max-same-record-retries` is set; it is off by default
   ([#2997](https://github.com/ConduitIO/conduit/issues/2997)).
-- **A drain longer than 25 s (v2) or 30 s (v1)** is cut short and replays (Guarantee 4).
+- **A drain longer than the `shutdown.timeout` budget** is cut short and replays (Guarantee 4). On v2 the forced stop falls
+  at five sixths of the budget; on v1 the wait is the full budget. This holds at any setting.
 - **Integer refusal is not a coded per-record nack** on a v2 peer (Guarantee 6).
 - **Ordering by partition key**, tested separately from plain source order (see Guarantee 2).
 
