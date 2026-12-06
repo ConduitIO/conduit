@@ -295,6 +295,10 @@ type runnablePipeline struct {
 	// earlier would tear down a destination a still-running sibling worker
 	// is still writing to.
 	sink *funnel.Sink
+	// dlq is the pipeline's one DLQ, the same instance every worker holds.
+	// runPipeline takes its own hold on it (see there) so that it is closed
+	// after the shared sink, whose final flush can still nack into it (#3515).
+	dlq *funnel.DLQ
 
 	t *tomb.Tomb
 
@@ -1469,6 +1473,7 @@ func (s *Service) buildRunnablePipeline(
 		workers:   workers,
 		sourceIDs: sourceIDs,
 		sink:      sink,
+		dlq:       dlq,
 		// Seed a fresh backoff and attempt counter. Start carries these onto the
 		// next runnablePipeline across a recovery restart. Mirrors
 		// pkg/lifecycle.buildRunnablePipeline; the backoff parameters come from
@@ -1483,6 +1488,17 @@ func (s *Service) buildRunnablePipeline(
 	}
 	rp.setRecovery(recoverytrack.New())
 	return rp, nil
+}
+
+// releaseDLQ releases runPipeline's own hold on the DLQ (the one taken after
+// the shared sink was opened) and, as the last holder, closes the DLQ
+// connector. A close failure is joined into *errs, where it is classified like
+// a failure to close the shared sink: it is a teardown failure of the run, as
+// it was when the last worker's Close returned it.
+func (rp *runnablePipeline) releaseDLQ(ctx context.Context, errs *error) {
+	if err := rp.dlq.Close(ctx); err != nil {
+		*errs = cerrors.Join(*errs, cerrors.Errorf("failed to close DLQ: %w", err))
+	}
 }
 
 // setRecovery makes t the run's recovery tracker and points every worker at
@@ -1977,6 +1993,18 @@ func (s *Service) runPipeline(rp *runnablePipeline) error {
 		return cerrors.Errorf("failed to open shared sink: %w", err)
 	}
 
+	// Invariant 1/3/7 (#3515): the DLQ must outlive the shared sink. Closing
+	// the sink flushes whatever its destinations still buffer, and a nack from
+	// that last flush is routed to the DLQ; with the DLQ already closed (the
+	// last worker's Close used to close it) the nack failed closed and a clean
+	// stop could end Degraded. This hold is released in the cleanup goroutine
+	// only after the sink is closed (the workers' own holds are released by
+	// their Close, before that).
+	if err := rp.dlq.Open(ctx); err != nil {
+		_ = rp.sink.Close(context.Background())
+		return cerrors.Errorf("failed to open DLQ: %w", err)
+	}
+
 	// Open every worker. On a failure partway through, roll back every
 	// worker already opened (and the sink) before returning — mirrors
 	// funnel.Worker.Open's own all-or-nothing rollback.R behavior, just at
@@ -1988,6 +2016,11 @@ func (s *Service) runPipeline(rp *runnablePipeline) error {
 				_ = opened[j].Close(context.Background())
 			}
 			_ = rp.sink.Close(context.Background())
+			// Invariant 3/7 (#3515): release the run's DLQ hold on a failed
+			// start, or the DLQ connector and its plugin leak once per attempt.
+			var dlqErr error
+			// guard: lifecycle-poc-dlq-released-on-open-rollback tests=^TestStart_WorkerOpenFailure_ReleasesDLQ$
+			rp.releaseDLQ(context.Background(), &dlqErr)
 			return cerrors.Errorf("failed to open worker for source %s: %w", rp.sourceIDs[i], err)
 		}
 		opened = append(opened, w)
@@ -2171,6 +2204,12 @@ func (s *Service) runPipeline(rp *runnablePipeline) error {
 		// prevents (tearing it down while a sibling worker is still writing
 		// to it).
 		sinkCloseErr := rp.sink.Close(ctx)
+
+		// Invariant 1/3/7 (#3515): release the DLQ only now, after the sink's
+		// final flush has had its nacks routed. Every worker's own hold is
+		// already released, so this is the last one and closes the connector.
+		// guard: lifecycle-poc-dlq-closed-after-sink tests=^TestStop_DLQClosedAfterSharedSink$
+		rp.releaseDLQ(ctx, &sinkCloseErr)
 
 		// Wait for the initial StatusRunning write below to fully finish before
 		// this goroutine writes its own terminal status to the same
