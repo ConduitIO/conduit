@@ -94,6 +94,12 @@ func exclusionChain(alias string, names ...string) []string {
 		replaceKVs(alias, "transforms."+alias+".exclude", strings.Join(names, ",")))
 }
 
+// listed returns the names an exclude option holds once its comma separator is
+// applied: exclusionChain joins its names with a comma, so a name that holds
+// one is several names, each of which must be an identifier (#3634). A rename
+// has no list and is checked as drawn.
+func listed(name string) []string { return strings.Split(name, ",") }
+
 func renameChain(alias, from, to string) []string {
 	return chainWith("u,"+alias, unwrapKVs(),
 		replaceKVs(alias, "transforms."+alias+".renames", from+":"+to))
@@ -130,9 +136,11 @@ func TestReplaceField_HostileValuesAreInert(t *testing.T) {
 	if check(t, renameChain("y", "note", "remark"), "note", "remark") {
 		t.Fatal("benign rename refused")
 	}
+	// The draw rapid found (#3634): a comma inside a name is a list separator.
+	check(t, exclusionChain("x", "x,x"), listed("x,x")...)
 	for _, h := range hostile {
-		check(t, exclusionChain("x", h), h)
-		check(t, exclusionChain("x", "ok", h), h)
+		check(t, exclusionChain("x", h), listed(h)...)
+		check(t, exclusionChain("x", "ok", h), listed(h)...)
 		check(t, renameChain("y", h, "to"), h)
 		check(t, renameChain("y", "from", h), h)
 	}
@@ -146,7 +154,7 @@ func TestReplaceField_HostileValuesAreInert(t *testing.T) {
 		alphabet := []rune("`\\\"{}$%\n a1_.:,-xÿ")
 		name := rapid.StringOf(rapid.SampledFrom(alphabet)).Draw(rt, "name")
 		to := rapid.StringOf(rapid.SampledFrom(alphabet)).Draw(rt, "to")
-		check(rt, exclusionChain("x", name), name)
+		check(rt, exclusionChain("x", name), listed(name)...)
 		check(rt, renameChain("y", name, to), name, to)
 	})
 }
