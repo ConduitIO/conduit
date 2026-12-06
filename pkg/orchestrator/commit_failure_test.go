@@ -74,9 +74,9 @@ func (t *faultTxn) Commit() error {
 	return t.Transaction.Commit() //nolint:wrapcheck // test double
 }
 
-// forEachStore runs f against every store the orchestrator ships with: the
+// forEachFaultStore runs f against every store the orchestrator ships with: the
 // in-memory one and badger, the default on disk store.
-func forEachStore(t *testing.T, f func(t *testing.T, db *faultDB)) {
+func forEachFaultStore(t *testing.T, f func(t *testing.T, db *faultDB)) {
 	t.Helper()
 	t.Run("inmemory", func(t *testing.T) {
 		f(t, &faultDB{DB: &inmemory.DB{}})
@@ -180,7 +180,7 @@ func requireCommitFailed(t *testing.T, err, cause error) {
 }
 
 func TestConnectorOrchestrator_Update_CommitFailureKeepsConfig(t *testing.T) {
-	forEachStore(t, func(t *testing.T, db *faultDB) {
+	forEachFaultStore(t, func(t *testing.T, db *faultDB) {
 		is := is.New(t)
 		e := newCommitFailureEnv(t, db)
 		oldCfg := connector.Config{Name: "src", Settings: map[string]string{"k": "old"}}
@@ -215,8 +215,37 @@ func TestConnectorOrchestrator_Update_CommitFailureKeepsConfig(t *testing.T) {
 	})
 }
 
+// TestConnectorOrchestrator_Update_CommitFailureRestoresPlugin: an update that
+// changes the plugin and then fails to commit must put the old plugin back in
+// memory, not only the old config (#3643). Without the plugin in the rollback
+// the instance keeps naming a plugin the store never recorded.
+func TestConnectorOrchestrator_Update_CommitFailureRestoresPlugin(t *testing.T) {
+	forEachFaultStore(t, func(t *testing.T, db *faultDB) {
+		is := is.New(t)
+		e := newCommitFailureEnv(t, db)
+		oldCfg := connector.Config{Name: "src", Settings: map[string]string{"k": "old"}}
+		conn := e.addConnector(t, oldCfg)
+		is.Equal(conn.Plugin, "builtin:generator")
+
+		wantErr := cerrors.New("commit refused")
+		db.failNextCommits(wantErr)
+		_, err := e.orc.Connectors.Update(e.ctx, conn.ID, "builtin:file", connector.Config{Name: "src", Settings: map[string]string{"k": "new"}})
+		requireCommitFailed(t, err, wantErr)
+
+		got, err := e.conns.Get(e.ctx, conn.ID)
+		is.NoErr(err)
+		is.Equal(got.Plugin, "builtin:generator")
+		is.Equal(got.Config, oldCfg)
+
+		_, conns, _ := e.restarted(t)
+		stored, err := conns.Get(e.ctx, conn.ID)
+		is.NoErr(err)
+		is.Equal(stored.Plugin, "builtin:generator")
+	})
+}
+
 func TestProcessorOrchestrator_Update_CommitFailureKeepsConfig(t *testing.T) {
-	forEachStore(t, func(t *testing.T, db *faultDB) {
+	forEachFaultStore(t, func(t *testing.T, db *faultDB) {
 		is := is.New(t)
 		e := newCommitFailureEnv(t, db)
 		oldCfg := processor.Config{Settings: map[string]string{"k": "old"}, Workers: 1}
@@ -247,7 +276,7 @@ func TestProcessorOrchestrator_Update_CommitFailureKeepsConfig(t *testing.T) {
 }
 
 func TestConnectorOrchestrator_Create_CommitFailure(t *testing.T) {
-	forEachStore(t, func(t *testing.T, db *faultDB) {
+	forEachFaultStore(t, func(t *testing.T, db *faultDB) {
 		is := is.New(t)
 		e := newCommitFailureEnv(t, db)
 		existing := e.addConnector(t, connector.Config{Name: "existing"})
@@ -280,7 +309,7 @@ func TestConnectorOrchestrator_Create_CommitFailure(t *testing.T) {
 }
 
 func TestConnectorOrchestrator_Delete_CommitFailure(t *testing.T) {
-	forEachStore(t, func(t *testing.T, db *faultDB) {
+	forEachFaultStore(t, func(t *testing.T, db *faultDB) {
 		is := is.New(t)
 		e := newCommitFailureEnv(t, db)
 		first := e.addConnector(t, connector.Config{Name: "first"})
@@ -339,7 +368,7 @@ func processorParents(t *testing.T, e *commitFailureEnv, f func(t *testing.T, pa
 }
 
 func TestProcessorOrchestrator_Create_CommitFailure(t *testing.T) {
-	forEachStore(t, func(t *testing.T, db *faultDB) {
+	forEachFaultStore(t, func(t *testing.T, db *faultDB) {
 		e := newCommitFailureEnv(t, db)
 		processorParents(t, e, func(t *testing.T, parent processor.Parent, memIDs func() []string, storedIDs func(*testing.T) []string) {
 			is := is.New(t)
@@ -366,7 +395,7 @@ func TestProcessorOrchestrator_Create_CommitFailure(t *testing.T) {
 }
 
 func TestProcessorOrchestrator_Delete_CommitFailure(t *testing.T) {
-	forEachStore(t, func(t *testing.T, db *faultDB) {
+	forEachFaultStore(t, func(t *testing.T, db *faultDB) {
 		e := newCommitFailureEnv(t, db)
 		processorParents(t, e, func(t *testing.T, parent processor.Parent, memIDs func() []string, storedIDs func(*testing.T) []string) {
 			is := is.New(t)

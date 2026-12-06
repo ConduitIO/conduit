@@ -62,7 +62,7 @@ func TestConnectorOrchestrator_Create_Success(t *testing.T) {
 
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), pl.ID).
-		Return(pl, nil)
+		Return(pl, nil).MinTimes(1)
 	connPluginMock.EXPECT().
 		ValidateSourceConfig(
 			gomock.AssignableToTypeOf(ctxType),
@@ -99,7 +99,7 @@ func TestConnectorOrchestrator_Create_PipelineNotExist(t *testing.T) {
 	wantErr := pipeline.ErrInstanceNotFound
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), pipelineID).
-		Return(nil, wantErr)
+		Return(nil, wantErr).MinTimes(1)
 
 	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
 	got, err := orc.Connectors.Create(ctx, connector.TypeSource, "test-plugin", pipelineID, connector.Config{})
@@ -122,7 +122,7 @@ func TestConnectorOrchestrator_Create_PipelineRunning(t *testing.T) {
 
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), pl.ID).
-		Return(pl, nil)
+		Return(pl, nil).MinTimes(1)
 
 	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
 	got, err := orc.Connectors.Create(ctx, connector.TypeSource, "test-plugin", pl.ID, connector.Config{})
@@ -145,7 +145,7 @@ func TestConnectorOrchestrator_Create_PipelineProvisionByConfig(t *testing.T) {
 
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), pl.ID).
-		Return(pl, nil)
+		Return(pl, nil).MinTimes(1)
 
 	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
 	got, err := orc.Connectors.Create(ctx, connector.TypeSource, "test-plugin", pl.ID, connector.Config{})
@@ -171,7 +171,7 @@ func TestConnectorOrchestrator_Create_CreateConnectorError(t *testing.T) {
 	wantErr := cerrors.New("test error")
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), pl.ID).
-		Return(pl, nil)
+		Return(pl, nil).MinTimes(1)
 	connPluginMock.EXPECT().
 		ValidateSourceConfig(
 			gomock.AssignableToTypeOf(ctxType),
@@ -229,7 +229,7 @@ func TestConnectorOrchestrator_Create_AddConnectorError(t *testing.T) {
 	wantErr := cerrors.New("test error")
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), pl.ID).
-		Return(pl, nil)
+		Return(pl, nil).MinTimes(1)
 	connPluginMock.EXPECT().
 		ValidateSourceConfig(
 			gomock.AssignableToTypeOf(ctxType),
@@ -281,10 +281,10 @@ func TestConnectorOrchestrator_Delete_Success(t *testing.T) {
 
 	consMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), conn.ID).
-		Return(conn, nil)
+		Return(conn, nil).MinTimes(1)
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), pl.ID).
-		Return(pl, nil)
+		Return(pl, nil).MinTimes(1)
 	consMock.EXPECT().
 		Delete(gomock.AssignableToTypeOf(ctxType), conn.ID, connPluginMock).
 		Return(nil)
@@ -307,7 +307,7 @@ func TestConnectorOrchestrator_Delete_ConnectorNotExist(t *testing.T) {
 	wantErr := cerrors.New("connector doesn't exist")
 	consMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), id).
-		Return(nil, wantErr)
+		Return(nil, wantErr).MinTimes(1)
 
 	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
 	err := orc.Connectors.Delete(ctx, id)
@@ -334,10 +334,10 @@ func TestConnectorOrchestrator_Delete_PipelineRunning(t *testing.T) {
 
 	consMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), conn.ID).
-		Return(conn, nil)
+		Return(conn, nil).MinTimes(1)
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), pl.ID).
-		Return(pl, nil)
+		Return(pl, nil).MinTimes(1)
 
 	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
 	err := orc.Connectors.Delete(ctx, conn.ID)
@@ -369,7 +369,7 @@ func TestConnectorOrchestrator_Delete_ProcessorAttached(t *testing.T) {
 
 	consMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), conn.ID).
-		Return(conn, nil)
+		Return(conn, nil).MinTimes(1)
 
 	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
 	err := orc.Connectors.Delete(ctx, conn.ID)
@@ -397,10 +397,10 @@ func TestConnectorOrchestrator_Delete_Fail(t *testing.T) {
 
 	consMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), conn.ID).
-		Return(conn, nil)
+		Return(conn, nil).MinTimes(1)
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), pl.ID).
-		Return(pl, nil)
+		Return(pl, nil).MinTimes(1)
 	consMock.EXPECT().
 		Delete(gomock.AssignableToTypeOf(ctxType), conn.ID, connPluginMock).
 		Return(wantErr)
@@ -432,10 +432,10 @@ func TestConnectorOrchestrator_Delete_RemoveConnectorFailed(t *testing.T) {
 
 	consMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), conn.ID).
-		Return(conn, nil)
+		Return(conn, nil).MinTimes(1)
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), pl.ID).
-		Return(pl, nil)
+		Return(pl, nil).MinTimes(1)
 	consMock.EXPECT().
 		Delete(gomock.AssignableToTypeOf(ctxType), conn.ID, connPluginMock).
 		Return(nil)
@@ -489,10 +489,10 @@ func TestConnectorOrchestrator_Update_Success(t *testing.T) {
 
 	consMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), conn.ID).
-		Return(conn, nil)
+		Return(conn, nil).MinTimes(1)
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), pl.ID).
-		Return(pl, nil)
+		Return(pl, nil).MinTimes(1)
 	connPluginMock.EXPECT().
 		ValidateSourceConfig(gomock.Any(), conn.Plugin, newConfig.Settings).
 		Return(nil)
@@ -516,7 +516,7 @@ func TestConnectorOrchestrator_Update_ConnectorNotExist(t *testing.T) {
 	wantErr := cerrors.New("connector doesn't exist")
 	consMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), id).
-		Return(nil, wantErr)
+		Return(nil, wantErr).MinTimes(1)
 
 	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
 	got, err := orc.Connectors.Update(ctx, id, "test-plugin", connector.Config{})
@@ -544,10 +544,10 @@ func TestConnectorOrchestrator_Update_PipelineRunning(t *testing.T) {
 
 	consMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), conn.ID).
-		Return(conn, nil)
+		Return(conn, nil).MinTimes(1)
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), pl.ID).
-		Return(pl, nil)
+		Return(pl, nil).MinTimes(1)
 
 	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
 	got, err := orc.Connectors.Update(ctx, conn.ID, conn.Plugin, connector.Config{})
@@ -584,10 +584,10 @@ func TestConnectorOrchestrator_Update_Fail(t *testing.T) {
 
 	consMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), conn.ID).
-		Return(conn, nil)
+		Return(conn, nil).MinTimes(1)
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), pl.ID).
-		Return(pl, nil)
+		Return(pl, nil).MinTimes(1)
 	connPluginMock.EXPECT().
 		ValidateDestinationConfig(gomock.Any(), conn.Plugin, conn.Config.Settings).
 		Return(nil)
@@ -620,7 +620,7 @@ func TestConnectorOrchestrator_CreateUpdate_ValidateCollapsesDollarEscape(t *tes
 		cfg := connector.Config{Name: "c", Settings: map[string]string{"topic": stored}}
 		want := &connector.Instance{ID: uuid.NewString(), Type: connector.TypeDestination, Plugin: "p", PipelineID: pl.ID, Config: cfg}
 
-		plsMock.EXPECT().Get(gomock.AssignableToTypeOf(ctxType), pl.ID).Return(pl, nil)
+		plsMock.EXPECT().Get(gomock.AssignableToTypeOf(ctxType), pl.ID).Return(pl, nil).MinTimes(1)
 		connPluginMock.EXPECT().
 			ValidateDestinationConfig(gomock.AssignableToTypeOf(ctxType), "p", map[string]string{"topic": validated}).
 			Return(nil)
@@ -649,8 +649,8 @@ func TestConnectorOrchestrator_CreateUpdate_ValidateCollapsesDollarEscape(t *tes
 		}
 		newCfg := connector.Config{Name: "c", Settings: map[string]string{"topic": stored}}
 
-		consMock.EXPECT().Get(gomock.AssignableToTypeOf(ctxType), conn.ID).Return(conn, nil)
-		plsMock.EXPECT().Get(gomock.AssignableToTypeOf(ctxType), pl.ID).Return(pl, nil)
+		consMock.EXPECT().Get(gomock.AssignableToTypeOf(ctxType), conn.ID).Return(conn, nil).MinTimes(1)
+		plsMock.EXPECT().Get(gomock.AssignableToTypeOf(ctxType), pl.ID).Return(pl, nil).MinTimes(1)
 		connPluginMock.EXPECT().
 			ValidateDestinationConfig(gomock.Any(), "p", map[string]string{"topic": validated}).
 			Return(nil)

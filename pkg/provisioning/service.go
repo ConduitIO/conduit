@@ -25,6 +25,7 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/ctxutil"
 	"github.com/conduitio/conduit/pkg/foundation/log"
+	"github.com/conduitio/conduit/pkg/foundation/writelock"
 	"github.com/conduitio/conduit/pkg/pipeline"
 	"github.com/conduitio/conduit/pkg/provisioning/config"
 	"github.com/conduitio/conduit/pkg/provisioning/config/yaml"
@@ -44,6 +45,12 @@ type Service struct {
 	// pipelineLocks serializes ApplyPlan/ApplyPlanLive calls per pipeline ID
 	// — see lock.go's doc.
 	pipelineLocks *pipelineLocks
+
+	// writes is the per-pipeline write lock the orchestrator's config writes
+	// also take (#2992). ImportAPI and DeleteAPI write API-provisioned
+	// pipelines, connectors and processors, which the orchestrator writes too,
+	// so they must exclude each other. See WithWriteLocks.
+	writes *writelock.Locks
 
 	// allowPositionReset is the operator's list of pipeline IDs whose startup
 	// provisioning may delete a source's stored position (PositionResetFlag).
@@ -81,8 +88,24 @@ func NewService(
 	for _, opt := range opts {
 		opt(s)
 	}
+	if s.writes == nil {
+		s.writes = writelock.New()
+	}
 	return s
 }
+
+// WithWriteLocks sets the per-pipeline write locks ImportAPI and DeleteAPI take
+// (#2992). It must be the set the orchestrator was built with
+// (orchestrator.WithWriteLocks): two writers of one pipeline exclude each other
+// only through one shared set. Without it the service has a private set, which
+// is right only when nothing else writes API-provisioned pipelines.
+func WithWriteLocks(l *writelock.Locks) ServiceOption {
+	return func(s *Service) { s.writes = l }
+}
+
+// WriteLocks returns the per-pipeline write locks the service takes, so a test
+// can check that the orchestrator shares them.
+func (s *Service) WriteLocks() *writelock.Locks { return s.writes }
 
 // Init provision pipelines defined in pipelinePath directory. should initialize pipeline service
 // before calling this function, and all pipelines should be stopped.

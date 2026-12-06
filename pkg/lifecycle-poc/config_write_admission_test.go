@@ -263,7 +263,7 @@ func TestConfigWrite_ConnectorUpdate_StartRefusedInsideWindow(t *testing.T) {
 	is := is.New(t)
 	r := newConfigWriteRun(t)
 	conn := apiConnector(r.pl.ID)
-	r.cons.EXPECT().Get(gomock.Any(), conn.ID).Return(conn, nil)
+	r.cons.EXPECT().Get(gomock.Any(), conn.ID).Return(conn, nil).MinTimes(1)
 	r.cons.EXPECT().Update(gomock.Any(), conn.ID, conn.Plugin, gomock.Any()).
 		DoAndReturn(func(_ context.Context, _ string, _ string, _ connector.Config) (*connector.Instance, error) {
 			r.probe.fire()
@@ -281,7 +281,7 @@ func TestConfigWrite_ConnectorDelete_StartRefusedInsideWindow(t *testing.T) {
 	is := is.New(t)
 	r := newConfigWriteRun(t)
 	conn := apiConnector(r.pl.ID)
-	r.cons.EXPECT().Get(gomock.Any(), conn.ID).Return(conn, nil)
+	r.cons.EXPECT().Get(gomock.Any(), conn.ID).Return(conn, nil).MinTimes(1)
 	r.cons.EXPECT().Delete(gomock.Any(), conn.ID, gomock.Any()).
 		DoAndReturn(func(context.Context, string, connector.PluginDispenserFetcher) error {
 			r.probe.fire()
@@ -318,7 +318,7 @@ func TestConfigWrite_ProcessorUpdate_StartRefusedInsideWindow(t *testing.T) {
 	is := is.New(t)
 	r := newConfigWriteRun(t)
 	proc := apiProcessor(r.pl.ID)
-	r.procs.EXPECT().Get(gomock.Any(), proc.ID).Return(proc, nil)
+	r.procs.EXPECT().Get(gomock.Any(), proc.ID).Return(proc, nil).MinTimes(1)
 	r.procs.EXPECT().Update(gomock.Any(), proc.ID, proc.Plugin, gomock.Any()).
 		DoAndReturn(func(context.Context, string, string, processor.Config) (*processor.Instance, error) {
 			r.probe.fire()
@@ -336,7 +336,7 @@ func TestConfigWrite_ProcessorDelete_StartRefusedInsideWindow(t *testing.T) {
 	is := is.New(t)
 	r := newConfigWriteRun(t)
 	proc := apiProcessor(r.pl.ID)
-	r.procs.EXPECT().Get(gomock.Any(), proc.ID).Return(proc, nil)
+	r.procs.EXPECT().Get(gomock.Any(), proc.ID).Return(proc, nil).MinTimes(1)
 	r.procs.EXPECT().Delete(gomock.Any(), proc.ID).
 		DoAndReturn(func(context.Context, string) error {
 			r.probe.fire()

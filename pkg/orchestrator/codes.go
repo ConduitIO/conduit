@@ -15,7 +15,10 @@
 package orchestrator
 
 import (
+	"fmt"
+
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
+	"github.com/conduitio/conduit/pkg/foundation/writelock"
 	"github.com/conduitio/conduit/pkg/pipeline"
 	"google.golang.org/grpc/codes"
 )
@@ -40,6 +43,10 @@ var (
 	// or processor provisioned by a config file is mutated through the API
 	// instead of the config file.
 	CodeImmutableProvisionedByConfig = conduiterr.Register("orchestrator.immutable_provisioned_by_config", codes.FailedPrecondition)
+	// CodePipelineConfigBusy is raised when a config write is refused because
+	// another write to the same pipeline held the pipeline's write lock for the
+	// whole wait (5 seconds). Nothing was written; the call can be retried.
+	CodePipelineConfigBusy = writelock.CodeBusy
 	// CodePluginRequired is raised when an update names no plugin and the
 	// entity has none stored to keep, so the update would leave it with an
 	// empty plugin that can be neither started nor updated.
@@ -118,6 +125,21 @@ func immutableProvisionedByConfigErr(msg string) error {
 func invalidProcessorParentTypeErr(msg string) error {
 	e := conduiterr.Wrap(CodeInvalidProcessorParentType, msg, ErrInvalidProcessorParentType)
 	e.Suggestion = `set the processor parent type to either "pipeline" or "connector"`
+	return e
+}
+
+// staleValidationErr is returned when what an update validated is no longer
+// what it would store: a write to the same entity finished while the update was
+// validating (a plugin process start, outside the write lock), and the stored
+// values a "***" or an omitted plugin stands for have changed. Nothing was
+// written. The code is the retryable CodePipelineConfigBusy.
+//
+// Invariant: errors.Is(err, ErrPipelineConfigBusy) still holds.
+func staleValidationErr(op, what string) error {
+	e := conduiterr.Wrap(CodePipelineConfigBusy,
+		fmt.Sprintf("%s: %s was changed by another write while this update was being validated", op, what),
+		ErrPipelineConfigBusy)
+	e.Suggestion = "another change to this pipeline finished first; read the current config and retry"
 	return e
 }
 

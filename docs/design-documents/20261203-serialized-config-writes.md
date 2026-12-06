@@ -462,3 +462,41 @@ follows 3; 5 follows 4. Target v0.23. The critical path is about 10 agent-days; 
 - `docs/package_structure.md`, `docs/code_guidelines.md` (interfaces defined where used; wrap errors with `cerrors`)
 - `pkg/orchestrator/orchestrator.go` (`mutationMark`), `pkg/provisioning/lock.go`, `pkg/lifecycle/fencing.go`
   (`lockStatus`, the reference-counted pattern)
+
+## Implementation notes (PR 2 and 3, merged as one change)
+
+Where the implementation differs from, or settles, what is written above.
+
+- **Package.** The primitive is `pkg/foundation/writelock`, not under `pkg/orchestrator`, so that
+  `pkg/provisioning` can take the same lock without importing the orchestrator.
+- **Validated input is re-derived under the lock.** `Connectors.Update` and `Pipelines.UpdateDLQ` validate before the
+  lock (a plugin process may start), using stored values a `***` setting or an omitted plugin stands for. Under the lock
+  the same derivation is run again; if it differs from what was validated, the call is refused with
+  `orchestrator.pipeline_config_busy` and a message that says the entity changed while the update was validated. This
+  closes a lost update that a lock around only the write would have left.
+- **The existing mutation mark is untouched.** The lock sits above it in the order; `Start` never waits on it.
+- **Provisioning is not disjoint since the Kafka Connect REST adapter (#3567).** The statement "provisioning works only
+  on pipelines with `ProvisionTypeConfig`" holds for `ApplyPlan` and startup `Init`. `ImportAPI` and `DeleteAPI` write
+  API-provisioned pipelines, their connectors and their processors, in the same domain as the orchestrator, so they
+  take this lock for the pipeline they write. The order is `provisioning.pipelineLocks` (held across `StopAndWait`),
+  then this lock, then `StopAndWait`, then the mutation mark. The orchestrator never takes `pipelineLocks`, so the two
+  cannot form a cycle. The lock is taken before anything is stopped, so a busy refusal changes nothing. Taken after
+  `StopAndWait`, a refusal left a running pipeline stopped while the adapter answered "retry", and the retry restarted
+  nothing (found in review). It is held across `StopAndWait`, which is safe because nothing under the lock calls into
+  the orchestrator or waits on `pipelineLocks`; an orchestrator writer that meets it waits at most 5 seconds and is
+  refused. It is released with the mark before the final `Start` and before the restart after a refused change.
+  `runtime.go` builds one `*writelock.Locks` and passes it to `orchestrator.WithWriteLocks` and
+  `provisioning.WithWriteLocks`; a test asserts the two are the same set. A busy refusal on the REST adapter is its
+  retryable 409 (`conflict_retry`).
+- **The restart after a refused change can lose a race, and fails closed.** After `position_reset_refused`, `ImportAPI`
+  releases the mark and the lock and then restarts the pipeline. An orchestrator write queued on the pipeline may take
+  the lock and its mark in that gap, and the restart is then refused (`config_changing`) and returned as
+  `provisioning.refused_pipeline_not_restarted`: the pipeline stays stopped and the error says so. Holding the lock
+  across `Start` would remove the race and would break the rule that the lifecycle is never called under it, so it was
+  not done.
+- **Not in this change:** the startup scan, the orphan removal through the existing delete calls, the chaos and upgrade
+  tests (PR 4 and 5 of the plan above).
+- **Found while testing, not fixed here:** on Badger a failed `txn.Commit` discards the transaction, and the rollback of
+  `Connectors.Update` and `Processors.Update` writes through it, which makes `rollback.R.MustExecute` panic. The
+  `Delete` rollbacks were fixed for this in #3137; the `Update` rollbacks were not. The interleaving test for two
+  updates therefore runs on the in-memory store only.
