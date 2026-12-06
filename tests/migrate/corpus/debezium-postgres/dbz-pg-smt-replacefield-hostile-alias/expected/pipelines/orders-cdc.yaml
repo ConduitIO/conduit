@@ -9,7 +9,7 @@ pipelines:
         plugin: builtin:postgres
         settings:
           tables: orders,customers
-          url: host=postgres.internal.example port=5432 user=postgres password=${KC_ORDERS_CDC_DATABASE_PASSWORD} dbname=orders search_path=public
+          url: ${KC_ORDERS_CDC_SOURCE_URL}
         processors:
           - id: smt-schema-value
             plugin: field.exclude
@@ -20,7 +20,7 @@ pipelines:
             condition: '{{ and (eq (printf "%T" .Payload.After) "opencdc.StructuredData") (hasKey .Payload.After "remark") }}'
             settings:
               code: smt.record_rejected
-              message: 'transform r"{ {.Payload} }$$HOME (ReplaceField): the rename target remark is already a field of the record, which Kafka Connect fails'
+              message: 'transform r"{ {.Payload} }$$$$HOME (ReplaceField): the rename target remark is already a field of the record, which Kafka Connect fails'
           - id: smt-r_.Payload_HOME-2
             plugin: field.rename
             condition: '{{ and (eq (printf "%T" .Payload.After) "opencdc.StructuredData") (hasKey .Payload.After "note") }}'
