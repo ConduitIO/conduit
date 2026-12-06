@@ -15,8 +15,10 @@
 package connector
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"runtime"
 	"sync"
 	"testing"
 
@@ -71,4 +73,55 @@ func TestService_ConcurrentPipelines_NoMapRace(t *testing.T) {
 
 	is := is.New(t)
 	is.Equal(len(service.List(ctx)), 0)
+}
+
+// TestService_MapHelpers_TakeLock checks, for each helper that touches the
+// instance map, that it takes mu. mu is held by the test; a helper that does
+// not take it returns at once, one that does is parked on it. This is what
+// the map-lock guards are tested by: the old way (two goroutines racing, the
+// race detector reporting) sometimes died on the runtime's own "concurrent map
+// read and map write" fatal error first, which the guard mutation gate cannot
+// count as a kill (about 1 run in 8). Here nothing runs concurrently with the
+// map, so there is no race to report and no fatal error, and no sleep either:
+// the test spins on the scheduler until the helper has parked or returned.
+func TestService_MapHelpers_TakeLock(t *testing.T) {
+	ops := map[string]func(s *Service){
+		"list":     func(s *Service) { s.List(context.Background()) },
+		"read":     func(s *Service) { s.lookup("a") },
+		"write":    func(s *Service) { s.put("a", &Instance{ID: "a"}) },
+		"delete":   func(s *Service) { s.remove("a") },
+		"register": func(s *Service) { s.registerIfAbsent(&Instance{ID: "a"}) },
+	}
+	for name, op := range ops {
+		t.Run(name, func(t *testing.T) {
+			s := NewService(log.Nop(), &inmemory.DB{}, nil)
+			s.mu.Lock()
+			held := true
+			defer func() {
+				if held {
+					s.mu.Unlock()
+				}
+			}()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				op(s)
+			}()
+			buf := make([]byte, 1<<16)
+			for parked := false; !parked; {
+				select {
+				case <-done:
+					t.Fatal("helper returned while mu was held: it does not take the lock")
+				default:
+				}
+				n := runtime.Stack(buf, true)
+				// a reader parks on the RWMutex, a writer on its inner Mutex
+				parked = bytes.Contains(buf[:n], []byte("[sync.RWMutex.")) || bytes.Contains(buf[:n], []byte("[sync.Mutex.Lock"))
+				runtime.Gosched()
+			}
+			s.mu.Unlock()
+			held = false
+			<-done
+		})
+	}
 }

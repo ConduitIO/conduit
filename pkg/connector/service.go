@@ -153,7 +153,7 @@ func (s *Service) List(context.Context) map[string]*Instance {
 	// changes. The *Instance values are shared on purpose, they are the
 	// connectors themselves.
 	unlock := func() {} //nolint:ineffassign,staticcheck,wastedassign // the guard below is removable; the mutant keeps this no-op
-	// guard: connector-map-lock-list tests=^TestService_ConcurrentPipelines_NoMapRace$ env=GOFLAGS=-race
+	// guard: connector-map-lock-list tests=^TestService_MapHelpers_TakeLock$
 	unlock = s.rlock()
 	defer unlock()
 	tmp := make(map[string]*Instance, len(s.connectors))
@@ -184,7 +184,7 @@ func (s *Service) rlock() func() {
 
 func (s *Service) lookup(id string) (*Instance, bool) {
 	unlock := func() {} //nolint:ineffassign,staticcheck,wastedassign // the guard below is removable; the mutant keeps this no-op
-	// guard: connector-map-lock-read tests=^TestService_ConcurrentPipelines_NoMapRace$ env=GOFLAGS=-race
+	// guard: connector-map-lock-read tests=^TestService_MapHelpers_TakeLock$
 	unlock = s.rlock()
 	defer unlock()
 	ins, ok := s.connectors[id]
@@ -193,7 +193,7 @@ func (s *Service) lookup(id string) (*Instance, bool) {
 
 func (s *Service) put(id string, c *Instance) {
 	unlock := func() {} //nolint:ineffassign,staticcheck,wastedassign // the guard below is removable; the mutant keeps this no-op
-	// guard: connector-map-lock-write tests=^TestService_ConcurrentPipelines_NoMapRace$ env=GOFLAGS=-race
+	// guard: connector-map-lock-write tests=^TestService_MapHelpers_TakeLock$
 	unlock = s.lock()
 	defer unlock()
 	s.connectors[id] = c
@@ -201,7 +201,7 @@ func (s *Service) put(id string, c *Instance) {
 
 func (s *Service) remove(id string) {
 	unlock := func() {} //nolint:ineffassign,staticcheck,wastedassign // the guard below is removable; the mutant keeps this no-op
-	// guard: connector-map-lock-delete tests=^TestService_ConcurrentPipelines_NoMapRace$ env=GOFLAGS=-race
+	// guard: connector-map-lock-delete tests=^TestService_MapHelpers_TakeLock$
 	unlock = s.lock()
 	defer unlock()
 	delete(s.connectors, id)
@@ -218,7 +218,7 @@ func (s *Service) replaceAll(m map[string]*Instance) {
 // check. It returns the instance that was registered before, if any.
 func (s *Service) registerIfAbsent(c *Instance) (existing *Instance, found bool) {
 	unlock := func() {} //nolint:ineffassign,staticcheck,wastedassign // the guard below is removable; the mutant keeps this no-op
-	// guard: connector-map-lock-register tests=^TestService_ConcurrentPipelines_NoMapRace$ env=GOFLAGS=-race
+	// guard: connector-map-lock-register tests=^TestService_MapHelpers_TakeLock$
 	unlock = s.lock()
 	defer unlock()
 	if existing, found = s.connectors[c.ID]; found {

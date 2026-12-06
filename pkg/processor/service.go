@@ -181,7 +181,7 @@ func (s *Service) List(_ context.Context) map[string]*Instance {
 	// changes. The *Instance values are shared on purpose, they are the
 	// processors themselves.
 	unlock := func() {} //nolint:ineffassign,staticcheck,wastedassign // the guard below is removable; the mutant keeps this no-op
-	// guard: processor-map-lock-list tests=^TestService_ConcurrentPipelines_NoMapRace$ env=GOFLAGS=-race
+	// guard: processor-map-lock-list tests=^TestService_MapHelpers_TakeLock$
 	unlock = s.rlock()
 	defer unlock()
 	tmp := make(map[string]*Instance, len(s.instances))
@@ -212,7 +212,7 @@ func (s *Service) rlock() func() {
 
 func (s *Service) lookup(id string) (*Instance, bool) {
 	unlock := func() {} //nolint:ineffassign,staticcheck,wastedassign // the guard below is removable; the mutant keeps this no-op
-	// guard: processor-map-lock-read tests=^TestService_ConcurrentPipelines_NoMapRace$ env=GOFLAGS=-race
+	// guard: processor-map-lock-read tests=^TestService_MapHelpers_TakeLock$
 	unlock = s.rlock()
 	defer unlock()
 	ins, ok := s.instances[id]
@@ -221,7 +221,7 @@ func (s *Service) lookup(id string) (*Instance, bool) {
 
 func (s *Service) put(id string, i *Instance) {
 	unlock := func() {} //nolint:ineffassign,staticcheck,wastedassign // the guard below is removable; the mutant keeps this no-op
-	// guard: processor-map-lock-write tests=^TestService_ConcurrentPipelines_NoMapRace$ env=GOFLAGS=-race
+	// guard: processor-map-lock-write tests=^TestService_MapHelpers_TakeLock$
 	unlock = s.lock()
 	defer unlock()
 	s.instances[id] = i
@@ -229,7 +229,7 @@ func (s *Service) put(id string, i *Instance) {
 
 func (s *Service) remove(id string) {
 	unlock := func() {} //nolint:ineffassign,staticcheck,wastedassign // the guard below is removable; the mutant keeps this no-op
-	// guard: processor-map-lock-delete tests=^TestService_ConcurrentPipelines_NoMapRace$ env=GOFLAGS=-race
+	// guard: processor-map-lock-delete tests=^TestService_MapHelpers_TakeLock$
 	unlock = s.lock()
 	defer unlock()
 	delete(s.instances, id)
@@ -246,7 +246,7 @@ func (s *Service) replaceAll(m map[string]*Instance) {
 // check. It returns the instance that was registered before, if any.
 func (s *Service) registerIfAbsent(i *Instance) (existing *Instance, found bool) {
 	unlock := func() {} //nolint:ineffassign,staticcheck,wastedassign // the guard below is removable; the mutant keeps this no-op
-	// guard: processor-map-lock-register tests=^TestService_ConcurrentPipelines_NoMapRace$ env=GOFLAGS=-race
+	// guard: processor-map-lock-register tests=^TestService_MapHelpers_TakeLock$
 	unlock = s.lock()
 	defer unlock()
 	if existing, found = s.instances[i.ID]; found {
