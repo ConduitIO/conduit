@@ -240,6 +240,22 @@ func TestKafkaConnect_HelpListsExitCodes(t *testing.T) {
 	}
 }
 
+// The help names the SMT classes that have a translator, read from the
+// registry, and says unsupported ones are refused with a coded entry. It must
+// not claim that no class is translated (it did, after the translators landed).
+func TestKafkaConnect_HelpReflectsTheSMTTranslators(t *testing.T) {
+	is := is.New(t)
+	long := (&KafkaConnectCommand{}).Docs().Long
+	is.True(!strings.Contains(long, "translates no SMT class"))
+	ts, ps := smt.Builtin().Classes()
+	is.True(len(ts) > 0 && len(ps) > 0)
+	for _, c := range append(ts, ps...) {
+		is.True(strings.Contains(long, c[strings.LastIndex(c, ".")+1:])) // c
+	}
+	is.True(strings.Contains(long, "RegexRouter"))
+	is.True(strings.Contains(long, "kc.smt_unsupported"))
+}
+
 // With --force, pipeline files an earlier run wrote for connectors that are
 // gone are removed, so the directory never mixes runs. Files migrate did not
 // write are left alone.

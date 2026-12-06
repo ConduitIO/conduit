@@ -15,6 +15,7 @@
 package smt
 
 import (
+	"sort"
 	"strings"
 
 	"github.com/conduitio/conduit/pkg/kcmigrate"
@@ -179,6 +180,21 @@ func Builtin() *Registry {
 			classRecordIsTombstone: translateRecordIsTombstone,
 		},
 	}
+}
+
+// Classes returns the SMT and predicate classes that have a translator, without
+// their $Key/$Value suffix, each list sorted. It reads the registry, so help
+// text and docs that list the translated classes cannot drift from the code.
+func (r *Registry) Classes() (transforms, predicates []string) {
+	for c := range r.Transforms {
+		transforms = append(transforms, c)
+	}
+	for c := range r.Predicates {
+		predicates = append(predicates, c)
+	}
+	sort.Strings(transforms)
+	sort.Strings(predicates)
+	return transforms, predicates
 }
 
 // Side is the part of a record an SMT operates on, from its class suffix.
