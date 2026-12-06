@@ -413,7 +413,16 @@ will not make v0.23 moves on to v0.24 in the same way.
       migration carries the blocking `kc.output_shape_differs` note until the MySQL Debezium output
       mode ships. JDBC source has landed for PostgreSQL and MySQL URLs (any other database is
       refused): every key is classified, and a migration carries the blocking
-      `kc.output_shape_differs` note. JDBC sink and Elasticsearch and OpenSearch sink remain
+      `kc.output_shape_differs` note. The JDBC sink has landed (PostgreSQL and MySQL destinations):
+      every key is classified, and four outcomes that would silently change stored rows
+      (`delete.enabled` absent, false or true, `pk.mode` none or absent, and
+      `insert.mode=upsert`, which carries the fail-closed interim for
+      `conduit-connector-postgres#386`) are blocking notes that `--accept-gaps` alone does not
+      accept; each needs `--accept-gap-code`. The Elasticsearch sink has landed (the Confluent class;
+      the OpenSearch class stays unsupported): every key is classified, and two outcomes that would
+      silently change stored documents (`write.method` insert or absent, and document ids that
+      differ) are blocking notes that `--accept-gaps` alone does not accept; each needs
+      `--accept-gap-code`. OpenSearch sink remains
 - [ ] _Moved from v0.22._ **Kafka→Kafka through `migrate`**: preserve partition, headers and
       timestamp, and confirm the Redpanda profile. Per-partition ordering depends on the partition
       being kept

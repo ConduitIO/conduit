@@ -1,0 +1,22 @@
+version: "2.2"
+pipelines:
+  - id: s3-sink-dollar-literals
+    status: stopped
+    description: Migrated from Kafka Connect connector "s3-sink-dollar-literals" (io.confluent.connect.s3.S3SinkConnector) by conduit <VERSION>; report sha256:<REPORT_SHA256>
+    connectors:
+      - id: source
+        type: source
+        plugin: builtin:kafka
+        settings:
+          groupID: connect-s3-sink-dollar-literals
+          readFromBeginning: "true"
+          servers: ${KC_S3_SINK_DOLLAR_LITERALS_SOURCE_SERVERS}
+          topics: orders
+      - id: destination
+        type: destination
+        plugin: builtin:s3
+        settings:
+          aws.bucket: example-pa$$word-$${AWS_SECRET_ACCESS_KEY}
+          aws.region: eu-west-1
+          format: ${KC_S3_SINK_DOLLAR_LITERALS_DESTINATION_FORMAT}
+          sdk.batch.size: "100"

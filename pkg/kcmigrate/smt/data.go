@@ -87,6 +87,17 @@ var capabilities = []Capability{
 	{Plugin: "builtin:kafka", Role: roleDestination, TopicSetting: "topic"},
 	{Plugin: "builtin:postgres", Role: roleSource},
 	{Plugin: "builtin:s3", Role: roleDestination},
+	// The JDBC sink's destinations. Neither is claimed to carry a topic
+	// setting: builtin:postgres has a table template and the standalone mysql
+	// connector takes opencdc.collection only, so a transform that changes the
+	// topic of a JDBC sink chain is refused rather than written to a table.
+	{Plugin: "builtin:postgres", Role: roleDestination},
+	{Plugin: "mysql", Role: roleDestination},
+	// The Elasticsearch sink's destination (standalone connector v0.6.1). Its
+	// index setting is a template over opencdc.collection, but no topic
+	// setting is claimed: a transform that changes the topic of an
+	// Elasticsearch sink chain is refused rather than written to an index.
+	{Plugin: "elasticsearch", Role: roleDestination},
 }
 
 const (

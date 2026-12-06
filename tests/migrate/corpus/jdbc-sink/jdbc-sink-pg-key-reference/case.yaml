@@ -1,0 +1,24 @@
+schemaVersion: 1
+id: jdbc-sink-pg-key-reference
+family: jdbc-sink
+description: >-
+  Every remaining key of the JDBC sink rules in one config: retries, dialect, table types, the type-handling keys and the keys that have no effect on PostgreSQL. Several block, which is the point: none is dropped.
+provenance:
+  source: synthetic
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {kafka-connect-jdbc: "10.9.9", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  entries:
+    - {key: dialect.name, status: translated}
+    - {key: db.timezone, status: unsupported, blocking: true}
+    - {key: quote.sql.identifiers, status: translated}
+covers:
+  - class: io.confluent.connect.jdbc.JdbcSinkConnector
+    keys: [jdbc.credentials.provider.class, dialect.name, connection.attempts, connection.backoff.ms, max.retries, retry.backoff.ms, table.types, fields.whitelist, quote.sql.identifiers, db.timezone, date.timezone, timestamp.precision.mode, timestamp.fields.list, date.calendar.system, string.output.value.column.name, replace.null.with.default, mssql.use.merge.holdlock, trim.sensitive.log, csfle.enabled, auto.register.schemas, use.latest.version]
+emits:
+  - {plugin: builtin:kafka, role: source}
+  - {plugin: builtin:postgres, role: destination}
+run: {tier: offline}

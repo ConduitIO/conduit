@@ -9,7 +9,7 @@ pipelines:
         plugin: builtin:postgres
         settings:
           tables: ${KC_SHOP_CDC_SOURCE_TABLES}
-          url: host=postgres.internal.example port=5432 user=postgres password=${KC_SHOP_CDC_DATABASE_PASSWORD} dbname=shop
+          url: ${KC_SHOP_CDC_SOURCE_URL}
       - id: destination
         type: destination
         plugin: builtin:kafka

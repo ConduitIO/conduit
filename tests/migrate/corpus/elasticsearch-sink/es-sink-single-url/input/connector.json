@@ -1,0 +1,17 @@
+{
+    "name": "es-single-url",
+    "config": {
+        "connector.class": "io.confluent.connect.elasticsearch.ElasticsearchSinkConnector",
+        "tasks.max": "1",
+        "topics": "orders",
+        "key.converter": "org.apache.kafka.connect.storage.StringConverter",
+        "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+        "value.converter.schemas.enable": "false",
+        "connection.url": "http://es.internal.example:9200",
+        "write.method": "upsert",
+        "key.ignore": "false",
+        "schema.ignore": "true",
+        "batch.size": "500",
+        "linger.ms": "20"
+    }
+}

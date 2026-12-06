@@ -1,0 +1,20 @@
+version: "2.2"
+pipelines:
+  - id: elastic-sink
+    status: stopped
+    description: Migrated from Kafka Connect connector "elastic-sink" (io.confluent.connect.elasticsearch.ElasticsearchSinkConnector) by conduit <VERSION>; report sha256:<REPORT_SHA256>
+    connectors:
+      - id: source
+        type: source
+        plugin: builtin:kafka
+        settings:
+          groupID: connect-elastic-sink
+          readFromBeginning: "true"
+          servers: ${KC_ELASTIC_SINK_SOURCE_SERVERS}
+          topics: customers
+      - id: destination
+        type: destination
+        plugin: elasticsearch
+        settings:
+          host: http://elastic.internal.example:9200
+          version: ${KC_ELASTIC_SINK_ES_VERSION}
