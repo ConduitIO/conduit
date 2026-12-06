@@ -314,7 +314,7 @@ cat >"$work/out/provenance.json" <<JSON
 {
   "kafka": {"version": "4.2.0", "image": "${KAFKA_IMAGE##*@}"},
   "debezium": {"version": "3.7.0.Final", "image": "${DEBEZIUM_IMAGE##*@}"},
-  "postgres": {"version": "16", "image": "${POSTGRES_IMAGE##*@}"},
+  "postgres": {"version": "16.16", "image": "${POSTGRES_IMAGE##*@}"},
   "jdk": {"version": "21", "image": "${JDK_IMAGE##*@}"},
   "conduit": {"postgresConnector": "$postgres_connector", "fileConnector": "$file_connector"},
   "timezone": "Asia/Kolkata"
