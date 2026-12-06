@@ -423,8 +423,9 @@ will not make v0.23 moves on to v0.24 in the same way. The release notes are col
       differ) are blocking notes that `--accept-gaps` alone does not accept; each needs
       `--accept-gap-code`. OpenSearch sink remains
 - [x] _Moved from v0.22._ **Kafka→Kafka through `migrate`**: preserve partition, headers and
-      timestamp, and confirm the Redpanda profile. Per-partition ordering depends on the partition
-      being kept
+      timestamp (#3593). Per-partition ordering depends on the partition being kept. The Redpanda
+      profile is covered only by the Kafka connector's own CI (Redpanda v25.1.5), not by `migrate`
+      tests
 - [x] _Moved from v0.22._ `conduit kc lint` — lint Kafka Connect configs, including KIP-1188
       override risks
 - [x] _Moved from v0.22._ `conduit kc diff` — diff connector-config versions and check schema
@@ -528,8 +529,10 @@ will not make v0.23 moves on to v0.24 in the same way. The release notes are col
       members alongside S3
 
 - [x] Kafka Connect REST API compatibility: `/connectors` create, config, status, pause, resume,
-      restart — so Strimzi `KafkaConnector` resources, Kafka Connect Terraform providers and Kafka
-      UI keep working
+      restart (#3558, #3567), so the Kafka Connect Terraform provider and Kafka UI can use Conduit.
+      Strimzi `KafkaConnector` resources are not supported yet. The default `delete-mode` is `refuse`:
+      Terraform and Strimzi cannot send the header that deletes a connector that has run, so use
+      `soft` for them (`docs/operations/kafka-connect-rest-api.md`)
 - [ ] Design doc: active/passive HA on Kubernetes, approved so the v0.24 build starts from it.
       Clustering stays in the scheduling layer, not the engine
 - [ ] Design doc: Kafka Connect connector JAR host, approved so the v0.24 build starts from it.
