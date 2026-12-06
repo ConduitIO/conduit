@@ -17,8 +17,9 @@ Both engines sit on the same connector layer (`pkg/connector`) and the same plug
 (`pkg/plugin`), so most of what this page promises holds for either engine; where the two differ,
 the guarantee says so. A single engine is planned to replace both
 (ADR [`20261009-single-pipeline-engine`](../architecture-decision-records/20261009-single-pipeline-engine.md),
-currently **proposed, held**); the default flip and the deletion of v1 are v0.23 work, not v0.21
-or v0.22.
+currently **proposed, held**); the default flip is v0.24, the classic engine is removed in v0.25 and
+`--preview.pipeline-arch-v2` in v0.26 (`pkg/conduit/config.go`, `PipelineArchV2` usage;
+[classic engine deprecation](../operations/classic-engine-deprecated.md)).
 
 Each guarantee names the data-integrity invariants it upholds, from the list in
 [`CLAUDE.md`](../../CLAUDE.md) (invariants 1 to 7). Where code upholds one, it carries a comment at
@@ -355,8 +356,12 @@ What bounds the records and positions the engine holds, as of main:
   records and they replay on restart. Runbook
   [A destination that withholds acknowledgements](../operations/archv2-destination-withheld-acks.md).
 - **Destination fan-out, v2.** A pipeline with more than one destination does not write ahead
-  (`DestinationTask.SetPipelined` is not called for fan-out): the worker writes a chunk and waits for its acks, so one
-  source batch per worker is in flight. The same one-minute stall fails the run with the same code, without a
+  (`DestinationTask.SetPipelined` is not called for fan-out): a destination with no batching writes a chunk and waits for
+  its acks, so one source batch per worker is in flight. A batching destination buffers instead:
+  `DestinationTask.doBuffered` (`pkg/lifecycle-poc/funnel/destination_batch.go`) returns `errBuffered` on the
+  synchronous path too, so the worker reads on until the buffer reaches the destination's effective batch size
+  (`sdk.batch.size`, or 3000 with delay only) or its flush timer fires, and the buffered records stay unacked until
+  that flush is acked. The same one-minute stall fails the run with the same code, without a
   write-ahead bound in the message.
 
 "One batch in flight by construction" is therefore no longer true on v2 for a single-destination pipeline.

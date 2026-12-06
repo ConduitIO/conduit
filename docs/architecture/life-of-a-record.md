@@ -12,7 +12,7 @@ it. Everything the engines share sits below them and is described first.
 | --- | --- | --- |
 | Package | `pkg/lifecycle`, `pkg/lifecycle/stream` | `pkg/lifecycle-poc`, `pkg/lifecycle-poc/funnel` |
 | Unit of work | one message per record, one goroutine per node, channels between nodes | one batch per pass, one worker per source, tasks called in sequence |
-| Reads while records are unacked | yes, until the plugin boundary pushes back; no engine bound | single destination: yes, until 4 x batch size records (12,000 by default) are written and unacked; fan-out: no, the next read waits for every ack of the previous batch |
+| Reads while records are unacked | yes, until the plugin boundary pushes back; no engine bound | single destination: yes, until 4 x batch size records (12,000 by default) are written and unacked; fan-out: a non-batching destination makes the next read wait for every ack of the previous batch; a batching one buffers until its effective batch size is reached (`doBuffered`) |
 | Ack to the source | per record, in order, through a semaphore | per position, released as an in-order prefix |
 | Destination write | one record per `Write` | one batch per `Write` |
 | Bounded stop on SIGTERM | waits up to 30 s, then the process exits | forced stop at 25 s, exits by 30 s, `lifecycle_v2.shutdown_forced` and exit 1 if forced |
@@ -20,7 +20,8 @@ it. Everything the engines share sits below them and is described first.
 A single engine is planned to replace both
 (ADR [`20261009-single-pipeline-engine`](../architecture-decision-records/20261009-single-pipeline-engine.md),
 **proposed, held**); its design is [`20261009-staged-batch-engine`](../design-documents/20261009-staged-batch-engine.md).
-The default flip and the deletion of v1 are v0.23 work.
+The default flip is v0.24, the classic engine is removed in v0.25 and `--preview.pipeline-arch-v2` in v0.26
+([classic engine deprecation](../operations/classic-engine-deprecated.md)).
 
 ## The shared connector layer
 
@@ -170,7 +171,10 @@ One pass of `Worker.Do`:
    acks nothing for one minute there fails the run with `pipeline.destination_withheld_acks` (#3498, #2990;
    `pkg/lifecycle-poc/funnel/destination_ahead.go`). With **fan-out** (several destinations) the task is
    synchronous: `DestinationTask.Do` calls `Destination.Write` and then `Destination.Ack` until every position has an
-   ack, and **the pass does not return until then**. That stop-and-wait fails with the same code after a minute
+   ack, and **the pass does not return until then**, unless the destination batches: then
+   `DestinationTask.doBuffered` (`funnel/destination_batch.go`) returns `errBuffered` and the worker reads on until the
+   buffer reaches the effective batch size or the flush timer fires. The synchronous stop-and-wait fails with the same code after a
+   minute
    without an ack, with no write-ahead bound in the message.
 5. Votes go to `multiAckNacker`, which tracks ack/nack per original source position, not per batch
    (ADR [`20260731-archv2-fanout-ack-model`](../architecture-decision-records/20260731-archv2-fanout-ack-model.md)).
@@ -191,7 +195,8 @@ One pass of `Worker.Do`:
    the DLQ window accepts to the pipeline's DLQ and acks those to the source. If the window cannot take all of
    them it returns an error, and the rest stay unacked and are redelivered.
 
-On a fan-out pipeline the loop reads again only after step 7, so a worker has at most one batch in flight. On a
+On a fan-out pipeline with non-batching destinations the loop reads again only after step 7, so a worker has at most one
+batch in flight; with a batching destination it reads on until the buffer reaches the effective batch size. On a
 single-destination pipeline the acks of step 7 are released by the destination's acker, behind the reads, and the
 amount unacked is bounded by the write-ahead credit of step 4. In both cases the stream of acks to the source is
 ordered, because positions are released as an in-order prefix.
@@ -298,9 +303,9 @@ Backpressure is where the two engines differ, and it is a behaviour to plan arou
   that buffers until it has a full batch) makes progress as long as it holds no more than the bound; past it, and
   with no ack for one minute, the run fails with `pipeline.destination_withheld_acks` and the unacked records replay
   (`funnel/destination_ahead.go`, #3498).
-- **v2, fan-out** is stop-and-wait: the worker writes a chunk and does not return until every position is acked, and
-  a minute without an ack fails with the same code. v2 also bounds retries (`maxRetryAttempts` /
-  `maxRetryStall` in the funnel worker) so a non-converging batch fails rather than spinning forever.
+- **v2, fan-out** without batching is stop-and-wait: the worker writes a chunk and does not return until every position
+  is acked; with a batching destination it buffers up to the effective batch size first (`doBuffered`). A minute without an ack fails with the same code. v2 also bounds retries
+  (`maxRetryAttempts` / `maxRetryStall` in the funnel worker) so a non-converging batch fails rather than spinning forever.
 - **v1** keeps reading while the channels accept messages and relies on the plugin boundary for
   backpressure — channels for built-ins, gRPC flow control for standalone connectors. There is no engine
   bound on records in flight.
@@ -347,7 +352,7 @@ the existing parity work. None is a bug on its own; each matters to anyone movin
 | Position on a DLQ record | a message ID | the source position; the original record is also in the payload |
 | Destination that acks only when it has a full batch (SDK batching, delay 0, reads smaller than the batch) | works: the next record is written without waiting | single destination: works up to the write-ahead bound (4 x batch size), then `pipeline.destination_withheld_acks`; fan-out: fails after a minute with the same code |
 | Processor `workers > 1` | honoured, order preserved | ignored |
-| Records read ahead of a destination that holds its acks | unbounded in the engine | single destination: 4 x batch size written and unacked; fan-out: one batch |
+| Records read ahead of a destination that holds its acks | unbounded in the engine | single destination: 4 x batch size written and unacked; fan-out: one batch, or up to the effective batch size for a batching destination |
 | SIGTERM with a destination that never acks | waits up to 30 s, then the process exits | forced stop at 25 s, exit by 30 s, exit code 1 with `lifecycle_v2.shutdown_forced` |
 | Poison record with the default DLQ (window 1, threshold 0) | destination write or ack errors loop in `Recovering`; a processor error is fatal and degrades the pipeline | every nack type loops in `Recovering` ([#2997](https://github.com/ConduitIO/conduit/issues/2997)); both engines degrade at once on an engine-fatal code such as `processor.panic`, and on `pipeline.record_recovery_exhausted` if `pipelines.error-recovery.max-same-record-retries` is set |
 | DLQ | one per pipeline | one per pipeline, shared by every source's worker |

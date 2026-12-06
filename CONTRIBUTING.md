@@ -189,7 +189,8 @@ order a record touches them:
   record, goroutines connected by channels.
 - `pkg/lifecycle-poc` + `pkg/lifecycle-poc/funnel` — the v2 engine (arch-v2, behind
   `--preview.pipeline-arch-v2`): one worker per source, a bounded write-ahead of destination acks (single
-  destination) or one batch at a time (fan-out), fan-out voted by `multiAckNacker`.
+  destination) or one batch at a time, up to the destination's batch size when it batches (fan-out), fan-out voted by
+  `multiAckNacker`.
 - `pkg/processor` — `RunnableProcessor`, the single choke point every processor is invoked through;
   condition evaluation and input cloning happen here.
 - `pkg/plugin` — the plugin boundary: `plugin/connector` (builtin, standalone, external) and

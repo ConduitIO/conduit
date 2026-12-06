@@ -68,7 +68,7 @@ must be confirmed before v1 is removed.
    meets all graduation criteria:
    - Multi-source and multi-destination support (v1 feature parity).
    - Error-recovery parity with the behavior in
-     [20240812-recover-from-pipeline-errors](../design-documents/20240812-recover-from-pipeline-errors.md).
+     [20240812-recover-from-pipeline-errors](20240812-recover-from-pipeline-errors.md).
    - A chaos-test correctness bar: SIGKILL/SIGTERM mid-batch, mid-checkpoint;
      verify data-integrity invariants 1–7 hold on recovery. This seeds
      `tests/chaos` (which does not exist yet).
@@ -111,7 +111,7 @@ must be confirmed before v1 is removed.
 - #1913 — Pipeline architecture v2 (preview)
 - #2268 — metrics change carried into both implementations
 - #2519 — SIGTERM graceful shutdown; force-stop ack-safety follow-up spans both
-- [20240812-recover-from-pipeline-errors](../design-documents/20240812-recover-from-pipeline-errors.md)
+- [20240812-recover-from-pipeline-errors](20240812-recover-from-pipeline-errors.md)
 - Benchmarks: `pkg/lifecycle/stream/benchmark_test.go`,
   `pkg/lifecycle-poc/funnel/funnel_test.go`
 - Phase 1 execution plan: `docs/design-documents/20260704-phase-1-execution-plan.md`
