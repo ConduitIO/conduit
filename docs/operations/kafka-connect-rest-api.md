@@ -218,6 +218,33 @@ Nothing was changed by this request.
 **Remediation.** Retry; Strimzi and the Terraform client do. If it persists, check `GET /connectors/{name}/status`
 and the pipeline's recovery runbook.
 
+### `provisioning.position_reset_refused`: HTTP 409
+
+**Symptom.** A `PUT /connectors/{name}/config` is refused with `409` and this code.
+
+**Diagnosis.** The new config would delete a source connector that holds a stored position (a different source id
+or role). The replacement would start with no position and either re-read the source (duplicates) or skip the
+records produced since. Nothing was changed: the connector keeps running on its old config, and its position is
+intact. There is no opt-in on this path.
+
+**Remediation.** Send a config that keeps the source. To deliberately start over, `DELETE` the connector with the
+discard-offsets header (see _Deleting a connector_), then create it. See also
+[position-reset-refused](position-reset-refused.md).
+
+### `provisioning.refused_pipeline_not_restarted`: HTTP 503
+
+**Symptom.** A `PUT /connectors/{name}/config` returns `503` with this code, and `GET /connectors/{name}/status`
+shows the connector stopped although it was running.
+
+**Diagnosis.** A position appeared after the pre-check (a running source persisted its first ack), so the change was
+refused after the connector had been stopped for it, and starting it again on its old config failed. Nothing was
+changed and the position is intact. The stored config is one generation ahead of what the connector runs: a `GET`
+of the config shows the refused config until the next successful `PUT`.
+
+**Remediation.** `PUT /connectors/{name}/resume` (or `POST .../restart`): it starts from the stored position on its
+old config. Then send a config that keeps the source, which replaces the stored one. If the resume fails, the
+engine's error is in the Conduit log; fix that first.
+
 ### `kc.rest.insecure_bind`: Conduit exits at startup
 
 ```text

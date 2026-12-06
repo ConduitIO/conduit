@@ -380,8 +380,13 @@ func (s *Server) update(w http.ResponseWriter, r *http.Request, rec *Record, cfg
 			// The engine refuses before it changes anything. Usually that is
 			// before it stops the pipeline; if a position appeared after its
 			// preflight it is after the stop, and the engine puts a running
-			// pipeline back (or answers provisioning.refused_pipeline_not_restarted,
-			// which is not this branch: the pipeline is then stopped). Either
+			// pipeline back. (If that restart fails the engine answers
+			// provisioning.refused_pipeline_not_restarted, a 503 that is not
+			// this branch: the record is then NOT restored, it stays one
+			// generation ahead of a pipeline that is stopped on its old
+			// config with its position intact. That is safe, nothing is
+			// lost; the operator resumes the connector, see
+			// docs/operations/kafka-connect-rest-api.md.) Either
 			// way the pipeline and its position are intact. If this Put
 			// fails or we crash, the record is one generation ahead of the
 			// pipeline: Reconcile re-applies at start and is refused again,

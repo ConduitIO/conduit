@@ -310,3 +310,29 @@ func TestImportAPI_PositionAppearsAfterPreflight(t *testing.T) {
 		})
 	}
 }
+
+// The restart after a backstop refusal is only for a pipeline that was
+// running: a stopped one stays stopped, and nothing is started.
+func TestImportAPI_PositionAppearsAfterPreflight_StoppedPipelineStaysStopped(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	srv, pipSrv, connSrv, procSrv, ml := newMarkService(t)
+	old, desired := settingsUpdateFixture()
+	desired.Connectors[0].ID = "p1:conn:src2"
+	var appeared bool
+	srv.afterPreflight = func() { appeared = true }
+	connSrv.EXPECT().Get(gomock.Any(), "p1:conn:src").DoAndReturn(func(context.Context, string) (*connector.Instance, error) {
+		inst := &connector.Instance{ID: "p1:conn:src", Type: connector.TypeSource, PipelineID: "p1", Plugin: "builtin:postgres"}
+		if appeared {
+			inst.State = connector.SourceState{Position: opencdc.Position("10")}
+		}
+		return inst, nil
+	}).AnyTimes()
+	expectExport(pipSrv, connSrv, procSrv, old) // stored status: not running
+
+	err := srv.ImportAPI(ctx, desired, func(bool) bool { return true })
+	var ce *conduiterr.ConduitError
+	is.True(cerrors.As(err, &ce))
+	is.Equal(ce.Code.Reason(), CodePositionResetRefused.Reason())
+	is.Equal(ml.events, []string{"mark", "unmark"}) // no stop, no start
+}

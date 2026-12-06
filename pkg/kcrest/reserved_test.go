@@ -84,3 +84,30 @@ func TestUpdateRefusedForAPositionDropIsCodedAndLeavesTheRecord(t *testing.T) {
 	is.Equal(rec.Config["topics"], "orders,payments")
 	is.Equal(rec.Generation, int64(1))
 }
+
+// An update refused after the pipeline was stopped for it, which could not
+// be restarted, is a 503 in the Kafka Connect error envelope with the engine's
+// code, not a 500. The record is not restored on this path: it stays one
+// generation ahead of a pipeline that is stopped on its old config, which the
+// runbook tells the operator to resume.
+func TestUpdateRefusedAndNotRestartedIs503(t *testing.T) {
+	is := is.New(t)
+	h := newHarness(t, nil, nil)
+	is.Equal(h.post("c", okConfig(), "STOPPED").Code, http.StatusCreated)
+	cfg := okConfig()
+	cfg["topics"] = "x"
+
+	ce := conduiterr.New(provisioning.CodeRefusedPipelineNotRestarted, "the change was refused and restarting failed")
+	ce.Suggestion = "nothing was changed and the stored position is intact: start the pipeline again"
+	h.eng.importErr = ce
+	w := h.send("PUT", "/connectors/c/config", cfg)
+	is.Equal(w.Code, http.StatusServiceUnavailable)
+	body := decode[errorBody](t, w)
+	is.Equal(body.ErrorCode, http.StatusServiceUnavailable)
+	is.Equal(body.ConduitCode, provisioning.CodeRefusedPipelineNotRestarted.Reason())
+	is.True(strings.Contains(body.Suggestion, "start the pipeline again"))
+
+	rec, err := NewStore(h.db).Get(context.Background(), "c")
+	is.NoErr(err)
+	is.Equal(rec.Generation, int64(2)) // one ahead of the pipeline
+}
