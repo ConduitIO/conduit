@@ -143,3 +143,29 @@ func TestRuntime_KafkaConnectListenerOffByDefault(t *testing.T) {
 		t.Fatal("the listener started without api.kafka-connect.address")
 	}
 }
+
+func TestConfigValidate_KafkaConnectDeleteMode(t *testing.T) {
+	for _, tc := range []struct {
+		mode    string
+		refused bool
+	}{{"refuse", false}, {"soft", false}, {"", true}, {"hard", true}, {"Soft", true}} {
+		t.Run(tc.mode, func(t *testing.T) {
+			is := is.New(t)
+			cfg := DefaultConfigWithBasePath(t.TempDir())
+			is.NoErr(os.MkdirAll(cfg.Pipelines.Path, 0o755))
+			cfg.API.KafkaConnect.Address = "127.0.0.1:8083"
+			cfg.API.KafkaConnect.DeleteMode = tc.mode
+			err := cfg.Validate()
+			if !tc.refused {
+				is.NoErr(err)
+				return
+			}
+			ce, ok := conduiterr.Get(err)
+			is.True(ok)
+			is.Equal(ce.ConfigPath, "api.kafka-connect.delete-mode")
+			is.True(ce.Suggestion != "")
+		})
+	}
+	// The default is the fail-closed mode.
+	is.New(t).Equal(DefaultConfig().API.KafkaConnect.DeleteMode, kcrest.DeleteRefuse)
+}

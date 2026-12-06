@@ -46,7 +46,7 @@ func TestConnectorOrchestrator_RefusesReservedSettings(t *testing.T) {
 
 		pl := &pipeline.Instance{ID: uuid.NewString()}
 		pl.SetStatus(pipeline.StatusSystemStopped)
-		plsMock.EXPECT().Get(gomock.Any(), pl.ID).Return(pl, nil)
+		plsMock.EXPECT().Get(gomock.Any(), pl.ID).Return(pl, nil).MinTimes(1)
 		connPluginMock.EXPECT().ValidateDestinationConfig(gomock.Any(), "test-plugin", reserved).Return(nil).AnyTimes()
 
 		orc := NewOrchestrator(db, log.Nop(), plsMock, connService, procsMock, connPluginMock, procPluginMock, lifecycleMock)
@@ -71,7 +71,7 @@ func TestConnectorOrchestrator_RefusesReservedSettings(t *testing.T) {
 		conn, err := connService.Create(ctx, uuid.NewString(), connector.TypeDestination, "test-plugin", pl.ID,
 			connector.Config{Name: "d", Settings: map[string]string{"a": "b"}}, connector.ProvisionTypeAPI)
 		is.NoErr(err)
-		plsMock.EXPECT().Get(gomock.Any(), pl.ID).Return(pl, nil)
+		plsMock.EXPECT().Get(gomock.Any(), pl.ID).Return(pl, nil).MinTimes(1)
 		connPluginMock.EXPECT().ValidateDestinationConfig(gomock.Any(), "test-plugin", reserved).Return(nil).AnyTimes()
 
 		orc := NewOrchestrator(db, log.Nop(), plsMock, connService, procsMock, connPluginMock, procPluginMock, lifecycleMock)
@@ -100,7 +100,7 @@ func TestConnectorOrchestrator_RefusesReservedSettings(t *testing.T) {
 		conn.Config.Settings = map[string]string{"a": "b", connector.RecoveryBoundSetting: "10"} // stored by an older version
 
 		clean := connector.Config{Name: "d", Settings: map[string]string{"a": "b"}}
-		plsMock.EXPECT().Get(gomock.Any(), pl.ID).Return(pl, nil)
+		plsMock.EXPECT().Get(gomock.Any(), pl.ID).Return(pl, nil).MinTimes(1)
 		connPluginMock.EXPECT().ValidateDestinationConfig(gomock.Any(), "test-plugin", clean.Settings).Return(nil)
 
 		orc := NewOrchestrator(db, log.Nop(), plsMock, connService, procsMock, connPluginMock, procPluginMock, lifecycleMock)

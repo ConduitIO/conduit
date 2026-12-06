@@ -175,6 +175,11 @@ type Config struct {
 			// Strimzi expects). Empty, the default, serves nothing. A
 			// non-loopback address requires api.token or api.token-file.
 			Address string `long:"api.kafka-connect.address" mapstructure:"address" usage:"address for the Kafka Connect REST API compatibility listener, for example :8083; empty (the default) serves nothing; a non-loopback address requires api.token or api.token-file"`
+			// DeleteMode is what DELETE /connectors/{name} does to a connector
+			// whose pipeline holds a position: refuse (the default) or soft.
+			// Neither deletes the pipeline or its position unless the caller
+			// sends X-Conduit-Discard-Offsets: true.
+			DeleteMode string `long:"api.kafka-connect.delete-mode" mapstructure:"delete-mode" usage:"what DELETE does to a Kafka Connect connector that has run: refuse (default, answers 409 kc.rest.delete_discards_offsets) or soft (stop and hide it, keep its pipeline and position so a connector created again with the same config resumes)"`
 		} `mapstructure:"kafka-connect"`
 		// Token is the bearer token every HTTP, gRPC, inspector WebSocket and
 		// /metrics request must present. Prefer TokenFile or the
@@ -524,6 +529,7 @@ func DefaultConfigWithBasePath(basePath string) Config {
 	cfg.API.HTTP.Address = defaultHTTPAddress
 	cfg.API.HTTP.UI.Enabled = true
 	cfg.API.GRPC.Address = defaultGRPCAddress
+	cfg.API.KafkaConnect.DeleteMode = kcrest.DeleteRefuse
 
 	cfg.Log.NewLogger = newLogger
 	cfg.Log.Level = "info"
@@ -601,6 +607,12 @@ func (c Config) validateDBConfig() error {
 func (c Config) validateKafkaConnectConfig() error {
 	if c.API.KafkaConnect.Address == "" {
 		return nil
+	}
+	if m := c.API.KafkaConnect.DeleteMode; m != kcrest.DeleteRefuse && m != kcrest.DeleteSoft {
+		ce := conduiterr.New(conduiterr.CodeInvalidArgument, fmt.Sprintf("%q is not a valid api.kafka-connect.delete-mode", m))
+		ce.ConfigPath = "api.kafka-connect.delete-mode"
+		ce.Suggestion = "use refuse (the default) or soft"
+		return ce
 	}
 	token, err := c.APIToken()
 	if err != nil {

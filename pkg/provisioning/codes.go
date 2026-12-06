@@ -71,3 +71,9 @@ var CodeLiveApplyUnauthorized = conduiterr.Register("provisioning.live_apply_una
 // <file> --yes` records the pipeline as deployed, after which it can be started.
 // See origin.go.
 var CodePipelineOriginUnknown = conduiterr.Register("provisioning.pipeline_origin_unknown", codes.FailedPrecondition)
+
+// CodeRefusedPipelineNotRestarted is raised when an API change was refused
+// after the pipeline had been stopped for it (a position appeared since the
+// preflight), and restarting the pipeline on its old config failed. Nothing
+// was changed and the position is intact, but the pipeline is stopped.
+var CodeRefusedPipelineNotRestarted = conduiterr.Register("provisioning.refused_pipeline_not_restarted", codes.Unavailable)

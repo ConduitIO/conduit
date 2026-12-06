@@ -17,6 +17,7 @@ package orchestrator
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 
 	"github.com/conduitio/conduit-commons/rollback"
@@ -47,26 +48,14 @@ func (c *ConnectorOrchestrator) Create(
 	pipelineID string,
 	config connector.Config,
 ) (*connector.Instance, error) {
-	var mark mutationMark
-	defer mark.release()
-	var r rollback.R
-	defer r.MustExecute()
-
-	txn, ctx, err := c.db.NewTransaction(ctx, true)
-	if err != nil {
-		return nil, cerrors.Errorf("could not create db transaction: %w", err)
-	}
-	r.AppendPure(txn.Discard)
-
+	// Unlocked read: it refuses early, before Validate starts a plugin process.
+	// What the write acts on is read again under the write lock (#2992).
 	pl, err := c.pipelines.Get(ctx, pipelineID)
 	if err != nil {
 		return nil, cerrors.Errorf("couldn't get pipeline: %w", err)
 	}
-
-	if pl.ProvisionedBy != pipeline.ProvisionTypeAPI {
-		// Invariant: errors.Is(err, ErrImmutableProvisionedByConfig) still holds —
-		// sentinel wrapped, ConduitError adds the code.
-		return nil, immutableProvisionedByConfigErr(fmt.Sprintf("cannot add a connector to the pipeline %q", pl.ID))
+	if err := c.refuseConnectorAdd(pl); err != nil {
+		return nil, err
 	}
 	// Invariant 2: admitted by run liveness, not status (#2899 item 2): a
 	// starting or recovering run counts.
@@ -86,9 +75,46 @@ func (c *ConnectorOrchestrator) Create(
 	if err != nil {
 		return nil, err
 	}
-	// #2961: Validate may start a plugin process, so it runs before the mark.
-	// The IsActive test above is the early refusal; this is the authoritative
-	// one, atomic with the mark that excludes Start until the writes finish.
+
+	// #2992: the write lock is declared first, so it is released last, after the
+	// transaction, the rollback and the mutation mark. Validate may start a
+	// plugin process, so it ran before the lock.
+	var hold writeHold
+	defer hold.release()
+	var mark mutationMark
+	defer mark.release()
+	var r rollback.R
+	defer r.MustExecute()
+
+	// guard: orchestrator-write-lock-connectors-create tests=^TestConfigWrites_Exclusion$
+	err = hold.acquire(ctx, (*base)(c), pipelineID, "connectors.Create")
+	if err != nil {
+		return nil, err
+	}
+
+	// The transaction is opened after the lock: one begun before the wait could
+	// act on the state from before it.
+	txn, ctx, err := c.db.NewTransaction(ctx, true)
+	if err != nil {
+		return nil, cerrors.Errorf("could not create db transaction: %w", err)
+	}
+	r.AppendPure(txn.Discard)
+
+	// The pipeline may have been deleted while this call waited. Creating the
+	// connector first and failing at AddConnector would rely on the rollback to
+	// remove it; refuse before anything is written.
+	// guard: orchestrator-recheck-connectors-create tests=^TestConfigWrites_Recheck$
+	pl, err = c.pipelines.Get(ctx, pipelineID)
+	if err != nil {
+		return nil, cerrors.Errorf("couldn't get pipeline: %w", err)
+	}
+	if err := c.refuseConnectorAdd(pl); err != nil {
+		return nil, err
+	}
+
+	// #2961: the early IsActive test above is the early refusal; this is the
+	// authoritative one, atomic with the mark that excludes Start until the
+	// writes finish.
 	if err := mark.acquire(c.lifecycle, pl.ID, "cannot create connector: "+pipeline.ErrPipelineRunning.Error()); err != nil {
 		return nil, err
 	}
@@ -117,6 +143,16 @@ func (c *ConnectorOrchestrator) Create(
 	return conn, nil
 }
 
+// refuseConnectorAdd refuses to add a connector to a pipeline a config file owns.
+func (c *ConnectorOrchestrator) refuseConnectorAdd(pl *pipeline.Instance) error {
+	if pl.ProvisionedBy != pipeline.ProvisionTypeAPI {
+		// Invariant: errors.Is(err, ErrImmutableProvisionedByConfig) still holds —
+		// sentinel wrapped, ConduitError adds the code.
+		return immutableProvisionedByConfigErr(fmt.Sprintf("cannot add a connector to the pipeline %q", pl.ID))
+	}
+	return nil
+}
+
 func (c *ConnectorOrchestrator) List(ctx context.Context) map[string]*connector.Instance {
 	return c.connectors.List(ctx)
 }
@@ -126,16 +162,37 @@ func (c *ConnectorOrchestrator) Get(ctx context.Context, id string) (*connector.
 }
 
 func (c *ConnectorOrchestrator) Delete(ctx context.Context, id string) error {
+	// Unlocked read: it finds the pipeline whose lock to take. A connector never
+	// moves between pipelines, so the key is stable (#2992).
+	conn, err := c.connectors.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+
+	var hold writeHold
+	defer hold.release()
 	var mark mutationMark
 	defer mark.release()
 	var r rollback.R
 	defer r.MustExecute()
+
+	// guard: orchestrator-write-lock-connectors-delete tests=^TestConfigWrites_Exclusion$
+	err = hold.acquire(ctx, (*base)(c), conn.PipelineID, "connectors.Delete")
+	if err != nil {
+		return err
+	}
+
 	txn, ctx, err := c.db.NewTransaction(ctx, true)
 	if err != nil {
 		return cerrors.Errorf("could not create db transaction: %w", err)
 	}
 	r.AppendPure(txn.Discard)
-	conn, err := c.connectors.Get(ctx, id)
+
+	// A Processors.Create under this connector may have finished, or the
+	// connector may have been replaced, while this call waited: the attached
+	// processors tested below are the ones there now.
+	// guard: orchestrator-recheck-connectors-delete tests=^TestConfigWrites_Recheck$
+	conn, err = c.connectors.Get(ctx, id)
 	if err != nil {
 		return err
 	}
@@ -204,15 +261,8 @@ func (c *ConnectorOrchestrator) Delete(ctx context.Context, id string) error {
 }
 
 func (c *ConnectorOrchestrator) Update(ctx context.Context, id string, plugin string, config connector.Config) (*connector.Instance, error) {
-	var mark mutationMark
-	defer mark.release()
-	var r rollback.R
-	defer r.MustExecute()
-	txn, ctx, err := c.db.NewTransaction(ctx, true)
-	if err != nil {
-		return nil, cerrors.Errorf("could not create db transaction: %w", err)
-	}
-	r.AppendPure(txn.Discard)
+	// Unlocked read: it finds the pipeline whose lock to take and refuses early,
+	// before Validate starts a plugin process (#2992).
 	conn, err := c.connectors.Get(ctx, id)
 	if err != nil {
 		return nil, err
@@ -222,7 +272,6 @@ func (c *ConnectorOrchestrator) Update(ctx context.Context, id string, plugin st
 		// sentinel wrapped, ConduitError adds the code.
 		return nil, immutableProvisionedByConfigErr(fmt.Sprintf("connector %q cannot be updated", conn.ID))
 	}
-
 	pl, err := c.pipelines.Get(ctx, conn.PipelineID)
 	if err != nil {
 		return nil, err
@@ -235,38 +284,71 @@ func (c *ConnectorOrchestrator) Update(ctx context.Context, id string, plugin st
 		return nil, pipelineRunningErr(pipeline.ErrPipelineRunning.Error())
 	}
 
-	// An omitted plugin keeps the stored one. Without this, a request that
-	// leaves "plugin" out stored an empty plugin, and the connector could be
-	// neither started nor updated again.
-	plugin, err = effectiveUpdatePlugin(conn.Plugin, plugin)
+	// What an update stores is derived from what is stored now (an omitted
+	// plugin, a "***" setting). Derive it, validate it, and redo the derivation
+	// under the lock below: a difference means another write got in between.
+	requestedPlugin, requestedSettings := plugin, config.Settings
+	preparedPlugin, preparedSettings, err := prepareConnectorUpdate(conn, requestedPlugin, requestedSettings)
 	if err != nil {
 		return nil, err
 	}
-
-	// "***" (the API's redaction placeholder) keeps the stored value, so a
-	// redacted GET -> UPDATE round trip does not overwrite credentials (#2913).
-	// Before Validate, so the plugin validates the real values.
-	config.Settings, err = restoreRedactedSettingsForPlugin(conn.Plugin, plugin, conn.Config.Settings, config.Settings, "/config/settings")
-	if err != nil {
-		return nil, err
-	}
+	config.Settings = preparedSettings
 
 	// Validate against the plugin that will be stored, not the one being
 	// replaced: validating against the old one let a plugin change through
 	// unchecked, and made a connector whose stored plugin was already empty
 	// impossible to repair.
-	err = c.Validate(ctx, conn.Type, plugin, config)
+	err = c.Validate(ctx, conn.Type, preparedPlugin, config)
 	if err != nil {
 		return nil, err
 	}
-	// #2961: Validate may start a plugin process, so it runs before the mark;
-	// the IsActive test above is the early refusal, this the authoritative one.
+
+	// #2961: Validate may start a plugin process, so it runs before the lock
+	// and the mark (#2992: the write lock is never held across it).
+	var hold writeHold
+	defer hold.release()
+	var mark mutationMark
+	defer mark.release()
+	var r rollback.R
+	defer r.MustExecute()
+
+	// guard: orchestrator-write-lock-connectors-update tests=^TestConfigWrites_Exclusion$
+	err = hold.acquire(ctx, (*base)(c), pl.ID, "connectors.Update")
+	if err != nil {
+		return nil, err
+	}
+
+	txn, ctx, err := c.db.NewTransaction(ctx, true)
+	if err != nil {
+		return nil, cerrors.Errorf("could not create db transaction: %w", err)
+	}
+	r.AppendPure(txn.Discard)
+
+	conn, err = c.connectors.Get(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if conn.ProvisionedBy != connector.ProvisionTypeAPI {
+		// Invariant: errors.Is(err, ErrImmutableProvisionedByConfig) still holds —
+		// sentinel wrapped, ConduitError adds the code.
+		return nil, immutableProvisionedByConfigErr(fmt.Sprintf("connector %q cannot be updated", conn.ID))
+	}
+	// What was validated must be what is stored (see above).
+	currentPlugin, currentSettings, err := prepareConnectorUpdate(conn, requestedPlugin, requestedSettings)
+	if err != nil {
+		return nil, err
+	}
+	if currentPlugin != preparedPlugin || !maps.Equal(currentSettings, preparedSettings) {
+		return nil, staleValidationErr("connectors.Update", fmt.Sprintf("connector %q", conn.ID))
+	}
+	// #2961: the early IsActive test above is the early refusal, this the
+	// authoritative one.
 	if err := mark.acquire(c.lifecycle, pl.ID, pipeline.ErrPipelineRunning.Error()); err != nil {
 		return nil, err
 	}
 
 	oldConfig := conn.Config
-	conn, err = c.connectors.Update(ctx, id, plugin, config)
+	conn, err = c.connectors.Update(ctx, id, preparedPlugin, config)
 	if err != nil {
 		return nil, err
 	}
@@ -280,6 +362,27 @@ func (c *ConnectorOrchestrator) Update(ctx context.Context, id string, plugin st
 	}
 	r.Skip()
 	return conn, nil
+}
+
+// prepareConnectorUpdate derives what an update of conn stores from what the
+// request names and what is stored: an omitted plugin keeps the stored one,
+// and a "***" setting keeps the stored value.
+func prepareConnectorUpdate(conn *connector.Instance, plugin string, settings map[string]string) (string, map[string]string, error) {
+	// An omitted plugin keeps the stored one. Without this, a request that
+	// leaves "plugin" out stored an empty plugin, and the connector could be
+	// neither started nor updated again.
+	plugin, err := effectiveUpdatePlugin(conn.Plugin, plugin)
+	if err != nil {
+		return "", nil, err
+	}
+	// "***" (the API's redaction placeholder) keeps the stored value, so a
+	// redacted GET -> UPDATE round trip does not overwrite credentials (#2913).
+	// Before Validate, so the plugin validates the real values.
+	settings, err = restoreRedactedSettingsForPlugin(conn.Plugin, plugin, conn.Config.Settings, settings, "/config/settings")
+	if err != nil {
+		return "", nil, err
+	}
+	return plugin, settings, nil
 }
 
 func (c *ConnectorOrchestrator) Validate(
