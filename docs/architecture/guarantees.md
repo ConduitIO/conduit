@@ -196,22 +196,26 @@ persister's debounce batch to flush and waits for the final deferred ack to actu
 last position is durable and the plugin learns about it while the stream is still open. If a crash
 (`kill -9`) happens instead, the last flushed position is the resume point, so nothing is skipped.
 
-The stop is bounded, and the bound differs by engine. The budget is the constant `exitTimeout`, 30 s
-(`pkg/conduit/runtime.go`); it is not configurable on main.
+The stop is bounded, and the bound differs by engine. The budget is `shutdown.timeout` (default 30 s, minimum 1 s;
+flag `--shutdown.timeout`, env `CONDUIT_SHUTDOWN_TIMEOUT`). One deadline, started when the shutdown starts, is shared by
+the drain and the close of the gRPC and HTTP APIs, so none of them gets a timeout of its own
+(`pkg/conduit/shutdown_budget.go`, #3492). The figures below are for the default.
 
 - **v2.** `Service.Shutdown` (`pkg/lifecycle-poc/shutdown.go`) arms the forced stop before it asks for the graceful
   one, because a graceful stop parks behind a destination that never acks (`Worker.Stop` waits for the
   processing lock the write holds). It divides the budget into six steps and forces the stop at the start of the
-  last, 25 s after the signal, then joins everything it started and returns by 30 s whatever a destination does
+  last (five sixths of the budget, 25 s at the default) after the signal, then joins everything it started and returns
+  by the end of the budget whatever a destination does
   ([#2990](https://github.com/ConduitIO/conduit/issues/2990), #3482, #3628). A clean drain exits 0. A drain that was
-  forced, or that left something running at 30 s, returns `lifecycle_v2.shutdown_forced`
+  forced, or that left something running at the end of the budget, returns `lifecycle_v2.shutdown_forced`
   (`CodeShutdownForced`) and `conduit run` exits 1 (#3492; runbook
   [Forced stop at shutdown](../operations/shutdown-forced.md)). A forced stop acks nothing: whatever the
   destination had not acknowledged stays unacked upstream and is delivered again on the next start, as after
   `kill -9`.
-- **v1.** `registerCleanupV1` calls `StopAll` and then `Service.Wait(exitTimeout)`, so the process stops waiting
-  after 30 s. Nothing forces the run to end earlier, and a healthy drain longer than 30 s is cut off by the
-  process exit rather than by a forced stop. The exit status for this case was not changed by the v2 work.
+- **v1.** `registerCleanupV1` runs `StopAll` and then `Service.Wait` inside the same budget (`stopWithinBudget`), so
+  the process stops waiting at the end of it, even if `StopAll` is parked. Nothing forces the run to end earlier, and a
+  healthy drain longer than the budget is cut off by the process exit rather than by a forced stop. The exit status for
+  this case was not changed by the v2 work.
 - **Processors.** A processor's `Teardown` is given 10 s (less if the stop deadline is nearer) and then abandoned,
   so a panic that left a lock held cannot hang the stop (`processor.teardown_timeout`, #3479; runbook
   [Processor panic](../operations/processor-panic.md)).
@@ -222,10 +226,11 @@ decides, and then the pipeline degrades, because the processor's state is unknow
 Under the default DLQ the code is on the engine-fatal list, so the pipeline degrades at once instead of cycling
 through `Recovering`.
 
-**What it does not promise.** A drain longer than the budget. On v2 a healthy pipeline whose drain takes more than
-25 s is cut short and replays what was unacked, and `conduit run` exits 1; size supervisors' stop timeouts above
-30 s. On v1 a destination that never acks is not drained at all; the process exits at the budget and the records
-replay. A deterministically failing record with the default DLQ keeps the pipeline in `Recovering` until
+**What it does not promise.** A drain longer than the budget. On v2 a healthy pipeline whose drain takes more than five
+sixths of `shutdown.timeout` (25 s at the default) is cut short and replays what was unacked, and `conduit run` exits
+1; raise `shutdown.timeout` for such a drain and size supervisors' stop timeouts a few seconds above it. On v1 a
+destination that never acks is not drained at all; the process exits at the budget and the records replay. A
+deterministically failing record with the default DLQ keeps the pipeline in `Recovering` until
 `pipelines.error-recovery.max-same-record-retries` is set; it is off by default
 ([#2997](https://github.com/ConduitIO/conduit/issues/2997) is open for the default).
 

@@ -646,7 +646,7 @@ func (e *Engine) Run(ctx context.Context) (*Handle, error) {
 //
 // If ctx is done before the drain completes, Stop returns a coded timeout
 // error without blocking forever; the underlying drain continues in the
-// background (Runtime.Run's own registerCleanup timeout, exitTimeout, still
+// background (Runtime.Run's own shutdown budget, Config.Shutdown.Timeout, still
 // applies) — a subsequent Stop call returns the same timeout result rather
 // than re-waiting, per the idempotency guarantee above. A ctx that is already
 // done when Stop is called does not wait at all: the result is the drain

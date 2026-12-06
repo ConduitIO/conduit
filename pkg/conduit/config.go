@@ -451,6 +451,22 @@ type Config struct {
 		} `mapstructure:"avro"`
 	} `mapstructure:"schema"`
 
+	// Shutdown configures how long the process may take to stop after a
+	// SIGTERM, SIGINT or context cancellation (#3492).
+	Shutdown struct {
+		// Timeout is the one budget every shutdown step shares: the pipeline
+		// drain (on arch-v2 the forced stop starts in its last sixth, see
+		// pkg/lifecycle-poc.Service.Shutdown), the wait of the classic engine,
+		// and the close of the gRPC and HTTP APIs. The clock starts when the
+		// shutdown starts and is not restarted by any step, so the time from
+		// signal to exit is bounded by it (plus the connector position flush
+		// and the database close, which run after the drain). Process-wide,
+		// not per pipeline. Must be positive; there is no upper cap: a forced
+		// stop redelivers unacknowledged records on the next start, so a long
+		// budget trades only shutdown speed. Default: 30s.
+		Timeout time.Duration `long:"shutdown.timeout" mapstructure:"timeout" usage:"total time the process may take to stop after SIGTERM or SIGINT, shared by the pipeline drain and the API servers' close; on the arch-v2 engine pipelines still running at five sixths of it are stopped forcefully and the process exits non-zero with lifecycle_v2.shutdown_forced (see docs/operations/shutdown-forced.md); minimum 1s; set the Kubernetes terminationGracePeriodSeconds a few seconds above it"`
+	} `mapstructure:"shutdown"`
+
 	Preview struct {
 		// PipelineArchV2 runs pipelines on the preview engine
 		// (pkg/lifecycle-poc) instead of the classic default (pkg/lifecycle).
@@ -563,6 +579,7 @@ func DefaultConfigWithBasePath(basePath string) Config {
 	cfg.Pipelines.ErrorRecovery.MaxRetries = lifecycle.InfiniteRetriesErrRecovery
 	cfg.Pipelines.ErrorRecovery.MaxRetriesWindow = 5 * time.Minute
 	cfg.Pipelines.ErrorRecovery.MaxSameRecordRetries = recoverytrack.Off
+	cfg.Shutdown.Timeout = DefaultShutdownTimeout
 
 	cfg.SchemaRegistry.Type = SchemaRegistryTypeBuiltin
 	cfg.SchemaRegistry.Confluent.Authentication.Type = SchemaRegistryAuthTypeNone
@@ -751,6 +768,34 @@ func (c Config) validateSchemaConfig() error {
 	return nil
 }
 
+// DefaultShutdownTimeout is the default of shutdown.timeout. It is the value
+// the engine used before the setting existed, so an upgrade changes nothing.
+const DefaultShutdownTimeout = 30 * time.Second
+
+// MinShutdownTimeout is the smallest accepted shutdown.timeout. It also catches
+// a bare number in conduit.yaml, which YAML decoding reads as nanoseconds.
+const MinShutdownTimeout = time.Second
+
+// ShutdownTimeoutConfigPath is the config path of Config.Shutdown.Timeout.
+const ShutdownTimeoutConfigPath = "shutdown.timeout"
+
+// validateShutdownConfig refuses a shutdown budget below MinShutdownTimeout.
+// A zero budget would force-stop every pipeline the instant the process is
+// asked to stop, and a negative one has no meaning; failing closed at startup
+// is better than discovering either at the first SIGTERM (invariant 7). The
+// error is coded (common.invalid_argument) and carries the config path and a
+// fix.
+func (c Config) validateShutdownConfig() error {
+	if d := c.Shutdown.Timeout; d < MinShutdownTimeout {
+		ce := conduiterr.New(conduiterr.CodeInvalidArgument,
+			fmt.Sprintf("%q config value must be at least %s (got: %s); a bare number in conduit.yaml is read as nanoseconds, so add a unit", ShutdownTimeoutConfigPath, MinShutdownTimeout, d))
+		ce.ConfigPath = ShutdownTimeoutConfigPath
+		ce.Suggestion = "set " + ShutdownTimeoutConfigPath + " to a duration of at least 1s with a unit, such as 30s (the default); a forced stop redelivers unacknowledged records on the next start, so a longer budget only makes shutdown slower"
+		return ce
+	}
+	return nil
+}
+
 // egressCeiling translates the operator's engine-level egress config
 // (processors.egress.*) into the egress.Policy ceiling handed to the processor
 // service via processor.WithEgressCeiling. It is the single source of truth for
@@ -866,6 +911,10 @@ func (c Config) Validate() error {
 	}
 
 	if err := c.validateSchemaConfig(); err != nil {
+		return err
+	}
+
+	if err := c.validateShutdownConfig(); err != nil {
 		return err
 	}
 

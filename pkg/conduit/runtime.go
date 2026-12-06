@@ -82,10 +82,6 @@ import (
 	"gopkg.in/tomb.v2"
 )
 
-const (
-	exitTimeout = 30 * time.Second
-)
-
 // Runtime sets up all services for serving and monitoring a Conduit instance.
 type Runtime struct {
 	Config Config
@@ -159,6 +155,9 @@ type Runtime struct {
 	// which returns only once that goroutine has: no lock needed. Run returns
 	// it, so the entrypoint exits non-zero for a forced stop (#3492).
 	shutdownErr error
+
+	// shutdownBudget is the one deadline every shutdown step shares (#3492).
+	shutdownBudget shutdownBudget
 }
 
 // CloseDB closes r.DB exactly once, no matter how many times or from how many
@@ -489,6 +488,7 @@ func NewRuntime(cfg Config, opts ...RuntimeOption) (*Runtime, error) {
 		apiToken: apiToken,
 
 		connectorPersister: connectorPersister,
+		shutdownBudget:     shutdownBudget{timeout: cfg.Shutdown.Timeout},
 
 		logger:                  logger,
 		metricsGrpcStatsHandler: statsHandler,
@@ -1114,14 +1114,12 @@ func (r *Runtime) registerCleanupV1(t *tomb.Tomb) {
 		ctx := context.Background()
 
 		// t.Err() can be nil, when we had a call: t.Kill(nil)
-		// t.Err() will be context.Canceled, if the tomb's context was canceled
-		if t.Err() == nil || cerrors.Is(t.Err(), context.Canceled) {
-			ls.StopAll(ctx, pipeline.ErrGracefulShutdown)
-		} else {
+		reason := pipeline.ErrGracefulShutdown
+		if t.Err() != nil && !cerrors.Is(t.Err(), context.Canceled) {
 			// tomb died due to a real error
-			ls.StopAll(ctx, cerrors.Errorf("conduit experienced an error: %w", t.Err()))
+			reason = cerrors.Errorf("conduit experienced an error: %w", t.Err())
 		}
-		err := ls.Wait(exitTimeout)
+		err := stopWithinBudget(&r.shutdownBudget, func() { ls.StopAll(ctx, reason) }, ls.Wait)
 		t.Go(func() error {
 			r.connectorPersister.Wait()
 			return r.CloseDB()
@@ -1139,10 +1137,10 @@ func (r *Runtime) registerCleanupV2(t *tomb.Tomb) {
 
 		// Invariant 7 (#2990): Shutdown arms the forced stop before it asks for
 		// the graceful one, so a pipeline wedged on a destination that never
-		// acks cannot hold the process past exitTimeout. It joins what it
+		// acks cannot hold the process past shutdown.timeout. It joins what it
 		// started before returning, so the persister flush and the DB close
 		// below never run under a StopAll still touching pipelines (#3492).
-		err := ls.Shutdown(ctx, exitTimeout, func(left time.Duration) {
+		err := shutdownPipelinesV2(ctx, ls, &r.shutdownBudget, func(left time.Duration) {
 			r.logger.Info(ctx).Msgf("waiting for pipelines to stop running (time left: %s)", left)
 		})
 		switch {
@@ -1617,18 +1615,7 @@ func (r *Runtime) serveGRPC(
 	})
 	t.Go(func() error {
 		<-t.Dying()
-		gracefullyStopped := make(chan struct{})
-		go func() {
-			defer close(gracefullyStopped)
-			srv.GracefulStop()
-		}()
-
-		select {
-		case <-gracefullyStopped:
-			return nil // server stopped as expected
-		case <-time.After(exitTimeout):
-			return cerrors.Errorf("timeout %v exceeded while closing grpc server", exitTimeout)
-		}
+		return stopGRPCWithin(srv, &r.shutdownBudget)
 	})
 
 	return ln.Addr(), nil
@@ -1712,10 +1699,8 @@ func (r *Runtime) serveHTTP(
 	})
 	t.Go(func() error {
 		<-t.Dying()
-		// start server shutdown with a timeout, use fresh context
-		ctx, cancel := context.WithTimeout(context.Background(), exitTimeout)
-		defer cancel()
-		return srv.Shutdown(ctx)
+		// start server shutdown with the shared deadline, use fresh context
+		return shutdownHTTPWithin(srv, &r.shutdownBudget)
 	})
 
 	return ln.Addr(), nil
