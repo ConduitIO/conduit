@@ -131,8 +131,9 @@ func (p *ProcessorOrchestrator) Create(
 		if err != nil {
 			return nil, err
 		}
-		prevIDs := slices.Clone(parentConn.ProcessorIDs)
-		prevUpdatedAt := parentConn.UpdatedAt
+		parentSnap := parentConn.Snapshot()
+		prevIDs := parentSnap.ProcessorIDs
+		prevUpdatedAt := parentSnap.UpdatedAt
 		_, err = p.connectors.AddProcessor(ctx, parent.ID, proc.ID)
 		if err != nil {
 			return nil, cerrors.Errorf("could not add processor to connector: %w", err)
@@ -154,18 +155,32 @@ func (p *ProcessorOrchestrator) Create(
 	}
 
 	r.Skip() // skip rollback
+	// The live instance stays in the service; the caller gets a copy (#3651).
+	// guard: orchestrator-processors-create-snapshot tests=^TestAPIReads_ReturnSnapshots$
+	proc = proc.Snapshot()
 	return proc, err
 }
 
+// List returns a snapshot of every processor, keyed by ID (#3651). The API
+// reads the result field by field while writes on any pipeline change the live
+// instances, so it must not hold them: see processor.Instance.Snapshot.
 func (p *ProcessorOrchestrator) List(ctx context.Context) map[string]*processor.Instance {
-	return p.processors.List(ctx)
+	live := p.processors.List(ctx)
+	out := make(map[string]*processor.Instance, len(live))
+	for id, proc := range live {
+		// guard: orchestrator-processors-list-snapshot tests=^TestAPIReads_ReturnSnapshots$
+		proc = proc.Snapshot()
+		out[id] = proc
+	}
+	return out
 }
 
 func (p *ProcessorOrchestrator) InspectIn(
 	ctx context.Context,
 	id string,
 ) (*inspector.Session, error) {
-	proc, err := p.Get(ctx, id)
+	// The live instance, not Get's snapshot: only it has inspectors.
+	proc, err := p.processors.Get(ctx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -177,7 +192,8 @@ func (p *ProcessorOrchestrator) InspectOut(
 	ctx context.Context,
 	id string,
 ) (*inspector.Session, error) {
-	proc, err := p.Get(ctx, id)
+	// The live instance, not Get's snapshot: only it has inspectors.
+	proc, err := p.processors.Get(ctx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -185,8 +201,15 @@ func (p *ProcessorOrchestrator) InspectOut(
 	return proc.InspectOut(ctx, proc.ID), nil
 }
 
+// Get returns a snapshot of the processor (#3651), see List.
 func (p *ProcessorOrchestrator) Get(ctx context.Context, id string) (*processor.Instance, error) {
-	return p.processors.Get(ctx, id)
+	proc, err := p.processors.Get(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	// guard: orchestrator-processors-get-snapshot tests=^TestAPIReads_ReturnSnapshots$
+	proc = proc.Snapshot()
+	return proc, nil
 }
 
 func (p *ProcessorOrchestrator) Update(ctx context.Context, id string, plugin string, cfg processor.Config) (*processor.Instance, error) {
@@ -239,9 +262,10 @@ func (p *ProcessorOrchestrator) Update(ctx context.Context, id string, plugin st
 	}
 	// provisioned by API; what a rollback restores is what is stored now, read
 	// under the lock, not what an earlier write has since replaced (#2992).
-	oldPlugin := proc.Plugin
-	oldConfig := proc.Config
-	oldUpdatedAt := proc.UpdatedAt
+	old := proc.Snapshot()
+	oldPlugin := old.Plugin
+	oldConfig := old.Config
+	oldUpdatedAt := old.UpdatedAt
 
 	// Invariant 2: admitted by run liveness, not status (#2899 item 2): a
 	// starting or recovering run counts.
@@ -287,6 +311,8 @@ func (p *ProcessorOrchestrator) Update(ctx context.Context, id string, plugin st
 	}
 
 	r.Skip() // skip rollback
+	// guard: orchestrator-processors-update-snapshot tests=^TestAPIReads_ReturnSnapshots$
+	proc = proc.Snapshot()
 	return proc, err
 }
 

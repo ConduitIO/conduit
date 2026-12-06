@@ -163,7 +163,7 @@ func (d *Destination) Open(ctx context.Context) (err error) {
 
 		if lifecycleEventTriggered {
 			// when a lifecycle event is successfully triggered we consider the config active
-			d.Instance.LastActiveConfig = d.Instance.Config
+			d.Instance.markConfigActive()
 			// persist connector in the next batch to store last active config
 			err = d.Instance.persister.Persist(ctx, d.Instance, 1, func(err error) {
 				if err != nil {
