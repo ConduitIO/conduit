@@ -474,3 +474,42 @@ func TestCheck_LoadErrorsAreNotCodedRefusals(t *testing.T) {
 	is.True(!coded) // a missing processor is a lookup failure, not a placement refusal
 	is.True(fmt.Sprint(err) != "")
 }
+
+// An encoder somewhere in the pipeline is not enough: every path from a
+// Debezium-mode source to every destination needs one (invariant 6).
+func TestCheck_EncodeMissingOnSomePath(t *testing.T) {
+	t.Run("encoder on kafka, second destination without one", func(t *testing.T) {
+		w := newWorld()
+		w.proc("enc", "builtin:debezium.encode", "")
+		w.source("src", "builtin:postgres", map[string]string{"debezium.enabled": "true"})
+		w.dest("dst", "builtin:kafka", nil, "enc")
+		w.dest("file", "builtin:file", nil)
+		wantCode(t, w.check(), CodeEncodeMissing)
+	})
+	t.Run("two debezium sources, encoder on only one", func(t *testing.T) {
+		w := newWorld()
+		w.proc("enc", "builtin:debezium.encode", "")
+		w.source("src", "builtin:postgres", map[string]string{"debezium.enabled": "true"}, "enc")
+		w.source("src2", "builtin:postgres", map[string]string{"debezium.enabled": "true"})
+		w.dest("dst", "builtin:kafka", nil)
+		wantCode(t, w.check(), CodeEncodeMissing)
+	})
+	t.Run("second source is not in debezium mode: no encoder needed on its path", func(t *testing.T) {
+		w := newWorld()
+		w.proc("enc", "builtin:debezium.encode", "")
+		w.source("src", "builtin:postgres", map[string]string{"debezium.enabled": "true"}, "enc")
+		w.source("src2", "builtin:postgres", nil)
+		w.dest("dst", "builtin:kafka", nil)
+		is.New(t).NoErr(w.check())
+	})
+	t.Run("encoders on every destination cover every source", func(t *testing.T) {
+		w := newWorld()
+		w.proc("enc1", "builtin:debezium.encode", "")
+		w.proc("enc2", "builtin:debezium.encode", "")
+		w.source("src", "builtin:postgres", map[string]string{"debezium.enabled": "true"})
+		w.source("src2", "builtin:postgres", map[string]string{"debezium.enabled": "true"})
+		w.dest("d1", "builtin:kafka", nil, "enc1")
+		w.dest("d2", "builtin:kafka", nil, "enc2")
+		is.New(t).NoErr(w.check())
+	})
+}

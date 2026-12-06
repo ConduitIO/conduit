@@ -196,10 +196,10 @@ func (a *avroSerializer) resolveLatest(ctx context.Context, k avroCacheKey, e av
 			"Check that the Confluent Schema Registry is reachable and that the subject exists; the record is retried.")
 	}
 	if !e.checked || ss.ID != e.checkedID {
+		// Invariant 6: never write data under an ID whose schema is not the
+		// one the data was encoded for.
+		// guard: latest_schema_matches tests=^TestAvroUseLatest$
 		if !sameAvroSchema(ss.Schema.Schema, e.text) {
-			// guard: latest_schema_matches tests=TestAvroUseLatest
-			// Invariant 6: never write data under an ID whose schema is not the
-			// one the data was encoded for.
 			return avroEntry{}, newCoded(CodeLatestSchemaMismatch,
 				"the latest registered schema of subject "+e.subject+" is not the schema Debezium would register for this record",
 				"Register the schema the source now produces under the subject, or set schema.use.latest to false so the processor registers it.")

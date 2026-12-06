@@ -274,6 +274,11 @@ The design lists the full set (D1 to D19) with each comparison rule.
 - `tests/debezium/diff.sh <version> <converter>`: a real Conduit pipeline on a real Postgres, Kafka and Schema
   Registry, compared with the goldens by `goldendiff -stream-only`. It compares the streaming events; snapshot
   reads, the transaction topic and logical messages are dropped from the expected side and reported. All ten
-  version and converter combinations reproduced the goldens when it was introduced.
+  version and converter combinations reproduced the goldens when it was introduced, with a Conduit binary built
+  with `go mod edit -replace` onto the unreleased branches of `conduit-connector-postgres#499` and
+  `conduit-connector-kafka#361`, not the connector versions pinned in `go.mod`, which lack the feature. The
+  commit SHAs of that run were not recorded. The branch heads on 2026-12-04 were `7ba2bc53` (postgres#499) and
+  `222b97f2` (kafka#361); to reproduce, build with those and run `tests/debezium/diff.sh`. Once both connectors
+  are released and `go.mod` is bumped, the `debezium-diff.yml` workflow runs this on the pinned versions.
 - `.github/workflows/debezium-golden.yml`: re-captures the goldens from the pinned Debezium images weekly and
   fails if they stop reproducing.

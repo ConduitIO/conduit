@@ -39,8 +39,9 @@
 //   - debezium.capability_reserved: no connector or DLQ setting uses the
 //     reserved conduit.capability.* prefix.
 //   - debezium.dlq_not_halting: the DLQ halts on the first failed record.
-//   - debezium.encode_missing: a source with debezium.enabled has an encoder in
-//     its pipeline.
+//   - debezium.encode_missing: every path from a source with debezium.enabled
+//     to each destination has an encoder (on the source, at pipeline level or
+//     on that destination).
 //   - debezium.standalone_before_encode: no standalone processor or source
 //     connector sits before the encoder (issue #3124).
 //
@@ -175,7 +176,7 @@ func Check(ctx context.Context, pl *pipeline.Instance, env Env) error {
 			return err
 		}
 	}
-	return nil
+	return checkCovered(pl, t, enabled, encoders)
 }
 
 func load(ctx context.Context, pl *pipeline.Instance, env Env) (*topology, error) {
@@ -348,6 +349,51 @@ func checkMissing(pl *pipeline.Instance, t *topology, enabled map[int]bool) erro
 			fmt.Sprintf("/connectors/%d/settings/%s", i, debeziumEnabledSetting),
 			fmt.Sprintf("pipeline %s: source connector %q runs in Debezium mode but the pipeline has no %s processor, so typed records would reach the destination unencoded", pl.ID, id, encodePlugin),
 			"add the debezium.encode processor as the last processor on the destination connector, or set debezium.enabled to false")
+	}
+	return nil
+}
+
+// checkCovered requires a debezium.encode on every path from each source in
+// Debezium mode to each destination. An encoder somewhere in the pipeline is
+// not enough: one on the Kafka destination leaves a second destination
+// receiving typed records, and one on a single source leaves the other
+// Debezium source unencoded. A path is covered by an encoder on the source, at
+// pipeline level, or on the destination itself.
+func checkCovered(pl *pipeline.Instance, t *topology, enabled map[int]bool, encs []located) error {
+	pipelineWide := false
+	bySource := map[int]bool{}
+	byDest := map[int]bool{}
+	for _, e := range encs {
+		switch e.scope {
+		case scopePipeline:
+			pipelineWide = true
+		case scopeSource:
+			bySource[e.idx] = true
+		default:
+			byDest[e.idx] = true
+		}
+	}
+	for i, src := range t.sources {
+		if !enabled[i] {
+			continue
+		}
+		for j, dest := range t.dests {
+			// Invariant 6: typed records with debezium.* metadata never reach a
+			// destination unencoded; an uncovered path refuses the start.
+			// guard: startcheck-every-path-encoded tests=^(TestCheck_EncodeMissingOnSomePath|TestStart_RefusesDebeziumSourceWithAnUnencodedPath)$
+			if !pipelineWide && !bySource[i] && !byDest[j] {
+				src.RLock()
+				sid := src.ID
+				src.RUnlock()
+				dest.RLock()
+				did := dest.ID
+				dest.RUnlock()
+				return refuse(CodeEncodeMissing,
+					fmt.Sprintf("/connectors/%d/settings/%s", i, debeziumEnabledSetting),
+					fmt.Sprintf("pipeline %s: source connector %q runs in Debezium mode but no %s processor sits on its path to destination connector %q, so typed records would reach it unencoded", pl.ID, sid, encodePlugin, did),
+					"add the debezium.encode processor as the last processor on every destination connector the source feeds (or on the source, or at pipeline level), or set debezium.enabled to false")
+			}
+		}
 	}
 	return nil
 }

@@ -215,3 +215,62 @@ func TestStart_ConfigCannotChangeBetweenTheCheckAndTheBuild(t *testing.T) {
 	is.True(ok)
 	unlock()
 }
+
+// startCheckTopologyService builds a service over a pipeline with the given
+// connectors (attached in order) and processors.
+func startCheckTopologyService(t *testing.T, procs map[string]string, conns ...*connector.Instance) (*Service, *pipeline.Instance, *startCheckPlugins) {
+	t.Helper()
+	is := is.New(t)
+	ctx := context.Background()
+	logger := log.New(zerolog.Nop())
+	ps := pipeline.NewService(logger, &inmemory.DB{})
+	pl, err := ps.Create(ctx, uuid.NewString(), pipeline.Config{Name: "start-check"}, pipeline.ProvisionTypeConfig)
+	is.NoErr(err)
+	pi := testProcessorService{}
+	for id, plug := range procs {
+		pi[id] = &processor.Instance{ID: id, Plugin: plug}
+	}
+	cs := testConnectorService{}
+	for _, c := range conns {
+		cs[c.ID] = c
+		_, err = ps.AddConnector(ctx, pl.ID, c.ID)
+		is.NoErr(err)
+	}
+	plugins := &startCheckPlugins{}
+	return NewService(logger, testErrRecoveryCfg(), cs, pi, plugins, ps, false), pl, plugins
+}
+
+func dbzSource(id string, procs ...string) *connector.Instance {
+	return &connector.Instance{ID: id, Type: connector.TypeSource, Plugin: "builtin:postgres", Config: connector.Config{Settings: map[string]string{"debezium.enabled": "true"}}, ProcessorIDs: procs}
+}
+
+func destOf(id, plug string, procs ...string) *connector.Instance {
+	return &connector.Instance{ID: id, Type: connector.TypeDestination, Plugin: plug, ProcessorIDs: procs}
+}
+
+// TestStart_RefusesDebeziumSourceWithAnUnencodedPath: an encoder somewhere in
+// the pipeline is not enough; every path from a Debezium-mode source to every
+// destination needs one, or typed records reach that destination unencoded
+// (invariant 6). Nothing is built, so nothing is read or acked.
+func TestStart_RefusesDebeziumSourceWithAnUnencodedPath(t *testing.T) {
+	procs := map[string]string{"enc": "builtin:debezium.encode"}
+	for name, conns := range map[string][]*connector.Instance{
+		"encoder on kafka, a second destination without one": {
+			dbzSource("src"), destOf("dst", "builtin:kafka", "enc"), destOf("file", "builtin:file"),
+		},
+		"two debezium sources, encoder on only one source": {
+			dbzSource("src", "enc"), dbzSource("src2"), destOf("dst", "builtin:kafka"),
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			is := is.New(t)
+			ls, pl, plugins := startCheckTopologyService(t, procs, conns...)
+			err := ls.Start(context.Background(), pl.ID)
+			is.True(err != nil)
+			ce, ok := conduiterr.Get(err)
+			is.True(ok)
+			is.Equal(ce.Code.Reason(), "debezium.encode_missing")
+			is.Equal(plugins.dispensed.Load(), int32(0))
+		})
+	}
+}
