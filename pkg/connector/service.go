@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -480,6 +481,89 @@ func (s *Service) Update(ctx context.Context, id string, plugin string, data Con
 	}
 
 	return conn, nil
+}
+
+// RestoreConfig puts a connector's plugin, config and update time back to what
+// they were before a failed Update. It is the rollback counterpart of Update
+// (#3643): Update changes the instance in memory and then writes it, so a
+// rollback that called Update again wrote to the store a second time, through
+// a transaction that Commit had already discarded.
+//
+// Like Restore, it writes to the store only when ctx carries no transaction.
+// Inside one the caller is rolling back and discards the transaction, which is
+// what reverts the store; a write issued here would fail with the backend's
+// discarded-transaction error (badger: ErrDiscardedTxn, Postgres: 25P02) and
+// make rollback.R.MustExecute panic. Without a transaction the update reached
+// the store, so this writes the old values back.
+func (s *Service) RestoreConfig(ctx context.Context, id string, plugin string, cfg Config, updatedAt time.Time) error {
+	conn, err := s.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	conn.Plugin = plugin
+	conn.Config = cfg
+	conn.UpdatedAt = updatedAt
+
+	// Invariant 5: the store side of a rolled-back mutation is reverted by
+	// discarding the transaction, never by a second write through it.
+	// guard: connector-restore-config-no-store-write-in-txn tests=^TestService_RestoreConfig_InTransactionDoesNotWrite$
+	if database.TransactionFromContext(ctx) != nil {
+		return nil
+	}
+	return s.store.Set(ctx, id, conn)
+}
+
+// RestoreProcessorIDs puts a connector's processor list back to what it was
+// before a failed AddProcessor or RemoveProcessor (#3643). ids replaces the
+// whole list, so the order is restored exactly; RemoveProcessor shifts the
+// elements of the instance's slice in place, so the caller passes a copy
+// taken before the mutation. updatedAt restores the timestamp the mutation
+// overwrote. The store is written only without a transaction in ctx, for the
+// reason given on RestoreConfig.
+func (s *Service) RestoreProcessorIDs(ctx context.Context, id string, ids []string, updatedAt time.Time) error {
+	conn, err := s.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	conn.ProcessorIDs = slices.Clone(ids)
+	conn.UpdatedAt = updatedAt
+
+	// Invariant 5: see RestoreConfig.
+	// guard: connector-restore-processor-ids-no-store-write-in-txn tests=^TestService_RestoreProcessorIDs_InTransactionDoesNotWrite$
+	if database.TransactionFromContext(ctx) != nil {
+		return nil
+	}
+	return s.store.Set(ctx, id, conn)
+}
+
+// Forget takes a connector that Create just registered back out of the
+// service, for a caller that rolls back a failed operation after Create
+// succeeded (#3643). Unlike Delete it does not run the plugin's deletion hook
+// and does not close the instance: the connector never started, so the plugin
+// has created nothing outside Conduit and there is nothing to release. It
+// returns an error, and changes nothing, if the connector is not registered.
+//
+// Like Restore, it deletes from the store only when ctx carries no
+// transaction; inside one the caller discards the transaction, which drops the
+// record Create staged.
+func (s *Service) Forget(ctx context.Context, id string) error {
+	conn, err := s.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	s.remove(id) // through the lock: #3642
+	measure.ConnectorsGauge.WithValues(strings.ToLower(conn.Type.String())).Dec()
+	conn.inspector.Close() // what Close does for a connector that never started
+
+	// Invariant 5: see RestoreConfig.
+	// guard: connector-forget-no-store-write-in-txn tests=^TestService_Forget_InTransactionDoesNotWrite$
+	if database.TransactionFromContext(ctx) != nil {
+		return nil
+	}
+	if err := s.store.Delete(ctx, id); err != nil {
+		return cerrors.Errorf("could not delete connector instance %v from store: %w", id, err)
+	}
+	return nil
 }
 
 // AddProcessor adds a processor to a connector.

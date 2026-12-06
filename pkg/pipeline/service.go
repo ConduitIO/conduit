@@ -344,6 +344,38 @@ func (s *Service) AddProcessor(ctx context.Context, pipelineID string, processor
 	return pl, err
 }
 
+// RestoreProcessorIDs puts a pipeline's processor list back to what it was
+// before a failed AddProcessor or RemoveProcessor (#3643). It is the processor
+// counterpart of RestoreConnectorIDs and exists for the same reason: neither
+// AddProcessor nor RemoveProcessor is safe to call from a rollback callback,
+// because both write to the store after the caller's transaction is gone.
+//
+// ids replaces the whole list, so the order is restored exactly; the caller
+// passes a copy taken before the mutation, since RemoveProcessor shifts the
+// elements of the instance's slice in place. updatedAt restores the timestamp
+// the mutation overwrote. The store is written only without a transaction in
+// ctx, for the reason given on RestoreConnectorIDs.
+func (s *Service) RestoreProcessorIDs(ctx context.Context, pipelineID string, ids []string, updatedAt time.Time) error {
+	pl, err := s.Get(ctx, pipelineID)
+	if err != nil {
+		return err
+	}
+	pl.ProcessorIDs = slices.Clone(ids)
+	pl.UpdatedAt = updatedAt
+
+	// Invariant 5: the store side of a rolled-back mutation is reverted by
+	// discarding the transaction, never by a second write through it.
+	// guard: pipeline-restore-processor-ids-no-store-write-in-txn tests=^TestService_RestoreProcessorIDs_InTransactionDoesNotWrite$
+	if database.TransactionFromContext(ctx) != nil {
+		return nil
+	}
+	err = s.persist(ctx, pl)
+	if err != nil {
+		return cerrors.Errorf("failed to save pipeline with ID %q: %w", pl.ID, err)
+	}
+	return nil
+}
+
 // RemoveProcessor removes a processor from a pipeline.
 func (s *Service) RemoveProcessor(ctx context.Context, pipelineID string, processorID string) (*Instance, error) {
 	pl, err := s.Get(ctx, pipelineID)

@@ -57,6 +57,13 @@ func TestService_ConcurrentPipelines_NoMapRace(t *testing.T) {
 				// a rollback puts the same instance back, then it goes again
 				is.NoErr(service.Restore(ctx, got))
 				is.NoErr(service.Delete(ctx, id, fakePluginFetcher{}))
+				// a failed commit rolls a Create back with Forget, which drops the
+				// instance from the map the other pipeline is reading
+				fid := id + "-forget"
+				_, err = service.Create(ctx, fid, TypeSource, "test-plugin", pipelineID,
+					Config{Name: fid, Settings: map[string]string{"k": "v"}}, ProvisionTypeAPI)
+				is.NoErr(err)
+				is.NoErr(service.Forget(ctx, fid))
 			}
 		}(p)
 	}

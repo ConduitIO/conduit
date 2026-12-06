@@ -62,6 +62,13 @@ func TestService_ConcurrentPipelines_NoMapRace(t *testing.T) {
 				// a rollback puts the same instance back, then it goes again
 				is.NoErr(service.Restore(ctx, got))
 				is.NoErr(service.Delete(ctx, id))
+				// a failed commit rolls a Create back with Forget, which drops the
+				// instance from the map the other pipeline is reading
+				fid := id + "-forget"
+				_, err = service.Create(ctx, fid, "test-processor", parent,
+					Config{Settings: map[string]string{"k": "v"}, Workers: 1}, ProvisionTypeAPI, "")
+				is.NoErr(err)
+				is.NoErr(service.Forget(ctx, fid))
 			}
 		}(n)
 	}

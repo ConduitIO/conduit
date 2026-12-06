@@ -513,3 +513,64 @@ func (s *Service) Restore(ctx context.Context, instance *Instance) error {
 	}
 	return nil
 }
+
+// RestoreConfig puts a processor's plugin, config and update time back to what
+// they were before a failed Update (#3643). It is the rollback counterpart of
+// Update: Update changes the instance in memory and then writes it, so a
+// rollback that called Update again wrote to the store a second time, through
+// a transaction that Commit had already discarded.
+//
+// It deliberately skips Update's running-instance guard: a rollback restores
+// what the update changed, whatever state the instance is in now.
+//
+// Like Restore, it writes to the store only when ctx carries no transaction;
+// see Restore for why.
+func (s *Service) RestoreConfig(ctx context.Context, id string, plugin string, cfg Config, updatedAt time.Time) error {
+	instance, err := s.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	instance.Plugin = plugin
+	instance.Config = cfg
+	instance.UpdatedAt = updatedAt
+
+	// Invariant 5: the store side of a rolled-back mutation is reverted by
+	// discarding the transaction, never by a second write through it.
+	// guard: processor-restore-config-no-store-write-in-txn tests=^TestService_RestoreConfig_InTransactionDoesNotWrite$
+	if database.TransactionFromContext(ctx) != nil {
+		return nil
+	}
+	if err := s.store.Set(ctx, id, instance); err != nil {
+		return cerrors.Errorf("could not restore processor instance %v in store: %w", id, err)
+	}
+	return nil
+}
+
+// Forget takes a processor that Create just registered back out of the
+// service, for a caller that rolls back a failed operation after Create
+// succeeded (#3643). It is Delete without the running check and without the
+// store write inside a transaction: the caller discards the transaction,
+// which drops the record Create staged, and a delete issued through a
+// discarded transaction fails and would make rollback.R.MustExecute panic.
+// Without a transaction in ctx the record is deleted from the store.
+//
+// It returns an error, and changes nothing, if the processor is not registered.
+func (s *Service) Forget(ctx context.Context, id string) error {
+	instance, err := s.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	s.remove(id) // through the lock: #3642
+	instance.Close()
+	measure.ProcessorsGauge.WithValues(instance.Plugin).Dec()
+
+	// Invariant 5: see RestoreConfig.
+	// guard: processor-forget-no-store-write-in-txn tests=^TestService_Forget_InTransactionDoesNotWrite$
+	if database.TransactionFromContext(ctx) != nil {
+		return nil
+	}
+	if err := s.store.Delete(ctx, id); err != nil {
+		return cerrors.Errorf("could not delete processor instance %v from store: %w", id, err)
+	}
+	return nil
+}
