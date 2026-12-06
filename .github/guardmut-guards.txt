@@ -96,6 +96,7 @@ lifecycle-poc-dlq-closed-after-sink
 lifecycle-poc-dlq-released-on-open-rollback
 lifecycle-poc-dlq-drops-record-content
 lifecycle-poc-shutdown-force-armed-before-graceful-stop
+lifecycle-poc-shutdown-joins-graceful-stop
 lifecycle-poc-waitpipeline-chain
 lifecycle-poc-waitpipeline-last
 lifecycle-reconfigure-refused-runnable-torn-down
