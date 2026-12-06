@@ -268,6 +268,30 @@ func TestConfigWrites_Recheck(t *testing.T) {
 		}
 	})
 
+	t.Run("pipelines.UpdateDLQ finds the pipeline replaced by one a config file owns", func(t *testing.T) {
+		s := newWriteStack(t)
+		pl := s.newPipeline("p")
+		release := s.holdLock(pl.ID)
+		done := s.startQueued(pl.ID, func() error {
+			_, err := s.orc.Pipelines.UpdateDLQ(s.ctx, pl.ID, pipeline.DLQ{
+				Plugin: "builtin:file", Settings: map[string]string{"path": "/tmp/dlq"},
+				WindowSize: 1, WindowNackThreshold: 0,
+			})
+			return err
+		})
+		s.is.NoErr(s.pls.Service.Delete(s.ctx, pl.ID))
+		_, err := s.pls.Service.Create(s.ctx, pl.ID, pipeline.Config{Name: "p-config"}, pipeline.ProvisionTypeConfig)
+		s.is.NoErr(err)
+		release()
+
+		if err := <-done; !cerrors.Is(err, ErrImmutableProvisionedByConfig) {
+			t.Errorf("UpdateDLQ returned %v, want ErrImmutableProvisionedByConfig: it did not repeat the ProvisionedBy check under the lock", err)
+		}
+		if n := s.h.count("pipelines.UpdateDLQ"); n != 0 {
+			t.Errorf("the DLQ of a config-owned pipeline was written (%d times)", n)
+		}
+	})
+
 	t.Run("connectors.Delete finds a processor on the connector that replaced it", func(t *testing.T) {
 		s := newWriteStack(t)
 		pl := s.newPipeline("p")

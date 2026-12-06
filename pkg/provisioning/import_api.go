@@ -70,13 +70,25 @@ func (s *Service) ImportAPI(ctx context.Context, desired config.Pipeline, startA
 		s.afterPreflight()
 	}
 
+	// #2992: the orchestrator writes the same pipeline's connectors and
+	// processors, so the two must not overlap. Taken BEFORE anything is
+	// stopped: a refusal (the lock stayed held, or ctx ended) must change
+	// nothing. Taken after the stop, it left a running pipeline stopped while
+	// the REST adapter told the client to retry, and the retry, seeing a
+	// stopped pipeline, restarted nothing. Declared first, so it is released
+	// last, after the mark.
+	var hold writelock.Hold
+	defer hold.Release()
+	var err error
+	// guard: provisioning-importapi-write-lock tests=^TestKCRESTWrites_Exclusion$
+	err = hold.Acquire(ctx, s.writes, desired.ID, "provisioning.ImportAPI")
+	if err != nil {
+		return err
+	}
 	wasRunning, err := s.isRunning(ctx, desired.ID)
 	if err != nil {
 		return err
 	}
-	// #2992: released last (declared first), after the mark.
-	var hold writelock.Hold
-	defer hold.Release()
 	var unlockMark func()
 	for attempt := 0; ; attempt++ {
 		running, err := s.isRunning(ctx, desired.ID)
@@ -91,15 +103,6 @@ func (s *Service) ImportAPI(ctx context.Context, desired config.Pipeline, startA
 				return cerrors.Errorf("could not stop pipeline %q to change it: %w", desired.ID, err)
 			}
 		}
-		// The orchestrator writes the same pipeline's connectors and
-		// processors; the two must not overlap (#2992). Taken after
-		// StopAndWait, never held across it or across Start, and before the
-		// mark, in the order writelock, then mark.
-		// guard: provisioning-importapi-write-lock tests=^TestKCRESTWrites_Exclusion$
-		err = hold.Acquire(ctx, s.writes, desired.ID, "provisioning.ImportAPI")
-		if err != nil {
-			return err
-		}
 		// The mutation mark refuses every Start until the import has
 		// committed (#2961), so no run is built from a half-applied config.
 		// A refusal means a run was admitted after the stop: stop again.
@@ -109,7 +112,6 @@ func (s *Service) ImportAPI(ctx context.Context, desired config.Pipeline, startA
 		if ok {
 			break
 		}
-		hold.Release() // not held across the next StopAndWait
 		if attempt+1 >= importAPIAttempts {
 			return runAdmittedErr(desired.ID, false)
 		}

@@ -160,6 +160,7 @@ type kcLife struct {
 	marks   int
 	running bool
 	starts  int
+	stops   int
 }
 
 func (l *kcLife) Start(_ context.Context, id string) error {
@@ -182,6 +183,7 @@ func (l *kcLife) StopAndWait(_ context.Context, id string) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.running = false
+	l.stops++
 	if pl, err := l.pls.Get(context.Background(), id); err == nil {
 		pl.SetStatus(pipeline.StatusUserStopped)
 	}
@@ -497,4 +499,88 @@ func TestKCRESTWrites_RefusedPUTRestartDoesNotDeadlock(t *testing.T) {
 	if _, err := s.conns.Get(s.ctx, src.ID); err != nil {
 		t.Errorf("the source connector is gone after a refused PUT: %v", err)
 	}
+}
+
+// holdWriteLock holds the pipeline's shared write lock until the returned
+// function is called, as a slow write of the main API would.
+func (s *kcStack) holdWriteLock(pipelineID string) (release func()) {
+	s.t.Helper()
+	unlock, err := s.prov.WriteLocks().Lock(s.ctx, pipelineID, "connectors.Delete")
+	s.is.NoErr(err)
+	return unlock
+}
+
+// runningPipeline makes pl a pipeline with a live run.
+func (s *kcStack) runningPipeline(pl *pipeline.Instance) {
+	pl.SetStatus(pipeline.StatusRunning)
+	s.life.mu.Lock()
+	s.life.running = true
+	s.life.mu.Unlock()
+}
+
+func (s *kcStack) isRunning() bool {
+	_, running := s.life.state()
+	return running
+}
+
+func (s *kcStack) stopCount() int {
+	s.life.mu.Lock()
+	defer s.life.mu.Unlock()
+	return s.life.stops
+}
+
+// A PUT refused because the pipeline's write lock stays held must change
+// nothing: the kcrest adapter answers it 409 conflict_retry ("retry"), and a
+// retry must then behave as a fresh call. If the refusal came after the pipeline
+// was stopped, the retry would see a stopped pipeline, restart nothing, and
+// answer 200 with the connector stopped.
+func TestImportAPI_BusyRefusalLeavesARunningPipelineRunning(t *testing.T) {
+	s := newKCStack(t, writelock.WithWait(20*time.Millisecond))
+	pl := s.newPipeline()
+	src := s.newSource(pl.ID)
+	s.runningPipeline(pl)
+	desired := desiredWith(pl, src.ID)
+	desired.Connectors[0].Settings = map[string]string{"k": "v2"}
+	restart := func(wasRunning bool) bool { return wasRunning }
+
+	release := s.holdWriteLock(pl.ID)
+	err := s.prov.ImportAPI(s.ctx, desired, restart)
+	s.is.True(cerrors.Is(err, writelock.ErrBusy))
+	s.is.True(s.isRunning())                           // still running: the refusal stopped nothing
+	s.is.Equal(pl.GetStatus(), pipeline.StatusRunning) // status untouched
+	s.is.Equal(s.stopCount(), 0)
+
+	release()
+	// The retry is a fresh call: the pipeline was running, so it is changed and
+	// restarted.
+	s.is.NoErr(s.prov.ImportAPI(s.ctx, desired, restart))
+	s.is.Equal(s.stopCount(), 1)
+	s.is.True(s.isRunning())
+	got, err := s.conns.Get(s.ctx, src.ID)
+	s.is.NoErr(err)
+	s.is.Equal(got.Config.Settings["k"], "v2")
+}
+
+// The same for DELETE: a refused delete must not leave the pipeline stopped.
+func TestDeleteAPI_BusyRefusalLeavesARunningPipelineRunning(t *testing.T) {
+	s := newKCStack(t, writelock.WithWait(20*time.Millisecond))
+	pl := s.newPipeline()
+	s.newSource(pl.ID)
+	s.runningPipeline(pl)
+
+	release := s.holdWriteLock(pl.ID)
+	err := s.prov.DeleteAPI(s.ctx, pl.ID, nil)
+	s.is.True(cerrors.Is(err, writelock.ErrBusy))
+	s.is.True(s.isRunning())
+	s.is.Equal(pl.GetStatus(), pipeline.StatusRunning)
+	s.is.Equal(s.stopCount(), 0)
+	if _, err := s.pls.Get(s.ctx, pl.ID); err != nil {
+		t.Errorf("the pipeline is gone after a refused delete: %v", err)
+	}
+
+	release()
+	s.is.NoErr(s.prov.DeleteAPI(s.ctx, pl.ID, nil)) // the retry deletes it
+	s.is.Equal(s.stopCount(), 1)
+	_, err = s.pls.Get(s.ctx, pl.ID)
+	s.is.True(cerrors.Is(err, pipeline.ErrInstanceNotFound))
 }

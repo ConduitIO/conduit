@@ -58,8 +58,16 @@ func (s *Service) DeleteAPI(ctx context.Context, id string, guard func(ctx conte
 		return ErrNotProvisionedByAPI
 	}
 
+	// #2992: the orchestrator writes this pipeline's connectors and processors
+	// too. Taken BEFORE anything is stopped, so a refusal changes nothing (see
+	// ImportAPI); declared first, so it is released last, after the mark.
 	var hold writelock.Hold
-	defer hold.Release() // #2992: declared first, released last
+	defer hold.Release()
+	// guard: provisioning-deleteapi-write-lock tests=^TestKCRESTWrites_Exclusion$
+	err = hold.Acquire(ctx, s.writes, id, "provisioning.DeleteAPI")
+	if err != nil {
+		return err
+	}
 	var unlockMark func()
 	for attempt := 0; ; attempt++ {
 		running, err := s.isRunning(ctx, id)
@@ -72,20 +80,12 @@ func (s *Service) DeleteAPI(ctx context.Context, id string, guard func(ctx conte
 				return cerrors.Errorf("could not stop pipeline %q to delete it: %w", id, err)
 			}
 		}
-		// The orchestrator writes this pipeline's connectors and processors
-		// too (#2992). Taken after StopAndWait, before the mark.
-		// guard: provisioning-deleteapi-write-lock tests=^TestKCRESTWrites_Exclusion$
-		err = hold.Acquire(ctx, s.writes, id, "provisioning.DeleteAPI")
-		if err != nil {
-			return err
-		}
 		var ok bool
 		unlockMark, ok = s.lifecycleService.TryLockForMutation(id)
 		// guard: provisioning-deleteapi-mark-required tests=^TestDeleteAPI_
 		if ok {
 			break
 		}
-		hold.Release() // not held across the next StopAndWait
 		if attempt+1 >= importAPIAttempts {
 			return runAdmittedErr(id, false)
 		}

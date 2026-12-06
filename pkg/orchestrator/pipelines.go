@@ -207,6 +207,14 @@ func (po *PipelineOrchestrator) UpdateDLQ(ctx context.Context, id string, dlq pi
 	if err != nil {
 		return nil, err
 	}
+	// The pipeline may have been replaced by one a config file owns while this
+	// call validated and waited (#2992): the same refusal as above, under the lock.
+	// guard: orchestrator-recheck-pipelines-update-dlq tests=^TestConfigWrites_Recheck$
+	if pl.ProvisionedBy != pipeline.ProvisionTypeAPI {
+		// Invariant: errors.Is(err, ErrImmutableProvisionedByConfig) still holds —
+		// sentinel wrapped, ConduitError adds the code.
+		return nil, immutableProvisionedByConfigErr(fmt.Sprintf("pipeline %q cannot be updated", pl.ID))
+	}
 	// What was validated must be what is stored: the stored DLQ settings a "***"
 	// stands for may have been changed by a write that finished while this call
 	// was validating. Redo the restore under the lock and refuse a difference

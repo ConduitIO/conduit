@@ -479,10 +479,13 @@ Where the implementation differs from, or settles, what is written above.
   on pipelines with `ProvisionTypeConfig`" holds for `ApplyPlan` and startup `Init`. `ImportAPI` and `DeleteAPI` write
   API-provisioned pipelines, their connectors and their processors, in the same domain as the orchestrator, so they
   take this lock for the pipeline they write. The order is `provisioning.pipelineLocks` (held across `StopAndWait`),
-  then this lock, then the mutation mark; the orchestrator never takes `pipelineLocks`, so the two cannot form a
-  cycle. The lock is taken after `StopAndWait`, released again if the mark is refused (so it is not held across the
-  next `StopAndWait`), and released with the mark before the final `Start` and before the restart after a refused
-  change. `runtime.go` builds one `*writelock.Locks` and passes it to `orchestrator.WithWriteLocks` and
+  then this lock, then `StopAndWait`, then the mutation mark. The orchestrator never takes `pipelineLocks`, so the two
+  cannot form a cycle. The lock is taken before anything is stopped, so a busy refusal changes nothing. Taken after
+  `StopAndWait`, a refusal left a running pipeline stopped while the adapter answered "retry", and the retry restarted
+  nothing (found in review). It is held across `StopAndWait`, which is safe because nothing under the lock calls into
+  the orchestrator or waits on `pipelineLocks`; an orchestrator writer that meets it waits at most 5 seconds and is
+  refused. It is released with the mark before the final `Start` and before the restart after a refused change.
+  `runtime.go` builds one `*writelock.Locks` and passes it to `orchestrator.WithWriteLocks` and
   `provisioning.WithWriteLocks`; a test asserts the two are the same set. A busy refusal on the REST adapter is its
   retryable 409 (`conflict_retry`).
 - **The restart after a refused change can lose a race, and fails closed.** After `position_reset_refused`, `ImportAPI`

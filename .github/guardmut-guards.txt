@@ -120,6 +120,7 @@ live-runtime-close-on-done
 orchestrator-recheck-connectors-create
 orchestrator-recheck-connectors-delete
 orchestrator-recheck-pipelines-delete
+orchestrator-recheck-pipelines-update-dlq
 orchestrator-recheck-processors-create
 orchestrator-write-lock-connectors-create
 orchestrator-write-lock-connectors-delete

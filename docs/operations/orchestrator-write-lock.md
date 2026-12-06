@@ -52,3 +52,23 @@ The Kafka Connect REST adapter's `PUT .../config`, `POST /connectors` and
 the HTTP or gRPC API (or another REST request) does not finish in 5 seconds. The
 adapter answers it as `409` with `conduit_code` `conflict_retry`; retry the
 request.
+
+The lock is taken before the request stops anything, so a refused request has
+changed nothing: a running pipeline is still running, and the retry is a fresh
+call. While the request holds the lock it drains the pipeline (`StopAndWait`),
+which can take a while; a change of the same pipeline through the API that
+arrives meanwhile waits up to 5 seconds and is then refused with the same code.
+
+### `provisioning.refused_pipeline_not_restarted` after a refused change
+
+A request that was refused after it stopped the pipeline (for example a PUT that
+would drop a source's stored position, found only once the pipeline had drained)
+releases its locks and restarts the pipeline. A change of the same pipeline
+through the HTTP or gRPC API that was queued on the lock can take the lock, and
+the lifecycle mutation mark, in the gap between the release and the restart. The
+restart is then refused while that mark is held, and the request answers
+`503` with `provisioning.refused_pipeline_not_restarted`. Nothing was lost: the
+refused change was not applied, the stored position is intact, and the pipeline
+is stopped, which the error says. Start the pipeline again
+(`POST /connectors/<name>/resume`, or `conduit pipelines start`) once the other
+change has finished.
