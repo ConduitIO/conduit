@@ -53,7 +53,7 @@ const DefaultWait = 5 * time.Second
 
 // ErrBusy is the sentinel a *BusyError wraps: the key stayed held for the whole
 // wait.
-var ErrBusy = cerrors.New("another write holds the pipeline")
+var ErrBusy = cerrors.New("another change to the pipeline is in progress")
 
 // BusyError is returned by Lock when the key stayed held for the whole wait.
 // It satisfies errors.Is(err, ErrBusy).
@@ -91,10 +91,12 @@ type Locks struct {
 // entry is one key's lock. refs, held and holder are guarded by Locks.mu; slot
 // is a one-slot semaphore: a send takes the lock, a receive releases it.
 type entry struct {
-	slot   chan struct{}
-	refs   int // holder plus every goroutine in Lock for this key
-	held   bool
-	holder string
+	slot chan struct{}
+	refs int // holder plus every goroutine in Lock for this key
+	// waiting is the number of goroutines blocked behind the holder.
+	waiting int
+	held    bool
+	holder  string
 }
 
 // Option configures New.
@@ -155,6 +157,14 @@ func (l *Locks) Lock(ctx context.Context, key, op string) (unlock func(), err er
 		// Held: wait, bounded.
 		fired, stop := l.timer(l.wait)
 		defer stop()
+		l.mu.Lock()
+		e.waiting++
+		l.mu.Unlock()
+		defer func() {
+			l.mu.Lock()
+			e.waiting--
+			l.mu.Unlock()
+		}()
 		select {
 		case e.slot <- struct{}{}:
 		case <-ctx.Done():
@@ -194,19 +204,15 @@ func (l *Locks) drop(key string, e *entry) {
 	}
 }
 
-// Waiters reports how many callers are in Lock for key without holding it: a
-// writer is queued behind the holder. It is for tests and diagnostics.
+// Waiters reports how many callers are blocked in Lock behind the holder of
+// key. It is for tests and diagnostics.
 func (l *Locks) Waiters(key string) int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	e := l.m[key]
-	if e == nil {
-		return 0
+	if e := l.m[key]; e != nil {
+		return e.waiting
 	}
-	if e.held {
-		return e.refs - 1
-	}
-	return e.refs
+	return 0
 }
 
 // Len reports how many keys are held or waited for. It is for tests: a set

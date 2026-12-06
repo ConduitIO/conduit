@@ -46,7 +46,7 @@ var (
 	// CodePipelineConfigBusy is raised when a config write is refused because
 	// another write to the same pipeline held the pipeline's write lock for the
 	// whole wait (5 seconds). Nothing was written; the call can be retried.
-	CodePipelineConfigBusy = conduiterr.Register("orchestrator.pipeline_config_busy", codes.Aborted)
+	CodePipelineConfigBusy = writelock.CodeBusy
 	// CodePluginRequired is raised when an update names no plugin and the
 	// entity has none stored to keep, so the update would leave it with an
 	// empty plugin that can be neither started nor updated.
@@ -107,22 +107,6 @@ func immutableProvisionedByConfigErr(msg string) error {
 func invalidProcessorParentTypeErr(msg string) error {
 	e := conduiterr.Wrap(CodeInvalidProcessorParentType, msg, ErrInvalidProcessorParentType)
 	e.Suggestion = `set the processor parent type to either "pipeline" or "connector"`
-	return e
-}
-
-// pipelineConfigBusyErr wraps ErrPipelineConfigBusy with the
-// CodePipelineConfigBusy code and a suggestion. busy says which write held the
-// lock when it is known.
-//
-// Invariant: errors.Is(err, ErrPipelineConfigBusy) still holds — the sentinel
-// is wrapped, and the ConduitError adds the machine-actionable code.
-func pipelineConfigBusyErr(busy *writelock.BusyError, op string) error {
-	msg := fmt.Sprintf("%s: pipeline %q is being changed by another write", op, busy.Key)
-	if busy.HeldBy != "" {
-		msg = fmt.Sprintf("%s: pipeline %q is being changed by %s", op, busy.Key, busy.HeldBy)
-	}
-	e := conduiterr.Wrap(CodePipelineConfigBusy, msg, ErrPipelineConfigBusy)
-	e.Suggestion = "another change to this pipeline is in progress; retry"
 	return e
 }
 

@@ -43,3 +43,12 @@ modified is refused with the same code, with a message saying the entity was
 changed while the update was being validated. Read the current config and retry.
 
 Design: `docs/design-documents/20261203-serialized-config-writes.md`.
+
+## Kafka Connect REST requests
+
+The Kafka Connect REST adapter's `PUT .../config`, `POST /connectors` and
+`DELETE` take the same per-pipeline lock, so they are also refused with
+`orchestrator.pipeline_config_busy` when a change of the same pipeline through
+the HTTP or gRPC API (or another REST request) does not finish in 5 seconds. The
+adapter answers it as `409` with `conduit_code` `conflict_retry`; retry the
+request.

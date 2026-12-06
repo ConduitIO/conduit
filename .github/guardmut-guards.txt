@@ -1,6 +1,6 @@
 # Every `// guard:` marker in pkg/connector, pkg/lifecycle, pkg/lifecycle-poc,
 # pkg/orchestrator, pkg/pipeline, pkg/processor, pkg/provisioning, pkg/conduit, pkg/plugin/processor/standalone,
-# pkg/kcmigrate/cutover and pkg/plugin/processor/builtin/impl/debezium.
+# pkg/kcrest, pkg/kcmigrate/cutover and pkg/plugin/processor/builtin/impl/debezium.
 # tools/guardmut fails when a name here has no marker (the guard was deleted or
 # renamed) and when a marker is missing here. The workflow also fails a PR that
 # removes a line from this file unless its body has `guardmut-removed: <reason>`.
@@ -93,8 +93,13 @@ funnel-processor-unusable-result-degrades
 funnel-startcheck-before-build
 funnel-stop-drains-before-teardown
 funnel-teardown-abandoned-marked
+importapi-position-backstop
+importapi-position-check-before-stop
 init-legacy-id-alias
 init-position-reset-refused
+kc-delete-keeps-offsets
+kc-delete-rechecks-position
+kc-soft-delete-keeps-position
 latest_schema_matches
 legacy-id-alias
 lifecycle-checkstartable-before-build
@@ -134,6 +139,14 @@ processor-restore-no-overwrite
 processor-restore-no-store-write-in-txn
 processor-teardown-abandoned-coded
 processor-teardown-bounded
+provisioning-deleteapi-guard-under-mark
+provisioning-deleteapi-mark-required
+provisioning-deleteapi-stop-and-wait
+provisioning-deleteapi-write-lock
+provisioning-importapi-mark-released-before-start
+provisioning-importapi-mark-required
+provisioning-importapi-stop-and-wait
+provisioning-importapi-write-lock
 recovery-bound-allows-limit-restarts
 recovery-bound-degrade-classic
 recovery-bound-degrade-v2

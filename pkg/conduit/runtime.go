@@ -47,6 +47,7 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/metrics"
 	"github.com/conduitio/conduit/pkg/foundation/metrics/measure"
 	"github.com/conduitio/conduit/pkg/foundation/metrics/prometheus"
+	"github.com/conduitio/conduit/pkg/foundation/writelock"
 	"github.com/conduitio/conduit/pkg/http/api"
 	"github.com/conduitio/conduit/pkg/http/apisec"
 	"github.com/conduitio/conduit/pkg/http/openapi"
@@ -748,9 +749,16 @@ func createServices(r *Runtime) error {
 		lifecycleService = lifecycle.NewService(r.logger, errRecoveryCfg, connService, procService, connPluginService, plService)
 	}
 
+	// #2992: one set of per-pipeline write locks for every writer of an
+	// API-provisioned pipeline's config. The orchestrator's writes and
+	// provisioning's ImportAPI/DeleteAPI (the Kafka Connect REST adapter)
+	// exclude each other only through this shared set.
+	writeLocks := writelock.New()
 	provisionService := provisioning.NewService(r.DB, r.logger, plService, connService, procService, connPluginService, lifecycleService, r.Config.Pipelines.Path,
-		provisioning.WithStartupPositionReset(splitList(r.Config.Pipelines.AllowPositionReset)))
-	orc := orchestrator.NewOrchestrator(r.DB, r.logger, plService, connService, procService, connPluginService, procPluginService, lifecycleService)
+		provisioning.WithStartupPositionReset(splitList(r.Config.Pipelines.AllowPositionReset)),
+		provisioning.WithWriteLocks(writeLocks))
+	orc := orchestrator.NewOrchestrator(r.DB, r.logger, plService, connService, procService, connPluginService, procPluginService, lifecycleService,
+		orchestrator.WithWriteLocks(writeLocks))
 
 	r.Orchestrator = orc
 	r.ProvisionService = provisionService
@@ -1635,13 +1643,23 @@ func (r *Runtime) serveKafkaConnectAPI(ctx context.Context, t *tomb.Tomb) error 
 		return cerrors.Errorf("load kafka connect rules: %w", err)
 	}
 	srv := kcrest.New(
-		kcrest.Config{Token: r.apiToken, Version: Version(false)},
-		kcrest.NewStore(r.DB),
-		r.Orchestrator.Pipelines,
-		engine,
-		r.logger,
-		r.metricsRegisterer,
+		kcrest.Config{Token: r.apiToken, Version: Version(false), DeleteMode: r.Config.API.KafkaConnect.DeleteMode},
+		kcrest.Deps{
+			Store:     kcrest.NewStore(r.DB),
+			Pipelines: kcPipelines{PipelineOrchestrator: r.Orchestrator.Pipelines, lifecycle: r.lifecycleService},
+			Importer:  r.ProvisionService,
+			Positions: kcPositions{r.Orchestrator},
+			Discarder: kcDiscarder{o: r.Orchestrator, p: r.ProvisionService},
+			Engine:    engine,
+			Logger:    r.logger,
+			Registry:  r.metricsRegisterer,
+		},
 	)
+	// Before the listener serves: finish a config change that a crash left
+	// half done. A failure here is logged per connector, never fatal.
+	if err := srv.Reconcile(ctx); err != nil {
+		return err
+	}
 	// Same Host and Origin policy as the HTTP API (see serveHTTPAPI): on a
 	// loopback bind a Host that is not a loopback name can only come from DNS
 	// rebinding, and a browser origin is refused (none is allowlisted). The

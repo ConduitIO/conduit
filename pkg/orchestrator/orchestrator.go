@@ -23,14 +23,27 @@ import (
 	"github.com/conduitio/conduit-connector-protocol/pconnector"
 	processorSdk "github.com/conduitio/conduit-processor-sdk"
 	"github.com/conduitio/conduit/pkg/connector"
-	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/log"
-	"github.com/conduitio/conduit/pkg/foundation/metrics/measure"
 	"github.com/conduitio/conduit/pkg/foundation/writelock"
 	"github.com/conduitio/conduit/pkg/pipeline"
 	connectorPlugin "github.com/conduitio/conduit/pkg/plugin/connector"
 	"github.com/conduitio/conduit/pkg/processor"
 )
+
+type options struct {
+	writes *writelock.Locks
+}
+
+// Option configures NewOrchestrator.
+type Option func(*options)
+
+// WithWriteLocks sets the per-pipeline write locks (#2992). Every writer of an
+// API-provisioned pipeline's config must share one set, or two writers of the
+// same pipeline do not exclude each other: the runtime passes the same set to
+// provisioning.WithWriteLocks. Without it the orchestrator has a private set.
+func WithWriteLocks(l *writelock.Locks) Option {
+	return func(o *options) { o.writes = l }
+}
 
 type Orchestrator struct {
 	Processors       *ProcessorOrchestrator
@@ -39,6 +52,10 @@ type Orchestrator struct {
 	ConnectorPlugins *ConnectorPluginOrchestrator
 	ProcessorPlugins *ProcessorPluginOrchestrator
 }
+
+// WriteLocks returns the per-pipeline write locks the orchestrator's config
+// writes take, so a test can check that another writer shares them.
+func (o *Orchestrator) WriteLocks() *writelock.Locks { return (*base)(o.Pipelines).writes }
 
 func NewOrchestrator(
 	db database.DB,
@@ -49,7 +66,15 @@ func NewOrchestrator(
 	connectorPlugins ConnectorPluginService,
 	processorPlugins ProcessorPluginService,
 	lifecycle LifecycleService,
+	opts ...Option,
 ) *Orchestrator {
+	var o options
+	for _, opt := range opts {
+		opt(&o)
+	}
+	if o.writes == nil {
+		o.writes = writelock.New()
+	}
 	b := base{
 		db:               db,
 		logger:           logger.WithComponent("orchestrator"),
@@ -59,7 +84,7 @@ func NewOrchestrator(
 		connectorPlugins: connectorPlugins,
 		processorPlugins: processorPlugins,
 		lifecycle:        lifecycle,
-		writes:           writelock.New(),
+		writes:           o.writes,
 	}
 
 	return &Orchestrator{
@@ -197,39 +222,17 @@ type LifecycleService interface {
 // it. The wait is bounded and ends with the request context, so a cycle that
 // slipped through ends in a coded refusal and not in a hang.
 type writeHold struct {
-	unlock func()
+	writelock.Hold
 }
 
-// acquire takes the write lock of pipelineID for the write named op, waiting
-// for another write of that pipeline for at most writelock.DefaultWait and
-// never past ctx. It returns CodePipelineConfigBusy (nothing was written, retry)
-// when the other write did not finish in time. A second acquire on the same
-// hold keeps the first.
+// acquire takes the write lock of pipelineID for the write named op: see
+// writelock.Hold.Acquire. It returns CodePipelineConfigBusy (nothing was
+// written, retry) when another write did not finish in time.
 func (h *writeHold) acquire(ctx context.Context, b *base, pipelineID, op string) error {
-	if h.unlock != nil {
-		return nil
-	}
-	start := time.Now()
-	unlock, err := b.writes.Lock(ctx, pipelineID, op)
-	measure.OrchestratorWriteLockWaitTimer.WithValues(op).UpdateSince(start)
-	if err != nil {
-		var busy *writelock.BusyError
-		if cerrors.As(err, &busy) {
-			measure.OrchestratorWriteLockRefusalsCounter.WithValues(op).Inc()
-			return pipelineConfigBusyErr(busy, op)
-		}
-		return cerrors.Errorf("%s: could not take the write lock of pipeline %q: %w", op, pipelineID, err)
-	}
-	h.unlock = unlock
-	return nil
+	return h.Acquire(ctx, b.writes, pipelineID, op)
 }
 
-func (h *writeHold) release() {
-	if h.unlock != nil {
-		h.unlock()
-		h.unlock = nil
-	}
-}
+func (h *writeHold) release() { h.Release() }
 
 // mutationMark holds the lifecycle's mutation mark for one orchestrator call
 // (#2961). Declare it BEFORE the call's rollback.R and defer release before

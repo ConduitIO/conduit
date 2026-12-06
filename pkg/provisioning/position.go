@@ -25,6 +25,7 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
+	"github.com/conduitio/conduit/pkg/pipeline"
 	"github.com/conduitio/conduit/pkg/provisioning/config"
 	"google.golang.org/grpc/codes"
 )
@@ -298,4 +299,55 @@ func renamedTo(oldConfig, newConfig config.Pipeline, id string) (string, bool) {
 func isPositionResetRefused(err error) bool {
 	ce, ok := conduiterr.Get(err)
 	return ok && ce.Code.Reason() == CodePositionResetRefused.Reason()
+}
+
+// apiPositionGuard is the importOption ImportAPI passes: an API change that
+// would delete a stored source position (the REST adapter's PUT moving a
+// connector to another id or role) is refused with CodePositionResetRefused,
+// before any change. There is no opt-in on this path: the adapter's only way
+// to discard a position is its explicit DELETE with offsets discarded.
+//
+// Invariant 2: the stored position is the only thing that lets the source
+// resume where it stopped. Fail closed: where the position cannot be read the
+// delete is marked (markPositionDrops).
+func (s *Service) apiPositionGuard(ctx context.Context, oldConfig, newConfig config.Pipeline, actions []action) error {
+	// The backstop for a position that appeared after the preflight: the
+	// pipeline has been stopped by now, so a refusal here is followed by a
+	// restart in ImportAPI.
+	// guard: importapi-position-backstop tests=^TestImportAPI_PositionAppearsAfterPreflight$
+	if err := s.positionDropRefusal(ctx, oldConfig, newConfig, actions); err != nil {
+		return err
+	}
+	return nil
+}
+
+// positionDropRefusal returns CodePositionResetRefused when the actions would
+// delete a stored source position. It changes nothing.
+func (s *Service) positionDropRefusal(ctx context.Context, oldConfig, newConfig config.Pipeline, actions []action) error {
+	changes := make([]Change, 0, len(actions))
+	for _, a := range actions {
+		changes = append(changes, a.Describe())
+	}
+	s.markPositionDrops(ctx, oldConfig, changes)
+	d := Diff{PipelineID: newConfig.ID, Changes: changes}
+	return d.CheckPositionReset()
+}
+
+// preflightPositionDrop is the position check run read-only, before ImportAPI
+// stops anything. A running source counts as holding a position only through
+// its stored state, which is what apiPositionGuard reads too; a position that
+// appears between this check and the stop is caught by the guard in the import.
+func (s *Service) preflightPositionDrop(ctx context.Context, desired config.Pipeline) error {
+	oldConfig, err := s.Export(ctx, desired.ID)
+	if err != nil {
+		if cerrors.Is(err, pipeline.ErrInstanceNotFound) {
+			return nil // a new pipeline has nothing to drop
+		}
+		return cerrors.Errorf("could not export pipeline %q: %w", desired.ID, err)
+	}
+	if aligned := alignLegacyIDs(oldConfig, desired); aliasedIDs(desired, aligned) != nil {
+		desired = aligned
+	}
+	actions := s.newActionsBuilder().Build(oldConfig, desired)
+	return s.positionDropRefusal(ctx, oldConfig, desired, actions)
 }
