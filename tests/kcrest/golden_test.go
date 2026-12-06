@@ -24,13 +24,16 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
+	"testing/fstest"
 
 	"github.com/conduitio/conduit-commons/database/inmemory"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/kcmigrate/rules"
 	"github.com/conduitio/conduit/pkg/kcrest"
 	"github.com/conduitio/conduit/pkg/pipeline"
+	"github.com/conduitio/conduit/pkg/provisioning/config"
 	"github.com/goccy/go-json"
 )
 
@@ -56,8 +59,9 @@ type step struct {
 		Body   json.RawMessage `json:"body"`
 	} `json:"request"`
 	Response struct {
-		Status int             `json:"status"`
-		Body   json.RawMessage `json:"body"`
+		Status  int               `json:"status"`
+		Headers map[string]string `json:"headers"`
+		Body    json.RawMessage   `json:"body"`
 	} `json:"response"`
 	Divergence string `json:"divergence"`
 }
@@ -65,13 +69,95 @@ type step struct {
 // conduitFields may ride beside Connect's error envelope.
 var conduitFields = map[string]bool{"conduit_code": true, "config_path": true, "suggestion": true, "report": true}
 
-type pipelines map[string]*pipeline.Instance
+// engine stands in for the orchestrator and the provisioning service.
+type engine struct {
+	mu    sync.Mutex
+	pipes map[string]*pipeline.Instance
+}
 
-func (p pipelines) Get(_ context.Context, id string) (*pipeline.Instance, error) {
-	if i, ok := p[id]; ok {
+func (e *engine) List(context.Context) map[string]*pipeline.Instance {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := map[string]*pipeline.Instance{}
+	for k, v := range e.pipes {
+		out[k] = v
+	}
+	return out
+}
+
+func (e *engine) Start(_ context.Context, id string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.pipes[id].SetStatus(pipeline.StatusRunning)
+	return nil
+}
+
+func (e *engine) StopAndWait(_ context.Context, id string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.pipes[id].SetStatus(pipeline.StatusUserStopped)
+	return nil
+}
+
+func (e *engine) ImportAPI(_ context.Context, cfg config.Pipeline, startAfter func(bool) bool) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	p, ok := e.pipes[cfg.ID]
+	wasRunning := ok && p.GetStatus() == pipeline.StatusRunning
+	if !ok {
+		p = &pipeline.Instance{ID: cfg.ID}
+		e.pipes[cfg.ID] = p
+	}
+	p.Config = pipeline.Config{Name: cfg.Name, Description: cfg.Description}
+	p.SetStatus(pipeline.StatusUserStopped)
+	if startAfter != nil && startAfter(wasRunning) {
+		p.SetStatus(pipeline.StatusRunning)
+	}
+	return nil
+}
+
+// HasPosition is false: the fixtures' connectors never ran, so a delete
+// discards nothing (a delete that would is covered in pkg/kcrest).
+func (e *engine) HasPosition(context.Context, string) (bool, error) { return false, nil }
+
+func (e *engine) Discard(_ context.Context, id string, _ bool) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	delete(e.pipes, id)
+	return nil
+}
+
+func (e *engine) Get(_ context.Context, id string) (*pipeline.Instance, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if i, ok := e.pipes[id]; ok {
 		return i, nil
 	}
 	return nil, pipeline.ErrInstanceNotFound
+}
+
+// testRules is the built-in shared rules plus a class that translates with no
+// blocking finding (testdata/mirror.yaml), because no built-in class does yet:
+// each carries a converter or an output-shape finding that migrate blocks.
+func testRules(t *testing.T) *rules.Engine {
+	t.Helper()
+	fsys := fstest.MapFS{}
+	for name, path := range map[string]string{
+		"mirror.yaml": "testdata/mirror.yaml",
+		"shared.yaml": "../../pkg/kcmigrate/rules/data/shared.yaml",
+		"worker.yaml": "../../pkg/kcmigrate/rules/data/worker.yaml",
+	} {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fsys[name] = &fstest.MapFile{Data: b}
+	}
+	e, err := rules.Load(fsys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e
 }
 
 func TestGolden(t *testing.T) {
@@ -79,10 +165,7 @@ func TestGolden(t *testing.T) {
 	if err != nil || len(files) == 0 {
 		t.Fatalf("no golden fixtures: %v", err)
 	}
-	engine, err := rules.Builtin()
-	if err != nil {
-		t.Fatal(err)
-	}
+	rulesEngine := testRules(t)
 	for _, f := range files {
 		raw, err := os.ReadFile(f)
 		if err != nil {
@@ -97,7 +180,7 @@ func TestGolden(t *testing.T) {
 		}
 		t.Run(strings.TrimSuffix(filepath.Base(f), ".json"), func(t *testing.T) {
 			db := &inmemory.DB{}
-			pls := pipelines{}
+			eng := &engine{pipes: map[string]*pipeline.Instance{}}
 			if s := sc.Seed; s != nil {
 				rec := &kcrest.Record{
 					Name: s.Name, Type: s.Type, Config: s.Config, Topics: s.Topics,
@@ -108,20 +191,33 @@ func TestGolden(t *testing.T) {
 				}
 				p := &pipeline.Instance{ID: rec.PipelineID}
 				p.SetStatus(pipeline.StatusRunning)
-				pls[rec.PipelineID] = p
+				eng.pipes[rec.PipelineID] = p
 			}
-			srv := kcrest.New(kcrest.Config{}, kcrest.NewStore(db), pls, engine, log.Nop(), nil)
+			srv := kcrest.New(kcrest.Config{}, kcrest.Deps{Store: kcrest.NewStore(db), Pipelines: eng, Importer: eng, Positions: eng, Discarder: eng, Engine: rulesEngine, Logger: log.Nop()})
 			for i, st := range sc.Steps {
 				var body io.Reader = http.NoBody
 				if len(st.Request.Body) > 0 {
 					body = bytes.NewReader(st.Request.Body)
 				}
 				req := httptest.NewRequestWithContext(context.Background(), st.Request.Method, st.Request.Path, body)
+				req.Host = "localhost:8083"
+				req.Header.Set("Content-Type", "application/json")
 				w := httptest.NewRecorder()
 				srv.Handler().ServeHTTP(w, req)
 
 				if w.Code != st.Response.Status {
 					t.Fatalf("step %d %s %s: status %d, want %d (%s); body %s", i, st.Request.Method, st.Request.Path, w.Code, st.Response.Status, st.Source, w.Body)
+				}
+				for k, v := range st.Response.Headers {
+					if got := w.Header().Get(k); got != v {
+						t.Fatalf("step %d %s %s: header %s is %q, want %q (%s)", i, st.Request.Method, st.Request.Path, k, got, v, st.Source)
+					}
+				}
+				if len(st.Response.Body) == 0 {
+					if w.Body.Len() != 0 {
+						t.Fatalf("step %d %s %s: want an empty body, got %s (%s)", i, st.Request.Method, st.Request.Path, w.Body, st.Source)
+					}
+					continue
 				}
 				var got, want any
 				if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
