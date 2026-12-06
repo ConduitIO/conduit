@@ -1,5 +1,7 @@
 # SDK & embedding developer experience
 
+> Drift status (2026-12-03): not the design for #2957 or #2959 — see "Drift check (2026-12-03)" at the end.
+
 _A cohesive plan for the two developers who build **on** Conduit: the **plugin
 author** (writes connectors and processors) and the **embedder** (runs Conduit as
 a library inside their own app). These threads exist scattered across the roadmap
@@ -413,3 +415,24 @@ codes lands there).
 - ADRs: WASM component model, single-node engine, no-bespoke-DSL
 - `conduit-connector-sdk`, `conduit-processor-sdk`, `conduit-connector-protocol`,
   `conduit-connector-template`
+
+## Drift check (2026-12-03)
+
+Status: not the design for #2957 or #2959. No estimate is added here.
+
+This document is about the SDK and embedding **experience**: "embedding" means embedding Conduit as a library
+(`pkg/conduit`, the pipelines-in-code builder, `libconduit` and the language bindings), not vector embeddings. It
+was checked as the candidate design for the embeddings consolidation (#2957) and the generator fold (#2959) and
+it is neither: it never mentions `openai.embed`, `cohere.embed`, `ai.embed`, `enhanced-generator` or `textgen`;
+every use of "embedding" in it is the library sense.
+
+`20260724-ai-pipeline-components.md` is the nearest design. It reconciles the two built-in embedding processors
+with `ai.embed` (Decision 2, "Reconciliation") and explicitly keeps them "as-is, unchanged" and does not decide
+their deprecation (its open question 5). No design exists for #2957's deprecation or for #2959. The design is
+`20261203-embeddings-consolidation-and-generator-fold.md`, written with this PR, with its own drift check and
+estimate.
+
+This document's own premises about the embedding API, the embedded gRPC clients and the SDKs were not
+re-checked in this pass. Later designs cover them (`20260722-embed-libconduit-v1.md`,
+`20260724-embed-grpc-client-libraries.md`, `20260724-embed-slice2-external-connector.md`); a drift check of the
+whole embedding-as-library line is separate work.

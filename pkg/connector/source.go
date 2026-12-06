@@ -26,6 +26,8 @@ import (
 	"github.com/conduitio/conduit-connector-protocol/pconnector"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/log"
+	"github.com/conduitio/conduit/pkg/foundation/metrics"
+	"github.com/conduitio/conduit/pkg/foundation/metrics/measure"
 	"github.com/conduitio/conduit/pkg/plugin"
 	connectorPlugin "github.com/conduitio/conduit/pkg/plugin/connector"
 )
@@ -140,7 +142,82 @@ type Source struct {
 	// possibly-slow) stream.Send itself, so a slow plugin no longer blocks the
 	// process-wide flush cycle (Approach A2 narrows the blast radius #2680
 	// flagged). Guarded by ackMu; each element is one Ack call's positions.
-	deferredAckQueue [][]opencdc.Position
+	deferredAckQueue []ackUnit
+
+	// ackBacklog counts positions admitted by Ack that the plugin has not yet
+	// received: in pendingAcks, in deferredAckQueue, or in a Send. Ack admits
+	// a call only while it fits under the limit (see admitAck), which bounds
+	// the memory a plugin that acks slower than records are delivered can
+	// pin (#3446). Guarded by ackMu. See
+	// docs/design-documents/20261130-bounded-source-ack-backlog.md.
+	ackBacklog int
+	// ackBytes is the sum of len(position) over the positions counted in
+	// ackBacklog. A call adds the bytes it computed at admission and every
+	// release site subtracts the number stored with the unit, never a
+	// recomputed len. Guarded by ackMu. Amendment: a byte bound.
+	ackBytes int64
+	// ackPendingBytes is the part of ackBytes still in pendingAcks (not yet
+	// durable). ackUnrequestedBytes is the part of that no flush request has
+	// covered yet: the units registered after ackFlushReqSeq. Guarded by ackMu.
+	ackPendingBytes     int64
+	ackUnrequestedBytes int64
+	// ackFlushReqSeq is nextAckSeq at the last flush request.
+	// ackFlushOutstanding is true while a requested Flush has not returned.
+	// Guarded by ackMu.
+	ackFlushReqSeq      uint64
+	ackFlushOutstanding bool
+	// ackFlushInFlight / ackFlushInFlightMax count flush-on-wait goroutines
+	// between start and Flush returning; tests assert the maximum is one.
+	ackFlushInFlight int
+	// ackFlushRequests counts flush-on-wait requests, for tests and the bound
+	// they assert: requests <= registered bytes / max(cap - Ack, cap/2).
+	ackFlushRequests    int
+	ackFlushInFlightMax int
+	// ackFlushWg tracks flush-on-wait goroutines; Teardown joins it.
+	ackFlushWg sync.WaitGroup
+	// ackAccountingErrLogged limits the accounting error log to once per
+	// source. Guarded by ackMu.
+	ackAccountingErrLogged bool
+	// ackWaiters is the number of Ack calls parked in admitAck. Guarded by
+	// ackMu. releaseAckLocked broadcasts only when it is non-zero, so the
+	// uncontended path never closes or allocates a channel.
+	ackWaiters int
+	// ackWake is closed and replaced (under ackMu) to wake parked Ack calls.
+	// Created in the constructor (Instance.Connector), never nil: Teardown
+	// can run after a failed Open.
+	ackWake chan struct{}
+	// ackReleases counts stops that currently release the bound (see
+	// ReleaseAckWaiters). It is a count, not a flag, so one failed stop
+	// re-arming cannot re-park acks another in-flight stop relies on.
+	// Guarded by ackMu.
+	ackReleases int
+	// ackFinal is set by Teardown and never reset: once teardown starts the
+	// bound is off for good. Guarded by ackMu.
+	ackFinal bool
+	// ackBacklogLimit overrides DefaultSourceAckBacklogLimit. Zero (the
+	// production default; only tests set it) means the default.
+	ackBacklogLimit int
+	// ackBytesLimit overrides DefaultSourceAckBacklogBytes, and
+	// ackFlushOnWaitOff turns flush-on-wait off. Both are test-only.
+	ackBytesLimit     int64
+	ackFlushOnWaitOff bool
+	// testAckAccountingErr, if set (tests only), receives every counter clamp
+	// or heal so drift fails CI instead of healing.
+	testAckAccountingErr func(msg string)
+	// ackFullLoggedAt rate-limits the "backlog full" info log to once a
+	// minute. Guarded by ackMu.
+	ackFullLoggedAt time.Time
+	// ackGauge and ackWaitTimer are the per-source metric children, resolved
+	// once (ackMetricsOnce) so the uncontended Ack path does no label lookup.
+	ackMetricsOnce sync.Once
+	ackGauge       metrics.Gauge
+	ackBytesGauge  metrics.Gauge
+	ackWaitTimers  [2]metrics.Timer // indexed by ackWaitReason
+	ackAcctErrs    metrics.Counter
+	posBytesGauge  metrics.Gauge
+	// posBytesMax is the largest position (the last of each Ack call) seen so
+	// far, for conduit_source_position_bytes_max.
+	posBytesMax atomic.Int64
 	// deferredAckClosed is set by Teardown (under ackMu) once it has begun
 	// draining the delivery goroutine. After it is set, onPersistFlushed stops
 	// enqueuing (a straggler flush's positions are already durable, so dropping
@@ -204,6 +281,14 @@ type Source struct {
 	// goroutine enters escalateDeferredAckFailure, so a test can wait for
 	// that point instead of sleeping.
 	testEscalating func()
+	// pluginClosing is set, under Instance's lock, once Teardown has stopped
+	// admitting plugin calls and is waiting for the in-flight ones. Reset by
+	// Open.
+	pluginClosing bool
+	// testBeforePluginWait, if set (tests only), is called in Teardown after
+	// plugin calls stopped being admitted and before it waits for the
+	// in-flight ones, so a test can attempt a call in exactly that window.
+	testBeforePluginWait func()
 }
 
 // pendingAck is one Source.Ack call's positions, queued until the resulting
@@ -212,6 +297,16 @@ type Source struct {
 type pendingAck struct {
 	seq       uint64
 	positions []opencdc.Position
+	// bytes is the sum of len(position) counted at admission. Release
+	// subtracts this number, never a recomputed len.
+	bytes int64
+}
+
+// ackUnit is one Ack call's positions and the bytes counted for them, as
+// handed from onPersistFlushed to the delivery goroutine.
+type ackUnit struct {
+	positions []opencdc.Position
+	bytes     int64
 }
 
 type SourceState struct {
@@ -229,6 +324,7 @@ func (s *Source) Errors() <-chan error {
 func (s *Source) Open(ctx context.Context) (err error) {
 	s.Instance.Lock()
 	defer s.Instance.Unlock()
+	s.setAckBoundGauges()
 	if s.Instance.connector != nil {
 		// this shouldn't actually happen, it indicates a problem elsewhere
 		return cerrors.New("another instance of the connector is already running")
@@ -239,6 +335,7 @@ func (s *Source) Open(ctx context.Context) (err error) {
 	if err != nil {
 		return err
 	}
+	s.pluginClosing = false
 
 	defer func() {
 		// ensure the plugin gets torn down if something bad happens
@@ -401,6 +498,9 @@ func (s *Source) Teardown(ctx context.Context) error {
 	// teardown, so an escalation there would deadlock the goroutine. See the
 	// tearingDown field doc and deliverOneAck.
 	s.tearingDown.Store(true)
+	// Teardown is final: release every parked Ack for good (#3446). Before any
+	// wait below, so no Ack can hold a teardown up on the backlog bound.
+	s.FinalizeAckRelease()
 	s.persistErrs.stop()
 
 	s.Instance.Lock()
@@ -451,6 +551,12 @@ func (s *Source) Teardown(ctx context.Context) error {
 			Msg("timed out waiting for the final flush/deferred ack before tearing down source connector plugin; proceeding with teardown anyway (safe: at worst a benign duplicate on restart, never a gap — see Teardown's doc comment)")
 	}
 
+	// Join flush-on-wait goroutines inside the same budget. FinalizeAckRelease
+	// above already stopped new requests. One can still be inside Flush,
+	// blocked on the previous store write; it then outlives Teardown by at
+	// most that write and holds no Source lock.
+	s.waitAckFlushes(time.Until(deadline))
+
 	// The forced flush above has run its onPersistFlushed callbacks (waited on
 	// by WaitPendingWritesContext), so the final durable positions are now
 	// enqueued for delivery. Close the queue and drain the delivery goroutine
@@ -494,6 +600,25 @@ func (s *Source) Teardown(ctx context.Context) error {
 	// the plugin.Teardown below (which nils s.plugin).
 	if s.deliveryDone != nil {
 		<-s.deliveryDone
+	}
+
+	// Stop admitting plugin calls before waiting for the running ones. Without
+	// this, a Read from the source node's fetch goroutine can pass
+	// preparePluginCall (plugin still set) and wg.Add(1) while wg.Wait below
+	// is already running, so it reaches the plugin as Teardown tears it down:
+	// a data race on the WaitGroup that the race detector reports (about 1 in
+	// 300 runs of TestPoisonRecord_DefaultDLQ_RecoversForever), and a call on
+	// a closed plugin. A call refused here persists nothing, so its records
+	// replay (invariant 3, at-least-once).
+	s.Instance.Lock()
+	if s.plugin == nil {
+		s.Instance.Unlock()
+		return plugin.ErrPluginNotRunning
+	}
+	s.pluginClosing = true
+	s.Instance.Unlock()
+	if s.testBeforePluginWait != nil {
+		s.testBeforePluginWait()
 	}
 
 	// wait for any calls to the plugin to stop running (e.g. Stop, or a Read
@@ -626,6 +751,35 @@ func (s *Source) recv() <-chan recvResult {
 // bounded, tunable, and the entire trade this fix makes (see the design
 // doc's Decision section).
 func (s *Source) Ack(ctx context.Context, p []opencdc.Position) error {
+	n := len(p)
+	// Bytes are the sum of len(position): one sequential pass over the slice
+	// headers (a few microseconds for 8,192 positions). int64 so linux/386
+	// cannot wrap.
+	var b int64
+	for _, pos := range p {
+		b += int64(len(pos))
+	}
+	// Invariant 7 / #3446: bound the positions and position bytes admitted but
+	// not yet received by the plugin, so a plugin that acks slower than records
+	// are delivered slows the pipeline instead of growing memory until the
+	// process is killed. The wait holds no lock and no wg slot (see admitAck,
+	// where the guard markers sit on the wait itself).
+	if err := s.admitAck(ctx, n, b); err != nil {
+		return err
+	}
+	s.notePositionBytes(p)
+	// Until the positions are queued in pendingAcks they are this call's to
+	// release; once queued, delivery (or teardown) releases them.
+	owned := true
+	defer func() {
+		if owned {
+			s.ackMu.Lock()
+			// guard: source-ack-bytes-release-unregistered tests=^TestSource_AckBacklogBytesReturnToZero$
+			s.releaseAckLocked(n, b)
+			s.ackMu.Unlock()
+		}
+	}()
+
 	cleanup, err := s.preparePluginCall()
 	defer cleanup()
 	if err != nil {
@@ -651,7 +805,10 @@ func (s *Source) Ack(ctx context.Context, p []opencdc.Position) error {
 	s.ackMu.Lock()
 	s.nextAckSeq++
 	seq := s.nextAckSeq
-	s.pendingAcks = append(s.pendingAcks, pendingAck{seq: seq, positions: p})
+	s.pendingAcks = append(s.pendingAcks, pendingAck{seq: seq, positions: p, bytes: b})
+	s.ackPendingBytes += b
+	s.ackUnrequestedBytes += b
+	owned = false
 	s.ackMu.Unlock()
 
 	// The call covers every position in the batch (len(p)), so the persister's
@@ -662,7 +819,6 @@ func (s *Source) Ack(ctx context.Context, p []opencdc.Position) error {
 	if err != nil {
 		return cerrors.Errorf("failed to persist source connector: %w", err)
 	}
-
 	return nil
 }
 
@@ -721,9 +877,34 @@ func (s *Source) onPersistFlushed(seq uint64, err error) {
 		// #2680 flagged). If Teardown has already begun draining
 		// (deferredAckClosed), the positions are still durable, so dropping
 		// their ack now is benign — restart re-delivers.
+		pa := s.pendingAcks[i]
+		// The unit is durable: it is no longer pending. A skipped wake here
+		// is safe, because it can only turn the flush condition from true to
+		// false.
+		s.ackPendingBytes -= pa.bytes
+		// Exact: a request sets ackFlushReqSeq to nextAckSeq, so every unit
+		// appended before it is on the requested side, and only a unit
+		// appended after it (seq > ackFlushReqSeq) is still in
+		// ackUnrequestedBytes. A would-be negative value is drift.
+		if pa.seq > s.ackFlushReqSeq {
+			s.ackUnrequestedBytes -= pa.bytes
+			if s.ackUnrequestedBytes < 0 {
+				s.ackAccountingErrorLocked("unrequested bytes went below zero")
+				s.ackUnrequestedBytes = 0
+			}
+		}
+		if s.ackPendingBytes < 0 {
+			s.ackAccountingErrorLocked("pending bytes went below zero")
+			s.ackPendingBytes = 0
+		}
 		if !s.deferredAckClosed {
-			s.deferredAckQueue = append(s.deferredAckQueue, s.pendingAcks[i].positions)
+			s.deferredAckQueue = append(s.deferredAckQueue, ackUnit{positions: pa.positions, bytes: pa.bytes})
 			appended = true
+		} else {
+			// Not delivered (teardown has closed the queue): it leaves the
+			// backlog here, or a waiter could never be admitted.
+			// guard: source-ack-bytes-release-closed tests=^TestSource_AckBacklogBytesReturnToZero$
+			s.releaseAckLocked(len(pa.positions), pa.bytes)
 		}
 	}
 	s.pendingAcks = s.pendingAcks[i:]
@@ -799,8 +980,15 @@ func (s *Source) deliverDeferredAcks() {
 		closed := s.deferredAckClosed
 		s.ackMu.Unlock()
 
-		for _, positions := range queue {
-			s.deliverOneAck(positions)
+		for _, unit := range queue {
+			s.deliverOneAck(unit.positions)
+			// Whatever the outcome (delivered, io.EOF, exhausted, dropped in
+			// teardown) these positions are done: release them so admitAck
+			// can make progress without any further Ack (liveness, #3446).
+			s.ackMu.Lock()
+			// guard: source-ack-bytes-release-delivered tests=^TestSource_AckBacklogBytesReturnToZero$
+			s.releaseAckLocked(len(unit.positions), unit.bytes)
+			s.ackMu.Unlock()
 		}
 
 		if len(queue) > 0 {
@@ -1100,6 +1288,13 @@ func (s *Source) preparePluginCall() (func(), error) {
 	if s.plugin == nil {
 		return func() { /* do nothing */ }, plugin.ErrPluginNotRunning
 	}
+	// Invariant 3: no plugin call may start once Teardown is waiting for the
+	// in-flight ones; wg.Add concurrent with wg.Wait is a race, and the call
+	// would run against a plugin that is being torn down.
+	// guard: source-teardown-refuses-new-plugin-calls tests=^TestSource_Teardown_RefusesPluginCallsWhileDraining$
+	if s.pluginClosing {
+		return func() { /* do nothing */ }, plugin.ErrPluginNotRunning
+	}
 	// increase wait group so Teardown knows a call to the plugin is running
 	s.wg.Add(1)
 	return s.wg.Done, nil
@@ -1115,7 +1310,7 @@ func (s *Source) state() SourceState {
 
 func (s *Source) configure(ctx context.Context) error {
 	s.Instance.logger.Trace(ctx).Msg("configuring source connector plugin")
-	settings, err := s.Instance.resolveSettings(s.Instance.Config.Settings)
+	settings, err := s.Instance.pluginSettings(s.Instance.Config.Settings, useConfigure, nil)
 	if err != nil {
 		return cerrors.Errorf("could not resolve source connector settings: %w", err)
 	}
@@ -1161,7 +1356,7 @@ func (s *Source) triggerLifecycleEvent(ctx context.Context, oldConfig, newConfig
 	// Invariant (settings boundary): the plugin gets the same vetted, resolved
 	// settings it gets in Configure, never the raw stored text. A refusal here
 	// (for example a ${VAR} the operator has not allowed) fails the event.
-	oldConfig, err = s.Instance.resolveEventSettings(oldConfig)
+	oldConfig, err = s.Instance.pluginSettings(oldConfig, useEvent, nil)
 	if err != nil {
 		if newConfig == nil {
 			// "deleted": a setting that no longer resolves (a ${VAR} that left
@@ -1176,7 +1371,7 @@ func (s *Source) triggerLifecycleEvent(ctx context.Context, oldConfig, newConfig
 		}
 		return false, cerrors.Errorf("could not resolve the previous connector settings for the lifecycle event: %w", err)
 	}
-	newConfig, err = s.Instance.resolveEventSettings(newConfig)
+	newConfig, err = s.Instance.pluginSettings(newConfig, useEvent, nil)
 	if err != nil {
 		return false, cerrors.Errorf("could not resolve the connector settings for the lifecycle event: %w", err)
 	}
@@ -1282,4 +1477,418 @@ func (*Source) isEqual(cfg1, cfg2 map[string]string) bool {
 		}
 	}
 	return (cfg1 != nil) == (cfg2 != nil)
+}
+
+// DefaultSourceAckBacklogLimit bounds the positions Source.Ack has admitted
+// that the plugin has not yet received. A call that does not fit waits, unless
+// the backlog is empty (so a single larger call is admitted alone). The backlog
+// therefore never exceeds max(limit, largest single Ack). It must stay well
+// above DefaultPersisterBundleCountThreshold, or a full backlog could be all
+// positions waiting on the persister's timer (pinned by
+// TestSource_LimitAboveBundleThreshold). See
+// docs/design-documents/20261130-bounded-source-ack-backlog.md.
+const DefaultSourceAckBacklogLimit = 40_000
+
+// AckWaitCanceledError is returned by Source.Ack when its context ended while
+// the call was waiting for the ack backlog to drain. Nothing was counted,
+// queued or persisted for that call. Callers treat it as a stop, not a
+// pipeline failure, so it never masks the real cause (#1659).
+type AckWaitCanceledError struct {
+	Err error
+}
+
+// AckWaitCanceledCode is the stable error code of AckWaitCanceledError.
+const AckWaitCanceledCode = "CONNECTOR_SOURCE_ACK_WAIT_CANCELED"
+
+func (e *AckWaitCanceledError) Error() string {
+	return AckWaitCanceledCode + ": source ack canceled while waiting for the ack backlog to drain: " + e.Err.Error()
+}
+
+func (e *AckWaitCanceledError) Unwrap() error { return e.Err }
+
+func (s *Source) ackLimit() int {
+	if s.ackBacklogLimit > 0 {
+		return s.ackBacklogLimit
+	}
+	return DefaultSourceAckBacklogLimit
+}
+
+// DefaultSourceAckBacklogBytes bounds the position bytes Source.Ack has
+// admitted that the plugin has not yet received. The count bound alone does
+// not bound memory: a Postgres position grows with its table count (14 KB at
+// 200 tables, 544 MiB at 40,000 positions). A call of b bytes is admitted
+// while ackBytes+b <= max(DefaultSourceAckBacklogBytes, 2*b), so the cap never
+// admits less than two of the largest Acks in flight and a single Ack larger
+// than the cap is admitted alone. Provisional until the 200-table benchmark
+// arms have run. See
+// docs/design-documents/20261130-bounded-source-ack-backlog.md, "Amendment: a
+// byte bound".
+const DefaultSourceAckBacklogBytes = 128 << 20
+
+// ackBytesCap is the byte bound admitAck reads. The cap gauge is set from the
+// same accessor, so what the harness scrapes is what admission uses.
+func (s *Source) ackBytesCap() int64 {
+	if s.ackBytesLimit > 0 {
+		return s.ackBytesLimit
+	}
+	return DefaultSourceAckBacklogBytes
+}
+
+// ackFlushOnWait reports whether an Ack that waits on bytes asks the
+// persister to flush. Always true in production; tests turn it off.
+func (s *Source) ackFlushOnWait() bool { return !s.ackFlushOnWaitOff }
+
+// ackWaitReason is the bound that held a waiting Ack. If both fail it is
+// ackWaitBytes, the one flush-on-wait acts on.
+type ackWaitReason int
+
+const (
+	ackWaitCount ackWaitReason = iota
+	ackWaitBytes
+)
+
+func (r ackWaitReason) String() string {
+	if r == ackWaitBytes {
+		return "bytes"
+	}
+	return "count"
+}
+
+// admitAck waits until n positions and b bytes fit in the ack backlog, then
+// counts them. The check, the increment and capturing the wake channel happen
+// under one ackMu hold, so there is no lost wakeup and two callers cannot both
+// pass a check only one fits. It runs before preparePluginCall and
+// Instance.Lock: a wait holding a wg slot would deadlock Teardown's wg.Wait,
+// and one holding Instance.Lock would deadlock the delivery goroutine's RLock.
+func (s *Source) admitAck(ctx context.Context, n int, b int64) error {
+	limit := s.ackLimit()
+	capBytes := s.ackBytesCap()
+	s.ackMu.Lock()
+	waited := false
+	reason := ackWaitCount
+	var start time.Time
+	for {
+		park := false
+		// Invariant 7 / #3446: wait while the call does not fit. Without this
+		// wait the backlog of positions the plugin has not received is
+		// unbounded.
+		// guard: source-ack-backlog-bound tests=^TestSource_AckBacklogIsBounded$
+		if s.ackReleases == 0 && !s.ackFinal && s.ackBacklog > 0 && s.ackBacklog+n > limit {
+			park = true
+			reason = ackWaitCount
+		}
+		// Invariant 7 / #3446 amendment: the same wait for bytes. The call is
+		// admitted while held bytes plus its own fit under max(cap, 2*b); one
+		// Ack larger than the cap is admitted when nothing is held.
+		// guard: source-ack-backlog-byte-bound tests=^TestSource_AckBacklogBytesAreBounded$
+		if s.ackReleases == 0 && !s.ackFinal && s.ackBytes+b > max(capBytes, 2*b) {
+			park = true
+			reason = ackWaitBytes
+		}
+		if !park {
+			break
+		}
+		logFull := false
+		backlog, held := s.ackBacklog, s.ackBytes
+		if !waited {
+			waited = true
+			start = time.Now()
+			logFull = s.ackBacklogFullLogLocked(start)
+		}
+		flush := s.requestAckFlushLocked(reason, b, capBytes)
+		wake := s.ackWakeLocked()
+		s.ackWaiters++
+		reqSeq := s.ackFlushReqSeq
+		s.ackMu.Unlock()
+		if flush {
+			s.Instance.logger.Debug(context.Background()).
+				Uint64("registered_seq", reqSeq).
+				Msg("source ack waiting on bytes: requesting a persister flush")
+			go s.flushOnWait() //nolint:gosec // the flush is the persister's own background write; it must outlive ctx
+		}
+		if logFull {
+			s.logAckBacklogFull(reason, backlog, limit, held, capBytes)
+		}
+		select {
+		case <-wake:
+		case <-ctx.Done():
+			s.ackMu.Lock()
+			s.ackWaiters--
+			s.ackMu.Unlock()
+			s.observeAckWait(start, reason)
+			return &AckWaitCanceledError{Err: ctx.Err()}
+		}
+		s.ackMu.Lock()
+		s.ackWaiters--
+	}
+	s.ackBacklog += n
+	s.ackBytes += b
+	backlog, held := s.ackBacklog, s.ackBytes
+	s.ackMu.Unlock()
+	s.setAckBacklogGauges(backlog, held)
+	if waited {
+		s.observeAckWait(start, reason)
+	}
+	return nil
+}
+
+// requestAckFlushLocked implements flush-on-wait: a waiter blocked on bytes asks
+// the persister to flush when the pending bytes that no request has covered
+// block it on their own. A flush frees no bytes; it makes pending units durable
+// so delivery can drain them. Only the persister's own atomic batch write runs,
+// so Invariants 1 and 5 are untouched. It reports whether the caller must start
+// flushOnWait (the WaitGroup slot is already added). Requires ackMu.
+func (s *Source) requestAckFlushLocked(reason ackWaitReason, b, capBytes int64) bool {
+	// guard: source-ack-byte-wait-flushes tests=^TestSource_AckByteWaitFlushesPersister$
+	if reason == ackWaitBytes && s.ackFlushOnWait() && !s.ackFlushOutstanding &&
+		s.ackUnrequestedBytes > 0 && s.ackUnrequestedBytes+b > max(capBytes, 2*b) &&
+		s.Instance != nil && s.Instance.persister != nil {
+		// nextAckSeq, not the registered seq: it matches zeroing
+		// ackUnrequestedBytes (every unit appended so far is now requested),
+		// which keeps that counter exact. A unit appended but not yet
+		// registered when Flush runs is covered by its own Persist arming
+		// the timer, as before.
+		s.ackFlushReqSeq = s.nextAckSeq
+		s.ackUnrequestedBytes = 0
+		s.ackFlushOutstanding = true
+		s.ackFlushRequests++
+		s.ackFlushWg.Add(1)
+		return true
+	}
+	return false
+}
+
+// flushOnWait runs on its own goroutine so the waiter stays interruptible by
+// its ctx and by a stop's release: Flush can block on the previous store write
+// while it holds the persister's mutex. It wakes nobody when it returns, since
+// the write has only been triggered; the wake comes from onPersistFlushed and
+// delivery.
+func (s *Source) flushOnWait() {
+	defer s.ackFlushWg.Done()
+	s.ackMu.Lock()
+	s.ackFlushInFlight++
+	s.ackFlushInFlightMax = max(s.ackFlushInFlightMax, s.ackFlushInFlight)
+	s.ackMu.Unlock()
+	s.Instance.persister.Flush(context.Background())
+	s.ackMu.Lock()
+	s.ackFlushInFlight--
+	s.ackFlushOutstanding = false
+	s.ackMu.Unlock()
+}
+
+// waitAckFlushes joins the flush-on-wait goroutines, giving up after timeout.
+func (s *Source) waitAckFlushes(timeout time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		s.ackFlushWg.Wait()
+		close(done)
+	}()
+	if timeout < 0 {
+		timeout = 0
+	}
+	t := time.NewTimer(timeout)
+	defer t.Stop()
+	select {
+	case <-done:
+	case <-t.C:
+		if s.Instance != nil {
+			s.Instance.logger.Warn(context.Background()).
+				Dur("timeout", timeout).
+				Msg("timed out waiting for a requested persister flush during teardown; it finishes when the store write does")
+		}
+	}
+}
+
+// ackAccountingErrorLocked reports a clamp or heal of the ack backlog
+// counters. They are an engine bug, not input: the counter is clamped so
+// admission cannot wedge, but never silently. Requires ackMu.
+func (s *Source) ackAccountingErrorLocked(msg string) {
+	if s.testAckAccountingErr != nil {
+		s.testAckAccountingErr(msg)
+	}
+	s.ackMetrics()
+	s.ackAcctErrs.Inc()
+	if s.ackAccountingErrLogged || s.Instance == nil {
+		return
+	}
+	s.ackAccountingErrLogged = true
+	s.Instance.logger.Error(context.Background()).
+		Str("code", AckBytesAccountingCode).
+		Int("held_count", s.ackBacklog).
+		Int64("held_bytes", s.ackBytes).
+		Msg("source ack backlog counters drifted and were reset: " + msg)
+}
+
+// AckBytesAccountingCode is the stable error code logged when the ack backlog
+// counters drift and are clamped or healed.
+const AckBytesAccountingCode = "CONNECTOR_SOURCE_ACK_BYTES_ACCOUNTING"
+
+// notePositionBytes records the size of the last position of an Ack call when
+// it is the largest seen. One len per call, not per position: the bound is in
+// positions and this gauge says what a position costs (#3446).
+func (s *Source) notePositionBytes(p []opencdc.Position) {
+	if len(p) == 0 {
+		return
+	}
+	l := int64(len(p[len(p)-1]))
+	for {
+		cur := s.posBytesMax.Load()
+		if l <= cur {
+			return
+		}
+		if s.posBytesMax.CompareAndSwap(cur, l) {
+			s.ackMetrics()
+			s.posBytesGauge.Set(float64(l))
+			return
+		}
+	}
+}
+
+// releaseAckLocked removes n positions and b bytes from the backlog and wakes
+// parked Ack calls if there are any. b is the number stored when the call was
+// admitted, so no call site can release the count and forget the bytes.
+// A subtraction that would go below zero, or a residue at an empty count, is
+// an engine bug: it is clamped, healed and reported (see
+// ackAccountingErrorLocked). Requires ackMu.
+func (s *Source) releaseAckLocked(n int, b int64) {
+	s.ackBacklog -= n
+	s.ackBytes -= b
+	if s.ackBacklog < 0 {
+		s.ackAccountingErrorLocked("backlog count went below zero")
+		s.ackBacklog = 0
+	}
+	if s.ackBytes < 0 {
+		s.ackAccountingErrorLocked("backlog bytes went below zero")
+		s.ackBytes = 0
+	}
+	if s.ackBacklog == 0 && (s.ackBytes != 0 || s.ackPendingBytes != 0 || s.ackUnrequestedBytes != 0) {
+		// Nothing is held, so any residue is drift. Zero it so it can never
+		// wedge admission, and say so.
+		s.ackAccountingErrorLocked("byte residue at an empty backlog")
+		s.ackBytes, s.ackPendingBytes, s.ackUnrequestedBytes = 0, 0, 0
+	}
+	if s.ackWaiters > 0 {
+		s.broadcastAckWakeLocked()
+	}
+	s.setAckBacklogGauges(s.ackBacklog, s.ackBytes)
+}
+
+// broadcastAckWakeLocked wakes every parked Ack call. Requires ackMu.
+func (s *Source) broadcastAckWakeLocked() {
+	if s.ackWake != nil {
+		close(s.ackWake)
+	}
+	s.ackWake = make(chan struct{})
+}
+
+// ackWakeLocked returns the current wake channel, creating it if a Source was
+// built without the constructor (tests). Requires ackMu.
+func (s *Source) ackWakeLocked() chan struct{} {
+	if s.ackWake == nil {
+		s.ackWake = make(chan struct{})
+	}
+	return s.ackWake
+}
+
+func (s *Source) ackMetrics() {
+	s.ackMetricsOnce.Do(func() {
+		id := ""
+		if s.Instance != nil {
+			id = s.Instance.ID
+		}
+		s.ackGauge = measure.SourceAckBacklogGauge.WithValues(id)
+		s.ackBytesGauge = measure.SourceAckBacklogBytesGauge.WithValues(id)
+		s.ackWaitTimers[ackWaitCount] = measure.SourceAckWaitTimer.WithValues(id, ackWaitCount.String())
+		s.ackWaitTimers[ackWaitBytes] = measure.SourceAckWaitTimer.WithValues(id, ackWaitBytes.String())
+		s.ackAcctErrs = measure.SourceAckAccountingErrorsCounter.WithValues(id)
+		s.posBytesGauge = measure.SourcePositionBytesMax.WithValues(id)
+	})
+}
+
+func (s *Source) setAckBacklogGauges(backlog int, held int64) {
+	s.ackMetrics()
+	s.ackGauge.Set(float64(backlog))
+	s.ackBytesGauge.Set(float64(held))
+}
+
+// setAckBoundGauges publishes the bounds admission uses, from the same
+// accessors admitAck reads, so a build that changes one and not the other is
+// visible to the benchmark harness.
+func (s *Source) setAckBoundGauges() {
+	id := ""
+	if s.Instance != nil {
+		id = s.Instance.ID
+	}
+	measure.SourceAckBacklogBytesCapGauge.WithValues(id).Set(float64(s.ackBytesCap()))
+	on := 0.0
+	if s.ackFlushOnWait() {
+		on = 1
+	}
+	measure.SourceAckFlushOnWaitGauge.WithValues(id).Set(on)
+}
+
+func (s *Source) observeAckWait(start time.Time, reason ackWaitReason) {
+	s.ackMetrics()
+	s.ackWaitTimers[reason].UpdateSince(start)
+}
+
+// ackBacklogFullLogLocked reports whether the "backlog full" info log is due
+// (first wait, then at most once a minute). Requires ackMu; the caller logs
+// after unlocking.
+func (s *Source) ackBacklogFullLogLocked(now time.Time) bool {
+	if !s.ackFullLoggedAt.IsZero() && now.Sub(s.ackFullLoggedAt) < time.Minute {
+		return false
+	}
+	s.ackFullLoggedAt = now
+	return true
+}
+
+func (s *Source) logAckBacklogFull(reason ackWaitReason, backlog, limit int, heldBytes, capBytes int64) {
+	if s.Instance == nil {
+		return
+	}
+	s.Instance.logger.Info(context.Background()).
+		Str("reason", reason.String()).
+		Int("backlog", backlog).
+		Int("limit", limit).
+		Int64("held_bytes", heldBytes).
+		Int64("cap_bytes", capBytes).
+		Msg("source ack backlog full: pipeline running at the connector's ack rate (see docs/operations/source-ack-backlog.md)")
+}
+
+// ReleaseAckWaiters turns the ack backlog bound off for one stop and wakes
+// every parked Ack call, which is then admitted (and still counted). A stop
+// calls it before anything that could wait on a parked Ack (Worker.Stop's
+// processing lock, the classic stop control message), so a plugin whose acks
+// hang cannot make a stop slower than before #3446.
+//
+// The returned rearm undoes exactly this release and is safe to call more than
+// once; a stop calls it when it fails before teardown commits, so the bound is
+// never left off while the pipeline keeps running. Releases are counted, so one
+// stop re-arming cannot re-park acks another in-flight stop relies on. It does
+// not set tearingDown: delivery failures still escalate while running.
+func (s *Source) ReleaseAckWaiters() (rearm func()) {
+	s.ackMu.Lock()
+	s.ackReleases++
+	s.broadcastAckWakeLocked()
+	s.ackMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.ackMu.Lock()
+			if s.ackReleases > 0 {
+				s.ackReleases--
+			}
+			s.ackMu.Unlock()
+		})
+	}
+}
+
+// FinalizeAckRelease turns the ack backlog bound off for good and wakes every
+// parked Ack call. Teardown and a force-stop call it; nothing re-arms after it.
+func (s *Source) FinalizeAckRelease() {
+	s.ackMu.Lock()
+	s.ackFinal = true
+	s.broadcastAckWakeLocked()
+	s.ackMu.Unlock()
 }

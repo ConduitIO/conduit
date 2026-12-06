@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/conduitio/conduit-commons/opencdc"
@@ -29,12 +30,16 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/foundation/metrics"
+	"github.com/conduitio/conduit/pkg/processor/panicguard"
 )
 
 type ProcessorNode struct {
 	Name           string
 	Processor      Processor
 	ProcessorTimer metrics.Timer
+	// TeardownTimeout bounds Processor.Teardown; zero means
+	// panicguard.DefaultTeardownTimeout.
+	TeardownTimeout time.Duration
 
 	base   pubSubNodeBase
 	logger log.CtxLogger
@@ -43,9 +48,14 @@ type ProcessorNode struct {
 	// lazy creation of wakeCh; Processor itself is never guarded because it is
 	// only ever read or swapped by the Run goroutine (applyPendingSwap runs there,
 	// at a record boundary), so there is no concurrent access to guard.
-	swapMu  sync.Mutex
-	pending *pendingSwap
-	wakeCh  chan struct{}
+	swapMu sync.Mutex
+	// teardownAbandoned is set when a Teardown of this node's processor was
+	// abandoned after its timeout (#3479). Reconfigure refuses from then on: each
+	// swap would leak another goroutine and the late Teardown would run beside
+	// the replacement.
+	teardownAbandoned atomic.Bool
+	pending           *pendingSwap
+	wakeCh            chan struct{}
 }
 
 // pendingSwap is a staged live-reconfigure request. done carries the outcome back
@@ -87,14 +97,38 @@ func (n *ProcessorNode) Run(ctx context.Context) error {
 	// (to mark the processor as not running)
 	defer func() {
 		n.logger.Debug(ctx).Msg("tearing down processor")
-		tdErr := n.Processor.Teardown(ctx)
+		// Invariant 7: bounded, so a Teardown that can never return (a processor
+		// that panicked holding a lock Teardown needs, #3479) cannot hang this
+		// node, and with it the pipeline's shutdown. The timeout is logged by
+		// panicguard.CallBounded (guard processor-teardown-bounded, killed by
+		// TestProcessorNode_TeardownHungAfterPanic_*): this site has no
+		// observable effect of its own, because Run does not surface teardown
+		// errors, so it carries no marker of its own.
+		// proc is captured here, not read from n inside the closure: the closure
+		// may outlive Run.
+		proc := n.Processor
+		tdErr := panicguard.CallBounded(ctx, n.logger, n.ID(), panicguard.PhaseTeardown, n.TeardownTimeout, func() error {
+			return proc.Teardown(ctx)
+		})
+		if panicguard.IsTeardownTimeout(tdErr) {
+			// The instance stays marked running until the stuck Teardown
+			// returns: start/update/delete fail with a coded error instead of
+			// running a second plugin beside it.
+			// guard: classic-teardown-abandoned-marked tests=^TestProcessorNode_TeardownTimeout_MarksProcessorAbandoned$
+			panicguard.MarkTeardownAbandoned(proc)
+			n.teardownAbandoned.Store(true)
+		}
 		err = cerrors.LogOrReplace(err, tdErr, func() {
 			n.logger.Err(ctx, tdErr).Msg("could not tear down processor")
 		})
 	}()
 
 	n.logger.Debug(ctx).Msg("opening processor")
-	err = n.Processor.Open(ctx)
+	if pErr := panicguard.Call(ctx, n.logger, n.ID(), panicguard.PhaseOpen, func() {
+		err = n.Processor.Open(ctx)
+	}); pErr != nil {
+		err = pErr
+	}
 	if err != nil {
 		n.logger.Err(ctx, err).Msg("failed opening processor")
 		return cerrors.Errorf("couldn't open processor: %w", err)
@@ -141,8 +175,33 @@ func (n *ProcessorNode) Run(ctx context.Context) error {
 
 		executeTime := time.Now()
 		recsIn := []opencdc.Record{msg.Record}
-		recsOut := n.Processor.Process(msg.Ctx, recsIn)
+		var recsOut []sdk.ProcessedRecord
+		panicErr := panicguard.Call(ctx, n.logger, n.ID(), panicguard.PhaseProcess, func() {
+			recsOut = n.Processor.Process(msg.Ctx, recsIn)
+		})
 		n.ProcessorTimer.Update(time.Since(executeTime))
+
+		// A processor that gave up on the call (a standalone guest that hit its
+		// process timeout, #2998) says so in an error record and is as unusable
+		// as one that panicked: handle it by the same branch below.
+		// guard: classic-processor-unusable-result-degrades tests=^TestProcessorNode_Timeout
+		if panicErr == nil {
+			panicErr = panicguard.UnusableResult(recsOut)
+		}
+
+		// Invariant 1/3: a processor that panicked did not process this record, so
+		// it must be neither acked nor dropped. Nack it with the coded error so the
+		// DLQ policy decides, then stop the node: the processor's state is unknown
+		// after a panic, so it is never called again (the pipeline degrades; a
+		// restart builds a fresh processor). Same shape as the unknown-record-type
+		// branch in handleProcessedRecord.
+		// guard: classic-processor-panic-nacks-and-stops tests=^TestProcessorNode_Panic
+		if panicErr != nil {
+			if nackErr := msg.Nack(panicErr, n.ID()); nackErr != nil {
+				return cerrors.FatalError(nackErr)
+			}
+			return cerrors.FatalError(panicErr)
+		}
 
 		if len(recsIn) != len(recsOut) {
 			err := cerrors.Errorf("processor was given %v record(s), but returned %v", len(recsIn), len(recsOut))
@@ -254,6 +313,11 @@ func (n *ProcessorNode) wake() chan struct{} {
 // a record boundary; during it, backpressure pauses the source, so no record is
 // lost and no position advances.
 func (n *ProcessorNode) Reconfigure(ctx context.Context, newProcessor Processor) error {
+	// Invariant 7 / #3479: fail closed while an abandoned Teardown may still run.
+	// guard: classic-reconfigure-refused-after-abandoned-teardown tests=^TestProcessorNode_Reconfigure_RefusedAfterAbandonedTeardown$
+	if n.teardownAbandoned.Load() {
+		return panicguard.TeardownAbandonedError(n.ID(), "live-reconfigure", nil)
+	}
 	done := make(chan error, 1)
 	wake := n.wake()
 
@@ -290,6 +354,11 @@ func (n *ProcessorNode) Reconfigure(ctx context.Context, newProcessor Processor)
 	}
 }
 
+// TeardownAbandoned reports whether a Teardown of this node's processor was
+// abandoned after its timeout, in which case Reconfigure refuses. Callers can
+// check it before building a replacement they would otherwise have to tear down.
+func (n *ProcessorNode) TeardownAbandoned() bool { return n.teardownAbandoned.Load() }
+
 // applyPendingSwap applies a staged Reconfigure request, if any. It MUST be
 // called only from the Run goroutine, between records, so that n.Processor is
 // never swapped while Process is executing.
@@ -307,7 +376,13 @@ func (n *ProcessorNode) applyPendingSwap(ctx context.Context) {
 		return
 	}
 
-	if err := p.newProcessor.Open(ctx); err != nil {
+	var err error
+	if pErr := panicguard.Call(ctx, n.logger, n.ID(), panicguard.PhaseOpen, func() {
+		err = p.newProcessor.Open(ctx)
+	}); pErr != nil {
+		err = pErr
+	}
+	if err != nil {
 		// Keep the current processor running; report the failure. Best-effort
 		// teardown of the failed new processor (Open may have partially
 		// initialized it, e.g. started a WASM module), mirroring Run's defer.
@@ -315,7 +390,7 @@ func (n *ProcessorNode) applyPendingSwap(ctx context.Context) {
 		// failed new one share the same processor.Instance, so clearing the
 		// instance's running flag here would mark the STILL-running old processor
 		// stopped. See teardownForReconfigure.
-		if tdErr := teardownForReconfigure(ctx, p.newProcessor); tdErr != nil {
+		if tdErr := n.teardownForReconfigureGuarded(ctx, p.newProcessor); tdErr != nil {
 			n.logger.Warn(ctx).Err(tdErr).Msg("could not tear down new processor after failed live-reconfigure open")
 		}
 		p.done <- cerrors.Errorf("could not open new processor for live reconfigure, keeping current processor: %w", err)
@@ -330,12 +405,26 @@ func (n *ProcessorNode) applyPendingSwap(ctx context.Context) {
 	// wrongly marking the live processor stopped and disarming the Update/Delete
 	// guards. Only a real pipeline stop clears running (via the node's normal
 	// Teardown of its current processor).
-	if tdErr := teardownForReconfigure(ctx, old); tdErr != nil {
+	if tdErr := n.teardownForReconfigureGuarded(ctx, old); tdErr != nil {
 		// The swap already succeeded; a teardown error on the old processor is
 		// logged, not surfaced as a swap failure.
 		n.logger.Warn(ctx).Err(tdErr).Msg("could not tear down previous processor after live reconfigure")
 	}
 	p.done <- nil
+}
+
+// teardownForReconfigureGuarded is teardownForReconfigure with a panic in the
+// processor's Teardown turned into an error (#3474).
+func (n *ProcessorNode) teardownForReconfigureGuarded(ctx context.Context, proc Processor) error {
+	err := panicguard.CallBounded(ctx, n.logger, n.ID(), panicguard.PhaseTeardown, n.TeardownTimeout, func() error {
+		return teardownForReconfigure(ctx, proc)
+	})
+	if panicguard.IsTeardownTimeout(err) {
+		// No further reconfigure: see Reconfigure. The instance is not marked
+		// abandoned: it stays running through the other runnable of the swap.
+		n.teardownAbandoned.Store(true)
+	}
+	return err
 }
 
 // teardownForReconfigure tears down proc during a live swap without clearing the

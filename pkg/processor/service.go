@@ -35,6 +35,23 @@ type PluginService interface {
 	NewProcessor(ctx context.Context, pluginName string, id string, egressPolicy egress.Policy) (sdk.Processor, error)
 }
 
+// standaloneResolver is implemented by a PluginService that can say, without
+// creating a processor, whether a plugin name resolves to a standalone plugin.
+type standaloneResolver interface {
+	IsStandalone(name string) (standalone, ok bool)
+}
+
+// IsStandalonePlugin reports whether a processor plugin name resolves to a
+// standalone plugin, and whether it resolved at all. ok is false when the
+// registry cannot say (a PluginService that does not implement the lookup), so
+// a caller that needs the answer must treat that as unknown.
+func (s *Service) IsStandalonePlugin(name string) (standalone, ok bool) {
+	if r, can := s.registry.(standaloneResolver); can {
+		return r.IsStandalone(name)
+	}
+	return false, false
+}
+
 type Service struct {
 	logger log.CtxLogger
 
@@ -103,6 +120,26 @@ func (s *Service) resolveEgressPolicy(i *Instance) (egress.Policy, error) {
 	return effective, nil
 }
 
+// discard tears down a processor that was built and is being dropped before it
+// was handed to a pipeline. Nothing owns a plugin between NewProcessor and a
+// successful Open, and a standalone (WASM) processor holds a guest goroutine
+// parked in its command loop until it is torn down, so dropping it leaks that
+// goroutine for the life of the process (#2998). Best effort and bounded: the
+// build error the caller is about to return is the one that matters.
+func (s *Service) discard(ctx context.Context, id string, p sdk.Processor) {
+	// ctx may already be done (that is often why the build failed); the guest
+	// still has to be stopped.
+	tctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), discardTimeout)
+	defer cancel()
+	if err := p.Teardown(tctx); err != nil {
+		s.logger.Warn(ctx).Err(err).Str(log.ProcessorIDField, id).Msg("could not tear down a processor that was built but not used")
+	}
+}
+
+// discardTimeout bounds discard. A standalone processor's own Teardown is
+// bounded well inside this.
+const discardTimeout = 30 * time.Second
+
 // Init fetches instances from the store.
 func (s *Service) Init(ctx context.Context) error {
 	s.logger.Debug(ctx).Msg("initializing processors")
@@ -160,8 +197,13 @@ func (s *Service) MakeRunnableProcessor(ctx context.Context, i *Instance) (*Runn
 	// subsequent build failure we release the reservation so the instance is not
 	// left wrongly marked running.
 	if !i.running.CompareAndSwap(false, true) {
-		return nil, ErrProcessorRunning
+		return nil, i.errRunning("start")
 	}
+	// Reservation taken: this is a new run. Bumping the generation voids any
+	// abandon mark of an earlier run, including one that arrives late (a
+	// Teardown that returned just as the engine's timer fired), so it cannot make
+	// refusals of this healthy run say "restart Conduit". See Instance.runGen.
+	i.runGen.Add(1)
 
 	egressPolicy, err := s.resolveEgressPolicy(i)
 	if err != nil {
@@ -175,6 +217,7 @@ func (s *Service) MakeRunnableProcessor(ctx context.Context, i *Instance) (*Runn
 	}
 	cond, err := newProcessorCondition(i.Condition)
 	if err != nil {
+		s.discard(ctx, i.ID, p)
 		i.running.Store(false)
 		return nil, cerrors.Errorf("invalid condition: %w", err)
 	}
@@ -206,6 +249,7 @@ func (s *Service) MakeRunnableProcessorForReconfigure(ctx context.Context, i *In
 	}
 	cond, err := newProcessorCondition(i.Condition)
 	if err != nil {
+		s.discard(ctx, i.ID, p)
 		return nil, cerrors.Errorf("invalid condition: %w", err)
 	}
 	rp := newRunnableProcessor(p, cond, i)
@@ -279,7 +323,7 @@ func (s *Service) Update(ctx context.Context, id string, plugin string, cfg Conf
 	// exception is provisioning's live in-place reconfigure, which uses
 	// UpdateWhileRunning and immediately swaps the node to match.
 	if instance.running.Load() {
-		return nil, cerrors.Errorf("could not update processor instance (ID: %s): %w", id, ErrProcessorRunning)
+		return nil, cerrors.Errorf("could not update processor instance (ID: %s): %w", id, instance.errRunning("update"))
 	}
 
 	return s.updateConfig(ctx, instance, plugin, cfg)
@@ -331,7 +375,7 @@ func (s *Service) Delete(ctx context.Context, id string) error {
 	}
 
 	if instance.running.Load() {
-		return cerrors.Errorf("could not delete processor instance (ID: %s): %w", id, ErrProcessorRunning)
+		return cerrors.Errorf("could not delete processor instance (ID: %s): %w", id, instance.errRunning("delete"))
 	}
 
 	err = s.store.Delete(ctx, id)
@@ -342,5 +386,48 @@ func (s *Service) Delete(ctx context.Context, id string) error {
 	instance.Close()
 	measure.ProcessorsGauge.WithValues(instance.Plugin).Dec()
 
+	return nil
+}
+
+// Restore puts back a processor instance that Delete removed. It is the
+// rollback counterpart of Delete (#3370): calling Create on a failed delete
+// builds a fresh Instance (losing runtime identity and re-dispensing the
+// plugin) and always writes to the store.
+//
+// Like connector.Service.Restore, it writes to the store only when ctx carries
+// no transaction. Inside a transaction the caller reverts the store by
+// discarding the transaction; issuing a write once Commit has failed and
+// discarded the transaction fails with ErrDiscardedTxn (or 25P02 on Postgres)
+// and makes rollback.R.MustExecute panic. Without a transaction the delete
+// reached the store, so Restore writes the record back.
+//
+// It returns an error, and changes nothing, for a nil instance or if a
+// different instance is registered under the same ID. Restoring an instance
+// that is already registered is a no-op.
+func (s *Service) Restore(ctx context.Context, instance *Instance) error {
+	if instance == nil {
+		return cerrors.New("can't restore a nil processor instance")
+	}
+	// guard: processor-restore-no-overwrite tests=^TestService_Restore_RefusesToReplace$
+	if current, ok := s.instances[instance.ID]; ok {
+		if current == instance {
+			return nil
+		}
+		return cerrors.Errorf("can't restore processor %v: a different instance with that ID exists", instance.ID)
+	}
+
+	// Invariant 2: memory gets back the instance itself, never a fresh one.
+	s.instances[instance.ID] = instance
+	measure.ProcessorsGauge.WithValues(instance.Plugin).Inc()
+
+	// Invariant 5: the store side of a rolled-back mutation is reverted by
+	// discarding the transaction, never by a second write through it.
+	// guard: processor-restore-no-store-write-in-txn tests=^TestService_Restore_InTransactionDoesNotWrite$
+	if database.TransactionFromContext(ctx) != nil {
+		return nil
+	}
+	if err := s.store.Set(ctx, instance.ID, instance); err != nil {
+		return cerrors.Errorf("could not restore processor instance %v in store: %w", instance.ID, err)
+	}
 	return nil
 }

@@ -120,15 +120,24 @@ func TestRegistry_NewDispenser_PluginNotFound(t *testing.T) {
 // cleanup wrapper the plugin service adds, so the arch-v2 engine reads the
 // connector's sdk.batch.* defaults without starting a plugin. The S3 default
 // (1000 / 1 s) is what made a 1-record pipeline run at 1 record/s. File
-// v0.13.0 declares 1000 / 100ms (every write pays for two fsyncs); Postgres
-// declares "0".
+// v0.13.0 declares 1000 / 100ms (every write pays for two fsyncs).
+//
+// Postgres and Kafka declared NOTHING until postgres v0.22.0 and kafka v0.18.0,
+// which meant the SDK's own default of 0 applied, batching was off, and the
+// engine handed those destinations one record per Write: a pgx.Batch holding a
+// single statement, and Produce's single-record branch (a blocking ProduceSync,
+// one broker round trip per record at acks=all). Both now declare
+// 1000 / 100ms. They are pinned here, like S3 and file, because this is where
+// the ENGINE's view of a connector default is asserted - the value it batches
+// with - and a silent change to it moves every pipeline's write size.
 func TestRegistry_NewDispenser_CarriesSpecification(t *testing.T) {
 	r := NewRegistry(log.Nop(), DefaultBuiltinConnectors, nil)
 	r.Init(context.Background())
 	for name, want := range map[string][2]string{
 		"builtin:s3":       {"1000", "1s"},
 		"builtin:file":     {"1000", "100ms"},
-		"builtin:postgres": {"0", "0"},
+		"builtin:postgres": {"1000", "100ms"},
+		"builtin:kafka":    {"1000", "100ms"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			is := is.New(t)

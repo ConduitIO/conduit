@@ -1,0 +1,214 @@
+{
+  "name": "pause, resume, restart, stop and delete",
+  "worker": "Apache Kafka Connect 4.0.0, connect-debezium:3.2 (Debezium 3.2.4.Final), captured 2026-12-03; the class is the test rules' com.example.Mirror",
+  "steps": [
+    {
+      "source": "setup: create",
+      "request": {
+        "method": "POST",
+        "path": "/connectors",
+        "body": {
+          "name": "mirror",
+          "config": {
+            "connector.class": "com.example.Mirror",
+            "topics": "orders",
+            "source.cluster.bootstrap.servers": "src:9092",
+            "target.cluster.bootstrap.servers": "dst:9092",
+            "key.converter": "org.apache.kafka.connect.converters.ByteArrayConverter",
+            "value.converter": "org.apache.kafka.connect.converters.ByteArrayConverter"
+          }
+        }
+      },
+      "response": {
+        "status": 201,
+        "body": {
+          "name": "mirror",
+          "config": {
+            "connector.class": "com.example.Mirror",
+            "topics": "orders",
+            "source.cluster.bootstrap.servers": "src:9092",
+            "target.cluster.bootstrap.servers": "dst:9092",
+            "key.converter": "org.apache.kafka.connect.converters.ByteArrayConverter",
+            "value.converter": "org.apache.kafka.connect.converters.ByteArrayConverter",
+            "name": "mirror"
+          },
+          "tasks": [],
+          "type": "source"
+        }
+      }
+    },
+    {
+      "source": "captured: PUT .../pause, 202 Accepted, empty body",
+      "request": {
+        "method": "PUT",
+        "path": "/connectors/mirror/pause"
+      },
+      "response": {
+        "status": 202
+      }
+    },
+    {
+      "source": "captured: connector.state PAUSED; Connect's task is still RUNNING right after (eventually consistent), Conduit's pipeline has stopped, so its task is PAUSED",
+      "request": {
+        "method": "GET",
+        "path": "/connectors/mirror/status"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "name": "mirror",
+          "connector": {
+            "state": "PAUSED",
+            "worker_id": "conduit"
+          },
+          "tasks": [
+            {
+              "id": 0,
+              "state": "PAUSED",
+              "worker_id": "conduit"
+            }
+          ],
+          "type": "source"
+        }
+      },
+      "divergence": "the task reports PAUSED with the connector; Connect reports a stale RUNNING task for a moment"
+    },
+    {
+      "source": "captured: PUT .../resume, 202 Accepted, empty body",
+      "request": {
+        "method": "PUT",
+        "path": "/connectors/mirror/resume"
+      },
+      "response": {
+        "status": 202
+      }
+    },
+    {
+      "source": "captured: POST .../restart?includeTasks=true&onlyFailed=false, 202 with the status",
+      "request": {
+        "method": "POST",
+        "path": "/connectors/mirror/restart?includeTasks=true&onlyFailed=false"
+      },
+      "response": {
+        "status": 202,
+        "body": {
+          "name": "mirror",
+          "connector": {
+            "state": "RESTARTING",
+            "worker_id": "conduit"
+          },
+          "tasks": [
+            {
+              "id": 0,
+              "state": "RESTARTING",
+              "worker_id": "conduit"
+            }
+          ],
+          "type": "source"
+        }
+      }
+    },
+    {
+      "source": "captured: POST .../restart without flags, 204 No Content",
+      "request": {
+        "method": "POST",
+        "path": "/connectors/mirror/restart"
+      },
+      "response": {
+        "status": 204
+      }
+    },
+    {
+      "source": "captured: POST .../tasks/0/restart, 204 No Content",
+      "request": {
+        "method": "POST",
+        "path": "/connectors/mirror/tasks/0/restart"
+      },
+      "response": {
+        "status": 204
+      }
+    },
+    {
+      "source": "captured: PUT .../stop, 204 No Content",
+      "request": {
+        "method": "PUT",
+        "path": "/connectors/mirror/stop"
+      },
+      "response": {
+        "status": 204
+      }
+    },
+    {
+      "source": "captured: connector.state STOPPED; Connect still lists the task RUNNING right after",
+      "request": {
+        "method": "GET",
+        "path": "/connectors/mirror/status"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "name": "mirror",
+          "connector": {
+            "state": "STOPPED",
+            "worker_id": "conduit"
+          },
+          "tasks": [],
+          "type": "source"
+        }
+      },
+      "divergence": "a stopped connector lists no tasks; Connect lists the stale RUNNING task for a moment"
+    },
+    {
+      "source": "captured: DELETE of a connector that never ran here (no position): 204 No Content",
+      "request": {
+        "method": "DELETE",
+        "path": "/connectors/mirror"
+      },
+      "response": {
+        "status": 204
+      }
+    },
+    {
+      "source": "captured: DELETE again, 404",
+      "request": {
+        "method": "DELETE",
+        "path": "/connectors/mirror"
+      },
+      "response": {
+        "status": 404,
+        "body": {
+          "error_code": 404,
+          "message": "Connector mirror not found"
+        }
+      }
+    },
+    {
+      "source": "captured: GET .../status of a deleted connector, 404",
+      "request": {
+        "method": "GET",
+        "path": "/connectors/mirror/status"
+      },
+      "response": {
+        "status": 404,
+        "body": {
+          "error_code": 404,
+          "message": "No status found for connector mirror"
+        }
+      }
+    },
+    {
+      "source": "captured: PUT .../pause of an unknown connector, 404",
+      "request": {
+        "method": "PUT",
+        "path": "/connectors/zzz/pause"
+      },
+      "response": {
+        "status": 404,
+        "body": {
+          "error_code": 404,
+          "message": "Unknown connector zzz"
+        }
+      }
+    }
+  ]
+}

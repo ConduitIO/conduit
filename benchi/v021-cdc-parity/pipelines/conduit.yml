@@ -10,8 +10,12 @@
 #   - snapshotMode: never — no initial snapshot, matching Debezium
 #     snapshot.mode=never and Redpanda stream_snapshot:false.
 #   - logrepl.withAvroSchema: NOT overridden at shipped defaults (ships true);
-#     CONDUIT_AVRO=false is a labelled TUNED run. Debezium's
-#     default and Redpanda's JSON message.
+#     CONDUIT_AVRO=false is a labelled TUNED run. The Connect arms do NO
+#     schema work at all: every Debezium source and the file/s3/kafka
+#     sinks run JsonConverter with schemas.enable=false (bench.yml), so
+#     Conduit pays an Avro encode and a schema registration they never
+#     do. A documented non-equivalence that favours Connect; see
+#     ../README.md and measure it with CONDUIT_AVRO=false.
 #   - cdcMode: logrepl — pgoutput logical replication, the same wire
 #     protocol Debezium (plugin.name=pgoutput) and Redpanda use.
 #   - sdk.batch.*: absent at the shipped default (CONDUIT_BATCH_SIZE=default);

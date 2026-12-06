@@ -474,3 +474,38 @@ Pipeline should be able to recover.
 **Additional comments**:
 
 ---
+
+---
+
+## Test Case 13: A record that is nacked on every run, with and without `max-same-record-retries`
+
+**Priority** (low/medium/high): high
+
+**Description**:
+
+A record that a destination rejects on every run, with the default dead-letter queue (window size 1, threshold 0), sends
+the pipeline around the recovery loop (#2997). Each recovery of a source whose run acked no new record is counted, and
+`pipelines.error-recovery.max-same-record-retries` bounds the count.
+
+**Automated** (yes/no): yes, on both engines: `TestRecoveryBound_Classic_*` (`pkg/lifecycle`),
+`TestRecoveryBound_V2_*` (`pkg/lifecycle-poc`), `TestRecoveryBound_*` (`pkg/lifecycle/recoverytrack`).
+
+**Setup**: a source that emits a record and a destination that rejects it with an ack error (for example a file
+destination on a read-only path, or a size limit smaller than the record).
+
+**Steps**:
+
+1. Run Conduit with the defaults and the pipeline above. Watch the status error and
+   `conduit_pipeline_recoveries_total{cause="nack_no_progress"}`.
+2. Stop the pipeline. Run Conduit again with `--pipelines.error-recovery.max-same-record-retries 3`.
+3. Start the pipeline and wait for the fourth no-progress recovery.
+
+**Expected Result**:
+
+1. The pipeline keeps recovering. The status error carries `cause: nack_no_progress`, the source connector, the
+   position hash and a count that rises by one per recovery; from 10 on a warning is logged that the default will change.
+2. With the limit set to 3, the pipeline restarts three times and is `degraded` at the fourth no-progress recovery
+   with the code `pipeline.record_recovery_exhausted`, naming the source, the position hash and the destination's error. The source
+   position has not moved: starting the pipeline again reads the same record, with a count of 1 at its first recovery.
+
+**Additional comments**: with `-1` (the default) the behaviour is the same as before the key existed.

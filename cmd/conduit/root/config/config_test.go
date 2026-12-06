@@ -18,11 +18,12 @@ import (
 	"bytes"
 	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
-	"github.com/conduitio/conduit/cmd/conduit/root/run"
+	runcmd "github.com/conduitio/conduit/cmd/conduit/root/run"
 	"github.com/conduitio/ecdysis"
 	"github.com/matryer/is"
 )
@@ -41,6 +42,7 @@ func TestConfigWithFlags(t *testing.T) {
 				"--api.http.address", "localhost:8888",
 				"--config.path", "/etc/conduit/config.yaml",
 				"--connectors.path", "/opt/conduit/connectors",
+				"--db.allowUnsyncedCommits=true",
 				"--db.badger.path", "/var/lib/conduit/data.db",
 				"--db.postgres.connection-string", "postgres://user:pass@localhost:5432/conduit",
 				"--db.postgres.table", "my_conduit_store",
@@ -53,6 +55,7 @@ func TestConfigWithFlags(t *testing.T) {
 			wantLines: []string{
 				"config.path: /etc/conduit/config.yaml",
 				"db.type: postgres",
+				"db.allowUnsyncedCommits: true",
 				"db.postgres.table: my_conduit_store",
 				"db.sqlite.table: my_sqlite_store",
 				"api.enabled: false",
@@ -66,6 +69,7 @@ func TestConfigWithFlags(t *testing.T) {
 				"pipelines.error-recovery.backoff-factor: 2",
 				"pipelines.error-recovery.max-retries: -1",
 				"pipelines.error-recovery.max-retries-window: 5m0s",
+				"pipelines.error-recovery.max-same-record-retries: -1",
 				"schema-registry.type: builtin",
 				"preview.pipeline-arch-v2: false",
 			},
@@ -87,6 +91,7 @@ func TestConfigWithFlags(t *testing.T) {
 				"--dev.blockprofile", "/tmp/block.prof",
 				"--dev.cpuprofile", "/tmp/cpu.prof",
 				"--dev.memprofile", "/tmp/mem.prof",
+				"--dev.mutexprofile", "/tmp/mutex.prof",
 			},
 			wantLines: []string{
 				"db.type: badger",
@@ -105,12 +110,14 @@ func TestConfigWithFlags(t *testing.T) {
 				"pipelines.error-recovery.backoff-factor: 5",
 				"pipelines.error-recovery.max-retries: 10",
 				"pipelines.error-recovery.max-retries-window: 15m0s",
+				"pipelines.error-recovery.max-same-record-retries: -1",
 				"schema-registry.type: confluent",
 				"schema-registry.confluent.connection-string: http://localhost:8888",
 				"preview.pipeline-arch-v2: true",
 				"dev.cpuprofile: /tmp/cpu.prof",
 				"dev.memprofile: /tmp/mem.prof",
 				"dev.blockprofile: /tmp/block.prof",
+				"dev.mutexprofile: /tmp/mutex.prof",
 			},
 		},
 		{
@@ -118,6 +125,7 @@ func TestConfigWithFlags(t *testing.T) {
 			args: []string{},
 			wantLines: []string{
 				"db.type: badger",
+				"db.allowUnsyncedCommits: false",
 				"db.postgres.table: conduit_kv_store",
 				"db.sqlite.table: conduit_kv_store",
 				"api.enabled: true",
@@ -131,6 +139,7 @@ func TestConfigWithFlags(t *testing.T) {
 				"pipelines.error-recovery.backoff-factor: 2",
 				"pipelines.error-recovery.max-retries: -1",
 				"pipelines.error-recovery.max-retries-window: 5m0s",
+				"pipelines.error-recovery.max-same-record-retries: -1",
 				"schema-registry.type: builtin",
 				"preview.pipeline-arch-v2: false",
 				// Host-egress ceiling is deny-all by default (the flag is
@@ -155,6 +164,16 @@ func TestConfigWithFlags(t *testing.T) {
 				"connectors.ambient-credentials.allow-resources: [acme-ingest-prod acme-ingest-staging]",
 				"connectors.ambient-credentials.allow-endpoints: [https://minio.internal:9000]",
 				"connectors.ambient-credentials.allow-proxy: true",
+			},
+		},
+		{
+			name: "position reset flag (operator opt-in, pipeline IDs)",
+			args: []string{
+				"--pipelines.allow-position-reset=orders,billing",
+				"--pipelines.allow-position-reset", "audit",
+			},
+			wantLines: []string{
+				"pipelines.allow-position-reset: [orders billing audit]",
 			},
 		},
 		{
@@ -185,7 +204,7 @@ func TestConfigWithFlags(t *testing.T) {
 			is.NoErr(err)
 
 			e := ecdysis.New()
-			cmd := e.MustBuildCobraCommand(&ConfigCommand{RunCmd: &run.RunCommand{}})
+			cmd := e.MustBuildCobraCommand(&ConfigCommand{RunCmd: &runcmd.RunCommand{}})
 			cmd.SetArgs(tc.args)
 			cmd.SetOut(writeTo)
 			cmd.SetErr(writeTo)
@@ -225,7 +244,7 @@ func TestConfigAmbientCredentialsFromEnv(t *testing.T) {
 	readFrom, writeTo, err := os.Pipe()
 	is.NoErr(err)
 	e := ecdysis.New()
-	cmd := e.MustBuildCobraCommand(&ConfigCommand{RunCmd: &run.RunCommand{}})
+	cmd := e.MustBuildCobraCommand(&ConfigCommand{RunCmd: &runcmd.RunCommand{}})
 	cmd.SetArgs([]string{})
 	cmd.SetOut(writeTo)
 	cmd.SetErr(writeTo)
@@ -263,7 +282,7 @@ func TestConfigRedactsAPIToken(t *testing.T) {
 
 			readFrom, writeTo, err := os.Pipe()
 			is.NoErr(err)
-			cmd := ecdysis.New().MustBuildCobraCommand(&ConfigCommand{RunCmd: &run.RunCommand{}})
+			cmd := ecdysis.New().MustBuildCobraCommand(&ConfigCommand{RunCmd: &runcmd.RunCommand{}})
 			cmd.SetArgs(args)
 			cmd.SetOut(writeTo)
 			cmd.SetErr(writeTo)
@@ -278,4 +297,65 @@ func TestConfigRedactsAPIToken(t *testing.T) {
 			is.True(slices.Contains(strings.Split(out, "\n"), "api.token: [redacted]"))
 		})
 	}
+}
+
+// TestConfigAllowUnsyncedCommitsFromFile: db.allowUnsyncedCommits is read from
+// the config file under db: (issue #3470), not only from the flag.
+func TestConfigAllowUnsyncedCommitsFromFile(t *testing.T) {
+	is := is.New(t)
+
+	path := filepath.Join(t.TempDir(), "conduit.yaml")
+	is.NoErr(os.WriteFile(path, []byte("db:\n  allowUnsyncedCommits: true\n"), 0o600))
+
+	readFrom, writeTo, err := os.Pipe()
+	is.NoErr(err)
+	e := ecdysis.New()
+	cmd := e.MustBuildCobraCommand(&ConfigCommand{RunCmd: &runcmd.RunCommand{}})
+	cmd.SetArgs([]string{"--config.path", path})
+	cmd.SetOut(writeTo)
+	cmd.SetErr(writeTo)
+	is.NoErr(cmd.Execute())
+	is.NoErr(writeTo.Close())
+
+	var buf bytes.Buffer
+	_, err = io.Copy(&buf, readFrom)
+	is.NoErr(err)
+	is.True(slices.Contains(strings.Split(buf.String(), "\n"), "db.allowUnsyncedCommits: true"))
+}
+
+// TestConfigPositionResetFromEnvAndFile checks that the operator opt-in
+// pipelines.allow-position-reset is settable through the environment variable
+// and the config file key the runbook names, not only the flag.
+func TestConfigPositionResetFromEnvAndFile(t *testing.T) {
+	run := func(t *testing.T, args ...string) []string {
+		t.Helper()
+		is := is.New(t)
+		readFrom, writeTo, err := os.Pipe()
+		is.NoErr(err)
+		e := ecdysis.New()
+		cmd := e.MustBuildCobraCommand(&ConfigCommand{RunCmd: &runcmd.RunCommand{}})
+		cmd.SetArgs(args)
+		cmd.SetOut(writeTo)
+		cmd.SetErr(writeTo)
+		is.NoErr(cmd.Execute())
+		is.NoErr(writeTo.Close())
+		var buf bytes.Buffer
+		_, err = io.Copy(&buf, readFrom)
+		is.NoErr(err)
+		return strings.Split(buf.String(), "\n")
+	}
+
+	t.Run("env", func(t *testing.T) {
+		t.Setenv("CONDUIT_PIPELINES_ALLOW_POSITION_RESET", "orders,billing")
+		if !slices.Contains(run(t), "pipelines.allow-position-reset: [orders billing]") {
+			t.Error("CONDUIT_PIPELINES_ALLOW_POSITION_RESET is not read")
+		}
+	})
+	t.Run("file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "conduit.yaml")
+		is.New(t).NoErr(os.WriteFile(path, []byte("pipelines:\n  allow-position-reset:\n    - orders\n    - billing\n"), 0o600))
+		if !slices.Contains(run(t, "--config.path", path), "pipelines.allow-position-reset: [orders billing]") {
+			t.Error("pipelines.allow-position-reset is not read from the config file")
+		}
+	})
 }

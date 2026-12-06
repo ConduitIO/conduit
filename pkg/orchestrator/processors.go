@@ -194,6 +194,12 @@ func (p *ProcessorOrchestrator) Update(ctx context.Context, id string, plugin st
 		return nil, err
 	}
 
+	// An omitted plugin keeps the stored one (see effectiveUpdatePlugin).
+	plugin, err = effectiveUpdatePlugin(oldPlugin, plugin)
+	if err != nil {
+		return nil, err
+	}
+
 	// "***" (the API's redaction placeholder) keeps the stored value, so a
 	// redacted GET -> UPDATE round trip does not overwrite credentials (#2913).
 	cfg.Settings, err = restoreRedactedSettingsForPlugin(oldPlugin, plugin, oldConfig.Settings, cfg.Settings, "/config/settings")
@@ -261,9 +267,16 @@ func (p *ProcessorOrchestrator) Delete(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
+	// Invariant 2 & 5 (#3370): put back the deleted instance itself rather
+	// than building a fresh one via Create, which loses runtime identity,
+	// re-dispenses the plugin, and writes through a discarded transaction when
+	// txn.Commit fails. ctx carries txn, so Restore only touches memory and
+	// leaves the store to txn.Discard. Restore's error branches (nil instance
+	// or a different instance registered under id) cannot fire into MustExecute
+	// here: proc came from Get above, and mark.acquire holds the pipeline's
+	// mutationMark across the transaction and deferred rollback.
 	r.Append(func() error {
-		_, err = p.processors.Create(ctx, id, proc.Plugin, proc.Parent, proc.Config, processor.ProvisionTypeAPI, proc.Condition)
-		return err
+		return p.processors.Restore(ctx, proc)
 	})
 
 	switch proc.Parent.Type {

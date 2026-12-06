@@ -42,6 +42,7 @@ const (
 	testPluginSpecifyErrorDir = testPluginDir + "specify_error/"
 	testPluginStallDir        = testPluginDir + "stall/"
 	testPluginSpinDir         = testPluginDir + "spin/"
+	testPluginHangDir         = testPluginDir + "hang/"
 )
 
 var (
@@ -56,6 +57,7 @@ var (
 	SpecifyErrorBinary       []byte
 	StallBinary              []byte
 	SpinBinary               []byte
+	HangBinary               []byte
 
 	ChaosProcessorModule wazero.CompiledModule
 
@@ -72,6 +74,7 @@ var (
 		testPluginSpecifyErrorDir + "processor.wasm": {&SpecifyErrorBinary, nil},
 		testPluginStallDir + "processor.wasm":        {&StallBinary, nil},
 		testPluginSpinDir + "processor.wasm":         {&SpinBinary, nil},
+		testPluginHangDir + "processor.wasm":         {&HangBinary, nil},
 	}
 )
 

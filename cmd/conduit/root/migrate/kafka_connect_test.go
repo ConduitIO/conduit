@@ -27,6 +27,7 @@ import (
 	"github.com/conduitio/conduit/pkg/conduit/exitcode"
 	"github.com/conduitio/conduit/pkg/kcmigrate"
 	"github.com/conduitio/conduit/pkg/kcmigrate/schema"
+	"github.com/conduitio/conduit/pkg/kcmigrate/smt"
 	"github.com/conduitio/ecdysis"
 	json "github.com/goccy/go-json"
 	"github.com/matryer/is"
@@ -43,7 +44,13 @@ type run struct {
 
 func execute(t *testing.T, stdin string, args ...string) run {
 	t.Helper()
-	c := &KafkaConnectCommand{stdin: strings.NewReader(stdin)}
+	return executeWith(t, nil, stdin, args...)
+}
+
+// executeWith is execute with SMT translators replacing the shipped ones.
+func executeWith(t *testing.T, translators *smt.Registry, stdin string, args ...string) run {
+	t.Helper()
+	c := &KafkaConnectCommand{stdin: strings.NewReader(stdin), translators: translators}
 	cmd := ecdysis.New(ecdysis.WithDecorators(cecdysis.CommandWithResultDecorator{})).MustBuildCobraCommand(c)
 	var out bytes.Buffer
 	cmd.SetOut(&out)

@@ -449,36 +449,49 @@ func (p *Persister) flushNow(ctx context.Context, batch map[string]persistData, 
 // ID in batch, the outcome of that connector's write: nil if its state was
 // committed, otherwise an error carrying CodeConnectorStatePersistFailed.
 //
-// It writes the batch in one transaction. When one connector's write fails,
-// it discards that transaction, records the error for that connector only,
-// and writes the remaining connectors again in a fresh transaction. It stops
-// writing at the first failure instead of trying the rest of the batch in the
-// same transaction, because on Postgres (and SQLite for most errors) a failed
-// statement aborts the transaction and every later write in it fails too,
-// which would blame connectors whose writes were fine. A failed transaction
-// is never reused: whether it is still usable depends on the store (badger:
-// yes, after ErrTxnTooBig; Postgres: no), so only a fresh transaction gives
-// the same guarantee on every store. Every store's Discard drops the
-// uncommitted writes (badger discards the txn, Postgres and SQLite roll back),
-// so a retried write is never committed twice or half.
+// It writes the batch in one transaction. When connector X's write fails after
+// earlier connectors were written in the same transaction, the failure may be
+// the transaction's size (badger returns ErrTxnTooBig once the connectors
+// before X have used up the limit) and not X's own write, so X is not blamed.
+// The transaction is discarded, the connectors before X are written again and
+// committed on their own, and X starts the next transaction (#2953). Only a
+// connector whose write fails as the first write of a fresh transaction gets
+// the error: nothing else is competing for the limit, so the write itself is
+// at fault (for example one state larger than the store's transaction limit).
+// It is recorded for that connector only, and the rest are written again. The
+// error is the coded CodeConnectorStatePersistFailed, never a dropped write.
+//
+// A failed transaction is never reused: whether it is still usable depends on
+// the store (badger: yes, after ErrTxnTooBig; Postgres: no), so only a fresh
+// transaction gives the same guarantee on every store. Every store's Discard
+// drops the uncommitted writes (badger discards the txn, Postgres and SQLite
+// roll back), so a retried write is never committed twice or half. Splitting
+// needs no store-specific error detection: a prefix that fit once fits again,
+// and if it does not, the same rules apply to it.
 //
 // A failure that is not one connector's write (opening a transaction, or
-// Commit) is not attributable, so every connector still in that attempt gets
-// it and nothing is retried.
+// Commit) is not attributable, so every connector in that attempt gets it and
+// none of them is written again. If the attempt was a prefix (the connectors
+// before one whose write had failed), the connectors after it, including the
+// one that failed, were not part of it; the loop carries on with them in a new
+// transaction. Connectors committed by an earlier transaction of the same
+// flush keep their nil result.
 //
-// Each attempt either commits or removes one connector, so a flush makes at
-// most one transaction per connector in the batch. That worst case (every
-// write failing) costs one fast-failing transaction per connector, instead of
-// one transaction that fails everyone.
+// Termination: every attempt either commits at least one connector or removes
+// the first one, so a flush makes at most two transactions per connector.
 //
 // Invariant 1: a source's PersistCallback releases its deferred upstream ack
 // (see Source.onPersistFlushed), so a connector gets nil only when the
-// transaction holding its write committed.
-// Invariant 2: a position is never reported stored when it was not. A
-// connector left out keeps its previously stored position; its next Persist
-// writes its later cumulative state. Retries happen inside this flush, which
-// triggerFlush serializes against the next one, so an older state can never
-// be written over a newer one.
+// transaction holding its write committed. Callbacks run only after the whole
+// batch is written (flushNow), so a split flush acks nothing early.
+// Invariant 2: a position is never reported stored when it was not. Each
+// connector's state is one atomic write inside one transaction, so after a
+// crash between two transactions every connector holds either its previous or
+// its new state, and a previous position only replays records (at-least-once).
+// A connector left out keeps its previously stored position; its next Persist
+// writes its later cumulative state. All transactions of a flush happen inside
+// that flush, which triggerFlush serializes against the next one, so an older
+// state can never be written over a newer one.
 // Invariant 3: every failure reaches the callback of the connector it belongs
 // to, never only a log line.
 func (p *Persister) writeBatch(ctx context.Context, batch map[string]persistData) map[string]error {
@@ -492,65 +505,106 @@ func (p *Persister) writeBatch(ctx context.Context, batch map[string]persistData
 	}
 	slices.Sort(remaining)
 
+	// limit caps how many of remaining the next attempt writes. It is
+	// len(remaining) except while committing the prefix that came before a
+	// failed write.
+	limit := len(remaining)
 	for attempt := 1; len(remaining) > 0; attempt++ {
-		failedID, err := p.writeAttempt(ctx, batch, remaining)
-		switch {
-		case err == nil:
-			for _, id := range remaining {
+		ids := remaining[:limit]
+		failedIdx, err := p.writeAttempt(ctx, batch, ids)
+		if err == nil {
+			// Invariant 1: only connectors of the committed transaction get nil.
+			for _, id := range ids {
 				results[id] = nil
 			}
-			return results
-		case failedID == "":
+			remaining = remaining[limit:]
+			limit = len(remaining)
+			continue
+		}
+		if failedIdx < 0 {
 			// Not attributable to one connector: everyone still in this
 			// attempt failed with it.
 			p.logger.Err(ctx, err).
-				Int("count", len(remaining)).
+				Int("count", len(ids)).
 				Int("attempt", attempt).
 				Msg("failed to persist connector batch; nothing in this attempt was committed and every connector in it is notified")
-			for _, id := range remaining {
+			for _, id := range ids {
 				results[id] = err
 			}
-			return results
-		default:
-			p.logger.Err(ctx, err).
-				Str(log.ConnectorIDField, failedID).
-				Int("remaining", len(remaining)-1).
-				Int("attempt", attempt).
-				Msg("failed to persist connector state; retrying the rest of the batch without it in a new transaction")
-			results[failedID] = err
-			remaining = slices.DeleteFunc(remaining, func(id string) bool { return id == failedID })
+			remaining = remaining[limit:]
+			limit = len(remaining)
+			continue
 		}
+
+		// Invariant 2: the connectors before the failed one commit whole, in
+		// their own transaction; the failed one is retried first in the next.
+		// guard: connector-persister-split-commits-prefix tests=^TestPersister_OversizedBatchIsSplit
+		if failedIdx > 0 {
+			p.logger.Debug(ctx).
+				Str(log.ConnectorIDField, ids[failedIdx]).
+				Int("committing_first", failedIdx).
+				Int("attempt", attempt).
+				Msg("a connector write failed after others in the same transaction; committing the earlier ones and retrying it in a new transaction")
+			limit = failedIdx
+			continue
+		}
+
+		// failedIdx == 0: the write failed alone in a fresh transaction, so
+		// it cannot be made to fit.
+		p.logger.Err(ctx, err).
+			Str(log.ConnectorIDField, remaining[0]).
+			Int("remaining", len(remaining)-1).
+			Int("attempt", attempt).
+			Msg("failed to persist connector state on its own; continuing with the rest of the batch in a new transaction")
+		// Invariant 3: it fails closed with its coded error, never skipped
+		// silently.
+		// guard: connector-persister-oversized-write-fails-closed tests=^TestPersister_SingleOversizedWriteFailsClosed$
+		recordWriteFailure(results, remaining[0], err)
+		remaining = remaining[1:]
+		limit = len(remaining)
 	}
 	return results
+}
+
+// recordWriteFailure records err as the outcome of connector id's write.
+func recordWriteFailure(results map[string]error, id string, err error) {
+	results[id] = err
 }
 
 // writeAttempt writes the connectors in ids, in order, in one new transaction
 // and commits it. It returns a nil error only if the commit succeeded. If a
 // connector's write fails it stops there, discards the transaction and
-// returns that connector's ID with the error. If opening or committing the
-// transaction fails it returns an empty ID. On any error nothing from this
-// attempt has been committed.
-func (p *Persister) writeAttempt(ctx context.Context, batch map[string]persistData, ids []string) (failedID string, err error) {
+// returns that connector's index in ids with the error. If opening or
+// committing the transaction fails it returns -1. On any error nothing from
+// this attempt has been committed.
+func (p *Persister) writeAttempt(ctx context.Context, batch map[string]persistData, ids []string) (failedIdx int, err error) {
 	tx, txCtx, err := p.db.NewTransaction(ctx, true)
 	if err != nil {
-		return "", statePersistError("failed to create transaction for connector batch", err)
+		return -1, statePersistError("failed to create transaction for connector batch", err)
 	}
 	// Discard after a successful Commit is a no-op (database.Transaction
 	// contract); on every error path it is what drops the partial writes.
 	defer tx.Discard()
 
-	for _, id := range ids {
+	for i, id := range ids {
 		if storeErr := batch[id].storeFunc(txCtx); storeErr != nil {
-			return id, statePersistError(
+			return i, statePersistError(
 				fmt.Sprintf("failed to store connector %q, its state was not committed", id),
 				storeErr,
 			)
 		}
 	}
+	// Invariants 1, 2, 3 and 5: the ack for these positions is released only
+	// after Commit returned nil, and Commit returning nil means the write is on
+	// stable storage (conduit-commons v0.14.0 badger and SQLite, a Postgres
+	// that passed the startup durability check). A failed commit, including a
+	// failed fsync, reaches every callback as an error and no ack is released.
+	// See docs/design-documents/20261202-durable-state-commits.md.
+	// guard: persister-no-ack-before-durable-commit tests=^TestPersister_AckedPositionsSurviveCrash$
 	if commitErr := tx.Commit(); commitErr != nil {
-		return "", statePersistError("failed to commit connector batch", commitErr)
+		return -1, statePersistError("failed to commit connector batch", commitErr)
 	}
-	return "", nil
+	return -1, nil
 }
 
 // statePersistError wraps cause as a CodeConnectorStatePersistFailed error.

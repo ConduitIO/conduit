@@ -153,6 +153,44 @@ func DestinationPluginWithRecords(records []opencdc.Record) ConfigurableDestinat
 	})
 }
 
+// DestinationPluginWithRejectAll is a destination that answers every record
+// with an ack carrying ackErr (a destination-side nack: the record reached the
+// plugin and the plugin refused it). It models a record the destination can
+// never accept, such as one over a size limit. It never errors the stream.
+func DestinationPluginWithRejectAll(ackErr string) ConfigurableDestinationPluginOption {
+	return DestinationPluginWithRejectMatching(ackErr, func(opencdc.Record) bool { return true })
+}
+
+// DestinationPluginWithRejectMatching is DestinationPluginWithRejectAll for the
+// records reject returns true for; it acks every other record without error.
+// It models one poison record among records the destination accepts.
+func DestinationPluginWithRejectMatching(ackErr string, reject func(opencdc.Record) bool) ConfigurableDestinationPluginOption {
+	return configurableDestinationPluginOptionFunc(func(p *ConfigurableDestinationPlugin) {
+		p.onRun = append(p.onRun, func() error {
+			serverStream := p.Stream.Server()
+			for {
+				req, err := serverStream.Recv()
+				if err != nil {
+					if cerrors.Is(err, context.Canceled) || cerrors.Is(err, io.EOF) {
+						return nil // expected when the plugin is stopped
+					}
+					return cerrors.Errorf("destination mock recv stream error: %w", err)
+				}
+				acks := make([]pconnector.DestinationRunResponseAck, len(req.Records))
+				for i, got := range req.Records {
+					acks[i] = pconnector.DestinationRunResponseAck{Position: got.Position}
+					if reject(got) {
+						acks[i].Error = ackErr
+					}
+				}
+				if err := serverStream.Send(pconnector.DestinationRunResponse{Acks: acks}); err != nil {
+					return cerrors.Errorf("destination mock send stream error: %w", err)
+				}
+			}
+		})
+	})
+}
+
 // DestinationPluginWithUnorderedRecords is the concurrent-multi-source
 // sibling of DestinationPluginWithRecords: it accepts the given records in
 // ANY arrival order (matched by position, not by call order) and only

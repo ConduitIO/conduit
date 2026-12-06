@@ -30,6 +30,7 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/foundation/metrics"
 	"github.com/conduitio/conduit/pkg/foundation/metrics/measure"
+	"github.com/conduitio/conduit/pkg/lifecycle/recoverytrack"
 	"github.com/conduitio/conduit/pkg/lifecycle/stream"
 	"github.com/conduitio/conduit/pkg/pipeline"
 	connectorPlugin "github.com/conduitio/conduit/pkg/plugin/connector"
@@ -54,6 +55,13 @@ type ErrRecoveryCfg struct {
 	BackoffFactor    int
 	MaxRetries       int64
 	MaxRetriesWindow time.Duration
+	// MaxSameRecordRetries is the number of restarts allowed after consecutive
+	// recoveries of one source that ended in a nack with no new record acked, as
+	// MaxRetries is for restarts in general: recovery N+1 degrades the pipeline
+	// with pipeline.record_recovery_exhausted (#2997). Only a value
+	// of 1 or more degrades; -1 (recoverytrack.Off) and the zero value do not
+	// (recoverytrack.Bounded). The recoveries are counted whatever the value.
+	MaxSameRecordRetries int64
 }
 
 func (e *ErrRecoveryCfg) toBackoff() *backoff.Backoff {
@@ -210,6 +218,11 @@ type runnablePipeline struct {
 	t                *tomb.Tomb
 	backoff          *backoff.Backoff
 	recoveryAttempts *atomic.Int64
+	// recovery is the per-source no-progress tracker (#2997). Like
+	// recoveryAttempts it is carried across recovery restarts by Start, so it
+	// counts the whole sequence; a manual start builds a new one and so gets a
+	// fresh budget. The source acker nodes of this run record into it.
+	recovery *recoverytrack.Tracker
 
 	// stop is fired when a stop is requested for this run: a user Stop
 	// (graceful or forced) or StopAll. A run whose stop was requested never
@@ -383,6 +396,15 @@ func (s *Service) startRun(ctx context.Context, pipelineID string, predecessor *
 		}
 	}()
 
+	// Refuse a pipeline whose stored configuration breaks a start rule before
+	// anything is built or opened (package startcheck).
+	// Invariant 3: a pipeline whose stored configuration would run Debezium output
+	// without its encoder never starts; nothing is built or opened first.
+	// guard: classic-startcheck-before-build tests=^TestStart_RefusesMisplacedDebeziumEncode$
+	if err := s.checkStart(ctx, pl, predecessor != nil); err != nil {
+		return err
+	}
+
 	s.logger.Debug(ctx).Str(log.PipelineIDField, pl.ID).Msg("starting pipeline")
 	s.logger.Trace(ctx).Str(log.PipelineIDField, pl.ID).Msg("building nodes")
 
@@ -396,6 +418,7 @@ func (s *Service) startRun(ctx context.Context, pipelineID string, predecessor *
 	if oldRp, ok := s.runningPipelines.Get(pipelineID); ok {
 		rp.backoff = oldRp.backoff
 		rp.recoveryAttempts = oldRp.recoveryAttempts
+		rp.setRecovery(oldRp.recovery)
 	}
 
 	// A new run supersedes any terminal error recorded by a previous run of this
@@ -436,6 +459,14 @@ func (s *Service) StartWithBackoff(ctx context.Context, rp *runnablePipeline) er
 
 	if s.errRecoveryCfg.MaxRetries != InfiniteRetriesErrRecovery && attempt > s.errRecoveryCfg.MaxRetries {
 		return cerrors.FatalError(cerrors.Errorf("failed to recover pipeline %s after %d attempts: %w", rp.pipeline.ID, attempt, pipeline.ErrPipelineCannotRecover))
+	}
+
+	// Invariants 1 and 3: the degrade acks and drops nothing, the source
+	// position stays where it is. It comes after the stop check above, so a
+	// stop still wins over a degrade.
+	// guard: recovery-bound-degrade-classic tests=^TestRecoveryBound_Classic_DegradesAtLimit$
+	if err := rp.recovery.Exhausted(s.errRecoveryCfg.MaxSameRecordRetries); err != nil {
+		return err
 	}
 
 	duration := rp.backoff.ForAttempt(float64(attempt))
@@ -985,12 +1016,26 @@ func (s *Service) buildRunnablePipeline(
 		return nil, err
 	}
 
-	return &runnablePipeline{
+	rp := &runnablePipeline{
 		pipeline:         pl,
 		n:                nodes,
 		backoff:          s.errRecoveryCfg.toBackoff(),
 		recoveryAttempts: &atomic.Int64{},
-	}, nil
+	}
+	rp.setRecovery(recoverytrack.New())
+	return rp, nil
+}
+
+// setRecovery makes t the run's recovery tracker and points every source acker
+// node at its entry for that node's source. It must be called before the run's
+// nodes start: the nodes read the entry without synchronisation.
+func (rp *runnablePipeline) setRecovery(t *recoverytrack.Tracker) {
+	rp.recovery = t
+	for _, n := range rp.n {
+		if acker, ok := n.(*stream.SourceAckerNode); ok {
+			acker.Progress = t.Source(acker.Source.ID())
+		}
+	}
 }
 
 func (s *Service) buildProcessorNodes(
@@ -1586,7 +1631,7 @@ func (s *Service) cleanupRun(rp *runnablePipeline, nodesWg *sync.WaitGroup, isGr
 			stoppedWithErr = true
 		default:
 			// try to recover the pipeline
-			recoveryErr := s.recoverPipeline(ctx, rp)
+			recoveryErr := s.recoverPipeline(ctx, rp, err)
 			switch {
 			case recoveryErr == nil:
 				// recovery was triggered didn't error, so no cleanup
@@ -1793,7 +1838,7 @@ func (s *Service) deleteRunningPipelineIfCurrent(id string, rp *runnablePipeline
 }
 
 // recoverPipeline attempts to recover a pipeline that has stopped running.
-func (s *Service) recoverPipeline(ctx context.Context, rp *runnablePipeline) error {
+func (s *Service) recoverPipeline(ctx context.Context, rp *runnablePipeline, cause error) error {
 	s.logger.Trace(ctx).Str(log.PipelineIDField, rp.pipeline.ID).Msg("recovering pipeline")
 
 	// Invariant 2: a run that a Start has already taken over must not
@@ -1805,12 +1850,15 @@ func (s *Service) recoverPipeline(ctx context.Context, rp *runnablePipeline) err
 	// finishing again afterwards.
 	defer s.setPhase(rp, phaseFinishing)
 	measure.PipelineRecoveringCount.WithValues(rp.pipeline.Config.Name).Inc()
+	recovery := rp.recovery.RecordRecovery(cause)
+	measure.PipelineRecoveriesCounter.WithValues(rp.pipeline.Config.Name, recovery.Cause).Inc()
+	recoverytrack.Log(ctx, s.logger, rp.pipeline.ID, recovery, s.errRecoveryCfg.MaxSameRecordRetries)
 
 	// A failed Recovering write does not stop the recovery: the status is a
 	// report (#2899). Before, the store error was returned as the recovery's
 	// error, so a status-store blip degraded a pipeline that would have
 	// recovered.
-	s.writeStatus(ctx, rp, pipeline.StatusRecovering, "")
+	s.writeStatus(ctx, rp, pipeline.StatusRecovering, recovery.Message(s.errRecoveryCfg.MaxSameRecordRetries))
 
 	// Exit the goroutine and attempt to restart the pipeline
 	return s.StartWithBackoff(ctx, rp)

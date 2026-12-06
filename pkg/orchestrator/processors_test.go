@@ -814,16 +814,8 @@ func TestProcessorOrchestrator_DeleteOnPipeline_RemoveProcessorFail(t *testing.T
 		Return(nil, wantErr)
 	// rollback
 	procsMock.EXPECT().
-		Create(
-			gomock.AssignableToTypeOf(ctxType),
-			want.ID,
-			want.Plugin,
-			want.Parent,
-			want.Config,
-			processor.ProvisionTypeAPI,
-			want.Condition,
-		).
-		Return(want, nil)
+		Restore(gomock.AssignableToTypeOf(ctxType), want).
+		Return(nil)
 
 	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
 	err := orc.Processors.Delete(ctx, want.ID)
@@ -878,18 +870,42 @@ func TestProcessorOrchestrator_DeleteOnConnector_Fail(t *testing.T) {
 		Return(nil, wantErr)
 	// rollback
 	procsMock.EXPECT().
-		Create(
-			gomock.AssignableToTypeOf(ctxType),
-			want.ID,
-			want.Plugin,
-			want.Parent,
-			want.Config,
-			processor.ProvisionTypeAPI,
-			want.Condition,
-		).
-		Return(want, nil)
+		Restore(gomock.AssignableToTypeOf(ctxType), want).
+		Return(nil)
 
 	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
 	err := orc.Processors.Delete(ctx, want.ID)
 	is.True(err != nil)
+}
+
+// An update that omits "plugin" must keep the stored plugin; before the fix it
+// stored "".
+func TestProcessorOrchestrator_Update_OmittedPluginKeepsStored(t *testing.T) {
+	is := is.New(t)
+
+	ctx := context.Background()
+	db := &inmemory.DB{}
+	plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock := newMockServices(t)
+	expectMutation(t, lifecycleMock, gomock.Any(), true)
+
+	pl := &pipeline.Instance{ID: uuid.NewString()}
+	pl.SetStatus(pipeline.StatusSystemStopped)
+	before := &processor.Instance{
+		ID:     uuid.NewString(),
+		Plugin: "test-processor",
+		Parent: processor.Parent{ID: pl.ID, Type: processor.ParentTypePipeline},
+		Config: processor.Config{Settings: map[string]string{"foo": "bar"}},
+	}
+	newConfig := processor.Config{Settings: map[string]string{"foo": "baz"}}
+
+	procsMock.EXPECT().Get(gomock.AssignableToTypeOf(ctxType), before.ID).Return(before, nil)
+	plsMock.EXPECT().Get(gomock.AssignableToTypeOf(ctxType), pl.ID).Return(pl, nil)
+	procsMock.EXPECT().
+		Update(gomock.AssignableToTypeOf(ctxType), before.ID, "test-processor", newConfig).
+		Return(&processor.Instance{ID: before.ID, Plugin: "test-processor", Config: newConfig}, nil)
+
+	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
+	got, err := orc.Processors.Update(ctx, before.ID, "", newConfig)
+	is.NoErr(err)
+	is.Equal(got.Plugin, "test-processor")
 }
