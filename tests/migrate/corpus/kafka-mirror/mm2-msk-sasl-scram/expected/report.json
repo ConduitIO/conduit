@@ -555,8 +555,8 @@
             "pointer": "/producer.override.max.poll.records"
           },
           "code": "kc.key_unsupported",
-          "reason": "A producer tuning override with no Kafka connector setting (linger.ms, batch.size, max.request.size and the like).",
-          "fix": "None needed; the Kafka connector's defaults apply.",
+          "reason": "A producer override with no Kafka connector setting (linger.ms, batch.size and the like). Keys the rules above do not name could still change what is delivered.",
+          "fix": "Review the key; if it changes record delivery (transactions, ordering, record size), check it by hand. Otherwise the Kafka connector's defaults apply.",
           "blocking": false
         },
         {
@@ -567,8 +567,8 @@
             "pointer": "/producer.override.receive.buffer.bytes"
           },
           "code": "kc.key_unsupported",
-          "reason": "A producer tuning override with no Kafka connector setting (linger.ms, batch.size, max.request.size and the like).",
-          "fix": "None needed; the Kafka connector's defaults apply.",
+          "reason": "A producer override with no Kafka connector setting (linger.ms, batch.size and the like). Keys the rules above do not name could still change what is delivered.",
+          "fix": "Review the key; if it changes record delivery (transactions, ordering, record size), check it by hand. Otherwise the Kafka connector's defaults apply.",
           "blocking": false
         },
         {
@@ -579,8 +579,8 @@
             "pointer": "/producer.override.send.buffer.bytes"
           },
           "code": "kc.key_unsupported",
-          "reason": "A producer tuning override with no Kafka connector setting (linger.ms, batch.size, max.request.size and the like).",
-          "fix": "None needed; the Kafka connector's defaults apply.",
+          "reason": "A producer override with no Kafka connector setting (linger.ms, batch.size and the like). Keys the rules above do not name could still change what is delivered.",
+          "fix": "Review the key; if it changes record delivery (transactions, ordering, record size), check it by hand. Otherwise the Kafka connector's defaults apply.",
           "blocking": false
         },
         {
@@ -591,8 +591,8 @@
             "pointer": "/producer.override.max.partition.fetch.bytes"
           },
           "code": "kc.key_unsupported",
-          "reason": "A producer tuning override with no Kafka connector setting (linger.ms, batch.size, max.request.size and the like).",
-          "fix": "None needed; the Kafka connector's defaults apply.",
+          "reason": "A producer override with no Kafka connector setting (linger.ms, batch.size and the like). Keys the rules above do not name could still change what is delivered.",
+          "fix": "Review the key; if it changes record delivery (transactions, ordering, record size), check it by hand. Otherwise the Kafka connector's defaults apply.",
           "blocking": false
         },
         {
@@ -603,8 +603,8 @@
             "pointer": "/producer.override.message.max.bytes"
           },
           "code": "kc.key_unsupported",
-          "reason": "A producer tuning override with no Kafka connector setting (linger.ms, batch.size, max.request.size and the like).",
-          "fix": "None needed; the Kafka connector's defaults apply.",
+          "reason": "A producer override with no Kafka connector setting (linger.ms, batch.size and the like). Keys the rules above do not name could still change what is delivered.",
+          "fix": "Review the key; if it changes record delivery (transactions, ordering, record size), check it by hand. Otherwise the Kafka connector's defaults apply.",
           "blocking": false
         },
         {
@@ -627,8 +627,8 @@
             "pointer": "/producer.override.max.request.size"
           },
           "code": "kc.key_unsupported",
-          "reason": "A producer tuning override with no Kafka connector setting (linger.ms, batch.size, max.request.size and the like).",
-          "fix": "None needed; the Kafka connector's defaults apply.",
+          "reason": "A producer override with no Kafka connector setting (linger.ms, batch.size and the like). Keys the rules above do not name could still change what is delivered.",
+          "fix": "Review the key; if it changes record delivery (transactions, ordering, record size), check it by hand. Otherwise the Kafka connector's defaults apply.",
           "blocking": false
         },
         {
@@ -639,8 +639,8 @@
             "pointer": "/producer.override.buffer.memory"
           },
           "code": "kc.key_unsupported",
-          "reason": "A producer tuning override with no Kafka connector setting (linger.ms, batch.size, max.request.size and the like).",
-          "fix": "None needed; the Kafka connector's defaults apply.",
+          "reason": "A producer override with no Kafka connector setting (linger.ms, batch.size and the like). Keys the rules above do not name could still change what is delivered.",
+          "fix": "Review the key; if it changes record delivery (transactions, ordering, record size), check it by hand. Otherwise the Kafka connector's defaults apply.",
           "blocking": false
         },
         {
@@ -651,8 +651,8 @@
             "pointer": "/producer.override.batch.size"
           },
           "code": "kc.key_unsupported",
-          "reason": "A producer tuning override with no Kafka connector setting (linger.ms, batch.size, max.request.size and the like).",
-          "fix": "None needed; the Kafka connector's defaults apply.",
+          "reason": "A producer override with no Kafka connector setting (linger.ms, batch.size and the like). Keys the rules above do not name could still change what is delivered.",
+          "fix": "Review the key; if it changes record delivery (transactions, ordering, record size), check it by hand. Otherwise the Kafka connector's defaults apply.",
           "blocking": false
         }
       ],

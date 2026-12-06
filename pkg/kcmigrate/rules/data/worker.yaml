@@ -297,11 +297,65 @@ keys:
         code: kc.key_unsupported
         reason: Only earliest and latest have a Conduit equivalent; Kafka rejects any other value.
         fix: Set consumer.auto.offset.reset to earliest or latest, or keep the sinks that use this consumer on Kafka Connect.
+  # Client keys that change which records are delivered, or how a consumer
+  # group behaves, kept out of the tuning catch-all below (#3238). Each is
+  # reported with what actually differs, never "None needed".
+  - key: consumer.isolation.level
+    diff: behavior
+    ignoreCase: true
+    values:
+      - match: [read_uncommitted]
+        status: translated
+        reason: The Kafka source reads uncommitted records too, which is Kafka's default.
+        emit: {kind: none}
+      - otherwise: true
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: The Kafka source has no isolation setting and reads uncommitted records, including those of aborted transactions, which read_committed hides; a migrated pipeline would deliver records Kafka Connect never saw.
+        fix: Keep this connector on Kafka Connect while its topics carry transactional writes, or accept the difference with --accept-gaps.
+  - key: producer.transactional.id
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: The Kafka destination has no transactional producer, so writes would no longer be atomic across records.
+    fix: Keep this connector on Kafka Connect, or accept the difference with --accept-gaps.
+    diff: behavior
+  - key: producer.enable.idempotence
+    status: approximated
+    code: kc.key_approximated
+    reason: The Kafka destination is not configurable here; its producer is idempotent while acks is all (the default) and not otherwise, so a value of false is not reproduced and with acks one or none true is not either.
+    fix: Leave acks at all on the migrated pipeline if the topic relies on idempotent writes.
+    diff: behavior
+  - key: producer.max.in.flight.requests.per.connection
+    status: approximated
+    code: kc.key_approximated
+    reason: The Kafka destination has no in-flight setting; it writes records with the same key to one partition in the order Conduit wrote them, but a record the broker rejects after it was enqueued can be stored after later records of its batch.
+    fix: Check the topic's per-key ordering needs against the destination's documented guarantees.
+    diff: behavior
+  - key: producer.delivery.timeout.ms
+    status: approximated
+    code: kc.key_approximated
+    reason: Kafka Connect fails the task once a record is undeliverable for this long; the Kafka destination waits without a bound while deliveryTimeout is 0 (the default).
+    fix: Set deliveryTimeout on the migrated destination if the pipeline must stop instead of waiting for an unreachable broker.
+    diff: behavior
+  - key: consumer.partition.assignment.strategy
+    status: unsupported
+    code: kc.key_unsupported
+    reason: Decides how partitions move between consumers of a group; the Kafka source joins its own consumer group with its own assignment, so partition ownership during a rebalance can differ. No record is skipped by it.
+    fix: Check partition ownership after cutover if the strategy was chosen for stickiness or co-partitioning.
+    diff: behavior
+  - key: {regex: '^consumer\.(max\.poll\.interval\.ms|session\.timeout\.ms|heartbeat\.interval\.ms)$'}
+    status: unsupported
+    code: kc.key_unsupported
+    reason: Sets when the broker considers a consumer dead and rebalances its group; the Kafka source uses its own session timeout (45s by default), so a restart after a crash can pause for a different time.
+    fix: Review rebalance timing after cutover if this was tuned away from Kafka Connect's default.
+    diff: behavior
   - key: {regex: '^(producer|consumer|admin)\..+$'}
     status: unsupported
     code: kc.key_unsupported
-    reason: A client tuning default with no Kafka connector setting.
-    fix: None needed; the Kafka connector's defaults apply.
+    reason: A client default with no Kafka connector setting. Throughput and timing keys need no action; keys the rules above do not name could still change what is delivered.
+    fix: Review the key; if it changes record delivery (transactions, ordering, record size), check it by hand. Otherwise the Kafka connector's defaults apply.
     diff: tuning
   - key: exactly.once.source.support
     diff: behavior
