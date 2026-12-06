@@ -651,15 +651,6 @@ func (s *Service) stopGraceful(ctx context.Context, rp *runnablePipeline, reason
 	// waiting out its backoff for this run.
 	alreadyStopping := rp.stop.requested()
 	rp.requestStop(system)
-	// Invariant 7 (#2994): remember every run a shutdown stopped, so Wait
-	// reports its terminal error even when the run finished and deregistered
-	// before Wait took its snapshot of runningPipelines. Without it the
-	// process reports a clean shutdown for a run that stopped with an error.
-	// No record or position is involved.
-	// guard: shutdown-remembers-stopped-run tests=^TestServiceLifecycle_StopAll_Recovering$
-	if system {
-		s.runs.noteStopped(rp.t)
-	}
 	return s.stopNodes(ctx, rp, reason, alreadyStopping)
 }
 
@@ -743,17 +734,7 @@ func (s *Service) StopAll(ctx context.Context, reason error) {
 		// or none for a new pipeline). It read the shutdown flag before it
 		// was set, so it will not stop itself; skipping it here by status
 		// would leave it running past Wait.
-		if rp.t == nil {
-			continue
-		}
-		if !rp.t.Alive() {
-			// Invariant 7 (#2994): a run whose tomb is already dead is still
-			// registered while it waits out a recovery backoff or finishes its
-			// cleanup, and it ends with the error it failed with. Nothing
-			// below stops it, so remember it here: if it deregisters before
-			// Wait takes its snapshot, this is the only record of that error.
-			// guard: shutdown-remembers-dead-run tests=^TestServiceLifecycle_Wait_ReportsRunStoppedDuringBackoff$
-			s.runs.noteStopped(rp.t)
+		if rp.t == nil || !rp.t.Alive() {
 			continue
 		}
 		alreadyStopping := rp.stop.requested()
@@ -1866,6 +1847,18 @@ func (s *Service) deleteRunningPipelineIfCurrent(id string, rp *runnablePipeline
 	defer s.publishMu.Unlock()
 
 	if current, ok := s.runningPipelines.Get(id); ok && current == rp {
+		// Invariant 7 (#2994): a run that leaves the map while the service is
+		// shutting down is remembered here, so Wait reports its terminal error
+		// even though its snapshot of runningPipelines no longer holds it. This
+		// is the one place that covers every way a run can end first: a stop
+		// StopAll sent, a recovery backoff that beginShutdown woke before
+		// StopAll iterated the map, or a StopAll still busy with another
+		// pipeline. It runs before the run's tomb dies, so before Wait's
+		// runs.wait returns. No record or position is involved.
+		// guard: shutdown-remembers-deregistered-run tests=^TestServiceLifecycle_Wait_ReportsRun
+		if down, _ := s.runs.shuttingDown(); down && rp.t != nil {
+			s.runs.noteStopped(rp.t)
+		}
 		s.runningPipelines.Delete(id)
 	}
 }

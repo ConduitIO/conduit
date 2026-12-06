@@ -652,7 +652,7 @@ func TestServiceLifecycle_TransientErrorWithoutStop_StillRestarts(t *testing.T) 
 // remembered it (#2994). Once that run deregistered, Wait had no run to join
 // and reported a clean shutdown for a run that had failed with transientErr.
 // The test lets the run end and deregister before Wait takes its snapshot.
-func TestServiceLifecycle_Wait_ReportsRunStoppedDuringBackoff(t *testing.T) {
+func testWaitReportsRunStoppedDuringBackoff(t *testing.T, shutdown func(ls *Service)) {
 	is := is.New(t)
 	transientErr := cerrors.New("lost connection")
 	cfg := testErrRecoveryCfg()
@@ -664,7 +664,7 @@ func TestServiceLifecycle_Wait_ReportsRunStoppedDuringBackoff(t *testing.T) {
 	tr.start(t)
 
 	waitClosed(t, backoffStarted.seen, "recovery to start its backoff wait")
-	tr.ls.StopAll(context.Background(), pipeline.ErrGracefulShutdown)
+	shutdown(tr.ls)
 	tr.waitDead(t)
 	_, live := tr.ls.runningPipelines.Get(tr.pl.ID)
 	is.True(!live) // deregistered: Wait's snapshot is empty
@@ -672,4 +672,21 @@ func TestServiceLifecycle_Wait_ReportsRunStoppedDuringBackoff(t *testing.T) {
 	err := tr.ls.Wait(10 * time.Second)
 	is.True(err != context.DeadlineExceeded)
 	is.True(cerrors.Is(err, transientErr)) // shutdown reports how the run ended
+}
+
+func TestServiceLifecycle_Wait_ReportsRunStoppedDuringBackoff(t *testing.T) {
+	testWaitReportsRunStoppedDuringBackoff(t, func(ls *Service) {
+		ls.StopAll(context.Background(), pipeline.ErrGracefulShutdown)
+	})
+}
+
+// TestServiceLifecycle_Wait_ReportsRunWokenByShutdown: beginShutdown wakes a
+// recovery backoff, and the woken run can finish and deregister before StopAll
+// iterates the map, so StopAll never sees it. The run still ended during the
+// shutdown, and Wait must report how (#2994). beginShutdown is called alone;
+// StopAll runs after the run is gone.
+func TestServiceLifecycle_Wait_ReportsRunWokenByShutdown(t *testing.T) {
+	testWaitReportsRunStoppedDuringBackoff(t, func(ls *Service) {
+		ls.runs.beginShutdown(pipeline.ErrGracefulShutdown)
+	})
 }

@@ -357,7 +357,7 @@ func TestServiceLifecycle_Recovery_UserStopDuringBackoff_NoRestart(t *testing.T)
 // backoff, the test waits until that run is dead and deregistered, and only
 // then calls Wait, which has no registered run to join and must still report
 // the error the run ended with.
-func TestServiceLifecycle_Wait_ReportsRunEndedBeforeSnapshot(t *testing.T) {
+func testWaitReportsRunEndedBeforeSnapshot(t *testing.T, shutdown func(ctx context.Context, ls *Service) error) {
 	is := is.New(t)
 	ctx, killAll := context.WithCancel(context.Background())
 	defer killAll()
@@ -405,7 +405,7 @@ func TestServiceLifecycle_Wait_ReportsRunEndedBeforeSnapshot(t *testing.T) {
 	case <-time.After(shutdownTestGuard):
 		t.Fatal("pipeline did not enter recovery")
 	}
-	is.NoErr(ls.StopAll(ctx, false))
+	is.NoErr(shutdown(ctx, ls))
 
 	// The run ends and deregisters before Wait takes its snapshot.
 	is.True(cerrors.Is(ls.WaitPipeline(pl.ID), transientErr))
@@ -416,4 +416,21 @@ func TestServiceLifecycle_Wait_ReportsRunEndedBeforeSnapshot(t *testing.T) {
 	is.True(err != context.DeadlineExceeded)
 	is.True(cerrors.Is(err, transientErr)) // shutdown reports how the run ended
 	is.True(strings.Contains(err.Error(), "pipeline "+pl.ID))
+}
+
+func TestServiceLifecycle_Wait_ReportsRunEndedBeforeSnapshot(t *testing.T) {
+	testWaitReportsRunEndedBeforeSnapshot(t, func(ctx context.Context, ls *Service) error { return ls.StopAll(ctx, false) })
+}
+
+// TestServiceLifecycle_Wait_ReportsRunWokenByShutdown: beginShutdown wakes a
+// recovery backoff, and the woken run can finish and deregister before StopAll
+// iterates the map (or while StopAll is still stopping another pipeline), so
+// StopAll never sees it. The run still ended during the shutdown, and Wait
+// must report how (#2994). beginShutdown is called alone: nothing stops the run
+// but the wake-up.
+func TestServiceLifecycle_Wait_ReportsRunWokenByShutdown(t *testing.T) {
+	testWaitReportsRunEndedBeforeSnapshot(t, func(ctx context.Context, ls *Service) error {
+		ls.runs.beginShutdown()
+		return nil
+	})
 }
