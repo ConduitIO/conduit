@@ -201,6 +201,9 @@ type Source struct {
 	// ackFlushOnWaitOff turns flush-on-wait off. Both are test-only.
 	ackBytesLimit     int64
 	ackFlushOnWaitOff bool
+	// testAckFlushReturned, if set (tests only), runs in flushOnWait after
+	// Persister.Flush returned and before the outstanding mark is cleared.
+	testAckFlushReturned func()
 	// testAckAccountingErr, if set (tests only), receives every counter clamp
 	// or heal so drift fails CI instead of healing.
 	testAckAccountingErr func(msg string)
@@ -1661,8 +1664,9 @@ func (s *Source) requestAckFlushLocked(reason ackWaitReason, b, capBytes int64) 
 // flushOnWait runs on its own goroutine so the waiter stays interruptible by
 // its ctx and by a stop's release: Flush can block on the previous store write
 // while it holds the persister's mutex. It wakes nobody when it returns, since
-// the write has only been triggered; the wake comes from onPersistFlushed and
-// delivery.
+// the write has only been triggered; the wake for freed bytes comes from
+// onPersistFlushed and delivery. It does wake waiters once, after clearing the
+// outstanding mark, so a waiter refused a request meanwhile can ask again.
 func (s *Source) flushOnWait() {
 	defer s.ackFlushWg.Done()
 	s.ackMu.Lock()
@@ -1670,9 +1674,22 @@ func (s *Source) flushOnWait() {
 	s.ackFlushInFlightMax = max(s.ackFlushInFlightMax, s.ackFlushInFlight)
 	s.ackMu.Unlock()
 	s.Instance.persister.Flush(context.Background())
+	if s.testAckFlushReturned != nil {
+		s.testAckFlushReturned()
+	}
 	s.ackMu.Lock()
 	s.ackFlushInFlight--
 	s.ackFlushOutstanding = false
+	// Invariant 7 / #3667: a waiter that parked while this flush was still
+	// marked outstanding was refused its own flush request, and delivery has
+	// nothing left to release when every held byte is a unit registered after
+	// this request. Clearing the mark is the only event that lets that waiter
+	// request one, so it must wake the waiters to re-evaluate. Without it the
+	// Ack stays parked until something unrelated releases bytes.
+	// guard: source-ack-flush-done-wakes tests=^TestSource_AckParkedDuringOutstandingFlushIsWoken$
+	if s.ackWaiters > 0 {
+		s.broadcastAckWakeLocked()
+	}
 	s.ackMu.Unlock()
 }
 
