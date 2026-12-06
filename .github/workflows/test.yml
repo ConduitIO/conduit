@@ -78,6 +78,13 @@ jobs:
           kill "$SAMPLER" 2>/dev/null || true
           exit $ret
 
+      - name: Guard markers parse (guardmut scan)
+        # guardmut.yml is not a required check, and a `// guard:` marker on a
+        # statement the tool cannot mutate (#3606) turned it red on main for a
+        # day while PRs kept merging. The scan is seconds and runs here, in a
+        # required job, so a marker that guards nothing cannot merge.
+        run: make guardmut-scan
+
       - name: Storage downgrade gate (tests/upgrade/storecompat/downgrade)
         # tests/upgrade/storecompat (run by the Test step) proves a database
         # written by the previous release's badger/sqlite opens on the current

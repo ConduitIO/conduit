@@ -1,5 +1,5 @@
 # Every `// guard:` marker in pkg/connector, pkg/lifecycle, pkg/lifecycle-poc,
-# pkg/pipeline, pkg/processor, pkg/conduit, pkg/plugin/processor/standalone and pkg/kcmigrate/cutover.
+# pkg/pipeline, pkg/processor, pkg/provisioning, pkg/conduit, pkg/plugin/processor/standalone and pkg/kcmigrate/cutover.
 # tools/guardmut fails when a name here has no marker (the guard was deleted or
 # renamed) and when a marker is missing here. The workflow also fails a PR that
 # removes a line from this file unless its body has `guardmut-removed: <reason>`.
@@ -68,6 +68,7 @@ dest-stall-fails-closed
 dest-sync-stall-fails-closed
 dest-write-ahead-bound
 dest-write-ahead-fails-closed
+dev-file-origin
 dlq-engine-fatal-code-degrades
 engine-fatal-code-classified
 funnel-ack-rejects-empty-position
@@ -89,12 +90,15 @@ funnel-processor-teardown-bounded
 funnel-processor-unusable-result-degrades
 funnel-stop-drains-before-teardown
 funnel-teardown-abandoned-marked
+init-legacy-id-alias
+init-position-reset-refused
+legacy-id-alias
 lifecycle-checkstartable-before-build
 lifecycle-dlq-drops-record-content
 lifecycle-poc-checkstartable-before-build
 lifecycle-poc-dlq-closed-after-sink
-lifecycle-poc-dlq-released-on-open-rollback
 lifecycle-poc-dlq-drops-record-content
+lifecycle-poc-dlq-released-on-open-rollback
 lifecycle-poc-shutdown-force-armed-before-graceful-stop
 lifecycle-poc-shutdown-joins-graceful-stop
 lifecycle-poc-waitpipeline-chain
@@ -104,8 +108,10 @@ lifecycle-reconfigure-refuses-before-build
 lifecycle-waitpipeline-chain
 lifecycle-waitpipeline-last
 live-runtime-close-on-done
+orphan-origin-checked
 persister-no-ack-before-durable-commit
 pipeline-nack-without-reason-fails-closed
+position-reset-refused
 processor-panic-recovered
 processor-restore-no-overwrite
 processor-restore-no-store-write-in-txn
