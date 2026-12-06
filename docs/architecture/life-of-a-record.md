@@ -173,8 +173,9 @@ One pass of `Worker.Do`:
    synchronous: `DestinationTask.Do` calls `Destination.Write` and then `Destination.Ack` until every position has an
    ack, and **the pass does not return until then**, unless the destination batches: then
    `DestinationTask.doBuffered` (`funnel/destination_batch.go`) returns `errBuffered` and the worker reads on until the
-   buffer reaches the effective batch size or the flush timer fires. The synchronous stop-and-wait fails with the same code after a
-   minute
+   buffer reaches the effective batch size or the flush timer fires. The synchronous stop-and-wait
+   fails with the
+   same code after a minute
    without an ack, with no write-ahead bound in the message.
 5. Votes go to `multiAckNacker`, which tracks ack/nack per original source position, not per batch
    (ADR [`20260731-archv2-fanout-ack-model`](../architecture-decision-records/20260731-archv2-fanout-ack-model.md)).
@@ -304,8 +305,10 @@ Backpressure is where the two engines differ, and it is a behaviour to plan arou
   with no ack for one minute, the run fails with `pipeline.destination_withheld_acks` and the unacked records replay
   (`funnel/destination_ahead.go`, #3498).
 - **v2, fan-out** without batching is stop-and-wait: the worker writes a chunk and does not return until every position
-  is acked; with a batching destination it buffers up to the effective batch size first (`doBuffered`). A minute without an ack fails with the same code. v2 also bounds retries
-  (`maxRetryAttempts` / `maxRetryStall` in the funnel worker) so a non-converging batch fails rather than spinning forever.
+  is acked; with a batching destination it buffers up to the effective batch size first (`doBuffered`). A
+  minute without an ack fails with the same code. v2 also bounds
+  retries (`maxRetryAttempts` / `maxRetryStall` in the funnel worker) so a non-converging batch fails rather than
+  spinning forever.
 - **v1** keeps reading while the channels accept messages and relies on the plugin boundary for
   backpressure — channels for built-ins, gRPC flow control for standalone connectors. There is no engine
   bound on records in flight.
