@@ -16,6 +16,7 @@ package api
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"testing"
 
@@ -214,7 +215,7 @@ func TestPipelineAPIv1_ApplyPipeline_PassesServerSideAuthorizationFlag(t *testin
 
 			var gotAllow bool
 			provMock.EXPECT().ApplyPlanLive(ctx, gomock.Any(), "abc123", gomock.Any()).
-				DoAndReturn(func(_ context.Context, _ config.Pipeline, _ string, allowRestartOnRunning bool) (provisioning.Diff, error) {
+				DoAndReturn(func(_ context.Context, _ config.Pipeline, _ string, allowRestartOnRunning bool, _ ...provisioning.ApplyOption) (provisioning.Diff, error) {
 					gotAllow = allowRestartOnRunning
 					return provisioning.Diff{PipelineID: "p1", Hash: "abc123"}, nil
 				})
@@ -257,6 +258,47 @@ func TestPipelineAPIv1_ApplyPipeline_GateDenied_SurfacesCodedError(t *testing.T)
 	st, ok := grpcstatus.FromError(err)
 	is.True(ok)
 	is.Equal(st.Code(), codes.FailedPrecondition)
+}
+
+// TestPipelineAPIv1_ApplyPipeline_PositionReset covers the wire side of the
+// position-reset gate: the request's allow_position_reset reaches
+// ApplyPlanLive as provisioning.WithPositionReset, and an absent field does
+// not (the default is refuse), and the plan response says the server did the
+// position accounting.
+func TestPipelineAPIv1_ApplyPipeline_PositionReset(t *testing.T) {
+	for _, allow := range []bool{false, true} {
+		t.Run(fmt.Sprintf("allow=%v", allow), func(t *testing.T) {
+			is := is.New(t)
+			ctx := context.Background()
+			ctrl := gomock.NewController(t)
+			psMock := mock.NewPipelineOrchestrator(ctrl)
+			provMock := mock.NewProvisioner(ctrl)
+			api := NewPipelineAPIv1(psMock, provMock, false)
+
+			var gotAllow bool
+			provMock.EXPECT().ApplyPlanLive(ctx, gomock.Any(), "abc123", false, gomock.Any()).
+				DoAndReturn(func(_ context.Context, _ config.Pipeline, _ string, _ bool, opts ...provisioning.ApplyOption) (provisioning.Diff, error) {
+					gotAllow = provisioning.AllowsPositionReset(opts...)
+					return provisioning.Diff{PipelineID: "p1", Hash: "abc123", Changes: []provisioning.Change{
+						{Resource: provisioning.ResourceConnector, ID: "p1:src", Action: provisioning.ChangeActionDelete, DropsPosition: true},
+					}}, nil
+				}).AnyTimes()
+			provMock.EXPECT().ApplyPlanLive(ctx, gomock.Any(), "abc123", false).
+				DoAndReturn(func(_ context.Context, _ config.Pipeline, _ string, _ bool, _ ...provisioning.ApplyOption) (provisioning.Diff, error) {
+					gotAllow = false
+					return provisioning.Diff{PipelineID: "p1", Hash: "abc123"}, nil
+				}).AnyTimes()
+
+			resp, err := api.ApplyPipeline(ctx, &apiv1.ApplyPipelineRequest{
+				Config:             &apiv1.PipelineDocument{Id: "p1"},
+				Hash:               "abc123",
+				AllowPositionReset: allow,
+			})
+			is.NoErr(err)
+			is.Equal(gotAllow, allow)
+			is.True(resp.GetDiff().GetPositionAccounting())
+		})
+	}
 }
 
 // dlqSecretSentinel is planted in a DLQ's Settings across the tests below

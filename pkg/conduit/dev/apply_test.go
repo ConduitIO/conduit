@@ -320,7 +320,7 @@ func TestApplyPipeline_Mode_EngineOutcomeOverridesPlanGuess(t *testing.T) {
 	applied.AppliedMode = provisioning.ApplyModeRestart // engine actually fell back to a restart
 	prov := &fakeProvisioner{
 		PlanFn: func(_ context.Context, _ config.Pipeline) (provisioning.Diff, error) { return planned, nil },
-		ApplyFn: func(_ context.Context, _ config.Pipeline, _ string, _ bool) (provisioning.Diff, error) {
+		ApplyFn: func(_ context.Context, _ config.Pipeline, _ string, _ bool, _ ...provisioning.ApplyOption) (provisioning.Diff, error) {
 			return applied, nil
 		},
 	}
@@ -527,7 +527,7 @@ func TestApply_MarksFileOrigin(t *testing.T) {
 		PlanFn: func(_ context.Context, d config.Pipeline) (provisioning.Diff, error) {
 			return provisioning.Diff{PipelineID: d.ID, Hash: "h", Changes: []provisioning.Change{{}}}, nil
 		},
-		ApplyFn: func(ctx context.Context, d config.Pipeline, hash string, _ bool) (provisioning.Diff, error) {
+		ApplyFn: func(ctx context.Context, d config.Pipeline, hash string, _ bool, _ ...provisioning.ApplyOption) (provisioning.Diff, error) {
 			marked.Store(provisioning.IsFileOrigin(ctx))
 			return provisioning.Diff{PipelineID: d.ID, Hash: hash}, nil
 		},
