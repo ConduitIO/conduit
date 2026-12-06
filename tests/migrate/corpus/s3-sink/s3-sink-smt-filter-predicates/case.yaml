@@ -1,0 +1,28 @@
+schemaVersion: 1
+id: s3-sink-smt-filter-predicates
+family: s3-sink
+description: >-
+  Two Filters on an S3 sink reading bytes: one drops the topics a TopicNameMatches predicate matches, one drops the records without a tenant header (a negated HasHeaderKey). Both translate to filter processors on the destination: the topic is the Kafka source's opencdc.collection and each header is its kafka.header.<name> metadata.
+provenance:
+  source: synthetic
+  ref: written for the SMT translators B4a (design 20261110-kafka-connect-smt-pack.md, drift check A-5)
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {kafka-connect-s3: "12.1.5", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  entries:
+    - {key: transforms, status: translated, blocking: false}
+    - {key: transforms.dropAudit.type, status: translated, blocking: false}
+    - {key: transforms.keepTenant.negate, status: translated, blocking: false}
+    - {key: predicates, status: translated, blocking: false}
+    - {key: predicates.isAudit.pattern, status: translated, blocking: false}
+    - {key: predicates.hasTenant.name, status: translated, blocking: false}
+covers:
+  - class: io.confluent.connect.s3.S3SinkConnector
+    keys: [s3.bucket.name, s3.region, flush.size]
+emits:
+  - {plugin: builtin:kafka, role: source}
+  - {plugin: builtin:s3, role: destination}
+run: {tier: offline}

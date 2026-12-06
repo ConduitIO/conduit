@@ -392,8 +392,22 @@ records.
   - `${name}` stays a named group;
   - `\x` becomes the literal `x`;
   - a literal `$` becomes `$$`.
-- Patterns and replacements are written as backtick raw strings inside templates, because `"\d"` is a
-  template parse error. One that contains a backtick is refused.
+- Patterns and replacements are written as template string literals by `smt.Lit`, the one function
+  through which a config value becomes template source (see **Injection**). A pattern or replacement
+  that contains a backtick is still refused.
+
+**Injection.** Every value taken from the Kafka Connect config (a regex, a replacement, a field or
+header name, a topic literal, a transform alias in an error message) reaches the emitted pipeline
+inside a Go template, and the engine resolves `${VAR}` in settings before the template is read. A
+value spliced raw can end its literal and add template code (a backtick, a quote, `{{ }}`), or name an
+environment variable (`${HOME}`; `${1}` is rejected as a malformed reference, which broke every
+RegexRouter that uses a group). So no translator writes a config value itself:
+`smt.Lit` writes it as a string literal that evaluates to exactly the value, with `"`, `\` and every
+byte that is not printable ASCII, `$`, backtick, `{` and `}` escaped (`\x24`, `\x7b`), so the text has no
+second reading in a condition or in a setting; `smt.SettingValue` doubles `$` in a plain setting;
+`smt.TemplateText` breaks `{{` and `}}` in message text. Tests parse everything the translators emit
+with the template engine of the processors and compare the parse tree with the one a benign value
+gives (`pkg/kcmigrate/smt/injection_test.go`, and the hostile corpus cases).
 
 **Quoting.** Field references whose names contain `.` or other special characters use bracket form
 (`.Payload.After["a.b"]`). Static values are written as quoted Go template string literals.

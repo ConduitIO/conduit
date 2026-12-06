@@ -186,8 +186,8 @@
             "file": "connector.json",
             "pointer": "/config/transforms"
           },
-          "code": "kc.smt_unsupported",
-          "reason": "The transform chain is not translated, so no processor of it is written: transform route: This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it.",
+          "code": "kc.smt_class_unverified",
+          "reason": "The transform chain is not translated, so no processor of it is written: transform route: Kafka Connect's transform behaviour is not verified for this connector (source plugin mysql). Even a transform that reshapes nothing, such as a Filter or a predicate, rests on premises about the records that are verified only for the Debezium Postgres source, the Kafka sink and the Kafka mirror source.",
           "fix": "Make every transform of the chain translatable (see the entries of each), or keep this connector on Kafka Connect. With --accept-gaps the pipeline runs without any of the chain's transforms.",
           "blocking": true
         },
@@ -198,9 +198,9 @@
             "file": "connector.json",
             "pointer": "/config/transforms.route.type"
           },
-          "code": "kc.smt_unsupported",
-          "reason": "This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it.",
-          "fix": "Keep this connector on Kafka Connect until a migrate release translates it (SMT compatibility pack, #2960), or replace it by hand with the equivalent processor and remove it from the Kafka Connect config.",
+          "code": "kc.smt_class_unverified",
+          "reason": "Kafka Connect's transform behaviour is not verified for this connector (source plugin mysql). Even a transform that reshapes nothing, such as a Filter or a predicate, rests on premises about the records that are verified only for the Debezium Postgres source, the Kafka sink and the Kafka mirror source.",
+          "fix": "Keep this connector on Kafka Connect until its class has a verified oracle suite, or run the pipeline without the chain with --accept-gaps and --accept-gap-code kc.smt_class_unverified.",
           "blocking": true
         },
         {
@@ -210,9 +210,9 @@
             "file": "connector.json",
             "pointer": "/config/transforms.route.regex"
           },
-          "code": "kc.smt_unsupported",
-          "reason": "Part of the transform route (org.apache.kafka.connect.transforms.RegexRouter), which is not translated. This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it.",
-          "fix": "Keep this connector on Kafka Connect until a migrate release translates it (SMT compatibility pack, #2960), or replace it by hand with the equivalent processor and remove it from the Kafka Connect config.",
+          "code": "kc.smt_class_unverified",
+          "reason": "Part of the transform route (org.apache.kafka.connect.transforms.RegexRouter), which is not translated. Kafka Connect's transform behaviour is not verified for this connector (source plugin mysql). Even a transform that reshapes nothing, such as a Filter or a predicate, rests on premises about the records that are verified only for the Debezium Postgres source, the Kafka sink and the Kafka mirror source.",
+          "fix": "Keep this connector on Kafka Connect until its class has a verified oracle suite, or run the pipeline without the chain with --accept-gaps and --accept-gap-code kc.smt_class_unverified.",
           "blocking": true
         },
         {
@@ -222,9 +222,9 @@
             "file": "connector.json",
             "pointer": "/config/transforms.route.replacement"
           },
-          "code": "kc.smt_unsupported",
-          "reason": "Part of the transform route (org.apache.kafka.connect.transforms.RegexRouter), which is not translated. This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it.",
-          "fix": "Keep this connector on Kafka Connect until a migrate release translates it (SMT compatibility pack, #2960), or replace it by hand with the equivalent processor and remove it from the Kafka Connect config.",
+          "code": "kc.smt_class_unverified",
+          "reason": "Part of the transform route (org.apache.kafka.connect.transforms.RegexRouter), which is not translated. Kafka Connect's transform behaviour is not verified for this connector (source plugin mysql). Even a transform that reshapes nothing, such as a Filter or a predicate, rests on premises about the records that are verified only for the Debezium Postgres source, the Kafka sink and the Kafka mirror source.",
+          "fix": "Keep this connector on Kafka Connect until its class has a verified oracle suite, or run the pipeline without the chain with --accept-gaps and --accept-gap-code kc.smt_class_unverified.",
           "blocking": true
         }
       ],

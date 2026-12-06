@@ -25,8 +25,19 @@ import (
 	"google.golang.org/grpc/codes"
 )
 
-// The list is closed: processor.panic and processor.timeout. Adding one means changing this
-// test, which is where the determinism argument gets reviewed.
+// wantFatal is the closed list. Adding a code means changing this test, which is
+// where the argument for it gets reviewed.
+var wantFatal = []string{
+	"field.set.from_missing",
+	"field.set.side_not_structured",
+	"flatten.key_collision",
+	"flatten.not_structured",
+	"processor.panic",
+	"processor.timeout",
+	"smt.record_rejected",
+}
+
+// The list is closed: Adding a code means changing wantFatal.
 func TestFatalCodes_ClosedList(t *testing.T) {
 	is := is.New(t)
 	var got []string
@@ -34,11 +45,44 @@ func TestFatalCodes_ClosedList(t *testing.T) {
 		got = append(got, c.Reason())
 	}
 	sort.Strings(got)
-	is.Equal(got, []string{"processor.panic", "processor.timeout"})
+	is.Equal(got, wantFatal)
+}
+
+// Every listed code carries its written argument (A4 of
+// docs/design-documents/20261110-kafka-connect-smt-pack.md): an entry without
+// one is a code added because it usually recurs, which the list forbids. The
+// gRPC status is not the criterion (processor.timeout is DeadlineExceeded); the
+// argument is.
+func TestFatalCodes_EveryCodeHasAnArgument(t *testing.T) {
+	for _, c := range Codes() {
+		t.Run(c.Reason(), func(t *testing.T) {
+			is := is.New(t)
+			arg, ok := Argument(c)
+			is.True(ok)
+			is.True(len(arg) >= 40) // a sentence, not a placeholder
+		})
+	}
+	is := is.New(t)
+	_, ok := Argument(conduiterr.Register("test.enginefatal.unlisted", codes.Internal))
+	is.True(!ok)
+}
+
+// The codes the SMT chains rely on are registered under exactly these reasons:
+// migrate and the runbook (docs/operations/smt-record-rejected.md) name them.
+func TestFatalCodes_SMTReasonsAreStable(t *testing.T) {
+	is := is.New(t)
+	for _, reason := range []string{
+		"flatten.key_collision", "flatten.not_structured",
+		"field.set.from_missing", "field.set.side_not_structured", "smt.record_rejected",
+	} {
+		code, ok := conduiterr.LookupCode(reason)
+		is.True(ok)
+		is.True(IsFatalCode(conduiterr.New(code, "x")))
+	}
 }
 
 func TestClassify_ListedCodeIsFatal(t *testing.T) {
-	for _, reason := range []string{"processor.panic", "processor.timeout"} {
+	for _, reason := range wantFatal {
 		t.Run(reason, func(t *testing.T) {
 			is := is.New(t)
 			code, ok := conduiterr.LookupCode(reason)

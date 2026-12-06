@@ -95,7 +95,7 @@
             "pointer": "/config/transforms"
           },
           "code": "kc.smt_unsupported",
-          "reason": "The transform chain is not translated, so no processor of it is written: transform unwrap: This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it; transform key: This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it.",
+          "reason": "The transform chain is not translated, so no processor of it is written: transform unwrap: The transform unwraps a Debezium envelope, and on this connector the value is not one in Conduit: it is raw bytes (on a sink, unwrap.debezium would need the payload wrapper of schemas.enable=true, which this version refuses); transform key: ExtractField$Key is mapped in v0.23.",
           "fix": "Make every transform of the chain translatable (see the entries of each), or keep this connector on Kafka Connect. With --accept-gaps the pipeline runs without any of the chain's transforms.",
           "blocking": true
         },
@@ -107,8 +107,8 @@
             "pointer": "/config/transforms.unwrap.type"
           },
           "code": "kc.smt_unsupported",
-          "reason": "This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it.",
-          "fix": "Keep this connector on Kafka Connect until a migrate release translates it (SMT compatibility pack, #2960), or replace it by hand with the equivalent processor and remove it from the Kafka Connect config.",
+          "reason": "The transform unwraps a Debezium envelope, and on this connector the value is not one in Conduit: it is raw bytes (on a sink, unwrap.debezium would need the payload wrapper of schemas.enable=true, which this version refuses).",
+          "fix": "Keep this connector on Kafka Connect, or replace the transform by hand with processors and remove it from the Kafka Connect config.",
           "blocking": true
         },
         {
@@ -119,8 +119,8 @@
             "pointer": "/config/transforms.unwrap.drop.tombstones"
           },
           "code": "kc.smt_unsupported",
-          "reason": "Part of the transform unwrap (io.debezium.transforms.ExtractNewRecordState), which is not translated. This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it.",
-          "fix": "Keep this connector on Kafka Connect until a migrate release translates it (SMT compatibility pack, #2960), or replace it by hand with the equivalent processor and remove it from the Kafka Connect config.",
+          "reason": "Part of the transform unwrap (io.debezium.transforms.ExtractNewRecordState), which is not translated. The transform unwraps a Debezium envelope, and on this connector the value is not one in Conduit: it is raw bytes (on a sink, unwrap.debezium would need the payload wrapper of schemas.enable=true, which this version refuses).",
+          "fix": "Keep this connector on Kafka Connect, or replace the transform by hand with processors and remove it from the Kafka Connect config.",
           "blocking": true
         },
         {
@@ -131,8 +131,8 @@
             "pointer": "/config/transforms.key.type"
           },
           "code": "kc.smt_unsupported",
-          "reason": "This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it.",
-          "fix": "Keep this connector on Kafka Connect until a migrate release translates it (SMT compatibility pack, #2960), or replace it by hand with the equivalent processor and remove it from the Kafka Connect config.",
+          "reason": "ExtractField$Key is mapped in v0.23.",
+          "fix": "Keep this connector on Kafka Connect until v0.23.",
           "blocking": true
         },
         {
@@ -143,8 +143,8 @@
             "pointer": "/config/transforms.key.field"
           },
           "code": "kc.smt_unsupported",
-          "reason": "Part of the transform key (org.apache.kafka.connect.transforms.ExtractField$Key), which is not translated. This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it.",
-          "fix": "Keep this connector on Kafka Connect until a migrate release translates it (SMT compatibility pack, #2960), or replace it by hand with the equivalent processor and remove it from the Kafka Connect config.",
+          "reason": "Part of the transform key (org.apache.kafka.connect.transforms.ExtractField$Key), which is not translated. ExtractField$Key is mapped in v0.23.",
+          "fix": "Keep this connector on Kafka Connect until v0.23.",
           "blocking": true
         },
         {
