@@ -299,19 +299,23 @@ processors). A peer that negotiates only protocol v2 keeps `opencdc.v1`, where a
 (`opencdc/proto_numbers.go`, `structWalker.integer`), which returns an `*opencdc.IntegerNotRepresentableError`
 (matches `opencdc.ErrIntegerNotRepresentable` with `errors.Is`): `field "<path>" (int64) is outside the safe integer
 range ±(2^53-1) of a protobuf number; it would be rounded`. It carries the field path and Go type, never the value.
-Conduit does not call `ToProto` itself: the protocol v2 client does, when it builds the destination request
-(`conduit-connector-protocol` `pconnector/v2/client/destination.go`, `toproto.DestinationRunRequest`), so the error
-comes back from `connector.Destination.Write`. There Conduit maps it to the stable code
-`plugin.integer_not_representable` (`pkg/connector/destination.go`, `mapIntegerNotRepresentable`; code registered in
-`pkg/plugin/codes.go`), with the field path from the record root in the error's config path, a suggested fix, and the
-commons error still reachable with `errors.Is`. The refusal is pipeline-level, not a per-record nack, and the DLQ
-policy is not consulted: the write fails before anything leaves the process, so nothing is acked, and the error is
-fatal because it is deterministic. A recoverable error would restart the pipeline, re-read the same unacked record and
-refuse it again forever. The pipeline becomes degraded with the code in its status (runbook [Integer not
-representable](../operations/integer-not-representable.md)). On a source the same refusal is made by the plugin's own
+Conduit does not call `ToProto` itself: the protocol client does, when it builds the destination request
+(`conduit-connector-protocol` `pconnector/v2/client/destination.go`, `toproto.DestinationRunRequest`; v1 likewise), so
+the error comes back from `connector.Destination.Write` before anything is sent. Conduit maps it to the stable code
+`plugin.integer_not_representable` (`pkg/connector/destination.go`, code registered in `pkg/plugin/codes.go`), with
+the field path from the record root in the error's config path and a suggested fix. Both engines then treat the
+refusal per record, the same way: the refused record is nacked, so the DLQ policy decides (classic:
+`pkg/lifecycle/stream/destination.go`; arch v2: `pkg/lifecycle-poc/funnel/destination*.go`, where the first refusal
+re-plans the write so each refused record is nacked on its own, like an oversize record). A DLQ that accepts takes the
+record, which is acknowledged at the source, and the other records of the batch are delivered in order. With the
+default DLQ, or one whose threshold is exceeded, the pipeline degrades with the code in its status and the refused
+record is not acknowledged, so it is read again on restart. The code is on the engine-fatal list, so the default DLQ
+does not loop the pipeline in recovery on the same record. A refusal that cannot be attributed to a record fails the
+write as a fatal error with the same code. Runbook: [Integer not
+representable](../operations/integer-not-representable.md). On a source the same refusal is made by the plugin's own
 server (`pconnector/v2/server/source.go`, `toproto.SourceRunResponse`) in the plugin process, so it surfaces to the
-engine as a plugin stream error and carries no Conduit code. This is the loud half of invariant 6 and it never drops
-or changes the value; routing the record to a DLQ instead is not implemented.
+engine as a plugin stream error and carries no Conduit code. This is the loud half of invariant 6, and it never drops
+or changes the value.
 
 **What it does not promise.** The exact crossing requires both sides to negotiate v3; a peer still
 on v2 refuses wide integers rather than preserving them. Built-in connectors and processors run
@@ -339,8 +343,7 @@ the rest of the page is not read as promising them.
   until `pipelines.error-recovery.max-same-record-retries` is set; it is off by default
   ([#2997](https://github.com/ConduitIO/conduit/issues/2997)).
 - **A drain longer than 25 s (v2) or 30 s (v1)** is cut short and replays (Guarantee 4).
-- **Integer refusal is a coded, pipeline-level halt, not a per-record DLQ route** on a v2 peer, and the source-side
-  refusal made by a plugin process carries no code (Guarantee 6).
+- **A source-side integer refusal** made by a plugin process on protocol v2 carries no Conduit code (Guarantee 6).
 - **Ordering by partition key**, tested separately from plain source order (see Guarantee 2).
 
 ## Memory and in-flight bounds

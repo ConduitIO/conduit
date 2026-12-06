@@ -290,7 +290,19 @@ func (t *DestinationTask) writeAhead(ctx context.Context, pending []pendingBatch
 	}
 
 	for from := 0; from < len(f.records); {
+		// Invariant 3/6 (#3668): nack a record the destination's protocol cannot
+		// carry exactly at its own index, like an oversize one; it never
+		// reaches the stream and the DLQ policy decides.
+		// guard: funnel-destination-integer-refusal-nacked-ahead tests=^TestDestinationTask_IntegerRefusal_Ahead
+		if rerr := t.refusal(f.records[from]); rerr != nil {
+			t.markSpans(f.spans, []connector.DestinationAck{{Position: f.records[from].Position, Error: rerr}}, from)
+			from++
+			continue
+		}
 		end, oversize := nextChunk(f.records, from, t.writeLimit, t.maxReceive)
+		if !oversize {
+			end = t.cutAtRefusal(f.records, from, end)
+		}
 		if oversize {
 			// Invariant 3: nack a record that can never be received instead of
 			// sending it. It is marked at its own index, so the source order
@@ -325,7 +337,18 @@ func (t *DestinationTask) writeAhead(ctx context.Context, pending []pendingBatch
 		t.inWrite = n
 		t.ackMu.Unlock()
 
-		if err := t.destination.Write(ctx, f.records[from:end]); err != nil {
+		if err := t.write(ctx, f.records[from:end]); cerrors.Is(err, errReplan) {
+			// Nothing was sent: undo this chunk's registration and re-plan it
+			// per record.
+			t.ackMu.Lock()
+			f.sentPos = f.sentPos[:len(f.sentPos)-n]
+			f.sentIdx = f.sentIdx[:len(f.sentIdx)-n]
+			t.unacked -= n
+			t.inWrite = 0
+			t.ackMu.Unlock()
+			notify(t.ackWork)
+			continue
+		} else if err != nil {
 			t.metrics.ObserveError()
 			return t.failAhead(ctx, cerrors.Errorf("failed to write %d records to destination: %w", n, err), 0)
 		}

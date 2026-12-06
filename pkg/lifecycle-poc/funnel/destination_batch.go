@@ -647,7 +647,20 @@ func (t *DestinationTask) writeChunks(ctx context.Context, spans []flushSpan, re
 	// in source order. A failure in any chunk acks nothing upstream.
 	ackCount := 0
 	for from := 0; from < len(records); {
+		// Invariant 3/6 (#3668): nack a record the destination's protocol cannot
+		// carry exactly, like an oversize one: it takes its place in the ack
+		// sequence and the DLQ policy decides.
+		// guard: funnel-destination-integer-refusal-nacked-batch tests=^TestDestinationTask_IntegerRefusal_Batch
+		if rerr := t.refusal(records[from]); rerr != nil {
+			t.markSpans(spans, []connector.DestinationAck{{Position: positions[from], Error: rerr}}, ackCount)
+			ackCount++
+			from++
+			continue
+		}
 		end, oversize := nextChunk(records, from, t.writeLimit, t.maxReceive)
+		if !oversize {
+			end = t.cutAtRefusal(records, from, end)
+		}
 		if oversize {
 			// Invariant 3: nack a record that can never be received instead
 			// of sending it; it takes its place in the ack sequence so the
@@ -660,7 +673,10 @@ func (t *DestinationTask) writeChunks(ctx context.Context, spans []flushSpan, re
 			from = end
 			continue
 		}
-		err := t.destination.Write(ctx, records[from:end])
+		err := t.write(ctx, records[from:end])
+		if cerrors.Is(err, errReplan) {
+			continue // nothing was sent: re-plan the same records per record
+		}
 		if err != nil {
 			t.metrics.ObserveError()
 			return cerrors.Errorf("failed to write %d records to destination: %w", end-from, err)

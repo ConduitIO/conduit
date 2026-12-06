@@ -18,6 +18,7 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/conduitio/conduit-commons/config"
 
@@ -33,6 +34,13 @@ import (
 
 type Destination struct {
 	Instance *Instance
+
+	// refusesWide is set once a Write was refused because a record holds an
+	// integer the plugin's protocol cannot carry exactly (plugin protocol v1
+	// or v2). It makes RefuseRecord check records one by one, so an engine
+	// that nacks per record can attribute the refusal. Reset by every open,
+	// because a new plugin process may negotiate another protocol.
+	refusesWide atomic.Bool
 
 	dispenser connectorPlugin.Dispenser
 	plugin    connectorPlugin.DestinationPlugin
@@ -297,7 +305,7 @@ func (d *Destination) Write(ctx context.Context, recs []opencdc.Record) error {
 	d.Instance.inspector.Send(ctx, recs)
 	err = d.stream.Send(pconnector.DestinationRunRequest{Records: recs})
 	if err != nil {
-		return mapIntegerNotRepresentable(cerrors.Errorf("error writing record: %w", err))
+		return d.mapIntegerNotRepresentable(cerrors.Errorf("error writing record: %w", err))
 	}
 
 	return nil
@@ -310,23 +318,53 @@ const integerNotRepresentableSuggestion = "encode the key or payload with a sche
 	"so the value crosses the plugin boundary as bytes, or upgrade the connector to one built with protocol v3, " +
 	"which carries 64-bit integers exactly (see docs/architecture/guarantees.md, guarantee 6)"
 
+// newIntegerRefusal builds the coded error for the commons refusal inr, with
+// the field path and the fix, wrapping cause. Not fatal: callers decide.
+func newIntegerRefusal(cause error, inr *opencdc.IntegerNotRepresentableError) *conduiterr.ConduitError {
+	ce := conduiterr.Wrap(plugin.CodeIntegerNotRepresentable, cause.Error(), cause)
+	ce.ConfigPath = inr.Path
+	ce.Suggestion = integerNotRepresentableSuggestion
+	return ce
+}
+
 // mapIntegerNotRepresentable turns the commons refusal of an integer that a
 // protobuf number cannot hold exactly into a coded, fatal error. The protocol
 // v2 client returns it from Send, in this process, before anything is sent.
-// Invariant 6: the value is refused, never rounded. It is fatal because the
-// refusal is deterministic: a recoverable error restarts the pipeline, which
-// re-reads the same unacked record and refuses it again, forever and quietly.
+// Invariant 6: the value is refused, never rounded. It is fatal so that an
+// engine without a per-record route, or a caller that does not nack it, stops
+// the pipeline: a recoverable error restarts the pipeline, which re-reads the
+// same unacked record and refuses it again, forever and quietly. Engines that
+// nack per record use RefuseRecord and let the DLQ policy decide.
 // Any other error is returned unchanged.
-func mapIntegerNotRepresentable(err error) error {
+func (d *Destination) mapIntegerNotRepresentable(err error) error {
 	var inr *opencdc.IntegerNotRepresentableError
 	// guard: connector-destination-integer-refusal-coded tests=^TestDestination_Write_IntegerNotRepresentableIsCoded$
 	if !cerrors.As(err, &inr) {
 		return err
 	}
-	ce := conduiterr.Wrap(plugin.CodeIntegerNotRepresentable, err.Error(), err)
-	ce.ConfigPath = inr.Path
-	ce.Suggestion = integerNotRepresentableSuggestion
-	return cerrors.FatalError(ce)
+	d.refusesWide.Store(true)
+	return cerrors.FatalError(newIntegerRefusal(err, inr))
+}
+
+// RefusesWideIntegers reports whether a Write was refused on the current
+// plugin because of an integer a protobuf number cannot hold exactly.
+func (d *Destination) RefusesWideIntegers() bool { return d.refusesWide.Load() }
+
+// RefuseRecord returns the coded, non-fatal refusal the destination would make
+// of rec, or nil. It checks only after a Write was refused (RefusesWideIntegers),
+// so a plugin that carries wide integers exactly pays nothing. The caller nacks
+// the record with the returned error, so the pipeline's DLQ policy decides.
+// Invariant 6: the value is refused, never rounded.
+func (d *Destination) RefuseRecord(rec opencdc.Record) error {
+	if !d.refusesWide.Load() {
+		return nil
+	}
+	err := rec.ValidateProto()
+	var inr *opencdc.IntegerNotRepresentableError
+	if err == nil || !cerrors.As(err, &inr) {
+		return nil
+	}
+	return newIntegerRefusal(err, inr)
 }
 
 // Ack returns the next ack response from the destination. It returns when
@@ -464,6 +502,7 @@ func (d *Destination) configure(ctx context.Context) error {
 }
 
 func (d *Destination) open(ctx context.Context) error {
+	d.refusesWide.Store(false)
 	d.Instance.logger.Trace(ctx).Msg("opening destination connector plugin")
 	_, err := d.plugin.Open(ctx, pconnector.DestinationOpenRequest{})
 	if err != nil {

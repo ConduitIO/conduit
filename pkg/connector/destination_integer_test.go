@@ -105,3 +105,34 @@ func (sendFailStream) Recv() (pconnector.DestinationRunResponse, error) {
 }
 
 func (sendFailStream) Send(pconnector.DestinationRunRequest) error { return cerrors.New("broken pipe") }
+
+// TestDestination_RefuseRecord: after a Write was refused, the destination
+// attributes the refusal to the records that cause it, with a coded error that
+// is not fatal (an engine that nacks per record hands it to the DLQ policy).
+// Before any refusal it checks nothing.
+func TestDestination_RefuseRecord(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	dest, destinationMock := newTestDestination(ctx, t, gomock.NewController(t))
+	dest.plugin = destinationMock
+	dest.stream = &v2RefusingStream{}
+
+	wide := opencdc.Record{Key: opencdc.StructuredData{"id": int64(9007199254740993)}}
+	safe := opencdc.Record{Key: opencdc.StructuredData{"id": int64(1)}}
+
+	is.True(!dest.RefusesWideIntegers())
+	is.NoErr(dest.RefuseRecord(wide)) // nothing is checked before a refusal
+
+	is.True(dest.Write(ctx, []opencdc.Record{safe, wide}) != nil)
+	is.True(dest.RefusesWideIntegers())
+
+	is.NoErr(dest.RefuseRecord(safe))
+	err := dest.RefuseRecord(wide)
+	is.True(err != nil)
+	is.True(!cerrors.IsFatalError(err))
+	ce, ok := conduiterr.Get(err)
+	is.True(ok)
+	is.Equal(ce.Code, plugin.CodeIntegerNotRepresentable)
+	is.Equal(ce.ConfigPath, "key.id")
+	is.True(!strings.Contains(err.Error(), "9007199254740993"))
+}
