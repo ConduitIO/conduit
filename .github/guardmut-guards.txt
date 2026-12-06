@@ -8,6 +8,7 @@ classic-dlq-engine-fatal-code-degrades
 classic-processor-panic-nacks-and-stops
 classic-processor-unusable-result-degrades
 classic-reconfigure-refused-after-abandoned-teardown
+classic-startcheck-before-build
 classic-stop-releases-ack-waiters
 classic-teardown-abandoned-marked
 connector-close-skips-plugin-only-when-never-started
@@ -77,6 +78,7 @@ funnel-processor-panic-nacks-batch
 funnel-processor-panicked-refuses-more-records
 funnel-processor-teardown-bounded
 funnel-processor-unusable-result-degrades
+funnel-startcheck-before-build
 funnel-stop-drains-before-teardown
 funnel-teardown-abandoned-marked
 lifecycle-checkstartable-before-build
@@ -121,6 +123,8 @@ source-ack-bytes-release-closed
 source-ack-bytes-release-delivered
 source-ack-bytes-release-unregistered
 source-teardown-refuses-new-plugin-calls
+startcheck-enabled-must-be-boolean
+startcheck-encoder-must-resolve-builtin
 wasm-process-timeout-bounds-call
 wasm-process-timeout-is-coded
 wasm-process-timeout-kills-guest
