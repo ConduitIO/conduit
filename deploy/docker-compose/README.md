@@ -34,7 +34,7 @@ What you get:
   30 s on `SIGTERM`).
 
 Connectors that are not built in (standalone plugins) go in a directory mounted at
-`/app/connectors`; see the [connector docs](https://conduit.io/docs).
+`/app/connectors`; see the [connector docs](https://conduitdata.io/docs).
 
 ## Test
 
