@@ -80,7 +80,7 @@ We have 3 test suites:
 
 ### Guard markers
 
-A guard is an `if` statement (or a call statement) that stops a data-path invariant from being
+A guard is an `if` statement, a call statement or a plain `=` assignment (never `:=`) that stops a data-path invariant from being
 violated: a refusal to start, an ack check, a wait that keeps shutdown from returning early. A test
 suite that stays green when the guard is deleted does not protect it, so guards are marked and
 checked mechanically.
@@ -93,7 +93,7 @@ environment variable for the run. Names are lowercase and unique, and every name
 `.github/guardmut-guards.txt`: deleting a marker fails the gate because its name is still listed.
 
 `make guardmut` (`tools/guardmut`) deletes each marked guard in turn (an `if` condition becomes
-`false && (cond)`; a call statement is not run), runs the guard's package tests and requires them to
+`false && (cond)`; a call statement or an assignment is not run), runs the guard's package tests and requires them to
 fail. A guard that survives fails the check. `.github/guardmut-baseline.txt` can list a survivor with a
 written reason, but it is empty today and the workflow fails any PR that adds a line to it (compared with
 the merge base), so the only way to pass is the test. A listed guard that is now killed must be removed

@@ -1,5 +1,5 @@
 # Every `// guard:` marker in pkg/connector, pkg/lifecycle, pkg/lifecycle-poc,
-# pkg/pipeline, pkg/processor, pkg/conduit, pkg/plugin/processor/standalone and pkg/kcmigrate/cutover.
+# pkg/pipeline, pkg/processor, pkg/provisioning, pkg/conduit, pkg/plugin/processor/standalone and pkg/kcmigrate/cutover.
 # tools/guardmut fails when a name here has no marker (the guard was deleted or
 # renamed) and when a marker is missing here. The workflow also fails a PR that
 # removes a line from this file unless its body has `guardmut-removed: <reason>`.
@@ -58,6 +58,7 @@ cutover-slot-must-be-at-c
 cutover-slot-needs-journal
 cutover-stop-supported
 cutover-wait-passes-c
+dev-file-origin
 dlq-engine-fatal-code-degrades
 engine-fatal-code-classified
 funnel-ack-rejects-empty-position
@@ -79,6 +80,9 @@ funnel-processor-teardown-bounded
 funnel-processor-unusable-result-degrades
 funnel-stop-drains-before-teardown
 funnel-teardown-abandoned-marked
+init-legacy-id-alias
+init-position-reset-refused
+legacy-id-alias
 lifecycle-checkstartable-before-build
 lifecycle-dlq-drops-record-content
 lifecycle-poc-checkstartable-before-build
@@ -91,8 +95,10 @@ lifecycle-reconfigure-refuses-before-build
 lifecycle-waitpipeline-chain
 lifecycle-waitpipeline-last
 live-runtime-close-on-done
+orphan-origin-checked
 persister-no-ack-before-durable-commit
 pipeline-nack-without-reason-fails-closed
+position-reset-refused
 processor-panic-recovered
 processor-restore-no-overwrite
 processor-restore-no-store-write-in-txn
