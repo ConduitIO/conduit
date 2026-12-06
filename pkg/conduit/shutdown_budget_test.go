@@ -17,6 +17,7 @@ package conduit
 import (
 	"context"
 	"net"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -46,11 +47,11 @@ func TestConfig_Validate_ShutdownTimeout(t *testing.T) {
 		cfg.Shutdown.Timeout = d
 		return cfg
 	}
-	for _, d := range []time.Duration{time.Nanosecond, time.Second, 30 * time.Second, 10 * time.Minute, 24 * time.Hour} {
+	for _, d := range []time.Duration{time.Second, 30 * time.Second, 10 * time.Minute, 24 * time.Hour} {
 		is := is.New(t)
 		is.NoErr(valid(d).Validate()) // no upper cap
 	}
-	for _, d := range []time.Duration{0, -time.Second, -1} {
+	for _, d := range []time.Duration{0, -time.Second, -1, 30 /* bare 30 in yaml */, 999 * time.Millisecond} {
 		t.Run(d.String(), func(t *testing.T) {
 			is := is.New(t)
 			err := valid(d).Validate()
@@ -59,6 +60,7 @@ func TestConfig_Validate_ShutdownTimeout(t *testing.T) {
 			is.Equal(ce.Code, conduiterr.CodeInvalidArgument)
 			is.Equal(ce.ConfigPath, "shutdown.timeout")
 			is.True(ce.Suggestion != "")
+			is.True(strings.Contains(ce.Message, "at least 1s") && strings.Contains(ce.Message, "nanoseconds"))
 
 			// Refused at startup, before anything is opened.
 			_, err = NewRuntime(valid(d))

@@ -41,8 +41,9 @@ those records.
 - If the drain is healthy but long, raise `shutdown.timeout` (`--shutdown.timeout`, `CONDUIT_SHUTDOWN_TIMEOUT`, or
   `shutdown.timeout` in `conduit.yaml`) above the longest drain you see, or reduce the work in flight (smaller batches
   or `sdk.batch.size`). A longer budget costs only shutdown speed: a forced stop redelivers unacknowledged records on
-  the next start, nothing is lost either way. Zero or a negative value is refused at startup (`common.invalid_argument`,
-  config path `shutdown.timeout`).
+  the next start, nothing is lost either way. A value below 1s (zero, negative, or a bare number in
+  `conduit.yaml`, read as nanoseconds, so write `30s`) is refused at startup (`common.invalid_argument`, config path
+  `shutdown.timeout`).
 - Keep the supervisor's stop timeout a few seconds above `shutdown.timeout`, or it SIGKILLs a drain that would finish.
   On Kubernetes that is `terminationGracePeriodSeconds`, which defaults to 30 s, the same as `shutdown.timeout`: raise
   it whenever you raise `shutdown.timeout`, for example `terminationGracePeriodSeconds: 95` for `shutdown.timeout: 90s`.

@@ -274,7 +274,8 @@ in `conduit.yaml`), a duration, default `30s`. The clock starts at the signal an
 every step shares it. On the arch-v2 engine, pipelines still running after five
 sixths of the budget are stopped forcefully, and the process exits 1 with
 `lifecycle_v2.shutdown_forced` if that was needed (see
-[the runbook](docs/operations/shutdown-forced.md)). Zero or a negative value is
+[the runbook](docs/operations/shutdown-forced.md)). A value below 1s (zero,
+negative, or a bare number in `conduit.yaml`, which is read as nanoseconds) is
 refused at startup with `common.invalid_argument` and config path
 `shutdown.timeout`; there is no upper cap, because a forced stop only redelivers
 unacknowledged records on the next start.

@@ -464,7 +464,7 @@ type Config struct {
 		// not per pipeline. Must be positive; there is no upper cap: a forced
 		// stop redelivers unacknowledged records on the next start, so a long
 		// budget trades only shutdown speed. Default: 30s.
-		Timeout time.Duration `long:"shutdown.timeout" mapstructure:"timeout" usage:"total time the process may take to stop after SIGTERM or SIGINT, shared by the pipeline drain and the API servers' close; on the arch-v2 engine pipelines still running at five sixths of it are stopped forcefully and the process exits non-zero with lifecycle_v2.shutdown_forced (see docs/operations/shutdown-forced.md); must be positive; set the Kubernetes terminationGracePeriodSeconds a few seconds above it"`
+		Timeout time.Duration `long:"shutdown.timeout" mapstructure:"timeout" usage:"total time the process may take to stop after SIGTERM or SIGINT, shared by the pipeline drain and the API servers' close; on the arch-v2 engine pipelines still running at five sixths of it are stopped forcefully and the process exits non-zero with lifecycle_v2.shutdown_forced (see docs/operations/shutdown-forced.md); minimum 1s; set the Kubernetes terminationGracePeriodSeconds a few seconds above it"`
 	} `mapstructure:"shutdown"`
 
 	Preview struct {
@@ -772,21 +772,25 @@ func (c Config) validateSchemaConfig() error {
 // the engine used before the setting existed, so an upgrade changes nothing.
 const DefaultShutdownTimeout = 30 * time.Second
 
+// MinShutdownTimeout is the smallest accepted shutdown.timeout. It also catches
+// a bare number in conduit.yaml, which YAML decoding reads as nanoseconds.
+const MinShutdownTimeout = time.Second
+
 // ShutdownTimeoutConfigPath is the config path of Config.Shutdown.Timeout.
 const ShutdownTimeoutConfigPath = "shutdown.timeout"
 
-// validateShutdownConfig refuses a shutdown budget that is zero or negative.
+// validateShutdownConfig refuses a shutdown budget below MinShutdownTimeout.
 // A zero budget would force-stop every pipeline the instant the process is
 // asked to stop, and a negative one has no meaning; failing closed at startup
 // is better than discovering either at the first SIGTERM (invariant 7). The
 // error is coded (common.invalid_argument) and carries the config path and a
 // fix.
 func (c Config) validateShutdownConfig() error {
-	if d := c.Shutdown.Timeout; d <= 0 {
+	if d := c.Shutdown.Timeout; d < MinShutdownTimeout {
 		ce := conduiterr.New(conduiterr.CodeInvalidArgument,
-			fmt.Sprintf("%q config value must be positive (got: %s)", ShutdownTimeoutConfigPath, d))
+			fmt.Sprintf("%q config value must be at least %s (got: %s); a bare number in conduit.yaml is read as nanoseconds, so add a unit", ShutdownTimeoutConfigPath, MinShutdownTimeout, d))
 		ce.ConfigPath = ShutdownTimeoutConfigPath
-		ce.Suggestion = "set " + ShutdownTimeoutConfigPath + " to a positive duration such as 30s (the default); a forced stop redelivers unacknowledged records on the next start, so a longer budget only makes shutdown slower"
+		ce.Suggestion = "set " + ShutdownTimeoutConfigPath + " to a duration of at least 1s with a unit, such as 30s (the default); a forced stop redelivers unacknowledged records on the next start, so a longer budget only makes shutdown slower"
 		return ce
 	}
 	return nil
