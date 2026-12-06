@@ -150,6 +150,7 @@ orchestrator-recheck-connectors-delete
 orchestrator-recheck-pipelines-delete
 orchestrator-recheck-pipelines-update-dlq
 orchestrator-recheck-processors-create
+orchestrator-recheck-processors-delete-pipeline
 orchestrator-write-lock-connectors-create
 orchestrator-write-lock-connectors-delete
 orchestrator-write-lock-connectors-update

@@ -264,8 +264,8 @@ func (c *ConnectorOrchestrator) Delete(ctx context.Context, id string) error {
 	r.Append(func() error {
 		return c.connectors.Restore(ctx, conn)
 	})
-	// Captured before RemoveConnector, which shifts the elements of this very
-	// slice in place: reading it afterwards would give the already-mutated list.
+	// Captured before RemoveConnector: the restore puts back what the list was,
+	// order included (pl is a snapshot read under the lock).
 	prevConnectorIDs := slices.Clone(pl.ConnectorIDs)
 	prevUpdatedAt := pl.UpdatedAt
 	_, err = c.pipelines.RemoveConnector(ctx, pl.ID, id)
