@@ -134,7 +134,7 @@ subject configuration; the registry's compatibility rules apply as for Debezium.
 | Piece | State |
 | --- | --- |
 | `debezium.encode`: JSON and Avro, tombstones, primary-key changes, context headers, `op: m` events | built, byte-checked against real Debezium |
-| Postgres source CDC records, composite keys, schema-qualified topics | built (`conduit-connector-postgres#499`), released in connector v0.25.0, the built-in version |
+| Postgres source CDC records, composite keys, schema-qualified topics | built (`conduit-connector-postgres#499`), released in connector v0.25.0 (the built-in is v0.25.1) |
 | Kafka destination message plans | built (`conduit-connector-kafka#361`), released in connector v0.20.0, the built-in version |
 | Start-time placement checks | built |
 | Snapshot (`op: r`) in Debezium mode (planned 6c) | **not built**: use `snapshotMode: never` or resume from an imported Debezium offset |
@@ -143,8 +143,12 @@ subject configuration; the registry's compatibility rules apply as for Debezium.
 | `<prefix>.transaction` topic | not produced (decided: the per-event `transaction` field is filled with `debezium.provide.transaction.metadata`) |
 | `conduit migrate kafka-connect` rows for Debezium output shape (planned 9) | **not built**: the migrate rules do not rewrite for the Debezium output shape; every migration still carries the blocking `kc.output_shape_differs` note |
 
-Both connectors are pinned in Conduit's `go.mod` (Kafka v0.20.0, Postgres v0.25.0), so the start checks accept the
-Postgres, `debezium.encode`, Kafka path. The end-to-end diff against the goldens has not been run on these pins yet.
+Both connectors are pinned in Conduit's `go.mod` (Kafka v0.20.0, Postgres v0.25.1), so the start checks accept the
+Postgres, `debezium.encode`, Kafka path. The end-to-end diff ran on `main` at `5676af27` (Postgres connector
+v0.25.0, Kafka connector v0.20.0) and all 14 jobs passed: Debezium 2.7.4 and 3.7.0 across `json`, `json-noschema`,
+`json-txmeta`, `json-numeric`, `avro`, `messages-skipped` and `messages-refused`
+([run 47707890768](https://github.com/ConduitIO/conduit/actions/runs/47707890768)). It used v0.25.0, not v0.25.1;
+v0.25.1 changes only text (comments and error advice).
 A Kafka destination that does not declare plans is still refused with `debezium.encode_destination_unsupported`.
 
 ## Logical decoding messages fail closed
@@ -280,6 +284,7 @@ The design lists the full set (D1 to D19) with each comparison rule.
   `conduit-connector-kafka#361`. The commit SHAs of that run were not recorded. The branch heads on 2026-12-04 were
   `7ba2bc53` (postgres#499) and `222b97f2` (kafka#361); to reproduce, build with those and run
   `tests/debezium/diff.sh`. The Kafka change is in the pinned connector v0.20.0; the Postgres change is in connector
-  v0.25.0. `go.mod` pins both now; `debezium-diff.yml` is manual and has not been run on them.
+  v0.25.0. `go.mod` pins both now, and the run cited under _Status today_ passed on them. `debezium-diff.yml` is
+  manual.
 - `.github/workflows/debezium-golden.yml`: re-captures the goldens from the pinned Debezium images weekly and
   fails if they stop reproducing.

@@ -542,6 +542,40 @@ const (
 // connector pin.
 const MinKafkaMirrorConnectorVersion = "v0.19.0"
 
+// kafkaMirrorFirstRelease maps a conduit-connector-kafka version to the first
+// Conduit release whose built-in Kafka connector is exactly that version. The
+// migrated file pins builtin:kafka@<version> and Conduit resolves a builtin
+// reference by exact version, so this is the lowest Conduit that can load the
+// file. It is a fixed fact about published releases and never depends on the
+// binary that ran the migration (a nightly or local build names no installable
+// release, #3671). A connector version no release bundles yet has no entry.
+//
+// Add the entry in the PR that bumps the pin in go.mod: a test fails until the
+// version go.mod pins has one. The release gate (.github/scripts/kafka_pin_gate.py)
+// checks at the tag that the pin is at or above MinKafkaMirrorConnectorVersion.
+var kafkaMirrorFirstRelease = map[string]string{
+	// Bumped in go.mod by #3650 after v0.22.2 (which bundles v0.17.0); v0.23.0 is
+	// the next release (docs/releases/v0.23.0.md).
+	"v0.20.0": "v0.23.0",
+}
+
+// mirrorMinConduit returns the minimum Conduit release for a file pinned to the
+// given connector versions, or "" when a version has no recorded release. With
+// two different versions, the later release is the floor.
+func mirrorMinConduit(vers ...string) string {
+	var floor string
+	for _, v := range vers {
+		r := kafkaMirrorFirstRelease[v]
+		if r == "" {
+			return ""
+		}
+		if floor == "" || semver.Compare(r, floor) > 0 {
+			floor = r
+		}
+	}
+	return floor
+}
+
 // AtLeastMirrorFloor reports whether v is a valid semantic version at or above
 // MinKafkaMirrorConnectorVersion. A pre-release or pseudo-version of an earlier
 // line sorts below it, so a development build of the connector writes nothing.
@@ -618,13 +652,23 @@ func kafkaMirror(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
 			"(3) the destination topic's retention.ms must exceed the age of the records you copy, its message.timestamp.type must be CreateTime, and the connector must be allowed to describe its configuration, or records are refused (KAFKA_TIMESTAMP_OLDER_THAN_RETENTION, KAFKA_TIMESTAMP_TYPE_LOG_APPEND, KAFKA_TOPIC_CONFIG_UNREADABLE); " +
 			"(4) keep the default dead-letter queue (window-size 1, window-nack-threshold 0). " +
 			"The destination also does not sync topic configuration, ACLs or consumer offsets, as migrate already reports for MirrorMaker. " +
-			fmt.Sprintf("Minimum Conduit version: %s, the release this migration ran on, whose built-in Kafka connector is %s. "+
-				"Both plugin references are pinned to builtin:kafka@%s: a Conduit whose built-in Kafka connector is any other version refuses the file with a plugin-not-found error, "+
+			mirrorMinConduitSentence(srcVer, dstVer) +
+			fmt.Sprintf("Both plugin references are pinned to builtin:kafka@%s: a Conduit whose built-in Kafka connector is any other version refuses the file with a plugin-not-found error, "+
 				"because an older connector (v0.14 to v0.18.0) would run mirror mode without the protections. "+
 				"To run the file on a newer Conduit, run migrate again with that Conduit, or check that its built-in Kafka connector is %s or newer and change the version after @.",
-				p.binary.ConduitVersion, srcVer, srcVer, srcVer),
+				srcVer, srcVer),
 		Fix: "Create the destination topic, set pipelines.error-recovery.max-same-record-retries (10 is a reasonable start) in Conduit's configuration, and check the destination topic's retention and timestamp type. See docs/operations/kafka-mirror.md in the `conduit-connector-kafka` repository.",
 	}}, nil
+}
+
+// mirrorMinConduitSentence states the minimum Conduit release for the pinned
+// connector versions. When no release bundles them yet it says so instead of
+// naming a release it cannot vouch for.
+func mirrorMinConduitSentence(srcVer, dstVer string) string {
+	if r := mirrorMinConduit(srcVer, dstVer); r != "" {
+		return fmt.Sprintf("Minimum Conduit version: %s, the first release whose built-in Kafka connector is %s. ", r, srcVer)
+	}
+	return fmt.Sprintf("Minimum Conduit version: no published release bundles Kafka connector %s yet; use a Conduit whose built-in Kafka connector is exactly that version. ", srcVer)
 }
 
 var shellSafe = regexp.MustCompile(`^[A-Za-z0-9._/:=@+-]+$`)
