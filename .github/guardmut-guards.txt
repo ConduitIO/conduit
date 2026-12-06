@@ -1,6 +1,6 @@
 # Every `// guard:` marker in pkg/connector, pkg/lifecycle, pkg/lifecycle-poc,
-# pkg/pipeline, pkg/processor, pkg/conduit, pkg/plugin/processor/standalone, pkg/kcmigrate/cutover and
-# pkg/plugin/processor/builtin/impl/debezium.
+# pkg/pipeline, pkg/processor, pkg/provisioning, pkg/conduit, pkg/plugin/processor/standalone,
+# pkg/kcmigrate/cutover and pkg/plugin/processor/builtin/impl/debezium.
 # tools/guardmut fails when a name here has no marker (the guard was deleted or
 # renamed) and when a marker is missing here. The workflow also fails a PR that
 # removes a line from this file unless its body has `guardmut-removed: <reason>`.
@@ -20,6 +20,10 @@ connector-destination-delete-hook-marks-instance
 connector-persister-missing-result-fails-closed
 connector-persister-oversized-write-fails-closed
 connector-persister-split-commits-prefix
+connector-reserved-setting-configure
+connector-reserved-setting-create
+connector-reserved-setting-result
+connector-reserved-setting-update
 connector-restore-no-overwrite
 connector-restore-no-store-write-in-txn
 connector-source-delete-hook-marks-instance
@@ -66,6 +70,7 @@ dest-stall-fails-closed
 dest-sync-stall-fails-closed
 dest-write-ahead-bound
 dest-write-ahead-fails-closed
+dev-file-origin
 dlq-engine-fatal-code-degrades
 engine-fatal-code-classified
 funnel-ack-rejects-empty-position
@@ -88,12 +93,18 @@ funnel-processor-unusable-result-degrades
 funnel-startcheck-before-build
 funnel-stop-drains-before-teardown
 funnel-teardown-abandoned-marked
+init-legacy-id-alias
+init-position-reset-refused
 latest_schema_matches
+legacy-id-alias
 lifecycle-checkstartable-before-build
 lifecycle-dlq-drops-record-content
 lifecycle-poc-checkstartable-before-build
+lifecycle-poc-dlq-closed-after-sink
 lifecycle-poc-dlq-drops-record-content
+lifecycle-poc-dlq-released-on-open-rollback
 lifecycle-poc-shutdown-force-armed-before-graceful-stop
+lifecycle-poc-shutdown-joins-graceful-stop
 lifecycle-poc-waitpipeline-chain
 lifecycle-poc-waitpipeline-last
 lifecycle-reconfigure-refused-runnable-torn-down
@@ -101,8 +112,10 @@ lifecycle-reconfigure-refuses-before-build
 lifecycle-waitpipeline-chain
 lifecycle-waitpipeline-last
 live-runtime-close-on-done
+orphan-origin-checked
 persister-no-ack-before-durable-commit
 pipeline-nack-without-reason-fails-closed
+position-reset-refused
 processor-panic-recovered
 processor-restore-no-overwrite
 processor-restore-no-store-write-in-txn

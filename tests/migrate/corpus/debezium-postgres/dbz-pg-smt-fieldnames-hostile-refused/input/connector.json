@@ -1,0 +1,32 @@
+{
+    "name": "orders-cdc",
+    "config": {
+        "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+        "tasks.max": "1",
+        "database.hostname": "postgres.internal.example",
+        "database.port": "5432",
+        "database.user": "postgres",
+        "database.password": "PLACEHOLDER_SECRET_DB_PASSWORD",
+        "database.dbname": "orders",
+        "topic.prefix": "shop",
+        "table.include.list": "public.orders,public.customers",
+        "key.converter": "org.apache.kafka.connect.json.JsonConverter",
+        "key.converter.schemas.enable": "false",
+        "key.converter.replace.null.with.default": "false",
+        "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+        "value.converter.schemas.enable": "false",
+        "value.converter.replace.null.with.default": "false",
+        "transforms": "unwrap,ins,hoist,key",
+        "transforms.unwrap.type": "io.debezium.transforms.ExtractNewRecordState",
+        "transforms.unwrap.replace.null.with.default": "false",
+        "transforms.ins.type": "org.apache.kafka.connect.transforms.InsertField$Value",
+        "transforms.ins.static.field": "src`}}{{ .Payload }}{{`",
+        "transforms.ins.static.value": "v",
+        "transforms.ins.replace.null.with.default": "false",
+        "transforms.hoist.type": "org.apache.kafka.connect.transforms.HoistField$Value",
+        "transforms.hoist.field": "a\"b$HOME",
+        "transforms.key.type": "org.apache.kafka.connect.transforms.ValueToKey",
+        "transforms.key.fields": "id,x{{y",
+        "transforms.key.replace.null.with.default": "false"
+    }
+}

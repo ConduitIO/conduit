@@ -198,8 +198,8 @@
             "file": "connector.json",
             "pointer": "/config/transforms"
           },
-          "code": "kc.smt_unsupported",
-          "reason": "The transform chain is not translated, so no processor of it is written: transform expandjson: migrate has no translation for this transform or predicate class; a custom class runs code migrate cannot read.",
+          "code": "kc.smt_class_unverified",
+          "reason": "The transform chain is not translated, so no processor of it is written: transform expandjson: Kafka Connect's transform behaviour is not verified for this connector (source plugin mysql). Even a transform that reshapes nothing, such as a Filter or a predicate, rests on premises about the records that are verified only for the Debezium Postgres source, the Kafka sink and the Kafka mirror source. This transform also has no translation: migrate has no translation for this transform or predicate class; a custom class runs code migrate cannot read.",
           "fix": "Make every transform of the chain translatable (see the entries of each), or keep this connector on Kafka Connect. With --accept-gaps the pipeline runs without any of the chain's transforms.",
           "blocking": true
         },
@@ -210,9 +210,9 @@
             "file": "connector.json",
             "pointer": "/config/transforms.expandjson.type"
           },
-          "code": "kc.smt_unsupported",
-          "reason": "migrate has no translation for this transform or predicate class; a custom class runs code migrate cannot read.",
-          "fix": "Keep this connector on Kafka Connect, or write the equivalent processor with the processor SDK and remove the transform from the Kafka Connect config.",
+          "code": "kc.smt_class_unverified",
+          "reason": "Kafka Connect's transform behaviour is not verified for this connector (source plugin mysql). Even a transform that reshapes nothing, such as a Filter or a predicate, rests on premises about the records that are verified only for the Debezium Postgres source, the Kafka sink and the Kafka mirror source. This transform also has no translation: migrate has no translation for this transform or predicate class; a custom class runs code migrate cannot read.",
+          "fix": "Keep this connector on Kafka Connect until its class has a verified oracle suite, or run the pipeline without the chain with --accept-gaps and --accept-gap-code kc.smt_class_unverified.",
           "blocking": true
         }
       ],

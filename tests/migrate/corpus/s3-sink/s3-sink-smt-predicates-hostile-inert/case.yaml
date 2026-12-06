@@ -1,0 +1,28 @@
+schemaVersion: 1
+id: s3-sink-smt-predicates-hostile-inert
+family: s3-sink
+description: >-
+  Two Filters whose predicates take a topic pattern and a header name that hold a quote, template delimiters with an action and a dollar sign. Both are valid, so both translate, and each value is written as an escaped string literal in the filter condition: the condition keeps the shape of a plain predicate and the values never reach the template as code.
+provenance:
+  source: synthetic
+  ref: written for the SMT translators B4a (design 20261110-kafka-connect-smt-pack.md, drift check A-5)
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {kafka-connect-s3: "12.1.5", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  entries:
+    - {key: transforms, status: translated, blocking: false}
+    - {key: transforms.dropAudit.type, status: translated, blocking: false}
+    - {key: transforms.keepTenant.negate, status: translated, blocking: false}
+    - {key: predicates, status: translated, blocking: false}
+    - {key: predicates.isAudit.pattern, status: translated, blocking: false}
+    - {key: predicates.hasTenant.name, status: translated, blocking: false}
+covers:
+  - class: io.confluent.connect.s3.S3SinkConnector
+    keys: [s3.bucket.name, s3.region, flush.size]
+emits:
+  - {plugin: builtin:kafka, role: source}
+  - {plugin: builtin:s3, role: destination}
+run: {tier: offline}

@@ -113,6 +113,19 @@ type mcpFile struct {
 	Content string `json:"content"`
 }
 
+// MCPWithheldFlag returns the first flag of the case's command that the
+// kc_migrate tool withholds by decision (acceptance flags: they would let an
+// agent turn a blocking report into a running pipeline), or "". Such a case
+// has no MCP counterpart and is skipped, not run.
+func MCPWithheldFlag(c Case) string {
+	for _, a := range c.Manifest.Command.Args {
+		if a == "--accept-gaps" || a == "--accept-gap-code" {
+			return a
+		}
+	}
+	return ""
+}
+
 func (m MCP) arguments(req Request) (map[string]any, error) {
 	labels := commonParentLabels(req.Case.Inputs())
 	label := map[string]string{}

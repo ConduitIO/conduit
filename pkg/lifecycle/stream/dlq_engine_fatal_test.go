@@ -22,8 +22,11 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/lifecycle/stream/mock"
+	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl"
 	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/debezium"
 	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/debezium/dbzcodes"
+	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/field"
+	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/flatten"
 	"github.com/conduitio/conduit/pkg/processor/panicguard"
 	"github.com/conduitio/conduit/pkg/schemaregistry"
 	"github.com/matryer/is"
@@ -45,6 +48,14 @@ func TestDLQHandlerNode_Nack_EngineFatalCodes(t *testing.T) {
 	}{
 		{"processor.panic", conduiterr.New(panicguard.CodeProcessorPanic, "panicked"), true},
 		{"processor.timeout", conduiterr.New(panicguard.CodeProcessorTimeout, "guest timed out"), true},
+		// A4 of the SMT pack design: the deterministic SMT chain failures.
+		{"flatten.key_collision", conduiterr.New(flatten.CodeKeyCollision, "collision"), true},
+		{"flatten.not_structured", conduiterr.New(flatten.CodeNotStructured, "raw"), true},
+		{"field.set.from_missing", conduiterr.New(field.CodeSetFromMissing, "missing"), true},
+		{"field.set.side_not_structured", conduiterr.New(field.CodeSetSideNotStructured, "raw"), true},
+		{"smt.record_rejected", conduiterr.New(impl.CodeSMTRecordRejected, "rejected"), true},
+		// listed neighbours of the same processors stay non-fatal
+		{"field.set.type_conversion stays non-fatal", conduiterr.New(field.CodeSetTypeConversion, "convert"), false},
 		// debezium.encode's deterministic record errors are fatal under the
 		// halting DLQ the pipeline-start hook requires for the encoder; its
 		// registry and operator-fixable codes are not.

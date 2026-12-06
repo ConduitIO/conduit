@@ -345,21 +345,21 @@ func (s *Service) deleteOldPipelines(ctx context.Context, keepIDs []string) (del
 		// `conduit pipelines deploy` writes, and a deployed pipeline was never
 		// in the pipelines directory. Delete only on proof that this one came
 		// from there; deleting drops its connectors and stored positions.
-		// guard: orphan-origin-checked tests=TestService_Init_KeepsDeployedPipeline|TestService_Init_StopsPipelineWithoutOriginProof|TestService_Init_DeletesFileProvisionedPipelineWhenFileRemoved
 		o, err := s.originOf(ctx, pl)
-		switch o {
-		case originDeploy:
-			s.logger.Debug(ctx).Str(log.PipelineIDField, id).
-				Msg("keeping a pipeline created by 'conduit pipelines deploy'")
-			continue
-		case originUnknown:
+		// guard: orphan-origin-checked tests=TestService_Init_KeepsDeployedPipeline|TestService_Init_StopsPipelineWithoutOriginProof|TestService_Init_DeletesFileProvisionedPipelineWhenFileRemoved
+		if o != originFile {
+			if o == originDeploy {
+				s.logger.Debug(ctx).Str(log.PipelineIDField, id).
+					Msg("keeping a pipeline created by 'conduit pipelines deploy'")
+				continue
+			}
+			// originUnknown: no proof either way
 			if serr := s.stopOrphan(ctx, pl, err); serr != nil {
 				errs = append(errs, serr)
 			}
 			continue
-		case originFile:
-			// proven: its file was removed, delete it below
 		}
+		// originFile: proven, its file was removed, delete it below
 		err = s.Delete(ctx, id)
 		if err != nil {
 			s.logger.Warn(ctx).
@@ -408,7 +408,7 @@ func originUnknownMessage(id string) string {
 		"'conduit pipelines deploy' or from a file that was since removed, so it keeps the pipeline and its stored positions "+
 		"and does not run it. To resume it, run 'conduit pipelines apply <file> --yes' with its config (this records it as "+
 		"deployed; 'apply', not 'deploy --apply', which records nothing for an unchanged file; a pipeline deployed by "+
-		"v0.17 to v0.22 plans no changes and keeps its position), or put its file back in the pipelines directory and restart. To delete it, put its file back, restart "+
+		"v0.17.0 to v0.22.1 plans no changes and keeps its position), or put its file back in the pipelines directory and restart. To delete it, put its file back, restart "+
 		"once, remove the file and restart again",
 		CodePipelineOriginUnknown.Reason(), id)
 }

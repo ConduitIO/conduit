@@ -1,0 +1,32 @@
+schemaVersion: 1
+id: dbz-pg-smt-unwrap-replacefield
+family: debezium-postgres
+description: >-
+  ExtractNewRecordState in its default tombstone mode, then a ReplaceField that excludes two columns and one that renames a column, each with replace.null.with.default=false on a source whose converters keep NULL. All translate. The unwrap writes no processor (the Conduit Postgres source already emits the row, and a delete's after-image is nil as Kafka Connect's value is null). The exclude becomes field.exclude on .Payload.After, skipping a delete, and on .Payload.Before when one is present, so the before-image does not keep the column; the rename becomes an error processor that fails a record already holding the target (Kafka Connect fails it too) and one field.rename per image, guarded on the field being present. The schema subject and version are removed from the payload metadata before the first processor that reshapes or reads fields, so the encode middleware never registers a widened schema under the source's subject. The pipeline stays stopped for the connector's own findings (topic.prefix needs the Debezium output mode).
+provenance:
+  source: synthetic
+  ref: written for the SMT translators B4b (design 20261110-kafka-connect-smt-pack.md, drift check A-6)
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {debezium: "3.7.0.Final", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  notes: [kc.output_shape_differs]
+  entries:
+    - {key: transforms, status: translated, blocking: false}
+    - {key: transforms.unwrap.type, status: translated, blocking: false}
+    - {key: transforms.unwrap.replace.null.with.default, status: translated, blocking: false}
+    - {key: transforms.drop.type, status: translated, blocking: false}
+    - {key: transforms.drop.exclude, status: translated, blocking: false}
+    - {key: transforms.drop.replace.null.with.default, status: translated, blocking: false}
+    - {key: transforms.rename.type, status: translated, blocking: false}
+    - {key: transforms.rename.renames, status: translated, blocking: false}
+    - {key: topic.prefix, status: unsupported, blocking: true, code: kc.target_capability_missing}
+covers:
+  - class: io.debezium.connector.postgresql.PostgresConnector
+    keys: [database.hostname, table.include.list, topic.prefix]
+emits:
+  - {plugin: builtin:postgres, role: source}
+  - {plugin: builtin:kafka, role: destination}
+run: {tier: offline}
