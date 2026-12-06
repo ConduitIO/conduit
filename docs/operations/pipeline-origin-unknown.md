@@ -17,7 +17,7 @@ is one of three things, and Conduit acts on what the store can prove:
   without `--dev` deletes it, as for any file pipeline.
 - **Created by `conduit pipelines deploy` / `apply` / the MCP deploy tool** (record
   `provisioning:deploy-origin:<id>`): kept, and resumed normally. Nothing is logged at warning level.
-- **No proof either way** (a pipeline created by a version older than v0.23, which recorded
+- **No proof either way** (a pipeline created by a version older than v0.22.2, which recorded
   neither; a crash between the import and the record; an unreadable record): kept with its
   connectors and positions, and **not started**. Deleting it could drop the positions of a deployed
   pipeline; resuming it could keep data flowing that someone removed the file to stop.
