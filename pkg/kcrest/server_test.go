@@ -30,6 +30,7 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/http/apisec"
+	"github.com/conduitio/conduit/pkg/kcmigrate/lint"
 	"github.com/conduitio/conduit/pkg/kcmigrate/rules"
 	"github.com/conduitio/conduit/pkg/pipeline"
 	"github.com/goccy/go-json"
@@ -511,7 +512,16 @@ func TestMetricLabelsAreBounded(t *testing.T) {
 func TestConfigRoundTripProperty(t *testing.T) {
 	s := newTestServer(t, "", &inmemory.DB{}, fakePipelines{})
 	rapid.Check(t, func(rt *rapid.T) {
-		cfg := rapid.MapOf(rapid.StringMatching(`[a-z][a-z.]{0,12}`), rapid.String()).Draw(rt, "config")
+		// A key a client can only send as a reference (a secret by name) and a
+		// value that carries a credential are not "returned as sent": GET shows
+		// them as [hidden] and create refuses them as kc.rest.literal_secret.
+		// The generator draws what a record can hold: keys that are not secrets
+		// and values that do not look like one. The hiding is pinned by
+		// TestConfigRoundTripSecrets. Seed 9853631388841108715 drew {"akey":"A"}.
+		cfg := rapid.MapOf(
+			rapid.StringMatching(`[a-z][a-z.]{0,12}`).Filter(func(k string) bool { return !lint.IsSecret(rules.KeyInfo{}, k) }),
+			rapid.String().Filter(func(v string) bool { return !lint.LooksSecret(v) }),
+		).Draw(rt, "config")
 		delete(cfg, "name")
 		// Names made only of dots or slashes cannot be addressed over HTTP (the
 		// mux cleans them out of the path); kc.rest.name_invalid refuses them
@@ -545,4 +555,29 @@ func TestConfigRoundTripProperty(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestConfigRoundTripSecrets pins the contract the round-trip property leaves
+// out: under a secret-named key a plain value is shown as [hidden] (Connect
+// does the same for password-typed keys), a config-provider reference is
+// returned as sent, and a non-secret key is returned as sent. The first case
+// is the counterexample rapid found (#3612): "akey" is secret by name.
+func TestConfigRoundTripSecrets(t *testing.T) {
+	for _, tc := range []struct{ key, val, want string }{
+		{"akey", "A", hiddenValue},
+		{"database.password", "hunter2", hiddenValue},
+		{"database.password", "${file:/secrets/db:password}", "${file:/secrets/db:password}"},
+		{"akey", "", ""},
+		{"a.b", "A", "A"},
+	} {
+		t.Run(tc.key+"="+tc.val, func(t *testing.T) {
+			is := is.New(t)
+			s := newTestServer(t, "", &inmemory.DB{}, fakePipelines{})
+			r := &Record{Name: " ", Type: TypeSink, PipelineID: "kc-x", Config: map[string]string{tc.key: tc.val}}
+			is.NoErr(s.store.Put(context.Background(), r))
+			w := do(s.Handler(), "GET", "/connectors/"+url.PathEscape(" ")+"/config", nil)
+			is.Equal(w.Code, http.StatusOK)
+			is.Equal(decode[map[string]string](t, w)[tc.key], tc.want)
+		})
+	}
 }
