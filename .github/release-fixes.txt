@@ -5,6 +5,7 @@
 #   note    = short description (used by release_notes_check.py to name the fix)
 # Verified against .github/scripts/release_fixes.py (make release-check).
 #
-# v0.22.1: durable state commits (#3470, decision #3491).
-conduit | 6364bd5a | commit state durably by default and refuse non-durable stores
-github.com/conduitio/conduit-commons | 1d3e83ca | badger and SQLite commit durably by default
+# v0.22.2: deploy/apply fixes (decision 2026-12-05 to ship them in v0.22.2).
+conduit | f31a59f2 | keep pipelines created by deploy across restarts
+conduit | b02b2b50 | an update with no plugin kept "" and bricked the connector
+conduit | 55e701f8 | an unchanged file planned to delete and recreate every connector

@@ -17,7 +17,7 @@ removed, renamed (the old id is deleted, a new id created) or recreated because 
 The replacement starts with no position: it re-reads the source (duplicates) or, for a source that
 starts at the end without one (for example Kafka without `readFromBeginning`), skips records.
 
-A pipeline deployed by a CLI older than v0.23 stores connector ids with the pipeline prefix twice
+A pipeline deployed by a CLI older than v0.22.2 stores connector ids with the pipeline prefix twice
 (`<pipeline>:<pipeline>:<id>`). The planner treats that exact shape as the same connector as the
 file's `<id>` (same type and plugin) and keeps the stored id, so an unchanged file plans no
 changes and keeps its position. Only a plan that really removes, renames or retypes a source is
