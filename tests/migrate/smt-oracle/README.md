@@ -346,6 +346,12 @@ control. Two fallbacks, in order:
    rebuilds the `16` tag daily and drops the old digests; two pins in a row vanished within days
    (#3355). The oracle only needs `pgoutput`, which the official image has, so it moved there. Only
    Debezium Connect has no Docker Hub copy.
+
+   The mirrored image is a redistribution. The Connect image is built on a Red Hat UBI base and
+   bundles OpenJDK (GPLv2 with Classpath Exception) and other GPL-licensed layers; the source for
+   those comes from their upstream projects (Debezium: <https://github.com/debezium/debezium>, image
+   build files: <https://github.com/debezium/container-images>, OpenJDK: <https://openjdk.org/>),
+   and the mirror package description must link there when the package is made public.
 2. **Jars.** The SMT stage needs only jars. Fetch `org.apache.kafka:connect-api`,
    `connect-transforms`, `connect-json`, `connect-runtime`, `kafka-clients` and their dependencies
    at 4.2.0 (or take `libs/` from the `kafka_2.13-4.2.0.tgz` release archive), and the `debezium-*.jar`
