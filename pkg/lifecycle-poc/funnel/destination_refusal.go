@@ -18,6 +18,7 @@ import (
 	"context"
 
 	"github.com/conduitio/conduit-commons/opencdc"
+	"github.com/conduitio/conduit/pkg/connector"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/plugin"
@@ -34,6 +35,10 @@ type wideIntegerRefuser interface {
 	// once RefusesWideIntegers is true.
 	RefuseRecord(rec opencdc.Record) error
 }
+
+// The production destination must satisfy the interface: if a method were
+// renamed, the per-record route would silently turn back into a fatal halt.
+var _ wideIntegerRefuser = (*connector.Destination)(nil)
 
 // errReplan is returned by write when the destination refused the chunk for the
 // first time. Nothing was sent. The caller re-plans the same records, and now

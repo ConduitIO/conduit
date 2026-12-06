@@ -207,6 +207,10 @@ func TestDestinationTask_IntegerRefusal_Ahead(t *testing.T) {
 	is.True(err == nil || isBuffered(err))
 	waitUntil(t, "the flush to be acked", func() bool { return len(dest.receivedPositions()) == 3 })
 	waitUntil(t, "the refused record to be marked", func() bool { return len(alog.snapshot()) > 0 })
+	// The refused chunk was registered as in flight before its Write was
+	// refused; the rollback must take it out again, or the task counts records
+	// that will never be acked.
+	waitUntil(t, "no record to be outstanding", func() bool { return task.unackedCount() == 0 })
 
 	is.Equal(asStrings(dest.receivedPositions()), refusalPositions(recs[0], recs[1], recs[3]))
 	is.Equal(batch.recordStatuses[2].Flag, RecordFlagNack)

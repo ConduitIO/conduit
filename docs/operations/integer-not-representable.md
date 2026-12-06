@@ -43,6 +43,9 @@ Pick one:
   the string into its integer type exactly. MySQL does not.
 - Upgrade the destination connector to a build with protocol v3.
 
+A DLQ connector on protocol v1 or v2 refuses the same record, so a record routed to it fails that write and
+the pipeline degrades; use a DLQ on protocol v3 or the built-in log DLQ.
+
 Then restart a degraded pipeline. Without a DLQ it resumes from the last stored position and reads
 the refused record again; nothing was lost. Records already in the DLQ stay there and must be
 replayed from it, because the source position moved past them.

@@ -343,7 +343,11 @@ func (t *DestinationTask) writeAhead(ctx context.Context, pending []pendingBatch
 			t.ackMu.Lock()
 			f.sentPos = f.sentPos[:len(f.sentPos)-n]
 			f.sentIdx = f.sentIdx[:len(f.sentIdx)-n]
-			t.unacked -= n
+			// Invariant 3 (#3668): without this the refused chunk counts as
+			// outstanding for the life of the task, and awaitCredit would raise
+			// the withheld-acks stall error with nothing in flight.
+			// guard: funnel-destination-integer-refusal-unacked-rollback tests=^TestDestinationTask_IntegerRefusal_Ahead$
+			t.unacked = t.unacked - n
 			t.inWrite = 0
 			t.ackMu.Unlock()
 			notify(t.ackWork)

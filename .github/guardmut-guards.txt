@@ -94,6 +94,7 @@ funnel-ack-rejects-empty-position
 funnel-destination-integer-refusal-nacked
 funnel-destination-integer-refusal-nacked-ahead
 funnel-destination-integer-refusal-nacked-batch
+funnel-destination-integer-refusal-unacked-rollback
 funnel-dlq-closed-by-last-worker
 funnel-dlq-writes-serialised
 funnel-drain-ctx-aware-shared-lock
