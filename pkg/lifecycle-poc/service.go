@@ -2002,7 +2002,11 @@ func (s *Service) runPipeline(rp *runnablePipeline) error {
 				_ = opened[j].Close(context.Background())
 			}
 			_ = rp.sink.Close(context.Background())
-			_ = rp.dlq.Close(context.Background())
+			// Invariant 3/7 (#3515): release the run's DLQ hold on a failed
+			// start, or the DLQ connector and its plugin leak once per attempt.
+			var dlqErr error
+			// guard: lifecycle-poc-dlq-released-on-open-rollback tests=^TestStart_WorkerOpenFailure_ReleasesDLQ$
+			rp.releaseDLQ(context.Background(), &dlqErr)
 			return cerrors.Errorf("failed to open worker for source %s: %w", rp.sourceIDs[i], err)
 		}
 		opened = append(opened, w)

@@ -43,6 +43,11 @@ import (
 // and closed by the last Close, so it outlives every worker that can still nack
 // into it. Nack and Ack are safe for concurrent use; which source a nacked
 // record is acked to stays the calling Worker's business (Worker.Nack).
+//
+// Operator note: a record nacked after its source was torn down (the shared
+// sink's last flush on stop) is written to the DLQ but its source ack is
+// rejected, so it replays on restart and can appear in the DLQ twice. DLQ
+// entries are at-least-once, never lost.
 type DLQ struct {
 	task *DestinationTask
 

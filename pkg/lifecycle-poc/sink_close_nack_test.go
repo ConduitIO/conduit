@@ -24,6 +24,7 @@ import (
 	"github.com/conduitio/conduit-commons/opencdc"
 	"github.com/conduitio/conduit-connector-protocol/pconnector"
 	"github.com/conduitio/conduit/pkg/connector"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/pipeline"
 	pmock "github.com/conduitio/conduit/pkg/plugin/connector/mock"
@@ -128,4 +129,55 @@ func TestStop_DLQClosedAfterSharedSink(t *testing.T) {
 
 	is.Equal(pl.GetStatus(), pipeline.StatusUserStopped)
 	is.Equal(order.get(), []string{"destination", "dlq"}) // the DLQ outlives the sink
+}
+
+// TestStart_WorkerOpenFailure_ReleasesDLQ (#3515): the run holds the DLQ from
+// before its workers open. A source that fails Open must not leave that hold
+// behind: the DLQ connector is torn down exactly once.
+func TestStart_WorkerOpenFailure_ReleasesDLQ(t *testing.T) {
+	is := is.New(t)
+	ctx, killAll := context.WithCancel(context.Background())
+	defer killAll()
+	logger := log.New(zerolog.Nop())
+	db := &inmemory.DB{}
+	persister := connector.NewPersister(logger, db, time.Second, 3)
+	defer stopAndWaitPersister(t, killAll, persister)
+
+	ps := pipeline.NewService(logger, db)
+	pl, err := ps.Create(ctx, uuid.NewString(), pipeline.Config{Name: "open-fails"}, pipeline.ProvisionTypeAPI)
+	is.NoErr(err)
+	ctrl := gomock.NewController(t)
+
+	srcPlugin := pmock.NewSourcePlugin(ctrl)
+	srcPlugin.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.SourceConfigureResponse{}, nil).AnyTimes()
+	srcPlugin.EXPECT().Open(gomock.Any(), gomock.Any()).Return(pconnector.SourceOpenResponse{}, cerrors.New("open refused")).AnyTimes()
+	srcPlugin.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.SourceTeardownResponse{}, nil).AnyTimes()
+	source := dummySource(persister)
+	srcDispenser := pmock.NewDispenser(ctrl)
+	srcDispenser.EXPECT().DispenseSource().Return(srcPlugin, nil)
+
+	order := &teardownOrder{}
+	dest, destDispenser := teardownRecordingDestination(ctrl, persister, "destination", nil, order)
+	dlq, dlqDispenser := teardownRecordingDestination(ctrl, persister, "dlq", nil, order)
+	pl.DLQ.Plugin = dlq.Plugin
+	pl.DLQ.WindowSize = 10
+	pl.DLQ.WindowNackThreshold = 10
+
+	_, err = ps.AddConnector(ctx, pl.ID, source.ID)
+	is.NoErr(err)
+	_, err = ps.AddConnector(ctx, pl.ID, dest.ID)
+	is.NoErr(err)
+
+	ls := NewService(logger, testErrRecoveryCfg(),
+		testConnectorService{source.ID: source, dest.ID: dest, testDLQID: dlq},
+		testProcessorService{},
+		testConnectorPluginService{
+			source.Plugin: srcDispenser,
+			dest.Plugin:   destDispenser,
+			dlq.Plugin:    dlqDispenser,
+		},
+		ps, false)
+
+	is.True(ls.Start(ctx, pl.ID) != nil)                  // the source refused to open
+	is.Equal(order.get(), []string{"destination", "dlq"}) // the DLQ is torn down once, after the sink
 }
