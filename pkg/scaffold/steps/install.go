@@ -15,12 +15,14 @@
 package steps
 
 import (
+	"bytes"
 	"context"
 	"os/exec"
 	"strings"
 
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/scaffold/template"
+	"golang.org/x/mod/semver"
 )
 
 // generatorTool maps a template.Kind to the Go import path of the binary its
@@ -58,9 +60,9 @@ func InstallTool(ctx context.Context, dir string, kind template.Kind) error {
 	if err != nil {
 		return cerrors.Errorf("steps: resolving pinned version of %s from tools/go.mod: %w", pkg, err)
 	}
-	version = strings.TrimSpace(version)
-	if version == "" {
-		return cerrors.Errorf("steps: tools/go.mod does not pin a version for %s", pkg)
+	version, err = parseModuleVersion(version)
+	if err != nil {
+		return cerrors.Errorf("steps: tools/go.mod does not pin a usable version for %s: %w", pkg, err)
 	}
 
 	if _, err := runGo(ctx, dir, "install", pkg+"@"+version); err != nil {
@@ -77,9 +79,33 @@ func InstallTool(ctx context.Context, dir string, kind template.Kind) error {
 func runGo(ctx context.Context, dir string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "go", args...)
 	cmd.Dir = dir
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return string(out), cerrors.Errorf("go %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+	// Stdout only is the result. go prints progress ("go: downloading ...")
+	// on stderr on a cold module cache, and folding that into the result
+	// corrupted the version InstallTool reads back. stderr is kept for the
+	// error message.
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = strings.TrimSpace(stdout.String())
+		}
+		return stdout.String(), cerrors.Errorf("go %s: %w: %s", strings.Join(args, " "), err, msg)
 	}
-	return string(out), nil
+	return stdout.String(), nil
+}
+
+// parseModuleVersion reads the output of `go list -f {{.Module.Version}}`: one
+// line holding a semantic version. Anything else (extra lines, a progress
+// message, an empty result) is an error rather than a version to guess at.
+func parseModuleVersion(out string) (string, error) {
+	v := strings.TrimSpace(out)
+	if v == "" {
+		return "", cerrors.New("empty version")
+	}
+	if strings.ContainsAny(v, "\r\n \t") || !semver.IsValid(v) {
+		return "", cerrors.Errorf("unexpected version output %q", out)
+	}
+	return v, nil
 }
