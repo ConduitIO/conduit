@@ -82,8 +82,8 @@ We have 3 test suites:
 
 A guard is an `if` statement, a call statement or a plain `=` assignment (never `:=`) that stops a
 data-path invariant from being violated: a refusal to start, an ack check, a wait that keeps shutdown
-from returning early. A test suite that stays green when the guard is deleted does not protect it, so guards are marked and
-checked mechanically.
+from returning early. A test suite that stays green when the guard is deleted does not protect it, so
+guards are marked and checked mechanically.
 
 Put `// guard: <name> tests=<regexp>` on the line directly above the statement (or trailing it). `tests=` is
 required: it restricts `go test -run` and names the test(s) that must fail when the guard is removed. A kill
