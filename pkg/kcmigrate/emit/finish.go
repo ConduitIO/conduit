@@ -300,24 +300,26 @@ func dsnQuote(v string) (string, error) {
 // dsnSpecial is every character that makes a keyword/value value need quotes.
 const dsnSpecial = " \t\n\r\v\f'\\="
 
-// defaultSetting writes value to setting name of side unless a key or the
-// worker set it: the upstream connector's own default, where Conduit's
-// differs (MirrorMaker reads a partition with no stored offset from the
-// beginning; the Kafka source starts at the end).
+// defaultSetting writes value to setting name of side unless a key, the
+// worker or a blocked key owns it: the upstream connector's own default,
+// where Conduit's differs (MirrorMaker reads a partition with no stored
+// offset from the beginning; the Kafka source starts at the end).
+//
+// The default is written at the lowest layer, through Plan.Set, which refuses
+// when any layer owns the setting, a blocked key's claim included. A blocked
+// key leaves its setting unset (claimAll), so "unset" cannot tell a setting
+// nobody wrote from one a blocked key owns; the layer check can (#3239).
+// Invariant 3: a blocked key's start position is never replaced by a default
+// the key says is unknown, which --accept-gaps would otherwise start.
 func defaultSetting(p *Plan, a rules.Action) ([]kcmigrate.Note, error) {
 	side, name, value := a.Args["side"], a.Args["name"], a.Args["value"]
 	if name == "" || value == "" {
 		return nil, cerrors.Errorf(FinishDefault + " needs a name and a value")
 	}
-	idx, err := p.sides(side)
-	if err != nil {
+	if _, err := p.sides(side); err != nil {
 		return nil, cerrors.Errorf(FinishDefault+": %w", err)
 	}
-	for _, i := range idx {
-		if _, ok := p.connectors[i].Settings[name]; ok {
-			return nil, nil
-		}
-	}
+	p.origin, p.layer = OriginConnector, LayerFallback
 	if _, _, err := p.Set(side, name, Literal(value), "(default "+side+" "+name+")"); err != nil {
 		return nil, cerrors.Errorf(FinishDefault+": %w", err)
 	}

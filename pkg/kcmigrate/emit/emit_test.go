@@ -151,6 +151,61 @@ func TestPlan_Layers(t *testing.T) {
 	is.True(strings.Contains(string(y), "saslMechanism: SCRAM-SHA-512"))
 }
 
+// Addresses #3239. The default-setting finisher fills a default only when no
+// layer owns the setting. A blocked key claims its setting and leaves it
+// unset, and the finisher used to read "unset" as "free", writing the default
+// at the connector layer over a claim of any lower layer. A claim at any
+// layer, the worker's included, must keep the default out; a free setting
+// still gets it.
+func TestFinish_DefaultSettingRespectsClaims(t *testing.T) {
+	newPlan := func(t *testing.T) *Plan {
+		t.Helper()
+		p, err := NewPlan("p", rules.ScopeSource, []rules.Emit{{Plugin: "builtin:kafka", Role: "source"}, {Plugin: "builtin:kafka", Role: "destination"}}, NewEnvNames())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	finish := rules.Action{Kind: FinishDefault, Args: map[string]string{"side": SideSource, "name": "readFromBeginning", "value": "true"}}
+	for _, tt := range []struct {
+		name   string
+		origin string
+		layer  int
+		claim  bool
+		write  string // a key writing the setting, if any
+		want   string // "" means unset
+	}{
+		{"free setting gets the default", OriginConnector, LayerConnector, false, "", "true"},
+		{"worker-layer claim keeps it out", OriginWorker, LayerWorker, true, "", ""},
+		{"connector-layer claim keeps it out", OriginConnector, LayerConnector, true, "", ""},
+		{"a written value is kept", OriginConnector, LayerConnector, false, "false", "false"},
+		{"a lower written value is kept", OriginWorker, LayerWorker, false, "false", "false"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			p := newPlan(t)
+			p.origin, p.layer = tt.origin, tt.layer
+			switch {
+			case tt.claim:
+				p.claim(SideSource, "readFromBeginning", "consumer.auto.offset.reset")
+			case tt.write != "":
+				if _, _, err := p.Set(SideSource, "readFromBeginning", Literal(tt.write), "consumer.auto.offset.reset"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := Finish(p, []rules.Action{finish}); err != nil {
+				t.Fatal(err)
+			}
+			got, ok := p.connectors[0].Settings["readFromBeginning"]
+			if tt.want == "" && ok {
+				t.Fatalf("readFromBeginning = %q under a blocked claim, want it unset", got)
+			}
+			if tt.want != "" && got != tt.want {
+				t.Fatalf("readFromBeginning = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestFinish_MM2Topic(t *testing.T) {
 	cases := []struct {
 		name string
