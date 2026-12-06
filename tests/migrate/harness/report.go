@@ -20,6 +20,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/conduitio/yaml/v3"
@@ -537,6 +538,7 @@ func checkPipelines(rep Report, files map[string][]byte, m Manifest) ([]string, 
 			plugins = append(plugins, c.Plugin)
 			p = append(p, checkPostgresTables(con.Name, c.Plugin, c.Type, c.Settings["tables"])...)
 		}
+		p = append(p, checkConfigPaths(con, b)...)
 	}
 	n := 0
 	for name := range files {
@@ -551,6 +553,55 @@ func checkPipelines(rep Report, files map[string][]byte, m Manifest) ([]string, 
 		p = append(p, fmt.Sprintf("%d pipeline files written, want %d", n, *m.Expect.Pipelines))
 	}
 	return plugins, p
+}
+
+// checkConfigPaths requires the target.configPath of every translated entry
+// to resolve, as a JSON pointer, in the connector's pipeline file decoded to a
+// generic tree. An entry translated as a no-op has no target and is skipped.
+func checkConfigPaths(con ReportConnector, pipeline []byte) []string {
+	var tree any
+	if err := yaml.NewDecoder(bytes.NewReader(pipeline)).Decode(&tree); err != nil {
+		return []string{fmt.Sprintf("%s: %s is not YAML: %v", con.Name, con.Pipeline, err)}
+	}
+	var p []string
+	for _, e := range con.Entries {
+		if e.Status != StatusTranslated || e.Target == nil || e.Target.ConfigPath == "" {
+			continue
+		}
+		if !resolvePointer(tree, e.Target.ConfigPath) {
+			p = append(p, fmt.Sprintf("%s: entry %q: target.configPath %s does not resolve in %s", con.Name, e.Key, e.Target.ConfigPath, con.Pipeline))
+		}
+	}
+	return p
+}
+
+// resolvePointer reports whether the RFC 6901 JSON pointer ptr names a value
+// in tree, a decoded YAML document.
+func resolvePointer(tree any, ptr string) bool {
+	if !strings.HasPrefix(ptr, "/") {
+		return false
+	}
+	node := tree
+	for _, tok := range strings.Split(ptr[1:], "/") {
+		tok = strings.ReplaceAll(strings.ReplaceAll(tok, "~1", "/"), "~0", "~")
+		switch n := node.(type) {
+		case map[string]any:
+			v, ok := n[tok]
+			if !ok {
+				return false
+			}
+			node = v
+		case []any:
+			i, err := strconv.Atoi(tok)
+			if err != nil || strconv.Itoa(i) != tok || i < 0 || i >= len(n) {
+				return false
+			}
+			node = n[i]
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // pluginPostgres is the built-in Postgres connector's plugin name.
