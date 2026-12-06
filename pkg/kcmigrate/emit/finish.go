@@ -24,6 +24,7 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/kcmigrate"
 	"github.com/conduitio/conduit/pkg/kcmigrate/rules"
+	"golang.org/x/mod/semver"
 )
 
 // Finisher is a class-level action run once per pipeline after every key
@@ -51,6 +52,12 @@ const (
 	// auto.offset.reset=earliest (Worker.baseConsumerConfigs). Takes no
 	// arguments.
 	FinishSinkConsumer = "sink-consumer-defaults"
+	// FinishKafkaMirror writes the Kafka mirror settings of a Kafka-to-Kafka
+	// pipeline (emitMirrorMetadata on the source, mirror on the destination) when
+	// the destination plugin carries the protections that make them safe to
+	// write, and otherwise says that partition, headers and timestamp are not
+	// preserved. Takes no arguments.
+	FinishKafkaMirror = "kafka-mirror"
 	// FinishPGURL names the finisher that assembles the Postgres connection
 	// URL from the parts the pg-url kind recorded (host, port, user,
 	// password, dbname and the ssl* parts), into the source's url setting.
@@ -58,15 +65,16 @@ const (
 )
 
 var finishers = map[string]Finisher{
-	FinishMM2Topic:   mm2Topic,
-	FinishDefault:    defaultSetting,
-	FinishMM2Offsets: mm2Offsets,
-	FinishRequireKey: requireKey,
-	FinishPGURL:      pgURL,
-	FinishMySQL:      mysqlPipeline,
-	FinishJDBCSink:   sinkPipeline,
-	FinishESSink:     esSink,
-	FinishJDBCSource: jdbcSourcePipeline,
+	FinishKafkaMirror: kafkaMirror,
+	FinishMM2Topic:    mm2Topic,
+	FinishDefault:     defaultSetting,
+	FinishMM2Offsets:  mm2Offsets,
+	FinishRequireKey:  requireKey,
+	FinishPGURL:       pgURL,
+	FinishMySQL:       mysqlPipeline,
+	FinishJDBCSink:    sinkPipeline,
+	FinishESSink:      esSink,
+	FinishJDBCSource:  jdbcSourcePipeline,
 
 	FinishSinkConsumer: sinkConsumerDefaults,
 }
@@ -489,6 +497,134 @@ func RequireSettings(p *Plan, required Required) []kcmigrate.Note {
 		}
 	}
 	return notes
+}
+
+// SetDeclares gives the plan what the plugins' specifications declare. Nil
+// means nothing is known, which finishers treat as "not declared".
+func (p *Plan) SetDeclares(d Declares) { p.declares = d }
+
+// Binary describes the Conduit binary that runs the migration.
+type Binary struct {
+	// ConduitVersion is the version of that binary.
+	ConduitVersion string
+	// ConnectorVersion returns the version of a built-in connector compiled into
+	// it, or "" when it is not known (a standalone plugin, an unknown name). Nil
+	// means nothing is known.
+	ConnectorVersion func(plugin string) string
+}
+
+// SetBinary tells the plan which binary runs the migration.
+func (p *Plan) SetBinary(b Binary) { p.binary = b }
+
+// Declares reports whether a plugin's source or destination declares a setting,
+// from its specification.
+type Declares func(plugin, role, name string) bool
+
+// Settings of the builtin:kafka connector the kafka-mirror finisher writes or
+// reads. A test resolves them against the plugin's specification.
+const (
+	settingEmitMirrorMetadata = "emitMirrorMetadata"
+	settingMirror             = "mirror"
+	// settingRecoveryBound is the reserved setting Conduit fills with its
+	// effective pipelines.error-recovery.max-same-record-retries. A destination
+	// that declares it refuses mirror mode unless the value is 1 or more, so
+	// declaring it is how a connector says that it carries both fail-closed
+	// refusals the design requires (KAFKA_TOPIC_CONFIG_UNREADABLE and
+	// KAFKA_MIRROR_RECOVERY_UNBOUNDED). It is the capability the finisher checks.
+	settingRecoveryBound = "conduit.pipeline.maxSameRecordRetries"
+)
+
+// MinKafkaMirrorConnectorVersion is the first conduit-connector-kafka release
+// that carries every mirror protection: the fail-closed refusals, the size
+// checks, the refresh failure budget, the bounded enqueue and the recreated-topic
+// detection. It equals .github/kafka-mirror-min-version.txt, which the release
+// gate reads; a test keeps the two in step. Raise both in the PR that raises the
+// connector pin.
+const MinKafkaMirrorConnectorVersion = "v0.19.0"
+
+// AtLeastMirrorFloor reports whether v is a valid semantic version at or above
+// MinKafkaMirrorConnectorVersion. A pre-release or pseudo-version of an earlier
+// line sorts below it, so a development build of the connector writes nothing.
+func AtLeastMirrorFloor(v string) bool {
+	return semver.IsValid(v) && semver.Compare(v, MinKafkaMirrorConnectorVersion) >= 0
+}
+
+// KafkaMirrorSettings lists the builtin:kafka settings the kafka-mirror
+// finisher writes, by side.
+func KafkaMirrorSettings() map[string][]string {
+	return map[string][]string{SideSource: {settingEmitMirrorMetadata}, SideDestination: {settingMirror}}
+}
+
+// kafkaMirror writes the Kafka mirror settings, or says why it does not.
+//
+// A MirrorMaker flow preserves partition, headers and timestamp, so a pipeline
+// that does not is a different flow (kc.output_shape_differs, blocking). The
+// connector can preserve them since v0.14.0, but mirror mode of the releases
+// before the fail-closed refusals loses or duplicates records silently when a
+// destination topic's retention is shorter than a record's age or recovery is
+// unbounded. So the settings are written only when the Kafka destination of
+// this binary declares the reserved recovery-bound setting, which only a release
+// with both refusals does. Otherwise the output is what it always was.
+func kafkaMirror(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
+	src, dst := p.connector(SideSource), p.connector(SideDestination)
+	capable := p.declares != nil &&
+		p.declares(dst.Plugin, SideDestination, settingRecoveryBound) &&
+		p.declares(dst.Plugin, SideDestination, settingMirror) &&
+		p.declares(src.Plugin, SideSource, settingEmitMirrorMetadata)
+	var srcVer, dstVer string
+	if capable && p.binary.ConnectorVersion != nil {
+		srcVer, dstVer = p.binary.ConnectorVersion(src.Plugin), p.binary.ConnectorVersion(dst.Plugin)
+	}
+	// Fail closed: the settings are written only together with a pin to the
+	// connector version this binary proved to carry the protections. A binary that
+	// cannot name that version cannot make the pin, so it writes no mirror settings.
+	//
+	// Invariant 3: declaring the reserved key is necessary but not enough. The key
+	// arrived with the first of the stacked connector PRs, so a release cut between
+	// that merge and the last of them would declare it and still lack the size
+	// checks, the refresh failure budget, the bounded enqueue and the recreated-topic
+	// detection. The compiled connector must also be at or above the first release
+	// that carries the whole stack, and an unparseable or pre-release version is
+	// below it.
+	capable = capable && srcVer != "" && dstVer != "" &&
+		AtLeastMirrorFloor(srcVer) && AtLeastMirrorFloor(dstVer)
+	if !capable {
+		return []kcmigrate.Note{{
+			// The rule name the class note carried, so that reports, corpus expectations and goldens
+			// are unchanged while the connector has no mirror protections.
+			Code: kcmigrate.CodeOutputShapeDiffers.Reason(), Blocking: true, Rule: "mirror-source/notes/kc.output_shape_differs",
+			Reason: "Records keep their key, value and topic name (per the replication policy), but not their partition, headers or timestamp. This version does not write the Kafka mirror settings; the destination partitions by key and stamps the time of writing.",
+			Fix:    "Keep this flow on MirrorMaker if consumers rely on partition numbers, headers or record timestamps, or accept the difference with --accept-gaps.",
+		}}, nil
+	}
+	if _, _, err := p.Set(SideSource, settingEmitMirrorMetadata, Literal(tlsOn), "(kafka mirror "+SideSource+")"); err != nil {
+		return nil, cerrors.Errorf(FinishKafkaMirror+": %w", err)
+	}
+	if _, _, err := p.Set(SideDestination, settingMirror, Literal(tlsOn), "(kafka mirror "+SideDestination+")"); err != nil {
+		return nil, cerrors.Errorf(FinishKafkaMirror+": %w", err)
+	}
+	// Invariant 3: the file may be loaded into a Conduit other than the one that ran
+	// this migration. An older built-in Kafka connector (v0.14 to v0.18.0) declares
+	// "mirror" and would run it without the fail-closed refusals, so the plugin
+	// reference is pinned to the version proved here. Conduit resolves a builtin
+	// reference by exact version, so any other bundled version refuses the file
+	// with plugin-not-found instead of substituting its own.
+	src.pin, dst.pin = srcVer, dstVer
+	return []kcmigrate.Note{{
+		Code: kcmigrate.CodeMirrorRequirements.Reason(), Blocking: false, Rule: FinishKafkaMirror,
+		Reason: "The pipeline writes the Kafka mirror settings (emitMirrorMetadata on the source, mirror on the destination), so records keep their partition, headers and timestamp. Mirror mode has requirements that no Kafka Connect key can carry: " +
+			"(1) the destination topic must already exist with at least as many partitions as the source (it is never created); " +
+			"(2) Conduit's own configuration pipelines.error-recovery.max-same-record-retries must be 1 or more, or the destination refuses to open (KAFKA_MIRROR_RECOVERY_UNBOUNDED); " +
+			"(3) the destination topic's retention.ms must exceed the age of the records you copy, its message.timestamp.type must be CreateTime, and the connector must be allowed to describe its configuration, or records are refused (KAFKA_TIMESTAMP_OLDER_THAN_RETENTION, KAFKA_TIMESTAMP_TYPE_LOG_APPEND, KAFKA_TOPIC_CONFIG_UNREADABLE); " +
+			"(4) keep the default dead-letter queue (window-size 1, window-nack-threshold 0). " +
+			"The destination also does not sync topic configuration, ACLs or consumer offsets, as migrate already reports for MirrorMaker. " +
+			fmt.Sprintf("Minimum Conduit version: %s, the release this migration ran on, whose built-in Kafka connector is %s. "+
+				"Both plugin references are pinned to builtin:kafka@%s: a Conduit whose built-in Kafka connector is any other version refuses the file with a plugin-not-found error, "+
+				"because an older connector (v0.14 to v0.18.0) would run mirror mode without the protections. "+
+				"To run the file on a newer Conduit, run migrate again with that Conduit, or check that its built-in Kafka connector is %s or newer and change the version after @.",
+				p.binary.ConduitVersion, srcVer, srcVer, srcVer),
+		Fix: "Create the destination topic, set pipelines.error-recovery.max-same-record-retries (10 is a reasonable start) in Conduit's configuration, and check the destination topic's retention and timestamp type. See docs/operations/kafka-mirror.md in conduit-connector-kafka.",
+	}}, nil
 }
 
 var shellSafe = regexp.MustCompile(`^[A-Za-z0-9._/:=@+-]+$`)

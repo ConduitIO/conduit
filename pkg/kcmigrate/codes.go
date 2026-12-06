@@ -105,6 +105,12 @@ var (
 	// CodeOutputShapeDiffers: a connector-level note that records, objects or
 	// topics differ in shape or layout from the original connector's.
 	CodeOutputShapeDiffers = conduiterr.Register("kc.output_shape_differs", codes.InvalidArgument)
+	// CodeMirrorRequirements: a connector-level note, not blocking, that a
+	// Kafka-to-Kafka pipeline was written with the Kafka mirror settings and
+	// lists what mirror mode needs that no Kafka Connect key can carry (the
+	// destination topic, Conduit's recovery bound, the destination topic's
+	// retention and timestamp type).
+	CodeMirrorRequirements = conduiterr.Register("kc.mirror_requirements", codes.InvalidArgument)
 	// CodeDeliverySemanticsDiffer: a connector-level note that a Kafka
 	// Connect delivery guarantee is not reproduced, for example the S3 sink's
 	// deterministic object names, which give exactly-once object keys.
