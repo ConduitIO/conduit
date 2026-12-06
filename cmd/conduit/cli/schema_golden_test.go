@@ -28,7 +28,7 @@
 //     is the shared Result envelope (command/ok/summary/result/error —
 //     cmd/conduit/cecdysis/result.go), validated against the ONE committed
 //     schema at cmd/conduit/cecdysis/testdata/envelope.schema.json. Today:
-//     doctor, pipelines validate|lint|dry-run|repair|apply|deploy|init,
+//     doctor, version, config, pipelines validate|lint|dry-run|repair|apply|deploy|init,
 //     connectors audit|bundle|install|uninstall|new, processors new, init.
 //   - Family B ("client-result passthrough"):
 //     cecdysis.CommandWithExecuteWithClientResult. --json is the RAW result
@@ -95,7 +95,7 @@ var familyExceptions = map[string]string{
 // Family A nor Family B AND is not in familyExceptions. This is what
 // prevents a future command from hand-rolling --json output outside both
 // blessed decorators without anyone noticing, while never flagging a
-// genuinely --json-free, human-output-only command (version, run, mcp,
+// genuinely --json-free, human-output-only command (run, mcp,
 // docs, open — verified plain ecdysis.CommandWithExecute, no result
 // interfaces, no --json flag of their own) — classification is by interface
 // implementation, not by flag presence, so a command with no --json flag at

@@ -16,17 +16,29 @@ package config
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/conduitio/conduit/cmd/conduit/cecdysis"
+	"github.com/conduitio/conduit/cmd/conduit/internal/testutils"
 	runcmd "github.com/conduitio/conduit/cmd/conduit/root/run"
 	"github.com/conduitio/ecdysis"
+	json "github.com/goccy/go-json"
 	"github.com/matryer/is"
 )
+
+// newEcdysis builds commands with the decorator `conduit` wires for
+// cecdysis.CommandWithResult (cmd/conduit/cli.Run), which supplies --json and
+// the human rendering.
+func newEcdysis() *ecdysis.Ecdysis {
+	return ecdysis.New(ecdysis.WithDecorators(cecdysis.CommandWithResultDecorator{}))
+}
 
 func TestConfigWithFlags(t *testing.T) {
 	testCases := []struct {
@@ -203,7 +215,7 @@ func TestConfigWithFlags(t *testing.T) {
 			readFrom, writeTo, err := os.Pipe()
 			is.NoErr(err)
 
-			e := ecdysis.New()
+			e := newEcdysis()
 			cmd := e.MustBuildCobraCommand(&ConfigCommand{RunCmd: &runcmd.RunCommand{}})
 			cmd.SetArgs(tc.args)
 			cmd.SetOut(writeTo)
@@ -243,7 +255,7 @@ func TestConfigAmbientCredentialsFromEnv(t *testing.T) {
 
 	readFrom, writeTo, err := os.Pipe()
 	is.NoErr(err)
-	e := ecdysis.New()
+	e := newEcdysis()
 	cmd := e.MustBuildCobraCommand(&ConfigCommand{RunCmd: &runcmd.RunCommand{}})
 	cmd.SetArgs([]string{})
 	cmd.SetOut(writeTo)
@@ -282,7 +294,7 @@ func TestConfigRedactsAPIToken(t *testing.T) {
 
 			readFrom, writeTo, err := os.Pipe()
 			is.NoErr(err)
-			cmd := ecdysis.New().MustBuildCobraCommand(&ConfigCommand{RunCmd: &runcmd.RunCommand{}})
+			cmd := newEcdysis().MustBuildCobraCommand(&ConfigCommand{RunCmd: &runcmd.RunCommand{}})
 			cmd.SetArgs(args)
 			cmd.SetOut(writeTo)
 			cmd.SetErr(writeTo)
@@ -309,7 +321,7 @@ func TestConfigAllowUnsyncedCommitsFromFile(t *testing.T) {
 
 	readFrom, writeTo, err := os.Pipe()
 	is.NoErr(err)
-	e := ecdysis.New()
+	e := newEcdysis()
 	cmd := e.MustBuildCobraCommand(&ConfigCommand{RunCmd: &runcmd.RunCommand{}})
 	cmd.SetArgs([]string{"--config.path", path})
 	cmd.SetOut(writeTo)
@@ -332,7 +344,7 @@ func TestConfigPositionResetFromEnvAndFile(t *testing.T) {
 		is := is.New(t)
 		readFrom, writeTo, err := os.Pipe()
 		is.NoErr(err)
-		e := ecdysis.New()
+		e := newEcdysis()
 		cmd := e.MustBuildCobraCommand(&ConfigCommand{RunCmd: &runcmd.RunCommand{}})
 		cmd.SetArgs(args)
 		cmd.SetOut(writeTo)
@@ -358,4 +370,110 @@ func TestConfigPositionResetFromEnvAndFile(t *testing.T) {
 			t.Error("pipelines.allow-position-reset is not read from the config file")
 		}
 	})
+}
+
+// runConfig runs `conduit config` with args and returns its stdout.
+func runConfig(t *testing.T, args ...string) string {
+	t.Helper()
+	var out bytes.Buffer
+	cmd := newEcdysis().MustBuildCobraCommand(&ConfigCommand{RunCmd: &runcmd.RunCommand{}})
+	cmd.SetArgs(args)
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("conduit config %v: %v\n%s", args, err, out.String())
+	}
+	return out.String()
+}
+
+// TestConfigJSON: `conduit config --json` is accepted (CLAUDE.md: every command
+// supports --json; before this it failed with "unknown flag: --json") and emits
+// the shared envelope with the effective configuration under result.config.
+func TestConfigJSON(t *testing.T) {
+	is := is.New(t)
+
+	out := runConfig(t, "--json", "--db.type", "postgres", "--log.level", "debug", "--pipelines.error-recovery.max-retries", "7")
+	is.NoErr(testutils.ValidateEnvelope([]byte(out)))
+
+	var got struct {
+		Command string `json:"command"`
+		OK      bool   `json:"ok"`
+		Result  struct {
+			Config map[string]any `json:"config"`
+		} `json:"result"`
+	}
+	is.NoErr(json.Unmarshal([]byte(out), &got))
+	is.Equal(got.Command, "config")
+	is.True(got.OK)
+
+	c := got.Result.Config
+	is.Equal(c["db.type"], "postgres")
+	is.Equal(c["log.level"], "debug")
+	// Typed, not stringified: a script compares a bool to a bool and a number
+	// to a number.
+	is.Equal(c["api.enabled"], true)
+	is.Equal(c["pipelines.error-recovery.max-retries"], float64(7))
+	// A duration reads like the text output ("10m0s"), not as nanoseconds.
+	is.Equal(c["pipelines.error-recovery.max-delay"], "10m0s")
+}
+
+// TestConfigJSONMatchesText: every setting the text output prints is in the JSON
+// with the same value, so the two outputs cannot drift apart.
+func TestConfigJSONMatchesText(t *testing.T) {
+	is := is.New(t)
+
+	args := []string{"--connectors.ambient-credentials.allow-resources", "acme-ingest-prod"}
+	text := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSpace(runConfig(t, args...)), "\n") {
+		k, v, ok := strings.Cut(line, ": ")
+		is.True(ok)
+		text[k] = v
+	}
+
+	var got struct {
+		Result struct {
+			Config map[string]any `json:"config"`
+		} `json:"result"`
+	}
+	is.NoErr(json.Unmarshal([]byte(runConfig(t, append([]string{"--json"}, args...)...)), &got))
+
+	is.Equal(len(got.Result.Config), len(text))
+	for k, want := range text {
+		v, ok := got.Result.Config[k]
+		if !ok {
+			t.Errorf("--json output lacks %q", k)
+			continue
+		}
+		if list, isList := v.([]any); isList {
+			strs := make([]string, len(list))
+			for i, e := range list {
+				strs[i] = e.(string)
+			}
+			v = "[" + strings.Join(strs, " ") + "]"
+		}
+		if n, isNum := v.(float64); isNum {
+			v = strconv.FormatFloat(n, 'f', -1, 64)
+		}
+		is.Equal(fmt.Sprintf("%v", v), want)
+	}
+	// An unset list is [], as the text output prints it, not null.
+	is.Equal(got.Result.Config["connectors.ambient-credentials.allow-endpoints"], []any{})
+}
+
+// TestConfigJSONRedactsAPIToken: the API token is "[redacted]" in --json as in
+// the text output, however it was supplied.
+func TestConfigJSONRedactsAPIToken(t *testing.T) {
+	const secret = "0123456789abcdef-secret-token-value"
+	is := is.New(t)
+
+	out := runConfig(t, "--json", "--api.token", secret)
+	is.True(!strings.Contains(out, secret))
+
+	var got struct {
+		Result struct {
+			Config map[string]any `json:"config"`
+		} `json:"result"`
+	}
+	is.NoErr(json.Unmarshal([]byte(out), &got))
+	is.Equal(got.Result.Config["api.token"], "[redacted]")
 }
