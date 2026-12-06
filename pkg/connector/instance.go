@@ -67,6 +67,17 @@ type Instance struct {
 	// connector will trigger a connector lifecycle event.
 	LastActiveConfig Config
 
+	// dataMu guards the fields that change after the instance is published and
+	// that the API, export and the store read while a writer may be changing
+	// them: Plugin, Config, ProcessorIDs, State, UpdatedAt and
+	// LastActiveConfig. ID, Type, PipelineID, ProvisionedBy and CreatedAt never
+	// change. Writers go through mutate, readers through Snapshot (or
+	// Store.PrepareSet); see instance_data.go for the rules and the lock order.
+	// It is separate from the embedded RWMutex on purpose: that one is held
+	// across plugin calls (Open, Teardown), and an API read must not wait for
+	// them.
+	dataMu sync.RWMutex
+
 	logger    log.CtxLogger
 	persister *Persister
 	inspector *inspector.Inspector

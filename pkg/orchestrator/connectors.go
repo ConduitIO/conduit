@@ -33,7 +33,8 @@ import (
 type ConnectorOrchestrator base
 
 func (c *ConnectorOrchestrator) Inspect(ctx context.Context, id string) (*inspector.Session, error) {
-	conn, err := c.Get(ctx, id)
+	// The live instance, not Get's snapshot: only it has an inspector.
+	conn, err := c.connectors.Get(ctx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -150,6 +151,9 @@ func (c *ConnectorOrchestrator) Create(
 	}
 
 	r.Skip()
+	// The live instance stays in the service; the caller gets a copy (#3651).
+	// guard: orchestrator-connectors-create-snapshot tests=^TestAPIReads_ReturnSnapshots$
+	conn = conn.Snapshot()
 	return conn, nil
 }
 
@@ -163,12 +167,29 @@ func (c *ConnectorOrchestrator) refuseConnectorAdd(pl *pipeline.Instance) error 
 	return nil
 }
 
+// List returns a snapshot of every connector, keyed by ID (#3651). The API
+// reads the result field by field while writes on any pipeline change the live
+// instances, so it must not hold them: see connector.Instance.Snapshot.
 func (c *ConnectorOrchestrator) List(ctx context.Context) map[string]*connector.Instance {
-	return c.connectors.List(ctx)
+	live := c.connectors.List(ctx)
+	out := make(map[string]*connector.Instance, len(live))
+	for id, conn := range live {
+		// guard: orchestrator-connectors-list-snapshot tests=^TestAPIReads_ReturnSnapshots$
+		conn = conn.Snapshot()
+		out[id] = conn
+	}
+	return out
 }
 
+// Get returns a snapshot of the connector (#3651), see List.
 func (c *ConnectorOrchestrator) Get(ctx context.Context, id string) (*connector.Instance, error) {
-	return c.connectors.Get(ctx, id)
+	conn, err := c.connectors.Get(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	// guard: orchestrator-connectors-get-snapshot tests=^TestAPIReads_ReturnSnapshots$
+	conn = conn.Snapshot()
+	return conn, nil
 }
 
 func (c *ConnectorOrchestrator) Delete(ctx context.Context, id string) error {
@@ -211,7 +232,7 @@ func (c *ConnectorOrchestrator) Delete(ctx context.Context, id string) error {
 		// sentinel wrapped, ConduitError adds the code.
 		return immutableProvisionedByConfigErr(fmt.Sprintf("connector %q cannot be deleted", conn.ID))
 	}
-	if len(conn.ProcessorIDs) != 0 {
+	if len(conn.Snapshot().ProcessorIDs) != 0 {
 		// Invariant: errors.Is(err, ErrConnectorHasProcessorsAttached) still holds —
 		// sentinel wrapped, ConduitError adds the code.
 		err := conduiterr.Wrap(CodeConnectorHasProcessorsAttached, ErrConnectorHasProcessorsAttached.Error(), ErrConnectorHasProcessorsAttached)
@@ -357,7 +378,8 @@ func (c *ConnectorOrchestrator) Update(ctx context.Context, id string, plugin st
 		return nil, err
 	}
 
-	oldPlugin, oldConfig, oldUpdatedAt := conn.Plugin, conn.Config, conn.UpdatedAt
+	old := conn.Snapshot()
+	oldPlugin, oldConfig, oldUpdatedAt := old.Plugin, old.Config, old.UpdatedAt
 	conn, err = c.connectors.Update(ctx, id, preparedPlugin, config)
 	if err != nil {
 		return nil, err
@@ -378,13 +400,18 @@ func (c *ConnectorOrchestrator) Update(ctx context.Context, id string, plugin st
 		return nil, commitFailedErr(err)
 	}
 	r.Skip()
+	// guard: orchestrator-connectors-update-snapshot tests=^TestAPIReads_ReturnSnapshots$
+	conn = conn.Snapshot()
 	return conn, nil
 }
 
 // prepareConnectorUpdate derives what an update of conn stores from what the
 // request names and what is stored: an omitted plugin keeps the stored one,
 // and a "***" setting keeps the stored value.
-func prepareConnectorUpdate(conn *connector.Instance, plugin string, settings map[string]string) (string, map[string]string, error) {
+func prepareConnectorUpdate(live *connector.Instance, plugin string, settings map[string]string) (string, map[string]string, error) {
+	// A snapshot: the first call runs before the write lock, so another write
+	// to this connector may be changing it (#3651).
+	conn := live.Snapshot()
 	// An omitted plugin keeps the stored one. Without this, a request that
 	// leaves "plugin" out stored an empty plugin, and the connector could be
 	// neither started nor updated again.

@@ -148,6 +148,11 @@ func (s *Service) hasStoredPosition(ctx context.Context, connectorID string) boo
 		// cannot tell, so say it drops.
 		return !cerrors.Is(err, connector.ErrInstanceNotFound)
 	}
+	// A running source's Ack replaces State on the live instance, and this read
+	// decides whether a plan drops a position (invariants 2 and 3), so it reads
+	// a snapshot, never the live field (#3651).
+	// guard: provisioning-position-snapshot tests=^TestHasStoredPosition_ReadsSnapshot$ env=GOFLAGS=-race
+	inst = inst.Snapshot()
 	switch st := inst.State.(type) {
 	case nil:
 		return false

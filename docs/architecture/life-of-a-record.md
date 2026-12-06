@@ -235,11 +235,12 @@ the next check. The shared sink is closed once, after every worker has exited
 (`Sink.Close`, invariant 1 and 3), because closing it earlier would tear down a destination a sibling is
 still writing to. The process-exit stop is `Service.Shutdown` (`pkg/lifecycle-poc/shutdown.go`), which does not wait
 for that graceful stop to succeed: it arms a forced stop first, because `Worker.Stop` parks behind a destination that
-never acks. The budget is 30 s (`exitTimeout`); the forced stop fires 25 s after the signal, everything Shutdown
-started is joined before it returns, and a stop that was forced returns `lifecycle_v2.shutdown_forced`, so
-`conduit run` exits 1. A forced stop acks nothing; what was unacked replays (invariants 1, 3 and 7; #3482, #3628,
-runbook [Forced stop at shutdown](../operations/shutdown-forced.md)). On the classic engine the runtime calls
-`StopAll` and `Service.Wait(exitTimeout)` (`registerCleanupV1`), which only bounds how long the process waits.
+never acks. The budget is `shutdown.timeout` (default 30 s); the forced stop fires at five sixths of it (25 s by
+default), everything Shutdown started is joined before it returns, and a stop that was forced returns
+`lifecycle_v2.shutdown_forced`, so `conduit run` exits 1. A forced stop acks nothing; what was unacked replays
+(invariants 1, 3 and 7; #3482, #3628, runbook [Forced stop at shutdown](../operations/shutdown-forced.md)). On the
+classic engine the runtime calls `StopAll` and `Service.Wait` inside the same `shutdown.timeout` budget
+(`registerCleanupV1`), which only bounds how long the process waits.
 
 ## What happens on a processor error
 
