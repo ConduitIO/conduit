@@ -23,6 +23,7 @@ import (
 
 	"github.com/conduitio/conduit-commons/opencdc"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/internal/enginetest"
 	"github.com/conduitio/conduit/pkg/internal/enginetest/engines"
 	"github.com/matryer/is"
@@ -486,35 +487,81 @@ func TestInvariant7_StopWhileSourceReadIsStalled(t *testing.T) {
 // Not a data-integrity invariant but a liveness one the kit exposed: an SDK
 // destination that batches (size 100, no flush delay) behind one-record reads.
 // The SDK holds the partial batch until it fills, a timer fires, or the
-// destination is stopped. v1 keeps writing, so the batch fills. arch-v2 waits
-// for the first write's ack before sending the next write, so the ack never
-// comes and the pipeline makes no progress. Nothing is lost (invariants 1 to 3
-// hold, nothing is acked) but nothing is delivered either.
+// destination is stopped. v1 keeps writing, so the batch fills. arch-v2 used to
+// wait for the first write's ack before sending the next write, so the ack never
+// came and the pipeline made no progress. Nothing was lost (invariants 1 to 3
+// held, nothing was acked) but nothing was delivered either.
 //
-// arch-v2 refuses this configuration at start (#2979) and #2990 tracks the
-// non-SDK destinations the refusal cannot see. The v2 case stays skipped until
-// the single-engine work (#2971) removes the stall; the skip is the pin, and
-// the assertion below is what it must satisfy when it is lifted.
+// arch-v2 refuses this configuration at start (#2979) for the SDK's own
+// batching. A destination the engine cannot configure (a non-SDK connector that
+// buffers) is covered by the write-ahead (#2990, docs/design-documents/
+// 20261202-archv2-withheld-acks-and-bounded-shutdown.md): v2 runs here as
+// Service builds a single destination (DestPipelined), which writes ahead of
+// acks up to the in-flight bound, so the 100 records the destination waits for
+// arrive and every ack, in source order, is released.
 func TestLiveness_DestinationBatchingBehindSingleRecordReads(t *testing.T) {
 	eachEngine(t, func(t *testing.T, eng engines.Engine) {
-		if eng.Name() == "v2" {
-			t.Skip("arch-v2 stalls behind a non-SDK destination that buffers: decision pending, docs/design-documents/20261202-archv2-withheld-acks-and-bounded-shutdown.md (#2990)")
-		}
 		is := is.New(t)
 		ctx := testCtx(t)
 
 		src := enginetest.NewSource(enginetest.SourceConfig{ID: "src", Total: 300})
 		dst := enginetest.NewDestination(enginetest.DestinationConfig{
-			ID: "dst", Batching: enginetest.Batching{Size: 100},
+			// The delay flushes the tail: the engine coalesces source batches while
+			// its writer is busy, so the destination sees writes of any size and a
+			// last partial batch can be left that no write will fill. A second is
+			// long enough that an engine that waits for each write's ack, one record
+			// per delay, cannot finish 300 records inside the test's 20 s.
+			ID: "dst", Batching: enginetest.Batching{Size: 100, Delay: time.Second},
 		})
 		run := start(t, ctx, eng, engines.Topology{
-			Sources:      []*enginetest.Source{src},
-			Destinations: []*enginetest.Destination{dst},
+			Sources:       []*enginetest.Source{src},
+			Destinations:  []*enginetest.Destination{dst},
+			DestPipelined: true,
 		})
 
 		is.NoErr(src.WaitAcked(ctx, 300))
 		is.NoErr(run.Stop(ctx))
 		is.NoErr(run.Wait(ctx))
+		is.Equal(src.Acked(), positions("src", 300)) // invariant 4: acked in source order
+	})
+}
+
+// #2990, the other half of the write-ahead: a destination that never acks. The
+// engine writes ahead of the acks up to its in-flight bound and then, with no ack
+// for the stall timeout, fails the run closed with a coded error. Nothing is
+// acked upstream (invariants 1 and 3: everything replays), and no more than the
+// bound was written.
+func TestWriteAhead_DestinationNeverAcks_FailsClosedWithCode(t *testing.T) {
+	eachEngine(t, func(t *testing.T, eng engines.Engine) {
+		if eng.Name() != "v2" {
+			t.Skip("the write-ahead and its stall error are arch-v2's")
+		}
+		is := is.New(t)
+		ctx := testCtx(t)
+
+		const batch = 10
+		credit := (2 + 2) * batch // funnel.maxInFlightFlushes+2 flushes of the batch size
+		ledger := enginetest.NewLedger().Require("dst").DLQ("dlq")
+		src := enginetest.NewSource(enginetest.SourceConfig{ID: "src", Discard: true, BatchSize: 1, Ledger: ledger})
+		dst := enginetest.NewDestination(enginetest.DestinationConfig{ID: "dst", Discard: true, Ledger: ledger})
+		dst.AckGate.Close()
+
+		run := start(t, ctx, eng, engines.Topology{
+			Sources:          []*enginetest.Source{src},
+			Destinations:     []*enginetest.Destination{dst},
+			DestBatchSize:    batch,
+			DestPipelined:    true,
+			DestStallTimeout: 300 * time.Millisecond,
+		})
+
+		err := run.Wait(ctx)
+		is.True(err != nil)
+		ce, ok := conduiterr.Get(err)
+		is.True(ok)
+		is.Equal(ce.Code.Reason(), "pipeline.destination_withheld_acks")
+		is.Equal(dst.Written(), credit) // it wrote ahead of the acks, and no further than the bound
+		is.Equal(src.AckedCount(), 0)
+		is.Equal(ledger.Violations(), []string(nil))
 	})
 }
 
@@ -598,29 +645,21 @@ func TestMemoryBound_RecordsInFlightWithWithheldAcks(t *testing.T) {
 //   - full-batch: reads of 5 fill the destination's batch of 5, so the batch
 //     flushes inside Write; the delay is an hour so it never fires.
 //   - partial-batch: reads of 3 against a batch of 5 leave the destination
-//     holding a partial batch. v1 keeps writing until it fills; arch-v2 cannot
-//     (it waits for each write's ack, #2979/#2990), so it is skipped there. The
-//     flush that releases the first batch is the 20 ms delay.
+//     holding a partial batch. v1 keeps writing until it fills; arch-v2 writes
+//     ahead of the held acks (#2990). The flush that releases the first batch is
+//     the 20 ms delay.
 func TestInvariant1_WithSDKBatching_AckOnlyAfterDestinationAck(t *testing.T) {
 	cases := []struct {
 		name      string
 		readBatch int
 		batching  enginetest.Batching
-		skipV2    string
 	}{
-		{"full-batch", 5, enginetest.Batching{Size: 5, Delay: time.Hour}, ""},
-		{
-			"partial-batch", 3,
-			enginetest.Batching{Size: 5, Delay: 20 * time.Millisecond},
-			"arch-v2 stalls behind a destination holding a partial batch: #2979, #2990",
-		},
+		{"full-batch", 5, enginetest.Batching{Size: 5, Delay: time.Hour}},
+		{"partial-batch", 3, enginetest.Batching{Size: 5, Delay: 20 * time.Millisecond}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			eachEngine(t, func(t *testing.T, eng engines.Engine) {
-				if eng.Name() == "v2" && tc.skipV2 != "" {
-					t.Skip(tc.skipV2)
-				}
 				is := is.New(t)
 				ctx := testCtx(t)
 
@@ -634,8 +673,9 @@ func TestInvariant1_WithSDKBatching_AckOnlyAfterDestinationAck(t *testing.T) {
 				dst.AckGate.Close()
 
 				run := start(t, ctx, eng, engines.Topology{
-					Sources:      []*enginetest.Source{src},
-					Destinations: []*enginetest.Destination{dst},
+					Sources:       []*enginetest.Source{src},
+					Destinations:  []*enginetest.Destination{dst},
+					DestPipelined: true,
 				})
 				is.NoErr(dst.WaitDelivered(ctx, 5)) // a batch was flushed; its acks are held
 				dst.AckGate.Open()

@@ -131,6 +131,62 @@ type DestinationTask struct {
 	// flusherExited is closed when the flusher goroutine has fully returned,
 	// after its exit drain (flusherDone is closed before that drain).
 	flusherExited chan struct{}
+
+	// flushEach makes a pipelined task with no batching of its own flush every
+	// source batch as its own flush, so the write-ahead (destination_ahead.go)
+	// also covers a destination that gets one source batch per Write. Set by
+	// SetPipelined; not mutated after Open.
+	flushEach bool
+	// unwritten counts flushes taken and not yet handed to Write in full (queued
+	// on flushCh or being written); guarded by mu, flushEach only. While it is
+	// positive the writer is busy, and bufferBatch lets source batches pile up in
+	// pending instead of queueing one flush each; the writer takes them when it
+	// finishes (nextCoalesced). The trigger is writer idleness, never an ack, so
+	// a destination that withholds acks still receives every record.
+	unwritten int
+
+	// Write-ahead state (destination_ahead.go); pipelined path only. The
+	// flusher writes, the acker reads acks. ackMu guards ackQ, unacked, ackedAt,
+	// writerDone and aheadErr, and the fields of every aheadFlush in ackQ. It
+	// is a leaf lock: nothing else is taken while it is held except metrics.
+	ackMu sync.Mutex
+	// ackQ is the flushes handed to Write (or being written) and not yet
+	// completed, in write order.
+	ackQ []*aheadFlush
+	// unacked counts records registered for Write and not yet acked; inWrite is
+	// the part of it inside a Destination.Write call that has not returned. The
+	// acker starts a receive only for records whose Write returned
+	// (unacked > inWrite), so a destination is never asked for an ack before
+	// its Write call is done.
+	unacked, inWrite int
+	// ackedAt is when an ack last arrived, or when records first began to wait.
+	ackedAt time.Time
+	// writerDone is set when the flusher will hand the acker no more flushes.
+	writerDone bool
+	// releasing is positive while the acker is inside the release of source acks
+	// and nacks (source Ack, DLQ write, shared DLQ lock), where it is not reading
+	// the destination; the stall timer does not run then (awaitCredit).
+	// Guarded by ackMu, with unacked and ackedAt.
+	releasing int
+	// testReleaseEnding, if set, is called by the acker after it released its
+	// source batches and before it ends the release (restarts the stall clock).
+	// Tests use it to hold the acker in that window; nil in production.
+	testReleaseEnding func()
+	// aheadErr is the first write-ahead failure; aheadFailed is closed with it.
+	aheadErr    error
+	aheadFailed chan struct{}
+	// ackWork wakes the acker; ackProgress wakes a writer waiting for credit.
+	ackWork     chan struct{}
+	ackProgress chan struct{}
+	// ackerDone is closed when the acker goroutine returns; ackCancel ends the
+	// context its Destination.Ack receive blocks on.
+	ackerDone chan struct{}
+	ackCancel context.CancelFunc
+	// syncStall is the stall timer of the synchronous Ack waits (ackOrStall).
+	syncStall stallWatch
+	// stallTimeout is how long the writer waits at the write-ahead bound for an
+	// ack before failing with CodeDestinationWithheldAcks.
+	stallTimeout time.Duration
 	// closed is set by Close before it flushes what is left (on the pipelined
 	// path by stopFlusher, under enqueueMu, before it drains the flusher);
 	// guarded by mu. doBuffered, deferOrdered and the flush timer refuse after
@@ -236,6 +292,8 @@ func newDestinationTask(
 		batchDelay:  batchDelay,
 
 		flushMetrics: NoOpFlushMetrics{},
+
+		stallTimeout: destinationStallTimeout,
 	}
 	if t.batchingEnabled() {
 		t.flushFailures = make(chan error, 1)
@@ -288,6 +346,14 @@ func (t *DestinationTask) errRecordTooLarge(pos opencdc.Position, size int) erro
 // that feeds the task (see destination_timer.go).
 func (t *DestinationTask) SetPipelined() {
 	t.pipelined = true
+	if !t.batchingEnabled() {
+		// A task the funnel does not batch still gets the flusher, with one
+		// flush per source batch, so it writes ahead of its acks like a
+		// batching one (#2990). It reports flush failures the way a batching
+		// task does, since its writes no longer fail on the worker's goroutine.
+		t.flushEach = true
+		t.flushFailures = make(chan error, 1)
+	}
 }
 
 func (t *DestinationTask) Open(ctx context.Context) error {
@@ -357,6 +423,11 @@ func (t *DestinationTask) Close(ctx context.Context) error {
 	// enqueueMu or syncMu, which stopFlusher and flush wait for, or takes them
 	// afterwards and sees closed, so nothing touches the destination after
 	// Teardown (Invariant 3).
+	defer func() {
+		t.syncStall.mu.Lock()
+		t.syncStall.release()
+		t.syncStall.mu.Unlock()
+	}()
 	var flushErr error
 	if t.pipelined && t.flusherDone != nil {
 		flushErr = t.stopFlusher(ctx)
@@ -448,7 +519,7 @@ func (t *DestinationTask) writeChunk(
 	ackCount := 0
 	empty := 0
 	for ackCount < len(positions) {
-		acks, err := t.destination.Ack(ctx)
+		acks, err := t.ackOrStall(ctx, len(positions)-ackCount)
 		if err != nil {
 			t.metrics.ObserveError()
 			return cerrors.Errorf("failed to receive acks for %d records from destination: %w", len(positions), err)
