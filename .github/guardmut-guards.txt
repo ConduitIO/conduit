@@ -215,6 +215,7 @@ source-ack-byte-wait-flushes
 source-ack-bytes-release-closed
 source-ack-bytes-release-delivered
 source-ack-bytes-release-unregistered
+source-ack-flush-done-wakes
 source-teardown-refuses-new-plugin-calls
 startcheck-enabled-must-be-boolean
 startcheck-encoder-must-resolve-builtin
