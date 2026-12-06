@@ -320,7 +320,7 @@ const integerNotRepresentableSuggestion = "encode the key or payload with a sche
 
 // newIntegerRefusal builds the coded error for the commons refusal inr, with
 // the field path and the fix, wrapping cause. Not fatal: callers decide.
-func newIntegerRefusal(cause error, inr *opencdc.IntegerNotRepresentableError) *conduiterr.ConduitError {
+func newIntegerRefusal(cause error, inr *opencdc.IntegerNotRepresentableError) error {
 	ce := conduiterr.Wrap(plugin.CodeIntegerNotRepresentable, cause.Error(), cause)
 	ce.ConfigPath = inr.Path
 	ce.Suggestion = integerNotRepresentableSuggestion

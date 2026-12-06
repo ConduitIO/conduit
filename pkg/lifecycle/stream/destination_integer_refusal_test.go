@@ -41,7 +41,7 @@ func refusalFromWrite() (coded *conduiterr.ConduitError, fromWrite error) {
 // runRefusalNode runs a DestinationNode over two records whose Write results
 // are given, with nackHandler on every message, and returns Run's result and
 // the positions Write saw. The mock destination is open, stops and tears down.
-func runRefusalNode(t *testing.T, writeErrs []error, nackHandler NackHandler) (runErr error, wrote []string, forwarded int) {
+func runRefusalNode(t *testing.T, writeErrs []error, nackHandler NackHandler) (wrote []string, forwarded int, runErr error) {
 	t.Helper()
 	ctx := context.Background()
 	ctrl := gomock.NewController(t)
@@ -78,7 +78,7 @@ func runRefusalNode(t *testing.T, writeErrs []error, nackHandler NackHandler) (r
 		}
 	}()
 	runErr = node.Run(ctx)
-	return runErr, wrote, forwarded
+	return wrote, forwarded, runErr
 }
 
 // DLQ that accepts: the refused record is nacked with the coded reason (no
@@ -89,7 +89,7 @@ func TestDestinationNode_IntegerRefusal_DLQAccepts(t *testing.T) {
 	is := is.New(t)
 	coded, fromWrite := refusalFromWrite()
 	var reasons []error
-	runErr, wrote, _ := runRefusalNode(t, []error{fromWrite, nil}, func(_ *Message, nm NackMetadata) error {
+	wrote, _, runErr := runRefusalNode(t, []error{fromWrite, nil}, func(_ *Message, nm NackMetadata) error {
 		reasons = append(reasons, nm.Reason)
 		return nil // the DLQ wrote the record
 	})
@@ -128,7 +128,7 @@ func TestDestinationNode_IntegerRefusal_NoDLQ_HaltsAndReplays(t *testing.T) {
 	dlq, done := newRefusalDLQ(t, gomock.NewController(t), 1, 0, 0)
 	defer done()
 	var reason error
-	runErr, wrote, _ := runRefusalNode(t, []error{fromWrite, nil}, func(m *Message, nm NackMetadata) error {
+	wrote, _, runErr := runRefusalNode(t, []error{fromWrite, nil}, func(m *Message, nm NackMetadata) error {
 		reason = nm.Reason
 		return dlq.Nack(m, nm)
 	})
@@ -148,7 +148,7 @@ func TestDestinationNode_IntegerRefusal_DLQThresholdExceeded(t *testing.T) {
 	_, fromWrite := refusalFromWrite()
 	dlq, done := newRefusalDLQ(t, gomock.NewController(t), 10, 1, 1) // exactly one DLQ write
 	defer done()
-	runErr, wrote, _ := runRefusalNode(t, []error{fromWrite, fromWrite, nil}, func(m *Message, nm NackMetadata) error {
+	wrote, _, runErr := runRefusalNode(t, []error{fromWrite, fromWrite, nil}, func(m *Message, nm NackMetadata) error {
 		return dlq.Nack(m, nm)
 	})
 	is.True(runErr != nil)
