@@ -651,6 +651,15 @@ func (s *Service) stopGraceful(ctx context.Context, rp *runnablePipeline, reason
 	// waiting out its backoff for this run.
 	alreadyStopping := rp.stop.requested()
 	rp.requestStop(system)
+	// Invariant 7 (#2994): remember every run a shutdown stopped, so Wait
+	// reports its terminal error even when the run finished and deregistered
+	// before Wait took its snapshot of runningPipelines. Without it the
+	// process reports a clean shutdown for a run that stopped with an error.
+	// No record or position is involved.
+	// guard: shutdown-remembers-stopped-run tests=^TestServiceLifecycle_StopAll_Recovering$
+	if system {
+		s.runs.noteStopped(rp.t)
+	}
 	return s.stopNodes(ctx, rp, reason, alreadyStopping)
 }
 
@@ -776,6 +785,7 @@ func (s *Service) Wait(timeout time.Duration) error {
 // the pipelines failed to stop gracefully.
 func (s *Service) waitInternal() error {
 	var errs []error
+	seen := make(map[*tomb.Tomb]struct{})
 
 	// copy pipelines to keep the map unlocked while we iterate it
 	pipelines := s.runningPipelines.Copy()
@@ -784,6 +794,7 @@ func (s *Service) waitInternal() error {
 		if rp.t == nil {
 			continue
 		}
+		seen[rp.t] = struct{}{}
 		err := rp.t.Wait()
 		if err != nil {
 			errs = append(errs, err)
@@ -798,6 +809,18 @@ func (s *Service) waitInternal() error {
 	// returning here with any run live would let it write positions after
 	// the close. Wait until no run is live at all.
 	s.runs.wait()
+
+	// Runs the shutdown stopped that were no longer registered when the
+	// snapshot was taken (#2994). Each run is reported once. Every tomb is
+	// dead here, so Wait returns at once.
+	for _, t := range s.runs.stoppedByShutdown() {
+		if _, ok := seen[t]; ok {
+			continue
+		}
+		if err := t.Wait(); err != nil {
+			errs = append(errs, err)
+		}
+	}
 
 	return cerrors.Join(errs...)
 }
