@@ -436,6 +436,12 @@ var envUnsafe = regexp.MustCompile(`[^A-Z0-9]+`)
 // and the variables agree.
 func IsLiteralSecret(d rules.Decision) bool {
 	raw := d.KV.Value.Reveal() // compared only
+	// Fail closed on secret detection: a password inside any value (a URL, a
+	// DSN, a host list) is a literal in the input file whether or not the value
+	// translates, and whatever the key is called. The same detector as lint.
+	if kcmigrate.HoldsLiteralSecret(raw) {
+		return true
+	}
 	if !d.Secret && !kcmigrate.IsSecretKey(d.KV.Key) || strings.TrimSpace(raw) == "" {
 		return false
 	}
@@ -737,6 +743,16 @@ var pgURLParts = []string{partHost, partPort, partUser, partPassword, "dbname", 
 // parameter, which pgx sends to the server as the session's search_path.
 const pgURLSearchPath = "search_path"
 
+// PostgresSchema returns the one schema every table of the source's tables
+// setting is in, which pgTables wrote to the connection's search_path, and
+// false when no translated table.include.list set it. The SMT pass needs it
+// to name a record's Kafka Connect topic, <topic.prefix>.<schema>.<table>
+// (design, "Topic expression"): the records carry the bare table name only.
+func (p *Plan) PostgresSchema() (string, bool) {
+	s, ok := p.pgURL[pgURLSearchPath]
+	return s, ok && s != ""
+}
+
 // isPGURLPart reports whether name is a connection string part.
 func isPGURLPart(name string) bool { return slices.Contains(pgURLParts, name) }
 
@@ -806,3 +822,7 @@ func blockSinks(p *Plan, d *rules.Decision) error {
 	p.sinkBlocked[d.KV.Key] = true
 	return nil
 }
+
+// URLHasLiteralSecret reports whether a connection URL or DSN carries a
+// literal secret. It is kcmigrate.HoldsLiteralSecret.
+func URLHasLiteralSecret(raw string) bool { return kcmigrate.HoldsLiteralSecret(raw) }

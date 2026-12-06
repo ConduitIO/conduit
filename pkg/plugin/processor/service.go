@@ -76,6 +76,36 @@ func (s *PluginService) NewProcessor(ctx context.Context, pluginName string, id 
 	}
 }
 
+// IsStandalone reports whether a processor plugin name resolves to a standalone
+// plugin, and whether it resolves at all, from the registries' cached lists. It
+// follows NewProcessor's order (standalone first for an unprefixed name) and
+// creates nothing. The pipeline-start checks use it to tell whether a processor
+// crosses the plugin protocol.
+func (s *PluginService) IsStandalone(name string) (standalone, ok bool) {
+	fn := plugin.FullName(name)
+	has := func(names map[plugin.FullName]sdk.Specification) bool {
+		list := make([]plugin.FullName, 0, len(names))
+		for k := range names {
+			list = append(list, k)
+		}
+		_, found := fn.Resolve(list)
+		return found
+	}
+	switch fn.PluginType() {
+	case plugin.PluginTypeStandalone:
+		return true, has(s.standaloneReg.List())
+	case plugin.PluginTypeBuiltin:
+		return false, has(s.builtinReg.List())
+	case plugin.PluginTypeAny:
+		if has(s.standaloneReg.List()) {
+			return true, true
+		}
+		return false, has(s.builtinReg.List())
+	default:
+		return false, false
+	}
+}
+
 // RegisterStandalonePlugin registers a standalone processor plugin from the
 // specified path and returns the full name of the plugin or an error.
 func (s *PluginService) RegisterStandalonePlugin(ctx context.Context, path string) (string, error) {
