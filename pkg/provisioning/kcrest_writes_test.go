@@ -261,7 +261,11 @@ func newKCStack(t *testing.T, lockOpts ...writelock.Option) *kcStack {
 
 func (s *kcStack) newPipeline() *pipeline.Instance {
 	s.t.Helper()
-	pl, err := s.orc.Pipelines.Create(s.ctx, pipeline.Config{Name: "p-" + s.t.Name()})
+	created, err := s.orc.Pipelines.Create(s.ctx, pipeline.Config{Name: "p-" + s.t.Name()})
+	s.is.NoErr(err)
+	// The live instance, not the orchestrator's snapshot (#3666): the tests
+	// set its status the way the lifecycle does.
+	pl, err := s.pls.Service.Get(s.ctx, created.ID)
 	s.is.NoErr(err)
 	return pl
 }

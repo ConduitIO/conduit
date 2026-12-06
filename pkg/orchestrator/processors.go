@@ -441,13 +441,13 @@ func (p *ProcessorOrchestrator) Delete(ctx context.Context, id string) error {
 func (p *ProcessorOrchestrator) getProcessorsPipeline(ctx context.Context, parent processor.Parent) (*pipeline.Instance, error) {
 	switch parent.Type {
 	case processor.ParentTypePipeline:
-		return p.pipelines.Get(ctx, parent.ID)
+		return getPipelineSnapshot(ctx, p.pipelines, parent.ID)
 	case processor.ParentTypeConnector:
 		conn, err := p.connectors.Get(ctx, parent.ID)
 		if err != nil {
 			return nil, err
 		}
-		return p.pipelines.Get(ctx, conn.PipelineID)
+		return getPipelineSnapshot(ctx, p.pipelines, conn.PipelineID)
 	default:
 		// Invariant: errors.Is(err, ErrInvalidProcessorParentType) still holds —
 		// sentinel wrapped, ConduitError adds the code.
