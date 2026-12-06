@@ -146,6 +146,10 @@ func renderLLMSTxt(d generatedData) string {
 	b.WriteString("- CLI `--json`: a failing command prints one JSON object on stdout whose `error` carries " +
 		"`code`, `message`, `suggestion` and `configPath`; the exit code is 2 (validation), 3 (environment) " +
 		"or 1 (runtime).\n")
+	b.WriteString("- `provisioning.position_reset_refused`: a plan, or a source removed from or renamed in " +
+		"`pipelines.path`, would delete a stored source position. `pipelines apply` and `deploy` need " +
+		"`--allow-position-reset` for the reviewed plan; a restart refuses and leaves the pipeline stopped unless " +
+		"the server is started with `--pipelines.allow-position-reset=<pipeline id>` for that one start.\n")
 	b.WriteString("- `provisioning.pipeline_origin_unknown`: after a restart a pipeline that is not in `pipelines.path` " +
 		"and has no recorded origin is kept with its connectors and positions but stopped, never resumed. " +
 		"Resolve it with `conduit pipelines apply <file> --yes` and then start it.\n\n")
