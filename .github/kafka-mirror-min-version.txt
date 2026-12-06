@@ -1,6 +1,10 @@
 # Floor of the conduit-connector-kafka version a Conduit release may pin (#3564).
-# v0.18.0 is the last release without KAFKA_TOPIC_CONFIG_UNREADABLE and
-# KAFKA_MIRROR_RECOVERY_UNBOUNDED, so the floor is the first release after it. The
-# source check in kafka_pin_gate.py is the real test; this floor is raised in the
+# v0.18.1 is NOT a safe floor: it shipped the #356 ack-loss fix but neither
+# KAFKA_TOPIC_CONFIG_UNREADABLE nor KAFKA_MIRROR_RECOVERY_UNBOUNDED (wired_codes on its
+# source returns nothing). v0.19.0 is the first version whose source carries the full
+# stack (#354 #355 #362 #363; kafka main 650da84d "chore(release): v0.19.0" declares
+# both codes and maxSameRecordRetries in connector.yaml). The next published release is
+# v0.20.0 (v0.19.0 itself is never tagged unless v0.20.0 slips), which is above this
+# floor. The source check in kafka_pin_gate.py is the real test; raise this floor in the
 # same PR that bumps the pin.
-v0.18.1
+v0.19.0

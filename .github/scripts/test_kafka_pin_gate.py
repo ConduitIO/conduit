@@ -42,28 +42,34 @@ class Fixture(unittest.TestCase):
 
 class TestVersionFromTheBuildGraph(Fixture):
     def test_plain_require_at_or_above_the_floor_passes(self):
-        problems, version = g.check(info("v0.19.0", self.wired(A, B)), "v0.18.1")
+        problems, version = g.check(info("v0.20.0", self.wired(A, B)), "v0.19.0")
         self.assertEqual(problems, [])
-        self.assertEqual(version, "v0.19.0")
+        self.assertEqual(version, "v0.20.0")
+
+    def test_released_v0_18_1_without_the_refusals_is_below_the_committed_floor(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        floor = g.read_floor(os.path.join(here, "..", "kafka-mirror-min-version.txt"))
+        problems, _ = g.check(info("v0.18.1", self.wired(A, B)), floor)
+        self.assertTrue(any("below the floor" in p for p in problems))
 
     def test_plain_require_below_the_floor_fails(self):
-        problems, _ = g.check(info("v0.18.0", self.wired(A, B)), "v0.18.1")
+        problems, _ = g.check(info("v0.18.0", self.wired(A, B)), "v0.19.0")
         self.assertTrue(any("below the floor" in p for p in problems))
 
     def test_replace_to_an_older_version_fails(self):
         # go.mod text may say v0.19.0 while the build compiles v0.17.0.
         rep = {"Path": MOD, "Version": "v0.17.0", "Dir": self.wired(A, B)}
-        problems, _ = g.check(info("v0.19.0", "", rep), "v0.18.1")
+        problems, _ = g.check(info("v0.20.0", "", rep), "v0.19.0")
         self.assertTrue(any("resolves to a replace" in p for p in problems))
 
     def test_replace_to_a_local_path_fails(self):
         rep = {"Path": "../conduit-connector-kafka", "Dir": self.wired(A, B)}
-        problems, _ = g.check(info("v0.19.0", "", rep), "v0.18.1")
+        problems, _ = g.check(info("v0.20.0", "", rep), "v0.19.0")
         self.assertTrue(any("resolves to a replace" in p for p in problems))
 
     def test_replace_to_a_fork_fails(self):
         rep = {"Path": "github.com/someone/conduit-connector-kafka", "Version": "v0.19.0", "Dir": self.wired(A, B)}
-        problems, _ = g.check(info("v0.19.0", "", rep), "v0.18.1")
+        problems, _ = g.check(info("v0.20.0", "", rep), "v0.19.0")
         self.assertTrue(any("resolves to a replace" in p for p in problems))
 
     def test_the_allow_flag_never_accepts_a_fork_or_another_version(self):
@@ -72,27 +78,27 @@ class TestVersionFromTheBuildGraph(Fixture):
             {"Path": MOD, "Version": "v0.17.0"},
         ):
             rep["Dir"] = self.wired(A, B)
-            problems, _ = g.check(info("v0.19.0", "", rep), "v0.18.1", accept="trust me")
+            problems, _ = g.check(info("v0.20.0", "", rep), "v0.19.0", accept="trust me")
             self.assertTrue(any("not a local path" in p for p in problems), rep)
 
     def test_the_loud_allow_accepts_a_replace_but_still_checks_the_code(self):
         rep = {"Path": "../k", "Dir": self.wired(A)}  # only one code wired
-        problems, _ = g.check(info("v0.19.0", "", rep), "v0.18.1", accept="testing a fix branch")
+        problems, _ = g.check(info("v0.20.0", "", rep), "v0.19.0", accept="testing a fix branch")
         self.assertEqual(len(problems), 1)
         self.assertIn(B, problems[0])
         rep = {"Path": "../k", "Dir": self.wired(A, B)}
-        problems, _ = g.check(info("v0.19.0", "", rep), "v0.18.1", accept="testing a fix branch")
+        problems, _ = g.check(info("v0.20.0", "", rep), "v0.19.0", accept="testing a fix branch")
         self.assertEqual(problems, [])
 
     def test_pseudo_version_below_the_release_is_below(self):
-        problems, _ = g.check(info("v0.18.1-0.20261203000000-abcdef123456", self.wired(A, B)), "v0.18.1")
+        problems, _ = g.check(info("v0.19.0-0.20261203000000-abcdef123456", self.wired(A, B)), "v0.19.0")
         self.assertTrue(any("below the floor" in p for p in problems))
 
     def test_no_version_or_no_source_fails_closed(self):
-        problems, _ = g.check(info("", self.wired(A, B)), "v0.18.1")
+        problems, _ = g.check(info("", self.wired(A, B)), "v0.19.0")
         self.assertTrue(problems)
         with self.assertRaises(g.GateError):
-            g.check(info("v0.19.0", ""), "v0.18.1")
+            g.check(info("v0.20.0", ""), "v0.19.0")
 
 
 class TestRealGoResolution(Fixture):
@@ -127,7 +133,7 @@ class TestRealGoResolution(Fixture):
         root = self.module(f"module x\n\ngo 1.21\n\nrequire {MOD} v0.19.0\n\nreplace {MOD} => {local}\n")
         got = self.resolve_in(root)
         self.assertEqual(got["Replace"]["Path"], local)
-        problems, _ = g.check(got, "v0.18.1")
+        problems, _ = g.check(got, "v0.19.0")
         self.assertTrue(any("resolves to a replace" in p for p in problems))
 
     def test_a_workspace_fails_closed(self):
@@ -157,7 +163,7 @@ class TestCodesAreWiredNotMentioned(Fixture):
             f'/* ErrX = errors.New("{A}") */\n'
             f'// ErrY = errors.New("{B}")\nfunc f() {{}}\n')})
         self.assertEqual(g.wired_codes(src), set())
-        problems, _ = g.check(info("v0.19.0", src), "v0.18.1")
+        problems, _ = g.check(info("v0.20.0", src), "v0.19.0")
         self.assertTrue(any("does not wire in" in p for p in problems))
 
     def test_a_code_only_in_a_plain_string_fails(self):
@@ -254,7 +260,7 @@ class TestCodesAreWiredNotMentioned(Fixture):
         self.assertEqual(g.wired_codes(self.src({"d/e.go": first})), set())
 
     def test_one_missing_code_is_named(self):
-        problems, _ = g.check(info("v0.19.0", self.wired(A)), "v0.18.1")
+        problems, _ = g.check(info("v0.20.0", self.wired(A)), "v0.19.0")
         self.assertEqual(len(problems), 1)
         self.assertIn(B, problems[0])
 
@@ -267,32 +273,33 @@ class TestFloor(Fixture):
         return p
 
     def test_reads_one_version_with_comments(self):
-        self.assertEqual(g.read_floor(self.write("# why\nv0.18.1\n")), "v0.18.1")
+        self.assertEqual(g.read_floor(self.write("# why\nv0.19.0\n")), "v0.19.0")
 
     def test_missing_empty_or_many_fail_closed(self):
         with self.assertRaises(g.GateError):
             g.read_floor(os.path.join(self.d.name, "missing"))
-        for text in ("", "# only a comment\n", "v0.18.1\nv0.19.0\n", "latest\n"):
+        for text in ("", "# only a comment\n", "v0.19.0\nv0.20.0\n", "latest\n"):
             with self.assertRaises(g.GateError):
                 g.read_floor(self.write(text))
 
-    def test_the_committed_floor_is_above_v0_18_0(self):
+    def test_the_committed_floor_is_above_v0_18_1(self):
+        # v0.18.1 was released with the ack-loss fix but neither mirror refusal.
         here = os.path.dirname(os.path.abspath(__file__))
         floor = g.read_floor(os.path.join(here, "..", "kafka-mirror-min-version.txt"))
-        self.assertGreater(g.parse_version(floor), g.parse_version("v0.18.0"))
+        self.assertGreater(g.parse_version(floor), g.parse_version("v0.18.1"))
 
 
 class TestMain(Fixture):
     def floor(self):
         p = os.path.join(self.d.name, "floor.txt")
         with open(p, "w") as fh:
-            fh.write("v0.18.1\n")
+            fh.write("v0.19.0\n")
         return p
 
     def test_exit_codes(self):
-        ok = g.main(["--floor", self.floor()], resolve=lambda: info("v0.19.0", self.wired(A, B)))
-        below = g.main(["--floor", self.floor()], resolve=lambda: info("v0.18.0", self.wired(A, B)))
-        mention = g.main(["--floor", self.floor()], resolve=lambda: info("v0.19.0", self.src(
+        ok = g.main(["--floor", self.floor()], resolve=lambda: info("v0.20.0", self.wired(A, B)))
+        below = g.main(["--floor", self.floor()], resolve=lambda: info("v0.18.1", self.wired(A, B)))
+        mention = g.main(["--floor", self.floor()], resolve=lambda: info("v0.20.0", self.src(
             {"d/e.go": f'package d\n// {A} {B}\n'})))
         unresolvable = g.main(["--floor", self.floor()], resolve=lambda: (_ for _ in ()).throw(g.GateError("no network")))
         no_floor = g.main(["--floor", os.path.join(self.d.name, "nope")], resolve=lambda: info())
@@ -301,9 +308,9 @@ class TestMain(Fixture):
     def test_the_allow_flag_is_loudly_named(self):
         rep = {"Path": "../k", "Dir": self.wired(A, B)}
         argv = ["--floor", self.floor()]
-        self.assertEqual(g.main(argv, resolve=lambda: info("v0.19.0", "", rep)), 1)
+        self.assertEqual(g.main(argv, resolve=lambda: info("v0.20.0", "", rep)), 1)
         self.assertEqual(g.main(argv + ["--i-accept-an-unverified-kafka-connector", "fix branch"],
-                                resolve=lambda: info("v0.19.0", "", rep)), 0)
+                                resolve=lambda: info("v0.20.0", "", rep)), 0)
 
 
 if __name__ == "__main__":

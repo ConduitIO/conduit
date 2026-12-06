@@ -3,7 +3,7 @@
 
 Kafka mirror design (docs/design-documents/20261012-kafka-mirror-passthrough.md,
 "Drift check (2026-12-03)", "Release pin"; tracked in #3564). `mirror` mode of
-conduit-connector-kafka v0.14.0 to v0.18.0 shipped without two fail-closed
+conduit-connector-kafka v0.14.0 to v0.18.1 shipped without two fail-closed
 refusals: KAFKA_TOPIC_CONFIG_UNREADABLE (a destination whose retention cannot be
 read can delete mirrored records right after acknowledging them) and
 KAFKA_MIRROR_RECOVERY_UNBOUNDED (an unbounded recovery loop re-produces a batch
