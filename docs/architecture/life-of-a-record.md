@@ -15,7 +15,7 @@ it. Everything the engines share sits below them and is described first.
 | Reads while records are unacked | yes, until the plugin boundary pushes back; no engine bound | single destination: yes, until 4 x batch size records (12,000 by default) are written and unacked; fan-out: a non-batching destination makes the next read wait for every ack of the previous batch; a batching one buffers until its effective batch size is reached (`doBuffered`) |
 | Ack to the source | per record, in order, through a semaphore | per position, released as an in-order prefix |
 | Destination write | one record per `Write` | one batch per `Write` |
-| Bounded stop on SIGTERM | waits up to `shutdown.timeout`, then the process exits | forced stop at five sixths of `shutdown.timeout`, exits by the full budget, `lifecycle_v2.shutdown_forced` and exit 1 if forced |
+| Bounded stop on SIGTERM | waits up to `shutdown.timeout`, then the process exits | forced stop at five sixths of `shutdown.timeout`, the drain ends by the full budget (position flush and database close follow it, outside the budget), `lifecycle_v2.shutdown_forced` and exit 1 if forced |
 
 A single engine is planned to replace both
 (ADR [`20261009-single-pipeline-engine`](../architecture-decision-records/20261009-single-pipeline-engine.md),
@@ -316,9 +316,9 @@ Backpressure is where the two engines differ, and it is a behaviour to plan arou
 
 Both engines bound the acks held for the source plugin (40,000 positions or 128 MiB; see above). A stop with a
 destination that never acks is bounded at the process level: v2 forces it at five sixths of
-`shutdown.timeout` and exits by the full budget with `lifecycle_v2.shutdown_forced`; v1 stops waiting at the full
-budget (30 s by default). A poison record looping under the default DLQ is bounded
-only when `pipelines.error-recovery.max-same-record-retries` is set (off by default,
+`shutdown.timeout`, and the drain ends by the full budget (the position flush and database close follow it, outside
+the budget), with `lifecycle_v2.shutdown_forced`; v1 stops waiting at the full budget (30 s by default). A poison record
+looping under the default DLQ is bounded only when `pipelines.error-recovery.max-same-record-retries` is set (off by default,
 [#2997](https://github.com/ConduitIO/conduit/issues/2997)). See [Guarantees](guarantees.md#known-gaps).
 
 ## What happens on a crash
@@ -358,7 +358,7 @@ the existing parity work. None is a bug on its own; each matters to anyone movin
 | Destination that acks only when it has a full batch (SDK batching, delay 0, reads smaller than the batch) | works: the next record is written without waiting | single destination: works up to the write-ahead bound (4 x batch size), then `pipeline.destination_withheld_acks`; fan-out: fails after a minute with the same code |
 | Processor `workers > 1` | honoured, order preserved | ignored |
 | Records read ahead of a destination that holds its acks | unbounded in the engine | single destination: 4 x batch size written and unacked; fan-out: one batch, or up to the effective batch size for a batching destination |
-| SIGTERM with a destination that never acks | waits up to `shutdown.timeout`, then the process exits | forced stop at five sixths of `shutdown.timeout`, exit by the full budget, exit code 1 with `lifecycle_v2.shutdown_forced` |
+| SIGTERM with a destination that never acks | waits up to `shutdown.timeout`, then the process exits | forced stop at five sixths of `shutdown.timeout`, the drain ends by the full budget (position flush and database close follow it), exit code 1 with `lifecycle_v2.shutdown_forced` |
 | Poison record with the default DLQ (window 1, threshold 0) | destination write or ack errors loop in `Recovering`; a processor error is fatal and degrades the pipeline | every nack type loops in `Recovering` ([#2997](https://github.com/ConduitIO/conduit/issues/2997)); both engines degrade at once on an engine-fatal code such as `processor.panic`, and on `pipeline.record_recovery_exhausted` if `pipelines.error-recovery.max-same-record-retries` is set |
 | DLQ | one per pipeline | one per pipeline, shared by every source's worker |
 

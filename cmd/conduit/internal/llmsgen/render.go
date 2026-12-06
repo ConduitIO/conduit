@@ -212,7 +212,7 @@ func renderLLMSTxt(d generatedData) string {
 	b.WriteString("- [docker-compose quickstart](https://github.com/ConduitIO/conduit/tree/main/deploy/docker-compose): " +
 		"`docker compose up -d --wait` starts a pinned, signed image with a running pipeline; state on a named volume.\n")
 	b.WriteString("- [systemd, ECS and Nomad examples](https://github.com/ConduitIO/conduit/tree/main/deploy): " +
-		"examples, not supported products. Set the stop timeout above 30 s so SIGTERM can drain; probes are " +
+		"examples, not supported products. Set the stop timeout a few seconds above `shutdown.timeout` (30 s by default) so SIGTERM can drain; probes are " +
 		"`/healthz` (liveness) and `/readyz` (readiness), both open without the API token.\n")
 	b.WriteString("- [Ambient cloud credentials](https://github.com/ConduitIO/conduit/blob/main/docs/operations/ambient-credentials.md): " +
 		"built-in connectors use the host's identity (for example the AWS default chain) only when the operator sets " +
