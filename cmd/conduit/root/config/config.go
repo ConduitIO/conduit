@@ -15,21 +15,27 @@
 package config
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"reflect"
+	"strings"
 
+	"github.com/conduitio/conduit/cmd/conduit/cecdysis"
 	"github.com/conduitio/conduit/cmd/conduit/root/run"
 	"github.com/conduitio/ecdysis"
+	json "github.com/goccy/go-json"
 )
 
 var (
-	_ ecdysis.CommandWithExecute = (*ConfigCommand)(nil)
+	_ cecdysis.CommandWithResult = (*ConfigCommand)(nil)
 	_ ecdysis.CommandWithDocs    = (*ConfigCommand)(nil)
 	_ ecdysis.CommandWithFlags   = (*ConfigCommand)(nil)
 	_ ecdysis.CommandWithConfig  = (*ConfigCommand)(nil)
 )
 
+// ConfigCommand shows the effective configuration. With --json it emits the
+// shared Result envelope, command "config".
 type ConfigCommand struct {
 	RunCmd *run.RunCommand
 }
@@ -50,11 +56,58 @@ the set environment variables, and the flags used. This command will show the co
 	}
 }
 
-func printStruct(ctx context.Context, v reflect.Value, parentPath string) {
+// configEntry is one setting: its dotted path (the flag name, for example
+// "db.type") and its value.
+type configEntry struct {
+	path  string
+	value any
+}
+
+// configSettings is the effective configuration in struct order. It marshals
+// as one JSON object keyed by path, in that order, so a script reads
+// `.result.config["db.type"]` and the text output keeps its order.
+type configSettings []configEntry
+
+func (s configSettings) MarshalJSON() ([]byte, error) {
+	var b bytes.Buffer
+	b.WriteByte('{')
+	for i, e := range s {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		k, err := json.Marshal(e.path)
+		if err != nil {
+			return nil, err
+		}
+		v, err := json.Marshal(e.value)
+		if err != nil {
+			return nil, err
+		}
+		b.Write(k)
+		b.WriteByte(':')
+		b.Write(v)
+	}
+	b.WriteByte('}')
+	return b.Bytes(), nil
+}
+
+// configResult is the --json envelope's "result" payload.
+type configResult struct {
+	Config configSettings `json:"config"`
+}
+
+// collectSettings walks v and returns one entry per tagged leaf field. A
+// setting with an empty value is left out, and one tagged redact:"true" (the
+// API token) reads "[redacted]" whenever it is set, so a secret never appears
+// in either output. A value that is a fmt.Stringer (a duration) is reported as
+// its string so JSON and text agree; anything else keeps its type (bool, number,
+// list of strings).
+func collectSettings(v reflect.Value, parentPath string) configSettings {
 	if v.Kind() == reflect.Pointer {
 		v = v.Elem()
 	}
 
+	var out configSettings
 	t := v.Type()
 	for i := 0; i < v.NumField(); i++ {
 		field := t.Field(i)
@@ -68,30 +121,58 @@ func printStruct(ctx context.Context, v reflect.Value, parentPath string) {
 
 		if fieldValue.Kind() == reflect.Struct ||
 			(fieldValue.Kind() == reflect.Pointer && !fieldValue.IsNil() && fieldValue.Elem().Kind() == reflect.Struct) {
-			printStruct(ctx, fieldValue, fullPath)
+			out = append(out, collectSettings(fieldValue, fullPath)...)
 			continue
 		}
 
-		if longName != "" {
-			value := fmt.Sprintf("%v", fieldValue.Interface())
-			if value != "" && field.Tag.Get("redact") == "true" {
-				// Secrets (the API token) never appear in `conduit config`.
-				value = "[redacted]"
-			}
-			if value != "" {
-				cobraCmd := ecdysis.CobraCmdFromContext(ctx)
-				_, err := fmt.Fprintf(cobraCmd.OutOrStdout(), "%s: %s\n", fullPath, value)
-				if err != nil {
-					fmt.Printf("failed writing config value to out: %v", err)
-				}
-			}
+		if longName == "" {
+			continue
 		}
+		raw := fieldValue.Interface()
+		text := fmt.Sprintf("%v", raw)
+		if text == "" {
+			continue
+		}
+		if field.Tag.Get("redact") == "true" {
+			// Secrets (the API token) never appear in `conduit config`.
+			out = append(out, configEntry{path: fullPath, value: "[redacted]"})
+			continue
+		}
+		if _, ok := raw.(fmt.Stringer); ok {
+			out = append(out, configEntry{path: fullPath, value: text})
+			continue
+		}
+		if fieldValue.Kind() == reflect.Slice && fieldValue.IsNil() {
+			// An unset list is [] in JSON, as the text output prints it, not null.
+			raw = reflect.MakeSlice(fieldValue.Type(), 0, 0).Interface()
+		}
+		out = append(out, configEntry{path: fullPath, value: raw})
 	}
+	return out
 }
 
 func (c *ConfigCommand) Usage() string { return "config" }
 
-func (c ConfigCommand) Execute(ctx context.Context) error {
-	printStruct(ctx, reflect.ValueOf(c.RunCmd.Cfg), "")
-	return nil
+// ResultCommand is the envelope's "command" discriminator.
+func (c *ConfigCommand) ResultCommand() string { return "config" }
+
+func (c *ConfigCommand) ExecuteWithResult(_ context.Context) (cecdysis.Outcome, error) {
+	return cecdysis.Outcome{
+		OK:     true,
+		Result: configResult{Config: collectSettings(reflect.ValueOf(c.RunCmd.Cfg), "")},
+	}, nil
+}
+
+// Render prints one "<path>: <value>" line per setting, as `conduit config`
+// did before it had --json.
+func (c *ConfigCommand) Render(outcome cecdysis.Outcome) string {
+	res, ok := outcome.Result.(configResult)
+	if !ok {
+		return ""
+	}
+	var b strings.Builder
+	for _, e := range res.Config {
+		fmt.Fprintf(&b, "%s: %v\n", e.path, e.value)
+	}
+	return b.String()
 }

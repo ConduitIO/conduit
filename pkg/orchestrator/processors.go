@@ -17,6 +17,7 @@ package orchestrator
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/conduitio/conduit-commons/rollback"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
@@ -103,26 +104,43 @@ func (p *ProcessorOrchestrator) Create(
 	if err != nil {
 		return nil, err
 	}
-	r.Append(func() error { return p.processors.Delete(ctx, proc.ID) })
+	// Invariant 5 (#3643): the rollbacks of this transaction's writes only
+	// touch memory. txn.Commit discards the transaction even when it fails, so
+	// by the time they run a write issued through ctx is rejected (badger:
+	// ErrDiscardedTxn), the callback fails and rollback.R.MustExecute panics.
+	// Forget drops the instance from memory and txn.Discard drops the staged
+	// record.
+	// guard: processor-create-rollback-forget tests=^TestProcessorOrchestrator_Create_CommitFailure
+	r.Append(func() error { return p.processors.Forget(ctx, proc.ID) })
 
 	switch parent.Type {
 	case processor.ParentTypePipeline:
+		// Captured before AddProcessor, which appends to this very slice.
+		prevIDs := slices.Clone(pl.ProcessorIDs)
+		prevUpdatedAt := pl.UpdatedAt
 		_, err = p.pipelines.AddProcessor(ctx, pl.ID, proc.ID)
 		if err != nil {
 			return nil, cerrors.Errorf("could not add processor to pipeline: %w", err)
 		}
+		// guard: processor-create-rollback-pipeline-ids tests=^TestProcessorOrchestrator_Create_CommitFailure
 		r.Append(func() error {
-			_, err := p.pipelines.RemoveProcessor(ctx, pl.ID, proc.ID)
-			return err
+			return p.pipelines.RestoreProcessorIDs(ctx, pl.ID, prevIDs, prevUpdatedAt)
 		})
 	case processor.ParentTypeConnector:
+		parentConn, err := p.connectors.Get(ctx, parent.ID)
+		if err != nil {
+			return nil, err
+		}
+		parentSnap := parentConn.Snapshot()
+		prevIDs := parentSnap.ProcessorIDs
+		prevUpdatedAt := parentSnap.UpdatedAt
 		_, err = p.connectors.AddProcessor(ctx, parent.ID, proc.ID)
 		if err != nil {
 			return nil, cerrors.Errorf("could not add processor to connector: %w", err)
 		}
+		// guard: processor-create-rollback-connector-ids tests=^TestProcessorOrchestrator_Create_CommitFailure
 		r.Append(func() error {
-			_, err := p.connectors.RemoveProcessor(ctx, parent.ID, proc.ID)
-			return err
+			return p.connectors.RestoreProcessorIDs(ctx, parent.ID, prevIDs, prevUpdatedAt)
 		})
 	default:
 		// Invariant: errors.Is(err, ErrInvalidProcessorParentType) still holds —
@@ -133,22 +151,36 @@ func (p *ProcessorOrchestrator) Create(
 	// commit db transaction and skip rollback
 	err = txn.Commit()
 	if err != nil {
-		return nil, cerrors.Errorf("could not commit db transaction: %w", err)
+		return nil, commitFailedErr(err)
 	}
 
 	r.Skip() // skip rollback
+	// The live instance stays in the service; the caller gets a copy (#3651).
+	// guard: orchestrator-processors-create-snapshot tests=^TestAPIReads_ReturnSnapshots$
+	proc = proc.Snapshot()
 	return proc, err
 }
 
+// List returns a snapshot of every processor, keyed by ID (#3651). The API
+// reads the result field by field while writes on any pipeline change the live
+// instances, so it must not hold them: see processor.Instance.Snapshot.
 func (p *ProcessorOrchestrator) List(ctx context.Context) map[string]*processor.Instance {
-	return p.processors.List(ctx)
+	live := p.processors.List(ctx)
+	out := make(map[string]*processor.Instance, len(live))
+	for id, proc := range live {
+		// guard: orchestrator-processors-list-snapshot tests=^TestAPIReads_ReturnSnapshots$
+		proc = proc.Snapshot()
+		out[id] = proc
+	}
+	return out
 }
 
 func (p *ProcessorOrchestrator) InspectIn(
 	ctx context.Context,
 	id string,
 ) (*inspector.Session, error) {
-	proc, err := p.Get(ctx, id)
+	// The live instance, not Get's snapshot: only it has inspectors.
+	proc, err := p.processors.Get(ctx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -160,7 +192,8 @@ func (p *ProcessorOrchestrator) InspectOut(
 	ctx context.Context,
 	id string,
 ) (*inspector.Session, error) {
-	proc, err := p.Get(ctx, id)
+	// The live instance, not Get's snapshot: only it has inspectors.
+	proc, err := p.processors.Get(ctx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -168,8 +201,15 @@ func (p *ProcessorOrchestrator) InspectOut(
 	return proc.InspectOut(ctx, proc.ID), nil
 }
 
+// Get returns a snapshot of the processor (#3651), see List.
 func (p *ProcessorOrchestrator) Get(ctx context.Context, id string) (*processor.Instance, error) {
-	return p.processors.Get(ctx, id)
+	proc, err := p.processors.Get(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	// guard: orchestrator-processors-get-snapshot tests=^TestAPIReads_ReturnSnapshots$
+	proc = proc.Snapshot()
+	return proc, nil
 }
 
 func (p *ProcessorOrchestrator) Update(ctx context.Context, id string, plugin string, cfg processor.Config) (*processor.Instance, error) {
@@ -222,8 +262,10 @@ func (p *ProcessorOrchestrator) Update(ctx context.Context, id string, plugin st
 	}
 	// provisioned by API; what a rollback restores is what is stored now, read
 	// under the lock, not what an earlier write has since replaced (#2992).
-	oldPlugin := proc.Plugin
-	oldConfig := proc.Config
+	old := proc.Snapshot()
+	oldPlugin := old.Plugin
+	oldConfig := old.Config
+	oldUpdatedAt := old.UpdatedAt
 
 	// Invariant 2: admitted by run liveness, not status (#2899 item 2): a
 	// starting or recovering run counts.
@@ -250,18 +292,27 @@ func (p *ProcessorOrchestrator) Update(ctx context.Context, id string, plugin st
 	if err != nil {
 		return nil, err
 	}
+	// Invariant 5 (#3643): roll back the instance in memory and let
+	// txn.Discard revert the store. txn.Commit discards the transaction even
+	// when it fails, so by the time this runs a write issued through ctx is
+	// rejected (badger: ErrDiscardedTxn). Calling Update here made the
+	// rollback callback fail and rollback.R.MustExecute panic on an ordinary
+	// update whose commit failed. RestoreConfig skips the store write inside a
+	// transaction and puts back the plugin, config and update time.
+	// guard: processor-update-rollback-restore-config tests=^TestProcessorOrchestrator_Update_CommitFailure
 	r.Append(func() error {
-		_, err = p.processors.Update(ctx, proc.ID, oldPlugin, oldConfig)
-		return err
+		return p.processors.RestoreConfig(ctx, proc.ID, oldPlugin, oldConfig, oldUpdatedAt)
 	})
 
 	// commit db transaction and skip rollback
 	err = txn.Commit()
 	if err != nil {
-		return nil, cerrors.Errorf("could not commit db transaction: %w", err)
+		return nil, commitFailedErr(err)
 	}
 
 	r.Skip() // skip rollback
+	// guard: orchestrator-processors-update-snapshot tests=^TestAPIReads_ReturnSnapshots$
+	proc = proc.Snapshot()
 	return proc, err
 }
 
@@ -340,22 +391,36 @@ func (p *ProcessorOrchestrator) Delete(ctx context.Context, id string) error {
 
 	switch proc.Parent.Type {
 	case processor.ParentTypePipeline:
+		// Captured before RemoveProcessor, which shifts the elements of this
+		// very slice in place.
+		prevIDs := slices.Clone(pl.ProcessorIDs)
+		prevUpdatedAt := pl.UpdatedAt
 		_, err = p.pipelines.RemoveProcessor(ctx, pl.ID, proc.ID)
 		if err != nil {
 			return cerrors.Errorf("could not add processor to pipeline: %w", err)
 		}
+		// Invariant 5 (#3643): AddProcessor wrote to the store, which a failed
+		// commit has already discarded; the restore only touches memory and
+		// puts back the whole prior list, order included.
+		// guard: processor-delete-rollback-pipeline-ids tests=^TestProcessorOrchestrator_Delete_CommitFailure
 		r.Append(func() error {
-			_, err := p.pipelines.AddProcessor(ctx, pl.ID, proc.ID)
-			return err
+			return p.pipelines.RestoreProcessorIDs(ctx, pl.ID, prevIDs, prevUpdatedAt)
 		})
 	case processor.ParentTypeConnector:
+		parentConn, err := p.connectors.Get(ctx, proc.Parent.ID)
+		if err != nil {
+			return err
+		}
+		prevIDs := slices.Clone(parentConn.ProcessorIDs)
+		prevUpdatedAt := parentConn.UpdatedAt
 		_, err = p.connectors.RemoveProcessor(ctx, proc.Parent.ID, proc.ID)
 		if err != nil {
 			return cerrors.Errorf("could not add processor to connector: %w", err)
 		}
+		// Invariant 5 (#3643): see the pipeline case.
+		// guard: processor-delete-rollback-connector-ids tests=^TestProcessorOrchestrator_Delete_CommitFailure
 		r.Append(func() error {
-			_, err := p.connectors.AddProcessor(ctx, proc.Parent.ID, proc.ID)
-			return err
+			return p.connectors.RestoreProcessorIDs(ctx, proc.Parent.ID, prevIDs, prevUpdatedAt)
 		})
 	default:
 		// Invariant: errors.Is(err, ErrInvalidProcessorParentType) still holds —
@@ -366,7 +431,7 @@ func (p *ProcessorOrchestrator) Delete(ctx context.Context, id string) error {
 	// commit db transaction and skip rollback
 	err = txn.Commit()
 	if err != nil {
-		return cerrors.Errorf("could not commit db transaction: %w", err)
+		return commitFailedErr(err)
 	}
 
 	r.Skip() // skip rollback
