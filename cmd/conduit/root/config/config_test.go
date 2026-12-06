@@ -381,7 +381,7 @@ func TestConfigShutdownTimeout(t *testing.T) {
 	run := func(t *testing.T, args ...string) (string, error) {
 		t.Helper()
 		var buf bytes.Buffer
-		cmd := ecdysis.New().MustBuildCobraCommand(&ConfigCommand{RunCmd: &runcmd.RunCommand{}})
+		cmd := newEcdysis().MustBuildCobraCommand(&ConfigCommand{RunCmd: &runcmd.RunCommand{}})
 		cmd.SetArgs(args)
 		cmd.SetOut(&buf)
 		cmd.SetErr(&buf)
