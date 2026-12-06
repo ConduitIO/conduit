@@ -139,7 +139,11 @@ func newCommitFailureEnv(t *testing.T, db *faultDB) *commitFailureEnv {
 func (e *commitFailureEnv) addConnector(t *testing.T, cfg connector.Config) *connector.Instance {
 	t.Helper()
 	is := is.New(t)
-	conn, err := e.orc.Connectors.Create(e.ctx, connector.TypeSource, "builtin:generator", e.pl.ID, cfg)
+	created, err := e.orc.Connectors.Create(e.ctx, connector.TypeSource, "builtin:generator", e.pl.ID, cfg)
+	is.NoErr(err)
+	// The orchestrator returns a snapshot (#3651). These tests compare against
+	// the live instance the service keeps, which is what a rollback restores.
+	conn, err := e.conns.Get(e.ctx, created.ID)
 	is.NoErr(err)
 	return conn
 }
@@ -147,7 +151,10 @@ func (e *commitFailureEnv) addConnector(t *testing.T, cfg connector.Config) *con
 func (e *commitFailureEnv) addProcessor(t *testing.T, parent processor.Parent, cfg processor.Config) *processor.Instance {
 	t.Helper()
 	is := is.New(t)
-	proc, err := e.orc.Processors.Create(e.ctx, "builtin:base64.encode", parent, cfg, "")
+	created, err := e.orc.Processors.Create(e.ctx, "builtin:base64.encode", parent, cfg, "")
+	is.NoErr(err)
+	// See addConnector.
+	proc, err := e.procs.Get(e.ctx, created.ID)
 	is.NoErr(err)
 	return proc
 }

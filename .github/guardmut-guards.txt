@@ -20,6 +20,9 @@ connector-delete-force-does-not-skip-running-check
 connector-delete-hook-before-record-removal
 connector-destination-delete-hook-marks-instance
 connector-forget-no-store-write-in-txn
+connector-instance-prepareset-lock
+connector-instance-snapshot-lock
+connector-instance-write-lock
 connector-map-lock-delete
 connector-map-lock-list
 connector-map-lock-read
@@ -128,6 +131,14 @@ lifecycle-reconfigure-refuses-before-build
 lifecycle-waitpipeline-chain
 lifecycle-waitpipeline-last
 live-runtime-close-on-done
+orchestrator-connectors-create-snapshot
+orchestrator-connectors-get-snapshot
+orchestrator-connectors-list-snapshot
+orchestrator-connectors-update-snapshot
+orchestrator-processors-create-snapshot
+orchestrator-processors-get-snapshot
+orchestrator-processors-list-snapshot
+orchestrator-processors-update-snapshot
 orchestrator-recheck-connectors-create
 orchestrator-recheck-connectors-delete
 orchestrator-recheck-pipelines-delete
@@ -153,6 +164,8 @@ processor-create-rollback-pipeline-ids
 processor-delete-rollback-connector-ids
 processor-delete-rollback-pipeline-ids
 processor-forget-no-store-write-in-txn
+processor-instance-snapshot-lock
+processor-instance-write-lock
 processor-map-lock-delete
 processor-map-lock-list
 processor-map-lock-read
@@ -169,6 +182,8 @@ provisioning-deleteapi-guard-under-mark
 provisioning-deleteapi-mark-required
 provisioning-deleteapi-stop-and-wait
 provisioning-deleteapi-write-lock
+provisioning-export-connector-snapshot
+provisioning-export-processor-snapshot
 provisioning-importapi-mark-released-before-start
 provisioning-importapi-mark-required
 provisioning-importapi-stop-and-wait

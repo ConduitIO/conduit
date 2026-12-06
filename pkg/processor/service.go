@@ -437,12 +437,15 @@ func (s *Service) updateConfig(ctx context.Context, instance *Instance, plugin s
 			"this may lead to unexpected behavior and configuration issues.", instance.Plugin, plugin)
 	}
 
-	instance.Plugin = plugin
-	instance.Config = cfg
-	instance.UpdatedAt = time.Now()
+	now := time.Now()
+	instance.mutate(func() {
+		instance.Plugin = plugin
+		instance.Config = cfg
+		instance.UpdatedAt = now
+	})
 
-	// persist instance
-	if err := s.store.Set(ctx, instance.ID, instance); err != nil {
+	// persist instance: the store encodes a snapshot, not the shared instance
+	if err := s.store.Set(ctx, instance.ID, instance.Snapshot()); err != nil {
 		return nil, err
 	}
 
@@ -508,7 +511,7 @@ func (s *Service) Restore(ctx context.Context, instance *Instance) error {
 	if database.TransactionFromContext(ctx) != nil {
 		return nil
 	}
-	if err := s.store.Set(ctx, instance.ID, instance); err != nil {
+	if err := s.store.Set(ctx, instance.ID, instance.Snapshot()); err != nil {
 		return cerrors.Errorf("could not restore processor instance %v in store: %w", instance.ID, err)
 	}
 	return nil
@@ -530,9 +533,11 @@ func (s *Service) RestoreConfig(ctx context.Context, id string, plugin string, c
 	if err != nil {
 		return err
 	}
-	instance.Plugin = plugin
-	instance.Config = cfg
-	instance.UpdatedAt = updatedAt
+	instance.mutate(func() {
+		instance.Plugin = plugin
+		instance.Config = cfg
+		instance.UpdatedAt = updatedAt
+	})
 
 	// Invariant 5: the store side of a rolled-back mutation is reverted by
 	// discarding the transaction, never by a second write through it.
@@ -540,7 +545,7 @@ func (s *Service) RestoreConfig(ctx context.Context, id string, plugin string, c
 	if database.TransactionFromContext(ctx) != nil {
 		return nil
 	}
-	if err := s.store.Set(ctx, id, instance); err != nil {
+	if err := s.store.Set(ctx, id, instance.Snapshot()); err != nil {
 		return cerrors.Errorf("could not restore processor instance %v in store: %w", id, err)
 	}
 	return nil
