@@ -289,26 +289,29 @@ value-correctness suite covers Avro only; Protobuf and JSON Schema are not exerc
 
 Invariant 6 at the protocol boundary.
 
-**What it means.** v0.21 adds protocol v3 — connector protocol v3 carrying the typed `opencdc.v2`
-record, and a WASM-processor capability — so `int64`, `uint64`, `[]byte` and decimal values cross a
-standalone plugin boundary exactly, as the same Go types built-in plugins see in-process today. No
-integer outside ±(2^53−1) is rounded, `[]byte` is no longer base64-encoded and decoded back to a
-string, and NaN/±Inf are no longer stringified. The version is negotiated per peer (go-plugin's
-`VersionedPlugins` for connectors, a capability flag in `Specify.Response` for WASM processors). A
-peer that negotiates only protocol v2 keeps `opencdc.v1`, where an integer outside the safe range
-±(2^53−1) is refused instead of being rounded. The refusal is made by `opencdc.Record.ToProto` in
-`conduit-commons` (`opencdc/proto_numbers.go`, `structWalker.integer`), which returns an
-`*opencdc.IntegerNotRepresentableError` (matches `opencdc.ErrIntegerNotRepresentable` with `errors.Is`): `field
-"<path>" (int64) is outside the safe integer range ±(2^53-1) of a protobuf number; it would be rounded`. It carries
-the field path and Go type, never the value. Conduit does not register a stable error code for it, and it does not
-call `ToProto` itself: the protocol v2 client does, when it builds the destination request
-(`conduit-connector-protocol` `pconnector/v2/client/destination.go`, `toproto.DestinationRunRequest`). So the
-error comes back from `Destination.Write` as a failed write, not as a per-record nack. The write does not go out,
-nothing is acked, and the run ends with a plain error, which the engine treats as recoverable; the DLQ policy is not
-consulted for it. On a source the same refusal is made by the plugin's own server
-(`pconnector/v2/server/source.go`, `toproto.SourceRunResponse`), so it surfaces to the engine as a plugin stream
-error, not as a record. This is the loud half of invariant 6; making the
-refusal a coded, per-record nack is not implemented.
+**What it means.** v0.21 adds protocol v3 — connector protocol v3 carrying the typed `opencdc.v2` record, and a
+WASM-processor capability — so `int64`, `uint64`, `[]byte` and decimal values cross a standalone plugin boundary
+exactly, as the same Go types built-in plugins see in-process today. No integer outside ±(2^53−1) is rounded, `[]byte`
+is no longer base64-encoded and decoded back to a string, and NaN/±Inf are no longer stringified. The version is
+negotiated per peer (go-plugin's `VersionedPlugins` for connectors, a capability flag in `Specify.Response` for WASM
+processors). A peer that negotiates only protocol v2 keeps `opencdc.v1`, where an integer outside the safe range
+±(2^53−1) is refused instead of being rounded. The refusal is made by `opencdc.Record.ToProto` in `conduit-commons`
+(`opencdc/proto_numbers.go`, `structWalker.integer`), which returns an `*opencdc.IntegerNotRepresentableError`
+(matches `opencdc.ErrIntegerNotRepresentable` with `errors.Is`): `field "<path>" (int64) is outside the safe integer
+range ±(2^53-1) of a protobuf number; it would be rounded`. It carries the field path and Go type, never the value.
+Conduit does not call `ToProto` itself: the protocol v2 client does, when it builds the destination request
+(`conduit-connector-protocol` `pconnector/v2/client/destination.go`, `toproto.DestinationRunRequest`), so the error
+comes back from `connector.Destination.Write`. There Conduit maps it to the stable code
+`plugin.integer_not_representable` (`pkg/connector/destination.go`, `mapIntegerNotRepresentable`; code registered in
+`pkg/plugin/codes.go`), with the field path from the record root in the error's config path, a suggested fix, and the
+commons error still reachable with `errors.Is`. The refusal is pipeline-level, not a per-record nack, and the DLQ
+policy is not consulted: the write fails before anything leaves the process, so nothing is acked, and the error is
+fatal because it is deterministic. A recoverable error would restart the pipeline, re-read the same unacked record and
+refuse it again forever. The pipeline becomes degraded with the code in its status (runbook [Integer not
+representable](../operations/integer-not-representable.md)). On a source the same refusal is made by the plugin's own
+server (`pconnector/v2/server/source.go`, `toproto.SourceRunResponse`) in the plugin process, so it surfaces to the
+engine as a plugin stream error and carries no Conduit code. This is the loud half of invariant 6 and it never drops
+or changes the value; routing the record to a DLQ instead is not implemented.
 
 **What it does not promise.** The exact crossing requires both sides to negotiate v3; a peer still
 on v2 refuses wide integers rather than preserving them. Built-in connectors and processors run
@@ -336,7 +339,8 @@ the rest of the page is not read as promising them.
   until `pipelines.error-recovery.max-same-record-retries` is set; it is off by default
   ([#2997](https://github.com/ConduitIO/conduit/issues/2997)).
 - **A drain longer than 25 s (v2) or 30 s (v1)** is cut short and replays (Guarantee 4).
-- **Integer refusal is not a coded per-record nack** on a v2 peer (Guarantee 6).
+- **Integer refusal is a coded, pipeline-level halt, not a per-record DLQ route** on a v2 peer, and the source-side
+  refusal made by a plugin process carries no code (Guarantee 6).
 - **Ordering by partition key**, tested separately from plain source order (see Guarantee 2).
 
 ## Memory and in-flight bounds

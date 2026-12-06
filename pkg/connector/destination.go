@@ -24,6 +24,7 @@ import (
 	"github.com/conduitio/conduit-commons/opencdc"
 	"github.com/conduitio/conduit-connector-protocol/pconnector"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/plugin"
 	connectorPlugin "github.com/conduitio/conduit/pkg/plugin/connector"
@@ -296,10 +297,36 @@ func (d *Destination) Write(ctx context.Context, recs []opencdc.Record) error {
 	d.Instance.inspector.Send(ctx, recs)
 	err = d.stream.Send(pconnector.DestinationRunRequest{Records: recs})
 	if err != nil {
-		return cerrors.Errorf("error writing record: %w", err)
+		return mapIntegerNotRepresentable(cerrors.Errorf("error writing record: %w", err))
 	}
 
 	return nil
+}
+
+// integerNotRepresentableSuggestion is the fix carried by
+// plugin.integer_not_representable errors.
+const integerNotRepresentableSuggestion = "encode the key or payload with a schema " +
+	"(sdk.schema.extract.*.enabled: true, the default; not available for uint/uint64 fields) or as raw JSON, " +
+	"so the value crosses the plugin boundary as bytes, or upgrade the connector to one built with protocol v3, " +
+	"which carries 64-bit integers exactly (see docs/architecture/guarantees.md, guarantee 6)"
+
+// mapIntegerNotRepresentable turns the commons refusal of an integer that a
+// protobuf number cannot hold exactly into a coded, fatal error. The protocol
+// v2 client returns it from Send, in this process, before anything is sent.
+// Invariant 6: the value is refused, never rounded. It is fatal because the
+// refusal is deterministic: a recoverable error restarts the pipeline, which
+// re-reads the same unacked record and refuses it again, forever and quietly.
+// Any other error is returned unchanged.
+func mapIntegerNotRepresentable(err error) error {
+	var inr *opencdc.IntegerNotRepresentableError
+	// guard: connector-destination-integer-refusal-coded tests=^TestDestination_Write_IntegerNotRepresentableIsCoded$
+	if !cerrors.As(err, &inr) {
+		return err
+	}
+	ce := conduiterr.Wrap(plugin.CodeIntegerNotRepresentable, err.Error(), err)
+	ce.ConfigPath = inr.Path
+	ce.Suggestion = integerNotRepresentableSuggestion
+	return cerrors.FatalError(ce)
 }
 
 // Ack returns the next ack response from the destination. It returns when

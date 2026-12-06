@@ -238,6 +238,16 @@ Conduit-side call site wraps a matching error (`errors.Is(err, opencdc.ErrIntege
 > for `uint`/`uint64` fields) or as raw JSON, so the value crosses the plugin boundary as bytes.
 > Standalone plugins built with this Conduit's SDK refuse the same value. See #3100.
 
+**Implementation note (2026-12, #3668).** What shipped for the destination leg differs from the nack described
+below. `plugin.integer_not_representable` is registered in `pkg/plugin/codes.go` and applied in
+`connector.Destination.Write`, where the protocol v2 client's refusal comes back. It is a **pipeline-level
+refusal**, not a per-record nack: the whole write fails before anything is sent, the error is wrapped fatal so the
+pipeline degrades instead of looping in recovery, and the DLQ policy is not consulted. Per-record attribution would
+need the batch-split engine changes named in the Summary, and the pipeline-level refusal already meets invariant 6:
+the value is never rounded, dropped or acked. `plugin.number_invalid` and the processor and source legs are not
+covered. The nack and DLQ text below is the design for the per-record route, which is not implemented.
+See `docs/operations/integer-not-representable.md`.
+
 The record is **nacked**, so the pipeline's DLQ policy decides what happens next:
 
 - **Default DLQ** (`builtin:log`, window 1, threshold 0): the pipeline stops and becomes **degraded**,
