@@ -100,3 +100,61 @@ func TestBuiltin_ClientKeysThatChangeData(t *testing.T) {
 		}
 	}
 }
+
+// TestBuiltin_MirrorSourceClientKeys is the regression test for #3648: the
+// MirrorSourceConnector client prefixes (source.cluster., consumer.,
+// source.consumer.) used to report source.cluster.isolation.level=read_committed
+// and source.cluster.auto.offset.reset, and every key a catch-all covered, as
+// "None needed". The source cluster layer is the lowest layer of MirrorMaker's
+// data consumer, so it must be classified like the layers above it.
+func TestBuiltin_MirrorSourceClientKeys(t *testing.T) {
+	e, err := Builtin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const class = "org.apache.kafka.connect.mirror.MirrorSourceConnector"
+	entry := func(key, val string) kcmigrate.Entry {
+		rc := e.Connector(kcmigrate.Connector{Name: "c", Class: class, File: "c.properties", Config: []kcmigrate.KV{{
+			Key: key, Value: kcmigrate.NewValue(val), Origin: kcmigrate.Origin{File: "c.properties", Line: 1, Column: 1},
+		}}})
+		return rc.Entries[0]
+	}
+	for _, prefix := range []string{"source.cluster.", "consumer.", "source.consumer."} {
+		tests := []struct {
+			key, val string
+			blocking bool
+			status   kcmigrate.Status
+		}{
+			{"isolation.level", "read_committed", true, kcmigrate.StatusUnsupported},
+			{"isolation.level", "READ_COMMITTED", true, kcmigrate.StatusUnsupported},
+			{"isolation.level", "read_uncommitted", false, kcmigrate.StatusTranslated},
+			{"auto.offset.reset", "none", true, kcmigrate.StatusUnsupported},
+			{"auto.offset.reset", "earliest", false, kcmigrate.StatusTranslated},
+			{"auto.offset.reset", "latest", false, kcmigrate.StatusTranslated},
+			{"interceptor.classes", "com.example.Drop", true, kcmigrate.StatusUnsupported},
+		}
+		for _, tt := range tests {
+			key := prefix + tt.key
+			t.Run(key+"="+tt.val, func(t *testing.T) {
+				ent := entry(key, tt.val)
+				if ent.Status != tt.status || ent.Blocking != tt.blocking {
+					t.Errorf("status=%s blocking=%v, want status=%s blocking=%v (reason %q)", ent.Status, ent.Blocking, tt.status, tt.blocking, ent.Reason)
+				}
+				if strings.HasPrefix(ent.Fix, "None needed") {
+					t.Errorf("reported as %q", ent.Fix)
+				}
+			})
+		}
+	}
+	// No client prefix of the class reports an unnamed key as "None needed":
+	// a catch-all must say the key is unchecked, not that it needs nothing.
+	for _, prefix := range []string{
+		"source.cluster.", "consumer.", "source.consumer.", "consumer.override.", "target.cluster.",
+		"producer.", "source.producer.", "target.producer.", "admin.", "source.admin.", "target.admin.",
+	} {
+		ent := entry(prefix+"some.unnamed.key", "x")
+		if strings.HasPrefix(ent.Fix, "None needed") {
+			t.Errorf("%ssome.unnamed.key: fix %q", prefix, ent.Fix)
+		}
+	}
+}

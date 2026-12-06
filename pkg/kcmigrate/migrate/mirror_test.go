@@ -359,3 +359,30 @@ func TestMirror_CheckpointNoPipeline(t *testing.T) {
 	}
 	is.True(auxRun(t, true, cfg).OK) // accepted gaps
 }
+
+// Addresses #3648 and #3239. source.cluster.* is the lowest layer of
+// MirrorMaker's data consumer, and its consumer keys used to fall into the
+// "None needed" catch-all: isolation.level=read_committed and
+// auto.offset.reset=none passed unreported, and the latter let the
+// default-setting finisher fill readFromBeginning under a key that says the
+// start position is unknown.
+func TestMirror_SourceClusterConsumerKeys(t *testing.T) {
+	is := is.New(t)
+	res := mmRun(t, "", "source.cluster.isolation.level=read_committed\n")
+	e := entryFor(mmConnector(res), "source.cluster.isolation.level")
+	is.True(e.Blocking)
+	is.True(!strings.HasPrefix(e.Fix, "None needed"))
+
+	res = mmRun(t, "", "source.cluster.auto.offset.reset=none\n")
+	is.True(entryFor(mmConnector(res), "source.cluster.auto.offset.reset").Blocking)
+	_, ok := settings(t, res, "pipelines/mm.yaml", "source")["readFromBeginning"]
+	is.True(!ok) // the blocked key owns it; no default under it
+
+	res = mmRun(t, "", "source.cluster.auto.offset.reset=latest\n")
+	is.Equal(settings(t, res, "pipelines/mm.yaml", "source")["readFromBeginning"], "false")
+	res = mmRun(t, "", "source.cluster.auto.offset.reset=latest\nconsumer.auto.offset.reset=earliest\n")
+	is.Equal(settings(t, res, "pipelines/mm.yaml", "source")["readFromBeginning"], "true") // consumer. wins
+
+	res = mmRun(t, "", "consumer.interceptor.classes=com.example.Drop\n")
+	is.True(entryFor(mmConnector(res), "consumer.interceptor.classes").Blocking)
+}
