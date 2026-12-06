@@ -46,6 +46,7 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl"
+	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/debezium/dbzcodes"
 	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/field"
 	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/flatten"
 	"github.com/conduitio/conduit/pkg/processor/panicguard"
@@ -124,6 +125,43 @@ var fatalCodes = []entry{
 			"Go template over the record; it fires for the same record on every replay. " +
 			"`migrate` emits conditions that read only the record (see FailRecord in pkg/kcmigrate/smt). " +
 			"A hand-written condition that reads the clock or the environment is the author's choice and outside this argument.",
+	},
+	// The deterministic debezium.encode record errors (#3032 design, drift check
+	// 2026-12-03). Each is raised from the record itself and the encoder's own
+	// configuration, never from a remote system, so the same record fails
+	// identically on every attempt and, under the halting DLQ the pipeline-start
+	// hook requires for debezium.encode, would otherwise loop in Recovering.
+	// debezium.registry_unavailable, debezium.latest_schema_mismatch (an operator
+	// can register the schema the source now produces) and
+	// debezium.registry_not_confluent (a configure-time refusal) are deliberately
+	// absent: their cause is external or fixable without touching the record.
+	{
+		Code:     dbzcodes.DescriptorMissing,
+		Argument: "Raised when the record carries no schema descriptor for the topic the encoder derives; a function of the record and the encoder configuration, no I/O. The same record has no descriptor on every replay.",
+	},
+	{
+		Code:     dbzcodes.RecordSchemaMismatch,
+		Argument: "Raised by comparing the record payload to its own descriptor; a function of the record alone. The same record mismatches on every replay.",
+	},
+	{
+		Code:     dbzcodes.ValueOutOfRange,
+		Argument: "Raised when a value does not fit the descriptor's type; a function of the record value and the descriptor, no I/O. The same value is out of range on every replay.",
+	},
+	{
+		Code:     dbzcodes.UnsupportedType,
+		Argument: "Raised from the descriptor type of a field, which the encoder either maps or does not; a function of the record and the encoder, no I/O.",
+	},
+	{
+		Code:     dbzcodes.OldKeyUnavailable,
+		Argument: "Raised when an update or delete record carries no before-image key the encoder needs; a function of the record. The same record lacks it on every replay.",
+	},
+	{
+		Code:     dbzcodes.InvalidName,
+		Argument: "Raised when a name derived from the topic or record is not valid in the output schema; a function of the record and the configuration, no I/O.",
+	},
+	{
+		Code:     dbzcodes.OperationUnsupported,
+		Argument: "Raised from the record's operation (for example truncate), which the encoder does not map; a function of the record, no I/O.",
 	},
 }
 

@@ -20,6 +20,7 @@ import (
 
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
+	_ "github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/debezium" // registers the non-fatal debezium codes the test looks up
 	"github.com/conduitio/conduit/pkg/schemaregistry"
 	"github.com/matryer/is"
 	"google.golang.org/grpc/codes"
@@ -28,6 +29,13 @@ import (
 // wantFatal is the closed list. Adding a code means changing this test, which is
 // where the argument for it gets reviewed.
 var wantFatal = []string{
+	"debezium.descriptor_missing",
+	"debezium.invalid_name",
+	"debezium.old_key_unavailable",
+	"debezium.operation_unsupported",
+	"debezium.record_schema_mismatch",
+	"debezium.unsupported_type",
+	"debezium.value_out_of_range",
 	"field.set.from_missing",
 	"field.set.side_not_structured",
 	"flatten.key_collision",
@@ -107,6 +115,20 @@ func TestClassify_OtherCodesStayNonFatal(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			is := is.New(t)
 			is.True(!cerrors.IsFatalError(Classify(err)))
+		})
+	}
+}
+
+// The external or operator-fixable debezium codes stay non-fatal: a registry
+// that is down keeps recovering, and so does a latest schema an operator can
+// still fix.
+func TestClassify_ExternalDebeziumCodesStayNonFatal(t *testing.T) {
+	for _, reason := range []string{"debezium.registry_unavailable", "debezium.latest_schema_mismatch", "debezium.registry_not_confluent", "debezium.config_invalid"} {
+		t.Run(reason, func(t *testing.T) {
+			is := is.New(t)
+			code, ok := conduiterr.LookupCode(reason)
+			is.True(ok)
+			is.True(!cerrors.IsFatalError(Classify(conduiterr.New(code, "x"))))
 		})
 	}
 }

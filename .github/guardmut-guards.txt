@@ -1,5 +1,6 @@
 # Every `// guard:` marker in pkg/connector, pkg/lifecycle, pkg/lifecycle-poc,
-# pkg/pipeline, pkg/processor, pkg/provisioning, pkg/conduit, pkg/plugin/processor/standalone and pkg/kcmigrate/cutover.
+# pkg/pipeline, pkg/processor, pkg/provisioning, pkg/conduit, pkg/plugin/processor/standalone,
+# pkg/kcmigrate/cutover and pkg/plugin/processor/builtin/impl/debezium.
 # tools/guardmut fails when a name here has no marker (the guard was deleted or
 # renamed) and when a marker is missing here. The workflow also fails a PR that
 # removes a line from this file unless its body has `guardmut-removed: <reason>`.
@@ -8,6 +9,7 @@ classic-dlq-engine-fatal-code-degrades
 classic-processor-panic-nacks-and-stops
 classic-processor-unusable-result-degrades
 classic-reconfigure-refused-after-abandoned-teardown
+classic-startcheck-before-build
 classic-stop-releases-ack-waiters
 classic-teardown-abandoned-marked
 connector-close-skips-plugin-only-when-never-started
@@ -88,10 +90,12 @@ funnel-processor-panic-nacks-batch
 funnel-processor-panicked-refuses-more-records
 funnel-processor-teardown-bounded
 funnel-processor-unusable-result-degrades
+funnel-startcheck-before-build
 funnel-stop-drains-before-teardown
 funnel-teardown-abandoned-marked
 init-legacy-id-alias
 init-position-reset-refused
+latest_schema_matches
 legacy-id-alias
 lifecycle-checkstartable-before-build
 lifecycle-dlq-drops-record-content
@@ -140,6 +144,9 @@ source-ack-bytes-release-closed
 source-ack-bytes-release-delivered
 source-ack-bytes-release-unregistered
 source-teardown-refuses-new-plugin-calls
+startcheck-enabled-must-be-boolean
+startcheck-encoder-must-resolve-builtin
+startcheck-every-path-encoded
 wasm-process-timeout-bounds-call
 wasm-process-timeout-is-coded
 wasm-process-timeout-kills-guest
