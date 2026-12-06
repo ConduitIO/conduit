@@ -169,6 +169,19 @@ var (
 	// restart (invariant 3).
 	CodeDestinationEmptyAckFlood = conduiterr.Register("pipeline.destination_empty_ack_flood", codes.Aborted)
 
+	// CodeDestinationWithheldAcks is returned when a destination has had the most
+	// records the engine will write ahead of acknowledgements outstanding
+	// ((maxInFlightFlushes+2) x the effective batch size, 12000 by default) and
+	// has sent no acknowledgement for destinationStallTimeout (one minute).
+	//
+	// The engine writes ahead of acks so a destination that holds records and
+	// acknowledges only when it has seen enough of them can make progress, but
+	// it cannot know that threshold. A destination whose threshold is above the
+	// bound would otherwise wait for records the engine will not send. Nothing
+	// is acked upstream for the unacknowledged records before this error is
+	// returned, so they are redelivered on restart (invariants 1 and 3).
+	CodeDestinationWithheldAcks = conduiterr.Register("pipeline.destination_withheld_acks", codes.Aborted)
+
 	// CodeRecordExceedsMaxReceiveSize is the error a record is nacked with when
 	// its encoded request alone is larger than connectors.max-receive-record-size,
 	// the largest request a standalone destination connector accepts.

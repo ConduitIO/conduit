@@ -252,3 +252,49 @@ func TestDLQ_NackWaitHonoursContext_AckNeverWaitsForWrite(t *testing.T) {
 	_, written, _, _ := probe.snapshot()
 	is.Equal(written, 1) // only the first record reached the DLQ
 }
+
+// A source that waits for the shared DLQ's write lock is not waiting for the
+// DLQ destination's acks: the wait for the lock must not count toward the stall
+// timeout (#2990), or a slow write by one source would fail every other source
+// with pipeline.destination_withheld_acks. Source A holds the lock inside a
+// write for several times the stall timeout while source B waits for it; both
+// must succeed.
+func TestDLQ_SharedWriteLockWaitDoesNotCountTowardsStall(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	const stall = 100 * time.Millisecond
+
+	probe := &dlqProbe{hold: make(chan struct{}), entered: make(chan struct{}, 4)}
+	dlq := NewDLQ("dlq", probe, log.Test(t), NoOpConnectorMetrics{}, 10_000, 9_999)
+	dlq.task.SetStallTimeout(stall)
+	is.NoErr(dlq.Open(ctx))
+	t.Cleanup(func() { _ = dlq.Close(ctx) })
+
+	type result struct {
+		n   int
+		err error
+	}
+	results := make(chan result, 2)
+	nack := func(prefix string) {
+		n, err := dlq.Nack(ctx, nackedBatch(prefix, 3), "task")
+		results <- result{n, err}
+	}
+
+	go nack("a-")
+	<-probe.entered // A holds the write lock, inside Write
+	go nack("b-")
+	time.Sleep(4 * stall) // B has waited for the lock far longer than the stall timeout
+	close(probe.hold)
+
+	for range 2 {
+		select {
+		case r := <-results:
+			is.NoErr(r.err)
+			is.Equal(r.n, 3)
+		case <-time.After(5 * time.Second):
+			t.Fatal("a Nack did not return")
+		}
+	}
+	_, written, _, _ := probe.snapshot()
+	is.Equal(written, 6)
+}
