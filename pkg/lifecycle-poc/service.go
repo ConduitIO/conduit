@@ -64,6 +64,14 @@ type FailureHandler func(FailureEvent)
 type Service struct {
 	logger log.CtxLogger
 
+	// syncDestinationTasks, set only by tests, keeps a single destination on
+	// the synchronous write-and-wait path that destination fan-out still uses
+	// (no flusher, so the worker's processing lock is held across a write and
+	// its acks). Tests of Worker.Stop's lock-acquisition and partial-arming
+	// paths wedge a write to hold that lock; with the write-ahead (#2990) a
+	// single destination's write is on the flusher and holds nothing.
+	syncDestinationTasks bool
+
 	// errRecoveryCfg configures the bounded-backoff auto-recovery loop that
 	// restarts a pipeline after a transient (non-fatal) error. Shared with the
 	// v1 lifecycle service via the lifecycle.ErrRecoveryCfg type (pure config,
@@ -1725,7 +1733,7 @@ func (s *Service) buildDestinationTasks(
 	// that feeds the destination, never during a pass (see
 	// funnel.DestinationTask.flushDueSync and
 	// docs/design-documents/20261103-archv2-destination-batch-timing.md).
-	if len(tasks) == 1 {
+	if len(tasks) == 1 && !s.syncDestinationTasks {
 		for _, branch := range tasks {
 			if dt, ok := branch[len(branch)-1].(*funnel.DestinationTask); ok {
 				dt.SetPipelined()
@@ -2064,7 +2072,7 @@ func (s *Service) runPipeline(rp *runnablePipeline) error {
 			// failed DLQ write, an exceeded nack threshold) still degrades the
 			// pipeline instead of entering recovery.
 			stopWatch := w.WatchConnectorErrors(ctx, func(err error) {
-				rp.t.Kill(cerrors.Errorf("worker for source %s stopped with error: %w", sourceID, err))
+				rp.t.Kill(cerrors.Errorf("worker for source %s stopped with error: %w", failedSource(sourceID, err), err))
 			})
 			doErr := w.Do(ctx)
 			stopWatch()
@@ -2110,7 +2118,7 @@ func (s *Service) runPipeline(rp *runnablePipeline) error {
 			closeErr := w.Close(context.Background())
 			err := cerrors.Join(doErr, closeErr)
 			if err != nil {
-				err = cerrors.Errorf("worker for source %s stopped with error: %w", sourceID, err)
+				err = cerrors.Errorf("worker for source %s stopped with error: %w", failedSource(sourceID, err), err)
 				// Record the reason on the tomb synchronously, before returning (and
 				// thus before the deferred workersWg.Done() above fires). Without
 				// this, tomb.v2 only records a t.Go'd function's return value in its
@@ -2881,4 +2889,16 @@ func (s *Service) newDLQMetrics(pipelineName string, plugin string) funnel.Conne
 	}
 
 	return funnel.NewDLQMetrics(pipelineName, plugin)
+}
+
+// failedSource is the source a worker's error is about. A destination shared by
+// several sources hands a failed source nack to whichever worker next touches it,
+// so the worker that returns the error is not always the one that owns the
+// failed record: the error then carries the owner (funnel.SourceOwnedError) and
+// the message names that source, not the worker that happened to return it.
+func failedSource(workerSource string, err error) string {
+	if owner, ok := funnel.OwnerSourceID(err); ok {
+		return owner
+	}
+	return workerSource
 }

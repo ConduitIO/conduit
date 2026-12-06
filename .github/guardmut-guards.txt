@@ -60,6 +60,12 @@ cutover-slot-must-be-at-c
 cutover-slot-needs-journal
 cutover-stop-supported
 cutover-wait-passes-c
+dest-ack-position-validated
+dest-stall-excludes-downstream
+dest-stall-fails-closed
+dest-sync-stall-fails-closed
+dest-write-ahead-bound
+dest-write-ahead-fails-closed
 dlq-engine-fatal-code-degrades
 engine-fatal-code-classified
 funnel-ack-rejects-empty-position
