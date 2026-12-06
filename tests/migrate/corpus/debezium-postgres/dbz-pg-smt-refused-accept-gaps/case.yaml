@@ -2,7 +2,7 @@ schemaVersion: 1
 id: dbz-pg-smt-refused-accept-gaps
 family: debezium-postgres
 description: >-
-  A Debezium Postgres connector whose ReplaceField exclude is not translated,
+  A Debezium Postgres connector whose ReplaceField exclude is not translated (it runs on the Debezium envelope, with no unwrap before it),
   run with --accept-gaps alone. The excluded column is one Kafka Connect
   removed; running the pipeline without the chain would deliver it. The chain
   is refused as a whole, kc.smt_unsupported needs --accept-gap-code, so the run

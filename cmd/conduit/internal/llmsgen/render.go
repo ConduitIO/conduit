@@ -227,6 +227,11 @@ func renderLLMSTxt(d generatedData) string {
 		"a standalone (WASM) processor's `Process` call is limited by the processor setting `sdk.process.timeout` (Go duration, default `5m`, read by Conduit and not sent to the processor). " +
 		"On timeout the guest is terminated, the records are nacked with `processor.timeout` and the pipeline degrades; an invalid value is `processor.invalid_process_timeout`. " +
 		"Conduit runs guests with wazero close-on-context-done so a hung guest can be stopped, which makes guest code about 3x to 5x slower per call.\n")
+	b.WriteString("- [Migrated transform chain rejected a record](https://github.com/ConduitIO/conduit/blob/main/docs/operations/smt-record-rejected.md): " +
+		"a pipeline written by `migrate kafka-connect` degrades, instead of recovering, on a record Kafka Connect also fails (`errors.tolerance=none`). " +
+		"The codes are `smt.record_rejected` (the `error` processor's `code` setting; the only accepted value), `flatten.key_collision`, `flatten.not_structured`, " +
+		"`field.set.from_missing` and `field.set.side_not_structured`, all on the closed engine-fatal list under the default dead-letter queue. " +
+		"Nothing is acked or dropped; fix the chain or the data and restart.\n")
 	b.WriteString("- [Pipeline stuck in Recovering](https://github.com/ConduitIO/conduit/blob/main/docs/operations/pipeline-recovering.md): " +
 		"a `Recovering` pipeline's status error names the cause (`cause: nack_no_progress`, `cause: nack` or `cause: other`), the error that ended the last run and, " +
 		"for `nack_no_progress`, the source, position and count of consecutive recoveries with no new record acked; " +
@@ -253,10 +258,14 @@ func renderLLMSTxt(d generatedData) string {
 		"exit 0 clean, 2 on findings or bad input, 3 when the registry is unreachable (never a pass). " +
 		"MCP: `kc_lint`, `kc_diff` (config diff only).\n")
 	b.WriteString("- [Transform chains migrate does not translate](https://github.com/ConduitIO/conduit/blob/main/docs/operations/kafka-connect-smt-refusals.md): " +
-		"`conduit migrate kafka-connect` translates a transform chain all or nothing. A chain it cannot translate exactly is blocking " +
-		"(`kc.smt_unsupported`), and `--accept-gaps` alone does not accept it, because the pipeline would run without the chain " +
-		"(a dropped `ReplaceField` exclude delivers a column Kafka Connect removed). Accept it by code with " +
-		"`--accept-gap-code kc.smt_unsupported`; the MCP tool `kc_migrate` exposes neither flag.\n\n")
+		"`conduit migrate kafka-connect` translates a transform chain all or nothing, and only transforms it reproduces exactly: " +
+		"`Filter`, `TopicNameMatches` (Debezium Postgres, S3 sink), `HasHeaderKey` (S3 sink), `RegexRouter` (Debezium Postgres), " +
+		"and on Debezium Postgres `ExtractNewRecordState` (default mode), `ExtractField` of `after`, `ReplaceField` exclude and rename, `HoistField`, `InsertField` (static field or topic) and `ValueToKey` after the unwrap; " +
+		"`RecordIsTombstone`, `Flatten` and every other transform are refused. A chain it cannot translate exactly is blocking " +
+		"(`kc.smt_unsupported`, `kc.smt_class_unverified`, `kc.smt_debezium_output`), or translates while a converter may write a " +
+		"column default where Conduit writes NULL (`kc.smt_converter_default`). `--accept-gaps` alone accepts none of them, because " +
+		"the pipeline would run without the chain (a dropped `ReplaceField` exclude delivers a column Kafka Connect removed). " +
+		"Accept each by code with `--accept-gap-code <code>`; the MCP tool `kc_migrate` exposes neither flag.\n\n")
 
 	// Static, like Deployment: the suite lives in conduit-connector-sdk, not in
 	// this module, so there is nothing here to derive it from.

@@ -32,6 +32,9 @@ func TestRefusalCodes_CoverEverySourceUse(t *testing.T) {
 	is := is.New(t)
 	byIdent := map[string]string{
 		"CodeSMTUnsupported":          kcmigrate.CodeSMTUnsupported.Reason(),
+		"CodeSMTClassUnverified":      kcmigrate.CodeSMTClassUnverified.Reason(),
+		"CodeSMTConverterDefault":     kcmigrate.CodeSMTConverterDefault.Reason(),
+		"CodeSMTDebeziumOutput":       kcmigrate.CodeSMTDebeziumOutput.Reason(),
 		"CodeKeyUnknown":              kcmigrate.CodeKeyUnknown.Reason(),
 		"CodeTargetCapabilityMissing": kcmigrate.CodeTargetCapabilityMissing.Reason(),
 	}

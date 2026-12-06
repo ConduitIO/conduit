@@ -67,6 +67,27 @@ var (
 	// --accept-gaps alone does not accept it, because the pipeline would run
 	// without the chain; it needs --accept-gap-code kc.smt_unsupported.
 	CodeSMTUnsupported = conduiterr.Register("kc.smt_unsupported", codes.InvalidArgument)
+	// CodeSMTClassUnverified: the connector class has no verified SMT
+	// reference behaviour (Debezium MySQL until it has an oracle suite), so
+	// every transform of its chain is refused, including those that reshape
+	// nothing. Blocking. --accept-gaps alone does not accept it, because the
+	// pipeline would run without the chain; it needs
+	// --accept-gap-code kc.smt_class_unverified.
+	CodeSMTClassUnverified = conduiterr.Register("kc.smt_class_unverified", codes.InvalidArgument)
+	// CodeSMTConverterDefault: a Debezium source's transform chain translates,
+	// but a key or value converter may write a column's schema default where
+	// Conduit writes NULL, so the pipeline would deliver different values
+	// than Kafka Connect did. Blocking. --accept-gaps alone does not accept
+	// it; accepting it by --accept-gap-code kc.smt_converter_default emits the
+	// chain as translated and accepts the difference.
+	CodeSMTConverterDefault = conduiterr.Register("kc.smt_converter_default", codes.InvalidArgument)
+	// CodeSMTDebeziumOutput: a transform that changes the key, the value or
+	// the topic, in a pipeline that writes Debezium-compatible output, whose
+	// encoder works from the source's schema and would break on, or ignore,
+	// the change. Blocking. --accept-gaps alone does not accept it, because
+	// the pipeline would run without the chain; it needs
+	// --accept-gap-code kc.smt_debezium_output.
+	CodeSMTDebeziumOutput = conduiterr.Register("kc.smt_debezium_output", codes.InvalidArgument)
 	// CodeConverterUnsupported: a converter with no Conduit equivalent in
 	// this version. Blocking: the wire format would differ.
 	CodeConverterUnsupported = conduiterr.Register("kc.converter_unsupported", codes.InvalidArgument)

@@ -29,6 +29,7 @@ import (
 	"github.com/conduitio/conduit/pkg/kcmigrate"
 	"github.com/conduitio/conduit/pkg/kcmigrate/migrate"
 	"github.com/conduitio/conduit/pkg/kcmigrate/rules"
+	"github.com/conduitio/conduit/pkg/kcmigrate/smt"
 	"github.com/conduitio/ecdysis"
 )
 
@@ -50,7 +51,7 @@ type KafkaConnectFlags struct {
 	Format     string   `long:"format" usage:"input format instead of detection: properties, json or rest-export"`
 	Strict     bool     `long:"strict" usage:"also fail (exit 2) on approximated entries and accepted gaps"`
 	AcceptGaps bool     `long:"accept-gaps" usage:"do not fail on blocking entries; record them in the report's acceptedGaps"`
-	AcceptCode []string `long:"accept-gap-code" usage:"with --accept-gaps, also accept the entry or note with this code (repeatable); --accept-gaps alone does not accept kc.output_shape_differs (silent data coercion) or kc.smt_unsupported (the pipeline would run without the transform chain Kafka Connect applied)"`
+	AcceptCode []string `long:"accept-gap-code" usage:"with --accept-gaps, also accept the entry or note with this code (repeatable); --accept-gaps alone does not accept kc.output_shape_differs (silent data coercion) or the transform chain codes kc.smt_unsupported, kc.smt_class_unverified, kc.smt_debezium_output (the pipeline would run without the chain Kafka Connect applied) and kc.smt_converter_default (the chain's values differ)"`
 	Verbose    bool     `long:"verbose" usage:"also list keys that were translated with no remark"`
 	Quiet      bool     `long:"quiet" short:"q" usage:"print only findings and the summary"`
 	NoColor    bool     `long:"no-color" usage:"disable colored/glyph output even on a color-capable terminal"`
@@ -61,11 +62,14 @@ type KafkaConnectCommand struct {
 	args  []string
 	flags KafkaConnectFlags
 
-	stdin    io.Reader
-	renderer *ui.Renderer
-	wrote    bool
-	removed  []string
-	written  []string
+	stdin io.Reader
+	// translators replaces the shipped SMT translators in tests that need a
+	// chain to translate; no flag sets it, so production leaves it nil.
+	translators *smt.Registry
+	renderer    *ui.Renderer
+	wrote       bool
+	removed     []string
+	written     []string
 }
 
 func (c *KafkaConnectCommand) Usage() string { return "kafka-connect <input>..." }
@@ -159,6 +163,7 @@ func (c *KafkaConnectCommand) ExecuteWithResult(ctx context.Context) (cecdysis.O
 	res, err := Run(ctx, migrate.Request{
 		Inputs: inputs, Worker: worker, Format: format,
 		Strict: c.flags.Strict, AcceptGaps: c.flags.AcceptGaps, AcceptCodes: c.flags.AcceptCode,
+		Translators: c.translators,
 	})
 	if err != nil {
 		return cecdysis.Outcome{}, err
@@ -239,8 +244,10 @@ func (c *KafkaConnectCommand) renderNextStep(b *strings.Builder, rep *kcmigrate.
 	case ok:
 	case rep.Summary.Blocking > 0 && !c.flags.AcceptGaps:
 		fmt.Fprintln(b, "Fix the ✗ items above, then re-run.")
-	case c.flags.AcceptGaps && namedAcceptanceMissing(rep, c.flags.AcceptCode):
-		fmt.Fprintln(b, "--accept-gaps does not accept a note that reports silent data coercion, or a transform chain that is not translated (the pipeline would run without it); accept each by code with --accept-gap-code kc.output_shape_differs or --accept-gap-code kc.smt_unsupported (see the ✗ findings above).")
+	case c.flags.AcceptGaps && len(namedAcceptanceMissing(rep, c.flags.AcceptCode)) > 0:
+		missing := namedAcceptanceMissing(rep, c.flags.AcceptCode)
+		fmt.Fprintf(b, "--accept-gaps does not accept a note that reports silent data coercion, or a transform chain that is not translated or whose values would differ (the pipeline would run without it); accept each by code: --accept-gap-code %s (see the ✗ findings above).\n",
+			strings.Join(missing, " --accept-gap-code "))
 	default:
 		fmt.Fprintln(b, "--strict: the ⚠ items above and any accepted gaps fail the run.")
 	}
@@ -282,20 +289,27 @@ func (c *KafkaConnectCommand) renderFiles(b *strings.Builder) {
 	}
 }
 
-// namedAcceptanceMissing reports whether a blocking entry or note that needs
-// a named acceptance is in the report and not named in accepted.
-func namedAcceptanceMissing(rep *kcmigrate.Report, accepted []string) bool {
+// namedAcceptanceMissing returns the codes of the blocking entries and notes
+// that need a named acceptance and are not named in accepted, once each, in
+// report order.
+func namedAcceptanceMissing(rep *kcmigrate.Report, accepted []string) []string {
+	var missing []string
+	add := func(code string) {
+		if !slices.Contains(accepted, code) && !slices.Contains(missing, code) {
+			missing = append(missing, code)
+		}
+	}
 	for _, c := range rep.Connectors {
 		for _, e := range c.Entries {
-			if migrate.NeedsNamedAcceptanceEntry(e) && !slices.Contains(accepted, e.Code) {
-				return true
+			if migrate.NeedsNamedAcceptanceEntry(e) {
+				add(e.Code)
 			}
 		}
 		for _, n := range c.Notes {
-			if migrate.NeedsNamedAcceptance(n) && !slices.Contains(accepted, n.Code) {
-				return true
+			if migrate.NeedsNamedAcceptance(n) {
+				add(n.Code)
 			}
 		}
 	}
-	return false
+	return missing
 }

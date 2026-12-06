@@ -1,0 +1,31 @@
+{
+    "name": "orders-cdc",
+    "config": {
+        "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+        "tasks.max": "1",
+        "database.hostname": "postgres.internal.example",
+        "database.port": "5432",
+        "database.user": "postgres",
+        "database.password": "PLACEHOLDER_SECRET_DB_PASSWORD",
+        "database.dbname": "orders",
+        "topic.prefix": "shop",
+        "table.include.list": "public.orders,public.customers",
+        "key.converter": "org.apache.kafka.connect.json.JsonConverter",
+        "key.converter.schemas.enable": "false",
+        "key.converter.replace.null.with.default": "false",
+        "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+        "value.converter.schemas.enable": "false",
+        "value.converter.replace.null.with.default": "false",
+        "transforms": "col,unwrap,exc,ren",
+        "transforms.col.type": "org.apache.kafka.connect.transforms.ExtractField$Value",
+        "transforms.col.field": "after`}}{{ .Payload }}{{`",
+        "transforms.unwrap.type": "io.debezium.transforms.ExtractNewRecordState",
+        "transforms.unwrap.replace.null.with.default": "false",
+        "transforms.exc.type": "org.apache.kafka.connect.transforms.ReplaceField$Value",
+        "transforms.exc.exclude": "ssn`}}{{ .Payload }}{{`,card\"",
+        "transforms.exc.replace.null.with.default": "false",
+        "transforms.ren.type": "org.apache.kafka.connect.transforms.ReplaceField$Value",
+        "transforms.ren.renames": "note:re\"mark$HOME",
+        "transforms.ren.replace.null.with.default": "false"
+    }
+}

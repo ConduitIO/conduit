@@ -197,7 +197,7 @@
             "pointer": "/config/transforms"
           },
           "code": "kc.smt_unsupported",
-          "reason": "The transform chain is not translated, so no processor of it is written: transform dropSsn: This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it.",
+          "reason": "The transform chain is not translated, so no processor of it is written: transform dropSsn: The transform runs on the Debezium envelope (before, after, source, op), which the Conduit Postgres source does not emit: its records are the row. It is translated only after ExtractNewRecordState or ExtractField$Value with field=after.",
           "fix": "Make every transform of the chain translatable (see the entries of each), or keep this connector on Kafka Connect. With --accept-gaps the pipeline runs without any of the chain's transforms.",
           "blocking": true
         },
@@ -209,8 +209,8 @@
             "pointer": "/config/transforms.dropSsn.type"
           },
           "code": "kc.smt_unsupported",
-          "reason": "This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it.",
-          "fix": "Keep this connector on Kafka Connect until a migrate release translates it (SMT compatibility pack, #2960), or replace it by hand with the equivalent processor and remove it from the Kafka Connect config.",
+          "reason": "The transform runs on the Debezium envelope (before, after, source, op), which the Conduit Postgres source does not emit: its records are the row. It is translated only after ExtractNewRecordState or ExtractField$Value with field=after.",
+          "fix": "Move the transform after the unwrap, or keep this connector on Kafka Connect.",
           "blocking": true
         },
         {
@@ -221,8 +221,8 @@
             "pointer": "/config/transforms.dropSsn.exclude"
           },
           "code": "kc.smt_unsupported",
-          "reason": "Part of the transform dropSsn (org.apache.kafka.connect.transforms.ReplaceField$Value), which is not translated. This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it.",
-          "fix": "Keep this connector on Kafka Connect until a migrate release translates it (SMT compatibility pack, #2960), or replace it by hand with the equivalent processor and remove it from the Kafka Connect config.",
+          "reason": "Part of the transform dropSsn (org.apache.kafka.connect.transforms.ReplaceField$Value), which is not translated. The transform runs on the Debezium envelope (before, after, source, op), which the Conduit Postgres source does not emit: its records are the row. It is translated only after ExtractNewRecordState or ExtractField$Value with field=after.",
+          "fix": "Move the transform after the unwrap, or keep this connector on Kafka Connect.",
           "blocking": true
         }
       ],

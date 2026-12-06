@@ -16,13 +16,16 @@ package migrate
 
 import (
 	"context"
+	"os"
 	"slices"
 	"strings"
 	"testing"
+	"testing/fstest"
 
 	"github.com/conduitio/conduit/pkg/kcmigrate"
 	"github.com/conduitio/conduit/pkg/kcmigrate/rules"
 	"github.com/conduitio/conduit/pkg/kcmigrate/smt"
+	"github.com/conduitio/conduit/pkg/kcmigrate/smt/smttest"
 	"github.com/matryer/is"
 )
 
@@ -159,13 +162,20 @@ func pgChain(chain string) string {
 
 func runPG(t *testing.T, config string, accept bool, codes ...string) Result {
 	t.Helper()
+	return runReal(t, "pg.properties", config, nil, accept, codes...)
+}
+
+// runReal runs config through the production rules, with translators (nil for
+// the shipped, empty registry).
+func runReal(t *testing.T, name, config string, translators *smt.Registry, accept bool, codes ...string) Result {
+	t.Helper()
 	e, err := rules.Builtin()
 	if err != nil {
 		t.Fatal(err)
 	}
 	res, err := Run(context.Background(), e, withValidator(Request{
 		ConduitVersion: "v", RequiredSettings: BuiltinRequired, AcceptGaps: accept, AcceptCodes: codes,
-		Inputs: []kcmigrate.Input{in("pg.properties", config)},
+		Inputs: []kcmigrate.Input{in(name, config)}, Translators: translators,
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -184,6 +194,8 @@ func TestSMT_RefusedChain_PlainAcceptGapsStaysBlocking(t *testing.T) {
 	const code = "kc.smt_unsupported"
 	chains := map[string]string{
 		"ReplaceField exclude": "transforms=drop\ntransforms.drop.type=org.apache.kafka.connect.transforms.ReplaceField$Value\ntransforms.drop.exclude=ssn\n",
+		"ReplaceField include after a valid unwrap": "transforms=u,inc\ntransforms.u.type=io.debezium.transforms.ExtractNewRecordState\ntransforms.u.replace.null.with.default=false\n" +
+			"transforms.inc.type=org.apache.kafka.connect.transforms.ReplaceField$Value\ntransforms.inc.include=id\ntransforms.inc.replace.null.with.default=false\n",
 		"PartitionRouting only": "transforms=route\ntransforms.route.type=io.debezium.transforms.partitions.PartitionRouting\n" +
 			"transforms.route.partition.payload.fields=change.customer_id\ntransforms.route.partition.topic.num=6\n",
 	}
@@ -219,4 +231,216 @@ func TestSMT_RefusedChain_PlainAcceptGapsStaysBlocking(t *testing.T) {
 			is.True(!strings.Contains(file(res, "pipelines/orders-cdc.yaml"), "processors:"))
 		})
 	}
+}
+
+const (
+	filterClass    = "org.apache.kafka.connect.transforms.Filter"
+	tombstoneClass = "org.apache.kafka.connect.transforms.predicates.RecordIsTombstone"
+	shapeCode      = "kc.output_shape_differs"
+)
+
+// realFilter registers the fixture Drop translator for the real Filter class
+// and Always for RecordIsTombstone, so a test runs real class names through
+// a class migrate handles. The registry does not mark any class Supported:
+// the production default deny stays on.
+func realFilter() *smt.Registry {
+	return smttest.Aliased(map[string]string{filterClass: smttest.Drop}, map[string]string{tombstoneClass: smttest.Always})
+}
+
+const tombstoneFilter = "transforms=f\ntransforms.f.type=" + filterClass + "\ntransforms.f.predicate=tomb\n" +
+	"predicates=tomb\npredicates.tomb.type=" + tombstoneClass + "\n"
+
+func gapCodes(res Result, key string) []string {
+	var out []string
+	for _, g := range res.Report.AcceptedGaps {
+		if g.Key == key {
+			out = append(out, g.Code)
+		}
+	}
+	return out
+}
+
+// TestSMT_MySQLChain_NeedsNamedAcceptance: Filter and RecordIsTombstone do
+// not reshape anything, and a translator for them is registered, yet on
+// Debezium MySQL (no verified reference behaviour: its tombstone behaviour is
+// UNVERIFIED and it writes zero values for NULL) the chain is refused with
+// kc.smt_class_unverified, and --accept-gaps alone does not accept it. The
+// MySQL output-shape note is named in every run, so the chain is the only
+// thing left to accept. The same chain on the Postgres source translates.
+func TestSMT_MySQLChain_NeedsNamedAcceptance(t *testing.T) {
+	const code = "kc.smt_class_unverified"
+	is := is.New(t)
+	cfg := mysqlBase + "database.include.list=shop\ndatabase.ssl.mode=disabled\ntable.include.list=shop.orders\n" + tombstoneFilter
+
+	res := runReal(t, "my.properties", cfg, realFilter(), true, shapeCode)
+	is.True(!res.OK)
+	rc := res.Report.Connectors[0]
+	is.Equal(rc.PipelineStatus, kcmigrate.PipelineStopped)
+	is.Equal(entryFor(rc, "transforms").Code, code)        // the chain-level entry carries the one code to name
+	is.Equal(entryFor(rc, "transforms.f.type").Code, code) // the Filter is refused though a translator exists
+	is.Equal(entryFor(rc, "predicates.tomb.type").Code, code)
+	is.True(len(gapCodes(res, "transforms")) == 0)
+	is.True(!strings.Contains(file(res, "pipelines/my.yaml"), "plugin: filter"))
+
+	res = runReal(t, "my.properties", cfg, realFilter(), false, shapeCode, code) // names alone accept nothing
+	is.True(!res.OK)
+
+	res = runReal(t, "my.properties", cfg, realFilter(), true, shapeCode, code)
+	is.True(res.OK)
+	is.Equal(res.Report.Connectors[0].PipelineStatus, kcmigrate.PipelineRunning)
+	is.Equal(gapCodes(res, "transforms"), []string{code})
+	is.True(!strings.Contains(file(res, "pipelines/my.yaml"), "processors:")) // runs without the chain
+
+	// Control: the Postgres source is verified, so the same chain translates.
+	res = runReal(t, "pg.properties", pgChain(keepNull+tombstoneFilter), realFilter(), false)
+	rc = res.Report.Connectors[0]
+	is.Equal(entryFor(rc, "transforms.f.type").Status, kcmigrate.StatusTranslated)
+	is.True(strings.Contains(file(res, "pipelines/orders-cdc.yaml"), "plugin: filter"))
+}
+
+// keepNull makes both JsonConverters keep NULL, so the converter default is
+// not what a test is about.
+const keepNull = "key.converter.replace.null.with.default=false\nvalue.converter.replace.null.with.default=false\n"
+
+// TestSMT_ConverterDefault_NeedsNamedAcceptance: a Debezium Postgres chain
+// that translates still hands the consumer a column default where Kafka
+// Connect's JsonConverter (default replace.null.with.default=true) wrote one
+// and Conduit writes NULL. The chain is emitted, but the run is blocking
+// under kc.smt_converter_default and --accept-gaps alone does not accept it.
+// Naming it accepts the difference and lists it. With both converters keeping
+// NULL (or writing no schema) nothing blocks; a connector with no chain keeps
+// the non-blocking note.
+func TestSMT_ConverterDefault_NeedsNamedAcceptance(t *testing.T) {
+	const code = "kc.smt_converter_default"
+	is := is.New(t)
+	cfg := pgChain(tombstoneFilter) // JsonConverter at its default
+	// topic.prefix (needs the Debezium output mode) is the connector's own
+	// plain blocking finding; --accept-gaps alone accepts it.
+
+	res := runReal(t, "pg.properties", cfg, realFilter(), true)
+	is.True(!res.OK)
+	rc := res.Report.Connectors[0]
+	is.Equal(rc.PipelineStatus, kcmigrate.PipelineStopped)
+	e := entryFor(rc, "transforms")
+	is.Equal(e.Code, code)
+	is.True(e.Blocking)
+	is.True(e.Target != nil)                                                            // the chain is emitted
+	is.True(strings.Contains(file(res, "pipelines/orders-cdc.yaml"), "plugin: filter")) // and written, stopped
+	is.Equal(entryFor(rc, "transforms.f.type").Status, kcmigrate.StatusTranslated)
+	is.Equal(len(gapCodes(res, "transforms")), 0)
+	is.True(strings.Contains(e.Fix, "replace.null.with.default=false"))
+
+	res = runReal(t, "pg.properties", cfg, realFilter(), false, code) // a name alone accepts nothing
+	is.True(!res.OK)
+
+	res = runReal(t, "pg.properties", cfg, realFilter(), true, code)
+	is.True(res.OK)
+	is.Equal(res.Report.Connectors[0].PipelineStatus, kcmigrate.PipelineRunning)
+	is.Equal(gapCodes(res, "transforms"), []string{code}) // the report says what was accepted
+	is.True(strings.Contains(file(res, "pipelines/orders-cdc.yaml"), "plugin: filter"))
+
+	// Converters that keep NULL: no converter-default entry.
+	res = runReal(t, "pg.properties", pgChain(keepNull+tombstoneFilter), realFilter(), true)
+	is.True(res.OK)
+	is.Equal(entryFor(res.Report.Connectors[0], "transforms").Status, kcmigrate.StatusTranslated)
+
+	// One side left on is enough to block.
+	oneSide := "key.converter.replace.null.with.default=false\n"
+	res = runReal(t, "pg.properties", pgChain(oneSide+tombstoneFilter), realFilter(), true)
+	is.True(!res.OK)
+	is.Equal(entryFor(res.Report.Connectors[0], "transforms").Code, code)
+
+	// A converter this version does not model is not known to keep NULL.
+	unknown := strings.NewReplacer(
+		"key.converter=org.apache.kafka.connect.json.JsonConverter", "key.converter=com.example.MyConverter",
+		"value.converter=org.apache.kafka.connect.json.JsonConverter", "value.converter=com.example.MyConverter",
+	).Replace(pgChain(tombstoneFilter))
+	res = runReal(t, "pg.properties", unknown, realFilter(), true)
+	is.True(!res.OK)
+
+	// No chain: the unchanged rule, a non-blocking note.
+	res = runPG(t, pgChain(""), true)
+	for _, n := range res.Report.Connectors[0].Notes {
+		if n.Code == kcmigrate.CodeDefaultDiffers.Reason() {
+			is.True(!n.Blocking)
+		}
+	}
+	is.Equal(entryFor(res.Report.Connectors[0], "transforms").Code, "") // no transforms key at all
+}
+
+// dbzEngine is the production shared rules plus the example source class with
+// two extra keys: one writes the Kafka destination's topic, one writes the
+// source's debezium.enabled, the setting the Debezium output mode follows.
+func dbzEngine(t *testing.T) *rules.Engine {
+	t.Helper()
+	fs := fstest.MapFS{}
+	for name, path := range map[string]string{"shared.yaml": "../rules/data/shared.yaml", "example.yaml": "../rules/testdata/valid/example-source.yaml"} {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if name == "example.yaml" {
+			b = append(b, []byte("  - key: example.topic\n    status: translated\n    emit: {kind: setting, side: destination, name: topic}\n    diff: behavior\n"+
+				"  - key: example.dbz\n    status: translated\n    emit: {kind: setting, side: source, name: debezium.enabled}\n    diff: behavior\n")...)
+		}
+		fs[name] = &fstest.MapFile{Data: b}
+	}
+	e, err := rules.Load(fs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+// TestSMT_DebeziumOutput_NeedsNamedAcceptance: in Debezium-compatible output
+// mode the encoder works from the source's schema, so an SMT that changes the
+// value (a reshaping field.exclude) or the topic is refused with
+// kc.smt_debezium_output, and --accept-gaps alone does not accept it. A
+// transform that changes neither (a filter) still translates.
+func TestSMT_DebeziumOutput_NeedsNamedAcceptance(t *testing.T) {
+	const code = "kc.smt_debezium_output"
+	run := func(dbz string, chain string, accept bool, codes ...string) Result {
+		t.Helper()
+		res, err := Run(context.Background(), dbzEngine(t), withValidator(Request{
+			Inputs:         []kcmigrate.Input{in("c.properties", smtBase+dbz+chain)},
+			ConduitVersion: "v", Translators: smttest.Registry(), AcceptGaps: accept, AcceptCodes: codes,
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	chains := map[string]string{
+		"value reshape": "transforms=s\ntransforms.s.type=" + smttest.Split + "$Value\ntransforms.s.a=x\n",
+		"topic rewrite": "transforms=r\ntransforms.r.type=" + smttest.Route + "\n",
+	}
+	for name, chain := range chains {
+		t.Run(name, func(t *testing.T) {
+			is := is.New(t)
+			res := run("example.dbz=true\n", chain, true)
+			is.True(!res.OK)
+			rc := res.Report.Connectors[0]
+			is.Equal(rc.PipelineStatus, kcmigrate.PipelineStopped)
+			is.Equal(entryFor(rc, "transforms").Code, code)
+			is.True(len(gapCodes(res, "transforms")) == 0)
+			is.True(!strings.Contains(file(res, "pipelines/c.yaml"), "processors:"))
+
+			res = run("example.dbz=true\n", chain, false, code) // a name alone accepts nothing
+			is.True(!res.OK)
+
+			res = run("example.dbz=true\n", chain, true, code)
+			is.True(res.OK)
+			is.Equal(gapCodes(res, "transforms"), []string{code})
+			is.True(!strings.Contains(file(res, "pipelines/c.yaml"), "processors:"))
+
+			// The same chain without the output mode translates.
+			res = run("", chain, false)
+			is.True(res.OK)
+		})
+	}
+
+	is := is.New(t)
+	res := run("example.dbz=true\n", "transforms=d\ntransforms.d.type="+smttest.Drop+"\n", false)
+	is.True(res.OK) // a filter changes no key, value or topic
+	is.True(strings.Contains(file(res, "pipelines/c.yaml"), "plugin: filter"))
 }
