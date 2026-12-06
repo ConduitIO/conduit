@@ -24,7 +24,7 @@ expect:
     - {key: mode, status: approximated, blocking: true, code: kc.key_approximated}
     - {key: table.whitelist, status: unsupported, blocking: true, code: kc.key_unsupported}
     - {key: topic.prefix, status: translated, blocking: false}
-    - {key: transforms, status: unsupported, blocking: true, code: kc.smt_unsupported}
+    - {key: transforms, status: unsupported, blocking: true, code: kc.smt_class_unverified}
 covers:
   - class: io.confluent.connect.jdbc.JdbcSourceConnector
     keys: [connection.url, connection.user, connection.password, mode, timestamp.column.name, table.whitelist, topic.prefix]

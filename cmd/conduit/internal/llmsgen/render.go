@@ -234,12 +234,26 @@ func renderLLMSTxt(d generatedData) string {
 		"a standalone (WASM) processor's `Process` call is limited by the processor setting `sdk.process.timeout` (Go duration, default `5m`, read by Conduit and not sent to the processor). " +
 		"On timeout the guest is terminated, the records are nacked with `processor.timeout` and the pipeline degrades; an invalid value is `processor.invalid_process_timeout`. " +
 		"Conduit runs guests with wazero close-on-context-done so a hung guest can be stopped, which makes guest code about 3x to 5x slower per call.\n")
+	b.WriteString("- [Migrated transform chain rejected a record](https://github.com/ConduitIO/conduit/blob/main/docs/operations/smt-record-rejected.md): " +
+		"a pipeline written by `migrate kafka-connect` degrades, instead of recovering, on a record Kafka Connect also fails (`errors.tolerance=none`). " +
+		"The codes are `smt.record_rejected` (the `error` processor's `code` setting; the only accepted value), `flatten.key_collision`, `flatten.not_structured`, " +
+		"`field.set.from_missing` and `field.set.side_not_structured`, all on the closed engine-fatal list under the default dead-letter queue. " +
+		"Nothing is acked or dropped; fix the chain or the data and restart.\n")
 	b.WriteString("- [Pipeline stuck in Recovering](https://github.com/ConduitIO/conduit/blob/main/docs/operations/pipeline-recovering.md): " +
 		"a `Recovering` pipeline's status error names the cause (`cause: nack_no_progress`, `cause: nack` or `cause: other`), the error that ended the last run and, " +
 		"for `nack_no_progress`, the source, position and count of consecutive recoveries with no new record acked; " +
 		"`conduit_pipeline_recoveries_total{pipeline_name,cause}` counts recoveries. A rising `nack_no_progress` count means a record the destination rejects " +
 		"and the default dead-letter queue does not take. `pipelines.error-recovery.max-same-record-retries` (default `-1`, off; the default will change to `10` " +
 		"in a future release) degrades the pipeline with `pipeline.record_recovery_exhausted` after that many such recoveries of one source; nothing is acked or dropped.\n")
+	b.WriteString("- [Debezium-compatible output](https://github.com/ConduitIO/conduit/blob/main/docs/operations/debezium-compatible-output.md): " +
+		"the built-in Postgres source with `debezium.enabled`, a last `debezium.encode` processor and the Kafka destination write Debezium's topics, keys, envelope, " +
+		"Schema Registry subjects and tombstones (compat `2.6` and `3.5`, Avro or JSON). The pipeline is checked when it starts " +
+		"(`debezium.encode_not_last`, `debezium.encode_destination_unsupported`, `debezium.dlq_not_halting`, `debezium.encode_missing`, " +
+		"`debezium.standalone_before_encode`, and the others in " +
+		"[docs/operations/debezium-output-start-checks.md](https://github.com/ConduitIO/conduit/blob/main/docs/operations/debezium-output-start-checks.md)). " +
+		"Not built yet: the snapshot (6c), the `<prefix>.message` events and truncate from the source, and the migrate rules (9). " +
+		"In Debezium mode the source fails with `debezium.logical_message_unsupported` on a logical decoding message and the pipeline retries in `Recovering` while the replication slot holds WAL on the database server (watch `pg_replication_slots` with `pg_wal_lsn_diff`; the disk can fill); setting `debezium.skipLogicalMessages` and restarting (a YAML-provisioned pipeline: restart Conduit; an API pipeline: stop, `PUT` the full connector config with `plugin`, start) skips (and loses) the message. " +
+		"`acks: all` and a Confluent registry are enforced at run time (`KAFKA_ACKS_REQUIRED`, `debezium.registry_not_confluent`), not at start.\n")
 	b.WriteString("- [File access](https://github.com/ConduitIO/conduit/blob/main/docs/operations/file-access.md): " +
 		"the `file` connector and `custom.javascript` (`script.path`, `require()`) are confined to the operator's " +
 		"`connectors.file.allowed-dirs` and `processors.javascript.allowed-dirs` (`config.path_not_allowed`).\n")
@@ -258,7 +272,16 @@ func renderLLMSTxt(d generatedData) string {
 		"as identity, behavior, tuning or secret (`--fail-on identity|behavior|any`) and, with `--registry-url` and " +
 		"`--schema SUBJECT=FILE`, checks schema compatibility against a Schema Registry (read-only). Both support `--json`; " +
 		"exit 0 clean, 2 on findings or bad input, 3 when the registry is unreachable (never a pass). " +
-		"MCP: `kc_lint`, `kc_diff` (config diff only).\n\n")
+		"MCP: `kc_lint`, `kc_diff` (config diff only).\n")
+	b.WriteString("- [Transform chains migrate does not translate](https://github.com/ConduitIO/conduit/blob/main/docs/operations/kafka-connect-smt-refusals.md): " +
+		"`conduit migrate kafka-connect` translates a transform chain all or nothing, and only transforms it reproduces exactly: " +
+		"`Filter`, `TopicNameMatches` (Debezium Postgres, S3 sink), `HasHeaderKey` (S3 sink), `RegexRouter` (Debezium Postgres), " +
+		"and on Debezium Postgres `ExtractNewRecordState` (default mode), `ExtractField` of `after`, `ReplaceField` exclude and rename, `HoistField`, `InsertField` (static field or topic) and `ValueToKey` after the unwrap; " +
+		"`RecordIsTombstone`, `Flatten` and every other transform are refused. A chain it cannot translate exactly is blocking " +
+		"(`kc.smt_unsupported`, `kc.smt_class_unverified`, `kc.smt_debezium_output`), or translates while a converter may write a " +
+		"column default where Conduit writes NULL (`kc.smt_converter_default`). `--accept-gaps` alone accepts none of them, because " +
+		"the pipeline would run without the chain (a dropped `ReplaceField` exclude delivers a column Kafka Connect removed). " +
+		"Accept each by code with `--accept-gap-code <code>`; the MCP tool `kc_migrate` exposes neither flag.\n\n")
 
 	// Static, like Deployment: the suite lives in conduit-connector-sdk, not in
 	// this module, so there is nothing here to derive it from.

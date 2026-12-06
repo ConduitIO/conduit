@@ -220,3 +220,206 @@ func TestGoldenDiffAvro(t *testing.T) {
 		t.Fatal("a changed row byte decoded to the same value")
 	}
 }
+
+// freshFromCommitted builds what a Conduit pipeline would write from a
+// committed capture: the same messages without the snapshot reads, the
+// transaction topic and the logical messages, as the real pipeline does not
+// produce them yet. edit may change the kept events.
+func freshFromCommitted(t *testing.T, version, converter string, edit func(ev map[string]any)) string {
+	t.Helper()
+	root := t.TempDir()
+	dst := filepath.Join(root, version, converter)
+	if err := os.MkdirAll(dst, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(golden, version, converter)
+	if b, err := os.ReadFile(filepath.Join(src, "schemas.json")); err == nil {
+		if err := os.WriteFile(filepath.Join(dst, "schemas.json"), b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	evs, err := readEvents(filepath.Join(src, "events.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reg *registry
+	if converter == "avro" {
+		if reg, err = loadRegistry(filepath.Join(src, "schemas.json")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	kept, _, err := streamOnlyDrop(evs, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	renumber(kept)
+	var out bytes.Buffer
+	for _, ev := range kept {
+		b, err := json.Marshal(ev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(b, &m); err != nil {
+			t.Fatal(err)
+		}
+		if edit != nil {
+			edit(m)
+		}
+		enc, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out.Write(enc)
+		out.WriteByte('\n')
+	}
+	if err := os.WriteFile(filepath.Join(dst, "events.jsonl"), out.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+func withStreamOnly(t *testing.T) {
+	t.Helper()
+	streamOnly = true
+	t.Cleanup(func() { streamOnly = false })
+}
+
+// TestStreamOnly_DropsOnlyWhatIsNotProducedAndComparesTheRest: a capture
+// without the snapshot reads, the transaction topic and the logical messages
+// reproduces its committed original in stream-only mode, and the same capture
+// fails in the default mode (the dropped events are missing).
+func TestStreamOnly_DropsOnlyWhatIsNotProducedAndComparesTheRest(t *testing.T) {
+	for _, tc := range []struct{ version, converter string }{
+		{"2.7.4", "json"}, {"3.7.0", "json-txmeta"}, {"3.7.0", "avro"},
+	} {
+		t.Run(tc.version+"/"+tc.converter, func(t *testing.T) {
+			fresh := freshFromCommitted(t, tc.version, tc.converter, nil)
+			committed := committedRoot(t, tc.version, tc.converter)
+
+			diffs, err := compareRoots(committed, fresh)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(diffs) == 0 {
+				t.Fatal("the default mode must notice the missing snapshot, transaction and message events")
+			}
+
+			withStreamOnly(t)
+			diffs, err = compareRoots(committed, fresh)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(diffs) != 0 {
+				t.Fatalf("stream-only mode reported differences for an identical stream:\n%s", strings.Join(diffs, "\n"))
+			}
+		})
+	}
+}
+
+// TestStreamOnly_StillFailsOnADifference: dropping is not forgiving. A changed
+// value byte, a dropped streaming event and an extra event all fail.
+func TestStreamOnly_StillFailsOnADifference(t *testing.T) {
+	committed := committedRoot(t, "2.7.4", "json")
+	withStreamOnly(t)
+
+	changed := false
+	root := freshFromCommitted(t, "2.7.4", "json", func(ev map[string]any) {
+		v, _ := ev["value"].(map[string]any)
+		if v == nil || changed {
+			return
+		}
+		if s, ok := v["text"].(string); ok && strings.Contains(s, `"op":"c"`) {
+			v["text"] = strings.Replace(s, `"op":"c"`, `"op":"u"`, 1)
+			changed = true
+		}
+	})
+	if !changed {
+		t.Fatal("no create event to change")
+	}
+	diffs, err := compareRoots(committed, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(diffs) == 0 {
+		t.Fatal("a changed op was not reported")
+	}
+
+	// one streaming event missing
+	root = freshFromCommitted(t, "2.7.4", "json", nil)
+	path := filepath.Join(root, "2.7.4", "json", "events.jsonl")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := bytes.Split(bytes.TrimSpace(b), []byte("\n"))
+	if len(lines) < 2 {
+		t.Fatal("capture too short")
+	}
+	if err := os.WriteFile(path, append(bytes.Join(lines[:len(lines)-2], []byte("\n")), '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	diffs, err = compareRoots(committed, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(diffs) == 0 {
+		t.Fatal("a missing streaming event was not reported")
+	}
+}
+
+// TestStreamOnly_AvroIgnoresPartitionsAndIDsButNotValues: the same events on
+// other partitions pass (the schema ID in the key bytes picks the partition, and
+// two empty registries assign IDs in a different order), a different schema text
+// for a subject fails.
+func TestStreamOnly_AvroIgnoresPartitionsAndIDsButNotValues(t *testing.T) {
+	withStreamOnly(t)
+	committed := committedRoot(t, "2.7.4", "avro")
+
+	moved := freshFromCommitted(t, "2.7.4", "avro", func(ev map[string]any) {
+		ev["partition"] = float64(7)
+	})
+	diffs, err := compareRoots(committed, moved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(diffs) != 0 {
+		t.Fatalf("partitions must not matter for Avro in stream-only mode:\n%s", strings.Join(diffs, "\n"))
+	}
+
+	bad := freshFromCommitted(t, "2.7.4", "avro", nil)
+	path := filepath.Join(bad, "2.7.4", "avro", "schemas.json")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f struct {
+		Subjects map[string][]map[string]any `json:"subjects"`
+		IDs      map[string]any              `json:"ids"`
+	}
+	if err := json.Unmarshal(b, &f); err != nil {
+		t.Fatal(err)
+	}
+	for subject, vs := range f.Subjects {
+		if !strings.HasSuffix(subject, "-value") {
+			continue
+		}
+		s := vs[len(vs)-1]["schema"].(string)
+		vs[len(vs)-1]["schema"] = strings.Replace(s, `"name":"op"`, `"name":"opx"`, 1)
+		break
+	}
+	nb, err := json.Marshal(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, nb, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	diffs, err = compareRoots(committed, bad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(diffs) == 0 {
+		t.Fatal("a different registered schema was not reported")
+	}
+}

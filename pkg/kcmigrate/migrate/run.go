@@ -66,10 +66,12 @@ type Request struct {
 	// AcceptGaps records blocking entries and notes in the report's
 	// acceptedGaps instead of failing the run.
 	AcceptGaps bool
-	// AcceptCodes names the codes of the notes in NamedAcceptanceCodes that
-	// the caller accepts. --accept-gaps alone never accepts those notes: they
-	// state silent data coercion, and a blanket flag would wave them through
-	// together with harmless gaps. It has no effect without AcceptGaps.
+	// AcceptCodes names the codes of the entries and notes in
+	// NamedAcceptanceCodes, and of the notes in NamedAcceptanceRules, that
+	// the caller accepts. --accept-gaps alone never accepts those: they state
+	// silent data coercion or a transform chain the pipeline runs without,
+	// and a blanket flag would wave them through together with harmless gaps.
+	// It has no effect without AcceptGaps.
 	AcceptCodes []string
 	// ConduitVersion goes into the report's generator.
 	ConduitVersion string
@@ -439,7 +441,7 @@ func pipelineStatus(rc kcmigrate.ReportConnector, state string, req Request, wor
 		return kcmigrate.PipelineStopped
 	}
 	if req.AcceptGaps {
-		if len(unacceptedNotes(rc, req)) > 0 {
+		if namedAcceptanceUnmet(rc, req) {
 			return kcmigrate.PipelineStopped
 		}
 		return kcmigrate.PipelineRunning
@@ -627,9 +629,33 @@ var NamedAcceptanceRules = []string{
 	esRuleKeyID,
 }
 
+// NamedAcceptanceCodes are the codes of blocking entries, and of blocking
+// notes, that --accept-gaps alone does not accept. They are the SMT chain
+// refusals: accepting one lets the pipeline run without the chain Kafka
+// Connect applied (a dropped Filter delivers records Kafka Connect dropped, a
+// dropped ReplaceField delivers a column it removed, a dropped RegexRouter
+// writes another topic), so a blanket flag must not wave it through together
+// with harmless gaps. Such an entry is accepted by naming its code
+// (--accept-gap-code). Every code in smt.RefusalCodes is here unless it only
+// ever appears in a chain whose transforms entry carries one of these
+// (TestNamedAcceptance_EverySMTRefusalCodeIsListed). Like NamedAcceptanceRules
+// it is a Go table, not rule data, so the report's JSON shape is unchanged.
+var NamedAcceptanceCodes = []string{
+	kcmigrate.CodeSMTUnsupported.Reason(),
+	kcmigrate.CodeSMTClassUnverified.Reason(),
+	kcmigrate.CodeSMTConverterDefault.Reason(),
+	kcmigrate.CodeSMTDebeziumOutput.Reason(),
+}
+
 // NeedsNamedAcceptance reports whether --accept-gaps alone does not accept n.
 func NeedsNamedAcceptance(n kcmigrate.Note) bool {
-	return n.Blocking && slices.Contains(NamedAcceptanceRules, n.Rule)
+	return n.Blocking && (slices.Contains(NamedAcceptanceRules, n.Rule) || slices.Contains(NamedAcceptanceCodes, n.Code))
+}
+
+// NeedsNamedAcceptanceEntry reports whether --accept-gaps alone does not
+// accept e. It is the entry counterpart of NeedsNamedAcceptance.
+func NeedsNamedAcceptanceEntry(e kcmigrate.Entry) bool {
+	return e.Blocking && slices.Contains(NamedAcceptanceCodes, e.Code)
 }
 
 // unacceptedNotes returns the blocking notes of rc that need a named
@@ -644,11 +670,38 @@ func unacceptedNotes(rc kcmigrate.ReportConnector, req Request) []kcmigrate.Note
 	return out
 }
 
+// unacceptedEntries returns the blocking entries of rc that need a named
+// acceptance the request does not give. acceptedGaps, verdict and
+// pipelineStatus all ask it, so no path can treat an unaccepted code as
+// accepted.
+func unacceptedEntries(rc kcmigrate.ReportConnector, req Request) []kcmigrate.Entry {
+	var out []kcmigrate.Entry
+	for _, e := range rc.Entries {
+		if entryNeedsMoreAcceptance(e, req) {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// entryNeedsMoreAcceptance reports whether e needs a named acceptance the
+// request does not give.
+func entryNeedsMoreAcceptance(e kcmigrate.Entry, req Request) bool {
+	return NeedsNamedAcceptanceEntry(e) && !slices.Contains(req.AcceptCodes, e.Code)
+}
+
+// namedAcceptanceUnmet reports whether rc holds a blocking entry or note that
+// needs a named acceptance the request does not give. Plain AcceptGaps never
+// satisfies it.
+func namedAcceptanceUnmet(rc kcmigrate.ReportConnector, req Request) bool {
+	return len(unacceptedNotes(rc, req)) > 0 || len(unacceptedEntries(rc, req)) > 0
+}
+
 func acceptedGaps(rep *kcmigrate.Report, req Request) []kcmigrate.AcceptedGap {
 	gaps := []kcmigrate.AcceptedGap{}
 	for _, c := range rep.Connectors {
 		for _, e := range c.Entries {
-			if e.Blocking {
+			if e.Blocking && !entryNeedsMoreAcceptance(e, req) {
 				origin := e.Origin
 				gaps = append(gaps, kcmigrate.AcceptedGap{Connector: c.Name, Code: e.Code, Key: e.Key, Origin: &origin})
 			}
@@ -668,7 +721,7 @@ func verdict(rep *kcmigrate.Report, req Request) bool {
 		return false
 	}
 	for _, c := range rep.Connectors {
-		if len(unacceptedNotes(c, req)) > 0 {
+		if namedAcceptanceUnmet(c, req) {
 			return false
 		}
 	}
@@ -825,8 +878,16 @@ func (ct chainTranslator) env(plan *emit.Plan, path string, offset int, ds, work
 	env := smt.Env{
 		Scope: plan.Scope(), Source: plan.Plugin(emit.SideSource), Destination: plan.Plugin(emit.SideDestination),
 		ProcessorPath: path, ProcessorOffset: offset,
-		// No pipeline writes Debezium-compatible output yet (#3033).
-		DebeziumOutput: false,
+		// Default deny: a class below sets it once its reference behaviour is
+		// verified. Only fixture translators in tests set it for every class.
+		Supported: ct.reg.AssumeSupported,
+	}
+	// No released Postgres source writes Debezium-compatible output yet
+	// (#3033), and topic.prefix, which needs it, is refused, so no
+	// production run sets this; it follows the setting once the output mode
+	// ships.
+	if v, ok := plan.Setting(emit.SideSource, debeziumEnabledSetting); ok {
+		env.DebeziumOutput = strings.EqualFold(strings.TrimSpace(v), "true")
 	}
 	source, sink := plan.Scope() == rules.ScopeSource, plan.Scope() == rules.ScopeSink
 	keyConv, valueConv := effectiveConverter(ds, worker, "key"), effectiveConverter(ds, worker, "value")
@@ -843,15 +904,17 @@ func (ct chainTranslator) env(plan *emit.Plan, path string, offset int, ds, work
 		// Kafka Connect runs a Debezium source's SMTs over the Debezium
 		// Struct, and the native CDC source emits structured key and value.
 		env.SchemaMode, env.KeyShape, env.ValueShape = true, smt.ShapeStructured, smt.ShapeStructured
-		// The topic is undefined. builtin:postgres v0.21.1 gives snapshot and
-		// CDC records of a configured table the same opencdc.collection, the
-		// bare tables entry (table.include.list translates to bare names with
-		// search_path set to their schema), and names a table outside tables in
-		// a reused publication <schema>.<table>. Neither is the Kafka Connect
-		// topic <topic.prefix>.<schema>.<table>, which needs the schema, and no
-		// topic expression carries it yet (SMT pack design, "Topic expression").
-		// Topic-reading SMTs refuse until B4 defines it.
-		env.Topic = ""
+		env.Supported = true
+		env.ConverterDefault = converterDefault(ds, worker)
+		// The topic is <topic.prefix>.<schema>.<table>. builtin:postgres gives
+		// snapshot and CDC records of a configured table the same
+		// opencdc.collection, the bare tables entry (table.include.list
+		// translates to bare names with search_path set to their schema, which
+		// the plan keeps), and names any other table <schema>.<table>; the
+		// topic guard fails such a record when a transform reads the topic
+		// (postgresTopic). Undefined when the schema or prefix is unknown.
+		env.Topic, env.TopicUndefined, env.TopicGuard = postgresTopic(plan, ds)
+		env.TopicGuardMessage = postgresTopicGuardMessage
 	case sink && env.Source == kafkaPlugin:
 		// A sink's SMTs run after its converter: they see bytes only with
 		// ByteArrayConverter (a Struct, map or String with any other), and
@@ -859,18 +922,33 @@ func (ct chainTranslator) env(plan *emit.Plan, path string, offset int, ds, work
 		// same. It names each record's topic in opencdc.collection.
 		env.KeyShape, env.ValueShape = keyConv.sinkShape(), valueConv.sinkShape()
 		env.Topic = collectionTopic
+		env.Supported = true
+		env.SourceMirror = sourceMirror(plan)
 	case source && env.Source == kafkaPlugin:
 		// A source's SMTs run before its converter, over what the connector
 		// produced: MirrorMaker's records are the replicated bytes.
 		env.KeyShape, env.ValueShape = smt.ShapeRaw, smt.ShapeRaw
+		env.Supported = true
 		// MirrorMaker: its SMTs see the remote topic name after the
 		// replication policy, which a finisher writes; the topic is
 		// undefined in this version, so topic-reading and -writing SMTs
 		// refuse (design decision 20).
 		env.Topic = ""
+		env.TopicUndefined = "MirrorMaker's transforms see the remote topic name after the replication policy, not the name the Kafka source records, so the topic is not defined for a mirror (v0.23, design decision 20)."
+		env.SourceMirror = sourceMirror(plan)
 	}
 	return env
 }
+
+// sourceMirror reports whether the Kafka source runs with emitMirrorMetadata.
+func sourceMirror(plan *emit.Plan) bool {
+	v, ok := plan.Setting(emit.SideSource, "emitMirrorMetadata")
+	return ok && strings.EqualFold(strings.TrimSpace(v), "true")
+}
+
+// debeziumEnabledSetting is the Postgres source setting of the
+// Debezium-compatible output mode.
+const debeziumEnabledSetting = "debezium.enabled"
 
 // converter is the Kafka Connect converter a side of a connector uses.
 type converter struct {
