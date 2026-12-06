@@ -92,6 +92,8 @@ funnel-teardown-abandoned-marked
 lifecycle-checkstartable-before-build
 lifecycle-dlq-drops-record-content
 lifecycle-poc-checkstartable-before-build
+lifecycle-poc-dlq-closed-after-sink
+lifecycle-poc-dlq-released-on-open-rollback
 lifecycle-poc-dlq-drops-record-content
 lifecycle-poc-shutdown-force-armed-before-graceful-stop
 lifecycle-poc-waitpipeline-chain
