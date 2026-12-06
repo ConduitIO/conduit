@@ -312,7 +312,7 @@ over without finding out why: the files are the specification.
 | --- | --- | --- |
 | Kafka Connect SMT classes, broker | `apache/kafka@sha256:9516fb7634bad307d17c33b589fde9023003b0cb761374f500002b980a3149b9` | 4.2.0 |
 | Debezium Postgres connector and SMTs | `quay.io/debezium/connect@sha256:b9b983eda59570c526ddffa86ff73e56c53180d2676158ba5a5184cfd1b59a79` | 3.7.0.Final |
-| Postgres | `quay.io/debezium/postgres@sha256:16f982a4ae010d1795db1974a0c995292869755ec2902586512a274d8d9971bd` | 16 |
+| Postgres | `postgres@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37` (Docker Hub official, `16.16-bookworm`) | 16.16 |
 | Compiling the Java | `eclipse-temurin@sha256:ebfbb18d11ff163ee83b21258acf12248af48d22a0fdfdc68fa1a1516c05976a` | 21-jdk |
 
 All four are manifest-list digests, set at the top of `capture.sh` (and written to
@@ -334,9 +334,24 @@ control. Two fallbacks, in order:
      quay.io/debezium/connect@sha256:b9b983eda59570c526ddffa86ff73e56c53180d2676158ba5a5184cfd1b59a79
    ```
 
-   (and likewise for the other three), then run with `DEBEZIUM_IMAGE=ghcr.io/conduitio/mirror/debezium-connect@sha256:b9b983...`.
-   The mirror is not set up yet: it needs a maintainer with package-write access. Do it before the
-   first release that relies on this oracle.
+   `.github/workflows/smt-oracle-mirror.yml` (`workflow_dispatch`, `main` only) does this for the
+   Debezium Connect image and checks the copied digest against an allowlist in the workflow. Someone
+   who can trigger it with `packages: write` must run it once; then set `DEBEZIUM_IMAGE` in
+   `capture.sh` to `ghcr.io/conduitio/mirror/debezium-connect@sha256:<same digest>` and make the
+   package public. Re-run it, after adding the digest to the allowlist, whenever the pin is bumped.
+
+   The other three pins are on Docker Hub (`apache/kafka`, `eclipse-temurin`, official `postgres`),
+   which keeps old digests pullable (checked 2026-12-03: a 2024 `postgres:16.2-bookworm` digest still
+   resolves), so they are not mirrored. The Postgres pin used to be `quay.io/debezium/postgres`, which
+   rebuilds the `16` tag daily and drops the old digests; two pins in a row vanished within days
+   (#3355). The oracle only needs `pgoutput`, which the official image has, so it moved there. Only
+   Debezium Connect has no Docker Hub copy.
+
+   The mirrored image is a redistribution. The Connect image is built on a Red Hat UBI base and
+   bundles OpenJDK (GPLv2 with Classpath Exception) and other GPL-licensed layers; the source for
+   those comes from their upstream projects (Debezium: <https://github.com/debezium/debezium>, image
+   build files: <https://github.com/debezium/container-images>, OpenJDK: <https://openjdk.org/>),
+   and the mirror package description must link there when the package is made public.
 2. **Jars.** The SMT stage needs only jars. Fetch `org.apache.kafka:connect-api`,
    `connect-transforms`, `connect-json`, `connect-runtime`, `kafka-clients` and their dependencies
    at 4.2.0 (or take `libs/` from the `kafka_2.13-4.2.0.tgz` release archive), and the `debezium-*.jar`
