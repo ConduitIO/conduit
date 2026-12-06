@@ -159,8 +159,10 @@ last position is durable and the plugin learns about it while the stream is stil
 with a destination that never acks does not complete — v1's `Stop` returns but the run never ends,
 v2's `Stop` blocks ([#2990](https://github.com/ConduitIO/conduit/issues/2990)); a deterministically
 failing record with the default DLQ loops in `Recovering`
-([#2997](https://github.com/ConduitIO/conduit/issues/2997)). The process exits within a 30 s timeout,
-but no test asserts the exit time on a wedged pipeline.
+([#2997](https://github.com/ConduitIO/conduit/issues/2997)). The process exits within the shutdown budget
+(`shutdown.timeout`, default 30 s), shared by the drain and the API servers' close; on arch-v2
+`TestService_Shutdown_WedgedDestination_IsBoundedAndForced` and the `pkg/conduit` shutdown budget
+tests assert it.
 
 **How it is tested.**
 

@@ -70,6 +70,7 @@ func TestConfigWithFlags(t *testing.T) {
 				"pipelines.error-recovery.max-retries: -1",
 				"pipelines.error-recovery.max-retries-window: 5m0s",
 				"pipelines.error-recovery.max-same-record-retries: -1",
+				"shutdown.timeout: 30s",
 				"schema-registry.type: builtin",
 				"preview.pipeline-arch-v2: false",
 			},
@@ -356,6 +357,63 @@ func TestConfigPositionResetFromEnvAndFile(t *testing.T) {
 		is.New(t).NoErr(os.WriteFile(path, []byte("pipelines:\n  allow-position-reset:\n    - orders\n    - billing\n"), 0o600))
 		if !slices.Contains(run(t, "--config.path", path), "pipelines.allow-position-reset: [orders billing]") {
 			t.Error("pipelines.allow-position-reset is not read from the config file")
+		}
+	})
+}
+
+// TestConfigShutdownTimeout checks that shutdown.timeout is settable through
+// the flag, the CONDUIT_SHUTDOWN_TIMEOUT environment variable and the config
+// file key the runbook names, and that an unparsable duration is refused rather
+// than read as zero (#3492).
+func TestConfigShutdownTimeout(t *testing.T) {
+	run := func(t *testing.T, args ...string) (string, error) {
+		t.Helper()
+		var buf bytes.Buffer
+		cmd := ecdysis.New().MustBuildCobraCommand(&ConfigCommand{RunCmd: &runcmd.RunCommand{}})
+		cmd.SetArgs(args)
+		cmd.SetOut(&buf)
+		cmd.SetErr(&buf)
+		err := cmd.Execute()
+		return buf.String(), err
+	}
+	has := func(out, line string) bool { return slices.Contains(strings.Split(out, "\n"), line) }
+
+	t.Run("default", func(t *testing.T) {
+		out, err := run(t)
+		if err != nil || !has(out, "shutdown.timeout: 30s") {
+			t.Fatalf("err=%v\n%s", err, out)
+		}
+	})
+	t.Run("flag", func(t *testing.T) {
+		out, err := run(t, "--shutdown.timeout", "90s")
+		if err != nil || !has(out, "shutdown.timeout: 1m30s") {
+			t.Fatalf("err=%v\n%s", err, out)
+		}
+	})
+	t.Run("env", func(t *testing.T) {
+		t.Setenv("CONDUIT_SHUTDOWN_TIMEOUT", "2m")
+		out, err := run(t)
+		if err != nil || !has(out, "shutdown.timeout: 2m0s") {
+			t.Fatalf("err=%v\n%s", err, out)
+		}
+	})
+	t.Run("file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "conduit.yaml")
+		if err := os.WriteFile(path, []byte("shutdown:\n  timeout: 45s\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		out, err := run(t, "--config.path", path)
+		if err != nil || !has(out, "shutdown.timeout: 45s") {
+			t.Fatalf("err=%v\n%s", err, out)
+		}
+	})
+	t.Run("unparsable", func(t *testing.T) {
+		if out, err := run(t, "--shutdown.timeout", "soon"); err == nil {
+			t.Fatalf("flag: want an error, got none\n%s", out)
+		}
+		t.Setenv("CONDUIT_SHUTDOWN_TIMEOUT", "soon")
+		if out, err := run(t); err == nil {
+			t.Fatalf("env: want an error, got none\n%s", out)
 		}
 	})
 }
