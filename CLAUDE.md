@@ -129,7 +129,7 @@ We're building infrastructure people bet their data on. Design like it.
   watermarks, a triggers framework, stream-stream joins, distributed snapshots, pluggable state
   backends, any expression/config DSL. If a design doc starts growing any excluded item, stop and
   flag it.
-- **Docs move with code:** a feature PR without docs is incomplete. Update `conduit.io` docs
+- **Docs move with code:** a feature PR without docs is incomplete. Update `conduitdata.io` docs
   source AND `llms.txt` when behavior changes — maintained together, always.
 
 ## Testing standards
@@ -337,7 +337,7 @@ The release quiet window is measured on the release branch, not on `main`.
       verdict posted on the PR at the head SHA
 - [ ] Godoc on new exported symbols; invariant comments at touched enforcement sites;
       architecture docs updated if behavior changed
-- [ ] Docs updated (README, `conduit.io` source, llms.txt, changelog entry)
+- [ ] Docs updated (README, `conduitdata.io` source, llms.txt, changelog entry)
 - [ ] `--json` output and stable error codes on any new CLI surface
 - [ ] Adversarial self-review findings documented in the PR (AI-authored code)
 - [ ] Roadmap item referenced in the PR
