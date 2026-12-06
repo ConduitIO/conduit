@@ -34,7 +34,13 @@ var update = flag.Bool("update", false, "rewrite each case's expected/ goldens f
 var recorder harness.Recorder
 
 func TestMain(m *testing.M) {
+	restore, err := installGoModBuildInfo()
+	if err != nil {
+		os.Stderr.WriteString("go.mod build info: " + err.Error() + "\n")
+		os.Exit(1)
+	}
 	code := m.Run()
+	restore()
 	if p := os.Getenv("MIGRATE_HARNESS_SUMMARY"); p != "" {
 		if err := recorder.WriteMarkdown(p); err != nil {
 			os.Stderr.WriteString(err.Error() + "\n")

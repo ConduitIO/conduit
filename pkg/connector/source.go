@@ -364,7 +364,7 @@ func (s *Source) Open(ctx context.Context) (err error) {
 
 	if lifecycleEventTriggered {
 		// when a lifecycle event is successfully triggered we consider the config active
-		s.Instance.LastActiveConfig = s.Instance.Config
+		s.Instance.markConfigActive()
 		// persist connector in the next batch to store last active config
 		// Any flush registered after this one stores the whole instance
 		// (including LastActiveConfig), so the first Ack flush supersedes a
@@ -794,7 +794,7 @@ func (s *Source) Ack(ctx context.Context, p []opencdc.Position) error {
 	// can safely prepare the connector before it stores it
 	s.Instance.Lock()
 	defer s.Instance.Unlock()
-	s.Instance.State = SourceState{Position: p[len(p)-1]}
+	s.Instance.setState(SourceState{Position: p[len(p)-1]})
 
 	// Invariant 4 (per-partition/per-connector ordering): queue this ack
 	// under the same lock used to update state and register the persist

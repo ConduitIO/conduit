@@ -106,6 +106,24 @@ func BuiltinDeclares(plugin, role, name string) bool {
 	return false
 }
 
+// readBuildInfo is where BuiltinConnectorVersion reads the module versions of
+// the running binary. It is debug.ReadBuildInfo except in a test that swaps it
+// through SetBuildInfoReaderForTest.
+var readBuildInfo = debug.ReadBuildInfo
+
+// SetBuildInfoReaderForTest replaces the build-info source BuiltinConnectorVersion
+// reads and returns a function that restores it. A `go test` binary carries no
+// dependency list, so without it an in-process run resolves every built-in
+// connector to its specification's version ("(devel)") while the built binary
+// resolves the go.mod version, and the two emit different pipelines (#3658).
+// The harness in tests/migrate uses it to give the in-process run the versions
+// the built binary has. It is for tests only; production code never calls it.
+func SetBuildInfoReaderForTest(f func() (*debug.BuildInfo, bool)) (restore func()) {
+	prev := readBuildInfo
+	readBuildInfo = f
+	return func() { readBuildInfo = prev }
+}
+
 // BuiltinConnectorVersion returns the version of a built-in connector compiled
 // into the binary, or "" for a standalone connector or an unknown plugin. It
 // resolves the version the way the plugin registry does (the module version of
@@ -121,7 +139,7 @@ func BuiltinConnectorVersion(plugin string) string {
 		if spec.Name != n {
 			continue
 		}
-		if bi, ok := debug.ReadBuildInfo(); ok {
+		if bi, ok := readBuildInfo(); ok {
 			for _, dep := range bi.Deps {
 				if dep.Path != module {
 					continue
