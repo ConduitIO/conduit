@@ -408,7 +408,7 @@ func originUnknownMessage(id string) string {
 		"'conduit pipelines deploy' or from a file that was since removed, so it keeps the pipeline and its stored positions "+
 		"and does not run it. To resume it, run 'conduit pipelines apply <file> --yes' with its config (this records it as "+
 		"deployed; 'apply', not 'deploy --apply', which records nothing for an unchanged file; a pipeline deployed by "+
-		"v0.17 to v0.22 plans no changes and keeps its position), or put its file back in the pipelines directory and restart. To delete it, put its file back, restart "+
+		"v0.17.0 to v0.22.1 plans no changes and keeps its position), or put its file back in the pipelines directory and restart. To delete it, put its file back, restart "+
 		"once, remove the file and restart again",
 		CodePipelineOriginUnknown.Reason(), id)
 }
