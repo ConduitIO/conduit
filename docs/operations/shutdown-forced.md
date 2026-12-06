@@ -25,14 +25,16 @@ those records.
   `pipelines did not drain gracefully, they were stopped forcefully`.
 - Exit comes five sixths of `shutdown.timeout` after the signal (25 s at the default 30 s: the forced stop starts in the
   last sixth of the budget), or at `shutdown.timeout` when something had not stopped even then (the message says so).
-  The API servers close inside the same budget, so the whole stop is bounded by it, not by it plus a second timeout.
+  The API servers close inside the same budget, so the drain and the API close are bounded by it, not by it plus a
+  second timeout. The connector position flush and the database close run after the drain and are not counted in the
+  budget.
 
 ## Diagnosis
 
 1. Which destination was still writing when the signal arrived? A destination that buffers and acks only on a flush the
    engine cannot request, or a write stuck on the network, holds the graceful stop until the forced one.
-2. Is the drain simply longer than 25 s (a large batch, a slow destination)? Then a healthy pipeline is cut short on
-   every stop.
+2. Is the drain simply longer than five sixths of `shutdown.timeout`, where the v2 forced stop starts (a large batch, a
+   slow destination)? Then a healthy pipeline is cut short on every stop.
 
 ## Remediation
 
