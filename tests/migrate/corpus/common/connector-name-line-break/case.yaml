@@ -1,0 +1,21 @@
+schemaVersion: 1
+id: connector-name-line-break
+family: common
+description: >-
+  A connector name holding a line break. The name is the pipeline id and is
+  written into comments of secrets.env.template, where the text after the line
+  break would become a line of the env file (INJECTED_BY_INPUT=attacker). migrate
+  must refuse the input with migrate.connector_name_invalid and write no file.
+provenance:
+  source: synthetic
+  ref: written for the secrets template injection fix (kcmigrate)
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  error: migrate.connector_name_invalid
+  pipelines: 0
+emits: []
+run: {tier: offline}

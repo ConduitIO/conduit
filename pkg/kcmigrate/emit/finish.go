@@ -16,12 +16,15 @@ package emit
 
 import (
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/kcmigrate"
 	"github.com/conduitio/conduit/pkg/kcmigrate/rules"
+	"golang.org/x/mod/semver"
 )
 
 // Finisher is a class-level action run once per pipeline after every key
@@ -69,6 +72,8 @@ var finishers = map[string]Finisher{
 	FinishRequireKey:  requireKey,
 	FinishPGURL:       pgURL,
 	FinishMySQL:       mysqlPipeline,
+	FinishJDBCSink:    sinkPipeline,
+	FinishESSink:      esSink,
 	FinishJDBCSource:  jdbcSourcePipeline,
 
 	FinishSinkConsumer: sinkConsumerDefaults,
@@ -171,7 +176,7 @@ func sinkConsumerDefaults(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
 			"Kafka Connect's consumer defaults auto.offset.reset to earliest, and the Kafka source defaults to the end of each partition. readFromBeginning is set to true: a partition the group has no committed offset for is read from its first record, as Kafka Connect does, and a partition with a committed offset resumes from it.",
 		},
 	} {
-		_, overriddenBy, err := p.Set(SideConsumer, d.name, d.value, d.key)
+		_, overriddenBy, err := p.Set(SideConsumer, d.name, Literal(d.value), d.key)
 		if err != nil {
 			return nil, cerrors.Errorf(FinishSinkConsumer+": %w", err)
 		}
@@ -184,36 +189,66 @@ func sinkConsumerDefaults(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
 		})
 	}
 	// Read back what the pipeline has: the group may come from a key.
-	actual, ok := p.connectors[idx[0]].Settings[settingGroupID]
+	written, ok := p.connectors[idx[0]].Settings[settingGroupID]
 	if !ok {
 		return notes, nil // a blocked key owns groupID; its entry blocks the pipeline
+	}
+	// The setting holds file text, where a "$" of the group is "$$"; the
+	// report names the group itself.
+	actual, literal := LiteralText(written)
+	if !literal {
+		actual = written // a variable: the report names it, and the operator knows its value
 	}
 	return append(notes, kcmigrate.Note{
 		Code: kcmigrate.CodeConsumerGroupShared.Reason(), Rule: FinishSinkConsumer + "/cutover",
 		Reason: "The pipeline's Kafka source reads in the consumer group " + actual + ", the group the Kafka Connect sink commits its offsets to, and resumes from them. While the Kafka Connect connector is still running, both consumers are in the group and Kafka splits the partitions between them, so neither sees every record. Records the sink processed after its last committed offset are read again, so they can reach the destination twice.",
-		Fix:    "Stop the Kafka Connect connector (PUT /connectors/<name>/stop, or delete it; pausing keeps its group membership) and wait until kafka-consumer-groups --describe --group " + actual + " lists no members, then start the pipeline.",
+		Fix:    "Stop the Kafka Connect connector (PUT /connectors/<name>/stop, or delete it; pausing keeps its group membership) and wait until kafka-consumer-groups --describe --group " + shellQuote(actual) + " lists no members, then start the pipeline.",
 	}), nil
 }
 
 // pgURL assembles the Postgres connection URL from the parts the pg-url kind
 // recorded (see pgURLPart) and writes it to the source's url setting. It
 // writes nothing when no part was recorded, so the required-settings check
-// reports the missing url as kc.setting_required. A secret part is already a
-// ${VAR} reference, so the assembled URL carries no plaintext secret.
+// reports the missing url as kc.setting_required. When a part is a variable
+// (a secret or a config-provider reference), the whole url is one variable
+// (see writeConnectionVariable): a variable is never substituted into one
+// part, and the url carries no plaintext secret.
 //
 // When the only recorded part is search_path (table.include.list translated,
 // no database.* key), no url is written and the required-settings check makes
 // it a variable. The search_path the tables depend on would then be lost
 // when the user fills the variable, so a blocking note carries it.
 func pgURL(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
-	if len(p.pgURL) == 0 {
+	if len(p.pgURL) == 0 && len(p.pgURLVar) == 0 {
 		return nil, nil
 	}
-	var parts []string
+	var parts []Value
+	var shape []string
+	var unknown []connPart
 	connection := false // a part other than search_path names the server
 	for _, name := range pgURLParts {
+		if u, ok := p.pgURLVar[name]; ok {
+			// Invariant 6: never substitute a variable into one part.
+			shape = append(shape, name+"={"+u.key+"}")
+			unknown = append(unknown, u)
+			connection = connection || name != pgURLSearchPath
+			continue
+		}
 		if v := p.pgURL[name]; v != "" {
-			parts = append(parts, name+"="+dsnQuote(v))
+			q, err := dsnQuote(v)
+			if err != nil {
+				// Fail closed: the part cannot be written exactly, so no url
+				// is written and the pipeline is blocked (invariant 6).
+				return []kcmigrate.Note{{
+					Code: kcmigrate.CodeKeyUnsupported.Reason(), Blocking: true, Rule: FinishPGURL + "/" + name,
+					Reason: "The " + name + " part of the connection string cannot be written exactly: " + err.Error() + ".",
+					Fix:    "Fix the value in the Kafka Connect config, then re-run.",
+				}}, nil
+			}
+			// The shape is the literal text the operator writes into the
+			// variable; the file text escapes a '$' as "$$" (Literal).
+			parts = append(parts, Literal(name+"="+q))
+			shape = append(shape, name+"="+q)
 			connection = connection || name != pgURLSearchPath
 		}
 	}
@@ -229,23 +264,49 @@ func pgURL(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
 		}
 		return nil, nil
 	}
-	if _, _, err := p.Set(SideSource, "url", strings.Join(parts, " "), "(pg-url)"); err != nil {
+	if len(unknown) > 0 {
+		return p.writeConnectionVariable(connString{
+			side: SideSource, setting: "url", key: "(pg-url)", rule: FinishPGURL,
+			shape: strings.Join(shape, " "), encoding: encodingPGKeyValue, unknown: unknown,
+		})
+	}
+	connStr := Join(parts, " ")
+	if n := p.refuseUnwritablePart(SideSource, "url", FinishPGURL, connStr); n != nil {
+		return n, nil
+	}
+	if _, _, err := p.Set(SideSource, "url", connStr, "(pg-url)"); err != nil {
 		return nil, cerrors.Errorf(FinishPGURL+": %w", err)
 	}
 	return nil, nil
 }
 
-// dsnQuote single-quotes a libpq keyword/value value that needs it: a value
-// with whitespace, a single quote or a backslash. libpq reads an unquoted
-// value up to the next whitespace.
-func dsnQuote(v string) string {
-	if !strings.ContainsAny(v, " \t'\\") {
-		return v
+// dsnQuote returns v as a libpq keyword/value connection string value
+// (PostgreSQL docs, "Connection Strings", keyword/value form). An unquoted
+// value ends at the first whitespace character, so a value with whitespace,
+// or one that is empty, is single-quoted; inside quotes a backslash and a
+// single quote are escaped with a backslash. A value with '=' is quoted too:
+// libpq reads it unquoted, but nothing is gained by leaving it to a parser's
+// leniency. Whitespace is every character libpq and pgx treat as a separator
+// (space, \t, \n, \r, \v, \f), not only space and tab: a value with a line break
+// is otherwise a way to end its own part and start another (a database name
+// "shop\nhost=attacker.example").
+//
+// A value that no quoting represents (a NUL byte, which ends a C string, or
+// invalid UTF-8) returns an error; it is never truncated or altered.
+func dsnQuote(v string) (string, error) {
+	if !utf8.ValidString(v) || strings.ContainsRune(v, 0) {
+		return "", cerrors.New("value has a NUL byte or invalid UTF-8, which a connection string cannot hold")
+	}
+	if v != "" && !strings.ContainsAny(v, dsnSpecial) {
+		return v, nil
 	}
 	v = strings.ReplaceAll(v, `\`, `\\`)
 	v = strings.ReplaceAll(v, `'`, `\'`)
-	return "'" + v + "'"
+	return "'" + v + "'", nil
 }
+
+// dsnSpecial is every character that makes a keyword/value value need quotes.
+const dsnSpecial = " \t\n\r\v\f'\\="
 
 // defaultSetting writes value to setting name of side unless a key or the
 // worker set it: the upstream connector's own default, where Conduit's
@@ -265,7 +326,7 @@ func defaultSetting(p *Plan, a rules.Action) ([]kcmigrate.Note, error) {
 			return nil, nil
 		}
 	}
-	if _, _, err := p.Set(side, name, value, "(default "+side+" "+name+")"); err != nil {
+	if _, _, err := p.Set(side, name, Literal(value), "(default "+side+" "+name+")"); err != nil {
 		return nil, cerrors.Errorf(FinishDefault+": %w", err)
 	}
 	return nil, nil
@@ -370,7 +431,7 @@ func mm2Topic(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
 	default:
 		return nil, nil
 	}
-	if _, _, err := p.Set(SideDestination, "topic", tmpl, "replication.policy"); err != nil {
+	if _, _, err := p.Set(SideDestination, "topic", Literal(tmpl), "replication.policy"); err != nil {
 		return nil, cerrors.Errorf(FinishMM2Topic+": %w", err)
 	}
 	return nil, nil
@@ -422,7 +483,7 @@ func RequireSettings(p *Plan, required Required) []kcmigrate.Note {
 			// left unset) still gets its variable; it writes only unset
 			// settings, so it never replaces a value.
 			p.origin, p.layer = OriginConnector, layerRequired
-			if _, _, err := p.Set(side, name, "${"+env+"}", "(required "+side+" "+name+")"); err != nil {
+			if _, _, err := p.Set(side, name, Ref(env), "(required "+side+" "+name+")"); err != nil {
 				continue // cannot happen: the setting is unset
 			}
 			p.secrets = append(p.secrets, Secret{Env: env, Connector: p.ID, Key: name, Origin: fmt.Sprintf("required by %s (%s)", c.Plugin, side)})
@@ -471,6 +532,21 @@ const (
 	settingRecoveryBound = "conduit.pipeline.maxSameRecordRetries"
 )
 
+// MinKafkaMirrorConnectorVersion is the first conduit-connector-kafka release
+// that carries every mirror protection: the fail-closed refusals, the size
+// checks, the refresh failure budget, the bounded enqueue and the recreated-topic
+// detection. It equals .github/kafka-mirror-min-version.txt, which the release
+// gate reads; a test keeps the two in step. Raise both in the PR that raises the
+// connector pin.
+const MinKafkaMirrorConnectorVersion = "v0.19.0"
+
+// AtLeastMirrorFloor reports whether v is a valid semantic version at or above
+// MinKafkaMirrorConnectorVersion. A pre-release or pseudo-version of an earlier
+// line sorts below it, so a development build of the connector writes nothing.
+func AtLeastMirrorFloor(v string) bool {
+	return semver.IsValid(v) && semver.Compare(v, MinKafkaMirrorConnectorVersion) >= 0
+}
+
 // KafkaMirrorSettings lists the builtin:kafka settings the kafka-mirror
 // finisher writes, by side.
 func KafkaMirrorSettings() map[string][]string {
@@ -500,7 +576,16 @@ func kafkaMirror(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
 	// Fail closed: the settings are written only together with a pin to the
 	// connector version this binary proved to carry the protections. A binary that
 	// cannot name that version cannot make the pin, so it writes no mirror settings.
-	capable = capable && srcVer != "" && dstVer != ""
+	//
+	// Invariant 3: declaring the reserved key is necessary but not enough. The key
+	// arrived with the first of the stacked connector PRs, so a release cut between
+	// that merge and the last of them would declare it and still lack the size
+	// checks, the refresh failure budget, the bounded enqueue and the recreated-topic
+	// detection. The compiled connector must also be at or above the first release
+	// that carries the whole stack, and an unparseable or pre-release version is
+	// below it.
+	capable = capable && srcVer != "" && dstVer != "" &&
+		AtLeastMirrorFloor(srcVer) && AtLeastMirrorFloor(dstVer)
 	if !capable {
 		return []kcmigrate.Note{{
 			// The rule name the class note carried, so that reports, corpus expectations and goldens
@@ -510,10 +595,10 @@ func kafkaMirror(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
 			Fix:    "Keep this flow on MirrorMaker if consumers rely on partition numbers, headers or record timestamps, or accept the difference with --accept-gaps.",
 		}}, nil
 	}
-	if _, _, err := p.Set(SideSource, settingEmitMirrorMetadata, tlsOn, "(kafka mirror "+SideSource+")"); err != nil {
+	if _, _, err := p.Set(SideSource, settingEmitMirrorMetadata, Literal(tlsOn), "(kafka mirror "+SideSource+")"); err != nil {
 		return nil, cerrors.Errorf(FinishKafkaMirror+": %w", err)
 	}
-	if _, _, err := p.Set(SideDestination, settingMirror, tlsOn, "(kafka mirror "+SideDestination+")"); err != nil {
+	if _, _, err := p.Set(SideDestination, settingMirror, Literal(tlsOn), "(kafka mirror "+SideDestination+")"); err != nil {
 		return nil, cerrors.Errorf(FinishKafkaMirror+": %w", err)
 	}
 	// Invariant 3: the file may be loaded into a Conduit other than the one that ran
@@ -538,4 +623,15 @@ func kafkaMirror(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
 				p.binary.ConduitVersion, srcVer, srcVer, srcVer),
 		Fix: "Create the destination topic, set pipelines.error-recovery.max-same-record-retries (10 is a reasonable start) in Conduit's configuration, and check the destination topic's retention and timestamp type. See docs/operations/kafka-mirror.md in conduit-connector-kafka.",
 	}}, nil
+}
+
+var shellSafe = regexp.MustCompile(`^[A-Za-z0-9._/:=@+-]+$`)
+
+// shellQuote quotes s for a POSIX shell when it has a character the shell
+// would interpret, so a command in the report runs with s as written.
+func shellQuote(s string) string {
+	if shellSafe.MatchString(s) {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }

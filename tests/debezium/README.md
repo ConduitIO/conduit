@@ -11,7 +11,13 @@ same bytes, and every intentional difference has to be listed against a field he
 | Debezium | Image (pinned by digest in `capture.sh`) | Compat level |
 | --- | --- | --- |
 | 2.7.4.Final | `quay.io/debezium/connect@sha256:5a62d0fb…` | `2.6` (2.6.0.Beta1 to 3.0.4) |
-| 3.7.0.Final | `quay.io/debezium/connect@sha256:65a33b21…` | `3.5` (3.5 and later) |
+| 3.7.0.Final | `quay.io/debezium/connect@sha256:b9b983ed…` | `3.5` (3.5 and later) |
+
+The 3.7.0 goldens were captured with `sha256:65a33b21…`, which quay.io no longer serves: the
+`3.7.0.Final` tag was re-published (its index digest changed and the old one answers
+"manifest unknown"). `capture.sh` pins the current index `sha256:b9b983ed…`; a fresh capture from
+it, run on 2026-12-03 for all five converters, passes `goldendiff` against the committed files, so
+the goldens stand. The `MANIFEST` files keep the digest they were taken with.
 
 Each version is captured with five settings:
 
@@ -151,3 +157,40 @@ left an item to the harness (**(V)** in the design):
     the commit's. `total_order` is the event's 1-based position in the transaction
     and `data_collection_order` its position among that table's events. Logical
     decoding messages get a transaction block too (3.7.0).
+
+## Conduit against the goldens (`diff.sh`)
+
+`diff.sh <version> <converter>` is the end-to-end check: a Conduit pipeline (the built-in Postgres
+source in Debezium mode, a `debezium.encode` processor, the Kafka destination) runs the same
+workload on its own Postgres, Kafka and Schema Registry, and every message it wrote is compared
+with the committed golden of real Debezium using `goldendiff -stream-only`.
+
+```sh
+tests/debezium/diff.sh 3.7.0 avro                         # builds ./cmd/conduit from this checkout
+CONDUIT_BIN=/path/to/conduit tests/debezium/diff.sh 2.7.4 json
+```
+
+It compares what the pipeline produces today. `-stream-only` drops from the committed side, and
+reports on stderr, three things that are not produced yet: the snapshot reads (`op: r`), the
+`dbz.transaction` topic and the logical messages. Everything else, topic, key, value bytes,
+headers, order, and for JSON the partition, must match; wall-clock fields and LSNs are masked as in
+the default mode. For Avro the schema IDs differ (two empty registries register in different
+orders, and the key bytes that start with the ID pick the partition), so Avro is compared per
+topic and key: the decoded key, the decoded value, the headers, in order, plus the schema text of
+every subject the pipeline registered.
+
+`diff.sh <version> <converter> [variant]` takes a third argument:
+
+| variant | workload | asserts |
+| --- | --- | --- |
+| `main` (default) | the committed workload without its two `pg_logical_emit_message` calls | the streaming events equal the golden |
+| `messages-refused` | the full workload, `debezium.skipLogicalMessages` off | the source fails with `debezium.logical_message_unsupported` naming the prefix and the LSN; the pipeline leaves `RUNNING` and sits in `RECOVERING` (the engine retries a source error; it is not stopped and not degraded), and nothing is written after the message |
+| `messages-skipped` | the full workload, `debezium.skipLogicalMessages: "true"` | both messages are logged as skipped and counted (`skipped_total` 2), the pipeline keeps running, and the rest equals the golden |
+
+The source cannot write logical decoding messages yet (planned 6b) and fails closed on them, so `main` does not send
+them. The goldens still contain them (the shared `sql/02-stream.sql` is what `capture.sh` sends to real Debezium) and
+`-stream-only` drops them from the committed side.
+
+The binary needs a Postgres connector with `debezium.enabled` and a Kafka connector that declares
+`conduit.capability.messages.version`. To try the branches of those connectors before they are
+released, build with `go mod edit -replace` pointing at local checkouts and pass `CONDUIT_BIN`.

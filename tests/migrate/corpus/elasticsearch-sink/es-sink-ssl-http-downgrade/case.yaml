@@ -1,0 +1,21 @@
+schemaVersion: 1
+id: es-sink-ssl-http-downgrade
+family: elasticsearch-sink
+description: >-
+  elastic.security.protocol=SSL next to an http URL: the Confluent connector would use TLS, the destination would send plaintext, so the host is taken back and a variable stands in for it.
+provenance:
+  source: synthetic
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {kafka-connect-elasticsearch: "16.0.0", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  notes: [kc.key_conflict, kc.setting_required]
+covers:
+  - class: io.confluent.connect.elasticsearch.ElasticsearchSinkConnector
+    keys: [connection.url, elastic.security.protocol]
+emits:
+  - {plugin: builtin:kafka, role: source}
+  - {plugin: elasticsearch, role: destination}
+run: {tier: offline}

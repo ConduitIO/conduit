@@ -22,9 +22,12 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"sync"
+	"time"
 
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/log"
+	"github.com/conduitio/conduit/pkg/foundation/lru"
 	"github.com/conduitio/conduit/pkg/foundation/urlredact"
 	"github.com/goccy/go-json"
 	"github.com/twmb/franz-go/pkg/sr"
@@ -43,6 +46,18 @@ type Client struct {
 	idCache             *cache.Cache[int, sr.Schema]
 	subjectDigestCache  *cache.Cache[subjectDigest, sr.SubjectSchema]
 	subjectVersionCache *cache.Cache[subjectVersion, sr.SubjectSchema]
+
+	latestMu    sync.Mutex
+	latestCache *lru.Cache[string, latestEntry]
+}
+
+// latestCacheMaxEntries bounds the latest-schema cache: subjects come from
+// topic names, which churn. An evicted subject is looked up again on next use.
+const latestCacheMaxEntries = 1024
+
+type latestEntry struct {
+	schema    sr.SubjectSchema
+	fetchedAt time.Time
 }
 
 type (
@@ -140,6 +155,7 @@ func NewClient(logger log.CtxLogger, opts ...sr.ClientOpt) (*Client, error) {
 		idCache:             cache.New[int, sr.Schema](cache.MaxErrorAge(0)),
 		subjectDigestCache:  cache.New[subjectDigest, sr.SubjectSchema](cache.MaxErrorAge(0)),
 		subjectVersionCache: cache.New[subjectVersion, sr.SubjectSchema](cache.MaxErrorAge(0)),
+		latestCache:         lru.New[string, latestEntry](latestCacheMaxEntries),
 	}, nil
 }
 
@@ -183,6 +199,33 @@ func (c *Client) CreateSchema(ctx context.Context, subject string, schema sr.Sch
 		return sr.SubjectSchema{}, err
 	}
 	logEvent.Msg("schema cache hit")
+	return ss, nil
+}
+
+// RegisterSchema registers a schema under a subject like CreateSchema, but
+// never writes subject configuration. CreateSchema sets compatibility NONE on a
+// subject it creates, which suits Conduit's own subjects; the Debezium-compatible
+// output registers subjects that consumers and operators own, and Debezium
+// leaves their compatibility alone, so this path must too (design:
+// "Changing Schema Registry compatibility settings. Conduit never writes
+// subject config."). Results are cached separately from CreateSchema's.
+func (c *Client) RegisterSchema(ctx context.Context, subject string, schema sr.Schema) (sr.SubjectSchema, error) {
+	// The marker keeps this path's cache entries apart from CreateSchema's: a
+	// schema created there with the compatibility side effect must not be
+	// reported here, and the reverse.
+	sd := newSubjectDigest("register\x00"+subject, schema)
+	ss, err, _ := c.subjectDigestCache.Get(sd, func() (sr.SubjectSchema, error) {
+		ss, err := c.client.CreateSchema(ctx, subject, schema)
+		if err != nil {
+			return ss, cerrors.Errorf("failed to register schema with subject %q: %w", subject, urlredact.Error(err))
+		}
+		c.idCache.Set(ss.ID, ss.Schema)
+		c.subjectVersionCache.Set(newSubjectVersion(ss.Subject, ss.Version), ss)
+		return ss, nil
+	})
+	if err != nil {
+		return sr.SubjectSchema{}, err
+	}
 	return ss, nil
 }
 
@@ -234,6 +277,34 @@ func (c *Client) SchemaBySubjectVersion(ctx context.Context, subject string, ver
 		return sr.SubjectSchema{}, err
 	}
 	logEvent.Msg("schema cache hit")
+	return ss, nil
+}
+
+// LatestSchema returns the latest version of a subject (#1095). The answer is
+// kept for maxAge: an answer fetched less than maxAge ago is served from
+// memory, maxAge 0 always asks the registry, and a negative maxAge never asks
+// again once an answer is held (Confluent's latest.cache.ttl.sec of -1).
+// A failed lookup is not cached, so a transient registry error does not stick.
+// The latest version is never stored in the by-version cache under a
+// "latest" key, which would go stale; only the resolved version is.
+func (c *Client) LatestSchema(ctx context.Context, subject string, maxAge time.Duration) (sr.SubjectSchema, error) {
+	c.latestMu.Lock()
+	e, ok := c.latestCache.Get(subject)
+	c.latestMu.Unlock()
+	if ok && (maxAge < 0 || (maxAge > 0 && time.Since(e.fetchedAt) < maxAge)) {
+		return e.schema, nil
+	}
+
+	ss, err := c.client.SchemaByVersion(ctx, subject, -1)
+	if err != nil {
+		return sr.SubjectSchema{}, cerrors.Errorf("failed to get the latest schema of subject %q: %w", subject, urlredact.Error(err))
+	}
+	c.idCache.Set(ss.ID, ss.Schema)
+	c.subjectVersionCache.Set(newSubjectVersion(ss.Subject, ss.Version), ss)
+
+	c.latestMu.Lock()
+	c.latestCache.Set(subject, latestEntry{schema: ss, fetchedAt: time.Now()})
+	c.latestMu.Unlock()
 	return ss, nil
 }
 

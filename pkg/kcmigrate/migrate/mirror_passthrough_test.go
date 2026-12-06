@@ -202,6 +202,36 @@ func TestMirror_NoVersionNoMirrorSettings(t *testing.T) {
 	}
 }
 
+// A binary whose Kafka connector declares the reserved key but is below the
+// first release that carries the whole stack writes nothing: the key arrived
+// with the first stacked connector PR, so declaring it proves less than the
+// note promises. Without the floor in emit.kafkaMirror this test fails.
+func TestMirror_BelowTheVersionFloorWritesNothing(t *testing.T) {
+	d := declaring(recoveryBound, "mirror", "emitMirrorMetadata")
+	for name, v := range map[string]string{
+		"v0.18.1, no refusals":         "v0.18.1",
+		"pseudo-version after v0.18.1": "v0.18.2-0.20261201000000-abcdef123456",
+		"pre-release of the floor":     "v0.19.0-rc.1",
+		"unparseable (devel)":          "(devel)",
+		"unparseable without a v":      "0.19.0",
+	} {
+		t.Run(name, func(t *testing.T) {
+			is := is.New(t)
+			res := mmRunBinary(t, d, emit.Binary{ConduitVersion: "v0.23.0", ConnectorVersion: func(string) string { return v }})
+			p := file(res, "pipelines/mm.yaml")
+			is.True(!strings.Contains(p, "emitMirrorMetadata") && !strings.Contains(p, "mirror: ") && !strings.Contains(p, "@"))
+			shape, ok := noteCodes(res)["kc.output_shape_differs"]
+			is.True(ok)
+			is.True(shape.Blocking)
+		})
+	}
+	for _, v := range []string{emit.MinKafkaMirrorConnectorVersion, "v0.19.1", "v0.20.0"} {
+		is := is.New(t)
+		res := mmRunBinary(t, d, emit.Binary{ConduitVersion: "v0.23.0", ConnectorVersion: func(string) string { return v }})
+		is.True(strings.Contains(file(res, "pipelines/mm.yaml"), "plugin: builtin:kafka@"+v+"\n"))
+	}
+}
+
 // The version the pin names is the one the plugin registry matches a builtin
 // reference against.
 func TestBuiltinConnectorVersion_MatchesTheRegistry(t *testing.T) {

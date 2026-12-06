@@ -58,9 +58,15 @@ const smtBase = sharedBase + "example.topic=orders\n"
 
 func runSMT(t *testing.T, config string, accept bool) Result {
 	t.Helper()
+	return runSMTCodes(t, config, accept)
+}
+
+// runSMTCodes is runSMT with --accept-gap-code for each of codes.
+func runSMTCodes(t *testing.T, config string, accept bool, codes ...string) Result {
+	t.Helper()
 	res, err := Run(context.Background(), smtEngine(t), withValidator(Request{
 		Inputs: []kcmigrate.Input{in("c.properties", smtBase+config)}, ConduitVersion: "v",
-		Translators: smttest.Registry(), AcceptGaps: accept,
+		Translators: smttest.Registry(), AcceptGaps: accept, AcceptCodes: codes,
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -100,8 +106,9 @@ func TestSMT_TranslatedChain(t *testing.T) {
 }
 
 // TestSMT_AcceptGapsRunsWithoutTheChain: a refused link refuses the whole
-// chain; --accept-gaps lists every link and the pipeline runs with none of
-// the chain's processors.
+// chain; --accept-gaps with --accept-gap-code kc.smt_unsupported lists every
+// link and the pipeline runs with none of the chain's processors. Plain
+// --accept-gaps does not (TestSMT_RefusedChain_PlainAcceptGapsStaysBlocking).
 func TestSMT_AcceptGapsRunsWithoutTheChain(t *testing.T) {
 	is := is.New(t)
 	cfg := "transforms=drop,bad\ntransforms.drop.type=" + smttest.Drop + "\ntransforms.bad.type=com.example.Custom\n"
@@ -109,7 +116,7 @@ func TestSMT_AcceptGapsRunsWithoutTheChain(t *testing.T) {
 	is.True(!res.OK)
 	is.Equal(res.Report.Connectors[0].PipelineStatus, kcmigrate.PipelineStopped)
 
-	res = runSMT(t, cfg, true)
+	res = runSMTCodes(t, cfg, true, kcmigrate.CodeSMTUnsupported.Reason())
 	is.True(res.OK)
 	is.Equal(res.Report.Connectors[0].PipelineStatus, kcmigrate.PipelineRunning)
 	p := file(res, "pipelines/c.yaml")
