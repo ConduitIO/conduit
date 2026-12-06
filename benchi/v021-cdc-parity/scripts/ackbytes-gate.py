@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """The regression gate for the byte-cap arms (#3446; design doc
 docs/design-documents/20261130-bounded-source-ack-backlog.md, "Benchmark plan
-and gate"): B against A and D against C, per shape (file, Kafka).
+and gate"): B against A and D against C, per shape (file, Kafka), and B against A on the Postgres
+destination at one table (#3498, which reuses this rule for its AWS merge
+condition with the control at the implementation's merge base).
 
 Usage: ackbytes-gate.py RESULTS_DIR [RESULTS_DIR ...]
 
@@ -71,6 +73,9 @@ GATED = [
     ("D vs C (file, 200 tables)", "ackbytes-d-200t", "ackbytes-c-200t"),
     ("B vs A (Kafka, 50 tables)", "ackbytes-kafka-b-50t", "ackbytes-kafka-a-50t"),
     ("D vs C (Kafka, 200 tables)", "ackbytes-kafka-d-200t", "ackbytes-kafka-c-200t"),
+    # The Postgres-destination shape (one table), added for the concurrent
+    # destination acks of #3498 (#2990): same rule, same floor, one more pair.
+    ("B vs A (Postgres, 1 table)", "ackbytes-pg-b-1t", "ackbytes-pg-a-1t"),
 ]
 REPORTED = [
     ("%s vs C (%s, 200 tables)" % (arm.upper(), shape), prefix + arm + "-200t", prefix + "c-200t")
