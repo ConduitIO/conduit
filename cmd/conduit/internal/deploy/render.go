@@ -30,6 +30,12 @@ type Summary struct {
 	Update  int  `json:"update"`
 	Delete  int  `json:"delete"`
 	Restart bool `json:"restart"`
+	// DropsPosition lists the ids of the source connectors whose stored
+	// position the plan deletes (always an array, empty when the plan keeps
+	// every position). Each such change also carries dropsPosition: true and
+	// code provisioning.connector.delete_drops_position in the result's
+	// changes. Applying a non-empty list needs --allow-position-reset.
+	DropsPosition []string `json:"dropsPosition"`
 }
 
 // Result is the --json envelope's `result` payload for both `deploy` and
@@ -45,7 +51,7 @@ type Result struct {
 
 // Summarize rolls a Diff up into a Summary.
 func Summarize(diff provisioning.Diff) Summary {
-	var s Summary
+	s := Summary{DropsPosition: []string{}}
 	for _, c := range diff.Changes {
 		switch c.Action {
 		case provisioning.ChangeActionCreate:
@@ -57,6 +63,9 @@ func Summarize(diff provisioning.Diff) Summary {
 		}
 		if c.Effect == provisioning.EffectRestart {
 			s.Restart = true
+		}
+		if c.DropsPosition {
+			s.DropsPosition = append(s.DropsPosition, c.ID)
 		}
 	}
 	return s
@@ -81,12 +90,23 @@ func Render(r *ui.Renderer, diff provisioning.Diff, applied bool) string {
 		if len(c.ConfigPaths) > 0 {
 			fmt.Fprintf(&b, " %s", strings.Join(c.ConfigPaths, ", "))
 		}
+		if c.DropsPosition {
+			fmt.Fprint(&b, " DROPS STORED SOURCE POSITION")
+		}
 		fmt.Fprintln(&b)
 	}
 
 	sum := Summarize(diff)
 	fmt.Fprintf(&b, "\n%d to create, %d to update, %d to delete.\n", sum.Create, sum.Update, sum.Delete)
 
+	if len(sum.DropsPosition) > 0 {
+		ids := strings.Join(sum.DropsPosition, ", ")
+		if applied {
+			fmt.Fprintf(&b, "The stored source position of %s was DELETED. The replacement connector started with none: it re-reads the source (duplicates) or, for a source that starts at the end without one, skipped records.\n", ids)
+		} else {
+			fmt.Fprintf(&b, "WARNING: applying will DELETE the stored source position of %s. The replacement connector starts with none: it re-reads the source (duplicates) or, for a source that starts at the end without one, skips records. Apply refuses this plan unless --allow-position-reset is passed; keeping the connector id unchanged keeps its position.\n", ids)
+		}
+	}
 	if sum.Restart {
 		if applied {
 			fmt.Fprintf(&b, "Pipeline %q was RESTARTED to apply these changes.\n", diff.PipelineID)
@@ -95,7 +115,11 @@ func Render(r *ui.Renderer, diff provisioning.Diff, applied bool) string {
 		}
 	}
 	if !applied {
-		fmt.Fprintf(&b, "Run:  conduit pipelines apply <file> --plan-hash %s\n", diff.Hash)
+		extra := ""
+		if len(sum.DropsPosition) > 0 {
+			extra = " --allow-position-reset"
+		}
+		fmt.Fprintf(&b, "Run:  conduit pipelines apply <file> --plan-hash %s%s\n", diff.Hash, extra)
 	}
 
 	return b.String()

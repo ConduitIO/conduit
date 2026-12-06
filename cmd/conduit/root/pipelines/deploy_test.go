@@ -18,12 +18,14 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/conduitio/conduit/cmd/conduit/cecdysis"
 	"github.com/conduitio/conduit/cmd/conduit/internal/deploy"
 	"github.com/conduitio/conduit/cmd/conduit/internal/testutils"
 	"github.com/conduitio/conduit/pkg/conduit"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/provisioning"
 	"github.com/conduitio/conduit/pkg/provisioning/config"
@@ -46,14 +48,18 @@ type fakePlanApplier struct {
 	// the one it recomputed) — never a hard-coded/mismatched one.
 	gotHash string
 	applied bool
+	// gotPositionReset records whether ApplyPlan was given
+	// provisioning.WithPositionReset.
+	gotPositionReset bool
 }
 
 func (f *fakePlanApplier) Plan(context.Context, config.Pipeline) (provisioning.Diff, error) {
 	return f.planDiff, f.planErr
 }
 
-func (f *fakePlanApplier) ApplyPlan(_ context.Context, _ config.Pipeline, hash string) (provisioning.Diff, error) {
+func (f *fakePlanApplier) ApplyPlan(_ context.Context, _ config.Pipeline, hash string, opts ...provisioning.ApplyOption) (provisioning.Diff, error) {
 	f.gotHash = hash
+	f.gotPositionReset = provisioning.AllowsPositionReset(opts...)
 	f.applied = true
 	return f.applyDiff, f.applyErr
 }
@@ -190,4 +196,102 @@ func TestDeployCommand_PlanStale_SurfacesError(t *testing.T) {
 	ce, ok := conduiterr.Get(err)
 	is.True(ok)
 	is.Equal(ce.Code.Reason(), provisioning.CodePlanStale.Reason())
+}
+
+// dropsPositionDiff is a plan that renames a source connector: the old id is
+// deleted with its stored position and a new id is created.
+func dropsPositionDiff() provisioning.Diff {
+	return provisioning.Diff{PipelineID: "orders", Hash: "h1", Changes: []provisioning.Change{
+		{
+			Resource: provisioning.ResourceConnector, ID: "orders:src", Action: provisioning.ChangeActionDelete, Effect: provisioning.EffectRestart,
+			Code: provisioning.CodeConnectorDropsPosition, DropsPosition: true,
+		},
+		{
+			Resource: provisioning.ResourceConnector, ID: "orders:src2", Action: provisioning.ChangeActionCreate, Effect: provisioning.EffectRestart,
+			Code: "provisioning.connector.create",
+		},
+	}}
+}
+
+// TestDeployCommand_Plan_ListsPositionDrop: the plan names the drop in the
+// human output and in --json (the per-change flag and the summary rollup).
+func TestDeployCommand_Plan_ListsPositionDrop(t *testing.T) {
+	is := is.New(t)
+	path := writePipelineFile(t, validPipelineYAML)
+	fake := &fakePlanApplier{planDiff: dropsPositionDiff()}
+
+	cmd := &DeployCommand{
+		args: DeployArgs{Path: path},
+		newService: func(context.Context, conduit.Config) (deploy.PlanApplier, func() error, error) {
+			return fake, func() error { return nil }, nil
+		},
+	}
+	outcome, err := cmd.ExecuteWithResult(context.Background())
+	is.NoErr(err)
+	is.True(!fake.applied)
+
+	rendered := cmd.Render(outcome)
+	is.True(strings.Contains(rendered, "DROPS STORED SOURCE POSITION"))
+	is.True(strings.Contains(rendered, "--allow-position-reset"))
+
+	res := cecdysis.Result{Command: cmd.ResultCommand(), OK: outcome.OK, Summary: outcome.Summary, Result: outcome.Result}
+	b, err := json.Marshal(res)
+	is.NoErr(err)
+	is.NoErr(testutils.ValidateEnvelope(b))
+
+	var env struct {
+		Summary struct {
+			DropsPosition []string `json:"dropsPosition"`
+		} `json:"summary"`
+		Result struct {
+			Changes []struct {
+				ID            string `json:"id"`
+				Code          string `json:"code"`
+				DropsPosition bool   `json:"dropsPosition"`
+			} `json:"changes"`
+		} `json:"result"`
+	}
+	is.NoErr(json.Unmarshal(b, &env))
+	is.Equal(env.Summary.DropsPosition, []string{"orders:src"})
+	is.Equal(len(env.Result.Changes), 2)
+	is.True(env.Result.Changes[0].DropsPosition)
+	is.Equal(env.Result.Changes[0].Code, provisioning.CodeConnectorDropsPosition)
+	is.True(!env.Result.Changes[1].DropsPosition)
+}
+
+// TestDeployCommand_Apply_RefusesPositionDropWithoutFlag: --apply --yes on a
+// plan that drops a position is refused with the coded error before ApplyPlan
+// is reached, and --allow-position-reset passes the choice on.
+func TestDeployCommand_Apply_RefusesPositionDropWithoutFlag(t *testing.T) {
+	path := writePipelineFile(t, validPipelineYAML)
+
+	run := func(allow bool) (*fakePlanApplier, error) {
+		fake := &fakePlanApplier{planDiff: dropsPositionDiff(), applyDiff: dropsPositionDiff()}
+		cmd := &DeployCommand{
+			args:  DeployArgs{Path: path},
+			flags: DeployFlags{Apply: true, Yes: true, AllowPositionReset: allow},
+			newService: func(context.Context, conduit.Config) (deploy.PlanApplier, func() error, error) {
+				return fake, func() error { return nil }, nil
+			},
+		}
+		_, err := cmd.ExecuteWithResult(context.Background())
+		return fake, err
+	}
+
+	fake, err := run(false)
+	var ce *conduiterr.ConduitError
+	if !cerrors.As(err, &ce) || ce.Code.Reason() != provisioning.CodePositionResetRefused.Reason() {
+		t.Fatalf("err = %v, want code %s", err, provisioning.CodePositionResetRefused.Reason())
+	}
+	if fake.applied {
+		t.Fatal("ApplyPlan was called for a plan that drops a position without --allow-position-reset")
+	}
+
+	fake, err = run(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !fake.applied || !fake.gotPositionReset {
+		t.Fatalf("applied=%v positionReset=%v, want both true with --allow-position-reset", fake.applied, fake.gotPositionReset)
+	}
 }

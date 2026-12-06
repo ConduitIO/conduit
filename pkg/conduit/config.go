@@ -357,6 +357,16 @@ type Config struct {
 		Path           string `long:"pipelines.path" usage:"path to a pipelines' directory or a pipeline configuration file"`
 		ExitOnDegraded bool   `long:"pipelines.exit-on-degraded" mapstructure:"exit-on-degraded" usage:"exit Conduit if a pipeline is degraded"`
 
+		// AllowPositionReset lists pipeline IDs for which startup provisioning
+		// may delete a source connector's stored position because the source
+		// was removed from, or renamed in, pipelines.path. Without the ID such a
+		// start is refused (provisioning.position_reset_refused) and the pipeline
+		// stays stopped. It is an operator-level opt-in for one start: remove the
+		// ID afterwards. It applies to startup provisioning only, not to
+		// `conduit pipelines deploy|apply` (which take --allow-position-reset per
+		// plan) and not to the API. See docs/operations/position-reset-refused.md.
+		AllowPositionReset []string `long:"pipelines.allow-position-reset" mapstructure:"allow-position-reset" usage:"pipeline IDs whose startup provisioning may delete a source's stored position (a source removed from or renamed in pipelines.path); comma-separated or repeatable, remove it after the one start that needs it (see docs/operations/position-reset-refused.md)"`
+
 		// Disabled turns off file-based pipeline provisioning entirely:
 		// initServices never calls ProvisionService.Init, so Path is never
 		// stat'd or scanned. It deliberately has no `long`/`mapstructure`

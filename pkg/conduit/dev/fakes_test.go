@@ -30,7 +30,7 @@ type fakeProvisioner struct {
 	mu sync.Mutex
 
 	PlanFn  func(ctx context.Context, desired config.Pipeline) (provisioning.Diff, error)
-	ApplyFn func(ctx context.Context, desired config.Pipeline, hash string, allowRestartOnRunning bool) (provisioning.Diff, error)
+	ApplyFn func(ctx context.Context, desired config.Pipeline, hash string, allowRestartOnRunning bool, _ ...provisioning.ApplyOption) (provisioning.Diff, error)
 
 	planCalls  []config.Pipeline
 	applyCalls []applyCall
@@ -52,7 +52,7 @@ func (f *fakeProvisioner) Plan(ctx context.Context, desired config.Pipeline) (pr
 	return provisioning.Diff{PipelineID: desired.ID}, nil
 }
 
-func (f *fakeProvisioner) ApplyPlanLive(ctx context.Context, desired config.Pipeline, hash string, allowRestartOnRunning bool) (provisioning.Diff, error) {
+func (f *fakeProvisioner) ApplyPlanLive(ctx context.Context, desired config.Pipeline, hash string, allowRestartOnRunning bool, _ ...provisioning.ApplyOption) (provisioning.Diff, error) {
 	f.mu.Lock()
 	f.applyCalls = append(f.applyCalls, applyCall{desired: desired, hash: hash, allowRestartOnRunning: allowRestartOnRunning})
 	f.mu.Unlock()
