@@ -176,8 +176,8 @@ github.com/conduitio/conduit-connector-kafka v0.20.0 h1:bvXZqB+B66U720G4OWSY1A6n
 github.com/conduitio/conduit-connector-kafka v0.20.0/go.mod h1:3Yqfk+O2Bp/jZBwezw7/fSv+vtrChbdnJSAvcXH38so=
 github.com/conduitio/conduit-connector-log v0.9.0 h1:PSeuJ49C45c/wMUG2jQlgn2g4G3ydl5eHb0WORHMrZI=
 github.com/conduitio/conduit-connector-log v0.9.0/go.mod h1:VDxq8uZwVXc1MNa19ikqtlj6BGZQtO0jAfitKpBkzfc=
-github.com/conduitio/conduit-connector-postgres v0.24.1 h1:MprRRh57v45iTxR3x1F8+7lGO0qjOC8yI0N96Xi1Fpw=
-github.com/conduitio/conduit-connector-postgres v0.24.1/go.mod h1:L+To/rEF8suFWz635tM2oaNTduSR9z85ZIsUQyLZdZI=
+github.com/conduitio/conduit-connector-postgres v0.25.0 h1:BqKrgjfVTB+x5DKO1XfZxnyfAEnra/M6NjD1qsLVy7s=
+github.com/conduitio/conduit-connector-postgres v0.25.0/go.mod h1:L+To/rEF8suFWz635tM2oaNTduSR9z85ZIsUQyLZdZI=
 github.com/conduitio/conduit-connector-protocol v0.12.1 h1:9cej2SoxnhUToGtdxY4muRFVeeDwiad3n34nq7HKHu0=
 github.com/conduitio/conduit-connector-protocol v0.12.1/go.mod h1:zruT/OMBo4I3P4/uhnkhphZfa0wgsXYzckqRQdwa3Zk=
 github.com/conduitio/conduit-connector-s3 v0.13.0 h1:luB3+P/NtWNg0gXoW7MEd3gHi/jILAvFMA5HyUuO8Nc=
