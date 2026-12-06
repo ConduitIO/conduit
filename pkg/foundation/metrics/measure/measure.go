@@ -49,6 +49,10 @@ const (
 	// labelStore is the state store type behind the persister: badger,
 	// sqlite, postgres, inmemory or other. It has a fixed set of values.
 	labelStore = "store"
+	// labelOp is the orchestrator write a metric is about, for example
+	// "connectors.Delete". It has a fixed set of values (the nine config
+	// writes of pkg/orchestrator).
+	labelOp = "op"
 )
 
 // Any changes in metrics defined below should also be reflected in the metrics documentation.
@@ -171,6 +175,23 @@ var (
 		"Time the connector persister's state store commit took, by store type.",
 		[]string{labelStore},
 		prometheus.HistogramOpts{Buckets: []float64{.0005, .001, .0025, .005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10}},
+	)
+
+	// OrchestratorWriteLockWaitTimer is how long an orchestrator config write
+	// waited for the write lock of its pipeline (#2992), by write. Almost every
+	// observation is zero: a wait means two writes to one pipeline overlapped.
+	OrchestratorWriteLockWaitTimer = metrics.NewLabeledTimer("conduit_orchestrator_write_lock_wait_seconds",
+		"Time an orchestrator config write waited for its pipeline's write lock, by write (for example connectors.Delete).",
+		[]string{labelOp},
+		prometheus.HistogramOpts{Buckets: []float64{.001, .01, .1, .5, 1, 2.5, 5}},
+	)
+	// OrchestratorWriteLockRefusalsCounter counts config writes refused with
+	// orchestrator.pipeline_config_busy because the pipeline's write lock stayed
+	// held for the whole bound (#2992). A rising count means a write is stuck
+	// holding the lock, for example a connector delete hook that hangs.
+	OrchestratorWriteLockRefusalsCounter = metrics.NewLabeledCounter("conduit_orchestrator_write_lock_refusals_total",
+		"Number of orchestrator config writes refused because the pipeline's write lock stayed held, by write.",
+		[]string{labelOp},
 	)
 	ConnectorsGauge = metrics.NewLabeledGauge("conduit_connectors",
 		"Number of connectors by type.",

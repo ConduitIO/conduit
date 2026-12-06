@@ -839,25 +839,25 @@ func TestServiceLifecycle_StopAll_Recovering(t *testing.T) {
 	// sleep is needed here.
 	ls.StopAll(ctx, wantErr)
 
+	// Let the run finish and deregister before Wait takes its snapshot. This
+	// is the interleaving #2952 hit about 1 in 500 runs under CPU starvation,
+	// made deterministic (#2994): Wait has no registered run to join, and
+	// must still report the stop reason of the run that ended during the
+	// shutdown it is waiting on.
+	is.True(cerrors.Is(ls.WaitPipeline(pl.ID), wantErr))
+	_, live := ls.runningPipelines.Get(pl.ID)
+	is.True(!live)
+
 	// Wait must return: nothing restarts.
 	err = ls.Wait(10 * time.Second)
 	is.True(err != context.DeadlineExceeded)
-	// Wait joins the errors of the runs that are still registered when it
-	// takes its snapshot. The source returns wantErr as soon as StopAll
-	// reaches it, so the run can finish and deregister itself before Wait
-	// looks (#2952, about 1 in 500 under CPU starvation): Wait then has no
-	// run to report and returns nil. Either answer is correct; the run's
-	// own outcome is asserted deterministically below through WaitPipeline,
-	// which is served from the recorded terminal error once the run is gone.
-	is.True(err == nil || cerrors.Is(err, wantErr))
+	is.True(cerrors.Is(err, wantErr)) // shutdown must report the stop reason
 
 	// The run was stopped by the shutdown, with the reason recorded, and
 	// was not recovered.
 	is.True(cerrors.Is(ls.WaitPipeline(pl.ID), wantErr))
 	is.Equal(pipeline.StatusSystemStopped, pl.GetStatus())
 	is.True(strings.Contains(pl.Error, wantErr.Error()))
-	_, live := ls.runningPipelines.Get(pl.ID)
-	is.True(!live)
 
 	// After StopAll the service starts nothing.
 	err = ls.Start(ctx, pl.ID)
