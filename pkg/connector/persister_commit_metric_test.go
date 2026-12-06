@@ -67,21 +67,28 @@ func TestPersister_CommitDurationMetric(t *testing.T) {
 	}
 
 	for _, tt := range []struct {
-		name  string
-		opts  []PersisterOption
-		store string
+		name    string
+		storeIn string // "" builds the persister without the option
+		store   string // expected label; "" means the same as storeIn
 	}{
-		{"badger", []PersisterOption{WithPersisterStoreType("badger")}, "badger"},
-		{"postgres", []PersisterOption{WithPersisterStoreType("postgres")}, "postgres"},
-		{"unknown type is other", []PersisterOption{WithPersisterStoreType("made-up")}, "other"},
-		{"no option is other", nil, "other"},
+		{"named store badger", "badger", ""},
+		{"named store postgres", "postgres", ""},
+		{"unknown type is other", "made-up", "other"},
+		{"no option is other", "", "other"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			var opts []PersisterOption
+			if tt.storeIn != "" {
+				opts = append(opts, WithPersisterStoreType(tt.storeIn))
+			}
+			if tt.store == "" {
+				tt.store = tt.storeIn
+			}
 			is := is.New(t)
 			ctx := context.Background()
 			db := newCrashDB()
 			db.commitGate = make(chan struct{})
-			p := NewPersister(log.Nop(), db, time.Hour, 1000, tt.opts...)
+			p := NewPersister(log.Nop(), db, time.Hour, 1000, opts...)
 
 			before, beforeSum := uint64(0), 0.0
 			if h := commitHistogram(t, promReg, tt.store); h != nil {

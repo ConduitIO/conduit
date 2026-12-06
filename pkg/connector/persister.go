@@ -137,6 +137,9 @@ type PersisterOption func(*Persister)
 // conduit_persister_commit_seconds, matching the db.type values.
 var persisterStores = map[string]bool{"badger": true, "sqlite": true, "postgres": true, "inmemory": true}
 
+// persisterStoreOther is the store label of an unnamed or unknown store type.
+const persisterStoreOther = "other"
+
 // WithPersisterStoreType names the state store type (db.type) behind the
 // persister for the conduit_persister_commit_seconds label. A value outside
 // badger, sqlite, postgres and inmemory is reported as "other", so the label
@@ -144,7 +147,7 @@ var persisterStores = map[string]bool{"badger": true, "sqlite": true, "postgres"
 func WithPersisterStoreType(storeType string) PersisterOption {
 	return func(p *Persister) {
 		if !persisterStores[storeType] {
-			storeType = "other"
+			storeType = persisterStoreOther
 		}
 		p.commitTimer = measure.PersisterCommitTimer.WithValues(storeType)
 	}
@@ -174,7 +177,7 @@ func NewPersister(
 		o(p)
 	}
 	if p.commitTimer == nil {
-		p.commitTimer = measure.PersisterCommitTimer.WithValues("other")
+		p.commitTimer = measure.PersisterCommitTimer.WithValues(persisterStoreOther)
 	}
 	return p
 }
