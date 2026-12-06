@@ -16,14 +16,17 @@ package provisioning
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
+	"github.com/conduitio/conduit-commons/database/inmemory"
 	"github.com/conduitio/conduit-commons/opencdc"
 	"github.com/conduitio/conduit/pkg/connector"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/provisioning/config"
+	"github.com/conduitio/conduit/pkg/provisioning/mock"
 	"github.com/matryer/is"
 	"go.uber.org/mock/gomock"
 )
@@ -200,4 +203,43 @@ func TestApplyPlanLive_RefusesPositionDrop(t *testing.T) {
 	var ce *conduiterr.ConduitError
 	is.True(cerrors.As(err, &ce))
 	is.Equal(ce.Code.Reason(), CodePositionResetRefused.Reason())
+}
+
+// TestHasStoredPosition_ReadsSnapshot is the regression test for the reader
+// #3651 missed at first: hasStoredPosition (through markPositionDrops, from
+// Plan and ApplyPlan) read State off the live instance while a running
+// source's Ack replaced it. Here the real connector service writes State, the
+// way Source.Ack does (through the instance's data lock), while the plan check
+// reads it. Run under -race: the detector reports the unordered read of the
+// State interface, which can also be torn. The guard's marker sets
+// GOFLAGS=-race so guardmut runs it that way.
+func TestHasStoredPosition_ReadsSnapshot(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+	conns := connector.NewService(log.Nop(), &inmemory.DB{}, nil)
+	_, err := conns.Create(ctx, "p1:src", connector.TypeSource, "builtin:generator", "p1",
+		connector.Config{Name: "src"}, connector.ProvisionTypeAPI)
+	is.NoErr(err)
+	srv := NewService(&inmemory.DB{}, log.Nop(), mock.NewPipelineService(ctrl), conns,
+		mock.NewProcessorService(ctrl), mock.NewConnectorPluginService(ctrl), mock.NewLifecycleService(ctrl), "")
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 200; i++ {
+			if _, err := conns.SetState(ctx, "p1:src", connector.SourceState{Position: opencdc.Position(fmt.Sprint(i + 1))}); err != nil {
+				t.Errorf("SetState: %v", err)
+				return
+			}
+		}
+	}()
+	for i := 0; i < 200; i++ {
+		changes := make([]Change, 0, 2)
+		changes = append(changes, Change{Resource: ResourceConnector, Action: ChangeActionDelete, ID: "p1:src"})
+		srv.markPositionDrops(ctx, config.Pipeline{}, changes)
+	}
+	<-done
+	// the position written last is what the check sees afterwards
+	is.True(srv.hasStoredPosition(ctx, "p1:src"))
 }

@@ -130,7 +130,21 @@ func cloneState(state any) any {
 			}
 		}
 		return out
+	case *SourceState:
+		if st == nil {
+			return st
+		}
+		return &SourceState{Position: slices.Clone(st.Position)}
+	case *DestinationState:
+		if st == nil {
+			return st
+		}
+		d := cloneState(*st).(DestinationState)
+		return &d
 	default:
-		return state // nil, or a state this package did not build
+		// nil, or a shape this package never builds (Source.Ack and the store
+		// only produce the value types above). Returned as is: it cannot be
+		// cloned without knowing it, and nothing writes one.
+		return state
 	}
 }

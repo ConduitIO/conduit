@@ -188,6 +188,7 @@ provisioning-importapi-mark-released-before-start
 provisioning-importapi-mark-required
 provisioning-importapi-stop-and-wait
 provisioning-importapi-write-lock
+provisioning-position-snapshot
 recovery-bound-allows-limit-restarts
 recovery-bound-degrade-classic
 recovery-bound-degrade-v2

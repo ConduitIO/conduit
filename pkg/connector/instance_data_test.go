@@ -156,3 +156,18 @@ func TestService_Writers_DoNotEditInPlace(t *testing.T) {
 	}
 	is.Equal(conn.ProcessorIDs, []string{"b", "c", "d"})
 }
+
+// TestInstance_Snapshot_ClonesPointerStates: a state held by pointer is cloned
+// too, not shared.
+func TestInstance_Snapshot_ClonesPointerStates(t *testing.T) {
+	is := is.New(t)
+	src := &SourceState{Position: opencdc.Position("p")}
+	dst := &DestinationState{Positions: map[string]opencdc.Position{"x": opencdc.Position("p")}}
+	gotSrc := (&Instance{State: src}).Snapshot().State.(*SourceState)
+	gotDst := (&Instance{State: dst}).Snapshot().State.(*DestinationState)
+	is.True(gotSrc != src && gotDst != dst)
+	src.Position[0] = 'X'
+	dst.Positions["x"][0] = 'X'
+	is.Equal(gotSrc.Position, opencdc.Position("p"))
+	is.Equal(gotDst.Positions["x"], opencdc.Position("p"))
+}
