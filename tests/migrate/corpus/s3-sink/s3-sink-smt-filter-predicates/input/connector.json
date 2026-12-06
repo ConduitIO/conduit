@@ -1,0 +1,26 @@
+{
+    "name": "orders-sink",
+    "config": {
+        "connector.class": "io.confluent.connect.s3.S3SinkConnector",
+        "tasks.max": "1",
+        "topics": "orders,audit-events",
+        "s3.bucket.name": "example-bucket",
+        "s3.region": "us-east-1",
+        "flush.size": "100",
+        "storage.class": "io.confluent.connect.s3.storage.S3Storage",
+        "format.class": "io.confluent.connect.s3.format.json.JsonFormat",
+        "key.converter": "org.apache.kafka.connect.converters.ByteArrayConverter",
+        "value.converter": "org.apache.kafka.connect.converters.ByteArrayConverter",
+        "transforms": "dropAudit,keepTenant",
+        "transforms.dropAudit.type": "org.apache.kafka.connect.transforms.Filter",
+        "transforms.dropAudit.predicate": "isAudit",
+        "transforms.keepTenant.type": "org.apache.kafka.connect.transforms.Filter",
+        "transforms.keepTenant.predicate": "hasTenant",
+        "transforms.keepTenant.negate": "true",
+        "predicates": "isAudit,hasTenant",
+        "predicates.isAudit.type": "org.apache.kafka.connect.transforms.predicates.TopicNameMatches",
+        "predicates.isAudit.pattern": "audit-.*",
+        "predicates.hasTenant.type": "org.apache.kafka.connect.transforms.predicates.HasHeaderKey",
+        "predicates.hasTenant.name": "tenant"
+    }
+}

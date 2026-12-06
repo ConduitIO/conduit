@@ -1,0 +1,20 @@
+version: "2.2"
+pipelines:
+  - id: sink-connector
+    status: stopped
+    description: Migrated from Kafka Connect connector "sink-connector" (io.confluent.connect.jdbc.JdbcSinkConnector) by conduit <VERSION>; report sha256:<REPORT_SHA256>
+    connectors:
+      - id: source
+        type: source
+        plugin: builtin:kafka
+        settings:
+          groupID: connect-sink-connector
+          readFromBeginning: "true"
+          servers: ${KC_SINK_CONNECTOR_SOURCE_SERVERS}
+          topics: dbserver1.inventory.customers
+      - id: destination
+        type: destination
+        plugin: builtin:postgres
+        settings:
+          table: customers
+          url: ${KC_SINK_CONNECTOR_DESTINATION_URL}

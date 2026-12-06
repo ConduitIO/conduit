@@ -1,0 +1,18 @@
+version: "2.2"
+pipelines:
+  - id: jdbc-src-config-provider
+    status: stopped
+    description: Migrated from Kafka Connect connector "jdbc-src-config-provider" (io.confluent.connect.jdbc.JdbcSourceConnector) by conduit <VERSION>; report sha256:<REPORT_SHA256>
+    connectors:
+      - id: source
+        type: source
+        plugin: builtin:postgres
+        settings:
+          tables: orders,items
+          url: ${KC_JDBC_SRC_CONFIG_PROVIDER_SOURCE_URL}
+      - id: destination
+        type: destination
+        plugin: builtin:kafka
+        settings:
+          servers: ${KC_JDBC_SRC_CONFIG_PROVIDER_DESTINATION_SERVERS}
+          topic: shop-{{ index .Metadata "opencdc.collection" }}

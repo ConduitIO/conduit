@@ -411,7 +411,18 @@ will not make v0.23 moves on to v0.24 in the same way.
       sink, and Elasticsearch and OpenSearch sink. Until they land the command reports these
       classes as unsupported and blocking. Debezium MySQL has landed: every key is classified, and a
       migration carries the blocking `kc.output_shape_differs` note until the MySQL Debezium output
-      mode ships. JDBC source and sink and Elasticsearch and OpenSearch sink remain
+      mode ships. JDBC source has landed for PostgreSQL and MySQL URLs (any other database is
+      refused): every key is classified, and a migration carries the blocking
+      `kc.output_shape_differs` note. The JDBC sink has landed (PostgreSQL and MySQL destinations):
+      every key is classified, and four outcomes that would silently change stored rows
+      (`delete.enabled` absent, false or true, `pk.mode` none or absent, and
+      `insert.mode=upsert`, which carries the fail-closed interim for
+      `conduit-connector-postgres#386`) are blocking notes that `--accept-gaps` alone does not
+      accept; each needs `--accept-gap-code`. The Elasticsearch sink has landed (the Confluent class;
+      the OpenSearch class stays unsupported): every key is classified, and two outcomes that would
+      silently change stored documents (`write.method` insert or absent, and document ids that
+      differ) are blocking notes that `--accept-gaps` alone does not accept; each needs
+      `--accept-gap-code`. OpenSearch sink remains
 - [ ] _Moved from v0.22._ **Kafka→Kafka through `migrate`**: preserve partition, headers and
       timestamp, and confirm the Redpanda profile. Per-partition ordering depends on the partition
       being kept
@@ -457,10 +468,31 @@ will not make v0.23 moves on to v0.24 in the same way.
       groundwork is in; the MySQL mode below builds on this one
 - [ ] _Moved from v0.22._ **`migrate` translators for the SMT pack (B4/B5)**: the `migrate`
       translators for the SMTs the oracle proves exact — Filter with predicates, RegexRouter,
-      ReplaceField exclude/rename, ExtractField, HoistField, InsertField static/topic, ValueToKey,
-      Flatten and ExtractNewRecordState. `pkg/kcmigrate/smt` has the framework and the oracle;
-      `Registry.Transforms` is still empty, so every SMT falls through to the placeholder outcome.
-      Each translator ships only if it passes the oracle
+      ReplaceField exclude/rename, ExtractField, HoistField, InsertField static/topic, ValueToKey
+      and ExtractNewRecordState (Flatten is refused, see the drift check). `pkg/kcmigrate/smt` has
+      the framework and the oracle. B4a (Filter, `TopicNameMatches`, `HasHeaderKey` on a sink chain,
+      `RegexRouter` on Debezium Postgres, and the Java/RE2 regex gate) is built and waits on A-1 to
+      A-4. B4b (`ReplaceField` exclude and rename, `ExtractNewRecordState` in its default mode and
+      `ExtractField` of `after`, all on Debezium Postgres after the unwrap, with
+      `replace.null.with.default=false`) is built and waits on the same prerequisites; each diffs
+      clean in the offline replay of the committed goldens. B5 (`HoistField`, `InsertField` static
+      field or topic, and `ValueToKey`, on Debezium Postgres after the unwrap; the `$Key` variants stay
+      refused) is built the same way, and cannot merge before A-4: `InsertField` and `ValueToKey` can
+      fail a record (a duplicate field, a delete), and under the default dead-letter queue that retries
+      without end until the engine-fatal codes land. `RecordIsTombstone` stays refused
+      (its handling after an unwrap has no diff yet), and `Flatten` is refused on every class. The
+      other SMTs still fall through to the placeholder outcome.
+      Each translator ships only if it passes the oracle. Prerequisite A-2 (drift check 2026-12-03, A5 and
+      A11): a refused chain is blocking under `--accept-gaps` alone and needs
+      `--accept-gap-code kc.smt_unsupported`; named acceptance now covers entries as well as notes. A-3: the SMT pass
+      refuses every SMT on a class it has not verified (`kc.smt_class_unverified`, Debezium MySQL), a translated
+      Debezium chain whose converter may write a default in place of NULL blocks (`kc.smt_converter_default`), and
+      Debezium output mode refuses data-changing SMTs (`kc.smt_debezium_output`); each needs its own
+      `--accept-gap-code`. A-4 (A4 of the drift check): a record a migrated chain fails halts the pipeline under the
+      default DLQ instead of replaying in `Recovering`: `flatten.key_collision`, `flatten.not_structured`,
+      `field.set.from_missing`, `field.set.side_not_structured` and the new `smt.record_rejected` (the `error`
+      processor's new `code` setting, set by `migrate`) join the engine-fatal list, each with a written argument; the
+      translators that can fail a record do not merge before it
 - [ ] _Moved from v0.22._ **Rest of the Kafka Connect SMT pack**: Cast, TimestampConverter,
       TimezoneConverter, ExtractChangedRecordState, EventRouter, PartitionRouting,
       DropHeaders/InsertHeader/HeaderFrom, ReplaceField include, and the schema-carrying sides

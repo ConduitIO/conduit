@@ -16,6 +16,7 @@ package provisioning
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"slices"
 	"sort"
@@ -43,6 +44,15 @@ type Service struct {
 	// pipelineLocks serializes ApplyPlan/ApplyPlanLive calls per pipeline ID
 	// — see lock.go's doc.
 	pipelineLocks *pipelineLocks
+
+	// allowPositionReset is the operator's list of pipeline IDs whose startup
+	// provisioning may delete a source's stored position (PositionResetFlag).
+	allowPositionReset map[string]bool
+
+	// afterPreflight is a test seam: ImportAPI calls it between the position
+	// preflight and the stop, to place a write in that window. Nil in
+	// production.
+	afterPreflight func()
 }
 
 func NewService(
@@ -54,8 +64,9 @@ func NewService(
 	connPluginService ConnectorPluginService,
 	lifecycleService LifecycleService,
 	pipelinesDir string,
+	opts ...ServiceOption,
 ) *Service {
-	return &Service{
+	s := &Service{
 		db:                     db,
 		logger:                 logger.WithComponent("provisioning.Service"),
 		parser:                 yaml.NewParser(logger),
@@ -67,6 +78,10 @@ func NewService(
 		pipelinesPath:          pipelinesDir,
 		pipelineLocks:          newPipelineLocks(),
 	}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s
 }
 
 // Init provision pipelines defined in pipelinePath directory. should initialize pipeline service
@@ -138,8 +153,11 @@ func (s *Service) Init(ctx context.Context) error {
 		successPls = append(successPls, cfg.ID)
 	}
 
+	s.warnUnmatchedPositionReset(ctx, allPls)
+
 	// pipelines that were provisioned by config but are not in the config files anymore
-	deletedPls := s.deleteOldPipelines(ctx, allPls)
+	deletedPls, orphanErrs := s.deleteOldPipelines(ctx, allPls)
+	errs = append(errs, orphanErrs...)
 	s.logger.Info(ctx).
 		Strs("created", successPls).
 		Strs("deleted", deletedPls).
@@ -260,8 +278,18 @@ func (s *Service) provisionPipeline(ctx context.Context, cfg config.Pipeline) er
 
 	// config-file provisioning tags pipelines as ProvisionTypeConfig so they are
 	// reconciled (and removed if they disappear from the config files) on restart.
-	err = s.importPipeline(importCtx, cfg, pipeline.ProvisionTypeConfig)
+	err = s.importPipeline(importCtx, cfg, pipeline.ProvisionTypeConfig, s.positionGuard)
 	if err != nil {
+		if isPositionResetRefused(err) {
+			// Nothing was changed. The pipeline was running before the
+			// restart, so it is StatusSystemStopped and the lifecycle service
+			// would resume it under its old config; keep it stopped, with the
+			// reason, until the file is fixed (invariant 2).
+			txn.Discard()
+			if serr := s.stopRefused(ctx, cfg.ID, err); serr != nil {
+				return cerrors.Errorf("could not import pipeline: %w", cerrors.Join(err, serr))
+			}
+		}
 		return cerrors.Errorf("could not import pipeline: %w", err)
 	}
 
@@ -269,6 +297,20 @@ func (s *Service) provisionPipeline(ctx context.Context, cfg config.Pipeline) er
 	err = txn.Commit()
 	if err != nil {
 		return cerrors.Errorf("could not commit db transaction: %w", err)
+	}
+
+	// Record the origin after the commit. A crash between the two leaves the
+	// pipeline unmarked, which keeps it (fail closed) until the next Init
+	// stamps it again; the reverse order could mark a pipeline that does not
+	// exist yet.
+	// A failure here must not stop the pipeline from starting: the unmarked
+	// pipeline is simply kept at the next restart.
+	if pl, err := s.pipelineService.Get(ctx, cfg.ID); err != nil {
+		s.logger.Warn(ctx).Err(err).Str(log.PipelineIDField, cfg.ID).
+			Msg("could not record that the pipeline was provisioned from a config file; it is kept if its file is removed")
+	} else if err := s.markFileProvisioned(ctx, cfg.ID, pl); err != nil {
+		s.logger.Warn(ctx).Err(err).Str(log.PipelineIDField, cfg.ID).
+			Msg("could not record that the pipeline was provisioned from a config file; it is kept if its file is removed")
 	}
 
 	// check if pipeline should be running
@@ -298,14 +340,32 @@ func (s *Service) provisionPipeline(ctx context.Context, cfg config.Pipeline) er
 	return nil
 }
 
-func (s *Service) deleteOldPipelines(ctx context.Context, keepIDs []string) []string {
-	var deletedIDs []string
+func (s *Service) deleteOldPipelines(ctx context.Context, keepIDs []string) (deletedIDs []string, errs []error) {
 	pipelines := s.pipelineService.List(ctx)
 	for id, pl := range pipelines {
 		if slices.Contains(keepIDs, id) || pl.ProvisionedBy != pipeline.ProvisionTypeConfig {
 			continue
 		}
-		err := s.Delete(ctx, id)
+		// Invariant 3 / fail closed: ProvisionTypeConfig is also what
+		// `conduit pipelines deploy` writes, and a deployed pipeline was never
+		// in the pipelines directory. Delete only on proof that this one came
+		// from there; deleting drops its connectors and stored positions.
+		o, err := s.originOf(ctx, pl)
+		// guard: orphan-origin-checked tests=TestService_Init_KeepsDeployedPipeline|TestService_Init_StopsPipelineWithoutOriginProof|TestService_Init_DeletesFileProvisionedPipelineWhenFileRemoved
+		if o != originFile {
+			if o == originDeploy {
+				s.logger.Debug(ctx).Str(log.PipelineIDField, id).
+					Msg("keeping a pipeline created by 'conduit pipelines deploy'")
+				continue
+			}
+			// originUnknown: no proof either way
+			if serr := s.stopOrphan(ctx, pl, err); serr != nil {
+				errs = append(errs, serr)
+			}
+			continue
+		}
+		// originFile: proven, its file was removed, delete it below
+		err = s.Delete(ctx, id)
 		if err != nil {
 			s.logger.Warn(ctx).
 				Err(err).
@@ -313,7 +373,61 @@ func (s *Service) deleteOldPipelines(ctx context.Context, keepIDs []string) []st
 				Msg("failed to delete a pipeline provisioned by a config file, the pipeline is probably in a broken state, Conduit will try to remove it again next time it runs")
 			continue
 		}
+		if err := s.clearOrigin(ctx, id); err != nil {
+			s.logger.Warn(ctx).Err(err).Str(log.PipelineIDField, id).
+				Msg("pipeline deleted, its stale origin record stays and is ignored")
+		}
 		deletedIDs = append(deletedIDs, id)
 	}
-	return deletedIDs
+	return deletedIDs, errs
+}
+
+// stopOrphan keeps a pipeline that is not in the pipelines directory and has no
+// proof of who owns it, with its connectors and positions, and stops it from
+// being resumed: the lifecycle service resumes StatusSystemStopped pipelines
+// after provisioning, and this one becomes StatusUserStopped with a coded
+// error. readErr is the error from reading the origin, if there was one.
+//
+// If the status cannot be persisted, UpdateStatus has still changed the
+// in-memory instance (which the lifecycle service reads), so the pipeline is
+// not resumed in this process; the error is returned so Init reports it, and
+// the next start decides again from the same proof.
+func (s *Service) stopOrphan(ctx context.Context, pl *pipeline.Instance, readErr error) error {
+	msg := originUnknownMessage(pl.ID)
+	ev := s.logger.Error(ctx).
+		Str("code", CodePipelineOriginUnknown.Reason()).
+		Str(log.PipelineIDField, pl.ID)
+	if readErr != nil {
+		ev = ev.Err(readErr)
+	}
+	if err := s.pipelineService.UpdateStatus(ctx, pl.ID, pipeline.StatusUserStopped, msg); err != nil {
+		return cerrors.Errorf("%s: pipeline %q has no proof of its origin and could not be marked stopped: %w",
+			CodePipelineOriginUnknown.Reason(), pl.ID, err)
+	}
+	ev.Msg("pipeline kept and NOT started. " + msg)
+	return nil
+}
+
+func originUnknownMessage(id string) string {
+	return fmt.Sprintf("%s: pipeline %q is not in the pipelines directory and Conduit cannot tell whether it was created by "+
+		"'conduit pipelines deploy' or from a file that was since removed, so it keeps the pipeline and its stored positions "+
+		"and does not run it. To resume it, run 'conduit pipelines apply <file> --yes' with its config (this records it as "+
+		"deployed; 'apply', not 'deploy --apply', which records nothing for an unchanged file; a pipeline deployed by "+
+		"v0.17.0 to v0.22.1 plans no changes and keeps its position), or put its file back in the pipelines directory and restart. To delete it, put its file back, restart "+
+		"once, remove the file and restart again",
+		CodePipelineOriginUnknown.Reason(), id)
+}
+
+// stopRefused marks a pipeline whose file change was refused as stopped, with
+// the refusal as its error, so it is not auto-resumed. If the status cannot be
+// persisted it returns the error: UpdateStatus has still changed the in-memory
+// instance that the lifecycle service reads, so the pipeline is not resumed in
+// this process, and the next start refuses again from the same state.
+func (s *Service) stopRefused(ctx context.Context, id string, refusal error) error {
+	if err := s.pipelineService.UpdateStatus(ctx, id, pipeline.StatusUserStopped,
+		CodePositionResetRefused.Reason()+": "+refusal.Error()); err != nil {
+		return cerrors.Errorf("%s: pipeline %q: a file change that drops a source position was refused, "+
+			"but marking the pipeline stopped failed: %w", CodePositionResetRefused.Reason(), id, err)
+	}
+	return nil
 }

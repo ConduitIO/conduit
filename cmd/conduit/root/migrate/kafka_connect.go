@@ -29,6 +29,7 @@ import (
 	"github.com/conduitio/conduit/pkg/kcmigrate"
 	"github.com/conduitio/conduit/pkg/kcmigrate/migrate"
 	"github.com/conduitio/conduit/pkg/kcmigrate/rules"
+	"github.com/conduitio/conduit/pkg/kcmigrate/smt"
 	"github.com/conduitio/ecdysis"
 )
 
@@ -40,8 +41,8 @@ var (
 )
 
 // KafkaConnectFlags are the flags of `conduit migrate kafka-connect`. The
-// offset-import, cutover, REST and registry flags of the design arrive in
-// later PRs.
+// cutover, check-rollback and registry flags of the design arrive in later
+// PRs.
 type KafkaConnectFlags struct {
 	Out        string   `long:"out" usage:"output directory" default:"./conduit-migration"`
 	Force      bool     `long:"force" usage:"write into a non-empty --out directory, overwriting the migration files in it"`
@@ -50,10 +51,20 @@ type KafkaConnectFlags struct {
 	Format     string   `long:"format" usage:"input format instead of detection: properties, json or rest-export"`
 	Strict     bool     `long:"strict" usage:"also fail (exit 2) on approximated entries and accepted gaps"`
 	AcceptGaps bool     `long:"accept-gaps" usage:"do not fail on blocking entries; record them in the report's acceptedGaps"`
-	AcceptCode []string `long:"accept-gap-code" usage:"with --accept-gaps, also accept the note with this code (repeatable); kc.output_shape_differs needs it, because --accept-gaps alone does not accept a note that reports silent data coercion"`
-	Verbose    bool     `long:"verbose" usage:"also list keys that were translated with no remark"`
-	Quiet      bool     `long:"quiet" short:"q" usage:"print only findings and the summary"`
-	NoColor    bool     `long:"no-color" usage:"disable colored/glyph output even on a color-capable terminal"`
+	AcceptCode []string `long:"accept-gap-code" usage:"with --accept-gaps, also accept the entry or note with this code (repeatable); --accept-gaps alone does not accept a note that reports a silent change of stored data (kc.output_shape_differs for Debezium MySQL; kc.default_differs and kc.delivery_semantics_differ for the JDBC sink) or the transform chain codes kc.smt_unsupported, kc.smt_class_unverified, kc.smt_debezium_output (the pipeline would run without the chain Kafka Connect applied) and kc.smt_converter_default (the chain's values differ)"`
+	// Debezium Postgres offset import. In this version it only plans: it
+	// reads the offset and reports the resume point, and needs --dry-run,
+	// because a pipeline that imports an offset needs the slot and identity
+	// proof of --cutover, which does not exist yet.
+	ImportOffset     bool   `long:"import-offset" usage:"read the Debezium Postgres connector's committed offset and report where the pipeline would resume (needs --dry-run in this version)"`
+	OffsetsFrom      string `long:"offsets-from" usage:"where --import-offset reads the offset: rest (Kafka 3.5+), topic or file" default:"rest"`
+	ConnectURL       string `long:"connect-url" usage:"Kafka Connect worker REST URL for --offsets-from rest, for example http://connect:8083"`
+	OffsetsTopic     string `long:"offsets-topic" usage:"offsets topic for --offsets-from topic (connect-offsets, or the worker's or connector's offsets.storage.topic)" default:"connect-offsets"`
+	BootstrapServers string `long:"bootstrap-servers" usage:"comma-separated Kafka brokers for --offsets-from topic"`
+	OffsetsFile      string `long:"offsets-file" usage:"saved body of GET /connectors/<name>/offsets for --offsets-from file"`
+	Verbose          bool   `long:"verbose" usage:"also list keys that were translated with no remark"`
+	Quiet            bool   `long:"quiet" short:"q" usage:"print only findings and the summary"`
+	NoColor          bool   `long:"no-color" usage:"disable colored/glyph output even on a color-capable terminal"`
 }
 
 // KafkaConnectCommand implements `conduit migrate kafka-connect`.
@@ -61,11 +72,14 @@ type KafkaConnectCommand struct {
 	args  []string
 	flags KafkaConnectFlags
 
-	stdin    io.Reader
-	renderer *ui.Renderer
-	wrote    bool
-	removed  []string
-	written  []string
+	stdin io.Reader
+	// translators replaces the shipped SMT translators in tests that need a
+	// chain to translate; no flag sets it, so production leaves it nil.
+	translators *smt.Registry
+	renderer    *ui.Renderer
+	wrote       bool
+	removed     []string
+	written     []string
 }
 
 func (c *KafkaConnectCommand) Usage() string { return "kafka-connect <input>..." }
@@ -82,7 +96,12 @@ Inputs are files, directories (their .json and .properties files) or - for stand
 any of these forms: a .properties file, a connector as the Connect REST API takes or returns it,
 a bare config map, or the output of GET /connectors?expand=info&expand=status.
 
-The command is offline: it reads its inputs and writes --out, nothing else. It exits 0 when no
+The command is offline: it reads its inputs and writes --out, nothing else. The one exception is
+--import-offset (with --dry-run), which reads the Debezium Postgres connector's committed offset
+from Kafka Connect (--offsets-from rest, topic or file), checks it with the Postgres connector's own
+offset code and reports where the pipeline would resume. It writes nothing and changes nothing; the
+checks that need Postgres run at the cutover, which this version does not have, so a pipeline that
+imports an offset is not written yet. It exits 0 when no
 entry blocks, 2 when one does (or on bad input), 3 when an output file cannot be written, and
 1 on an internal error. With --dry-run it writes nothing and exits the same way. --force
 replaces the files of an earlier run in --out, including pipeline files for connectors this
@@ -98,7 +117,7 @@ members before starting the pipeline; the report says so as kc.consumer_group_sh
 Single message transforms (transforms=) and predicates are translated per chain, all or
 nothing: every SMT key gets its own entry, and if one transform of the chain cannot be translated
 exactly, no processor of the chain is written and every key of the chain blocks, naming the
-transform that refused it (with --accept-gaps the pipeline runs without the chain). Settings of an
+transform that refused it (with --accept-gaps and --accept-gap-code kc.smt_unsupported the pipeline runs without the chain). Settings of an
 alias transforms= does not list, and predicates no transform names, are no-ops, as in Kafka Connect.
 This version translates no SMT class yet; each one reports the release that maps it.
 
@@ -156,9 +175,28 @@ func (c *KafkaConnectCommand) ExecuteWithResult(ctx context.Context) (cecdysis.O
 	if err != nil {
 		return cecdysis.Outcome{}, err
 	}
+	var imports map[string]migrate.OffsetImport
+	if c.flags.ImportOffset {
+		// Before anything is read: without the cutover nothing may write a
+		// pipeline that imports an offset nobody proved (invariant 3).
+		if !c.flags.DryRun {
+			ce := conduiterr.New(kcmigrate.CodeCutoverRequired, "--import-offset needs --dry-run in this version: the cutover that proves the offset is not available yet")
+			ce.Suggestion = "add --dry-run to see where the pipeline would resume. Without --import-offset the migration re-snapshots, which needs --accept-gaps for the blocking entries"
+			return cecdysis.Outcome{}, ce
+		}
+		imports, err = offsetImports(ctx, inputs, format, offsetFlags{
+			From: c.flags.OffsetsFrom, ConnectURL: c.flags.ConnectURL, OffsetsTopic: c.flags.OffsetsTopic,
+			BootstrapServers: c.flags.BootstrapServers, OffsetsFile: c.flags.OffsetsFile,
+		})
+		if err != nil {
+			return cecdysis.Outcome{}, err
+		}
+	}
 	res, err := Run(ctx, migrate.Request{
 		Inputs: inputs, Worker: worker, Format: format,
 		Strict: c.flags.Strict, AcceptGaps: c.flags.AcceptGaps, AcceptCodes: c.flags.AcceptCode,
+		Translators:   c.translators,
+		OffsetImports: imports,
 	})
 	if err != nil {
 		return cecdysis.Outcome{}, err
@@ -230,6 +268,16 @@ func (c *KafkaConnectCommand) renderConnector(b *strings.Builder, rc kcmigrate.R
 	for _, n := range rc.Notes {
 		ui.RenderFinding(b, c.glyph(kcmigrate.StatusApproximated, n.Blocking), n.Code, "", n.Reason, n.Fix)
 	}
+	if r := rc.Resume; r != nil {
+		fmt.Fprintf(b, "  resume: snapshot %s, preflights %s", r.Snapshot, r.Preflights)
+		if r.Import != nil {
+			fmt.Fprintf(b, ", offset from %s", r.Import.Source)
+		}
+		fmt.Fprintln(b)
+		for _, n := range r.Notes {
+			fmt.Fprintf(b, "    - %s\n", n)
+		}
+	}
 	fmt.Fprintln(b)
 }
 
@@ -239,8 +287,10 @@ func (c *KafkaConnectCommand) renderNextStep(b *strings.Builder, rep *kcmigrate.
 	case ok:
 	case rep.Summary.Blocking > 0 && !c.flags.AcceptGaps:
 		fmt.Fprintln(b, "Fix the ✗ items above, then re-run.")
-	case c.flags.AcceptGaps && namedAcceptanceMissing(rep, c.flags.AcceptCode):
-		fmt.Fprintln(b, "--accept-gaps does not accept a note that reports silent data coercion; accept it by code with --accept-gap-code (see the ✗ notes above).")
+	case c.flags.AcceptGaps && len(namedAcceptanceMissing(rep, c.flags.AcceptCode)) > 0:
+		missing := namedAcceptanceMissing(rep, c.flags.AcceptCode)
+		fmt.Fprintf(b, "--accept-gaps does not accept a note that reports a silent change of stored data, or a transform chain that is not translated or whose values would differ (the pipeline would run without it); accept each by code: --accept-gap-code %s (see the ✗ findings above).\n",
+			strings.Join(missing, " --accept-gap-code "))
 	default:
 		fmt.Fprintln(b, "--strict: the ⚠ items above and any accepted gaps fail the run.")
 	}
@@ -282,15 +332,27 @@ func (c *KafkaConnectCommand) renderFiles(b *strings.Builder) {
 	}
 }
 
-// namedAcceptanceMissing reports whether a blocking note that needs a named
-// acceptance is in the report and not named in accepted.
-func namedAcceptanceMissing(rep *kcmigrate.Report, accepted []string) bool {
+// namedAcceptanceMissing returns the codes of the blocking entries and notes
+// that need a named acceptance and are not named in accepted, once each, in
+// report order.
+func namedAcceptanceMissing(rep *kcmigrate.Report, accepted []string) []string {
+	var missing []string
+	add := func(code string) {
+		if !slices.Contains(accepted, code) && !slices.Contains(missing, code) {
+			missing = append(missing, code)
+		}
+	}
 	for _, c := range rep.Connectors {
+		for _, e := range c.Entries {
+			if migrate.NeedsNamedAcceptanceEntry(e) {
+				add(e.Code)
+			}
+		}
 		for _, n := range c.Notes {
-			if migrate.NeedsNamedAcceptance(n) && !slices.Contains(accepted, n.Code) {
-				return true
+			if migrate.NeedsNamedAcceptance(n) {
+				add(n.Code)
 			}
 		}
 	}
-	return false
+	return missing
 }

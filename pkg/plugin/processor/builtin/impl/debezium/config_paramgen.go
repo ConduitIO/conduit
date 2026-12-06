@@ -8,23 +8,63 @@ import (
 )
 
 const (
-	encodeConfigDebeziumCompat         = "debezium.compat"
-	encodeConfigJsonDecimalFormat      = "json.decimal.format"
-	encodeConfigKeyConverter           = "key.converter"
-	encodeConfigKeyJsonSchemasEnable   = "key.json.schemas.enable"
-	encodeConfigTombstonesOnDelete     = "tombstones.on.delete"
-	encodeConfigValueConverter         = "value.converter"
-	encodeConfigValueJsonSchemasEnable = "value.json.schemas.enable"
+	encodeConfigAvroConnectMetaData            = "avro.connect.meta.data"
+	encodeConfigAvroEnhancedSchemaSupport      = "avro.enhanced.schema.support"
+	encodeConfigAvroScrubInvalidNames          = "avro.scrub.invalid.names"
+	encodeConfigDebeziumCompat                 = "debezium.compat"
+	encodeConfigDebeziumExtendedHeadersEnabled = "debezium.extended.headers.enabled"
+	encodeConfigHeaderConverter                = "header.converter"
+	encodeConfigJsonDecimalFormat              = "json.decimal.format"
+	encodeConfigKeyConverter                   = "key.converter"
+	encodeConfigKeyJsonSchemasEnable           = "key.json.schemas.enable"
+	encodeConfigSchemaAutoRegister             = "schema.auto.register"
+	encodeConfigSchemaLatestCacheTtlSec        = "schema.latest.cache.ttl.sec"
+	encodeConfigSchemaSubjectNameStrategyKey   = "schema.subject.name.strategy.key"
+	encodeConfigSchemaSubjectNameStrategyValue = "schema.subject.name.strategy.value"
+	encodeConfigSchemaUseLatest                = "schema.use.latest"
+	encodeConfigTombstonesOnDelete             = "tombstones.on.delete"
+	encodeConfigValueConverter                 = "value.converter"
+	encodeConfigValueJsonSchemasEnable         = "value.json.schemas.enable"
 )
 
 func (encodeConfig) Parameters() map[string]config.Parameter {
 	return map[string]config.Parameter{
+		encodeConfigAvroConnectMetaData: {
+			Default:     "true",
+			Description: "AvroConnectMetaData mirrors connect.meta.data. Only true is supported.",
+			Type:        config.ParameterTypeBool,
+			Validations: []config.Validation{},
+		},
+		encodeConfigAvroEnhancedSchemaSupport: {
+			Default:     "false",
+			Description: "AvroEnhancedSchemaSupport mirrors enhanced.avro.schema.support. Only\nfalse is supported.",
+			Type:        config.ParameterTypeBool,
+			Validations: []config.Validation{},
+		},
+		encodeConfigAvroScrubInvalidNames: {
+			Default:     "false",
+			Description: "AvroScrubInvalidNames mirrors scrub.invalid.names. Only false is\nsupported: an invalid name fails with debezium.invalid_name.",
+			Type:        config.ParameterTypeBool,
+			Validations: []config.Validation{},
+		},
 		encodeConfigDebeziumCompat: {
 			Default:     "3.5",
-			Description: "Compat selects the Debezium source-schema shape (the snapshot enum's\nallowed list, the source schema .version, and the origin/origin_lsn\nfields). It must match the source's debezium.compat.",
+			Description: "Compat selects the Debezium source-schema shape (the snapshot enum's\nallowed list, the source schema .version, and the origin/origin_lsn\nfields). It must match the source's debezium.compat. Only \"2.6\" and \"3.5\"\nare supported, and the value is checked in Configure (not by an inclusion\ntag) so a refusal carries the code debezium.config_invalid and a reason.",
+			Type:        config.ParameterTypeString,
+			Validations: []config.Validation{},
+		},
+		encodeConfigDebeziumExtendedHeadersEnabled: {
+			Default:     "false",
+			Description: "ExtendedHeaders mirrors extended.headers.enabled: the four\n__debezium.context.* headers on every table message. Debezium 3.3 and\nlater turn it on by default, so the migration tooling sets it explicitly\nfrom the connector config (true for 3.3 and later); a hand-written\npipeline gets the design's default, false (issue #3384).",
+			Type:        config.ParameterTypeBool,
+			Validations: []config.Validation{},
+		},
+		encodeConfigHeaderConverter: {
+			Default:     "SimpleHeaderConverter",
+			Description: "HeaderConverter mirrors header.converter, which serializes the\n__debezium.newkey / __debezium.oldkey and context header values. Only\nSimpleHeaderConverter, the default, is verified against real Debezium;\nStringConverter and JsonConverter would produce other bytes and are\nrejected instead of guessed.",
 			Type:        config.ParameterTypeString,
 			Validations: []config.Validation{
-				config.ValidationInclusion{List: []string{"2.6", "3.5"}},
+				config.ValidationInclusion{List: []string{"SimpleHeaderConverter"}},
 			},
 		},
 		encodeConfigJsonDecimalFormat: {
@@ -36,8 +76,8 @@ func (encodeConfig) Parameters() map[string]config.Parameter {
 			},
 		},
 		encodeConfigKeyConverter: {
-			Default:     "json",
-			Description: "KeyConverter selects the key converter (\"json\" or \"avro\").\n\nThe Debezium-compatible output design (#3033) makes \"avro\" the default;\nthis revision implements the JsonConverter first and defaults to \"json\"\nuntil the Confluent AvroConverter port lands.",
+			Default:     "avro",
+			Description: "KeyConverter selects the key converter (\"json\" or \"avro\").\n\n\"avro\" is the Confluent AvroConverter against a Confluent Schema Registry\n(the engine's --schema-registry.type must be confluent) and is the\ndefault, as in the design.",
 			Type:        config.ParameterTypeString,
 			Validations: []config.Validation{
 				config.ValidationInclusion{List: []string{"json", "avro"}},
@@ -49,6 +89,40 @@ func (encodeConfig) Parameters() map[string]config.Parameter {
 			Type:        config.ParameterTypeBool,
 			Validations: []config.Validation{},
 		},
+		encodeConfigSchemaAutoRegister: {
+			Default:     "true",
+			Description: "AutoRegister mirrors auto.register.schemas. false is supported only\ntogether with schema.use.latest: the registry client has no lookup of an\nexisting schema by its text.",
+			Type:        config.ParameterTypeBool,
+			Validations: []config.Validation{},
+		},
+		encodeConfigSchemaLatestCacheTtlSec: {
+			Default:     "-1",
+			Description: "LatestCacheTTLSeconds mirrors latest.cache.ttl.sec: how long a looked-up\nlatest schema is kept. -1 (the default) never refreshes, 0 asks the\nregistry for every record.",
+			Type:        config.ParameterTypeInt,
+			Validations: []config.Validation{},
+		},
+		encodeConfigSchemaSubjectNameStrategyKey: {
+			Default:     "TopicNameStrategy",
+			Description: "KeySubjectStrategy and ValueSubjectStrategy mirror key.subject.name.strategy\nand value.subject.name.strategy (Avro only).",
+			Type:        config.ParameterTypeString,
+			Validations: []config.Validation{
+				config.ValidationInclusion{List: []string{"TopicNameStrategy", "RecordNameStrategy", "TopicRecordNameStrategy"}},
+			},
+		},
+		encodeConfigSchemaSubjectNameStrategyValue: {
+			Default:     "TopicNameStrategy",
+			Description: "ValueSubjectStrategy is the value counterpart of KeySubjectStrategy.",
+			Type:        config.ParameterTypeString,
+			Validations: []config.Validation{
+				config.ValidationInclusion{List: []string{"TopicNameStrategy", "RecordNameStrategy", "TopicRecordNameStrategy"}},
+			},
+		},
+		encodeConfigSchemaUseLatest: {
+			Default:     "false",
+			Description: "UseLatest mirrors use.latest.version: instead of registering, the\nsubject's latest registered schema is looked up and its ID used. The\nlatest schema must equal the one Debezium would register for the record;\na different one fails the record with debezium.latest_schema_mismatch\n(converting the data to an arbitrary registered schema is not\nsupported).",
+			Type:        config.ParameterTypeBool,
+			Validations: []config.Validation{},
+		},
 		encodeConfigTombstonesOnDelete: {
 			Default:     "true",
 			Description: "TombstonesOnDelete mirrors tombstones.on.delete: a delete expands into a\ndelete event followed by a tombstone (same key, null value).",
@@ -56,7 +130,7 @@ func (encodeConfig) Parameters() map[string]config.Parameter {
 			Validations: []config.Validation{},
 		},
 		encodeConfigValueConverter: {
-			Default:     "json",
+			Default:     "avro",
 			Description: "ValueConverter selects the value converter (\"json\" or \"avro\").",
 			Type:        config.ParameterTypeString,
 			Validations: []config.Validation{

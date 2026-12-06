@@ -31,6 +31,7 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/http/apisec"
+	"github.com/conduitio/conduit/pkg/kcrest"
 	"github.com/conduitio/conduit/pkg/lifecycle"
 	"github.com/conduitio/conduit/pkg/lifecycle/recoverytrack"
 	"github.com/conduitio/conduit/pkg/plugin/connector/builtin"
@@ -166,6 +167,20 @@ type Config struct {
 			// for the Conduit CLI.
 			Address string `long:"api.grpc.address" usage:"address for serving the gRPC API; defaults to loopback, a non-loopback address requires api.token or api.token-file"`
 		}
+		// KafkaConnect is the Kafka Connect REST API compatibility listener
+		// (docs/design-documents/20261203-kafka-connect-rest-api-compatibility.md).
+		// It is off by default and never shares the HTTP API's port.
+		KafkaConnect struct {
+			// Address is where the listener serves, for example :8083 (the port
+			// Strimzi expects). Empty, the default, serves nothing. A
+			// non-loopback address requires api.token or api.token-file.
+			Address string `long:"api.kafka-connect.address" mapstructure:"address" usage:"address for the Kafka Connect REST API compatibility listener, for example :8083; empty (the default) serves nothing; a non-loopback address requires api.token or api.token-file"`
+			// DeleteMode is what DELETE /connectors/{name} does to a connector
+			// whose pipeline holds a position: refuse (the default) or soft.
+			// Neither deletes the pipeline or its position unless the caller
+			// sends X-Conduit-Discard-Offsets: true.
+			DeleteMode string `long:"api.kafka-connect.delete-mode" mapstructure:"delete-mode" usage:"what DELETE does to a Kafka Connect connector that has run: refuse (default, answers 409 kc.rest.delete_discards_offsets) or soft (stop and hide it, keep its pipeline and position so a connector created again with the same config resumes)"`
+		} `mapstructure:"kafka-connect"`
 		// Token is the bearer token every HTTP, gRPC, inspector WebSocket and
 		// /metrics request must present. Prefer TokenFile or the
 		// CONDUIT_API_TOKEN environment variable: a flag value is visible in
@@ -358,6 +373,16 @@ type Config struct {
 		Path           string `long:"pipelines.path" usage:"path to a pipelines' directory or a pipeline configuration file"`
 		ExitOnDegraded bool   `long:"pipelines.exit-on-degraded" mapstructure:"exit-on-degraded" usage:"exit Conduit if a pipeline is degraded"`
 
+		// AllowPositionReset lists pipeline IDs for which startup provisioning
+		// may delete a source connector's stored position because the source
+		// was removed from, or renamed in, pipelines.path. Without the ID such a
+		// start is refused (provisioning.position_reset_refused) and the pipeline
+		// stays stopped. It is an operator-level opt-in for one start: remove the
+		// ID afterwards. It applies to startup provisioning only, not to
+		// `conduit pipelines deploy|apply` (which take --allow-position-reset per
+		// plan) and not to the API. See docs/operations/position-reset-refused.md.
+		AllowPositionReset []string `long:"pipelines.allow-position-reset" mapstructure:"allow-position-reset" usage:"pipeline IDs whose startup provisioning may delete a source's stored position (a source removed from or renamed in pipelines.path); comma-separated or repeatable, remove it after the one start that needs it (see docs/operations/position-reset-refused.md)"`
+
 		// Disabled turns off file-based pipeline provisioning entirely:
 		// initServices never calls ProvisionService.Init, so Path is never
 		// stat'd or scanned. It deliberately has no `long`/`mapstructure`
@@ -462,6 +487,7 @@ type Config struct {
 		CPUProfile   string `long:"dev.cpuprofile" usage:"write CPU profile to file"`
 		MemProfile   string `long:"dev.memprofile" usage:"write memory profile to file"`
 		BlockProfile string `long:"dev.blockprofile" usage:"write block profile to file"`
+		MutexProfile string `long:"dev.mutexprofile" usage:"write mutex contention profile to file"`
 
 		// Enabled turns on the hot-reload dev watcher (see pkg/conduit/dev
 		// and docs/design-documents/20260712-pipeline-dev-hot-reload.md §4).
@@ -503,6 +529,7 @@ func DefaultConfigWithBasePath(basePath string) Config {
 	cfg.API.HTTP.Address = defaultHTTPAddress
 	cfg.API.HTTP.UI.Enabled = true
 	cfg.API.GRPC.Address = defaultGRPCAddress
+	cfg.API.KafkaConnect.DeleteMode = kcrest.DeleteRefuse
 
 	cfg.Log.NewLogger = newLogger
 	cfg.Log.Level = "info"
@@ -575,6 +602,23 @@ func (c Config) validateDBConfig() error {
 		}
 	}
 	return nil
+}
+
+func (c Config) validateKafkaConnectConfig() error {
+	if c.API.KafkaConnect.Address == "" {
+		return nil
+	}
+	if m := c.API.KafkaConnect.DeleteMode; m != kcrest.DeleteRefuse && m != kcrest.DeleteSoft {
+		ce := conduiterr.New(conduiterr.CodeInvalidArgument, fmt.Sprintf("%q is not a valid api.kafka-connect.delete-mode", m))
+		ce.ConfigPath = "api.kafka-connect.delete-mode"
+		ce.Suggestion = "use refuse (the default) or soft"
+		return ce
+	}
+	token, err := c.APIToken()
+	if err != nil {
+		return err
+	}
+	return kcrest.ValidateBind(c.API.KafkaConnect.Address, token)
 }
 
 func (c Config) validateAPIConfig() error {
@@ -815,6 +859,9 @@ func (c Config) Validate() error {
 	}
 
 	if err := c.validateAPIConfig(); err != nil {
+		return err
+	}
+	if err := c.validateKafkaConnectConfig(); err != nil {
 		return err
 	}
 

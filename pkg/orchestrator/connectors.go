@@ -235,6 +235,14 @@ func (c *ConnectorOrchestrator) Update(ctx context.Context, id string, plugin st
 		return nil, pipelineRunningErr(pipeline.ErrPipelineRunning.Error())
 	}
 
+	// An omitted plugin keeps the stored one. Without this, a request that
+	// leaves "plugin" out stored an empty plugin, and the connector could be
+	// neither started nor updated again.
+	plugin, err = effectiveUpdatePlugin(conn.Plugin, plugin)
+	if err != nil {
+		return nil, err
+	}
+
 	// "***" (the API's redaction placeholder) keeps the stored value, so a
 	// redacted GET -> UPDATE round trip does not overwrite credentials (#2913).
 	// Before Validate, so the plugin validates the real values.
@@ -243,7 +251,11 @@ func (c *ConnectorOrchestrator) Update(ctx context.Context, id string, plugin st
 		return nil, err
 	}
 
-	err = c.Validate(ctx, conn.Type, conn.Plugin, config)
+	// Validate against the plugin that will be stored, not the one being
+	// replaced: validating against the old one let a plugin change through
+	// unchecked, and made a connector whose stored plugin was already empty
+	// impossible to repair.
+	err = c.Validate(ctx, conn.Type, plugin, config)
 	if err != nil {
 		return nil, err
 	}
