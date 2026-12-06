@@ -18,6 +18,10 @@ connector-destination-delete-hook-marks-instance
 connector-persister-missing-result-fails-closed
 connector-persister-oversized-write-fails-closed
 connector-persister-split-commits-prefix
+connector-reserved-setting-configure
+connector-reserved-setting-create
+connector-reserved-setting-result
+connector-reserved-setting-update
 connector-restore-no-overwrite
 connector-restore-no-store-write-in-txn
 connector-source-delete-hook-marks-instance
@@ -58,6 +62,12 @@ cutover-slot-must-be-at-c
 cutover-slot-needs-journal
 cutover-stop-supported
 cutover-wait-passes-c
+dest-ack-position-validated
+dest-stall-excludes-downstream
+dest-stall-fails-closed
+dest-sync-stall-fails-closed
+dest-write-ahead-bound
+dest-write-ahead-fails-closed
 dev-file-origin
 dlq-engine-fatal-code-degrades
 engine-fatal-code-classified
@@ -86,7 +96,9 @@ legacy-id-alias
 lifecycle-checkstartable-before-build
 lifecycle-dlq-drops-record-content
 lifecycle-poc-checkstartable-before-build
+lifecycle-poc-dlq-closed-after-sink
 lifecycle-poc-dlq-drops-record-content
+lifecycle-poc-dlq-released-on-open-rollback
 lifecycle-poc-shutdown-force-armed-before-graceful-stop
 lifecycle-poc-waitpipeline-chain
 lifecycle-poc-waitpipeline-last

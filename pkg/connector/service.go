@@ -44,6 +44,7 @@ type Service struct {
 	persister  *Persister
 
 	settingsResolver SettingsResolver
+	engineSettings   map[string]string
 }
 
 // ServiceOption configures a Service at construction.
@@ -54,6 +55,14 @@ type ServiceOption func(*Service)
 // is expanded (DefaultSettingsResolver).
 func WithSettingsResolver(r SettingsResolver) ServiceOption {
 	return func(s *Service) { s.settingsResolver = r }
+}
+
+// WithRecoveryBound sets the effective pipelines.error-recovery.max-same-record-retries
+// the engine passes to every destination whose specification declares
+// RecoveryBoundSetting (-1 is off). Without it nothing is passed, which a
+// connector that requires a bound treats as unbounded.
+func WithRecoveryBound(bound int64) ServiceOption {
+	return func(s *Service) { s.engineSettings = recoveryBoundSettings(bound) }
 }
 
 // NewService creates a Store-backed implementation of Service.
@@ -99,6 +108,7 @@ func (s *Service) Init(ctx context.Context) error {
 		measure.ConnectorsGauge.WithValues(strings.ToLower(conn.Type.String())).Inc()
 		conn.Init(s.logger, s.persister)
 		conn.settingsResolver = s.settingsResolver
+		conn.engineSettings = s.engineSettings
 	}
 
 	return nil
@@ -162,6 +172,12 @@ func (s *Service) Create(
 	cfg Config,
 	p ProvisionType,
 ) (*Instance, error) {
+	// Invariant 3: refuse the engine's namespace at create (API and
+	// provisioning both end here).
+	// guard: connector-reserved-setting-create tests=^TestService_(Create|Update)_RefusesReservedSettings$
+	if err := CheckReservedSettings(cfg.Settings); err != nil {
+		return nil, err
+	}
 	err := s.validateConnector(cfg, id)
 	if err != nil {
 		return nil, cerrors.Errorf("connector is invalid: %w", err)
@@ -196,6 +212,7 @@ func (s *Service) Create(
 	}
 	conn.Init(s.logger, s.persister)
 	conn.settingsResolver = s.settingsResolver
+	conn.engineSettings = s.engineSettings
 
 	if p == ProvisionTypeDLQ {
 		// do not persist the instance, just return the connector
@@ -358,6 +375,10 @@ func (s *Service) Restore(ctx context.Context, instance *Instance) error {
 
 // Update updates the connector config.
 func (s *Service) Update(ctx context.Context, id string, plugin string, data Config) (*Instance, error) {
+	// guard: connector-reserved-setting-update tests=^TestService_(Create|Update)_RefusesReservedSettings$
+	if err := CheckReservedSettings(data.Settings); err != nil {
+		return nil, err
+	}
 	conn, err := s.Get(ctx, id)
 	if err != nil {
 		return nil, err
