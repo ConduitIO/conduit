@@ -1,5 +1,5 @@
 # Every `// guard:` marker in pkg/connector, pkg/lifecycle, pkg/lifecycle-poc,
-# pkg/pipeline, pkg/processor, pkg/provisioning, pkg/conduit, pkg/plugin/processor/standalone,
+# pkg/orchestrator, pkg/pipeline, pkg/processor, pkg/provisioning, pkg/conduit, pkg/plugin/processor/standalone,
 # pkg/kcrest, pkg/kcmigrate/cutover and pkg/plugin/processor/builtin/impl/debezium.
 # tools/guardmut fails when a name here has no marker (the guard was deleted or
 # renamed) and when a marker is missing here. The workflow also fails a PR that
@@ -117,6 +117,20 @@ lifecycle-reconfigure-refuses-before-build
 lifecycle-waitpipeline-chain
 lifecycle-waitpipeline-last
 live-runtime-close-on-done
+orchestrator-recheck-connectors-create
+orchestrator-recheck-connectors-delete
+orchestrator-recheck-pipelines-delete
+orchestrator-recheck-pipelines-update-dlq
+orchestrator-recheck-processors-create
+orchestrator-write-lock-connectors-create
+orchestrator-write-lock-connectors-delete
+orchestrator-write-lock-connectors-update
+orchestrator-write-lock-pipelines-delete
+orchestrator-write-lock-pipelines-update
+orchestrator-write-lock-pipelines-update-dlq
+orchestrator-write-lock-processors-create
+orchestrator-write-lock-processors-delete
+orchestrator-write-lock-processors-update
 orphan-origin-checked
 persister-no-ack-before-durable-commit
 pipeline-nack-without-reason-fails-closed
@@ -129,9 +143,11 @@ processor-teardown-bounded
 provisioning-deleteapi-guard-under-mark
 provisioning-deleteapi-mark-required
 provisioning-deleteapi-stop-and-wait
+provisioning-deleteapi-write-lock
 provisioning-importapi-mark-released-before-start
 provisioning-importapi-mark-required
 provisioning-importapi-stop-and-wait
+provisioning-importapi-write-lock
 recovery-bound-allows-limit-restarts
 recovery-bound-degrade-classic
 recovery-bound-degrade-v2

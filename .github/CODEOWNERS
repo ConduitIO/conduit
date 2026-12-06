@@ -29,6 +29,7 @@
 /pkg/kcmigrate/                     @devarismeroxa
 /pkg/inspector/                     @devarismeroxa
 /pkg/foundation/atomicfile/         @devarismeroxa
+/pkg/foundation/writelock/          @devarismeroxa
 
 # The suites that prove the data-path invariants.
 /tests/chaos/                       @devarismeroxa

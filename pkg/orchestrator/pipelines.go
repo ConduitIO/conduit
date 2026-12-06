@@ -17,6 +17,7 @@ package orchestrator
 import (
 	"context"
 	"fmt"
+	"maps"
 
 	"github.com/conduitio/conduit/pkg/connector"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
@@ -50,7 +51,22 @@ func (po *PipelineOrchestrator) Create(ctx context.Context, cfg pipeline.Config)
 }
 
 func (po *PipelineOrchestrator) Update(ctx context.Context, id string, cfg pipeline.Config) (*pipeline.Instance, error) {
+	// Unlocked read: it only finds the key to lock and refuses a pipeline that
+	// is not there. Everything the write acts on is read again under the lock.
 	pl, err := po.pipelines.Get(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+
+	var hold writeHold
+	defer hold.release()
+	// Serialized against every other config write of this pipeline (#2992).
+	// guard: orchestrator-write-lock-pipelines-update tests=^TestConfigWrites_Exclusion$
+	err = hold.acquire(ctx, (*base)(po), pl.ID, "pipelines.Update")
+	if err != nil {
+		return nil, err
+	}
+	pl, err = po.pipelines.Get(ctx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -76,6 +92,24 @@ func (po *PipelineOrchestrator) Update(ctx context.Context, id string, cfg pipel
 
 func (po *PipelineOrchestrator) Delete(ctx context.Context, id string) error {
 	pl, err := po.pipelines.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+
+	var hold writeHold
+	defer hold.release()
+	// Serialized against every other config write of this pipeline (#2992): a
+	// Connectors.Create or Processors.Create that ran between the checks below
+	// and the delete left a record whose pipeline no longer exists.
+	// guard: orchestrator-write-lock-pipelines-delete tests=^TestConfigWrites_Exclusion$
+	err = hold.acquire(ctx, (*base)(po), pl.ID, "pipelines.Delete")
+	if err != nil {
+		return err
+	}
+	// The pipeline may have been deleted, or deleted and created again, while
+	// this call waited: what the checks below read is what is there now.
+	// guard: orchestrator-recheck-pipelines-delete tests=^TestConfigWrites_Recheck$
+	pl, err = po.pipelines.Get(ctx, id)
 	if err != nil {
 		return err
 	}
@@ -125,7 +159,8 @@ func (po *PipelineOrchestrator) UpdateDLQ(ctx context.Context, id string, dlq pi
 		return nil, immutableProvisionedByConfigErr(fmt.Sprintf("pipeline %q cannot be updated", pl.ID))
 	}
 	// Invariant 2: admitted by run liveness, not status (#2899 item 2): a
-	// starting or recovering run counts.
+	// starting or recovering run counts. An early refusal, before Validate
+	// starts a plugin process; the authoritative one is the mark below.
 	if po.lifecycle.IsActive(pl.ID) {
 		// Invariant: errors.Is(err, ErrPipelineRunning) still holds — sentinel
 		// wrapped, ConduitError adds the code.
@@ -135,10 +170,12 @@ func (po *PipelineOrchestrator) UpdateDLQ(ctx context.Context, id string, dlq pi
 	// "***" (the API's redaction placeholder) keeps the stored value, so a
 	// redacted GetDLQ -> UpdateDLQ round trip does not overwrite credentials
 	// (#2913). Before Validate, so the plugin validates the real values.
-	dlq.Settings, err = restoreRedactedSettingsForPlugin(pl.DLQ.Plugin, dlq.Plugin, pl.DLQ.Settings, dlq.Settings, "/dlq/settings")
+	prepared, err := restoreRedactedSettingsForPlugin(pl.DLQ.Plugin, dlq.Plugin, pl.DLQ.Settings, dlq.Settings, "/dlq/settings")
 	if err != nil {
 		return nil, err
 	}
+	requested := dlq
+	dlq.Settings = prepared
 
 	// cast orchestrator to a ConnectorOrchestrator to get access to the plugin
 	// config validate function
@@ -157,8 +194,38 @@ func (po *PipelineOrchestrator) UpdateDLQ(ctx context.Context, id string, dlq pi
 		return nil, err
 	}
 
-	// #2961: Validate may start a plugin process, so it runs before the mark;
-	// the IsActive test above is the early refusal, this the authoritative one.
+	// #2961: Validate may start a plugin process, so it runs before the lock
+	// and the mark (#2992: the write lock is never held across it).
+	var hold writeHold
+	defer hold.release()
+	// guard: orchestrator-write-lock-pipelines-update-dlq tests=^TestConfigWrites_Exclusion$
+	err = hold.acquire(ctx, (*base)(po), pl.ID, "pipelines.UpdateDLQ")
+	if err != nil {
+		return nil, err
+	}
+	pl, err = po.pipelines.Get(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	// The pipeline may have been replaced by one a config file owns while this
+	// call validated and waited (#2992): the same refusal as above, under the lock.
+	// guard: orchestrator-recheck-pipelines-update-dlq tests=^TestConfigWrites_Recheck$
+	if pl.ProvisionedBy != pipeline.ProvisionTypeAPI {
+		// Invariant: errors.Is(err, ErrImmutableProvisionedByConfig) still holds —
+		// sentinel wrapped, ConduitError adds the code.
+		return nil, immutableProvisionedByConfigErr(fmt.Sprintf("pipeline %q cannot be updated", pl.ID))
+	}
+	// What was validated must be what is stored: the stored DLQ settings a "***"
+	// stands for may have been changed by a write that finished while this call
+	// was validating. Redo the restore under the lock and refuse a difference
+	// (retryable) instead of storing a value no plugin validated.
+	current, err := restoreRedactedSettingsForPlugin(pl.DLQ.Plugin, requested.Plugin, pl.DLQ.Settings, requested.Settings, "/dlq/settings")
+	if err != nil {
+		return nil, err
+	}
+	if !maps.Equal(current, prepared) {
+		return nil, staleValidationErr("pipelines.UpdateDLQ", "the pipeline's DLQ")
+	}
 	var mark mutationMark
 	defer mark.release()
 	if err := mark.acquire(po.lifecycle, pl.ID, pipeline.ErrPipelineRunning.Error()); err != nil {

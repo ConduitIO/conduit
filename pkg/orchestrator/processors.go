@@ -35,10 +35,25 @@ func (p *ProcessorOrchestrator) Create(
 	cfg processor.Config,
 	cond string,
 ) (*processor.Instance, error) {
+	// Unlocked read: it finds the pipeline whose lock to take. A processor's
+	// parent never moves between pipelines (#2992).
+	pl, err := p.getProcessorsPipeline(ctx, parent)
+	if err != nil {
+		return nil, err
+	}
+
+	var hold writeHold
+	defer hold.release()
 	var mark mutationMark
 	defer mark.release()
 	var r rollback.R
 	defer r.MustExecute()
+
+	// guard: orchestrator-write-lock-processors-create tests=^TestConfigWrites_Exclusion$
+	err = hold.acquire(ctx, (*base)(p), pl.ID, "processors.Create")
+	if err != nil {
+		return nil, err
+	}
 
 	txn, ctx, err := p.db.NewTransaction(ctx, true)
 	if err != nil {
@@ -46,7 +61,10 @@ func (p *ProcessorOrchestrator) Create(
 	}
 	r.AppendPure(txn.Discard)
 
-	pl, err := p.getProcessorsPipeline(ctx, parent)
+	// The parent may have been deleted while this call waited: a processor
+	// created under it then would have no parent (#2992).
+	// guard: orchestrator-recheck-processors-create tests=^TestConfigWrites_Recheck$
+	pl, err = p.getProcessorsPipeline(ctx, parent)
 	if err != nil {
 		return nil, err
 	}
@@ -155,10 +173,35 @@ func (p *ProcessorOrchestrator) Get(ctx context.Context, id string) (*processor.
 }
 
 func (p *ProcessorOrchestrator) Update(ctx context.Context, id string, plugin string, cfg processor.Config) (*processor.Instance, error) {
+	// Unlocked reads: they find the pipeline whose lock to take (#2992).
+	proc, err := p.processors.Get(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	// Early refusal: a config-owned processor is refused whatever its pipeline.
+	// Checked again under the lock.
+	if proc.ProvisionedBy != processor.ProvisionTypeAPI {
+		// Invariant: errors.Is(err, ErrImmutableProvisionedByConfig) still holds —
+		// sentinel wrapped, ConduitError adds the code.
+		return nil, immutableProvisionedByConfigErr(fmt.Sprintf("processor %q cannot be updated", proc.ID))
+	}
+	pl, err := p.getProcessorsPipeline(ctx, proc.Parent)
+	if err != nil {
+		return nil, err
+	}
+
+	var hold writeHold
+	defer hold.release()
 	var mark mutationMark
 	defer mark.release()
 	var r rollback.R
 	defer r.MustExecute()
+
+	// guard: orchestrator-write-lock-processors-update tests=^TestConfigWrites_Exclusion$
+	err = hold.acquire(ctx, (*base)(p), pl.ID, "processors.Update")
+	if err != nil {
+		return nil, err
+	}
 
 	txn, ctx, err := p.db.NewTransaction(ctx, true)
 	if err != nil {
@@ -166,7 +209,7 @@ func (p *ProcessorOrchestrator) Update(ctx context.Context, id string, plugin st
 	}
 	r.AppendPure(txn.Discard)
 
-	proc, err := p.processors.Get(ctx, id)
+	proc, err = p.processors.Get(ctx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -177,14 +220,10 @@ func (p *ProcessorOrchestrator) Update(ctx context.Context, id string, plugin st
 		// sentinel wrapped, ConduitError adds the code.
 		return nil, immutableProvisionedByConfigErr(fmt.Sprintf("processor %q cannot be updated", proc.ID))
 	}
-	// provisioned by API
+	// provisioned by API; what a rollback restores is what is stored now, read
+	// under the lock, not what an earlier write has since replaced (#2992).
 	oldPlugin := proc.Plugin
 	oldConfig := proc.Config
-
-	pl, err := p.getProcessorsPipeline(ctx, proc.Parent)
-	if err != nil {
-		return nil, err
-	}
 
 	// Invariant 2: admitted by run liveness, not status (#2899 item 2): a
 	// starting or recovering run counts.
@@ -227,10 +266,35 @@ func (p *ProcessorOrchestrator) Update(ctx context.Context, id string, plugin st
 }
 
 func (p *ProcessorOrchestrator) Delete(ctx context.Context, id string) error {
+	// Unlocked reads: they find the pipeline whose lock to take (#2992).
+	proc, err := p.processors.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	// Early refusal: a config-owned processor is refused whatever its pipeline.
+	// Checked again under the lock.
+	if proc.ProvisionedBy != processor.ProvisionTypeAPI {
+		// Invariant: errors.Is(err, ErrImmutableProvisionedByConfig) still holds —
+		// sentinel wrapped, ConduitError adds the code.
+		return immutableProvisionedByConfigErr(fmt.Sprintf("processor %q cannot be deleted", proc.ID))
+	}
+	pl, err := p.getProcessorsPipeline(ctx, proc.Parent)
+	if err != nil {
+		return err
+	}
+
+	var hold writeHold
+	defer hold.release()
 	var mark mutationMark
 	defer mark.release()
 	var r rollback.R
 	defer r.MustExecute()
+
+	// guard: orchestrator-write-lock-processors-delete tests=^TestConfigWrites_Exclusion$
+	err = hold.acquire(ctx, (*base)(p), pl.ID, "processors.Delete")
+	if err != nil {
+		return err
+	}
 
 	txn, ctx, err := p.db.NewTransaction(ctx, true)
 	if err != nil {
@@ -238,7 +302,7 @@ func (p *ProcessorOrchestrator) Delete(ctx context.Context, id string) error {
 	}
 	r.AppendPure(txn.Discard)
 
-	proc, err := p.processors.Get(ctx, id)
+	proc, err = p.processors.Get(ctx, id)
 	if err != nil {
 		return err
 	}
@@ -248,11 +312,6 @@ func (p *ProcessorOrchestrator) Delete(ctx context.Context, id string) error {
 		// Invariant: errors.Is(err, ErrImmutableProvisionedByConfig) still holds —
 		// sentinel wrapped, ConduitError adds the code.
 		return immutableProvisionedByConfigErr(fmt.Sprintf("processor %q cannot be deleted", proc.ID))
-	}
-
-	pl, err := p.getProcessorsPipeline(ctx, proc.Parent)
-	if err != nil {
-		return err
 	}
 
 	// Invariant 2: admitted by run liveness, not status (#2899 item 2): a
