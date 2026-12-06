@@ -363,7 +363,7 @@ func TestConfigWrite_ProcessorCreate_StartRefusedDuringRollback(t *testing.T) {
 			r.probe.fire()
 			return proc, nil
 		})
-	r.procs.EXPECT().Delete(gomock.Any(), proc.ID).
+	r.procs.EXPECT().Forget(gomock.Any(), proc.ID).
 		DoAndReturn(func(context.Context, string) error {
 			// the rollback of the create
 			r.probe.fire()
@@ -373,7 +373,7 @@ func TestConfigWrite_ProcessorCreate_StartRefusedDuringRollback(t *testing.T) {
 	_, err := r.orch.Processors.Create(r.probe.ctx, proc.Plugin, proc.Parent, processor.Config{}, "")
 	is.True(err != nil)
 
-	r.requireRefused(t, 3) // create, add (fails), rollback delete
+	r.requireRefused(t, 3) // create, add (fails), rollback forget
 	r.startAndStop(t)
 }
 
