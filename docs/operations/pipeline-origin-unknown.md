@@ -35,7 +35,7 @@ restarts until you resolve it.
   pipelines directory and restart once, which records the origin. Remove the file and restart
   again: the pipeline is deleted on that restart, with its connectors and positions. There is no
   other delete for a config-managed pipeline (`orchestrator.immutable_provisioned_by_config`).
-- Pipelines deployed on v0.17 to v0.22 and still in the store when you upgrade come up in this
+- Pipelines deployed on v0.17.0 to v0.22.1 and still in the store when you upgrade come up in this
   state once, because they have no record. Their connectors are stored under doubled ids
   (`<pipeline>:<pipeline>:<id>`). The planner recognises that exact shape as the connector
   `<id>` of the file, keeps the stored id, and so an unchanged file plans no changes and keeps
