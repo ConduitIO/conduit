@@ -127,6 +127,9 @@ type PipelineService interface {
 	RestoreConnectorIDs(ctx context.Context, pipelineID string, ids []string, updatedAt time.Time) error
 	AddProcessor(ctx context.Context, pipelineID string, processorID string) (*pipeline.Instance, error)
 	RemoveProcessor(ctx context.Context, pipelineID string, processorID string) (*pipeline.Instance, error)
+	// RestoreProcessorIDs puts the pipeline's processor list back after a
+	// failed mutation; see pipeline.Service.RestoreProcessorIDs.
+	RestoreProcessorIDs(ctx context.Context, pipelineID string, ids []string, updatedAt time.Time) error
 }
 
 type ConnectorService interface {
@@ -138,6 +141,13 @@ type ConnectorService interface {
 	// connector.Service.Restore for what it keeps.
 	Restore(ctx context.Context, instance *connector.Instance) error
 	Update(ctx context.Context, id string, plugin string, c connector.Config) (*connector.Instance, error)
+	// RestoreConfig, RestoreProcessorIDs and Forget are the rollback
+	// counterparts of Update, AddProcessor/RemoveProcessor and Create (#3643);
+	// they never write through a transaction a failed commit discarded. See
+	// the methods on connector.Service.
+	RestoreConfig(ctx context.Context, id string, plugin string, c connector.Config, updatedAt time.Time) error
+	RestoreProcessorIDs(ctx context.Context, id string, ids []string, updatedAt time.Time) error
+	Forget(ctx context.Context, id string) error
 
 	AddProcessor(ctx context.Context, connectorID string, processorID string) (*connector.Instance, error)
 	RemoveProcessor(ctx context.Context, connectorID string, processorID string) (*connector.Instance, error)
@@ -151,6 +161,10 @@ type ProcessorService interface {
 	Update(ctx context.Context, id string, plugin string, cfg processor.Config) (*processor.Instance, error)
 	Delete(ctx context.Context, id string) error
 	Restore(ctx context.Context, instance *processor.Instance) error
+	// RestoreConfig and Forget are the rollback counterparts of Update and
+	// Create (#3643); see the methods on processor.Service.
+	RestoreConfig(ctx context.Context, id string, plugin string, cfg processor.Config, updatedAt time.Time) error
+	Forget(ctx context.Context, id string) error
 }
 
 type ConnectorPluginService interface {
