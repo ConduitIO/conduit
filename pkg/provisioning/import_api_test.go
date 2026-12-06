@@ -240,3 +240,26 @@ func TestImportAPI_RefusesPositionDrop(t *testing.T) {
 	is.True(cerrors.As(err, &ce))
 	is.Equal(ce.Code.Reason(), CodePositionResetRefused.Reason())
 }
+
+// A refused change must have no side effects: a running pipeline whose update
+// is refused for a position drop is not stopped, and nothing is marked.
+func TestImportAPI_RefusedPositionDropLeavesPipelineRunning(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	srv, pipSrv, connSrv, procSrv, ml := newMarkService(t)
+	old, desired := settingsUpdateFixture()
+	desired.Connectors[0].ID = "p1:conn:src2"
+	connSrv.EXPECT().Get(gomock.Any(), "p1:conn:src").Return(&connector.Instance{
+		ID: "p1:conn:src", Type: connector.TypeSource, PipelineID: "p1", Plugin: "builtin:postgres",
+		State: connector.SourceState{Position: opencdc.Position("10")},
+	}, nil).AnyTimes()
+	expectExport(pipSrv, connSrv, procSrv, old)
+	inst, _ := pipSrv.Get(ctx, "p1")
+	inst.SetStatus(pipeline.StatusRunning)
+
+	err := srv.ImportAPI(ctx, desired, func(bool) bool { return true })
+	var ce *conduiterr.ConduitError
+	is.True(cerrors.As(err, &ce))
+	is.Equal(ce.Code.Reason(), CodePositionResetRefused.Reason())
+	is.Equal(ml.events, []string(nil)) // not stopped, not marked, not started
+}

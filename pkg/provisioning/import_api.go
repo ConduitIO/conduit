@@ -55,6 +55,15 @@ func (s *Service) ImportAPI(ctx context.Context, desired config.Pipeline, startA
 	unlock := s.pipelineLocks.Lock(desired.ID)
 	defer unlock()
 
+	// A refusal must have no side effects: the position check runs before the
+	// pipeline is stopped, so a refused change leaves a running pipeline
+	// running. The check inside the import (apiPositionGuard) stays as the
+	// backstop for a connector that gained a position since.
+	// guard: importapi-position-check-before-stop tests=^TestImportAPI_RefusedPositionDropLeavesPipelineRunning$
+	if err := s.preflightPositionDrop(ctx, desired); err != nil {
+		return err
+	}
+
 	wasRunning, err := s.isRunning(ctx, desired.ID)
 	if err != nil {
 		return err

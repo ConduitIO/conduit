@@ -376,6 +376,13 @@ func (s *Server) update(w http.ResponseWriter, r *http.Request, rec *Record, cfg
 	}
 	if rf := s.applyPipeline(ctx, tr, restoreState); rf != nil {
 		if rf.status == http.StatusConflict && isPositionRefusal(rf.err) {
+			// Record-ahead is safe here, so this restore may be best effort:
+			// the engine refused before it stopped or changed anything (the
+			// position check runs before the stop), so the pipeline and its
+			// position are intact. If this Put fails or we crash, the record
+			// is one generation ahead of the pipeline, which Reconcile
+			// re-applies at start and is refused again, with a log. Only the
+			// GET of the config is wrong in that window.
 			// A deterministic refusal, not a transient failure: nothing was
 			// changed, so the record goes back to what the pipeline carries
 			// and a GET of the config does not show a config that never ran.

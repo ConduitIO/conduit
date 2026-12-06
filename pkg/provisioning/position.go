@@ -25,6 +25,7 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
+	"github.com/conduitio/conduit/pkg/pipeline"
 	"github.com/conduitio/conduit/pkg/provisioning/config"
 	"google.golang.org/grpc/codes"
 )
@@ -321,4 +322,23 @@ func (s *Service) apiPositionGuard(ctx context.Context, oldConfig, newConfig con
 		return err
 	}
 	return nil
+}
+
+// preflightPositionDrop is apiPositionGuard run read-only, before ImportAPI
+// stops anything. A running source counts as holding a position only through
+// its stored state, which is what apiPositionGuard reads too; a position that
+// appears between this check and the stop is caught by the guard in the import.
+func (s *Service) preflightPositionDrop(ctx context.Context, desired config.Pipeline) error {
+	oldConfig, err := s.Export(ctx, desired.ID)
+	if err != nil {
+		if cerrors.Is(err, pipeline.ErrInstanceNotFound) {
+			return nil // a new pipeline has nothing to drop
+		}
+		return cerrors.Errorf("could not export pipeline %q: %w", desired.ID, err)
+	}
+	if aligned := alignLegacyIDs(oldConfig, desired); aliasedIDs(desired, aligned) != nil {
+		desired = aligned
+	}
+	actions := s.newActionsBuilder().Build(oldConfig, desired)
+	return s.apiPositionGuard(ctx, oldConfig, desired, actions)
 }

@@ -90,6 +90,7 @@ funnel-processor-teardown-bounded
 funnel-processor-unusable-result-degrades
 funnel-stop-drains-before-teardown
 funnel-teardown-abandoned-marked
+importapi-position-check-before-stop
 importapi-position-reset-refused
 init-legacy-id-alias
 init-position-reset-refused
