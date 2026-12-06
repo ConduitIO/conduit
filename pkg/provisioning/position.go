@@ -299,3 +299,26 @@ func isPositionResetRefused(err error) bool {
 	ce, ok := conduiterr.Get(err)
 	return ok && ce.Code.Reason() == CodePositionResetRefused.Reason()
 }
+
+// apiPositionGuard is the importOption ImportAPI passes: an API change that
+// would delete a stored source position (the REST adapter's PUT moving a
+// connector to another id or role) is refused with CodePositionResetRefused,
+// before any change. There is no opt-in on this path: the adapter's only way
+// to discard a position is its explicit DELETE with offsets discarded.
+//
+// Invariant 2: the stored position is the only thing that lets the source
+// resume where it stopped. Fail closed: where the position cannot be read the
+// delete is marked (markPositionDrops).
+func (s *Service) apiPositionGuard(ctx context.Context, oldConfig, newConfig config.Pipeline, actions []action) error {
+	changes := make([]Change, 0, len(actions))
+	for _, a := range actions {
+		changes = append(changes, a.Describe())
+	}
+	s.markPositionDrops(ctx, oldConfig, changes)
+	d := Diff{PipelineID: newConfig.ID, Changes: changes}
+	// guard: importapi-position-reset-refused tests=^TestImportAPI_RefusesPositionDrop$
+	if err := d.CheckPositionReset(); err != nil {
+		return err
+	}
+	return nil
+}

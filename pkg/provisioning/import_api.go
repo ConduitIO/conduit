@@ -88,7 +88,7 @@ func (s *Service) ImportAPI(ctx context.Context, desired config.Pipeline, startA
 	}
 	defer unlockMark() // idempotent; released explicitly below, before Start
 
-	if err := s.transactionalImportAs(ctx, desired, pipeline.ProvisionTypeAPI); err != nil {
+	if err := s.transactionalImportAs(ctx, desired, pipeline.ProvisionTypeAPI, s.apiPositionGuard); err != nil {
 		return err // the pipeline stays stopped; the transaction left the store as it was
 	}
 	// Start is refused while the mark is held, so it is released first.

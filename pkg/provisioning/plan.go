@@ -466,14 +466,14 @@ func (s *Service) transactionalImport(ctx context.Context, desired config.Pipeli
 
 // transactionalImportAs is transactionalImport tagging a newly created
 // pipeline with provisionedBy.
-func (s *Service) transactionalImportAs(ctx context.Context, desired config.Pipeline, provisionedBy pipeline.ProvisionType) error {
+func (s *Service) transactionalImportAs(ctx context.Context, desired config.Pipeline, provisionedBy pipeline.ProvisionType, opts ...importOption) error {
 	txn, importCtx, err := s.db.NewTransaction(ctx, true)
 	if err != nil {
 		return cerrors.Errorf("could not create db transaction: %w", err)
 	}
 	defer txn.Discard()
 
-	if err := s.importPipeline(importCtx, desired, provisionedBy); err != nil {
+	if err := s.importPipeline(importCtx, desired, provisionedBy, opts...); err != nil {
 		return err
 	}
 

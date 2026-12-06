@@ -25,8 +25,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/conduitio/conduit-commons/opencdc"
 	"github.com/conduitio/conduit/pkg/connector"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	lifecyclev1 "github.com/conduitio/conduit/pkg/lifecycle"
 	lifecyclev2 "github.com/conduitio/conduit/pkg/lifecycle-poc"
@@ -214,4 +216,27 @@ func TestImportAPI_RealLifecycle_StartRefusedInsideImport(t *testing.T) {
 			is.True(!cerrors.Is(lc.Start(ctx, "p1"), pipeline.ErrPipelineConfigChanging)) // released
 		})
 	}
+}
+
+// A change through the Kafka Connect REST adapter that would delete a source
+// connector holding a position (a PUT that moves the connector to another id,
+// role or class family) is refused with position_reset_refused, before any
+// change, like a plan or a startup import is. There is no Delete expectation:
+// the strict mocks fail the test if anything is changed.
+func TestImportAPI_RefusesPositionDrop(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	srv, pipSrv, connSrv, procSrv, _ := newMarkService(t)
+	old, desired := settingsUpdateFixture()
+	desired.Connectors[0].ID = "p1:conn:src2" // the stored source is deleted
+	connSrv.EXPECT().Get(gomock.Any(), "p1:conn:src").Return(&connector.Instance{
+		ID: "p1:conn:src", Type: connector.TypeSource, PipelineID: "p1", Plugin: "builtin:postgres",
+		State: connector.SourceState{Position: opencdc.Position("10")},
+	}, nil).AnyTimes()
+	expectExport(pipSrv, connSrv, procSrv, old)
+
+	err := srv.ImportAPI(ctx, desired, nil)
+	var ce *conduiterr.ConduitError
+	is.True(cerrors.As(err, &ce))
+	is.Equal(ce.Code.Reason(), CodePositionResetRefused.Reason())
 }

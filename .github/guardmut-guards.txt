@@ -90,9 +90,13 @@ funnel-processor-teardown-bounded
 funnel-processor-unusable-result-degrades
 funnel-stop-drains-before-teardown
 funnel-teardown-abandoned-marked
+importapi-position-reset-refused
+init-legacy-id-alias
+init-position-reset-refused
 kc-delete-keeps-offsets
 kc-delete-rechecks-position
 kc-soft-delete-keeps-position
+legacy-id-alias
 lifecycle-checkstartable-before-build
 lifecycle-dlq-drops-record-content
 lifecycle-poc-checkstartable-before-build
@@ -105,8 +109,10 @@ lifecycle-reconfigure-refuses-before-build
 lifecycle-waitpipeline-chain
 lifecycle-waitpipeline-last
 live-runtime-close-on-done
+orphan-origin-checked
 persister-no-ack-before-durable-commit
 pipeline-nack-without-reason-fails-closed
+position-reset-refused
 processor-panic-recovered
 processor-restore-no-overwrite
 processor-restore-no-store-write-in-txn

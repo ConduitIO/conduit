@@ -345,21 +345,20 @@ func (s *Service) deleteOldPipelines(ctx context.Context, keepIDs []string) (del
 		// `conduit pipelines deploy` writes, and a deployed pipeline was never
 		// in the pipelines directory. Delete only on proof that this one came
 		// from there; deleting drops its connectors and stored positions.
-		// guard: orphan-origin-checked tests=TestService_Init_KeepsDeployedPipeline|TestService_Init_StopsPipelineWithoutOriginProof|TestService_Init_DeletesFileProvisionedPipelineWhenFileRemoved
 		o, err := s.originOf(ctx, pl)
-		switch o {
-		case originDeploy:
-			s.logger.Debug(ctx).Str(log.PipelineIDField, id).
-				Msg("keeping a pipeline created by 'conduit pipelines deploy'")
-			continue
-		case originUnknown:
-			if serr := s.stopOrphan(ctx, pl, err); serr != nil {
-				errs = append(errs, serr)
+		// guard: orphan-origin-checked tests=TestService_Init_KeepsDeployedPipeline|TestService_Init_StopsPipelineWithoutOriginProof|TestService_Init_DeletesFileProvisionedPipelineWhenFileRemoved
+		if o != originFile {
+			if o == originUnknown {
+				if serr := s.stopOrphan(ctx, pl, err); serr != nil {
+					errs = append(errs, serr)
+				}
+			} else {
+				s.logger.Debug(ctx).Str(log.PipelineIDField, id).
+					Msg("keeping a pipeline created by 'conduit pipelines deploy'")
 			}
 			continue
-		case originFile:
-			// proven: its file was removed, delete it below
 		}
+		// proven: its file was removed, delete it below
 		err = s.Delete(ctx, id)
 		if err != nil {
 			s.logger.Warn(ctx).

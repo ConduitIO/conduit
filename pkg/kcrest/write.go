@@ -31,6 +31,7 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/kcmigrate"
 	"github.com/conduitio/conduit/pkg/pipeline"
+	"github.com/conduitio/conduit/pkg/provisioning"
 	"github.com/goccy/go-json"
 )
 
@@ -374,6 +375,14 @@ func (s *Server) update(w http.ResponseWriter, r *http.Request, rec *Record, cfg
 		return
 	}
 	if rf := s.applyPipeline(ctx, tr, restoreState); rf != nil {
+		if rf.status == http.StatusConflict && isPositionRefusal(rf.err) {
+			// A deterministic refusal, not a transient failure: nothing was
+			// changed, so the record goes back to what the pipeline carries
+			// and a GET of the config does not show a config that never ran.
+			if perr := s.store.Put(ctx, rec); perr != nil {
+				s.logger.Error(ctx).Err(perr).Str("connector", rec.Name).Msg("kafka connect REST: could not restore the record after a refused update")
+			}
+		}
 		s.logMutation(ctx, "update", &next, "pipeline_not_updated")
 		s.writeRefusal(ctx, w, rf)
 		return
@@ -412,6 +421,12 @@ func pipelineRefusal(err error) *refusal {
 		return refuse(http.StatusConflict, CodeConflictRetry,
 			"the pipeline is starting, running or recovering, so it cannot be changed now", "", "retry the request")
 	}
+	// Invariant 2: a change that would delete a stored source position is
+	// refused by the engine, and answered as a conflict with its own code
+	// and suggestion, not as an internal error.
+	if isPositionRefusal(err) {
+		return &refusal{status: http.StatusConflict, err: err}
+	}
 	return internalRefusal(err)
 }
 
@@ -447,4 +462,9 @@ func (s *Server) getReport(w http.ResponseWriter, req *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(r.Report)
+}
+
+func isPositionRefusal(err error) bool {
+	ce, ok := conduiterr.Get(err)
+	return ok && ce.Code.Reason() == provisioning.CodePositionResetRefused.Reason()
 }
