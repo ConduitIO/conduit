@@ -1,0 +1,25 @@
+schemaVersion: 1
+id: jdbc-src-table-include-regex
+family: jdbc-source
+description: >-
+  table.include.list as a regular expression and table.exclude.list: the connector reads regular expressions over qualified names; only literal entries translate, so the regex blocks. table.exclude.list has no equivalent.
+provenance:
+  source: synthetic
+  ref: written for the JDBC source rules (migrate kafka-connect, v0.23)
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {kafka-connect-jdbc: "10.9.10", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  notes: [kc.output_shape_differs, kc.setting_required, kc.converter_unknown, kc.secret_plaintext]
+  entries:
+    - {key: table.include.list, status: unsupported, blocking: true, code: kc.key_unsupported}
+    - {key: table.exclude.list, status: unsupported, blocking: true, code: kc.key_unsupported}
+covers:
+  - class: io.confluent.connect.jdbc.JdbcSourceConnector
+    keys: [table.include.list, table.exclude.list]
+emits:
+  - {plugin: builtin:postgres, role: source}
+  - {plugin: builtin:kafka, role: destination}
+run: {tier: offline}

@@ -1,0 +1,13 @@
+{
+  "name": "s3-sink-dollar-literals",
+  "config": {
+    "connector.class": "io.confluent.connect.s3.S3SinkConnector",
+    "topics": "orders",
+    "s3.bucket.name": "example-pa$word-${AWS_SECRET_ACCESS_KEY}",
+    "s3.region": "eu-west-1",
+    "format.class": "io.confluent.connect.s3.format.json.JsonFormat",
+    "flush.size": "100",
+    "key.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "value.converter": "org.apache.kafka.connect.json.JsonConverter"
+  }
+}

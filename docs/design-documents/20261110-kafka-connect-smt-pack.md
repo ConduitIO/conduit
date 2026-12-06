@@ -1,5 +1,7 @@
 # Kafka Connect SMT compatibility pack (v0.22)
 
+> Drift status (2026-12-03): drift found, amend — see "Drift check (2026-12-03)" at the end.
+
 ## Summary
 
 Today `conduit migrate kafka-connect` blocks every connector that has a `transforms=` chain. This pack adds
@@ -646,3 +648,330 @@ None. The decisions above (2026-11-10) close every question from the first draft
 - Issues #2960 (SMT pack), #3147 (nil side becomes `{}`), #3139 (processor property tests).
 - WIP commit 6887b977 on `wip/v022-smt-pack` (not for merge).
 - Roadmap: v0.22 "SMT compatibility pack".
+
+## Drift check (2026-12-03)
+
+Status: drift found. Part A (B4/B5, the v0.22 cut line, now v0.23): **amend**. Part B (the rest of the pack):
+**amend**. Nothing needs a full redesign, but four gaps need a fail-closed amendment before any translator ships
+(A1 to A4 below).
+
+Checked against `origin/main` at `2fe12b8c` (`conduit`), the `ConduitIO/conduit-connector-kafka` and
+`-postgres` `main` branches, and `ConduitIO/conduit-processor-sdk` v0.10.0 and v0.10.1 release notes. Method:
+`git grep`/`git show` on that SHA, `gh` reads of PRs, issues, releases and the nightly workflow log. Nothing
+was run against a live Kafka Connect, Debezium or Postgres; the oracle's committed goldens were read, not
+re-captured. Items I could not run are listed as UNVERIFIED at the end.
+
+What shipped since the doc was written (2026-11-10), so the PR table below is no longer accurate:
+
+| Doc item | State on `main` |
+| --- | --- |
+| B1 `field.set` `from`/`type` | shipped (#3343), `pkg/plugin/processor/builtin/impl/field/set.go`, `set_from.go`, codes `field/set_codes.go:41,47` |
+| B2 `flatten`, `field.hoist` | shipped (#3344, #3345): `impl/flatten/`, `impl/field/hoist.go` |
+| B3 framework | shipped (#3346): `pkg/kcmigrate/smt` (chain.go, translator.go, data.go), called from `pkg/kcmigrate/migrate/run.go` `chainTranslator.apply` |
+| B11 oracle | shipped (#3349): `tests/migrate/smt-oracle` (17 suites, goldens, offline `replay` harness) |
+| B4, B5 translators | **not started.** `smt.Builtin()` returns empty maps (`translator.go:146-148`), so every SMT hits the placeholder outcome |
+| v0.22 cut | the translators moved to v0.23 (ROADMAP.md, "Moved from v0.22", #3377) |
+
+### Part A: B4 and B5 (the `migrate` translators)
+
+**A0. Premises that hold.** The framework implements the doc as written. Checked in code: completeness and
+all-or-nothing (`smt/doc.go` invariants; `chain.go`), nil guards (`translator.go:343-362`), the `error`
+processor helper `FailRecord` (`translator.go:389`), schema-key exclude placement, determinism, and the
+placeholder rule data. `Capability` rows (`data.go:84-89`) leave `HeaderPrefix`, `MetadataToHeaders` and
+`ExplicitPartition` unset, so a header or partition SMT is refused (decision 4 holds). #3147 (nil side becomes
+`{}`) is **closed** (2026-12-03): processor-sdk v0.10.0 keeps a delete's nil after nil and v0.10.1 stops
+`.Metadata` references from allocating (Conduit pins v0.10.1, `go.mod:22`). The nil guards are now redundant and
+stay correct, as the doc said they would. `debezium-mysql.yaml` now exists (#3506, #3527), which the doc said it
+did not; see A3.
+
+**A1. The oracle shows `Flatten` cannot be translated, so B5 loses it. Changed.** The doc kept `Flatten` in the
+v0.22 cut conditioned on the oracle ("refused on Debezium sources if the oracle shows that a defaulted nullable
+column comes out with its default"). The oracle shows exactly that: `Flatten` with no option writes `"none", 5`
+where Conduit writes NULL (`tests/migrate/smt-oracle/README.md`, "Findings"; `goldens/pg-reshape.json`,
+`items@1`). On sink and mirror chains `Flatten` needs a map or struct, and KC fails it on bytes. `Flatten` is
+therefore unreachable in every class that produces a pipeline. The ROADMAP item (line 458-461) still lists
+`Flatten` among "the SMTs the oracle proves exact". Verdict: amend. Text: "`Flatten` is refused on every class
+in v0.23: on Debezium sources because KC substitutes the column default and Conduit cannot, on sink and mirror
+chains because the value is bytes. It returns when a schema-aware path can reproduce the default (a v0.24
+question, not a v0.23 one)." B5 shrinks to `InsertField`, `ValueToKey`, `HoistField`. `ExtractField` of a
+non-`after` field and `ReplaceField`/`InsertField`/`ValueToKey` with the option left at `true` stay refused as
+the doc says; the oracle confirms each row of its table.
+
+**A2. The converter, not only the SMT, substitutes defaults. A silent-change gap. Changed.** Decisions 13 and 19
+require `replace.null.with.default=false` on each SMT. The oracle (README, "All of that holds only if the
+worker's converters also keep the NULL") shows a worker with the JsonConverter at its default writes the
+schema's default in place of every NULL it is given, a bare unwrap included. So an SMT chain that is exact per
+SMT is still not what Kafka Connect delivered. Today `nullDefaultNotes`
+(`pkg/kcmigrate/migrate/nulldefault.go:62`) reports this as a **non-blocking** note `kc.default_differs`, and
+nothing in B3 makes a translated chain depend on it. The README itself says the rule is "to be decided in the
+design doc". For a chain that reshapes data this is a silent change of values (invariant 6), and a note is not
+a resolution. Required amendment (fail closed, no new flag): a Debezium-source chain translates only when the
+effective `key.converter` and `value.converter` keep NULL explicitly (`replace.null.with.default=false` for
+`JsonConverter`, `ignore.default.for.nullables=true` for the Confluent converters, the same predicates
+`nullDefaultSide` already evaluates, `nulldefault.go:96-127`). Any other converter, or the setting left unset, is
+blocking with the new code `kc.smt_converter_default` (fix text from `kc.default_differs`), which plain
+`--accept-gaps` does **not** accept (see A11). The unchanged rule for connectors with no SMT chain stays a note.
+Implementation: one more field on `smt.Env` set from `nullDefaultSide`, checked in the shared pre-translation
+refusals, with the corpus case "chain translates, converter default left on".
+
+**A3. Debezium MySQL is not covered by any translator guard. Changed.** `chainTranslator.env` switches only on
+`builtin:postgres` (source), `builtin:kafka` (sink) and `builtin:kafka` (mirror source) (`run.go:683-727`). A
+MySQL source falls through with `SchemaMode=false` and `ShapeUnknown`. Reshaping translators refuse
+`ShapeUnknown`, but translators that do not reshape (`Filter`, the predicates, and `RegexRouter` if its topic
+were defined) do not consult it. They rest on premises the doc verified for the Postgres source only: that
+native CDC emits no tombstones, so `RecordIsTombstone` is constant false before the unwrap. The MySQL source
+(v0.6.0 per `data.go:80-83`) writes zero values for NULL (the blocking note `kc.output_shape_differs` in
+`debezium-mysql.yaml:13-39`), and its tombstone behaviour is UNVERIFIED. Required amendment: the SMT pass
+refuses every SMT, including non-reshaping ones, on a class whose `Env` does not set an explicit
+`Supported: true` (default deny), and `Supported` is set for `builtin:postgres`, the Kafka sink and the Kafka
+mirror source only. A MySQL oracle suite is the entry condition for turning it on. The refusal is the new blocking code
+`kc.smt_class_unverified`, not accepted by plain `--accept-gaps` (see A11). Test: a MySQL case with
+`Filter` + `RecordIsTombstone` must stay blocking, also under `--accept-gaps` alone.
+
+**A4. "KC fails the record, the emitted chain fails it too: to the DLQ, or halting per `errors.tolerance`" is
+false under the default DLQ. Changed.** `errors.tolerance=all` is still blocking in migrate
+(`rules/data/shared.yaml:178-191`), so the reference behaviour of every migrated chain is KC's
+`errors.tolerance=none`: the task stops. In Conduit, the default DLQ is window 1, threshold 0
+(`pkg/pipeline/instance.go:91-100`). A processor error is a nack, the nack is refused with a plain error, and
+both engines go `Recovering` and read the same record again without end (#2997). The shipped bound
+(#3521, `pipelines.error-recovery.max-same-record-retries`, `pkg/conduit/config.go:385-392`) is **off by
+default** (-1). The engine-fatal closed list (#3486, `pkg/lifecycle/enginefatal/enginefatal.go:58`) holds
+`processor.panic` and, since #3487 merged, `processor.timeout`. Every runtime refusal this doc relies on is therefore
+a livelock, not a halt:
+`flatten.key_collision`, `flatten.not_structured` (`impl/flatten/codes.go:27,31`), `field.set.from_missing`,
+`field.set.side_not_structured` (`field/set_codes.go:41,47`), and the `error` processor, whose error is an
+uncoded `cerrors.New(...)` (`impl/error.go:88`). Nothing is lost (invariants 1 and 3 hold), but "fails the record
+as KC does" is not met and a deterministic failure retries forever. Required amendment, in the same PRs as the
+translators that can emit these: (1) the five codes become engine-fatal, each with the written argument
+`enginefatal.go` demands ("recurs with no external system changing", and none of them can be caused by a
+remote system); (2) the `error` processor gains an optional `code` setting, and migrate emits it as
+`smt.record_rejected` with the alias in the message, so `ValueToKey` on a null value and the `InsertField`
+duplicate halt too; (3) the same `smt.record_rejected` joins the list with the same argument. The bound
+(#3521) stays the backstop for codes not on the list. Chaos case: a delete through a `ValueToKey` chain ends the
+pipeline `Degraded` with the code, not `Recovering`. This is a Tier 1 PR (record flow, DLQ).
+
+**A5. `--accept-gaps` runs a pipeline without the chain: an exposure and silent-change gap. Changed.** The doc
+says "With `--accept-gaps`, the pipeline runs with no SMT processors, and `acceptedGaps` lists every link." A
+dropped `ReplaceField exclude` is a column that Kafka Connect removed and Conduit now delivers (exposure); a
+dropped `Filter` is records KC dropped and Conduit now delivers; a dropped `RegexRouter` is a different topic.
+`acceptedGaps` is a report line, not a resolution, and an opt-in flag that is off by default is exactly what the
+October rules say is not one. #3506 added a per-code mechanism, but it only covers **notes**:
+`NamedAcceptanceRules` is a list of note rules with one entry (`run.go:487`),
+`NeedsNamedAcceptance(n kcmigrate.Note)` takes a note (`run.go:490`), and `acceptedGaps` accepts every blocking
+**entry** under plain `--accept-gaps` (`run.go:506-513`). SMT refusals are entries, so the existing protection
+does not reach them. Required amendment: extend the named-acceptance mechanism to entries, and put the
+data-changing SMT codes behind it: `kc.smt_unsupported` and the per-link "part of transform `<a>` which is not
+translated" entries need `--accept-gap-code kc.smt_unsupported` in addition to `--accept-gaps` (same wording as
+the MySQL note, `kafka_connect.go:243`). The MCP tool keeps `--accept-gaps` unexposed
+(`cmd/conduit/internal/mcp/tools_migrate.go:38`). Test: `--accept-gaps` alone on a chain with a refused
+`ReplaceField` exits non-zero and writes nothing.
+
+**A6. The oracle's own gate is stale and its nightly is red. Changed.** Decision 21 and the doc's failure-mode
+table rely on committed goldens plus a nightly re-capture, with the image "pinned by digest and mirrored". Two
+facts: (1) `.github/workflows/smt-oracle.yml` has failed on every run listed by `gh run list` (21 of 21, the
+oldest 2026-11-12, the latest 2026-12-03 08:20 UTC). The log of the latest run shows the failing step is
+Capture: `failed to resolve reference "quay.io/debezium/postgres@sha256:16f982a4...": not found`. The pinned
+Postgres image is gone, the case the doc listed as a failure mode and said was prevented by mirroring; the mirror
+was not made. (2) `goldens/provenance.json:6` records `postgresConnector: v0.21.0`; `go.mod:18` pins
+`conduit-connector-postgres v0.24.1` (bumps #3429, #3462) and `go.mod:16` pins the Kafka connector at v0.18.0
+(the doc and `data.go` cite v0.17.0). The release notes for v0.22.0 to v0.24.1 describe batching, position
+format v6 and fixes, not record shape, but no test compares provenance to `go.mod`, so the offline gate would
+not notice a shape change. The README says a connector bump "needs a re-capture". Required amendment (a
+precondition of B4/B5, not follow-up): mirror the four pinned images to a registry the project controls, keep
+the digests, re-capture at the `go.mod` versions, and add a test in the `test` job that fails when
+`provenance.json`'s connector versions differ from `go.mod`. Until then B4 and B5 do not merge, which is the
+doc's own rule for a slipped B11.
+
+**A7. Debezium output mode and the `debezium.encode` processor. Needs amendment.** #3183 shipped
+`debezium.encode` (`impl/debezium/`), but the Postgres source's `debezium.enabled` mode is not in a release, so
+`run.go:688` still sets `DebeziumOutput: false` and the rule data still says the processor "has not landed"
+(`debezium-postgres.yaml:25`). Decision 5 holds (envelope-reshaping SMTs stay blocking in that mode). It does
+not cover the other case: `debezium.encode` reads the source's in-record schema descriptor
+(`impl/debezium/doc.go`, "in-record Connect schema descriptor") and fails with `debezium.record_schema_mismatch`
+when the payload no longer fits it. So **any** value-reshaping SMT in output mode (`ReplaceField`, `InsertField`,
+`HoistField`) either breaks the encoder or is silently ignored, and the topic the encoder writes per message
+(frame header, `doc.go`) is not the destination `topic` setting the doc says the chain ends with. Amendment: in
+output mode, every SMT that changes Key or Payload, and every topic-writing SMT, is blocking with the new code
+`kc.smt_debezium_output` and the reason "Debezium output encodes from the source's schema"; plain
+`--accept-gaps` does not accept it (see A11). Whether the encoder tolerates `.Metadata` or topic
+changes is UNVERIFIED; the Kafka connector at v0.18.0 does not yet read message frames (no `kafka.messages`
+match under `destination/`).
+
+**A8. Reachability. Mostly holds, with three changes.**
+
+- The Postgres topic T. Premise: "undefined until the Postgres connector emits the same `opencdc.collection`
+  in snapshot and CDC; a fix is in progress". Shipped: postgres v0.21.1 and later emit the bare `tables` entry
+  for both (`data.go:72-79`), and `table.include.list` translates to bare names with `search_path` (#3353). T
+  is `<topic.prefix>.<schema>.<collection>` and needs the schema, which `emit` knows (the `search_path` value)
+  but `Plan` does not expose to the SMT pass. B4 needs a `Plan` accessor for it, and for `topic.prefix`, whose
+  own entry stays blocking.
+- The S3 sink. `builtin:s3` v0.13.0 (`go.mod:20`) has no topic setting and names objects from
+  `opencdc.collection` only with a partitioner other than the default (`data.go:69-71`), so `RegexRouter` on
+  `s3-sink` is refused, as the doc's "if the S3 destination names objects from `opencdc.collection`" allowed.
+  The matrix row for `s3-sink` should say so.
+- Reachable set after A1 to A3: `Filter`+predicates, `RegexRouter`, `ReplaceField` exclude/rename,
+  `InsertField`, `ValueToKey`, `HoistField`, `ExtractNewRecordState` and `ExtractField after` on
+  debezium-postgres with converters that keep NULL; `Filter`+`TopicNameMatches`/`HasHeaderKey` on
+  `s3-sink`; `Filter` and `HoistField` on mirror-source.
+
+**A9. ReplaceField exclude and SDK v0.10.0. Changed in effect, not in design.** Decision 12 applies `exclude`
+to Before as well as After. That is now required, not a preference: since processor-sdk v0.10.0 a field removed
+from After only fails the record with `ErrFieldNotInSchema` (oracle README; negative control in
+`tests/migrate/smt-oracle/replay/replay_test.go`). The nil guard on Before (decision 17) is still right for
+inserts. The doc's schema-key exclude placement still applies to `infer`; see Part B item B-8 for `extend`.
+
+**A10. Other premises checked, no change.** `#3507` kc lint/diff (`pkg/kcmigrate/lint`, `diff`) reads the KC
+config and never calls `pkg/kcmigrate/smt`; the only coupling is `diff/subjects.go:162-167`, which flags any
+`*Router` alias, consistent with `RegexRouter` being a topic rewriter. Per-code `--accept-gaps` (#3506) and the
+case fix (#3527) are covered by A5 and A3. The recovery bound #3521 is covered by A4. The processor timeout #3487
+is **merged** (`3161e55c`, 2026-12-04): `processor.timeout` is on the engine-fatal list beside `processor.panic`
+(`enginefatal.go:60-72`). It bounds standalone WASM processors only; the emitted processors are Go built-ins with
+no I/O, so it changes nothing here.
+The arch-v2 shared DLQ (#3508) keeps the same default window and threshold, so A4 applies to both engines.
+Protocol v2 deprecation (#3505) does not touch built-in connectors.
+
+**A11. Named acceptance for every new refusal. Required by the review of this PR.** A5 extends #3506's per-code
+mechanism from notes to entries. A2, A3 and A7 each add a refusal that, like A5's, changes data if waved through,
+so each is a blocking code in the same named set. Plain `--accept-gaps` leaves it blocking, the report `stopped`
+and the exit code non-zero:
+
+| Code | From | Accepting it means |
+| --- | --- | --- |
+| `kc.smt_unsupported` | A5 | the pipeline runs without the chain (all-or-nothing), `acceptedGaps` lists every link |
+| `kc.smt_converter_default` | A2 | the chain is emitted; the operator accepts that Kafka Connect's converter wrote a column default where Conduit writes NULL |
+| `kc.smt_class_unverified` | A3 | the pipeline runs without the chain, as for `kc.smt_unsupported` |
+| `kc.smt_debezium_output` | A7 | the pipeline runs without the chain, as for `kc.smt_unsupported` |
+
+Mechanism: `NamedAcceptanceRules` (`run.go:487`) grows a code list that applies to entries as well as notes.
+`unacceptedNotes` gains an entry counterpart that `acceptedGaps`, `verdict` and `pipelineStatus`
+(`run.go:372-400`, `506-538`) all consult, so no path can treat an unaccepted code as accepted. The CLI flag is the
+existing `--accept-gap-code` (`kafka_connect.go:53`); the hint at `kafka_connect.go:243` lists the codes. The MCP
+tool still exposes neither flag (`tools_migrate.go:38`). An accepted code is written into `acceptedGaps` with its
+code, so the report shows what was accepted. The check lives in migrate itself, not only in the CLI.
+
+Tests, written in the PR that adds each code (the names are the contract; none exists on `main`):
+
+- `pkg/kcmigrate/migrate/smt_accept_test.go`:
+  - `TestNamedAcceptance_CoversEntries`: unit over `acceptedGaps`, `verdict` and `pipelineStatus` with an entry
+    whose code is named. Plain `AcceptGaps` leaves it blocking and the status `stopped`; `AcceptGaps` plus
+    `AcceptCodes` accepts it and lists it in `acceptedGaps`.
+  - `TestNamedAcceptance_EverySMTRefusalCodeIsListed`: every refusal code the `smt` package can return is in the
+    named set, so a new code cannot ship accepted by default.
+  - `TestSMT_RefusedChain_PlainAcceptGapsStaysBlocking` (A5, `ReplaceField` exclude).
+  - `TestSMT_ConverterDefault_NeedsNamedAcceptance` (A2: JsonConverter default left on, a translatable chain).
+  - `TestSMT_MySQLChain_NeedsNamedAcceptance` (A3: `Filter` + `RecordIsTombstone` on debezium-mysql).
+  - `TestSMT_DebeziumOutput_NeedsNamedAcceptance` (A7: a reshaping SMT with `Env.DebeziumOutput` set).
+- `cmd/conduit/root/migrate/accept_gap_code_test.go`: `TestKafkaConnect_AcceptGapCode_SMTCodes`, a table over the
+  four codes. `--accept-gaps` alone exits non-zero and writes no pipeline; with `--accept-gap-code <code>` it exits
+  zero and `acceptedGaps` lists the code. It sits beside `TestKafkaConnect_AcceptGapCode`.
+- `cmd/conduit/internal/mcp`: `TestKCMigrate_ExposesNoAcceptanceFlags`, so the tool cannot turn a blocking report
+  into a running pipeline.
+
+### Part B: the rest of the pack (v0.23)
+
+| # | Premise | Verdict |
+| --- | --- | --- |
+| B-1 | Decision 11, `Cast`/`TimestampConverter`/`TimezoneConverter`: "the same column reaches KC and Conduit as different types; v0.23 adds runtime type gates proven by the oracle". | Holds. No oracle suite exists yet (README: "adding them is a new suite"). Postgres v0.22 to v0.24.1 notes show no type changes; the committed fixtures are v0.21.0 (A6), so the type facts are UNVERIFIED at the pinned version until the re-capture. |
+| B-2 | Decision 14, `ExtractChangedRecordState`: "at the pinned connector versions, no target writes headers". | Amend. Kafka v0.18.0 does write headers and an explicit partition, but only in `mirror` mode, from `kafka.headers` and `kafka.partition` metadata, and mirror bypasses `sdk.record.format` (`destination/mirror.go:29-76`, `franz.go:111-114`, `config.go:65-76,188-195`). A Postgres CDC chain cannot use it. So "no target writes headers" is true for every pipeline migrate emits. Say so, and name mirror mode as the reason it is not enough. |
+| B-3 | Decision 16, `PartitionRouting`: "needs the Kafka destination to write an explicit partition (invariant 4)". | Amend. The manual partitioner exists in mirror mode with checks the doc does not mention: the destination needs at least as many partitions as the source (`KAFKA_PARTITION_COUNT_MISMATCH`) and a record's partition must exist (`KAFKA_PARTITION_OUT_OF_RANGE`) (`franz.go:427-440`). Non-mirror mode is hash by key. B9's design must reuse those checks, or a computed partition can name a partition that does not exist. Stays Tier 1. |
+| B-4 | Decision 10, header SMTs (`DropHeaders`, `InsertHeader`, `HeaderFrom`): blocking until v0.23. | Holds, same cause as B-2. They need header writing outside mirror mode; the Kafka source side already reads `kafka.header.N` (`data.go:61-67`). |
+| B-5 | Decision 15, `EventRouter`. | Holds, and depends on B-2 (outbox headers), on a defined T for debezium-postgres (A8) and on the Debezium envelope; in output mode it is blocked by A7. Largest single translator. |
+| B-6 | Decision 7, `ReplaceField include`: "blocking, fix names v0.23". | Amend. The doc has no processor for it: there is no `field.include`/select processor (`impl/field/`: convert, exclude, hoist, rename, set). The translation must be a new processor with the same nil, schema-key and Before/After rules as `field.exclude`, or `include` is refused permanently. Add the processor to the v0.23 scope; B12 as written does not include it. |
+| B-7 | Decision 20, mirror-source `TopicNameMatches`. | Holds. |
+| B-8 | Decision 8, schema-carrying sides: "type-preserving schema derivation is v0.23". | Amend. The SDK shipped it: processor-sdk v0.10.0 adds the opt-in `extend` strategy (`sdk.schema.encode.payload.strategy`, `...key.strategy`), which keeps surviving fields exactly, drops removed ones and appends inferred nullable ones, and refuses to register anything that does not round-trip losslessly. That makes `ReplaceField exclude` on a schema-carrying side exact. It does not make renames, `HoistField` or `InsertField` exact, because an added or renamed field is inferred (int widens to long). So v0.23 can lift decision 8 for exclude only, behind the per-chain `extend` setting, and keeps refusing the rest. The processor-sdk pin (`go.mod:22`, v0.10.1) already has it; standalone processors need a rebuild. |
+| B-9 | Decision 8, the converter shape used to decide the schema-carrying flag. | Holds: `converter.carriesSchema()` and `sinkShape()` exist in `run.go`. |
+| B-10 | "Nothing in v0.23 changes the report schema." | Holds. A5 adds a flag and entry-level acceptance, not a schema field. |
+
+The same four gaps apply to Part B translators: A2 (converter defaults) and A4 (halting) to `Cast` and
+`TimestampConverter` (KC throws on a non-convertible value; the emitted chain must halt, not loop), and A5 to
+all of them.
+
+### Overall verdict
+
+**Holds** for the framework, the exactness rule, the oracle design and decisions 1 to 4, 9, 12, 17 and 21.
+**Amend** for the cut line (A1: `Flatten` out), for the failure semantics (A4), the acceptance path (A5), the
+converter rule (A2) and class guard (A3), the oracle precondition (A6), output mode (A7), and Part B items B-2,
+B-3, B-6 and B-8. **No redesign.**
+
+UNVERIFIED:
+
+- The oracle goldens were read, not re-captured (the capture cannot run: A6). Whether the v0.21.0 fixtures
+  still match what postgres v0.24.1 emits is inferred from release notes only.
+- Debezium MySQL tombstone and NULL behaviour for the Conduit MySQL source (A3).
+- Whether `debezium.encode` tolerates a reshaped payload or a changed topic (A7); the source mode is not released.
+- The livelock in A4 is from #3484's tests and the poison-record design as read in the mirror drift check; I did
+  not run it for an SMT error specifically.
+- No external system premise was run against a live server (no Kafka Connect, Debezium or broker). The
+  Kafka Connect behaviours cited are the oracle's committed goldens, produced by real KC 4.2.0 and Debezium
+  3.7.0.Final per `goldens/provenance.json`.
+
+## Effort estimate (2026-12-03)
+
+Model: build days per PR plus review rounds. A Tier 1 PR takes 4 review rounds and a Tier 2 or Tier 3 PR takes 2
+(Tier 3 is counted as Tier 2). A round is a review-plus-fix cycle of 0.5 to 2 h of agent time (measured on
+2026-12-03; #3521 took 5 verdicts in about 2.7 h). One agent-day is 8 h, so a round is 0.0625 to 0.25 day, with
+1 h (0.125 day) as the point. Build days include each PR's own tests, chaos cases, guard marks and docs; each
+gate item is counted once, in the PR that owns it. Human sign-off wait is not counted. Unit is agent-days. (The
+six designs in #3529 used 0.25 day per round as the point, which is the top of this range; their totals are
+not comparable to these without that change.)
+
+### Part A: B4, B5 and the amendments
+
+| PR | Scope | Tier | Build days | Rounds | Review days (point) | Total point |
+| --- | --- | --- | --- | --- | --- | --- |
+| A-1 | Oracle precondition (A6): mirror the four images, re-capture at the `go.mod` versions, provenance-vs-`go.mod` test | 3 | 0.75 | 2 | 0.25 | 1.0 |
+| A-2 | Named acceptance for entries and the four codes (A5, A11): mechanism, CLI hint, MCP test, the tests named in A11, corpus and docs | 2 | 0.75 | 2 | 0.25 | 1.0 |
+| A-3 | `Env.Supported` default deny, MySQL case, converter-default rule, their codes (A2, A3, A11) | 2 | 0.75 | 2 | 0.25 | 1.0 |
+| A-4 | Halting: engine-fatal codes with written arguments, `error` processor `code`, `smt.record_rejected`, chaos case under the default DLQ (A4) | 1 | 0.75 | 4 | 0.5 | 1.25 |
+| A-5 | B4a: `Filter`, predicates, regex translator and `RegexRouter`, Postgres T accessor, regex fuzz targets | 2 | 2.25 | 2 | 0.25 | 2.5 |
+| A-6 | B4b: `ReplaceField` exclude/rename, `ExtractNewRecordState`, `ExtractField after` | 2 | 1.75 | 2 | 0.25 | 2.0 |
+| A-7 | B5: `InsertField`, `ValueToKey`, `HoistField` (`Flatten` removed, A1) | 2 | 1.5 | 2 | 0.25 | 1.75 |
+| A-8 | B10: cross-cutting docs, matrix, ROADMAP line, `llms.txt` | 3 | 0.75 | 2 | 0.25 | 1.0 |
+| Total | 1 Tier 1, 7 Tier 2/3 (18 rounds) | | 9.25 | 18 | 2.25 | 11.5 |
+
+The totals (11.5 and 24.0) are the review figures of this PR, adopted; the per-row build days were set to
+reach them. A-2 and A-3 absorb the A11 tests inside their 0.75 build days each, which is tight and is the first
+place the figure could grow.
+
+Range: review days are 18 rounds at 0.0625 to 0.25 day, 1.125 to 4.5, so the total is 10.4 to 13.75. A-1 first;
+A-5 to A-7 cannot merge before A-1, A-2, A-3 and A-4 (A-4 before any translator that emits a failing
+processor).
+
+### Part B: the rest of the pack (v0.23)
+
+| PR | Scope | Tier | Build days | Rounds | Review days (point) | Total point |
+| --- | --- | --- | --- | --- | --- | --- |
+| B-A | Kafka destination writes headers outside mirror mode (connector repo): per-record header metadata contract, failure and ordering analysis, SIGKILL case | 1 | 1.5 | 4 | 0.5 | 2.0 |
+| B-B | `ExtractChangedRecordState` and `DropHeaders`/`InsertHeader`/`HeaderFrom` translators (needs B-A, capability row, oracle suite) | 2 | 2.5 | 2 | 0.25 | 2.75 |
+| B-C1 | `PartitionRouting` design doc (reuses the mirror partition checks, B-3) | 1 | 0.75 | 4 | 0.5 | 1.25 |
+| B-C2 | Explicit partition in non-mirror mode (connector repo), range checks, kill-mid-batch ordering chaos | 1 | 1.75 | 4 | 0.5 | 2.25 |
+| B-C3 | `PartitionRouting` translator | 2 | 0.75 | 2 | 0.25 | 1.0 |
+| B-D1 | Oracle suites for `Cast`, `TimestampConverter`, `TimezoneConverter` (new suites, fixtures with numeric, timestamp, date) | 3 | 1.0 | 2 | 0.25 | 1.25 |
+| B-D2 | Type-gated cast and timestamp processors with halting failure codes | 2 | 2.0 | 2 | 0.25 | 2.25 |
+| B-D3 | The three translators with runtime type gates, corpus and offline replay | 2 | 2.0 | 2 | 0.25 | 2.25 |
+| B-E | `EventRouter` translator | 2 | 2.0 | 2 | 0.25 | 2.25 |
+| B-F | `field.include` processor and `ReplaceField include` translator (B-6) | 2 | 1.25 | 2 | 0.25 | 1.5 |
+| B-G | Schema-carrying sides for `exclude` via the SDK `extend` strategy (B-8), oracle cases | 2 | 2.0 | 2 | 0.25 | 2.25 |
+| B-H | `ExtractNewRecordState` options (`add.fields`, `add.headers`, `rewrite*`) | 2 | 1.5 | 2 | 0.25 | 1.75 |
+| B-I | Cross-cutting docs for the v0.23 SMTs | 3 | 1.0 | 2 | 0.25 | 1.25 |
+| Total | 3 Tier 1, 10 Tier 2/3 (32 rounds) | | 20.0 | 32 | 4.0 | 24.0 |
+
+The 24.0 is the reviewer's figure, adopted the same way (B-E, B-F, B-G and B-H lowered).
+
+Range: 32 rounds at 0.0625 to 0.25 day gives 2.0 to 8.0 review days, so 22.0 to 28.0. If B-C3 and
+B-D1 to B-D3 are not done, subtract 5.75 build + 1.0 review (PartitionRouting stays blocking; `Cast` family
+stays blocking).
+
+Uncertainty drivers:
+
+- **A-1 can slip the whole of Part A.** The re-capture needs Docker, about 3 GB and 4 to 8 minutes per run, and
+  a registry push right that I could not check. A re-capture that shows a record-shape difference at
+  postgres v0.24.1 would reopen fixtures and goldens (+1 to 2 days).
+- **A-4 needs DeVaris's decision** on putting five codes on the engine-fatal list (the list's own rule needs a
+  written argument per code). A decision against it leaves a livelock the bound only catches when K is set.
+- **Type gates (B-D2, B-D3) are the least bounded item.** Types differ between the Conduit Postgres source and
+  Debezium for numeric, timestamp and date; a column type unknown at migrate time forces a refusal, and each new
+  type adds an oracle fixture.
+- **B-A and B-C2 are connector-repo work** with their own release and the `conduit` `go.mod` bump, which
+  makes the PR Tier 1 only if a listed module moves (`.github/tier1-modules.txt`); not counted.
+- **The `Flatten` removal (A1) lowers B5**; the 1.5 build days for A-7 already exclude it.

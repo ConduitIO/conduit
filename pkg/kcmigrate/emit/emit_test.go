@@ -76,20 +76,20 @@ func TestPlan(t *testing.T) {
 	is.NoErr(err)
 	is.Equal(p.File, "pipelines/my_connector_1.yaml")
 	p.layer = LayerConnector
-	path, _, err := p.Set(SideDestination, "a/b", "1", "k1")
+	path, _, err := p.Set(SideDestination, "a/b", Literal("1"), "k1")
 	is.NoErr(err)
 	is.Equal(path, "/pipelines/0/connectors/1/settings/a~1b")
-	_, _, err = p.Set(SideDestination, "a/b", "1", "k1") // the same key may set it again
+	_, _, err = p.Set(SideDestination, "a/b", Literal("1"), "k1") // the same key may set it again
 	is.NoErr(err)
-	_, _, err = p.Set(SideDestination, "a/b", "2", "k2")
+	_, _, err = p.Set(SideDestination, "a/b", Literal("2"), "k2")
 	var conflict *ConflictError
 	is.True(err != nil && strings.Contains(err.Error(), "already set by k1"))
 	is.True(asConflict(err, &conflict))
-	_, _, err = p.Set("middle", "x", "1", "k")
+	_, _, err = p.Set("middle", "x", Literal("1"), "k")
 	is.True(err != nil)
 
 	for _, k := range []string{"z", "m", "a"} {
-		_, _, err := p.Set(SideSource, k, k, k)
+		_, _, err := p.Set(SideSource, k, Literal(k), k)
 		is.NoErr(err)
 	}
 	first, err := p.YAML("running", "d")
@@ -114,11 +114,11 @@ func TestPlan_Layers(t *testing.T) {
 	is.NoErr(err)
 
 	p.origin, p.layer = OriginWorker, LayerWorker
-	_, by, err := p.Set(SideSource, "servers", "w:9092", "bootstrap.servers")
+	_, by, err := p.Set(SideSource, "servers", Literal("w:9092"), "bootstrap.servers")
 	is.NoErr(err)
 	is.Equal(by, "")
 	p.origin, p.layer = OriginConnector, LayerConnector
-	_, by, err = p.Set(SideSource, "servers", "c:9092", "source.cluster.bootstrap.servers")
+	_, by, err = p.Set(SideSource, "servers", Literal("c:9092"), "source.cluster.bootstrap.servers")
 	is.NoErr(err)
 	is.Equal(by, "")
 	by, ok := p.supersededBy(OriginWorker, "bootstrap.servers")
@@ -128,21 +128,21 @@ func TestPlan_Layers(t *testing.T) {
 	// The same name from another origin is another key: a worker key never
 	// replaces a connector key at a higher layer.
 	p.origin, p.layer = OriginWorker, LayerWorker+1
-	_, by, err = p.Set(SideSource, "servers", "w:9092", "source.cluster.bootstrap.servers")
+	_, by, err = p.Set(SideSource, "servers", Literal("w:9092"), "source.cluster.bootstrap.servers")
 	is.NoErr(err)
 	is.Equal(by, "source.cluster.bootstrap.servers")
 	p.origin = OriginConnector
 
 	p.layer = LayerConnector + 2
-	_, _, err = p.Set(SideSource, "saslMechanism", "SCRAM-SHA-512", "source.consumer.sasl.mechanism")
+	_, _, err = p.Set(SideSource, "saslMechanism", Literal("SCRAM-SHA-512"), "source.consumer.sasl.mechanism")
 	is.NoErr(err)
 	p.layer = LayerConnector
-	_, by, err = p.Set(SideSource, "saslMechanism", "PLAIN", "source.cluster.sasl.mechanism")
+	_, by, err = p.Set(SideSource, "saslMechanism", Literal("PLAIN"), "source.cluster.sasl.mechanism")
 	is.NoErr(err)
 	is.Equal(by, "source.consumer.sasl.mechanism") // lower layer arriving later is skipped
 
 	p.layer = LayerConnector
-	_, _, err = p.Set(SideSource, "servers", "d:9092", "other.key")
+	_, _, err = p.Set(SideSource, "servers", Literal("d:9092"), "other.key")
 	is.True(err != nil) // same layer, different key
 
 	y, err := p.YAML("running", "")

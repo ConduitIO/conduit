@@ -1,0 +1,28 @@
+schemaVersion: 1
+id: s3-sink-dollar-literals
+family: s3-sink
+description: >-
+  A bucket name with "$" and a ${AWS_SECRET_ACCESS_KEY} text. Conduit expands
+  ${NAME} and $NAME in settings at pipeline start and reads "$$" as a literal
+  "$", so migrate writes every "$" of a literal as "$$": the pipeline's
+  bucket resolves to the Kafka Connect value, and the unrelated variable is
+  never read.
+provenance:
+  source: synthetic
+  ref: written for the dollar-escaping fix (kcmigrate)
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {kafka-connect-s3: "12.1.5", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  notes: [kc.output_shape_differs]
+  entries:
+    - {key: s3.bucket.name, status: translated}
+covers:
+  - class: io.confluent.connect.s3.S3SinkConnector
+    keys: [s3.bucket.name]
+emits:
+  - {plugin: builtin:kafka, role: source}
+  - {plugin: builtin:s3, role: destination}
+run: {tier: offline}

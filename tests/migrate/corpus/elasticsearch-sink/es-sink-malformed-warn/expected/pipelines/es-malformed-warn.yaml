@@ -1,0 +1,20 @@
+version: "2.2"
+pipelines:
+  - id: es-malformed-warn
+    status: stopped
+    description: Migrated from Kafka Connect connector "es-malformed-warn" (io.confluent.connect.elasticsearch.ElasticsearchSinkConnector) by conduit <VERSION>; report sha256:<REPORT_SHA256>
+    connectors:
+      - id: source
+        type: source
+        plugin: builtin:kafka
+        settings:
+          groupID: connect-es-malformed-warn
+          readFromBeginning: "true"
+          servers: ${KC_ES_MALFORMED_WARN_SOURCE_SERVERS}
+          topics: orders
+      - id: destination
+        type: destination
+        plugin: elasticsearch
+        settings:
+          host: http://es.internal.example:9200
+          version: ${KC_ES_MALFORMED_WARN_ES_VERSION}

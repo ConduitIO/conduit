@@ -23,9 +23,10 @@ one recommendation are below.
 Roadmap item: v0.23, "Registry web UI deployed, with search, verified badges and download stats (built in v0.21)"
 (carried from v0.22).
 
-Risk tier: **Tier 2 overall; two Tier 1 PRs (the yank, PR 1, and the index-site cutover, PR 5).** The UI reads the index and decides nothing about installs. The yank edits signed index
-content and the cutover changes what `registry.conduitdata.io` serves, the path every `conduit connectors install`
-fetches, so both are Tier 1. Per-PR tiers are in _Effort estimate_.
+Risk tier: **Tier 2 overall; two Tier 1 PRs (the yank, PR 1, and the index-site cutover, PR 5).** The UI reads the index
+and decides nothing about installs. The yank edits signed index content and the cutover changes what
+`registry.conduitdata.io` serves, the path every `conduit connectors install` fetches, so both are Tier 1. Per-PR tiers
+are in _Effort estimate_.
 
 ## Context
 
@@ -39,10 +40,10 @@ All rows were checked on 2026-12-03.
 | The site root serves an Astro page, `index.json` serves the signed index | `curl -sI` and `curl` | `200`, `server: GitHub.com`, `via: 1.1 varnish`, `cache-control: max-age=600`, `access-control-allow-origin: *`; index `version 23`, timestamp `2026-12-01T23:38:51Z`, 18 connectors |
 | The live UI is the old copy, not `conduit-registry-ui` | `curl` of `/verify/` and `/processors/`; the live page text | both `404`; text reads "Download stats unavailable" |
 | `conduit-registry-ui` has the pages the live site lacks and no deploy | `gh api` on `src/pages` and `.github/workflows` | `verify.astro`, `processors`; workflows are `ci.yml` and `go-ci.yml` only; its Pages API returns `404` |
-| The old copy's root-signature check is a stub | `web/src/lib/verifyIndex.ts` (conduit-connector-registry) | `verifyRootSignature` "returns `verified: false` unconditionally" |
+| The old copy's root-signature check is a stub | `web/src/lib/verifyIndex.ts` (`conduit-connector-registry`) | `verifyRootSignature` "returns `verified: false` unconditionally" |
 | `conduit-registry-ui`'s verifier accepts the live index | built `cmd/registry-verify` from the repo at `main` (`go build -ldflags='-s -w'`), then `registry-verify --require-root --state <copy of verify/state.json> --out <file>` | exit `0`; the verified bytes were byte-identical to `curl https://registry.conduitdata.io/index.json` (`cmp`); state `version 23` matched the live index |
 | The index URL is compiled into released binaries | `git grep 'DefaultIndexURL = '` at tags | `https://registry.conduitdata.io/index.json` at **v0.20.0, v0.21.0 and v0.22.0** |
-| The conduit.io and conduitdata.io zones are at different registrars | `dig +short NS` | `conduit.io`: Gandi; `conduitdata.io`: Namecheap; `registry.conduitdata.io` is a `CNAME` to `conduitio.github.io` |
+| The `conduit.io` and conduitdata.io zones are at different registrars | `dig +short NS` | `conduit.io`: Gandi; `conduitdata.io`: Namecheap; `registry.conduitdata.io` is a `CNAME` to `conduitio.github.io` |
 | `registry.conduit.io` does not resolve | `curl` | connection failed (`000`) |
 | Pages domain verification is not enabled for this site | same Pages API call | `protected_domain_state: null`, `pending_domain_unverified_at: null` |
 | Artifact URLs in the index are GitHub release assets | read of `index/index.json` | all 324 artifact URLs across 81 releases match `github.com/<repo>/releases/download/<tag>/<asset>` |
@@ -89,8 +90,8 @@ It must never be the place a user learns something the CLI would contradict. Thr
    "verified at" time. A frozen UI is the correct failure; the freshness alarm
    (`index-staleness-alarm.yml`) is what tells a human to re-sign.
 
-The compiled-in anchors in `conduit-registry-ui` come from the conduit module it pins (currently
-`v0.20.0-nightly.20260730`). A root-key rotation in conduit must bump that pin, or the UI would refuse the new index. That
+The compiled-in anchors in `conduit-registry-ui` come from the `conduit` module it pins (currently
+`v0.20.0-nightly.20260730`). A root-key rotation in `conduit` must bump that pin, or the UI would refuse the new index. That
 is fail-closed, so safe, but it is a coupling the runbook must name.
 
 ## Constraints
@@ -234,7 +235,8 @@ the registry's trust chain:
 1. **Single combined site, UI repo publishes the index too.** Rejected: ties a yank to the UI build and to a cross-repo
    token (see _Topology_).
 2. **Single combined site, index repo builds the UI.** Rejected: it is the arrangement that was split in 2026-08, and it
-   leaves Node dependencies (Astro, React and a Node lockfile of several hundred KB) in the repository that holds the signing environment.
+   leaves Node dependencies (Astro, React and a Node lockfile of several hundred KB) in the repository that holds the
+   signing environment.
 3. **Leave the old copy deployed and port the fixes into it.** Rejected: the two copies have already drifted (the live
    one has no verifier, no verdicts, no processors). One UI codebase.
 4. **Move the index to a new hostname with the UI.** Rejected: three released binaries compile in the current URL.
@@ -245,7 +247,7 @@ the registry's trust chain:
 | Case | Behaviour |
 | --- | --- |
 | Live index fails verification (bad signature, rollback, stale beyond seven days) | UI build exits non-zero, nothing deploys, the last deployed pages stay up; the freshness alarm and a failing scheduled run are the signals |
-| `conduit` anchors rotate | verifier refuses the new index, build fails closed; runbook says bump the pinned conduit module in `conduit-registry-ui` |
+| `conduit` anchors rotate | verifier refuses the new index, build fails closed; runbook says bump the pinned `conduit` module in `conduit-registry-ui` |
 | GitHub API rate limited or down during the stats read | per-release "unavailable", or the cached snapshot with an older "as of"; the build does not fail on stats |
 | A listed asset is missing (the three 404 releases today) | excluded from the sum, named in the build log, the version shows "artifact unavailable" |
 | Bundle fetch fails for a version | verdict "not attempted"; never "verified" |
@@ -263,9 +265,9 @@ PR 1 (the yank) ships first and independently of every step below. Order matters
 independently reversible until PR 5.
 
 0. **Precondition, DeVaris, before any `CNAME` exists: verify `conduitdata.io` for the ConduitIO organisation.**
-   `protected_domain_state` is `null` for the existing site today and `dig TXT _github-pages-challenge-conduitio.conduitdata.io`
-   returns nothing, so the domain is unverified (no public API lists an org's verified domains, so the missing TXT record is
-   the evidence). Steps:
+   `protected_domain_state` is `null` for the existing site today and
+   `dig TXT _github-pages-challenge-conduitio.conduitdata.io` returns nothing, so the domain is unverified (no public
+   API lists an org's verified domains, so the missing TXT record is the evidence). Steps:
    1. GitHub, ConduitIO organisation, Settings, Pages, **Add a domain**, enter `conduitdata.io`.
    2. GitHub shows a TXT record. Create it at Namecheap (the registrar for `conduitdata.io`): host
       `_github-pages-challenge-ConduitIO` (so the name is `_github-pages-challenge-ConduitIO.conduitdata.io`), value exactly
@@ -303,26 +305,31 @@ This is a static site, so most of it is the workflow:
 PRs 2 to 4 and 6 are Tier 2: acceptance and integration green, docs in the same PR. PR 1 and PR 5 are Tier 1 and add the
 failure-mode analysis to the PR description.
 
-1. **Yank and reachability check (PR 1, first):** the three releases' entries are yanked in the index (which re-signs, so DeVaris's Environment approval); after the yank, `registry-verify --require-root` still accepts the index and `conduit connectors install postgres@0.17.1` is refused as yanked, not as a failed download, verified against the real index; then a `HEAD` for every artifact URL and bundle URL in a PR's changed
-   entries, failing on a non-success status, run against the current index to prove it reports exactly the 12 known
-   artifacts, and a regression test that fails without the check.
+1. **Yank and reachability check (PR 1, first):** the three releases' entries are yanked in the index (which re-signs,
+   so DeVaris's Environment approval); after the yank, `registry-verify --require-root` still accepts the index and
+   `conduit connectors install postgres@0.17.1` is refused as yanked, not as a failed download, verified against the
+   real index; then a `HEAD` for every artifact URL and bundle URL in a PR's changed entries, failing on a non-success
+   status, run against the current index to prove it reports exactly the 12 known artifacts, and a regression test that
+   fails without the check.
 2. **UI deploy workflow (PR 2):** the existing unit, a11y (axe, zero critical or serious), lint and typecheck gates run
    before deploy; a test where `registry-verify` is fed a tampered index (flipped byte), a rolled-back index
    (`version` below `verify/state.json`) and a stale index, and the build exits non-zero each time with no `dist/`; the
    mutation test for the `verified` guard; the post-deploy smoke job run against a preview deployment; the rollback drill
    (redeploy a previous ref) run once and recorded in the PR.
-3. **Stats (PR 3):** unit tests with the GitHub client faked: success, one release 404, rate limit, total outage with and
-   without a cache, a missing asset, an asset present on the release but not in the index (not counted), a connector with
-   no releases ("unavailable", not `0`). A property test (`rapid`) that the per-connector total equals the sum of its
-   per-version totals for any assignment of counts. A fixture test that the page never contains the strings "installs" or
-   "users" next to a number. A fixture test that a version with one tarball, one `.sigstore.json` bundle and a `multiple.intoto.jsonl` whose counts are all different reports only the tarball's count (a mutant that sums every asset must fail it). After PR 1 has landed, a run against the live index in CI reports no missing assets.
+3. **Stats (PR 3):** unit tests with the GitHub client faked: success, one release 404, rate limit, total outage with
+   and without a cache, a missing asset, an asset present on the release but not in the index (not counted), a connector
+   with no releases ("unavailable", not `0`). A property test (`rapid`) that the per-connector total equals the sum of
+   its per-version totals for any assignment of counts. A fixture test that the page never contains the strings
+   "installs" or "users" next to a number. A fixture test that a version with one tarball, one `.sigstore.json` bundle
+   and a `multiple.intoto.jsonl` whose counts are all different reports only the tarball's count (a mutant that sums
+   every asset must fail it). After PR 1 has landed, a run against the live index in CI reports no missing assets.
 4. **CSP and privacy (PR 4):** build-time scan of every generated page for a URL whose origin is not the site's own; a CSP
    meta present on every page; the privacy page exists and is linked; the only scripts are the two island bundles.
-5. **Index site (PR 5):** the existing byte-for-byte smoke (deployed `index.json` equals the verified build output) stays
-   and still gates; a test that the redirect page contains no script and links to the UI hostname; a test that the old
-   UI paths now serve the redirect page, not a `404`; the index deploy job, run from a branch, produces a site containing
-   exactly `index.json`, `index.html` and `404.html`. Chaos and upgrade suites are not applicable (no engine code); that is
-   stated in the PR, not assumed.
+5. **Index site (PR 5):** the existing byte-for-byte smoke (deployed `index.json` equals the verified build output)
+   stays and still gates; a test that the redirect page contains no script and links to the UI hostname; a test that the
+   old UI paths now serve the redirect page, not a `404`; the index deploy job, run from a branch, produces a site
+   containing exactly `index.json`, `index.html` and `404.html`. Chaos and upgrade suites are not applicable (no engine
+   code); that is stated in the PR, not assumed.
 6. **Docs (PR 6):** the runbook's commands are run once against the live system by the author and their output pasted;
    `llms.txt` and the `conduit.io` source updated together (CLAUDE.md); the roadmap line reworded to say what shipped.
 No performance claim is made. The only quantities quoted are measured above (bytes, counts, durations).
@@ -350,9 +357,9 @@ Arithmetic: review days are 2 Tier 1 PRs x 4 x 0.25 = 2.0 plus 4 Tier 2 PRs x 1 
 4 rounds (2.0) and Tier 2 at 2 rounds (0.5 each, 2.0) gives 8.8 + 4.0 = 12.8. The earlier draft's 13.6 counted 3 rounds at
 0.4 day per round and put the yank behind an "if accepted" line.
 
-Order: PR 1 is first and has no dependency on anything else here. After DeVaris completes step 0 and the `CNAME`: 2, then 3
-and 4 together, then 7, then 5, then 6. Agent time on the UI path (2, 3, 7, 5, 6) is 2.25 + 1.75 + 0.5 + 2.5 + 1.25 = 8.25
-days, with PR 1 and PR 4 beside it.
+Order: PR 1 is first and has no dependency on anything else here. After DeVaris completes step 0 and the `CNAME`: 2,
+then 3 and 4 together, then 7, then 5, then 6. Agent time on the UI path (2, 3, 7, 5, 6) is 2.25 + 1.75 + 0.5 + 2.5 +
+1.25 = 8.25 days, with PR 1 and PR 4 beside it.
 
 ## Open decisions for DeVaris
 

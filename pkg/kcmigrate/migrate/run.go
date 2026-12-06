@@ -24,8 +24,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
@@ -39,7 +42,8 @@ import (
 // Command errors of a migration run, in addition to the input codes of
 // package kcmigrate.
 var (
-	// CodeConnectorNameInvalid is raised when a connector has no name, or two
+	// CodeConnectorNameInvalid is raised when a connector has no name, holds a
+	// control or line-break character in its name, or two
 	// connectors of one run share a name. Each connector becomes one pipeline
 	// named after it, so either case would leave a pipeline unnamed or written
 	// over another.
@@ -82,11 +86,26 @@ type Request struct {
 	// a pipeline never silently lacks it. The CLI passes the built-in
 	// connectors' specifications.
 	RequiredSettings emit.Required
+	// OffsetImports adds the outcome of reading a connector's Debezium offset
+	// (`--import-offset`), by connector name: the resume description, and for
+	// an offset the import cannot take the blocking kc.offsets_not_migrated
+	// note. They are applied before --accept-gaps and the verdict are
+	// computed, so an unimportable offset blocks the run like any other
+	// blocking note. Nil means no offset import was requested.
+	OffsetImports map[string]OffsetImport
 	// Translators are the SMT translators; nil means smt.Builtin(). The CLI
 	// and the MCP tool leave it nil. Tests set it to run the chain framework
 	// with fixture translators, so no SMT is claimed supported before its
 	// translator ships with oracle goldens.
 	Translators *smt.Registry
+}
+
+// OffsetImport is what reading one connector's offset adds to its report
+// entry. It carries only report types, so this package does not depend on the
+// code that reads Kafka Connect.
+type OffsetImport struct {
+	Resume *kcmigrate.Resume
+	Notes  []kcmigrate.Note
 }
 
 // File is an output file, with a path relative to the output directory.
@@ -154,6 +173,7 @@ func Run(ctx context.Context, engine *rules.Engine, req Request) (Result, error)
 	if err != nil {
 		return Result{}, err
 	}
+	applyOffsetImports(runs, req.OffsetImports)
 	workerBlocks := recordWorkerDowngrades(rep, runs, req.Worker != nil)
 	var classes []string
 	for _, r := range runs {
@@ -200,10 +220,44 @@ func Run(ctx context.Context, engine *rules.Engine, req Request) (Result, error)
 		return Result{}, err
 	}
 	out = append(out, pipelines...)
-	if tmpl := secretsTemplate(runs); tmpl != nil {
-		out = append(out, File{Path: SecretsTemplateFile, Content: tmpl})
+	if out, err = appendSecretsTemplate(out, runs); err != nil {
+		return Result{}, err
 	}
 	return Result{Report: rep, Files: out, OK: verdict(rep, req)}, nil
+}
+
+// applyOffsetImports adds the offset import outcomes to the connectors they
+// are for, before --accept-gaps and the verdict are computed.
+func applyOffsetImports(runs []connectorRun, imports map[string]OffsetImport) {
+	for i := range runs {
+		oi, ok := imports[runs[i].rc.Name]
+		if !ok {
+			continue
+		}
+		runs[i].rc.Resume = oi.Resume
+		runs[i].rc.Notes = append(runs[i].rc.Notes, oi.Notes...)
+		if oi.Resume != nil {
+			resolveResumeUnavailable(runs[i].rc.Entries)
+		}
+	}
+}
+
+// resolveResumeUnavailable turns the blocking kc.resume_unavailable entries of
+// a connector whose Debezium offset was read and passed the connector's own
+// offset checks into approximated ones that say where the resume is. The
+// entry blocked because "the offset import was not requested"; it was, and the
+// offset is importable. When the offset is not importable (no Resume) the
+// entry stays blocking, next to the blocking kc.offsets_not_migrated note.
+func resolveResumeUnavailable(entries []kcmigrate.Entry) {
+	for i := range entries {
+		e := &entries[i]
+		if e.Code != kcmigrate.CodeResumeUnavailable.Reason() || !e.Blocking {
+			continue
+		}
+		e.Blocking = false
+		e.Reason = "Starting without a snapshot resumes from Debezium's committed offset, which --import-offset read and the Postgres connector's offset checks accepted (see resume). The checks that need Postgres have not run, and this version does not write a pipeline that imports the offset."
+		e.Fix = "Run the cutover once it is available; until then keep this connector on Kafka Connect."
+	}
 }
 
 // migrateInputs parses, classifies and plans every connector of the inputs,
@@ -293,16 +347,20 @@ func migrateConnector(cl rules.Classified, state string, workerDs []rules.Decisi
 	if err != nil {
 		return run, err
 	}
-	applied, err := emit.ApplyAll(plan, cl.Decisions, workerDs)
-	if err != nil {
-		return run, err
-	}
-	run.workerEntries = applied
+	// The config goes in first: a class with one source per database picks its
+	// plugin from connection.url, and its kinds (the JDBC sink's
+	// table.name.format reads topics and connection.url) read the other keys,
+	// so no key depends on the order the keys are applied in.
 	kvs := make([]kcmigrate.KV, 0, len(cl.Decisions))
 	for _, d := range cl.Decisions {
 		kvs = append(kvs, d.KV)
 	}
 	plan.SetConfig(kvs)
+	applied, err := emit.ApplyAll(plan, cl.Decisions, workerDs)
+	if err != nil {
+		return run, err
+	}
+	run.workerEntries = applied
 	finished, err := emit.Finish(plan, cl.Rules.Finish)
 	if err != nil {
 		return run, err
@@ -320,14 +378,16 @@ func migrateConnector(cl rules.Classified, state string, workerDs []rules.Decisi
 	run.plan = plan
 	run.rc.Entries = rules.Entries(cl.Decisions) // Apply refines entries in place
 	emit.DropUnprotectedSASL(plan, run.rc.Entries, run.workerEntries)
+	emit.RetargetConnectionVariables(plan, run.rc.Entries, run.workerEntries)
 	run.rc.Pipeline = plan.File
 	run.rc.Target = &kcmigrate.Target{Source: plan.Plugin(emit.SideSource), Destination: plan.Plugin(emit.SideDestination)}
 	run.rc.Notes = append(run.rc.Notes, converterNotes(cl.Decisions, workerDs)...)
 	run.rc.Notes = append(run.rc.Notes, nullDefaultNotes(cl, workerDs)...)
+	run.rc.Notes = append(run.rc.Notes, esNotes(cl, workerDs)...)
 	// From the input, not the plan: a literal in a key that ends up unused
 	// (overridden, an unused fallback cluster) is still in the input file.
 	// A worker literal the pipeline uses is noted here too.
-	literal := hasLiteralSecret(cl.Decisions)
+	literal := hasLiteralSecret(cl.Decisions) || plan.SawLiteralSecret()
 	for _, s := range plan.Secrets() {
 		literal = literal || s.Literal
 	}
@@ -428,7 +488,14 @@ func renderPipelines(runs []connectorRun, rcs []kcmigrate.ReportConnector, req R
 
 // secretsTemplate lists every variable the pipelines reference, once, with
 // the keys it stands for. It never contains a value.
-func secretsTemplate(runs []connectorRun) []byte {
+//
+// The file is meant to be filled in and loaded as an env file or sourced by a
+// shell, so every line is a comment, blank, or NAME=. The comments carry text
+// from the input (the connector name, a key, a config-provider reference, a
+// connection string's literal parts), and commentText escapes everything in
+// it that could end the line. A variable name that is not a shell name is a
+// bug: the file is not written.
+func secretsTemplate(runs []connectorRun) ([]byte, error) {
 	var order []string
 	refs := map[string][]emit.Secret{}
 	for _, r := range runs {
@@ -443,22 +510,67 @@ func secretsTemplate(runs []connectorRun) []byte {
 		}
 	}
 	if len(order) == 0 {
-		return nil
+		return nil, nil
 	}
 	var b strings.Builder
 	b.WriteString("# Environment variables the migrated pipelines reference. migrate never writes their values.\n")
 	for _, env := range order {
+		if !shellName.MatchString(env) {
+			return nil, conduiterr.New(conduiterr.CodeInternal, fmt.Sprintf("migrate produced the variable name %q, which is not a shell variable name", env))
+		}
 		b.WriteString("\n")
 		for _, s := range refs[env] {
-			fmt.Fprintf(&b, "# %s: %s (%s)", s.Connector, s.Key, s.Origin)
+			line := fmt.Sprintf("%s: %s (%s)", s.Connector, s.Key, s.Origin)
 			if s.Reference != "" {
-				fmt.Fprintf(&b, ", from %s", s.Reference)
+				line += ", from " + s.Reference
 			}
-			b.WriteString("\n")
+			b.WriteString("# " + commentText(line) + "\n")
 		}
 		fmt.Fprintf(&b, "%s=\n", env)
 	}
-	return []byte(b.String())
+	return []byte(b.String()), nil
+}
+
+// appendSecretsTemplate appends secrets.env.template to out when a pipeline
+// references a variable.
+func appendSecretsTemplate(out []File, runs []connectorRun) ([]File, error) {
+	tmpl, err := secretsTemplate(runs)
+	if err != nil || tmpl == nil {
+		return out, err
+	}
+	return append(out, File{Path: SecretsTemplateFile, Content: tmpl}), nil
+}
+
+// shellName is a POSIX shell variable name, which every env-file reader
+// accepts.
+var shellName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// commentText makes s safe as the rest of one comment line: every rune that
+// ends a line for some reader (emit.IsLineBreak), tab, and every byte that is
+// not UTF-8 is written as its Go escape (\n, \u2028, \xff), so the comment
+// cannot start a line the env file sets or a shell runs.
+func commentText(s string) string {
+	var b strings.Builder
+	for i, r := range s {
+		switch {
+		case r == utf8.RuneError && !strings.HasPrefix(s[i:], "\uFFFD"):
+			fmt.Fprintf(&b, `\x%02x`, s[i])
+		case r == '\t' || emit.IsLineBreak(r):
+			q := strconv.QuoteRune(r)
+			b.WriteString(q[1 : len(q)-1])
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// unsafeInComment reports a rune that can end a comment line in some
+// env-file parser, or that commentText would escape: every control character
+// (tab, CR, LF, VT, FF, NEL, ...) and the Unicode line and paragraph
+// separators.
+func unsafeInComment(r rune) bool {
+	return r == '\t' || emit.IsLineBreak(r)
 }
 
 func checkName(c kcmigrate.Connector, seen map[string]string) error {
@@ -466,6 +578,14 @@ func checkName(c kcmigrate.Connector, seen map[string]string) error {
 		ce := conduiterr.New(CodeConnectorNameInvalid, c.File+": a connector has no name")
 		ce.ConfigPath = c.File
 		ce.Suggestion = `set "name" in the connector config`
+		return ce
+	}
+	// The name is the pipeline id and is written into comments of generated
+	// files; a control character in it cannot be represented faithfully.
+	if strings.IndexFunc(c.Name, unsafeInComment) >= 0 {
+		ce := conduiterr.New(CodeConnectorNameInvalid, fmt.Sprintf("%s: connector name %s holds a control or line-break character", c.File, strconv.QuoteToGraphic(c.Name)))
+		ce.ConfigPath = c.File
+		ce.Suggestion = `rename the connector in "name" to plain text without control or line-break characters`
 		return ce
 	}
 	if first, ok := seen[c.Name]; ok {
@@ -486,7 +606,28 @@ func checkName(c kcmigrate.Connector, seen map[string]string) error {
 // same code, such as the Debezium Postgres one, stay under --accept-gaps
 // alone; widening this list is a behavior change per family. It is a Go
 // table, not rule data, so the report's JSON shape is unchanged.
-var NamedAcceptanceRules = []string{"debezium-mysql/notes/kc.output_shape_differs"}
+//
+// "dbzoffset" is the note for a Debezium offset the import cannot take
+// (kc.offsets_not_migrated, with the connector's postgres.import.* code as the
+// cause). Accepting it re-snapshots the pipeline, so it takes the loud per-code
+// opt-in: --accept-gaps --accept-gap-code kc.offsets_not_migrated.
+//
+// The JDBC sink entries each say a stored row silently differs from what
+// Kafka Connect left, or that a delete or key change does not do what it did
+// (invariant 6). The rule is the finisher's, see emit.FinishJDBCSink.
+//
+// The Elasticsearch sink entries: a merge where Kafka Connect replaced the
+// document, and document ids that differ (invariant 6). See esNotes.
+var NamedAcceptanceRules = []string{
+	"debezium-mysql/notes/kc.output_shape_differs",
+	kcmigrate.RuleOffsetImport,
+	emit.FinishJDBCSink + "/delete-not-enabled",
+	emit.FinishJDBCSink + "/delete-enabled",
+	emit.FinishJDBCSink + "/pk-mode-none",
+	emit.FinishJDBCSink + "/upsert-key-change",
+	esRuleWriteMethod,
+	esRuleKeyID,
+}
 
 // NamedAcceptanceCodes are the codes of blocking entries, and of blocking
 // notes, that --accept-gaps alone does not accept. They are the SMT chain
@@ -752,10 +893,14 @@ func (ct chainTranslator) env(plan *emit.Plan, path string, offset int, ds, work
 	keyConv, valueConv := effectiveConverter(ds, worker, "key"), effectiveConverter(ds, worker, "value")
 	env.KeySchema, env.ValueSchema = keyConv.carriesSchema(), valueConv.carriesSchema()
 	if topicSide, topicSetting := ct.topicSetting(plan); topicSetting != "" {
-		env.Topic, _ = plan.Setting(topicSide, topicSetting)
+		// The setting is file text; a topic that is a variable is unknown
+		// here, and topic-reading SMTs refuse an unknown topic.
+		if written, ok := plan.Setting(topicSide, topicSetting); ok {
+			env.Topic, _ = emit.LiteralText(written)
+		}
 	}
 	switch {
-	case source && env.Source == postgresPlugin:
+	case source && env.Source == postgresPlugin && !plan.OpaqueSourceShape():
 		// Kafka Connect runs a Debezium source's SMTs over the Debezium
 		// Struct, and the native CDC source emits structured key and value.
 		env.SchemaMode, env.KeyShape, env.ValueShape = true, smt.ShapeStructured, smt.ShapeStructured
