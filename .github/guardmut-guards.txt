@@ -17,6 +17,11 @@ connector-connector-checkstartable
 connector-delete-force-does-not-skip-running-check
 connector-delete-hook-before-record-removal
 connector-destination-delete-hook-marks-instance
+connector-map-lock-delete
+connector-map-lock-list
+connector-map-lock-read
+connector-map-lock-register
+connector-map-lock-write
 connector-persister-missing-result-fails-closed
 connector-persister-oversized-write-fails-closed
 connector-persister-split-commits-prefix
@@ -121,6 +126,11 @@ orphan-origin-checked
 persister-no-ack-before-durable-commit
 pipeline-nack-without-reason-fails-closed
 position-reset-refused
+processor-map-lock-delete
+processor-map-lock-list
+processor-map-lock-read
+processor-map-lock-register
+processor-map-lock-write
 processor-panic-recovered
 processor-restore-no-overwrite
 processor-restore-no-store-write-in-txn
