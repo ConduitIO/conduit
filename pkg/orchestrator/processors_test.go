@@ -58,7 +58,7 @@ func TestProcessorOrchestrator_CreateOnPipeline_Success(t *testing.T) {
 
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), pl.ID).
-		Return(pl, nil)
+		Return(pl, nil).MinTimes(1)
 	procsMock.EXPECT().
 		Create(
 			gomock.AssignableToTypeOf(ctxType),
@@ -94,7 +94,7 @@ func TestProcessorOrchestrator_CreateOnPipeline_PipelineNotExist(t *testing.T) {
 	wantErr := pipeline.ErrInstanceNotFound
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), parent.ID).
-		Return(nil, wantErr)
+		Return(nil, wantErr).MinTimes(1)
 
 	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
 	got, err := orc.Processors.Create(ctx, "test-processor", parent, processor.Config{}, "")
@@ -122,7 +122,7 @@ func TestProcessorOrchestrator_CreateOnPipeline_PipelineRunning(t *testing.T) {
 	}
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), pl.ID).
-		Return(pl, nil)
+		Return(pl, nil).MinTimes(1)
 
 	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
 	got, err := orc.Processors.Create(ctx, "test-processor", parent, processor.Config{}, "")
@@ -155,7 +155,7 @@ func TestProcessorOrchestrator_CreateOnPipeline_PipelineProvisionedByConfig(t *t
 	}
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), pl.ID).
-		Return(pl, nil)
+		Return(pl, nil).MinTimes(1)
 
 	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
 	got, err := orc.Processors.Create(ctx, "test-processor", parent, processor.Config{}, "")
@@ -185,7 +185,7 @@ func TestProcessorOrchestrator_CreateOnPipeline_CreateProcessorError(t *testing.
 
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), pl.ID).
-		Return(pl, nil)
+		Return(pl, nil).MinTimes(1)
 	procsMock.EXPECT().
 		Create(
 			gomock.AssignableToTypeOf(ctxType),
@@ -234,7 +234,7 @@ func TestProcessorOrchestrator_CreateOnPipeline_AddProcessorError(t *testing.T) 
 
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), pl.ID).
-		Return(pl, nil)
+		Return(pl, nil).MinTimes(1)
 	procsMock.EXPECT().
 		Create(
 			gomock.AssignableToTypeOf(ctxType),
@@ -293,10 +293,10 @@ func TestProcessorOrchestrator_CreateOnConnector_Success(t *testing.T) {
 
 	consMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), conn.ID).
-		Return(conn, nil)
+		Return(conn, nil).MinTimes(1)
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), pl.ID).
-		Return(pl, nil)
+		Return(pl, nil).MinTimes(1)
 	procsMock.EXPECT().
 		Create(
 			gomock.AssignableToTypeOf(ctxType),
@@ -332,7 +332,7 @@ func TestProcessorOrchestrator_CreateOnConnector_ConnectorNotExist(t *testing.T)
 	wantErr := connector.ErrInstanceNotFound
 	consMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), parent.ID).
-		Return(nil, wantErr)
+		Return(nil, wantErr).MinTimes(1)
 
 	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
 	got, err := orc.Processors.Create(ctx, "test-processor", parent, processor.Config{}, "")
@@ -382,10 +382,10 @@ func TestProcessorOrchestrator_UpdateOnPipeline_Success(t *testing.T) {
 
 	procsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), want.ID).
-		Return(before, nil)
+		Return(before, nil).MinTimes(1)
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), pl.ID).
-		Return(pl, nil)
+		Return(pl, nil).MinTimes(1)
 	procsMock.EXPECT().
 		Update(gomock.AssignableToTypeOf(ctxType), want.ID, want.Plugin, want.Config).
 		Return(want, nil)
@@ -426,7 +426,7 @@ func TestProcessorOrchestrator_UpdateOnPipeline_ProcessorNotExist(t *testing.T) 
 	wantErr := cerrors.New("processor not found")
 	procsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), before.ID).
-		Return(nil, wantErr)
+		Return(nil, wantErr).MinTimes(1)
 
 	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
 	got, err := orc.Processors.Update(ctx, before.ID, before.Plugin, newConfig)
@@ -465,10 +465,10 @@ func TestProcessorOrchestrator_UpdateOnPipeline_PipelineRunning(t *testing.T) {
 
 	procsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), before.ID).
-		Return(before, nil)
+		Return(before, nil).MinTimes(1)
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), pl.ID).
-		Return(pl, nil)
+		Return(pl, nil).MinTimes(1)
 
 	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
 	got, err := orc.Processors.Update(ctx, before.ID, before.Plugin, newConfig)
@@ -513,7 +513,7 @@ func TestProcessorOrchestrator_UpdateOnPipeline_ProcessorProvisionedByConfig(t *
 
 	procsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), before.ID).
-		Return(before, nil)
+		Return(before, nil).MinTimes(1)
 
 	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
 	got, err := orc.Processors.Update(ctx, before.ID, before.Plugin, newConfig)
@@ -564,10 +564,10 @@ func TestProcessorOrchestrator_UpdateOnPipeline_UpdateFail(t *testing.T) {
 	wantErr := cerrors.New("couldn't update processor")
 	procsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), want.ID).
-		Return(before, nil)
+		Return(before, nil).MinTimes(1)
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), pl.ID).
-		Return(pl, nil)
+		Return(pl, nil).MinTimes(1)
 	procsMock.EXPECT().
 		Update(gomock.AssignableToTypeOf(ctxType), want.ID, want.Plugin, want.Config).
 		Return(nil, wantErr)
@@ -599,10 +599,10 @@ func TestProcessorOrchestrator_UpdateOnConnector_ConnectorNotExist(t *testing.T)
 
 	procsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), want.ID).
-		Return(want, nil)
+		Return(want, nil).MinTimes(1)
 	consMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), connID).
-		Return(nil, wantErr)
+		Return(nil, wantErr).MinTimes(1)
 
 	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
 	got, err := orc.Processors.Update(ctx, want.ID, want.Plugin, processor.Config{})
@@ -638,10 +638,10 @@ func TestProcessorOrchestrator_DeleteOnPipeline_Success(t *testing.T) {
 
 	procsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), want.ID).
-		Return(want, nil)
+		Return(want, nil).MinTimes(1)
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), pl.ID).
-		Return(pl, nil)
+		Return(pl, nil).MinTimes(1)
 	procsMock.EXPECT().
 		Delete(gomock.AssignableToTypeOf(ctxType), want.ID).
 		Return(nil)
@@ -681,7 +681,7 @@ func TestProcessorOrchestrator_DeleteOnPipeline_ProcessorNotExist(t *testing.T) 
 	wantErr := cerrors.New("processor doesn't exist")
 	procsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), want.ID).
-		Return(nil, wantErr)
+		Return(nil, wantErr).MinTimes(1)
 
 	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
 	err := orc.Processors.Delete(ctx, want.ID)
@@ -715,10 +715,10 @@ func TestProcessorOrchestrator_DeleteOnPipeline_PipelineRunning(t *testing.T) {
 
 	procsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), want.ID).
-		Return(want, nil)
+		Return(want, nil).MinTimes(1)
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), pl.ID).
-		Return(pl, nil)
+		Return(pl, nil).MinTimes(1)
 
 	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
 	err := orc.Processors.Delete(ctx, want.ID)
@@ -759,10 +759,10 @@ func TestProcessorOrchestrator_DeleteOnPipeline_Fail(t *testing.T) {
 	wantErr := cerrors.New("couldn't delete the procesor")
 	procsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), want.ID).
-		Return(want, nil)
+		Return(want, nil).MinTimes(1)
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), pl.ID).
-		Return(pl, nil)
+		Return(pl, nil).MinTimes(1)
 	procsMock.EXPECT().
 		Delete(gomock.AssignableToTypeOf(ctxType), want.ID).
 		Return(wantErr)
@@ -802,10 +802,10 @@ func TestProcessorOrchestrator_DeleteOnPipeline_RemoveProcessorFail(t *testing.T
 	wantErr := cerrors.New("couldn't remove the processor")
 	procsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), want.ID).
-		Return(want, nil)
+		Return(want, nil).MinTimes(1)
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), pl.ID).
-		Return(pl, nil)
+		Return(pl, nil).MinTimes(1)
 	procsMock.EXPECT().
 		Delete(gomock.AssignableToTypeOf(ctxType), want.ID).
 		Return(nil)
@@ -855,13 +855,13 @@ func TestProcessorOrchestrator_DeleteOnConnector_Fail(t *testing.T) {
 	wantErr := cerrors.New("couldn't remove processor from connector")
 	procsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), want.ID).
-		Return(want, nil)
+		Return(want, nil).MinTimes(1)
 	consMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), conn.ID).
-		Return(conn, nil)
+		Return(conn, nil).MinTimes(1)
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), pl.ID).
-		Return(pl, nil)
+		Return(pl, nil).MinTimes(1)
 	procsMock.EXPECT().
 		Delete(gomock.AssignableToTypeOf(ctxType), want.ID).
 		Return(nil)
@@ -898,8 +898,8 @@ func TestProcessorOrchestrator_Update_OmittedPluginKeepsStored(t *testing.T) {
 	}
 	newConfig := processor.Config{Settings: map[string]string{"foo": "baz"}}
 
-	procsMock.EXPECT().Get(gomock.AssignableToTypeOf(ctxType), before.ID).Return(before, nil)
-	plsMock.EXPECT().Get(gomock.AssignableToTypeOf(ctxType), pl.ID).Return(pl, nil)
+	procsMock.EXPECT().Get(gomock.AssignableToTypeOf(ctxType), before.ID).Return(before, nil).MinTimes(1)
+	plsMock.EXPECT().Get(gomock.AssignableToTypeOf(ctxType), pl.ID).Return(pl, nil).MinTimes(1)
 	procsMock.EXPECT().
 		Update(gomock.AssignableToTypeOf(ctxType), before.ID, "test-processor", newConfig).
 		Return(&processor.Instance{ID: before.ID, Plugin: "test-processor", Config: newConfig}, nil)

@@ -20,6 +20,7 @@ import (
 
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
+	"github.com/conduitio/conduit/pkg/foundation/writelock"
 	"github.com/conduitio/conduit/pkg/pipeline"
 	"github.com/conduitio/conduit/pkg/provisioning/config"
 )
@@ -69,6 +70,21 @@ func (s *Service) ImportAPI(ctx context.Context, desired config.Pipeline, startA
 		s.afterPreflight()
 	}
 
+	// #2992: the orchestrator writes the same pipeline's connectors and
+	// processors, so the two must not overlap. Taken BEFORE anything is
+	// stopped: a refusal (the lock stayed held, or ctx ended) must change
+	// nothing. Taken after the stop, it left a running pipeline stopped while
+	// the REST adapter told the client to retry, and the retry, seeing a
+	// stopped pipeline, restarted nothing. Declared first, so it is released
+	// last, after the mark.
+	var hold writelock.Hold
+	defer hold.Release()
+	var err error
+	// guard: provisioning-importapi-write-lock tests=^TestKCRESTWrites_Exclusion$
+	err = hold.Acquire(ctx, s.writes, desired.ID, "provisioning.ImportAPI")
+	if err != nil {
+		return err
+	}
 	wasRunning, err := s.isRunning(ctx, desired.ID)
 	if err != nil {
 		return err
@@ -109,7 +125,9 @@ func (s *Service) ImportAPI(ctx context.Context, desired config.Pipeline, startA
 		// config. Fail closed: if it cannot be restarted the error says the
 		// pipeline is stopped, never silently.
 		if wasRunning && isPositionResetRefused(err) {
+			// Neither the mark nor the write lock is held across Start.
 			unlockMark()
+			hold.Release()
 			if serr := s.startAfterApply(ctx, desired.ID); serr != nil {
 				ce := conduiterr.New(CodeRefusedPipelineNotRestarted, fmt.Sprintf(
 					"the change to pipeline %q was refused (%v) after the pipeline was stopped for it, and restarting it failed: %v",
@@ -123,6 +141,7 @@ func (s *Service) ImportAPI(ctx context.Context, desired config.Pipeline, startA
 	// Start is refused while the mark is held, so it is released first.
 	// guard: provisioning-importapi-mark-released-before-start tests=^TestImportAPI_
 	unlockMark()
+	hold.Release()
 	if startAfter == nil || !startAfter(wasRunning) {
 		return nil
 	}

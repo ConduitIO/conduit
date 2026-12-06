@@ -47,6 +47,7 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/metrics"
 	"github.com/conduitio/conduit/pkg/foundation/metrics/measure"
 	"github.com/conduitio/conduit/pkg/foundation/metrics/prometheus"
+	"github.com/conduitio/conduit/pkg/foundation/writelock"
 	"github.com/conduitio/conduit/pkg/http/api"
 	"github.com/conduitio/conduit/pkg/http/apisec"
 	"github.com/conduitio/conduit/pkg/http/openapi"
@@ -748,9 +749,16 @@ func createServices(r *Runtime) error {
 		lifecycleService = lifecycle.NewService(r.logger, errRecoveryCfg, connService, procService, connPluginService, plService)
 	}
 
+	// #2992: one set of per-pipeline write locks for every writer of an
+	// API-provisioned pipeline's config. The orchestrator's writes and
+	// provisioning's ImportAPI/DeleteAPI (the Kafka Connect REST adapter)
+	// exclude each other only through this shared set.
+	writeLocks := writelock.New()
 	provisionService := provisioning.NewService(r.DB, r.logger, plService, connService, procService, connPluginService, lifecycleService, r.Config.Pipelines.Path,
-		provisioning.WithStartupPositionReset(splitList(r.Config.Pipelines.AllowPositionReset)))
-	orc := orchestrator.NewOrchestrator(r.DB, r.logger, plService, connService, procService, connPluginService, procPluginService, lifecycleService)
+		provisioning.WithStartupPositionReset(splitList(r.Config.Pipelines.AllowPositionReset)),
+		provisioning.WithWriteLocks(writeLocks))
+	orc := orchestrator.NewOrchestrator(r.DB, r.logger, plService, connService, procService, connPluginService, procPluginService, lifecycleService,
+		orchestrator.WithWriteLocks(writeLocks))
 
 	r.Orchestrator = orc
 	r.ProvisionService = provisionService
