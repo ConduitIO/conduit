@@ -623,7 +623,7 @@ func kafkaMirror(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
 				"because an older connector (v0.14 to v0.18.0) would run mirror mode without the protections. "+
 				"To run the file on a newer Conduit, run migrate again with that Conduit, or check that its built-in Kafka connector is %s or newer and change the version after @.",
 				p.binary.ConduitVersion, srcVer, srcVer, srcVer),
-		Fix: "Create the destination topic, set pipelines.error-recovery.max-same-record-retries (10 is a reasonable start) in Conduit's configuration, and check the destination topic's retention and timestamp type. See docs/operations/kafka-mirror.md in conduit-connector-kafka.",
+		Fix: "Create the destination topic, set pipelines.error-recovery.max-same-record-retries (10 is a reasonable start) in Conduit's configuration, and check the destination topic's retention and timestamp type. See docs/operations/kafka-mirror.md in the `conduit-connector-kafka` repository.",
 	}}, nil
 }
 
