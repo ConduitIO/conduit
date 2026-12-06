@@ -512,16 +512,24 @@ func TestMetricLabelsAreBounded(t *testing.T) {
 func TestConfigRoundTripProperty(t *testing.T) {
 	s := newTestServer(t, "", &inmemory.DB{}, fakePipelines{})
 	rapid.Check(t, func(rt *rapid.T) {
-		// A key a client can only send as a reference (a secret by name) and a
-		// value that carries a credential are not "returned as sent": GET shows
-		// them as [hidden] and create refuses them as kc.rest.literal_secret.
-		// The generator draws what a record can hold: keys that are not secrets
-		// and values that do not look like one. The hiding is pinned by
-		// TestConfigRoundTripSecrets. Seed 9853631388841108715 drew {"akey":"A"}.
+		// GET config hides a plain value under a secret-named key (and a value
+		// that carries a credential) as [hidden], whatever wrote it, so "returned
+		// as sent" only holds for non-secret keys and non-credential values; the
+		// hiding itself is pinned by TestConfigRoundTripSecrets and the hiding
+		// test. Secret keys are still drawn below with the values that must
+		// round-trip: a ${...} reference or a blank. Seed 9853631388841108715
+		// drew {"akey":"A"}.
 		cfg := rapid.MapOf(
 			rapid.StringMatching(`[a-z][a-z.]{0,12}`).Filter(func(k string) bool { return !lint.IsSecret(rules.KeyInfo{}, k) }),
 			rapid.String().Filter(func(v string) bool { return !lint.LooksSecret(v) }),
 		).Draw(rt, "config")
+		secretCfg := rapid.MapOf(
+			rapid.StringMatching(`[a-z]{1,6}\.(password|secret|key)`),
+			rapid.OneOf(rapid.Just(""), rapid.Just("   "), rapid.StringMatching(`\$\{(file|env):[a-z/]{1,8}(:[a-z]{1,6})?\}`)),
+		).Draw(rt, "secretConfig")
+		for k, v := range secretCfg {
+			cfg[k] = v
+		}
 		delete(cfg, "name")
 		// Names made only of dots or slashes cannot be addressed over HTTP (the
 		// mux cleans them out of the path); kc.rest.name_invalid refuses them
