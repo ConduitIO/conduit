@@ -69,6 +69,7 @@ dest-stall-fails-closed
 dest-sync-stall-fails-closed
 dest-write-ahead-bound
 dest-write-ahead-fails-closed
+dev-file-origin
 dlq-engine-fatal-code-degrades
 engine-fatal-code-classified
 funnel-ack-rejects-empty-position
@@ -90,6 +91,7 @@ funnel-processor-teardown-bounded
 funnel-processor-unusable-result-degrades
 funnel-stop-drains-before-teardown
 funnel-teardown-abandoned-marked
+importapi-position-backstop
 importapi-position-check-before-stop
 importapi-position-reset-refused
 init-legacy-id-alias
