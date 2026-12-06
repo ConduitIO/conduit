@@ -88,11 +88,27 @@ keys:
     reason: The Kafka connector takes PEM certificates (caCert, clientCert, clientKey), not Java key stores, and has no cipher or protocol settings.
     fix: Export the stores as PEM and set caCert, clientCert and clientKey on the pipeline by hand.
     diff: identity
+  # Only the client keys of MirrorClientConfig.CLIENT_CONFIG_DEF (Apache Kafka
+  # 4.2.0, connect/mirror-client/.../MirrorClientConfig.java: bootstrap.servers,
+  # security.protocol, the ssl.* keys of withClientSslSupport and the sasl.*
+  # keys of withClientSaslSupport) pass through the source.cluster. layer:
+  # MirrorConnectorConfig.sourceConsumerConfig does
+  # retainAll(CLIENT_CONFIG_DEF.names()) on it (MirrorConnectorConfig.java,
+  # same retainAll in 3.7.0, 3.9.0, 4.0.0 and 4.1.0, confirmed by running a
+  # 4.1.0 build). Every other source.cluster.* key, isolation.level and
+  # auto.offset.reset included, never reaches the consumer, so the rules must
+  # not translate or block it: only consumer.* and source.consumer.* reach it.
+  - key: {prefix: source.cluster.sasl.}
+    status: unsupported
+    code: kc.key_unsupported
+    reason: A SASL client setting that MirrorMaker passes to its source clients; the Kafka connector takes the mechanism and credentials only, with no Kerberos, OAUTHBEARER or login-callback settings.
+    fix: Review the key; if authentication needs it, set up the credentials on the migrated pipeline by hand and test the connection.
+    diff: identity
   - key: {prefix: source.cluster.}
     status: unsupported
     code: kc.key_unsupported
-    reason: A source-cluster client setting with no Kafka connector equivalent (tuning, buffers, fetch sizes).
-    fix: None needed; the Kafka connector's defaults apply.
+    reason: MirrorMaker ignores this key. Its source.cluster. layer keeps only bootstrap.servers, security.protocol and the ssl. and sasl. client keys (MirrorClientConfig.CLIENT_CONFIG_DEF), so it never reaches MirrorMaker's consumer, and the migrated pipeline needs no setting for it. The key that does reach the consumer is consumer.<key> or source.consumer.<key>.
+    fix: Nothing to carry over; remove the key, or set it as consumer.<key> if it was meant to apply.
     diff: tuning
   - key: consumer.bootstrap.servers
     status: translated
@@ -162,6 +178,7 @@ keys:
         fix: Set auto.offset.reset to earliest or latest.
   - key: consumer.isolation.level
     diff: behavior
+    ignoreCase: true
     values:
       - match: [read_uncommitted]
         status: translated
@@ -173,11 +190,18 @@ keys:
         code: kc.key_unsupported
         reason: The Kafka source has no isolation setting and reads uncommitted records, including those of aborted transactions, which read_committed hides.
         fix: Keep this flow on MirrorMaker if consumers rely on read_committed, or accept the difference with --accept-gaps.
+  - key: consumer.interceptor.classes
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: A consumer interceptor can change or drop the records MirrorMaker reads, in code migrate cannot read, and the Kafka source has no interceptors.
+    fix: Keep this flow on MirrorMaker, or replace the interceptor with a processor on the migrated pipeline by hand.
+    diff: behavior
   - key: {prefix: consumer.}
     status: unsupported
     code: kc.key_unsupported
-    reason: A setting of MirrorMaker's source consumer with no Kafka connector equivalent; MirrorMaker assigns partitions itself, so group.id has no effect either.
-    fix: None needed; the Kafka connector's defaults apply.
+    reason: A setting of MirrorMaker's source consumer with no Kafka connector equivalent. MirrorMaker assigns partitions itself, so group.id and the rebalance keys have no effect; throughput, buffer and timing keys need no action; a key the rules above do not name could still change what is read.
+    fix: Review the key; if it changes which records are read (isolation, offsets, interceptors), check it by hand. Otherwise the Kafka connector's defaults apply.
     diff: tuning
   - key: source.consumer.bootstrap.servers
     status: translated
@@ -247,6 +271,7 @@ keys:
         fix: Set auto.offset.reset to earliest or latest.
   - key: source.consumer.isolation.level
     diff: behavior
+    ignoreCase: true
     values:
       - match: [read_uncommitted]
         status: translated
@@ -258,65 +283,72 @@ keys:
         code: kc.key_unsupported
         reason: The Kafka source has no isolation setting and reads uncommitted records, including those of aborted transactions, which read_committed hides.
         fix: Keep this flow on MirrorMaker if consumers rely on read_committed, or accept the difference with --accept-gaps.
+  - key: source.consumer.interceptor.classes
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: A consumer interceptor can change or drop the records MirrorMaker reads, in code migrate cannot read, and the Kafka source has no interceptors.
+    fix: Keep this flow on MirrorMaker, or replace the interceptor with a processor on the migrated pipeline by hand.
+    diff: behavior
   - key: {prefix: source.consumer.}
     status: unsupported
     code: kc.key_unsupported
-    reason: A setting of MirrorMaker's source consumer with no Kafka connector equivalent; MirrorMaker assigns partitions itself, so group.id has no effect either.
-    fix: None needed; the Kafka connector's defaults apply.
+    reason: A setting of MirrorMaker's source consumer with no Kafka connector equivalent. MirrorMaker assigns partitions itself, so group.id and the rebalance keys have no effect; throughput, buffer and timing keys need no action; a key the rules above do not name could still change what is read.
+    fix: Review the key; if it changes which records are read (isolation, offsets, interceptors), check it by hand. Otherwise the Kafka connector's defaults apply.
     diff: tuning
   - key: consumer.override.auto.offset.reset
     status: unsupported
     code: kc.key_unsupported
-    reason: Kafka Connect applies consumer overrides to a source connector's offsets consumer only; MirrorMaker's data consumer is configured by source.cluster.*, consumer.* and source.consumer.*.
-    fix: None needed.
+    reason: Kafka Connect applies consumer overrides to a source connector's offsets consumer only. MirrorMaker passes consumer.<key> to its data consumer with the prefix removed (MirrorConnectorConfig.sourceConsumerConfig), so this key arrives as override.<key>, which the Kafka consumer does not know and ignores; the data consumer is configured by consumer.*, source.consumer.* and the client keys of source.cluster.*.
+    fix: Nothing to carry over; the migrated pipeline has no Kafka Connect offsets consumer.
     diff: tuning
   - key: consumer.override.group.id
     status: unsupported
     code: kc.key_unsupported
-    reason: Kafka Connect applies consumer overrides to a source connector's offsets consumer only; MirrorMaker's data consumer is configured by source.cluster.*, consumer.* and source.consumer.*.
-    fix: None needed.
+    reason: Kafka Connect applies consumer overrides to a source connector's offsets consumer only. MirrorMaker passes consumer.<key> to its data consumer with the prefix removed (MirrorConnectorConfig.sourceConsumerConfig), so this key arrives as override.<key>, which the Kafka consumer does not know and ignores; the data consumer is configured by consumer.*, source.consumer.* and the client keys of source.cluster.*.
+    fix: Nothing to carry over; the migrated pipeline has no Kafka Connect offsets consumer.
     diff: tuning
   - key: consumer.override.client.id
     status: unsupported
     code: kc.key_unsupported
-    reason: Kafka Connect applies consumer overrides to a source connector's offsets consumer only; MirrorMaker's data consumer is configured by source.cluster.*, consumer.* and source.consumer.*.
-    fix: None needed.
+    reason: Kafka Connect applies consumer overrides to a source connector's offsets consumer only. MirrorMaker passes consumer.<key> to its data consumer with the prefix removed (MirrorConnectorConfig.sourceConsumerConfig), so this key arrives as override.<key>, which the Kafka consumer does not know and ignores; the data consumer is configured by consumer.*, source.consumer.* and the client keys of source.cluster.*.
+    fix: Nothing to carry over; the migrated pipeline has no Kafka Connect offsets consumer.
     diff: tuning
   - key: consumer.override.security.protocol
     status: unsupported
     code: kc.key_unsupported
-    reason: Kafka Connect applies consumer overrides to a source connector's offsets consumer only; MirrorMaker's data consumer is configured by source.cluster.*, consumer.* and source.consumer.*.
-    fix: None needed.
+    reason: Kafka Connect applies consumer overrides to a source connector's offsets consumer only. MirrorMaker passes consumer.<key> to its data consumer with the prefix removed (MirrorConnectorConfig.sourceConsumerConfig), so this key arrives as override.<key>, which the Kafka consumer does not know and ignores; the data consumer is configured by consumer.*, source.consumer.* and the client keys of source.cluster.*.
+    fix: Nothing to carry over; the migrated pipeline has no Kafka Connect offsets consumer.
     diff: tuning
   - key: consumer.override.sasl.mechanism
     status: unsupported
     code: kc.key_unsupported
-    reason: Kafka Connect applies consumer overrides to a source connector's offsets consumer only; MirrorMaker's data consumer is configured by source.cluster.*, consumer.* and source.consumer.*.
-    fix: None needed.
+    reason: Kafka Connect applies consumer overrides to a source connector's offsets consumer only. MirrorMaker passes consumer.<key> to its data consumer with the prefix removed (MirrorConnectorConfig.sourceConsumerConfig), so this key arrives as override.<key>, which the Kafka consumer does not know and ignores; the data consumer is configured by consumer.*, source.consumer.* and the client keys of source.cluster.*.
+    fix: Nothing to carry over; the migrated pipeline has no Kafka Connect offsets consumer.
     diff: tuning
   - key: consumer.override.sasl.jaas.config
     status: unsupported
     code: kc.key_unsupported
-    reason: Kafka Connect applies consumer overrides to a source connector's offsets consumer only; MirrorMaker's data consumer is configured by source.cluster.*, consumer.* and source.consumer.*.
-    fix: None needed.
+    reason: Kafka Connect applies consumer overrides to a source connector's offsets consumer only. MirrorMaker passes consumer.<key> to its data consumer with the prefix removed (MirrorConnectorConfig.sourceConsumerConfig), so this key arrives as override.<key>, which the Kafka consumer does not know and ignores; the data consumer is configured by consumer.*, source.consumer.* and the client keys of source.cluster.*.
+    fix: Nothing to carry over; the migrated pipeline has no Kafka Connect offsets consumer.
     diff: tuning
   - key: consumer.override.bootstrap.servers
     status: unsupported
     code: kc.key_unsupported
-    reason: Kafka Connect applies consumer overrides to a source connector's offsets consumer only; MirrorMaker's data consumer is configured by source.cluster.*, consumer.* and source.consumer.*.
-    fix: None needed.
+    reason: Kafka Connect applies consumer overrides to a source connector's offsets consumer only. MirrorMaker passes consumer.<key> to its data consumer with the prefix removed (MirrorConnectorConfig.sourceConsumerConfig), so this key arrives as override.<key>, which the Kafka consumer does not know and ignores; the data consumer is configured by consumer.*, source.consumer.* and the client keys of source.cluster.*.
+    fix: Nothing to carry over; the migrated pipeline has no Kafka Connect offsets consumer.
     diff: tuning
   - key: {prefix: consumer.override.ssl.}
     status: unsupported
     code: kc.key_unsupported
-    reason: Kafka Connect applies consumer overrides to a source connector's offsets consumer only; MirrorMaker's data consumer is configured by source.cluster.*, consumer.* and source.consumer.*.
-    fix: None needed.
+    reason: Kafka Connect applies consumer overrides to a source connector's offsets consumer only. MirrorMaker passes consumer.<key> to its data consumer with the prefix removed (MirrorConnectorConfig.sourceConsumerConfig), so this key arrives as override.<key>, which the Kafka consumer does not know and ignores; the data consumer is configured by consumer.*, source.consumer.* and the client keys of source.cluster.*.
+    fix: Nothing to carry over; the migrated pipeline has no Kafka Connect offsets consumer.
     diff: tuning
   - key: {prefix: consumer.override.}
     status: unsupported
     code: kc.key_unsupported
-    reason: Kafka Connect applies consumer overrides to a source connector's offsets consumer only.
-    fix: None needed.
+    reason: Kafka Connect applies consumer overrides to a source connector's offsets consumer only, and MirrorMaker's data consumer receives this key as override.<key>, which it ignores (MirrorConnectorConfig.sourceConsumerConfig strips the consumer. prefix).
+    fix: Nothing to carry over; the migrated pipeline has no Kafka Connect offsets consumer.
     diff: tuning
   - key: target.cluster.bootstrap.servers
     status: translated
@@ -369,44 +401,44 @@ keys:
   - key: {prefix: target.cluster.}
     status: unsupported
     code: kc.key_unsupported
-    reason: A target-cluster client setting of MirrorMaker's admin and offset-sync clients, with no Kafka connector equivalent.
-    fix: None needed; the Kafka connector's defaults apply.
+    reason: A target-cluster client setting of MirrorMaker's admin (topic and ACL sync) and offset-sync clients. The records are written by Kafka Connect's producer (producer.override.*), and the migrated pipeline syncs no offsets, so this key never touches a record.
+    fix: Nothing to carry over; the migrated pipeline uses neither client.
     diff: tuning
   - key: {prefix: producer.}
     status: unsupported
     code: kc.key_unsupported
-    reason: A setting of MirrorMaker's offset-sync producer; Kafka Connect's own producer, which writes the records, takes producer.override.* instead.
-    fix: None needed; the Kafka connector's defaults apply.
+    reason: A setting of MirrorMaker's offset-sync producer, which writes no records; Kafka Connect's own producer, which writes the records, takes producer.override.* instead. The migrated pipeline writes no offset syncs (see kc.offsets_not_migrated).
+    fix: Nothing to carry over; Kafka Connect's record producer is set with producer.override.* (see the shared rules).
     diff: tuning
   - key: {prefix: source.producer.}
     status: unsupported
     code: kc.key_unsupported
-    reason: A setting of MirrorMaker's offset-sync producer.
-    fix: None needed; the Kafka connector's defaults apply.
+    reason: A setting of MirrorMaker's offset-sync producer, which writes no records; the migrated pipeline writes no offset syncs (see kc.offsets_not_migrated).
+    fix: Nothing to carry over.
     diff: tuning
   - key: {prefix: target.producer.}
     status: unsupported
     code: kc.key_unsupported
-    reason: A setting of MirrorMaker's offset-sync producer.
-    fix: None needed; the Kafka connector's defaults apply.
+    reason: A setting of MirrorMaker's offset-sync producer, which writes no records; the migrated pipeline writes no offset syncs (see kc.offsets_not_migrated).
+    fix: Nothing to carry over.
     diff: tuning
   - key: {prefix: source.admin.}
     status: unsupported
     code: kc.key_unsupported
-    reason: A setting of MirrorMaker's admin client.
-    fix: None needed; the Kafka connector's defaults apply.
+    reason: A setting of MirrorMaker's admin client, which syncs topics, configs and ACLs and reads no records; the Kafka connector has no admin client settings.
+    fix: Nothing to carry over.
     diff: tuning
   - key: {prefix: target.admin.}
     status: unsupported
     code: kc.key_unsupported
-    reason: A setting of MirrorMaker's admin client.
-    fix: None needed; the Kafka connector's defaults apply.
+    reason: A setting of MirrorMaker's admin client, which syncs topics, configs and ACLs and reads no records; the Kafka connector has no admin client settings.
+    fix: Nothing to carry over.
     diff: tuning
   - key: {prefix: admin.}
     status: unsupported
     code: kc.key_unsupported
-    reason: A setting of MirrorMaker's admin client.
-    fix: None needed; the Kafka connector's defaults apply.
+    reason: A setting of MirrorMaker's admin client, which syncs topics, configs and ACLs and reads no records; the Kafka connector has no admin client settings.
+    fix: Nothing to carry over.
     diff: tuning
   - key: source.cluster.alias
     status: translated
