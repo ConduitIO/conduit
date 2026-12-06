@@ -32,6 +32,10 @@ import (
 	"github.com/matryer/is"
 )
 
+// jsonOnly keeps the processor on the JsonConverter: the Avro converter needs a
+// Confluent registry and these tests run against the builtin one.
+var jsonOnly = config.Config{"key.converter": "json", "value.converter": "json"}
+
 // debeziumEncodeDescriptor is a one-table descriptor: key {id int32}, value
 // {id int32, name string?}, as the Postgres source's Debezium mode writes it.
 const debeziumEncodeDescriptor = `{"version":1,` +
@@ -101,7 +105,7 @@ func TestDebeziumEncode_IsABuiltin(t *testing.T) {
 func TestDebeziumEncode_ThroughTheRegistry(t *testing.T) {
 	is := is.New(t)
 	ctx, _, p := newDebeziumEncode(t)
-	is.NoErr(p.Configure(ctx, config.Config{}))
+	is.NoErr(p.Configure(ctx, jsonOnly))
 	is.NoErr(p.Open(ctx))
 
 	out := p.Process(ctx, []opencdc.Record{debeziumEncodeRecord("c")})
@@ -139,16 +143,15 @@ func TestDebeziumEncode_ThroughTheRegistry(t *testing.T) {
 	is.Equal(env.Payload.After["name"], "a")
 }
 
-// TestDebeziumEncode_RefusesWhatItCannotEncode pins issue #3384 end to end: a
-// truncate or logical message record, and a configuration asking for the
-// extended headers, fail with a stable code through the registry. Nothing is
-// dropped and nothing is encoded as something else.
+// TestDebeziumEncode_RefusesWhatItCannotEncode pins that a truncate record,
+// which no capture verifies yet, fails with a stable code through the registry.
+// Nothing is dropped and nothing is encoded as something else.
 func TestDebeziumEncode_RefusesWhatItCannotEncode(t *testing.T) {
-	for _, op := range []string{"t", "m"} {
+	for _, op := range []string{"t"} {
 		t.Run("op_"+op, func(t *testing.T) {
 			is := is.New(t)
 			ctx, _, p := newDebeziumEncode(t)
-			is.NoErr(p.Configure(ctx, config.Config{}))
+			is.NoErr(p.Configure(ctx, jsonOnly))
 			is.NoErr(p.Open(ctx))
 
 			out := p.Process(ctx, []opencdc.Record{debeziumEncodeRecord(op)})
@@ -160,16 +163,6 @@ func TestDebeziumEncode_RefusesWhatItCannotEncode(t *testing.T) {
 			is.Equal(ce.Code.Reason(), "debezium.operation_unsupported")
 		})
 	}
-
-	t.Run("extended_headers", func(t *testing.T) {
-		is := is.New(t)
-		ctx, _, p := newDebeziumEncode(t)
-		err := p.Configure(ctx, config.Config{"debezium.extended.headers.enabled": "true"})
-		is.True(err != nil)
-		ce, ok := conduiterr.Get(err)
-		is.True(ok)
-		is.Equal(ce.Code.Reason(), "debezium.extended_headers_unsupported")
-	})
 }
 
 // TestDebeziumEncode_SchemaMiddlewareStaysOut pins that the SDK schema
@@ -180,7 +173,7 @@ func TestDebeziumEncode_RefusesWhatItCannotEncode(t *testing.T) {
 func TestDebeziumEncode_SchemaMiddlewareStaysOut(t *testing.T) {
 	is := is.New(t)
 	ctx, _, p := newDebeziumEncode(t)
-	is.NoErr(p.Configure(ctx, config.Config{}))
+	is.NoErr(p.Configure(ctx, jsonOnly))
 	is.NoErr(p.Open(ctx))
 
 	rec := debeziumEncodeRecord("c")
@@ -199,4 +192,17 @@ func TestDebeziumEncode_SchemaMiddlewareStaysOut(t *testing.T) {
 	}
 	is.NoErr(json.Unmarshal(got.Payload.After.Bytes(), &frame))
 	is.Equal(frame.Version, 1)
+}
+
+// TestDebeziumEncode_AvroNeedsConfluentRegistry pins debezium.registry_not_confluent
+// through the real builtin registry: the default Avro converter is refused when
+// the engine's registry is the builtin one, at configure time.
+func TestDebeziumEncode_AvroNeedsConfluentRegistry(t *testing.T) {
+	is := is.New(t)
+	ctx, _, p := newDebeziumEncode(t)
+	err := p.Configure(ctx, config.Config{})
+	is.True(err != nil)
+	ce, ok := conduiterr.Get(err)
+	is.True(ok)
+	is.Equal(ce.Code.Reason(), "debezium.registry_not_confluent")
 }

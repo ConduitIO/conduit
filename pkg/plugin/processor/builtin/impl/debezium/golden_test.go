@@ -22,7 +22,6 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -30,7 +29,6 @@ import (
 
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-processor-sdk"
-	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/goccy/go-json"
 	"github.com/matryer/is"
@@ -47,13 +45,14 @@ import (
 // counted, and the test fails when a count changes, so an exclusion cannot
 // grow silently:
 //
-//   - the <prefix>.transaction topic: not produced in v0.21 (design decision 3);
-//   - logical decoding messages (op m): refused with debezium.operation_unsupported
-//     (issue #3384, item 1); the test asserts the refusal for each captured one;
-//   - the __debezium.context.* headers of Debezium 3.3 and later: not produced,
-//     and debezium.extended.headers.enabled=true is refused at configure time
-//     (issue #3384, item 2); the test asserts that every captured message of
-//     such a capture carries all four, so the exclusion cannot hide a change.
+//   - the <prefix>.transaction topic: not produced in v0.21 (design decision 3).
+//
+// Logical decoding messages (op m, issue #3384 item 1) are rebuilt as the
+// records the source emits (message.go) and compared like any other message.
+// With the 3.7.0 captures the processor runs with
+// debezium.extended.headers.enabled (issue #3384 item 2) and every header,
+// the four __debezium.context.* ones included, is compared; the run id is the
+// capture's.
 
 // goldenRoot is the committed capture directory, relative to this package.
 var goldenRoot = filepath.Join("..", "..", "..", "..", "..", "..", "tests", "debezium", "testdata", "golden")
@@ -128,6 +127,9 @@ type goldenEvent struct {
 	Headers   []goldenHeader `json:"headers"`
 
 	used bool
+	// orig is the captured message a converted event came from (the Avro
+	// test decodes Avro into json-shaped events and compares against orig).
+	orig *goldenEvent
 }
 
 func (e *goldenEvent) header(name string) (string, bool) {
@@ -347,7 +349,10 @@ func decodeUseNumber(t *testing.T, raw []byte) any {
 type goldenGroup struct {
 	events []*goldenEvent
 	rec    opencdc.Record
-	now    time.Time
+	// nows are the capture instants of the group's value messages, in order:
+	// Debezium stamps every message with its own clock read, and the encoder
+	// reads its clock once per value message.
+	nows []time.Time
 }
 
 type goldenBuilder struct {
@@ -383,20 +388,7 @@ func (b *goldenBuilder) record(topic, op string, keyEv, beforeEv, afterEv, srcEv
 	if oldKey != "" {
 		md[metaOldKey] = oldKey
 	}
-	srcMap := srcPayload["source"].(map[string]any)
-	for _, f := range []string{
-		srcVersion, srcConnector, srcName, srcTSMs, srcSnapshot, srcDB, srcSequence,
-		srcTSUs, srcTSNs, srcSchema, srcTable, srcTxID, srcLSN, srcOrigin, srcOriginLSN,
-	} {
-		if v, ok := srcMap[f]; ok && v != nil {
-			md[metaSourcePfx+f] = jsonText(v)
-		}
-	}
-	if tx, ok := srcPayload["transaction"].(map[string]any); ok {
-		md[metaTxID] = tx["id"].(string)
-		md[metaTxTotal] = jsonText(tx["total_order"])
-		md[metaTxCollOrder] = jsonText(tx["data_collection_order"])
-	}
+	fillSourceMetadata(md, srcPayload)
 
 	rec := opencdc.Record{Metadata: md}
 	if keyEv.Key != nil {
@@ -466,23 +458,6 @@ func (b *goldenBuilder) nextTombstone(events []*goldenEvent, del *goldenEvent) *
 	return nil
 }
 
-// plainGroup builds the group of an ordinary change, with its tombstone for
-// a delete.
-func (b *goldenBuilder) plainGroup(events []*goldenEvent, ev *goldenEvent, op string) goldenGroup {
-	rec, now := b.record(ev.Topic, op, ev, ev, ev, ev, "")
-	g := goldenGroup{events: []*goldenEvent{ev}, rec: rec, now: now}
-	ev.used = true
-	if op == "d" {
-		tomb := b.nextTombstone(events, ev)
-		if tomb == nil {
-			b.t.Fatalf("delete at %s/%d/%d has no tombstone", ev.Topic, ev.Partition, ev.Offset)
-		}
-		tomb.used = true
-		g.events = append(g.events, tomb)
-	}
-	return g
-}
-
 // group collects the captured messages into WAL-change groups. It returns the
 // groups and the messages it deliberately did not group, by reason.
 func (b *goldenBuilder) group(events []*goldenEvent) (groups []goldenGroup, txTopic, logical []*goldenEvent) {
@@ -504,13 +479,14 @@ func (b *goldenBuilder) group(events []*goldenEvent) (groups []goldenGroup, txTo
 			continue // a tombstone: consumed with its delete below
 		}
 		op := opOf(ev)
+		if op == "" {
+			t.Fatalf("captured message at %s/%d/%d has no op", ev.Topic, ev.Partition, ev.Offset)
+		}
 		if op == "m" {
 			ev.used = true
 			logical = append(logical, ev)
+			groups = append(groups, b.messageGroup(ev))
 			continue
-		}
-		if op == "" {
-			t.Fatalf("captured message at %s/%d/%d has no op", ev.Topic, ev.Partition, ev.Offset)
 		}
 
 		if _, ok := ev.header(headerNewKey); ok && op == "d" {
@@ -521,15 +497,108 @@ func (b *goldenBuilder) group(events []*goldenEvent) (groups []goldenGroup, txTo
 			continue // the create of a primary-key change, consumed with its delete
 		}
 
-		g := b.plainGroup(events, ev, op)
+		g := b.simpleGroup(ev, op, nextTombstone)
 		groups = append(groups, g)
 	}
+	requireAllUsed(t, events)
+	return groups, txTopic, logical
+}
+
+// requireAllUsed fails when a captured message was grouped into no WAL change.
+func requireAllUsed(t *testing.T, events []*goldenEvent) {
+	t.Helper()
 	for _, ev := range events {
 		if !ev.used {
 			t.Fatalf("captured message at %s/%d/%d was grouped into no WAL change", ev.Topic, ev.Partition, ev.Offset)
 		}
 	}
-	return groups, txTopic, logical
+}
+
+// messageGroup builds the group of a logical decoding message: the record in
+// the shape message.go documents, from the captured message.
+func (b *goldenBuilder) messageGroup(ev *goldenEvent) goldenGroup {
+	t := b.t
+	t.Helper()
+	payload := decodeUseNumber(t, unwrapGolden(t, ev.Value.bytes(t), b.schemas).payload).(map[string]any)
+	md := opencdc.Metadata{metaTopic: ev.Topic, metaOp: "m"}
+	fillSourceMetadata(md, payload)
+
+	keyPayload := decodeUseNumber(t, unwrapGolden(t, ev.Key.bytes(t), b.schemas).payload).(map[string]any)
+	msg := payload["message"].(map[string]any)
+	content := map[string]any{"prefix": nil, "content": nil}
+	if p, ok := msg["prefix"].(string); ok {
+		content["prefix"] = p
+	}
+	if c, ok := msg["content"].(string); ok {
+		raw, err := base64.StdEncoding.DecodeString(c)
+		if err != nil {
+			t.Fatalf("message content: %v", err)
+		}
+		content["content"] = raw
+	}
+	key := opencdc.StructuredData{"prefix": nil}
+	if p, ok := keyPayload["prefix"].(string); ok {
+		key["prefix"] = p
+	}
+	ms, err := payload["ts_ms"].(json.Number).Int64()
+	if err != nil {
+		t.Fatalf("message ts_ms: %v", err)
+	}
+	return goldenGroup{
+		events: []*goldenEvent{ev},
+		rec:    opencdc.Record{Operation: opencdc.OperationCreate, Key: key, Payload: opencdc.Change{After: opencdc.StructuredData(content)}, Metadata: md},
+		nows:   []time.Time{time.UnixMilli(ms)},
+	}
+}
+
+// fillSourceMetadata copies the source block and transaction block of a
+// captured envelope into the debezium.source.* and debezium.tx.* metadata.
+func fillSourceMetadata(md opencdc.Metadata, payload map[string]any) {
+	srcMap := payload["source"].(map[string]any)
+	for _, f := range []string{
+		srcVersion, srcConnector, srcName, srcTSMs, srcSnapshot, srcDB, srcSequence,
+		srcTSUs, srcTSNs, srcSchema, srcTable, srcTxID, srcLSN, srcOrigin, srcOriginLSN,
+	} {
+		if v, ok := srcMap[f]; ok && v != nil {
+			md[metaSourcePfx+f] = jsonText(v)
+		}
+	}
+	if tx, ok := payload["transaction"].(map[string]any); ok {
+		md[metaTxID] = tx["id"].(string)
+		md[metaTxTotal] = jsonText(tx["total_order"])
+		md[metaTxCollOrder] = jsonText(tx["data_collection_order"])
+	}
+}
+
+// goldenRunID returns the run id the capture's context headers carry.
+func goldenRunID(events []*goldenEvent) string {
+	for _, e := range events {
+		for _, h := range e.Headers {
+			if h.Key == headerContextRunID && h.Value != nil && h.Value.Text != nil {
+				return *h.Value.Text
+			}
+		}
+	}
+	return ""
+}
+
+// simpleGroup builds the group of a create, read, update or delete (a delete
+// takes its tombstone with it).
+func (b *goldenBuilder) simpleGroup(ev *goldenEvent, op string, nextTombstone func(*goldenEvent) *goldenEvent) goldenGroup {
+	t := b.t
+	t.Helper()
+	rec, now := b.record(ev.Topic, op, ev, ev, ev, ev, "")
+	g := goldenGroup{events: []*goldenEvent{ev}, rec: rec, nows: []time.Time{now}}
+	ev.used = true
+	if op == "d" {
+		tomb := nextTombstone(ev)
+		if tomb == nil {
+			t.Fatalf("delete at %s/%d/%d has no tombstone", ev.Topic, ev.Partition, ev.Offset)
+		}
+		tomb.used = true
+		g.events = append(g.events, tomb)
+	}
+	return g
 }
 
 // pkChangeGroup builds the group of a primary-key change starting at its
@@ -560,9 +629,10 @@ func (b *goldenBuilder) pkChangeGroup(events []*goldenEvent, ev *goldenEvent, op
 		t.Fatalf("primary-key change delete at %s/%d/%d has no matching create", ev.Topic, ev.Partition, ev.Offset)
 	}
 	oldHdr, _ := create.header(headerOldKey)
-	rec, now := b.record(ev.Topic, "u", create, ev, create, ev, oldHdr)
+	rec, delNow := b.record(ev.Topic, "u", create, ev, create, ev, oldHdr)
+	_, createNow := b.record(ev.Topic, "c", create, nil, create, create, "")
 	ev.used, tomb.used, create.used = true, true, true
-	return goldenGroup{events: []*goldenEvent{ev, tomb, create}, rec: rec, now: now}
+	return goldenGroup{events: []*goldenEvent{ev, tomb, create}, rec: rec, nows: []time.Time{delNow, createNow}}
 }
 
 // sourceSequence returns the source.sequence of a captured message, which
@@ -585,28 +655,6 @@ func TestGoldenEncodeMatchesRealDebezium(t *testing.T) {
 				events := loadGolden(t, ver.version, v.dir)
 				is.True(len(events) > 0)
 
-				// Debezium 3.3+ writes the four context headers on every
-				// message; assert it, then compare without them.
-				// (the transaction and message topics carry none.)
-				ctxHeaders := 0
-				for _, e := range events {
-					if e.Topic == goldenMessageTopic || strings.HasPrefix(e.Topic, goldenTxTopicPrefix) {
-						continue
-					}
-					n := 0
-					for _, h := range e.Headers {
-						if strings.HasPrefix(h.Key, "__debezium.context.") {
-							n++
-						}
-					}
-					if ver.contextHeaders {
-						is.Equal(n, 4)
-					} else {
-						is.Equal(n, 0)
-					}
-					ctxHeaders += n
-				}
-
 				b := &goldenBuilder{t: t, descs: descs, schemas: v.schemas, decimal: v.decimal}
 				groups, txTopic, logical := b.group(events)
 				is.Equal(len(logical), goldenMessageEvents)
@@ -617,94 +665,58 @@ func TestGoldenEncodeMatchesRealDebezium(t *testing.T) {
 				}
 
 				cfg := map[string]string{
+					"key.converter":             converterJSON,
+					"value.converter":           converterJSON,
 					"debezium.compat":           ver.compat,
 					"key.json.schemas.enable":   strconv.FormatBool(v.schemas),
 					"value.json.schemas.enable": strconv.FormatBool(v.schemas),
 					"json.decimal.format":       v.decimal,
+					// Debezium 3.3 and later write the context headers by default.
+					"debezium.extended.headers.enabled": strconv.FormatBool(ver.contextHeaders),
 				}
+				runID := goldenRunID(events)
+				is.Equal(runID != "", ver.contextHeaders)
 				compared := 0
 				for _, g := range groups {
 					p := NewProcessor(log.Nop())
 					is.NoErr(p.Configure(t.Context(), cfg))
-					p.now = func() time.Time { return g.now }
+					p.cfg.runID = runID
+					next := 0
+					p.now = func() time.Time {
+						n := g.nows[next]
+						next++
+						return n
+					}
 					out := p.Process(t.Context(), []opencdc.Record{g.rec})
 					is.Equal(len(out), 1)
 					got := frameOf(t, out[0])
 
 					is.Equal(len(got.Messages), len(g.events))
-					// A primary-key change is three messages from one WAL
-					// change, and Debezium stamps each with its own clock read;
-					// the encoder stamps one instant (D1, volatile), so the
-					// envelope timestamps are not compared there. Every other
-					// byte is.
-					masked := len(g.events) == 3
 					for i, ev := range g.events {
 						where := ev.Topic + "/" + strconv.Itoa(ev.Partition) + "/" + strconv.Itoa(ev.Offset)
 						m := got.Messages[i]
 						is.Equal(m.Topic, ev.Topic)
-						compareBytes(t, where+" key", ev.Key, m.Key, false)
-						compareBytes(t, where+" value", ev.Value, m.Value, masked)
-						var wantHdrs []goldenHeader
-						for _, h := range ev.Headers {
-							if !strings.HasPrefix(h.Key, "__debezium.context.") {
-								wantHdrs = append(wantHdrs, h)
-							}
-						}
+						compareBytes(t, where+" key", ev.Key, m.Key)
+						compareBytes(t, where+" value", ev.Value, m.Value)
+						wantHdrs := ev.Headers
 						is.Equal(len(m.Headers), len(wantHdrs))
 						for j, h := range wantHdrs {
 							is.Equal(m.Headers[j].Key, h.Key)
-							compareBytes(t, where+" header "+h.Key, h.Value, m.Headers[j].Value, false)
+							compareBytes(t, where+" header "+h.Key, h.Value, m.Headers[j].Value)
 						}
 						compared++
 					}
 				}
 
 				// Every captured message is accounted for: compared, or one of
-				// the excluded kinds above.
-				is.Equal(compared+len(txTopic)+len(logical), len(events))
-
-				// Issue #3384, item 1: each captured logical message is
-				// refused with the stable code, not encoded and not dropped.
-				for _, ev := range logical {
-					md := opencdc.Metadata{
-						metaTopic:      ev.Topic,
-						metaOp:         "m",
-						metaDescriptor: descs[firstTableTopic(descs)],
-					}
-					p := NewProcessor(log.Nop())
-					is.NoErr(p.Configure(t.Context(), cfg))
-					out := p.Process(t.Context(), []opencdc.Record{{Metadata: md}})
-					is.Equal(len(out), 1)
-					errRec, ok := out[0].(sdk.ErrorRecord)
-					is.True(ok)
-					ce, ok := conduiterr.Get(errRec.Error)
-					is.True(ok)
-					is.Equal(ce.Code, CodeOperationUnsupported)
-				}
+				// the excluded kinds above (messages are compared).
+				is.Equal(compared+len(txTopic), len(events))
 			})
 		}
 	}
 }
 
-func firstTableTopic(descs map[string]string) string {
-	best := ""
-	for k := range descs {
-		if best == "" || k < best {
-			best = k
-		}
-	}
-	return best
-}
-
-// envelopeTimes matches the envelope's own timestamps (the last fields of the
-// payload), not the source block's.
-var envelopeTimes = regexp.MustCompile(`("op":"[a-z]","ts_ms":)\d+(,"ts_us":)\d+(,"ts_ns":)\d+`)
-
-func maskEnvelopeTimes(b []byte) []byte {
-	return envelopeTimes.ReplaceAll(b, []byte(`${1}0${2}0${3}0`))
-}
-
-func compareBytes(t *testing.T, where string, want *goldenBytes, got *string, maskTimes bool) {
+func compareBytes(t *testing.T, where string, want *goldenBytes, got *string) {
 	t.Helper()
 	wantB := want.bytes(t)
 	if want == nil || (want.Text == nil && want.Base64 == nil) {
@@ -720,9 +732,6 @@ func compareBytes(t *testing.T, where string, want *goldenBytes, got *string, ma
 	gotB, err := base64.StdEncoding.DecodeString(*got)
 	if err != nil {
 		t.Fatalf("%s: base64: %v", where, err)
-	}
-	if maskTimes {
-		wantB, gotB = maskEnvelopeTimes(wantB), maskEnvelopeTimes(gotB)
 	}
 	if !bytes.Equal(wantB, gotB) {
 		i := 0

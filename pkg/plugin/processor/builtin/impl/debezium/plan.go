@@ -16,6 +16,7 @@ package debezium
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"fmt"
 	"time"
@@ -59,12 +60,53 @@ const (
 // expandPlan turns one record into the ordered list of messages Debezium
 // would have produced for that WAL change, each with its serialized key,
 // value and headers (design table "One WAL change, several messages").
-func expandPlan(rec opencdc.Record, d *descriptor, cfg encodeConfig, now time.Time) ([]message, error) {
+func expandPlan(ctx context.Context, rec opencdc.Record, d *descriptor, cfg encodeConfig, now func() time.Time) ([]message, error) {
+	msgs, err := expandPlanMessages(ctx, rec, d, cfg, now)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.ExtendedHeaders && rec.Metadata[metaOp] != "m" {
+		addContextHeaders(msgs, rec.Metadata, cfg.runID)
+	}
+	return msgs, nil
+}
+
+// context header names (extended.headers.enabled).
+const (
+	headerContextLogicalName = "__debezium.context.connectorLogicalName"
+	headerContextTaskID      = "__debezium.context.taskId"
+	headerContextName        = "__debezium.context.connectorName"
+	headerContextRunID       = "__debezium.context.runId"
+)
+
+// addContextHeaders appends the four __debezium.context.* headers to every
+// message of a table event, after any key header, in Debezium's order (the
+// 3.7.0 capture: connectorLogicalName, taskId, connectorName, runId). The
+// logical name is the topic prefix (source.name), the connector name the
+// connector type (source.connector), the task id is 0 (one task), and the run
+// id identifies this processor run (volatile, D1). Values are plain UTF-8
+// text, as the default SimpleHeaderConverter writes strings. A logical message
+// event carries none.
+func addContextHeaders(msgs []message, md opencdc.Metadata, runID string) {
+	vals := [][2]string{
+		{headerContextLogicalName, md[metaSourcePfx+srcName]},
+		{headerContextTaskID, "0"},
+		{headerContextName, md[metaSourcePfx+srcConnector]},
+		{headerContextRunID, runID},
+	}
+	for i := range msgs {
+		for _, kv := range vals {
+			msgs[i].Headers = append(msgs[i].Headers, planHeader{Key: kv[0], Value: b64(kv[1])})
+		}
+	}
+}
+
+func expandPlanMessages(ctx context.Context, rec opencdc.Record, d *descriptor, cfg encodeConfig, now func() time.Time) ([]message, error) {
 	op := rec.Metadata[metaOp]
 	// Refuse an operation this encoder does not encode before reading anything
 	// else, so the code is the same whatever else the record carries.
 	switch op {
-	case "c", "r", "u", "d":
+	case "c", "r", "u", "d", "m":
 	default:
 		// Invariant 3: a record this encoder cannot encode fails; it is never
 		// dropped and never encoded as another operation.
@@ -79,24 +121,33 @@ func expandPlan(rec opencdc.Record, d *descriptor, cfg encodeConfig, now time.Ti
 	// The descriptor's Decimal defaults are rendered for decimal.format once
 	// per record, so every schema written below is the one the converter would
 	// have produced.
-	d, err := d.forDecimalFormat(cfg.DecimalFormat)
-	if err != nil {
-		return nil, err
+	var err error
+	if d != nil {
+		if d, err = d.forDecimalFormat(cfg.DecimalFormat); err != nil {
+			return nil, err
+		}
 	}
-	keySchema := d.Key
-	src, err := sourcePayload(rec.Metadata)
+	pc := &planCtx{ctx: ctx, cfg: cfg, topic: topic, descText: rec.Metadata[metaDescriptor], now: now}
+	var keySchema *schema
+	if d != nil {
+		keySchema = d.Key
+	}
+	src, err := sourcePayload(rec.Metadata, op == "m")
 	if err != nil {
 		return nil, err
 	}
 	tx := transactionPayload(rec.Metadata)
 
 	switch op {
+	case "m":
+		return messagePlan(pc, rec, src, tx)
+
 	case "c", "r":
-		key, err := serializeKey(keySchema, rec.Key, cfg)
+		key, err := serializeKey(pc, keySchema, rec.Key)
 		if err != nil {
 			return nil, err
 		}
-		val, err := serializeValue(nil, rec.Payload.After, d, cfg, src, tx, op, now)
+		val, err := serializeValue(pc, nil, rec.Payload.After, d, src, tx, op)
 		if err != nil {
 			return nil, err
 		}
@@ -104,24 +155,24 @@ func expandPlan(rec opencdc.Record, d *descriptor, cfg encodeConfig, now time.Ti
 
 	case "u":
 		if rec.Metadata[metaOldKey] == "" {
-			key, err := serializeKey(keySchema, rec.Key, cfg)
+			key, err := serializeKey(pc, keySchema, rec.Key)
 			if err != nil {
 				return nil, err
 			}
-			val, err := serializeValue(rec.Payload.Before, rec.Payload.After, d, cfg, src, tx, "u", now)
+			val, err := serializeValue(pc, rec.Payload.Before, rec.Payload.After, d, src, tx, "u")
 			if err != nil {
 				return nil, err
 			}
 			return []message{{Topic: topic, Key: key, Value: val}}, nil
 		}
-		return pkChangePlan(rec, keySchema, d, cfg, src, tx, topic, now)
+		return pkChangePlan(pc, rec, keySchema, d, src, tx)
 
 	case "d":
-		key, err := serializeKey(keySchema, rec.Key, cfg)
+		key, err := serializeKey(pc, keySchema, rec.Key)
 		if err != nil {
 			return nil, err
 		}
-		delVal, err := serializeValue(rec.Payload.Before, nil, d, cfg, src, tx, "d", now)
+		delVal, err := serializeValue(pc, rec.Payload.Before, nil, d, src, tx, "d")
 		if err != nil {
 			return nil, err
 		}
@@ -139,7 +190,8 @@ func expandPlan(rec opencdc.Record, d *descriptor, cfg encodeConfig, now time.Ti
 // pkChangePlan builds the three messages of a primary-key change: a delete
 // and a tombstone for the old key, then a create for the new key (design:
 // RelationalChangeRecordEmitter.emitUpdateAsPrimaryKeyChangeRecord).
-func pkChangePlan(rec opencdc.Record, keySchema *schema, d *descriptor, cfg encodeConfig, src, tx map[string]any, topic string, now time.Time) ([]message, error) {
+func pkChangePlan(pc *planCtx, rec opencdc.Record, keySchema *schema, d *descriptor, src, tx map[string]any) ([]message, error) {
+	topic := pc.topic
 	oldKeyText := rec.Metadata[metaOldKey]
 	oldKey, err := parseOldKey(oldKeyText)
 	if err != nil {
@@ -152,11 +204,11 @@ func pkChangePlan(rec opencdc.Record, keySchema *schema, d *descriptor, cfg enco
 		return nil, err
 	}
 
-	oldKeyBytes, err := serializeKeyMap(keySchema, oldKey, cfg)
+	oldKeyBytes, err := serializeKeyMap(pc, keySchema, oldKey)
 	if err != nil {
 		return nil, err
 	}
-	newKeyBytes, err := serializeKeyMap(keySchema, newKey, cfg)
+	newKeyBytes, err := serializeKeyMap(pc, keySchema, newKey)
 	if err != nil {
 		return nil, err
 	}
@@ -169,14 +221,14 @@ func pkChangePlan(rec opencdc.Record, keySchema *schema, d *descriptor, cfg enco
 		return nil, err
 	}
 
-	delVal, err := serializeValue(rec.Payload.Before, nil, d, cfg, src, tx, "d", now)
+	delVal, err := serializeValue(pc, rec.Payload.Before, nil, d, src, tx, "d")
 	if err != nil {
 		return nil, err
 	}
 	// Debezium counts the create as the next event of the transaction: in the
 	// goldens the delete carries total_order and data_collection_order n and
 	// the create n+1. The record carries the delete's counters.
-	createVal, err := serializeValue(nil, rec.Payload.After, d, cfg, src, nextEventTx(tx), "c", now)
+	createVal, err := serializeValue(pc, nil, rec.Payload.After, d, src, nextEventTx(tx), "c")
 	if err != nil {
 		return nil, err
 	}
@@ -189,10 +241,23 @@ func pkChangePlan(rec opencdc.Record, keySchema *schema, d *descriptor, cfg enco
 }
 
 // unsupportedOp is the refusal for a debezium.op the encoder does not encode.
+// Each refusal names the feature it is about: a truncate is not a logical
+// message, and an unknown operation is neither.
 func unsupportedOp(op string) error {
-	return newCoded(CodeOperationUnsupported,
-		fmt.Sprintf("debezium.op %q is not supported by this encoder", op),
-		"This revision encodes create, read, update and delete events. Truncate (t) and logical decoding messages (m) are not encoded yet; do not route them to this processor.")
+	switch op {
+	case "t":
+		return newCoded(CodeOperationUnsupported,
+			`debezium.op "t" (truncate) is not supported by this encoder`,
+			"Truncate events are not encoded: Debezium skips them by default (skipped.operations=t) and no capture verifies the event. Keep skipped.operations at t on the source, or do not route truncate records to this processor.")
+	case "":
+		return newCoded(CodeOperationUnsupported,
+			"record has no debezium.op metadata",
+			"Run this processor only on records produced by the Postgres source in debezium mode.")
+	default:
+		return newCoded(CodeOperationUnsupported,
+			fmt.Sprintf("debezium.op %q is not a Debezium operation this encoder knows", op),
+			"This encoder handles c, r, u, d and m. Run it only on records produced by the Postgres source in debezium mode.")
+	}
 }
 
 // nextEventTx returns the transaction block of the event after the one tx
@@ -240,18 +305,22 @@ func parseOldKey(text string) (map[string]any, error) {
 
 // serializeKey serializes the record key with the key converter and returns
 // its base64, or nil for an absent key.
-func serializeKey(keySchema *schema, key opencdc.Data, cfg encodeConfig) (*string, error) {
+func serializeKey(pc *planCtx, keySchema *schema, key opencdc.Data) (*string, error) {
 	m, err := recordKey(key)
 	if err != nil {
 		return nil, err
 	}
-	return serializeKeyMap(keySchema, m, cfg)
+	return serializeKeyMap(pc, keySchema, m)
 }
 
 // serializeKeyMap serializes a key map with the key schema and converter.
-func serializeKeyMap(keySchema *schema, key map[string]any, cfg encodeConfig) (*string, error) {
+func serializeKeyMap(pc *planCtx, keySchema *schema, key map[string]any) (*string, error) {
 	if keySchema == nil || key == nil {
 		return nil, nil // absent
+	}
+	cfg := pc.cfg
+	if cfg.KeyConverter == converterAvro {
+		return pc.avroKey(keySchema, key)
 	}
 	var b bytes.Buffer
 	if cfg.KeySchemasEnable {
@@ -270,7 +339,12 @@ func serializeKeyMap(keySchema *schema, key map[string]any, cfg encodeConfig) (*
 
 // serializeValue writes the envelope value (before/after are per-message row
 // values, nil = null) with the value converter, and returns its base64.
-func serializeValue(before, after any, d *descriptor, cfg encodeConfig, src, tx map[string]any, op string, now time.Time) (*string, error) {
+func serializeValue(pc *planCtx, before, after any, d *descriptor, src, tx map[string]any, op string) (*string, error) {
+	cfg := pc.cfg
+	now := pc.now()
+	if cfg.ValueConverter == converterAvro {
+		return pc.avroValue(d, before, after, src, tx, op, now)
+	}
 	env := envelopeSchema(d.Value, cfg.Compat)
 	srcSchema := sourceSchema(cfg.Compat)
 
@@ -313,4 +387,16 @@ func encodeFrame(msgs []message) ([]byte, error) {
 func b64(s string) *string {
 	out := base64.StdEncoding.EncodeToString([]byte(s))
 	return &out
+}
+
+// planCtx carries what serializing one record's messages needs besides the
+// record itself.
+type planCtx struct {
+	ctx      context.Context
+	cfg      encodeConfig
+	topic    string
+	descText string
+	// now is read once per serialized value message: Debezium stamps each
+	// message with its own clock read (D1: volatile).
+	now func() time.Time
 }

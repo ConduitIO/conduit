@@ -45,12 +45,12 @@ const (
 type encodeConfig struct {
 	// KeyConverter selects the key converter ("json" or "avro").
 	//
-	// The Debezium-compatible output design (#3033) makes "avro" the default;
-	// this revision implements the JsonConverter first and defaults to "json"
-	// until the Confluent AvroConverter port lands.
-	KeyConverter string `json:"key.converter" default:"json" validate:"inclusion=json|avro"`
+	// "avro" is the Confluent AvroConverter against a Confluent Schema Registry
+	// (the engine's --schema-registry.type must be confluent) and is the
+	// default, as in the design.
+	KeyConverter string `json:"key.converter" default:"avro" validate:"inclusion=json|avro"`
 	// ValueConverter selects the value converter ("json" or "avro").
-	ValueConverter string `json:"value.converter" default:"json" validate:"inclusion=json|avro"`
+	ValueConverter string `json:"value.converter" default:"avro" validate:"inclusion=json|avro"`
 	// KeySchemasEnable mirrors key.converter.schemas.enable: when true the
 	// JsonConverter includes the schema next to the key payload.
 	KeySchemasEnable bool `json:"key.json.schemas.enable" default:"true"`
@@ -65,15 +65,56 @@ type encodeConfig struct {
 	TombstonesOnDelete bool `json:"tombstones.on.delete" default:"true"`
 	// Compat selects the Debezium source-schema shape (the snapshot enum's
 	// allowed list, the source schema .version, and the origin/origin_lsn
-	// fields). It must match the source's debezium.compat.
-	Compat string `json:"debezium.compat" default:"3.5" validate:"inclusion=2.6|3.5"`
-	// ExtendedHeaders mirrors extended.headers.enabled: the
-	// __debezium.context.* headers on every message. They are not produced
-	// yet, so true is refused at configure time with
-	// debezium.extended_headers_unsupported instead of being ignored. Debezium
-	// 3.3 and later turn it on by default, so a migrated pipeline must set it
-	// to false explicitly or wait for the headers (issue #3384).
+	// fields). It must match the source's debezium.compat. Only "2.6" and "3.5"
+	// are supported, and the value is checked in Configure (not by an inclusion
+	// tag) so a refusal carries the code debezium.config_invalid and a reason.
+	Compat string `json:"debezium.compat" default:"3.5"`
+	// ExtendedHeaders mirrors extended.headers.enabled: the four
+	// __debezium.context.* headers on every table message. Debezium 3.3 and
+	// later turn it on by default, so the migration tooling sets it explicitly
+	// from the connector config (true for 3.3 and later); a hand-written
+	// pipeline gets the design's default, false (issue #3384).
 	ExtendedHeaders bool `json:"debezium.extended.headers.enabled" default:"false"`
+	// HeaderConverter mirrors header.converter, which serializes the
+	// __debezium.newkey / __debezium.oldkey and context header values. Only
+	// SimpleHeaderConverter, the default, is verified against real Debezium;
+	// StringConverter and JsonConverter would produce other bytes and are
+	// rejected instead of guessed.
+	HeaderConverter string `json:"header.converter" default:"SimpleHeaderConverter" validate:"inclusion=SimpleHeaderConverter"`
+
+	// KeySubjectStrategy and ValueSubjectStrategy mirror key.subject.name.strategy
+	// and value.subject.name.strategy (Avro only).
+	KeySubjectStrategy string `json:"schema.subject.name.strategy.key" default:"TopicNameStrategy" validate:"inclusion=TopicNameStrategy|RecordNameStrategy|TopicRecordNameStrategy"`
+	// ValueSubjectStrategy is the value counterpart of KeySubjectStrategy.
+	ValueSubjectStrategy string `json:"schema.subject.name.strategy.value" default:"TopicNameStrategy" validate:"inclusion=TopicNameStrategy|RecordNameStrategy|TopicRecordNameStrategy"`
+	// AutoRegister mirrors auto.register.schemas. false is supported only
+	// together with schema.use.latest: the registry client has no lookup of an
+	// existing schema by its text.
+	AutoRegister bool `json:"schema.auto.register" default:"true"`
+	// UseLatest mirrors use.latest.version: instead of registering, the
+	// subject's latest registered schema is looked up and its ID used. The
+	// latest schema must equal the one Debezium would register for the record;
+	// a different one fails the record with debezium.latest_schema_mismatch
+	// (converting the data to an arbitrary registered schema is not
+	// supported).
+	UseLatest bool `json:"schema.use.latest" default:"false"`
+	// LatestCacheTTLSeconds mirrors latest.cache.ttl.sec: how long a looked-up
+	// latest schema is kept. -1 (the default) never refreshes, 0 asks the
+	// registry for every record.
+	LatestCacheTTLSeconds int `json:"schema.latest.cache.ttl.sec" default:"-1"`
+	// AvroConnectMetaData mirrors connect.meta.data. Only true is supported.
+	AvroConnectMetaData bool `json:"avro.connect.meta.data" default:"true"`
+	// AvroEnhancedSchemaSupport mirrors enhanced.avro.schema.support. Only
+	// false is supported.
+	AvroEnhancedSchemaSupport bool `json:"avro.enhanced.schema.support" default:"false"`
+	// AvroScrubInvalidNames mirrors scrub.invalid.names. Only false is
+	// supported: an invalid name fails with debezium.invalid_name.
+	AvroScrubInvalidNames bool `json:"avro.scrub.invalid.names" default:"false"`
+
+	// avro is the Avro serializer, set by Configure when a converter is avro.
+	avro *avroSerializer
+	// runID identifies this processor run in the context headers.
+	runID string
 }
 
 func parseConfig(ctx context.Context, c config.Config) (encodeConfig, error) {

@@ -36,6 +36,7 @@ package enginefatal
 import (
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
+	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/debezium/dbzcodes"
 	"github.com/conduitio/conduit/pkg/processor/panicguard"
 )
 
@@ -67,6 +68,27 @@ var fatalCodes = []conduiterr.Code{
 	// default DLQ degrades the pipeline on both engines instead of looping it in
 	// Recovering with a fresh guest that hangs again (#2998).
 	panicguard.CodeProcessorTimeout,
+
+	// The deterministic debezium.encode record errors (#3032 design, drift check
+	// 2026-12-03). The argument, as this list demands it: each of these is
+	// raised from the record itself and the encoder's own configuration (a
+	// descriptor, a value, an operation, a name derived from a topic), never
+	// from a remote system. The same record fails identically on every attempt,
+	// so a restart can only read it again: with the DLQ halting (window 1,
+	// threshold 0, which the pipeline-start hook requires for debezium.encode)
+	// and without this entry the pipeline would loop in Recovering. They are
+	// not "usually" deterministic: debezium.registry_unavailable,
+	// debezium.latest_schema_mismatch (an operator can register the schema the
+	// source now produces) and debezium.registry_not_confluent (a configure-time
+	// refusal) are deliberately absent because their cause is external or fixable
+	// without touching the record.
+	dbzcodes.DescriptorMissing,
+	dbzcodes.RecordSchemaMismatch,
+	dbzcodes.ValueOutOfRange,
+	dbzcodes.UnsupportedType,
+	dbzcodes.OldKeyUnavailable,
+	dbzcodes.InvalidName,
+	dbzcodes.OperationUnsupported,
 }
 
 // Codes returns a copy of the list, for tests and documentation.

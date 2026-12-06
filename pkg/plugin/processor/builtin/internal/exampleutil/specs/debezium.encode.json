@@ -2,26 +2,50 @@
   "specification": {
     "name": "debezium.encode",
     "summary": "Encodes a Debezium-mode Postgres CDC record into the Debezium envelope and message plan.",
-    "description": "Turns one record from the Postgres source's Debezium mode (debezium.enabled=true)\ninto the messages Debezium would have produced: the before/after envelope, the source block, the\noperation and tombstone semantics. A delete expands into a delete event plus a tombstone, and a\nprimary-key change expands into delete, tombstone and create.\n\nThe result is a message plan in Payload.After (kafka.messages.version=1) that the Kafka destination\nwrites as one acknowledged unit. Run this processor last, directly before the Kafka destination.",
+    "description": "Turns one record from the Postgres source's Debezium mode (debezium.enabled=true)\ninto the messages Debezium would have produced: the before/after envelope, the source block, the\noperation and tombstone semantics. A delete expands into a delete event plus a tombstone, and a\nprimary-key change expands into delete, tombstone and create.\n\nThe result is a message plan in Payload.After (kafka.messages.version=1) that the Kafka destination\nwrites as one acknowledged unit. Keys and values are serialized with the Confluent Avro converter (the default,\nwhich needs a Confluent Schema Registry) or the JsonConverter. Run this processor last, directly before the Kafka destination.",
     "version": "v0.1.0",
     "author": "ConduitIO",
     "parameters": {
+      "avro.connect.meta.data": {
+        "default": "true",
+        "description": "AvroConnectMetaData mirrors connect.meta.data. Only true is supported.",
+        "type": "bool",
+        "validations": []
+      },
+      "avro.enhanced.schema.support": {
+        "default": "false",
+        "description": "AvroEnhancedSchemaSupport mirrors enhanced.avro.schema.support. Only\nfalse is supported.",
+        "type": "bool",
+        "validations": []
+      },
+      "avro.scrub.invalid.names": {
+        "default": "false",
+        "description": "AvroScrubInvalidNames mirrors scrub.invalid.names. Only false is\nsupported: an invalid name fails with debezium.invalid_name.",
+        "type": "bool",
+        "validations": []
+      },
       "debezium.compat": {
         "default": "3.5",
-        "description": "Compat selects the Debezium source-schema shape (the snapshot enum's\nallowed list, the source schema .version, and the origin/origin_lsn\nfields). It must match the source's debezium.compat.",
+        "description": "Compat selects the Debezium source-schema shape (the snapshot enum's\nallowed list, the source schema .version, and the origin/origin_lsn\nfields). It must match the source's debezium.compat. Only \"2.6\" and \"3.5\"\nare supported, and the value is checked in Configure (not by an inclusion\ntag) so a refusal carries the code debezium.config_invalid and a reason.",
+        "type": "string",
+        "validations": []
+      },
+      "debezium.extended.headers.enabled": {
+        "default": "false",
+        "description": "ExtendedHeaders mirrors extended.headers.enabled: the four\n__debezium.context.* headers on every table message. Debezium 3.3 and\nlater turn it on by default, so the migration tooling sets it explicitly\nfrom the connector config (true for 3.3 and later); a hand-written\npipeline gets the design's default, false (issue #3384).",
+        "type": "bool",
+        "validations": []
+      },
+      "header.converter": {
+        "default": "SimpleHeaderConverter",
+        "description": "HeaderConverter mirrors header.converter, which serializes the\n__debezium.newkey / __debezium.oldkey and context header values. Only\nSimpleHeaderConverter, the default, is verified against real Debezium;\nStringConverter and JsonConverter would produce other bytes and are\nrejected instead of guessed.",
         "type": "string",
         "validations": [
           {
             "type": "inclusion",
-            "value": "2.6,3.5"
+            "value": "SimpleHeaderConverter"
           }
         ]
-      },
-      "debezium.extended.headers.enabled": {
-        "default": "false",
-        "description": "ExtendedHeaders mirrors extended.headers.enabled: the\n__debezium.context.* headers on every message. They are not produced\nyet, so true is refused at configure time with\ndebezium.extended_headers_unsupported instead of being ignored. Debezium\n3.3 and later turn it on by default, so a migrated pipeline must set it\nto false explicitly or wait for the headers (issue #3384).",
-        "type": "bool",
-        "validations": []
       },
       "json.decimal.format": {
         "default": "BASE64",
@@ -35,8 +59,8 @@
         ]
       },
       "key.converter": {
-        "default": "json",
-        "description": "KeyConverter selects the key converter (\"json\" or \"avro\").\n\nThe Debezium-compatible output design (#3033) makes \"avro\" the default;\nthis revision implements the JsonConverter first and defaults to \"json\"\nuntil the Confluent AvroConverter port lands.",
+        "default": "avro",
+        "description": "KeyConverter selects the key converter (\"json\" or \"avro\").\n\n\"avro\" is the Confluent AvroConverter against a Confluent Schema Registry\n(the engine's --schema-registry.type must be confluent) and is the\ndefault, as in the design.",
         "type": "string",
         "validations": [
           {
@@ -48,6 +72,46 @@
       "key.json.schemas.enable": {
         "default": "true",
         "description": "KeySchemasEnable mirrors key.converter.schemas.enable: when true the\nJsonConverter includes the schema next to the key payload.",
+        "type": "bool",
+        "validations": []
+      },
+      "schema.auto.register": {
+        "default": "true",
+        "description": "AutoRegister mirrors auto.register.schemas. false is supported only\ntogether with schema.use.latest: the registry client has no lookup of an\nexisting schema by its text.",
+        "type": "bool",
+        "validations": []
+      },
+      "schema.latest.cache.ttl.sec": {
+        "default": "-1",
+        "description": "LatestCacheTTLSeconds mirrors latest.cache.ttl.sec: how long a looked-up\nlatest schema is kept. -1 (the default) never refreshes, 0 asks the\nregistry for every record.",
+        "type": "int",
+        "validations": []
+      },
+      "schema.subject.name.strategy.key": {
+        "default": "TopicNameStrategy",
+        "description": "KeySubjectStrategy and ValueSubjectStrategy mirror key.subject.name.strategy\nand value.subject.name.strategy (Avro only).",
+        "type": "string",
+        "validations": [
+          {
+            "type": "inclusion",
+            "value": "TopicNameStrategy,RecordNameStrategy,TopicRecordNameStrategy"
+          }
+        ]
+      },
+      "schema.subject.name.strategy.value": {
+        "default": "TopicNameStrategy",
+        "description": "ValueSubjectStrategy is the value counterpart of KeySubjectStrategy.",
+        "type": "string",
+        "validations": [
+          {
+            "type": "inclusion",
+            "value": "TopicNameStrategy,RecordNameStrategy,TopicRecordNameStrategy"
+          }
+        ]
+      },
+      "schema.use.latest": {
+        "default": "false",
+        "description": "UseLatest mirrors use.latest.version: instead of registering, the\nsubject's latest registered schema is looked up and its ID used. The\nlatest schema must equal the one Debezium would register for the record;\na different one fails the record with debezium.latest_schema_mismatch\n(converting the data to an arbitrary registered schema is not\nsupported).",
         "type": "bool",
         "validations": []
       },
@@ -104,7 +168,7 @@
         "validations": []
       },
       "value.converter": {
-        "default": "json",
+        "default": "avro",
         "description": "ValueConverter selects the value converter (\"json\" or \"avro\").",
         "type": "string",
         "validations": [
@@ -127,11 +191,20 @@
       "summary": "Encode a delete as a delete event and a tombstone",
       "description": "A delete expands into two messages, as with Debezium's default `tombstones.on.delete=true`: the delete event and a tombstone with the same key and a null value (`\"value\": null` in the plan).",
       "config": {
+        "avro.connect.meta.data": "true",
+        "avro.enhanced.schema.support": "false",
+        "avro.scrub.invalid.names": "false",
         "debezium.compat": "3.5",
         "debezium.extended.headers.enabled": "false",
+        "header.converter": "SimpleHeaderConverter",
         "json.decimal.format": "BASE64",
         "key.converter": "json",
         "key.json.schemas.enable": "false",
+        "schema.auto.register": "true",
+        "schema.latest.cache.ttl.sec": "-1",
+        "schema.subject.name.strategy.key": "TopicNameStrategy",
+        "schema.subject.name.strategy.value": "TopicNameStrategy",
+        "schema.use.latest": "false",
         "tombstones.on.delete": "true",
         "value.converter": "json",
         "value.json.schemas.enable": "false"
@@ -203,11 +276,20 @@
       "summary": "Encode an insert as a Debezium create event",
       "description": "In this example the processor turns one record from the Postgres source's Debezium mode into the message Debezium would have written for the insert: the key and the `before`/`after` envelope, serialized with the JsonConverter (`schemas.enable` true). The messages are written as a plan into `.Payload.After`, marked with `kafka.messages.version`, for the Kafka destination. Base64 values are the message bytes.",
       "config": {
+        "avro.connect.meta.data": "true",
+        "avro.enhanced.schema.support": "false",
+        "avro.scrub.invalid.names": "false",
         "debezium.compat": "3.5",
         "debezium.extended.headers.enabled": "false",
+        "header.converter": "SimpleHeaderConverter",
         "json.decimal.format": "BASE64",
         "key.converter": "json",
         "key.json.schemas.enable": "false",
+        "schema.auto.register": "true",
+        "schema.latest.cache.ttl.sec": "-1",
+        "schema.subject.name.strategy.key": "TopicNameStrategy",
+        "schema.subject.name.strategy.value": "TopicNameStrategy",
+        "schema.use.latest": "false",
         "tombstones.on.delete": "true",
         "value.converter": "json",
         "value.json.schemas.enable": "false"

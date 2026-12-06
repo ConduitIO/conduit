@@ -396,6 +396,12 @@ func (s *Service) startRun(ctx context.Context, pipelineID string, predecessor *
 		}
 	}()
 
+	// Refuse a pipeline whose stored configuration breaks a start rule before
+	// anything is built or opened (package startcheck).
+	if err := s.checkStart(ctx, pl, predecessor != nil); err != nil {
+		return err
+	}
+
 	s.logger.Debug(ctx).Str(log.PipelineIDField, pl.ID).Msg("starting pipeline")
 	s.logger.Trace(ctx).Str(log.PipelineIDField, pl.ID).Msg("building nodes")
 
