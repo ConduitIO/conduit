@@ -477,6 +477,7 @@ func NewRuntime(cfg Config, opts ...RuntimeOption) (*Runtime, error) {
 		logger, db,
 		connector.DefaultPersisterDelayThreshold,
 		connector.DefaultPersisterBundleCountThreshold,
+		connector.WithPersisterStoreType(cfg.DB.Type),
 	)
 
 	r := &Runtime{
