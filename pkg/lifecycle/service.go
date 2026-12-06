@@ -743,7 +743,17 @@ func (s *Service) StopAll(ctx context.Context, reason error) {
 		// or none for a new pipeline). It read the shutdown flag before it
 		// was set, so it will not stop itself; skipping it here by status
 		// would leave it running past Wait.
-		if rp.t == nil || !rp.t.Alive() {
+		if rp.t == nil {
+			continue
+		}
+		if !rp.t.Alive() {
+			// Invariant 7 (#2994): a run whose tomb is already dead is still
+			// registered while it waits out a recovery backoff or finishes its
+			// cleanup, and it ends with the error it failed with. Nothing
+			// below stops it, so remember it here: if it deregisters before
+			// Wait takes its snapshot, this is the only record of that error.
+			// guard: shutdown-remembers-dead-run tests=^TestServiceLifecycle_Wait_ReportsRunStoppedDuringBackoff$
+			s.runs.noteStopped(rp.t)
 			continue
 		}
 		alreadyStopping := rp.stop.requested()

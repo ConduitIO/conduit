@@ -125,6 +125,7 @@ lifecycle-poc-dlq-drops-record-content
 lifecycle-poc-dlq-released-on-open-rollback
 lifecycle-poc-shutdown-force-armed-before-graceful-stop
 lifecycle-poc-shutdown-joins-graceful-stop
+lifecycle-poc-shutdown-remembers-stopped-run
 lifecycle-poc-waitpipeline-chain
 lifecycle-poc-waitpipeline-last
 lifecycle-reconfigure-refused-runnable-torn-down
@@ -208,6 +209,7 @@ runtime-sqlite-durable-by-default
 runtime-store-durable-by-default
 shutdown-budget-classic-stopall-bounded
 shutdown-budget-shared-v2
+shutdown-remembers-dead-run
 shutdown-remembers-stopped-run
 source-ack-backlog-bound
 source-ack-backlog-byte-bound

@@ -740,6 +740,15 @@ func (s *Service) StopAll(ctx context.Context, force bool) error {
 
 	var errs []error
 	for _, rp := range s.runningPipelines.All() {
+		// Invariant 7 (#2994): remember the run before the liveness check
+		// below. A run whose tomb is already dead is still registered while it
+		// waits out a recovery backoff or finishes its cleanup, and it ends
+		// with the error it failed with; if it deregisters before Wait takes
+		// its snapshot, this is the only record of that error.
+		// guard: lifecycle-poc-shutdown-remembers-stopped-run tests=^TestServiceLifecycle_Wait_ReportsRunEndedBeforeSnapshot$
+		if rp.t != nil {
+			s.runs.noteStopped(rp.pipeline.ID, rp.t)
+		}
 		// Invariant 7 (#2912 B1): stop every run that is still alive, whatever
 		// its status says. A run is published before it announces
 		// StatusRunning, so for a moment its entry carries the previous run's
@@ -762,6 +771,14 @@ func (s *Service) stopRunnablePipeline(ctx context.Context, rp *runnablePipeline
 // stopRunnablePipelineMarked is stopRunnablePipeline for a caller that has
 // already recorded the stop request (mark), or nil to record it here.
 func (s *Service) stopRunnablePipelineMarked(ctx context.Context, rp *runnablePipeline, force, system bool, mark *stopMark) error {
+	// Invariant 7 (#2994): remember every run a shutdown stopped, so Wait
+	// reports its terminal error even when the run finished and deregistered
+	// before Wait took its snapshot of runningPipelines. Without it Shutdown
+	// reports a clean drain for a run that stopped with an error. No record or
+	// position is involved.
+	if system && rp.t != nil {
+		s.runs.noteStopped(rp.pipeline.ID, rp.t)
+	}
 	switch force {
 	case false:
 		s.logger.Info(ctx).
@@ -1004,6 +1021,7 @@ func (s *Service) Wait(timeout time.Duration) error {
 // the pipelines failed to stop gracefully.
 func (s *Service) waitInternal() error {
 	var errs []error
+	seen := make(map[*tomb.Tomb]struct{})
 
 	// copy pipelines to keep the map unlocked while we iterate it
 	pipelines := s.runningPipelines.Copy()
@@ -1012,6 +1030,7 @@ func (s *Service) waitInternal() error {
 		if rp.t == nil {
 			continue
 		}
+		seen[rp.t] = struct{}{}
 		err := rp.t.Wait()
 		if err != nil {
 			errs = append(errs, cerrors.Errorf("pipeline %s: %w", rp.pipeline.ID, err))
@@ -1024,6 +1043,18 @@ func (s *Service) waitInternal() error {
 	// persister and closes the database right after Wait, so wait until no
 	// run is live at all.
 	s.runs.wait()
+
+	// Runs the shutdown stopped that were no longer registered when the
+	// snapshot was taken (#2994). Each run is reported once. Every tomb is
+	// dead here, so Wait returns at once.
+	for _, r := range s.runs.stoppedByShutdown() {
+		if _, ok := seen[r.t]; ok {
+			continue
+		}
+		if err := r.t.Wait(); err != nil {
+			errs = append(errs, cerrors.Errorf("pipeline %s: %w", r.pipelineID, err))
+		}
+	}
 
 	return cerrors.Join(errs...)
 }
