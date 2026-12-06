@@ -16,8 +16,10 @@ package provisioning
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/pipeline"
 	"github.com/conduitio/conduit/pkg/provisioning/config"
 )
@@ -63,6 +65,9 @@ func (s *Service) ImportAPI(ctx context.Context, desired config.Pipeline, startA
 	if err := s.preflightPositionDrop(ctx, desired); err != nil {
 		return err
 	}
+	if s.afterPreflight != nil {
+		s.afterPreflight()
+	}
 
 	wasRunning, err := s.isRunning(ctx, desired.ID)
 	if err != nil {
@@ -98,7 +103,22 @@ func (s *Service) ImportAPI(ctx context.Context, desired config.Pipeline, startA
 	defer unlockMark() // idempotent; released explicitly below, before Start
 
 	if err := s.transactionalImportAs(ctx, desired, pipeline.ProvisionTypeAPI, s.apiPositionGuard); err != nil {
-		return err // the pipeline stays stopped; the transaction left the store as it was
+		// The transaction left the store as it was. A position refusal here
+		// means a position appeared after the preflight; the pipeline was
+		// stopped for this change, so it goes back to running on its old
+		// config. Fail closed: if it cannot be restarted the error says the
+		// pipeline is stopped, never silently.
+		if wasRunning && isPositionResetRefused(err) {
+			unlockMark()
+			if serr := s.startAfterApply(ctx, desired.ID); serr != nil {
+				ce := conduiterr.New(CodeRefusedPipelineNotRestarted, fmt.Sprintf(
+					"the change to pipeline %q was refused (%v) after the pipeline was stopped for it, and restarting it failed: %v",
+					desired.ID, err, serr))
+				ce.Suggestion = "nothing was changed and the stored position is intact: start the pipeline again"
+				return ce
+			}
+		}
+		return err
 	}
 	// Start is refused while the mark is held, so it is released first.
 	// guard: provisioning-importapi-mark-released-before-start tests=^TestImportAPI_

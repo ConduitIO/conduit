@@ -90,7 +90,8 @@ const hiddenValue = "[hidden]"
 // (${file:...}, ${env:...}) is a pointer, not a secret, and is returned as it
 // was sent: Strimzi compares what it sent with what it reads and would
 // rewrite the connector on every reconcile otherwise. A plain secret value is
-// refused at create (kc.rest.literal_secret), so a record holds only
+// refused on create and on PUT (kc.rest.literal_secret; a stored value the
+// client sent back as [hidden] is kept as it is), so a record holds only
 // references under secret keys; this hides what the refusal does not catch.
 func (s *Server) visibleConfig(r *Record) map[string]string {
 	class := r.Config[keyConnectorClass]

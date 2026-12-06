@@ -376,13 +376,16 @@ func (s *Server) update(w http.ResponseWriter, r *http.Request, rec *Record, cfg
 	}
 	if rf := s.applyPipeline(ctx, tr, restoreState); rf != nil {
 		if rf.status == http.StatusConflict && isPositionRefusal(rf.err) {
-			// Record-ahead is safe here, so this restore may be best effort:
-			// the engine refused before it stopped or changed anything (the
-			// position check runs before the stop), so the pipeline and its
-			// position are intact. If this Put fails or we crash, the record
-			// is one generation ahead of the pipeline, which Reconcile
-			// re-applies at start and is refused again, with a log. Only the
-			// GET of the config is wrong in that window.
+			// Record-ahead is safe here, so this restore may be best effort.
+			// The engine refuses before it changes anything. Usually that is
+			// before it stops the pipeline; if a position appeared after its
+			// preflight it is after the stop, and the engine puts a running
+			// pipeline back (or answers provisioning.refused_pipeline_not_restarted,
+			// which is not this branch: the pipeline is then stopped). Either
+			// way the pipeline and its position are intact. If this Put
+			// fails or we crash, the record is one generation ahead of the
+			// pipeline: Reconcile re-applies at start and is refused again,
+			// with a log. Only the GET of the config is wrong in that window.
 			// A deterministic refusal, not a transient failure: nothing was
 			// changed, so the record goes back to what the pipeline carries
 			// and a GET of the config does not show a config that never ran.
@@ -433,6 +436,11 @@ func pipelineRefusal(err error) *refusal {
 	// and suggestion, not as an internal error.
 	if isPositionRefusal(err) {
 		return &refusal{status: http.StatusConflict, err: err}
+	}
+	// The change was refused after the pipeline was stopped for it and it
+	// could not be restarted: say so, the caller must start it.
+	if ce, ok := conduiterr.Get(err); ok && ce.Code.Reason() == provisioning.CodeRefusedPipelineNotRestarted.Reason() {
+		return &refusal{status: http.StatusServiceUnavailable, err: err}
 	}
 	return internalRefusal(err)
 }

@@ -311,20 +311,29 @@ func isPositionResetRefused(err error) bool {
 // resume where it stopped. Fail closed: where the position cannot be read the
 // delete is marked (markPositionDrops).
 func (s *Service) apiPositionGuard(ctx context.Context, oldConfig, newConfig config.Pipeline, actions []action) error {
+	// The backstop for a position that appeared after the preflight: the
+	// pipeline has been stopped by now, so a refusal here is followed by a
+	// restart in ImportAPI.
+	// guard: importapi-position-backstop tests=^TestImportAPI_PositionAppearsAfterPreflight$
+	if err := s.positionDropRefusal(ctx, oldConfig, newConfig, actions); err != nil {
+		return err
+	}
+	return nil
+}
+
+// positionDropRefusal returns CodePositionResetRefused when the actions would
+// delete a stored source position. It changes nothing.
+func (s *Service) positionDropRefusal(ctx context.Context, oldConfig, newConfig config.Pipeline, actions []action) error {
 	changes := make([]Change, 0, len(actions))
 	for _, a := range actions {
 		changes = append(changes, a.Describe())
 	}
 	s.markPositionDrops(ctx, oldConfig, changes)
 	d := Diff{PipelineID: newConfig.ID, Changes: changes}
-	// guard: importapi-position-reset-refused tests=^TestImportAPI_RefusesPositionDrop$
-	if err := d.CheckPositionReset(); err != nil {
-		return err
-	}
-	return nil
+	return d.CheckPositionReset()
 }
 
-// preflightPositionDrop is apiPositionGuard run read-only, before ImportAPI
+// preflightPositionDrop is the position check run read-only, before ImportAPI
 // stops anything. A running source counts as holding a position only through
 // its stored state, which is what apiPositionGuard reads too; a position that
 // appears between this check and the stop is caught by the guard in the import.
@@ -340,5 +349,5 @@ func (s *Service) preflightPositionDrop(ctx context.Context, desired config.Pipe
 		desired = aligned
 	}
 	actions := s.newActionsBuilder().Build(oldConfig, desired)
-	return s.apiPositionGuard(ctx, oldConfig, desired, actions)
+	return s.positionDropRefusal(ctx, oldConfig, desired, actions)
 }

@@ -263,3 +263,50 @@ func TestImportAPI_RefusedPositionDropLeavesPipelineRunning(t *testing.T) {
 	is.Equal(ce.Code.Reason(), CodePositionResetRefused.Reason())
 	is.Equal(ml.events, []string(nil)) // not stopped, not marked, not started
 }
+
+// A position that appears after the preflight (a running source persisting its
+// first ack) is caught by the check inside the import. The pipeline has been
+// stopped by then, so the refusal must put it back: no position is dropped,
+// the PUT is refused, and the pipeline is started again.
+func TestImportAPI_PositionAppearsAfterPreflight(t *testing.T) {
+	for _, restartFails := range []bool{false, true} {
+		name := "restarted"
+		if restartFails {
+			name = "restart fails"
+		}
+		t.Run(name, func(t *testing.T) {
+			is := is.New(t)
+			ctx := context.Background()
+			srv, pipSrv, connSrv, procSrv, ml := newMarkService(t)
+			old, desired := settingsUpdateFixture()
+			desired.Connectors[0].ID = "p1:conn:src2"
+
+			var appeared bool
+			srv.afterPreflight = func() { appeared = true }
+			connSrv.EXPECT().Get(gomock.Any(), "p1:conn:src").DoAndReturn(func(context.Context, string) (*connector.Instance, error) {
+				inst := &connector.Instance{ID: "p1:conn:src", Type: connector.TypeSource, PipelineID: "p1", Plugin: "builtin:postgres"}
+				if appeared {
+					inst.State = connector.SourceState{Position: opencdc.Position("10")}
+				}
+				return inst, nil
+			}).AnyTimes()
+			expectExport(pipSrv, connSrv, procSrv, old)
+			inst, _ := pipSrv.Get(ctx, "p1")
+			inst.SetStatus(pipeline.StatusRunning)
+			if restartFails {
+				srv.lifecycleService = &failingStart{ml}
+			}
+			err := srv.ImportAPI(ctx, desired, func(bool) bool { return true })
+			var ce *conduiterr.ConduitError
+			is.True(cerrors.As(err, &ce))
+			if restartFails {
+				is.Equal(ce.Code.Reason(), CodeRefusedPipelineNotRestarted.Reason())
+				return
+			}
+			is.Equal(ce.Code.Reason(), CodePositionResetRefused.Reason())
+			// stopped for the change, then put back; nothing deleted (the
+			// strict ConnectorService mock has no Delete expectation).
+			is.Equal(ml.events, []string{"stop", "mark", "unmark", "start"})
+		})
+	}
+}
