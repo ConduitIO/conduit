@@ -159,8 +159,8 @@ func TestProcessorOrchestrator_Delete_RollbackRestoresInstance(t *testing.T) {
 // fails with ErrDiscardedTxn and rollback.R.MustExecute panics.
 //
 // PipelineService is mocked here so this test isolates the processor rollback
-// at processors.go:264 (pipeline/connector RestoreProcessorIDs are tracked as
-// step 2 of #3370). Without processor.Service.Restore's transaction guard,
+// at processors.go:264 (the pipeline and connector processor lists are
+// covered end to end, on badger, by commit_failure_test.go, #3643). Without processor.Service.Restore's transaction guard,
 // this test panics inside deferred MustExecute.
 func TestProcessorOrchestrator_Delete_CommitFailureRollsBackProcessor(t *testing.T) {
 	is := is.New(t)
@@ -195,7 +195,7 @@ func TestProcessorOrchestrator_Delete_CommitFailureRollsBackProcessor(t *testing
 	expectMutation(t, lifecycleMock, plID, true)
 	plsMock.EXPECT().Get(gomock.Any(), plID).Return(pl, nil)
 	plsMock.EXPECT().RemoveProcessor(gomock.Any(), plID, proc.ID).Return(pl, nil)
-	plsMock.EXPECT().AddProcessor(gomock.Any(), plID, proc.ID).Return(pl, nil)
+	plsMock.EXPECT().RestoreProcessorIDs(gomock.Any(), plID, gomock.Any(), gomock.Any()).Return(nil)
 
 	wantErr := cerrors.New("commit refused: conflict")
 	db.failCommit(wantErr)

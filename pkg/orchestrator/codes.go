@@ -62,7 +62,25 @@ var (
 	// repoints a host or URL cannot also ask Conduit to send the stored
 	// credential there. The update must send real values.
 	CodeRedactedSettingWithOtherChanges = conduiterr.Register("orchestrator.redacted_setting_with_other_changes", codes.InvalidArgument)
+	// CodeCommitFailed is raised when the database refused the transaction that
+	// holds a pipeline, connector or processor change. The change was rolled
+	// back: the stored configuration and the in-memory state are both what they
+	// were before the request, so it is safe to retry.
+	CodeCommitFailed = conduiterr.Register("orchestrator.commit_failed", codes.Unavailable)
 )
+
+// commitFailedErr wraps the error a failed transaction commit returned with
+// CodeCommitFailed and a suggestion. The cause stays reachable through
+// errors.Is and errors.As.
+//
+// Invariant 5: the caller's rollback has restored memory to match the store,
+// which the failed commit left unchanged; the code tells the client nothing
+// was stored.
+func commitFailedErr(cause error) error {
+	e := conduiterr.Wrap(CodeCommitFailed, "could not commit the db transaction; the change was not saved", cause)
+	e.Suggestion = "nothing was changed; check the database (disk space, permissions, health) and retry the request"
+	return e
+}
 
 // pipelineRunningErr wraps pipeline.ErrPipelineRunning with the
 // pipeline.CodePipelineRunning code and a suggestion. msg is the

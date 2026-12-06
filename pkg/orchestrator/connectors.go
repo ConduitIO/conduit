@@ -97,20 +97,30 @@ func (c *ConnectorOrchestrator) Create(
 	if err != nil {
 		return nil, err
 	}
-	r.Append(func() error { return c.connectors.Delete(ctx, conn.ID, c.connectorPlugins) })
+	// Invariant 5 (#3643): the rollbacks of this transaction's writes only
+	// touch memory. txn.Commit discards the transaction even when it fails, so
+	// by the time they run a write issued through ctx is rejected (badger:
+	// ErrDiscardedTxn), the callback fails and rollback.R.MustExecute panics.
+	// Forget drops the instance from memory (the connector never started, so
+	// there is no deletion hook to run) and txn.Discard drops the staged record.
+	// guard: connector-create-rollback-forget tests=^TestConnectorOrchestrator_Create_CommitFailure
+	r.Append(func() error { return c.connectors.Forget(ctx, conn.ID) })
 
+	// Captured before AddConnector, which appends to this very slice.
+	prevConnectorIDs := slices.Clone(pl.ConnectorIDs)
+	prevUpdatedAt := pl.UpdatedAt
 	_, err = c.pipelines.AddConnector(ctx, pl.ID, conn.ID)
 	if err != nil {
 		return nil, cerrors.Errorf("couldn't add connector %v to pipeline %v: %w", conn.ID, pl.ID, err)
 	}
+	// guard: connector-create-rollback-pipeline-ids tests=^TestConnectorOrchestrator_Create_CommitFailure
 	r.Append(func() error {
-		_, err := c.pipelines.RemoveConnector(ctx, pl.ID, conn.ID)
-		return err
+		return c.pipelines.RestoreConnectorIDs(ctx, pl.ID, prevConnectorIDs, prevUpdatedAt)
 	})
 
 	err = txn.Commit()
 	if err != nil {
-		return nil, cerrors.Errorf("could not commit db transaction: %w", err)
+		return nil, commitFailedErr(err)
 	}
 
 	r.Skip()
@@ -197,7 +207,7 @@ func (c *ConnectorOrchestrator) Delete(ctx context.Context, id string) error {
 	})
 	err = txn.Commit()
 	if err != nil {
-		return cerrors.Errorf("could not commit db transaction: %w", err)
+		return commitFailedErr(err)
 	}
 	r.Skip()
 	return nil
@@ -265,18 +275,25 @@ func (c *ConnectorOrchestrator) Update(ctx context.Context, id string, plugin st
 		return nil, err
 	}
 
-	oldConfig := conn.Config
+	oldPlugin, oldConfig, oldUpdatedAt := conn.Plugin, conn.Config, conn.UpdatedAt
 	conn, err = c.connectors.Update(ctx, id, plugin, config)
 	if err != nil {
 		return nil, err
 	}
+	// Invariant 5 (#3643): roll back the instance in memory and let
+	// txn.Discard revert the store. txn.Commit discards the transaction even
+	// when it fails, so by the time this runs a write issued through ctx is
+	// rejected (badger: ErrDiscardedTxn). Calling Update here made the
+	// rollback callback fail and rollback.R.MustExecute panic on an ordinary
+	// update whose commit failed. RestoreConfig skips the store write inside a
+	// transaction and puts back the plugin, config and update time.
+	// guard: connector-update-rollback-restore-config tests=^TestConnectorOrchestrator_Update_CommitFailure
 	r.Append(func() error {
-		_, err = c.connectors.Update(ctx, id, conn.Plugin, oldConfig)
-		return err
+		return c.connectors.RestoreConfig(ctx, id, oldPlugin, oldConfig, oldUpdatedAt)
 	})
 	err = txn.Commit()
 	if err != nil {
-		return nil, cerrors.Errorf("could not commit db transaction: %w", err)
+		return nil, commitFailedErr(err)
 	}
 	r.Skip()
 	return conn, nil

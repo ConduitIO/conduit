@@ -252,7 +252,7 @@ func TestConnectorOrchestrator_Create_AddConnectorError(t *testing.T) {
 		Return(nil, wantErr)
 	// this is called in rollback
 	consMock.EXPECT().
-		Delete(gomock.AssignableToTypeOf(ctxType), conn.ID, connPluginMock).
+		Forget(gomock.AssignableToTypeOf(ctxType), conn.ID).
 		Return(nil)
 
 	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)

@@ -251,7 +251,7 @@ func TestProcessorOrchestrator_CreateOnPipeline_AddProcessorError(t *testing.T) 
 		Return(nil, wantErr)
 	// this is called in rollback
 	procsMock.EXPECT().
-		Delete(gomock.AssignableToTypeOf(ctxType), proc.ID).
+		Forget(gomock.AssignableToTypeOf(ctxType), proc.ID).
 		Return(nil)
 
 	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
@@ -291,9 +291,11 @@ func TestProcessorOrchestrator_CreateOnConnector_Success(t *testing.T) {
 		Condition: "{{ true }}",
 	}
 
+	// Once for the pipeline lookup, once to record the list the rollback restores.
 	consMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), conn.ID).
-		Return(conn, nil)
+		Return(conn, nil).
+		Times(2)
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), pl.ID).
 		Return(pl, nil)
@@ -856,9 +858,11 @@ func TestProcessorOrchestrator_DeleteOnConnector_Fail(t *testing.T) {
 	procsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), want.ID).
 		Return(want, nil)
+	// Once for the pipeline lookup, once to record the list the rollback restores.
 	consMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), conn.ID).
-		Return(conn, nil)
+		Return(conn, nil).
+		Times(2)
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), pl.ID).
 		Return(pl, nil)
