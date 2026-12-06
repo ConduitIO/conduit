@@ -1310,7 +1310,7 @@ func (s *Source) state() SourceState {
 
 func (s *Source) configure(ctx context.Context) error {
 	s.Instance.logger.Trace(ctx).Msg("configuring source connector plugin")
-	settings, err := s.Instance.resolveSettings(s.Instance.Config.Settings)
+	settings, err := s.Instance.pluginSettings(s.Instance.Config.Settings, useConfigure, nil)
 	if err != nil {
 		return cerrors.Errorf("could not resolve source connector settings: %w", err)
 	}
@@ -1356,7 +1356,7 @@ func (s *Source) triggerLifecycleEvent(ctx context.Context, oldConfig, newConfig
 	// Invariant (settings boundary): the plugin gets the same vetted, resolved
 	// settings it gets in Configure, never the raw stored text. A refusal here
 	// (for example a ${VAR} the operator has not allowed) fails the event.
-	oldConfig, err = s.Instance.resolveEventSettings(oldConfig)
+	oldConfig, err = s.Instance.pluginSettings(oldConfig, useEvent, nil)
 	if err != nil {
 		if newConfig == nil {
 			// "deleted": a setting that no longer resolves (a ${VAR} that left
@@ -1371,7 +1371,7 @@ func (s *Source) triggerLifecycleEvent(ctx context.Context, oldConfig, newConfig
 		}
 		return false, cerrors.Errorf("could not resolve the previous connector settings for the lifecycle event: %w", err)
 	}
-	newConfig, err = s.Instance.resolveEventSettings(newConfig)
+	newConfig, err = s.Instance.pluginSettings(newConfig, useEvent, nil)
 	if err != nil {
 		return false, cerrors.Errorf("could not resolve the connector settings for the lifecycle event: %w", err)
 	}

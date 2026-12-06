@@ -18,6 +18,10 @@ connector-destination-delete-hook-marks-instance
 connector-persister-missing-result-fails-closed
 connector-persister-oversized-write-fails-closed
 connector-persister-split-commits-prefix
+connector-reserved-setting-configure
+connector-reserved-setting-create
+connector-reserved-setting-result
+connector-reserved-setting-update
 connector-restore-no-overwrite
 connector-restore-no-store-write-in-txn
 connector-source-delete-hook-marks-instance

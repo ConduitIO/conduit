@@ -84,7 +84,9 @@ func (i *Instance) checkDeleteHook(ctx context.Context) error {
 	if settings == nil {
 		return nil // never started: no hook to run
 	}
-	_, err := i.resolveSettings(settings)
+	// useEvent: a reserved key stored by an earlier version must not make the
+	// connector undeletable (it is dropped, as it is for the deleted event).
+	_, err := i.pluginSettings(settings, useEvent, nil)
 	if err == nil {
 		return nil
 	}
