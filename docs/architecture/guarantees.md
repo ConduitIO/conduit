@@ -213,8 +213,9 @@ the drain and the close of the gRPC and HTTP APIs, so none of them gets a timeou
   destination had not acknowledged stays unacked upstream and is delivered again on the next start, as after
   `kill -9`.
 - **v1.** `registerCleanupV1` runs `StopAll` and then `Service.Wait` inside the same budget (`stopWithinBudget`), so
-  the process stops waiting at the end of it, even if `StopAll` is parked. Nothing forces the run to end earlier, and a healthy drain longer than the budget is cut off by the
-  process exit rather than by a forced stop. The exit status for this case was not changed by the v2 work.
+  the process stops waiting at the end of it, even if `StopAll` is parked. Nothing forces the run to end earlier, and a
+  healthy drain longer than the budget is cut off by the process exit rather than by a forced stop. The exit status for
+  this case was not changed by the v2 work.
 - **Processors.** A processor's `Teardown` is given 10 s (less if the stop deadline is nearer) and then abandoned,
   so a panic that left a lock held cannot hang the stop (`processor.teardown_timeout`, #3479; runbook
   [Processor panic](../operations/processor-panic.md)).
@@ -225,10 +226,11 @@ decides, and then the pipeline degrades, because the processor's state is unknow
 Under the default DLQ the code is on the engine-fatal list, so the pipeline degrades at once instead of cycling
 through `Recovering`.
 
-**What it does not promise.** A drain longer than the budget. On v2 a healthy pipeline whose drain takes more than
-five sixths of `shutdown.timeout` (25 s at the default) is cut short and replays what was unacked, and `conduit run`
-exits 1; raise `shutdown.timeout` for such a drain and size supervisors' stop timeouts a few seconds above it. On v1 a destination that never acks is not drained at all; the process exits at the budget and the records
-replay. A deterministically failing record with the default DLQ keeps the pipeline in `Recovering` until
+**What it does not promise.** A drain longer than the budget. On v2 a healthy pipeline whose drain takes more than five
+sixths of `shutdown.timeout` (25 s at the default) is cut short and replays what was unacked, and `conduit run` exits
+1; raise `shutdown.timeout` for such a drain and size supervisors' stop timeouts a few seconds above it. On v1 a
+destination that never acks is not drained at all; the process exits at the budget and the records replay. A
+deterministically failing record with the default DLQ keeps the pipeline in `Recovering` until
 `pipelines.error-recovery.max-same-record-retries` is set; it is off by default
 ([#2997](https://github.com/ConduitIO/conduit/issues/2997) is open for the default).
 
