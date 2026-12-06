@@ -48,6 +48,11 @@ type Service struct {
 	// allowPositionReset is the operator's list of pipeline IDs whose startup
 	// provisioning may delete a source's stored position (PositionResetFlag).
 	allowPositionReset map[string]bool
+
+	// afterPreflight is a test seam: ImportAPI calls it between the position
+	// preflight and the stop, to place a write in that window. Nil in
+	// production.
+	afterPreflight func()
 }
 
 func NewService(

@@ -69,6 +69,11 @@ type taskStatus struct {
 	Trace    string `json:"trace,omitempty"`
 }
 
+const (
+	jsonConfig = "config"
+	keyTopics  = "topics"
+)
+
 // keyConnectorClass is the config key that names the connector class.
 const keyConnectorClass = "connector.class"
 
@@ -85,19 +90,32 @@ const hiddenValue = "[hidden]"
 // (${file:...}, ${env:...}) is a pointer, not a secret, and is returned as it
 // was sent: Strimzi compares what it sent with what it reads and would
 // rewrite the connector on every reconcile otherwise. A plain secret value is
-// refused at create (kc.rest.literal_secret), so a record holds only
+// refused on create and on PUT (kc.rest.literal_secret; a stored value the
+// client sent back as [hidden] is kept as it is), so a record holds only
 // references under secret keys; this hides what the refusal does not catch.
 func (s *Server) visibleConfig(r *Record) map[string]string {
 	class := r.Config[keyConnectorClass]
 	out := make(map[string]string, len(r.Config)+1)
 	for k, v := range r.Config {
-		if !rules.IsReference(v) && (lint.IsSecret(s.engine.KeyInfo(class, k), k) || lint.LooksSecret(v)) && strings.TrimSpace(v) != "" {
+		if s.isSecretValue(class, k, v) {
 			v = hiddenValue
 		}
 		out[k] = v
 	}
 	out["name"] = r.Name
 	return out
+}
+
+// isSecretValue is the one predicate for "this value is a secret": a read
+// hides what it accepts and a write refuses it, so the two cannot disagree. A
+// value that would be hidden on read but accepted on write would be stored
+// and then overwritten by the placeholder when a UI reads and writes the
+// config back.
+func (s *Server) isSecretValue(class, key, value string) bool {
+	if strings.TrimSpace(value) == "" || value == hiddenValue || rules.IsReference(value) {
+		return false
+	}
+	return lint.IsSecret(s.engine.KeyInfo(class, key), key) || lint.LooksSecret(value)
 }
 
 func (s *Server) infoOf(r *Record) info {
@@ -285,8 +303,8 @@ func (s *Server) getStatus(w http.ResponseWriter, req *http.Request) {
 func (s *Server) getTasks(w http.ResponseWriter, req *http.Request) {
 	if r, ok := s.lookup(w, req, "Connector %s not found"); ok {
 		writeJSON(w, http.StatusOK, []map[string]any{{
-			"id":     taskID{Connector: r.Name, Task: 0},
-			"config": s.visibleConfig(r),
+			"id":       taskID{Connector: r.Name, Task: 0},
+			jsonConfig: s.visibleConfig(r),
 		}})
 	}
 }
@@ -315,7 +333,7 @@ func (s *Server) getTopics(w http.ResponseWriter, req *http.Request) {
 		if topics == nil {
 			topics = []string{}
 		}
-		writeJSON(w, http.StatusOK, map[string]any{r.Name: map[string][]string{"topics": topics}})
+		writeJSON(w, http.StatusOK, map[string]any{r.Name: map[string][]string{keyTopics: topics}})
 	}
 }
 
