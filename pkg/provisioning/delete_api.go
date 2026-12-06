@@ -18,6 +18,7 @@ import (
 	"context"
 
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/conduitio/conduit/pkg/foundation/writelock"
 	"github.com/conduitio/conduit/pkg/pipeline"
 	"github.com/conduitio/conduit/pkg/provisioning/config"
 )
@@ -57,6 +58,16 @@ func (s *Service) DeleteAPI(ctx context.Context, id string, guard func(ctx conte
 		return ErrNotProvisionedByAPI
 	}
 
+	// #2992: the orchestrator writes this pipeline's connectors and processors
+	// too. Taken BEFORE anything is stopped, so a refusal changes nothing (see
+	// ImportAPI); declared first, so it is released last, after the mark.
+	var hold writelock.Hold
+	defer hold.Release()
+	// guard: provisioning-deleteapi-write-lock tests=^TestKCRESTWrites_Exclusion$
+	err = hold.Acquire(ctx, s.writes, id, "provisioning.DeleteAPI")
+	if err != nil {
+		return err
+	}
 	var unlockMark func()
 	for attempt := 0; ; attempt++ {
 		running, err := s.isRunning(ctx, id)

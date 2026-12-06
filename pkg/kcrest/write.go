@@ -29,6 +29,7 @@ import (
 
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
+	"github.com/conduitio/conduit/pkg/foundation/writelock"
 	"github.com/conduitio/conduit/pkg/kcmigrate"
 	"github.com/conduitio/conduit/pkg/pipeline"
 	"github.com/conduitio/conduit/pkg/provisioning"
@@ -432,7 +433,9 @@ func restoreState(wasRunning bool) bool { return wasRunning }
 // starting, running or recovering is a retryable 409, anything else is an
 // internal error carrying the engine's own code when it has one.
 func pipelineRefusal(err error) *refusal {
-	if cerrors.Is(err, pipeline.ErrPipelineRunning) || cerrors.Is(err, pipeline.ErrPipelineConfigChanging) {
+	// A write of the same pipeline through the main API holds its write lock
+	// (#2992): the same retryable answer, nothing was changed.
+	if cerrors.Is(err, pipeline.ErrPipelineRunning) || cerrors.Is(err, pipeline.ErrPipelineConfigChanging) || cerrors.Is(err, writelock.ErrBusy) {
 		return refuse(http.StatusConflict, CodeConflictRetry,
 			"the pipeline is starting, running or recovering, so it cannot be changed now", "", "retry the request")
 	}

@@ -78,7 +78,7 @@
             "file": "connector.json",
             "pointer": "/config/header.converter"
           },
-          "reason": "Headers are not carried in this version (see the class note), so the header converter has nothing to convert.",
+          "reason": "The Kafka connector copies header bytes unchanged when the Kafka mirror settings are written, and does not carry headers when they are not (see the class note), so the header converter has nothing to convert either way.",
           "blocking": false
         },
         {

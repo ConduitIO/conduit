@@ -34,13 +34,16 @@ import (
 	"google.golang.org/grpc/codes"
 )
 
+// unavailable is registered once per process: conduiterr.Register panics on a
+// second registration, which -count>1 would otherwise trigger (#3497).
+var unavailable = conduiterr.Register("test.stream.registry_unavailable_like", codes.Unavailable)
+
 // Under the default DLQ (window 1, threshold 0) a nack carrying a code on the
 // closed list is fatal on the classic engine (#2997), including when it reaches
 // the DLQ through the destination path. A transient code, an uncoded error and
 // schema.avro.limit_exceeded (text-derived, not on the list) keep the plain error. Nothing
 // is written to the DLQ handler in any case: the message is not acked.
 func TestDLQHandlerNode_Nack_EngineFatalCodes(t *testing.T) {
-	unavailable := conduiterr.Register("test.stream.registry_unavailable_like", codes.Unavailable)
 	tests := []struct {
 		name      string
 		reason    error

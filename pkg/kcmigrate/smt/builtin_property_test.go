@@ -15,6 +15,7 @@
 package smt_test
 
 import (
+	"flag"
 	"fmt"
 	"strings"
 	"testing"
@@ -27,22 +28,39 @@ import (
 
 // realChain draws a chain of the shipped classes (translated, refused and
 // unknown ones), with predicates, negate and options, as key/value pairs.
+//
+// Most classes are refused on the test environments, so a chain made of
+// arbitrary links translates in about 4% of draws and a sample of 100 holds
+// none about once in 60 runs (#3634). Half of the chains are therefore drawn
+// from the two classes the environments translate and carry no predicate, so
+// the translated side of the properties is exercised in every sample.
 func realChain(t *rapid.T) []kv {
 	classes := []string{
 		kc + "Filter", kc + "RegexRouter", kc + "ReplaceField$Value", kc + "RegexRouter$Key", "com.example.Custom",
 		enrsClass, kc + "ExtractField$Value", kc + "Flatten$Value",
 	}
+	translatable := rapid.Bool().Draw(t, "translatable")
+	if translatable {
+		classes = []string{kc + "Filter", kc + "RegexRouter"}
+	}
 	preds := []string{kcp + "TopicNameMatches", kcp + "HasHeaderKey", kcp + "RecordIsTombstone", "com.example.CustomPredicate"}
 	patterns := []string{"orders.*", "a|ab", "(?=x)", "CANARY-pattern", `dbz\.public\.(.*)`}
+	replacements := []string{"x-$1", "y", "$2", "z$"}
+	if translatable {
+		patterns, replacements = []string{"orders.*", "a|ab", `dbz\.public\.(.*)`}, []string{"x-$1", "y"}
+	}
 	n := rapid.IntRange(1, 4).Draw(t, "links")
 	aliases := []string{"a", "b", "c", "d"}[:n]
-	out := []kv{{"transforms", strings.Join(aliases, ",")}, {"predicates", "p,q"}}
+	out := []kv{{"transforms", strings.Join(aliases, ",")}}
+	if !translatable {
+		out = append(out, kv{"predicates", "p,q"})
+	}
 	for i, al := range aliases {
 		class := rapid.SampledFrom(classes).Draw(t, "class")
 		out = append(out, kv{"transforms." + al + ".type", class})
 		switch {
 		case strings.Contains(class, "RegexRouter"):
-			out = append(out, kv{"transforms." + al + ".regex", rapid.SampledFrom(patterns).Draw(t, "regex")}, kv{"transforms." + al + ".replacement", rapid.SampledFrom([]string{"x-$1", "y", "$2", "z$"}).Draw(t, "replacement")})
+			out = append(out, kv{"transforms." + al + ".regex", rapid.SampledFrom(patterns).Draw(t, "regex")}, kv{"transforms." + al + ".replacement", rapid.SampledFrom(replacements).Draw(t, "replacement")})
 		case strings.Contains(class, "ReplaceField"):
 			out = append(out, kv{"transforms." + al + ".exclude", rapid.SampledFrom([]string{"CANARY-field", "CANARY_ok"}).Draw(t, "exclude")})
 			if rapid.Bool().Draw(t, "rename") {
@@ -64,13 +82,16 @@ func realChain(t *rapid.T) []kv {
 				out = append(out, kv{"transforms." + al + ".replace.null.with.default", "false"})
 			}
 		}
-		if rapid.IntRange(0, 2).Draw(t, "pred") == 0 {
+		if !translatable && rapid.IntRange(0, 2).Draw(t, "pred") == 0 {
 			out = append(out, kv{"transforms." + al + ".predicate", rapid.SampledFrom([]string{"p", "q"}).Draw(t, "which")})
 			if rapid.Bool().Draw(t, "negate") {
 				out = append(out, kv{"transforms." + al + ".negate", "true"})
 			}
 		}
 		_ = i
+	}
+	if translatable {
+		return out
 	}
 	out = append(out,
 		kv{"predicates.p.type", rapid.SampledFrom(preds).Draw(t, "ptype")}, kv{"predicates.p.pattern", rapid.SampledFrom(patterns).Draw(t, "ppattern")},
@@ -152,4 +173,21 @@ func TestBuiltin_ChainProperties(t *testing.T) { //nolint:gocyclo // one propert
 	if translated == 0 || refusedChains == 0 {
 		t.Fatalf("the generator reached %d translated and %d refused chains", translated, refusedChains)
 	}
+}
+
+// TestBuiltin_ChainProperties_Seed253 pins the seed on which the
+// generator drew 100 chains and none translated (#3634): the property must
+// pass on it, translated side included. rapid takes its seed from a flag, so
+// the test sets it for the one run and restores it.
+func TestBuiltin_ChainProperties_Seed253(t *testing.T) {
+	f := flag.Lookup("rapid.seed")
+	if f == nil {
+		t.Skip("rapid.seed flag not registered")
+	}
+	old := f.Value.String()
+	if err := flag.Set("rapid.seed", "253"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = flag.Set("rapid.seed", old) })
+	TestBuiltin_ChainProperties(t)
 }

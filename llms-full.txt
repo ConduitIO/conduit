@@ -443,7 +443,7 @@ Author: Meroxa, Inc.
 
 (none)
 
-### kafka (v0.18.0)
+### kafka (v0.20.0)
 
 A Kafka source and destination plugin for Conduit, written in Go.
 
@@ -523,6 +523,43 @@ Batching can also be configured using connector SDK provided options:
 - `sdk.batch.delay`: maximum delay before an incomplete batch is written to the
   destination (defaults to 0, no limit)
 
+**Message plans**
+
+A record whose metadata has `kafka.messages.version` is a message plan, not one
+Kafka message. Its `.Payload.After` holds a frame of the messages to produce for
+it, written by the `debezium.encode` processor of Conduit's Debezium-compatible
+output, which turns one change into the messages Debezium would write: a delete
+and its tombstone, or the delete, tombstone and create of a primary-key change.
+The frame is `{"version":1,"messages":[{"topic","key","value","headers"}, ...]}`
+with base64 `key`, `value` and header values; `null` means a null key, a
+tombstone value or a header with no value, which is not the same as empty.
+
+The destination produces every message of the plan, each to its own topic with
+its own key, value and headers, and acks the record only when the broker has
+confirmed all of them. If any message fails the record is not acked and the
+whole plan is written again on retry, so consumers can see the first messages
+twice (at-least-once). The destination fails the record, before producing any of
+its messages, when:
+
+- `acks` is not `all` (`KAFKA_ACKS_REQUIRED`): the messages of one change keep
+  their order in a partition only with `acks=all` and idempotent writes;
+- the frame is malformed, has an unknown version, a bad base64 value or an
+  invalid topic (`KAFKA_PLAN_INVALID`);
+- a message could exceed `batchBytes` on the wire (`KAFKA_MESSAGE_TOO_LARGE`),
+  so a later message of the plan can never fail after an earlier one was
+  written; the check is an upper bound a few dozen bytes above the real size, so
+  a message that close to the limit is refused too: raise `batchBytes`;
+- `mirror` is on (`KAFKA_PLAN_WITH_MIRROR`).
+
+A record that still carries `debezium.*` metadata but no plan marker, a typed
+record that skipped `debezium.encode`, is refused with
+`KAFKA_DEBEZIUM_RECORD_UNENCODED` instead of being written to a topic as an
+ordinary message.
+
+The parameter `conduit.capability.messages.version` is a capability marker the
+engine reads to tell that this destination understands plans. It can only be set
+to its default.
+
 **Delivery semantics**
 
 These are the guarantees that the connector's CI checks with the SDK
@@ -563,6 +600,11 @@ hold.
   have it. `acks: one` acknowledges after the leader alone has it, and a leader
   failure can lose acknowledged records; `acks: none` acknowledges without any
   confirmation. Only `acks: all` keeps the at-least-once guarantee.
+- **`acks: none` is unsafe.** The producer does not wait for the broker, so
+  Conduit acknowledges a record upstream before the broker has it, and a
+  broker error, a leader change or a crash loses it with no error and no
+  redelivery. This breaks Conduit's at-least-once guarantee. It is opt-in and
+  is not a supported delivery mode for data you cannot lose. `mirror` refuses it.
 - **Not idempotent.** A record that is replayed after a crash is written again.
   The idempotent producer (on with `acks: all`) removes duplicates from its own
   retries of a produce request, not from a record sent twice.
@@ -661,11 +703,80 @@ source. Rules and caveats:
 - A mirror pipeline must keep the default error policy (a DLQ with
   `window-size: 0` or a nack threshold above 0 turns a configuration error
   into silent record loss).
-- Timestamp topic-config checks are not yet enforced: a destination topic
-  with `message.timestamp.type=LogAppendTime`, a short `retention.ms`, or
-  `message.timestamp.before/after.max.ms` bounds may rewrite, expire or
-  reject preserved timestamps. The connector preserves the timestamp but
-  does not yet fail on these topic configurations.
+- A mirror needs a bounded recovery loop. Under the default DLQ a produce
+  error does not stop the pipeline: it recovers, re-reads the same batch and
+  produces it again, and without a bound that repeats forever, adding
+  duplicates after the rejected record on every pass. Conduit passes the
+  pipeline's `pipelines.error-recovery.max-same-record-retries` to the
+  connector, and `Open` fails with `KAFKA_MIRROR_RECOVERY_UNBOUNDED` unless
+  it is 1 or more (the engine default, -1, is unbounded; 10 is a reasonable
+  start). A Conduit that does not pass the setting counts as unbounded.
+- The destination topic's configuration is checked before any record is
+  produced, and again every `topicConfigRefreshInterval` (default 5m) and
+  after a broker `INVALID_TIMESTAMP`. A record is refused, never written,
+  when the topic has `message.timestamp.type=LogAppendTime`
+  (`KAFKA_TIMESTAMP_TYPE_LOG_APPEND`), when the record's timestamp is
+  outside `message.timestamp.before.max.ms`, `after.max.ms` or
+  `difference.max.ms` (`KAFKA_TIMESTAMP_OUT_OF_RANGE`), or when
+  `cleanup.policy` contains `delete` and the record is older than
+  `retention.ms` (`KAFKA_TIMESTAMP_OLDER_THAN_RETENTION`): the broker
+  acknowledges such a record and then deletes it. A configuration change
+  between two refreshes is not seen, so keep `retention.ms` above the age of
+  the records you mirror. If the connector cannot read the topic
+  configuration (no `DESCRIBE_CONFIGS` ACL, an unsupported broker),
+  `Open` fails with `KAFKA_TOPIC_CONFIG_UNREADABLE`. `allowUncheckedTopicConfig`
+  turns every one of these checks off and logs a WARN at start and at each
+  refresh: setting it asserts that retention, timestamp type and bounds are
+  compatible with the records being mirrored.
+- Mirror mode must be able to notice a destination topic that was dropped
+  and created again while the pipeline runs (the records mirrored before
+  would be gone, with no error). That needs a topic ID from the broker
+  (Metadata v10 or later). If the broker reports none for the destination
+  topic, `Open` fails with `KAFKA_MIRROR_RECREATION_UNVERIFIABLE`; this is
+  decided from what the broker reports, not from which broker it is.
+  `allowUnverifiableRecreation` runs mirror mode anyway: a recreate that
+  only this pipeline refills is still detected
+  (`KAFKA_DESTINATION_TOPIC_RECREATED`), but one refilled by another
+  producer is not. It logs a WARN at start. See
+  `docs/operations/kafka-mirror.md`.
+- A cached topic configuration is used only while it is younger than
+  `topicConfigRefreshInterval`. Past that it is read again, and if that
+  fails, for any reason, records fail with `KAFKA_TOPIC_CONFIG_UNREADABLE`
+  until it can be read: the connector never produces under settings it could
+  not verify within the last interval. The failed batch is nacked and the
+  engine's bounded recovery retries it.
+- A record whose estimated size with headers (an upper bound of the encoded
+  record batch v2 size: key, value, headers and the 61 byte batch header and
+  record framing at their widest, uncompressed) exceeds the lower of the topic's
+  `max.message.bytes` and `batchBytes` is refused with
+  `KAFKA_RECORD_TOO_LARGE`; the estimate is conservative because the broker
+  measures after compression, so set `maxMessageBytesOverride` to let the
+  broker judge. A broker `MESSAGE_TOO_LARGE` (or `INVALID_TIMESTAMP`) drops the cached topic
+  configuration, so the next record reads it again and fails if it cannot. A `batchBytes` above the topic limit fails the first record
+  with `KAFKA_BATCH_BYTES_EXCEEDS_TOPIC_MAX`.
+- `produceTimeout` is one deadline for a whole `Write`: preparing the
+  records (topic config and metadata reads), enqueueing them and waiting for
+  confirmation. A full client buffer or an unanswered metadata request ends
+  in `KAFKA_PRODUCE_TIMEOUT`, not a stall, and a batch never takes N times a
+  per-record wait. A record for a partition added after
+  the pipeline started is written once the client learns of the partition
+  (up to 10s), instead of failing.
+
+**Mirror metrics and runbook**
+
+The built-in connector registers these on the Prometheus default registry
+(the registry `conduit run` serves on `/metrics`): `kafka_destination_mirror_records_total{topic}`,
+`kafka_destination_record_failures_total{code}`,
+`kafka_destination_post_enqueue_errors_total{topic,partition}` (alert on any
+increase: that partition may now be out of order),
+`kafka_destination_topic_config_refresh_failures_total{topic,class}`,
+`kafka_destination_unchecked_topic_config{topic}`,
+`kafka_destination_lossy_header_fallback_total{topic}`,
+`kafka_destination_produce_timeouts_total{topic}` and
+`kafka_source_legacy_header_omitted_total{topic}`. A standalone connector or
+an embedded Conduit does not expose them; the same names are log fields
+there. Every error code, its cause and its fix are in
+`docs/operations/kafka-mirror.md` in the connector repository.
 
 **Redpanda**
 
@@ -726,14 +837,19 @@ Author: Meroxa, Inc.
 | --- | --- | --- | --- | --- | --- |
 | `acks` | string | all | no | Acks defines the number of acknowledges from partition replicas required before receiving a response to a produce request. None = fire and forget, one = wait for the leader to acknowledge the writes, all = wait for the full ISR to acknowledge the writes. | inclusion(none,one,all) |
 | `allowLossyHeaders` | bool |  | no | AllowLossyHeaders, valid only with mirror, writes headers rebuilt from kafka.header.<k> entries when kafka.headers is absent (repeated keys collapsed, order undefined). Without it, mirror mode fails a record whose kafka.headers is missing. |  |
+| `allowUncheckedTopicConfig` | bool |  | no | AllowUncheckedTopicConfig, valid only with mirror, skips every destination topic configuration check (timestamp type, timestamp bounds, retention) when the connector is not allowed to read the topic configuration. Without it, mirror mode refuses to run on a topic whose configuration it cannot read, because a retention shorter than the age of a mirrored record makes the broker delete the record right after acknowledging it. Setting it asserts that retention.ms, message.timestamp.type and the timestamp bounds of every destination topic are compatible with the age of the records being mirrored. |  |
+| `allowUnverifiableRecreation` | bool |  | no | AllowUnverifiableRecreation, valid only with mirror, lets mirror mode run on a destination topic for which the broker reports no topic ID (a broker without Metadata v10, for example Redpanda v25.1.5). Without it, Open refuses with KAFKA_MIRROR_RECREATION_UNVERIFIABLE, because a topic dropped and created again while the pipeline runs, then refilled by another producer, cannot be told apart from the original, and the records mirrored before are lost with no error. With it, a recreate that only this pipeline refills is still detected (best effort, from the offsets it saw confirmed), and a warning is logged at start. Setting it asserts that nothing else drops, recreates and writes to the destination topic while the pipeline runs. |  |
 | `batchBytes` | int | 1000012 | no | BatchBytes limits the maximum size of a request in bytes before being sent to a partition. This mirrors Kafka's max.message.bytes. |  |
 | `caCert` | string |  | no | CACert is the Kafka broker's certificate. |  |
 | `clientCert` | string |  | no | ClientCert is the Kafka client's certificate. |  |
 | `clientID` | string | conduit-connector-kafka | no | ClientID is a unique identifier for client connections established by this connector. |  |
 | `clientKey` | string |  | no | ClientKey is the Kafka client's private key. |  |
 | `compression` | string | snappy | no | Compression set the compression codec to be used to compress messages. | inclusion(none,gzip,snappy,lz4,zstd) |
+| `conduit.capability.messages.version` | string | 1 | no | MessagesCapability declares that this destination reads message plans (records marked kafka.messages.version, written by debezium.encode). It is a capability marker, not a setting: the engine reads its declared default to decide whether a pipeline-level debezium.encode may feed this destination, so it can only be set to that default. | inclusion(1) |
+| `conduit.pipeline.maxSameRecordRetries` | string |  | no | RecoveryBound is set by Conduit, never by the user: the value of the engine setting pipelines.error-recovery.max-same-record-retries for the pipeline this connector runs in. Mirror mode refuses to open unless it is at least 1, because with the engine default (-1, unbounded) a produce error makes the pipeline re-read and re-produce the same batch without end, appending duplicates after the rejected record on every pass. A Conduit that predates the setting does not provide it, which counts as unbounded. |  |
 | `deliveryTimeout` | duration |  | no | DeliveryTimeout for write operation performed by the Writer. |  |
 | `insecureSkipVerify` | bool |  | no | InsecureSkipVerify defines whether to validate the broker's certificate chain and host name. If 'true', accepts any certificate presented by the server and any host name in that certificate. |  |
+| `maxMessageBytesOverride` | int |  | no | MaxMessageBytesOverride, when non-zero, replaces the destination topic's max.message.bytes in the record size checks. The default check estimates the uncompressed size, which is conservative because the broker applies the limit after compression; raise this when your data compresses well and let the broker be the judge. | greater-than(-1) |
 | `mirror` | bool |  | no | Mirror enables Kafka-to-Kafka mirror mode: it writes the record's key, value, headers, timestamp and partition to Kafka verbatim from the mirror metadata the source emits when its emitMirrorMetadata option is on. It requires acks=all, rejects deliveryTimeout > 0 and a user-set sdk.record.format, and disables topic auto-creation. See the kafka mirror passthrough design in ConduitIO/conduit. |  |
 | `produceTimeout` | duration | 2m | no | ProduceTimeout is a connector-side bound on a Write in mirror mode, because deliveryTimeout must stay unset there. Minimum 30s, maximum 1h. |  |
 | `saslAllowPlaintext` | bool |  | no | AllowPlaintext lets SASL authenticate over a connection that is not protected by TLS (tls.enabled is false). This exposes the SASL credentials, and with PLAIN the password itself, to anyone who can observe the network path to the brokers. By default the connector refuses to start in that configuration. Only set this for a trusted network, such as a local development cluster. |  |
@@ -751,6 +867,7 @@ Author: Meroxa, Inc.
 | `servers` | string |  | yes | Servers is a list of Kafka bootstrap servers, which will be used to discover all the servers in a cluster. | required |
 | `tls.enabled` | bool |  | no | TLSEnabled defines whether TLS is needed to communicate with the Kafka cluster. |  |
 | `topic` | string | {{ index .Metadata "opencdc.collection" }} | no | Topic is the Kafka topic. It can contain a [Go template](https://pkg.go.dev/text/template) that will be executed for each record to determine the topic. By default, the topic is the value of the `opencdc.collection` metadata field. |  |
+| `topicConfigRefreshInterval` | duration | 5m | no | TopicConfigRefreshInterval is how often the cached destination topic configuration is read again in mirror mode. Minimum 10s. A configuration change (an operator lowers retention.ms) is picked up within this interval; records produced in between are not re-checked. |  |
 
 ### log (v0.9.0)
 
@@ -2420,7 +2537,7 @@ Author: Meroxa, Inc.
 | `sdk.schema.extract.key.enabled` | bool | true | no | Whether to extract and decode the record key with a schema. |  |
 | `sdk.schema.extract.payload.enabled` | bool | true | no | Whether to extract and decode the record payload with a schema. |  |
 
-## 3. Error codes (330)
+## 3. Error codes (331)
 
 | Reason | gRPC status | Description |
 | --- | --- | --- |
@@ -2558,6 +2675,7 @@ Author: Meroxa, Inc.
 | `kc.lint.rule_unknown` | InvalidArgument | CodeRuleUnknown is the error of --rule or --ignore naming a rule that does not exist. It is bad input (exit code 2), a hard failure with an envelope error, not a finding. |
 | `kc.lint.tasks_max_exceeds_source_limit` | InvalidArgument | CodeTasksMaxExceedsSourceLimit: tasks.max above 1 on a Debezium connector, which runs one task. |
 | `kc.lint.unknown_key` | InvalidArgument | CodeUnknownKey: a key no rule data claims for the connector's class, typically a typo such as tasks.maxx. Not emitted for a class without rule data (see CodeClassUnchecked). |
+| `kc.mirror_requirements` | InvalidArgument | CodeMirrorRequirements: a connector-level note, not blocking, that a Kafka-to-Kafka pipeline was written with the Kafka mirror settings and lists what mirror mode needs that no Kafka Connect key can carry (the destination topic, Conduit's recovery bound, the destination topic's retention and timestamp type). |
 | `kc.offsets_not_migrated` | InvalidArgument | CodeOffsetsNotMigrated: a connector-level note that the connector resumes from offsets Kafka Connect stored, which migrate does not carry over; the note says where the pipeline starts instead. Blocking: records are copied again or skipped. |
 | `kc.output_shape_differs` | InvalidArgument | CodeOutputShapeDiffers: a connector-level note that records, objects or topics differ in shape or layout from the original connector's. |
 | `kc.rest.conflict_retry` | Aborted | CodeConflictRetry is returned with HTTP 409 while another request for the same connector is in progress, or while its pipeline is starting or in recovery backoff. The request changed nothing; retry it. Strimzi and the Terraform client retry 409. |
@@ -2619,6 +2737,7 @@ Author: Meroxa, Inc.
 | `orchestrator.connector_has_processors_attached` | FailedPrecondition | CodeConnectorHasProcessorsAttached is raised when a connector cannot be deleted because it still has processors attached. |
 | `orchestrator.immutable_provisioned_by_config` | FailedPrecondition | CodeImmutableProvisionedByConfig is raised when a pipeline, connector, or processor provisioned by a config file is mutated through the API instead of the config file. |
 | `orchestrator.invalid_processor_parent_type` | InvalidArgument | CodeInvalidProcessorParentType is raised when a processor's parent is neither a pipeline nor a connector. |
+| `orchestrator.pipeline_config_busy` | Aborted | CodeBusy is the code of a config write refused because another write to the same pipeline held its write lock for the whole wait (5 seconds). Nothing was written; the call can be retried. It is registered here, not in the orchestrator, because both the orchestrator and provisioning (the Kafka Connect REST adapter's writes) are refused with it. |
 | `orchestrator.pipeline_has_connectors_attached` | FailedPrecondition | CodePipelineHasConnectorsAttached is raised when a pipeline cannot be deleted because it still has connectors attached. |
 | `orchestrator.pipeline_has_processors_attached` | FailedPrecondition | CodePipelineHasProcessorsAttached is raised when a pipeline cannot be deleted because it still has processors attached. |
 | `orchestrator.plugin_required` | InvalidArgument | CodePluginRequired is raised when an update names no plugin and the entity has none stored to keep, so the update would leave it with an empty plugin that can be neither started nor updated. |
