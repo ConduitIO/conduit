@@ -20,6 +20,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/conduitio/conduit-commons/database"
@@ -40,6 +41,14 @@ const (
 type Service struct {
 	logger log.CtxLogger
 
+	// mu guards the connectors map itself, and nothing else: not the
+	// instances in it (each belongs to one pipeline, whose writers the
+	// orchestrator serializes), not the store, not the plugin. It is a leaf
+	// lock: no code holds it while calling the store, a plugin, an Instance
+	// method, the persister or the logger, so it cannot take part in a
+	// lock-order cycle with the orchestrator's per-pipeline lock, the
+	// lifecycle service or provisioning (#3642).
+	mu         sync.RWMutex
 	connectors map[string]*Instance
 	store      *Store
 	persister  *Persister
@@ -102,15 +111,17 @@ func (s *Service) Init(ctx context.Context) error {
 		}
 	}
 
-	s.connectors = connectors
-	s.logger.Info(ctx).Int("count", len(s.connectors)).Msg("connectors initialized")
-
+	// The instances are set up before the map is published, so nobody sees a
+	// half-initialized one and the loop never iterates a map others write.
 	for _, conn := range connectors {
 		measure.ConnectorsGauge.WithValues(strings.ToLower(conn.Type.String())).Inc()
 		conn.Init(s.logger, s.persister)
 		conn.settingsResolver = s.settingsResolver
 		conn.engineSettings = s.engineSettings
 	}
+
+	s.replaceAll(connectors)
+	s.logger.Info(ctx).Int("count", len(connectors)).Msg("connectors initialized")
 
 	return nil
 }
@@ -138,7 +149,13 @@ func (s *Service) WaitPersisted() {
 // List returns a map of Instances keyed by their ID. Instances do not
 // necessarily have a running plugin associated with them.
 func (s *Service) List(context.Context) map[string]*Instance {
-	// make a copy of the map
+	// Return a copy of the map: the caller may keep it while the service
+	// changes. The *Instance values are shared on purpose, they are the
+	// connectors themselves.
+	unlock := func() {} //nolint:ineffassign,staticcheck,wastedassign // the guard below is removable; the mutant keeps this no-op
+	// guard: connector-map-lock-list tests=^TestService_MapHelpers_TakeLock$
+	unlock = s.rlock()
+	defer unlock()
 	tmp := make(map[string]*Instance, len(s.connectors))
 	for k, v := range s.connectors {
 		tmp[k] = v
@@ -146,9 +163,74 @@ func (s *Service) List(context.Context) map[string]*Instance {
 	return tmp
 }
 
+// lock and rlock take mu and return the matching unlock. The helpers below
+// take the unlock as a value, so the guard marker can sit on a plain
+// assignment: the guard mutation gate removes it, the lock is then never
+// taken, and the race detector (not an unbalanced Unlock, which would be a
+// fatal error rather than a test failure) is what fails the test.
+func (s *Service) lock() func() {
+	s.mu.Lock()
+	return s.mu.Unlock
+}
+
+func (s *Service) rlock() func() {
+	s.mu.RLock()
+	return s.mu.RUnlock
+}
+
+// lookup, put, remove, replaceAll and registerIfAbsent are the only code that
+// touches s.connectors after construction. Each takes mu for the map access
+// alone and releases it before returning (see Service.mu).
+
+func (s *Service) lookup(id string) (*Instance, bool) {
+	unlock := func() {} //nolint:ineffassign,staticcheck,wastedassign // the guard below is removable; the mutant keeps this no-op
+	// guard: connector-map-lock-read tests=^TestService_MapHelpers_TakeLock$
+	unlock = s.rlock()
+	defer unlock()
+	ins, ok := s.connectors[id]
+	return ins, ok
+}
+
+func (s *Service) put(id string, c *Instance) {
+	unlock := func() {} //nolint:ineffassign,staticcheck,wastedassign // the guard below is removable; the mutant keeps this no-op
+	// guard: connector-map-lock-write tests=^TestService_MapHelpers_TakeLock$
+	unlock = s.lock()
+	defer unlock()
+	s.connectors[id] = c
+}
+
+func (s *Service) remove(id string) {
+	unlock := func() {} //nolint:ineffassign,staticcheck,wastedassign // the guard below is removable; the mutant keeps this no-op
+	// guard: connector-map-lock-delete tests=^TestService_MapHelpers_TakeLock$
+	unlock = s.lock()
+	defer unlock()
+	delete(s.connectors, id)
+}
+
+func (s *Service) replaceAll(m map[string]*Instance) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.connectors = m
+}
+
+// registerIfAbsent registers c under its ID unless an instance already is,
+// in one critical section so two concurrent Restores cannot both pass the
+// check. It returns the instance that was registered before, if any.
+func (s *Service) registerIfAbsent(c *Instance) (existing *Instance, found bool) {
+	unlock := func() {} //nolint:ineffassign,staticcheck,wastedassign // the guard below is removable; the mutant keeps this no-op
+	// guard: connector-map-lock-register tests=^TestService_MapHelpers_TakeLock$
+	unlock = s.lock()
+	defer unlock()
+	if existing, found = s.connectors[c.ID]; found {
+		return existing, true
+	}
+	s.connectors[c.ID] = c
+	return nil, false
+}
+
 // Get retrieves a single connector instance by ID.
 func (s *Service) Get(_ context.Context, id string) (*Instance, error) {
-	ins, ok := s.connectors[id]
+	ins, ok := s.lookup(id)
 	if !ok {
 		// Invariant: errors.Is(err, ErrInstanceNotFound) still holds — the sentinel
 		// is wrapped, and the ConduitError adds the machine-actionable code.
@@ -226,7 +308,7 @@ func (s *Service) Create(
 		return nil, err
 	}
 
-	s.connectors[id] = conn
+	s.put(id, conn)
 	measure.ConnectorsGauge.WithValues(strings.ToLower(t.String())).Inc()
 	return conn, nil
 }
@@ -304,7 +386,7 @@ func (s *Service) Delete(ctx context.Context, id string, dispenserFetcher Plugin
 	if err != nil {
 		return cerrors.Errorf("could not delete connector instance %v from store: %w", id, err)
 	}
-	delete(s.connectors, id)
+	s.remove(id)
 	measure.ConnectorsGauge.WithValues(strings.ToLower(instance.Type.String())).Dec()
 
 	return nil
@@ -344,16 +426,15 @@ func (s *Service) Restore(ctx context.Context, instance *Instance) error {
 	if instance.ProvisionedBy == ProvisionTypeDLQ {
 		return cerrors.Errorf("can't restore DLQ connector %v: DLQ connectors are not registered", instance.ID)
 	}
+	// Invariant 2: memory gets back the instance itself, never a fresh one.
+	current, found := s.registerIfAbsent(instance)
 	// guard: connector-restore-no-overwrite tests=^TestService_Restore_RefusesToReplace$
-	if current, ok := s.connectors[instance.ID]; ok {
+	if found {
 		if current == instance {
 			return nil
 		}
 		return cerrors.Errorf("can't restore connector %v: a different instance with that ID exists", instance.ID)
 	}
-
-	// Invariant 2: memory gets back the instance itself, never a fresh one.
-	s.connectors[instance.ID] = instance
 	measure.ConnectorsGauge.WithValues(strings.ToLower(instance.Type.String())).Inc()
 
 	instance.RLock()
@@ -470,7 +551,7 @@ func (s *Service) Forget(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	delete(s.connectors, id)
+	s.remove(id) // through the lock: #3642
 	measure.ConnectorsGauge.WithValues(strings.ToLower(conn.Type.String())).Dec()
 	conn.inspector.Close() // what Close does for a connector that never started
 

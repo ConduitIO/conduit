@@ -20,6 +20,11 @@ connector-delete-force-does-not-skip-running-check
 connector-delete-hook-before-record-removal
 connector-destination-delete-hook-marks-instance
 connector-forget-no-store-write-in-txn
+connector-map-lock-delete
+connector-map-lock-list
+connector-map-lock-read
+connector-map-lock-register
+connector-map-lock-write
 connector-persister-missing-result-fails-closed
 connector-persister-oversized-write-fails-closed
 connector-persister-split-commits-prefix
@@ -148,6 +153,11 @@ processor-create-rollback-pipeline-ids
 processor-delete-rollback-connector-ids
 processor-delete-rollback-pipeline-ids
 processor-forget-no-store-write-in-txn
+processor-map-lock-delete
+processor-map-lock-list
+processor-map-lock-read
+processor-map-lock-register
+processor-map-lock-write
 processor-panic-recovered
 processor-restore-config-no-store-write-in-txn
 processor-restore-no-overwrite
