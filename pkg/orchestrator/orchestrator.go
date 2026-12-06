@@ -23,7 +23,10 @@ import (
 	"github.com/conduitio/conduit-connector-protocol/pconnector"
 	processorSdk "github.com/conduitio/conduit-processor-sdk"
 	"github.com/conduitio/conduit/pkg/connector"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/log"
+	"github.com/conduitio/conduit/pkg/foundation/metrics/measure"
+	"github.com/conduitio/conduit/pkg/foundation/writelock"
 	"github.com/conduitio/conduit/pkg/pipeline"
 	connectorPlugin "github.com/conduitio/conduit/pkg/plugin/connector"
 	"github.com/conduitio/conduit/pkg/processor"
@@ -56,6 +59,7 @@ func NewOrchestrator(
 		connectorPlugins: connectorPlugins,
 		processorPlugins: processorPlugins,
 		lifecycle:        lifecycle,
+		writes:           writelock.New(),
 	}
 
 	return &Orchestrator{
@@ -77,6 +81,9 @@ type base struct {
 	connectorPlugins ConnectorPluginService
 	processorPlugins ProcessorPluginService
 	lifecycle        LifecycleService
+
+	// writes serializes config writes per pipeline ID (#2992). See writeHold.
+	writes *writelock.Locks
 }
 
 type PipelineService interface {
@@ -155,6 +162,75 @@ type LifecycleService interface {
 	TryLockForMutation(pipelineID string) (unlock func(), ok bool)
 }
 
+// writeHold holds the pipeline's write lock for one orchestrator call (#2992).
+//
+// Every config write is a sequence: read the entities, check them, write. Two
+// writes to one pipeline whose sequences overlap act on checks that the other
+// has made false: a Pipelines.Delete that saw no connectors deletes the
+// pipeline under a Connectors.Create that has since added one, and leaves a
+// connector whose pipeline is gone. The write lock makes the whole sequence one
+// step with respect to every other write of the same pipeline.
+//
+// Usage, in this order, at the top of a write:
+//
+//	var hold writeHold
+//	defer hold.release()   // declared first, so it runs last
+//	var mark mutationMark
+//	defer mark.release()
+//	var r rollback.R
+//	defer r.MustExecute()
+//
+// then acquire before the call's transaction is opened and before any entity
+// it acts on is read, and read and check every entity again under the lock:
+// anything read before the lock is only a hint to find the key and to refuse
+// early. The lock is released after the transaction, the rollback and the
+// mutation mark: the compensating writes of a failed call are config writes
+// and must stay excluded from the next writer.
+//
+// Lock order, outermost first: this lock; the DB transaction (opened after the
+// lock, because a store transaction may read a snapshot taken when it begins,
+// and one begun before the wait would act on the state from before it); the
+// lifecycle's mutation mark (a leaf under its publishMu, never held while
+// waiting for this lock); the services' own mutexes (leaves). A call holds one
+// pipeline's lock, never two, and never calls the lifecycle's Start, Stop or
+// StopAndWait while holding it. Nothing below the orchestrator calls back into
+// it. The wait is bounded and ends with the request context, so a cycle that
+// slipped through ends in a coded refusal and not in a hang.
+type writeHold struct {
+	unlock func()
+}
+
+// acquire takes the write lock of pipelineID for the write named op, waiting
+// for another write of that pipeline for at most writelock.DefaultWait and
+// never past ctx. It returns CodePipelineConfigBusy (nothing was written, retry)
+// when the other write did not finish in time. A second acquire on the same
+// hold keeps the first.
+func (h *writeHold) acquire(ctx context.Context, b *base, pipelineID, op string) error {
+	if h.unlock != nil {
+		return nil
+	}
+	start := time.Now()
+	unlock, err := b.writes.Lock(ctx, pipelineID, op)
+	measure.OrchestratorWriteLockWaitTimer.WithValues(op).UpdateSince(start)
+	if err != nil {
+		var busy *writelock.BusyError
+		if cerrors.As(err, &busy) {
+			measure.OrchestratorWriteLockRefusalsCounter.WithValues(op).Inc()
+			return pipelineConfigBusyErr(busy, op)
+		}
+		return cerrors.Errorf("%s: could not take the write lock of pipeline %q: %w", op, pipelineID, err)
+	}
+	h.unlock = unlock
+	return nil
+}
+
+func (h *writeHold) release() {
+	if h.unlock != nil {
+		h.unlock()
+		h.unlock = nil
+	}
+}
+
 // mutationMark holds the lifecycle's mutation mark for one orchestrator call
 // (#2961). Declare it BEFORE the call's rollback.R and defer release before
 // r.MustExecute, so deferred calls run rollback first and release the mark
@@ -163,9 +239,10 @@ type LifecycleService interface {
 //
 // Lock ordering: the mark is a counter under the lifecycle's publishMu, not a
 // mutex the orchestrator holds. publishMu is taken only inside
-// TryLockForMutation/unlock, as a leaf; the orchestrator takes no other lock
-// of its own, and never calls the lifecycle (Start, Stop, StopAndWait) while
-// marked. So there is no orchestrator-to-lifecycle lock cycle to form.
+// TryLockForMutation/unlock, as a leaf; the orchestrator never calls the
+// lifecycle (Start, Stop, StopAndWait) while marked, and never waits for the
+// per-pipeline write lock (writeHold) while holding a mark. So there is no
+// orchestrator-to-lifecycle lock cycle to form.
 type mutationMark struct {
 	unlock func()
 }

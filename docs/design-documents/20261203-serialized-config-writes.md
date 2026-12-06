@@ -462,3 +462,29 @@ follows 3; 5 follows 4. Target v0.23. The critical path is about 10 agent-days; 
 - `docs/package_structure.md`, `docs/code_guidelines.md` (interfaces defined where used; wrap errors with `cerrors`)
 - `pkg/orchestrator/orchestrator.go` (`mutationMark`), `pkg/provisioning/lock.go`, `pkg/lifecycle/fencing.go`
   (`lockStatus`, the reference-counted pattern)
+
+## Implementation notes (PR 2 and 3, merged as one change)
+
+Where the implementation differs from, or settles, what is written above.
+
+- **Package.** The primitive is `pkg/foundation/writelock`, not under `pkg/orchestrator`, so that
+  `pkg/provisioning` can take the same lock without importing the orchestrator.
+- **Validated input is re-derived under the lock.** `Connectors.Update` and `Pipelines.UpdateDLQ` validate before the
+  lock (a plugin process may start), using stored values a `***` setting or an omitted plugin stands for. Under the lock
+  the same derivation is run again; if it differs from what was validated, the call is refused with
+  `orchestrator.pipeline_config_busy` and a message that says the entity changed while the update was validated. This
+  closes a lost update that a lock around only the write would have left.
+- **The existing mutation mark is untouched.** The lock sits above it in the order; `Start` never waits on it.
+- **Provisioning is not disjoint once the Kafka Connect REST adapter lands.** The sentence "provisioning works only on
+  pipelines with `ProvisionTypeConfig`" holds on `main` today. `ImportAPI` and `DeleteAPI` (#3567) write
+  API-provisioned pipelines, their connectors and their processors through `provisioning`, in the same domain as the
+  orchestrator. They must take this lock for the pipeline they write. The order is `provisioning.pipelineLocks`
+  (held across `StopAndWait`), then this lock, then the mutation mark, and the orchestrator never takes
+  `pipelineLocks`, so the two cannot form a cycle. The lock is taken after `StopAndWait` and released before the final
+  `Start`, as the mark is, because `Start` is refused while a mark is held and the lock must not be held across it.
+- **Not in this change:** the startup scan, the orphan removal through the existing delete calls, the chaos and upgrade
+  tests (PR 4 and 5 of the plan above).
+- **Found while testing, not fixed here:** on Badger a failed `txn.Commit` discards the transaction, and the rollback of
+  `Connectors.Update` and `Processors.Update` writes through it, which makes `rollback.R.MustExecute` panic. The
+  `Delete` rollbacks were fixed for this in #3137; the `Update` rollbacks were not. The interleaving test for two
+  updates therefore runs on the in-memory store only.

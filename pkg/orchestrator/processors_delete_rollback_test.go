@@ -193,7 +193,7 @@ func TestProcessorOrchestrator_Delete_CommitFailureRollsBackProcessor(t *testing
 
 	plsMock, consMock, _, connPluginMock, procPluginMock, lifecycleMock := newMockServices(t)
 	expectMutation(t, lifecycleMock, plID, true)
-	plsMock.EXPECT().Get(gomock.Any(), plID).Return(pl, nil)
+	plsMock.EXPECT().Get(gomock.Any(), plID).Return(pl, nil).MinTimes(1)
 	plsMock.EXPECT().RemoveProcessor(gomock.Any(), plID, proc.ID).Return(pl, nil)
 	plsMock.EXPECT().AddProcessor(gomock.Any(), plID, proc.ID).Return(pl, nil)
 
