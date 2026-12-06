@@ -166,7 +166,7 @@ func TestFinish_DefaultSettingRespectsClaims(t *testing.T) {
 		}
 		return p
 	}
-	finish := rules.Action{Kind: FinishDefault, Args: map[string]string{"side": SideSource, "name": "readFromBeginning", "value": "true"}}
+	finish := rules.Action{Kind: FinishDefault, Args: map[string]string{"side": SideSource, "name": "readFromBeginning", "value": tlsOn}}
 	for _, tt := range []struct {
 		name   string
 		origin string
@@ -175,11 +175,11 @@ func TestFinish_DefaultSettingRespectsClaims(t *testing.T) {
 		write  string // a key writing the setting, if any
 		want   string // "" means unset
 	}{
-		{"free setting gets the default", OriginConnector, LayerConnector, false, "", "true"},
+		{"free setting gets the default", OriginConnector, LayerConnector, false, "", tlsOn},
 		{"worker-layer claim keeps it out", OriginWorker, LayerWorker, true, "", ""},
 		{"connector-layer claim keeps it out", OriginConnector, LayerConnector, true, "", ""},
-		{"a written value is kept", OriginConnector, LayerConnector, false, "false", "false"},
-		{"a lower written value is kept", OriginWorker, LayerWorker, false, "false", "false"},
+		{"a written value is kept", OriginConnector, LayerConnector, false, tlsOff, tlsOff},
+		{"a lower written value is kept", OriginWorker, LayerWorker, false, tlsOff, tlsOff},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			p := newPlan(t)
