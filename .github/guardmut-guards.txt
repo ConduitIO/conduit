@@ -148,6 +148,7 @@ recovery-replayed-ack-is-not-progress
 runtime-postgres-refuses-non-durable
 runtime-sqlite-durable-by-default
 runtime-store-durable-by-default
+shutdown-remembers-stopped-run
 source-ack-backlog-bound
 source-ack-backlog-byte-bound
 source-ack-byte-wait-flushes
