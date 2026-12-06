@@ -120,10 +120,7 @@ jobs:
 
       - name: Build conduit
         if: steps.detect.outputs.run == 'true'
-        # -buildvcs=false: a default build in this full-history checkout stamps a
-        # commit-specific pseudo-version into the binary, and the report names it
-        # (kc.mirror_requirements), so no committed golden could match (#3658).
-        run: go build -buildvcs=false -o "$RUNNER_TEMP/conduit" ./cmd/conduit
+        run: go build -o "$RUNNER_TEMP/conduit" ./cmd/conduit
 
       - name: Run the harness (race detector)
         if: steps.detect.outputs.run == 'true'
