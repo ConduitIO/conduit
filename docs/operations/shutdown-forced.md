@@ -3,6 +3,10 @@
 `conduit run --preview.pipeline-arch-v2` exits with status 1 and prints `code: lifecycle_v2.shutdown_forced` after a
 SIGTERM or SIGINT when the pipelines did not drain inside the shutdown budget (#3492). A clean drain exits 0.
 
+This is a behavior change (v0.23): before, `conduit run` exited 0 after a forced stop, and embedders (the root `conduit`
+package) got nil from `Handle.Stop`. Now `conduit run` exits 1, and `Handle.Stop` returns an error carrying
+`lifecycle_v2.shutdown_forced` (find it with `conduiterr.Get`). Classic engine shutdown is unchanged.
+
 Nothing is lost. A forced stop acks nothing: records the destination had not acknowledged stay unacknowledged at the
 source and are delivered again on the next start, the same as after `kill -9`. Expect duplicates at the destination for
 those records.
