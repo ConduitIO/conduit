@@ -151,6 +151,13 @@ type Runtime struct {
 	// its (potentially multiple) callers gets there first — see CloseDB's doc.
 	closeDBOnce sync.Once
 	closeDBErr  error
+
+	// shutdownErr is the coded error Service.Shutdown returned when the
+	// process-exit stop was forced (lifecycle_v2.shutdown_forced). Written by
+	// the tomb goroutine registerCleanupV2 starts, read by Run after t.Wait,
+	// which returns only once that goroutine has: no lock needed. Run returns
+	// it, so the entrypoint exits non-zero for a forced stop (#3492).
+	shutdownErr error
 }
 
 // CloseDB closes r.DB exactly once, no matter how many times or from how many
@@ -920,7 +927,7 @@ func (r *Runtime) Run(ctx context.Context) (err error) {
 		// Block until tomb is dying, then wait for goroutines to stop running.
 		<-t.Dying()
 		r.logger.Warn(ctx).Msg("conduit is stopping, stand by for shutdown ...")
-		err = t.Wait()
+		err = exitError(t.Wait(), r.shutdownErr)
 	}()
 
 	// Register cleanup function that will run after tomb is killed
@@ -1123,16 +1130,20 @@ func (r *Runtime) registerCleanupV2(t *tomb.Tomb) {
 
 		// Invariant 7 (#2990): Shutdown arms the forced stop before it asks for
 		// the graceful one, so a pipeline wedged on a destination that never
-		// acks cannot hold the process past exitTimeout. It also stops the
-		// progress logger when it returns (see Service.Shutdown).
+		// acks cannot hold the process past exitTimeout. It joins what it
+		// started before returning, so the persister flush and the DB close
+		// below never run under a StopAll still touching pipelines (#3492).
 		err := ls.Shutdown(ctx, exitTimeout, func(left time.Duration) {
 			r.logger.Info(ctx).Msgf("waiting for pipelines to stop running (time left: %s)", left)
 		})
 		switch {
-		case err != nil && err != context.DeadlineExceeded:
+		case isShutdownForced(err):
+			// The drain was cut short. Run returns this, so the process exits
+			// non-zero and a supervisor can tell it from a clean drain.
+			r.logger.Warn(ctx).Err(err).Msg("pipelines did not drain gracefully, they were stopped forcefully")
+			r.shutdownErr = err
+		case err != nil:
 			r.logger.Warn(ctx).Err(err).Msg("some pipelines stopped with an error")
-		case err == context.DeadlineExceeded:
-			r.logger.Warn(ctx).Msg("some pipelines did not stop in time")
 		default:
 			r.logger.Info(ctx).Msg("all pipelines stopped gracefully")
 		}
@@ -1144,6 +1155,24 @@ func (r *Runtime) registerCleanupV2(t *tomb.Tomb) {
 
 		return nil
 	})
+}
+
+// isShutdownForced reports whether err is Service.Shutdown's forced-stop
+// error.
+func isShutdownForced(err error) bool {
+	ce, ok := conduiterr.Get(err)
+	return ok && ce.Code == lifecycle_v2.CodeShutdownForced
+}
+
+// exitError is what Run returns: the tomb's reason, except that a clean or
+// signal-requested exit (nil, context.Canceled) becomes shutdownErr when the
+// stop was forced. A real error that killed the tomb is kept: it is the
+// root cause, and it exits non-zero already.
+func exitError(tombErr, shutdownErr error) error {
+	if shutdownErr != nil && (tombErr == nil || cerrors.Is(tombErr, context.Canceled)) {
+		return shutdownErr
+	}
+	return tombErr
 }
 
 // newHTTPMetricsHandler builds the handler served at /metrics (see
