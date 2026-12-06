@@ -1,0 +1,20 @@
+version: "2.2"
+pipelines:
+  - id: sink-quoted
+    status: stopped
+    description: Migrated from Kafka Connect connector "sink-quoted" (io.confluent.connect.jdbc.JdbcSinkConnector) by conduit <VERSION>; report sha256:<REPORT_SHA256>
+    connectors:
+      - id: source
+        type: source
+        plugin: builtin:kafka
+        settings:
+          groupID: connect-sink-quoted
+          readFromBeginning: "true"
+          servers: ${KC_SINK_QUOTED_SOURCE_SERVERS}
+          topics: server.public.orders
+      - id: destination
+        type: destination
+        plugin: builtin:postgres
+        settings:
+          table: '{{ index .Metadata "opencdc.collection" }}'
+          url: ${KC_SINK_QUOTED_DESTINATION_URL}

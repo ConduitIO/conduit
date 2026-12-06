@@ -96,7 +96,7 @@ func TestService_SettingsResolverReachesInstances(t *testing.T) {
 	i3, err := svc3.Create(ctx, uuid.NewString(), TypeSource, "test-plugin", uuid.NewString(), Config{Name: "n"}, ProvisionTypeAPI)
 	is.NoErr(err)
 	t.Setenv("A", "x")
-	_, err = i3.resolveSettings(map[string]string{"k": "${A}"})
+	_, err = i3.pluginSettings(map[string]string{"k": "${A}"}, useConfigure, nil)
 	is.True(err != nil)
 }
 

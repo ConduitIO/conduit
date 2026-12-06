@@ -1,0 +1,30 @@
+schemaVersion: 1
+id: dbz-pg-smt-valuetokey
+family: debezium-postgres
+description: >-
+  ExtractNewRecordState, then ValueToKey on two columns with replace.null.with.default=false. Translates: an error processor on a nil after-image (Kafka Connect throws on a null value, so every delete fails it too), the old key emptied, and one field.set from per field, which fails a record that lacks a listed column (Kafka Connect throws Field does not exist) and copies a NULL column as NULL. It can fail a record, deletes included: a livelock under the default dead-letter queue until the engine-fatal codes of drift check A4 land. The pipeline stays stopped for the connector's own findings.
+provenance:
+  source: synthetic
+  ref: written for the SMT translators B5 (design 20261110-kafka-connect-smt-pack.md, drift check A-7)
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {debezium: "3.7.0.Final", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  notes: [kc.output_shape_differs]
+  entries:
+    - {key: transforms, status: translated, blocking: false}
+    - {key: transforms.unwrap.type, status: translated, blocking: false}
+    - {key: transforms.unwrap.replace.null.with.default, status: translated, blocking: false}
+    - {key: transforms.k.type, status: translated, blocking: false}
+    - {key: transforms.k.fields, status: translated, blocking: false}
+    - {key: transforms.k.replace.null.with.default, status: translated, blocking: false}
+    - {key: topic.prefix, status: unsupported, blocking: true, code: kc.target_capability_missing}
+covers:
+  - class: io.debezium.connector.postgresql.PostgresConnector
+    keys: [database.hostname, table.include.list, topic.prefix]
+emits:
+  - {plugin: builtin:postgres, role: source}
+  - {plugin: builtin:kafka, role: destination}
+run: {tier: offline}

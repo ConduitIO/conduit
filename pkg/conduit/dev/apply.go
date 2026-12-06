@@ -22,6 +22,7 @@ import (
 
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/pipeline"
+	"github.com/conduitio/conduit/pkg/provisioning"
 	"github.com/conduitio/conduit/pkg/provisioning/config"
 	"github.com/conduitio/conduit/pkg/provisioning/config/yaml"
 )
@@ -197,7 +198,16 @@ func (w *Watcher) applyPipeline(ctx context.Context, path string, desired config
 	// this package's doc. It does not, and must not, set the process-level
 	// --api.allow-live-restart-apply flag; that is a separate, independently
 	// -gated surface.
-	diff, err := w.provisioner.ApplyPlanLive(ctx, desired, plan.Hash, true)
+	//
+	// The pipeline comes from a file in pipelines.path, so it keeps file
+	// semantics: record it as file-owned, not as deployed. Otherwise a restart
+	// without --dev, after the file was removed, would resume it silently
+	// instead of removing it as for any file-provisioned pipeline.
+	// Invariant 3 / fail closed: this mark keeps a file pipeline from being read as deployed.
+	applyCtx := ctx
+	// guard: dev-file-origin tests=TestApply_MarksFileOrigin
+	applyCtx = provisioning.WithFileOrigin(applyCtx)
+	diff, err := w.provisioner.ApplyPlanLive(applyCtx, desired, plan.Hash, true)
 	dur := time.Since(start)
 	if err != nil {
 		w.reportRawError(ctx, path, desired.ID, cerrors.Errorf("could not apply pipeline %q: %w", desired.ID, err))

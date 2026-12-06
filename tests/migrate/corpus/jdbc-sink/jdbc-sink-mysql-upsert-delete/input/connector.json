@@ -1,0 +1,14 @@
+{
+  "name": "sink-mysql-upsert",
+  "connector.class": "io.confluent.connect.jdbc.JdbcSinkConnector",
+  "topics": "orders",
+  "connection.url": "jdbc:mysql://mysql.internal.example:3306/shop?sslMode=DISABLED",
+  "connection.user": "app",
+  "connection.password": "PLACEHOLDER_SECRET_DB_PASSWORD",
+  "pk.mode": "record_key",
+  "pk.fields": "id",
+  "insert.mode": "upsert",
+  "delete.enabled": "true",
+  "batch.size": "1000",
+  "table.name.format": "${topic}"
+}
