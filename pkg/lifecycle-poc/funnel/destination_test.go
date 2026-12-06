@@ -51,7 +51,7 @@ func TestDestinationTask_Do_Simple(t *testing.T) {
 		}
 	}
 
-	destinationMock.EXPECT().Ack(ctx).Return(acks, nil)
+	destinationMock.EXPECT().Ack(gomock.Any()).Return(acks, nil)
 
 	task := NewDestinationTask("test", destinationMock, logger, NoOpConnectorMetrics{})
 	err := task.Do(ctx, batch)
@@ -150,7 +150,7 @@ func TestDestinationTask_Do_FilteredAndNacks(t *testing.T) {
 		acks[i] = ack
 	}
 
-	destinationMock.EXPECT().Ack(ctx).Return(acks, nil)
+	destinationMock.EXPECT().Ack(gomock.Any()).Return(acks, nil)
 
 	task := NewDestinationTask("test", destinationMock, logger, NoOpConnectorMetrics{})
 	err := task.Do(ctx, batch)
@@ -189,10 +189,10 @@ func TestDestinationTask_Do_MultipleAcks(t *testing.T) {
 		}
 	}
 
-	call := destinationMock.EXPECT().Ack(ctx).Return(acks[0:3], nil).Call
-	call = destinationMock.EXPECT().Ack(ctx).Return(acks[3:6], nil).After(call)
-	call = destinationMock.EXPECT().Ack(ctx).Return(acks[6:7], nil).After(call)
-	destinationMock.EXPECT().Ack(ctx).Return(acks[7:10], nil).After(call)
+	call := destinationMock.EXPECT().Ack(gomock.Any()).Return(acks[0:3], nil).Call
+	call = destinationMock.EXPECT().Ack(gomock.Any()).Return(acks[3:6], nil).After(call)
+	call = destinationMock.EXPECT().Ack(gomock.Any()).Return(acks[6:7], nil).After(call)
+	destinationMock.EXPECT().Ack(gomock.Any()).Return(acks[7:10], nil).After(call)
 
 	task := NewDestinationTask("test", destinationMock, logger, NoOpConnectorMetrics{})
 	err := task.Do(ctx, batch)
@@ -224,9 +224,9 @@ func TestDestinationTask_Do_UnexpectedPosition(t *testing.T) {
 		}
 	}
 
-	call := destinationMock.EXPECT().Ack(ctx).Return(acks[0:3], nil).Call
+	call := destinationMock.EXPECT().Ack(gomock.Any()).Return(acks[0:3], nil).Call
 	// Note that we're skipping record 3 here
-	destinationMock.EXPECT().Ack(ctx).Return(acks[4:8], nil).After(call)
+	destinationMock.EXPECT().Ack(gomock.Any()).Return(acks[4:8], nil).After(call)
 
 	task := NewDestinationTask("test", destinationMock, logger, NoOpConnectorMetrics{})
 	err := task.Do(ctx, batch)
@@ -249,7 +249,7 @@ func TestDestinationTask_Do_TooManyAcks(t *testing.T) {
 	// Note that we're creating more acks than records
 	acks := make([]connector.DestinationAck, len(records)+1)
 
-	destinationMock.EXPECT().Ack(ctx).Return(acks, nil)
+	destinationMock.EXPECT().Ack(gomock.Any()).Return(acks, nil)
 
 	task := NewDestinationTask("test", destinationMock, logger, NoOpConnectorMetrics{})
 	err := task.Do(ctx, batch)
