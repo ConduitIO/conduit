@@ -687,7 +687,10 @@ func createServices(r *Runtime) error {
 
 	plService := pipeline.NewService(r.logger, r.DB)
 	connService := connector.NewService(r.logger, r.DB, r.connectorPersister,
-		connector.WithSettingsResolver(settingsResolver))
+		connector.WithSettingsResolver(settingsResolver),
+		// The same value the lifecycle services' recovery tracker uses (see
+		// errRecoveryCfg below), so a connector sees what the engine enforces.
+		connector.WithRecoveryBound(r.Config.Pipelines.ErrorRecovery.MaxSameRecordRetries))
 
 	// Engine-level host-egress ceiling (processors.egress.*). Its default is
 	// deny-all, so on a stock instance this passes a closed ceiling and every
@@ -738,7 +741,8 @@ func createServices(r *Runtime) error {
 		lifecycleService = lifecycle.NewService(r.logger, errRecoveryCfg, connService, procService, connPluginService, plService)
 	}
 
-	provisionService := provisioning.NewService(r.DB, r.logger, plService, connService, procService, connPluginService, lifecycleService, r.Config.Pipelines.Path)
+	provisionService := provisioning.NewService(r.DB, r.logger, plService, connService, procService, connPluginService, lifecycleService, r.Config.Pipelines.Path,
+		provisioning.WithStartupPositionReset(splitList(r.Config.Pipelines.AllowPositionReset)))
 	orc := orchestrator.NewOrchestrator(r.DB, r.logger, plService, connService, procService, connPluginService, procPluginService, lifecycleService)
 
 	r.Orchestrator = orc
@@ -1055,6 +1059,23 @@ func (r *Runtime) initProfiling(ctx context.Context) (deferred func(), err error
 			defer f.Close()
 			if err := pprof.Lookup("block").WriteTo(f, 0); err != nil {
 				r.logger.Err(ctx, err).Msg("could not write block profile")
+			}
+		})
+	}
+	if r.Config.Dev.MutexProfile != "" {
+		// Fraction 1 records every contention event. Diagnostic only: it
+		// slows a contended hot path, so no measured benchmark rate may come
+		// from a run that sets it.
+		runtime.SetMutexProfileFraction(1)
+		deferFunc(func() {
+			f, err := os.Create(r.Config.Dev.MutexProfile)
+			if err != nil {
+				r.logger.Err(ctx, err).Msg("could not create mutex profile")
+				return
+			}
+			defer f.Close()
+			if err := pprof.Lookup("mutex").WriteTo(f, 0); err != nil {
+				r.logger.Err(ctx, err).Msg("could not write mutex profile")
 			}
 		})
 	}

@@ -1,0 +1,20 @@
+version: "2.2"
+pipelines:
+  - id: es-url-list
+    status: stopped
+    description: Migrated from Kafka Connect connector "es-url-list" (io.confluent.connect.elasticsearch.ElasticsearchSinkConnector) by conduit <VERSION>; report sha256:<REPORT_SHA256>
+    connectors:
+      - id: source
+        type: source
+        plugin: builtin:kafka
+        settings:
+          groupID: connect-es-url-list
+          readFromBeginning: "true"
+          servers: ${KC_ES_URL_LIST_SOURCE_SERVERS}
+          topics: orders
+      - id: destination
+        type: destination
+        plugin: elasticsearch
+        settings:
+          host: ${KC_ES_URL_LIST_DESTINATION_HOST}
+          version: ${KC_ES_URL_LIST_ES_VERSION}

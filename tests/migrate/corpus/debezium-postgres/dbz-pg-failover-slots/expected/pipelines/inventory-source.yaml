@@ -9,7 +9,7 @@ pipelines:
         plugin: builtin:postgres
         settings:
           tables: ${KC_INVENTORY_SOURCE_SOURCE_TABLES}
-          url: host=pgbouncer.internal.example port=5432 user=user password=${KC_INVENTORY_SOURCE_DATABASE_PASSWORD} dbname=inventorydb
+          url: ${KC_INVENTORY_SOURCE_SOURCE_URL}
       - id: destination
         type: destination
         plugin: builtin:kafka

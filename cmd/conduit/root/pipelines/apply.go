@@ -48,9 +48,10 @@ type ApplyArgs struct {
 type ApplyFlags struct {
 	conduit.Config
 
-	PlanHash string `long:"plan-hash" usage:"the hash from 'conduit pipelines deploy' to apply; required unless --yes"`
-	Yes      bool   `long:"yes" short:"y" usage:"apply the freshly recomputed plan directly, without requiring --plan-hash"`
-	NoColor  bool   `long:"no-color" usage:"disable colored/glyph output even on a color-capable terminal"`
+	PlanHash           string `long:"plan-hash" usage:"the hash from 'conduit pipelines deploy' to apply; required unless --yes"`
+	Yes                bool   `long:"yes" short:"y" usage:"apply the freshly recomputed plan directly, without requiring --plan-hash"`
+	NoColor            bool   `long:"no-color" usage:"disable colored/glyph output even on a color-capable terminal"`
+	AllowPositionReset bool   `long:"allow-position-reset" usage:"allow the apply to DELETE the stored source position of a source connector that the plan removes, renames or recreates; the replacement starts with no position (duplicates, or skipped records for a source that starts at the end). Refused without it"`
 }
 
 // ApplyCommand implements `conduit pipelines apply <file>`: recompute the
@@ -145,6 +146,11 @@ func (c *ApplyCommand) ExecuteWithResult(ctx context.Context) (cecdysis.Outcome,
 	}
 	defer closeSvc() //nolint:errcheck // best-effort cleanup; nothing left to report to if this fails
 
+	var applyOpts []provisioning.ApplyOption
+	if c.flags.AllowPositionReset {
+		applyOpts = append(applyOpts, provisioning.WithPositionReset())
+	}
+
 	hash := c.flags.PlanHash
 	if hash == "" {
 		// --yes with no --plan-hash: apply whatever the current plan is,
@@ -155,9 +161,14 @@ func (c *ApplyCommand) ExecuteWithResult(ctx context.Context) (cecdysis.Outcome,
 			return cecdysis.Outcome{}, err
 		}
 		hash = fresh.Hash
+		// Refuse before applying, with the plan in hand; ApplyPlan checks the
+		// same thing server-side.
+		if err := fresh.CheckPositionReset(applyOpts...); err != nil {
+			return cecdysis.Outcome{}, err
+		}
 	}
 
-	diff, err := svc.ApplyPlan(ctx, desired, hash)
+	diff, err := svc.ApplyPlan(ctx, desired, hash, applyOpts...)
 	if err != nil {
 		return cecdysis.Outcome{}, err // AC-7 (stale, exit 2) / AC-13 (running, exit 2) surface here
 	}

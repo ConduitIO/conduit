@@ -2,7 +2,7 @@ schemaVersion: 1
 id: jdbc-src-url-param-credentials
 family: jdbc-source
 description: >-
-  Hostile url parameters on both dialects' shape: a user decoded from the url that carries an at sign and a port (a%40evil.internal.example%3A5432), which would move the host if it were concatenated. The central credential check refuses it as a blocking entry and nothing of it reaches the pipeline.
+  Hostile url parameters on both dialects' shape: a user decoded from the url that carries an at sign and a port (a%40evil.internal.example%3A5432), which would move the host if it were concatenated. The central credential check refuses it as a blocking entry and nothing of it reaches the pipeline. The url also carries a literal password, and the kc.secret_plaintext note is emitted anyway: secret detection does not depend on the url translating.
 provenance:
   source: synthetic
   ref: written for the JDBC source rules (migrate kafka-connect, v0.23)
@@ -12,7 +12,7 @@ upstream: {kafka-connect-jdbc: "10.9.10", connect: "4.2"}
 command: {args: [migrate, kafka-connect, input/connector.json]}
 expect:
   exitCode: 2
-  notes: [kc.output_shape_differs, kc.setting_required, kc.converter_unknown]
+  notes: [kc.output_shape_differs, kc.setting_required, kc.converter_unknown, kc.secret_plaintext]
   entries:
     - {key: connection.url, status: unsupported, blocking: true, code: kc.key_unsupported}
 covers:

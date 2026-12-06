@@ -29,13 +29,18 @@ import (
 // mysql: ConduitIO/conduit-connector-mysql v0.6.0.
 var standaloneRequired = map[string]map[string][]string{
 	pluginMySQL: {"source": {settingDSN, settingTables}, roleDestination: {settingDSN}},
+	// elasticsearch: ConduitIO/conduit-connector-elasticsearch v0.6.1. The
+	// destination also requires version, which no Kafka Connect key provides:
+	// the elasticsearch-sink finisher writes it as a variable.
+	pluginElasticsearch: {roleDestination: {"host", "version"}},
 }
 
 const (
-	roleDestination = "destination"
-	settingDSN      = "dsn"
-	pluginMySQL     = "mysql"
-	settingTables   = "tables"
+	roleDestination     = "destination"
+	settingDSN          = "dsn"
+	pluginMySQL         = "mysql"
+	pluginElasticsearch = "elasticsearch"
+	settingTables       = "tables"
 )
 
 // StandaloneRequired returns the required settings of a standalone connector's

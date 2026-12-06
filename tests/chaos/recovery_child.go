@@ -103,6 +103,9 @@ const (
 	// Write slow; see lcChildConfig.destWriteDelayMS.
 	envLCDestWriteDelayMS = "CONDUIT_CHAOS_LC_DEST_WRITE_DELAY_MS"
 	envLCDestSlowAfter    = "CONDUIT_CHAOS_LC_DEST_SLOW_AFTER"
+	// envLCDestAckEvery makes the destination ack in whole groups; see
+	// lcChildConfig.destAckEvery.
+	envLCDestAckEvery = "CONDUIT_CHAOS_LC_DEST_ACK_EVERY"
 	// envLCAwaitSigterm selects the arch-v2 SIGTERM variant (see
 	// lcChildConfig.awaitSigterm).
 	envLCAwaitSigterm = "CONDUIT_CHAOS_LC_AWAIT_SIGTERM"
@@ -235,6 +238,13 @@ type lcChildConfig struct {
 	// request).
 	destWriteDelayMS int
 	destSlowAfter    uint64
+	// destAckEvery makes the destination model a connector that buffers: it
+	// durably records every record at once but acknowledges only whole groups
+	// of destAckEvery records, so up to destAckEvery-1 recorded records are
+	// held without an ack however long it waits. 0 acks every request at once.
+	// It is the destination of the write-ahead scenarios (#2990): the engine
+	// has to keep writing for the group to complete.
+	destAckEvery int
 
 	// graceful selects the child's two variants (see runChildLifecycle):
 	// false is the crashable variant used by both of recovery_test.go's
@@ -283,6 +293,7 @@ func (c lcChildConfig) env() []string {
 		envLCDestBatchDelayMS + "=" + strconv.Itoa(c.destBatchDelayMS),
 		envLCDestWriteDelayMS + "=" + strconv.Itoa(c.destWriteDelayMS),
 		envLCDestSlowAfter + "=" + strconv.FormatUint(c.destSlowAfter, 10),
+		envLCDestAckEvery + "=" + strconv.Itoa(c.destAckEvery),
 		envLCAwaitSigterm + "=" + strconv.FormatBool(c.awaitSigterm),
 		envLCGraceful + "=" + strconv.FormatBool(c.graceful),
 		envLCEngine + "=" + c.engine,
@@ -312,6 +323,7 @@ type lcChildEnv struct {
 	destBatchDelayMS int
 	destWriteDelayMS int
 	destSlowAfter    uint64
+	destAckEvery     int
 	awaitSigterm     bool
 
 	graceful          bool
@@ -390,6 +402,7 @@ func parseLCChildEnv() lcChildEnv { //nolint:gocyclo // one flat branch per env 
 	}{
 		{envLCDestBatchDelayMS, &cfg.destBatchDelayMS},
 		{envLCDestWriteDelayMS, &cfg.destWriteDelayMS},
+		{envLCDestAckEvery, &cfg.destAckEvery},
 	} {
 		raw := os.Getenv(v.env)
 		if raw == "" {
@@ -797,6 +810,9 @@ type recoveryDestinationPlugin struct {
 	// lcChildConfig.destWriteDelayMS.
 	writeDelay time.Duration
 	slowAfter  uint64
+	// ackEvery, when positive, holds acks until a whole group of this many
+	// recorded records is complete. See lcChildConfig.destAckEvery.
+	ackEvery int
 }
 
 var _ pconnector.DestinationPlugin = (*recoveryDestinationPlugin)(nil)
@@ -834,6 +850,7 @@ func (p *recoveryDestinationPlugin) Run(ctx context.Context, stream pconnector.D
 // this ordering makes any violation of it a genuine engine bug, not an
 // artifact of the test double.
 func (p *recoveryDestinationPlugin) loop(server pconnector.DestinationRunStreamServer) {
+	var held []pconnector.DestinationRunResponseAck // recorded, not yet acked (ackEvery)
 	for {
 		req, err := server.Recv()
 		if err != nil {
@@ -858,20 +875,21 @@ func (p *recoveryDestinationPlugin) loop(server pconnector.DestinationRunStreamS
 		if slow {
 			time.Sleep(p.writeDelay / 2)
 		}
-		acks := make([]pconnector.DestinationRunResponseAck, 0, len(req.Records))
-		for _, r := range req.Records {
-			if pos, err := decodePosition(r.Position); err == nil {
-				if err := p.log.Record("", pos); err != nil { // single-source scenario: no sourceID to disambiguate
-					fmt.Fprintf(os.Stderr, "%s: lc dest plugin: durable record failed: %v\n", markerFatal, err)
-					os.Exit(exitOpenOtherError)
-				}
-				printProgress(markerLCDestWrite, pos)
-			}
-			acks = append(acks, pconnector.DestinationRunResponseAck{Position: r.Position})
-		}
+		acks := p.record(req.Records)
 		if slow {
 			time.Sleep(p.writeDelay / 2)
 		}
+		if p.ackEvery > 0 {
+			// A buffering destination: every record above is durable, but only a
+			// complete group is acknowledged. A trailing partial group stays held.
+			held = append(held, acks...)
+			n := len(held) / p.ackEvery * p.ackEvery
+			if n == 0 {
+				continue
+			}
+			acks, held = held[:n:n], held[n:]
+		}
+
 		// The records are durably delivered above; only their acks wait.
 		if p.holdAcks != nil {
 			select {
@@ -883,6 +901,23 @@ func (p *recoveryDestinationPlugin) loop(server pconnector.DestinationRunStreamS
 			return // stream closed
 		}
 	}
+}
+
+// record durably records every record of a write request and returns the acks
+// that would answer it.
+func (p *recoveryDestinationPlugin) record(recs []opencdc.Record) []pconnector.DestinationRunResponseAck {
+	acks := make([]pconnector.DestinationRunResponseAck, 0, len(recs))
+	for _, r := range recs {
+		if pos, err := decodePosition(r.Position); err == nil {
+			if err := p.log.Record("", pos); err != nil { // single-source scenario: no sourceID to disambiguate
+				fmt.Fprintf(os.Stderr, "%s: lc dest plugin: durable record failed: %v\n", markerFatal, err)
+				os.Exit(exitOpenOtherError)
+			}
+			printProgress(markerLCDestWrite, pos)
+		}
+		acks = append(acks, pconnector.DestinationRunResponseAck{Position: r.Position})
+	}
+	return acks
 }
 
 func (p *recoveryDestinationPlugin) Stop(context.Context, pconnector.DestinationStopRequest) (pconnector.DestinationStopResponse, error) {
@@ -957,6 +992,7 @@ type lcDestDispenser struct {
 	holdAcks   <-chan struct{}
 	writeDelay time.Duration
 	slowAfter  uint64
+	ackEvery   int
 }
 
 var _ connectorPlugin.Dispenser = (*lcDestDispenser)(nil)
@@ -970,7 +1006,7 @@ func (d *lcDestDispenser) DispenseSource() (connectorPlugin.SourcePlugin, error)
 }
 
 func (d *lcDestDispenser) DispenseDestination() (connectorPlugin.DestinationPlugin, error) {
-	return &recoveryDestinationPlugin{log: d.log, holdAcks: d.holdAcks, writeDelay: d.writeDelay, slowAfter: d.slowAfter}, nil
+	return &recoveryDestinationPlugin{log: d.log, holdAcks: d.holdAcks, writeDelay: d.writeDelay, slowAfter: d.slowAfter, ackEvery: d.ackEvery}, nil
 }
 
 // lcConnectorService fulfills pkg/lifecycle-poc.ConnectorService: a fixed,
@@ -1202,6 +1238,7 @@ func buildLifecycleChild(ctx context.Context, cfg lcChildEnv) (*childLifecycleBu
 		destInstance.Plugin: &lcDestDispenser{
 			log: mainLog, holdAcks: holdAcks,
 			writeDelay: time.Duration(cfg.destWriteDelayMS) * time.Millisecond, slowAfter: cfg.destSlowAfter,
+			ackEvery: cfg.destAckEvery,
 		},
 		dlqInstance.Plugin: &lcDestDispenser{log: dlqLog},
 	}
