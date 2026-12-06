@@ -327,8 +327,8 @@
             "pointer": "/consumer.group.id"
           },
           "code": "kc.key_unsupported",
-          "reason": "A setting of MirrorMaker's source consumer with no Kafka connector equivalent; MirrorMaker assigns partitions itself, so group.id has no effect either.",
-          "fix": "None needed; the Kafka connector's defaults apply.",
+          "reason": "A setting of MirrorMaker's source consumer with no Kafka connector equivalent. MirrorMaker assigns partitions itself, so group.id and the rebalance keys have no effect; throughput, buffer and timing keys need no action; a key the rules above do not name could still change what is read.",
+          "fix": "Review the key; if it changes which records are read (isolation, offsets, interceptors), check it by hand. Otherwise the Kafka connector's defaults apply.",
           "blocking": false
         },
         {
@@ -339,8 +339,8 @@
             "pointer": "/source.cluster.max.poll.records"
           },
           "code": "kc.key_unsupported",
-          "reason": "A source-cluster client setting with no Kafka connector equivalent (tuning, buffers, fetch sizes).",
-          "fix": "None needed; the Kafka connector's defaults apply.",
+          "reason": "MirrorMaker ignores this key. Its source.cluster. layer keeps only bootstrap.servers, security.protocol and the ssl. and sasl. client keys (MirrorClientConfig.CLIENT_CONFIG_DEF), so it never reaches MirrorMaker's consumer, and the migrated pipeline needs no setting for it. The key that does reach the consumer is consumer.<key> or source.consumer.<key>.",
+          "fix": "Nothing to carry over; remove the key, or set it as consumer.<key> if it was meant to apply.",
           "blocking": false
         },
         {
@@ -351,8 +351,8 @@
             "pointer": "/source.cluster.receive.buffer.bytes"
           },
           "code": "kc.key_unsupported",
-          "reason": "A source-cluster client setting with no Kafka connector equivalent (tuning, buffers, fetch sizes).",
-          "fix": "None needed; the Kafka connector's defaults apply.",
+          "reason": "MirrorMaker ignores this key. Its source.cluster. layer keeps only bootstrap.servers, security.protocol and the ssl. and sasl. client keys (MirrorClientConfig.CLIENT_CONFIG_DEF), so it never reaches MirrorMaker's consumer, and the migrated pipeline needs no setting for it. The key that does reach the consumer is consumer.<key> or source.consumer.<key>.",
+          "fix": "Nothing to carry over; remove the key, or set it as consumer.<key> if it was meant to apply.",
           "blocking": false
         },
         {
@@ -363,8 +363,8 @@
             "pointer": "/source.cluster.send.buffer.bytes"
           },
           "code": "kc.key_unsupported",
-          "reason": "A source-cluster client setting with no Kafka connector equivalent (tuning, buffers, fetch sizes).",
-          "fix": "None needed; the Kafka connector's defaults apply.",
+          "reason": "MirrorMaker ignores this key. Its source.cluster. layer keeps only bootstrap.servers, security.protocol and the ssl. and sasl. client keys (MirrorClientConfig.CLIENT_CONFIG_DEF), so it never reaches MirrorMaker's consumer, and the migrated pipeline needs no setting for it. The key that does reach the consumer is consumer.<key> or source.consumer.<key>.",
+          "fix": "Nothing to carry over; remove the key, or set it as consumer.<key> if it was meant to apply.",
           "blocking": false
         },
         {
@@ -375,8 +375,8 @@
             "pointer": "/source.cluster.max.partition.fetch.bytes"
           },
           "code": "kc.key_unsupported",
-          "reason": "A source-cluster client setting with no Kafka connector equivalent (tuning, buffers, fetch sizes).",
-          "fix": "None needed; the Kafka connector's defaults apply.",
+          "reason": "MirrorMaker ignores this key. Its source.cluster. layer keeps only bootstrap.servers, security.protocol and the ssl. and sasl. client keys (MirrorClientConfig.CLIENT_CONFIG_DEF), so it never reaches MirrorMaker's consumer, and the migrated pipeline needs no setting for it. The key that does reach the consumer is consumer.<key> or source.consumer.<key>.",
+          "fix": "Nothing to carry over; remove the key, or set it as consumer.<key> if it was meant to apply.",
           "blocking": false
         },
         {
@@ -387,8 +387,8 @@
             "pointer": "/source.cluster.message.max.bytes"
           },
           "code": "kc.key_unsupported",
-          "reason": "A source-cluster client setting with no Kafka connector equivalent (tuning, buffers, fetch sizes).",
-          "fix": "None needed; the Kafka connector's defaults apply.",
+          "reason": "MirrorMaker ignores this key. Its source.cluster. layer keeps only bootstrap.servers, security.protocol and the ssl. and sasl. client keys (MirrorClientConfig.CLIENT_CONFIG_DEF), so it never reaches MirrorMaker's consumer, and the migrated pipeline needs no setting for it. The key that does reach the consumer is consumer.<key> or source.consumer.<key>.",
+          "fix": "Nothing to carry over; remove the key, or set it as consumer.<key> if it was meant to apply.",
           "blocking": false
         },
         {
@@ -399,8 +399,8 @@
             "pointer": "/source.cluster.compression.type"
           },
           "code": "kc.key_unsupported",
-          "reason": "A source-cluster client setting with no Kafka connector equivalent (tuning, buffers, fetch sizes).",
-          "fix": "None needed; the Kafka connector's defaults apply.",
+          "reason": "MirrorMaker ignores this key. Its source.cluster. layer keeps only bootstrap.servers, security.protocol and the ssl. and sasl. client keys (MirrorClientConfig.CLIENT_CONFIG_DEF), so it never reaches MirrorMaker's consumer, and the migrated pipeline needs no setting for it. The key that does reach the consumer is consumer.<key> or source.consumer.<key>.",
+          "fix": "Nothing to carry over; remove the key, or set it as consumer.<key> if it was meant to apply.",
           "blocking": false
         },
         {
@@ -411,8 +411,8 @@
             "pointer": "/source.cluster.max.request.size"
           },
           "code": "kc.key_unsupported",
-          "reason": "A source-cluster client setting with no Kafka connector equivalent (tuning, buffers, fetch sizes).",
-          "fix": "None needed; the Kafka connector's defaults apply.",
+          "reason": "MirrorMaker ignores this key. Its source.cluster. layer keeps only bootstrap.servers, security.protocol and the ssl. and sasl. client keys (MirrorClientConfig.CLIENT_CONFIG_DEF), so it never reaches MirrorMaker's consumer, and the migrated pipeline needs no setting for it. The key that does reach the consumer is consumer.<key> or source.consumer.<key>.",
+          "fix": "Nothing to carry over; remove the key, or set it as consumer.<key> if it was meant to apply.",
           "blocking": false
         },
         {
@@ -423,8 +423,8 @@
             "pointer": "/source.cluster.buffer.memory"
           },
           "code": "kc.key_unsupported",
-          "reason": "A source-cluster client setting with no Kafka connector equivalent (tuning, buffers, fetch sizes).",
-          "fix": "None needed; the Kafka connector's defaults apply.",
+          "reason": "MirrorMaker ignores this key. Its source.cluster. layer keeps only bootstrap.servers, security.protocol and the ssl. and sasl. client keys (MirrorClientConfig.CLIENT_CONFIG_DEF), so it never reaches MirrorMaker's consumer, and the migrated pipeline needs no setting for it. The key that does reach the consumer is consumer.<key> or source.consumer.<key>.",
+          "fix": "Nothing to carry over; remove the key, or set it as consumer.<key> if it was meant to apply.",
           "blocking": false
         },
         {
@@ -435,8 +435,8 @@
             "pointer": "/source.cluster.batch.size"
           },
           "code": "kc.key_unsupported",
-          "reason": "A source-cluster client setting with no Kafka connector equivalent (tuning, buffers, fetch sizes).",
-          "fix": "None needed; the Kafka connector's defaults apply.",
+          "reason": "MirrorMaker ignores this key. Its source.cluster. layer keeps only bootstrap.servers, security.protocol and the ssl. and sasl. client keys (MirrorClientConfig.CLIENT_CONFIG_DEF), so it never reaches MirrorMaker's consumer, and the migrated pipeline needs no setting for it. The key that does reach the consumer is consumer.<key> or source.consumer.<key>.",
+          "fix": "Nothing to carry over; remove the key, or set it as consumer.<key> if it was meant to apply.",
           "blocking": false
         },
         {
@@ -447,8 +447,8 @@
             "pointer": "/target.cluster.max.poll.records"
           },
           "code": "kc.key_unsupported",
-          "reason": "A target-cluster client setting of MirrorMaker's admin and offset-sync clients, with no Kafka connector equivalent.",
-          "fix": "None needed; the Kafka connector's defaults apply.",
+          "reason": "A target-cluster client setting of MirrorMaker's admin (topic and ACL sync) and offset-sync clients. The records are written by Kafka Connect's producer (producer.override.*), and the migrated pipeline syncs no offsets, so this key never touches a record.",
+          "fix": "Nothing to carry over; the migrated pipeline uses neither client.",
           "blocking": false
         },
         {
@@ -459,8 +459,8 @@
             "pointer": "/target.cluster.receive.buffer.bytes"
           },
           "code": "kc.key_unsupported",
-          "reason": "A target-cluster client setting of MirrorMaker's admin and offset-sync clients, with no Kafka connector equivalent.",
-          "fix": "None needed; the Kafka connector's defaults apply.",
+          "reason": "A target-cluster client setting of MirrorMaker's admin (topic and ACL sync) and offset-sync clients. The records are written by Kafka Connect's producer (producer.override.*), and the migrated pipeline syncs no offsets, so this key never touches a record.",
+          "fix": "Nothing to carry over; the migrated pipeline uses neither client.",
           "blocking": false
         },
         {
@@ -471,8 +471,8 @@
             "pointer": "/target.cluster.send.buffer.bytes"
           },
           "code": "kc.key_unsupported",
-          "reason": "A target-cluster client setting of MirrorMaker's admin and offset-sync clients, with no Kafka connector equivalent.",
-          "fix": "None needed; the Kafka connector's defaults apply.",
+          "reason": "A target-cluster client setting of MirrorMaker's admin (topic and ACL sync) and offset-sync clients. The records are written by Kafka Connect's producer (producer.override.*), and the migrated pipeline syncs no offsets, so this key never touches a record.",
+          "fix": "Nothing to carry over; the migrated pipeline uses neither client.",
           "blocking": false
         },
         {
@@ -483,8 +483,8 @@
             "pointer": "/target.cluster.max.partition.fetch.bytes"
           },
           "code": "kc.key_unsupported",
-          "reason": "A target-cluster client setting of MirrorMaker's admin and offset-sync clients, with no Kafka connector equivalent.",
-          "fix": "None needed; the Kafka connector's defaults apply.",
+          "reason": "A target-cluster client setting of MirrorMaker's admin (topic and ACL sync) and offset-sync clients. The records are written by Kafka Connect's producer (producer.override.*), and the migrated pipeline syncs no offsets, so this key never touches a record.",
+          "fix": "Nothing to carry over; the migrated pipeline uses neither client.",
           "blocking": false
         },
         {
@@ -495,8 +495,8 @@
             "pointer": "/target.cluster.message.max.bytes"
           },
           "code": "kc.key_unsupported",
-          "reason": "A target-cluster client setting of MirrorMaker's admin and offset-sync clients, with no Kafka connector equivalent.",
-          "fix": "None needed; the Kafka connector's defaults apply.",
+          "reason": "A target-cluster client setting of MirrorMaker's admin (topic and ACL sync) and offset-sync clients. The records are written by Kafka Connect's producer (producer.override.*), and the migrated pipeline syncs no offsets, so this key never touches a record.",
+          "fix": "Nothing to carry over; the migrated pipeline uses neither client.",
           "blocking": false
         },
         {
@@ -507,8 +507,8 @@
             "pointer": "/target.cluster.compression.type"
           },
           "code": "kc.key_unsupported",
-          "reason": "A target-cluster client setting of MirrorMaker's admin and offset-sync clients, with no Kafka connector equivalent.",
-          "fix": "None needed; the Kafka connector's defaults apply.",
+          "reason": "A target-cluster client setting of MirrorMaker's admin (topic and ACL sync) and offset-sync clients. The records are written by Kafka Connect's producer (producer.override.*), and the migrated pipeline syncs no offsets, so this key never touches a record.",
+          "fix": "Nothing to carry over; the migrated pipeline uses neither client.",
           "blocking": false
         },
         {
@@ -519,8 +519,8 @@
             "pointer": "/target.cluster.max.request.size"
           },
           "code": "kc.key_unsupported",
-          "reason": "A target-cluster client setting of MirrorMaker's admin and offset-sync clients, with no Kafka connector equivalent.",
-          "fix": "None needed; the Kafka connector's defaults apply.",
+          "reason": "A target-cluster client setting of MirrorMaker's admin (topic and ACL sync) and offset-sync clients. The records are written by Kafka Connect's producer (producer.override.*), and the migrated pipeline syncs no offsets, so this key never touches a record.",
+          "fix": "Nothing to carry over; the migrated pipeline uses neither client.",
           "blocking": false
         },
         {
@@ -531,8 +531,8 @@
             "pointer": "/target.cluster.buffer.memory"
           },
           "code": "kc.key_unsupported",
-          "reason": "A target-cluster client setting of MirrorMaker's admin and offset-sync clients, with no Kafka connector equivalent.",
-          "fix": "None needed; the Kafka connector's defaults apply.",
+          "reason": "A target-cluster client setting of MirrorMaker's admin (topic and ACL sync) and offset-sync clients. The records are written by Kafka Connect's producer (producer.override.*), and the migrated pipeline syncs no offsets, so this key never touches a record.",
+          "fix": "Nothing to carry over; the migrated pipeline uses neither client.",
           "blocking": false
         },
         {
@@ -543,8 +543,8 @@
             "pointer": "/target.cluster.batch.size"
           },
           "code": "kc.key_unsupported",
-          "reason": "A target-cluster client setting of MirrorMaker's admin and offset-sync clients, with no Kafka connector equivalent.",
-          "fix": "None needed; the Kafka connector's defaults apply.",
+          "reason": "A target-cluster client setting of MirrorMaker's admin (topic and ACL sync) and offset-sync clients. The records are written by Kafka Connect's producer (producer.override.*), and the migrated pipeline syncs no offsets, so this key never touches a record.",
+          "fix": "Nothing to carry over; the migrated pipeline uses neither client.",
           "blocking": false
         },
         {
