@@ -36,4 +36,16 @@ restarts until you resolve it.
   again: the pipeline is deleted on that restart, with its connectors and positions. There is no
   other delete for a config-managed pipeline (`orchestrator.immutable_provisioned_by_config`).
 - Pipelines deployed on v0.17 to v0.22 and still in the store when you upgrade come up in this
-  state once, because they have no record. Apply them as above.
+  state once, because they have no record. Their connectors are stored under doubled ids
+  (`<pipeline>:<pipeline>:<id>`). The planner recognises that exact shape as the connector
+  `<id>` of the file, keeps the stored id, and so an unchanged file plans no changes and keeps
+  every source position. Resume them with `conduit pipelines apply <file> --yes` using the unchanged
+  file. Use `apply`, not `deploy --apply`: `deploy` skips the apply call when the plan is empty, so
+  nothing is recorded and the next restart reports the same error. Then `conduit pipelines start <id>`.
+- If the plan shows `provisioning.connector.delete_drops_position` for such a pipeline, the file
+  differs from what was deployed (a renamed or removed source, or a changed plugin or type). Do
+  not pass `--allow-position-reset` to get past it: the replacement source starts with no
+  position, so it re-reads from its start (duplicates) or, for a source that starts at the end
+  (Kafka without `readFromBeginning`), skips every record produced since. Restore the file to
+  what was deployed, apply it, and make the change as a separate reviewed apply. See
+  [position-reset-refused](position-reset-refused.md).

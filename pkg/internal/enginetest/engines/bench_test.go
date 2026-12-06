@@ -46,6 +46,11 @@ type benchShape struct {
 	// fake's own. Both zero keeps the synchronous task.
 	engineBatchSize  int
 	engineBatchDelay time.Duration
+	// pipelined builds the arch-v2 destination task as Service does for a single
+	// destination (SetPipelined), which is what a production pipeline runs: the
+	// flusher and, since #2990, the acker. The other shapes keep the synchronous
+	// task, so they do not move with changes to the pipelined path. arch-v2 only.
+	pipelined bool
 	// skip lists engines that cannot run the shape, with the reason.
 	skip map[string]string
 }
@@ -106,7 +111,42 @@ var benchShapes = []benchShape{
 		src: enginetest.SourceConfig{BatchSize: 1000},
 		dst: enginetest.DestinationConfig{AckLatency: time.Millisecond},
 	},
+
+	// The shapes below run the pipelined destination task, the one a production
+	// pipeline with a single destination uses (#2990). On a revision before the
+	// write-ahead an unbatched destination ignores the pipelining and a batched
+	// one writes a flush and waits for its acks, so these are the shapes that
+	// move with it.
+	{
+		name: "1x1-pipelined", records: 10_000, sources: 1, dests: 1,
+		pipelined: true, skip: map[string]string{"v1": pipelinedV2Only},
+	},
+	{
+		name: "1x1-srcbatch100-pipelined", records: 10_000, sources: 1, dests: 1,
+		src:       enginetest.SourceConfig{BatchSize: 100},
+		pipelined: true, skip: map[string]string{"v1": pipelinedV2Only},
+	},
+	{
+		name: "1x1-acklatency100us-pipelined", records: 2_000, sources: 1, dests: 1,
+		dst:       enginetest.DestinationConfig{AckLatency: 100 * time.Microsecond},
+		pipelined: true, skip: map[string]string{"v1": pipelinedV2Only},
+	},
+	{
+		name: "1x1-parity-nobatch-pipelined", records: 20_000, sources: 1, dests: 1,
+		src:       enginetest.SourceConfig{BatchSize: 1000},
+		dst:       enginetest.DestinationConfig{AckLatency: time.Millisecond},
+		pipelined: true, skip: map[string]string{"v1": pipelinedV2Only},
+	},
+	{
+		name: "1x1-parity-sizematched-pipelined", records: 20_000, sources: 1, dests: 1,
+		src:             enginetest.SourceConfig{BatchSize: 1000},
+		dst:             enginetest.DestinationConfig{AckLatency: time.Millisecond},
+		engineBatchSize: 1000, engineBatchDelay: 100 * time.Millisecond,
+		pipelined: true, skip: map[string]string{"v1": pipelinedV2Only},
+	},
 }
+
+const pipelinedV2Only = "the pipelined destination task is arch-v2's"
 
 // BenchmarkEngine runs each shape on each engine. One iteration is one full
 // pipeline run: start, move records*sources records, stop, tear down. The
@@ -184,5 +224,6 @@ func (s benchShape) topology() engines.Topology {
 	}
 	t.DestBatchSize = s.engineBatchSize
 	t.DestBatchDelay = s.engineBatchDelay
+	t.DestPipelined = s.pipelined
 	return t
 }
