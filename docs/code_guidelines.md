@@ -80,9 +80,9 @@ We have 3 test suites:
 
 ### Guard markers
 
-A guard is an `if` statement, a call statement or a plain `=` assignment (never `:=`) that stops a data-path invariant from being
-violated: a refusal to start, an ack check, a wait that keeps shutdown from returning early. A test
-suite that stays green when the guard is deleted does not protect it, so guards are marked and
+A guard is an `if` statement, a call statement or a plain `=` assignment (never `:=`) that stops a
+data-path invariant from being violated: a refusal to start, an ack check, a wait that keeps shutdown
+from returning early. A test suite that stays green when the guard is deleted does not protect it, so guards are marked and
 checked mechanically.
 
 Put `// guard: <name> tests=<regexp>` on the line directly above the statement (or trailing it). `tests=` is
