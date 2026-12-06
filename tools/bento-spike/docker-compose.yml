@@ -1,0 +1,8 @@
+# NATS JetStream for the kill -9 test. Run it through run.sh, which names the
+# compose project uniquely and removes only that project.
+services:
+  nats:
+    image: nats:2.10.22-alpine
+    command: ["-js", "-m", "8222"]
+    ports:
+      - "127.0.0.1:${SPIKE_NATS_PORT:-56190}:4222"
