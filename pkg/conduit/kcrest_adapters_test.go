@@ -151,7 +151,9 @@ func TestKCUpdateIsAtomicAgainstRacingStarts(t *testing.T) {
 }
 
 // newPipelineWithSource creates, through the orchestrator, a pipeline with a
-// generator source and a log destination and returns its ID and the source.
+// generator source and a log destination and returns its ID and the live source
+// instance the connector service keeps (the orchestrator returns a snapshot,
+// #3651), so a test can give it a state the way a running source does.
 func newPipelineWithSource(t *testing.T, a *secAPI) (string, *connector.Instance) {
 	t.Helper()
 	is := is.New(t)
@@ -165,7 +167,9 @@ func newPipelineWithSource(t *testing.T, a *secAPI) (string, *connector.Instance
 	is.NoErr(err)
 	_, err = o.Connectors.Create(ctx, connector.TypeDestination, "builtin:log", pl.ID, connector.Config{Name: "dst"})
 	is.NoErr(err)
-	return pl.ID, src
+	live, err := a.r.connectorService.Get(ctx, src.ID)
+	is.NoErr(err)
+	return pl.ID, live
 }
 
 func TestKCPositions(t *testing.T) {

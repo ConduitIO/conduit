@@ -470,9 +470,12 @@ func (s *Service) Update(ctx context.Context, id string, plugin string, data Con
 		s.logger.Warn(ctx).Msgf("connector plugin changing from %v to %v, "+
 			"this may lead to unexpected behavior and configuration issues.", conn.Plugin, plugin)
 	}
-	conn.Plugin = plugin
-	conn.Config = data
-	conn.UpdatedAt = time.Now().UTC()
+	now := time.Now().UTC()
+	conn.mutate(func() {
+		conn.Plugin = plugin
+		conn.Config = data
+		conn.UpdatedAt = now
+	})
 
 	// persist conn
 	err = s.store.Set(ctx, id, conn)
@@ -500,9 +503,11 @@ func (s *Service) RestoreConfig(ctx context.Context, id string, plugin string, c
 	if err != nil {
 		return err
 	}
-	conn.Plugin = plugin
-	conn.Config = cfg
-	conn.UpdatedAt = updatedAt
+	conn.mutate(func() {
+		conn.Plugin = plugin
+		conn.Config = cfg
+		conn.UpdatedAt = updatedAt
+	})
 
 	// Invariant 5: the store side of a rolled-back mutation is reverted by
 	// discarding the transaction, never by a second write through it.
@@ -525,8 +530,10 @@ func (s *Service) RestoreProcessorIDs(ctx context.Context, id string, ids []stri
 	if err != nil {
 		return err
 	}
-	conn.ProcessorIDs = slices.Clone(ids)
-	conn.UpdatedAt = updatedAt
+	conn.mutate(func() {
+		conn.ProcessorIDs = slices.Clone(ids)
+		conn.UpdatedAt = updatedAt
+	})
 
 	// Invariant 5: see RestoreConfig.
 	// guard: connector-restore-processor-ids-no-store-write-in-txn tests=^TestService_RestoreProcessorIDs_InTransactionDoesNotWrite$
@@ -573,8 +580,13 @@ func (s *Service) AddProcessor(ctx context.Context, connectorID string, processo
 		return nil, err
 	}
 
-	conn.ProcessorIDs = append(conn.ProcessorIDs, processorID)
-	conn.UpdatedAt = time.Now().UTC()
+	// A new slice, never an append into the old backing array: a reader may
+	// hold the old one (see instance_data.go).
+	now := time.Now().UTC()
+	conn.mutate(func() {
+		conn.ProcessorIDs = append(slices.Clone(conn.ProcessorIDs), processorID)
+		conn.UpdatedAt = now
+	})
 
 	// persist conn
 	err = s.store.Set(ctx, connectorID, conn)
@@ -603,8 +615,13 @@ func (s *Service) RemoveProcessor(ctx context.Context, connectorID string, proce
 		return nil, cerrors.Errorf("%w (ID: %s)", ErrProcessorIDNotFound, processorID)
 	}
 
-	conn.ProcessorIDs = conn.ProcessorIDs[:processorIndex+copy(conn.ProcessorIDs[processorIndex:], conn.ProcessorIDs[processorIndex+1:])]
-	conn.UpdatedAt = time.Now().UTC()
+	// A new slice, not a shift in place: a reader or an encode that has not run
+	// yet may hold the old one (see instance_data.go).
+	now := time.Now().UTC()
+	conn.mutate(func() {
+		conn.ProcessorIDs = slices.Delete(slices.Clone(conn.ProcessorIDs), processorIndex, processorIndex+1)
+		conn.UpdatedAt = now
+	})
 
 	// persist conn
 	err = s.store.Set(ctx, connectorID, conn)
@@ -636,7 +653,7 @@ func (s *Service) SetState(ctx context.Context, id string, state any) (*Instance
 		}
 	}
 
-	conn.State = state
+	conn.setState(state)
 
 	err = s.store.Set(ctx, id, conn)
 	if err != nil {
