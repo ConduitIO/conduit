@@ -949,7 +949,7 @@ Author: Meroxa, Inc.
 | `sdk.schema.extract.key.enabled` | bool | true | no | Whether to extract and decode the record key with a schema. |  |
 | `sdk.schema.extract.payload.enabled` | bool | true | no | Whether to extract and decode the record payload with a schema. |  |
 
-### postgres (v0.24.1)
+### postgres (v0.25.0)
 
 Conduit connector for PostgreSQL
 
@@ -1314,6 +1314,45 @@ streamed from. The connector refuses to start on it, with a fresh start or a sav
 position, with the error code `postgres.source.slot_invalidated`. `logrepl.allowWALGap`
 does not apply. Drop the slot (`SELECT pg_drop_replication_slot('<slot>')`), then
 re-snapshot as above; a pipeline with no position only needs the slot dropped.
+
+**Importing a Debezium offset**
+
+`logrepl.import.debeziumOffset` starts a pipeline from a Debezium Postgres connector's
+committed offset. Debezium commits an offset past a record it failed to write to Kafka
+when it runs with `errors.tolerance=all`, with `event.processing.failure.handling.mode`
+set to anything other than `fail`, or with producer acks other than `all`
+(`producer.override.acks` on the connector, or `producer.acks` on the worker, set to
+`0` or `1`). That record is in no Kafka topic, and an import of the offset resumes after
+it, so it never reaches Conduit either. The connector cannot read the Kafka Connect
+config, so you have to state it: from the release after v0.24.1, the import is refused with
+`postgres.import.delivery_unconfirmed` unless
+`logrepl.import.debeziumOffset.confirmNoSkippedRecords` is `true`.
+
+Set it only if, for the whole time Debezium ran up to the exported offset, the connector
+had `errors.tolerance=none`, `event.processing.failure.handling.mode=fail` and producer
+acks `all` (or `-1`, the same setting), the topics had `min.insync.replicas` above 1 and unclean leader election was
+off. **A false confirmation loses records, silently.** If any of these did not hold, do
+not import the offset: re-snapshot with `snapshotMode: initial` instead.
+
+Upgrading: a pipeline that already imported an offset and still carries
+`logrepl.import.debeziumOffset` is refused too, even though the setting is ignored once
+the pipeline has a position. Releases v0.15.0 to v0.24.1 imported with no such check, so
+such a pipeline may already be missing records. First check the same Debezium and Kafka
+settings for the time Debezium ran before that import. If all of them held, remove
+`logrepl.import.debeziumOffset`: once the pipeline has a position, nothing more can be
+skipped.
+
+If any of them did not hold, re-snapshot as for a lost slot (see "Resuming after the
+replication slot was lost"). Setting `snapshotMode: initial` on the existing pipeline does
+nothing, because a pipeline with a position never snapshots. Stop the pipeline, delete the
+source connector and create it again without `logrepl.import.debeziumOffset`, so it has
+no position, with `snapshotMode: initial`. In a pipeline config file, editing the
+connector's settings is an update that keeps the position: remove the connector from the
+file, or give it a new `id`. Every row is delivered again, so the
+destination must tolerate duplicates (an upsert or keyed destination does). With
+`logrepl.autoCleanup: true` (the default), deleting the connector drops its replication
+slot and publication and the new connector creates them. With `false` they stay, and the
+new connector reuses them.
 
 **Table Names and `opencdc.collection`**
 
@@ -1893,6 +1932,89 @@ which names the table, the column, the value and the row's key. To continue:
   the replication slot to get past it, that loses the position. A constraint
   only keeps new bad values out.
 
+**Debezium-compatible output (preview)**
+
+With `debezium.enabled: true` the source emits records for Conduit's
+`debezium.encode` processor, which writes the bytes a Debezium Postgres
+connector writes for the same changes (design:
+ConduitIO/conduit `docs/design-documents/20261012-debezium-compatible-output.md`).
+The records themselves are not Debezium messages: they carry Debezium-typed
+values (every column, `null` for SQL NULL) and `debezium.*` metadata
+(`debezium.topic`, `debezium.op`, `debezium.descriptor`, `debezium.old_key`,
+`debezium.source.*`, `debezium.tx.*`). `opencdc.collection` is
+`<schema>.<table>` in this mode.
+
+What this version does:
+
+- **Built-in connector only.** A standalone build refuses the mode with
+  `debezium.config_invalid`: records crossing the plugin boundary turn int64
+  into float64 and bytes into base64.
+- **Change data capture only.** Set `snapshotMode: never`, or resume from a
+  Debezium offset with `logrepl.import.debeziumOffset`. The snapshot (`op: r`)
+  comes in a later version. Truncates are skipped (Debezium's default,
+  `skipped.operations=t`).
+- **Logical decoding messages stop the pipeline.** Debezium writes every
+  `pg_logical_emit_message` message to `<prefix>.message`; this version cannot
+  yet (planned for a later release). When the database emits one, the source
+  stops with `debezium.logical_message_unsupported`, which names the message
+  prefix and its LSN. The message is already in the WAL, so a restart reads it
+  again and fails the same way, and stopping new messages does not clear it. To
+  continue, set `debezium.skipLogicalMessages: true` on the source and restart:
+  the message is skipped and lost. The opt-in loses them: each skipped message is logged at warn
+  level with its prefix and LSN and counted (`skipped_total` in the log line),
+  and nothing is delivered. Before Postgres 14 pgoutput sends no messages, so
+  nothing is refused there. The slot identity beacons the connector writes
+  itself are never refused.
+- **Debezium's default handling modes only** (`decimal.handling.mode=precise`,
+  `time.precision.mode=adaptive`, `binary.handling.mode=bytes`,
+  `interval.handling.mode=numeric`, `hstore.handling.mode=json`). Any other
+  value fails validation with `debezium.config_invalid`. A type the mode does
+  not map stops the pipeline with `debezium.unsupported_type`; a value the
+  Debezium type cannot hold (`NaN` or infinity in a numeric, an array with
+  more than one dimension) stops it with `debezium.value_out_of_range` or
+  `debezium.unsupported_type`. Nothing is rounded or replaced. Infinite
+  dates and timestamps are written as Debezium writes them: `infinity` and
+  `-infinity` for `timestamptz`, and Debezium's sentinel numbers for `date`
+  and `timestamp`, which differ between `debezium.compat` 2.6 and 3.5.
+- **Keys.** The record key is the primary key's columns in key order;
+  tables without one have a null key. Composite keys work. A primary-key
+  change is one record (`debezium.op=u` with the old key in
+  `debezium.old_key`), which the processor writes as delete, tombstone and
+  create, as Debezium does.
+- **Before images follow Debezium.** Under `REPLICA IDENTITY FULL` updates
+  and deletes carry the old row. Under `DEFAULT` updates carry none, and
+  deletes and primary-key changes carry the key with every other `NOT NULL`
+  column set to its literal default or its type's zero, as Debezium writes
+  them. Unchanged TOAST values hold `debezium.unavailable.value.placeholder`.
+  A table whose `REPLICA IDENTITY USING INDEX` does not contain the primary
+  key is refused at start and while streaming with
+  `debezium.replica_identity_index_not_key`.
+- **Positions are the default mode's.** The mode changes what a record holds,
+  not where it is in the WAL: acks, restarts and the exact mid-transaction
+  resume work as in the default mode, and the transaction orders continue
+  across a restart.
+- **Schema drift.** `debezium.schema.drift` replaces
+  `logrepl.schemaDrift.policy` in this mode; only `evolve` is accepted for
+  now. A narrowing change still halts with a drift marker. The marker
+  carries no `debezium.*` metadata, and the `debezium.encode` processor does
+  not pass markers through yet, so such a halt stops at the processor and a
+  restart cannot approve it. `halt` is refused until that is fixed.
+- **Catalog skew (`debezium.catalog_skew`).** Symptom: the pipeline stops
+  with `debezium.catalog_skew` naming a table and column. Cause: the change
+  being read was written before a DDL on that table (most often
+  `ALTER COLUMN ... TYPE`, or a primary key change) that ran while the
+  connector was stopped or behind; pgoutput describes the change with the
+  old shape and the catalog has the new one. The connector reads the catalog
+  three times, then stops rather than decode the old value as the new type.
+  Every restart replays the same change, so it stops again. Remedy: run the
+  table in the default mode until the slot is past the DDL, or recreate the
+  pipeline (a new slot) after the DDL. A DDL that races the catalog read
+  while streaming clears on the retry.
+- **Tables are named relative to the `search_path`**, as in the default
+  mode; tables outside it cannot be selected.
+- `source.sequence` starts with `null` for the first transaction after each
+  start, where Debezium restores the previous commit's LSN from its offset.
+
 **Limitations**
 
 - **`TRUNCATE` is not propagated.** OpenCDC has no truncate operation, so a
@@ -2139,10 +2261,28 @@ Author: Meroxa, Inc.
 | Key | Type | Default | Required | Description | Validations |
 | --- | --- | --- | --- | --- | --- |
 | `cdcMode` | string | auto | no | CDCMode determines how the connector should listen to changes. | inclusion(auto,logrepl) |
+| `debezium.binary.handling.mode` | string | bytes | no | BinaryHandlingMode is Debezium's binary.handling.mode. Only "bytes" is supported in this version. |  |
+| `debezium.compat` | string | 3.5 | no | Compat is the Debezium version boundary the output emulates: "2.6" (Debezium 2.6 to 2.7) or "3.5" (3.5 and later). |  |
+| `debezium.decimal.handling.mode` | string | precise | no | DecimalHandlingMode is Debezium's decimal.handling.mode. Only "precise" is supported in this version. |  |
+| `debezium.enabled` | bool | false | no | Enabled switches the output mode. Off by default; with it off the connector's output is unchanged. |  |
+| `debezium.format.version` | int | 1 | no | FormatVersion is the revision of Conduit's emulation; only 1 exists. |  |
+| `debezium.hstore.handling.mode` | string | json | no | HstoreHandlingMode is Debezium's hstore.handling.mode. Only "json" is supported in this version. |  |
+| `debezium.interval.handling.mode` | string | numeric | no | IntervalHandlingMode is Debezium's interval.handling.mode. Only "numeric" is supported in this version. |  |
+| `debezium.money.fraction.digits` | int | 2 | no | MoneyFractionDigits is Debezium's money.fraction.digits, the scale of money columns. |  |
+| `debezium.provide.transaction.metadata` | bool | false | no | ProvideTransactionMetadata is Debezium's provide.transaction.metadata: fill each event's transaction block. The transaction topic is not produced. |  |
+| `debezium.schema.drift` | string | evolve | no | SchemaDrift is the schema drift policy in this mode, used instead of logrepl.schemaDrift.policy. Only "evolve" (additive changes pass, narrowing ones halt) is supported in this version; "halt" is refused until the debezium.encode processor passes drift markers through. |  |
+| `debezium.skipLogicalMessages` | bool | false | no | SkipLogicalMessages skips Postgres logical decoding messages (pg_logical_emit_message) instead of stopping on the first one. Debezium writes every message to <prefix>.message; this version cannot yet, so by default the source stops with the error `debezium.logical_message_unsupported`, naming the message prefix and LSN. With this on, each skipped message is logged (prefix, LSN) and counted, and is NOT delivered: THAT IS DATA LOSS for any consumer of <prefix>.message. Use it only when nothing depends on those messages. |  |
+| `debezium.skipped.operations` | string | t | no | SkippedOperations is Debezium's skipped.operations. Only "t" (skip truncates, Debezium's default) is supported in this version. |  |
+| `debezium.time.precision.mode` | string | adaptive | no | TimePrecisionMode is Debezium's time.precision.mode. Only "adaptive" is supported in this version. |  |
+| `debezium.topic.delimiter` | string | . | no | TopicDelimiter is Debezium's topic.delimiter. |  |
+| `debezium.topic.prefix` | string |  | no | TopicPrefix is Debezium's topic.prefix: the first part of every topic name, source.name, and the schema names. Required when enabled. |  |
+| `debezium.unavailable.value.placeholder` | string | __debezium_unavailable_value | no | UnavailableValuePlaceholder is Debezium's unavailable.value.placeholder, written for unchanged TOAST values. |  |
+| `debezium.version` | string |  | no | Version is the source.version value. Empty means the release the output was verified against for the compat level (2.7.4.Final for 2.6, 3.7.0.Final for 3.5). `conduit migrate kafka-connect` sets the version of the connector it replaces. |  |
 | `json.invalidUTF8` | string | base64 | no | JSONInvalidUTF8 is what the source does with a json or jsonb value (or an element of a json[] or jsonb[]) whose text is not valid UTF-8, which only a database with server_encoding SQL_ASCII can hold:   - "base64" (default): the field holds the standard base64 (RFC 4648,     padded) of the value's bytes, and the record's metadata     postgres.json.raw_bytes (postgres.json.raw_bytes.before for     Before) lists the column as a JSON array of column names, for     example ["doc"]. For an array column every non-NULL element is     base64. Nothing is replaced, dropped or skipped. A consumer that     does not read that metadata reads the base64 text as if it were     the JSON value; set "halt" to fail closed instead.   - "halt": the source stops with the error postgres.source.json_not_utf8. Valid text is emitted unchanged either way. | inclusion(base64,halt) |
 | `logrepl.allowWALGap` | bool | false | no | LogreplAllowWALGap lets the connector resume from a saved position when the replication slot no longer exists and has to be created again, or when the slot that exists is not the one the position was taken from (it was dropped and created again under the same name, or another client advanced it). Such a slot starts after the saved position, so every change in between is skipped and never delivered: this setting accepts that DATA LOSS. Leave it false (the default) and the connector refuses to start with the error `postgres.source.slot_wal_gap` or `postgres.source.slot_replaced` instead. Use it only after deciding that the destination can be repaired some other way, and remove it once the pipeline has resumed. |  |
 | `logrepl.autoCleanup` | bool | true | no | LogreplAutoCleanup determines if the replication slot and publication should be removed when the connector is deleted. |  |
 | `logrepl.import.debeziumOffset` | string |  | no | LogreplImportDebeziumOffset starts the pipeline from a Debezium Postgres connector's committed offset instead of a snapshot. It is written by `conduit migrate kafka-connect --cutover`, not by hand. It applies only while the pipeline has no position: the first acknowledged record writes an ordinary position and the setting is ignored from then on (remove it once the import is complete). Requires snapshotMode "never" and cdcMode "logrepl", and an existing slot and publication, which import mode never creates. Requires Conduit v0.19.0 or later, which acks a record only after its position is persisted. |  |
+| `logrepl.import.debeziumOffset.confirmNoSkippedRecords` | bool | false | no | LogreplImportDebeziumOffsetConfirmNoSkippedRecords states that the Debezium connector whose offset logrepl.import.debeziumOffset imports delivered every record up to that offset to Kafka. Without it, a config that sets logrepl.import.debeziumOffset is refused with `postgres.import.delivery_unconfirmed`. Set it to true only if, for the whole time Debezium ran up to the exported offset, its Kafka Connect config had `errors.tolerance=none`, `event.processing.failure.handling.mode=fail`, and producer acks `all` (or `-1`, the same setting) in the connector's `producer.override.acks`, or the worker's `producer.acks`, with the topics' `min.insync.replicas` above 1 and unclean leader election off. Under any other setting Debezium can commit an offset past a record that never reached Kafka, and the import skips that record: A FALSE CONFIRMATION LOSES RECORDS. The connector cannot read the Kafka Connect config, so it cannot check this itself. |  |
 | `logrepl.publicationName` | string | conduitpub | no | LogreplPublicationName determines the publication name in case the connector uses logical replication to listen to changes (see CDCMode). |  |
 | `logrepl.schemaDrift.policy` | string | halt | no | LogreplSchemaDriftPolicy determines how the connector handles schema drift (a DDL that changes a table's shape during CDC; DBZ-3 B1):   - "halt" (default): emit a drift marker record, checkpoint before it,     and stop with a terminal error until the pipeline is restarted to     approve the change.   - "evolve": accept additive changes silently; incompatible (narrowing)     changes still halt. "dlq" is reserved for a future version and rejected at validation. |  |
 | `logrepl.slotIdentity.beaconFailureTimeout` | duration | 5m | no | LogreplSlotIdentityBeaconFailureTimeout is how long the connector keeps an idle replication slot from advancing past its last identity beacon while new beacons cannot be written (#442). After it, the slot advances without a beacon so its WAL cannot fill the disk, and the connector logs `postgres.source.slot_beacon_unavailable` as an error. Until a beacon is written and delivered again, a restart is refused with `postgres.source.slot_replaced` (an outage, never a loss). The connector keeps trying, and recovers on its own once beacons can be written. The WAL held back meanwhile is at most what the server writes in this time. |  |
@@ -2537,7 +2677,7 @@ Author: Meroxa, Inc.
 | `sdk.schema.extract.key.enabled` | bool | true | no | Whether to extract and decode the record key with a schema. |  |
 | `sdk.schema.extract.payload.enabled` | bool | true | no | Whether to extract and decode the record payload with a schema. |  |
 
-## 3. Error codes (331)
+## 3. Error codes (332)
 
 | Reason | gRPC status | Description |
 | --- | --- | --- |
