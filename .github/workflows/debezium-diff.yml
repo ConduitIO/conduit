@@ -44,3 +44,23 @@ jobs:
 
       - name: Diff
         run: tests/debezium/diff.sh "${{ matrix.version }}" "${{ matrix.converter }}"
+
+  messages:
+    name: tests/debezium diff (${{ matrix.version }} ${{ matrix.variant }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ['2.7.4', '3.7.0']
+        variant: ['messages-refused', 'messages-skipped']
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: 'go.mod'
+
+      - name: Diff
+        run: tests/debezium/diff.sh "${{ matrix.version }}" json "${{ matrix.variant }}"

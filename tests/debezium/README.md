@@ -179,6 +179,18 @@ orders, and the key bytes that start with the ID pick the partition), so Avro is
 topic and key: the decoded key, the decoded value, the headers, in order, plus the schema text of
 every subject the pipeline registered.
 
+`diff.sh <version> <converter> [variant]` takes a third argument:
+
+| variant | workload | asserts |
+| --- | --- | --- |
+| `main` (default) | the committed workload without its two `pg_logical_emit_message` calls | the streaming events equal the golden |
+| `messages-refused` | the full workload, `debezium.skipLogicalMessages` off | the source fails with `debezium.logical_message_unsupported` naming the prefix and the LSN; the pipeline leaves `RUNNING` and sits in `RECOVERING` (the engine retries a source error; it is not stopped and not degraded), and nothing is written after the message |
+| `messages-skipped` | the full workload, `debezium.skipLogicalMessages: "true"` | both messages are logged as skipped and counted (`skipped_total` 2), the pipeline keeps running, and the rest equals the golden |
+
+The source cannot write logical decoding messages yet (planned 6b) and fails closed on them, so `main` does not send
+them. The goldens still contain them (the shared `sql/02-stream.sql` is what `capture.sh` sends to real Debezium) and
+`-stream-only` drops them from the committed side.
+
 The binary needs a Postgres connector with `debezium.enabled` and a Kafka connector that declares
 `conduit.capability.messages.version`. To try the branches of those connectors before they are
 released, build with `go mod edit -replace` pointing at local checkouts and pass `CONDUIT_BIN`.
