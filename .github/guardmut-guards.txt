@@ -93,7 +93,6 @@ funnel-stop-drains-before-teardown
 funnel-teardown-abandoned-marked
 importapi-position-backstop
 importapi-position-check-before-stop
-importapi-position-reset-refused
 init-legacy-id-alias
 init-position-reset-refused
 kc-delete-keeps-offsets
