@@ -1,9 +1,12 @@
 # Debezium to Conduit Postgres cutover: overlap handoff
 
-> Status: proposed (design only). Direction approved by DeVaris on 2026-12-04 ("go overlap"). Supersedes the
-> cutover steps after `slot_created` in `20261012-migrate-debezium-postgres-offset-import.md` ("Decision",
-> `--cutover` steps 3 to 5; "Crash-safe cutover (S9)" from `waiting` on; "`--cutover` starts the pipeline"), and
-> the sections #3591 added to it ("What Debezium captures, checked again at the stop", the closed-by-refusal
+> Status: accepted, partly implemented. The slot and journal half (#3584) and row 5a, the Debezium side through the
+> stop and the scope check (#3616), are merged in `pkg/kcmigrate/cutover`. Rows 5b to 9 (pipeline write and start, re-run
+> rules, `--check-rollback`, the harness, the runbook) are not merged as of 2026-12-06. Direction approved by DeVaris
+> on 2026-12-04 ("go overlap"). Supersedes the cutover steps after
+> `slot_created` in `20261012-migrate-debezium-postgres-offset-import.md` ("Decision", `--cutover` steps 3 to 5;
+> "Crash-safe cutover (S9)" from `waiting` on; "`--cutover` starts the pipeline"), and the sections #3591 added to it
+> ("What Debezium captures, checked again at the stop", the closed-by-refusal
 > entries and the accepted residuals of rounds 7 to 11). Everything up to and including `slot_created` (#3584,
 > merged) is unchanged.
 

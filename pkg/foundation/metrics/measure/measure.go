@@ -46,6 +46,9 @@ const (
 	// labelCause is why a pipeline run ended and was recovered. It has a
 	// fixed set of values (pipeline.RecoveryCause*).
 	labelCause = "cause"
+	// labelStore is the state store type behind the persister: badger,
+	// sqlite, postgres, inmemory or other. It has a fixed set of values.
+	labelStore = "store"
 	// labelOp is the orchestrator write a metric is about, for example
 	// "connectors.Delete". It has a fixed set of values (the nine config
 	// writes of pkg/orchestrator).
@@ -162,6 +165,16 @@ var (
 		"Time a source's Ack waited for the ack backlog to drain, by component ID and reason (count or bytes).",
 		[]string{labelComponentID, labelReason},
 		prometheus.HistogramOpts{Buckets: []float64{.001, .01, .1, .5, 1, 2.5, 5, 10, 30}},
+	)
+	// PersisterCommitTimer is how long the connector persister's store
+	// transaction commit took (#3488), by state store type. A durable commit
+	// is an fsync (#3470), and the upstream ack waits for it, so the p99 here
+	// is a floor on ack latency. The upper buckets reach past the 1 s alert
+	// threshold.
+	PersisterCommitTimer = metrics.NewLabeledTimer("conduit_persister_commit_seconds",
+		"Time the connector persister's state store commit took, by store type.",
+		[]string{labelStore},
+		prometheus.HistogramOpts{Buckets: []float64{.0005, .001, .0025, .005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10}},
 	)
 
 	// OrchestratorWriteLockWaitTimer is how long an orchestrator config write
