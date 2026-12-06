@@ -15,6 +15,7 @@
 package smt
 
 import (
+	"slices"
 	"sort"
 	"strings"
 
@@ -58,7 +59,7 @@ type Capability struct {
 //
 // Known and not yet claimed, for the translator PRs (checked in the
 // connector sources at the go.mod versions):
-//   - builtin:kafka source v0.17.0 writes header N as metadata
+//   - builtin:kafka source v0.18.0 writes header N as metadata
 //     kafka.header.N (the last value wins) and the value as
 //     opencdc.RawData(value): a null Kafka value is RawData(nil) and an
 //     empty one RawData{}, which differ only in the nil-ness of the slice,
@@ -83,7 +84,7 @@ type Capability struct {
 //     template, which no SMT of a chain changes yet.
 var capabilities = []Capability{
 	{Plugin: "mysql", Role: roleSource},
-	{Plugin: "builtin:kafka", Role: roleSource},
+	{Plugin: "builtin:kafka", Role: roleSource, HeaderPrefix: kafkaHeaderPrefix},
 	{Plugin: "builtin:kafka", Role: roleDestination, TopicSetting: "topic"},
 	{Plugin: "builtin:postgres", Role: roleSource},
 	{Plugin: "builtin:s3", Role: roleDestination},
@@ -103,6 +104,14 @@ var capabilities = []Capability{
 const (
 	roleSource      = "source"
 	roleDestination = "destination"
+
+	// kafkaHeaderPrefix is the metadata key prefix under which the Kafka
+	// source writes a record's headers outside mirror mode: header N becomes
+	// metadata kafka.header.<name> (source.go at v0.18.0:
+	// metadata[MetadataKafkaHeaderPrefix+h.Key] = string(h.Value)), the last
+	// value of a repeated name winning, and a null value written as "".
+	// TestCapabilities_KafkaHeaderPrefix pins it to the connector's constant.
+	kafkaHeaderPrefix = "kafka.header."
 )
 
 // refusalGroup gives classes without a translator in this version their
@@ -114,25 +123,17 @@ type refusalGroup struct {
 
 var refusalGroups = []refusalGroup{
 	{
+		// Drift check A1: the oracle shows what Flatten does on a defaulted
+		// nullable column of a Debezium source, so no later PR changes this
+		// without a new oracle result.
 		refusal: Refusal{
-			Code:   kcmigrate.CodeSMTUnsupported.Reason(),
-			Reason: "This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it.",
-			Fix:    "Keep this connector on Kafka Connect until a migrate release translates it (SMT compatibility pack, #2960), or replace it by hand with the equivalent processor and remove it from the Kafka Connect config.",
+			Code: kcmigrate.CodeSMTUnsupported.Reason(),
+			Reason: "Flatten is not translated on any connector class. On a Debezium source Kafka Connect's Flatten writes a nullable column's schema default in place of a NULL " +
+				"(the oracle shows \"none\" and 5 where Conduit writes NULL; tests/migrate/smt-oracle, README \"Findings\"), and the Conduit processor cannot reproduce that without a schema. " +
+				"On a sink or MirrorMaker chain the value is bytes, which Kafka Connect fails Flatten on.",
+			Fix: "Keep this connector on Kafka Connect, or remove the transform if consumers do not need flattened records. A schema-aware translation that reproduces the default is a later release's question.",
 		},
-		classes: []string{
-			"org.apache.kafka.connect.transforms.ExtractField",
-			"org.apache.kafka.connect.transforms.Filter",
-			"org.apache.kafka.connect.transforms.Flatten",
-			"org.apache.kafka.connect.transforms.HoistField",
-			"org.apache.kafka.connect.transforms.InsertField",
-			"org.apache.kafka.connect.transforms.RegexRouter",
-			"org.apache.kafka.connect.transforms.ReplaceField",
-			"org.apache.kafka.connect.transforms.ValueToKey",
-			"org.apache.kafka.connect.transforms.predicates.HasHeaderKey",
-			"org.apache.kafka.connect.transforms.predicates.RecordIsTombstone",
-			"org.apache.kafka.connect.transforms.predicates.TopicNameMatches",
-			"io.debezium.transforms.ExtractNewRecordState",
-		},
+		classes: []string{"org.apache.kafka.connect.transforms.Flatten"},
 	},
 	{
 		refusal: Refusal{
@@ -274,9 +275,31 @@ func (d *Data) refusal(base string) Refusal {
 	return d.unknown
 }
 
+// RefusalCodes returns every code the chain pass writes on an entry of a
+// transforms or predicates key (the refusals of a chain, and the blocking
+// kc.smt_converter_default entry of a chain that translates). A refusal that carries any other code is a
+// bug: the run fails instead of reporting it. Package migrate lists the
+// codes that --accept-gaps alone does not accept (migrate.NamedAcceptanceCodes)
+// and tests that every code here is in that list, or is one of the two that
+// only ever appear in a chain whose transforms entry already carries one of
+// them, so a code added here cannot be accepted by default by accident.
+func RefusalCodes() []string {
+	return []string{
+		kcmigrate.CodeSMTUnsupported.Reason(),
+		kcmigrate.CodeSMTClassUnverified.Reason(),
+		kcmigrate.CodeSMTConverterDefault.Reason(),
+		kcmigrate.CodeSMTDebeziumOutput.Reason(),
+		kcmigrate.CodeKeyUnknown.Reason(),
+		kcmigrate.CodeTargetCapabilityMissing.Reason(),
+	}
+}
+
 func (r Refusal) validate() error {
 	if r.Reason == "" || r.Fix == "" || !strings.HasPrefix(r.Code, "kc.") {
 		return cerrors.New("a refusal needs a kc.* code, a reason and a fix")
+	}
+	if !slices.Contains(RefusalCodes(), r.Code) {
+		return cerrors.Errorf("code %q is not in smt.RefusalCodes; add it there, and to migrate.NamedAcceptanceCodes if accepting it changes data", r.Code)
 	}
 	if _, ok := conduiterr.LookupCode(r.Code); !ok {
 		return cerrors.Errorf("code %q is not registered", r.Code)

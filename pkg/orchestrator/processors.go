@@ -194,6 +194,12 @@ func (p *ProcessorOrchestrator) Update(ctx context.Context, id string, plugin st
 		return nil, err
 	}
 
+	// An omitted plugin keeps the stored one (see effectiveUpdatePlugin).
+	plugin, err = effectiveUpdatePlugin(oldPlugin, plugin)
+	if err != nil {
+		return nil, err
+	}
+
 	// "***" (the API's redaction placeholder) keeps the stored value, so a
 	// redacted GET -> UPDATE round trip does not overwrite credentials (#2913).
 	cfg.Settings, err = restoreRedactedSettingsForPlugin(oldPlugin, plugin, oldConfig.Settings, cfg.Settings, "/config/settings")

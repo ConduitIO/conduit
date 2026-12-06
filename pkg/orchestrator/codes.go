@@ -40,6 +40,10 @@ var (
 	// or processor provisioned by a config file is mutated through the API
 	// instead of the config file.
 	CodeImmutableProvisionedByConfig = conduiterr.Register("orchestrator.immutable_provisioned_by_config", codes.FailedPrecondition)
+	// CodePluginRequired is raised when an update names no plugin and the
+	// entity has none stored to keep, so the update would leave it with an
+	// empty plugin that can be neither started nor updated.
+	CodePluginRequired = conduiterr.Register("orchestrator.plugin_required", codes.InvalidArgument)
 	// CodeRedactedSettingWithoutStoredValue is raised when an update sends
 	// the redacted placeholder "***" for a setting that has no stored value.
 	// "***" in an update means "keep the stored value"; with nothing stored
@@ -97,4 +101,22 @@ func invalidProcessorParentTypeErr(msg string) error {
 	e := conduiterr.Wrap(CodeInvalidProcessorParentType, msg, ErrInvalidProcessorParentType)
 	e.Suggestion = `set the processor parent type to either "pipeline" or "connector"`
 	return e
+}
+
+// effectiveUpdatePlugin returns the plugin an update stores. An update that
+// names no plugin keeps the stored one: the field is a reference, not a
+// setting, and an empty reference is never valid, so there is no meaning to
+// lose. If nothing is stored either (an entity an earlier version blanked),
+// the update is refused with CodePluginRequired instead of storing "" again.
+func effectiveUpdatePlugin(stored, requested string) (string, error) {
+	if requested != "" {
+		return requested, nil
+	}
+	if stored != "" {
+		return stored, nil
+	}
+	e := conduiterr.New(CodePluginRequired, "the update names no plugin and none is stored to keep")
+	e.ConfigPath = "/plugin"
+	e.Suggestion = `send "plugin", for example "builtin:generator"; run ` + "`conduit connectors list`" + ` to see available built-in plugins`
+	return "", e
 }

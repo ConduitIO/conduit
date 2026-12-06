@@ -1,0 +1,42 @@
+version: "2.2"
+pipelines:
+  - id: orders-cdc
+    status: stopped
+    description: Migrated from Kafka Connect connector "orders-cdc" (io.debezium.connector.postgresql.PostgresConnector) by conduit <VERSION>; report sha256:<REPORT_SHA256>
+    connectors:
+      - id: source
+        type: source
+        plugin: builtin:postgres
+        settings:
+          tables: orders,customers
+          url: ${KC_ORDERS_CDC_SOURCE_URL}
+        processors:
+          - id: smt-schema-value
+            plugin: field.exclude
+            settings:
+              fields: .Metadata["opencdc.payload.schema.subject"],.Metadata["opencdc.payload.schema.version"]
+          - id: smt-i-1
+            plugin: error
+            condition: '{{ and (eq (printf "%T" .Payload.After) "opencdc.StructuredData") (hasKey .Payload.After "source_system") }}'
+            settings:
+              code: smt.record_rejected
+              message: 'transform i (InsertField): the field source_system is already a field of the record, which Kafka Connect fails (duplicate field name)'
+          - id: smt-i-2
+            plugin: field.set
+            condition: '{{ ne (printf "%T" .Payload.After) "<nil>" }}'
+            settings:
+              field: .Payload.After.source_system
+              type: string
+              value: '{{ "a\"\x7d\x7d\x7b\x7b .Payload \x7d\x7d\x7b\x7b\" \x60x\x60 \x24HOME \x24\x7b1\x7d \\" }}'
+          - id: smt-i-3
+            plugin: field.set
+            condition: '{{ and (ne (printf "%T" .Payload.Before) "<nil>") (eq (printf "%T" .Payload.Before) "opencdc.StructuredData") (not (and (eq (printf "%T" .Payload.Before) "opencdc.StructuredData") (hasKey .Payload.Before "source_system"))) }}'
+            settings:
+              field: .Payload.Before.source_system
+              type: string
+              value: '{{ "a\"\x7d\x7d\x7b\x7b .Payload \x7d\x7d\x7b\x7b\" \x60x\x60 \x24HOME \x24\x7b1\x7d \\" }}'
+      - id: destination
+        type: destination
+        plugin: builtin:kafka
+        settings:
+          servers: ${KC_ORDERS_CDC_DESTINATION_SERVERS}

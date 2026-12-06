@@ -30,6 +30,7 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/http/apisec"
+	"github.com/conduitio/conduit/pkg/kcmigrate/lint"
 	"github.com/conduitio/conduit/pkg/kcmigrate/rules"
 	"github.com/conduitio/conduit/pkg/pipeline"
 	"github.com/goccy/go-json"
@@ -41,6 +42,10 @@ import (
 
 // fakePipelines serves pipeline instances by ID.
 type fakePipelines map[string]*pipeline.Instance
+
+func (f fakePipelines) List(context.Context) map[string]*pipeline.Instance { return f }
+func (f fakePipelines) Start(context.Context, string) error                { return nil }
+func (f fakePipelines) StopAndWait(context.Context, string) error          { return nil }
 
 func (f fakePipelines) Get(_ context.Context, id string) (*pipeline.Instance, error) {
 	if p, ok := f[id]; ok {
@@ -55,13 +60,13 @@ func instance(id string, s pipeline.Status, errMsg string) *pipeline.Instance {
 	return p
 }
 
-func newTestServer(t *testing.T, token string, db database.DB, pls PipelineReader) *Server {
+func newTestServer(t *testing.T, token string, db database.DB, pls Pipelines) *Server {
 	t.Helper()
 	engine, err := rules.Builtin()
 	if err != nil {
 		t.Fatal(err)
 	}
-	return New(Config{Token: token, Version: "v9.9.9", Commit: "abc123"}, NewStore(db), pls, engine, log.Nop(), promclient.NewRegistry())
+	return New(Config{Token: token, Version: "v9.9.9", Commit: "abc123"}, Deps{Store: NewStore(db), Pipelines: pls, Engine: engine, Logger: log.Nop(), Registry: promclient.NewRegistry()})
 }
 
 func seed(t *testing.T, db database.DB, r *Record) {
@@ -344,7 +349,7 @@ func TestStoreErrorDoesNotLeakTheCause(t *testing.T) {
 	is := is.New(t)
 	var logs bytes.Buffer
 	engine, _ := rules.Builtin()
-	s := New(Config{}, NewStore(brokenDB{}), fakePipelines{}, engine, log.New(zerolog.New(&logs)), nil)
+	s := New(Config{}, Deps{Store: NewStore(brokenDB{}), Pipelines: fakePipelines{}, Engine: engine, Logger: log.New(zerolog.New(&logs))})
 
 	for _, path := range []string{"/connectors", "/connectors/a", "/connectors?expand=status"} {
 		w := do(s.Handler(), "GET", path, nil)
@@ -478,7 +483,7 @@ func TestMetricLabelsAreBounded(t *testing.T) {
 	is := is.New(t)
 	reg := promclient.NewRegistry()
 	engine, _ := rules.Builtin()
-	s := New(Config{}, NewStore(&inmemory.DB{}), fakePipelines{}, engine, log.Nop(), reg)
+	s := New(Config{}, Deps{Store: NewStore(&inmemory.DB{}), Pipelines: fakePipelines{}, Engine: engine, Logger: log.Nop(), Registry: reg})
 	for _, name := range []string{"a", "b", "c"} {
 		do(s.Handler(), "GET", "/connectors/"+name+"/status", nil)
 	}
@@ -511,7 +516,24 @@ func TestMetricLabelsAreBounded(t *testing.T) {
 func TestConfigRoundTripProperty(t *testing.T) {
 	s := newTestServer(t, "", &inmemory.DB{}, fakePipelines{})
 	rapid.Check(t, func(rt *rapid.T) {
-		cfg := rapid.MapOf(rapid.StringMatching(`[a-z][a-z.]{0,12}`), rapid.String()).Draw(rt, "config")
+		// GET config hides a plain value under a secret-named key (and a value
+		// that carries a credential) as [hidden], whatever wrote it, so "returned
+		// as sent" only holds for non-secret keys and non-credential values; the
+		// hiding itself is pinned by TestConfigRoundTripSecrets and the hiding
+		// test. Secret keys are still drawn below with the values that must
+		// round-trip: a ${...} reference or a blank. Seed 9853631388841108715
+		// drew {"akey":"A"}.
+		cfg := rapid.MapOf(
+			rapid.StringMatching(`[a-z][a-z.]{0,12}`).Filter(func(k string) bool { return !lint.IsSecret(rules.KeyInfo{}, k) }),
+			rapid.String().Filter(func(v string) bool { return !lint.LooksSecret(v) }),
+		).Draw(rt, "config")
+		secretCfg := rapid.MapOf(
+			rapid.StringMatching(`[a-z]{1,6}\.(password|secret|key)`),
+			rapid.OneOf(rapid.Just(""), rapid.Just("   "), rapid.StringMatching(`\$\{(file|env):[a-z/]{1,8}(:[a-z]{1,6})?\}`)),
+		).Draw(rt, "secretConfig")
+		for k, v := range secretCfg {
+			cfg[k] = v
+		}
 		delete(cfg, "name")
 		// Names made only of dots or slashes cannot be addressed over HTTP (the
 		// mux cleans them out of the path); kc.rest.name_invalid refuses them
@@ -545,4 +567,29 @@ func TestConfigRoundTripProperty(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestConfigRoundTripSecrets pins the contract the round-trip property leaves
+// out: under a secret-named key a plain value is shown as [hidden] (Connect
+// does the same for password-typed keys), a config-provider reference is
+// returned as sent, and a non-secret key is returned as sent. The first case
+// is the counterexample rapid found (#3612): "akey" is secret by name.
+func TestConfigRoundTripSecrets(t *testing.T) {
+	for _, tc := range []struct{ key, val, want string }{
+		{"akey", "A", hiddenValue},
+		{"database.password", "hunter2", hiddenValue},
+		{"database.password", "${file:/secrets/db:password}", "${file:/secrets/db:password}"},
+		{"akey", "", ""},
+		{"a.b", "A", "A"},
+	} {
+		t.Run(tc.key+"="+tc.val, func(t *testing.T) {
+			is := is.New(t)
+			s := newTestServer(t, "", &inmemory.DB{}, fakePipelines{})
+			r := &Record{Name: " ", Type: TypeSink, PipelineID: "kc-x", Config: map[string]string{tc.key: tc.val}}
+			is.NoErr(s.store.Put(context.Background(), r))
+			w := do(s.Handler(), "GET", "/connectors/"+url.PathEscape(" ")+"/config", nil)
+			is.Equal(w.Code, http.StatusOK)
+			is.Equal(decode[map[string]string](t, w)[tc.key], tc.want)
+		})
+	}
 }

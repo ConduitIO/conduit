@@ -1,0 +1,66 @@
+name: debezium diff
+
+# Runs a Conduit pipeline (built-in Postgres source in Debezium mode ->
+# debezium.encode -> Kafka destination) against a real Postgres, Kafka and
+# Schema Registry and compares what it wrote with the committed goldens of real
+# Debezium (tests/debezium/testdata/golden), with goldendiff -stream-only. See
+# tests/debezium/README.md.
+#
+# Manual only for now. The binary this job builds uses the connectors pinned in
+# go.mod, and the job passes only with a Postgres connector that has
+# debezium.enabled and a Kafka connector that declares
+# conduit.capability.messages.version; until go.mod is bumped to releases that
+# do, it fails at pipeline start (debezium.encode_destination_unsupported or an
+# unknown setting). Add the schedule and pull_request triggers in the PR that
+# bumps them. Not a required check.
+
+on:
+  workflow_dispatch:
+
+env:
+  GOPRIVATE: github.com/conduitio/*
+  GONOSUMDB: github.com/conduitio/*
+
+permissions:
+  contents: read
+
+jobs:
+  diff:
+    name: tests/debezium diff (${{ matrix.version }} ${{ matrix.converter }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ['2.7.4', '3.7.0']
+        converter: ['json', 'json-numeric', 'json-txmeta', 'json-noschema', 'avro']
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: 'go.mod'
+
+      - name: Diff
+        run: tests/debezium/diff.sh "${{ matrix.version }}" "${{ matrix.converter }}"
+
+  messages:
+    name: tests/debezium diff (${{ matrix.version }} ${{ matrix.variant }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ['2.7.4', '3.7.0']
+        variant: ['messages-refused', 'messages-skipped']
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: 'go.mod'
+
+      - name: Diff
+        run: tests/debezium/diff.sh "${{ matrix.version }}" json "${{ matrix.variant }}"

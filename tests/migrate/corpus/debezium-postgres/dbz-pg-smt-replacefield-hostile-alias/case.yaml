@@ -1,0 +1,25 @@
+schemaVersion: 1
+id: dbz-pg-smt-replacefield-hostile-alias
+family: debezium-postgres
+description: >-
+  A ReplaceField rename whose transform alias holds a quote, template delimiters with an action and a dollar sign. The rename translates, and the alias reaches the message of the error processor that fails a record that already has the rename target and the processor IDs: the message is plain text with the delimiters broken up and the dollar sign doubled, the IDs keep only letters, digits and punctuation that is safe in an ID.
+provenance:
+  source: synthetic
+  ref: written for the SMT translators B4b (design 20261110-kafka-connect-smt-pack.md, drift check A-6)
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {debezium: "3.7.0.Final", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  notes: [kc.output_shape_differs]
+  entries:
+    - {key: transforms, status: translated, blocking: false}
+    - {key: "transforms.r\"{{.Payload}}$HOME.renames", status: translated, blocking: false}
+covers:
+  - class: io.debezium.connector.postgresql.PostgresConnector
+    keys: [database.hostname, table.include.list, topic.prefix]
+emits:
+  - {plugin: builtin:postgres, role: source}
+  - {plugin: builtin:kafka, role: destination}
+run: {tier: offline}

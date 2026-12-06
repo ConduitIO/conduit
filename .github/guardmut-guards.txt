@@ -1,5 +1,6 @@
 # Every `// guard:` marker in pkg/connector, pkg/lifecycle, pkg/lifecycle-poc,
-# pkg/pipeline, pkg/processor, pkg/conduit, pkg/plugin/processor/standalone and pkg/kcmigrate/cutover.
+# pkg/pipeline, pkg/processor, pkg/provisioning, pkg/conduit, pkg/plugin/processor/standalone,
+# pkg/kcrest, pkg/kcmigrate/cutover and pkg/plugin/processor/builtin/impl/debezium.
 # tools/guardmut fails when a name here has no marker (the guard was deleted or
 # renamed) and when a marker is missing here. The workflow also fails a PR that
 # removes a line from this file unless its body has `guardmut-removed: <reason>`.
@@ -8,6 +9,7 @@ classic-dlq-engine-fatal-code-degrades
 classic-processor-panic-nacks-and-stops
 classic-processor-unusable-result-degrades
 classic-reconfigure-refused-after-abandoned-teardown
+classic-startcheck-before-build
 classic-stop-releases-ack-waiters
 classic-teardown-abandoned-marked
 connector-close-skips-plugin-only-when-never-started
@@ -18,6 +20,10 @@ connector-destination-delete-hook-marks-instance
 connector-persister-missing-result-fails-closed
 connector-persister-oversized-write-fails-closed
 connector-persister-split-commits-prefix
+connector-reserved-setting-configure
+connector-reserved-setting-create
+connector-reserved-setting-result
+connector-reserved-setting-update
 connector-restore-no-overwrite
 connector-restore-no-store-write-in-txn
 connector-source-delete-hook-marks-instance
@@ -58,6 +64,13 @@ cutover-slot-must-be-at-c
 cutover-slot-needs-journal
 cutover-stop-supported
 cutover-wait-passes-c
+dest-ack-position-validated
+dest-stall-excludes-downstream
+dest-stall-fails-closed
+dest-sync-stall-fails-closed
+dest-write-ahead-bound
+dest-write-ahead-fails-closed
+dev-file-origin
 dlq-engine-fatal-code-degrades
 engine-fatal-code-classified
 funnel-ack-rejects-empty-position
@@ -77,13 +90,26 @@ funnel-processor-panic-nacks-batch
 funnel-processor-panicked-refuses-more-records
 funnel-processor-teardown-bounded
 funnel-processor-unusable-result-degrades
+funnel-startcheck-before-build
 funnel-stop-drains-before-teardown
 funnel-teardown-abandoned-marked
+importapi-position-backstop
+importapi-position-check-before-stop
+init-legacy-id-alias
+init-position-reset-refused
+kc-delete-keeps-offsets
+kc-delete-rechecks-position
+kc-soft-delete-keeps-position
+latest_schema_matches
+legacy-id-alias
 lifecycle-checkstartable-before-build
 lifecycle-dlq-drops-record-content
 lifecycle-poc-checkstartable-before-build
+lifecycle-poc-dlq-closed-after-sink
 lifecycle-poc-dlq-drops-record-content
+lifecycle-poc-dlq-released-on-open-rollback
 lifecycle-poc-shutdown-force-armed-before-graceful-stop
+lifecycle-poc-shutdown-joins-graceful-stop
 lifecycle-poc-waitpipeline-chain
 lifecycle-poc-waitpipeline-last
 lifecycle-reconfigure-refused-runnable-torn-down
@@ -91,13 +117,21 @@ lifecycle-reconfigure-refuses-before-build
 lifecycle-waitpipeline-chain
 lifecycle-waitpipeline-last
 live-runtime-close-on-done
+orphan-origin-checked
 persister-no-ack-before-durable-commit
 pipeline-nack-without-reason-fails-closed
+position-reset-refused
 processor-panic-recovered
 processor-restore-no-overwrite
 processor-restore-no-store-write-in-txn
 processor-teardown-abandoned-coded
 processor-teardown-bounded
+provisioning-deleteapi-guard-under-mark
+provisioning-deleteapi-mark-required
+provisioning-deleteapi-stop-and-wait
+provisioning-importapi-mark-released-before-start
+provisioning-importapi-mark-required
+provisioning-importapi-stop-and-wait
 recovery-bound-allows-limit-restarts
 recovery-bound-degrade-classic
 recovery-bound-degrade-v2
@@ -114,6 +148,7 @@ recovery-replayed-ack-is-not-progress
 runtime-postgres-refuses-non-durable
 runtime-sqlite-durable-by-default
 runtime-store-durable-by-default
+shutdown-remembers-stopped-run
 source-ack-backlog-bound
 source-ack-backlog-byte-bound
 source-ack-byte-wait-flushes
@@ -121,6 +156,9 @@ source-ack-bytes-release-closed
 source-ack-bytes-release-delivered
 source-ack-bytes-release-unregistered
 source-teardown-refuses-new-plugin-calls
+startcheck-enabled-must-be-boolean
+startcheck-encoder-must-resolve-builtin
+startcheck-every-path-encoded
 wasm-process-timeout-bounds-call
 wasm-process-timeout-is-coded
 wasm-process-timeout-kills-guest
