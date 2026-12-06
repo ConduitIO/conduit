@@ -104,9 +104,9 @@ func TestBuiltin_ClientKeysThatChangeData(t *testing.T) {
 // TestBuiltin_MirrorSourceClientKeys is the regression test for #3648: the
 // MirrorSourceConnector client prefixes (source.cluster., consumer.,
 // source.consumer.) used to report source.cluster.isolation.level=read_committed
-// and source.cluster.auto.offset.reset, and every key a catch-all covered, as
-// "None needed". The source cluster layer is the lowest layer of MirrorMaker's
-// data consumer, so it must be classified like the layers above it.
+// and every key a catch-all covered, as "None needed". Only consumer. and
+// source.consumer. reach MirrorMaker's data consumer; source.cluster. is cut
+// to the client keys, so its other keys are ignored.
 func TestBuiltin_MirrorSourceClientKeys(t *testing.T) {
 	e, err := Builtin()
 	if err != nil {
@@ -119,7 +119,7 @@ func TestBuiltin_MirrorSourceClientKeys(t *testing.T) {
 		}}})
 		return rc.Entries[0]
 	}
-	for _, prefix := range []string{"source.cluster.", "consumer.", "source.consumer."} {
+	for _, prefix := range []string{"consumer.", "source.consumer."} {
 		tests := []struct {
 			key, val string
 			blocking bool
@@ -144,6 +144,19 @@ func TestBuiltin_MirrorSourceClientKeys(t *testing.T) {
 					t.Errorf("reported as %q", ent.Fix)
 				}
 			})
+		}
+	}
+	// source.cluster. keeps only the client keys of
+	// MirrorClientConfig.CLIENT_CONFIG_DEF (MirrorConnectorConfig.
+	// sourceConsumerConfig retainAll); any other key never reaches the
+	// consumer, so it is ignored: non-blocking, never translated, and the
+	// report says MirrorMaker ignores it.
+	for _, key := range []string{"isolation.level", "auto.offset.reset", "interceptor.classes", "max.poll.records"} {
+		for _, val := range []string{"read_committed", "latest", "none", "x"} {
+			ent := entry("source.cluster."+key, val)
+			if ent.Blocking || ent.Status != kcmigrate.StatusUnsupported || ent.Target != nil || !strings.Contains(ent.Reason, "MirrorMaker ignores this key") {
+				t.Errorf("source.cluster.%s=%s: status=%s blocking=%v target=%v reason %q", key, val, ent.Status, ent.Blocking, ent.Target, ent.Reason)
+			}
 		}
 	}
 	// No client prefix of the class reports an unnamed key as "None needed":
