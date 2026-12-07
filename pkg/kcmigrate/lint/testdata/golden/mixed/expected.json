@@ -1,0 +1,121 @@
+{
+  "lintVersion": 1,
+  "summary": {
+    "connectors": 2,
+    "findings": 7,
+    "errors": 2,
+    "warnings": 4,
+    "infos": 1
+  },
+  "findings": [
+    {
+      "code": "kc.lint.tasks_max_exceeds_source_limit",
+      "severity": "warning",
+      "message": "Debezium runs this connector as one task, so tasks.max above 1 has no effect",
+      "connector": "orders",
+      "configPath": "/config/tasks.max",
+      "origin": {
+        "file": "orders.properties",
+        "line": 3,
+        "column": 1
+      },
+      "suggestion": "set tasks.max=1"
+    },
+    {
+      "code": "kc.lint.unknown_key",
+      "severity": "warning",
+      "message": "\u003cunknown key #1\u003e at orders.properties:4:1 is not a setting of io.debezium.connector.postgresql.PostgresConnector that the rule data knows",
+      "connector": "orders",
+      "configPath": "/config/\u003cunknown key #1\u003e",
+      "origin": {
+        "file": "orders.properties",
+        "line": 4,
+        "column": 1
+      },
+      "suggestion": "check the spelling against the connector's documentation; `conduit migrate kafka-connect` blocks on an unknown key"
+    },
+    {
+      "code": "kc.lint.plaintext_secret",
+      "severity": "error",
+      "message": "database.password holds a literal secret; the config file itself is now a credential leak",
+      "connector": "orders",
+      "configPath": "/config/database.password",
+      "origin": {
+        "file": "orders.properties",
+        "line": 6,
+        "column": 1
+      },
+      "suggestion": "use a config-provider reference such as ${file:/etc/secrets/connector.properties:database.password} or ${env:NAME}, and rotate the exposed value"
+    },
+    {
+      "code": "kc.lint.deprecated_key",
+      "severity": "warning",
+      "message": "database.server.name is the legacy name of topic.prefix",
+      "connector": "orders",
+      "configPath": "/config/database.server.name",
+      "origin": {
+        "file": "orders.properties",
+        "line": 7,
+        "column": 1
+      },
+      "suggestion": "rename database.server.name to topic.prefix"
+    },
+    {
+      "code": "kc.lint.postgres_slot_drop_on_stop",
+      "severity": "warning",
+      "message": "Debezium drops its replication slot when the connector stops, so a restart re-snapshots or loses its position",
+      "connector": "orders",
+      "configPath": "/config/slot.drop.on.stop",
+      "origin": {
+        "file": "orders.properties",
+        "line": 9,
+        "column": 1
+      },
+      "suggestion": "set slot.drop.on.stop=false"
+    },
+    {
+      "code": "kc.lint.errors_all_without_dlq",
+      "severity": "error",
+      "message": "errors.tolerance=all on a sink with no dead letter queue topic drops every failed record without a trace",
+      "connector": "archive",
+      "configPath": "/config/errors.tolerance",
+      "origin": {
+        "file": "sink.properties",
+        "line": 4,
+        "column": 1
+      },
+      "suggestion": "set errors.deadletterqueue.topic.name, or set errors.tolerance=none to stop on the first failed record"
+    },
+    {
+      "code": "kc.lint.json_schemas_enabled",
+      "severity": "info",
+      "message": "JsonConverter with schemas.enable=true wraps every message in a schema envelope",
+      "connector": "archive",
+      "configPath": "/config/\u003cunknown key #2\u003e",
+      "origin": {
+        "file": "sink.properties",
+        "line": 6,
+        "column": 1
+      },
+      "suggestion": "set value.converter.schemas.enable=false unless consumers read the envelope; `conduit migrate kafka-connect` blocks on it"
+    }
+  ],
+  "rules": [
+    "kc.lint.class_unchecked",
+    "kc.lint.client_override_policy",
+    "kc.lint.dbz_event_processing_drops",
+    "kc.lint.deprecated_key",
+    "kc.lint.dlq_replication",
+    "kc.lint.duplicate_key",
+    "kc.lint.errors_all_without_dlq",
+    "kc.lint.json_schemas_enabled",
+    "kc.lint.kip1188_override_risk",
+    "kc.lint.migration_preview_failed",
+    "kc.lint.plaintext_secret",
+    "kc.lint.postgres_lsn_flush_mode",
+    "kc.lint.postgres_slot_advance_on_start",
+    "kc.lint.postgres_slot_drop_on_stop",
+    "kc.lint.tasks_max_exceeds_source_limit",
+    "kc.lint.unknown_key"
+  ]
+}

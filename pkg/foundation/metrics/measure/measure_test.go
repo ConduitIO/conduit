@@ -174,3 +174,135 @@ func TestProcessorExecutionDurationTimer_ComponentIDLabel(t *testing.T) {
 	is.True(m != nil) // expected a conduit_processor_execution_duration_seconds series with all 3 labels, including component_id
 	is.Equal(m.GetHistogram().GetSampleCount(), uint64(1))
 }
+
+// TestConnectorRecordsCounter_Labels asserts that conduit_connector_records_total
+// carries the same pipeline_name/plugin/type/component_id label set as
+// conduit_connector_bytes and conduit_connector_execution_duration_seconds, and
+// increments by the number of records observed (connector observability #3013).
+func TestConnectorRecordsCounter_Labels(t *testing.T) {
+	is := is.New(t)
+
+	const (
+		pipelineName = "test-pipeline-connector-records"
+		plugin       = "test-plugin"
+		connType     = "source"
+		componentID  = "test-connector-instance-id"
+	)
+
+	promReg := registerFreshBackend(is)
+
+	c := measure.ConnectorRecordsCounter.WithValues(pipelineName, plugin, connType, componentID)
+	c.Inc(3)
+
+	families, err := promReg.Gather()
+	is.NoErr(err)
+	family := findFamily(families, "conduit_connector_records_total")
+	is.True(family != nil) // conduit_connector_records_total family must be present
+
+	m := findMetric(family, map[string]string{
+		"pipeline_name": pipelineName,
+		"plugin":        plugin,
+		"type":          connType,
+		"component_id":  componentID,
+	})
+	is.True(m != nil) // expected a conduit_connector_records_total series with all 4 labels
+	is.Equal(m.GetCounter().GetValue(), float64(3))
+}
+
+// TestConnectorErrorsCounter_Labels asserts that conduit_connector_errors_total
+// carries the same 4-label set and counts errors without any error-detail label
+// (bounded cardinality).
+func TestConnectorErrorsCounter_Labels(t *testing.T) {
+	is := is.New(t)
+
+	const (
+		pipelineName = "test-pipeline-connector-errors"
+		plugin       = "test-plugin"
+		connType     = "destination"
+		componentID  = "test-connector-instance-id-2"
+	)
+
+	promReg := registerFreshBackend(is)
+
+	c := measure.ConnectorErrorsCounter.WithValues(pipelineName, plugin, connType, componentID)
+	c.Inc()
+
+	families, err := promReg.Gather()
+	is.NoErr(err)
+	family := findFamily(families, "conduit_connector_errors_total")
+	is.True(family != nil) // conduit_connector_errors_total family must be present
+
+	m := findMetric(family, map[string]string{
+		"pipeline_name": pipelineName,
+		"plugin":        plugin,
+		"type":          connType,
+		"component_id":  componentID,
+	})
+	is.True(m != nil) // expected a conduit_connector_errors_total series with all 4 labels
+	is.Equal(m.GetCounter().GetValue(), float64(1))
+}
+
+// TestFunnelDestinationFlushMetrics_Labels asserts the arch-v2 destination flush
+// metrics (#3231) carry pipeline_name/plugin/component_id, the counter also a
+// bounded trigger label, and that the linger timer records seconds.
+func TestFunnelDestinationFlushMetrics_Labels(t *testing.T) {
+	is := is.New(t)
+
+	const (
+		pipelineName = "test-pipeline-funnel-flush"
+		plugin       = "test-plugin"
+		componentID  = "test-destination-instance-id"
+	)
+
+	promReg := registerFreshBackend(is)
+
+	measure.FunnelDestinationFlushesCounter.WithValues(pipelineName, plugin, componentID, "deadline_timer").Inc()
+	measure.FunnelDestinationFlushLingerTimer.WithValues(pipelineName, plugin, componentID).Update(1500 * time.Millisecond)
+
+	families, err := promReg.Gather()
+	is.NoErr(err)
+	flushes := findMetric(findFamily(families, "conduit_funnel_destination_flushes_total"), map[string]string{
+		"pipeline_name": pipelineName,
+		"plugin":        plugin,
+		"component_id":  componentID,
+		"trigger":       "deadline_timer",
+	})
+	is.True(flushes != nil)
+	is.Equal(flushes.GetCounter().GetValue(), float64(1))
+
+	linger := findMetric(findFamily(families, "conduit_funnel_destination_flush_linger_seconds"), map[string]string{
+		"pipeline_name": pipelineName,
+		"plugin":        plugin,
+		"component_id":  componentID,
+	})
+	is.True(linger != nil)
+	is.Equal(linger.GetHistogram().GetSampleCount(), uint64(1))
+	is.Equal(linger.GetHistogram().GetSampleSum(), 1.5)
+}
+
+// TestFunnelDestinationPluginBatchingNeutralisedCounter_Labels asserts the
+// arch-v2 neutralised-plugin-batching counter (#3321) carries
+// pipeline_name/plugin/component_id.
+func TestFunnelDestinationPluginBatchingNeutralisedCounter_Labels(t *testing.T) {
+	is := is.New(t)
+
+	const (
+		pipelineName = "test-pipeline-funnel-neutralised"
+		plugin       = "builtin:s3"
+		componentID  = "test-destination-instance-id"
+	)
+
+	promReg := registerFreshBackend(is)
+
+	measure.FunnelDestinationPluginBatchingNeutralisedCounter.WithValues(pipelineName, plugin, componentID).Inc()
+
+	families, err := promReg.Gather()
+	is.NoErr(err)
+	m := findMetric(findFamily(families, "conduit_funnel_destination_plugin_batching_neutralised_total"), map[string]string{
+		"pipeline_name": pipelineName,
+		"plugin":        plugin,
+		"component_id":  componentID,
+	})
+	is.True(m != nil)
+	is.Equal(m.GetCounter().GetValue(), float64(1))
+}

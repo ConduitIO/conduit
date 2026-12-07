@@ -26,6 +26,7 @@ import (
 	sdk "github.com/conduitio/conduit-processor-sdk"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/log"
+	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/internal/errsafe"
 	"github.com/goccy/go-json"
 )
 
@@ -124,12 +125,12 @@ func (d *DebeziumProcessor) processRecord(rec opencdc.Record) (sdk.ProcessedReco
 	case opencdc.RawData:
 		err := json.Unmarshal(d.Bytes(), &debeziumEvent)
 		if err != nil {
-			return nil, cerrors.Errorf("failed unmarshalling JSON from raw data: %w", err)
+			return nil, cerrors.Errorf("failed unmarshalling JSON from raw data: %w", errsafe.Sanitize(err))
 		}
 	case string:
 		err := json.Unmarshal([]byte(d), &debeziumEvent)
 		if err != nil {
-			return nil, cerrors.Errorf("failed unmarshalling JSON from string: %w", err)
+			return nil, cerrors.Errorf("failed unmarshalling JSON from string: %w", errsafe.Sanitize(err))
 		}
 	default:
 		return nil, cerrors.Errorf("unexpected data type %T", ref.Get())
@@ -214,6 +215,11 @@ func (d *DebeziumProcessor) validateRecord(data opencdc.StructuredData) error {
 }
 
 func (d *DebeziumProcessor) unwrapMetadata(rec opencdc.Record, dbzRec opencdc.StructuredData) (opencdc.Metadata, error) {
+	// A valid record can have nil Metadata (#3468). rec is a copy, and the
+	// map is returned to the caller, so the new map lands in the output.
+	if rec.Metadata == nil {
+		rec.Metadata = opencdc.Metadata{}
+	}
 	var source map[string]string
 	for field, val := range dbzRec {
 		switch field {
@@ -284,7 +290,7 @@ func (d *DebeziumProcessor) convertOperation(op string) (opencdc.Operation, erro
 	case debeziumOpUnset:
 		return opencdc.OperationUpdate, nil
 	}
-	return 0, cerrors.Errorf("%q is an invalid operation", op)
+	return 0, cerrors.Errorf("invalid operation (a %d byte value that is none of c, u, d, r)", len(op))
 }
 
 func (d *DebeziumProcessor) unwrapKey(key opencdc.Data) opencdc.Data {

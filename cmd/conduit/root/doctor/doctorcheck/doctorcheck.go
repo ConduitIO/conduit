@@ -36,6 +36,18 @@ const (
 	NamePluginsBuiltin          = "plugins.builtin"
 	NameEngineReachable         = "engine.reachable"
 	NamePluginsStandaloneCompat = "plugins.standalone_compat"
+	NamePluginsStandaloneEnv    = "plugins.standalone_env"
+	// NameConnectorsAmbientCredentials shows the effective
+	// connectors.ambient-credentials.* policy.
+	NameConnectorsAmbientCredentials = "connectors.ambient_credentials" //nolint:gosec // G101 false positive: a check name
+	// NameArchV2Batching checks the pipelines directory for a destination or
+	// DLQ with sdk.batch.size > 1, which arch-v2 refuses at start. It only
+	// runs when preview.pipeline-arch-v2 is enabled.
+	NameArchV2Batching = "pipeline.archv2_batching"
+	// NameEngineClassicDeprecated warns that the classic pipeline engine is
+	// deprecated (code conduit.classic_engine_deprecated). It only runs when
+	// the classic engine would run, and never fails doctor.
+	NameEngineClassicDeprecated = "engine.classic_deprecated"
 )
 
 // Categories doctor's own checks use for human-output grouping (see
@@ -56,6 +68,7 @@ const (
 	configKeyConfigPath     = "config.path"
 	configKeyAPIGRPCAddress = "api.grpc.address"
 	configKeyConnectorsPath = "connectors.path"
+	configKeyStandaloneEnv  = "connectors.standalone.env-warning"
 )
 
 // Options configures DefaultChecks.
@@ -77,6 +90,14 @@ type Options struct {
 	// when empty; callers only need to set this in tests that stub the
 	// worker.
 	Executable string
+	// RedactEnvNames makes plugins.standalone_env report only a count of
+	// sensitive-looking host environment variables, not their names. Set it
+	// for any interface whose output leaves the local terminal (the MCP tool,
+	// on every transport). The local CLI leaves it false.
+	RedactEnvNames bool
+	// Environ supplies the environment plugins.standalone_env classifies.
+	// Nil means os.Environ; tests set it to a fixed fake environment.
+	Environ func() []string
 }
 
 // CheckNames returns the stable name of every check DefaultChecks can
@@ -97,6 +118,10 @@ func CheckNames() []string {
 		NamePluginsBuiltin,
 		NameEngineReachable,
 		NamePluginsStandaloneCompat,
+		NamePluginsStandaloneEnv,
+		NameConnectorsAmbientCredentials,
+		NameArchV2Batching,
+		NameEngineClassicDeprecated,
 	}
 }
 
@@ -112,7 +137,14 @@ func DefaultChecks(cfg conduit.Config, logger log.CtxLogger, opts Options) []che
 	checks := []check.Check{
 		configResolveCheck{cfg: cfg},
 		configValidateCheck{cfg: cfg},
+		ambientCredentialsCheck{cfg: cfg, environ: opts.Environ},
 		storeReachableCheck{cfg: cfg, logger: logger},
+	}
+
+	if cfg.Preview.PipelineArchV2 {
+		checks = append(checks, archV2BatchingCheck{cfg: cfg})
+	} else {
+		checks = append(checks, classicEngineCheck{cfg: cfg})
 	}
 
 	if cfg.API.Enabled {
@@ -131,6 +163,7 @@ func DefaultChecks(cfg conduit.Config, logger log.CtxLogger, opts Options) []che
 		pluginsDirCheck{name: NamePluginsConnectorsDir, path: cfg.Connectors.Path, configKey: configKeyConnectorsPath},
 		pluginsDirCheck{name: NamePluginsProcessorsDir, path: cfg.Processors.Path, configKey: "processors.path"},
 		pluginsBuiltinCheck{cfg: cfg},
+		standaloneEnvCheck{connectorsDir: cfg.Connectors.Path, enabled: cfg.Connectors.Standalone.EnvWarning, allow: cfg.Connectors.Standalone.Env.Allow, redact: opts.RedactEnvNames, environ: opts.Environ},
 		engineReachableCheck{cfg: cfg, requireServer: opts.RequireServer},
 	)
 

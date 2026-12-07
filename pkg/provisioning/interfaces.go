@@ -46,6 +46,9 @@ type ConnectorService interface {
 	Create(ctx context.Context, id string, t connector.Type, plugin string, pipelineID string, c connector.Config, p connector.ProvisionType) (*connector.Instance, error)
 	Update(ctx context.Context, id string, plugin string, c connector.Config) (*connector.Instance, error)
 	Delete(ctx context.Context, id string, dispenserFetcher connector.PluginDispenserFetcher) error
+	// Restore puts back an instance Delete removed (#3137); see
+	// connector.Service.Restore for what it keeps.
+	Restore(ctx context.Context, instance *connector.Instance) error
 
 	AddProcessor(ctx context.Context, connectorID string, processorID string) (*connector.Instance, error)
 	RemoveProcessor(ctx context.Context, connectorID string, processorID string) (*connector.Instance, error)
@@ -70,6 +73,9 @@ type ProcessorService interface {
 	// do not swap) must not block it. See processor.Service.UpdateWhileRunning.
 	UpdateWhileRunning(ctx context.Context, id string, plugin string, cfg processor.Config) (*processor.Instance, error)
 	Delete(ctx context.Context, id string) error
+	// Restore puts back an instance Delete removed (#3370); see
+	// processor.Service.Restore for what it keeps.
+	Restore(ctx context.Context, instance *processor.Instance) error
 }
 
 type ConnectorPluginService interface {
@@ -93,4 +99,10 @@ type LifecycleService interface {
 	// the caller falls back to a restart. See the live in-place hot-reload
 	// design doc.
 	ReconfigureProcessor(ctx context.Context, pipelineID, processorID string) error
+	// TryLockForMutation atomically checks that the pipeline has no run and,
+	// if so, refuses every Start of it until unlock is called (#2961). It
+	// reports false, holding nothing, when the pipeline has a run. ApplyPlanLive
+	// holds it across the import, and releases it before its own Start. See
+	// lifecycle.Service.TryLockForMutation.
+	TryLockForMutation(pipelineID string) (unlock func(), ok bool)
 }

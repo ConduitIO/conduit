@@ -1,0 +1,242 @@
+{
+  "reportVersion": 1,
+  "generator": {
+    "conduit": "<VERSION>",
+    "rules": [
+      {
+        "class": "(shared)",
+        "rulesVersion": 1,
+        "upstream": {
+          "name": "kafka",
+          "version": "4.2"
+        }
+      },
+      {
+        "class": "io.confluent.connect.jdbc.JdbcSinkConnector",
+        "rulesVersion": 1,
+        "upstream": {
+          "name": "confluent",
+          "version": "10.9.9"
+        }
+      }
+    ]
+  },
+  "summary": {
+    "connectors": 1,
+    "keys": 10,
+    "translated": 7,
+    "approximated": 2,
+    "unsupported": 1,
+    "blocking": 5
+  },
+  "connectors": [
+    {
+      "name": "sink-dotted-format",
+      "class": "io.confluent.connect.jdbc.JdbcSinkConnector",
+      "role": "sink",
+      "pipeline": "pipelines/sink-dotted-format.yaml",
+      "pipelineStatus": "stopped",
+      "target": {
+        "source": "builtin:kafka",
+        "destination": "builtin:postgres"
+      },
+      "entries": [
+        {
+          "key": "name",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/name"
+          },
+          "reason": "The connector name becomes the pipeline id and file name.",
+          "blocking": false
+        },
+        {
+          "key": "connector.class",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/connector.class"
+          },
+          "reason": "Selects the rule file and the Conduit plugins.",
+          "blocking": false
+        },
+        {
+          "key": "topics",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/topics"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/topics"
+          },
+          "reason": "Kafka Connect trims the list and splits it on commas with surrounding whitespace; written the same way.",
+          "blocking": false
+        },
+        {
+          "key": "connection.url",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/connection.url"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/1/settings/url"
+          },
+          "reason": "Host, port, database and the user, password and TLS parameters become the destination's url (postgres) or dsn (mysql); a password in the URL becomes a variable. Any other URL parameter makes this entry blocking.",
+          "blocking": false
+        },
+        {
+          "key": "connection.user",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/connection.user"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/1/settings/url"
+          },
+          "reason": "Becomes the user of the destination's connection setting.",
+          "blocking": false
+        },
+        {
+          "key": "connection.password",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/connection.password"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/1/settings/url",
+            "env": "KC_SINK_DOTTED_FORMAT_DESTINATION_URL"
+          },
+          "reason": "Becomes a variable in the destination's connection setting. The value goes into the variable KC_SINK_DOTTED_FORMAT_DESTINATION_URL, which holds the whole url (see secrets.env.template).",
+          "blocking": false,
+          "secret": true
+        },
+        {
+          "key": "table.name.format",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/table.name.format"
+          },
+          "code": "kc.key_unsupported",
+          "reason": "table.name.format has text around ${topic} with characters other than letters, digits, '_' and '-'. Kafka Connect splits such a name on '.' or treats another placeholder or quote its own way, which the postgres destination (one quoted identifier) does not.",
+          "fix": "Add a field.set processor to the destination that sets .Metadata.\"opencdc.collection\" to the bare table name, or create a table whose name contains the dots, then re-run.",
+          "blocking": true
+        },
+        {
+          "key": "pk.mode",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/pk.mode"
+          },
+          "reason": "The postgres destination upserts on the record key.",
+          "blocking": false
+        },
+        {
+          "key": "insert.mode",
+          "status": "approximated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/insert.mode"
+          },
+          "code": "kc.key_approximated",
+          "reason": "Kafka Connect inserts, and a record that is delivered twice fails on the duplicate key. Conduit's destinations write a record that carries a key as an upsert, so a replay succeeds instead of failing.",
+          "blocking": false
+        },
+        {
+          "key": "delete.enabled",
+          "status": "approximated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/delete.enabled"
+          },
+          "code": "kc.key_approximated",
+          "reason": "Kafka Connect deletes no row. See the blocking note jdbc-sink/delete-not-enabled.",
+          "blocking": false
+        }
+      ],
+      "notes": [
+        {
+          "code": "kc.default_differs",
+          "reason": "Kafka Connect reads a sink's topics in the consumer group connect-<name>, and the Kafka source defaults to a new random group. groupID is set to connect-sink-dotted-format, so the pipeline resumes from the offsets the Kafka Connect sink committed to that group.",
+          "blocking": false,
+          "rule": "sink-consumer-defaults/groupID"
+        },
+        {
+          "code": "kc.default_differs",
+          "reason": "Kafka Connect's consumer defaults auto.offset.reset to earliest, and the Kafka source defaults to the end of each partition. readFromBeginning is set to true: a partition the group has no committed offset for is read from its first record, as Kafka Connect does, and a partition with a committed offset resumes from it.",
+          "blocking": false,
+          "rule": "sink-consumer-defaults/readFromBeginning"
+        },
+        {
+          "code": "kc.consumer_group_shared",
+          "reason": "The pipeline's Kafka source reads in the consumer group connect-sink-dotted-format, the group the Kafka Connect sink commits its offsets to, and resumes from them. While the Kafka Connect connector is still running, both consumers are in the group and Kafka splits the partitions between them, so neither sees every record. Records the sink processed after its last committed offset are read again, so they can reach the destination twice.",
+          "fix": "Stop the Kafka Connect connector (PUT /connectors/<name>/stop, or delete it; pausing keeps its group membership) and wait until kafka-consumer-groups --describe --group connect-sink-dotted-format lists no members, then start the pipeline.",
+          "blocking": false,
+          "rule": "sink-consumer-defaults/cutover"
+        },
+        {
+          "code": "kc.setting_required",
+          "reason": "Parts of the destination's url are not known to migrate (connection.password: a secret, a config-provider reference or a value the operator decides), and migrate never puts a variable into one part of a connection string: Conduit substitutes a variable without encoding it, so a value with '@', '/', '?', a space or a quote would change the host or another part. The whole url is the variable KC_SINK_DOTTED_FORMAT_DESTINATION_URL.",
+          "fix": "Set KC_SINK_DOTTED_FORMAT_DESTINATION_URL to the complete url, `postgres://app:{connection.password}@postgres.internal.example:5432/shop`, with the placeholders filled in; percent-encode the user and the password (every character except letters, digits and -._~), or a '@', ':', '/', '?' or '#' in them changes the host, the port or the database (see secrets.env.template).",
+          "blocking": false,
+          "rule": "jdbc-sink/connection-variable"
+        },
+        {
+          "code": "kc.default_differs",
+          "reason": "delete.enabled is false or not set, so Kafka Connect deletes no row: a tombstone fails its task (Confluent JDBC sink docs, fetched 2026-12-03). Conduit's destinations apply a delete operation to the table, and migrate does not know which operations the topics' records turn into once an SMT or a later pipeline processor has run. With the Kafka source alone a tombstone is a create with an empty payload, which the postgres destination rejects, so the pipeline stops where Kafka Connect stopped (read from `conduit-connector-postgres v0.24.1`, not run; the mysql destination is not verified).",
+          "fix": "Check that no processor in the pipeline sets the operation to delete, then accept with --accept-gaps --accept-gap-code kc.default_differs. To keep deletes out of the destination regardless, add a filter processor that drops delete operations.",
+          "blocking": true,
+          "rule": "jdbc-sink/delete-not-enabled"
+        },
+        {
+          "code": "kc.setting_required",
+          "reason": "The builtin:kafka source requires servers, and no key of the Kafka Connect config sets it; the pipeline references ${KC_SINK_DOTTED_FORMAT_SOURCE_SERVERS} instead.",
+          "fix": "Set KC_SINK_DOTTED_FORMAT_SOURCE_SERVERS in the environment (see secrets.env.template), or pass the worker file with --worker if it holds bootstrap.servers.",
+          "blocking": true,
+          "rule": "required/source/servers"
+        },
+        {
+          "code": "kc.converter_unknown",
+          "reason": "Neither the connector nor a worker file sets key.converter, so the format Kafka Connect used is unknown.",
+          "fix": "Pass the worker properties with --worker, or set key.converter on the connector, then re-run.",
+          "blocking": true,
+          "rule": "shared/converters/key.converter"
+        },
+        {
+          "code": "kc.converter_unknown",
+          "reason": "Neither the connector nor a worker file sets value.converter, so the format Kafka Connect used is unknown.",
+          "fix": "Pass the worker properties with --worker, or set value.converter on the connector, then re-run.",
+          "blocking": true,
+          "rule": "shared/converters/value.converter"
+        },
+        {
+          "code": "kc.secret_plaintext",
+          "reason": "The input holds at least one secret as a literal value. Where migrate used the setting it wrote a variable reference instead (a dropped setting has no variable), but the input file itself contains the secret.",
+          "fix": "Fill the variables in secrets.env.template from your secret store, and replace the literal in the Kafka Connect config with a config-provider reference.",
+          "blocking": false,
+          "rule": "secrets"
+        },
+        {
+          "code": "kc.default_differs",
+          "reason": "Kafka Connect does not retry a failed operation by default (errors.retry.timeout=0). Conduit restarts a failed pipeline through pipeline recovery, so a transient failure that stopped the connector may not stop the pipeline.",
+          "blocking": false,
+          "rule": "shared/defaults/errors.retry.timeout"
+        },
+        {
+          "code": "kc.default_differs",
+          "reason": "Kafka Connect's default header converter types header values; Conduit carries headers as metadata strings.",
+          "blocking": false,
+          "rule": "shared/defaults/header.converter"
+        }
+      ],
+      "transforms": []
+    }
+  ],
+  "acceptedGaps": []
+}

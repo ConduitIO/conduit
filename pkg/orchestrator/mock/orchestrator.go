@@ -12,6 +12,7 @@ package mock
 import (
 	context "context"
 	reflect "reflect"
+	time "time"
 
 	pconnector "github.com/conduitio/conduit-connector-protocol/pconnector"
 	sdk "github.com/conduitio/conduit-processor-sdk"
@@ -357,6 +358,82 @@ func (c *PipelineServiceRemoveProcessorCall) DoAndReturn(f func(context.Context,
 	return c
 }
 
+// RestoreConnectorIDs mocks base method.
+func (m *PipelineService) RestoreConnectorIDs(ctx context.Context, pipelineID string, ids []string, updatedAt time.Time) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RestoreConnectorIDs", ctx, pipelineID, ids, updatedAt)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// RestoreConnectorIDs indicates an expected call of RestoreConnectorIDs.
+func (mr *PipelineServiceMockRecorder) RestoreConnectorIDs(ctx, pipelineID, ids, updatedAt any) *PipelineServiceRestoreConnectorIDsCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RestoreConnectorIDs", reflect.TypeOf((*PipelineService)(nil).RestoreConnectorIDs), ctx, pipelineID, ids, updatedAt)
+	return &PipelineServiceRestoreConnectorIDsCall{Call: call}
+}
+
+// PipelineServiceRestoreConnectorIDsCall wrap *gomock.Call
+type PipelineServiceRestoreConnectorIDsCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *PipelineServiceRestoreConnectorIDsCall) Return(arg0 error) *PipelineServiceRestoreConnectorIDsCall {
+	c.Call = c.Call.Return(arg0)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *PipelineServiceRestoreConnectorIDsCall) Do(f func(context.Context, string, []string, time.Time) error) *PipelineServiceRestoreConnectorIDsCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *PipelineServiceRestoreConnectorIDsCall) DoAndReturn(f func(context.Context, string, []string, time.Time) error) *PipelineServiceRestoreConnectorIDsCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
+// RestoreProcessorIDs mocks base method.
+func (m *PipelineService) RestoreProcessorIDs(ctx context.Context, pipelineID string, ids []string, updatedAt time.Time) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RestoreProcessorIDs", ctx, pipelineID, ids, updatedAt)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// RestoreProcessorIDs indicates an expected call of RestoreProcessorIDs.
+func (mr *PipelineServiceMockRecorder) RestoreProcessorIDs(ctx, pipelineID, ids, updatedAt any) *PipelineServiceRestoreProcessorIDsCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RestoreProcessorIDs", reflect.TypeOf((*PipelineService)(nil).RestoreProcessorIDs), ctx, pipelineID, ids, updatedAt)
+	return &PipelineServiceRestoreProcessorIDsCall{Call: call}
+}
+
+// PipelineServiceRestoreProcessorIDsCall wrap *gomock.Call
+type PipelineServiceRestoreProcessorIDsCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *PipelineServiceRestoreProcessorIDsCall) Return(arg0 error) *PipelineServiceRestoreProcessorIDsCall {
+	c.Call = c.Call.Return(arg0)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *PipelineServiceRestoreProcessorIDsCall) Do(f func(context.Context, string, []string, time.Time) error) *PipelineServiceRestoreProcessorIDsCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *PipelineServiceRestoreProcessorIDsCall) DoAndReturn(f func(context.Context, string, []string, time.Time) error) *PipelineServiceRestoreProcessorIDsCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
 // Update mocks base method.
 func (m *PipelineService) Update(ctx context.Context, pipelineID string, cfg pipeline.Config) (*pipeline.Instance, error) {
 	m.ctrl.T.Helper()
@@ -575,6 +652,44 @@ func (c *ConnectorServiceDeleteCall) DoAndReturn(f func(context.Context, string,
 	return c
 }
 
+// Forget mocks base method.
+func (m *ConnectorService) Forget(ctx context.Context, id string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Forget", ctx, id)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// Forget indicates an expected call of Forget.
+func (mr *ConnectorServiceMockRecorder) Forget(ctx, id any) *ConnectorServiceForgetCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Forget", reflect.TypeOf((*ConnectorService)(nil).Forget), ctx, id)
+	return &ConnectorServiceForgetCall{Call: call}
+}
+
+// ConnectorServiceForgetCall wrap *gomock.Call
+type ConnectorServiceForgetCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *ConnectorServiceForgetCall) Return(arg0 error) *ConnectorServiceForgetCall {
+	c.Call = c.Call.Return(arg0)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *ConnectorServiceForgetCall) Do(f func(context.Context, string) error) *ConnectorServiceForgetCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *ConnectorServiceForgetCall) DoAndReturn(f func(context.Context, string) error) *ConnectorServiceForgetCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
 // Get mocks base method.
 func (m *ConnectorService) Get(ctx context.Context, id string) (*connector.Instance, error) {
 	m.ctrl.T.Helper()
@@ -687,6 +802,120 @@ func (c *ConnectorServiceRemoveProcessorCall) Do(f func(context.Context, string,
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
 func (c *ConnectorServiceRemoveProcessorCall) DoAndReturn(f func(context.Context, string, string) (*connector.Instance, error)) *ConnectorServiceRemoveProcessorCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
+// Restore mocks base method.
+func (m *ConnectorService) Restore(ctx context.Context, instance *connector.Instance) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Restore", ctx, instance)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// Restore indicates an expected call of Restore.
+func (mr *ConnectorServiceMockRecorder) Restore(ctx, instance any) *ConnectorServiceRestoreCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Restore", reflect.TypeOf((*ConnectorService)(nil).Restore), ctx, instance)
+	return &ConnectorServiceRestoreCall{Call: call}
+}
+
+// ConnectorServiceRestoreCall wrap *gomock.Call
+type ConnectorServiceRestoreCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *ConnectorServiceRestoreCall) Return(arg0 error) *ConnectorServiceRestoreCall {
+	c.Call = c.Call.Return(arg0)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *ConnectorServiceRestoreCall) Do(f func(context.Context, *connector.Instance) error) *ConnectorServiceRestoreCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *ConnectorServiceRestoreCall) DoAndReturn(f func(context.Context, *connector.Instance) error) *ConnectorServiceRestoreCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
+// RestoreConfig mocks base method.
+func (m *ConnectorService) RestoreConfig(ctx context.Context, id, plugin string, c connector.Config, updatedAt time.Time) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RestoreConfig", ctx, id, plugin, c, updatedAt)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// RestoreConfig indicates an expected call of RestoreConfig.
+func (mr *ConnectorServiceMockRecorder) RestoreConfig(ctx, id, plugin, c, updatedAt any) *ConnectorServiceRestoreConfigCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RestoreConfig", reflect.TypeOf((*ConnectorService)(nil).RestoreConfig), ctx, id, plugin, c, updatedAt)
+	return &ConnectorServiceRestoreConfigCall{Call: call}
+}
+
+// ConnectorServiceRestoreConfigCall wrap *gomock.Call
+type ConnectorServiceRestoreConfigCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c_2 *ConnectorServiceRestoreConfigCall) Return(arg0 error) *ConnectorServiceRestoreConfigCall {
+	c_2.Call = c_2.Call.Return(arg0)
+	return c_2
+}
+
+// Do rewrite *gomock.Call.Do
+func (c_2 *ConnectorServiceRestoreConfigCall) Do(f func(context.Context, string, string, connector.Config, time.Time) error) *ConnectorServiceRestoreConfigCall {
+	c_2.Call = c_2.Call.Do(f)
+	return c_2
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c_2 *ConnectorServiceRestoreConfigCall) DoAndReturn(f func(context.Context, string, string, connector.Config, time.Time) error) *ConnectorServiceRestoreConfigCall {
+	c_2.Call = c_2.Call.DoAndReturn(f)
+	return c_2
+}
+
+// RestoreProcessorIDs mocks base method.
+func (m *ConnectorService) RestoreProcessorIDs(ctx context.Context, id string, ids []string, updatedAt time.Time) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RestoreProcessorIDs", ctx, id, ids, updatedAt)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// RestoreProcessorIDs indicates an expected call of RestoreProcessorIDs.
+func (mr *ConnectorServiceMockRecorder) RestoreProcessorIDs(ctx, id, ids, updatedAt any) *ConnectorServiceRestoreProcessorIDsCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RestoreProcessorIDs", reflect.TypeOf((*ConnectorService)(nil).RestoreProcessorIDs), ctx, id, ids, updatedAt)
+	return &ConnectorServiceRestoreProcessorIDsCall{Call: call}
+}
+
+// ConnectorServiceRestoreProcessorIDsCall wrap *gomock.Call
+type ConnectorServiceRestoreProcessorIDsCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *ConnectorServiceRestoreProcessorIDsCall) Return(arg0 error) *ConnectorServiceRestoreProcessorIDsCall {
+	c.Call = c.Call.Return(arg0)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *ConnectorServiceRestoreProcessorIDsCall) Do(f func(context.Context, string, []string, time.Time) error) *ConnectorServiceRestoreProcessorIDsCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *ConnectorServiceRestoreProcessorIDsCall) DoAndReturn(f func(context.Context, string, []string, time.Time) error) *ConnectorServiceRestoreProcessorIDsCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }
@@ -831,6 +1060,44 @@ func (c *ProcessorServiceDeleteCall) DoAndReturn(f func(context.Context, string)
 	return c
 }
 
+// Forget mocks base method.
+func (m *ProcessorService) Forget(ctx context.Context, id string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Forget", ctx, id)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// Forget indicates an expected call of Forget.
+func (mr *ProcessorServiceMockRecorder) Forget(ctx, id any) *ProcessorServiceForgetCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Forget", reflect.TypeOf((*ProcessorService)(nil).Forget), ctx, id)
+	return &ProcessorServiceForgetCall{Call: call}
+}
+
+// ProcessorServiceForgetCall wrap *gomock.Call
+type ProcessorServiceForgetCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *ProcessorServiceForgetCall) Return(arg0 error) *ProcessorServiceForgetCall {
+	c.Call = c.Call.Return(arg0)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *ProcessorServiceForgetCall) Do(f func(context.Context, string) error) *ProcessorServiceForgetCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *ProcessorServiceForgetCall) DoAndReturn(f func(context.Context, string) error) *ProcessorServiceForgetCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
 // Get mocks base method.
 func (m *ProcessorService) Get(ctx context.Context, id string) (*processor.Instance, error) {
 	m.ctrl.T.Helper()
@@ -943,6 +1210,82 @@ func (c *ProcessorServiceMakeRunnableProcessorCall) Do(f func(context.Context, *
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
 func (c *ProcessorServiceMakeRunnableProcessorCall) DoAndReturn(f func(context.Context, *processor.Instance) (*processor.RunnableProcessor, error)) *ProcessorServiceMakeRunnableProcessorCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
+// Restore mocks base method.
+func (m *ProcessorService) Restore(ctx context.Context, instance *processor.Instance) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Restore", ctx, instance)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// Restore indicates an expected call of Restore.
+func (mr *ProcessorServiceMockRecorder) Restore(ctx, instance any) *ProcessorServiceRestoreCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Restore", reflect.TypeOf((*ProcessorService)(nil).Restore), ctx, instance)
+	return &ProcessorServiceRestoreCall{Call: call}
+}
+
+// ProcessorServiceRestoreCall wrap *gomock.Call
+type ProcessorServiceRestoreCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *ProcessorServiceRestoreCall) Return(arg0 error) *ProcessorServiceRestoreCall {
+	c.Call = c.Call.Return(arg0)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *ProcessorServiceRestoreCall) Do(f func(context.Context, *processor.Instance) error) *ProcessorServiceRestoreCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *ProcessorServiceRestoreCall) DoAndReturn(f func(context.Context, *processor.Instance) error) *ProcessorServiceRestoreCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
+// RestoreConfig mocks base method.
+func (m *ProcessorService) RestoreConfig(ctx context.Context, id, plugin string, cfg processor.Config, updatedAt time.Time) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RestoreConfig", ctx, id, plugin, cfg, updatedAt)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// RestoreConfig indicates an expected call of RestoreConfig.
+func (mr *ProcessorServiceMockRecorder) RestoreConfig(ctx, id, plugin, cfg, updatedAt any) *ProcessorServiceRestoreConfigCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RestoreConfig", reflect.TypeOf((*ProcessorService)(nil).RestoreConfig), ctx, id, plugin, cfg, updatedAt)
+	return &ProcessorServiceRestoreConfigCall{Call: call}
+}
+
+// ProcessorServiceRestoreConfigCall wrap *gomock.Call
+type ProcessorServiceRestoreConfigCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *ProcessorServiceRestoreConfigCall) Return(arg0 error) *ProcessorServiceRestoreConfigCall {
+	c.Call = c.Call.Return(arg0)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *ProcessorServiceRestoreConfigCall) Do(f func(context.Context, string, string, processor.Config, time.Time) error) *ProcessorServiceRestoreConfigCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *ProcessorServiceRestoreConfigCall) DoAndReturn(f func(context.Context, string, string, processor.Config, time.Time) error) *ProcessorServiceRestoreConfigCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }
@@ -1290,6 +1633,44 @@ func (m *LifecycleService) EXPECT() *LifecycleServiceMockRecorder {
 	return m.recorder
 }
 
+// IsActive mocks base method.
+func (m *LifecycleService) IsActive(pipelineID string) bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "IsActive", pipelineID)
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// IsActive indicates an expected call of IsActive.
+func (mr *LifecycleServiceMockRecorder) IsActive(pipelineID any) *LifecycleServiceIsActiveCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "IsActive", reflect.TypeOf((*LifecycleService)(nil).IsActive), pipelineID)
+	return &LifecycleServiceIsActiveCall{Call: call}
+}
+
+// LifecycleServiceIsActiveCall wrap *gomock.Call
+type LifecycleServiceIsActiveCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *LifecycleServiceIsActiveCall) Return(arg0 bool) *LifecycleServiceIsActiveCall {
+	c.Call = c.Call.Return(arg0)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *LifecycleServiceIsActiveCall) Do(f func(string) bool) *LifecycleServiceIsActiveCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *LifecycleServiceIsActiveCall) DoAndReturn(f func(string) bool) *LifecycleServiceIsActiveCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
 // Start mocks base method.
 func (m *LifecycleService) Start(ctx context.Context, pipelineID string) error {
 	m.ctrl.T.Helper()
@@ -1362,6 +1743,45 @@ func (c *LifecycleServiceStopCall) Do(f func(context.Context, string, bool) erro
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
 func (c *LifecycleServiceStopCall) DoAndReturn(f func(context.Context, string, bool) error) *LifecycleServiceStopCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
+// TryLockForMutation mocks base method.
+func (m *LifecycleService) TryLockForMutation(pipelineID string) (func(), bool) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "TryLockForMutation", pipelineID)
+	ret0, _ := ret[0].(func())
+	ret1, _ := ret[1].(bool)
+	return ret0, ret1
+}
+
+// TryLockForMutation indicates an expected call of TryLockForMutation.
+func (mr *LifecycleServiceMockRecorder) TryLockForMutation(pipelineID any) *LifecycleServiceTryLockForMutationCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "TryLockForMutation", reflect.TypeOf((*LifecycleService)(nil).TryLockForMutation), pipelineID)
+	return &LifecycleServiceTryLockForMutationCall{Call: call}
+}
+
+// LifecycleServiceTryLockForMutationCall wrap *gomock.Call
+type LifecycleServiceTryLockForMutationCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *LifecycleServiceTryLockForMutationCall) Return(unlock func(), ok bool) *LifecycleServiceTryLockForMutationCall {
+	c.Call = c.Call.Return(unlock, ok)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *LifecycleServiceTryLockForMutationCall) Do(f func(string) (func(), bool)) *LifecycleServiceTryLockForMutationCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *LifecycleServiceTryLockForMutationCall) DoAndReturn(f func(string) (func(), bool)) *LifecycleServiceTryLockForMutationCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }

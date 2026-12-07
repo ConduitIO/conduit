@@ -21,16 +21,20 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/conduitio/conduit-commons/opencdc"
 	"github.com/conduitio/conduit-commons/rollback"
+	"github.com/conduitio/conduit/pkg/connector"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/foundation/metrics"
+	"github.com/conduitio/conduit/pkg/lifecycle/recoverytrack"
+	"github.com/conduitio/conduit/pkg/pipeline"
 	"github.com/conduitio/conduit/pkg/plugin"
 	"github.com/sourcegraph/conc/pool"
 )
@@ -83,8 +87,17 @@ type Worker struct {
 	Source    Source
 	FirstTask *TaskNode
 	DLQ       *DLQ
+	// Progress records the positions this worker acks end-to-end, for the
+	// recovery tracker (#2997). Optional: nil records nothing. Set before the
+	// worker runs.
+	Progress *recoverytrack.Source
 
-	lastReadAt time.Time
+	// lastReadAt is the UnixNano timestamp of the most recent source read,
+	// used as the fallback readAt in updateTimer. It is atomic because the
+	// destination flusher goroutine calls updateTimer (via Worker.Ack) while
+	// the worker writes this on every source read (see
+	// docs/design-documents/20261019-funnel-read-ahead-pipelining.md).
+	lastReadAt atomic.Int64
 	timer      metrics.Timer
 
 	// processingLock is a lock in form of a channel with a buffer size of 1 to
@@ -98,6 +111,11 @@ type Worker struct {
 	// sourceTornDown is set only after Source.Teardown SUCCEEDS, so a failed
 	// teardown is retried by a later call rather than masked as done.
 	sourceTornDown bool
+	// teardownErr is the error from the FIRST failed Source.Teardown. It is
+	// sticky: every later tearDownSource call returns it, so the root cause
+	// (typically a final position write the state store rejected) is what
+	// Close reports, not the retry's "plugin is not running" (#2966).
+	teardownErr error
 
 	logger log.CtxLogger
 }
@@ -105,21 +123,38 @@ type Worker struct {
 // tearDownSource releases the source connector's resources. It serves two
 // purposes: on a graceful stop it interrupts a blocked source Read, and on every
 // path it frees the source. It is called from both Stop (graceful) and Close (all
-// paths, including a fatal error where Stop is never called), so it is idempotent
-// — but only a *successful* teardown is remembered: if Source.Teardown fails, the
-// source is left un-torn-down so the next caller retries, rather than masking the
-// failure and leaking the source.
+// paths, including a fatal error where Stop is never called), so it is idempotent.
+//
+// Only a *successful* teardown is remembered as done: if Source.Teardown fails,
+// the source is left un-torn-down so the next caller retries, rather than
+// masking the failure and leaking the source (#2559). The first failure is
+// sticky, though: once a Teardown has failed, this and every later call return
+// that first error, whatever the retry does. connector.Source.Teardown releases
+// the plugin before it reports a failed final position write, so the retry
+// almost always fails with plugin.ErrPluginNotRunning, and reporting that would
+// hide why the stop was not clean (#2966). The retry's own error is logged.
 func (w *Worker) tearDownSource(ctx context.Context) error {
 	w.teardownMu.Lock()
 	defer w.teardownMu.Unlock()
 	if w.sourceTornDown {
-		return nil
+		return w.teardownErr
 	}
-	if err := w.Source.Teardown(ctx); err != nil {
+	err := w.Source.Teardown(ctx)
+	if err == nil {
+		w.sourceTornDown = true
+		return w.teardownErr
+	}
+	if w.teardownErr == nil {
+		w.teardownErr = err
 		return err // not marked torn down; a later Stop/Close call retries
 	}
-	w.sourceTornDown = true
-	return nil
+	// A retry after an earlier failure. Invariant 3: the first error is what
+	// says whether the last positions were persisted, so it must not be
+	// replaced by the retry's.
+	w.logger.Warn(ctx).Err(err).
+		AnErr("first_teardown_error", w.teardownErr).
+		Msg("retrying source teardown failed; reporting the first teardown error")
+	return w.teardownErr
 }
 
 func NewWorker(
@@ -139,7 +174,7 @@ func NewWorker(
 		return nil, cerrors.Errorf("first task must be a source task, got %T", firstTask.Task)
 	}
 
-	return &Worker{
+	w := &Worker{
 		Source:    st.GetSource(),
 		FirstTask: firstTask,
 		DLQ:       dlq,
@@ -147,7 +182,44 @@ func NewWorker(
 		timer:     timer,
 
 		processingLock: make(chan struct{}, 1),
-	}, nil
+	}
+	if err := registerFeeder(w, firstTask, nil); err != nil {
+		return nil, err
+	}
+	return w, nil
+}
+
+// registerFeeder registers w with every batching destination at or below n
+// (following Next, so across the shared boundary), together with the outermost
+// shared boundary node above it, as drainNode finds it. The synchronous flush
+// timer of such a destination holds the processing lock of each worker
+// registered with it (see DestinationTask.flushDueSync).
+//
+// It runs in NewWorker, so the shared roots must already be marked
+// (TaskNode.MarkSharedBoundary's contract), and workers register in the order
+// they are built: every destination sees its feeders in that one global order,
+// which is what keeps timers that hold several processing locks from
+// deadlocking each other.
+//
+// On error, destinations visited earlier in the tree may already hold w as a
+// feeder; registration is not rolled back. That is harmless only because the
+// caller discards the whole build (runPipeline fails the start), so NewWorker
+// must not be retried on the same task tree: build the tasks again.
+func registerFeeder(w *Worker, n *TaskNode, shared *TaskNode) error {
+	if n.sharedBoundary && shared == nil {
+		shared = n
+	}
+	if dt, ok := n.Task.(*DestinationTask); ok && dt.batchingEnabled() {
+		if err := dt.addFeeder(w, shared); err != nil {
+			return err
+		}
+	}
+	for _, next := range n.Next {
+		if err := registerFeeder(w, next, shared); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func validateTasks(task *TaskNode) error {
@@ -202,10 +274,23 @@ func (w *Worker) Open(ctx context.Context) (err error) {
 // current batch from being processed. If a batch is currently being processed,
 // the method will block and trigger the stop after the batch is processed.
 func (w *Worker) Stop(ctx context.Context) error {
+	// Invariant 7 / #3446: release acks parked on the source's ack backlog
+	// BEFORE taking the processing lock. The first task holds that lock across
+	// its inline Ack, so a parked Ack (plugin not taking acks) would otherwise
+	// hold Stop on the lock until its deadline and Teardown would never run.
+	// Released acks still persist before the plugin learns of them
+	// (Invariant 1). If the lock cannot be taken this stop never commits, so
+	// the bound is re-armed rather than left off while the pipeline runs.
+	rearm := func() {}
+	// guard: worker-stop-releases-ack-waiters tests=^TestWorker_StopWithParkedInlineAck$
+	if r, ok := w.Source.(AckWaitReleaser); ok {
+		rearm = r.ReleaseAckWaiters()
+	}
 	// The lock is locked every time a batch is being processed. We lock it
 	// to be sure no batch is currently being processed.
 	release, err := w.acquireProcessingLock(ctx)
 	if err != nil {
+		rearm()
 		return err
 	}
 	defer release()
@@ -223,10 +308,108 @@ func (w *Worker) Stop(ctx context.Context) error {
 	// TestServiceLifecycle_PipelineStop flaking with "failed to read from
 	// source: plugin is not running").
 	w.stop.Store(true)
+	// Invariant 1/7 (enforcement site, #3231): flush and ack everything the
+	// destinations hold BEFORE the source goes away; afterwards every source ack
+	// fails with plugin.ErrPluginNotRunning and the written records replay.
+	// guard: funnel-stop-drains-before-teardown tests=^TestWorker_Stop_DrainsDestinationBeforeSourceTeardown$
+	w.drainDestinationsBeforeTeardown(ctx)
+	// A drain that failed or ran out of time left records unwritten; they replay
+	// (nothing is lost). That is not a failed Stop: the worker is armed and the
+	// source is torn down below, and a Stop error here would make StopAndWait
+	// report "never began stopping, safe to retry" for a pipeline that is in
+	// fact stopping. The failure is reported where it belongs: the destination's
+	// Close (and the shared sink's Close) return it as
+	// pipeline.flush_on_close_failed.
 	if err := w.tearDownSource(ctx); err != nil {
 		return cerrors.Errorf("failed to tear down source: %w", err)
 	}
 	return nil
+}
+
+// drainDestinationsBeforeTeardown flushes every batching destination below this
+// worker and waits for its source acks, so they are issued while the source is
+// still running. A drain failure is logged, not returned: the records were not
+// acked and replay on restart (at-least-once), and teardown must still run.
+func (w *Worker) drainDestinationsBeforeTeardown(ctx context.Context) {
+	if err := drainNode(ctx, w.FirstTask, nil); err != nil {
+		w.logger.Err(ctx, err).Msg("failed to drain buffered records before source teardown (records replay on restart)")
+	}
+}
+
+// drainNode drains the batching destinations at and below n.
+//
+// Both modes take the outermost shared-boundary mutex on the way down, the
+// same lock doTask holds around a pass through a shared destination. For the
+// synchronous path that serialises the flush with a sibling's Write/Ack on the
+// one destination stream. For the pipelined path the flusher is the only writer
+// so it is not needed for the stream, but it orders the drain behind any
+// sibling pass that is mid hand-off. The flusher never takes the mutex, so
+// neither can deadlock.
+//
+// A drain that fails on a shared destination poisons it, exactly as a failed
+// doTask pass does (see doTask): the failure may have left the shared ack
+// stream desynchronized or a sibling's batches undelivered, and a sibling must
+// not go on to ack past them.
+func drainNode(ctx context.Context, n *TaskNode, shared *TaskNode) error {
+	if n.sharedBoundary && shared == nil {
+		shared = n
+	}
+	var errs []error
+	if dt, ok := n.Task.(*DestinationTask); ok && dt.batchingEnabled() {
+		err := drainTask(ctx, dt, shared)
+		if shared != nil && shared.testAfterDrain != nil {
+			shared.testAfterDrain()
+		}
+		errs = append(errs, err)
+	}
+	for _, next := range n.Next {
+		errs = append(errs, drainNode(ctx, next, shared))
+	}
+	return cerrors.Join(errs...)
+}
+
+// drainTask drains dt, holding the shared lock (if any) for the whole drain AND
+// for the poisoning that follows a failure, exactly as doTask poisons before it
+// releases sharedMu. Poisoning after the unlock would leave a window in which a
+// sibling takes the lock, sees an unpoisoned node and writes or acks a later
+// batch past the batch the failed drain dropped.
+func drainTask(ctx context.Context, dt *DestinationTask, shared *TaskNode) error {
+	return underSharedLock(ctx, dt, shared, dt.Drain)
+}
+
+// underSharedLock runs flush, a flush of dt (its Drain, or the synchronous flush
+// timer's flush), under the shared boundary mutex of shared, if any, and
+// poisons the shared node and its batching destinations before it releases the
+// mutex when flush fails. A ctx that ends before the mutex is acquired returns
+// a drainNotStartedError: nothing was taken, so there is nothing to poison.
+func underSharedLock(ctx context.Context, dt *DestinationTask, shared *TaskNode, flush func(context.Context) error) error {
+	if shared == nil {
+		return flush(ctx)
+	}
+	// The stop deadline must also bound the wait for the shared lock: a sibling
+	// can hold it while blocked behind a wedged destination. If the deadline
+	// ends before anything was taken there is nothing to poison.
+	acquired := shared.sharedMu.LockCtx(ctx) == nil
+	defer func() {
+		if acquired {
+			shared.sharedMu.Unlock()
+		}
+	}()
+	// guard: funnel-drain-ctx-aware-shared-lock tests=^TestWorker_Stop_DrainTimeoutIsNotAStopFailure$
+	if !acquired {
+		return &drainNotStartedError{err: cerrors.Errorf("drain of destination %s did not start: %w", dt.id, ctx.Err())}
+	}
+	err := flush(ctx)
+	if err != nil && !isDrainNotStarted(err) {
+		// Invariant 3 (enforcement site): poison before sharedMu is released.
+		// guard: funnel-drain-failure-fails-closed tests=^TestWorker_Stop_DrainFailure_PoisonedBeforeSharedLockIsReleased$
+		shared.poisoned.Store(true)
+		// The poison flag is only read on entry to the shared node; a sibling's
+		// ordered ack (ackInOrder) never passes that check. Fail the batching
+		// destinations too so deferOrdered refuses.
+		poisonBatchingDestinations(shared, err)
+	}
+	return err
 }
 
 // Stopping reports whether this worker has armed its stop — i.e. w.stop was set
@@ -283,6 +466,9 @@ func (w *Worker) Close(ctx context.Context) error {
 
 // Do processes records from the source until the worker is stopped. It returns
 // no error if the worker is stopped gracefully.
+//
+// Do does not read the connectors' Errors() channels; the caller runs
+// WatchConnectorErrors alongside it (#2929).
 func (w *Worker) Do(ctx context.Context) error {
 	for !w.stop.Load() {
 		w.logger.Trace(ctx).Msg("starting next batch")
@@ -496,6 +682,11 @@ func (w *Worker) doTask(
 		// above); the poison flag is what closes the window regardless of
 		// that race's outcome.
 		taskNode.poisoned.Store(true)
+		// The poison flag is only read on entry to the shared node. A sibling's
+		// ordered ack (ackInOrder) comes from its own processors, above the
+		// boundary, and never passes that check; failing the batching
+		// destinations below makes deferOrdered refuse too.
+		poisonBatchingDestinations(taskNode, err)
 	}
 
 	return err
@@ -518,6 +709,22 @@ func (w *Worker) doTaskAttempt(
 		Int("split_count", len(b.splitRecords)).
 		Bool("tainted", b.tainted).
 		Msg("executing task")
+
+	// Destination-write batching (see destination_batch.go): a batching
+	// destination task owns the write+ack cycle itself, so it is called here
+	// instead of t.Do. If it buffered the batch it defers the source ack
+	// (errBuffered) and the worker reads the next batch; if it flushed, the
+	// batch is already acked/nacked and there is nothing left to do here.
+	if dt, ok := t.(*DestinationTask); ok && dt.batchingEnabled() {
+		err := dt.doBuffered(ctx, b, acker)
+		if isBuffered(err) {
+			return nil // deferred: read the next source batch, do not ack
+		}
+		if err != nil {
+			return cerrors.Errorf("task %s: %w", t.ID(), err)
+		}
+		return nil // flushed and acked by the destination task
+	}
 
 	err := t.Do(ctx, b)
 
@@ -595,6 +802,15 @@ func (w *Worker) doTaskAttempt(
 			// as long as any sibling worker is still running. See
 			// docs/design-documents/20260801-archv2-multiconnector-nsource.md.
 			w.stop.Store(true)
+			// Invariant 1/7 (#3231): same drain as Stop, under the processing
+			// lock so it cannot run concurrently with a Stop doing the same on
+			// a synchronous destination (this branch is reached without the
+			// lock: the read that returned io.EOF is not protected by it).
+			// guard: funnel-eof-drains-before-teardown tests=^TestWorker_SourceEOF_DrainsDestinationBeforeTeardown$
+			if release, lerr := w.acquireProcessingLock(ctx); lerr == nil {
+				w.drainDestinationsBeforeTeardown(ctx)
+				release()
+			}
 			if tdErr := w.tearDownSource(ctx); tdErr != nil {
 				return cerrors.Errorf("source finished but failed to tear down: %w", tdErr)
 			}
@@ -610,7 +826,7 @@ func (w *Worker) doTaskAttempt(
 		//   the batch is being processed.
 		// - It checks if the source was torn down after receiving the batch and
 		//   before acquiring the lock.
-		w.lastReadAt = time.Now()
+		w.lastReadAt.Store(time.Now().UnixNano())
 
 		release, err := w.acquireProcessingLock(ctx)
 		if err != nil {
@@ -639,7 +855,12 @@ func (w *Worker) doTaskAttempt(
 		if !taskNode.HasNext() || !b.HasActiveRecords() {
 			// Either this is the last task (the batch has made it end-to-end),
 			// or the batch has only filtered records. Let's ack!
-			return acker.Ack(ctx, b)
+			if !taskNode.hasBatchingBelow() {
+				return acker.Ack(ctx, b) // hot path: no closure, no destination walk
+			}
+			return w.ackInOrder(ctx, taskNode, func(ctx context.Context) error {
+				return acker.Ack(ctx, b)
+			})
 		}
 		// There is at least one task after this one, let's continue.
 		return w.doNextTask(ctx, taskNode, b, acker)
@@ -688,7 +909,14 @@ func (w *Worker) doTaskAttempt(
 				// or the batch has only filtered records. Let's ack!
 				// We need to ack all the records in the batch, not only active
 				// ones, filtered ones should also be acked.
-				err := acker.Ack(ctx, subBatch)
+				var err error
+				if taskNode.hasBatchingBelow() {
+					err = w.ackInOrder(ctx, taskNode, func(ctx context.Context) error {
+						return acker.Ack(ctx, subBatch)
+					})
+				} else {
+					err = acker.Ack(ctx, subBatch)
+				}
 				if err != nil {
 					return err
 				}
@@ -700,7 +928,14 @@ func (w *Worker) doTaskAttempt(
 				return err
 			}
 		case RecordFlagNack:
-			err := acker.Nack(ctx, subBatch, t.ID())
+			var err error
+			if taskNode.hasBatchingBelow() {
+				err = w.ackInOrder(ctx, taskNode, func(ctx context.Context) error {
+					return acker.Nack(ctx, subBatch, t.ID())
+				})
+			} else {
+				err = acker.Nack(ctx, subBatch, t.ID())
+			}
 			if err != nil {
 				return err
 			}
@@ -788,6 +1023,10 @@ func (w *Worker) doTaskAttempt(
 // subBatchByFlag collects a sub-batch of records with the same status starting
 // from the given index. It returns nil if firstIndex is out of bounds.
 func (w *Worker) subBatchByFlag(b *Batch, firstIndex int) *Batch {
+	return subBatchByFlag(b, firstIndex)
+}
+
+func subBatchByFlag(b *Batch, firstIndex int) *Batch {
 	if firstIndex >= len(b.recordStatuses) {
 		return nil
 	}
@@ -858,6 +1097,7 @@ func (w *Worker) doNextTask(ctx context.Context, taskNode *TaskNode, b *Batch, a
 		// partial run can never complete on either side and its source
 		// position would be withheld forever while later positions ack past
 		// it. See validateRunsWholeBeforeFanOut.
+		// guard: funnel-fanout-whole-runs-only tests=^TestRunLedger_FanOut_RunCutBeforeFanOut_FailsLoud$
 		if err := validateRunsWholeBeforeFanOut(b); err != nil {
 			return err
 		}
@@ -872,14 +1112,37 @@ func (w *Worker) doNextTask(ctx context.Context, taskNode *TaskNode, b *Batch, a
 		}
 
 		p := pool.New().WithErrors()
-		for _, nextTask := range taskNode.Next {
-			branchBatch := b.clone()
+		for branch, nextTask := range taskNode.Next {
+			// #2910: deep-copying every record for every branch made fan-out
+			// superlinear (2 destinations cost 5.2x one). A branch that can
+			// modify a record in place (anything with a processor in it) still
+			// gets its own deep copy. A branch made only of destination tasks
+			// reads the records and never writes them, so it shares them.
+			//
+			// Invariant 1/3 (enforcement site): this changes which memory a
+			// branch reads, never which votes it casts. Each branch still gets
+			// its own recordStatuses and run ledger, and multiAckNacker still
+			// needs every branch's vote for every position, exactly as before.
+			// What the sharing relies on is that nothing writes a shared record
+			// while any branch is still running: the destination path only
+			// reads, the connector layer copies before handing records to a
+			// plugin, and the DLQ builds a new record rather than editing the
+			// nacked one. See branchMutatesRecords for the rule and
+			// TestDoNextTask_FanOut_SharedRecords_* for the checks.
+			var branchBatch *Batch
+			if branchMutatesRecords(nextTask) {
+				branchBatch = b.clone()
+			} else {
+				branchBatch = b.cloneSharingRecords()
+			}
 			// Invariant 1/3 (enforcement site, #2723): wrap multiAcker in a
 			// FRESH runAckNacker per branch. Each branch's clone can diverge
 			// independently from here on (split further, retry, filter), so
 			// each needs its own run-completion ledger; multiAckNacker itself
 			// stays purely about per-position unanimity ACROSS branches (its
-			// existing job), unaware of any run structure. A branch votes for
+			// existing job), unaware of any run structure. Each branch votes
+			// through its own multiAcker.branch(i) view, so a branch that
+			// votes twice for a position is refused. A branch votes for
 			// a run's original position AT MOST once - when runAckNacker
 			// forwards it - which satisfies multiAckNacker's
 			// one-vote-per-branch-per-position assumption. "At most", not
@@ -888,7 +1151,7 @@ func (w *Worker) doNextTask(ctx context.Context, taskNode *TaskNode, b *Batch, a
 			// and every later one in multiAckNacker's prefix scan. That shape
 			// is refused up front by validateRunsWholeBeforeFanOut above.
 			p.Go(func() error {
-				return w.doTask(ctx, nextTask, branchBatch, newRunAckNacker(multiAcker))
+				return w.doTask(ctx, nextTask, branchBatch, newRunAckNacker(multiAcker.branch(branch)))
 			})
 		}
 		if err := p.Wait(); err != nil {
@@ -897,6 +1160,112 @@ func (w *Worker) doNextTask(ctx context.Context, taskNode *TaskNode, b *Batch, a
 
 		return nil
 	}
+}
+
+// branchMutatesRecords reports whether any task in the fan-out branch rooted
+// at n may modify a record in place, and so needs its own deep copy of the
+// batch's records (Batch.clone) rather than sharing them with its siblings
+// (Batch.cloneSharingRecords). See Worker.doNextTask and #2910.
+//
+// The rule is an allow-list, not a deny-list: only *DestinationTask is known
+// to treat records as read-only. DestinationTask.Do reads positions, hands the
+// slice to Destination.Write and marks per-record statuses on its own Batch.
+// connector.Destination.Write never lets a plugin touch the caller's records:
+// a builtin plugin's in-memory stream clones the request before sending it,
+// and a standalone plugin receives a serialized copy over gRPC. Any other
+// task type - a ProcessorTask, or a type added later - is assumed to mutate,
+// so the safe answer is the default and a new task type has to be proven
+// read-only before it can join the list.
+func branchMutatesRecords(n *TaskNode) bool {
+	if _, ok := n.Task.(*DestinationTask); !ok {
+		return true
+	}
+	for _, next := range n.Next {
+		if branchMutatesRecords(next) {
+			return true
+		}
+	}
+	return false
+}
+
+// ackInOrder runs ack, a source ack or nack for records that stop at taskNode
+// without reaching the destinations below it (filtered, or nacked to the DLQ),
+// in source order relative to the batches those destinations have buffered.
+//
+// Invariant 1/2/3 (enforcement site): with destination batching, earlier
+// batches sit in a destination's buffer or flusher queue while later batches
+// are still being processed. Acking a bypassing batch right away would make
+// connector.Source.Ack persist a position past records that are not yet
+// durable. Each batching destination below taskNode (all of them, at a
+// fan-out) gets to queue the ack behind its earlier batches; see
+// DestinationTask.deferOrdered. With no batching destination below, ack runs
+// inline.
+func (w *Worker) ackInOrder(ctx context.Context, taskNode *TaskNode, ack func(context.Context) error) error {
+	return ackBehind(ctx, batchingDestinations(taskNode), ack)
+}
+
+// ackBehind queues ack behind the earlier batches of each destination in dts,
+// in turn: the ack of the last link runs only after every destination has
+// released everything that was ahead of it.
+func ackBehind(ctx context.Context, dts []*DestinationTask, ack func(context.Context) error) error {
+	if len(dts) == 0 {
+		return ack(ctx)
+	}
+	return dts[0].deferOrdered(ctx, func(ctx context.Context) error {
+		return ackBehind(ctx, dts[1:], ack)
+	})
+}
+
+// poisonBatchingDestinations records err as the flush error of every batching
+// destination at or below n, so they fail closed (see setFlushErr).
+func poisonBatchingDestinations(n *TaskNode, err error) {
+	if dt, ok := n.Task.(*DestinationTask); ok && dt.batchingEnabled() {
+		dt.setFlushErr(err)
+	}
+	for _, dt := range batchingDestinations(n) {
+		dt.setFlushErr(err)
+	}
+}
+
+// hasBatchingBelow reports whether any batching destination task is strictly
+// below n.
+//
+// Invariant it relies on: the task topology is fixed before any worker starts
+// (nodes are built per pipeline run by buildTaskNodes and the shared sink, and
+// are rebuilt for every run, never mutated while workers use them), and whether a
+// destination batches (DestinationTask.batchingEnabled) is fixed at construction.
+// So the answer cannot change after the first call and caching it is sound. A
+// cached "false" for a node with a batching destination below it would let a
+// filtered or nacked batch's source ack run inline ahead of buffered records (H1);
+// TestTaskNode_HasBatchingBelow_CachedAnswerIsStable pins that. The answer is fixed once the task tree is built, so it is computed on
+// first use and cached: the worker asks it for every batch that is acked at a
+// node, and walking the tree and allocating a closure there is measurable on the
+// in-process engine benchmark.
+func (n *TaskNode) hasBatchingBelow() bool {
+	switch n.batchingBelowState.Load() {
+	case 1:
+		return false
+	case 2:
+		return true
+	}
+	if len(batchingDestinations(n)) > 0 {
+		n.batchingBelowState.Store(2)
+		return true
+	}
+	n.batchingBelowState.Store(1)
+	return false
+}
+
+// batchingDestinations returns the batching destination tasks strictly below n.
+func batchingDestinations(n *TaskNode) []*DestinationTask {
+	var out []*DestinationTask
+	for _, next := range n.Next {
+		if dt, ok := next.Task.(*DestinationTask); ok && dt.batchingEnabled() {
+			out = append(out, dt)
+		}
+		out = append(out, batchingDestinations(next)...)
+	}
+	return out
 }
 
 func (w *Worker) Ack(ctx context.Context, batch *Batch) error {
@@ -915,11 +1284,26 @@ func (w *Worker) Ack(ctx context.Context, batch *Batch) error {
 	// happens to cover only that tail collapses to nils. Failing loud is the
 	// only safe response — the records are simply not acked, so they replay on
 	// restart (invariant 3 preserved), whereas proceeding corrupts the position.
+	// guard: funnel-ack-rejects-empty-position tests=^TestWorker_Ack_EmptyPosition_RefusesToWipeSourcePosition$
 	if err := validateAckPositions(originalBatch.positions); err != nil {
 		return err
 	}
 
 	err := w.Source.Ack(ctx, originalBatch.positions)
+	if isAckWaitCanceled(err) {
+		// The source is stopping and this call was never admitted: nothing
+		// was persisted, the records replay or a later cumulative ack covers
+		// them. Not a pipeline failure, and not acked, so skip the DLQ window
+		// and the latency metrics (#3446, #1659).
+		return nil
+	}
+	if err == nil {
+		// Invariant 1: this is an end-to-end ack, issued only after every
+		// destination acked the batch. It is what the recovery tracker counts
+		// as progress (#2997).
+		// guard: recovery-progress-ack-v2-ack tests=^TestRecoveryBound_V2_ProgressAckResets$ pkgs=./pkg/lifecycle-poc
+		w.Progress.ObserveAck(originalBatch.positions)
+	}
 	if err != nil && !isClosedSourceStream(err) {
 		return cerrors.Errorf("failed to ack %d records in source: %w", len(originalBatch.positions), err)
 	}
@@ -959,6 +1343,13 @@ func validateAckPositions(positions []opencdc.Position) error {
 func (w *Worker) Nack(ctx context.Context, batch *Batch, taskID string) error {
 	originalBatch := batch.originalBatch()
 	n, err := w.DLQ.Nack(ctx, originalBatch, taskID)
+	if err != nil && n < len(originalBatch.positions) {
+		// Name the source and the first refused record's position on the nack
+		// error, so the recovery arm can count the failed run against this
+		// source (#2997).
+		// guard: recovery-nack-origin-v2 tests=^TestRecoveryBound_V2_ pkgs=./pkg/lifecycle-poc
+		pipeline.AttributeNack(err, w.Progress.ID(), originalBatch.positions[n])
+	}
 	if n > 0 {
 		// Successfully nacked n records, let's ack them, as they reached
 		// the end of the pipeline (in this case the DLQ).
@@ -989,6 +1380,7 @@ func (w *Worker) Nack(ctx context.Context, batch *Batch, taskID string) error {
 		// acked, so they replay on restart (invariant 3 holds, at-least-once).
 		// Acking instead would force the source to re-read from the beginning,
 		// which is strictly worse.
+		// guard: funnel-nack-rejects-empty-position tests=^TestWorker_Nack_TailOnlySubBatch_RefusesToWipeSourcePosition$
 		if posErr := validateAckPositions(originalBatch.positions[:n]); posErr != nil {
 			// Keep DLQ.Nack's own error in the chain. It is frequently fatal
 			// itself (a partial sendToDLQ success, or the nack threshold being
@@ -1003,12 +1395,24 @@ func (w *Worker) Nack(ctx context.Context, batch *Batch, taskID string) error {
 		}
 
 		ackErr := w.Source.Ack(ctx, originalBatch.positions[:n])
-		if ackErr != nil && !isClosedSourceStream(ackErr) {
-			return cerrors.Errorf("task %s failed to ack %d records in source: %w", taskID, n, ackErr)
+		// A cancelled backlog wait (#3446) is handled as in Worker.Ack: the
+		// source is stopping and this ack was never admitted, so nothing was
+		// persisted and the records are not acked (no latency metric). It is
+		// not a failure on its own; the DLQ result below is still reported.
+		if ackErr == nil {
+			// Records the DLQ took are a progress ack: they were durably
+			// handled and the pipeline moved past them (#2997).
+			// guard: recovery-progress-ack-v2-dlq tests=^TestRecoveryBound_V2_DLQTakenIsProgress$
+			w.Progress.ObserveAck(originalBatch.positions[:n])
 		}
-		// io.EOF suppressed, same as Ack (#1659).
+		if !isAckWaitCanceled(ackErr) {
+			if ackErr != nil && !isClosedSourceStream(ackErr) {
+				return cerrors.Errorf("task %s failed to ack %d records in source: %w", taskID, n, ackErr)
+			}
+			// io.EOF suppressed, same as Ack (#1659).
 
-		w.updateTimer(batch.records[:n])
+			w.updateTimer(batch.records[:n])
+		}
 	}
 
 	if err != nil {
@@ -1025,16 +1429,73 @@ func isClosedSourceStream(err error) bool {
 	return cerrors.Is(err, io.EOF)
 }
 
+// isAckWaitCanceled reports whether a source Ack ended because its context
+// ended while it waited on the source's ack backlog (#3446).
+func isAckWaitCanceled(err error) bool {
+	var waitErr *connector.AckWaitCanceledError
+	return cerrors.As(err, &waitErr)
+}
+
+// updateTimer reports each record's end-to-end latency on the pipeline timer.
+// It runs once per record on the ack path, so what it costs per record matters.
+//
+// It reads opencdc.readAt out of the metadata map directly instead of calling
+// Metadata.GetReadAt. GetReadAt reports a missing or empty key by building an
+// error with fmt.Errorf, and this caller always discards that error in favour
+// of the fallback below, so on records without the key the allocation was pure
+// overhead - 44.6% of all objects allocated in the engine benchmark kit, whose
+// fake records omitted the key. Conduit's own sources always set it
+// (connector.Source.sanitizeRecord), so production never hit the allocation,
+// but the benchmark that gates engine performance spent most of its signal on
+// it. conduit-commons' Metadata.LookupReadAt is the shared form of this read
+// and replaces the lookup and parse here on the next commons bump
+// (ConduitIO/conduit-commons#371).
+//
+// The parse is done once per distinct value rather than once per record.
+// connector.Source stamps a whole Read response with one timestamp, so every
+// record of a batch normally carries the same string and one strconv.ParseInt
+// covers the batch. A string comparison guards the cache, so a batch with
+// connector-set, differing timestamps is still correct - it just parses as
+// often as the values change.
+//
+// This is a metrics path only: it reads record metadata and never touches a
+// position, an ack or a record's contents.
 func (w *Worker) updateTimer(records []opencdc.Record) {
+	var (
+		cachedRaw    string
+		cachedReadAt time.Time
+	)
 	for _, rec := range records {
-		readAt, err := rec.Metadata.GetReadAt()
-		if err != nil {
-			// If the record metadata has changed and does not include ReadAt
-			// fallback to the time the worker received the record.
-			readAt = w.lastReadAt
+		raw := rec.Metadata[opencdc.MetadataReadAt]
+		// Cases are evaluated in order, so the empty case is matched before
+		// the cache and an empty cachedRaw can never match a record.
+		switch raw {
+		case "":
+			// The record metadata does not include ReadAt: fall back to the
+			// time the worker received the record.
+			w.timer.UpdateSince(w.fallbackReadAt())
+		case cachedRaw:
+			w.timer.UpdateSince(cachedReadAt)
+		default:
+			unixNano, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil {
+				// Present but not a unix timestamp in nanoseconds. Same
+				// fallback as a missing key, and deliberately not cached: the
+				// cache holds parsed values only.
+				w.timer.UpdateSince(w.fallbackReadAt())
+				continue
+			}
+			cachedRaw, cachedReadAt = raw, time.Unix(0, unixNano)
+			w.timer.UpdateSince(cachedReadAt)
 		}
-		w.timer.UpdateSince(readAt)
 	}
+}
+
+// fallbackReadAt is the readAt updateTimer uses for a record whose metadata
+// carries no usable opencdc.readAt: the time the worker last read a batch from
+// the source.
+func (w *Worker) fallbackReadAt() time.Time {
+	return time.Unix(0, w.lastReadAt.Load())
 }
 
 // TaskNode represents a task in the pipeline. It contains the task itself and
@@ -1061,7 +1522,13 @@ type TaskNode struct {
 	sharedBoundary bool
 	// sharedMu is non-nil if and only if sharedBoundary is true. See
 	// MarkSharedBoundary and the lock acquisition in doTask.
-	sharedMu *sync.Mutex
+	sharedMu *ctxMutex
+	// testAfterDrain, if set on a shared boundary node, is called by drainNode
+	// right after a drain released sharedMu. Tests use it to interleave a sibling
+	// at that instant; nil in production.
+	testAfterDrain func()
+	// batchingBelowState caches hasBatchingBelow: 0 unknown, 1 none, 2 some.
+	batchingBelowState atomic.Int32
 	// poisoned is only meaningful if sharedBoundary is true. H2 (adversarial
 	// review of #2734): set, under sharedMu, by doTask when a pass through
 	// this shared subtree returns an error - which may have left the shared
@@ -1087,7 +1554,7 @@ type TaskNode struct {
 // narrow the serialized region and is a caller bug.
 func (t *TaskNode) MarkSharedBoundary() {
 	t.sharedBoundary = true
-	t.sharedMu = &sync.Mutex{}
+	t.sharedMu = &ctxMutex{}
 }
 
 // IsFirst returns true if this task is the first task in the pipeline.
@@ -1198,20 +1665,35 @@ type ackNacker interface {
 //
 //  1. Ack-only-when-unanimous (invariant 1): a position is acked to the
 //     parent only once ALL M branches have voted ack for it.
-//  2. Nack-wins (invariant 3): if ANY branch nacks a position, it is routed
-//     to the parent's DLQ exactly once, regardless of how the other
-//     branches voted. A record written durably to destination 1 but failed
-//     on destination 2 is NOT a partial success — the whole record goes to
-//     the DLQ, then is acked to the source (the DLQ write is itself the
-//     durable handling that earns the source ack). A partially-written
-//     record is never acked to the source as if it were a full success.
-//  3. Idempotent, race-free: branches run concurrently and call Ack/Nack
-//     from separate goroutines; once a position reaches a terminal decision
-//     (acked-by-all or nacked-by-one), any further vote for it (a slow
-//     branch's ack arriving after a sibling already nacked the same
-//     position) is a no-op. This assumes each branch votes exactly once per
+//
+//  2. Nack-wins, decided after every vote (invariant 3): if ANY branch nacks
+//     a position, it is routed to the parent's DLQ exactly once, regardless
+//     of how the other branches voted. A record written durably to
+//     destination 1 but failed on destination 2 is NOT a partial success —
+//     the whole record goes to the DLQ, then is acked to the source (the DLQ
+//     write is itself the durable handling that earns the source ack). A
+//     partially-written record is never acked to the source as if it were a
+//     full success. The nack decides the OUTCOME at once, but the position
+//     becomes terminal (releasable) only once all M branches have voted,
+//     exactly like an ack. Releasing on the first nack let a nacked position
+//     reach Worker.Nack (DLQ write, then Source.Ack) while a sibling
+//     batching destination still buffered an EARLIER batch unwritten:
+//     Source.Ack persists the last position it is given, so a crash then
+//     resumed past the buffered records and that destination lost them
+//     (#3323). Waiting for every vote restores cross-batch order: see
+//     requirement 4.
+//
+//  3. Exactly one vote per branch per position: branches run concurrently
+//     and call Ack/Nack from separate goroutines, each voting once per
 //     position (ack xor nack) — the same assumption the rest of the batch
-//     pipeline already makes (see Batch's tainted-splitting in doTask).
+//     pipeline already makes (see Batch's tainted-splitting in doTask). Each
+//     branch votes through its own view (branch(i)), and the tally records
+//     WHICH branches voted for each position, not only how many. A second
+//     vote from the same branch is a task-graph bug; it is refused with a
+//     (bug) error (errDoubleVote) and not counted, whether or not the
+//     siblings have voted yet. Counting it would let one branch's two votes
+//     make a position terminal without a sibling's vote, an early ack.
+//
 //  4. In-source-order release (invariant 4): positions are released to the
 //     parent in ascending source order, never in branch-completion order —
 //     a branch that finishes record 10 before another branch finishes
@@ -1221,10 +1703,31 @@ type ackNacker interface {
 //     Contiguous runs of ack decisions are batched into a single parent.Ack
 //     call to preserve the parent's batch semantics; nacks are released one
 //     position at a time (see the comment on releaseLocked for why).
+//
+//     The same order holds ACROSS fan-out batches, each of which has its own
+//     multiAckNacker. Every branch votes in source order: the fan-out is
+//     synchronous (doNextTask waits for every branch before the worker reads
+//     the next batch) and a batching destination votes for its buffered
+//     batches in pending order (ackPending). Because a position is released
+//     only by its LAST vote, and each branch's vote for batch N returns
+//     (release included) before that branch votes for batch N+1, every
+//     position of batch N is released before any position of batch N+1.
+//     This holds for nacks only because of requirement 2's "after every
+//     vote".
+//
 //  5. Fatal-error propagation: if the parent's Nack returns a fatal error
 //     (e.g. the DLQ nack-threshold was exceeded), that error is returned to
 //     the caller so the branch pool errors out and the worker tombs with it
 //     — identical to what happens on the single-destination path.
+//
+//  6. A failed release is final. Once parent.Ack or parent.Nack returns an
+//     error, every later vote returns that error (wrapped, so cerrors.Is and
+//     the fatal classification still hold) and never calls the parent again.
+//     The branch pool does not cancel siblings when one branch fails, so a
+//     sibling still running can vote on a later position; without this its
+//     release would start again at the failed position and call parent.Nack
+//     a second time: a second DLQ entry (if the DLQ write had succeeded and
+//     Source.Ack then failed) and a second count in the DLQ nack window.
 //
 // This is intentionally a mutex-guarded per-position tally rather than a
 // lock-free or channel-based design: it is Tier-1, highest-data-loss-risk
@@ -1246,25 +1749,28 @@ type multiAckNacker struct {
 	posIndex map[string]int
 
 	mu sync.Mutex
-	// ackVotes[i] counts how many of the M branches have voted ack for
-	// positions[i] so far. Only meaningful while !terminal[i].
-	ackVotes []int
-	// terminal[i] is true once positions[i] has reached a final decision
-	// (ack'd by all branches, or nack'd by any one of them) — further votes
-	// for it are no-ops (requirement 3 above).
+	// votes[i] counts how many of the M branches have voted (ack or nack)
+	// for positions[i] so far.
+	votes []int
+	// voted[i*branches+b] is true once branch b has voted for positions[i].
+	// A second vote from the same branch is refused (requirement 3).
+	voted []bool
+	// terminal[i] is true once all M branches have voted for positions[i]
+	// (requirement 2): only then may it be released.
 	terminal []bool
-	// acked[i] is only meaningful once terminal[i] is true: true means the
-	// terminal decision was "ack", false means "nack".
-	acked []bool
+	// nacked[i] is true once any branch has nacked positions[i]. Nack wins:
+	// it never goes back to false, and a terminal position with nacked[i]
+	// false was acked by every branch.
+	nacked []bool
 	// record[i] holds a record to represent positions[i] in the eventual
 	// parent Ack/Nack call. For an ack it can come from any branch (only the
 	// position matters for Source.Ack; content is used only for metrics/DLQ-
 	// window bookkeeping). For a nack it MUST be the record and error from
-	// the branch that actually nacked it, so the DLQ entry reflects the real
-	// failure.
+	// the first branch that nacked it, so the DLQ entry reflects the real
+	// failure; once nacked[i] is set, ack votes no longer overwrite it.
 	record []opencdc.Record
-	// nackErr[i] and nackTaskID[i] are set alongside acked[i]=false: the
-	// error and originating task ID of the branch that nacked positions[i],
+	// nackErr[i] and nackTaskID[i] are set with nacked[i]: the error and
+	// originating task ID of the first branch that nacked positions[i],
 	// needed to reconstruct the single-record batch passed to parent.Nack.
 	nackErr    []error
 	nackTaskID []string
@@ -1274,6 +1780,33 @@ type multiAckNacker struct {
 	// released in order, released..len(positions), never out of order
 	// (invariant 4).
 	released int
+	// err is the error of the first failed release to the parent. Once set,
+	// every vote returns it and the parent is never called again
+	// (requirement 6).
+	err error
+}
+
+// errDoubleVote marks a vote refused because the same branch already voted
+// for the position (requirement 3). It is a task-graph bug, never a data
+// condition.
+var errDoubleVote = cerrors.New("(bug) multiAckNacker: a branch voted twice for the same position")
+
+// multiAckBranch is the ackNacker one fan-out branch votes through: it tags
+// every vote with the branch's index so multiAckNacker can refuse a second
+// vote from the same branch. See multiAckNacker.branch.
+type multiAckBranch struct {
+	m      *multiAckNacker
+	branch int
+}
+
+// Ack records an ack vote from this branch. See multiAckNacker.ack.
+func (b multiAckBranch) Ack(ctx context.Context, batch *Batch) error {
+	return b.m.ack(ctx, b.branch, batch)
+}
+
+// Nack records a nack vote from this branch. See multiAckNacker.nack.
+func (b multiAckBranch) Nack(ctx context.Context, batch *Batch, taskID string) error {
+	return b.m.nack(ctx, b.branch, batch, taskID)
 }
 
 // newMultiAckNacker creates a multiAckNacker for a fan-out of a batch whose
@@ -1307,8 +1840,8 @@ func newMultiAckNacker(parent ackNacker, branches int, positions []opencdc.Posit
 		}
 		if prev, dup := posIndex[string(p)]; dup {
 			ce := conduiterr.New(CodeDuplicateSourcePosition, fmt.Sprintf(
-				"records %d and %d in the same batch carry the identical position %q; "+
-					"a position must uniquely identify a record", prev, i, p,
+				"records %d and %d in the same batch carry the identical position (hash %s); "+
+					"a position must uniquely identify a record", prev, i, log.KeyHash(p),
 			))
 			ce.Suggestion = "if these records came straight from the source, this is a source-connector " +
 				"bug: every record in a batch must carry a distinct, non-empty position"
@@ -1323,9 +1856,10 @@ func newMultiAckNacker(parent ackNacker, branches int, positions []opencdc.Posit
 		branches:   branches,
 		positions:  positions,
 		posIndex:   posIndex,
-		ackVotes:   make([]int, n),
+		votes:      make([]int, n),
+		voted:      make([]bool, n*branches),
 		terminal:   make([]bool, n),
-		acked:      make([]bool, n),
+		nacked:     make([]bool, n),
 		record:     make([]opencdc.Record, n),
 		nackErr:    make([]error, n),
 		nackTaskID: make([]string, n),
@@ -1341,23 +1875,35 @@ func newMultiAckNacker(parent ackNacker, branches int, positions []opencdc.Posit
 func (m *multiAckNacker) indexOf(pos opencdc.Position) (int, error) {
 	idx, ok := m.posIndex[string(pos)]
 	if !ok {
-		return 0, cerrors.Errorf("(bug) multiAckNacker: position %q is not part of the original fan-out batch", pos)
+		return 0, cerrors.Errorf("(bug) multiAckNacker: position (hash %s) is not part of the original fan-out batch", log.KeyHash(pos))
 	}
 	return idx, nil
 }
 
-// Ack records an ack vote from one branch for every position in batch.
+// branch returns the ackNacker that fan-out branch b (0 <= b < m.branches)
+// votes through. Every branch must use its own view: the tally refuses a
+// second vote from the same branch (requirement 3).
+func (m *multiAckNacker) branch(b int) ackNacker {
+	return multiAckBranch{m: m, branch: b}
+}
+
+// ack records an ack vote from branch for every position in batch.
 // batch.originalBatch() is applied first, so a branch that split records
 // internally still votes using the same original positions every other
 // branch votes on — see the doc comment on the type for why this matters.
 //
 // Invariant 1 (enforcement site): a position is only ever forwarded to
-// parent.Ack once ALL m.branches have voted ack for it.
-func (m *multiAckNacker) Ack(ctx context.Context, batch *Batch) error {
+// parent.Ack once ALL m.branches have voted, and none of them nacked it.
+func (m *multiAckNacker) ack(ctx context.Context, branch int, batch *Batch) error {
 	ob := batch.originalBatch()
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	// guard: funnel-multiack-ack-after-failed-release-refused tests=^TestMultiAckNacker_FailedRelease_IsFinal$
+	if m.err != nil {
+		return m.releaseFailedErr()
+	}
 
 	for i, pos := range ob.positions {
 		idx, err := m.indexOf(pos)
@@ -1365,39 +1911,45 @@ func (m *multiAckNacker) Ack(ctx context.Context, batch *Batch) error {
 			return err
 		}
 
-		if m.terminal[idx] {
-			// Requirement 3: this position already reached a terminal
-			// decision. The only way to get here is a sibling branch having
-			// nacked it already (an ack can only ever be the LAST vote to
-			// arrive, since it takes exactly m.branches acks to go
-			// terminal) — nack wins, this vote is a no-op.
-			continue
+		// guard: funnel-multiack-ack-double-vote-refused tests=^TestMultiAckNacker_(AckAfterAllBranchesVoted_IsRefused|DoubleVoteBeforeAllVoted_IsRefused)$
+		if m.voted[idx*m.branches+branch] {
+			return m.doubleVoteErr("ack", branch, idx)
 		}
 
-		m.record[idx] = ob.records[i]
-		m.ackVotes[idx]++
-		if m.ackVotes[idx] == m.branches {
-			m.terminal[idx] = true
-			m.acked[idx] = true
+		if !m.nacked[idx] {
+			m.record[idx] = ob.records[i]
 		}
+		m.voteLocked(branch, idx)
 	}
 
 	return m.releaseLocked(ctx)
 }
 
-// Nack records a nack vote from one branch (identified by taskID) for every
-// position in batch. Like Ack, batch.originalBatch() is applied first.
+// nack records a nack vote from branch (whose task is taskID) for every
+// position in batch. Like ack, batch.originalBatch() is applied first.
 //
 // Invariant 3 (enforcement site): nack wins. The first nack vote for a
-// position is terminal — it is routed to the parent's DLQ exactly once, and
-// any later vote (ack or nack) for the same position from another branch is
-// a no-op. A record durably written by some but not all branches is treated
-// as a failure of the whole record, never partially acked.
-func (m *multiAckNacker) Nack(ctx context.Context, batch *Batch, taskID string) error {
+// position decides its outcome and its DLQ attribution, and the position is
+// routed to the parent's DLQ exactly once. A record durably written by some
+// but not all branches is treated as a failure of the whole record, never
+// partially acked.
+//
+// Invariant 1/3 (enforcement site, #3323): the nack is NOT released on the
+// first vote. It is released, like an ack, only once every branch has voted
+// for the position. parent.Nack writes the DLQ and then acks the source, and
+// Source.Ack persists the last position it is given; releasing before a
+// sibling batching destination has voted would ack the source past an earlier
+// batch that sibling still buffers unwritten, and a crash would lose it.
+func (m *multiAckNacker) nack(ctx context.Context, branch int, batch *Batch, taskID string) error {
 	ob := batch.originalBatch()
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	// guard: funnel-multiack-nack-after-failed-release-refused tests=^TestMultiAckNacker_FailedRelease_IsFinal$
+	if m.err != nil {
+		return m.releaseFailedErr()
+	}
 
 	for i, pos := range ob.positions {
 		idx, err := m.indexOf(pos)
@@ -1405,22 +1957,49 @@ func (m *multiAckNacker) Nack(ctx context.Context, batch *Batch, taskID string) 
 			return err
 		}
 
-		if m.terminal[idx] {
-			// Already resolved (either a sibling nack got here first, which
-			// is idempotent, or - should never happen given the one-vote-
-			// per-branch-per-position invariant - an ack already went
-			// terminal). Either way, nothing to do.
-			continue
+		// guard: funnel-multiack-nack-double-vote-refused tests=^TestMultiAckNacker_(NackAfterAllBranchesVoted_IsRefused|DoubleVoteBeforeAllVoted_IsRefused)$
+		if m.voted[idx*m.branches+branch] {
+			return m.doubleVoteErr("nack", branch, idx)
 		}
 
-		m.terminal[idx] = true
-		m.acked[idx] = false
-		m.record[idx] = ob.records[i]
-		m.nackErr[idx] = ob.recordStatuses[i].Error
-		m.nackTaskID[idx] = taskID
+		if !m.nacked[idx] {
+			// The first nack's record, error and task ID stand for the DLQ
+			// entry; a second branch's nack only counts as a vote.
+			m.nacked[idx] = true
+			m.record[idx] = ob.records[i]
+			m.nackErr[idx] = ob.recordStatuses[i].Error
+			m.nackTaskID[idx] = taskID
+		}
+		m.voteLocked(branch, idx)
 	}
 
 	return m.releaseLocked(ctx)
+}
+
+// voteLocked counts branch's vote for positions[idx] and makes it terminal
+// (releasable) once all m.branches have voted. Must be called with m.mu held.
+func (m *multiAckNacker) voteLocked(branch, idx int) {
+	m.voted[idx*m.branches+branch] = true
+	m.votes[idx]++
+	if m.votes[idx] == m.branches {
+		m.terminal[idx] = true
+	}
+}
+
+// doubleVoteErr reports a second vote from branch for positions[idx]. That
+// breaks requirement 3: counting it could make the position terminal without
+// a sibling's vote (an early ack) or flip a decided outcome, so it fails the
+// pipeline instead of being ignored. The vote is not counted.
+func (m *multiAckNacker) doubleVoteErr(kind string, branch, idx int) error {
+	return cerrors.Errorf("%s vote from branch %d of %d for position (hash %s): %w",
+		kind, branch, m.branches, log.KeyHash(m.positions[idx]), errDoubleVote)
+}
+
+// releaseFailedErr is what every vote returns after a release to the parent
+// failed (requirement 6). It wraps m.err, so cerrors.Is and
+// cerrors.IsFatalError see the original error. Must be called with m.mu held.
+func (m *multiAckNacker) releaseFailedErr() error {
+	return cerrors.Errorf("fan-out: an earlier release of this batch to the source failed, refusing the vote: %w", m.err)
 }
 
 // releaseLocked walks the positions starting at m.released and forwards
@@ -1449,14 +2028,16 @@ func (m *multiAckNacker) releaseLocked(ctx context.Context) error {
 			return nil
 		}
 
-		if m.acked[m.released] {
+		if !m.nacked[m.released] {
 			from := m.released
 			to := from
-			for to < len(m.positions) && m.terminal[to] && m.acked[to] {
+			for to < len(m.positions) && m.terminal[to] && !m.nacked[to] {
 				to++
 			}
 
 			if err := m.parent.Ack(ctx, m.ackBatch(from, to)); err != nil {
+				// Requirement 6: final. A later vote must not retry it.
+				m.err = err
 				return err
 			}
 			m.released = to
@@ -1468,6 +2049,10 @@ func (m *multiAckNacker) releaseLocked(ctx context.Context) error {
 			// Requirement 5: a fatal DLQ error (nack threshold exceeded)
 			// must surface exactly like it does on the single-destination
 			// path, so the branch pool errors out and the worker tombs.
+			// Requirement 6: final. A later vote must not call parent.Nack
+			// for this position again (a second DLQ entry, a second count
+			// in the nack window).
+			m.err = err
 			return err
 		}
 		m.released = idx + 1

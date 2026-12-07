@@ -133,7 +133,8 @@ func TestPipelineOrchestrator_Update_Success(t *testing.T) {
 	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), plBefore.ID).
-		Return(plBefore, nil)
+		Return(plBefore, nil).MinTimes(1)
+	expectMutation(t, lifecycleMock, plBefore.ID, true)
 	plsMock.EXPECT().
 		Update(gomock.AssignableToTypeOf(ctxType), plBefore.ID, newConfig).
 		Return(want, nil)
@@ -153,14 +154,17 @@ func TestPipelineOrchestrator_Update_PipelineRunning(t *testing.T) {
 		ID:     uuid.NewString(),
 		Config: pipeline.Config{Name: "old pipeline"},
 	}
-	plBefore.SetStatus(pipeline.StatusRunning)
+	// The status lags the run: it says stopped while a run is starting or
+	// recovering. Admission is by run liveness (#2899 item 2).
+	plBefore.SetStatus(pipeline.StatusUserStopped)
 
 	newConfig := pipeline.Config{Name: "new pipeline"}
 
 	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), plBefore.ID).
-		Return(plBefore, nil)
+		Return(plBefore, nil).MinTimes(1)
+	expectMutation(t, lifecycleMock, plBefore.ID, false)
 
 	got, err := orc.Pipelines.Update(ctx, plBefore.ID, newConfig)
 	is.Equal(got, nil)
@@ -190,7 +194,7 @@ func TestPipelineOrchestrator_Update_PipelineProvisionedByConfig(t *testing.T) {
 	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), plBefore.ID).
-		Return(plBefore, nil)
+		Return(plBefore, nil).MinTimes(1)
 
 	got, err := orc.Pipelines.Update(ctx, plBefore.ID, newConfig)
 	is.Equal(got, nil)
@@ -211,7 +215,8 @@ func TestPipelineOrchestrator_Delete_Success(t *testing.T) {
 	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), plBefore.ID).
-		Return(plBefore, nil)
+		Return(plBefore, nil).MinTimes(1)
+	expectMutation(t, lifecycleMock, plBefore.ID, true)
 	plsMock.EXPECT().
 		Delete(gomock.AssignableToTypeOf(ctxType), plBefore.ID).
 		Return(nil)
@@ -229,12 +234,15 @@ func TestPipelineOrchestrator_Delete_PipelineRunning(t *testing.T) {
 	plBefore := &pipeline.Instance{
 		ID: uuid.NewString(),
 	}
-	plBefore.SetStatus(pipeline.StatusRunning)
+	// The status lags the run: it says stopped while a run is starting or
+	// recovering. Admission is by run liveness (#2899 item 2).
+	plBefore.SetStatus(pipeline.StatusUserStopped)
 
 	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), plBefore.ID).
-		Return(plBefore, nil)
+		Return(plBefore, nil).MinTimes(1)
+	expectMutation(t, lifecycleMock, plBefore.ID, false)
 
 	err := orc.Pipelines.Delete(ctx, plBefore.ID)
 	is.True(cerrors.Is(err, pipeline.ErrPipelineRunning)) // sentinel still in the chain
@@ -260,7 +268,7 @@ func TestPipelineOrchestrator_Delete_PipelineProvisionedByConfig(t *testing.T) {
 	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), plBefore.ID).
-		Return(plBefore, nil)
+		Return(plBefore, nil).MinTimes(1)
 
 	err := orc.Pipelines.Delete(ctx, plBefore.ID)
 	is.True(cerrors.Is(err, ErrImmutableProvisionedByConfig)) // expected ErrImmutableProvisionedByConfig
@@ -281,7 +289,8 @@ func TestPipelineOrchestrator_Delete_PipelineHasProcessorsAttached(t *testing.T)
 	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), plBefore.ID).
-		Return(plBefore, nil)
+		Return(plBefore, nil).MinTimes(1)
+	expectMutation(t, lifecycleMock, plBefore.ID, true)
 
 	err := orc.Pipelines.Delete(ctx, plBefore.ID)
 	is.True(cerrors.Is(err, ErrPipelineHasProcessorsAttached)) // sentinel still in the chain
@@ -307,7 +316,8 @@ func TestPipelineOrchestrator_Delete_PipelineHasConnectorsAttached(t *testing.T)
 	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), plBefore.ID).
-		Return(plBefore, nil)
+		Return(plBefore, nil).MinTimes(1)
+	expectMutation(t, lifecycleMock, plBefore.ID, true)
 
 	err := orc.Pipelines.Delete(ctx, plBefore.ID)
 	is.True(cerrors.Is(err, ErrPipelineHasConnectorsAttached)) // sentinel still in the chain
@@ -328,7 +338,7 @@ func TestPipelineOrchestrator_Delete_PipelineDoesntExist(t *testing.T) {
 	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), gomock.AssignableToTypeOf("")).
-		Return(nil, wantErr)
+		Return(nil, wantErr).MinTimes(1)
 
 	err := orc.Pipelines.Delete(ctx, uuid.NewString())
 	is.True(cerrors.Is(err, wantErr))
@@ -339,6 +349,8 @@ func TestPipelineOrchestrator_UpdateDLQ_Success(t *testing.T) {
 	ctx := context.Background()
 	db := &inmemory.DB{}
 	plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock := newMockServices(t)
+	lifecycleMock.EXPECT().IsActive(gomock.Any()).Return(false).Times(1)
+	expectMutation(t, lifecycleMock, gomock.Any(), true)
 
 	plBefore := &pipeline.Instance{
 		ID:     uuid.NewString(),
@@ -368,7 +380,7 @@ func TestPipelineOrchestrator_UpdateDLQ_Success(t *testing.T) {
 	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), plBefore.ID).
-		Return(plBefore, nil)
+		Return(plBefore, nil).MinTimes(1)
 	connPluginMock.EXPECT().
 		ValidateDestinationConfig(gomock.Any(), newDLQ.Plugin, newDLQ.Settings).
 		Return(nil)
@@ -386,16 +398,17 @@ func TestPipelineOrchestrator_UpdateDLQ_PipelineRunning(t *testing.T) {
 	ctx := context.Background()
 	db := &inmemory.DB{}
 	plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock := newMockServices(t)
+	lifecycleMock.EXPECT().IsActive(gomock.Any()).Return(true).Times(1)
 
 	plBefore := &pipeline.Instance{
 		ID: uuid.NewString(),
 	}
-	plBefore.SetStatus(pipeline.StatusRunning)
+	plBefore.SetStatus(pipeline.StatusRecovering) // in recovery backoff: the old status check let this through
 
 	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), plBefore.ID).
-		Return(plBefore, nil)
+		Return(plBefore, nil).MinTimes(1)
 
 	got, err := orc.Pipelines.UpdateDLQ(ctx, plBefore.ID, pipeline.DLQ{})
 	is.True(cerrors.Is(err, pipeline.ErrPipelineRunning)) // sentinel still in the chain
@@ -422,7 +435,7 @@ func TestPipelineOrchestrator_UpdateDLQ_PipelineProvisionedByConfig(t *testing.T
 	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), plBefore.ID).
-		Return(plBefore, nil)
+		Return(plBefore, nil).MinTimes(1)
 
 	got, err := orc.Pipelines.UpdateDLQ(ctx, plBefore.ID, pipeline.DLQ{})
 	is.True(cerrors.Is(err, ErrImmutableProvisionedByConfig)) // expected ErrImmutableProvisionedByConfig
@@ -434,6 +447,8 @@ func TestConnectorOrchestrator_UpdateDLQ_InvalidConfig(t *testing.T) {
 	ctx := context.Background()
 	db := &inmemory.DB{}
 	plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock := newMockServices(t)
+	lifecycleMock.EXPECT().IsActive(gomock.Any()).Return(false).Times(1)
+	// Validate fails before the mark is taken: no TryLockForMutation.
 
 	plBefore := &pipeline.Instance{
 		ID:     uuid.NewString(),
@@ -452,7 +467,7 @@ func TestConnectorOrchestrator_UpdateDLQ_InvalidConfig(t *testing.T) {
 	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
 	plsMock.EXPECT().
 		Get(gomock.AssignableToTypeOf(ctxType), plBefore.ID).
-		Return(plBefore, nil)
+		Return(plBefore, nil).MinTimes(1)
 	connPluginMock.EXPECT().
 		ValidateDestinationConfig(gomock.Any(), newDLQ.Plugin, newDLQ.Settings).
 		Return(wantErr)
@@ -460,4 +475,30 @@ func TestConnectorOrchestrator_UpdateDLQ_InvalidConfig(t *testing.T) {
 	got, err := orc.Pipelines.UpdateDLQ(ctx, plBefore.ID, newDLQ)
 	is.True(cerrors.Is(err, wantErr))
 	is.Equal(got, nil)
+}
+
+// TestPipelineOrchestrator_Delete_StatusRunningNoRun pins that Delete does
+// not read the status (#2899 item 2): a pipeline whose status says Running
+// but which has no run is not refused.
+func TestPipelineOrchestrator_Delete_StatusRunningNoRun(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	db := &inmemory.DB{}
+	plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock := newMockServices(t)
+
+	plBefore := &pipeline.Instance{
+		ID: uuid.NewString(),
+	}
+	plBefore.SetStatus(pipeline.StatusRunning)
+
+	orc := NewOrchestrator(db, log.Nop(), plsMock, consMock, procsMock, connPluginMock, procPluginMock, lifecycleMock)
+	plsMock.EXPECT().
+		Get(gomock.AssignableToTypeOf(ctxType), plBefore.ID).
+		Return(plBefore, nil).MinTimes(1)
+	expectMutation(t, lifecycleMock, plBefore.ID, true)
+	plsMock.EXPECT().
+		Delete(gomock.AssignableToTypeOf(ctxType), plBefore.ID).
+		Return(nil)
+
+	is.NoErr(orc.Pipelines.Delete(ctx, plBefore.ID))
 }

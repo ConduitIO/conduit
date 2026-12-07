@@ -20,8 +20,11 @@ import (
 
 	"github.com/conduitio/conduit-commons/opencdc"
 	"github.com/conduitio/conduit-commons/semaphore"
+	"github.com/conduitio/conduit/pkg/connector"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/log"
+	"github.com/conduitio/conduit/pkg/lifecycle/recoverytrack"
+	"github.com/conduitio/conduit/pkg/pipeline"
 )
 
 // SourceAckerNode is responsible for handling acknowledgments for messages of
@@ -30,6 +33,9 @@ type SourceAckerNode struct {
 	Name           string
 	Source         Source
 	DLQHandlerNode *DLQHandlerNode
+	// Progress records the positions this node acks end-to-end, for the
+	// recovery tracker (#2997). Optional: nil records nothing.
+	Progress *recoverytrack.Source
 
 	base   pubSubNodeBase
 	logger log.CtxLogger
@@ -111,7 +117,24 @@ func (n *SourceAckerNode) registerAckHandler(msg *Message, ticket semaphore.Tick
 			}
 
 			n.logger.Trace(msg.Ctx).Msg("forwarding ack to source connector")
-			err = n.Source.Ack(msg.Ctx, []opencdc.Position{msg.Record.Position})
+			positions := []opencdc.Position{msg.Record.Position}
+			err = n.Source.Ack(msg.Ctx, positions)
+			if isAckWaitCanceled(err) {
+				// The source is stopping and this ack was never admitted to the
+				// source's ack backlog: nothing was persisted, the record is
+				// not acked (it replays, or a later cumulative ack covers it).
+				// Not a failure, and it must not mask the real cause (#3446,
+				// #1659).
+				n.logger.Debug(msg.Ctx).Msg("source ack wait canceled by stop, skipping ack forward")
+				return nil
+			}
+			if err == nil {
+				// Invariant 1: this is an end-to-end ack, forwarded only after
+				// every destination acked the record. It is what the recovery
+				// tracker counts as progress (#2997).
+				// guard: recovery-progress-ack-classic-ack tests=^TestRecoveryBound_Classic_ProgressAckResets$ pkgs=./pkg/lifecycle
+				n.Progress.ObserveAck(positions)
+			}
 			if err != nil {
 				if !isClosedSourceStream(err) {
 					return cerrors.Errorf("failed to forward ack to source connector: %w", err)
@@ -155,12 +178,31 @@ func (n *SourceAckerNode) registerNackHandler(msg *Message, ticket semaphore.Tic
 			n.logger.Trace(msg.Ctx).Msg("forwarding nack to DLQ handler")
 			err = n.DLQHandlerNode.Nack(msg, nackMetadata)
 			if err != nil {
+				// Name the source and position on the nack error so the
+				// recovery arm can count the failed run against this source
+				// (#2997).
+				// guard: recovery-nack-origin-classic tests=^TestRecoveryBound_Classic_NackCarriesOrigin$
+				pipeline.AttributeNack(err, n.Progress.ID(), msg.Record.Position)
 				return cerrors.Errorf("failed to write message to DLQ: %w", err)
 			}
 
 			// The nacked record was successfully stored in the DLQ, we consider
 			// the record "processed" so we need to ack it in the source.
-			err = n.Source.Ack(msg.Ctx, []opencdc.Position{msg.Record.Position})
+			positions := []opencdc.Position{msg.Record.Position}
+			err = n.Source.Ack(msg.Ctx, positions)
+			if isAckWaitCanceled(err) {
+				// As in the ack handler (#3446): stopping, never admitted. The
+				// record is in the DLQ but not acked in the source, so it may be
+				// redelivered and written to the DLQ again (at-least-once).
+				n.logger.Debug(msg.Ctx).Msg("source ack wait canceled by stop, skipping nack forward")
+				return nil
+			}
+			if err == nil {
+				// A record the DLQ took is a progress ack: it was durably
+				// handled and the pipeline moved past it (#2997).
+				// guard: recovery-progress-ack-classic-dlq tests=^TestRecoveryBound_Classic_DLQTakenIsProgress$
+				n.Progress.ObserveAck(positions)
+			}
 			if err != nil {
 				if !isClosedSourceStream(err) {
 					return cerrors.Errorf("failed to forward nack to source connector: %w", err)
@@ -189,4 +231,11 @@ func (n *SourceAckerNode) Pub() <-chan *Message {
 
 func (n *SourceAckerNode) SetLogger(logger log.CtxLogger) {
 	n.logger = logger
+}
+
+// isAckWaitCanceled reports whether a source Ack ended because its context
+// ended while it waited on the source's ack backlog (#3446).
+func isAckWaitCanceled(err error) bool {
+	var waitErr *connector.AckWaitCanceledError
+	return cerrors.As(err, &waitErr)
 }

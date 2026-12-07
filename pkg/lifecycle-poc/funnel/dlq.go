@@ -22,17 +22,52 @@ import (
 	"github.com/conduitio/conduit-commons/opencdc"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/log"
+	"github.com/conduitio/conduit/pkg/lifecycle/enginefatal"
+	"github.com/conduitio/conduit/pkg/pipeline"
 )
 
+// DLQ is a pipeline's dead-letter queue: ONE per pipeline, shared by every
+// source Worker of an N-source pipeline, as classic's one DLQ per pipeline is.
+//
+// Sharing is what makes two properties hold across sources:
+//   - the nack window and its threshold are pipeline-wide (a threshold of K
+//     tolerates K nacks, not K*N, #3500), and
+//   - writes to the DLQ target go through one connector instance, one at a
+//     time. A target that is not safe for several writers (the builtin file
+//     destination appends with no cross-instance lock, and its buffered writer
+//     splits a large batch over several write calls) would otherwise interleave
+//     records, and a record routed to the DLQ is acked at its source, so a torn
+//     DLQ write is a lost record (invariants 1 and 3, #3501).
+//
+// Every Worker calls Open and Close. The connector is opened by the first Open
+// and closed by the last Close, so it outlives every worker that can still nack
+// into it. Nack and Ack are safe for concurrent use; which source a nacked
+// record is acked to stays the calling Worker's business (Worker.Nack).
+//
+// Operator note: a record nacked after its source was torn down (the shared
+// sink's last flush on stop) is written to the DLQ but its source ack is
+// rejected, so it replays on restart and can appear in the DLQ twice. DLQ
+// entries are at-least-once, never lost.
 type DLQ struct {
 	task *DestinationTask
 
 	windowSize          int
 	windowNackThreshold int
 
-	// window keeps track of the last N acks and nacks
+	// window keeps track of the last N acks and nacks. m guards it; it is held
+	// only for the window arithmetic, never across a DLQ write, so a source's
+	// Ack never waits behind another source's slow DLQ write.
 	window *dlqWindow
 	m      sync.Mutex
+
+	// writeMu serialises the writes of Nack: the DLQ connector takes one write
+	// at a time. It is acquired with the caller's context, so a worker blocked
+	// behind a wedged DLQ write still honours its stop deadline.
+	writeMu ctxMutex
+
+	// openMu guards refs, the number of Workers that have the DLQ open.
+	openMu sync.Mutex
+	refs   int
 }
 
 func NewDLQ(
@@ -53,15 +88,56 @@ func NewDLQ(
 	}
 }
 
+// SetMaxReceiveRecordSize applies connectors.max-receive-record-size to the DLQ
+// destination, as DestinationTask.SetMaxReceiveRecordSize does for a pipeline
+// destination: a standalone DLQ connector rejects an over-limit request, so a
+// DLQ record that alone exceeds it fails with a coded error naming the limit
+// instead of an uncoded stream failure. Must be called before Open.
+func (d *DLQ) SetMaxReceiveRecordSize(n int) {
+	d.task.SetMaxReceiveRecordSize(n)
+}
+
+// WriteLimit returns the byte budget of one DLQ Write, 0 if unlimited.
+func (d *DLQ) WriteLimit() int {
+	return d.task.WriteLimit()
+}
+
 func (d *DLQ) ID() string {
 	return d.task.id
 }
 
+// Open opens the DLQ connector for the calling Worker. The connector is opened
+// once, by the first caller; a failed Open leaves the DLQ unopened for the next.
 func (d *DLQ) Open(ctx context.Context) error {
-	return d.task.Open(ctx)
+	d.openMu.Lock()
+	defer d.openMu.Unlock()
+	if d.refs == 0 {
+		if err := d.task.Open(ctx); err != nil {
+			return err
+		}
+	}
+	d.refs++
+	return nil
 }
 
+// Close releases the calling Worker's hold on the DLQ connector and closes it
+// when the last holder lets go. Closing it earlier would tear down a connector
+// a still-running source can nack into: the record could then neither reach
+// the DLQ nor be acked (it replays), and the pipeline would fail for no reason.
 func (d *DLQ) Close(ctx context.Context) error {
+	d.openMu.Lock()
+	defer d.openMu.Unlock()
+	// A Close with no holder (a worker closed without a successful Open, on a
+	// rollback) still reaches the connector, as it always did: Teardown of a
+	// connector that was never opened is a no-op.
+	if d.refs > 0 {
+		d.refs--
+	}
+	// Invariants 1 and 3: a sibling that still runs can nack into the DLQ.
+	// guard: funnel-dlq-closed-by-last-worker tests=^TestDLQ_OpenedOnceClosedByLastWorker$
+	if d.refs > 0 {
+		return nil
+	}
 	return d.task.Close(ctx)
 }
 
@@ -82,9 +158,8 @@ func (d *DLQ) Nack(ctx context.Context, batch *Batch, taskID string) (int, error
 	}
 
 	d.m.Lock()
-	defer d.m.Unlock()
-
 	nacked := d.window.Nack(len(batch.records))
+	d.m.Unlock()
 
 	if nacked > 0 {
 		b := batch
@@ -94,7 +169,21 @@ func (d *DLQ) Nack(ctx context.Context, batch *Batch, taskID string) (int, error
 
 		// The window successfully accepted nacks (at least some of them), send
 		// them to the DLQ.
-		successCount, err := d.sendToDLQ(ctx, b, taskID)
+		//
+		// Invariants 1 and 3: one writer at a time on the DLQ target.
+		locked := false
+		// guard: funnel-dlq-writes-serialised tests=^TestDLQ_ConcurrentNacksNeverOverlapWrites$
+		if d.writeMu.LockCtx(ctx) == nil {
+			locked = true
+		}
+		if !locked {
+			// Nothing was written and nothing is acked: the records replay.
+			return 0, cerrors.FatalError(cerrors.Errorf("failed to write %d records to the DLQ: %w", nacked, ctx.Err()))
+		}
+		successCount, err := func() (int, error) {
+			defer d.writeMu.Unlock() // also on a panic recovered further up
+			return d.sendToDLQ(ctx, b, taskID)
+		}()
 		if err != nil {
 			// The DLQ write failed, we need to stop the pipeline, as recovering
 			// could lead to an endless loop of restarts.
@@ -114,11 +203,35 @@ func (d *DLQ) Nack(ctx context.Context, batch *Batch, taskID string) (int, error
 				),
 			)
 		}
-		// DLQ is disabled, we don't need to wrap the error message
-		return nacked, batch.recordStatuses[nacked].Error
+		// DLQ is disabled, we don't need to wrap the error message, but an
+		// engine-owned code on the closed list is fatal (#2997): returning it
+		// plain would send the worker around the recovery loop, re-reading the
+		// same record. Any refused record of the batch counts, not only the
+		// first: a processor panic nacks every record of its call. The records
+		// stay unacked and replay (invariants 1 and 3).
+		// guard: dlq-engine-fatal-code-degrades tests=^TestWorker_DefaultDLQ_EngineFatalCodes$
+		if fatalErr := engineFatalRefusal(batch.recordStatuses[nacked:]); fatalErr != nil {
+			return nacked, fatalErr
+		}
+		// A nil reason carries no engine code, so it is not fatal: it is wrapped
+		// into pipeline.nack_without_reason and recovered like any other nack
+		// (#2997, invariants 1 and 3). The fatal check runs first, on the raw
+		// reason, so #3486's closed list still wins when a code is present.
+		return nacked, pipeline.NewNackedError(batch.recordStatuses[nacked].Error)
 	}
 
 	return nacked, nil
+}
+
+// engineFatalRefusal returns the first listed-code error among the refused
+// records as a fatal error, and nil when none carries a code on the closed list.
+func engineFatalRefusal(refused []RecordStatus) error {
+	for _, st := range refused {
+		if enginefatal.IsFatalCode(st.Error) {
+			return enginefatal.Classify(st.Error)
+		}
+	}
+	return nil
 }
 
 func (d *DLQ) sendToDLQ(ctx context.Context, batch *Batch, taskID string) (int, error) {

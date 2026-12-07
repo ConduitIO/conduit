@@ -1,0 +1,14 @@
+{
+    "name": "es-uppercase-topic",
+    "config": {
+        "connector.class": "io.confluent.connect.elasticsearch.ElasticsearchSinkConnector",
+        "tasks.max": "1",
+        "topics": "Orders",
+        "key.converter": "org.apache.kafka.connect.storage.StringConverter",
+        "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+        "value.converter.schemas.enable": "false",
+        "connection.url": "http://es.internal.example:9200",
+        "write.method": "upsert",
+        "schema.ignore": "true"
+    }
+}

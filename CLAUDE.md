@@ -117,10 +117,19 @@ We're building infrastructure people bet their data on. Design like it.
   human would want to read. See `docs/releases.md`.
 - **Performance:** claims require benchi runs, committed configs, reproducible results. Never
   assert numbers without a benchmark in the repo.
-- **State layer discipline:** local embedded KV state, checkpointed with the pipeline. No
-  distributed snapshots, no pluggable state backends, no event-time watermark machinery. If a
-  design doc starts growing Flink features, stop and flag it.
-- **Docs move with code:** a feature PR without docs is incomplete. Update `conduit.io` docs
+- **State layer discipline:** scope is set by ADR
+  `20261008-state-layer-scope-windows-and-bounded-lateness.md`. Allowed: dedup with TTL,
+  lookup/enrichment tables and stream-table joins, keyed upsert/merge, tumbling/sliding/session
+  windows, standard aggregates, and event time with **bounded lateness only** (per partition, a
+  window closes when max observed event time minus a fixed configured allowance passes its end;
+  later records go to the DLQ/late-data output per policy, never silently dropped — invariant 6).
+  State is partition-scoped (moves with partition claims), lives in the local embedded KV, and every
+  state write commits atomically with the pipeline checkpoint (invariant 5). Read-only key lookups
+  over the API/MCP are in scope; queries, scans and SQL are not. Excluded: global/distributed
+  watermarks, a triggers framework, stream-stream joins, distributed snapshots, pluggable state
+  backends, any expression/config DSL. If a design doc starts growing any excluded item, stop and
+  flag it.
+- **Docs move with code:** a feature PR without docs is incomplete. Update `conduitdata.io` docs
   source AND `llms.txt` when behavior changes — maintained together, always.
 
 ## Testing standards
@@ -130,7 +139,7 @@ detector on in CI, lint clean, conventional-commit check.
 
 Data-path code additionally requires (see _Process maturity_ for when each becomes a hard gate):
 
-- **Property-based tests** (rapid or gopter) for serialization, position handling, record
+- **Property-based tests** (`pgregory.net/rapid`, #3093) for serialization, position handling, record
   transforms — round-trip, ordering, idempotency properties.
 - **Chaos/fault-injection:** SIGKILL (not SIGTERM) mid-snapshot, mid-batch, mid-checkpoint;
   inject connector errors, slow destinations, network failures. Verify invariants 1–7 on
@@ -178,6 +187,16 @@ protocol, serialization formats):
 - Chaos + upgrade tests updated or explicitly justified as unaffected.
 - PR description includes a **failure-mode analysis**: what could this break, which metric/alert
   would show it, how do we roll back.
+- **The review examines existing behaviour on the touched path, not only the diff.** The reviewer
+  lists the callers, defaults and fail-open branches already on the path and says what each does
+  with the change. A review that read only the changed lines has not reviewed the change.
+- **Premises about an external system are verified against a real server and cited** in the design
+  doc or PR (version, command, output). A comment, a README or the author's memory is not evidence.
+- **Data-path guards are marked `// guard: <name>`** next to the invariant comment, and the guard
+  mutation gate must kill the mutant that removes each one (see _Process maturity_).
+- **The review verdict is on the PR, at the head SHA** (`Review: approve|changes-needed @ <sha>`).
+  A verdict that lives only in a session's notes does not exist for the next session. A
+  `changes-needed` verdict means the PR is not merged until a later `approve`, even if CI is green.
 - Merges freeze 48h before a release cut.
 
 **Tier 2 — Features** (connectors, processors, CLI, UI, registry, docs-adjacent):
@@ -188,8 +207,8 @@ protocol, serialization formats):
 **Tier 3 — Chore** (deps, CI, typos, comments): one approval, green CI.
 
 **Automated gates:** lint, race detector, unit + integration, conventional-commit check — all live
-and blocking. Coverage floor and the benchi regression check are **not live** (no CI job
-implements either yet — see Process maturity below). Dependency vulnerability scanning
+and blocking. The engine coverage floor is **live as a ratchet** (see Process maturity below); the
+benchi regression gate is **live and blocking** (see Process maturity below). Dependency vulnerability scanning
 (govulncheck) is **live and blocking as a ratchet**: it fails a PR that makes a NEW vulnerability
 reachable, while the 4 remaining pre-existing findings are held in a justified baseline — see Process
 maturity below.
@@ -208,6 +227,36 @@ uncertainty about behavior under failure is stated, not assumed away.
 **Regression response:** any regression that reaches a release triggers a blameless postmortem
 in `docs/postmortems/` and produces at least one new automated check.
 
+### Rules from the October 2026 data-loss incidents
+
+From `docs/postmortems/20261021-data-loss-and-process-failures.md`. These hold for every repo in the
+org.
+
+- **"Documented limitation" is never an acceptable resolution for data loss or exposure.** A gap
+  that can drop, duplicate or silently change a record, or expose data, is fixed, or the path is
+  made to fail closed with a coded error, or the release that carries it is blocked. A README
+  paragraph, a design item for a later version and an opt-in flag that is off by default are not
+  resolutions. A session may not offer "document and defer" for such a gap. Only DeVaris can accept
+  a deferral, in writing on the PR, and it still needs a fail-closed interim.
+- **Fail closed at decision points.** Where code cannot tell whether continuing is safe (a missing or
+  replaced external resource, a state it did not create, a guard it cannot evaluate), the default is
+  to stop with a coded error, never to recreate, assume or log a warning and go on. The unsafe path
+  is an explicit, loudly named opt-in (`logrepl.allowWALGap` is the model). Choosing availability
+  over safety at such a point needs a design doc and DeVaris's approval.
+- **Catalogue external-state failures.** A connector design doc lists what can happen to the system
+  behind it while Conduit is not looking (resource dropped, recreated, invalidated, restored from a
+  snapshot, failed over; privilege revoked; connection half-open; shared by a pooler) and points to
+  a test for each. A case that cannot be fixed yet stays in the suite as an expected failure.
+- **A guard that no test needs is not a guard.** Mark data-path guards `// guard: <name> tests=<regexp>`,
+  naming the test that must fail without them. If removing one leaves that test green, write the
+  test. The guardmut baseline is empty and the workflow fails any PR that adds a line to it, so a
+  baseline entry can never be how a gate passes.
+- **Rebases and bumps.** Before merging a rebased PR, look at the diff against `main` for lines the PR
+  did not intend to touch, especially `go.mod` and `go.sum`; a version that goes down is a revert.
+- **Stopping mid-task.** A session that stops with PRs unfinished labels each `do-not-merge` and
+  leaves a one-line status comment. A session that cannot read the decision log opens PRs and does not
+  merge or tag.
+
 ### Process maturity (be honest about which gates are actually live)
 
 Do not claim a bar is met when it structurally isn't. Mark PRs against what's real today.
@@ -218,11 +267,23 @@ Do not claim a bar is met when it structurally isn't. Mark PRs against what's re
 | Design doc / ADR before non-trivial work | **live now** |
 | Adversarial self-review on AI PRs | **live now** |
 | Human (DeVaris) sign-off on Tier 1 | **live now** |
-| Coverage floor enforcement | **NOT live** (was "by Phase 1"; Phase 1 closed at v0.19 and this never shipped). No CI job measures or enforces coverage today. Targeted at v0.21 |
-| benchi regression gate | **NOT live** (was "by Phase 1"). No workflow runs benchi; the numbers that exist are per-PR runs a human read. Targeted at v0.21, where the arch-v2 flip makes a standing regression gate load-bearing |
+| Coverage floor enforcement | **live now, blocking as a ratchet** (`.github/workflows/coverage.yml` + `.github/coverage-baseline.txt` + `.github/scripts/coverage_ratchet.py`). Runs on every PR and on push to `main`. It measures per-package unit-test statement coverage (`make coverage`: `go test ./pkg/...`, no Docker, no integration tag) and compares the engine packages (`pkg/connector`, `pipeline`, `lifecycle`, `orchestrator`, `processor`, `provisioning`, `plugin`, `schemaregistry`, `conduit`, `inspector`) to a committed baseline. **It fails when an engine package drops more than 1.0 point below its baseline, when a baseline package has no coverage data, or when a NEW engine package is under 80%.** 19 of 45 baselined packages are below the 80% floor today (for example `pkg/pipeline` 57.8%, `pkg/plugin/connector` 5.6%, `pkg/plugin/processor` 37.5%), so the floor itself is NOT met: a hard 80% would fail every PR, and report-only would be silent. The baseline is the work list; raise entries as coverage improves (the job summary says which). **REQUIRED**: `coverage (engine ratchet)` is in `main`'s required contexts (blocking), added 2026-10-14 after its first push run on `main` was green. Integration-tag coverage is not measured |
+| benchi regression gate | **live now, blocking** (`.github/workflows/bench-engine.yml` + `.github/workflows/bench-engine-comment.yml` + `.github/scripts/bench_engine_compare.py`; was "by Phase 1", targeted at v0.21 where the arch-v2 flip makes it load-bearing). Runs on every engine PR (path-filtered to `pkg/lifecycle*`, `pkg/connector`, `pkg/plugin`, `pkg/internal/enginetest`, `go.mod`/`go.sum`). It builds the base and head in-process benchmark binaries (`make bench-engine`: `pkg/internal/enginetest/engines/bench_test.go`, fake connectors, no Docker) and runs base, head and base again (an A/A control) interleaved, 5 rounds, rotating order each round. The metric is ground truth — the fake source produces `records*sources` records and reports records/s only after the destination acked every one — not engine instrumentation (`benchi/METHODOLOGY.md`). **It fails when any benchmark is more than 10% slower than base AND that slowdown exceeds twice the A/A noise floor measured on unchanged code in the same job** (so a 10% delta only fails when the floor is under 5%; the floor is cited next to every gate decision in the step summary and the PR comment). A run that cannot resolve the gate (base did not build, or no floor is measurable) reports "cannot resolve" and does not fail — no comparison is not a regression; a crashing benchmark binary fails the job (fail-closed). **NOT in `main`'s required contexts**: it is path-filtered, and a path-filtered workflow cannot become a required context without the always-report/fail-closed restructure (same caveat as `rag-template-e2e`); same-repo PRs only (a fork's token cannot comment and a fork's benchmark code must not run with trust) |
 | Dependency vulnerability scan (govulncheck) | **live now, blocking as a ratchet** (`.github/workflows/govulncheck.yml` + `.github/govulncheck-allowlist.txt`, added 2026-08-21). Runs on every PR, on push to `main`, and nightly (05:15) via `govulncheck -format json ./...` — reachability-aware, so it reports only vulnerabilities this codebase's call graph can actually reach, not every CVE in the dependency tree. **It fails when a called-level vulnerability appears that is not in the baseline.** The baseline held 24 findings reachable on `main` at introduction; the 20 Go standard library entries were cleared 2026-10-07 by the go 1.25.14 bump (#2914). It now holds 4, each with a written justification beside it: 1 `golang.org/x/crypto` openpgp (unmaintained upstream) and 3 `github.com/hamba/avro/v2` (upstream archived 2026-01-18, #2817; cleared by the v0.21 connector sweep to `iskorotkov/avro`). Failing on ANY finding would have failed every PR for problems unrelated to its diff; report-only would have been green and therefore silent. To tighten further: clear baseline entries (the job reports which are already fixed) and add `govulncheck` to `main`'s required contexts |
-| Property + fuzz tests on data-path/boundaries | **partially live** (was "by Phase 1"). 9 packages carry `Fuzz*` targets (egress policy/IP guard, registry envelope/trust/bounded-fetch, conduiterr status, fuzzymatch, diff) and their seed corpora run inside the normal `test` job — so a seed regression IS caught. What is missing is the testing-standards split: no short-fuzz CI job, no scheduled long run, and no property-based framework (rapid/gopter) in the tree at all |
-| Chaos suite (`tests/chaos`) nightly | **live now + REQUIRED** (`.github/workflows/chaos.yml`) — nightly + every PR via the always-report/fail-closed detector (the job runs on all PRs; the SIGKILL/FIFO-ack no-infra suite executes only when a data-path tree changed, fail-closed on any diff ambiguity). `tests/chaos (race, x3)` **is** in `main`'s required branch-protection contexts (blocking) — the earlier "not yet required" note was stale. `bundle-e2e` **is now required too**. `rag-e2e` **is now required too** (verified against the live branch-protection API 2026-08-21; the earlier "one toggle away, held for a de-flake soak" note was stale). `rag-template-e2e` IS path-filtered, so it cannot become required until it is restructured to the always-report/fail-closed pattern; a path-filtered workflow never reports on unrelated PRs and would block every merge permanently. Required contexts on `main` today: `test`, `golangci-lint`, `validate-generated-files`, `build (linux/386)`, `docker build`, `tests/chaos (race, x3)`, `bundle-e2e`, `rag-e2e` |
+| Property + fuzz tests on data-path/boundaries | **Properties: live now. Fuzz: partially live.** Framework: `pgregory.net/rapid` (#3093, decided 2026-10-15). The engine's OpenCDC record generators live in `pkg/plugin/processor/builtin/internal/recordgen` until `conduit-commons` ships them. Every `rapid` property runs in the normal `test` job at `RAPID_CHECKS=100`, so a failing property blocks the PR. `.github/workflows/property-nightly.yml` runs every `./pkg` test named `*Property*` at `RAPID_CHECKS=20000`. Covered on `main` so far: the `json.encode`/`json.decode`, `base64.encode`/`base64.decode` and `field.exclude` processors here (round trips, record count and order, nil/raw/structured mixes, the error record at a bad input), `schema/avro` in `conduit-commons` (`ConduitIO/conduit-commons#334`, with shared `schema/avro/avrotest` generators), Postgres position serialization and resume (`ConduitIO/conduit-connector-postgres#420`), and MySQL positions and table coverage (`ConduitIO/conduit-connector-mysql#237`). Fuzz: 12 `Fuzz*` targets (egress policy/IP guard, registry envelope/duplicate-key/trust/bounded-fetch, conduiterr status, fuzzymatch, diff, kcmigrate properties/connectors, migrate harness), and their seed corpora run in the `test` job. The same nightly workflow fuzzes every target for 2 minutes each, and finds them by name. Still missing: a repo-wide short-fuzz job on PRs (only `migrate-harness` fuzzes `FuzzParseInput` for 30 s). The nightly jobs are not in branch protection, so a red nightly is a bug to fix, not a merge block |
+| Chaos suite (`tests/chaos`) nightly | **live now + REQUIRED** (`.github/workflows/chaos.yml`) — nightly + every PR via the always-report/fail-closed detector (the job runs on all PRs; the SIGKILL/FIFO-ack no-infra suite executes only when a data-path tree changed, fail-closed on any diff ambiguity). `tests/chaos (race, x3)` **is** in `main`'s required branch-protection contexts (blocking) — the earlier "not yet required" note was stale. `bundle-e2e` **is now required too**. `rag-e2e` **is now required too** (verified against the live branch-protection API 2026-08-21; the earlier "one toggle away, held for a de-flake soak" note was stale). `rag-template-e2e` IS path-filtered, so it cannot become required until it is restructured to the always-report/fail-closed pattern; a path-filtered workflow never reports on unrelated PRs and would block every merge permanently. Required contexts on `main` today: `test`, `golangci-lint`, `validate-generated-files`, `build (linux/386)`, `docker build`, `tests/chaos (race, x3)`, `bundle-e2e`, `rag-e2e`, `coverage (engine ratchet)`, `tier1-review`. All ten are pinned to app id 15368 (GitHub Actions), so a status posted by a user PAT does not satisfy any of them |
+| Migration harness (`tests/migrate`, #3010) | **live (pending), NOT required** (`.github/workflows/migrate-harness.yml`, job `migrate-harness`, added 2026-10-15). Runs on every PR (always-report/fail-closed detector over the migrate surfaces), on push to `main` and nightly. The corpus checks (manifests, provenance and licenses, scrub-v1, certification entries) also run in `test` and are blocking there. Every check that runs `conduit migrate kafka-connect` reports **pending** until the rule data covers its case; pending is counted in the job summary and never reported as passing. Pending ends per family: a case becomes required when `pkg/kcmigrate/rules/data` has its family's class file (the shared file for unsupported-class cases, the worker file for `--worker` cases), so the command landing with every class unsupported (#3074) stays green and pending, and each family's rule-file PR turns its cases on and carries their goldens. MCP parity becomes required for ready cases once the MCP adapter's source registers `kc_migrate`. The certification gate runs over the plugins the ready cases actually emit. Becomes required (decided by DeVaris, 2026-10-15) once the `migrate kafka-connect` command has landed, goldens are committed for every case, and it has 10 consecutive green nightly and `main` runs; then add `migrate-harness` to `main`'s required contexts and move this row to REQUIRED. Also decided: the `pending` tier in `tests/migrate/corpus/certification.yaml` (the release gate requires `certified`) and the additive `case.yaml` fields (`provenance.license`/`copyright`/`modifications`, `expect.entries`/`error`/`pipelines`) |
+| Scaffold e2e (`pkg/scaffold`, acceptance suite v2) | **live, not required once merged** (`.github/workflows/scaffold-e2e.yml`, status context `scaffold e2e (acceptance v2)`). Sets `CONDUIT_SCAFFOLD_E2E=1` so the `TestGenerate_*` tests that `requireNetwork` skips in CI run: `connector new` and `processor new` into a temp dir, build, and for a connector its own `TestAcceptanceV2` with the report checked for `finished`, `complete`, suite revision at least 2.1.0 and DST-12 `passed` (`TestGenerate_Connector_PassesAcceptanceV2`), plus the scaffolded connector's own unit tests. Runs on PRs touching `pkg/scaffold/**`, `cmd/conduit/internal/scaffoldcmd/**`, `pkg/conduit/check/**`, `go.mod`, `go.sum`, nightly and `workflow_dispatch`; about 2-3 min (cold module cache, `-race`). Path-filtered, so it cannot become required without the always-report restructure. Becomes requirable after a green nightly history. Not covered: a processor acceptance suite (the SDK ships none), the built plugin running in a pipeline, generated CI, Windows |
+| Multi-pipeline value correctness (`tests/valuecorrectness`) | **live now, not yet required** (`.github/workflows/value-correctness.yml`, added after `conduit-commons#305`) — nightly + every PR via the same always-report/fail-closed detector as chaos.yml (the suite runs when a data-path tree, `go.mod`/`go.sum`, or the suite itself changed). Several pipelines in one process with registered Avro schemas that share type names with different definitions (record field order, enum symbol order, decimal scale), through `avro.encode` and `avro.decode`/`avro.encode` round trips on the built-in registry; every record's wire header, bytes and decoded value are compared with an isolated codec. Verified to fail on `conduit-commons` v0.7.0 and v0.8.0 and pass with the `conduit-commons#309`/`#310` fix. Skipped in the `test` job unless `CONDUIT_VALUE_CORRECTNESS=1`. Covers Avro only; Protobuf and JSON Schema are not exercised yet. Make it required once it has a green nightly history |
+| External-state chaos suite (`conduit-connector-postgres`, `test/externalstate`) | **live, not required once merged** (`.github/workflows/external-state.yml`, `conduit-connector-postgres#451`) on PRs touching `source/**`, `test/**`, `internal/**`, `source.go`, `go.mod`, `go.sum`, the Makefile or the workflow, on push to `main` and nightly. Runs in its own compose projects on ports 56150-56154 and never touches the `make test` (5433) or chaos (5434) stacks. Cases: slot dropped between runs and mid-run, slot invalidated, half-open replication connection, privilege revoked, snapshot restore. Each case pins the refusal codes it accepts; a case that lists none must deliver. Same-name slot recreation, failover and the `pg_logical_emit_message` privilege case are **pending** on postgres#447 and cannot stay pending: the runner fails when the test they wait for exists. Snapshot restore on one timeline is carried as an **expected failure** (an open data-loss gap): the runner requires `SILENT` loss output, and fails when it passes or fails for another reason. Path-filtered, so it cannot become required without the always-report restructure. Becomes required after a green nightly history |
+| Guard mutation gate, `conduit` (`tools/guardmut`) | **live, not required once merged** (`.github/workflows/guardmut.yml`, #3262). Removes each `// guard:` marked guard in `pkg/connector`, `pkg/lifecycle`, `pkg/lifecycle-poc`, `pkg/orchestrator`, `pkg/pipeline`, `pkg/processor`, `pkg/provisioning`, `pkg/conduit` (including `pkg/conduit/dev`), `pkg/plugin/processor/standalone`, `pkg/kcrest`, `pkg/kcmigrate/cutover` and `pkg/plugin/processor/builtin/impl/debezium` and fails when the test named by `tests=` stays green. A guard is an `if`, a call statement or a plain `=` assignment; any other marked statement fails the scan. 235 guards, baseline empty (37 of them in `pkg/orchestrator`: the per-pipeline write lock of each of the nine config writes and the re-reads under it, and the memory-only rollback of a failed commit, #3643, and the snapshot each API read returns instead of the live instance, #3651, #3666; 6 in `pkg/provisioning`: the same lock taken by `ImportAPI` and `DeleteAPI`, so the Kafka Connect REST adapter and the API exclude each other, #2992, and the snapshots `Export` and the position-drop check read, #3651, #3666; 3 in `pkg/connector`, 2 in `pkg/processor` and 2 in `pkg/pipeline` for the instance data lock `Snapshot` and the writers take, #3651, #3666). The marker scan (`make guardmut-scan`, seconds) also runs in the required `test` job, so a marker the tool cannot mutate fails a required check (it did not before: #3606 merged on a red guardmut run, #3625). The workflow fails any added baseline line and any guard removed from `.github/guardmut-guards.txt` without a `guardmut-removed:` line in the PR body. **Not required**: becomes required after a green history |
+| Power-cut run, durable state commits (`tests/durablebench/crash`, #3470) | **live, not required** (`.github/workflows/power-cut.yml`; nightly 05:35 plus `workflow_dispatch`, never on PRs). Runs as root on an ephemeral `ubuntu-latest` runner: an ext4 store on a loop device behind device-mapper, a power cut by switching the dm table to the `error` target plus SIGKILL, teardown of mount, dm and loop devices, `drop_caches`, then the store is reopened from the medium. The stores are opened through `conduit-commons` with its default options (what Conduit opens), and the run fails on any acked position lost. Two controls (the pre-#3470 non-durable badger and SQLite settings) must lose positions; if they do not, the harness is not modelling a power loss and the run fails. What it covers: a commons, badger or sqlite bump or default change that stops a commit being durable on Linux/ext4. What it does not: macOS (`F_FULLFSYNC` has no power-cut test), a physical drive's volatile cache, filesystems other than ext4, Postgres. The `error`-target cut is a model, not a power rail. Nightly workflows are not in branch protection, so a red run is a bug to fix, not a merge block; becomes a candidate for required after a green nightly history |
+| Guard mutation gate, `conduit-connector-postgres` | **live, not required once merged** (`conduit-connector-postgres#452`). The same tool and ratchets for `source/logrepl`, in its own compose project on ports 56170-56171; the guard that needs slot-invalidation mode runs alone, last. The guards added by postgres#447 are marked in a follow-up after it merges. **Not required** |
+| CODEOWNERS for Tier 1 paths | **file live, rule not enforced** (#3259). Enforced only when branch protection turns on "Require review from Code Owners" (DeVaris's decision, see the postmortem) |
+| `go.mod` downgrade guard (#3265), `tier1-review` status (#3266), release fixes gate (#3267), release notes gate (#3269), connector release gate (#3268) | **live, not required once merged**. `tier1-review` **is in `main`'s required contexts** (added 2026-11-27 by DeVaris's decision, after a manual backfill left 0 of 33 open PRs without a verdict). It checks the ritual, not the identity, while one account opens every PR; what it now guarantees is that no PR reaches `main` without a declared tier and, for Tier 1, an approve and a sign-off at its current head. Verdicts count from OWNER, MEMBER or COLLABORATOR comments and from the logins in the workflow's `REVIEWERS` (today `devarispbrown`, the pull-only account fresh review sessions post from, which GitHub lists as CONTRIBUTOR); only `SIGNERS` (`devarismeroxa`) can sign off. Its Tier 1 floor comes from the CODEOWNERS paths a PR touches, except for dependency manifests: a `go.mod`/`go.sum` change is Tier 1 only when it moves a module listed in `.github/tier1-modules.txt`, or changes the `go`, `toolchain` or `module` directive, because every Go bump touches `go.mod` and the file is the wrong granularity (#3389); it fails closed on a manifest diff it cannot read. A Tier 1 success names how independent its verdicts were: when the approve and the sign-off both come from the PR's own author, the status reads `self-certified by author <login>`, because with one account there is no independence to claim and a history that claims it anyway is the thing the postmortem warns against (#3389). Self-certification is acceptable for the CI, tooling and config changes the path floor raises to Tier 1; a change on the data path itself wants the review read with fresh context in a separate session before the sign-off, and the stamp is what makes the difference auditable. A nightly backfill job (04:45 UTC, plus `workflow_dispatch` for one PR or all of them) re-decides every open PR with the same script, so no open PR sits with no `tier1-review` status at all and a rebased head gets a fresh verdict without waiting for a comment: 21 of 37 open PRs had no status before it, and an absent status is not a failing one, so requiring the context without the backfill would have blocked those PRs permanently with nothing to act on (#3389). Requiring it blocked the 22 of 33 open PRs that were failing it at the time — 11 with no `Risk tier:` line, 11 Tier 1 awaiting an approve and a sign-off at their head — which is the gate doing its job, not a regression to fix. Removing the context again is a one-call revert on the branch-protection API. Separately (#3400), the status context can be posted by any workflow holding `statuses: write`, so every workflow now declares its token scope and `workflow_permissions_test.go` (in the required `test` job) allowlists the ones that may take `statuses`/`checks: write` — `tier1-review.yml` alone — rejects `write-all`, and fails if `/.github/` leaves the CODEOWNERS Tier 1 block. The repository's `default_workflow_permissions` is `read` and `can_approve_pull_request_reviews` is `false` (set 2026-11-27), which is what makes that allowlist enforcement rather than documentation: a workflow cannot hold `statuses: write` without declaring it. Detection sits in the nightly backfill: `tier1_provenance.sh` checks every `tier1-review` post at a head against the Actions runs of `tier1-review.yml` and turns the job red on a post this gate did not write, reporting apart the case it cannot prove (a run GitHub no longer has, on a verdict that still matches). Prevention is still the GitHub App posting a check run, which no workflow token can forge. A GitHub App's PR (Dependabot, github-actions) cannot write a `Risk tier:` line, so it is read as Tier 3 when it declares nothing, with both floors still applying on top: exempting the declaration does not exempt the tier. The release gates run at tag time inside `release.yml` and exist on a release branch only after backport. The connector release gate is a reusable workflow not yet called by any connector repository |
+| Release notes on `main` match what is published (#3394) | **live now, not required** (`.github/workflows/release-docs-drift.yml` + `.github/scripts/release_docs_drift.py`, added 2026-11-27). Daily at 05:45 plus `workflow_dispatch`. The tag-time notes gate checks the TAGGED tree, so it cannot see `main` diverging afterwards, and it did twice: v0.22.0's finalise commit was tagged and never landed, so `main` called a shipped release "draft, not yet released" for two days, and the v0.20.6 and v0.20.7 notes were written on `release/v0.20.x` and never landed at all. **It fails when a published release's notes on this branch are still marked draft, or when notes that exist at the tag are missing here.** It asks about the second only for releases whose notes exist at their own tag, so the 29 releases predating the hand-written-notes convention are not reported — a check that reports 29 problems on its first run is one nobody reads by its third. Not in branch protection: the `test` job's shallow checkout has no tags and the question needs the published release list, so a red run here is a bug to fix, not a merge block |
+| Kafka connector pin (#3564) | **live now, release gate, not required on PRs** (`.github/scripts/kafka_pin_gate.py` + `.github/kafka-mirror-min-version.txt` + `make release-check`, added 2026-12-03). Fails a release tag whose compiled `conduit-connector-kafka` (read from `go list -m -json`, not the `require` text) is below the floor (v0.19.0, the first release whose source carries both refusals; v0.18.1 shipped without them and is below it), resolves to a `replace`, or whose source does not wire in `KAFKA_TOPIC_CONFIG_UNREADABLE` and `KAFKA_MIRROR_RECOVERY_UNBOUNDED` (the two fail-closed mirror refusals; the code check is defence in depth). A local-path replace is accepted only with the loudly named `--i-accept-an-unverified-kafka-connector REASON`. Fails closed on anything it cannot read. It is red on `main` today on purpose: `main` pins v0.18.0, which lacks both; it goes green when the pin moves to kafka v0.20.0 (v0.19.0 if kafka#361 slips). Not a PR check, because it would block every PR until the bump; it runs at tag time and in the release checklist |
+| Kafka mirror first-release table (#3680) | **live now, release gate, not required on PRs** (`.github/scripts/kafka_mirror_release_gate.py`, run by `make release-check` and in `release.yml`'s `release-check` job next to the pin gate). The migration report names the first Conduit release that bundles the Kafka connector a mirror file pins, from `kafkaMirrorFirstRelease` in `pkg/kcmigrate/emit/finish.go`, and says no published release bundles a version without an entry. Fails a release tag when the table has no entry for the connector version the tag compiles (read from `go list -m -json`), or when the entry names a release after the tag (a bump backported to a patch, or a wrong entry). `-rc.N` suffixes are ignored. A tag whose `finish.go` has no table passes with a notice (it states no minimum). Fails closed on a table that is not a plain map of string literals, a replace of the module, or an unparsable tag or version. Dry-run 2026-12-06: passes on the v0.22.2 tree (no table), passes on `main` as `v0.23.0` and `v0.24.0`, fails on `main` as a simulated `v0.22.3`. The go.mod unit test (`TestKafkaMirrorFirstRelease_CoversTheGoModPin`) still catches a missing entry on a PR; this gate catches the entry that is wrong for the tag. Not a PR check; the script tests run in the `release-check` job |
 | Upgrade/downgrade tests gating releases | by Phase 2 |
 | 24h soak gating every release | by Phase 2 |
 
@@ -251,6 +312,11 @@ peer review at the first co-maintainer; at that point admin-merge goes back to
 exceptional-only. Community (non-maintainer) PRs still require the normal review — the
 admin-merge path is for maintainer-authored work that has cleared the bar above.
 
+**Release branches.** PRs to `release/vX.Y.x` follow the same rules: same required checks (strict), same review tier
+as the original change, same `--admin` conditions. A backport is a `git cherry-pick -x` of a commit already on `main`
+(fix on `main` first, unless release-only), labelled with the original PR; see `docs/releases.md`, "Release branches".
+The release quiet window is measured on the release branch, not on `main`.
+
 ## Working style (how DeVaris operates)
 
 - Direct, critical feedback. If a design is weak, say so and propose the alternative — don't
@@ -268,9 +334,12 @@ admin-merge path is for maintainer-authored work that has cleared the bar above.
       failure-mode analysis)
 - [ ] Compiles, lints clean, race detector clean; all _currently-live_ tier-required suites pass
 - [ ] Every bug fix includes the test that would have caught it
+- [ ] Data-path guards are marked `// guard:` and the mutation gate kills their removal
+- [ ] Tier 1: existing behaviour on the touched path reviewed, external-system premises cited, review
+      verdict posted on the PR at the head SHA
 - [ ] Godoc on new exported symbols; invariant comments at touched enforcement sites;
       architecture docs updated if behavior changed
-- [ ] Docs updated (README, `conduit.io` source, llms.txt, changelog entry)
+- [ ] Docs updated (README, `conduitdata.io` source, llms.txt, changelog entry)
 - [ ] `--json` output and stable error codes on any new CLI surface
 - [ ] Adversarial self-review findings documented in the PR (AI-authored code)
 - [ ] Roadmap item referenced in the PR
@@ -325,8 +394,16 @@ admin-merge path is for maintainer-authored work that has cleared the bar above.
 
 ### State layer
 
-- Scope check first: dedup, lookup tables, simple windows — nothing else without explicit
-  maintainer sign-off. Checkpoint/recovery tests are mandatory (kill mid-window, verify state).
+- Scope check first against ADR `20261008-state-layer-scope-windows-and-bounded-lateness.md`:
+  dedup with TTL, lookup tables and stream-table joins, keyed upsert/merge, tumbling/sliding/session
+  windows, standard aggregates, bounded-lateness event time, read-only key lookups over API/MCP.
+  Anything on its excluded list needs a superseding ADR, not a design-doc footnote.
+- Prerequisites before state work beyond design: arch-v2 is the default engine, the
+  partition-claims protocol has shipped, replay/backfill verbs exist.
+- State is partition-scoped and committed atomically with the checkpoint (invariant 5); late
+  records follow the configured policy, never silently dropped (invariant 6).
+- Checkpoint/recovery tests are mandatory for every state feature (kill mid-write and mid-window,
+  verify state and positions).
 
 ### Benchmarks
 
@@ -337,13 +414,19 @@ admin-merge path is for maintainer-authored work that has cleared the bar above.
 
 - Never introduce a privileged integration for one broker vendor.
 - Never add license restrictions or enterprise-gated features to open-source repos.
-- Never claim Conduit replaces Flink; use the state-layer + streaming-SQL-partner framing.
+- Never claim Conduit replaces Flink; position it as operational stream processing for
+  integration and AI, with streaming SQL partner engines for heavy SQL and stream-stream joins.
+- Never add global/distributed watermarks, a triggers framework, stream-stream joins, distributed
+  snapshots, or pluggable state backends to the state layer without a superseding ADR.
 - Never introduce a bespoke transformation DSL — transformations are real-language code compiled
-  to WASM.
+  to WASM or run as out-of-process gRPC processors. Established standard query languages (jq,
+  JMESPath, SQL) are allowed as processor parameters, never as a pipeline configuration language.
 - Never change `conduit-connector-protocol` without an explicit versioning discussion.
 - Never publish performance claims without reproducible benchi results.
 - Never mark a connector "supported" without acceptance tests passing in CI.
-- Never start a speculative C#/Ruby/Java-native SDK without documented demand.
+- Never start a speculative SDK for a community-tier language (Ruby, etc.) without documented
+  demand. Official languages are Go, Python, TypeScript, Rust (full tier) and Java, C# (enterprise
+  tier) — see `ROADMAP.md`.
 - Never merge a Tier 1 (data-path) change on automated review alone — human sign-off is
   mandatory.
 - Never trade an ack-correctness, ordering, or crash-safety guarantee for throughput without a
@@ -359,3 +442,11 @@ admin-merge path is for maintainer-authored work that has cleared the bar above.
   Helm chart, or fleet console core — the one-way ratchet is absolute.
 - Never claim a review or test gate was satisfied when the _Process maturity_ table marks it not
   yet live — say what was actually run.
+- Never resolve a data-loss or exposure gap by documenting it, deferring it to a later version, or
+  hiding it behind an opt-in. Fix it, fail closed, or block the release.
+- Never recreate, assume or "continue with a warning" at a point where an external resource is
+  missing, replaced or unverifiable and continuing could skip, duplicate or change records.
+- Never merge a Tier 1 PR that has a `changes-needed` verdict at any head with no later `approve`, or
+  one that has no `approve` and sign-off at its current head.
+- Never take a design premise about an external system from a comment or documentation alone; run it
+  against a real server and cite the result.

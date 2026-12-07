@@ -1,0 +1,12 @@
+{
+    "name": "jdbc_source_mysql_01",
+    "config": {
+        "connector.class": "io.confluent.connect.jdbc.JdbcSourceConnector",
+        "connection.url": "jdbc:mysql://mysql.internal.example:3306/demo",
+        "connection.user": "connect_user",
+        "connection.password": "PLACEHOLDER_SECRET_DB_PASSWORD",
+        "topic.prefix": "mysql-01-",
+        "mode": "bulk",
+        "poll.interval.ms": "3600000"
+    }
+}

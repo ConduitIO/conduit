@@ -1,0 +1,1 @@
+{"offsets":[{"partition":{"server":"dbserver1"},"offset":{"lsn_proc":24000000,"lsn_commit":23999000,"lsn":24000000,"txId":555,"ts_usec":1760000000000000,"messageType":"INSERT"}}]}

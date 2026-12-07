@@ -66,6 +66,7 @@ type MCPFlags struct {
 	TLSCert        string `long:"tls-cert" usage:"TLS certificate file for --http"`
 	TLSKey         string `long:"tls-key" usage:"TLS key file for --http"`
 	APIAddress     string `long:"api-address" usage:"gRPC address of a running Conduit, dialed by the inspect/start/stop tools"`
+	APITokenFile   string `long:"api-token-file" usage:"path to a file containing the bearer token the Conduit at --api-address requires (default: CONDUIT_API_TOKEN_FILE or CONDUIT_API_TOKEN)"`
 }
 
 // MCPCommand implements `conduit mcp`: a long-running server, like `conduit
@@ -129,6 +130,7 @@ func (c *MCPCommand) Flags() []ecdysis.Flag {
 	c.Cfg = conduit.DefaultConfigWithBasePath(currentPath)
 	flags.SetDefault("config.path", c.Cfg.ConduitCfg.Path)
 	flags.SetDefault("db.type", c.Cfg.DB.Type)
+	flags.SetDefault("db.allowUnsyncedCommits", c.Cfg.DB.AllowUnsyncedCommits)
 	flags.SetDefault("db.badger.path", c.Cfg.DB.Badger.Path)
 	flags.SetDefault("db.postgres.connection-string", c.Cfg.DB.Postgres.ConnectionString)
 	flags.SetDefault("db.postgres.table", c.Cfg.DB.Postgres.Table)
@@ -138,6 +140,7 @@ func (c *MCPCommand) Flags() []ecdysis.Flag {
 	flags.SetDefault("log.format", c.Cfg.Log.Format)
 	flags.SetDefault("connectors.path", c.Cfg.Connectors.Path)
 	flags.SetDefault("connectors.max-receive-record-size", c.Cfg.Connectors.MaxReceiveRecordSize)
+	flags.SetDefault("connectors.standalone.env-warning", c.Cfg.Connectors.Standalone.EnvWarning)
 	flags.SetDefault("processors.path", c.Cfg.Processors.Path)
 	flags.SetDefault("pipelines.path", c.Cfg.Pipelines.Path)
 	flags.SetDefault("pipelines.exit-on-degraded", c.Cfg.Pipelines.ExitOnDegraded)
@@ -146,6 +149,8 @@ func (c *MCPCommand) Flags() []ecdysis.Flag {
 	flags.SetDefault("pipelines.error-recovery.backoff-factor", c.Cfg.Pipelines.ErrorRecovery.BackoffFactor)
 	flags.SetDefault("pipelines.error-recovery.max-retries", c.Cfg.Pipelines.ErrorRecovery.MaxRetries)
 	flags.SetDefault("pipelines.error-recovery.max-retries-window", c.Cfg.Pipelines.ErrorRecovery.MaxRetriesWindow)
+	flags.SetDefault("shutdown.timeout", c.Cfg.Shutdown.Timeout)
+	flags.SetDefault("pipelines.error-recovery.max-same-record-retries", c.Cfg.Pipelines.ErrorRecovery.MaxSameRecordRetries)
 	flags.SetDefault("schema-registry.type", c.Cfg.SchemaRegistry.Type)
 	flags.SetDefault("schema-registry.confluent.connection-string", c.Cfg.SchemaRegistry.Confluent.ConnectionString)
 	flags.SetDefault("preview.pipeline-arch-v2", c.Cfg.Preview.PipelineArchV2)
@@ -173,6 +178,7 @@ func (c *MCPCommand) Execute(ctx context.Context) error {
 		AllowMutations: c.flags.AllowMutations,
 		StoreConfig:    c.flags.Config,
 		APIAddress:     c.flags.APIAddress,
+		APITokenFile:   c.flags.APITokenFile,
 	})
 
 	if c.flags.HTTP == "" {

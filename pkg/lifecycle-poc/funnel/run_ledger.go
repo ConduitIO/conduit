@@ -17,10 +17,12 @@ package funnel
 import (
 	"context"
 	"fmt"
+	"sync"
 
 	"github.com/conduitio/conduit-commons/opencdc"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
+	"github.com/conduitio/conduit/pkg/foundation/log"
 )
 
 // splitRun tracks the completion state of one split run: a set of batch
@@ -68,6 +70,15 @@ type splitRun struct {
 	origPos    opencdc.Position
 	origRecord opencdc.Record
 
+	// mu guards every field below. A run's members can be voted from different
+	// goroutines: the destination flusher votes the members that reached the
+	// destination while the worker goroutine votes siblings a processor nacked
+	// or filtered, and splits (Batch.SplitRecord grows total) keep running on
+	// the worker while the flusher credits members. Unsynchronised, the two
+	// could lose a vote (the run's position is then withheld forever) or
+	// release the run twice (a double ack, Invariant 1).
+	mu sync.Mutex
+
 	// total is the number of CURRENTLY LIVE members of the run - i.e. it can
 	// grow: Batch.SplitRecord increments it every time it splits an existing
 	// member further, whether that happens before or after some OTHER member
@@ -109,8 +120,8 @@ type splitRun struct {
 func (r *splitRun) complete() (bool, error) {
 	if r.terminalCount > r.total {
 		return false, cerrors.Errorf(
-			"(bug) splitRun %q: %d terminal members counted for a run of %d - a member was credited twice",
-			r.origPos, r.terminalCount, r.total)
+			"(bug) splitRun at source position (hash %s): %d terminal members counted for a run of %d - a member was credited twice",
+			log.KeyHash(r.origPos), r.terminalCount, r.total)
 	}
 	return r.terminalCount == r.total, nil
 }
@@ -254,18 +265,23 @@ func (r *runAckNacker) vote(ctx context.Context, batch *Batch, isAck bool, taskI
 			continue
 		}
 
+		// Invariant 1 (enforcement site): the released check, the vote and the
+		// release decision are one critical section, so exactly one voter
+		// observes the run complete and releases it. The parent is called
+		// outside the lock.
+		run.mu.Lock()
 		if run.released {
+			run.mu.Unlock()
 			// Should be unreachable: a run's members are never handed to
 			// another Ack/Nack call once the run has already been forwarded
 			// (see the type doc comment's ordering argument). Fail loud
 			// rather than silently double-crediting (or, worse, double-
 			// forwarding) a position already released to the source.
 			return cerrors.Errorf(
-				"(bug) runAckNacker: split run at source position %q voted on again after already being released",
-				run.origPos,
+				"(bug) runAckNacker: split run at source position (hash %s) voted on again after already being released",
+				log.KeyHash(run.origPos),
 			)
 		}
-
 		run.terminalCount += j - i
 		if !isAck && !run.nacked {
 			run.nacked = true
@@ -274,16 +290,28 @@ func (r *runAckNacker) vote(ctx context.Context, batch *Batch, isAck bool, taskI
 		}
 
 		done, err := run.complete()
+		var releaseBatch *Batch
+		var releaseNack bool
+		var releaseTaskID string
+		if err == nil && done {
+			run.released = true
+			releaseNack, releaseTaskID = run.nacked, run.nackTaskID
+			if releaseNack {
+				releaseBatch = run.nackBatch()
+			} else {
+				releaseBatch = run.ackBatch()
+			}
+		}
+		run.mu.Unlock()
 		if err != nil {
 			return err
 		}
-		if done {
-			run.released = true
-			if run.nacked {
-				if err := r.parent.Nack(ctx, run.nackBatch(), run.nackTaskID); err != nil {
+		if releaseBatch != nil {
+			if releaseNack {
+				if err := r.parent.Nack(ctx, releaseBatch, releaseTaskID); err != nil {
 					return err
 				}
-			} else if err := r.parent.Ack(ctx, run.ackBatch()); err != nil {
+			} else if err := r.parent.Ack(ctx, releaseBatch); err != nil {
 				return err
 			}
 		}
@@ -343,21 +371,31 @@ func validateRunsWholeBeforeFanOut(b *Batch) error {
 		return nil
 	}
 
-	present := make(map[*splitRun]int, len(b.runs))
+	// present is allocated only once a run is found: NewBatch gives every
+	// batch an all-nil runs slice, so an eager map here was an allocation on
+	// every fan-out pass for the common no-split case (#2910). Ranging over a
+	// nil map below is a no-op.
+	var present map[*splitRun]int
 	for _, r := range b.runs {
 		if r != nil {
+			if present == nil {
+				present = make(map[*splitRun]int)
+			}
 			present[r]++
 		}
 	}
 
 	for run, n := range present {
-		if n >= run.total {
+		run.mu.Lock()
+		total := run.total
+		run.mu.Unlock()
+		if n >= total {
 			continue
 		}
 		ce := conduiterr.New(CodeSplitRunStraddlesFanOut, fmt.Sprintf(
 			"cannot fan out a batch holding only %d of the %d records that record %q was split into: "+
 				"the split run is cut across the fan-out boundary",
-			n, run.total, run.origPos,
+			n, total, run.origPos,
 		))
 		ce.Suggestion = "this happens when a processor BEFORE the fan-out splits a record and a later " +
 			"pre-fan-out processor resolves only part of that split (for example returning fewer records " +

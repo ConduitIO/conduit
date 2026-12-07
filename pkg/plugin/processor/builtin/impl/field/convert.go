@@ -27,6 +27,7 @@ import (
 	sdk "github.com/conduitio/conduit-processor-sdk"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/log"
+	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/internal/errsafe"
 )
 
 type ConvertProcessor struct {
@@ -89,7 +90,7 @@ func (p *ConvertProcessor) Process(_ context.Context, records []opencdc.Record) 
 		if err != nil {
 			return append(out, sdk.ErrorRecord{Error: err})
 		}
-		newVal, err := p.stringToType(p.toString(ref.Get()), p.config.Type)
+		newVal, err := stringToType(p.toString(ref.Get()), p.config.Type)
 		if err != nil {
 			return append(out, sdk.ErrorRecord{Error: err})
 		}
@@ -102,16 +103,19 @@ func (p *ConvertProcessor) Process(_ context.Context, records []opencdc.Record) 
 	return out
 }
 
-func (p *ConvertProcessor) stringToType(value, typ string) (any, error) {
+// stringToType converts value to typ (string, int, float, bool or time). It
+// is shared by field.convert and the `type` parameter of field.set, so the two
+// convert the same way. Errors never quote value.
+func stringToType(value, typ string) (any, error) {
 	switch typ {
 	case "string":
 		return value, nil
 	case "int":
-		return strconv.Atoi(value)
+		return errsafeResult(strconv.Atoi(value))
 	case "float":
-		return strconv.ParseFloat(value, 64)
+		return errsafeResult(strconv.ParseFloat(value, 64))
 	case "bool":
-		return strconv.ParseBool(value)
+		return errsafeResult(strconv.ParseBool(value))
 	case "time":
 		// see if it's a number
 		unixnano, err := strconv.Atoi(value)
@@ -120,7 +124,7 @@ func (p *ConvertProcessor) stringToType(value, typ string) (any, error) {
 			return time.Unix(0, int64(unixnano)).UTC(), nil
 		}
 		// try to parse it as a time string
-		return time.Parse(time.RFC3339Nano, value)
+		return errsafeResult(time.Parse(time.RFC3339Nano, value))
 	default:
 		return nil, cerrors.Errorf("undefined type %q", typ)
 	}
@@ -151,4 +155,10 @@ func (p *ConvertProcessor) boolToStringNumber(b bool) string {
 		return "1"
 	}
 	return "0"
+}
+
+// errsafeResult passes a parse result through, replacing an error that quotes
+// the parsed value by one that does not.
+func errsafeResult[T any](v T, err error) (any, error) {
+	return v, errsafe.Sanitize(err)
 }

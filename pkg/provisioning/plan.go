@@ -46,9 +46,11 @@ import (
 	"encoding/hex"
 	"fmt"
 	"sort"
+	"time"
 
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
+	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/lifecycle"
 	"github.com/conduitio/conduit/pkg/pipeline"
 	"github.com/conduitio/conduit/pkg/provisioning/config"
@@ -112,6 +114,18 @@ type Change struct {
 	// "provisioning.connector.update"), namespaced the same way
 	// conduiterr.Code reasons are, for consistent agent/UI consumption.
 	Code string `json:"code"`
+	// DropsPosition reports that applying this change deletes the stored
+	// position of a source connector: a delete of a source connector that has
+	// one, whether the connector is removed, renamed (the old id is deleted
+	// and a new one created) or recreated because an immutable field changed.
+	// The new connector starts with no position, so it re-reads (duplicates)
+	// or, for a source that starts at the end without one, skips records
+	// (invariants 2 and 3). Plan sets it and changes Code to
+	// CodeConnectorDropsPosition; ApplyPlan and ApplyPlanLive refuse the plan
+	// unless the caller passes WithPositionReset. Additive field: a consumer
+	// that predates it cannot tell, which is why the API carries
+	// Diff.position_accounting.
+	DropsPosition bool `json:"dropsPosition"`
 }
 
 // liveSwappable reports whether this Change can be applied to a running pipeline
@@ -210,6 +224,18 @@ type Diff struct {
 // already matches the current state (an idempotent re-apply).
 func (d Diff) Empty() bool { return len(d.Changes) == 0 }
 
+// PositionDrops returns the changes that delete a stored source position, in
+// plan order. Empty means the plan keeps every position.
+func (d Diff) PositionDrops() []Change {
+	var out []Change
+	for _, c := range d.Changes {
+		if c.DropsPosition {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
 // LiveEligible reports whether this whole diff can be applied to a running
 // pipeline in place — without a stop/restart — because it is non-empty and
 // *every* change in it is LiveSwappable. It is all-or-nothing on purpose: a diff
@@ -282,6 +308,11 @@ func (s *Service) Plan(ctx context.Context, desired config.Pipeline) (Diff, erro
 		return Diff{}, cerrors.Errorf("could not export current state of pipeline %v, this could mean the Conduit state is corrupted: %w", desired.ID, err)
 	}
 
+	// A pipeline deployed by v0.17 to v0.22 stores doubled ids; plan against
+	// the stored ids so an unchanged file does not delete the connector and
+	// its position. The hash below covers the aligned config.
+	desired = alignLegacyIDs(oldConfig, desired)
+
 	actions := s.newActionsBuilder().Build(oldConfig, desired)
 
 	changes := make([]Change, 0, len(actions))
@@ -313,9 +344,41 @@ func (s *Service) Plan(ctx context.Context, desired config.Pipeline) (Diff, erro
 		changes[i].LiveSwappable = changes[i].liveSwappable()
 	}
 
+	s.markPositionDrops(ctx, oldConfig, changes)
+
 	d := Diff{PipelineID: desired.ID, Changes: changes}
 	d.Hash = d.computeHash(desired)
 	return d, nil
+}
+
+// planForApply recomputes the plan for desired and refuses it, returning the
+// fresh plan with the error in both cases, when the presented hash does not
+// match it (CodePlanStale) or when it deletes a stored source position and opts
+// do not allow that (CodePositionResetRefused). ApplyPlan and ApplyPlanLive
+// share it so the two apply paths cannot drift on either refusal.
+func (s *Service) planForApply(ctx context.Context, desired config.Pipeline, hash string, opts []ApplyOption) (Diff, error) {
+	fresh, err := s.Plan(ctx, desired)
+	if err != nil {
+		return Diff{}, err
+	}
+
+	if fresh.Hash != hash {
+		ce := conduiterr.New(CodePlanStale, fmt.Sprintf(
+			"plan for pipeline %q is stale: the presented hash %q does not match the current plan hash %q; "+
+				"the config file or the live pipeline state changed since the plan was computed", desired.ID, hash, fresh.Hash,
+		))
+		ce.Suggestion = "re-run 'conduit pipelines deploy' to compute a fresh plan, review it, then apply its hash"
+		return fresh, ce
+	}
+
+	// Invariant 2: a plan that deletes a stored source position is refused
+	// unless the caller said it is intended. The hash binds the caller to this
+	// exact plan, so what is allowed is what was shown.
+	// guard: position-reset-refused tests=TestApplyPlan_RefusesPositionDrop|TestApplyPlanLive_RefusesPositionDrop
+	if err := fresh.CheckPositionReset(opts...); err != nil {
+		return fresh, err
+	}
+	return fresh, nil
 }
 
 // ApplyPlan recomputes Plan(ctx, desired) and refuses to run unless hash
@@ -336,29 +399,27 @@ func (s *Service) Plan(ctx context.Context, desired config.Pipeline) (Diff, erro
 // (a)); an operator must stop the pipeline first. The check is skipped when
 // there is nothing to do (Diff.Empty()) so a no-op re-apply against a
 // running pipeline stays idempotent instead of being needlessly refused.
-func (s *Service) ApplyPlan(ctx context.Context, desired config.Pipeline, hash string) (Diff, error) {
+func (s *Service) ApplyPlan(ctx context.Context, desired config.Pipeline, hash string, opts ...ApplyOption) (Diff, error) {
 	// Tier-1 hard gate: serialize every ApplyPlan/ApplyPlanLive call for this
 	// pipeline ID — see lock.go's doc and pipelineLocks.
 	unlock := s.pipelineLocks.Lock(desired.ID)
 	defer unlock()
 
-	fresh, err := s.Plan(ctx, desired)
-	if err != nil {
-		return Diff{}, err
-	}
+	// Use the stored ids for a pipeline an older client deployed (legacy_ids.go).
+	desired = s.alignedToStored(ctx, desired)
 
-	if fresh.Hash != hash {
-		ce := conduiterr.New(CodePlanStale, fmt.Sprintf(
-			"plan for pipeline %q is stale: the presented hash %q does not match the current plan hash %q; "+
-				"the config file or the live pipeline state changed since the plan was computed", desired.ID, hash, fresh.Hash))
-		ce.Suggestion = "re-run 'conduit pipelines deploy' to compute a fresh plan, review it, then apply its hash"
-		return fresh, ce
+	fresh, err := s.planForApply(ctx, desired, hash, opts)
+	if err != nil {
+		return fresh, err
 	}
 
 	if fresh.Empty() {
 		// Idempotent: desired already matches current state. No actions to
 		// run, so the running-pipeline guard below is also skipped — there
-		// is nothing that could mutate a live pipeline here.
+		// is nothing that could mutate a live pipeline here. Applying a plan
+		// is how an operator claims a pipeline whose origin Init could not
+		// prove (CodePipelineOriginUnknown), so record it.
+		s.recordApplyOrigin(ctx, desired.ID)
 		return fresh, nil
 	}
 
@@ -368,7 +429,8 @@ func (s *Service) ApplyPlan(ctx context.Context, desired config.Pipeline, hash s
 	}
 	if running {
 		ce := conduiterr.New(CodePipelineRunning, fmt.Sprintf(
-			"pipeline %q is running; apply refuses to mutate a live pipeline", desired.ID))
+			"pipeline %q is running; apply refuses to mutate a live pipeline", desired.ID,
+		))
 		ce.Suggestion = fmt.Sprintf("stop the pipeline first (conduit pipelines stop %s), then re-run apply", desired.ID)
 		return fresh, ce
 	}
@@ -377,6 +439,13 @@ func (s *Service) ApplyPlan(ctx context.Context, desired config.Pipeline, hash s
 		return fresh, err
 	}
 	return fresh, nil
+}
+
+// startConfigPreflighter is implemented by lifecycle services that refuse some
+// configs at Start (pkg/lifecycle-poc). ApplyPlanLive consults it before it
+// stops a running pipeline.
+type startConfigPreflighter interface {
+	PreflightPipelineConfig(cfg config.Pipeline) error
 }
 
 // transactionalImport wraps importPipeline in a single DB transaction, exactly
@@ -392,20 +461,50 @@ func (s *Service) ApplyPlan(ctx context.Context, desired config.Pipeline, hash s
 // crash-safety — see docs/design-documents/20260708-live-server-deploy-apply.md,
 // "Review outcome & required rework", blocker 2 (landed as #2595).
 func (s *Service) transactionalImport(ctx context.Context, desired config.Pipeline) error {
+	return s.transactionalImportAs(ctx, desired, pipeline.ProvisionTypeConfig)
+}
+
+// transactionalImportAs is transactionalImport tagging a newly created
+// pipeline with provisionedBy.
+func (s *Service) transactionalImportAs(ctx context.Context, desired config.Pipeline, provisionedBy pipeline.ProvisionType, opts ...importOption) error {
 	txn, importCtx, err := s.db.NewTransaction(ctx, true)
 	if err != nil {
 		return cerrors.Errorf("could not create db transaction: %w", err)
 	}
 	defer txn.Discard()
 
-	if err := s.importPipeline(importCtx, desired, pipeline.ProvisionTypeConfig); err != nil {
+	if err := s.importPipeline(importCtx, desired, provisionedBy, opts...); err != nil {
 		return err
 	}
+
+	// Record in the same transaction that a deploy owns this pipeline, so Init
+	// never mistakes it for a pipeline whose file was removed (origin.go).
+	// Best effort: without the record the pipeline is kept but not resumed
+	// after a restart (fail closed), which is safe and says how to fix it.
+	s.recordApplyOrigin(importCtx, desired.ID)
 
 	if err := txn.Commit(); err != nil {
 		return cerrors.Errorf("could not commit db transaction: %w", err)
 	}
 	return nil
+}
+
+// recordApplyOrigin records, if the pipeline exists, who owns it after an
+// apply: a deploy (the default), or the pipelines directory when the apply was
+// made on behalf of a file there (WithFileOrigin, the `--dev` watcher).
+func (s *Service) recordApplyOrigin(ctx context.Context, id string) {
+	pl, err := s.pipelineService.Get(ctx, id)
+	if err == nil {
+		if IsFileOrigin(ctx) {
+			err = s.markFileProvisioned(ctx, id, pl)
+		} else {
+			err = s.markDeployed(ctx, id, pl)
+		}
+	}
+	if err != nil && !cerrors.Is(err, pipeline.ErrInstanceNotFound) {
+		s.logger.Warn(ctx).Err(err).Str(log.PipelineIDField, id).
+			Msg("could not record who created the pipeline; after a restart it is kept but not started until it is applied again")
+	}
 }
 
 // ApplyPlanLive is ApplyPlan's Tier-1 live-server counterpart (design doc §2,
@@ -473,7 +572,7 @@ func (s *Service) transactionalImport(ctx context.Context, desired config.Pipeli
 // design work, risks silently under-draining a change that looks in-place but
 // isn't (see the design doc's Item 6 rework, which made the same conservative
 // call for the operator-authorization gate).
-func (s *Service) ApplyPlanLive(ctx context.Context, desired config.Pipeline, hash string, allowRestartOnRunning bool) (Diff, error) {
+func (s *Service) ApplyPlanLive(ctx context.Context, desired config.Pipeline, hash string, allowRestartOnRunning bool, opts ...ApplyOption) (Diff, error) {
 	// Tier-1 hard gate: serialize every ApplyPlan/ApplyPlanLive call for this
 	// pipeline ID for the method's *entire* body — see lock.go's doc. Holding
 	// this lock across the running-check(s), the authorization gate, and the
@@ -484,22 +583,20 @@ func (s *Service) ApplyPlanLive(ctx context.Context, desired config.Pipeline, ha
 	unlock := s.pipelineLocks.Lock(desired.ID)
 	defer unlock()
 
-	fresh, err := s.Plan(ctx, desired)
-	if err != nil {
-		return Diff{}, err
-	}
+	// Use the stored ids for a pipeline an older client deployed (legacy_ids.go).
+	desired = s.alignedToStored(ctx, desired)
 
-	if fresh.Hash != hash {
-		ce := conduiterr.New(CodePlanStale, fmt.Sprintf(
-			"plan for pipeline %q is stale: the presented hash %q does not match the current plan hash %q; "+
-				"the config file or the live pipeline state changed since the plan was computed", desired.ID, hash, fresh.Hash))
-		ce.Suggestion = "re-run 'conduit pipelines deploy' to compute a fresh plan, review it, then apply its hash"
-		return fresh, ce
+	fresh, err := s.planForApply(ctx, desired, hash, opts)
+	if err != nil {
+		return fresh, err
 	}
 
 	if fresh.Empty() {
 		// Idempotent: desired already matches current state. Nothing to apply,
 		// so there is nothing that could disrupt a live pipeline here either.
+		// Applying is how an operator claims a pipeline whose origin Init
+		// could not prove (CodePipelineOriginUnknown), so record it.
+		s.recordApplyOrigin(ctx, desired.ID)
 		return fresh, nil
 	}
 
@@ -527,6 +624,24 @@ func (s *Service) ApplyPlanLive(ctx context.Context, desired config.Pipeline, ha
 		}
 	}
 
+	// #2961: the isRunning checks above read the pipeline's status, which
+	// lags the run, and an external Start can still land between them and the
+	// import. For a pipeline with no run, mark it as being mutated, which
+	// refuses a Start until the import has committed. A refusal means a run
+	// exists after all, so fall through to the running branch. Held for the
+	// import only: never across StopAndWait or the final Start.
+	if !running {
+		if unlockMark, ok := s.lifecycleService.TryLockForMutation(desired.ID); ok {
+			defer unlockMark()
+			if err := s.transactionalImport(ctx, desired); err != nil {
+				return fresh, err
+			}
+			fresh.AppliedMode = ApplyModeProvisioned
+			return fresh, nil
+		}
+		running = true
+	}
+
 	// Gate every non-empty apply to a running pipeline behind operator
 	// authorization — not just EffectRestart changes. In Wave-of-#2588,
 	// applying ANY change to a running pipeline goes through the full
@@ -540,20 +655,22 @@ func (s *Service) ApplyPlanLive(ctx context.Context, desired config.Pipeline, ha
 	if running && !allowRestartOnRunning {
 		ce := conduiterr.New(CodeLiveApplyUnauthorized, fmt.Sprintf(
 			"pipeline %q is running; applying any change to it restarts it (a graceful, no-loss drain-and-restart), "+
-				"which requires operator authorization", desired.ID))
+				"which requires operator authorization", desired.ID,
+		))
 		ce.Suggestion = "have an operator restart the Conduit server with --api.allow-live-restart-apply (or the " +
 			"equivalent config/env setting) to authorize live applies, or stop the pipeline first and apply while " +
 			"it's stopped"
 		return fresh, ce
 	}
 
-	if !running {
-		// Nothing live to disrupt — identical to ApplyPlan's tail.
-		if err := s.transactionalImport(ctx, desired); err != nil {
-			return fresh, err
-		}
-		fresh.AppliedMode = ApplyModeProvisioned
-		return fresh, nil
+	// Refuse a desired config the lifecycle service would refuse at Start, while
+	// the pipeline is still running and nothing is committed. Without this, the
+	// StopAndWait -> import -> Start sequence below would stop a healthy
+	// pipeline, commit the config, and only then be refused at Start, leaving the
+	// pipeline stopped (#2979: arch-v2 and destination sdk.batch.size). Optional
+	// interface: only the arch-v2 service has start-time config restrictions.
+	if err := s.preflightStart(desired); err != nil {
+		return fresh, err
 	}
 
 	// Live-eligible diff on a running pipeline: apply in place (swap the changed
@@ -564,12 +681,9 @@ func (s *Service) ApplyPlanLive(ctx context.Context, desired config.Pipeline, ha
 	// swapped live (e.g. it is parallelized): the config is already committed, so
 	// we fall through to the restart path below, which rebuilds every node from
 	// it, applying the whole diff uniformly.
+	configCommitted := false // the in-place step saved the new config
 	if fresh.LiveEligible() {
-		oldConfig, err := s.Export(ctx, desired.ID)
-		if err != nil {
-			return fresh, cerrors.Errorf("could not export current config of pipeline %q for in-place apply: %w", desired.ID, err)
-		}
-		swappedAll, err := s.applyInPlace(ctx, desired, oldConfig, fresh)
+		swappedAll, err := s.tryApplyInPlace(ctx, desired, fresh)
 		if err != nil {
 			return fresh, err
 		}
@@ -577,6 +691,7 @@ func (s *Service) ApplyPlanLive(ctx context.Context, desired config.Pipeline, ha
 			fresh.AppliedMode = ApplyModeInPlace
 			return fresh, nil
 		}
+		configCommitted = true
 		// Fall through to the restart path: the config is committed, so
 		// StopAndWait -> (idempotent) import -> Start rebuilds from it. The
 		// reported mode is restart, not in_place — this is exactly the fallback
@@ -593,11 +708,22 @@ func (s *Service) ApplyPlanLive(ctx context.Context, desired config.Pipeline, ha
 	// this method now holds the pipeline's lock for its entire body, so a
 	// second ApplyPlanLive/ApplyPlan call for the same ID cannot interleave.
 	// A raw lifecycleService.Start call from outside provisioning entirely
-	// (bypassing this package) is a separate, pre-existing surface this lock
-	// does not reach — unchanged from PR1, and out of scope here.
+	// (bypassing this package) is not excluded by this lock; the mutation
+	// mark taken below, around the import, is what refuses it (#2961).
 	if err := s.lifecycleService.StopAndWait(ctx, desired.ID); err != nil {
 		return fresh, cerrors.Errorf("could not stop pipeline %q to apply live changes: %w", desired.ID, err)
 	}
+
+	// #2961: StopAndWait returned, but an external Start may have run since.
+	// Mark the pipeline so none can until the import has committed. A refusal
+	// means a run was admitted in that gap. This step changed nothing, but on
+	// the live-eligible fallback the in-place step already saved the new
+	// config, so the message must not say nothing was changed.
+	unlockMark, ok := s.lifecycleService.TryLockForMutation(desired.ID)
+	if !ok {
+		return fresh, runAdmittedErr(desired.ID, configCommitted)
+	}
+	defer unlockMark() // idempotent; also released explicitly below, before Start
 
 	if err := s.transactionalImport(ctx, desired); err != nil {
 		// The pipeline is already stopped (StopAndWait above) and the
@@ -607,7 +733,10 @@ func (s *Service) ApplyPlanLive(ctx context.Context, desired config.Pipeline, ha
 		return fresh, err
 	}
 
-	if err := s.lifecycleService.Start(ctx, desired.ID); err != nil {
+	// Release before Start: Start is refused while the mark is held.
+	unlockMark()
+	err = s.startAfterApply(ctx, desired.ID)
+	if err != nil {
 		// The new config is already durably committed; only the restart
 		// failed. Leave the pipeline stopped with the valid new config and
 		// surface the error so an operator/agent can retry Start once the
@@ -696,6 +825,79 @@ func (s *Service) rollbackInPlace(ctx context.Context, pipelineID string, oldCon
 		}
 	}
 }
+
+// startAfterApply is the Start that ends ApplyPlanLive's restart path. Start
+// is refused with pipeline.config_changing while an orchestrator write holds
+// the pipeline's mutation mark (#2961). The orchestrator refuses to change a
+// pipeline provisioned by config before it takes the mark, so a write that
+// can hold it against this pipeline is unexpected; the config is already
+// committed, so retrying briefly is cheaper and safer than leaving the
+// pipeline stopped. Any other error, and a mark that outlasts the retries, is
+// returned as before.
+func (s *Service) startAfterApply(ctx context.Context, id string) error {
+	var err error
+	for attempt := 0; attempt < startAfterApplyAttempts; attempt++ {
+		err = s.lifecycleService.Start(ctx, id)
+		if cerrors.Is(err, pipeline.ErrPipelineRunning) {
+			// An external Start landed between the release of the mark and
+			// this Start. The mark refused every Start until the import
+			// committed, so that run was built from the new config: success.
+			s.logger.Info(ctx).Str("pipeline_id", id).
+				Msg("pipeline was started by another caller after the apply committed; it runs on the new config")
+			return nil
+		}
+		if !cerrors.Is(err, pipeline.ErrPipelineConfigChanging) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(startAfterApplyDelay):
+		}
+	}
+	return err
+}
+
+// preflightStart refuses a desired config the lifecycle service would refuse
+// at Start, if it has such restrictions (see startConfigPreflighter).
+func (s *Service) preflightStart(desired config.Pipeline) error {
+	if pf, ok := s.lifecycleService.(startConfigPreflighter); ok {
+		return pf.PreflightPipelineConfig(desired)
+	}
+	return nil
+}
+
+// tryApplyInPlace exports the current config and applies the diff to the
+// running pipeline in place. swappedAll is false, with a nil error, when a
+// processor cannot be swapped live: the config is then already committed.
+func (s *Service) tryApplyInPlace(ctx context.Context, desired config.Pipeline, fresh Diff) (swappedAll bool, err error) {
+	oldConfig, err := s.Export(ctx, desired.ID)
+	if err != nil {
+		return false, cerrors.Errorf("could not export current config of pipeline %q for in-place apply: %w", desired.ID, err)
+	}
+	return s.applyInPlace(ctx, desired, oldConfig, fresh)
+}
+
+// runAdmittedErr is returned when a run was admitted between StopAndWait and
+// the mutation mark. committed is true on the live-eligible fallback, where
+// the in-place step had already saved the new config.
+func runAdmittedErr(id string, committed bool) error {
+	state := "nothing was changed"
+	if committed {
+		state = "the new config was already saved by the in-place step and no further changes were made; " +
+			"the pipeline is running with the new config saved but its nodes not rebuilt from it"
+	}
+	ce := conduiterr.Wrap(pipeline.CodePipelineRunning, fmt.Sprintf(
+		"pipeline %q was started again while its apply was draining it; %s", id, state,
+	), pipeline.ErrPipelineRunning)
+	ce.Suggestion = "retry the apply; it will stop the pipeline again and rebuild it from the saved config"
+	return ce
+}
+
+const (
+	startAfterApplyAttempts = 5
+	startAfterApplyDelay    = 100 * time.Millisecond
+)
 
 // isRunning reports whether the pipeline identified by id currently has
 // live, in-process work per isRunningStatus. A not-yet-existing pipeline
@@ -788,7 +990,7 @@ func diffPipelineFields(oldCfg, newCfg config.Pipeline) []string {
 	if !equalProcessorIDs(oldCfg.Processors, newCfg.Processors) {
 		paths = append(paths, configPathProcessors)
 	}
-	if !cmp.Equal(oldCfg.DLQ, newCfg.DLQ) {
+	if !cmp.Equal(oldCfg.DLQ, newCfg.DLQ, equateEmpty) {
 		paths = append(paths, configPathDLQ)
 	}
 	return paths

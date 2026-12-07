@@ -1,0 +1,3 @@
+label,tool,rows_before,rows_after,rows_delta,ts_before_ms,ts_after_ms,src_before,src_after
+warmup-conduit-kafka,conduit-kafka,2208427,10825837,8617410,1796082125767,1796082187881,3018000,13942000
+r1-conduit-kafka,conduit-kafka,2275735,10838038,8562303,1796082243426,1796082305629,3013000,13966000

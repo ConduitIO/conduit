@@ -48,14 +48,32 @@ const (
 
 // New constructs the wazero runtime used to compile and run standalone WASM
 // processors. It is a variable so test binaries can swap the engine via
-// ConfigureForTests; production always leaves it at wazero.NewRuntime.
+// ConfigureForTests; production always leaves it at the default below.
 //
 // wazero.NewRuntime selects the engine automatically: the wazevo optimizing
 // compiler where the host architecture supports it (amd64/arm64 on mainstream
 // OSes) and the interpreter everywhere else. So "production uses the compiler"
 // is a per-host statement, not a universal one — Conduit's linux/386 build, for
 // instance, already runs the interpreter in production.
-var New = wazero.NewRuntime
+//
+// closeOnContextDone selects wazero's WithCloseOnContextDone: the runtime then
+// checks the context passed to a guest call and closes the module when it is
+// done, which is the only way to stop a guest spinning on the CPU (closing a
+// running module from another goroutine does not stop it, and trips the race
+// detector inside wazero). It is NOT free: wazero compiles a check into every
+// loop header of the guest (wazero v1.12.0 internal/engine/wazevo/frontend/
+// lower.go, `if c.ensureTermination`), so the cost grows with the guest's own
+// work, not with the number of calls: batching does not amortize it. On the
+// compiler engine the chaos test processor is about 4 to 5x slower per Process
+// call at 10, 100 and 1000 records (BenchmarkWASMProcessor_Process; the
+// interpreter +1% in #2996). wazero v1.12.0 has no cheaper interrupt (no fuel or epoch mechanism).
+// The live record path used to leave it off (#2981, #2996). Since #2998 it is on:
+// a Process timeout that cannot stop a guest in a CPU loop leaks a core and a
+// goroutine per restart (#3001), which this tree treats as worse than slower
+// guest code (docs/design-documents/20261202-wasm-process-timeout.md).
+var New = func(ctx context.Context, closeOnContextDone bool) wazero.Runtime {
+	return wazero.NewRuntimeWithConfig(ctx, wazero.NewRuntimeConfig().WithCloseOnContextDone(closeOnContextDone))
+}
 
 // ConfigureForTests picks the wazero engine for the calling TEST binary. By
 // default it swaps in wazero's INTERPRETER; setting CONDUIT_TEST_WASM_ENGINE=compiler
@@ -96,7 +114,7 @@ func ConfigureForTests() {
 	if os.Getenv(EngineEnvVar) == EngineCompiler {
 		return
 	}
-	New = func(ctx context.Context) wazero.Runtime {
-		return wazero.NewRuntimeWithConfig(ctx, wazero.NewRuntimeConfigInterpreter())
+	New = func(ctx context.Context, closeOnContextDone bool) wazero.Runtime {
+		return wazero.NewRuntimeWithConfig(ctx, wazero.NewRuntimeConfigInterpreter().WithCloseOnContextDone(closeOnContextDone))
 	}
 }

@@ -155,6 +155,7 @@ func TestServiceLifecycle_ConcurrentStops_ExpiredStopKeepsOthersRequest(t *testi
 				testConnectorPluginService{source.Plugin: sourceDispenser, destination.Plugin: destDispenser, dlq.Plugin: dlqDispenser},
 				rec, false,
 			)
+			ls.syncDestinationTasks = true // the write must hold the processing lock; see Service.syncDestinationTasks
 			is.NoErr(ls.Start(ctx, pl.ID))
 			waitFor := func(ch <-chan struct{}, what string) {
 				t.Helper()
@@ -282,6 +283,7 @@ func newInFlightRun(t *testing.T, configure func(ls *Service)) *inFlightRun {
 		testConnectorPluginService{source.Plugin: sourceDispenser, destination.Plugin: destDispenser, dlq.Plugin: dlqDispenser},
 		r.rec, false,
 	)
+	r.ls.syncDestinationTasks = true // the write must hold the processing lock; see Service.syncDestinationTasks
 	if configure != nil {
 		configure(r.ls)
 	}

@@ -42,8 +42,14 @@ import (
 // the compiler runtime for a module that is loaded, inspected and discarded.
 // The knob lives in pkg/internal/wasmengine so it cannot be reached from
 // outside this module. Production always gets wazero's default engine.
-func newRuntime(ctx context.Context) wazero.Runtime {
-	return wasmengine.New(ctx)
+//
+// closeOnContextDone enables wazero's close-on-context-done, which lets a stuck
+// or spinning guest be killed. It slows guest code (see wasmengine.New for the
+// measurement). Both the live Registry and the install-time runtime pass true:
+// without it a Process timeout could only stop waiting for a guest in a CPU
+// loop, and the guest would keep a core until Conduit exits (#2998, #3001).
+func newRuntime(ctx context.Context, closeOnContextDone bool) wazero.Runtime {
+	return wasmengine.New(ctx, closeOnContextDone)
 }
 
 // Registry is a directory registry of processor plugins, organized by plugin
@@ -74,6 +80,11 @@ type blueprint struct {
 	specification sdk.Specification
 	path          string
 	module        wazero.CompiledModule
+	// structuredValuesV2 is the guest's declared capability, read from its
+	// Specify.Response at load time. It is carried on the blueprint (rather than
+	// re-read from every new instance) so the processing instance knows which
+	// record shape to use without an extra Specify round-trip.
+	structuredValuesV2 bool
 	// TODO store hash of plugin binary and compare before running the binary to
 	// ensure someone can't switch the plugin after we registered it
 }
@@ -94,8 +105,20 @@ func NewRegistry(logger log.CtxLogger, pluginDir string, schemaService pprocutil
 		}
 	}
 
-	// we are using the wasm compiler, context is not used
-	runtime := newRuntime(ctx)
+	// Close-on-context-done is on so a guest that hangs inside Process can be
+	// terminated, not just abandoned (see wasmProcessor.processTimedOut).
+	//
+	// Without it a guest in a CPU loop cannot be stopped and, because native guest
+	// code cannot be preempted, it blocks Go's stop-the-world: the first GC after
+	// it starts freezes the whole process, every pipeline included (measured in
+	// the review of #3487: runtime.GC() had not returned after 5m30s). DeVaris
+	// waived the 3x to 5x guest cost for this; do not "fix" it by turning this off.
+	closeOnDone := false //nolint:staticcheck // QF1007: the conditional assignment is the shape guardmut can mutate
+	// guard: live-runtime-close-on-done tests=^TestRegistry_LiveRuntime_TerminatesSpinningGuest$
+	if !closeOnDone {
+		closeOnDone = true
+	}
+	runtime := newRuntime(ctx, closeOnDone)
 	// TODO close runtime on shutdown
 
 	_, err := wasi_snapshot_preview1.Instantiate(ctx, runtime)
@@ -169,6 +192,12 @@ func (r *Registry) NewProcessor(ctx context.Context, fullName plugin.FullName, i
 	if err != nil {
 		return nil, cerrors.Errorf("failed to create a new WASM processor: %w", err)
 	}
+
+	// The capability was read from the guest's Specify.Response when the plugin
+	// was loaded (loadBlueprint). Carry it onto the processing instance; the
+	// engine never re-issues Specify on this instance, so this is the only way
+	// Process learns which record shape to use.
+	p.structuredValuesV2 = bp.structuredValuesV2
 
 	return p, nil
 }
@@ -300,16 +329,17 @@ func (r *Registry) loadBlueprint(ctx context.Context, path string) (blueprint, e
 		}
 	}()
 
-	specs, err := p.Specification()
+	specs, err := p.specification(ctx)
 	if err != nil {
 		return blueprint{}, err
 	}
 
 	return blueprint{
-		fullName:      plugin.NewFullName(plugin.PluginTypeStandalone, specs.Name, specs.Version),
-		specification: specs,
-		path:          path,
-		module:        module,
+		fullName:           plugin.NewFullName(plugin.PluginTypeStandalone, specs.Name, specs.Version),
+		specification:      specs,
+		path:               path,
+		module:             module,
+		structuredValuesV2: p.structuredValuesV2,
 	}, nil
 }
 

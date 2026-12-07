@@ -148,6 +148,13 @@ func (s *Store) PrepareSet(id string, instance *Instance) (func(context.Context)
 		return nil, cerrors.Errorf("can't store connector: %w", cerrors.ErrEmptyID)
 	}
 
+	// Reads the mutable fields under dataMu, then shares the maps and slices
+	// with the closure below. That is safe because writers replace them rather
+	// than edit them (instance_data.go). The caller may hold the Instance lock
+	// (Source and Destination do, across Persist); dataMu is taken inside it.
+	unlock := func() {} //nolint:ineffassign,staticcheck,wastedassign // the guard below is removable; the mutant keeps this no-op
+	// guard: connector-instance-prepareset-lock tests=^TestInstance_DataLock_TakeLock$
+	unlock = instance.dataRLock()
 	icopy := Instance{
 		ID:   instance.ID,
 		Type: instance.Type,
@@ -164,6 +171,7 @@ func (s *Store) PrepareSet(id string, instance *Instance) (func(context.Context)
 		UpdatedAt:        instance.UpdatedAt,
 		LastActiveConfig: instance.LastActiveConfig,
 	}
+	unlock()
 
 	return func(ctx context.Context) error {
 		raw, err := s.encode(&icopy)

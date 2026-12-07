@@ -18,10 +18,10 @@ import (
 	"context"
 	"fmt"
 	"runtime/debug"
+	"sync"
 
 	sdk "github.com/conduitio/conduit-processor-sdk"
 	"github.com/conduitio/conduit-processor-sdk/pprocutils"
-	"github.com/conduitio/conduit-processor-sdk/schema"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/ctxutil"
@@ -32,10 +32,13 @@ import (
 	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/base64"
 	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/cohere"
 	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/custom"
+	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/debezium"
 	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/field"
+	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/flatten"
 	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/json"
 	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/ollama"
 	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/openai"
+	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/protobuf"
 	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/unwrap"
 	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/webhook"
 	"github.com/conduitio/conduit/pkg/plugin/processor/egress"
@@ -53,16 +56,20 @@ var DefaultBuiltinProcessors = map[string]ProcessorPluginConstructor{
 	"cohere.embed":        Constructor(cohere.NewEmbedProcessor),
 	"cohere.rerank":       Constructor(cohere.NewRerankProcessor),
 	"custom.javascript":   Constructor(custom.NewJavascriptProcessor),
+	"debezium.encode":     Constructor(debezium.NewProcessor),
 	"error":               Constructor(impl.NewErrorProcessor),
 	"filter":              Constructor(impl.NewFilterProcessor),
 	"field.convert":       Constructor(field.NewConvertProcessor),
 	"field.exclude":       Constructor(field.NewExcludeProcessor),
+	"field.hoist":         Constructor(field.NewHoistProcessor),
 	"field.rename":        Constructor(field.NewRenameProcessor),
 	"field.set":           Constructor(field.NewSetProcessor),
+	"flatten":             Constructor(flatten.NewProcessor),
 	"json.decode":         Constructor(json.NewDecodeProcessor),
 	"json.encode":         Constructor(json.NewEncodeProcessor),
 	"ollama.request":      Constructor(ollama.NewOllamaProcessor),
 	"openai.embed":        Constructor(openai.NewEmbeddingsProcessor),
+	"protobuf.decode":     Constructor(protobuf.NewDecodeProcessor),
 	"openai.textgen":      Constructor(openai.NewTextgenProcessor),
 	"split":               Constructor(impl.NewSplitProcessor),
 	"unwrap.debezium":     Constructor(unwrap.NewDebeziumProcessor),
@@ -79,13 +86,44 @@ type schemaRegistryProcessor interface {
 	SetSchemaRegistry(schemaregistry.Registry)
 }
 
+type dialGuardProcessor interface {
+	SetDialGuard(*egress.DialGuard)
+}
+
+type fileAccessProcessor interface {
+	SetFileAccess(custom.FileAccess)
+}
+
+// RegistryOption configures a Registry.
+type RegistryOption func(*Registry)
+
+// WithDialGuard sets the egress dial guard handed to every built-in processor
+// that opens outbound connections (webhook.http, ollama.request, openai.*,
+// cohere.*). Without it they use the default guard: private, loopback,
+// link-local and metadata ranges blocked, no exemption.
+func WithDialGuard(g *egress.DialGuard) RegistryOption {
+	return func(r *Registry) { r.dialGuard = g }
+}
+
+// WithJavaScriptFileAccess sets the files custom.javascript may read. Without
+// it the processor reads no file and has no require().
+func WithJavaScriptFileAccess(fa custom.FileAccess) RegistryOption {
+	return func(r *Registry) { r.jsFiles = fa }
+}
+
 type Registry struct {
 	logger log.CtxLogger
+
+	dialGuard *egress.DialGuard
+	jsFiles   custom.FileAccess
 
 	// plugins stores plugin blueprints in a 2D map, first key is the plugin
 	// name, the second key is the plugin version
 	plugins        map[string]map[string]blueprint
 	schemaRegistry schemaregistry.Registry
+	// schemaService is this runtime's schema service. It is attached to the
+	// context of every call into a processor this registry creates.
+	schemaService pprocutils.SchemaService
 }
 
 type blueprint struct {
@@ -96,16 +134,33 @@ type blueprint struct {
 
 type ProcessorPluginConstructor func(log.CtxLogger) sdk.Processor
 
+// pprocutilsLoggerOnce bounds the SDK's process-wide logger assignment to at
+// most once per process (#3111). NewRegistry runs once per runtime, so two
+// concurrent NewRuntime calls would otherwise race on pprocutils.Logger.
+var pprocutilsLoggerOnce sync.Once
+
 func NewRegistry(
 	logger log.CtxLogger,
 	constructors map[string]ProcessorPluginConstructor,
 	schemaRegistry schemaregistry.Registry,
+	opts ...RegistryOption,
 ) *Registry {
-	// set schema service and logger for builtin processors
-	schema.SchemaService = procutils.NewSchemaService(logger, schemaRegistry)
-	pprocutils.Logger = logger.WithComponent("processor").
-		ZerologWithComponent().
-		Hook(ctxutil.ProcessorIDLogCtxHook{})
+	// Built-in processors resolve schemas through the processor SDK's
+	// package-level service. It is installed once per process as a router
+	// that answers each call from the registry of the runtime the calling
+	// processor belongs to (see schema_scope.go, issue #3088).
+	installScopedSchemaService()
+	// The SDK logger stays process-wide: with two runtimes in one process,
+	// built-in processors log through the first runtime's logger. It is set at
+	// most once per process so concurrent NewRegistry/NewRuntime don't race on
+	// pprocutils.Logger (#3111); routing to the owning runtime's logger is the
+	// v0.21 embed-hardening follow-up (#3002). Documented as a known
+	// limitation in the root doc.go.
+	pprocutilsLoggerOnce.Do(func() {
+		pprocutils.Logger = logger.WithComponent("processor").
+			ZerologWithComponent().
+			Hook(ctxutil.ProcessorIDLogCtxHook{})
+	})
 
 	logger = logger.WithComponent("plugin.processor.builtin.Registry")
 	buildInfo, ok := debug.ReadBuildInfo()
@@ -119,6 +174,10 @@ func NewRegistry(
 		plugins:        loadPlugins(buildInfo, constructors),
 		logger:         logger,
 		schemaRegistry: schemaRegistry,
+		schemaService:  procutils.NewSchemaService(logger, schemaRegistry),
+	}
+	for _, opt := range opts {
+		opt(r)
 	}
 	logger.Info(context.Background()).Int("count", len(r.List())).Msg("builtin processor plugins initialized")
 	return r
@@ -191,9 +250,11 @@ func newFullName(pluginName, pluginVersion string) plugin.FullName {
 }
 
 // NewProcessor builds a built-in processor. The egressPolicy argument exists to
-// satisfy the shared registry interface; built-in processors are compiled into
-// the core binary with full net/http and are NOT sandboxed, so the WASM
-// host-egress gate does not apply to them and the policy is ignored here.
+// satisfy the shared registry interface and is ignored: it is the WASM
+// host-egress policy (an allowlist for sandboxed guests). Built-in processors
+// are compiled into the core binary with full net/http, so their outbound
+// connections are governed by the Registry's DialGuard instead (set with
+// WithDialGuard), which every processor that dials out receives here.
 func (r *Registry) NewProcessor(_ context.Context, fullName plugin.FullName, id string, _ egress.Policy) (sdk.Processor, error) {
 	versionMap, ok := r.plugins[fullName.PluginName()]
 	if !ok {
@@ -226,14 +287,20 @@ func (r *Registry) NewProcessor(_ context.Context, fullName plugin.FullName, id 
 	if sr, setSR := p.(schemaRegistryProcessor); setSR {
 		sr.SetSchemaRegistry(r.schemaRegistry)
 	}
+	if dg, ok := p.(dialGuardProcessor); ok {
+		dg.SetDialGuard(r.dialGuard)
+	}
+	if fa, ok := p.(fileAccessProcessor); ok {
+		fa.SetFileAccess(r.jsFiles)
+	}
 
 	// Apply default middleware since built-in processors are created
 	// without the middleware applied.
 	// This is done by Conduit only for the built-in processors.
 	// In the standalone processors, the Run() method adds the middleware.
 	p = sdk.ProcessorWithMiddleware(p, sdk.DefaultProcessorMiddleware(p.MiddlewareOptions()...)...)
-	// attach processor ID for logs
-	p = newProcessorWithID(p, id)
+	// attach processor ID for logs and this runtime's schema service
+	p = newProcessorWithID(p, id, r.schemaService)
 
 	return p, nil
 }

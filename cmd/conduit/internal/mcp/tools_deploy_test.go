@@ -44,7 +44,7 @@ func (f *fakePlanApplier) Plan(context.Context, config.Pipeline) (provisioning.D
 	return f.planDiff, f.planErr
 }
 
-func (f *fakePlanApplier) ApplyPlan(_ context.Context, _ config.Pipeline, hash string) (provisioning.Diff, error) {
+func (f *fakePlanApplier) ApplyPlan(_ context.Context, _ config.Pipeline, hash string, _ ...provisioning.ApplyOption) (provisioning.Diff, error) {
 	f.gotHash = hash
 	f.applied = true
 	return f.applyDiff, f.applyErr

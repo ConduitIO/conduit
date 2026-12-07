@@ -1,0 +1,18 @@
+{
+    "name": "shop-cdc",
+    "config": {
+        "connector.class": "io.debezium.connector.mysql.MySqlConnector",
+        "tasks.max": "1",
+        "database.hostname": "mysql.internal.example",
+        "database.port": "3306",
+        "database.user": "debezium",
+        "database.password": "PLACEHOLDER_SECRET_DB_PASSWORD",
+        "database.server.id": "184054",
+        "topic.prefix": "dbserver1",
+        "database.include.list": "shop",
+        "database.ssl.mode": "required",
+        "snapshot.mode": "schema_only",
+        "key.converter": "org.apache.kafka.connect.json.JsonConverter",
+        "value.converter": "org.apache.kafka.connect.json.JsonConverter"
+    }
+}

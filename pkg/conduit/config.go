@@ -15,6 +15,8 @@
 package conduit
 
 import (
+	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -26,14 +28,27 @@ import (
 	"github.com/conduitio/conduit-connector-protocol/pconnector/server"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
+	"github.com/conduitio/conduit/pkg/http/apisec"
+	"github.com/conduitio/conduit/pkg/kcrest"
 	"github.com/conduitio/conduit/pkg/lifecycle"
+	"github.com/conduitio/conduit/pkg/lifecycle/recoverytrack"
 	"github.com/conduitio/conduit/pkg/plugin/connector/builtin"
+	conn_standalone "github.com/conduitio/conduit/pkg/plugin/connector/standalone"
 	proc_builtin "github.com/conduitio/conduit/pkg/plugin/processor/builtin"
 	"github.com/conduitio/conduit/pkg/plugin/processor/egress"
 	"github.com/conduitio/conduit/pkg/registry/index"
+	"github.com/conduitio/conduit/pkg/schemaregistry"
 	"github.com/rs/zerolog"
 	"golang.org/x/exp/constraints"
+)
+
+// Default API bind addresses. Loopback, so a default install is not reachable
+// from the network; see validateAPIAccess.
+const (
+	defaultHTTPAddress = "127.0.0.1:8080"
+	defaultGRPCAddress = "127.0.0.1:8084"
 )
 
 const (
@@ -56,13 +71,46 @@ type Config struct {
 		Path string `long:"config.path" usage:"global conduit configuration file" default:"./conduit.yaml"`
 	} `mapstructure:"config"`
 
+	// Env is the operator's policy for ${VAR} references in connector and
+	// processor settings.
+	//
+	// SECURITY POSTURE: deny by default. Settings arrive over the API as well
+	// as from YAML, so expanding them against the whole process environment
+	// would hand every secret in the engine's environment to any API caller.
+	// Only the names listed here expand; any other reference is refused with
+	// config.env_var_not_allowed. The list is operator config (conduit.yaml, a
+	// flag or CONDUIT_ENV_ALLOW), never an API field. See
+	// docs/operations/env-allowlist.md.
+	Env struct {
+		Allow []string `long:"env.allow" mapstructure:"allow" usage:"environment variable names that ${VAR} references in connector and processor settings may expand (repeatable, exact names, default none)"`
+	}
+
+	// Secrets confines the TLS and credential files that connector settings name
+	// (for Postgres, the sslcert, sslkey, sslrootcert and sslcrl
+	// parameters of the connection string). Deny by default outside
+	// <data dir>/secrets and the system CA directories. Separate from
+	// connectors.file.allowed-dirs on purpose: certificate material lives where
+	// the data files do not (/etc/ssl, mounted secrets), and allowing those
+	// directories to the file connector would make them readable as data. See
+	// docs/operations/file-access.md.
+	Secrets struct {
+		AllowedDirs []string `long:"secrets.allowed-dirs" mapstructure:"allowed-dirs" usage:"directories connector settings may read TLS and credential files from (repeatable); replaces the default <data dir>/secrets; CA bundles (sslrootcert, sslcrl) may also come from the system CA directories"`
+	}
+
 	DB struct {
 		// When Driver is specified it takes precedence over other DB related
 		// fields.
 		Driver database.DB
 
-		Type   string `long:"db.type" usage:"database type; accepts badger,postgres,inmemory,sqlite"`
-		Badger struct {
+		Type string `long:"db.type" usage:"database type; accepts badger,postgres,inmemory,sqlite"`
+		// AllowUnsyncedCommits opts the badger and SQLite stores out of durable
+		// commits (conduit-commons AllowUnsyncedCommits). Off by default: a commit
+		// then survives a process crash but not a power loss, and an upstream ack
+		// can be released for a position a restart no longer has. It has no effect
+		// on Postgres (the server's settings decide, and are checked at startup)
+		// or the in-memory store. See docs/operations/durable-state-commits.md.
+		AllowUnsyncedCommits bool `long:"db.allowUnsyncedCommits" mapstructure:"allowUnsyncedCommits" usage:"badger and sqlite only: acknowledge a record upstream after a commit that survives a process crash but NOT a power loss; unsafe, can lose records after a power cut (docs/operations/durable-state-commits.md)"`
+		Badger               struct {
 			Path string `long:"db.badger.path" usage:"path to badger DB"`
 		}
 		Postgres struct {
@@ -78,7 +126,15 @@ type Config struct {
 	API struct {
 		Enabled bool `long:"api.enabled" usage:"enable HTTP and gRPC API"`
 		HTTP    struct {
-			Address string `long:"api.http.address" usage:"address for serving the HTTP API"`
+			// Address defaults to loopback. A non-loopback address requires an API
+			// token (api.token or api.token-file); Validate refuses otherwise.
+			Address string `long:"api.http.address" usage:"address for serving the HTTP API; defaults to loopback, a non-loopback address requires api.token or api.token-file"`
+			// AllowedHosts lists extra Host header names accepted on a loopback
+			// bind, on top of localhost, 127.0.0.1 and [::1]. It exists for
+			// setups that reach a loopback-bound Conduit through a local
+			// reverse proxy or tunnel under another name. Without it, any other
+			// Host is refused (DNS rebinding protection).
+			AllowedHosts []string `long:"api.http.allowed-hosts" mapstructure:"allowed-hosts" usage:"extra Host header names (no port) accepted on a loopback bind, besides localhost, 127.0.0.1 and [::1]; repeatable"`
 			// CORS.AllowedOrigins controls which browser origins may call the HTTP
 			// API and open the websocket-proxied streaming RPCs. Default: empty
 			// (deny all cross-origin — the same-origin embedded UI needs none).
@@ -109,8 +165,30 @@ type Config struct {
 		GRPC struct {
 			// This is the address where the gRPC API will be served which is shared as a global flag
 			// for the Conduit CLI.
-			Address string `long:"api.grpc.address" usage:"address for serving the gRPC API"`
+			Address string `long:"api.grpc.address" usage:"address for serving the gRPC API; defaults to loopback, a non-loopback address requires api.token or api.token-file"`
 		}
+		// KafkaConnect is the Kafka Connect REST API compatibility listener
+		// (docs/design-documents/20261203-kafka-connect-rest-api-compatibility.md).
+		// It is off by default and never shares the HTTP API's port.
+		KafkaConnect struct {
+			// Address is where the listener serves, for example :8083 (the port
+			// Strimzi expects). Empty, the default, serves nothing. A
+			// non-loopback address requires api.token or api.token-file.
+			Address string `long:"api.kafka-connect.address" mapstructure:"address" usage:"address for the Kafka Connect REST API compatibility listener, for example :8083; empty (the default) serves nothing; a non-loopback address requires api.token or api.token-file"`
+			// DeleteMode is what DELETE /connectors/{name} does to a connector
+			// whose pipeline holds a position: refuse (the default) or soft.
+			// Neither deletes the pipeline or its position unless the caller
+			// sends X-Conduit-Discard-Offsets: true.
+			DeleteMode string `long:"api.kafka-connect.delete-mode" mapstructure:"delete-mode" usage:"what DELETE does to a Kafka Connect connector that has run: refuse (default, answers 409 kc.rest.delete_discards_offsets) or soft (stop and hide it, keep its pipeline and position so a connector created again with the same config resumes)"`
+		} `mapstructure:"kafka-connect"`
+		// Token is the bearer token every HTTP, gRPC, inspector WebSocket and
+		// /metrics request must present. Prefer TokenFile or the
+		// CONDUIT_API_TOKEN environment variable: a flag value is visible in
+		// the process list. When a token is set it is enforced on loopback
+		// binds too.
+		Token string `long:"api.token" usage:"bearer token required by the HTTP and gRPC APIs; prefer api.token-file or the CONDUIT_API_TOKEN environment variable over this flag, which is visible in the process list" redact:"true"`
+		// TokenFile is the path of a file holding the bearer token.
+		TokenFile string `long:"api.token-file" mapstructure:"token-file" usage:"path to a file containing the bearer token required by the HTTP and gRPC APIs; also used by CLI commands that talk to the API (CONDUIT_API_TOKEN_FILE)"`
 		// AllowLiveRestartApply is the Tier-1 enforced data-path gate for the
 		// ApplyPipeline RPC (see
 		// docs/design-documents/20260708-live-server-deploy-apply.md, Item 6,
@@ -138,6 +216,66 @@ type Config struct {
 
 		// MaxReceiveRecordSize is the maximum size of a processed record in bytes. Default value is limited by the gRPC default server max receive message size.
 		MaxReceiveRecordSize int `long:"connectors.max-receive-record-size" mapstructure:"max-receive-record-size" usage:"maximum size of a processed record in bytes for standalone connectors"`
+
+		// File confines the built-in file connector (source and destination) to
+		// operator-configured directories. Deny by default outside the
+		// default directory under the Conduit data dir. See
+		// docs/operations/file-access.md.
+		File struct {
+			AllowedDirs []string `long:"connectors.file.allowed-dirs" mapstructure:"allowed-dirs" usage:"directories the file connector may read and write (repeatable); paths are resolved through symlinks first; replaces the default <data dir>/files"`
+
+			// defaultDir is <data dir>/files. Conduit creates it (0700) at
+			// startup while it is still in AllowedDirs, so the default works
+			// without setup. Unexported: a default, not an operator key.
+			defaultDir string
+		} `mapstructure:"file"`
+
+		// Egress is the operator's allowlist for where built-in connectors may
+		// connect (postgres url, kafka servers, s3 endpoint). Empty means no
+		// allowlist; cloud metadata endpoints are refused either way. API
+		// writers are trusted to choose connection targets; this narrows them
+		// to what the operator lists. See docs/operations/connector-egress.md.
+		Egress struct {
+			Allow []string `long:"connectors.egress.allow" mapstructure:"allow" usage:"when set, built-in connectors may only connect to these host:port, ip:port or cidr:port targets (repeatable, for example db.internal:5432 or 10.0.0.0/8:9092); cloud metadata endpoints are refused whether or not this is set"`
+		} `mapstructure:"egress"`
+
+		Standalone struct {
+			// EnvWarning controls the one-time startup warning that lists the
+			// names of host environment variables standalone connector plugin
+			// processes no longer receive (and any sensitive-looking name that
+			// Env.Allow passes). Advisory only: it does not change the
+			// environment plugins receive. Operators who have reviewed the
+			// list can set it to false. See
+			// docs/operations/standalone-plugin-environment.md.
+			EnvWarning bool `long:"connectors.standalone.env-warning" mapstructure:"env-warning" usage:"warn at startup about the host environment variables standalone connector plugins no longer receive, and about sensitive-looking ones the allowlist passes"`
+
+			// Env.Allow lists the host environment variables, beyond the base
+			// set (PATH, HOME, TMPDIR/TEMP/TMP, TZ, LANG, LANGUAGE, LC_*, and
+			// SYSTEMROOT/WINDIR on Windows), that standalone connector
+			// plugin processes receive. Exact names. Default none: plugins no
+			// longer inherit the engine's environment.
+			Env struct {
+				Allow []string `long:"connectors.standalone.env.allow" mapstructure:"allow" usage:"host environment variables, beyond PATH, HOME, TMPDIR, TZ, locale, SSL_CERT_FILE/SSL_CERT_DIR and the proxy variables, that standalone connector plugins receive (repeatable, exact names, default none)"`
+			} `mapstructure:"env"`
+		}
+
+		// AmbientCredentials is the operator's policy for built-in connectors
+		// that can fall back to the host's ambient cloud identity (for AWS, the
+		// default credential chain). Tier-1 security control.
+		//
+		// SECURITY POSTURE: off by default. A pipeline author cannot turn it on:
+		// these keys are not connector parameters, and the policy reaches
+		// built-in connectors only on the engine-built call context (see
+		// pkg/plugin/connector/builtin). Standalone plugins never receive it
+		// and so always deny. See
+		// docs/design-documents/20261012-builtin-connector-ambient-credentials.md
+		// and docs/operations/ambient-credentials.md.
+		AmbientCredentials struct {
+			Enabled        bool     `long:"connectors.ambient-credentials.enabled" mapstructure:"enabled" usage:"allow built-in connectors to use this process's ambient cloud credentials (for example the AWS default credential chain) when a pipeline sets no static keys (default false)"`
+			AllowEndpoints []string `long:"connectors.ambient-credentials.allow-endpoints" mapstructure:"allow-endpoints" usage:"the only custom endpoints that may receive ambient-credential-signed requests: exact https://host[:port] entries (repeatable)"`
+			AllowResources []string `long:"connectors.ambient-credentials.allow-resources" mapstructure:"allow-resources" usage:"exact resource names (for s3, bucket names) the ambient identity may use; required when enabled, wildcards are refused (repeatable)"`
+			AllowProxy     bool     `long:"connectors.ambient-credentials.allow-proxy" mapstructure:"allow-proxy" usage:"allow ambient credentials while HTTP_PROXY/HTTPS_PROXY/ALL_PROXY is set; the link-local address refusal then cannot apply"`
+		} `mapstructure:"ambient-credentials"`
 	}
 
 	Install struct {
@@ -169,6 +307,18 @@ type Config struct {
 
 	Processors struct {
 		Path string `long:"processors.path" usage:"path to standalone processors' directory"`
+
+		// JavaScript confines custom.javascript's file access. script.path may
+		// only read from AllowedDirs (default: <data dir>/scripts), and
+		// require() is defined only when AllowedDirs is set explicitly, and
+		// then only loads from those directories.
+		JavaScript struct {
+			AllowedDirs []string `long:"processors.javascript.allowed-dirs" mapstructure:"allowed-dirs" usage:"directories custom.javascript may load script.path and require() modules from (repeatable); require() is disabled when unset"`
+
+			// scriptsDir is the default script.path directory. Unexported on
+			// purpose: it is a default, not an operator key.
+			scriptsDir string
+		} `mapstructure:"javascript"`
 
 		// Egress is the engine-level host-egress ceiling for standalone (WASM)
 		// processors — the operator's outer bound on the network hosts a
@@ -208,12 +358,30 @@ type Config struct {
 			// ceiling cap (the per-processor value / egress.DefaultMaxResponseBytes
 			// applies).
 			MaxResponseBytes int64 `long:"processors.egress.max-response-bytes" mapstructure:"max-response-bytes" usage:"engine-level upper bound on the buffered egress response body in bytes (0 = no ceiling cap)"`
+			// BuiltinAllow exempts exact destinations from the dial-time guard
+			// of the built-in outbound-HTTP processors (webhook.http,
+			// ollama.request, openai.*, cohere.*), which otherwise refuse
+			// private, loopback, link-local and metadata addresses. Unlike
+			// Allow, it never restricts public destinations. Exact
+			// host[:port] / http://ip[:port] entries; a local Ollama needs
+			// http://127.0.0.1:11434. See docs/operations/outbound-http-egress.md.
+			BuiltinAllow []string `long:"processors.egress.builtin-allow" mapstructure:"builtin-allow" usage:"destinations the built-in outbound-HTTP processors may reach despite being private/loopback/link-local, e.g. http://127.0.0.1:11434 for a local Ollama (repeatable, exact entries, default none)"`
 		} `mapstructure:"egress"`
 	}
 
 	Pipelines struct {
 		Path           string `long:"pipelines.path" usage:"path to a pipelines' directory or a pipeline configuration file"`
 		ExitOnDegraded bool   `long:"pipelines.exit-on-degraded" mapstructure:"exit-on-degraded" usage:"exit Conduit if a pipeline is degraded"`
+
+		// AllowPositionReset lists pipeline IDs for which startup provisioning
+		// may delete a source connector's stored position because the source
+		// was removed from, or renamed in, pipelines.path. Without the ID such a
+		// start is refused (provisioning.position_reset_refused) and the pipeline
+		// stays stopped. It is an operator-level opt-in for one start: remove the
+		// ID afterwards. It applies to startup provisioning only, not to
+		// `conduit pipelines deploy|apply` (which take --allow-position-reset per
+		// plan) and not to the API. See docs/operations/position-reset-refused.md.
+		AllowPositionReset []string `long:"pipelines.allow-position-reset" mapstructure:"allow-position-reset" usage:"pipeline IDs whose startup provisioning may delete a source's stored position (a source removed from or renamed in pipelines.path); comma-separated or repeatable, remove it after the one start that needs it (see docs/operations/position-reset-refused.md)"`
 
 		// Disabled turns off file-based pipeline provisioning entirely:
 		// initServices never calls ProvisionService.Init, so Path is never
@@ -241,6 +409,12 @@ type Config struct {
 			MaxRetries int64 `long:"pipelines.error-recovery.max-retries" mapstructure:"max-retries" usage:"maximum number of retries"`
 			// MaxRetriesWindow is the duration window in which the max retries are counted: Default: 5 minutes
 			MaxRetriesWindow time.Duration `long:"pipelines.error-recovery.max-retries-window" mapstructure:"max-retries-window" usage:"amount of time running without any errors after which a pipeline is considered healthy"`
+			// MaxSameRecordRetries is the number of restarts allowed, per source, after a nack with no new record
+			// acked, as max-retries is for restarts in general; the next recovery degrades the pipeline (#2997). -1 turns the
+			// bound off. The recoveries are counted and warned about whatever the value: Default: -1 (off). The
+			// default will change to 10 in a future release, two minor versions after this key was introduced at
+			// the earliest.
+			MaxSameRecordRetries int64 `long:"pipelines.error-recovery.max-same-record-retries" mapstructure:"max-same-record-retries" usage:"restarts allowed per source after a nack with no new record acked, before the pipeline degrades (-1: off; the default will change to 10 in a future release)"`
 		} `mapstructure:"error-recovery"`
 	}
 
@@ -261,6 +435,38 @@ type Config struct {
 		}
 	} `mapstructure:"schema-registry"`
 
+	Schema struct {
+		Avro struct {
+			// MaxElements bounds how many elements one Avro array or map may
+			// declare when Conduit decodes Avro in-process: the built-in
+			// avro.decode processor and the schema middleware of built-in
+			// connectors and processors. A payload over the limit fails to
+			// decode with schema.avro.limit_exceeded; it is never truncated.
+			// 0 removes the limit (the pre-v0.20.1 behavior, which leaves
+			// the decoder open to allocating whatever a payload declares).
+			// Standalone plugins decode in their own process with their own
+			// SDK and are not governed by this setting. Applied once at
+			// startup, process-wide (see schemaregistry.ApplyAvroMaxElements).
+			MaxElements int `long:"schema.avro.max-elements" mapstructure:"max-elements" usage:"maximum elements in one Avro array or map decoded in-process (built-in processors and connectors); larger payloads fail with schema.avro.limit_exceeded; 0 = no limit"`
+		} `mapstructure:"avro"`
+	} `mapstructure:"schema"`
+
+	// Shutdown configures how long the process may take to stop after a
+	// SIGTERM, SIGINT or context cancellation (#3492).
+	Shutdown struct {
+		// Timeout is the one budget every shutdown step shares: the pipeline
+		// drain (on arch-v2 the forced stop starts in its last sixth, see
+		// pkg/lifecycle-poc.Service.Shutdown), the wait of the classic engine,
+		// and the close of the gRPC and HTTP APIs. The clock starts when the
+		// shutdown starts and is not restarted by any step, so the time from
+		// signal to exit is bounded by it (plus the connector position flush
+		// and the database close, which run after the drain). Process-wide,
+		// not per pipeline. Must be positive; there is no upper cap: a forced
+		// stop redelivers unacknowledged records on the next start, so a long
+		// budget trades only shutdown speed. Default: 30s.
+		Timeout time.Duration `long:"shutdown.timeout" mapstructure:"timeout" usage:"total time the process may take to stop after SIGTERM or SIGINT, shared by the pipeline drain and the API servers' close; on the arch-v2 engine pipelines still running at five sixths of it are stopped forcefully and the process exits non-zero with lifecycle_v2.shutdown_forced (see docs/operations/shutdown-forced.md); minimum 1s; set the Kubernetes terminationGracePeriodSeconds a few seconds above it"`
+	} `mapstructure:"shutdown"`
+
 	Preview struct {
 		// PipelineArchV2 runs pipelines on the preview engine
 		// (pkg/lifecycle-poc) instead of the classic default (pkg/lifecycle).
@@ -269,14 +475,35 @@ type Config struct {
 		// splits a record with stream.CodeFanOutRequiresArchV2. Keep the usage
 		// string in sync with that code's godoc, which is what reaches
 		// llms-full.txt.
-		PipelineArchV2               bool `long:"preview.pipeline-arch-v2" mapstructure:"pipeline-arch-v2" usage:"enables the preview pipeline engine (architecture v2). Required for pipelines with a processor that splits one record into several (record fan-out, e.g. ai.chunk, split, clone), including the postgres-pgvector-rag template: the classic default engine cannot run them and stops with pipeline.fanout_requires_arch_v2. Known limit: a split record whose pieces are cut across a multi-destination fan-out fails with pipeline.split_run_straddles_fanout. Graduation to the default engine is evaluated in v0.21 against a written gate"`
+		PipelineArchV2               bool `long:"preview.pipeline-arch-v2" mapstructure:"pipeline-arch-v2" usage:"enables the preview pipeline engine (architecture v2). Required for pipelines with a processor that splits one record into several (record fan-out, e.g. ai.chunk, split, clone), including the postgres-pgvector-rag template: the classic default engine cannot run them and stops with pipeline.fanout_requires_arch_v2. Known limit: a split record whose pieces are cut across a multi-destination fan-out fails with pipeline.split_run_straddles_fanout. v2 batches a destination itself with its effective sdk.batch.size and sdk.batch.delay (the pipeline config, else the connector's own defaults) and configures the connector not to batch as well; sdk.batch.delay bounds how long a partial batch waits before it is written; with sdk.batch.size alone a partial batch waits for more records or a stop, and the start logs pipeline.archv2_destination_batch_unbounded_wait. A dead-letter queue with sdk.batch.size above 1 or sdk.batch.delay above 0 is refused at start with pipeline.archv2_destination_batching_unsupported, because v2 waits for every ack before the next read. A destination or dead-letter-queue sdk.batch.* value must be a literal: an environment reference is refused with pipeline.archv2_destination_batching_not_literal. The classic default engine is deprecated: it logs conduit.classic_engine_deprecated at start, arch-v2 becomes the default in v0.24, the classic engine is removed in v0.25, and this flag is removed in v0.26 (accepted and ignored with a warning from v0.24). See docs/operations/classic-engine-deprecated.md"`
 		PipelineArchV2DisableMetrics bool `long:"preview.pipeline-arch-v2-disable-metrics" mapstructure:"pipeline-arch-v2-disable-metrics" usage:"disables metrics about amount of data (in bytes) moved in pipeline architecture v2 (increases performance)"`
 	}
+
+	// Generate configures `conduit generate`. It is read only by that
+	// command; the engine (`conduit run`) ignores it.
+	//
+	// The fields deliberately have no `long` tag: `conduit generate` has its
+	// own --provider flag, and a long tag would add a --generate.provider
+	// flag to every command that embeds Config (run, doctor, connectors, ...)
+	// where it would do nothing. They are set in conduit.yaml or through
+	// their environment variables.
+	Generate struct {
+		// Provider selects the generation provider (anthropic, openai,
+		// ollama) when the --provider flag is not given. Precedence:
+		// --provider, then CONDUIT_GENERATE_PROVIDER, then this, then
+		// auto-detection. Empty means "not set". The value is validated
+		// when `conduit generate` resolves its provider, not at engine
+		// startup: an unknown name fails generate with
+		// common.invalid_argument and config path /generate/provider, and
+		// never stops `conduit run`.
+		Provider string `mapstructure:"provider"`
+	} `mapstructure:"generate"`
 
 	Dev struct {
 		CPUProfile   string `long:"dev.cpuprofile" usage:"write CPU profile to file"`
 		MemProfile   string `long:"dev.memprofile" usage:"write memory profile to file"`
 		BlockProfile string `long:"dev.blockprofile" usage:"write block profile to file"`
+		MutexProfile string `long:"dev.mutexprofile" usage:"write mutex contention profile to file"`
 
 		// Enabled turns on the hot-reload dev watcher (see pkg/conduit/dev
 		// and docs/design-documents/20260712-pipeline-dev-hot-reload.md §4).
@@ -315,9 +542,10 @@ func DefaultConfigWithBasePath(basePath string) Config {
 	cfg.DB.SQLite.Table = "conduit_kv_store"
 
 	cfg.API.Enabled = true
-	cfg.API.HTTP.Address = ":8080"
+	cfg.API.HTTP.Address = defaultHTTPAddress
 	cfg.API.HTTP.UI.Enabled = true
-	cfg.API.GRPC.Address = ":8084"
+	cfg.API.GRPC.Address = defaultGRPCAddress
+	cfg.API.KafkaConnect.DeleteMode = kcrest.DeleteRefuse
 
 	cfg.Log.NewLogger = newLogger
 	cfg.Log.Level = "info"
@@ -325,12 +553,20 @@ func DefaultConfigWithBasePath(basePath string) Config {
 
 	cfg.Connectors.Path = filepath.Join(basePath, "connectors")
 	cfg.Connectors.MaxReceiveRecordSize = server.DefaultMaxReceiveRecordSize
+	cfg.Connectors.Standalone.EnvWarning = true
 
 	cfg.Install.AllowUnsigned = false
 	cfg.Install.MaxStaleness = index.DefaultMaxStaleness
 	cfg.Install.AllowStaleBundle = false
 
 	cfg.Processors.Path = filepath.Join(basePath, "processors")
+	cfg.Processors.JavaScript.scriptsDir = filepath.Join(basePath, "scripts")
+	// Deny by default outside <data dir>/files: the file connector cannot reach
+	// conduit.db, conduit.yaml, the process's other files or the rest of the
+	// host unless an operator widens this.
+	cfg.Secrets.AllowedDirs = []string{filepath.Join(basePath, "secrets")}
+	cfg.Connectors.File.defaultDir = filepath.Join(basePath, "files")
+	cfg.Connectors.File.AllowedDirs = []string{cfg.Connectors.File.defaultDir}
 	// Deny-all by default: the host-egress ceiling is closed until an operator
 	// affirmatively opens it (processors.egress.enabled=true). Set explicitly so
 	// the security default is legible here and anchored by a test.
@@ -342,9 +578,13 @@ func DefaultConfigWithBasePath(basePath string) Config {
 	cfg.Pipelines.ErrorRecovery.BackoffFactor = 2
 	cfg.Pipelines.ErrorRecovery.MaxRetries = lifecycle.InfiniteRetriesErrRecovery
 	cfg.Pipelines.ErrorRecovery.MaxRetriesWindow = 5 * time.Minute
+	cfg.Pipelines.ErrorRecovery.MaxSameRecordRetries = recoverytrack.Off
+	cfg.Shutdown.Timeout = DefaultShutdownTimeout
 
 	cfg.SchemaRegistry.Type = SchemaRegistryTypeBuiltin
 	cfg.SchemaRegistry.Confluent.Authentication.Type = SchemaRegistryAuthTypeNone
+
+	cfg.Schema.Avro.MaxElements = schemaregistry.DefaultAvroMaxElements
 
 	cfg.ConnectorPlugins = builtin.DefaultBuiltinConnectors
 	cfg.ProcessorPlugins = proc_builtin.DefaultBuiltinProcessors
@@ -381,6 +621,23 @@ func (c Config) validateDBConfig() error {
 	return nil
 }
 
+func (c Config) validateKafkaConnectConfig() error {
+	if c.API.KafkaConnect.Address == "" {
+		return nil
+	}
+	if m := c.API.KafkaConnect.DeleteMode; m != kcrest.DeleteRefuse && m != kcrest.DeleteSoft {
+		ce := conduiterr.New(conduiterr.CodeInvalidArgument, fmt.Sprintf("%q is not a valid api.kafka-connect.delete-mode", m))
+		ce.ConfigPath = "api.kafka-connect.delete-mode"
+		ce.Suggestion = "use refuse (the default) or soft"
+		return ce
+	}
+	token, err := c.APIToken()
+	if err != nil {
+		return err
+	}
+	return kcrest.ValidateBind(c.API.KafkaConnect.Address, token)
+}
+
 func (c Config) validateAPIConfig() error {
 	if !c.API.Enabled {
 		return nil
@@ -413,7 +670,55 @@ func (c Config) validateAPIConfig() error {
 	if slices.Contains(c.API.HTTP.CORS.AllowedOrigins, "*") && !isLoopbackBind(c.API.HTTP.Address) {
 		return invalidConfigFieldErr("api.http.cors.allowed-origins")
 	}
+	return c.validateAPIAccess()
+}
+
+// validateAPIAccess checks the settings that decide who may call the API: the
+// host allowlist and the token requirement on non-loopback binds.
+func (c Config) validateAPIAccess() error {
+	for _, h := range c.API.HTTP.AllowedHosts {
+		if h == "" || strings.ContainsAny(h, "/@ \t") || strings.Contains(h, "://") {
+			ce := conduiterr.New(conduiterr.CodeInvalidArgument, fmt.Sprintf("%q is not a valid host name for api.http.allowed-hosts", h))
+			ce.ConfigPath = apisec.ConfigPathAllowedHosts
+			ce.Suggestion = "list bare host names without scheme, port or path, for example conduit.internal"
+			return ce
+		}
+		if _, _, err := net.SplitHostPort(h); err == nil {
+			ce := conduiterr.New(conduiterr.CodeInvalidArgument, fmt.Sprintf("%q must not include a port in api.http.allowed-hosts", h))
+			ce.ConfigPath = apisec.ConfigPathAllowedHosts
+			ce.Suggestion = "list the host name only; the port is not checked"
+			return ce
+		}
+	}
+	// Invariant: the API is never served unauthenticated to the network. A
+	// non-loopback bind of either listener needs a token. (The connector
+	// utilities listener is always loopback; see startConnectorUtils.)
+	token, err := c.APIToken()
+	if err != nil {
+		return err
+	}
+	if token == "" {
+		for _, bind := range []struct{ path, addr string }{
+			{"api.http.address", c.API.HTTP.Address},
+			{"api.grpc.address", c.API.GRPC.Address},
+		} {
+			if !isLoopbackBind(bind.addr) {
+				ce := conduiterr.New(apisec.CodeTokenRequired,
+					fmt.Sprintf("%q is %q, which is reachable from the network, and no API token is configured", bind.path, bind.addr))
+				ce.ConfigPath = apisec.ConfigPathTokenFile
+				ce.Suggestion = "set api.token-file (CONDUIT_API_TOKEN_FILE) or api.token (CONDUIT_API_TOKEN), or bind " + bind.path + " to 127.0.0.1"
+				return ce
+			}
+		}
+	}
 	return nil
+}
+
+// APIToken returns the configured API token, or "" when none is configured. It
+// reads api.token-file, so a missing or empty file is an error here rather
+// than a silently open API.
+func (c Config) APIToken() (string, error) {
+	return apisec.ResolveToken(c.API.Token, c.API.TokenFile)
 }
 
 func (c Config) validateSchemaRegistryConfig() error {
@@ -445,6 +750,48 @@ func (c Config) validateSchemaRegistryConfig() error {
 		// all good
 	default:
 		return invalidConfigFieldErr("schema-registry.type")
+	}
+	return nil
+}
+
+// validateSchemaConfig checks schema.* engine settings. The error is coded
+// (common.invalid_argument) and carries the setting's config path, so the
+// CLI, API and MCP surfaces can point at the field to fix.
+func (c Config) validateSchemaConfig() error {
+	if n := c.Schema.Avro.MaxElements; n < 0 {
+		ce := conduiterr.New(conduiterr.CodeInvalidArgument,
+			fmt.Sprintf("%q config value mustn't be negative (got: %d)", schemaregistry.AvroMaxElementsConfigPath, n))
+		ce.ConfigPath = schemaregistry.AvroMaxElementsConfigPath
+		ce.Suggestion = "set " + schemaregistry.AvroMaxElementsConfigPath + " to a positive element limit, or 0 for no limit"
+		return ce
+	}
+	return nil
+}
+
+// DefaultShutdownTimeout is the default of shutdown.timeout. It is the value
+// the engine used before the setting existed, so an upgrade changes nothing.
+const DefaultShutdownTimeout = 30 * time.Second
+
+// MinShutdownTimeout is the smallest accepted shutdown.timeout. It also catches
+// a bare number in conduit.yaml, which YAML decoding reads as nanoseconds.
+const MinShutdownTimeout = time.Second
+
+// ShutdownTimeoutConfigPath is the config path of Config.Shutdown.Timeout.
+const ShutdownTimeoutConfigPath = "shutdown.timeout"
+
+// validateShutdownConfig refuses a shutdown budget below MinShutdownTimeout.
+// A zero budget would force-stop every pipeline the instant the process is
+// asked to stop, and a negative one has no meaning; failing closed at startup
+// is better than discovering either at the first SIGTERM (invariant 7). The
+// error is coded (common.invalid_argument) and carries the config path and a
+// fix.
+func (c Config) validateShutdownConfig() error {
+	if d := c.Shutdown.Timeout; d < MinShutdownTimeout {
+		ce := conduiterr.New(conduiterr.CodeInvalidArgument,
+			fmt.Sprintf("%q config value must be at least %s (got: %s); a bare number in conduit.yaml is read as nanoseconds, so add a unit", ShutdownTimeoutConfigPath, MinShutdownTimeout, d))
+		ce.ConfigPath = ShutdownTimeoutConfigPath
+		ce.Suggestion = "set " + ShutdownTimeoutConfigPath + " to a duration of at least 1s with a unit, such as 30s (the default); a forced stop redelivers unacknowledged records on the next start, so a longer budget only makes shutdown slower"
+		return ce
 	}
 	return nil
 }
@@ -538,6 +885,9 @@ func (c Config) validateErrorRecovery() error {
 	if err := requirePositiveValue("max-retries-window", errRecoveryCfg.MaxRetriesWindow); err != nil {
 		errs = append(errs, err)
 	}
+	if errRecoveryCfg.MaxSameRecordRetries != recoverytrack.Off && errRecoveryCfg.MaxSameRecordRetries < 1 {
+		errs = append(errs, cerrors.Errorf(`invalid "max-same-record-retries" value. It must be %d to turn the bound off or >= 1`, recoverytrack.Off))
+	}
 
 	return cerrors.Join(errs...)
 }
@@ -554,6 +904,17 @@ func (c Config) Validate() error {
 	}
 
 	if err := c.validateAPIConfig(); err != nil {
+		return err
+	}
+	if err := c.validateKafkaConnectConfig(); err != nil {
+		return err
+	}
+
+	if err := c.validateSchemaConfig(); err != nil {
+		return err
+	}
+
+	if err := c.validateShutdownConfig(); err != nil {
 		return err
 	}
 
@@ -586,7 +947,17 @@ func (c Config) Validate() error {
 		return cerrors.Errorf("invalid error recovery config: %w", err)
 	}
 
+	if err := c.validateHardeningConfig(); err != nil {
+		return err
+	}
+	if _, err := c.StandaloneEnvPolicy(); err != nil {
+		return err
+	}
+
 	if err := c.validateEgressConfig(); err != nil {
+		return err
+	}
+	if _, _, err := c.AmbientCredentialsPolicy(os.Getenv); err != nil {
 		return err
 	}
 	return nil
@@ -614,4 +985,11 @@ func requirePositiveValue[T constraints.Integer](name string, value T) error {
 	}
 
 	return nil
+}
+
+// StandaloneEnvPolicy returns the policy deciding which host environment
+// variables standalone connector plugin processes receive. A malformed
+// connectors.standalone.env.allow entry is an error, never silently dropped.
+func (c Config) StandaloneEnvPolicy() (conn_standalone.EnvPolicy, error) {
+	return conn_standalone.NewEnvPolicy(c.Connectors.Standalone.Env.Allow)
 }

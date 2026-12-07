@@ -1,0 +1,14 @@
+{
+    "name": "es-url-list",
+    "config": {
+        "connector.class": "io.confluent.connect.elasticsearch.ElasticsearchSinkConnector",
+        "tasks.max": "1",
+        "topics": "orders",
+        "key.converter": "org.apache.kafka.connect.storage.StringConverter",
+        "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+        "value.converter.schemas.enable": "false",
+        "connection.url": "http://es1.internal.example:9200,http://es2.internal.example:9200",
+        "write.method": "upsert",
+        "schema.ignore": "true"
+    }
+}

@@ -1,0 +1,17 @@
+{
+    "name": "es-ssl",
+    "config": {
+        "connector.class": "io.confluent.connect.elasticsearch.ElasticsearchSinkConnector",
+        "tasks.max": "1",
+        "topics": "orders",
+        "key.converter": "org.apache.kafka.connect.storage.StringConverter",
+        "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+        "value.converter.schemas.enable": "false",
+        "connection.url": "https://es.internal.example:9243",
+        "elastic.security.protocol": "SSL",
+        "elastic.https.ssl.truststore.location": "/etc/kafka/es.truststore.jks",
+        "elastic.https.ssl.truststore.password": "${env:ES_TRUSTSTORE_PASSWORD}",
+        "write.method": "upsert",
+        "schema.ignore": "true"
+    }
+}

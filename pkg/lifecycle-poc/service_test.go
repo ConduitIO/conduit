@@ -128,11 +128,10 @@ func TestServiceLifecycle_buildRunnablePipeline(t *testing.T) {
 }
 
 // recordingConnectorService wraps testConnectorService and records every
-// Create call's `id` argument, in call order. Used to verify slice 3b's
-// per-source DLQ naming (buildDLQName) actually reaches the connector
-// service - testConnectorService.Create itself ignores every argument but
-// the DLQ lookup key, so it can't tell two differently-named DLQ creations
-// apart on its own.
+// Create call's `id` argument, in call order. Used to verify that exactly one
+// DLQ connector is created per pipeline, under its classic name -
+// testConnectorService.Create itself ignores every argument but the DLQ
+// lookup key, so it can't tell how many DLQ creations there were on its own.
 type recordingConnectorService struct {
 	testConnectorService
 	mu      sync.Mutex
@@ -238,23 +237,15 @@ func TestServiceLifecycle_buildRunnablePipeline_MultipleSources(t *testing.T) {
 	// funnel.Worker per source.
 	is.True(got.workers[0].Source != got.workers[1].Source)
 
-	// Per-source DLQ naming (slice 3b, hash-suffixed since the L1 fix — see
-	// buildDLQName): a distinct name for EACH source, never the old,
-	// now-collision-prone pl.ID+"-dlq", and never the pl.ID+"-"+sourceID+"-dlq"
-	// format that briefly replaced it (which double-embedded the pipeline ID,
-	// since a provisioned connector ID is already pipelineID+":"+name — see
-	// buildDLQName's doc).
-	wantDLQNames := map[string]bool{
-		buildDLQName(pl.ID, sourceA.ID): true,
-		buildDLQName(pl.ID, sourceB.ID): true,
-	}
+	// One DLQ per pipeline, shared by both workers (#3500, #3501): one connector
+	// instance, named as on classic, and the SAME *funnel.DLQ in every worker, so
+	// the nack window is pipeline-wide and DLQ writes never overlap.
 	connSvc.mu.Lock()
 	gotCreated := append([]string(nil), connSvc.created...)
 	connSvc.mu.Unlock()
-	is.Equal(2, len(gotCreated))
-	for _, name := range gotCreated {
-		is.True(wantDLQNames[name])
-	}
+	is.Equal([]string{pl.ID + "-dlq"}, gotCreated)
+	is.True(got.workers[0].DLQ != nil)
+	is.True(got.workers[0].DLQ == got.workers[1].DLQ)
 }
 
 func TestService_buildRunnablePipeline_NoSourceNode(t *testing.T) {
@@ -1699,14 +1690,14 @@ func TestServiceLifecycle_NSource_PartialGracefulStop_Escalates(t *testing.T) {
 	destDispenser.EXPECT().DispenseDestination().Return(destPlugin, nil).Times(1)
 
 	dlqA, dlqADispenser := asserterDestination(ctrl, persister, nil, false)
-	dlqB, dlqBDispenser := asserterDestination(ctrl, persister, nil, false)
+	pl.DLQ.Plugin = dlqA.Plugin
 	connSvc := &multiDLQConnectorService{
 		testConnectorService: testConnectorService{
 			sourceA.ID:     sourceA,
 			sourceB.ID:     sourceB,
 			destination.ID: destination,
 		},
-		dlqs: []*connector.Instance{dlqA, dlqB},
+		dlqs: []*connector.Instance{dlqA},
 	}
 
 	pl, err = ps.AddConnector(ctx, pl.ID, sourceA.ID)
@@ -1726,12 +1717,12 @@ func TestServiceLifecycle_NSource_PartialGracefulStop_Escalates(t *testing.T) {
 			sourceB.Plugin:     sourceBDispenser,
 			destination.Plugin: destDispenser,
 			dlqA.Plugin:        dlqADispenser,
-			dlqB.Plugin:        dlqBDispenser,
 		},
 		ps,
 		false,
 	)
 
+	ls.syncDestinationTasks = true // the write must hold the processing lock; see Service.syncDestinationTasks
 	err = ls.Start(ctx, pl.ID)
 	is.NoErr(err)
 
@@ -1801,14 +1792,14 @@ func TestServiceLifecycle_NSource_FatalErrorOneSource_DegradesWholePipeline(t *t
 	destination, destDispenser := asserterDestination(ctrl, persister, recordsA, false)
 
 	dlqA, dlqADispenser := asserterDestination(ctrl, persister, nil, false)
-	dlqB, dlqBDispenser := asserterDestination(ctrl, persister, nil, false)
+	pl.DLQ.Plugin = dlqA.Plugin
 	connSvc := &multiDLQConnectorService{
 		testConnectorService: testConnectorService{
 			sourceA.ID:     sourceA,
 			sourceB.ID:     sourceB,
 			destination.ID: destination,
 		},
-		dlqs: []*connector.Instance{dlqA, dlqB},
+		dlqs: []*connector.Instance{dlqA},
 	}
 
 	pl, err = ps.AddConnector(ctx, pl.ID, sourceA.ID)
@@ -1828,7 +1819,6 @@ func TestServiceLifecycle_NSource_FatalErrorOneSource_DegradesWholePipeline(t *t
 			sourceB.Plugin:     sourceBDispenser,
 			destination.Plugin: destDispenser,
 			dlqA.Plugin:        dlqADispenser,
-			dlqB.Plugin:        dlqBDispenser,
 		},
 		ps,
 		false,
@@ -1882,14 +1872,14 @@ func TestServiceLifecycle_NSource_TransientErrorOneSource_Recovers(t *testing.T)
 	destination, destDispenser := destinationRecovers(ctrl, persister, healthyRecords)
 
 	dlqA, dlqADispenser := dlqDispenserTimes(ctrl, persister, 2)
-	dlqB, dlqBDispenser := dlqDispenserTimes(ctrl, persister, 2)
+	pl.DLQ.Plugin = dlqA.Plugin
 	connSvc := &multiDLQConnectorService{
 		testConnectorService: testConnectorService{
 			sourceA.ID:     sourceA,
 			sourceB.ID:     sourceB,
 			destination.ID: destination,
 		},
-		dlqs: []*connector.Instance{dlqA, dlqB},
+		dlqs: []*connector.Instance{dlqA},
 	}
 
 	pl, err = ps.AddConnector(ctx, pl.ID, sourceA.ID)
@@ -1910,7 +1900,6 @@ func TestServiceLifecycle_NSource_TransientErrorOneSource_Recovers(t *testing.T)
 			sourceB.Plugin:     sourceBDispenser,
 			destination.Plugin: destDispenser,
 			dlqA.Plugin:        dlqADispenser,
-			dlqB.Plugin:        dlqBDispenser,
 		},
 		rec,
 		false,
@@ -1986,14 +1975,14 @@ func TestServiceLifecycle_NSource_OneSourceFinishesGracefully_StaysRunningUntilA
 	destination, destDispenser := asserterDestination(ctrl, persister, recordsA, false)
 
 	dlqA, dlqADispenser := asserterDestination(ctrl, persister, nil, false)
-	dlqB, dlqBDispenser := asserterDestination(ctrl, persister, nil, false)
+	pl.DLQ.Plugin = dlqA.Plugin
 	connSvc := &multiDLQConnectorService{
 		testConnectorService: testConnectorService{
 			sourceA.ID:     sourceA,
 			sourceB.ID:     sourceB,
 			destination.ID: destination,
 		},
-		dlqs: []*connector.Instance{dlqA, dlqB},
+		dlqs: []*connector.Instance{dlqA},
 	}
 
 	pl, err = ps.AddConnector(ctx, pl.ID, sourceA.ID)
@@ -2013,7 +2002,6 @@ func TestServiceLifecycle_NSource_OneSourceFinishesGracefully_StaysRunningUntilA
 			sourceB.Plugin:     sourceBDispenser,
 			destination.Plugin: destDispenser,
 			dlqA.Plugin:        dlqADispenser,
-			dlqB.Plugin:        dlqBDispenser,
 		},
 		ps,
 		false,
