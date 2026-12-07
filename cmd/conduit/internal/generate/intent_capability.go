@@ -527,13 +527,37 @@ const fieldCopyWindow = 3
 // field to s3" moves data, it does not copy one field into another).
 var fieldCopyNotTargets = append([]string{
 	connKafka, connFile, connS3, connPostgres, "postgresql", connLog, connGenerator,
+	"destination", "output", "sink", "target", "downstream", "upstream", "source", "records", "record", "messages", "message",
 }, nonFieldObjects...)
+
+// fieldCopyDeterminers are skipped between the preposition and the target:
+// "copy the id field to the destination topic" has the target "destination",
+// not "the". "as is"/"as-is" has no target at all.
+var fieldCopyDeterminers = []string{"the", "a", "an", "its", "their", "this", "that", "these", "those", "our", "your", "my"}
+
+// fieldCopyTargetIsField reports whether the word after the preposition at
+// words[k] names a field: determiners are skipped, "as is" is no target, and a
+// connector, storage or pipeline noun is not a field.
+func fieldCopyTargetIsField(words []string, k int) bool {
+	t := k + 1
+	for t < len(words) && containsWord(fieldCopyDeterminers, words[t]) {
+		t++
+	}
+	if t >= len(words) {
+		return false
+	}
+	if words[k] == "as" && (words[t] == "is" || words[t] == "it") {
+		return false // "copy the id field as is": keep it unchanged
+	}
+	return !containsWord(fieldCopyNotTargets, words[t])
+}
 
 // hasFieldCopy reads "copy the user_id field to customer_id" as field.set
 // with "from". It is narrow on purpose, because a false positive rejects a
 // correct pipeline: "copy" must be followed by a field noun not preceded by
 // "every"/"all"/"each", and then by "to"/"into"/"as" and a target that is
-// not a connector or storage noun.
+// not a connector, storage or pipeline noun (determiners are skipped, and
+// "as is" has no target).
 func hasFieldCopy(words []string) bool {
 	verbs := inflectAll([]string{"copy", "duplicate"})
 	nouns := pluralize(fieldNouns)
@@ -549,7 +573,7 @@ func hasFieldCopy(words []string) bool {
 				break
 			}
 			for k := j + 1; k < len(words) && k <= j+fieldCopyWindow; k++ {
-				if containsWord(encodePrepositions, words[k]) && k+1 < len(words) && !containsWord(fieldCopyNotTargets, words[k+1]) {
+				if containsWord(encodePrepositions, words[k]) && fieldCopyTargetIsField(words, k) {
 					return true
 				}
 			}

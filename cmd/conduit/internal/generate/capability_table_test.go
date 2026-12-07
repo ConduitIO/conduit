@@ -43,6 +43,16 @@ func TestExtractCapabilities_NewProcessorTags(t *testing.T) {
 		{"copy every field is not a field copy", "copy every field to s3", nil},
 		{"copy between connectors is not a field copy", "copy kafka to s3", nil},
 		{"copy the table is not a field copy", "copy the customers table from postgres to s3", nil},
+		// #3594 review: a determiner, "as is" or a pipeline noun after the
+		// preposition made these read as a field copy, which rejects a correct
+		// pipeline.
+		{"as is is no target", "copy the id field as is from postgres to kafka", nil},
+		{"as-is is no target", "copy the id field as-is to kafka", nil},
+		{"destination topic is not a field", "copy the name field to the destination topic", nil},
+		{"the output is not a field", "duplicate the id field into the output", nil},
+		{"the sink is not a field", "copy the id field to the sink", nil},
+		{"a determiner before a real target", "copy the user_id field to the customer_id field", []string{capSet}},
+		{"a determiner before a real target, into", "copy the email column into the contact_email column", []string{capSet}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := extractCapabilities(tc.prompt); !slices.Equal(got, tc.want) {

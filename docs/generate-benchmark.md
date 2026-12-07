@@ -157,28 +157,30 @@ captured under the old prompt.
   8/39, the remaining work is in the retry feedback and in capability extraction.
 - **A missing processor is fed back by name** ("the request asks to split batched records; add a
   processor: `builtin:split`") instead of by the judge's internal tag.
-- **A request that mentions sensitive data fails closed, keyed on the noun.** If the request names a
-  sensitive noun (ssn, email, password, phone, card number, dob, address, iban, account number,
-  token, api key, passport, national id, tax id, health terms, and others, in plural, snake_case and
-  camelCase forms), the result is `generate.sensitive_intent_unverified` and nothing is written,
-  whatever the capability judge extracted and whatever the verb is, unless a `field.exclude` (or a
-  `field.set` with a constant value) with no condition is configured on that exact data field,
-  `.Payload.After.<field>` and also `.Payload.Before.<field>` when the source may emit a before image,
-  or the user passed `--allow-sensitive-passthrough`, which accepts that the fields flow through
-  unmodified. A standalone plugin name, a script, a field that merely contains the noun and a
-  template that reads the record broadly never satisfy it. "Copy users including emails" is refused
-  without the flag; that false positive is intended. A generic category (a qualifier such as
-  private, personal, sensitive, confidential, protected, identifying or contact within three words
-  before data, info, details, fields, columns or records; also PII and PCI data) names no field and
-  always fails unless the flag is passed; the error asks the user to name the fields, and its
-  suggested fix is a `field.exclude` on both the After and Before side, the form the capability judge
-  also accepts.
-  `--json` reports `sensitiveNouns` and `sensitivePassthrough` on success and the coded error on
-  failure. Non-English and homoglyph input is tracked in #3603.
+- **A request to remove, mask or protect data is verified structurally, and fails closed.** Every
+  field the request names (a sensitive word such as ssn, email, salary or "customer name", an
+  identifier such as `user_mail`, or a "customer name field" phrase, in English, Spanish, German or
+  French) must be removed by a `field.exclude`, or masked by a `field.set` with a constant value,
+  with no condition, on EVERY source-to-destination record path: `.Payload.After.<field>` and, where
+  the source may emit a before image, `.Payload.Before.<field>` too. A processor on one destination
+  or one of two sources covers only its own paths, and a later rename onto the field, a `field.set`,
+  a `field.convert` or a decode voids the protection. A rename or copy of the field, or a script,
+  webhook, AI or standalone processor that runs before the removal, leaves the data exposed. Otherwise
+  the result is `generate.sensitive_intent_unverified` and nothing is written, unless the user passed
+  `--allow-sensitive-passthrough`, which accepts that the fields flow through unmodified. A request
+  whose protective words name no field ("drop duplicates", "de-identify customer rows") cannot be
+  verified and is refused before any provider call with `generate.sensitive_intent_unsupported`. A
+  generic category (private, personal, sensitive, confidential, GDPR, HIPAA, PII) names no field and
+  always fails unless the flag is passed. `--json` reports `intent.verified: false` whenever the flag
+  was what let a request through. A false positive is intended: "copy users including emails" needs a
+  processor or the flag.
 - **The capability table knows `flatten`, `field.hoist`, a field copy (`field.set` with `from`) and
-  the standalone `ai.embed`.** `debezium.encode` is not in the table: it is not registered as a
-  built-in processor in this tree, and a capability the binary cannot satisfy would be permanently
-  unsatisfiable.
+  the standalone `ai.embed`.** `debezium.encode` is registered as a built-in processor (#3557), so
+  the grounded prompt lists it and a model can emit it, and the validate gate resolves it. It is
+  still not a capability tag: no request in the eval corpus asks for Debezium-compatible output, so
+  a rule for it could not be measured for recall, and a rule that fires on "read from debezium" or
+  "unwrap the debezium envelope" would reject correct pipelines, which is the failure #2943 is about.
+  Add the tag with a corpus request that asks for it.
 
 Because the prompt changed, every committed transcript is stale. The `test` job logs a warning and
 treats the replay golden as informational; the advisory `generate-eval (replay)` job, which runs
