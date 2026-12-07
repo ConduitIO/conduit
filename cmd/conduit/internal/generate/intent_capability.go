@@ -139,10 +139,15 @@ var fieldActionRules = []fieldActionRule{{
 // read "set" as acting on "the id field" (#2943).
 var keepVerbs = []string{"keep", "retain", "preserve", "leave", "include", "copy", "pass", "forward"}
 
-// nonFieldObjects are things a standalone "rename" or "mask" is plainly
-// aimed at when no field or sensitive noun sits beside it ("rename the topic
-// to orders_v2"). Deny-list on purpose: a miss here only restores today's
-// behavior, while a wrong entry would hide a real masking request, so the
+// nonFieldObjects are things a standalone "rename" is plainly aimed at when
+// no field or sensitive noun sits beside it ("rename the topic to
+// orders_v2"). It applies to rename ONLY. For "mask" and "redact" a container
+// noun is not a non-field object: "mask the table contents", "mask table
+// rows", "redact the stream" and "redact the topic" ask to mask that
+// container's data, and suppressing them loses a masking request that main
+// extracts today (a fail-open exposure miss; see TestExtractCapabilities_
+// MaskContainerRequests). Deny-list on purpose: a miss here only restores
+// today's behavior, while a wrong entry would hide a real request, so the
 // list holds only nouns that are never fields.
 var nonFieldObjects = []string{
 	"topic", "table", "pipeline", "connector", connFile, "bucket", "stream", "queue",
@@ -596,6 +601,10 @@ const standaloneWindow = 3
 // field.rename request, "rename ts to timestamp" and "mask the credit card
 // number" are.
 //
+// The denied-object rule applies to rename cues only (renameForms). A mask or
+// redact cue is never suppressed by a container noun: doubt about a masking
+// request resolves to "cue".
+//
 // A field or sensitive noun ANYWHERE in the cue's clause (tokens up to a
 // sentence break) wins over a denied object: "rename the kafka topic and the
 // user_id field" renames a field. Only a clause with no such noun is
@@ -605,9 +614,15 @@ func standaloneCue(tokens, standalone []string) bool {
 	forms := inflectAll(standalone)
 	fields := pluralize(append(append([]string{}, fieldNouns...), sensitiveNouns...))
 	denied := pluralize(nonFieldObjects)
+	renames := inflectAll([]string{capRename})
 	for i, w := range tokens {
 		if !forms[w] {
 			continue
+		}
+		if !renames[w] {
+			// Invariant 6 (never silently drop a masking request): the
+			// deny-list is for rename only.
+			return true
 		}
 		fieldish := false
 		for j := i - 1; j >= 0 && tokens[j] != breakStop; j-- {

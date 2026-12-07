@@ -9,6 +9,14 @@ name: generate-eval-live
 # (live_eval_test.go) is the whole implementation; this file only schedules
 # it and publishes what it wrote.
 #
+# # Trigger state: dispatch only until the environment is protected
+#
+# The weekly `schedule` trigger is removed in this change and must be
+# re-added by DeVaris only after the `generate-eval` environment has a
+# required reviewer, a `main`-only deployment branch policy and the key as an
+# environment secret (see "REQUIRED repository settings"). Until then this
+# workflow runs only when someone dispatches it by hand.
+#
 # # No PR-reachable trigger, ever
 #
 # This workflow holds ANTHROPIC_API_KEY. A `pull_request` or
@@ -36,7 +44,8 @@ name: generate-eval-live
 # The summary and artifact are published in every case.
 #
 # Cost: measured at about $1.31 per pass over the 28-request corpus (the
-# 2026-10-08 capture: 3 passes, $3.93), so ~$4 a weekly run and ~$17 a month.
+# 2026-10-08 capture: 3 passes, $3.93), so ~$4 a run (~$17 a month once the
+# weekly schedule is re-enabled).
 # A manual dispatch is capped at 5 passes (~$6.50), below. Bounded by
 # captureProvider's call and token ceilings, the test's own 35-minute
 # deadline, and timeout-minutes.
@@ -58,15 +67,21 @@ name: generate-eval-live
 #     only to jobs that pass the environment's protection rules.
 #
 # As of this change the environment has no protection rules and the key is
-# repository-scoped, so neither holds. generate-capture.yml uses the same
+# repository-scoped, so neither holds, which is why `schedule` is not enabled. generate-capture.yml uses the same
 # `generate-eval` environment and the same secret and has the same exposure.
 # Fix the settings before the first dispatch of either workflow.
 
 on:
-  schedule:
-    # Mondays 06:00 UTC, offset from trigger-nightly (00:00), flake-hunt
-    # (03:30) and chaos (04:45).
-    - cron: '0 6 * * 1'
+  # TODO(DeVaris): the weekly `schedule` trigger is deliberately NOT here. The
+  # `generate-eval` environment has no protection rules and ANTHROPIC_API_KEY
+  # is a repository secret (verified against the API on 2026-12-07), so a
+  # schedule would start spending and exposing the key on the first Monday
+  # after merge. After the two REQUIRED settings above are done, re-add:
+  #
+  #   schedule:
+  #     # Mondays 06:00 UTC, offset from trigger-nightly (00:00), flake-hunt
+  #     # (03:30) and chaos (04:45).
+  #     - cron: '0 6 * * 1'
   workflow_dispatch:
     inputs:
       passes:
@@ -105,7 +120,7 @@ jobs:
           PASSES: ${{ inputs.passes }}
         run: |
           set -euo pipefail
-          # Empty on a scheduled run; the test then uses its default.
+          # Empty when not given; the test then uses its default.
           # Capped at 5: each pass costs about $1.31 of API spend.
           if [ -n "$PASSES" ] && ! [[ "$PASSES" =~ ^[1-5]$ ]]; then
             echo "::error::passes must be an integer between 1 and 5, got '$PASSES'"
