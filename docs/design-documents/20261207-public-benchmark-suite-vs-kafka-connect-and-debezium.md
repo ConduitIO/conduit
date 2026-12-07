@@ -28,7 +28,7 @@ document does not repeat it. It adds what that document does not cover and what 
 - **Where Conduit loses, up front.** The only committed like-for-like result Conduit has against Connect on a
   broker-bound path is the Kafka arm, and under this document's noise-floor definition it is a **resolved loss**:
   Conduit's median is 3.82% below Connect's (ratio 0.962), against a resolution threshold of 2.48%, in 5 of 5 rounds
-  (see _Inventory_ and _Method_). It is about 1.5 times the threshold, so the size is only just resolved and the
+  (see _Inventory_ and _Method_). It is about 1.5 times the threshold, so it is resolved, though not by a wide margin, and the
   direction is not in doubt. The plan reports it and does not wait for it to close.
 - **Setup first, runs later.** DeVaris asked for the setup to be documented and vetted now. This document is that; it
   also lists every unverified premise with the step that verifies it (_UNVERIFIED register_), and no run is made
@@ -116,11 +116,18 @@ in the environment spec (the size is in the _UNVERIFIED register_; decision 6).
   `consumer.override.*`), both with a fresh consumer group per run; the exact setting names are checked against the
   connector specs in G1.
 - **W4 is a control, not a result.** Its job is to show the broker and producer are not the limiter in W1, and to give a
-  floor for every Kafka-destination number. The rule, pre-registered: let C be the broker-ceiling arm's rate (same record
+  floor for every Kafka-destination number. The rule, pre-registered: let C be the broker-ceiling arm's rate (same
+  record
   size, partitions, `acks=all`, compression and producer count, on the same broker host). A workload's Kafka-destination
   arm that delivers **at least 80% of C** is labelled "broker-bound: this number measures the broker"; between 50% and
   80% "near the broker limit"; below 50% no label. The 80% and 50% cut-offs are judgment, calibrated against the
-  measured C in G2 before any publication run and then frozen. Today's W1 numbers (Conduit about 152,700/s on a Kafka
+  measured C in G2 and then frozen **before any W1 run**, so the cut-offs cannot be chosen after seeing the Kafka-
+  destination results.
+  The reasoning: 80% is the point past which a further 25% of broker headroom would be needed to see a difference; 50%
+  is
+  the point below which a broker at half its ceiling is unlikely to be the limiter. Calibration uses C and the W4 arms
+  only (does the control reproduce C within its own A/A floor); it never looks at a W1 rate. Today's W1 numbers
+  (Conduit about 152,700/s on a Kafka
   arm at 39% to 44% of a loader ceiling, not of a broker ceiling) cannot be placed on this scale: no broker ceiling has
   been measured.
 - **Topic format is an open interface question, not an assumption.** The JDBC sink needs a schema'd record (JSON with an
@@ -173,8 +180,23 @@ shipped durability settings (the kit's `max_wal_size` and `checkpoint_timeout` s
 and apply to both sides); sink commit/ack happens only after the destination write is durable, so no offset commit,
 flush or Conduit ack before it, no `linger`-style change that acknowledges early, and no `sdk.batch.*` or Connect
 `offset.flush.interval.ms` value that lets a record be acknowledged upstream before it is written downstream
-(`CLAUDE.md`, invariant 1). The check reads each arm's resolved config and fails the publication on any lowered
-setting; its fixtures include one per setting above. Batch size and delay may change, because they trade latency for
+(`CLAUDE.md`, invariant 1). **Where each setting is read from**, captured by the harness into the run directory and
+read by `publish_check.py`:
+
+| Side and setting | Source the harness captures |
+| --- | --- |
+| Connect producer and consumer (`acks`, idempotence, offsets) | The worker's `ProducerConfig values` and `ConsumerConfig values` log dumps, plus `GET /connectors/<name>/config` for each connector |
+| Debezium and sink connector settings | `GET /connectors/<name>/config` and `GET /connector-plugins` for the version |
+| Source and destination Postgres (`synchronous_commit`, `fsync`, `full_page_writes`) | `SHOW ALL` on each instance at the start of each session |
+| Broker (`min.insync.replicas`, topic configs) | `kafka-configs --describe --all` for the broker and each topic |
+| Conduit (Kafka destination `acks`, batching, Postgres and S3 settings) | The pipeline YAML as run, plus each connector's specification defaults at the pinned version |
+
+**A setting the check cannot read fails the publication closed**, never passes by omission. The clause "no ack before
+the
+write is durable" is **not a configuration check**: it is an engine property (invariant 1) and cannot be proved from
+settings. It is enforced by the **correctness checker on the SIGKILL sessions**, where an acknowledged-then-lost record
+shows as a loss. The config fixtures cover the settings in the table; the kill sessions cover the property. Batch size
+and delay may change, because they trade latency for
 throughput without lowering the guarantee; that is stated beside any tuned number.
 
 **Tunings that help Connect and Debezium, applied in tier 2.** Each cites the vendor document that recommends it, in the
@@ -211,8 +233,8 @@ both "component" and "whole pipeline" figures instead of choosing the one that f
 | **Sustained throughput** | Delivered records per second at the sink over a 60 s window after warmup (justified in _Method_, with a 10-minute confirmation window on the headline pairs), counted at the sink (`wc -l`, `SELECT count(*)`, topic end offsets), never from engine metrics. Offered load **above the fastest arm's capacity** (otherwise a fast arm reports the offered load, not its capacity), from a loader whose measured ceiling is at least 3x the fastest arm | The ceiling rule and the A/A rule in `README.md`; inadmissible arms are listed with the reason and no number |
 | **End-to-end p50 and p99 latency at fixed offered load** | **Open-loop** probe: records are scheduled at a fixed rate and each carries its **intended send time**, so a stalled pipeline cannot hide delay (coordinated omission). The observer timestamps arrival on the **same host** as the loader, so no cross-host clock error enters. Kafka: consume the output topic. Postgres: poll the destination for probe rows at a fixed short interval. S3: list and read the object, so S3 latency includes the flush interval by design. Percentiles from an HDR histogram, p50, p99, p99.9 and the max. **Loads are set per pair, after the capacity pass:** for each Conduit-engine-vs-Connect pair, 60% of that pair's slower arm's measured capacity (plus 80% for the headline engine pair), so both arms of a pair run at the same offered rate and neither sits at low utilisation because a slower engine exists elsewhere. **Every latency arm has an A/A twin** in the same session, and a latency pair is resolved by the same rule as throughput | An arm whose backlog grows across the window is reported saturated with no latency (the `lag.py` rule). The observer's polling interval is published beside every latency figure, because it sets the resolution |
 | **CPU and RSS per record** | cgroup `cpu.stat` usage and `memory.peak` (or sampled RSS) per container over the window, divided by records delivered. JVM warmup is excluded by the warmup round; JIT-warm and cold-start footprints are both published | Reported for the arms at **the same delivered rate** (the fixed-load session), because a per-record figure at different rates compares different loads. `operator-shape.py`'s refusal to call an unequal-work memory ratio an efficiency claim is kept |
-| **Startup time and recovery time after SIGKILL** | Startup: process start to first record delivered. Recovery: `kill -9` of the worker or Conduit process mid-stream under load, restart by the supervisor (compose restart policy, same for both), time to the first new record at the sink and to the backlog returning to its pre-kill level. Five kills per arm, spaced. **Recovery is decomposed** (process up, group or slot re-attached, first record, backlog drained) so a timeout shows as its own segment, and the timeouts in force are published beside the number (see _Recovery timeouts_ below) | The correctness check below runs on the recovered stream: recovery that loses or reorders records is a failure, not a fast result |
-| **Correctness** | Every record carries a unique id and a payload checksum written by the loader. After the run a checker reads the **sink** and verifies each id appears exactly the expected number of times, with the right checksum, in per-partition order. W1: compare against the loader's change log. W2: compare the destination table's content hash with a reference computed by the loader, **and count applied writes through an append-only audit**: an upsert table collapses a redelivered record into one row, and a table cannot show order, so the correctness session installs one identical row-level `AFTER INSERT OR UPDATE` trigger on the destination table that appends (id, loader sequence, audit serial) to an audit table. A redelivered upsert fires the trigger again, so duplicates are countable, and the audit serial shows order per key. The trigger adds write cost on both sides equally, so the throughput rounds run **without** it and the correctness session runs with it; the checker's own test proves a replayed upsert is counted (G8). W3: parse every object. A run with any loss is **invalid** and shown as such. Duplicates are counted and reported: at-least-once permits them after a crash, and the page says how many each system produced | A throughput number from a run that failed correctness is withheld. Correctness is verified at the sink, not from engine counters, as with throughput |
+| **Startup time and recovery time after SIGKILL** | Startup: process start to first record delivered. Recovery: `kill -9` of the worker or Conduit process mid-stream under load, restart by the supervisor (compose restart policy, same for both), time to the first new record at the sink and to the backlog returning to its pre-kill level. Five kills per arm, spaced. **Recovery is decomposed** (process up, group or slot re-attached, first record, backlog drained) so a timeout shows as its own segment. **Every boundary is timed from outside the engines**, never from engine logs, which differ between the two sides: process up from the container runtime, slot re-attach from `pg_replication_slots.active` and `active_pid` polled on the source Postgres, group re-join from `kafka-consumer-groups --describe` member assignment, first record and drain from sink arrival, and the timeouts in force are published beside the number (see _Recovery timeouts_ below) | The correctness check below runs on the recovered stream: recovery that loses or reorders records is a failure, not a fast result |
+| **Correctness** | Every record carries a unique id and a payload checksum written by the loader. After the run a checker reads the **sink** and verifies each id appears exactly the expected number of times, with the right checksum, in per-partition order. W1: compare against the loader's change log. W2: compare the destination table's content hash with a reference computed by the loader, **and count applied writes through an append-only audit**: an upsert table collapses a redelivered record into one row, and a table cannot show order, so the correctness session installs one identical row-level `AFTER INSERT OR UPDATE` trigger on the destination table that appends (id, loader sequence, audit serial) to an audit table. A redelivered upsert fires the trigger again, so duplicates are countable, and the audit serial shows order per key. The trigger adds write cost on both sides equally, so the throughput rounds run **without** it. **The correctness session and every W2 SIGKILL session run with it**, because duplicates occur at the crash. The audit counts **applied writes, not deliveries**, so two cases must be accounted for rather than assumed. (1) Conduit's Postgres destination emits `ON CONFLICT ("id") DO UPDATE` for an id-plus-payload table, which fires the UPDATE trigger, but emits `DO NOTHING` when every column is a key, which fires nothing: **the W2 table keeps a non-key payload column** (the 256-byte shape), and the checker refuses a table where every column is a key. (2) A sink that collapses duplicate keys inside one batch before the database (Conduit's batching, or the JDBC driver with `reWriteBatchedInserts`) would undercount: the loader therefore never sends the same key twice within one source batch in the clean run, and the **replay test below** measures what each real sink does with a duplicate inside a batch and across batches, and the page states the result as a limit of the method. W3: parse every object. A run with any loss is **invalid** and shown as such. Duplicates are counted and reported: at-least-once permits them after a crash, and the page says how many each system produced | A throughput number from a run that failed correctness is withheld. Correctness is verified at the sink, not from engine counters, as with throughput |
 
 What the checker will find is not assumed. Conduit and Connect are both at-least-once across a crash, so duplicates
 after SIGKILL are expected from both; "exactly the expected number of times" means exactly once on a clean run and a
@@ -232,16 +254,20 @@ counted, bounded duplicate window after a kill.
   Sync offset is measured and published, and a latency figure smaller than that offset is withheld.
 - **Steal.** `vmstat` steal is recorded per window; a round above 1% is disqualified and the maximum is published
   (earlier document, rule 4). Nothing else runs on the hosts during a session.
-- **Windows.** Throughput is a 60 s window per round. Justification: `METHODOLOGY.md` measured the A/A floor falling from
-  about 13% at 30 s to about 3% at 60 s on a laptop, and 60 s is the length the kit's committed AWS floors (0.4% to 2.5%)
+- **Windows.** Throughput is a 60 s window per round. Justification: `METHODOLOGY.md` measured the A/A floor falling
+  from
+  about 13% at 30 s to about 3% at 60 s on a laptop, and 60 s is the length the kit's committed AWS floors (0.4% to
+  2.5%)
   were measured at, so the floor definition below is calibrated for it. 60 s is short for a "sustained" claim with JVM
   GC and S3 object rotation in the path, so every **headline pair** (tier 2, each workload, each engine) also gets one
   **10-minute confirmation window**: long enough to span many GC cycles and several hundred S3 rotations, short enough
   to afford (about 3 h of the full pass, see _Cost_). The confirmation rate must agree with the 5-round median within
   the pair's floor; if it drifts further the page shows the 10-minute figure and says the 60 s rounds overstated or
   understated it. A 24-hour soak is the roadmap's separate gate, not this suite.
-- **Recovery timeouts.** A `kill -9` restart is dominated by timeouts unless they are pinned. In scope and pre-registered
-  after the G9 spike: Postgres `wal_sender_timeout` and the TCP keepalive settings (a killed client's walsender keeps the
+- **Recovery timeouts.** A `kill -9` restart is dominated by timeouts unless they are pinned. In scope and pre-
+  registered
+  after the G9 spike: Postgres `wal_sender_timeout` and the TCP keepalive settings (a killed client's walsender keeps
+  the
   slot active until they fire; this bounds both W1 arms and is the same Postgres on both sides), Connect
   `scheduled.rebalance.max.delay.ms` (300 s default) and the consumer `session.timeout.ms` and `heartbeat.interval.ms`,
   Debezium's restart backoff, and Conduit's pipeline restart backoff. Tier 2 sets the Connect ones to the lowest values
@@ -254,9 +280,12 @@ counted, bounded duplicate window after a kill.
 - **Reporting.** Median with min to max and the interquartile range, and every per-round value in the committed CSV.
   No best-of.
 - **A/A noise floor, both sides.** Every arm has an identical twin in the same session, so each pair's floor is
-  measured on the arm being compared. **One definition, the one `.github/scripts/bench_engine_compare.py` uses.** An
+  measured on the arm being compared. **One definition, which extends the one
+  `.github/scripts/bench_engine_compare.py` uses.** An
   arm's floor is the larger of (a) how far its A/A twin's median is from its own median, and (b) the half-range of its
-  own round samples, each as a fraction of its median. A pair's floor is the larger of the two arms' floors. A pair is
+  own round samples, each as a fraction of its median. A pair's floor is the larger of the two arms' floors. The
+  script computes only the reference arm's floor; taking the
+  larger of both is the extension, it is more conservative, and it changes nothing on the committed Kafka run. A pair is
   **resolved** only when its median delta exceeds `max(2 x pair floor, 2%)`; otherwise the page says "within noise" and
   states the width. Recomputed on the committed Kafka run: Conduit floor 1.06%, Connect floor 1.24%, threshold 2.48%,
   delta 3.82%, so resolved. The half-range of five samples is itself noisy, which is a threat, not a licence to use a
@@ -431,12 +460,12 @@ double-counted in the total.
 | G21 | **Runbook** `docs/operations/benchmarks.md` (symptom, diagnosis, remediation for a disputed or stale number) | None | 0.5 | 3 | no |
 | G22 | **Intended-send-time Kafka producer** for the live W2 and W3 latency feed (open loop; stamps each record with its scheduled time) | Nothing | 1.5 | 2 | no |
 | G23 | **G9 timeout spike**: enumerate and measure `wal_sender_timeout`, keepalives, rebalance delay, session timeout and Conduit restart backoff; write the pinned values | Nothing | 2.0 | 2 | no |
-| | **Total build** | | **55.0 (46 to 70)** | | |
+| | **Total build** | | **55.0 (45 to 70)** | | |
 
 Arithmetic: 4.5 + 1.5 + 2.0 + 2.0 + 8.0 + 1.5 + 4.5 + 4.0 + 4.0 + 1.5 + 1.5 + 0.5 + 4.5 + 2.0 + 1.0 + 1.5 + 2.5 + 2.0 +
 1.0 + 1.0 + 0.5 + 1.5 + 2.0 = **55.0**. Review: twenty-one Tier 2 PRs at 0.25 = 5.25, one Tier 3 (G21) at 0.125, and G14
 (Tier 1) at 0.5, so 5.875, about **6.0**, giving about **61 agent-days** point. The range is the sum of the per-item
-ranges where given and 15% either side elsewhere, so about **52 to 76 including review**; it is a judgment, not a
+ranges where given and 15% either side elsewhere, so about **51 to 76 including review**; it is a judgment, not a
 statistic. The earlier document estimated 17.0 build days for the items marked Old, so **about 38 build days are new**
 (some Old items grew: G5 from 2.0 to 8.0, G13 and G14 slightly). The earlier estimate of 25.5 new days omitted the
 loader-jitter arm, network and clock measurement, the runbook, the intended-timestamp producer, the G9 spike, the
@@ -470,9 +499,10 @@ one `c6i.8xlarge` plus three `c6i.4xlarge` plus two high-throughput volumes and 
 | **SIGKILL sessions** | 12 arms (3 systems x 4 workloads) x 25 min | 5.0 | $21 |
 | **Confirmation windows** | 12 headline arms (3 systems x 4 workloads) x 15 min | 3.0 | $13 |
 | **Full publication pass** | | **38.0** | **about $158** |
-| **Lean pass** (tiers 1 and 2 only, one latency load, 6 kill sessions): 36 arms x 6 + 12 arm-loads x 6 = 288 runs x 3.0 min = 14.4 h, plus 2.5 h of kills | | 16.9 | **about $71** |
+| **Lean pass** (tiers 1 and 2 only, the headline engine pair only, one latency load, 6 kill sessions): 36 arms x 6 + 16 arm-loads x 6 = 312 runs x 3.0 min = 15.6 h, plus 2.5 h of kills | | 18.1 | **about $75** |
 
-Arithmetic: 15.6 + 14.4 + 5.0 + 3.0 = 38.0; 38.0 x 4.17 = 158.5. Lean: 14.4 + 2.5 = 16.9; 16.9 x 4.17 = 70.5.
+Arithmetic: 15.6 + 14.4 + 5.0 + 3.0 = 38.0; 38.0 x 4.17 = 158.5. Lean: 15.6 + 2.5 = 18.1; 18.1 x 4.17 = 75.5. The 16
+latency arm-loads are the headline pair with twins (4 arms) at one load, times 4 workloads.
 
 Cost to build and publish:
 
@@ -493,9 +523,9 @@ Cost to build and publish:
 Sum: 25 + 50 + 33 + 25 + 50 + 8 + 158 + 158 + 158 + 5 = 670. **The $700 cap check:** the point estimate fits under $700
 with $30 of headroom and with the full reserve counted. It does **not** hold at the top of the range: a repeated
 validation run or a second full re-run goes past it. Two ways to keep inside $700 are to make the reserve a lean pass
-(point $583) or to hold the cap and stop at the lean pass if it binds. This is decision 8; the cap is DeVaris's number.
+(point $587) or to hold the cap and stop at the lean pass if it binds. This is decision 8; the cap is DeVaris's number.
 
-**Recurring**: about **$158 per minor release** for the full pass, **$71** lean. The range allows for the `us-west-1`
+**Recurring**: about **$158 per minor release** for the full pass, **$75** lean. The range allows for the `us-west-1`
 price premium and for validation runs that must be repeated. Nothing in this PR launches an instance or spends money.
 
 ## UNVERIFIED register
@@ -514,8 +544,8 @@ No item here is relied on for a number; each is resolved before the measurement 
 | Connect default heap | The kit sets no `HEAP_OPTS`; the Debezium entrypoint exports `KAFKA_HEAP_OPTS` only when `HEAP_OPTS` is set, so Apache's `connect-distributed.sh` default applies. Confirm with `ps` inside the container | G3, G11 |
 | Conduit Kafka source and Postgres destination consume the JDBC-sink topic format at no extra processor cost; names of `readFromBeginning` and the Connect `auto.offset.reset` override | Spike: produce the topic, run both pipelines, write the difference into the non-equivalence list; read both connector specs | G1 |
 | Recovery is not dominated by `scheduled.rebalance.max.delay.ms`, `session.timeout.ms` or `wal_sender_timeout` (and what the Conduit pipeline restart backoff is) | Spike: kill and restart with defaults and with lowered timeouts, decompose the recovery segments, choose the pinned values | G9 spike (G23) |
-| The audit-table trigger counts a redelivered upsert and shows order | Checker fault-injection test: replay an upsert, see two audit rows | G8 |
-| Broker-bound cut-offs (80% and 50% of the broker ceiling) | Measure the ceiling, check the labels against the observed W1 rates, then freeze | G2 |
+| The audit-table trigger counts a redelivered upsert and shows order, through each **real** sink | Replay a known duplicate set (in one batch and across batches) through the Conduit Postgres destination and through the JDBC sink with the trigger installed, and expect the audit rows; a fake sink alone is not enough | G8 |
+| Broker-bound cut-offs (80% and 50% of the broker ceiling) | Measure C and the W4 arms only, confirm the control reproduces C within its A/A floor, and freeze the cut-offs before any W1 run; never tuned to W1 rates | G2 |
 | Kill-session length (25 min) and the per-run overhead (3.0 min) | Replace with measured values from the validation runs and recompute the cost tables | G5, G9 |
 | Network round trip and Time Sync clock offset on the chosen layout | Measure on the smoke run and publish; withhold any latency figure below the offset | G20 |
 | Loader scheduling error is small against the latencies reported | No-pipeline arm: loader to observer directly; subtract or report | G19 |
@@ -547,7 +577,7 @@ No item here is relied on for a number; each is resolved before the measurement 
    DeVaris's.
 8. **Spend.** Approve a cap. Recommended cap for build through first publication: **$700**. The point estimate is about
    $670 with a full re-run reserve, so it fits with little headroom, and the range tops out near $850. If the cap
-   binds, stop at the lean pass (about $71). Say if you prefer $850 for one full re-run. No spend happens until this
+   binds, stop at the lean pass (about $75). Say if you prefer $850 for one full re-run. No spend happens until this
    is approved.
 9. **Redpanda Connect** stays a "not measured" row. **Withdrawal policy** is as in the earlier document, rule 10.
 10. **Versions.** Move the kit to the current stable of every competitor component (G11) before any run, accepting that
