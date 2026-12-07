@@ -54,6 +54,9 @@ in the same directory:
         wires in `KAFKA_TOPIC_CONFIG_UNREADABLE` and `KAFKA_MIRROR_RECOVERY_UNBOUNDED`:
         `python3 .github/scripts/kafka_pin_gate.py` (also run by `make release-check`). A release that pins a Kafka
         connector without both refusals is blocked (#3564).
+  - [ ] `kafkaMirrorFirstRelease` in `pkg/kcmigrate/emit/finish.go` has an entry for the compiled connector version and
+        the entry names this release or an earlier one:
+        `python3 .github/scripts/kafka_mirror_release_gate.py vX.Y.Z` (also run by `make release-check`, #3680).
 - [ ] **[`conduit-connector-generator`](https://github.com/ConduitIO/conduit-connector-generator)**:
   - [ ] Run `scripts/get-compare-link.sh ../conduit-connector-generator/`
   - [ ] Run `../conduit-connector-generator/scripts/bump_version.sh` if needed.
