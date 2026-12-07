@@ -233,6 +233,7 @@ func (s *Server) write(w http.ResponseWriter, r *http.Request, name string, cfg 
 		return
 	}
 	accept := acc.codes
+	var prior *priorAcceptance
 	// guard: kc-accept-codes-carry-over tests=TestPut_AcceptanceBelongsToTheConfig|TestRecreateAfterSoftDelete_KeepsAcceptedCodes
 	if !acc.present && err == nil && reflect.DeepEqual(rec.Config, cfg) {
 		// The same config again, as Strimzi and Terraform send it on every
@@ -240,8 +241,9 @@ func (s *Server) write(w http.ResponseWriter, r *http.Request, name string, cfg 
 		// them and the request is a no-op, not a new 409. A changed config
 		// gets no such carry-over: it has to name its own codes.
 		accept = rec.AcceptedGapCodes
+		prior = &priorAcceptance{codes: rec.AcceptedGapCodes, set: rec.AcceptedGaps}
 	}
-	tr, rf := s.translate(ctx, name, cfg, kept, accept)
+	tr, rf := s.translate(ctx, name, cfg, kept, accept, prior)
 	if rf != nil {
 		s.countRefusal(rf, cfg)
 		s.writeRefusal(ctx, w, rf)
@@ -295,7 +297,7 @@ func restoreHidden(cfg, stored map[string]string) (kept map[string]bool, rf *ref
 
 func (s *Server) countRefusal(rf *refusal, cfg map[string]string) {
 	ce, ok := conduiterr.Get(rf.err)
-	if !ok || (ce.Code != CodeTranslationBlocked && ce.Code != CodeGapAcceptanceRequired && ce.Code != CodeLiteralSecret) {
+	if !ok || (ce.Code != CodeTranslationBlocked && ce.Code != CodeGapAcceptanceRequired && ce.Code != CodeGapReacceptanceRequired && ce.Code != CodeLiteralSecret) {
 		return
 	}
 	class := "unknown"
@@ -336,6 +338,7 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request, name string, cfg
 		Name: name, Config: cfg, PipelineID: tr.pipeline.ID, Type: tr.role, Topics: tr.topics,
 		RequestedState: state, Generation: gen, Report: tr.report, CreatedAt: time.Now().UTC(),
 		AcceptedGapCodes: tr.accepted,
+		AcceptedGaps:     tr.acceptedSet,
 	}
 	// Last step: until the record exists the connector does not, to a
 	// client. A crash before this line leaves a marked pipeline that the
@@ -355,7 +358,7 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request, name string, cfg
 func (s *Server) update(w http.ResponseWriter, r *http.Request, rec *Record, cfg map[string]string, tr *translation) {
 	ctx := r.Context()
 	p, err := s.pipelines.Get(ctx, rec.PipelineID)
-	if reflect.DeepEqual(rec.Config, cfg) && slices.Equal(rec.AcceptedGapCodes, tr.accepted) {
+	if reflect.DeepEqual(rec.Config, cfg) && slices.Equal(rec.AcceptedGapCodes, tr.accepted) && reflect.DeepEqual(rec.AcceptedGaps, tr.acceptedSet) {
 		if err == nil {
 			if _, gen, _ := parseMarker(p.Config.Description); gen == rec.Generation {
 				// Nothing to do, and nothing is touched: Strimzi PUTs the same
@@ -381,7 +384,7 @@ func (s *Server) update(w http.ResponseWriter, r *http.Request, rec *Record, cfg
 	}
 	next := *rec
 	next.Config, next.Type, next.Topics, next.Report = cfg, tr.role, tr.topics, tr.report
-	next.AcceptedGapCodes = tr.accepted
+	next.AcceptedGapCodes, next.AcceptedGaps = tr.accepted, tr.acceptedSet
 	next.Generation = rec.Generation + 1
 	next.DeleteRefusedAt = nil // the connector has been dealt with since
 	tr.pipeline.Description = marker(rec.Name, next.Generation) + tr.pipeline.Description

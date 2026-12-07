@@ -17,9 +17,12 @@ package kcrest
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -52,6 +55,36 @@ type translation struct {
 	// accepted are the codes of the gaps the request accepted by name, sorted,
 	// from the run's own acceptedGaps. Empty when nothing was accepted.
 	accepted []string
+	// acceptedSet identifies the findings that were accepted; nil when nothing
+	// was.
+	acceptedSet *AcceptedGapSet
+}
+
+// priorAcceptance is the acceptance stored with a connector, carried over to a
+// request that names no codes (the same config sent again, a reconcile).
+type priorAcceptance struct {
+	codes []string
+	set   *AcceptedGapSet
+}
+
+// gapFingerprint identifies a finding: its code, the config path it is about
+// (empty for a note) and its reason, which names what differs. A reworded
+// reason is a new finding and needs acceptance again, which fails closed.
+func gapFingerprint(g migrate.Gap) string {
+	sum := sha256.Sum256([]byte(g.Code + "\x00" + g.Key + "\x00" + g.Reason))
+	return hex.EncodeToString(sum[:12])
+}
+
+// fingerprints returns the sorted distinct fingerprints of gaps.
+func fingerprints(gaps []migrate.Gap) []string {
+	var out []string
+	for _, g := range gaps {
+		if f := gapFingerprint(g); !slices.Contains(out, f) {
+			out = append(out, f)
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 // refusal is a request that is answered with an error and changed nothing.
@@ -136,7 +169,7 @@ func restExport(name string, cfg map[string]string) ([]byte, error) {
 // else a client could trip over (a bad class with an existing name is an
 // error about the class, not a conflict), and the caller checks for an
 // existing connector after this function has accepted the class.
-func (s *Server) translate(ctx context.Context, name string, cfg map[string]string, kept map[string]bool, accept []string) (*translation, *refusal) {
+func (s *Server) translate(ctx context.Context, name string, cfg map[string]string, kept map[string]bool, accept []string, prior *priorAcceptance) (*translation, *refusal) {
 	id, rf := pipelineID(name)
 	if rf != nil {
 		return nil, rf
@@ -185,15 +218,7 @@ func (s *Server) translate(ctx context.Context, name string, cfg map[string]stri
 	req.AcceptNamedOnly = true
 	res, err := migrate.Run(ctx, s.engine, req)
 	if err != nil {
-		if ce, ok := conduiterr.Get(err); ok {
-			switch ce.Code {
-			case migrate.CodeConnectorNameInvalid:
-				return nil, refuse(http.StatusBadRequest, CodeNameInvalid, ce.Message, "name", ce.Suggestion)
-			case kcmigrate.CodeInputUnreadable, kcmigrate.CodeInputUnrecognized, kcmigrate.CodeInputTooLarge:
-				return nil, &refusal{status: http.StatusBadRequest, err: err}
-			}
-		}
-		return nil, internalRefusal(err)
+		return nil, runRefusal(err)
 	}
 	reportJSON := fileContent(res, migrate.ReportFile)
 	if !res.OK {
@@ -213,6 +238,13 @@ func (s *Server) translate(ctx context.Context, name string, cfg map[string]stri
 
 	tr := &translation{pipeline: p, report: reportJSON, topics: topicsOf(p), accepted: acceptedCodes(res.Report)}
 	if len(tr.accepted) > 0 {
+		// Every blocking finding was accepted by name. Identify them, so the
+		// carry-over of a later request accepts only these.
+		all := unacceptedFor(res.Report, name, nil)
+		if rf := checkCarryOver(name, prior, all); rf != nil {
+			return nil, rf
+		}
+		tr.acceptedSet = &AcceptedGapSet{Version: acceptedGapSetVersion, Findings: fingerprints(all)}
 		tr.pipeline.Description += auditDescription(tr.accepted)
 		tr.warnings = append(tr.warnings, `199 conduit "kc.gaps_accepted"`)
 	}
@@ -313,6 +345,79 @@ type blockingFinding struct {
 	Fix          string `json:"fix,omitempty"`
 	Acceptable   bool   `json:"acceptable"`
 	AcceptHeader string `json:"accept_header,omitempty"`
+}
+
+// runRefusal is the answer to an error of migrate.Run: a name or input the
+// client got wrong is a 400, anything else an internal error.
+func runRefusal(err error) *refusal {
+	if ce, ok := conduiterr.Get(err); ok {
+		switch ce.Code {
+		case migrate.CodeConnectorNameInvalid:
+			return refuse(http.StatusBadRequest, CodeNameInvalid, ce.Message, "name", ce.Suggestion)
+		case kcmigrate.CodeInputUnreadable, kcmigrate.CodeInputUnrecognized, kcmigrate.CodeInputTooLarge:
+			return &refusal{status: http.StatusBadRequest, err: err}
+		}
+	}
+	return internalRefusal(err)
+}
+
+// checkCarryOver refuses a carried-over acceptance (prior is not nil: the
+// request named no codes and the stored ones were applied) that does not cover
+// every finding the translation holds now. Invariants 3 and 6: a rule upgrade
+// can add a finding that shares an accepted code, and the caller never
+// acknowledged it, so applying the stored codes would create a pipeline with a
+// gap nobody accepted. A record with only codes (no set, or another version)
+// proves nothing about which findings were seen, so it is re-accepted too.
+func checkCarryOver(name string, prior *priorAcceptance, current []migrate.Gap) *refusal {
+	if prior == nil {
+		return nil
+	}
+	// guard: kc-rest-carry-over-old-format tests=TestCarryOver_OldStoredFormatNeedsReacceptance
+	if prior.set == nil || prior.set.Version != acceptedGapSetVersion {
+		return reacceptRefusal(name, current, prior.codes,
+			"the acceptance stored with connector "+name+" holds only codes, written before the findings were recorded, so it cannot say which findings were accepted")
+	}
+	var fresh []migrate.Gap
+	for _, g := range current {
+		if !slices.Contains(prior.set.Findings, gapFingerprint(g)) {
+			fresh = append(fresh, g)
+		}
+	}
+	// guard: kc-rest-carry-over-new-finding tests=TestCarryOver_NewSameCodeFindingIsRefused
+	if len(fresh) > 0 {
+		return reacceptRefusal(name, fresh, prior.codes,
+			fmt.Sprintf("the stored acceptance of connector %s does not cover %d finding(s) the translation holds now (a rule changed since the codes were named)", name, len(fresh)))
+	}
+	return nil
+}
+
+// reacceptRefusal is the 400 kc.rest.gap_reacceptance_required answer, with
+// the findings that need acceptance and the header that accepts them with the
+// codes already stored.
+func reacceptRefusal(name string, gaps []migrate.Gap, stored []string, why string) *refusal {
+	findings := make([]blockingFinding, 0, len(gaps))
+	all := slices.Clone(stored)
+	for _, g := range gaps {
+		f := blockingFinding{Code: g.Code, Reason: g.Reason, Fix: g.Fix, Acceptable: g.Acceptable}
+		if g.Key != "" {
+			f.ConfigPath = "config." + g.Key
+		}
+		if g.Acceptable {
+			f.AcceptHeader = acceptHeaderLine([]string{g.Code})
+			if !slices.Contains(all, g.Code) {
+				all = append(all, g.Code)
+			}
+		}
+		findings = append(findings, f)
+	}
+	slices.Sort(all)
+	report, _ := json.Marshal(findings)
+	return &refusal{
+		status: http.StatusBadRequest, report: report, acceptHeader: acceptHeaderLine(all),
+		err: codedError(CodeGapReacceptanceRequired, why+": "+blockedMessage(name, findings), keyConnectorClass,
+			"read each finding in report, then resend the request with the header "+acceptHeaderLine(all)+
+				" to accept them; nothing was created or changed"),
+	}
 }
 
 // unacceptedFor lists the blocking findings of connector name that a run with

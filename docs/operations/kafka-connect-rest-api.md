@@ -130,9 +130,15 @@ Conduit-Accept-Gap-Codes: kc.default_differs,kc.delivery_semantics_differ
   pipeline's description ends with `Gaps accepted over REST by Conduit-Accept-Gap-Codes: <codes>.`; and `GET
   /conduit/connectors/{name}/report` lists the gaps in `acceptedGaps`. The response carries `Warning: 199 conduit
   "kc.gaps_accepted"`.
-- The acceptance belongs to the config it was given with. The same config sent again with no header (what Strimzi and
-  Terraform do on every reconcile) keeps the stored codes and changes nothing; a changed config has to name its codes
-  again, and a different list of codes for the same config is a new generation of the connector.
+- The acceptance belongs to the config it was given with, and to the findings it was given for. The same config sent
+  again with no header (what Strimzi and Terraform do on every reconcile) keeps the stored acceptance and changes
+  nothing, but only while the translation holds no finding the stored acceptance does not cover: the record stores each
+  accepted finding's fingerprint (code, config path, reason), not just its code. After a rule upgrade that adds a
+  finding sharing an accepted code, or for a record written before findings were stored (codes only), the request is
+  refused with `400` `kc.rest.gap_reacceptance_required`, listing the findings to read and the header that accepts them.
+  A changed config has to name its codes again, and a different list of codes for the same config is a new generation
+  of the connector. At start, a stored acceptance that does not cover its translation is logged and the pipeline is
+  not updated.
 
 An update of a running connector is one atomic change: the pipeline is stopped and waited for (in-flight records
 drained, positions durably checkpointed), the new config is imported in one store transaction while the lifecycle
@@ -242,6 +248,18 @@ pipeline was created or changed.
 **Remediation.** Read each finding. If the difference is acceptable for this connector, resend the request with the
 `accept_header` the body gives. If it is not, change the config or keep the connector on Kafka Connect. A `400` is not
 retryable: the same request gets the same answer.
+
+### `kc.rest.gap_reacceptance_required`: HTTP 400
+
+**Symptom.** A `PUT` or `POST` without the `Conduit-Accept-Gap-Codes` header of a config that was accepted before is
+refused with `400` and a `report` of findings, each with its `accept_header`. Nothing was created or changed.
+
+**Diagnosis.** The connector's stored acceptance does not cover what the translation holds now: a Conduit upgrade
+changed a rule so a finding that shares an accepted code is new, or the record was written before accepted findings
+were stored and holds only codes. Applying the stored codes would accept a gap nobody read.
+
+**Remediation.** Read each finding. If the difference is acceptable, resend with the `accept_header` the body gives; the
+record then stores the findings. If not, change the config or keep the connector on Kafka Connect.
 
 ### `kc.rest.accept_gap_code_invalid`: HTTP 400
 

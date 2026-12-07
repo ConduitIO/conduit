@@ -68,6 +68,16 @@ var (
 	// Conduit-Accept-Gap-Codes. It is a 400, not a conflict: the same request
 	// gets the same answer, so it is not retryable.
 	CodeGapAcceptanceRequired = conduiterr.Register("kc.rest.gap_acceptance_required", codes.InvalidArgument)
+	// CodeGapReacceptanceRequired is returned with HTTP 400 when a request
+	// without the Conduit-Accept-Gap-Codes header would carry over the gaps
+	// stored with the connector, and the stored acceptance does not cover what
+	// the translation holds now: a finding that shares an accepted code but was
+	// never acknowledged (a rule upgrade added it), or a record that holds only
+	// codes, written before findings were recorded. Nothing was created or
+	// changed. The body's report lists the findings that need acceptance.
+	// Fix: read them, then resend with Conduit-Accept-Gap-Codes. It is a 400:
+	// the same request gets the same answer.
+	CodeGapReacceptanceRequired = conduiterr.Register("kc.rest.gap_reacceptance_required", codes.InvalidArgument)
 	// CodeAcceptGapCodeInvalid is returned with HTTP 400 when the
 	// Conduit-Accept-Gap-Codes header holds an unknown code, an empty one, no
 	// code at all, or a value longer than 1 KiB. A typo is refused rather than

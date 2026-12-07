@@ -74,15 +74,19 @@ codes in the connector record (`acceptedGapCodes`), lists the gaps in `acceptedG
 /conduit/connectors/{name}/report`, and answers with `Warning: 199 conduit "kc.gaps_accepted"`.
 
 **The acceptance belongs to the config.** A client that sends the same config again without the header (Strimzi and
-Terraform do, on every reconcile) gets the stored codes applied, so the request stays a no-op. A changed config, or
-the same config with a different code list, is decided on its own request: it must name its codes, and a changed list
-is a new generation. Startup reconcile and a revive after a soft delete apply the stored codes.
+Terraform do, on every reconcile) gets the stored codes applied, so the request stays a no-op, but only to the
+findings the caller saw: the record stores a fingerprint of each accepted finding (code, config path, reason;
+`AcceptedGapSet`, versioned), and a finding the stored set does not cover is refused with `400
+kc.rest.gap_reacceptance_required`, so a rule upgrade that adds a finding sharing an accepted code is never accepted
+unread. A record that holds only codes (written before findings were stored) is re-accepted the same way. A changed
+config, or the same config with a different code list, is decided on its own request: it must name its codes, and a
+changed list is a new generation. Startup reconcile and a revive after a soft delete apply the stored codes.
 
 **Fail closed.** A finding that drops a data-protection setting (`kc.debezium_mode_refused`: a column exclusion, a
 mask) is its own code; naming `kc.resume_unavailable` does not accept it. A finding with no named code
 (`kc.setting_required`, `kc.key_unsupported`) is never accepted over REST. The guards are marked `// guard:` and the
 guard mutation gate kills each: `kc-rest-no-blanket-accept`, `kc-rest-accept-codes-known`,
-`kc-rest-gap-code-only-when-header-suffices`, `kc-accept-codes-carry-over`.
+`kc-rest-gap-code-only-when-header-suffices`, `kc-accept-codes-carry-over`, `kc-rest-carry-over-old-format`, `kc-rest-carry-over-new-finding`.
 
 ## Alternatives
 
@@ -125,7 +129,7 @@ guard mutation gate kills each: `kc-rest-no-blanket-accept`, `kc-rest-accept-cod
 | Crash between the record write and the pipeline write of an update | Reconcile re-translates the stored config with the stored `acceptedGapCodes`. If rules changed so that a named gap now needs another code, translation refuses, Reconcile logs `no longer translates` and leaves the pipeline on its old config. Nothing runs past a gap that is no longer accepted. |
 | Concurrent requests for one name | The existing name lock answers `409 kc.rest.conflict_retry`. |
 | The same config is sent again without the header | Stored codes applied, no-op `200`. Without this, every Strimzi reconcile of an accepted connector would be refused. |
-| Rules change between versions so a different code is needed | The stored acceptance does not cover it: the next request or reconcile refuses and lists the new code. |
+| Rules change between versions so a different code is needed, or a new finding shares an accepted code | The stored acceptance does not cover it: the next request refuses with `kc.rest.gap_reacceptance_required` and lists the new findings; a reconcile logs and leaves the pipeline as it is. |
 | Secret in a config sent with the header | The literal-secret refusal runs before translation and is unchanged. |
 
 ## Compatibility, upgrade and rollback
