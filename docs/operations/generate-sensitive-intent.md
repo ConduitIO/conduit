@@ -67,7 +67,7 @@ postgres url and table, same file path, same s3 bucket with one prefix inside th
 Two notes on locations. A `file` source `path` can be any local file, and a model reply could point it at a file you
 did not mean to send; read the written `path` before you deploy. A `file` destination pointed at an existing file
 without a trailing newline truncates it to its last newline in connector v0.13.0
-(ConduitIO/conduit-connector-file#139); point it at a new file.
+(`ConduitIO/conduit-connector-file#139`); point it at a new file.
 
 Every successful run says what happened to the records. The text output prints it, and `--json` carries
 `result.recordsUnchanged` and `result.notice`: "Every record is copied unchanged. No masking, filtering or
