@@ -188,11 +188,29 @@ func identifierShaped(core string) bool {
 		return false
 	}
 	for _, r := range core {
-		if !(unicode.IsLetter(r) && r <= unicode.MaxASCII) && !unicode.IsDigit(r) && !strings.ContainsRune("_-./:~@", r) {
-			return false
+		ascii := r <= unicode.MaxASCII
+		if (unicode.IsLetter(r) && ascii) || unicode.IsDigit(r) || strings.ContainsRune("_-./:~@", r) {
+			continue
 		}
+		return false
 	}
 	return true
+}
+
+// isIdentifierAt reports whether chunks[i] is the one name of a table, topic,
+// bucket or path: directly after a setting noun ("table orders"), or directly
+// before one ("orders table") when a leader word precedes it. A clause
+// boundary (trailing punctuation) breaks both.
+func isIdentifierAt(chunks []chunk, i int) bool {
+	c := chunks[i]
+	if !identifierShaped(c.core) || c.trailing || i == 0 {
+		return false
+	}
+	prev := chunks[i-1]
+	if settingNouns[prev.core] && !prev.trailing {
+		return true
+	}
+	return i+1 < len(chunks) && settingNouns[chunks[i+1].core] && identifierLeaders[prev.core] && !prev.trailing
 }
 
 // UnknownWords returns the words of prompt that are not in the allowlist, in
@@ -211,19 +229,8 @@ func UnknownWords(prompt string, connectors []string) (unknown []string, nonASCI
 	chunks := splitPrompt(prompt)
 	for i, c := range chunks {
 		nonASCII = nonASCII || c.nonASCII
-		if known[c.core] || slices.IndexFunc(c.parts, func(p string) bool { return !allowed(p) }) < 0 {
+		if known[c.core] || !slices.ContainsFunc(c.parts, func(p string) bool { return !allowed(p) }) || isIdentifierAt(chunks, i) {
 			continue
-		}
-		// One identifier directly after a setting noun ("table orders"), or
-		// directly before one ("orders table") when a leader word precedes it.
-		if identifierShaped(c.core) && !c.trailing {
-			if i > 0 && settingNouns[chunks[i-1].core] && !chunks[i-1].trailing {
-				continue
-			}
-			if i+1 < len(chunks) && settingNouns[chunks[i+1].core] && i > 0 &&
-				identifierLeaders[chunks[i-1].core] && !chunks[i-1].trailing {
-				continue
-			}
 		}
 		for _, p := range c.parts {
 			if !allowed(p) && !slices.Contains(unknown, p) {
