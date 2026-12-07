@@ -27,6 +27,7 @@ import (
 	"github.com/goccy/go-json"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/mod/semver"
 )
 
 // TestGenerate_Connector is this command's headline acceptance criterion:
@@ -127,22 +128,35 @@ func TestGenerate_Connector_PassesAcceptanceV2(t *testing.T) {
 	raw, err := os.ReadFile(report)
 	require.NoError(t, err)
 	var rep struct {
-		SuiteVersion int  `json:"suite_version"`
-		Complete     bool `json:"complete"`
-		Finished     bool `json:"finished"`
-		Cases        []struct {
+		SuiteVersion  int    `json:"suite_version"`
+		SuiteRevision string `json:"suite_revision"`
+		Complete      bool   `json:"complete"`
+		Finished      bool   `json:"finished"`
+		Cases         []struct {
 			ID      string `json:"id"`
 			Outcome string `json:"outcome"`
 		} `json:"cases"`
 	}
 	require.NoError(t, json.Unmarshal(raw, &rep))
 	assert.Equal(t, 2, rep.SuiteVersion)
+	// Revision 2.1.0 added DST-12 (the count Write reports). The scaffold
+	// claims it by providing a poison record, so it must have run and passed.
+	assert.GreaterOrEqual(t, semver.Compare("v"+rep.SuiteRevision, "v2.1.0"), 0, "suite revision %s is older than 2.1.0", rep.SuiteRevision)
 	assert.True(t, rep.Finished, "report is unfinished")
 	assert.True(t, rep.Complete, "report is not complete: a skipped or filtered case is not a pass")
 	require.NotEmpty(t, rep.Cases)
+	outcomes := map[string]string{}
 	for _, c := range rep.Cases {
+		outcomes[c.ID] = c.Outcome
 		assert.NotEqualf(t, "failed", c.Outcome, "case %s failed", c.ID)
 	}
+	assert.Equal(t, "passed", outcomes["DST-12"], "DST-12 (write count contract) did not run and pass; the template's acceptance driver must provide GeneratePoisonRecord")
+
+	// The unit tests the template ships (fail-closed resume, Write count).
+	cmd = exec.CommandContext(context.Background(), "go", "test", "-race", "-count=1", "-run", "TestSource_|TestDestination_|TestTeardown", "./...")
+	cmd.Dir = dir
+	out, err = cmd.CombinedOutput()
+	require.NoErrorf(t, err, "scaffolded connector unit tests failed:\n%s", out)
 }
 
 // TestGenerate_Processor_BuildsAndVets runs what a new processor author runs

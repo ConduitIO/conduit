@@ -2,6 +2,7 @@ package connectorname
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-connector-sdk"
@@ -53,8 +54,30 @@ func (d *Destination) Write(_ context.Context, recs []opencdc.Record) (int, erro
 	// stop early. Write must return a non-nil error if it returns n < len(r).
 	// Records are acked to the source only after Write returns, so they must
 	// be durably stored by then.
-	d.store.Append(recs...)
+	// Count only what is stored: the SDK acks recs[:n] and nacks the rest, so
+	// reporting a record that was not written acks it upstream (acceptance
+	// case DST-12).
+	for i, rec := range recs {
+		if err := validate(rec); err != nil {
+			return i, err
+		}
+		d.store.Append(rec)
+	}
 	return len(recs), nil
+}
+
+// UnwritableMetadataKey marks a record the destination refuses to write. It
+// stands in for whatever your system rejects (a missing required field, an
+// unresolvable target) so that the acceptance suite can check the count Write
+// reports. Replace validate with your real checks and have the acceptance
+// driver's GeneratePoisonRecord produce a record that fails them.
+const UnwritableMetadataKey = "unwritable"
+
+func validate(rec opencdc.Record) error {
+	if _, ok := rec.Metadata[UnwritableMetadataKey]; ok {
+		return fmt.Errorf("record %q has metadata %q: refused", rec.Position, UnwritableMetadataKey)
+	}
+	return nil
 }
 
 func (d *Destination) Teardown(_ context.Context) error {

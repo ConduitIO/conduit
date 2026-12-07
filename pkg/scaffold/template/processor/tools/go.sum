@@ -106,8 +106,8 @@ github.com/clipperhouse/displaywidth v0.11.0 h1:lBc6kY44VFw+TDx4I8opi/EtL9m20WSE
 github.com/clipperhouse/displaywidth v0.11.0/go.mod h1:bkrFNkf81G8HyVqmKGxsPufD3JhNl3dSqnGhOoSD/o0=
 github.com/clipperhouse/uax29/v2 v2.7.0 h1:+gs4oBZ2gPfVrKPthwbMzWZDaAFPGYK72F0NJv2v7Vk=
 github.com/clipperhouse/uax29/v2 v2.7.0/go.mod h1:EFJ2TJMRUaplDxHKj1qAEhCtQPW2tJSwu5BF98AuoVM=
-github.com/conduitio/conduit-commons v0.13.1 h1:dl6Eh75ITkIvfh15cbkjShIqQPgnWsY6ykFNRRh3VYA=
-github.com/conduitio/conduit-commons v0.13.1/go.mod h1:X83259XSGWUoNPF8t6+RLfC4dls12LoxGdHczx2sMms=
+github.com/conduitio/conduit-commons v0.14.0 h1:9k4ltjCtBNMVhuJiHpSrbNrfGfVKaqzi1RcAQ2S96Tk=
+github.com/conduitio/conduit-commons v0.14.0/go.mod h1:jF8iC+LHDVECm/OcymFsuY5cFC3oMNLnpey2sCQ3AI0=
 github.com/cpuguy83/go-md2man/v2 v2.0.6/go.mod h1:oOW0eioCTA6cOiMLiUPZOpcVxMig6NIQQ7OS05n1F4g=
 github.com/curioswitch/go-reassign v0.3.0 h1:dh3kpQHuADL3cobV/sSGETA8DOv457dwl+fbBAhrQPs=
 github.com/curioswitch/go-reassign v0.3.0/go.mod h1:nApPCCTtqLJN/s8HfItCcKV0jIPwluBOvZP+dsJGA88=

@@ -60,6 +60,13 @@ func (s *Store) Append(recs ...opencdc.Record) {
 	}
 }
 
+// Len returns the number of records in the store.
+func (s *Store) Len() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.recs)
+}
+
 // All returns copies of all records in the store.
 func (s *Store) All() []opencdc.Record {
 	s.mu.Lock()

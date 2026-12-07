@@ -40,7 +40,7 @@
 // The snapshots are no longer byte-for-byte upstream. Both upstream templates
 // lag this repository (at the time of writing the connector template pins
 // conduit-connector-sdk v0.14.2 and the processor template v0.6.0, against
-// v0.18.1 and v0.10.1 here), and the connector template ships stub
+// v0.18.2 and v0.10.1 here), and the connector template ships stub
 // source/destination implementations and no acceptance test, so it cannot
 // pass acceptance suite v2. The deltas, all of which a resync has to
 // re-apply (or upstream has to adopt) are:
@@ -58,7 +58,12 @@
 //     old "global_config_param_name" contains underscores, which the SDK's
 //     own parameter-name check rejects). connector.yaml is regenerated.
 //   - connector/acceptance_test.go.tmpl is new: it runs the SDK's
-//     AcceptanceTestV2 against the store.
+//     AcceptanceTestV2 against the store. Its driver supplies a poison
+//     record (GeneratePoisonRecord), which the destination refuses, so that
+//     acceptance case DST-12 (the count Write reports) runs rather than
+//     being skipped. source_position_test.go.tmpl and
+//     destination_write_test.go.tmpl cover the source's refusal of a
+//     position past the end of the store and the destination's write count.
 //
 // ConnectorRef and ProcessorRef still name the upstream commits the trees
 // were synced from, before these deltas.

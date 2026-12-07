@@ -186,8 +186,13 @@ describes intent; where the code differs:
   `TestGenerate_Connector_PassesAcceptanceV2`.
 - **The processor has no acceptance suite.** `conduit-processor-sdk` ships
   none, so for `processor new` AC-2 means build, vet and an empty test run.
-- **The end-to-end tests do not run in CI.** `requireNetwork` skips them under
-  `CI` unless `CONDUIT_SCAFFOLD_E2E` is set, and no workflow sets it; the
-  scaffold-e2e job (#2575) is not built. They run locally. AC-3 (the built
-  binary runs in a pipeline), AC-4 (generated CI green) and AC-9/10 (Windows,
-  the 30-minute measurement) have no automated check in this repository.
+- **The end-to-end tests run in CI.** `.github/workflows/scaffold-e2e.yml`
+  (`scaffold e2e (acceptance v2)`) sets `CONDUIT_SCAFFOLD_E2E` on PRs touching
+  `pkg/scaffold/**`, nightly and on dispatch. It is path-filtered, so it is not
+  a required context. The connector template pins `conduit-connector-sdk`
+  v0.18.2 (acceptance suite revision 2.1.0, which adds DST-12, the write-count
+  contract); the template's destination refuses a marked record and its
+  acceptance driver supplies it through `GeneratePoisonRecord`, so DST-12 runs
+  and the e2e test requires it to pass. AC-3 (the built binary runs in a
+  pipeline), AC-4 (generated CI green) and AC-9/10 (Windows, the 30-minute
+  measurement) have no automated check in this repository.

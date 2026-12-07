@@ -56,6 +56,16 @@ func (d *driver) BeforeTest(t *testing.T) {
 	d.ConfigurableAcceptanceTestDriver.BeforeTest(t)
 }
 
+// GeneratePoisonRecord gives the suite a record the destination refuses, so
+// that DST-12 can check that Write counts only the records it stored. Without
+// it the case is skipped and the report says the contract is unverified.
+func (d *driver) GeneratePoisonRecord(t *testing.T, op opencdc.Operation) opencdc.Record {
+	t.Helper()
+	rec := d.GenerateRecord(t, op)
+	rec.Metadata = opencdc.Metadata{connectorname.UnwritableMetadataKey: "true"}
+	return rec
+}
+
 func (d *driver) SourceConfig(t *testing.T) config.Config {
 	t.Helper()
 	return config.Config{

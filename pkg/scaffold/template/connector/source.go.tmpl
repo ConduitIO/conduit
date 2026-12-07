@@ -64,6 +64,14 @@ func (s *Source) Open(_ context.Context, pos opencdc.Position) error {
 		if err != nil || n < 0 {
 			return fmt.Errorf("%w %q: expected a non-negative number", errInvalidPosition, pos)
 		}
+		// Fail closed on a position the store cannot have produced. After a
+		// restart with a new or replaced store, resuming from N would wait and
+		// then deliver from offset N, silently skipping the first N new
+		// records. A real connector must detect the equivalent: a dropped
+		// replication slot, a truncated topic, a restored snapshot.
+		if n > s.store.Len() {
+			return fmt.Errorf("%w %q: past the end of the store (%d records); it was reset or replaced", errInvalidPosition, pos, s.store.Len())
+		}
 		s.next = n
 	}
 	return nil
@@ -90,7 +98,10 @@ func (s *Source) Ack(_ context.Context, _ opencdc.Position) error {
 	// outstanding acks that need to be delivered. When Teardown is called it is
 	// guaranteed there won't be any more calls to Ack.
 	// Ack can be called concurrently with Read.
-	// The in-memory store is not consumed, so there is nothing to do here.
+	// The in-memory store is not consumed, so there is nothing to do here. A
+	// real source commits or releases upstream here, after the destination has
+	// confirmed the write, and never in Read: acknowledging upstream earlier
+	// loses records on a crash.
 	return nil
 }
 
