@@ -219,6 +219,38 @@ func TestTheGateStillDeclaresStatusesWrite(t *testing.T) {
 	}
 }
 
+// TestTheGateTokenScope pins the gate's whole token scope. tier1_status.sh
+// applies do-not-merge through the REST issues endpoint, which takes
+// `issues: write`; `gh pr edit --add-label` needed `pull-requests: write`, was
+// refused, and the label was never applied. The gate gets `issues: write` and
+// nothing wider: `pull-requests: write` would also let it approve or edit PRs.
+// `issues` is not a guarded permission above, because it cannot write a status
+// context and other workflows hold it to file issues.
+func TestTheGateTokenScope(t *testing.T) {
+	path := filepath.Join(".github/workflows", "tier1-review.yml")
+	w := parseWorkflow(t, path)
+	want := map[string]string{
+		"contents":      "read",
+		"pull-requests": "read",
+		"statuses":      "write",
+		"issues":        "write",
+	}
+	got := permissionMap(w.Permissions)
+	if len(got) != len(want) {
+		t.Errorf("%s declares %v; want exactly %v", path, got, want)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%s: `%s: %s`, want `%s: %s`", path, k, got[k], k, v)
+		}
+	}
+	for name, job := range w.Jobs {
+		if declared(job.Permissions) {
+			t.Errorf("%s job %s declares its own permissions; the workflow-level scope is the one pinned here", path, name)
+		}
+	}
+}
+
 // TestEveryWorkflowThatWritesStatusesIsOwnedByTheSigners: the allowlist is only
 // as strong as the review on the file that holds it. `/.github/` is in the
 // CODEOWNERS Tier 1 block, so editing either this test or an allowlisted

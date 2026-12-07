@@ -659,14 +659,24 @@ case "$url" in
         > "$data/poststatuses-$sha.new"
       mv "$data/poststatuses-$sha.new" "$data/poststatuses-$sha"
       exit 0 ;;
+  *"/issues/"*"/labels"*)
+      # labels-fail makes the REST label call fail, as a token without
+      # `issues: write` would.
+      [ -f "$data/labels-fail" ] && { echo "gh: HTTP 403: Resource not accessible by integration" >&2; exit 1; }
+      printf 'LABEL %s\n' "$*" >> "$log"; exit 0 ;;
 esac
-printf 'CMD %s\n' "$*" >> "$log"   # gh label create, gh pr edit
-# `gh pr edit` as the real one behaves when told to: the workflow token's
-# refusal on stderr (run 47865160327), or the PR URL it prints on success.
+# `gh pr edit` as the real one behaves: the workflow token's refusal on stderr
+# (run 47865160327), or the PR URL it prints on success. With neither file it
+# refuses, as the workflow token (`pull-requests: read`) does for the GraphQL
+# mutation `gh pr edit --add-label` runs, so a script that still uses it fails
+# the label tests.
 if [ "$1 $2" = "pr edit" ]; then
   [ -f "$data/edit-stderr" ] && { cat "$data/edit-stderr" >&2; exit 1; }
-  [ -f "$data/edit-stdout" ] && cat "$data/edit-stdout"
+  [ -f "$data/edit-stdout" ] && { cat "$data/edit-stdout"; exit 0; }
+  echo "GraphQL: Resource not accessible by integration (addLabelsToLabelable)" >&2
+  exit 1
 fi
+printf 'CMD %s\n' "$*" >> "$log"   # gh label create
 exit 0
 """
 
@@ -885,10 +895,54 @@ class StatusScript(unittest.TestCase):
             r = sh.run("tier1_status.sh", "7")
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("state=failure", sh.posted())
-            self.assertIn("add-label do-not-merge", sh.posted())
+            label = "LABEL api -X POST repos/o/r/issues/7/labels -f labels[]=do-not-merge"
+            self.assertIn(label, sh.posted())
             sh.run("tier1_status.sh", "7")  # unchanged verdict
-            self.assertEqual(sh.posted().count("add-label do-not-merge"), 2)
+            self.assertEqual(sh.posted().count(label), 2)
             self.assertEqual(sh.posted().count("state=failure"), 1)
+
+    def test_the_label_goes_through_rest_not_gh_pr_edit(self):
+        # `gh pr edit --add-label` is a GraphQL mutation the workflow token is
+        # refused (it holds `issues: write`, not `pull-requests: write`), and its
+        # error was swallowed, so do-not-merge was never applied. The fake `gh`
+        # refuses `pr edit` the same way; only the REST issues endpoint works.
+        with tempfile.TemporaryDirectory() as d:
+            sh = Shell(d)
+            sh.add_pr(7, body="Risk tier: Tier 1", head=HEAD, comments=[changes_needed()])
+            r = sh.run("tier1_status.sh", "7")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("repos/o/r/issues/7/labels", sh.posted())
+            self.assertNotIn("addLabelsToLabelable", r.stderr)
+
+    def test_a_failed_label_call_fails_the_run_but_keeps_the_verdict(self):
+        # Fail closed: the run exits 1 (the per-PR job goes red, the backfill
+        # counts the PR undecided), and the posted `failure` is left standing,
+        # not replaced by the trap's `error`.
+        with tempfile.TemporaryDirectory() as d:
+            sh = Shell(d)
+            sh.add_pr(7, body="Risk tier: Tier 1", head=HEAD, comments=[changes_needed()])
+            open(os.path.join(sh.data, "labels-fail"), "w").close()
+            r = sh.run("tier1_status.sh", "7")
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("state=failure", sh.posted())
+            self.assertNotIn("state=error", sh.posted())
+            self.assertIn("do-not-merge label was not applied", r.stderr)
+            self.assertIn("do-not-merge label was not applied", sh.summary())
+
+    def test_a_verdict_without_the_label_flag_makes_no_label_call(self):
+        with tempfile.TemporaryDirectory() as d:
+            sh = Shell(d)
+            sh.add_pr(7)
+            open(os.path.join(sh.data, "labels-fail"), "w").close()
+            r = sh.run("tier1_status.sh", "7")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertNotIn("/labels", sh.posted())
+
+
+def changes_needed():
+    return {"id": 1, "body": f"Review: changes-needed @ {HEAD[:7]}",
+            "created_at": "2026-10-21T00:00:01Z", "updated_at": "2026-10-21T00:00:01Z",
+            "author_association": "OWNER", "user": {"login": "devarismeroxa"}}
 
 
 @unittest.skipUnless(shutil.which("jq") and shutil.which("bash"), "needs jq and bash")
