@@ -45,6 +45,9 @@ var (
 	ErrDescriptionOverLimit   = cerrors.New("pipeline description is over the character limit (8192)")
 	ErrConnectorIDNotFound    = cerrors.New("connector ID not found")
 	ErrProcessorIDNotFound    = cerrors.New("processor ID not found")
+	// ErrInvalidDLQConfig is returned when a pipeline dead-letter queue
+	// configuration fails validation.
+	ErrInvalidDLQConfig = cerrors.New("invalid DLQ configuration")
 )
 
 // Recovery cause classes. They are the values of the cause label of

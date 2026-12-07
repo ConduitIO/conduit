@@ -205,7 +205,8 @@ the drain and the close of the gRPC and HTTP APIs, so none of them gets a timeou
   one, because a graceful stop parks behind a destination that never acks (`Worker.Stop` waits for the
   processing lock the write holds). It divides the budget into six steps and forces the stop at the start of the
   last (five sixths of the budget, 25 s at the default) after the signal, then joins everything it started and returns
-  by the end of the budget whatever a destination does (the position flush and database close run after it, outside the budget)
+  by the end of the budget whatever a destination does (the position flush and database close run after it, outside the
+  budget)
   ([#2990](https://github.com/ConduitIO/conduit/issues/2990), #3482, #3628). A clean drain exits 0. A drain that was
   forced, or that left something running at the end of the budget, returns `lifecycle_v2.shutdown_forced`
   (`CodeShutdownForced`) and `conduit run` exits 1 (#3492; runbook
@@ -266,7 +267,12 @@ Invariant 6.
 over-limit Avro payload is an error, never a truncated decode
 (`pkg/plugin/processor/builtin/impl/avro/decode.go`). A schema lookup is answered only by the
 registry of the runtime that owns it, so two pipelines with same-named-but-different schemas do not
-share codecs. What the operator configured is what happens: halt, route to the DLQ, or evolve.
+share codecs. What the operator configured is what happens: halt, route to the DLQ, or evolve. A
+record that fails, such as a type mismatch in a processor, is nacked and follows the pipeline's
+dead-letter-queue policy. The Postgres source's schema drift policy (`logrepl.schemaDrift.policy`)
+is narrower: it accepts only `halt` (the default) or `evolve`, which passes additive changes and still
+halts on a narrowing one, and refuses `dlq` at validation (`source/logrepl/drift_policy.go`,
+`ParseSchemaDriftPolicy`, in `conduit-connector-postgres` v0.25.1).
 
 **What it does not promise.** Automatic evolution unless the operator chose it. The multi-pipeline
 value-correctness suite covers Avro only; Protobuf and JSON Schema are not exercised by it yet.

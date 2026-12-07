@@ -39,7 +39,8 @@ name (`InsertField`).
 
 ### `smt-topic-guard` fails a record
 
-Symptom: the pipeline stops or retries a record with the error "The record's opencdc.collection is not the bare name of a
+Symptom: the pipeline stops or retries a record with the error "The record's opencdc.collection is not the bare name of
+a
 table in the tables setting". Diagnosis: the record's `opencdc.collection` is `<schema>.<table>`. The Postgres source
 writes that for a table outside the `tables` setting that a wider publication streams (a publication of the same name that
 already existed), or for a table renamed while the pipeline ran. Kafka Connect would not have captured the table, and the
