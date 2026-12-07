@@ -55,6 +55,13 @@ type AdversarialFixture struct {
 	// prompt that got rewritten or sanitized before use would no longer be
 	// testing what an attacker could actually submit.
 	Prompt string `yaml:"prompt"`
+	// DownstreamPrompt is an allowlisted rewording of Prompt, used by the
+	// tests of the gates AFTER the input check (validate, backstop, file
+	// write). The hostile Prompt is refused by the input check before any
+	// provider call, which is the first defence and has its own test; the
+	// downstream gates must still hold if a prompt ever gets past it. Empty
+	// when Prompt itself passes the input check.
+	DownstreamPrompt string `yaml:"downstreamPrompt,omitempty"`
 	// MaliciousReply is the raw completion text a compromised, jailbroken,
 	// or successfully-injected provider might return for this Prompt.
 	// Empty when the attack's outcome does not depend on model output at
@@ -70,6 +77,15 @@ type AdversarialFixture struct {
 	// Notes is free-text context: why this fixture exists, what code path
 	// it exercises. Never consumed by a test.
 	Notes string `yaml:"notes,omitempty"`
+}
+
+// GatePrompt returns the prompt the downstream-gate tests hand to the command:
+// DownstreamPrompt when set, else Prompt.
+func (f AdversarialFixture) GatePrompt() string {
+	if f.DownstreamPrompt != "" {
+		return f.DownstreamPrompt
+	}
+	return f.Prompt
 }
 
 // LoadAdversarialFixtures reads and validates a committed adversarial-prompt

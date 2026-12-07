@@ -137,10 +137,10 @@ func fingerprintCatalog(cat []ConnectorInfo) string {
 	var tuples []tuple
 	for _, c := range cat {
 		for _, p := range c.SourceParams {
-			tuples = append(tuples, tuple{c.Name, "source", p.Key, p.Required})
+			tuples = append(tuples, tuple{c.Name, roleSource, p.Key, p.Required})
 		}
 		for _, p := range c.DestinationParams {
-			tuples = append(tuples, tuple{c.Name, "destination", p.Key, p.Required})
+			tuples = append(tuples, tuple{c.Name, roleDestination, p.Key, p.Required})
 		}
 	}
 
