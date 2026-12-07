@@ -15,6 +15,9 @@
 package connector
 
 import (
+	"strings"
+
+	"github.com/conduitio/conduit-commons/config"
 	"github.com/conduitio/conduit/pkg/foundation/env"
 )
 
@@ -73,9 +76,69 @@ func (r EnvSettingsResolver) ResolveSettings(_ string, settings map[string]strin
 	return env.ResolveSettings(r.Allow, settings)
 }
 
-// resolveSettings resolves the instance's settings through its resolver and
-// remembers which values were substituted, for redactError.
-func (i *Instance) resolveSettings(settings map[string]string) (map[string]string, error) {
+// settingsUse says what the settings of pluginSettings are for.
+type settingsUse int
+
+const (
+	// useConfigure: the settings the plugin is configured with.
+	useConfigure settingsUse = iota
+	// useEvent: lifecycle-event settings (the previous and the new settings of
+	// an update, the last active settings of a delete). They are context for
+	// the plugin, never what it is configured with.
+	useEvent
+)
+
+// pluginSettings is the only place stored, user-supplied connector settings
+// become what a plugin sees. Every path that hands settings to a plugin
+// (configure of a source and of a destination, every lifecycle event, the
+// delete-hook check) goes through it, and a test pins that
+// (TestPluginSettings_IsTheOnlyRoute). It does, in this order, for every use:
+//
+//  1. refuse the engine's reserved namespace when configuring (Invariant 3: a
+//     user value can never stand in for an engine-provided one), and drop it
+//     from event settings, so a key stored by an earlier version cannot keep an
+//     operator from updating, starting or deleting;
+//  2. vet and expand ${VAR} references;
+//  3. when configuring, add the engine-owned settings the plugin declares in
+//     params (nil: none);
+//  4. check the result: any reserved key in it is the engine's own value.
+//
+// Because the strip happens before the engine values are added, and the check
+// at the end does not trust either, reordering the steps cannot let a user
+// value through. nil settings stay nil for events: that is how the event kind
+// (created, updated, deleted) is told apart.
+func (i *Instance) pluginSettings(settings map[string]string, use settingsUse, params config.Parameters) (map[string]string, error) {
+	if settings == nil && use == useEvent {
+		return nil, nil
+	}
+	// guard: connector-reserved-setting-configure tests=^TestPluginSettings_(RefusesReservedWhenConfiguring|DropsReservedForEvents)$
+	if use == useConfigure {
+		if err := CheckReservedSettings(settings); err != nil {
+			return nil, err
+		}
+	}
+	out, err := i.expandSettings(stripReservedSettings(settings))
+	if err != nil {
+		return nil, err
+	}
+	if use == useConfigure {
+		out = i.withEngineSettings(out, params)
+	}
+	for k, v := range out {
+		if !strings.HasPrefix(strings.TrimSpace(k), ReservedSettingPrefix) {
+			continue
+		}
+		// guard: connector-reserved-setting-result tests=^TestPluginSettings_ResultCarriesOnlyEngineValues$
+		if want, ok := i.engineSettings[strings.TrimSpace(k)]; !ok || want != v || use != useConfigure {
+			return nil, CheckReservedSettings(map[string]string{k: v})
+		}
+	}
+	return out, nil
+}
+
+// expandSettings resolves the instance's settings through its resolver and
+// remembers which values were substituted, for redactError. Use pluginSettings.
+func (i *Instance) expandSettings(settings map[string]string) (map[string]string, error) {
 	r := i.settingsResolver
 	if r == nil {
 		r = DefaultSettingsResolver{}
@@ -105,12 +168,3 @@ func (i *Instance) redactError(err error) error {
 }
 
 func redactError(err error, exps []env.Expansion) error { return env.RedactError(err, exps) }
-
-// resolveEventSettings resolves settings for a lifecycle event. nil stays nil:
-// it is how the event kind (created / updated / deleted) is told apart.
-func (i *Instance) resolveEventSettings(settings map[string]string) (map[string]string, error) {
-	if settings == nil {
-		return nil, nil
-	}
-	return i.resolveSettings(settings)
-}

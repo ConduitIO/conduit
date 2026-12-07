@@ -139,3 +139,39 @@ func TestFeedbackFromSemantic_GenericIssuesSurviveWithoutTheStructuredList(t *te
 	fb := FeedbackFromSemantic(SemanticResult{Issues: []string{`missing required capability "split" (no matching processor present)`}})
 	is.Equal(len(fb.Items), 1)
 }
+
+// #3592 review: the mask hint taught an After-only path while the sensitive
+// floor (#3589) rejects it for every source with a before image, so one retry
+// message could carry two contradictory fixes. The hint names both images, in
+// the same form as the floor's own suggested fix.
+func TestMissingCapabilityHint_MaskNamesBothImagesLikeTheFloor(t *testing.T) {
+	is := is.New(t)
+	hint := missingCapabilityHint(capMask)
+	fix := suggestedSensitiveFix("", []string{nounSSN})
+	is.True(strings.Contains(fix, ".Payload.After.ssn,.Payload.Before.ssn"))
+	is.True(strings.Contains(hint, ".Payload.After.ssn,.Payload.Before.ssn"))
+	// No After-only example survives anywhere in the hint.
+	for _, part := range strings.Split(hint, ".Payload.After.ssn")[1:] {
+		is.True(strings.HasPrefix(part, ",.Payload.Before.ssn"))
+	}
+}
+
+// When the sensitive finding and the missing-mask finding fire together, the
+// one feedback message must not contradict itself.
+func TestFeedbackFromSemantic_SensitiveAndMaskHintsAgree(t *testing.T) {
+	is := is.New(t)
+	res := SemanticResult{
+		SensitiveIssue:      sensitiveIssue([]string{nounSSN}, suggestedSensitiveFix("", []string{nounSSN})),
+		MissingCapabilities: []string{capMask},
+		Issues:              []string{missingCapabilityHint(capMask)},
+	}
+	var text strings.Builder
+	for _, it := range FeedbackFromSemantic(res).Items {
+		text.WriteString(it.Suggestion + "\n")
+	}
+	all := text.String()
+	is.True(strings.Contains(all, ".Payload.Before.ssn"))
+	for _, part := range strings.Split(all, ".Payload.After.ssn")[1:] {
+		is.True(strings.HasPrefix(part, ",.Payload.Before.ssn"))
+	}
+}

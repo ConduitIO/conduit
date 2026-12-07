@@ -120,9 +120,9 @@
           },
           "target": {
             "configPath": "/pipelines/0/connectors/0/settings/url",
-            "env": "KC_ACCOUNT_JDBC_SOURCE_CONNECTION_PASSWORD"
+            "env": "KC_ACCOUNT_JDBC_SOURCE_SOURCE_URL"
           },
-          "reason": "Becomes the password of the source's connection string, as a variable. The variable's value is substituted into the connection string as written, so it must not contain @ : / ? # % or whitespace.",
+          "reason": "Becomes the password of the source's connection string, which is then one variable the operator writes whole, with the password percent-encoded in a url (see the connection-variable note). The value goes into the variable KC_ACCOUNT_JDBC_SOURCE_SOURCE_URL, which holds the whole url (see secrets.env.template).",
           "blocking": false,
           "secret": true
         },
@@ -192,8 +192,8 @@
             "file": "connector.json",
             "pointer": "/config/transforms"
           },
-          "code": "kc.smt_unsupported",
-          "reason": "The transform chain is not translated, so no processor of it is written: transform createKey: This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it; transform extractString: This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it; transform renameFields: This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it.",
+          "code": "kc.smt_class_unverified",
+          "reason": "The transform chain is not translated, so no processor of it is written: transform createKey: Kafka Connect's transform behaviour is not verified for this connector (source plugin builtin:postgres). Even a transform that reshapes nothing, such as a Filter or a predicate, rests on premises about the records that are verified only for the Debezium Postgres source, the Kafka sink and the Kafka mirror source; transform extractString: Kafka Connect's transform behaviour is not verified for this connector (source plugin builtin:postgres). Even a transform that reshapes nothing, such as a Filter or a predicate, rests on premises about the records that are verified only for the Debezium Postgres source, the Kafka sink and the Kafka mirror source; transform renameFields: Kafka Connect's transform behaviour is not verified for this connector (source plugin builtin:postgres). Even a transform that reshapes nothing, such as a Filter or a predicate, rests on premises about the records that are verified only for the Debezium Postgres source, the Kafka sink and the Kafka mirror source.",
           "fix": "Make every transform of the chain translatable (see the entries of each), or keep this connector on Kafka Connect. With --accept-gaps the pipeline runs without any of the chain's transforms.",
           "blocking": true
         },
@@ -204,9 +204,9 @@
             "file": "connector.json",
             "pointer": "/config/transforms.createKey.type"
           },
-          "code": "kc.smt_unsupported",
-          "reason": "This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it.",
-          "fix": "Keep this connector on Kafka Connect until a migrate release translates it (SMT compatibility pack, #2960), or replace it by hand with the equivalent processor and remove it from the Kafka Connect config.",
+          "code": "kc.smt_class_unverified",
+          "reason": "Kafka Connect's transform behaviour is not verified for this connector (source plugin builtin:postgres). Even a transform that reshapes nothing, such as a Filter or a predicate, rests on premises about the records that are verified only for the Debezium Postgres source, the Kafka sink and the Kafka mirror source.",
+          "fix": "Keep this connector on Kafka Connect until its class has a verified oracle suite, or run the pipeline without the chain with --accept-gaps and --accept-gap-code kc.smt_class_unverified.",
           "blocking": true
         },
         {
@@ -216,9 +216,9 @@
             "file": "connector.json",
             "pointer": "/config/transforms.createKey.fields"
           },
-          "code": "kc.smt_unsupported",
-          "reason": "Part of the transform createKey (org.apache.kafka.connect.transforms.ValueToKey), which is not translated. This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it.",
-          "fix": "Keep this connector on Kafka Connect until a migrate release translates it (SMT compatibility pack, #2960), or replace it by hand with the equivalent processor and remove it from the Kafka Connect config.",
+          "code": "kc.smt_class_unverified",
+          "reason": "Part of the transform createKey (org.apache.kafka.connect.transforms.ValueToKey), which is not translated. Kafka Connect's transform behaviour is not verified for this connector (source plugin builtin:postgres). Even a transform that reshapes nothing, such as a Filter or a predicate, rests on premises about the records that are verified only for the Debezium Postgres source, the Kafka sink and the Kafka mirror source.",
+          "fix": "Keep this connector on Kafka Connect until its class has a verified oracle suite, or run the pipeline without the chain with --accept-gaps and --accept-gap-code kc.smt_class_unverified.",
           "blocking": true
         },
         {
@@ -228,9 +228,9 @@
             "file": "connector.json",
             "pointer": "/config/transforms.extractString.type"
           },
-          "code": "kc.smt_unsupported",
-          "reason": "This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it.",
-          "fix": "Keep this connector on Kafka Connect until a migrate release translates it (SMT compatibility pack, #2960), or replace it by hand with the equivalent processor and remove it from the Kafka Connect config.",
+          "code": "kc.smt_class_unverified",
+          "reason": "Kafka Connect's transform behaviour is not verified for this connector (source plugin builtin:postgres). Even a transform that reshapes nothing, such as a Filter or a predicate, rests on premises about the records that are verified only for the Debezium Postgres source, the Kafka sink and the Kafka mirror source.",
+          "fix": "Keep this connector on Kafka Connect until its class has a verified oracle suite, or run the pipeline without the chain with --accept-gaps and --accept-gap-code kc.smt_class_unverified.",
           "blocking": true
         },
         {
@@ -240,9 +240,9 @@
             "file": "connector.json",
             "pointer": "/config/transforms.extractString.field"
           },
-          "code": "kc.smt_unsupported",
-          "reason": "Part of the transform extractString (org.apache.kafka.connect.transforms.ExtractField$Key), which is not translated. This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it.",
-          "fix": "Keep this connector on Kafka Connect until a migrate release translates it (SMT compatibility pack, #2960), or replace it by hand with the equivalent processor and remove it from the Kafka Connect config.",
+          "code": "kc.smt_class_unverified",
+          "reason": "Part of the transform extractString (org.apache.kafka.connect.transforms.ExtractField$Key), which is not translated. Kafka Connect's transform behaviour is not verified for this connector (source plugin builtin:postgres). Even a transform that reshapes nothing, such as a Filter or a predicate, rests on premises about the records that are verified only for the Debezium Postgres source, the Kafka sink and the Kafka mirror source.",
+          "fix": "Keep this connector on Kafka Connect until its class has a verified oracle suite, or run the pipeline without the chain with --accept-gaps and --accept-gap-code kc.smt_class_unverified.",
           "blocking": true
         },
         {
@@ -252,9 +252,9 @@
             "file": "connector.json",
             "pointer": "/config/transforms.renameFields.type"
           },
-          "code": "kc.smt_unsupported",
-          "reason": "This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it.",
-          "fix": "Keep this connector on Kafka Connect until a migrate release translates it (SMT compatibility pack, #2960), or replace it by hand with the equivalent processor and remove it from the Kafka Connect config.",
+          "code": "kc.smt_class_unverified",
+          "reason": "Kafka Connect's transform behaviour is not verified for this connector (source plugin builtin:postgres). Even a transform that reshapes nothing, such as a Filter or a predicate, rests on premises about the records that are verified only for the Debezium Postgres source, the Kafka sink and the Kafka mirror source.",
+          "fix": "Keep this connector on Kafka Connect until its class has a verified oracle suite, or run the pipeline without the chain with --accept-gaps and --accept-gap-code kc.smt_class_unverified.",
           "blocking": true
         },
         {
@@ -264,9 +264,9 @@
             "file": "connector.json",
             "pointer": "/config/transforms.renameFields.renames"
           },
-          "code": "kc.smt_unsupported",
-          "reason": "Part of the transform renameFields (org.apache.kafka.connect.transforms.ReplaceField$Value), which is not translated. This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it.",
-          "fix": "Keep this connector on Kafka Connect until a migrate release translates it (SMT compatibility pack, #2960), or replace it by hand with the equivalent processor and remove it from the Kafka Connect config.",
+          "code": "kc.smt_class_unverified",
+          "reason": "Part of the transform renameFields (org.apache.kafka.connect.transforms.ReplaceField$Value), which is not translated. Kafka Connect's transform behaviour is not verified for this connector (source plugin builtin:postgres). Even a transform that reshapes nothing, such as a Filter or a predicate, rests on premises about the records that are verified only for the Debezium Postgres source, the Kafka sink and the Kafka mirror source.",
+          "fix": "Keep this connector on Kafka Connect until its class has a verified oracle suite, or run the pipeline without the chain with --accept-gaps and --accept-gap-code kc.smt_class_unverified.",
           "blocking": true
         }
       ],
@@ -277,6 +277,13 @@
           "fix": "Keep this connector on Kafka Connect until a recipe reproduces its value format, or accept it explicitly with --accept-gaps after checking that no consumer depends on the flat row format or on the original key encoding.",
           "blocking": true,
           "rule": "jdbc-source/notes/kc.output_shape_differs"
+        },
+        {
+          "code": "kc.setting_required",
+          "reason": "Parts of the source's url are not known to migrate (connection.password: a secret, a config-provider reference or a value the operator decides), and migrate never puts a variable into one part of a connection string: Conduit substitutes a variable without encoding it, so a value with '@', '/', '?', a space or a quote would change the host or another part. The whole url is the variable KC_ACCOUNT_JDBC_SOURCE_SOURCE_URL.",
+          "fix": "Set KC_ACCOUNT_JDBC_SOURCE_SOURCE_URL to the complete url, `postgres://account-store:{connection.password}@account-db.internal.example:5432/account-store`, with the placeholders filled in; percent-encode the user and the password (every character except letters, digits and -._~), or a '@', ':', '/', '?' or '#' in them changes the host, the port or the database (see secrets.env.template).",
+          "blocking": false,
+          "rule": "jdbc-source-pipeline/connection-variable"
         },
         {
           "code": "kc.setting_required",

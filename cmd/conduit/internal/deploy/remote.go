@@ -16,14 +16,18 @@ package deploy
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/conduitio/conduit/cmd/conduit/api"
 	"github.com/conduitio/conduit/pkg/conduit"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/provisioning"
 	"github.com/conduitio/conduit/pkg/provisioning/config"
 	apiv1 "github.com/conduitio/conduit/proto/api/v1"
+	"google.golang.org/grpc/codes"
 )
 
 // probeTimeout bounds how long NewService waits to find out whether a
@@ -48,6 +52,51 @@ const probeTimeout = 3 * time.Second
 // provisioning.live_apply_unauthorized error if it isn't authorized.
 type RemoteService struct {
 	client *api.Client
+
+	// verified is set once a PlanPipeline response carried
+	// Diff.position_accounting, i.e. the server is new enough for this CLI's
+	// connector id format and position accounting. See checkServer.
+	verified bool
+}
+
+// CodeServerTooOld is raised when the Conduit server answers a plan without
+// position accounting: it predates this CLI's connector id format and cannot
+// say whether a plan drops a source position. FailedPrecondition: the fix is to
+// upgrade the server (or use the CLI version that matches it).
+var CodeServerTooOld = conduiterr.Register("provisioning.server_too_old", codes.FailedPrecondition)
+
+// checkServer refuses a server that predates position accounting.
+//
+// How the server's version is detected: not from a version string. A semver
+// comparison fails on nightlies and development builds, and a version number
+// says nothing about the behavior this CLI depends on. Instead PlanPipeline
+// responses carry Diff.position_accounting (proto field 4), which every server
+// that has this CLI's connector id format and the position-drop gate sets and
+// every older server leaves false (the proto3 default). GetInfo's version is
+// read only to put it in the message.
+//
+// Why refuse rather than carry on: an older server stores connectors that
+// `deploy` created under doubled ids (<pipeline>:<pipeline>:<id>), because
+// this CLI used to send already-prefixed ids and the server prefixed them
+// again. This CLI sends the ids as the file has them, so against such a
+// pipeline the plan deletes every connector (and its position) and creates
+// them under new ids; and an older server does not enforce
+// allow_position_reset, so it would apply that without a word. Invariant 2.
+func (s *RemoteService) checkServer(ctx context.Context, d *apiv1.Diff) error {
+	if s.verified || d.GetPositionAccounting() {
+		s.verified = true
+		return nil
+	}
+	version := "unknown"
+	if resp, err := apiv1.NewInformationServiceClient(s.client.Conn()).GetInfo(ctx, &apiv1.GetInfoRequest{}); err == nil && resp.GetInfo().GetVersion() != "" {
+		version = resp.GetInfo().GetVersion()
+	}
+	ce := conduiterr.New(CodeServerTooOld, fmt.Sprintf(
+		"the Conduit server (version %s) predates this CLI (%s): it does not report whether a plan deletes a stored source "+
+			"position, and pipelines it deployed store connector ids that this CLI would plan to delete and recreate, "+
+			"which resets their source positions", version, conduit.Version(false)))
+	ce.Suggestion = "upgrade the Conduit server to the version that matches this CLI, or use the CLI version that matches the server"
+	return ce
 }
 
 // NewRemoteService wraps an already-connected, already-health-checked client
@@ -66,6 +115,9 @@ func (s *RemoteService) Plan(ctx context.Context, desired config.Pipeline) (prov
 	if err != nil {
 		return provisioning.Diff{}, cerrors.Errorf("failed to plan pipeline against the live server: %w", err)
 	}
+	if err := s.checkServer(ctx, resp.GetDiff()); err != nil {
+		return provisioning.Diff{}, err
+	}
 	return diffFromProto(resp.GetDiff()), nil
 }
 
@@ -75,10 +127,19 @@ func (s *RemoteService) Plan(ctx context.Context, desired config.Pipeline) (prov
 // with provisioning.live_apply_unauthorized if the server wasn't started
 // with the operator authorization flag; either way the coded error surfaces
 // as-is (wrapped, not swallowed) for cecdysis's exit-code mapping.
-func (s *RemoteService) ApplyPlan(ctx context.Context, desired config.Pipeline, hash string) (provisioning.Diff, error) {
+func (s *RemoteService) ApplyPlan(ctx context.Context, desired config.Pipeline, hash string, opts ...provisioning.ApplyOption) (provisioning.Diff, error) {
+	// `conduit pipelines apply --plan-hash` reaches here without a Plan call.
+	// An older server would ignore allow_position_reset and apply anything, so
+	// check it before sending the apply.
+	if !s.verified {
+		if _, err := s.Plan(ctx, desired); err != nil {
+			return provisioning.Diff{}, err
+		}
+	}
 	resp, err := s.client.PipelineServiceClient.ApplyPipeline(ctx, &apiv1.ApplyPipelineRequest{
-		Config: pipelineDocument(desired),
-		Hash:   hash,
+		Config:             pipelineDocument(desired),
+		Hash:               hash,
+		AllowPositionReset: provisioning.AllowsPositionReset(opts...),
 	})
 	if err != nil {
 		return provisioning.Diff{}, cerrors.Errorf("failed to apply pipeline against the live server: %w", err)
@@ -87,19 +148,28 @@ func (s *RemoteService) ApplyPlan(ctx context.Context, desired config.Pipeline, 
 }
 
 // pipelineDocument converts a config.Pipeline (the parsed/enriched/validated
-// desired state deploy.ParseSinglePipeline produces) to its wire shape —
-// the exact inverse of pkg/http/api/fromproto.PipelineDocument, which the
-// server-side handler applies to get back the same config.Pipeline this
-// function started from.
+// desired state deploy.ParseSinglePipeline produces) to its wire shape.
+//
+// The wire document is the file's shape, not the enriched one: the server's
+// enrichAndValidate runs config.Enrich over it, and Enrich is not idempotent,
+// it prefixes every connector id with "<pipeline id>:" and every processor id
+// with its parent's id and ":". Sending the enriched ids made the server
+// prefix them again, so a file whose connector was "pg" was planned as
+// "dbz-rb:dbz-rb:pg" against a stored "dbz-rb:pg": an unchanged file planned
+// to delete and recreate every connector, and apply would have done it.
+// Invariant 2: a connector's identity is the key its position is stored
+// under; the plan must never rename it. So the prefixes Enrich added are
+// taken off here, exactly inverting it, and
+// TestPipelineDocument_RoundTripsThroughServerEnrich holds the pair together.
 func pipelineDocument(in config.Pipeline) *apiv1.PipelineDocument {
 	connectors := make([]*apiv1.PipelineDocument_Connector, len(in.Connectors))
 	for i, c := range in.Connectors {
 		processors := make([]*apiv1.PipelineDocument_Processor, len(c.Processors))
 		for j, p := range c.Processors {
-			processors[j] = pipelineDocumentProcessor(p)
+			processors[j] = pipelineDocumentProcessor(p, c.ID)
 		}
 		connectors[i] = &apiv1.PipelineDocument_Connector{
-			Id:         c.ID,
+			Id:         unprefixID(c.ID, in.ID),
 			Type:       c.Type,
 			Plugin:     c.Plugin,
 			Name:       c.Name,
@@ -110,7 +180,7 @@ func pipelineDocument(in config.Pipeline) *apiv1.PipelineDocument {
 
 	processors := make([]*apiv1.PipelineDocument_Processor, len(in.Processors))
 	for i, p := range in.Processors {
-		processors[i] = pipelineDocumentProcessor(p)
+		processors[i] = pipelineDocumentProcessor(p, in.ID)
 	}
 
 	var dlq *apiv1.PipelineDocument_DLQ
@@ -138,14 +208,23 @@ func pipelineDocument(in config.Pipeline) *apiv1.PipelineDocument {
 	}
 }
 
-func pipelineDocumentProcessor(in config.Processor) *apiv1.PipelineDocument_Processor {
+// pipelineDocumentProcessor converts an enriched processor; parentID is the
+// enriched id of its parent (the pipeline's or the connector's).
+func pipelineDocumentProcessor(in config.Processor, parentID string) *apiv1.PipelineDocument_Processor {
 	return &apiv1.PipelineDocument_Processor{
-		Id:        in.ID,
+		Id:        unprefixID(in.ID, parentID),
 		Plugin:    in.Plugin,
 		Settings:  in.Settings,
 		Workers:   int32(in.Workers), //nolint:gosec // no risk of overflow, already-validated config
 		Condition: in.Condition,
 	}
+}
+
+// unprefixID inverts the id prefixing in config.Enrich: it removes
+// "<parentID>:" from id. An empty id (Enrich leaves it empty so validation can
+// report it) and an id without the prefix are returned as they are.
+func unprefixID(id, parentID string) string {
+	return strings.TrimPrefix(id, parentID+":")
 }
 
 // diffFromProto converts an *apiv1.Diff back to provisioning.Diff — the
@@ -165,6 +244,8 @@ func diffFromProto(in *apiv1.Diff) provisioning.Diff {
 			Effect:      provisioning.Effect(c.Effect),
 			ConfigPaths: c.ConfigPaths,
 			Code:        c.Code,
+
+			DropsPosition: c.DropsPosition,
 		}
 	}
 	return provisioning.Diff{

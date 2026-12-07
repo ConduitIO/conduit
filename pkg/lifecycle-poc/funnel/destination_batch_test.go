@@ -104,7 +104,7 @@ func TestDestinationTask_DoBuffered_FlushesOnSize(t *testing.T) {
 		log.append("dest.write")
 		return nil
 	})
-	dest.EXPECT().Ack(ctx).DoAndReturn(func(context.Context) ([]connector.DestinationAck, error) {
+	dest.EXPECT().Ack(gomock.Any()).DoAndReturn(func(context.Context) ([]connector.DestinationAck, error) {
 		log.append("dest.ack")
 		return toDestinationAcks(recs, nil), nil
 	})
@@ -138,7 +138,7 @@ func TestDestinationTask_DoBuffered_AckOnlyAfterFlush(t *testing.T) {
 		log.append("dest.write")
 		return nil
 	})
-	dest.EXPECT().Ack(ctx).DoAndReturn(func(context.Context) ([]connector.DestinationAck, error) {
+	dest.EXPECT().Ack(gomock.Any()).DoAndReturn(func(context.Context) ([]connector.DestinationAck, error) {
 		log.append("dest.ack")
 		return toDestinationAcks(recs, nil), nil
 	})
@@ -169,7 +169,7 @@ func TestDestinationTask_DoBuffered_PreservesOrder(t *testing.T) {
 		}
 		return nil
 	})
-	dest.EXPECT().Ack(ctx).Return(toDestinationAcks(recs, nil), nil)
+	dest.EXPECT().Ack(gomock.Any()).Return(toDestinationAcks(recs, nil), nil)
 
 	is.NoErr(task.doBuffered(ctx, NewBatch([]opencdc.Record{recs[3]}), newRecordingAckNacker(&eventLog{})))
 }
@@ -190,7 +190,7 @@ func TestDestinationTask_DoBuffered_FlushesOnDeadline(t *testing.T) {
 	time.Sleep(10 * time.Millisecond) // let the deadline pass
 
 	dest.EXPECT().Write(ctx, recs).Return(nil)
-	dest.EXPECT().Ack(ctx).Return(toDestinationAcks(recs, nil), nil)
+	dest.EXPECT().Ack(gomock.Any()).Return(toDestinationAcks(recs, nil), nil)
 
 	// The next arrival observes the passed deadline and flushes both records.
 	is.NoErr(task.doBuffered(ctx, NewBatch([]opencdc.Record{recs[1]}), newRecordingAckNacker(&eventLog{})))
@@ -262,7 +262,7 @@ func TestDestinationTask_DoBuffered_FilteredBehindBuffered_AcksInOrder(t *testin
 		log.append("dest.write")
 		return nil
 	})
-	dest.EXPECT().Ack(ctx).DoAndReturn(func(context.Context) ([]connector.DestinationAck, error) {
+	dest.EXPECT().Ack(gomock.Any()).DoAndReturn(func(context.Context) ([]connector.DestinationAck, error) {
 		log.append("dest.ack")
 		return toDestinationAcks(recs[:1], nil), nil
 	})
@@ -285,7 +285,7 @@ func TestDestinationTask_DoBuffered_NackMarksBatch(t *testing.T) {
 	wantErr := cerrors.New("write failed")
 
 	dest.EXPECT().Write(ctx, recs).Return(nil)
-	dest.EXPECT().Ack(ctx).Return(toDestinationAcks(recs, []error{wantErr, nil}), nil)
+	dest.EXPECT().Ack(gomock.Any()).Return(toDestinationAcks(recs, []error{wantErr, nil}), nil)
 
 	acker := newRecordingAckNacker(&eventLog{})
 	batch := NewBatch(recs)
@@ -357,7 +357,7 @@ func TestDestinationTask_DoBuffered_ExplicitSizeAboveDefaultNotCapped(t *testing
 		}
 		return nil
 	})
-	dest.EXPECT().Ack(ctx).Return(toDestinationAcks(recs, nil), nil)
+	dest.EXPECT().Ack(gomock.Any()).Return(toDestinationAcks(recs, nil), nil)
 
 	// The final record reaches the requested threshold and flushes the whole batch.
 	is.NoErr(task.doBuffered(ctx, NewBatch([]opencdc.Record{recs[requested-1]}), newRecordingAckNacker(&eventLog{})))
@@ -398,7 +398,7 @@ func TestDestinationTask_DoBuffered_DefaultFlushesAt3000(t *testing.T) {
 		}
 		return nil
 	})
-	dest.EXPECT().Ack(ctx).DoAndReturn(func(context.Context) ([]connector.DestinationAck, error) {
+	dest.EXPECT().Ack(gomock.Any()).DoAndReturn(func(context.Context) ([]connector.DestinationAck, error) {
 		log.append("dest.ack")
 		return toDestinationAcks(recs, nil), nil
 	})

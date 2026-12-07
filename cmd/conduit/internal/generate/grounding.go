@@ -387,7 +387,10 @@ pipelines:
 `
 
 // groundingProcessorExample shows a processor in each place it can sit, with a
-// condition. It uses only processors every build has, and the same
+// condition. Its field.exclude names both .Payload.After and .Payload.Before:
+// the generator source here has no before image, but the example is copied
+// onto CDC sources too, where a lone .Payload.After path leaves the previous
+// row exposed (the sensitive floor, sensitive.go, rejects it). It uses only processors every build has, and the same
 // generator and log connectors as groundingExample.
 const groundingProcessorExample = `version: "2.2"
 pipelines:
@@ -411,5 +414,5 @@ pipelines:
       - id: remove-ssn
         plugin: "builtin:field.exclude"
         settings:
-          fields: ".Payload.After.ssn"
+          fields: ".Payload.After.ssn,.Payload.Before.ssn"
 `

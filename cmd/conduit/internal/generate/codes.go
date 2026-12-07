@@ -19,6 +19,11 @@ import (
 	"google.golang.org/grpc/codes"
 )
 
+// candidateProcessorsPath is the JSON pointer, into a generated pipeline file,
+// of the pipeline's processors: the config path generate's findings point at
+// when a processor is missing.
+const candidateProcessorsPath = "/pipelines/0/processors"
+
 // Error codes owned by the generation loop, from the generate design doc's §8
 // taxonomy. They are a public contract — agents and scripts branch on the
 // reason string — so they are never reworded or renumbered without a
@@ -27,11 +32,6 @@ import (
 // Provider-resolution and provider-call codes live in the provider
 // subpackage; these are the two the loop itself raises when a model's output
 // never clears a gate within the retry budget.
-// candidateProcessorsPath is the JSON pointer, into a generated pipeline file,
-// of the pipeline's processors: the config path generate's findings point at
-// when a processor is missing.
-const candidateProcessorsPath = "/pipelines/0/processors"
-
 var (
 	// CodeParseFailed: the provider replied, but nothing in the reply could
 	// be read as a pipeline config within the retry budget. Internal (exit 1,
@@ -97,4 +97,17 @@ var (
 	// still exits 2, only the reason string a machine reads gets more
 	// specific.
 	CodeDestinationExists = conduiterr.Register("generate.destination_exists", codes.AlreadyExists)
+
+	// CodeSensitiveIntentUnsupported: the request asks to remove, mask,
+	// redact or otherwise protect data, or names a sensitive field, and
+	// generate cannot yet verify that the pipeline it produced protects the
+	// right field. Raised before any provider call. FailedPrecondition (exit
+	// 2): the request is understood and refused, and the suggestion says how
+	// to get the protection by hand.
+	//
+	// It fails closed by design: a pipeline that still carries the field the
+	// user asked to remove would be a data exposure that exits 0. The match is
+	// a keyword check and over-refuses (for example "drop duplicates"); there
+	// is no opt-in flag. It is replaced when verification becomes structural.
+	CodeSensitiveIntentUnsupported = conduiterr.Register("generate.sensitive_intent_unsupported", codes.FailedPrecondition)
 )

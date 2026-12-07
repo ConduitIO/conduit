@@ -141,7 +141,7 @@ func optInt64(name string) field {
 // sourcePayload reads the debezium.source.* metadata into the source struct
 // values. xmin, origin and origin_lsn are never emitted by the source and stay
 // null, matching Debezium (xmin.fetch.interval.ms is unsupported).
-func sourcePayload(md opencdc.Metadata) (map[string]any, error) {
+func sourcePayload(md opencdc.Metadata, emptyTable bool) (map[string]any, error) {
 	out := map[string]any{
 		srcVersion:   md[metaSourcePfx+srcVersion],
 		srcConnector: md[metaSourcePfx+srcConnector],
@@ -160,7 +160,12 @@ func sourcePayload(md opencdc.Metadata) (map[string]any, error) {
 		srcOrigin:    optionalString(md[metaSourcePfx+srcOrigin]),
 		srcOriginLSN: parseInt64(md[metaSourcePfx+srcOriginLSN]),
 	}
-	for _, f := range []string{srcVersion, srcConnector, srcName, srcDB, srcSchema, srcTable} {
+	required := []string{srcVersion, srcConnector, srcName, srcDB, srcSchema, srcTable}
+	if emptyTable {
+		// a logical message has no table: schema and table are empty strings
+		required = []string{srcVersion, srcConnector, srcName, srcDB}
+	}
+	for _, f := range required {
 		if s, ok := out[f].(string); !ok || s == "" {
 			return nil, newCoded(CodeDescriptorMissing,
 				"record has no debezium.source."+f+" metadata",

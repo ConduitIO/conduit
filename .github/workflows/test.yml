@@ -78,6 +78,13 @@ jobs:
           kill "$SAMPLER" 2>/dev/null || true
           exit $ret
 
+      - name: Guard markers parse (guardmut scan)
+        # guardmut.yml is not a required check, and a `// guard:` marker on a
+        # statement the tool cannot mutate (#3606) turned it red on main for a
+        # day while PRs kept merging. The scan is seconds and runs here, in a
+        # required job, so a marker that guards nothing cannot merge.
+        run: make guardmut-scan
+
       - name: Storage downgrade gate (tests/upgrade/storecompat/downgrade)
         # tests/upgrade/storecompat (run by the Test step) proves a database
         # written by the previous release's badger/sqlite opens on the current
@@ -182,6 +189,17 @@ jobs:
           go test -tags=generate_capture -count=1 -race -v \
             -skip '^(TestCaptureTranscripts|TestLiveEval)$' \
             ./cmd/conduit/internal/generate/...
+
+      - name: cutover build-tag vet gate
+        # pkg/kcmigrate/cutover's integration tests carry build tags
+        # (cutover_pg, and cutover_dbz for the Debezium side) and run only in
+        # their own path-filtered workflows, which need Postgres or Debezium.
+        # .golangci.yml lints them under the same tags; this compiles and vets
+        # them on every PR, with no database, so a break is not found only
+        # when a cutover workflow next runs.
+        run: |
+          go vet -tags=cutover_pg ./pkg/kcmigrate/cutover/...
+          go vet -tags=cutover_dbz ./pkg/kcmigrate/cutover/...
 
   build-cross:
     # Cross-compile for the 32-bit release target. Regular CI only builds on

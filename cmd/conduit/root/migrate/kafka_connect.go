@@ -29,6 +29,7 @@ import (
 	"github.com/conduitio/conduit/pkg/kcmigrate"
 	"github.com/conduitio/conduit/pkg/kcmigrate/migrate"
 	"github.com/conduitio/conduit/pkg/kcmigrate/rules"
+	"github.com/conduitio/conduit/pkg/kcmigrate/smt"
 	"github.com/conduitio/ecdysis"
 )
 
@@ -50,7 +51,7 @@ type KafkaConnectFlags struct {
 	Format     string   `long:"format" usage:"input format instead of detection: properties, json or rest-export"`
 	Strict     bool     `long:"strict" usage:"also fail (exit 2) on approximated entries and accepted gaps"`
 	AcceptGaps bool     `long:"accept-gaps" usage:"do not fail on blocking entries; record them in the report's acceptedGaps"`
-	AcceptCode []string `long:"accept-gap-code" usage:"with --accept-gaps, also accept the note with this code (repeatable); kc.output_shape_differs needs it, because --accept-gaps alone does not accept a note that reports silent data coercion"`
+	AcceptCode []string `long:"accept-gap-code" usage:"with --accept-gaps, also accept the entry or note with this code (repeatable); --accept-gaps alone does not accept a note that reports a silent change of stored data (kc.output_shape_differs for Debezium MySQL; kc.default_differs and kc.delivery_semantics_differ for the JDBC sink) or the transform chain codes kc.smt_unsupported, kc.smt_class_unverified, kc.smt_debezium_output (the pipeline would run without the chain Kafka Connect applied) and kc.smt_converter_default (the chain's values differ)"`
 	// Debezium Postgres offset import. In this version it only plans: it
 	// reads the offset and reports the resume point, and needs --dry-run,
 	// because a pipeline that imports an offset needs the slot and identity
@@ -71,11 +72,14 @@ type KafkaConnectCommand struct {
 	args  []string
 	flags KafkaConnectFlags
 
-	stdin    io.Reader
-	renderer *ui.Renderer
-	wrote    bool
-	removed  []string
-	written  []string
+	stdin io.Reader
+	// translators replaces the shipped SMT translators in tests that need a
+	// chain to translate; no flag sets it, so production leaves it nil.
+	translators *smt.Registry
+	renderer    *ui.Renderer
+	wrote       bool
+	removed     []string
+	written     []string
 }
 
 func (c *KafkaConnectCommand) Usage() string { return "kafka-connect <input>..." }
@@ -113,15 +117,32 @@ members before starting the pipeline; the report says so as kc.consumer_group_sh
 Single message transforms (transforms=) and predicates are translated per chain, all or
 nothing: every SMT key gets its own entry, and if one transform of the chain cannot be translated
 exactly, no processor of the chain is written and every key of the chain blocks, naming the
-transform that refused it (with --accept-gaps the pipeline runs without the chain). Settings of an
+transform that refused it (with --accept-gaps and --accept-gap-code kc.smt_unsupported the pipeline runs without the chain). Settings of an
 alias transforms= does not list, and predicates no transform names, are no-ops, as in Kafka Connect.
-This version translates no SMT class yet; each one reports the release that maps it.
+` + smtHelp() + `
 
 Connector classes this version migrates: ` + classList() + `.`,
 		Example: "conduit migrate kafka-connect connectors/orders.json\n" +
 			"conduit migrate kafka-connect --worker connect-distributed.properties ./connectors --dry-run\n" +
 			"curl -s localhost:8083/connectors?expand=info | conduit migrate kafka-connect - --json",
 	}
+}
+
+// smtHelp lists the SMT and predicate classes that have a translator, read from
+// the translator registry so the help cannot drift from what migrate does.
+func smtHelp() string {
+	ts, ps := smt.Builtin().Classes()
+	short := func(l []string) string {
+		for i, c := range l {
+			l[i] = c[strings.LastIndex(c, ".")+1:]
+		}
+		return strings.Join(l, ", ")
+	}
+	return "Translated SMT classes (a $Key or $Value variant, where the class has one): " + short(ts) + ".\n" +
+		"Translated predicates: " + short(ps) + ".\n" +
+		"An option a translator cannot reproduce exactly, and every other SMT class or predicate, is refused with a coded\n" +
+		"entry in the compatibility report (kc.smt_unsupported), naming the class and the fix; the chain is not written. On a connector class whose SMT behaviour is not yet verified\n" +
+		"against Kafka Connect, every transform is refused with kc.smt_class_unverified."
 }
 
 func classList() string {
@@ -191,6 +212,7 @@ func (c *KafkaConnectCommand) ExecuteWithResult(ctx context.Context) (cecdysis.O
 	res, err := Run(ctx, migrate.Request{
 		Inputs: inputs, Worker: worker, Format: format,
 		Strict: c.flags.Strict, AcceptGaps: c.flags.AcceptGaps, AcceptCodes: c.flags.AcceptCode,
+		Translators:   c.translators,
 		OffsetImports: imports,
 	})
 	if err != nil {
@@ -282,8 +304,10 @@ func (c *KafkaConnectCommand) renderNextStep(b *strings.Builder, rep *kcmigrate.
 	case ok:
 	case rep.Summary.Blocking > 0 && !c.flags.AcceptGaps:
 		fmt.Fprintln(b, "Fix the ✗ items above, then re-run.")
-	case c.flags.AcceptGaps && namedAcceptanceMissing(rep, c.flags.AcceptCode):
-		fmt.Fprintln(b, "--accept-gaps does not accept a note that reports silent data coercion; accept it by code with --accept-gap-code (see the ✗ notes above).")
+	case c.flags.AcceptGaps && len(namedAcceptanceMissing(rep, c.flags.AcceptCode)) > 0:
+		missing := namedAcceptanceMissing(rep, c.flags.AcceptCode)
+		fmt.Fprintf(b, "--accept-gaps does not accept a note that reports a silent change of stored data, or a transform chain that is not translated or whose values would differ (the pipeline would run without it); accept each by code: --accept-gap-code %s (see the ✗ findings above).\n",
+			strings.Join(missing, " --accept-gap-code "))
 	default:
 		fmt.Fprintln(b, "--strict: the ⚠ items above and any accepted gaps fail the run.")
 	}
@@ -325,15 +349,27 @@ func (c *KafkaConnectCommand) renderFiles(b *strings.Builder) {
 	}
 }
 
-// namedAcceptanceMissing reports whether a blocking note that needs a named
-// acceptance is in the report and not named in accepted.
-func namedAcceptanceMissing(rep *kcmigrate.Report, accepted []string) bool {
+// namedAcceptanceMissing returns the codes of the blocking entries and notes
+// that need a named acceptance and are not named in accepted, once each, in
+// report order.
+func namedAcceptanceMissing(rep *kcmigrate.Report, accepted []string) []string {
+	var missing []string
+	add := func(code string) {
+		if !slices.Contains(accepted, code) && !slices.Contains(missing, code) {
+			missing = append(missing, code)
+		}
+	}
 	for _, c := range rep.Connectors {
+		for _, e := range c.Entries {
+			if migrate.NeedsNamedAcceptanceEntry(e) {
+				add(e.Code)
+			}
+		}
 		for _, n := range c.Notes {
-			if migrate.NeedsNamedAcceptance(n) && !slices.Contains(accepted, n.Code) {
-				return true
+			if migrate.NeedsNamedAcceptance(n) {
+				add(n.Code)
 			}
 		}
 	}
-	return false
+	return missing
 }

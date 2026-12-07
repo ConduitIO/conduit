@@ -118,6 +118,16 @@ func (c *Command) Docs() ecdysis.Docs {
 It reliably picks the right connectors but often leaves out requested processor steps,
 so review the generated file before deploying it.
 
+A request to remove, mask, redact, hash or otherwise protect data is verified, not trusted. Every
+field the request names (a sensitive word such as ssn, email, salary or "customer name", an identifier
+such as user_mail or mailAddr, or a "<name> field" phrase) must be removed or masked on every record
+path: each source to each destination, After and, where the source emits one, Before. A processor on
+one destination, or on one of two sources, covers only its own paths, and a later processor that writes
+the field back (a rename onto its name, a field.set, a decode) voids the protection. A request whose
+protective words name no field at all ("drop duplicates", "de-identify customer rows") cannot be
+verified: it is refused with 'generate.sensitive_intent_unsupported' (exit 2) and no provider call.
+See docs/operations/generate-sensitive-intent.md.
+
 Every generated configuration is checked with the same offline validate engine
 'conduit pipelines validate' uses, including that every connector it references actually
 exists, before it is shown or written. A configuration that does not pass is never
@@ -128,7 +138,7 @@ A request that mentions sensitive data is held to a floor that fails closed. The
 are ssn, social security, email, password (passwd, pwd), phone, credit card or card number, dob or
 date of birth, address, iban, account number, token, api key, secret, credential, pii, passport,
 driver license, national id, routing number, tax id, health or medical terms, biometric data, private
-key, security answer, mobile, cvv, pan, ip address, access key and sensitive/personal data wording, in plural, snake_case and camelCase forms (user_password, customerEmail). The check looks at those nouns, not at
+key, security answer, name, salary, gender, race, religion, zip code, geolocation, session id, aws key, mobile (beside a field word or a removal verb), cvv, pan, ip address, access key, GDPR, HIPAA and sensitive/personal data wording, in English, Spanish, German and French, in plural, snake_case and camelCase forms (user_password, customerEmail). The check looks at those nouns, not at
 the verb: "remove the ssn", "keep everything except the password" and "copy users including emails"
 are all held to it. The command fails with generate.sensitive_intent_unverified and writes nothing
 unless, for every such noun, either:
@@ -138,7 +148,8 @@ unless, for every such noun, either:
     emits a before image (generator, file, s3). The segment must be the noun itself, not a name
     that contains it (ssn_verified, .Metadata.ssn do not count). A standalone processor or a
     script never counts, because its name proves nothing about which field it touches; or
-  - you pass --allow-sensitive-passthrough, which says that those fields flow through unmodified.
+  - you pass --allow-sensitive-passthrough, which says that those fields flow through unmodified;
+    --json then reports intent.verified: false.
 A generic category (a word such as private, personal, sensitive, confidential, protected, identifying,
 contact or restricted followed within three words by data, info, details, fields, columns or records;
 also PII and PCI data) names no field, so no processor can be shown to cover it: it always fails unless you pass
@@ -215,12 +226,17 @@ type Result struct {
 }
 
 // Intent is the --json "intent" block. A candidate reaches output only when
-// the check passed, so Verified is true on every success; a request whose
-// protective step cannot be verified is the error
-// generate.sensitive_intent_unverified instead, and no file is written. The
+// the checks passed or the caller opted in. Verified is true ONLY when the
+// structural check passed: every field the request named is removed or masked
+// on every record path. A request whose protective step cannot be verified is
+// the error generate.sensitive_intent_unverified (or _unsupported) instead,
+// and no file is written; when --allow-sensitive-passthrough lets such a
+// request through, Verified is false and SensitivePassthrough is true. The
 // block gives a consumer the evidence rather than leaving it to infer one from
 // the absence of an error.
 type Intent struct {
+	// Verified is false whenever --allow-sensitive-passthrough was what let
+	// the request through.
 	Verified bool `json:"verified"`
 	// Capabilities are the processor capabilities the request clearly asked
 	// for and the pipeline was checked to contain.
@@ -237,6 +253,9 @@ type Intent struct {
 	// let the result through: a sensitive noun has no covering processor and
 	// its field flows through unmodified.
 	SensitivePassthrough bool `json:"sensitivePassthrough"`
+	// SensitiveUnmapped lists the protective terms in the request that name no
+	// field and so could not be verified (only non-empty with the opt-in).
+	SensitiveUnmapped []string `json:"sensitiveUnmapped"`
 }
 
 // Summary is the --json summary block.
@@ -321,11 +340,14 @@ func (c *Command) ExecuteWithResult(ctx context.Context) (cecdysis.Outcome, erro
 			Path:     path,
 			Pipeline: generated.Candidate,
 			Intent: Intent{
-				Verified:             true,
+				// Invariant 6: never report a protective request as verified
+				// unless the structural check passed.
+				Verified:             !generated.SensitivePassthrough,
 				Capabilities:         append([]string{}, generated.Intent.Capabilities...),
 				SensitiveRequest:     generated.SensitiveRequest,
 				SensitiveNouns:       append([]string{}, generated.SensitiveNouns...),
 				SensitivePassthrough: generated.SensitivePassthrough,
+				SensitiveUnmapped:    append([]string{}, generated.SensitiveUnmapped...),
 			},
 		},
 	}, nil

@@ -201,6 +201,9 @@ type Source struct {
 	// ackFlushOnWaitOff turns flush-on-wait off. Both are test-only.
 	ackBytesLimit     int64
 	ackFlushOnWaitOff bool
+	// testAckFlushReturned, if set (tests only), runs in flushOnWait after
+	// Persister.Flush returned and before the outstanding mark is cleared.
+	testAckFlushReturned func()
 	// testAckAccountingErr, if set (tests only), receives every counter clamp
 	// or heal so drift fails CI instead of healing.
 	testAckAccountingErr func(msg string)
@@ -364,7 +367,7 @@ func (s *Source) Open(ctx context.Context) (err error) {
 
 	if lifecycleEventTriggered {
 		// when a lifecycle event is successfully triggered we consider the config active
-		s.Instance.LastActiveConfig = s.Instance.Config
+		s.Instance.markConfigActive()
 		// persist connector in the next batch to store last active config
 		// Any flush registered after this one stores the whole instance
 		// (including LastActiveConfig), so the first Ack flush supersedes a
@@ -794,7 +797,7 @@ func (s *Source) Ack(ctx context.Context, p []opencdc.Position) error {
 	// can safely prepare the connector before it stores it
 	s.Instance.Lock()
 	defer s.Instance.Unlock()
-	s.Instance.State = SourceState{Position: p[len(p)-1]}
+	s.Instance.setState(SourceState{Position: p[len(p)-1]})
 
 	// Invariant 4 (per-partition/per-connector ordering): queue this ack
 	// under the same lock used to update state and register the persist
@@ -1310,7 +1313,7 @@ func (s *Source) state() SourceState {
 
 func (s *Source) configure(ctx context.Context) error {
 	s.Instance.logger.Trace(ctx).Msg("configuring source connector plugin")
-	settings, err := s.Instance.resolveSettings(s.Instance.Config.Settings)
+	settings, err := s.Instance.pluginSettings(s.Instance.Config.Settings, useConfigure, nil)
 	if err != nil {
 		return cerrors.Errorf("could not resolve source connector settings: %w", err)
 	}
@@ -1356,7 +1359,7 @@ func (s *Source) triggerLifecycleEvent(ctx context.Context, oldConfig, newConfig
 	// Invariant (settings boundary): the plugin gets the same vetted, resolved
 	// settings it gets in Configure, never the raw stored text. A refusal here
 	// (for example a ${VAR} the operator has not allowed) fails the event.
-	oldConfig, err = s.Instance.resolveEventSettings(oldConfig)
+	oldConfig, err = s.Instance.pluginSettings(oldConfig, useEvent, nil)
 	if err != nil {
 		if newConfig == nil {
 			// "deleted": a setting that no longer resolves (a ${VAR} that left
@@ -1371,7 +1374,7 @@ func (s *Source) triggerLifecycleEvent(ctx context.Context, oldConfig, newConfig
 		}
 		return false, cerrors.Errorf("could not resolve the previous connector settings for the lifecycle event: %w", err)
 	}
-	newConfig, err = s.Instance.resolveEventSettings(newConfig)
+	newConfig, err = s.Instance.pluginSettings(newConfig, useEvent, nil)
 	if err != nil {
 		return false, cerrors.Errorf("could not resolve the connector settings for the lifecycle event: %w", err)
 	}
@@ -1661,8 +1664,9 @@ func (s *Source) requestAckFlushLocked(reason ackWaitReason, b, capBytes int64) 
 // flushOnWait runs on its own goroutine so the waiter stays interruptible by
 // its ctx and by a stop's release: Flush can block on the previous store write
 // while it holds the persister's mutex. It wakes nobody when it returns, since
-// the write has only been triggered; the wake comes from onPersistFlushed and
-// delivery.
+// the write has only been triggered; the wake for freed bytes comes from
+// onPersistFlushed and delivery. It does wake waiters once, after clearing the
+// outstanding mark, so a waiter refused a request meanwhile can ask again.
 func (s *Source) flushOnWait() {
 	defer s.ackFlushWg.Done()
 	s.ackMu.Lock()
@@ -1670,9 +1674,22 @@ func (s *Source) flushOnWait() {
 	s.ackFlushInFlightMax = max(s.ackFlushInFlightMax, s.ackFlushInFlight)
 	s.ackMu.Unlock()
 	s.Instance.persister.Flush(context.Background())
+	if s.testAckFlushReturned != nil {
+		s.testAckFlushReturned()
+	}
 	s.ackMu.Lock()
 	s.ackFlushInFlight--
 	s.ackFlushOutstanding = false
+	// Invariant 7 / #3667: a waiter that parked while this flush was still
+	// marked outstanding was refused its own flush request, and delivery has
+	// nothing left to release when every held byte is a unit registered after
+	// this request. Clearing the mark is the only event that lets that waiter
+	// request one, so it must wake the waiters to re-evaluate. Without it the
+	// Ack stays parked until something unrelated releases bytes.
+	// guard: source-ack-flush-done-wakes tests=^TestSource_AckParkedDuringOutstandingFlushIsWoken$
+	if s.ackWaiters > 0 {
+		s.broadcastAckWakeLocked()
+	}
 	s.ackMu.Unlock()
 }
 
