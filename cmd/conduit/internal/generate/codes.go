@@ -105,7 +105,8 @@ var (
 	// same resource (the same kafka topic on the same servers, the same
 	// postgres url and table, the same file path, the same s3 bucket and
 	// prefix; spellings are normalised, and a kafka or postgres destination
-	// with no topic or table counts as the source's), so it would read what it
+	// with no topic or table, or a postgres source with tables "*", counts as
+	// the source's), so it would read what it
 	// writes. FailedPrecondition (exit 2).
 	// The candidate is not returned or written.
 	CodeSelfLoop = conduiterr.Register("generate.self_loop", codes.FailedPrecondition)

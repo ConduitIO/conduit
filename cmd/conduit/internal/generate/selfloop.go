@@ -15,13 +15,15 @@
 package generate
 
 import (
-	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/conduitio/conduit/pkg/provisioning/config"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // The self-loop check compares what a source and a destination of the same
@@ -66,20 +68,18 @@ func sameCluster(a, b string) bool {
 	return slices.ContainsFunc(x, func(s string) bool { return slices.Contains(y, s) })
 }
 
-// postgresTarget normalises a postgres url to scheme-free "host:port/db": the
-// postgresql:// alias, a lower-case host, port 5432 by default, the query string
-// and the user ignored. A url that does not parse is compared as written.
+// postgresTarget normalises a postgres connection string, in URL or key/value
+// form, to "host:port/database" with pgconn.ParseConfig, the parser the
+// connector uses: the postgresql:// alias, a lower-case host, port 5432 by
+// default, the query string, the user and the other parameters ignored. A
+// string that does not parse is compared as written, lower-cased.
 func postgresTarget(raw string) string {
 	raw = strings.TrimSpace(raw)
-	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" {
+	cfg, err := pgconn.ParseConfig(raw)
+	if err != nil || cfg.Host == "" {
 		return strings.ToLower(raw)
 	}
-	port := u.Port()
-	if port == "" {
-		port = "5432"
-	}
-	return strings.ToLower(u.Hostname()) + ":" + port + "/" + strings.TrimPrefix(u.Path, "/")
+	return strings.ToLower(cfg.Host) + ":" + strconv.Itoa(int(cfg.Port)) + "/" + cfg.Database
 }
 
 // postgresTable normalises a table name: the public schema is the default and
@@ -160,6 +160,9 @@ func sameResource(src, dst config.Connector) (string, bool) {
 		}
 		dt := postgresTable(ds[keyTable])
 		for _, t := range splitList(ss["tables"]) {
+			if t == "*" {
+				return "postgres table * (the source reads every table of the schema, the destination's included)", true
+			}
 			if strings.TrimSpace(ds[keyTable]) == "" {
 				return "postgres table " + t + " (the destination sets no table, so it writes to the table each record came from)", true
 			}
@@ -169,7 +172,7 @@ func sameResource(src, dst config.Connector) (string, bool) {
 		}
 	case connFile:
 		sp := strings.TrimSpace(ss[keyPath])
-		if sp != "" && resolvePath(sp) == resolvePath(ds[keyPath]) {
+		if sp != "" && samePath(resolvePath(sp), resolvePath(ds[keyPath])) {
 			return "file " + sp, true
 		}
 	case connS3:
@@ -183,4 +186,14 @@ func sameResource(src, dst config.Connector) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// samePath compares two resolved paths. The default file systems of darwin and
+// windows are case-insensitive, so the comparison folds case there; elsewhere
+// it is exact.
+func samePath(a, b string) bool {
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
 }

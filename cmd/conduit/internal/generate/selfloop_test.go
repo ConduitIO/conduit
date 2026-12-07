@@ -18,6 +18,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/matryer/is"
@@ -29,6 +30,9 @@ import (
 // they are kept so a future improvement shows up as a changed row. Rows marked
 // falseRefusal are refusals of a pipeline that would not loop; they are
 // accepted, and few.
+// caseInsensitiveOS is true where the default file system folds case.
+var caseInsensitiveOS = runtime.GOOS == "darwin" || runtime.GOOS == "windows"
+
 func TestSelfLoops_Normalisation(t *testing.T) {
 	const (
 		kafkaSrc = "servers: localhost:9092\n          topics: orders"
@@ -71,11 +75,18 @@ func TestSelfLoops_Normalisation(t *testing.T) {
 		{name: "another schema", plugin: "postgres", src: pgSrc, dst: "url: postgres://u:p@db.example.com:5432/shop\n          table: archive.orders"},
 		{name: "different database", plugin: "postgres", src: pgSrc, dst: "url: postgres://u:p@db.example.com:5432/archive\n          table: orders"},
 		{name: "different host, no table", plugin: "postgres", src: pgSrc, dst: "url: postgres://u:p@other.example.com:5432/shop"},
+		{name: "every table of the schema", plugin: "postgres", src: "url: postgres://u:p@db.example.com:5432/shop\n          tables: '*'", dst: "url: postgres://u:p@db.example.com:5432/shop\n          table: archive", loop: true},
+		{name: "star among tables", plugin: "postgres", src: "url: postgres://u:p@db.example.com:5432/shop\n          tables: 'a, *'", dst: "url: postgres://u:p@db.example.com:5432/shop\n          table: archive", loop: true},
+		{name: "star on another database", plugin: "postgres", src: "url: postgres://u:p@db.example.com:5432/shop\n          tables: '*'", dst: "url: postgres://u:p@db.example.com:5432/archive\n          table: archive"},
+		{name: "key/value against url", plugin: "postgres", src: "url: host=db.example.com port=5432 dbname=shop user=u\n          tables: orders", dst: "url: postgres://u:p@db.example.com:5432/shop\n          table: orders", loop: true},
+		{name: "key/value in another order", plugin: "postgres", src: "url: host=db.example.com dbname=shop\n          tables: orders", dst: "url: dbname=shop host=db.example.com\n          table: orders", loop: true},
+		{name: "key/value default port and no table", plugin: "postgres", src: "url: host=DB.example.com dbname=shop\n          tables: orders", dst: "url: postgresql://db.example.com:5432/shop", loop: true},
+		{name: "key/value other database", plugin: "postgres", src: "url: host=db.example.com dbname=shop\n          tables: orders", dst: "url: host=db.example.com dbname=archive\n          table: orders"},
 		// File.
 		{name: "same path", plugin: "file", src: "path: /tmp/x.log", dst: "path: /tmp/x.log", loop: true},
 		{name: "dot segments", plugin: "file", src: "path: /tmp/x.log", dst: "path: /tmp/./y/../x.log", loop: true},
 		{name: "different path", plugin: "file", src: "path: /tmp/x.log", dst: "path: /tmp/y.log"},
-		{name: "case-insensitive file system", plugin: "file", src: "path: /tmp/x.log", dst: "path: /tmp/X.LOG", loop: true, miss: true},
+		{name: "case-insensitive file system", plugin: "file", src: "path: /tmp/x.log", dst: "path: /tmp/X.LOG", loop: caseInsensitiveOS, miss: !caseInsensitiveOS},
 		// S3.
 		{name: "same prefix", plugin: "s3", src: "aws.bucket: b\n          prefix: in/", dst: "aws.bucket: b\n          prefix: in/\n          format: json", loop: true},
 		{name: "leading slash", plugin: "s3", src: "aws.bucket: b\n          prefix: data/", dst: "aws.bucket: b\n          prefix: /data/\n          format: json", loop: true},
