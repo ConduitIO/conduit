@@ -205,7 +205,8 @@ the drain and the close of the gRPC and HTTP APIs, so none of them gets a timeou
   one, because a graceful stop parks behind a destination that never acks (`Worker.Stop` waits for the
   processing lock the write holds). It divides the budget into six steps and forces the stop at the start of the
   last (five sixths of the budget, 25 s at the default) after the signal, then joins everything it started and returns
-  by the end of the budget whatever a destination does (the position flush and database close run after it, outside the budget)
+  by the end of the budget whatever a destination does (the position flush and database close run after it, outside the
+  budget)
   ([#2990](https://github.com/ConduitIO/conduit/issues/2990), #3482, #3628). A clean drain exits 0. A drain that was
   forced, or that left something running at the end of the budget, returns `lifecycle_v2.shutdown_forced`
   (`CodeShutdownForced`) and `conduit run` exits 1 (#3492; runbook
