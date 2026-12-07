@@ -149,7 +149,11 @@ func TestMigrate_InProcess(t *testing.T) {
 					t.Errorf("report: %v", err)
 				}
 			}
-			goldens, err := harness.CompareGoldens(c.Dir, out, *update)
+			goldenOut, err := harness.DryRunGoldens(c, out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			goldens, err := harness.CompareGoldens(c.Dir, goldenOut, *update)
 			if err != nil {
 				t.Fatal(err)
 			}

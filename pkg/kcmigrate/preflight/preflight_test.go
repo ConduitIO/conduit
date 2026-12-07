@@ -29,10 +29,14 @@ func kvs(pairs ...string) []kcmigrate.KV {
 	return out
 }
 
-func codes(fs []Finding) []string {
+// refusalCodes is codes of the refusals only: the table below is about what
+// the cutover refuses, and the warnings have their own tests.
+func refusalCodes(fs []Finding) []string {
 	var out []string
 	for _, f := range fs {
-		out = append(out, f.Code)
+		if f.Refusal {
+			out = append(out, f.Code)
+		}
 	}
 	return out
 }
@@ -61,7 +65,7 @@ func TestCheck_Refusals(t *testing.T) {
 		"all of them, in order":  {kvs("slot.drop.on.stop", "true", "lsn.flush.mode", "manual", "offset.mismatch.strategy", "trust_slot", "x.secret", "[hidden]"), []string{"migrate.kafka_connect.slot_drop_on_stop", "migrate.kafka_connect.lsn_flush_mode_unsupported", "migrate.kafka_connect.slot_advance_on_start_unsupported", "migrate.kafka_connect.config_masked"}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			got := codes(Check(tc.cfg))
+			got := refusalCodes(Check(tc.cfg))
 			is.New(t).Equal(got, tc.want)
 		})
 	}
@@ -79,14 +83,36 @@ func TestCheck_LossyConfigWarnsAndDoesNotRefuse(t *testing.T) {
 		is.True(!f.Refusal)
 	}
 	is.Equal(len(Check(kvs("skipped.operations", "none"))), 0)
-	is.Equal(len(Check(kvs("errors.tolerance", "none"))), 0)
+	is.Equal(len(Check(kvs("errors.tolerance", "none", "skipped.operations", "none"))), 0)
+}
+
+// Debezium's skipped.operations defaults to "t" (truncate), in 2.7.4 and
+// 3.4.0 alike, so a config that does not set it is lossy for truncates and the
+// warning does not need the Debezium version. Setting it to none, or to a
+// value, does not warn twice.
+func TestCheck_SkippedOperationsAbsentWarns(t *testing.T) {
+	is := is.New(t)
+	fs := Check(kvs("slot.name", "dbz"))
+	is.Equal(len(fs), 1)
+	is.Equal(fs[0].Code, "migrate.kafka_connect.lossy_source_config")
+	is.Equal(fs[0].Key, "skipped.operations")
+	is.True(!fs[0].Refusal)
+	is.Equal(len(Check(kvs("skipped.operations", "none"))), 0)
+	is.Equal(len(Check(kvs("skipped.operations", "u"))), 1)
+}
+
+// An unset offset.mismatch.strategy is not a refusal: Debezium 3.4.0.Final
+// defaults it to no_validation (PostgresConnectorConfig.OFFSET_SLOT_MISMATCH_STRATEGY,
+// checked in that tag's source), which does not advance the slot on start.
+func TestCheck_UnsetMismatchStrategyIsNotRefused(t *testing.T) {
+	is.New(t).Equal(len(refusalCodes(Check(kvs("slot.name", "dbz")))), 0)
 }
 
 // Notes turns a refusal into a blocking note the verdict never accepts, and a
 // warning into a non-blocking one; values never reach a note.
 func TestNotes_RefusalIsBlockingWithRulePreflight(t *testing.T) {
 	is := is.New(t)
-	ns := Notes(Check(kvs("slot.drop.on.stop", "true", "errors.tolerance", "all", "database.password", "hunter2")))
+	ns := Notes(Check(kvs("slot.drop.on.stop", "true", "errors.tolerance", "all", "skipped.operations", "none", "database.password", "hunter2")))
 	is.Equal(len(ns), 2)
 	is.True(ns[0].Blocking && ns[0].Rule == kcmigrate.RulePreflight && ns[0].Fix != "")
 	is.True(!ns[1].Blocking)

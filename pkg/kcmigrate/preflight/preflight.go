@@ -128,7 +128,7 @@ func Check(kvs []kcmigrate.KV) []Finding {
 		out = append(out, Finding{
 			Code: kcmigrate.CodeSlotAdvanceOnStartUnsupported.Reason(), Key: k, Refusal: true,
 			Reason: k + " advances Debezium's slot (or moves its offset forward to the slot) on every start, with no flush behind it, so going back to Debezium after the cutover would skip the changes between its offset and the slot.",
-			Fix:    "Set offset.mismatch.strategy to no_validation or validation (or remove it), and slot.seek.to.known.offset.on.start=false, on the running connector, then re-run.",
+			Fix:    "Set offset.mismatch.strategy to no_validation (or remove it), and slot.seek.to.known.offset.on.start=false, on the running connector, then re-run.",
 		})
 	}
 	if keys := MaskedKeys(kvs); len(keys) > 0 {
@@ -156,7 +156,13 @@ func lossy(c Config) []Finding {
 	if c.is("errors.tolerance", "all") {
 		add("errors.tolerance", "errors.tolerance=all lets Kafka Connect skip records that fail conversion.")
 	}
-	if v, ok := c["skipped.operations"]; ok && v != "" && !strings.EqualFold(v, "none") {
+	// Debezium's skipped.operations defaults to "t" (truncate) in 2.7.4 and
+	// 3.4.0 (CommonConnectorConfig.SKIPPED_OPERATIONS, checked in both
+	// tags), so an absent key is lossy too. The default does not depend on
+	// the version this config cannot name.
+	if v, ok := c["skipped.operations"]; !ok {
+		add("skipped.operations", "skipped.operations is not set, so Debezium's default (t) applies and truncate events are not emitted.")
+	} else if v != "" && !strings.EqualFold(v, "none") {
 		add("skipped.operations", "skipped.operations is set, so Debezium does not emit those operations.")
 	}
 	if v, ok := c["column.exclude.list"]; ok && v != "" {

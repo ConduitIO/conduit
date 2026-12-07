@@ -1,0 +1,32 @@
+schemaVersion: 1
+id: dbz-pg-cutover-refusals
+family: debezium-postgres
+description: >-
+  A Debezium Postgres connector with three settings the cutover preflight refuses,
+  slot.drop.on.stop=true, lsn.flush.mode=connector_and_driver and
+  offset.mismatch.strategy=trust_slot, read with --import-offset --dry-run from a saved
+  offsets file. Each refusal is a blocking migrate.kafka_connect.* note that nothing
+  accepts, and errors.tolerance=all is the lossy_source_config warning. The run
+  is repeated with --accept-gaps in
+  dbz-pg-cutover-refusals-accept-gaps and fails the same way.
+provenance:
+  source: synthetic
+  ref: written for the Debezium cutover preflight (design 20261012-migrate-debezium-postgres-offset-import.md, "Preflight before the stop")
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {debezium: "3.7.0.Final", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json, --dry-run, --import-offset, --offsets-from, file, --offsets-file, input/offsets.json]}
+expect:
+  exitCode: 2
+  notes:
+    - migrate.kafka_connect.slot_drop_on_stop
+    - migrate.kafka_connect.lsn_flush_mode_unsupported
+    - migrate.kafka_connect.slot_advance_on_start_unsupported
+    - migrate.kafka_connect.lossy_source_config
+covers:
+  - class: io.debezium.connector.postgresql.PostgresConnector
+    keys: [slot.drop.on.stop, lsn.flush.mode, offset.mismatch.strategy, errors.tolerance]
+emits:
+  - {plugin: builtin:postgres, role: source}
+  - {plugin: builtin:kafka, role: destination}
+run: {tier: offline}

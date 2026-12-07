@@ -2,7 +2,8 @@
 
 Both commands are offline and read-only. They need no Conduit server and no Kafka Connect cluster, and they are useful
 whether or not you migrate to Conduit. Design:
-`docs/design-documents/20261203-kc-lint-and-diff.md`.
+`docs/design-documents/20261203-kc-lint-and-diff.md`. The three Postgres cutover rules share their predicates with
+the cutover preflight (`docs/operations/kafka-connect-cutover-preflight.md`).
 
 Inputs are the ones `conduit migrate kafka-connect` reads: files, directories (their `.json` and `.properties` files) or
 `-` for standard input, as a `.properties` file, a connector as the Connect REST API takes or returns it, a bare config
@@ -34,6 +35,7 @@ the file and line, a message and a suggested fix. Exit 0 when there is no `error
 | `kc.lint.kip1188_override_risk` | warning, info | See below. |
 | `kc.lint.postgres_slot_drop_on_stop` | warning, error with `--for-cutover` | Debezium drops its slot on stop. |
 | `kc.lint.postgres_lsn_flush_mode` | warning, error with `--for-cutover` | The connector does not own the confirmed LSN. |
+| `kc.lint.postgres_slot_advance_on_start` | warning, error with `--for-cutover` | `offset.mismatch.strategy` `trust_*` or `slot.seek.to.known.offset.on.start=true`: Debezium advances its slot on start. |
 | `kc.lint.dbz_event_processing_drops` | warning | `warn` or `skip` drops events that fail processing. |
 | `kc.lint.json_schemas_enabled` | info | `JsonConverter` with `schemas.enable=true`. |
 | `kc.lint.class_unchecked` | info | The class has no rule data; key-level rules did not run. |
