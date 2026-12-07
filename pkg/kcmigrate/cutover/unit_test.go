@@ -706,3 +706,41 @@ func TestNewTableSelection_RefusesDatabaseLists(t *testing.T) {
 	_, err := newTableSelection(TableFilter{DatabaseInclude: " \t", TableInclude: "public\\.a"}) // trims to unset
 	is.NoErr(err)
 }
+
+// Invariant 6: a Debezium publication that restricts a captured table's columns
+// or rows is refused, naming the table and what it restricts; a restriction on
+// a table the pipeline does not capture, and an unrestricted publication, pass.
+func TestDecidePublicationRestrictions(t *testing.T) {
+	orders, pii := Table{"public", "orders"}, Table{"public", "pii"}
+	tests := []struct {
+		name     string
+		have     []pubRestriction
+		computed []Table
+		want     string // a substring of the error, empty for none
+	}{
+		{"none", nil, []Table{orders}, ""},
+		{"unrestricted", []pubRestriction{{Table: orders}}, []Table{orders}, ""},
+		{"column list", []pubRestriction{{Table: pii, Missing: []string{"ssn", "dob"}}}, []Table{pii}, "pii has a column list that leaves out ssn, dob"},
+		{"row filter", []pubRestriction{{Table: pii, RowFilter: "(region = 'eu'::text)"}}, []Table{pii}, "a row filter (region = 'eu'::text)"},
+		{"both", []pubRestriction{{Table: pii, Missing: []string{"ssn"}, RowFilter: "(x)"}}, []Table{pii}, "a column list that leaves out ssn and a row filter (x)"},
+		{"not captured", []pubRestriction{{Table: pii, Missing: []string{"ssn"}}}, []Table{orders}, ""},
+		{"two tables", []pubRestriction{{Table: orders}, {Table: pii, Missing: []string{"ssn"}}}, []Table{orders, pii}, "ssn"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := decidePublicationRestrictions("dbz_publication", tt.have, tt.computed)
+			if tt.want == "" {
+				if err != nil {
+					t.Fatalf("unexpected refusal: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("want a refusal containing %q, got %v", tt.want, err)
+			}
+			if reason(err) != "migrate.kafka_connect.debezium_publication_restricted" {
+				t.Fatalf("code %s", reason(err))
+			}
+		})
+	}
+}

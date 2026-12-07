@@ -27,7 +27,7 @@
     "translated": 24,
     "approximated": 4,
     "unsupported": 0,
-    "blocking": 8
+    "blocking": 10
   },
   "connectors": [
     {
@@ -234,6 +234,13 @@
           "fix": "Set KC_CDC_A_DEBEZIUM_EXTENDED_HEADERS to true if the Debezium that wrote the topics is 3.3 or later, otherwise false, in the environment (see secrets.env.template) and list it in --env.allow.",
           "blocking": true,
           "rule": "debezium-postgres/debezium.extended.headers.enabled"
+        },
+        {
+          "code": "kc.publication_unverified",
+          "reason": "Debezium streams the publication dbz_a, which may restrict columns (a column list) or rows (a row filter) since Postgres 15, and pgoutput applies that before Conduit sees a row. The pipeline gets its own publication over whole tables, which would not restrict them, so it could publish columns or rows Debezium never wrote. migrate reads no database, so it cannot tell.",
+          "fix": "Run the cutover, which reads the publication and refuses a column list or a row filter (migrate.kafka_connect.debezium_publication_restricted), or check pg_publication_tables (attnames, rowfilter) yourself and name this code with --accept-gap-code kc.publication_unverified.",
+          "blocking": true,
+          "rule": "debezium-postgres/notes/kc.publication_unverified"
         },
         {
           "code": "kc.resume_unavailable",
@@ -469,6 +476,13 @@
           "fix": "Set KC_CDC_B_DEBEZIUM_EXTENDED_HEADERS to true if the Debezium that wrote the topics is 3.3 or later, otherwise false, in the environment (see secrets.env.template) and list it in --env.allow.",
           "blocking": true,
           "rule": "debezium-postgres/debezium.extended.headers.enabled"
+        },
+        {
+          "code": "kc.publication_unverified",
+          "reason": "Debezium streams the publication dbz_b, which may restrict columns (a column list) or rows (a row filter) since Postgres 15, and pgoutput applies that before Conduit sees a row. The pipeline gets its own publication over whole tables, which would not restrict them, so it could publish columns or rows Debezium never wrote. migrate reads no database, so it cannot tell.",
+          "fix": "Run the cutover, which reads the publication and refuses a column list or a row filter (migrate.kafka_connect.debezium_publication_restricted), or check pg_publication_tables (attnames, rowfilter) yourself and name this code with --accept-gap-code kc.publication_unverified.",
+          "blocking": true,
+          "rule": "debezium-postgres/notes/kc.publication_unverified"
         },
         {
           "code": "kc.resume_unavailable",

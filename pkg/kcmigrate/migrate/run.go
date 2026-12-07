@@ -73,6 +73,11 @@ type Request struct {
 	// and a blanket flag would wave them through together with harmless gaps.
 	// It has no effect without AcceptGaps.
 	AcceptCodes []string
+	// VerifiedPublications names the Debezium Postgres connectors whose
+	// publication the cutover preflight read and found unrestricted
+	// (cutover.Prepared.PublicationVerified). Their kc.publication_unverified
+	// note is cleared: nothing is left to accept.
+	VerifiedPublications map[string]bool
 	// ConduitVersion goes into the report's generator.
 	ConduitVersion string
 	// ValidatePipeline checks every generated pipeline file. It is required:
@@ -188,6 +193,7 @@ func Run(ctx context.Context, engine *rules.Engine, req Request) (Result, error)
 		return Result{}, err
 	}
 	applyOffsetImports(runs, req.OffsetImports)
+	applyVerifiedPublications(runs, req.VerifiedPublications)
 	workerBlocks := recordWorkerDowngrades(rep, runs, req.Worker != nil)
 	var classes []string
 	for _, r := range runs {
@@ -242,6 +248,17 @@ func Run(ctx context.Context, engine *rules.Engine, req Request) (Result, error)
 
 // applyOffsetImports adds the offset import outcomes to the connectors they
 // are for, before --accept-gaps and the verdict are computed.
+func applyVerifiedPublications(runs []connectorRun, verified map[string]bool) {
+	for i := range runs {
+		if !verified[runs[i].rc.Name] {
+			continue
+		}
+		runs[i].rc.Notes = slices.DeleteFunc(runs[i].rc.Notes, func(n kcmigrate.Note) bool {
+			return n.Rule == emit.DebeziumPostgresPublicationRule
+		})
+	}
+}
+
 func applyOffsetImports(runs []connectorRun, imports map[string]OffsetImport) {
 	for i := range runs {
 		oi, ok := imports[runs[i].rc.Name]
@@ -731,6 +748,9 @@ var NamedAcceptanceCodes = []string{
 	// publishes an excluded or masked column, or writes other bytes, operations
 	// or topics than the connector did (invariant 6).
 	kcmigrate.CodeDebeziumModeRefused.Reason(),
+	// The publication Debezium streams may restrict columns or rows, which the
+	// pipeline's own publication would not; only the cutover can read it.
+	kcmigrate.CodePublicationUnverified.Reason(),
 }
 
 // NeedsNamedAcceptance reports whether --accept-gaps alone does not accept n.

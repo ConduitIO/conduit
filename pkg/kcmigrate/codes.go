@@ -96,6 +96,16 @@ var (
 	// excluded, or write other bytes, operations or topics than the connector
 	// did. It is accepted by naming it with --accept-gap-code.
 	CodeDebeziumModeRefused = conduiterr.Register("kc.debezium_mode_refused", codes.InvalidArgument)
+	// CodePublicationUnverified: a connector-level note of a Debezium Postgres
+	// connector that migrate cannot tell whether the publication Debezium
+	// streams (publication.name, default dbz_publication) restricts columns or
+	// rows. Since Postgres 15 a publication can carry a column list or a row
+	// filter that pgoutput applies before Conduit sees a row, and Conduit's own
+	// publication covers whole tables, so the pipeline would publish columns or
+	// rows Debezium never wrote. Blocking, and --accept-gaps alone does not
+	// accept it. The cutover preflight, which has the server, clears it when
+	// the publication restricts nothing and refuses when it does.
+	CodePublicationUnverified = conduiterr.Register("kc.publication_unverified", codes.InvalidArgument)
 	// CodeConverterUnsupported: a converter with no Conduit equivalent in
 	// this version. Blocking: the wire format would differ.
 	CodeConverterUnsupported = conduiterr.Register("kc.converter_unsupported", codes.InvalidArgument)
@@ -313,6 +323,13 @@ var (
 	// the stop: its config differs from Prepare's (the scope check). Nothing
 	// is lost when it is returned: Conduit's slot holds everything after C.
 	CodeConnectorChanged = conduiterr.Register("migrate.kafka_connect.connector_changed", codes.FailedPrecondition)
+	// CodeDebeziumPublicationRestricted: the publication Debezium streams has a
+	// column list or a row filter on a table the pipeline captures. Conduit's
+	// publication covers whole tables, so the pipeline would publish columns or
+	// rows Debezium never wrote. There is no way through: translate the
+	// restriction into a processor on the pipeline, or drop it from the
+	// publication deliberately, then redo the cutover.
+	CodeDebeziumPublicationRestricted = conduiterr.Register("migrate.kafka_connect.debezium_publication_restricted", codes.FailedPrecondition)
 	// CodeConnectorNotStreaming: no walsender streams Debezium's slot at
 	// Prepare or at the pass (the connector is STOPPED or FAILED, or its task
 	// is between restarts), so there is no identity to prove that the task ran

@@ -1140,3 +1140,61 @@ func TestErrors_UntrustedActivityTextIsQuoted(t *testing.T) {
 	is.Equal(reason(err), "migrate.kafka_connect.operation_in_progress")
 	clean("application_name", err)
 }
+
+// The publication Debezium streams can carry a column list or a row filter
+// (Postgres 15 and later). Conduit's publication covers whole tables, so the
+// preflight refuses such a publication, names the table and the restricted
+// columns, and offers no way through; a full publication, a missing one and a
+// server before Postgres 15 pass. The queries are
+// CheckDebeziumPublicationUnrestricted's: pg_publication_tables.attnames and
+// .rowfilter against pg_attribute. Run on Postgres 16.16 (#3686 review).
+func TestCheckDebeziumPublicationUnrestricted_RealServer(t *testing.T) {
+	e := newEnv(t)
+	is := is.New(t)
+	ctx := context.Background()
+	if e.version < 150000 {
+		t.Skip("column lists and row filters need Postgres 15")
+	}
+	tbl := e.id + "_pii"
+	e.mustExec("CREATE TABLE " + tbl + " (id int primary key, name text, ssn text, region text)")
+	pub := e.id + "_restricted"
+	computed := []Table{{"public", tbl}}
+
+	// No publication at all: nothing restricted (CheckCapturedTables refuses a
+	// missing publication on its own).
+	is.NoErr(CheckDebeziumPublicationUnrestricted(ctx, e.admin, e.version, pub, computed))
+
+	// A full publication passes.
+	e.mustExec("CREATE PUBLICATION " + pub + " FOR TABLE " + tbl)
+	is.NoErr(CheckDebeziumPublicationUnrestricted(ctx, e.admin, e.version, pub, computed))
+
+	// A column list is refused, naming the table and the left-out column.
+	e.mustExec("DROP PUBLICATION " + pub)
+	e.mustExec("CREATE PUBLICATION " + pub + " FOR TABLE " + tbl + " (id, name, region)")
+	err := CheckDebeziumPublicationUnrestricted(ctx, e.admin, e.version, pub, computed)
+	is.Equal(reason(err), "migrate.kafka_connect.debezium_publication_restricted")
+	is.True(strings.Contains(err.Error(), tbl) && strings.Contains(err.Error(), "ssn"))
+	is.True(!strings.Contains(err.Error(), "name,")) // only the left-out column is named
+
+	// A row filter is refused.
+	e.mustExec("DROP PUBLICATION " + pub)
+	e.mustExec("CREATE PUBLICATION " + pub + " FOR TABLE " + tbl + " WHERE (region = 'eu')")
+	err = CheckDebeziumPublicationUnrestricted(ctx, e.admin, e.version, pub, computed)
+	is.Equal(reason(err), "migrate.kafka_connect.debezium_publication_restricted")
+	is.True(strings.Contains(err.Error(), "region"))
+
+	// A restriction on a table the pipeline does not capture does not matter.
+	is.NoErr(CheckDebeziumPublicationUnrestricted(ctx, e.admin, e.version, pub, []Table{{"public", e.id + "_orders"}}))
+
+	// Both, and Prepare refuses the cutover before it creates anything.
+	e.mustExec("DROP PUBLICATION " + pub)
+	e.mustExec("CREATE PUBLICATION " + pub + " FOR TABLE " + tbl + " (id, name) WHERE (region = 'eu')")
+	e.p.DebeziumPublication = pub
+	e.p.Tables = computed
+	_, err = e.prepare()
+	is.Equal(reason(err), "migrate.kafka_connect.debezium_publication_restricted")
+	is.True(e.slot(e.p.ConduitSlot) == nil)
+
+	// A server before Postgres 15 has neither: the check passes.
+	is.NoErr(CheckDebeziumPublicationUnrestricted(ctx, e.admin, 140000, pub, computed))
+}

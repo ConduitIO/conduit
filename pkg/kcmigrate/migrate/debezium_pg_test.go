@@ -48,7 +48,7 @@ const dbzBase = "name=shop-cdc\nconnector.class=io.debezium.connector.postgresql
 
 func dbzRun(t *testing.T, extra string) (Result, kcmigrate.ReportConnector, string) {
 	t.Helper()
-	res := runReal(t, "dbz.properties", dbzBase+extra, nil, false)
+	res := runRealRaw(t, "dbz.properties", dbzBase+extra, nil, false)
 	return res, res.Report.Connectors[0], file(res, "pipelines/shop-cdc.yaml")
 }
 
@@ -71,7 +71,7 @@ func dbzRunWithout(t *testing.T, drop []string, extra string) (Result, kcmigrate
 			keep = append(keep, l)
 		}
 	}
-	res := runReal(t, "dbz.properties", strings.Join(keep, "\n")+"\n"+extra, nil, false)
+	res := runRealRaw(t, "dbz.properties", strings.Join(keep, "\n")+"\n"+extra, nil, false)
 	return res, res.Report.Connectors[0], file(res, "pipelines/shop-cdc.yaml")
 }
 
@@ -389,10 +389,12 @@ func TestDebeziumPostgres_UnsetConverterIsAVariable(t *testing.T) {
 // takes the named code, as the offset import's note does.
 func TestDebeziumPostgres_ResumeNeedsNamedAcceptance(t *testing.T) {
 	is := is.New(t)
-	res := runReal(t, "dbz.properties", dbzBase, nil, true)
+	res := runRealRaw(t, "dbz.properties", dbzBase, nil, true)
 	is.True(!res.OK)
 	is.Equal(res.Report.Connectors[0].PipelineStatus, kcmigrate.PipelineStopped)
-	res = runReal(t, "dbz.properties", dbzBase, nil, true, "kc.resume_unavailable")
+	res = runRealRaw(t, "dbz.properties", dbzBase, nil, true, "kc.resume_unavailable")
+	is.True(!res.OK) // the publication note needs its own name
+	res = runRealRaw(t, "dbz.properties", dbzBase, nil, true, "kc.resume_unavailable", "kc.publication_unverified")
 	is.True(res.OK)
 	is.Equal(res.Report.Connectors[0].PipelineStatus, kcmigrate.PipelineRunning)
 	is.True(slices.Contains(gapCodes(res, ""), "kc.resume_unavailable")) // the report says what was accepted
@@ -429,7 +431,7 @@ func TestDebeziumPostgres_SlotAndPublicationAreUniquePerConnector(t *testing.T) 
 	ident := regexp.MustCompile(`^[a-z_][a-z0-9_]{0,62}$`)
 	for _, name := range names {
 		cfg := strings.Replace(dbzBase, "name=shop-cdc", "name="+name, 1) + "slot.name=debezium\npublication.name=dbz\n"
-		res := runReal(t, "dbz.properties", cfg, nil, false)
+		res := runRealRaw(t, "dbz.properties", cfg, nil, false)
 		var yaml string
 		for _, f := range res.Files {
 			if strings.HasPrefix(f.Path, "pipelines/") {
@@ -534,14 +536,14 @@ func TestDebeziumPostgres_RefusalsNeedNamedAcceptance(t *testing.T) {
 			}
 			cfg := strings.Join(keep, "\n") + "\n" + tt.extra
 			// Everything else accepted by name or plainly.
-			res := runReal(t, "dbz.properties", cfg, nil, true, "kc.resume_unavailable")
+			res := runRealRaw(t, "dbz.properties", cfg, nil, true, "kc.resume_unavailable", "kc.publication_unverified")
 			is.True(!res.OK)
 			is.Equal(res.Report.Connectors[0].PipelineStatus, kcmigrate.PipelineStopped)
-			codes := []string{"kc.resume_unavailable", refused}
+			codes := []string{"kc.resume_unavailable", "kc.publication_unverified", refused}
 			if name == "absent plugin.name" || name == "no table list" {
 				codes = append(codes, "kc.default_differs") // a default note is named by its own code
 			}
-			res = runReal(t, "dbz.properties", cfg, nil, true, codes...)
+			res = runRealRaw(t, "dbz.properties", cfg, nil, true, codes...)
 			is.True(res.OK)
 			is.Equal(res.Report.Connectors[0].PipelineStatus, kcmigrate.PipelineRunning)
 		})
@@ -559,7 +561,7 @@ func TestDebeziumPostgres_RefusedConverterIsNeverTheAvroDefault(t *testing.T) {
 		}
 	}
 	cfg := strings.Join(keep, "\n") + "\nkey.converter=io.confluent.connect.avro.AvroConverter\n"
-	res := runReal(t, "dbz.properties", cfg, nil, true, "kc.resume_unavailable", "kc.debezium_mode_refused")
+	res := runRealRaw(t, "dbz.properties", cfg, nil, true, "kc.resume_unavailable", "kc.publication_unverified", "kc.debezium_mode_refused")
 	_, enc, _ := parsedSettings(t, file(res, "pipelines/shop-cdc.yaml"), "destination")
 	is.Equal(enc["key.converter"], "${KC_SHOP_CDC_KEY_CONVERTER}")
 }
@@ -571,4 +573,51 @@ func TestDebeziumPostgres_TemplateNamesTheAllowList(t *testing.T) {
 	res, _, _ := dbzRun(t, "")
 	tpl := file(res, "secrets.env.template")
 	is.True(strings.Contains(tpl, "# --env.allow KC_SHOP_CDC_SOURCE_URL,KC_SHOP_CDC_DEBEZIUM_COMPAT,KC_SHOP_CDC_DEBEZIUM_EXTENDED_HEADERS,KC_SHOP_CDC_DESTINATION_SERVERS"))
+}
+
+// The publication Debezium streams may restrict columns or rows (Postgres 15
+// and later), which migrate cannot read and the pipeline's own publication
+// would not reproduce: a blocking note that plain --accept-gaps does not
+// accept, in both pipeline shapes, and that the cutover preflight clears once
+// it has read the server (Request.VerifiedPublications).
+func TestDebeziumPostgres_PublicationUnverified(t *testing.T) {
+	const code = "kc.publication_unverified"
+	for name, extra := range map[string]string{
+		"debezium mode":     "",
+		"with transforms":   "transforms=t\ntransforms.t.type=org.apache.kafka.connect.transforms.Filter\n",
+		"named publication": "publication.name=shop_pub\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			is := is.New(t)
+			_, rc, _ := dbzRun(t, extra)
+			n, ok := noteWith(rc, "debezium-postgres/notes/"+code)
+			is.True(ok)
+			is.True(n.Blocking)
+			is.True(strings.Contains(n.Reason, "column list") && strings.Contains(n.Reason, "row filter"))
+			is.True(NeedsNamedAcceptance(n))
+			if extra == "publication.name=shop_pub\n" {
+				is.True(strings.Contains(n.Reason, "shop_pub"))
+			} else {
+				is.True(strings.Contains(n.Reason, "dbz_publication"))
+			}
+		})
+	}
+	// Plain --accept-gaps, with every other code named, leaves it blocking.
+	is := is.New(t)
+	res := runRealRaw(t, "dbz.properties", dbzBase, nil, true, "kc.resume_unavailable")
+	is.True(!res.OK)
+	is.Equal(res.Report.Connectors[0].PipelineStatus, kcmigrate.PipelineStopped)
+
+	// The cutover preflight verified the server: the note is gone.
+	e, err := rules.Builtin()
+	is.NoErr(err)
+	res, err = Run(context.Background(), e, withValidator(Request{
+		ConduitVersion: "v", RequiredSettings: BuiltinRequired, AcceptGaps: true, AcceptCodes: []string{"kc.resume_unavailable"},
+		Inputs:               []kcmigrate.Input{in("dbz.properties", dbzBase)},
+		VerifiedPublications: map[string]bool{"shop-cdc": true},
+	}))
+	is.NoErr(err)
+	_, still := noteWith(res.Report.Connectors[0], "debezium-postgres/notes/"+code)
+	is.True(!still)
+	is.True(res.OK)
 }

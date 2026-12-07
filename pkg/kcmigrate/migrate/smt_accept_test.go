@@ -145,7 +145,7 @@ func TestNamedAcceptance_EverySMTRefusalCodeIsListed(t *testing.T) {
 		is.True(slices.Contains(NamedAcceptanceCodes, code)) // a refusal code that plain --accept-gaps accepts
 	}
 	for _, code := range NamedAcceptanceCodes {
-		if code == kcmigrate.CodeDebeziumModeRefused.Reason() {
+		if code == kcmigrate.CodeDebeziumModeRefused.Reason() || code == kcmigrate.CodePublicationUnverified.Reason() {
 			continue // the Debezium Postgres rules write it, not the smt package
 		}
 		is.True(slices.Contains(smt.RefusalCodes(), code)) // a named code the smt package never writes
@@ -170,7 +170,19 @@ func runPG(t *testing.T, config string, accept bool, codes ...string) Result {
 
 // runReal runs config through the production rules, with translators (nil for
 // the shipped, empty registry).
+// runReal is runRealRaw that, under --accept-gaps, also names
+// kc.publication_unverified: these tests are about the transform chain, and the
+// Debezium Postgres class carries that note whatever the chain says.
 func runReal(t *testing.T, name, config string, translators *smt.Registry, accept bool, codes ...string) Result {
+	t.Helper()
+	if accept {
+		codes = append(slices.Clone(codes), "kc.publication_unverified")
+	}
+	return runRealRaw(t, name, config, translators, accept, codes...)
+}
+
+// runRealRaw runs migrate with the production rules and exactly the codes it is given.
+func runRealRaw(t *testing.T, name, config string, translators *smt.Registry, accept bool, codes ...string) Result {
 	t.Helper()
 	e, err := rules.Builtin()
 	if err != nil {

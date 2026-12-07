@@ -1503,7 +1503,7 @@ changes no captured row and is reported, not refused.
 | tables and rows read | `prefix signal.consumer.` | refused `debezium_mode_refused` |
 | tables and rows read | `prefix signal.kafka.` | refused `debezium_mode_refused` |
 | tables and rows read | `publication.autocreate.mode` | `disabled,filtered,all_tables,no_tables`: refused `debezium_mode_refused`; `any other value`: refused `debezium_mode_refused` |
-| tables and rows read | `publication.name` | approximated (`key_approximated`) |
+| tables and rows read | `publication.name` (the publication Debezium streams) | approximated (`key_approximated`: the pipeline gets its own slot and publication); the publication Debezium streams is the blocking note `kc.publication_unverified`, accepted only by name and cleared by the cutover preflight |
 | tables and rows read | `publish.via.partition.root` | `false`: translated; `true`: refused `debezium_mode_refused`; `any other value`: refused `debezium_mode_refused` |
 | tables and rows read | `schema.blacklist` | alias of `schema.exclude.list` |
 | tables and rows read | `schema.exclude.list` | refused `debezium_mode_refused` |
@@ -1516,3 +1516,36 @@ changes no captured row and is reported, not refused.
 | tables and rows read | `table.exclude.list` | refused `debezium_mode_refused` |
 | tables and rows read | `table.include.list` | `^[A-Za-z0-9_.,\s]*$`: translated; `any other value`: refused `debezium_mode_refused` |
 | tables and rows read | `table.whitelist` | alias of `table.include.list` |
+
+### The publication Debezium streams (`kc.publication_unverified`)
+
+Because migrate reads no database, every Debezium Postgres migration carries the blocking note
+`kc.publication_unverified` (the publication is `publication.name`, default `dbz_publication`). `--accept-gaps` alone
+does not accept it; `--accept-gap-code kc.publication_unverified` does. The cutover preflight clears it: it reads the
+publication, and migrate's `Request.VerifiedPublications` drops the note for the connector.
+`cutover.CheckDebeziumPublicationUnrestricted` runs in `Prepare` (not with decoderbufs, which reads no publication):
+
+- Postgres before 15 has no column lists or row filters: pass.
+- A publication that does not exist restricts nothing here (`CheckCapturedTables` refuses it on its own terms): pass.
+- Otherwise, for each table the pipeline captures, it reads `pg_publication_tables.attnames` (the published columns) and
+  `.rowfilter`, and the table's `pg_attribute` rows (not dropped, not generated) that are not in `attnames`:
+
+  ```sql
+  SELECT t.schemaname, t.tablename, COALESCE(t.rowfilter, ''),
+         COALESCE((SELECT array_agg(a.attname::text ORDER BY a.attnum) FROM pg_attribute a
+                   WHERE a.attrelid = (SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                                       WHERE n.nspname = t.schemaname AND c.relname = t.tablename)
+                     AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = ''
+                     AND NOT (a.attname = ANY (t.attnames))), '{}')
+  FROM pg_publication_tables t WHERE t.pubname = $1
+  ```
+
+  A left-out column or a non-empty row filter is refused with `migrate.kafka_connect.debezium_publication_restricted`,
+  naming the table and the columns, and no way through: translate the restriction into a processor (a `field.exclude`
+  or a filter) or drop it from the publication on purpose, then redo the cutover.
+
+Verified on PostgreSQL 16.16 (`postgres:16`) with `TestCheckDebeziumPublicationUnrestricted_RealServer` (build tag
+`cutover_pg`): no publication, a full publication and a restriction on a table the pipeline does not capture pass; a
+column list (`FOR TABLE t (id, name, region)`, refusing `ssn`), a row filter (`WHERE (region = 'eu')`) and both are
+refused, and `Prepare` refuses before creating a slot. `pg_publication_tables.attnames` lists every column when there is
+no column list, which is why the check compares it with `pg_attribute` instead of testing it for NULL.

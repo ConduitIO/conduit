@@ -199,9 +199,9 @@ func debeziumPostgres(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
 		}
 	}
 	if p.hasTransforms() {
-		return []kcmigrate.Note{outputShapeNote()}, nil
+		return []kcmigrate.Note{outputShapeNote(), p.publicationNote()}, nil
 	}
-	notes := []kcmigrate.Note{resumeNote()}
+	notes := []kcmigrate.Note{resumeNote(), p.publicationNote()}
 	for _, kv := range []struct{ name, value string }{
 		{"debezium.enabled", valTrue},
 		// Debezium mode has no snapshot (op r): the source starts at its own slot.
@@ -385,6 +385,25 @@ func resumeNote() kcmigrate.Note {
 		Code: kcmigrate.CodeResumeUnavailable.Reason(), Blocking: true, Rule: DebeziumPostgresResumeRule,
 		Reason: "Debezium mode has no snapshot, and migrate does not write a pipeline that resumes from Debezium's committed offset, so the pipeline starts at the consistent point of its own new replication slot. Changes committed between the last event Debezium delivered and that point are in neither topic if Debezium is stopped before the pipeline has started.",
 		Fix:    "Start the pipeline while the Kafka Connect connector still runs, wait until Debezium's committed offset has passed the new slot's consistent point, then stop the connector (the overlap handoff, docs/design-documents/20261204-debezium-postgres-cutover-overlap-handoff.md); changes committed in the overlap reach the topics twice. Or keep this connector on Kafka Connect.",
+	}
+}
+
+// DebeziumPostgresPublicationRule is the Rule of the class's
+// kc.publication_unverified note.
+const DebeziumPostgresPublicationRule = "debezium-postgres/notes/kc.publication_unverified"
+
+// publicationNote is the blocking note that migrate cannot read the publication
+// Debezium streams, which may restrict columns or rows (Postgres 15 and later),
+// where the pipeline's own publication covers whole tables (invariant 6).
+func (p *Plan) publicationNote() kcmigrate.Note {
+	name := p.config["publication.name"]
+	if name == "" {
+		name = "dbz_publication"
+	}
+	return kcmigrate.Note{
+		Code: kcmigrate.CodePublicationUnverified.Reason(), Blocking: true, Rule: DebeziumPostgresPublicationRule,
+		Reason: "Debezium streams the publication " + name + ", which may restrict columns (a column list) or rows (a row filter) since Postgres 15, and pgoutput applies that before Conduit sees a row. The pipeline gets its own publication over whole tables, which would not restrict them, so it could publish columns or rows Debezium never wrote. migrate reads no database, so it cannot tell.",
+		Fix:    "Run the cutover, which reads the publication and refuses a column list or a row filter (migrate.kafka_connect.debezium_publication_restricted), or check pg_publication_tables (attnames, rowfilter) yourself and name this code with --accept-gap-code kc.publication_unverified.",
 	}
 }
 

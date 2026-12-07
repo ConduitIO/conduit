@@ -27,7 +27,7 @@
     "translated": 15,
     "approximated": 0,
     "unsupported": 7,
-    "blocking": 5
+    "blocking": 6
   },
   "connectors": [
     {
@@ -325,6 +325,13 @@
           "fix": "Remove the transforms from the Kafka Connect config to get the Debezium-mode pipeline, keep this connector on Kafka Connect, or accept the difference with --accept-gaps.",
           "blocking": true,
           "rule": "debezium-postgres/notes/kc.output_shape_differs"
+        },
+        {
+          "code": "kc.publication_unverified",
+          "reason": "Debezium streams the publication dbz_publication, which may restrict columns (a column list) or rows (a row filter) since Postgres 15, and pgoutput applies that before Conduit sees a row. The pipeline gets its own publication over whole tables, which would not restrict them, so it could publish columns or rows Debezium never wrote. migrate reads no database, so it cannot tell.",
+          "fix": "Run the cutover, which reads the publication and refuses a column list or a row filter (migrate.kafka_connect.debezium_publication_restricted), or check pg_publication_tables (attnames, rowfilter) yourself and name this code with --accept-gap-code kc.publication_unverified.",
+          "blocking": true,
+          "rule": "debezium-postgres/notes/kc.publication_unverified"
         },
         {
           "code": "kc.setting_required",

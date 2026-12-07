@@ -111,7 +111,7 @@ func TestOffsetImport_UnimportableOffsetNeedsNamedAcceptance(t *testing.T) {
 	res, _ = runWithOffset(t, snapshotting, true, "kc.offsets_not_migrated") // the pipeline also starts at its own slot
 	is.True(!res.OK)
 
-	res, _ = runWithOffset(t, snapshotting, true, "kc.offsets_not_migrated", "kc.resume_unavailable")
+	res, _ = runWithOffset(t, snapshotting, true, "kc.offsets_not_migrated", "kc.resume_unavailable", "kc.publication_unverified")
 	is.True(res.OK)
 	var listed bool
 	for _, g := range res.Report.AcceptedGaps {
