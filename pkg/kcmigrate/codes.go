@@ -209,9 +209,12 @@ var (
 	// slot.seek.to.known.offset.on.start=true. Each advances Debezium's slot or
 	// moves its offset forward on start, which skips (Lc, F_d] on a rollback.
 	CodeSlotAdvanceOnStartUnsupported = conduiterr.Register("migrate.kafka_connect.slot_advance_on_start_unsupported", codes.FailedPrecondition)
-	// CodeConfigMasked: the connector config holds a masked secret ("[hidden]"),
-	// as workers older than Kafka 3.5 return it. A cutover saves Debezium's
-	// config to go back to it, and a masked config cannot restore the secret.
+	// CodeConfigMasked: the connector config holds a literal mask ("[hidden]",
+	// or a value of only asterisks) where a secret belongs, as a config copied
+	// from a worker log or a masking tool does. A cutover saves Debezium's
+	// config to go back to it, and a mask cannot restore the secret. A Connect
+	// REST read returns the real value, so the fix is to take the config from
+	// there.
 	CodeConfigMasked = conduiterr.Register("migrate.kafka_connect.config_masked", codes.FailedPrecondition)
 	// CodeLossySourceConfig: a warning that Debezium's own configuration drops
 	// or filters changes, so the no-loss guarantee covers what Debezium

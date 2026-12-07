@@ -86,18 +86,27 @@ func SlotAdvanceOnStart(c Config) string {
 	return ""
 }
 
-// maskedValue is what a Kafka Connect worker older than 3.5 returns for a
-// secret-typed config key.
+// maskedValue is what Kafka's Password.toString() prints, so what a config
+// copied from a worker log, or from a tool that masks secrets, holds in place
+// of the secret. A REST read of a connector does not produce it: Kafka 3.4.0
+// and 4.1.1 workers return the real value (checked against Debezium Connect
+// 2.2.1 and 3.4.0 workers in the #3562 review). It is a mask, not a secret.
 const maskedValue = "[hidden]"
 
-// MaskedKeys lists the keys whose value is the worker's mask, sorted by key
-// order of appearance in kvs.
+// isMasked reports whether v is a literal mask: "[hidden]", or a value made
+// only of '*' (the design's "a value made of *").
+func isMasked(v string) bool {
+	return v == maskedValue || (v != "" && strings.Trim(v, "*") == "")
+}
+
+// MaskedKeys lists the keys whose effective value is a literal mask, in
+// order of first appearance in kvs.
 func MaskedKeys(kvs []kcmigrate.KV) []string {
 	seen := map[string]bool{}
 	var out []string
 	last := Effective(kvs)
 	for _, kv := range kvs {
-		if last[kv.Key] == maskedValue && !seen[kv.Key] {
+		if isMasked(last[kv.Key]) && !seen[kv.Key] {
 			seen[kv.Key] = true
 			out = append(out, kv.Key)
 		}
@@ -120,7 +129,7 @@ func Check(kvs []kcmigrate.KV) []Finding {
 		k := ks[0]
 		out = append(out, Finding{
 			Code: kcmigrate.CodeLSNFlushModeUnsupported.Reason(), Key: k, Refusal: true,
-			Reason: k + " means the connector does not own the confirmed LSN: the driver flushes keepalive LSNs, which moves Debezium's slot past its committed offset, and a restarted Debezium resumes there, skipping changes.",
+			Reason: k + " means the connector does not own the confirmed LSN. Debezium documents this mode as the pgjdbc driver flushing unmonitored LSNs using the server keepalive LSN, which can move its slot past its committed offset; a restarted Debezium would resume there and skip changes.",
 			Fix:    "Set lsn.flush.mode=connector and remove flush.lsn.source=false on the running connector, then re-run.",
 		})
 	}
@@ -134,8 +143,8 @@ func Check(kvs []kcmigrate.KV) []Finding {
 	if keys := MaskedKeys(kvs); len(keys) > 0 {
 		out = append(out, Finding{
 			Code: kcmigrate.CodeConfigMasked.Reason(), Key: keys[0], Refusal: true,
-			Reason: "the config holds masked secrets (" + strings.Join(keys, ", ") + " is \"[hidden]\"), as a Kafka Connect worker older than 3.5 returns them. The cutover saves Debezium's config so it can be restored, and a masked secret cannot be.",
-			Fix:    "Export the config from a source that does not mask it (the worker's own file or config provider references), or upgrade the worker to Kafka 3.5+, then re-run.",
+			Reason: "the config holds a masked value (" + strings.Join(keys, ", ") + " is \"[hidden]\" or only asterisks), not the secret. It was copied from a worker log or a tool that masks secrets. The cutover saves Debezium's config so it can be restored, and a mask cannot restore the secret.",
+			Fix:    "Take the config from the Connect REST API (GET /connectors/<name>/config) or the worker's own file, or replace the masked value with a config provider reference such as ${file:...} or ${env:...}, then re-run.",
 		})
 	}
 	return append(out, lossy(c)...)

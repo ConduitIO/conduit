@@ -280,7 +280,7 @@
         },
         {
           "code": "migrate.kafka_connect.lsn_flush_mode_unsupported",
-          "reason": "lsn.flush.mode means the connector does not own the confirmed LSN: the driver flushes keepalive LSNs, which moves Debezium's slot past its committed offset, and a restarted Debezium resumes there, skipping changes.",
+          "reason": "lsn.flush.mode means the connector does not own the confirmed LSN. Debezium documents this mode as the pgjdbc driver flushing unmonitored LSNs using the server keepalive LSN, which can move its slot past its committed offset; a restarted Debezium would resume there and skip changes.",
           "fix": "Set lsn.flush.mode=connector and remove flush.lsn.source=false on the running connector, then re-run.",
           "blocking": true,
           "rule": "dbzpreflight"

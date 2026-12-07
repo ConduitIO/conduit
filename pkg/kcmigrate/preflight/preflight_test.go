@@ -61,6 +61,10 @@ func TestCheck_Refusals(t *testing.T) {
 		"no_validation":          {kvs("offset.mismatch.strategy", "no_validation"), nil},
 		"seek on start":          {kvs("slot.seek.to.known.offset.on.start", "true"), []string{"migrate.kafka_connect.slot_advance_on_start_unsupported"}},
 		"masked":                 {kvs("database.password", "[hidden]"), []string{"migrate.kafka_connect.config_masked"}},
+		"asterisks":              {kvs("database.password", "********"), []string{"migrate.kafka_connect.config_masked"}},
+		"one asterisk":           {kvs("database.password", "*"), []string{"migrate.kafka_connect.config_masked"}},
+		"asterisk in a value":    {kvs("database.password", "p*ss", "table.include.list", "public.*"), nil},
+		"empty value":            {kvs("database.password", ""), nil},
 		"masked then replaced":   {kvs("database.password", "[hidden]", "database.password", "${env:PW}"), nil},
 		"all of them, in order":  {kvs("slot.drop.on.stop", "true", "lsn.flush.mode", "manual", "offset.mismatch.strategy", "trust_slot", "x.secret", "[hidden]"), []string{"migrate.kafka_connect.slot_drop_on_stop", "migrate.kafka_connect.lsn_flush_mode_unsupported", "migrate.kafka_connect.slot_advance_on_start_unsupported", "migrate.kafka_connect.config_masked"}},
 	} {

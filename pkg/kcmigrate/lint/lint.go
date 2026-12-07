@@ -551,7 +551,7 @@ func (r *run) postgres(cc *connCtx) {
 	if k := preflight.SlotAdvanceOnStart(pc); k != "" {
 		r.add(cc, CodePostgresSlotAdvanceOnStart.Reason(), SeverityWarning, eff[k],
 			k+" advances Debezium's slot, or moves its offset forward to it, on start, so going back to Debezium after a cutover would skip changes",
-			"set offset.mismatch.strategy to no_validation or validation, and slot.seek.to.known.offset.on.start=false")
+			"set offset.mismatch.strategy to no_validation (or remove it), and slot.seek.to.known.offset.on.start=false")
 	}
 	if preflight.SlotDropOnStop(pc) {
 		r.add(cc, CodePostgresSlotDropOnStop.Reason(), SeverityWarning, eff["slot.drop.on.stop"],
