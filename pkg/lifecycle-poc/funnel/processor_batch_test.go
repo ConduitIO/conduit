@@ -28,6 +28,8 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/foundation/metrics/noop"
+	"github.com/conduitio/conduit/pkg/lifecycle/recoverytrack"
+	"github.com/conduitio/conduit/pkg/pipeline"
 	"github.com/conduitio/conduit/pkg/processor"
 	procmock "github.com/conduitio/conduit/pkg/processor/mock"
 	"github.com/conduitio/conduit/pkg/processor/panicguard"
@@ -297,4 +299,46 @@ func TestWorker_BatchContractViolation_DefaultDLQDegradesWithoutAck(t *testing.T
 	is.Equal(len(src.ackedPositions()), 0)
 	is.Equal(len(dest.receivedPositions()), 0)
 	is.Equal(len(dlqDest.receivedPositions()), 0)
+}
+
+// A batch that fails as a whole and is replayed without any record acked in
+// between is a no-progress recovery for its source, so
+// pipelines.error-recovery.max-same-record-retries can bound it (#2997). Without
+// the origin on the error it is an "other" recovery, which the tracker never
+// counts, and a batch that fails on every attempt would loop for ever.
+func TestRecoveryBound_V2_BatchFailureCountsAsNoProgress(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	logger := log.Test(t)
+	recs := randomRecords(3)
+
+	src := newFakeSource("src", nil)
+	dest := newFakeDestination("dest")
+	proc := &batchTestProcessor{batch: func(context.Context, []opencdc.Record) ([]sdk.ProcessedRecord, error) {
+		return nil, cerrors.New("embedding service unavailable")
+	}}
+	destNode := &TaskNode{Task: NewDestinationTask("dest", dest, logger, NoOpConnectorMetrics{})}
+	procNode := &TaskNode{Task: NewProcessorTask("proc1", runnable(t, proc), logger, NoOpProcessorMetrics{}), Next: []*TaskNode{destNode}}
+	srcNode := &TaskNode{Task: NewSourceTask("src", src, logger, NoOpConnectorMetrics{}), Next: []*TaskNode{procNode}}
+	w, err := NewWorker(srcNode, NewDLQ("dlq", newFakeDestination("dlq"), logger, NoOpConnectorMetrics{}, 1, 0), logger, noop.Timer{})
+	is.NoErr(err)
+	tracker := recoverytrack.New()
+	w.Progress = tracker.Source("src-1")
+
+	err = w.doTask(ctx, procNode, NewBatch(recs), newRunAckNacker(w))
+
+	is.True(hasCode(err, panicguard.CodeProcessorBatchFailed)) // the processor's own error stays visible
+	var nacked *pipeline.NackedError
+	is.True(cerrors.As(err, &nacked))
+	is.Equal(nacked.SourceID, "src-1")
+	is.Equal(nacked.Position, recs[0].Position) // the first record of the replayed batch
+
+	rec := tracker.RecordRecovery(err)
+	is.Equal(rec.Cause, pipeline.RecoveryCauseNackNoProgress)
+	is.Equal(rec.Count, 1)
+	is.NoErr(tracker.Exhausted(1)) // one restart is allowed
+	rec = tracker.RecordRecovery(err)
+	is.Equal(rec.Count, 2)
+	is.True(tracker.Exhausted(1) != nil) // the next no-progress recovery degrades, with nothing acked
+	is.Equal(len(src.ackedPositions()), 0)
 }

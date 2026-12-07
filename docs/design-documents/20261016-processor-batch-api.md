@@ -205,8 +205,11 @@ retries.
   arch-v2 `ProcessorTask.Do` recognises it (`panicguard.BatchFailure`) and returns
   the error: the batch is neither acked nor nacked, so the source replays it under
   the pipeline's error recovery, whose no-progress bound
-  (`pipelines.error-recovery.max-same-record-retries`) applies. The error is not
-  fatal, because the processor's own failure may be transient, and the processor
+  (`pipelines.error-recovery.max-same-record-retries`) applies: the worker names
+  the source and the first position of the batch on the error, as it does for a
+  nack the DLQ refused, so the recovery tracker counts a replay in which nothing
+  was acked (without the origin the run would be an `other` recovery, which is
+  never counted). The error is not fatal, because the processor's own failure may be transient, and the processor
   is not marked unusable. On classic the batch is the record, and the error record
   is a nack of that record like any other processor error.
   The bound is off by default (`-1`), so a deterministic whole-batch failure

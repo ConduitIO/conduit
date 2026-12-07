@@ -43,8 +43,8 @@ was given records.
 
 ### Symptom
 
-The pipeline is `Recovering`, and the error and the log carry `processor.batch_failed` with the processor's own error
-as the cause:
+The pipeline is `Recovering` (`cause: nack_no_progress` once a replay has made no progress), and the error and the log
+carry `processor.batch_failed` with the processor's own error as the cause:
 
 ```text
 processor "my-pipeline:embed" failed to process a batch of 8 record(s): embedding service unavailable
@@ -57,6 +57,9 @@ is bad. Conduit therefore does not nack any record of the batch, so none goes to
 the batch is replayed under the pipeline's error recovery. On the classic engine a batch is one record, and the error
 is a nack of that record like any other processor error. The processor is not marked unusable, since the cause may be
 transient.
+
+The status error names the source and the position of the first record of the batch, and `conduit_pipeline_recoveries_total`
+counts the replays.
 
 A failure that does not clear (an embedding service that stays down, a processor bug that fails on every batch) keeps
 the pipeline in `Recovering` until it clears. See the cause in the message.

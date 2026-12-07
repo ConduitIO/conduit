@@ -91,6 +91,7 @@ dlq-engine-fatal-code-degrades
 engine-fatal-code-classified
 fetch-loop-stops-after-done
 funnel-ack-rejects-empty-position
+funnel-batch-failure-counted-by-recovery-bound
 funnel-batch-failure-replays-batch
 funnel-destination-integer-refusal-nacked
 funnel-destination-integer-refusal-nacked-ahead
