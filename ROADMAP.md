@@ -543,7 +543,6 @@ will not make v0.23 moves on to v0.24 in the same way. The release notes are col
       never enters the engine binary. A Postgres CDC → DuckDB/MotherDuck template is part of its
       definition of done. (The v0.23 Parquet object-storage and Iceberg outputs are already
       directly queryable by DuckDB.)
-- [ ] **Catalog:** Bento/Redpanda Connect adapter GA
 - [ ] _Moved from v0.21._ **Catalog:** list every labs connector that passes the acceptance suite
       in the registry as Community tier with license metadata (from the nine listed today to
       roughly 30)
@@ -638,6 +637,7 @@ will not make v0.23 moves on to v0.24 in the same way. The release notes are col
 
 ### v0.25 — State foundations
 
+- [ ] _Moved from v0.23; follows the preview._ **Catalog:** Bento/Redpanda Connect adapter GA
 - [ ] State layer per
       [ADR 20261008](docs/architecture-decision-records/20261008-state-layer-scope-windows-and-bounded-lateness.md):
       embedded KV, partition-scoped, every state write atomic with the pipeline checkpoint
