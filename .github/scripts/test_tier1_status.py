@@ -19,7 +19,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 HEAD = "abcdef0123456789abcdef0123456789abcdef01"
 
 FAKE_GH = r'''#!/usr/bin/env python3
-import json, os, sys
+import json, os, sys, time
 d = os.environ["FAKE_GH_DIR"]
 a = sys.argv[1:]
 def load(n):
@@ -43,7 +43,16 @@ path = [x for x in a if x.startswith("repos/")][0]
 if path.endswith("/comments"):
     n = int(open(os.path.join(d, "fetches")).read() or 0) + 1 if os.path.exists(os.path.join(d, "fetches")) else 1
     open(os.path.join(d, "fetches"), "w").write(str(n))
+    if int(os.environ.get("FAIL_AT", "0")) == n:
+        sys.exit(1)
+    if int(os.environ.get("KILL_AT", "0")) == n:
+        import signal
+        os.kill(os.getppid(), signal.SIGTERM)
+        time.sleep(1)
     cs = load("comments.json")
+    if os.environ.get("FLAP"):
+        # Never converges: the comments alternate between approved and changes-needed.
+        cs = load("late.json") if n % 2 == 0 else cs
     inject_after = int(os.environ.get("INJECT_AFTER", "0"))
     # Serve this fetch from the state as it stands, THEN let the verdict land.
     if inject_after and n == inject_after:
@@ -77,7 +86,7 @@ CHANGES = APPROVED + [comment(3, "Review: changes-needed @ " + HEAD[:7], "review
 
 
 class StatusRace(unittest.TestCase):
-    def run_status(self, inject_after):
+    def run_status(self, inject_after, **extra):
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         bindir = os.path.join(d, "bin")
@@ -93,7 +102,7 @@ class StatusRace(unittest.TestCase):
                 json.dump(data, f)
         env = dict(os.environ, PATH=bindir + os.pathsep + os.environ["PATH"], FAKE_GH_DIR=d,
                    REPO="o/r", SIGNERS="devarismeroxa", RUNNER_TEMP=d,
-                   INJECT_AFTER=str(inject_after))
+                   INJECT_AFTER=str(inject_after), **extra)
         r = subprocess.run(["bash", os.path.join(HERE, "tier1_status.sh"), "7"], env=env,
                            capture_output=True, text=True)
         posts = []
@@ -107,26 +116,37 @@ class StatusRace(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(posts, ["success"])
 
-    def test_verdict_landing_after_the_first_read_never_posts_success(self):
-        # The comment lands right after the first fetch: the pre-post re-decide
-        # sees it, so `success` is never posted at all.
+    def test_verdict_landing_after_the_first_read_is_overwritten(self):
+        # The comment lands right after the first fetch. There is no pre-POST
+        # re-read, so the stale `success` is posted, and the post-POST re-read
+        # replaces it. The last status standing is failure.
         r, posts = self.run_status(1)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertNotIn("success", posts)
-        self.assertEqual(posts[-1], "failure")
-        self.assertIn(" failure ", r.stdout)
-
-    def test_verdict_landing_between_the_recheck_and_the_post_is_overwritten(self):
-        # The narrowest window: after the pre-post re-decide, before the POST.
-        # A status has no compare-and-swap, so the success is posted and the
-        # post-POST re-decide replaces it. The last status standing is failure.
-        r, posts = self.run_status(2)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(posts[-1], "failure")
         self.assertEqual(posts, ["success", "failure"])
+        self.assertEqual(len(r.stdout.strip().splitlines()), 1)
         # The line the backfill reads its head and state from is the LAST decision.
         self.assertIn(" failure ", r.stdout.strip().splitlines()[-1])
-        self.assertEqual(len(r.stdout.strip().splitlines()), 1)
+
+    def test_a_failed_reread_after_the_post_leaves_error_not_success(self):
+        # POST success, then the confirming re-read fails: the script cannot
+        # say the verdict still holds, so it must not leave `success`.
+        r, posts = self.run_status(0, FAIL_AT="2")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(posts, ["success", "error"])
+
+    def test_a_verdict_that_never_settles_leaves_error_not_success(self):
+        # The decision flips on every read: 5 rounds, then the round cap. The
+        # last status standing is error, whatever the last POST was.
+        r, posts = self.run_status(0, FLAP="1")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(posts[-1], "error")
+        self.assertEqual(posts.count("error"), 1)
+
+    def test_a_terminated_run_leaves_error(self):
+        # A cancel (SIGTERM) after the POST and before the confirming re-read.
+        r, posts = self.run_status(0, KILL_AT="2")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(posts[-1], "error")
 
     def test_leading_zero_pr_number_is_refused(self):
         r = subprocess.run(["bash", os.path.join(HERE, "tier1_status.sh"), "012"],

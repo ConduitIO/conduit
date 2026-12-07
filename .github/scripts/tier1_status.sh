@@ -69,6 +69,7 @@ post_verdict() {
   verb=new
   [ -z "$have" ] || verb="changed (was ${have%%$sep*})"
 
+  posted_sha=$sha; confirmed=0   # before the POST: a failed POST may still have applied
   gh api -X POST "repos/$REPO/statuses/$sha" \
     -f state="$state" -f context=tier1-review -f description="$desc" \
     -f target_url="${GITHUB_SERVER_URL:-https://github.com}/$REPO/actions/runs/${GITHUB_RUN_ID:-0}" \
@@ -121,31 +122,67 @@ key() { printf '%s %s %s' "$(cat "$tmp/$1.sha")" "$(jq -r .state "$tmp/$1.json")
 
 # RACE (the backfill and a per-PR run overlap, in different concurrency groups):
 # a verdict comment that lands between this script's fetch and its POST would let
-# the run holding the OLDER read post `success` over the newer `failure`. A
-# status has no compare-and-swap, so the defence is to re-decide immediately
-# before posting and post only a decision that two consecutive fresh reads agree
-# on; and, because a comment can still land between that check and the POST, to
-# re-decide once more AFTER posting and replace the status if it moved. A
-# `success` that loses the last race is therefore overwritten within one API
-# round trip, never left standing. Not converging in $max_rounds rounds exits 1:
-# a PR that cannot be decided is counted by the backfill and fails its job.
+# the run holding the OLDER read leave `success` standing over the newer
+# `failure`. A status has no compare-and-swap, so the defence is to POST, then
+# re-decide from fresh reads and, if the decision moved, POST the new one and
+# check again. What the code guarantees:
+#   * the script returns 0 only after a fresh re-read AFTER its last POST agreed
+#     with what it posted (`confirmed`). A comment that landed before that
+#     re-read is therefore reflected; one that lands after it triggers its own
+#     run, which decides from a state that includes it.
+#   * a `success` can be visible between the POST and the re-read (one decide's
+#     worth of API calls). It is not left standing: see the next point.
+#   * ANY exit after a POST that was not confirmed (a failed re-read, the round
+#     cap, a failed or half-applied POST, SIGTERM or SIGINT from a cancel)
+#     replaces the status with `error` ("unconfirmed verdict; rerun") on the same
+#     head, best effort. If that POST fails too, the last status is whatever was
+#     posted, and the exit is non-zero so the backfill counts the PR undecided
+#     and the nightly re-decides it.
+# A cancelled run's `error` can land after the run that superseded it has
+# posted; that is fail closed (the PR waits for the nightly or a comment), never
+# fail open.
+#
+# There is no separate re-read BEFORE the POST: the post-POST re-read plus the
+# `error` fallback already bound what a stale decision can do, and a pre-POST
+# read costs three API calls per PR on a nightly that walks every open PR. The
+# price is that a stale `success` may be visible for one decide, not that it can
+# stand.
 max_rounds=5
+posted_sha="" confirmed=0
+
+# Every exit path passes through here (`exit` in the loop, a failed `decide`, a
+# signal): set -e is not in use, so a trap is the one place that cannot be skipped.
+finish() {
+  local rc=$?
+  trap - EXIT
+  if [ -n "$posted_sha" ] && [ "$confirmed" != 1 ]; then
+    gh api -X POST "repos/$REPO/statuses/$posted_sha" \
+      -f state=error -f context=tier1-review -f description="unconfirmed verdict; rerun" \
+      -f target_url="${GITHUB_SERVER_URL:-https://github.com}/$REPO/actions/runs/${GITHUB_RUN_ID:-0}" \
+      >/dev/null 2>&1 || true
+    echo "tier1-review #$pr $posted_sha: verdict not confirmed after posting; set error" | tee -a "$summary" >&2
+    [ "$rc" -ne 0 ] || rc=1
+  fi
+  exit "$rc"
+}
+trap finish EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+
 decide cur || exit 1
 round=0
 while :; do
   round=$((round + 1))
   if [ "$round" -gt "$max_rounds" ]; then
-    echo "tier1-review #$pr: the verdict kept moving for $max_rounds rounds; not posting" | tee -a "$summary" >&2
+    echo "tier1-review #$pr: the verdict kept moving for $max_rounds rounds" | tee -a "$summary" >&2
     exit 1
-  fi
-  decide chk || exit 1
-  if [ "$(key cur)" != "$(key chk)" ]; then
-    cp "$tmp/chk.json" "$tmp/cur.json"; cp "$tmp/chk.sha" "$tmp/cur.sha"
-    continue   # moved since the first read: check again before posting
   fi
   post_verdict cur || exit 1
   decide post || exit 1
-  [ "$(key cur)" = "$(key post)" ] && break
+  if [ "$(key cur)" = "$(key post)" ]; then
+    confirmed=1
+    break
+  fi
   cp "$tmp/post.json" "$tmp/cur.json"; cp "$tmp/post.sha" "$tmp/cur.sha"
 done
 # One line, the last decision made: the backfill reads the head and the state off it.
