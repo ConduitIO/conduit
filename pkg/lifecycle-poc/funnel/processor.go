@@ -181,9 +181,11 @@ func (t *ProcessorTask) Do(ctx context.Context, b *Batch) error {
 	// returned an error) says nothing about any record in the batch, so none is
 	// nacked toward the DLQ for it and none is acked. Returning the error leaves
 	// the batch neither acked nor nacked: the source replays it under the
-	// pipeline's error recovery, whose no-progress bound
-	// (pipelines.error-recovery.max-same-record-retries) applies. The error is
-	// not fatal: the processor's own failure may be transient.
+	// pipeline's error recovery, which replays it at most 3 times by default
+	// (recoverytrack.BatchReplayLimit, also when
+	// pipelines.error-recovery.max-same-record-retries is off; a setting of 1 or
+	// more replaces it) and then degrades with processor.batch_replay_exhausted.
+	// The error is not fatal: the processor's own failure may be transient.
 	// guard: funnel-batch-failure-replays-batch tests=^TestProcessorTask_Do_BatchFailure
 	if bf := panicguard.BatchFailure(recsOut); bf != nil {
 		return bf

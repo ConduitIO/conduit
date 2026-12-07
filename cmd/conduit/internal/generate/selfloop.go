@@ -30,8 +30,11 @@ import (
 // built-in connector point at, after normalising the spellings that name the
 // same thing. It errs towards refusing: a false refusal costs a renamed
 // destination, a missed loop feeds a topic, table or file back into itself.
-// What it cannot see offline (a case-insensitive file system, a bind mount, a
-// DNS alias for a broker) it does not catch.
+// What it cannot see offline (a bind mount, a DNS alias for a broker, a host
+// written as an IP address) it does not catch. Nor does it catch a postgres
+// connection string whose sslrootcert file is missing (pgconn cannot parse it,
+// so the raw text is compared) or a url with no database name (not matched
+// against the default database, /<user>).
 
 // splitList splits a comma-separated setting ("tables: a,b") into trimmed names.
 func splitList(v string) []string {
