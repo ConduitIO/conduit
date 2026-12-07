@@ -62,6 +62,18 @@ name: tier1-review
 # A manual backfill on 2026-11-27 brought open PRs with no status from 21 to 0,
 # which is what cleared the way for the line below.
 #
+# pull_request_target IS BLOCKED BY A GITHUB POLICY (since 2026-12-03): every
+# run of that event ends `startup_failure` with the annotation "GitHub restricts
+# `pull_request_target` on public repositories by default. To allow the event
+# trigger, configure an Actions policy." GitHub began enforcing its default
+# policy on 2026-12-02; the repository has no Actions policy of its own
+# (`GET /repos/ConduitIO/conduit/actions/policies` is empty). Nothing in this
+# file causes it and no edit here lifts it: a repository or organisation admin
+# must add an Actions event policy that allows `pull_request_target`. Until
+# then a PR gets its status only from a verdict comment, `workflow_dispatch`
+# or the nightly backfill, and a new head has none until one of those runs, so
+# the REQUIRED context fails closed (a PR waits) rather than open.
+#
 # STATUS: live and REQUIRED on main since 2026-11-27 (DeVaris's decision,
 # postmortem, "Branch protection"), pinned to app id 15368. With one account
 # opening every PR the sign-off comment is only as strong as account
@@ -93,10 +105,23 @@ permissions:
   issues: write # apply the do-not-merge label
 
 concurrency:
-  # One backfill at a time, and one run per PR. Cancelling a backfill midway is
-  # safe: it re-decides from scratch and never posts a verdict it did not reach.
-  group: tier1-review-${{ github.event.pull_request.number || github.event.issue.number || 'backfill' }}
-  cancel-in-progress: true
+  # One run per PR, and one all-PRs backfill at a time.
+  #
+  # The per-PR group is shared by the event runs and a `workflow_dispatch` with
+  # `pr` set, so a dispatch for PR N supersedes an older run for PR N (it
+  # re-decides from fresh state) and nothing else. Before this, the dispatch
+  # input was missing from the group: every per-PR dispatch landed in `backfill`
+  # and cancelled every other dispatch and the nightly, which left heads with no
+  # status (71 cancelled dispatch runs by 2026-12-06).
+  #
+  # The all-PRs backfill QUEUES instead of cancelling. It walks every open PR
+  # and a cancel part-way leaves the PRs it had not reached with no fresh
+  # verdict, and a second dispatch would cancel the nightly the same way. GitHub
+  # keeps one running and one pending run per group, so queueing is bounded: a
+  # newer pending backfill replaces an older pending one, which is fine because
+  # each re-decides everything from scratch.
+  group: tier1-review-${{ github.event.pull_request.number || github.event.issue.number || inputs.pr || 'backfill' }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.pr != '') }}
 
 jobs:
   tier1-review:
