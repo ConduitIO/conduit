@@ -62,7 +62,11 @@ var capabilityRequests = map[string]string{ //nolint:gosec // G101 false positiv
 // where the name alone leads to the failure seen in captured transcripts.
 var capabilityHints = map[string]string{
 	capFilter: `; put a "condition" beside "plugin" that is true for the records to drop`,
-	capMask:   `; "fields" names the field, e.g. ".Payload.After.ssn"`,
+	// Names both images, as the sensitive floor requires (sensitive.go): a CDC
+	// source carries the previous row in .Payload.Before, and a path on
+	// .Payload.After alone leaves it exposed. The same form as
+	// suggestedSensitiveFix, so one retry message never contradicts another.
+	capMask: `; "fields" names the field on both images, e.g. ".Payload.After.ssn,.Payload.Before.ssn" (a generator, file or s3 source has no .Payload.Before, so .Payload.After alone is enough there)`,
 	capSet:    `; give "field" and "value"`,
 }
 
