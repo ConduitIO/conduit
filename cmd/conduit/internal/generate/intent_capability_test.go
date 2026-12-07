@@ -21,7 +21,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
+	"github.com/conduitio/conduit/cmd/conduit/internal/validate"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	procbuiltin "github.com/conduitio/conduit/pkg/plugin/processor/builtin"
 	"github.com/matryer/is"
@@ -350,17 +350,22 @@ func TestGenerate_JudgeOnCapturedCandidates(t *testing.T) {
 			candidate, err := os.ReadFile("testdata/candidates/" + tc.file)
 			is.NoErr(err)
 
-			p := &fakeProvider{replies: []string{string(candidate)}}
-			res, err := Generate(context.Background(), Input{Prompt: prompt, Provider: p, MaxAttempts: 1})
-			is.Equal(len(res.Attempts), 1)
-			is.True(res.Attempts[0].Report.OK()) // every fixture validates; only the judge differs
-			if tc.accept {
-				is.NoErr(err)
-				return
+			// Below Generate on purpose: main's sensitive-intent allowlist
+			// (#3685) refuses these prompts before any provider call and its
+			// output backstop refuses any candidate with a field.* processor,
+			// so a run through Generate never reaches the judge this test is
+			// about. Restore the end-to-end shape when #3589 makes the
+			// verification structural.
+			yamlText, err := extractCandidate(string(candidate))
+			is.NoErr(err)
+			report := validate.RunBytes(context.Background(), InMemoryCandidateName, []byte(yamlText), candidateValidateOptions())
+			is.True(report.OK()) // every fixture validates; only the judge differs
+			intent := ExtractIntent(prompt, CatalogNames(BuiltinCatalog()))
+			sem := semanticVerdict(context.Background(), prompt, intent, yamlText)
+			is.Equal(sem.Match, tc.accept)
+			if !tc.accept {
+				is.True(len(sem.Issues) > 0) // a rejection names what is missing
 			}
-			ce, ok := conduiterr.Get(err)
-			is.True(ok)
-			is.Equal(ce.Code, CodeSemanticMismatch)
 		})
 	}
 }
