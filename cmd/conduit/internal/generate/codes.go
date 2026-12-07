@@ -51,6 +51,21 @@ var (
 	// code rather than hiding inside validate_failed.
 	CodeSemanticMismatch = conduiterr.Register("generate.semantic_mismatch", codes.FailedPrecondition)
 
+	// CodeSensitiveIntentUnverified: the request mentions sensitive data (an
+	// ssn, an email, a password, a card number, pii, ...) and no candidate
+	// within the retry budget carried an unconditional field.exclude or
+	// field.set processor whose field names it, and the caller did not pass
+	// --allow-sensitive-passthrough, so the protective step could not be
+	// verified. FailedPrecondition (exit 2, validation), and a code of its
+	// own rather than semantic_mismatch, because the fix differs and the
+	// stake is exposure: a pipeline that validates and still delivers the
+	// field the request named. The floor keys on the noun, never on a verb,
+	// and fails closed. The candidate is never written or shown as a passing
+	// result; fix: add a field.exclude (or field.set mask) processor on the
+	// field, or pass --allow-sensitive-passthrough to accept that the field
+	// flows through unmodified.
+	CodeSensitiveIntentUnverified = conduiterr.Register("generate.sensitive_intent_unverified", codes.FailedPrecondition)
+
 	// CodeAmbiguousPrompt: the request could not be pinned to a pipeline.
 	//
 	// Raised in two places, deliberately conservative pre-call (design §9):
@@ -77,4 +92,17 @@ var (
 	// still exits 2, only the reason string a machine reads gets more
 	// specific.
 	CodeDestinationExists = conduiterr.Register("generate.destination_exists", codes.AlreadyExists)
+
+	// CodeSensitiveIntentUnsupported: the request asks to remove, mask,
+	// redact or otherwise protect data, or names a sensitive field, and
+	// generate cannot yet verify that the pipeline it produced protects the
+	// right field. Raised before any provider call. FailedPrecondition (exit
+	// 2): the request is understood and refused, and the suggestion says how
+	// to get the protection by hand.
+	//
+	// It fails closed by design: a pipeline that still carries the field the
+	// user asked to remove would be a data exposure that exits 0. The match is
+	// a keyword check and over-refuses (for example "drop duplicates"); there
+	// is no opt-in flag. It is replaced when verification becomes structural.
+	CodeSensitiveIntentUnsupported = conduiterr.Register("generate.sensitive_intent_unsupported", codes.FailedPrecondition)
 )

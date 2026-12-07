@@ -77,7 +77,11 @@ type Flags struct {
 	Out        string `long:"out" usage:"path to write the generated pipeline to; defaults to a filename derived from the pipeline id, in the working directory"`
 	MaxRetries int    `long:"max-retries" usage:"how many provider calls a single generate may make, including the first"`
 	Force      bool   `long:"force" usage:"overwrite the output file if it already exists"`
-	NoColor    bool   `long:"no-color" usage:"disable colored/glyph output even on a color-capable terminal"`
+	// AllowSensitivePassthrough is the only way past the sensitive-noun
+	// floor without a covering processor. The name is deliberately long and
+	// says what it does; there is no short form.
+	AllowSensitivePassthrough bool `long:"allow-sensitive-passthrough" usage:"accept a request that mentions sensitive data (ssn, email, password, card number, ...) without a processor that removes or masks it; those fields flow through unmodified"`
+	NoColor                   bool `long:"no-color" usage:"disable colored/glyph output even on a color-capable terminal"`
 	// ConfigPath is the conduit.yaml generate reads generate.provider from.
 	// Same flag name and default as every other command that reads it.
 	ConfigPath string `long:"config.path" usage:"global conduit configuration file; generate reads generate.provider from it"`
@@ -114,11 +118,45 @@ func (c *Command) Docs() ecdysis.Docs {
 It reliably picks the right connectors but often leaves out requested processor steps,
 so review the generated file before deploying it.
 
+A request to remove, mask, redact, hash or otherwise protect data is verified, not trusted. Every
+field the request names (a sensitive word such as ssn, email, salary or "customer name", an identifier
+such as user_mail or mailAddr, or a "<name> field" phrase) must be removed or masked on every record
+path: each source to each destination, After and, where the source emits one, Before. A processor on
+one destination, or on one of two sources, covers only its own paths, and a later processor that writes
+the field back (a rename onto its name, a field.set, a decode) voids the protection. A request whose
+protective words name no field at all ("drop duplicates", "de-identify customer rows") cannot be
+verified: it is refused with 'generate.sensitive_intent_unsupported' (exit 2) and no provider call.
+See docs/operations/generate-sensitive-intent.md.
+
 Every generated configuration is checked with the same offline validate engine
 'conduit pipelines validate' uses, including that every connector it references actually
 exists, before it is shown or written. A configuration that does not pass is never
 emitted; the command retries with the specific findings and, if it still cannot produce a
 valid pipeline, reports what was wrong.
+
+A request that mentions sensitive data is held to a floor that fails closed. The words that count
+are ssn, social security, email, password (passwd, pwd), phone, credit card or card number, dob or
+date of birth, address, iban, account number, token, api key, secret, credential, pii, passport,
+driver license, national id, routing number, tax id, health or medical terms, biometric data, private
+key, security answer, name, salary, gender, race, religion, zip code, geolocation, session id, aws key, mobile (beside a field word or a removal verb), cvv, pan, ip address, access key, GDPR, HIPAA and sensitive/personal data wording, in English, Spanish, German and French, in plural, snake_case and camelCase forms (user_password, customerEmail). The check looks at those nouns, not at
+the verb: "remove the ssn", "keep everything except the password" and "copy users including emails"
+are all held to it. The command fails with generate.sensitive_intent_unverified and writes nothing
+unless, for every such noun, either:
+  - the pipeline has a field.exclude processor, or a field.set whose value is a constant (such as
+    "***") or a template of specific non-sensitive paths, with no condition, on the data field the
+    request names: .Payload.After.<field>, and .Payload.Before.<field> too unless the source never
+    emits a before image (generator, file, s3). The segment must be the noun itself, not a name
+    that contains it (ssn_verified, .Metadata.ssn do not count). A standalone processor or a
+    script never counts, because its name proves nothing about which field it touches; or
+  - you pass --allow-sensitive-passthrough, which says that those fields flow through unmodified;
+    --json then reports intent.verified: false.
+A generic category (a word such as private, personal, sensitive, confidential, protected, identifying,
+contact or restricted followed within three words by data, info, details, fields, columns or records;
+also PII and PCI data) names no field, so no processor can be shown to cover it: it always fails unless you pass
+--allow-sensitive-passthrough. Name the fields instead. The suggestion in the error is a field.exclude
+on .Payload.After.<field> and .Payload.Before.<field>.
+With --json, a failure is the error envelope (code, message, suggestion) and a success reports
+intent.sensitiveNouns and intent.sensitivePassthrough.
 
 This command never deploys anything. It writes a file; deploying it is the same explicit
 'conduit pipelines deploy' step a hand-written pipeline needs.
@@ -183,6 +221,41 @@ type Result struct {
 	// Pipeline is the configuration itself, so a consumer never has to read
 	// the file back to see what was produced.
 	Pipeline string `json:"pipeline"`
+	// Intent reports what the intent check verified (design §6, drift G4).
+	Intent Intent `json:"intent"`
+}
+
+// Intent is the --json "intent" block. A candidate reaches output only when
+// the checks passed or the caller opted in. Verified is true ONLY when the
+// structural check passed: every field the request named is removed or masked
+// on every record path. A request whose protective step cannot be verified is
+// the error generate.sensitive_intent_unverified (or _unsupported) instead,
+// and no file is written; when --allow-sensitive-passthrough lets such a
+// request through, Verified is false and SensitivePassthrough is true. The
+// block gives a consumer the evidence rather than leaving it to infer one from
+// the absence of an error.
+type Intent struct {
+	// Verified is false whenever --allow-sensitive-passthrough was what let
+	// the request through.
+	Verified bool `json:"verified"`
+	// Capabilities are the processor capabilities the request clearly asked
+	// for and the pipeline was checked to contain.
+	Capabilities []string `json:"capabilities"`
+	// SensitiveRequest is true when the request mentions a sensitive noun.
+	SensitiveRequest bool `json:"sensitiveRequest"`
+	// SensitiveNouns are the canonical nouns (ssn, email, password, phone,
+	// card, dob, address, iban, account, token, apikey, secret, credential,
+	// pii) the request mentioned. Verified means each one is covered by a
+	// field.exclude or field.set processor on a field that names it, unless
+	// SensitivePassthrough says otherwise.
+	SensitiveNouns []string `json:"sensitiveNouns"`
+	// SensitivePassthrough is true when --allow-sensitive-passthrough is what
+	// let the result through: a sensitive noun has no covering processor and
+	// its field flows through unmodified.
+	SensitivePassthrough bool `json:"sensitivePassthrough"`
+	// SensitiveUnmapped lists the protective terms in the request that name no
+	// field and so could not be verified (only non-empty with the opt-in).
+	SensitiveUnmapped []string `json:"sensitiveUnmapped"`
 }
 
 // Summary is the --json summary block.
@@ -236,10 +309,11 @@ func (c *Command) ExecuteWithResult(ctx context.Context) (cecdysis.Outcome, erro
 	}
 
 	generated, err := gen.Generate(ctx, gen.Input{
-		Prompt:      c.args.Prompt,
-		Provider:    p,
-		Model:       c.flags.Model,
-		MaxAttempts: c.flags.MaxRetries,
+		Prompt:                    c.args.Prompt,
+		Provider:                  p,
+		Model:                     c.flags.Model,
+		MaxAttempts:               c.flags.MaxRetries,
+		AllowSensitivePassthrough: c.flags.AllowSensitivePassthrough,
 	})
 	if err != nil {
 		return cecdysis.Outcome{}, err
@@ -265,6 +339,16 @@ func (c *Command) ExecuteWithResult(ctx context.Context) (cecdysis.Outcome, erro
 			Model:    c.flags.Model,
 			Path:     path,
 			Pipeline: generated.Candidate,
+			Intent: Intent{
+				// Invariant 6: never report a protective request as verified
+				// unless the structural check passed.
+				Verified:             !generated.SensitivePassthrough,
+				Capabilities:         append([]string{}, generated.Intent.Capabilities...),
+				SensitiveRequest:     generated.SensitiveRequest,
+				SensitiveNouns:       append([]string{}, generated.SensitiveNouns...),
+				SensitivePassthrough: generated.SensitivePassthrough,
+				SensitiveUnmapped:    append([]string{}, generated.SensitiveUnmapped...),
+			},
 		},
 	}, nil
 }
@@ -296,6 +380,16 @@ func (c *Command) Render(outcome cecdysis.Outcome) string {
 		fmt.Fprintf(&b, " · %d tokens", summary.TokensUsed)
 	}
 	fmt.Fprintf(&b, "\nWrote %s (not deployed).\n", result.Path)
+	switch {
+	case result.Intent.SensitivePassthrough:
+		b.WriteString("WARNING: --allow-sensitive-passthrough was set. Your request mentions sensitive data (" +
+			strings.Join(result.Intent.SensitiveNouns, ", ") + ") and the pipeline does not remove or mask all of it:\n" +
+			"those fields flow through unmodified.\n")
+	case result.Intent.SensitiveRequest:
+		b.WriteString("Your request mentions sensitive data (" + strings.Join(result.Intent.SensitiveNouns, ", ") +
+			"). Each is named by a field.exclude or field.set processor;\n" +
+			"check that the field paths are the ones you meant before deploying.\n")
+	}
 
 	b.WriteString("\nNext steps:\n")
 	for _, step := range nextSteps {

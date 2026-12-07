@@ -616,10 +616,12 @@ New codes, registered the existing way (`conduiterr.Register`, one `codes.go` in
 | `generate.no_provider_configured` | `Unauthenticated` | 3 (env) | Zero resolvable providers (§1). Message names all three fixes. |
 | `generate.ambiguous_provider_configuration` | `InvalidArgument` | 2 (validation) | More than one provider candidate resolvable, no explicit `--provider`/config selection. |
 | `generate.ambiguous_prompt` | `InvalidArgument` | 2 | Raised in two places, deliberately conservative pre-call (§9): (a) **pre-call**, only when the prompt is clearly empty or self-contradictory — a legitimate-but-terse prompt is sent to the provider, not refused on a heuristic's inability to parse it; (b) **post-hoc**, when a candidate's source/destination still can't be matched against anything extractable from the prompt after retries — the same point a `semantic_mismatch` would fire. |
+| `generate.sensitive_intent_unsupported` | `FailedPrecondition` | 2 | Raised before any provider call when a protective verb (mask, redact, remove, drop, exclude, hash, encrypt, anonymise, ..., also in Spanish, German and French) governs nothing that maps to a field (no table noun, identifier or "NAME field" phrase), and no other field is named beside it. This is the #3685 blanket refusal kept for requests the structural check cannot verify; `--allow-sensitive-passthrough` waives it and `--json` reports `intent.verified: false`. See `docs/operations/generate-sensitive-intent.md`. |
 | `generate.provider_error` | `Unavailable` | 3 (env) | The provider call failed: network, timeout, rate limit, or an auth rejection from the provider itself. Message includes the provider name and the underlying status, never a raw stack trace. |
 | `generate.parse_failed` | `Internal` | 1 (runtime) | The provider replied, but the response could not be parsed into a pipeline config after retries — an unclassified failure of the boundary, not a bad user request. |
 | `generate.validate_failed` | `FailedPrecondition` | 2 | The parsed candidate never passed `validate` within `--max-retries` attempts. The **last** attempt's `validate.Report` is attached in full (never discarded). |
 | `generate.semantic_mismatch` | `FailedPrecondition` | 2 | The candidate passed `validate` but failed the semantic-intent checker (§4 of the generation pipeline, e.g. wrong direction, a clearly-requested connector/filter missing) within the retry budget. |
+| `generate.sensitive_intent_unverified` | `FailedPrecondition` | 2 | The request mentions a sensitive noun (ssn, email, password, phone, card number, dob, address, iban, account number, token, api key, secret, credential, pii) and no candidate carried an unconditional `field.exclude` or `field.set` processor whose configured field names it, and `--allow-sensitive-passthrough` was not passed. See "Sensitive-noun floor" below. |
 | `generate.destination_exists` | `AlreadyExists` | 2 | The resolved output path already exists and `--force` was not passed. Added by amendment (see below); the `Suggestion` names `--force` and `--out`. |
 
 Exit codes fall out of the existing classifier (`fromGRPCCode`, `pkg/conduit/exitcode/exitcode.go`)
@@ -692,6 +694,79 @@ match is deterministic, cheap, fully auditable in a code review, and directly ta
 review's named failure mode ("validates and confidently does the wrong thing" — wrong connector,
 wrong direction, missing an explicitly-requested filter). It will miss subtler mismatches; that's
 an accepted v1 scope limit, not a hidden gap — see Alternatives.
+
+#### Structural verification of the protective step
+
+The floor below names what must be protected; verification decides whether it is. A target is
+a table noun or a field the request names (an identifier such as `user_mail`, or a "customer name
+field" phrase, read from the text each protective verb governs). A target is covered only if, on
+EVERY source-to-destination path of every pipeline (source processors, then pipeline processors,
+then destination processors), an unconditional `field.exclude` or constant `field.set` names it on
+`.Payload.After` and, where that source may emit one, `.Payload.Before`. The chain is walked in
+order: a later `field.rename` onto the name, a non-masking `field.set`, a `field.convert`, or a
+restructuring processor (decode, unwrap, hoist, flatten, split, clone) voids the coverage; a rename
+or copy of the field before the exclude, or an opaque processor (`custom.javascript`, `webhook.http`,
+AI, standalone) running while it is uncovered, marks it exposed for good; a non-log dead-letter queue
+can carry the unprotected record. Anything the walk cannot prove is uncovered. A protective verb that
+names nothing the check can map is refused as `generate.sensitive_intent_unsupported` (the #3685
+blanket, kept for exactly those requests); `TestSensitiveFloor_NeverNarrowerThanTheBlanket` (with a
+fuzz target) holds that no prompt the blanket matched gets a pass.
+
+#### Sensitive-noun floor (`generate.sensitive_intent_unverified`)
+
+The capability judge only checks what extraction learned, so a request about sensitive data could
+validate, match and deliver the column the user meant to protect. A first floor looked for a
+protective verb next to a sensitive noun. Verb and word-window heuristics kept leaking ("strip the
+phone numbers", "keep everything except the password", "The ssn is sensitive. Drop it.", "censor the
+ssn"), and weak passes cleared the floor (an unrelated `field.set`, a bare `standalone:` name).
+
+The floor is now keyed on the **noun** and fails closed. If the request mentions a sensitive noun
+(plural, snake_case and camelCase forms included, e.g. `user_password`, `customerEmail`), generation
+fails with `generate.sensitive_intent_unverified` unless, for every such noun:
+
+- **(a)** the pipeline has a `field.exclude` processor, or a `field.set` whose `value` is a constant
+  literal (not a template that reads the field, another sensitive field, a whole-record reference,
+  `index` or a bare dot; a template passes only if every reference is a specific non-sensitive path),
+  with no `condition`, on the data field the request names: `.Payload.After.<noun>`, and
+  `.Payload.Before.<noun>` too when the source may emit a before image (every source except
+  generator, file and s3). The path segment must be the noun (or the identifier the request wrote), not
+  a name that merely contains it: `.Metadata.ssn`, `.Key.ssn` and `ssn_verified` do not cover `ssn`; or
+- **(b)** the caller passed `--allow-sensitive-passthrough`, which says in its own name that the
+  sensitive fields flow through unmodified. `--json` then reports `intent.sensitivePassthrough: true`
+  and the human output prints a warning.
+
+Nothing else waives it. Verbs only choose which processor the error suggests. A "keep" phrase does
+not waive it. A `standalone:` plugin name does not satisfy it (a name proves nothing about which
+field the plugin touches), nor does `custom.javascript`, nor a processor with a condition (the other
+records stay unprotected). A generic category is detected structurally: a qualifier (private, personal, sensitive,
+confidential, protected, identifying, identifiable, regulated, contact, secret, restricted) within three
+words before a head (data, info, information, details, fields, columns, attributes, records, values), or
+"PII" and "PCI data", or a class verb such as "anonymize" with no field named. "customer records",
+"order details" and "user data" have no qualifier and do not match. A pronoun head (anything, everything,
+all, whatever, stuff, "the sensitive ones") counts with a qualifier before it, or after it within three
+words ("remove anything sensitive"). Ambiguous bare words are sensitive only in compounds: mobile number
+or phone, health data/record/info/condition/history/insurance, pin code or number, sin number,
+fingerprint data. "mobile app events", "health check results", "pin the version" and "sin(x)" are
+ordinary. A head followed by a qualifier through linking words ("fields that are confidential", "records marked as
+sensitive") counts. PIN, SIN, PHI and PAN in capitals are bare sensitive terms; lower-case pin and sin
+stay compound-only. A bare "token" counts only next to a removal or mask verb or before
+field/column/value; "access token", "bearer token" and the like always count, and "token counts" is
+ordinary. Compound-only would miss "drop the token column", the worse error.
+"pin" and "sin" inside a snake_case or camelCase identifier (`user_pin`, `customerSin`) count; PAN counts
+only in capitals; except, excluding, without and minus join the removal verbs that make a bare "token"
+count; identifier, id and identity are generic heads.
+A generic category names no field, so no processor can be shown to cover it: it always fails
+closed, and only `--allow-sensitive-passthrough` waives it. The error asks the user to name the fields.
+The suggested fix is one form the capability judge also accepts: `field.exclude` on `.Payload.After.<f>`
+and `.Payload.Before.<f>` (the judge maps a "mask" request to `field.exclude` alone, so a `field.set`
+mask would clear the floor and fail the judge).
+
+Failure modes: a request that mentions a noun with no masking intent ("copy users including emails")
+is refused until the flag is given. That false positive is the intended cost: one flag or one retry,
+against shipping the value the user named. With `--json`, the refusal is the error envelope (code,
+message listing the nouns, `configPath: /pipelines/0/processors`, and a suggestion that names both the
+processor and the flag). Rollback is removing the check in `semanticVerdict`; no serialized format is
+involved.
 
 ### 10. Eval / benchmark harness: the committed ≥25-request semantic-intent set
 

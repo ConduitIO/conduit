@@ -360,7 +360,13 @@ func TestGenerate_JudgeOnCapturedCandidates(t *testing.T) {
 			}
 			ce, ok := conduiterr.Get(err)
 			is.True(ok)
-			is.Equal(ce.Code, CodeSemanticMismatch)
+			want := CodeSemanticMismatch
+			if tc.id == "postgres-to-s3-mask-pii" {
+				// A request to remove the ssn field with no processor at all is
+				// the sensitive-intent case, not an ordinary mismatch (G4).
+				want = CodeSensitiveIntentUnverified
+			}
+			is.Equal(ce.Code, want)
 		})
 	}
 }

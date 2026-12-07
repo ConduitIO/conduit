@@ -40,6 +40,18 @@ type SemanticResult struct {
 	// a bare "no match", so a human (or a future retry-feedback loop, per
 	// the design doc §3) has something concrete to act on.
 	Issues []string
+	// SensitiveIssue is non-empty when the request mentions a sensitive noun
+	// that no masking processor on a matching field covers (sensitive.go).
+	// It forces Match false, and it is kept apart from Issues because it has
+	// its own error code and retry feedback: a missing protective step is not
+	// an ordinary mismatch.
+	SensitiveIssue string
+	// SensitiveFix is the Suggestion for SensitiveIssue's error: the
+	// processor to add and the explicit opt-in, both named.
+	SensitiveFix string
+	// SensitivePassthrough is true when the floor was waived by
+	// AllowSensitivePassthrough for a noun nothing covers.
+	SensitivePassthrough bool
 }
 
 // scoreSemantic parses candidate with the SAME YAML parser validate.Run
