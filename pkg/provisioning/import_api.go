@@ -17,6 +17,7 @@ package provisioning
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
@@ -107,7 +108,10 @@ func (s *Service) ImportAPI(ctx context.Context, desired config.Pipeline, startA
 		// guard: provisioning-importapi-stop-and-wait tests=^TestImportAPI_
 		if running {
 			if err := s.lifecycleService.StopAndWait(ctx, desired.ID); err != nil {
-				return cerrors.Errorf("could not stop pipeline %q to change it: %w", desired.ID, err)
+				// Invariant 3 (fail closed): a stop that did not complete never
+				// goes on to change the pipeline. #3733.
+				// guard: provisioning-importapi-stop-failed tests=^TestImportAPI_StopFailsWhileSourceFails_PutsPipelineBack$
+				return s.stopFailed(ctx, desired.ID, err, &hold)
 			}
 		}
 		// The mutation mark refuses every Start until the import has
@@ -138,7 +142,8 @@ func (s *Service) ImportAPI(ctx context.Context, desired config.Pipeline, startA
 			if serr := s.startAfterApply(ctx, desired.ID); serr != nil {
 				ce := conduiterr.New(CodeRefusedPipelineNotRestarted, fmt.Sprintf(
 					"the change to pipeline %q was refused (%v) after the pipeline was stopped for it, and restarting it failed: %v",
-					desired.ID, err, serr))
+					desired.ID, err, serr,
+				))
 				ce.Suggestion = "nothing was changed and the stored position is intact: start the pipeline again"
 				return ce
 			}
@@ -173,8 +178,84 @@ func requireEnriched(cfg config.Pipeline) error {
 		return nil
 	}
 	ce := conduiterr.New(CodeConfigNotEnriched, fmt.Sprintf(
-		"the config of pipeline %q was not enriched: %s is unset", cfg.ID, path))
+		"the config of pipeline %q was not enriched: %s is unset", cfg.ID, path,
+	))
 	ce.ConfigPath = path
 	ce.Suggestion = "run config.Enrich and config.Validate on the config before importing it"
 	return ce
+}
+
+// Bounds of the wait in stopFailed. Variables so a test need not wait them out.
+var (
+	stopFailedSettleTimeout = 10 * time.Second
+	stopFailedSettlePoll    = 50 * time.Millisecond
+)
+
+// stopFailed answers a StopAndWait that failed before anything was changed
+// (#3733). The engine records the stop request before it tells the source to
+// stop, so a source that failed at that instant ("source node is not running")
+// makes the stop error out while the run still ends stopped. Returned as it
+// was, the error left a pipeline stopped by a change that then reported
+// failure, with no code and no way to tell.
+//
+// Nothing has been imported: the pipeline carries its old config. An error the
+// engine already coded (a timeout, a partial-stop escalation) is returned as
+// it was. Anything else is answered with CodePipelineStopFailed, and a pipeline
+// that was running is put back: wait, bounded, for the run to finish ending,
+// then start it on its old config. If it cannot be started the answer is
+// CodeRefusedPipelineNotRestarted, as for a refused position change.
+//
+// Invariant 3 (fail closed): never go on to change a pipeline whose stop did
+// not complete.
+func (s *Service) stopFailed(ctx context.Context, id string, cause error, hold *writelock.Hold) error {
+	if ce, ok := conduiterr.Get(cause); ok && !cerrors.Is(cause, pipeline.ErrPipelineNotRunning) {
+		return cerrors.Errorf("could not stop pipeline %q to change it: %w", id, ce)
+	}
+	// The write lock is not held across a Start (see the position branch).
+	hold.Release()
+	state := s.settleAfterFailedStop(ctx, id)
+	ce := conduiterr.Wrap(CodePipelineStopFailed, fmt.Sprintf(
+		"pipeline %q could not be stopped to change it (%v); nothing was changed and it keeps its old config, %s",
+		id, cause, state.describe,
+	), cause)
+	ce.Suggestion = "the pipeline's source is probably failing: read its error from the pipeline status or the log, " +
+		"fix the cause, then send the change again"
+	if state.stopped {
+		// Fail closed: a run that was stopped for this change is put back.
+		if serr := s.startAfterApply(ctx, id); serr != nil {
+			nr := conduiterr.New(CodeRefusedPipelineNotRestarted, fmt.Sprintf(
+				"the change to pipeline %q was refused (%v) after the pipeline was stopped for it, and restarting it failed: %v",
+				id, cause, serr,
+			))
+			nr.Suggestion = "nothing was changed and the stored position is intact: start the pipeline again"
+			return nr
+		}
+		ce.Message = fmt.Sprintf("pipeline %q could not be stopped to change it (%v); nothing was changed, it was started again on its old config", id, cause)
+	}
+	return ce
+}
+
+type settledState struct {
+	stopped  bool
+	describe string
+}
+
+// settleAfterFailedStop waits, bounded, for a run whose stop failed to end,
+// and reports whether it ended stopped.
+func (s *Service) settleAfterFailedStop(ctx context.Context, id string) settledState {
+	deadline := time.Now().Add(stopFailedSettleTimeout)
+	for {
+		running, err := s.isRunning(ctx, id)
+		if err == nil && !running {
+			return settledState{stopped: true, describe: "and it is now stopped"}
+		}
+		if err != nil || !time.Now().Before(deadline) {
+			return settledState{describe: "and its status is still running, recovering or degraded"}
+		}
+		select {
+		case <-ctx.Done():
+			return settledState{describe: "and its status is still running, recovering or degraded"}
+		case <-time.After(stopFailedSettlePoll):
+		}
+	}
 }
