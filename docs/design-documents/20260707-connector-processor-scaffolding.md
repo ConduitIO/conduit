@@ -162,3 +162,37 @@ Must-fix during implementation:
 - Toolchain preflight uses the shared `pkg/conduit/check` engine (see ADR).
 - Windows-CI-green (AC-9) is an EXTERNAL dependency (upstream template PRs), tracked
   separately — not this repo's own deliverable. Declare risk tier **Tier 2**.
+
+## Implementation status (2026-12-03)
+
+Checked against the code when the scaffold pins were refreshed. The design above
+describes intent; where the code differs:
+
+- **The snapshot is hand-refreshed, not machine-synced.** There is no
+  `//go:generate` sync script and no `sync/` package; the snapshots live in
+  `pkg/scaffold/template/{connector,processor}`. The nightly job that rebuilds
+  from upstream `main` and the `--template-ref`/`--template-repo` flags do not
+  exist.
+- **The snapshot is not verbatim upstream any more.** Both upstream templates
+  lag (connector template on SDK v0.14.2, processor template on v0.6.0), and
+  the connector template ships stub source/destination code and no acceptance
+  test, so "acceptance harness inherited unmodified" (AC-2) was not true: a
+  scaffolded connector had no acceptance test and could not have passed one.
+  The deltas are listed in `pkg/scaffold/template/doc.go`: re-pinned
+  `go.mod`/`tools/go.mod`/`go.sum` (Go version and SDKs from this repository's
+  `go.mod`, enforced by `TestPinnedVersions`), an in-memory store, a
+  source/destination that use it, and a `TestAcceptanceV2` that runs suite v2
+  against it. AC-2 now holds for suite v2 and is tested end to end by
+  `TestGenerate_Connector_PassesAcceptanceV2`.
+- **The processor has no acceptance suite.** `conduit-processor-sdk` ships
+  none, so for `processor new` AC-2 means build, vet and an empty test run.
+- **The end-to-end tests run in CI.** `.github/workflows/scaffold-e2e.yml`
+  (`scaffold e2e (acceptance v2)`) sets `CONDUIT_SCAFFOLD_E2E` on PRs touching
+  `pkg/scaffold/**`, nightly and on dispatch. It is path-filtered, so it is not
+  a required context. The connector template pins `conduit-connector-sdk`
+  v0.18.2 (acceptance suite revision 2.1.0, which adds DST-12, the write-count
+  contract); the template's destination refuses a marked record and its
+  acceptance driver supplies it through `GeneratePoisonRecord`, so DST-12 runs
+  and the e2e test requires it to pass. AC-3 (the built binary runs in a
+  pipeline), AC-4 (generated CI green) and AC-9/10 (Windows, the 30-minute
+  measurement) have no automated check in this repository.

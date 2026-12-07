@@ -190,7 +190,7 @@ pipelines:
   - id: oracle
     status: running
     connectors:
-      # Default settings, Avro schemas attached: what users run. Connector v0.21 handles NULLs,
+      # Default settings, Avro schemas attached: what users run. Connector v0.21 and later handle NULLs,
       # jsonb and TOAST here (an unchanged TOASTed column fails closed, so the workload only
       # makes such an update on a table with REPLICA IDENTITY FULL or on the table below).
       - id: pg
