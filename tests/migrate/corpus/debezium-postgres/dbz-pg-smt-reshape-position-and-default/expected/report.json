@@ -360,6 +360,13 @@
         },
         {
           "code": "kc.default_differs",
+          "reason": "skipped.operations is absent, so Debezium uses t and skips a TRUNCATE of a captured table. The migrated source does not: it stops at the first TRUNCATE with postgres.source.truncate_refused (from builtin:postgres v0.25.2), because a skipped TRUNCATE leaves the rows it removed in the destination. migrate does not set logrepl.allowTruncateSkip.",
+          "fix": "Repair the destination and restart when it happens, or set logrepl.allowTruncateSkip: true on the source to get Debezium's behaviour (every TRUNCATE is skipped with a warning, and the rows it removed stay downstream). Do that only if the destination can tolerate it.",
+          "blocking": false,
+          "rule": "debezium-postgres/defaults/skipped.operations"
+        },
+        {
+          "code": "kc.default_differs",
           "reason": "plugin.name is absent, so Debezium uses decoderbufs; Conduit decodes with pgoutput only, and decoder-specific differences are not emulated.",
           "fix": "Set plugin.name=pgoutput in the Kafka Connect config, or accept the difference.",
           "blocking": false,

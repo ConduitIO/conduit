@@ -24,8 +24,8 @@
   "summary": {
     "connectors": 1,
     "keys": 31,
-    "translated": 31,
-    "approximated": 0,
+    "translated": 30,
+    "approximated": 1,
     "unsupported": 0,
     "blocking": 4
   },
@@ -189,7 +189,7 @@
         },
         {
           "key": "skipped.operations",
-          "status": "translated",
+          "status": "approximated",
           "origin": {
             "file": "connector.json",
             "pointer": "/config/skipped.operations"
@@ -197,7 +197,9 @@
           "target": {
             "configPath": "/pipelines/0/connectors/0/settings/debezium.skipped.operations"
           },
-          "reason": "Truncates are skipped, which is Debezium's default and the only value debezium.skipped.operations supports.",
+          "code": "kc.key_approximated",
+          "reason": "Debezium skips a TRUNCATE of a captured table. The migrated source does not: debezium.skipped.operations=t only means no truncate events are written, and the source stops at the first TRUNCATE with postgres.source.truncate_refused (from builtin:postgres v0.25.2), because a skipped TRUNCATE leaves the rows it removed in the destination. migrate does not set logrepl.allowTruncateSkip.",
+          "fix": "Repair the destination and restart, or set logrepl.allowTruncateSkip: true on the source to get Debezium's behaviour (every TRUNCATE is skipped with a warning, and the rows it removed stay downstream). Do that only if the destination can tolerate it.",
           "blocking": false
         },
         {

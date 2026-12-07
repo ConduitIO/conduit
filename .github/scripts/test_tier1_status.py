@@ -28,9 +28,12 @@ def load(n):
 def log(line):
     with open(os.path.join(d, "calls.log"), "a") as f:
         f.write(line + "\n")
-if a[:2] == ["label", "create"] or a[:2] == ["pr", "edit"]:
+if a[:2] == ["label", "create"]:
     sys.exit(0)
-assert a[0] == "api", a
+assert a[0] == "api", a  # tier1_status.sh no longer calls `gh pr edit`
+if "-X" in a and a[a.index("POST") + 1].endswith("/labels"):
+    log("LABEL " + a[a.index("POST") + 1])
+    sys.exit(0)
 if "-X" in a:
     path = a[a.index("POST") + 1]
     f = dict(x.split("=", 1) for x in a if "=" in x and not x.startswith("repos/"))

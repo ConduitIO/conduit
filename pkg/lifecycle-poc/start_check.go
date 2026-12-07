@@ -45,6 +45,12 @@ type processorPluginKind interface {
 // configuration will not change by itself, so retrying only loops, and the
 // pipeline degrades with the coded error instead.
 func (s *Service) checkStart(ctx context.Context, pl *pipeline.Instance, recovery bool) error {
+	// Reads of the live instance race the one config write that is admitted
+	// while a run exists: provisioning's in-place apply renames a running
+	// pipeline through pipeline.Service.Update without the mutation mark. Read
+	// a detached copy (#3666). Lock order is unchanged: this takes dataMu, the
+	// leaf, holding nothing else of the pipeline's.
+	pl = pl.Snapshot()
 	env := startcheck.Env{Connectors: s.connectors, Processors: s.processors}
 	if r, ok := s.connectorPlugins.(connectorPluginResolver); ok {
 		env.ConnectorPlugin = r.Resolve

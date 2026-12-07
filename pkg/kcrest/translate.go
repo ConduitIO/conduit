@@ -235,6 +235,15 @@ func (s *Server) translate(ctx context.Context, name string, cfg map[string]stri
 	}
 	p.ID = id
 	p.Name = id
+	// The same enrich then validate every other source of a pipeline config
+	// runs (provisioning.Service.provisionPipeline, the pipeline API,
+	// `conduit pipelines deploy`). Without it the DLQ window is unset, the
+	// connector and processor IDs are not prefixed with the pipeline ID, and
+	// the import panics. After the ID is set, because Enrich prefixes with it.
+	p = config.Enrich(p)
+	if err := config.Validate(p); err != nil {
+		return nil, internalRefusal(cerrors.Errorf("the generated pipeline is not valid: %w", err))
+	}
 
 	tr := &translation{pipeline: p, report: reportJSON, topics: topicsOf(p), accepted: acceptedCodes(res.Report)}
 	if len(tr.accepted) > 0 {

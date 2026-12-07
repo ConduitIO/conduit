@@ -42,9 +42,21 @@ post_verdict() {
   # its own; an approve does not remove it (a human decides). Before the repost
   # check, so a label taken off by hand comes back on the next run even when the
   # verdict itself has not moved.
+  #
+  # The REST issues endpoint, not `gh pr edit --add-label`: that runs the GraphQL
+  # `addLabelsToLabelable` mutation, which needs `pull-requests: write` on a PR,
+  # and this workflow holds `issues: write` only, so the label was never applied
+  # ("Resource not accessible by integration"). A failed label call is not
+  # swallowed: the verdict is still posted below (it fails the PR on its own), and
+  # the run exits 1 at the end, so the per-PR job goes red and the backfill counts
+  # the PR undecided.
   if [ "$(jq -r .label "$tmp/$n.json")" = "true" ]; then
-    gh label create do-not-merge --color B60205 --description "A review finding is open" -R "$REPO" 2>/dev/null || true
-    gh pr edit "$pr" -R "$REPO" --add-label do-not-merge || true
+    # Creating a label that already exists fails; that is the normal case.
+    gh label create do-not-merge --color B60205 --description "A review finding is open" -R "$REPO" >/dev/null 2>&1 || true
+    if ! gh api -X POST "repos/$REPO/issues/$pr/labels" -f "labels[]=do-not-merge" >/dev/null; then
+      label_failed=1
+      echo "tier1-review #$pr: could not apply the do-not-merge label" | tee -a "$summary" >&2
+    fi
   fi
 
   # Do not repost an identical verdict. The nightly backfill re-decides every open
@@ -148,7 +160,7 @@ key() { printf '%s %s %s' "$(cat "$tmp/$1.sha")" "$(jq -r .state "$tmp/$1.json")
 # price is that a stale `success` may be visible for one decide, not that it can
 # stand.
 max_rounds=5
-posted_sha="" confirmed=0
+posted_sha="" confirmed=0 label_failed=0
 
 # Every exit path passes through here (`exit` in the loop, a failed `decide`, a
 # signal): set -e is not in use, so a trap is the one place that cannot be skipped.
@@ -187,4 +199,10 @@ while :; do
 done
 # One line, the last decision made: the backfill reads the head and the state off it.
 cat "$tmp/line"
+# The verdict is posted and confirmed, so this exit does not replace it with
+# `error`; it only makes the missing label visible as a failed run.
+if [ "$label_failed" = 1 ]; then
+  echo "tier1-review #$pr: verdict posted, but the do-not-merge label was not applied" | tee -a "$summary" >&2
+  exit 1
+fi
 exit 0
