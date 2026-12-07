@@ -532,7 +532,7 @@ const fieldCopyWindow = 3
 // field to s3" moves data, it does not copy one field into another).
 var fieldCopyNotTargets = append([]string{
 	connKafka, connFile, connS3, connPostgres, "postgresql", connLog, connGenerator,
-	"destination", "output", "sink", "target", "downstream", "upstream", "source", "records", "record", "messages", "message",
+	"destination", "output", "sink", "target", "downstream", "upstream", "source",
 }, nonFieldObjects...)
 
 // fieldCopyDeterminers are skipped between the preposition and the target:
