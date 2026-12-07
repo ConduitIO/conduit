@@ -1,0 +1,34 @@
+name: probe-f-noissues
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled, ready_for_review]
+  issue_comment:
+    types: [created, edited, deleted]
+  schedule:
+    - cron: '45 4 * * *'
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: x
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+  pull-requests: read
+  statuses: write
+
+concurrency:
+  group: tier1-review-${{ github.event.pull_request.number || github.event.issue.number || inputs.pr || 'backfill' }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.pr != '') }}
+
+jobs:
+  probe:
+    if: ${{ github.event_name == 'pull_request_target' || github.event.issue.pull_request }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      PR: ${{ github.event.pull_request.number || github.event.issue.number }}
+    steps:
+      - run: echo ok
