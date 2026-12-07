@@ -81,6 +81,8 @@ pipelines:
     connectors:
       - id: source
         plugin: builtin:postgres
+        settings:
+          url: host=pg.internal.example password=${KC_ORDERS_DATABASE_PASSWORD}
       - id: destination
         plugin: builtin:kafka
 `
@@ -232,9 +234,15 @@ func TestCheckOutput_Mutations(t *testing.T) {
 		// #3350: the source reads public.orders as one table name.
 		name: "a schema-qualified postgres tables entry",
 		mutate: func(_ *testing.T, _ *Summary, _ *Report, out *Output, _ *bool, _ *int) {
-			out.Files["pipelines/orders.yaml"] = []byte(strings.Replace(goodPipeline, "plugin: builtin:postgres\n", "plugin: builtin:postgres\n        settings:\n          tables: orders,public.customers\n", 1))
+			out.Files["pipelines/orders.yaml"] = []byte(strings.Replace(goodPipeline, "        settings:\n", "        settings:\n          tables: orders,public.customers\n", 1))
 		},
 		want: `tables entry "public.customers" is schema-qualified`,
+	}, {
+		name: "a translated configPath the pipeline does not have",
+		mutate: func(_ *testing.T, _ *Summary, rep *Report, _ *Output, _ *bool, _ *int) {
+			rep.Connectors[0].Entries[1].Target.ConfigPath = "/pipelines/0/connectors/0/settings/hostname"
+		},
+		want: `entry "database.hostname": target.configPath /pipelines/0/connectors/0/settings/hostname does not resolve`,
 	}, {
 		name:   "ok true with a blocking entry",
 		mutate: func(_ *testing.T, _ *Summary, _ *Report, _ *Output, ok *bool, _ *int) { *ok = true },
