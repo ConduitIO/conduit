@@ -1,6 +1,6 @@
 # Kafka Connect migration report
 
-1 connectors, 31 keys: 31 translated, 0 approximated, 0 unsupported, 4 blocking.
+1 connectors, 31 keys: 30 translated, 1 approximated, 0 unsupported, 4 blocking.
 
 ## shop-options
 
@@ -8,7 +8,11 @@
 - Role: source
 - Pipeline: `pipelines/shop-options.yaml`, written stopped
 
-31 of 31 keys translated with no remark.
+30 of 31 keys translated with no remark.
+
+| | Key | Location | Code | Reason | Fix |
+| --- | --- | --- | --- | --- | --- |
+| approximated | `skipped.operations` | connector.json#/config/skipped.operations | `kc.key_approximated` | Debezium skips a TRUNCATE of a captured table. The migrated source does not: debezium.skipped.operations=t only means no truncate events are written, and the source stops at the first TRUNCATE with postgres.source.truncate_refused (from builtin:postgres v0.25.2), because a skipped TRUNCATE leaves the rows it removed in the destination. migrate does not set logrepl.allowTruncateSkip. | Repair the destination and restart, or set logrepl.allowTruncateSkip: true on the source to get Debezium's behaviour (every TRUNCATE is skipped with a warning, and the rows it removed stay downstream). Do that only if the destination can tolerate it. |
 
 ## Before you deploy
 
