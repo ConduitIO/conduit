@@ -17,6 +17,11 @@
 #                     both messages must be logged as skipped and counted, the
 #                     pipeline must keep running, and the rest of the output
 #                     must match the golden exactly as in main.
+#   truncate-refused  the workload of main, logrepl.allowTruncateSkip off: the
+#                     source must fail at the TRUNCATE of golden.nopk with
+#                     postgres.source.truncate_refused naming the table and its
+#                     LSN (connector v0.25.2 and later), leave RUNNING, and must
+#                     not write anything after the TRUNCATE.
 #
 # <debezium-version> and <converter> name a committed golden capture
 # (testdata/golden/<version>/<converter>, taken from real Debezium by
@@ -44,8 +49,8 @@ version=${1:?usage: diff.sh <2.7.4|3.7.0> <json|json-numeric|json-txmeta|json-no
 converter=${2:?usage: diff.sh <2.7.4|3.7.0> <json|json-numeric|json-txmeta|json-noschema|avro>}
 variant=${3:-main}
 case $variant in
-  main|messages-refused|messages-skipped) ;;
-  *) echo "unknown variant $variant; known: main messages-refused messages-skipped" >&2; exit 2 ;;
+  main|messages-refused|messages-skipped|truncate-refused) ;;
+  *) echo "unknown variant $variant; known: main messages-refused messages-skipped truncate-refused" >&2; exit 2 ;;
 esac
 
 case $version in
@@ -137,6 +142,10 @@ txmeta=false
 # Only messages-skipped opts in to losing logical decoding messages.
 skip_messages=false
 [[ $variant == messages-skipped ]] && skip_messages=true
+# Debezium skips a TRUNCATE by default (skipped.operations=t), so every variant
+# but truncate-refused sets the source's explicit opt-in to do the same.
+allow_truncate_skip=true
+[[ $variant == truncate-refused ]] && allow_truncate_skip=false
 
 mkdir -p "$work/pipelines"
 cat > "$work/pipelines/dbz.yaml" <<EOF
@@ -165,7 +174,7 @@ pipelines:
           # The workload truncates golden.nopk, which Debezium skips by default
           # (skipped.operations=t). From connector v0.25.2 the source stops at a
           # TRUNCATE unless this is set (postgres.source.truncate_refused).
-          logrepl.allowTruncateSkip: "true"
+          logrepl.allowTruncateSkip: "$allow_truncate_skip"
       - id: kafka
         type: destination
         plugin: builtin:kafka
@@ -204,7 +213,7 @@ sleep 3
 # shared file keeps them. The main variant does not send them: the source
 # refuses them until they are built (6b), and -stream-only drops their topic from
 # the committed side anyway.
-if [[ $variant == main ]]; then
+if [[ $variant == main || $variant == truncate-refused ]]; then
   grep -v 'pg_logical_emit_message' "$here/sql/02-stream.sql" | psql_run
 else
   psql_run < "$here/sql/02-stream.sql"
@@ -232,6 +241,31 @@ if [[ $variant == messages-refused ]]; then
     exit 1
   fi
   echo "ok: pipeline status $status, debezium.logical_message_unsupported named the prefix and LSN, nothing written after the message"
+  exit 0
+fi
+
+if [[ $variant == truncate-refused ]]; then
+  # The source must fail at the TRUNCATE with the coded error naming the table
+  # and the LSN; the engine retries a source error, so the pipeline leaves
+  # RUNNING and sits in RECOVERING. Nothing after the TRUNCATE may be written:
+  # the sentinel insert is the statement right after it.
+  deadline=$((SECONDS + 60))
+  until sed $'s/\x1b\\[[0-9;]*m//g' "$work/conduit.log" | grep 'postgres\.source\.truncate_refused' \
+    | grep -Eq 'TRUNCATE of [^ ]*golden[^ ]*nopk[^ ]* at LSN [0-9A-F]+/[0-9A-F]+'; do
+    if (( SECONDS > deadline )); then echo "no postgres.source.truncate_refused error naming golden.nopk and the LSN in the log" >&2; exit 1; fi
+    sleep 1
+  done
+  status=STATUS_RUNNING
+  until [[ $status != STATUS_RUNNING ]]; do
+    if (( SECONDS > deadline )); then echo "pipeline kept running after a TRUNCATE" >&2; exit 1; fi
+    status=$(curl -sf "http://127.0.0.1:$http_port/v1/pipelines/dbz-diff" | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"]["status"])')
+    sleep 1
+  done
+  if compose exec -T kafka kafka-topics --bootstrap-server kafka:29092 --list | grep -qx dbz.golden.sentinel; then
+    echo "the pipeline wrote records after the TRUNCATE" >&2
+    exit 1
+  fi
+  echo "ok: pipeline status $status, postgres.source.truncate_refused named golden.nopk and the LSN, nothing written after the TRUNCATE"
   exit 0
 fi
 
