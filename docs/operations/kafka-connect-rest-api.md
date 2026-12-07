@@ -113,11 +113,12 @@ Conduit-Accept-Gap-Codes: kc.default_differs,kc.delivery_semantics_differ
   and most others) still refuses the request with `kc.rest.translation_blocked`, whatever the header says: there is
   no blanket accept over REST. Naming a code accepts only the findings that need that named acceptance, not another
   finding that happens to share the code.
-- The codes are the ones `--accept-gap-code` takes and that `--accept-gaps` alone does not accept: `kc.smt_unsupported`,
-  `kc.smt_class_unverified`, `kc.smt_converter_default`, `kc.smt_debezium_output`, `kc.debezium_mode_refused`,
-  `kc.publication_unverified`, `kc.output_shape_differs`, `kc.resume_unavailable`, `kc.offsets_not_migrated`, `kc.default_differs`,
-  `kc.delivery_semantics_differ`, `kc.write_method_differs` and `kc.document_id_differs`. Naming a code the config does not
-  need is ignored; naming one that is not in this list is `400` `kc.rest.accept_gap_code_invalid`.
+- The codes are the ones `--accept-gap-code` takes and that `--accept-gaps` alone does not accept:
+  `kc.smt_unsupported`, `kc.smt_class_unverified`, `kc.smt_converter_default`, `kc.smt_debezium_output`,
+  `kc.debezium_mode_refused`, `kc.publication_unverified`, `kc.output_shape_differs`, `kc.resume_unavailable`,
+  `kc.offsets_not_migrated`, `kc.default_differs`, `kc.delivery_semantics_differ`, `kc.write_method_differs` and
+  `kc.document_id_differs`. Naming a code the config does not need is ignored; naming one that is not in this list is
+  `400` `kc.rest.accept_gap_code_invalid`.
 - Without the header, or with some of the codes, a blocked create answers `400` `kc.rest.gap_acceptance_required` when
   the named codes would be enough. `report` lists each finding that is left with `acceptable` and the exact header for
   it (`accept_header`); the body's `accept_header` is the one header that accepts them all. Read each reason first:
