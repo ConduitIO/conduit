@@ -465,7 +465,7 @@ func TestInflect(t *testing.T) {
 	}{
 		{"remove", []string{"removes", "removed", "removing"}},
 		{"strip", []string{"strips", "stripped", "stripping"}},
-		{"drop", []string{"drops", "dropped", "dropping"}},
+		{wordDrop, []string{"drops", "dropped", "dropping"}},
 		{"cast", []string{"casts", "casting"}},
 		{"add", []string{"adds", "added", "adding"}},
 		{"unwrap", []string{"unwraps", "unwrapped", "unwrapping"}},

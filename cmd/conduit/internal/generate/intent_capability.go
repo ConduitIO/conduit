@@ -79,6 +79,17 @@ import (
 const (
 	wordDrop    = "drop"
 	wordExclude = "exclude"
+	wordRemove  = "remove"
+	wordMask    = "mask"
+	wordConvert = "convert"
+	wordTopic   = "topic"
+	wordHash    = "hash"
+	wordJSON    = "json"
+	wordUnwrap  = "unwrap"
+	wordFilter  = "filter"
+	wordWithout = "without"
+	wordExcept  = "except"
+	wordStrip   = "strip"
 	wordInto    = "into"
 	typeString  = "string"
 )
@@ -113,8 +124,8 @@ type fieldActionRule struct {
 var fieldActionRules = []fieldActionRule{{
 	// field.exclude: "Remove a subset of fields from the record."
 	tag:        capMask,
-	verbs:      []string{wordExclude, "remove", wordDrop, "strip", "delete", "omit"},
-	standalone: []string{"mask", "redact"},
+	verbs:      []string{wordExclude, wordRemove, wordDrop, wordStrip, "delete", "omit"},
+	standalone: []string{wordMask, wordRedact},
 }, {
 	// field.rename: "Rename a group of fields."
 	tag:        capRename,
@@ -127,7 +138,7 @@ var fieldActionRules = []fieldActionRule{{
 }, {
 	// field.convert: "Convert the type of a field."
 	tag:        capConvert,
-	verbs:      []string{"convert", "cast"},
+	verbs:      []string{wordConvert, "cast"},
 	notToCodec: true,
 }}
 
@@ -147,7 +158,7 @@ var keepVerbs = []string{"keep", "retain", "preserve", "leave", "include", "copy
 // today's behavior, while a wrong entry would hide a real request, so the
 // list holds only nouns that are never fields.
 var nonFieldObjects = []string{
-	"topic", "table", "pipeline", "connector", connFile, "bucket", "stream", "queue",
+	wordTopic, "table", "pipeline", "connector", connFile, "bucket", "stream", "queue",
 	"collection", "index", "directory", "folder", "database", "schema", "cluster", "server",
 }
 
@@ -176,7 +187,7 @@ var maskObscureRule = struct {
 	verbs, objects []string
 	window         int
 }{
-	verbs:   []string{"hash", "obfuscate", "scrub"},
+	verbs:   []string{wordHash, "obfuscate", "scrub"},
 	objects: append(append([]string{}, sensitiveNouns...), fieldNouns...),
 	window:  4,
 }
@@ -236,7 +247,7 @@ type codecFormat struct {
 }
 
 var codecFormats = []codecFormat{
-	{format: "json", encode: capJSONEncode, decode: capJSONDecode},
+	{format: wordJSON, encode: capJSONEncode, decode: capJSONDecode},
 	{format: "avro", encode: capAvroEncode, decode: capAvroDecode},
 	{format: "base64", encode: capBase64Encode, decode: capBase64Decode},
 }
@@ -266,13 +277,13 @@ var envelopeFormats = []envelopeFormat{
 
 // unwrapCues make a format mention an unwrap request.
 var (
-	unwrapVerbs = []string{"unwrap", "unpack"}
+	unwrapVerbs = []string{wordUnwrap, "unpack"}
 	unwrapNouns = []string{"envelope"}
 )
 
 // filterVerbs and filterPhrases ask for the filter processor.
 var (
-	filterVerbs   = []string{"filter", "skip"}
+	filterVerbs   = []string{wordFilter, "skip"}
 	filterPhrases = [][]string{{"where"}, {"exclude", "rows"}}
 	// "only" asks for a filter when it restricts what flows ("only orders
 	// over $100", "only include pending orders") and not when it describes
@@ -475,7 +486,7 @@ func hasRecordDrop(words []string) bool {
 func hasWithoutField(words []string) bool {
 	nouns := pluralize(fieldNouns)
 	for i, w := range words {
-		if w != "without" {
+		if w != wordWithout {
 			continue
 		}
 		for j := i + 1; j < len(words) && j <= i+withoutWindow; j++ {
@@ -657,7 +668,7 @@ type fieldOwner struct{ verb, noun int }
 // contrastCues hand a field to a keep verb even when a mask or exclude verb
 // stands behind it: "remove the ssn but keep the id field". Without one, the
 // doubt resolves to the exposure side (see ownerScan).
-var contrastCues = []string{"but", "except", "however", "while", "whereas", "instead", "although"}
+var contrastCues = []string{"but", wordExcept, "however", "while", "whereas", "instead", "although"}
 
 // owner-scan tokens. promptWordsWithBreaks puts a breakComma token for each
 // comma-like pause and a breakStop token for each sentence break.
