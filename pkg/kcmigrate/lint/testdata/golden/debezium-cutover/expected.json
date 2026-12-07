@@ -1,0 +1,56 @@
+{
+  "lintVersion": 1,
+  "summary": {
+    "connectors": 1,
+    "findings": 2,
+    "errors": 2,
+    "warnings": 0,
+    "infos": 0
+  },
+  "findings": [
+    {
+      "code": "kc.lint.postgres_slot_drop_on_stop",
+      "severity": "error",
+      "message": "Debezium drops its replication slot when the connector stops, so a restart re-snapshots or loses its position",
+      "connector": "pg",
+      "configPath": "/config/slot.drop.on.stop",
+      "origin": {
+        "file": "pg.properties",
+        "line": 3,
+        "column": 1
+      },
+      "suggestion": "set slot.drop.on.stop=false (an error under --for-cutover)"
+    },
+    {
+      "code": "kc.lint.postgres_lsn_flush_mode",
+      "severity": "error",
+      "message": "the connector does not own the confirmed LSN, so the slot's position cannot be relied on for a cutover or a rollback",
+      "connector": "pg",
+      "configPath": "/config/lsn.flush.mode",
+      "origin": {
+        "file": "pg.properties",
+        "line": 4,
+        "column": 1
+      },
+      "suggestion": "set lsn.flush.mode=connector and remove flush.lsn.source=false (an error under --for-cutover)"
+    }
+  ],
+  "rules": [
+    "kc.lint.class_unchecked",
+    "kc.lint.client_override_policy",
+    "kc.lint.dbz_event_processing_drops",
+    "kc.lint.deprecated_key",
+    "kc.lint.dlq_replication",
+    "kc.lint.duplicate_key",
+    "kc.lint.errors_all_without_dlq",
+    "kc.lint.json_schemas_enabled",
+    "kc.lint.kip1188_override_risk",
+    "kc.lint.migration_preview_failed",
+    "kc.lint.plaintext_secret",
+    "kc.lint.postgres_lsn_flush_mode",
+    "kc.lint.postgres_slot_advance_on_start",
+    "kc.lint.postgres_slot_drop_on_stop",
+    "kc.lint.tasks_max_exceeds_source_limit",
+    "kc.lint.unknown_key"
+  ]
+}

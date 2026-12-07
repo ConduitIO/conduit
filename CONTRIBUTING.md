@@ -40,9 +40,56 @@ and that all the tests still run successfully.
   [Docker](https://www.docker.com/) to be installed and running. The tests will
   spin up required docker containers, run the integration tests and stop the
   containers afterwards.
+- Before pushing, run `make check`. It is the fast, Docker-free equivalent of
+  CI's `check` job: it runs `go mod tidy`, regenerates llms.txt and other
+  generated files, formats Go with gofumpt/gofmt/goimports, and lints markdown —
+  then fails with a `git diff` showing exactly what drifted. Catching the drift
+  here beats waiting for a red merge-queue check.
 
 We would like to ask you to use the provided Git hooks (by running `git config core.hooksPath githooks`),
 which automatically run the tests and the linter when pushing code.
+
+### Merging more than one PR that touches the same file
+
+Two PRs can both be green and still break `main` together. Git merges text, so it reports no conflict
+when one PR changes behaviour that another PR's assertions depend on — and neither PR's CI ever saw
+the other's code. The failure lands on `main`, after both are merged and nobody is watching.
+
+Before merging a batch, intersect their diffs:
+
+```sh
+for n in 3366 3369; do gh pr diff "$n" --name-only; done | sort | uniq -d
+```
+
+Any file in that output means the batch is not independent. Merge the first PR, then **update the
+second branch and re-run its checks against the merged tree** before merging it — a Tier 1 PR also
+needs a fresh sign-off at its new head, since the sign-off names a commit SHA.
+
+After the batch lands, check the merged tip itself rather than trusting the individual runs:
+
+```sh
+git worktree add --detach /tmp/wt-main "$(git rev-parse origin/main)"
+cd /tmp/wt-main && go build ./... && go test -race -count=1 ./pkg/<affected>/...
+```
+
+This is not hypothetical: #3366 and #3369 both touched
+`pkg/orchestrator/connectors_delete_rollback_test.go`, merged cleanly, and left `main` red on a stale
+gomock expectation (fixed in #3371).
+
+### Resolving ConduitIO modules (fresh connector tags)
+
+`go get github.com/conduitio/*@vX.Y.Z` on a freshly tagged connector fails with
+"unknown revision" for 10–30 minutes while `proxy.golang.org` indexes the tag. Set
+this once so ConduitIO modules resolve directly from GitHub (third-party modules
+still use the proxy and the checksum DB — this is scoped, not a global
+`GOPROXY=direct`):
+
+```shell
+go env -w GOPRIVATE='github.com/conduitio/*' GONOSUMDB='github.com/conduitio/*'
+```
+
+The same two variables are set in CI (`.github/workflows/`) and in the
+`scripts/bump-builtin-connectors.sh` / `scripts/bump-sdk-in-connectors.sh` helpers.
 
 ## Test coverage
 
@@ -59,6 +106,21 @@ python3 .github/scripts/coverage_ratchet.py cover.out .github/coverage-baseline.
 
 When you add tests and a package's coverage rises, raise its baseline entry in the same PR
 (the CI job summary lists which ones). Do not lower an entry to make a PR pass.
+
+## Property and fuzz tests
+
+Serialization, positions and record transforms get property tests, written with
+[rapid](https://pkg.go.dev/pgregory.net/rapid). A property is a plain `go test`
+function that calls `rapid.Check`. Name it with `Property` in it (for example
+`TestEncodeDecode_PropertyRoundTrip`), because the nightly job selects property tests
+by that name.
+
+- Generators for OpenCDC records live in `pkg/plugin/processor/builtin/internal/recordgen`,
+  with `CheckOutput` for the record-by-record verdict, error records included.
+- `go test` runs each property 100 times. Set `RAPID_CHECKS=10000` to run more locally.
+- A failure prints a `-rapid.seed=...` flag that replays it, along with the shrunk case.
+- `.github/workflows/property-nightly.yml` runs every test under `./pkg` whose name
+  contains `Property` at 20,000 checks, and fuzzes every `Fuzz*` target for 2 minutes.
 
 ## Adding a vendored pipeline template
 
@@ -117,12 +179,28 @@ connector in the PR that certifies it.
 
 ## Changing a pipeline engine
 
-The engines are `pkg/lifecycle` (v1, default) and `pkg/lifecycle-poc` (arch-v2, behind
-`--preview.pipeline-arch-v2`), plus the layer under them: `pkg/connector` (source and destination
-wrappers, the position persister) and the plugin boundary in `pkg/plugin`. Read
-[Life of a record](docs/architecture/life-of-a-record.md) and
-[Guarantees](docs/architecture/guarantees.md) first. The second page says which promises a test enforces
-and which do not; a change that touches a promise updates its row in the same PR.
+The engine is the layer that moves records from source to destination. A map of its packages, in the
+order a record touches them:
+
+- `pkg/connector` — `connector.Source` and `connector.Destination`, the wrappers both engines talk to,
+  and the position persister (`persister.go`). The persist-before-ack rule (invariant 1) and the
+  atomic position/state write (invariant 5) live here.
+- `pkg/lifecycle` + `pkg/lifecycle/stream` — the v1 engine (default): a graph of nodes, one message per
+  record, goroutines connected by channels.
+- `pkg/lifecycle-poc` + `pkg/lifecycle-poc/funnel` — the v2 engine (arch-v2, behind
+  `--preview.pipeline-arch-v2`): one worker per source, a bounded write-ahead of destination acks (single
+  destination) or one batch at a time, up to the destination's batch size when it batches (fan-out), fan-out voted by
+  `multiAckNacker`.
+- `pkg/processor` — `RunnableProcessor`, the single choke point every processor is invoked through;
+  condition evaluation and input cloning happen here.
+- `pkg/plugin` — the plugin boundary: `plugin/connector` (builtin, standalone, external) and
+  `plugin/processor` (builtin, standalone/WASM). Protocol-version and value negotiation live here.
+- `pkg/schemaregistry` — the built-in schema registry and the Avro codec limits.
+
+Where to start reading: [Life of a record](docs/architecture/life-of-a-record.md) and
+[Guarantees](docs/architecture/guarantees.md) first, then the `doc.go` files in the packages above, then
+[`docs/package_structure.md`](docs/package_structure.md). The guarantees page says which promises a test
+enforces and which do not; a change that touches a promise updates its guarantee in the same PR.
 
 > The tier guidance, the design-doc template and the proof steps below are **proposals**, distilled from
 > `CLAUDE.md` and the existing design docs. They are not yet agreed project policy.
@@ -227,10 +305,11 @@ In this order, cheapest first:
    bench-engine` runs: drift between invocations shows up as a significant delta on identical code. `make
    bench-engine` alone gives one snapshot. The benchmark runs seven reference shapes (1x1, 2x2, 4x4, source batch
    100, ack latency, buffered acks, destination batching) on both engines; one pass is about 15 s, so
-   `bench-engine-ab` at the default 5 rounds takes a few minutes. On an engine PR a CI job posts the same comparison
-   as a comment, with a noise floor measured on unchanged code. Both are indicative: they drive fakes, so they show
-   engine overhead and say nothing about connector throughput. A throughput claim needs a benchi run with committed
-   configs and an environment spec.
+   `bench-engine-ab` at the default 5 rounds takes a few minutes. On an engine PR the `bench-engine (gate)` CI
+   check runs the same interleaved comparison and **fails the build when a benchmark is more than 10% slower than
+   base beyond twice the A/A noise floor**, citing the floor in the step summary and a PR comment. These drive
+   fakes in-process, so they show engine overhead and say nothing about connector throughput. A throughput claim
+   needs a benchi run with committed configs and an environment spec.
 5. **Update the docs.** The matching row in `docs/architecture/guarantees.md`, the flow in
    `docs/architecture/life-of-a-record.md` if the behaviour changed, and `llms.txt` if anything user-facing did.
 

@@ -14,7 +14,7 @@ you read and adapt. Only the Docker Compose quickstart is exercised in CI.
 
 ## Choices every example makes
 
-- **Image pinned by version**, `ghcr.io/conduitio/conduit:v0.20.2`, never `latest`.
+- **Image pinned by version**, `ghcr.io/conduitio/conduit:v0.22.2`, never `latest`.
   Release images are signed with cosign (keyless, GitHub OIDC). To verify before you
   deploy, see [`docs/releases.md`](../docs/releases.md); to pin harder, replace the
   tag with the `@sha256:` digest of the signed index.
@@ -23,10 +23,12 @@ you read and adapt. Only the Docker Compose quickstart is exercised in CI.
   pin here and in the README. Nightlies and prereleases are never pinned, and a pin is
   never moved backwards. It only targets `main`; to bump a release branch that has
   `deploy/`, run the workflow manually with `base` set to that branch.
-- **Stop timeout above 30 s.** `SIGTERM` drains in-flight records and checkpoints
-  before exit, and the runtime gives up after 30 s
-  ([guarantees](../docs/architecture/guarantees.md#stop-time)). Every example sets
-  its orchestrator's kill timeout to 45 s so a drain is not cut short by `SIGKILL`.
+- **Stop timeout above `shutdown.timeout`.** `SIGTERM` drains in-flight records and
+  checkpoints before exit, and the runtime gives up after `shutdown.timeout`, 30 s by
+  default ([guarantees](../docs/architecture/guarantees.md#stop-time)). Every example
+  sets its orchestrator's kill timeout to 45 s so a drain is not cut short by
+  `SIGKILL`. If you raise `shutdown.timeout`, raise that value with it, to a few
+  seconds above it.
   `SIGKILL` is recoverable (at-least-once, records replay), but it is the fallback,
   not the plan.
 - **State on durable storage.** Positions live in the Conduit database (`db.*`). If

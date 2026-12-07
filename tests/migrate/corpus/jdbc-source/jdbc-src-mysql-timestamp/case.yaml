@@ -1,0 +1,33 @@
+schemaVersion: 1
+id: jdbc-src-mysql-timestamp
+family: jdbc-source
+description: >-
+  MySQL customers table from the no-more-silos demo: timestamp mode with a qualified table.whitelist entry (demo.customers), validate.non.null false and a topic prefix. The connector matches a qualified entry exactly against database.table, so it becomes the anchored table ^customers$ over the dsn's database. The user, host and database translate into the dsn, whose tls is a variable because the url does not disable TLS.
+provenance:
+  source: vendor-doc
+  ref: https://github.com/confluentinc/demo-scene/blob/99eb25331878428b5d494fbcc07dcaba08a7379e/no-more-silos/scripts/jdbc_source_mysql_00.json
+  license: Apache-2.0
+  copyright: Confluent, Inc. and demo-scene contributors
+  modifications:
+    - "connection.url host rewritten to mysql.internal.example"
+    - "connection.password replaced with a PLACEHOLDER_SECRET_ canary"
+    - "the curl wrapper removed, the JSON body kept; numbers written as strings"
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {kafka-connect-jdbc: "10.9.10", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  notes: [kc.output_shape_differs, kc.setting_required, kc.converter_unknown, kc.secret_plaintext]
+  entries:
+    - {key: connection.url, status: translated, blocking: false}
+    - {key: connection.password, status: translated, blocking: false, secret: true}
+    - {key: mode, status: approximated, blocking: true, code: kc.key_approximated}
+    - {key: table.whitelist, status: translated, blocking: false}
+    - {key: topic.prefix, status: translated, blocking: false}
+covers:
+  - class: io.confluent.connect.jdbc.JdbcSourceConnector
+    keys: [connection.url, connection.user, connection.password, mode, table.whitelist, timestamp.column.name, validate.non.null, poll.interval.ms, topic.prefix]
+emits:
+  - {plugin: mysql, role: source}
+  - {plugin: builtin:kafka, role: destination}
+run: {tier: offline}

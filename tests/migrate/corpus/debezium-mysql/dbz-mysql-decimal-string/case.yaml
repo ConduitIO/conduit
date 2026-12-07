@@ -1,0 +1,30 @@
+schemaVersion: 1
+id: dbz-mysql-decimal-string
+family: debezium-mysql
+description: >-
+  decimal.handling.mode=string. The mysql source writes DECIMAL as double (connector v0.6.0 schema.go), so the key is blocking: a DECIMAL would reach the destination as a float with less precision than the string Debezium wrote (invariant 6).
+provenance:
+  source: vendor-doc
+  ref: https://github.com/debezium/debezium-examples/blob/8b083bcb37986f828d4af47f11cbdaeefbae7d63/graphql/mysql-source.json
+  license: Apache-2.0
+  copyright: Debezium Authors
+  modifications:
+    - "database.hostname rewritten to mysql.internal.example"
+    - "schema.history.internal.kafka.bootstrap.servers rewritten to kafka.internal.example:9092"
+    - "database.password replaced with a PLACEHOLDER_SECRET_ canary"
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {debezium: "3.7.1.Final", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  notes: [kc.output_shape_differs]
+  entries:
+    - {key: decimal.handling.mode, status: unsupported, blocking: true, code: kc.key_unsupported}
+    - {key: table.include.list, status: translated, blocking: false}
+covers:
+  - class: io.debezium.connector.mysql.MySqlConnector
+    keys: [decimal.handling.mode]
+emits:
+  - {plugin: mysql, role: source}
+  - {plugin: builtin:kafka, role: destination}
+run: {tier: offline}

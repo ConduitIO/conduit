@@ -30,6 +30,7 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/foundation/metrics"
 	"github.com/conduitio/conduit/pkg/foundation/metrics/measure"
+	"github.com/conduitio/conduit/pkg/lifecycle/recoverytrack"
 	"github.com/conduitio/conduit/pkg/lifecycle/stream"
 	"github.com/conduitio/conduit/pkg/pipeline"
 	connectorPlugin "github.com/conduitio/conduit/pkg/plugin/connector"
@@ -54,6 +55,13 @@ type ErrRecoveryCfg struct {
 	BackoffFactor    int
 	MaxRetries       int64
 	MaxRetriesWindow time.Duration
+	// MaxSameRecordRetries is the number of restarts allowed after consecutive
+	// recoveries of one source that ended in a nack with no new record acked, as
+	// MaxRetries is for restarts in general: recovery N+1 degrades the pipeline
+	// with pipeline.record_recovery_exhausted (#2997). Only a value
+	// of 1 or more degrades; -1 (recoverytrack.Off) and the zero value do not
+	// (recoverytrack.Bounded). The recoveries are counted whatever the value.
+	MaxSameRecordRetries int64
 }
 
 func (e *ErrRecoveryCfg) toBackoff() *backoff.Backoff {
@@ -104,6 +112,22 @@ type Service struct {
 	// runningPipelines entry is deleted; cleared when the pipeline is started
 	// again. See docs/design-documents/20260706-forceful-stop-test-determinism.md.
 	terminalErrors *csync.Map[string, error]
+
+	// lastRun holds, per pipeline ID, the runChain of the run most recently
+	// published to runningPipelines (its tomb, and those of the earlier runs
+	// still alive when it was published). It outlives the runningPipelines entry:
+	// a run deletes that entry from its cleanup goroutine before it is done
+	// (OnFailure handlers run after it, and every node goroutine logs "node
+	// stopped" after nodesWg.Done()), so WaitPipeline waits for these tombs to
+	// die rather than trusting the missing entry (#3087). Written under
+	// publishMu, next to the runningPipelines entry.
+	lastRun *csync.Map[string, *runChain]
+
+	// testWaitPipelineLookedUp, if set, is called by WaitPipeline right after
+	// its lookups, with whether it found a live entry. It lets a test know
+	// which path WaitPipeline took before changing what it waits for. Nil in
+	// production: only this package's tests set it.
+	testWaitPipelineLookedUp func(live bool)
 
 	// runs counts live runs and holds the shutdown flag (#2901). StopAll
 	// begins the shutdown; from then on Start and recovery restarts are
@@ -183,6 +207,7 @@ func NewService(
 		pipelines:        pipelines,
 		runningPipelines: csync.NewMap[string, *runnablePipeline](),
 		terminalErrors:   csync.NewMap[string, error](),
+		lastRun:          csync.NewMap[string, *runChain](),
 		starting:         make(map[string]*reservation),
 	}
 }
@@ -193,6 +218,11 @@ type runnablePipeline struct {
 	t                *tomb.Tomb
 	backoff          *backoff.Backoff
 	recoveryAttempts *atomic.Int64
+	// recovery is the per-source no-progress tracker (#2997). Like
+	// recoveryAttempts it is carried across recovery restarts by Start, so it
+	// counts the whole sequence; a manual start builds a new one and so gets a
+	// fresh budget. The source acker nodes of this run record into it.
+	recovery *recoverytrack.Tracker
 
 	// stop is fired when a stop is requested for this run: a user Stop
 	// (graceful or forced) or StopAll. A run whose stop was requested never
@@ -219,6 +249,11 @@ type runnablePipeline struct {
 	// only by the cleanup goroutine.
 	lastStatus pipeline.Status
 	lastMsg    string
+
+	// chain is this run's tomb plus the predecessors still alive when it was
+	// published (#3087). Set by publishRunningPipeline under publishMu; nil
+	// for a run that was never published.
+	chain *runChain
 }
 
 // supersede marks rp as taken over by a new Start. publishMu must be held.
@@ -282,6 +317,12 @@ type PipelineService interface {
 // OnFailure registers a handler for a lifecycle.FailureEvent.
 // Only errors which happen after a pipeline has been started
 // are being sent.
+//
+// A handler runs on the failed run's cleanup goroutine, so the run is not
+// finished until every handler has returned. A handler must therefore not
+// call WaitPipeline or StopAndWait for the event's own pipeline: those wait
+// for the run's goroutines (#3087), including the one calling the handler,
+// and would never return. Handlers should be quick and must not block.
 func (s *Service) OnFailure(handler FailureHandler) {
 	s.handlers = append(s.handlers, handler)
 }
@@ -355,6 +396,15 @@ func (s *Service) startRun(ctx context.Context, pipelineID string, predecessor *
 		}
 	}()
 
+	// Refuse a pipeline whose stored configuration breaks a start rule before
+	// anything is built or opened (package startcheck).
+	// Invariant 3: a pipeline whose stored configuration would run Debezium output
+	// without its encoder never starts; nothing is built or opened first.
+	// guard: classic-startcheck-before-build tests=^TestStart_RefusesMisplacedDebeziumEncode$
+	if err := s.checkStart(ctx, pl, predecessor != nil); err != nil {
+		return err
+	}
+
 	s.logger.Debug(ctx).Str(log.PipelineIDField, pl.ID).Msg("starting pipeline")
 	s.logger.Trace(ctx).Str(log.PipelineIDField, pl.ID).Msg("building nodes")
 
@@ -368,6 +418,7 @@ func (s *Service) startRun(ctx context.Context, pipelineID string, predecessor *
 	if oldRp, ok := s.runningPipelines.Get(pipelineID); ok {
 		rp.backoff = oldRp.backoff
 		rp.recoveryAttempts = oldRp.recoveryAttempts
+		rp.setRecovery(oldRp.recovery)
 	}
 
 	// A new run supersedes any terminal error recorded by a previous run of this
@@ -408,6 +459,14 @@ func (s *Service) StartWithBackoff(ctx context.Context, rp *runnablePipeline) er
 
 	if s.errRecoveryCfg.MaxRetries != InfiniteRetriesErrRecovery && attempt > s.errRecoveryCfg.MaxRetries {
 		return cerrors.FatalError(cerrors.Errorf("failed to recover pipeline %s after %d attempts: %w", rp.pipeline.ID, attempt, pipeline.ErrPipelineCannotRecover))
+	}
+
+	// Invariants 1 and 3: the degrade acks and drops nothing, the source
+	// position stays where it is. It comes after the stop check above, so a
+	// stop still wins over a degrade.
+	// guard: recovery-bound-degrade-classic tests=^TestRecoveryBound_Classic_DegradesAtLimit$
+	if err := rp.recovery.Exhausted(s.errRecoveryCfg.MaxSameRecordRetries); err != nil {
+		return err
 	}
 
 	duration := rp.backoff.ForAttempt(float64(attempt))
@@ -717,6 +776,7 @@ func (s *Service) Wait(timeout time.Duration) error {
 // the pipelines failed to stop gracefully.
 func (s *Service) waitInternal() error {
 	var errs []error
+	seen := make(map[*tomb.Tomb]struct{})
 
 	// copy pipelines to keep the map unlocked while we iterate it
 	pipelines := s.runningPipelines.Copy()
@@ -725,6 +785,7 @@ func (s *Service) waitInternal() error {
 		if rp.t == nil {
 			continue
 		}
+		seen[rp.t] = struct{}{}
 		err := rp.t.Wait()
 		if err != nil {
 			errs = append(errs, err)
@@ -740,16 +801,31 @@ func (s *Service) waitInternal() error {
 	// the close. Wait until no run is live at all.
 	s.runs.wait()
 
+	// Runs the shutdown stopped that were no longer registered when the
+	// snapshot was taken (#2994). Each run is reported once. Every tomb is
+	// dead here, so Wait returns at once.
+	for _, t := range s.runs.stoppedByShutdown() {
+		if _, ok := seen[t]; ok {
+			continue
+		}
+		if err := t.Wait(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
 	return cerrors.Join(errs...)
 }
 
 // WaitPipeline blocks until the pipeline with the given ID is stopped, and
-// returns the pipeline's terminal error (nil on a graceful stop).
+// returns the pipeline's terminal error (nil on a graceful stop). "Stopped"
+// means every goroutine of the run has returned: its node goroutines and its
+// cleanup goroutine, including the OnFailure handlers it calls.
 //
 // It is safe to call before, during, or after the pipeline's own cleanup: while
 // the pipeline is running it waits on the tomb; if the pipeline has already
-// stopped and removed itself from runningPipelines, it returns the recorded
-// terminal error instead of a false nil. Returns nil for an ID that never ran.
+// removed itself from runningPipelines, it still waits for that run's tomb to
+// die (#3087) and returns the recorded terminal error instead of a false nil.
+// Returns nil for an ID that never ran.
 func (s *Service) WaitPipeline(id string) error {
 	// A run that is still being built is waited for: once its reservation is
 	// consumed (published) or released (start failed), the lookups below
@@ -761,15 +837,40 @@ func (s *Service) WaitPipeline(id string) error {
 		<-res.done
 	}
 
+	// Both lookups under publishMu, which every publication holds while it
+	// sets the two entries: if the run is gone from runningPipelines, last is
+	// that run's tomb, not the tomb of a run a concurrent Start published
+	// after the lookup.
+	s.publishMu.Lock()
 	p, ok := s.runningPipelines.Get(id)
-	if ok && p.t != nil {
-		return p.t.Wait()
+	last, hasLast := s.lastRun.Get(id)
+	s.publishMu.Unlock()
+	if s.testWaitPipelineLookedUp != nil {
+		s.testWaitPipelineLookedUp(ok && p.t != nil)
 	}
-	// The pipeline already cleaned itself up (or never started under this ID).
-	// terminalErrors is written before the runningPipelines entry is deleted, so
-	// if the pipeline ran and stopped, its terminal error is here — recovering
-	// the result the lookup above would otherwise have lost to the cleanup race.
-	if err, ok := s.terminalErrors.Get(id); ok {
+	if ok && p.t != nil {
+		err := p.t.Wait()
+		// Invariant 7 (#3087): a recovery restart's predecessor can still be
+		// running after the restarted run has died. See runChain.
+		// guard: lifecycle-waitpipeline-chain tests=^TestServiceLifecycle_WaitPipeline_WaitsForRecoveryPredecessor$
+		p.chain.wait()
+		return err
+	}
+	// The pipeline already removed itself from runningPipelines (or never
+	// started under this ID). terminalErrors is written before the
+	// runningPipelines entry is deleted, so if the pipeline ran and stopped,
+	// its terminal error is here — recovering the result the lookup above
+	// would otherwise have lost to the cleanup race. Read it before waiting,
+	// so a Start that clears it after the run dies cannot turn it into a
+	// false nil.
+	err, hasErr := s.terminalErrors.Get(id)
+	// Invariant 7 (#3087): the entry is deleted before the run is done. Do not
+	// report the pipeline stopped while any of its goroutines still runs.
+	if hasLast {
+		// guard: lifecycle-waitpipeline-last tests=^TestServiceLifecycle_WaitPipeline_WaitsForNodeGoroutineTail$
+		last.wait()
+	}
+	if hasErr {
 		return err
 	}
 	return nil
@@ -825,8 +926,58 @@ func (s *Service) StopAndWait(ctx context.Context, pipelineID string) error {
 	return nil
 }
 
+// checkConnectorsStartable refuses a start before any node is built if one of
+// the pipeline's connectors must not start (connector.Instance.CheckStartable,
+// #3137). Checking while building would be too late: processors built before
+// the refused connector stay marked as running, so they could not be deleted,
+// and the operator's remedy (delete and recreate) would fail.
+func (s *Service) checkConnectorsStartable(ctx context.Context, pl *pipeline.Instance) error {
+	for _, id := range pl.ConnectorIDs {
+		instance, err := s.connectors.Get(ctx, id)
+		if err != nil {
+			return cerrors.Errorf("could not fetch connector: %w", err)
+		}
+		// guard: lifecycle-checkstartable-before-build tests=^TestServiceLifecycle_Start_AfterDeleteHook_BuildsNothing$
+		if err := instance.CheckStartable(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkDLQRecoverable refuses a start before any node is built when nacked
+// records are routed to a DLQ that would not preserve their content
+// (builtin:log without payload:true, GHSA-m3mw-fpw8-w765). A record routed to
+// such a DLQ is acked upstream and unrecoverable (invariant 3). The default DLQ
+// routes no records (pipeline.DLQ.RoutesNacks) and is not refused.
+func (s *Service) checkDLQRecoverable(pl *pipeline.Instance) error {
+	if !pl.DLQ.DropsRecordContent() {
+		return nil
+	}
+	err := conduiterr.Wrap(
+		pipeline.CodePipelineDLQNotRecoverable,
+		fmt.Sprintf("pipeline %s has a DLQ (%s) that would not preserve the record: it logs only hashes", pl.ID, pl.DLQ.Plugin),
+		cerrors.New("DLQ would drop record content"),
+	)
+	err.Suggestion = "configure a DLQ destination that stores the record (a connector other than builtin:log), " +
+		"set payload:true on the builtin:log DLQ to write the full record to the log, " +
+		"or set window-nack-threshold to 0 so a nacked record stops the pipeline instead of being acked"
+	return err
+}
+
 // buildsNodes will build new nodes that will be assigned to the pipeline.Instance.
 func (s *Service) buildNodes(ctx context.Context, pl *pipeline.Instance) ([]stream.Node, error) {
+	// Invariant 3 (#3137): refuse before anything is built.
+	if err := s.checkConnectorsStartable(ctx, pl); err != nil {
+		return nil, err
+	}
+	// Invariant 3 (GHSA-m3mw-fpw8-w765): a DLQ that cannot preserve the record
+	// would silently drop nacked records; refuse before anything is built.
+	// guard: lifecycle-dlq-drops-record-content tests=^TestService_StartRefusedWhenDLQLogsWithoutPayload$
+	if err := s.checkDLQRecoverable(pl); err != nil {
+		return nil, err
+	}
+
 	// setup many to many channels
 	fanIn := stream.FaninNode{Name: "fanin"}
 	fanOut := stream.FanoutNode{Name: "fanout"}
@@ -879,12 +1030,26 @@ func (s *Service) buildRunnablePipeline(
 		return nil, err
 	}
 
-	return &runnablePipeline{
+	rp := &runnablePipeline{
 		pipeline:         pl,
 		n:                nodes,
 		backoff:          s.errRecoveryCfg.toBackoff(),
 		recoveryAttempts: &atomic.Int64{},
-	}, nil
+	}
+	rp.setRecovery(recoverytrack.New())
+	return rp, nil
+}
+
+// setRecovery makes t the run's recovery tracker and points every source acker
+// node at its entry for that node's source. It must be called before the run's
+// nodes start: the nodes read the entry without synchronisation.
+func (rp *runnablePipeline) setRecovery(t *recoverytrack.Tracker) {
+	rp.recovery = t
+	for _, n := range rp.n {
+		if acker, ok := n.(*stream.SourceAckerNode); ok {
+			acker.Progress = t.Source(acker.Source.ID())
+		}
+	}
 }
 
 func (s *Service) buildProcessorNodes(
@@ -1316,11 +1481,12 @@ func (s *Service) runningWriteTimeout() time.Duration {
 //
 // The write uses a context that ignores the caller's cancellation (an API
 // client that gives up must not fail it on backends that honour the context,
-// SQLite and Postgres) and carries the same timeout, so those backends give
-// up too. A backend that ignores the context (badger) is still bounded here:
-// the write goroutine is left to finish on its own. It cannot outlive the
-// run unnoticed: the cleanup goroutine waits for startupDone, so the tomb,
-// and with it Wait, does not finish before the write returns.
+// SQLite and Postgres) and carries the same timeout, so every backend gives
+// up too. badger may still apply a write it gave up on (ErrWriteAbandoned);
+// it orders that write before any later write to the same pipeline's key, so
+// it cannot overwrite a newer status. The cleanup goroutine waits for
+// startupDone, so the tomb, and with it Wait, does not finish before the
+// write returns.
 func (s *Service) announceRunning(ctx context.Context, rp *runnablePipeline, startupDone chan struct{}) {
 	done := make(chan struct{})
 	go func() {
@@ -1479,7 +1645,7 @@ func (s *Service) cleanupRun(rp *runnablePipeline, nodesWg *sync.WaitGroup, isGr
 			stoppedWithErr = true
 		default:
 			// try to recover the pipeline
-			recoveryErr := s.recoverPipeline(ctx, rp)
+			recoveryErr := s.recoverPipeline(ctx, rp, err)
 			switch {
 			case recoveryErr == nil:
 				// recovery was triggered didn't error, so no cleanup
@@ -1616,6 +1782,9 @@ func (s *Service) publishRunningPipeline(rp *runnablePipeline) {
 
 	s.publishMu.Lock()
 	s.runningPipelines.Set(rp.pipeline.ID, rp)
+	prev, _ := s.lastRun.Get(rp.pipeline.ID)
+	rp.chain = newRunChain(rp.t, prev)
+	s.lastRun.Set(rp.pipeline.ID, rp.chain)
 	// The reservation becomes this entry in the same critical section, so a
 	// concurrent Start sees one or the other, never neither (invariant 2).
 	pending := s.consumeReservationLocked(rp)
@@ -1678,12 +1847,24 @@ func (s *Service) deleteRunningPipelineIfCurrent(id string, rp *runnablePipeline
 	defer s.publishMu.Unlock()
 
 	if current, ok := s.runningPipelines.Get(id); ok && current == rp {
+		// Invariant 7 (#2994): a run that leaves the map while the service is
+		// shutting down is remembered here, so Wait reports its terminal error
+		// even though its snapshot of runningPipelines no longer holds it. This
+		// is the one place that covers every way a run can end first: a stop
+		// StopAll sent, a recovery backoff that beginShutdown woke before
+		// StopAll iterated the map, or a StopAll still busy with another
+		// pipeline. It runs before the run's tomb dies, so before Wait's
+		// runs.wait returns. No record or position is involved.
+		// guard: shutdown-remembers-deregistered-run tests=^TestServiceLifecycle_Wait_ReportsRun
+		if down, _ := s.runs.shuttingDown(); down && rp.t != nil {
+			s.runs.noteStopped(rp.t)
+		}
 		s.runningPipelines.Delete(id)
 	}
 }
 
 // recoverPipeline attempts to recover a pipeline that has stopped running.
-func (s *Service) recoverPipeline(ctx context.Context, rp *runnablePipeline) error {
+func (s *Service) recoverPipeline(ctx context.Context, rp *runnablePipeline, cause error) error {
 	s.logger.Trace(ctx).Str(log.PipelineIDField, rp.pipeline.ID).Msg("recovering pipeline")
 
 	// Invariant 2: a run that a Start has already taken over must not
@@ -1695,12 +1876,15 @@ func (s *Service) recoverPipeline(ctx context.Context, rp *runnablePipeline) err
 	// finishing again afterwards.
 	defer s.setPhase(rp, phaseFinishing)
 	measure.PipelineRecoveringCount.WithValues(rp.pipeline.Config.Name).Inc()
+	recovery := rp.recovery.RecordRecovery(cause)
+	measure.PipelineRecoveriesCounter.WithValues(rp.pipeline.Config.Name, recovery.Cause).Inc()
+	recoverytrack.Log(ctx, s.logger, rp.pipeline.ID, recovery, s.errRecoveryCfg.MaxSameRecordRetries)
 
 	// A failed Recovering write does not stop the recovery: the status is a
 	// report (#2899). Before, the store error was returned as the recovery's
 	// error, so a status-store blip degraded a pipeline that would have
 	// recovered.
-	s.writeStatus(ctx, rp, pipeline.StatusRecovering, "")
+	s.writeStatus(ctx, rp, pipeline.StatusRecovering, recovery.Message(s.errRecoveryCfg.MaxSameRecordRetries))
 
 	// Exit the goroutine and attempt to restart the pipeline
 	return s.StartWithBackoff(ctx, rp)

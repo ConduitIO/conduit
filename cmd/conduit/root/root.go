@@ -25,6 +25,7 @@ import (
 	"github.com/conduitio/conduit/cmd/conduit/root/doctor"
 	"github.com/conduitio/conduit/cmd/conduit/root/generate"
 	"github.com/conduitio/conduit/cmd/conduit/root/initialize"
+	"github.com/conduitio/conduit/cmd/conduit/root/kc"
 	"github.com/conduitio/conduit/cmd/conduit/root/mcp"
 	"github.com/conduitio/conduit/cmd/conduit/root/migrate"
 	"github.com/conduitio/conduit/cmd/conduit/root/open"
@@ -50,8 +51,9 @@ type RootFlags struct {
 	Version bool `long:"version" short:"v" usage:"show the current Conduit version"`
 
 	// Global Flags
-	GRPCAddress string `long:"api.grpc.address" usage:"address where Conduit is running" persistent:"true"`
-	ConfigPath  string `long:"config.path" usage:"path to the configuration file" persistent:"true"`
+	GRPCAddress  string `long:"api.grpc.address" usage:"address where Conduit is running" persistent:"true"`
+	APITokenFile string `long:"api.token-file" usage:"path to a file containing the API bearer token (or set CONDUIT_API_TOKEN / CONDUIT_API_TOKEN_FILE)" persistent:"true"`
+	ConfigPath   string `long:"config.path" usage:"path to the configuration file" persistent:"true"`
 }
 
 type RootCommand struct {
@@ -102,6 +104,7 @@ func (c *RootCommand) SubCommands() []ecdysis.Command {
 		&docs.DocsCommand{},
 		&generate.Command{},
 		&initialize.InitCommand{Cfg: &runCmd.Cfg},
+		&kc.KCCommand{},
 		&mcp.MCPCommand{},
 		&migrate.MigrateCommand{},
 		&open.OpenCommand{},

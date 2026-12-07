@@ -1,0 +1,25 @@
+rulesVersion: 1
+scope: source
+class: com.example.Mirror
+upstream: {name: example, version: "1.0"}
+emits:
+  - {plugin: builtin:kafka, role: source}
+  - {plugin: builtin:kafka, role: destination}
+keys:
+  - key: source.cluster.bootstrap.servers
+    status: translated
+    emit: {kind: setting, side: source, name: servers}
+    diff: identity
+  - key: topics
+    status: translated
+    emit: {kind: list-setting, side: source, name: topics}
+    diff: identity
+  - key: target.cluster.bootstrap.servers
+    status: translated
+    emit: {kind: setting, side: destination, name: servers, layer: fallback}
+    diff: identity
+  - key: target.cluster.password
+    status: translated
+    emit: {kind: none}
+    secret: true
+    diff: secret

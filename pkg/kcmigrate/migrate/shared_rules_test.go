@@ -26,6 +26,7 @@ import (
 	"github.com/conduitio/conduit/pkg/kcmigrate"
 	"github.com/conduitio/conduit/pkg/kcmigrate/rules"
 	"github.com/conduitio/conduit/pkg/kcmigrate/schema"
+	"github.com/conduitio/conduit/pkg/kcmigrate/smt/smttest"
 	"github.com/conduitio/conduit/pkg/provisioning/config"
 	provyaml "github.com/conduitio/conduit/pkg/provisioning/config/yaml"
 	"github.com/matryer/is"
@@ -76,7 +77,8 @@ func TestSharedRules(t *testing.T) {
 		{"producer keystore", "producer.override.ssl.keystore.location", "/k.jks", kcmigrate.StatusUnsupported, "kc.key_unsupported", true, ""},
 		{"tls", "producer.override.security.protocol", "SASL_SSL", kcmigrate.StatusTranslated, "", false, `tls.enabled: "true"`},
 		{"plaintext", "producer.override.security.protocol", "plaintext", kcmigrate.StatusTranslated, "", false, ""},
-		{"mechanism", "producer.override.sasl.mechanism", "SCRAM-SHA-512", kcmigrate.StatusTranslated, "", false, "saslMechanism: SCRAM-SHA-512"},
+		{"mechanism without a SASL protocol is dropped", "producer.override.sasl.mechanism", "SCRAM-SHA-512", kcmigrate.StatusUnsupported, "kc.key_unsupported", true, ""},
+		{"SASL_PLAINTEXT is blocked", "producer.override.security.protocol", "SASL_PLAINTEXT", kcmigrate.StatusUnsupported, "kc.key_unsupported", true, ""},
 		{"gssapi", "producer.override.sasl.mechanism", "GSSAPI", kcmigrate.StatusUnsupported, "kc.key_unsupported", true, ""},
 		{"kerberos jaas", "producer.override.sasl.jaas.config", `com.sun.security.auth.module.Krb5LoginModule required useKeyTab=true;`, kcmigrate.StatusUnsupported, "kc.key_unsupported", true, ""},
 		{"consumer key on a source", "consumer.override.group.id", "g", kcmigrate.StatusUnsupported, "kc.key_unsupported", false, ""},
@@ -91,8 +93,13 @@ func TestSharedRules(t *testing.T) {
 		{"default boundary", "transaction.boundary", "poll", kcmigrate.StatusTranslated, "", false, ""},
 		{"other boundary", "transaction.boundary", "connector", kcmigrate.StatusUnsupported, "kc.key_unsupported", true, ""},
 		{"no transforms", "transforms", "", kcmigrate.StatusTranslated, "", false, ""},
-		{"transforms", "transforms", "route", kcmigrate.StatusUnsupported, "kc.key_unsupported", true, ""},
-		{"transform setting", "transforms.route.type", "org.apache.kafka.connect.transforms.RegexRouter", kcmigrate.StatusUnsupported, "kc.smt_unsupported", true, ""},
+		// The chain translator decides the SMT keys (pkg/kcmigrate/smt): an
+		// alias with no type blocks, and Kafka Connect ignores the settings
+		// of an alias transforms= does not list.
+		{"transforms", "transforms", "route", kcmigrate.StatusUnsupported, "kc.smt_unsupported", true, ""},
+		{"transform setting of an unlisted alias", "transforms.route.type", "org.apache.kafka.connect.transforms.RegexRouter", kcmigrate.StatusTranslated, "", false, ""},
+		{"no predicates", "predicates", "", kcmigrate.StatusTranslated, "", false, ""},
+		{"predicate without a type", "predicates", "p", kcmigrate.StatusUnsupported, "kc.smt_unsupported", true, ""},
 		{"exactly once required", "exactly.once.support", "required", kcmigrate.StatusUnsupported, "kc.key_unsupported", true, ""},
 		{"exactly once requested", "exactly.once.support", "requested", kcmigrate.StatusTranslated, "", false, ""},
 		{"json converter", keyConverter, "org.apache.kafka.connect.json.JsonConverter", kcmigrate.StatusUnsupported, "kc.key_unsupported", true, ""},
@@ -106,7 +113,12 @@ func TestSharedRules(t *testing.T) {
 				content = strings.Replace(content, "key.converter=org.apache.kafka.connect.converters.ByteArrayConverter\n", "", 1)
 			}
 			content += tt.key + "=" + tt.val + "\n"
-			res, err := Run(context.Background(), sharedEngine(t), withValidator(Request{Inputs: []kcmigrate.Input{in("c.properties", content)}, ConduitVersion: "v"}))
+			// The fixture class is not a verified one, which would refuse every
+			// SMT (kc.smt_class_unverified); this test is about the structural
+			// rules, so the fixture registry marks the class supported.
+			res, err := Run(context.Background(), sharedEngine(t), withValidator(Request{
+				Inputs: []kcmigrate.Input{in("c.properties", content)}, ConduitVersion: "v", Translators: smttest.Registry(),
+			}))
 			is.NoErr(err)
 			e := entryFor(res.Report.Connectors[0], tt.key)
 			is.Equal(e.Status, tt.status)
@@ -125,7 +137,7 @@ func TestSharedRules(t *testing.T) {
 func TestSharedRules_JAAS(t *testing.T) {
 	is := is.New(t)
 	jaas := `org.apache.kafka.common.security.plain.PlainLoginModule required username="svc" password="CANARY-jaas";`
-	res := runOneWith(t, sharedEngine(t), Request{Inputs: []kcmigrate.Input{in("c.properties", sharedBase+"producer.override.sasl.jaas.config="+jaas+"\n")}})
+	res := runOneWith(t, sharedEngine(t), Request{Inputs: []kcmigrate.Input{in("c.properties", sharedBase+"producer.override.security.protocol=SASL_SSL\nproducer.override.sasl.jaas.config="+jaas+"\n")}})
 	p := file(res, "pipelines/c.yaml")
 	is.True(strings.Contains(p, "saslUsername: svc"))
 	is.True(strings.Contains(p, "saslPassword: ${KC_C_PRODUCER_OVERRIDE_SASL_JAAS_CONFIG}"))

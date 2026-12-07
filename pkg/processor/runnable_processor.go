@@ -16,12 +16,11 @@ package processor
 
 import (
 	"context"
-	"maps"
-	"sync"
 
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-processor-sdk"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/conduitio/conduit/pkg/foundation/env"
 	"github.com/conduitio/conduit/pkg/plugin/processor/egress"
 )
 
@@ -31,11 +30,13 @@ type RunnableProcessor struct {
 	*Instance
 	proc sdk.Processor
 	cond *processorCondition
+	// gen is the Instance run generation this runnable was built for.
+	gen uint64
 
-	// stateless resolves and caches the processor's Specification.Stateless
-	// declaration, which decides whether the stage may run concurrently.
-	statelessOnce sync.Once
-	stateless     bool
+	// envAllow is the operator's env.allow list: the only environment
+	// variables a ${VAR} reference in the processor settings may expand. nil
+	// allows none.
+	envAllow *env.Allowlist
 }
 
 func newRunnableProcessor(
@@ -47,6 +48,7 @@ func newRunnableProcessor(
 		Instance: i,
 		proc:     proc,
 		cond:     cond,
+		gen:      i.runGen.Load(),
 	}
 }
 
@@ -57,28 +59,50 @@ func (p *RunnableProcessor) Open(ctx context.Context) error {
 	// its declared parameters does not reject the operator's egress opt-in as an
 	// "unrecognized parameter". The guest must never see host-reserved config
 	// (design: 20260726-wasm-host-egress-capability.md).
-	settings := maps.Clone(p.Config.Settings)
+	settings, err := env.ResolveSettings(p.envAllow, p.Config.Settings)
+	if err != nil {
+		return cerrors.Errorf("could not resolve processor settings: %w", err)
+	}
+	// What the processor says about its settings reaches whoever wrote them:
+	// the expanded values of environment variables stay out of it.
+	exps := env.Expansions(p.envAllow, p.Config.Settings)
 	egress.StripReservedKeys(settings)
 
-	err := p.proc.Configure(ctx, settings)
+	err = p.proc.Configure(ctx, settings)
 	if err != nil {
-		return cerrors.Errorf("failed configuring processor: %w", err)
+		return cerrors.Errorf("failed configuring processor: %w", env.RedactError(err, exps))
 	}
 
 	err = p.proc.Open(ctx)
 	if err != nil {
-		return cerrors.Errorf("failed opening processor: %w", err)
+		return cerrors.Errorf("failed opening processor: %w", env.RedactError(err, exps))
 	}
 
 	return nil
 }
 
 func (p *RunnableProcessor) Process(ctx context.Context, records []opencdc.Record) []sdk.ProcessedRecord {
+	// Invariant 6: isolate the engine's records from the processor. A processor
+	// that mutates its input in place and then errors (custom.javascript, and any
+	// built-in that edits before failing) must not be able to corrupt the record
+	// the engine holds — that record is what the engine nacks and writes to the
+	// DLQ, and what sibling branches still see (#3153). Hand every processor a
+	// deep copy so a mutating-then-failing processor leaves the engine's record
+	// untouched by construction. Cost: one deep copy per record per invocation;
+	// raw payloads are a memcpy, and WASM processors already serialize, so they
+	// pay a redundant copy (see
+	// docs/design-documents/20261015-processor-input-isolation-for-dlq.md).
+	inputs := make([]opencdc.Record, len(records))
+	for i, rec := range records {
+		inputs[i] = rec.Clone()
+	}
+	records = inputs
+
 	p.inInsp.Send(ctx, records)
 
 	var outRecs []sdk.ProcessedRecord
 	if p.cond == nil {
-		outRecs = p.process(ctx, records)
+		outRecs = p.proc.Process(ctx, records)
 	} else {
 		// We need to first evaluate condition for each record.
 
@@ -156,52 +180,28 @@ func (p *RunnableProcessor) Process(ctx context.Context, records []opencdc.Recor
 	return outRecs
 }
 
-// process invokes the processor, taking the batch surface when the processor
-// implements it and otherwise falling back to Process per record, so every
-// existing processor runs unchanged. A whole-batch error — or a wrong-length
-// result from ProcessBatch, which violates the 1:1 index contract — rejects the
-// batch without committing it (invariant 3: nothing is dropped, nothing is
-// half-applied): one ErrorRecord per input record, so every record is nacked
-// and reprocessed under the existing error-recovery path.
-func (p *RunnableProcessor) process(ctx context.Context, records []opencdc.Record) []sdk.ProcessedRecord {
-	out, err := sdk.ProcessBatchOrProcess(ctx, p.proc, records)
-	if err == nil {
-		return out
-	}
-
-	// Reject the whole batch: surface the error on every input record.
-	out = make([]sdk.ProcessedRecord, len(records))
-	for i := range out {
-		out[i] = sdk.ErrorRecord{Error: err}
-	}
-	return out
-}
-
-// Stateless reports whether the processor's specification declares that it
-// keeps no state between calls, which makes its stage eligible for concurrent
-// execution (the single engine may run it concurrently and reorder which
-// instance handles which record). The declaration is an assertion the processor
-// author makes; a processor that declares Stateless but keeps state is a bug the
-// conformance kit catches. A processor that does not declare Stateless — or one
-// whose specification cannot be read — is treated as stateful and run serially.
-func (p *RunnableProcessor) Stateless() bool {
-	p.statelessOnce.Do(func() {
-		spec, err := p.proc.Specification()
-		if err != nil {
-			// The safe default: without a successful specification read the
-			// processor is treated as stateful.
-			p.stateless = false
-			return
-		}
-		p.stateless = spec.Stateless
-	})
-	return p.stateless
-}
-
 func (p *RunnableProcessor) Teardown(ctx context.Context) error {
 	err := p.proc.Teardown(ctx)
+	// Released only when Teardown returns: a Teardown abandoned by the engine
+	// (#3479) keeps the instance running, so a restart cannot run a second
+	// plugin beside it. If it does return late, the refusal ends here.
+	p.abandonedGen.CompareAndSwap(p.gen, 0)
 	p.running.Store(false)
 	return err
+}
+
+// MarkTeardownAbandoned records that the engine gave up waiting for this
+// processor's Teardown (panicguard.CodeProcessorTeardownTimeout). Until
+// Teardown returns, MakeRunnableProcessor, Update and Delete fail with
+// panicguard.CodeProcessorTeardownAbandoned instead of the plain
+// ErrProcessorRunning.
+func (p *RunnableProcessor) MarkTeardownAbandoned() {
+	// Stamped with the generation of the run this runnable belongs to (captured
+	// when it was built, before any Teardown of it started). If the instance
+	// was restarted since, runGen has moved and this mark is void: it must not
+	// taint the new run. If the generation still matches, it is the real
+	// abandon and stands.
+	p.abandonedGen.Store(p.gen)
 }
 
 // TeardownForReconfigure tears down the processor plugin WITHOUT clearing the

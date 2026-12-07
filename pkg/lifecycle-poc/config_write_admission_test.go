@@ -214,7 +214,7 @@ func TestConfigWrite_PipelineUpdateDLQ_StartRefusedInsideWindow(t *testing.T) {
 	is := is.New(t)
 	r := newConfigWriteRun(t)
 
-	dlq := pipeline.DLQ{Plugin: "builtin:log", WindowSize: 3, WindowNackThreshold: 1}
+	dlq := pipeline.DLQ{Plugin: "builtin:log", Settings: map[string]string{"payload": "true"}, WindowSize: 3, WindowNackThreshold: 1}
 	_, err := r.orch.Pipelines.UpdateDLQ(r.probe.ctx, r.pl.ID, dlq)
 	is.NoErr(err)
 
@@ -263,7 +263,7 @@ func TestConfigWrite_ConnectorUpdate_StartRefusedInsideWindow(t *testing.T) {
 	is := is.New(t)
 	r := newConfigWriteRun(t)
 	conn := apiConnector(r.pl.ID)
-	r.cons.EXPECT().Get(gomock.Any(), conn.ID).Return(conn, nil)
+	r.cons.EXPECT().Get(gomock.Any(), conn.ID).Return(conn, nil).MinTimes(1)
 	r.cons.EXPECT().Update(gomock.Any(), conn.ID, conn.Plugin, gomock.Any()).
 		DoAndReturn(func(_ context.Context, _ string, _ string, _ connector.Config) (*connector.Instance, error) {
 			r.probe.fire()
@@ -281,7 +281,7 @@ func TestConfigWrite_ConnectorDelete_StartRefusedInsideWindow(t *testing.T) {
 	is := is.New(t)
 	r := newConfigWriteRun(t)
 	conn := apiConnector(r.pl.ID)
-	r.cons.EXPECT().Get(gomock.Any(), conn.ID).Return(conn, nil)
+	r.cons.EXPECT().Get(gomock.Any(), conn.ID).Return(conn, nil).MinTimes(1)
 	r.cons.EXPECT().Delete(gomock.Any(), conn.ID, gomock.Any()).
 		DoAndReturn(func(context.Context, string, connector.PluginDispenserFetcher) error {
 			r.probe.fire()
@@ -318,7 +318,7 @@ func TestConfigWrite_ProcessorUpdate_StartRefusedInsideWindow(t *testing.T) {
 	is := is.New(t)
 	r := newConfigWriteRun(t)
 	proc := apiProcessor(r.pl.ID)
-	r.procs.EXPECT().Get(gomock.Any(), proc.ID).Return(proc, nil)
+	r.procs.EXPECT().Get(gomock.Any(), proc.ID).Return(proc, nil).MinTimes(1)
 	r.procs.EXPECT().Update(gomock.Any(), proc.ID, proc.Plugin, gomock.Any()).
 		DoAndReturn(func(context.Context, string, string, processor.Config) (*processor.Instance, error) {
 			r.probe.fire()
@@ -336,7 +336,7 @@ func TestConfigWrite_ProcessorDelete_StartRefusedInsideWindow(t *testing.T) {
 	is := is.New(t)
 	r := newConfigWriteRun(t)
 	proc := apiProcessor(r.pl.ID)
-	r.procs.EXPECT().Get(gomock.Any(), proc.ID).Return(proc, nil)
+	r.procs.EXPECT().Get(gomock.Any(), proc.ID).Return(proc, nil).MinTimes(1)
 	r.procs.EXPECT().Delete(gomock.Any(), proc.ID).
 		DoAndReturn(func(context.Context, string) error {
 			r.probe.fire()
@@ -363,7 +363,7 @@ func TestConfigWrite_ProcessorCreate_StartRefusedDuringRollback(t *testing.T) {
 			r.probe.fire()
 			return proc, nil
 		})
-	r.procs.EXPECT().Delete(gomock.Any(), proc.ID).
+	r.procs.EXPECT().Forget(gomock.Any(), proc.ID).
 		DoAndReturn(func(context.Context, string) error {
 			// the rollback of the create
 			r.probe.fire()
@@ -373,7 +373,7 @@ func TestConfigWrite_ProcessorCreate_StartRefusedDuringRollback(t *testing.T) {
 	_, err := r.orch.Processors.Create(r.probe.ctx, proc.Plugin, proc.Parent, processor.Config{}, "")
 	is.True(err != nil)
 
-	r.requireRefused(t, 3) // create, add (fails), rollback delete
+	r.requireRefused(t, 3) // create, add (fails), rollback forget
 	r.startAndStop(t)
 }
 

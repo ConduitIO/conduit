@@ -1,0 +1,10 @@
+{
+    "name": "os-orders",
+    "config": {
+        "connector.class": "io.aiven.kafka.connect.opensearch.OpenSearchSinkConnector",
+        "tasks.max": "1",
+        "topics": "orders",
+        "connection.url": "https://os.internal.example:9200",
+        "key.ignore": "true"
+    }
+}

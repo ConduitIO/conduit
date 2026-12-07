@@ -89,8 +89,8 @@ project and must pass the same conformance suite in CI.
   conformance kit. Community SDKs that pass the kit are listed as community-maintained.
 
 Java teams can also run existing Kafka Connect connector JARs (v0.23) and use the SMT compatibility
-pack (v0.22); the Java SDK (v0.25–v0.26) is the native path forward for Kafka Connect connector
-authors.
+pack (reduced in v0.22, completed in v0.23); the Java SDK (v0.25–v0.26) is the native path
+forward for Kafka Connect connector authors.
 
 **Two processor runtimes, one contract.** Processors run either in-process as WASM (sandboxed;
 suited to Go, Rust, TypeScript and untrusted logic) or out-of-process over gRPC (needed for Python
@@ -137,12 +137,11 @@ Catalog items are placed in the release train below, prefixed **Catalog**.
 
 ---
 
-## Shipped so far (v0.15 – v0.20)
+## Shipped so far (v0.15 – v0.21)
 
 The project restarted active maintenance in mid-2026. v0.15.0 through v0.19.0 shipped in July
-2026; the August and September trains were missed. v0.20.0 was released on 2026-10-12. v0.20.1 is a
-patch release cut from `release/v0.20.x`; items marked _v0.20.1_ are on that branch and are not
-released until it is tagged.
+2026; the August and September trains were missed. v0.20.0 was released on 2026-10-12 and
+v0.21.0 on 2026-10-26. Both lines have patch releases, summarised after the feature lists below.
 
 ### Revival
 
@@ -202,34 +201,71 @@ released until it is tagged.
 - [x] `conduit run --pipelines <dir>` — run a directory of pipeline configs (GitOps-friendly)
 - [x] Official container image (`ghcr.io/conduitio/conduit`); releases and images signed with
       keyless cosign, an SBOM per archive (v0.20) and a signed SBOM attestation per platform image
-      (_v0.20.1_)
+      (v0.20.1)
 - [x] Pipeline error recovery with retry/backoff (`pipelines.error-recovery.*`)
 - [x] Destination-side dead-letter queues; Confluent Schema Registry with Avro
 - [x] Chaos suite (SIGKILL mid-batch and mid-checkpoint) as a required CI check; Postgres CDC
       correctness properties under crash
 - [x] Partition-claims protocol RFC accepted (design; the protocol itself ships in v0.24)
+- [x] Built-in Postgres snapshot no longer skips rows keyed 0 or below, and a snapshot that
+      finished on an affected version logs a warning with the recovery steps
+      (`conduit-connector-postgres` v0.20.0, with backports in v0.18.1 and v0.14.7; #458)
 
-### v0.20.1 patch release (on `release/v0.20.x`, not yet tagged)
+### v0.20.x patch line
 
-- [x] _v0.20.1_ Built-in Postgres CDC no longer loses rows on restart: interleaved transactions,
+v0.20.1 to v0.20.6 were cut from `release/v0.20.x` between 2026-10-15 and 2026-10-26. Each tag has
+its own notes on the [releases page](https://github.com/ConduitIO/conduit/releases).
+
+- [x] **v0.20.1** Built-in Postgres CDC no longer loses rows on restart: interleaved transactions,
       `COPY` and multi-row inserts, and a replication slot confirmed past rows still in flight
       (built-in connector v0.14.3, `conduit-connector-postgres`#331). The first restart after the
       upgrade can re-deliver records once, and downgrading to v0.20.0 is not safe; the release notes
       say how
-- [x] _v0.20.1_ Lifecycle: a failed status write no longer orphans a live run, skips cleanup, or lets
-      one pipeline run twice. `Start` is refused while a config write is in progress. One failed
-      connector state write no longer fails every connector that shared its write
-- [x] _v0.20.1_ A source failing during stop no longer hangs shutdown
-- [x] _v0.20.1_ `"***"` in a settings update keeps the stored secret only when nothing else in the
-      update changes
-- [x] _v0.20.1_ Built-in S3 connector v0.9.4: `aws.endpoint` and `aws.pathStyle` for MinIO and other
-      S3-compatible stores
-- [x] _v0.20.1_ Maintained Avro codec in the schema path, with a decode limit
-      (`schema.avro.max-elements`); the built-in connectors move off the archived library in v0.21
-- [x] _v0.20.1_ arch-v2 refuses destinations with `sdk.batch.size` above 1, which could stall, and
-      fails the run on a connector state-write error
-- Known issue carried into v0.21: secrets passed as `${VAR}` are stored in plaintext in Conduit's
-  database (#2988). The fix is below.
+- [x] **v0.20.1** Lifecycle: a failed status write no longer orphans a live run, skips cleanup, or
+      lets one pipeline run twice. `Start` is refused while a config write is in progress. A source
+      failing during stop no longer hangs shutdown
+- [x] **v0.20.1** Maintained Avro codec in the schema path, with a decode limit
+      (`schema.avro.max-elements`); built-in S3 connector v0.9.4 adds `aws.endpoint` and
+      `aws.pathStyle` for MinIO and other S3-compatible stores
+- [x] **v0.20.2** `avro.encode` no longer writes records with another schema's encoder when
+      pipelines in one process share type names (`conduit-commons`#305, #308)
+- [x] **v0.20.3 – v0.20.4** `split` no longer panics on nested fields (#3155), SIGTERM exits
+      promptly with SDK destination batching (#3122), and `Source.Read` honours its context (#2980)
+- [x] **v0.20.5** Records are no longer changed silently: copies of a record no longer share
+      nested data (`conduit-commons`#336), Avro decoding keeps map keys, Avro encoding no longer
+      rewrites its input (`conduit-commons`#342), and a self-referencing Avro schema no longer
+      hangs the pipeline
+- [x] **v0.20.6** Backport of the v0.21.0 security hardening (see v0.21 below). Read its release
+      notice before upgrading to it
+
+### v0.21
+
+Released 2026-10-26. v0.21.0 is a security release that also carries the first part of the Kafka
+Connect migration work. Its [release notes](docs/releases/v0.21.0.md) list the breaking changes;
+most of the security fixes change a default. v0.21.1 was tagged but never built; v0.21.2 replaces
+it and fixes pipelines using the default DLQ being refused at start.
+
+- [x] **Security hardening** (v0.21.0): the API binds to localhost and needs a token off loopback;
+      `${VAR}`, file, JavaScript and outbound-HTTP access is allowlisted; the log connector is
+      metadata-only; record values no longer appear in logs or errors; Kafka refuses SASL without
+      TLS; Postgres refuses a replaced replication slot (`postgres.source.slot_replaced`)
+- [x] **`conduit migrate kafka-connect`** (#3074 and the `kcmigrate` series): compatibility report
+      for every run, `--json`, an MCP `kc_migrate` tool (#3195). Rules cover Debezium Postgres,
+      the S3 sink and MirrorMaker 2; the other connector classes are reported as unsupported until
+      their rules land (v0.23)
+- [x] **Certified connectors** for the `migrate` targets (#3202): Postgres CDC with Debezium
+      parity, MySQL CDC (beta), Elasticsearch, Kafka and the S3 sink, against acceptance suite v2
+- [x] **Protocol v3** and lossless structured values: int64, uint64, bytes and decimal cross the
+      plugin boundary exactly (#3191)
+- [x] **Protobuf decode** for Confluent Schema Registry (`protobuf.decode`, #3179)
+- [x] **Secrets at rest**: `${VAR}` references are stored, not values, and resolved at provision
+      time (#3180)
+- [x] Processor input isolation, which keeps DLQ records faithful (#3190). The batch API and the
+      `stateless` declaration are designed (#3178); wiring them is #3184, still open
+- [x] **Engine**: arch-v2 destination-write batching and read-ahead (#3201, #3210), the benchi
+      regression gate (#3187), and the guarantees page and life-of-a-record guide (#3194)
+- [x] Per-connector record and error counters (#3185), docker-compose quickstart and `deploy/`
+      examples (#3056), public connector tiers and license scorecard (#3186)
 
 ---
 
@@ -239,81 +275,63 @@ Each release has a theme. Items are listed in the release they target; anything 
 to the next release rather than holding the train.
 
 **How a release ships.** A release is cut from a release branch when its bar is met, not on a date.
-For v0.21 the bar is: a certified connector for every output `conduit migrate kafka-connect` emits,
-and two green nightlies on the release branch. A lane that misses the bar drops to the next release;
-the release does not wait for it.
+A lane that misses the bar drops to the next release; the release does not wait for it.
 
-### v0.21 — Migrate from Kafka Connect, part 1
+### v0.21 — Migrate from Kafka Connect, part 1 (released 2026-10-26)
 
-One complete story: every connector that `conduit migrate kafka-connect` emits is certified in this
-release, and a migrated Postgres pipeline resumes from its Debezium offsets without a re-snapshot.
-**Only Postgres resumes from imported offsets in v0.21. Migrations of the other connectors still
-re-snapshot;** offset import for them is v0.22.
+v0.21.0 shipped on 2026-10-26, followed by v0.21.1 (never built) and v0.21.2 (2026-10-27). It
+delivered the certified connectors and the compatibility report. It did not deliver the full
+`migrate` story as planned: rules exist for Debezium Postgres, the S3 sink and MirrorMaker 2 only,
+there is no offset import, and Debezium-compatible Postgres output did not ship. Everything that
+did not ship moved to a later release and is marked _moved from v0.21_ there; live-eval numbers are
+under [Later](#later) and the design-partner call is under [How to contribute](#how-to-contribute).
+**No migrated pipeline resumes from imported offsets yet; every migration re-snapshots until
+v0.23.**
+
+The v0.21 bar was a certified connector for every output `conduit migrate kafka-connect` emits,
+and two green nightlies on the release branch.
 
 #### Migrate
 
-- [ ] `conduit migrate kafka-connect` v1: reads Kafka Connect worker and connector configs and
-      emits Conduit pipeline config plus a compatibility report. Never silently drops config it
-      can't translate. Covers Debezium Postgres and MySQL, JDBC source and sink, S3 sink, Elasticsearch and
-      OpenSearch sink, and Kafka→Kafka (MirrorMaker-style)
-- [ ] `conduit kc lint` — lint Kafka Connect configs, including KIP-1188 override risks
-- [ ] `conduit kc diff` — diff connector-config versions and check schema compatibility against the
-      registry. Both `kc` commands are useful without switching runtimes
-- [ ] **Postgres CDC, Debezium parity** (connector v0.15.0), certified
-- [ ] **Debezium offset import for Postgres**, so a migrated Postgres pipeline resumes without a
-      re-snapshot. v0.21 ships the fresh-slot strategy only: Conduit creates its own replication
-      slot at the imported position. Reusing the Debezium slot is v0.22
-- [ ] **Debezium-compatible output mode for Postgres**: envelope, topic naming, key schema, Schema
-      Registry subject strategy, tombstones, decimal and time encodings — with a harness that diffs
-      Conduit's output against real Debezium on the same database
-- [ ] **MySQL CDC beta**, certified from the labs `mysql` connector
-- [ ] **JDBC sink family** certified from the labs SQL connectors, with the Postgres and MySQL
-      destinations; **JDBC source** mapped onto the existing Postgres and MySQL connectors
-      (snapshot plus polling) and certified on that path. Anything that cannot be mapped is
-      reported as approximated, and that is blocking
-- [ ] **Elasticsearch** certified from labs, with OpenSearch
-- [ ] **Kafka→Kafka** with header, partition and topic preservation, plus a Redpanda profile
-- [ ] **S3 sink** format and partitioning parity with the Kafka Connect S3 sink, and the AWS default
-      credential chain (`conduit-connector-s3`#1021, #1022)
-- [ ] Migration harness: runs real Kafka Connect configs through `migrate` and diffs the output
+- [x] `conduit migrate kafka-connect` v1, first slice: reads Kafka Connect worker and connector
+      configs and emits Conduit pipeline config plus a compatibility report. Never silently drops
+      config it can't translate. Rules for Debezium Postgres, S3 sink and MirrorMaker 2
+      (#3074, #3078, #3188, #3181, #3118). The remaining classes are in v0.23
+- [x] **Postgres CDC, Debezium parity** (connector v0.15.0), certified (#3202)
+- [x] Groundwork for Debezium-compatible Postgres output: the diff harness and real Debezium
+      goldens (#3075) and `debezium.encode` (#3183). The output mode itself moved to v0.23
+- [x] **MySQL CDC beta**, certified from the labs `mysql` connector (#3202)
+- [x] **Elasticsearch** certified from labs (#3202). OpenSearch is not certified yet
+- [x] **Kafka→Kafka**, first part: the connector is certified (#3202) and MirrorMaker 2 configs
+      translate (#3118). Partition, header and timestamp preservation moved to v0.23
+- [x] **S3 sink** format and partitioning parity with the Kafka Connect S3 sink, and the AWS
+      default credential chain (`conduit-connector-s3`#1021, #1022; design #3083). `migrate` still
+      blocks S3 sink migrations on `kc.output_shape_differs`
+- [x] Migration harness: corpus, report contract and CI job (#3071, #3072)
 
 #### Connector platform
 
-- [ ] SDK schema-extraction speedup (`conduit-connector-sdk`#391)
-- [ ] Acceptance suite v2, the basis for "Conduit Certified": pipelined writes, slow acks, mixed
-      batches, crash and replay, and a throughput smoke test
-- [ ] Go 1.26 toolchain moves across the connector fleet, and the archived Avro library is removed
-      from every connector
-      ([design](docs/design-documents/20260823-avro-codec-archived-decoder-advisories.md))
-- [ ] Connector observability: source lag, CDC slot lag, and runbooks
-- [ ] A connector scaffold (`conduit connector new`) that passes acceptance v2
+- [x] SDK schema-extraction speedup (`conduit-connector-sdk`#391)
+- [x] Acceptance suite v2, the basis for "Conduit Certified" (design #3036; the certifications in
+      #3202 run against it)
 
 #### Engine
 
-- [ ] arch-v2 grows into the single engine (design #2971, under revision). The default flip and
-      deletion of the v1 engine are v0.22
-- [ ] Groundwork: a simulated-connector test kit, `make bench-engine`, and a per-PR benchmark comment
-- [ ] Adaptive batching by default. No throughput claim without a committed benchi run
-- [ ] Destination ack reader
-- [ ] Bounded retries (#2997) and bounded stop (#2990)
-- [ ] Stall reasons in `inspect`
-- [ ] Processor batch API, and a `stateless` declaration for processors
-- [ ] The guarantees page and the life-of-a-record guide
+- [x] arch-v2 grows into the single engine: staged design and ADR (#2971), destination-write
+      batching and read-ahead (#3201, #3210). The gate evidence and the deprecation
+      announcement are v0.23, the flip is v0.24, and the deletion of the v1 engine is v0.25
+- [x] Groundwork: a simulated-connector test kit, `make bench-engine`, and a per-PR benchmark comment
+- [x] The guarantees page and the life-of-a-record guide (#3194)
 
 #### Formats and security
 
-- [ ] Protobuf decode for Confluent Schema Registry, PB-1 to PB-6
-      ([design](docs/design-documents/20260823-protobuf-schema-support.md))
-- [ ] Secrets passed as `${VAR}` are no longer stored in plaintext (#2988); existing databases get a
-      migration or a re-provision path
+- [x] Protobuf decode for Confluent Schema Registry, PB-1 to PB-6 (#3176, #3179;
+      [design](docs/design-documents/20260823-protobuf-schema-support.md))
+- [x] Secrets passed as `${VAR}` are no longer stored in plaintext (#2988, #3180)
 
 #### Languages
 
-- [ ] Before the Python GAs: one merged Python distribution with `conduit.connector` and
-      `conduit.client` namespaces
-- [ ] Python connector SDK GA, with `conduit connector new --lang python`
-- [ ] Python embedded client GA
-- [ ] SDK parity: spec and conformance groundwork (#2948)
+- [x] SDK parity: spec and conformance groundwork (#2948)
 
 #### Catalog
 
@@ -321,100 +339,234 @@ re-snapshot;** offset import for them is v0.22.
 - [x] Labs connector CI runs on the default branch
 - [x] Archive the empty labs `conduit-processor-textgen` stub
 - [x] Retire the labs `redpanda` connector in favour of the `kafka` connector (its Redpanda profile
-      is in the Kafka→Kafka item above)
-- [ ] List every labs connector that passes the acceptance suite in the registry as Community tier
-      with license metadata (from 6 listed connectors to roughly 30)
-- [ ] Quality tiers (Certified / Verified / Adapter / Community) and a public parity scorecard
-      seeded from the inventory
-- [ ] Consolidate embeddings on `ai.embed`: deprecate the built-in OpenAI and Cohere embedding
-      processors (#2957; removed in v0.23)
-- [ ] Fold `enhanced-generator` and the labs `textgen` test-data intent into the built-in
-      `generator` connector (#2959)
-
-#### AI
-
-- [ ] `conduit generate`: processor-aware generation (#2937)
-- [ ] `conduit generate`: fix the intent-judge false positives (#2943)
-- [ ] Live-eval numbers published from the weekly eval, reported as medians with the model and run
-      ID. In-sample numbers are not a claim
+      is in the v0.23 Kafka→Kafka item)
+- [x] Quality tiers (Certified / Verified / Adapter / Community) and a public parity scorecard
+      seeded from the inventory (#3186)
 
 #### Operations and contributors
 
-- [ ] Registry web UI with search, verified badges and download stats (built; deployment pending)
-- [ ] docker-compose quickstart, and `deploy/` examples: docker-compose, systemd, ECS task
-      definition, Nomad job spec (examples, not supported products)
-- [ ] Coverage floor and benchmark-regression gates in CI
-- [ ] An engine section in `CONTRIBUTING.md`
-- [ ] Reliability follow-ups: standalone WASM processor timeout and CPU-loop containment (#2998,
-      #3001), serialized config writes (#2992), bounded status writes on badger (#2964), and
-      `Source.Read` honouring its context (#2949)
-- [ ] Looking for three teams migrating off Kafka Connect to work with us as design partners — open
-      a [discussion](https://github.com/ConduitIO/conduit/discussions)
+- [x] docker-compose quickstart, and `deploy/` examples: docker-compose, systemd, ECS task
+      definition, Nomad job spec (examples, not supported products) (#3056)
+- [x] Coverage floor and benchmark-regression gates in CI — coverage ratchet (`.github/workflows/coverage.yml`) and
+      the benchi regression gate (`.github/workflows/bench-engine.yml`: >10% throughput regression beyond the A/A
+      floor fails the build). Both are live and blocking; see the Process-maturity table in `CLAUDE.md` for what is
+      and is not yet a required context
+- [x] An engine section in `CONTRIBUTING.md` (#3031)
+- [x] Reliability follow-ups, done: `Source.Read` honouring its context (#2949, #2980) and bounded
+      status writes on badger (#2964). The rest moved to v0.23
 
-### v0.22 — Migrate from Kafka Connect, part 2: zero-downtime, on one engine
+### v0.22 — Correct data on the default path (released 2026-11-25)
 
-- [ ] **Default engine flip and v1 engine deletion**: the single engine from v0.21 becomes the
-      default, and the v1 engine is removed after the flip, against a gate fixed in advance
-- [ ] Offset import for the other `migrate` outputs (MySQL and the rest), from Debezium offsets and
-      `connect-offsets`, so they resume without a re-snapshot as Postgres does from v0.21
-- [ ] Postgres offset import by reusing the Debezium replication slot (v0.21 ships the fresh-slot
-      strategy only)
-- [ ] **Debezium-compatible output mode for MySQL**, using the Postgres diff harness from v0.21
-      against real Debezium on the same database
-- [ ] SMT compatibility pack: processor equivalents for the ~12 most-used Kafka Connect SMTs,
-      mapped automatically by `migrate` — including the five missing today (Flatten,
-      ExtractChangedRecordState, EventRouter, PartitionRouting, TimezoneConverter) and typed values
-      for `field.set`
-- [ ] NATS JetStream source and destination (certified from labs `nats-jetstream`)
-- [ ] **Catalog:** Bento/Redpanda Connect adapter (preview) — a new build with ack propagation and
-      resumable positions; the 2022 prototype acknowledges before the write is durable and is a
-      reference only. Hosts inputs and outputs, not Bloblang
-- [ ] Apache Iceberg destination beta — a new Go-native build (the labs Java connector is a behavior
-      reference only): upserts, compaction-friendly writes, REST/Glue/Nessie catalogs — operational
-      database to lakehouse in real time, no Kafka required
-- [ ] Helm chart: Deployment/StatefulSet, pipeline configs via ConfigMap or git-sync,
-      ServiceMonitor — static pipeline-to-instance assignment before the operator exists
-- [ ] Secrets: Vault, AWS and GCP KMS, Kubernetes secrets
-- [ ] Source-side dead-letter queue
-- [ ] OpenTelemetry metrics and prebuilt Grafana dashboards, with metrics covering what Kafka
-      Connect operators alert on: lag, task and pipeline status, error rate
-- [ ] JSON Schema support in the Schema Registry integration
-- [ ] **Catalog:** GCS and Azure Blob with Parquet, as object-storage family members alongside S3
+v0.22 ships on the monthly train with what is ready instead of waiting for the whole Kafka Connect
+part 2 list (decided 2026-11-08; scope set 2026-11-10). It carries the data-integrity and
+Avro-correctness work that the Debezium-shaped output and a migrated pipeline both depend on. The
+rest of part 2 moved to v0.23 and is marked _moved from v0.22_ there. Performance work is arch-v2
+only.
+
+Status: v0.22.0 shipped on 2026-11-25. The line has two patch releases: v0.22.1 (2026-12-05), which makes
+the state store commit durably before Conduit acknowledges a record upstream (#3485), and v0.22.2
+(2026-12-06), which stops `deploy` deleting its pipelines on restart and fixes the connector update and
+unchanged-file deploy paths (#3604 to #3606). Items that were not finished moved to v0.23 and are marked
+there.
+
+- [x] _Moved from v0.21._ Adaptive source batching by default; design #3293, implemented in #3309
+      (merged 2026-11-03, ships in v0.22). No throughput claim without a committed benchi run
+- Engine correctness on `main` since v0.21.2: source acks are released in order and on stop, and
+  destination writes are capped by size (#3294–#3301, #3307). These ship in v0.22
+- [x] **Processor SDK v0.10.0** (#3352): the built-in processors re-encode schema-attached records
+      with the carried schema; `sdk.schema.encode.*.strategy` is opt-in
+- [x] `avro.encode` can register the record's own schema instead of one inferred from values
+      (`schema.strategy: fromRecord`, #3340)
+- [x] **Avro values survive the encode path**: decimals that do not fit their schema are refused,
+      not rounded (`conduit-commons`#363), and record data stays out of schema and metadata error
+      messages (`conduit-commons`#365, #366), shipped in `conduit-commons` v0.13.1 and bumped in
+      #3375
+- [x] **Postgres Avro schemas match the table**: nullable columns are `["null", T]`, and
+      `json`/`jsonb` keep their exact text with Debezium's `io.debezium.data.Json` name
+      (`conduit-connector-postgres` v0.21.0 and v0.21.1, built in; #3348, #3351)
+- [x] **File destination survives a crash**: no torn last line after a kill, and acknowledged
+      records survive an operating-system crash or a power loss (`conduit-connector-file` v0.13.0,
+      built in; #3348)
+- [x] arch-v2 owns destination batching: the pipeline's value, then the connector's declared
+      default (design #3322; #3335, #3339)
+- [x] `conduit migrate kafka-connect` translates a Debezium Postgres `table.include.list` exactly
+      (#3353)
+- [x] Go toolchain 1.26.11 (#3347)
+- [x] **Kafka Connect SMT compatibility pack, processors only** (design #3342): the translator
+      framework (B3, #3346), the Kafka Connect oracle (B11, #3349), typed values and an explicit
+      `from` copy mode for `field.set` (#3343), `flatten` (#3344) and `field.hoist` (#3345). The
+      `migrate` translators (B4/B5) moved to v0.23
+- [x] **Debezium-compatible output mode for Postgres: groundwork only in v0.22.** The diff harness
+      and goldens (#3075) and `debezium.encode` (#3183) are the groundwork; the mode itself ships
+      in v0.23
 
 ### v0.23 — Drop-in
 
-- [ ] Kafka Connect REST API compatibility: `/connectors` create, config, status, pause, resume,
-      restart — so Strimzi `KafkaConnector` resources, Kafka Connect Terraform providers and Kafka UI
-      keep working
-- [ ] **Active/passive HA on Kubernetes**: lease, failover, resume from checkpoint, chaos-tested
-- [ ] Kafka Connect connector JAR host (preview): an opt-in JVM sidecar over the plugin protocol,
-      never inside the engine, built on the existing Kafka Connect wrapper. Meanwhile it is the path
-      to Debezium-grade CDC for SQL Server, Oracle, Db2 and HANA, whose current connectors are
-      trigger-based
+Moved from v0.22 (not in v0.22.0). v0.22 has shipped, so this is the v0.23 scope: an item that
+will not make v0.23 moves on to v0.24 in the same way. The release notes are collected in
+`docs/releases/v0.23.0.md`.
+
+- [ ] _Moved from v0.22._ `conduit migrate kafka-connect` rules for Debezium MySQL, JDBC source and
+      sink, and Elasticsearch and OpenSearch sink. Until they land the command reports these
+      classes as unsupported and blocking. Debezium MySQL has landed: every key is classified, and a
+      migration carries the blocking `kc.output_shape_differs` note until the MySQL Debezium output
+      mode ships. JDBC source has landed for PostgreSQL and MySQL URLs (any other database is
+      refused): every key is classified, and a migration carries the blocking
+      `kc.output_shape_differs` note. The JDBC sink has landed (PostgreSQL and MySQL destinations):
+      every key is classified, and four outcomes that would silently change stored rows
+      (`delete.enabled` absent, false or true, `pk.mode` none or absent, and
+      `insert.mode=upsert`, which carries the fail-closed interim for
+      `conduit-connector-postgres#386`) are blocking notes that `--accept-gaps` alone does not
+      accept; each needs `--accept-gap-code`. The Elasticsearch sink has landed (the Confluent class;
+      the OpenSearch class stays unsupported): every key is classified, and two outcomes that would
+      silently change stored documents (`write.method` insert or absent, and document ids that
+      differ) are blocking notes that `--accept-gaps` alone does not accept; each needs
+      `--accept-gap-code`. OpenSearch sink remains
+- [x] _Moved from v0.22._ **Kafka→Kafka through `migrate`**: preserve partition, headers and
+      timestamp (#3593). Per-partition ordering depends on the partition being kept. The Redpanda
+      profile is covered only by the Kafka connector's own CI (Redpanda v25.1.5), not by `migrate`
+      tests
+- [x] _Moved from v0.22._ `conduit kc lint` — lint Kafka Connect configs, including KIP-1188
+      override risks
+- [x] _Moved from v0.22._ `conduit kc diff` — diff connector-config versions and check schema
+      compatibility against the registry. Both `kc` commands are useful without switching runtimes
+- [ ] _Moved from v0.22._ **Debezium offset import for Postgres**, so a migrated Postgres pipeline
+      resumes without a re-snapshot: the CLI surface and the fresh-slot strategy (design in
+      `docs/design-documents/20261012-migrate-debezium-postgres-offset-import.md`; automated reset
+      and rollback #3044)
+- [ ] _Moved from v0.22._ Destination ack reader, bounded retries (#2997) and bounded stop
+      (#2990), and stall reasons in `inspect`
+- [ ] _Moved from v0.22._ Connector observability beyond the v0.21 counters: source lag, CDC slot
+      lag, and runbooks
+- [x] _Moved from v0.22._ Reliability follow-ups: standalone WASM processor timeout and CPU-loop
+      containment (#2998, #3001) and serialized config writes (#2992)
+- [ ] _Moved from v0.22._ Consolidate embeddings on `ai.embed`: deprecate the built-in OpenAI and
+      Cohere embedding processors (#2957; warned in v0.24, removed in v0.25), and fold
+      `enhanced-generator` and the labs `textgen` test-data intent into the built-in `generator`
+      connector (#2959)
+- [ ] _Moved from v0.22._ `conduit generate`: processor-aware generation (#2937) and the
+      intent-judge false positives (#2943)
+- [ ] _Moved from v0.22._ Processor batch API and a `stateless` declaration for processors
+      (design #3178, wiring #3184), ahead of the gate measurement below
+- [ ] _Moved from v0.22._ Go 1.26 toolchain across the connector fleet, and the archived Avro
+      library removed from every connector
+      ([design](docs/design-documents/20260823-avro-codec-archived-decoder-advisories.md))
+- [x] _Moved from v0.22._ A connector scaffold (`conduit connector new`) that passes acceptance v2
+- [ ] _Moved from v0.22._ One merged Python distribution with `conduit.connector` and
+      `conduit.client` namespaces, published to PyPI as a pre-release early in the cycle. The
+      v0.21 `--lang python` scaffold depends on it, so scaffolded Python projects do not install
+      until it is published
+- [ ] _Moved from v0.22._ Registry web UI deployed, with search, verified badges and download stats
+      (built in v0.21)
+- [ ] _Moved from v0.22._ Postgres offset import by reusing the Debezium replication slot, after the
+      fresh-slot strategy
+- [ ] _Moved from v0.22._ Offset import for the other `migrate` outputs (MySQL and the rest), from
+      Debezium offsets and `connect-offsets`, so they resume without a re-snapshot as Postgres does
+- [ ] _Moved from v0.22._ **Debezium-compatible output mode for Postgres**: register
+      `debezium.encode` (#3183) as a built-in and let the Postgres and Kafka connectors carry its
+      output, verified with the diff harness against real Debezium goldens (#3075). The v0.22
+      groundwork is in; the MySQL mode below builds on this one
+- [x] _Moved from v0.22._ **`migrate` translators for the SMT pack (B4/B5)** (#3575): `Filter` with the
+      `TopicNameMatches` and `HasHeaderKey` predicates, `RegexRouter`, `ReplaceField` (`exclude` and
+      `renames`), `ExtractNewRecordState`, `ExtractField$Value`, `InsertField$Value`, `ValueToKey` and
+      `HoistField$Value`. Each is diffed against a Kafka Connect oracle run and translated only on the
+      classes whose behavior is verified (the Debezium Postgres source, the Kafka sink and the Kafka mirror
+      source). A chain `migrate` cannot reproduce exactly is blocking (`kc.smt_unsupported`,
+      `kc.smt_class_unverified`, `kc.smt_debezium_output`, `kc.smt_converter_default`) and each entry needs
+      its own `--accept-gap-code`. `Flatten` and `RecordIsTombstone` stay refused. A record a migrated
+      chain fails (`smt.record_rejected` and the other engine-fatal codes) halts the pipeline under the
+      default DLQ instead of replaying in `Recovering`
+- [ ] _Moved from v0.22._ **Rest of the Kafka Connect SMT pack**: Cast, TimestampConverter,
+      TimezoneConverter, ExtractChangedRecordState, EventRouter, PartitionRouting,
+      DropHeaders/InsertHeader/HeaderFrom, ReplaceField include, and the schema-carrying sides
+      (type-preserving schema derivation). Until then `migrate` reports these as blocking
+- [ ] _Moved from v0.22._ **Debezium-compatible output mode for MySQL**, using the Postgres diff
+      harness from v0.21 (#3075) against real Debezium on the same database. The Connect model and
+      JsonConverter port it builds on are `debezium.encode` (#3183), not the superseded PR #3076;
+      #3384 tracks the two gaps left in it
+- [ ] **Announce and warn: the classic (v1) engine is deprecated.** Decided by DeVaris on #3499:
+      announce in v0.23, flip the default in v0.24, delete v1 in v0.25, remove the
+      `--preview.pipeline-arch-v2` flag in v0.26 (plan:
+      [20261203-archv2-default-flip-plan](docs/design-documents/20261203-archv2-default-flip-plan.md)).
+      This release ships the announcement in the release notes, a coded startup warning whenever
+      the classic engine runs (defaulted or selected), and the docs and `llms.txt` update. The flip
+      and the deletion moved to v0.24 and v0.25. The throughput criterion of the
+      [graduation gate](docs/architecture-decision-records/20261006-archv2-graduation-gate.md) is
+      **met**: on a dedicated `c7i.metal-24xl` with CPU steal at zero, arch-v2's median is +97.4%
+      at 1x1 against an A/A floor of 2.2% and +42.6% at 2x2 against 1.6%, with four A/A control
+      sessions reproducing both arms to within a percent
+      (`benchi/archv2-gate/results/20261127-metal-c7i24xl/`). The parity work the flip needs
+      lands here where it can: the N-source DLQ gaps #3500 and #3501, the DLQ `sdk.batch.*`
+      refusal, processor `workers`, #3235, and the cross-engine resume test
+- [ ] **arch-v2 gate evidence, the rest of it**: the cross-engine harness landed in #2956 and the
+      gate run is done (above). The
+      superlinear fan-out cost the ADR's decision 2 blocks on is fixed: `BenchmarkEngineFanOut`
+      per-record cost is now sub-proportional to destination count (1.0x / 2.04x / 2.59x at 1, 2
+      and 4 destinations, against 1.0x / 5.2x / 8.9x in the ADR), so a 2x2 session measures the
+      engine rather than the clone defect. What remains: a scheduled cross-engine run, so a
+      regression is caught between releases
+      instead of at the next flip attempt; migration-shaped benchmarks beside the 1x1 and 2x2
+      shapes, so the Kafka Connect and Debezium parity work is measured on the pipelines people
+      actually migrate; and confirm-or-kill for the stop-and-wait diagnosis behind #2978,
+      including a sign-off on `docs/design-documents/20261009-staged-batch-engine.md`, which still
+      asks for one. The #2978 staged batch engine and #3184 ProcessBatch are the performance
+      substrate and land here.
+- [x] _Moved from v0.22._ **Protocol v2 deprecation:** warn on protocol v2 negotiation, announced in
+      the v0.21 notes; protocol v2 is removed no earlier than v0.24
+- [ ] _Moved from v0.22._ NATS JetStream source and destination (certified from labs
+      `nats-jetstream`)
+- [ ] _Moved from v0.22._ **Catalog:** Bento/Redpanda Connect adapter (preview) — a new build with
+      ack propagation and resumable positions; the 2022 prototype acknowledges before the write is
+      durable and is a reference only. Hosts inputs and outputs, not Bloblang
+- [ ] _Moved from v0.22._ Apache Iceberg destination beta — a new Go-native build (the labs Java
+      connector is a behavior reference only): upserts, compaction-friendly writes, REST/Glue/Nessie
+      catalogs — operational database to lakehouse in real time, no Kafka required
+- [ ] _Moved from v0.22._ Secrets: Vault, AWS and GCP KMS, Kubernetes secrets (PR #3128 secretref is
+      the first slice)
+- [ ] _Moved from v0.22._ Source-side dead-letter queue
+- [ ] _Moved from v0.22._ JSON Schema support in the Schema Registry integration
+- [ ] _Moved from v0.22._ **Catalog:** GCS and Azure Blob with Parquet, as object-storage family
+      members alongside S3
+
+- [x] Kafka Connect REST API compatibility: `/connectors` create, config, status, pause, resume,
+      restart (#3558, #3567), so the Kafka Connect Terraform provider and Kafka UI can use Conduit.
+      Strimzi `KafkaConnector` resources are not supported yet. The default `delete-mode` is `refuse`:
+      Terraform and Strimzi cannot send the header that deletes a connector that has run, so use
+      `soft` for them (`docs/operations/kafka-connect-rest-api.md`)
+- [ ] Design doc: active/passive HA on Kubernetes, approved so the v0.24 build starts from it.
+      Clustering stays in the scheduling layer, not the engine
+- [ ] Design doc: Kafka Connect connector JAR host, approved so the v0.24 build starts from it.
+      Depends on the protocol versioning discussion and on moving the Kafka Connect wrapper to
+      protocol v3 (#3512)
 - [ ] **Catalog:** certify Snowflake, ClickHouse and Redis from labs; the `mysql-snowflake` and
       `kafka-clickhouse` templates ship with their certified paths
 - [ ] **Catalog:** BigQuery destination (new build) with the warehouse family
 - [ ] **Catalog:** DuckDB / MotherDuck destination with the warehouse family: upsert and delete by
       source key, schema evolution. Ships as a standalone gRPC connector so the DuckDB CGO driver
       never enters the engine binary. A Postgres CDC → DuckDB/MotherDuck template is part of its
-      definition of done. (The v0.22 Parquet object-storage and Iceberg outputs are already
+      definition of done. (The v0.23 Parquet object-storage and Iceberg outputs are already
       directly queryable by DuckDB.)
 - [ ] **Catalog:** Bento/Redpanda Connect adapter GA
-- [ ] **Catalog:** built-in OpenAI and Cohere embedding processors removed; use `ai.embed`
+- [ ] _Moved from v0.21._ **Catalog:** list every labs connector that passes the acceptance suite
+      in the registry as Community tier with license metadata (from the nine listed today to
+      roughly 30)
 - [ ] MySQL CDC GA
 - [ ] Rust SDK (preview): gRPC connectors and WASM processors on the existing processor ABI, with
       `conduit connector new --lang rust`
 - [ ] ADR: WASM connector/component host choice (supersedes ADR 20260722 in part).
       WIT/component-model processors depend on it
 - [ ] TypeScript embedded client
+- [ ] _Moved from v0.21._ Python connector SDK GA, with `conduit connector new --lang python`
+      (scaffold: #3182), on the merged distribution above
+- [ ] _Moved from v0.21._ Python embedded client GA
 - [ ] Kafka Queues (share groups) source mode
 - [ ] OpenLineage events
 - [ ] Published, reproducible [benchi](https://github.com/ConduitIO/benchi) results vs Kafka Connect
 - [ ] Profiling as a CI gate
 - [ ] **Catalog:** HTTP/webhooks on the HTTP family core — a rebuilt source whose response waits for
       the ack, plus a destination
-- [ ] Open connector-protocol spec and acceptance suite (v2, from v0.21) published as a certification
-      ("Conduit Certified")
+- [ ] Open connector-protocol spec and acceptance suite (v2, from v0.21) published as a
+      certification ("Conduit Certified")
 
 ### v0.24 — Production at scale
 
@@ -436,6 +588,15 @@ re-snapshot;** offset import for them is v0.22.
       source/destination pair
 - [ ] Community publishing to the registry (GitHub Action + signing) and private registries
 - [ ] **Partition-claims protocol** shipped in the connector protocol
+- [ ] **Protocol v2 removed**, no earlier than this release (announce v0.21 → warn v0.23 → remove
+      v0.24). **Blocked on** moving the Python connector SDK and the Kafka Connect wrapper to
+      protocol v3 (#3512). Neither has a v3 release: the Python SDK (`v0.1.0.dev1` and `main`) offers
+      only protocol 2, and the wrapper (`v0.4.3`) speaks protocol v1. Removing v2 in v0.24 would break
+      every Python connector, and removing v1 would break the Kafka Connect migration path, until they
+      move. Also still on v2 or older: pgvector `v0.1.1`, the connector template, and the nine
+      community connectors in the registry index. Protocol v1 was first announced with the v0.23
+      warning, so it is removed no earlier than v0.25. Whether to hold v0.24 for these is DeVaris's
+      decision.
 - [ ] **Replay and backfill as first-class verbs**: `conduit pipeline replay --from <position>`,
       snapshot re-runs, offset inspection and reset in CLI and UI
 - [ ] `conduit connector generate --from-openapi <spec>` — connector scaffolding from API specs
@@ -443,8 +604,31 @@ re-snapshot;** offset import for them is v0.22.
       `conduit-processor-sdk-python` is archived
 - [ ] Processor protocol spec (protobuf + WIT) published beside the connector protocol spec
 - [ ] SDK conformance suite and public parity matrix
-- [ ] Not before this release: Node.js client, Qdrant destination (a new build; the repository
-      is empty)
+- [ ] **Catalog:** the built-in OpenAI and Cohere embedding processors warn on use (deprecated
+      v0.23, removed no earlier than v0.25); use `ai.embed`
+- [ ] Not before this release: Qdrant destination (a new build; the repository is empty)
+- [ ] _Moved from v0.23._ **Default engine flip**: arch-v2 becomes the default, with a hidden
+      classic fallback for one release; `--preview.pipeline-arch-v2` is accepted, ignored and
+      warns. Needs the rest of the
+      [graduation gate](docs/architecture-decision-records/20261006-archv2-graduation-gate.md)
+      (recovery parity with v1, the chaos bar, Tier 1 sign-off, the remaining criteria of
+      [20260704](docs/architecture-decision-records/20260704-pipeline-architecture-v2.md)) and the
+      ADR that settles the bar (plan step 0). **This is also the precondition for every comparison
+      against Kafka Connect**: until it ships the default engine is v1, which runs at roughly half
+      arch-v2's 1x1 rate, so any "Conduit at shipped defaults" claim measured before the flip
+      measures v1 and would have to be withdrawn
+- [ ] _Moved from v0.23._ Helm chart: Deployment/StatefulSet, pipeline configs via ConfigMap or
+      git-sync, ServiceMonitor — static pipeline-to-instance assignment before the operator exists.
+      Once it passes its tests, the chart can publish its own versioned releases independently of
+      the Conduit release train
+- [ ] _Moved from v0.23._ **Active/passive HA on Kubernetes**: lease, failover, resume from
+      checkpoint, chaos-tested
+- [ ] _Moved from v0.23._ Kafka Connect connector JAR host (preview): an opt-in JVM sidecar over the
+      plugin protocol, never inside the engine, built on the existing Kafka Connect wrapper.
+      Meanwhile it is the path to Debezium-grade CDC for SQL Server, Oracle, Db2 and HANA, whose
+      current connectors are trigger-based
+- [ ] _Moved from v0.23._ OpenTelemetry metrics and prebuilt Grafana dashboards, with metrics
+      covering what Kafka Connect operators alert on: lag, task and pipeline status, error rate
 
 ### v0.25 — State foundations
 
@@ -457,6 +641,8 @@ re-snapshot;** offset import for them is v0.22.
 - [ ] Stream-table joins: lookup/enrichment tables kept current from CDC or a topic
 - [ ] Kill-mid-write chaos tests for every state feature
 - [ ] Clear documentation of what the state layer is and isn't
+- [ ] _Moved from v0.23._ **v1 engine deletion**: `pkg/lifecycle`, the classic fallback and their
+      tests are deleted, two minors after the v0.23 announcement
 - [ ] Arrow columnar record spike, gated on the cross-engine benchmark harness
 - [ ] Java and C# embedded clients (generated gRPC bindings)
 - [ ] Kafka consumer-group parallelism right after partition claims ship (full scheduler-driven
@@ -468,6 +654,13 @@ re-snapshot;** offset import for them is v0.22.
 - [ ] **Catalog:** log-based SQL Server CDC begins (v0.25 or later)
 - [ ] Java SDK begins, informed by the labs Java SDK proof of concept: gRPC connectors and gRPC
       processors, including the state API (completes in v0.26)
+- [ ] TypeScript connectors over gRPC, with `conduit connector new --lang ts` (full tier — pulled
+      forward from v0.26 so full-tier TS and enterprise-tier Java land in the same release)
+- [ ] TypeScript processor SDK, with the processor state API (full tier)
+- [ ] Rust embedded client over the gRPC control API (full tier; the TypeScript client ships in
+      v0.23)
+- [ ] **Catalog:** built-in OpenAI and Cohere embedding processors removed (deprecated v0.23,
+      warned v0.24); use `ai.embed`
 
 ### v0.26 — Curate
 
@@ -478,9 +671,10 @@ re-snapshot;** offset import for them is v0.22.
 - [ ] Curated Iceberg output with OpenLineage
 - [ ] **Catalog:** Databricks/Delta Lake
 - [ ] Templates such as "unify customers from Postgres, Salesforce and events"
-- [ ] TypeScript connectors over gRPC, with `conduit connector new --lang ts`
 - [ ] Pipelines-as-code builders in Python and TypeScript
 - [ ] One-call local mode for non-Go embedded clients
+- [ ] `--preview.pipeline-arch-v2` removed, with its CLI and MCP mirrors (ignored and warning since
+      the v0.24 flip)
 - [ ] Java SDK complete (connectors, processors, state API), with `conduit connector new --lang java`
 
 ### v0.27 — Windows and aggregations
@@ -490,7 +684,7 @@ re-snapshot;** offset import for them is v0.22.
 - [ ] Processing time first; event time with **bounded lateness only** — late records go to the
       DLQ or a late-data output per policy, never silently dropped
 - [ ] Aggregates: count, sum, min, max, avg, distinct (HLL), top-K, last
-- [ ] Emit on window close, with optional early updates
+- [ ] Emit on window close
 - [ ] Published benchmark vs Kafka Streams for equivalent jobs
 - [ ] C# SDK (gRPC connectors and processors, state API), scoped with early adopters
 
@@ -547,6 +741,8 @@ Kept on the list, not scheduled in a release yet:
   until there is demand
 - Evaluate a DuckDB source and DuckLake support, on demand
 - Production reference architectures beyond the streaming SQL partners
+- Live-eval numbers from a weekly eval, reported as medians with the model and run ID (in-sample
+  numbers are not a claim). Scheduled once the weekly eval runs in public
 
 ## Documentation (parallel track)
 
@@ -572,7 +768,7 @@ Conduit's historical UI was Ember-based and later de-emphasized. The built-in UI
 scratch and ships embedded in the engine (v0.18): it observes and operates pipelines on the same API
 the CLI and MCP server use, and config-as-code stays the source of truth. We keep the built-in UI
 minimal. Later UI surfaces: replay and offset management alongside the v0.24 replay verbs,
-schema-drift visibility (v0.24), the registry web UI (v0.21), and the fleet console (v0.30+).
+schema-drift visibility (v0.24), the registry web UI (v0.23), and the fleet console (v0.30+).
 Deeper org-scale console features are the commercial product.
 
 ---
@@ -609,6 +805,8 @@ Commercial features may become open source over time; the reverse never happens.
   distributed
 - Contribute a pipeline template — the gallery is community-driven
 - Join the conversation in [GitHub Discussions](https://github.com/ConduitIO/conduit/discussions)
+- Migrating off Kafka Connect? We are looking for three teams to work with us as design partners —
+  open a [discussion](https://github.com/ConduitIO/conduit/discussions)
 - Everything here is open for discussion; open an issue against this roadmap
 
 **North-star metrics we hold ourselves to:** time-to-first-pipeline < 5 minutes ·

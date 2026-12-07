@@ -17,6 +17,7 @@ package standalone
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -26,13 +27,16 @@ import (
 	"github.com/conduitio/conduit-processor-sdk/pprocutils"
 	processorv1 "github.com/conduitio/conduit-processor-sdk/proto/processor/v1"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/plugin"
 	"github.com/conduitio/conduit/pkg/plugin/processor/egress"
+	"github.com/conduitio/conduit/pkg/processor/panicguard"
 	"github.com/stealthrocket/wazergo"
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/api"
 	"github.com/tetratelabs/wazero/sys"
+	"google.golang.org/grpc/codes"
 )
 
 const (
@@ -46,6 +50,25 @@ const (
 	conduitProcessorIDKey = "CONDUIT_PROCESSOR_ID"
 	conduitLogLevelKey    = "CONDUIT_LOG_LEVEL"
 )
+
+const (
+	// ConfigKeyProcessTimeout is the host-reserved processor setting that sets the
+	// time limit of one Process call, as a Go duration (for example "30s"). Like
+	// the sdk.egress.* keys it is read host-side and never reaches the guest.
+	ConfigKeyProcessTimeout = "sdk.process.timeout"
+
+	// DefaultProcessTimeout is the Process time limit when ConfigKeyProcessTimeout
+	// is not set. It is deliberately long: its job is to turn a guest that will
+	// never answer into a coded error and a degraded pipeline, not to police a
+	// slow one. A guest that calls out over the network (embeddings, lookups) can
+	// legitimately spend minutes on a large batch, and an operator whose guest is
+	// slower than this raises the setting.
+	DefaultProcessTimeout = 5 * time.Minute
+)
+
+// CodeInvalidProcessTimeout is returned when sdk.process.timeout is not a
+// positive Go duration.
+var CodeInvalidProcessTimeout = conduiterr.Register("processor.invalid_process_timeout", codes.InvalidArgument)
 
 // Bounds on the lifecycle commands that have no natural caller deadline. They
 // are variables only so tests can shrink them; nothing outside tests writes them.
@@ -84,6 +107,20 @@ type wasmProcessor struct {
 
 	id     string
 	logger log.CtxLogger
+
+	// structuredValuesV2 is the guest's declared capability (Specify.Response
+	// structured_values_v2). It is read once, from the same Specify response the
+	// registry caches at load time, and decides which record shape Process sends
+	// and receives: opencdc.v2 for true, opencdc.v1 for false. It is written
+	// during specification() (the registry load path, before the processor is
+	// handed to a pipeline) and read during Process, so it is never mutated
+	// while records flow.
+	structuredValuesV2 bool
+
+	// processTimeout bounds one Process call. It is DefaultProcessTimeout unless
+	// Configure read ConfigKeyProcessTimeout, and is written only during Configure
+	// (before records flow).
+	processTimeout time.Duration
 
 	// module is the WASM module that implements the processor
 	module api.Module
@@ -184,6 +221,15 @@ func newWASMProcessor(
 	}
 	ctx = wazergo.WithModuleInstance(ctx, ins)
 
+	// The guest runs under its OWN cancellable context, detached from the
+	// caller's: cancelling the context that created the processor (a pipeline
+	// stopping) must not abort the guest mid-command, because a graceful
+	// shutdown still has to deliver Teardown. Only closeModule and a Process
+	// timeout cancel it, to stop a guest that will not exit. The runtime is built
+	// with WithCloseOnContextDone, so cancelling it closes the module even if the
+	// guest is spinning on the CPU, see kill and wasmengine.New.
+	runCtx, cancelRun := context.WithCancel(context.WithoutCancel(ctx))
+
 	logger.Debug(ctx).Msg("instantiating processor module")
 	mod, err := runtime.InstantiateModule(
 		ctx,
@@ -202,13 +248,24 @@ func newWASMProcessor(
 			WithSysWalltime().
 			// enable time.Now to include correct monotonic time
 			WithSysNanotime().
-			// enable time.Sleep to sleep for the correct amount of time
-			WithSysNanosleep().
+			// enable time.Sleep to sleep for the correct amount of time, but wake
+			// up when the guest is killed: a guest sleeping in a host call is not
+			// running guest code, so close-on-context-done cannot reach it until
+			// the call returns (#3001).
+			WithNanosleep(func(ns int64) {
+				t := time.NewTimer(time.Duration(ns))
+				defer t.Stop()
+				select {
+				case <-t.C:
+				case <-runCtx.Done():
+				}
+			}).
 
 			// don't start right away
 			WithStartFunctions(),
 	)
 	if err != nil {
+		cancelRun()
 		return nil, fmt.Errorf("failed to instantiate processor module: %w", err)
 	}
 
@@ -221,18 +278,9 @@ func newWASMProcessor(
 		abandoned:        abandoned,
 		closed:           closed,
 		moduleStopped:    moduleStopped,
+		processTimeout:   DefaultProcessTimeout,
+		cancelRun:        cancelRun,
 	}
-
-	// The guest runs under its OWN cancellable context, detached from the
-	// caller's: cancelling the context that created the processor (a pipeline
-	// stopping) must not abort the guest mid-command, because a graceful
-	// shutdown still has to deliver Teardown. Only closeModule cancels it, to
-	// stop a guest that will not exit. Where the runtime is built with
-	// WithCloseOnContextDone (install-time validation) cancelling it closes the
-	// module even if the guest is spinning on the CPU; on the live runtime it
-	// does not, see kill and wasmengine.New.
-	runCtx, cancelRun := context.WithCancel(context.WithoutCancel(ctx))
-	p.cancelRun = cancelRun
 
 	// Needs to run in a goroutine because the WASM module is blocking as long
 	// as the "main" function is running
@@ -288,13 +336,39 @@ func (p *wasmProcessor) specification(ctx context.Context) (sdk.Specification, e
 
 	switch specResp := resp.Response.(type) {
 	case *processorv1.CommandResponse_Specify:
-		return p.protoconv.specification(specResp.Specify)
+		// Record the guest's capability before returning the spec. The flag is
+		// additive and defaults to false, so an old guest — whose SDK predates
+		// structured_values_v2 — yields false here and keeps getting v1 records.
+		p.structuredValuesV2 = specResp.Specify.GetStructuredValuesV2()
+		spec, err := p.protoconv.specification(specResp.Specify)
+		if err != nil {
+			return sdk.Specification{}, err
+		}
+		return spec, nil
 	default:
 		return sdk.Specification{}, fmt.Errorf("unexpected response type: %T", resp)
 	}
 }
 
 func (p *wasmProcessor) Configure(ctx context.Context, config config.Config) error {
+	// ConfigKeyProcessTimeout is the host's, not the guest's: read it here and do
+	// not forward it, so a guest that validates its parameters strictly does not
+	// reject it as unknown (same contract as the sdk.egress.* keys).
+	if raw, ok := config[ConfigKeyProcessTimeout]; ok {
+		d, err := parseProcessTimeout(raw)
+		if err != nil {
+			return err
+		}
+		p.processTimeout = d
+		guestConfig := make(map[string]string, len(config)-1)
+		for k, v := range config {
+			if k != ConfigKeyProcessTimeout {
+				guestConfig[k] = v
+			}
+		}
+		config = guestConfig
+	}
+
 	req := &processorv1.CommandRequest{
 		Request: &processorv1.CommandRequest_Configure{
 			Configure: &processorv1.Configure_Request{
@@ -337,7 +411,17 @@ func (p *wasmProcessor) Open(ctx context.Context) error {
 }
 
 func (p *wasmProcessor) Process(ctx context.Context, records []opencdc.Record) []sdk.ProcessedRecord {
-	protoRecords, err := p.protoconv.records(records)
+	// Pick the wire shape from the guest's declared capability and use the same
+	// shape end to end. A capable guest gets opencdc.v2 (lossless); an old guest
+	// keeps opencdc.v1, where a wide integer is refused here, before the command
+	// is sent — it is never rounded and never sent as a v2 record.
+	procReq := &processorv1.Process_Request{}
+	var err error
+	if p.structuredValuesV2 {
+		procReq.RecordsV2, err = p.protoconv.recordsV2(records)
+	} else {
+		procReq.Records, err = p.protoconv.records(records)
+	}
 	if err != nil {
 		p.logger.Err(ctx, err).Msg("failed to convert records to proto")
 		return []sdk.ProcessedRecord{sdk.ErrorRecord{Error: err}}
@@ -345,14 +429,29 @@ func (p *wasmProcessor) Process(ctx context.Context, records []opencdc.Record) [
 
 	req := &processorv1.CommandRequest{
 		Request: &processorv1.CommandRequest_Process{
-			Process: &processorv1.Process_Request{
-				Records: protoRecords,
-			},
+			Process: procReq,
 		},
 	}
 
-	resp, err := p.executeCommand(ctx, req)
+	// Invariant 3: a guest that never answers must not stall the node for as long
+	// as the caller's context lives. The call gets its own deadline, and what
+	// happens when it passes is decided in processTimedOut.
+	pctx := ctx
+	// guard: wasm-process-timeout-bounds-call tests=^TestWASMProcessor_Process_Timeout_Spin$
+	if p.processTimeout > 0 {
+		var cancel context.CancelFunc
+		pctx, cancel = context.WithTimeout(ctx, p.processTimeout)
+		defer cancel()
+	}
+
+	resp, err := p.executeCommand(pctx, req)
 	if err != nil {
+		// Only our own deadline is a timeout. The caller's context ending (the
+		// pipeline stopping) is not the guest's fault and keeps its plain error.
+		// guard: wasm-process-timeout-is-coded tests=^TestWASMProcessor_Process_Timeout_Spin$
+		if ctx.Err() == nil && cerrors.Is(pctx.Err(), context.DeadlineExceeded) {
+			return p.processTimedOut(ctx, len(records), err)
+		}
 		return []sdk.ProcessedRecord{sdk.ErrorRecord{Error: err}}
 	}
 
@@ -368,6 +467,68 @@ func (p *wasmProcessor) Process(ctx context.Context, records []opencdc.Record) [
 		err := fmt.Errorf("unexpected response type: %T", resp)
 		return []sdk.ProcessedRecord{sdk.ErrorRecord{Error: err}}
 	}
+}
+
+// processTimedOut handles a Process call that did not finish within
+// processTimeout. cause is the error executeCommand returned.
+//
+// The guest is in an unknown state: it may be half way through a batch, and its
+// late answer must never be paired with a later request. So the processor is
+// abandoned (every later command fails fast) and the guest is terminated: the
+// runtime is built with close-on-context-done, so cancelling the guest's context
+// stops it even in a CPU loop and releases its goroutine and core (#3001).
+//
+// Invariant 1/3: every record of the call is nacked with [panicguard.
+// CodeProcessorTimeout], one error record each, so the DLQ policy decides and
+// nothing is acked or dropped. The node boundary treats that code like a
+// recovered panic and degrades the pipeline instead of calling this processor
+// again (panicguard.Unusable).
+func (p *wasmProcessor) processTimedOut(ctx context.Context, n int, cause error) []sdk.ProcessedRecord {
+	p.abandon()
+	guestStopped := true
+	fate := "the guest was terminated"
+	// guard: wasm-process-timeout-kills-guest tests=^TestWASMProcessor_Process_Timeout_Spin$
+	if !p.kill(moduleKillWait) {
+		guestStopped = false
+		fate = "the guest could not be confirmed stopped (it is blocked in a host call)"
+	}
+
+	p.logger.Error(ctx).
+		Str("code", panicguard.CodeProcessorTimeout.Reason()).
+		Dur("timeout", p.processTimeout).
+		Int("records", n).
+		Bool("guest_stopped", guestStopped).
+		Msg("processor did not finish Process in time, guest terminated")
+
+	ce := conduiterr.Wrap(panicguard.CodeProcessorTimeout, fmt.Sprintf(
+		"standalone processor %q did not finish Process within %v (%d record(s)); %s",
+		p.id, p.processTimeout, n, fate), cause)
+	ce.ConfigPath = "/settings/" + ConfigKeyProcessTimeout
+	ce.Suggestion = "the guest hung or is slower than the limit. If it is only slow, raise " +
+		ConfigKeyProcessTimeout + " in the processor settings; otherwise fix the hang. The records were " +
+		"nacked, and the pipeline stops because the processor is not called again after a timeout. " +
+		"See docs/operations/processor-timeout.md"
+
+	out := make([]sdk.ProcessedRecord, n)
+	for i := range out {
+		out[i] = sdk.ErrorRecord{Error: ce}
+	}
+	return out
+}
+
+// parseProcessTimeout parses ConfigKeyProcessTimeout. There is no way to turn
+// the limit off: a processor that may hang forever is the bug this setting
+// closes, so a zero or negative value is refused rather than read as "no limit".
+func parseProcessTimeout(raw string) (time.Duration, error) {
+	d, err := time.ParseDuration(strings.TrimSpace(raw))
+	if err != nil || d <= 0 {
+		ce := conduiterr.New(CodeInvalidProcessTimeout, fmt.Sprintf(
+			"invalid %s: %q is not a positive duration", ConfigKeyProcessTimeout, raw))
+		ce.ConfigPath = "/settings/" + ConfigKeyProcessTimeout
+		ce.Suggestion = `use a Go duration greater than zero, for example "30s" or "10m"`
+		return 0, ce
+	}
+	return d, nil
 }
 
 func (p *wasmProcessor) Teardown(ctx context.Context) error {
@@ -454,16 +615,15 @@ func (p *wasmProcessor) closeModule(ctx context.Context) error {
 
 // kill stops the guest and reports whether the module stopped within wait.
 //
-// It first cancels the context the guest's _start runs under. On a runtime
-// built with close-on-done (the install-time runtime; see wasmengine.New) wazero
-// then closes the module from inside the guest's own call, which stops even a
-// guest spinning in pure computation and does not race with its host calls.
-// The live record-path runtime is built WITHOUT it (it costs throughput), so
-// there the cancel does nothing, and after moduleKillGrace we fall back to
-// Module.CloseWithExitCode from this goroutine. That fallback is best effort: it
-// does not stop a CPU-bound guest (the goroutine and the core stay busy until
-// the process exits) and it can race with a guest host call in flight. It is
-// what the pre-existing ctx.Done kill did.
+// It first cancels the context the guest's _start runs under. Every runtime
+// Conduit builds has close-on-done (see wasmengine.New), so wazero then closes
+// the module from inside the guest's own call, which stops even a guest spinning
+// in pure computation and does not race with its host calls. A guest sleeping
+// in time.Sleep is woken by the same cancel (see the nanosleep in
+// newWASMProcessor). After moduleKillGrace we fall back to
+// Module.CloseWithExitCode from this goroutine, which only matters for a runtime
+// built without close-on-done (a test seam): it is best effort, does not stop a
+// CPU-bound guest and can race with a guest host call in flight.
 //
 // A guest blocked in a host call that ignores the context (a sleep) is only
 // seen to stop when that call returns, so false means "not confirmed dead",

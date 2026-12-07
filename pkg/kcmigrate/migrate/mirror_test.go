@@ -88,7 +88,7 @@ func TestMirror_DestinationServersLayers(t *testing.T) {
 // MirrorMaker's consumer merges source.cluster.* < consumer.* < source.consumer.*.
 func TestMirror_SourceConsumerLayers(t *testing.T) {
 	is := is.New(t)
-	res := mmRun(t, "", "source.cluster.sasl.mechanism=PLAIN\nconsumer.sasl.mechanism=SCRAM-SHA-256\nsource.consumer.sasl.mechanism=SCRAM-SHA-512\n")
+	res := mmRun(t, "", "source.cluster.security.protocol=SASL_SSL\nsource.cluster.sasl.mechanism=PLAIN\nconsumer.sasl.mechanism=SCRAM-SHA-256\nsource.consumer.sasl.mechanism=SCRAM-SHA-512\n")
 	p := file(res, "pipelines/mm.yaml")
 	is.True(strings.Contains(p, "saslMechanism: SCRAM-SHA-512"))
 	e := entryFor(mmConnector(res), "source.cluster.sasl.mechanism")
@@ -358,4 +358,35 @@ func TestMirror_CheckpointNoPipeline(t *testing.T) {
 		is.True(!strings.Contains(string(f.Content), "CPCANARY"))
 	}
 	is.True(auxRun(t, true, cfg).OK) // accepted gaps
+}
+
+// Addresses #3648. MirrorConnectorConfig.sourceConsumerConfig keeps only the
+// client keys of MirrorClientConfig.CLIENT_CONFIG_DEF from source.cluster.*
+// (Apache Kafka 3.7.0 to 4.2.0, confirmed against 4.1.0 jars): a
+// source.cluster.auto.offset.reset or isolation.level never reaches the
+// consumer, whose auto.offset.reset stays earliest. Translating
+// source.cluster.auto.offset.reset=latest to readFromBeginning=false would
+// skip the backlog MirrorMaker reads, so the key must change nothing.
+func TestMirror_SourceClusterNonClientKeysAreIgnored(t *testing.T) {
+	is := is.New(t)
+	for _, extra := range []string{
+		"source.cluster.auto.offset.reset=latest\n",
+		"source.cluster.auto.offset.reset=none\n",
+		"source.cluster.isolation.level=read_committed\n",
+		"source.cluster.interceptor.classes=com.example.Drop\n",
+	} {
+		res := mmRun(t, "", extra)
+		is.Equal(settings(t, res, "pipelines/mm.yaml", "source")["readFromBeginning"], "true") // MirrorMaker's effective earliest
+		key := strings.SplitN(extra, "=", 2)[0]
+		e := entryFor(mmConnector(res), key)
+		is.True(!e.Blocking)
+		is.True(strings.Contains(e.Reason, "MirrorMaker ignores this key"))
+	}
+	// consumer. and source.consumer. do reach the consumer.
+	res := mmRun(t, "", "consumer.auto.offset.reset=latest\n")
+	is.Equal(settings(t, res, "pipelines/mm.yaml", "source")["readFromBeginning"], "false")
+	res = mmRun(t, "", "consumer.interceptor.classes=com.example.Drop\n")
+	is.True(entryFor(mmConnector(res), "consumer.interceptor.classes").Blocking)
+	res = mmRun(t, "", "source.consumer.isolation.level=read_committed\n")
+	is.True(entryFor(mmConnector(res), "source.consumer.isolation.level").Blocking)
 }

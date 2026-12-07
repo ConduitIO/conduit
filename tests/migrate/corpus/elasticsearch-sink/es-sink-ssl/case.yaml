@@ -1,0 +1,24 @@
+schemaVersion: 1
+id: es-sink-ssl
+family: elasticsearch-sink
+description: >-
+  Elasticsearch sink over https with elastic.security.protocol=SSL and a trust store. The trust store has no counterpart (the destination takes a certificate fingerprint), so it blocks; the SSL protocol with an https URL does not.
+provenance:
+  source: synthetic
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {kafka-connect-elasticsearch: "16.0.0", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  entries:
+    - {key: elastic.security.protocol, status: approximated, blocking: false}
+    - {key: elastic.https.ssl.truststore.location, status: unsupported, blocking: true}
+    - {key: connection.url, status: translated}
+covers:
+  - class: io.confluent.connect.elasticsearch.ElasticsearchSinkConnector
+    keys: [connection.url, elastic.security.protocol, elastic.https.ssl.truststore.location]
+emits:
+  - {plugin: builtin:kafka, role: source}
+  - {plugin: elasticsearch, role: destination}
+run: {tier: offline}

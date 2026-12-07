@@ -160,8 +160,21 @@ Our Docker images are hosted on GitHub's Container Registry. To run the latest
 Conduit version, you should run the following command:
 
 ```sh
-docker run -p 8080:8080 conduit.docker.scarf.sh/conduitio/conduit:latest
+docker run \
+  -e CONDUIT_API_TOKEN="$(openssl rand -hex 32)" \
+  -p 127.0.0.1:8080:8080 \
+  conduit.docker.scarf.sh/conduitio/conduit:latest
 ```
+
+The API listens on all interfaces inside the container, so Conduit requires an
+API token there (`CONDUIT_API_TOKEN`, or `CONDUIT_API_TOKEN_FILE` for a mounted
+secret) and refuses to start without one. Publish the port on `127.0.0.1` as
+above; `-p 8080:8080` publishes it on every host interface. Because the bind is
+not loopback, the Host header check is off in the container and only the token
+stops DNS rebinding; the token is sent in plaintext without TLS, so put a
+TLS-terminating proxy in front for anything beyond your own machine. The image runs as
+the non-root user `conduit` (uid 10001). See
+[API hardening](docs/operations/api-hardening.md).
 
 ### Docker Compose quickstart
 
@@ -172,13 +185,16 @@ a named volume, a readiness health check and a graceful stop period:
 ```sh
 git clone https://github.com/ConduitIO/conduit.git
 cd conduit/deploy/docker-compose
+export CONDUIT_API_TOKEN="$(openssl rand -hex 32)"
 docker compose up -d --wait
 docker compose exec conduit tail -n 3 /data/records.ndjson
 docker compose down            # add -v to delete the state volume
 ```
 
-The API and UI are on <http://localhost:8080>, published on loopback only because the
-API is unauthenticated. Swap `pipelines/quickstart.yaml` for your own pipeline to go
+The API and UI are on <http://localhost:8080>, published on loopback only and requires
+`Authorization: Bearer $CONDUIT_API_TOKEN`. The container binds `0.0.0.0`, so the
+Host check is off and only that token stops DNS rebinding; it is plaintext without TLS. Swap
+`pipelines/quickstart.yaml` for your own pipeline to go
 further. CI runs this stack end to end (`deploy-quickstart`).
 
 [`deploy/`](deploy) also has systemd, ECS and Nomad examples. They are examples, not
@@ -248,6 +264,31 @@ This parsing configuration is provided thanks to our own CLI
 library [ecdysis](https://github.com/conduitio/ecdysis), which builds on top
 of [Cobra](https://github.com/spf13/cobra) and
 uses [Viper](https://github.com/spf13/viper) under the hood.
+
+## Shutdown
+
+On SIGTERM or SIGINT Conduit drains in-flight records, checkpoints, closes the
+HTTP and gRPC APIs and exits. One budget bounds all of it: `shutdown.timeout`
+(flag `--shutdown.timeout`, env `CONDUIT_SHUTDOWN_TIMEOUT`, key `shutdown.timeout`
+in `conduit.yaml`), a duration, default `30s`. The clock starts at the signal and
+every step shares it. On the arch-v2 engine, pipelines still running after five
+sixths of the budget are stopped forcefully, and the process exits 1 with
+`lifecycle_v2.shutdown_forced` if that was needed (see
+[the runbook](docs/operations/shutdown-forced.md)). A value below 1s (zero,
+negative, or a bare number in `conduit.yaml`, which is read as nanoseconds) is
+refused at startup with `common.invalid_argument` and config path
+`shutdown.timeout`; there is no upper cap, because a forced stop only redelivers
+unacknowledged records on the next start.
+
+```yaml
+shutdown:
+  timeout: 90s
+```
+
+Set the supervisor's stop timeout a few seconds above it: Kubernetes
+`terminationGracePeriodSeconds` (the default is also 30 s, so raise it whenever
+you raise `shutdown.timeout`), Docker Compose `stop_grace_period`, systemd
+`TimeoutStopSec`, ECS `stopTimeout`, Nomad `kill_timeout`.
 
 ## Storage
 
@@ -347,6 +388,26 @@ the rules, error codes and runbook, and run
 `conduit doctor --check connectors.ambient_credentials` to see the effective
 policy.
 
+## Settings and the host
+
+Connector and processor settings can come from the API, so they get no ambient access to the
+machine Conduit runs on. Four things are closed until the operator opens them in `conduit.yaml`, by
+flag, or by `CONDUIT_*` environment, and never through a pipeline or API field:
+
+- `${VAR}` expands only for names in [`env.allow`](docs/operations/env-allowlist.md).
+- `webhook.http`, `ollama.request`, `openai.*` and `cohere.*` refuse private, loopback, link-local and
+  metadata addresses unless the exact destination is in
+  [`processors.egress.builtin-allow`](docs/operations/outbound-http-egress.md).
+- The `file` connector and `custom.javascript` (`script.path`, `require()`) are confined to
+  [`connectors.file.allowed-dirs` and `processors.javascript.allowed-dirs`](docs/operations/file-access.md).
+- Built-in connectors never connect to a cloud metadata endpoint, and the operator can confine every
+  target with [`connectors.egress.allow`](docs/operations/connector-egress.md). Writers of the API are
+  trusted to choose the other targets (a database, a Kafka cluster, an S3 endpoint).
+- The log connector, and so the default dead-letter queue, does not write record keys or payloads
+  unless `payload: true`.
+
+Every refusal is a coded error that names the key to change.
+
 ## Processors
 
 A processor is a component that operates on a single record that flows through a
@@ -423,6 +484,17 @@ for the full threat model and the two-tier resolution semantics.
 
 Conduit exposes a gRPC API and an HTTP API.
 
+By default both APIs listen on `127.0.0.1` only. Binding either to a non-loopback
+address (for example `:8080`) requires an API token: set `api.token-file`
+(`CONDUIT_API_TOKEN_FILE`) or `CONDUIT_API_TOKEN`, otherwise Conduit refuses to
+start. When a token is set, HTTP, gRPC (including reflection), `/metrics` and
+the inspector WebSocket require `Authorization: Bearer <token>`, on loopback too.
+The CLI reads the same token from `--api.token-file`, `CONDUIT_API_TOKEN_FILE`
+or `CONDUIT_API_TOKEN`. Browser requests from another origin, requests with a
+non-JSON body and requests with an unexpected `Host` are refused. See
+[API hardening](docs/operations/api-hardening.md) for the full list and the
+runbook for each refusal.
+
 The gRPC API is by default running on port 8084. You can define a custom address
 using the CLI flag `-api.grpc.address`. To learn more about the gRPC API please have
 a look at
@@ -448,6 +520,15 @@ Embedding requires Go 1.26 or newer.
 
 ```sh
 go get github.com/conduitio/conduit
+```
+
+Until [dop251/goja#816](https://github.com/dop251/goja/pull/816) is merged and released, add this
+to your own `go.mod`. A `replace` in Conduit's `go.mod` does not apply to programs that import it,
+and without the patch a script that stores a `Map` or `Set` inside itself crashes the process
+(see the [runbook](docs/operations/js-processor-output.md)):
+
+```text
+replace github.com/dop251/goja => github.com/ConduitIO/goja v0.0.0-20261020160110-aed438ab3fe6
 ```
 
 ```go

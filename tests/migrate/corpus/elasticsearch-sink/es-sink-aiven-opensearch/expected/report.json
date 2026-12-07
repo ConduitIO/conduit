@@ -1,0 +1,87 @@
+{
+  "reportVersion": 1,
+  "generator": {
+    "conduit": "<VERSION>",
+    "rules": []
+  },
+  "summary": {
+    "connectors": 1,
+    "keys": 5,
+    "translated": 0,
+    "approximated": 0,
+    "unsupported": 5,
+    "blocking": 5
+  },
+  "connectors": [
+    {
+      "name": "os-orders",
+      "class": "io.aiven.kafka.connect.opensearch.OpenSearchSinkConnector",
+      "role": "unknown",
+      "entries": [
+        {
+          "key": "connector.class",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/connector.class"
+          },
+          "code": "kc.connector_class_unsupported",
+          "reason": "The connector class io.aiven.kafka.connect.opensearch.OpenSearchSinkConnector has no Conduit mapping in this version.",
+          "fix": "Keep this connector on Kafka Connect. `conduit migrate kafka-connect --help` lists the classes this version migrates.",
+          "blocking": true
+        },
+        {
+          "key": "tasks.max",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/tasks.max"
+          },
+          "code": "kc.connector_class_unsupported",
+          "reason": "The connector class io.aiven.kafka.connect.opensearch.OpenSearchSinkConnector has no Conduit mapping in this version.",
+          "fix": "Keep this connector on Kafka Connect. `conduit migrate kafka-connect --help` lists the classes this version migrates.",
+          "blocking": true
+        },
+        {
+          "key": "topics",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/topics"
+          },
+          "code": "kc.connector_class_unsupported",
+          "reason": "The connector class io.aiven.kafka.connect.opensearch.OpenSearchSinkConnector has no Conduit mapping in this version.",
+          "fix": "Keep this connector on Kafka Connect. `conduit migrate kafka-connect --help` lists the classes this version migrates.",
+          "blocking": true
+        },
+        {
+          "key": "connection.url",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/connection.url"
+          },
+          "code": "kc.connector_class_unsupported",
+          "reason": "The connector class io.aiven.kafka.connect.opensearch.OpenSearchSinkConnector has no Conduit mapping in this version.",
+          "fix": "Keep this connector on Kafka Connect. `conduit migrate kafka-connect --help` lists the classes this version migrates.",
+          "blocking": true
+        },
+        {
+          "key": "key.ignore",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/key.ignore"
+          },
+          "code": "kc.connector_class_unsupported",
+          "reason": "The connector class io.aiven.kafka.connect.opensearch.OpenSearchSinkConnector has no Conduit mapping in this version.",
+          "fix": "Keep this connector on Kafka Connect. `conduit migrate kafka-connect --help` lists the classes this version migrates.",
+          "blocking": true
+        }
+      ],
+      "notes": [],
+      "transforms": []
+    }
+  ],
+  "acceptedGaps": []
+}

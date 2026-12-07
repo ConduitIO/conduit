@@ -1,0 +1,27 @@
+schemaVersion: 1
+id: dbz-pg-smt-fieldnames-hostile-refused
+family: debezium-postgres
+description: >-
+  InsertField static.field, HoistField field and ValueToKey fields whose names hold a backtick, a quote, template delimiters with an action and a dollar sign. Only names of letters, digits and underscores are translated, so each is refused with its own reason and the chain is refused as a whole; no name is written into a setting or a condition.
+provenance:
+  source: synthetic
+  ref: written for the SMT translators B5 (design 20261110-kafka-connect-smt-pack.md, drift check A-7)
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {debezium: "3.7.0.Final", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  notes: [kc.output_shape_differs]
+  entries:
+    - {key: transforms, status: unsupported, blocking: true, code: kc.smt_unsupported}
+    - {key: transforms.ins.static.field, status: unsupported, blocking: true, code: kc.smt_unsupported}
+    - {key: transforms.hoist.field, status: unsupported, blocking: true, code: kc.smt_unsupported}
+    - {key: transforms.key.fields, status: unsupported, blocking: true, code: kc.smt_unsupported}
+covers:
+  - class: io.debezium.connector.postgresql.PostgresConnector
+    keys: [database.hostname, table.include.list, topic.prefix]
+emits:
+  - {plugin: builtin:postgres, role: source}
+  - {plugin: builtin:kafka, role: destination}
+run: {tier: offline}

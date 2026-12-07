@@ -804,11 +804,23 @@ message Diff {
     // code is a stable, dotted identifier for this kind of change, e.g.
     // "provisioning.connector.update".
     string code = 6;
+    // drops_position is true when applying this change deletes a source
+    // connector's stored position (a delete, a recreate, or a rename of a
+    // source connector). ApplyPipeline refuses a plan with such a change
+    // unless the request sets allow_position_reset.
+    bool drops_position = 7;
   }
 
   string pipeline_id = 1;
   repeated Change changes = 2;
   string hash = 3;
+  // position_accounting is true when the server computed drops_position for
+  // every change. A server that predates the field leaves it false (proto3
+  // default), which tells a client that the server cannot say whether a plan
+  // drops a position, and that it does not enforce allow_position_reset.
+  // This is how the CLI detects an older server; see
+  // cmd/conduit/internal/deploy/remote.go.
+  bool position_accounting = 4;
 }
 
 message PlanPipelineRequest {
@@ -823,6 +835,12 @@ message ApplyPipelineRequest {
   // hash must match the hash from a prior PlanPipeline call for this exact
   // config, or the apply is refused (provisioning.plan_stale).
   string hash = 2;
+  // allow_position_reset acknowledges that the plan deletes the stored
+  // position of one or more source connectors. Without it the server refuses
+  // such a plan with provisioning.position_reset_refused. Servers that predate
+  // the field ignore it and apply the plan: clients check
+  // Diff.position_accounting before sending an apply.
+  bool allow_position_reset = 3;
 }
 message ApplyPipelineResponse {
   Diff diff = 1;
@@ -1052,8 +1070,27 @@ message UpdateConnectorResponse {
 
 message DeleteConnectorRequest {
   string id = 1;
+  // Delete although the plugin's deletion hook (for example dropping a
+  // Postgres replication slot) did not succeed, skipping it and leaving what
+  // it would have released for you to clean up by hand.
+  //
+  // It covers both reasons the hook can fail. The connector's stored settings
+  // no longer resolve, so the hook cannot be built at all, and without force
+  // the delete is refused with connector.delete_hook_unresolvable. Or the hook
+  // ran and failed (the plugin could not be dispensed, or it returned an
+  // error), and without force the delete is refused with
+  // connector.delete_hook_failed.
+  //
+  // force does NOT skip the running check. Deleting a connector that is still
+  // streaming would lose its position, so a forced delete of a running
+  // connector is still refused with connector.running; stop the pipeline
+  // first. See docs/operations/connector-delete-hook.md.
+  bool force = 2;
 }
-message DeleteConnectorResponse {}
+message DeleteConnectorResponse {
+  // What a forced delete skipped; clean up by hand.
+  repeated string warnings = 1;
+}
 
 message ListConnectorPluginsRequest {
   // Regex to filter plugins by name.

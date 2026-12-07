@@ -5,7 +5,7 @@
 #
 # A class file's rule for the same key wins over these. Rows of the table that
 # this file does not translate yet (converters other than ByteArrayConverter,
-# SMTs, errors.tolerance=all, client TLS stores) are unsupported and blocking
+# errors.tolerance=all, client TLS stores) are unsupported and blocking
 # here, so a migration that needs them stops instead of running differently.
 rulesVersion: 1
 scope: shared
@@ -135,47 +135,43 @@ keys:
     fix: None beyond the header.converter entry.
     diff: identity
 
-  # SMTs and predicates. The emit-if-exact subset lands with the SMT rules;
-  # until then any transform blocks.
+  # SMTs and predicates. The SMT pass (pkg/kcmigrate/smt, design
+  # docs/design-documents/20261110-kafka-connect-smt-pack.md) decides every
+  # one of these keys per alias once the whole chain is known, for every
+  # class that produces a pipeline. The outcome here is the placeholder it
+  # replaces: blocking, so a key the pass never decides cannot pass, and a
+  # claimed key it leaves undecided fails the run as an internal error.
   - key: transforms
+    status: unsupported
+    blocking: true
+    code: kc.smt_unsupported
+    reason: Transforms are translated only for connector classes that produce a pipeline.
+    fix: Keep this connector on Kafka Connect.
+    emit: {kind: smt}
     diff: behavior
-    values:
-      - match: [""]
-        status: translated
-        reason: No transforms.
-        emit: {kind: none}
-      - otherwise: true
-        status: unsupported
-        blocking: true
-        code: kc.key_unsupported
-        reason: The connector has single message transforms, which this version of migrate does not translate. Transforms change data.
-        fix: Keep this connector on Kafka Connect, or remove the transforms and add the equivalent processors to the pipeline by hand.
   - key: {prefix: transforms.}
     status: unsupported
     blocking: true
     code: kc.smt_unsupported
-    reason: A single message transform setting; transforms are not translated by this version of migrate.
-    fix: Keep this connector on Kafka Connect, or write the equivalent processor (processor SDK).
+    reason: Transforms are translated only for connector classes that produce a pipeline.
+    fix: Keep this connector on Kafka Connect.
+    emit: {kind: smt}
     diff: behavior
   - key: predicates
+    status: unsupported
+    blocking: true
+    code: kc.smt_unsupported
+    reason: Transforms are translated only for connector classes that produce a pipeline.
+    fix: Keep this connector on Kafka Connect.
+    emit: {kind: smt}
     diff: behavior
-    values:
-      - match: [""]
-        status: translated
-        reason: No predicates.
-        emit: {kind: none}
-      - otherwise: true
-        status: unsupported
-        blocking: true
-        code: kc.key_unsupported
-        reason: Predicates select which records a transform applies to; they are not translated by this version of migrate.
-        fix: Keep this connector on Kafka Connect, or express the predicate as a processor condition by hand.
   - key: {prefix: predicates.}
     status: unsupported
     blocking: true
     code: kc.smt_unsupported
-    reason: A predicate setting; predicates are not translated by this version of migrate.
-    fix: Keep this connector on Kafka Connect, or express the predicate as a processor condition by hand.
+    reason: Transforms are translated only for connector classes that produce a pipeline.
+    fix: Keep this connector on Kafka Connect.
+    emit: {kind: smt}
     diff: behavior
 
   # Error handling (base design, "Error handling and the DLQ").
@@ -397,9 +393,15 @@ keys:
     diff: identity
     ignoreCase: true
     values:
-      - match: [PLAINTEXT, SSL, SASL_PLAINTEXT, SASL_SSL]
+      - match: [PLAINTEXT, SSL, SASL_SSL]
         status: translated
         emit: {kind: tls-from-protocol, side: producer, layer: override}
+      - match: [SASL_PLAINTEXT]
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: SASL_PLAINTEXT sends the SASL credentials without TLS. The Kafka connector refuses SASL without TLS unless saslAllowPlaintext is set, and the migration never writes a plaintext SASL setup by itself.
+        fix: Enable TLS on the cluster and use SASL_SSL, or set saslAllowPlaintext true (with tls.enabled false) on the migrated pipeline by hand, knowing that it exposes the SASL credentials on the network.
       - otherwise: true
         status: unsupported
         blocking: true
@@ -410,9 +412,15 @@ keys:
     diff: identity
     ignoreCase: true
     values:
-      - match: [PLAINTEXT, SSL, SASL_PLAINTEXT, SASL_SSL]
+      - match: [PLAINTEXT, SSL, SASL_SSL]
         status: translated
         emit: {kind: tls-from-protocol, side: consumer, layer: override}
+      - match: [SASL_PLAINTEXT]
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: SASL_PLAINTEXT sends the SASL credentials without TLS. The Kafka connector refuses SASL without TLS unless saslAllowPlaintext is set, and the migration never writes a plaintext SASL setup by itself.
+        fix: Enable TLS on the cluster and use SASL_SSL, or set saslAllowPlaintext true (with tls.enabled false) on the migrated pipeline by hand, knowing that it exposes the SASL credentials on the network.
       - otherwise: true
         status: unsupported
         blocking: true
@@ -467,18 +475,72 @@ keys:
     reason: The Kafka connector takes PEM certificates (caCert, clientCert, clientKey), not Java key stores, and has no cipher or protocol settings.
     fix: Export the stores as PEM and set caCert, clientCert and clientKey on the pipeline by hand.
     diff: identity
+  # Client keys that change which records are delivered, or how a consumer
+  # group behaves, kept out of the tuning catch-all below (#3238). Each is
+  # reported with what actually differs, never "None needed".
+  - key: consumer.override.isolation.level
+    diff: behavior
+    ignoreCase: true
+    values:
+      - match: [read_uncommitted]
+        status: translated
+        reason: The Kafka source reads uncommitted records too, which is Kafka's default.
+        emit: {kind: none}
+      - otherwise: true
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: The Kafka source has no isolation setting and reads uncommitted records, including those of aborted transactions, which read_committed hides; a migrated pipeline would deliver records Kafka Connect never saw.
+        fix: Keep this connector on Kafka Connect while its topics carry transactional writes, or accept the difference with --accept-gaps.
+  - key: producer.override.transactional.id
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: The Kafka destination has no transactional producer, so writes would no longer be atomic across records.
+    fix: Keep this connector on Kafka Connect, or accept the difference with --accept-gaps.
+    diff: behavior
+  - key: producer.override.enable.idempotence
+    status: approximated
+    code: kc.key_approximated
+    reason: The Kafka destination is not configurable here; its producer is idempotent while acks is all (the default) and not otherwise, so a value of false is not reproduced and with acks one or none true is not either.
+    fix: Leave acks at all on the migrated pipeline if the topic relies on idempotent writes.
+    diff: behavior
+  - key: producer.override.max.in.flight.requests.per.connection
+    status: approximated
+    code: kc.key_approximated
+    reason: The Kafka destination has no in-flight setting; it writes records with the same key to one partition in the order Conduit wrote them, but a record the broker rejects after it was enqueued can be stored after later records of its batch.
+    fix: Check the topic's per-key ordering needs against the destination's documented guarantees.
+    diff: behavior
+  - key: producer.override.delivery.timeout.ms
+    status: approximated
+    code: kc.key_approximated
+    reason: Kafka Connect fails the task once a record is undeliverable for this long; the Kafka destination waits without a bound while deliveryTimeout is 0 (the default).
+    fix: Set deliveryTimeout on the migrated destination if the pipeline must stop instead of waiting for an unreachable broker.
+    diff: behavior
+  - key: consumer.override.partition.assignment.strategy
+    status: unsupported
+    code: kc.key_unsupported
+    reason: Decides how partitions move between consumers of a group; the Kafka source joins its own consumer group with its own assignment, so partition ownership during a rebalance can differ. No record is skipped by it.
+    fix: Check partition ownership after cutover if the strategy was chosen for stickiness or co-partitioning.
+    diff: behavior
+  - key: {regex: '^consumer\.override\.(max\.poll\.interval\.ms|session\.timeout\.ms|heartbeat\.interval\.ms)$'}
+    status: unsupported
+    code: kc.key_unsupported
+    reason: Sets when the broker considers a consumer dead and rebalances its group; the Kafka source uses its own session timeout (45s by default), so a restart after a crash can pause for a different time.
+    fix: Review rebalance timing after cutover if this was tuned away from Kafka Connect's default.
+    diff: behavior
   - key: {prefix: producer.override.}
     status: unsupported
     code: kc.key_unsupported
-    reason: A producer tuning override with no Kafka connector setting (linger.ms, batch.size, max.request.size and the like).
-    fix: None needed; the Kafka connector's defaults apply.
+    reason: A producer override with no Kafka connector setting (linger.ms, batch.size and the like). Keys the rules above do not name could still change what is delivered.
+    fix: Review the key; if it changes record delivery (transactions, ordering, record size), check it by hand. Otherwise the Kafka connector's defaults apply.
     lint: [kc.lint.client_override_policy, kc.lint.kip1188_override_risk]
     diff: tuning
   - key: {prefix: consumer.override.}
     status: unsupported
     code: kc.key_unsupported
-    reason: A consumer tuning override with no Kafka connector setting (fetch.*, max.poll.records and the like).
-    fix: None needed; the Kafka connector's defaults apply.
+    reason: A consumer override with no Kafka connector setting (fetch.*, max.poll.records and the like). Keys the rules above do not name could still change what is delivered.
+    fix: Review the key; if it changes record delivery (isolation, offsets, record size), check it by hand. Otherwise the Kafka connector's defaults apply.
     lint: [kc.lint.client_override_policy, kc.lint.kip1188_override_risk]
     diff: tuning
   - key: {prefix: admin.override.}

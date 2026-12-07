@@ -112,6 +112,51 @@ type Options struct {
 	// not change the environment plugins receive. Equivalent to
 	// connectors.standalone.env-warning=false in the CLI.
 	SilenceStandalonePluginEnvWarning bool
+
+	// StandalonePluginEnvAllow lists the host environment variables, beyond
+	// PATH, HOME, the temp directory, TZ and locale, that standalone connector
+	// plugin processes receive. The zero value passes none: plugins no longer
+	// inherit the host environment. Equivalent to
+	// connectors.standalone.env.allow in the CLI.
+	StandalonePluginEnvAllow []string
+
+	// EnvAllow lists the environment variable names that ${VAR} references in
+	// connector and processor settings may expand. The zero value expands
+	// none: a setting that references any variable is refused with
+	// config.env_var_not_allowed. Equivalent to env.allow in the CLI.
+	EnvAllow []string
+
+	// FileAllowedDirs lists the directories the built-in file connector may
+	// read and write. The zero value keeps DefaultConfig's default, a "files"
+	// directory under the working directory. Equivalent to
+	// connectors.file.allowed-dirs in the CLI.
+	FileAllowedDirs []string
+
+	// SecretsAllowedDirs lists the directories connector settings may read TLS
+	// and credential files from (for Postgres, sslcert, sslkey, sslrootcert and
+	// the like in the connection string). The zero value keeps DefaultConfig's
+	// default: a "secrets" directory under the working directory and the system
+	// CA directories. Equivalent to secrets.allowed-dirs in the CLI.
+	SecretsAllowedDirs []string
+
+	// JavaScriptAllowedDirs lists the directories custom.javascript may load
+	// script.path and require() modules from. The zero value allows script.path
+	// only from a "scripts" directory under the working directory and disables
+	// require(). Equivalent to processors.javascript.allowed-dirs in the CLI.
+	JavaScriptAllowedDirs []string
+
+	// BuiltinEgressAllow lists destinations the built-in outbound-HTTP
+	// processors may reach although they are private, loopback or link-local
+	// (for example "http://127.0.0.1:11434" for a local Ollama). The zero value
+	// allows none. Equivalent to processors.egress.builtin-allow in the CLI.
+	BuiltinEgressAllow []string
+
+	// ConnectorEgressAllow, when set, confines every built-in connector's
+	// connection target (Postgres hosts, Kafka brokers, the S3 endpoint) to
+	// these host:port, ip:port and cidr:port entries. The zero value sets no
+	// allowlist; cloud metadata endpoints are refused either way. Equivalent to
+	// connectors.egress.allow in the CLI.
+	ConnectorEgressAllow []string
 }
 
 // DBOptions configures Options.DB.
@@ -143,12 +188,17 @@ type DBOptions struct {
 type APIOptions struct {
 	// Enabled turns on Conduit's HTTP and gRPC API. Default: false.
 	Enabled bool
-	// GRPCAddress is the bind address for the gRPC API (e.g. ":8084", or
+	// GRPCAddress is the bind address for the gRPC API (e.g. "127.0.0.1:8084", or
 	// "127.0.0.1:0" for an OS-assigned port). Required if Enabled.
 	GRPCAddress string
 	// HTTPAddress is the bind address for the HTTP API/gateway. Required if
 	// Enabled.
 	HTTPAddress string
+	// Token is the bearer token HTTP and gRPC clients must present. It is
+	// required when either address is not a loopback address (for example
+	// ":8084" or "0.0.0.0:8080"); New fails otherwise. When set it is
+	// enforced on loopback addresses too.
+	Token string
 }
 
 // Engine is a constructed, not-yet-running Conduit instance. Obtain one with
@@ -368,11 +418,23 @@ func New(_ context.Context, opts Options) (*Engine, error) {
 	}
 
 	cfg.Connectors.Standalone.EnvWarning = !opts.SilenceStandalonePluginEnvWarning
+	cfg.Connectors.Standalone.Env.Allow = opts.StandalonePluginEnvAllow
 
+	cfg.Env.Allow = opts.EnvAllow
+	if len(opts.FileAllowedDirs) > 0 {
+		cfg.Connectors.File.AllowedDirs = opts.FileAllowedDirs
+	}
+	if len(opts.SecretsAllowedDirs) > 0 {
+		cfg.Secrets.AllowedDirs = opts.SecretsAllowedDirs
+	}
+	cfg.Processors.JavaScript.AllowedDirs = opts.JavaScriptAllowedDirs
+	cfg.Processors.Egress.BuiltinAllow = opts.BuiltinEgressAllow
+	cfg.Connectors.Egress.Allow = opts.ConnectorEgressAllow
 	cfg.API.Enabled = opts.API.Enabled
 	if opts.API.Enabled {
 		cfg.API.GRPC.Address = opts.API.GRPCAddress
 		cfg.API.HTTP.Address = opts.API.HTTPAddress
+		cfg.API.Token = opts.API.Token
 	}
 
 	cfg.DB.Driver = opts.DB.Driver
@@ -584,9 +646,20 @@ func (e *Engine) Run(ctx context.Context) (*Handle, error) {
 //
 // If ctx is done before the drain completes, Stop returns a coded timeout
 // error without blocking forever; the underlying drain continues in the
-// background (Runtime.Run's own registerCleanup timeout, exitTimeout, still
+// background (Runtime.Run's own shutdown budget, Config.Shutdown.Timeout, still
 // applies) — a subsequent Stop call returns the same timeout result rather
-// than re-waiting, per the idempotency guarantee above.
+// than re-waiting, per the idempotency guarantee above. A ctx that is already
+// done when Stop is called does not wait at all: the result is the drain
+// result if the drain has already finished (it is never replaced by the
+// timeout), the timeout error otherwise. The engine is told to stop in both
+// cases.
+//
+// On the arch-v2 engine (--preview.pipeline-arch-v2), a drain that does not
+// finish inside the shutdown budget is stopped forcefully and Stop returns an
+// error carrying lifecycle_v2.shutdown_forced (conduiterr.Get). Before v0.23
+// it returned nil. Nothing is acked in a forced stop; unacknowledged records
+// are delivered again on the next start. See
+// docs/operations/shutdown-forced.md.
 func (h *Handle) Stop(ctx context.Context) error {
 	if h == nil {
 		return conduiterr.New(conduiterr.CodeInvalidArgument, "conduit: Stop called on a nil *Handle")
@@ -594,19 +667,43 @@ func (h *Handle) Stop(ctx context.Context) error {
 
 	h.stopOnce.Do(func() {
 		h.cancel()
-		select {
-		case h.stopErr = <-h.done:
-			if h.stopErr != nil && cerrors.Is(h.stopErr, context.Canceled) {
-				// A canceled ctx is Stop's own expected shutdown trigger, not
-				// a failure the caller needs to see.
-				h.stopErr = nil
-			}
-		case <-ctx.Done():
-			h.stopErr = conduiterr.Wrap(conduiterr.CodeInvalidArgument,
-				"conduit: timed out waiting for the engine to stop", ctx.Err())
-		}
+		h.stopErr = h.waitDrained(ctx)
 	})
 	return h.stopErr
+}
+
+// waitDrained waits for the engine's drain result or for ctx, whichever comes
+// first. When ctx is done it still takes a drain result that is already there,
+// without waiting: Stop latches its first result, and reporting "timed out"
+// for a drain that had finished (cleanly or with an error) would hide what the
+// shutdown really did (Invariant 7). The result no longer depends on which of
+// two ready channels select picks.
+func (h *Handle) waitDrained(ctx context.Context) error {
+	if ctx.Err() == nil {
+		select {
+		case err := <-h.done:
+			return drainResult(err)
+		case <-ctx.Done():
+		}
+	}
+	select {
+	case err := <-h.done:
+		return drainResult(err)
+	default:
+	}
+	return conduiterr.Wrap(conduiterr.CodeInvalidArgument,
+		"conduit: timed out waiting for the engine to stop", ctx.Err())
+}
+
+// drainResult maps the engine's exit error to Stop's result: a canceled ctx is
+// Stop's own expected shutdown trigger, not a failure the caller needs to see.
+// A lifecycle_v2.shutdown_forced error is not context.Canceled and passes
+// through: the drain was cut short, and the caller needs to see that.
+func drainResult(err error) error {
+	if err != nil && cerrors.Is(err, context.Canceled) {
+		return nil
+	}
+	return err
 }
 
 // Import creates or updates a pipeline from cfg, delegating to the same

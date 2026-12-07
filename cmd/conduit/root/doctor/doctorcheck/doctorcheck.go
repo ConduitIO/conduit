@@ -44,6 +44,10 @@ const (
 	// DLQ with sdk.batch.size > 1, which arch-v2 refuses at start. It only
 	// runs when preview.pipeline-arch-v2 is enabled.
 	NameArchV2Batching = "pipeline.archv2_batching"
+	// NameEngineClassicDeprecated warns that the classic pipeline engine is
+	// deprecated (code conduit.classic_engine_deprecated). It only runs when
+	// the classic engine would run, and never fails doctor.
+	NameEngineClassicDeprecated = "engine.classic_deprecated"
 )
 
 // Categories doctor's own checks use for human-output grouping (see
@@ -117,6 +121,7 @@ func CheckNames() []string {
 		NamePluginsStandaloneEnv,
 		NameConnectorsAmbientCredentials,
 		NameArchV2Batching,
+		NameEngineClassicDeprecated,
 	}
 }
 
@@ -138,6 +143,8 @@ func DefaultChecks(cfg conduit.Config, logger log.CtxLogger, opts Options) []che
 
 	if cfg.Preview.PipelineArchV2 {
 		checks = append(checks, archV2BatchingCheck{cfg: cfg})
+	} else {
+		checks = append(checks, classicEngineCheck{cfg: cfg})
 	}
 
 	if cfg.API.Enabled {
@@ -156,7 +163,7 @@ func DefaultChecks(cfg conduit.Config, logger log.CtxLogger, opts Options) []che
 		pluginsDirCheck{name: NamePluginsConnectorsDir, path: cfg.Connectors.Path, configKey: configKeyConnectorsPath},
 		pluginsDirCheck{name: NamePluginsProcessorsDir, path: cfg.Processors.Path, configKey: "processors.path"},
 		pluginsBuiltinCheck{cfg: cfg},
-		standaloneEnvCheck{connectorsDir: cfg.Connectors.Path, enabled: cfg.Connectors.Standalone.EnvWarning, redact: opts.RedactEnvNames, environ: opts.Environ},
+		standaloneEnvCheck{connectorsDir: cfg.Connectors.Path, enabled: cfg.Connectors.Standalone.EnvWarning, allow: cfg.Connectors.Standalone.Env.Allow, redact: opts.RedactEnvNames, environ: opts.Environ},
 		engineReachableCheck{cfg: cfg, requireServer: opts.RequireServer},
 	)
 

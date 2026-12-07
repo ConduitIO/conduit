@@ -229,6 +229,13 @@ func TestCheckOutput_Mutations(t *testing.T) {
 		},
 		want: "must be relative",
 	}, {
+		// #3350: the source reads public.orders as one table name.
+		name: "a schema-qualified postgres tables entry",
+		mutate: func(_ *testing.T, _ *Summary, _ *Report, out *Output, _ *bool, _ *int) {
+			out.Files["pipelines/orders.yaml"] = []byte(strings.Replace(goodPipeline, "plugin: builtin:postgres\n", "plugin: builtin:postgres\n        settings:\n          tables: orders,public.customers\n", 1))
+		},
+		want: `tables entry "public.customers" is schema-qualified`,
+	}, {
 		name:   "ok true with a blocking entry",
 		mutate: func(_ *testing.T, _ *Summary, _ *Report, _ *Output, ok *bool, _ *int) { *ok = true },
 		want:   "ok is true",
@@ -321,4 +328,21 @@ func TestSplitMCPFiles(t *testing.T) {
 	// files[] inside result breaks the pinned contract.
 	_, err = splitMCPFiles([]byte(`{"ok":true,"result":{"reportVersion":1,"files":[]}}`))
 	is.True(err != nil)
+}
+
+// A dry run writes nothing, so its golden is the report the command printed;
+// any other case's output is left alone.
+func TestDryRunGoldens(t *testing.T) {
+	is := is.New(t)
+	dry := Case{Manifest: Manifest{Command: Command{Args: []string{"migrate", "kafka-connect", "input/c.json", "--dry-run"}}}}
+	out := Output{Stdout: []byte(`{"ok":false,"result":{"reportVersion":1}}`)}
+	got, err := DryRunGoldens(dry, out)
+	is.NoErr(err)
+	is.Equal(string(got.Files["report.json"]), "{\n  \"reportVersion\": 1\n}\n")
+	is.Equal(len(out.Files), 0)
+
+	plain := Case{Manifest: Manifest{Command: Command{Args: []string{"migrate", "kafka-connect", "input/c.json"}}}}
+	got, err = DryRunGoldens(plain, out)
+	is.NoErr(err)
+	is.Equal(len(got.Files), 0)
 }

@@ -158,7 +158,7 @@ we should prompt to set up a working Conduit environment via `conduit init`.
 It does not require having Conduit running.
 
 A source and a destination could be provided using the same connectors reference as described
-[here](https://conduit.io/docs/using/connectors/referencing).
+[here](https://conduitdata.io/docs/using/connectors/referencing).
 
 #### Arguments
 

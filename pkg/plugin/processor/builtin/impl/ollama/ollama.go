@@ -30,12 +30,17 @@ import (
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-processor-sdk"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
+	"github.com/conduitio/conduit/pkg/plugin/processor/egress"
 	"github.com/goccy/go-json"
 	"github.com/rs/zerolog"
 )
 
-var HTTPClient httpClient = http.DefaultClient
+// HTTPClient, when non-nil, replaces the processor's guarded HTTP client. It is
+// a test seam; production leaves it nil so every request goes through the
+// egress dial guard (GHSA-m3mw-fpw8-w765).
+var HTTPClient httpClient
 
 type httpClient interface {
 	Do(req *http.Request) (*http.Response, error)
@@ -59,6 +64,10 @@ type ollamaProcessorConfig struct {
 
 type OllamaProcessor struct {
 	sdk.UnimplementedProcessor
+	// GuardHolder carries the dial-time egress guard. The Ollama URL is
+	// pipeline-author input; a local Ollama needs an operator exemption such
+	// as 127.0.0.1:11434 in processors.egress.builtin-allow.
+	egress.GuardHolder
 
 	config      ollamaProcessorConfig
 	logger      log.CtxLogger
@@ -135,11 +144,15 @@ func (p *OllamaProcessor) processRecord(ctx context.Context, rec opencdc.Record,
 	if err != nil {
 		return nil, cerrors.Errorf("creating the ollama request %w", err)
 	}
-	logger.Trace().Msg(fmt.Sprintf("Ollama Request: %s", reqBody))
+	logger.Trace().Int("request_size", len(reqBody)).Msg("sending Ollama request")
 
 	resp, err := p.sendOllamaRequest(ctx, reqBody)
 	if err != nil {
-		return nil, cerrors.Errorf("error sending the ollama request %s", err)
+		if _, coded := conduiterr.Get(err); coded {
+			// Keep the coded refusal (processor.egress_blocked) reachable.
+			return nil, cerrors.Errorf("error sending the ollama request: %w", err)
+		}
+		return nil, cerrors.Errorf("error sending the ollama request: %s", err)
 	}
 
 	respData, err := processOllamaResponse(resp)
@@ -178,12 +191,20 @@ func (p *OllamaProcessor) sendOllamaRequest(ctx context.Context, reqBody []byte)
 	baseURL := fmt.Sprintf("%s/api/generate", p.config.OllamaURL)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL, bytes.NewBuffer(reqBody))
 	if err != nil {
-		return nil, fmt.Errorf("unable to create ollama request %w", err)
+		return nil, fmt.Errorf("unable to create ollama request %w", errCause(err))
 	}
 
-	resp, err := HTTPClient.Do(req)
+	var client httpClient = p.HTTPClient()
+	if HTTPClient != nil {
+		client = HTTPClient
+	}
+	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("request to ollama failed %w", err)
+		if _, coded := conduiterr.Get(err); coded {
+			// Keep the coded refusal (processor.egress_blocked) visible.
+			return nil, fmt.Errorf("request to ollama failed %w", err)
+		}
+		return nil, fmt.Errorf("request to ollama failed %w", errCause(err))
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("ollama request returned status code %d", resp.StatusCode)
@@ -220,7 +241,7 @@ func processOllamaResponse(body []byte) (opencdc.StructuredData, error) {
 	var response OllamaResponse
 	err := json.Unmarshal(body, &response)
 	if err != nil {
-		return nil, fmt.Errorf("invalid JSON in ollama response: %w", err)
+		return nil, fmt.Errorf("invalid JSON in ollama response: %w", jsonErr(err))
 	}
 
 	if !response.Done {
@@ -230,7 +251,7 @@ func processOllamaResponse(body []byte) (opencdc.StructuredData, error) {
 	var returnData opencdc.StructuredData
 	err = json.Unmarshal([]byte(response.Response), &returnData)
 	if err != nil {
-		return nil, fmt.Errorf("invalid JSON in response: %w", err)
+		return nil, fmt.Errorf("invalid JSON in response: %w", jsonErr(err))
 	}
 
 	return returnData, nil
@@ -284,17 +305,17 @@ func (p *OllamaProcessor) structuredData(data any) (opencdc.StructuredData, erro
 		}
 		err := json.Unmarshal(b, &sd)
 		if err != nil {
-			return nil, cerrors.Errorf("failed unmarshalling JSON from raw data: %w", err)
+			return nil, cerrors.Errorf("failed unmarshalling JSON from raw data: %w", jsonErr(err))
 		}
 	case string:
 		err := json.Unmarshal([]byte(v), &sd)
 		if err != nil {
-			return nil, cerrors.Errorf("failed unmarshalling JSON from string: %w", err)
+			return nil, cerrors.Errorf("failed unmarshalling JSON from string: %w", jsonErr(err))
 		}
 	case []byte:
 		err := json.Unmarshal(v, &sd)
 		if err != nil {
-			return nil, cerrors.Errorf("failed unmarshalling JSON from []byte: %w", err)
+			return nil, cerrors.Errorf("failed unmarshalling JSON from []byte: %w", jsonErr(err))
 		}
 	case opencdc.StructuredData:
 		sd = v

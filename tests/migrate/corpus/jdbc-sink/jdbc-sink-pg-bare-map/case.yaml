@@ -16,13 +16,15 @@ sanitized: {scrubbed: true, check: scrub-v1}
 upstream: {kafka-connect-jdbc: "10.9.9", connect: "4.2"}
 command: {args: [migrate, kafka-connect, input/connector.json]}
 expect:
-  notes: [kc.converter_unknown]
+  notes: [kc.converter_unknown, kc.delivery_semantics_differ]
   exitCode: 2
   entries:
     # JDBC parameters outside host, port, database and sslmode/ssl are U!.
     - {key: connection.url, status: unsupported, blocking: true}
     - {key: auto.create, status: translated}
-    - {key: delete.enabled, status: translated}
+    # Not translated as a delete: a tombstone is not applied as one (blocking
+    # note jdbc-sink/delete-enabled), which the pending expectation did not know.
+    - {key: delete.enabled, status: approximated}
     - {key: name, status: translated}
 covers:
   - class: io.confluent.connect.jdbc.JdbcSinkConnector

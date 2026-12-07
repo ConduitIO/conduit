@@ -15,6 +15,8 @@
 package builtin
 
 import (
+	"context"
+
 	"github.com/conduitio/conduit-commons/hostpolicy"
 	"github.com/conduitio/conduit-connector-protocol/pconnector"
 	"github.com/conduitio/conduit-connector-protocol/pconnutils"
@@ -35,6 +37,14 @@ type Dispenser struct {
 	// policy is put on the context of every source/destination call. The zero
 	// value (NewDispenser's default) denies ambient credentials.
 	policy hostpolicy.Policy
+	// decorate, when not nil, adds engine-owned values to the context of every
+	// source/destination call (see WithContextDecorator).
+	decorate func(context.Context) context.Context
+	// spec is the specification of the plugin version the registry resolved
+	// for this dispenser; hasSpec is false for a dispenser built outside the
+	// registry. See connector.DispenserSpecification.
+	spec    pconnector.Specification
+	hasSpec bool
 }
 
 func NewDispenser(
@@ -53,19 +63,31 @@ func NewDispenser(
 	}
 }
 
+// Specification returns the specification the registry attached, if any (see
+// connector.DispenserSpecification).
+func (d *Dispenser) Specification() (pconnector.Specification, bool) {
+	return d.spec, d.hasSpec
+}
+
 func (d *Dispenser) DispenseSpecifier() (connector.SpecifierPlugin, error) {
 	return newSpecifierPluginAdapter(d.specifierPlugin(), d.pluginLogger("specifier")), nil
 }
 
 func (d *Dispenser) DispenseSource() (connector.SourcePlugin, error) {
 	a := newSourcePluginAdapter(d.sourcePlugin(), d.pluginLogger("source"), d.policy)
-	a.schemaService = d.schemaService
+	// One cache per dispensed plugin, the scope a standalone plugin's SDK
+	// cache has (see pluginSchemaCache).
+	a.schemaService = newPluginSchemaCache(d.schemaService)
+	a.decorate = d.decorate
 	return a, nil
 }
 
 func (d *Dispenser) DispenseDestination() (connector.DestinationPlugin, error) {
 	a := newDestinationPluginAdapter(d.destinationPlugin(), d.pluginLogger("destination"), d.policy)
-	a.schemaService = d.schemaService
+	// One cache per dispensed plugin, the scope a standalone plugin's SDK
+	// cache has (see pluginSchemaCache).
+	a.schemaService = newPluginSchemaCache(d.schemaService)
+	a.decorate = d.decorate
 	return a, nil
 }
 

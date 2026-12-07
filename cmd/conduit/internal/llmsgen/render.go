@@ -63,6 +63,105 @@ func filterTools(tools []mcp.ToolInfo, mutates bool) []mcp.ToolInfo {
 	return out
 }
 
+// sdkBatchSizeKey and sdkBatchDelayKey are the SDK batching parameters whose
+// defaults sourceBatchingNote and destinationBatchingNote report.
+const (
+	sdkBatchSizeKey  = "sdk.batch.size"
+	sdkBatchDelayKey = "sdk.batch.delay"
+)
+
+// sourceBatchingNote states the default source batching (conduit-connector-sdk
+// v0.18, design 20261027-default-source-batching.md) and its opt-out. The
+// connector lists are derived from each connector's source sdk.batch.size
+// default, so they cannot drift from the specs. It returns "" when no
+// connector has the parameter.
+func sourceBatchingNote(connectors []connectorInfo) string {
+	var batched, off []string
+	for _, c := range connectors {
+		for _, p := range c.SourceParams {
+			if p.Key != sdkBatchSizeKey {
+				continue
+			}
+			if p.Default == "" || p.Default == "0" {
+				off = append(off, c.Name)
+			} else {
+				batched = append(batched, fmt.Sprintf("%s (%s)", c.Name, p.Default))
+			}
+		}
+	}
+	if len(batched) == 0 && len(off) == 0 {
+		return ""
+	}
+	note := "Source batching: a source that leaves `sdk.batch.size` and `sdk.batch.delay` unset reads in batches " +
+		"(adaptive drain: it returns what is already queued, with no timer). Default sdk.batch.size of built-in sources: "
+	note += strings.Join(batched, ", ")
+	if len(off) > 0 {
+		note += "; not batched by default: " + strings.Join(off, ", ")
+	}
+	return note + ". To read one record at a time, set both `sdk.batch.size: \"0\"` and `sdk.batch.delay: \"0\"` " +
+		"on the source connector. Runbook: docs/operations/source-batching.md."
+}
+
+// destinationBatchingNote states how the preview engine batches a destination
+// and what bounds the wait of a partial batch (#3231, #3321, design
+// 20261103-archv2-destination-batch-timing.md).
+//
+// The list of connectors that batch with nothing set is DERIVED from each
+// connector's destination sdk.batch.size default, for the same reason
+// sourceBatchingNote derives its own: this sentence used to name S3 as the one
+// example, hard-coded, and went stale the moment the postgres and kafka
+// destinations declared defaults of their own
+// (conduit-connector-postgres#477, conduit-connector-kafka#351). A reader of a
+// hard-coded list concludes the connectors it omits do not batch.
+func destinationBatchingNote(connectors []connectorInfo) string {
+	var batched []string
+	for _, c := range connectors {
+		for _, p := range c.DestinationParams {
+			if p.Key != sdkBatchSizeKey {
+				continue
+			}
+			if p.Default != "" && p.Default != "0" {
+				batched = append(batched, fmt.Sprintf("%s (%s records", c.Name, p.Default))
+			}
+		}
+	}
+	// Pair each batched connector with its delay so the reader sees the whole
+	// effective default, not half of it.
+	for i, name := range batched {
+		cname := strings.SplitN(name, " ", 2)[0]
+		for _, c := range connectors {
+			if c.Name != cname {
+				continue
+			}
+			for _, p := range c.DestinationParams {
+				if p.Key == sdkBatchDelayKey && p.Default != "" && p.Default != "0" && p.Default != "0s" {
+					batched[i] = name + " / " + p.Default
+				}
+			}
+		}
+		if batched[i] == name {
+			batched[i] = name + ", no delay"
+		}
+		batched[i] += ")"
+	}
+	defaults := "no built-in connector declares one"
+	if len(batched) > 0 {
+		defaults = strings.Join(batched, ", ")
+	}
+	return "Destination batching on `--preview.pipeline-arch-v2`: the engine batches a destination " +
+		"itself with its effective `sdk.batch.size` and `sdk.batch.delay` (the pipeline config, else the connector's own " +
+		"defaults) and hands the connector `0` for them, so the connector does not batch as well. Built-in " +
+		"destinations that batch with nothing set: " + defaults + ". It writes a partial batch at the latest " +
+		"`sdk.batch.delay` after its first record, " +
+		"even when no further record arrives (a timer, as in the connector SDK). With `sdk.batch.size` alone a partial batch " +
+		"waits for more records or a stop, and the start logs `pipeline.archv2_destination_batch_unbounded_wait`. A " +
+		"dead-letter queue with `sdk.batch.size` above 1 or `sdk.batch.delay` above 0 is refused with " +
+		"`pipeline.archv2_destination_batching_unsupported`. A destination or dead-letter-queue `sdk.batch.*` value " +
+		"must be a literal: one containing `$` (an environment reference such as `${S3_BATCH}`) is refused with " +
+		"`pipeline.archv2_destination_batching_not_literal`, because the engine batches with the value as written. " +
+		"Runbook: docs/operations/archv2-destination-batching.md."
+}
+
 // renderLLMSTxt renders the concise, llmstxt.org-conformant index: one H1,
 // one blockquote summary immediately after, then ## sections of links and
 // counts. Every list here is derived from d; the full detail lives in
@@ -83,11 +182,26 @@ func renderLLMSTxt(d generatedData) string {
 	for _, c := range d.Connectors {
 		fmt.Fprintf(&b, "- %s — %s\n", c.Name, c.Summary)
 	}
-	fmt.Fprintf(&b, "(%d built-in connectors; full parameters in llms-full.txt)\n\n", len(d.Connectors))
+	fmt.Fprintf(&b, "(%d built-in connectors; full parameters in llms-full.txt)\n", len(d.Connectors))
+	if note := sourceBatchingNote(d.Connectors); note != "" {
+		b.WriteString("- " + note + "\n")
+	}
+	b.WriteString("- " + destinationBatchingNote(d.Connectors) + "\n")
+	b.WriteString("\n")
 
 	b.WriteString("## Error codes\n")
 	fmt.Fprintf(&b, "- %d stable error codes, dotted `domain.name` reasons, each with a gRPC status "+
-		"class. Full list with descriptions in llms-full.txt.\n\n", len(d.ErrorCodes))
+		"class. Full list with descriptions in llms-full.txt.\n", len(d.ErrorCodes))
+	b.WriteString("- CLI `--json`: a failing command prints one JSON object on stdout whose `error` carries " +
+		"`code`, `message`, `suggestion` and `configPath`; the exit code is 2 (validation), 3 (environment) " +
+		"or 1 (runtime).\n")
+	b.WriteString("- `provisioning.position_reset_refused`: a plan, or a source removed from or renamed in " +
+		"`pipelines.path`, would delete a stored source position. `pipelines apply` and `deploy` need " +
+		"`--allow-position-reset` for the reviewed plan; a restart refuses and leaves the pipeline stopped unless " +
+		"the server is started with `--pipelines.allow-position-reset=<pipeline id>` for that one start.\n")
+	b.WriteString("- `provisioning.pipeline_origin_unknown`: after a restart a pipeline that is not in `pipelines.path` " +
+		"and has no recorded origin is kept with its connectors and positions but stopped, never resumed. " +
+		"Resolve it with `conduit pipelines apply <file> --yes` and then start it.\n\n")
 
 	b.WriteString("## MCP tools\n")
 	fmt.Fprintf(&b, "- Read: %s\n", joinToolNames(d.readTools()))
@@ -98,12 +212,102 @@ func renderLLMSTxt(d generatedData) string {
 	b.WriteString("- [docker-compose quickstart](https://github.com/ConduitIO/conduit/tree/main/deploy/docker-compose): " +
 		"`docker compose up -d --wait` starts a pinned, signed image with a running pipeline; state on a named volume.\n")
 	b.WriteString("- [systemd, ECS and Nomad examples](https://github.com/ConduitIO/conduit/tree/main/deploy): " +
-		"examples, not supported products. Set the stop timeout above 30 s so SIGTERM can drain; probes are " +
-		"`/healthz` (liveness) and `/readyz` (readiness); the API is unauthenticated.\n")
+		"examples, not supported products. Set the stop timeout a few seconds above `shutdown.timeout` (30 s by default) so SIGTERM can drain; probes are " +
+		"`/healthz` (liveness) and `/readyz` (readiness), both open without the API token.\n")
 	b.WriteString("- [Ambient cloud credentials](https://github.com/ConduitIO/conduit/blob/main/docs/operations/ambient-credentials.md): " +
 		"built-in connectors use the host's identity (for example the AWS default chain) only when the operator sets " +
 		"`connectors.ambient-credentials.enabled=true` with exact `allow-resources`; a pipeline must name `builtin:s3`. " +
-		"Off by default.\n\n")
+		"Off by default.\n")
+	b.WriteString("- [Environment variables in settings](https://github.com/ConduitIO/conduit/blob/main/docs/operations/env-allowlist.md): " +
+		"`${VAR}` in a connector or processor setting expands only for names the operator lists in `env.allow`; " +
+		"otherwise `config.env_var_not_allowed`. Off by default; not settable over the API. " +
+		"In a Go template inside a setting, write `$$x` for a literal `$x` (`{{ $$x := .Key }}`); a bare `$x` is read as a reference and refused. " +
+		"A processor `condition` is not resolved, so it uses `$x` as written.\n")
+	b.WriteString("- [Outbound HTTP from built-in processors](https://github.com/ConduitIO/conduit/blob/main/docs/operations/outbound-http-egress.md): " +
+		"`webhook.http`, `ollama.request`, `openai.*` and `cohere.*` refuse private, loopback, link-local and metadata addresses " +
+		"(`processor.egress_blocked`), on every redirect hop, and ignore proxy variables; the operator exempts exact destinations with " +
+		"`processors.egress.builtin-allow`.\n")
+	b.WriteString("- [Connector egress](https://github.com/ConduitIO/conduit/blob/main/docs/operations/connector-egress.md): " +
+		"built-in connectors never connect to a cloud metadata endpoint (`connector.egress_blocked`); API writers are trusted to choose other targets, " +
+		"and the operator can confine them with `connectors.egress.allow`.\n")
+	b.WriteString("- [Standalone processor timeout](https://github.com/ConduitIO/conduit/blob/main/docs/operations/processor-timeout.md): " +
+		"a standalone (WASM) processor's `Process` call is limited by the processor setting `sdk.process.timeout` (Go duration, default `5m`, read by Conduit and not sent to the processor). " +
+		"On timeout the guest is terminated, the records are nacked with `processor.timeout` and the pipeline degrades; an invalid value is `processor.invalid_process_timeout`. " +
+		"Conduit runs guests with wazero close-on-context-done so a hung guest can be stopped, which makes guest code about 3x to 5x slower per call.\n")
+	b.WriteString("- [Migrated transform chain rejected a record](https://github.com/ConduitIO/conduit/blob/main/docs/operations/smt-record-rejected.md): " +
+		"a pipeline written by `migrate kafka-connect` degrades, instead of recovering, on a record Kafka Connect also fails (`errors.tolerance=none`). " +
+		"The codes are `smt.record_rejected` (the `error` processor's `code` setting; the only accepted value), `flatten.key_collision`, `flatten.not_structured`, " +
+		"`field.set.from_missing` and `field.set.side_not_structured`, all on the closed engine-fatal list under the default dead-letter queue. " +
+		"Nothing is acked or dropped; fix the chain or the data and restart.\n")
+	b.WriteString("- [Pipeline stuck in Recovering](https://github.com/ConduitIO/conduit/blob/main/docs/operations/pipeline-recovering.md): " +
+		"a `Recovering` pipeline's status error names the cause (`cause: nack_no_progress`, `cause: nack` or `cause: other`), the error that ended the last run and, " +
+		"for `nack_no_progress`, the source, position and count of consecutive recoveries with no new record acked; " +
+		"`conduit_pipeline_recoveries_total{pipeline_name,cause}` counts recoveries. A rising `nack_no_progress` count means a record the destination rejects " +
+		"and the default dead-letter queue does not take. `pipelines.error-recovery.max-same-record-retries` (default `-1`, off; the default will change to `10` " +
+		"in a future release) degrades the pipeline with `pipeline.record_recovery_exhausted` after that many such recoveries of one source; nothing is acked or dropped.\n")
+	b.WriteString("- [Debezium-compatible output](https://github.com/ConduitIO/conduit/blob/main/docs/operations/debezium-compatible-output.md): " +
+		"the built-in Postgres source with `debezium.enabled`, a last `debezium.encode` processor and the Kafka destination write Debezium's topics, keys, envelope, " +
+		"Schema Registry subjects and tombstones (compat `2.6` and `3.5`, Avro or JSON). The pipeline is checked when it starts " +
+		"(`debezium.encode_not_last`, `debezium.encode_destination_unsupported`, `debezium.dlq_not_halting`, `debezium.encode_missing`, " +
+		"`debezium.standalone_before_encode`, and the others in " +
+		"[docs/operations/debezium-output-start-checks.md](https://github.com/ConduitIO/conduit/blob/main/docs/operations/debezium-output-start-checks.md)). " +
+		"Not built yet: the snapshot (6c), the `<prefix>.message` events and truncate from the source, and the migrate rules (9). " +
+		"In Debezium mode the source fails with `debezium.logical_message_unsupported` on a logical decoding message and the pipeline retries in `Recovering` while the replication slot holds WAL on the database server (watch `pg_replication_slots` with `pg_wal_lsn_diff`; the disk can fill); setting `debezium.skipLogicalMessages` and restarting (a YAML-provisioned pipeline: restart Conduit; an API pipeline: stop, `PUT` the full connector config with `plugin`, start) skips (and loses) the message. " +
+		"`acks: all` and a Confluent registry are enforced at run time (`KAFKA_ACKS_REQUIRED`, `debezium.registry_not_confluent`), not at start.\n")
+	b.WriteString("- [File access](https://github.com/ConduitIO/conduit/blob/main/docs/operations/file-access.md): " +
+		"the `file` connector and `custom.javascript` (`script.path`, `require()`) are confined to the operator's " +
+		"`connectors.file.allowed-dirs` and `processors.javascript.allowed-dirs` (`config.path_not_allowed`).\n")
+	b.WriteString("- [Durable state commits](https://github.com/ConduitIO/conduit/blob/main/docs/operations/durable-state-commits.md): " +
+		"the badger and SQLite state stores commit to stable storage before an upstream ack is released, so a power loss does not lose acknowledged positions. " +
+		"Startup is refused with `store.durability_unsupported` (badger on a macOS volume without `F_FULLFSYNC`) or `store.not_durable` " +
+		"(Postgres with `fsync=off` or `synchronous_commit=off`). The only opt-out, for badger and SQLite, is `db.allowUnsyncedCommits=true`, " +
+		"logged as a warning on every start. Off by default.\n\n")
+
+	// Static, like Deployment: a runbook link and the exit codes, which no code
+	// path here derives.
+	b.WriteString("## Kafka Connect\n")
+	b.WriteString("- [Lint and diff Kafka Connect configs](https://github.com/ConduitIO/conduit/blob/main/docs/operations/kafka-connect-lint-and-diff.md): " +
+		"`conduit kc lint <input>...` checks connector configs offline (plaintext secrets, unknown keys, `errors.tolerance=all` " +
+		"without a DLQ, KIP-1188 client override risks with `--worker`); `conduit kc diff <old> <new>` classifies changes " +
+		"as identity, behavior, tuning or secret (`--fail-on identity|behavior|any`) and, with `--registry-url` and " +
+		"`--schema SUBJECT=FILE`, checks schema compatibility against a Schema Registry (read-only). Both support `--json`; " +
+		"exit 0 clean, 2 on findings or bad input, 3 when the registry is unreachable (never a pass). " +
+		"MCP: `kc_lint`, `kc_diff` (config diff only).\n")
+	b.WriteString("- [Debezium settings the cutover refuses](https://github.com/ConduitIO/conduit/blob/main/docs/operations/kafka-connect-cutover-preflight.md): " +
+		"`conduit migrate kafka-connect --import-offset --dry-run` refuses, with a blocking note, a Debezium Postgres config under which the cutover or going back can skip changes: " +
+		"`migrate.kafka_connect.slot_drop_on_stop`, `migrate.kafka_connect.lsn_flush_mode_unsupported`, `migrate.kafka_connect.slot_advance_on_start_unsupported`, `migrate.kafka_connect.config_masked`. " +
+		"Neither `--accept-gaps` nor `--accept-gap-code` accepts one: change the setting on Debezium and re-run. " +
+		"`migrate.kafka_connect.lossy_source_config` warns when Debezium itself drops changes (`errors.tolerance=all`, `skipped.operations`, `column.exclude.list`, a Filter transform). " +
+		"`conduit kc lint --for-cutover` reads the same predicates. Notes carry `code`, `blocking`, `reason`, `fix` in `--json`.\n")
+	b.WriteString("- [Transform chains migrate does not translate](https://github.com/ConduitIO/conduit/blob/main/docs/operations/kafka-connect-smt-refusals.md): " +
+		"`conduit migrate kafka-connect` translates a transform chain all or nothing, and only transforms it reproduces exactly: " +
+		"`Filter`, `TopicNameMatches` (Debezium Postgres, S3 sink), `HasHeaderKey` (S3 sink), `RegexRouter` (Debezium Postgres), " +
+		"and on Debezium Postgres `ExtractNewRecordState` (default mode), `ExtractField` of `after`, `ReplaceField` exclude and rename, `HoistField`, `InsertField` (static field or topic) and `ValueToKey` after the unwrap; " +
+		"`RecordIsTombstone`, `Flatten` and every other transform are refused. A chain it cannot translate exactly is blocking " +
+		"(`kc.smt_unsupported`, `kc.smt_class_unverified`, `kc.smt_debezium_output`), or translates while a converter may write a " +
+		"column default where Conduit writes NULL (`kc.smt_converter_default`). `--accept-gaps` alone accepts none of them, because " +
+		"the pipeline would run without the chain (a dropped `ReplaceField` exclude delivers a column Kafka Connect removed). " +
+		"Accept each by code with `--accept-gap-code <code>`; the MCP tool `kc_migrate` exposes neither flag.\n\n")
+
+	// Static, like Deployment: the suite lives in conduit-connector-sdk, not in
+	// this module, so there is nothing here to derive it from.
+	b.WriteString("## Building connectors\n")
+	b.WriteString("- [Acceptance suite v2](https://conduitdata.io/docs/developing/connectors/acceptance-suite-v2): " +
+		"`sdk.AcceptanceTestV2` (conduit-connector-sdk v0.16.0+, suite revision 2.0.0) is the bar for Conduit " +
+		"Certified. Claims go in `AcceptanceCapabilities`; `CONDUIT_ACCEPTANCE_REPORT=<path>` writes a JSON report. " +
+		"The report is evidence, not proof: until the registry re-runs the suite, Certified rests on maintainer " +
+		"review and the registry check runs in warning mode. Throughput cases record records/s and fail only on a " +
+		"stall or rejected record; they are not benchmarks.\n")
+	b.WriteString("- [Deprecated classic engine](https://github.com/ConduitIO/conduit/blob/main/docs/operations/classic-engine-deprecated.md): " +
+		"the classic pipeline engine, the default today, is deprecated. Conduit logs `conduit.classic_engine_deprecated` at start " +
+		"whenever it runs (`source=default` or `source=explicit`) and `conduit doctor` reports check `engine.classic_deprecated`; " +
+		"nothing else changes. arch-v2 (`--preview.pipeline-arch-v2`) becomes the default in v0.24, the classic engine is removed in " +
+		"v0.25 and the flag in v0.26. Test pipelines with the flag now; `workers`, dead-letter-queue `sdk.batch.*` and live processor reconfigure differ.\n")
+	b.WriteString("- [Deprecated connector protocol](https://github.com/ConduitIO/conduit/blob/main/docs/operations/plugin-protocol-deprecated.md): " +
+		"a standalone plugin that negotiates connector protocol v2 (Go SDK v0.16 or earlier, the Python SDK) or v1 (the Kafka Connect wrapper) logs " +
+		"`connector.protocol_deprecated` once per process and sets `conduit_plugin_protocol_deprecated` to 1; it still works. " +
+		"Protocol v2 is removed no earlier than v0.24 and v1 no earlier than v0.25. Go connectors rebuild on conduit-connector-sdk v0.17.0 or later; " +
+		"the Python SDK and the Kafka Connect wrapper have no v3 release yet (#3512).\n\n")
 
 	b.WriteString("## Full detail\n")
 	b.WriteString("- [llms-full.txt](llms-full.txt)\n")
@@ -244,6 +448,10 @@ func atxHeadingToBold(line string) (string, bool) {
 
 func renderConnectorsSection(b *strings.Builder, connectors []connectorInfo) {
 	fmt.Fprintf(b, "## 2. Built-in connectors (%d)\n\n", len(connectors))
+	if note := sourceBatchingNote(connectors); note != "" {
+		b.WriteString(note + "\n\n")
+	}
+	b.WriteString(destinationBatchingNote(connectors) + "\n\n")
 
 	for _, c := range connectors {
 		fmt.Fprintf(b, "### %s (%s)\n\n", c.Name, c.Version)

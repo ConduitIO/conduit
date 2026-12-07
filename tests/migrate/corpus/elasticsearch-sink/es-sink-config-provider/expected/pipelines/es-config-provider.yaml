@@ -1,0 +1,22 @@
+version: "2.2"
+pipelines:
+  - id: es-config-provider
+    status: stopped
+    description: Migrated from Kafka Connect connector "es-config-provider" (io.confluent.connect.elasticsearch.ElasticsearchSinkConnector) by conduit <VERSION>; report sha256:<REPORT_SHA256>
+    connectors:
+      - id: source
+        type: source
+        plugin: builtin:kafka
+        settings:
+          groupID: connect-es-config-provider
+          readFromBeginning: "true"
+          servers: ${KC_ES_CONFIG_PROVIDER_SOURCE_SERVERS}
+          topics: orders
+      - id: destination
+        type: destination
+        plugin: elasticsearch
+        settings:
+          host: http://es.internal.example:9200
+          password: ${ES_PASSWORD}
+          username: ${KC_ES_CONFIG_PROVIDER_CONNECTION_USERNAME}
+          version: ${KC_ES_CONFIG_PROVIDER_ES_VERSION}

@@ -127,19 +127,21 @@ func (p *conduitProcess) output() string {
 	return strings.Join(p.lines, "\n")
 }
 
-func startConduit(t *testing.T, bin, dir, awaited string) *conduitProcess {
+func startConduit(t *testing.T, bin, dir, awaited string, extra ...string) *conduitProcess {
 	t.Helper()
-	cmd := exec.CommandContext(
-		context.Background(), bin, "run",
+	args := append([]string{
+		"run",
 		"--pipelines.path", filepath.Join(dir, "pipelines"),
 		"--connectors.path", filepath.Join(dir, "connectors"),
 		"--processors.path", filepath.Join(dir, "processors"),
+		"--connectors.file.allowed-dirs", dir,
 		"--db.type", "badger",
 		"--db.badger.path", filepath.Join(dir, "db"),
 		"--api.enabled=false",
 		"--log.format", "json",
 		"--log.level", "info",
-	)
+	}, extra...)
+	cmd := exec.CommandContext(context.Background(), bin, args...)
 	cmd.Dir = dir
 	// fixed environment: nothing from the test's environment leaks in
 	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + dir}
@@ -228,6 +230,10 @@ pipelines:
         plugin: standalone:log
         settings:
           level: warn
+          # conduit-connector-log v0.8.0 logs only hashes unless payload is
+          # true (GHSA-5c9c-5rf5-2r5q); loggedPayloads needs the payloads to
+          # check that every record was written (invariant 3).
+          payload: "true"
           sdk.batch.size: "%d"
           sdk.batch.delay: %q
 `, input, standaloneBatchSize, batchDelay)
@@ -238,7 +244,8 @@ pipelines:
 }
 
 // loggedPayloads returns how often each record payload was logged by the
-// destination (the log connector logs every record it is asked to write).
+// destination (the log connector logs every record it is asked to write, in
+// full because the pipeline sets payload:true).
 func loggedPayloads(t *testing.T, out string) map[string]int {
 	t.Helper()
 	got := map[string]int{}
@@ -254,7 +261,10 @@ func loggedPayloads(t *testing.T, out string) map[string]int {
 			} `json:"record"`
 		}
 		if err := json.Unmarshal([]byte(line), &l); err != nil {
-			continue // not a record line
+			// A line that carries a record but does not parse must fail the
+			// test, not be skipped: skipping it would report its record as
+			// never written, or hide a duplicate.
+			t.Fatalf("destination log line carries a record but does not parse: %v\n%.400s", err, line)
 		}
 		p, err := base64.StdEncoding.DecodeString(l.Record.Payload.After)
 		if err != nil {

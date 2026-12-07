@@ -50,7 +50,7 @@ job "conduit" {
       driver = "docker"
 
       config {
-        image   = "ghcr.io/conduitio/conduit:v0.20.2"
+        image   = "ghcr.io/conduitio/conduit:v0.22.2"
         ports   = ["http"]
         volumes = ["local/pipelines:/app/pipelines:ro"]
       }
@@ -60,6 +60,17 @@ job "conduit" {
         CONDUIT_DB_TYPE        = "badger"
         CONDUIT_DB_BADGER_PATH = "/alloc/data/conduit.db"
         CONDUIT_LOG_FORMAT     = "json"
+      }
+
+      # The API token, from a Nomad Variable (nomad var put nomad/jobs/conduit
+      # api_token=$(openssl rand -hex 32)). Conduit listens on all interfaces in
+      # the container and refuses to start without a token.
+      template {
+        destination = "secrets/api-token.env"
+        env         = true
+        data        = <<-EOT
+          CONDUIT_API_TOKEN={{ with nomadVar "nomad/jobs/conduit" }}{{ .api_token }}{{ end }}
+        EOT
       }
 
       template {

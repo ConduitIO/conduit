@@ -138,3 +138,35 @@ func TestRegistry_ChaosProcessor(t *testing.T) {
 		is.Equal("standalone:chaos-processor@v1.3.5", string(fn))
 	})
 }
+
+// TestRegistry_LiveRuntime_TerminatesSpinningGuest pins the runtime the live
+// Registry builds: close-on-context-done must be on, or a guest in a CPU loop
+// cannot be stopped and blocks Go's stop-the-world for every pipeline (#3001).
+// It goes through NewRegistry on purpose; the other timeout tests build their own
+// runtime and would stay green if the Registry's were switched off.
+func TestRegistry_LiveRuntime_TerminatesSpinningGuest(t *testing.T) {
+	ctx := context.Background()
+	is := is.New(t)
+
+	reg, err := NewRegistry(log.Nop(), testPluginHangDir, schema.NewInMemoryService())
+	is.NoErr(err)
+
+	p, err := reg.NewProcessor(ctx, plugin.FullName("standalone:hang-processor@v1.0.0"), "test-processor", egress.DenyAll())
+	is.NoErr(err)
+	wp := p.(*wasmProcessor)
+	is.NoErr(wp.Open(ctx))
+	wp.processTimeout = 300 * time.Millisecond
+
+	done := make(chan struct{})
+	go func() { defer close(done); _ = wp.Process(ctx, hangRecords("spin", 1)) }()
+	select {
+	case <-done:
+	case <-time.After(time.Minute):
+		t.Fatal("Process did not return after its timeout")
+	}
+	select {
+	case <-wp.moduleStopped:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the spinning guest is still running: the live runtime has no close-on-context-done")
+	}
+}

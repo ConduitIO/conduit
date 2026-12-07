@@ -1,0 +1,317 @@
+{
+  "reportVersion": 1,
+  "generator": {
+    "conduit": "<VERSION>",
+    "rules": [
+      {
+        "class": "(shared)",
+        "rulesVersion": 1,
+        "upstream": {
+          "name": "kafka",
+          "version": "4.2"
+        }
+      },
+      {
+        "class": "io.debezium.connector.mysql.MySqlConnector",
+        "rulesVersion": 1,
+        "upstream": {
+          "name": "debezium",
+          "version": "3.7.1.Final"
+        }
+      }
+    ]
+  },
+  "summary": {
+    "connectors": 1,
+    "keys": 15,
+    "translated": 7,
+    "approximated": 2,
+    "unsupported": 6,
+    "blocking": 11
+  },
+  "connectors": [
+    {
+      "name": "mysql-source",
+      "class": "io.debezium.connector.mysql.MySqlConnector",
+      "role": "source",
+      "pipeline": "pipelines/mysql-source.yaml",
+      "pipelineStatus": "stopped",
+      "target": {
+        "source": "mysql",
+        "destination": "builtin:kafka"
+      },
+      "entries": [
+        {
+          "key": "connector.class",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/connector.class"
+          },
+          "reason": "Selects the rule file and the Conduit plugins.",
+          "blocking": false
+        },
+        {
+          "key": "tasks.max",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/tasks.max"
+          },
+          "reason": "One task, one reader.",
+          "blocking": false
+        },
+        {
+          "key": "snapshot.locking.mode",
+          "status": "approximated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/snapshot.locking.mode"
+          },
+          "code": "kc.key_approximated",
+          "reason": "No record is lost: the mysql source takes FLUSH TABLES <the tables it resolved> WITH READ LOCK, records the binlog position P0 under that lock, releases it, and only then reads rows, so CDC replays every change after P0 (at-least-once; a row can arrive twice). The difference is consistency, not loss. Debezium holds one global read lock briefly and then reads every table inside one REPEATABLE READ transaction, a single point in time across tables. The source reads each table after the unlock, in key-ordered chunks (a REPEATABLE READ transaction only for tables with a composite key), so tables are read at different times, and for a table with a single-column key a row can show a state newer than the CDC events replayed after it, converging when the replay reaches the end. The lock covers the resolved tables, not the whole server.",
+          "blocking": false
+        },
+        {
+          "key": "database.hostname",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/database.hostname"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/dsn"
+          },
+          "reason": "Becomes part of the source's dsn.",
+          "blocking": false
+        },
+        {
+          "key": "database.port",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/database.port"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/dsn"
+          },
+          "reason": "Becomes part of the source's dsn.",
+          "blocking": false
+        },
+        {
+          "key": "database.user",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/database.user"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/dsn"
+          },
+          "reason": "Becomes part of the source's dsn.",
+          "blocking": false
+        },
+        {
+          "key": "database.password",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/database.password"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/dsn",
+            "env": "KC_MYSQL_SOURCE_SOURCE_DSN"
+          },
+          "reason": "Becomes part of the source's dsn, which is then one variable the operator writes whole (see the connection-variable note). The value goes into the variable KC_MYSQL_SOURCE_SOURCE_DSN, which holds the whole dsn (see secrets.env.template).",
+          "blocking": false,
+          "secret": true
+        },
+        {
+          "key": "database.server.id",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/database.server.id"
+          },
+          "code": "kc.key_unsupported",
+          "reason": "The mysql source does not expose its replication server id. Two replicas with one id disconnect each other, so make sure the pipeline does not reuse this id while the Kafka Connect connector still runs.",
+          "fix": "Stop the Kafka Connect connector before the pipeline starts, as for any cutover.",
+          "blocking": false
+        },
+        {
+          "key": "topic.prefix",
+          "status": "approximated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/topic.prefix"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/1/settings/topic"
+          },
+          "code": "kc.key_approximated",
+          "reason": "Becomes the destination topic <prefix>.<database>.<table>, which reproduces Debezium's topic names. The records on them are not Debezium records (see kc.output_shape_differs), so a consumer that reads the topic by name still breaks.",
+          "fix": "Accept the difference with --accept-gaps after checking the consumers.",
+          "blocking": true
+        },
+        {
+          "key": "table.include.list",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/table.include.list"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/tables"
+          },
+          "reason": "Every entry is in database inventory, which becomes the database of the source's dsn. Each table is written anchored and case-insensitive ((?i)^name$): the source reads a tables entry as an unanchored, case-sensitive Go regular expression, so a plain name would also select every table whose name contains it, and a case-sensitive anchor would miss a table whose case differs from the entry, which Debezium reads. The tables are resolved when the pipeline starts, and a table with no primary key fails the snapshot at start unless tableConfig.<table>.sortingColumn is set (error mysql.snapshot.table_without_key).",
+          "blocking": false
+        },
+        {
+          "key": "schema.history.internal.kafka.bootstrap.servers",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/schema.history.internal.kafka.bootstrap.servers"
+          },
+          "code": "kc.key_unsupported",
+          "reason": "The schema history topic is not used: the mysql source reads the live schema, so a DDL change replayed across the cutover window is untested.",
+          "fix": "Do not run DDL on the captured tables between stopping Kafka Connect and the pipeline's snapshot.",
+          "blocking": false
+        },
+        {
+          "key": "schema.history.internal.kafka.topic",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/schema.history.internal.kafka.topic"
+          },
+          "code": "kc.key_unsupported",
+          "reason": "The schema history topic is not used: the mysql source reads the live schema, so a DDL change replayed across the cutover window is untested.",
+          "fix": "Do not run DDL on the captured tables between stopping Kafka Connect and the pipeline's snapshot.",
+          "blocking": false
+        },
+        {
+          "key": "transforms",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/transforms"
+          },
+          "code": "kc.smt_class_unverified",
+          "reason": "The transform chain is not translated, so no processor of it is written: transform unwrap: Kafka Connect's transform behaviour is not verified for this connector (source plugin mysql). Even a transform that reshapes nothing, such as a Filter or a predicate, rests on premises about the records that are verified only for the Debezium Postgres source, the Kafka sink and the Kafka mirror source.",
+          "fix": "Make every transform of the chain translatable (see the entries of each), or keep this connector on Kafka Connect. With --accept-gaps the pipeline runs without any of the chain's transforms.",
+          "blocking": true
+        },
+        {
+          "key": "transforms.unwrap.type",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/transforms.unwrap.type"
+          },
+          "code": "kc.smt_class_unverified",
+          "reason": "Kafka Connect's transform behaviour is not verified for this connector (source plugin mysql). Even a transform that reshapes nothing, such as a Filter or a predicate, rests on premises about the records that are verified only for the Debezium Postgres source, the Kafka sink and the Kafka mirror source.",
+          "fix": "Keep this connector on Kafka Connect until its class has a verified oracle suite, or run the pipeline without the chain with --accept-gaps and --accept-gap-code kc.smt_class_unverified.",
+          "blocking": true
+        },
+        {
+          "key": "transforms.unwrap.drop.tombstones",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/transforms.unwrap.drop.tombstones"
+          },
+          "code": "kc.smt_class_unverified",
+          "reason": "Part of the transform unwrap (io.debezium.transforms.ExtractNewRecordState), which is not translated. Kafka Connect's transform behaviour is not verified for this connector (source plugin mysql). Even a transform that reshapes nothing, such as a Filter or a predicate, rests on premises about the records that are verified only for the Debezium Postgres source, the Kafka sink and the Kafka mirror source.",
+          "fix": "Keep this connector on Kafka Connect until its class has a verified oracle suite, or run the pipeline without the chain with --accept-gaps and --accept-gap-code kc.smt_class_unverified.",
+          "blocking": true
+        }
+      ],
+      "notes": [
+        {
+          "code": "kc.output_shape_differs",
+          "reason": "Debezium-compatible output mode for MySQL is not available. The mysql source emits OpenCDC records, not the Debezium envelope (before/after structs, source, op, ts_ms), its schemas or its change topics, so consumers of the Debezium envelope break. The values differ too, as the connector v0.6.0 writes them: a NULL column becomes the zero value of its type (0, an empty string, false) instead of null, DECIMAL and NUMERIC become double (precision is lost beyond about 15 significant digits), DATE, TIME, DATETIME and TIMESTAMP become strings, BIT becomes a fixed[8], and a BIGINT UNSIGNED above 9223372036854775807 stops the source. The key is encoded differently and the Kafka destination partitions by a hash of it, so a key can move to another partition across the cutover (invariant 4: per-partition order). The pipeline starts with a new snapshot: no Debezium offset is imported for MySQL, so every row is delivered again.",
+          "fix": "Keep this connector on Kafka Connect until the Debezium output mode and strict types ship for MySQL (#3032, #3040; the silent NULL and DECIMAL coercion is issue 191 of the Conduit MySQL connector repository). Or accept it explicitly with --accept-gaps --accept-gap-code kc.output_shape_differs after checking that no consumer depends on null, decimal or the envelope. --accept-gaps alone does not accept this note.",
+          "blocking": true,
+          "rule": "debezium-mysql/notes/kc.output_shape_differs"
+        },
+        {
+          "code": "kc.key_approximated",
+          "reason": "The database inventory becomes the database of the source's dsn, which names it exactly. Debezium matches database names case-insensitively, so on a case-sensitive server (lower_case_table_names=0) that has both inventory and a case variant of it (for example Inventory), Debezium reads both and the pipeline reads only inventory. The mysql source does not refuse that setup. If only the variant exists, the source fails at start with an unknown database.",
+          "fix": "Check the server: SELECT schema_name FROM information_schema.schemata WHERE LOWER(schema_name) = 'inventory' must return exactly one row, named inventory. Then accept with --accept-gaps, or keep this connector on Kafka Connect.",
+          "blocking": true,
+          "rule": "mysql-pipeline/database-case"
+        },
+        {
+          "code": "kc.setting_required",
+          "reason": "Parts of the source's dsn are not known to migrate (database.password, tls: a secret, a config-provider reference or a value the operator decides), and migrate never puts a variable into one part of a connection string: Conduit substitutes a variable without encoding it, so a value with '@', '/', '?', a space or a quote would change the host or another part. The whole dsn is the variable KC_MYSQL_SOURCE_SOURCE_DSN.",
+          "fix": "Set KC_MYSQL_SOURCE_SOURCE_DSN to the complete dsn, `debezium:{database.password}@tcp(mysql.internal.example:3306)/inventory?tls={tls: true, skip-verify, preferred or false}`, with the placeholders filled in; write the password as it is (go-sql-driver reads it between the first ':' and the last '@' before the last '/'), a user without ':' and a database without '/', and query-escape every parameter value, or a parameter is added or changed (tls=false&...) (see secrets.env.template).",
+          "blocking": false,
+          "rule": "mysql-pipeline/connection-variable"
+        },
+        {
+          "code": "kc.setting_required",
+          "reason": "The builtin:kafka destination requires servers, and no key of the Kafka Connect config sets it; the pipeline references ${KC_MYSQL_SOURCE_DESTINATION_SERVERS} instead.",
+          "fix": "Set KC_MYSQL_SOURCE_DESTINATION_SERVERS in the environment (see secrets.env.template), or pass the worker file with --worker if it holds bootstrap.servers.",
+          "blocking": true,
+          "rule": "required/destination/servers"
+        },
+        {
+          "code": "kc.converter_unknown",
+          "reason": "Neither the connector nor a worker file sets key.converter, so the format Kafka Connect used is unknown.",
+          "fix": "Pass the worker properties with --worker, or set key.converter on the connector, then re-run.",
+          "blocking": true,
+          "rule": "shared/converters/key.converter"
+        },
+        {
+          "code": "kc.converter_unknown",
+          "reason": "Neither the connector nor a worker file sets value.converter, so the format Kafka Connect used is unknown.",
+          "fix": "Pass the worker properties with --worker, or set value.converter on the connector, then re-run.",
+          "blocking": true,
+          "rule": "shared/converters/value.converter"
+        },
+        {
+          "code": "kc.secret_plaintext",
+          "reason": "The input holds at least one secret as a literal value. Where migrate used the setting it wrote a variable reference instead (a dropped setting has no variable), but the input file itself contains the secret.",
+          "fix": "Fill the variables in secrets.env.template from your secret store, and replace the literal in the Kafka Connect config with a config-provider reference.",
+          "blocking": false,
+          "rule": "secrets"
+        },
+        {
+          "code": "kc.default_differs",
+          "reason": "database.ssl.mode is absent, so Debezium uses preferred and encrypts the connection when the server offers TLS. migrate does not write a source dsn without a TLS decision: the default dsn is plaintext, which would be a TLS downgrade. The dsn is a variable the operator writes with its tls parameter.",
+          "fix": "Set database.ssl.mode=disabled to accept a plaintext connection, or set the tls parameter of the source's dsn (see secrets.env.template) to true, skip-verify, preferred or false and check that the connection is encrypted.",
+          "blocking": true,
+          "rule": "debezium-mysql/defaults/database.ssl.mode"
+        },
+        {
+          "code": "kc.default_differs",
+          "reason": "include.schema.changes is absent, so Debezium writes schema change events to the topic named by topic.prefix; Conduit does not.",
+          "fix": "Set include.schema.changes=false after checking that no consumer reads that topic, or accept the difference with --accept-gaps.",
+          "blocking": true,
+          "rule": "debezium-mysql/defaults/include.schema.changes"
+        },
+        {
+          "code": "kc.default_differs",
+          "reason": "Kafka Connect does not retry a failed operation by default (errors.retry.timeout=0). Conduit restarts a failed pipeline through pipeline recovery, so a transient failure that stopped the connector may not stop the pipeline.",
+          "blocking": false,
+          "rule": "shared/defaults/errors.retry.timeout"
+        },
+        {
+          "code": "kc.default_differs",
+          "reason": "Kafka Connect's default header converter types header values; Conduit carries headers as metadata strings.",
+          "blocking": false,
+          "rule": "shared/defaults/header.converter"
+        }
+      ],
+      "transforms": [
+        {
+          "alias": "unwrap",
+          "class": "io.debezium.transforms.ExtractNewRecordState",
+          "status": "unsupported"
+        }
+      ]
+    }
+  ],
+  "acceptedGaps": []
+}

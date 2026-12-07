@@ -5,6 +5,17 @@ on:
     branches: [ main, 'release/**' ]
   pull_request:
 
+env:
+  # Resolve ConduitIO modules directly from GitHub (skips proxy.golang.org +
+  # sum.golang.org index lag on fresh tags); third-party deps still use both.
+  GOPRIVATE: github.com/conduitio/*
+  GONOSUMDB: github.com/conduitio/*
+
+# Least privilege: declared so this workflow does not inherit the repository's
+# default token scope. It only reads the repository (runs golangci-lint).
+permissions:
+  contents: read
+
 jobs:
   golangci-lint:
     runs-on: ubuntu-latest

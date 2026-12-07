@@ -1,0 +1,37 @@
+# Build context exclusions. There was no .dockerignore, so every `docker build`
+# copied the whole working tree — 666 MB of Terraform provider cache, the
+# committed benchmark results and every local run's output. On 2026-11-28 that
+# filled the Docker disk and the build died with
+# "ResourceExhausted: failed to copy files: ... no space left on device",
+# naming terraform-provider-aws_v5.100.0_x5 as the file it could not write.
+#
+# .git is deliberately NOT excluded: the Makefile stamps the binary's version
+# with `git describe --tags --dirty`, and without .git that silently produces an
+# image whose version string is empty.
+
+# Terraform provider binaries, fetched per machine. Hundreds of MB, needed by
+# nobody inside the image.
+**/.terraform/
+**/.terraform.lock.hcl
+*.tfstate
+*.tfstate.*
+
+# Benchmark output: the committed AWS results and every local run's directory.
+benchi/*/results/
+benchi/*/results-aws/
+benchi/*/loader/loader
+benchi/*/loader/loader-linux-amd64
+
+# Built binaries and local tooling.
+/conduit
+/conduit.exe
+/dist/
+/.claude/worktrees/
+
+# Local editor and OS noise.
+.DS_Store
+*.swp
+
+# Nothing in the image reads these.
+/docs/
+/.github/

@@ -55,10 +55,9 @@ import (
 // anything in this type, which only owns the lifecycle (Open/Close), never
 // the per-batch execution.
 //
-// A pipeline's DLQ is deliberately NOT part of Sink: slice 3b gives every
-// source its own DLQ connector (see buildDLQ's per-source naming), so DLQ
-// Open/Close stays exactly where it already was - inside Worker.Open/Close,
-// via the w.DLQ field, entirely outside the TaskNode graph Sink walks.
+// A pipeline's DLQ is deliberately NOT part of Sink: it is one connector shared
+// by every source's Worker (see DLQ), opened and closed through each Worker's
+// Open/Close by reference count, entirely outside the TaskNode graph Sink walks.
 type Sink struct {
 	// roots holds one or more independent shared subtrees. Normally exactly
 	// one (the shared pipeline-processor chain, whose own tail already fans

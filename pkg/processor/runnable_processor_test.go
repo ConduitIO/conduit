@@ -16,7 +16,6 @@ package processor
 
 import (
 	"context"
-	"strings"
 	"testing"
 	"time"
 
@@ -27,6 +26,7 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/inspector"
+	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/custom"
 	"github.com/conduitio/conduit/pkg/plugin/processor/egress"
 	"github.com/conduitio/conduit/pkg/plugin/processor/mock"
 	"github.com/matryer/is"
@@ -366,9 +366,8 @@ func TestRunnableProcessor_Process_ConditionError(t *testing.T) {
 	gotRec, gotErr := gotRecs[0].(sdk.ErrorRecord)
 	is.True(gotErr)
 	is.Equal(
-		"failed evaluating condition: error converting the condition go-template output to boolean, "+
-			"strconv.ParseBool: parsing \"junk\": invalid syntax: strconv.ParseBool: parsing \"junk\": "+
-			"invalid syntax",
+		"failed evaluating condition: error converting the condition go-template output to boolean: "+
+			"the output is not a boolean",
 		gotRec.Error.Error(),
 	)
 }
@@ -420,100 +419,47 @@ func TestRunnableProcessor_Process_Batch(t *testing.T) {
 	is.Equal(wantRecs, gotRecs)
 }
 
-// batchTestProcessor is a sdk.Processor that also implements sdk.BatchProcessor,
-// so the batch wiring in RunnableProcessor.process can be exercised directly.
-type batchTestProcessor struct {
-	sdk.UnimplementedProcessor
-
-	processBatchCalls int
-	processCalls      int
-	// wrongLength makes ProcessBatch return one result regardless of the input
-	// length, violating the 1:1 index contract.
-	wrongLength bool
-}
-
-func (b *batchTestProcessor) Specification() (sdk.Specification, error) {
-	return sdk.Specification{Name: "batch-test", Stateless: true}, nil
-}
-
-func (b *batchTestProcessor) Process(_ context.Context, records []opencdc.Record) []sdk.ProcessedRecord {
-	b.processCalls++
-	out := make([]sdk.ProcessedRecord, len(records))
-	for i, r := range records {
-		out[i] = sdk.SingleRecord(r)
-	}
-	return out
-}
-
-func (b *batchTestProcessor) ProcessBatch(_ context.Context, records []opencdc.Record) ([]sdk.ProcessedRecord, error) {
-	b.processBatchCalls++
-	if b.wrongLength {
-		return []sdk.ProcessedRecord{sdk.SingleRecord(records[0])}, nil
-	}
-	out := make([]sdk.ProcessedRecord, len(records))
-	for i, r := range records {
-		out[i] = sdk.SingleRecord(r)
-	}
-	return out, nil
-}
-
-func TestRunnableProcessor_Process_TakesBatchSurface(t *testing.T) {
+// TestRunnableProcessor_Process_IsolatesInputOnError is the regression test for
+// #3153: custom.javascript mutates its input in place and then throws, so the
+// record the engine nacks (and writes to the DLQ) is the half-edited input.
+// The processor invocation boundary must hand the processor a deep copy, so a
+// mutating-then-failing processor leaves the engine's record — and therefore
+// the record the DLQ and sibling branches see — unchanged by construction.
+func TestRunnableProcessor_Process_IsolatesInputOnError(t *testing.T) {
 	is := is.New(t)
 	ctx := context.Background()
-	inst := newTestInstance()
-	recsIn := []opencdc.Record{
-		{Key: opencdc.RawData("a")},
-		{Key: opencdc.RawData("b")},
-	}
 
-	proc := &batchTestProcessor{}
-	underTest := newRunnableProcessor(proc, nil, inst)
+	js := custom.NewJavascriptProcessor(log.Nop())
+	is.NoErr(js.Configure(ctx, config.Config{"script": `
+		function process(r) {
+			r.Payload.After.nested.x = "half-written";
+			r.Metadata["touched"] = "yes";
+			throw new Error("boom");
+		}`}))
+	is.NoErr(js.Open(ctx))
+	defer func() { _ = js.Teardown(ctx) }()
 
-	out := underTest.Process(ctx, recsIn)
+	underTest := newRunnableProcessor(js, nil, newTestInstance())
 	defer underTest.Close()
 
-	is.Equal(1, proc.processBatchCalls)
-	is.Equal(0, proc.processCalls) // ProcessBatch was taken, Process was not
-	is.Equal(2, len(out))
-	_, ok := out[0].(sdk.SingleRecord)
-	is.True(ok)
-}
-
-func TestRunnableProcessor_Process_WrongLengthRejectsBatch(t *testing.T) {
-	is := is.New(t)
-	ctx := context.Background()
-	inst := newTestInstance()
-	recsIn := []opencdc.Record{
-		{Key: opencdc.RawData("a")},
-		{Key: opencdc.RawData("b")},
+	in := opencdc.Record{
+		Position:  opencdc.Position("p1"),
+		Operation: opencdc.OperationCreate,
+		Metadata:  opencdc.Metadata{},
+		Payload: opencdc.Change{After: opencdc.StructuredData{
+			"nested": map[string]any{"x": 1, "items": []any{"a", "b"}},
+		}},
 	}
+	before := in.Clone()
 
-	proc := &batchTestProcessor{wrongLength: true}
-	underTest := newRunnableProcessor(proc, nil, inst)
+	out := underTest.Process(ctx, []opencdc.Record{in})
 
-	out := underTest.Process(ctx, recsIn)
-	defer underTest.Close()
+	_, ok := out[0].(sdk.ErrorRecord)
+	is.True(ok) // the script threw, so the processor returns an ErrorRecord
 
-	// Invariant 3: the whole batch is rejected without committing — one
-	// ErrorRecord per input record, so nothing is dropped or half-applied.
-	is.Equal(2, len(out))
-	for _, r := range out {
-		er, ok := r.(sdk.ErrorRecord)
-		is.True(ok)
-		is.True(strings.Contains(er.Error.Error(), "returned 1 results for 2 records"))
-	}
-}
-
-func TestRunnableProcessor_Stateless(t *testing.T) {
-	is := is.New(t)
-	inst := newTestInstance()
-
-	proc := &batchTestProcessor{} // Specification() declares Stateless: true
-	underTest := newRunnableProcessor(proc, nil, inst)
-	defer underTest.Close()
-
-	is.True(underTest.Stateless())
-	is.True(underTest.Stateless()) // cached, does not re-fetch
+	// Invariant 6: the input record the engine holds — what it nacks to the DLQ —
+	// is unchanged; the processor only ever saw a deep copy.
+	is.Equal(before, in)
 }
 
 func newTestInstance() *Instance {

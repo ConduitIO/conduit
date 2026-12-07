@@ -264,8 +264,22 @@ func (r *Rule) outcomeFor(v kcmigrate.Value) (Outcome, *Action) {
 	return r.Values[len(r.Values)-1].Outcome, nil
 }
 
+// BlockSinksKind is the one emit kind an unsupported outcome keeps: it
+// writes nothing, and decides per pipeline whether the entry blocks (a
+// worker key only sink connectors read).
+const BlockSinksKind = "block-sinks"
+
+// SMTKind claims a single message transform or predicate key for the SMT
+// pass (package kcmigrate/smt), which decides its outcome once the whole
+// chain is known. Applying it writes nothing, like none. The rule's own
+// outcome is a placeholder, unsupported and blocking: the final outcome for
+// a class that produces no pipeline, which the pass never reaches, and
+// replaced for every other class (a claimed key the pass leaves undecided
+// fails the run as an internal error).
+const SMTKind = "smt"
+
 func actionFor(o Outcome, a *Action) *Action {
-	if o.Status == kcmigrate.StatusUnsupported {
+	if o.Status == kcmigrate.StatusUnsupported && (a == nil || (a.Kind != BlockSinksKind && a.Kind != SMTKind)) {
 		return nil
 	}
 	return a
@@ -416,6 +430,16 @@ func (e *Engine) DefaultNotes(c kcmigrate.Connector, workerKeys map[string]bool)
 	set := map[string]bool{}
 	for _, kv := range c.Config {
 		set[kv.Key] = true
+		// A legacy alias sets the key it stands for (table.whitelist is
+		// table.include.list), so the key's absent-default note must not fire.
+		for _, file := range []*File{f, e.shared} {
+			if file == nil {
+				continue
+			}
+			if r, ok := file.exact[kv.Key]; ok && r.AliasOf != "" {
+				set[r.AliasOf] = true
+			}
+		}
 	}
 	var notes []kcmigrate.Note
 	for _, file := range []*File{f, e.shared} {

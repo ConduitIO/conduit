@@ -293,8 +293,8 @@ so the command stays honest if a certification slips.
 | KC key | Conduit | Status |
 | --- | --- | --- |
 | `database.hostname`, `.port`, `.user`, `.dbname`, `.password` | source `url` (`postgres://user:${KC_..._PASSWORD}@host:port/db`) | translated. `database.sslmode` and friends become URL query parameters. |
-| `table.include.list` (comma-separated regexes of `schema.table`) | source `tables` | translated when every entry is a literal name; a regex metacharacter makes it `unsupported` with fix "list the tables explicitly, or use `*`" (blocking). `table.exclude.list`: same. |
-| `schema.include.list` | folded into `tables` | approximated when combined with a table list, otherwise `unsupported`. |
+| `table.include.list` (comma-separated regexes of `schema.table`) | source `tables` | translated when every entry is a literal lowercase `schema.table` in one schema: bare names in `tables` and `search_path=<schema>` in `url` (#3350); a regex metacharacter or anything else makes it `unsupported` (blocking). `table.exclude.list`: unsupported. The mapping design has the full rule. |
+| `schema.include.list` | none | `unsupported` (blocking) in every case; an absent `table.include.list` is blocking too, since the source's `*` reads only `public` (#3350). |
 | `slot.name`, `publication.name` | `logrepl.slotName`, `logrepl.publicationName` | approximated: the pipeline receives generated names (`conduit_<pipeline>`) with reason "separate slot so KC and Conduit can run side by side and rollback stays possible". Non-blocking. Reusing the Debezium names is v0.22. |
 | `plugin.name` | none | `pgoutput` and `decoderbufs` (Debezium's default): translated (no-op). Under the fresh-slot strategy Conduit creates its own `pgoutput` slot, so Debezium's plugin only matters to the offset import, which accepts both (#341 S4). `wal2json`, `wal2json_streaming`: unsupported (blocking); the import refuses them (`postgres.import.plugin_unsupported`). |
 | `snapshot.mode` | `snapshotMode` (`initial`, `never`) | `initial`: translated; `never`: translated; with `--import-offset` the pipeline resumes from the imported offset, without it a fresh slot has no history, so the entry is approximated and blocking (`kc.resume_unavailable`) with fix "re-run with `--import-offset`"; `always`, `initial_only`, `when_needed`, `no_data`, `exported`, `custom`: unsupported (blocking). |
@@ -306,6 +306,7 @@ so the command stays honest if a certification slips.
 | `heartbeat.interval.ms`, `heartbeat.action.query` | none | unsupported, **warning** (non-blocking): the v0.15.0 Postgres work found no idle-database slot-advancement problem and dropped the heartbeat writer. |
 | `signal.*`, `incremental.snapshot.*`, `snapshot.select.statement.overrides`, `snapshot.locking.mode` | | unsupported. |
 | `max.batch.size`, `max.queue.size`, `poll.interval.ms` | `sdk.batch.size` / none | approximated (non-blocking). |
+| `key.converter.replace.null.with.default`, `value.converter.replace.null.with.default` (JsonConverter); `<side>.converter.ignore.default.for.nullables` (Confluent Avro, Protobuf and JSON Schema converters) | none | Kafka Connect's converters write a column's schema default, when it has one, in place of NULL: JsonConverter unless `replace.null.with.default` is `false` (Kafka Connect 3.5 and later), the Confluent converters unless `ignore.default.for.nullables` is `true`. The Postgres source writes NULL. Every Debezium Postgres connector with a side that may substitute the default gets a non-blocking `kc.default_differs` note (`debezium-postgres/notes/replace-null-with-default`) that names that side's setting path. The setting is read from the connector's `<side>.converter.*` keys when the connector names the converter, else from the worker's. A side with `StringConverter` or `ByteArrayConverter` is skipped. Any other converter is noted without a setting name, with a fix to check its documentation. Transforms have their own `replace.null.with.default` (Kafka Connect 3.9 and later), which the note mentions but does not read. |
 
 _Resume._ For Debezium Postgres, v0.21 migrates with **no re-snapshot** by importing Debezium's committed
 offset into a fresh Conduit slot. The design is in `conduit-connector-postgres#341` (Tier 1) and the CLI side
@@ -425,12 +426,18 @@ skips after an ungraceful stop, and the check warns about them. Automated reset 
 | --- | --- |
 | `slot_drop_on_stop`, `lsn_flush_mode_unsupported`, `slot_advance_on_start_unsupported`, `config_masked`, `pipeline_exists` | before the stop |
 | `identity_mismatch`; `identity_ahead` (warning) | after the stop (Identity proof) |
+| `failure_skips_records` | `--cutover`, at `Prepare`, at the pass and after the stop: `errors.tolerance` other than `none`, `event.processing.failure.handling.mode` (or its legacy name) other than `fail`, `producer.override.acks` other than `all`/`-1`, or no `producer.override.acks` (a worker whose override policy rejects it is named, from `PUT /connector-plugins/<class>/config/validate`). No opt-in (overlap handoff design, 20261204, Decision 5 (a)) |
+| `connector_not_streaming`, `walsender_identity_unreadable`, `connector_changed` | `--cutover`: no walsender streams Debezium's slot at `Prepare` or at the pass; its `backend_start` is hidden from the cutover's role (needs `pg_read_all_stats`); Debezium's task restarted between `Prepare` and the pass (walsender `(pid, backend_start)`), or its config changed (at the pass, and in the scope check after the stop) (20261204) |
+| `cutover_timeout`, `cutover_marker_unsupported`, `cutover_marker_failed`, `stop_timeout`, `stop_unsupported` | `--cutover`: the wait did not pass; markers cannot end the wait (`decoderbufs`, or an excluded prefix with no heartbeat), refused before anything is created; a marker could not be written; Debezium was not STOPPED with no task in time; the worker is older than Kafka 3.5 (20261204) |
 | `slot_advanced`, `slot_in_use`, `slot_unowned`, `slot_create_blocked` | slot and journal checks, including re-runs |
 | `start_failed`, `import_pending` | starting the pipeline |
 | `operation_in_progress`, `lock_unavailable` | `--cutover`, while another holds the per-slot lock, or when the lock cannot be taken or is lost (Mutual exclusion) |
 | `rollback_check_no_journal`, `rollback_check_stop_incomplete`, `rollback_check_cutover_running`, `rollback_check_slot_lost`, `rollback_check_slot_moved`, `rollback_check_conduit_behind`, `rollback_check_config_unsafe`, `rollback_check_two_writers`, `rollback_check_continuity_unproven`, `rollback_check_connector_state`, `rollback_check_privileges`, `rollback_check_pipeline_state`, `rollback_check_conduit_unreachable`, `rollback_check_restart_interrupted`, `rollback_check_state_unmapped`, `rollback_check_offset_unreadable`, `rollback_check_connect_unreachable`, `rollback_check_not_caught_up` (`waiting`) | `--check-rollback` (Going back to Debezium) |
 | `rollback_in_progress` | `--cutover` while a rollback watch log exists (Crash-safe cutover) |
 | `postgres.import.*`, `postgres.logrepl.*` (passed through) | the connector's import refusals, and its slot preconditions outside the import (`slot_missing`, `slot_invalidated`, `slot_plugin`, `publication_missing`), with the connector's fix texts (#341 S13) |
+| `postgres.import.table_pattern_unsupported` | raised by the CLI, not passed through: a Debezium schema or table list pattern uses regex syntax Java and Go do not read identically, so it is refused, not evaluated (#3584) |
+| `postgres.import.partitioned_table_unsupported` | raised by the CLI, not passed through: the schema and table lists select a partitioned table or a partition; Debezium filters partition rows by the partition's own name and a publication on the parent streams every partition, so the cutover refuses rather than guess (#3584) |
+| `postgres.import.tables_not_captured` | raised by the CLI: the tables computed from the connector's filters are not the tables Debezium captures. With pgoutput Debezium captures (publication ∩ filter): in `all_tables`, `disabled` and `no_tables` modes it uses an existing publication as it is, so a computed table outside it is refused; in `filtered` mode the publication must equal the computed set; a missing publication is refused in every mode. Also raised for a set `database.include.list`/`database.exclude.list`, both lists of one kind, `table.ignore.builtin` other than true, and a selection that matches no table. Tables are compared as (schema, name), never by their `schema.table` text: `"a.b".c` and `a."b.c"` share that text, which Debezium's filter matches, but its publication holds relations (#3584) |
 | `offset_not_found`, `ambiguous_partition`, `offsets_unreachable`, `cutover_timeout`, `cutover_marker_unsupported`, `lossy_source_config` (warning) | reading offsets and the cutover wait |
 | `connector_running` | Debezium is in any state other than exactly `STOPPED` or a 404 when the journal records `debezium.stopMethod: delete` (#341 D11). Used by: `--cutover` without `--stop-connector`; a `--cutover` re-run that finds Debezium running again after the stop; `--cutover --without-import`; `--check-rollback --abandon` |
 
@@ -463,10 +470,14 @@ as above) are reported individually. The poll-interval keys are approximated, no
 
 **JDBC sink.** Kafka source with `groupID` set to the KC sink's consumer group, `connect-<name>`, and
 `readFromBeginning: false`, so a sink picks up from its committed offsets. This is a design assumption that
-is **a marked dependency**: whether the `kafka` source starts from committed consumer-group offsets is
-being checked by the certification lane (open question). Until it is confirmed, `readFromBeginning: true` is
-emitted, the entry is approximated, and the report says the sink replays from the beginning (at-least-once
-holds, duplicates are possible) (see _Failure modes_). `connection.url` (`jdbc:postgresql://...`) to destination
+was **a marked dependency** on whether the `kafka` source starts from committed consumer-group offsets.
+Resolved 2026-10-20 (#3089): it does (connector v0.14.1, "Resume uses the consumer group"), and
+`readFromBeginning` applies only to a partition with no committed offset. So the source carries Kafka
+Connect's effective group (`consumer.override.group.id`, else the worker's `consumer.group.id`, else
+`connect-<name>`) and `readFromBeginning` from the effective `auto.offset.reset` (override, else worker,
+else `earliest`, which is `true`). Keys that set them are `translated`; values migrate filled in are
+`kc.default_differs` notes; and the note `kc.consumer_group_shared` tells the operator to stop the Kafka
+Connect connector before the pipeline starts (see _Failure modes_). `connection.url` (`jdbc:postgresql://...`) to destination
 `url`/`dsn`; `table.name.format` to `table` (template: `${topic}` becomes the collection metadata);
 `insert.mode` `insert` is translated, `upsert` and `update` depend on the destination's key handling and are
 approximated until the certification acceptance tests cover them; `pk.mode` and `pk.fields` map to key
@@ -841,7 +852,7 @@ a plausible-looking pipeline that behaves differently.
 | **Both slots retain WAL while Debezium and Conduit run side by side** | Disk growth on the source database | the cutover waits for Debezium's offset to pass the new slot's consistent point and then stops Debezium; the runbook and `kc.lint` explain the window; mechanics in #341/#3029 |
 | **Import applied against an unsafe state** (offset mid-snapshot, slot invalidated or ahead, unsupported Postgres minor version, publication mismatch) | A wrong skip rule loses records | #341's preflights and coded refusals (`postgres.import.*`); no silent fallback; `migrate` reports preflights as pending rather than claiming the result offline |
 | **Rollback after cutover** | Debezium's slot is lost or invalidated, or Conduit's slot is dropped before Debezium has caught up | v0.21 has no automated rollback: the operator follows the runbook in #3029, and the read-only `--check-rollback` (S12 of #341) gates every step: it reports a lost, invalidated or recreated Debezium slot, Conduit behind Debezium's stop position, an unsafe Debezium config and two writers, follows slot continuity across the manual restart, and returns `ready_to_drop` only when dropping Conduit's slot is safe; automated reset and rollback are v0.22 (#3044); (v0.22) rollback after slot reuse is harder because the slot was advanced, and is part of that design |
-| Sink adopts KC's consumer group `connect-<name>` | If the KC sink is still running, rebalances; if Conduit's Kafka source does not honor group offsets on start, it replays from `readFromBeginning` (duplicates) or the latest (loss) | marked dependency on the certification lane's check of the `kafka` source; until it is confirmed, `readFromBeginning: true` is set explicitly and the report says "replays from the beginning", at-least-once preserved |
+| Sink adopts KC's consumer group `connect-<name>` | If the KC sink is still running, rebalances; if Conduit's Kafka source does not honor group offsets on start, it replays from `readFromBeginning` (duplicates) or the latest (loss) | the `kafka` source resumes from the group's committed offsets (confirmed, #3089); `groupID` and `readFromBeginning` are written explicitly, and the note `kc.consumer_group_shared` says to stop the Kafka Connect connector first. Offsets the sink had not committed are read again: at-least-once, duplicates possible |
 | At-least-once vs KC's stronger guarantees (S3 sink, exactly-once source, KIP-618) | Duplicates after crash | connector-level note in the report; never claimed equivalent |
 | Output-format change (OpenCDC, not Debezium envelope; S3 layout) | Consumers break | blocking entries stop the pipeline; Debezium-compatible output mode removes the Postgres-to-Kafka case in v0.21; Debezium MySQL and S3 layout remain blocking |
 | Input is itself malformed or hostile (huge file, deep JSON, ReDoS in key regexes) | Crash or hang | size and depth limits, fuzzing, RE2 only |
@@ -920,9 +931,9 @@ document has been updated to match; this section is the record.
 
 ## Open questions
 
-1. **Kafka source and existing consumer groups** (Decision 9). Does the `kafka` source start from committed
-   group offsets when `groupID` already exists? If not, resuming a migrated sink needs a connector change
-   (Tier 1), and migrated sinks replay from the beginning in v0.21.
+1. ~~**Kafka source and existing consumer groups** (Decision 9).~~ Answered 2026-10-20 (#3089): the `kafka`
+   source resumes from the group's committed offsets when `groupID` already exists; no connector change is
+   needed. `docs/operations/kafka-connect-sink-cutover.md` is the procedure.
 2. **Output-mode option set.** The list of Debezium envelope options the output mode supports (decimal, time,
    tombstone, binary, hstore, interval encodings) is defined by that mode's own design; the mapping rows here
    read it, and any option outside it stays unsupported and blocking.

@@ -12,6 +12,56 @@ A Conduit release has the following parts:
 - a GitHub package, which is the official Docker image for Conduit. It's available on GitHub's Container Registry. The
 latest Docker image which is not a nightly is tagged with `latest`.
 
+## Release notes
+
+The human-readable release notes for each release live in `docs/releases/vX.Y.Z.md` (for example
+`docs/releases/v0.21.0.md`). They are mirrored on the [Conduit.io changelog](https://conduitdata.io/changelog)
+and in the GitHub release body. The GitHub release's changelog is generated from conventional commits; the notes
+file is the curated summary a human would actually want to read.
+
+## Release gates
+
+`make release-check TAG=vX.Y.Z` runs in the `release-check` job of `release.yml` before anything is published
+(nightly tags skip it). A failure stops the GitHub release and the Docker image.
+
+- **Fixes the release must contain** (`.github/scripts/release_fixes.py`). `.github/release-fixes.txt` on the release
+  branch lists `module | commit | note` per fix; `conduit` means this repository. Each commit must be an ancestor of
+  the tag of that module's version in `go.mod` (or of the release commit). A patch release (`vX.Y.Z`, Z > 0) must
+  have at least one entry that is new since the previous stable tag, so a list of old commits does not pass. A
+  `replace` of a listed module to a fork or a local path fails, because the version then says nothing about the code
+  that ships; waive it with `waive-replace | <module> | <reason>`. A committed `go.work` is treated the same way
+  (its `replace` lines count, and a `use` of anything but the root needs `waive-replace | go.work | <reason>`). An
+  unresolvable module, tag or commit fails. The gate lives in the tagged commit's `release.yml`, so a release branch
+  has it only once this change is backported to it.
+- **Hand-written notes on patch releases** (`.github/scripts/release_notes_check.py`). A stable `vX.Y.Z` with Z > 0
+  needs `docs/releases/vX.Y.Z.md` in the tagged commit, not a draft, with a `## Fixed` section of bullets, prose
+  beyond lists, and not mostly generated changelog lines (`fix(scope): ... by @user in #123`). Every fix listed in
+  `.github/release-fixes.txt` must be named in `## Fixed`, by its 7-character commit prefix or by its note as a whole
+  phrase of 12 or more characters (no substring matching), so the notes and the fixes gate describe the same set.
+
+- **Kafka connector pin** (`.github/scripts/kafka_pin_gate.py`, #3564). `mirror` mode of `conduit-connector-kafka`
+  v0.14.0 to v0.18.1 shipped without two fail-closed refusals, `KAFKA_TOPIC_CONFIG_UNREADABLE` and
+  `KAFKA_MIRROR_RECOVERY_UNBOUNDED`, so a Conduit that pins one of them runs a mirror that can lose or duplicate
+  records silently. The gate reads the version that is compiled from the build graph (`go list -m -json`, not the
+  `require` line) and fails when it is below the floor in `.github/kafka-mirror-min-version.txt`, when the module
+  resolves to a `replace` or the build uses a `go.work` workspace, and, as defence in depth, when the source of that
+  version does not wire both codes in (each as the argument of `errors.New` in non-test code, outside comments, with
+  the variable returned, passed to `errors.Is` or wrapped with `%w`). A replace to a local path can be accepted with
+  the loudly named `--i-accept-an-unverified-kafka-connector REASON`, which skips the floor and prints the reason; a
+  fork or another version of the module is never accepted. It
+  fails closed: a missing floor file, a module that cannot be resolved or downloaded or an unparsable version fail
+  the release. Raise the floor in the same PR that bumps the pin. The same check is a line in the release issue
+  template.
+- **Kafka mirror first-release table** (`.github/scripts/kafka_mirror_release_gate.py`, #3680). The migration report
+  names the first Conduit release whose built-in Kafka connector is the one a mirror file pins, from
+  `kafkaMirrorFirstRelease` in `pkg/kcmigrate/emit/finish.go`, and says that no published release bundles a version
+  that has no entry. The gate reads the connector version the tag compiles (`go list -m -json`) and fails when the
+  table has no entry for it, or the entry names a release after the tag being cut. The second case is a bump
+  backported to a patch release, or an entry that is wrong. Pre-release suffixes are ignored, so `v0.23.0-rc.1` counts
+  as `v0.23.0`. A tag whose `finish.go` has no table (before #3675) states no minimum and passes with a notice. A table
+  that is not a plain map of string literals, a module that resolves to a `replace`, or an unreadable tag or version
+  fails the release. Add the entry in the PR that bumps the pin, as the go.mod unit test already requires.
+
 ## Nightly builds
 
 We provide nightly builds (binaries and Docker images). The last 5 nightly releases are kept, and nightly Docker images

@@ -23,6 +23,7 @@ import (
 	"github.com/conduitio/conduit-commons/config"
 	"github.com/conduitio/conduit-connector-protocol/pconnector"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
+	"github.com/conduitio/conduit/pkg/plugin/connector"
 	"github.com/conduitio/conduit/pkg/plugin/connector/external"
 	"github.com/matryer/is"
 	"github.com/rs/zerolog"
@@ -37,7 +38,7 @@ func TestDispenser_Specify_RoundTrip(t *testing.T) {
 	is := is.New(t)
 
 	wantSpec := pconnector.Specification{Name: "fake-connector", Version: "v1.2.3"}
-	srv := startFakeServer(t, &fakeSpecifier{spec: wantSpec}, &fakeSource{}, &fakeDestination{})
+	srv := startFakeServer(t, 3, &fakeSpecifier{spec: wantSpec}, &fakeSource{}, &fakeDestination{})
 
 	d, err := external.NewDispenser(zerolog.Nop(), srv.addr)
 	is.NoErr(err)
@@ -58,7 +59,7 @@ func TestDispenser_DispenseSource_ConfigureRoundTrip(t *testing.T) {
 	is := is.New(t)
 
 	configured := make(chan pconnector.SourceConfigureRequest, 1)
-	srv := startFakeServer(t, &fakeSpecifier{}, &fakeSource{configured: configured}, &fakeDestination{})
+	srv := startFakeServer(t, 3, &fakeSpecifier{}, &fakeSource{configured: configured}, &fakeDestination{})
 
 	d, err := external.NewDispenser(zerolog.Nop(), srv.addr)
 	is.NoErr(err)
@@ -87,7 +88,7 @@ func TestDispenser_DispenseDestination_ConfigureRoundTrip(t *testing.T) {
 	is := is.New(t)
 
 	configured := make(chan pconnector.DestinationConfigureRequest, 1)
-	srv := startFakeServer(t, &fakeSpecifier{}, &fakeSource{}, &fakeDestination{configured: configured})
+	srv := startFakeServer(t, 3, &fakeSpecifier{}, &fakeSource{}, &fakeDestination{configured: configured})
 
 	d, err := external.NewDispenser(zerolog.Nop(), srv.addr)
 	is.NoErr(err)
@@ -117,7 +118,7 @@ func TestDispenser_DispenseDestination_ConfigureRoundTrip(t *testing.T) {
 func TestDispenser_Validate_Success(t *testing.T) {
 	is := is.New(t)
 
-	srv := startFakeServer(t, &fakeSpecifier{}, &fakeSource{}, &fakeDestination{})
+	srv := startFakeServer(t, 2, &fakeSpecifier{}, &fakeSource{}, &fakeDestination{})
 
 	d, err := external.NewDispenser(zerolog.Nop(), srv.addr, external.WithProtocolVersion(external.ProtocolVersionV2))
 	is.NoErr(err)
@@ -197,7 +198,7 @@ func TestDispenser_Validate_VersionMismatch(t *testing.T) {
 func TestDispenser_Teardown_CompletesGracefully(t *testing.T) {
 	is := is.New(t)
 
-	srv := startFakeServer(t, &fakeSpecifier{}, &fakeSource{}, &fakeDestination{})
+	srv := startFakeServer(t, 3, &fakeSpecifier{}, &fakeSource{}, &fakeDestination{})
 
 	d, err := external.NewDispenser(zerolog.Nop(), srv.addr)
 	is.NoErr(err)
@@ -214,4 +215,19 @@ func TestDispenser_Teardown_CompletesGracefully(t *testing.T) {
 	// "teardown eventually completes" (catches a real hang), it does not
 	// assert low latency.
 	is.True(elapsed < 5*time.Second)
+}
+
+// TestDispenser_CarriesNoSpecification is a tripwire for the package doc's
+// wiring prerequisite: an external Dispenser carries no plugin specification,
+// so it must not be returned by connector.PluginService.newDispenser until it
+// does (otherwise arch-v2 loses the connector's sdk.batch.* defaults and
+// #3321 comes back for a connector that batches by default). Whoever attaches
+// the specification flips this test to assert the spec is the one Specify
+// returned.
+func TestDispenser_CarriesNoSpecification(t *testing.T) {
+	is := is.New(t)
+	d, err := external.NewDispenser(zerolog.Nop(), &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1})
+	is.NoErr(err) // constructing does not dial
+	_, ok := connector.DispenserSpecification(d)
+	is.True(!ok)
 }

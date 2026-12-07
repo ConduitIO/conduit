@@ -2,10 +2,21 @@
   "specification": {
     "name": "error",
     "summary": "Returns an error for all records that get passed to the processor.",
-    "description": "Any time a record is passed to this processor it returns an error,\nwhich results in the record being sent to the DLQ if it's configured, or the pipeline stopping.\n\n**Important:** Make sure to add a [condition](https://conduitdata.io/docs/using/processors/conditions)\nto this processor, otherwise all records will trigger an error.",
+    "description": "Any time a record is passed to this processor it returns an error,\nwhich results in the record being sent to the DLQ if it's configured, or the pipeline stopping.\n\nThe optional `code` setting attaches an error code to the error. The only value is\n`smt.record_rejected`, which `conduit migrate kafka-connect` sets on the processors it emits for\na record Kafka Connect fails. Under the default DLQ that code stops the pipeline (`Degraded`) instead of\nreading the record again; see docs/operations/smt-record-rejected.md.\n\n**Important:** Make sure to add a [condition](https://conduitdata.io/docs/using/processors/conditions)\nto this processor, otherwise all records will trigger an error.",
     "version": "v0.1.0",
     "author": "Meroxa, Inc.",
     "parameters": {
+      "code": {
+        "default": "",
+        "description": "Code is an optional error code attached to the error. When it is not\nset the error carries no code, as before. The only accepted value is\n`smt.record_rejected`, which `conduit migrate kafka-connect` sets on the\nprocessors it emits for a record Kafka Connect fails: a record that\nreaches a processor with this code stops the pipeline (`Degraded`)\nunder the default dead-letter queue instead of being read again, and\ngoes to the dead-letter queue when one accepts it.",
+        "type": "string",
+        "validations": [
+          {
+            "type": "inclusion",
+            "value": "smt.record_rejected"
+          }
+        ]
+      },
       "message": {
         "default": "error processor triggered",
         "description": "Error message to be returned. This can be a Go [template](https://pkg.go.dev/text/template)\nexecuted on each [`Record`](https://pkg.go.dev/github.com/conduitio/conduit-commons/opencdc#Record)\nbeing processed.",
@@ -30,11 +41,33 @@
         "type": "bool",
         "validations": null
       },
+      "sdk.schema.encode.key.strategy": {
+        "default": "infer",
+        "description": "How to build a new key schema when the processed key no longer fits the schema the record carried. \"infer\" extracts a schema from the values (Avro int becomes long, date becomes timestamp-micros, decimals become decimal(31,10)). \"extend\" keeps the carried type of every field still present, adds new top-level fields as nullable with a null default, leaves out removed top-level fields, and fails the record if a value does not fit its carried type.",
+        "type": "string",
+        "validations": [
+          {
+            "type": "inclusion",
+            "value": "infer,extend"
+          }
+        ]
+      },
       "sdk.schema.encode.payload.enabled": {
         "default": "false",
         "description": "Whether to encode the record payload using its corresponding schema from the schema registry.",
         "type": "bool",
         "validations": null
+      },
+      "sdk.schema.encode.payload.strategy": {
+        "default": "infer",
+        "description": "How to build a new payload schema when the processed payload no longer fits the schema the record carried. \"infer\" extracts a schema from the values (Avro int becomes long, date becomes timestamp-micros, decimals become decimal(31,10)). \"extend\" keeps the carried type of every field still present, adds new top-level fields as nullable with a null default, leaves out removed top-level fields, and fails the record if a value does not fit its carried type.",
+        "type": "string",
+        "validations": [
+          {
+            "type": "inclusion",
+            "value": "infer,extend"
+          }
+        ]
       }
     }
   },

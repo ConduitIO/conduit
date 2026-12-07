@@ -19,19 +19,23 @@ package avro
 
 import (
 	"context"
+	"fmt"
+	"maps"
 
 	"github.com/conduitio/conduit-commons/config"
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-processor-sdk"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/avro/internal"
+	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/internal/errsafe"
 	"github.com/conduitio/conduit/pkg/schemaregistry"
 	"github.com/goccy/go-json"
 )
 
 type encoder interface {
-	Encode(ctx context.Context, sd opencdc.StructuredData) (opencdc.RawData, error)
+	Encode(ctx context.Context, sd opencdc.StructuredData, carried internal.SchemaRef) (opencdc.RawData, error)
 }
 
 type encodeConfig struct {
@@ -43,6 +47,8 @@ type encodeConfig struct {
 	Schema schemaConfig `json:"schema"`
 
 	fieldResolver sdk.ReferenceResolver
+	// part is the record part the field replaces as a whole (see classifyField).
+	part recordPart
 }
 
 func parseEncodeConfig(ctx context.Context, c config.Config) (encodeConfig, error) {
@@ -63,6 +69,15 @@ func parseEncodeConfig(ctx context.Context, c config.Config) (encodeConfig, erro
 		return encodeConfig{}, cerrors.Errorf("failed parsing target field: %w", err)
 	}
 	cfg.fieldResolver = rr
+	cfg.part = classifyField(rr)
+
+	if cfg.Schema.StrategyType == strategyFromRecord && cfg.part == partNone {
+		ce := conduiterr.New(conduiterr.CodeInvalidArgument,
+			fmt.Sprintf("schema strategy 'fromRecord' needs field to be the whole key or a whole payload part, got %q", cfg.Field))
+		ce.ConfigPath = encodeConfigField
+		ce.Suggestion = "set field to .Key, .Payload.After or .Payload.Before: the schema a record carries describes the whole part, not a field inside it"
+		return encodeConfig{}, ce
+	}
 
 	return cfg, nil
 }
@@ -89,7 +104,7 @@ func (p *EncodeProcessor) Specification() (sdk.Specification, error) {
 		Name:    "avro.encode",
 		Summary: "Encodes a record's field into the Avro format.",
 		Description: `The processor takes a record's field and encodes it using a schema into the [Avro format](https://avro.apache.org/).
-It provides two strategies for determining the schema:
+It provides three strategies for determining the schema:
 
 * **preRegistered** (recommended)
   This strategy downloads an existing schema from the schema registry and uses it to encode the record.
@@ -107,6 +122,37 @@ It provides two strategies for determining the schema:
   registers each inferred schema in the schema registry with the same subject, therefore the schema compatibility
   checks need to be disabled for this schema to prevent failures. If the schema subject does not exist before running
   this processor, it will automatically set the correct compatibility settings in the schema registry.
+* **fromRecord**
+  This strategy encodes the record with the schema it already carries: the schema whose subject and version are in
+  the record metadata (` + "`opencdc.payload.schema.*`" + ` for ` + "`.Payload.After`" + ` and ` + "`.Payload.Before`" + `,
+  ` + "`opencdc.key.schema.*`" + ` for ` + "`.Key`" + `), for example the schema a source connector attached. Avro types,
+  logical types and decimal precision and scale are kept as the source declared them, instead of being inferred from
+  the values. For each top-level field the record has and the schema does not, a nullable field with a null default
+  is added, typed by inference from its value. The result is registered under ` + "`schema.fromRecord.subject`" + `.
+  The field must be the whole key or a whole payload part.
+
+  A top-level field the schema declares and the record no longer has (a processor removed it) is left out of the
+  registered schema. A value that does not fit the schema exactly fails the record: a different type, a number out
+  of range, null in a non-null field (a nil byte slice or nil list in a non-null field counts as null and fails the
+  same way), more decimal digits than the scale, a time in a date field, or a time in a zone other than the local
+  one in a local-timestamp field (its wall clock would change). Values are never converted, truncated or filled
+  with a default. An empty key or payload part (nil, or raw data with no bytes,
+  as a delete record's ` + "`.Payload.After`" + ` often is) is not encoded: the record passes through unchanged. A record that carries no
+  schema is encoded with an inferred schema, as with autoRegister, and counted by the
+  ` + "`conduit_processor_avro_encode_schema_fallback_total`" + ` metric.
+
+  A processor before this one that changes the shape of the record (for example ` + "`field.set`" + ` adding a
+  field) registers an inferred schema for its output by default. Set ` + "`sdk.schema.encode.payload.enabled: false`" + `
+  on that processor so the record still carries the source schema when it reaches this processor. Setting
+  ` + "`sdk.schema.encode.payload.strategy: extend`" + ` on that processor also works: it builds the new schema from the carried
+  one and keeps the carried types.
+
+When the encoded field is the whole key or the whole payload (` + "`.Key`, `.Payload.After`, `.Payload.Before`" + `),
+the record's schema metadata for that part (` + "`opencdc.key.schema.*`" + ` or ` + "`opencdc.payload.schema.*`" + `) is removed, because
+it described the value that was replaced. The encoded bytes carry the schema ID in the registry wire format.
+A destination's schema extraction therefore does not decode them a second time. Before and After share the payload
+schema metadata, so encoding one of them also removes the schema from the other; encode both or neither if the
+destination needs it.
 
 This processor is the counterpart to [` + "`avro.decode`" + `](/docs/using/processors/builtin/avro.decode).`,
 		Version:    "v0.1.0",
@@ -152,12 +198,30 @@ func (p *EncodeProcessor) processRecord(ctx context.Context, rec opencdc.Record)
 		return nil, cerrors.Errorf("failed resolving field: %w", err)
 	}
 
+	if p.cfg.Schema.StrategyType == strategyFromRecord && isEmptyPart(field.Get()) {
+		// Invariant 6: an empty part (a delete record's After, for example)
+		// has no value to encode. Encoding it would register and write a
+		// record with no fields, or, with the carried schema, invent its
+		// defaults. The record passes through unchanged, metadata included:
+		// nothing was replaced, and the SDK schema middlewares skip empty
+		// parts the same way.
+		return sdk.SingleRecord(rec), nil
+	}
+
 	data, err := p.structuredData(field.Get())
 	if err != nil {
 		return nil, cerrors.Errorf("failed getting structured data: %w", err)
 	}
 
-	rd, err := p.encoder.Encode(ctx, data)
+	var carried internal.SchemaRef
+	if p.cfg.Schema.StrategyType == strategyFromRecord {
+		carried, err = p.carriedSchema(rec.Metadata)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	rd, err := p.encoder.Encode(ctx, data, carried)
 	if err != nil {
 		return nil, cerrors.Errorf("failed encoding data: %w", err)
 	}
@@ -166,7 +230,128 @@ func (p *EncodeProcessor) processRecord(ctx context.Context, rec opencdc.Record)
 	if err != nil {
 		return nil, cerrors.Errorf("failed setting encoded value into the record: %w", err)
 	}
+	rec.Metadata = p.dropStaleSchemaMetadata(rec.Metadata)
 	return sdk.SingleRecord(rec), nil
+}
+
+// carriedSchema returns the schema subject and version the encoded part
+// carries according to md: the key schema for .Key, the payload schema for
+// .Payload.Before and .Payload.After. It returns the zero SchemaRef when the
+// part carries no schema, and a CodeSchemaUnsupported error when only one of
+// subject and version is set or the version is not a positive integer.
+func (p *EncodeProcessor) carriedSchema(md opencdc.Metadata) (internal.SchemaRef, error) {
+	var (
+		subject                string
+		version                int
+		errSubject, errVersion error
+	)
+	switch p.cfg.part {
+	case partKey:
+		subject, errSubject = md.GetKeySchemaSubject()
+		version, errVersion = md.GetKeySchemaVersion()
+	case partPayload:
+		subject, errSubject = md.GetPayloadSchemaSubject()
+		version, errVersion = md.GetPayloadSchemaVersion()
+	case partNone:
+		return internal.SchemaRef{}, nil // rejected in parseEncodeConfig
+	}
+	subjectMissing := cerrors.Is(errSubject, opencdc.ErrMetadataFieldNotFound)
+	versionMissing := cerrors.Is(errVersion, opencdc.ErrMetadataFieldNotFound)
+	switch {
+	case subjectMissing && versionMissing:
+		return internal.SchemaRef{}, nil
+	case errSubject != nil || errVersion != nil || subject == "" || version <= 0:
+		ce := conduiterr.New(internal.CodeSchemaUnsupported,
+			"the record's schema metadata for the encoded field is incomplete or invalid: it needs both a subject and a positive version")
+		ce.Suggestion = "check the processor or connector that set the schema subject and version metadata"
+		return internal.SchemaRef{}, ce
+	}
+	return internal.SchemaRef{Subject: subject, Version: version}, nil
+}
+
+// dropStaleSchemaMetadata removes the schema subject and version metadata that
+// described the field before it was encoded.
+//
+// Invariant 6: when the processor replaces a whole payload part or the key with
+// Avro bytes in the registry wire format, the subject and version the source
+// attached describe the value that was just replaced, not these bytes. Left in
+// place, a downstream SDK schema-extraction middleware (Kafka and other
+// destinations) would decode the already-encoded bytes a second time with the
+// source schema, failing every record or, worse, reading them as the wrong
+// type. The wire format is self-describing (it carries the schema ID), so a
+// destination that wants the schema reads it from there. Writing the encoded
+// schema into the metadata instead would not help: the middleware unmarshals
+// plain Avro and does not understand the wire-format header.
+//
+// Only a field that is the whole key or the whole of payload.before/after is
+// affected. A nested field (.Payload.After.foo) leaves the record structured
+// and the SDK schema-encode middleware keeps managing its schema.
+func (p *EncodeProcessor) dropStaleSchemaMetadata(md opencdc.Metadata) opencdc.Metadata {
+	var keys [2]string
+	switch p.cfg.part {
+	case partKey:
+		keys = [2]string{opencdc.MetadataKeySchemaSubject, opencdc.MetadataKeySchemaVersion}
+	case partPayload:
+		keys = [2]string{opencdc.MetadataPayloadSchemaSubject, opencdc.MetadataPayloadSchemaVersion}
+	case partNone:
+		return md
+	}
+	_, hasSubject := md[keys[0]]
+	_, hasVersion := md[keys[1]]
+	if !hasSubject && !hasVersion {
+		return md
+	}
+	// The map is shared with the input record; do not mutate it.
+	md = maps.Clone(md)
+	delete(md, keys[0])
+	delete(md, keys[1])
+	return md
+}
+
+// recordPart is the record part a field reference replaces as a whole.
+type recordPart int
+
+const (
+	partNone    recordPart = iota // a nested field, or anything else
+	partKey                       // the whole key
+	partPayload                   // the whole of payload.before or payload.after
+)
+
+// classifyField resolves the reference against a probe record whose key,
+// before and after hold distinct sentinels, and reports which whole part it
+// names. Classifying by what the reference resolves to, not by its spelling,
+// covers every equivalent form (.Payload.After, .Payload["After"],
+// .Payload.after, ...).
+func classifyField(rr sdk.ReferenceResolver) recordPart {
+	key, before, after := opencdc.RawData("key-sentinel"), opencdc.RawData("before-sentinel"), opencdc.RawData("after-sentinel")
+	probe := opencdc.Record{Key: key, Payload: opencdc.Change{Before: before, After: after}}
+	ref, err := rr.Resolve(&probe)
+	if err != nil {
+		return partNone
+	}
+	got, ok := ref.Get().(opencdc.RawData)
+	if !ok {
+		return partNone
+	}
+	switch string(got) {
+	case string(key):
+		return partKey
+	case string(before), string(after):
+		return partPayload
+	}
+	return partNone
+}
+
+// isEmptyPart reports whether data is an empty record part: nil, or raw data
+// with no bytes. It is the definition the connector and processor SDK schema
+// middlewares use to skip a part, so strategy fromRecord skips the same parts
+// they do.
+func isEmptyPart(data any) bool {
+	if data == nil {
+		return true
+	}
+	raw, ok := data.(opencdc.RawData)
+	return ok && len(raw) == 0
 }
 
 func (p *EncodeProcessor) Teardown(context.Context) error {
@@ -184,17 +369,17 @@ func (p *EncodeProcessor) structuredData(data any) (opencdc.StructuredData, erro
 		}
 		err := json.Unmarshal(b, &sd)
 		if err != nil {
-			return nil, cerrors.Errorf("failed unmarshalling JSON from raw data: %w", err)
+			return nil, cerrors.Errorf("failed unmarshalling JSON from raw data: %w", errsafe.Sanitize(err))
 		}
 	case string:
 		err := json.Unmarshal([]byte(v), &sd)
 		if err != nil {
-			return nil, cerrors.Errorf("failed unmarshalling JSON from raw data: %w", err)
+			return nil, cerrors.Errorf("failed unmarshalling JSON from raw data: %w", errsafe.Sanitize(err))
 		}
 	case []byte:
 		err := json.Unmarshal(v, &sd)
 		if err != nil {
-			return nil, cerrors.Errorf("failed unmarshalling JSON from raw data: %w", err)
+			return nil, cerrors.Errorf("failed unmarshalling JSON from raw data: %w", errsafe.Sanitize(err))
 		}
 	case opencdc.StructuredData:
 		sd = v

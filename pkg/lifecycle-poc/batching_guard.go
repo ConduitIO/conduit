@@ -26,20 +26,17 @@ import (
 	"github.com/conduitio/conduit/pkg/provisioning/config"
 )
 
-// batchingDest is one destination connector as the guard sees it, whichever
-// source it came from (the engine's stored instances at Start, or a desired
-// config document at live apply).
-type batchingDest struct {
-	index    int // position in the pipeline's connectors list, as in the config document
-	userID   string
-	name     string
-	settings map[string]string
-}
-
-// batchingOffender is one destination (or the DLQ) whose sdk.batch.size the v2
-// engine cannot run.
+// batchingOffender is one DLQ batching setting the v2 engine cannot run.
+// Regular destinations are not refused: the funnel batches their writes itself
+// (docs/design-documents/20261017-funnel-destination-batching.md) and
+// configures their plugin not to (20261103-archv2-destination-batch-timing.md).
+// The DLQ is not wired through that path, so an explicit SDK batch on it
+// withholds acks and stalls the stop-and-wait loop, and is refused. That holds
+// for sdk.batch.size > 1 and for sdk.batch.delay > 0: the SDK batches on a
+// delay alone, with a size of its own (1000 in v0.17.2).
 type batchingOffender struct {
-	label      string // human description: destination connector "x" / the dead letter queue
+	label      string
+	setting    string // config.SDKBatchSizeSetting or config.SDKBatchDelaySetting
 	configPath string // JSON pointer into the pipeline config document
 	value      string // the offending value, trimmed
 }
@@ -49,40 +46,27 @@ func jsonPointerEscape(s string) string {
 	return strings.NewReplacer("~", "~0", "/", "~1").Replace(s)
 }
 
-// connectorSettingPointer is the pointer to a connector setting in the
-// pipeline config document, indexed like pkg/provisioning/config's own
-// validation paths ("/connectors/<n>/...").
-func connectorSettingPointer(index int, key string) string {
-	return fmt.Sprintf("/connectors/%d/settings/%s", index, jsonPointerEscape(key))
-}
-
 // dlqSettingPointer is the pointer to a dead-letter-queue setting in the
 // pipeline config document.
 func dlqSettingPointer(key string) string {
 	return "/dead-letter-queue/settings/" + jsonPointerEscape(key)
 }
 
-func batchingOffenders(dests []batchingDest, dlq map[string]string) []batchingOffender {
+func batchingOffenders(dlq map[string]string) []batchingOffender {
 	var offenders []batchingOffender
-	for _, d := range dests {
-		key, value, bad := config.SDKBatchSizeAboveOne(d.settings)
-		if !bad {
-			continue
-		}
-		label := fmt.Sprintf("destination connector %q", d.userID)
-		if d.name != "" {
-			label += fmt.Sprintf(" (name %q)", d.name)
-		}
-		offenders = append(offenders, batchingOffender{
-			label:      label,
-			configPath: connectorSettingPointer(d.index, key),
-			value:      value,
-		})
-	}
-	// The DLQ is a destination too and runs through the same stop-and-wait task.
 	if key, value, bad := config.SDKBatchSizeAboveOne(dlq); bad {
 		offenders = append(offenders, batchingOffender{
 			label:      "the dead letter queue",
+			setting:    config.SDKBatchSizeSetting,
+			configPath: dlqSettingPointer(key),
+			value:      value,
+		})
+	}
+	// #3321: a delay alone turns the SDK batcher on too.
+	if key, value, bad := config.SDKBatchDelayAboveZero(dlq); bad {
+		offenders = append(offenders, batchingOffender{
+			label:      "the dead letter queue",
+			setting:    config.SDKBatchDelaySetting,
 			configPath: dlqSettingPointer(key),
 			value:      value,
 		})
@@ -90,49 +74,15 @@ func batchingOffenders(dests []batchingDest, dlq map[string]string) []batchingOf
 	return offenders
 }
 
-// userConnectorID strips the pipeline prefix the provisioner adds to
-// config-defined connector IDs ("<pipeline>:<id>"), giving the ID as the user
-// wrote it in the pipeline config document. API-created connectors have no
-// such prefix and keep their ID.
-func userConnectorID(pipelineID, id string) string {
-	return strings.TrimPrefix(id, pipelineID+":")
-}
-
-// checkDestinationBatching refuses a pipeline that would run on arch v2 with a
-// destination or DLQ connector using sdk.batch.size > 1 (#2979). It only reads
-// engine config, so Start calls it before any connector is built or opened:
-// nothing is read from the source and nothing is acked on the refusal path
-// (invariants 1 and 3).
-func (s *Service) checkDestinationBatching(ctx context.Context, pl *pipeline.Instance) error {
-	var dests []batchingDest
-
-	for i, connID := range pl.ConnectorIDs {
-		instance, err := s.connectors.Get(ctx, connID)
-		if err != nil {
-			// Not ours to report: buildDestinationTasks fetches the same
-			// connector and returns the real error.
-			if cerrors.Is(err, connector.ErrInstanceNotFound) {
-				continue
-			}
-			return cerrors.Errorf("could not fetch connector: %w", err)
-		}
-		if instance.Type != connector.TypeDestination {
-			continue
-		}
-		instance.RLock()
-		dests = append(dests, batchingDest{
-			index:    i,
-			userID:   userConnectorID(pl.ID, instance.ID),
-			name:     instance.Config.Name,
-			settings: instance.Config.Settings,
-		})
-		instance.RUnlock()
-	}
-
-	if offenders := batchingOffenders(dests, pl.DLQ.Settings); len(offenders) > 0 {
+// checkDLQBatching refuses a pipeline that would run on arch v2 with a DLQ
+// connector using sdk.batch.size > 1 (#2979) or sdk.batch.delay > 0 (#3321). It only reads engine config, so
+// Start calls it before any connector is built or opened: nothing is read from
+// the source and nothing is acked on the refusal path (invariants 1 and 3).
+func (s *Service) checkDLQBatching(pl *pipeline.Instance) error {
+	if offenders := batchingOffenders(pl.DLQ.Settings); len(offenders) > 0 {
 		// An API-created pipeline has no config document, so a pointer into one
 		// (and a structured fix addressing it) would address nothing.
-		return errDestinationBatchingUnsupported(pl.ID, offenders, pl.ProvisionedBy != pipeline.ProvisionTypeAPI)
+		return errDLQBatchingUnsupported(pl.ID, offenders, pl.ProvisionedBy != pipeline.ProvisionTypeAPI)
 	}
 	return nil
 }
@@ -140,57 +90,144 @@ func (s *Service) checkDestinationBatching(ctx context.Context, pl *pipeline.Ins
 // PreflightPipelineConfig applies the same refusal to a DESIRED pipeline config
 // before it is applied. pkg/provisioning calls it (through an optional
 // interface) ahead of a live apply's StopAndWait, so an apply that adds
-// sdk.batch.size to a running pipeline is refused with the coded error while
-// the pipeline is still running and the stored config is untouched, instead of
-// stopping a healthy pipeline, committing the config, and then being refused
-// at Start (#2979).
+// sdk.batch.size or sdk.batch.delay to a running pipeline's DLQ is refused with the coded error
+// while the pipeline is still running and the stored config is untouched (#2979).
 func (s *Service) PreflightPipelineConfig(cfg config.Pipeline) error {
-	var dests []batchingDest
-	for i, c := range cfg.Connectors {
-		if c.Type != config.TypeDestination {
+	var nonLiteral []batchingOffender
+	for i, conn := range cfg.Connectors {
+		if conn.Type != config.TypeDestination {
 			continue
 		}
-		dests = append(dests, batchingDest{
-			index:    i,
-			userID:   userConnectorID(cfg.ID, c.ID),
-			name:     c.Name,
-			settings: c.Settings,
-		})
+		label := fmt.Sprintf("destination connector %q", conn.ID)
+		nonLiteral = append(nonLiteral, nonLiteralOffenders(label, conn.Settings, connectorSettingPointer(i))...)
 	}
-	if offenders := batchingOffenders(dests, cfg.DLQ.Settings); len(offenders) > 0 {
-		return errDestinationBatchingUnsupported(cfg.ID, offenders, true)
+	nonLiteral = append(nonLiteral, nonLiteralOffenders("the dead letter queue", cfg.DLQ.Settings, dlqSettingPointer)...)
+	if len(nonLiteral) > 0 {
+		return errBatchingNotLiteral(cfg.ID, nonLiteral, true)
+	}
+	if offenders := batchingOffenders(cfg.DLQ.Settings); len(offenders) > 0 {
+		return errDLQBatchingUnsupported(cfg.ID, offenders, true)
 	}
 	return nil
 }
 
-// errDestinationBatchingUnsupported builds the refusal. Every offender is named
-// in the message; ConfigPath and Fix address the first one, because a
-// ConduitError carries a single path. Fixing it and re-running reports the next.
-// withDocument is false for an API-created pipeline, which has no config
-// document: ConfigPath and Fix are then omitted and the message alone names the
-// connector (id and name) and the setting.
-func errDestinationBatchingUnsupported(pipelineID string, offenders []batchingOffender, withDocument bool) error {
+// errDLQBatchingUnsupported builds the refusal. withDocument is false for an
+// API-created pipeline, which has no config document: ConfigPath and Fix are
+// then omitted and the message alone names the setting.
+func errDLQBatchingUnsupported(pipelineID string, offenders []batchingOffender, withDocument bool) error {
 	parts := make([]string, len(offenders))
 	for i, o := range offenders {
 		if withDocument {
-			parts[i] = fmt.Sprintf("%s sets %s=%s (%s)", o.label, config.SDKBatchSizeSetting, o.value, o.configPath)
+			parts[i] = fmt.Sprintf("%s sets %s=%s (%s)", o.label, o.setting, o.value, o.configPath)
 		} else {
-			parts[i] = fmt.Sprintf("%s sets %s=%s", o.label, config.SDKBatchSizeSetting, o.value)
+			parts[i] = fmt.Sprintf("%s sets %s=%s", o.label, o.setting, o.value)
 		}
 	}
 	ce := conduiterr.New(
 		CodeArchV2DestinationBatchingUnsupported,
 		fmt.Sprintf(
 			"can't start pipeline %s on pipeline architecture v2: %s; "+
-				"v2 waits for every ack before the next read, and a destination batch larger than the records per write "+
+				"v2 waits for every ack before the next read, and a DLQ batch larger than the records per write "+
 				"withholds its acks until it flushes, so the pipeline can stall (sdk.batch.delay 0) or slow sharply",
 			pipelineID, strings.Join(parts, "; ")),
 	)
-	ce.Suggestion = "remove sdk.batch.size (and sdk.batch.delay) from the destination" +
+	ce.Suggestion = "remove sdk.batch.size (and sdk.batch.delay) from the dead-letter queue" +
 		" so it writes without SDK batching, or run without --preview.pipeline-arch-v2 if the pipeline does not need record fan-out"
 	if withDocument {
 		ce.ConfigPath = offenders[0].configPath
 		ce.Fix = &conduiterr.Fix{ConfigPath: offenders[0].configPath, Op: "remove"}
+	}
+	return ce
+}
+
+// connectorSettingPointer returns the pointer builder for the settings of the
+// connector at index i of the pipeline config document. A provisioned
+// pipeline's ConnectorIDs follow the order of its config's connectors list
+// (pkg/provisioning adds them in that order and rebuilds the list on any
+// change), so the index of an ID there is its index in the document.
+func connectorSettingPointer(i int) func(key string) string {
+	return func(key string) string {
+		return fmt.Sprintf("/connectors/%d/settings/%s", i, jsonPointerEscape(key))
+	}
+}
+
+// nonLiteralOffenders lists the sdk.batch.* settings whose value is not a
+// literal (config.SDKBatchNonLiteral, shared with the offline validate check).
+// The value is reported as written: it is the reference, never its expansion.
+func nonLiteralOffenders(label string, settings map[string]string, pointer func(key string) string) []batchingOffender {
+	keys := config.SDKBatchNonLiteral(settings)
+	offenders := make([]batchingOffender, 0, len(keys))
+	for _, k := range keys {
+		offenders = append(offenders, batchingOffender{
+			label:      label,
+			setting:    strings.TrimSpace(k),
+			configPath: pointer(k),
+			value:      strings.TrimSpace(settings[k]),
+		})
+	}
+	return offenders
+}
+
+// checkBatchingLiterals refuses a pipeline that would run on arch v2 with a
+// destination or DLQ sdk.batch.* value that is not a literal
+// (CodeArchV2DestinationBatchingNotLiteral). The engine resolves batching from
+// the stored settings while the plugin gets them with ${VAR} expanded, so a
+// reference would let the plugin batch behind the engine and withhold acks.
+// Like checkDLQBatching it reads only engine config, and Start calls it before
+// any connector is built or opened: a refused start reads nothing and acks
+// nothing (invariants 1 and 3).
+func (s *Service) checkBatchingLiterals(ctx context.Context, pl *pipeline.Instance) error {
+	var offenders []batchingOffender
+	for i, id := range pl.ConnectorIDs {
+		instance, err := s.connectors.Get(ctx, id)
+		if err != nil {
+			return cerrors.Errorf("could not fetch connector: %w", err)
+		}
+		if instance.Type != connector.TypeDestination {
+			continue
+		}
+		instance.RLock()
+		label := fmt.Sprintf("destination connector %q", instance.ID)
+		if instance.Config.Name != "" && instance.Config.Name != instance.ID {
+			label = fmt.Sprintf("destination connector %q (%s)", instance.ID, instance.Config.Name)
+		}
+		offenders = append(offenders, nonLiteralOffenders(label, instance.Config.Settings, connectorSettingPointer(i))...)
+		instance.RUnlock()
+	}
+	offenders = append(offenders, nonLiteralOffenders("the dead letter queue", pl.DLQ.Settings, dlqSettingPointer)...)
+	if len(offenders) > 0 {
+		return errBatchingNotLiteral(pl.ID, offenders, pl.ProvisionedBy != pipeline.ProvisionTypeAPI)
+	}
+	return nil
+}
+
+// errBatchingNotLiteral builds the CodeArchV2DestinationBatchingNotLiteral
+// refusal. withDocument is false for an API-created pipeline (no config
+// document): ConfigPath is then omitted and the message alone names the
+// setting. It carries no structured Fix, because the literal to set is the
+// operator's choice; the suggestion says what to do.
+func errBatchingNotLiteral(pipelineID string, offenders []batchingOffender, withDocument bool) error {
+	parts := make([]string, len(offenders))
+	for i, o := range offenders {
+		if withDocument {
+			parts[i] = fmt.Sprintf("%s sets %s=%s (%s)", o.label, o.setting, o.value, o.configPath)
+		} else {
+			parts[i] = fmt.Sprintf("%s sets %s=%s", o.label, o.setting, o.value)
+		}
+	}
+	ce := conduiterr.New(
+		CodeArchV2DestinationBatchingNotLiteral,
+		fmt.Sprintf(
+			"can't start pipeline %s on pipeline architecture v2: %s; "+
+				"v2 batches a destination itself and configures the connector not to batch, which it decides "+
+				"from the value as written, while an environment reference is expanded only for the connector, "+
+				"so the connector could batch behind the engine and withhold acks",
+			pipelineID, strings.Join(parts, "; ")),
+	)
+	ce.Suggestion = "set sdk.batch.size and sdk.batch.delay to literal values (for example 1000 and 1s) " +
+		"instead of an environment reference, or run without --preview.pipeline-arch-v2"
+	if withDocument {
+		ce.ConfigPath = offenders[0].configPath
 	}
 	return ce
 }

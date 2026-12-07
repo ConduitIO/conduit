@@ -71,6 +71,7 @@ pkg/plugin/processor/standalone/test/wasm_processors/*/processor.wasm
 
 # Test data
 **/test/*.txt
+**/test/*.txt.committed
 
 # this one is needed for integration tests
 !pkg/provisioning/test/source-file.txt
@@ -91,3 +92,10 @@ __pycache__/
 # Golden databases for the storage-engine upgrade gate (tests/upgrade/storecompat).
 !tests/upgrade/storecompat/testdata/*/conduit.db
 !tests/upgrade/storecompat/testdata/*/conduit.db/**
+
+# Fail files rapid writes to replay a failing property locally.
+**/testdata/rapid/
+
+# Compiled archv2-gate EC2 launcher (build it with `go run`, not `go build`)
+/benchi/archv2-gate/aws/aws
+/archv2-gate
