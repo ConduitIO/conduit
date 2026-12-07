@@ -538,7 +538,7 @@ func TestDebeziumPostgres_RefusalsNeedNamedAcceptance(t *testing.T) {
 			is.True(!res.OK)
 			is.Equal(res.Report.Connectors[0].PipelineStatus, kcmigrate.PipelineStopped)
 			codes := []string{"kc.resume_unavailable", refused}
-			if name == "absent plugin.name" {
+			if name == "absent plugin.name" || name == "no table list" {
 				codes = append(codes, "kc.default_differs") // a default note is named by its own code
 			}
 			res = runReal(t, "dbz.properties", cfg, nil, true, codes...)

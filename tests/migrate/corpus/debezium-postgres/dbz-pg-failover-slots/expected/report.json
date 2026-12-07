@@ -148,7 +148,7 @@
             "file": "inventory-source.json",
             "pointer": "/schema.include.list"
           },
-          "code": "kc.key_unsupported",
+          "code": "kc.debezium_mode_refused",
           "reason": "Schema selection folds into the source's tables list only when a literal table.include.list is also set; alone it cannot be expressed.",
           "fix": "List the tables explicitly in table.include.list (schema.table), or keep this connector on Kafka Connect.",
           "blocking": true

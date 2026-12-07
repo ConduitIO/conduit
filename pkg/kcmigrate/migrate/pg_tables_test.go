@@ -94,25 +94,25 @@ func TestPGTables(t *testing.T) {
 		{name: "spaces and a duplicate", list: " inventory.orders , inventory.categories,inventory.orders ", tables: "orders,categories", searchPath: "inventory"},
 		// The legacy name is approximated (kc.key_deprecated) and translates the same.
 		{name: "legacy alias", key: "table.whitelist", list: "public.orders", tables: "orders", searchPath: "public"},
-		{name: "two schemas", list: "inventory.orders,sales.orders", code: "kc.target_capability_missing", reason: "more than one schema (inventory, sales)"},
-		{name: "two schemas, different tables", list: "public.orders,sales.customers", code: "kc.target_capability_missing", reason: "Postgres connector issue #277"},
-		{name: "bare name", list: "orders", code: "kc.key_unsupported", reason: "has no schema"},
-		{name: "bare name among qualified", list: "public.orders,customers", code: "kc.key_unsupported", reason: "customers has no schema"},
-		{name: "mixed-case table", list: "public.Orders", code: "kc.key_unsupported", reason: "uppercase"},
-		{name: "mixed-case schema", list: "Sales.orders", code: "kc.key_unsupported", reason: "uppercase"},
-		{name: "system schema", list: "pg_catalog.pg_class", code: "kc.key_unsupported", reason: "system schema pg_catalog"},
-		{name: "information_schema", list: "information_schema.tables", code: "kc.key_unsupported", reason: "system schema"},
-		{name: "pg_ table", list: "public.pg_orders", code: "kc.key_unsupported", reason: "pg_catalog before the search_path"},
-		{name: "regex wildcard", list: "public.*", code: "kc.key_unsupported", reason: "regex metacharacters"},
-		{name: "regex star in a name", list: "inventory.ord*", code: "kc.key_unsupported", reason: "regex metacharacters"},
-		{name: "escaped dot", list: `inventory\\.orders`, code: "kc.key_unsupported", reason: "regex metacharacters"},
-		{name: "two dots", list: "shop.inventory.orders", code: "kc.key_unsupported", reason: "more than one dot"},
-		{name: "empty element", list: "public.orders,,public.customers", code: "kc.key_unsupported", reason: "empty element"},
-		{name: "trailing comma", list: "public.orders,", code: "kc.key_unsupported", reason: "empty element"},
-		{name: "empty value", list: "", code: "kc.key_unsupported", reason: "is empty"},
+		{name: "two schemas", list: "inventory.orders,sales.orders", code: "kc.debezium_mode_refused", reason: "more than one schema (inventory, sales)"},
+		{name: "two schemas, different tables", list: "public.orders,sales.customers", code: "kc.debezium_mode_refused", reason: "Postgres connector issue #277"},
+		{name: "bare name", list: "orders", code: "kc.debezium_mode_refused", reason: "has no schema"},
+		{name: "bare name among qualified", list: "public.orders,customers", code: "kc.debezium_mode_refused", reason: "customers has no schema"},
+		{name: "mixed-case table", list: "public.Orders", code: "kc.debezium_mode_refused", reason: "uppercase"},
+		{name: "mixed-case schema", list: "Sales.orders", code: "kc.debezium_mode_refused", reason: "uppercase"},
+		{name: "system schema", list: "pg_catalog.pg_class", code: "kc.debezium_mode_refused", reason: "system schema pg_catalog"},
+		{name: "information_schema", list: "information_schema.tables", code: "kc.debezium_mode_refused", reason: "system schema"},
+		{name: "pg_ table", list: "public.pg_orders", code: "kc.debezium_mode_refused", reason: "pg_catalog before the search_path"},
+		{name: "regex wildcard", list: "public.*", code: "kc.debezium_mode_refused", reason: "regex metacharacters"},
+		{name: "regex star in a name", list: "inventory.ord*", code: "kc.debezium_mode_refused", reason: "regex metacharacters"},
+		{name: "escaped dot", list: `inventory\\.orders`, code: "kc.debezium_mode_refused", reason: "regex metacharacters"},
+		{name: "two dots", list: "shop.inventory.orders", code: "kc.debezium_mode_refused", reason: "more than one dot"},
+		{name: "empty element", list: "public.orders,,public.customers", code: "kc.debezium_mode_refused", reason: "empty element"},
+		{name: "trailing comma", list: "public.orders,", code: "kc.debezium_mode_refused", reason: "empty element"},
+		{name: "empty value", list: "", code: "kc.debezium_mode_refused", reason: "is empty"},
 		{name: "digit-leading table", list: "inventory.2024_orders", tables: "2024_orders", searchPath: "inventory"},
-		{name: "digit-leading schema", list: "2024.orders", code: "kc.key_unsupported", reason: "not a plain schema.table"},
-		{name: "space inside a name", list: "public.my orders", code: "kc.key_unsupported", reason: "not a plain schema.table"},
+		{name: "digit-leading schema", list: "2024.orders", code: "kc.debezium_mode_refused", reason: "not a plain schema.table"},
+		{name: "space inside a name", list: "public.my orders", code: "kc.debezium_mode_refused", reason: "not a plain schema.table"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -181,7 +181,7 @@ func TestPGTables_AbsentListBlocks(t *testing.T) {
 func TestPGTables_AliasConflictKeepsTheWinnersSchema(t *testing.T) {
 	is := is.New(t)
 	rc, p := pgRun(t, "table.include.list=inventory.orders\ntable.whitelist=sales.orders\n")
-	is.Equal(entryFor(rc, "table.whitelist").Code, "kc.key_conflict")
+	is.Equal(entryFor(rc, "table.whitelist").Code, "kc.debezium_mode_refused")
 	is.Equal(setting(t, tablesLine, p), "orders")
 	url := setting(t, urlLine, p)
 	is.True(strings.HasSuffix(url, " search_path=inventory"))

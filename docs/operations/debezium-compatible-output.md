@@ -208,6 +208,9 @@ accepting it still does not leave the encoder on its Avro default.
 | `provide.transaction.metadata` | `true`: the `<prefix>.transaction` topic is not produced | `kc.debezium_mode_refused` |
 | `column.include.list`, `column.exclude.list`, `message.key.columns`, `message.prefix.*`, `include.unknown.datatypes` | set: the source has no such setting | `kc.debezium_mode_refused` |
 | `snapshot.mode` | anything but `initial`, `never` and `no_data` | `kc.debezium_mode_refused` |
+| `table.exclude.list`, `schema.include.list`, `schema.exclude.list`, their legacy `*.whitelist` and `*.blacklist` names, a `table.include.list` that is a pattern or spans schemas, an absent `table.include.list` | set: the source reads one literal table list and has no exclusion | `kc.debezium_mode_refused` (`kc.default_differs` for the absent list) |
+| `signal.*`, `incremental.snapshot.*`, `slot.stream.params`, `publish.via.partition.root`, `event.processing.failure.handling.mode`, `replica.identity.autoset.values` | set (the failure mode other than `fail`) | `kc.debezium_mode_refused` |
+| `publication.autocreate.mode` | any value: Debezium uses the publication it finds, which can carry a column list or a row filter; the pipeline's own publication covers whole tables | `kc.debezium_mode_refused` |
 | `producer.override.acks` | not `all` | `kc.delivery_semantics_differ` |
 | converters set in the **worker** file | any but `ByteArrayConverter`: a worker converter is inherited by every connector, so it blocks them all | `kc.key_unsupported` |
 

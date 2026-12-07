@@ -410,6 +410,7 @@ func migrateConnector(cl rules.Classified, state string, workerDs []rules.Decisi
 	run.rc.Notes = append(run.rc.Notes, finished...)
 	run.rc.Notes = append(run.rc.Notes, emit.RequireSettings(plan, required)...)
 	run.plan = plan
+	nameDebeziumSelection(cl)
 	run.rc.Entries = rules.Entries(cl.Decisions) // Apply refines entries in place
 	emit.DropUnprotectedSASL(plan, run.rc.Entries, run.workerEntries)
 	emit.RetargetConnectionVariables(plan, run.rc.Entries, run.workerEntries)
@@ -429,6 +430,27 @@ func migrateConnector(cl rules.Classified, state string, workerDs []rules.Decisi
 		run.rc.Notes = append(run.rc.Notes, plaintextNote())
 	}
 	return run, nil
+}
+
+// nameDebeziumSelection gives a blocking entry of a Debezium Postgres
+// connector's table selection (table.include.list and its legacy name, which
+// the pg-tables kind and a key conflict refuse with other codes) the code of
+// the class's other refusals. Dropping the entry would read tables, or schemas,
+// the connector did not (invariant 6), so it needs the named acceptance too.
+func nameDebeziumSelection(cl rules.Classified) {
+	if cl.Rules == nil || cl.Rules.Class != postgresDebeziumClass {
+		return
+	}
+	for i := range cl.Decisions {
+		e := &cl.Decisions[i].Entry
+		if !e.Blocking || e.Code == kcmigrate.CodeDebeziumModeRefused.Reason() {
+			continue
+		}
+		// table.include.list, table.exclude.list and their legacy names.
+		if strings.HasPrefix(e.Key, tableKeyPrefix) {
+			e.Code = kcmigrate.CodeDebeziumModeRefused.Reason()
+		}
+	}
 }
 
 // classNotes are the notes every connector of the class carries.
@@ -636,6 +658,12 @@ func checkName(c kcmigrate.Connector, seen map[string]string) error {
 	return nil
 }
 
+// Keys of the Debezium Postgres table selection.
+const tableKeyPrefix = "table."
+
+// DebeziumPostgresTablesRule is the Rule of the class's absent-table-list default note.
+const DebeziumPostgresTablesRule = "debezium-postgres/defaults/table.include.list"
+
 // DebeziumPostgresResumeRule is the Rule of the Debezium Postgres class's
 // kc.resume_unavailable note, which the debezium-postgres finisher writes.
 const DebeziumPostgresResumeRule = emit.DebeziumPostgresResumeRule
@@ -671,6 +699,9 @@ var NamedAcceptanceRules = []string{
 	// An absent plugin.name is decoderbufs, which the mode is not verified
 	// against; dropping the note would run it on pgoutput.
 	"debezium-postgres/defaults/plugin.name",
+	// An absent table.include.list reads every table of every schema, which
+	// the source cannot say; dropping the note leaves tables an unfilled variable.
+	DebeziumPostgresTablesRule,
 	kcmigrate.RuleOffsetImport,
 	emit.FinishJDBCSink + "/delete-not-enabled",
 	emit.FinishJDBCSink + "/delete-enabled",

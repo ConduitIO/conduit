@@ -256,7 +256,7 @@ keys:
   - key: slot.stream.params
     status: unsupported
     blocking: true
-    code: kc.key_unsupported
+    code: kc.debezium_mode_refused
     reason: Plugin options (for example table filters) change what is decoded.
     fix: Keep this connector on Kafka Connect, or express the filter with tables.
     diff: behavior
@@ -299,10 +299,21 @@ keys:
     fix: None needed.
     diff: tuning
   - key: publication.autocreate.mode
-    status: approximated
-    code: kc.key_approximated
-    reason: Conduit creates a publication for the listed tables; Debezium's publication is not reused.
     diff: behavior
+    ignoreCase: true
+    values:
+      - match: [disabled, filtered, all_tables, no_tables]
+        status: unsupported
+        blocking: true
+        code: kc.debezium_mode_refused
+        reason: Debezium streams the publication named by publication.name, and uses it as it finds it when it exists (always with disabled). Since Postgres 15 such a publication can carry a column list or a row filter, which pgoutput applies before Conduit sees a row. The pipeline gets its own publication over the whole tables, so it would publish columns and rows the connector's publication left out, and migrate cannot read the publication offline.
+        fix: Check the publication Debezium uses (pg_publication_tables, pg_publication_rel) for column lists and row filters. If it has none, name this code with --accept-gap-code. Otherwise keep this connector on Kafka Connect.
+      - otherwise: true
+        status: unsupported
+        blocking: true
+        code: kc.debezium_mode_refused
+        reason: Not a publication.autocreate.mode Debezium accepts.
+        fix: Set publication.autocreate.mode to a value Debezium accepts.
   - key: publish.via.partition.root
     diff: behavior
     ignoreCase: true
@@ -314,22 +325,22 @@ keys:
       - match: ["true"]
         status: unsupported
         blocking: true
-        code: kc.key_unsupported
+        code: kc.debezium_mode_refused
         reason: Partitioned-table event shape is unsupported.
         fix: Keep this connector on Kafka Connect until it lists partitioned tables.
       - otherwise: true
         status: unsupported
         blocking: true
-        code: kc.key_unsupported
+        code: kc.debezium_mode_refused
         reason: Not a boolean.
         fix: Set true or false.
   - key: replica.identity.autoset.values
     status: unsupported
-    code: kc.key_unsupported
-    reason: Debezium sets replica identities on the source; Conduit does not alter them.
-    fix: Set the replica identities ahead of time.
+    blocking: true
+    code: kc.debezium_mode_refused
+    reason: Debezium sets the replica identity of the listed tables itself, which decides whether an update or a delete carries the old row. Conduit does not alter replica identities, so the events would hold other before images.
+    fix: Set the replica identities ahead of time and remove the key, or keep this connector on Kafka Connect.
     diff: behavior
-
   # --- Topic naming (Debezium-compatible output mode) ---
   - key: topic.prefix
     status: translated
@@ -406,27 +417,27 @@ keys:
       - otherwise: true
         status: unsupported
         blocking: true
-        code: kc.key_unsupported
+        code: kc.debezium_mode_refused
         reason: table.include.list uses regex metacharacters; the Conduit source reads a literal table list, not a pattern.
         fix: List the tables explicitly as schema.table entries in one schema, separated by commas.
   - key: table.exclude.list
     status: unsupported
     blocking: true
-    code: kc.key_unsupported
+    code: kc.debezium_mode_refused
     reason: The source's tables list has no exclusion.
     fix: List only the tables to read in table.include.list.
     diff: identity
   - key: schema.include.list
     status: unsupported
     blocking: true
-    code: kc.key_unsupported
+    code: kc.debezium_mode_refused
     reason: Schema selection folds into the source's tables list only when a literal table.include.list is also set; alone it cannot be expressed.
     fix: List the tables explicitly in table.include.list (schema.table), or keep this connector on Kafka Connect.
     diff: identity
   - key: schema.exclude.list
     status: unsupported
     blocking: true
-    code: kc.key_unsupported
+    code: kc.debezium_mode_refused
     reason: Schema exclusion folds into the source's tables list only when a literal table.include.list is also set; alone it cannot be expressed.
     fix: List the tables to read in table.include.list.
     diff: identity
@@ -1041,35 +1052,35 @@ keys:
   - key: signal.data.collection
     status: unsupported
     blocking: true
-    code: kc.key_unsupported
+    code: kc.debezium_mode_refused
     reason: Ad hoc and incremental snapshots are not supported.
     fix: Keep this connector on Kafka Connect.
     diff: behavior
   - key: signal.enabled.channels
     status: unsupported
     blocking: true
-    code: kc.key_unsupported
+    code: kc.debezium_mode_refused
     reason: Ad hoc and incremental snapshots are not supported.
     fix: Keep this connector on Kafka Connect.
     diff: behavior
   - key: {prefix: signal.kafka.}
     status: unsupported
     blocking: true
-    code: kc.key_unsupported
+    code: kc.debezium_mode_refused
     reason: Ad hoc and incremental snapshots are not supported.
     fix: Keep this connector on Kafka Connect.
     diff: behavior
   - key: {prefix: signal.consumer.}
     status: unsupported
     blocking: true
-    code: kc.key_unsupported
+    code: kc.debezium_mode_refused
     reason: Ad hoc and incremental snapshots are not supported.
     fix: Keep this connector on Kafka Connect.
     diff: behavior
   - key: {prefix: incremental.snapshot.}
     status: unsupported
     blocking: true
-    code: kc.key_unsupported
+    code: kc.debezium_mode_refused
     reason: Incremental snapshots are not supported.
     fix: Keep this connector on Kafka Connect.
     diff: behavior
@@ -1092,13 +1103,13 @@ keys:
   - key: heartbeat.interval.ms
     status: unsupported
     code: kc.key_unsupported
-    reason: Conduit's Postgres source does not emit heartbeats.
+    reason: Debezium's heartbeat events (the <prefix>.__debezium-heartbeat topic) are not written, and the action query is not run. No row of a captured table changes, but a consumer of the heartbeat topic gets nothing, and an action query that advances a database or a slot is not run.
     fix: None needed.
     diff: tuning
   - key: heartbeat.action.query
     status: unsupported
     code: kc.key_unsupported
-    reason: Conduit's Postgres source does not emit heartbeats.
+    reason: Debezium's heartbeat events (the <prefix>.__debezium-heartbeat topic) are not written, and the action query is not run. No row of a captured table changes, but a consumer of the heartbeat topic gets nothing, and an action query that advances a database or a slot is not run.
     fix: None needed.
     diff: tuning
 
@@ -1114,13 +1125,13 @@ keys:
       - match: [warn, skip]
         status: unsupported
         blocking: true
-        code: kc.key_unsupported
+        code: kc.debezium_mode_refused
         reason: warn and skip drop events, which Conduit's at-least-once guarantee forbids.
         fix: Use fail, or keep this connector on Kafka Connect.
       - otherwise: true
         status: unsupported
         blocking: true
-        code: kc.key_unsupported
+        code: kc.debezium_mode_refused
         reason: Not a recognized failure handling mode.
         fix: Set fail, warn or skip.
   - key: max.batch.size

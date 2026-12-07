@@ -1,6 +1,6 @@
 # Kafka Connect migration report
 
-1 connectors, 19 keys: 16 translated, 3 approximated, 0 unsupported, 4 blocking.
+1 connectors, 19 keys: 16 translated, 2 approximated, 1 unsupported, 5 blocking.
 
 ## shop-cdc
 
@@ -14,7 +14,7 @@
 | --- | --- | --- | --- | --- | --- |
 | approximated | `slot.name` | connector.json#/config/slot.name | `kc.key_approximated` | The pipeline gets its own replication slot, logrepl.slotName `conduit_&lt;connector name>_&lt;hash>` (never Debezium's, and never one another migrated pipeline uses), so rollback stays possible and the overlap handoff has two slots; Debezium's slot is not reused. | - |
 | approximated | `publication.name` | connector.json#/config/publication.name | `kc.key_approximated` | The pipeline gets its own publication, logrepl.publicationName `conduit_&lt;connector name>_&lt;hash>` (never one another migrated pipeline uses); Debezium's publication is not reused. | - |
-| approximated | `publication.autocreate.mode` | connector.json#/config/publication.autocreate.mode | `kc.key_approximated` | Conduit creates a publication for the listed tables; Debezium's publication is not reused. | - |
+| blocking | `publication.autocreate.mode` | connector.json#/config/publication.autocreate.mode | `kc.debezium_mode_refused` | Debezium streams the publication named by publication.name, and uses it as it finds it when it exists (always with disabled). Since Postgres 15 such a publication can carry a column list or a row filter, which pgoutput applies before Conduit sees a row. The pipeline gets its own publication over the whole tables, so it would publish columns and rows the connector's publication left out, and migrate cannot read the publication offline. | Check the publication Debezium uses (pg_publication_tables, pg_publication_rel) for column lists and row filters. If it has none, name this code with --accept-gap-code. Otherwise keep this connector on Kafka Connect. |
 
 ## Before you deploy
 
