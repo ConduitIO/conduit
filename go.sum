@@ -172,8 +172,8 @@ github.com/conduitio/conduit-connector-file v0.13.0 h1:EfgEsN8ewpJeC+220qHZ0B0zk
 github.com/conduitio/conduit-connector-file v0.13.0/go.mod h1:QYflOY2IoXgCB3bT3GM8dawUgHiWWW6nskDqFnGVsH4=
 github.com/conduitio/conduit-connector-generator v0.11.0 h1:rli1Ji+j29xhUvRY4d4nycIMywgbI8Yd4OR7K7hGknI=
 github.com/conduitio/conduit-connector-generator v0.11.0/go.mod h1:wntqnk7FWdhcJ6DoOhT7ObBu9tdHkaR5dDwBJD/fqU0=
-github.com/conduitio/conduit-connector-kafka v0.20.0 h1:bvXZqB+B66U720G4OWSY1A6nAAJR9f2rO9/CZe9cViY=
-github.com/conduitio/conduit-connector-kafka v0.20.0/go.mod h1:3Yqfk+O2Bp/jZBwezw7/fSv+vtrChbdnJSAvcXH38so=
+github.com/conduitio/conduit-connector-kafka v0.20.1 h1:VIRT5vEbJpRQLH9DHLq8YuhkcRRyFcGgnL9lT91tdGM=
+github.com/conduitio/conduit-connector-kafka v0.20.1/go.mod h1:rgMU5Ob7lrQxp4gF2QvisP94KSucvaPPZyA4UjEM0qo=
 github.com/conduitio/conduit-connector-log v0.9.0 h1:PSeuJ49C45c/wMUG2jQlgn2g4G3ydl5eHb0WORHMrZI=
 github.com/conduitio/conduit-connector-log v0.9.0/go.mod h1:VDxq8uZwVXc1MNa19ikqtlj6BGZQtO0jAfitKpBkzfc=
 github.com/conduitio/conduit-connector-postgres v0.25.1 h1:+PvdkIdq9giTgZ+7DZpmKWmCBt6kK+Z8IfVCTB36kNM=
@@ -182,8 +182,8 @@ github.com/conduitio/conduit-connector-protocol v0.12.1 h1:9cej2SoxnhUToGtdxY4mu
 github.com/conduitio/conduit-connector-protocol v0.12.1/go.mod h1:zruT/OMBo4I3P4/uhnkhphZfa0wgsXYzckqRQdwa3Zk=
 github.com/conduitio/conduit-connector-s3 v0.13.0 h1:luB3+P/NtWNg0gXoW7MEd3gHi/jILAvFMA5HyUuO8Nc=
 github.com/conduitio/conduit-connector-s3 v0.13.0/go.mod h1:YTJQdzvpSedKJ9T4nsuHtiUPDcfS8s7DieSrVv8Pnkw=
-github.com/conduitio/conduit-connector-sdk v0.18.1 h1:gm/4CjWRHLJ8OTqYlORs8f07ihM9+z27Rr/JUZOA4wU=
-github.com/conduitio/conduit-connector-sdk v0.18.1/go.mod h1:g1NUIYJfyKPgA22gAKzBmke6mFq6mHk6i+oXv3+2h/0=
+github.com/conduitio/conduit-connector-sdk v0.18.2 h1:jpgDAktDfYFytxQBsDuAl69VdkczDvJ6LrPslTYu1Qg=
+github.com/conduitio/conduit-connector-sdk v0.18.2/go.mod h1:vmMyVS9ut03g47HXBJotdOTujnYtrgxhqMoA4Fj3YyQ=
 github.com/conduitio/conduit-processor-sdk v0.10.1 h1:/GOJARtbZOObvTqk0pCf8VD2/dDHg4UFXQ5NZrLOfpo=
 github.com/conduitio/conduit-processor-sdk v0.10.1/go.mod h1:z5ZcaPfN1rPl3M7X1ZdT3OfkWRq/By6DN8Z6mPBIuOE=
 github.com/conduitio/conduit-schema-registry v0.2.7 h1:NIMtqiNUrR3TDEtArnNLk1aIw2W4pGwdR409QlC3Xa4=

@@ -18,7 +18,7 @@ require (
 	github.com/bufbuild/protocompile v0.14.2-0.20260127163740-a85d2ef77713 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/conduitio/conduit-connector-protocol v0.12.1 // indirect
-	github.com/conduitio/conduit-connector-sdk v0.18.1 // indirect
+	github.com/conduitio/conduit-connector-sdk v0.18.2 // indirect
 	github.com/conduitio/conduit-processor-sdk v0.10.1 // indirect
 	github.com/conduitio/evolviconf v0.1.1 // indirect
 	github.com/conduitio/evolviconf/evolviyaml v0.1.0 // indirect
