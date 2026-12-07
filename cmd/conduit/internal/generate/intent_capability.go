@@ -611,7 +611,7 @@ func standaloneCue(tokens, standalone []string) bool {
 	forms := inflectAll(standalone)
 	fields := pluralize(append(append([]string{}, fieldNouns...), sensitiveNouns...))
 	denied := pluralize(nonFieldObjects)
-	renames := inflectAll([]string{"rename"})
+	renames := inflectAll([]string{capRename})
 	for i, w := range tokens {
 		if !forms[w] {
 			continue
