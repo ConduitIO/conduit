@@ -11,11 +11,11 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.117.1
 	github.com/cohere-ai/cohere-go/v2 v2.14.1
 	github.com/conduitio/conduit-commons v0.14.0
-	github.com/conduitio/conduit-connector-file v0.13.0
+	github.com/conduitio/conduit-connector-file v0.14.0
 	github.com/conduitio/conduit-connector-generator v0.11.0
 	github.com/conduitio/conduit-connector-kafka v0.20.1
 	github.com/conduitio/conduit-connector-log v0.9.0
-	github.com/conduitio/conduit-connector-postgres v0.25.1
+	github.com/conduitio/conduit-connector-postgres v0.25.2
 	github.com/conduitio/conduit-connector-protocol v0.12.1
 	github.com/conduitio/conduit-connector-s3 v0.13.0
 	github.com/conduitio/conduit-connector-sdk v0.18.2
