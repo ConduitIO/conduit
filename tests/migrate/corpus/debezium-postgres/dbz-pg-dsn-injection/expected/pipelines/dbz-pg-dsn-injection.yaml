@@ -1,0 +1,17 @@
+version: "2.2"
+pipelines:
+  - id: dbz-pg-dsn-injection
+    status: stopped
+    description: Migrated from Kafka Connect connector "dbz-pg-dsn-injection" (io.debezium.connector.postgresql.PostgresConnector) by conduit <VERSION>; report sha256:<REPORT_SHA256>
+    connectors:
+      - id: source
+        type: source
+        plugin: builtin:postgres
+        settings:
+          tables: orders
+          url: ${KC_DBZ_PG_DSN_INJECTION_SOURCE_URL}
+      - id: destination
+        type: destination
+        plugin: builtin:kafka
+        settings:
+          servers: ${KC_DBZ_PG_DSN_INJECTION_DESTINATION_SERVERS}

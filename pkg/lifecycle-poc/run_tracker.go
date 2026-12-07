@@ -20,6 +20,7 @@ import (
 
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/pipeline"
+	"gopkg.in/tomb.v2"
 )
 
 // runTracker counts the pipeline runs that are live and records whether the
@@ -47,6 +48,11 @@ type runTracker struct {
 	idle chan struct{}
 
 	shutdown bool
+	// stopped holds every run a shutdown stopped, so Wait can report the
+	// terminal error of a run that deregistered before Wait took its snapshot
+	// (#2994). It is bounded by the runs live when shutdown began, because no
+	// run is admitted afterwards.
+	stopped []stoppedRun
 	// done is closed when shutdown begins. Created lazily so the zero value
 	// works.
 	done chan struct{}
@@ -90,6 +96,32 @@ func (r *runTracker) beginShutdown() {
 	}
 	r.shutdown = true
 	close(r.doneLocked())
+}
+
+// stoppedRun is a run a shutdown stopped: its pipeline ID, for the error Wait
+// reports, and its tomb, whose terminal error that is.
+type stoppedRun struct {
+	pipelineID string
+	t          *tomb.Tomb
+}
+
+// noteStopped remembers that a shutdown stopped the run with tomb t.
+func (r *runTracker) noteStopped(pipelineID string, t *tomb.Tomb) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, s := range r.stopped {
+		if s.t == t {
+			return
+		}
+	}
+	r.stopped = append(r.stopped, stoppedRun{pipelineID: pipelineID, t: t})
+}
+
+// stoppedByShutdown returns the runs noteStopped recorded, in order.
+func (r *runTracker) stoppedByShutdown() []stoppedRun {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]stoppedRun(nil), r.stopped...)
 }
 
 // shuttingDown reports whether beginShutdown has been called.

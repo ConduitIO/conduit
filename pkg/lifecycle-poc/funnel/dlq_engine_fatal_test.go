@@ -24,6 +24,11 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/foundation/metrics/noop"
+	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl"
+	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/debezium"
+	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/debezium/dbzcodes"
+	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/field"
+	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/flatten"
 	"github.com/conduitio/conduit/pkg/processor/panicguard"
 	"github.com/conduitio/conduit/pkg/schemaregistry"
 	"github.com/matryer/is"
@@ -65,6 +70,36 @@ func TestWorker_DefaultDLQ_EngineFatalCodes(t *testing.T) {
 		// #2998: a terminated guest is as unknown as a panicked one, so the
 		// default DLQ must degrade the pipeline, not loop it in Recovering.
 		{"processor.timeout", func() Processor { return &timingOutProcessor{} }, true},
+		{"flatten.key_collision", func() Processor {
+			return errorRecordProcessor{conduiterr.New(flatten.CodeKeyCollision, "deterministic SMT failure")}
+		}, true},
+		{"flatten.not_structured", func() Processor {
+			return errorRecordProcessor{conduiterr.New(flatten.CodeNotStructured, "deterministic SMT failure")}
+		}, true},
+		{"field.set.from_missing", func() Processor {
+			return errorRecordProcessor{conduiterr.New(field.CodeSetFromMissing, "deterministic SMT failure")}
+		}, true},
+		{"field.set.side_not_structured", func() Processor {
+			return errorRecordProcessor{conduiterr.New(field.CodeSetSideNotStructured, "deterministic SMT failure")}
+		}, true},
+		{"smt.record_rejected", func() Processor {
+			return errorRecordProcessor{conduiterr.New(impl.CodeSMTRecordRejected, "deterministic SMT failure")}
+		}, true},
+		// debezium.encode's deterministic record errors: under the halting DLQ the
+		// pipeline-start hook requires, the worker degrades the pipeline once
+		// instead of looping it in Recovering; its registry code keeps recovering.
+		{"debezium.record_schema_mismatch", func() Processor {
+			return errorRecordProcessor{conduiterr.New(dbzcodes.RecordSchemaMismatch, "bad record")}
+		}, true},
+		{"debezium.value_out_of_range", func() Processor {
+			return errorRecordProcessor{conduiterr.New(dbzcodes.ValueOutOfRange, "value out of range")}
+		}, true},
+		{"field.set.type_conversion stays non-fatal", func() Processor {
+			return errorRecordProcessor{conduiterr.New(field.CodeSetTypeConversion, "convert")}
+		}, false},
+		{"debezium.registry_unavailable stays non-fatal", func() Processor {
+			return errorRecordProcessor{conduiterr.New(debezium.CodeRegistryUnavailable, "registry down")}
+		}, false},
 		{"schema.avro.limit_exceeded stays non-fatal", func() Processor {
 			return errorRecordProcessor{schemaregistry.ClassifyDecodeError(cerrors.New("Config.MaxSliceAllocSize"))}
 		}, false},

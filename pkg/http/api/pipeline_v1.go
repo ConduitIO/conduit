@@ -65,7 +65,7 @@ type PipelineOrchestrator interface {
 // stop-drain-restart a running pipeline instead of refusing outright.
 type Provisioner interface {
 	Plan(ctx context.Context, desired config.Pipeline) (provisioning.Diff, error)
-	ApplyPlanLive(ctx context.Context, desired config.Pipeline, hash string, allowRestartOnRunning bool) (provisioning.Diff, error)
+	ApplyPlanLive(ctx context.Context, desired config.Pipeline, hash string, allowRestartOnRunning bool, opts ...provisioning.ApplyOption) (provisioning.Diff, error)
 }
 
 type PipelineAPIv1 struct {
@@ -308,7 +308,16 @@ func (p *PipelineAPIv1) ApplyPipeline(
 		return nil, status.PipelineError(err)
 	}
 
-	diff, err := p.provisioner.ApplyPlanLive(ctx, desired, req.GetHash(), p.allowLiveRestartApply)
+	// The request can acknowledge a position reset (the CLI's
+	// --allow-position-reset); without it ApplyPlanLive refuses a plan that
+	// deletes a stored source position (provisioning.position_reset_refused).
+	// Unlike allowLiveRestartApply this is not an operator-level switch: it
+	// names one plan, and the hash binds it to the plan the caller reviewed.
+	var opts []provisioning.ApplyOption
+	if req.GetAllowPositionReset() {
+		opts = append(opts, provisioning.WithPositionReset())
+	}
+	diff, err := p.provisioner.ApplyPlanLive(ctx, desired, req.GetHash(), p.allowLiveRestartApply, opts...)
 	if err != nil {
 		return nil, status.PipelineError(cerrors.Errorf("failed to apply pipeline: %w", err))
 	}

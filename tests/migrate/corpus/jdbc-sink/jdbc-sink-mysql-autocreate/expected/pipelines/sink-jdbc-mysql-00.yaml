@@ -1,0 +1,19 @@
+version: "2.2"
+pipelines:
+  - id: sink-jdbc-mysql-00
+    status: stopped
+    description: Migrated from Kafka Connect connector "sink-jdbc-mysql-00" (io.confluent.connect.jdbc.JdbcSinkConnector) by conduit <VERSION>; report sha256:<REPORT_SHA256>
+    connectors:
+      - id: source
+        type: source
+        plugin: builtin:kafka
+        settings:
+          groupID: connect-sink-jdbc-mysql-00
+          readFromBeginning: "true"
+          servers: ${KC_SINK_JDBC_MYSQL_00_SOURCE_SERVERS}
+          topics: transactions
+      - id: destination
+        type: destination
+        plugin: mysql
+        settings:
+          dsn: ${KC_SINK_JDBC_MYSQL_00_DESTINATION_DSN}

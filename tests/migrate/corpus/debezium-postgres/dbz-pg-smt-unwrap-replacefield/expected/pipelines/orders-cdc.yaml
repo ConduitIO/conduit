@@ -1,0 +1,58 @@
+version: "2.2"
+pipelines:
+  - id: orders-cdc
+    status: stopped
+    description: Migrated from Kafka Connect connector "orders-cdc" (io.debezium.connector.postgresql.PostgresConnector) by conduit <VERSION>; report sha256:<REPORT_SHA256>
+    connectors:
+      - id: source
+        type: source
+        plugin: builtin:postgres
+        settings:
+          tables: orders,customers
+          url: ${KC_ORDERS_CDC_SOURCE_URL}
+        processors:
+          - id: smt-schema-value
+            plugin: field.exclude
+            condition: '{{ ne (printf "%T" .Payload.After) "<nil>" }}'
+            settings:
+              fields: .Metadata["opencdc.payload.schema.subject"],.Metadata["opencdc.payload.schema.version"]
+          - id: smt-drop-1
+            plugin: field.exclude
+            condition: '{{ ne (printf "%T" .Payload.After) "<nil>" }}'
+            settings:
+              fields: .Payload.After.ssn,.Payload.After.card_number
+          - id: smt-schema-value-2
+            plugin: field.exclude
+            condition: '{{ ne (printf "%T" .Payload.Before) "<nil>" }}'
+            settings:
+              fields: .Metadata["opencdc.payload.schema.subject"],.Metadata["opencdc.payload.schema.version"]
+          - id: smt-drop-2
+            plugin: field.exclude
+            condition: '{{ ne (printf "%T" .Payload.Before) "<nil>" }}'
+            settings:
+              fields: .Payload.Before.ssn,.Payload.Before.card_number
+          - id: smt-schema-value-3
+            plugin: field.exclude
+            settings:
+              fields: .Metadata["opencdc.payload.schema.subject"],.Metadata["opencdc.payload.schema.version"]
+          - id: smt-rename-1
+            plugin: error
+            condition: '{{ and (eq (printf "%T" .Payload.After) "opencdc.StructuredData") (hasKey .Payload.After "remark") }}'
+            settings:
+              code: smt.record_rejected
+              message: 'transform rename (ReplaceField): the rename target remark is already a field of the record, which Kafka Connect fails'
+          - id: smt-rename-2
+            plugin: field.rename
+            condition: '{{ and (eq (printf "%T" .Payload.After) "opencdc.StructuredData") (hasKey .Payload.After "note") }}'
+            settings:
+              mapping: .Payload.After.note:remark
+          - id: smt-rename-3
+            plugin: field.rename
+            condition: '{{ and (ne (printf "%T" .Payload.Before) "<nil>") (and (eq (printf "%T" .Payload.Before) "opencdc.StructuredData") (hasKey .Payload.Before "note")) (not (and (eq (printf "%T" .Payload.Before) "opencdc.StructuredData") (hasKey .Payload.Before "remark"))) }}'
+            settings:
+              mapping: .Payload.Before.note:remark
+      - id: destination
+        type: destination
+        plugin: builtin:kafka
+        settings:
+          servers: ${KC_ORDERS_CDC_DESTINATION_SERVERS}

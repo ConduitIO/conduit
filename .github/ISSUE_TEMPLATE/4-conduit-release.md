@@ -50,6 +50,10 @@ in the same directory:
 - [ ] **[`conduit-connector-kafka`](https://github.com/ConduitIO/conduit-connector-kafka)**:
   - [ ] Run `scripts/get-compare-link.sh ../conduit-connector-kafka/`
   - [ ] Run `../conduit-connector-kafka/scripts/bump_version.sh` if needed.
+  - [ ] The compiled version of the connector is at or above `.github/kafka-mirror-min-version.txt`, and its source
+        wires in `KAFKA_TOPIC_CONFIG_UNREADABLE` and `KAFKA_MIRROR_RECOVERY_UNBOUNDED`:
+        `python3 .github/scripts/kafka_pin_gate.py` (also run by `make release-check`). A release that pins a Kafka
+        connector without both refusals is blocked (#3564).
 - [ ] **[`conduit-connector-generator`](https://github.com/ConduitIO/conduit-connector-generator)**:
   - [ ] Run `scripts/get-compare-link.sh ../conduit-connector-generator/`
   - [ ] Run `../conduit-connector-generator/scripts/bump_version.sh` if needed.

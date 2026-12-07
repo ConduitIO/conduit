@@ -327,7 +327,7 @@ pipelines:
 func TestExecuteWithResult_SensitiveRequestWithoutProcessor_WritesNothing(t *testing.T) {
 	is := is.New(t)
 	out := filepath.Join(t.TempDir(), "customers.yaml")
-	cmd, _ := newTestCommand(t, "anonymize customer records from postgres to s3", Flags{Out: out, MaxRetries: 2}, sensitiveBase)
+	cmd, _ := newTestCommand(t, "remove the ssn from the customer records from postgres to s3", Flags{Out: out, MaxRetries: 2}, sensitiveBase)
 
 	_, err := cmd.ExecuteWithResult(context.Background())
 
@@ -395,8 +395,36 @@ func TestExecuteWithResult_AllowSensitivePassthrough_IsLoud(t *testing.T) {
 	is.NoErr(err)
 	result, _ := outcome.Result.(Result)
 	is.True(result.Intent.SensitivePassthrough)
+	// Invariant 6: --json never says verified:true for a passthrough.
+	is.True(!result.Intent.Verified)
 	is.Equal(result.Intent.SensitiveNouns, []string{"email"})
 	rendered := cmd.Render(outcome)
 	is.True(strings.Contains(rendered, "WARNING: --allow-sensitive-passthrough"))
 	is.True(strings.Contains(rendered, "flow through unmodified"))
+}
+
+// A request that names no field cannot be verified. Without the opt-in it is
+// refused before any provider call with generate.sensitive_intent_unsupported;
+// with it, the result is written but --json says verified:false.
+func TestExecuteWithResult_UnmappedProtectiveRequest(t *testing.T) {
+	is := is.New(t)
+	out := filepath.Join(t.TempDir(), "orders.yaml")
+	cmd, _ := newTestCommand(t, "copy postgres customers to s3, drop duplicates", Flags{Out: out, MaxRetries: 2}, sensitiveBase)
+
+	_, err := cmd.ExecuteWithResult(context.Background())
+
+	ce, ok := conduiterr.Get(err)
+	is.True(ok)
+	is.Equal(ce.Code, gen.CodeSensitiveIntentUnsupported)
+	_, statErr := os.Stat(out)
+	is.True(os.IsNotExist(statErr))
+
+	cmd, _ = newTestCommand(t, "copy postgres customers to s3, drop duplicates",
+		Flags{Out: out, MaxRetries: 2, AllowSensitivePassthrough: true}, sensitiveBase)
+	outcome, err := cmd.ExecuteWithResult(context.Background())
+	is.NoErr(err)
+	result, _ := outcome.Result.(Result)
+	is.True(!result.Intent.Verified)
+	is.True(result.Intent.SensitivePassthrough)
+	is.True(len(result.Intent.SensitiveUnmapped) > 0)
 }

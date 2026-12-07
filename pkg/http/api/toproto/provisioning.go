@@ -34,11 +34,15 @@ func Diff(in provisioning.Diff) *apiv1.Diff {
 			Effect:      string(c.Effect),
 			ConfigPaths: c.ConfigPaths,
 			Code:        c.Code,
+			// DropsPosition is always computed by Plan, so a server that
+			// sends this message has accounted for it (PositionAccounting).
+			DropsPosition: c.DropsPosition,
 		}
 	}
 	return &apiv1.Diff{
-		PipelineId: in.PipelineID,
-		Changes:    changes,
-		Hash:       in.Hash,
+		PipelineId:         in.PipelineID,
+		Changes:            changes,
+		Hash:               in.Hash,
+		PositionAccounting: true,
 	}
 }

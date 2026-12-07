@@ -18,6 +18,7 @@ package processor
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -59,6 +60,13 @@ type Instance struct {
 	Condition string
 	Parent    Parent
 	Config    Config
+
+	// dataMu guards Plugin, Config and UpdatedAt, the fields that change after
+	// the instance is published while the API and export read them. ID,
+	// CreatedAt, ProvisionedBy, Condition and Parent never change. Writers go
+	// through mutate, readers outside the package through Snapshot; see
+	// instance_data.go. A leaf lock: nothing is called while it is held.
+	dataMu sync.RWMutex
 
 	// Needed because a user can start inspecting a processor
 	// before the processor is actually running.

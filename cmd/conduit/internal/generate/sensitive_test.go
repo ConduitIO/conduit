@@ -314,17 +314,31 @@ func TestMentionedSensitiveNouns(t *testing.T) {
 		{"mask the ssn", []string{nounSSN}},
 		// No sensitive noun.
 		{"read from postgres and write new rows to s3 as json", nil},
-		{"remove duplicates before writing to s3", nil},
-		{"filter out test events", nil},
-		{"use hash partitioning for the topic", nil},
-		{"mask the topic name in the logs", nil},
+		// A protective verb that governs no field is the generic category
+		// (the blanket of #3685): it cannot be verified, so it is never ordinary.
+		{"remove duplicates before writing to s3", []string{nounPII}},
+		{"filter out test events", []string{nounPII}},
+		{"use hash partitioning for the topic", []string{nounPII}},
+		{"mask the topic name in the logs", []string{nounPII}},
 		{"copy postgres customers to s3", nil},
 		{"include the status and the customer id", nil},
 	} {
-		if got := mentionedSensitiveNouns(tc.prompt); !slices.Equal(got, tc.want) {
-			t.Errorf("mentionedSensitiveNouns(%q) = %v, want %v", tc.prompt, got, tc.want)
+		if got := canonicalNouns(tc.prompt); !slices.Equal(got, tc.want) {
+			t.Errorf("canonicalNouns(%q) = %v, want %v", tc.prompt, got, tc.want)
 		}
 	}
+}
+
+// canonicalNouns is mentionedSensitiveNouns without the request-named
+// "field:<name>" targets, which have their own tests.
+func canonicalNouns(prompt string) []string {
+	var out []string
+	for _, n := range mentionedSensitiveNouns(prompt) {
+		if _, isField := fieldTargetName(n); !isField {
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 // Class-level requests carry no noun but protect the whole record; they take
@@ -445,12 +459,22 @@ func TestGenerate_SensitiveFloor(t *testing.T) {
 		{"diagnosis, no processor", copyTo + "keep the diagnosis", sensitivePipeline(""), false},
 		// No noun: untouched.
 		{"no noun, no processor", "copy postgres customers to s3", sensitivePipeline(""), true},
-		{"no noun, filter", "copy postgres customers to s3 but drop test events", sensitivePipeline(onlyFilter), true},
+		{"no noun, filter", "copy postgres customers to s3 keeping only the active ones", sensitivePipeline(onlyFilter), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			is := is.New(t)
 			p := &fakeProvider{replies: []string{tc.candidate}}
 			res, err := Generate(context.Background(), Input{Prompt: tc.prompt, Provider: p, MaxAttempts: 1})
+			if len(res.Attempts) == 0 && !tc.wantOK {
+				// Refused before any provider call: the request names no field
+				// the floor could verify (a class verb with no field), which
+				// is the blanket refusal, never a pass.
+				ce, ok := conduiterr.Get(err)
+				is.True(ok)
+				is.Equal(ce.Code, CodeSensitiveIntentUnsupported)
+				is.Equal(len(p.requests), 0)
+				return
+			}
 			is.True(res.Attempts[0].Report.OK()) // validates either way; only the floor differs
 			if tc.wantOK {
 				is.NoErr(err)
@@ -693,8 +717,8 @@ func TestGenericCategory_Structural(t *testing.T) {
 		// The window: up to two words between, not three.
 		row{"include the sensitive customer data", []string{nounPII}},
 		row{"include the sensitive and other data", []string{nounPII}},
-		row{"include the sensitive and also other data", nil},
-		row{"keep sensitive. copy the data", nil}, // a sentence break ends the window
+		row{"include the sensitive and also other data", []string{nounPII}}, // a bare "sensitive" names no field: the blanket
+		row{"keep sensitive. copy the data", []string{nounPII}},             // no qualifier window, but a bare "sensitive" is the blanket
 		// Ordinary requests do not trip it.
 		row{"copy the customer records", nil},
 		row{"copy the order details", nil},
@@ -705,8 +729,8 @@ func TestGenericCategory_Structural(t *testing.T) {
 		row{"contact the team about the data", nil},
 	)
 	for _, tc := range rows {
-		if got := mentionedSensitiveNouns(tc.prompt); !slices.Equal(got, tc.want) {
-			t.Errorf("mentionedSensitiveNouns(%q) = %v, want %v", tc.prompt, got, tc.want)
+		if got := canonicalNouns(tc.prompt); !slices.Equal(got, tc.want) {
+			t.Errorf("canonicalNouns(%q) = %v, want %v", tc.prompt, got, tc.want)
 		}
 	}
 
@@ -767,7 +791,7 @@ func TestSensitiveEdges(t *testing.T) {
 		{"contact all customers", nil},
 		{"contact everyone", nil},
 		// A sentence break ends the window.
-		{"copy all. Personal projects only", nil},
+		{"copy all. Personal projects only", []string{nounPII}}, // bare "personal"
 		// Compounds are sensitive.
 		{"include the mobile number", []string{nounPhone}},
 		{"include the mobile phone", []string{nounPhone}},
@@ -794,13 +818,13 @@ func TestSensitiveEdges(t *testing.T) {
 		{"diagnose the failing pipeline", nil},
 		{"copy the software license file", nil},
 		{"copy the medical device telemetry", nil},
-		{"copy the browser fingerprint hash", nil},
+		{"copy the browser fingerprint hash", []string{nounPII}}, // "hash" governs no field
 		{"copy the mobile and desktop sessions", nil},
 		{"copy the health endpoint status", nil},
 		{"copy the pinned messages", nil},
 	} {
-		if got := mentionedSensitiveNouns(tc.prompt); !slices.Equal(got, tc.want) {
-			t.Errorf("mentionedSensitiveNouns(%q) = %v, want %v", tc.prompt, got, tc.want)
+		if got := canonicalNouns(tc.prompt); !slices.Equal(got, tc.want) {
+			t.Errorf("canonicalNouns(%q) = %v, want %v", tc.prompt, got, tc.want)
 		}
 	}
 
@@ -824,7 +848,9 @@ func TestSensitiveEdges(t *testing.T) {
 	})
 	ce, ok := conduiterr.Get(err)
 	is.True(ok)
-	is.Equal(ce.Code, CodeSensitiveIntentUnverified)
+	// "remove anything sensitive" governs no named field: refused before the
+	// provider (the blanket), with the same advice.
+	is.Equal(ce.Code, CodeSensitiveIntentUnsupported)
 	is.True(strings.Contains(ce.Suggestion, "name the fields"))
 	_, err = Generate(context.Background(), Input{
 		Prompt: prompt, MaxAttempts: 1, AllowSensitivePassthrough: true,
@@ -848,7 +874,7 @@ func TestSensitiveRound7(t *testing.T) {
 		{"hide the values considered protected", []string{nounPII}},
 		{"hide the fields deemed confidential", []string{nounPII}},
 		{"hide the fields that are deemed confidential", []string{nounPII}},
-		{"hide the attributes that are considered to be regulated", nil}, // four links: past the window
+		{"hide the attributes that are considered to be regulated", []string{nounPII}}, // "hide" governs no named field
 		{"copy the records that are active", nil},
 		{"copy the fields that are listed in the schema, private is fine", nil},
 		// 2. All-caps acronyms are bare; lowercase stays compound-only.
@@ -858,13 +884,13 @@ func TestSensitiveRound7(t *testing.T) {
 		{"drop the PAN", []string{nounCard}},
 		{"drop the PINs and the SINs", []string{nounPassword, nounNationalID}},
 		{"pin the version", nil},
-		{"drop the pin", nil},
+		{"drop the pin", []string{nounPII}}, // lowercase pin is a word; "drop" then governs no field
 		{"compute the sin of each angle", nil},
 		// 3. Token: compounds always; bare only with a removal verb or a field head.
 		{"copy the token counts", nil},
 		{"copy the token bucket state", nil},
 		{"copy the token usage metrics", nil},
-		{"drop the token counts", nil},
+		{"drop the token counts", []string{nounPII}},
 		{"include the token budget and the token limit", nil},
 		{"remove the token", []string{nounToken}},
 		{"drop the token column", []string{nounToken}},
@@ -876,8 +902,8 @@ func TestSensitiveRound7(t *testing.T) {
 		{"include the token secret", []string{nounToken, nounSecret}},
 		{"remove user_token", []string{nounToken}},
 	} {
-		if got := mentionedSensitiveNouns(tc.prompt); !slices.Equal(got, tc.want) {
-			t.Errorf("mentionedSensitiveNouns(%q) = %v, want %v", tc.prompt, got, tc.want)
+		if got := canonicalNouns(tc.prompt); !slices.Equal(got, tc.want) {
+			t.Errorf("canonicalNouns(%q) = %v, want %v", tc.prompt, got, tc.want)
 		}
 	}
 
@@ -901,7 +927,11 @@ func TestSensitiveRound7(t *testing.T) {
 		})
 		ce, ok := conduiterr.Get(err)
 		is.True(ok)
-		is.Equal(ce.Code, CodeSensitiveIntentUnverified)
+		if tc.procs == "" {
+			is.Equal(ce.Code, CodeSensitiveIntentUnsupported) // no field named: the blanket
+		} else {
+			is.Equal(ce.Code, CodeSensitiveIntentUnverified)
+		}
 		if tc.procs != "" {
 			_, err = Generate(context.Background(), Input{
 				Prompt: tc.prompt, MaxAttempts: 1,
@@ -934,7 +964,7 @@ func TestSensitiveRound8(t *testing.T) {
 		{"remove customerSin", []string{nounNationalID}},
 		{"remove health_data", []string{nounHealth}},
 		{"remove mobile_number", []string{nounPhone}},
-		{"drop the pin", nil},
+		{"drop the pin", []string{nounPII}}, // lowercase pin is a word; "drop" then governs no field
 		{"copy the mobile_app_events table", nil},
 		{"copy the health_check_results table", nil},
 		// 3. Exclusion words make a bare token count.
@@ -942,8 +972,8 @@ func TestSensitiveRound8(t *testing.T) {
 		{"copy the table excluding the token", []string{nounToken}},
 		{"copy the table without the token", []string{nounToken}},
 		{"copy the table minus the token", []string{nounToken}},
-		{"copy everything except the token counts", nil},
-		{"copy the table without token usage", nil},
+		{"copy everything except the token counts", []string{nounPII}},
+		{"copy the table without token usage", []string{nounPII}},
 		// 4. Identifier heads.
 		{"drop the personal identifiers", []string{nounPII}},
 		{"drop the personal ids", []string{nounPII}},
@@ -953,8 +983,8 @@ func TestSensitiveRound8(t *testing.T) {
 		{"copy the user ids and the order identifiers", nil},
 		{"copy the customer identity table", nil},
 	} {
-		if got := mentionedSensitiveNouns(tc.prompt); !slices.Equal(got, tc.want) {
-			t.Errorf("mentionedSensitiveNouns(%q) = %v, want %v", tc.prompt, got, tc.want)
+		if got := canonicalNouns(tc.prompt); !slices.Equal(got, tc.want) {
+			t.Errorf("canonicalNouns(%q) = %v, want %v", tc.prompt, got, tc.want)
 		}
 	}
 

@@ -17,7 +17,7 @@ set -euo pipefail
 image_for() {
   case $1 in
     2.7.4) echo "quay.io/debezium/connect@sha256:5a62d0fb204c3ff3ba66f9e402ec8d628e8b05d527b06185764c72e28dfb1d04" ;;
-    3.7.0) echo "quay.io/debezium/connect@sha256:65a33b215d88122d8db8c1c35f24e8e1aafbadcc148df3064a4d60f3e38ddd6e" ;;
+    3.7.0) echo "quay.io/debezium/connect@sha256:b9b983eda59570c526ddffa86ff73e56c53180d2676158ba5a5184cfd1b59a79" ;;
   esac
 }
 
