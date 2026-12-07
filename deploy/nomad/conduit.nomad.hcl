@@ -50,7 +50,7 @@ job "conduit" {
       driver = "docker"
 
       config {
-        image   = "ghcr.io/conduitio/conduit:v0.22.2"
+        image   = "ghcr.io/conduitio/conduit:v0.22.3"
         ports   = ["http"]
         volumes = ["local/pipelines:/app/pipelines:ro"]
       }
