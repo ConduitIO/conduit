@@ -67,7 +67,7 @@ var capabilityHints = map[string]string{
 	// .Payload.After alone leaves it exposed. The same form as
 	// suggestedSensitiveFix, so one retry message never contradicts another.
 	capMask: `; "fields" names the field on both images, e.g. ".Payload.After.ssn,.Payload.Before.ssn" (a generator, file or s3 source has no .Payload.Before, so .Payload.After alone is enough there)`,
-	capSet:    `; give "field" and "value"`,
+	capSet:  `; give "field" and "value"`,
 }
 
 // missingCapabilityHint is the corrective sentence for one missing tag: what
