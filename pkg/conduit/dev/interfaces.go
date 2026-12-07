@@ -36,7 +36,7 @@ type Provisioner interface {
 	// is the Tier-1 operator-authorization gate (see plan.go's doc on
 	// CodeLiveApplyUnauthorized); the Watcher always passes true — see this
 	// package's doc on why that is safe here specifically.
-	ApplyPlanLive(ctx context.Context, desired config.Pipeline, hash string, allowRestartOnRunning bool) (provisioning.Diff, error)
+	ApplyPlanLive(ctx context.Context, desired config.Pipeline, hash string, allowRestartOnRunning bool, opts ...provisioning.ApplyOption) (provisioning.Diff, error)
 }
 
 // LifecycleStarter is the subset of the lifecycle service the Watcher needs

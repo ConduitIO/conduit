@@ -67,12 +67,27 @@ type Instance struct {
 	// connector will trigger a connector lifecycle event.
 	LastActiveConfig Config
 
+	// dataMu guards the fields that change after the instance is published and
+	// that the API, export and the store read while a writer may be changing
+	// them: Plugin, Config, ProcessorIDs, State, UpdatedAt and
+	// LastActiveConfig. ID, Type, PipelineID, ProvisionedBy and CreatedAt never
+	// change. Writers go through mutate, readers through Snapshot (or
+	// Store.PrepareSet); see instance_data.go for the rules and the lock order.
+	// It is separate from the embedded RWMutex on purpose: that one is held
+	// across plugin calls (Open, Teardown), and an API read must not wait for
+	// them.
+	dataMu sync.RWMutex
+
 	logger    log.CtxLogger
 	persister *Persister
 	inspector *inspector.Inspector
 	// settingsResolver vets and expands the stored settings right before the
 	// plugin is configured. Set by the Service; nil resolves no ${VAR}.
 	settingsResolver SettingsResolver
+	// engineSettings are the engine-owned settings (see reserved_settings.go),
+	// added to a destination's settings when the plugin declares them. Set by
+	// the Service.
+	engineSettings map[string]string
 	// redactions are the environment values substituted into the settings the
 	// plugin was last configured with; see redactError.
 	redactMu   sync.Mutex

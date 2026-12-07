@@ -1,0 +1,48 @@
+version: "2.2"
+pipelines:
+  - id: orders-cdc
+    status: stopped
+    description: Migrated from Kafka Connect connector "orders-cdc" (io.debezium.connector.postgresql.PostgresConnector) by conduit <VERSION>; report sha256:<REPORT_SHA256>
+    connectors:
+      - id: source
+        type: source
+        plugin: builtin:postgres
+        settings:
+          tables: orders,customers
+          url: ${KC_ORDERS_CDC_SOURCE_URL}
+        processors:
+          - id: smt-topic-guard
+            plugin: error
+            condition: '{{ not (regexMatch "^[a-z0-9_]+$" (index .Metadata "opencdc.collection")) }}'
+            settings:
+              code: smt.record_rejected
+              message: The record's opencdc.collection is not the bare name of a table in the tables setting, so it comes from a table Debezium would not have captured (a publication wider than tables, or a table renamed while running), and the topic Kafka Connect gives it is unknown.
+          - id: smt-schema-value
+            plugin: field.exclude
+            settings:
+              fields: .Metadata["opencdc.payload.schema.subject"],.Metadata["opencdc.payload.schema.version"]
+          - id: smt-i-1
+            plugin: error
+            condition: '{{ and (eq (printf "%T" .Payload.After) "opencdc.StructuredData") (hasKey .Payload.After "kafka_topic") }}'
+            settings:
+              code: smt.record_rejected
+              message: 'transform i (InsertField): the field kafka_topic is already a field of the record, which Kafka Connect fails (duplicate field name)'
+          - id: smt-i-2
+            plugin: field.set
+            condition: '{{ ne (printf "%T" .Payload.After) "<nil>" }}'
+            settings:
+              field: .Payload.After.kafka_topic
+              type: string
+              value: '{{ printf "shop.public.%s" (index .Metadata "opencdc.collection") }}'
+          - id: smt-i-3
+            plugin: field.set
+            condition: '{{ and (ne (printf "%T" .Payload.Before) "<nil>") (eq (printf "%T" .Payload.Before) "opencdc.StructuredData") (not (and (eq (printf "%T" .Payload.Before) "opencdc.StructuredData") (hasKey .Payload.Before "kafka_topic"))) }}'
+            settings:
+              field: .Payload.Before.kafka_topic
+              type: string
+              value: '{{ printf "shop.public.%s" (index .Metadata "opencdc.collection") }}'
+      - id: destination
+        type: destination
+        plugin: builtin:kafka
+        settings:
+          servers: ${KC_ORDERS_CDC_DESTINATION_SERVERS}

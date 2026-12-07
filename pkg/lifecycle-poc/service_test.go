@@ -1722,6 +1722,7 @@ func TestServiceLifecycle_NSource_PartialGracefulStop_Escalates(t *testing.T) {
 		false,
 	)
 
+	ls.syncDestinationTasks = true // the write must hold the processing lock; see Service.syncDestinationTasks
 	err = ls.Start(ctx, pl.ID)
 	is.NoErr(err)
 

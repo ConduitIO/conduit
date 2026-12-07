@@ -96,6 +96,10 @@ func NewClient(ctx context.Context, address string, opts ...ClientOption) (*Clie
 	return client, nil
 }
 
+// Conn returns the underlying gRPC connection, for services the CLI calls
+// rarely and does not wrap (for example the InformationService).
+func (c *Client) Conn() grpc.ClientConnInterface { return c.conn }
+
 func (c *Client) CheckHealth(ctx context.Context, address string) error {
 	healthResp, err := c.HealthClient.Check(ctx, &healthgrpc.HealthCheckRequest{})
 	if err != nil || healthResp.Status != healthgrpc.HealthCheckResponse_SERVING {

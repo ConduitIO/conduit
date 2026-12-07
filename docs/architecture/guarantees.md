@@ -10,14 +10,16 @@ Conduit runs one of two engines today:
 - **v1** (`pkg/lifecycle`, `pkg/lifecycle/stream`) — the default. A graph of nodes, one message
   per record, goroutines connected by channels.
 - **v2** (`pkg/lifecycle-poc`, `pkg/lifecycle-poc/funnel`) — "arch-v2", behind the preview flag
-  `--preview.pipeline-arch-v2`. One worker per source, one batch at a time.
+  `--preview.pipeline-arch-v2`. One worker per source; a single-destination pipeline writes ahead
+  of its destination's acks, up to a bound (see [Memory and in-flight bounds](#memory-and-in-flight-bounds)).
 
 Both engines sit on the same connector layer (`pkg/connector`) and the same plugin boundary
 (`pkg/plugin`), so most of what this page promises holds for either engine; where the two differ,
 the guarantee says so. A single engine is planned to replace both
 (ADR [`20261009-single-pipeline-engine`](../architecture-decision-records/20261009-single-pipeline-engine.md),
-currently **proposed, held**); the default flip and the deletion of v1 are v0.23 work, not v0.21
-or v0.22.
+currently **proposed, held**); the default flip is v0.24, the classic engine is removed in v0.25 and
+`--preview.pipeline-arch-v2` in v0.26 (`pkg/conduit/config.go`, `PipelineArchV2` usage;
+[classic engine deprecation](../operations/classic-engine-deprecated.md)).
 
 Each guarantee names the data-integrity invariants it upholds, from the list in
 [`CLAUDE.md`](../../CLAUDE.md) (invariants 1 to 7). Where code upholds one, it carries a comment at
@@ -56,8 +58,17 @@ to the persister (`pkg/connector/persister.go`). The source plugin is told about
 that position write has flushed durably (`Source.onPersistFlushed`), so a plugin that frees
 upstream data on ack (a Postgres replication slot advancing its LSN) can never get ahead of
 Conduit's own checkpoint. A record that fails is either written to the DLQ and then acked, or —
-with the default DLQ (window 1, threshold 0) — halts the pipeline and is left unacked for
-redelivery. Nothing is silently dropped.
+with the default DLQ (window 1, threshold 0), which takes nothing — refused, left unacked, and the
+run ends. What follows depends on the cause. A code on the closed list of engine-owned errors
+(`pkg/lifecycle/enginefatal`: `processor.panic`, `processor.timeout`, the SMT and Debezium codes)
+degrades the pipeline at once (`DLQHandlerNode.Nack` in `pkg/lifecycle/stream/dlq.go`, `DLQ.Nack` in
+`pkg/lifecycle-poc/funnel/dlq.go`). Any other cause sends the pipeline to `Recovering`: it restarts from the last
+durable position and reads the same record again. That loop is unbounded by default. Setting
+`pipelines.error-recovery.max-same-record-retries` to 1 or more degrades the pipeline with
+`pipeline.record_recovery_exhausted` once that many restarts for the same source have ended with no new record acked
+(`recoverytrack.Tracker`, `pkg/lifecycle/recoverytrack`; the default is `-1`, off, and is planned to become 10; see
+[Pipeline cycling in Recovering](../operations/pipeline-recovering.md)). The bound only ends the loop: the record
+stays unacked and the position does not move. Nothing is silently dropped.
 
 **What it does not promise.** Exactly-once. A duplicate after a crash or redelivery is allowed and
 not deduplicated. The replay window after a crash is bounded in practice — the persister flushes at
@@ -70,6 +81,10 @@ pipeline on both engines and checks the replay stays within the window
 boundary,
 so the no-gap and persist-before-ack claims are carried by `pkg/connector` and `tests/chaos`, not by
 the engine tests alone.
+
+The "flushed durably" in the first paragraph means durable against a power loss only under the conditions in
+[Durability conditions](#durability-conditions-for-the-position-store); against a process crash (`kill -9`) it
+holds with any store setting.
 
 **How it is tested.**
 
@@ -132,6 +147,32 @@ shipped yet; when it lands, its writes will commit atomically with the pipeline 
 same invariant, and every state feature must ship a kill-mid-write recovery test. A write that fails
 after teardown has begun is surfaced, not swallowed (`Source.reportPersistError`).
 
+### Durability conditions for the position store
+
+"Either the previous state or the new state" is a statement about a crash of the Conduit process. The
+persister releases the upstream ack after the store's commit returns (`Source.onPersistFlushed`), so a power
+loss can only be survived if that commit was on stable storage. Conduit checks this at startup, before any
+pipeline runs and before any position is written, so a refusal here loses nothing
+(`pkg/conduit/store_durability.go`; runbook
+[Durable state commits](../operations/durable-state-commits.md)):
+
+- **Default, Badger and SQLite.** With `conduit-commons` v0.14.0 both stores commit durably unless told otherwise
+  (`badgerStoreOptions`, `sqliteStoreOptions`; guard `runtime-store-durable-by-default`).
+- **`store.durability_unsupported`** (`conduiterr.CodeStoreDurabilityUnsupported`): Badger on a volume that cannot
+  `F_FULLFSYNC` (a macOS volume that does not support it). Conduit does not start. Power-loss durability cannot be
+  provided on that volume, so the fix is a local volume for `db.badger.path`.
+- **`store.not_durable`** (`conduiterr.CodeStoreNotDurable`): Postgres as the state store with `fsync=off`,
+  `synchronous_commit=off`, or a `synchronous_commit` value Conduit does not know (`checkPostgresDurable`). Conduit does
+  not start. The fix is on the Postgres server; `db.allowUnsyncedCommits` has no effect with `db.type: postgres`.
+- **`db.allowUnsyncedCommits: true`** (`Config.DB.AllowUnsyncedCommits`, `pkg/conduit/config.go`; Badger and SQLite
+  only; off by default). This is the only opt-out, and it voids the power-loss half of invariants 1 to 3. A commit then
+  survives a process crash but not a power loss, kernel panic or hypervisor reset. After one, Conduit can restart from a
+  position older than the one it already acknowledged upstream, and a source that cannot replay below its acknowledged
+  point (Postgres logical replication, Kafka past retention) loses the records in between. Conduit logs a warning at
+  every start while it is set (`logStoreDurability`). Do not use it for data you cannot re-read.
+- **Not detectable.** A disk, hypervisor or network block device that acknowledges a flush it did not perform defeats
+  every setting above, and Conduit cannot tell.
+
 **How it is tested.**
 
 - Chaos (SIGKILL mid-write): the property-2 tests in [`tests/chaos`](../../tests/chaos)
@@ -155,15 +196,50 @@ persister's debounce batch to flush and waits for the final deferred ack to actu
 last position is durable and the plugin learns about it while the stream is still open. If a crash
 (`kill -9`) happens instead, the last flushed position is the resume point, so nothing is skipped.
 
-**What it does not promise.** A bounded stop when a destination withholds its acks. A graceful stop
-with a destination that never acks does not complete — v1's `Stop` returns but the run never ends,
-v2's `Stop` blocks ([#2990](https://github.com/ConduitIO/conduit/issues/2990)); a deterministically
-failing record with the default DLQ loops in `Recovering`
-([#2997](https://github.com/ConduitIO/conduit/issues/2997)). The process exits within a 30 s timeout,
-but no test asserts the exit time on a wedged pipeline.
+The stop is bounded, and the bound differs by engine. The budget is `shutdown.timeout` (default 30 s, minimum 1 s;
+flag `--shutdown.timeout`, env `CONDUIT_SHUTDOWN_TIMEOUT`). One deadline, started when the shutdown starts, is shared by
+the drain and the close of the gRPC and HTTP APIs, so none of them gets a timeout of its own
+(`pkg/conduit/shutdown_budget.go`, #3492). The figures below are for the default.
+
+- **v2.** `Service.Shutdown` (`pkg/lifecycle-poc/shutdown.go`) arms the forced stop before it asks for the graceful
+  one, because a graceful stop parks behind a destination that never acks (`Worker.Stop` waits for the
+  processing lock the write holds). It divides the budget into six steps and forces the stop at the start of the
+  last (five sixths of the budget, 25 s at the default) after the signal, then joins everything it started and returns
+  by the end of the budget whatever a destination does (the position flush and database close run after it, outside the budget)
+  ([#2990](https://github.com/ConduitIO/conduit/issues/2990), #3482, #3628). A clean drain exits 0. A drain that was
+  forced, or that left something running at the end of the budget, returns `lifecycle_v2.shutdown_forced`
+  (`CodeShutdownForced`) and `conduit run` exits 1 (#3492; runbook
+  [Forced stop at shutdown](../operations/shutdown-forced.md)). A forced stop acks nothing: whatever the
+  destination had not acknowledged stays unacked upstream and is delivered again on the next start, as after
+  `kill -9`.
+- **v1.** `registerCleanupV1` runs `StopAll` and then `Service.Wait` inside the same budget (`stopWithinBudget`), so
+  the process stops waiting at the end of it, even if `StopAll` is parked. Nothing forces the run to end earlier, and a
+  healthy drain longer than the budget is cut off by the process exit rather than by a forced stop. The exit status for
+  this case was not changed by the v2 work.
+- **Processors.** A processor's `Teardown` is given 10 s (less if the stop deadline is nearer) and then abandoned,
+  so a panic that left a lock held cannot hang the stop (`processor.teardown_timeout`, #3479; runbook
+  [Processor panic](../operations/processor-panic.md)).
+
+A processor that panics does not end the process. The panic is recovered at the processor node boundary on both
+engines (`panicguard.Call`, #3478): the records of the call are nacked with `processor.panic`, so the DLQ policy
+decides, and then the pipeline degrades, because the processor's state is unknown and it is never called again.
+Under the default DLQ the code is on the engine-fatal list, so the pipeline degrades at once instead of cycling
+through `Recovering`.
+
+**What it does not promise.** A drain longer than the budget. On v2 a healthy pipeline whose drain takes more than five
+sixths of `shutdown.timeout` (25 s at the default) is cut short and replays what was unacked, and `conduit run` exits
+1; raise `shutdown.timeout` for such a drain and size supervisors' stop timeouts a few seconds above it. On v1 a
+destination that never acks is not drained at all; the process exits at the budget and the records replay. A
+deterministically failing record with the default DLQ keeps the pipeline in `Recovering` until
+`pipelines.error-recovery.max-same-record-retries` is set; it is off by default
+([#2997](https://github.com/ConduitIO/conduit/issues/2997) is open for the default).
 
 **How it is tested.**
 
+- Bounded stop on v2: `TestService_Shutdown_WedgedDestination_IsBoundedAndForced`,
+  `TestService_Shutdown_HealthyDrain_IsNotForced`, `TestService_Shutdown_JoinIsBoundedByBudget`
+  (`pkg/lifecycle-poc/shutdown_test.go`), and the chaos case `TestSIGTERM_DestinationWithholdingAcks_ExitsWithinBound`
+  (`tests/chaos/sigterm_withheld_acks_test.go`).
 - Engine: `TestInvariant7_StopDrainsInFlightRecords`, `TestInvariant7_StopWhileSourceReadIsStalled`,
   `TestInvariant7_ForceStopReleasesAPipelineWedgedOnAcks`,
   `TestServiceLifecycle_StopAndWait_DrainsAndPersists`. `WaitPipeline` (and so `StopAndWait`)
@@ -220,8 +296,19 @@ integer outside ±(2^53−1) is rounded, `[]byte` is no longer base64-encoded an
 string, and NaN/±Inf are no longer stringified. The version is negotiated per peer (go-plugin's
 `VersionedPlugins` for connectors, a capability flag in `Specify.Response` for WASM processors). A
 peer that negotiates only protocol v2 keeps `opencdc.v1`, where an integer outside the safe range
-±(2^53−1) is refused loudly with the code `plugin.integer_not_representable` and the DLQ policy
-applies, instead of being rounded.
+±(2^53−1) is refused instead of being rounded. The refusal is made by `opencdc.Record.ToProto` in
+`conduit-commons` (`opencdc/proto_numbers.go`, `structWalker.integer`), which returns an
+`*opencdc.IntegerNotRepresentableError` (matches `opencdc.ErrIntegerNotRepresentable` with `errors.Is`): `field
+"<path>" (int64) is outside the safe integer range ±(2^53-1) of a protobuf number; it would be rounded`. It carries
+the field path and Go type, never the value. Conduit does not register a stable error code for it, and it does not
+call `ToProto` itself: the protocol v2 client does, when it builds the destination request
+(`conduit-connector-protocol` `pconnector/v2/client/destination.go`, `toproto.DestinationRunRequest`). So the
+error comes back from `Destination.Write` as a failed write, not as a per-record nack. The write does not go out,
+nothing is acked, and the run ends with a plain error, which the engine treats as recoverable; the DLQ policy is not
+consulted for it. On a source the same refusal is made by the plugin's own server
+(`pconnector/v2/server/source.go`, `toproto.SourceRunResponse`), so it surfaces to the engine as a plugin stream
+error, not as a record. This is the loud half of invariant 6; making the
+refusal a coded, per-record nack is not implemented.
 
 **What it does not promise.** The exact crossing requires both sides to negotiate v3; a peer still
 on v2 refuses wide integers rather than preserving them. Built-in connectors and processors run
@@ -242,13 +329,48 @@ in-process and pass `opencdc.Record` values through, so they are unaffected eith
 These are properties an operator might expect, that are not guarantees today. They are stated here so
 the rest of the page is not read as promising them.
 
-- **Memory bound.** v2 holds at most one batch in flight by construction (a slow destination stalls
-  the source); v1 has no such bound and relies on the plugin boundary (channels for built-ins, gRPC
-  flow control for standalone connectors) for backpressure ([#211](https://github.com/ConduitIO/conduit/issues/211)).
-- **Bounded stop.** The gaps named under Guarantee 4 — a destination that withholds acks
-  ([#2990](https://github.com/ConduitIO/conduit/issues/2990)) and a poison record under the default
-  DLQ ([#2997](https://github.com/ConduitIO/conduit/issues/2997)).
+- **Records in flight on v1.** v1 has no engine bound on open messages and relies on the plugin boundary (channels
+  for built-ins, gRPC flow control for standalone connectors) for backpressure
+  ([#211](https://github.com/ConduitIO/conduit/issues/211)). Only the source ack backlog is bounded on v1 (below).
+- **Poison record, default settings.** A record the default DLQ refuses cycles the pipeline through `Recovering`
+  until `pipelines.error-recovery.max-same-record-retries` is set; it is off by default
+  ([#2997](https://github.com/ConduitIO/conduit/issues/2997)).
+- **A drain longer than the `shutdown.timeout` budget** is cut short and replays (Guarantee 4). On v2 the forced stop falls
+  at five sixths of the budget; on v1 the wait is the full budget. This holds at any setting.
+- **Integer refusal is not a coded per-record nack** on a v2 peer (Guarantee 6).
 - **Ordering by partition key**, tested separately from plain source order (see Guarantee 2).
+
+## Memory and in-flight bounds
+
+What bounds the records and positions the engine holds, as of main:
+
+- **Source ack backlog, both engines.** `connector.Source` holds every position `Source.Ack` has admitted until the
+  plugin has received the ack. `Ack` waits once 40,000 positions (`DefaultSourceAckBacklogLimit`) or 128 MiB of
+  position bytes (`DefaultSourceAckBacklogBytes`) are held, so a plugin that takes acks slower than the engine
+  delivers them slows the pipeline instead of growing memory. The count never exceeds the larger of the limit and the
+  largest single `Ack`; the byte bound never admits fewer than two of the largest `Ack`s. A waiting `Ack` that is
+  cancelled returns `AckWaitCanceledError` and is treated as a stop (`pkg/connector/source.go`, `admitAck`; guard
+  `source-ack-backlog-bound`; runbook [Source ack backlog](../operations/source-ack-backlog.md); design
+  [`20261130-bounded-source-ack-backlog`](../design-documents/20261130-bounded-source-ack-backlog.md), #3446).
+- **Destination write-ahead, v2, one destination.** The engine writes ahead of the destination's acks, so a
+  destination that acks only after it has seen N records can make progress. Records written and not acked are bounded
+  by `writeCredit()` = (`maxInFlightFlushes` + 2) x the destination's batch size B, which is `sdk.batch.size` when it is
+  above 1 and 3000 otherwise: 4 x B, 12,000 records by default per destination
+  (`pkg/lifecycle-poc/funnel/destination_ahead.go`, `destination_batch.go`; #3498). At the bound the engine stops
+  sending and reading. A destination that sends no ack for one minute at the bound (`destinationStallTimeout`) fails
+  the run with `pipeline.destination_withheld_acks` (`CodeDestinationWithheldAcks`); nothing is acked for those
+  records and they replay on restart. Runbook
+  [A destination that withholds acknowledgements](../operations/archv2-destination-withheld-acks.md).
+- **Destination fan-out, v2.** A pipeline with more than one destination does not write ahead
+  (`DestinationTask.SetPipelined` is not called for fan-out): a destination with no batching writes a chunk and waits for
+  its acks, so one source batch per worker is in flight. A batching destination buffers instead:
+  `DestinationTask.doBuffered` (`pkg/lifecycle-poc/funnel/destination_batch.go`) returns `errBuffered` on the
+  synchronous path too, so the worker reads on until the buffer reaches the destination's effective batch size
+  (`sdk.batch.size`, or 3000 with delay only) or its flush timer fires, and the buffered records stay unacked until
+  that flush is acked. The same one-minute stall fails the run with the same code, without a
+  write-ahead bound in the message.
+
+"One batch in flight by construction" is therefore no longer true on v2 for a single-destination pipeline.
 
 ## Keeping this page honest
 

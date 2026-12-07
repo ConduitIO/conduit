@@ -128,6 +128,9 @@ func (t *DestinationTask) takeLocked(trigger FlushTrigger) (taken []pendingBatch
 	t.pending = nil
 	t.resetBufferedLocked()
 	t.outstanding++
+	if t.flushEach {
+		t.unwritten++
+	}
 	return taken, records, linger
 }
 

@@ -250,15 +250,51 @@ func TestAppendFloatSpecials(t *testing.T) {
 	t.Parallel()
 	is := is.New(t)
 
+	// Jackson writes NaN and the infinities as quoted strings.
+	cases := []struct {
+		f    float64
+		want string
+	}{
+		{math.NaN(), `"NaN"`},
+		{math.Inf(1), `"Infinity"`},
+		{math.Inf(-1), `"-Infinity"`},
+		{1e20, "1.0E20"},
+	}
+	for _, c := range cases {
+		var b bytes.Buffer
+		is.NoErr(writeFloatValue(&b, c.f, 64))
+		is.Equal(b.String(), c.want)
+	}
+}
+
+// TestAppendFloatJava pins Java's Double.toString and Float.toString (JDK 19+)
+// at the thresholds and the shortest-digits cases the goldens exercise.
+func TestAppendFloatJava(t *testing.T) {
+	t.Parallel()
+	is := is.New(t)
+
 	cases := []struct {
 		f    float64
 		bits int
 		want string
 	}{
-		{math.NaN(), 64, "NaN"},
-		{math.Inf(1), 64, "Infinity"},
-		{math.Inf(-1), 64, "-Infinity"},
-		{1e20, 64, "1.0E20"},
+		{1e7, 64, "1.0E7"},
+		{9999999.999, 64, "9999999.999"},
+		{9999999, 64, "9999999.0"},
+		{0.001, 64, "0.001"},
+		{0.00099, 64, "9.9E-4"},
+		{0.0001, 32, "1.0E-4"},
+		{4.9e-324, 64, "4.9E-324"},
+		{math.SmallestNonzeroFloat32, 32, "1.4E-45"},
+		{1.1754944e-38, 32, "1.1754944E-38"},
+		{3.4028235e38, 32, "3.4028235E38"},
+		{math.MaxFloat64, 64, "1.7976931348623157E308"},
+		{123456.789, 64, "123456.789"},
+		{100, 64, "100.0"},
+		{1234567, 64, "1234567.0"},
+		{-2.5e-5, 64, "-2.5E-5"},
+		{math.Copysign(0, -1), 64, "-0.0"},
+		{1e23, 64, "1.0E23"},
 	}
 	for _, c := range cases {
 		var b bytes.Buffer

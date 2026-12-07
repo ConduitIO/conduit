@@ -47,7 +47,7 @@ import (
 
 // elevated permissions nothing in this repository may take without being named
 // here. `statuses` and `checks` are the two that can write a required context.
-var guardedPermissions = []string{"statuses", "checks"}
+var guardedPermissions = []string{"statuses", "checks", "packages"}
 
 // workflowsAllowedTo lists, per guarded permission, the workflows that may hold
 // it at `write`. Adding a line is granting a workflow the power to write a
@@ -60,6 +60,10 @@ var workflowsAllowedTo = map[string][]string{
 	// Nothing posts check runs yet. The GitHub App that will (#3400) replaces
 	// the status rather than adding to it.
 	"checks": {},
+	// Publishing to ghcr.io/conduitio. release and trigger-nightly publish the
+	// engine images; smt-oracle-mirror copies the oracle's pinned third-party
+	// images, runs only from main, and checks its sources against an allowlist.
+	"packages": {"release.yml", "trigger-nightly.yml", "smt-oracle-mirror.yml"},
 }
 
 type workflowFile struct {
@@ -156,11 +160,11 @@ func TestNoWorkflowTakesEveryPermission(t *testing.T) {
 	}
 }
 
-// TestOnlyAllowlistedWorkflowsWriteStatusesOrChecks: the allowlist is the point.
+// TestOnlyAllowlistedWorkflowsWriteGuardedPermissions: the allowlist is the point.
 // A PR that adds `statuses: write` to any other workflow fails a REQUIRED check,
 // so the forgery in #3400 cannot land without also editing this list — which is
 // a Tier 1 change under `/.github/` and needs a sign-off at the head sha.
-func TestOnlyAllowlistedWorkflowsWriteStatusesOrChecks(t *testing.T) {
+func TestOnlyAllowlistedWorkflowsWriteGuardedPermissions(t *testing.T) {
 	for _, path := range workflowPaths(t) {
 		base := filepath.Base(path)
 		w := parseWorkflow(t, path)
@@ -180,7 +184,8 @@ func TestOnlyAllowlistedWorkflowsWriteStatusesOrChecks(t *testing.T) {
 					continue
 				}
 				t.Errorf("%s (%s): takes `%s: write`, which can post any commit status or check "+
-					"run — including a green `tier1-review` on its own head (#3400). If that is "+
+					"run (`statuses`, `checks`, including a green `tier1-review` on its own head, #3400) or publish "+
+					"to ghcr.io (`packages`). If that is "+
 					"deliberate, add %q to workflowsAllowedTo[%q] in this file; that is a Tier 1 "+
 					"change and needs a sign-off", path, where, perm, base, perm)
 			}

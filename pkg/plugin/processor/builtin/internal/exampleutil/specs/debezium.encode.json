@@ -1,0 +1,361 @@
+{
+  "specification": {
+    "name": "debezium.encode",
+    "summary": "Encodes a Debezium-mode Postgres CDC record into the Debezium envelope and message plan.",
+    "description": "Turns one record from the Postgres source's Debezium mode (debezium.enabled=true)\ninto the messages Debezium would have produced: the before/after envelope, the source block, the\noperation and tombstone semantics. A delete expands into a delete event plus a tombstone, and a\nprimary-key change expands into delete, tombstone and create.\n\nThe result is a message plan in Payload.After (kafka.messages.version=1) that the Kafka destination\nwrites as one acknowledged unit. Keys and values are serialized with the Confluent Avro converter (the default,\nwhich needs a Confluent Schema Registry) or the JsonConverter. Run this processor last, directly before the Kafka destination.",
+    "version": "v0.1.0",
+    "author": "ConduitIO",
+    "parameters": {
+      "avro.connect.meta.data": {
+        "default": "true",
+        "description": "AvroConnectMetaData mirrors connect.meta.data. Only true is supported.",
+        "type": "bool",
+        "validations": []
+      },
+      "avro.enhanced.schema.support": {
+        "default": "false",
+        "description": "AvroEnhancedSchemaSupport mirrors enhanced.avro.schema.support. Only\nfalse is supported.",
+        "type": "bool",
+        "validations": []
+      },
+      "avro.scrub.invalid.names": {
+        "default": "false",
+        "description": "AvroScrubInvalidNames mirrors scrub.invalid.names. Only false is\nsupported: an invalid name fails with debezium.invalid_name.",
+        "type": "bool",
+        "validations": []
+      },
+      "debezium.compat": {
+        "default": "3.5",
+        "description": "Compat selects the Debezium source-schema shape (the snapshot enum's\nallowed list, the source schema .version, and the origin/origin_lsn\nfields). It must match the source's debezium.compat. Only \"2.6\" and \"3.5\"\nare supported, and the value is checked in Configure (not by an inclusion\ntag) so a refusal carries the code debezium.config_invalid and a reason.",
+        "type": "string",
+        "validations": []
+      },
+      "debezium.extended.headers.enabled": {
+        "default": "false",
+        "description": "ExtendedHeaders mirrors extended.headers.enabled: the four\n__debezium.context.* headers on every table message. Debezium 3.3 and\nlater turn it on by default, so the migration tooling sets it explicitly\nfrom the connector config (true for 3.3 and later); a hand-written\npipeline gets the design's default, false (issue #3384).",
+        "type": "bool",
+        "validations": []
+      },
+      "header.converter": {
+        "default": "SimpleHeaderConverter",
+        "description": "HeaderConverter mirrors header.converter, which serializes the\n__debezium.newkey / __debezium.oldkey and context header values. Only\nSimpleHeaderConverter, the default, is verified against real Debezium;\nStringConverter and JsonConverter would produce other bytes and are\nrejected instead of guessed.",
+        "type": "string",
+        "validations": [
+          {
+            "type": "inclusion",
+            "value": "SimpleHeaderConverter"
+          }
+        ]
+      },
+      "json.decimal.format": {
+        "default": "BASE64",
+        "description": "DecimalFormat mirrors decimal.format: \"BASE64\" writes the unscaled\ndecimal as base64, \"NUMERIC\" as a JSON number.",
+        "type": "string",
+        "validations": [
+          {
+            "type": "inclusion",
+            "value": "BASE64,NUMERIC"
+          }
+        ]
+      },
+      "key.converter": {
+        "default": "avro",
+        "description": "KeyConverter selects the key converter (\"json\" or \"avro\").\n\n\"avro\" is the Confluent AvroConverter against a Confluent Schema Registry\n(the engine's --schema-registry.type must be confluent) and is the\ndefault, as in the design.",
+        "type": "string",
+        "validations": [
+          {
+            "type": "inclusion",
+            "value": "json,avro"
+          }
+        ]
+      },
+      "key.json.schemas.enable": {
+        "default": "true",
+        "description": "KeySchemasEnable mirrors key.converter.schemas.enable: when true the\nJsonConverter includes the schema next to the key payload.",
+        "type": "bool",
+        "validations": []
+      },
+      "schema.auto.register": {
+        "default": "true",
+        "description": "AutoRegister mirrors auto.register.schemas. false is supported only\ntogether with schema.use.latest: the registry client has no lookup of an\nexisting schema by its text.",
+        "type": "bool",
+        "validations": []
+      },
+      "schema.latest.cache.ttl.sec": {
+        "default": "-1",
+        "description": "LatestCacheTTLSeconds mirrors latest.cache.ttl.sec: how long a looked-up\nlatest schema is kept. -1 (the default) never refreshes, 0 asks the\nregistry for every record.",
+        "type": "int",
+        "validations": []
+      },
+      "schema.subject.name.strategy.key": {
+        "default": "TopicNameStrategy",
+        "description": "KeySubjectStrategy and ValueSubjectStrategy mirror key.subject.name.strategy\nand value.subject.name.strategy (Avro only).",
+        "type": "string",
+        "validations": [
+          {
+            "type": "inclusion",
+            "value": "TopicNameStrategy,RecordNameStrategy,TopicRecordNameStrategy"
+          }
+        ]
+      },
+      "schema.subject.name.strategy.value": {
+        "default": "TopicNameStrategy",
+        "description": "ValueSubjectStrategy is the value counterpart of KeySubjectStrategy.",
+        "type": "string",
+        "validations": [
+          {
+            "type": "inclusion",
+            "value": "TopicNameStrategy,RecordNameStrategy,TopicRecordNameStrategy"
+          }
+        ]
+      },
+      "schema.use.latest": {
+        "default": "false",
+        "description": "UseLatest mirrors use.latest.version: instead of registering, the\nsubject's latest registered schema is looked up and its ID used. The\nlatest schema must equal the one Debezium would register for the record;\na different one fails the record with debezium.latest_schema_mismatch\n(converting the data to an arbitrary registered schema is not\nsupported).",
+        "type": "bool",
+        "validations": []
+      },
+      "sdk.schema.decode.key.enabled": {
+        "default": "false",
+        "description": "Whether to decode the record key using its corresponding schema from the schema registry.",
+        "type": "bool",
+        "validations": null
+      },
+      "sdk.schema.decode.payload.enabled": {
+        "default": "false",
+        "description": "Whether to decode the record payload using its corresponding schema from the schema registry.",
+        "type": "bool",
+        "validations": null
+      },
+      "sdk.schema.encode.key.enabled": {
+        "default": "false",
+        "description": "Whether to encode the record key using its corresponding schema from the schema registry.",
+        "type": "bool",
+        "validations": null
+      },
+      "sdk.schema.encode.key.strategy": {
+        "default": "infer",
+        "description": "How to build a new key schema when the processed key no longer fits the schema the record carried. \"infer\" extracts a schema from the values (Avro int becomes long, date becomes timestamp-micros, decimals become decimal(31,10)). \"extend\" keeps the carried type of every field still present, adds new top-level fields as nullable with a null default, leaves out removed top-level fields, and fails the record if a value does not fit its carried type.",
+        "type": "string",
+        "validations": [
+          {
+            "type": "inclusion",
+            "value": "infer,extend"
+          }
+        ]
+      },
+      "sdk.schema.encode.payload.enabled": {
+        "default": "false",
+        "description": "Whether to encode the record payload using its corresponding schema from the schema registry.",
+        "type": "bool",
+        "validations": null
+      },
+      "sdk.schema.encode.payload.strategy": {
+        "default": "infer",
+        "description": "How to build a new payload schema when the processed payload no longer fits the schema the record carried. \"infer\" extracts a schema from the values (Avro int becomes long, date becomes timestamp-micros, decimals become decimal(31,10)). \"extend\" keeps the carried type of every field still present, adds new top-level fields as nullable with a null default, leaves out removed top-level fields, and fails the record if a value does not fit its carried type.",
+        "type": "string",
+        "validations": [
+          {
+            "type": "inclusion",
+            "value": "infer,extend"
+          }
+        ]
+      },
+      "tombstones.on.delete": {
+        "default": "true",
+        "description": "TombstonesOnDelete mirrors tombstones.on.delete: a delete expands into a\ndelete event followed by a tombstone (same key, null value).",
+        "type": "bool",
+        "validations": []
+      },
+      "value.converter": {
+        "default": "avro",
+        "description": "ValueConverter selects the value converter (\"json\" or \"avro\").",
+        "type": "string",
+        "validations": [
+          {
+            "type": "inclusion",
+            "value": "json,avro"
+          }
+        ]
+      },
+      "value.json.schemas.enable": {
+        "default": "true",
+        "description": "ValueSchemasEnable mirrors value.converter.schemas.enable: when true the\nJsonConverter includes the schema next to the value payload.",
+        "type": "bool",
+        "validations": []
+      }
+    }
+  },
+  "examples": [
+    {
+      "summary": "Encode a delete as a delete event and a tombstone",
+      "description": "A delete expands into two messages, as with Debezium's default `tombstones.on.delete=true`: the delete event and a tombstone with the same key and a null value (`\"value\": null` in the plan).",
+      "config": {
+        "avro.connect.meta.data": "true",
+        "avro.enhanced.schema.support": "false",
+        "avro.scrub.invalid.names": "false",
+        "debezium.compat": "3.5",
+        "debezium.extended.headers.enabled": "false",
+        "header.converter": "SimpleHeaderConverter",
+        "json.decimal.format": "BASE64",
+        "key.converter": "json",
+        "key.json.schemas.enable": "false",
+        "schema.auto.register": "true",
+        "schema.latest.cache.ttl.sec": "-1",
+        "schema.subject.name.strategy.key": "TopicNameStrategy",
+        "schema.subject.name.strategy.value": "TopicNameStrategy",
+        "schema.use.latest": "false",
+        "tombstones.on.delete": "true",
+        "value.converter": "json",
+        "value.json.schemas.enable": "false"
+      },
+      "have": {
+        "position": "ZXhhbXBsZS1wb3NpdGlvbg==",
+        "operation": "delete",
+        "metadata": {
+          "debezium.descriptor": "{\"version\":1,\"key\":{\"type\":\"struct\",\"fields\":[{\"type\":\"int32\",\"optional\":false,\"field\":\"id\"}],\"optional\":false,\"name\":\"dbz.public.customers.Key\"},\"value\":{\"type\":\"struct\",\"fields\":[{\"type\":\"int32\",\"optional\":false,\"field\":\"id\"},{\"type\":\"string\",\"optional\":true,\"field\":\"name\"}],\"optional\":true,\"name\":\"dbz.public.customers.Value\"}}",
+          "debezium.op": "d",
+          "debezium.source.connector": "postgresql",
+          "debezium.source.db": "shop",
+          "debezium.source.lsn": "25308336",
+          "debezium.source.name": "dbz",
+          "debezium.source.schema": "public",
+          "debezium.source.sequence": "[\"25308336\",\"25308336\"]",
+          "debezium.source.snapshot": "false",
+          "debezium.source.table": "customers",
+          "debezium.source.ts_ms": "1792045811692",
+          "debezium.source.ts_ns": "1792045811692315000",
+          "debezium.source.ts_us": "1792045811692315",
+          "debezium.source.txId": "777",
+          "debezium.source.version": "3.7.0.Final",
+          "debezium.topic": "dbz.public.customers"
+        },
+        "key": {
+          "id": 1
+        },
+        "payload": {
+          "before": {
+            "id": 1,
+            "name": "Ada"
+          },
+          "after": null
+        }
+      },
+      "want": {
+        "position": "ZXhhbXBsZS1wb3NpdGlvbg==",
+        "operation": "delete",
+        "metadata": {
+          "debezium.descriptor": "{\"version\":1,\"key\":{\"type\":\"struct\",\"fields\":[{\"type\":\"int32\",\"optional\":false,\"field\":\"id\"}],\"optional\":false,\"name\":\"dbz.public.customers.Key\"},\"value\":{\"type\":\"struct\",\"fields\":[{\"type\":\"int32\",\"optional\":false,\"field\":\"id\"},{\"type\":\"string\",\"optional\":true,\"field\":\"name\"}],\"optional\":true,\"name\":\"dbz.public.customers.Value\"}}",
+          "debezium.op": "d",
+          "debezium.source.connector": "postgresql",
+          "debezium.source.db": "shop",
+          "debezium.source.lsn": "25308336",
+          "debezium.source.name": "dbz",
+          "debezium.source.schema": "public",
+          "debezium.source.sequence": "[\"25308336\",\"25308336\"]",
+          "debezium.source.snapshot": "false",
+          "debezium.source.table": "customers",
+          "debezium.source.ts_ms": "1792045811692",
+          "debezium.source.ts_ns": "1792045811692315000",
+          "debezium.source.ts_us": "1792045811692315",
+          "debezium.source.txId": "777",
+          "debezium.source.version": "3.7.0.Final",
+          "debezium.topic": "dbz.public.customers",
+          "kafka.messages.version": "1"
+        },
+        "key": {
+          "id": 1
+        },
+        "payload": {
+          "before": null,
+          "after": "{\"version\":1,\"messages\":[{\"topic\":\"dbz.public.customers\",\"key\":\"eyJpZCI6MX0=\",\"value\":\"eyJiZWZvcmUiOnsiaWQiOjEsIm5hbWUiOiJBZGEifSwiYWZ0ZXIiOm51bGwsInNvdXJjZSI6eyJ2ZXJzaW9uIjoiMy43LjAuRmluYWwiLCJjb25uZWN0b3IiOiJwb3N0Z3Jlc3FsIiwibmFtZSI6ImRieiIsInRzX21zIjoxNzkyMDQ1ODExNjkyLCJzbmFwc2hvdCI6ImZhbHNlIiwiZGIiOiJzaG9wIiwic2VxdWVuY2UiOiJbXCIyNTMwODMzNlwiLFwiMjUzMDgzMzZcIl0iLCJ0c191cyI6MTc5MjA0NTgxMTY5MjMxNSwidHNfbnMiOjE3OTIwNDU4MTE2OTIzMTUwMDAsInNjaGVtYSI6InB1YmxpYyIsInRhYmxlIjoiY3VzdG9tZXJzIiwidHhJZCI6Nzc3LCJsc24iOjI1MzA4MzM2LCJ4bWluIjpudWxsLCJvcmlnaW4iOm51bGwsIm9yaWdpbl9sc24iOm51bGx9LCJ0cmFuc2FjdGlvbiI6bnVsbCwib3AiOiJkIiwidHNfbXMiOjE3OTIwNDU4MTE5MTAsInRzX3VzIjoxNzkyMDQ1ODExOTEwMDAwLCJ0c19ucyI6MTc5MjA0NTgxMTkxMDAwMDAwMH0=\"},{\"topic\":\"dbz.public.customers\",\"key\":\"eyJpZCI6MX0=\",\"value\":null}]}"
+        }
+      }
+    },
+    {
+      "summary": "Encode an insert as a Debezium create event",
+      "description": "In this example the processor turns one record from the Postgres source's Debezium mode into the message Debezium would have written for the insert: the key and the `before`/`after` envelope, serialized with the JsonConverter (`schemas.enable` true). The messages are written as a plan into `.Payload.After`, marked with `kafka.messages.version`, for the Kafka destination. Base64 values are the message bytes.",
+      "config": {
+        "avro.connect.meta.data": "true",
+        "avro.enhanced.schema.support": "false",
+        "avro.scrub.invalid.names": "false",
+        "debezium.compat": "3.5",
+        "debezium.extended.headers.enabled": "false",
+        "header.converter": "SimpleHeaderConverter",
+        "json.decimal.format": "BASE64",
+        "key.converter": "json",
+        "key.json.schemas.enable": "false",
+        "schema.auto.register": "true",
+        "schema.latest.cache.ttl.sec": "-1",
+        "schema.subject.name.strategy.key": "TopicNameStrategy",
+        "schema.subject.name.strategy.value": "TopicNameStrategy",
+        "schema.use.latest": "false",
+        "tombstones.on.delete": "true",
+        "value.converter": "json",
+        "value.json.schemas.enable": "false"
+      },
+      "have": {
+        "position": "ZXhhbXBsZS1wb3NpdGlvbg==",
+        "operation": "create",
+        "metadata": {
+          "debezium.descriptor": "{\"version\":1,\"key\":{\"type\":\"struct\",\"fields\":[{\"type\":\"int32\",\"optional\":false,\"field\":\"id\"}],\"optional\":false,\"name\":\"dbz.public.customers.Key\"},\"value\":{\"type\":\"struct\",\"fields\":[{\"type\":\"int32\",\"optional\":false,\"field\":\"id\"},{\"type\":\"string\",\"optional\":true,\"field\":\"name\"}],\"optional\":true,\"name\":\"dbz.public.customers.Value\"}}",
+          "debezium.op": "c",
+          "debezium.source.connector": "postgresql",
+          "debezium.source.db": "shop",
+          "debezium.source.lsn": "25308336",
+          "debezium.source.name": "dbz",
+          "debezium.source.schema": "public",
+          "debezium.source.sequence": "[\"25308336\",\"25308336\"]",
+          "debezium.source.snapshot": "false",
+          "debezium.source.table": "customers",
+          "debezium.source.ts_ms": "1792045811692",
+          "debezium.source.ts_ns": "1792045811692315000",
+          "debezium.source.ts_us": "1792045811692315",
+          "debezium.source.txId": "777",
+          "debezium.source.version": "3.7.0.Final",
+          "debezium.topic": "dbz.public.customers"
+        },
+        "key": {
+          "id": 1
+        },
+        "payload": {
+          "before": null,
+          "after": {
+            "id": 1,
+            "name": "Ada"
+          }
+        }
+      },
+      "want": {
+        "position": "ZXhhbXBsZS1wb3NpdGlvbg==",
+        "operation": "create",
+        "metadata": {
+          "debezium.descriptor": "{\"version\":1,\"key\":{\"type\":\"struct\",\"fields\":[{\"type\":\"int32\",\"optional\":false,\"field\":\"id\"}],\"optional\":false,\"name\":\"dbz.public.customers.Key\"},\"value\":{\"type\":\"struct\",\"fields\":[{\"type\":\"int32\",\"optional\":false,\"field\":\"id\"},{\"type\":\"string\",\"optional\":true,\"field\":\"name\"}],\"optional\":true,\"name\":\"dbz.public.customers.Value\"}}",
+          "debezium.op": "c",
+          "debezium.source.connector": "postgresql",
+          "debezium.source.db": "shop",
+          "debezium.source.lsn": "25308336",
+          "debezium.source.name": "dbz",
+          "debezium.source.schema": "public",
+          "debezium.source.sequence": "[\"25308336\",\"25308336\"]",
+          "debezium.source.snapshot": "false",
+          "debezium.source.table": "customers",
+          "debezium.source.ts_ms": "1792045811692",
+          "debezium.source.ts_ns": "1792045811692315000",
+          "debezium.source.ts_us": "1792045811692315",
+          "debezium.source.txId": "777",
+          "debezium.source.version": "3.7.0.Final",
+          "debezium.topic": "dbz.public.customers",
+          "kafka.messages.version": "1"
+        },
+        "key": {
+          "id": 1
+        },
+        "payload": {
+          "before": null,
+          "after": "{\"version\":1,\"messages\":[{\"topic\":\"dbz.public.customers\",\"key\":\"eyJpZCI6MX0=\",\"value\":\"eyJiZWZvcmUiOm51bGwsImFmdGVyIjp7ImlkIjoxLCJuYW1lIjoiQWRhIn0sInNvdXJjZSI6eyJ2ZXJzaW9uIjoiMy43LjAuRmluYWwiLCJjb25uZWN0b3IiOiJwb3N0Z3Jlc3FsIiwibmFtZSI6ImRieiIsInRzX21zIjoxNzkyMDQ1ODExNjkyLCJzbmFwc2hvdCI6ImZhbHNlIiwiZGIiOiJzaG9wIiwic2VxdWVuY2UiOiJbXCIyNTMwODMzNlwiLFwiMjUzMDgzMzZcIl0iLCJ0c191cyI6MTc5MjA0NTgxMTY5MjMxNSwidHNfbnMiOjE3OTIwNDU4MTE2OTIzMTUwMDAsInNjaGVtYSI6InB1YmxpYyIsInRhYmxlIjoiY3VzdG9tZXJzIiwidHhJZCI6Nzc3LCJsc24iOjI1MzA4MzM2LCJ4bWluIjpudWxsLCJvcmlnaW4iOm51bGwsIm9yaWdpbl9sc24iOm51bGx9LCJ0cmFuc2FjdGlvbiI6bnVsbCwib3AiOiJjIiwidHNfbXMiOjE3OTIwNDU4MTE5MTAsInRzX3VzIjoxNzkyMDQ1ODExOTEwMDAwLCJ0c19ucyI6MTc5MjA0NTgxMTkxMDAwMDAwMH0=\"}]}"
+        }
+      }
+    }
+  ]
+}

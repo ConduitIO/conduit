@@ -1,0 +1,27 @@
+schemaVersion: 1
+id: dbz-pg-smt-extractfield-after
+family: debezium-postgres
+description: >-
+  ExtractField$Value with field=after on the Debezium envelope, the other unwrap point (design decision 18). It translates to no processor: the Conduit Postgres source emits the row as the record's after-image already, and a delete's is nil as Kafka Connect's null value. The oracle case pg-envelope/extract-after diffs clean over every captured change.
+provenance:
+  source: synthetic
+  ref: written for the SMT translators B4b (design 20261110-kafka-connect-smt-pack.md, drift check A-6)
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {debezium: "3.7.0.Final", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  notes: [kc.output_shape_differs]
+  entries:
+    - {key: transforms, status: translated, blocking: false}
+    - {key: transforms.row.type, status: translated, blocking: false}
+    - {key: transforms.row.field, status: translated, blocking: false}
+    - {key: transforms.row.replace.null.with.default, status: translated, blocking: false}
+covers:
+  - class: io.debezium.connector.postgresql.PostgresConnector
+    keys: [database.hostname, table.include.list, topic.prefix]
+emits:
+  - {plugin: builtin:postgres, role: source}
+  - {plugin: builtin:kafka, role: destination}
+run: {tier: offline}

@@ -1,0 +1,23 @@
+schemaVersion: 1
+id: es-sink-malformed-warn
+family: elasticsearch-sink
+description: >-
+  behavior.on.malformed.documents=warn and drop.invalid.message=true: the destination nacks the rest of the batch after a rejected item, so both are blocking kc.target_capability_missing until it nacks per item.
+provenance:
+  source: synthetic
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {kafka-connect-elasticsearch: "16.0.0", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  entries:
+    - {key: behavior.on.malformed.documents, status: approximated, blocking: true, code: kc.target_capability_missing}
+    - {key: drop.invalid.message, status: approximated, blocking: true, code: kc.target_capability_missing}
+covers:
+  - class: io.confluent.connect.elasticsearch.ElasticsearchSinkConnector
+    keys: [behavior.on.malformed.documents, drop.invalid.message]
+emits:
+  - {plugin: builtin:kafka, role: source}
+  - {plugin: elasticsearch, role: destination}
+run: {tier: offline}
