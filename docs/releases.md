@@ -52,6 +52,15 @@ file is the curated summary a human would actually want to read.
   fails closed: a missing floor file, a module that cannot be resolved or downloaded or an unparsable version fail
   the release. Raise the floor in the same PR that bumps the pin. The same check is a line in the release issue
   template.
+- **Kafka mirror first-release table** (`.github/scripts/kafka_mirror_release_gate.py`, #3680). The migration report
+  names the first Conduit release whose built-in Kafka connector is the one a mirror file pins, from
+  `kafkaMirrorFirstRelease` in `pkg/kcmigrate/emit/finish.go`, and says that no published release bundles a version
+  that has no entry. The gate reads the connector version the tag compiles (`go list -m -json`) and fails when the
+  table has no entry for it, or the entry names a release after the tag being cut. The second case is a bump
+  backported to a patch release, or an entry that is wrong. Pre-release suffixes are ignored, so `v0.23.0-rc.1` counts
+  as `v0.23.0`. A tag whose `finish.go` has no table (before #3675) states no minimum and passes with a notice. A table
+  that is not a plain map of string literals, a module that resolves to a `replace`, or an unreadable tag or version
+  fails the release. Add the entry in the PR that bumps the pin, as the go.mod unit test already requires.
 
 ## Nightly builds
 
