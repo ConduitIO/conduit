@@ -372,33 +372,41 @@ func PrefixBuiltinProcessors(candidate string) string {
 // A setting whose value contains a template ("{{") is refused as well, because
 // it evaluates against the record.
 var connectorSettings = map[string]map[string][]string{
-	"file": {
-		"source":      {"path"},
-		"destination": {"path"},
+	connFile: {
+		roleSource:      {"path"},
+		roleDestination: {"path"},
 	},
-	"generator": {
+	connGenerator: {
 		// The generator defines the records it makes up; it does not change any
 		// the user has.
-		"source": {"recordCount", "rate", "readTime", "operations", "format.type", "format.options."},
+		roleSource: {"recordCount", "rate", "readTime", "operations", "format.type", "format.options."},
 	},
-	"kafka": {
-		"source": {"servers", "topics", "groupID", "clientID", "readFromBeginning", "caCert", "clientCert", "clientKey",
-			"insecureSkipVerify", "tls.enabled", "saslMechanism", "saslUsername", "saslPassword"},
-		"destination": {"servers", "topic", "clientID", "acks", "compression", "caCert", "clientCert", "clientKey",
-			"insecureSkipVerify", "tls.enabled", "saslMechanism", "saslUsername", "saslPassword"},
+	connKafka: {
+		roleSource: {
+			"servers", "topics", "groupID", "clientID", "readFromBeginning", "caCert", "clientCert", "clientKey",
+			"insecureSkipVerify", "tls.enabled", "saslMechanism", "saslUsername", "saslPassword",
+		},
+		roleDestination: {
+			"servers", "topic", "clientID", "acks", "compression", "caCert", "clientCert", "clientKey",
+			"insecureSkipVerify", "tls.enabled", "saslMechanism", "saslUsername", "saslPassword",
+		},
 	},
-	"log": {
-		"destination": {"level"},
+	connLog: {
+		roleDestination: {"level"},
 	},
-	"postgres": {
-		"source":      {"url", "tables", "cdcMode", "snapshotMode"},
-		"destination": {"url", "table"},
+	connPostgres: {
+		roleSource:      {"url", "tables", "cdcMode", "snapshotMode"},
+		roleDestination: {"url", "table"},
 	},
-	"s3": {
-		"source": {"aws.accessKeyId", "aws.bucket", "aws.endpoint", "aws.pathStyle", "aws.region", "aws.secretAccessKey",
-			"prefix"},
-		"destination": {"aws.accessKeyId", "aws.bucket", "aws.endpoint", "aws.pathStyle", "aws.region", "aws.secretAccessKey",
-			"prefix"},
+	connS3: {
+		roleSource: {
+			"aws.accessKeyId", "aws.bucket", "aws.endpoint", "aws.pathStyle", "aws.region", "aws.secretAccessKey",
+			"prefix",
+		},
+		roleDestination: {
+			"aws.accessKeyId", "aws.bucket", "aws.endpoint", "aws.pathStyle", "aws.region", "aws.secretAccessKey",
+			"prefix",
+		},
 	},
 }
 

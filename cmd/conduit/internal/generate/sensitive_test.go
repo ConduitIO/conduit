@@ -515,11 +515,6 @@ func TestGenerate_UnprefixedAllowedProcessorIsWrittenWithBuiltinPrefix(t *testin
 	is.Equal(PrefixBuiltinProcessors(validCandidate), validCandidate)
 }
 
-// withDest returns validCandidate with extra settings on the destination.
-func withDest(extra string) string {
-	return validCandidate + extra
-}
-
 // A connector setting can rewrite every record with no processor at all, so
 // the backstop refuses every setting outside a closed per-connector list, every
 // sdk.* key, and any template value.
