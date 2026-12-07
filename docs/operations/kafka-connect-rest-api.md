@@ -42,10 +42,10 @@ reference such as `${file:/secrets/db:password}` is a pointer, not a secret, and
 
 ## Served in this release
 
-`GET /`, `GET /health`, `GET /connector-plugins` (the connector classes `conduit migrate kafka-connect` can
-translate; a class that is listed is a class that is accepted), `GET /connectors` (with `expand=status` and
-`expand=info`), and for one connector `GET /connectors/{name}`, `/config`, `/status`, `/tasks`,
-`/tasks/{id}/status` and `/topics`.
+`GET /`, `GET /health`, `GET /connector-plugins` (the connector classes `conduit migrate kafka-connect` has rules
+for; a class that is listed is not a class a create accepts, see "Creating and changing a connector"), `GET /connectors`
+(with `expand=status` and `expand=info`), and for one connector `GET /connectors/{name}`, `/config`, `/status`,
+`/tasks`, `/tasks/{id}/status` and `/topics`.
 
 Errors use Kafka Connect's body, `{"error_code": 404, "message": "..."}`. Refusals made by Conduit add
 `conduit_code`, `config_path` and `suggestion` beside them.
@@ -71,8 +71,23 @@ A request is **refused, never accepted and run as something else**:
   --accept-gaps` and provision the result instead;
 - a secret key holds a plain value: `400`, `kc.rest.literal_secret`.
 
-Most real connector classes are blocked today, because migrate does not translate their converters or reproduce their
-output shape yet. Run `conduit migrate kafka-connect` on the same config to see the same findings as a report.
+**No real connector class is accepted today.** A create succeeds only when migrate translates the config with no
+blocking finding, and every class `GET /connector-plugins` lists carries one that no config removes. Each is refused
+with `kc.rest.translation_blocked` (a config with a plain secret meets `kc.rest.literal_secret` first):
+
+| Class | Blocked by, whatever the config says |
+| --- | --- |
+| `io.debezium.connector.postgresql.PostgresConnector` | the findings of its migration: the output it writes, where the pipeline starts, the Debezium version |
+| `io.debezium.connector.mysql.MySqlConnector` | `kc.output_shape_differs`: NULL and DECIMAL values are coerced |
+| `io.confluent.connect.jdbc.JdbcSourceConnector` | `kc.output_shape_differs`: the pipeline writes OpenCDC records, not the connector's flat rows |
+| `io.confluent.connect.jdbc.JdbcSinkConnector` | `kc.default_differs`, `kc.delivery_semantics_differ`: how a tombstone, a key change and `pk.mode=none` are written; every combination of its modes is refused |
+| `io.confluent.connect.elasticsearch.ElasticsearchSinkConnector` | `kc.setting_required`: the cluster version, which no Kafka Connect key states |
+| `io.confluent.connect.s3.S3SinkConnector` | `kc.output_shape_differs`: object names and layout |
+| `org.apache.kafka.connect.mirror.MirrorSourceConnector` | `kc.offsets_not_migrated`, `kc.output_shape_differs` |
+
+`TestCreate_NoRealClassIsAcceptedToday` pins this; when a class starts to translate cleanly, the test and this table
+change together. Run `conduit migrate kafka-connect` on the same config to see the same findings as a report, and
+`--accept-gaps` to write the pipeline.
 
 An update of a running connector is one atomic change: the pipeline is stopped and waited for (in-flight records
 drained, positions durably checkpointed), the new config is imported in one store transaction while the lifecycle
