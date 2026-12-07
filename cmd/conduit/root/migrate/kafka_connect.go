@@ -119,13 +119,30 @@ nothing: every SMT key gets its own entry, and if one transform of the chain can
 exactly, no processor of the chain is written and every key of the chain blocks, naming the
 transform that refused it (with --accept-gaps and --accept-gap-code kc.smt_unsupported the pipeline runs without the chain). Settings of an
 alias transforms= does not list, and predicates no transform names, are no-ops, as in Kafka Connect.
-This version translates no SMT class yet; each one reports the release that maps it.
+` + smtHelp() + `
 
 Connector classes this version migrates: ` + classList() + `.`,
 		Example: "conduit migrate kafka-connect connectors/orders.json\n" +
 			"conduit migrate kafka-connect --worker connect-distributed.properties ./connectors --dry-run\n" +
 			"curl -s localhost:8083/connectors?expand=info | conduit migrate kafka-connect - --json",
 	}
+}
+
+// smtHelp lists the SMT and predicate classes that have a translator, read from
+// the translator registry so the help cannot drift from what migrate does.
+func smtHelp() string {
+	ts, ps := smt.Builtin().Classes()
+	short := func(l []string) string {
+		for i, c := range l {
+			l[i] = c[strings.LastIndex(c, ".")+1:]
+		}
+		return strings.Join(l, ", ")
+	}
+	return "Translated SMT classes (a $Key or $Value variant, where the class has one): " + short(ts) + ".\n" +
+		"Translated predicates: " + short(ps) + ".\n" +
+		"An option a translator cannot reproduce exactly, and every other SMT class or predicate, is refused with a coded\n" +
+		"entry in the compatibility report (kc.smt_unsupported), naming the class and the fix; the chain is not written. On a connector class whose SMT behaviour is not yet verified\n" +
+		"against Kafka Connect, every transform is refused with kc.smt_class_unverified."
 }
 
 func classList() string {

@@ -17,10 +17,12 @@ package emit
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/matryer/is"
+	"golang.org/x/mod/semver"
 )
 
 // The floor compiled into migrate and the floor the release gate reads
@@ -49,4 +51,28 @@ func TestAtLeastMirrorFloor(t *testing.T) {
 	} {
 		is.Equal(AtLeastMirrorFloor(v), want) // v
 	}
+}
+
+// The release table must name the connector version go.mod pins, or a bump of
+// the pin would ship a migrate that cannot say which Conduit loads its output
+// (#3671). Raise kafkaMirrorFirstRelease in the PR that raises the pin.
+func TestKafkaMirrorFirstRelease_CoversTheGoModPin(t *testing.T) {
+	is := is.New(t)
+	b, err := os.ReadFile(filepath.Join("..", "..", "..", "go.mod"))
+	is.NoErr(err)
+	m := regexp.MustCompile(`(?m)^\s*github\.com/conduitio/conduit-connector-kafka (v\S+)`).FindSubmatch(b)
+	is.True(m != nil) // go.mod pins conduit-connector-kafka
+	pin := string(m[1])
+	is.True(AtLeastMirrorFloor(pin))
+	r := kafkaMirrorFirstRelease[pin]
+	is.True(r != "")           // a release is recorded for the pinned connector
+	is.True(semver.IsValid(r)) // and it is a release version
+	is.Equal(semver.Prerelease(r), "")
+}
+
+func TestMirrorMinConduit(t *testing.T) {
+	is := is.New(t)
+	is.Equal(mirrorMinConduit("v0.20.0", "v0.20.0"), "v0.23.0")
+	is.Equal(mirrorMinConduit("v0.20.0", "v0.99.0"), "") // one unknown version: no claim
+	is.Equal(mirrorMinConduit(), "")
 }

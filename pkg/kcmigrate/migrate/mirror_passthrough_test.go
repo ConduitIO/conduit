@@ -41,7 +41,7 @@ func declaring(names ...string) emit.Declares {
 }
 
 // protectedVersion is the Kafka connector version the fake binary ships.
-const protectedVersion = "v0.19.0"
+const protectedVersion = "v0.20.0"
 
 func versionOf(plugin string) string {
 	if plugin == kafkaPlugin {
@@ -178,8 +178,37 @@ func TestMirror_PinsThePluginToTheProtectedVersion(t *testing.T) {
 
 	// The compatibility report states the minimum Conduit version.
 	req := noteCodes(res)["kc.mirror_requirements"]
-	is.True(strings.Contains(req.Reason, "Minimum Conduit version: v0.23.0"))
+	is.True(strings.Contains(req.Reason, "Minimum Conduit version: v0.23.0, the first release"))
 	is.True(strings.Contains(req.Reason, "builtin:kafka@"+protectedVersion))
+}
+
+// The "Minimum Conduit version" in the report is a fixed floor, the first
+// release whose built-in Kafka connector is the pinned one. It must not echo the
+// version of the binary that ran the migration: a nightly or locally built binary
+// reports a pseudo-version or "(devel)", which names no release anyone can install
+// (#3671). Before the fix this test fails: the note carried the binary's version.
+func TestMirror_MinimumConduitVersionIsAFloorNotTheRunningBinary(t *testing.T) {
+	for _, running := range []string{"(devel)", "v0.23.0-nightly.20261205", "v0.99.0", "v0.22.2"} {
+		t.Run(running, func(t *testing.T) {
+			is := is.New(t)
+			res := mmRunBinary(t, declaring(recoveryBound, "mirror", "emitMirrorMetadata"),
+				emit.Binary{ConduitVersion: running, ConnectorVersion: versionOf})
+			req := noteCodes(res)["kc.mirror_requirements"]
+			is.True(strings.Contains(req.Reason,
+				"Minimum Conduit version: v0.23.0, the first release whose built-in Kafka connector is "+protectedVersion+". "))
+			is.True(!strings.Contains(req.Reason, running)) // the running binary's version is not in the note
+		})
+	}
+}
+
+// A connector version no release bundles has no recorded floor. The note says so
+// rather than naming a release it cannot vouch for.
+func TestMirror_UnreleasedConnectorVersionNamesNoRelease(t *testing.T) {
+	is := is.New(t)
+	res := mmRunBinary(t, declaring(recoveryBound, "mirror", "emitMirrorMetadata"),
+		emit.Binary{ConduitVersion: "v0.23.0", ConnectorVersion: func(string) string { return "v0.99.0" }})
+	req := noteCodes(res)["kc.mirror_requirements"]
+	is.True(strings.Contains(req.Reason, "Minimum Conduit version: no published release bundles Kafka connector v0.99.0 yet"))
 }
 
 // Without the pin the mirror settings must not be written either: a binary that

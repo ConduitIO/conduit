@@ -1004,6 +1004,7 @@ func (s *Service) Wait(timeout time.Duration) error {
 // the pipelines failed to stop gracefully.
 func (s *Service) waitInternal() error {
 	var errs []error
+	seen := make(map[*tomb.Tomb]struct{})
 
 	// copy pipelines to keep the map unlocked while we iterate it
 	pipelines := s.runningPipelines.Copy()
@@ -1012,6 +1013,7 @@ func (s *Service) waitInternal() error {
 		if rp.t == nil {
 			continue
 		}
+		seen[rp.t] = struct{}{}
 		err := rp.t.Wait()
 		if err != nil {
 			errs = append(errs, cerrors.Errorf("pipeline %s: %w", rp.pipeline.ID, err))
@@ -1024,6 +1026,18 @@ func (s *Service) waitInternal() error {
 	// persister and closes the database right after Wait, so wait until no
 	// run is live at all.
 	s.runs.wait()
+
+	// Runs the shutdown stopped that were no longer registered when the
+	// snapshot was taken (#2994). Each run is reported once. Every tomb is
+	// dead here, so Wait returns at once.
+	for _, r := range s.runs.stoppedByShutdown() {
+		if _, ok := seen[r.t]; ok {
+			continue
+		}
+		if err := r.t.Wait(); err != nil {
+			errs = append(errs, cerrors.Errorf("pipeline %s: %w", r.pipelineID, err))
+		}
+	}
 
 	return cerrors.Join(errs...)
 }
@@ -2680,6 +2694,18 @@ func (s *Service) deleteRunningPipelineIfCurrent(id string, rp *runnablePipeline
 	if current, ok := s.runningPipelines.Get(id); ok && current == rp {
 		if s.testCompareAndDeleteWindow != nil {
 			s.testCompareAndDeleteWindow()
+		}
+		// Invariant 7 (#2994): a run that leaves the map while the service is
+		// shutting down is remembered here, so Wait reports its terminal error
+		// even though its snapshot of runningPipelines no longer holds it. This
+		// is the one place that covers every way a run can end first: a stop
+		// StopAll sent, a recovery backoff that beginShutdown woke before
+		// StopAll iterated the map, or a StopAll still busy with another
+		// pipeline's graceful stop. It runs before the run's tomb dies, so
+		// before Wait's runs.wait returns. No record or position is involved.
+		// guard: lifecycle-poc-shutdown-remembers-deregistered-run tests=^TestServiceLifecycle_Wait_ReportsRun
+		if s.runs.shuttingDown() && rp.t != nil {
+			s.runs.noteStopped(rp.pipeline.ID, rp.t)
 		}
 		s.runningPipelines.Delete(id)
 	}
