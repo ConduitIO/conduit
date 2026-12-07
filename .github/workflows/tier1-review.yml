@@ -146,7 +146,7 @@ jobs:
 
       - name: Gate script tests
         working-directory: .github/scripts
-        run: python3 -m unittest -v test_tier1_review
+        run: python3 -m unittest -v test_tier1_review test_tier1_status
 
       # The decide-and-post logic lives in the script so the backfill job below
       # runs exactly the same rules; it fetches the PR fresh from the API rather
@@ -180,7 +180,7 @@ jobs:
 
       - name: Gate script tests
         working-directory: .github/scripts
-        run: python3 -m unittest -v test_tier1_review
+        run: python3 -m unittest -v test_tier1_review test_tier1_status
 
       # The input goes through the environment, not the command line: it is
       # outside input, and the script checks it is a number.
