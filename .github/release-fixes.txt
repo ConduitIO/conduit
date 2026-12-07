@@ -6,4 +6,4 @@
 # Verified against .github/scripts/release_fixes.py (make release-check).
 #
 # v0.22.3: conduit generate fails closed on sensitive-data requests (#3685, go-ahead "v0.22.3 go").
-conduit | f3ee8f8e | conduit generate refuses requests to remove or mask sensitive data
+conduit | 8bde7d78 | conduit generate refuses requests to remove or mask sensitive data
