@@ -48,14 +48,20 @@ else
   fi
 fi
 
+# stderr goes to its own file, never into $out: the verdict line is parsed out
+# of $out below, and a warning printed first (a failed `gh pr edit --add-label`
+# printed one on every changes-needed PR) left that parse with an empty sha, so
+# provenance refused the PR and the nightly went red on a PR it had decided.
+errf="${RUNNER_TEMP:-/tmp}/tier1-backfill-stderr"
 total=0 fresh=0 changed=0 unchanged=0 broke=0 suspect=0
 for pr in $prs; do
   total=$((total + 1))
-  if ! out=$("$here/tier1_status.sh" "$pr" 2>&1); then
+  if ! out=$("$here/tier1_status.sh" "$pr" 2>"$errf"); then
     broke=$((broke + 1))
-    echo "tier1-review #$pr COULD NOT DECIDE: $out" | tee -a "$summary" >&2
+    echo "tier1-review #$pr COULD NOT DECIDE: $out $(cat "$errf")" | tee -a "$summary" >&2
     continue
   fi
+  cat "$errf" >&2  # warnings stay visible in the job log
   echo "$out"   # it already appended to the step summary; this is the job log
   case "$out" in
     *" unchanged: "*) unchanged=$((unchanged + 1)) ;;
@@ -63,11 +69,13 @@ for pr in $prs; do
     *) fresh=$((fresh + 1)) ;;
   esac
 
-  # The head sha and the verdict the gate computed, read off the line above so
+  # The head sha and the verdict the gate computed, read off the verdict line so
   # provenance repeats none of its API calls. The state lets it tell a stale run
   # id on a verdict that still matches from one on a verdict it disagrees with.
+  # Matched on this PR's own verdict line, not on line 1: if that line is missing
+  # the sha stays empty and provenance refuses it (fail closed).
   read -r head state <<EOF
-$(printf '%s\n' "$out" | sed -n '1s/^tier1-review #[0-9]* \([0-9a-f]*\) \([a-z]*\) .*/\1 \2/p')
+$(printf '%s\n' "$out" | sed -n "s/^tier1-review #$pr \([0-9a-f]*\) \([a-z]*\) .*/\1 \2/p" | head -1)
 EOF
   "$here/tier1_provenance.sh" "$pr" "$head" "$state"
   case $? in

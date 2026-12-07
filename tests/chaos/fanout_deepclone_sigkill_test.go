@@ -448,10 +448,19 @@ func readFanoutDeepCommitted(t *testing.T, d fanoutDeepDest) []fanoutDeepRecord 
 	if err != nil {
 		t.Fatalf("read %s.committed: %v", d.path, err)
 	}
-	if len(sidecar) != 8 {
-		t.Fatalf("destination %s: %s.committed holds %d bytes, want 8", d.name, d.path, len(sidecar))
+	// builtin:file v0.14.0 writes the v2 marker: the magic "FILECMT2", then the
+	// committed length L, the end E of the batch in flight, the device and the
+	// inode, each a big-endian uint64. Open cuts back to L, so L is the prefix
+	// to judge. The 8-byte form (L alone) is what v0.13.0 wrote.
+	var n uint64
+	switch {
+	case len(sidecar) == 40 && string(sidecar[:8]) == "FILECMT2":
+		n = binary.BigEndian.Uint64(sidecar[8:16])
+	case len(sidecar) == 8:
+		n = binary.BigEndian.Uint64(sidecar)
+	default:
+		t.Fatalf("destination %s: %s.committed holds %d bytes, want a 40-byte FILECMT2 marker (or 8 bytes)", d.name, d.path, len(sidecar))
 	}
-	n := binary.BigEndian.Uint64(sidecar)
 	raw, err := os.ReadFile(d.path)
 	if err != nil {
 		t.Fatalf("read %s: %v", d.path, err)

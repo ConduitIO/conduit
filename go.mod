@@ -11,11 +11,11 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.117.1
 	github.com/cohere-ai/cohere-go/v2 v2.14.1
 	github.com/conduitio/conduit-commons v0.14.0
-	github.com/conduitio/conduit-connector-file v0.13.0
+	github.com/conduitio/conduit-connector-file v0.14.0
 	github.com/conduitio/conduit-connector-generator v0.11.0
 	github.com/conduitio/conduit-connector-kafka v0.20.1
 	github.com/conduitio/conduit-connector-log v0.9.0
-	github.com/conduitio/conduit-connector-postgres v0.25.1
+	github.com/conduitio/conduit-connector-postgres v0.25.2
 	github.com/conduitio/conduit-connector-protocol v0.12.1
 	github.com/conduitio/conduit-connector-s3 v0.13.0
 	github.com/conduitio/conduit-connector-sdk v0.18.2
@@ -45,7 +45,7 @@ require (
 	github.com/klauspost/compress v1.20.3
 	github.com/matryer/is v1.4.1
 	github.com/mattn/go-isatty v0.0.24
-	github.com/modelcontextprotocol/go-sdk v1.8.0
+	github.com/modelcontextprotocol/go-sdk v1.9.0
 	github.com/neilotoole/slogt v1.1.0
 	github.com/piotrkowalczuk/promgrpc/v4 v4.3.0
 	github.com/pkg/browser v0.0.0-20240102092130-5ac0b6a4141c

@@ -77,3 +77,12 @@ var CodePipelineOriginUnknown = conduiterr.Register("provisioning.pipeline_origi
 // preflight), and restarting the pipeline on its old config failed. Nothing
 // was changed and the position is intact, but the pipeline is stopped.
 var CodeRefusedPipelineNotRestarted = conduiterr.Register("provisioning.refused_pipeline_not_restarted", codes.Unavailable)
+
+// CodeConfigNotEnriched is raised by ImportAPI when it is handed a pipeline
+// config that never went through config.Enrich: the DLQ window size or window
+// nack threshold is unset, so the import cannot tell what to store. Every
+// source of a config (YAML provisioning, the pipeline API, a deploy, the Kafka
+// Connect REST adapter) must enrich and validate before importing; this code
+// is the fail-closed answer when one does not, instead of a nil dereference
+// halfway through an import.
+var CodeConfigNotEnriched = conduiterr.Register("provisioning.config_not_enriched", codes.InvalidArgument)

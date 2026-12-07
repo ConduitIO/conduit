@@ -15,8 +15,11 @@
 package cutover
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"os"
 	"os/exec"
@@ -42,6 +45,12 @@ func bigJournal(step Step, n int) *Journal {
 	return j
 }
 
+// journalChildReady is the line TestHelperJournalWriter prints on stdout once
+// its first journal write is complete. TestJournal_KillMidWrite waits for it
+// before it starts the kill timer, so the kill lands in the rewrite loop and not
+// in the child's process start-up.
+const journalChildReady = "CUTOVER_JOURNAL_CHILD_READY"
+
 // TestHelperJournalWriter is the child of TestJournal_KillMidWrite: it rewrites
 // the journal in a loop until it is killed. It does nothing in a normal run.
 func TestHelperJournalWriter(t *testing.T) {
@@ -56,12 +65,23 @@ func TestHelperJournalWriter(t *testing.T) {
 			fmt.Fprintln(os.Stderr, "write:", err)
 			os.Exit(2)
 		}
+		if i == 0 {
+			fmt.Println(journalChildReady)
+		}
 	}
 }
 
 // Invariant 5: SIGKILL at any instant of a journal write leaves the previous
 // complete journal or the new complete one, never a torn file. A leftover
 // temporary file is not read, and the next write succeeds.
+//
+// The kill timer starts when the child reports its first complete write, not
+// when the process starts: a fixed delay from process start measured start-up
+// latency on a loaded CI runner as much as it measured the write, and every
+// kill could land before the first write (#3702). From the ready line on, the
+// child only rewrites the journal, so a random delay puts the kill at a random
+// point of a rewrite, and because a complete journal already exists, a kill
+// that leaves no journal at all is a failure too.
 func TestJournal_KillMidWrite(t *testing.T) {
 	is := is.New(t)
 	rounds := 40
@@ -69,26 +89,55 @@ func TestJournal_KillMidWrite(t *testing.T) {
 		rounds = 10
 	}
 	rng := rand.New(rand.NewPCG(1, 2))
-	sawTemp, sawJournal := false, false
+	sawTemp := false
 	for i := 0; i < rounds; i++ {
 		dir := t.TempDir()
 		cmd := exec.CommandContext(context.Background(), os.Args[0], "-test.run=^TestHelperJournalWriter$", "-test.v")
 		cmd.Env = append(os.Environ(), "CUTOVER_JOURNAL_CHILD_DIR="+dir)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		stdout, err := cmd.StdoutPipe()
+		is.NoErr(err)
 		is.NoErr(cmd.Start())
-		time.Sleep(time.Duration(20+rng.IntN(120)) * time.Millisecond)
+
+		// Read stdout to EOF: Wait must not run before the reads are done.
+		ready, drained := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(drained)
+			sc := bufio.NewScanner(stdout)
+			seen := false
+			for sc.Scan() {
+				if !seen && strings.TrimSpace(sc.Text()) == journalChildReady {
+					seen = true
+					close(ready)
+				}
+			}
+			_, _ = io.Copy(io.Discard, stdout)
+		}()
+		select {
+		case <-ready:
+		case <-drained:
+			_ = cmd.Wait()
+			t.Fatalf("round %d: child exited before its first journal write: %s", i, stderr.String())
+		case <-time.After(time.Minute):
+			_ = cmd.Process.Kill()
+			<-drained
+			_ = cmd.Wait()
+			t.Fatalf("round %d: child did not finish its first journal write within a minute: %s", i, stderr.String())
+		}
+		time.Sleep(time.Duration(rng.IntN(40000)) * time.Microsecond)
 		is.NoErr(cmd.Process.Signal(syscall.SIGKILL))
+		<-drained
 		_ = cmd.Wait()
 
 		j, err := ReadJournal(dir, "orders")
-		is.NoErr(err) // a kill never leaves a journal that fails to parse
-		if j != nil {
-			sawJournal = true
-			is.True(j.Step.Index() >= 0)
-			for _, tbl := range j.Publication.Tables { // every table of a complete write
-				is.True(tbl.Schema == "public" && strings.HasPrefix(tbl.Name, "table_"))
-			}
-			is.Equal(len(j.Publication.Tables), 3000)
+		is.NoErr(err)     // a kill never leaves a journal that fails to parse
+		is.True(j != nil) // a complete journal existed before the kill, so one exists after it
+		is.True(j.Step.Index() >= 0)
+		for _, tbl := range j.Publication.Tables { // every table of a complete write
+			is.True(tbl.Schema == "public" && strings.HasPrefix(tbl.Name, "table_"))
 		}
+		is.Equal(len(j.Publication.Tables), 3000)
 		ents, _ := os.ReadDir(dir)
 		for _, e := range ents {
 			if strings.Contains(e.Name(), ".tmp-") {
@@ -104,7 +153,6 @@ func TestJournal_KillMidWrite(t *testing.T) {
 		_, statErr := os.Stat(filepath.Join(dir, "orders.cutover.json"))
 		is.NoErr(statErr)
 	}
-	is.True(sawJournal) // the kills were not all before the first write
 	t.Logf("rounds=%d, a killed write left a temporary file in at least one: %v", rounds, sawTemp)
 }
 
