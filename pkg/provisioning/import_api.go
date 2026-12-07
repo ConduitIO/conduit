@@ -107,11 +107,12 @@ func (s *Service) ImportAPI(ctx context.Context, desired config.Pipeline, startA
 		// drained and its positions are durable before anything mutates it.
 		// guard: provisioning-importapi-stop-and-wait tests=^TestImportAPI_
 		if running {
-			if err := s.lifecycleService.StopAndWait(ctx, desired.ID); err != nil {
-				// Invariant 3 (fail closed): a stop that did not complete never
-				// goes on to change the pipeline. #3733.
-				// guard: provisioning-importapi-stop-failed tests=^TestImportAPI_StopFailsWhileSourceFails_PutsPipelineBack$
-				return s.stopFailed(ctx, desired.ID, err, &hold)
+			stopErr := s.lifecycleService.StopAndWait(ctx, desired.ID)
+			// Invariant 3 (fail closed): a stop that did not complete never
+			// goes on to change the pipeline. #3733.
+			// guard: provisioning-importapi-stop-failed tests=^TestImportAPI_StopFailsWhileSourceFails_PutsPipelineBack$
+			if stopErr != nil {
+				return s.stopFailed(ctx, desired.ID, stopErr, &hold)
 			}
 		}
 		// The mutation mark refuses every Start until the import has
@@ -208,7 +209,13 @@ var (
 // Invariant 3 (fail closed): never go on to change a pipeline whose stop did
 // not complete.
 func (s *Service) stopFailed(ctx context.Context, id string, cause error, hold *writelock.Hold) error {
-	if ce, ok := conduiterr.Get(cause); ok && !cerrors.Is(cause, pipeline.ErrPipelineNotRunning) {
+	// Only a refusal the stop itself returned is passed through: arch-v2's
+	// own timeout and escalation codes (the outermost error of StopAndWait).
+	// A coded error deeper in the tree is a run error, wrapped by "did not
+	// stop gracefully": the run ended stopped, so it is put back below.
+	// Get walks the tree and would find a wrapped run error, so the code
+	// counts only when the coded error is the one StopAndWait returned.
+	if ce, ok := conduiterr.Get(cause); ok && error(ce) == cause && isEngineStopRefusal(ce.Code.Reason()) {
 		return cerrors.Errorf("could not stop pipeline %q to change it: %w", id, ce)
 	}
 	// The write lock is not held across a Start (see the position branch).
@@ -218,6 +225,9 @@ func (s *Service) stopFailed(ctx context.Context, id string, cause error, hold *
 		"pipeline %q could not be stopped to change it (%v); nothing was changed and it keeps its old config, %s",
 		id, cause, state.describe,
 	), cause)
+	// Wrap keeps a coded cause's own code; this answer is ours, the cause stays
+	// in the chain.
+	ce.Code = CodePipelineStopFailed
 	ce.Suggestion = "the pipeline's source is probably failing: read its error from the pipeline status or the log, " +
 		"fix the cause, then send the change again"
 	if state.stopped {
@@ -258,4 +268,15 @@ func (s *Service) settleAfterFailedStop(ctx context.Context, id string) settledS
 		case <-time.After(stopFailedSettlePoll):
 		}
 	}
+}
+
+// isEngineStopRefusal reports whether reason is a code arch-v2's StopAndWait
+// returns itself for a stop it could not complete (pkg/lifecycle-poc codes.go).
+// Spelled as strings: pkg/provisioning does not import the engine.
+func isEngineStopRefusal(reason string) bool {
+	switch reason {
+	case "lifecycle_v2.stop_and_wait_timeout", "lifecycle_v2.partial_graceful_stop_escalated":
+		return true
+	}
+	return false
 }

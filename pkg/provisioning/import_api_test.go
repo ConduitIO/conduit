@@ -435,12 +435,33 @@ func TestImportAPI_StopFailsCoded_ReturnedAsIs(t *testing.T) {
 	expectExportRunning(pipSrv, connSrv, procSrv, old)
 	inst, err := pipSrv.Get(ctx, "p1")
 	is.NoErr(err)
-	engineCoded := conduiterr.New(CodePlanStale, "engine said so")
+	engineCoded := conduiterr.New(lifecyclev2.CodeStopAndWaitTimeout, "engine said so")
 	srv.lifecycleService = &failingStop{markLifecycle: ml, pl: inst, err: engineCoded}
 
 	err = srv.ImportAPI(ctx, desired, func(bool) bool { return true })
 	var ce *conduiterr.ConduitError
 	is.True(cerrors.As(err, &ce))
-	is.Equal(ce.Code.Reason(), CodePlanStale.Reason())
+	is.Equal(ce.Code.Reason(), lifecyclev2.CodeStopAndWaitTimeout.Reason())
 	is.Equal(ml.events, []string{"stop"})
+}
+
+// A coded run error wrapped by the stop ("did not stop gracefully") is not an
+// engine refusal: the run ended stopped, so it is put back like any other
+// stop failure (#3733).
+func TestImportAPI_StopFailsWithWrappedCodedRunError_PutsPipelineBack(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	srv, pipSrv, connSrv, procSrv, ml := newMarkService(t)
+	old, desired := settingsUpdateFixture()
+	expectExportRunning(pipSrv, connSrv, procSrv, old)
+	inst, err := pipSrv.Get(ctx, "p1")
+	is.NoErr(err)
+	runErr := conduiterr.New(CodePlanStale, "source lost its slot")
+	srv.lifecycleService = &failingStop{markLifecycle: ml, pl: inst, err: cerrors.Errorf("pipeline p1 did not stop gracefully: %w", runErr)}
+
+	err = srv.ImportAPI(ctx, desired, func(bool) bool { return true })
+	var ce *conduiterr.ConduitError
+	is.True(cerrors.As(err, &ce))
+	is.Equal(ce.Code.Reason(), CodePipelineStopFailed.Reason())
+	is.Equal(ml.events, []string{"stop", "start"})
 }
