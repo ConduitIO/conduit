@@ -727,3 +727,52 @@ func TestGenerate_SettingSlotNamesAreRefusedAnywhereInTheName(t *testing.T) {
 		is.Equal(SensitiveRefusal("read from postgres table "+name+" to kafka", CatalogNames(BuiltinCatalog())), "")
 	}
 }
+
+// loopPipeline is a source and a destination of the same connector.
+func loopPipeline(plugin, src, dst string) string {
+	return "version: \"2.2\"\npipelines:\n  - id: p\n    status: running\n    connectors:\n" +
+		"      - id: s\n        type: source\n        plugin: \"builtin:" + plugin + "\"\n        settings:\n          " + src + "\n" +
+		"      - id: d\n        type: destination\n        plugin: \"builtin:" + plugin + "\"\n        settings:\n          " + dst + "\n"
+}
+
+// A pipeline whose source and destination name the same resource reads what it
+// writes. It is refused with its own code and never returned.
+func TestGenerate_SelfLoopIsRefused(t *testing.T) {
+	for name, tc := range map[string]struct{ prompt, candidate string }{
+		"kafka topic":           {"copy kafka to kafka", loopPipeline("kafka", "servers: k:9092\n          topics: orders", "servers: k:9092\n          topic: orders")},
+		"kafka topic in a list": {"copy kafka to kafka", loopPipeline("kafka", "servers: k:9092\n          topics: a, orders", "servers: k:9092\n          topic: orders")},
+		"postgres table":        {"copy postgres to postgres", loopPipeline("postgres", "url: postgres://x\n          tables: orders", "url: postgres://x\n          table: orders")},
+		"file path":             {"copy file to file", loopPipeline("file", "path: /tmp/x.log", "path: /tmp/./x.log")},
+		"s3 bucket and prefix":  {"copy s3 to s3", loopPipeline("s3", "aws.bucket: b\n          prefix: in/", "aws.bucket: b\n          prefix: in/\n          format: json")},
+		"s3 nested prefix":      {"copy s3 to s3", loopPipeline("s3", "aws.bucket: b\n          prefix: in/", "aws.bucket: b\n          prefix: in/out/\n          format: json")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			is := is.New(t)
+			is.True(len(SelfLoops(context.Background(), tc.candidate)) > 0)
+
+			p := &fakeProvider{replies: []string{tc.candidate}}
+			res, err := Generate(context.Background(), Input{Prompt: tc.prompt, Provider: p})
+			ce, ok := conduiterr.Get(err)
+			is.True(ok)
+			is.Equal(ce.Code, CodeSelfLoop)
+			is.Equal(exitcode.ExitCode(err), exitcode.Validation)
+			is.Equal(res.Candidate, "")
+			is.True(ce.Suggestion != "")
+		})
+	}
+
+	// Different resources are not loops.
+	is := is.New(t)
+	for _, c := range []string{
+		loopPipeline("kafka", "servers: k:9092\n          topics: orders", "servers: k:9092\n          topic: orders_copy"),
+		loopPipeline("kafka", "servers: a:9092\n          topics: orders", "servers: b:9092\n          topic: orders"),
+		loopPipeline("postgres", "url: postgres://x\n          tables: orders", "url: postgres://y\n          table: orders"),
+		loopPipeline("postgres", "url: postgres://x\n          tables: orders", "url: postgres://x\n          table: orders_copy"),
+		loopPipeline("file", "path: /tmp/a", "path: /tmp/b"),
+		loopPipeline("s3", "aws.bucket: b\n          prefix: in/", "aws.bucket: b\n          prefix: out/\n          format: json"),
+		loopPipeline("s3", "aws.bucket: b\n          prefix: in/", "aws.bucket: c\n          prefix: in/\n          format: json"),
+		validCandidate,
+	} {
+		is.Equal(SelfLoops(context.Background(), c), []string(nil))
+	}
+}

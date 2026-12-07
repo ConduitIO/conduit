@@ -18,12 +18,14 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 	"unicode"
 
 	"github.com/conduitio/conduit/pkg/foundation/log"
+	"github.com/conduitio/conduit/pkg/provisioning/config"
 	yamlparser "github.com/conduitio/conduit/pkg/provisioning/config/yaml"
 	"golang.org/x/text/unicode/norm"
 )
@@ -167,7 +169,7 @@ var identifierLeaders = wordSet(
 // something, so the backstop also refuses a processor with either.
 var allowedProcessors = wordSet(
 	"unwrap.debezium", "unwrap.kafkaconnect", "unwrap.opencdc",
-	"json.encode", "json.decode", "avro.encode", "avro.decode",
+	procJSONEncode, "json.decode", "avro.encode", "avro.decode",
 )
 
 func wordSet(words ...string) map[string]bool {
@@ -560,4 +562,86 @@ func ProcessorPlugins(ctx context.Context, candidate string) []string {
 		}
 	}
 	return out
+}
+
+// splitList splits a comma-separated setting ("tables: a,b") into trimmed names.
+func splitList(v string) []string {
+	var out []string
+	for _, part := range strings.Split(v, ",") {
+		if t := strings.TrimSpace(part); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// sameResource reports whether a source and a destination connector of the
+// built-in set name the same thing, so the pipeline would read what it writes:
+// the same kafka topic on the same servers, the same postgres url and table,
+// the same file path, the same s3 bucket with one prefix inside the other.
+func sameResource(src, dst config.Connector) (string, bool) {
+	srcName, _ := strings.CutPrefix(src.Plugin, builtinPrefix)
+	dstName, _ := strings.CutPrefix(dst.Plugin, builtinPrefix)
+	if srcName != dstName {
+		return "", false
+	}
+	ss, ds := src.Settings, dst.Settings
+	switch srcName {
+	case connKafka:
+		if strings.TrimSpace(ss[keyServers]) != strings.TrimSpace(ds[keyServers]) {
+			return "", false
+		}
+		for _, t := range splitList(ss["topics"]) {
+			if t == strings.TrimSpace(ds["topic"]) {
+				return "kafka topic " + t, true
+			}
+		}
+	case connPostgres:
+		if strings.TrimSpace(ss[keyURL]) != strings.TrimSpace(ds[keyURL]) {
+			return "", false
+		}
+		for _, t := range splitList(ss["tables"]) {
+			if t == strings.TrimSpace(ds[keyTable]) {
+				return "postgres table " + t, true
+			}
+		}
+	case connFile:
+		if p := strings.TrimSpace(ss[keyPath]); p != "" && filepath.Clean(p) == filepath.Clean(strings.TrimSpace(ds[keyPath])) {
+			return "file " + p, true
+		}
+	case connS3:
+		if strings.TrimSpace(ss[keyAWSBucket]) != strings.TrimSpace(ds[keyAWSBucket]) {
+			return "", false
+		}
+		sp, dp := ss[keyPrefix], ds[keyPrefix]
+		if strings.HasPrefix(sp, dp) || strings.HasPrefix(dp, sp) {
+			return "s3 bucket " + ss[keyAWSBucket] + " with prefix " + sp, true
+		}
+	}
+	return "", false
+}
+
+// SelfLoops returns a description of every source and destination of candidate
+// that name the same resource. Such a pipeline reads what it writes: a kafka
+// topic re-wrapped into itself, postgres rows re-emitted through the WAL, a file
+// that grows until the disk is full. An unparseable candidate returns nothing.
+func SelfLoops(ctx context.Context, candidate string) []string {
+	pipelines, _ := yamlparser.NewParser(log.Nop()).Parse(ctx, strings.NewReader(candidate))
+	var found []string
+	for _, p := range pipelines {
+		for _, src := range p.Connectors {
+			if src.Type != config.TypeSource {
+				continue
+			}
+			for _, dst := range p.Connectors {
+				if dst.Type != config.TypeDestination {
+					continue
+				}
+				if what, ok := sameResource(src, dst); ok && !slices.Contains(found, what) {
+					found = append(found, what)
+				}
+			}
+		}
+	}
+	return found
 }

@@ -60,6 +60,15 @@ the log destination's templates, the postgres `debezium.*` settings, any unliste
 template (`{{ ... }}`), and a plain-text credential. `recordsUnchanged` is only ever true for a pipeline that
 passed all of this.
 
+A pipeline whose source and destination name the same resource (same kafka topic on the same servers, same
+postgres url and table, same file path, same s3 bucket with one prefix inside the other) is refused with
+`generate.self_loop`: it would read what it writes. Name a different table, topic, path or bucket for the destination.
+
+Two notes on locations. A `file` source `path` can be any local file, and a model reply could point it at a file you
+did not mean to send; read the written `path` before you deploy. A `file` destination pointed at an existing file
+without a trailing newline truncates it to its last newline in connector v0.13.0
+(ConduitIO/conduit-connector-file#139); point it at a new file.
+
 Every successful run says what happened to the records. The text output prints it, and `--json` carries
 `result.recordsUnchanged` and `result.notice`: "Every record is copied unchanged. No masking, filtering or
 transformation was applied, and generate cannot add or verify one." With a format processor the notice names it

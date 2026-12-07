@@ -47,6 +47,9 @@ import (
 // rewrite the other.
 const procFilter = "filter"
 
+// procJSONEncode is the builtin json.encode processor.
+const procJSONEncode = "json.encode"
+
 const (
 	capFilter             = "filter"
 	capMask               = "mask"
@@ -75,7 +78,7 @@ var capabilityProcessors = map[string]map[string]bool{
 	capRename:             {"field.rename": true},
 	capSet:                {"field.set": true},
 	capConvert:            {"field.convert": true},
-	capJSONEncode:         {"json.encode": true},
+	capJSONEncode:         {procJSONEncode: true},
 	capJSONDecode:         {"json.decode": true},
 	capAvroEncode:         {"avro.encode": true},
 	capAvroDecode:         {"avro.decode": true},

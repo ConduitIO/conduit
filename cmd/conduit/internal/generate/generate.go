@@ -208,6 +208,13 @@ func Generate(ctx context.Context, in Input) (Generation, error) {
 				e.Suggestion = sensitiveSuggestion
 				return Generation{}, e
 			}
+			if loops := SelfLoops(ctx, candidate); len(loops) > 0 {
+				e := conduiterr.New(CodeSelfLoop, fmt.Sprintf(
+					"the generated pipeline reads and writes the same resource (%s), so it would feed itself",
+					strings.Join(loops, ", ")))
+				e.Suggestion = "name a different table, topic, path or bucket for the destination"
+				return Generation{}, e
+			}
 			sem := semanticVerdict(ctx, in.Prompt, intent, candidate)
 			att.Semantic = sem
 			if sem.Match {

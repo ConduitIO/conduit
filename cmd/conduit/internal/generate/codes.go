@@ -100,4 +100,11 @@ var (
 	// no opt-in flag. They are replaced when verification becomes structural
 	// (#3589).
 	CodeSensitiveIntentUnsupported = conduiterr.Register("generate.sensitive_intent_unsupported", codes.FailedPrecondition)
+
+	// CodeSelfLoop: the generated pipeline's source and destination name the
+	// same resource (the same kafka topic on the same servers, the same
+	// postgres url and table, the same file path, the same s3 bucket and
+	// prefix), so it would read what it writes. FailedPrecondition (exit 2).
+	// The candidate is not returned or written.
+	CodeSelfLoop = conduiterr.Register("generate.self_loop", codes.FailedPrecondition)
 )
