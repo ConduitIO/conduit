@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/conduitio/conduit/pkg/connector"
+	"github.com/conduitio/conduit/pkg/pipeline"
 	"github.com/conduitio/conduit/pkg/processor"
 )
 
@@ -77,4 +78,48 @@ func TestAPIReads_ReturnSnapshots(t *testing.T) {
 	for _, got := range []*processor.Instance{gotProc, listProc, updatedProc} {
 		s.is.Equal(got.Config.Settings["k"], "updated")
 	}
+}
+
+// TestAPIReads_ReturnPipelineSnapshots is TestAPIReads_ReturnSnapshots for the
+// pipeline reads (#3666): Get, List, Create, Update and UpdateDLQ return a copy,
+// and a change to the live instance afterwards is not seen through it.
+func TestAPIReads_ReturnPipelineSnapshots(t *testing.T) {
+	s := newWriteStack(t)
+	created, err := s.orc.Pipelines.Create(s.ctx, pipeline.Config{Name: "p"})
+	s.is.NoErr(err)
+	live, err := s.pls.Service.Get(s.ctx, created.ID)
+	s.is.NoErr(err)
+	s.is.True(created != live)
+
+	updated, err := s.orc.Pipelines.Update(s.ctx, created.ID, pipeline.Config{Name: "p", Description: "updated"})
+	s.is.NoErr(err)
+	s.is.True(updated != live)
+	updatedDLQ, err := s.orc.Pipelines.UpdateDLQ(s.ctx, created.ID, pipeline.DLQ{
+		Plugin: "builtin:log", Settings: map[string]string{"k": "updated"}, WindowSize: 2, WindowNackThreshold: 1,
+	})
+	s.is.NoErr(err)
+	s.is.True(updatedDLQ != live)
+	conn := s.newConnector(created.ID, "c")
+
+	got, err := s.orc.Pipelines.Get(s.ctx, created.ID)
+	s.is.NoErr(err)
+	listed := s.orc.Pipelines.List(s.ctx)[created.ID]
+	for _, p := range []*pipeline.Instance{got, listed, updatedDLQ} {
+		s.is.True(p != live)
+		s.is.Equal(p.Config.Description, "updated")
+		s.is.Equal(p.DLQ.Settings["k"], "updated")
+	}
+	s.is.Equal(got.ConnectorIDs, []string{conn.ID})
+	s.is.Equal(listed.ConnectorIDs, []string{conn.ID})
+
+	// the live instance changes after the API read it
+	live.DLQ.Settings["k"] = "changed"
+	live.ConnectorIDs[0] = "changed"
+	live.Config.Description = "changed"
+	for _, p := range []*pipeline.Instance{got, listed, updatedDLQ} {
+		s.is.Equal(p.DLQ.Settings["k"], "updated")
+	}
+	s.is.Equal(got.ConnectorIDs, []string{conn.ID})
+	s.is.Equal(listed.ConnectorIDs, []string{conn.ID})
+	s.is.Equal(got.Config.Description, "updated")
 }

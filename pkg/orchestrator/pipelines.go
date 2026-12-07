@@ -38,22 +38,56 @@ func (po *PipelineOrchestrator) Stop(ctx context.Context, id string, force bool)
 	return po.lifecycle.Stop(ctx, id, force)
 }
 
-func (po *PipelineOrchestrator) List(ctx context.Context) map[string]*pipeline.Instance {
-	return po.pipelines.List(ctx)
+// getPipelineSnapshot returns a detached copy of the pipeline (#3666). The
+// orchestrator reads pipelines it does not own the write lock of (API reads,
+// the unlocked first read of every write), and the lifecycle writes Error
+// outside every config lock, so nothing here holds the live instance: see
+// pipeline.Instance.Snapshot. The status in the copy is the one at the time of
+// the call; read the live instance for a current one.
+func getPipelineSnapshot(ctx context.Context, svc PipelineService, id string) (*pipeline.Instance, error) {
+	pl, err := svc.Get(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	// guard: orchestrator-pipelines-get-snapshot tests=^TestAPIReads_ReturnPipelineSnapshots$
+	pl = pl.Snapshot()
+	return pl, nil
 }
 
+// List returns a snapshot of every pipeline, keyed by ID (#3666). The API reads
+// the result field by field while writes change the live instances, so it must
+// not hold them.
+func (po *PipelineOrchestrator) List(ctx context.Context) map[string]*pipeline.Instance {
+	live := po.pipelines.List(ctx)
+	out := make(map[string]*pipeline.Instance, len(live))
+	for id, pl := range live {
+		// guard: orchestrator-pipelines-list-snapshot tests=^TestAPIReads_ReturnPipelineSnapshots$
+		pl = pl.Snapshot()
+		out[id] = pl
+	}
+	return out
+}
+
+// Get returns a snapshot of the pipeline (#3666), see List.
 func (po *PipelineOrchestrator) Get(ctx context.Context, id string) (*pipeline.Instance, error) {
-	return po.pipelines.Get(ctx, id)
+	return getPipelineSnapshot(ctx, po.pipelines, id)
 }
 
 func (po *PipelineOrchestrator) Create(ctx context.Context, cfg pipeline.Config) (*pipeline.Instance, error) {
-	return po.pipelines.Create(ctx, uuid.NewString(), cfg, pipeline.ProvisionTypeAPI)
+	pl, err := po.pipelines.Create(ctx, uuid.NewString(), cfg, pipeline.ProvisionTypeAPI)
+	if err != nil {
+		return nil, err
+	}
+	// The live instance stays in the service; the caller gets a copy.
+	// guard: orchestrator-pipelines-create-snapshot tests=^TestAPIReads_ReturnPipelineSnapshots$
+	pl = pl.Snapshot()
+	return pl, nil
 }
 
 func (po *PipelineOrchestrator) Update(ctx context.Context, id string, cfg pipeline.Config) (*pipeline.Instance, error) {
 	// Unlocked read: it only finds the key to lock and refuses a pipeline that
 	// is not there. Everything the write acts on is read again under the lock.
-	pl, err := po.pipelines.Get(ctx, id)
+	pl, err := getPipelineSnapshot(ctx, po.pipelines, id)
 	if err != nil {
 		return nil, err
 	}
@@ -66,7 +100,7 @@ func (po *PipelineOrchestrator) Update(ctx context.Context, id string, cfg pipel
 	if err != nil {
 		return nil, err
 	}
-	pl, err = po.pipelines.Get(ctx, id)
+	pl, err = getPipelineSnapshot(ctx, po.pipelines, id)
 	if err != nil {
 		return nil, err
 	}
@@ -87,11 +121,17 @@ func (po *PipelineOrchestrator) Update(ctx context.Context, id string, cfg pipel
 	if err := mark.acquire(po.lifecycle, pl.ID, pipeline.ErrPipelineRunning.Error()); err != nil {
 		return nil, err
 	}
-	return po.pipelines.Update(ctx, pl.ID, cfg)
+	updated, err := po.pipelines.Update(ctx, pl.ID, cfg)
+	if err != nil {
+		return nil, err
+	}
+	// guard: orchestrator-pipelines-update-snapshot tests=^TestAPIReads_ReturnPipelineSnapshots$
+	updated = updated.Snapshot()
+	return updated, nil
 }
 
 func (po *PipelineOrchestrator) Delete(ctx context.Context, id string) error {
-	pl, err := po.pipelines.Get(ctx, id)
+	pl, err := getPipelineSnapshot(ctx, po.pipelines, id)
 	if err != nil {
 		return err
 	}
@@ -109,7 +149,7 @@ func (po *PipelineOrchestrator) Delete(ctx context.Context, id string) error {
 	// The pipeline may have been deleted, or deleted and created again, while
 	// this call waited: what the checks below read is what is there now.
 	// guard: orchestrator-recheck-pipelines-delete tests=^TestConfigWrites_Recheck$
-	pl, err = po.pipelines.Get(ctx, id)
+	pl, err = getPipelineSnapshot(ctx, po.pipelines, id)
 	if err != nil {
 		return err
 	}
@@ -148,7 +188,7 @@ func (po *PipelineOrchestrator) Delete(ctx context.Context, id string) error {
 }
 
 func (po *PipelineOrchestrator) UpdateDLQ(ctx context.Context, id string, dlq pipeline.DLQ) (*pipeline.Instance, error) {
-	pl, err := po.pipelines.Get(ctx, id)
+	pl, err := getPipelineSnapshot(ctx, po.pipelines, id)
 	if err != nil {
 		return nil, err
 	}
@@ -203,7 +243,7 @@ func (po *PipelineOrchestrator) UpdateDLQ(ctx context.Context, id string, dlq pi
 	if err != nil {
 		return nil, err
 	}
-	pl, err = po.pipelines.Get(ctx, id)
+	pl, err = getPipelineSnapshot(ctx, po.pipelines, id)
 	if err != nil {
 		return nil, err
 	}
@@ -231,5 +271,11 @@ func (po *PipelineOrchestrator) UpdateDLQ(ctx context.Context, id string, dlq pi
 	if err := mark.acquire(po.lifecycle, pl.ID, pipeline.ErrPipelineRunning.Error()); err != nil {
 		return nil, err
 	}
-	return po.pipelines.UpdateDLQ(ctx, id, dlq)
+	updated, err := po.pipelines.UpdateDLQ(ctx, id, dlq)
+	if err != nil {
+		return nil, err
+	}
+	// guard: orchestrator-pipelines-update-dlq-snapshot tests=^TestAPIReads_ReturnPipelineSnapshots$
+	updated = updated.Snapshot()
+	return updated, nil
 }

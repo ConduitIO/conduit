@@ -34,6 +34,10 @@ func (s *Service) Export(ctx context.Context, pipelineID string) (config.Pipelin
 		return config.Pipeline{}, cerrors.Errorf("could not get pipeline with ID %v: %w", pipelineID, err)
 	}
 
+	// The API exports without a write lock, so a config write on this pipeline
+	// may be changing the live instance (#3666): read a snapshot.
+	// guard: provisioning-export-pipeline-snapshot tests=^TestExport_ReadsSnapshots$
+	p = p.Snapshot()
 	pipConfig := s.pipelineToConfig(p)
 	pipConfig.Connectors, err = s.exportConnectors(ctx, p.ConnectorIDs)
 	if err != nil {
