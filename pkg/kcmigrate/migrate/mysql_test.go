@@ -604,10 +604,14 @@ func TestMySQL_OutputShapeNeedsNamedAcceptance(t *testing.T) {
 	is.Equal(rc.PipelineStatus, kcmigrate.PipelineRunning)
 	is.True(res.OK)
 
-	// The Postgres family's note of the same code is unchanged.
+	// The Postgres family's output-shape note (the OpenCDC pipeline of a
+	// connector with transforms) is unchanged: --accept-gaps alone accepts it.
+	is.True(!NeedsNamedAcceptance(kcmigrate.Note{Code: shape, Rule: "debezium-postgres/notes/" + shape, Blocking: true}))
+	// A Debezium Postgres pipeline without transforms is written in Debezium
+	// mode and starts at its own slot: that note needs its own name (#3683).
 	res, rc = pgRunResult(t, true)
-	is.True(res.OK)
-	is.Equal(rc.PipelineStatus, kcmigrate.PipelineRunning)
+	is.True(!res.OK)
+	is.Equal(rc.PipelineStatus, kcmigrate.PipelineStopped)
 }
 
 func pgRunResult(t *testing.T, accept bool) (Result, kcmigrate.ReportConnector) {

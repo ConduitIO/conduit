@@ -1,0 +1,479 @@
+{
+  "reportVersion": 1,
+  "generator": {
+    "conduit": "<VERSION>",
+    "rules": [
+      {
+        "class": "(shared)",
+        "rulesVersion": 1,
+        "upstream": {
+          "name": "kafka",
+          "version": "4.2"
+        }
+      },
+      {
+        "class": "io.debezium.connector.postgresql.PostgresConnector",
+        "rulesVersion": 1,
+        "upstream": {
+          "name": "debezium",
+          "version": "3.7.0.Final"
+        }
+      }
+    ]
+  },
+  "summary": {
+    "connectors": 1,
+    "keys": 31,
+    "translated": 31,
+    "approximated": 0,
+    "unsupported": 0,
+    "blocking": 3
+  },
+  "connectors": [
+    {
+      "name": "shop-options",
+      "class": "io.debezium.connector.postgresql.PostgresConnector",
+      "role": "source",
+      "pipeline": "pipelines/shop-options.yaml",
+      "pipelineStatus": "stopped",
+      "target": {
+        "source": "builtin:postgres",
+        "destination": "builtin:kafka"
+      },
+      "entries": [
+        {
+          "key": "connector.class",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/connector.class"
+          },
+          "reason": "Selects the rule file and the Conduit plugins.",
+          "blocking": false
+        },
+        {
+          "key": "database.hostname",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/database.hostname"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/url"
+          },
+          "reason": "Becomes part of the source connection string.",
+          "blocking": false
+        },
+        {
+          "key": "database.port",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/database.port"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/url"
+          },
+          "reason": "Becomes part of the source connection string.",
+          "blocking": false
+        },
+        {
+          "key": "database.user",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/database.user"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/url"
+          },
+          "reason": "Becomes part of the source connection string.",
+          "blocking": false
+        },
+        {
+          "key": "database.password",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/database.password"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/url",
+            "env": "KC_SHOP_OPTIONS_SOURCE_URL"
+          },
+          "reason": "Becomes part of the source connection string, which is then one variable the operator writes whole (see the connection-variable note). The value goes into the variable KC_SHOP_OPTIONS_SOURCE_URL, which holds the whole url (see secrets.env.template).",
+          "blocking": false,
+          "secret": true
+        },
+        {
+          "key": "database.dbname",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/database.dbname"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/url"
+          },
+          "reason": "Becomes part of the source connection string.",
+          "blocking": false
+        },
+        {
+          "key": "plugin.name",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/plugin.name"
+          },
+          "reason": "Conduit decodes the pgoutput plugin natively, and the Debezium-compatible output is verified against Debezium reading pgoutput.",
+          "blocking": false
+        },
+        {
+          "key": "table.include.list",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/table.include.list"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/tables"
+          },
+          "reason": "Every entry is in schema public: the source reads the tables by their bare names, which become opencdc.collection, and url sets search_path=public so that no same-name table of another schema is read in their place. Debezium matches case-insensitively and the source reads the lowercase table only, so a table whose name differs only in case (created with a quoted name) is not read. A connection pooler must pass search_path to the server: one that ignores it (PgBouncer ignore_startup_parameters) makes the server's search_path apply.",
+          "blocking": false
+        },
+        {
+          "key": "topic.prefix",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/topic.prefix"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/debezium.topic.prefix"
+          },
+          "reason": "Becomes debezium.topic.prefix on the source, the first part of every topic name, source.name and the schema names (Debezium-compatible output mode).",
+          "blocking": false
+        },
+        {
+          "key": "topic.delimiter",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/topic.delimiter"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/debezium.topic.delimiter"
+          },
+          "reason": "Debezium's default delimiter, which debezium.topic.delimiter defaults to.",
+          "blocking": false
+        },
+        {
+          "key": "topic.naming.strategy",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/topic.naming.strategy"
+          },
+          "reason": "Debezium's default strategy, which the Debezium-compatible output mode uses (<prefix>.<schema>.<table>).",
+          "blocking": false
+        },
+        {
+          "key": "snapshot.mode",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/snapshot.mode"
+          },
+          "reason": "No snapshot is taken, as in the Debezium-compatible output mode (snapshotMode never). Where the pipeline starts is the kc.resume_unavailable note's.",
+          "blocking": false
+        },
+        {
+          "key": "skipped.operations",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/skipped.operations"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/debezium.skipped.operations"
+          },
+          "reason": "Truncates are skipped, which is Debezium's default and the only value debezium.skipped.operations supports.",
+          "blocking": false
+        },
+        {
+          "key": "tombstones.on.delete",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/tombstones.on.delete"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/1/processors/0/settings/tombstones.on.delete"
+          },
+          "reason": "Becomes tombstones.on.delete on debezium.encode, which then writes the delete event alone.",
+          "blocking": false
+        },
+        {
+          "key": "provide.transaction.metadata",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/provide.transaction.metadata"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/debezium.provide.transaction.metadata"
+          },
+          "reason": "Debezium's default; the events carry a null transaction block, as Debezium's do.",
+          "blocking": false
+        },
+        {
+          "key": "time.precision.mode",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/time.precision.mode"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/debezium.time.precision.mode"
+          },
+          "reason": "time.precision.mode=adaptive is Debezium's default and the only value the Debezium-compatible output mode writes (the source's debezium.time.precision.mode accepts it alone).",
+          "blocking": false
+        },
+        {
+          "key": "decimal.handling.mode",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/decimal.handling.mode"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/debezium.decimal.handling.mode"
+          },
+          "reason": "decimal.handling.mode=precise is Debezium's default and the only value the Debezium-compatible output mode writes (the source's debezium.decimal.handling.mode accepts it alone).",
+          "blocking": false
+        },
+        {
+          "key": "binary.handling.mode",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/binary.handling.mode"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/debezium.binary.handling.mode"
+          },
+          "reason": "binary.handling.mode=bytes is Debezium's default and the only value the Debezium-compatible output mode writes (the source's debezium.binary.handling.mode accepts it alone).",
+          "blocking": false
+        },
+        {
+          "key": "interval.handling.mode",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/interval.handling.mode"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/debezium.interval.handling.mode"
+          },
+          "reason": "interval.handling.mode=numeric is Debezium's default and the only value the Debezium-compatible output mode writes (the source's debezium.interval.handling.mode accepts it alone).",
+          "blocking": false
+        },
+        {
+          "key": "hstore.handling.mode",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/hstore.handling.mode"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/debezium.hstore.handling.mode"
+          },
+          "reason": "hstore.handling.mode=json is Debezium's default and the only value the Debezium-compatible output mode writes (the source's debezium.hstore.handling.mode accepts it alone).",
+          "blocking": false
+        },
+        {
+          "key": "money.fraction.digits",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/money.fraction.digits"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/debezium.money.fraction.digits"
+          },
+          "reason": "Becomes debezium.money.fraction.digits, the scale of money columns.",
+          "blocking": false
+        },
+        {
+          "key": "unavailable.value.placeholder",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/unavailable.value.placeholder"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/debezium.unavailable.value.placeholder"
+          },
+          "reason": "Becomes debezium.unavailable.value.placeholder, the value written for an unchanged TOAST column.",
+          "blocking": false
+        },
+        {
+          "key": "extended.headers.enabled",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/extended.headers.enabled"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/1/processors/0/settings/debezium.extended.headers.enabled"
+          },
+          "reason": "Becomes debezium.extended.headers.enabled on debezium.encode, which writes the four __debezium.context.* headers on every table message.",
+          "blocking": false
+        },
+        {
+          "key": "key.converter",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/key.converter"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/1/processors/0/settings/key.converter"
+          },
+          "reason": "Becomes key.converter json on debezium.encode, which writes the JsonConverter's bytes for the Debezium key.",
+          "blocking": false
+        },
+        {
+          "key": "key.converter.schemas.enable",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/key.converter.schemas.enable"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/1/processors/0/settings/key.json.schemas.enable"
+          },
+          "reason": "Becomes key.json.schemas.enable on debezium.encode, so the key is the bare payload.",
+          "blocking": false
+        },
+        {
+          "key": "key.converter.decimal.format",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/key.converter.decimal.format"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/1/processors/0/settings/json.decimal.format"
+          },
+          "reason": "Becomes json.decimal.format on debezium.encode (one setting for key and value, so both converters must agree).",
+          "blocking": false
+        },
+        {
+          "key": "key.converter.replace.null.with.default",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/key.converter.replace.null.with.default"
+          },
+          "reason": "The converter writes a column's schema default in place of NULL (Kafka Connect's default), and debezium.encode does the same.",
+          "blocking": false
+        },
+        {
+          "key": "value.converter",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/value.converter"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/1/processors/0/settings/value.converter"
+          },
+          "reason": "Becomes value.converter json on debezium.encode, which writes the JsonConverter's bytes for the Debezium value.",
+          "blocking": false
+        },
+        {
+          "key": "value.converter.schemas.enable",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/value.converter.schemas.enable"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/1/processors/0/settings/value.json.schemas.enable"
+          },
+          "reason": "Becomes value.json.schemas.enable on debezium.encode, so the value is the bare payload.",
+          "blocking": false
+        },
+        {
+          "key": "value.converter.decimal.format",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/value.converter.decimal.format"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/1/processors/0/settings/json.decimal.format"
+          },
+          "reason": "Becomes json.decimal.format on debezium.encode (one setting for key and value, so both converters must agree).",
+          "blocking": false
+        },
+        {
+          "key": "header.converter",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/header.converter"
+          },
+          "reason": "Kafka Connect's default header converter, which debezium.encode uses for the headers it writes (__debezium.newkey, __debezium.oldkey and the context headers).",
+          "blocking": false
+        }
+      ],
+      "notes": [
+        {
+          "code": "kc.setting_required",
+          "reason": "Parts of the source's url are not known to migrate (database.password: a secret, a config-provider reference or a value the operator decides), and migrate never puts a variable into one part of a connection string: Conduit substitutes a variable without encoding it, so a value with '@', '/', '?', a space or a quote would change the host or another part. The whole url is the variable KC_SHOP_OPTIONS_SOURCE_URL.",
+          "fix": "Set KC_SHOP_OPTIONS_SOURCE_URL to the complete url, `host=postgres.internal.example port=5432 user=postgres password={database.password} dbname=shop search_path=public`, with the placeholders filled in; single-quote every value that has a space, a quote, a backslash or '=' in it and escape ' and \\ inside the quotes with a backslash, or the rest of the value is read as another parameter (host=...) (see secrets.env.template).",
+          "blocking": false,
+          "rule": "pg-url/connection-variable"
+        },
+        {
+          "code": "kc.setting_required",
+          "reason": "The Kafka Connect config does not say which Debezium version wrote the topics, and the Debezium output differs between versions (the source block of every event). The pipeline sets debezium.compat to ${KC_SHOP_OPTIONS_DEBEZIUM_COMPAT} on the source and on debezium.encode instead of guessing.",
+          "fix": "Set KC_SHOP_OPTIONS_DEBEZIUM_COMPAT to 2.6 for Debezium 2.6 up to 3.4, or 3.5 for Debezium 3.5 and later (see the Debezium-compatible output guide), in the environment (see secrets.env.template).",
+          "blocking": true,
+          "rule": "debezium-postgres/debezium.compat"
+        },
+        {
+          "code": "kc.resume_unavailable",
+          "reason": "Debezium mode has no snapshot, and migrate does not write a pipeline that resumes from Debezium's committed offset, so the pipeline starts at the consistent point of its own new replication slot. Changes committed between the last event Debezium delivered and that point are in neither topic if Debezium is stopped before the pipeline has started.",
+          "fix": "Start the pipeline while the Kafka Connect connector still runs, wait until Debezium's committed offset has passed the new slot's consistent point, then stop the connector (the overlap handoff, docs/design-documents/20261204-debezium-postgres-cutover-overlap-handoff.md); changes committed in the overlap reach the topics twice. Or keep this connector on Kafka Connect.",
+          "blocking": true,
+          "rule": "debezium-postgres/notes/kc.resume_unavailable"
+        },
+        {
+          "code": "kc.setting_required",
+          "reason": "The builtin:kafka destination requires servers, and no key of the Kafka Connect config sets it; the pipeline references ${KC_SHOP_OPTIONS_DESTINATION_SERVERS} instead.",
+          "fix": "Set KC_SHOP_OPTIONS_DESTINATION_SERVERS in the environment (see secrets.env.template), or pass the worker file with --worker if it holds bootstrap.servers.",
+          "blocking": true,
+          "rule": "required/destination/servers"
+        },
+        {
+          "code": "kc.secret_plaintext",
+          "reason": "The input holds at least one secret as a literal value. Where migrate used the setting it wrote a variable reference instead (a dropped setting has no variable), but the input file itself contains the secret.",
+          "fix": "Fill the variables in secrets.env.template from your secret store, and replace the literal in the Kafka Connect config with a config-provider reference.",
+          "blocking": false,
+          "rule": "secrets"
+        },
+        {
+          "code": "kc.default_differs",
+          "reason": "Kafka Connect does not retry a failed operation by default (errors.retry.timeout=0). Conduit restarts a failed pipeline through pipeline recovery, so a transient failure that stopped the connector may not stop the pipeline.",
+          "blocking": false,
+          "rule": "shared/defaults/errors.retry.timeout"
+        }
+      ],
+      "transforms": []
+    }
+  ],
+  "acceptedGaps": []
+}

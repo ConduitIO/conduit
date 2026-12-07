@@ -358,12 +358,12 @@ func TestSMT_ConverterDefault_NeedsNamedAcceptance(t *testing.T) {
 	res = runReal(t, "pg.properties", unknown, realFilter(), true)
 	is.True(!res.OK)
 
-	// No chain: the unchanged rule, a non-blocking note.
+	// No chain: the connector is written in Debezium-compatible output mode,
+	// whose encoder writes the default as the converter does, so there is no
+	// "Conduit writes NULL" note at all (#3682).
 	res = runPG(t, pgChain(""), true)
 	for _, n := range res.Report.Connectors[0].Notes {
-		if n.Code == kcmigrate.CodeDefaultDiffers.Reason() {
-			is.True(!n.Blocking)
-		}
+		is.True(!strings.HasSuffix(n.Rule, "/notes/replace-null-with-default"))
 	}
 	is.Equal(entryFor(res.Report.Connectors[0], "transforms").Code, "") // no transforms key at all
 }

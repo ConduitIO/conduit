@@ -252,6 +252,7 @@ func applyOffsetImports(runs []connectorRun, imports map[string]OffsetImport) {
 		runs[i].rc.Notes = append(runs[i].rc.Notes, oi.Notes...)
 		if oi.Resume != nil {
 			resolveResumeUnavailable(runs[i].rc.Entries)
+			resolveResumeNote(runs[i].rc.Notes)
 		}
 	}
 }
@@ -271,6 +272,25 @@ func resolveResumeUnavailable(entries []kcmigrate.Entry) {
 		e.Blocking = false
 		e.Reason = "Starting without a snapshot resumes from Debezium's committed offset, which --import-offset read and the Postgres connector's offset checks accepted (see resume). The checks that need Postgres have not run, and this version does not write a pipeline that imports the offset."
 		e.Fix = "Run the cutover once it is available; until then keep this connector on Kafka Connect."
+	}
+}
+
+// resolveResumeNote is resolveResumeUnavailable for the Debezium Postgres
+// class's note: the offset was read and accepted, so the note no longer says
+// the offset import was not requested, but the pipeline migrate writes still
+// starts at its own slot, which the note keeps saying. It stays out of the
+// way of --accept-gaps the same way the entries do: it is no longer blocking
+// because there is nothing for --accept-gaps to accept, and the Resume
+// section of the report carries what an import would do.
+func resolveResumeNote(notes []kcmigrate.Note) {
+	for i := range notes {
+		n := &notes[i]
+		if n.Code != kcmigrate.CodeResumeUnavailable.Reason() || !n.Blocking || n.Rule != DebeziumPostgresResumeRule {
+			continue
+		}
+		n.Blocking = false
+		n.Reason = "Debezium's committed offset was read by --import-offset and the Postgres connector's offset checks accepted it (see resume), but this version does not write a pipeline that imports it: a pipeline migrate writes starts at the consistent point of its own new replication slot, and the checks that need Postgres have not run."
+		n.Fix = "Run the cutover once it is available; until then use the overlap handoff (docs/design-documents/20261204-debezium-postgres-cutover-overlap-handoff.md), or keep this connector on Kafka Connect."
 	}
 }
 
@@ -614,13 +634,18 @@ func checkName(c kcmigrate.Connector, seen map[string]string) error {
 	return nil
 }
 
+// DebeziumPostgresResumeRule is the Rule of the Debezium Postgres class's
+// kc.resume_unavailable note, which the debezium-postgres finisher writes.
+const DebeziumPostgresResumeRule = emit.DebeziumPostgresResumeRule
+
 // NamedAcceptanceRules are the connector-level notes (by the Rule they carry)
 // that --accept-gaps does not accept on its own: the Debezium MySQL note says
 // records are silently coerced (NULL to a zero value, DECIMAL to a float),
 // which a blanket flag would wave through together with harmless gaps. Such a
 // note is accepted by naming its code (--accept-gap-code). Other notes of the
-// same code, such as the Debezium Postgres one, stay under --accept-gaps
-// alone; widening this list is a behavior change per family. It is a Go
+// same code, such as the Debezium Postgres output shape one of a connector with
+// transforms, stay under --accept-gaps alone; widening this list is a behavior
+// change per family. It is a Go
 // table, not rule data, so the report's JSON shape is unchanged.
 //
 // "dbzoffset" is the note for a Debezium offset the import cannot take
@@ -636,6 +661,11 @@ func checkName(c kcmigrate.Connector, seen map[string]string) error {
 // document, and document ids that differ (invariant 6). See esNotes.
 var NamedAcceptanceRules = []string{
 	"debezium-mysql/notes/kc.output_shape_differs",
+	// The Debezium Postgres pipeline starts at its own slot: stop Debezium
+	// before it has started and the changes between are in neither topic. A
+	// blanket flag must not run it (invariant 3); the overlap handoff is the
+	// procedure, and --accept-gap-code kc.resume_unavailable says it is chosen.
+	DebeziumPostgresResumeRule,
 	kcmigrate.RuleOffsetImport,
 	emit.FinishJDBCSink + "/delete-not-enabled",
 	emit.FinishJDBCSink + "/delete-enabled",

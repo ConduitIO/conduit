@@ -98,9 +98,9 @@ by a fail-closed change detector), on push to `main` and nightly. Not yet a
 required check.
 
 Expectations describe the v0.21 target. A case whose rows depend on a lane
-that has not merged (the `debezium.*` settings of lane #3032, the mirror
-settings of design #3038) fails until that lane lands, and the failure names the row. That is the
-release bar working, not a flaky case.
+that has not merged (the mirror settings of design #3038, say) fails until that
+lane lands, and the failure names the row. That is the release bar working, not
+a flaky case.
 
 ## Adding a case
 

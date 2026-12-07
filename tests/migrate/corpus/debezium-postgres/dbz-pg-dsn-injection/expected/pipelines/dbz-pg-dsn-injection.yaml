@@ -8,10 +8,29 @@ pipelines:
         type: source
         plugin: builtin:postgres
         settings:
+          cdcMode: logrepl
+          debezium.compat: ${KC_DBZ_PG_DSN_INJECTION_DEBEZIUM_COMPAT}
+          debezium.enabled: "true"
+          debezium.topic.prefix: shop
+          sdk.schema.extract.key.enabled: "false"
+          sdk.schema.extract.payload.enabled: "false"
+          snapshotMode: never
           tables: orders
           url: ${KC_DBZ_PG_DSN_INJECTION_SOURCE_URL}
       - id: destination
         type: destination
         plugin: builtin:kafka
         settings:
+          acks: all
           servers: ${KC_DBZ_PG_DSN_INJECTION_DESTINATION_SERVERS}
+        processors:
+          - id: debezium-encode
+            plugin: debezium.encode
+            settings:
+              debezium.compat: ${KC_DBZ_PG_DSN_INJECTION_DEBEZIUM_COMPAT}
+              debezium.extended.headers.enabled: ${KC_DBZ_PG_DSN_INJECTION_DEBEZIUM_EXTENDED_HEADERS}
+              key.converter: ${KC_DBZ_PG_DSN_INJECTION_KEY_CONVERTER}
+              value.converter: ${KC_DBZ_PG_DSN_INJECTION_VALUE_CONVERTER}
+    dead-letter-queue:
+      window-size: 1
+      window-nack-threshold: 0

@@ -1,0 +1,45 @@
+schemaVersion: 1
+id: dbz-pg-debezium-mode-refused
+family: debezium-postgres
+description: >-
+  What Debezium-compatible output cannot reproduce exactly, each refused with a code and
+  a reason instead of written as an approximation (#3683): decoderbufs, a topic delimiter
+  other than ".", skipped.operations other than t, provide.transaction.metadata=true (no
+  transaction topic), non-default handling modes, a column exclusion and
+  include.unknown.datatypes (builtin:postgres has no such settings), a snapshot mode the
+  mode has no equivalent of, producer acks other than all (the Kafka destination refuses to
+  write a message plan), the Confluent AvroConverter (needs registry settings migrate does
+  not write), a decimal.format that differs between key and value, a converter that keeps
+  NULL (the encoder writes the column default), and a header converter other than
+  SimpleHeaderConverter.
+provenance:
+  source: synthetic
+  ref: written for the Debezium-mode rules (#3683)
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {debezium: "3.7.0.Final", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  notes: [kc.resume_unavailable, kc.setting_required, kc.delivery_semantics_differ]
+  entries:
+    - {key: plugin.name, status: unsupported, blocking: true, code: kc.key_unsupported}
+    - {key: topic.delimiter, status: unsupported, blocking: true, code: kc.key_unsupported}
+    - {key: skipped.operations, status: unsupported, blocking: true, code: kc.key_unsupported}
+    - {key: provide.transaction.metadata, status: unsupported, blocking: true, code: kc.output_shape_differs}
+    - {key: time.precision.mode, status: unsupported, blocking: true, code: kc.key_unsupported}
+    - {key: decimal.handling.mode, status: unsupported, blocking: true, code: kc.key_unsupported}
+    - {key: column.exclude.list, status: unsupported, blocking: true, code: kc.target_capability_missing}
+    - {key: include.unknown.datatypes, status: unsupported, blocking: true, code: kc.target_capability_missing}
+    - {key: snapshot.mode, status: unsupported, blocking: true, code: kc.key_unsupported}
+    - {key: key.converter, status: unsupported, blocking: true, code: kc.key_unsupported}
+    - {key: value.converter.decimal.format, status: unsupported, blocking: true, code: kc.key_unsupported}
+    - {key: value.converter.replace.null.with.default, status: unsupported, blocking: true, code: kc.key_unsupported}
+    - {key: header.converter, status: unsupported, blocking: true, code: kc.key_unsupported}
+covers:
+  - class: io.debezium.connector.postgresql.PostgresConnector
+    keys: [plugin.name, topic.delimiter, skipped.operations, provide.transaction.metadata, time.precision.mode, decimal.handling.mode, column.exclude.list, include.unknown.datatypes, snapshot.mode, key.converter, value.converter.decimal.format, value.converter.replace.null.with.default, header.converter]
+emits:
+  - {plugin: builtin:postgres, role: source}
+  - {plugin: builtin:kafka, role: destination}
+run: {tier: offline}

@@ -126,7 +126,14 @@ func TestImportOffset_UnimportableOffset_BlocksUntilNamed(t *testing.T) {
 	code, recorded = cecdysis.ResultExitCode(r.cmd)
 	is.True(recorded && code == exitcode.Validation) // a blanket flag re-snapshots nothing
 
+	// The Debezium-mode pipeline also starts at its own slot (#3683), which
+	// needs its own named acceptance: accepting the unimportable offset does not
+	// accept that.
 	r = execute(t, "", append(base, "--accept-gaps", "--accept-gap-code", "kc.offsets_not_migrated")...)
+	code, recorded = cecdysis.ResultExitCode(r.cmd)
+	is.True(recorded && code == exitcode.Validation)
+
+	r = execute(t, "", append(base, "--accept-gaps", "--accept-gap-code", "kc.offsets_not_migrated", "--accept-gap-code", "kc.resume_unavailable")...)
 	is.NoErr(r.err)
 	_, recorded = cecdysis.ResultExitCode(r.cmd)
 	is.True(!recorded)

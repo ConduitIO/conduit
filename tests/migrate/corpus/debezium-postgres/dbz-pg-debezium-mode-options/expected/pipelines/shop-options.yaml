@@ -1,0 +1,50 @@
+version: "2.2"
+pipelines:
+  - id: shop-options
+    status: stopped
+    description: Migrated from Kafka Connect connector "shop-options" (io.debezium.connector.postgresql.PostgresConnector) by conduit <VERSION>; report sha256:<REPORT_SHA256>
+    connectors:
+      - id: source
+        type: source
+        plugin: builtin:postgres
+        settings:
+          cdcMode: logrepl
+          debezium.binary.handling.mode: bytes
+          debezium.compat: ${KC_SHOP_OPTIONS_DEBEZIUM_COMPAT}
+          debezium.decimal.handling.mode: precise
+          debezium.enabled: "true"
+          debezium.hstore.handling.mode: json
+          debezium.interval.handling.mode: numeric
+          debezium.money.fraction.digits: "4"
+          debezium.provide.transaction.metadata: "false"
+          debezium.skipped.operations: t
+          debezium.time.precision.mode: adaptive
+          debezium.topic.delimiter: .
+          debezium.topic.prefix: shop
+          debezium.unavailable.value.placeholder: __unchanged__
+          sdk.schema.extract.key.enabled: "false"
+          sdk.schema.extract.payload.enabled: "false"
+          snapshotMode: never
+          tables: orders
+          url: ${KC_SHOP_OPTIONS_SOURCE_URL}
+      - id: destination
+        type: destination
+        plugin: builtin:kafka
+        settings:
+          acks: all
+          servers: ${KC_SHOP_OPTIONS_DESTINATION_SERVERS}
+        processors:
+          - id: debezium-encode
+            plugin: debezium.encode
+            settings:
+              debezium.compat: ${KC_SHOP_OPTIONS_DEBEZIUM_COMPAT}
+              debezium.extended.headers.enabled: "true"
+              json.decimal.format: NUMERIC
+              key.converter: json
+              key.json.schemas.enable: "false"
+              tombstones.on.delete: "false"
+              value.converter: json
+              value.json.schemas.enable: "false"
+    dead-letter-queue:
+      window-size: 1
+      window-nack-threshold: 0

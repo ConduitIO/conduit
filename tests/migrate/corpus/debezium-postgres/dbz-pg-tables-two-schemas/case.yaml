@@ -18,10 +18,10 @@ upstream: {debezium: "3.7.0.Final", connect: "4.2"}
 command: {args: [migrate, kafka-connect, input/connector.json]}
 expect:
   exitCode: 2
-  notes: [kc.output_shape_differs, kc.setting_required]
+  notes: [kc.resume_unavailable, kc.setting_required]
   entries:
     - {key: table.include.list, status: unsupported, blocking: true, code: kc.target_capability_missing}
-    - {key: topic.prefix, status: unsupported, blocking: true, code: kc.target_capability_missing}
+    - {key: topic.prefix, status: translated}
     - {key: plugin.name, status: translated}
 covers:
   - class: io.debezium.connector.postgresql.PostgresConnector
