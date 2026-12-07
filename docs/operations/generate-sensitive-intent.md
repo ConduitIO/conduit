@@ -62,7 +62,13 @@ passed all of this.
 
 A pipeline whose source and destination name the same resource (same kafka topic on the same servers, same
 postgres url and table, same file path, same s3 bucket with one prefix inside the other) is refused with
-`generate.self_loop`: it would read what it writes. Name a different table, topic, path or bucket for the destination.
+`generate.self_loop`: it would read what it writes. Spellings are normalised before comparing (kafka broker lists
+and default ports, `postgresql://`, key/value connection strings and default port, a source with `tables: "*"`
+on the same database, `public.` and case in table names, relative paths, `~`,
+`$HOME` and symlinks, a leading `/` in an s3 prefix), and a kafka or postgres destination with no `topic` or
+`table` counts as the source's, because it writes each record back to the topic or table it came from. Loops it
+cannot see offline (a host written as an IP address, a case-insensitive file system) are not caught. Name a
+different table, topic, path or bucket for the destination.
 
 Two notes on locations. A `file` source `path` can be any local file, and a model reply could point it at a file you
 did not mean to send; read the written `path` before you deploy. A `file` destination pointed at an existing file
