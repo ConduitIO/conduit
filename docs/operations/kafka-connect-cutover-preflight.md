@@ -3,7 +3,7 @@
 `conduit migrate kafka-connect --import-offset --dry-run` reads a Debezium Postgres connector's config and reports the
 settings under which a cutover from Debezium to Conduit, or going back to Debezium afterwards, can skip changes. The
 checks need only the config: no Postgres, no Kafka Connect. `conduit kc lint --for-cutover` reads the same predicates
-(`pkg/kcmigrate/preflight`), so for those three settings a config that lint passes is a config the preflight passes (`config_masked` has no lint rule). Design:
+(`pkg/kcmigrate/preflight`), so for those three settings a config that lint passes is a config the preflight passes. Design:
 `docs/design-documents/20261012-migrate-debezium-postgres-offset-import.md`, section "Preflight before the stop".
 
 A refusal is a blocking note with `rule: dbzpreflight` and a `migrate.kafka_connect.*` code. It names the setting's key
@@ -22,12 +22,14 @@ translation. Change the setting on Debezium, restart the connector so it is in e
 | `migrate.kafka_connect.config_masked` | a value that is `[hidden]` or only asterisks | The config holds a mask where a secret belongs, as one copied from a worker log or a masking tool does. The cutover saves Debezium's config so it can be restored, and a mask cannot restore the secret. | Take the config from `GET /connectors/<name>/config` or the worker's own file, or replace the value with a `${file:...}` or `${env:...}` reference, then re-run. |
 
 An unset `offset.mismatch.strategy` is not refused: Debezium 3.4.0.Final defaults it to `no_validation`
-(`PostgresConnectorConfig.OFFSET_SLOT_MISMATCH_STRATEGY`, and a connector on a 3.4.0 worker without the key logs "Using offset mismatch strategy 'no_validation'", observed in the #3562 review). The `lsn.flush.mode` reason is Debezium's own description of the driver mode; the slot moving past the offset was not reproduced.
+(`PostgresConnectorConfig.OFFSET_SLOT_MISMATCH_STRATEGY`). A connector on a 3.4.0 worker without the key logs
+"Using offset mismatch strategy 'no_validation'", observed in the #3562 review. The `lsn.flush.mode` reason is
+Debezium's own description of the driver mode; the slot moving past the offset was not reproduced.
 The effective value of a key is its last occurrence, as Kafka Connect resolves it.
 
 `kc lint` reports the first three as `kc.lint.postgres_slot_drop_on_stop`, `kc.lint.postgres_lsn_flush_mode` and
-`kc.lint.postgres_slot_advance_on_start` (warning, error with `--for-cutover`). `config_masked` has no lint rule, so lint passing does not imply it: it
-is about a mask in a config that was copied from a log or a masking tool.
+`kc.lint.postgres_slot_advance_on_start` (warning, error with `--for-cutover`). `config_masked` has no lint rule, so
+lint passing does not imply it: it is about a mask in a config that was copied from a log or a masking tool.
 
 ## Warning: `migrate.kafka_connect.lossy_source_config`
 
