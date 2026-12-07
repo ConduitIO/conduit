@@ -19,7 +19,6 @@ import (
 	"context"
 	"flag"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -54,9 +53,6 @@ func TestMain(m *testing.M) {
 //
 //   - CONDUIT_BIN: absolute path of the conduit binary under test. Unset (the
 //     normal `go test ./...`): every check that runs the command is pending.
-//     Build it with -buildvcs=false: the report names the binary's version
-//     (kc.mirror_requirements), and a default build stamps a commit-specific
-//     pseudo-version into it that no committed golden can match (#3658).
 //   - With CONDUIT_BIN set, a case is required, not pending, once the rule
 //     data in pkg/kcmigrate/rules/data covers it (harness.CaseReady): its
 //     family's class file, the shared file for unsupported-class cases, the
@@ -92,9 +88,6 @@ func harnessEnv(t *testing.T) runEnv {
 	e := runEnv{bin: os.Getenv("CONDUIT_BIN"), repoRoot: root, release: releaseMode()}
 	if e.bin != "" && !filepath.IsAbs(e.bin) {
 		t.Fatalf("CONDUIT_BIN must be absolute, got %q", e.bin)
-	}
-	if e.bin != "" {
-		requireUnstampedBinary(t, e.bin)
 	}
 	if e.rules, err = harness.LoadRuleSet(root); err != nil {
 		t.Fatal(err)
@@ -421,23 +414,5 @@ func TestValidator_Smoke(t *testing.T) {
 	}
 	if err := cli.ValidatePipelines(ctx, filepath.Join(fixtures, "errors.yaml")); err == nil {
 		t.Error("errors fixture validated; the validate step cannot fail")
-	}
-}
-
-// requireUnstampedBinary fails when the binary under test reports a version the
-// goldens cannot contain. The goldens are written with the version "(devel)",
-// which is what a `go test` binary and a `go build -buildvcs=false` binary
-// report; a default build inside a git checkout stamps
-// v0.x.y-0.<date>-<commit>, and every golden that embeds the version then
-// fails at a different line on every commit (#3658). Failing here names the
-// cause instead of leaving a diff that looks like a translator bug.
-func requireUnstampedBinary(t *testing.T, bin string) {
-	t.Helper()
-	out, err := exec.CommandContext(context.Background(), bin, "version").Output()
-	if err != nil {
-		t.Fatalf("CONDUIT_BIN %s version: %v", bin, err)
-	}
-	if !strings.HasPrefix(string(out), "(devel)") {
-		t.Fatalf("CONDUIT_BIN reports version %q; the goldens embed \"(devel)\". Build it with `go build -buildvcs=false ./cmd/conduit`", strings.TrimSpace(string(out)))
 	}
 }
