@@ -121,8 +121,14 @@ importapi-position-backstop
 importapi-position-check-before-stop
 init-legacy-id-alias
 init-position-reset-refused
+kc-accept-codes-carry-over
 kc-delete-keeps-offsets
 kc-delete-rechecks-position
+kc-rest-accept-codes-known
+kc-rest-carry-over-new-finding
+kc-rest-carry-over-old-format
+kc-rest-gap-code-only-when-header-suffices
+kc-rest-no-blanket-accept
 kc-soft-delete-keeps-position
 latest_schema_matches
 legacy-id-alias

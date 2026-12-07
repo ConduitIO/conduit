@@ -73,6 +73,15 @@ type Request struct {
 	// and a blanket flag would wave them through together with harmless gaps.
 	// It has no effect without AcceptGaps.
 	AcceptCodes []string
+	// AcceptNamedOnly narrows AcceptGaps to the codes in AcceptCodes: a blocking
+	// entry or note is accepted only when it is one that needs a named
+	// acceptance (NeedsNamedAcceptance, NeedsNamedAcceptanceEntry) and its code
+	// is in AcceptCodes. Every other blocking finding keeps the run blocked,
+	// where AcceptGaps alone would record it in acceptedGaps. There is no
+	// blanket accept in this mode. The REST shim (pkg/kcrest) runs this way, so
+	// a header that names a code can never wave a harmless-looking gap through
+	// with it. It has no effect without AcceptGaps.
+	AcceptNamedOnly bool
 	// ConduitVersion goes into the report's generator.
 	ConduitVersion string
 	// ValidatePipeline checks every generated pipeline file. It is required:
@@ -787,7 +796,7 @@ func IsCutoverRefusal(n kcmigrate.Note) bool {
 func unacceptedNotes(rc kcmigrate.ReportConnector, req Request) []kcmigrate.Note {
 	var out []kcmigrate.Note
 	for _, n := range rc.Notes {
-		if IsCutoverRefusal(n) || (NeedsNamedAcceptance(n) && !slices.Contains(req.AcceptCodes, n.Code)) {
+		if noteNeedsMoreAcceptance(n, req) {
 			out = append(out, n)
 		}
 	}
@@ -811,7 +820,22 @@ func unacceptedEntries(rc kcmigrate.ReportConnector, req Request) []kcmigrate.En
 // entryNeedsMoreAcceptance reports whether e needs a named acceptance the
 // request does not give.
 func entryNeedsMoreAcceptance(e kcmigrate.Entry, req Request) bool {
+	if req.AcceptNamedOnly {
+		return e.Blocking && (!NeedsNamedAcceptanceEntry(e) || !slices.Contains(req.AcceptCodes, e.Code))
+	}
 	return NeedsNamedAcceptanceEntry(e) && !slices.Contains(req.AcceptCodes, e.Code)
+}
+
+// noteNeedsMoreAcceptance is entryNeedsMoreAcceptance for a note.
+func noteNeedsMoreAcceptance(n kcmigrate.Note, req Request) bool {
+	// Nothing accepts a cutover refusal, by name or otherwise.
+	if IsCutoverRefusal(n) {
+		return true
+	}
+	if req.AcceptNamedOnly {
+		return n.Blocking && (!NeedsNamedAcceptance(n) || !slices.Contains(req.AcceptCodes, n.Code))
+	}
+	return NeedsNamedAcceptance(n) && !slices.Contains(req.AcceptCodes, n.Code)
 }
 
 // namedAcceptanceUnmet reports whether rc holds a blocking entry or note that
@@ -832,7 +856,22 @@ func acceptedGaps(rep *kcmigrate.Report, req Request) []kcmigrate.AcceptedGap {
 		}
 		unaccepted := unacceptedNotes(c, req)
 		for _, n := range c.Notes {
-			if n.Blocking && !slices.ContainsFunc(unaccepted, func(u kcmigrate.Note) bool { return u.Rule == n.Rule }) {
+			if !n.Blocking {
+				continue
+			}
+			// In AcceptNamedOnly mode a note is accepted exactly when it needs
+			// no more acceptance; the rule match below would drop an accepted
+			// note that shares an empty rule with an unaccepted one.
+			if req.AcceptNamedOnly {
+				if !noteNeedsMoreAcceptance(n, req) {
+					gaps = append(gaps, kcmigrate.AcceptedGap{Connector: c.Name, Code: n.Code})
+				}
+				continue
+			}
+			// Known gap (#3700): notes that share a Rule, an empty one above all,
+			// are dropped together when one of them is unaccepted, so a failing
+			// run can list fewer accepted gaps than it accepted.
+			if !slices.ContainsFunc(unaccepted, func(u kcmigrate.Note) bool { return u.Rule == n.Rule }) {
 				gaps = append(gaps, kcmigrate.AcceptedGap{Connector: c.Name, Code: n.Code})
 			}
 		}
