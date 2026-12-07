@@ -27,6 +27,36 @@ _Scope_). Risk tier 1 (lifecycle / data path). Each implementation PR needs DeVa
 Verified against `origin/main` at `b3b611b8` (2026-10-07, after #2912 and #2917). All `file:line` references below
 are at that commit.
 
+## Status: what shipped
+
+DeVaris approved the decisions below as recommended on 2026-10-08. R1 to R4 shipped in v0.20.1 (R1 in #2941,
+R2 in #2942, R3 in #2955, R4 in #2962). **R5 is not built** and is tracked in [#3697]. Checked against `main` at
+`3bd92323` (2026-12-06).
+
+Where the shipped behaviour differs from the rules as written:
+
+- **A failed status write is logged and counted, never retried.** R1 and R2 say a failed write is "handed to R5". With
+  no R5, `pipeline.Service.UpdateStatus` keeps the new status in memory, increments
+  `conduit_pipeline_status_persist_failures_total` and returns `pipeline.status_persist_failed` (gRPC `Unavailable`).
+  The lifecycle logs it at warn and the run goes on. The stored status lags memory until the next status write for
+  that pipeline lands: the run's terminal write, or a later run's `Running`.
+- **`Start` waits for the `Running` write, bounded.** The write runs in its own goroutine with
+  `context.WithoutCancel(ctx)` and a 30s timeout (`statusWriteTimeout`). `Start` returns nil when the write returns or
+  when the timeout passes, whichever comes first (`announceRunning`, both engines). Terminal writes use the same bound.
+- **R1's deleted-pipeline exception shipped as written**: a `Running` write that returns `ErrInstanceNotFound` records a
+  user stop and stops the run.
+- **R3 and R4 shipped with the differences in _Implementation notes_** below: `Start` is refused while a run is
+  finishing, and the R4 fence lives in the lifecycle, not in `pipeline.Service`.
+- **R5 is not built.** There is no unpersisted mark, no background retrier, no `Flush` before `CloseDB`, no
+  `conduit_pipeline_status_unpersisted` gauge and no runbook at `docs/operations/pipeline-status-persistence.md`.
+  `pipeline.Service.Init` still converts only a stored `Running` to `SystemStopped`: a stored `Recovering` is neither
+  converted nor started. Decision 4 was approved but ships with R5. One part of R5 shipped on its own: the
+  per-instance lock over `Error` and the encode is `Instance.dataMu`, and `Store.Set` encodes a snapshot (#3678,
+  #3666).
+
+The sections below are the design as approved. Where they describe R5 behaviour (retry, convergence, flush, gauge,
+runbook, boot of a stored `Recovering`), that behaviour is not in Conduit until [#3697] ships.
+
 ## Context
 
 ### How a status write works
@@ -317,6 +347,8 @@ Invariant comment: `// Invariant 2: at most one run per pipeline ID holds a rese
 
 ### R5: Write-behind for status writes that failed
 
+**Not built.** Tracked in [#3697]. See _Status: what shipped_ for what `main` does instead.
+
 The rule lives in `pipeline.Service`, so both engines share it.
 
 - A failed `store.Set` marks the pipeline _unpersisted_. A single background goroutine retries unpersisted pipelines
@@ -343,6 +375,10 @@ The rule lives in `pipeline.Service`, so both engines share it.
 - The data path: acks, positions, persister and DLQ are untouched.
 
 ## Failure modes
+
+The "With this design" column assumes R5. Until [#3697] ships, nothing retries a failed write, and there is no
+shutdown flush or unpersisted log line: the store holds the last write that landed until the next status write for the
+pipeline succeeds.
 
 | Fault | Today | With this design |
 | --- | --- | --- |
@@ -381,6 +417,10 @@ Write-behind failure modes:
 - The retrier blocks shutdown: `Flush` is bounded at 5s and runs inside the existing `exitTimeout` budget.
 
 ## What operators see
+
+Shipped: the status, errors and `conduit_pipeline_status_persist_failures_total` items, and the warn log on a failed
+write. Not built (R5, [#3697]): the `conduit_pipeline_status_unpersisted` gauge, the "write-behind lands" and shutdown
+log lines, and the runbook.
 
 - **Status.** API, CLI and UI show the in-memory status, unchanged. A pipeline that is moving data shows `Running`
   even while its status is not yet persisted. The pipeline's error field is not used for persistence problems, so its
@@ -460,6 +500,7 @@ is safe on its own.
 5. **`feat(pipeline): retry failed status writes and flush before shutdown` — closes the persistence half of #2898
    and #2899.** R5: write-behind, per-instance lock, `Flush` wired into both runtime cleanup paths, gauge, runbook,
    `docs/metrics.md`, plus the `Init` change if accepted. R5 tests, the chaos scenario, and the upgrade test.
+   **Not built**; tracked in [#3697].
 
 PRs 1 and 2 are the minimum to close the invariant-7 exposure and can ship even if 3 to 5 slip. #2898 closes with
 PR 1. #2899 closes when PRs 2 to 4 have merged.
@@ -498,10 +539,12 @@ counted) that the new run's `Running` write also takes;
   - `Degraded` with the start error in all other cases.
 
   This case is not in the rules above.
-- **Status writes are bounded** at 30s (`statusWriteTimeout`). On badger, which ignores the context, the bound covers
-  `Start`'s wait but not the write itself (#2964).
-- **Follow-ups found in review:** a per-pipeline lock across the orchestrator's check and mutation (#2961), and
-  provisioning still deciding "running" from status (#2965).
+- **Status writes are bounded** at 30s (`statusWriteTimeout`). When PR 3 and PR 4 merged, badger ignored the context,
+  so the bound covered `Start`'s wait but not the write itself (#2964). #2964 is closed: badger now gives up at the
+  deadline (`ErrWriteAbandoned`) and may still apply that write later, ordered before any later write to the same
+  pipeline's key, so it cannot overwrite a newer status.
+- **Follow-ups found in review:** a per-pipeline lock across the orchestrator's check and mutation (#2961, shipped in
+  #2991), and provisioning still deciding "running" from status (#2965, open).
 
 ## Scope
 
@@ -517,7 +560,7 @@ counted) that the new run's `Running` write also takes;
 - **Observed while reading, not in scope:** `connector.Persister.flushNow` declares `err` again inside its batch
   loop (`pkg/connector/persister.go:381`). A failing per-connector `storeFunc` therefore does not stop the commit or
   reach the callbacks as an error. This was found by reading the code and has not been reproduced. It needs its own
-  triage against invariant 1 and is noted here so it is not lost.
+  triage against invariant 1 and is noted here so it is not lost. Filed as #2925 and fixed in v0.20.0.
 - **Not addressed:** the general "status lags intent across a crash during an outage" property (see _Failure modes_).
   Fixing it would need a store that accepts writes during its own outage.
 
@@ -550,6 +593,7 @@ counted) that the new run's `Running` write also takes;
 [#2898]: https://github.com/ConduitIO/conduit/issues/2898
 [#2899]: https://github.com/ConduitIO/conduit/issues/2899
 [#2900]: https://github.com/ConduitIO/conduit/issues/2900
+[#3697]: https://github.com/ConduitIO/conduit/issues/3697
 [20261007-stop-requested-never-recovers]: ../architecture-decision-records/20261007-stop-requested-never-recovers.md
 [20260704-pipeline-architecture-v2]: ../architecture-decision-records/20260704-pipeline-architecture-v2.md
 [20240812-recover-from-pipeline-errors]: 20240812-recover-from-pipeline-errors.md
