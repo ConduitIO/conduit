@@ -1,0 +1,12 @@
+{
+  "name": "sink-quoted",
+  "connector.class": "io.confluent.connect.jdbc.JdbcSinkConnector",
+  "topics": "server.public.orders",
+  "connection.url": "jdbc:postgresql://postgres.internal.example:5432/shop?sslmode=require",
+  "connection.user": "app",
+  "connection.password": "PLACEHOLDER_SECRET_DB_PASSWORD",
+  "table.name.format": "\"${topic}\"",
+  "pk.mode": "record_key",
+  "insert.mode": "insert",
+  "delete.enabled": "false"
+}

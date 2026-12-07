@@ -8,11 +8,20 @@ import (
 )
 
 const (
+	errorConfigCode    = "code"
 	errorConfigMessage = "message"
 )
 
 func (errorConfig) Parameters() map[string]config.Parameter {
 	return map[string]config.Parameter{
+		errorConfigCode: {
+			Default:     "",
+			Description: "Code is an optional error code attached to the error. When it is not\nset the error carries no code, as before. The only accepted value is\n`smt.record_rejected`, which `conduit migrate kafka-connect` sets on the\nprocessors it emits for a record Kafka Connect fails: a record that\nreaches a processor with this code stops the pipeline (`Degraded`)\nunder the default dead-letter queue instead of being read again, and\ngoes to the dead-letter queue when one accepts it.",
+			Type:        config.ParameterTypeString,
+			Validations: []config.Validation{
+				config.ValidationInclusion{List: []string{"smt.record_rejected"}},
+			},
+		},
 		errorConfigMessage: {
 			Default:     "error processor triggered",
 			Description: "Error message to be returned. This can be a Go [template](https://pkg.go.dev/text/template)\nexecuted on each [`Record`](https://pkg.go.dev/github.com/conduitio/conduit-commons/opencdc#Record)\nbeing processed.",

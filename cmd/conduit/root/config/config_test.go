@@ -16,17 +16,29 @@ package config
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
-	"github.com/conduitio/conduit/cmd/conduit/root/run"
+	"github.com/conduitio/conduit/cmd/conduit/cecdysis"
+	"github.com/conduitio/conduit/cmd/conduit/internal/testutils"
+	runcmd "github.com/conduitio/conduit/cmd/conduit/root/run"
 	"github.com/conduitio/ecdysis"
+	json "github.com/goccy/go-json"
 	"github.com/matryer/is"
 )
+
+// newEcdysis builds commands with the decorator `conduit` wires for
+// cecdysis.CommandWithResult (cmd/conduit/cli.Run), which supplies --json and
+// the human rendering.
+func newEcdysis() *ecdysis.Ecdysis {
+	return ecdysis.New(ecdysis.WithDecorators(cecdysis.CommandWithResultDecorator{}))
+}
 
 func TestConfigWithFlags(t *testing.T) {
 	testCases := []struct {
@@ -70,6 +82,7 @@ func TestConfigWithFlags(t *testing.T) {
 				"pipelines.error-recovery.max-retries: -1",
 				"pipelines.error-recovery.max-retries-window: 5m0s",
 				"pipelines.error-recovery.max-same-record-retries: -1",
+				"shutdown.timeout: 30s",
 				"schema-registry.type: builtin",
 				"preview.pipeline-arch-v2: false",
 			},
@@ -91,6 +104,7 @@ func TestConfigWithFlags(t *testing.T) {
 				"--dev.blockprofile", "/tmp/block.prof",
 				"--dev.cpuprofile", "/tmp/cpu.prof",
 				"--dev.memprofile", "/tmp/mem.prof",
+				"--dev.mutexprofile", "/tmp/mutex.prof",
 			},
 			wantLines: []string{
 				"db.type: badger",
@@ -116,6 +130,7 @@ func TestConfigWithFlags(t *testing.T) {
 				"dev.cpuprofile: /tmp/cpu.prof",
 				"dev.memprofile: /tmp/mem.prof",
 				"dev.blockprofile: /tmp/block.prof",
+				"dev.mutexprofile: /tmp/mutex.prof",
 			},
 		},
 		{
@@ -165,6 +180,16 @@ func TestConfigWithFlags(t *testing.T) {
 			},
 		},
 		{
+			name: "position reset flag (operator opt-in, pipeline IDs)",
+			args: []string{
+				"--pipelines.allow-position-reset=orders,billing",
+				"--pipelines.allow-position-reset", "audit",
+			},
+			wantLines: []string{
+				"pipelines.allow-position-reset: [orders billing audit]",
+			},
+		},
+		{
 			name: "egress ceiling flags",
 			args: []string{
 				"--processors.egress.enabled=true",
@@ -191,8 +216,8 @@ func TestConfigWithFlags(t *testing.T) {
 			readFrom, writeTo, err := os.Pipe()
 			is.NoErr(err)
 
-			e := ecdysis.New()
-			cmd := e.MustBuildCobraCommand(&ConfigCommand{RunCmd: &run.RunCommand{}})
+			e := newEcdysis()
+			cmd := e.MustBuildCobraCommand(&ConfigCommand{RunCmd: &runcmd.RunCommand{}})
 			cmd.SetArgs(tc.args)
 			cmd.SetOut(writeTo)
 			cmd.SetErr(writeTo)
@@ -231,8 +256,8 @@ func TestConfigAmbientCredentialsFromEnv(t *testing.T) {
 
 	readFrom, writeTo, err := os.Pipe()
 	is.NoErr(err)
-	e := ecdysis.New()
-	cmd := e.MustBuildCobraCommand(&ConfigCommand{RunCmd: &run.RunCommand{}})
+	e := newEcdysis()
+	cmd := e.MustBuildCobraCommand(&ConfigCommand{RunCmd: &runcmd.RunCommand{}})
 	cmd.SetArgs([]string{})
 	cmd.SetOut(writeTo)
 	cmd.SetErr(writeTo)
@@ -270,7 +295,7 @@ func TestConfigRedactsAPIToken(t *testing.T) {
 
 			readFrom, writeTo, err := os.Pipe()
 			is.NoErr(err)
-			cmd := ecdysis.New().MustBuildCobraCommand(&ConfigCommand{RunCmd: &run.RunCommand{}})
+			cmd := newEcdysis().MustBuildCobraCommand(&ConfigCommand{RunCmd: &runcmd.RunCommand{}})
 			cmd.SetArgs(args)
 			cmd.SetOut(writeTo)
 			cmd.SetErr(writeTo)
@@ -297,8 +322,8 @@ func TestConfigAllowUnsyncedCommitsFromFile(t *testing.T) {
 
 	readFrom, writeTo, err := os.Pipe()
 	is.NoErr(err)
-	e := ecdysis.New()
-	cmd := e.MustBuildCobraCommand(&ConfigCommand{RunCmd: &run.RunCommand{}})
+	e := newEcdysis()
+	cmd := e.MustBuildCobraCommand(&ConfigCommand{RunCmd: &runcmd.RunCommand{}})
 	cmd.SetArgs([]string{"--config.path", path})
 	cmd.SetOut(writeTo)
 	cmd.SetErr(writeTo)
@@ -309,4 +334,204 @@ func TestConfigAllowUnsyncedCommitsFromFile(t *testing.T) {
 	_, err = io.Copy(&buf, readFrom)
 	is.NoErr(err)
 	is.True(slices.Contains(strings.Split(buf.String(), "\n"), "db.allowUnsyncedCommits: true"))
+}
+
+// TestConfigPositionResetFromEnvAndFile checks that the operator opt-in
+// pipelines.allow-position-reset is settable through the environment variable
+// and the config file key the runbook names, not only the flag.
+func TestConfigPositionResetFromEnvAndFile(t *testing.T) {
+	run := func(t *testing.T, args ...string) []string {
+		t.Helper()
+		is := is.New(t)
+		readFrom, writeTo, err := os.Pipe()
+		is.NoErr(err)
+		e := newEcdysis()
+		cmd := e.MustBuildCobraCommand(&ConfigCommand{RunCmd: &runcmd.RunCommand{}})
+		cmd.SetArgs(args)
+		cmd.SetOut(writeTo)
+		cmd.SetErr(writeTo)
+		is.NoErr(cmd.Execute())
+		is.NoErr(writeTo.Close())
+		var buf bytes.Buffer
+		_, err = io.Copy(&buf, readFrom)
+		is.NoErr(err)
+		return strings.Split(buf.String(), "\n")
+	}
+
+	t.Run("env", func(t *testing.T) {
+		t.Setenv("CONDUIT_PIPELINES_ALLOW_POSITION_RESET", "orders,billing")
+		if !slices.Contains(run(t), "pipelines.allow-position-reset: [orders billing]") {
+			t.Error("CONDUIT_PIPELINES_ALLOW_POSITION_RESET is not read")
+		}
+	})
+	t.Run("file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "conduit.yaml")
+		is.New(t).NoErr(os.WriteFile(path, []byte("pipelines:\n  allow-position-reset:\n    - orders\n    - billing\n"), 0o600))
+		if !slices.Contains(run(t, "--config.path", path), "pipelines.allow-position-reset: [orders billing]") {
+			t.Error("pipelines.allow-position-reset is not read from the config file")
+		}
+	})
+}
+
+// TestConfigShutdownTimeout checks that shutdown.timeout is settable through
+// the flag, the CONDUIT_SHUTDOWN_TIMEOUT environment variable and the config
+// file key the runbook names, and that an unparsable duration is refused rather
+// than read as zero (#3492).
+func TestConfigShutdownTimeout(t *testing.T) {
+	run := func(t *testing.T, args ...string) (string, error) {
+		t.Helper()
+		var buf bytes.Buffer
+		cmd := newEcdysis().MustBuildCobraCommand(&ConfigCommand{RunCmd: &runcmd.RunCommand{}})
+		cmd.SetArgs(args)
+		cmd.SetOut(&buf)
+		cmd.SetErr(&buf)
+		err := cmd.Execute()
+		return buf.String(), err
+	}
+	has := func(out, line string) bool { return slices.Contains(strings.Split(out, "\n"), line) }
+
+	t.Run("default", func(t *testing.T) {
+		out, err := run(t)
+		if err != nil || !has(out, "shutdown.timeout: 30s") {
+			t.Fatalf("err=%v\n%s", err, out)
+		}
+	})
+	t.Run("flag", func(t *testing.T) {
+		out, err := run(t, "--shutdown.timeout", "90s")
+		if err != nil || !has(out, "shutdown.timeout: 1m30s") {
+			t.Fatalf("err=%v\n%s", err, out)
+		}
+	})
+	t.Run("env", func(t *testing.T) {
+		t.Setenv("CONDUIT_SHUTDOWN_TIMEOUT", "2m")
+		out, err := run(t)
+		if err != nil || !has(out, "shutdown.timeout: 2m0s") {
+			t.Fatalf("err=%v\n%s", err, out)
+		}
+	})
+	t.Run("file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "conduit.yaml")
+		if err := os.WriteFile(path, []byte("shutdown:\n  timeout: 45s\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		out, err := run(t, "--config.path", path)
+		if err != nil || !has(out, "shutdown.timeout: 45s") {
+			t.Fatalf("err=%v\n%s", err, out)
+		}
+	})
+	t.Run("unparsable", func(t *testing.T) {
+		if out, err := run(t, "--shutdown.timeout", "soon"); err == nil {
+			t.Fatalf("flag: want an error, got none\n%s", out)
+		}
+		t.Setenv("CONDUIT_SHUTDOWN_TIMEOUT", "soon")
+		if out, err := run(t); err == nil {
+			t.Fatalf("env: want an error, got none\n%s", out)
+		}
+	})
+}
+
+// runConfig runs `conduit config` with args and returns its stdout.
+func runConfig(t *testing.T, args ...string) string {
+	t.Helper()
+	var out bytes.Buffer
+	cmd := newEcdysis().MustBuildCobraCommand(&ConfigCommand{RunCmd: &runcmd.RunCommand{}})
+	cmd.SetArgs(args)
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("conduit config %v: %v\n%s", args, err, out.String())
+	}
+	return out.String()
+}
+
+// TestConfigJSON: `conduit config --json` is accepted (CLAUDE.md: every command
+// supports --json; before this it failed with "unknown flag: --json") and emits
+// the shared envelope with the effective configuration under result.config.
+func TestConfigJSON(t *testing.T) {
+	is := is.New(t)
+
+	out := runConfig(t, "--json", "--db.type", "postgres", "--log.level", "debug", "--pipelines.error-recovery.max-retries", "7")
+	is.NoErr(testutils.ValidateEnvelope([]byte(out)))
+
+	var got struct {
+		Command string `json:"command"`
+		OK      bool   `json:"ok"`
+		Result  struct {
+			Config map[string]any `json:"config"`
+		} `json:"result"`
+	}
+	is.NoErr(json.Unmarshal([]byte(out), &got))
+	is.Equal(got.Command, "config")
+	is.True(got.OK)
+
+	c := got.Result.Config
+	is.Equal(c["db.type"], "postgres")
+	is.Equal(c["log.level"], "debug")
+	// Typed, not stringified: a script compares a bool to a bool and a number
+	// to a number.
+	is.Equal(c["api.enabled"], true)
+	is.Equal(c["pipelines.error-recovery.max-retries"], float64(7))
+	// A duration reads like the text output ("10m0s"), not as nanoseconds.
+	is.Equal(c["pipelines.error-recovery.max-delay"], "10m0s")
+}
+
+// TestConfigJSONMatchesText: every setting the text output prints is in the JSON
+// with the same value, so the two outputs cannot drift apart.
+func TestConfigJSONMatchesText(t *testing.T) {
+	is := is.New(t)
+
+	args := []string{"--connectors.ambient-credentials.allow-resources", "acme-ingest-prod"}
+	text := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSpace(runConfig(t, args...)), "\n") {
+		k, v, ok := strings.Cut(line, ": ")
+		is.True(ok)
+		text[k] = v
+	}
+
+	var got struct {
+		Result struct {
+			Config map[string]any `json:"config"`
+		} `json:"result"`
+	}
+	is.NoErr(json.Unmarshal([]byte(runConfig(t, append([]string{"--json"}, args...)...)), &got))
+
+	is.Equal(len(got.Result.Config), len(text))
+	for k, want := range text {
+		v, ok := got.Result.Config[k]
+		if !ok {
+			t.Errorf("--json output lacks %q", k)
+			continue
+		}
+		if list, isList := v.([]any); isList {
+			strs := make([]string, len(list))
+			for i, e := range list {
+				strs[i] = e.(string)
+			}
+			v = "[" + strings.Join(strs, " ") + "]"
+		}
+		if n, isNum := v.(float64); isNum {
+			v = strconv.FormatFloat(n, 'f', -1, 64)
+		}
+		is.Equal(fmt.Sprintf("%v", v), want)
+	}
+	// An unset list is [], as the text output prints it, not null.
+	is.Equal(got.Result.Config["connectors.ambient-credentials.allow-endpoints"], []any{})
+}
+
+// TestConfigJSONRedactsAPIToken: the API token is "[redacted]" in --json as in
+// the text output, however it was supplied.
+func TestConfigJSONRedactsAPIToken(t *testing.T) {
+	const secret = "0123456789abcdef-secret-token-value"
+	is := is.New(t)
+
+	out := runConfig(t, "--json", "--api.token", secret)
+	is.True(!strings.Contains(out, secret))
+
+	var got struct {
+		Result struct {
+			Config map[string]any `json:"config"`
+		} `json:"result"`
+	}
+	is.NoErr(json.Unmarshal([]byte(out), &got))
+	is.Equal(got.Result.Config["api.token"], "[redacted]")
 }

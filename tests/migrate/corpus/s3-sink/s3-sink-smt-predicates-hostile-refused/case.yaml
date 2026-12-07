@@ -1,0 +1,28 @@
+schemaVersion: 1
+id: s3-sink-smt-predicates-hostile-refused
+family: s3-sink
+description: >-
+  A TopicNameMatches pattern with a backtick and template delimiters, and a HasHeaderKey name with a control character and a closing delimiter. A pattern with a backtick is not translated, and a header name that is not printable ASCII is not translated either, so the chain is refused with both values named by key; nothing of it is written.
+provenance:
+  source: synthetic
+  ref: written for the SMT translators B4a (design 20261110-kafka-connect-smt-pack.md, drift check A-5)
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {kafka-connect-s3: "12.1.5", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  entries:
+    - {key: transforms, status: unsupported, blocking: true, code: kc.smt_unsupported}
+    - {key: transforms.dropAudit.type, status: unsupported, blocking: true, code: kc.smt_unsupported}
+    - {key: transforms.keepTenant.type, status: unsupported, blocking: true, code: kc.smt_unsupported}
+    - {key: predicates, status: unsupported, blocking: true, code: kc.smt_unsupported}
+    - {key: predicates.isAudit.pattern, status: unsupported, blocking: true, code: kc.smt_unsupported}
+    - {key: predicates.hasTenant.name, status: unsupported, blocking: true, code: kc.smt_unsupported}
+covers:
+  - class: io.confluent.connect.s3.S3SinkConnector
+    keys: [s3.bucket.name, s3.region, flush.size]
+emits:
+  - {plugin: builtin:kafka, role: source}
+  - {plugin: builtin:s3, role: destination}
+run: {tier: offline}

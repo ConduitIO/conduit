@@ -58,6 +58,10 @@ func (s *Service) exportConnectors(ctx context.Context, ids []string) ([]config.
 		if err != nil {
 			return nil, cerrors.Errorf("could not get connector with ID %v: %w", connectorID, err)
 		}
+		// Export takes no write lock, so a config write may change the live
+		// instance while it is read; read a copy (#3651).
+		// guard: provisioning-export-connector-snapshot tests=^TestExport_ReadsSnapshots$
+		conn = conn.Snapshot()
 
 		conConfig := s.connectorToConfig(conn)
 		conConfig.Processors, err = s.exportProcessors(ctx, conn.ProcessorIDs)
@@ -81,6 +85,9 @@ func (s *Service) exportProcessors(ctx context.Context, ids []string) ([]config.
 		if err != nil {
 			return nil, cerrors.Errorf("could not get processor with ID %v: %w", processorID, err)
 		}
+		// See exportConnectors (#3651).
+		// guard: provisioning-export-processor-snapshot tests=^TestExport_ReadsSnapshots$
+		proc = proc.Snapshot()
 		out[i] = s.processorToConfig(proc)
 	}
 

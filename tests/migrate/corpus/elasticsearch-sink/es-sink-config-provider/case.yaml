@@ -1,0 +1,23 @@
+schemaVersion: 1
+id: es-sink-config-provider
+family: elasticsearch-sink
+description: >-
+  Credentials as config-provider references and a literal URL: references pass through as variables, the URL is checked and written.
+provenance:
+  source: synthetic
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {kafka-connect-elasticsearch: "16.0.0", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  entries:
+    - {key: connection.username, status: translated}
+    - {key: connection.password, status: translated, secret: true}
+covers:
+  - class: io.confluent.connect.elasticsearch.ElasticsearchSinkConnector
+    keys: [connection.url, connection.username, connection.password]
+emits:
+  - {plugin: builtin:kafka, role: source}
+  - {plugin: elasticsearch, role: destination}
+run: {tier: offline}

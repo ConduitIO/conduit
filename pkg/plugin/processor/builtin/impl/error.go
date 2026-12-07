@@ -27,6 +27,7 @@ import (
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-processor-sdk"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/foundation/tplerr"
 )
@@ -36,6 +37,14 @@ type errorConfig struct {
 	// executed on each [`Record`](https://pkg.go.dev/github.com/conduitio/conduit-commons/opencdc#Record)
 	// being processed.
 	Message string `json:"message" default:"error processor triggered"`
+	// Code is an optional error code attached to the error. When it is not
+	// set the error carries no code, as before. The only accepted value is
+	// `smt.record_rejected`, which `conduit migrate kafka-connect` sets on the
+	// processors it emits for a record Kafka Connect fails: a record that
+	// reaches a processor with this code stops the pipeline (`Degraded`)
+	// under the default dead-letter queue instead of being read again, and
+	// goes to the dead-letter queue when one accepts it.
+	Code string `json:"code" validate:"inclusion=smt.record_rejected"`
 }
 
 type ErrorProcessor struct {
@@ -43,6 +52,8 @@ type ErrorProcessor struct {
 
 	config           errorConfig
 	errorMessageTmpl *template.Template
+	// code is nil when the "code" setting is empty.
+	code *conduiterr.Code
 }
 
 func NewErrorProcessor(log.CtxLogger) sdk.Processor {
@@ -56,6 +67,11 @@ func (p *ErrorProcessor) Specification() (sdk.Specification, error) {
 		Description: `Any time a record is passed to this processor it returns an error,
 which results in the record being sent to the DLQ if it's configured, or the pipeline stopping.
 
+The optional ` + "`code`" + ` setting attaches an error code to the error. The only value is
+` + "`smt.record_rejected`" + `, which ` + "`conduit migrate kafka-connect`" + ` sets on the processors it emits for
+a record Kafka Connect fails. Under the default DLQ that code stops the pipeline (` + "`Degraded`" + `) instead of
+reading the record again; see docs/operations/smt-record-rejected.md.
+
 **Important:** Make sure to add a [condition](https://conduitdata.io/docs/using/processors/conditions)
 to this processor, otherwise all records will trigger an error.`,
 		Version:    "v0.1.0",
@@ -68,6 +84,17 @@ func (p *ErrorProcessor) Configure(ctx context.Context, cfg config.Config) error
 	err := sdk.ParseConfig(ctx, cfg, &p.config, p.config.Parameters())
 	if err != nil {
 		return cerrors.Errorf("failed parsing configuration: %w", err)
+	}
+
+	p.code = nil
+	if p.config.Code != "" {
+		code, ok := errorCodes[p.config.Code]
+		if !ok {
+			// unreachable while the inclusion validation above matches
+			// errorCodes; kept so the two cannot drift apart silently
+			return cerrors.Errorf("unknown error code %q", p.config.Code)
+		}
+		p.code = &code
 	}
 
 	if strings.Contains(p.config.Message, "{{") {
@@ -84,9 +111,12 @@ func (p *ErrorProcessor) Configure(ctx context.Context, cfg config.Config) error
 func (p *ErrorProcessor) Process(_ context.Context, records []opencdc.Record) []sdk.ProcessedRecord {
 	out := make([]sdk.ProcessedRecord, len(records))
 	for i := range records {
-		out[i] = sdk.ErrorRecord{
-			Error: cerrors.New(p.errorMessage(records[i])),
+		msg := p.errorMessage(records[i])
+		err := cerrors.New(msg)
+		if p.code != nil {
+			err = conduiterr.New(*p.code, msg)
 		}
+		out[i] = sdk.ErrorRecord{Error: err}
 	}
 	return out
 }

@@ -1,0 +1,26 @@
+{
+    "name": "orders-cdc",
+    "config": {
+        "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+        "tasks.max": "1",
+        "database.hostname": "postgres.internal.example",
+        "database.port": "5432",
+        "database.user": "postgres",
+        "database.password": "PLACEHOLDER_SECRET_DB_PASSWORD",
+        "database.dbname": "orders",
+        "topic.prefix": "shop",
+        "table.include.list": "public.orders,public.customers",
+        "key.converter": "org.apache.kafka.connect.json.JsonConverter",
+        "key.converter.schemas.enable": "false",
+        "key.converter.replace.null.with.default": "false",
+        "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+        "value.converter.schemas.enable": "false",
+        "value.converter.replace.null.with.default": "false",
+        "transforms": "dropAudit",
+        "transforms.dropAudit.type": "org.apache.kafka.connect.transforms.Filter",
+        "transforms.dropAudit.predicate": "isAudit",
+        "predicates": "isAudit",
+        "predicates.isAudit.type": "org.apache.kafka.connect.transforms.predicates.TopicNameMatches",
+        "predicates.isAudit.pattern": "shop\\.public\\.cust.*"
+    }
+}

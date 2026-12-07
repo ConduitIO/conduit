@@ -16,6 +16,7 @@ package debezium
 
 import (
 	"bytes"
+	"encoding/base64"
 	"fmt"
 	"strconv"
 
@@ -384,4 +385,92 @@ func writeJSONString(b *bytes.Buffer, s string) {
 	b.WriteByte('"')
 	appendJSONString(b, s)
 	b.WriteByte('"')
+}
+
+// forDecimalFormat returns a copy of the descriptor whose Decimal schema
+// defaults are rendered for the converter's decimal.format. The descriptor
+// carries a Decimal default as the numeric literal at the column scale (the
+// JsonConverter's NUMERIC form); the default BASE64 form is the unscaled value
+// as base64, which is what the JsonConverter writes in the schema's "default".
+// Writing the literal as it is under BASE64 would put a schema on the wire
+// that Debezium never produced (invariant 6), so a default that cannot be
+// converted fails the record instead.
+func (d *descriptor) forDecimalFormat(format string) (*descriptor, error) {
+	if format == decimalNumeric {
+		return d, nil
+	}
+	out := *d
+	var err error
+	if d.Key != nil {
+		if out.Key, err = d.Key.forDecimalFormat(format); err != nil {
+			return nil, err
+		}
+	}
+	if out.Value, err = d.Value.forDecimalFormat(format); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// forDecimalFormat is the schema-level form of descriptor.forDecimalFormat. It
+// copies only the nodes that change and shares the rest.
+func (s *schema) forDecimalFormat(format string) (*schema, error) {
+	if s == nil || format == decimalNumeric || !s.hasDecimalDefault() {
+		return s, nil
+	}
+	c := s.clone()
+	if s.Items != nil {
+		items, err := s.Items.forDecimalFormat(format)
+		if err != nil {
+			return nil, err
+		}
+		c.Items = items
+	}
+	if len(s.Fields) > 0 {
+		c.Fields = make([]field, len(s.Fields))
+		for i, f := range s.Fields {
+			fs, err := f.Schema.forDecimalFormat(format)
+			if err != nil {
+				return nil, err
+			}
+			c.Fields[i] = field{Name: f.Name, Schema: fs}
+		}
+	}
+	if s.Name == nameDecimal && s.Default != nil {
+		lit := string(s.Default)
+		if !validJSONNumber(lit) {
+			// Already a string (the base64 form) or null: nothing to convert.
+			return c, nil
+		}
+		scale, err := strconv.Atoi(s.param("scale"))
+		if err != nil || scale < 0 {
+			return nil, newCoded(CodeRecordSchemaMismatch, "decimal schema has no scale parameter", "Regenerate the descriptor from the Postgres source.")
+		}
+		unscaled, err := decimalUnscaled(lit, scale)
+		if err != nil {
+			return nil, newCoded(CodeValueOutOfRange, "decimal schema default: "+err.Error(), "Regenerate the descriptor from the Postgres source.")
+		}
+		c.Default = json.RawMessage(strconv.Quote(base64.StdEncoding.EncodeToString(javaBigIntBytes(unscaled))))
+	}
+	return c, nil
+}
+
+// hasDecimalDefault reports whether the schema or any schema below it is a
+// Decimal with a default.
+func (s *schema) hasDecimalDefault() bool {
+	if s == nil {
+		return false
+	}
+	if s.Name == nameDecimal && s.Default != nil {
+		return true
+	}
+	if s.Items.hasDecimalDefault() {
+		return true
+	}
+	for _, f := range s.Fields {
+		if f.Schema.hasDecimalDefault() {
+			return true
+		}
+	}
+	return false
 }

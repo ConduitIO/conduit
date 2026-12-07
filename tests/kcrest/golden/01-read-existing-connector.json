@@ -1,0 +1,72 @@
+{
+  "name": "read endpoints of an existing connector",
+  "worker": "Apache Kafka Connect 4.0.0, connect-debezium:3.2 (Debezium 3.2.4.Final), captured 2026-12-03",
+  "seed": {
+    "name": "dbz-mysql",
+    "type": "source",
+    "config": {
+      "connector.class": "io.debezium.connector.mysql.MySqlConnector",
+      "tasks.max": "1",
+      "topic.prefix": "dbserver1"
+    },
+    "topics": ["dbserver1", "dbserver1.inventory.customers"]
+  },
+  "steps": [
+    {
+      "source": "captured: GET /connectors/dbz-mysql, config abbreviated",
+      "request": {"method": "GET", "path": "/connectors/dbz-mysql"},
+      "response": {"status": 200, "body": {
+        "name": "dbz-mysql",
+        "config": {"connector.class": "io.debezium.connector.mysql.MySqlConnector", "tasks.max": "1", "topic.prefix": "dbserver1", "name": "dbz-mysql"},
+        "tasks": [{"connector": "dbz-mysql", "task": 0}],
+        "type": "source"
+      }}
+    },
+    {
+      "source": "captured: GET /connectors/dbz-mysql/status",
+      "request": {"method": "GET", "path": "/connectors/dbz-mysql/status"},
+      "response": {"status": 200, "body": {
+        "name": "dbz-mysql",
+        "connector": {"state": "RUNNING", "worker_id": "192.168.16.4:8083"},
+        "tasks": [{"id": 0, "state": "RUNNING", "worker_id": "192.168.16.4:8083"}],
+        "type": "source"
+      }}
+    },
+    {
+      "source": "captured: the config map, flat, with name added",
+      "request": {"method": "GET", "path": "/connectors/dbz-mysql/config"},
+      "response": {"status": 200, "body": {
+        "connector.class": "io.debezium.connector.mysql.MySqlConnector", "tasks.max": "1", "topic.prefix": "dbserver1", "name": "dbz-mysql"
+      }}
+    },
+    {
+      "source": "captured: GET /connectors/dbz-mysql/tasks, config abbreviated",
+      "request": {"method": "GET", "path": "/connectors/dbz-mysql/tasks"},
+      "response": {"status": 200, "body": [
+        {"id": {"connector": "dbz-mysql", "task": 0},
+         "config": {"connector.class": "io.debezium.connector.mysql.MySqlConnector", "tasks.max": "1", "topic.prefix": "dbserver1", "name": "dbz-mysql"}}
+      ]},
+      "divergence": "the real worker's task config also carries task.class; the Connect task class is not known here and is left out rather than invented"
+    },
+    {
+      "source": "captured: GET /connectors/dbz-mysql/topics",
+      "request": {"method": "GET", "path": "/connectors/dbz-mysql/topics"},
+      "response": {"status": 200, "body": {"dbz-mysql": {"topics": ["dbserver1", "dbserver1.inventory.customers"]}}}
+    },
+    {
+      "source": "captured: GET /connectors?expand=status",
+      "request": {"method": "GET", "path": "/connectors?expand=status"},
+      "response": {"status": 200, "body": {"dbz-mysql": {"status": {
+        "name": "dbz-mysql",
+        "connector": {"state": "RUNNING", "worker_id": "192.168.16.4:8083"},
+        "tasks": [{"id": 0, "state": "RUNNING", "worker_id": "192.168.16.4:8083"}],
+        "type": "source"
+      }}}}
+    },
+    {
+      "source": "Kafka Connect REST reference: the plain list is a JSON array of names (not captured)",
+      "request": {"method": "GET", "path": "/connectors"},
+      "response": {"status": 200, "body": ["dbz-mysql"]}
+    }
+  ]
+}

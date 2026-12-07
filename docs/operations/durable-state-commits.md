@@ -91,6 +91,55 @@ Fix the server, not Conduit. There is no Conduit setting that bypasses this chec
 - `synchronous_commit=off`: set it to `on`, `local`, `remote_write` or `remote_apply`, and remove any
   `ALTER ROLE ... SET` or `ALTER DATABASE ... SET` override that the query above shows.
 
+## Slow state commits
+
+Durable commits put an fsync in front of every upstream acknowledgement, so a slow disk, a saturated
+volume or a slow Postgres now shows up as ack latency and, for a source that waits on its ack
+backlog, as lower throughput. `conduit_persister_commit_seconds` (a histogram, labelled by `store`:
+`badger`, `sqlite`, `postgres`, `inmemory` or `other`) times each state store transaction commit,
+failed commits included. It measures the commit only, not the wait for the next flush
+(`persister` delay threshold 1 s, or 10,000 positions).
+
+Alert on the 99th percentile staying above 1 s. As a Prometheus rule:
+
+```yaml
+groups:
+  - name: conduit-state-commits
+    rules:
+      - alert: ConduitStateCommitSlow
+        expr: |
+          histogram_quantile(0.99,
+            sum by (le, store) (rate(conduit_persister_commit_seconds_bucket[5m]))) > 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Conduit state store commits are slow (p99 above 1s, store {{ $labels.store }})"
+          runbook_url: "docs/operations/durable-state-commits.md#slow-state-commits"
+```
+
+The bucket upper bound is 10 s, so a p99 above 10 s reports as 10 s; treat it as at least that.
+
+### Diagnosis
+
+- Look at the same window for `conduit_source_ack_backlog` and `conduit_source_ack_wait_seconds`: a
+  growing backlog or non-zero waits confirm the commit is what holds the acks back (see
+  [source-ack-backlog.md](source-ack-backlog.md)).
+- Badger and SQLite: check the data directory's volume for saturated IO (`iostat -x 1`), a network
+  or FUSE mount, or another process sharing the disk. A commit on macOS issues `F_FULLFSYNC`, which
+  is slower than a Linux `fsync`.
+- Postgres: check the server's commit latency and WAL flush time (`pg_stat_wal`, `pg_stat_bgwriter`),
+  replication lag when `synchronous_commit` is `remote_write` or `remote_apply`, and connection pool
+  saturation.
+
+### Remediation
+
+Move the state store to faster local storage, or give the Postgres state store more IO. Do not turn
+durability off to clear the alert: `db.allowUnsyncedCommits` (badger and SQLite) trades the
+acknowledged-position guarantee for latency, with the risk described under _Remediation_ above, and
+Postgres has no such setting. A p99 that is slow only at start-up or after a burst of pipelines
+starting is a flush of many connectors at once, not a disk fault; check whether it recovers.
+
 ## Storage that does not flush when asked
 
 Conduit cannot detect a disk, hypervisor or filesystem that acknowledges a flush it has not done

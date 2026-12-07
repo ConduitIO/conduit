@@ -288,6 +288,13 @@ func TestExtractCapabilities_KnownFalsePositives(t *testing.T) {
 		{"scan 1 denied object before a field noun", "rename the kafka topic and the user_id field to customer_id", []string{capRename}},
 		{"scan 1 mask beside a topic and an email field", "mask the topic name and the email field", []string{capMask}},
 		{"scan 1 denied object alone still suppresses", "rename the kafka topic to orders_v2", nil},
+		// The deny-list is for rename only. These are masking requests main
+		// extracts today; losing them is a fail-open exposure miss (#3585 review).
+		{"mask 1 table contents", "mask the table contents", []string{capMask}},
+		{"mask 2 table rows", "mask table rows", []string{capMask}},
+		{"mask 3 redact the stream", "redact the stream", []string{capMask}},
+		{"mask 4 redact the topic", "redact the topic", []string{capMask}},
+		{"mask 5 mask the topic", "mask the topic", []string{capMask}},
 		{"scan 2 codec in a later clause", "convert the age field to an integer, then write the records as json", []string{capConvert, capJSONEncode}},
 		{"scan 2 codec far from the noun", "convert the age field to an integer and write every record as json", []string{capConvert, capJSONEncode}},
 		{"scan 3 sensitive field near keep and mask", "remove the ssn and keep the id field", []string{capMask}},

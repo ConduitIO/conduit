@@ -104,7 +104,7 @@ func TestConsume_EventToFileToPipeline(t *testing.T) {
 		PlanFn: func(_ context.Context, desired config.Pipeline) (provisioning.Diff, error) {
 			return nonEmptyDiff(desired.ID), nil
 		},
-		ApplyFn: func(_ context.Context, desired config.Pipeline, hash string, _ bool) (provisioning.Diff, error) {
+		ApplyFn: func(_ context.Context, desired config.Pipeline, hash string, _ bool, _ ...provisioning.ApplyOption) (provisioning.Diff, error) {
 			applied <- desired
 			return provisioning.Diff{PipelineID: desired.ID, Hash: hash}, nil
 		},
@@ -220,7 +220,7 @@ func TestWatcher_Run_RealFsnotify(t *testing.T) {
 		PlanFn: func(_ context.Context, desired config.Pipeline) (provisioning.Diff, error) {
 			return nonEmptyDiff(desired.ID), nil
 		},
-		ApplyFn: func(_ context.Context, desired config.Pipeline, hash string, _ bool) (provisioning.Diff, error) {
+		ApplyFn: func(_ context.Context, desired config.Pipeline, hash string, _ bool, _ ...provisioning.ApplyOption) (provisioning.Diff, error) {
 			applied <- desired
 			return provisioning.Diff{PipelineID: desired.ID, Hash: hash}, nil
 		},

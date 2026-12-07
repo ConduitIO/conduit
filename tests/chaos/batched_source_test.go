@@ -910,7 +910,9 @@ func TestSIGKILL_BatchedSource_NSource(t *testing.T) {
 // on throughput.
 func TestSIGTERM_BatchedSource_GracefulDrain(t *testing.T) {
 	conduitBin, _ := buildStandaloneBinaries(t)
-	const total = 5000
+	// More than arch-v2 writes ahead of a blocked destination (12000 records
+	// unbatched), so a stop still lands with records unread.
+	const total = 30000
 	for _, eng := range batchedEngines {
 		t.Run(eng.name, func(t *testing.T) {
 			dir := batchedDir(t, batchedOpts{lines: total, fifo: true})

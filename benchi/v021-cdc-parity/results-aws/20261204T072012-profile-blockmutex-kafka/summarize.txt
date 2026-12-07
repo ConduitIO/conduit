@@ -1,0 +1,19 @@
+| arm | n | median rate/s | min-max rate/s | spread (max-min)/median | median lag start -> end (events) | WAL MB/s | walsender CPU% | admissibility |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| conduit-kafka | 1 | 151,632 | 151,632 - 151,632 | 0.0% | 717,096 -> 2,131,077 | 34.3 | 40 | UNQUALIFIED |
+
+## Liveness
+
+All arms delivered rows in every measured round, and the loader met its target in all 1 round(s) it reported on. See ../README.md, "The ceiling rule", for what this check is and is not.
+
+## Admissibility
+
+**UNQUALIFIED: no `loader-ceiling` arm in these directories.** The loader's own
+ceiling was not measured in this session, so no arm's number is known to be its
+own capacity rather than the harness's. Run the ceiling arm on the same box, in
+the same session, with the same LOADER_WRITERS (see ../README.md, "The ceiling
+rule") before publishing any of these rates.
+
+| pair | median ratio (conduit / connect) | per-round ratios |
+| --- | --- | --- |
+

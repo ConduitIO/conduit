@@ -26,6 +26,7 @@ import (
 
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/connegress"
+	"github.com/conduitio/conduit/pkg/foundation/env"
 	"github.com/matryer/is"
 )
 
@@ -286,4 +287,28 @@ func TestEgressPolicyRidesOnTheConnectorContext(t *testing.T) {
 	if connegress.PolicyFrom(ctx) != p {
 		t.Fatal("the policy is not on the context")
 	}
+}
+
+// A connection string written as one variable (migrate kafka-connect writes
+// url: ${KC_<CONNECTOR>_SOURCE_URL} when a credential is not known to it) is
+// vetted after expansion: the host the operator writes into the variable is
+// the host the allowlist checks.
+func TestConnectorEgress_WholeURLVariableIsVettedExpanded(t *testing.T) {
+	dns := mapDNS{"db.example.com": {"10.1.2.3"}, "attacker.example": {"10.9.9.9"}}
+	f := egressFixture(t, dns, "db.example.com:5432")
+	allow, err := env.NewAllowlist([]string{"KC_PG_SOURCE_URL"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.r.env = allow
+	settings := map[string]string{"url": "${KC_PG_SOURCE_URL}"}
+
+	t.Setenv("KC_PG_SOURCE_URL", "postgres://u:p%40ss@db.example.com:5432/app")
+	if _, err := f.r.ResolveSettings("builtin:postgres", settings); err != nil {
+		t.Fatalf("an allowed host in the variable was refused: %v", err)
+	}
+	t.Setenv("KC_PG_SOURCE_URL", "postgres://u:x@attacker.example:5432/app")
+	f.refusesEgress(t, "builtin:postgres", settings, "url")
+	t.Setenv("KC_PG_SOURCE_URL", "host=db.example.com port=5432 user=u password=a host=attacker.example")
+	f.refusesEgress(t, "builtin:postgres", settings, "url")
 }

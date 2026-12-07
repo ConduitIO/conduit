@@ -16,33 +16,70 @@ package version
 
 import (
 	"bytes"
-	"context"
 	"fmt"
 	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/conduitio/conduit/cmd/conduit/cecdysis"
+	"github.com/conduitio/conduit/cmd/conduit/internal/testutils"
+	"github.com/conduitio/conduit/pkg/conduit"
 	"github.com/conduitio/ecdysis"
+	json "github.com/goccy/go-json"
 	"github.com/matryer/is"
 )
+
+// runVersion runs `conduit version` with args, built with the decorator
+// cmd/conduit/cli.Run wires for cecdysis.CommandWithResult.
+func runVersion(t *testing.T, args ...string) (string, error) {
+	t.Helper()
+	var out bytes.Buffer
+	e := ecdysis.New(ecdysis.WithDecorators(cecdysis.CommandWithResultDecorator{}))
+	cmd := e.MustBuildCobraCommand(&VersionCommand{})
+	cmd.SetArgs(args)
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	err := cmd.Execute()
+	return out.String(), err
+}
 
 func TestVersionCommandExecute(t *testing.T) {
 	is := is.New(t)
 
-	buf := new(bytes.Buffer)
-
-	out := &ecdysis.DefaultOutput{}
-	out.Output(buf, nil)
-
-	cmd := &VersionCommand{}
-	cmd.Output(out)
-
-	expectedOutput := fmt.Sprintf("(devel) %s/%s", runtime.GOOS, runtime.GOARCH)
-
-	err := cmd.Execute(context.Background())
+	out, err := runVersion(t)
 	is.NoErr(err)
 
-	actualOutput := strings.TrimSpace(buf.String())
+	// Unchanged from before --json: "<version> <os>/<arch>" and a newline.
+	is.Equal(out, fmt.Sprintf("(devel) %s/%s\n", runtime.GOOS, runtime.GOARCH))
+}
 
-	is.Equal(actualOutput, expectedOutput)
+// TestVersionCommandJSON: `conduit version --json` is accepted (before this it
+// failed with "unknown flag: --json") and emits the shared envelope.
+func TestVersionCommandJSON(t *testing.T) {
+	is := is.New(t)
+
+	out, err := runVersion(t, "--json")
+	is.NoErr(err)
+	is.NoErr(testutils.ValidateEnvelope([]byte(out)))
+
+	var got struct {
+		Command string `json:"command"`
+		OK      bool   `json:"ok"`
+		Result  struct {
+			Version string `json:"version"`
+			OS      string `json:"os"`
+			Arch    string `json:"arch"`
+		} `json:"result"`
+	}
+	is.NoErr(json.Unmarshal([]byte(out), &got))
+	is.Equal(got.Command, "version")
+	is.True(got.OK)
+	is.Equal(got.Result.Version, conduit.Version(false))
+	is.Equal(got.Result.OS, runtime.GOOS)
+	is.Equal(got.Result.Arch, runtime.GOARCH)
+
+	// The text output is the JSON's three fields joined, so they cannot drift.
+	text, err := runVersion(t)
+	is.NoErr(err)
+	is.Equal(strings.TrimSpace(text), fmt.Sprintf("%s %s/%s", got.Result.Version, got.Result.OS, got.Result.Arch))
 }

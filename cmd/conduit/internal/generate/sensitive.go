@@ -15,15 +15,10 @@
 package generate
 
 import (
-	"context"
 	"regexp"
 	"slices"
 	"strings"
 	"unicode"
-
-	"github.com/conduitio/conduit/pkg/foundation/log"
-	"github.com/conduitio/conduit/pkg/provisioning/config"
-	yamlparser "github.com/conduitio/conduit/pkg/provisioning/config/yaml"
 )
 
 // Sensitive-data floor (drift section G4 of the generate design doc).
@@ -63,6 +58,14 @@ import (
 // opt-in. That is the intended trade. A false positive costs the user one
 // flag or one retry; a miss ships the value the user named.
 
+// Coverage is decided per record path, in processor order, by the walk in
+// sensitive_chain.go; the targets beyond this table (identifiers and "<name>
+// field" phrases the request wrote) come from sensitive_targets.go; and a
+// protective verb that names no target at all is refused as
+// generate.sensitive_intent_unsupported (the blanket, sensitive_blanket.go).
+// The description above is the per-path rule; the chain file adds ordering,
+// per-destination and per-source scope, and exposure.
+
 // Canonical sensitive nouns. mentionedSensitiveNouns returns these, the
 // --json intent block reports them, and the field match compares them.
 const (
@@ -89,6 +92,17 @@ const (
 	nounPrivateKey     = "privatekey"
 	nounSecurityAnswer = "securityanswer"
 	nounIP             = "ip"
+	nounName           = "name"
+	nounSalary         = "salary"
+	nounGender         = "gender"
+	nounRace           = "race"
+	nounReligion       = "religion"
+	nounNationality    = "nationality"
+	nounOrientation    = "orientation"
+	nounMarital        = "marital"
+	nounZip            = "zip"
+	nounGeo            = "geolocation"
+	nounSession        = "session"
 )
 
 // sensitivePhrase is a run of words (singular, lowercase) that names noun.
@@ -105,18 +119,18 @@ var sensitiveNounTable = []struct {
 	noun    string
 	phrases string // comma-separated
 }{
-	{nounSSN, "ssn, ss number, ss no, social security, social sec, soc sec"},
-	{nounEmail, "email, e mail, email address, emailaddress"},
-	{nounPassword, "password, passwd, pwd, passcode, passphrase, pin code, pin number, otp, one time password"},
-	{nounPhone, "phone, telephone, tel, tel number, tel no, contact number, mobile number, mobile phone, cell number, cell phone, cellphone"},
-	{nounCard, "credit card, debit card, card number, card no, creditcard, cardnumber, cc, ccn, cvv, cvv2, cvc, cvc2, security code"},
-	{nounDOB, "dob, date of birth, birth date, birthdate, birthday"},
-	{nounAddress, "address"},
+	{nounSSN, "ssn, ss number, ss no, social security, social sec, soc sec, seguro social, sozialversicherungsnummer, securite sociale"},
+	{nounEmail, "email, e mail, email address, emailaddress, mail address, mailaddress, mail addr, mailaddr, user mail, usermail, customer mail, client mail, correo, correo electronico, courriel, user email, customer email"},
+	{nounPassword, "password, passwd, pwd, passcode, passphrase, pin code, pin number, otp, one time password, contrasena, passwort, kennwort, mot de passe"},
+	{nounPhone, "phone, telephone, tel, tel number, tel no, contact number, mobile number, mobile phone, cell number, cell phone, cellphone, msisdn, imsi, imei, telefono, telefonnummer, numero de telephone"},
+	{nounCard, "credit card, debit card, card number, card no, creditcard, cardnumber, card, cc, ccn, cvv, cvv2, cvc, cvc2, security code, tarjeta, kreditkarte, kreditkartennummer, carte bancaire"},
+	{nounDOB, "dob, date of birth, birth date, birthdate, birthday, fecha de nacimiento, geburtsdatum"},
+	{nounAddress, "address, direccion, adresse, anschrift, street address, home address, billing address, shipping address"},
 	{nounIBAN, "iban"},
-	{nounAccount, "account number, account no, accountnumber, bank account"},
+	{nounAccount, "account number, account no, accountnumber, bank account, bank detail, bank info, bank information, banking detail"},
 	// "token" alone is ordinary ("token counts", "token bucket"): see bareToken.
 	{nounToken, "access token, auth token, authentication token, bearer token, refresh token, api token, session token, id token, oauth token, token secret, jwt, auth header, authorization header"},
-	{nounAPIKey, "api key, apikey, access key, accesskey"},
+	{nounAPIKey, "api key, apikey, access key, accesskey, aws key, aws access key, aws access key id, access key id, accesskeyid, aws secret, aws secret key, secret access key, secretaccesskey, aws credential"},
 	{nounSecret, "secret, client secret, clientsecret"},
 	{nounCredential, "credential"},
 	{nounPassport, "passport"},
@@ -132,7 +146,18 @@ var sensitiveNounTable = []struct {
 	{nounBiometric, "biometric, fingerprint data, fingerprint template, fingerprint scan, fingerprint image, fingerprint record, fingerprint info, faceprint"},
 	{nounPrivateKey, "private key, privatekey"},
 	{nounSecurityAnswer, "security answer, security question, securityanswer"},
-	{nounIP, "ip address, ipaddress, ip addr"},
+	{nounIP, "ip address, ipaddress, ip addr, ipaddr, client ip, user ip, source ip, remote ip, visitor ip, customer ip, ipv4, ipv6, ip v4, ip v6"},
+	{nounName, "full name, fullname, first name, firstname, last name, lastname, given name, family name, surname, maiden name, legal name, customer name, client name, patient name, person name, employee name, user name, username, nombre completo, nom complet"},
+	{nounSalary, "salary, salarie, compensation, wage, income, payroll, salario, gehalt, salaire"},
+	{nounGender, "gender, sex, genero, geschlecht"},
+	{nounRace, "race, ethnicity, ethnic origin, racial origin"},
+	{nounReligion, "religion, religious belief, religion belief, religiose"},
+	{nounNationality, "nationality, citizenship"},
+	{nounOrientation, "sexual orientation, political opinion, political belief, trade union membership"},
+	{nounMarital, "marital status, marriage status"},
+	{nounZip, "zip, zipcode, zip code, postal code, postcode, postalcode, plz, postleitzahl, codigo postal"},
+	{nounGeo, "geolocation, geo location, geoloc, latitude, longitude, gps, gps coordinate, lat long, lat lng"},
+	{nounSession, "session id, sessionid, session identifier, auth cookie, session cookie, cookie"},
 	{nounPII, "pii, personal data, personal information, personal info, personal detail, personally identifiable, pci, pci data, cardholder data, cardholder information, cardholder, sensitive information, sensitive info, confidential information, confidential info, sensitive data, sensitive field, sensitive column, confidential data, confidential field, confidential column"},
 }
 
@@ -186,7 +211,23 @@ const wordBreak = "|"
 // mentionedSensitiveNouns returns the canonical sensitive nouns text mentions, in
 // order of first appearance, or nil. It is the floor's only question about a
 // request: verbs, negation and sentence structure are deliberately not read.
-func mentionedSensitiveNouns(text string) []string { return nounsIn(text, false) }
+func mentionedSensitiveNouns(text string) []string {
+	out := nounsIn(text, false)
+	out = appendUnique(out, requestFieldTargets(text)...)
+	// A protective verb that governs nothing the floor can name ("redact
+	// everything else") leaves part of the request unverifiable: the generic
+	// category, which no processor can be shown to cover.
+	if len(unmappedProtectiveTerms(text)) > 0 {
+		out = appendUnique(out, nounPII)
+	}
+	return out
+}
+
+// hasConcreteTarget reports whether nouns holds a target a processor could be
+// checked against, that is anything but the generic category.
+func hasConcreteTarget(nouns []string) bool {
+	return slices.ContainsFunc(nouns, func(n string) bool { return n != nounPII })
+}
 
 // nounsIn is mentionedSensitiveNouns. fieldName is true when text is a field
 // name rather than a request, where a bare "token" is the token field.
@@ -222,8 +263,13 @@ func nounsIn(text string, fieldName bool) []string {
 			}
 		}
 	}
-	if bareToken(words, fieldName) {
+	if bareWord(words, nounToken, tokenOrdinaryFollowers, fieldName) {
 		add(nounToken)
+	}
+	// Ambiguous bare words, sensitive beside a field head or a removal verb:
+	// "drop the mobile field" counts, "mobile app events" does not.
+	for _, n := range bareAmbiguousNouns(words, fieldName) {
+		add(n)
 	}
 	for i := range words {
 		for _, p := range sensitivePhrases {
@@ -231,6 +277,13 @@ func nounsIn(text string, fieldName bool) []string {
 				add(p.noun)
 			}
 		}
+	}
+	// Regimes and generic wording name no field at all (GDPR, HIPAA, CCPA,
+	// "personal", "sensitive", "confidential"): the generic category, which
+	// nothing can be shown to cover. Beside a named noun they are description
+	// ("the ssn is sensitive"), so the noun alone is checked.
+	if len(out) == 0 && slices.ContainsFunc(words, func(w string) bool { return genericBareWords[w] }) {
+		add(nounPII)
 	}
 	// Structural generic category: a qualifier within genericWindow words
 	// before a head ("private data", "contact details", "identifying
@@ -241,7 +294,7 @@ func nounsIn(text string, fieldName bool) []string {
 	}
 	// A class-level verb with no field named ("anonymize the records")
 	// protects an unnamed set of fields: the generic category.
-	if len(out) == 0 && standaloneCue(promptWordsWithBreaks(text), classLevelVerbs) {
+	if len(out) == 0 && (standaloneCue(promptWordsWithBreaks(text), classLevelVerbs) || classLevelWord(words)) {
 		add(nounPII)
 	}
 	return out
@@ -272,15 +325,56 @@ var tokenOrdinaryFollowers = wordSet("count usage bucket limit rate metric budge
 // tokenFieldHeads follow "token" when it names the field.
 var tokenFieldHeads = wordSet("field column value string attribute")
 
-// bareToken reports whether words hold a bare "token" that is the sensitive
-// field: a field name, "token field/column/...", or a removal or mask verb in
-// the same clause. A token followed by an ordinary follower never is.
-func bareToken(words []string, fieldName bool) bool {
+// bareAmbiguousNouns returns the nouns of the ambiguous bare words ("mobile",
+// "mail") that words use as a field.
+func bareAmbiguousNouns(words []string, fieldName bool) []string {
+	var out []string
+	if bareWord(words, "mobile", mobileOrdinaryFollowers, fieldName) {
+		out = append(out, nounPhone)
+	}
+	if bareWord(words, "mail", mailOrdinaryFollowers, fieldName) {
+		out = append(out, nounEmail)
+	}
+	return out
+}
+
+// mobileOrdinaryFollowers and mailOrdinaryFollowers make a bare "mobile" or
+// "mail" ordinary ("mobile app events", "mail server").
+var (
+	mobileOrdinaryFollowers = wordSet("app application device platform sdk web browser user agent os version traffic event client push notification network carrier game site website first banking wallet")
+	mailOrdinaryFollowers   = wordSet("server queue service relay merge order box gun chimp client")
+)
+
+// genericBareWords are regimes and generic qualifiers that name no field.
+var genericBareWords = wordSet("gdpr hipaa ccpa glba ferpa coppa personal personally sensitive confidential")
+
+// classLevelWord reports a class-level protective word that carries no field:
+// tokenize, de-identify, pseudonymize (also in their other spellings), which
+// protect an unnamed set of fields like anonymize does.
+func classLevelWord(words []string) bool {
 	for i, w := range words {
-		if w != nounToken {
+		switch {
+		case strings.HasPrefix(w, "tokeniz"), strings.HasPrefix(w, "tokenis"),
+			strings.HasPrefix(w, "deidentif"), strings.HasPrefix(w, "pseudonymi"),
+			strings.HasPrefix(w, "anonymi"), strings.HasPrefix(w, "anonimiz"):
+			return true
+		case strings.HasPrefix(w, "identif") && i > 0 && words[i-1] == "de":
+			return true
+		}
+	}
+	return false
+}
+
+// bareWord reports whether words hold a bare word that is the sensitive
+// field: a field name, the word followed by a field head ("token field"), or
+// a removal or mask verb in the same clause. A word followed by one of
+// ordinary is never sensitive.
+func bareWord(words []string, word string, ordinary map[string]bool, fieldName bool) bool {
+	for i, w := range words {
+		if w != word {
 			continue
 		}
-		if i+1 < len(words) && tokenOrdinaryFollowers[words[i+1]] {
+		if i+1 < len(words) && ordinary[words[i+1]] {
 			continue
 		}
 		if fieldName || (i+1 < len(words) && tokenFieldHeads[words[i+1]]) {
@@ -391,6 +485,7 @@ var dottedAcronym = regexp.MustCompile(`(?i)\b(?:[a-z][.\-]){2,}[a-z]\b`)
 // "customerEmail" and "CustomerSSN" yield their parts; hyphens, spaces and
 // apostrophes separate words, and any other punctuation is a wordBreak.
 func sensitiveWords(text string) []string {
+	text = foldAccents(text)
 	text = ssHash.ReplaceAllString(text, "ssn")
 	text = strings.ReplaceAll(text, "#", " number ")
 	text = dottedAcronym.ReplaceAllStringFunc(text, func(m string) string {
@@ -455,11 +550,16 @@ func splitIdentifier(raw []rune) []string {
 	return parts
 }
 
+// noSingular are words ending in "s" that are not plurals.
+var noSingular = wordSet("aws gps sms ios dns cas ms")
+
 // singular strips a plural: "ssns", "emails", "addresses", "credentials".
 func singular(w string) string {
 	switch {
 	case w == "diagnoses": // not the verb "diagnose"
 		return "diagnosi"
+	case noSingular[w]: // acronyms ending in s ("aws", "gps"), not plurals
+		return w
 	case strings.HasSuffix(w, "sses"):
 		return w[:len(w)-2]
 	case strings.HasSuffix(w, "us"): // "minus", "status": not plurals
@@ -484,56 +584,6 @@ const (
 // for both sides: masking only .After leaves .Before exposed.
 var noBeforeSources = map[string]bool{connGenerator: true, connFile: true, "s3": true}
 
-// uncoveredSensitiveNouns returns the nouns no processor in candidate covers
-// (condition (a) of the floor), in the order given. A candidate that does not
-// parse covers nothing. Every pipeline in the candidate must cover a noun, so
-// a second pipeline cannot leak what the first protects.
-//
-// prompt supplies the compound identifiers the request wrote out
-// ("user_password", "customerEmail"): a field whose whole name is one of them
-// is the field the request named.
-func uncoveredSensitiveNouns(ctx context.Context, prompt string, nouns []string, candidate string) []string {
-	pipelines, _ := yamlparser.NewParser(log.Nop()).Parse(ctx, strings.NewReader(candidate))
-	if len(pipelines) == 0 {
-		return slices.Clone(nouns)
-	}
-	idents := promptIdentifiers(prompt)
-	var missing []string
-	for _, p := range pipelines {
-		after, before := coveredNouns(allProcessors(p), idents)
-		needBefore := sourceEmitsBefore(p)
-		for _, n := range nouns {
-			covered := nounCovered(n, after) && (!needBefore || nounCovered(n, before))
-			if !covered && !slices.Contains(missing, n) {
-				missing = append(missing, n)
-			}
-		}
-	}
-	return slices.DeleteFunc(slices.Clone(nouns), func(n string) bool { return !slices.Contains(missing, n) })
-}
-
-// sourceEmitsBefore reports whether any source of p may emit a .Payload.Before
-// image: every source not in noBeforeSources.
-func sourceEmitsBefore(p config.Pipeline) bool {
-	for _, c := range p.Connectors {
-		if c.Type == config.TypeSource && !noBeforeSources[builtinProcessorName(c.Plugin)] {
-			return true
-		}
-	}
-	return false
-}
-
-// nounCovered reports whether n is among covered. The generic category pii
-// ("sensitive information", "PCI data", "personal info") names no field, so no
-// processor can be shown to cover it: it is never covered, and only
-// --allow-sensitive-passthrough waives it.
-func nounCovered(n string, covered []string) bool {
-	if n == nounPII {
-		return false
-	}
-	return slices.Contains(covered, n) || slices.Contains(covered, wholeContainer)
-}
-
 // wholeContainer stands in a covered set for a field.exclude of the whole
 // .Payload.After (or .Before) image, which removes every field on that side.
 const wholeContainer = "*"
@@ -557,42 +607,6 @@ func identKey(s string) string {
 	return strings.ReplaceAll(strings.ToLower(s), "_", "")
 }
 
-// coveredNouns returns the sensitive nouns covered on the After and Before
-// side by the unconditional masking processors in procs. Only maskingProcessors
-// count, only through their field setting; a processor with a condition
-// protects only the records it matches, so it covers nothing; and a field.set
-// counts only if masksWithValue proves its value masks. A covering path is
-// .Payload.After.<field> or .Payload.Before.<field> where the whole segment
-// is the noun (fieldCovers): .Metadata.ssn, .Key.ssn, ssn_verified and
-// .Payload.Before.ssn alone (for the After side) do not cover it.
-func coveredNouns(procs []config.Processor, idents map[string]bool) (after, before []string) {
-	for _, p := range procs {
-		name := builtinProcessorName(p.Plugin)
-		key, ok := maskingProcessors[name]
-		if !ok || strings.TrimSpace(p.Condition) != "" {
-			continue
-		}
-		// field.exclude always removes the field. field.set masks it only if
-		// the value does not carry the sensitive data back in.
-		if name == procFieldSet && !masksWithValue(p.Settings["value"]) {
-			continue
-		}
-		for _, f := range strings.Split(p.Settings[key], ",") {
-			sd, nouns, ok := fieldCovers(strings.TrimSpace(f), name == procFieldExclude, idents)
-			if !ok {
-				continue
-			}
-			if sd == sideAfter || sd < 0 {
-				after = appendUnique(after, nouns...)
-			}
-			if sd == sideBefore || sd < 0 {
-				before = appendUnique(before, nouns...)
-			}
-		}
-	}
-	return after, before
-}
-
 func appendUnique(dst []string, v ...string) []string {
 	for _, x := range v {
 		if !slices.Contains(dst, x) {
@@ -602,33 +616,11 @@ func appendUnique(dst []string, v ...string) []string {
 	return dst
 }
 
-// fieldCovers parses a configured field path. It returns the side (or -1 for
-// both, from an exclude of the whole .Payload) and the nouns the path covers.
-// ok is false for any path it does not recognize as a data field, which
-// covers nothing.
-func fieldCovers(field string, isExclude bool, idents map[string]bool) (sd side, nouns []string, ok bool) {
-	segs := strings.Split(strings.TrimPrefix(field, "."), ".")
-	if len(segs) < 1 || !strings.EqualFold(segs[0], "Payload") {
-		return 0, nil, false
-	}
-	if len(segs) == 1 {
-		return -1, []string{wholeContainer}, isExclude
-	}
-	switch {
-	case strings.EqualFold(segs[1], "After"):
-		sd = sideAfter
-	case strings.EqualFold(segs[1], "Before"):
-		sd = sideBefore
-	default:
-		return 0, nil, false
-	}
-	if len(segs) == 2 {
-		return sd, []string{wholeContainer}, isExclude
-	}
-	if len(segs) > 3 {
-		return 0, nil, false // a nested path covers a nested value, not the field
-	}
-	return sd, segmentNouns(segs[2], idents), true
+// exactFieldNouns are field names that are the sensitive value when they are
+// the whole name, whatever the ambiguity of the bare word in prose.
+var exactFieldNouns = map[string]string{
+	"pan": nounCard, "name": nounName, "mail": nounEmail, "mobile": nounPhone,
+	"ip": nounIP, "pin": nounPassword, "sin": nounNationalID, nounToken: nounToken,
 }
 
 // segmentNouns returns the nouns a single field name is, as a whole: its
@@ -636,7 +628,7 @@ func fieldCovers(field string, isExclude bool, idents map[string]bool) (sd side,
 // "date_of_birth", with an optional trailing "number"), or the name is a compound identifier the request itself
 // wrote ("user_password"). A name that only contains a noun ("ssn_verified",
 // "email_flag") is a different field and covers nothing.
-func segmentNouns(seg string, idents map[string]bool) []string {
+func segmentNouns(seg string, idents map[string]bool, wanted map[string]string) []string {
 	words := sensitiveWords(seg)
 	stripped := words
 	// A trailing "number" is the same field ("passport_number").
@@ -654,18 +646,16 @@ func segmentNouns(seg string, idents map[string]bool) []string {
 			out = appendUnique(out, n)
 		}
 	}
+	// A field the request named (field:<name>) is covered only by a segment
+	// of that exact name (customer_name, customerName).
+	if n, ok := wanted[identKey(seg)]; ok {
+		out = appendUnique(out, n)
+	}
 	// A field named exactly pin, sin or token is that value; the ambiguity
 	// of the bare words is a property of requests, not of field names.
 	if len(words) == 1 {
-		switch words[0] {
-		case "pan":
-			out = appendUnique(out, nounCard)
-		case "pin":
-			out = appendUnique(out, nounPassword)
-		case "sin":
-			out = appendUnique(out, nounNationalID)
-		case nounToken:
-			out = appendUnique(out, nounToken)
+		if n, ok := exactFieldNouns[words[0]]; ok {
+			out = appendUnique(out, n)
 		}
 	}
 	return out
@@ -739,13 +729,16 @@ func specificDataPath(ref string) bool {
 // Each is a name segmentNouns reads back as that noun, so the suggested
 // processor satisfies the floor (TestSuggestedFix_RoundTrips holds that).
 var nounField = map[string]string{
-	nounSSN: "ssn", nounEmail: "email", nounPassword: "password", nounPhone: "phone",
+	nounSSN: nounSSN, nounEmail: "email", nounPassword: "password", nounPhone: "phone",
 	nounCard: "card_number", nounDOB: "date_of_birth", nounAddress: "address", nounIBAN: "iban",
 	nounAccount: "account_number", nounToken: "access_token", nounAPIKey: "api_key", nounSecret: nounSecret,
 	nounCredential: "credential", nounPassport: "passport", nounLicense: "license_number",
 	nounNationalID: "national_id", nounRouting: "routing_number", nounTaxID: "tax_id",
 	nounHealth: "health_data", nounBiometric: "biometric", nounPrivateKey: "private_key",
 	nounSecurityAnswer: "security_answer", nounIP: "ip_address",
+	nounName: "full_name", nounSalary: "salary", nounGender: "gender", nounRace: "race",
+	nounReligion: "religion", nounNationality: "nationality", nounOrientation: "sexual_orientation",
+	nounMarital: "marital_status", nounZip: "zip_code", nounGeo: "geolocation", nounSession: "session_id",
 }
 
 // suggestedSensitiveFix is the error's Suggestion. It is one concrete form:
