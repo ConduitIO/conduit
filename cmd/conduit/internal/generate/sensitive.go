@@ -17,6 +17,7 @@ package generate
 import (
 	"context"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -388,33 +389,67 @@ var envRefRE = regexp.MustCompile(`^\$\{[A-Za-z_][A-Za-z0-9_]*\}$`)
 // the generator's format, burst and record count, so the generator can only
 // produce its default shape. A setting whose value contains a template
 // ("{{") is refused as well, because it evaluates against the record.
+// Connector setting keys that several roles share.
+const (
+	keyTLS            = "tls.enabled"
+	keyPrefix         = "prefix"
+	keyPath           = "path"
+	keyURL            = "url"
+	keyTable          = "table"
+	keySaslMechanism  = "saslMechanism"
+	keySaslPassword   = "saslPassword"
+	keyAWSBucket      = "aws.bucket"
+	keyServers        = "servers"
+	keySaslUsername   = "saslUsername"
+	keyAWSRegion      = "aws.region"
+	keyAWSSecretKey   = "aws.secretAccessKey"
+	keyAWSAccessKeyID = "aws.accessKeyId"
+)
+
 var connectorSettings = map[string]map[string]map[string]settingRule{
 	connFile: {
-		roleSource:      {"path": anyValue},
-		roleDestination: {"path": anyValue},
+		roleSource:      {keyPath: anyValue},
+		roleDestination: {keyPath: anyValue},
 	},
 	connGenerator: {
 		roleSource: {},
 	},
 	connKafka: {
-		roleSource: {"servers": anyValue, "topics": anyValue,
-			"saslMechanism": anyValue, "saslUsername": envRef, "saslPassword": envRef, "tls.enabled": anyValue},
-		roleDestination: {"servers": anyValue, "topic": anyValue,
-			"saslMechanism": anyValue, "saslUsername": envRef, "saslPassword": envRef, "tls.enabled": anyValue},
+		roleSource:      withRules(kafkaConnection, map[string]settingRule{"topics": anyValue}),
+		roleDestination: withRules(kafkaConnection, map[string]settingRule{"topic": anyValue}),
 	},
 	connLog: {
 		roleDestination: {},
 	},
 	connPostgres: {
-		roleSource:      {"url": anyValue, "tables": anyValue},
-		roleDestination: {"url": anyValue, "table": anyValue},
+		roleSource:      {keyURL: anyValue, "tables": anyValue},
+		roleDestination: {keyURL: anyValue, keyTable: anyValue},
 	},
 	connS3: {
-		roleSource: {"aws.bucket": anyValue, "aws.region": anyValue, "prefix": anyValue,
-			"aws.accessKeyId": envRef, "aws.secretAccessKey": envRef},
-		roleDestination: {"aws.bucket": anyValue, "aws.region": anyValue, "prefix": anyValue, "format": jsonOnly,
-			"aws.accessKeyId": envRef, "aws.secretAccessKey": envRef},
+		roleSource:      s3Location,
+		roleDestination: withRules(s3Location, map[string]settingRule{"format": jsonOnly}),
 	},
+}
+
+// kafkaConnection and s3Location are the connection and location settings the
+// kafka and s3 roles share.
+var (
+	kafkaConnection = map[string]settingRule{
+		keyServers: anyValue, keySaslMechanism: anyValue, keyTLS: anyValue,
+		keySaslUsername: envRef, keySaslPassword: envRef,
+	}
+	s3Location = map[string]settingRule{
+		keyAWSBucket: anyValue, keyAWSRegion: anyValue, keyPrefix: anyValue,
+		keyAWSAccessKeyID: envRef, keyAWSSecretKey: envRef,
+	}
+)
+
+// withRules returns a copy of base with extra added.
+func withRules(base, extra map[string]settingRule) map[string]settingRule {
+	out := make(map[string]settingRule, len(base)+len(extra))
+	maps.Copy(out, base)
+	maps.Copy(out, extra)
+	return out
 }
 
 // AllowedConnectorSettings returns the allowlist as sorted key names per

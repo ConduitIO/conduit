@@ -508,20 +508,20 @@ func TestUnverifiableProcessors_AnyDeadLetterQueueBlock(t *testing.T) {
 func TestAllowedConnectorSettings_AreTheMinimalSet(t *testing.T) {
 	is := is.New(t)
 	is.Equal(AllowedConnectorSettings(), map[string]map[string][]string{
-		"file":      {"source": {"path"}, "destination": {"path"}},
+		"file":      {"source": {keyPath}, "destination": {keyPath}},
 		"generator": {"source": {}},
 		"kafka": {
-			"source":      {"saslMechanism", "saslPassword", "saslUsername", "servers", "tls.enabled", "topics"},
-			"destination": {"saslMechanism", "saslPassword", "saslUsername", "servers", "tls.enabled", "topic"},
+			"source":      {keySaslMechanism, keySaslPassword, keySaslUsername, keyServers, keyTLS, "topics"},
+			"destination": {keySaslMechanism, keySaslPassword, keySaslUsername, keyServers, keyTLS, "topic"},
 		},
 		"log": {"destination": {}},
 		"postgres": {
-			"source":      {"tables", "url"},
-			"destination": {"table", "url"},
+			"source":      {"tables", keyURL},
+			"destination": {keyTable, keyURL},
 		},
 		"s3": {
-			"source":      {"aws.accessKeyId", "aws.bucket", "aws.region", "aws.secretAccessKey", "prefix"},
-			"destination": {"aws.accessKeyId", "aws.bucket", "aws.region", "aws.secretAccessKey", "format", "prefix"},
+			"source":      {keyAWSAccessKeyID, keyAWSBucket, keyAWSRegion, keyAWSSecretKey, keyPrefix},
+			"destination": {keyAWSAccessKeyID, keyAWSBucket, keyAWSRegion, keyAWSSecretKey, "format", keyPrefix},
 		},
 	})
 }
