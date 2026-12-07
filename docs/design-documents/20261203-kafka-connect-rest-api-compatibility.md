@@ -233,7 +233,7 @@ main API port.
 | `POST restart` | `Stop` then `Start` under one admission step; `onlyFailed` restarts only when status is `FAILED` | `includeTasks=false` restarts the same single unit; the 202 body is returned when either query flag is present. |
 | `PUT .../config` on an unknown name | **creates** the connector: same path as `POST`, `201` with a `Location` header (captured on the real worker) | Strimzi and the Terraform client create this way. A create here and a `POST` for the same name race; the deterministic pipeline ID makes the second a `409` or an update, never two pipelines. |
 | `PUT .../config` on an existing connector | `Update` of a stopped pipeline | If the pipeline is running the adapter stops it, updates, and starts it again only if it was running; `pipeline.ErrPipelineRunning` while a run is starting or in recovery becomes `409`, which Strimzi retries. |
-| `GET /connector-plugins` | the built-in connector specifications | Lists only classes `migrate` can translate, so that "listed" means "accepted". |
+| `GET /connector-plugins` | the built-in connector specifications | Lists only classes `migrate` has rules for. Listed does not mean a create is accepted: none is today (`TestCreate_NoRealClassIsAcceptedToday`). |
 | `GET /connectors/{n}/topics` | the topics the translated pipeline reads or writes | Derived from the translated config. |
 | `DELETE` | by `--api.kafka-connect.delete-mode`: `refuse` (default) or `soft` | Neither deletes the pipeline or its position; see below. |
 | `offsets` (GET, PATCH, DELETE) | not in the MVP | `501`, code `kc.rest.not_implemented`. Offset read and write are the offset-import design (`20261203-migrate-offset-import-mysql-and-other-outputs.md`). |
