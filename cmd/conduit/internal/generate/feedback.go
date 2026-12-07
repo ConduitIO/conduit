@@ -147,11 +147,24 @@ func FeedbackFromSemantic(res SemanticResult) RetryFeedback {
 		// First, so the cap never drops it: it is the item that matters most.
 		items = append(items, FeedbackItem{
 			Code:       CodeSensitiveIntentUnverified.String(),
-			ConfigPath: "/pipelines/0/processors",
+			ConfigPath: candidateProcessorsPath,
 			Suggestion: clip(res.SensitiveIssue),
 		})
 	}
+	// A missing capability is fed back as the specific processor to add. The
+	// text is this package's own (a fixed table), so it is not clipped, which
+	// would cut the processor name off.
+	for _, tag := range res.MissingCapabilities {
+		items = append(items, FeedbackItem{
+			Code:       "generate.semantic_mismatch",
+			ConfigPath: candidateProcessorsPath,
+			Suggestion: missingCapabilityHint(tag),
+		})
+	}
 	for _, i := range res.Issues {
+		if len(res.MissingCapabilities) > 0 && strings.HasPrefix(i, missingCapabilityIssuePrefix) {
+			continue // replaced by the specific hint above
+		}
 		items = append(items, FeedbackItem{Code: "generate.semantic_mismatch", Suggestion: clip(i)})
 	}
 	if len(items) > MaxFeedbackFindings {

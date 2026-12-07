@@ -19,6 +19,11 @@ import (
 	"google.golang.org/grpc/codes"
 )
 
+// candidateProcessorsPath is the JSON pointer, into a generated pipeline file,
+// of the pipeline's processors: the config path generate's findings point at
+// when a processor is missing.
+const candidateProcessorsPath = "/pipelines/0/processors"
+
 // Error codes owned by the generation loop, from the generate design doc's §8
 // taxonomy. They are a public contract — agents and scripts branch on the
 // reason string — so they are never reworded or renumbered without a
