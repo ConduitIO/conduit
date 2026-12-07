@@ -1,0 +1,32 @@
+schemaVersion: 1
+id: dbz-pg-selection-refused
+family: debezium-postgres
+description: >-
+  Table and schema selection a pipeline cannot reproduce, and a publication Debezium does not create
+  (publication.autocreate.mode=disabled streams the operator's own publication, which can carry a
+  column list or a row filter). Each is refused with kc.debezium_mode_refused: dropping any of them
+  would read tables, schemas, columns or rows the connector did not, so plain --accept-gaps, with or
+  without kc.resume_unavailable, leaves the pipeline stopped (#3686).
+provenance:
+  source: synthetic
+  ref: written for the selection keys of the Debezium-mode rules (#3686 review)
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {debezium: "3.7.0.Final", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  notes: [kc.resume_unavailable, kc.setting_required]
+  entries:
+    - {key: table.exclude.list, status: unsupported, blocking: true, code: kc.debezium_mode_refused}
+    - {key: schema.exclude.list, status: unsupported, blocking: true, code: kc.debezium_mode_refused}
+    - {key: schema.include.list, status: unsupported, blocking: true, code: kc.debezium_mode_refused}
+    - {key: signal.data.collection, status: unsupported, blocking: true, code: kc.debezium_mode_refused}
+    - {key: publication.autocreate.mode, status: unsupported, blocking: true, code: kc.debezium_mode_refused}
+covers:
+  - class: io.debezium.connector.postgresql.PostgresConnector
+    keys: [table.exclude.list, schema.exclude.list, schema.include.list, signal.data.collection, publication.autocreate.mode]
+emits:
+  - {plugin: builtin:postgres, role: source}
+  - {plugin: builtin:kafka, role: destination}
+run: {tier: offline}

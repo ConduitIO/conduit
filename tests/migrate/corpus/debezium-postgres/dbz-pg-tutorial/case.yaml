@@ -19,13 +19,14 @@ expect:
   # schema.include.list without a literal table list is U! (mapping table),
   # and tables is left unset (kc.setting_required), not widened to "*".
   exitCode: 2
-  # plugin.name absent means decoderbufs: non-blocking default note; the
-  # Debezium output mode is not wired, so every migration carries the
-  # blocking kc.output_shape_differs note.
-  notes: [kc.default_differs, kc.converter_unknown, kc.output_shape_differs, kc.setting_required]
+  # plugin.name absent means decoderbufs: a blocking default note, because the
+  # Debezium-compatible output is verified against pgoutput only. The pipeline is
+  # written in Debezium mode, so every migration carries the blocking
+  # kc.resume_unavailable note and the Debezium version variables.
+  notes: [kc.default_differs, kc.converter_unknown, kc.resume_unavailable, kc.setting_required]
   entries:
     - {key: schema.include.list, status: unsupported, blocking: true}
-    - {key: topic.prefix, status: unsupported, blocking: true, code: kc.target_capability_missing}
+    - {key: topic.prefix, status: translated}
     - {key: database.password, status: translated, secret: true}
     - {key: database.hostname, status: translated}
     - {key: tasks.max, status: translated}

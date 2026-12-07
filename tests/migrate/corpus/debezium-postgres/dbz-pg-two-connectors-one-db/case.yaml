@@ -1,0 +1,30 @@
+schemaVersion: 1
+id: dbz-pg-two-connectors-one-db
+family: debezium-postgres
+description: >-
+  Two Debezium Postgres connectors on one database, each with its own slot and
+  publication in Kafka Connect (as Debezium requires). Both pipelines get their own
+  logrepl.slotName and logrepl.publicationName derived from the connector name, never
+  Debezium's and never the connector's default, so the second to start does not read the
+  first one's slot and publication and lose or misroute its changes (invariant 3).
+provenance:
+  source: synthetic
+  ref: written for the slot and publication names of the Debezium-mode pipeline (#3683)
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {debezium: "3.7.0.Final", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/cdc-a.json, input/cdc-b.json]}
+expect:
+  exitCode: 2
+  notes: [kc.resume_unavailable, kc.setting_required]
+  entries:
+    - {key: slot.name, status: approximated}
+    - {key: publication.name, status: approximated}
+    - {key: topic.prefix, status: translated}
+covers:
+  - class: io.debezium.connector.postgresql.PostgresConnector
+    keys: [slot.name, publication.name, topic.prefix]
+emits:
+  - {plugin: builtin:postgres, role: source}
+  - {plugin: builtin:kafka, role: destination}
+run: {tier: offline}

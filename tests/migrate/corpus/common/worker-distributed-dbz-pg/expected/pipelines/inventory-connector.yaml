@@ -8,10 +8,31 @@ pipelines:
         type: source
         plugin: builtin:postgres
         settings:
+          cdcMode: logrepl
+          debezium.compat: ${KC_INVENTORY_CONNECTOR_DEBEZIUM_COMPAT}
+          debezium.enabled: "true"
+          debezium.topic.prefix: dbserver1
+          logrepl.publicationName: conduit_inventory_connector_6b621ad8
+          logrepl.slotName: conduit_inventory_connector_6b621ad8
+          sdk.schema.extract.key.enabled: "false"
+          sdk.schema.extract.payload.enabled: "false"
+          snapshotMode: never
           tables: ${KC_INVENTORY_CONNECTOR_SOURCE_TABLES}
           url: ${KC_INVENTORY_CONNECTOR_SOURCE_URL}
       - id: destination
         type: destination
         plugin: builtin:kafka
         settings:
+          acks: all
           servers: kafka.internal.example:9092
+        processors:
+          - id: debezium-encode
+            plugin: debezium.encode
+            settings:
+              debezium.compat: ${KC_INVENTORY_CONNECTOR_DEBEZIUM_COMPAT}
+              debezium.extended.headers.enabled: ${KC_INVENTORY_CONNECTOR_DEBEZIUM_EXTENDED_HEADERS}
+              key.converter: ${KC_INVENTORY_CONNECTOR_KEY_CONVERTER}
+              value.converter: ${KC_INVENTORY_CONNECTOR_VALUE_CONVERTER}
+    dead-letter-queue:
+      window-size: 1
+      window-nack-threshold: 0

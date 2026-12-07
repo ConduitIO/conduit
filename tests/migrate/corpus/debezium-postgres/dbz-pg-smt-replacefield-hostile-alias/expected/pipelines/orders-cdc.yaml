@@ -8,6 +8,8 @@ pipelines:
         type: source
         plugin: builtin:postgres
         settings:
+          logrepl.publicationName: conduit_orders_cdc_26919ef9
+          logrepl.slotName: conduit_orders_cdc_26919ef9
           tables: orders,customers
           url: ${KC_ORDERS_CDC_SOURCE_URL}
         processors:

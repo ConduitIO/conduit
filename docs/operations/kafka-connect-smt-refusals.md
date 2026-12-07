@@ -59,7 +59,7 @@ of the codes below on `transforms`, on each `transforms.<alias>.*` key and on ea
 | `kc.smt_unsupported` | A transform migrate does not translate exactly. | The pipeline runs without the chain. |
 | `kc.smt_class_unverified` | The connector class has no verified reference behaviour for transforms (Debezium MySQL), so every transform is refused, a `Filter` and a predicate too. | The pipeline runs without the chain. |
 | `kc.smt_converter_default` | The chain translates, but a key or value converter may write a column's schema default where Conduit writes NULL. | The chain is emitted, and you accept that its values differ. |
-| `kc.smt_debezium_output` | In Debezium-compatible output mode a transform that changes the key, the value or the topic would break the encoder, which works from the source's schema, or be ignored. | The pipeline runs without the chain. |
+| `kc.smt_debezium_output` | In Debezium-compatible output mode a transform that changes the key, the value or the topic would break the encoder, which works from the source's schema, or be ignored. | The pipeline runs without the chain. Today a Debezium Postgres connector with `transforms` is not written in Debezium mode (its pipeline is the OpenCDC one, with the blocking `kc.output_shape_differs` note), so no migration raises this refusal today; it stays for a class that writes Debezium mode and has transforms. |
 
 ## Diagnosis
 

@@ -1,0 +1,409 @@
+{
+  "reportVersion": 1,
+  "generator": {
+    "conduit": "<VERSION>",
+    "rules": [
+      {
+        "class": "(shared)",
+        "rulesVersion": 1,
+        "upstream": {
+          "name": "kafka",
+          "version": "4.2"
+        }
+      },
+      {
+        "class": "io.debezium.connector.postgresql.PostgresConnector",
+        "rulesVersion": 1,
+        "upstream": {
+          "name": "debezium",
+          "version": "3.7.0.Final"
+        }
+      }
+    ]
+  },
+  "summary": {
+    "connectors": 1,
+    "keys": 24,
+    "translated": 10,
+    "approximated": 0,
+    "unsupported": 14,
+    "blocking": 20
+  },
+  "connectors": [
+    {
+      "name": "shop-refused",
+      "class": "io.debezium.connector.postgresql.PostgresConnector",
+      "role": "source",
+      "pipeline": "pipelines/shop-refused.yaml",
+      "pipelineStatus": "stopped",
+      "target": {
+        "source": "builtin:postgres",
+        "destination": "builtin:kafka"
+      },
+      "entries": [
+        {
+          "key": "connector.class",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/connector.class"
+          },
+          "reason": "Selects the rule file and the Conduit plugins.",
+          "blocking": false
+        },
+        {
+          "key": "database.hostname",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/database.hostname"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/url"
+          },
+          "reason": "Becomes part of the source connection string.",
+          "blocking": false
+        },
+        {
+          "key": "database.port",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/database.port"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/url"
+          },
+          "reason": "Becomes part of the source connection string.",
+          "blocking": false
+        },
+        {
+          "key": "database.user",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/database.user"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/url"
+          },
+          "reason": "Becomes part of the source connection string.",
+          "blocking": false
+        },
+        {
+          "key": "database.password",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/database.password"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/url",
+            "env": "KC_SHOP_REFUSED_SOURCE_URL"
+          },
+          "reason": "Becomes part of the source connection string, which is then one variable the operator writes whole (see the connection-variable note). The value goes into the variable KC_SHOP_REFUSED_SOURCE_URL, which holds the whole url (see secrets.env.template).",
+          "blocking": false,
+          "secret": true
+        },
+        {
+          "key": "database.dbname",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/database.dbname"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/url"
+          },
+          "reason": "Becomes part of the source connection string.",
+          "blocking": false
+        },
+        {
+          "key": "plugin.name",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/plugin.name"
+          },
+          "code": "kc.debezium_mode_refused",
+          "reason": "The Debezium-compatible output is verified against Debezium reading pgoutput. decoderbufs delivers some values differently (unchanged TOAST columns, some types), so the bytes are not shown to match.",
+          "fix": "Set plugin.name=pgoutput on the Kafka Connect connector and compare its output first, or keep this connector on Kafka Connect.",
+          "blocking": true
+        },
+        {
+          "key": "table.include.list",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/table.include.list"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/tables"
+          },
+          "reason": "Every entry is in schema public: the source reads the tables by their bare names, which become opencdc.collection, and url sets search_path=public so that no same-name table of another schema is read in their place. Debezium matches case-insensitively and the source reads the lowercase table only, so a table whose name differs only in case (created with a quoted name) is not read. A connection pooler must pass search_path to the server: one that ignores it (PgBouncer ignore_startup_parameters) makes the server's search_path apply.",
+          "blocking": false
+        },
+        {
+          "key": "topic.prefix",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/topic.prefix"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/debezium.topic.prefix"
+          },
+          "reason": "Becomes debezium.topic.prefix on the source, the first part of every topic name, source.name and the schema names (Debezium-compatible output mode).",
+          "blocking": false
+        },
+        {
+          "key": "topic.delimiter",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/topic.delimiter"
+          },
+          "code": "kc.debezium_mode_refused",
+          "reason": "A delimiter other than \".\" is not verified against real Debezium output in this version.",
+          "fix": "Set topic.delimiter to \".\", or keep this connector on Kafka Connect.",
+          "blocking": true
+        },
+        {
+          "key": "skipped.operations",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/skipped.operations"
+          },
+          "code": "kc.debezium_mode_refused",
+          "reason": "Only skipped.operations=t is supported. The source does not write truncate events (and debezium.encode refuses them), and it cannot skip other operations.",
+          "fix": "Set skipped.operations=t, or keep this connector on Kafka Connect.",
+          "blocking": true
+        },
+        {
+          "key": "provide.transaction.metadata",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/provide.transaction.metadata"
+          },
+          "code": "kc.debezium_mode_refused",
+          "reason": "With provide.transaction.metadata=true Debezium writes BEGIN and END events to the <prefix>.transaction topic and fills each event's transaction block. The Debezium-compatible output fills the block but does not produce the transaction topic, so consumers of that topic would get nothing.",
+          "fix": "Keep this connector on Kafka Connect, or accept the missing transaction topic with --accept-gaps.",
+          "blocking": true
+        },
+        {
+          "key": "time.precision.mode",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/time.precision.mode"
+          },
+          "code": "kc.debezium_mode_refused",
+          "reason": "Only time.precision.mode=adaptive is supported by the Debezium-compatible output mode; another value would change what the events hold.",
+          "fix": "Set time.precision.mode=adaptive, or keep this connector on Kafka Connect.",
+          "blocking": true
+        },
+        {
+          "key": "decimal.handling.mode",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/decimal.handling.mode"
+          },
+          "code": "kc.debezium_mode_refused",
+          "reason": "Only decimal.handling.mode=precise is supported by the Debezium-compatible output mode; another value would change what the events hold.",
+          "fix": "Set decimal.handling.mode=precise, or keep this connector on Kafka Connect.",
+          "blocking": true
+        },
+        {
+          "key": "column.exclude.list",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/column.exclude.list"
+          },
+          "code": "kc.debezium_mode_refused",
+          "reason": "column.exclude.list would become debezium.column.exclude.list, which builtin:postgres does not have. Writing nothing would put every column in the events.",
+          "fix": "Keep this connector on Kafka Connect.",
+          "blocking": true
+        },
+        {
+          "key": "include.unknown.datatypes",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/include.unknown.datatypes"
+          },
+          "code": "kc.debezium_mode_refused",
+          "reason": "include.unknown.datatypes would become debezium.include.unknown.datatypes, which builtin:postgres does not have. In Debezium mode a column of a type the mode does not map stops the pipeline (debezium.unsupported_type); it is never left out of the event or written as bytes.",
+          "fix": "Keep this connector on Kafka Connect.",
+          "blocking": true
+        },
+        {
+          "key": "snapshot.mode",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/snapshot.mode"
+          },
+          "code": "kc.debezium_mode_refused",
+          "reason": "This snapshot mode has no Conduit equivalent (the Debezium-compatible output has no snapshot, so only initial, never and no_data can be written).",
+          "fix": "Use snapshot.mode=initial, never or no_data, or keep this connector on Kafka Connect.",
+          "blocking": true
+        },
+        {
+          "key": "producer.override.acks",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/producer.override.acks"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/1/settings/acks"
+          },
+          "blocking": false
+        },
+        {
+          "key": "key.converter",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/key.converter"
+          },
+          "code": "kc.debezium_mode_refused",
+          "reason": "debezium.encode can write the Confluent AvroConverter's bytes, but that needs a Confluent Schema Registry in Conduit's engine configuration (--schema-registry.type confluent and the registry's url and credentials), which migrate does not write.",
+          "fix": "Keep this connector on Kafka Connect, or write the pipeline's key.converter and the engine's registry settings by hand (see the Debezium-compatible output guide).",
+          "blocking": true
+        },
+        {
+          "key": "key.converter.schema.registry.url",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/key.converter.schema.registry.url"
+          },
+          "code": "kc.debezium_mode_refused",
+          "reason": "A converter setting that debezium.encode has no counterpart for; it could change the key bytes.",
+          "fix": "Remove the setting if the converter ignores it, or keep this connector on Kafka Connect.",
+          "blocking": true
+        },
+        {
+          "key": "value.converter",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/value.converter"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/1/processors/0/settings/value.converter"
+          },
+          "reason": "Becomes value.converter json on debezium.encode, which writes the JsonConverter's bytes for the Debezium value.",
+          "blocking": false
+        },
+        {
+          "key": "value.converter.decimal.format",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/value.converter.decimal.format"
+          },
+          "code": "kc.debezium_mode_refused",
+          "reason": "key.converter.decimal.format and value.converter.decimal.format differ (an unset one is BASE64); debezium.encode has one json.decimal.format for both, so one side would write decimals the other way.",
+          "fix": "Set the same decimal.format on the key and the value converter in the Kafka Connect config, or keep this connector on Kafka Connect.",
+          "blocking": true
+        },
+        {
+          "key": "value.converter.replace.null.with.default",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/value.converter.replace.null.with.default"
+          },
+          "code": "kc.debezium_mode_refused",
+          "reason": "With replace.null.with.default=false the converter writes NULL where the column has a default. debezium.encode always writes the default, as the converter does by default, so the bytes would differ for every NULL in a column with a default.",
+          "fix": "Set value.converter.replace.null.with.default=true (or remove it) and check that consumers accept the defaults, or keep this connector on Kafka Connect.",
+          "blocking": true
+        },
+        {
+          "key": "header.converter",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/header.converter"
+          },
+          "code": "kc.debezium_mode_refused",
+          "reason": "debezium.encode writes headers with SimpleHeaderConverter only; another header converter would write other bytes.",
+          "fix": "Keep this connector on Kafka Connect, or use the default header converter.",
+          "blocking": true
+        }
+      ],
+      "notes": [
+        {
+          "code": "kc.setting_required",
+          "reason": "Parts of the source's url are not known to migrate (database.password: a secret, a config-provider reference or a value the operator decides), and migrate never puts a variable into one part of a connection string: Conduit substitutes a variable without encoding it, so a value with '@', '/', '?', a space or a quote would change the host or another part. The whole url is the variable KC_SHOP_REFUSED_SOURCE_URL.",
+          "fix": "Set KC_SHOP_REFUSED_SOURCE_URL to the complete url, `host=postgres.internal.example port=5432 user=postgres password={database.password} dbname=shop search_path=public`, with the placeholders filled in; single-quote every value that has a space, a quote, a backslash or '=' in it and escape ' and \\ inside the quotes with a backslash, or the rest of the value is read as another parameter (host=...) (see secrets.env.template).",
+          "blocking": false,
+          "rule": "pg-url/connection-variable"
+        },
+        {
+          "code": "kc.delivery_semantics_differ",
+          "reason": "The producer acks are not all, and the Kafka destination refuses to write a Debezium message plan without acks=all (KAFKA_ACKS_REQUIRED): the messages of one change keep their order in a partition only with acks=all.",
+          "fix": "Set producer.override.acks=all (or acks=-1) in the Kafka Connect config, or keep this connector on Kafka Connect.",
+          "blocking": true,
+          "rule": "debezium-postgres/acks"
+        },
+        {
+          "code": "kc.setting_required",
+          "reason": "The Kafka Connect config does not say which Debezium version wrote the topics, and the Debezium output differs between versions (the source block of every event). The pipeline sets debezium.compat to ${KC_SHOP_REFUSED_DEBEZIUM_COMPAT} on the source and on debezium.encode instead of guessing.",
+          "fix": "Set KC_SHOP_REFUSED_DEBEZIUM_COMPAT to 2.6 for Debezium 2.6 up to 3.4, or 3.5 for Debezium 3.5 and later (see the Debezium-compatible output guide), in the environment (see secrets.env.template) and list it in --env.allow.",
+          "blocking": true,
+          "rule": "debezium-postgres/debezium.compat"
+        },
+        {
+          "code": "kc.setting_required",
+          "reason": "The config does not set extended.headers.enabled, whose default depends on the Debezium version (true from 3.3, false before), and the encoder writes the four __debezium.context.* headers only when it is true. The encoder sets debezium.extended.headers.enabled to ${KC_SHOP_REFUSED_DEBEZIUM_EXTENDED_HEADERS} instead of guessing.",
+          "fix": "Set KC_SHOP_REFUSED_DEBEZIUM_EXTENDED_HEADERS to true if the Debezium that wrote the topics is 3.3 or later, otherwise false, in the environment (see secrets.env.template) and list it in --env.allow.",
+          "blocking": true,
+          "rule": "debezium-postgres/debezium.extended.headers.enabled"
+        },
+        {
+          "code": "kc.publication_unverified",
+          "reason": "Debezium streams the publication dbz_publication, which may restrict columns (a column list) or rows (a row filter) since Postgres 15, and pgoutput applies that before Conduit sees a row. The pipeline gets its own publication over whole tables, which would not restrict them, so it could publish columns or rows Debezium never wrote. migrate reads no database, so it cannot tell.",
+          "fix": "Run the cutover, which reads the publication and refuses a column list or a row filter (migrate.kafka_connect.debezium_publication_restricted), or check pg_publication_tables (attnames, rowfilter) yourself and name this code with --accept-gap-code kc.publication_unverified.",
+          "blocking": true,
+          "rule": "debezium-postgres/notes/kc.publication_unverified"
+        },
+        {
+          "code": "kc.resume_unavailable",
+          "reason": "Debezium mode has no snapshot, and migrate does not write a pipeline that resumes from Debezium's committed offset, so the pipeline starts at the consistent point of its own new replication slot. Changes committed between the last event Debezium delivered and that point are in neither topic if Debezium is stopped before the pipeline has started.",
+          "fix": "Start the pipeline while the Kafka Connect connector still runs, wait until Debezium's committed offset has passed the new slot's consistent point, then stop the connector (the overlap handoff, docs/design-documents/20261204-debezium-postgres-cutover-overlap-handoff.md); changes committed in the overlap reach the topics twice. Or keep this connector on Kafka Connect.",
+          "blocking": true,
+          "rule": "debezium-postgres/notes/kc.resume_unavailable"
+        },
+        {
+          "code": "kc.setting_required",
+          "reason": "The builtin:kafka destination requires servers, and no key of the Kafka Connect config sets it; the pipeline references ${KC_SHOP_REFUSED_DESTINATION_SERVERS} instead.",
+          "fix": "Set KC_SHOP_REFUSED_DESTINATION_SERVERS in the environment (see secrets.env.template), or pass the worker file with --worker if it holds bootstrap.servers.",
+          "blocking": true,
+          "rule": "required/destination/servers"
+        },
+        {
+          "code": "kc.secret_plaintext",
+          "reason": "The input holds at least one secret as a literal value. Where migrate used the setting it wrote a variable reference instead (a dropped setting has no variable), but the input file itself contains the secret.",
+          "fix": "Fill the variables in secrets.env.template from your secret store, and replace the literal in the Kafka Connect config with a config-provider reference.",
+          "blocking": false,
+          "rule": "secrets"
+        },
+        {
+          "code": "kc.default_differs",
+          "reason": "Kafka Connect does not retry a failed operation by default (errors.retry.timeout=0). Conduit restarts a failed pipeline through pipeline recovery, so a transient failure that stopped the connector may not stop the pipeline.",
+          "blocking": false,
+          "rule": "shared/defaults/errors.retry.timeout"
+        }
+      ],
+      "transforms": []
+    }
+  ],
+  "acceptedGaps": []
+}

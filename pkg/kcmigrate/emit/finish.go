@@ -76,6 +76,8 @@ var finishers = map[string]Finisher{
 	FinishESSink:      esSink,
 	FinishJDBCSource:  jdbcSourcePipeline,
 
+	FinishDebeziumPostgres: debeziumPostgres,
+
 	FinishSinkConsumer: sinkConsumerDefaults,
 }
 

@@ -53,6 +53,7 @@ cutover-config-recheck-at-rerun
 cutover-connector-config-unchanged
 cutover-connector-name-one-segment
 cutover-connector-streaming
+cutover-debezium-publication-unrestricted
 cutover-failure-modes-after-stop
 cutover-failure-modes-at-pass
 cutover-failure-modes-at-prepare

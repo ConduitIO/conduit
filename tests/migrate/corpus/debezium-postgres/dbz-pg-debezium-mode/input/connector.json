@@ -1,0 +1,24 @@
+{
+  "name": "shop-cdc",
+  "config": {
+    "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+    "tasks.max": "1",
+    "database.hostname": "postgres.internal.example",
+    "database.port": "5432",
+    "database.user": "postgres",
+    "database.password": "PLACEHOLDER_SECRET_DB_PASSWORD",
+    "database.dbname": "shop",
+    "plugin.name": "pgoutput",
+    "slot.name": "shop_cdc",
+    "publication.name": "shop_cdc",
+    "publication.autocreate.mode": "filtered",
+    "table.include.list": "public.customers,public.orders",
+    "topic.prefix": "shop",
+    "key.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "key.converter.schemas.enable": "true",
+    "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "value.converter.schemas.enable": "true",
+    "errors.tolerance": "none",
+    "producer.override.acks": "all"
+  }
+}
