@@ -66,13 +66,31 @@ var kinds = map[string]Kind{
 	KindStopped:    pipelineStopped,
 	KindPGURL:      pgURLPart,
 
-	KindMySQLDSN:      mysqlDSNPart,
-	KindMySQLDatabase: mysqlDatabase,
-	KindMySQLTables:   mysqlTables,
-	KindMySQLTopic:    mysqlTopic,
-	KindPGTables:      pgTables,
-	KindBlockSinks:    blockSinks,
-	KindSMT:           func(*Plan, *rules.Decision) error { return nil },
+	KindMySQLDSN:       mysqlDSNPart,
+	KindMySQLDatabase:  mysqlDatabase,
+	KindMySQLTables:    mysqlTables,
+	KindMySQLTopic:     mysqlTopic,
+	KindPGTables:       pgTables,
+	KindJDBCURL:        jdbcURL,
+	KindJDBCCredential: jdbcCredential,
+	KindJDBCTables:     jdbcTables,
+	KindJDBCTopic:      jdbcTopic,
+	KindJDBCSetting:    jdbcSetting,
+	KindJDBCDialect:    jdbcDialectCheck,
+	KindJDBCScope:      jdbcScope,
+	KindBlockSinks:     blockSinks,
+
+	KindSinkURL:        sinkURL,
+	KindSinkLogin:      sinkLogin,
+	KindSinkDialect:    sinkDialectCheck,
+	KindSinkTable:      sinkTable,
+	KindSinkPKMode:     sinkPKMode,
+	KindSinkInsertMode: sinkInsertMode,
+	KindSMT:            func(*Plan, *rules.Decision) error { return nil },
+
+	KindESHost:     esHost,
+	KindESLogin:    esLogin,
+	KindDurationMS: durationMS,
 }
 
 // Kinds returns the registered kind names, sorted. A test checks that every
@@ -253,17 +271,37 @@ func claimedSettings(a rules.Action) []string {
 		return []string{settingSASLUsername, settingSASLPassword}
 	case KindPGURL:
 		return []string{"url"}
-	case KindPGTables, KindMySQLTables:
+	case KindPGTables, KindMySQLTables, KindJDBCTables:
 		return []string{settingTables}
+	case KindJDBCURL, KindJDBCCredential:
+		return []string{settingURL, settingDSN}
+	case KindJDBCTopic:
+		return []string{"topic"}
+	case KindJDBCSetting:
+		var names []string
+		for _, spec := range []string{a.Args["pg"], a.Args["mysql"]} {
+			for _, kv := range strings.Split(spec, ",") {
+				if name, _, _ := strings.Cut(kv, "="); name != "" {
+					names = append(names, name)
+				}
+			}
+		}
+		return names
 	case KindMySQLDSN, KindMySQLDatabase:
 		if a.Args["part"] == partTLS {
 			// A refused ssl.mode must not own the dsn: the finisher writes the
-			// dsn with the tls parameter as a variable instead.
+			// dsn as one variable the operator fills in with a tls parameter.
 			return nil
 		}
 		return []string{settingDSN}
 	case KindMySQLTopic:
 		return []string{"topic"}
+	case KindESHost:
+		return []string{"host"}
+	case KindESLogin:
+		return []string{a.Args["part"]}
+	case KindDurationMS:
+		return []string{a.Args["name"]}
 	}
 	return nil
 }
@@ -331,15 +369,16 @@ func setting(p *Plan, d *rules.Decision) error {
 	if name == "" {
 		return cerrors.Errorf("key %s: emit kind setting needs a name", d.KV.Key)
 	}
-	var value, env string
+	var value Value
+	var env string
 	if v, ok := d.Emit.Args["value"]; ok {
-		value = v // a mapped value from rule data, for example acks=-1 -> all
+		value = Literal(v) // a mapped value from rule data, for example acks=-1 -> all
 	} else {
-		value = d.KV.Value.Reveal() // the one place a raw value enters a pipeline
-		if d.Secret || kcmigrate.IsSecretKey(d.KV.Key) || rules.IsReference(value) {
+		raw := d.KV.Value.Reveal() // the one place a raw value enters a pipeline
+		if d.Secret || kcmigrate.IsSecretKey(d.KV.Key) || rules.IsReference(raw) {
 			value, env = p.secretRef(d)
 		} else {
-			value = strings.TrimSpace(value) // ConfigDef.parseType trims string values
+			value = Literal(strings.TrimSpace(raw)) // ConfigDef.parseType trims string values
 		}
 	}
 	return set(p, d, side, name, value, env)
@@ -347,7 +386,7 @@ func setting(p *Plan, d *rules.Decision) error {
 
 // set writes one setting for d and records the target, turning a conflict
 // into a blocking finding and a missing side into a non-blocking one.
-func set(p *Plan, d *rules.Decision, side, name, value, env string) error {
+func set(p *Plan, d *rules.Decision, side, name string, value Value, env string) error {
 	path, overriddenBy, err := p.Set(side, name, value, d.KV.Key)
 	if err == nil && overriddenBy != "" {
 		markOverridden(d, overriddenBy)
@@ -397,6 +436,12 @@ var envUnsafe = regexp.MustCompile(`[^A-Z0-9]+`)
 // and the variables agree.
 func IsLiteralSecret(d rules.Decision) bool {
 	raw := d.KV.Value.Reveal() // compared only
+	// Fail closed on secret detection: a password inside any value (a URL, a
+	// DSN, a host list) is a literal in the input file whether or not the value
+	// translates, and whatever the key is called. The same detector as lint.
+	if kcmigrate.HoldsLiteralSecret(raw) {
+		return true
+	}
 	if !d.Secret && !kcmigrate.IsSecretKey(d.KV.Key) || strings.TrimSpace(raw) == "" {
 		return false
 	}
@@ -406,7 +451,7 @@ func IsLiteralSecret(d rules.Decision) bool {
 // secretRef returns the ${VAR} that replaces d's value and records the
 // variable. ${env:NAME} keeps its variable; any other value, literal or
 // reference, gets KC_<CONNECTOR>_<KEY>.
-func (p *Plan) secretRef(d *rules.Decision) (ref, env string) {
+func (p *Plan) secretRef(d *rules.Decision) (ref Value, env string) {
 	raw := d.KV.Value.Reveal()
 	s := Secret{Connector: p.ID, Key: d.KV.Key, Origin: d.KV.Origin.String()}
 	if m := envReference.FindStringSubmatch(raw); m != nil {
@@ -427,7 +472,21 @@ func (p *Plan) secretRef(d *rules.Decision) (ref, env string) {
 		d.Entry.Reason = strings.TrimSpace(d.Entry.Reason + " The value was the config-provider reference " + s.Reference + "; populate " + s.Env + " from it.")
 	}
 	p.secrets = append(p.secrets, s)
-	return "${" + s.Env + "}", s.Env
+	return Ref(s.Env), s.Env
+}
+
+// checkESActions checks the arguments of the Elasticsearch sink's kinds. It is
+// its own function so CheckActions stays under the cyclomatic limit.
+func checkESActions(r rules.ActionRef) []error {
+	a := r.Action
+	var errs []error
+	if a.Kind == KindESLogin && a.Args["part"] != ESPartUsername && a.Args["part"] != ESPartPassword {
+		errs = append(errs, cerrors.Errorf("%s: key %s: es-login part %q is not username or password", r.File, r.Key, a.Args["part"]))
+	}
+	if a.Kind == KindDurationMS && (a.Args["name"] == "" || a.Args["side"] == "") {
+		errs = append(errs, cerrors.Errorf("%s: key %s: duration-ms needs a side and a name", r.File, r.Key))
+	}
+	return errs
 }
 
 // CheckActions returns an error naming every action that has no registered
@@ -458,6 +517,10 @@ func CheckActions(refs []rules.ActionRef) error {
 		if a.Kind == KindMySQLDSN && !isMySQLDSNPart(a.Args["part"]) {
 			errs = append(errs, cerrors.Errorf("%s: key %s: mysql-dsn part %q is not one of %v", r.File, r.Key, a.Args["part"], mysqlDSNParts))
 		}
+		errs = append(errs, checkESActions(r)...)
+		if a.Kind == KindJDBCCredential && a.Args["part"] != partUser && a.Args["part"] != partPassword {
+			errs = append(errs, cerrors.Errorf("%s: key %s: jdbc-credential part %q is not user or password", r.File, r.Key, a.Args["part"]))
+		}
 		if a.Kind == KindPGURL && !isPGURLPart(a.Args["part"]) {
 			errs = append(errs, cerrors.Errorf("%s: key %s: pg-url part %q is not one of %v", r.File, r.Key, a.Args["part"], pgURLParts))
 		}
@@ -474,7 +537,7 @@ func tlsFromProtocol(p *Plan, d *rules.Decision) error {
 	proto := strings.ToUpper(strings.TrimSpace(d.KV.Value.Reveal()))
 	switch proto {
 	case protocolSSL, protocolSASLSSL:
-		if err := set(p, d, d.Emit.Args["side"], "tls.enabled", "true", ""); err != nil {
+		if err := set(p, d, d.Emit.Args["side"], "tls.enabled", Literal("true"), ""); err != nil {
 			return err
 		}
 	case "SASL_PLAINTEXT":
@@ -485,7 +548,7 @@ func tlsFromProtocol(p *Plan, d *rules.Decision) error {
 		// Written explicitly, so a lower layer (a worker's
 		// producer.security.protocol=SSL) cannot turn TLS on under a
 		// connector's PLAINTEXT override.
-		if err := set(p, d, d.Emit.Args["side"], "tls.enabled", "false", ""); err != nil {
+		if err := set(p, d, d.Emit.Args["side"], "tls.enabled", Literal("false"), ""); err != nil {
 			return err
 		}
 	}
@@ -514,7 +577,7 @@ func saslJAAS(p *Plan, d *rules.Decision) error {
 	// A username and password are one login: a higher layer that set the
 	// username set the password too, and the entry is overridden as a
 	// whole, without a variable.
-	if err := set(p, d, side, "saslUsername", login.username, ""); err != nil || d.Entry.Code != "" || d.Entry.Target == nil {
+	if err := set(p, d, side, "saslUsername", Literal(login.username), ""); err != nil || d.Entry.Code != "" || d.Entry.Target == nil {
 		return err
 	}
 	ref, env := p.secretRef(d)
@@ -559,7 +622,7 @@ func listSetting(p *Plan, d *rules.Decision) error {
 			return nil
 		}
 	}
-	return set(p, d, d.Emit.Args["side"], d.Emit.Args["name"], strings.Join(parts, ","), "")
+	return set(p, d, d.Emit.Args["side"], d.Emit.Args["name"], Literal(strings.Join(parts, ",")), "")
 }
 
 var listSplit = regexp.MustCompile(`\s*,\s*`)
@@ -654,7 +717,7 @@ func pgTables(p *Plan, d *rules.Decision) error {
 			tables = append(tables, t)
 		}
 	}
-	if err := set(p, d, SideSource, settingTables, strings.Join(tables, ","), ""); err != nil {
+	if err := set(p, d, SideSource, settingTables, Literal(strings.Join(tables, ",")), ""); err != nil {
 		return err
 	}
 	if d.Entry.Blocking || d.Entry.Target == nil {
@@ -674,11 +737,21 @@ func pgTables(p *Plan, d *rules.Decision) error {
 // pgURLParts are the Postgres connection string parts the pg-url kind
 // accepts, in the order the finisher assembles them. A part outside this
 // list is a rule-data error, caught by CheckActions.
-var pgURLParts = []string{partHost, partPort, partUser, partPassword, "dbname", "sslmode", "sslcert", "sslkey", "sslrootcert", "sslpassword", pgURLSearchPath}
+var pgURLParts = []string{partHost, partPort, partUser, partPassword, "dbname", sinkSSLModeParam, "sslcert", "sslkey", "sslrootcert", "sslpassword", pgURLSearchPath}
 
 // pgURLSearchPath is the connection string part pgTables sets: a run-time
 // parameter, which pgx sends to the server as the session's search_path.
 const pgURLSearchPath = "search_path"
+
+// PostgresSchema returns the one schema every table of the source's tables
+// setting is in, which pgTables wrote to the connection's search_path, and
+// false when no translated table.include.list set it. The SMT pass needs it
+// to name a record's Kafka Connect topic, <topic.prefix>.<schema>.<table>
+// (design, "Topic expression"): the records carry the bare table name only.
+func (p *Plan) PostgresSchema() (string, bool) {
+	s, ok := p.pgURL[pgURLSearchPath]
+	return s, ok && s != ""
+}
 
 // isPGURLPart reports whether name is a connection string part.
 func isPGURLPart(name string) bool { return slices.Contains(pgURLParts, name) }
@@ -699,9 +772,18 @@ func pgURLPart(p *Plan, d *rules.Decision) error {
 	value := strings.TrimSpace(d.KV.Value.Reveal())
 	env := ""
 	if d.Secret || kcmigrate.IsSecretKey(d.KV.Key) || rules.IsReference(value) {
-		value, env = p.secretRef(d)
+		// Invariant 6: the part is not written into the url; the pg-url
+		// finisher makes the whole url one variable (writeConnectionVariable).
+		_, env = p.secretRef(d)
+		if p.pgURLVar == nil {
+			p.pgURLVar = map[string]connPart{}
+		}
+		p.pgURLVar[part] = connPart{key: d.KV.Key, env: env}
+		delete(p.pgURL, part)
+	} else {
+		p.pgURL[part] = value
+		delete(p.pgURLVar, part)
 	}
-	p.pgURL[part] = value
 	idx, err := p.sides(SideSource)
 	if err != nil {
 		return err // a source class always has a source; otherwise the pipeline has no url
@@ -740,3 +822,7 @@ func blockSinks(p *Plan, d *rules.Decision) error {
 	p.sinkBlocked[d.KV.Key] = true
 	return nil
 }
+
+// URLHasLiteralSecret reports whether a connection URL or DSN carries a
+// literal secret. It is kcmigrate.HoldsLiteralSecret.
+func URLHasLiteralSecret(raw string) bool { return kcmigrate.HoldsLiteralSecret(raw) }

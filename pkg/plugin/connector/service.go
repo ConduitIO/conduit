@@ -147,6 +147,45 @@ func (s *PluginService) List(context.Context) (map[string]pconnector.Specificati
 	return specs, nil
 }
 
+// Resolve reports what a connector plugin name refers to, from the registries'
+// cached lists: its specification, whether it is a standalone plugin, and
+// whether the name resolves at all. It follows the order newDispenser does
+// (standalone first for an unprefixed name) but dispenses nothing, so it
+// starts no process and registers no auth token. The pipeline-start checks use
+// it to read a destination's declared capabilities and to tell whether a
+// connector crosses the plugin protocol.
+func (s *PluginService) Resolve(name string) (spec pconnector.Specification, standalone, ok bool) {
+	fn := plugin.FullName(name)
+	find := func(r registry) (pconnector.Specification, bool) {
+		specs := r.List()
+		names := make([]plugin.FullName, 0, len(specs))
+		for k := range specs {
+			names = append(names, k)
+		}
+		match, found := fn.Resolve(names)
+		if !found {
+			return pconnector.Specification{}, false
+		}
+		return specs[match], true
+	}
+	switch fn.PluginType() {
+	case plugin.PluginTypeStandalone:
+		spec, ok = find(s.standaloneReg)
+		return spec, true, ok
+	case plugin.PluginTypeBuiltin:
+		spec, ok = find(s.builtinReg)
+		return spec, false, ok
+	case plugin.PluginTypeAny:
+		if spec, ok = find(s.standaloneReg); ok {
+			return spec, true, true
+		}
+		spec, ok = find(s.builtinReg)
+		return spec, false, ok
+	default:
+		return pconnector.Specification{}, false, false
+	}
+}
+
 func (s *PluginService) ValidateSourceConfig(ctx context.Context, name string, settings map[string]string) (err error) {
 	if s.settingsGuard != nil {
 		if err := s.settingsGuard(name, settings); err != nil {

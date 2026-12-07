@@ -1,0 +1,23 @@
+schemaVersion: 1
+id: es-sink-aiven-opensearch
+family: elasticsearch-sink
+description: >-
+  Aiven OpenSearch sink: the elasticsearch destination has no OpenSearch support, so the class stays kc.connector_class_unsupported and no pipeline is written.
+provenance:
+  source: synthetic
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {kafka-connect-elasticsearch: "16.0.0", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  pipelines: 0
+  entries:
+    - {key: connection.url, status: unsupported, blocking: true, code: kc.connector_class_unsupported}
+covers:
+  - class: io.confluent.connect.elasticsearch.ElasticsearchSinkConnector
+    keys: [connection.url]
+emits:
+  - {plugin: builtin:kafka, role: source}
+  - {plugin: elasticsearch, role: destination}
+run: {tier: offline}

@@ -109,9 +109,9 @@
           },
           "target": {
             "configPath": "/pipelines/0/connectors/0/settings/dsn",
-            "env": "KC_SHOP_CDC_DATABASE_PASSWORD"
+            "env": "KC_SHOP_CDC_SOURCE_DSN"
           },
-          "reason": "Becomes part of the source's dsn, as a variable.",
+          "reason": "Becomes part of the source's dsn, which is then one variable the operator writes whole (see the connection-variable note). The value goes into the variable KC_SHOP_CDC_SOURCE_DSN, which holds the whole dsn (see secrets.env.template).",
           "blocking": false,
           "secret": true
         },
@@ -281,6 +281,13 @@
           "fix": "Check the server: SELECT schema_name FROM information_schema.schemata WHERE LOWER(schema_name) = 'shop' must return exactly one row, named shop. Then accept with --accept-gaps, or keep this connector on Kafka Connect.",
           "blocking": true,
           "rule": "mysql-pipeline/database-case"
+        },
+        {
+          "code": "kc.setting_required",
+          "reason": "Parts of the source's dsn are not known to migrate (database.password: a secret, a config-provider reference or a value the operator decides), and migrate never puts a variable into one part of a connection string: Conduit substitutes a variable without encoding it, so a value with '@', '/', '?', a space or a quote would change the host or another part. The whole dsn is the variable KC_SHOP_CDC_SOURCE_DSN.",
+          "fix": "Set KC_SHOP_CDC_SOURCE_DSN to the complete dsn, `debezium:{database.password}@tcp(mysql.internal.example:3306)/shop?tls=false&timeout=10000ms`, with the placeholders filled in; write the password as it is (go-sql-driver reads it between the first ':' and the last '@' before the last '/'), a user without ':' and a database without '/', and query-escape every parameter value, or a parameter is added or changed (tls=false&...) (see secrets.env.template).",
+          "blocking": false,
+          "rule": "mysql-pipeline/connection-variable"
         },
         {
           "code": "kc.setting_required",

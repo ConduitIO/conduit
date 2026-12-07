@@ -14,7 +14,7 @@ docker compose down            # keeps the state volume; add -v to delete it
 
 What you get:
 
-- `ghcr.io/conduitio/conduit:v0.21.0`, pinned. Verify its signature first, see
+- `ghcr.io/conduitio/conduit:v0.22.2`, pinned. Verify its signature first, see
   [`docs/releases.md`](../../docs/releases.md). Set `CONDUIT_IMAGE` to try another build.
 - The pipeline in [`pipelines/quickstart.yaml`](pipelines/quickstart.yaml): the built-in
   generator source writes five records per second to the built-in file destination at
@@ -34,7 +34,7 @@ What you get:
   30 s on `SIGTERM`).
 
 Connectors that are not built in (standalone plugins) go in a directory mounted at
-`/app/connectors`; see the [connector docs](https://conduit.io/docs).
+`/app/connectors`; see the [connector docs](https://conduitdata.io/docs).
 
 ## Test
 

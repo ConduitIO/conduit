@@ -1,0 +1,31 @@
+schemaVersion: 1
+id: jdbc-src-pg-bulk
+family: jdbc-source
+description: >-
+  Postgres from the connect-jdbc README: bulk mode with a one-hour poll interval and no table selector. Every table the connector sees is read and new ones are discovered; the source resolves tables once at start, so the default blocks and tables stays a variable.
+provenance:
+  source: vendor-doc
+  ref: https://github.com/confluentinc/demo-scene/blob/99eb25331878428b5d494fbcc07dcaba08a7379e/connect-jdbc/README.adoc
+  license: Apache-2.0
+  copyright: Confluent, Inc. and demo-scene contributors
+  modifications:
+    - "connection.url host rewritten to postgres.internal.example"
+    - "connection.password replaced with a PLACEHOLDER_SECRET_ canary"
+    - "the curl wrapper removed, the JSON body kept; numbers written as strings"
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {kafka-connect-jdbc: "10.9.10", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  notes: [kc.output_shape_differs, kc.setting_required, kc.converter_unknown, kc.secret_plaintext]
+  entries:
+    - {key: connection.url, status: translated, blocking: false}
+    - {key: mode, status: approximated, blocking: true, code: kc.key_approximated}
+    - {key: topic.prefix, status: translated, blocking: false}
+covers:
+  - class: io.confluent.connect.jdbc.JdbcSourceConnector
+    keys: [connection.url, mode, poll.interval.ms, topic.prefix]
+emits:
+  - {plugin: builtin:postgres, role: source}
+  - {plugin: builtin:kafka, role: destination}
+run: {tier: offline}
