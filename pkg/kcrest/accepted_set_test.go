@@ -22,12 +22,19 @@ import (
 	"github.com/matryer/is"
 )
 
-const byteArray = "org.apache.kafka.connect.converters.ByteArrayConverter"
+const (
+	byteArray = "org.apache.kafka.connect.converters.ByteArrayConverter"
+	boolFalse = "false"
+	boolTrue  = "true"
+)
 
 // acceptedSetCases is the best config each real connector class can be given
 // through POST /connectors (no worker file, secrets as references, the Kafka
 // bootstrap servers set by an override, the one converter migrate translates),
-// and a finding that blocks it.
+// and a finding that blocks it. The configs are meant to be as clean as a
+// config of the class can be; a few still carry an unsupported key of their own
+// (the JDBC source's table.whitelist, the S3 sink's ByteArrayFormat), which does
+// not change the class-level blocker the row asserts.
 //
 // A create is accepted only when migrate translates the config with no blocking
 // finding, and no real class does today: the Debezium MySQL, JDBC source, S3
@@ -66,12 +73,12 @@ var acceptedSetCases = []struct {
 	}, "kc.output_shape_differs"},
 	{"jdbc sink", "io.confluent.connect.jdbc.JdbcSinkConnector", map[string]string{
 		"topics": "orders", "connection.url": "jdbc:postgresql://db.internal:5432/sinkdb", "connection.user": "u",
-		"connection.password": "${file:/s:p}", "insert.mode": "insert", "pk.mode": "none", "auto.create": "false",
+		"connection.password": "${file:/s:p}", "insert.mode": "insert", "pk.mode": "none", "auto.create": boolFalse,
 		"table.name.format": "orders", "key.converter": byteArray, "value.converter": byteArray,
 		"consumer.override.bootstrap.servers": "kafka:9092",
 	}, "kc.default_differs"},
 	{"elasticsearch sink", "io.confluent.connect.elasticsearch.ElasticsearchSinkConnector", map[string]string{
-		"topics": "orders", "connection.url": "http://es.internal:9200", "key.ignore": "false", "schema.ignore": "true",
+		"topics": "orders", "connection.url": "http://es.internal:9200", "key.ignore": boolFalse, "schema.ignore": boolTrue,
 		"write.method": "upsert", "behavior.on.null.values": "delete", "key.converter": byteArray, "value.converter": byteArray,
 		"consumer.override.bootstrap.servers": "kafka:9092",
 	}, "kc.setting_required"},
@@ -99,6 +106,23 @@ func TestCreate_NoRealClassIsAcceptedToday(t *testing.T) {
 	is.New(t).NoErr(json.Unmarshal(w.Body.Bytes(), &plugins))
 	for _, p := range plugins {
 		listed[p.Class] = true
+	}
+	// Every listed class has a row. A class that gets a rule file later is
+	// listed and never posted otherwise, and the claim that no listed class is
+	// accepted would go stale without a failure.
+	rows := map[string]bool{}
+	for _, tt := range acceptedSetCases {
+		rows[tt.class] = true
+	}
+	for class := range listed {
+		if !rows[class] {
+			t.Fatalf("GET /connector-plugins lists %s, which has no row in acceptedSetCases: post its best config and name what blocks it", class)
+		}
+	}
+	for class := range rows {
+		if !listed[class] {
+			t.Fatalf("acceptedSetCases has a row for %s, which GET /connector-plugins does not list", class)
+		}
 	}
 	for _, tt := range acceptedSetCases {
 		t.Run(tt.name, func(t *testing.T) {
@@ -163,11 +187,11 @@ func TestCreate_JDBCSinkIsBlockedForEveryModeCombination(t *testing.T) {
 	for _, dialect := range []string{"postgresql", "mysql"} {
 		for _, insert := range []string{"insert", "upsert", "update"} {
 			for _, pk := range []string{"none", "record_key", "record_value", "kafka"} {
-				for _, del := range []string{"", "true", "false"} {
+				for _, del := range []string{"", boolTrue, boolFalse} {
 					cfg := map[string]string{
 						"connector.class": "io.confluent.connect.jdbc.JdbcSinkConnector", "tasks.max": "1", "topics": "orders",
 						"connection.url": "jdbc:" + dialect + "://db.internal:5432/sinkdb", "connection.user": "u",
-						"connection.password": "${file:/s:p}", "insert.mode": insert, "pk.mode": pk, "auto.create": "false",
+						"connection.password": "${file:/s:p}", "insert.mode": insert, "pk.mode": pk, "auto.create": boolFalse,
 						"table.name.format": "orders", "key.converter": byteArray, "value.converter": byteArray,
 						"consumer.override.bootstrap.servers": "kafka:9092",
 					}
