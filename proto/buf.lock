@@ -14,5 +14,5 @@ deps:
   - remote: buf.build
     owner: grpc-ecosystem
     repository: grpc-gateway
-    commit: e9c4433c50a3404690b96522918eae82
-    digest: shake256:6409061119cc1610dc83c773e07a1c184d1720b9d5f3a2fc51aff61372a2e358eb385540bb1138b2fa1bf5c0e383311d5e20644eb71d15fec6dcfa4c60feb4d2
+    commit: 4c5ba75caaf84e928b7137ae5c18c26a
+    digest: shake256:e174ad9408f3e608f6157907153ffec8d310783ee354f821f57178ffbeeb8faa6bb70b41b61099c1783c82fe16210ebd1279bc9c9ee6da5cffba9f0e675b8b99
