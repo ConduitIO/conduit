@@ -616,7 +616,7 @@ New codes, registered the existing way (`conduiterr.Register`, one `codes.go` in
 | `generate.no_provider_configured` | `Unauthenticated` | 3 (env) | Zero resolvable providers (§1). Message names all three fixes. |
 | `generate.ambiguous_provider_configuration` | `InvalidArgument` | 2 (validation) | More than one provider candidate resolvable, no explicit `--provider`/config selection. |
 | `generate.ambiguous_prompt` | `InvalidArgument` | 2 | Raised in two places, deliberately conservative pre-call (§9): (a) **pre-call**, only when the prompt is clearly empty or self-contradictory — a legitimate-but-terse prompt is sent to the provider, not refused on a heuristic's inability to parse it; (b) **post-hoc**, when a candidate's source/destination still can't be matched against anything extractable from the prompt after retries — the same point a `semantic_mismatch` would fire. |
-| `generate.sensitive_intent_unsupported` | `FailedPrecondition` | 2 | Added after v0.22.2. Raised before any provider call when the prompt contains a protective verb (mask, redact, remove, drop, exclude, hash, encrypt, anonymise, ...) or a sensitive noun (ssn, email, password, card, address, pii, ...). The semantic checker cannot prove a removal hit the named field, so generate fails closed instead of writing a pipeline that may keep the data. Keyword match, over-refuses by design, no opt-in; replaced when verification is structural. See `docs/operations/generate-sensitive-intent.md`. |
+| `generate.sensitive_intent_unsupported` | `FailedPrecondition` | 2 | Raised before any provider call when a protective verb (mask, redact, remove, drop, exclude, hash, encrypt, anonymise, ..., also in Spanish, German and French) governs nothing that maps to a field (no table noun, identifier or "NAME field" phrase), and no other field is named beside it. This is the #3685 blanket refusal kept for requests the structural check cannot verify; `--allow-sensitive-passthrough` waives it and `--json` reports `intent.verified: false`. See `docs/operations/generate-sensitive-intent.md`. |
 | `generate.provider_error` | `Unavailable` | 3 (env) | The provider call failed: network, timeout, rate limit, or an auth rejection from the provider itself. Message includes the provider name and the underlying status, never a raw stack trace. |
 | `generate.parse_failed` | `Internal` | 1 (runtime) | The provider replied, but the response could not be parsed into a pipeline config after retries — an unclassified failure of the boundary, not a bad user request. |
 | `generate.validate_failed` | `FailedPrecondition` | 2 | The parsed candidate never passed `validate` within `--max-retries` attempts. The **last** attempt's `validate.Report` is attached in full (never discarded). |
@@ -694,6 +694,23 @@ match is deterministic, cheap, fully auditable in a code review, and directly ta
 review's named failure mode ("validates and confidently does the wrong thing" — wrong connector,
 wrong direction, missing an explicitly-requested filter). It will miss subtler mismatches; that's
 an accepted v1 scope limit, not a hidden gap — see Alternatives.
+
+#### Structural verification of the protective step
+
+The floor below names what must be protected; verification decides whether it is. A target is
+a table noun or a field the request names (an identifier such as `user_mail`, or a "customer name
+field" phrase, read from the text each protective verb governs). A target is covered only if, on
+EVERY source-to-destination path of every pipeline (source processors, then pipeline processors,
+then destination processors), an unconditional `field.exclude` or constant `field.set` names it on
+`.Payload.After` and, where that source may emit one, `.Payload.Before`. The chain is walked in
+order: a later `field.rename` onto the name, a non-masking `field.set`, a `field.convert`, or a
+restructuring processor (decode, unwrap, hoist, flatten, split, clone) voids the coverage; a rename
+or copy of the field before the exclude, or an opaque processor (`custom.javascript`, `webhook.http`,
+AI, standalone) running while it is uncovered, marks it exposed for good; a non-log dead-letter queue
+can carry the unprotected record. Anything the walk cannot prove is uncovered. A protective verb that
+names nothing the check can map is refused as `generate.sensitive_intent_unsupported` (the #3685
+blanket, kept for exactly those requests); `TestSensitiveFloor_NeverNarrowerThanTheBlanket` (with a
+fuzz target) holds that no prompt the blanket matched gets a pass.
 
 #### Sensitive-noun floor (`generate.sensitive_intent_unverified`)
 

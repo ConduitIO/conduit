@@ -16,30 +16,36 @@ package generate
 
 import (
 	"regexp"
-	"slices"
 	"strings"
 )
 
-// Sensitive-data requests are refused before any provider call.
+// The blanket vocabulary: the words that make a request protective or
+// sensitive at all. It is the TRIGGER of the sensitive-data floor, and it is
+// the floor's guarantee of last resort.
 //
-// The semantic checker cannot yet prove that a removal, mask or redaction was
-// applied to the right field: it checks connector roles and capability tags
-// (a field.exclude of ANY field satisfies "remove the ssn"), and a request
-// with no processors at all passes. A generated pipeline that silently keeps
-// the data the user asked to protect is an exposure, so until verification is
-// structural (the field the request names must be the field a processor
-// removes) the command fails closed: a request that mentions a protective
-// action or a sensitive field is refused, not generated and not judged.
+// #3685 refused every request containing one of these words, before any
+// provider call, because the semantic checker could not tell which field a
+// removal or mask hit (a field.exclude of ANY field satisfied "remove the
+// ssn"). Verification is now structural (sensitive.go, sensitive_targets.go,
+// sensitive_chain.go): a request is verified only when every field it names
+// is removed or masked on every source-to-destination record path. The
+// blanket survives as the fallback. A request that matches this vocabulary
+// and that the structural check cannot map to a concrete field is refused
+// with generate.sensitive_intent_unsupported before any provider call, and a
+// request that it can map is verified or refused with
+// generate.sensitive_intent_unverified. TestSensitiveFloor_NeverNarrowerThanTheBlanket
+// holds that: for every prompt with a blanket match, the floor either
+// requires coverage of a named target or refuses.
 //
-// This is a keyword match on purpose. It over-refuses ("drop duplicates",
-// "the address of the broker"), and that is the accepted trade for a Preview
-// command: a false refusal costs one hand-written processor, a false pass
-// leaks a record field. There is no opt-in flag; an opt-in that is off by
-// default is not a resolution.
+// It over-refuses on purpose ("drop duplicates", "without the schema
+// registry"): a false refusal costs one flag or one hand-written processor, a
+// false pass leaks a record field.
 
-// sensitiveVerbs are protective actions, matched as whole words in every
-// inflection listed. Each entry is a regexp fragment without anchors.
-var sensitiveVerbs = []string{
+// blanketVerbs are protective actions, matched as whole words in every
+// inflection listed, on lower-cased, accent-folded text. Each entry is a
+// regexp fragment without anchors. English first, then the Spanish, German
+// and French verbs for the same actions.
+var blanketVerbs = []string{
 	`mask(?:s|ed|ing)?`,
 	`redact(?:s|ed|ing|ion|ions)?`,
 	`remov(?:e|es|ed|ing|al)`,
@@ -66,11 +72,38 @@ var sensitiveVerbs = []string{
 	`filter(?:s|ed|ing)? out`,
 	`take(?:s|n)? out|took out|taking out`,
 	`get(?:s)? rid of|getting rid of`,
+	// Spanish.
+	`eliminar(?:e|a|an|lo|la|los|las)?|eliminando|elimine`,
+	`borr(?:ar|a|e|ando)`,
+	`ocult(?:ar|a|e|ando)`,
+	`enmascar(?:ar|a|e|ando)`,
+	`anonimiz(?:ar|a|e|ando)`,
+	`quit(?:ar|a|e|ando)`,
+	`excluir|excluye|excluya`,
+	`cifr(?:ar|a|e|ando)`,
+	// German.
+	`entfern(?:e|en|t|st)`,
+	`losch(?:e|en|t)|loesch(?:e|en|t)`,
+	`ausblend(?:e|en|et)`,
+	`maskier(?:e|en|t)`,
+	`anonymisier(?:e|en|t)`,
+	`verschlussel(?:e|n|t)|verschluessel(?:e|n|t)`,
+	`weglass(?:e|en)`,
+	`ausschliess(?:e|en)`,
+	`ohne`,
+	// French.
+	`supprim(?:er|e|ez)`,
+	`masqu(?:er|e|ez)`,
+	`anonymis(?:er|e|ez)`,
+	`retir(?:er|e|ez)`,
+	`exclure|exclus`,
+	`chiffr(?:er|e|ez)`,
+	`sans`,
 }
 
-// sensitiveNouns are fields and regimes that mark a request as being about
+// blanketNouns are fields and regimes that mark a request as being about
 // protected data, whatever the verb.
-var sensitiveNouns = []string{
+var blanketNouns = []string{
 	`ssns?`,
 	`social[ -]security`,
 	`e-?mails?`,
@@ -91,21 +124,41 @@ var sensitiveNouns = []string{
 	`tax[ -]ids?`,
 	`gdpr`,
 	`hipaa`,
+	`ccpa`,
 	`pci`,
+	// Non-English nouns (accent-folded).
+	`seguro social|correo(?: electronico)?|contrasena|telefono|tarjeta|fecha de nacimiento|direccion|salario`,
+	`sozialversicherungsnummer|passwort|kennwort|telefonnummer|kreditkarte(?:nnummer)?|geburtsdatum|adresse|anschrift|gehalt`,
+	`securite sociale|mot de passe|numero de telephone|carte bancaire|courriel`,
 }
 
-var sensitiveRE = regexp.MustCompile(
-	`\b(?:` + strings.Join(sensitiveVerbs, `|`) + `|` + strings.Join(sensitiveNouns, `|`) + `)\b`)
+var (
+	blanketVerbRE = regexp.MustCompile(`\b(?:` + strings.Join(blanketVerbs, `|`) + `)\b`)
+	blanketNounRE = regexp.MustCompile(`\b(?:` + strings.Join(blanketNouns, `|`) + `)\b`)
+	blanketRE     = regexp.MustCompile(`\b(?:` + strings.Join(blanketVerbs, `|`) + `|` + strings.Join(blanketNouns, `|`) + `)\b`)
+)
+
+// accentFolder maps the accented Latin letters of the supported languages to
+// their ASCII base, so "número", "teléfono" and "Größe" match one spelling.
+var accentFolder = strings.NewReplacer(
+	"á", "a", "à", "a", "â", "a", "ä", "a", "Á", "A", "À", "A", "Â", "A", "Ä", "A",
+	"é", "e", "è", "e", "ê", "e", "ë", "e", "É", "E", "È", "E", "Ê", "E", "Ë", "E",
+	"í", "i", "ì", "i", "î", "i", "ï", "i", "Í", "I", "Ì", "I", "Î", "I", "Ï", "I",
+	"ó", "o", "ò", "o", "ô", "o", "ö", "o", "Ó", "O", "Ò", "O", "Ô", "O", "Ö", "O",
+	"ú", "u", "ù", "u", "û", "u", "ü", "u", "Ú", "U", "Ù", "U", "Û", "U", "Ü", "U",
+	"ñ", "n", "Ñ", "N", "ç", "c", "Ç", "C", "ß", "ss",
+)
+
+// foldAccents returns s with accented letters replaced by their base letter.
+func foldAccents(s string) string { return accentFolder.Replace(s) }
 
 // SensitiveTerms returns the distinct protective verbs and sensitive nouns
 // found in prompt, lower-cased and in order of first appearance. An empty
-// result means the prompt makes no request this command refuses.
+// result means the prompt matches nothing the sensitive-data floor looks at.
 func SensitiveTerms(prompt string) []string {
 	var terms []string
-	for _, m := range sensitiveRE.FindAllString(strings.ToLower(prompt), -1) {
-		if !slices.Contains(terms, m) {
-			terms = append(terms, m)
-		}
+	for _, m := range blanketRE.FindAllString(strings.ToLower(foldAccents(prompt)), -1) {
+		terms = appendUnique(terms, m)
 	}
 	return terms
 }

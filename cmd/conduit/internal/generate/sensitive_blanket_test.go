@@ -16,6 +16,7 @@ package generate
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/conduitio/conduit/pkg/conduit/exitcode"
@@ -66,40 +67,70 @@ var sensitivePrompts = []string{
 	"postgres to kafka, includes passwords",
 }
 
-func TestGenerate_SensitiveIntent_RefusedBeforeAnyProviderCall(t *testing.T) {
+// The blanket of #3685 is the floor's fallback: no prompt it refused may now
+// produce a pipeline that does not protect what was named. A request is either
+// refused before any provider call (generate.sensitive_intent_unsupported:
+// nothing in it names a field to verify) or, when it names fields, generated
+// and refused after the loop unless every named field is removed or masked
+// (generate.sensitive_intent_unverified). validCandidate has no processor at
+// all, so no outcome here may be success.
+func TestGenerate_SensitiveFloor_NeverNarrowerThanTheBlanket(t *testing.T) {
 	for _, prompt := range sensitivePrompts {
 		t.Run(prompt, func(t *testing.T) {
 			is := is.New(t)
-			p := &fakeProvider{replies: []string{validCandidate}}
+			p := &fakeProvider{replies: []string{validCandidate, validCandidate, validCandidate}}
 
-			_, err := Generate(context.Background(), Input{Prompt: prompt, Provider: p})
+			res, err := Generate(context.Background(), Input{Prompt: prompt, Provider: p})
 
 			is.True(err != nil)
+			_ = res
 			ce, ok := conduiterr.Get(err)
 			is.True(ok)
-			is.Equal(ce.Code, CodeSensitiveIntentUnsupported)
 			is.Equal(exitcode.ExitCode(err), exitcode.Validation)
-			is.Equal(len(p.requests), 0) // refused before the provider is called
 			is.True(ce.Suggestion != "")
+			switch ce.Code {
+			case CodeSensitiveIntentUnsupported:
+				is.Equal(len(p.requests), 0) // refused before the provider is called
+			case CodeSensitiveIntentUnverified:
+				is.True(len(p.requests) >= 1)
+			default:
+				t.Fatalf("code %s: a protective request must fail with the sensitive-intent codes", ce.Code)
+			}
 		})
 	}
 }
 
-// A request that names a protected field and a processor on the wrong field
-// used to pass; there is no candidate stage any more, so the provider is not
-// reached even when it would return a candidate that looks right.
-func TestGenerate_SensitiveIntent_NoCandidateCanSatisfyIt(t *testing.T) {
-	is := is.New(t)
-	p := &fakeProvider{replies: []string{validCandidate}}
+// Requests that name nothing a processor could be checked against are refused
+// before the provider is called, as #3685 did, and only the explicit opt-in
+// lets them through.
+func TestGenerate_UnmappedProtectiveRequestIsRefused(t *testing.T) {
+	for _, prompt := range []string{
+		"postgres to s3, drop duplicates",
+		"postgres to s3, scrub the records",
+		"postgres to s3, sanitize the rows",
+		"postgres to s3, everything except the id",
+		"postgres to s3, leave out the notes",
+		"postgres to s3, de-identify customer rows",
+		"postgres to s3, remove everything else",
+	} {
+		t.Run(prompt, func(t *testing.T) {
+			is := is.New(t)
+			p := &fakeProvider{replies: []string{sensitivePipeline("")}}
 
-	res, err := Generate(context.Background(), Input{
-		Prompt:   "read from the generator and write to the log, mask the ssn field",
-		Provider: p,
-	})
+			_, err := Generate(context.Background(), Input{Prompt: prompt, Provider: p})
 
-	is.True(err != nil)
-	is.Equal(res.Candidate, "")
-	is.Equal(len(p.requests), 0)
+			ce, ok := conduiterr.Get(err)
+			is.True(ok)
+			is.Equal(ce.Code, CodeSensitiveIntentUnsupported)
+			is.Equal(len(p.requests), 0)
+			is.True(strings.Contains(ce.Suggestion, "--allow-sensitive-passthrough"))
+
+			res, err := Generate(context.Background(), Input{Prompt: prompt, Provider: p, AllowSensitivePassthrough: true})
+			is.NoErr(err)
+			is.True(res.SensitivePassthrough) // never reported as verified
+			is.True(len(res.SensitiveUnmapped) > 0)
+		})
+	}
 }
 
 func TestGenerate_NeutralPromptStillGenerates(t *testing.T) {

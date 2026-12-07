@@ -29,7 +29,7 @@ import (
 	"github.com/matryer/is"
 )
 
-// A request to mask or remove data exits 2 with a stable code in the --json
+// A request that names no field to verify exits 2 with a stable code in the --json
 // envelope, calls no provider and writes no file. Before the guard this exited
 // 0 and wrote a pipeline that still carried the field.
 func TestGenerate_SensitiveIntent_JSONEnvelopeAndNoFile(t *testing.T) {
@@ -51,7 +51,7 @@ func TestGenerate_SensitiveIntent_JSONEnvelopeAndNoFile(t *testing.T) {
 	cmd.SetErr(&out)
 	outPath := filepath.Join(t.TempDir(), "out.yaml")
 	cmd.SetArgs([]string{
-		"read from postgres and write to kafka, removing the ssn field",
+		"read from postgres and write to kafka, drop duplicates",
 		"--provider", provider.NameAnthropic, "--out", outPath, "--json",
 	})
 	_, err := cmd.ExecuteC()

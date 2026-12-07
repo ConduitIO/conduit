@@ -109,6 +109,10 @@ type Generation struct {
 	// let the result through: at least one sensitive noun has no covering
 	// processor and flows through unmodified.
 	SensitivePassthrough bool
+	// SensitiveUnmapped lists the protective terms no field could be mapped to
+	// (only set when AllowSensitivePassthrough let the request through). The
+	// intent is then unverified.
+	SensitiveUnmapped []string
 }
 
 // Generate runs the grounded generation loop: prompt the provider, extract a
@@ -146,16 +150,21 @@ func Generate(ctx context.Context, in Input) (Generation, error) {
 		e.Suggestion = `describe the pipeline you want, e.g. "read from postgres and write new rows to s3 as json"`
 		return Generation{}, e
 	}
-	// Fail closed on protective intent (exposure gap): the semantic checker
-	// cannot prove a removal or mask hit the right field, so a request that
-	// asks for one is refused before any provider call instead of being
-	// generated and passed. No bypass parameter exists. Replaced when
-	// verification is structural.
-	if terms := SensitiveTerms(in.Prompt); len(terms) > 0 {
+	// Fail closed on a protective request the structural check cannot verify
+	// (the blanket refusal of #3685, narrowed to what verification cannot
+	// reach). A request whose protective verbs and sensitive words all name a
+	// concrete field (a table noun, an identifier, a "<name> field" phrase) is
+	// generated and then verified on every record path (sensitive_chain.go).
+	// One that names nothing a processor could be checked against ("drop
+	// duplicates", "de-identify customer rows") is refused here, before any
+	// provider call, unless the caller passed --allow-sensitive-passthrough.
+	// TestGenerate_UnmappedProtectiveRequestIsRefused fails if this branch is removed.
+	unmapped := unmappedProtectiveTerms(in.Prompt)
+	if len(unmapped) > 0 && !hasConcreteTarget(mentionedSensitiveNouns(in.Prompt)) && !in.AllowSensitivePassthrough {
 		e := conduiterr.New(CodeSensitiveIntentUnsupported, fmt.Sprintf(
-			"generate cannot yet verify requests to remove, mask or protect data (matched: %s), so it refuses them rather than write a pipeline that may still carry that data",
-			strings.Join(terms, ", ")))
-		e.Suggestion = "generate the pipeline without that step, then add a field.exclude processor on .Payload.After.<field> and .Payload.Before.<field> by hand and run 'conduit pipelines validate'"
+			"generate cannot verify this request to remove, mask or protect data: it names no field a processor could be checked against (matched: %s), so it refuses it rather than write a pipeline that may still carry that data",
+			strings.Join(unmapped, ", ")))
+		e.Suggestion = `name the fields to protect, for example "remove the ssn and the customer_email field", or generate the pipeline without that step and add a field.exclude on .Payload.After.<field> and .Payload.Before.<field> by hand; or pass --allow-sensitive-passthrough to accept that the data flows through unmodified`
 		return Generation{}, e
 	}
 	if intent.Contradiction != "" {
@@ -176,6 +185,12 @@ func Generate(ctx context.Context, in Input) (Generation, error) {
 	res.Intent = intent
 	res.SensitiveNouns = mentionedSensitiveNouns(in.Prompt)
 	res.SensitiveRequest = len(res.SensitiveNouns) > 0
+	if len(unmapped) > 0 {
+		// Part of the request names no field: it can never be verified, and
+		// reaching here means a named target exists beside it or the caller
+		// passed the opt-in. Either way it is reported, never "verified".
+		res.SensitiveUnmapped = unmapped
+	}
 	var feedback RetryFeedback
 
 	for n := 1; n <= attempts; n++ {
