@@ -753,6 +753,9 @@ func suggestedSensitiveFix(_ string, nouns []string) string {
 	generic := false
 	for _, n := range nouns {
 		f, ok := nounField[n]
+		if name, isField := fieldTargetName(n); isField {
+			f, ok = name, true // a field the request named: exclude it by that name
+		}
 		if !ok {
 			generic = true
 			continue
@@ -768,14 +771,23 @@ func suggestedSensitiveFix(_ string, nouns []string) string {
 		steps = append(steps, "name the fields to remove instead of a category such as sensitive information, personal info or PII (for example \"remove the ssn and the email\"); no processor can be shown to cover an unnamed field")
 	}
 	return strings.Join(steps, "; ") + "; or pass --allow-sensitive-passthrough to accept that " +
-		strings.Join(nouns, ", ") + " flow through unmodified"
+		displayNouns(nouns) + " flow through unmodified"
+}
+
+// displayNouns joins nouns for a message, without the field: marker.
+func displayNouns(nouns []string) string {
+	out := make([]string, len(nouns))
+	for i, n := range nouns {
+		out[i] = strings.TrimPrefix(n, fieldTargetPrefix)
+	}
+	return strings.Join(out, ", ")
 }
 
 // sensitiveIssue is the message for a request that mentions sensitive nouns
 // no processor covers. It names the nouns from this file's table, never text
 // copied from the prompt, so it is safe to feed back to the model.
 func sensitiveIssue(nouns []string, fix string) string {
-	return "the request mentions sensitive data (" + strings.Join(nouns, ", ") +
+	return "the request mentions sensitive data (" + displayNouns(nouns) +
 		") but the pipeline has no unconditional field.exclude or field.set processor whose field names it, " +
 		"so the protective step could not be verified: " + fix
 }

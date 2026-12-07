@@ -415,3 +415,36 @@ func FuzzSensitiveFloor_NeverNarrowerThanTheBlanket(f *testing.F) {
 		}
 	})
 }
+
+// The suggested fix for a field the request named is that field on both
+// images, and the error message names it without the internal marker.
+func TestSuggestedFix_NamesRequestedFields(t *testing.T) {
+	is := is.New(t)
+	fix := suggestedSensitiveFix("", []string{"field:customer_name", nounSSN})
+	is.True(strings.Contains(fix, ".Payload.After.customer_name,.Payload.Before.customer_name"))
+	is.True(strings.Contains(fix, ".Payload.After.ssn,.Payload.Before.ssn"))
+	is.True(!strings.Contains(fix, "field:"))
+	is.True(!strings.Contains(sensitiveIssue([]string{"field:customer_name"}, fix), "field:"))
+	// The suggestion round-trips: that pipeline passes the floor.
+	prompt := "copy customers from postgres to kafka and drop the foo_bar field"
+	nouns := mentionedSensitiveNouns(prompt)
+	cand := multiPipeline([]connSpec{{"postgres", ""}}, []connSpec{{"kafka", ""}}, excludeProc(6, "x", ".Payload.After.foo_bar,.Payload.Before.foo_bar"))
+	is.Equal(len(uncoveredSensitiveNouns(context.Background(), prompt, nouns, cand)), 0)
+}
+
+// "mask the full_name and last_name columns" names its fields; the class-verb
+// fallback must not add the unsatisfiable generic category on top (the #3589
+// review's non-blocking false positive).
+func TestMaskNamedColumnsIsNotGeneric(t *testing.T) {
+	is := is.New(t)
+	nouns := mentionedSensitiveNouns("copy users from postgres to s3 and mask the full_name and last_name columns")
+	is.True(!slices.Contains(nouns, nounPII))
+	is.True(slices.Contains(nouns, "field:full_name") && slices.Contains(nouns, "field:last_name"))
+	cand := sensitivePipeline(excludeFields(".Payload.After.full_name,.Payload.Before.full_name,.Payload.After.last_name,.Payload.Before.last_name"))
+	res, err := Generate(context.Background(), Input{
+		Prompt:   "copy users from postgres to s3 and mask the full_name and last_name columns",
+		Provider: &fakeProvider{replies: []string{cand}}, MaxAttempts: 1,
+	})
+	is.NoErr(err)
+	is.True(!res.SensitivePassthrough)
+}
