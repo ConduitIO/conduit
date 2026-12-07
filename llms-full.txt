@@ -443,7 +443,7 @@ Author: Meroxa, Inc.
 
 (none)
 
-### kafka (v0.20.0)
+### kafka (v0.20.1)
 
 A Kafka source and destination plugin for Conduit, written in Go.
 
@@ -475,6 +475,12 @@ reports the count as `kafka_source_legacy_header_not_utf8_total` in the logs
 and at teardown. A future version will omit such entries by default, after
 the deprecation period
 ([#319](https://github.com/ConduitIO/conduit-connector-kafka/issues/319)).
+
+With `emitMirrorMetadata` on, the source omits such a `kafka.header.<key>`
+entry instead (the raw bytes stay in `kafka.headers`) and logs
+`KAFKA_LEGACY_HEADER_OMITTED` at WARN once per header key, with the key as
+base64 in `header_key_b64`, and counts the entries in
+`kafka_source_legacy_header_omitted_total`. The record is still delivered.
 
 **Batching**
 
@@ -519,9 +525,12 @@ info on configuring the output format.
 Batching can also be configured using connector SDK provided options:
 
 - `sdk.batch.size`: maximum number of records in batch before it gets written to
-  the destination (defaults to 0, no batching)
+  the destination (defaults to 1000)
 - `sdk.batch.delay`: maximum delay before an incomplete batch is written to the
-  destination (defaults to 0, no limit)
+  destination (defaults to 100ms)
+
+The defaults batch the writes. With a size of 0 every record is a separate
+produce round trip.
 
 **Message plans**
 
@@ -629,9 +638,13 @@ hold.
 
 **Acceptance suite claims**
 
-The acceptance suite v2 run (revision 2.0.1) claims per-key ordering for the
+The acceptance suite v2 run (revision 2.1.0) claims per-key ordering for the
 source, a redelivery bound of 1000 records after a restart, and a
-non-idempotent destination.
+non-idempotent destination. The write-count check (DST-12) runs: the
+suite's driver supplies a poison record, a value larger than `batchBytes`
+that the producer always refuses, and the check places it first, in the
+middle and last in a batch and verifies that every record the destination
+acks is stored and the poison record is not acked.
 
 - **Redelivery bound.** The suite's default bound is 10. The source's bound,
   read from the code, is `commitOffsetsSize`: offsets are committed
@@ -787,6 +800,15 @@ acceptance-v2 and kill -9 tests against both Apache Kafka and Redpanda. Mirror
 mode works on both brokers; Redpanda does not return or enforce the
 `message.timestamp.before/after.max.ms` bounds, so only the timestamp type and
 retention rules can differ from Apache Kafka.
+
+**SASL needs TLS**
+
+A source or destination with `saslMechanism` set and `tls.enabled` false
+refuses to start with `KAFKA_SASL_REQUIRES_TLS` (config path `tls.enabled`):
+the credentials, and with PLAIN the password itself, would cross the network
+unencrypted. Set `tls.enabled` to `true`. For a trusted network, such as a
+local development cluster, `saslAllowPlaintext: "true"` accepts the exposure;
+the connector then starts and logs the same code at WARN.
 
 **Host-supplied dialer**
 
@@ -2677,7 +2699,7 @@ Author: Meroxa, Inc.
 | `sdk.schema.extract.key.enabled` | bool | true | no | Whether to extract and decode the record key with a schema. |  |
 | `sdk.schema.extract.payload.enabled` | bool | true | no | Whether to extract and decode the record payload with a schema. |  |
 
-## 3. Error codes (345)
+## 3. Error codes (348)
 
 | Reason | gRPC status | Description |
 | --- | --- | --- |
