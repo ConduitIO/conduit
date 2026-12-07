@@ -15,7 +15,10 @@
 package emit
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -167,7 +170,7 @@ func debeziumDecimal(p *Plan, d *rules.Decision) error {
 	if !strings.EqualFold(otherFormat, value) {
 		d.Entry = kcmigrate.Entry{
 			Key: d.Entry.Key, Status: kcmigrate.StatusUnsupported, Origin: d.Entry.Origin, Blocking: true,
-			Code:   kcmigrate.CodeKeyUnsupported.Reason(),
+			Code:   kcmigrate.CodeDebeziumModeRefused.Reason(),
 			Reason: "key.converter.decimal.format and value.converter.decimal.format differ (an unset one is " + decimalFormatDefault + "); debezium.encode has one json.decimal.format for both, so one side would write decimals the other way.",
 			Fix:    "Set the same decimal.format on the key and the value converter in the Kafka Connect config, or keep this connector on Kafka Connect.",
 		}
@@ -182,6 +185,19 @@ func debeziumDecimal(p *Plan, d *rules.Decision) error {
 // halting dead-letter queue, and the debezium.encode processor from what the
 // keys recorded.
 func debeziumPostgres(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
+	// Invariant 3: two migrated connectors on one database never share a slot
+	// or a publication. Debezium connectors on one database have distinct
+	// slot.name values and migrate drops them, so without these every pipeline
+	// would get the connector's default names; the second to start would read
+	// the first one's slot and publication, and lose or misroute its changes.
+	// The names come from the connector name, not from Debezium's slot, so the
+	// Debezium connector keeps its own position for the overlap handoff.
+	name := replicationName(p.ID)
+	for _, setting := range []string{"logrepl.slotName", "logrepl.publicationName"} {
+		if _, _, err := p.Set(SideSource, setting, Literal(name), "(debezium-postgres)"); err != nil {
+			return nil, cerrors.Errorf(FinishDebeziumPostgres+": %w", err)
+		}
+	}
 	if p.hasTransforms() {
 		return []kcmigrate.Note{outputShapeNote()}, nil
 	}
@@ -219,7 +235,7 @@ func debeziumPostgres(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
 	notes = append(notes, kcmigrate.Note{
 		Code: kcmigrate.CodeSettingRequired.Reason(), Blocking: true, Rule: FinishDebeziumPostgres + "/" + encCompat,
 		Reason: "The Kafka Connect config does not say which Debezium version wrote the topics, and the Debezium output differs between versions (the source block of every event). The pipeline sets " + encCompat + " to ${" + compat + "} on the source and on debezium.encode instead of guessing.",
-		Fix:    "Set " + compat + " to 2.6 for Debezium 2.6 up to 3.4, or 3.5 for Debezium 3.5 and later (see the Debezium-compatible output guide), in the environment (see secrets.env.template).",
+		Fix:    "Set " + compat + " to 2.6 for Debezium 2.6 up to 3.4, or 3.5 for Debezium 3.5 and later (see the Debezium-compatible output guide), in the environment (see secrets.env.template) and list it in --env.allow.",
 	})
 	st := p.dbz()
 	enc := map[string]string{}
@@ -233,7 +249,7 @@ func debeziumPostgres(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
 		notes = append(notes, kcmigrate.Note{
 			Code: kcmigrate.CodeSettingRequired.Reason(), Blocking: true, Rule: FinishDebeziumPostgres + "/" + encExtendedHeaders,
 			Reason: "The config does not set extended.headers.enabled, whose default depends on the Debezium version (true from 3.3, false before), and the encoder writes the four __debezium.context.* headers only when it is true. The encoder sets " + encExtendedHeaders + " to ${" + ext + "} instead of guessing.",
-			Fix:    "Set " + ext + " to true if the Debezium that wrote the topics is 3.3 or later, otherwise false, in the environment (see secrets.env.template).",
+			Fix:    "Set " + ext + " to true if the Debezium that wrote the topics is 3.3 or later, otherwise false, in the environment (see secrets.env.template) and list it in --env.allow.",
 		})
 	}
 	// A converter the connector does not set is the worker's, or Kafka
@@ -243,15 +259,25 @@ func debeziumPostgres(p *Plan, _ rules.Action) ([]kcmigrate.Note, error) {
 	// configured, so the converter is a variable the operator answers instead.
 	for _, side := range []string{sideKey, sideValue} {
 		name := side + ".converter"
-		if _, ok := st.encoder[name]; ok || p.hasConfig(name) {
+		if _, ok := st.encoder[name]; ok {
 			continue
 		}
-		env := p.askVariable(strings.ToUpper(side)+"_CONVERTER", name, originConverter)
+		origin := originConverter
+		if p.hasConfig(name) {
+			origin = originRefusedConverter
+		}
+		env := p.askVariable(strings.ToUpper(side)+"_CONVERTER", name, origin)
 		enc[name] = Ref(env).String()
+		if p.hasConfig(name) {
+			// The converter entry says why it is refused. The variable keeps a
+			// refused converter from leaving the encoder on its Avro default if
+			// the entry is accepted (invariant 6).
+			continue
+		}
 		notes = append(notes, kcmigrate.Note{
 			Code: kcmigrate.CodeSettingRequired.Reason(), Blocking: true, Rule: FinishDebeziumPostgres + "/" + name,
 			Reason: "The connector does not set " + name + ", so Kafka Connect used the worker's or its own default, which migrate cannot see. debezium.encode writes the Confluent AvroConverter's bytes unless told otherwise, so the encoder sets " + name + " to ${" + env + "} instead of leaving that default.",
-			Fix:    "Set " + env + " to json for the JsonConverter or avro for the Confluent AvroConverter (avro needs `--schema-registry.type confluent` when you run Conduit), in the environment (see secrets.env.template), or pass the worker file with --worker.",
+			Fix:    "Set " + env + " to json for the JsonConverter or avro for the Confluent AvroConverter (avro needs `--schema-registry.type confluent` when you run Conduit), in the environment (see secrets.env.template) and list it in --env.allow, or pass the worker file with --worker.",
 		})
 	}
 	idx, err := p.sides(SideDestination)
@@ -301,9 +327,32 @@ func (p *Plan) debeziumDestination(dest *connectorDef) []kcmigrate.Note {
 
 // Why a setting is a variable: the connector config does not hold it.
 const (
-	originVersion   = "Debezium version, not in the Kafka Connect config"
-	originConverter = "converter not set by the connector (a worker file or Kafka Connect's default decides it)"
+	originVersion          = "Debezium version, not in the Kafka Connect config"
+	originRefusedConverter = "converter migrate refused (see its entry); the encoder must not fall to its Avro default"
+	originConverter        = "converter not set by the connector (a worker file or Kafka Connect's default decides it)"
 )
+
+// replicationName is the replication slot and publication name of a pipeline:
+// "conduit_", the connector name lowercased with every run of characters
+// outside [a-z0-9] as one underscore, and eight hex digits of the name's
+// SHA-256, at most 63 bytes (Postgres's identifier limit). The hash keeps two
+// names that sanitize alike ("a-b", "a_b") apart; the same name always gives
+// the same result.
+func replicationName(id string) string {
+	const maxLen, prefix = 63, "conduit_"
+	sum := sha256.Sum256([]byte(id))
+	hash := hex.EncodeToString(sum[:4])
+	slug := strings.Trim(nonIdentifier.ReplaceAllString(strings.ToLower(id), "_"), "_")
+	if room := maxLen - len(prefix) - 1 - len(hash); len(slug) > room {
+		slug = strings.TrimRight(slug[:room], "_")
+	}
+	if slug == "" {
+		return prefix + hash
+	}
+	return prefix + slug + "_" + hash
+}
+
+var nonIdentifier = regexp.MustCompile(`[^a-z0-9]+`)
 
 // askVariable claims the environment variable for a setting the Kafka Connect
 // config cannot state, and lists it for secrets.env.template.

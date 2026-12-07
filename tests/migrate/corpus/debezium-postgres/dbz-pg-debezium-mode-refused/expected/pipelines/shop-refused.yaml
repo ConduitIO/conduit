@@ -12,6 +12,8 @@ pipelines:
           debezium.compat: ${KC_SHOP_REFUSED_DEBEZIUM_COMPAT}
           debezium.enabled: "true"
           debezium.topic.prefix: shop
+          logrepl.publicationName: conduit_shop_refused_5c2b3e74
+          logrepl.slotName: conduit_shop_refused_5c2b3e74
           sdk.schema.extract.key.enabled: "false"
           sdk.schema.extract.payload.enabled: "false"
           snapshotMode: never
@@ -29,6 +31,7 @@ pipelines:
             settings:
               debezium.compat: ${KC_SHOP_REFUSED_DEBEZIUM_COMPAT}
               debezium.extended.headers.enabled: ${KC_SHOP_REFUSED_DEBEZIUM_EXTENDED_HEADERS}
+              key.converter: ${KC_SHOP_REFUSED_KEY_CONVERTER}
               value.converter: json
     dead-letter-queue:
       window-size: 1

@@ -145,6 +145,9 @@ func TestNamedAcceptance_EverySMTRefusalCodeIsListed(t *testing.T) {
 		is.True(slices.Contains(NamedAcceptanceCodes, code)) // a refusal code that plain --accept-gaps accepts
 	}
 	for _, code := range NamedAcceptanceCodes {
+		if code == kcmigrate.CodeDebeziumModeRefused.Reason() {
+			continue // the Debezium Postgres rules write it, not the smt package
+		}
 		is.True(slices.Contains(smt.RefusalCodes(), code)) // a named code the smt package never writes
 	}
 }

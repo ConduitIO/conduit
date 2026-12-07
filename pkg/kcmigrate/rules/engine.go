@@ -461,20 +461,13 @@ func branchEmit(r *Rule, b ValueBranch) *Action {
 	return r.Emit
 }
 
-// DefaultNotes returns the connector-level notes for the upstream defaults
-// that apply to c: every default of the class file and of the shared file
-// whose key c does not set (nor the worker, for a default marked worker).
-// An unknown class has no notes: all its keys already block.
-func (e *Engine) DefaultNotes(c kcmigrate.Connector, workerKeys map[string]bool) []kcmigrate.Note {
-	f, ok := e.classes[c.Class]
-	if !ok {
-		return nil
-	}
+// keysSet is the keys c sets, a legacy alias counting for the key it stands
+// for (table.whitelist is table.include.list), so the key's absent-default note
+// must not fire.
+func (e *Engine) keysSet(f *File, c kcmigrate.Connector) map[string]bool {
 	set := map[string]bool{}
 	for _, kv := range c.Config {
 		set[kv.Key] = true
-		// A legacy alias sets the key it stands for (table.whitelist is
-		// table.include.list), so the key's absent-default note must not fire.
 		for _, file := range []*File{f, e.shared} {
 			if file == nil {
 				continue
@@ -484,6 +477,19 @@ func (e *Engine) DefaultNotes(c kcmigrate.Connector, workerKeys map[string]bool)
 			}
 		}
 	}
+	return set
+}
+
+// DefaultNotes returns the connector-level notes for the upstream defaults
+// that apply to c: every default of the class file and of the shared file
+// whose key c does not set (nor the worker, for a default marked worker).
+// An unknown class has no notes: all its keys already block.
+func (e *Engine) DefaultNotes(c kcmigrate.Connector, workerKeys map[string]bool) []kcmigrate.Note {
+	f, ok := e.classes[c.Class]
+	if !ok {
+		return nil
+	}
+	set := e.keysSet(f, c)
 	var notes []kcmigrate.Note
 	// A class that restates a key's default replaces the shared one, even
 	// with no note: the shared note describes the shared behavior, and the

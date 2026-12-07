@@ -3,7 +3,9 @@ id: dbz-pg-debezium-mode-refused
 family: debezium-postgres
 description: >-
   What Debezium-compatible output cannot reproduce exactly, each refused with a code and
-  a reason instead of written as an approximation (#3683): decoderbufs, a topic delimiter
+  a reason instead of written as an approximation (#3683), and each needing its own
+  --accept-gap-code kc.debezium_mode_refused (plain --accept-gaps would run the pipeline
+  without the setting, publishing an excluded column among other things): decoderbufs, a topic delimiter
   other than ".", skipped.operations other than t, provide.transaction.metadata=true (no
   transaction topic), non-default handling modes, a column exclusion and
   include.unknown.datatypes (builtin:postgres has no such settings), a snapshot mode the
@@ -23,19 +25,19 @@ expect:
   exitCode: 2
   notes: [kc.resume_unavailable, kc.setting_required, kc.delivery_semantics_differ]
   entries:
-    - {key: plugin.name, status: unsupported, blocking: true, code: kc.key_unsupported}
-    - {key: topic.delimiter, status: unsupported, blocking: true, code: kc.key_unsupported}
-    - {key: skipped.operations, status: unsupported, blocking: true, code: kc.key_unsupported}
-    - {key: provide.transaction.metadata, status: unsupported, blocking: true, code: kc.output_shape_differs}
-    - {key: time.precision.mode, status: unsupported, blocking: true, code: kc.key_unsupported}
-    - {key: decimal.handling.mode, status: unsupported, blocking: true, code: kc.key_unsupported}
-    - {key: column.exclude.list, status: unsupported, blocking: true, code: kc.target_capability_missing}
-    - {key: include.unknown.datatypes, status: unsupported, blocking: true, code: kc.target_capability_missing}
-    - {key: snapshot.mode, status: unsupported, blocking: true, code: kc.key_unsupported}
-    - {key: key.converter, status: unsupported, blocking: true, code: kc.key_unsupported}
-    - {key: value.converter.decimal.format, status: unsupported, blocking: true, code: kc.key_unsupported}
-    - {key: value.converter.replace.null.with.default, status: unsupported, blocking: true, code: kc.key_unsupported}
-    - {key: header.converter, status: unsupported, blocking: true, code: kc.key_unsupported}
+    - {key: plugin.name, status: unsupported, blocking: true, code: kc.debezium_mode_refused}
+    - {key: topic.delimiter, status: unsupported, blocking: true, code: kc.debezium_mode_refused}
+    - {key: skipped.operations, status: unsupported, blocking: true, code: kc.debezium_mode_refused}
+    - {key: provide.transaction.metadata, status: unsupported, blocking: true, code: kc.debezium_mode_refused}
+    - {key: time.precision.mode, status: unsupported, blocking: true, code: kc.debezium_mode_refused}
+    - {key: decimal.handling.mode, status: unsupported, blocking: true, code: kc.debezium_mode_refused}
+    - {key: column.exclude.list, status: unsupported, blocking: true, code: kc.debezium_mode_refused}
+    - {key: include.unknown.datatypes, status: unsupported, blocking: true, code: kc.debezium_mode_refused}
+    - {key: snapshot.mode, status: unsupported, blocking: true, code: kc.debezium_mode_refused}
+    - {key: key.converter, status: unsupported, blocking: true, code: kc.debezium_mode_refused}
+    - {key: value.converter.decimal.format, status: unsupported, blocking: true, code: kc.debezium_mode_refused}
+    - {key: value.converter.replace.null.with.default, status: unsupported, blocking: true, code: kc.debezium_mode_refused}
+    - {key: header.converter, status: unsupported, blocking: true, code: kc.debezium_mode_refused}
 covers:
   - class: io.debezium.connector.postgresql.PostgresConnector
     keys: [plugin.name, topic.delimiter, skipped.operations, provide.transaction.metadata, time.precision.mode, decimal.handling.mode, column.exclude.list, include.unknown.datatypes, snapshot.mode, key.converter, value.converter.decimal.format, value.converter.replace.null.with.default, header.converter]

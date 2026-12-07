@@ -22,6 +22,8 @@ pipelines:
           debezium.topic.delimiter: .
           debezium.topic.prefix: shop
           debezium.unavailable.value.placeholder: __unchanged__
+          logrepl.publicationName: conduit_shop_options_54bb7e86
+          logrepl.slotName: conduit_shop_options_54bb7e86
           sdk.schema.extract.key.enabled: "false"
           sdk.schema.extract.payload.enabled: "false"
           snapshotMode: never

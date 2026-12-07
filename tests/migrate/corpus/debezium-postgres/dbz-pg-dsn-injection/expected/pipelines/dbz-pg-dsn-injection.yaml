@@ -12,6 +12,8 @@ pipelines:
           debezium.compat: ${KC_DBZ_PG_DSN_INJECTION_DEBEZIUM_COMPAT}
           debezium.enabled: "true"
           debezium.topic.prefix: shop
+          logrepl.publicationName: conduit_dbz_pg_dsn_injection_39fcd928
+          logrepl.slotName: conduit_dbz_pg_dsn_injection_39fcd928
           sdk.schema.extract.key.enabled: "false"
           sdk.schema.extract.payload.enabled: "false"
           snapshotMode: never

@@ -198,7 +198,7 @@ func (c *KafkaConnectCommand) ExecuteWithResult(ctx context.Context) (cecdysis.O
 		// pipeline that imports an offset nobody proved (invariant 3).
 		if !c.flags.DryRun {
 			ce := conduiterr.New(kcmigrate.CodeCutoverRequired, "--import-offset needs --dry-run in this version: the cutover that proves the offset is not available yet")
-			ce.Suggestion = "add --dry-run to see where the pipeline would resume. Without --import-offset the migration re-snapshots, which needs --accept-gaps for the blocking entries"
+			ce.Suggestion = "add --dry-run to see where the pipeline would resume. Without --import-offset the pipeline starts at its own replication slot (a Debezium Postgres connector has no snapshot in Debezium mode, any other class may re-read its source), and the blocking entries and notes need --accept-gaps, some of them with --accept-gap-code"
 			return cecdysis.Outcome{}, ce
 		}
 		imports, err = offsetImports(ctx, inputs, format, offsetFlags{

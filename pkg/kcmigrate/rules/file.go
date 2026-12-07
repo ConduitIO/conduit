@@ -264,24 +264,7 @@ func (f *File) validate() error {
 	fail := func(format string, args ...any) {
 		errs = append(errs, cerrors.Errorf("%s: "+format, append([]any{f.name}, args...)...))
 	}
-	if f.RulesVersion != 1 {
-		fail("rulesVersion must be 1")
-	}
-	switch f.Scope {
-	case ScopeSource, ScopeSink:
-		if f.Class == "" {
-			fail("scope %s needs a class", f.Scope)
-		}
-	case ScopeShared, ScopeWorker:
-		if f.Class != "" || len(f.Emits) > 0 {
-			fail("scope %s has no class and no emits", f.Scope)
-		}
-	default:
-		fail("unknown scope %q", f.Scope)
-	}
-	if f.Upstream.Name == "" || f.Upstream.Version == "" {
-		fail("upstream needs name and version")
-	}
+	errs = append(errs, f.validateHeader()...)
 	errs = append(errs, f.validatePipeline()...)
 	seen := map[string]bool{}
 	for i := range f.Keys {
@@ -300,6 +283,50 @@ func (f *File) validate() error {
 		for _, err := range r.validateSMTChain(f.Scope) {
 			fail("key %s: %v", id, err)
 		}
+	}
+	errs = append(errs, f.validateWithTransforms()...)
+	errs = append(errs, f.validateDefaults()...)
+	for _, r := range f.Keys {
+		if r.AliasOf != "" && !seen[r.AliasOf] {
+			fail("key %s: aliasOf %q has no exact rule in this file", r.Key, r.AliasOf)
+		}
+	}
+	return cerrors.Join(errs...)
+}
+
+// validateHeader checks the file's version, scope, class and upstream.
+func (f *File) validateHeader() []error {
+	var errs []error
+	fail := func(format string, args ...any) {
+		errs = append(errs, cerrors.Errorf("%s: "+format, append([]any{f.name}, args...)...))
+	}
+	if f.RulesVersion != 1 {
+		fail("rulesVersion must be 1")
+	}
+	switch f.Scope {
+	case ScopeSource, ScopeSink:
+		if f.Class == "" {
+			fail("scope %s needs a class", f.Scope)
+		}
+	case ScopeShared, ScopeWorker:
+		if f.Class != "" || len(f.Emits) > 0 {
+			fail("scope %s has no class and no emits", f.Scope)
+		}
+	default:
+		fail("unknown scope %q", f.Scope)
+	}
+	if f.Upstream.Name == "" || f.Upstream.Version == "" {
+		fail("upstream needs name and version")
+	}
+	return errs
+}
+
+// validateWithTransforms checks the withTransforms rules like keys, and that a
+// shared rule has nothing else.
+func (f *File) validateWithTransforms() []error {
+	var errs []error
+	fail := func(format string, args ...any) {
+		errs = append(errs, cerrors.Errorf("%s: "+format, append([]any{f.name}, args...)...))
 	}
 	altSeen := map[string]bool{}
 	for i := range f.WithTransforms {
@@ -326,13 +353,7 @@ func (f *File) validate() error {
 			fail("withTransforms key %s: %v", id, err)
 		}
 	}
-	errs = append(errs, f.validateDefaults()...)
-	for _, r := range f.Keys {
-		if r.AliasOf != "" && !seen[r.AliasOf] {
-			fail("key %s: aliasOf %q has no exact rule in this file", r.Key, r.AliasOf)
-		}
-	}
-	return cerrors.Join(errs...)
+	return errs
 }
 
 func (f *File) validateDefaults() []error {
@@ -480,8 +501,8 @@ func (r *Rule) validateBranch(i int, values map[string]bool) []error {
 	switch {
 	case b.Otherwise && !last, !b.Otherwise && last:
 		errs = append(errs, cerrors.New("values must end with exactly one otherwise branch"))
-	case b.Otherwise && (b.Status != kcmigrate.StatusUnsupported || !b.Blocking || b.Code != kcmigrate.CodeKeyUnsupported.Reason()):
-		errs = append(errs, cerrors.New("the otherwise branch must be unsupported, blocking, kc.key_unsupported"))
+	case b.Otherwise && (b.Status != kcmigrate.StatusUnsupported || !b.Blocking || !otherwiseCode(b.Code)):
+		errs = append(errs, cerrors.New("the otherwise branch must be unsupported, blocking, kc.key_unsupported or kc.debezium_mode_refused"))
 	case !b.Otherwise && len(b.Match) == 0 && b.Pattern == "":
 		errs = append(errs, cerrors.New("a value branch needs match or pattern"))
 	case b.Otherwise && (len(b.Match) > 0 || b.Pattern != ""):
@@ -616,4 +637,11 @@ func (n NoteSpec) valid() bool {
 	}
 	_, ok := conduiterr.LookupCode(n.Code)
 	return ok && strings.HasPrefix(n.Code, "kc.") && n.Reason != "" && (!n.Blocking || n.Fix != "")
+}
+
+// otherwiseCode reports whether code may be the code of an otherwise branch:
+// kc.key_unsupported, or kc.debezium_mode_refused for a Debezium Postgres
+// setting whose refusal needs a named acceptance.
+func otherwiseCode(code string) bool {
+	return code == kcmigrate.CodeKeyUnsupported.Reason() || code == kcmigrate.CodeDebeziumModeRefused.Reason()
 }

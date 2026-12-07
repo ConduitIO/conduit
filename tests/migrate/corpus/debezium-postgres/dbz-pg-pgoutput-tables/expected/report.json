@@ -169,7 +169,7 @@
             "pointer": "/config/slot.name"
           },
           "code": "kc.key_approximated",
-          "reason": "Conduit creates its own replication slot (logrepl.slotName, default conduitslot) so rollback stays possible; Debezium's slot is not reused.",
+          "reason": "The pipeline gets its own replication slot, logrepl.slotName `conduit_<connector name>_<hash>` (never Debezium's, and never one another migrated pipeline uses), so rollback stays possible and the overlap handoff has two slots; Debezium's slot is not reused.",
           "blocking": false
         },
         {
@@ -180,7 +180,7 @@
             "pointer": "/config/publication.name"
           },
           "code": "kc.key_approximated",
-          "reason": "Conduit creates its own publication (logrepl.publicationName, default conduitpub); Debezium's publication is not reused.",
+          "reason": "The pipeline gets its own publication, logrepl.publicationName `conduit_<connector name>_<hash>` (never one another migrated pipeline uses); Debezium's publication is not reused.",
           "blocking": false
         },
         {
@@ -208,21 +208,21 @@
         {
           "code": "kc.setting_required",
           "reason": "The Kafka Connect config does not say which Debezium version wrote the topics, and the Debezium output differs between versions (the source block of every event). The pipeline sets debezium.compat to ${KC_INVENTORY_CONNECTOR_DEBEZIUM_COMPAT} on the source and on debezium.encode instead of guessing.",
-          "fix": "Set KC_INVENTORY_CONNECTOR_DEBEZIUM_COMPAT to 2.6 for Debezium 2.6 up to 3.4, or 3.5 for Debezium 3.5 and later (see the Debezium-compatible output guide), in the environment (see secrets.env.template).",
+          "fix": "Set KC_INVENTORY_CONNECTOR_DEBEZIUM_COMPAT to 2.6 for Debezium 2.6 up to 3.4, or 3.5 for Debezium 3.5 and later (see the Debezium-compatible output guide), in the environment (see secrets.env.template) and list it in --env.allow.",
           "blocking": true,
           "rule": "debezium-postgres/debezium.compat"
         },
         {
           "code": "kc.setting_required",
           "reason": "The config does not set extended.headers.enabled, whose default depends on the Debezium version (true from 3.3, false before), and the encoder writes the four __debezium.context.* headers only when it is true. The encoder sets debezium.extended.headers.enabled to ${KC_INVENTORY_CONNECTOR_DEBEZIUM_EXTENDED_HEADERS} instead of guessing.",
-          "fix": "Set KC_INVENTORY_CONNECTOR_DEBEZIUM_EXTENDED_HEADERS to true if the Debezium that wrote the topics is 3.3 or later, otherwise false, in the environment (see secrets.env.template).",
+          "fix": "Set KC_INVENTORY_CONNECTOR_DEBEZIUM_EXTENDED_HEADERS to true if the Debezium that wrote the topics is 3.3 or later, otherwise false, in the environment (see secrets.env.template) and list it in --env.allow.",
           "blocking": true,
           "rule": "debezium-postgres/debezium.extended.headers.enabled"
         },
         {
           "code": "kc.setting_required",
           "reason": "The connector does not set key.converter, so Kafka Connect used the worker's or its own default, which migrate cannot see. debezium.encode writes the Confluent AvroConverter's bytes unless told otherwise, so the encoder sets key.converter to ${KC_INVENTORY_CONNECTOR_KEY_CONVERTER} instead of leaving that default.",
-          "fix": "Set KC_INVENTORY_CONNECTOR_KEY_CONVERTER to json for the JsonConverter or avro for the Confluent AvroConverter (avro needs `--schema-registry.type confluent` when you run Conduit), in the environment (see secrets.env.template), or pass the worker file with --worker.",
+          "fix": "Set KC_INVENTORY_CONNECTOR_KEY_CONVERTER to json for the JsonConverter or avro for the Confluent AvroConverter (avro needs `--schema-registry.type confluent` when you run Conduit), in the environment (see secrets.env.template) and list it in --env.allow, or pass the worker file with --worker.",
           "blocking": true,
           "rule": "debezium-postgres/key.converter"
         },
@@ -236,7 +236,7 @@
         {
           "code": "kc.setting_required",
           "reason": "The connector does not set value.converter, so Kafka Connect used the worker's or its own default, which migrate cannot see. debezium.encode writes the Confluent AvroConverter's bytes unless told otherwise, so the encoder sets value.converter to ${KC_INVENTORY_CONNECTOR_VALUE_CONVERTER} instead of leaving that default.",
-          "fix": "Set KC_INVENTORY_CONNECTOR_VALUE_CONVERTER to json for the JsonConverter or avro for the Confluent AvroConverter (avro needs `--schema-registry.type confluent` when you run Conduit), in the environment (see secrets.env.template), or pass the worker file with --worker.",
+          "fix": "Set KC_INVENTORY_CONNECTOR_VALUE_CONVERTER to json for the JsonConverter or avro for the Confluent AvroConverter (avro needs `--schema-registry.type confluent` when you run Conduit), in the environment (see secrets.env.template) and list it in --env.allow, or pass the worker file with --worker.",
           "blocking": true,
           "rule": "debezium-postgres/value.converter"
         },

@@ -276,21 +276,19 @@ func resolveResumeUnavailable(entries []kcmigrate.Entry) {
 }
 
 // resolveResumeNote is resolveResumeUnavailable for the Debezium Postgres
-// class's note: the offset was read and accepted, so the note no longer says
-// the offset import was not requested, but the pipeline migrate writes still
-// starts at its own slot, which the note keeps saying. It stays out of the
-// way of --accept-gaps the same way the entries do: it is no longer blocking
-// because there is nothing for --accept-gaps to accept, and the Resume
-// section of the report carries what an import would do.
+// class's note, and it keeps the note blocking: the offset was read and
+// accepted, but the pipeline migrate writes does not import it, so it still
+// starts at its own slot. Only the text changes, to say the offset was read. A
+// caller that gets an offset import (the CLI, MCP, the cutover) must not find
+// the gap closed by anything but a pipeline that imports the offset
+// (invariant 3).
 func resolveResumeNote(notes []kcmigrate.Note) {
 	for i := range notes {
 		n := &notes[i]
-		if n.Code != kcmigrate.CodeResumeUnavailable.Reason() || !n.Blocking || n.Rule != DebeziumPostgresResumeRule {
+		if n.Code != kcmigrate.CodeResumeUnavailable.Reason() || n.Rule != DebeziumPostgresResumeRule {
 			continue
 		}
-		n.Blocking = false
-		n.Reason = "Debezium's committed offset was read by --import-offset and the Postgres connector's offset checks accepted it (see resume), but this version does not write a pipeline that imports it: a pipeline migrate writes starts at the consistent point of its own new replication slot, and the checks that need Postgres have not run."
-		n.Fix = "Run the cutover once it is available; until then use the overlap handoff (docs/design-documents/20261204-debezium-postgres-cutover-overlap-handoff.md), or keep this connector on Kafka Connect."
+		n.Reason = "Debezium's committed offset was read by --import-offset and the Postgres connector's offset checks accepted it (see resume), but this version does not write a pipeline that imports it: a pipeline migrate writes starts at the consistent point of its own new replication slot, and the checks that need Postgres have not run. Changes committed between the last event Debezium delivered and that point are in neither topic if Debezium is stopped before the pipeline has started."
 	}
 }
 
@@ -550,6 +548,10 @@ func secretsTemplate(runs []connectorRun) ([]byte, error) {
 	}
 	var b strings.Builder
 	b.WriteString("# Environment variables the migrated pipelines reference. migrate never writes their values.\n")
+	// Conduit expands ${NAME} in a pipeline file only for the names on its
+	// allow list (env.allow); a pipeline that names another one does not start.
+	b.WriteString("# Conduit expands a variable in a pipeline file only if it is on its allow list, so start it with\n")
+	b.WriteString("# --env.allow " + strings.Join(order, ",") + "\n")
 	for _, env := range order {
 		if !shellName.MatchString(env) {
 			return nil, conduiterr.New(conduiterr.CodeInternal, fmt.Sprintf("migrate produced the variable name %q, which is not a shell variable name", env))
@@ -666,6 +668,9 @@ var NamedAcceptanceRules = []string{
 	// blanket flag must not run it (invariant 3); the overlap handoff is the
 	// procedure, and --accept-gap-code kc.resume_unavailable says it is chosen.
 	DebeziumPostgresResumeRule,
+	// An absent plugin.name is decoderbufs, which the mode is not verified
+	// against; dropping the note would run it on pgoutput.
+	"debezium-postgres/defaults/plugin.name",
 	kcmigrate.RuleOffsetImport,
 	emit.FinishJDBCSink + "/delete-not-enabled",
 	emit.FinishJDBCSink + "/delete-enabled",
@@ -691,6 +696,10 @@ var NamedAcceptanceCodes = []string{
 	kcmigrate.CodeSMTClassUnverified.Reason(),
 	kcmigrate.CodeSMTConverterDefault.Reason(),
 	kcmigrate.CodeSMTDebeziumOutput.Reason(),
+	// A Debezium Postgres setting the Debezium mode cannot reproduce: dropping it
+	// publishes an excluded or masked column, or writes other bytes, operations
+	// or topics than the connector did (invariant 6).
+	kcmigrate.CodeDebeziumModeRefused.Reason(),
 }
 
 // NeedsNamedAcceptance reports whether --accept-gaps alone does not accept n.

@@ -161,6 +161,15 @@ Kafka destination with `key.converter`, `value.converter`, `key.json.schemas.ena
 and the pipeline the halting dead-letter queue (`window-size: 1`, `window-nack-threshold: 0`) whatever the config says,
 because the start checks refuse anything else. The report says which key became which setting (`target.configPath`).
 
+**Slot and publication.** The source always gets `logrepl.slotName` and `logrepl.publicationName` of
+`conduit_<connector name>_<8 hex digits of its hash>` (at most 63 bytes, a valid Postgres identifier), never
+Debezium's names and never the connector's defaults. Two migrated connectors on one database therefore never share
+either, whatever they are called. Debezium keeps its own slot, which the overlap handoff needs.
+
+**Fill the variables, and allow them.** Conduit expands a `${VAR}` in a pipeline file only for the names on its allow
+list, so start it with `--env.allow` naming every variable of `secrets.env.template` (the template's header lists them
+as one line). A pipeline that names another variable does not start.
+
 **What the config cannot say, you fill in.** Debezium's version is not in a connector config, and the output differs
 by version, so the pipeline sets `debezium.compat` on the source and the encoder to `${KC_<NAME>_DEBEZIUM_COMPAT}`
 (`2.6` for Debezium 2.6 up to 3.4, `3.5` for 3.5 and later) and, when the config does not set
@@ -179,20 +188,26 @@ runs, wait until Debezium's committed offset has passed the slot's consistent po
 the overlap reach the topics twice. `--accept-gaps` alone does not accept this note: it takes
 `--accept-gap-code kc.resume_unavailable`, which writes the pipeline running and does not make the handoff.
 
-**What is refused, each with its code and a fix.** Nothing is written as an approximation.
+**What is refused, each with its code and a fix.** Nothing is written as an approximation, and plain
+`--accept-gaps` does not accept a refusal: the pipeline would run without the setting, so it would publish a column
+the connector excluded or masked, or write other bytes, operations or topics. Each refusal carries
+`kc.debezium_mode_refused` (the absent `plugin.name` note carries `kc.default_differs`), and
+`--accept-gap-code kc.debezium_mode_refused` accepts them, next to `--accept-gap-code kc.resume_unavailable` for where
+the pipeline starts. A refused converter is written as a variable on the encoder, so
+accepting it still does not leave the encoder on its Avro default.
 
 | Key | Refused when | Code |
 | --- | --- | --- |
-| `plugin.name` | `decoderbufs` or absent (the default). The output is verified against Debezium reading `pgoutput` | `kc.key_unsupported`, `kc.default_differs` |
-| `key.converter`, `value.converter` | not `JsonConverter`. The Confluent `AvroConverter` needs registry settings in Conduit's engine configuration, which migrate does not write | `kc.key_unsupported` |
-| `*.converter.replace.null.with.default` | `false`: the encoder always writes a column's default in place of NULL, as the converter does by default | `kc.key_unsupported` |
-| `*.converter.decimal.format` | the key and the value differ (an unset side is `BASE64`): the encoder has one `json.decimal.format` | `kc.key_unsupported` |
-| other `*.converter.*`, `header.converter` | any setting the encoder has no counterpart for; a header converter other than `SimpleHeaderConverter` | `kc.key_unsupported` |
-| `time.precision.mode`, `decimal.handling.mode`, `binary.handling.mode`, `interval.handling.mode`, `hstore.handling.mode` | not Debezium's default | `kc.key_unsupported` |
-| `skipped.operations`, `topic.delimiter`, `topic.naming.strategy`, schema and field name adjustment | not the default | `kc.key_unsupported` |
-| `provide.transaction.metadata` | `true`: the `<prefix>.transaction` topic is not produced | `kc.output_shape_differs` |
-| `column.include.list`, `column.exclude.list`, `message.key.columns`, `message.prefix.*`, `include.unknown.datatypes` | set: the source has no such setting | `kc.target_capability_missing` |
-| `snapshot.mode` | anything but `initial`, `never` and `no_data` | `kc.key_unsupported` |
+| `plugin.name` | `decoderbufs` or absent (the default). The output is verified against Debezium reading `pgoutput` | `kc.debezium_mode_refused` |
+| `key.converter`, `value.converter` | not `JsonConverter`. The Confluent `AvroConverter` needs registry settings in Conduit's engine configuration, which migrate does not write | `kc.debezium_mode_refused` |
+| `*.converter.replace.null.with.default` | `false`: the encoder always writes a column's default in place of NULL, as the converter does by default | `kc.debezium_mode_refused` |
+| `*.converter.decimal.format` | the key and the value differ (an unset side is `BASE64`): the encoder has one `json.decimal.format` | `kc.debezium_mode_refused` |
+| other `*.converter.*`, `header.converter` | any setting the encoder has no counterpart for; a header converter other than `SimpleHeaderConverter` | `kc.debezium_mode_refused` |
+| `time.precision.mode`, `decimal.handling.mode`, `binary.handling.mode`, `interval.handling.mode`, `hstore.handling.mode` | not Debezium's default | `kc.debezium_mode_refused` |
+| `skipped.operations`, `topic.delimiter`, `topic.naming.strategy`, schema and field name adjustment | not the default | `kc.debezium_mode_refused` |
+| `provide.transaction.metadata` | `true`: the `<prefix>.transaction` topic is not produced | `kc.debezium_mode_refused` |
+| `column.include.list`, `column.exclude.list`, `message.key.columns`, `message.prefix.*`, `include.unknown.datatypes` | set: the source has no such setting | `kc.debezium_mode_refused` |
+| `snapshot.mode` | anything but `initial`, `never` and `no_data` | `kc.debezium_mode_refused` |
 | `producer.override.acks` | not `all` | `kc.delivery_semantics_differ` |
 | converters set in the **worker** file | any but `ByteArrayConverter`: a worker converter is inherited by every connector, so it blocks them all | `kc.key_unsupported` |
 

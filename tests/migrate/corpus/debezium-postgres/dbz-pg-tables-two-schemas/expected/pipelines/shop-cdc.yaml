@@ -12,6 +12,8 @@ pipelines:
           debezium.compat: ${KC_SHOP_CDC_DEBEZIUM_COMPAT}
           debezium.enabled: "true"
           debezium.topic.prefix: shop
+          logrepl.publicationName: conduit_shop_cdc_2ec34334
+          logrepl.slotName: conduit_shop_cdc_2ec34334
           sdk.schema.extract.key.enabled: "false"
           sdk.schema.extract.payload.enabled: "false"
           snapshotMode: never

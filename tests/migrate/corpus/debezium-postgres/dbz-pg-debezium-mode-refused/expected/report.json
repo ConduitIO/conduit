@@ -125,7 +125,7 @@
             "file": "connector.json",
             "pointer": "/config/plugin.name"
           },
-          "code": "kc.key_unsupported",
+          "code": "kc.debezium_mode_refused",
           "reason": "The Debezium-compatible output is verified against Debezium reading pgoutput. decoderbufs delivers some values differently (unchanged TOAST columns, some types), so the bytes are not shown to match.",
           "fix": "Set plugin.name=pgoutput on the Kafka Connect connector and compare its output first, or keep this connector on Kafka Connect.",
           "blocking": true
@@ -163,7 +163,7 @@
             "file": "connector.json",
             "pointer": "/config/topic.delimiter"
           },
-          "code": "kc.key_unsupported",
+          "code": "kc.debezium_mode_refused",
           "reason": "A delimiter other than \".\" is not verified against real Debezium output in this version.",
           "fix": "Set topic.delimiter to \".\", or keep this connector on Kafka Connect.",
           "blocking": true
@@ -175,7 +175,7 @@
             "file": "connector.json",
             "pointer": "/config/skipped.operations"
           },
-          "code": "kc.key_unsupported",
+          "code": "kc.debezium_mode_refused",
           "reason": "Only skipped.operations=t is supported. The source does not write truncate events (and debezium.encode refuses them), and it cannot skip other operations.",
           "fix": "Set skipped.operations=t, or keep this connector on Kafka Connect.",
           "blocking": true
@@ -187,7 +187,7 @@
             "file": "connector.json",
             "pointer": "/config/provide.transaction.metadata"
           },
-          "code": "kc.output_shape_differs",
+          "code": "kc.debezium_mode_refused",
           "reason": "With provide.transaction.metadata=true Debezium writes BEGIN and END events to the <prefix>.transaction topic and fills each event's transaction block. The Debezium-compatible output fills the block but does not produce the transaction topic, so consumers of that topic would get nothing.",
           "fix": "Keep this connector on Kafka Connect, or accept the missing transaction topic with --accept-gaps.",
           "blocking": true
@@ -199,7 +199,7 @@
             "file": "connector.json",
             "pointer": "/config/time.precision.mode"
           },
-          "code": "kc.key_unsupported",
+          "code": "kc.debezium_mode_refused",
           "reason": "Only time.precision.mode=adaptive is supported by the Debezium-compatible output mode; another value would change what the events hold.",
           "fix": "Set time.precision.mode=adaptive, or keep this connector on Kafka Connect.",
           "blocking": true
@@ -211,7 +211,7 @@
             "file": "connector.json",
             "pointer": "/config/decimal.handling.mode"
           },
-          "code": "kc.key_unsupported",
+          "code": "kc.debezium_mode_refused",
           "reason": "Only decimal.handling.mode=precise is supported by the Debezium-compatible output mode; another value would change what the events hold.",
           "fix": "Set decimal.handling.mode=precise, or keep this connector on Kafka Connect.",
           "blocking": true
@@ -223,7 +223,7 @@
             "file": "connector.json",
             "pointer": "/config/column.exclude.list"
           },
-          "code": "kc.target_capability_missing",
+          "code": "kc.debezium_mode_refused",
           "reason": "column.exclude.list would become debezium.column.exclude.list, which builtin:postgres does not have. Writing nothing would put every column in the events.",
           "fix": "Keep this connector on Kafka Connect.",
           "blocking": true
@@ -235,7 +235,7 @@
             "file": "connector.json",
             "pointer": "/config/include.unknown.datatypes"
           },
-          "code": "kc.target_capability_missing",
+          "code": "kc.debezium_mode_refused",
           "reason": "include.unknown.datatypes would become debezium.include.unknown.datatypes, which builtin:postgres does not have. In Debezium mode a column of a type the mode does not map stops the pipeline (debezium.unsupported_type); it is never left out of the event or written as bytes.",
           "fix": "Keep this connector on Kafka Connect.",
           "blocking": true
@@ -247,7 +247,7 @@
             "file": "connector.json",
             "pointer": "/config/snapshot.mode"
           },
-          "code": "kc.key_unsupported",
+          "code": "kc.debezium_mode_refused",
           "reason": "This snapshot mode has no Conduit equivalent (the Debezium-compatible output has no snapshot, so only initial, never and no_data can be written).",
           "fix": "Use snapshot.mode=initial, never or no_data, or keep this connector on Kafka Connect.",
           "blocking": true
@@ -271,7 +271,7 @@
             "file": "connector.json",
             "pointer": "/config/key.converter"
           },
-          "code": "kc.key_unsupported",
+          "code": "kc.debezium_mode_refused",
           "reason": "debezium.encode can write the Confluent AvroConverter's bytes, but that needs a Confluent Schema Registry in Conduit's engine configuration (--schema-registry.type confluent and the registry's url and credentials), which migrate does not write.",
           "fix": "Keep this connector on Kafka Connect, or write the pipeline's key.converter and the engine's registry settings by hand (see the Debezium-compatible output guide).",
           "blocking": true
@@ -283,7 +283,7 @@
             "file": "connector.json",
             "pointer": "/config/key.converter.schema.registry.url"
           },
-          "code": "kc.key_unsupported",
+          "code": "kc.debezium_mode_refused",
           "reason": "A converter setting that debezium.encode has no counterpart for; it could change the key bytes.",
           "fix": "Remove the setting if the converter ignores it, or keep this connector on Kafka Connect.",
           "blocking": true
@@ -308,7 +308,7 @@
             "file": "connector.json",
             "pointer": "/config/value.converter.decimal.format"
           },
-          "code": "kc.key_unsupported",
+          "code": "kc.debezium_mode_refused",
           "reason": "key.converter.decimal.format and value.converter.decimal.format differ (an unset one is BASE64); debezium.encode has one json.decimal.format for both, so one side would write decimals the other way.",
           "fix": "Set the same decimal.format on the key and the value converter in the Kafka Connect config, or keep this connector on Kafka Connect.",
           "blocking": true
@@ -320,7 +320,7 @@
             "file": "connector.json",
             "pointer": "/config/value.converter.replace.null.with.default"
           },
-          "code": "kc.key_unsupported",
+          "code": "kc.debezium_mode_refused",
           "reason": "With replace.null.with.default=false the converter writes NULL where the column has a default. debezium.encode always writes the default, as the converter does by default, so the bytes would differ for every NULL in a column with a default.",
           "fix": "Set value.converter.replace.null.with.default=true (or remove it) and check that consumers accept the defaults, or keep this connector on Kafka Connect.",
           "blocking": true
@@ -332,7 +332,7 @@
             "file": "connector.json",
             "pointer": "/config/header.converter"
           },
-          "code": "kc.key_unsupported",
+          "code": "kc.debezium_mode_refused",
           "reason": "debezium.encode writes headers with SimpleHeaderConverter only; another header converter would write other bytes.",
           "fix": "Keep this connector on Kafka Connect, or use the default header converter.",
           "blocking": true
@@ -356,14 +356,14 @@
         {
           "code": "kc.setting_required",
           "reason": "The Kafka Connect config does not say which Debezium version wrote the topics, and the Debezium output differs between versions (the source block of every event). The pipeline sets debezium.compat to ${KC_SHOP_REFUSED_DEBEZIUM_COMPAT} on the source and on debezium.encode instead of guessing.",
-          "fix": "Set KC_SHOP_REFUSED_DEBEZIUM_COMPAT to 2.6 for Debezium 2.6 up to 3.4, or 3.5 for Debezium 3.5 and later (see the Debezium-compatible output guide), in the environment (see secrets.env.template).",
+          "fix": "Set KC_SHOP_REFUSED_DEBEZIUM_COMPAT to 2.6 for Debezium 2.6 up to 3.4, or 3.5 for Debezium 3.5 and later (see the Debezium-compatible output guide), in the environment (see secrets.env.template) and list it in --env.allow.",
           "blocking": true,
           "rule": "debezium-postgres/debezium.compat"
         },
         {
           "code": "kc.setting_required",
           "reason": "The config does not set extended.headers.enabled, whose default depends on the Debezium version (true from 3.3, false before), and the encoder writes the four __debezium.context.* headers only when it is true. The encoder sets debezium.extended.headers.enabled to ${KC_SHOP_REFUSED_DEBEZIUM_EXTENDED_HEADERS} instead of guessing.",
-          "fix": "Set KC_SHOP_REFUSED_DEBEZIUM_EXTENDED_HEADERS to true if the Debezium that wrote the topics is 3.3 or later, otherwise false, in the environment (see secrets.env.template).",
+          "fix": "Set KC_SHOP_REFUSED_DEBEZIUM_EXTENDED_HEADERS to true if the Debezium that wrote the topics is 3.3 or later, otherwise false, in the environment (see secrets.env.template) and list it in --env.allow.",
           "blocking": true,
           "rule": "debezium-postgres/debezium.extended.headers.enabled"
         },

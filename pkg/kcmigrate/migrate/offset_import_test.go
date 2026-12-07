@@ -34,7 +34,7 @@ func runWithOffset(t *testing.T, found offsets.Found, accept bool, codes ...stri
 	out := offsets.Plan(found)
 	res, err := Run(context.Background(), e, withValidator(Request{
 		ConduitVersion: "v", RequiredSettings: BuiltinRequired, AcceptGaps: accept, AcceptCodes: codes,
-		Inputs:        []kcmigrate.Input{in("pg.properties", pgBase+"snapshot.mode=never\ntable.include.list=public.orders\n")},
+		Inputs:        []kcmigrate.Input{in("pg.properties", pgBase+"plugin.name=pgoutput\nsnapshot.mode=never\ntable.include.list=public.orders\n")},
 		OffsetImports: map[string]OffsetImport{"pg": {Resume: out.Resume, Notes: out.Notes}},
 	}))
 	if err != nil {
@@ -61,14 +61,14 @@ func TestOffsetImport_ReadableOffsetDescribesTheResume(t *testing.T) {
 		is.True(n.Rule != "dbzoffset")
 	}
 	// The Debezium-mode pipeline has no snapshot and does not import the offset:
-	// the class's kc.resume_unavailable note no longer says the import was not
-	// requested once the offset is readable, and still says the pipeline starts
+	// the class's kc.resume_unavailable note says the offset was read once it is
+	// readable, stays blocking, and says the pipeline starts
 	// at its own slot (#3683).
 	var seen bool
 	for _, n := range rc.Notes {
 		if n.Code == "kc.resume_unavailable" {
 			seen = true
-			is.True(!n.Blocking)
+			is.True(n.Blocking) // not closed by an offset nothing imports
 			is.True(strings.Contains(n.Reason, "starts at the consistent point of its own new replication slot"))
 		}
 	}

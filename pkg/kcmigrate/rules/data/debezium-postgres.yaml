@@ -117,7 +117,7 @@ keys:
   - key: database.initial.statements
     status: unsupported
     blocking: true
-    code: kc.key_unsupported
+    code: kc.debezium_mode_refused
     reason: Session statements (SET TIME ZONE, SET ROLE) can change what is read.
     fix: Apply the statements at the role or database level, or keep this connector on Kafka Connect.
     diff: behavior
@@ -140,24 +140,24 @@ keys:
       - match: [decoderbufs]
         status: unsupported
         blocking: true
-        code: kc.key_unsupported
+        code: kc.debezium_mode_refused
         reason: The Debezium-compatible output is verified against Debezium reading pgoutput. decoderbufs delivers some values differently (unchanged TOAST columns, some types), so the bytes are not shown to match.
         fix: Set plugin.name=pgoutput on the Kafka Connect connector and compare its output first, or keep this connector on Kafka Connect.
       - otherwise: true
         status: unsupported
         blocking: true
-        code: kc.key_unsupported
+        code: kc.debezium_mode_refused
         reason: Conduit decodes pgoutput only; this plugin's wire format would differ.
         fix: Use plugin.name=pgoutput, or keep this connector on Kafka Connect.
   - key: slot.name
     status: approximated
     code: kc.key_approximated
-    reason: Conduit creates its own replication slot (logrepl.slotName, default conduitslot) so rollback stays possible; Debezium's slot is not reused.
+    reason: The pipeline gets its own replication slot, logrepl.slotName `conduit_<connector name>_<hash>` (never Debezium's, and never one another migrated pipeline uses), so rollback stays possible and the overlap handoff has two slots; Debezium's slot is not reused.
     diff: identity
   - key: publication.name
     status: approximated
     code: kc.key_approximated
-    reason: Conduit creates its own publication (logrepl.publicationName, default conduitpub); Debezium's publication is not reused.
+    reason: The pipeline gets its own publication, logrepl.publicationName `conduit_<connector name>_<hash>` (never one another migrated pipeline uses); Debezium's publication is not reused.
     diff: identity
   - key: slot.drop.on.stop
     diff: behavior
@@ -349,7 +349,7 @@ keys:
       - otherwise: true
         status: unsupported
         blocking: true
-        code: kc.key_unsupported
+        code: kc.debezium_mode_refused
         reason: A delimiter other than "." is not verified against real Debezium output in this version.
         fix: Set topic.delimiter to ".", or keep this connector on Kafka Connect.
   - key: topic.naming.strategy
@@ -362,7 +362,7 @@ keys:
       - otherwise: true
         status: unsupported
         blocking: true
-        code: kc.key_unsupported
+        code: kc.debezium_mode_refused
         reason: A custom topic naming strategy names topics in code migrate cannot read, and the Debezium-compatible output mode writes the default naming only.
         fix: "Keep this connector on Kafka Connect, or use the default strategy."
   - key: topic.cache.size
@@ -435,35 +435,35 @@ keys:
   - key: column.include.list
     status: unsupported
     blocking: true
-    code: kc.target_capability_missing
+    code: kc.debezium_mode_refused
     reason: column.include.list would become debezium.column.include.list, which builtin:postgres does not have. Writing nothing would put every column in the events.
     fix: "Keep this connector on Kafka Connect."
     diff: behavior
   - key: column.exclude.list
     status: unsupported
     blocking: true
-    code: kc.target_capability_missing
+    code: kc.debezium_mode_refused
     reason: column.exclude.list would become debezium.column.exclude.list, which builtin:postgres does not have. Writing nothing would put every column in the events.
     fix: "Keep this connector on Kafka Connect."
     diff: behavior
   - key: message.key.columns
     status: unsupported
     blocking: true
-    code: kc.target_capability_missing
+    code: kc.debezium_mode_refused
     reason: message.key.columns would become debezium.message.key.columns, which builtin:postgres does not have. Writing nothing would key the events by the primary key.
     fix: "Keep this connector on Kafka Connect."
     diff: behavior
   - key: message.prefix.include.list
     status: unsupported
     blocking: true
-    code: kc.target_capability_missing
+    code: kc.debezium_mode_refused
     reason: message.prefix.include.list would become debezium.message.prefix.include.list, which builtin:postgres does not have. The source stops on the first logical decoding message instead of writing it to <prefix>.message.
     fix: "Keep this connector on Kafka Connect."
     diff: behavior
   - key: message.prefix.exclude.list
     status: unsupported
     blocking: true
-    code: kc.target_capability_missing
+    code: kc.debezium_mode_refused
     reason: message.prefix.exclude.list would become debezium.message.prefix.exclude.list, which builtin:postgres does not have. The source stops on the first logical decoding message instead of writing it to <prefix>.message.
     fix: "Keep this connector on Kafka Connect."
     diff: behavior
@@ -477,13 +477,13 @@ keys:
       - otherwise: true
         status: unsupported
         blocking: true
-        code: kc.key_unsupported
+        code: kc.debezium_mode_refused
         reason: Only skipped.operations=t is supported. The source does not write truncate events (and debezium.encode refuses them), and it cannot skip other operations.
         fix: Set skipped.operations=t, or keep this connector on Kafka Connect.
   - key: skip.messages.without.change
     status: unsupported
     blocking: true
-    code: kc.key_unsupported
+    code: kc.debezium_mode_refused
     reason: Debezium suppresses events with no change in captured columns; Conduit would emit them.
     fix: Keep this connector on Kafka Connect, or accept the difference with --accept-gaps.
     diff: behavior
@@ -502,7 +502,7 @@ keys:
       - otherwise: true
         status: unsupported
         blocking: true
-        code: kc.key_unsupported
+        code: kc.debezium_mode_refused
         reason: tombstones.on.delete is not true or false.
         fix: Set tombstones.on.delete to true or false.
   - key: provide.transaction.metadata
@@ -516,13 +516,13 @@ keys:
       - match: ["true"]
         status: unsupported
         blocking: true
-        code: kc.output_shape_differs
+        code: kc.debezium_mode_refused
         reason: With provide.transaction.metadata=true Debezium writes BEGIN and END events to the <prefix>.transaction topic and fills each event's transaction block. The Debezium-compatible output fills the block but does not produce the transaction topic, so consumers of that topic would get nothing.
         fix: "Keep this connector on Kafka Connect, or accept the missing transaction topic with --accept-gaps."
       - otherwise: true
         status: unsupported
         blocking: true
-        code: kc.key_unsupported
+        code: kc.debezium_mode_refused
         reason: provide.transaction.metadata is not true or false.
         fix: Set provide.transaction.metadata to true or false.
   - key: time.precision.mode
@@ -536,7 +536,7 @@ keys:
       - otherwise: true
         status: unsupported
         blocking: true
-        code: kc.key_unsupported
+        code: kc.debezium_mode_refused
         reason: "Only time.precision.mode=adaptive is supported by the Debezium-compatible output mode; another value would change what the events hold."
         fix: "Set time.precision.mode=adaptive, or keep this connector on Kafka Connect."
   - key: decimal.handling.mode
@@ -550,7 +550,7 @@ keys:
       - otherwise: true
         status: unsupported
         blocking: true
-        code: kc.key_unsupported
+        code: kc.debezium_mode_refused
         reason: "Only decimal.handling.mode=precise is supported by the Debezium-compatible output mode; another value would change what the events hold."
         fix: "Set decimal.handling.mode=precise, or keep this connector on Kafka Connect."
   - key: binary.handling.mode
@@ -564,7 +564,7 @@ keys:
       - otherwise: true
         status: unsupported
         blocking: true
-        code: kc.key_unsupported
+        code: kc.debezium_mode_refused
         reason: "Only binary.handling.mode=bytes is supported by the Debezium-compatible output mode; another value would change what the events hold."
         fix: "Set binary.handling.mode=bytes, or keep this connector on Kafka Connect."
   - key: interval.handling.mode
@@ -578,7 +578,7 @@ keys:
       - otherwise: true
         status: unsupported
         blocking: true
-        code: kc.key_unsupported
+        code: kc.debezium_mode_refused
         reason: "Only interval.handling.mode=numeric is supported by the Debezium-compatible output mode; another value would change what the events hold."
         fix: "Set interval.handling.mode=numeric, or keep this connector on Kafka Connect."
   - key: hstore.handling.mode
@@ -592,7 +592,7 @@ keys:
       - otherwise: true
         status: unsupported
         blocking: true
-        code: kc.key_unsupported
+        code: kc.debezium_mode_refused
         reason: "Only hstore.handling.mode=json is supported by the Debezium-compatible output mode; another value would change what the events hold."
         fix: "Set hstore.handling.mode=json, or keep this connector on Kafka Connect."
   - key: money.fraction.digits
@@ -605,7 +605,7 @@ keys:
       - otherwise: true
         status: unsupported
         blocking: true
-        code: kc.key_unsupported
+        code: kc.debezium_mode_refused
         reason: money.fraction.digits is not a non-negative integer.
         fix: Set money.fraction.digits to a non-negative integer.
   - key: unavailable.value.placeholder
@@ -616,7 +616,7 @@ keys:
   - key: include.unknown.datatypes
     status: unsupported
     blocking: true
-    code: kc.target_capability_missing
+    code: kc.debezium_mode_refused
     reason: include.unknown.datatypes would become debezium.include.unknown.datatypes, which builtin:postgres does not have. In Debezium mode a column of a type the mode does not map stops the pipeline (debezium.unsupported_type); it is never left out of the event or written as bytes.
     fix: "Keep this connector on Kafka Connect."
     diff: behavior
@@ -631,7 +631,7 @@ keys:
       - otherwise: true
         status: unsupported
         blocking: true
-        code: kc.key_unsupported
+        code: kc.debezium_mode_refused
         reason: "schema.name.adjustment.mode avro and avro_unicode rewrite names, which builtin:postgres has no setting for."
         fix: "Set schema.name.adjustment.mode=none, or keep this connector on Kafka Connect."
   - key: field.name.adjustment.mode
@@ -645,7 +645,7 @@ keys:
       - otherwise: true
         status: unsupported
         blocking: true
-        code: kc.key_unsupported
+        code: kc.debezium_mode_refused
         reason: "field.name.adjustment.mode avro and avro_unicode rewrite names, which builtin:postgres has no setting for."
         fix: "Set field.name.adjustment.mode=none, or keep this connector on Kafka Connect."
   - key: extended.headers.enabled
@@ -663,56 +663,56 @@ keys:
       - otherwise: true
         status: unsupported
         blocking: true
-        code: kc.key_unsupported
+        code: kc.debezium_mode_refused
         reason: extended.headers.enabled is not true or false.
         fix: Set extended.headers.enabled to true or false.
   # --- Masking and converters ---
   - key: {regex: '^column\.mask\.with\.[0-9]+\.chars$'}
     status: unsupported
     blocking: true
-    code: kc.key_unsupported
+    code: kc.debezium_mode_refused
     reason: Column masking is not translated by this version.
     fix: Mask the column in a processor before the destination, or keep this connector on Kafka Connect.
     diff: behavior
   - key: {prefix: column.mask.hash.}
     status: unsupported
     blocking: true
-    code: kc.key_unsupported
+    code: kc.debezium_mode_refused
     reason: Column hashing is not part of Debezium-compatible output mode in v0.21.
     fix: Hash the column in a processor before the destination, or keep this connector on Kafka Connect.
     diff: behavior
   - key: {regex: '^column\.truncate\.to\.[0-9]+\.chars$'}
     status: unsupported
     blocking: true
-    code: kc.key_unsupported
+    code: kc.debezium_mode_refused
     reason: Column truncation is not translated by this version.
     fix: Truncate the column in a processor before the destination, or keep this connector on Kafka Connect.
     diff: behavior
   - key: column.propagate.source.type
     status: unsupported
     blocking: true
-    code: kc.key_unsupported
+    code: kc.debezium_mode_refused
     reason: Source type propagation is not translated by this version.
     fix: Keep this connector on Kafka Connect.
     diff: behavior
   - key: datatype.propagate.source.type
     status: unsupported
     blocking: true
-    code: kc.key_unsupported
+    code: kc.debezium_mode_refused
     reason: Source type propagation is not translated by this version.
     fix: Keep this connector on Kafka Connect.
     diff: behavior
   - key: converters
     status: unsupported
     blocking: true
-    code: kc.key_unsupported
+    code: kc.debezium_mode_refused
     reason: Custom converters are not translated by this version.
     fix: Keep this connector on Kafka Connect.
     diff: behavior
   - key: {prefix: converters.}
     status: unsupported
     blocking: true
-    code: kc.key_unsupported
+    code: kc.debezium_mode_refused
     reason: A custom converter setting; converters are not translated by this version.
     fix: Keep this connector on Kafka Connect.
     diff: behavior
@@ -726,13 +726,13 @@ keys:
       - match: [io.confluent.connect.avro.AvroConverter]
         status: unsupported
         blocking: true
-        code: kc.key_unsupported
+        code: kc.debezium_mode_refused
         reason: debezium.encode can write the Confluent AvroConverter's bytes, but that needs a Confluent Schema Registry in Conduit's engine configuration (--schema-registry.type confluent and the registry's url and credentials), which migrate does not write.
         fix: Keep this connector on Kafka Connect, or write the pipeline's key.converter and the engine's registry settings by hand (see the Debezium-compatible output guide).
       - otherwise: true
         status: unsupported
         blocking: true
-        code: kc.key_unsupported
+        code: kc.debezium_mode_refused
         reason: Debezium mode writes the JsonConverter's or the Confluent AvroConverter's bytes only; the wire format of keys would differ.
         fix: Keep this connector on Kafka Connect until migrate translates the converter.
   - key: value.converter
@@ -745,13 +745,13 @@ keys:
       - match: [io.confluent.connect.avro.AvroConverter]
         status: unsupported
         blocking: true
-        code: kc.key_unsupported
+        code: kc.debezium_mode_refused
         reason: debezium.encode can write the Confluent AvroConverter's bytes, but that needs a Confluent Schema Registry in Conduit's engine configuration (--schema-registry.type confluent and the registry's url and credentials), which migrate does not write.
         fix: Keep this connector on Kafka Connect, or write the pipeline's value.converter and the engine's registry settings by hand (see the Debezium-compatible output guide).
       - otherwise: true
         status: unsupported
         blocking: true
-        code: kc.key_unsupported
+        code: kc.debezium_mode_refused
         reason: Debezium mode writes the JsonConverter's or the Confluent AvroConverter's bytes only; the wire format of values would differ.
         fix: Keep this connector on Kafka Connect until migrate translates the converter.
   - key: header.converter
@@ -764,7 +764,7 @@ keys:
       - otherwise: true
         status: unsupported
         blocking: true
-        code: kc.key_unsupported
+        code: kc.debezium_mode_refused
         reason: debezium.encode writes headers with SimpleHeaderConverter only; another header converter would write other bytes.
         fix: Keep this connector on Kafka Connect, or use the default header converter.
 
@@ -783,7 +783,7 @@ keys:
       - otherwise: true
         status: unsupported
         blocking: true
-        code: kc.key_unsupported
+        code: kc.debezium_mode_refused
         reason: schemas.enable is not true or false.
         fix: Set key.converter.schemas.enable to true or false.
   - key: key.converter.decimal.format
@@ -801,7 +801,7 @@ keys:
       - otherwise: true
         status: unsupported
         blocking: true
-        code: kc.key_unsupported
+        code: kc.debezium_mode_refused
         reason: decimal.format is not BASE64 or NUMERIC.
         fix: Set key.converter.decimal.format to BASE64 or NUMERIC.
   - key: key.converter.replace.null.with.default
@@ -815,13 +815,13 @@ keys:
       - otherwise: true
         status: unsupported
         blocking: true
-        code: kc.key_unsupported
+        code: kc.debezium_mode_refused
         reason: With replace.null.with.default=false the converter writes NULL where the column has a default. debezium.encode always writes the default, as the converter does by default, so the bytes would differ for every NULL in a column with a default.
         fix: Set key.converter.replace.null.with.default=true (or remove it) and check that consumers accept the defaults, or keep this connector on Kafka Connect.
   - key: {prefix: key.converter.}
     status: unsupported
     blocking: true
-    code: kc.key_unsupported
+    code: kc.debezium_mode_refused
     reason: A converter setting that debezium.encode has no counterpart for; it could change the key bytes.
     fix: Remove the setting if the converter ignores it, or keep this connector on Kafka Connect.
     diff: identity
@@ -841,7 +841,7 @@ keys:
       - otherwise: true
         status: unsupported
         blocking: true
-        code: kc.key_unsupported
+        code: kc.debezium_mode_refused
         reason: schemas.enable is not true or false.
         fix: Set value.converter.schemas.enable to true or false.
   - key: value.converter.decimal.format
@@ -859,7 +859,7 @@ keys:
       - otherwise: true
         status: unsupported
         blocking: true
-        code: kc.key_unsupported
+        code: kc.debezium_mode_refused
         reason: decimal.format is not BASE64 or NUMERIC.
         fix: Set value.converter.decimal.format to BASE64 or NUMERIC.
   - key: value.converter.replace.null.with.default
@@ -873,13 +873,13 @@ keys:
       - otherwise: true
         status: unsupported
         blocking: true
-        code: kc.key_unsupported
+        code: kc.debezium_mode_refused
         reason: With replace.null.with.default=false the converter writes NULL where the column has a default. debezium.encode always writes the default, as the converter does by default, so the bytes would differ for every NULL in a column with a default.
         fix: Set value.converter.replace.null.with.default=true (or remove it) and check that consumers accept the defaults, or keep this connector on Kafka Connect.
   - key: {prefix: value.converter.}
     status: unsupported
     blocking: true
-    code: kc.key_unsupported
+    code: kc.debezium_mode_refused
     reason: A converter setting that debezium.encode has no counterpart for; it could change the value bytes.
     fix: Remove the setting if the converter ignores it, or keep this connector on Kafka Connect.
     diff: identity
@@ -887,7 +887,7 @@ keys:
   - key: {prefix: header.converter.}
     status: unsupported
     blocking: true
-    code: kc.key_unsupported
+    code: kc.debezium_mode_refused
     reason: A header converter setting that debezium.encode has no counterpart for; it could change the header bytes.
     fix: Remove the setting if the converter ignores it, or keep this connector on Kafka Connect.
     diff: identity
@@ -915,7 +915,7 @@ keys:
       - otherwise: true
         status: unsupported
         blocking: true
-        code: kc.key_unsupported
+        code: kc.debezium_mode_refused
         reason: This snapshot mode has no Conduit equivalent (the Debezium-compatible output has no snapshot, so only initial, never and no_data can be written).
         fix: Use snapshot.mode=initial, never or no_data, or keep this connector on Kafka Connect.
   - key: {prefix: snapshot.mode.configuration.based.}
@@ -971,21 +971,21 @@ keys:
   - key: snapshot.select.statement.overrides
     status: unsupported
     blocking: true
-    code: kc.key_unsupported
+    code: kc.debezium_mode_refused
     reason: Overriding snapshot SELECT statements changes what is read.
     fix: Keep this connector on Kafka Connect.
     diff: behavior
   - key: {prefix: snapshot.select.statement.overrides.}
     status: unsupported
     blocking: true
-    code: kc.key_unsupported
+    code: kc.debezium_mode_refused
     reason: Overriding snapshot SELECT statements changes what is read.
     fix: Keep this connector on Kafka Connect.
     diff: behavior
   - key: snapshot.include.collection.list
     status: unsupported
     blocking: true
-    code: kc.key_unsupported
+    code: kc.debezium_mode_refused
     reason: Collection-scoped snapshots are not supported.
     fix: Keep this connector on Kafka Connect.
     diff: behavior
@@ -1219,21 +1219,21 @@ keys:
   - key: truncate.handling.mode
     status: unsupported
     blocking: true
-    code: kc.key_unsupported
+    code: kc.debezium_mode_refused
     reason: The legacy truncate handling key; use skipped.operations instead, which is itself blocked until the Debezium output mode ships.
     fix: Use skipped.operations.
     diff: behavior
   - key: sanitize.field.names
     status: unsupported
     blocking: true
-    code: kc.key_unsupported
+    code: kc.debezium_mode_refused
     reason: The legacy field-name sanitizing key; use field.name.adjustment.mode instead.
     fix: Use field.name.adjustment.mode.
     diff: behavior
   - key: toasted.value.placeholder
     status: unsupported
     blocking: true
-    code: kc.key_unsupported
+    code: kc.debezium_mode_refused
     reason: The legacy TOAST placeholder key; use unavailable.value.placeholder instead.
     fix: Use unavailable.value.placeholder.
     diff: behavior
@@ -1269,35 +1269,35 @@ withTransforms:
   - key: column.include.list
     status: unsupported
     blocking: true
-    code: kc.target_capability_missing
+    code: kc.debezium_mode_refused
     reason: "column.include.list needs the Debezium-compatible output mode, which this connector cannot use: it sets single message transforms, which run on OpenCDC records, and the encoder writes the final bytes from the source's schema descriptor. migrate writes the OpenCDC pipeline and does not translate this key."
     fix: "Remove the transforms to get the Debezium-mode pipeline, or keep this connector on Kafka Connect."
     diff: behavior
   - key: column.exclude.list
     status: unsupported
     blocking: true
-    code: kc.target_capability_missing
+    code: kc.debezium_mode_refused
     reason: "column.exclude.list needs the Debezium-compatible output mode, which this connector cannot use: it sets single message transforms, which run on OpenCDC records, and the encoder writes the final bytes from the source's schema descriptor. migrate writes the OpenCDC pipeline and does not translate this key."
     fix: "Remove the transforms to get the Debezium-mode pipeline, or keep this connector on Kafka Connect."
     diff: behavior
   - key: message.key.columns
     status: unsupported
     blocking: true
-    code: kc.target_capability_missing
+    code: kc.debezium_mode_refused
     reason: "message.key.columns needs the Debezium-compatible output mode, which this connector cannot use: it sets single message transforms, which run on OpenCDC records, and the encoder writes the final bytes from the source's schema descriptor. migrate writes the OpenCDC pipeline and does not translate this key."
     fix: "Remove the transforms to get the Debezium-mode pipeline, or keep this connector on Kafka Connect."
     diff: behavior
   - key: message.prefix.include.list
     status: unsupported
     blocking: true
-    code: kc.target_capability_missing
+    code: kc.debezium_mode_refused
     reason: "message.prefix.include.list needs the Debezium-compatible output mode, which this connector cannot use: it sets single message transforms, which run on OpenCDC records, and the encoder writes the final bytes from the source's schema descriptor. migrate writes the OpenCDC pipeline and does not translate this key."
     fix: "Remove the transforms to get the Debezium-mode pipeline, or keep this connector on Kafka Connect."
     diff: behavior
   - key: message.prefix.exclude.list
     status: unsupported
     blocking: true
-    code: kc.target_capability_missing
+    code: kc.debezium_mode_refused
     reason: "message.prefix.exclude.list needs the Debezium-compatible output mode, which this connector cannot use: it sets single message transforms, which run on OpenCDC records, and the encoder writes the final bytes from the source's schema descriptor. migrate writes the OpenCDC pipeline and does not translate this key."
     fix: "Remove the transforms to get the Debezium-mode pipeline, or keep this connector on Kafka Connect."
     diff: behavior

@@ -12,6 +12,8 @@ pipelines:
           debezium.compat: ${KC_INVENTORY_CONNECTOR_DEBEZIUM_COMPAT}
           debezium.enabled: "true"
           debezium.topic.prefix: dbserver1
+          logrepl.publicationName: conduit_inventory_connector_6b621ad8
+          logrepl.slotName: conduit_inventory_connector_6b621ad8
           sdk.schema.extract.key.enabled: "false"
           sdk.schema.extract.payload.enabled: "false"
           snapshotMode: never

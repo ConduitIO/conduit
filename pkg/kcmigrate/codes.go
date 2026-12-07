@@ -88,6 +88,14 @@ var (
 	// the pipeline would run without the chain; it needs
 	// --accept-gap-code kc.smt_debezium_output.
 	CodeSMTDebeziumOutput = conduiterr.Register("kc.smt_debezium_output", codes.InvalidArgument)
+	// CodeDebeziumModeRefused: a Debezium Postgres key or value that
+	// Debezium-compatible output cannot reproduce exactly (a column exclusion,
+	// a handling mode, a converter, skipped.operations, the topic delimiter).
+	// Blocking, and --accept-gaps alone does not accept it: the pipeline would
+	// run without the setting, so it would publish a column the connector
+	// excluded, or write other bytes, operations or topics than the connector
+	// did. It is accepted by naming it with --accept-gap-code.
+	CodeDebeziumModeRefused = conduiterr.Register("kc.debezium_mode_refused", codes.InvalidArgument)
 	// CodeConverterUnsupported: a converter with no Conduit equivalent in
 	// this version. Blocking: the wire format would differ.
 	CodeConverterUnsupported = conduiterr.Register("kc.converter_unsupported", codes.InvalidArgument)

@@ -17,12 +17,16 @@ package migrate
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/kcmigrate"
+	"github.com/conduitio/conduit/pkg/kcmigrate/rules"
 	provyaml "github.com/conduitio/conduit/pkg/provisioning/config/yaml"
 	"github.com/matryer/is"
 )
@@ -252,20 +256,20 @@ func TestDebeziumPostgres_RefusesWhatItCannotReproduce(t *testing.T) {
 		code   string
 		reason string
 	}{
-		{"decoderbufs", []string{"plugin.name"}, "plugin.name=decoderbufs\n", "plugin.name", "kc.key_unsupported", "pgoutput"},
-		{"avro key", []string{"key.converter"}, "key.converter=io.confluent.connect.avro.AvroConverter\n", "key.converter", "kc.key_unsupported", "Schema Registry"},
-		{"string converter", []string{"value.converter"}, "value.converter=org.apache.kafka.connect.storage.StringConverter\n", "value.converter", "kc.key_unsupported", "JsonConverter"},
-		{"keep NULL", nil, "value.converter.replace.null.with.default=false\n", "value.converter.replace.null.with.default", "kc.key_unsupported", "writes the default"},
-		{"other converter setting", nil, "value.converter.schemas.cache.size=10\n", "value.converter.schemas.cache.size", "kc.key_unsupported", "no counterpart"},
-		{"header converter", nil, "header.converter=org.apache.kafka.connect.json.JsonConverter\n", "header.converter", "kc.key_unsupported", "SimpleHeaderConverter"},
-		{"decimal mode", nil, "decimal.handling.mode=double\n", "decimal.handling.mode", "kc.key_unsupported", "precise"},
-		{"time mode", nil, "time.precision.mode=connect\n", "time.precision.mode", "kc.key_unsupported", "adaptive"},
-		{"transaction topic", nil, "provide.transaction.metadata=true\n", "provide.transaction.metadata", "kc.output_shape_differs", "transaction topic"},
-		{"skipped operations", nil, "skipped.operations=none\n", "skipped.operations", "kc.key_unsupported", "truncate"},
-		{"delimiter", nil, "topic.delimiter=_\n", "topic.delimiter", "kc.key_unsupported", "delimiter"},
-		{"naming strategy", nil, "topic.naming.strategy=com.example.Naming\n", "topic.naming.strategy", "kc.key_unsupported", "custom topic naming"},
-		{"column exclusion", nil, "column.exclude.list=public.orders.ssn\n", "column.exclude.list", "kc.target_capability_missing", "does not have"},
-		{"snapshot always", nil, "snapshot.mode=always\n", "snapshot.mode", "kc.key_unsupported", "no snapshot"},
+		{"decoderbufs", []string{"plugin.name"}, "plugin.name=decoderbufs\n", "plugin.name", "kc.debezium_mode_refused", "pgoutput"},
+		{"avro key", []string{"key.converter"}, "key.converter=io.confluent.connect.avro.AvroConverter\n", "key.converter", "kc.debezium_mode_refused", "Schema Registry"},
+		{"string converter", []string{"value.converter"}, "value.converter=org.apache.kafka.connect.storage.StringConverter\n", "value.converter", "kc.debezium_mode_refused", "JsonConverter"},
+		{"keep NULL", nil, "value.converter.replace.null.with.default=false\n", "value.converter.replace.null.with.default", "kc.debezium_mode_refused", "writes the default"},
+		{"other converter setting", nil, "value.converter.schemas.cache.size=10\n", "value.converter.schemas.cache.size", "kc.debezium_mode_refused", "no counterpart"},
+		{"header converter", nil, "header.converter=org.apache.kafka.connect.json.JsonConverter\n", "header.converter", "kc.debezium_mode_refused", "SimpleHeaderConverter"},
+		{"decimal mode", nil, "decimal.handling.mode=double\n", "decimal.handling.mode", "kc.debezium_mode_refused", "precise"},
+		{"time mode", nil, "time.precision.mode=connect\n", "time.precision.mode", "kc.debezium_mode_refused", "adaptive"},
+		{"transaction topic", nil, "provide.transaction.metadata=true\n", "provide.transaction.metadata", "kc.debezium_mode_refused", "transaction topic"},
+		{"skipped operations", nil, "skipped.operations=none\n", "skipped.operations", "kc.debezium_mode_refused", "truncate"},
+		{"delimiter", nil, "topic.delimiter=_\n", "topic.delimiter", "kc.debezium_mode_refused", "delimiter"},
+		{"naming strategy", nil, "topic.naming.strategy=com.example.Naming\n", "topic.naming.strategy", "kc.debezium_mode_refused", "custom topic naming"},
+		{"column exclusion", nil, "column.exclude.list=public.orders.ssn\n", "column.exclude.list", "kc.debezium_mode_refused", "does not have"},
+		{"snapshot always", nil, "snapshot.mode=always\n", "snapshot.mode", "kc.debezium_mode_refused", "no snapshot"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -411,4 +415,160 @@ func TestDebeziumPostgres_ServerNameAlias(t *testing.T) {
 	e = entryFor(rc, "database.server.name")
 	is.True(e.Blocking)
 	is.Equal(e.Status, kcmigrate.StatusUnsupported)
+}
+
+// Invariant 3: two migrated connectors on one database never share a
+// replication slot or a publication. Each pipeline gets names from its
+// connector name (never Debezium's), deterministic, valid Postgres identifiers
+// within the 63-byte limit, and distinct even when the names sanitize alike.
+func TestDebeziumPostgres_SlotAndPublicationAreUniquePerConnector(t *testing.T) {
+	is := is.New(t)
+	long := strings.Repeat("Orders-CDC.", 5) + "ab" // 57 bytes
+	names := []string{"cdc-a", "cdc-b", "a-b", "a_b", "A.B", long, long + "x", "!!!", strings.Repeat("z", 64)}
+	seen := map[string]string{}
+	ident := regexp.MustCompile(`^[a-z_][a-z0-9_]{0,62}$`)
+	for _, name := range names {
+		cfg := strings.Replace(dbzBase, "name=shop-cdc", "name="+name, 1) + "slot.name=debezium\npublication.name=dbz\n"
+		res := runReal(t, "dbz.properties", cfg, nil, false)
+		var yaml string
+		for _, f := range res.Files {
+			if strings.HasPrefix(f.Path, "pipelines/") {
+				yaml = string(f.Content)
+			}
+		}
+		src, _, _ := parsedSettings(t, yaml, "source")
+		slot, pub := src["logrepl.slotName"], src["logrepl.publicationName"]
+		is.True(ident.MatchString(slot)) // name
+		is.Equal(pub, slot)
+		is.True(slot != "debezium" && slot != "dbz") // never Debezium's own
+		if other, dup := seen[slot]; dup {
+			t.Fatalf("%q and %q share the slot %q", name, other, slot)
+		}
+		seen[slot] = name
+		// Deterministic: the same name, the same slot.
+		is.Equal(replicationNameForTest(name), slot)
+	}
+}
+
+// Both pipelines of one run, on one database, carry different names.
+func TestDebeziumPostgres_TwoConnectorsOnOneDatabase(t *testing.T) {
+	is := is.New(t)
+	mk := func(name, prefix, table string) kcmigrate.Input {
+		c := strings.NewReplacer("name=shop-cdc", "name="+name, "topic.prefix=shop", "topic.prefix="+prefix,
+			"table.include.list=public.customers,public.orders", "table.include.list=public."+table).Replace(dbzBase)
+		return in(name+".properties", c)
+	}
+	e, err := rules.Builtin()
+	is.NoErr(err)
+	res, err := Run(context.Background(), e, withValidator(Request{
+		ConduitVersion: "v", RequiredSettings: BuiltinRequired,
+		Inputs: []kcmigrate.Input{mk("cdc-a", "a", "customers"), mk("cdc-b", "b", "numkey")},
+	}))
+	is.NoErr(err)
+	a, _, _ := parsedSettings(t, file(res, "pipelines/cdc-a.yaml"), "source")
+	b, _, _ := parsedSettings(t, file(res, "pipelines/cdc-b.yaml"), "source")
+	is.True(a["logrepl.slotName"] != b["logrepl.slotName"])
+	is.True(a["logrepl.publicationName"] != b["logrepl.publicationName"])
+	is.True(a["logrepl.slotName"] != "" && b["logrepl.publicationName"] != "")
+}
+
+// A connector with transforms (the OpenCDC pipeline) gets its own names too.
+func TestDebeziumPostgres_TransformsPipelineHasItsOwnSlot(t *testing.T) {
+	is := is.New(t)
+	_, _, yaml := dbzRun(t, "transforms=t\ntransforms.t.type=org.apache.kafka.connect.transforms.Filter\n")
+	src, _, _ := parsedSettings(t, yaml, "source")
+	is.Equal(src["logrepl.slotName"], replicationNameForTest("shop-cdc"))
+}
+
+func replicationNameForTest(id string) string {
+	sum := sha256.Sum256([]byte(id))
+	slug := regexp.MustCompile(`[^a-z0-9]+`).ReplaceAllString(strings.ToLower(id), "_")
+	slug = strings.Trim(slug, "_")
+	if len(slug) > 46 {
+		slug = strings.TrimRight(slug[:46], "_")
+	}
+	if slug == "" {
+		return "conduit_" + hex.EncodeToString(sum[:4])
+	}
+	return "conduit_" + slug + "_" + hex.EncodeToString(sum[:4])
+}
+
+// The refusals that drop a data-protection or semantics setting are not
+// accepted by --accept-gaps, not even together with the resume code: the
+// pipeline would publish a column the connector excluded or masked, or write
+// other bytes, operations or topics. Each needs kc.debezium_mode_refused by
+// name, and then the report lists it.
+func TestDebeziumPostgres_RefusalsNeedNamedAcceptance(t *testing.T) {
+	const refused = "kc.debezium_mode_refused"
+	tests := map[string]struct {
+		drop  []string
+		extra string
+	}{
+		"column exclusion":       {nil, "column.exclude.list=public.orders.ssn\n"},
+		"column inclusion":       {nil, "column.include.list=public.orders.id\n"},
+		"message key columns":    {nil, "message.key.columns=public.orders:id\n"},
+		"column masking":         {nil, "column.mask.with.8.chars=public.orders.ssn\n"},
+		"column hashing":         {nil, "column.mask.hash.SHA-256.with.salt.s=public.orders.ssn\n"},
+		"column truncation":      {nil, "column.truncate.to.4.chars=public.orders.note\n"},
+		"time precision":         {nil, "time.precision.mode=connect\n"},
+		"decimal handling":       {nil, "decimal.handling.mode=string\n"},
+		"binary handling":        {nil, "binary.handling.mode=hex\n"},
+		"keep NULL":              {nil, "value.converter.replace.null.with.default=false\n"},
+		"decimal format differs": {nil, "key.converter.decimal.format=NUMERIC\n"},
+		"skipped operations":     {nil, "skipped.operations=u,t\n"},
+		"topic delimiter":        {nil, "topic.delimiter=_\n"},
+		"avro key":               {[]string{"key.converter"}, "key.converter=io.confluent.connect.avro.AvroConverter\n"},
+		"decoderbufs":            {[]string{"plugin.name"}, "plugin.name=decoderbufs\n"},
+		"absent plugin.name":     {[]string{"plugin.name"}, ""},
+		"transaction topic":      {nil, "provide.transaction.metadata=true\n"},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			is := is.New(t)
+			var keep []string
+			for _, l := range strings.Split(strings.TrimSuffix(dbzBase, "\n"), "\n") {
+				k, _, _ := strings.Cut(l, "=")
+				if !slices.Contains(tt.drop, k) {
+					keep = append(keep, l)
+				}
+			}
+			cfg := strings.Join(keep, "\n") + "\n" + tt.extra
+			// Everything else accepted by name or plainly.
+			res := runReal(t, "dbz.properties", cfg, nil, true, "kc.resume_unavailable")
+			is.True(!res.OK)
+			is.Equal(res.Report.Connectors[0].PipelineStatus, kcmigrate.PipelineStopped)
+			codes := []string{"kc.resume_unavailable", refused}
+			if name == "absent plugin.name" {
+				codes = append(codes, "kc.default_differs") // a default note is named by its own code
+			}
+			res = runReal(t, "dbz.properties", cfg, nil, true, codes...)
+			is.True(res.OK)
+			is.Equal(res.Report.Connectors[0].PipelineStatus, kcmigrate.PipelineRunning)
+		})
+	}
+}
+
+// A refused converter, accepted by name, still does not leave the encoder on
+// its Avro default: it is a variable that fails the start until it is filled.
+func TestDebeziumPostgres_RefusedConverterIsNeverTheAvroDefault(t *testing.T) {
+	is := is.New(t)
+	var keep []string
+	for _, l := range strings.Split(strings.TrimSuffix(dbzBase, "\n"), "\n") {
+		if !strings.HasPrefix(l, "key.converter") {
+			keep = append(keep, l)
+		}
+	}
+	cfg := strings.Join(keep, "\n") + "\nkey.converter=io.confluent.connect.avro.AvroConverter\n"
+	res := runReal(t, "dbz.properties", cfg, nil, true, "kc.resume_unavailable", "kc.debezium_mode_refused")
+	_, enc, _ := parsedSettings(t, file(res, "pipelines/shop-cdc.yaml"), "destination")
+	is.Equal(enc["key.converter"], "${KC_SHOP_CDC_KEY_CONVERTER}")
+}
+
+// A pipeline names its variables, and Conduit expands only the ones on its
+// allow list, so the template says to list them.
+func TestDebeziumPostgres_TemplateNamesTheAllowList(t *testing.T) {
+	is := is.New(t)
+	res, _, _ := dbzRun(t, "")
+	tpl := file(res, "secrets.env.template")
+	is.True(strings.Contains(tpl, "# --env.allow KC_SHOP_CDC_SOURCE_URL,KC_SHOP_CDC_DEBEZIUM_COMPAT,KC_SHOP_CDC_DEBEZIUM_EXTENDED_HEADERS,KC_SHOP_CDC_DESTINATION_SERVERS"))
 }

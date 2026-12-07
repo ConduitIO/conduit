@@ -2677,7 +2677,7 @@ Author: Meroxa, Inc.
 | `sdk.schema.extract.key.enabled` | bool | true | no | Whether to extract and decode the record key with a schema. |  |
 | `sdk.schema.extract.payload.enabled` | bool | true | no | Whether to extract and decode the record payload with a schema. |  |
 
-## 3. Error codes (333)
+## 3. Error codes (334)
 
 | Reason | gRPC status | Description |
 | --- | --- | --- |
@@ -2769,6 +2769,7 @@ Author: Meroxa, Inc.
 | `kc.consumer_group_shared` | InvalidArgument | CodeConsumerGroupShared: a connector-level note that a migrated sink's Kafka source reads in the consumer group the Kafka Connect sink commits its offsets to, so the Kafka Connect connector must be stopped before the pipeline starts. Not blocking: two live consumers in one group split the partitions between them, which delays records and duplicates none, and the operator is the only one who can stop it. |
 | `kc.converter_unknown` | InvalidArgument | CodeConverterUnknown: a connector-level note when neither the connector nor the worker file sets key.converter or value.converter, so the wire format is unknown. Blocking. |
 | `kc.converter_unsupported` | InvalidArgument | CodeConverterUnsupported: a converter with no Conduit equivalent in this version. Blocking: the wire format would differ. |
+| `kc.debezium_mode_refused` | InvalidArgument | CodeDebeziumModeRefused: a Debezium Postgres key or value that Debezium-compatible output cannot reproduce exactly (a column exclusion, a handling mode, a converter, skipped.operations, the topic delimiter). Blocking, and --accept-gaps alone does not accept it: the pipeline would run without the setting, so it would publish a column the connector excluded, or write other bytes, operations or topics than the connector did. It is accepted by naming it with --accept-gap-code. |
 | `kc.default_differs` | InvalidArgument | CodeDefaultDiffers: a connector-level note for an absent key whose Kafka Connect default differs from Conduit's behavior. |
 | `kc.delivery_semantics_differ` | InvalidArgument | CodeDeliverySemanticsDiffer: a connector-level note that a Kafka Connect delivery guarantee is not reproduced, for example the S3 sink's deterministic object names, which give exactly-once object keys. |
 | `kc.diff.behavior_changed` | InvalidArgument | CodeBehaviorChanged: a key that changes what the connector does to records changed, or a key with no rule (unknown keys count here). |
