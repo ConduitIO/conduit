@@ -77,4 +77,34 @@ var (
 	// still exits 2, only the reason string a machine reads gets more
 	// specific.
 	CodeDestinationExists = conduiterr.Register("generate.destination_exists", codes.AlreadyExists)
+
+	// CodeSensitiveIntentUnsupported: generate currently only produces plain
+	// connector-to-connector pipelines, because it cannot verify a request to
+	// remove, mask, filter or otherwise shape data. Raised before any provider
+	// call when the prompt contains a word outside the allowlist (stopwords,
+	// built-in connector names, a closed routing and format vocabulary, one
+	// plain name per side next to a setting noun) or is not English; also raised
+	// after generation, without a retry, when the candidate contains any
+	// processor other than the builtin: unwrap, json and avro ones, one with a
+	// condition or field setting, a connector setting outside a minimal per-connector
+	// list of connection and location settings (every sdk.* key, delivery,
+	// record selection, format and template settings refused),
+	// or any dead-letter-queue block. FailedPrecondition (exit 2):
+	// the request is understood and refused, and the suggestion says how to
+	// add the step by hand.
+	//
+	// It fails closed by design: a pipeline that still carries the field the
+	// user asked to remove would be a data exposure that exits 0, and a word
+	// list over natural language cannot find every way of asking. Both checks
+	// are allowlists and over-refuse (for example "drop duplicates"); there is
+	// no opt-in flag. They are replaced when verification becomes structural
+	// (#3589).
+	CodeSensitiveIntentUnsupported = conduiterr.Register("generate.sensitive_intent_unsupported", codes.FailedPrecondition)
+
+	// CodeSelfLoop: the generated pipeline's source and destination name the
+	// same resource (the same kafka topic on the same servers, the same
+	// postgres url and table, the same file path, the same s3 bucket and
+	// prefix), so it would read what it writes. FailedPrecondition (exit 2).
+	// The candidate is not returned or written.
+	CodeSelfLoop = conduiterr.Register("generate.self_loop", codes.FailedPrecondition)
 )

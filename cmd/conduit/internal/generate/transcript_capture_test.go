@@ -2371,7 +2371,7 @@ func partialFailureFixture(t *testing.T) (requests []Request, cp *captureProvide
 		capturePipelineRequest("req-a"),
 		{
 			ID:     "req-b",
-			Prompt: "read from the generator and write to the log " + failMarker,
+			Prompt: "read from the generator and write to the log table " + failMarker,
 			Expect: Expect{SourceCategory: "generator", DestinationCategory: "log"},
 		},
 		capturePipelineRequest("req-c"),
@@ -2511,7 +2511,7 @@ func TestRunCapture_DegradedTailPass_ExcludedFromMedian(t *testing.T) {
 		capturePipelineRequest("req-a"),
 		{
 			ID:     "req-b",
-			Prompt: "read from the generator and write to the log " + flakyMarker,
+			Prompt: "read from the generator and write to the log table " + flakyMarker,
 			Expect: Expect{SourceCategory: "generator", DestinationCategory: "log"},
 		},
 		capturePipelineRequest("req-c"),
@@ -2771,7 +2771,7 @@ func TestRunCapture_ProviderHTTPErrorNeverLeaksResponseBodyIntoManifest(t *testi
 		capturePipelineRequest("req-ok"),
 		{
 			ID:     "req-401",
-			Prompt: "read from the generator and write to the log " + failMarker,
+			Prompt: "read from the generator and write to the log table " + failMarker,
 			Expect: Expect{SourceCategory: "generator", DestinationCategory: "log"},
 		},
 	}
@@ -2884,7 +2884,7 @@ func TestRunCapture_UnusableResponse_SetsRequestOutcomeUnusable(t *testing.T) {
 		capturePipelineRequest("req-ok"),
 		{
 			ID:     "req-empty",
-			Prompt: "read from the generator and write to the log " + emptyMarker,
+			Prompt: "read from the generator and write to the log table " + emptyMarker,
 			Expect: Expect{SourceCategory: "generator", DestinationCategory: "log"},
 		},
 	}
@@ -3036,7 +3036,7 @@ func TestRunCapture_SystematicRefusal_ScoresValidateFailNotPass(t *testing.T) {
 	requests := []Request{
 		{
 			ID:     "req-refused",
-			Prompt: "read from the generator and write to the log " + marker,
+			Prompt: "read from the generator and write to the log table " + marker,
 			Expect: Expect{SourceCategory: "generator", DestinationCategory: "log"},
 		},
 		capturePipelineRequest("req-ok"),
@@ -3244,7 +3244,7 @@ func seedManifestForScopedRecapture(t *testing.T, destDir string) {
 	writeTombstone(t, destDir, Tombstone{
 		SchemaVersion:      TranscriptSchemaVersion,
 		RequestID:          "req-b",
-		CorpusPromptSHA256: sha256Hex("read from the generator and write to the log TRIGGER_SCOPED_RECAPTURE"),
+		CorpusPromptSHA256: sha256Hex("read from the generator and write to the log table TRIGGER_SCOPED_RECAPTURE"),
 		FailureCode:        "generate.provider_error (HTTP 429)",
 		CapturedAt:         time.Now().UTC(),
 	})
@@ -3281,7 +3281,7 @@ func runScopedRecaptureHelper(t *testing.T, destDir string) {
 		capturePipelineRequest("req-a"),
 		{
 			ID:     "req-b",
-			Prompt: "read from the generator and write to the log TRIGGER_SCOPED_RECAPTURE",
+			Prompt: "read from the generator and write to the log table TRIGGER_SCOPED_RECAPTURE",
 			Expect: Expect{SourceCategory: "generator", DestinationCategory: "log"},
 		},
 	}
