@@ -6,7 +6,7 @@ pipelines:
     connectors:
       - id: source
         type: source
-        plugin: builtin:kafka@v0.20.0
+        plugin: builtin:kafka@v0.20.1
         settings:
           emitMirrorMetadata: "true"
           readFromBeginning: "true"
@@ -18,7 +18,7 @@ pipelines:
           topics: ${KC_MM2_MSC_SOURCE_TOPICS}
       - id: destination
         type: destination
-        plugin: builtin:kafka@v0.20.0
+        plugin: builtin:kafka@v0.20.1
         settings:
           compression: gzip
           mirror: "true"

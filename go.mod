@@ -13,12 +13,12 @@ require (
 	github.com/conduitio/conduit-commons v0.14.0
 	github.com/conduitio/conduit-connector-file v0.13.0
 	github.com/conduitio/conduit-connector-generator v0.11.0
-	github.com/conduitio/conduit-connector-kafka v0.20.0
+	github.com/conduitio/conduit-connector-kafka v0.20.1
 	github.com/conduitio/conduit-connector-log v0.9.0
 	github.com/conduitio/conduit-connector-postgres v0.25.1
 	github.com/conduitio/conduit-connector-protocol v0.12.1
 	github.com/conduitio/conduit-connector-s3 v0.13.0
-	github.com/conduitio/conduit-connector-sdk v0.18.1
+	github.com/conduitio/conduit-connector-sdk v0.18.2
 	github.com/conduitio/conduit-processor-sdk v0.10.2
 	github.com/conduitio/conduit-schema-registry v0.2.7
 	github.com/conduitio/ecdysis v0.6.0
