@@ -148,7 +148,11 @@ left an item to the harness (**(V)** in the design):
     normalized form; the unchanged-TOAST placeholder is a string for text and
     jsonb, a one-element list for `text[]`, and the placeholder's bytes for
     `bytea`.
-11. **Truncate produces nothing** with the default `skipped.operations=t`.
+11. **Truncate produces nothing** with the default `skipped.operations=t`. Conduit's Postgres source
+    matches that only with `logrepl.allowTruncateSkip: "true"`, which every variant but `truncate-refused`
+    sets: from connector v0.25.2, without it the source stops at the `TRUNCATE` with
+    `postgres.source.truncate_refused` instead of skipping it (`conduit-connector-postgres#515`), because
+    skipping leaves the removed rows in the destination. The `truncate-refused` variant checks that refusal.
 12. **Transaction metadata** (`json-txmeta`): the envelope's `transaction` block is
     `{"id":"<txId>:<lsn>","total_order":n,"data_collection_order":n}` where the LSN
     is **each event's own** LSN, not the transaction's: the four events of one
@@ -186,6 +190,7 @@ every subject the pipeline registered.
 | `main` (default) | the committed workload without its two `pg_logical_emit_message` calls | the streaming events equal the golden |
 | `messages-refused` | the full workload, `debezium.skipLogicalMessages` off | the source fails with `debezium.logical_message_unsupported` naming the prefix and the LSN; the pipeline leaves `RUNNING` and sits in `RECOVERING` (the engine retries a source error; it is not stopped and not degraded), and nothing is written after the message |
 | `messages-skipped` | the full workload, `debezium.skipLogicalMessages: "true"` | both messages are logged as skipped and counted (`skipped_total` 2), the pipeline keeps running, and the rest equals the golden |
+| `truncate-refused` | the workload of `main`, `logrepl.allowTruncateSkip: "false"` | the source fails at the `TRUNCATE golden.nopk` with `postgres.source.truncate_refused` naming the table and the LSN; the pipeline leaves `RUNNING`, and nothing is written after the `TRUNCATE` (the sentinel topic does not exist) |
 
 The source cannot write logical decoding messages yet (planned 6b) and fails closed on them, so `main` does not send
 them. The goldens still contain them (the shared `sql/02-stream.sql` is what `capture.sh` sends to real Debezium) and

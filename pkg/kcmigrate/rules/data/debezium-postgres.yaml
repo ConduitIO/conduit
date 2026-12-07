@@ -483,8 +483,10 @@ keys:
     diff: behavior
     values:
       - match: [t]
-        status: translated
-        reason: Truncates are skipped, which is Debezium's default and the only value debezium.skipped.operations supports.
+        status: approximated
+        code: kc.key_approximated
+        reason: "Debezium skips a TRUNCATE of a captured table. The migrated source does not: debezium.skipped.operations=t only means no truncate events are written, and the source stops at the first TRUNCATE with postgres.source.truncate_refused (from builtin:postgres v0.25.2), because a skipped TRUNCATE leaves the rows it removed in the destination. migrate does not set logrepl.allowTruncateSkip."
+        fix: "Repair the destination and restart, or set logrepl.allowTruncateSkip: true on the source to get Debezium's behaviour (every TRUNCATE is skipped with a warning, and the rows it removed stay downstream). Do that only if the destination can tolerate it."
         emit: {kind: setting, side: source, name: debezium.skipped.operations}
       - otherwise: true
         status: unsupported
@@ -1469,6 +1471,15 @@ withTransforms:
   - key: {prefix: header.converter.}
     shared: true
 defaults:
+  # Both paths (no `when`): the Debezium-mode pipeline and the OpenCDC one stop
+  # at a TRUNCATE alike. Not blocking: the source fails closed, so no record is
+  # lost or changed, and migrate never sets the unsafe opt-in itself.
+  - key: skipped.operations
+    default: t
+    note:
+      code: kc.default_differs
+      reason: "skipped.operations is absent, so Debezium uses t and skips a TRUNCATE of a captured table. The migrated source does not: it stops at the first TRUNCATE with postgres.source.truncate_refused (from builtin:postgres v0.25.2), because a skipped TRUNCATE leaves the rows it removed in the destination. migrate does not set logrepl.allowTruncateSkip."
+      fix: "Repair the destination and restart when it happens, or set logrepl.allowTruncateSkip: true on the source to get Debezium's behaviour (every TRUNCATE is skipped with a warning, and the rows it removed stay downstream). Do that only if the destination can tolerate it."
   - key: plugin.name
     default: decoderbufs
     when: no-transforms

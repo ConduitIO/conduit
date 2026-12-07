@@ -117,5 +117,8 @@ func (s *server) kcMigrate(ctx context.Context, _ *sdkmcp.CallToolRequest, in KC
 // ErrorDetail, wrapped in the envelope that also carries files[] (empty).
 func kcMigrateToolErr(err error) (*sdkmcp.CallToolResult, kcMigrateResult, error) {
 	res, detail := toolErrResult(err)
-	return res, kcMigrateResult{OK: false, Error: detail}, nil
+	env := kcMigrateResult{OK: false, Error: detail}
+	// See toolErr: go-sdk >= 1.9.0 does not fill StructuredContent on errors.
+	res.StructuredContent = env
+	return res, env, nil
 }

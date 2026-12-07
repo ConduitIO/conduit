@@ -102,7 +102,7 @@ permissions:
   contents: read
   pull-requests: read
   statuses: write
-  issues: write # apply the do-not-merge label
+  issues: write # apply the do-not-merge label (REST issues endpoint; tier1_status.sh)
 
 concurrency:
   # One run per PR, and one all-PRs backfill at a time.

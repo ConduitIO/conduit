@@ -33,6 +33,7 @@ import (
 	lifecyclev1 "github.com/conduitio/conduit/pkg/lifecycle"
 	lifecyclev2 "github.com/conduitio/conduit/pkg/lifecycle-poc"
 	"github.com/conduitio/conduit/pkg/pipeline"
+	"github.com/conduitio/conduit/pkg/provisioning/config"
 	"github.com/matryer/is"
 	"go.uber.org/mock/gomock"
 )
@@ -335,4 +336,132 @@ func TestImportAPI_PositionAppearsAfterPreflight_StoppedPipelineStaysStopped(t *
 	is.True(cerrors.As(err, &ce))
 	is.Equal(ce.Code.Reason(), CodePositionResetRefused.Reason())
 	is.Equal(ml.events, []string{"mark", "unmark"}) // no stop, no start
+}
+
+// A config that never went through config.Enrich has no DLQ window. ImportAPI
+// refuses it with a coded error before it stops, marks or writes anything,
+// where it used to dereference the unset window half way into the import (the
+// Kafka Connect REST adapter panicked there).
+func TestImportAPI_RefusesUnenrichedConfig(t *testing.T) {
+	for name, mutate := range map[string]func(*config.Pipeline){
+		"window size":           func(p *config.Pipeline) { p.DLQ.WindowSize = nil },
+		"window nack threshold": func(p *config.Pipeline) { p.DLQ.WindowNackThreshold = nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			is := is.New(t)
+			// A mock service with no expectations: any call to it fails the test.
+			srv, _, _, _, ml := newMarkService(t)
+			_, desired := settingsUpdateFixture()
+			mutate(&desired)
+
+			var started bool
+			err := srv.ImportAPI(context.Background(), desired, func(bool) bool { started = true; return true })
+
+			ce, ok := conduiterr.Get(err)
+			is.True(ok)
+			is.Equal(ce.Code.Reason(), CodeConfigNotEnriched.Reason())
+			is.True(ce.ConfigPath != "")
+			is.True(ce.Suggestion != "")
+			is.True(!started)
+			is.Equal(len(ml.events), 0) // not stopped, not marked
+		})
+	}
+}
+
+// failingStop is a lifecycle whose StopAndWait fails the way the engine does
+// when the source has just failed (#3733): the stop request is recorded, so the
+// run ends stopped, and the call returns the error.
+type failingStop struct {
+	*markLifecycle
+	pl  *pipeline.Instance
+	err error
+}
+
+func (f *failingStop) StopAndWait(ctx context.Context, id string) error {
+	_ = f.markLifecycle.StopAndWait(ctx, id)
+	f.pl.SetStatus(pipeline.StatusUserStopped)
+	return f.err
+}
+
+// A stop that fails because the source just failed must not leave the pipeline
+// stopped by a change that reports failure, and must not change anything: the
+// answer is coded, carries a suggestion, and the pipeline is started again.
+func TestImportAPI_StopFailsWhileSourceFails_PutsPipelineBack(t *testing.T) {
+	for _, restartFails := range []bool{false, true} {
+		name := "restarted"
+		if restartFails {
+			name = "restart fails"
+		}
+		t.Run(name, func(t *testing.T) {
+			is := is.New(t)
+			ctx := context.Background()
+			srv, pipSrv, connSrv, procSrv, ml := newMarkService(t)
+			old, desired := settingsUpdateFixture()
+			expectExportRunning(pipSrv, connSrv, procSrv, old)
+			inst, err := pipSrv.Get(ctx, "p1")
+			is.NoErr(err)
+			srv.lifecycleService = &failingStop{markLifecycle: ml, pl: inst, err: cerrors.New("source node is not running")}
+			if restartFails {
+				srv.lifecycleService = &failingStartAfterStop{&failingStop{markLifecycle: ml, pl: inst, err: cerrors.New("source node is not running")}}
+			}
+
+			err = srv.ImportAPI(ctx, desired, func(bool) bool { return true })
+			var ce *conduiterr.ConduitError
+			is.True(cerrors.As(err, &ce))
+			is.True(ce.Suggestion != "")
+			if restartFails {
+				is.Equal(ce.Code.Reason(), CodeRefusedPipelineNotRestarted.Reason())
+				return
+			}
+			is.Equal(ce.Code.Reason(), CodePipelineStopFailed.Reason())
+			// Stopped, never marked, nothing imported (the strict mocks have
+			// no Update expectation), and started again.
+			is.Equal(ml.events, []string{"stop", "start"})
+		})
+	}
+}
+
+type failingStartAfterStop struct{ *failingStop }
+
+func (f *failingStartAfterStop) Start(context.Context, string) error { return errStartFailed }
+
+// An error the engine already coded (a stop timeout, say) is returned as it
+// was: it names the pipeline's state better than this code could.
+func TestImportAPI_StopFailsCoded_ReturnedAsIs(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	srv, pipSrv, connSrv, procSrv, ml := newMarkService(t)
+	old, desired := settingsUpdateFixture()
+	expectExportRunning(pipSrv, connSrv, procSrv, old)
+	inst, err := pipSrv.Get(ctx, "p1")
+	is.NoErr(err)
+	engineCoded := conduiterr.New(lifecyclev2.CodeStopAndWaitTimeout, "engine said so")
+	srv.lifecycleService = &failingStop{markLifecycle: ml, pl: inst, err: engineCoded}
+
+	err = srv.ImportAPI(ctx, desired, func(bool) bool { return true })
+	var ce *conduiterr.ConduitError
+	is.True(cerrors.As(err, &ce))
+	is.Equal(ce.Code.Reason(), lifecyclev2.CodeStopAndWaitTimeout.Reason())
+	is.Equal(ml.events, []string{"stop"})
+}
+
+// A coded run error wrapped by the stop ("did not stop gracefully") is not an
+// engine refusal: the run ended stopped, so it is put back like any other
+// stop failure (#3733).
+func TestImportAPI_StopFailsWithWrappedCodedRunError_PutsPipelineBack(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	srv, pipSrv, connSrv, procSrv, ml := newMarkService(t)
+	old, desired := settingsUpdateFixture()
+	expectExportRunning(pipSrv, connSrv, procSrv, old)
+	inst, err := pipSrv.Get(ctx, "p1")
+	is.NoErr(err)
+	runErr := conduiterr.New(CodePlanStale, "source lost its slot")
+	srv.lifecycleService = &failingStop{markLifecycle: ml, pl: inst, err: cerrors.Errorf("pipeline p1 did not stop gracefully: %w", runErr)}
+
+	err = srv.ImportAPI(ctx, desired, func(bool) bool { return true })
+	var ce *conduiterr.ConduitError
+	is.True(cerrors.As(err, &ce))
+	is.Equal(ce.Code.Reason(), CodePipelineStopFailed.Reason())
+	is.Equal(ml.events, []string{"stop", "start"})
 }
