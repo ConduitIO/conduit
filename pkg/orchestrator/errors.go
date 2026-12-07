@@ -14,12 +14,16 @@
 
 package orchestrator
 
-import "github.com/conduitio/conduit/pkg/foundation/cerrors"
+import (
+	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/conduitio/conduit/pkg/foundation/writelock"
+)
 
 var (
 	ErrInvalidProcessorParentType     = cerrors.New("invalid processor parent type")
 	ErrPipelineHasProcessorsAttached  = cerrors.New("pipeline has processors attached")
 	ErrPipelineHasConnectorsAttached  = cerrors.New("pipeline has connectors attached")
 	ErrConnectorHasProcessorsAttached = cerrors.New("connector has processors attached")
+	ErrPipelineConfigBusy             = writelock.ErrBusy
 	ErrImmutableProvisionedByConfig   = cerrors.New("entity was provisioned by a config file and cannot be mutated through the API, please change the corresponding config file instead")
 )

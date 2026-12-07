@@ -1,5 +1,7 @@
 # `conduit generate "<natural language>"` — AI-assisted pipeline generation
 
+> Drift status (2026-12-03): drift found, amend, grounding redesigned — see "Drift check (2026-12-03)" at the end.
+
 ## Summary
 
 `conduit generate` turns a plain-English request into a pipeline config: it grounds a prompt in
@@ -940,3 +942,167 @@ today.
   display `rationale`/`assumptions`/preview, but does not itself become a second authoring path).
 - ROADMAP.md, Agent-native section (`conduit generate "<natural language>"`) and Phase-1
   execution plan §2/§9 (agent-native, errors-teach-and-are-actionable through-line).
+
+## Drift check (2026-12-03)
+
+Status: drift found. Verdict: **amend**; the grounding step (§3 step 1) is **redesigned** below, and one
+fail-closed amendment (G4) is required. The command, provider adapters, validate seam and error taxonomy are
+built as designed.
+
+Checked against `origin/main` at `2fe12b8c`, plus the open PRs #2928 and #2939 (branches
+`origin/ci/generate-eval` and `origin/fix/generate-intent-judge`, fetched today). Method: `git grep`/`git show`
+on those refs and `gh` reads of the PRs and issues #2935, #2936, #2937 and #2943. Nothing was run, and no
+model was called: the live-eval figures in the issues (8/39, 45/45, the per-capability table) come from #2928's
+committed transcripts and PR text, which I did not re-score.
+
+### G1. The issues' premises are about code that is not on `main`. Changed
+
+- **#2943 and #2937 assume the eval harness and the rewritten judge exist.** Neither is merged. #2928 ("replay
+  eval on every PR and a weekly live eval") is OPEN, review required, 43 files and +4,426 lines, last updated
+  2026-11-25. #2939 ("improve the intent judge's detection of requested processors") is OPEN, based on
+  `ci/generate-eval` rather than `main`, 31 files, +1,773/-449. `main` is 404 commits ahead of #2939's merge
+  base (`git rev-list --count`). `generate-eval.yml`, `generate-eval-live.yml`, `replay_eval_test.go`,
+  `live_eval_test.go`, `prompt_drift_test.go`, `testdata/replay_expected.json` and the committed
+  `claude-sonnet-5` transcripts exist only on #2928's branch. On `main` there is `generate-capture.yml`
+  (dispatch only) and the corpus. So "measure every change with the eval harness from #2928" and "`generate-eval
+  (live)` medians over 3 passes" (#2937, "Done when") cannot be done on `main` today.
+- **#2943's five false positives describe `cmd/conduit/internal/generate/intent_capability.go`, which does not
+  exist on `main`.** `main` still has the substring table: `extractCapabilities` calls
+  `strings.Contains(lowerPrompt, phrase)` over `capabilityPhrases` (`intent.go:111-135`, `261-273`). That is
+  worse than the five cases: `"only"` and `"where"` match inside a longer word (`"somewhere"`), so a correct
+  candidate can be rejected and the retry feedback asks for a `filter` nobody requested. The five cases in #2943
+  become the regression rows of the PR that
+  lands #2939, not follow-ups.
+- **#2935 and #2936 are still true on `main`.** `capabilityPhrases` maps any `base64` to `base64-encode`
+  (`intent.go:127`) and has no phrase for `mask`'s "remove the ssn field", `set`, `split`, `convert` or
+  `unwrap-kafkaconnect`. #2939 carries the fix and its replay-golden changes; it is not merged, so the issues
+  are open for a reason that is a stale stack, not a missing design.
+- **Stale text in code.** `cmd/conduit/internal/generate/doc.go:15-20` still says the package contains "no CLI
+  command, no MCP tool, and no LLM provider client"; the command is wired (`cmd/conduit/root/generate/generate.go`,
+  #2791) and `docs/generate-benchmark.md` on `main` still says "`conduit generate` itself is not implemented in
+  v0.19" and "this PR reports no live scores". Both need the same-PR docs fix the repo rule asks for.
+- **Schedule.** ROADMAP.md line 436 moves #2937 and #2943 to v0.23.
+
+### G2. The prompt lists no processors at all. This is the likely cause of 8/39. Changed
+
+ #2937 step 1 says to check the grounding "before treating 8/39 as a model limit". I did. `BuildSystemPrompt`
+(`grounding.go:278-307`) emits the rules, one worked example (a `generator` to `log` pipeline with **no
+processor**, `grounding.go:352-363`) and the **connector** catalog. It never lists a processor, a processor
+parameter or a processor example, yet rule 3 tells the model "Never invent a connector, a processor, or a
+configuration parameter that is not listed" (`grounding.go:285`). A model that obeys that rule has nothing it may
+use. `BuiltinProcessorRefs` (`grounding.go:184-193`) exists only for the validate gate. The prompt is identical
+on #2928's and #2939's branches (checked with `diff`), so none of the open work touches it. The design's own
+§3 step 1 says the prompt contains "llms-full.txt schema + connector catalog + few-shot template examples"; the
+shipped prompt contains the connector catalog only, and no error catalog.
+
+Consistent with that, the issue's numbers split cleanly: no-processor requests pass 45/45, processor-requiring
+ones 8/39. I did not re-score them (UNVERIFIED), but the table needs no model limit to explain it.
+
+Amendment to §3 step 1 (the redesign): ground processors the way connectors are grounded, from the compiled-in
+specifications (`procbuiltin.DefaultBuiltinProcessors`, `pkg/plugin/processor/builtin/registry.go:48`),
+never from a file read at run time (the property `BuildSystemPrompt`'s comment states). Per processor: the
+registered name, the one-line summary, required parameters, and at most N optional ones, with the same clipping
+as connectors; plus one worked example that includes a processor. Two details that matter:
+
+- The registered name is not always the specification name (`openai.embed` is registered under that name while
+  its specification says `openai.embeddings`, `registry.go:69` against `impl/openai/embeddings.go`). The prompt
+  must use the registered name or `ResolvePlugins` rejects the candidate.
+- The prompt grows. A budget and a cap on optional parameters per processor are decided in the PR, and
+  `prompt_drift_test.go` (from #2928) is the guard that makes a grounding change an explicit golden update.
+
+### G3. Capability table drift. Needs amendment
+
+`capabilityProcessors` (`capability.go:66-90`) was written before several built-ins and before the embedding
+decision:
+
+- `capEmbed` lists `openai.embed` and `cohere.embed` only (`capability.go:86`). A candidate that uses the
+  standalone `ai.embed` (the path ROADMAP.md line 432 makes the documented one) satisfies no capability, and
+  with `ResolvePlugins` a `standalone:` reference is advisory only (`validate/engine.go:293-298`). When the
+  built-ins are deprecated (see `20261203-embeddings-consolidation-and-generator-fold.md`), `capEmbed` must
+  accept `ai.embed` and the retry feedback must name it.
+- No tag exists for `flatten`, `field.hoist`, `field.set` with `from`, or `debezium.encode`, all shipped since
+  the table was written (#3343 to #3345, #3183). A request that needs one cannot be judged, so it is not judged
+  (`generate.go:223-226`: what extraction leaves empty is not judged).
+- `capMask` accepts `field.exclude` only. That is a decision, not drift, but it is the reason for G4.
+
+### G4. A request for masking or removing sensitive data is accepted without the processor. A silent-exposure gap. Changed
+
+`semanticVerdict` (`generate.go:205-240`) checks only what extraction learned: "anything extraction left empty
+is not judged" (`generate.go:208-211`). #2935 shows `mask`, `set`, `split`, `convert` and `unwrap-kafkaconnect`
+requests are accepted 15 of 15 (judge) while the scorer fails all 15. For `mask` that is a pipeline the tool
+calls valid that still delivers the `ssn` column the user asked to remove. `generate` never applies a pipeline
+without an interactive confirmation (§4), so this is not data loss, but the confirmation screen shows "semantic
+check ✓" (design §5 sample at line 472). A green check on a request whose protective step is missing is the
+exposure shape the October rules forbid leaving to a note, and #2935 and #2939 fix only the phrases they list.
+Required amendment (fail closed, in the PR that lands #2939 or before it): when the prompt contains a
+sensitive-data cue (the words `ssn`, `pii`, `password`, `credit card`, `secret`, `token`, `email` next to a
+removal or masking verb, `redact`, `mask`, `remove`, `drop`, `exclude`, `anonymi[sz]e`; the list lives in one
+table with a test) and the candidate has no processor that can remove or change a field
+(`field.exclude`, `field.set`, `field.rename`, `field.convert`, `custom.javascript`, a `standalone:` reference),
+the verdict is **not** a match. It returns a new coded error `generate.sensitive_intent_unverified`
+(`FailedPrecondition`, fix: "name the field and the action, or add the processor the request asks for"), the
+retry loop feeds it back, and in the final failure it is not shown as a passing candidate: `--json` carries
+`intent.verified=false` and the confirm step states in plain words that the request's protective step could not
+be verified. A "documented limitation" is not an acceptable resolution; a request with no such cue behaves as
+today. Tests: the 15 #2935 candidates and the #2935 `mask` corpus rows must now fail or carry the code.
+
+### G5. Other premises checked
+
+| Premise | Result |
+| --- | --- |
+| §3 validate seam is in-memory (`validate.RunBytes`) | Holds (`validate_score.go`, `generate.go:254-270`, `candidateValidateOptions`). |
+| Config version "2.2" grounded (`grounding.go:347`) | Holds: the parser tests still use `version: "2.2"`. |
+| §4 never auto-apply, MCP read-only | Not re-read in this pass beyond grepping for the wiring; no engine change since touches it. UNVERIFIED. |
+| §1 provider calls | The provider adapters (`provider/http.go`) make their own HTTP calls. ADR 20261021 (deny-by-default outbound access) governs engine plugins; it never mentions `generate` or the CLI. Whether the ADR is meant to cover CLI-side calls is UNVERIFIED and is a question for DeVaris, not an assumption here. |
+| Secrets in generated pipelines: "emit the literal placeholder TODO" (`grounding.go:287`) | Holds, and is unaffected by secrets-at-rest (#3180): nothing generated carries `${VAR}`, so the `env.allow` allowlist (ADR 20261021) does not apply. The doc's example that tells a user to export a key is not changed. |
+| Engine changes since November (`debezium.encode` #3183, per-code `--accept-gaps` #3506, kc lint/diff #3507, recovery bound #3521, processor timeout #3487, enginefatal, shared DLQ #3508) | None touches `cmd/conduit/internal/generate`. `generate` does not run a pipeline. `debezium.encode` and the new `flatten`/`field.hoist` only matter as G3 capability tags. #3487 (`processor.timeout`) merged on 2026-12-04 (`3161e55c`) and bounds standalone WASM processors only, so it does not touch `generate`. |
+| §10 corpus of >= 25 requests and the 90% and 70% floors | The corpus is on `main` (`testdata/eval_requests.yaml`); the floors are in `docs/generate-benchmark.md`. Whether they are met is #2928's claim (overall 64-68%, UNVERIFIED). |
+
+### Overall verdict
+
+**Amend.** The pipeline and the boundary hold. Amend §3 step 1 (G2), the capability table (G3), the status text
+(G1), and add the fail-closed rule G4. The issues #2935/#2936/#2943 are not independent work: they land with #2939
+once it is rebased, and #2937's done-criteria need #2928 re-landed first.
+
+UNVERIFIED:
+
+- The live-eval numbers (8/39, 45/45, 64-68%) and the per-capability table: they are in #2928's transcripts; I
+  did not re-score them.
+- Whether #2928 and #2939 rebase cleanly onto `main` (404 commits). GitHub reports #2939 `MERGEABLE` against its
+  own base (`ci/generate-eval`), which says nothing about `main`.
+- Whether adding processors to the prompt moves 8/39. It is the likeliest cause and the cheapest fix, not a
+  measured one. If it does not, #2937 step 2 (feedback) carries more of the work.
+- No external system premise is involved; no live provider or server was called.
+
+## Effort estimate (2026-12-03)
+
+Model: build days per PR plus review rounds. A Tier 1 PR takes 4 review rounds and a Tier 2 or Tier 3 PR takes 2
+(Tier 3 is counted as Tier 2). A round is 0.5 to 2 h of agent time (0.0625 to 0.25 day; 1 h, 0.125 day, is the
+point; 8 h per agent-day). Human sign-off wait and live-provider spend are not counted. Unit is agent-days. All
+PRs here are Tier 2 or 3 (`generate` never touches the data path).
+
+| PR | Scope | Tier | Build days | Rounds | Review days (point) | Total point |
+| --- | --- | --- | --- | --- | --- | --- |
+| G-0 | Re-land #2928 onto `main`: rebase 404 commits, re-run the replay golden, keep or drop the two workflows' secrets wiring | 3 | 0.75 | 2 | 0.25 | 1.0 |
+| G-1 | Re-land #2939 rebased; the five #2943 cases as negative rows; #2935 and #2936 regression tests; golden regeneration | 2 | 1.5 | 2 | 0.25 | 1.75 |
+| G-2 | G4: `generate.sensitive_intent_unverified`, cue table, `--json` field, confirm text, tests | 2 | 1.0 | 2 | 0.25 | 1.25 |
+| G-3 | G2: processor grounding from specs, example with a processor, budget, `prompt_drift_test` update, transcripts re-captured by the dispatch workflow, eval report with the processor subset separate | 2 | 1.75 | 2 | 0.25 | 2.0 |
+| G-4 | #2937 step 2: missing-capability findings as specific retry feedback | 2 | 1.0 | 2 | 0.25 | 1.25 |
+| G-5 | G3: capability table (`ai.embed`, `flatten`, `field.hoist`, `field.set from`), `doc.go` and `docs/generate-benchmark.md` status text, benchmark numbers, preview-label decision | 3 | 0.5 | 2 | 0.25 | 0.75 |
+| Total | 6 PRs, all Tier 2/3 (12 rounds) | | 6.5 | 12 | 1.5 | 8.0 |
+
+Range: 12 rounds at 0.0625 to 0.25 day, 0.75 to 3.0 review days, so 7.25 to 9.5. The 8.0 total is the review figure of
+this PR, adopted (G-0 and G-3 lowered).
+G-0 to G-1 first, G-2 before or
+with G-1; G-3 needs G-0 (the drift test and the live workflow) and G-5 needs G-3's numbers.
+
+Uncertainty drivers:
+
+- **G-3 is a hypothesis.** If processors in the prompt do not move 8/39, the cost shifts to G-4 and to
+  capability-extraction work, and "substantially" in #2937's done-criteria may not be reachable in v0.23.
+- **Live provider spend and a secret.** Re-capturing transcripts and the live eval need a provider key in CI
+  (`generate-capture.yml` is dispatch only); the run cannot be done in a session without it.
+- **G-0 size.** 404 commits of drift on a stack of two PRs: conflicts are likely in `transcript.go` and the
+  testdata; +0.5 to 1.0 if the replay golden has to be re-derived rather than rebased.
+- **G4's cue table is a judgement call** (precision against recall); a first version with false positives
+  rejects correct pipelines, the failure #2943 is about.

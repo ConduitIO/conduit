@@ -60,11 +60,50 @@ const (
 	Never = "test.smt.Never"
 )
 
-// Registry returns the fixture translators.
+// Registry returns the fixture translators. It marks every connector class
+// Supported (Registry.AssumeSupported), because the fixtures run on a fixture
+// class; Aliased does not.
 func Registry() *smt.Registry {
 	return &smt.Registry{
-		Transforms: map[string]smt.Translator{Drop: drop, Split: split, Refuse: refuse, Route: route, Unwrap: unwrap, Clobber: clobber, Wrap: wrap},
-		Predicates: map[string]smt.PredicateTranslator{Always: always, HasMeta: hasMeta, Never: never},
+		Transforms:      map[string]smt.Translator{Drop: drop, Split: split, Refuse: refuse, Route: route, Unwrap: unwrap, Clobber: clobber, Wrap: wrap},
+		Predicates:      map[string]smt.PredicateTranslator{Always: always, HasMeta: hasMeta, Never: never},
+		AssumeSupported: true,
+	}
+}
+
+// Aliased registers fixture translators under real Kafka Connect classes, so
+// a test can run the real class name through a connector class that migrate
+// handles, with the production default deny of unverified classes left on
+// (AssumeSupported is false). transforms and predicates map a real class,
+// without its $Key/$Value suffix, to the fixture class whose translator
+// answers for it. A fixture class that does not exist panics: it is a
+// bug in the test.
+func Aliased(transforms, predicates map[string]string) *smt.Registry {
+	full := Registry()
+	out := &smt.Registry{Transforms: map[string]smt.Translator{}, Predicates: map[string]smt.PredicateTranslator{}}
+	for real, fixture := range transforms {
+		tr, ok := full.Transforms[fixture]
+		if !ok {
+			panic("smttest: no fixture transform " + fixture)
+		}
+		out.Transforms[real] = tr
+	}
+	for real, fixture := range predicates {
+		tr, ok := full.Predicates[fixture]
+		if !ok {
+			panic("smttest: no fixture predicate " + fixture)
+		}
+		out.Predicates[real] = tr
+	}
+	return out
+}
+
+// Refusing returns a translator that refuses every SMT it is given with code,
+// which must be one of smt.RefusalCodes. It lets a test reach the named
+// acceptance of a code whose real trigger no production run can produce yet.
+func Refusing(code string) smt.Translator {
+	return func(*smt.Chain, *smt.SMT) (smt.Result, error) {
+		return smt.Result{Refusal: &smt.Refusal{Code: code, Reason: "Refused with " + code + " by a fixture.", Fix: "Keep it on Kafka Connect."}}, nil
 	}
 }
 

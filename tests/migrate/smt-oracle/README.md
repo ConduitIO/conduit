@@ -18,12 +18,16 @@ One capture run, against one fixture database (`pg/*.sql`), produces three kinds
 | --- | --- | --- |
 | `fixtures/debezium-postgres.json` | every message real Debezium Postgres 3.7.0.Final wrote to a real Kafka 4.2.0 broker, with the worker's JsonConverter at `schemas.enable=true`, `replace.null.with.default=false`: key and value with their Connect schemas | `java/Consume.java` |
 | `fixtures/debezium-postgres-default-converter.json` | the same changes from a second connector whose converters keep their defaults (`replace.null.with.default=true`): the column default is on the wire in place of a NULL | `java/Consume.java` |
-| `fixtures/conduit-postgres.json`, `fixtures/conduit-schemas.json` | every OpenCDC record Conduit's built-in Postgres source (connector v0.21.0, built from this checkout) produced for the same snapshot and changes, and every schema it registered | `cmd/normalize`, `cmd/registry` |
+| `fixtures/conduit-postgres.json`, `fixtures/conduit-schemas.json` | every OpenCDC record Conduit's built-in Postgres source (connector at the version `go.mod` pins, built from this checkout) produced for the same snapshot and changes, and every schema it registered | `cmd/normalize`, `cmd/registry` |
 | `goldens/<suite>.json` | the output of the Kafka Connect 4.2.0 and Debezium 3.7.0.Final SMT classes for each chain in `cases/<suite>.json`, over hand-written records and over the Debezium messages above | `java/Oracle.java` |
 
 `fixtures/` are the inputs of a translator case, `goldens/` the expected output. Both are
 committed. `goldens/provenance.json` names the image digests and the Conduit connector versions they
-came from: a connector bump changes what the fixtures hold, so it needs a re-capture.
+came from: a connector bump changes what the fixtures hold, so it needs a re-capture. `TestProvenanceMatchesGoMod`
+(offline, in the `test` job) fails when the versions here differ from `go.mod`, and `TestProvenanceMatchesCapturePins`
+when the digests or versions differ from the pins in `capture.sh`. Neither test can tell a real capture from a
+hand edit: editing `provenance.json` and `capture.sh` together, without re-running the capture, passes both. Only the
+nightly (`smt-oracle.yml`), which re-captures and compares with `git status --porcelain`, catches that.
 
 Only what differs on every capture is normalized when the fixtures are written: Debezium's
 `ts_ms`/`ts_us`/`ts_ns`, `lsn`, `txId`, `xmin` and `sequence`, the Kafka record timestamp, the
@@ -101,11 +105,12 @@ otherwise it is blocking with that fix, the same pattern as the per-SMT option. 
 converter always uses `false`; that is its stated configuration, not a default.
 
 **The jsonb fixture matches.** Debezium writes jsonb as a string holding the JSON text; Conduit's
-connector v0.21.0 writes a string too (its Avro schema carries `connect.name`
+connector v0.25.1 writes a string too (its Avro schema carries `connect.name`
 `io.debezium.data.Json`, as Debezium's does). With `Options.JSONFields` both parse to the same value for
 `items.attrs` and `strict.attrs` in every captured change (`TestReplay_NativeSourceEqualsUnwrap`).
 
-**Conduit's Postgres source, connector v0.21.0.** Re-checked against the version in `go.mod`; each
+**Conduit's Postgres source, connector v0.25.1.** Re-captured 2026-12-06 at the version in `go.mod`
+(v0.21.0 through v0.25.1 changed no committed fixture byte); each
 line is why the fixture database is split the way it is.
 
 - Nullable columns, jsonb, `numeric` and `timestamptz` now carry Avro schemas (`["null", T]`), so
@@ -312,7 +317,7 @@ over without finding out why: the files are the specification.
 | --- | --- | --- |
 | Kafka Connect SMT classes, broker | `apache/kafka@sha256:9516fb7634bad307d17c33b589fde9023003b0cb761374f500002b980a3149b9` | 4.2.0 |
 | Debezium Postgres connector and SMTs | `quay.io/debezium/connect@sha256:b9b983eda59570c526ddffa86ff73e56c53180d2676158ba5a5184cfd1b59a79` | 3.7.0.Final |
-| Postgres | `quay.io/debezium/postgres@sha256:16f982a4ae010d1795db1974a0c995292869755ec2902586512a274d8d9971bd` | 16 |
+| Postgres | `postgres@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37` (Docker Hub official, `16.16-bookworm`) | 16.16 |
 | Compiling the Java | `eclipse-temurin@sha256:ebfbb18d11ff163ee83b21258acf12248af48d22a0fdfdc68fa1a1516c05976a` | 21-jdk |
 
 All four are manifest-list digests, set at the top of `capture.sh` (and written to
@@ -334,9 +339,24 @@ control. Two fallbacks, in order:
      quay.io/debezium/connect@sha256:b9b983eda59570c526ddffa86ff73e56c53180d2676158ba5a5184cfd1b59a79
    ```
 
-   (and likewise for the other three), then run with `DEBEZIUM_IMAGE=ghcr.io/conduitio/mirror/debezium-connect@sha256:b9b983...`.
-   The mirror is not set up yet: it needs a maintainer with package-write access. Do it before the
-   first release that relies on this oracle.
+   `.github/workflows/smt-oracle-mirror.yml` (`workflow_dispatch`, `main` only) does this for the
+   Debezium Connect image and checks the copied digest against an allowlist in the workflow. Someone
+   who can trigger it with `packages: write` must run it once; then set `DEBEZIUM_IMAGE` in
+   `capture.sh` to `ghcr.io/conduitio/mirror/debezium-connect@sha256:<same digest>` and make the
+   package public. Re-run it, after adding the digest to the allowlist, whenever the pin is bumped.
+
+   The other three pins are on Docker Hub (`apache/kafka`, `eclipse-temurin`, official `postgres`),
+   which keeps old digests pullable (checked 2026-12-03: a 2024 `postgres:16.2-bookworm` digest still
+   resolves), so they are not mirrored. The Postgres pin used to be `quay.io/debezium/postgres`, which
+   rebuilds the `16` tag daily and drops the old digests; two pins in a row vanished within days
+   (#3355). The oracle only needs `pgoutput`, which the official image has, so it moved there. Only
+   Debezium Connect has no Docker Hub copy.
+
+   The mirrored image is a redistribution. The Connect image is built on a Red Hat UBI base and
+   bundles OpenJDK (GPLv2 with Classpath Exception) and other GPL-licensed layers; the source for
+   those comes from their upstream projects (Debezium: <https://github.com/debezium/debezium>, image
+   build files: <https://github.com/debezium/container-images>, OpenJDK: <https://openjdk.org/>),
+   and the mirror package description must link there when the package is made public.
 2. **Jars.** The SMT stage needs only jars. Fetch `org.apache.kafka:connect-api`,
    `connect-transforms`, `connect-json`, `connect-runtime`, `kafka-clients` and their dependencies
    at 4.2.0 (or take `libs/` from the `kafka_2.13-4.2.0.tgz` release archive), and the `debezium-*.jar`

@@ -1,0 +1,131 @@
+// Copyright © 2026 Meroxa, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package panicguard
+
+import (
+	"context"
+	"fmt"
+	"runtime/debug"
+
+	sdk "github.com/conduitio/conduit-processor-sdk"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
+	"github.com/conduitio/conduit/pkg/foundation/log"
+	"google.golang.org/grpc/codes"
+)
+
+// Phases a processor can panic in, used in the error message and the log.
+const (
+	PhaseOpen     = "open"
+	PhaseProcess  = "process"
+	PhaseTeardown = "teardown"
+)
+
+// CodeProcessorPanic is returned when a processor panicked in Configure, Open,
+// Process or Teardown and the engine recovered. A panic is a bug in the
+// processor, not a bad record: the error names the processor and the panic
+// value, and the stack is in the debug log. Internal: the engine, not the
+// pipeline configuration, is at fault.
+//
+// During Process the records of the call are nacked with this error, so the
+// configured DLQ policy applies, and the pipeline then stops (Degraded) because
+// the processor's state is unknown. During Open or Teardown the error fails the
+// pipeline start or stop like any other open or teardown error.
+var CodeProcessorPanic = conduiterr.Register("processor.panic", codes.Internal)
+
+// Call runs fn and converts a panic in it into a [CodeProcessorPanic] error. It
+// returns nil if fn returns normally.
+//
+// procID identifies the processor and phase is one of the Phase constants; both
+// end up in the error and the log. logger may be a zero CtxLogger.
+func Call(ctx context.Context, logger log.CtxLogger, procID, phase string, fn func()) (err error) {
+	defer func() {
+		// Invariant 1/3: a panic must become a returned error, not an unwind
+		// that skips the nack of the records in flight, and not a silent nil.
+		// guard: processor-panic-recovered tests=^TestCall_
+		if r := recover(); r != nil {
+			err = recovered(ctx, logger, procID, phase, r, debug.Stack())
+		}
+	}()
+	fn()
+	return nil
+}
+
+func recovered(ctx context.Context, logger log.CtxLogger, procID, phase string, v any, stack []byte) error {
+	ce := conduiterr.New(CodeProcessorPanic, fmt.Sprintf(
+		"processor %q panicked during %s: %v", procID, phase, v))
+	ce.Suggestion = "this is a bug in the processor, not in the record or the pipeline configuration. " +
+		"Report it to the processor's maintainers with the pipeline and processor configuration; the " +
+		"stack trace is in the Conduit debug log. See docs/operations/processor-panic.md"
+
+	logger.Error(ctx).
+		Str(log.ProcessorIDField, procID).
+		Str("phase", phase).
+		Str("panic", fmt.Sprint(v)).
+		Str("code", CodeProcessorPanic.Reason()).
+		Msg("processor panicked, recovered at the processor node boundary")
+	logger.Debug(ctx).
+		Str(log.ProcessorIDField, procID).
+		Str("phase", phase).
+		Bytes("stack", stack).
+		Msg("processor panic stack")
+	return ce
+}
+
+// CodeProcessorTimeout is returned when a processor did not finish a Process
+// call within its time limit and the engine gave up on it (#2998). Today only
+// standalone (WASM) processors raise it: their guest runs on a separate
+// goroutine that the host can stop waiting for and, on a runtime built with
+// close-on-context-done, can terminate.
+//
+// Like [CodeProcessorPanic], the records of the call are nacked with this
+// error, so the configured DLQ policy applies, and the pipeline then stops
+// (Degraded): a guest that did not answer is in an unknown state and was
+// terminated, so the processor is not called again. Deadline exceeded: the
+// limit is a processor setting, not a bug in the engine.
+//
+// The limit is the host-reserved processor setting sdk.process.timeout, a Go
+// duration greater than zero (default 5m, read by Conduit and not sent to the
+// guest; zero, negative or unparsable fails with processor.invalid_process_timeout).
+// It applies to standalone processors only. To stop a hung guest, Conduit runs
+// guests on a wazero runtime with close-on-context-done, which makes guest code
+// about 3x to 5x slower per Process call (waived by the maintainer in #3487).
+// Remedy for a slow but working guest: raise sdk.process.timeout. See
+// docs/operations/processor-timeout.md.
+var CodeProcessorTimeout = conduiterr.Register("processor.timeout", codes.DeadlineExceeded)
+
+// Unusable reports whether err says the processor that returned it must not be
+// called again: it panicked ([CodeProcessorPanic]) or it was abandoned after a
+// timeout ([CodeProcessorTimeout]). Both engines use it at the processor node
+// boundary so a processor that fails this way is handled the same however the
+// failure reached the node, as a recovered panic or as an error record.
+func Unusable(err error) bool {
+	ce, ok := conduiterr.Get(err)
+	if !ok {
+		return false
+	}
+	return ce.Code == CodeProcessorPanic || ce.Code == CodeProcessorTimeout
+}
+
+// UnusableResult returns the first error in the error records of recs for which
+// [Unusable] is true, or nil. A processor reports a timeout as error records, not
+// as a panic, so the node boundary looks for it in what Process returned.
+func UnusableResult(recs []sdk.ProcessedRecord) error {
+	for _, r := range recs {
+		if er, ok := r.(sdk.ErrorRecord); ok && Unusable(er.Error) {
+			return er.Error
+		}
+	}
+	return nil
+}

@@ -25,7 +25,7 @@
 // # Read/write separation
 //
 // Read tools (validate, lint, dry_run, doctor, deploy, inspect, repair,
-// kc_migrate) are always registered by NewServer. Write tools (apply, start,
+// kc_migrate, kc_lint, kc_diff) are always registered by NewServer. Write tools (apply, start,
 // stop, scaffold_connector, scaffold_processor, repair_apply) are registered
 // only when Config.AllowMutations is set — an operator/process-level flag on
 // `conduit mcp`, never a tool argument an agent could pass. See NewServer's

@@ -31,7 +31,9 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/http/apisec"
+	"github.com/conduitio/conduit/pkg/kcrest"
 	"github.com/conduitio/conduit/pkg/lifecycle"
+	"github.com/conduitio/conduit/pkg/lifecycle/recoverytrack"
 	"github.com/conduitio/conduit/pkg/plugin/connector/builtin"
 	conn_standalone "github.com/conduitio/conduit/pkg/plugin/connector/standalone"
 	proc_builtin "github.com/conduitio/conduit/pkg/plugin/processor/builtin"
@@ -100,8 +102,15 @@ type Config struct {
 		// fields.
 		Driver database.DB
 
-		Type   string `long:"db.type" usage:"database type; accepts badger,postgres,inmemory,sqlite"`
-		Badger struct {
+		Type string `long:"db.type" usage:"database type; accepts badger,postgres,inmemory,sqlite"`
+		// AllowUnsyncedCommits opts the badger and SQLite stores out of durable
+		// commits (conduit-commons AllowUnsyncedCommits). Off by default: a commit
+		// then survives a process crash but not a power loss, and an upstream ack
+		// can be released for a position a restart no longer has. It has no effect
+		// on Postgres (the server's settings decide, and are checked at startup)
+		// or the in-memory store. See docs/operations/durable-state-commits.md.
+		AllowUnsyncedCommits bool `long:"db.allowUnsyncedCommits" mapstructure:"allowUnsyncedCommits" usage:"badger and sqlite only: acknowledge a record upstream after a commit that survives a process crash but NOT a power loss; unsafe, can lose records after a power cut (docs/operations/durable-state-commits.md)"`
+		Badger               struct {
 			Path string `long:"db.badger.path" usage:"path to badger DB"`
 		}
 		Postgres struct {
@@ -158,6 +167,20 @@ type Config struct {
 			// for the Conduit CLI.
 			Address string `long:"api.grpc.address" usage:"address for serving the gRPC API; defaults to loopback, a non-loopback address requires api.token or api.token-file"`
 		}
+		// KafkaConnect is the Kafka Connect REST API compatibility listener
+		// (docs/design-documents/20261203-kafka-connect-rest-api-compatibility.md).
+		// It is off by default and never shares the HTTP API's port.
+		KafkaConnect struct {
+			// Address is where the listener serves, for example :8083 (the port
+			// Strimzi expects). Empty, the default, serves nothing. A
+			// non-loopback address requires api.token or api.token-file.
+			Address string `long:"api.kafka-connect.address" mapstructure:"address" usage:"address for the Kafka Connect REST API compatibility listener, for example :8083; empty (the default) serves nothing; a non-loopback address requires api.token or api.token-file"`
+			// DeleteMode is what DELETE /connectors/{name} does to a connector
+			// whose pipeline holds a position: refuse (the default) or soft.
+			// Neither deletes the pipeline or its position unless the caller
+			// sends X-Conduit-Discard-Offsets: true.
+			DeleteMode string `long:"api.kafka-connect.delete-mode" mapstructure:"delete-mode" usage:"what DELETE does to a Kafka Connect connector that has run: refuse (default, answers 409 kc.rest.delete_discards_offsets) or soft (stop and hide it, keep its pipeline and position so a connector created again with the same config resumes)"`
+		} `mapstructure:"kafka-connect"`
 		// Token is the bearer token every HTTP, gRPC, inspector WebSocket and
 		// /metrics request must present. Prefer TokenFile or the
 		// CONDUIT_API_TOKEN environment variable: a flag value is visible in
@@ -350,6 +373,16 @@ type Config struct {
 		Path           string `long:"pipelines.path" usage:"path to a pipelines' directory or a pipeline configuration file"`
 		ExitOnDegraded bool   `long:"pipelines.exit-on-degraded" mapstructure:"exit-on-degraded" usage:"exit Conduit if a pipeline is degraded"`
 
+		// AllowPositionReset lists pipeline IDs for which startup provisioning
+		// may delete a source connector's stored position because the source
+		// was removed from, or renamed in, pipelines.path. Without the ID such a
+		// start is refused (provisioning.position_reset_refused) and the pipeline
+		// stays stopped. It is an operator-level opt-in for one start: remove the
+		// ID afterwards. It applies to startup provisioning only, not to
+		// `conduit pipelines deploy|apply` (which take --allow-position-reset per
+		// plan) and not to the API. See docs/operations/position-reset-refused.md.
+		AllowPositionReset []string `long:"pipelines.allow-position-reset" mapstructure:"allow-position-reset" usage:"pipeline IDs whose startup provisioning may delete a source's stored position (a source removed from or renamed in pipelines.path); comma-separated or repeatable, remove it after the one start that needs it (see docs/operations/position-reset-refused.md)"`
+
 		// Disabled turns off file-based pipeline provisioning entirely:
 		// initServices never calls ProvisionService.Init, so Path is never
 		// stat'd or scanned. It deliberately has no `long`/`mapstructure`
@@ -376,6 +409,12 @@ type Config struct {
 			MaxRetries int64 `long:"pipelines.error-recovery.max-retries" mapstructure:"max-retries" usage:"maximum number of retries"`
 			// MaxRetriesWindow is the duration window in which the max retries are counted: Default: 5 minutes
 			MaxRetriesWindow time.Duration `long:"pipelines.error-recovery.max-retries-window" mapstructure:"max-retries-window" usage:"amount of time running without any errors after which a pipeline is considered healthy"`
+			// MaxSameRecordRetries is the number of restarts allowed, per source, after a nack with no new record
+			// acked, as max-retries is for restarts in general; the next recovery degrades the pipeline (#2997). -1 turns the
+			// bound off. The recoveries are counted and warned about whatever the value: Default: -1 (off). The
+			// default will change to 10 in a future release, two minor versions after this key was introduced at
+			// the earliest.
+			MaxSameRecordRetries int64 `long:"pipelines.error-recovery.max-same-record-retries" mapstructure:"max-same-record-retries" usage:"restarts allowed per source after a nack with no new record acked, before the pipeline degrades (-1: off; the default will change to 10 in a future release)"`
 		} `mapstructure:"error-recovery"`
 	}
 
@@ -412,6 +451,22 @@ type Config struct {
 		} `mapstructure:"avro"`
 	} `mapstructure:"schema"`
 
+	// Shutdown configures how long the process may take to stop after a
+	// SIGTERM, SIGINT or context cancellation (#3492).
+	Shutdown struct {
+		// Timeout is the one budget every shutdown step shares: the pipeline
+		// drain (on arch-v2 the forced stop starts in its last sixth, see
+		// pkg/lifecycle-poc.Service.Shutdown), the wait of the classic engine,
+		// and the close of the gRPC and HTTP APIs. The clock starts when the
+		// shutdown starts and is not restarted by any step, so the time from
+		// signal to exit is bounded by it (plus the connector position flush
+		// and the database close, which run after the drain). Process-wide,
+		// not per pipeline. Must be positive; there is no upper cap: a forced
+		// stop redelivers unacknowledged records on the next start, so a long
+		// budget trades only shutdown speed. Default: 30s.
+		Timeout time.Duration `long:"shutdown.timeout" mapstructure:"timeout" usage:"total time the process may take to stop after SIGTERM or SIGINT, shared by the pipeline drain and the API servers' close; on the arch-v2 engine pipelines still running at five sixths of it are stopped forcefully and the process exits non-zero with lifecycle_v2.shutdown_forced (see docs/operations/shutdown-forced.md); minimum 1s; set the Kubernetes terminationGracePeriodSeconds a few seconds above it"`
+	} `mapstructure:"shutdown"`
+
 	Preview struct {
 		// PipelineArchV2 runs pipelines on the preview engine
 		// (pkg/lifecycle-poc) instead of the classic default (pkg/lifecycle).
@@ -420,7 +475,7 @@ type Config struct {
 		// splits a record with stream.CodeFanOutRequiresArchV2. Keep the usage
 		// string in sync with that code's godoc, which is what reaches
 		// llms-full.txt.
-		PipelineArchV2               bool `long:"preview.pipeline-arch-v2" mapstructure:"pipeline-arch-v2" usage:"enables the preview pipeline engine (architecture v2). Required for pipelines with a processor that splits one record into several (record fan-out, e.g. ai.chunk, split, clone), including the postgres-pgvector-rag template: the classic default engine cannot run them and stops with pipeline.fanout_requires_arch_v2. Known limit: a split record whose pieces are cut across a multi-destination fan-out fails with pipeline.split_run_straddles_fanout. v2 batches a destination itself with its effective sdk.batch.size and sdk.batch.delay (the pipeline config, else the connector's own defaults) and configures the connector not to batch as well; sdk.batch.delay bounds how long a partial batch waits before it is written; with sdk.batch.size alone a partial batch waits for more records or a stop, and the start logs pipeline.archv2_destination_batch_unbounded_wait. A dead-letter queue with sdk.batch.size above 1 or sdk.batch.delay above 0 is refused at start with pipeline.archv2_destination_batching_unsupported, because v2 waits for every ack before the next read. A destination or dead-letter-queue sdk.batch.* value must be a literal: an environment reference is refused with pipeline.archv2_destination_batching_not_literal. This flag is temporary: a single pipeline engine that supports record fan-out is planned, and the flag will then be deprecated"`
+		PipelineArchV2               bool `long:"preview.pipeline-arch-v2" mapstructure:"pipeline-arch-v2" usage:"enables the preview pipeline engine (architecture v2). Required for pipelines with a processor that splits one record into several (record fan-out, e.g. ai.chunk, split, clone), including the postgres-pgvector-rag template: the classic default engine cannot run them and stops with pipeline.fanout_requires_arch_v2. Known limit: a split record whose pieces are cut across a multi-destination fan-out fails with pipeline.split_run_straddles_fanout. v2 batches a destination itself with its effective sdk.batch.size and sdk.batch.delay (the pipeline config, else the connector's own defaults) and configures the connector not to batch as well; sdk.batch.delay bounds how long a partial batch waits before it is written; with sdk.batch.size alone a partial batch waits for more records or a stop, and the start logs pipeline.archv2_destination_batch_unbounded_wait. A dead-letter queue with sdk.batch.size above 1 or sdk.batch.delay above 0 is refused at start with pipeline.archv2_destination_batching_unsupported, because v2 waits for every ack before the next read. A destination or dead-letter-queue sdk.batch.* value must be a literal: an environment reference is refused with pipeline.archv2_destination_batching_not_literal. The classic default engine is deprecated: it logs conduit.classic_engine_deprecated at start, arch-v2 becomes the default in v0.24, the classic engine is removed in v0.25, and this flag is removed in v0.26 (accepted and ignored with a warning from v0.24). See docs/operations/classic-engine-deprecated.md"`
 		PipelineArchV2DisableMetrics bool `long:"preview.pipeline-arch-v2-disable-metrics" mapstructure:"pipeline-arch-v2-disable-metrics" usage:"disables metrics about amount of data (in bytes) moved in pipeline architecture v2 (increases performance)"`
 	}
 
@@ -448,6 +503,7 @@ type Config struct {
 		CPUProfile   string `long:"dev.cpuprofile" usage:"write CPU profile to file"`
 		MemProfile   string `long:"dev.memprofile" usage:"write memory profile to file"`
 		BlockProfile string `long:"dev.blockprofile" usage:"write block profile to file"`
+		MutexProfile string `long:"dev.mutexprofile" usage:"write mutex contention profile to file"`
 
 		// Enabled turns on the hot-reload dev watcher (see pkg/conduit/dev
 		// and docs/design-documents/20260712-pipeline-dev-hot-reload.md §4).
@@ -489,6 +545,7 @@ func DefaultConfigWithBasePath(basePath string) Config {
 	cfg.API.HTTP.Address = defaultHTTPAddress
 	cfg.API.HTTP.UI.Enabled = true
 	cfg.API.GRPC.Address = defaultGRPCAddress
+	cfg.API.KafkaConnect.DeleteMode = kcrest.DeleteRefuse
 
 	cfg.Log.NewLogger = newLogger
 	cfg.Log.Level = "info"
@@ -521,6 +578,8 @@ func DefaultConfigWithBasePath(basePath string) Config {
 	cfg.Pipelines.ErrorRecovery.BackoffFactor = 2
 	cfg.Pipelines.ErrorRecovery.MaxRetries = lifecycle.InfiniteRetriesErrRecovery
 	cfg.Pipelines.ErrorRecovery.MaxRetriesWindow = 5 * time.Minute
+	cfg.Pipelines.ErrorRecovery.MaxSameRecordRetries = recoverytrack.Off
+	cfg.Shutdown.Timeout = DefaultShutdownTimeout
 
 	cfg.SchemaRegistry.Type = SchemaRegistryTypeBuiltin
 	cfg.SchemaRegistry.Confluent.Authentication.Type = SchemaRegistryAuthTypeNone
@@ -560,6 +619,23 @@ func (c Config) validateDBConfig() error {
 		}
 	}
 	return nil
+}
+
+func (c Config) validateKafkaConnectConfig() error {
+	if c.API.KafkaConnect.Address == "" {
+		return nil
+	}
+	if m := c.API.KafkaConnect.DeleteMode; m != kcrest.DeleteRefuse && m != kcrest.DeleteSoft {
+		ce := conduiterr.New(conduiterr.CodeInvalidArgument, fmt.Sprintf("%q is not a valid api.kafka-connect.delete-mode", m))
+		ce.ConfigPath = "api.kafka-connect.delete-mode"
+		ce.Suggestion = "use refuse (the default) or soft"
+		return ce
+	}
+	token, err := c.APIToken()
+	if err != nil {
+		return err
+	}
+	return kcrest.ValidateBind(c.API.KafkaConnect.Address, token)
 }
 
 func (c Config) validateAPIConfig() error {
@@ -692,6 +768,34 @@ func (c Config) validateSchemaConfig() error {
 	return nil
 }
 
+// DefaultShutdownTimeout is the default of shutdown.timeout. It is the value
+// the engine used before the setting existed, so an upgrade changes nothing.
+const DefaultShutdownTimeout = 30 * time.Second
+
+// MinShutdownTimeout is the smallest accepted shutdown.timeout. It also catches
+// a bare number in conduit.yaml, which YAML decoding reads as nanoseconds.
+const MinShutdownTimeout = time.Second
+
+// ShutdownTimeoutConfigPath is the config path of Config.Shutdown.Timeout.
+const ShutdownTimeoutConfigPath = "shutdown.timeout"
+
+// validateShutdownConfig refuses a shutdown budget below MinShutdownTimeout.
+// A zero budget would force-stop every pipeline the instant the process is
+// asked to stop, and a negative one has no meaning; failing closed at startup
+// is better than discovering either at the first SIGTERM (invariant 7). The
+// error is coded (common.invalid_argument) and carries the config path and a
+// fix.
+func (c Config) validateShutdownConfig() error {
+	if d := c.Shutdown.Timeout; d < MinShutdownTimeout {
+		ce := conduiterr.New(conduiterr.CodeInvalidArgument,
+			fmt.Sprintf("%q config value must be at least %s (got: %s); a bare number in conduit.yaml is read as nanoseconds, so add a unit", ShutdownTimeoutConfigPath, MinShutdownTimeout, d))
+		ce.ConfigPath = ShutdownTimeoutConfigPath
+		ce.Suggestion = "set " + ShutdownTimeoutConfigPath + " to a duration of at least 1s with a unit, such as 30s (the default); a forced stop redelivers unacknowledged records on the next start, so a longer budget only makes shutdown slower"
+		return ce
+	}
+	return nil
+}
+
 // egressCeiling translates the operator's engine-level egress config
 // (processors.egress.*) into the egress.Policy ceiling handed to the processor
 // service via processor.WithEgressCeiling. It is the single source of truth for
@@ -781,6 +885,9 @@ func (c Config) validateErrorRecovery() error {
 	if err := requirePositiveValue("max-retries-window", errRecoveryCfg.MaxRetriesWindow); err != nil {
 		errs = append(errs, err)
 	}
+	if errRecoveryCfg.MaxSameRecordRetries != recoverytrack.Off && errRecoveryCfg.MaxSameRecordRetries < 1 {
+		errs = append(errs, cerrors.Errorf(`invalid "max-same-record-retries" value. It must be %d to turn the bound off or >= 1`, recoverytrack.Off))
+	}
 
 	return cerrors.Join(errs...)
 }
@@ -799,8 +906,15 @@ func (c Config) Validate() error {
 	if err := c.validateAPIConfig(); err != nil {
 		return err
 	}
+	if err := c.validateKafkaConnectConfig(); err != nil {
+		return err
+	}
 
 	if err := c.validateSchemaConfig(); err != nil {
+		return err
+	}
+
+	if err := c.validateShutdownConfig(); err != nil {
 		return err
 	}
 

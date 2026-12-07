@@ -1,0 +1,13 @@
+{
+  "name": "sink-autocreate",
+  "connector.class": "io.confluent.connect.jdbc.JdbcSinkConnector",
+  "topics": "orders",
+  "connection.url": "jdbc:postgresql://postgres.internal.example:5432/shop",
+  "connection.user": "app",
+  "connection.password": "PLACEHOLDER_SECRET_DB_PASSWORD",
+  "pk.mode": "record_key",
+  "insert.mode": "insert",
+  "delete.enabled": "false",
+  "auto.create": "true",
+  "auto.evolve": "true"
+}

@@ -12,7 +12,7 @@
 # owned by systemd through StateDirectory=. Back that directory up.
 [Unit]
 Description=Conduit data streaming
-Documentation=https://conduit.io/docs
+Documentation=https://conduitdata.io/docs
 After=network-online.target
 Wants=network-online.target
 # Conduit retries failed pipelines itself; this only bounds a process crash loop.

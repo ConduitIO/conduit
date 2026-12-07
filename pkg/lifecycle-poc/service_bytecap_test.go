@@ -133,7 +133,7 @@ func TestBuildDLQ_ReceiveLimitOnlyForNonBuiltin(t *testing.T) {
 			)
 			ls.SetMaxReceiveRecordSize(maxReceive)
 
-			dlq, err := ls.buildDLQ(ctx, pl, "source-id", logger)
+			dlq, err := ls.buildDLQ(ctx, pl, logger)
 			is.NoErr(err)
 			if tc.wantLimit {
 				is.True(dlq.WriteLimit() > 0)

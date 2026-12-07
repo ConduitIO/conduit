@@ -1,0 +1,13 @@
+{
+    "name": "jdbc_source_oracle_01",
+    "config": {
+        "connector.class": "io.confluent.connect.jdbc.JdbcSourceConnector",
+        "connection.url": "jdbc:oracle:thin:@oracle.internal.example:1521/ORCLPDB1",
+        "connection.user": "connect_user",
+        "connection.password": "PLACEHOLDER_SECRET_DB_PASSWORD",
+        "topic.prefix": "oracle-01-",
+        "table.whitelist": "NUM_TEST",
+        "mode": "bulk",
+        "poll.interval.ms": "3600000"
+    }
+}

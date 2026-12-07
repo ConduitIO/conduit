@@ -1,0 +1,32 @@
+schemaVersion: 1
+id: dbz-pg-smt-fields-refused
+family: debezium-postgres
+description: >-
+  InsertField, ValueToKey, HoistField and Flatten shapes that are not translated, each as its own link of one chain: InsertField with replace.null.with.default left at its default and one with partition.field, ValueToKey and HoistField$Key, InsertField$Key, a ValueToKey with a dotted field name, and Flatten, which is refused on every class (Kafka Connect writes a column's default where Conduit writes NULL). The first refused link refuses the chain, so no processor is written and every link names the refusal.
+provenance:
+  source: synthetic
+  ref: written for the SMT translators B5 (design 20261110-kafka-connect-smt-pack.md, drift check A-7)
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {debezium: "3.7.0.Final", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  notes: [kc.output_shape_differs]
+  entries:
+    - {key: transforms, status: unsupported, blocking: true, code: kc.smt_unsupported}
+    - {key: transforms.unwrap.type, status: unsupported, blocking: true, code: kc.smt_unsupported}
+    - {key: transforms.i1.type, status: unsupported, blocking: true, code: kc.smt_unsupported}
+    - {key: transforms.i2.partition.field, status: unsupported, blocking: true, code: kc.smt_unsupported}
+    - {key: transforms.i3.type, status: unsupported, blocking: true, code: kc.smt_unsupported}
+    - {key: transforms.h1.type, status: unsupported, blocking: true, code: kc.smt_unsupported}
+    - {key: transforms.k1.fields, status: unsupported, blocking: true, code: kc.smt_unsupported}
+    - {key: transforms.f.type, status: unsupported, blocking: true, code: kc.smt_unsupported}
+    - {key: topic.prefix, status: unsupported, blocking: true, code: kc.target_capability_missing}
+covers:
+  - class: io.debezium.connector.postgresql.PostgresConnector
+    keys: [database.hostname, table.include.list, topic.prefix]
+emits:
+  - {plugin: builtin:postgres, role: source}
+  - {plugin: builtin:kafka, role: destination}
+run: {tier: offline}

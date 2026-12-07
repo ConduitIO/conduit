@@ -18,6 +18,7 @@ package main
 import (
 	"context"
 	"log"
+	"os"
 	"regexp"
 	"strings"
 
@@ -56,6 +57,11 @@ const (
 )
 
 func main() {
+	// Lets a test make this plugin look like one built on an older SDK that
+	// offers only that protocol version (see protocol_deprecation_test.go).
+	if v := os.Getenv("CONDUIT_TEST_PLUGIN_PROTOCOL"); v != "" {
+		os.Setenv("PLUGIN_PROTOCOL_VERSIONS", v)
+	}
 	err := server.Serve(
 		func() pconnector.SpecifierPlugin { return specifierPlugin{} },
 		func() pconnector.SourcePlugin { return nil },

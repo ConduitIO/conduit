@@ -1,0 +1,533 @@
+# Confluent Elasticsearch sink (io.confluent.connect.elasticsearch.ElasticsearchSinkConnector)
+# to builtin:kafka source and the elasticsearch destination
+# (ConduitIO/conduit-connector-elasticsearch). Mapping design
+# docs/design-documents/20261014-migrate-kafka-connect-mapping-and-harness.md,
+# "Elasticsearch and OpenSearch sink", as amended by "Drift check (2026-12-03)"
+# items 1, 2, 7, 8, 9 and 10. Written against the Confluent Elasticsearch sink
+# configuration reference at
+# https://docs.confluent.io/kafka-connectors/elasticsearch/current/configuration_options.html
+# (fetched 2026-12-03, page dated Nov 19, 2026, connector 16.x) and the
+# connector.yaml of conduit-connector-elasticsearch v0.6.1
+# (pkg/kcmigrate/emit/testdata/elasticsearch-v0.6.1.connector.yaml).
+#
+# Notes that need several keys (write.method with its default, the document
+# id, the index name) are computed in pkg/kcmigrate/migrate/elasticsearch.go.
+# The Aiven OpenSearch class (io.aiven.kafka.connect.opensearch.
+# OpenSearchSinkConnector) has no rule file here: the destination has no
+# OpenSearch support, so it stays kc.connector_class_unsupported.
+#
+# Two outcomes are not accepted by --accept-gaps alone (NamedAcceptanceRules):
+# the write method (merge instead of replace) and the document id.
+rulesVersion: 1
+scope: sink
+class: io.confluent.connect.elasticsearch.ElasticsearchSinkConnector
+upstream: {name: confluent, version: "16.0.0"}
+emits:
+  - {plugin: builtin:kafka, role: source}
+  - {plugin: elasticsearch, role: destination}
+finish:
+  # The Confluent sink has no default for connection.url; Kafka Connect
+  # rejects a config without it.
+  - {kind: require-key, key: connection.url}
+  # The destination requires version; nothing in the Kafka Connect config
+  # says it, and migrate never probes the cluster.
+  - {kind: elasticsearch-sink}
+  # Kafka Connect's consumer for a sink (group connect-<name>, from earliest).
+  - {kind: sink-consumer-defaults}
+notes:
+  - code: kc.delivery_semantics_differ
+    reason: "The elasticsearch destination does not retry a failed bulk request (its retries setting is never read, connector#155), so a transient Elasticsearch error stops the pipeline until it is restarted, where Kafka Connect retries max.retries times first. A bulk item Elasticsearch rejects stops the pipeline too: the destination nacks that record and every record after it in the batch, including ones Elasticsearch stored, and the default dead letter queue has threshold 0. Nothing is acked before Elasticsearch has answered, so no record is dropped."
+    fix: "None needed; restart the pipeline after a transient failure, and see pipelines.error-recovery.max-same-record-retries for a bound on replays."
+keys:
+  - key: connection.url
+    status: translated
+    reason: "The cluster URL, written as the destination's host after the central connection check: one http or https URL (a URL with no scheme is http, as the Confluent connector reads it), no credentials, query, fragment or path. A list of URLs, a URL with credentials, or one that fails the check is refused."
+    emit: {kind: es-host, side: destination}
+    diff: identity
+  - key: connection.username
+    status: translated
+    reason: "The username for HTTP Basic authentication."
+    emit: {kind: es-login, side: destination, part: username}
+    diff: identity
+  - key: connection.password
+    status: translated
+    reason: "The password for HTTP Basic authentication; written as a variable reference."
+    emit: {kind: es-login, side: destination, part: password}
+    secret: true
+    diff: secret
+  - key: batch.size
+    diff: tuning
+    values:
+      - pattern: '^[1-9][0-9]*$'
+        status: approximated
+        code: kc.key_approximated
+        reason: "Kafka Connect sends a bulk request of batch.size records (default 2000); the destination's sdk.batch.size bounds the records of one _bulk request instead. bulkSize is not used: it is a deprecated alias that the connector applies only when set (connector#155)."
+        emit: {kind: setting, side: destination, name: sdk.batch.size}
+      - otherwise: true
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "Not a record count from 1 up."
+        fix: "Set batch.size to a whole number of records, or a literal rather than a reference, then re-run."
+  - key: linger.ms
+    diff: tuning
+    values:
+      - pattern: '^[0-9]+$'
+        status: approximated
+        code: kc.key_approximated
+        reason: "Kafka Connect waits up to linger.ms for a pending bulk batch to fill (default 1); the destination's sdk.batch.delay is the longest a partial batch waits before it is written."
+        emit: {kind: duration-ms, side: destination, name: sdk.batch.delay}
+      - otherwise: true
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "Not a number of milliseconds."
+        fix: "Set linger.ms to a whole number of milliseconds, or a literal rather than a reference, then re-run."
+  - key: bulk.size.bytes
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "Tuning of the Confluent client that the elasticsearch destination has no setting for. Batches are bounded by sdk.batch.size only."
+    fix: "None needed."
+    diff: tuning
+  - key: max.in.flight.requests
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "Conduit writes one batch at a time, in order, so there is no in-flight count to set."
+    fix: "None needed."
+    diff: tuning
+  - key: max.buffered.records
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "Tuning of the Confluent client that the elasticsearch destination has no setting for."
+    fix: "None needed."
+    diff: tuning
+  - key: flush.timeout.ms
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "Tuning of the Confluent client that the elasticsearch destination has no setting for."
+    fix: "None needed."
+    diff: tuning
+  - key: flush.synchronously
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "Only matters for topic-mutating SMTs on the Kafka Connect side; the Conduit pipeline writes batches in order."
+    fix: "None needed."
+    diff: tuning
+  - key: max.retries
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "The destination does not retry (connector#155): a transient error stops the pipeline until restarted; nothing is dropped. See the connector-level note."
+    fix: "None needed."
+    diff: tuning
+  - key: retry.backoff.ms
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "The destination does not retry (connector#155), so there is no backoff to set."
+    fix: "None needed."
+    diff: tuning
+  - key: connection.compression
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "Tuning of the Confluent client that the elasticsearch destination has no setting for."
+    fix: "None needed."
+    diff: tuning
+  - key: max.connection.idle.time.ms
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "Tuning of the Confluent client that the elasticsearch destination has no setting for."
+    fix: "None needed."
+    diff: tuning
+  - key: connection.timeout.ms
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "Tuning of the Confluent client that the elasticsearch destination has no setting for."
+    fix: "None needed."
+    diff: tuning
+  - key: read.timeout.ms
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "Tuning of the Confluent client that the elasticsearch destination has no setting for."
+    fix: "None needed."
+    diff: tuning
+  - key: log.sensitive.data
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "A Confluent logging switch; Conduit logs no record content by default."
+    fix: "None needed."
+    diff: tuning
+  - key: elastic.security.protocol
+    diff: behavior
+    ignoreCase: true
+    values:
+      - match: [PLAINTEXT]
+        status: translated
+        reason: "No TLS settings; the URL scheme decides the transport."
+        emit: {kind: none}
+      - match: [SSL]
+        status: approximated
+        code: kc.key_approximated
+        reason: "Kafka Connect uses TLS whatever the URL scheme; the destination uses TLS only for an https host, so connection.url must be https (migrate refuses an http URL together with SSL). Trust and keystore settings are reported on their own keys."
+        emit: {kind: none}
+      - otherwise: true
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "Not PLAINTEXT or SSL."
+        fix: "Set elastic.security.protocol to PLAINTEXT or SSL, then re-run."
+  - key: {prefix: elastic.https.}
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "A TLS trust, key store or protocol setting of the Confluent client. The destination takes a certificate fingerprint only (certificateFingerprint), which migrate cannot derive from a trust store."
+    fix: "Use an https URL with a certificate the system trusts, or set certificateFingerprint on the destination by hand, or keep this connector on Kafka Connect."
+    diff: behavior
+  - key: {prefix: connection.ssl.}
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "A TLS trust or key store setting of the Confluent client; the destination takes a certificate fingerprint only."
+    fix: "Use an https URL with a certificate the system trusts, or keep this connector on Kafka Connect."
+    diff: behavior
+  - key: connection.trust.all.certificates
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Trusting every certificate has no equivalent: the destination verifies the certificate or takes a fingerprint."
+    fix: "Set certificateFingerprint on the destination by hand, or keep this connector on Kafka Connect."
+    diff: behavior
+  - key: kerberos.user.principal
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Kerberos authentication; the destination has no Kerberos."
+    fix: "Keep this connector on Kafka Connect, or switch the cluster to API key or basic authentication."
+    diff: behavior
+  - key: kerberos.keytab.path
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Kerberos authentication; the destination has no Kerberos."
+    fix: "Keep this connector on Kafka Connect, or switch the cluster to API key or basic authentication."
+    diff: behavior
+  - key: {prefix: proxy.}
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "A proxy for the Elasticsearch connection; the destination has no proxy setting, so the pipeline would connect directly."
+    fix: "Allow the pipeline's host to reach Elasticsearch directly and accept the difference with --accept-gaps, or keep this connector on Kafka Connect."
+    diff: behavior
+  - key: {prefix: aws.}
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "AWS SigV4 request signing; the destination does not sign requests."
+    fix: "Keep this connector on Kafka Connect."
+    diff: behavior
+  - key: key.ignore
+    diff: behavior
+    ignoreCase: true
+    values:
+      - match: ["false"]
+        status: translated
+        reason: "Documents are named after the record key. Whether the destination names them the same way depends on the key converter, which the connector-level note kc.document_id_differs checks."
+        emit: {kind: none}
+      - match: ["true"]
+        status: approximated
+        code: kc.key_approximated
+        reason: "Kafka Connect names each document topic+partition+offset; the destination names it after the record key. This entry does not block on its own: the connector-level note kc.document_id_differs always accompanies it, is blocking, and is accepted only by --accept-gaps together with --accept-gap-code kc.document_id_differs."
+        emit: {kind: none}
+      - otherwise: true
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "Not true or false."
+        fix: "Set key.ignore to true or false, then re-run."
+  - key: write.method
+    diff: behavior
+    ignoreCase: true
+    values:
+      - match: [upsert]
+        status: translated
+        reason: "UPSERT creates the document or merges the record into it; the destination sends an update with doc_as_upsert, which does the same."
+        emit: {kind: none}
+      - match: [insert]
+        status: approximated
+        code: kc.key_approximated
+        reason: "INSERT replaces the whole document; the destination has no replace mode and merges (doc_as_upsert). This entry does not block on its own: the connector-level note kc.write_method_differs always accompanies it (also when write.method is absent), is blocking, and is accepted only by --accept-gaps together with --accept-gap-code kc.write_method_differs."
+        emit: {kind: none}
+      - otherwise: true
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "Not INSERT or UPSERT."
+        fix: "Set write.method to INSERT or UPSERT, then re-run."
+  - key: schema.ignore
+    diff: behavior
+    ignoreCase: true
+    values:
+      - match: ["true"]
+        status: translated
+        reason: "Elasticsearch infers the mapping from the data (dynamic mapping), which is what the destination relies on."
+        emit: {kind: none}
+      - match: ["false"]
+        status: approximated
+        blocking: true
+        code: kc.key_approximated
+        reason: "Kafka Connect creates the index mapping from the Connect schema of the first record (types such as timestamp and decimal); the destination creates none and relies on dynamic mapping, which may type those fields differently."
+        fix: "Create the index mapping in Elasticsearch before starting the pipeline, set schema.ignore=true, and re-run; or accept the difference with --accept-gaps."
+        emit: {kind: none}
+      - otherwise: true
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "Not true or false."
+        fix: "Set schema.ignore to true or false, then re-run."
+  - key: topic.schema.ignore
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Per-topic schema.ignore; the destination creates no mapping from a schema for any topic."
+    fix: "Create the index mappings in Elasticsearch before starting the pipeline, or keep this connector on Kafka Connect."
+    diff: behavior
+  - key: compact.map.entries
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "How map entries are written to JSON differs between the Confluent connector and the destination's payload encoding."
+    fix: "Keep this connector on Kafka Connect if documents contain maps."
+    diff: behavior
+  - key: topic.key.ignore
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Per-topic key.ignore; document ids would differ for those topics."
+    fix: "Keep this connector on Kafka Connect, or split the topics into connectors with one key.ignore each."
+    diff: behavior
+  - key: key.ignore.id.strategy
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "A document id strategy; the destination names documents after the record key."
+    fix: "Keep this connector on Kafka Connect."
+    diff: behavior
+  - key: use.autogenerated.ids
+    diff: behavior
+    ignoreCase: true
+    values:
+      - match: ["false"]
+        status: translated
+        reason: "Documents keep deterministic ids."
+        emit: {kind: none}
+      - otherwise: true
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "Auto-generated ids make a redelivered record a new document (at-least-once with duplicates); the destination names documents after the record key."
+        fix: "Keep this connector on Kafka Connect, or set use.autogenerated.ids=false and accept deterministic ids."
+  - key: behavior.on.null.values
+    diff: behavior
+    ignoreCase: true
+    values:
+      - match: [delete]
+        status: approximated
+        blocking: true
+        code: kc.key_approximated
+        reason: "DELETE removes the document of a tombstone. The Kafka source emits every record as a create, never a delete, and the destination upserts under the key with an empty payload, so a tombstone never deletes."
+        fix: "Keep this connector on Kafka Connect if tombstones must delete documents, or accept that they will not with --accept-gaps."
+        emit: {kind: none}
+      - match: [ignore]
+        status: approximated
+        blocking: true
+        code: kc.key_approximated
+        reason: "IGNORE drops a tombstone. The destination upserts it under the key with an empty payload instead of dropping it."
+        fix: "Keep this connector on Kafka Connect, or accept the empty-payload write with --accept-gaps."
+        emit: {kind: none}
+      - match: [fail]
+        status: approximated
+        blocking: true
+        code: kc.key_approximated
+        reason: "FAIL stops the connector task at a tombstone. The destination writes it as an empty-payload upsert and continues."
+        fix: "Keep this connector on Kafka Connect, or accept that tombstones are written with --accept-gaps."
+        emit: {kind: none}
+      - otherwise: true
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "Not IGNORE, DELETE or FAIL."
+        fix: "Set behavior.on.null.values to IGNORE, DELETE or FAIL, then re-run."
+  - key: behavior.on.malformed.documents
+    diff: behavior
+    ignoreCase: true
+    values:
+      - match: [fail]
+        status: translated
+        reason: "A rejected document stops the pipeline (the default dead letter queue has threshold 0), as it stops the task in Kafka Connect."
+        emit: {kind: none}
+      - match: [warn, ignore]
+        status: approximated
+        blocking: true
+        code: kc.target_capability_missing
+        reason: "A rejected bulk item sends the rest of its batch to the dead letter queue too (the destination nacks the failed record and every record after it, including ones Elasticsearch stored), where Kafka Connect skips only the bad document. No connector capability for per-item nack exists yet."
+        fix: "Keep the default (fail) so a rejected item stops the pipeline, or keep this connector on Kafka Connect until the destination nacks per item."
+        emit: {kind: none}
+      - otherwise: true
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "Not ignore, warn or fail."
+        fix: "Set behavior.on.malformed.documents to ignore, warn or fail, then re-run."
+  - key: drop.invalid.message
+    diff: behavior
+    ignoreCase: true
+    values:
+      - match: ["false"]
+        status: translated
+        reason: "A record that cannot be converted stops the pipeline."
+        emit: {kind: none}
+      - match: ["true"]
+        status: approximated
+        blocking: true
+        code: kc.target_capability_missing
+        reason: "A rejected bulk item sends the rest of its batch to the dead letter queue too (the destination nacks the failed record and every record after it, including ones Elasticsearch stored), where Kafka Connect skips only the bad document. No connector capability for per-item nack exists yet."
+        fix: "Keep the default (fail) so a rejected item stops the pipeline, or keep this connector on Kafka Connect until the destination nacks per item."
+        emit: {kind: none}
+      - otherwise: true
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "Not true or false."
+        fix: "Set drop.invalid.message to true or false, then re-run."
+  - key: behavior.on.version.conflict
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Version conflict handling; the destination does not set external versions."
+    fix: "Keep this connector on Kafka Connect."
+    diff: behavior
+  - key: external.version.header
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Kafka Connect uses a record header as the document's external version; the destination sets no version, so an out-of-order write can overwrite a newer document."
+    fix: "Keep this connector on Kafka Connect."
+    diff: behavior
+  - key: {prefix: data.stream.}
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Data streams and external resources: the destination writes to an index named by its index setting."
+    fix: "Keep this connector on Kafka Connect, or write to a plain index."
+    diff: behavior
+  - key: {prefix: routing.type}
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Data streams and external resources: the destination writes to an index named by its index setting."
+    fix: "Keep this connector on Kafka Connect, or write to a plain index."
+    diff: behavior
+  - key: data.streams.existing.index.template.name
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Data streams and external resources: the destination writes to an index named by its index setting."
+    fix: "Keep this connector on Kafka Connect, or write to a plain index."
+    diff: behavior
+  - key: existing.resource.type
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Data streams and external resources: the destination writes to an index named by its index setting."
+    fix: "Keep this connector on Kafka Connect, or write to a plain index."
+    diff: behavior
+  - key: external.resource.usage
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Data streams and external resources: the destination writes to an index named by its index setting."
+    fix: "Keep this connector on Kafka Connect, or write to a plain index."
+    diff: behavior
+  - key: topic.to.external.resource.mapping
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Data streams and external resources: the destination writes to an index named by its index setting."
+    fix: "Keep this connector on Kafka Connect, or write to a plain index."
+    diff: behavior
+  - key: max.external.resource.mappings
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Data streams and external resources: the destination writes to an index named by its index setting."
+    fix: "Keep this connector on Kafka Connect, or write to a plain index."
+    diff: behavior
+  - key: csfle.enabled
+    diff: behavior
+    ignoreCase: true
+    values:
+      - match: ["false"]
+        status: translated
+        reason: "No client-side field-level encryption."
+        emit: {kind: none}
+      - otherwise: true
+        status: unsupported
+        blocking: true
+        code: kc.key_unsupported
+        reason: "Client-side field-level encryption has no equivalent; the pipeline would store the fields in clear."
+        fix: "Keep this connector on Kafka Connect."
+  - key: auto.register.schemas
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "A serializer setting that applies only with csfle.enabled=true, which is reported on its own key."
+    fix: "None needed."
+    diff: tuning
+  - key: use.latest.version
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "A serializer setting that applies only with csfle.enabled=true, which is reported on its own key."
+    fix: "None needed."
+    diff: tuning
+  - key: type.name
+    status: translated
+    reason: "Legacy (Confluent below 11): the document type, for Elasticsearch 5 and 6 only."
+    emit: {kind: setting, side: destination, name: type}
+    diff: identity
+  - key: topic.index.map
+    status: unsupported
+    blocking: true
+    code: kc.key_unsupported
+    reason: "Legacy (Confluent below 11): maps topics to index names; the destination's index setting names one index."
+    fix: "Use the destination's index setting, or keep this connector on Kafka Connect."
+    diff: behavior
+  - key: auto.create.indices.at.start
+    status: unsupported
+    code: kc.key_unsupported
+    reason: "Legacy (Confluent below 11): the destination creates no index ahead of the first write."
+    fix: "None needed."
+    diff: tuning
+defaults:
+  - key: schema.ignore
+    default: "false"
+    note:
+      code: kc.default_differs
+      blocking: true
+      reason: "schema.ignore is absent, so Kafka Connect creates the index mapping from the Connect schema of the first record. The destination creates no mapping and relies on Elasticsearch dynamic mapping, which may type fields such as timestamps and decimals differently."
+      fix: "Create the index mapping in Elasticsearch before starting the pipeline and set schema.ignore=true, or accept the difference with --accept-gaps."
+  - key: behavior.on.null.values
+    default: "FAIL"
+    note:
+      code: kc.default_differs
+      blocking: true
+      reason: "behavior.on.null.values is absent, so Kafka Connect fails the task at a tombstone (a record with a key and a null value). The destination writes a tombstone as an upsert with an empty payload under its key and continues; it never deletes."
+      fix: "Set behavior.on.null.values and read the entry it produces, or accept that tombstones are written as empty-payload upserts with --accept-gaps."
+  - key: batch.size
+    default: "2000"
+    note:
+      code: kc.default_differs
+      reason: "batch.size is absent, so Kafka Connect sends bulk requests of 2000 records. The destination batches by default at sdk.batch.size 1000 (one _bulk request per batch)."
+      fix: "None needed; set batch.size to carry a value over."
+  - key: linger.ms
+    default: "1"
+    note:
+      code: kc.default_differs
+      reason: "linger.ms is absent, so Kafka Connect waits at most 1 ms for a pending batch to fill. The destination's sdk.batch.delay is 1s, so a record can wait up to a second under light load."
+      fix: "None needed; set linger.ms to carry a value over."

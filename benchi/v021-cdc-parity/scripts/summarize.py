@@ -28,14 +28,25 @@ finding. See ../README.md, "The ceiling rule".
 
 Without a `loader-ceiling` arm in the given directories no ceiling is known,
 and the verdict is UNQUALIFIED — not admissible.
+
+The byte-cap arms (`ackbytes-*`, #3446) are the exception. They publish no
+capacity number: scripts/ackbytes-gate.py compares each implementation arm with
+its `main` control at the same fixed offered load, in the same session, and
+does not need the ceiling for that. Without a ceiling arm they are therefore
+marked "relative only", not UNQUALIFIED, and their rates must not be quoted as
+capacity. The gate reads the same liveness checks as this script, per round.
 """
-import csv, glob, gzip, re, statistics, sys, os
+import csv, glob, gzip, re, statistics, sys, os, zlib
 
 PAIRS = {  # arm -> its Kafka Connect counterpart
     "conduit": "connect", "conduit-aa": "connect",
     "conduit-pg": "connect-pg", "conduit-pg-aa": "connect-pg",
     "conduit-s3": "connect-s3", "conduit-s3-aa": "connect-s3",
     "conduit-kafka": "connect-kafka", "conduit-kafka-aa": "connect-kafka",
+    # Multi-table arms: one source over 50 tables on each side (#3446).
+    "conduit-50t": "connect-50t", "conduit-50t-aa": "connect-50t",
+    "conduit-kafka-50t": "connect-kafka-50t",
+    "conduit-kafka-50t-aa": "connect-kafka-50t",
 }
 
 # The ceiling arm, and the margin that makes a result inadmissible. 5% is wide
@@ -43,6 +54,10 @@ PAIRS = {  # arm -> its Kafka Connect counterpart
 # 60 s window) and narrow relative to the effects we publish.
 CEILING_ARM = "loader-ceiling"
 CEILING_MARGIN = 0.05
+
+# The byte-cap arms: judged against their control by scripts/ackbytes-gate.py,
+# never as capacity, so the missing-ceiling verdict does not apply to them.
+RELATIVE_PREFIX = "ackbytes-"
 
 # How far below its target the loader may land before the round is treated as
 # starved. 2% is wider than the loader's own reporting granularity (it prints a
@@ -110,15 +125,7 @@ def loader_health(dirs):
                 continue
             text = ""
             for path in glob.glob(os.path.join(round_dir, "*", "infra_postgres.log*")):
-                try:
-                    if path.endswith(".gz"):
-                        with gzip.open(path, "rt", errors="replace") as f:
-                            text += f.read()
-                    else:
-                        with open(path, errors="replace") as f:
-                            text += f.read()
-                except OSError:
-                    continue
+                text += "".join(read_log_lines(path))
             lines = [ln for ln in text.splitlines() if ln.startswith("cdcparity-loader")]
             if not lines:
                 continue
@@ -134,6 +141,80 @@ def loader_health(dirs):
                 if target > 0 and achieved < target * (1 - LOADER_SHORTFALL):
                     shortfalls.append((label, achieved, target))
     return seen, underrun, shortfalls
+
+
+DISK_FULL = "No space left on device"
+
+# Logs that could not be read to the end (a truncated .gz from an interrupted
+# collection, a permission error). A log the checks cannot read is a check
+# that did not run, so liveness fails on it rather than passing the round.
+UNREADABLE = []
+
+
+def read_log_lines(path):
+    """Every line of a captured log that can be read, recording the log in
+    UNREADABLE when it cannot be read to the end. Lines read before the
+    failure are kept: a truncated archive still says what it says."""
+    lines = []
+    try:
+        opener = gzip.open if path.endswith(".gz") else open
+        with opener(path, "rt", errors="replace") as f:
+            for ln in f:
+                lines.append(ln)
+    except (OSError, EOFError, zlib.error) as e:
+        UNREADABLE.append(f"{path} ({type(e).__name__})")
+    return lines
+
+
+# A checkpoint Postgres started because of WAL volume or its timer, not the
+# shutdown at the end of an arm. infra/compose.yml spaces checkpoints so none
+# falls inside a round; one that does writes every touched page to WAL in full
+# for that round only, so the round measured a different Postgres.
+CHECKPOINT_IN_ROUND = re.compile(r"checkpoint starting:[a-z ]*\b(wal|time)\b")
+
+
+def checkpoint_rounds(dirs):
+    """Measured rounds whose Postgres log records a WAL- or time-triggered
+    checkpoint. At the default max_wal_size, pass N (2026-12-02) took one every
+    3.5 s, and the full-page writes after each starved the loader in every
+    round. Postgres starts one at about max_wal_size / (1 +
+    checkpoint_completion_target) of WAL, or at checkpoint_timeout, so a
+    longer or heavier round can reach either; this says so instead of letting
+    that round's rate stand beside rounds that had none."""
+    found = []
+    for d in dirs:
+        for round_dir in sorted(glob.glob(os.path.join(d, "*"))):
+            if not os.path.isdir(round_dir) or os.path.basename(round_dir).startswith("warmup"):
+                continue
+            for path in glob.glob(os.path.join(round_dir, "**", "infra_postgres.log*"), recursive=True):
+                if any(CHECKPOINT_IN_ROUND.search(ln) for ln in read_log_lines(path)):
+                    found.append(os.path.basename(round_dir))
+                    break
+    return found
+
+
+def disk_full_rounds(dirs):
+    """Measured rounds in which any captured log reports a full disk.
+
+    When Postgres's storage fills, it cannot extend a table or write WAL,
+    PANICs and restarts, the loader's batches fail, and the arm's count covers
+    a window with an outage in it. Pass M (2026-12-02) did exactly that in
+    every Conduit file round: Postgres data was on tmpfs, and the WAL kept for
+    the lagging slot filled it. The loader's UNDERRUN lines caught it,
+    but only as a side effect, and a sink that hits ENOSPC with the loader
+    still healthy would not be caught at all. So this reads every log the
+    round captured, not only the loader's.
+    """
+    found = []
+    for d in dirs:
+        for round_dir in sorted(glob.glob(os.path.join(d, "*"))):
+            if not os.path.isdir(round_dir) or os.path.basename(round_dir).startswith("warmup"):
+                continue
+            for path in glob.glob(os.path.join(round_dir, "**", "*.log*"), recursive=True):
+                if any(DISK_FULL in ln for ln in read_log_lines(path)):
+                    found.append(os.path.basename(round_dir))
+                    break
+    return found
 
 
 def lag(r, side):
@@ -286,6 +367,25 @@ def main(dirs):
                         f"({', '.join(underrun[:4])}{', ...' if len(underrun) > 4 else ''}): "
                         f"it could not deliver the offered load, so those rounds measured the "
                         f"loader and not the arm.")
+    full = disk_full_rounds(dirs)
+    ckpt = checkpoint_rounds(dirs)
+    if UNREADABLE:
+        shown = sorted(set(UNREADABLE))
+        liveness.append(f"{len(shown)} captured log(s) could not be read to the end "
+                        f"({'; '.join(shown[:3])}{'; ...' if len(shown) > 3 else ''}), so the "
+                        f"loader and disk-full checks did not see all of them. Re-collect "
+                        f"the results before reading any number.")
+    if full:
+        liveness.append(f"the disk filled (`{DISK_FULL}`) in {len(full)} round(s) "
+                        f"({', '.join(full[:4])}{', ...' if len(full) > 4 else ''}): "
+                        f"Postgres or a sink failed mid-window, so those counts include an "
+                        f"outage. Find what filled (EBS volume, a tmpfs, /dev/shm) before "
+                        f"measuring again.")
+    if ckpt:
+        liveness.append(f"Postgres took a WAL- or time-triggered checkpoint in {len(ckpt)} round(s) "
+                        f"({', '.join(ckpt[:4])}{', ...' if len(ckpt) > 4 else ''}): those rounds "
+                        f"paid for full-page writes the others did not. Raise max_wal_size or "
+                        f"checkpoint_timeout in infra/compose.yml (README.md, \"The disk limit\").")
     for label, achieved, target in shortfalls:
         liveness.append(f"`{label}`: the loader delivered {achieved:,}/s against a target of "
                         f"{target:,}/s ({100 * achieved / target:.1f}%), so that round was starved.")
@@ -318,13 +418,21 @@ def main(dirs):
         print("Reported for completeness only — the liveness section above already "
               "disqualifies this run.")
         print()
-    if ceiling is None:
+    relative = sorted(t for t in by if t.startswith(RELATIVE_PREFIX))
+    if ceiling is None and relative:
+        print(f"Byte-cap arms ({len(relative)}): **relative only**. "
+              "`scripts/ackbytes-gate.py` compares each implementation arm with its `main` "
+              "control at the same offered load in the same session, so it does not need "
+              f"the `{CEILING_ARM}` arm; it does need every compared round to pass the liveness "
+              "checks above. Do not quote these rates as capacity.")
+        print()
+    if ceiling is None and len(relative) < len(by):
         print(f"**UNQUALIFIED: no `{CEILING_ARM}` arm in these directories.** The loader's own")
         print("ceiling was not measured in this session, so no arm's number is known to be its")
         print("own capacity rather than the harness's. Run the ceiling arm on the same box, in")
         print("the same session, with the same LOADER_WRITERS (see ../README.md, \"The ceiling")
         print("rule\") before publishing any of these rates.")
-    else:
+    elif ceiling is not None:
         print(f"Measured loader ceiling (`{CEILING_ARM}`, no CDC arm attached, flat out): "
               f"**{ceiling:,.0f} ops/s**"
               + (f", WAL **{wal_ceiling / 1e6:,.1f} MB/s**" if wal_ceiling else ", WAL not measured")
@@ -397,7 +505,11 @@ def main(dirs):
             print(f"| {a} vs {b} | {statistics.median(rs):.3f}{note} | {', '.join(f'{x:.3f}' for x in rs)} |")
     print()
 
-    for a in ("conduit", "conduit-pg", "conduit-s3", "conduit-kafka"):
+    for a in ("conduit", "conduit-pg", "conduit-s3", "conduit-kafka", "connect-kafka",
+              "conduit-50t", "conduit-kafka-50t",
+              # Byte-cap controls; scripts/ackbytes-gate.py gates B/D on these.
+              "ackbytes-a-50t", "ackbytes-c-200t",
+              "ackbytes-kafka-a-50t", "ackbytes-kafka-c-200t"):
         b = a + "-aa"
         if a in by and b in by:
             ra = {x["round"]: x["rate"] for x in by[a]}
@@ -441,7 +553,7 @@ def verdict_short(tool, med, wal_med, ceiling, wal_ceiling):
     if tool == CEILING_ARM:
         return "ceiling (not an arm)"
     if ceiling is None:
-        return "UNQUALIFIED"
+        return "relative only (ackbytes-gate.py)" if tool.startswith(RELATIVE_PREFIX) else "UNQUALIFIED"
     return "INADMISSIBLE" if limits(tool, med, wal_med, ceiling, wal_ceiling) else "ok"
 
 

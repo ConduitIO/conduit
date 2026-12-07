@@ -47,6 +47,9 @@ func TestMain(m *testing.M) {
 		if os.Getenv(envNSourceMode) == envValueTrue {
 			runChildNSource() // never returns; always os.Exit's - see nsource_child.go
 		}
+		if os.Getenv(envByteCapMode) == envValueTrue {
+			runChildByteCap() // never returns; always os.Exit's - see ack_bytecap_child.go
+		}
 		runChild() // never returns; always os.Exit's
 	}
 	code := m.Run()

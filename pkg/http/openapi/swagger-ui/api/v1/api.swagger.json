@@ -1977,6 +1977,10 @@
         "hash": {
           "type": "string",
           "description": "hash must match the hash from a prior PlanPipeline call for this exact\nconfig, or the apply is refused (provisioning.plan_stale)."
+        },
+        "allowPositionReset": {
+          "type": "boolean",
+          "description": "allow_position_reset acknowledges that the plan deletes the stored\nposition of one or more source connectors. Without it the server refuses\nsuch a plan with provisioning.position_reset_refused. Servers that predate\nthe field ignore it and apply the plan: clients check\nDiff.position_accounting before sending an apply."
         }
       }
     },
@@ -2172,6 +2176,10 @@
         },
         "hash": {
           "type": "string"
+        },
+        "positionAccounting": {
+          "type": "boolean",
+          "description": "position_accounting is true when the server computed drops_position for\nevery change. A server that predates the field leaves it false (proto3\ndefault), which tells a client that the server cannot say whether a plan\ndrops a position, and that it does not enforce allow_position_reset.\nThis is how the CLI detects an older server; see\ncmd/conduit/internal/deploy/remote.go."
         }
       },
       "description": "Diff is Plan's result: every change needed to reconcile a pipeline's\ncurrently stored state with a desired PipelineDocument, plus a hash\nbinding this exact diff — ApplyPipeline refuses to run unless the caller\npresents this hash. Mirrors pkg/provisioning.Diff/Change exactly (field\nfor field) so the API's plan/apply semantics never drift from the CLI\nstandalone path's."
@@ -2203,6 +2211,10 @@
         "code": {
           "type": "string",
           "description": "code is a stable, dotted identifier for this kind of change, e.g.\n\"provisioning.connector.update\"."
+        },
+        "dropsPosition": {
+          "type": "boolean",
+          "description": "drops_position is true when applying this change deletes a source\nconnector's stored position (a delete, a recreate, or a rename of a\nsource connector). ApplyPipeline refuses a plan with such a change\nunless the request sets allow_position_reset."
         }
       }
     },

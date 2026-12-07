@@ -17,7 +17,7 @@
 # which is what makes the backfill's tally meaningful.
 #
 # Usage: tier1_status.sh PR_NUMBER
-# Env:   GH_TOKEN, REPO, SIGNERS; RUNNER_TEMP, GITHUB_STEP_SUMMARY,
+# Env:   GH_TOKEN, REPO, SIGNERS, REVIEWERS (optional); RUNNER_TEMP, GITHUB_STEP_SUMMARY,
 #        GITHUB_SERVER_URL, GITHUB_RUN_ID when run by Actions.
 set -uo pipefail
 
@@ -55,7 +55,7 @@ fi
 # PR showed a red check with no description.
 rc=0
 python3 "$root/.github/scripts/tier1_review.py" "$tmp/pr.json" "$tmp/comments.json" \
-  --signers "$SIGNERS" --files "$tmp/files.json" \
+  --signers "$SIGNERS" --reviewers "${REVIEWERS:-}" --files "$tmp/files.json" \
   --codeowners "$root/.github/CODEOWNERS" \
   --tier1-modules "$root/.github/tier1-modules.txt" \
   > "$tmp/verdict.json" || rc=$?

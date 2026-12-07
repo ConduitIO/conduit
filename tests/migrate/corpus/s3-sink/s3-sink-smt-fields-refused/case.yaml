@@ -1,0 +1,26 @@
+schemaVersion: 1
+id: s3-sink-smt-fields-refused
+family: s3-sink
+description: >-
+  HoistField, InsertField and ValueToKey on an S3 sink reading bytes. The Kafka source writes raw bytes, so Kafka Connect's schemaless value is a byte array on which InsertField and ValueToKey fail, and HoistField would wrap bytes in a shape no oracle case covers. None is translated and the chain is refused.
+provenance:
+  source: synthetic
+  ref: written for the SMT translators B5 (design 20261110-kafka-connect-smt-pack.md, drift check A-7)
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {kafka-connect-s3: "12.1.5", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  entries:
+    - {key: transforms, status: unsupported, blocking: true, code: kc.smt_unsupported}
+    - {key: transforms.h.type, status: unsupported, blocking: true, code: kc.smt_unsupported}
+    - {key: transforms.i.type, status: unsupported, blocking: true, code: kc.smt_unsupported}
+    - {key: transforms.k.type, status: unsupported, blocking: true, code: kc.smt_unsupported}
+covers:
+  - class: io.confluent.connect.s3.S3SinkConnector
+    keys: [s3.bucket.name, s3.region, flush.size]
+emits:
+  - {plugin: builtin:kafka, role: source}
+  - {plugin: builtin:s3, role: destination}
+run: {tier: offline}

@@ -238,6 +238,15 @@ Conduit-side call site wraps a matching error (`errors.Is(err, opencdc.ErrIntege
 > for `uint`/`uint64` fields) or as raw JSON, so the value crosses the plugin boundary as bytes.
 > Standalone plugins built with this Conduit's SDK refuse the same value. See #3100.
 
+**Implementation note (2026-12, #3668).** `plugin.integer_not_representable` is registered in `pkg/plugin/codes.go`
+and applied to the destination leg on both engines, which behave the same. The protocol client's refusal comes back
+from `connector.Destination.Write`, before anything is sent. The classic node nacks the refused record. On arch v2 the
+first refusal re-plans the write and each refused record is nacked on its own, the way an oversize record is, so the
+batch-split engine work named in the Summary was not needed. The DLQ policy decides as described below; the code is on
+the engine-fatal list, so the default DLQ degrades the pipeline instead of looping. A refusal the engine cannot attribute
+to a record fails the write as a fatal error. `plugin.number_invalid`, the processor legs and the source leg (refused in
+the plugin process) are not covered. See `docs/operations/integer-not-representable.md`.
+
 The record is **nacked**, so the pipeline's DLQ policy decides what happens next:
 
 - **Default DLQ** (`builtin:log`, window 1, threshold 0): the pipeline stops and becomes **degraded**,

@@ -215,6 +215,11 @@ func (d *DebeziumProcessor) validateRecord(data opencdc.StructuredData) error {
 }
 
 func (d *DebeziumProcessor) unwrapMetadata(rec opencdc.Record, dbzRec opencdc.StructuredData) (opencdc.Metadata, error) {
+	// A valid record can have nil Metadata (#3468). rec is a copy, and the
+	// map is returned to the caller, so the new map lands in the output.
+	if rec.Metadata == nil {
+		rec.Metadata = opencdc.Metadata{}
+	}
 	var source map[string]string
 	for field, val := range dbzRec {
 		switch field {

@@ -1,0 +1,23 @@
+schemaVersion: 1
+id: jdbc-sink-pg-quoted-topic
+family: jdbc-sink
+description: >-
+  The same dotted topic with the placeholder quoted, which Kafka Connect reads as one table name. The Postgres destination quotes the table as one identifier too, so the table template is written.
+provenance:
+  source: synthetic
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {kafka-connect-jdbc: "10.9.9", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  notes: [kc.default_differs, kc.converter_unknown]
+  entries:
+    - {key: table.name.format, status: translated, blocking: false}
+covers:
+  - class: io.confluent.connect.jdbc.JdbcSinkConnector
+    keys: [table.name.format]
+emits:
+  - {plugin: builtin:kafka, role: source}
+  - {plugin: builtin:postgres, role: destination}
+run: {tier: offline}

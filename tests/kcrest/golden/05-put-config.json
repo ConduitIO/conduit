@@ -1,0 +1,31 @@
+{
+  "name": "PUT config creates, then updates",
+  "worker": "Apache Kafka Connect 4.0.0, connect-debezium:3.2 (Debezium 3.2.4.Final), captured 2026-12-03; the class is the test rules' com.example.Mirror",
+  "steps": [
+    {
+      "source": "captured: PUT /connectors/file-sink/config for a name not seen before: 201 Created, Location, body as POST",
+      "request": {"method": "PUT", "path": "/connectors/mirror/config", "body": {"connector.class": "com.example.Mirror", "topics": "orders", "source.cluster.bootstrap.servers": "src:9092", "target.cluster.bootstrap.servers": "dst:9092", "key.converter": "org.apache.kafka.connect.converters.ByteArrayConverter", "value.converter": "org.apache.kafka.connect.converters.ByteArrayConverter"}},
+      "response": {"status": 201, "headers": {"Location": "http://localhost:8083/connectors/mirror"}, "body": {
+        "name": "mirror",
+        "config": {"connector.class": "com.example.Mirror", "topics": "orders", "source.cluster.bootstrap.servers": "src:9092", "target.cluster.bootstrap.servers": "dst:9092", "key.converter": "org.apache.kafka.connect.converters.ByteArrayConverter", "value.converter": "org.apache.kafka.connect.converters.ByteArrayConverter", "name": "mirror"},
+        "tasks": [],
+        "type": "source"
+      }}
+    },
+    {
+      "source": "captured: PUT .../config on an existing name: 200 OK, same body shape",
+      "request": {"method": "PUT", "path": "/connectors/mirror/config", "body": {"connector.class": "com.example.Mirror", "topics": "orders,payments", "source.cluster.bootstrap.servers": "src:9092", "target.cluster.bootstrap.servers": "dst:9092", "key.converter": "org.apache.kafka.connect.converters.ByteArrayConverter", "value.converter": "org.apache.kafka.connect.converters.ByteArrayConverter"}},
+      "response": {"status": 200, "body": {
+        "name": "mirror",
+        "config": {"connector.class": "com.example.Mirror", "topics": "orders,payments", "source.cluster.bootstrap.servers": "src:9092", "target.cluster.bootstrap.servers": "dst:9092", "key.converter": "org.apache.kafka.connect.converters.ByteArrayConverter", "value.converter": "org.apache.kafka.connect.converters.ByteArrayConverter", "name": "mirror"},
+        "tasks": [],
+        "type": "source"
+      }}
+    },
+    {
+      "source": "the config read back is what was sent last, plus name (the property Strimzi relies on)",
+      "request": {"method": "GET", "path": "/connectors/mirror/config"},
+      "response": {"status": 200, "body": {"connector.class": "com.example.Mirror", "topics": "orders,payments", "source.cluster.bootstrap.servers": "src:9092", "target.cluster.bootstrap.servers": "dst:9092", "key.converter": "org.apache.kafka.connect.converters.ByteArrayConverter", "value.converter": "org.apache.kafka.connect.converters.ByteArrayConverter", "name": "mirror"}}
+    }
+  ]
+}

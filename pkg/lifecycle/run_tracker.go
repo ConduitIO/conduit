@@ -20,6 +20,7 @@ import (
 
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/pipeline"
+	"gopkg.in/tomb.v2"
 )
 
 // runTracker counts the pipeline runs that are live and records whether the
@@ -47,6 +48,11 @@ type runTracker struct {
 	shutdown bool
 	// reason is the reason StopAll was called with; see beginShutdown.
 	reason error
+	// stopped holds the tomb of every run a shutdown stopped, so Wait can
+	// report the terminal error of a run that deregistered before Wait took
+	// its snapshot (#2994). It is bounded by the runs live when shutdown
+	// began, because no run is admitted afterwards.
+	stopped []*tomb.Tomb
 	// done is closed when shutdown begins. Created lazily so the zero value
 	// works.
 	done chan struct{}
@@ -92,6 +98,25 @@ func (r *runTracker) beginShutdown(reason error) {
 	r.shutdown = true
 	r.reason = reason
 	close(r.doneLocked())
+}
+
+// noteStopped remembers that a shutdown stopped the run with tomb t.
+func (r *runTracker) noteStopped(t *tomb.Tomb) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, s := range r.stopped {
+		if s == t {
+			return
+		}
+	}
+	r.stopped = append(r.stopped, t)
+}
+
+// stoppedByShutdown returns the tombs noteStopped recorded, in order.
+func (r *runTracker) stoppedByShutdown() []*tomb.Tomb {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]*tomb.Tomb(nil), r.stopped...)
 }
 
 // shuttingDown reports whether beginShutdown has been called, and its reason.

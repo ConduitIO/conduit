@@ -646,3 +646,47 @@ func TestServiceLifecycle_TransientErrorWithoutStop_StillRestarts(t *testing.T) 
 	is.NoErr(ls.WaitPipeline(pl.ID))
 	is.Equal(pipeline.StatusUserStopped, pl.GetStatus())
 }
+
+// TestServiceLifecycle_Wait_ReportsRunStoppedDuringBackoff: a run waiting out
+// its recovery backoff has a dead tomb, so StopAll skipped it and never
+// remembered it (#2994). Once that run deregistered, Wait had no run to join
+// and reported a clean shutdown for a run that had failed with transientErr.
+// The test lets the run end and deregister before Wait takes its snapshot.
+func testWaitReportsRunStoppedDuringBackoff(t *testing.T, shutdown func(ls *Service)) {
+	is := is.New(t)
+	transientErr := cerrors.New("lost connection")
+	cfg := testErrRecoveryCfg()
+	cfg.MinDelay = 10 * time.Minute
+	cfg.MaxDelay = 10 * time.Minute
+	tr := newTerminalRun(t, cfg, false, newScriptedNode(transientErr, nil))
+	backoffStarted := newLogSignal("restarting with backoff")
+	tr.ls.logger = log.New(zerolog.New(backoffStarted))
+	tr.start(t)
+
+	waitClosed(t, backoffStarted.seen, "recovery to start its backoff wait")
+	shutdown(tr.ls)
+	tr.waitDead(t)
+	_, live := tr.ls.runningPipelines.Get(tr.pl.ID)
+	is.True(!live) // deregistered: Wait's snapshot is empty
+
+	err := tr.ls.Wait(10 * time.Second)
+	is.True(err != context.DeadlineExceeded)
+	is.True(cerrors.Is(err, transientErr)) // shutdown reports how the run ended
+}
+
+func TestServiceLifecycle_Wait_ReportsRunStoppedDuringBackoff(t *testing.T) {
+	testWaitReportsRunStoppedDuringBackoff(t, func(ls *Service) {
+		ls.StopAll(context.Background(), pipeline.ErrGracefulShutdown)
+	})
+}
+
+// TestServiceLifecycle_Wait_ReportsRunWokenByShutdown: beginShutdown wakes a
+// recovery backoff, and the woken run can finish and deregister before StopAll
+// iterates the map, so StopAll never sees it. The run still ended during the
+// shutdown, and Wait must report how (#2994). beginShutdown is called alone;
+// StopAll runs after the run is gone.
+func TestServiceLifecycle_Wait_ReportsRunWokenByShutdown(t *testing.T) {
+	testWaitReportsRunStoppedDuringBackoff(t, func(ls *Service) {
+		ls.runs.beginShutdown(pipeline.ErrGracefulShutdown)
+	})
+}

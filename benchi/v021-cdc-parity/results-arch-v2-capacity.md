@@ -22,7 +22,132 @@ remains the reference for the shipped-defaults, sustains-the-offered-load
 phase; its withdrawn 40k file and Kafka rows are **replaced** by the numbers
 here.
 
-## Verdict
+> **Superseded, 2026-12-03: the 2026-11-28 verdict below (file 0.63, Kafka
+> 0.40, Postgres 0.81, S3 1.02) is not comparable with current runs. Read
+> [Pass O](#pass-o-2026-12-03-postgres-on-ebs) first.** That run, and every run
+> before 2026-12-03, had Postgres on tmpfs (no fsync cost) or at default
+> checkpointing, and every run before 2026-12-02 had the gp3 volume at its
+> 125 MiB/s floor, which Conduit's file arm sat on (README, "The disk limit").
+> The same applies to the pass ratios published in PR descriptions for passes
+> G-M, including the file **1.530** and S3 **1.534** of pass L (#3459), file 1.351
+> and S3 1.461 of pass K (#3450), and file 1.304/1.365 and S3 1.454/1.542 of
+> passes G-J (#3440): all disk-capped and on tmpfs, all superseded by pass O.
+> The sections after Pass O are kept as the record of what was measured then.
+
+## Pass O, 2026-12-03: Postgres on EBS
+
+Data in
+[`results-aws/20261203T010311-passO-v2-defaults-pg0241-pgebs-ckpt`](results-aws/20261203T010311-passO-v2-defaults-pg0241-pgebs-ckpt)
+(loader ceiling measured in the same session, so one directory qualifies
+itself). Regenerate every number here with:
+
+```sh
+python3 -I scripts/summarize.py results-aws/20261203T010311-passO-v2-defaults-pg0241-pgebs-ckpt
+```
+
+**This is the only qualified pass with Postgres paying for real fsyncs. Runs
+before 2026-12-03 are not comparable with it**: Postgres on tmpfs or at
+default checkpointing, and the disk capped at 125 MiB/s before 2026-12-02.
+
+### Environment
+
+- `c6i.8xlarge` (32 vCPU), gp3 root volume at **1192 MiB/s / 40000 IOPS** (the
+  instance's sustained EBS limit), 200 GiB.
+- Postgres 17.12 with its data on that EBS volume, **`max_wal_size=32GB`,
+  `checkpoint_timeout=30min`, `wal_init_zero=off`** (#3467). MinIO still on
+  tmpfs.
+- Conduit at harness commit `936a472c` (clean tree, image built from the same
+  ref), **`CONDUIT_ENGINE=v2`** (`--preview.pipeline-arch-v2`), **shipped
+  defaults**, Postgres connector **v0.24.1**, file v0.13.0, kafka v0.18.0, s3
+  v0.13.0, sdk v0.18.1.
+- Connect side as in the 2026-11-28 pass below: Debezium 3.2.4.Final on Kafka
+  Connect 4.0.0.
+- **`LOADER_WRITERS=8`, `LOADER_RATE=175000`**, 3 measured rounds after a
+  discarded warmup, rotated order, an `-aa` twin of every Conduit arm.
+
+### Liveness and admissibility
+
+- **Liveness: clean.** Every arm delivered rows in every round, the loader met
+  its 175,000 ops/s target in all 39 rounds, no round took a WAL- or
+  time-triggered checkpoint, and no disk filled.
+- **Loader ceiling: 360,924 ops/s** (360,897 - 362,294), WAL ceiling 70.1
+  MB/s. Lower than the 537,136 of 2026-11-28 because Postgres now fsyncs.
+- Every arm is admissible under the 5% rule (fastest arm, `connect-kafka`, is
+  43% of the ceiling; highest WAL, `conduit-pg`, 40.2 MB/s, is 57% of the WAL
+  ceiling). **The ceiling is 2.3x the fastest arm, under the README's 3x
+  target.** It clears the rule, not the target.
+- Every arm's lag grows from window start to end, so each number is a
+  capacity, not a sustained rate.
+
+### Arms
+
+| arm | n | median rate/s | min-max rate/s | spread |
+| --- | --- | --- | --- | --- |
+| `conduit` (file) | 3 | 143,437 | 142,796 - 143,566 | 0.5% |
+| `conduit-aa` | 3 | 142,747 | 139,855 - 142,827 | 2.1% |
+| `connect` (file) | 3 | 86,425 | 84,989 - 90,879 | **6.8%** |
+| `conduit-kafka` | 3 | 148,067 | 147,801 - 152,070 | 2.9% |
+| `conduit-kafka-aa` | 3 | 151,625 | 148,143 - 151,992 | 2.5% |
+| `connect-kafka` | 3 | 155,287 | 151,646 - 158,301 | 4.3% |
+| `conduit-pg` | 3 | 15,285 | 15,273 - 15,358 | 0.6% |
+| `conduit-pg-aa` | 3 | 15,534 | 15,140 - 15,539 | 2.6% |
+| `connect-pg` | 3 | 11,013 | 10,866 - 11,042 | 1.6% |
+| `conduit-s3` | 3 | 60,295 | 59,469 - 60,588 | 1.9% |
+| `conduit-s3-aa` | 3 | 59,872 | 59,727 - 60,553 | 1.4% |
+| `connect-s3` | 3 | 35,724 | 35,162 - 36,119 | 2.7% |
+| `loader-ceiling` | 3 | 360,924 | 360,897 - 362,294 | 0.4% |
+
+Postgres-destination arms count net live rows; every other arm counts events.
+
+### Ratios against the A/A floor
+
+| pair | median ratio | per-round ratios | `-aa` twin's ratio | A/A floor (median / max) |
+| --- | --- | --- | --- | --- |
+| file | 1.661 | 1.571, 1.688, 1.661 | 1.652 | 0.57% / 2.10% |
+| Kafka | 0.975 | 0.979, 0.935, 0.975 | 0.979 | 0.05% / 2.52% |
+| Postgres | 1.391 **(not for publication)** | 1.406, 1.388, 1.391 | 1.407 | 1.13% / 1.64% |
+| S3 | 1.677 | 1.677, 1.665, 1.715 | 1.672 | 0.43% / 1.20% |
+
+What this does and does not say:
+
+- **Kafka: 0.975. Conduit is still behind Connect.** Every `conduit-kafka`
+  round is below 1.0. The 2.5% gap is about the A/A pair's maximum spread
+  (2.52%) and the twin has one round at 1.000, so the size of the gap is not
+  resolved; the direction has not changed since 2026-11-28 (0.40 then).
+- **Postgres destination: 1.391, not for publication until explained.**
+  Connect fell from 17.7-18.8k net rows/s on the tmpfs passes (K 17,729, L
+  17,788, M 18,774) to 11,013 here, about 40%, while Conduit went from
+  16.9-17.0k (K 16,862, L and M 17,031) to 15,285, about 10%. The ratio flipped
+  because Connect fell, not because Conduit rose. **The cause is not
+  established.** Moving Postgres to fsyncing storage is the change between
+  those passes, but nothing here shows why it costs the JDBC sink four times
+  what it costs Conduit's destination. Until that is measured, quote no
+  Postgres-destination ratio from this pass.
+- **File: 1.661, with Connect's file arm spread at 6.8%** (84,989 - 90,879).
+  The lowest per-round ratio is 1.571, so the direction does not depend on the
+  spread, but the size carries it. Conduit's file arm went from 55k
+  (2026-11-28) to 143k events/s here because the disk cap is gone, which is
+  why the old 0.63 is superseded rather than revised.
+- **S3: 1.677.** MinIO is still on tmpfs.
+- **One instance, one day, one table, 3 rounds.** Medians with min-max, not
+  best runs.
+
+### Runs from the same investigation (not results)
+
+Committed with a `NOTES.md` each stating its status and `summarize.py`
+verdict:
+
+- `20261202T212605-passN-v2-defaults-pg0241-pgebs`: **unqualified.** Postgres
+  on EBS at default checkpointing; the loader underran in all 36 arm rounds.
+- `20261202T235423-diagC-walcfg`, `20261202T235425-diagD-walcfg`:
+  **diagnostic** (`HARNESS_MISMATCH_OK=1`, compose edited). C ran
+  `wal_init_zero=off` alone and still underran; D added `max_wal_size=16GB`
+  and did not. They chose pass O's settings.
+- `20261202T173317-passM-v2-defaults-pg0240-disk1000`,
+  `20261202T195532-passM-file-200g-pg0240`: **unqualified.** Postgres on tmpfs
+  filled it, PANICked and restarted mid-window.
+
+## Verdict (2026-11-28, superseded by Pass O)
 
 At saturation, with every arm's number known to be its own capacity:
 

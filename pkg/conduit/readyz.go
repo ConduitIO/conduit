@@ -110,7 +110,9 @@ func (r *Runtime) readiness(ctx context.Context) (ReadinessResponse, int) {
 			p.Detail = append(p.Detail, PipelineReadiness{
 				ID:     pl.ID,
 				Status: pl.GetStatus().String(),
-				Error:  pl.Error,
+				// The error is written by the lifecycle's status update while
+				// this reads it (#3666): read a snapshot.
+				Error: pl.Snapshot().Error,
 			})
 		case pipeline.StatusSystemStopped, pipeline.StatusUserStopped, pipeline.StatusRecovering:
 			// Count toward Total but are neither running nor degraded for the

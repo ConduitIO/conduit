@@ -40,7 +40,7 @@ import (
 // unit-tested against a fake, without a database or plugin runtime.
 type PlanApplier interface {
 	Plan(ctx context.Context, desired config.Pipeline) (provisioning.Diff, error)
-	ApplyPlan(ctx context.Context, desired config.Pipeline, hash string) (provisioning.Diff, error)
+	ApplyPlan(ctx context.Context, desired config.Pipeline, hash string, opts ...provisioning.ApplyOption) (provisioning.Diff, error)
 }
 
 // CodeMultiPipelineFile is raised when a file resolves to more than one

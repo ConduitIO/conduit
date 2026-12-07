@@ -37,6 +37,14 @@ const stdinArg, stdinLabel = "-", "<stdin>"
 // inputExts are the file types a directory argument contributes.
 var inputExts = map[string]bool{".json": true, ".properties": true}
 
+// ReadInputs is readInputs for the `kc` commands, which read the same
+// arguments the same way (files, directories, "-", labels relative to the
+// nearest common directory) so a finding's origin means the same thing in
+// every command. A "-" argument reads stdin.
+func ReadInputs(args []string, worker string, stdin io.Reader) ([]kcmigrate.Input, *kcmigrate.Input, error) {
+	return readInputs(args, worker, stdin)
+}
+
 // readInputs reads the positional arguments (files, directories, "-") and
 // the optional worker file. Labels are paths relative to the nearest common
 // parent directory of every input, with forward slashes, so a report does

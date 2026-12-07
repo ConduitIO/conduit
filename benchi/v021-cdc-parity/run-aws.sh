@@ -26,7 +26,7 @@
 # Env: every tunable run.sh reads is forwarded to it on the instance. The list is
 # DERIVED from run.sh (see forward_env below), so a tunable added there cannot be
 # silently dropped here. The ones you are most likely to set:
-# TABLES (default 1; sweep 1, 2, 4),
+# TABLES (default 1; sweep 1, 2, 4; must be 50 for the -50t multi-table arms),
 # CONDUIT_BATCH_SIZE (default "default" = no sdk.batch.* = shipped defaults; an
 # integer is a TUNED run), CONDUIT_BATCH_DELAY (default 100ms), PG_DEST_URL_EXTRA
 # (default empty), CONDUIT_ENGINE (classic|v2), CONDUIT_LOG_ARGS (empty = shipped
@@ -34,6 +34,8 @@
 # the loader near 39.1k ops/s; raise it until the measured loader-ceiling clears 3x
 # the fastest arm, and measure the ceiling in the same session), LOADER_SLOT_TIMEOUT (default
 # 600s), RUN_LABEL, CONDUIT_REF (pin a commit SHA for a published result),
+# ACKBYTES_CONTROL_REF / ACKBYTES_IMPL_REF (full SHAs, the byte-cap arms only;
+# the instance fetches them by SHA, so a PR head works),
 # SSH_KEY (default outside the repo), SSH_CIDR (default: this machine's /32).
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -86,8 +88,9 @@ fi
 # CONDUIT_GO_ENV and CONDUIT_ENGINE_ARGS are DERIVED by run.sh from
 # CONDUIT_GOGC/CONDUIT_GOMEMLIMIT and CONDUIT_ENGINE, which are forwarded.
 # Forwarding a derived value too would let a stale local one override the
-# derivation on the remote.
-RUN_SH_INTERNAL=(BENCHI OUT IOSTAT_PID VMSTAT_PID CONDUIT_GO_ENV CONDUIT_ENGINE_ARGS)
+# derivation on the remote. BENCH_DISK is set from terraform's output after
+# apply; a local value would describe some other volume.
+RUN_SH_INTERNAL=(BENCHI OUT IOSTAT_PID VMSTAT_PID CONDUIT_GO_ENV CONDUIT_ENGINE_ARGS BENCH_DISK)
 
 # Build the env assignments for the remote run.sh by reading run.sh's own
 # ${VAR:-default} references, so this script cannot forward a stale list.
@@ -167,6 +170,19 @@ if [ -n "$HARNESS_DIFF" ]; then
   fi
 fi
 export HARNESS_MISMATCH_OK="${HARNESS_MISMATCH_OK:-0}"
+# forward_env derives only ${VAR:- references and ran before this verdict
+# existed, and run.sh reads ${HARNESS_MISMATCH_OK-unset} without a colon so it
+# can tell "not checked" from 0. Forward the verdict explicitly, or every AWS run
+# records "harness_matches_conduit_ref unchecked" after the check passed.
+REMOTE_ENV="$REMOTE_ENV HARNESS_MISMATCH_OK=$(printf '%q' "$HARNESS_MISMATCH_OK")"
+
+# Byte-cap arms (README.md, "Byte-cap arms"): run.sh refuses a missing or
+# abbreviated ACKBYTES_*_REF, a missing patch or a classic engine, but only on the
+# instance. Refuse here too, before paying for one.
+if ! bash scripts/ackbytes-arms.sh check "${REST[@]}"; then
+  echo "refusing to provision: fix the byte-cap arm settings above" >&2
+  exit 1
+fi
 
 # DRY_RUN prints what would run on the instance and provisions nothing. It is
 # what scripts/test-run-aws-forwarding.sh asserts against.
@@ -314,6 +330,11 @@ terraform -chdir=terraform init -input=false >/dev/null
 terraform -chdir=terraform apply -auto-approve -input=false
 
 IP=$(terraform -chdir=terraform output -raw public_ip)
+# The disk limit is part of the result: a file arm at the volume's throughput
+# measures the disk. Record what was provisioned (run.sh writes it to
+# environment.txt).
+BENCH_DISK=$(terraform -chdir=terraform output -raw disk)
+REMOTE_ENV="$REMOTE_ENV BENCH_DISK=$(printf '%q' "$BENCH_DISK")"
 mkdir -p "$(dirname "$SSH_KEY")"
 terraform -chdir=terraform output -raw private_key_pem > "$SSH_KEY"
 chmod 600 "$SSH_KEY"
