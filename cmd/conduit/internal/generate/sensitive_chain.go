@@ -54,21 +54,13 @@ import (
 
 // nonRestoringProcessors neither write a covered field back nor read one
 // out: they drop records or encode what is already there.
-var nonRestoringProcessors = map[string]bool{
-	procFilter: true, "error": true,
-	"json.encode": true, "base64.encode": true, "avro.encode": true,
-	"protobuf.encode": true, "debezium.encode": true,
-}
+var nonRestoringProcessors = wordSet("filter error json.encode base64.encode avro.encode protobuf.encode debezium.encode")
 
 // restructuringProcessors may rebuild the payload from another field
 // (a decoded string, an unwrapped envelope), so coverage does not survive
 // them; they do not copy a field elsewhere.
-var restructuringProcessors = map[string]bool{
-	"json.decode": true, "base64.decode": true, "avro.decode": true,
-	"protobuf.decode": true, "unwrap.debezium": true, "unwrap.kafkaconnect": true,
-	"unwrap.opencdc": true, "field.hoist": true, "flatten": true,
-	"split": true, "clone": true,
-}
+var restructuringProcessors = wordSet("json.decode base64.decode avro.decode protobuf.decode " +
+	"unwrap.debezium unwrap.kafkaconnect unwrap.opencdc field.hoist flatten split clone")
 
 // pathCoverage is the protection state along one record path.
 type pathCoverage struct {
