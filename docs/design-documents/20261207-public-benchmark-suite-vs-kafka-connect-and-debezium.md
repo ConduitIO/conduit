@@ -28,8 +28,8 @@ document does not repeat it. It adds what that document does not cover and what 
 - **Where Conduit loses, up front.** The only committed like-for-like result Conduit has against Connect on a
   broker-bound path is the Kafka arm, and under this document's noise-floor definition it is a **resolved loss**:
   Conduit's median is 3.82% below Connect's (ratio 0.962), against a resolution threshold of 2.48%, in 5 of 5 rounds
-  (see _Inventory_ and _Method_). It is about 1.5 times the threshold, so it is resolved, though not by a wide margin, and the
-  direction is not in doubt. The plan reports it and does not wait for it to close.
+  (see _Inventory_ and _Method_). It is about 1.5 times the threshold, so it is resolved, though not by a wide
+  margin, and the direction is not in doubt. The plan reports it and does not wait for it to close.
 - **Setup first, runs later.** DeVaris asked for the setup to be documented and vetted now. This document is that; it
   also lists every unverified premise with the step that verifies it (_UNVERIFIED register_), and no run is made
   until the spend is approved.
