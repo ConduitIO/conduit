@@ -180,8 +180,8 @@ v0.21.0 on 2026-10-26. Both lines have patch releases, summarised after the feat
 
 - [x] Signed connector registry: `conduit connectors install`/`uninstall`/`audit`/`bundle` (v0.18).
       The published index must be re-signed inside the client's 7-day freshness window or
-      installs fail with `registry.index_stale`; an unattended freshness design is approved and
-      lands with v0.21 clients
+      installs fail with `registry.index_stale`. The unattended freshness design (#2921) is still a
+      proposal, not merged or built; it is planned for v0.24
 - [x] `conduit processor-plugins install` for WASM processors from the registry (v0.20)
 - [x] Chunking and embedding processors (`conduit-processor-ai`: OpenAI, Voyage, Ollama, Cohere)
 - [x] pgvector destination (`conduit-connector-pgvector` v0.1.0)
@@ -446,8 +446,6 @@ will not make v0.23 moves on to v0.24 in the same way. The release notes are col
       connector (#2959)
 - [ ] _Moved from v0.22._ `conduit generate`: processor-aware generation (#2937) and the
       intent-judge false positives (#2943)
-- [ ] _Moved from v0.22._ Processor batch API and a `stateless` declaration for processors
-      (design #3178, wiring #3184), ahead of the gate measurement below
 - [ ] _Moved from v0.22._ Go 1.26 toolchain across the connector fleet, and the archived Avro
       library removed from every connector
       ([design](docs/design-documents/20260823-avro-codec-archived-decoder-advisories.md))
@@ -509,15 +507,12 @@ will not make v0.23 moves on to v0.24 in the same way. The release notes are col
       shapes, so the Kafka Connect and Debezium parity work is measured on the pipelines people
       actually migrate; and confirm-or-kill for the stop-and-wait diagnosis behind #2978,
       including a sign-off on `docs/design-documents/20261009-staged-batch-engine.md`, which still
-      asks for one. The #2978 staged batch engine and #3184 ProcessBatch are the performance
-      substrate and land here.
+      asks for one. The #2978 staged batch engine and #3184 ProcessBatch, the performance
+      substrate, moved to v0.24.
 - [x] _Moved from v0.22._ **Protocol v2 deprecation:** warn on protocol v2 negotiation, announced in
       the v0.21 notes; protocol v2 is removed no earlier than v0.24
 - [ ] _Moved from v0.22._ NATS JetStream source and destination (certified from labs
       `nats-jetstream`)
-- [ ] _Moved from v0.22._ **Catalog:** Bento/Redpanda Connect adapter (preview) — a new build with
-      ack propagation and resumable positions; the 2022 prototype acknowledges before the write is
-      durable and is a reference only. Hosts inputs and outputs, not Bloblang
 - [ ] _Moved from v0.22._ Apache Iceberg destination beta — a new Go-native build (the labs Java
       connector is a behavior reference only): upserts, compaction-friendly writes, REST/Glue/Nessie
       catalogs — operational database to lakehouse in real time, no Kafka required
@@ -530,6 +525,8 @@ will not make v0.23 moves on to v0.24 in the same way. The release notes are col
 
 - [x] Kafka Connect REST API compatibility: `/connectors` create, config, status, pause, resume,
       restart (#3558, #3567), so the Kafka Connect Terraform provider and Kafka UI can use Conduit.
+      A create succeeds only for a config `migrate` translates with no blocking finding, and no real
+      connector class does yet (#3687), so creating real connectors through it does not work in v0.23.
       Strimzi `KafkaConnector` resources are not supported yet. The default `delete-mode` is `refuse`:
       Terraform and Strimzi cannot send the header that deletes a connector that has run, so use
       `soft` for them (`docs/operations/kafka-connect-rest-api.md`)
@@ -546,7 +543,6 @@ will not make v0.23 moves on to v0.24 in the same way. The release notes are col
       never enters the engine binary. A Postgres CDC → DuckDB/MotherDuck template is part of its
       definition of done. (The v0.23 Parquet object-storage and Iceberg outputs are already
       directly queryable by DuckDB.)
-- [ ] **Catalog:** Bento/Redpanda Connect adapter GA
 - [ ] _Moved from v0.21._ **Catalog:** list every labs connector that passes the acceptance suite
       in the registry as Community tier with license metadata (from the nine listed today to
       roughly 30)
@@ -570,6 +566,15 @@ will not make v0.23 moves on to v0.24 in the same way. The release notes are col
 
 ### v0.24 — Production at scale
 
+- [ ] _Moved from v0.23._ Processor batch API and a `stateless` declaration for processors
+      (design #3178, wiring #3184, still a draft)
+- [ ] _Moved from v0.23._ The staged batch engine (#2978, a draft prototype), after the
+      confirm-or-kill of its stop-and-wait diagnosis and a sign-off on
+      `docs/design-documents/20261009-staged-batch-engine.md`
+- [ ] _Moved from v0.23._ **Catalog:** Bento/Redpanda Connect adapter (preview) — a new build with
+      ack propagation and resumable positions; the 2022 prototype acknowledges before the write is
+      durable and is a reference only. Hosts inputs and outputs, not Bloblang
+- [ ] Registry index freshness without an unattended root key (design #2921, still a proposal)
 - [ ] Kubernetes operator (Apache-2.0): `Pipeline` CRD, import of Strimzi resources, bin-packing of
       pipelines across pods, health-based rescheduling, lag-based autoscaling
 - [ ] MongoDB CDC (certified from labs `mongo`) and SQL Server CDC (the trigger-based labs
@@ -632,6 +637,7 @@ will not make v0.23 moves on to v0.24 in the same way. The release notes are col
 
 ### v0.25 — State foundations
 
+- [ ] _Moved from v0.23; follows the preview._ **Catalog:** Bento/Redpanda Connect adapter GA
 - [ ] State layer per
       [ADR 20261008](docs/architecture-decision-records/20261008-state-layer-scope-windows-and-bounded-lateness.md):
       embedded KV, partition-scoped, every state write atomic with the pipeline checkpoint
@@ -648,8 +654,9 @@ will not make v0.23 moves on to v0.24 in the same way. The release notes are col
 - [ ] Kafka consumer-group parallelism right after partition claims ship (full scheduler-driven
       parallelism is v0.30+)
 - [ ] Terraform provider for the Conduit API (pipelines, connectors, processors as resources);
-      until then, Connect REST API compatibility (v0.23) keeps existing Kafka Connect Terraform
-      providers working
+      until then, Connect REST API compatibility (v0.23) serves existing Kafka Connect Terraform
+      providers for reads and lifecycle calls; their creates are refused until `migrate` translates
+      a class with no blocking finding
 - [ ] **Catalog:** Shopify and GitHub connectors (new builds) on the HTTP/SaaS family core
 - [ ] **Catalog:** log-based SQL Server CDC begins (v0.25 or later)
 - [ ] Java SDK begins, informed by the labs Java SDK proof of concept: gRPC connectors and gRPC

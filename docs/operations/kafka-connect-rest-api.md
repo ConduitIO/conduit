@@ -42,10 +42,10 @@ reference such as `${file:/secrets/db:password}` is a pointer, not a secret, and
 
 ## Served in this release
 
-`GET /`, `GET /health`, `GET /connector-plugins` (the connector classes `conduit migrate kafka-connect` can
-translate; a class that is listed is a class that is accepted), `GET /connectors` (with `expand=status` and
-`expand=info`), and for one connector `GET /connectors/{name}`, `/config`, `/status`, `/tasks`,
-`/tasks/{id}/status` and `/topics`.
+`GET /`, `GET /health`, `GET /connector-plugins` (the connector classes `conduit migrate kafka-connect` has rules
+for; a class that is listed is not a class a create accepts, see "Creating and changing a connector"), `GET /connectors`
+(with `expand=status` and `expand=info`), and for one connector `GET /connectors/{name}`, `/config`, `/status`,
+`/tasks`, `/tasks/{id}/status` and `/topics`.
 
 Errors use Kafka Connect's body, `{"error_code": 404, "message": "..."}`. Refusals made by Conduit add
 `conduit_code`, `config_path` and `suggestion` beside them.
@@ -55,8 +55,9 @@ A connector has exactly one task: Conduit runs one source or one destination per
 ## Creating and changing a connector
 
 `POST /connectors` and `PUT /connectors/{name}/config` translate the connector config with the rules of
-`conduit migrate kafka-connect` and create or update one pipeline, `kc-<name>` (the name lowercased, runs of other
-characters as one dash). The response shapes and status codes are Kafka Connect's: `201` with a `Location` header for
+`conduit migrate kafka-connect` and, only when the translation has no blocking finding, create or update one pipeline,
+`kc-<name>` (the name lowercased, runs of other characters as one dash). No real connector class translates without
+one today; see below. The response shapes and status codes are Kafka Connect's: `201` with a `Location` header for
 a create (a `PUT` of an unknown name creates), `200` for an update, `409` for a `POST` of a name that exists.
 `GET .../config` returns the config exactly as it was sent, plus `name`.
 
@@ -74,8 +75,23 @@ A request is **refused, never accepted and run as something else**:
   `400`, `kc.rest.accept_gap_code_invalid`;
 - a secret key holds a plain value: `400`, `kc.rest.literal_secret`.
 
-Most real connector classes are blocked today, because migrate does not translate their converters or reproduce their
-output shape yet. Run `conduit migrate kafka-connect` on the same config to see the same findings as a report.
+**No real connector class is accepted today.** A create succeeds only when migrate translates the config with no
+blocking finding, and every class `GET /connector-plugins` lists carries one that no config removes. Each is refused
+with `kc.rest.translation_blocked` (a config with a plain secret meets `kc.rest.literal_secret` first):
+
+| Class | Blocked by, whatever the config says |
+| --- | --- |
+| `io.debezium.connector.postgresql.PostgresConnector` | the findings of its migration: the output it writes, where the pipeline starts, the Debezium version |
+| `io.debezium.connector.mysql.MySqlConnector` | `kc.output_shape_differs`: NULL and DECIMAL values are coerced |
+| `io.confluent.connect.jdbc.JdbcSourceConnector` | `kc.output_shape_differs`: the pipeline writes OpenCDC records, not the connector's flat rows |
+| `io.confluent.connect.jdbc.JdbcSinkConnector` | `kc.default_differs`, `kc.delivery_semantics_differ`: how a tombstone, a key change and `pk.mode=none` are written; every combination of its modes is refused |
+| `io.confluent.connect.elasticsearch.ElasticsearchSinkConnector` | `kc.setting_required`: the cluster version, which no Kafka Connect key states |
+| `io.confluent.connect.s3.S3SinkConnector` | `kc.output_shape_differs`: object names and layout |
+| `org.apache.kafka.connect.mirror.MirrorSourceConnector` | `kc.offsets_not_migrated`, `kc.output_shape_differs` |
+
+`TestCreate_NoRealClassIsAcceptedToday` pins this; when a class starts to translate cleanly, the test and this table
+change together. Run `conduit migrate kafka-connect` on the same config to see the same findings as a report, and
+`--accept-gaps` to write the pipeline.
 
 ### Accepting named gaps
 
@@ -188,12 +204,14 @@ These exist in Kafka Connect and are deliberately deferred. They answer `501` wi
 
 ## Errors
 
-### `kc.rest.connector_class_missing`, `kc.rest.name_invalid`: HTTP 400
+### `kc.rest.connector_class_missing`, `kc.rest.name_invalid`: HTTP 400 or 409
 
-**Symptom.** A create is refused with one of these codes.
+**Symptom.** A create is refused with one of these codes: `400`, or `409` with `kc.rest.name_invalid` when the
+pipeline the name maps to already exists.
 
 **Diagnosis.** The config has no `connector.class`; or the name is empty, longer than 100 characters, has no letter
-or digit, or maps to a pipeline that belongs to another connector (`A_b` and `a-b` both become `kc-a-b`).
+or digit, or maps to a pipeline that belongs to another connector (`A_b` and `a-b` both become `kc-a-b`). The `409`
+is the last case: a pipeline `kc-<name>` exists that this connector did not create.
 
 **Remediation.** Set `connector.class` to a class `GET /connector-plugins` lists, or choose a name that differs from
 the other connector's by more than case and punctuation.
@@ -276,11 +294,21 @@ deleted Strimzi `KafkaConnector` leaves a pipeline that keeps running.
 
 **Symptom.** A write is refused with `409` and this code.
 
-**Diagnosis.** Another request for the connector is in progress, or its pipeline is starting or recovering.
+**Diagnosis.** Another request for the connector is in progress, or its pipeline is starting or recovering, or a
+change of the same pipeline through the HTTP or gRPC API held the pipeline's write lock for more than 5 seconds
+(`orchestrator.pipeline_config_busy` on that API; see [orchestrator-write-lock](orchestrator-write-lock.md)).
 Nothing was changed by this request.
 
 **Remediation.** Retry; Strimzi and the Terraform client do. If it persists, check `GET /connectors/{name}/status`
 and the pipeline's recovery runbook.
+
+### `409` with no `conduit_code`: the connector exists
+
+**Symptom.** `POST /connectors` answers `409` with Kafka Connect's message `Connector <name> already exists`.
+
+**Diagnosis.** A connector of that name exists. This is Kafka Connect's own answer, so it carries no `conduit_code`.
+
+**Remediation.** Use `PUT /connectors/{name}/config` to change it, or pick another name.
 
 ### `provisioning.position_reset_refused`: HTTP 409
 

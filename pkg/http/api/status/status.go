@@ -67,6 +67,8 @@ func PipelineError(err error) error {
 		code = codes.InvalidArgument
 	case cerrors.Is(err, pipeline.ErrInstanceNotFound):
 		code = codes.NotFound
+	case cerrors.Is(err, pipeline.ErrInvalidDLQConfig):
+		code = codes.InvalidArgument
 	default:
 		code = codeFromError(err)
 	}

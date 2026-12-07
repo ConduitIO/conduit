@@ -50,7 +50,7 @@ The Kafka Connect REST adapter's `PUT .../config`, `POST /connectors` and
 `DELETE` take the same per-pipeline lock, so they are also refused with
 `orchestrator.pipeline_config_busy` when a change of the same pipeline through
 the HTTP or gRPC API (or another REST request) does not finish in 5 seconds. The
-adapter answers it as `409` with `conduit_code` `conflict_retry`; retry the
+adapter answers it as `409` with `conduit_code` `kc.rest.conflict_retry`; retry the
 request.
 
 The lock is taken before the request stops anything, so a refused request has

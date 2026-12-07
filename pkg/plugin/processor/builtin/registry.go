@@ -298,11 +298,18 @@ func (r *Registry) NewProcessor(_ context.Context, fullName plugin.FullName, id 
 	// without the middleware applied.
 	// This is done by Conduit only for the built-in processors.
 	// In the standalone processors, the Run() method adds the middleware.
+	//
+	// Whether the processor has the batch surface is decided here, on the
+	// processor itself: the SDK middleware wrappers implement ProcessBatch
+	// whatever they wrap.
+	_, hasBatch := p.(sdk.BatchProcessor)
 	p = sdk.ProcessorWithMiddleware(p, sdk.DefaultProcessorMiddleware(p.MiddlewareOptions()...)...)
 	// attach processor ID for logs and this runtime's schema service
-	p = newProcessorWithID(p, id, r.schemaService)
-
-	return p, nil
+	withID := newProcessorWithID(p, id, r.schemaService)
+	if hasBatch {
+		return &batchProcessorWithID{processorWithID: withID}, nil
+	}
+	return withID, nil
 }
 
 func (r *Registry) List() map[plugin.FullName]sdk.Specification {

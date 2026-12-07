@@ -27,7 +27,7 @@
     "translated": 9,
     "approximated": 0,
     "unsupported": 4,
-    "blocking": 14
+    "blocking": 15
   },
   "connectors": [
     {
@@ -185,7 +185,7 @@
             "file": "connector.json",
             "pointer": "/config/offset.mismatch.strategy"
           },
-          "code": "kc.key_unsupported",
+          "code": "kc.debezium_mode_refused",
           "reason": "Not a recognized offset mismatch strategy.",
           "fix": "Set offset.mismatch.strategy to no_validation, validation or adjust.",
           "blocking": true
@@ -197,7 +197,7 @@
             "file": "connector.json",
             "pointer": "/config/errors.tolerance"
           },
-          "code": "kc.key_unsupported",
+          "code": "kc.debezium_mode_refused",
           "reason": "errors.tolerance=all needs a dead-letter queue mapping, which this version of migrate does not write. Translating it literally would drop failed records.",
           "fix": "Set errors.tolerance=none, or keep this connector on Kafka Connect until the dead-letter queue mapping lands.",
           "blocking": true
@@ -231,6 +231,13 @@
           "fix": "Set KC_INVENTORY_CONNECTOR_KEY_CONVERTER to json for the JsonConverter or avro for the Confluent AvroConverter (avro needs `--schema-registry.type confluent` when you run Conduit), in the environment (see secrets.env.template) and list it in --env.allow, or pass the worker file with --worker.",
           "blocking": true,
           "rule": "debezium-postgres/key.converter"
+        },
+        {
+          "code": "kc.publication_unverified",
+          "reason": "Debezium streams the publication dbz_publication, which may restrict columns (a column list) or rows (a row filter) since Postgres 15, and pgoutput applies that before Conduit sees a row. The pipeline gets its own publication over whole tables, which would not restrict them, so it could publish columns or rows Debezium never wrote. migrate reads no database, so it cannot tell.",
+          "fix": "Run the cutover, which reads the publication and refuses a column list or a row filter (migrate.kafka_connect.debezium_publication_restricted), or check pg_publication_tables (attnames, rowfilter) yourself and name this code with --accept-gap-code kc.publication_unverified.",
+          "blocking": true,
+          "rule": "debezium-postgres/notes/kc.publication_unverified"
         },
         {
           "code": "kc.resume_unavailable",

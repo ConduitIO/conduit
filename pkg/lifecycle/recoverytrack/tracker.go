@@ -24,6 +24,7 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/pipeline"
+	"github.com/conduitio/conduit/pkg/processor/panicguard"
 )
 
 const (
@@ -42,6 +43,14 @@ const (
 
 	// Off is the value of the bound that turns the degrade off.
 	Off = -1
+
+	// BatchReplayLimit is how many times a batch that a batch processor failed
+	// as a whole (panicguard.CodeProcessorBatchFailed) is replayed before the
+	// pipeline degrades, when ConfigKey is off. Unlike a nack, which a dead-letter
+	// queue can take, nothing but this bound ends a processor that fails every
+	// batch, so it is never unbounded: a configured value of 1 or more replaces it
+	// (lower or higher), and Off keeps it.
+	BatchReplayLimit = 3
 )
 
 // Bounded reports whether limit turns the degrade on: only a value of 1 or
@@ -289,13 +298,24 @@ func (t *Tracker) RecordRecovery(err error) Recovery {
 // pipelines.error-recovery.max-same-record-retries; Off (-1), and anything
 // else below 1, never degrades, whatever the count.
 func (t *Tracker) Exhausted(limit int64) error {
-	// guard: recovery-bound-off-never-degrades tests=^TestRecoveryBound_OffNeverDegrades$
-	if t == nil || !Bounded(limit) {
+	if t == nil {
 		return nil
 	}
 	t.mu.Lock()
 	last := t.last
 	t.mu.Unlock()
+
+	// Invariants 1 and 3: a batch processor that fails every batch is replayed at
+	// most BatchReplayLimit times (or the configured bound, when set), also with
+	// the bound off. The degrade acks and drops nothing.
+	if replayed, err := batchReplayExhausted(last, limit); replayed {
+		return err
+	}
+
+	// guard: recovery-bound-off-never-degrades tests=^TestRecoveryBound_OffNeverDegrades$
+	if !Bounded(limit) {
+		return nil
+	}
 	// The limit is the number of restarts allowed, as for max-retries: the
 	// recovery that would be restart number limit+1 degrades instead.
 	// guard: recovery-bound-allows-limit-restarts tests=^TestRecoveryBound_LimitAllowsNRestarts$
@@ -314,6 +334,36 @@ func (t *Tracker) Exhausted(limit int64) error {
 		"so the record is read again when the pipeline is started. The position itself is in the connector's state " +
 		"(GET /v1/connectors/{id}); the hash here is for matching it to log lines"
 	return cerrors.FatalError(ce)
+}
+
+// batchReplayExhausted decides a recovery whose run ended in a whole-batch
+// failure of a batch processor. It returns handled=false for any other recovery.
+// When handled, err is the fatal error that degrades the pipeline, or nil while
+// replays are left.
+func batchReplayExhausted(last Recovery, limit int64) (handled bool, err error) {
+	if !last.Counted() {
+		return false, nil
+	}
+	if ce, ok := conduiterr.Get(last.Err); !ok || ce.Code.Reason() != panicguard.CodeProcessorBatchFailed.Reason() {
+		return false, nil
+	}
+	allowed := int64(BatchReplayLimit)
+	if Bounded(limit) {
+		allowed = limit
+	}
+	// guard: recovery-batch-failure-bounded-when-off tests=^TestRecoveryBound_BatchFailureBoundedWhenOff$
+	if int64(last.Count) <= allowed {
+		return true, nil
+	}
+	ce := conduiterr.New(panicguard.CodeProcessorBatchReplayExhausted, fmt.Sprintf(
+		"a batch processor failed to process the same batch in %d attempts in a row with no new record acked "+
+			"(%d replays were allowed); source %q, last position hash %s; last error: %s",
+		last.Count, allowed, last.SourceID, PositionHash(last.Position), BoundedError(last.Err)))
+	ce.ConfigPath = ConfigKey
+	ce.Suggestion = "fix what the last error names (the processor or the service it calls) and start the pipeline " +
+		"again: nothing was acked or dropped, so the batch is read again. The bound is " +
+		fmt.Sprintf("%d replays unless %s is set to 1 or more, which replaces it. See docs/operations/processor-batch-contract.md", BatchReplayLimit, ConfigKey)
+	return true, cerrors.FatalError(ce)
 }
 
 // maxErrorText bounds how much of a nack error the status, the fatal error and

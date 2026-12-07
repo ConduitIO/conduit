@@ -134,7 +134,7 @@ func TestImportOffset_UnimportableOffset_BlocksUntilNamed(t *testing.T) {
 	code, recorded = cecdysis.ResultExitCode(r.cmd)
 	is.True(recorded && code == exitcode.Validation)
 
-	r = execute(t, "", append(base, "--accept-gaps", "--accept-gap-code", "kc.offsets_not_migrated", "--accept-gap-code", "kc.resume_unavailable")...)
+	r = execute(t, "", append(base, "--accept-gaps", "--accept-gap-code", "kc.offsets_not_migrated", "--accept-gap-code", "kc.resume_unavailable", "--accept-gap-code", "kc.publication_unverified")...)
 	is.NoErr(r.err)
 	_, recorded = cecdysis.ResultExitCode(r.cmd)
 	is.True(!recorded)

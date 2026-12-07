@@ -74,13 +74,45 @@ func (p *processorWithID) Open(ctx context.Context) error {
 func (p *processorWithID) Process(ctx context.Context, records []opencdc.Record) []sdk.ProcessedRecord {
 	ctx = p.callContext(ctx)
 	out := p.Processor.Process(ctx, records)
+	classifyDecodeErrors(out)
+	return out
+}
+
+// classifyDecodeErrors tags the error records of out in place.
+func classifyDecodeErrors(out []sdk.ProcessedRecord) {
 	for i, rec := range out {
 		if er, ok := rec.(sdk.ErrorRecord); ok {
 			er.Error = schemaregistry.ClassifyDecodeError(er.Error)
 			out[i] = er
 		}
 	}
-	return out
+}
+
+// batchProcessorWithID is the outermost wrapper of a built-in processor that
+// implements sdk.BatchProcessor. It adds the batch surface to processorWithID, so
+// the engine takes the batch path (RunnableProcessor.invoke) for exactly the
+// processors that have one. See newProcessorWithID's callers: a processor
+// without the batch surface must not be given this wrapper, or every call would
+// run the SDK schema-decode middleware's ProcessBatch first, which decodes the
+// records in place and only then finds nothing to call.
+type batchProcessorWithID struct {
+	*processorWithID
+}
+
+var _ sdk.BatchProcessor = (*batchProcessorWithID)(nil)
+
+// ProcessBatch runs the wrapped processor's batch surface, with the same call
+// context and Avro element-limit tagging as Process. It returns
+// sdk.ErrNotBatchProcessor if the wrapped chain has no batch surface.
+func (p *batchProcessorWithID) ProcessBatch(ctx context.Context, records []opencdc.Record) ([]sdk.ProcessedRecord, error) {
+	bp, ok := p.Processor.(sdk.BatchProcessor)
+	if !ok {
+		return nil, sdk.ErrNotBatchProcessor
+	}
+	ctx = p.callContext(ctx)
+	out, err := bp.ProcessBatch(ctx, records) //nolint:wrapcheck // the engine classifies the processor's own error
+	classifyDecodeErrors(out)
+	return out, err
 }
 
 func (p *processorWithID) Teardown(ctx context.Context) error {

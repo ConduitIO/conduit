@@ -17,6 +17,7 @@ package migrate
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -127,7 +128,13 @@ func TestKafkaConnect_AcceptGapCode_SMTCodes(t *testing.T) {
 			dir := t.TempDir()
 			p := writeFile(t, dir, "in.json", tt.connector)
 			named := []string{}
-			for _, o := range tt.others {
+			others := tt.others
+			if strings.Contains(tt.connector, "PostgresConnector") {
+				// The chain is the subject here; the Debezium Postgres class
+				// always carries the publication note.
+				others = append(slices.Clone(others), "kc.publication_unverified")
+			}
+			for _, o := range others {
 				named = append(named, "--accept-gap-code", o)
 			}
 

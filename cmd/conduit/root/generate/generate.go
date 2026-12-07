@@ -114,6 +114,27 @@ func (c *Command) Docs() ecdysis.Docs {
 It reliably picks the right connectors but often leaves out requested processor steps,
 so review the generated file before deploying it.
 
+Until requests to remove, mask or filter data can be verified (#3589), generate only produces plain
+connector-to-connector pipelines, optionally with json or avro encode and decode and Debezium, Kafka
+Connect or OpenCDC unwrap steps. It cannot check which field a processor changes or what a filter
+lets through, and a pipeline that quietly keeps data you asked to remove would be an exposure. So it
+refuses, with 'generate.sensitive_intent_unsupported' (exit 2), any request that contains a word it
+does not know: it reads English only, and accepts connector names, a short routing and format
+vocabulary (read, write, from, to, stream, replicate, table, topic, bucket, json, avro, ...) and at most
+one plain name (letters, digits and underscores, no protective word) after or before table, topic,
+collection, bucket, index or stream on each side of the request. A generated pipeline is refused too, and
+not written, if it contains any processor other than those encode, decode and unwrap ones (referenced
+as builtin:<name>), a processor with a condition or a field setting, a connector setting outside a minimal list of
+connection and location settings (URL, servers, table, topic, bucket, region, path, prefix, credentials as
+${ENV} references, and s3 format json; every sdk.* setting, acks, batching, retry, compression, record
+selection, record format and template setting is refused), or any dead-letter-queue block. The checks prefer false positives ("drop duplicates", "only orders over 100" and any
+request for a summary or a webhook are refused) and there is no flag to bypass them. Every successful
+run states that each record is copied unchanged and that no masking, filtering or transformation was
+applied (the 'notice' and 'recordsUnchanged' fields of --json). Generate the plain pipeline, add the
+processor you need by hand (for example a field.exclude on .Payload.After.<field> and
+.Payload.Before.<field>), and run 'conduit pipelines validate'. See
+docs/operations/generate-sensitive-intent.md.
+
 Every generated configuration is checked with the same offline validate engine
 'conduit pipelines validate' uses, including that every connector it references actually
 exists, before it is shown or written. A configuration that does not pass is never
@@ -131,7 +152,7 @@ choose one, in order of precedence, with:
   generate.provider: <name>             in conduit.yaml (see --config.path)
 Valid names: anthropic, openai, ollama.`,
 		Example: `conduit generate "read from postgres and write new rows to s3 as json"
-conduit generate "stream orders from postgres into kafka, only orders over 100" --out orders.yaml
+conduit generate "stream the orders table from postgres into kafka" --out orders.yaml
 conduit generate "sync kafka into postgres" --provider anthropic --json`,
 	}
 }
@@ -183,6 +204,36 @@ type Result struct {
 	// Pipeline is the configuration itself, so a consumer never has to read
 	// the file back to see what was produced.
 	Pipeline string `json:"pipeline"`
+	// RecordsUnchanged is true when the pipeline has no processor at all, so
+	// every record is copied as it is read. generate guarantees it by refusing
+	// any processor outside the format allowlist; it is a fixed field of every
+	// successful result.
+	RecordsUnchanged bool `json:"recordsUnchanged"`
+	// Notice says, in words, what generate did and did not do to the records.
+	// It is never empty and never says a protection was applied: generate
+	// cannot add or verify one.
+	Notice string `json:"notice"`
+}
+
+// noticeUnchanged and noticeFormatOnly are the fixed statements every
+// successful generate makes (text and --json alike).
+const (
+	noticeUnchanged  = "Every record is copied unchanged. No masking, filtering or transformation was applied, and generate cannot add or verify one."
+	noticeFormatOnly = "Only format processors were added (%s). No field was masked, removed or filtered, and generate cannot add or verify that."
+)
+
+// recordNotice never says "unchanged" unless it is provable: no processor at
+// all, and nothing the backstop (gen.UnverifiableProcessors) cannot vouch for,
+// connector settings included. generate refuses such a pipeline before this
+// runs, so the second clause is belt and braces.
+func recordNotice(processors, unverifiable []string) (unchanged bool, notice string) {
+	if len(unverifiable) > 0 {
+		return false, "generate could not confirm that records are unchanged: " + strings.Join(unverifiable, ", ") + "."
+	}
+	if len(processors) == 0 {
+		return true, noticeUnchanged
+	}
+	return false, fmt.Sprintf(noticeFormatOnly, strings.Join(processors, ", "))
 }
 
 // Summary is the --json summary block.
@@ -251,6 +302,7 @@ func (c *Command) ExecuteWithResult(ctx context.Context) (cecdysis.Outcome, erro
 		return cecdysis.Outcome{}, err
 	}
 
+	unchanged, notice := recordNotice(gen.ProcessorPlugins(ctx, generated.Candidate), gen.UnverifiableProcessors(ctx, generated.Candidate))
 	return cecdysis.Outcome{
 		OK: true,
 		Summary: Summary{
@@ -265,6 +317,9 @@ func (c *Command) ExecuteWithResult(ctx context.Context) (cecdysis.Outcome, erro
 			Model:    c.flags.Model,
 			Path:     path,
 			Pipeline: generated.Candidate,
+
+			RecordsUnchanged: unchanged,
+			Notice:           notice,
 		},
 	}, nil
 }
@@ -296,6 +351,7 @@ func (c *Command) Render(outcome cecdysis.Outcome) string {
 		fmt.Fprintf(&b, " · %d tokens", summary.TokensUsed)
 	}
 	fmt.Fprintf(&b, "\nWrote %s (not deployed).\n", result.Path)
+	fmt.Fprintf(&b, "%s\n", result.Notice)
 
 	b.WriteString("\nNext steps:\n")
 	for _, step := range nextSteps {

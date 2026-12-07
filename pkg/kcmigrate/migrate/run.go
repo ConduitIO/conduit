@@ -121,6 +121,11 @@ type Request struct {
 	// with fixture translators, so no SMT is claimed supported before its
 	// translator ships with oracle goldens.
 	Translators *smt.Registry
+	// VerifiedPublications names the Debezium Postgres connectors whose
+	// publication the cutover preflight read and found unrestricted
+	// (cutover.Prepared.PublicationVerified). Their kc.publication_unverified
+	// note is cleared: nothing is left to accept.
+	VerifiedPublications map[string]bool
 }
 
 // OffsetImport is what reading one connector's offset adds to its report
@@ -197,6 +202,7 @@ func Run(ctx context.Context, engine *rules.Engine, req Request) (Result, error)
 		return Result{}, err
 	}
 	applyOffsetImports(runs, req.OffsetImports)
+	applyVerifiedPublications(runs, req.VerifiedPublications)
 	workerBlocks := recordWorkerDowngrades(rep, runs, req.Worker != nil)
 	var classes []string
 	for _, r := range runs {
@@ -251,6 +257,17 @@ func Run(ctx context.Context, engine *rules.Engine, req Request) (Result, error)
 
 // applyOffsetImports adds the offset import outcomes to the connectors they
 // are for, before --accept-gaps and the verdict are computed.
+func applyVerifiedPublications(runs []connectorRun, verified map[string]bool) {
+	for i := range runs {
+		if !verified[runs[i].rc.Name] {
+			continue
+		}
+		runs[i].rc.Notes = slices.DeleteFunc(runs[i].rc.Notes, func(n kcmigrate.Note) bool {
+			return n.Rule == emit.DebeziumPostgresPublicationRule
+		})
+	}
+}
+
 func applyOffsetImports(runs []connectorRun, imports map[string]OffsetImport) {
 	for i := range runs {
 		oi, ok := imports[runs[i].rc.Name]
@@ -419,7 +436,7 @@ func migrateConnector(cl rules.Classified, state string, workerDs []rules.Decisi
 	run.rc.Notes = append(run.rc.Notes, finished...)
 	run.rc.Notes = append(run.rc.Notes, emit.RequireSettings(plan, required)...)
 	run.plan = plan
-	nameDebeziumSelection(cl)
+	nameDebeziumRefusals(cl)
 	run.rc.Entries = rules.Entries(cl.Decisions) // Apply refines entries in place
 	emit.DropUnprotectedSASL(plan, run.rc.Entries, run.workerEntries)
 	emit.RetargetConnectionVariables(plan, run.rc.Entries, run.workerEntries)
@@ -441,24 +458,37 @@ func migrateConnector(cl rules.Classified, state string, workerDs []rules.Decisi
 	return run, nil
 }
 
-// nameDebeziumSelection gives a blocking entry of a Debezium Postgres
-// connector's table selection (table.include.list and its legacy name, which
-// the pg-tables kind and a key conflict refuse with other codes) the code of
-// the class's other refusals. Dropping the entry would read tables, or schemas,
-// the connector did not (invariant 6), so it needs the named acceptance too.
-func nameDebeziumSelection(cl rules.Classified) {
+// nameDebeziumRefusals gives every blocking entry of a Debezium Postgres
+// connector the code of the class's refusals, kc.debezium_mode_refused, unless
+// it already needs a named acceptance (the transform chain codes). In this
+// class every blocking entry is a setting the pipeline runs without: a key no
+// rule knows (kc.key_unknown: post.processors, a setting a later Debezium adds),
+// a table selection the pg-tables kind refuses, a key conflict, a custom
+// connection factory. Dropping one under plain --accept-gaps would change the
+// bytes, the topics or the rows (invariant 6), and the class promises byte
+// identity, so each takes the named acceptance, whatever code the rule or the
+// kind gave it. Notes (a setting the pipeline needs, a start position) are not
+// entries and keep their own rules.
+func nameDebeziumRefusals(cl rules.Classified) {
 	if cl.Rules == nil || cl.Rules.Class != postgresDebeziumClass {
 		return
 	}
+	// The OpenCDC pipeline of a connector with transforms is not Debezium mode:
+	// its other blocking entries keep their codes (the SMT tests and the
+	// output-shape note say what that pipeline is), but a key no rule knows is
+	// dropped there too.
+	transforms := rules.HasTransforms(kvsOf(cl.Decisions))
 	for i := range cl.Decisions {
 		e := &cl.Decisions[i].Entry
-		if !e.Blocking || e.Code == kcmigrate.CodeDebeziumModeRefused.Reason() {
+		if !e.Blocking || slices.Contains(NamedAcceptanceCodes, e.Code) {
 			continue
 		}
-		// table.include.list, table.exclude.list and their legacy names.
-		if strings.HasPrefix(e.Key, tableKeyPrefix) {
-			e.Code = kcmigrate.CodeDebeziumModeRefused.Reason()
+		if transforms && e.Code != kcmigrate.CodeKeyUnknown.Reason() {
+			continue
 		}
+		// Held by TestDebeziumPostgres_UnknownKeysNeedNamedAcceptance and
+		// TestDebeziumPostgres_RefusalsNeedNamedAcceptance.
+		e.Code = kcmigrate.CodeDebeziumModeRefused.Reason()
 	}
 }
 
@@ -667,9 +697,6 @@ func checkName(c kcmigrate.Connector, seen map[string]string) error {
 	return nil
 }
 
-// Keys of the Debezium Postgres table selection.
-const tableKeyPrefix = "table."
-
 // DebeziumPostgresTablesRule is the Rule of the class's absent-table-list default note.
 const DebeziumPostgresTablesRule = "debezium-postgres/defaults/table.include.list"
 
@@ -740,6 +767,9 @@ var NamedAcceptanceCodes = []string{
 	// publishes an excluded or masked column, or writes other bytes, operations
 	// or topics than the connector did (invariant 6).
 	kcmigrate.CodeDebeziumModeRefused.Reason(),
+	// The publication Debezium streams may restrict columns or rows, which the
+	// pipeline's own publication would not; only the cutover can read it.
+	kcmigrate.CodePublicationUnverified.Reason(),
 }
 
 // NeedsNamedAcceptance reports whether --accept-gaps alone does not accept n.

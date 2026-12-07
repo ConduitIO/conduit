@@ -91,7 +91,8 @@ It must never be the place a user learns something the CLI would contradict. Thr
    (`index-staleness-alarm.yml`) is what tells a human to re-sign.
 
 The compiled-in anchors in `conduit-registry-ui` come from the `conduit` module it pins (currently
-`v0.20.0-nightly.20260730`). A root-key rotation in `conduit` must bump that pin, or the UI would refuse the new index. That
+`v0.20.0-nightly.20260730`). A root-key rotation in `conduit` must bump that pin, or the UI would refuse the new index.
+That
 is fail-closed, so safe, but it is a coupling the runbook must name.
 
 ## Constraints
@@ -170,7 +171,8 @@ if any built page references an origin other than its own. The index site's stal
 What option A counts, and what it must say. The number is "release downloads from GitHub of the artifact the registry
 lists". It includes CI jobs, mirrors, a user downloading by hand and every re-download, and it excludes a package manager
 mirror or an air-gapped bundle. It is not installs and not users. The page therefore says "Release downloads", shows the
-build time ("as of"), and never says "installs" or "users". A connector with no data shows "unavailable", never `0`, so a
+build time ("as of"), and never says "installs" or "users". A connector with no data shows "unavailable", never `0`, so
+a
 failed read cannot look like a connector nobody uses.
 
 Mechanics (specified here, built in PR 3): the build reads each listed artifact's release once
@@ -353,8 +355,10 @@ measuring 0.5 to 2 h of agent time. Tier 1 PRs: 4 rounds (point), range 2 to 4. 
 | | Without PR 1 | | 7.3 | | 2.0 | 9.3 | 8.8 - 10.3 |
 
 Arithmetic: review days are 2 Tier 1 PRs x 4 x 0.25 = 2.0 plus 4 Tier 2 PRs x 1 x 0.25 = 1.0, total 3.0. Point 8.8 + 3.0
-= 11.8. Low: Tier 1 at 2 rounds (0.5 each, 1.0 in all) and Tier 2 at 1 round (1.0) gives 8.8 + 2.0 = 10.8. High: Tier 1 at
-4 rounds (2.0) and Tier 2 at 2 rounds (0.5 each, 2.0) gives 8.8 + 4.0 = 12.8. The earlier draft's 13.6 counted 3 rounds at
+= 11.8. Low: Tier 1 at 2 rounds (0.5 each, 1.0 in all) and Tier 2 at 1 round (1.0) gives 8.8 + 2.0 = 10.8. High: Tier 1
+at
+4 rounds (2.0) and Tier 2 at 2 rounds (0.5 each, 2.0) gives 8.8 + 4.0 = 12.8. The earlier draft's 13.6 counted 3 rounds
+at
 0.4 day per round and put the yank behind an "if accepted" line.
 
 Order: PR 1 is first and has no dependency on anything else here. After DeVaris completes step 0 and the `CNAME`: 2,
@@ -363,13 +367,15 @@ then 3 and 4 together, then 7, then 5, then 6. Agent time on the UI path (2, 3, 
 
 ## Open decisions for DeVaris
 
-0. **Precondition, before any CNAME: verify `conduitdata.io` in the ConduitIO org Pages settings**, with the TXT record at
+0. **Precondition, before any CNAME: verify `conduitdata.io` in the ConduitIO org Pages settings**, with the TXT record
+   at
    Namecheap. Exact steps are _Upgrade and rollback_, step 0. Nothing in this document that touches DNS should happen first.
 1. **Where the UI lives: hostname and DNS.** Recommend **`connectors.conduitdata.io`**, a `CNAME` to `conduitio.github.io`,
    $0, with the index staying untouched at `registry.conduitdata.io`. The alternative is `registry.conduit.io`, which reads
    better but whose zone control I could not verify (and which would need `conduit.io` verified too). Either is one
    `CNAME`, and the UI hostname can change later without touching any client.
-2. **Hosting.** Recommend **GitHub Pages from a custom workflow**, $0 incremental. Revisit Cloudflare Pages only if the lack
+2. **Hosting.** Recommend **GitHub Pages from a custom workflow**, $0 incremental. Revisit Cloudflare Pages only if the
+   lack
    of response headers or of instant rollback bites.
 3. **Stats source.** Recommend **GitHub release `download_count`** of the artifact tarball only, labelled "Release
    downloads", because it is the only one that counts what the registry actually serves, needs no third party and collects
