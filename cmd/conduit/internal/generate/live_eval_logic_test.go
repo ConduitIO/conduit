@@ -31,6 +31,10 @@ import (
 	"github.com/conduitio/conduit/cmd/conduit/internal/generate/provider"
 )
 
+// fakeEvalModel is the model name the logic tests pass to the live-eval
+// harness; no provider reads it.
+const fakeEvalModel = "fake"
+
 // These tests drive runLiveEval through the REAL Anthropic adapter with a
 // scripted HTTP Doer, so the transport-vs-data classification is tested
 // against the errors the adapter actually produces (a 429, an empty
@@ -103,7 +107,7 @@ func goodSmokeCandidate(t *testing.T) string {
 }
 
 func liveFor(d *scriptedDoer) provider.Provider {
-	return &provider.Anthropic{APIKey: "test-key-not-real", Model: "fake", BaseURL: "http://fake.invalid", HTTP: d}
+	return &provider.Anthropic{APIKey: "test-key-not-real", Model: fakeEvalModel, BaseURL: "http://fake.invalid", HTTP: d}
 }
 
 var noBackoff = []time.Duration{0, 0}
@@ -112,7 +116,7 @@ func TestRunLiveEval_AllGood_Pass(t *testing.T) {
 	good := goodSmokeCandidate(t)
 	d := &scriptedDoer{script: func(int) (int, string) { return http.StatusOK, good }}
 
-	rep := runLiveEval(context.Background(), t, smokeRequest(t), liveFor(d), "fake", 3, noBackoff)
+	rep := runLiveEval(context.Background(), t, smokeRequest(t), liveFor(d), fakeEvalModel, 3, noBackoff)
 
 	if rep.Verdict != liveVerdictPass {
 		t.Fatalf("verdict = %s, want PASS", rep.Verdict)
@@ -141,7 +145,7 @@ func TestRunLiveEval_TransportFailure_DiscardsWholePass(t *testing.T) {
 		return http.StatusOK, good
 	}}
 
-	rep := runLiveEval(context.Background(), t, smokeRequest(t), liveFor(d), "fake", 3, noBackoff)
+	rep := runLiveEval(context.Background(), t, smokeRequest(t), liveFor(d), fakeEvalModel, 3, noBackoff)
 
 	if rep.DiscardedPasses != 1 || !rep.PassResults[1].Discarded {
 		t.Fatalf("discarded = %d (pass 2 discarded: %v), want exactly pass 2", rep.DiscardedPasses, rep.PassResults[1].Discarded)
@@ -169,7 +173,7 @@ func TestRunLiveEval_RetryRecovers_PassKept(t *testing.T) {
 		return http.StatusOK, good
 	}}
 
-	rep := runLiveEval(context.Background(), t, smokeRequest(t), liveFor(d), "fake", 3, noBackoff)
+	rep := runLiveEval(context.Background(), t, smokeRequest(t), liveFor(d), fakeEvalModel, 3, noBackoff)
 
 	if rep.DiscardedPasses != 0 || rep.Verdict != liveVerdictPass {
 		t.Fatalf("discarded = %d, verdict = %s; want 0 and PASS — one retried 503 is not a lost pass", rep.DiscardedPasses, rep.Verdict)
@@ -179,7 +183,7 @@ func TestRunLiveEval_RetryRecovers_PassKept(t *testing.T) {
 func TestRunLiveEval_MajorityDiscarded_InconclusiveWithNoNumbers(t *testing.T) {
 	d := &scriptedDoer{script: func(int) (int, string) { return http.StatusTooManyRequests, "" }}
 
-	rep := runLiveEval(context.Background(), t, smokeRequest(t), liveFor(d), "fake", 3, noBackoff)
+	rep := runLiveEval(context.Background(), t, smokeRequest(t), liveFor(d), fakeEvalModel, 3, noBackoff)
 
 	if rep.Verdict != liveVerdictInconclusive {
 		t.Fatalf("verdict = %s, want INCONCLUSIVE", rep.Verdict)
@@ -198,7 +202,7 @@ func TestRunLiveEval_MajorityDiscarded_InconclusiveWithNoNumbers(t *testing.T) {
 func TestRunLiveEval_EmptyCompletionIsData_NotDiscarded(t *testing.T) {
 	d := &scriptedDoer{script: func(int) (int, string) { return http.StatusOK, "" }}
 
-	rep := runLiveEval(context.Background(), t, smokeRequest(t), liveFor(d), "fake", 3, noBackoff)
+	rep := runLiveEval(context.Background(), t, smokeRequest(t), liveFor(d), fakeEvalModel, 3, noBackoff)
 
 	if rep.DiscardedPasses != 0 {
 		t.Fatalf("discarded = %d, want 0 — a refusal is a scored failure", rep.DiscardedPasses)
@@ -218,7 +222,7 @@ func TestRunLiveEval_EmptyCompletionIsData_NotDiscarded(t *testing.T) {
 func TestRunLiveEval_UnparseableOutput_BelowFloor(t *testing.T) {
 	d := &scriptedDoer{script: func(int) (int, string) { return http.StatusOK, "I would rather not write YAML today." }}
 
-	rep := runLiveEval(context.Background(), t, smokeRequest(t), liveFor(d), "fake", 3, noBackoff)
+	rep := runLiveEval(context.Background(), t, smokeRequest(t), liveFor(d), fakeEvalModel, 3, noBackoff)
 
 	if rep.Verdict != liveVerdictBelowFloor || *rep.MedianValidatePass != 0 {
 		t.Fatalf("verdict = %s, median validate = %v; want BELOW_FLOOR at 0", rep.Verdict, *rep.MedianValidatePass)
