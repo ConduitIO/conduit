@@ -78,6 +78,12 @@ var CodePipelineOriginUnknown = conduiterr.Register("provisioning.pipeline_origi
 // was changed and the position is intact, but the pipeline is stopped.
 var CodeRefusedPipelineNotRestarted = conduiterr.Register("provisioning.refused_pipeline_not_restarted", codes.Unavailable)
 
+// CodePipelineStopFailed is raised by ImportAPI when the running pipeline
+// could not be stopped for a change, typically because its source had just
+// failed (#3733). Nothing was changed; a pipeline that was running is started
+// again on its old config, or the answer is CodeRefusedPipelineNotRestarted.
+var CodePipelineStopFailed = conduiterr.Register("provisioning.pipeline_stop_failed", codes.FailedPrecondition)
+
 // CodeConfigNotEnriched is raised by ImportAPI when it is handed a pipeline
 // config that never went through config.Enrich: the DLQ window size or window
 // nack threshold is unset, so the import cannot tell what to store. Every

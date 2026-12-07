@@ -397,7 +397,7 @@ func (s *Server) update(w http.ResponseWriter, r *http.Request, rec *Record, cfg
 		return
 	}
 	if rf := s.applyPipeline(ctx, tr, restoreState); rf != nil {
-		if rf.status == http.StatusConflict && isPositionRefusal(rf.err) {
+		if rf.status == http.StatusConflict && (isPositionRefusal(rf.err) || isStopFailed(rf.err)) {
 			// Record-ahead is safe here, so this restore may be best effort.
 			// The engine refuses before it changes anything. Usually that is
 			// before it stops the pipeline; if a position appeared after its
@@ -467,6 +467,12 @@ func pipelineRefusal(err error) *refusal {
 	if isPositionRefusal(err) {
 		return &refusal{status: http.StatusConflict, err: err}
 	}
+	// The running pipeline could not be stopped for the change (#3733): its
+	// source had failed. Nothing was changed and the engine put the pipeline
+	// back, so this is a conflict the client may resend once the cause is fixed.
+	if isStopFailed(err) {
+		return &refusal{status: http.StatusConflict, err: err}
+	}
 	// The change was refused after the pipeline was stopped for it and it
 	// could not be restarted: say so, the caller must start it.
 	if ce, ok := conduiterr.Get(err); ok && ce.Code.Reason() == provisioning.CodeRefusedPipelineNotRestarted.Reason() {
@@ -521,6 +527,13 @@ func (s *Server) getReport(w http.ResponseWriter, req *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(r.Report)
+}
+
+// isStopFailed reports whether err is the engine's answer that the running
+// pipeline could not be stopped for a change and was left on its old config.
+func isStopFailed(err error) bool {
+	ce, ok := conduiterr.Get(err)
+	return ok && ce.Code.Reason() == provisioning.CodePipelineStopFailed.Reason()
 }
 
 func isPositionRefusal(err error) bool {

@@ -360,6 +360,19 @@ of the config shows the refused config until the next successful `PUT`.
 old config. Then send a config that keeps the source, which replaces the stored one. If the resume fails, the
 engine's error is in the Conduit log; fix that first.
 
+### `provisioning.pipeline_stop_failed`: HTTP 409
+
+**Symptom.** A `PUT /connectors/{name}/config` returns `409` with this code and the message "nothing was changed".
+
+**Diagnosis.** The running pipeline could not be stopped for the change, usually because its source had just failed
+(for example a broker that cannot be reached). Nothing was imported. Conduit started the pipeline again on its old
+config, and the stored config was not advanced, so `GET /connectors/{name}/config` still shows what runs. If starting
+it again failed too, the answer is `provisioning.refused_pipeline_not_restarted` (503), above.
+
+**Remediation.** Read the pipeline error from `GET /connectors/{name}/status` or the Conduit log, fix the cause
+(a source that cannot connect is often what the new config is meant to fix: `DELETE` and create the connector with it
+if the old config can never run), then send the `PUT` again.
+
 ### `kc.rest.insecure_bind`: Conduit exits at startup
 
 ```text

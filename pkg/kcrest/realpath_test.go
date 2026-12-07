@@ -28,10 +28,13 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/goccy/go-json"
+
 	"github.com/conduitio/conduit-commons/database/inmemory"
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-processor-sdk"
 	"github.com/conduitio/conduit/pkg/connector"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/kcmigrate/rules"
 	omock "github.com/conduitio/conduit/pkg/orchestrator/mock"
@@ -61,6 +64,14 @@ type realLife struct {
 	mu  sync.Mutex
 	// marks counts the mutation marks held.
 	marks int
+	// stopErr, when set, is how StopAndWait fails: the engine records the
+	// stop request before it tells the source to stop, so a source that has
+	// just failed makes the stop error ("source node is not running", #3733)
+	// while the run still ends stopped (pkg/lifecycle
+	// TestServiceLifecycle_StopAfterSourceError_RecordsSourceError).
+	stopErr error
+	// startErr, when set, fails Start.
+	startErr error
 }
 
 func (l *realLife) Start(ctx context.Context, id string) error {
@@ -68,6 +79,9 @@ func (l *realLife) Start(ctx context.Context, id string) error {
 	defer l.mu.Unlock()
 	if l.marks > 0 {
 		return pipeline.ErrPipelineConfigChanging
+	}
+	if l.startErr != nil {
+		return l.startErr
 	}
 	pl, err := l.pls.Get(ctx, id)
 	if err != nil {
@@ -85,7 +99,7 @@ func (l *realLife) StopAndWait(ctx context.Context, id string) error {
 		return err
 	}
 	pl.SetStatus(pipeline.StatusUserStopped)
-	return nil
+	return l.stopErr
 }
 
 func (l *realLife) ReconfigureProcessor(context.Context, string, string) error { return nil }
@@ -244,4 +258,56 @@ func TestRealPath_SoftDeleteRecreate(t *testing.T) {
 	is.Equal(h.send(http.MethodDelete, "/connectors/d", "").Code, http.StatusNoContent)
 	is.Equal(h.postAccepting("d", cfg, "").Code, http.StatusCreated)
 	enrichedPipeline(t, h, "d")
+}
+
+// #3733: a PUT that arrives while the pipeline's source is failing. The stop
+// the import needs errors out, and the run ends stopped. The answer must be
+// coded, say what to do, and leave nothing behind it: the pipeline is running
+// on its old config and the stored record matches it.
+func TestRealPath_PutWhileSourceFails(t *testing.T) {
+	is := is.New(t)
+	h := newRealHarness(t, rulesBuiltin(t))
+	is.Equal(h.postAccepting("d", jdbcSinkConfig("insert", "none"), carryCodes).Code, http.StatusCreated)
+	ctx := context.Background()
+	before, err := NewStore(h.db).Get(ctx, "d")
+	is.NoErr(err)
+
+	h.real.life.stopErr = cerrors.New("could not stop pipeline: source node is not running")
+	changed := jdbcSinkConfig("insert", "none")
+	changed["table.name.format"] = "orders_v2"
+	w := h.putAccepting("d", changed, carryCodes)
+
+	is.Equal(w.Code, http.StatusConflict)
+	var body errorBody
+	is.NoErr(json.Unmarshal(w.Body.Bytes(), &body))
+	is.Equal(body.ConduitCode, provisioning.CodePipelineStopFailed.Reason())
+	is.True(body.Suggestion != "")
+	is.True(strings.Contains(body.Message, "nothing was changed"))
+
+	after, err := NewStore(h.db).Get(ctx, "d")
+	is.NoErr(err)
+	is.Equal(after.Generation, before.Generation) // the record did not run ahead
+	is.Equal(after.Config, before.Config)
+	pl, err := h.real.Get(ctx, after.PipelineID)
+	is.NoErr(err)
+	is.Equal(pl.GetStatus(), pipeline.StatusRunning) // not left stopped by a failed request
+}
+
+// The pipeline cannot be started again after the failed stop: the answer is
+// the existing refused_pipeline_not_restarted, which says it is stopped.
+func TestRealPath_PutWhileSourceFails_NotRestarted(t *testing.T) {
+	is := is.New(t)
+	h := newRealHarness(t, rulesBuiltin(t))
+	is.Equal(h.postAccepting("d", jdbcSinkConfig("insert", "none"), carryCodes).Code, http.StatusCreated)
+	h.real.life.stopErr = cerrors.New("could not stop pipeline: source node is not running")
+	h.real.life.startErr = cerrors.New("start refused")
+	changed := jdbcSinkConfig("insert", "none")
+	changed["table.name.format"] = "orders_v2"
+	w := h.putAccepting("d", changed, carryCodes)
+
+	is.Equal(w.Code, http.StatusServiceUnavailable)
+	var body errorBody
+	is.NoErr(json.Unmarshal(w.Body.Bytes(), &body))
+	is.Equal(body.ConduitCode, provisioning.CodeRefusedPipelineNotRestarted.Reason())
+	is.True(body.Suggestion != "")
 }
