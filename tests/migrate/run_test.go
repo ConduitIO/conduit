@@ -287,7 +287,11 @@ func runCLICase(ctx context.Context, t *testing.T, e runEnv, cli harness.CLI, av
 		t.Error("determinism: " + p)
 	}
 
-	goldens, err := harness.CompareGoldens(c.Dir, outA, *update)
+	goldenOut, err := harness.DryRunGoldens(c, outA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	goldens, err := harness.CompareGoldens(c.Dir, goldenOut, *update)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -324,6 +328,9 @@ func TestMigrate_MCPParity(t *testing.T) {
 				// Not pending and not a pass: the tool has no such flag by decision,
 				// so there is no result to compare. No row is recorded.
 				t.Skipf("kc_migrate has no %s by decision (an agent must not turn a blocking report into a running pipeline); cmd/conduit/internal/mcp TestKCMigrate_ExposesNoAcceptanceFlags pins it", f)
+			}
+			if f := harness.MCPNoCounterpartFlag(c); f != "" {
+				t.Skipf("kc_migrate has no %s yet; the offset import is CLI only", f)
 			}
 			track(t, name)
 			inputs, err := harness.InputKeys(c.Dir, c.Inputs())
