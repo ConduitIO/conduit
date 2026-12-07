@@ -182,6 +182,9 @@ type liveReport struct {
 	// Pooled is every kept pass's records summarized together — the
 	// per-category breakdown. Omitted when INCONCLUSIVE.
 	Pooled *evalSummary `json:"pooled,omitempty"`
+	// ProcessorSplit is Pooled split into requests that need a processor and
+	// requests that need none, the number #2937 is measured by.
+	ProcessorSplit *processorSplit `json:"processorSplit,omitempty"`
 
 	PassResults []livePass `json:"passResults"`
 }
@@ -249,6 +252,8 @@ func runLiveEval(ctx context.Context, t *testing.T, requests []Request, p provid
 	rep.MedianValidatePass, rep.MedianSemanticMatch, rep.MedianGenerateOK = &mv, &ms, &mg
 	ps := summarize(pooled)
 	rep.Pooled = &ps
+	split := splitByProcessor(pooled)
+	rep.ProcessorSplit = &split
 
 	if mv < floorValidatePass || ms < floorSemanticMatch {
 		rep.Verdict = liveVerdictBelowFloor
@@ -366,7 +371,9 @@ func renderLiveSummary(rep liveReport) string {
 		fmt.Fprintf(&b, "| Semantic match (corpus) | %s | %.0f%% | %s |\n", fmtRate(rep.MedianSemanticMatch), floorSemanticMatch*100, strings.Join(ss, ", "))
 		fmt.Fprintf(&b, "| Generate OK (own verdict) | %s | — | %s |\n\n", fmtRate(rep.MedianGenerateOK), strings.Join(gs, ", "))
 
-		b.WriteString("### By category (pooled over kept passes)\n\n")
+		b.WriteString("### Requests that need a processor vs none (pooled over kept passes)\n\n")
+		b.WriteString(renderProcessorSplit(*rep.ProcessorSplit))
+		b.WriteString("\n### By category (pooled over kept passes)\n\n")
 		b.WriteString(renderCategoryTable(*rep.Pooled))
 		b.WriteString("\n### By request\n\n")
 		b.WriteString(renderPerRequestTable(rep))
