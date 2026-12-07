@@ -358,6 +358,17 @@ func (p *ProcessorOrchestrator) Delete(ctx context.Context, id string) error {
 		return err
 	}
 
+	// The pipeline as it is now, under the lock: the rollback below restores
+	// its ProcessorIDs from this copy, and a write that committed while this
+	// call waited has changed them. A copy read before the lock (#3666: it used
+	// to be the live instance, which saw the change) would put a stale list
+	// back after a failed commit, dropping a processor the store holds.
+	// guard: orchestrator-recheck-processors-delete-pipeline tests=^TestProcessorOrchestrator_Delete_RollbackReReadsPipelineUnderLock$
+	pl, err = p.getProcessorsPipeline(ctx, proc.Parent)
+	if err != nil {
+		return err
+	}
+
 	// check if processor was provisioned by config
 	if proc.ProvisionedBy != processor.ProvisionTypeAPI {
 		// Invariant: errors.Is(err, ErrImmutableProvisionedByConfig) still holds —
@@ -391,8 +402,8 @@ func (p *ProcessorOrchestrator) Delete(ctx context.Context, id string) error {
 
 	switch proc.Parent.Type {
 	case processor.ParentTypePipeline:
-		// Captured before RemoveProcessor, which shifts the elements of this
-		// very slice in place.
+		// Captured before RemoveProcessor: the restore puts back what the
+		// list was, order included (pl is a snapshot read under the lock).
 		prevIDs := slices.Clone(pl.ProcessorIDs)
 		prevUpdatedAt := pl.UpdatedAt
 		_, err = p.pipelines.RemoveProcessor(ctx, pl.ID, proc.ID)
@@ -441,13 +452,13 @@ func (p *ProcessorOrchestrator) Delete(ctx context.Context, id string) error {
 func (p *ProcessorOrchestrator) getProcessorsPipeline(ctx context.Context, parent processor.Parent) (*pipeline.Instance, error) {
 	switch parent.Type {
 	case processor.ParentTypePipeline:
-		return p.pipelines.Get(ctx, parent.ID)
+		return getPipelineSnapshot(ctx, p.pipelines, parent.ID)
 	case processor.ParentTypeConnector:
 		conn, err := p.connectors.Get(ctx, parent.ID)
 		if err != nil {
 			return nil, err
 		}
-		return p.pipelines.Get(ctx, conn.PipelineID)
+		return getPipelineSnapshot(ctx, p.pipelines, conn.PipelineID)
 	default:
 		// Invariant: errors.Is(err, ErrInvalidProcessorParentType) still holds —
 		// sentinel wrapped, ConduitError adds the code.

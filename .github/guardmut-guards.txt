@@ -143,6 +143,11 @@ orchestrator-connectors-create-snapshot
 orchestrator-connectors-get-snapshot
 orchestrator-connectors-list-snapshot
 orchestrator-connectors-update-snapshot
+orchestrator-pipelines-create-snapshot
+orchestrator-pipelines-get-snapshot
+orchestrator-pipelines-list-snapshot
+orchestrator-pipelines-update-dlq-snapshot
+orchestrator-pipelines-update-snapshot
 orchestrator-processors-create-snapshot
 orchestrator-processors-get-snapshot
 orchestrator-processors-list-snapshot
@@ -152,6 +157,7 @@ orchestrator-recheck-connectors-delete
 orchestrator-recheck-pipelines-delete
 orchestrator-recheck-pipelines-update-dlq
 orchestrator-recheck-processors-create
+orchestrator-recheck-processors-delete-pipeline
 orchestrator-write-lock-connectors-create
 orchestrator-write-lock-connectors-delete
 orchestrator-write-lock-connectors-update
@@ -163,6 +169,8 @@ orchestrator-write-lock-processors-delete
 orchestrator-write-lock-processors-update
 orphan-origin-checked
 persister-no-ack-before-durable-commit
+pipeline-instance-snapshot-lock
+pipeline-instance-write-lock
 pipeline-nack-without-reason-fails-closed
 pipeline-restore-processor-ids-no-store-write-in-txn
 position-reset-refused
@@ -191,6 +199,7 @@ provisioning-deleteapi-mark-required
 provisioning-deleteapi-stop-and-wait
 provisioning-deleteapi-write-lock
 provisioning-export-connector-snapshot
+provisioning-export-pipeline-snapshot
 provisioning-export-processor-snapshot
 provisioning-importapi-mark-released-before-start
 provisioning-importapi-mark-required

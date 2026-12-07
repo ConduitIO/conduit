@@ -17,6 +17,7 @@ package pipeline
 import (
 	"context"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -81,7 +82,7 @@ func (s *Service) Init(ctx context.Context) error {
 	s.mu.Lock()
 	s.instances = instances
 	for _, instance := range instances {
-		s.instanceNames[instance.Config.Name] = true
+		s.instanceNames[instance.Snapshot().Config.Name] = true
 	}
 	s.mu.Unlock()
 
@@ -187,7 +188,7 @@ func (s *Service) Update(ctx context.Context, pipelineID string, cfg Config) (*I
 
 	// delete the old name from the names set
 	exists := s.nameTaken(cfg.Name)
-	if exists && pl.Config.Name != cfg.Name {
+	if exists && pl.Snapshot().Config.Name != cfg.Name {
 		// Invariant: errors.Is(err, ErrNameAlreadyExists) still holds — sentinel
 		// wrapped, ConduitError adds the code.
 		err := conduiterr.Wrap(CodePipelineNameAlreadyExists, "pipeline name already exists", ErrNameAlreadyExists)
@@ -196,9 +197,13 @@ func (s *Service) Update(ctx context.Context, pipelineID string, cfg Config) (*I
 	}
 
 	s.mu.Lock()
-	delete(s.instanceNames, pl.Config.Name) // delete the old name
-	pl.Config = cfg
-	pl.UpdatedAt = time.Now()
+	// Service.mu is held across mutate so the name set and the Config change
+	// together; dataMu is a leaf (instance_data.go).
+	pl.mutate(func() {
+		delete(s.instanceNames, pl.Config.Name) // delete the old name
+		pl.Config = cfg
+		pl.UpdatedAt = time.Now()
+	})
 	// update the name in the names set
 	s.instanceNames[cfg.Name] = true
 	s.mu.Unlock()
@@ -230,8 +235,11 @@ func (s *Service) UpdateDLQ(ctx context.Context, pipelineID string, cfg DLQ) (*I
 		return nil, cerrors.New("DLQ window nack threshold must be lower than window size")
 	}
 
-	pl.DLQ = cfg
-	pl.UpdatedAt = time.Now()
+	cfg.Settings = maps.Clone(cfg.Settings) // the caller's map is not shared with the instance
+	pl.mutate(func() {
+		pl.DLQ = cfg
+		pl.UpdatedAt = time.Now()
+	})
 	err = s.persist(ctx, pl)
 	if err != nil {
 		return nil, cerrors.Errorf("failed to save pipeline with ID %q: %w", pl.ID, err)
@@ -246,8 +254,10 @@ func (s *Service) AddConnector(ctx context.Context, pipelineID string, connector
 	if err != nil {
 		return nil, err
 	}
-	pl.ConnectorIDs = append(pl.ConnectorIDs, connectorID)
-	pl.UpdatedAt = time.Now()
+	pl.mutate(func() {
+		pl.ConnectorIDs = append(slices.Clone(pl.ConnectorIDs), connectorID)
+		pl.UpdatedAt = time.Now()
+	})
 	err = s.persist(ctx, pl)
 	if err != nil {
 		return nil, cerrors.Errorf("failed to save pipeline with ID %q: %w", pl.ID, err)
@@ -262,19 +272,19 @@ func (s *Service) RemoveConnector(ctx context.Context, pipelineID string, connec
 	if err != nil {
 		return nil, err
 	}
-	connectorIndex := -1
-	for index, id := range pl.ConnectorIDs {
-		if id == connectorID {
-			connectorIndex = index
-			break
+	found := false
+	pl.mutate(func() {
+		// Replace, never shift in place: a reader holding the old slice must
+		// keep seeing it (instance_data.go).
+		if i := slices.Index(pl.ConnectorIDs, connectorID); i != -1 {
+			found = true
+			pl.ConnectorIDs = slices.Delete(slices.Clone(pl.ConnectorIDs), i, i+1)
+			pl.UpdatedAt = time.Now()
 		}
-	}
-	if connectorIndex == -1 {
+	})
+	if !found {
 		return nil, cerrors.Errorf("%w (ID: %s)", ErrConnectorIDNotFound, connectorID)
 	}
-
-	pl.ConnectorIDs = pl.ConnectorIDs[:connectorIndex+copy(pl.ConnectorIDs[connectorIndex:], pl.ConnectorIDs[connectorIndex+1:])]
-	pl.UpdatedAt = time.Now()
 
 	err = s.persist(ctx, pl)
 	if err != nil {
@@ -313,8 +323,10 @@ func (s *Service) RestoreConnectorIDs(ctx context.Context, pipelineID string, id
 	if err != nil {
 		return err
 	}
-	pl.ConnectorIDs = slices.Clone(ids)
-	pl.UpdatedAt = updatedAt
+	pl.mutate(func() {
+		pl.ConnectorIDs = slices.Clone(ids)
+		pl.UpdatedAt = updatedAt
+	})
 
 	// Invariant 5: the store side of a rolled-back mutation is reverted by
 	// discarding the transaction, never by a second write through it.
@@ -334,8 +346,10 @@ func (s *Service) AddProcessor(ctx context.Context, pipelineID string, processor
 	if err != nil {
 		return nil, err
 	}
-	pl.ProcessorIDs = append(pl.ProcessorIDs, processorID)
-	pl.UpdatedAt = time.Now()
+	pl.mutate(func() {
+		pl.ProcessorIDs = append(slices.Clone(pl.ProcessorIDs), processorID)
+		pl.UpdatedAt = time.Now()
+	})
 	err = s.persist(ctx, pl)
 	if err != nil {
 		return nil, cerrors.Errorf("failed to save pipeline with ID %q: %w", pl.ID, err)
@@ -360,8 +374,10 @@ func (s *Service) RestoreProcessorIDs(ctx context.Context, pipelineID string, id
 	if err != nil {
 		return err
 	}
-	pl.ProcessorIDs = slices.Clone(ids)
-	pl.UpdatedAt = updatedAt
+	pl.mutate(func() {
+		pl.ProcessorIDs = slices.Clone(ids)
+		pl.UpdatedAt = updatedAt
+	})
 
 	// Invariant 5: the store side of a rolled-back mutation is reverted by
 	// discarding the transaction, never by a second write through it.
@@ -382,19 +398,17 @@ func (s *Service) RemoveProcessor(ctx context.Context, pipelineID string, proces
 	if err != nil {
 		return nil, err
 	}
-	processorIndex := -1
-	for index, id := range pl.ProcessorIDs {
-		if id == processorID {
-			processorIndex = index
-			break
+	found := false
+	pl.mutate(func() {
+		if i := slices.Index(pl.ProcessorIDs, processorID); i != -1 {
+			found = true
+			pl.ProcessorIDs = slices.Delete(slices.Clone(pl.ProcessorIDs), i, i+1)
+			pl.UpdatedAt = time.Now()
 		}
-	}
-	if processorIndex == -1 {
+	})
+	if !found {
 		return nil, cerrors.Errorf("%w (ID: %s)", ErrProcessorIDNotFound, processorID)
 	}
-
-	pl.ProcessorIDs = pl.ProcessorIDs[:processorIndex+copy(pl.ProcessorIDs[processorIndex:], pl.ProcessorIDs[processorIndex+1:])]
-	pl.UpdatedAt = time.Now()
 
 	err = s.persist(ctx, pl)
 	if err != nil {
@@ -417,7 +431,7 @@ func (s *Service) Delete(ctx context.Context, pipelineID string) error {
 
 	s.mu.Lock()
 	delete(s.instances, pl.ID)
-	delete(s.instanceNames, pl.Config.Name)
+	delete(s.instanceNames, pl.Snapshot().Config.Name)
 	s.mu.Unlock()
 
 	s.updateOldStatusMetrics(pl)
@@ -485,12 +499,12 @@ func (s *Service) UpdateStatus(ctx context.Context, id string, status Status, er
 	s.updateOldStatusMetrics(pipeline)
 	pipeline.SetStatus(status)
 
-	pipeline.Error = errMsg
+	pipeline.setError(errMsg)
 	s.updateNewStatusMetrics(pipeline)
 
 	err = s.store.Set(ctx, pipeline.ID, pipeline)
 	if err != nil {
-		measure.PipelineStatusPersistFailures.WithValues(pipeline.Config.Name).Inc()
+		measure.PipelineStatusPersistFailures.WithValues(pipeline.name()).Inc()
 		cerr := conduiterr.Wrap(CodeStatusPersistFailed, fmt.Sprintf("pipeline not updated: %v", err), err)
 		cerr.Suggestion = "check the database (/healthz, free disk); the stored status lags the live one until a later write lands"
 		return cerr
@@ -506,7 +520,7 @@ func (s *Service) updateOldStatusMetrics(pl *Instance) {
 func (s *Service) updateNewStatusMetrics(pl *Instance) {
 	status := strings.ToLower(pl.GetStatus().String())
 	measure.PipelinesGauge.WithValues(status).Inc()
-	measure.PipelineStatusGauge.WithValues(pl.Config.Name).Set(float64(pl.GetStatus()))
+	measure.PipelineStatusGauge.WithValues(pl.name()).Set(float64(pl.GetStatus()))
 }
 
 // configWriteTimeout bounds one attempt of a pipeline config write (create,
