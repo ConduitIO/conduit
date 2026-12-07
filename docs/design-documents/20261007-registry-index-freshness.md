@@ -1,5 +1,9 @@
 # Registry index freshness without an unattended root key
 
+Status: **Proposed for v0.24 (revised 2026-12-07).** The 2026-10-08 approval targeted v0.21. Nothing
+shipped in v0.21 or v0.22, and the original D2 could not work as written (see
+[Revision 2026-12-07](#revision-2026-12-07)).
+
 ## Summary
 
 The hosted registry index (`https://registry.conduitdata.io/index.json`) goes stale every 7 days
@@ -8,17 +12,18 @@ has caused three install outages since August. This doc decides how to keep the 
 ever using the root key unattended.
 
 **Recommendation:** leave `index.json` exactly as it is, always root-signed. Add a small, separate
-**liveness document** that a daily, ungated workflow signs **keylessly with Sigstore**, using the
-workflow's own GitHub OIDC identity. The document names the exact root-signed index payload by its
-digest. A v0.21+ client that finds the root timestamp older than `install.max-staleness` (7 days)
+**liveness document** that the existing daily `deploy.yml` signs **keylessly with Sigstore**, in its
+own small job, using the workflow's GitHub OIDC identity, and ships inside the Pages artifact. Nothing
+is committed to `main`. The document names the exact root-signed index payload by its digest. A
+v0.24+ client that finds the root timestamp older than `install.max-staleness` (7 days)
 accepts the index anyway if a liveness document for that exact payload was logged in Rekor within
 the last 7 days. A hard ceiling (`install.max-root-age`, default 30 days) caps how old the root
 signature itself may get.
 
 A liveness document cannot authorize content. It only vouches that an index the root key already
-signed is still current, and only up to the ceiling. Old clients (v0.18.0 through v0.20.x) never
-fetch the liveness document. They behave exactly as they do today, so this design neither helps nor
-breaks them.
+signed is still current, and only up to the ceiling. Released clients (v0.18.0 through v0.23.x)
+never fetch the liveness document. They behave exactly as they do today, so this design neither
+helps nor breaks them.
 
 Risk tier: **Tier 1** review depth (registry signing and trust). This PR is the design only; no
 code changes.
@@ -77,7 +82,7 @@ scheduled freshness job would park for approval every night.
 - **Nothing that is not root-signed can change what a client installs.** Liveness may extend how
   long a root-signed index counts as fresh, and nothing else.
 - **Trust anchors are fixed at build time** (OQ1/OQ2). No runtime-fetched key or identity updates.
-- **Old clients must not regress.** v0.18.0, v0.19.0 and v0.20.x are in users' hands with today's
+- **Old clients must not regress.** v0.18.0 through v0.23.x are in users' hands with today's
   `Verify`. Whatever is published must leave them exactly as well off as today.
 - **No serialized-state change.** `index.State` / `index-state.json` keeps its format, so there is
   nothing to migrate and nothing to roll back.
@@ -114,29 +119,48 @@ The registry publishes two new static files next to `index.json`:
 and verifies over. It covers the whole payload: content, `index.version` and `index.timestamp`. A
 liveness document therefore vouches for exactly one root-signed index and for nothing else.
 
-### D2. Who signs it: the workflow identity, not a key
+### D2. Who signs it: the deploy workflow's identity, not a key
 
-A new workflow in the registry repo, `index-liveness.yml`, runs daily on `schedule:` (plus
-`workflow_dispatch`) with `permissions: id-token: write, contents: write, actions: write`. It
-references **no Environment and no secret**. Its steps:
+The registry's existing `deploy.yml` signs the statement at deploy time and ships it in the Pages
+artifact. `deploy.yml` already runs daily (`cron: '17 6 * * *'`), on push to `main` and on
+dispatch. **Nothing is committed to `main`**, and no ruleset, Environment or key changes. This
+replaces the original D2, which had a new workflow commit the files to `main`. That cannot work:
+registry ruleset 25118147 requires pull requests on `main`, and its only bypass actor is the deploy
+key held in the gated `registry-signing` Environment (read from the rulesets API, 2026-12-06).
 
-1. Check out `main`. Run `index.Verify` (from the pinned Conduit module, the same pin
-   `cmd/index-sign` already uses) on `index/index.json` against copies of the production root
-   anchors. Refuse to vouch for an index that does not root-verify.
-2. Refuse to vouch if the root timestamp is already older than the ceiling. A liveness document for
-   it would be useless, and the alarm should be the thing that speaks.
-3. Write `liveness.json` and sign it with `cosign sign-blob --bundle` (keyless). Fulcio issues a
-   short-lived certificate whose SAN is the workflow identity
-   `https://github.com/ConduitIO/conduit-connector-registry/.github/workflows/index-liveness.yml@refs/heads/main`.
-4. Commit both files to `main` and dispatch `deploy.yml`, the same pattern `index-sign.yml` uses,
-   because pushes made with `GITHUB_TOKEN` don't trigger workflows.
+`deploy.yml` gains one job, `liveness`, that runs before `build`:
+
+1. Check out the same commit `build` will build (`github.sha`). Set up Go only. No Node, no `npm ci`,
+   and no third-party action beyond the pinned `actions/checkout` and `actions/setup-go` that
+   `index-sign.yml` already uses, plus a pinned cosign installer.
+2. Run a small verifier (`cmd/index-liveness` in the registry repo, built against the same Conduit
+   module pin `cmd/index-sign` uses). It runs `index.Verify` on `index/index.json` against copies of
+   the production root anchors and refuses to vouch for an index that does not root-verify.
+3. Refuse to vouch if the root timestamp is already older than the ceiling. A statement for it would
+   be useless, and the alarm should be the thing that speaks.
+4. Write `liveness.json` and sign it with keyless cosign, using the version and flags fixed under
+   [Premise checks before build](#premise-checks-before-build). Fulcio issues a short-lived
+   certificate whose SAN is the workflow identity
+   `https://github.com/ConduitIO/conduit-connector-registry/.github/workflows/deploy.yml@refs/heads/main`.
+5. Upload both files as a workflow artifact. `build` downloads them into `web/dist/` before
+   `upload-pages-artifact`, so they deploy atomically with the `index.json` they name.
+
+Permissions move from workflow level to job level. Today `deploy.yml` grants `id-token: write` to
+every job, including `build`, which runs `npm ci` and could mint an OIDC token, and therefore a
+liveness signature, from any compromised npm dependency. After this change the workflow default is
+`contents: read`. `id-token: write` is granted only to `liveness` (to sign) and `deploy` (which
+`actions/deploy-pages` requires). `build` and `smoke` get none.
+
+The smoke job byte-compares the live `/liveness.json` and `/liveness.json.sigstore.json` with the
+files this run produced, as it already does for `/index.json`.
 
 Conduit compiles in the pinned identity: issuer `https://token.actions.githubusercontent.com` and an
 anchored SAN pattern for that one workflow file on `refs/heads/main`, checked by
 `trust.ValidateIdentityPattern`. This is the same identity-pinning mechanism the client already uses
-for artifacts.
+for artifacts. A `workflow_dispatch` of `deploy.yml` from any other ref gets a different SAN and is
+refused by the anchored pattern.
 
-### D3. Client verification (v0.21+)
+### D3. Client verification (v0.24+)
 
 `TrustedVerifier.VerifyIndex` keeps its current order and adds one branch:
 
@@ -186,7 +210,7 @@ rootTimestamp, livenessLoggedAt}`.
 
 ### D5. What happens to the in-band `freshness` role
 
-Nothing in v0.21. The compiled-in freshness anchor and `Verify`'s freshness path stay, unused by the
+Nothing in v0.24. The compiled-in freshness anchor and `Verify`'s freshness path stay, unused by the
 published index, because removing them is a public behavior change with its own deprecation clock.
 Retiring them (announce, warn, remove, at least two minors) is a follow-up decision, not part of this
 design. `FRESHNESS_SIGNING_KEY` stays where it is, in the gated Environment, unused.
@@ -194,9 +218,10 @@ design. `FRESHNESS_SIGNING_KEY` stays where it is, in the gated Environment, unu
 ## Security analysis
 
 The question for any unattended signer: **what can someone who controls it do?** With keyless
-signing there is no key to steal. The equivalent capability is "can run `index-liveness.yml` on
-`refs/heads/main` of the registry repo", which means push access to `main` or a compromise of GitHub
-Actions or Fulcio. The analysis below assumes that attacker, and in the worst case one who _also_
+signing there is no key to steal. The equivalent capability is "can get an OIDC token for
+`deploy.yml` on `refs/heads/main` of the registry repo", which means merging a change to `main`, a
+compromise of a step inside a job that holds `id-token: write` (`liveness` or `deploy`), or a
+compromise of GitHub Actions or Fulcio. The analysis below assumes that attacker, and in the worst case one who _also_
 controls distribution (the CDN or the Pages deploy).
 
 **Cannot:**
@@ -211,9 +236,9 @@ controls distribution (the CDN or the Pages deploy).
 - **Extend freshness past the ceiling.** `max-root-age` is checked against the root-signed
   timestamp, which the liveness signer cannot change.
 - **Forge the liveness time.** T comes from Rekor's log, not from the document.
-- **Affect v0.18.0 through v0.20.x clients.** They never fetch the document.
+- **Affect v0.18.0 through v0.23.x clients.** They never fetch the document.
 - **Do it quietly.** Every keyless signature lands in the public Rekor log under the pinned
-  identity, so a monitor on that identity sees any signature made outside the daily schedule.
+  identity, so a monitor on that identity sees any signature made outside a `deploy.yml` run.
 
 **Can:**
 
@@ -231,11 +256,12 @@ controls distribution (the CDN or the Pages deploy).
   `registry.liveness_invalid` instead of `registry.index_stale`. Fresh root-signed indexes are
   unaffected, since liveness is never consulted for them.
 
-**Response to compromise:** disable `index-liveness.yml` and fix repo access. Clients fall back to
-the 7-day root bound within one `max-staleness` window, because no new statements get logged. Then
-root re-sign. The ceiling bounds the residual exposure even if nobody notices. No Conduit release is
-needed, because there is no key to rotate. Changing the pinned identity (for example, renaming the
-workflow file) does need a release, so the workflow path is frozen once v0.21 ships.
+**Response to compromise:** remove the `liveness` job (or disable `deploy.yml`) and fix repo access.
+Clients fall back to the 7-day root bound within one `max-staleness` window, because no new
+statements get logged. Then root re-sign. The ceiling bounds the residual exposure even if nobody
+notices. No Conduit release is needed, because there is no key to rotate. Changing the pinned
+identity (for example, renaming `deploy.yml`) does need a release, so the workflow path is frozen
+once v0.24 ships.
 
 This is TUF's timestamp role without the rest of TUF. A short-lived statement from a low-privilege
 signer vouches for a long-lived one from a high-privilege signer, and the long-lived one carries its
@@ -270,9 +296,9 @@ population that matters most, so it loses.
 
 ### (c) A longer default staleness window plus a reminder
 
-Raise `DefaultMaxStaleness` to around 30 days in v0.21 and keep the alarm. This is the cheapest
+Raise `DefaultMaxStaleness` to around 30 days in a new release and keep the alarm. This is the cheapest
 option and it cuts touches to monthly. **Why it lost:** it moves the anti-freeze bound from 7 to 30
-days for every v0.21+ client, against any attacker who controls distribution, with no compromise of
+days for every client on that release, against any attacker who controls distribution, with no compromise of
 our signing path needed. D1 keeps that bound at 7 days unless the liveness signer is compromised.
 D1 also lets us lengthen the ceiling later without touching the freeze bound. (c) can't. (c) still
 needs a release, so it isn't faster to land either.
@@ -299,51 +325,141 @@ removed for the root key.
 **Rejected for now:** it replaces the frozen R-1 trust model, adds a dependency, and forces every
 client through a migration. D1 is the one TUF property we actually need, added without breaking R-1.
 
+### (g) A separate `index-liveness.yml` that commits the files (the original D2)
+
+The 2026-10-08 version of D2. **Not achievable without a ruleset change:** registry `main` requires
+pull requests, and the only bypass actor is the deploy key in the gated `registry-signing`
+Environment. Giving the liveness job that key puts it behind the approval gate, the problem this
+design exists to remove. Adding a second, ungated bypass actor widens who can push to `main` without
+review. Publishing from an unprotected side branch works but adds a branch whose integrity nobody
+checks. Signing inside `deploy.yml` needs none of that, and it ties the statement to the exact bytes
+being deployed.
+
 ## Client compatibility
 
 | Client | Root ≤ 7 days old | Root 7–30 days old, valid liveness | Root > 30 days old | Liveness missing/broken |
 | --- | --- | --- | --- | --- |
 | ≤ v0.17.x | no registry install support | n/a | n/a | n/a |
 | v0.18.0, v0.19.0 (`Verify` with connectors-only freshness hash) | accepts | `registry.index_stale` (today's behavior) | `registry.index_stale` | unaffected (never fetched) |
-| v0.20.x (`Verify` with content-subtree hash; ships before this work) | accepts | `registry.index_stale` (today's behavior) | `registry.index_stale` | unaffected |
-| v0.21+ (this design) | accepts, no liveness fetch | accepts, `freshness.source: "liveness"` | `registry.index_root_too_old` | falls back to `registry.index_stale` at 7 days |
+| v0.20.x to v0.23.x (`Verify` with content-subtree hash; released before this work) | accepts | `registry.index_stale` (today's behavior) | `registry.index_stale` | unaffected |
+| v0.24+ (this design) | accepts, no liveness fetch | accepts, `freshness.source: "liveness"` | `registry.index_root_too_old` | falls back to `registry.index_stale` at 7 days |
+
+**What changes for whom:**
+
+- **Released clients never fetch liveness.** v0.18 through v0.23 accept and refuse exactly what they
+  do today. Nothing published under this design changes their behavior, so there is no breaking
+  change for them and nothing to migrate.
+- **New clients accept more, never less.** A v0.24+ client accepts a root-signed index that is 7 to
+  30 days old only when a fresh liveness statement (Rekor-logged within `max-staleness`) names that
+  exact payload. Every index it accepts today it still accepts, and with the same checks.
+- **Opt-out:** `install.max-root-age` equal to `install.max-staleness` turns liveness off and restores
+  today's strict 7-day bound.
+- **The trade-off:** if the liveness path is compromised (see Security analysis), the freeze bound
+  for v0.24+ clients widens from 7 days to `max-root-age`, 30 days by default. Without that
+  compromise it stays at 7 days. Content substitution is not possible in either case.
 
 Every version from v0.18 on honors `--install.max-staleness`. Checked in the v0.18.0 and v0.19.0
 sources, where `InstallFlags` embeds `conduit.Config` and passes `Install.MaxStaleness` to the
 verifier, and on `main` the flag is listed in `conduit connectors install --help`. That is the
 operator override for old clients.
 
-**The transition cost, stated plainly:** liveness removes the human only for v0.21+ clients. While
-v0.18 to v0.20 clients matter, the root still has to be re-signed every ≤ 7 days, and the 72h alarm
-stays as it is. Decided: this continues until v0.22.0 ships (see the decision section).
+### Weekly root re-sign until the oldest supported client reads liveness
+
+Liveness removes the human only for clients that read it. **The root is re-signed at least every 7
+days until the oldest supported Conduit minor reads liveness.** If liveness ships in v0.24, then
+under the deprecation policy (announce, warn, remove, at least two minor versions) v0.24 becomes the
+oldest supported minor with v0.26.0. The weekly cadence therefore holds until v0.26.0 ships. After
+that, the root cadence relaxes to the 30-day ceiling, and v0.23-and-older clients get
+`registry.index_stale` between day 7 and the next root re-sign. The fix for them is to upgrade. The
+v0.24 and v0.25 release notes announce this. If liveness slips to a later minor, the end of the
+weekly cadence moves with it, always two minors after the release that ships liveness.
+
+The cadence needs a check that fails, not only an issue that opens. The registry repo adds one
+scheduled, secret-free workflow:
+
+```yaml
+# .github/workflows/index-root-age.yml (ConduitIO/conduit-connector-registry)
+name: index-root-age
+on:
+  schedule:
+    - cron: '45 * * * *'   # hourly
+  workflow_dispatch: {}
+permissions:
+  contents: read
+concurrency:
+  group: index-root-age
+  cancel-in-progress: true
+jobs:
+  root-age:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Fail when the served root signature is more than 6 days old
+        env:
+          MAX_AGE_HOURS: '144'   # 6 days: one day of margin before the 7-day client refusal
+          INDEX_URL: https://registry.conduitdata.io/index.json
+        run: |
+          set -euo pipefail
+          # Fetch failures, a missing root entry or an unparsable timestamp fail the job too:
+          # a check that cannot read the index has not shown it is fresh.
+          curl --fail --silent --show-error --max-time 30 --retry 3 "$INDEX_URL" -o index.json
+          python3 - <<'PY'
+          import datetime as dt, json, os, sys
+          d = json.load(open("index.json"))
+          if not any(s.get("role") == "root" for s in d.get("signatures", [])):
+              sys.exit("served index has no root-role signature entry")
+          ts = dt.datetime.strptime(d["payload"]["index"]["timestamp"], "%Y-%m-%dT%H:%M:%SZ")
+          ts = ts.replace(tzinfo=dt.timezone.utc)
+          age = dt.datetime.now(dt.timezone.utc) - ts
+          limit = dt.timedelta(hours=int(os.environ["MAX_AGE_HOURS"]))
+          print(f"root timestamp {ts.isoformat()}, age {age}, limit {limit}")
+          if age > limit:
+              sys.exit(f"root signature is {age} old (> {limit}): dispatch index-sign.yml now")
+          if age < -dt.timedelta(minutes=5):
+              sys.exit("root timestamp is in the future")
+          PY
+```
+
+Notes on the check:
+
+- It reads the **served** index, the bytes clients get, not `index/index.json` on `main`. A re-sign
+  that committed but did not deploy still fails it.
+- It fails red, and GitHub mails the failure of a scheduled run to the person who last changed the
+  workflow's cron. That is a second channel next to `index-staleness-alarm.yml`'s issue and
+  `@`-mentions, which stay as they are.
+- Its own runs do not count as repository activity. Root re-sign commits (at least weekly)
+  keep the repo inside GitHub's 60-day inactivity window, which would otherwise disable it.
+- When the weekly cadence ends (v0.26.0), `MAX_AGE_HOURS` moves to the ceiling minus 7 days, and the
+  change is recorded in this doc's successor or the registry repo's README.
 
 ## Failure modes
 
 | # | Failure | Effect | Detection | Handling |
 | --- | --- | --- | --- | --- |
-| 1 | Liveness job stops running (workflow disabled, the 60-day inactivity rule, Actions outage) | v0.21+ clients fall back to the 7-day root bound | Alarm: liveness `T` older than 48h | Re-enable/dispatch. Daily liveness commits keep the repo active, so the 60-day auto-disable can't trigger while the job works. |
+| 1 | Liveness job stops running (`deploy.yml` disabled, the 60-day inactivity rule, Actions outage) | v0.24+ clients fall back to the 7-day root bound | Alarm: served liveness `T` older than 48h | Re-enable/dispatch `deploy.yml`. Liveness commits nothing, so it does not keep the repo active. Root re-sign commits do: weekly until v0.26.0, then at least every 30 days, both inside the 60-day window. |
+| 1a | Site build, a11y scan or Pages deploy fails while signing works | The fresh statement is never served. The previous one stays valid for up to 7 days. | `deploy.yml` red. Alarm at 48h. | Fix the site build. This couples liveness to the site build on purpose, so a statement is only ever served next to the index bytes it names. |
 | 2 | Sigstore (Fulcio/Rekor) down at sign time | That day's statement is missing. The previous one is still valid for up to 7 days. | Job fails red. Alarm fires at 48h. | Next run retries. Only a Sigstore outage over 5 days reaches users. |
 | 3 | CDN serves new `index.json` with old `liveness.json`, or the reverse | Digest mismatch. The statement is ignored. | Smoke check byte-compares both files. | Harmless: a just-re-signed index is fresh on its own. A stale index with a mismatched statement refuses as today. |
-| 4 | Root re-sign and liveness commit race on `main` | The push is rejected. | Job red. | Separate concurrency group, never the shared `index-sign` group: a parked, approval-gated sign would block liveness, and a pending liveness run could cancel a pending sign. On a push conflict, rebase once, re-verify which index is on `main`, re-sign or exit. |
+| 4 | Root re-sign lands while a `deploy.yml` run is in flight | That run signs and deploys the older index's statement. | Smoke check | No race on `main`: liveness commits nothing. `liveness` and `build` check out the same `github.sha`, so a statement always names the index it ships with. `deploy.yml`'s `pages-deploy` concurrency group queues the run the re-sign push triggers, which then deploys the new index with its own statement. |
 | 5 | Liveness job vouches for an index the CDN isn't serving | Statement useless, not harmful (digest binding) | Smoke check | Fix the deploy. This is today's "repo ahead of served" case. |
-| 6 | Root age passes the ceiling | v0.21+ get `registry.index_root_too_old` | Alarm: root age > ceiling − 7d → reminder issue | Root re-sign (human, gated), now roughly monthly instead of every 3 days. |
+| 6 | Root age passes the ceiling | v0.24+ get `registry.index_root_too_old` | Alarm: root age > ceiling − 7d → reminder issue | Root re-sign (human, gated), now roughly monthly instead of every 3 days. |
 | 7 | Client clock skew | Same exposure as today's staleness check. T comes from Rekor, but `now` is local. | — | Unchanged. The `T ≥ index.timestamp − 5m` check tolerates signer-side skew. |
 | 8 | Liveness document from a future schema version | Treated as absent → `registry.index_stale`, with an upgrade hint | — | Additive versioning. Never guess at an unknown shape (Invariant 6's spirit). |
 | 9 | Malformed or huge liveness document or bundle | Bounded fetch refuses. Duplicate keys refuse. `registry.liveness_invalid`. | Fuzz targets on the parser (implementation requirement) | Fail closed. |
 | 10 | Mirror or custom `--index-url` with no liveness files | Clients behave as today | — | By design. Mirrors can copy both files. |
-| 11 | Pinned identity changes (workflow renamed or moved) | Every v0.21+ client rejects new statements until upgraded | CI test pinning the identity string against the registry workflow path | Freeze the workflow path. A change follows OQ2-style overlap: compile in both identities for the retention window. |
+| 11 | Pinned identity changes (`deploy.yml` renamed or moved) | Every v0.24+ client rejects new statements until upgraded | CI test pinning the identity string against the registry workflow path | Freeze the workflow path. A change follows OQ2-style overlap: compile in both identities for the retention window. |
 | 12 | Crash between fetch and `SaveState` | Nothing persisted, same as today | — | Unchanged. `SaveState` is atomic (Invariant 5) and runs only after acceptance. |
 
 ## Upgrade and rollback
 
 - **Order of rollout:** the registry side ships first. Publishing `liveness.json` is invisible to
-  v0.18 to v0.20 clients, which never request it. The site build ignores it. The smoke check gains a
-  byte-compare. Then Conduit v0.21 ships the client branch.
+  v0.18 to v0.23 clients, which never request it. The site build ignores it. The smoke check gains a
+  byte-compare. Then Conduit v0.24 ships the client branch.
 - **Client upgrade:** no state migration. `index-state.json` is unchanged in format and meaning.
-- **Client downgrade (v0.21 → v0.20):** the client loses liveness and gets today's 7-day behavior.
+- **Client downgrade (v0.24 → v0.23):** the client loses liveness and gets today's 7-day behavior.
   The state file stays readable.
-- **Server rollback:** stop publishing liveness (disable the workflow, or delete the two files).
-  v0.21+ clients get today's behavior within one `max-staleness` window. No client breaks.
+- **Server rollback:** stop publishing liveness (remove the `liveness` job from `deploy.yml`).
+  v0.24+ clients get today's behavior within one `max-staleness` window. No client breaks.
 - **Opt-out for operators:** `install.max-root-age` equal to `install.max-staleness`.
 
 ## Observability and runbook
@@ -356,8 +472,9 @@ stays as it is. Decided: this continues until v0.22.0 ships (see the decision se
   - **Anomaly (actionable):** the served liveness statement's T is older than 48h, or its digest
     doesn't match the served index.
   - **Reminder (periodic, roughly monthly):** root age is past `max-root-age − 7d`.
-  - **Old-client cliff:** keep the current 72h root-age alarm until v0.22.0 ships, when the weekly
-    root cadence ends (see the decision section).
+  - **Old-client cliff:** keep the current 72h root-age alarm, and add the failing
+    `index-root-age.yml` check at 6 days, until v0.26.0 ships and the weekly root cadence ends (see
+    [Weekly root re-sign](#weekly-root-re-sign-until-the-oldest-supported-client-reads-liveness)).
 - **Optional follow-up:** a Rekor search on the pinned identity that flags any entry outside the
   scheduled window.
 - **Runbook:** `docs/operations/registry-index-freshness.md` (added in this PR) covers today's
@@ -366,7 +483,8 @@ stays as it is. Decided: this continues until v0.22.0 ships (see the decision se
 
 ## Immediate stopgap for the 2026-10-14T05:30:44Z expiry
 
-None of this needs the root key unattended.
+Kept for the record. Items 1, 2 and 4 happened in October. The current stopgap is the weekly root
+re-sign plus the `index-root-age.yml` check above. None of this needs the root key unattended.
 
 1. **Root re-sign no later than 2026-10-12T05:30Z**, which leaves 48h of margin. Dispatch
    `index-sign.yml` (role `root`), approve at `registry-signing`, then confirm the served
@@ -387,25 +505,96 @@ None of this needs the root key unattended.
 4. **User workaround (documented in the runbook):** `--install.max-staleness=336h` lets an
    operator knowingly accept an index up to 14 days old during an outage.
 
-## Implementation plan (after sign-off)
+## Premise checks before build
 
-1. **`ConduitIO/conduit`**, Tier 1:
-   - `pkg/registry/index/liveness.go`: parse, digest and bind checks, with fuzz targets on the
-     parser.
-   - A liveness verifier in `pkg/registry` that reuses `trust`'s bundle verification and returns the
-     Rekor-observed time.
-   - The `VerifyIndex` branch, the two new codes, `install.max-root-age`, and the `--json` fields.
-   - Tests: unit tests for every check in D3 (wrong digest, wrong version, wrong identity,
-     PR-ref identity, T too old, T before index timestamp, root past ceiling, oversized document,
-     duplicate keys, schema too new) and an e2e test against a virtual Sigstore.
-   - Docs: the runbook entries, `llms.txt`, and the changelog.
-2. **`ConduitIO/conduit-connector-registry`:**
-   - `index-liveness.yml` (no Environment, no secret).
-   - The alarm rework, copying both files into the site's `dist/`, and smoke-check coverage.
-   - A CI test that the workflow path matches the identity pinned in Conduit.
-3. **Later:** decide on retiring the in-band freshness role (D5).
+These are claims about external systems. Per CLAUDE.md they are run against a real server and the
+results are cited here before implementation starts.
+
+| # | Premise | Status | How to verify |
+| --- | --- | --- | --- |
+| P1 | Registry `main` accepts pushes only through PRs or the gated deploy key, so liveness cannot be committed | **Verified 2026-12-06** | `gh api repos/ConduitIO/conduit-connector-registry/rulesets/25118147`: rules `deletion, non_fast_forward, pull_request, required_status_checks`, one bypass actor `DeployKey` (`always`) |
+| P2 | `github-pages` Environment has a branch policy and no required reviewers, so `deploy.yml` never parks for approval | **Verified 2026-12-06** | `gh api repos/ConduitIO/conduit-connector-registry/environments`: `github-pages rules=branch_policy`; `registry-signing rules=required_reviewers,branch_policy` |
+| P3 | The embedded Sigstore trusted root (`pkg/registry/trust/trustroot/sigstore-trusted-root.json`) lists only the Rekor v1 log (`https://rekor.sigstore.dev`) | **Verified 2026-12-06** (read from the file on `main`) | `jq '.tlogs[].baseUrl' pkg/registry/trust/trustroot/sigstore-trusted-root.json` |
+| P4 | A pinned cosign version and flags, run keylessly in GitHub Actions, produce a protobuf Sigstore bundle with a **Rekor v1 tlog entry carrying a non-zero `integratedTime`**, and that bundle verifies against the embedded trusted root with the pinned identity | **UNVERIFIED** | See below |
+| P5 | sigstore-go (the version in `go.mod`) reports that integrated time in `VerificationResult.VerifiedTimestamps` when the verifier is built with `WithTransparencyLog(1), WithObserverTimestamps(1)`, as `newSigstoreVerifier` does | **UNVERIFIED** | Unit test in the implementation PR against the P4 bundle, committed as test data |
+
+P4 matters because cosign v3 can default to Rekor v2 through a signing config. A Rekor v2 entry has
+no integrated time, and the embedded root has no Rekor v2 key. Such a bundle would fail
+verification, or verify with no usable T. Run this in a throwaway workflow on a branch of the
+registry repo, with `permissions: id-token: write` (the SAN will name that branch, which is fine
+for this check):
+
+```bash
+# cosign v2.6.x: protobuf bundle, Rekor v1, keyless via the Actions OIDC token.
+cosign version
+echo '{"type":"conduit-registry-liveness","version":1}' > liveness.json
+cosign sign-blob --yes --new-bundle-format \
+  --bundle liveness.json.sigstore.json liveness.json
+
+# The tlog entry must be Rekor v1 with a non-zero integrated time.
+jq '.verificationMaterial.tlogEntries[0] | {logIndex, integratedTime, kindVersion}' \
+  liveness.json.sigstore.json
+
+# It must verify against Conduit's embedded trusted root, not cosign's TUF copy.
+curl -fsSLo trusted-root.json \
+  https://raw.githubusercontent.com/ConduitIO/conduit/main/pkg/registry/trust/trustroot/sigstore-trusted-root.json
+cosign verify-blob --new-bundle-format --bundle liveness.json.sigstore.json \
+  --trusted-root trusted-root.json \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp '^https://github\.com/ConduitIO/conduit-connector-registry/\.github/workflows/[^@]+@refs/heads/.+$' \
+  liveness.json
+```
+
+Pass: `integratedTime` is a Unix time within a minute of the run, and `verify-blob` prints
+`Verified OK`. Record the cosign version, the command output and the run URL in this table, and pin
+that cosign version in `deploy.yml`. If it fails with cosign v2.6.x, the alternatives are, in order:
+cosign v3 with an explicit Rekor v1 signing config; adding the Rekor v2 log and a timestamp
+authority to the embedded root, which is a trust-root change and needs its own review. Implementation
+does not start while P4 is UNVERIFIED.
+
+## Implementation plan and estimate
+
+Target: **v0.24.** Registry side first, then the client.
+
+| Repo | Change | Tier | Estimate |
+| --- | --- | --- | --- |
+| `conduit-connector-registry` | P4 premise run, results recorded here | — | 0.25d |
+| `conduit-connector-registry` | `cmd/index-liveness` verifier/writer, tests | per its CODEOWNERS | 0.5d |
+| `conduit-connector-registry` | `deploy.yml`: `liveness` job, job-level permissions, artifact into `dist/`, smoke byte-compare | per its CODEOWNERS | 0.5d |
+| `conduit-connector-registry` | `index-root-age.yml` (6-day failing check), alarm rework (liveness `T` > 48h, root age > ceiling − 7d), CI test pinning `deploy.yml`'s path to the identity in Conduit | per its CODEOWNERS | 0.5d |
+| `conduit` | `pkg/registry/index/liveness.go`: parse, `CheckNoDuplicateKeys`, type/version, digest and version binding; fuzz target | Tier 1 | 0.5d |
+| `conduit` | `trust`: verify a blob with the pinned identity and return the Rekor-observed time; the compiled-in identity, checked by `ValidateIdentityPattern` | Tier 1 | 0.5d |
+| `conduit` | `TrustedVerifier.VerifyIndex` branch, a liveness fetcher (bounded, same directory as `--index-url`), `registry.liveness_invalid`, `registry.index_root_too_old`, `install.max-root-age`, wiring in `connectors install`, `processor-plugins install`, `connectors audit`, `connectors bundle`, and `index.freshness` in `--json` | Tier 1 | 1.5d |
+| `conduit` | Tests: every D3 check (wrong digest, wrong version, wrong identity, PR-ref identity, T too old, T before index timestamp, root past ceiling, oversized document, duplicate keys, schema too new); expiry and rollover (root re-sign mid-window, liveness for the previous index ignored); a stale index with absent, unreachable or invalid liveness refused fail-closed; e2e on `VirtualSigstore` | Tier 1 | 1.0d |
+| `conduit` | Docs: runbook entries, `llms.txt`/`llms-full.txt`, `conduit.io` docs, changelog | Tier 1 (same PR) | 0.5d |
+| | **Total, before review rounds** | | **~5.75d** |
+
+Tier 1 review with fresh-context sessions has taken two to three rounds on comparable registry trust
+changes, so plan on roughly 7 to 8 working days end to end. That is why this is not in v0.23.
+
+**Later:** decide on retiring the in-band freshness role (D5).
+
+## Revision 2026-12-07
+
+Approved by DeVaris on 2026-12-07 ("2921 go"), as a revision of the design, not as a build. The
+2026-10-08 decision targeted v0.21, and nothing was built. A 2026-12-06 scope check found:
+
+- **The original D2 could not work.** It committed the liveness files to registry `main` from an
+  ungated workflow, but `main` accepts only PRs and the gated deploy key (P1). D2 now signs inside
+  `deploy.yml` and ships in the Pages artifact. No commit, and no ruleset, Environment or key change.
+- **The Sigstore bundle shape was assumed, not checked.** The embedded root knows only Rekor v1
+  (P3). The cosign version and flags must be fixed by a real run before build (P4, UNVERIFIED).
+- **The weekly cadence end had passed.** "Until v0.22.0" assumed v0.21 clients read liveness. They
+  do not. The cadence now holds until the oldest supported minor reads liveness: v0.26.0 if liveness
+  ships in v0.24. A failing check at 6 days (`index-root-age.yml`) backs it.
+- **Estimate:** about 5.75 days of work before review rounds, so v0.24, not v0.23.
+
+Unchanged: D1, D3 to D5, the 30-day `max-root-age` default, no future-dated root timestamps.
 
 ## Decision (DeVaris, 2026-10-08)
+
+The cadence item below is superseded by [Revision 2026-12-07](#revision-2026-12-07); the target
+release is now v0.24.
 
 - **Approved:** the keyless `liveness.json` design as recommended (D1–D5), including the ungated,
   secret-free scheduled liveness workflow. The client change targets **v0.21**.
