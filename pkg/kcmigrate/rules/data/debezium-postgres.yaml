@@ -49,7 +49,7 @@ keys:
     diff: identity
   - key: database.password
     status: translated
-    reason: Becomes part of the source connection string, as a variable.
+    reason: Becomes part of the source connection string, which is then one variable the operator writes whole (see the connection-variable note).
     emit: {kind: pg-url, part: password}
     secret: true
     diff: secret
@@ -83,7 +83,7 @@ keys:
     diff: identity
   - key: database.sslpassword
     status: translated
-    reason: Becomes the sslpassword part of the source connection string, as a variable.
+    reason: Becomes the sslpassword part of the source connection string, which is then one variable the operator writes whole (see the connection-variable note).
     emit: {kind: pg-url, part: sslpassword}
     secret: true
     diff: secret

@@ -32,6 +32,10 @@ Avro and logging (see its audit note).
 > measured 537,136 ops/s ceiling. It supersedes the withdrawn rows and it is not
 > parity: file 0.63, Kafka 0.40, Postgres 0.81, S3 1.02. Read it before quoting
 > any saturation number from this document.
+>
+> **Those four capacity ratios are themselves superseded (2026-12-03)** by that
+> document's "Pass O" section, measured with Postgres on EBS: they came from a
+> run with Postgres on tmpfs and the disk capped at 125 MiB/s.
 
 ## Verdict
 
@@ -45,8 +49,9 @@ misread.** 20,000 ops/s is 4% of the loader's measured ceiling and well below
 either system's capacity, so matching ratios here mean "neither system is the
 limiter at 20k", not "the two systems are equally fast". The capacities were
 measured on 2026-11-28 and they differ:
-[`results-arch-v2-capacity.md`](results-arch-v2-capacity.md) finds file 0.63,
-Kafka 0.40, Postgres 0.81 and S3 1.02 against Debezium.
+[`results-arch-v2-capacity.md`](results-arch-v2-capacity.md) found file 0.63,
+Kafka 0.40, Postgres 0.81 and S3 1.02 against Debezium on 2026-11-28
+(superseded by its "Pass O" section, 2026-12-03).
 
 20k hides headroom, so a labelled saturation phase at 40,000 ops/s found one
 gap: the **Postgres destination saturates at 14.8k net rows/s against 19.1k for

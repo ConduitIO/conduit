@@ -1,0 +1,34 @@
+git 67bc9d64a0213d05b4f351c17eaff49593629692 v0.23.0-nightly.20261128-21-g67bc9d64
+benchi benchi v0.4.1
+docker 29.10.1 arch=x86_64
+arms loader-ceiling conduit conduit-aa connect conduit-pg conduit-pg-aa connect-pg conduit-s3 conduit-s3-aa connect-s3 conduit-kafka conduit-kafka-aa connect-kafka
+rounds 3
+loader_rate 12000
+loader_writers 8 (1 = the historical single-connection loader; the ceiling is per-writer-count, so a loader-ceiling run qualifies only runs made with the same value)
+pg_dest_url_extra <none: shipped default exec mode>
+label latency-default-batch
+git_dirty_files_outside_benchi 0
+harness_dirty_files 0
+harness_matches_conduit_ref unchecked (run.sh invoked directly, not through run-aws.sh)
+conduit_engine v2 (args: --preview.pipeline-arch-v2)
+conduit_log_args <none: shipped info/text logging>
+conduit_avro logrepl.withAvroSchema=default (default = not set = shipped)
+conduit_go_env <none: GOGC and GOMEMLIMIT are not set in the Conduit containers, the shipped default>
+snapshot_mode never (a WORKLOAD choice, not a default)
+conduit_connectors github.com/conduitio/conduit-connector-file@v0.13.0 github.com/conduitio/conduit-connector-kafka@v0.18.0 github.com/conduitio/conduit-connector-postgres@v0.22.0 github.com/conduitio/conduit-connector-s3@v0.13.0 github.com/conduitio/conduit-connector-sdk@v0.18.1 
+kernel 7.0.0-1018-aws cpus=32 mem_kb=64765896
+instance_type c6i.8xlarge
+image postgres:17 postgres@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+image apache/kafka:4.0.0 apache/kafka@sha256:3f7b939115cd4872e9cee9369d80bd69712fde55f9902f46d793f64848dedc75
+image quay.io/debezium/connect:3.2 quay.io/debezium/connect@sha256:bb7a4e3e44afe245fbb5b84b2acb3d8f29cceb9d6ab97d84d32311c7b167126c
+image alpine:3.20 alpine@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
+postgres_server postgres (PostgreSQL) 17.12 (Debian 17.12-1.pgdg13+1)
+kafka_connect_runtime connect-runtime-4.0.0.jar
+debezium_postgres_connector debezium-connector-postgres-3.2.4.Final.jar
+debezium_image_tag quay.io/debezium/connect:3.2 (the tag is the DEBEZIUM version, 3.2; the Kafka Connect runtime is the connect-runtime jar above)
+jdbc_sink kafka-connect-jdbc-10.9.6 ; s3_sink confluentinc-kafka-connect-s3-12.1.11 (tools/connect.Dockerfile)
+tables 1
+conduit_batch_size default
+conduit_batch_delay n/a (CONDUIT_BATCH_SIZE=default: the harness emits no sdk.batch.*, so this value was never applied)
+destination_batching harness-unset (each destination falls back to its own connector spec default; read the arm's connector version above and that connector.yaml to know what it was)
+loader_slot_timeout 600s

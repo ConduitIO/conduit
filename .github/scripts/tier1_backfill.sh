@@ -23,7 +23,7 @@
 # the job as loudly as an undecided PR.
 #
 # Usage: tier1_backfill.sh [PR_NUMBER]    (no argument: every open PR)
-# Env:   GH_TOKEN, REPO, SIGNERS; RUNNER_TEMP, GITHUB_STEP_SUMMARY when run by
+# Env:   GH_TOKEN, REPO, SIGNERS, REVIEWERS (optional); RUNNER_TEMP, GITHUB_STEP_SUMMARY when run by
 #        Actions.
 set -uo pipefail
 

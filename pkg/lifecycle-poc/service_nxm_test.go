@@ -231,7 +231,8 @@ func unorderedAsserterDestination(
 	persister *connector.Persister,
 	records []opencdc.Record,
 ) (*connector.Instance, *pmock.Dispenser) {
-	destinationPlugin := pmock.NewConfigurableDestinationPlugin(ctrl,
+	destinationPlugin := pmock.NewConfigurableDestinationPlugin(
+		ctrl,
 		pmock.DestinationPluginWithConfigure(),
 		pmock.DestinationPluginWithOpen(),
 		pmock.DestinationPluginWithRun(),
@@ -276,7 +277,6 @@ func TestServiceLifecycle_NxM_StartMovesRecordsStopsCleanly(t *testing.T) {
 
 	dlqA, dlqADispenser := asserterDestination(ctrl, persister, nil, false)
 	pl.DLQ.Plugin = dlqA.Plugin
-	dlqB, dlqBDispenser := asserterDestination(ctrl, persister, nil, false)
 	connSvc := &multiDLQConnectorService{
 		testConnectorService: testConnectorService{
 			sourceA.ID: sourceA,
@@ -284,7 +284,7 @@ func TestServiceLifecycle_NxM_StartMovesRecordsStopsCleanly(t *testing.T) {
 			dest1.ID:   dest1,
 			dest2.ID:   dest2,
 		},
-		dlqs: []*connector.Instance{dlqA, dlqB},
+		dlqs: []*connector.Instance{dlqA},
 	}
 
 	pl, err = ps.AddConnector(ctx, pl.ID, sourceA.ID)
@@ -307,7 +307,6 @@ func TestServiceLifecycle_NxM_StartMovesRecordsStopsCleanly(t *testing.T) {
 			dest1.Plugin:   dest1Dispenser,
 			dest2.Plugin:   dest2Dispenser,
 			dlqA.Plugin:    dlqADispenser,
-			dlqB.Plugin:    dlqBDispenser,
 		},
 		ps,
 		false,
@@ -354,7 +353,8 @@ func TestServiceLifecycle_NxM_FatalErrorOneDestination_DegradesWholePipeline(t *
 	// pipeline got before the fatal error, not a fixed expectation (mirrors
 	// TestServiceLifecycle_NSource_PartialGracefulStop_Escalates's identical
 	// sourceA pattern).
-	sourceAPlugin := pmock.NewConfigurableSourcePlugin(ctrl,
+	sourceAPlugin := pmock.NewConfigurableSourcePlugin(
+		ctrl,
 		pmock.SourcePluginWithConfigure(),
 		pmock.SourcePluginWithOpen(),
 		pmock.SourcePluginWithRun(),
@@ -372,7 +372,8 @@ func TestServiceLifecycle_NxM_FatalErrorOneDestination_DegradesWholePipeline(t *
 	release := make(chan struct{})
 	close(release) // fail immediately, no need to hold the batch in flight first
 
-	dest1Plugin := pmock.NewConfigurableDestinationPlugin(ctrl,
+	dest1Plugin := pmock.NewConfigurableDestinationPlugin(
+		ctrl,
 		pmock.DestinationPluginWithConfigure(),
 		pmock.DestinationPluginWithOpen(),
 		pmock.DestinationPluginWithRun(),
@@ -390,7 +391,6 @@ func TestServiceLifecycle_NxM_FatalErrorOneDestination_DegradesWholePipeline(t *
 
 	dlqA, dlqADispenser := asserterDestination(ctrl, persister, nil, false)
 	pl.DLQ.Plugin = dlqA.Plugin
-	dlqB, dlqBDispenser := asserterDestination(ctrl, persister, nil, false)
 	connSvc := &multiDLQConnectorService{
 		testConnectorService: testConnectorService{
 			sourceA.ID: sourceA,
@@ -398,7 +398,7 @@ func TestServiceLifecycle_NxM_FatalErrorOneDestination_DegradesWholePipeline(t *
 			dest1.ID:   dest1,
 			dest2.ID:   dest2,
 		},
-		dlqs: []*connector.Instance{dlqA, dlqB},
+		dlqs: []*connector.Instance{dlqA},
 	}
 
 	pl, err = ps.AddConnector(ctx, pl.ID, sourceA.ID)
@@ -421,7 +421,6 @@ func TestServiceLifecycle_NxM_FatalErrorOneDestination_DegradesWholePipeline(t *
 			dest1.Plugin:   dest1Dispenser,
 			dest2.Plugin:   dest2Dispenser,
 			dlqA.Plugin:    dlqADispenser,
-			dlqB.Plugin:    dlqBDispenser,
 		},
 		ps,
 		false,
@@ -475,7 +474,6 @@ func TestServiceLifecycle_NxM_TransientErrorOneSource_RecoversAllSourcesAndDesti
 
 	dlqA, dlqADispenser := dlqDispenserTimes(ctrl, persister, 2)
 	pl.DLQ.Plugin = dlqA.Plugin
-	dlqB, dlqBDispenser := dlqDispenserTimes(ctrl, persister, 2)
 	connSvc := &multiDLQConnectorService{
 		testConnectorService: testConnectorService{
 			sourceA.ID: sourceA,
@@ -483,7 +481,7 @@ func TestServiceLifecycle_NxM_TransientErrorOneSource_RecoversAllSourcesAndDesti
 			dest1.ID:   dest1,
 			dest2.ID:   dest2,
 		},
-		dlqs: []*connector.Instance{dlqA, dlqB},
+		dlqs: []*connector.Instance{dlqA},
 	}
 
 	pl, err = ps.AddConnector(ctx, pl.ID, sourceA.ID)
@@ -507,7 +505,6 @@ func TestServiceLifecycle_NxM_TransientErrorOneSource_RecoversAllSourcesAndDesti
 			dest1.Plugin:   dest1Dispenser,
 			dest2.Plugin:   dest2Dispenser,
 			dlqA.Plugin:    dlqADispenser,
-			dlqB.Plugin:    dlqBDispenser,
 		},
 		rec,
 		false,
@@ -589,7 +586,8 @@ func TestServiceLifecycle_NxM_OneSourceExhausts_OtherStreams_BothDestinationsWri
 
 	// Source A: exhausts its fixed record set with io.EOF - nobody calls
 	// Stop. See Worker.doTaskAttempt's io.EOF branch.
-	sourceAPlugin := pmock.NewConfigurableSourcePlugin(ctrl,
+	sourceAPlugin := pmock.NewConfigurableSourcePlugin(
+		ctrl,
 		pmock.SourcePluginWithConfigure(),
 		pmock.SourcePluginWithOpen(),
 		pmock.SourcePluginWithRun(),
@@ -611,7 +609,6 @@ func TestServiceLifecycle_NxM_OneSourceExhausts_OtherStreams_BothDestinationsWri
 
 	dlqA, dlqADispenser := asserterDestination(ctrl, persister, nil, false)
 	pl.DLQ.Plugin = dlqA.Plugin
-	dlqB, dlqBDispenser := asserterDestination(ctrl, persister, nil, false)
 	connSvc := &multiDLQConnectorService{
 		testConnectorService: testConnectorService{
 			sourceA.ID: sourceA,
@@ -619,7 +616,7 @@ func TestServiceLifecycle_NxM_OneSourceExhausts_OtherStreams_BothDestinationsWri
 			dest1.ID:   dest1,
 			dest2.ID:   dest2,
 		},
-		dlqs: []*connector.Instance{dlqA, dlqB},
+		dlqs: []*connector.Instance{dlqA},
 	}
 
 	pl, err = ps.AddConnector(ctx, pl.ID, sourceA.ID)
@@ -642,7 +639,6 @@ func TestServiceLifecycle_NxM_OneSourceExhausts_OtherStreams_BothDestinationsWri
 			dest1.Plugin:   dest1Dispenser,
 			dest2.Plugin:   dest2Dispenser,
 			dlqA.Plugin:    dlqADispenser,
-			dlqB.Plugin:    dlqBDispenser,
 		},
 		ps,
 		false,
@@ -687,7 +683,8 @@ func TestServiceLifecycle_NxM_PartialGracefulStop_Escalates(t *testing.T) {
 
 	ctrl := gomock.NewController(t)
 
-	sourceAPlugin := pmock.NewConfigurableSourcePlugin(ctrl,
+	sourceAPlugin := pmock.NewConfigurableSourcePlugin(
+		ctrl,
 		pmock.SourcePluginWithConfigure(),
 		pmock.SourcePluginWithOpen(),
 		pmock.SourcePluginWithRun(),
@@ -712,7 +709,8 @@ func TestServiceLifecycle_NxM_PartialGracefulStop_Escalates(t *testing.T) {
 	var releaseOnce sync.Once
 	releaseFn := func() { releaseOnce.Do(func() { close(release) }) }
 	defer releaseFn()
-	dest1Plugin := pmock.NewConfigurableDestinationPlugin(ctrl,
+	dest1Plugin := pmock.NewConfigurableDestinationPlugin(
+		ctrl,
 		pmock.DestinationPluginWithConfigure(),
 		pmock.DestinationPluginWithOpen(),
 		pmock.DestinationPluginWithRun(),
@@ -730,7 +728,6 @@ func TestServiceLifecycle_NxM_PartialGracefulStop_Escalates(t *testing.T) {
 
 	dlqA, dlqADispenser := asserterDestination(ctrl, persister, nil, false)
 	pl.DLQ.Plugin = dlqA.Plugin
-	dlqB, dlqBDispenser := asserterDestination(ctrl, persister, nil, false)
 	connSvc := &multiDLQConnectorService{
 		testConnectorService: testConnectorService{
 			sourceA.ID: sourceA,
@@ -738,7 +735,7 @@ func TestServiceLifecycle_NxM_PartialGracefulStop_Escalates(t *testing.T) {
 			dest1.ID:   dest1,
 			dest2.ID:   dest2,
 		},
-		dlqs: []*connector.Instance{dlqA, dlqB},
+		dlqs: []*connector.Instance{dlqA},
 	}
 
 	pl, err = ps.AddConnector(ctx, pl.ID, sourceA.ID)
@@ -761,7 +758,6 @@ func TestServiceLifecycle_NxM_PartialGracefulStop_Escalates(t *testing.T) {
 			dest1.Plugin:   dest1Dispenser,
 			dest2.Plugin:   dest2Dispenser,
 			dlqA.Plugin:    dlqADispenser,
-			dlqB.Plugin:    dlqBDispenser,
 		},
 		ps,
 		false,

@@ -28,10 +28,13 @@ import (
 
 	"github.com/conduitio/conduit-commons/opencdc"
 	"github.com/conduitio/conduit-commons/rollback"
+	"github.com/conduitio/conduit/pkg/connector"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/foundation/metrics"
+	"github.com/conduitio/conduit/pkg/lifecycle/recoverytrack"
+	"github.com/conduitio/conduit/pkg/pipeline"
 	"github.com/conduitio/conduit/pkg/plugin"
 	"github.com/sourcegraph/conc/pool"
 )
@@ -84,6 +87,10 @@ type Worker struct {
 	Source    Source
 	FirstTask *TaskNode
 	DLQ       *DLQ
+	// Progress records the positions this worker acks end-to-end, for the
+	// recovery tracker (#2997). Optional: nil records nothing. Set before the
+	// worker runs.
+	Progress *recoverytrack.Source
 
 	// lastReadAt is the UnixNano timestamp of the most recent source read,
 	// used as the fallback readAt in updateTimer. It is atomic because the
@@ -267,10 +274,23 @@ func (w *Worker) Open(ctx context.Context) (err error) {
 // current batch from being processed. If a batch is currently being processed,
 // the method will block and trigger the stop after the batch is processed.
 func (w *Worker) Stop(ctx context.Context) error {
+	// Invariant 7 / #3446: release acks parked on the source's ack backlog
+	// BEFORE taking the processing lock. The first task holds that lock across
+	// its inline Ack, so a parked Ack (plugin not taking acks) would otherwise
+	// hold Stop on the lock until its deadline and Teardown would never run.
+	// Released acks still persist before the plugin learns of them
+	// (Invariant 1). If the lock cannot be taken this stop never commits, so
+	// the bound is re-armed rather than left off while the pipeline runs.
+	rearm := func() {}
+	// guard: worker-stop-releases-ack-waiters tests=^TestWorker_StopWithParkedInlineAck$
+	if r, ok := w.Source.(AckWaitReleaser); ok {
+		rearm = r.ReleaseAckWaiters()
+	}
 	// The lock is locked every time a batch is being processed. We lock it
 	// to be sure no batch is currently being processed.
 	release, err := w.acquireProcessingLock(ctx)
 	if err != nil {
+		rearm()
 		return err
 	}
 	defer release()
@@ -1270,6 +1290,20 @@ func (w *Worker) Ack(ctx context.Context, batch *Batch) error {
 	}
 
 	err := w.Source.Ack(ctx, originalBatch.positions)
+	if isAckWaitCanceled(err) {
+		// The source is stopping and this call was never admitted: nothing
+		// was persisted, the records replay or a later cumulative ack covers
+		// them. Not a pipeline failure, and not acked, so skip the DLQ window
+		// and the latency metrics (#3446, #1659).
+		return nil
+	}
+	if err == nil {
+		// Invariant 1: this is an end-to-end ack, issued only after every
+		// destination acked the batch. It is what the recovery tracker counts
+		// as progress (#2997).
+		// guard: recovery-progress-ack-v2-ack tests=^TestRecoveryBound_V2_ProgressAckResets$ pkgs=./pkg/lifecycle-poc
+		w.Progress.ObserveAck(originalBatch.positions)
+	}
 	if err != nil && !isClosedSourceStream(err) {
 		return cerrors.Errorf("failed to ack %d records in source: %w", len(originalBatch.positions), err)
 	}
@@ -1309,6 +1343,13 @@ func validateAckPositions(positions []opencdc.Position) error {
 func (w *Worker) Nack(ctx context.Context, batch *Batch, taskID string) error {
 	originalBatch := batch.originalBatch()
 	n, err := w.DLQ.Nack(ctx, originalBatch, taskID)
+	if err != nil && n < len(originalBatch.positions) {
+		// Name the source and the first refused record's position on the nack
+		// error, so the recovery arm can count the failed run against this
+		// source (#2997).
+		// guard: recovery-nack-origin-v2 tests=^TestRecoveryBound_V2_ pkgs=./pkg/lifecycle-poc
+		pipeline.AttributeNack(err, w.Progress.ID(), originalBatch.positions[n])
+	}
 	if n > 0 {
 		// Successfully nacked n records, let's ack them, as they reached
 		// the end of the pipeline (in this case the DLQ).
@@ -1354,12 +1395,24 @@ func (w *Worker) Nack(ctx context.Context, batch *Batch, taskID string) error {
 		}
 
 		ackErr := w.Source.Ack(ctx, originalBatch.positions[:n])
-		if ackErr != nil && !isClosedSourceStream(ackErr) {
-			return cerrors.Errorf("task %s failed to ack %d records in source: %w", taskID, n, ackErr)
+		// A cancelled backlog wait (#3446) is handled as in Worker.Ack: the
+		// source is stopping and this ack was never admitted, so nothing was
+		// persisted and the records are not acked (no latency metric). It is
+		// not a failure on its own; the DLQ result below is still reported.
+		if ackErr == nil {
+			// Records the DLQ took are a progress ack: they were durably
+			// handled and the pipeline moved past them (#2997).
+			// guard: recovery-progress-ack-v2-dlq tests=^TestRecoveryBound_V2_DLQTakenIsProgress$
+			w.Progress.ObserveAck(originalBatch.positions[:n])
 		}
-		// io.EOF suppressed, same as Ack (#1659).
+		if !isAckWaitCanceled(ackErr) {
+			if ackErr != nil && !isClosedSourceStream(ackErr) {
+				return cerrors.Errorf("task %s failed to ack %d records in source: %w", taskID, n, ackErr)
+			}
+			// io.EOF suppressed, same as Ack (#1659).
 
-		w.updateTimer(batch.records[:n])
+			w.updateTimer(batch.records[:n])
+		}
 	}
 
 	if err != nil {
@@ -1374,6 +1427,13 @@ func (w *Worker) Nack(ctx context.Context, batch *Batch, taskID string) error {
 // derived error must not mask the source's real failure. See #1659.
 func isClosedSourceStream(err error) bool {
 	return cerrors.Is(err, io.EOF)
+}
+
+// isAckWaitCanceled reports whether a source Ack ended because its context
+// ended while it waited on the source's ack backlog (#3446).
+func isAckWaitCanceled(err error) bool {
+	var waitErr *connector.AckWaitCanceledError
+	return cerrors.As(err, &waitErr)
 }
 
 // updateTimer reports each record's end-to-end latency on the pipeline timer.

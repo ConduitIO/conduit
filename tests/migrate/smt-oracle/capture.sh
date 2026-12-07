@@ -29,7 +29,7 @@ set -euo pipefail
 KAFKA_IMAGE=${KAFKA_IMAGE:-apache/kafka@sha256:9516fb7634bad307d17c33b589fde9023003b0cb761374f500002b980a3149b9} # 4.2.0
 JDK_IMAGE=${JDK_IMAGE:-eclipse-temurin@sha256:ebfbb18d11ff163ee83b21258acf12248af48d22a0fdfdc68fa1a1516c05976a} # 21-jdk
 DEBEZIUM_IMAGE=${DEBEZIUM_IMAGE:-quay.io/debezium/connect@sha256:b9b983eda59570c526ddffa86ff73e56c53180d2676158ba5a5184cfd1b59a79} # 3.7.0.Final
-POSTGRES_IMAGE=${POSTGRES_IMAGE:-quay.io/debezium/postgres@sha256:16f982a4ae010d1795db1974a0c995292869755ec2902586512a274d8d9971bd} # 16
+POSTGRES_IMAGE=${POSTGRES_IMAGE:-postgres@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37} # 16.16-bookworm
 
 here=$(cd "$(dirname "$0")" && pwd)
 root=${1:-$here}
@@ -190,7 +190,7 @@ pipelines:
   - id: oracle
     status: running
     connectors:
-      # Default settings, Avro schemas attached: what users run. Connector v0.21 handles NULLs,
+      # Default settings, Avro schemas attached: what users run. Connector v0.21 and later handle NULLs,
       # jsonb and TOAST here (an unchanged TOASTed column fails closed, so the workload only
       # makes such an update on a table with REPLICA IDENTITY FULL or on the table below).
       - id: pg
@@ -314,7 +314,7 @@ cat >"$work/out/provenance.json" <<JSON
 {
   "kafka": {"version": "4.2.0", "image": "${KAFKA_IMAGE##*@}"},
   "debezium": {"version": "3.7.0.Final", "image": "${DEBEZIUM_IMAGE##*@}"},
-  "postgres": {"version": "16", "image": "${POSTGRES_IMAGE##*@}"},
+  "postgres": {"version": "16.16", "image": "${POSTGRES_IMAGE##*@}"},
   "jdk": {"version": "21", "image": "${JDK_IMAGE##*@}"},
   "conduit": {"postgresConnector": "$postgres_connector", "fileConnector": "$file_connector"},
   "timezone": "Asia/Kolkata"

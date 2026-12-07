@@ -23,8 +23,10 @@ import (
 	"github.com/conduitio/conduit-commons/opencdc"
 	"github.com/conduitio/conduit/pkg/connector"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/foundation/metrics"
+	"github.com/conduitio/conduit/pkg/plugin"
 )
 
 // DestinationNode wraps a Destination connector and implements the Sub node interface
@@ -117,6 +119,20 @@ func (n *DestinationNode) Run(ctx context.Context) (err error) {
 
 		writeTime := time.Now()
 		err = n.Destination.Write(msg.Ctx, []opencdc.Record{msg.Record})
+		// guard: classic-destination-integer-refusal-nacked tests=^TestDestinationNode_IntegerRefusal_
+		if ce, ok := conduiterr.Get(err); ok && ce.Code == plugin.CodeIntegerNotRepresentable {
+			// Invariant 3/6 (#3668): the plugin's protocol cannot carry this
+			// record's integer exactly, a refusal that depends on this record
+			// only. Nack it, so the DLQ policy decides: a DLQ that accepts takes
+			// the record and the pipeline goes on; the default DLQ, or one over
+			// its threshold, returns an error that stops the pipeline with the
+			// record unacked (it replays). The reason is the coded error without
+			// the fatal wrapper, so the DLQ metadata carries the message only.
+			if nerr := msg.Nack(ce, n.ID()); nerr != nil {
+				return nerr
+			}
+			continue
+		}
 		if err != nil {
 			// An error in Write is a fatal error, we probably won't be able to
 			// process any further messages because there is a problem in the

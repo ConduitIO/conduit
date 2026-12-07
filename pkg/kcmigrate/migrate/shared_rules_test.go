@@ -26,6 +26,7 @@ import (
 	"github.com/conduitio/conduit/pkg/kcmigrate"
 	"github.com/conduitio/conduit/pkg/kcmigrate/rules"
 	"github.com/conduitio/conduit/pkg/kcmigrate/schema"
+	"github.com/conduitio/conduit/pkg/kcmigrate/smt/smttest"
 	"github.com/conduitio/conduit/pkg/provisioning/config"
 	provyaml "github.com/conduitio/conduit/pkg/provisioning/config/yaml"
 	"github.com/matryer/is"
@@ -112,7 +113,12 @@ func TestSharedRules(t *testing.T) {
 				content = strings.Replace(content, "key.converter=org.apache.kafka.connect.converters.ByteArrayConverter\n", "", 1)
 			}
 			content += tt.key + "=" + tt.val + "\n"
-			res, err := Run(context.Background(), sharedEngine(t), withValidator(Request{Inputs: []kcmigrate.Input{in("c.properties", content)}, ConduitVersion: "v"}))
+			// The fixture class is not a verified one, which would refuse every
+			// SMT (kc.smt_class_unverified); this test is about the structural
+			// rules, so the fixture registry marks the class supported.
+			res, err := Run(context.Background(), sharedEngine(t), withValidator(Request{
+				Inputs: []kcmigrate.Input{in("c.properties", content)}, ConduitVersion: "v", Translators: smttest.Registry(),
+			}))
 			is.NoErr(err)
 			e := entryFor(res.Report.Connectors[0], tt.key)
 			is.Equal(e.Status, tt.status)

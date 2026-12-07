@@ -19,6 +19,7 @@ package processor
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/conduitio/conduit-commons/database"
@@ -35,12 +36,38 @@ type PluginService interface {
 	NewProcessor(ctx context.Context, pluginName string, id string, egressPolicy egress.Policy) (sdk.Processor, error)
 }
 
+// standaloneResolver is implemented by a PluginService that can say, without
+// creating a processor, whether a plugin name resolves to a standalone plugin.
+type standaloneResolver interface {
+	IsStandalone(name string) (standalone, ok bool)
+}
+
+// IsStandalonePlugin reports whether a processor plugin name resolves to a
+// standalone plugin, and whether it resolved at all. ok is false when the
+// registry cannot say (a PluginService that does not implement the lookup), so
+// a caller that needs the answer must treat that as unknown.
+func (s *Service) IsStandalonePlugin(name string) (standalone, ok bool) {
+	if r, can := s.registry.(standaloneResolver); can {
+		return r.IsStandalone(name)
+	}
+	return false, false
+}
+
 type Service struct {
 	logger log.CtxLogger
 
-	registry  PluginService
+	registry PluginService
+	store    *Store
+
+	// mu guards the instances map itself, and nothing else: not the
+	// instances in it (each belongs to one pipeline, whose writers the
+	// orchestrator serializes), not the store, not the plugin registry. It is
+	// a leaf lock: no code holds it while calling the store, a plugin, an
+	// Instance method or the logger, so it cannot take part in a lock-order
+	// cycle with the orchestrator's per-pipeline lock, the lifecycle service
+	// or provisioning (#3642).
+	mu        sync.RWMutex
 	instances map[string]*Instance
-	store     *Store
 
 	// egressCeiling is the operator-set engine-level ceiling that clamps every
 	// processor's per-pipeline egress opt-in (the intersection). Its zero value
@@ -103,6 +130,26 @@ func (s *Service) resolveEgressPolicy(i *Instance) (egress.Policy, error) {
 	return effective, nil
 }
 
+// discard tears down a processor that was built and is being dropped before it
+// was handed to a pipeline. Nothing owns a plugin between NewProcessor and a
+// successful Open, and a standalone (WASM) processor holds a guest goroutine
+// parked in its command loop until it is torn down, so dropping it leaks that
+// goroutine for the life of the process (#2998). Best effort and bounded: the
+// build error the caller is about to return is the one that matters.
+func (s *Service) discard(ctx context.Context, id string, p sdk.Processor) {
+	// ctx may already be done (that is often why the build failed); the guest
+	// still has to be stopped.
+	tctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), discardTimeout)
+	defer cancel()
+	if err := p.Teardown(tctx); err != nil {
+		s.logger.Warn(ctx).Err(err).Str(log.ProcessorIDField, id).Msg("could not tear down a processor that was built but not used")
+	}
+}
+
+// discardTimeout bounds discard. A standalone processor's own Teardown is
+// bounded well inside this.
+const discardTimeout = 30 * time.Second
+
 // Init fetches instances from the store.
 func (s *Service) Init(ctx context.Context) error {
 	s.logger.Debug(ctx).Msg("initializing processors")
@@ -111,13 +158,15 @@ func (s *Service) Init(ctx context.Context) error {
 		return cerrors.Errorf("could not retrieve processor instances from store: %w", err)
 	}
 
-	s.instances = instances
-	s.logger.Info(ctx).Int("count", len(s.instances)).Msg("processors initialized")
-
+	// The instances are set up before the map is published, so nobody sees a
+	// half-initialized one and the loop never iterates a map others write.
 	for _, i := range instances {
 		i.init(s.logger)
 		measure.ProcessorsGauge.WithValues(i.Plugin).Inc()
 	}
+
+	s.replaceAll(instances)
+	s.logger.Info(ctx).Int("count", len(instances)).Msg("processors initialized")
 
 	return nil
 }
@@ -128,7 +177,13 @@ func (s *Service) Check(ctx context.Context) error {
 
 // List returns all processors in the Service.
 func (s *Service) List(_ context.Context) map[string]*Instance {
-	// make a copy of the map
+	// Return a copy of the map: the caller may keep it while the service
+	// changes. The *Instance values are shared on purpose, they are the
+	// processors themselves.
+	unlock := func() {} //nolint:ineffassign,staticcheck,wastedassign // the guard below is removable; the mutant keeps this no-op
+	// guard: processor-map-lock-list tests=^TestService_MapHelpers_TakeLock$
+	unlock = s.rlock()
+	defer unlock()
 	tmp := make(map[string]*Instance, len(s.instances))
 	for k, v := range s.instances {
 		tmp[k] = v
@@ -136,9 +191,74 @@ func (s *Service) List(_ context.Context) map[string]*Instance {
 	return tmp
 }
 
+// lock and rlock take mu and return the matching unlock. The helpers below
+// take the unlock as a value, so the guard marker can sit on a plain
+// assignment: the guard mutation gate removes it, the lock is then never
+// taken, and the race detector (not an unbalanced Unlock, which would be a
+// fatal error rather than a test failure) is what fails the test.
+func (s *Service) lock() func() {
+	s.mu.Lock()
+	return s.mu.Unlock
+}
+
+func (s *Service) rlock() func() {
+	s.mu.RLock()
+	return s.mu.RUnlock
+}
+
+// lookup, put, remove, replaceAll and registerIfAbsent are the only code that
+// touches s.instances after construction. Each takes mu for the map access
+// alone and releases it before returning (see Service.mu).
+
+func (s *Service) lookup(id string) (*Instance, bool) {
+	unlock := func() {} //nolint:ineffassign,staticcheck,wastedassign // the guard below is removable; the mutant keeps this no-op
+	// guard: processor-map-lock-read tests=^TestService_MapHelpers_TakeLock$
+	unlock = s.rlock()
+	defer unlock()
+	ins, ok := s.instances[id]
+	return ins, ok
+}
+
+func (s *Service) put(id string, i *Instance) {
+	unlock := func() {} //nolint:ineffassign,staticcheck,wastedassign // the guard below is removable; the mutant keeps this no-op
+	// guard: processor-map-lock-write tests=^TestService_MapHelpers_TakeLock$
+	unlock = s.lock()
+	defer unlock()
+	s.instances[id] = i
+}
+
+func (s *Service) remove(id string) {
+	unlock := func() {} //nolint:ineffassign,staticcheck,wastedassign // the guard below is removable; the mutant keeps this no-op
+	// guard: processor-map-lock-delete tests=^TestService_MapHelpers_TakeLock$
+	unlock = s.lock()
+	defer unlock()
+	delete(s.instances, id)
+}
+
+func (s *Service) replaceAll(m map[string]*Instance) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.instances = m
+}
+
+// registerIfAbsent registers i under its ID unless an instance already is,
+// in one critical section so two concurrent Restores cannot both pass the
+// check. It returns the instance that was registered before, if any.
+func (s *Service) registerIfAbsent(i *Instance) (existing *Instance, found bool) {
+	unlock := func() {} //nolint:ineffassign,staticcheck,wastedassign // the guard below is removable; the mutant keeps this no-op
+	// guard: processor-map-lock-register tests=^TestService_MapHelpers_TakeLock$
+	unlock = s.lock()
+	defer unlock()
+	if existing, found = s.instances[i.ID]; found {
+		return existing, true
+	}
+	s.instances[i.ID] = i
+	return nil, false
+}
+
 // Get will return a single processor or an error.
 func (s *Service) Get(_ context.Context, id string) (*Instance, error) {
-	ins, ok := s.instances[id]
+	ins, ok := s.lookup(id)
 	if !ok {
 		// Invariant: errors.Is(err, ErrInstanceNotFound) still holds — the sentinel
 		// is wrapped, and the ConduitError adds the machine-actionable code.
@@ -160,8 +280,13 @@ func (s *Service) MakeRunnableProcessor(ctx context.Context, i *Instance) (*Runn
 	// subsequent build failure we release the reservation so the instance is not
 	// left wrongly marked running.
 	if !i.running.CompareAndSwap(false, true) {
-		return nil, ErrProcessorRunning
+		return nil, i.errRunning("start")
 	}
+	// Reservation taken: this is a new run. Bumping the generation voids any
+	// abandon mark of an earlier run, including one that arrives late (a
+	// Teardown that returned just as the engine's timer fired), so it cannot make
+	// refusals of this healthy run say "restart Conduit". See Instance.runGen.
+	i.runGen.Add(1)
 
 	egressPolicy, err := s.resolveEgressPolicy(i)
 	if err != nil {
@@ -175,6 +300,7 @@ func (s *Service) MakeRunnableProcessor(ctx context.Context, i *Instance) (*Runn
 	}
 	cond, err := newProcessorCondition(i.Condition)
 	if err != nil {
+		s.discard(ctx, i.ID, p)
 		i.running.Store(false)
 		return nil, cerrors.Errorf("invalid condition: %w", err)
 	}
@@ -206,6 +332,7 @@ func (s *Service) MakeRunnableProcessorForReconfigure(ctx context.Context, i *In
 	}
 	cond, err := newProcessorCondition(i.Condition)
 	if err != nil {
+		s.discard(ctx, i.ID, p)
 		return nil, cerrors.Errorf("invalid condition: %w", err)
 	}
 	rp := newRunnableProcessor(p, cond, i)
@@ -260,7 +387,7 @@ func (s *Service) Create(
 		return nil, err
 	}
 
-	s.instances[instance.ID] = instance
+	s.put(instance.ID, instance)
 	measure.ProcessorsGauge.WithValues(plugin).Inc()
 
 	return instance, nil
@@ -279,7 +406,7 @@ func (s *Service) Update(ctx context.Context, id string, plugin string, cfg Conf
 	// exception is provisioning's live in-place reconfigure, which uses
 	// UpdateWhileRunning and immediately swaps the node to match.
 	if instance.running.Load() {
-		return nil, cerrors.Errorf("could not update processor instance (ID: %s): %w", id, ErrProcessorRunning)
+		return nil, cerrors.Errorf("could not update processor instance (ID: %s): %w", id, instance.errRunning("update"))
 	}
 
 	return s.updateConfig(ctx, instance, plugin, cfg)
@@ -310,12 +437,15 @@ func (s *Service) updateConfig(ctx context.Context, instance *Instance, plugin s
 			"this may lead to unexpected behavior and configuration issues.", instance.Plugin, plugin)
 	}
 
-	instance.Plugin = plugin
-	instance.Config = cfg
-	instance.UpdatedAt = time.Now()
+	now := time.Now()
+	instance.mutate(func() {
+		instance.Plugin = plugin
+		instance.Config = cfg
+		instance.UpdatedAt = now
+	})
 
-	// persist instance
-	if err := s.store.Set(ctx, instance.ID, instance); err != nil {
+	// persist instance: the store encodes a snapshot, not the shared instance
+	if err := s.store.Set(ctx, instance.ID, instance.Snapshot()); err != nil {
 		return nil, err
 	}
 
@@ -331,14 +461,14 @@ func (s *Service) Delete(ctx context.Context, id string) error {
 	}
 
 	if instance.running.Load() {
-		return cerrors.Errorf("could not delete processor instance (ID: %s): %w", id, ErrProcessorRunning)
+		return cerrors.Errorf("could not delete processor instance (ID: %s): %w", id, instance.errRunning("delete"))
 	}
 
 	err = s.store.Delete(ctx, id)
 	if err != nil {
 		return cerrors.Errorf("could not delete processor instance from store: %w", err)
 	}
-	delete(s.instances, id)
+	s.remove(id)
 	instance.Close()
 	measure.ProcessorsGauge.WithValues(instance.Plugin).Dec()
 
@@ -364,16 +494,15 @@ func (s *Service) Restore(ctx context.Context, instance *Instance) error {
 	if instance == nil {
 		return cerrors.New("can't restore a nil processor instance")
 	}
+	// Invariant 2: memory gets back the instance itself, never a fresh one.
+	current, found := s.registerIfAbsent(instance)
 	// guard: processor-restore-no-overwrite tests=^TestService_Restore_RefusesToReplace$
-	if current, ok := s.instances[instance.ID]; ok {
+	if found {
 		if current == instance {
 			return nil
 		}
 		return cerrors.Errorf("can't restore processor %v: a different instance with that ID exists", instance.ID)
 	}
-
-	// Invariant 2: memory gets back the instance itself, never a fresh one.
-	s.instances[instance.ID] = instance
 	measure.ProcessorsGauge.WithValues(instance.Plugin).Inc()
 
 	// Invariant 5: the store side of a rolled-back mutation is reverted by
@@ -382,8 +511,71 @@ func (s *Service) Restore(ctx context.Context, instance *Instance) error {
 	if database.TransactionFromContext(ctx) != nil {
 		return nil
 	}
-	if err := s.store.Set(ctx, instance.ID, instance); err != nil {
+	if err := s.store.Set(ctx, instance.ID, instance.Snapshot()); err != nil {
 		return cerrors.Errorf("could not restore processor instance %v in store: %w", instance.ID, err)
+	}
+	return nil
+}
+
+// RestoreConfig puts a processor's plugin, config and update time back to what
+// they were before a failed Update (#3643). It is the rollback counterpart of
+// Update: Update changes the instance in memory and then writes it, so a
+// rollback that called Update again wrote to the store a second time, through
+// a transaction that Commit had already discarded.
+//
+// It deliberately skips Update's running-instance guard: a rollback restores
+// what the update changed, whatever state the instance is in now.
+//
+// Like Restore, it writes to the store only when ctx carries no transaction;
+// see Restore for why.
+func (s *Service) RestoreConfig(ctx context.Context, id string, plugin string, cfg Config, updatedAt time.Time) error {
+	instance, err := s.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	instance.mutate(func() {
+		instance.Plugin = plugin
+		instance.Config = cfg
+		instance.UpdatedAt = updatedAt
+	})
+
+	// Invariant 5: the store side of a rolled-back mutation is reverted by
+	// discarding the transaction, never by a second write through it.
+	// guard: processor-restore-config-no-store-write-in-txn tests=^TestService_RestoreConfig_InTransactionDoesNotWrite$
+	if database.TransactionFromContext(ctx) != nil {
+		return nil
+	}
+	if err := s.store.Set(ctx, id, instance.Snapshot()); err != nil {
+		return cerrors.Errorf("could not restore processor instance %v in store: %w", id, err)
+	}
+	return nil
+}
+
+// Forget takes a processor that Create just registered back out of the
+// service, for a caller that rolls back a failed operation after Create
+// succeeded (#3643). It is Delete without the running check and without the
+// store write inside a transaction: the caller discards the transaction,
+// which drops the record Create staged, and a delete issued through a
+// discarded transaction fails and would make rollback.R.MustExecute panic.
+// Without a transaction in ctx the record is deleted from the store.
+//
+// It returns an error, and changes nothing, if the processor is not registered.
+func (s *Service) Forget(ctx context.Context, id string) error {
+	instance, err := s.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	s.remove(id) // through the lock: #3642
+	instance.Close()
+	measure.ProcessorsGauge.WithValues(instance.Plugin).Dec()
+
+	// Invariant 5: see RestoreConfig.
+	// guard: processor-forget-no-store-write-in-txn tests=^TestService_Forget_InTransactionDoesNotWrite$
+	if database.TransactionFromContext(ctx) != nil {
+		return nil
+	}
+	if err := s.store.Delete(ctx, id); err != nil {
+		return cerrors.Errorf("could not delete processor instance %v from store: %w", id, err)
 	}
 	return nil
 }

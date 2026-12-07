@@ -17,6 +17,7 @@ package smt_test
 import (
 	"bytes"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"text/template"
@@ -62,7 +63,7 @@ func decisions(t *testing.T, kvs ...string) []rules.Decision {
 
 var sourceEnv = smt.Env{
 	Scope: rules.ScopeSource, Source: "builtin:postgres", Destination: "builtin:kafka",
-	ProcessorPath: "/pipelines/0/connectors/0/processors",
+	ProcessorPath: "/pipelines/0/connectors/0/processors", Supported: true,
 }
 
 func apply(t *testing.T, reg *smt.Registry, env smt.Env, kvs ...string) (smt.Outcome, []rules.Decision) {
@@ -117,13 +118,38 @@ func TestBuiltinData(t *testing.T) {
 	is.True(len(d.Capabilities()) > 0)
 }
 
-// TestBuiltin_ClaimsNoSMT: no SMT is translated before its translator ships
-// with oracle goldens (design, "Tests"); B3 is the framework only.
-func TestBuiltin_ClaimsNoSMT(t *testing.T) {
+// TestBuiltin_ClaimsOnlyOracleCheckedSMTs: a class gets a translator only
+// together with its oracle diff (design, "Tests"). The list is the contract
+// tests/migrate/smt-oracle/replay/translators_test.go checks the diffs
+// against: adding a class here without a case there fails that test.
+func TestBuiltin_ClaimsOnlyOracleCheckedSMTs(t *testing.T) {
 	is := is.New(t)
 	reg := smt.Builtin()
-	is.Equal(len(reg.Transforms), 0)
-	is.Equal(len(reg.Predicates), 0)
+	var transforms, predicates []string
+	for c := range reg.Transforms {
+		transforms = append(transforms, c)
+	}
+	for c := range reg.Predicates {
+		predicates = append(predicates, c)
+	}
+	slices.Sort(transforms)
+	slices.Sort(predicates)
+	is.Equal(transforms, []string{
+		"io.debezium.transforms.ExtractNewRecordState",
+		"org.apache.kafka.connect.transforms.ExtractField",
+		"org.apache.kafka.connect.transforms.Filter",
+		"org.apache.kafka.connect.transforms.HoistField",
+		"org.apache.kafka.connect.transforms.InsertField",
+		"org.apache.kafka.connect.transforms.RegexRouter",
+		"org.apache.kafka.connect.transforms.ReplaceField",
+		"org.apache.kafka.connect.transforms.ValueToKey",
+	})
+	is.Equal(predicates, []string{
+		"org.apache.kafka.connect.transforms.predicates.HasHeaderKey",
+		"org.apache.kafka.connect.transforms.predicates.RecordIsTombstone",
+		"org.apache.kafka.connect.transforms.predicates.TopicNameMatches",
+	})
+	is.True(!reg.AssumeSupported) // production keeps the default deny of Env.Supported
 }
 
 func TestApply_EmptyLists(t *testing.T) {
@@ -284,8 +310,7 @@ func TestApply_RefusalsFromData(t *testing.T) {
 		class, code, mention string
 	}{
 		{"io.debezium.transforms.partitions.PartitionRouting", "kc.target_capability_missing", "partitions by key only"},
-		{"org.apache.kafka.connect.transforms.Filter", "kc.smt_unsupported", "until a migrate release translates it"},
-		{"org.apache.kafka.connect.transforms.ExtractField$Key", "kc.smt_unsupported", "until a migrate release translates it"},
+		{"org.apache.kafka.connect.transforms.Flatten$Value", "kc.smt_unsupported", "schema default in place of a NULL"},
 		{"org.apache.kafka.connect.transforms.Cast$Value", "kc.smt_unsupported", "v0.23"},
 		{"org.apache.kafka.connect.transforms.DropHeaders", "kc.smt_unsupported", "v0.23"},
 		{"com.example.CustomTransform", "kc.smt_unsupported", "processor SDK"},
@@ -597,8 +622,9 @@ func TestApply_SchemaExcludePerCondition(t *testing.T) {
 // release whose translators may miss the cut (design decision 21).
 func TestRefusalTexts_NameNoUnshippedRelease(t *testing.T) {
 	for _, class := range []string{
-		"org.apache.kafka.connect.transforms.Filter", "org.apache.kafka.connect.transforms.InsertField$Value",
+		"org.apache.kafka.connect.transforms.ReplaceField$Value", "org.apache.kafka.connect.transforms.InsertField$Value",
 		"org.apache.kafka.connect.transforms.predicates.TopicNameMatches", "io.debezium.transforms.ExtractNewRecordState",
+		"org.apache.kafka.connect.transforms.Filter", "org.apache.kafka.connect.transforms.RegexRouter",
 	} {
 		_, ds := apply(t, smt.Builtin(), sourceEnv, "transforms", "t", "transforms.t.type", class)
 		if e := entry(ds, "transforms.t.type"); strings.Contains(e.Reason+e.Fix, "v0.22") {

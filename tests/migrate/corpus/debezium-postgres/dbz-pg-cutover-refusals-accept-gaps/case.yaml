@@ -1,0 +1,29 @@
+schemaVersion: 1
+id: dbz-pg-cutover-refusals-accept-gaps
+family: debezium-postgres
+description: >-
+  The connector of dbz-pg-cutover-refusals run with --accept-gaps and with the refusal codes
+  named by --accept-gap-code. Neither accepts a cutover refusal: it names a setting under which
+  the cutover, or going back to Debezium, can skip changes, not a gap in the translation, so
+  the run exits 2 the same way and acceptedGaps does not list the refusals.
+provenance:
+  source: synthetic
+  ref: written for the Debezium cutover preflight (design 20261012-migrate-debezium-postgres-offset-import.md, "Preflight before the stop")
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {debezium: "3.7.0.Final", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json, --dry-run, --import-offset, --offsets-from, file, --offsets-file, input/offsets.json, --accept-gaps, --accept-gap-code, migrate.kafka_connect.slot_drop_on_stop, --accept-gap-code, migrate.kafka_connect.lsn_flush_mode_unsupported, --accept-gap-code, migrate.kafka_connect.slot_advance_on_start_unsupported]}
+expect:
+  exitCode: 2
+  notes:
+    - migrate.kafka_connect.slot_drop_on_stop
+    - migrate.kafka_connect.lsn_flush_mode_unsupported
+    - migrate.kafka_connect.slot_advance_on_start_unsupported
+    - migrate.kafka_connect.lossy_source_config
+covers:
+  - class: io.debezium.connector.postgresql.PostgresConnector
+    keys: [slot.drop.on.stop, lsn.flush.mode, offset.mismatch.strategy, errors.tolerance]
+emits:
+  - {plugin: builtin:postgres, role: source}
+  - {plugin: builtin:kafka, role: destination}
+run: {tier: offline}

@@ -174,3 +174,73 @@ func TestKCMigrate_SecretValueNotLeaked(t *testing.T) {
 	is.NoErr(err)
 	is.True(!strings.Contains(string(all), secret))
 }
+
+// pgRefusedChainJSON is a Debezium Postgres connector whose ReplaceField
+// exclude migrate does not translate: running its pipeline without the
+// chain would deliver a column Kafka Connect removed.
+const pgRefusedChainJSON = `{"name": "orders-cdc", "config": {"connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+"database.hostname": "pg.example", "database.port": "5432", "database.user": "u", "database.password": "${env:DB_PASSWORD}",
+"database.dbname": "orders", "topic.prefix": "shop", "table.include.list": "public.orders",
+"key.converter": "org.apache.kafka.connect.json.JsonConverter", "key.converter.schemas.enable": "false",
+"value.converter": "org.apache.kafka.connect.json.JsonConverter", "value.converter.schemas.enable": "false",
+"transforms": "drop", "transforms.drop.type": "org.apache.kafka.connect.transforms.ReplaceField$Value", "transforms.drop.exclude": "ssn"}}`
+
+// TestKCMigrate_ExposesNoAcceptanceFlags: the tool offers neither
+// --accept-gaps nor --accept-gap-code, so an agent cannot turn a blocking
+// report (a refused transform chain included) into a running pipeline. The
+// schema has no such property, and a call that passes them anyway gets a
+// stopped pipeline and no accepted gap.
+func TestKCMigrate_ExposesNoAcceptanceFlags(t *testing.T) {
+	is := is.New(t)
+
+	srv := NewServer(Config{})
+	cs := connectTestClient(t, srv)
+
+	tools, err := cs.ListTools(context.Background(), nil)
+	is.NoErr(err)
+	var schema []byte
+	for _, tool := range tools.Tools {
+		if tool.Name == ToolKCMigrate {
+			schema, err = json.Marshal(tool.InputSchema)
+			is.NoErr(err)
+		}
+	}
+	is.True(len(schema) > 0)
+	var in struct {
+		Properties map[string]any `json:"properties"`
+	}
+	is.NoErr(json.Unmarshal(schema, &in))
+	for name := range in.Properties {
+		lower := strings.ToLower(name)
+		is.True(!strings.Contains(lower, "accept")) // no acceptance property
+		is.True(!strings.Contains(lower, "gap"))
+	}
+
+	for _, extra := range []map[string]any{
+		{},
+		{"accept_gaps": true, "accept_gap_code": []string{"kc.smt_unsupported"}, "accept_codes": []string{"kc.smt_unsupported"}},
+	} {
+		args := map[string]any{"inputs": []map[string]any{{"name": "orders.json", "content": pgRefusedChainJSON}}}
+		for k, v := range extra {
+			args[k] = v
+		}
+		res, err := cs.CallTool(context.Background(), &sdkmcp.CallToolParams{Name: ToolKCMigrate, Arguments: args})
+		if len(extra) > 0 && (err != nil || res.IsError) {
+			continue // the schema rejected the unknown argument: nothing ran
+		}
+		is.NoErr(err)
+		is.True(!res.IsError)
+		env := decodeStructuredContent[map[string]any](t, res)
+		is.Equal(env["ok"], false)
+		result := env["result"].(map[string]any)
+		gaps, _ := result["acceptedGaps"].([]any)
+		is.Equal(len(gaps), 0)
+		var pipeline string
+		for _, f := range env["files"].([]any) {
+			if m := f.(map[string]any); m["path"] == "pipelines/orders-cdc.yaml" {
+				pipeline = m["content"].(string)
+			}
+		}
+		is.True(strings.Contains(pipeline, "status: stopped"))
+	}
+}
