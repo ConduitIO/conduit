@@ -70,7 +70,7 @@ postmortem, regression test.
    (write-ahead + rename, or the store's transactional API). Every state feature ships with a
    kill-mid-write recovery test.
 6. **Schema handling never silently mangles data.** Unknown fields, type mismatches, and drift
-   follow the configured policy (halt/DLQ/evolve) — never silent coercion or truncation.
+   follow the configured policy (halt or evolve) — never silent coercion or truncation.
 7. **Shutdown is graceful by default.** SIGTERM drains in-flight records and checkpoints before
    exit. `kill -9` at any instant must be recoverable without loss — and we test exactly that.
 

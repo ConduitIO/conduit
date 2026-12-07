@@ -530,6 +530,8 @@ will not make v0.23 moves on to v0.24 in the same way. The release notes are col
 
 - [x] Kafka Connect REST API compatibility: `/connectors` create, config, status, pause, resume,
       restart (#3558, #3567), so the Kafka Connect Terraform provider and Kafka UI can use Conduit.
+      A create succeeds only for a config `migrate` translates with no blocking finding, and no real
+      connector class does yet (#3687), so creating real connectors through it does not work in v0.23.
       Strimzi `KafkaConnector` resources are not supported yet. The default `delete-mode` is `refuse`:
       Terraform and Strimzi cannot send the header that deletes a connector that has run, so use
       `soft` for them (`docs/operations/kafka-connect-rest-api.md`)
@@ -648,8 +650,9 @@ will not make v0.23 moves on to v0.24 in the same way. The release notes are col
 - [ ] Kafka consumer-group parallelism right after partition claims ship (full scheduler-driven
       parallelism is v0.30+)
 - [ ] Terraform provider for the Conduit API (pipelines, connectors, processors as resources);
-      until then, Connect REST API compatibility (v0.23) keeps existing Kafka Connect Terraform
-      providers working
+      until then, Connect REST API compatibility (v0.23) serves existing Kafka Connect Terraform
+      providers for reads and lifecycle calls; their creates are refused until `migrate` translates
+      a class with no blocking finding
 - [ ] **Catalog:** Shopify and GitHub connectors (new builds) on the HTTP/SaaS family core
 - [ ] **Catalog:** log-based SQL Server CDC begins (v0.25 or later)
 - [ ] Java SDK begins, informed by the labs Java SDK proof of concept: gRPC connectors and gRPC

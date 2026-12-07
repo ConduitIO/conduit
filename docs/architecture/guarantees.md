@@ -257,8 +257,8 @@ deterministically failing record with the default DLQ keeps the pipeline in `Rec
 
 ## Guarantee 5 — schema handling never silently mangles data
 
-> Unknown fields, type mismatches and schema drift follow the configured policy (halt, DLQ, or
-> evolve). They are never silently coerced or truncated.
+> Unknown fields, type mismatches and schema drift follow the configured policy (halt or evolve).
+> They are never silently coerced or truncated.
 
 Invariant 6.
 
@@ -266,7 +266,10 @@ Invariant 6.
 over-limit Avro payload is an error, never a truncated decode
 (`pkg/plugin/processor/builtin/impl/avro/decode.go`). A schema lookup is answered only by the
 registry of the runtime that owns it, so two pipelines with same-named-but-different schemas do not
-share codecs. What the operator configured is what happens: halt, route to the DLQ, or evolve.
+share codecs. What the operator configured is what happens: halt, or evolve, which passes additive
+changes and still halts on a narrowing one. The Postgres source's `logrepl.schemaDrift.policy` takes
+`halt` (the default) or `evolve`; `dlq` is reserved and refused at validation. A record that fails
+downstream is nacked and follows the pipeline's dead-letter-queue policy like any other failed record.
 
 **What it does not promise.** Automatic evolution unless the operator chose it. The multi-pipeline
 value-correctness suite covers Avro only; Protobuf and JSON Schema are not exercised by it yet.
