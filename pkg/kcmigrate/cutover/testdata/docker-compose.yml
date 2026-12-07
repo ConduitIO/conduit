@@ -1,0 +1,135 @@
+# Stack for the Debezium side of the cutover tests (build tag cutover_dbz): Postgres,
+# Kafka (KRaft) and Kafka Connect with Debezium. Copied from
+# ConduitIO/conduit-connector-postgres test/debezium/docker-compose.yml. Run it only
+# under a compose project name of your own and remove it with `down -v`:
+#
+#   docker compose -p cutover-dbz -f testdata/docker-compose.yml up -d --wait pg kafka connect connect-acks0 connect-none connect-principal connect-crash
+#   docker compose -p cutover-dbz -f testdata/docker-compose.yml down -v
+#
+# Kafka is also published on 127.0.0.1:${CUTOVER_KAFKA_PORT} (default 56430),
+# advertised under that address, so the tests read Debezium's topics for the
+# union check. The port is fixed because Kafka must advertise it; set
+# CUTOVER_KAFKA_PORT when 56430 is taken.
+#
+services:
+  pg:
+    # quay.io/debezium/postgres has decoderbufs as well as pgoutput.
+    image: ${PG_IMAGE:-quay.io/debezium/postgres:16}
+    ports:
+      - "127.0.0.1::5432"
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: inventory
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - max_replication_slots=20
+      - -c
+      - max_wal_senders=20
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-d", "inventory"]
+      interval: 1s
+      retries: 60
+  kafka:
+    image: apache/kafka:4.0.0
+    ports:
+      - "127.0.0.1:${CUTOVER_KAFKA_PORT:-56430}:29092"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,HOST://:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,HOST://127.0.0.1:${CUTOVER_KAFKA_PORT:-56430}
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,HOST:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+  connect:
+    image: quay.io/debezium/connect:${DBZ_VERSION:-3.2.4.Final}
+    depends_on: [kafka, pg]
+    ports:
+      - "127.0.0.1::8083"
+    environment:
+      BOOTSTRAP_SERVERS: kafka:9092
+      GROUP_ID: dbz-e2e
+      CONFIG_STORAGE_TOPIC: dbz_e2e_configs
+      OFFSET_STORAGE_TOPIC: dbz_e2e_offsets
+      STATUS_STORAGE_TOPIC: dbz_e2e_statuses
+      # Commit offsets often, so an offset taken mid-transaction is visible
+      # through GET /connectors/{name}/offsets while the transaction streams.
+      OFFSET_FLUSH_INTERVAL_MS: 100
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:8083/connectors >/dev/null"]
+      interval: 2s
+      retries: 120
+  # Workers whose settings a connector cannot show over REST (design doc
+  # 20261204, Decision 5): a worker-level producer.acks=0, and the two
+  # connector.client.config.override.policy values that reject
+  # producer.override.acks. Each has a group and storage topics of its own.
+  connect-acks0:
+    image: quay.io/debezium/connect:${DBZ_VERSION:-3.2.4.Final}
+    depends_on: [kafka, pg]
+    ports:
+      - "127.0.0.1::8083"
+    environment: &restricted
+      BOOTSTRAP_SERVERS: kafka:9092
+      GROUP_ID: dbz-acks0
+      CONFIG_STORAGE_TOPIC: dbz_acks0_configs
+      OFFSET_STORAGE_TOPIC: dbz_acks0_offsets
+      STATUS_STORAGE_TOPIC: dbz_acks0_statuses
+      OFFSET_FLUSH_INTERVAL_MS: 100
+      HEAP_OPTS: -Xms256m -Xmx512m
+      CONNECT_PRODUCER_ACKS: "0"
+    healthcheck: &connecthealth
+      test: ["CMD-SHELL", "curl -fs http://localhost:8083/connectors >/dev/null"]
+      interval: 2s
+      retries: 120
+  connect-none:
+    image: quay.io/debezium/connect:${DBZ_VERSION:-3.2.4.Final}
+    depends_on: [kafka, pg]
+    ports:
+      - "127.0.0.1::8083"
+    environment:
+      <<: *restricted
+      GROUP_ID: dbz-none
+      CONFIG_STORAGE_TOPIC: dbz_none_configs
+      OFFSET_STORAGE_TOPIC: dbz_none_offsets
+      STATUS_STORAGE_TOPIC: dbz_none_statuses
+      CONNECT_CONNECTOR_CLIENT_CONFIG_OVERRIDE_POLICY: None
+    healthcheck: *connecthealth
+  connect-principal:
+    image: quay.io/debezium/connect:${DBZ_VERSION:-3.2.4.Final}
+    depends_on: [kafka, pg]
+    ports:
+      - "127.0.0.1::8083"
+    environment:
+      <<: *restricted
+      GROUP_ID: dbz-principal
+      CONFIG_STORAGE_TOPIC: dbz_principal_configs
+      OFFSET_STORAGE_TOPIC: dbz_principal_offsets
+      STATUS_STORAGE_TOPIC: dbz_principal_statuses
+      CONNECT_CONNECTOR_CLIENT_CONFIG_OVERRIDE_POLICY: Principal
+    healthcheck: *connecthealth
+  # A worker of its own for the test that kills a worker with SIGKILL
+  # (TestCutover_KillMinus9_ConnectWorkerBetweenPassAndStop): its host port
+  # changes when it is started again, so no other test uses it.
+  connect-crash:
+    image: quay.io/debezium/connect:${DBZ_VERSION:-3.2.4.Final}
+    depends_on: [kafka, pg]
+    ports:
+      - "127.0.0.1::8083"
+    environment:
+      BOOTSTRAP_SERVERS: kafka:9092
+      GROUP_ID: dbz-crash
+      CONFIG_STORAGE_TOPIC: dbz_crash_configs
+      OFFSET_STORAGE_TOPIC: dbz_crash_offsets
+      STATUS_STORAGE_TOPIC: dbz_crash_statuses
+      OFFSET_FLUSH_INTERVAL_MS: 100
+      HEAP_OPTS: -Xms256m -Xmx512m
+    healthcheck: *connecthealth

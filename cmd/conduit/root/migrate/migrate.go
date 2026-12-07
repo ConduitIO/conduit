@@ -25,7 +25,6 @@ import (
 var (
 	_ ecdysis.CommandWithDocs        = (*MigrateCommand)(nil)
 	_ ecdysis.CommandWithSubCommands = (*MigrateCommand)(nil)
-	_ ecdysis.CommandWithHidden      = (*MigrateCommand)(nil)
 )
 
 // MigrateCommand is the `conduit migrate` group.
@@ -40,8 +39,3 @@ func (c *MigrateCommand) Docs() ecdysis.Docs {
 func (c *MigrateCommand) SubCommands() []ecdysis.Command {
 	return []ecdysis.Command{&KafkaConnectCommand{}}
 }
-
-// Hidden keeps the group out of help until the first connector family's
-// rules ship: until then every class is reported unsupported, and a listed
-// command that migrates nothing would mislead. It runs when invoked.
-func (c *MigrateCommand) Hidden() bool { return true }

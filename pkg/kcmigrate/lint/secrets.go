@@ -57,17 +57,13 @@ func hasExtraSecretSuffix(k string) bool {
 	return false
 }
 
-// secretInValue matches a secret embedded in a value whose key is not
-// secret-typed: a URL with userinfo (jdbc:postgresql://u:pw@host/db,
-// https://u:pw@host) or a password=, secret= or token= parameter
-// (connection.url=jdbc:...?password=pw).
-var secretInValue = regexp.MustCompile(`(?i)(://[^/@\s:]+:[^/@\s]+@|[?&;\s](password|passwd|pwd|secret|token|apikey|api_key|accesskey)=)`)
-
 // LooksSecret reports whether a value that is not under a secret-typed key
-// still carries a secret. It is conservative on purpose: a false positive
-// hides a value from a diff, a false negative prints a credential.
+// still carries a secret (a URL or DSN with a password in it). It is
+// kcmigrate.HoldsLiteralSecret, the detector the emitter uses too. It is
+// conservative on purpose: a false positive hides a value from a diff, a
+// false negative prints a credential.
 func LooksSecret(value string) bool {
-	return secretInValue.MatchString(value)
+	return kcmigrate.HoldsLiteralSecret(value)
 }
 
 // safeName is the shape of a connector name that is shown as it is.

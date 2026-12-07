@@ -9,7 +9,7 @@ pipelines:
         plugin: builtin:postgres
         settings:
           tables: ${KC_ACCOUNT_JDBC_SOURCE_SOURCE_TABLES}
-          url: postgres://account-store:${KC_ACCOUNT_JDBC_SOURCE_CONNECTION_PASSWORD}@account-db.internal.example:5432/account-store
+          url: ${KC_ACCOUNT_JDBC_SOURCE_SOURCE_URL}
       - id: destination
         type: destination
         plugin: builtin:kafka

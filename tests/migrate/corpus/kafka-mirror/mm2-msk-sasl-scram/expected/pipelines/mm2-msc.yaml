@@ -6,8 +6,9 @@ pipelines:
     connectors:
       - id: source
         type: source
-        plugin: builtin:kafka
+        plugin: builtin:kafka@v0.20.0
         settings:
+          emitMirrorMetadata: "true"
           readFromBeginning: "true"
           saslMechanism: SCRAM-SHA-512
           saslPassword: ${KC_MM2_MSC_SOURCE_CLUSTER_SASL_JAAS_CONFIG}
@@ -17,9 +18,10 @@ pipelines:
           topics: ${KC_MM2_MSC_SOURCE_TOPICS}
       - id: destination
         type: destination
-        plugin: builtin:kafka
+        plugin: builtin:kafka@v0.20.0
         settings:
           compression: gzip
+          mirror: "true"
           saslMechanism: SCRAM-SHA-512
           saslPassword: ${KC_MM2_MSC_TARGET_CLUSTER_SASL_JAAS_CONFIG}
           saslUsername: example-user

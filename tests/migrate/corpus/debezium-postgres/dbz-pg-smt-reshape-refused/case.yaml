@@ -1,0 +1,29 @@
+schemaVersion: 1
+id: dbz-pg-smt-reshape-refused
+family: debezium-postgres
+description: >-
+  Four links after a valid ExtractNewRecordState that each stay refused, so the chain is refused as a whole and nothing is emitted: ReplaceField include (v0.23), ReplaceField renames that swap (Kafka Connect renames from the original names at once, Conduit one after the other), ExtractField of a column (a scalar cannot become an OpenCDC side without changing its bytes) and Flatten (on a Debezium source Kafka Connect writes a column's default in place of NULL, which the oracle shows and Conduit cannot reproduce). The unwrap is reported as one that could be translated alone. Each key carries its own reason.
+provenance:
+  source: synthetic
+  ref: written for the SMT translators B4b (design 20261110-kafka-connect-smt-pack.md, drift check A-6)
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {debezium: "3.7.0.Final", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  notes: [kc.output_shape_differs]
+  entries:
+    - {key: transforms, status: unsupported, blocking: true, code: kc.smt_unsupported}
+    - {key: transforms.unwrap.type, status: unsupported, blocking: true, code: kc.smt_unsupported}
+    - {key: transforms.inc.include, status: unsupported, blocking: true, code: kc.smt_unsupported}
+    - {key: transforms.swap.renames, status: unsupported, blocking: true, code: kc.smt_unsupported}
+    - {key: transforms.col.field, status: unsupported, blocking: true, code: kc.smt_unsupported}
+    - {key: transforms.flat.type, status: unsupported, blocking: true, code: kc.smt_unsupported}
+covers:
+  - class: io.debezium.connector.postgresql.PostgresConnector
+    keys: [database.hostname, table.include.list, topic.prefix]
+emits:
+  - {plugin: builtin:postgres, role: source}
+  - {plugin: builtin:kafka, role: destination}
+run: {tier: offline}
