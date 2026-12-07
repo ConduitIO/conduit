@@ -113,6 +113,7 @@ func (c *RunCommand) Flags() []ecdysis.Flag {
 	c.Cfg = conduit.DefaultConfigWithBasePath(currentPath)
 	flags.SetDefault("config.path", c.Cfg.ConduitCfg.Path)
 	flags.SetDefault("db.type", c.Cfg.DB.Type)
+	flags.SetDefault("db.allowUnsyncedCommits", c.Cfg.DB.AllowUnsyncedCommits)
 	flags.SetDefault("db.badger.path", c.Cfg.DB.Badger.Path)
 	flags.SetDefault("db.postgres.connection-string", c.Cfg.DB.Postgres.ConnectionString)
 	flags.SetDefault("db.postgres.table", c.Cfg.DB.Postgres.Table)
@@ -123,11 +124,14 @@ func (c *RunCommand) Flags() []ecdysis.Flag {
 	flags.SetDefault("api.http.cors.allowed-origins", c.Cfg.API.HTTP.CORS.AllowedOrigins)
 	flags.SetDefault("api.http.ui.enabled", c.Cfg.API.HTTP.UI.Enabled)
 	flags.SetDefault("api.grpc.address", c.Cfg.API.GRPC.Address)
+	flags.SetDefault("api.kafka-connect.address", c.Cfg.API.KafkaConnect.Address)
+	flags.SetDefault("api.kafka-connect.delete-mode", c.Cfg.API.KafkaConnect.DeleteMode)
 	flags.SetDefault("api.allow-live-restart-apply", c.Cfg.API.AllowLiveRestartApply)
 	flags.SetDefault("log.level", c.Cfg.Log.Level)
 	flags.SetDefault("log.format", c.Cfg.Log.Format)
 	flags.SetDefault("connectors.path", c.Cfg.Connectors.Path)
 	flags.SetDefault("connectors.max-receive-record-size", c.Cfg.Connectors.MaxReceiveRecordSize)
+	flags.SetDefault("connectors.standalone.env-warning", c.Cfg.Connectors.Standalone.EnvWarning)
 	flags.SetDefault("processors.path", c.Cfg.Processors.Path)
 	flags.SetDefault("pipelines.path", c.Cfg.Pipelines.Path)
 	flags.SetDefault("pipelines.exit-on-degraded", c.Cfg.Pipelines.ExitOnDegraded)
@@ -136,8 +140,17 @@ func (c *RunCommand) Flags() []ecdysis.Flag {
 	flags.SetDefault("pipelines.error-recovery.backoff-factor", c.Cfg.Pipelines.ErrorRecovery.BackoffFactor)
 	flags.SetDefault("pipelines.error-recovery.max-retries", c.Cfg.Pipelines.ErrorRecovery.MaxRetries)
 	flags.SetDefault("pipelines.error-recovery.max-retries-window", c.Cfg.Pipelines.ErrorRecovery.MaxRetriesWindow)
+	flags.SetDefault("shutdown.timeout", c.Cfg.Shutdown.Timeout)
+	flags.SetDefault("pipelines.error-recovery.max-same-record-retries", c.Cfg.Pipelines.ErrorRecovery.MaxSameRecordRetries)
 	flags.SetDefault("schema-registry.type", c.Cfg.SchemaRegistry.Type)
 	flags.SetDefault("schema-registry.confluent.connection-string", c.Cfg.SchemaRegistry.Confluent.ConnectionString)
+	flags.SetDefault("schema.avro.max-elements", c.Cfg.Schema.Avro.MaxElements)
+	// File-access confinement: the documented defaults (<data dir>/files,
+	// <data dir>/secrets plus the system CA directories) must be the flag
+	// defaults, or an unset repeatable flag parses as an empty list and the
+	// defaults silently do not apply.
+	flags.SetDefault("connectors.file.allowed-dirs", c.Cfg.Connectors.File.AllowedDirs)
+	flags.SetDefault("secrets.allowed-dirs", c.Cfg.Secrets.AllowedDirs)
 	flags.SetDefault("preview.pipeline-arch-v2", c.Cfg.Preview.PipelineArchV2)
 	flags.SetDefault("preview.pipeline-arch-v2-disable-metrics", c.Cfg.Preview.PipelineArchV2DisableMetrics)
 

@@ -1,0 +1,36 @@
+schemaVersion: 1
+id: dbz-mysql-regexrouter
+family: debezium-mysql
+description: >-
+  MySQL source with a RegexRouter SMT that keeps only the table name as the
+  topic. RegexRouter has a translator, but the Debezium MySQL source has no
+  verified reference behaviour, so the SMT pass refuses every SMT on it
+  (kc.smt_class_unverified), the chain is blocking and no processor is
+  written. The topic is also undefined for MySQL.
+provenance:
+  source: vendor-doc
+  ref: https://github.com/debezium/debezium-examples/blob/8b083bcb37986f828d4af47f11cbdaeefbae7d63/unwrap-smt/source.json
+  license: Apache-2.0
+  copyright: Debezium Authors
+  modifications:
+    - "database.hostname rewritten to mysql.internal.example"
+    - "schema.history.internal.kafka.bootstrap.servers rewritten to kafka.internal.example:9092"
+    - "database.password replaced with a PLACEHOLDER_SECRET_ canary"
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {debezium: "3.7.0.Final", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  notes: [kc.output_shape_differs, kc.converter_unknown]
+  entries:
+    - {key: transforms, status: unsupported, blocking: true, code: kc.smt_class_unverified}
+    - {key: transforms.route.type, status: unsupported, blocking: true, code: kc.smt_class_unverified}
+    - {key: transforms.route.regex, status: unsupported, blocking: true, code: kc.smt_class_unverified}
+    - {key: transforms.route.replacement, status: unsupported, blocking: true, code: kc.smt_class_unverified}
+covers:
+  - class: io.debezium.connector.mysql.MySqlConnector
+    keys: [transforms, transforms.route.type, transforms.route.regex, transforms.route.replacement]
+emits:
+  - {plugin: mysql, role: source}
+  - {plugin: builtin:kafka, role: destination}
+run: {tier: offline}

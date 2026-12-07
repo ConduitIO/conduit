@@ -1,0 +1,26 @@
+schemaVersion: 1
+id: dbz-pg-smt-unwrap-hostile-option
+family: debezium-postgres
+description: >-
+  ExtractNewRecordState whose delete.tombstone.handling.mode holds a backtick, template delimiters with an action, a newline and a Markdown link. The option is refused, with its name and not its value in the reason: a report is printed to a terminal and rendered as Markdown, so no value of the config is quoted in it.
+provenance:
+  source: synthetic
+  ref: written for the SMT translators B4b (design 20261110-kafka-connect-smt-pack.md, drift check A-6)
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {debezium: "3.7.0.Final", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  notes: [kc.output_shape_differs]
+  entries:
+    - {key: transforms, status: unsupported, blocking: true, code: kc.smt_unsupported}
+    - {key: transforms.unwrap.type, status: unsupported, blocking: true, code: kc.smt_unsupported}
+    - {key: transforms.unwrap.delete.tombstone.handling.mode, status: unsupported, blocking: true, code: kc.smt_unsupported}
+covers:
+  - class: io.debezium.connector.postgresql.PostgresConnector
+    keys: [database.hostname, table.include.list, topic.prefix]
+emits:
+  - {plugin: builtin:postgres, role: source}
+  - {plugin: builtin:kafka, role: destination}
+run: {tier: offline}

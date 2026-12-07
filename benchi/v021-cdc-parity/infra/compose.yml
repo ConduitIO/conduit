@@ -1,0 +1,207 @@
+# Shared infrastructure for every arm, brought up fresh by benchi on each run.
+#
+#   postgres  — the source DB. wal_level=logical is required by all three CDC
+#               systems. Data lives on the named volume cdcparity-pgdata, on
+#               the instance's EBS root volume, and the container empties it
+#               before initdb, so each arm starts from a clean table. Until
+#               2026-12-02 it lived on tmpfs, which is RAM capped at half the
+#               instance's memory (about 31 GB on c6i.8xlarge). Postgres keeps
+#               the WAL a slot has not confirmed, and Conduit, which confirms
+#               only after its destination wrote (invariant 1), filled it in
+#               every file round of pass M: slot lag reached 12-16 GB on top of
+#               the tables, and Postgres PANICked with "No space left on
+#               device" mid-window. Connect's slot lag also peaked near 12 GB
+#               but fell back each time Debezium flushed its offsets, and its
+#               slot was active for a shorter part of the run, so it never
+#               reached the limit. On disk, neither arm's backlog is bounded
+#               by RAM.
+#   loader    — the SAME record generator for every arm: it writes a fixed-rate
+#               INSERT/UPDATE/DELETE mix into bench_source (see ../loader).
+#   minio     — the S3-compatible object store the S3-destination arms
+#               (conduit-s3, connect-s3) write into. Data lives on tmpfs so each
+#               arm starts from an empty bucket (Postgres used tmpfs for the
+#               same reason until 2026-12-02); the counter's reset-s3 hook
+#               creates the bucket.
+#   counter   — holds the shared ground-truth sink volume mounted at /sink, so
+#               the pre/post-test hooks can run `wc -l` on the sink file the
+#               tool under test is writing; it also carries psql so the
+#               Postgres-destination arms' hooks can run `SELECT count(*)`
+#               against bench_dest_*, and the AWS CLI so the S3-destination
+#               arms' hooks can count the records the sink wrote to MinIO. It is
+#               NOT part of the measured pipeline; it only counts what the sink
+#               actually wrote.
+#
+# The sink volume cdcparity-sink is a Docker named volume created once by
+# run.sh (docker volume create cdcparity-sink). It is shared by the infra
+# (counter) and by every file-sink tool compose, so all file arms write to the
+# SAME place and are counted by the SAME `wc -l`.
+services:
+  postgres:
+    image: postgres:17
+    container_name: cdcparity-postgres
+    environment:
+      POSTGRES_USER: bench
+      POSTGRES_PASSWORD: bench
+      POSTGRES_DB: bench
+    # Empty the data directory first: the volume outlives the container, and
+    # an arm that found the previous arm's cluster would skip init.sql and
+    # start from its tables and slots. Then hand over to the image's own
+    # entrypoint unchanged.
+    entrypoint:
+      - sh
+      - -c
+      - rm -rf /var/lib/postgresql/data/* /var/lib/postgresql/data/.[!.]* && exec docker-entrypoint.sh "$$@"
+      - postgres-entrypoint
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - max_replication_slots=10
+      - -c
+      - max_wal_senders=10
+      # Checkpoints. At the default max_wal_size (1 GB) the loader's WAL
+      # forced a checkpoint every 3.5 s (median; p90 6 s), and every page
+      # touched after a checkpoint is written to WAL in full. On tmpfs that
+      # cost nothing; on EBS the loader underran in all 36 rounds of pass N
+      # (2026-12-02). Diagnostic C (wal_init_zero=off alone) still underran
+      # in 8 of 8 arm rounds while its disk never passed 701 MB/s of 1250, so
+      # the disk was not the limit. Diagnostic D (both settings, otherwise
+      # identical to C) underran in 0 of 8 arm rounds, cut the arms' WAL
+      # from 147-197 to 34 MB/s and raised the loader ceiling from 238k to
+      # 362k ops/s. Postgres starts a WAL-triggered checkpoint at about
+      # max_wal_size / (1 + checkpoint_completion_target), 8.4 GiB at 16GB,
+      # and D's Conduit file rounds wrote 7.8-8.0 GB, too close; a full pass
+      # at those settings would push some rounds over and others not. So the
+      # run uses 32GB (trigger about 16.8 GiB) and checkpoint_timeout=30min
+      # (rounds last about 4 minutes; the 5 min default is too close), and
+      # scripts/summarize.py disqualifies any round that still logs a wal or
+      # time checkpoint. wal_init_zero=off is kept because D measured it.
+      # All apply to every arm alike.
+      - -c
+      - max_wal_size=32GB
+      - -c
+      - checkpoint_timeout=30min
+      - -c
+      - wal_init_zero=off
+    volumes:
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - cdcparity-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "bench", "-d", "bench"]
+      interval: 1s
+      timeout: 5s
+      retries: 60
+    networks:
+      - benchi
+
+  loader:
+    image: alpine:3.20
+    container_name: cdcparity-loader
+    command:
+      - /loader/loader
+      - -url
+      - postgres://bench:bench@cdcparity-postgres:5432/bench?sslmode=disable
+      - -rate
+      - "${LOADER_RATE:-20000}"
+      # Writer goroutines, each on its own connection and owning a disjoint id
+      # range per table; one shared token bucket keeps -rate the AGGREGATE
+      # rate. 1 is the historical single-connection loader, whose ceiling is
+      # about 39.1k ops/s — below the capacity of the arms it was used to
+      # measure. Raise it for any run that is meant to saturate an arm, and
+      # re-measure the loader-ceiling arm with the SAME value (see ../README.md,
+      # "The ceiling rule").
+      - -writers
+      - "${LOADER_WRITERS:-1}"
+      # Flat out, ignoring -rate: this is how the loader-ceiling arm MEASURES
+      # the loader's own ceiling. Never set it for an arm whose throughput is
+      # being published.
+      - "-unbounded=${LOADER_UNBOUNDED:-false}"
+      - -tables
+      - "${TABLES:-1}"
+      # Slot-aware wait (see ../loader): the loader polls pg_replication_slots
+      # and only starts writing once every slot named in LOADER_SLOTS exists,
+      # bounded by LOADER_SLOT_TIMEOUT. The Postgres-/S3-/Kafka-destination
+      # arms pass their CDC source's slot name(s); the file-sink arms pass an
+      # empty LOADER_SLOTS (no slot) and start immediately.
+      - -slots
+      - "${LOADER_SLOTS:-}"
+      - -slot-timeout
+      - "${LOADER_SLOT_TIMEOUT:-600s}"
+    volumes:
+      # Static binary built by run.sh (CGO_ENABLED=0 GOOS=linux).
+      - ../loader/loader:/loader/loader:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - benchi
+
+  minio:
+    # The S3-compatible object store for the conduit-s3 / connect-s3 arms.
+    # MinIO stopped publishing images: minio/minio was removed from Docker Hub
+    # and quay.io/minio/minio requires authentication; pgsty/minio is a
+    # maintained community build of the same server (same entrypoint, env vars,
+    # health endpoint and bundled curl), pinned by multi-arch index digest —
+    # the same pin as ConduitIO/conduit test/compose-templates.yaml and
+    # conduit-connector-s3 test/docker-compose.yml.
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372
+    container_name: cdcparity-minio
+    environment:
+      MINIO_ROOT_USER: conduitminio
+      MINIO_ROOT_PASSWORD: conduitminiosecret
+      # KMS enables SSE-S3 server-side encryption, which the s3 destination can
+      # request; without it MinIO answers 501. Same dev key as the conduit and
+      # connector test compose files.
+      MINIO_KMS_SECRET_KEY: my-minio-key:OSMM+vkKUTCvQs9YL/CVMIMt43HFhkTiqZC7QkYYkYI=
+    command: server /data
+    # Data on tmpfs: each arm starts from an empty bucket and nothing is left
+    # behind. RAM-capped like Postgres's tmpfs was; the disk-full liveness
+    # check in scripts/summarize.py catches it if an S3 arm ever fills it.
+    tmpfs:
+      - /data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 1s
+      timeout: 5s
+      retries: 60
+    networks:
+      - benchi
+
+  counter:
+    image: alpine:3.20
+    container_name: cdcparity-counter
+    # TABLES is exposed so the connect-arm registration hooks (bench.yml
+    # post-tool) can loop over the same N tables from inside this container.
+    # AWS_* lets the AWS CLI count objects in MinIO (the S3-destination arms'
+    # ground truth) without a region prompt or an EC2 metadata lookup.
+    environment:
+      - TABLES=${TABLES:-1}
+      - AWS_ACCESS_KEY_ID=conduitminio
+      - AWS_SECRET_ACCESS_KEY=conduitminiosecret
+      - AWS_DEFAULT_REGION=us-east-1
+      - AWS_EC2_METADATA_DISABLED=true
+    # postgresql-client gives this container psql so the Postgres-destination
+    # arms' ground-truth hooks can run `SELECT count(*)` against bench_dest_*;
+    # aws-cli lets the S3-destination arms' hooks count the records the sink
+    # wrote to MinIO.
+    command:
+      - sh
+      - -c
+      - apk add --no-cache postgresql-client aws-cli >/dev/null && sleep infinity
+    volumes:
+      - cdcparity-sink:/sink
+      # The file-sink ground truth (bench.yml's snapshot and count hooks).
+      - ../scripts/sink-count.sh:/bench/sink-count.sh:ro
+    networks:
+      - benchi
+
+volumes:
+  cdcparity-sink:
+    external: true
+  cdcparity-pgdata:
+    external: true
+
+networks:
+  benchi:
+    external: true

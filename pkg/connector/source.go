@@ -16,6 +16,7 @@ package connector
 
 import (
 	"context"
+	"io"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -25,6 +26,8 @@ import (
 	"github.com/conduitio/conduit-connector-protocol/pconnector"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/log"
+	"github.com/conduitio/conduit/pkg/foundation/metrics"
+	"github.com/conduitio/conduit/pkg/foundation/metrics/measure"
 	"github.com/conduitio/conduit/pkg/plugin"
 	connectorPlugin "github.com/conduitio/conduit/pkg/plugin/connector"
 )
@@ -79,6 +82,13 @@ type Source struct {
 	// source plugin.
 	stream pconnector.SourceRunStreamClient
 
+	// pendingRecv holds the result channel of a stream.Recv call started by
+	// a Read whose context was canceled before the call returned. The next
+	// Read consumes it instead of starting a new receive. Like the stream
+	// itself, it is only accessed by Read, which must not be called
+	// concurrently.
+	pendingRecv <-chan recvResult
+
 	// stopStream is a function that closes the context of the stream
 	stopStream context.CancelFunc
 
@@ -132,7 +142,85 @@ type Source struct {
 	// possibly-slow) stream.Send itself, so a slow plugin no longer blocks the
 	// process-wide flush cycle (Approach A2 narrows the blast radius #2680
 	// flagged). Guarded by ackMu; each element is one Ack call's positions.
-	deferredAckQueue [][]opencdc.Position
+	deferredAckQueue []ackUnit
+
+	// ackBacklog counts positions admitted by Ack that the plugin has not yet
+	// received: in pendingAcks, in deferredAckQueue, or in a Send. Ack admits
+	// a call only while it fits under the limit (see admitAck), which bounds
+	// the memory a plugin that acks slower than records are delivered can
+	// pin (#3446). Guarded by ackMu. See
+	// docs/design-documents/20261130-bounded-source-ack-backlog.md.
+	ackBacklog int
+	// ackBytes is the sum of len(position) over the positions counted in
+	// ackBacklog. A call adds the bytes it computed at admission and every
+	// release site subtracts the number stored with the unit, never a
+	// recomputed len. Guarded by ackMu. Amendment: a byte bound.
+	ackBytes int64
+	// ackPendingBytes is the part of ackBytes still in pendingAcks (not yet
+	// durable). ackUnrequestedBytes is the part of that no flush request has
+	// covered yet: the units registered after ackFlushReqSeq. Guarded by ackMu.
+	ackPendingBytes     int64
+	ackUnrequestedBytes int64
+	// ackFlushReqSeq is nextAckSeq at the last flush request.
+	// ackFlushOutstanding is true while a requested Flush has not returned.
+	// Guarded by ackMu.
+	ackFlushReqSeq      uint64
+	ackFlushOutstanding bool
+	// ackFlushInFlight / ackFlushInFlightMax count flush-on-wait goroutines
+	// between start and Flush returning; tests assert the maximum is one.
+	ackFlushInFlight int
+	// ackFlushRequests counts flush-on-wait requests, for tests and the bound
+	// they assert: requests <= registered bytes / max(cap - Ack, cap/2).
+	ackFlushRequests    int
+	ackFlushInFlightMax int
+	// ackFlushWg tracks flush-on-wait goroutines; Teardown joins it.
+	ackFlushWg sync.WaitGroup
+	// ackAccountingErrLogged limits the accounting error log to once per
+	// source. Guarded by ackMu.
+	ackAccountingErrLogged bool
+	// ackWaiters is the number of Ack calls parked in admitAck. Guarded by
+	// ackMu. releaseAckLocked broadcasts only when it is non-zero, so the
+	// uncontended path never closes or allocates a channel.
+	ackWaiters int
+	// ackWake is closed and replaced (under ackMu) to wake parked Ack calls.
+	// Created in the constructor (Instance.Connector), never nil: Teardown
+	// can run after a failed Open.
+	ackWake chan struct{}
+	// ackReleases counts stops that currently release the bound (see
+	// ReleaseAckWaiters). It is a count, not a flag, so one failed stop
+	// re-arming cannot re-park acks another in-flight stop relies on.
+	// Guarded by ackMu.
+	ackReleases int
+	// ackFinal is set by Teardown and never reset: once teardown starts the
+	// bound is off for good. Guarded by ackMu.
+	ackFinal bool
+	// ackBacklogLimit overrides DefaultSourceAckBacklogLimit. Zero (the
+	// production default; only tests set it) means the default.
+	ackBacklogLimit int
+	// ackBytesLimit overrides DefaultSourceAckBacklogBytes, and
+	// ackFlushOnWaitOff turns flush-on-wait off. Both are test-only.
+	ackBytesLimit     int64
+	ackFlushOnWaitOff bool
+	// testAckFlushReturned, if set (tests only), runs in flushOnWait after
+	// Persister.Flush returned and before the outstanding mark is cleared.
+	testAckFlushReturned func()
+	// testAckAccountingErr, if set (tests only), receives every counter clamp
+	// or heal so drift fails CI instead of healing.
+	testAckAccountingErr func(msg string)
+	// ackFullLoggedAt rate-limits the "backlog full" info log to once a
+	// minute. Guarded by ackMu.
+	ackFullLoggedAt time.Time
+	// ackGauge and ackWaitTimer are the per-source metric children, resolved
+	// once (ackMetricsOnce) so the uncontended Ack path does no label lookup.
+	ackMetricsOnce sync.Once
+	ackGauge       metrics.Gauge
+	ackBytesGauge  metrics.Gauge
+	ackWaitTimers  [2]metrics.Timer // indexed by ackWaitReason
+	ackAcctErrs    metrics.Counter
+	posBytesGauge  metrics.Gauge
+	// posBytesMax is the largest position (the last of each Ack call) seen so
+	// far, for conduit_source_position_bytes_max.
+	posBytesMax atomic.Int64
 	// deferredAckClosed is set by Teardown (under ackMu) once it has begun
 	// draining the delivery goroutine. After it is set, onPersistFlushed stops
 	// enqueuing (a straggler flush's positions are already durable, so dropping
@@ -151,12 +239,33 @@ type Source struct {
 	deliveryDone chan struct{}
 	// tearingDown is set true at the very start of Teardown, before any wait.
 	// Once set, deliverDeferredAcks still RETRIES a transient send failure (to
-	// deliver the final durable ack, invariant 7) but never ESCALATES an
+	// deliver the final durable ack, invariant 7), except io.EOF, which means
+	// the plugin ended the stream and is never retried (see deliverOneAck and
+	// onAckStreamClosed), but never ESCALATES an
 	// exhausted retry via errs — nothing reads errs during teardown, so an
 	// escalation there would block the goroutine forever. While it is false
 	// (plugin genuinely running), an exhausted retry escalates loudly, which
 	// is safe because the node is reading errs. See deliverOneAck.
 	tearingDown atomic.Bool
+	// ackStreamClosed is set by the delivery goroutine the first time a
+	// deferred-ack Send fails with io.EOF, i.e. the plugin ended the run
+	// stream. It only makes that failure logged as a warning once; every
+	// later ack is still attempted and fails the same way. See
+	// onAckStreamClosed.
+	ackStreamClosed atomic.Bool
+	// persistErrs delivers persister failures to errs without ever blocking
+	// a persister callback forever (see persistErrReporter). It is stopped
+	// when Teardown starts and when Open fails after registering a persist.
+	// Created in Instance.Connector.
+	persistErrs *persistErrReporter
+	// pendingPersistErr holds persist failures that could not be delivered
+	// on errs (persistErrs stopped), so Teardown can return them instead of
+	// reporting a clean stop. pendingPersistErrSeq is the durableAckSeq a
+	// later successful flush must reach to supersede them: that flush stored
+	// a later cumulative state, so the failure no longer leaves anything
+	// undurable and is cleared. Both guarded by ackMu.
+	pendingPersistErr    error
+	pendingPersistErrSeq uint64
 
 	// teardownFlushTimeout overrides DefaultTeardownFlushTimeout for
 	// Teardown's bounded flush wait. Zero (the production default — this
@@ -171,6 +280,18 @@ type Source struct {
 	// Default* constant"; see deliverOneAck.
 	deferredAckMaxRetries int
 	deferredAckBackoffCap time.Duration
+	// testEscalating, if set (tests only), is called when the delivery
+	// goroutine enters escalateDeferredAckFailure, so a test can wait for
+	// that point instead of sleeping.
+	testEscalating func()
+	// pluginClosing is set, under Instance's lock, once Teardown has stopped
+	// admitting plugin calls and is waiting for the in-flight ones. Reset by
+	// Open.
+	pluginClosing bool
+	// testBeforePluginWait, if set (tests only), is called in Teardown after
+	// plugin calls stopped being admitted and before it waits for the
+	// in-flight ones, so a test can attempt a call in exactly that window.
+	testBeforePluginWait func()
 }
 
 // pendingAck is one Source.Ack call's positions, queued until the resulting
@@ -179,6 +300,16 @@ type Source struct {
 type pendingAck struct {
 	seq       uint64
 	positions []opencdc.Position
+	// bytes is the sum of len(position) counted at admission. Release
+	// subtracts this number, never a recomputed len.
+	bytes int64
+}
+
+// ackUnit is one Ack call's positions and the bytes counted for them, as
+// handed from onPersistFlushed to the delivery goroutine.
+type ackUnit struct {
+	positions []opencdc.Position
+	bytes     int64
 }
 
 type SourceState struct {
@@ -196,6 +327,7 @@ func (s *Source) Errors() <-chan error {
 func (s *Source) Open(ctx context.Context) (err error) {
 	s.Instance.Lock()
 	defer s.Instance.Unlock()
+	s.setAckBoundGauges()
 	if s.Instance.connector != nil {
 		// this shouldn't actually happen, it indicates a problem elsewhere
 		return cerrors.New("another instance of the connector is already running")
@@ -206,10 +338,15 @@ func (s *Source) Open(ctx context.Context) (err error) {
 	if err != nil {
 		return err
 	}
+	s.pluginClosing = false
 
 	defer func() {
 		// ensure the plugin gets torn down if something bad happens
 		if err != nil {
+			// The node does not call Teardown after a failed Open, so nothing
+			// will read errs: a lifecycle-event persist registered below
+			// must not block its persister callback on it (#2925).
+			s.persistErrs.stop()
 			_, tdErr := s.plugin.Teardown(ctx, pconnector.SourceTeardownRequest{})
 			if tdErr != nil {
 				s.Instance.logger.Err(ctx, tdErr).Msg("could not tear down source connector plugin")
@@ -230,11 +367,17 @@ func (s *Source) Open(ctx context.Context) (err error) {
 
 	if lifecycleEventTriggered {
 		// when a lifecycle event is successfully triggered we consider the config active
-		s.Instance.LastActiveConfig = s.Instance.Config
+		s.Instance.markConfigActive()
 		// persist connector in the next batch to store last active config
-		err := s.Instance.persister.Persist(ctx, s.Instance, func(err error) {
+		// Any flush registered after this one stores the whole instance
+		// (including LastActiveConfig), so the first Ack flush supersedes a
+		// failure of this one.
+		s.ackMu.Lock()
+		supersededAt := s.nextAckSeq + 1
+		s.ackMu.Unlock()
+		err = s.Instance.persister.Persist(ctx, s.Instance, 1, func(err error) {
 			if err != nil {
-				s.errs <- err
+				s.reportPersistError(supersededAt, err)
 			}
 		})
 		if err != nil {
@@ -284,7 +427,7 @@ func (s *Source) Stop(ctx context.Context) (opencdc.Position, error) {
 	}
 
 	s.Instance.logger.Info(ctx).
-		Bytes(log.RecordPositionField, resp.LastPosition).
+		Str(log.RecordPositionHashField, log.KeyHash(resp.LastPosition)).
 		Msg("source connector plugin successfully responded to stop signal")
 	return resp.LastPosition, nil
 }
@@ -344,6 +487,12 @@ func (s *Source) Stop(ctx context.Context) (opencdc.Position, error) {
 // outcome: at worst a benign duplicate on the next run (the position may
 // not have reached disk yet, so a restart simply re-delivers it), never a
 // gap.
+//
+// Teardown returns an error if a position write reported to this source
+// failed after teardown began (see reportPersistError), even when the plugin
+// itself tore down cleanly: the final positions are then not durable and
+// their acks were withheld, so the stop was not clean (#2925). A failure
+// reported after the bounded flush wait gave up is logged only.
 func (s *Source) Teardown(ctx context.Context) error {
 	// Signal the deferred-ack delivery goroutine that we are tearing down,
 	// before any wait below. From here on it will still retry a transient send
@@ -352,6 +501,10 @@ func (s *Source) Teardown(ctx context.Context) error {
 	// teardown, so an escalation there would deadlock the goroutine. See the
 	// tearingDown field doc and deliverOneAck.
 	s.tearingDown.Store(true)
+	// Teardown is final: release every parked Ack for good (#3446). Before any
+	// wait below, so no Ack can hold a teardown up on the backlog bound.
+	s.FinalizeAckRelease()
+	s.persistErrs.stop()
 
 	s.Instance.Lock()
 	if s.plugin == nil {
@@ -364,10 +517,15 @@ func (s *Source) Teardown(ctx context.Context) error {
 	// onPersistFlushed's deferred ack needs preparePluginCall's
 	// Instance.RLock to succeed while s.plugin is still considered running
 	// (checked again below), which would deadlock against an exclusive
-	// lock held here. funnel.Worker's own stop sequencing (processingLock +
-	// the stop flag, see worker.go's Stop) already guarantees no new Ack
-	// call can start once a Teardown has begun, so this window introduces
-	// no new concurrent-Ack risk.
+	// lock held here. funnel.Worker.Stop drains every destination
+	// flusher (and so the Acks it issues) before it calls Teardown, but that is
+	// best effort, not a guarantee: the drain can time out or fail, and a
+	// force-stop or fatal error skips it, so an Ack can still be issued while or
+	// after Teardown runs. That is safe because of the wait group, not because of
+	// the ordering: an Ack already in flight is waited for below (wg), and one that
+	// starts after the plugin is released fails in preparePluginCall with
+	// plugin.ErrPluginNotRunning, which persists no position, so the records
+	// replay (at-least-once).
 	timeout := s.teardownFlushTimeout
 	if timeout <= 0 {
 		timeout = DefaultTeardownFlushTimeout
@@ -377,7 +535,11 @@ func (s *Source) Teardown(ctx context.Context) error {
 	// before we cancel the stream and tear the plugin down. deadline anchors
 	// that single budget.
 	deadline := time.Now().Add(timeout)
-	s.Instance.persister.Flush(ctx)
+	// Flush with a detached context, as ConnectorStopped does: ctx is the
+	// connector context, which a force-stop cancels, and a canceled context
+	// would fail NewTransaction on a ctx-aware store and with it every
+	// connector sharing the batch. The wait below still honors ctx.
+	s.Instance.persister.Flush(context.Background())
 	if err := s.Instance.persister.WaitPendingWritesContext(ctx, timeout); err != nil {
 		// Bounded-wait fallback (see doc comment above): proceed with
 		// teardown rather than hang. The deferred ack for whatever is still
@@ -391,6 +553,12 @@ func (s *Source) Teardown(ctx context.Context) error {
 			Dur("timeout", timeout).
 			Msg("timed out waiting for the final flush/deferred ack before tearing down source connector plugin; proceeding with teardown anyway (safe: at worst a benign duplicate on restart, never a gap — see Teardown's doc comment)")
 	}
+
+	// Join flush-on-wait goroutines inside the same budget. FinalizeAckRelease
+	// above already stopped new requests. One can still be inside Flush,
+	// blocked on the previous store write; it then outlives Teardown by at
+	// most that write and holds no Source lock.
+	s.waitAckFlushes(time.Until(deadline))
 
 	// The forced flush above has run its onPersistFlushed callbacks (waited on
 	// by WaitPendingWritesContext), so the final durable positions are now
@@ -437,6 +605,25 @@ func (s *Source) Teardown(ctx context.Context) error {
 		<-s.deliveryDone
 	}
 
+	// Stop admitting plugin calls before waiting for the running ones. Without
+	// this, a Read from the source node's fetch goroutine can pass
+	// preparePluginCall (plugin still set) and wg.Add(1) while wg.Wait below
+	// is already running, so it reaches the plugin as Teardown tears it down:
+	// a data race on the WaitGroup that the race detector reports (about 1 in
+	// 300 runs of TestPoisonRecord_DefaultDLQ_RecoversForever), and a call on
+	// a closed plugin. A call refused here persists nothing, so its records
+	// replay (invariant 3, at-least-once).
+	s.Instance.Lock()
+	if s.plugin == nil {
+		s.Instance.Unlock()
+		return plugin.ErrPluginNotRunning
+	}
+	s.pluginClosing = true
+	s.Instance.Unlock()
+	if s.testBeforePluginWait != nil {
+		s.testBeforePluginWait()
+	}
+
 	// wait for any calls to the plugin to stop running (e.g. Stop, or a Read
 	// that was blocked waiting for a record that will never come, now
 	// unblocked by the stopStream call above)
@@ -455,8 +642,21 @@ func (s *Source) Teardown(ctx context.Context) error {
 	s.Instance.connector = nil
 	s.Instance.persister.ConnectorStopped()
 
+	// A final position write that failed during teardown (reportPersistError)
+	// means the stop was not clean: the last positions are not durable and
+	// their acks were withheld. Report it rather than a successful teardown.
+	s.ackMu.Lock()
+	persistErr := s.pendingPersistErr
+	s.ackMu.Unlock()
+	if persistErr != nil {
+		persistErr = cerrors.Errorf("failed to persist source connector position during teardown: %w", persistErr)
+	}
+
 	if err != nil {
-		return cerrors.Errorf("could not tear down source connector plugin: %w", err)
+		return cerrors.Join(cerrors.Errorf("could not tear down source connector plugin: %w", err), persistErr)
+	}
+	if persistErr != nil {
+		return persistErr
 	}
 
 	s.Instance.logger.Info(ctx).Msg("source connector plugin successfully torn down")
@@ -474,18 +674,57 @@ func (s *Source) Read(ctx context.Context) ([]opencdc.Record, error) {
 		return nil, cerrors.Errorf("source stream not open: %w", connectorPlugin.ErrStreamNotOpen)
 	}
 
-	resp, err := s.stream.Recv()
+	// stream.Recv does not observe ctx, so it runs in its own goroutine and
+	// Read selects on its result and ctx.Done(). A receive whose Read was
+	// canceled stays pending and is picked up by the next Read, so records
+	// the plugin sends in the meantime are not dropped.
+	if s.pendingRecv == nil {
+		s.pendingRecv = s.recv()
+	}
+	var res recvResult
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res = <-s.pendingRecv:
+		s.pendingRecv = nil
+	}
+	resp, err := res.resp, res.err
 	if err != nil {
 		return nil, err
 	}
 
 	now := strconv.FormatInt(time.Now().UnixNano(), 10)
-	for _, r := range resp.Records {
-		s.sanitizeRecord(&r, now)
+	// Index into the slice: a range variable is a copy, so sanitizing &r
+	// would drop every assignment to the record itself (#3107).
+	for i := range resp.Records {
+		s.sanitizeRecord(&resp.Records[i], now)
 	}
 
 	s.Instance.inspector.Send(ctx, resp.Records)
 	return resp.Records, nil
+}
+
+// recvResult is the outcome of a single stream.Recv call.
+type recvResult struct {
+	resp pconnector.SourceRunResponse
+	err  error
+}
+
+// recv starts a stream.Recv call in a separate goroutine and returns a channel
+// that receives its result. The call is tracked in wg, so Teardown waits for
+// it (it returns once stopStream closes the stream) before tearing down the
+// plugin. It must only be called while a plugin call is in flight (see
+// preparePluginCall).
+func (s *Source) recv() <-chan recvResult {
+	ch := make(chan recvResult, 1)
+	stream := s.stream
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		resp, err := stream.Recv()
+		ch <- recvResult{resp: resp, err: err}
+	}()
+	return ch
 }
 
 // Ack acknowledges that the records at the given positions were fully
@@ -515,6 +754,35 @@ func (s *Source) Read(ctx context.Context) ([]opencdc.Record, error) {
 // bounded, tunable, and the entire trade this fix makes (see the design
 // doc's Decision section).
 func (s *Source) Ack(ctx context.Context, p []opencdc.Position) error {
+	n := len(p)
+	// Bytes are the sum of len(position): one sequential pass over the slice
+	// headers (a few microseconds for 8,192 positions). int64 so linux/386
+	// cannot wrap.
+	var b int64
+	for _, pos := range p {
+		b += int64(len(pos))
+	}
+	// Invariant 7 / #3446: bound the positions and position bytes admitted but
+	// not yet received by the plugin, so a plugin that acks slower than records
+	// are delivered slows the pipeline instead of growing memory until the
+	// process is killed. The wait holds no lock and no wg slot (see admitAck,
+	// where the guard markers sit on the wait itself).
+	if err := s.admitAck(ctx, n, b); err != nil {
+		return err
+	}
+	s.notePositionBytes(p)
+	// Until the positions are queued in pendingAcks they are this call's to
+	// release; once queued, delivery (or teardown) releases them.
+	owned := true
+	defer func() {
+		if owned {
+			s.ackMu.Lock()
+			// guard: source-ack-bytes-release-unregistered tests=^TestSource_AckBacklogBytesReturnToZero$
+			s.releaseAckLocked(n, b)
+			s.ackMu.Unlock()
+		}
+	}()
+
 	cleanup, err := s.preparePluginCall()
 	defer cleanup()
 	if err != nil {
@@ -529,7 +797,7 @@ func (s *Source) Ack(ctx context.Context, p []opencdc.Position) error {
 	// can safely prepare the connector before it stores it
 	s.Instance.Lock()
 	defer s.Instance.Unlock()
-	s.Instance.State = SourceState{Position: p[len(p)-1]}
+	s.Instance.setState(SourceState{Position: p[len(p)-1]})
 
 	// Invariant 4 (per-partition/per-connector ordering): queue this ack
 	// under the same lock used to update state and register the persist
@@ -540,16 +808,20 @@ func (s *Source) Ack(ctx context.Context, p []opencdc.Position) error {
 	s.ackMu.Lock()
 	s.nextAckSeq++
 	seq := s.nextAckSeq
-	s.pendingAcks = append(s.pendingAcks, pendingAck{seq: seq, positions: p})
+	s.pendingAcks = append(s.pendingAcks, pendingAck{seq: seq, positions: p, bytes: b})
+	s.ackPendingBytes += b
+	s.ackUnrequestedBytes += b
+	owned = false
 	s.ackMu.Unlock()
 
-	err = s.Instance.persister.Persist(ctx, s.Instance, func(err error) {
+	// The call covers every position in the batch (len(p)), so the persister's
+	// count threshold bounds positions, not calls.
+	err = s.Instance.persister.Persist(ctx, s.Instance, len(p), func(err error) {
 		s.onPersistFlushed(seq, err)
 	})
 	if err != nil {
 		return cerrors.Errorf("failed to persist source connector: %w", err)
 	}
-
 	return nil
 }
 
@@ -576,12 +848,13 @@ func (s *Source) Ack(ctx context.Context, p []opencdc.Position) error {
 // double-send and never a gap.
 func (s *Source) onPersistFlushed(seq uint64, err error) {
 	if err != nil {
-		// Durability failed: propagate so the runtime can fail the
-		// connector/pipeline, exactly as before this fix. Invariant 1: never
-		// ack the plugin for a write that did not durably land — the queued
-		// positions stay queued; there is nothing safe to send, and this
-		// connector is on its way down regardless.
-		s.errs <- err
+		// Invariant 1: never ack the plugin for a write that did not durably
+		// land. The queued positions stay queued and are not handed to the
+		// delivery goroutine. A later successful flush of this connector
+		// writes its cumulative (later) position, which covers these seqs, so
+		// releasing them then is safe; until then nothing is sent.
+		// Invariant 3: the failure is surfaced, not dropped (#2925).
+		s.reportPersistError(seq, err)
 		return
 	}
 
@@ -589,6 +862,11 @@ func (s *Source) onPersistFlushed(seq uint64, err error) {
 	s.ackMu.Lock()
 	if seq > s.durableAckSeq {
 		s.durableAckSeq = seq
+	}
+	if s.pendingPersistErr != nil && s.durableAckSeq >= s.pendingPersistErrSeq {
+		// A later cumulative state landed; the earlier failure no longer
+		// leaves anything undurable (see reportPersistError).
+		s.pendingPersistErr = nil
 	}
 	i := 0
 	for ; i < len(s.pendingAcks) && s.pendingAcks[i].seq <= s.durableAckSeq; i++ {
@@ -602,9 +880,34 @@ func (s *Source) onPersistFlushed(seq uint64, err error) {
 		// #2680 flagged). If Teardown has already begun draining
 		// (deferredAckClosed), the positions are still durable, so dropping
 		// their ack now is benign — restart re-delivers.
+		pa := s.pendingAcks[i]
+		// The unit is durable: it is no longer pending. A skipped wake here
+		// is safe, because it can only turn the flush condition from true to
+		// false.
+		s.ackPendingBytes -= pa.bytes
+		// Exact: a request sets ackFlushReqSeq to nextAckSeq, so every unit
+		// appended before it is on the requested side, and only a unit
+		// appended after it (seq > ackFlushReqSeq) is still in
+		// ackUnrequestedBytes. A would-be negative value is drift.
+		if pa.seq > s.ackFlushReqSeq {
+			s.ackUnrequestedBytes -= pa.bytes
+			if s.ackUnrequestedBytes < 0 {
+				s.ackAccountingErrorLocked("unrequested bytes went below zero")
+				s.ackUnrequestedBytes = 0
+			}
+		}
+		if s.ackPendingBytes < 0 {
+			s.ackAccountingErrorLocked("pending bytes went below zero")
+			s.ackPendingBytes = 0
+		}
 		if !s.deferredAckClosed {
-			s.deferredAckQueue = append(s.deferredAckQueue, s.pendingAcks[i].positions)
+			s.deferredAckQueue = append(s.deferredAckQueue, ackUnit{positions: pa.positions, bytes: pa.bytes})
 			appended = true
+		} else {
+			// Not delivered (teardown has closed the queue): it leaves the
+			// backlog here, or a waiter could never be admitted.
+			// guard: source-ack-bytes-release-closed tests=^TestSource_AckBacklogBytesReturnToZero$
+			s.releaseAckLocked(len(pa.positions), pa.bytes)
 		}
 	}
 	s.pendingAcks = s.pendingAcks[i:]
@@ -613,6 +916,36 @@ func (s *Source) onPersistFlushed(seq uint64, err error) {
 	if appended {
 		s.signalDelivery()
 	}
+}
+
+// reportPersistError surfaces a failed position/state write for this source.
+// While the plugin is running it sends err on errs, which the source node
+// reads and turns into a pipeline failure. Once persistErrs is stopped
+// (teardown started, or Open failed) nothing reads errs, so the error is
+// kept for Teardown to return, unless a flush that reached supersededAt has
+// already landed since. It never blocks forever: it runs inside a persister
+// callback (see persistErrReporter).
+//
+// Invariant 3: a failed position write is surfaced, never dropped silently,
+// while it still leaves positions undurable.
+func (s *Source) reportPersistError(supersededAt uint64, err error) {
+	if s.persistErrs.send(err) {
+		return
+	}
+	s.ackMu.Lock()
+	superseded := s.durableAckSeq >= supersededAt
+	if !superseded {
+		s.pendingPersistErr = cerrors.Join(s.pendingPersistErr, err)
+		s.pendingPersistErrSeq = max(s.pendingPersistErrSeq, supersededAt)
+	}
+	s.ackMu.Unlock()
+	if superseded {
+		s.Instance.logger.Warn(context.Background()).Err(err).
+			Msg("source connector position write failed, but a later write has already landed; nothing is left undurable")
+		return
+	}
+	s.Instance.logger.Err(context.Background(), err).
+		Msg("failed to persist source connector position while stopping; its pending acks were not sent to the plugin")
 }
 
 // signalDelivery wakes the deferred-ack delivery goroutine without blocking.
@@ -650,8 +983,15 @@ func (s *Source) deliverDeferredAcks() {
 		closed := s.deferredAckClosed
 		s.ackMu.Unlock()
 
-		for _, positions := range queue {
-			s.deliverOneAck(positions)
+		for _, unit := range queue {
+			s.deliverOneAck(unit.positions)
+			// Whatever the outcome (delivered, io.EOF, exhausted, dropped in
+			// teardown) these positions are done: release them so admitAck
+			// can make progress without any further Ack (liveness, #3446).
+			s.ackMu.Lock()
+			// guard: source-ack-bytes-release-delivered tests=^TestSource_AckBacklogBytesReturnToZero$
+			s.releaseAckLocked(len(unit.positions), unit.bytes)
+			s.ackMu.Unlock()
 		}
 
 		if len(queue) > 0 {
@@ -694,6 +1034,12 @@ func (s *Source) deliverDeferredAcks() {
 // unbuffered errs channel that nothing is reading, a self-inflicted deadlock.
 // The stream must stay open during Teardown's bounded drain (Teardown cancels
 // streamCtx only after that drain) precisely so these final sends can succeed.
+//
+// A Send that fails with io.EOF is never retried, running or tearing down: the
+// plugin has ended the stream, so the ack cannot be delivered by any retry.
+// It stays undelivered (see onAckStreamClosed), which is the same benign
+// duplicate-on-restart outcome as a teardown drop, reached without spending
+// the teardown budget on backoff (#2900).
 func (s *Source) deliverOneAck(positions []opencdc.Position) {
 	attempt := 0
 	for {
@@ -720,6 +1066,17 @@ func (s *Source) deliverOneAck(positions []opencdc.Position) {
 			return
 		}
 
+		// io.EOF means the plugin side ended the stream (its Run returned).
+		// That is terminal on both transports: gRPC's SendMsg returns io.EOF
+		// once the server has finished the RPC and on every Send after it,
+		// and the in-memory builtin stream does the same once closed. No
+		// retry can deliver this ack, so retrying only burned Teardown's
+		// whole budget (#2900).
+		if cerrors.Is(sendErr, io.EOF) {
+			s.onAckStreamClosed(positions, sendErr)
+			return
+		}
+
 		attempt++
 		if attempt >= s.maxDeferredAckRetries() {
 			// Retries exhausted. Escalate only if the plugin is genuinely
@@ -743,6 +1100,36 @@ func (s *Source) deliverOneAck(positions []opencdc.Position) {
 	}
 }
 
+// onAckStreamClosed handles a deferred ack whose Send failed because the
+// plugin ended the run stream. The ack is not delivered and is not retried.
+//
+// Invariant 1 still holds: nothing was sent, so the plugin was never told it
+// may commit past these positions upstream. Invariant 3 holds because the
+// positions are already durable in Conduit: on restart the plugin is opened
+// from them, and anything its upstream had not committed is read again (a
+// duplicate, never a gap).
+//
+// It is deliberately not escalated on errs. The stream ending is already
+// surfaced by Read: the node is always reading, and Recv on an ended stream
+// returns the plugin's own error (or io.EOF for a clean return). An escalated
+// io.EOF here would race that real cause to the node and could win, so a
+// fatal plugin error would be reported as a retryable EOF and the pipeline
+// would recover instead of degrading (#1659 is about exactly that cause).
+//
+// The first such failure is logged as a warning; later acks on the same
+// ended stream are logged at debug level only.
+func (s *Source) onAckStreamClosed(positions []opencdc.Position, sendErr error) {
+	if !s.ackStreamClosed.CompareAndSwap(false, true) {
+		s.Instance.logger.Debug(context.Background()).
+			Int("positions", len(positions)).
+			Msg("source connector plugin closed its stream; deferred ack not delivered")
+		return
+	}
+	s.Instance.logger.Warn(context.Background()).Err(sendErr).
+		Int("positions", len(positions)).
+		Msg("source connector plugin closed its stream before acks could be delivered; the plugin will replay from the last durable position on restart")
+}
+
 // streamTornDown reports whether the plugin stream's context has been canceled
 // (by stopStream in Teardown or run's error path). Once it has, a stream.Send
 // resolves to ctx.Canceled rather than an actual delivery, so the delivery
@@ -760,18 +1147,26 @@ func (s *Source) streamTornDown() bool {
 }
 
 // escalateDeferredAckFailure surfaces a deferred-ack delivery failure to the
-// node via errs. It selects on streamCtx.Done() so that if teardown begins
-// while it is trying to escalate (the node having stopped reading errs), it
-// abandons the escalation instead of blocking forever — keeping the delivery
-// goroutine leak-free.
+// node via errs. It gives up as soon as Teardown starts (persistErrs stopped:
+// the node has stopped reading errs) or the stream is canceled, so the
+// delivery goroutine never blocks forever. Giving up at Teardown's start, not
+// only at stopStream, matters: stopStream runs after Teardown's drain wait,
+// which waits for this goroutine, so an escalation that waited for stopStream
+// held up the drain for the whole teardown budget (#2900).
 func (s *Source) escalateDeferredAckFailure(err error) {
-	if s.streamCtx == nil {
-		s.errs <- err
-		return
+	if s.testEscalating != nil {
+		s.testEscalating()
+	}
+	var streamDone <-chan struct{}
+	if s.streamCtx != nil {
+		streamDone = s.streamCtx.Done()
 	}
 	select {
 	case s.errs <- err:
-	case <-s.streamCtx.Done():
+	case <-s.persistErrs.stopped:
+		s.Instance.logger.Warn(context.Background()).Err(err).
+			Msg("source connector is tearing down; deferred ack delivery failure not escalated")
+	case <-streamDone:
 	}
 }
 
@@ -851,12 +1246,15 @@ func (s *Source) warnDeliveryDrainTimedOut(ctx context.Context) {
 }
 
 func (s *Source) OnDelete(ctx context.Context) (err error) {
+	// The lock is taken before LastActiveConfig is read: Open writes it (and
+	// Instance.connector) while holding the write lock, so reading it
+	// unsynchronized races with a concurrent start.
+	s.Instance.Lock()
+	defer s.Instance.Unlock()
+
 	if s.Instance.LastActiveConfig.Settings == nil {
 		return nil // the connector was never started, nothing to trigger
 	}
-
-	s.Instance.Lock()
-	defer s.Instance.Unlock()
 
 	s.Instance.logger.Debug(ctx).Msg("dispensing source connector plugin")
 	s.plugin, err = s.dispenser.DispenseSource()
@@ -875,7 +1273,10 @@ func (s *Source) OnDelete(ctx context.Context) (err error) {
 		s.Instance.logger.Err(ctx, tdErr).Msg("could not tear down source connector plugin")
 	})
 	if err != nil {
-		return cerrors.Errorf("could not trigger lifecycle event: %w", err)
+		// Redacted here, as in configure, open and run: the plugin's error
+		// text can echo the resolved settings this event was built from, and
+		// those carry env-expanded secrets (#2566).
+		return cerrors.Errorf("could not trigger lifecycle event: %w", s.Instance.redactError(err))
 	}
 
 	return nil
@@ -888,6 +1289,13 @@ func (s *Source) preparePluginCall() (func(), error) {
 	s.Instance.RLock()
 	defer s.Instance.RUnlock()
 	if s.plugin == nil {
+		return func() { /* do nothing */ }, plugin.ErrPluginNotRunning
+	}
+	// Invariant 3: no plugin call may start once Teardown is waiting for the
+	// in-flight ones; wg.Add concurrent with wg.Wait is a race, and the call
+	// would run against a plugin that is being torn down.
+	// guard: source-teardown-refuses-new-plugin-calls tests=^TestSource_Teardown_RefusesPluginCallsWhileDraining$
+	if s.pluginClosing {
 		return func() { /* do nothing */ }, plugin.ErrPluginNotRunning
 	}
 	// increase wait group so Teardown knows a call to the plugin is running
@@ -905,9 +1313,13 @@ func (s *Source) state() SourceState {
 
 func (s *Source) configure(ctx context.Context) error {
 	s.Instance.logger.Trace(ctx).Msg("configuring source connector plugin")
-	_, err := s.plugin.Configure(ctx, pconnector.SourceConfigureRequest{Config: s.Instance.Config.Settings})
+	settings, err := s.Instance.pluginSettings(s.Instance.Config.Settings, useConfigure, nil)
 	if err != nil {
-		return cerrors.Errorf("could not configure source connector plugin: %w", err)
+		return cerrors.Errorf("could not resolve source connector settings: %w", err)
+	}
+	_, err = s.plugin.Configure(ctx, pconnector.SourceConfigureRequest{Config: settings})
+	if err != nil {
+		return cerrors.Errorf("could not configure source connector plugin: %w", connectorPlugin.MapSDKCode(s.Instance.redactError(err)))
 	}
 	return nil
 }
@@ -918,7 +1330,7 @@ func (s *Source) open(ctx context.Context) error {
 		Position: s.state().Position,
 	})
 	if err != nil {
-		return cerrors.Errorf("could not open source connector plugin: %w", err)
+		return cerrors.Errorf("could not open source connector plugin: %w", s.Instance.redactError(err))
 	}
 	return nil
 }
@@ -930,9 +1342,10 @@ func (s *Source) run(ctx context.Context) error {
 	err := s.plugin.Run(ctx, stream)
 	if err != nil {
 		stopStream()
-		return cerrors.Errorf("could not run source connector plugin: %w", err)
+		return cerrors.Errorf("could not run source connector plugin: %w", s.Instance.redactError(err))
 	}
 	s.stream = stream.Client()
+	s.pendingRecv = nil
 	s.stopStream = stopStream
 	s.streamCtx = ctx
 	return nil
@@ -941,6 +1354,29 @@ func (s *Source) run(ctx context.Context) error {
 func (s *Source) triggerLifecycleEvent(ctx context.Context, oldConfig, newConfig map[string]string) (ok bool, err error) {
 	if s.isEqual(oldConfig, newConfig) {
 		return false, nil // nothing to do, last active config is the same as current one
+	}
+
+	// Invariant (settings boundary): the plugin gets the same vetted, resolved
+	// settings it gets in Configure, never the raw stored text. A refusal here
+	// (for example a ${VAR} the operator has not allowed) fails the event.
+	oldConfig, err = s.Instance.pluginSettings(oldConfig, useEvent, nil)
+	if err != nil {
+		if newConfig == nil {
+			// "deleted": a setting that no longer resolves (a ${VAR} that left
+			// env.allow, or a path outside the allowed directories) must not
+			// make the connector undeletable. The plugin is not told, so its
+			// own cleanup (for example dropping a replication slot) does not
+			// run and has to be done by hand. Only the error is logged, never
+			// a setting value.
+			s.Instance.logger.Warn(ctx).Err(err).
+				Msg("skipping lifecycle event \"deleted\" on source connector plugin: its settings could not be resolved; plugin-side cleanup must be done manually")
+			return false, nil
+		}
+		return false, cerrors.Errorf("could not resolve the previous connector settings for the lifecycle event: %w", err)
+	}
+	newConfig, err = s.Instance.pluginSettings(newConfig, useEvent, nil)
+	if err != nil {
+		return false, cerrors.Errorf("could not resolve the connector settings for the lifecycle event: %w", err)
 	}
 
 	defer func() {
@@ -981,6 +1417,13 @@ func (s *Source) triggerLifecycleEvent(ctx context.Context, oldConfig, newConfig
 	case oldConfig != nil && newConfig == nil:
 		s.Instance.logger.Trace(ctx).Msg("triggering lifecycle event \"deleted\" on source connector plugin")
 		_, err := s.plugin.LifecycleOnDeleted(ctx, pconnector.SourceLifecycleOnDeletedRequest{Config: oldConfig})
+		// guard: connector-source-delete-hook-marks-instance tests=^TestService_Restore_AfterDeleteHook$
+		if !cerrors.Is(err, pconnector.ErrUnimplemented) {
+			// Invariant 3 (#3137): the plugin got the event and may have
+			// released what the position refers to, even if it failed. A
+			// restored instance must not start from that position.
+			s.Instance.deleteHookRan = true
+		}
 		if err != nil {
 			return false, cerrors.Errorf("error while triggering lifecycle event \"deleted\": %w", err)
 		}
@@ -1002,28 +1445,28 @@ func (s *Source) triggerLifecycleEvent(ctx context.Context, oldConfig, newConfig
 	}
 }
 
+// sanitizeRecord stamps the metadata Conduit guarantees on every record it
+// reads from a source: opencdc.readAt (when the connector did not set it) and
+// conduit.source.connector.id. It allocates the metadata map when the
+// connector left it nil.
+//
+// It deliberately leaves nil Key, Payload.Before and Payload.After nil. nil is
+// how "absent" travels through the engine and the SDK schema middleware, and
+// a zero-length RawData is a valid, present encoding (an empty key, a
+// zero-field record), so substituting one for the other would change what a
+// record means. See #3107.
+//
+// Invariant 6: Conduit adds metadata here but never rewrites the record's key
+// or payload.
 func (s *Source) sanitizeRecord(r *opencdc.Record, now string) {
-	if r.Key == nil {
-		r.Key = opencdc.RawData{}
-	}
-	if r.Payload.Before == nil {
-		r.Payload.Before = opencdc.RawData{}
-	}
-	if r.Payload.After == nil {
-		r.Payload.After = opencdc.RawData{}
-	}
 	if r.Metadata == nil {
-		r.Metadata = opencdc.Metadata{
-			opencdc.MetadataReadAt:                   now,
-			opencdc.MetadataConduitSourceConnectorID: s.Instance.ID,
-		}
-	} else {
-		if r.Metadata[opencdc.MetadataReadAt] == "" {
-			r.Metadata[opencdc.MetadataReadAt] = now
-		}
-		if r.Metadata[opencdc.MetadataConduitSourceConnectorID] == "" {
-			r.Metadata[opencdc.MetadataConduitSourceConnectorID] = s.Instance.ID
-		}
+		r.Metadata = make(opencdc.Metadata, 2)
+	}
+	if r.Metadata[opencdc.MetadataReadAt] == "" {
+		r.Metadata[opencdc.MetadataReadAt] = now
+	}
+	if r.Metadata[opencdc.MetadataConduitSourceConnectorID] == "" {
+		r.Metadata[opencdc.MetadataConduitSourceConnectorID] = s.Instance.ID
 	}
 }
 
@@ -1037,4 +1480,432 @@ func (*Source) isEqual(cfg1, cfg2 map[string]string) bool {
 		}
 	}
 	return (cfg1 != nil) == (cfg2 != nil)
+}
+
+// DefaultSourceAckBacklogLimit bounds the positions Source.Ack has admitted
+// that the plugin has not yet received. A call that does not fit waits, unless
+// the backlog is empty (so a single larger call is admitted alone). The backlog
+// therefore never exceeds max(limit, largest single Ack). It must stay well
+// above DefaultPersisterBundleCountThreshold, or a full backlog could be all
+// positions waiting on the persister's timer (pinned by
+// TestSource_LimitAboveBundleThreshold). See
+// docs/design-documents/20261130-bounded-source-ack-backlog.md.
+const DefaultSourceAckBacklogLimit = 40_000
+
+// AckWaitCanceledError is returned by Source.Ack when its context ended while
+// the call was waiting for the ack backlog to drain. Nothing was counted,
+// queued or persisted for that call. Callers treat it as a stop, not a
+// pipeline failure, so it never masks the real cause (#1659).
+type AckWaitCanceledError struct {
+	Err error
+}
+
+// AckWaitCanceledCode is the stable error code of AckWaitCanceledError.
+const AckWaitCanceledCode = "CONNECTOR_SOURCE_ACK_WAIT_CANCELED"
+
+func (e *AckWaitCanceledError) Error() string {
+	return AckWaitCanceledCode + ": source ack canceled while waiting for the ack backlog to drain: " + e.Err.Error()
+}
+
+func (e *AckWaitCanceledError) Unwrap() error { return e.Err }
+
+func (s *Source) ackLimit() int {
+	if s.ackBacklogLimit > 0 {
+		return s.ackBacklogLimit
+	}
+	return DefaultSourceAckBacklogLimit
+}
+
+// DefaultSourceAckBacklogBytes bounds the position bytes Source.Ack has
+// admitted that the plugin has not yet received. The count bound alone does
+// not bound memory: a Postgres position grows with its table count (14 KB at
+// 200 tables, 544 MiB at 40,000 positions). A call of b bytes is admitted
+// while ackBytes+b <= max(DefaultSourceAckBacklogBytes, 2*b), so the cap never
+// admits less than two of the largest Acks in flight and a single Ack larger
+// than the cap is admitted alone. Provisional until the 200-table benchmark
+// arms have run. See
+// docs/design-documents/20261130-bounded-source-ack-backlog.md, "Amendment: a
+// byte bound".
+const DefaultSourceAckBacklogBytes = 128 << 20
+
+// ackBytesCap is the byte bound admitAck reads. The cap gauge is set from the
+// same accessor, so what the harness scrapes is what admission uses.
+func (s *Source) ackBytesCap() int64 {
+	if s.ackBytesLimit > 0 {
+		return s.ackBytesLimit
+	}
+	return DefaultSourceAckBacklogBytes
+}
+
+// ackFlushOnWait reports whether an Ack that waits on bytes asks the
+// persister to flush. Always true in production; tests turn it off.
+func (s *Source) ackFlushOnWait() bool { return !s.ackFlushOnWaitOff }
+
+// ackWaitReason is the bound that held a waiting Ack. If both fail it is
+// ackWaitBytes, the one flush-on-wait acts on.
+type ackWaitReason int
+
+const (
+	ackWaitCount ackWaitReason = iota
+	ackWaitBytes
+)
+
+func (r ackWaitReason) String() string {
+	if r == ackWaitBytes {
+		return "bytes"
+	}
+	return "count"
+}
+
+// admitAck waits until n positions and b bytes fit in the ack backlog, then
+// counts them. The check, the increment and capturing the wake channel happen
+// under one ackMu hold, so there is no lost wakeup and two callers cannot both
+// pass a check only one fits. It runs before preparePluginCall and
+// Instance.Lock: a wait holding a wg slot would deadlock Teardown's wg.Wait,
+// and one holding Instance.Lock would deadlock the delivery goroutine's RLock.
+func (s *Source) admitAck(ctx context.Context, n int, b int64) error {
+	limit := s.ackLimit()
+	capBytes := s.ackBytesCap()
+	s.ackMu.Lock()
+	waited := false
+	reason := ackWaitCount
+	var start time.Time
+	for {
+		park := false
+		// Invariant 7 / #3446: wait while the call does not fit. Without this
+		// wait the backlog of positions the plugin has not received is
+		// unbounded.
+		// guard: source-ack-backlog-bound tests=^TestSource_AckBacklogIsBounded$
+		if s.ackReleases == 0 && !s.ackFinal && s.ackBacklog > 0 && s.ackBacklog+n > limit {
+			park = true
+			reason = ackWaitCount
+		}
+		// Invariant 7 / #3446 amendment: the same wait for bytes. The call is
+		// admitted while held bytes plus its own fit under max(cap, 2*b); one
+		// Ack larger than the cap is admitted when nothing is held.
+		// guard: source-ack-backlog-byte-bound tests=^TestSource_AckBacklogBytesAreBounded$
+		if s.ackReleases == 0 && !s.ackFinal && s.ackBytes+b > max(capBytes, 2*b) {
+			park = true
+			reason = ackWaitBytes
+		}
+		if !park {
+			break
+		}
+		logFull := false
+		backlog, held := s.ackBacklog, s.ackBytes
+		if !waited {
+			waited = true
+			start = time.Now()
+			logFull = s.ackBacklogFullLogLocked(start)
+		}
+		flush := s.requestAckFlushLocked(reason, b, capBytes)
+		wake := s.ackWakeLocked()
+		s.ackWaiters++
+		reqSeq := s.ackFlushReqSeq
+		s.ackMu.Unlock()
+		if flush {
+			s.Instance.logger.Debug(context.Background()).
+				Uint64("registered_seq", reqSeq).
+				Msg("source ack waiting on bytes: requesting a persister flush")
+			go s.flushOnWait() //nolint:gosec // the flush is the persister's own background write; it must outlive ctx
+		}
+		if logFull {
+			s.logAckBacklogFull(reason, backlog, limit, held, capBytes)
+		}
+		select {
+		case <-wake:
+		case <-ctx.Done():
+			s.ackMu.Lock()
+			s.ackWaiters--
+			s.ackMu.Unlock()
+			s.observeAckWait(start, reason)
+			return &AckWaitCanceledError{Err: ctx.Err()}
+		}
+		s.ackMu.Lock()
+		s.ackWaiters--
+	}
+	s.ackBacklog += n
+	s.ackBytes += b
+	backlog, held := s.ackBacklog, s.ackBytes
+	s.ackMu.Unlock()
+	s.setAckBacklogGauges(backlog, held)
+	if waited {
+		s.observeAckWait(start, reason)
+	}
+	return nil
+}
+
+// requestAckFlushLocked implements flush-on-wait: a waiter blocked on bytes asks
+// the persister to flush when the pending bytes that no request has covered
+// block it on their own. A flush frees no bytes; it makes pending units durable
+// so delivery can drain them. Only the persister's own atomic batch write runs,
+// so Invariants 1 and 5 are untouched. It reports whether the caller must start
+// flushOnWait (the WaitGroup slot is already added). Requires ackMu.
+func (s *Source) requestAckFlushLocked(reason ackWaitReason, b, capBytes int64) bool {
+	// guard: source-ack-byte-wait-flushes tests=^TestSource_AckByteWaitFlushesPersister$
+	if reason == ackWaitBytes && s.ackFlushOnWait() && !s.ackFlushOutstanding &&
+		s.ackUnrequestedBytes > 0 && s.ackUnrequestedBytes+b > max(capBytes, 2*b) &&
+		s.Instance != nil && s.Instance.persister != nil {
+		// nextAckSeq, not the registered seq: it matches zeroing
+		// ackUnrequestedBytes (every unit appended so far is now requested),
+		// which keeps that counter exact. A unit appended but not yet
+		// registered when Flush runs is covered by its own Persist arming
+		// the timer, as before.
+		s.ackFlushReqSeq = s.nextAckSeq
+		s.ackUnrequestedBytes = 0
+		s.ackFlushOutstanding = true
+		s.ackFlushRequests++
+		s.ackFlushWg.Add(1)
+		return true
+	}
+	return false
+}
+
+// flushOnWait runs on its own goroutine so the waiter stays interruptible by
+// its ctx and by a stop's release: Flush can block on the previous store write
+// while it holds the persister's mutex. It wakes nobody when it returns, since
+// the write has only been triggered; the wake for freed bytes comes from
+// onPersistFlushed and delivery. It does wake waiters once, after clearing the
+// outstanding mark, so a waiter refused a request meanwhile can ask again.
+func (s *Source) flushOnWait() {
+	defer s.ackFlushWg.Done()
+	s.ackMu.Lock()
+	s.ackFlushInFlight++
+	s.ackFlushInFlightMax = max(s.ackFlushInFlightMax, s.ackFlushInFlight)
+	s.ackMu.Unlock()
+	s.Instance.persister.Flush(context.Background())
+	if s.testAckFlushReturned != nil {
+		s.testAckFlushReturned()
+	}
+	s.ackMu.Lock()
+	s.ackFlushInFlight--
+	s.ackFlushOutstanding = false
+	// Invariant 7 / #3667: a waiter that parked while this flush was still
+	// marked outstanding was refused its own flush request, and delivery has
+	// nothing left to release when every held byte is a unit registered after
+	// this request. Clearing the mark is the only event that lets that waiter
+	// request one, so it must wake the waiters to re-evaluate. Without it the
+	// Ack stays parked until something unrelated releases bytes.
+	// guard: source-ack-flush-done-wakes tests=^TestSource_AckParkedDuringOutstandingFlushIsWoken$
+	if s.ackWaiters > 0 {
+		s.broadcastAckWakeLocked()
+	}
+	s.ackMu.Unlock()
+}
+
+// waitAckFlushes joins the flush-on-wait goroutines, giving up after timeout.
+func (s *Source) waitAckFlushes(timeout time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		s.ackFlushWg.Wait()
+		close(done)
+	}()
+	if timeout < 0 {
+		timeout = 0
+	}
+	t := time.NewTimer(timeout)
+	defer t.Stop()
+	select {
+	case <-done:
+	case <-t.C:
+		if s.Instance != nil {
+			s.Instance.logger.Warn(context.Background()).
+				Dur("timeout", timeout).
+				Msg("timed out waiting for a requested persister flush during teardown; it finishes when the store write does")
+		}
+	}
+}
+
+// ackAccountingErrorLocked reports a clamp or heal of the ack backlog
+// counters. They are an engine bug, not input: the counter is clamped so
+// admission cannot wedge, but never silently. Requires ackMu.
+func (s *Source) ackAccountingErrorLocked(msg string) {
+	if s.testAckAccountingErr != nil {
+		s.testAckAccountingErr(msg)
+	}
+	s.ackMetrics()
+	s.ackAcctErrs.Inc()
+	if s.ackAccountingErrLogged || s.Instance == nil {
+		return
+	}
+	s.ackAccountingErrLogged = true
+	s.Instance.logger.Error(context.Background()).
+		Str("code", AckBytesAccountingCode).
+		Int("held_count", s.ackBacklog).
+		Int64("held_bytes", s.ackBytes).
+		Msg("source ack backlog counters drifted and were reset: " + msg)
+}
+
+// AckBytesAccountingCode is the stable error code logged when the ack backlog
+// counters drift and are clamped or healed.
+const AckBytesAccountingCode = "CONNECTOR_SOURCE_ACK_BYTES_ACCOUNTING"
+
+// notePositionBytes records the size of the last position of an Ack call when
+// it is the largest seen. One len per call, not per position: the bound is in
+// positions and this gauge says what a position costs (#3446).
+func (s *Source) notePositionBytes(p []opencdc.Position) {
+	if len(p) == 0 {
+		return
+	}
+	l := int64(len(p[len(p)-1]))
+	for {
+		cur := s.posBytesMax.Load()
+		if l <= cur {
+			return
+		}
+		if s.posBytesMax.CompareAndSwap(cur, l) {
+			s.ackMetrics()
+			s.posBytesGauge.Set(float64(l))
+			return
+		}
+	}
+}
+
+// releaseAckLocked removes n positions and b bytes from the backlog and wakes
+// parked Ack calls if there are any. b is the number stored when the call was
+// admitted, so no call site can release the count and forget the bytes.
+// A subtraction that would go below zero, or a residue at an empty count, is
+// an engine bug: it is clamped, healed and reported (see
+// ackAccountingErrorLocked). Requires ackMu.
+func (s *Source) releaseAckLocked(n int, b int64) {
+	s.ackBacklog -= n
+	s.ackBytes -= b
+	if s.ackBacklog < 0 {
+		s.ackAccountingErrorLocked("backlog count went below zero")
+		s.ackBacklog = 0
+	}
+	if s.ackBytes < 0 {
+		s.ackAccountingErrorLocked("backlog bytes went below zero")
+		s.ackBytes = 0
+	}
+	if s.ackBacklog == 0 && (s.ackBytes != 0 || s.ackPendingBytes != 0 || s.ackUnrequestedBytes != 0) {
+		// Nothing is held, so any residue is drift. Zero it so it can never
+		// wedge admission, and say so.
+		s.ackAccountingErrorLocked("byte residue at an empty backlog")
+		s.ackBytes, s.ackPendingBytes, s.ackUnrequestedBytes = 0, 0, 0
+	}
+	if s.ackWaiters > 0 {
+		s.broadcastAckWakeLocked()
+	}
+	s.setAckBacklogGauges(s.ackBacklog, s.ackBytes)
+}
+
+// broadcastAckWakeLocked wakes every parked Ack call. Requires ackMu.
+func (s *Source) broadcastAckWakeLocked() {
+	if s.ackWake != nil {
+		close(s.ackWake)
+	}
+	s.ackWake = make(chan struct{})
+}
+
+// ackWakeLocked returns the current wake channel, creating it if a Source was
+// built without the constructor (tests). Requires ackMu.
+func (s *Source) ackWakeLocked() chan struct{} {
+	if s.ackWake == nil {
+		s.ackWake = make(chan struct{})
+	}
+	return s.ackWake
+}
+
+func (s *Source) ackMetrics() {
+	s.ackMetricsOnce.Do(func() {
+		id := ""
+		if s.Instance != nil {
+			id = s.Instance.ID
+		}
+		s.ackGauge = measure.SourceAckBacklogGauge.WithValues(id)
+		s.ackBytesGauge = measure.SourceAckBacklogBytesGauge.WithValues(id)
+		s.ackWaitTimers[ackWaitCount] = measure.SourceAckWaitTimer.WithValues(id, ackWaitCount.String())
+		s.ackWaitTimers[ackWaitBytes] = measure.SourceAckWaitTimer.WithValues(id, ackWaitBytes.String())
+		s.ackAcctErrs = measure.SourceAckAccountingErrorsCounter.WithValues(id)
+		s.posBytesGauge = measure.SourcePositionBytesMax.WithValues(id)
+	})
+}
+
+func (s *Source) setAckBacklogGauges(backlog int, held int64) {
+	s.ackMetrics()
+	s.ackGauge.Set(float64(backlog))
+	s.ackBytesGauge.Set(float64(held))
+}
+
+// setAckBoundGauges publishes the bounds admission uses, from the same
+// accessors admitAck reads, so a build that changes one and not the other is
+// visible to the benchmark harness.
+func (s *Source) setAckBoundGauges() {
+	id := ""
+	if s.Instance != nil {
+		id = s.Instance.ID
+	}
+	measure.SourceAckBacklogBytesCapGauge.WithValues(id).Set(float64(s.ackBytesCap()))
+	on := 0.0
+	if s.ackFlushOnWait() {
+		on = 1
+	}
+	measure.SourceAckFlushOnWaitGauge.WithValues(id).Set(on)
+}
+
+func (s *Source) observeAckWait(start time.Time, reason ackWaitReason) {
+	s.ackMetrics()
+	s.ackWaitTimers[reason].UpdateSince(start)
+}
+
+// ackBacklogFullLogLocked reports whether the "backlog full" info log is due
+// (first wait, then at most once a minute). Requires ackMu; the caller logs
+// after unlocking.
+func (s *Source) ackBacklogFullLogLocked(now time.Time) bool {
+	if !s.ackFullLoggedAt.IsZero() && now.Sub(s.ackFullLoggedAt) < time.Minute {
+		return false
+	}
+	s.ackFullLoggedAt = now
+	return true
+}
+
+func (s *Source) logAckBacklogFull(reason ackWaitReason, backlog, limit int, heldBytes, capBytes int64) {
+	if s.Instance == nil {
+		return
+	}
+	s.Instance.logger.Info(context.Background()).
+		Str("reason", reason.String()).
+		Int("backlog", backlog).
+		Int("limit", limit).
+		Int64("held_bytes", heldBytes).
+		Int64("cap_bytes", capBytes).
+		Msg("source ack backlog full: pipeline running at the connector's ack rate (see docs/operations/source-ack-backlog.md)")
+}
+
+// ReleaseAckWaiters turns the ack backlog bound off for one stop and wakes
+// every parked Ack call, which is then admitted (and still counted). A stop
+// calls it before anything that could wait on a parked Ack (Worker.Stop's
+// processing lock, the classic stop control message), so a plugin whose acks
+// hang cannot make a stop slower than before #3446.
+//
+// The returned rearm undoes exactly this release and is safe to call more than
+// once; a stop calls it when it fails before teardown commits, so the bound is
+// never left off while the pipeline keeps running. Releases are counted, so one
+// stop re-arming cannot re-park acks another in-flight stop relies on. It does
+// not set tearingDown: delivery failures still escalate while running.
+func (s *Source) ReleaseAckWaiters() (rearm func()) {
+	s.ackMu.Lock()
+	s.ackReleases++
+	s.broadcastAckWakeLocked()
+	s.ackMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.ackMu.Lock()
+			if s.ackReleases > 0 {
+				s.ackReleases--
+			}
+			s.ackMu.Unlock()
+		})
+	}
+}
+
+// FinalizeAckRelease turns the ack backlog bound off for good and wakes every
+// parked Ack call. Teardown and a force-stop call it; nothing re-arms after it.
+func (s *Source) FinalizeAckRelease() {
+	s.ackMu.Lock()
+	s.ackFinal = true
+	s.broadcastAckWakeLocked()
+	s.ackMu.Unlock()
 }

@@ -12,13 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package lifecycle contains the logic to manage the lifecycle of pipelines.
-// It is responsible for starting, stopping and managing pipelines.
 package lifecycle
 
 import (
 	"context"
-	"crypto/sha256"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -32,7 +29,9 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/metrics/measure"
 	lifecyclev1 "github.com/conduitio/conduit/pkg/lifecycle"
 	"github.com/conduitio/conduit/pkg/lifecycle-poc/funnel"
+	"github.com/conduitio/conduit/pkg/lifecycle/recoverytrack"
 	"github.com/conduitio/conduit/pkg/pipeline"
+	"github.com/conduitio/conduit/pkg/plugin"
 	connectorPlugin "github.com/conduitio/conduit/pkg/plugin/connector"
 	"github.com/conduitio/conduit/pkg/processor"
 	"github.com/jpillora/backoff"
@@ -64,6 +63,14 @@ type FailureHandler func(FailureEvent)
 // Service manages pipelines.
 type Service struct {
 	logger log.CtxLogger
+
+	// syncDestinationTasks, set only by tests, keeps a single destination on
+	// the synchronous write-and-wait path that destination fan-out still uses
+	// (no flusher, so the worker's processing lock is held across a write and
+	// its acks). Tests of Worker.Stop's lock-acquisition and partial-arming
+	// paths wedge a write to hold that lock; with the write-ahead (#2990) a
+	// single destination's write is on the flusher and holds nothing.
+	syncDestinationTasks bool
 
 	// errRecoveryCfg configures the bounded-backoff auto-recovery loop that
 	// restarts a pipeline after a transient (non-fatal) error. Shared with the
@@ -109,6 +116,28 @@ type Service struct {
 	// docs/design-documents/20260706-forceful-stop-test-determinism.md.
 	terminalErrors *csync.Map[string, error]
 
+	// lastRun holds, per pipeline ID, the runChain of the run most recently
+	// published to runningPipelines (its tomb, and those of the earlier runs
+	// still alive when it was published). It outlives the runningPipelines entry:
+	// the cleanup goroutine deletes that entry before it is done (the
+	// OnFailure handlers run after it), so WaitPipeline waits for these tombs to
+	// die rather than trusting the missing entry (#3087, same field as
+	// pkg/lifecycle). Written under publishMu, next to the runningPipelines
+	// entry.
+	lastRun *csync.Map[string, *runChain]
+
+	// testWaitPipelineLookedUp, if set, is called by WaitPipeline right after
+	// its lookups, with whether it found a live entry. It lets a test know
+	// which path WaitPipeline took before changing what it waits for. Nil in
+	// production: only this package's tests set it.
+	testWaitPipelineLookedUp func(live bool)
+
+	// testGracefulStopReturned, if set, is called by Shutdown's graceful-stop
+	// goroutine right after its StopAll returns. It lets a test hold that
+	// goroutine open to show whether Shutdown joins it (#3492). Nil in
+	// production: only this package's tests set it.
+	testGracefulStopReturned func()
+
 	// testWorkersReleased, if set, is called synchronously from runPipeline
 	// immediately after this run's worker goroutines are released (i.e.
 	// right after close(registered)) — the earliest instant a worker could
@@ -131,6 +160,51 @@ type Service struct {
 	// is no production code path that can set or read it.
 	testWorkersReleased func(rp *runnablePipeline)
 
+	// statusWriteTimeout overrides the package's statusWriteTimeout when
+	// positive. Zero in production; only this package's tests set it.
+	statusWriteTimeout time.Duration
+
+	// starting holds the reservation of every Start that has been admitted
+	// and has not yet published its run. Guarded by publishMu. See
+	// admission.go.
+	starting map[string]*reservation
+
+	// mutating counts the orchestrator calls that are writing a pipeline's
+	// config, per pipeline ID. Guarded by publishMu. reserve refuses a Start
+	// while an entry exists; TryLockForMutation refuses to add one while a
+	// run does.
+	//
+	// Lock ordering (#2961): the only order that exists is statusLock ->
+	// publishMu (fencing.go). TryLockForMutation and its unlock take publishMu
+	// alone and call nothing while holding it. The orchestrator holds no mutex
+	// of its own across a config write: what it holds is this counter, which
+	// is data under publishMu, not a lock a Start can block on. Start never
+	// waits for a mutation (it is refused), so no wait-for edge runs from the
+	// lifecycle to the orchestrator and a cycle cannot form.
+	mutating map[string]int
+
+	// testAtReservation, if set, is called by reserve before it takes
+	// publishMu. testAfterBackoffWait, if set, is called by StartWithBackoff
+	// once the backoff wait is over, before the restart reserves. They let a
+	// test line up an external Start against a pending restart. Nil in
+	// production.
+	testAtReservation    func(pipelineID string, predecessor *runnablePipeline)
+	testAfterBackoffWait func(rp *runnablePipeline)
+	// testAfterFinishing, if set, is called by the cleanup goroutine right
+	// after it moves the run to phaseFinishing, before it classifies how
+	// the run ended. Nil in production.
+	testAfterFinishing func(rp *runnablePipeline)
+
+	// statusLocks orders the status writes of each pipeline (fencing.go).
+	// statusLocksMu guards the map. A status lock is taken before publishMu,
+	// never after it.
+	statusLocksMu sync.Mutex
+	statusLocks   map[string]*statusLock
+
+	// testBeforeStatusWrite, if set, is called by writeRunStatus before it
+	// takes the status lock. Nil in production.
+	testBeforeStatusWrite func(rp *runnablePipeline, status pipeline.Status)
+
 	// testAfterStopSnapshot, if set, is called by the cleanup goroutine right
 	// after it has read the run's stop request, before it classifies the run.
 	// It lets a test change the request in exactly that window (e.g. a
@@ -148,6 +222,19 @@ type Service struct {
 
 	isGracefulShutdown atomic.Bool
 	metricsDisabled    bool
+
+	// maxReceiveRecordSize is connectors.max-receive-record-size: the largest
+	// request a standalone connector accepts. Zero disables the destination
+	// write size cap. Set by SetMaxReceiveRecordSize before any pipeline starts.
+	maxReceiveRecordSize int
+}
+
+// SetMaxReceiveRecordSize makes every destination task of a non-built-in
+// connector split a Write whose estimated wire size exceeds n bytes (see
+// funnel.DestinationTask.SetMaxReceiveRecordSize). Call before starting
+// pipelines.
+func (s *Service) SetMaxReceiveRecordSize(n int) {
+	s.maxReceiveRecordSize = n
 }
 
 // NewService initializes and returns a lifecycle.Service.
@@ -169,12 +256,19 @@ func NewService(
 		pipelines:        pipelines,
 		runningPipelines: csync.NewMap[string, *runnablePipeline](),
 		terminalErrors:   csync.NewMap[string, error](),
+		lastRun:          csync.NewMap[string, *runChain](),
+		starting:         make(map[string]*reservation),
 		metricsDisabled:  metricsDisabled,
 	}
 }
 
 type runnablePipeline struct {
 	pipeline *pipeline.Instance
+
+	// chain is this run's tomb plus the predecessors still alive when it was
+	// published (#3087). Set by publishRunningPipeline under publishMu; nil
+	// for a run that was never published.
+	chain *runChain
 
 	// workers holds one funnel.Worker per source connector (slice 3b of the
 	// arch-v2 multi-connector epic: N sources, one worker per source). Each
@@ -201,6 +295,10 @@ type runnablePipeline struct {
 	// earlier would tear down a destination a still-running sibling worker
 	// is still writing to.
 	sink *funnel.Sink
+	// dlq is the pipeline's one DLQ, the same instance every worker holds.
+	// runPipeline takes its own hold on it (see there) so that it is closed
+	// after the shared sink, whose final flush can still nack into it (#3515).
+	dlq *funnel.DLQ
 
 	t *tomb.Tomb
 
@@ -211,6 +309,11 @@ type runnablePipeline struct {
 	// counter survives the rp swap on restart. Mirrors pkg/lifecycle.
 	backoff          *backoff.Backoff
 	recoveryAttempts *atomic.Int64
+	// recovery is the per-source no-progress tracker (#2997). Like
+	// recoveryAttempts it is carried across recovery restarts by Start, so it
+	// counts the whole sequence; a manual start builds a new one and so gets a
+	// fresh budget. The workers of this run record into it.
+	recovery *recoverytrack.Tracker
 
 	// intentionalStop is set by stopRunnablePipeline's graceful-stop branch,
 	// before it calls Stop on every worker, to mark this run as one an operator (or
@@ -259,6 +362,44 @@ type runnablePipeline struct {
 	// the stop still degrades the run; anything after the stop ends it
 	// stopped, with the error recorded (#2901).
 	stopFailedFirst bool
+
+	// reservation is the admission this run was started under, consumed when
+	// the run is published. Nil for a run started without Start (tests).
+	reservation *reservation
+	// phase, superseded and supersededCh are guarded by Service.publishMu.
+	// See admission.go. superseded is set when a Start takes over the
+	// pipeline while this run is finishing or waiting out a recovery
+	// backoff; supersededCh is closed at the same time to end that wait.
+	phase        runPhase
+	superseded   bool
+	supersededCh chan struct{}
+	// ended and takeoverErr settle who records a failed takeover
+	// (fencing.go). Guarded by publishMu.
+	ended       *takeoverOutcome
+	takeoverErr error
+	// lastStatus and lastMsg are the last status the cleanup goroutine
+	// wrote (or tried to), kept for a failed takeover (fencing.go). Written
+	// only by the cleanup goroutine.
+	lastStatus pipeline.Status
+	lastMsg    string
+}
+
+// supersede marks rp as taken over by a new Start. publishMu must be held.
+func (rp *runnablePipeline) supersede() {
+	if rp.superseded {
+		return
+	}
+	rp.superseded = true
+	close(rp.supersededChLocked())
+}
+
+// supersededChLocked returns the channel closed when rp is superseded.
+// publishMu must be held.
+func (rp *runnablePipeline) supersededChLocked() chan struct{} {
+	if rp.supersededCh == nil {
+		rp.supersededCh = make(chan struct{})
+	}
+	return rp.supersededCh
 }
 
 const (
@@ -361,6 +502,12 @@ type PipelineService interface {
 // OnFailure registers a handler for a lifecycle.FailureEvent.
 // Only errors which happen after a pipeline has been started
 // are being sent.
+//
+// A handler runs on the failed run's cleanup goroutine, so the run is not
+// finished until every handler has returned. A handler must therefore not
+// call WaitPipeline or StopAndWait for the event's own pipeline: those wait
+// for the run's goroutines (#3087), including the one calling the handler,
+// and would never return. Handlers should be quick and must not block.
 func (s *Service) OnFailure(handler FailureHandler) {
 	s.handlers = append(s.handlers, handler)
 }
@@ -387,13 +534,22 @@ func (s *Service) Init(
 }
 
 // Start builds and starts a pipeline with the given ID.
-// If the pipeline is already running, Start returns ErrPipelineRunning. Once
-// StopAll has been called, Start refuses with an error coded
-// pipeline.CodeShuttingDown (errors.Is(err, pipeline.ErrShuttingDown) holds).
+// If the pipeline has a run that is starting or live, Start returns
+// ErrPipelineRunning; the pipeline's status is not consulted (see
+// admission.go). A run waiting out a recovery backoff is taken over: its
+// pending restart is abandoned. Once StopAll has been called, Start refuses
+// with an error coded pipeline.CodeShuttingDown (errors.Is(err,
+// pipeline.ErrShuttingDown) holds).
 func (s *Service) Start(
 	ctx context.Context,
 	pipelineID string,
 ) error {
+	return s.startRun(ctx, pipelineID, nil)
+}
+
+// startRun is Start, and the recovery restart when predecessor is the run
+// waiting out its backoff.
+func (s *Service) startRun(ctx context.Context, pipelineID string, predecessor *runnablePipeline) (err error) {
 	// Invariant 7: once shutdown has begun no new run starts (#2901). The
 	// authoritative check is runPipeline's admission; this one just avoids
 	// building a run that would be refused.
@@ -406,8 +562,46 @@ func (s *Service) Start(
 		return err
 	}
 
-	if pl.GetStatus() == pipeline.StatusRunning {
-		return cerrors.Errorf("can't start pipeline %s: %w", pl.ID, pipeline.ErrPipelineRunning)
+	// Invariant 2: admit by run liveness, under publishMu, before building:
+	// at most one run per pipeline ID holds a reservation or a live entry.
+	res, err := s.reserve(pl.ID, predecessor)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		// A no-op once the publication has consumed the reservation.
+		released := s.releaseReservation(pl.ID, res)
+		// R4: a Start that took over a run in recovery and failed leaves the
+		// pipeline with no run; make sure that is recorded (fencing.go).
+		if released && err != nil && res.took != nil {
+			if out := s.takeoverFailed(res.took, err); out != nil {
+				s.recordTakeoverOutcome(ctx, pl.ID, res.took, out, err)
+			}
+		}
+	}()
+
+	// #2979: refuse before anything is built or opened, so a refused start reads
+	// nothing from the source and acks nothing (invariants 1 and 3). Destinations
+	// are no longer refused — they batch in the engine itself
+	// (docs/design-documents/20261017-funnel-destination-batching.md) — but the
+	// DLQ is not wired through that path and is still refused. A destination
+	// or DLQ sdk.batch.* value that is not a literal is refused first: the
+	// engine reads the value as written and the plugin gets it expanded, so the
+	// two would disagree on who batches (#3321 review).
+	if err := s.checkBatchingLiterals(ctx, pl); err != nil {
+		return err
+	}
+	if err := s.checkDLQBatching(pl); err != nil {
+		return err
+	}
+
+	// Refuse a pipeline whose stored configuration breaks a start rule before
+	// anything is built or opened (package startcheck).
+	// Invariant 3: a pipeline whose stored configuration would run Debezium output
+	// without its encoder never starts; nothing is built or opened first.
+	// guard: funnel-startcheck-before-build tests=^TestStart_RefusesMisplacedDebeziumEncode$
+	if err := s.checkStart(ctx, pl, predecessor != nil); err != nil {
+		return err
 	}
 
 	s.logger.Debug(ctx).Str(log.PipelineIDField, pl.ID).Msg("starting pipeline")
@@ -417,6 +611,7 @@ func (s *Service) Start(
 	if err != nil {
 		return cerrors.Errorf("could not build tasks for pipeline %s: %w", pl.ID, err)
 	}
+	rp.reservation = res
 
 	// If this pipeline was already running (i.e. this Start is a recovery
 	// restart driven by StartWithBackoff), carry its backoff state onto the new
@@ -426,6 +621,7 @@ func (s *Service) Start(
 	if oldRp, ok := s.runningPipelines.Get(pipelineID); ok {
 		rp.backoff = oldRp.backoff
 		rp.recoveryAttempts = oldRp.recoveryAttempts
+		rp.setRecovery(oldRp.recovery)
 	}
 
 	// A new run supersedes any terminal error recorded by a previous run of this
@@ -449,20 +645,66 @@ func (s *Service) Start(
 // Stop will attempt to gracefully stop a given pipeline by calling each worker's
 // Stop method. If the force flag is set to true, the pipeline will be stopped
 // forcefully by cancelling the context.
+//
+// Stop is admitted by run liveness, not by the pipeline's status (#2899 item
+// 2): it reaches a run that is live or waiting out a recovery backoff whatever
+// its status shows. A Stop that arrives while a Start is still building the
+// run is recorded and applied as soon as the run is published.
 func (s *Service) Stop(ctx context.Context, pipelineID string, force bool) error {
+	// Invariant 7 (#2901): the stop request is recorded under publishMu, the
+	// lock a recovery restart reserves under, so a restart either sees the
+	// request and is abandoned, or is already published and is stopped
+	// itself. Recording it after the lookup let a restart reserve in between
+	// and run on after Stop returned.
+	s.publishMu.Lock()
+	if res, ok := s.starting[pipelineID]; ok {
+		if res.stop == nil {
+			res.stop = &pendingStop{}
+		}
+		res.stop.force = res.stop.force || force
+		if res.predecessor != nil {
+			// A recovery restart is building. If its build fails, the run
+			// it restarts must end stopped, not degraded.
+			_, _ = res.predecessor.markStopRequested(false)
+		}
+		if res.took != nil {
+			// Likewise for a Start that took over a run in recovery: if it
+			// fails, the pipeline ends stopped (fencing.go).
+			_, _ = res.took.markStopRequested(false)
+		}
+		s.publishMu.Unlock()
+		return nil
+	}
 	rp, ok := s.runningPipelines.Get(pipelineID)
+	var phase runPhase
+	var mark *stopMark
+	if ok {
+		phase = rp.phase
+		token, first := rp.markStopRequested(false)
+		mark = &stopMark{token: token, first: first}
+	}
+	s.publishMu.Unlock()
 
 	if !ok {
 		return cerrors.Errorf("pipeline %s is not running: %w", pipelineID, pipeline.ErrPipelineNotRunning)
 	}
-
-	// Read the status once: separate reads let a Recovering -> Running
-	// transition in between refuse the stop (#2912 S4, as in pkg/lifecycle).
-	if status := rp.pipeline.GetStatus(); status != pipeline.StatusRunning && status != pipeline.StatusRecovering {
-		return cerrors.Errorf("can't stop pipeline with status %q: %w", status, pipeline.ErrPipelineNotRunning)
+	if phase != phaseLive {
+		// The workers are already dead: recording the stop is the whole
+		// job. A run in backoff finishes stopped, with the error it failed
+		// with, when its wait ends (#2901); a finishing run that would go on
+		// to recover does not. Telling dead workers to stop would only fail.
+		return nil
 	}
 
-	return s.stopRunnablePipeline(ctx, rp, force, false)
+	return s.stopRunnablePipelineMarked(ctx, rp, force, false, mark)
+}
+
+// stopMark is a stop request already recorded on a run (markStopRequested's
+// result), handed to stopRunnablePipelineMarked so it does not record a
+// second one and can still roll this one back.
+type stopMark struct {
+	token uint64
+	first bool
 }
 
 // StopAll will ask all the running pipelines to stop gracefully
@@ -514,6 +756,12 @@ func (s *Service) StopAll(ctx context.Context, force bool) error {
 // stopRunnablePipeline stops rp gracefully or forcefully. system is true for
 // a shutdown (StopAll), false for a user Stop; see stopKind.
 func (s *Service) stopRunnablePipeline(ctx context.Context, rp *runnablePipeline, force, system bool) error {
+	return s.stopRunnablePipelineMarked(ctx, rp, force, system, nil)
+}
+
+// stopRunnablePipelineMarked is stopRunnablePipeline for a caller that has
+// already recorded the stop request (mark), or nil to record it here.
+func (s *Service) stopRunnablePipelineMarked(ctx context.Context, rp *runnablePipeline, force, system bool, mark *stopMark) error {
 	switch force {
 	case false:
 		s.logger.Info(ctx).
@@ -530,7 +778,13 @@ func (s *Service) stopRunnablePipeline(ctx context.Context, rp *runnablePipeline
 		// instead of misreading it as a spontaneous failure and
 		// auto-restarting via recoverPipeline. See the intentionalStop field
 		// doc.
-		stopToken, firstRequest := rp.markStopRequested(system)
+		var stopToken uint64
+		var firstRequest bool
+		if mark != nil {
+			stopToken, firstRequest = mark.token, mark.first
+		} else {
+			stopToken, firstRequest = rp.markStopRequested(system)
+		}
 
 		// H1 (adversarial review of #2734): every worker's Stop call is
 		// dispatched CONCURRENTLY, all against the SAME ctx deadline,
@@ -713,7 +967,9 @@ func (s *Service) stopRunnablePipeline(ctx context.Context, rp *runnablePipeline
 		// explicitly stopped. Since #2901 a force stop is recorded as a stop
 		// request too, so the run ends UserStopped (SystemStopped from
 		// StopAll) with ErrForceStop recorded, rather than Degraded.
-		_, _ = rp.markStopRequested(system)
+		if mark == nil {
+			_, _ = rp.markStopRequested(system)
+		}
 		rp.t.Kill(cerrors.FatalError(pipeline.ErrForceStop))
 		return nil
 	}
@@ -748,6 +1004,7 @@ func (s *Service) Wait(timeout time.Duration) error {
 // the pipelines failed to stop gracefully.
 func (s *Service) waitInternal() error {
 	var errs []error
+	seen := make(map[*tomb.Tomb]struct{})
 
 	// copy pipelines to keep the map unlocked while we iterate it
 	pipelines := s.runningPipelines.Copy()
@@ -756,6 +1013,7 @@ func (s *Service) waitInternal() error {
 		if rp.t == nil {
 			continue
 		}
+		seen[rp.t] = struct{}{}
 		err := rp.t.Wait()
 		if err != nil {
 			errs = append(errs, cerrors.Errorf("pipeline %s: %w", rp.pipeline.ID, err))
@@ -769,16 +1027,31 @@ func (s *Service) waitInternal() error {
 	// run is live at all.
 	s.runs.wait()
 
+	// Runs the shutdown stopped that were no longer registered when the
+	// snapshot was taken (#2994). Each run is reported once. Every tomb is
+	// dead here, so Wait returns at once.
+	for _, r := range s.runs.stoppedByShutdown() {
+		if _, ok := seen[r.t]; ok {
+			continue
+		}
+		if err := r.t.Wait(); err != nil {
+			errs = append(errs, cerrors.Errorf("pipeline %s: %w", r.pipelineID, err))
+		}
+	}
+
 	return cerrors.Join(errs...)
 }
 
 // WaitPipeline blocks until the pipeline with the given ID is stopped, and
-// returns the pipeline's terminal error (nil on a graceful stop).
+// returns the pipeline's terminal error (nil on a graceful stop). "Stopped"
+// means every goroutine of the run has returned: its workers and its cleanup
+// goroutine, including the OnFailure handlers it calls.
 //
 // It is safe to call before, during, or after the pipeline's own cleanup: while
 // the pipeline is running it waits on the tomb; if the pipeline has already
-// stopped and removed itself from runningPipelines, it returns the recorded
-// terminal error instead of a false nil. Returns nil for an ID that never ran.
+// removed itself from runningPipelines, it still waits for that run's tomb to
+// die (#3087) and returns the recorded terminal error instead of a false nil.
+// Returns nil for an ID that never ran.
 //
 // Without this fallback there is a time-of-check/time-of-use race: the cleanup
 // goroutine (runPipeline) can call runningPipelines.Delete(id) between this
@@ -787,15 +1060,50 @@ func (s *Service) waitInternal() error {
 // docs/design-documents/20260706-forceful-stop-test-determinism.md, which
 // diagnosed and fixed the identical bug in the sibling pkg/lifecycle package.
 func (s *Service) WaitPipeline(id string) error {
-	p, ok := s.runningPipelines.Get(id)
-	if ok && p.t != nil {
-		return p.t.Wait()
+	// A run that is still being built is waited for: once its reservation is
+	// consumed (published) or released (start failed), the lookups below
+	// answer for it.
+	s.publishMu.Lock()
+	res := s.starting[id]
+	s.publishMu.Unlock()
+	if res != nil {
+		<-res.done
 	}
-	// The pipeline already cleaned itself up (or never started under this ID).
-	// terminalErrors is written before the runningPipelines entry is deleted, so
-	// if the pipeline ran and stopped, its terminal error is here — recovering
-	// the result the lookup above would otherwise have lost to the cleanup race.
-	if err, ok := s.terminalErrors.Get(id); ok {
+
+	// Both lookups under publishMu, which every publication holds while it
+	// sets the two entries: if the run is gone from runningPipelines, last is
+	// that run's tomb, not the tomb of a run a concurrent Start published
+	// after the lookup.
+	s.publishMu.Lock()
+	p, ok := s.runningPipelines.Get(id)
+	last, hasLast := s.lastRun.Get(id)
+	s.publishMu.Unlock()
+	if s.testWaitPipelineLookedUp != nil {
+		s.testWaitPipelineLookedUp(ok && p.t != nil)
+	}
+	if ok && p.t != nil {
+		err := p.t.Wait()
+		// Invariant 7 (#3087): a recovery restart's predecessor can still be
+		// running after the restarted run has died. See runChain.
+		// guard: lifecycle-poc-waitpipeline-chain tests=^TestServiceLifecycle_WaitPipeline_WaitsForRecoveryPredecessor$
+		p.chain.wait()
+		return err
+	}
+	// The pipeline already removed itself from runningPipelines (or never
+	// started under this ID). terminalErrors is written before the
+	// runningPipelines entry is deleted, so if the pipeline ran and stopped,
+	// its terminal error is here — recovering the result the lookup above
+	// would otherwise have lost to the cleanup race. Read it before waiting,
+	// so a Start that clears it after the run dies cannot turn it into a
+	// false nil.
+	err, hasErr := s.terminalErrors.Get(id)
+	// Invariant 7 (#3087): the entry is deleted before the run is done. Do not
+	// report the pipeline stopped while any of its goroutines still runs.
+	if hasLast {
+		// guard: lifecycle-poc-waitpipeline-last tests=^TestServiceLifecycle_WaitPipeline_WaitsForCleanupTail$
+		last.wait()
+	}
+	if hasErr {
 		return err
 	}
 	return nil
@@ -1039,6 +1347,25 @@ func (s *Service) ReconfigureProcessor(_ context.Context, pipelineID, processorI
 		lifecyclev1.ErrProcessorNotLiveReconfigurable, processorID, pipelineID)
 }
 
+// checkConnectorsStartable refuses a start before any node is built if one of
+// the pipeline's connectors must not start (connector.Instance.CheckStartable,
+// #3137). Checking while building would be too late: processors built before
+// the refused connector stay marked as running, so they could not be deleted,
+// and the operator's remedy (delete and recreate) would fail.
+func (s *Service) checkConnectorsStartable(ctx context.Context, pl *pipeline.Instance) error {
+	for _, id := range pl.ConnectorIDs {
+		instance, err := s.connectors.Get(ctx, id)
+		if err != nil {
+			return cerrors.Errorf("could not fetch connector: %w", err)
+		}
+		// guard: lifecycle-poc-checkstartable-before-build tests=^TestServiceLifecycle_Start_AfterDeleteHookFailsClosed$
+		if err := instance.CheckStartable(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // buildRunnablePipeline will build and connect all tasks configured in the
 // pipeline.
 //
@@ -1055,6 +1382,11 @@ func (s *Service) buildRunnablePipeline(
 	ctx context.Context,
 	pl *pipeline.Instance,
 ) (*runnablePipeline, error) {
+	// Invariant 3 (#3137): refuse before anything is built.
+	if err := s.checkConnectorsStartable(ctx, pl); err != nil {
+		return nil, err
+	}
+
 	pipelineLogger := s.logger
 	pipelineLogger.Logger = pipelineLogger.Logger.With().Str(log.PipelineIDField, pl.ID).Logger()
 
@@ -1090,14 +1422,17 @@ func (s *Service) buildRunnablePipeline(
 
 	timer := measure.PipelineExecutionDurationTimer.WithValues(pl.Config.Name)
 
+	// ONE DLQ for the pipeline, handed to every source's worker: one nack
+	// window (a threshold of K tolerates K nacks, not K*N) and one connector
+	// instance, so writes to the DLQ target never overlap. See funnel.DLQ.
+	dlq, err := s.buildDLQ(ctx, pl, pipelineLogger)
+	if err != nil {
+		return nil, cerrors.Errorf("failed to build DLQ: %w", err)
+	}
+
 	workers := make([]*funnel.Worker, 0, len(srcTaskSets))
 	sourceIDs := make([]string, 0, len(srcTaskSets))
 	for _, srcTaskSet := range srcTaskSets {
-		dlq, err := s.buildDLQ(ctx, pl, srcTaskSet.sourceID, pipelineLogger)
-		if err != nil {
-			return nil, cerrors.Errorf("failed to build DLQ for source %s: %w", srcTaskSet.sourceID, err)
-		}
-
 		taskNode := &funnel.TaskNode{Task: srcTaskSet.tasks[0]}
 		tail := taskNode
 		for _, task := range srcTaskSet.tasks[1:] {
@@ -1156,11 +1491,12 @@ func (s *Service) buildRunnablePipeline(
 		sourceIDs = append(sourceIDs, srcTaskSet.sourceID)
 	}
 
-	return &runnablePipeline{
+	rp := &runnablePipeline{
 		pipeline:  pl,
 		workers:   workers,
 		sourceIDs: sourceIDs,
 		sink:      sink,
+		dlq:       dlq,
 		// Seed a fresh backoff and attempt counter. Start carries these onto the
 		// next runnablePipeline across a recovery restart. Mirrors
 		// pkg/lifecycle.buildRunnablePipeline; the backoff parameters come from
@@ -1172,7 +1508,30 @@ func (s *Service) buildRunnablePipeline(
 			Jitter: true,
 		},
 		recoveryAttempts: &atomic.Int64{},
-	}, nil
+	}
+	rp.setRecovery(recoverytrack.New())
+	return rp, nil
+}
+
+// releaseDLQ releases runPipeline's own hold on the DLQ (the one taken after
+// the shared sink was opened) and, as the last holder, closes the DLQ
+// connector. A close failure is joined into *errs, where it is classified like
+// a failure to close the shared sink: it is a teardown failure of the run, as
+// it was when the last worker's Close returned it.
+func (rp *runnablePipeline) releaseDLQ(ctx context.Context, errs *error) {
+	if err := rp.dlq.Close(ctx); err != nil {
+		*errs = cerrors.Join(*errs, cerrors.Errorf("failed to close DLQ: %w", err))
+	}
+}
+
+// setRecovery makes t the run's recovery tracker and points every worker at
+// its entry for that worker's source. It must be called before the run's
+// workers start: they read the entry without synchronisation.
+func (rp *runnablePipeline) setRecovery(t *recoverytrack.Tracker) {
+	rp.recovery = t
+	for _, w := range rp.workers {
+		w.Progress = t.Source(w.Source.ID())
+	}
 }
 
 // buildSharedTail builds the TaskNode subtree(s) shared by every source
@@ -1242,8 +1601,8 @@ func (s *Service) buildSharedTail(
 // sourceTaskSet bundles one source connector's task chain (its SourceTask
 // plus that connector's own per-connector processors) with the connector ID
 // it belongs to. buildRunnablePipeline uses sourceID to build this source's
-// dedicated funnel.Worker, its own per-source DLQ (buildDLQ), and to name it
-// in diagnostics/errors.
+// dedicated funnel.Worker and to name it in diagnostics/errors. The DLQ is
+// not per source: the pipeline has one (buildDLQ).
 type sourceTaskSet struct {
 	sourceID string
 	tasks    []funnel.Task
@@ -1314,6 +1673,7 @@ func (s *Service) buildDestinationTasks(
 	logger log.CtxLogger,
 ) ([][]funnel.Task, error) {
 	var tasks [][]funnel.Task
+	var unbounded []unboundedBatchWait
 
 	for _, connID := range pl.ConnectorIDs {
 		instance, err := s.connectors.Get(ctx, connID)
@@ -1330,12 +1690,50 @@ func (s *Service) buildDestinationTasks(
 			return nil, err
 		}
 
-		destTask := funnel.NewDestinationTask(
+		// Arch-v2 owns destination batching (docs/design-documents/
+		// 20261103-archv2-destination-batch-timing.md, Decision 2, #3321):
+		// resolve the effective sdk.batch.size/sdk.batch.delay per key
+		// (pipeline config first, then the connector spec's default), batch
+		// with them in the funnel, and configure the plugin with "0" for each
+		// key that would otherwise turn its batcher on. Without that, a
+		// connector that batches by default (S3: 1000 / 1 s) withholds every
+		// ack behind its own batcher and the stop-and-wait loop runs at one
+		// record per delay; deleting the keys instead brought that default
+		// back behind the engine's own batch.
+		destConn := dest.(*connector.Destination)
+		instance.RLock()
+		destSettings := instance.Config.Settings
+		instance.RUnlock()
+		spec, haveSpec := destConn.Specification()
+		resolved := resolveDestinationBatching(destSettings, spec.DestinationParams, haveSpec)
+		batchSize, batchDelay, batching := resolved.size, resolved.delay, resolved.enabled()
+		if len(resolved.overrides) > 0 {
+			destConn.SetPluginBatchingOverrides(resolved.overrides...)
+			s.countPluginBatchingNeutralised(pl.Config.Name, instance.Plugin, instance.ID)
+		}
+		if batching && resolved.fromConnectorDefault() {
+			logBatchingFromConnectorDefault(ctx, logger, instance, resolved)
+		}
+
+		destTask := funnel.NewBatchingDestinationTask(
 			instance.ID,
-			dest.(*connector.Destination),
+			destConn,
 			logger,
 			s.newConnectorMetrics(pl.Config.Name, instance),
+			batchSize,
+			batchDelay,
 		)
+		if batching {
+			destTask.SetFlushMetrics(s.newFlushMetrics(pl.Config.Name, instance))
+			if batchDelay <= 0 {
+				unbounded = append(unbounded, unboundedBatchWait{instance: instance, size: batchSize})
+			}
+		}
+		// Standalone connectors reject a request over
+		// connectors.max-receive-record-size; built-ins have no such limit.
+		if plugin.FullName(instance.Plugin).PluginType() != plugin.PluginTypeBuiltin {
+			destTask.SetMaxReceiveRecordSize(s.maxReceiveRecordSize)
+		}
 
 		// Add processor tasks
 		procTasks, err := s.buildProcessorTasks(ctx, pl, instance.ProcessorIDs, logger)
@@ -1361,7 +1759,58 @@ func (s *Service) buildDestinationTasks(
 		tasks = append(tasks, destTasks)
 	}
 
+	// Read-ahead pipelining (docs/design-documents/20261019-funnel-read-ahead-pipelining.md):
+	// enabled only for a single destination. With M>1 destinations the M
+	// flusher goroutines would race on the single Worker's cross-batch source
+	// ack (each multiAckNacker orders within one batch, but the final hop to
+	// connector.Source.Ack has no cross-batch happens-before), so fan-out keeps
+	// the pre-pipelining synchronous flush. Its sdk.batch.delay timer stays
+	// synchronous too: it flushes under the processing lock of every worker
+	// that feeds the destination, never during a pass (see
+	// funnel.DestinationTask.flushDueSync and
+	// docs/design-documents/20261103-archv2-destination-batch-timing.md).
+	if len(tasks) == 1 && !s.syncDestinationTasks {
+		for _, branch := range tasks {
+			if dt, ok := branch[len(branch)-1].(*funnel.DestinationTask); ok {
+				dt.SetPipelined()
+			}
+		}
+	}
+
+	// #3231: sdk.batch.delay is what bounds how long a partial batch waits (the
+	// flush timer); with size-only batching nothing does, as in the connector
+	// SDK. Say so once per destination, at build time.
+	for _, u := range unbounded {
+		logUnboundedBatchWait(ctx, logger, u, len(tasks) > 1)
+	}
+
 	return tasks, nil
+}
+
+// unboundedBatchWait is a destination the engine batches by size only.
+type unboundedBatchWait struct {
+	instance *connector.Instance
+	size     int
+}
+
+// logUnboundedBatchWait warns, with CodeArchV2DestinationBatchUnboundedWait,
+// that destination u batches by size only, so a partial batch on a quiet
+// source waits without a time bound. On a fan-out it also says that a sibling
+// destination's nack waits for this destination's flush (#3324).
+func logUnboundedBatchWait(ctx context.Context, logger log.CtxLogger, u unboundedBatchWait, fanOut bool) {
+	msg := fmt.Sprintf("destination %s batches by sdk.batch.size (%d) with no sdk.batch.delay: on a quiet source a "+
+		"partial batch is not written or acknowledged until more records arrive or the pipeline stops", u.instance.ID, u.size)
+	if fanOut {
+		msg += "; on this fan-out a record another destination nacks also waits for this destination's flush before " +
+			"it reaches the dead-letter queue (with the default dead-letter queue, before the pipeline fails)"
+	}
+	logger.Warn(ctx).
+		Str("code", CodeArchV2DestinationBatchUnboundedWait.Reason()).
+		Str(log.ConnectorIDField, u.instance.ID).
+		Str("plugin", u.instance.Plugin).
+		Int("sdk_batch_size", u.size).
+		Str("suggestion", "set sdk.batch.delay on the destination (for example 1s) to bound the wait").
+		Msg(msg)
 }
 
 func (s *Service) buildProcessorTasks(
@@ -1397,89 +1846,45 @@ func (s *Service) buildProcessorTasks(
 	return tasks, nil
 }
 
-// buildDLQName returns the DLQ connector ID for sourceID within pipeline
-// pipelineID, bounded well under connector.IDLengthLimit regardless of how
-// long pipelineID or sourceID are.
+// buildDLQ builds the pipeline's DLQ destination connector: one per pipeline,
+// shared by every source's worker, named pl.ID+"-dlq" as on classic
+// (pkg/lifecycle). Its Open and Close are reference counted across the workers
+// (funnel.DLQ), and its nack window is pipeline-wide.
 //
-// L1 (adversarial review of #2734): naming used to be
-// pipelineID+"-"+sourceID+"-dlq". Provisioned connector IDs are already
-// pipelineID+":"+name (see pkg/provisioning/config/enrich.go's
-// enrichConnectors), so that format embedded the pipeline ID TWICE — once
-// directly, once again inside sourceID — and could push a long-but-
-// previously-valid pipeline ID over connector.IDLengthLimit (256), refusing
-// to start a pipeline whose own ID was never too long on its own: a
-// user-facing regression the user never asked for and can't fix by renaming
-// anything they wrote.
-//
-// Fixed by keying on a short, deterministic hash of sourceID instead of its
-// full text: the same sourceID always produces the same hash (stable across
-// restarts — important, since buildDLQ runs again on every recovery restart
-// and must keep addressing the SAME DLQ connector for a given source),
-// collisions across the — typically small — N sources in one pipeline are
-// astronomically unlikely (64 bits of SHA-256), and the result's length no
-// longer depends on how long the source's own name happens to be.
-func buildDLQName(pipelineID, sourceID string) string {
-	h := sha256.Sum256([]byte(sourceID))
-	return fmt.Sprintf("%s-dlq-%x", pipelineID, h[:8])
-}
-
-// buildDLQ builds a per-source DLQ destination connector for sourceID.
-//
-// Slice 3b of the arch-v2 multi-connector epic: pre-3b, a pipeline had
-// exactly one source, so a single DLQ named pl.ID+"-dlq" was unambiguous.
-// With N sources, that fixed name would collide the moment a second source
-// tried to create a connector with the identical ID — so the DLQ is named
-// via buildDLQName instead, giving every source its own, independent DLQ (in
-// turn giving every funnel.Worker its own w.DLQ, opened and closed entirely
-// within that worker's own Open/Close — never part of the shared sink; see
-// funnel.Sink's doc).
+// Slice 3b of the arch-v2 multi-connector epic first built one DLQ per source,
+// because N sources cannot each create a connector with the same fixed ID. That
+// had two defects, both found by the default-flip audit: the nack threshold
+// became K per source (K*N across the pipeline, #3500), and N connector
+// instances wrote to the same DLQ target, which a target not safe for several
+// writers (the builtin file destination) turns into interleaved records, and a
+// record routed to the DLQ is acked at its source, so a torn write is a lost
+// record (#3501). One connector instance fixes both and needs no per-source ID.
 //
 // This is not a stored-state migration: the DLQ connector is created with
-// connector.ProvisionTypeDLQ, which connector.Destination.Open/Teardown
-// checks to skip persister.ConnectorStarted/ConnectorStopped — the DLQ
-// connector (and therefore its ID) is never written to the connector store,
-// so no upgrade path needs to reconcile an old naming scheme against a new
-// one; nothing durable ever referenced it.
-//
-// M1 (adversarial review, documented not redesigned): windowSize/
-// windowNackThreshold are per-source, not pipeline-wide. Pre-3b, with
-// exactly one source, "halt after 5 nacks" and "halt after 5 nacks from
-// THIS source" were the same statement. With N sources, each gets its OWN
-// funnel.DLQ and therefore its own independent window (see funnel.DLQ's
-// window field) — a pipeline configured with windowNackThreshold: 5 now
-// tolerates up to 5 nacks PER SOURCE (5×N pipeline-wide) before any one of
-// them halts the pipeline, not 5 total. This is a deliberate choice to keep
-// the DLQ genuinely per-source (matching every other per-source DLQ
-// property: naming, the destination connector instance, the ack window) over
-// introducing a NEW piece of shared mutable state across N worker goroutines
-// to preserve the old pipeline-wide count — the latter is a real option (a
-// shared *dlqWindow behind its own mutex) but is not attempted here without
-// a concrete operator need for it, per the "no speculative generality"
-// engineering guideline. Operators who need a pipeline-wide bound today
-// should divide their desired total by the number of sources when setting
-// windowNackThreshold. See
-// docs/design-documents/20260801-archv2-multiconnector-nsource.md, "Per-source
-// DLQ window semantics".
-//
-// M2 (adversarial review, documented not redesigned): N sources' DLQs all
-// share pl.DLQ.Settings — the same target, same credentials, same
-// everything except the connector ID and window. That is harmless for a
-// naturally-concurrent-safe target (builtin:log, most message-queue/object-
-// store DLQs), but a DLQ target that is NOT safe for concurrent writers from
-// independent connector instances (e.g. a local file DLQ, or anything that
-// takes an exclusive lock/handle on Open) will see either interleaved/
-// corrupted writes or an Open failure the moment a second source's DLQ
-// tries to start. There is no per-source Settings override today — operators
-// running N-source pipelines should pick a DLQ plugin known to tolerate
-// concurrent independent instances, or avoid file-based DLQs until a
-// per-source override exists. See the design doc's failure-modes section.
+// connector.ProvisionTypeDLQ, which connector.Destination.Open/Teardown checks
+// to skip persister.ConnectorStarted/ConnectorStopped, so the connector (and its
+// ID) is never written to the connector store.
 func (s *Service) buildDLQ(
 	ctx context.Context,
 	pl *pipeline.Instance,
-	sourceID string,
 	logger log.CtxLogger,
 ) (*funnel.DLQ, error) {
-	dlqName := buildDLQName(pl.ID, sourceID)
+	// Invariant 3 (GHSA-m3mw-fpw8-w765): refuse a DLQ that would ack a nacked
+	// record while keeping only hashes of it.
+	// guard: lifecycle-poc-dlq-drops-record-content tests=^TestStart_ArchV2RefusesHashOnlyLogDLQThatReceivesNacks$
+	if pl.DLQ.DropsRecordContent() {
+		err := conduiterr.Wrap(
+			pipeline.CodePipelineDLQNotRecoverable,
+			fmt.Sprintf("pipeline %s has a DLQ (%s) that would not preserve the record: it logs only hashes", pl.ID, pl.DLQ.Plugin),
+			cerrors.New("DLQ would drop record content"),
+		)
+		err.Suggestion = "configure a DLQ destination that stores the record (a connector other than builtin:log), " +
+			"set payload:true on the builtin:log DLQ to write the full record to the log, " +
+			"or set window-nack-threshold to 0 so a nacked record stops the pipeline instead of being acked"
+		return nil, err
+	}
+
+	dlqName := pl.ID + "-dlq"
 
 	conn, err := s.connectors.Create(
 		ctx,
@@ -1494,7 +1899,7 @@ func (s *Service) buildDLQ(
 		connector.ProvisionTypeDLQ, // the provision type ensures the connector won't be persisted
 	)
 	if err != nil {
-		return nil, cerrors.Errorf("failed to create DLQ destination for source %s: %w", sourceID, err)
+		return nil, cerrors.Errorf("failed to create DLQ destination: %w", err)
 	}
 
 	dest, err := conn.Connector(ctx, s.connectorPlugins)
@@ -1502,14 +1907,33 @@ func (s *Service) buildDLQ(
 		return nil, err
 	}
 
-	return funnel.NewDLQ(
-		"dlq-"+sourceID,
-		dest.(*connector.Destination),
+	// The DLQ is not engine-batched (batching_guard.go refuses an explicit
+	// DLQ sdk.batch.size > 1 or sdk.batch.delay > 0), but a connector whose
+	// spec batches by default (S3 as a DLQ) would withhold each nack's ack
+	// behind its own batcher. Configure those keys "0" as for a destination,
+	// so every nack is written and acked synchronously (#3321).
+	dlqConn := dest.(*connector.Destination)
+	dlqSpec, haveDLQSpec := dlqConn.Specification()
+	if b := resolveDestinationBatching(pl.DLQ.Settings, dlqSpec.DestinationParams, haveDLQSpec); len(b.overrides) > 0 {
+		dlqConn.SetPluginBatchingOverrides(b.overrides...)
+		s.countPluginBatchingNeutralised(pl.Config.Name, conn.Plugin, conn.ID)
+	}
+
+	dlq := funnel.NewDLQ(
+		"dlq-"+pl.ID,
+		dlqConn,
 		logger,
 		s.newDLQMetrics(pl.Config.Name, conn.Plugin),
 		pl.DLQ.WindowSize,
 		pl.DLQ.WindowNackThreshold,
-	), nil
+	)
+	// A standalone DLQ connector rejects a request over
+	// connectors.max-receive-record-size just like a destination does; built-ins
+	// have no such limit.
+	if plugin.FullName(conn.Plugin).PluginType() != plugin.PluginTypeBuiltin {
+		dlq.SetMaxReceiveRecordSize(s.maxReceiveRecordSize)
+	}
+	return dlq, nil
 }
 
 // runPipeline starts every worker in rp.workers plus one cleanup goroutine,
@@ -1592,6 +2016,18 @@ func (s *Service) runPipeline(rp *runnablePipeline) error {
 		return cerrors.Errorf("failed to open shared sink: %w", err)
 	}
 
+	// Invariant 1/3/7 (#3515): the DLQ must outlive the shared sink. Closing
+	// the sink flushes whatever its destinations still buffer, and a nack from
+	// that last flush is routed to the DLQ; with the DLQ already closed (the
+	// last worker's Close used to close it) the nack failed closed and a clean
+	// stop could end Degraded. This hold is released in the cleanup goroutine
+	// only after the sink is closed (the workers' own holds are released by
+	// their Close, before that).
+	if err := rp.dlq.Open(ctx); err != nil {
+		_ = rp.sink.Close(context.Background())
+		return cerrors.Errorf("failed to open DLQ: %w", err)
+	}
+
 	// Open every worker. On a failure partway through, roll back every
 	// worker already opened (and the sink) before returning — mirrors
 	// funnel.Worker.Open's own all-or-nothing rollback.R behavior, just at
@@ -1603,6 +2039,11 @@ func (s *Service) runPipeline(rp *runnablePipeline) error {
 				_ = opened[j].Close(context.Background())
 			}
 			_ = rp.sink.Close(context.Background())
+			// Invariant 3/7 (#3515): release the run's DLQ hold on a failed
+			// start, or the DLQ connector and its plugin leak once per attempt.
+			var dlqErr error
+			// guard: lifecycle-poc-dlq-released-on-open-rollback tests=^TestStart_WorkerOpenFailure_ReleasesDLQ$
+			rp.releaseDLQ(context.Background(), &dlqErr)
 			return cerrors.Errorf("failed to open worker for source %s: %w", rp.sourceIDs[i], err)
 		}
 		opened = append(opened, w)
@@ -1665,7 +2106,29 @@ func (s *Service) runPipeline(rp *runnablePipeline) error {
 			// worker and the cleanup goroutine are registered on the tomb.
 			<-registered
 
+			// Invariant 3 (#2929): a connector error reported asynchronously,
+			// chiefly a state write that did not commit, fails the run while
+			// it runs, as in v1. The acks for that write stay withheld
+			// (invariant 1, connector.Source.onPersistFlushed); killing the
+			// tomb is what stops the source reading on, unacknowledged, while
+			// upstream retention grows. Kill cancels ctx, which the plugin
+			// streams derive from, so a blocked Read returns too. A persister
+			// error is not fatal, so the run goes through recovery like any
+			// other transient failure, and the stop rules (ADR
+			// 20261007-stop-requested-never-recovers) apply unchanged.
+			//
+			// The watch also carries a batching destination's flush failure
+			// (funnel.DestinationTask.reportFlushFailure): on the pipelined
+			// path the flusher can fail while this worker is blocked in a
+			// source Read, and nothing else would end the run. That error is
+			// wrapped with %w all the way to the tomb, so a fatal one (a
+			// failed DLQ write, an exceeded nack threshold) still degrades the
+			// pipeline instead of entering recovery.
+			stopWatch := w.WatchConnectorErrors(ctx, func(err error) {
+				rp.t.Kill(cerrors.Errorf("worker for source %s stopped with error: %w", failedSource(sourceID, err), err))
+			})
 			doErr := w.Do(ctx)
+			stopWatch()
 			s.logger.Err(ctx, doErr).
 				Str(log.PipelineIDField, rp.pipeline.ID).
 				Str(log.ConnectorIDField, sourceID).
@@ -1698,7 +2161,7 @@ func (s *Service) runPipeline(rp *runnablePipeline) error {
 			}
 
 			// Invariant (crux of slice 3b): Worker.Close now only tears down
-			// THIS worker's own source and its own per-source DLQ — the
+			// THIS worker's own source and its hold on the shared DLQ — the
 			// shared sink is excluded from its tree (see
 			// TaskNode.MarkSharedBoundary) and is closed once, separately,
 			// by the cleanup goroutine below, only after every worker here
@@ -1708,7 +2171,7 @@ func (s *Service) runPipeline(rp *runnablePipeline) error {
 			closeErr := w.Close(context.Background())
 			err := cerrors.Join(doErr, closeErr)
 			if err != nil {
-				err = cerrors.Errorf("worker for source %s stopped with error: %w", sourceID, err)
+				err = cerrors.Errorf("worker for source %s stopped with error: %w", failedSource(sourceID, err), err)
 				// Record the reason on the tomb synchronously, before returning (and
 				// thus before the deferred workersWg.Done() above fires). Without
 				// this, tomb.v2 only records a t.Go'd function's return value in its
@@ -1765,10 +2228,28 @@ func (s *Service) runPipeline(rp *runnablePipeline) error {
 		// to it).
 		sinkCloseErr := rp.sink.Close(ctx)
 
+		// Invariant 1/3/7 (#3515): release the DLQ only now, after the sink's
+		// final flush has had its nacks routed. Every worker's own hold is
+		// already released, so this is the last one and closes the connector.
+		// guard: lifecycle-poc-dlq-closed-after-sink tests=^TestStop_DLQClosedAfterSharedSink$
+		rp.releaseDLQ(ctx, &sinkCloseErr)
+
 		// Wait for the initial StatusRunning write below to fully finish before
 		// this goroutine writes its own terminal status to the same
 		// *pipeline.Instance. See the comment on startupDone above.
 		<-startupDone
+		// The workers are dead: from here a Start may take the pipeline
+		// over (admission.go). Recovery moves the run to backoff if it is
+		// not taken over first.
+		s.setPhase(rp, phaseFinishing)
+		if s.testAfterFinishing != nil {
+			s.testAfterFinishing(rp)
+		}
+
+		// Invariant 7: from here the terminal tail (terminal error, map
+		// removal, notify) runs whatever the status writes return, and this
+		// goroutine returns the run's terminal error, never a status write's
+		// (#2899 item 4). See writeStatus.
 		err := rp.t.Err()
 		// stoppedWithErr is set when the run was stopped (not failed) but
 		// still ended with an error: the error is recorded and returned, but
@@ -1798,9 +2279,7 @@ func (s *Service) runPipeline(rp *runnablePipeline) error {
 			err = nil
 			// SystemStopped for a shutdown, UserStopped for a user stop; the
 			// first stop request decides (#2912 S2).
-			if err := s.pipelines.UpdateStatus(ctx, rp.pipeline.ID, s.stoppedStatus(rp), ""); err != nil {
-				return err
-			}
+			s.writeStatus(ctx, rp, s.stoppedStatus(rp), "")
 		default:
 			// Only a stop request recorded on this run (with its failed-first
 			// snapshot) can turn a fatal error into a stop. The service-wide
@@ -1816,9 +2295,7 @@ func (s *Service) runPipeline(rp *runnablePipeline) error {
 				// Invariant 3/7: a fatal error the run hit on its own, before any
 				// stop was requested, is never auto-recovered — it degrades.
 				// we use %+v to get the stack trace too.
-				if err := s.pipelines.UpdateStatus(ctx, rp.pipeline.ID, pipeline.StatusDegraded, fmt.Sprintf("%+v", err)); err != nil {
-					return err
-				}
+				s.writeStatus(ctx, rp, pipeline.StatusDegraded, fmt.Sprintf("%+v", err))
 			case s.isGracefulShutdown.Load():
 				// The run ended with an error while Conduit is shutting down: do
 				// not start a recovery loop that would race the shutdown
@@ -1827,9 +2304,7 @@ func (s *Service) runPipeline(rp *runnablePipeline) error {
 				// 20261007-stop-requested-never-recovers): it is recorded on the
 				// pipeline and returned by WaitPipeline, but it is not a failure,
 				// so OnFailure is not notified.
-				if updateErr := s.finishStopped(ctx, rp, s.stoppedStatus(rp), err); updateErr != nil {
-					return updateErr
-				}
+				s.finishStopped(ctx, rp, s.stoppedStatus(rp), err)
 				stoppedWithErr = true
 			case stopRequested:
 				// Use the snapshot read above, never a live read: a concurrent
@@ -1845,42 +2320,46 @@ func (s *Service) runPipeline(rp *runnablePipeline) error {
 				// failure needing recovery: auto-restarting here would restart a
 				// pipeline the operator just stopped (O3). Finalize as
 				// StatusUserStopped and keep the error (#2901), as above.
-				if updateErr := s.finishStopped(ctx, rp, s.stoppedStatus(rp), err); updateErr != nil {
-					return updateErr
-				}
+				s.finishStopped(ctx, rp, s.stoppedStatus(rp), err)
 				stoppedWithErr = true
 			default:
 				// Transient (non-fatal) error: attempt bounded-backoff recovery.
-				recoveryErr := s.recoverPipeline(ctx, rp)
+				recoveryErr := s.recoverPipeline(ctx, rp, err)
 				switch {
 				case recoveryErr == nil:
-					// Recovery restarted the pipeline (or an external Start
-					// already replaced the running entry). The live run now owns
+					// Recovery restarted the pipeline. The live run now owns
 					// terminal cleanup, so return early WITHOUT running the
 					// cleanup tail below — deleting the runningPipelines entry
 					// here would delete the new run's entry. Mirrors v1's
-					// return nil (pkg/lifecycle/service.go). This early return is
-					// also what lets StartWithBackoff's "am I still the live
-					// pipeline" guard observe a concurrent restart during the
-					// backoff wait: the old entry must stay in runningPipelines
-					// until Start swaps in the new one.
+					// return nil (pkg/lifecycle/service.go). A Start that took
+					// the pipeline over during the backoff is the
+					// errRecoverySuperseded case below, not this one.
 					return nil
+				case cerrors.Is(recoveryErr, errRecoverySuperseded):
+					// A Start took the pipeline over while this run was
+					// finishing or waiting out its backoff (#2899 item 2). The
+					// new run owns the pipeline's status, terminal error and
+					// notifications; this run only removes its own entry (a
+					// no-op once the new run is published). If that Start has
+					// already failed, this run records the outcome (fencing.go).
+					out := takeoverOutcome{abandoned: true, runErr: err}
+					if startErr := s.endSuperseded(rp, out); startErr != nil {
+						s.recordTakeoverOutcome(ctx, rp.pipeline.ID, rp, &out, startErr)
+					}
+					s.deleteRunningPipelineIfCurrent(rp.pipeline.ID, rp)
+					return err
 				case cerrors.Is(recoveryErr, errGracefulShutdownDuringRecovery):
 					// A graceful shutdown began while we were parked in the
 					// backoff wait. Finalize as a system stop with the error the
 					// run failed with, and run the cleanup tail so the entry is
 					// removed.
-					if updateErr := s.finishStopped(ctx, rp, s.stoppedStatus(rp), err); updateErr != nil {
-						return updateErr
-					}
+					s.finishStopped(ctx, rp, s.stoppedStatus(rp), err)
 					stoppedWithErr = true
 				case cerrors.Is(recoveryErr, errIntentionalStopDuringRecovery):
 					// A user Stop arrived while we were parked in the backoff
 					// wait (#2901). Same outcome as the intentionalStop arm
 					// above: a user stop with the error kept, no restart.
-					if updateErr := s.finishStopped(ctx, rp, s.stoppedStatus(rp), err); updateErr != nil {
-						return updateErr
-					}
+					s.finishStopped(ctx, rp, s.stoppedStatus(rp), err)
 					stoppedWithErr = true
 				default:
 					// Recovery is exhausted (MaxRetries) or itself errored.
@@ -1889,9 +2368,7 @@ func (s *Service) runPipeline(rp *runnablePipeline) error {
 						Str(log.PipelineIDField, rp.pipeline.ID).
 						Msg("pipeline recovery failed")
 
-					if updateErr := s.pipelines.UpdateStatus(ctx, rp.pipeline.ID, pipeline.StatusDegraded, fmt.Sprintf("%+v", recoveryErr)); updateErr != nil {
-						return updateErr
-					}
+					s.writeStatus(ctx, rp, pipeline.StatusDegraded, fmt.Sprintf("%+v", recoveryErr))
 					// assign so it's the terminal error recorded and notified below.
 					err = recoveryErr
 				}
@@ -1907,7 +2384,13 @@ func (s *Service) runPipeline(rp *runnablePipeline) error {
 		// runningPipelines, so a WaitPipeline caller that races this cleanup still
 		// sees the result instead of a false nil (ordering matters: set before
 		// delete leaves no window where neither is observable).
-		s.terminalErrors.Set(rp.pipeline.ID, err)
+		// R4: only the run that owns the pipeline records its terminal error
+		// and notifies (fencing.go). A run a Start has taken over leaves both
+		// to the new run.
+		owned := s.ownsPipeline(rp)
+		if owned {
+			s.terminalErrors.Set(rp.pipeline.ID, err)
+		}
 
 		// All workers have stopped, so remove this run from runningPipelines —
 		// but only if the entry under this ID is still THIS run (#2811).
@@ -1915,17 +2398,28 @@ func (s *Service) runPipeline(rp *runnablePipeline) error {
 		// from a nested recovery restart: recoverPipeline -> StartWithBackoff
 		// -> Start -> runPipeline(newer) runs synchronously on this
 		// goroutine, publishes the newer run and releases its workers before
-		// announcing StatusRunning. If that announcement fails, Start returns
-		// an error with the newer run live, this goroutine takes the
-		// recovery-failed arm above and arrives here. A delete by key would
-		// erase the newer run's entry and leave its workers running where no
-		// Stop, StopAll, Wait or WaitPipeline can reach them.
+		// announcing StatusRunning. That announcement no longer fails Start
+		// (#2899), but before it did, Start returned an error with the newer
+		// run live, this goroutine took the recovery-failed arm above and
+		// arrived here. A delete by key would erase the newer run's entry and
+		// leave its workers running where no Stop, StopAll, Wait or
+		// WaitPipeline can reach them; the compare-and-delete keeps this block
+		// safe for any failure that unwinds here with a newer run published.
 		//
 		// Invariant 7: a run whose workers are live must stay reachable by
 		// the stop and wait paths.
 		s.deleteRunningPipelineIfCurrent(rp.pipeline.ID, rp)
 
-		if !stoppedWithErr {
+		if !owned {
+			// A Start took the pipeline over while this run was in its
+			// backoff. Keep this run's decision in case that Start fails
+			// (fencing.go).
+			out := takeoverOutcome{runErr: err, status: rp.lastStatus, msg: rp.lastMsg, termErr: err, notify: !stoppedWithErr}
+			if startErr := s.endSuperseded(rp, out); startErr != nil {
+				s.recordTakeoverOutcome(ctx, rp.pipeline.ID, rp, &out, startErr)
+			}
+		}
+		if owned && !stoppedWithErr {
 			s.notify(rp.pipeline.ID, err)
 		}
 		return err
@@ -1978,10 +2472,11 @@ func (s *Service) runPipeline(rp *runnablePipeline) error {
 	//     can never Delete before this Set, which would strand a live run
 	//     outside the map;
 	//   - that Delete is a compare-and-delete (#2811), so when this run is a
-	//     nested recovery restart and the UpdateStatus below fails, the
-	//     OUTER run's cleanup, which then falls through to its own terminal
-	//     block, cannot erase this run's entry.
-	s.publishRunningPipeline(rp.pipeline.ID, rp)
+	//     nested recovery restart, the OUTER run's cleanup can never erase
+	//     this run's entry on its way through its own terminal block;
+	//   - a failed UpdateStatus below is logged, not returned (#2899), so it
+	//     cannot make the caller treat this live run as a failed start.
+	pendingStop := s.publishRunningPipeline(rp.pipeline.ID, rp)
 
 	// All N+1 goroutines (every worker plus the cleanup goroutine) are now
 	// registered on the tomb, so release the workers: none of them can any
@@ -2017,6 +2512,17 @@ func (s *Service) runPipeline(rp *runnablePipeline) error {
 	// see it. The publication above happened before this read, and StopAll
 	// sets the flag before it reads runningPipelines, so at least one of the
 	// two sees the other. Stop it the way StopAll would have.
+	if pendingStop != nil {
+		// A user Stop arrived while this run was being built (#2899 item 2).
+		// Apply it now, as Stop would have.
+		if err := s.stopRunnablePipeline(context.Background(), rp, pendingStop.force, false); err != nil {
+			s.logger.Warn(ctx).
+				Err(err).
+				Str(log.PipelineIDField, rp.pipeline.ID).
+				Msg("could not stop pipeline that was stopped while starting")
+		}
+	}
+
 	if s.runs.shuttingDown() {
 		if err := s.stopRunnablePipeline(context.Background(), rp, false, true); err != nil {
 			s.logger.Warn(ctx).
@@ -2030,18 +2536,147 @@ func (s *Service) runPipeline(rp *runnablePipeline) error {
 	// release the cleanup goroutine to make its own. close(startupDone)
 	// unconditionally, including on error, so the cleanup goroutine (already
 	// blocked on it) is never left hanging.
-	err := s.pipelines.UpdateStatus(ctx, rp.pipeline.ID, pipeline.StatusRunning, "")
-	close(startupDone)
-	return err
+	//
+	// Invariant 7: once a run has goroutines it is registered and owns its
+	// cleanup; a status write cannot unpublish it (#2898, #2899). The write
+	// is a report, not a gate (design doc
+	// 20261007-lifecycle-status-write-failure, rule R1): the workers are
+	// running, so Start reports success whatever the write returns. Returning
+	// the error used to tell the caller the start failed while the run moved
+	// data, and on a recovery restart it sent the failed run's cleanup into
+	// the recovery-failed arm, which wrote Degraded over the live restart and
+	// notified OnFailure. The context ignores the tomb's cancellation: a run
+	// that fails right away must not also fail its Running write and log a
+	// spurious persistence failure; its cleanup writes the terminal status
+	// after startupDone either way. See announceRunning for the bound.
+	s.announceRunning(ctx, rp, startupDone)
+	return nil
+}
+
+// statusWriteTimeout bounds how long Start waits for a run's StatusRunning
+// write. The run is live before the write, so the bound only decides when
+// Start returns; it never stops the run. Same value as pkg/lifecycle.
+const statusWriteTimeout = 30 * time.Second
+
+// runningWriteTimeout returns the bound on a status write: announceRunning's
+// wait and the timeout writeStatus applies.
+func (s *Service) runningWriteTimeout() time.Duration {
+	if s.statusWriteTimeout > 0 {
+		return s.statusWriteTimeout
+	}
+	return statusWriteTimeout
+}
+
+// announceRunning writes StatusRunning for rp, whose workers are running, and
+// closes startupDone when the write returns. It returns when the write has
+// returned or after statusWriteTimeout, whichever comes first, so a hung
+// pipeline store cannot hold Start (or a recovery restart) forever. The write
+// carries the same timeout, so every backend gives up too. badger may still
+// apply a write it gave up on (ErrWriteAbandoned); it orders that write
+// before any later write to the same pipeline's key, so it cannot overwrite
+// a newer status. Mirrors pkg/lifecycle.Service.announceRunning.
+func (s *Service) announceRunning(ctx context.Context, rp *runnablePipeline, startupDone chan struct{}) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.runningWriteTimeout())
+		_, err := s.writeRunStatus(wctx, rp, pipeline.StatusRunning, "")
+		cancel()
+		if cerrors.Is(err, pipeline.ErrInstanceNotFound) {
+			// Record the stop before the cleanup goroutine can classify the
+			// run, so a run that ends now is treated as stopped, not failed
+			// (R1's deleted-pipeline exception; runningStatusNotPersisted
+			// does the stopping).
+			_, _ = rp.markStopRequested(false)
+		}
+		close(startupDone)
+		if err != nil {
+			s.runningStatusNotPersisted(ctx, rp, err)
+		}
+	}()
+
+	timer := time.NewTimer(s.runningWriteTimeout())
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		s.logger.Warn(ctx).
+			Str(log.PipelineIDField, rp.pipeline.ID).
+			Dur(log.DurationField, s.runningWriteTimeout()).
+			Str("code", pipeline.CodeStatusPersistFailed.Reason()).
+			Msg("pipeline status write did not return in time; the run is live and Start returns without waiting for it")
+	}
+}
+
+// runningStatusNotPersisted handles a failed StatusRunning write for a run
+// whose workers are already running. It logs the failure and leaves the run
+// alone (pipeline.Service has already counted it), with one exception: if the
+// pipeline no longer exists, it was deleted under the starting run, and the
+// run is stopped as a user stop instead of moving data for a pipeline that is
+// gone. Mirrors pkg/lifecycle.Service.runningStatusNotPersisted.
+func (s *Service) runningStatusNotPersisted(ctx context.Context, rp *runnablePipeline, err error) {
+	if cerrors.Is(err, pipeline.ErrInstanceNotFound) {
+		s.logger.Err(ctx, err).
+			Str(log.PipelineIDField, rp.pipeline.ID).
+			Msg("pipeline was deleted while its run was starting; stopping the run")
+		if stopErr := s.stopRunnablePipeline(context.Background(), rp, false, false); stopErr != nil {
+			s.logger.Warn(ctx).
+				Err(stopErr).
+				Str(log.PipelineIDField, rp.pipeline.ID).
+				Msg("could not stop the run of a deleted pipeline")
+		}
+		return
+	}
+	s.logStatusNotPersisted(ctx, rp.pipeline.ID, pipeline.StatusRunning, err)
+}
+
+// writeStatus writes status for rp from its cleanup goroutine. A failed write
+// is logged and otherwise ignored: the caller goes on to record the terminal
+// error, remove the run from runningPipelines and notify OnFailure whatever
+// the write returned (#2899 item 4; design doc
+// 20261007-lifecycle-status-write-failure, rule R2). Mirrors
+// pkg/lifecycle.Service.writeStatus.
+//
+// The write is bounded by statusWriteTimeout, so on a backend that honours
+// the context a hung store cannot hold the cleanup, and with it Wait, forever.
+func (s *Service) writeStatus(ctx context.Context, rp *runnablePipeline, status pipeline.Status, errMsg string) {
+	rp.lastStatus, rp.lastMsg = status, errMsg
+	wctx, cancel := context.WithTimeout(ctx, s.runningWriteTimeout())
+	defer cancel()
+	// R4: dropped if a newer run owns the pipeline (fencing.go).
+	if _, err := s.writeRunStatus(wctx, rp, status, errMsg); err != nil {
+		s.logStatusNotPersisted(ctx, rp.pipeline.ID, status, err)
+	}
+}
+
+// logStatusNotPersisted logs a status write that did not reach the pipeline
+// store. The run is unaffected; the stored status, which decides what the
+// next boot starts, lags the in-memory one until a later write lands.
+func (s *Service) logStatusNotPersisted(ctx context.Context, pipelineID string, status pipeline.Status, err error) {
+	s.logger.Warn(ctx).
+		Err(err).
+		Str(log.PipelineIDField, pipelineID).
+		Any(log.PipelineStatusField, status).
+		Str("code", pipeline.CodeStatusPersistFailed.Reason()).
+		Msg("pipeline status not persisted; the run is unaffected")
 }
 
 // publishRunningPipeline makes rp the live run for id in runningPipelines,
 // replacing any previous entry. It takes publishMu so it is ordered against
 // deleteRunningPipelineIfCurrent.
-func (s *Service) publishRunningPipeline(id string, rp *runnablePipeline) {
+//
+// The run's reservation becomes this entry in the same critical section, so a
+// concurrent Start sees one or the other, never neither (invariant 2). It
+// returns a Stop that arrived while the run was being built; the caller
+// applies it.
+func (s *Service) publishRunningPipeline(id string, rp *runnablePipeline) *pendingStop {
 	s.publishMu.Lock()
 	defer s.publishMu.Unlock()
 	s.runningPipelines.Set(id, rp)
+	prev, _ := s.lastRun.Get(id)
+	rp.chain = newRunChain(rp.t, prev)
+	s.lastRun.Set(id, rp.chain)
+	return s.consumeReservationLocked(rp)
 }
 
 // deleteRunningPipelineIfCurrent removes id's entry from runningPipelines only
@@ -2060,6 +2695,18 @@ func (s *Service) deleteRunningPipelineIfCurrent(id string, rp *runnablePipeline
 		if s.testCompareAndDeleteWindow != nil {
 			s.testCompareAndDeleteWindow()
 		}
+		// Invariant 7 (#2994): a run that leaves the map while the service is
+		// shutting down is remembered here, so Wait reports its terminal error
+		// even though its snapshot of runningPipelines no longer holds it. This
+		// is the one place that covers every way a run can end first: a stop
+		// StopAll sent, a recovery backoff that beginShutdown woke before
+		// StopAll iterated the map, or a StopAll still busy with another
+		// pipeline's graceful stop. It runs before the run's tomb dies, so
+		// before Wait's runs.wait returns. No record or position is involved.
+		// guard: lifecycle-poc-shutdown-remembers-deregistered-run tests=^TestServiceLifecycle_Wait_ReportsRun
+		if s.runs.shuttingDown() && rp.t != nil {
+			s.runs.noteStopped(rp.pipeline.ID, rp.t)
+		}
 		s.runningPipelines.Delete(id)
 	}
 }
@@ -2068,14 +2715,14 @@ func (s *Service) deleteRunningPipelineIfCurrent(id string, rp *runnablePipeline
 // ended with err, keeping err as the pipeline's error message (#2901). The
 // caller stores err as the terminal error WaitPipeline returns and does not
 // notify OnFailure handlers. Mirrors pkg/lifecycle.Service.finishStopped.
-func (s *Service) finishStopped(ctx context.Context, rp *runnablePipeline, status pipeline.Status, err error) error {
+func (s *Service) finishStopped(ctx context.Context, rp *runnablePipeline, status pipeline.Status, err error) {
 	s.logger.Warn(ctx).
 		Err(err).
 		Str(log.PipelineIDField, rp.pipeline.ID).
 		Any(log.PipelineStatusField, status).
 		Msg("pipeline stopped with an error after a stop was requested; not recovering")
 	// we use %+v to get the stack trace too
-	return s.pipelines.UpdateStatus(ctx, rp.pipeline.ID, status, fmt.Sprintf("%+v", err))
+	s.writeStatus(ctx, rp, status, fmt.Sprintf("%+v", err))
 }
 
 // recoverPipeline attempts to recover a pipeline that stopped with a transient
@@ -2092,16 +2739,33 @@ func (s *Service) finishStopped(ctx context.Context, rp *runnablePipeline, statu
 // position: no acked record is re-read as un-acked, and no un-acked record is
 // skipped. The restart re-reads and re-processes anything not yet durably acked
 // (at-least-once).
-func (s *Service) recoverPipeline(ctx context.Context, rp *runnablePipeline) error {
+func (s *Service) recoverPipeline(ctx context.Context, rp *runnablePipeline, cause error) error {
 	s.logger.Trace(ctx).Str(log.PipelineIDField, rp.pipeline.ID).Msg("recovering pipeline")
+
+	// Invariant 2: a run that a Start has already taken over must not
+	// restart the pipeline too.
+	if !s.setPhase(rp, phaseBackoff) {
+		return errRecoverySuperseded
+	}
+	// Whatever the recovery returns without restarting, the run is
+	// finishing again afterwards.
+	defer s.setPhase(rp, phaseFinishing)
 	if !s.metricsDisabled {
 		measure.PipelineRecoveringCount.WithValues(rp.pipeline.Config.Name).Inc()
 	}
-
-	err := s.pipelines.UpdateStatus(ctx, rp.pipeline.ID, pipeline.StatusRecovering, "")
-	if err != nil {
-		return err
+	// Counted whether or not metrics are enabled: the count drives the status
+	// message, the warning and the degrade.
+	recovery := rp.recovery.RecordRecovery(cause)
+	if !s.metricsDisabled {
+		measure.PipelineRecoveriesCounter.WithValues(rp.pipeline.Config.Name, recovery.Cause).Inc()
 	}
+	recoverytrack.Log(ctx, s.logger, rp.pipeline.ID, recovery, s.errRecoveryCfg.MaxSameRecordRetries)
+
+	// A failed Recovering write does not stop the recovery: the status is a
+	// report (#2899). Before, the store error was returned as the recovery's
+	// error, so a status-store blip degraded a pipeline that would have
+	// recovered.
+	s.writeStatus(ctx, rp, pipeline.StatusRecovering, recovery.Message(s.errRecoveryCfg.MaxSameRecordRetries))
 
 	// Exit the goroutine and attempt to restart the pipeline.
 	return s.StartWithBackoff(ctx, rp)
@@ -2114,9 +2778,10 @@ func (s *Service) recoverPipeline(ctx context.Context, rp *runnablePipeline) err
 // pipeline. Ported from pkg/lifecycle.Service.StartWithBackoff.
 //
 // Return contract (interpreted by runPipeline's recovery arm):
-//   - nil: the pipeline was restarted, or an external Start already replaced the
-//     running entry while we waited — either way the live run owns terminal
-//     cleanup and the caller must NOT run its cleanup tail.
+//   - nil: the pipeline was restarted; the new run owns terminal cleanup and
+//     the caller must NOT run its cleanup tail.
+//   - errRecoverySuperseded: a Start took the pipeline over while we waited;
+//     the caller removes its own entry and does nothing else.
 //   - errGracefulShutdownDuringRecovery: a graceful shutdown began during the
 //     backoff wait; the caller finalizes a system stop instead of restarting.
 //   - errIntentionalStopDuringRecovery: a user Stop arrived during the backoff
@@ -2131,6 +2796,13 @@ func (s *Service) StartWithBackoff(ctx context.Context, rp *runnablePipeline) er
 
 	if s.errRecoveryCfg.MaxRetries != lifecyclev1.InfiniteRetriesErrRecovery && attempt > s.errRecoveryCfg.MaxRetries {
 		return cerrors.FatalError(cerrors.Errorf("failed to recover pipeline %s after %d attempts: %w", rp.pipeline.ID, attempt, pipeline.ErrPipelineCannotRecover))
+	}
+
+	// Invariants 1 and 3: the degrade acks and drops nothing, the source
+	// position stays where it is.
+	// guard: recovery-bound-degrade-v2 tests=^TestRecoveryBound_V2_DegradesAtLimit$
+	if err := rp.recovery.Exhausted(s.errRecoveryCfg.MaxSameRecordRetries); err != nil {
+		return err
 	}
 
 	duration := rp.backoff.ForAttempt(float64(attempt))
@@ -2157,6 +2829,9 @@ func (s *Service) StartWithBackoff(ctx context.Context, rp *runnablePipeline) er
 
 	// This results in a default delay progression of 1s, 2s, 4s, 8s, 16s, [...],
 	// 10m, 10m,... balancing recovery time against downtime.
+	s.publishMu.Lock()
+	superseded := rp.supersededChLocked()
+	s.publishMu.Unlock()
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -2164,15 +2839,13 @@ func (s *Service) StartWithBackoff(ctx context.Context, rp *runnablePipeline) er
 		// Invariant 7 (#2901): end the wait as soon as shutdown begins, so
 		// Wait is not held up by a backoff of up to MaxDelay.
 		return errGracefulShutdownDuringRecovery
+	case <-superseded:
+		// A Start took over the pipeline (#2899 item 2).
+		return errRecoverySuperseded
 	case <-time.After(duration):
 	}
-
-	// The user may have stopped or restarted the pipeline while we were waiting.
-	// If the live entry is no longer this rp, an external Start already replaced
-	// it — that run owns cleanup, so return nil and do not restart.
-	actualRp, ok := s.runningPipelines.Get(rp.pipeline.ID)
-	if !ok || actualRp != rp {
-		return nil
+	if s.testAfterBackoffWait != nil {
+		s.testAfterBackoffWait(rp)
 	}
 
 	// If a graceful shutdown began while we waited, do not restart — finalize a
@@ -2189,13 +2862,43 @@ func (s *Service) StartWithBackoff(ctx context.Context, rp *runnablePipeline) er
 		return errIntentionalStopDuringRecovery
 	}
 
-	err := s.Start(ctx, rp.pipeline.ID)
+	// Invariant 2: the restart reserves like Start does, passing rp, so it
+	// is granted only if rp is still the registered run and no Start took
+	// over in the meantime. This replaces an unlocked "am I still the live
+	// run" check that an external Start could race (#2899 item 2).
+	err := s.startRun(ctx, rp.pipeline.ID, rp)
 	if cerrors.Is(err, pipeline.ErrShuttingDown) {
 		// Shutdown began between the check above and Start's admission
 		// (#2901): same outcome as a shutdown during the wait.
 		return errGracefulShutdownDuringRecovery
 	}
+	if err != nil && rp.intentionalStop.Load() {
+		// A Stop arrived while the restart was building (it is recorded on
+		// rp as well as on the restart's reservation) and the restart then
+		// failed: the run ends stopped, not degraded, and does not notify.
+		return errIntentionalStopDuringRecovery
+	}
 	return err
+}
+
+// isShuttingDown reports whether StopAll has been called.
+func (s *Service) isShuttingDown() bool {
+	return s.runs.shuttingDown()
+}
+
+// runStopRequested reports whether a stop was requested for rp.
+func runStopRequested(rp *runnablePipeline) bool {
+	return rp.intentionalStop.Load()
+}
+
+// predecessorStopErr is reserve's check for a recovery restart: the run it
+// restarts must not have been asked to stop. publishMu must be held, which
+// is also where Stop records the request.
+func predecessorStopErr(rp *runnablePipeline) error {
+	if rp.intentionalStop.Load() {
+		return errIntentionalStopDuringRecovery
+	}
+	return nil
 }
 
 // notify notifies all registered FailureHandlers about an error.
@@ -2225,6 +2928,24 @@ func (s *Service) newConnectorMetrics(pipelineName string, instance *connector.I
 	)
 }
 
+func (s *Service) newFlushMetrics(pipelineName string, instance *connector.Instance) funnel.FlushMetrics {
+	if s.metricsDisabled {
+		return funnel.NoOpFlushMetrics{}
+	}
+	return funnel.NewFlushMetrics(pipelineName, instance.Plugin, instance.ID)
+}
+
+// countPluginBatchingNeutralised counts a destination (or DLQ) built with at
+// least one sdk.batch.* key configured "0" so its plugin does not batch behind
+// the engine (#3321). It is counted when the run is built, which is once per
+// open of that destination.
+func (s *Service) countPluginBatchingNeutralised(pipelineName, plugin, componentID string) {
+	if s.metricsDisabled {
+		return
+	}
+	measure.FunnelDestinationPluginBatchingNeutralisedCounter.WithValues(pipelineName, plugin, componentID).Inc()
+}
+
 func (s *Service) newProcessorMetrics(pipelineName, plugin, componentID string) funnel.ProcessorMetrics {
 	if s.metricsDisabled {
 		return &funnel.NoOpProcessorMetrics{}
@@ -2239,4 +2960,16 @@ func (s *Service) newDLQMetrics(pipelineName string, plugin string) funnel.Conne
 	}
 
 	return funnel.NewDLQMetrics(pipelineName, plugin)
+}
+
+// failedSource is the source a worker's error is about. A destination shared by
+// several sources hands a failed source nack to whichever worker next touches it,
+// so the worker that returns the error is not always the one that owns the
+// failed record: the error then carries the owner (funnel.SourceOwnedError) and
+// the message names that source, not the worker that happened to return it.
+func failedSource(workerSource string, err error) string {
+	if owner, ok := funnel.OwnerSourceID(err); ok {
+		return owner
+	}
+	return workerSource
 }

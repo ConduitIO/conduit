@@ -39,11 +39,19 @@ type Source interface {
 	Read(context.Context) ([]opencdc.Record, error)
 	Ack(context.Context, []opencdc.Position) error
 	Teardown(context.Context) error
-	// TODO figure out if we want to handle these errors. This returns errors
-	//  coming from the persister, which persists the connector asynchronously.
-	//  Are we even interested in these errors in the pipeline? Sounds like
-	//  something we could surface and handle globally in the runtime instead.
+	// Errors carries failures the connector reports asynchronously, chiefly
+	// a position write the persister could not commit. Worker.WatchConnectorErrors
+	// reads it and the run fails on the first error (#2929).
 	Errors() <-chan error
+}
+
+// AckWaitReleaser is implemented by a source whose Ack can wait on a bounded
+// ack backlog (*connector.Source, #3446). Worker.Stop releases those waits
+// before anything that could wait on a parked Ack. The returned rearm undoes
+// exactly that release; Stop calls it when it fails before the source is torn
+// down, so the bound is never left off while the pipeline keeps running.
+type AckWaitReleaser interface {
+	ReleaseAckWaiters() (rearm func())
 }
 
 func NewSourceTask(
@@ -87,6 +95,7 @@ func (t *SourceTask) Do(ctx context.Context, b *Batch) error {
 
 	recs, err := t.source.Read(ctx)
 	if err != nil {
+		t.metrics.ObserveError()
 		return cerrors.Errorf("failed to read from source: %w", err)
 	}
 
@@ -99,4 +108,8 @@ func (t *SourceTask) Do(ctx context.Context, b *Batch) error {
 
 func (t *SourceTask) GetSource() Source {
 	return t.source
+}
+
+func (t *SourceTask) connectorErrors() <-chan error {
+	return t.source.Errors()
 }

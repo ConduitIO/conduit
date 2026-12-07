@@ -34,6 +34,36 @@ type Dispenser struct {
 	dispensed bool
 	client    *goplugin.Client
 	m         sync.Mutex
+
+	// spec is the specification the registry loaded for this plugin binary
+	// when it registered it; hasSpec is false for a dispenser built outside
+	// the registry. See connector.DispenserSpecification.
+	spec    pconnector.Specification
+	hasSpec bool
+
+	// negotiated is the protocol version go-plugin negotiated with the
+	// plugin process at the last dispense; 0 until the plugin has been
+	// dispensed. It survives teardown so a caller can read it after the call
+	// that ended the plugin's life. Guarded by m.
+	negotiated int
+}
+
+// NegotiatedProtocolVersion returns the connector protocol version negotiated
+// with the plugin process when it was last dispensed, or 0 if it never was.
+func (d *Dispenser) NegotiatedProtocolVersion() int {
+	d.m.Lock()
+	defer d.m.Unlock()
+	return d.negotiated
+}
+
+// recordNegotiated stores the negotiated protocol version after the plugin
+// client connected.
+func (d *Dispenser) recordNegotiated() {
+	d.m.Lock()
+	defer d.m.Unlock()
+	if d.client != nil {
+		d.negotiated = d.client.NegotiatedVersion()
+	}
 }
 
 func NewDispenser(logger zerolog.Logger, path string, opts ...client.Option) (*Dispenser, error) {
@@ -89,6 +119,12 @@ func (d *Dispenser) teardown() {
 	d.dispensed = false
 }
 
+// Specification returns the specification the registry attached, if any (see
+// connector.DispenserSpecification). Reading it does not start the plugin.
+func (d *Dispenser) Specification() (pconnector.Specification, bool) {
+	return d.spec, d.hasSpec
+}
+
 func (d *Dispenser) DispenseSpecifier() (connector.SpecifierPlugin, error) {
 	err := d.dispense()
 	if err != nil {
@@ -99,6 +135,7 @@ func (d *Dispenser) DispenseSpecifier() (connector.SpecifierPlugin, error) {
 	if err != nil {
 		return nil, err
 	}
+	d.recordNegotiated()
 	raw, err := rpcClient.Dispense("specifier")
 	if err != nil {
 		return nil, err
@@ -122,6 +159,7 @@ func (d *Dispenser) DispenseSource() (connector.SourcePlugin, error) {
 	if err != nil {
 		return nil, err
 	}
+	d.recordNegotiated()
 	raw, err := rpcClient.Dispense("source")
 	if err != nil {
 		return nil, err
@@ -145,6 +183,7 @@ func (d *Dispenser) DispenseDestination() (connector.DestinationPlugin, error) {
 	if err != nil {
 		return nil, err
 	}
+	d.recordNegotiated()
 	raw, err := rpcClient.Dispense("destination")
 	if err != nil {
 		return nil, err

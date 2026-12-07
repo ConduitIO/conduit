@@ -18,12 +18,14 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/conduitio/conduit-commons/database/badger"
@@ -88,6 +90,36 @@ const (
 	envLCMinDelayMS = "CONDUIT_CHAOS_LC_MIN_DELAY_MS"
 	envLCMaxDelayMS = "CONDUIT_CHAOS_LC_MAX_DELAY_MS"
 	envLCGraceful   = "CONDUIT_CHAOS_LC_GRACEFUL"
+	// envLCDestBatchSize sets sdk.batch.size on the destination, which turns on
+	// the arch-v2 funnel's destination-write batching (and, for this single
+	// destination, read-ahead pipelining). 0 (the default every existing
+	// scenario uses) leaves the destination unbatched.
+	envLCDestBatchSize = "CONDUIT_CHAOS_LC_DEST_BATCH_SIZE"
+	// envLCDestBatchDelayMS sets sdk.batch.delay (in ms) on the destination,
+	// which arms the funnel's one-shot flush timer for a partial batch
+	// (#3231). 0 (the default) leaves it unset.
+	envLCDestBatchDelayMS = "CONDUIT_CHAOS_LC_DEST_BATCH_DELAY_MS"
+	// envLCDestWriteDelayMS and envLCDestSlowAfter make the destination's
+	// Write slow; see lcChildConfig.destWriteDelayMS.
+	envLCDestWriteDelayMS = "CONDUIT_CHAOS_LC_DEST_WRITE_DELAY_MS"
+	envLCDestSlowAfter    = "CONDUIT_CHAOS_LC_DEST_SLOW_AFTER"
+	// envLCDestAckEvery makes the destination ack in whole groups; see
+	// lcChildConfig.destAckEvery.
+	envLCDestAckEvery = "CONDUIT_CHAOS_LC_DEST_ACK_EVERY"
+	// envLCAwaitSigterm selects the arch-v2 SIGTERM variant (see
+	// lcChildConfig.awaitSigterm).
+	envLCAwaitSigterm = "CONDUIT_CHAOS_LC_AWAIT_SIGTERM"
+	// envLCEngine selects the lifecycle engine: "" (arch-v2,
+	// pkg/lifecycle-poc, what every scenario before #2977 uses) or
+	// lcEngineV1 (the default engine, pkg/lifecycle).
+	envLCEngine = "CONDUIT_CHAOS_LC_ENGINE"
+	// envLCSigterm selects the SIGTERM variant (see lcChildConfig.sigterm).
+	envLCSigterm = "CONDUIT_CHAOS_LC_SIGTERM"
+	// envLCHoldAcks makes the destination withhold acks until the source
+	// plugin's Stop is called (see lcChildConfig.holdAcksUntilStop).
+	envLCHoldAcks = "CONDUIT_CHAOS_LC_HOLD_ACKS"
+
+	lcEngineV1 = "v1"
 
 	lcSourceInstanceID = "lc-source"
 	lcDestInstanceID   = "lc-dest"
@@ -120,7 +152,39 @@ const (
 	// whole point is to bound the child's progress REGARDLESS of when the
 	// parent gets scheduled to look.
 	markerLCHeld = "LC_HELD"
+	// markerLCSourceFailed is printed by recoverySourcePlugin.produceLoop the
+	// moment it closes the stream with the injected failAt error.
+	markerLCSourceFailed = "LC_SOURCE_FAILED"
+	// markerLCSourceStopCalled is printed when the source plugin's Stop is
+	// called, i.e. a graceful stop reached the connector.
+	markerLCSourceStopCalled = "LC_SOURCE_STOP_CALLED"
+	// markerLCDestReq ("LC_DEST_REQ <first> <last>") is printed by the
+	// destination plugin when a write request arrives, before any slow-write
+	// delay and before anything is recorded; markerLCDestWrite
+	// ("LC_DEST_WRITE <pos>") is printed per record after it is durably
+	// recorded, in write order. The parent uses the first to aim a kill at a
+	// request in flight and the second to check per-source write order.
+	//
+	// markerLCResume ("LC_RESUME <pos>") is printed by the source plugin's
+	// Open with the position it resumes from, so a parent can tell how much a
+	// restart replays.
+	markerLCDestReq   = "LC_DEST_REQ"
+	markerLCResume    = "LC_RESUME"
+	markerLCDestWrite = "LC_DEST_WRITE"
+	// markerLCSigtermExit is printed by the SIGTERM variant once StopAll and
+	// Wait have returned and pending position writes are flushed.
+	markerLCSigtermExit = "LC_SIGTERM_EXIT"
 )
+
+// lcHoldAcksMax bounds how long a destination with holdAcksUntilStop waits
+// for the source's Stop, so a scenario whose stop never comes still ends.
+const lcHoldAcksMax = 20 * time.Second
+
+// lcHoldAcksSettle is how long the destination keeps withholding acks after
+// the source's Stop was called. It gives the stop time to reach the node's
+// control-message injection before the source node can finish (the #2969
+// window); see TestSIGTERM_SourceFailureRacingStop_ExitsAndReplays.
+const lcHoldAcksSettle = 200 * time.Millisecond
 
 // lcChildConfig is the parent-side (harness) counterpart to lcChildEnv,
 // mirroring childConfig's env-building role in harness.go.
@@ -158,6 +222,30 @@ type lcChildConfig struct {
 	minDelayMS int
 	maxDelayMS int
 
+	// destBatchSize sets sdk.batch.size on the destination connector, enabling
+	// the funnel's destination-write batching and (this scenario has a single
+	// destination) read-ahead pipelining. 0 disables both.
+	destBatchSize int
+	// destBatchDelayMS sets sdk.batch.delay on the destination connector (ms).
+	// With it set, a partial batch is flushed by the funnel's flush timer
+	// (#3231) once the delay has passed with no further arrival, so a graceful
+	// child can wait for the tail to be acked before it stops. 0 leaves it
+	// unset.
+	destBatchDelayMS int
+	// destWriteDelayMS makes the destination sleep this long on a write
+	// request before it records anything (a slow Write in flight). It applies
+	// to requests whose last position is above destSlowAfter (0 = every
+	// request).
+	destWriteDelayMS int
+	destSlowAfter    uint64
+	// destAckEvery makes the destination model a connector that buffers: it
+	// durably records every record at once but acknowledges only whole groups
+	// of destAckEvery records, so up to destAckEvery-1 recorded records are
+	// held without an ack however long it waits. 0 acks every request at once.
+	// It is the destination of the write-ahead scenarios (#2990): the engine
+	// has to keep writing for the group to complete.
+	destAckEvery int
+
 	// graceful selects the child's two variants (see runChildLifecycle):
 	// false is the crashable variant used by both of recovery_test.go's
 	// SIGKILL scenarios (start, then hang forever letting the parent kill it
@@ -165,6 +253,26 @@ type lcChildConfig struct {
 	// gracefully" variant used for the post-crash restart that proves the
 	// pipeline finishes end-to-end despite the earlier kill.
 	graceful bool
+
+	// engine is "" for arch-v2 (pkg/lifecycle-poc) or lcEngineV1 for the
+	// default engine (pkg/lifecycle).
+	engine string
+	// sigterm selects a third variant: start, wait for SIGTERM, then shut
+	// down exactly like the runtime does (StopAll with
+	// pipeline.ErrGracefulShutdown, then Wait), flush pending position writes,
+	// print markerLCSigtermExit and exit 0. v1 only.
+	sigterm bool
+	// holdAcksUntilStop makes the destination durably record every write but
+	// withhold its acks until the source plugin's Stop has been called (plus
+	// lcHoldAcksSettle), capped at lcHoldAcksMax. Records stay open in the
+	// pipeline, which keeps a failed source node from finishing until a stop
+	// arrives.
+	holdAcksUntilStop bool
+	// awaitSigterm selects the arch-v2 SIGTERM variant: start, wait for
+	// SIGTERM, stop the pipeline gracefully (Service.Stop without force, which
+	// drains in-flight records and checkpoints), flush pending position
+	// writes, print markerLCSigtermExit and exit 0. Exclusive with graceful.
+	awaitSigterm bool
 }
 
 func (c lcChildConfig) env() []string {
@@ -181,7 +289,16 @@ func (c lcChildConfig) env() []string {
 		envLCHoldAt + "=" + strconv.FormatUint(c.holdAt, 10),
 		envLCMinDelayMS + "=" + strconv.Itoa(c.minDelayMS),
 		envLCMaxDelayMS + "=" + strconv.Itoa(c.maxDelayMS),
+		envLCDestBatchSize + "=" + strconv.Itoa(c.destBatchSize),
+		envLCDestBatchDelayMS + "=" + strconv.Itoa(c.destBatchDelayMS),
+		envLCDestWriteDelayMS + "=" + strconv.Itoa(c.destWriteDelayMS),
+		envLCDestSlowAfter + "=" + strconv.FormatUint(c.destSlowAfter, 10),
+		envLCDestAckEvery + "=" + strconv.Itoa(c.destAckEvery),
+		envLCAwaitSigterm + "=" + strconv.FormatBool(c.awaitSigterm),
 		envLCGraceful + "=" + strconv.FormatBool(c.graceful),
+		envLCEngine + "=" + c.engine,
+		envLCSigterm + "=" + strconv.FormatBool(c.sigterm),
+		envLCHoldAcks + "=" + strconv.FormatBool(c.holdAcksUntilStop),
 	}
 }
 
@@ -202,13 +319,23 @@ type lcChildEnv struct {
 	minDelayMS int
 	maxDelayMS int
 
-	graceful bool
+	destBatchSize    int
+	destBatchDelayMS int
+	destWriteDelayMS int
+	destSlowAfter    uint64
+	destAckEvery     int
+	awaitSigterm     bool
+
+	graceful          bool
+	engine            string
+	sigterm           bool
+	holdAcksUntilStop bool
 }
 
 // parseLCChildEnv reads and validates this child's environment. Like
 // parseChildEnv, any failure here is a test-harness misconfiguration, not a
 // scenario under test, so it exits immediately with exitBadArgs.
-func parseLCChildEnv() lcChildEnv {
+func parseLCChildEnv() lcChildEnv { //nolint:gocyclo // one flat branch per env var, each with its own error exit
 	var cfg lcChildEnv
 	cfg.dbDir = os.Getenv(envLCDBDir)
 	cfg.upstreamDir = os.Getenv(envLCUpstream)
@@ -257,7 +384,52 @@ func parseLCChildEnv() lcChildEnv {
 	}
 	cfg.maxDelayMS = maxDelayMS
 
+	// destBatchSize is optional: an empty value (e.g. an older child harness
+	// that predates it) means 0, i.e. the destination is not batched.
+	if v := os.Getenv(envLCDestBatchSize); v != "" {
+		destBatchSize, err := strconv.Atoi(v)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%s: invalid %s: %v\n", markerFatal, envLCDestBatchSize, err)
+			os.Exit(exitBadArgs)
+		}
+		cfg.destBatchSize = destBatchSize
+	}
+
+	// The timer knobs are optional, like destBatchSize.
+	for _, v := range []struct {
+		env string
+		dst *int
+	}{
+		{envLCDestBatchDelayMS, &cfg.destBatchDelayMS},
+		{envLCDestWriteDelayMS, &cfg.destWriteDelayMS},
+		{envLCDestAckEvery, &cfg.destAckEvery},
+	} {
+		raw := os.Getenv(v.env)
+		if raw == "" {
+			continue
+		}
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 {
+			fmt.Fprintf(os.Stderr, "%s: invalid %s: %q\n", markerFatal, v.env, raw)
+			os.Exit(exitBadArgs)
+		}
+		*v.dst = n
+	}
+	if raw := os.Getenv(envLCDestSlowAfter); raw != "" {
+		n, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%s: invalid %s: %q\n", markerFatal, envLCDestSlowAfter, raw)
+			os.Exit(exitBadArgs)
+		}
+		cfg.destSlowAfter = n
+	}
+	cfg.awaitSigterm = os.Getenv(envLCAwaitSigterm) == envValueTrue
+
 	cfg.graceful = os.Getenv(envLCGraceful) == envValueTrue
+	parseLCEngineEnv(&cfg)
+	// With sdk.batch.delay set the flush timer acks the tail, so the child
+	// waits for the ack itself and needs no heartbeat (see runChildLifecycle).
+	lcSettleHeartbeat.Store(cfg.graceful && cfg.destBatchSize > 0 && cfg.destBatchDelayMS == 0)
 
 	if cfg.dbDir == "" || cfg.upstreamDir == "" || cfg.mainDir == "" || cfg.dlqDir == "" {
 		fmt.Fprintf(os.Stderr, "%s: %s, %s, %s and %s are required\n", markerFatal, envLCDBDir, envLCUpstream, envLCMainDir, envLCDLQDir)
@@ -276,6 +448,27 @@ func parseLCChildEnv() lcChildEnv {
 		os.Exit(exitBadArgs)
 	}
 	return cfg
+}
+
+// parseLCEngineEnv reads the engine and SIGTERM-variant settings (#2977),
+// exiting with exitBadArgs on a combination no scenario uses.
+func parseLCEngineEnv(cfg *lcChildEnv) {
+	cfg.engine = os.Getenv(envLCEngine)
+	cfg.sigterm = os.Getenv(envLCSigterm) == envValueTrue
+	cfg.holdAcksUntilStop = os.Getenv(envLCHoldAcks) == envValueTrue
+
+	if cfg.engine != "" && cfg.engine != lcEngineV1 {
+		fmt.Fprintf(os.Stderr, "%s: invalid %s %q\n", markerFatal, envLCEngine, cfg.engine)
+		os.Exit(exitBadArgs)
+	}
+	if cfg.awaitSigterm && (cfg.graceful || cfg.sigterm) {
+		fmt.Fprintf(os.Stderr, "%s: %s is exclusive with %s and %s\n", markerFatal, envLCAwaitSigterm, envLCGraceful, envLCSigterm)
+		os.Exit(exitBadArgs)
+	}
+	if cfg.sigterm && (cfg.graceful || cfg.engine != lcEngineV1) {
+		fmt.Fprintf(os.Stderr, "%s: %s needs %s=%s and is exclusive with %s\n", markerFatal, envLCSigterm, envLCEngine, lcEngineV1, envLCGraceful)
+		os.Exit(exitBadArgs)
+	}
 }
 
 // deliveryLog durably records every (sourceID, position) pair a destination
@@ -438,9 +631,15 @@ type recoverySourcePlugin struct {
 	paceMS int
 	failAt uint64 // 0 = never fail; otherwise inject a transient error just before producing this position
 	holdAt uint64 // 0 = no cap; otherwise stop producing for good once this position has been sent (see lcChildConfig.holdAt)
+	onStop func() // optional; called on every Stop (see lcChildConfig.holdAcksUntilStop)
 
 	mu         sync.Mutex
 	nextToRead uint64
+	// lastSent is the position of the last record handed to the stream. Stop
+	// returns it: pkg/lifecycle (v1) stops a source node once it has seen the
+	// record carrying the position Stop reported, so an empty one would never
+	// match. pkg/lifecycle-poc ignores it.
+	lastSent opencdc.Position
 }
 
 var _ pconnector.SourcePlugin = (*recoverySourcePlugin)(nil)
@@ -457,6 +656,7 @@ func (p *recoverySourcePlugin) Open(_ context.Context, req pconnector.SourceOpen
 	p.mu.Lock()
 	p.nextToRead = resume
 	p.mu.Unlock()
+	printProgress(markerLCResume, resume)
 	return pconnector.SourceOpenResponse{}, nil
 }
 
@@ -502,6 +702,7 @@ func (p *recoverySourcePlugin) produceLoop(inmemStream *builtin.InMemorySourceRu
 		next := pos + 1
 		if p.failAt > 0 && next == p.failAt {
 			inmemStream.Close(fmt.Errorf("chaos: injected transient recovery-test error at position %d", p.failAt))
+			printProgress(markerLCSourceFailed, p.failAt)
 			return
 		}
 		pos = next
@@ -510,9 +711,17 @@ func (p *recoverySourcePlugin) produceLoop(inmemStream *builtin.InMemorySourceRu
 		if err := server.Send(pconnector.SourceRunResponse{Records: []opencdc.Record{rec}}); err != nil {
 			return // stream closed (process exiting, or Teardown ran)
 		}
+		p.mu.Lock()
+		p.lastSent = rec.Position
+		p.mu.Unlock()
 		printProgress("READ", pos)
 
 		if p.total > 0 && pos >= p.total {
+			if lcSettleHeartbeat.Load() {
+				if err := server.Send(pconnector.SourceRunResponse{}); err == nil {
+					lcSettled.Store(true)
+				}
+			}
 			return
 		}
 		// The production ceiling. Checked after the send (so holdAt is the
@@ -555,7 +764,13 @@ func (p *recoverySourcePlugin) ackLoop(server pconnector.SourceRunStreamServer) 
 }
 
 func (p *recoverySourcePlugin) Stop(context.Context, pconnector.SourceStopRequest) (pconnector.SourceStopResponse, error) {
-	return pconnector.SourceStopResponse{}, nil
+	fmt.Println(markerLCSourceStopCalled)
+	if p.onStop != nil {
+		p.onStop()
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return pconnector.SourceStopResponse{LastPosition: p.lastSent}, nil
 }
 
 func (p *recoverySourcePlugin) Teardown(context.Context, pconnector.SourceTeardownRequest) (pconnector.SourceTeardownResponse, error) {
@@ -585,6 +800,19 @@ func (p *recoverySourcePlugin) NewStream() pconnector.SourceRunStream {
 // invariant-1 assertion structurally meaningful rather than a tautology.
 type recoveryDestinationPlugin struct {
 	log *deliveryLog
+	// holdAcks, when non-nil, delays every ack until it is closed (or
+	// lcHoldAcksMax passes). See lcChildConfig.holdAcksUntilStop.
+	holdAcks <-chan struct{}
+	// writeDelay, when positive, is slept on a write request whose last
+	// position is above slowAfter: half before the request's records are
+	// recorded and half after they are recorded and before it is acked, so a
+	// kill in the window lands either before or after the durable write. See
+	// lcChildConfig.destWriteDelayMS.
+	writeDelay time.Duration
+	slowAfter  uint64
+	// ackEvery, when positive, holds acks until a whole group of this many
+	// recorded records is complete. See lcChildConfig.destAckEvery.
+	ackEvery int
 }
 
 var _ pconnector.DestinationPlugin = (*recoveryDestinationPlugin)(nil)
@@ -622,25 +850,74 @@ func (p *recoveryDestinationPlugin) Run(ctx context.Context, stream pconnector.D
 // this ordering makes any violation of it a genuine engine bug, not an
 // artifact of the test double.
 func (p *recoveryDestinationPlugin) loop(server pconnector.DestinationRunStreamServer) {
+	var held []pconnector.DestinationRunResponseAck // recorded, not yet acked (ackEvery)
 	for {
 		req, err := server.Recv()
 		if err != nil {
 			return // stream closed
 		}
-		acks := make([]pconnector.DestinationRunResponseAck, 0, len(req.Records))
-		for _, r := range req.Records {
-			if pos, err := decodePosition(r.Position); err == nil {
-				if err := p.log.Record("", pos); err != nil { // single-source scenario: no sourceID to disambiguate
-					fmt.Fprintf(os.Stderr, "%s: lc dest plugin: durable record failed: %v\n", markerFatal, err)
-					os.Exit(exitOpenOtherError)
-				}
+		if n := len(req.Records); n > 0 {
+			first, ferr := decodePosition(req.Records[0].Position)
+			last, lerr := decodePosition(req.Records[n-1].Position)
+			if ferr == nil && lerr == nil {
+				// Printed before the slow-write delay and before anything is
+				// recorded, so a parent that sees it knows this request is in
+				// flight and none of it is durable yet.
+				fmt.Printf("%s %d %d\n", markerLCDestReq, first, last)
 			}
-			acks = append(acks, pconnector.DestinationRunResponseAck{Position: r.Position})
+		}
+		slow := false
+		if n := len(req.Records); n > 0 && p.writeDelay > 0 {
+			if last, err := decodePosition(req.Records[n-1].Position); err == nil && last > p.slowAfter {
+				slow = true
+			}
+		}
+		if slow {
+			time.Sleep(p.writeDelay / 2)
+		}
+		acks := p.record(req.Records)
+		if slow {
+			time.Sleep(p.writeDelay / 2)
+		}
+		if p.ackEvery > 0 {
+			// A buffering destination: every record above is durable, but only a
+			// complete group is acknowledged. A trailing partial group stays held.
+			held = append(held, acks...)
+			n := len(held) / p.ackEvery * p.ackEvery
+			if n == 0 {
+				continue
+			}
+			acks, held = held[:n:n], held[n:]
+		}
+
+		// The records are durably delivered above; only their acks wait.
+		if p.holdAcks != nil {
+			select {
+			case <-p.holdAcks:
+			case <-time.After(lcHoldAcksMax):
+			}
 		}
 		if err := server.Send(pconnector.DestinationRunResponse{Acks: acks}); err != nil {
 			return // stream closed
 		}
 	}
+}
+
+// record durably records every record of a write request and returns the acks
+// that would answer it.
+func (p *recoveryDestinationPlugin) record(recs []opencdc.Record) []pconnector.DestinationRunResponseAck {
+	acks := make([]pconnector.DestinationRunResponseAck, 0, len(recs))
+	for _, r := range recs {
+		if pos, err := decodePosition(r.Position); err == nil {
+			if err := p.log.Record("", pos); err != nil { // single-source scenario: no sourceID to disambiguate
+				fmt.Fprintf(os.Stderr, "%s: lc dest plugin: durable record failed: %v\n", markerFatal, err)
+				os.Exit(exitOpenOtherError)
+			}
+			printProgress(markerLCDestWrite, pos)
+		}
+		acks = append(acks, pconnector.DestinationRunResponseAck{Position: r.Position})
+	}
+	return acks
 }
 
 func (p *recoveryDestinationPlugin) Stop(context.Context, pconnector.DestinationStopRequest) (pconnector.DestinationStopResponse, error) {
@@ -682,6 +959,7 @@ type lcSourceDispenser struct {
 	paceMS int
 	failAt uint64
 	holdAt uint64
+	onStop func()
 
 	dispensed atomic.Int64
 }
@@ -699,7 +977,7 @@ func (d *lcSourceDispenser) DispenseSource() (connectorPlugin.SourcePlugin, erro
 	}
 	// holdAt, unlike failAt, applies to EVERY dispense: it is a ceiling on
 	// this process's total production, not a one-shot injected fault.
-	return &recoverySourcePlugin{store: d.store, total: d.total, paceMS: d.paceMS, failAt: failAt, holdAt: d.holdAt}, nil
+	return &recoverySourcePlugin{store: d.store, total: d.total, paceMS: d.paceMS, failAt: failAt, holdAt: d.holdAt, onStop: d.onStop}, nil
 }
 
 func (d *lcSourceDispenser) DispenseDestination() (connectorPlugin.DestinationPlugin, error) {
@@ -710,7 +988,11 @@ func (d *lcSourceDispenser) DispenseDestination() (connectorPlugin.DestinationPl
 // by a single, fixed deliveryLog - used for both the main destination and the
 // DLQ destination (each gets its own lcDestDispenser over its own log).
 type lcDestDispenser struct {
-	log *deliveryLog
+	log        *deliveryLog
+	holdAcks   <-chan struct{}
+	writeDelay time.Duration
+	slowAfter  uint64
+	ackEvery   int
 }
 
 var _ connectorPlugin.Dispenser = (*lcDestDispenser)(nil)
@@ -724,7 +1006,7 @@ func (d *lcDestDispenser) DispenseSource() (connectorPlugin.SourcePlugin, error)
 }
 
 func (d *lcDestDispenser) DispenseDestination() (connectorPlugin.DestinationPlugin, error) {
-	return &recoveryDestinationPlugin{log: d.log}, nil
+	return &recoveryDestinationPlugin{log: d.log, holdAcks: d.holdAcks, writeDelay: d.writeDelay, slowAfter: d.slowAfter, ackEvery: d.ackEvery}, nil
 }
 
 // lcConnectorService fulfills pkg/lifecycle-poc.ConnectorService: a fixed,
@@ -777,6 +1059,12 @@ func (lcProcessorService) Get(context.Context, string) (*processor.Instance, err
 }
 
 func (lcProcessorService) MakeRunnableProcessor(context.Context, *processor.Instance) (*processor.RunnableProcessor, error) {
+	return nil, cerrors.New("lcProcessorService: not implemented")
+}
+
+// MakeRunnableProcessorForReconfigure completes pkg/lifecycle's (v1)
+// ProcessorService. Never called, like the two methods above.
+func (lcProcessorService) MakeRunnableProcessorForReconfigure(context.Context, *processor.Instance) (*processor.RunnableProcessor, error) {
 	return nil, cerrors.New("lcProcessorService: not implemented")
 }
 
@@ -893,12 +1181,23 @@ func buildLifecycleChild(ctx context.Context, cfg lcChildEnv) (*childLifecycleBu
 		return nil, err
 	}
 
+	destSettings := map[string]string{}
+	if cfg.destBatchDelayMS > 0 {
+		// Arms the funnel's one-shot flush timer for a partial batch (#3231).
+		destSettings["sdk.batch.delay"] = strconv.Itoa(cfg.destBatchDelayMS) + "ms"
+	}
+	if cfg.destBatchSize > 1 {
+		// Turn on the funnel's destination-write batching (and, for this
+		// single-destination pipeline, read-ahead pipelining) so a SIGKILL
+		// lands while the flusher has a batch in flight.
+		destSettings["sdk.batch.size"] = strconv.Itoa(cfg.destBatchSize)
+	}
 	destInstance := &connector.Instance{
 		ID:            lcDestInstanceID,
 		Type:          connector.TypeDestination,
 		PipelineID:    lcPipelineID,
 		Plugin:        lcDestPlugin,
-		Config:        connector.Config{Name: lcDestInstanceID, Settings: map[string]string{}},
+		Config:        connector.Config{Name: lcDestInstanceID, Settings: destSettings},
 		ProvisionedBy: connector.ProvisionTypeAPI,
 	}
 	destInstance.Init(logger, persister)
@@ -921,10 +1220,27 @@ func buildLifecycleChild(ctx context.Context, cfg lcChildEnv) (*childLifecycleBu
 	}
 	pl.SetStatus(pipeline.StatusUserStopped) // Init's own required starting status, per pkg/lifecycle-poc.Service.Start
 
+	// holdAcksUntilStop: the source's Stop releases the destination's acks,
+	// lcHoldAcksSettle later. Both plugins live in this process, so a plain
+	// channel couples them.
+	var holdAcks chan struct{}
+	var onStop func()
+	if cfg.holdAcksUntilStop {
+		holdAcks = make(chan struct{})
+		var once sync.Once
+		onStop = func() {
+			once.Do(func() { time.AfterFunc(lcHoldAcksSettle, func() { close(holdAcks) }) })
+		}
+	}
+
 	plugins := staticFetcher{
-		sourceInstance.Plugin: &lcSourceDispenser{store: upstream, total: cfg.total, paceMS: cfg.paceMS, failAt: cfg.failAt, holdAt: cfg.holdAt},
-		destInstance.Plugin:   &lcDestDispenser{log: mainLog},
-		dlqInstance.Plugin:    &lcDestDispenser{log: dlqLog},
+		sourceInstance.Plugin: &lcSourceDispenser{store: upstream, total: cfg.total, paceMS: cfg.paceMS, failAt: cfg.failAt, holdAt: cfg.holdAt, onStop: onStop},
+		destInstance.Plugin: &lcDestDispenser{
+			log: mainLog, holdAcks: holdAcks,
+			writeDelay: time.Duration(cfg.destWriteDelayMS) * time.Millisecond, slowAfter: cfg.destSlowAfter,
+			ackEvery: cfg.destAckEvery,
+		},
+		dlqInstance.Plugin: &lcDestDispenser{log: dlqLog},
 	}
 
 	return &childLifecycleBuilt{
@@ -969,6 +1285,48 @@ func waitForLCTotalAcked(instance *connector.Instance, total uint64, timeout tim
 	os.Exit(exitOpenOtherError)
 }
 
+// lcSettleHeartbeat makes the source plugin follow its last record with an empty
+// response and flag lcSettled once the engine has taken it. The graceful child
+// sets it when destination batching is on: the trailing partial batch is acked
+// by Worker.Stop's drain (#3231), so the child cannot wait for the ack before
+// stopping, but it must not stop while the worker still holds an unprocessed
+// read (Stop discards a batch read after it armed, and those records would
+// replay). The response is delivered over an unbuffered stream and a receive is
+// only posted by a Read call, which the worker makes only after the previous
+// pass is complete; so once the empty response is taken, the last record has
+// been processed.
+//
+// This relies on funnel.SourceTask.Do making exactly one source Read per pass and
+// on Source.Read starting a receive only when called (a receive carries over only
+// from a cancelled Read). If either changes, the heartbeat stops proving the
+// previous pass finished; TestSIGKILL_PipelinedFlusher_RestartFromUnalignedPosition
+// would then fail, never pass wrongly (committed < total).
+var lcSettleHeartbeat atomic.Bool
+
+// lcSettled is set once the heartbeat above has been taken by the engine.
+var lcSettled atomic.Bool
+
+// waitForLCSettled blocks until lcSettled, or exits the process on timeout.
+func waitForLCSettled(timeout time.Duration) {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if lcSettled.Load() {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	fmt.Fprintf(os.Stderr, "%s: timed out waiting for the engine to take the last read\n", markerFatal)
+	os.Exit(exitOpenOtherError)
+}
+
+// lcEngine is the part of the two lifecycle services (pkg/lifecycle and
+// pkg/lifecycle-poc) runChildLifecycle drives.
+type lcEngine interface {
+	Start(ctx context.Context, pipelineID string) error
+	Stop(ctx context.Context, pipelineID string, force bool) error
+	WaitPipeline(pipelineID string) error
+}
+
 // runChildLifecycle is this file's entire child-process program (see the
 // file doc comment). It never returns - it always calls os.Exit, either
 // immediately after blocking forever (the crashable variant, cfg.graceful ==
@@ -992,19 +1350,72 @@ func runChildLifecycle() {
 		MaxRetriesWindow: time.Minute,
 	}
 
-	ls := lifecycle.NewService(
-		built.logger,
-		errRecoveryCfg,
-		built.connectors,
-		lcProcessorService{},
-		built.connectorPlugins,
-		built.pipelines,
-		true, // metricsDisabled: no Prometheus registry in this child process
-	)
+	var ls lcEngine
+	if cfg.engine == lcEngineV1 {
+		ls = lifecyclev1.NewService(
+			built.logger,
+			errRecoveryCfg,
+			built.connectors,
+			lcProcessorService{},
+			built.connectorPlugins,
+			built.pipelines,
+		)
+	} else {
+		ls = lifecycle.NewService(
+			built.logger,
+			errRecoveryCfg,
+			built.connectors,
+			lcProcessorService{},
+			built.connectorPlugins,
+			built.pipelines,
+			true, // metricsDisabled: no Prometheus registry in this child process
+		)
+	}
+
+	// Registered before Start so a SIGTERM can never land unhandled.
+	var sigterm chan os.Signal
+	if cfg.sigterm || cfg.awaitSigterm {
+		sigterm = make(chan os.Signal, 1)
+		signal.Notify(sigterm, syscall.SIGTERM)
+	}
 
 	if err := ls.Start(ctx, built.pipelineID); err != nil {
 		fmt.Fprintf(os.Stderr, "%s: start failed: %v\n", markerFatal, err)
 		os.Exit(exitOpenOtherError)
+	}
+
+	if cfg.sigterm {
+		<-sigterm
+		v1 := ls.(*lifecyclev1.Service)
+		// Exactly what pkg/conduit's registerCleanupV1 does on SIGTERM:
+		// StopAll with a context that has no deadline, then Wait. #2969 hung
+		// inside StopAll, so a regression shows up as this process never
+		// exiting, which the parent bounds.
+		v1.StopAll(ctx, pipeline.ErrGracefulShutdown)
+		if err := v1.Wait(30 * time.Second); err != nil {
+			// Expected: the run carries the injected source error.
+			fmt.Fprintf(os.Stderr, "pipelines stopped with error: %v\n", err)
+		}
+		built.persister.WaitPendingWrites()
+		fmt.Println(markerLCSigtermExit)
+		os.Exit(exitOK)
+	}
+
+	if cfg.awaitSigterm {
+		<-sigterm
+		// The graceful stop the runtime does on SIGTERM: no force, so the
+		// worker drains in-flight records and the checkpoint is flushed.
+		if err := ls.Stop(ctx, built.pipelineID, false); err != nil {
+			fmt.Fprintf(os.Stderr, "%s: stop failed: %v\n", markerFatal, err)
+			os.Exit(exitOpenOtherError)
+		}
+		if err := ls.WaitPipeline(built.pipelineID); err != nil {
+			fmt.Fprintf(os.Stderr, "%s: pipeline stopped with error: %v\n", markerFatal, err)
+			os.Exit(exitOpenOtherError)
+		}
+		built.persister.WaitPendingWrites()
+		fmt.Println(markerLCSigtermExit)
+		os.Exit(exitOK)
 	}
 
 	if !cfg.graceful {
@@ -1022,7 +1433,15 @@ func runChildLifecycle() {
 	// that proves the pipeline finishes end-to-end (invariant 3,
 	// at-least-once) despite the earlier kill. Resumes from whatever position
 	// was durably persisted by the killed process and runs to cfg.total.
-	waitForLCTotalAcked(built.sourceInstance, cfg.total, 30*time.Second)
+	if cfg.destBatchSize > 0 && cfg.destBatchDelayMS == 0 {
+		// Batched, no flush timer: the trailing partial batch is acked by
+		// Stop's drain, so wait
+		// for the engine to have taken the last read (lcSettleHeartbeat), not
+		// for the ack. waitForUpstreamCommitted below is the real check.
+		waitForLCSettled(30 * time.Second)
+	} else {
+		waitForLCTotalAcked(built.sourceInstance, cfg.total, 30*time.Second)
+	}
 
 	if err := ls.Stop(ctx, built.pipelineID, false); err != nil {
 		fmt.Fprintf(os.Stderr, "%s: stop failed: %v\n", markerFatal, err)

@@ -1,0 +1,129 @@
+ Container cdcparity-minio Creating 
+ Container cdcparity-postgres Creating 
+ Container cdcparity-counter Creating 
+ Container cdcparity-counter Created 
+ Container cdcparity-minio Created 
+ Container cdcparity-postgres Created 
+ Container cdcparity-loader Creating 
+ Container cdcparity-loader Created 
+Attaching to cdcparity-counter, cdcparity-loader, cdcparity-minio, cdcparity-postgres
+ Container cdcparity-counter Starting 
+ Container cdcparity-postgres Starting 
+ Container cdcparity-minio Starting 
+ Container cdcparity-counter Started 
+ Container cdcparity-postgres Started 
+ Container cdcparity-postgres Waiting 
+ Container cdcparity-minio Started 
+cdcparity-minio  | INFO: Formatting 1st pool, 1 set(s), 1 drives per set.
+cdcparity-minio  | INFO: WARNING: Host local has more than 0 drives of set. A host failure will result in data becoming unavailable.
+cdcparity-minio  | MinIO Object Storage Server
+cdcparity-minio  | Copyright: 2015-2026 MinIO, Inc.
+cdcparity-minio  | License: GNU AGPLv3 - https://www.gnu.org/licenses/agpl-3.0.html
+cdcparity-minio  | Version: RELEASE.2026-08-04T00-00-00Z (go1.26.5 linux/amd64)
+cdcparity-minio  | 
+cdcparity-minio  | API: http://172.18.0.4:9000  http://127.0.0.1:9000 
+cdcparity-minio  | WebUI: http://172.18.0.4:38161 http://127.0.0.1:38161  
+cdcparity-minio  | 
+cdcparity-minio  | Docs: https://silo.pgsty.com/docs/
+cdcparity-postgres  | The files belonging to this database system will be owned by user "postgres".
+cdcparity-postgres  | This user must also own the server process.
+cdcparity-postgres  | 
+cdcparity-postgres  | The database cluster will be initialized with locale "en_US.utf8".
+cdcparity-postgres  | The default database encoding has accordingly been set to "UTF8".
+cdcparity-postgres  | The default text search configuration will be set to "english".
+cdcparity-postgres  | 
+cdcparity-postgres  | Data page checksums are disabled.
+cdcparity-postgres  | 
+cdcparity-postgres  | fixing permissions on existing directory /var/lib/postgresql/data ... ok
+cdcparity-postgres  | creating subdirectories ... ok
+cdcparity-postgres  | selecting dynamic shared memory implementation ... posix
+cdcparity-postgres  | selecting default "max_connections" ... 100
+cdcparity-postgres  | selecting default "shared_buffers" ... 128MB
+cdcparity-postgres  | selecting default time zone ... Etc/UTC
+cdcparity-postgres  | creating configuration files ... ok
+cdcparity-postgres  | running bootstrap script ... ok
+cdcparity-postgres  | performing post-bootstrap initialization ... ok
+cdcparity-postgres  | initdb: warning: enabling "trust" authentication for local connections
+cdcparity-postgres  | initdb: hint: You can change this by editing pg_hba.conf or using the option -A, or --auth-local and --auth-host, the next time you run initdb.
+cdcparity-postgres  | syncing data to disk ... ok
+cdcparity-postgres  | 
+cdcparity-postgres  | 
+cdcparity-postgres  | Success. You can now start the database server using:
+cdcparity-postgres  | 
+cdcparity-postgres  |     pg_ctl -D /var/lib/postgresql/data -l logfile start
+cdcparity-postgres  | 
+cdcparity-postgres  | waiting for server to start....2026-12-04 06:47:06.849 UTC [55] LOG:  starting PostgreSQL 17.12 (Debian 17.12-1.pgdg13+1) on x86_64-pc-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit
+cdcparity-postgres  | 2026-12-04 06:47:06.853 UTC [55] LOG:  listening on Unix socket "/var/run/postgresql/.s.PGSQL.5432"
+cdcparity-postgres  | 2026-12-04 06:47:06.865 UTC [58] LOG:  database system was shut down at 2026-12-04 06:47:06 UTC
+cdcparity-postgres  | 2026-12-04 06:47:06.875 UTC [55] LOG:  database system is ready to accept connections
+cdcparity-postgres  |  done
+cdcparity-postgres  | server started
+cdcparity-postgres  | CREATE DATABASE
+cdcparity-postgres  | 
+cdcparity-postgres  | 
+cdcparity-postgres  | /usr/local/bin/docker-entrypoint.sh: running /docker-entrypoint-initdb.d/init.sql
+cdcparity-postgres  | CREATE TABLE
+cdcparity-postgres  | CREATE TABLE
+cdcparity-postgres  | 
+cdcparity-postgres  | 
+cdcparity-postgres  | waiting for server to shut down....2026-12-04 06:47:07.052 UTC [55] LOG:  received fast shutdown request
+cdcparity-postgres  | 2026-12-04 06:47:07.058 UTC [55] LOG:  aborting any active transactions
+cdcparity-postgres  | 2026-12-04 06:47:07.059 UTC [55] LOG:  background worker "logical replication launcher" (PID 61) exited with exit code 1
+cdcparity-postgres  | 2026-12-04 06:47:07.059 UTC [56] LOG:  shutting down
+cdcparity-postgres  | 2026-12-04 06:47:07.064 UTC [56] LOG:  checkpoint starting: shutdown immediate
+cdcparity-postgres  | 2026-12-04 06:47:07.130 UTC [56] LOG:  checkpoint complete: wrote 936 buffers (5.7%); 0 WAL file(s) added, 0 removed, 0 recycled; write=0.026 s, sync=0.023 s, total=0.071 s; sync files=309, longest=0.005 s, average=0.001 s; distance=4369 kB, estimate=4369 kB; lsn=0/1945CF8, redo lsn=0/1945CF8
+cdcparity-postgres  | 2026-12-04 06:47:07.134 UTC [55] LOG:  database system is shut down
+cdcparity-postgres  |  done
+cdcparity-postgres  | server stopped
+cdcparity-postgres  | 
+cdcparity-postgres  | PostgreSQL init process complete; ready for start up.
+cdcparity-postgres  | 
+cdcparity-postgres  | 2026-12-04 06:47:07.174 UTC [1] LOG:  starting PostgreSQL 17.12 (Debian 17.12-1.pgdg13+1) on x86_64-pc-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit
+cdcparity-postgres  | 2026-12-04 06:47:07.174 UTC [1] LOG:  listening on IPv4 address "0.0.0.0", port 5432
+cdcparity-postgres  | 2026-12-04 06:47:07.174 UTC [1] LOG:  listening on IPv6 address "::", port 5432
+cdcparity-postgres  | 2026-12-04 06:47:07.181 UTC [1] LOG:  listening on Unix socket "/var/run/postgresql/.s.PGSQL.5432"
+cdcparity-postgres  | 2026-12-04 06:47:07.190 UTC [80] LOG:  database system was shut down at 2026-12-04 06:47:07 UTC
+cdcparity-postgres  | 2026-12-04 06:47:07.196 UTC [1] LOG:  database system is ready to accept connections
+cdcparity-counter   | * Setting postgresql16 as the default version
+cdcparity-counter   | WARNING: opening from cache https://dl-cdn.alpinelinux.org/alpine/v3.20/main: No such file or directory
+cdcparity-counter   | WARNING: opening from cache https://dl-cdn.alpinelinux.org/alpine/v3.20/community: No such file or directory
+ Container cdcparity-postgres Healthy 
+ Container cdcparity-loader Starting 
+cdcparity-loader    | 2026/12/04 06:47:07 loader: offered=unbounded (ceiling measurement: -rate ignored) writers=8 tables=1 window=10000/table payload=64 bytes batch=1000/writer insert=70% update=20% delete=10% slots="" slot-timeout=10m0s
+ Container cdcparity-loader Started 
+cdcparity-loader    | 2026/12/04 06:47:07 loader: filled 1 tables x 10000 rows across 8 writers in 33ms
+cdcparity-loader    | 2026/12/04 06:47:12 loader: 415407 ops/s (unbounded), total 2077000
+cdcparity-loader    | 2026/12/04 06:47:17 loader: 391000 ops/s (unbounded), total 4032000
+cdcparity-loader    | 2026/12/04 06:47:22 loader: 384400 ops/s (unbounded), total 5954000
+cdcparity-loader    | 2026/12/04 06:47:27 loader: 381400 ops/s (unbounded), total 7861000
+cdcparity-loader    | 2026/12/04 06:47:32 loader: 381000 ops/s (unbounded), total 9766000
+cdcparity-loader    | 2026/12/04 06:47:37 loader: 373200 ops/s (unbounded), total 11632000
+cdcparity-loader    | 2026/12/04 06:47:42 loader: 362400 ops/s (unbounded), total 13444000
+cdcparity-loader    | 2026/12/04 06:47:47 loader: 373800 ops/s (unbounded), total 15313000
+cdcparity-loader    | 2026/12/04 06:47:52 loader: 355000 ops/s (unbounded), total 17088000
+cdcparity-loader    | 2026/12/04 06:47:57 loader: 365200 ops/s (unbounded), total 18914000
+cdcparity-loader    | 2026/12/04 06:48:02 loader: 351200 ops/s (unbounded), total 20670000
+cdcparity-loader    | 2026/12/04 06:48:07 loader: 372600 ops/s (unbounded), total 22533000
+cdcparity-loader    | 2026/12/04 06:48:12 loader: 341800 ops/s (unbounded), total 24242000
+cdcparity-loader    | 2026/12/04 06:48:17 loader: 369600 ops/s (unbounded), total 26090000
+cdcparity-loader    | 2026/12/04 06:48:22 loader: 350400 ops/s (unbounded), total 27842000
+cdcparity-loader    | 2026/12/04 06:48:27 loader: 367800 ops/s (unbounded), total 29681000
+cdcparity-loader    | 2026/12/04 06:48:32 loader: 346400 ops/s (unbounded), total 31413000
+cdcparity-loader    | 2026/12/04 06:48:37 loader: 355600 ops/s (unbounded), total 33191000
+cdcparity-loader    | 2026/12/04 06:48:41 loader: stopping after 34379000 issued ops (0 failed batches, 0 reconnects)
+cdcparity-minio     | INFO: Exiting on signal: TERMINATED
+[Kcdcparity-loader exited with code 0
+[Kcdcparity-minio exited with code 0
+cdcparity-postgres  | 2026-12-04 06:48:43.669 UTC [1] LOG:  received fast shutdown request
+cdcparity-postgres  | 2026-12-04 06:48:43.672 UTC [1] LOG:  aborting any active transactions
+cdcparity-postgres  | 2026-12-04 06:48:43.672 UTC [1365] FATAL:  terminating autovacuum process due to administrator command
+cdcparity-postgres  | 2026-12-04 06:48:43.672 UTC [1365] CONTEXT:  while vacuuming index "bench_source_0_pkey" of relation "public.bench_source_0"
+cdcparity-postgres  | 2026-12-04 06:48:43.673 UTC [1] LOG:  background worker "logical replication launcher" (PID 83) exited with exit code 1
+cdcparity-postgres  | 2026-12-04 06:48:43.677 UTC [78] LOG:  shutting down
+cdcparity-postgres  | 2026-12-04 06:48:43.680 UTC [78] LOG:  checkpoint starting: shutdown immediate
+cdcparity-postgres  | 2026-12-04 06:48:43.872 UTC [3183] FATAL:  the database system is shutting down
+cdcparity-postgres  | 2026-12-04 06:48:44.197 UTC [3190] FATAL:  the database system is shutting down
+cdcparity-postgres  | 2026-12-04 06:48:44.815 UTC [78] LOG:  checkpoint complete: wrote 10141 buffers (61.9%); 0 WAL file(s) added, 0 removed, 398 recycled; write=0.339 s, sync=0.008 s, total=1.138 s; sync files=20, longest=0.003 s, average=0.001 s; distance=6522155 kB, estimate=6522155 kB; lsn=1/8FA90900, redo lsn=1/8FA90900
+cdcparity-postgres  | 2026-12-04 06:48:44.832 UTC [1] LOG:  database system is shut down
+[Kcdcparity-postgres exited with code 0
+[Kcdcparity-counter exited with code 137

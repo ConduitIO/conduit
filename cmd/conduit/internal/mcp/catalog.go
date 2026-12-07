@@ -72,6 +72,28 @@ var catalog = []ToolInfo{
 		Mutates: false,
 	},
 	{
+		Name: ToolKCDiff,
+		Description: "Compares two versions of Kafka Connect connector configs (content-in) semantically and " +
+			"classifies each change as identity, behavior, tuning or secret; secrets are reported as changed, never " +
+			"shown. Also reports the lint findings the change introduced or resolved. Config diff only: the registry " +
+			"check is CLI-only. Mutates nothing. Same engine as `conduit kc diff`.",
+		Mutates: false,
+	},
+	{
+		Name: ToolKCLint,
+		Description: "Lints Kafka Connect connector configs (content-in, never a server path), including KIP-1188 " +
+			"client override risks against an optional worker file. Each finding has a rule code, severity, config " +
+			"path and a suggested fix. Mutates nothing. Same engine as `conduit kc lint`.",
+		Mutates: false,
+	},
+	{
+		Name: ToolKCMigrate,
+		Description: "Translates Kafka Connect connector configs (content-in, never a server path) into Conduit " +
+			"pipelines plus a compatibility report, and returns the files content-out. Mutates nothing. Same " +
+			"engine as `conduit migrate kafka-connect`.",
+		Mutates: false,
+	},
+	{
 		Name: ToolLint,
 		Description: "Everything validate checks, plus the parser's advisory warnings (deprecated/renamed/" +
 			"unknown fields, version fallback). Same engine as `conduit pipelines lint`.",
@@ -109,7 +131,9 @@ var catalog = []ToolInfo{
 		Name: ToolStart,
 		Description: "Starts a pipeline registered in a running Conduit (transitions to Running). " +
 			"Requires --api-address, like inspect; no offline fallback. Refused if the pipeline is " +
-			"already running (pipeline.running), or if Conduit is shutting down (pipeline.shutting_down). " +
+			"already running (pipeline.running), while its previous run is still stopping (pipeline.stopping; " +
+			"retry shortly), while a change to its config is being written (pipeline.config_changing; " +
+			"retry shortly), or if Conduit is shutting down (pipeline.shutting_down). " +
 			"Same engine as `conduit pipelines start`.",
 		Mutates: true,
 	},

@@ -1,0 +1,15 @@
+{
+    "name": "jdbc-src-pg-schema-whitelist",
+    "config": {
+        "connector.class": "io.confluent.connect.jdbc.JdbcSourceConnector",
+        "connection.url": "jdbc:postgresql://pg.internal.example:5432/shop?sslmode=require",
+        "connection.user": "conduit",
+        "connection.password": "PLACEHOLDER_SECRET_DB_PASSWORD",
+        "schema.pattern": "public",
+        "table.whitelist": "orders, items",
+        "mode": "incrementing",
+        "incrementing.column.name": "id",
+        "batch.max.rows": "500",
+        "topic.prefix": "shop-"
+    }
+}

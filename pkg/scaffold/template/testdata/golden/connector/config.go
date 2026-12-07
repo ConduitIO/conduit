@@ -4,7 +4,8 @@ package widget
 // destination. If you don't need shared parameters you can entirely remove this
 // file.
 type Config struct {
-	// GlobalConfigParam is named global_config_param_name and needs to be
-	// provided by the user.
-	GlobalConfigParam string `json:"global_config_param_name" validate:"required"`
+	// Store is the name of the in-memory store the source reads from and the
+	// destination writes to (see store.go). It stands in for the connection
+	// parameters of the system your connector talks to: replace it with them.
+	Store string `json:"store" validate:"required"`
 }

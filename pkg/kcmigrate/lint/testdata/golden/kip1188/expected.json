@@ -1,0 +1,56 @@
+{
+  "lintVersion": 1,
+  "summary": {
+    "connectors": 2,
+    "findings": 2,
+    "errors": 0,
+    "warnings": 2,
+    "infos": 0
+  },
+  "findings": [
+    {
+      "code": "kc.lint.kip1188_override_risk",
+      "severity": "warning",
+      "message": "the worker's Allowlist override policy does not list security.protocol, so connector validation rejects producer.override.security.protocol",
+      "connector": "orders",
+      "configPath": "/config/producer.override.security.protocol",
+      "origin": {
+        "file": "orders.properties",
+        "line": 4,
+        "column": 1
+      },
+      "suggestion": "add security.protocol to connector.client.config.override.allowlist (the value needed for the connectors in this run is linger.ms,max.poll.records,security.protocol), or remove producer.override.security.protocol"
+    },
+    {
+      "code": "kc.lint.kip1188_override_risk",
+      "severity": "warning",
+      "message": "the worker's Allowlist override policy does not list max.poll.records, so connector validation rejects consumer.override.max.poll.records",
+      "connector": "orders",
+      "configPath": "/config/consumer.override.max.poll.records",
+      "origin": {
+        "file": "orders.properties",
+        "line": 5,
+        "column": 1
+      },
+      "suggestion": "add max.poll.records to connector.client.config.override.allowlist (the value needed for the connectors in this run is linger.ms,max.poll.records,security.protocol), or remove consumer.override.max.poll.records"
+    }
+  ],
+  "rules": [
+    "kc.lint.class_unchecked",
+    "kc.lint.client_override_policy",
+    "kc.lint.dbz_event_processing_drops",
+    "kc.lint.deprecated_key",
+    "kc.lint.dlq_replication",
+    "kc.lint.duplicate_key",
+    "kc.lint.errors_all_without_dlq",
+    "kc.lint.json_schemas_enabled",
+    "kc.lint.kip1188_override_risk",
+    "kc.lint.migration_preview_failed",
+    "kc.lint.plaintext_secret",
+    "kc.lint.postgres_lsn_flush_mode",
+    "kc.lint.postgres_slot_advance_on_start",
+    "kc.lint.postgres_slot_drop_on_stop",
+    "kc.lint.tasks_max_exceeds_source_limit",
+    "kc.lint.unknown_key"
+  ]
+}

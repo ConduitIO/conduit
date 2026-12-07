@@ -12,10 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package conduit wires up everything under the hood of a Conduit instance
-// including metrics, telemetry, logging, and server construction.
-// It should only ever interact with the Orchestrator, never individual
-// services. All of that responsibility should be left to the Orchestrator.
 package conduit
 
 import (
@@ -23,7 +19,6 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"runtime"
 	"runtime/pprof"
@@ -32,11 +27,13 @@ import (
 	"sync"
 	"time"
 
+	"github.com/conduitio/conduit/pkg/foundation/connegress"
+
+	"github.com/conduitio/conduit-commons/hostpolicy"
+
 	"github.com/conduitio/conduit-commons/database"
-	"github.com/conduitio/conduit-commons/database/badger"
 	"github.com/conduitio/conduit-commons/database/inmemory"
 	"github.com/conduitio/conduit-commons/database/postgres"
-	"github.com/conduitio/conduit-commons/database/sqlite"
 	pconnutils "github.com/conduitio/conduit-connector-protocol/pconnutils/v1/server"
 	connutilsv1 "github.com/conduitio/conduit-connector-protocol/proto/connutils/v1"
 	conduitschemaregistry "github.com/conduitio/conduit-schema-registry"
@@ -50,8 +47,12 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/metrics"
 	"github.com/conduitio/conduit/pkg/foundation/metrics/measure"
 	"github.com/conduitio/conduit/pkg/foundation/metrics/prometheus"
+	"github.com/conduitio/conduit/pkg/foundation/writelock"
 	"github.com/conduitio/conduit/pkg/http/api"
+	"github.com/conduitio/conduit/pkg/http/apisec"
 	"github.com/conduitio/conduit/pkg/http/openapi"
+	"github.com/conduitio/conduit/pkg/kcmigrate/rules"
+	"github.com/conduitio/conduit/pkg/kcrest"
 	"github.com/conduitio/conduit/pkg/lifecycle"
 	lifecycle_v2 "github.com/conduitio/conduit/pkg/lifecycle-poc"
 	"github.com/conduitio/conduit/pkg/orchestrator"
@@ -81,13 +82,18 @@ import (
 	"gopkg.in/tomb.v2"
 )
 
-const (
-	exitTimeout = 30 * time.Second
-)
-
 // Runtime sets up all services for serving and monitoring a Conduit instance.
 type Runtime struct {
 	Config Config
+
+	// apiToken is the bearer token enforced on the HTTP and gRPC APIs; ""
+	// means no token is configured (only possible on loopback binds).
+	apiToken string
+
+	// apiRejections counts and logs requests refused by the API access
+	// controls; created on first use, shared by the gRPC and HTTP listeners.
+	apiRejectionsOnce sync.Once
+	apiRejectionsVal  *apisec.Rejections
 
 	DB               database.DB
 	Orchestrator     *orchestrator.Orchestrator
@@ -119,7 +125,10 @@ type Runtime struct {
 	connectorPluginService *conn_plugin.PluginService
 	processorPluginService *proc_plugin.PluginService
 
-	connSchemaService  *connutils.SchemaService
+	connSchemaService *connutils.SchemaService
+	// connTokenService issues the per-connector tokens the connector utilities
+	// server requires on every call.
+	connTokenService   *connutils.AuthManager
 	connectorPersister *connector.Persister
 	procSchemaService  *procutils.SchemaService
 
@@ -139,6 +148,16 @@ type Runtime struct {
 	// its (potentially multiple) callers gets there first — see CloseDB's doc.
 	closeDBOnce sync.Once
 	closeDBErr  error
+
+	// shutdownErr is the coded error Service.Shutdown returned when the
+	// process-exit stop was forced (lifecycle_v2.shutdown_forced). Written by
+	// the tomb goroutine registerCleanupV2 starts, read by Run after t.Wait,
+	// which returns only once that goroutine has: no lock needed. Run returns
+	// it, so the entrypoint exits non-zero for a forced stop (#3492).
+	shutdownErr error
+
+	// shutdownBudget is the one deadline every shutdown step shares (#3492).
+	shutdownBudget shutdownBudget
 }
 
 // CloseDB closes r.DB exactly once, no matter how many times or from how many
@@ -186,6 +205,14 @@ type RuntimeOption func(*runtimeOptions)
 func WithLogger(logger log.CtxLogger) RuntimeOption {
 	return func(o *runtimeOptions) { o.logger = &logger }
 }
+
+// defaultContextLoggerOnce bounds the process-global
+// zerolog.DefaultContextLogger assignment to at most once per process (#3111).
+// NewRuntime can be called concurrently by embedders, and a second assignment
+// would race with the first runtime's goroutines reading the global (and
+// misroute ambient logs between runtimes). The first runtime to need a
+// fallback wins; embedders that want per-runtime isolation pass WithLogger.
+var defaultContextLoggerOnce sync.Once
 
 // WithMetricsRegisterer supplies a Prometheus registerer that receives this
 // Runtime's metric families instead of the package-level configureMetrics()
@@ -343,6 +370,13 @@ type lifecycleService interface {
 	// provisioning.LifecycleService (see StopAndWait above) — it is used by the
 	// live in-place apply path. See lifecycle.Service.ReconfigureProcessor.
 	ReconfigureProcessor(ctx context.Context, pipelineID, processorID string) error
+	// IsActive keeps this interface a superset of
+	// orchestrator.LifecycleService: Delete and Update are admitted by run
+	// liveness, not by status (#2899 item 2).
+	IsActive(pipelineID string) bool
+	// TryLockForMutation is the other half of that interface: the orchestrator
+	// excludes Start while it writes config (#2961).
+	TryLockForMutation(pipelineID string) (unlock func(), ok bool)
 	Init(ctx context.Context) error
 }
 
@@ -352,6 +386,21 @@ type lifecycleService interface {
 // `conduit run` (via Entrypoint.Serve) always does.
 func NewRuntime(cfg Config, opts ...RuntimeOption) (*Runtime, error) {
 	if err := cfg.Validate(); err != nil {
+		return nil, cerrors.Errorf("invalid config: %w", err)
+	}
+	// Resolved once so every listener enforces the same token, and a token
+	// file that changes after startup cannot make the listeners disagree.
+	apiToken, err := cfg.APIToken()
+	if err != nil {
+		return nil, cerrors.Errorf("invalid config: %w", err)
+	}
+
+	// Process-wide, and before any service exists: conduit-commons caches
+	// parsed schemas, and a schema parsed before this call would keep the
+	// previous limit. Governs every in-process Avro decode (avro.decode and
+	// the SDK schema middleware of built-in connectors and processors).
+	// Invariant 6: a payload over the limit fails decode; never truncated.
+	if err := schemaregistry.ApplyAvroMaxElements(cfg.Schema.Avro.MaxElements); err != nil {
 		return nil, cerrors.Errorf("invalid config: %w", err)
 	}
 
@@ -379,8 +428,12 @@ func NewRuntime(cfg Config, opts ...RuntimeOption) (*Runtime, error) {
 		Hook(ctxutil.FilepathLogCtxHook{})
 	if ro.logger == nil {
 		// CLI path only (AC-5.3): an embed-supplied logger must never become
-		// the ambient global fallback — see WithLogger's doc.
-		zerolog.DefaultContextLogger = &logger.Logger
+		// the ambient global fallback — see WithLogger's doc. Assigned at most
+		// once per process so concurrent NewRuntime calls don't race on the
+		// process-wide global or misroute ambient logs between runtimes (#3111).
+		defaultContextLoggerOnce.Do(func() {
+			zerolog.DefaultContextLogger = &logger.Logger
+		})
 	}
 
 	// Warn as soon as there is a logger to warn with. This is the ENTIRE
@@ -424,6 +477,7 @@ func NewRuntime(cfg Config, opts ...RuntimeOption) (*Runtime, error) {
 		logger, db,
 		connector.DefaultPersisterDelayThreshold,
 		connector.DefaultPersisterBundleCountThreshold,
+		connector.WithPersisterStoreType(cfg.DB.Type),
 	)
 
 	r := &Runtime{
@@ -431,7 +485,10 @@ func NewRuntime(cfg Config, opts ...RuntimeOption) (*Runtime, error) {
 		DB:     db,
 		Ready:  make(chan struct{}),
 
+		apiToken: apiToken,
+
 		connectorPersister: connectorPersister,
+		shutdownBudget:     shutdownBudget{timeout: cfg.Shutdown.Timeout},
 
 		logger:                  logger,
 		metricsGrpcStatsHandler: statsHandler,
@@ -477,14 +534,24 @@ func OpenStore(ctx context.Context, cfg Config, logger log.CtxLogger) (database.
 	var err error
 	switch cfg.DB.Type {
 	case DBTypeBadger:
-		db, err = badger.New(logger.Logger, cfg.DB.Badger.Path)
+		db, err = newBadgerStore(logger.Logger, cfg.DB.Badger.Path, badgerStoreOptions(cfg)...)
+		err = storeDurabilityError(cfg, err)
 	case DBTypePostgres:
+		// Invariants 1, 2 and 3: refuse a server whose commits are not durable,
+		// before the store creates anything.
+		pgSettings, derr := checkPostgres(ctx, cfg.DB.Postgres.ConnectionString)
+		// guard: runtime-postgres-refuses-non-durable tests=^TestOpenStore_PostgresDurability
+		if derr != nil {
+			err = derr
+			break
+		}
+		logPostgresDurability(pgSettings, logger)
 		db, err = postgres.New(ctx, logger.Logger, cfg.DB.Postgres.ConnectionString, cfg.DB.Postgres.Table)
 	case DBTypeInMemory:
 		db = &inmemory.DB{}
 		logger.Warn(context.Background()).Msg("Using in-memory store, all pipeline configurations will be lost when Conduit stops.")
 	case DBTypeSQLite:
-		db, err = sqlite.New(ctx, logger.Logger, cfg.DB.SQLite.Path, cfg.DB.SQLite.Table)
+		db, err = newSQLiteStore(ctx, logger.Logger, cfg.DB.SQLite.Path, cfg.DB.SQLite.Table, sqliteStoreOptions(cfg)...)
 	default:
 		// An unsupported DB type is a config/validation problem, not an
 		// environment one. It stays exit 1 (the runtime default for an
@@ -505,6 +572,7 @@ func OpenStore(ctx context.Context, cfg Config, logger log.CtxLogger) (database.
 		// 3 (environment), distinct from a config/validation failure.
 		return nil, conduiterr.Wrap(conduiterr.CodeUnavailable, wrapped.Error(), wrapped)
 	}
+	logStoreDurability(cfg, logger)
 	return db, nil
 }
 
@@ -521,14 +589,81 @@ func createServices(r *Runtime) error {
 		return cerrors.Errorf("failed creating processor registry: %w", err)
 	}
 
+	// Settings hardening (GHSA-m3mw-fpw8-w765). All of it is operator config,
+	// validated in Config.Validate and rebuilt here as the single source of
+	// truth; an error fails closed.
+	envAllow, err := r.Config.EnvAllowlist()
+	if err != nil {
+		return cerrors.Errorf("invalid env.allow config: %w", err)
+	}
+	filePolicy, err := r.Config.fileConnectorPolicy()
+	if err != nil {
+		return cerrors.Errorf("invalid %s config: %w", FileAllowedDirsKey, err)
+	}
+	if err := r.Config.ensureDefaultFilesDir(); err != nil {
+		r.logger.Warn(context.Background()).Err(err).Msg("could not create the default directory of the file connector")
+	}
+	jsFiles, err := r.Config.javascriptFileAccess()
+	if err != nil {
+		return cerrors.Errorf("invalid %s config: %w", JavaScriptAllowedDirsKey, err)
+	}
+	dialGuard, err := r.Config.builtinDialGuard()
+	if err != nil {
+		return cerrors.Errorf("invalid processor egress config: %w", err)
+	}
+
+	secretsPolicy, err := r.Config.secretsPolicy()
+	if err != nil {
+		return cerrors.Errorf("invalid %s config: %w", SecretsAllowedDirsKey, err)
+	}
+	connEgress, err := r.Config.connectorEgressPolicy()
+	if err != nil {
+		return cerrors.Errorf("invalid %s config: %w", connegress.AllowConfigPath, err)
+	}
+	trustPolicy, err := r.Config.trustPolicy()
+	if err != nil {
+		return cerrors.Errorf("invalid %s config: %w", SecretsAllowedDirsKey, err)
+	}
+	if connEgress.Restricted() {
+		// Standalone connectors are separate processes that never receive the
+		// engine's dialer, so the allowlist cannot bind them. The standalone
+		// registry refuses them at dispatch (see
+		// conn_standalone.WithEgressRestricted below); this is said once at
+		// startup so the scope of the setting is never a surprise.
+		r.logger.Info(context.Background()).
+			Str("setting", connegress.AllowConfigPath).
+			Msg("connector egress allowlist is set; standalone connectors are refused when a pipeline starts them (built-in connectors honor the allowlist)")
+	}
+	settingsResolver := engineSettingsResolver{env: envAllow, files: filePolicy, secrets: secretsPolicy, trust: trustPolicy, egress: connEgress}
+
 	procPluginService := proc_plugin.NewPluginService(
 		r.logger,
-		proc_builtin.NewRegistry(r.logger, r.Config.ProcessorPlugins, schemaRegistry),
+		proc_builtin.NewRegistry(
+			r.logger, r.Config.ProcessorPlugins, schemaRegistry,
+			proc_builtin.WithDialGuard(dialGuard),
+			proc_builtin.WithJavaScriptFileAccess(jsFiles),
+		),
 		standaloneReg,
 	)
 
 	tokenService := connutils.NewAuthManager()
 	connSchemaService := connutils.NewSchemaService(r.logger, schemaRegistry, tokenService)
+
+	// Operator policy for built-in connectors' use of the host's ambient cloud
+	// credentials (connectors.ambient-credentials.*). Off by default: the zero
+	// policy denies. Validated in Config.Validate; rebuilt here as the single
+	// source of truth and re-checked so a caller that skipped Validate still
+	// fails closed.
+	ambientPolicy, ambientWarnings, err := r.Config.AmbientCredentialsPolicy(os.Getenv)
+	if err != nil {
+		return cerrors.Errorf("invalid ambient credentials config: %w", err)
+	}
+	r.logAmbientCredentialsPolicy(ambientPolicy, ambientWarnings)
+
+	standaloneEnv, err := r.Config.StandaloneEnvPolicy()
+	if err != nil {
+		return cerrors.Errorf("invalid %s config: %w", conn_standalone.EnvAllowConfigPath, err)
+	}
 
 	connPluginService := conn_plugin.NewPluginService(
 		r.logger,
@@ -536,13 +671,35 @@ func createServices(r *Runtime) error {
 			r.logger,
 			r.Config.ConnectorPlugins,
 			connSchemaService,
+			conn_builtin.WithAmbientCredentialsPolicy(ambientPolicy),
+			// The egress policy and its dial guard ride on the call context of
+			// the connectors that connect somewhere: a connector that honors the
+			// conduit-commons dialer seam opens every connection through
+			// connegress.Policy.DialContext (see withEgressPolicy).
+			conn_builtin.WithContextDecorator("postgres", withEgressPolicy(connEgress)),
+			conn_builtin.WithContextDecorator("kafka", withEgressPolicy(connEgress)),
+			conn_builtin.WithContextDecorator("s3", withEgressPolicy(connEgress)),
 		),
-		conn_standalone.NewRegistry(r.logger, r.Config.Connectors.Path),
+		conn_standalone.NewRegistry(
+			r.logger,
+			r.Config.Connectors.Path,
+			conn_standalone.WithEnvWarning(r.Config.Connectors.Standalone.EnvWarning),
+			conn_standalone.WithEnvPolicy(standaloneEnv),
+			// Standalone connectors are separate processes that never receive
+			// the engine's dialer, so the egress allowlist cannot bind them;
+			// refuse them at dispatch (fail closed) while the allowlist is set.
+			conn_standalone.WithEgressRestricted(connEgress.Restricted()),
+		),
 		tokenService,
+		conn_plugin.WithSettingsGuard(settingsResolver.CheckSettings),
 	)
 
 	plService := pipeline.NewService(r.logger, r.DB)
-	connService := connector.NewService(r.logger, r.DB, r.connectorPersister)
+	connService := connector.NewService(r.logger, r.DB, r.connectorPersister,
+		connector.WithSettingsResolver(settingsResolver),
+		// The same value the lifecycle services' recovery tracker uses (see
+		// errRecoveryCfg below), so a connector sees what the engine enforces.
+		connector.WithRecoveryBound(r.Config.Pipelines.ErrorRecovery.MaxSameRecordRetries))
 
 	// Engine-level host-egress ceiling (processors.egress.*). Its default is
 	// deny-all, so on a stock instance this passes a closed ceiling and every
@@ -554,7 +711,7 @@ func createServices(r *Runtime) error {
 	if err != nil {
 		return cerrors.Errorf("invalid processor egress config: %w", err)
 	}
-	procService := processor.NewService(r.logger, r.DB, procPluginService, processor.WithEgressCeiling(egressCeiling))
+	procService := processor.NewService(r.logger, r.DB, procPluginService, processor.WithEgressCeiling(egressCeiling), processor.WithEnvAllowlist(envAllow))
 
 	// Error recovery configuration. Shared by both lifecycle implementations
 	// (the v2/funnel service reuses the lifecycle.ErrRecoveryCfg type) so an
@@ -567,12 +724,14 @@ func createServices(r *Runtime) error {
 		BackoffFactor:    r.Config.Pipelines.ErrorRecovery.BackoffFactor,
 		MaxRetries:       r.Config.Pipelines.ErrorRecovery.MaxRetries,
 		MaxRetriesWindow: r.Config.Pipelines.ErrorRecovery.MaxRetriesWindow,
+
+		MaxSameRecordRetries: r.Config.Pipelines.ErrorRecovery.MaxSameRecordRetries,
 	}
 
 	var lifecycleService lifecycleService
 	if r.Config.Preview.PipelineArchV2 {
 		r.logger.Info(context.Background()).Msg("using lifecycle service v2")
-		lifecycleService = lifecycle_v2.NewService(
+		lifecycleV2 := lifecycle_v2.NewService(
 			r.logger,
 			errRecoveryCfg,
 			connService,
@@ -581,12 +740,26 @@ func createServices(r *Runtime) error {
 			plService,
 			r.Config.Preview.PipelineArchV2DisableMetrics,
 		)
+		lifecycleV2.SetMaxReceiveRecordSize(r.Config.Connectors.MaxReceiveRecordSize)
+		lifecycleService = lifecycleV2
 	} else {
+		// Deprecation notice only (work item W1 of the arch-v2 flip plan):
+		// engine selection is unchanged, and this branch is never reached on
+		// arch-v2.
+		warnClassicEngineDeprecated(context.Background(), r.logger, ClassicEngineSource(r.Config))
 		lifecycleService = lifecycle.NewService(r.logger, errRecoveryCfg, connService, procService, connPluginService, plService)
 	}
 
-	provisionService := provisioning.NewService(r.DB, r.logger, plService, connService, procService, connPluginService, lifecycleService, r.Config.Pipelines.Path)
-	orc := orchestrator.NewOrchestrator(r.DB, r.logger, plService, connService, procService, connPluginService, procPluginService, lifecycleService)
+	// #2992: one set of per-pipeline write locks for every writer of an
+	// API-provisioned pipeline's config. The orchestrator's writes and
+	// provisioning's ImportAPI/DeleteAPI (the Kafka Connect REST adapter)
+	// exclude each other only through this shared set.
+	writeLocks := writelock.New()
+	provisionService := provisioning.NewService(r.DB, r.logger, plService, connService, procService, connPluginService, lifecycleService, r.Config.Pipelines.Path,
+		provisioning.WithStartupPositionReset(splitList(r.Config.Pipelines.AllowPositionReset)),
+		provisioning.WithWriteLocks(writeLocks))
+	orc := orchestrator.NewOrchestrator(r.DB, r.logger, plService, connService, procService, connPluginService, procPluginService, lifecycleService,
+		orchestrator.WithWriteLocks(writeLocks))
 
 	r.Orchestrator = orc
 	r.ProvisionService = provisionService
@@ -598,6 +771,7 @@ func createServices(r *Runtime) error {
 	r.connectorPluginService = connPluginService
 	r.processorPluginService = procPluginService
 	r.connSchemaService = connSchemaService
+	r.connTokenService = tokenService
 	r.procSchemaService = procSchemaService
 	r.lifecycleService = lifecycleService
 
@@ -748,9 +922,12 @@ func (r *Runtime) Run(ctx context.Context) (err error) {
 	}
 	defer cleanup()
 
-	t, ctx := tomb.WithContext(ctx)
+	t, ctx, setupDone := newRunTomb(ctx)
 
 	defer func() {
+		// Setup is over (or failed): the tomb may now end once its goroutines
+		// do. Must run before the Dying wait below.
+		close(setupDone)
 		if err != nil {
 			// This means run failed, we kill the tomb to stop any goroutines
 			// that might have been already started.
@@ -759,7 +936,7 @@ func (r *Runtime) Run(ctx context.Context) (err error) {
 		// Block until tomb is dying, then wait for goroutines to stop running.
 		<-t.Dying()
 		r.logger.Warn(ctx).Msg("conduit is stopping, stand by for shutdown ...")
-		err = t.Wait()
+		err = exitError(t.Wait(), r.shutdownErr)
 	}()
 
 	// Register cleanup function that will run after tomb is killed
@@ -794,8 +971,45 @@ func (r *Runtime) Run(ctx context.Context) (err error) {
 		r.logger.Info(ctx).Msg("API is disabled")
 	}
 
+	if r.Config.API.KafkaConnect.Address != "" {
+		if err := r.serveKafkaConnectAPI(ctx, t); err != nil {
+			return cerrors.Errorf("failed to serve kafka connect rest api: %w", err)
+		}
+	}
+
 	close(r.Ready)
 	return nil
+}
+
+// newRunTomb returns the tomb Run hangs every service goroutine on, and the
+// context derived from it. It also starts one long-lived goroutine that holds
+// the tomb alive until the tomb is dying AND setupDone is closed. It is also
+// the parent-context watcher that tomb.WithContext would have started.
+//
+// Why: a tomb with no live goroutine is dead, and tomb.Go on a dead tomb panics
+// ("tomb.Go called after all goroutines terminated"). With tomb.WithContext the
+// only goroutine is the one that watches the parent context, so a parent
+// canceled at any point during Run's setup (the embed API hands Run caller
+// contexts, e.g. one with a deadline) kills the tomb and the next t.Go in
+// initServices or serveGRPCAPI panics. The goroutine is started before the
+// parent is attached, so the tomb has a live goroutine from its first instant,
+// however early the parent is canceled.
+func newRunTomb(parent context.Context) (t *tomb.Tomb, ctx context.Context, setupDone chan<- struct{}) {
+	t = &tomb.Tomb{}
+	done := make(chan struct{})
+	t.Go(func() error {
+		// Also the watcher tomb.WithContext would have started: parent
+		// canceled means the tomb is dying.
+		select {
+		case <-t.Dying():
+		case <-parent.Done():
+			t.Kill(parent.Err())
+		}
+		<-done
+		return nil
+	})
+	ctx = t.Context(parent)
+	return t, ctx, done
 }
 
 func (r *Runtime) initProfiling(ctx context.Context) (deferred func(), err error) {
@@ -864,6 +1078,23 @@ func (r *Runtime) initProfiling(ctx context.Context) (deferred func(), err error
 			}
 		})
 	}
+	if r.Config.Dev.MutexProfile != "" {
+		// Fraction 1 records every contention event. Diagnostic only: it
+		// slows a contended hot path, so no measured benchmark rate may come
+		// from a run that sets it.
+		runtime.SetMutexProfileFraction(1)
+		deferFunc(func() {
+			f, err := os.Create(r.Config.Dev.MutexProfile)
+			if err != nil {
+				r.logger.Err(ctx, err).Msg("could not create mutex profile")
+				return
+			}
+			defer f.Close()
+			if err := pprof.Lookup("mutex").WriteTo(f, 0); err != nil {
+				r.logger.Err(ctx, err).Msg("could not write mutex profile")
+			}
+		})
+	}
 	return
 }
 
@@ -883,14 +1114,12 @@ func (r *Runtime) registerCleanupV1(t *tomb.Tomb) {
 		ctx := context.Background()
 
 		// t.Err() can be nil, when we had a call: t.Kill(nil)
-		// t.Err() will be context.Canceled, if the tomb's context was canceled
-		if t.Err() == nil || cerrors.Is(t.Err(), context.Canceled) {
-			ls.StopAll(ctx, pipeline.ErrGracefulShutdown)
-		} else {
+		reason := pipeline.ErrGracefulShutdown
+		if t.Err() != nil && !cerrors.Is(t.Err(), context.Canceled) {
 			// tomb died due to a real error
-			ls.StopAll(ctx, cerrors.Errorf("conduit experienced an error: %w", t.Err()))
+			reason = cerrors.Errorf("conduit experienced an error: %w", t.Err())
 		}
-		err := ls.Wait(exitTimeout)
+		err := stopWithinBudget(&r.shutdownBudget, func() { ls.StopAll(ctx, reason) }, ls.Wait)
 		t.Go(func() error {
 			r.connectorPersister.Wait()
 			return r.CloseDB()
@@ -906,45 +1135,25 @@ func (r *Runtime) registerCleanupV2(t *tomb.Tomb) {
 		// start cleanup with a fresh context
 		ctx := context.Background()
 
-		err := ls.StopAll(ctx, false)
-		if err != nil {
-			r.logger.Err(ctx, err).Msg("some pipelines stopped with an error")
-		}
-
-		// Wait for the pipelines to stop
-		const (
-			count    = 6
-			interval = exitTimeout / count
-		)
-
-		pipelinesStopped := make(chan struct{})
-		go func() {
-			for i := count; i > 0; i-- {
-				if i == 1 {
-					// on last try, stop forcefully
-					_ = ls.StopAll(ctx, true)
-				}
-
-				r.logger.Info(ctx).Msgf("waiting for pipelines to stop running (time left: %s)", time.Duration(i)*interval)
-				select {
-				case <-time.After(interval):
-				case <-pipelinesStopped:
-					return
-				}
-			}
-		}()
-
-		err = ls.Wait(exitTimeout)
+		// Invariant 7 (#2990): Shutdown arms the forced stop before it asks for
+		// the graceful one, so a pipeline wedged on a destination that never
+		// acks cannot hold the process past shutdown.timeout. It joins what it
+		// started before returning, so the persister flush and the DB close
+		// below never run under a StopAll still touching pipelines (#3492).
+		err := shutdownPipelinesV2(ctx, ls, &r.shutdownBudget, func(left time.Duration) {
+			r.logger.Info(ctx).Msgf("waiting for pipelines to stop running (time left: %s)", left)
+		})
 		switch {
-		case err != nil && err != context.DeadlineExceeded:
+		case isShutdownForced(err):
+			// The drain was cut short. Run returns this, so the process exits
+			// non-zero and a supervisor can tell it from a clean drain.
+			r.logger.Warn(ctx).Err(err).Msg("pipelines did not drain gracefully, they were stopped forcefully")
+			r.shutdownErr = err
+		case err != nil:
 			r.logger.Warn(ctx).Err(err).Msg("some pipelines stopped with an error")
-		case err == context.DeadlineExceeded:
-			r.logger.Warn(ctx).Msg("some pipelines did not stop in time")
 		default:
 			r.logger.Info(ctx).Msg("all pipelines stopped gracefully")
 		}
-
-		pipelinesStopped <- struct{}{}
 
 		t.Go(func() error {
 			r.connectorPersister.Wait()
@@ -953,6 +1162,24 @@ func (r *Runtime) registerCleanupV2(t *tomb.Tomb) {
 
 		return nil
 	})
+}
+
+// isShutdownForced reports whether err is Service.Shutdown's forced-stop
+// error.
+func isShutdownForced(err error) bool {
+	ce, ok := conduiterr.Get(err)
+	return ok && ce.Code == lifecycle_v2.CodeShutdownForced
+}
+
+// exitError is what Run returns: the tomb's reason, except that a clean or
+// signal-requested exit (nil, context.Canceled) becomes shutdownErr when the
+// stop was forced. A real error that killed the tomb is kept: it is the
+// root cause, and it exits non-zero already.
+func exitError(tombErr, shutdownErr error) error {
+	if shutdownErr != nil && (tombErr == nil || cerrors.Is(tombErr, context.Canceled)) {
+		return shutdownErr
+	}
+	return tombErr
 }
 
 // newHTTPMetricsHandler builds the handler served at /metrics (see
@@ -1008,12 +1235,29 @@ func (l promLogger) Println(v ...any) {
 	l.logger.Warn(context.Background()).Msg(strings.TrimSpace(fmt.Sprintln(v...)))
 }
 
+func (r *Runtime) apiRejections() *apisec.Rejections {
+	r.apiRejectionsOnce.Do(func() {
+		r.apiRejectionsVal = apisec.NewRejections(r.metricsRegisterer, r.logger)
+	})
+	return r.apiRejectionsVal
+}
+
 func (r *Runtime) serveGRPCAPI(ctx context.Context, t *tomb.Tomb) (net.Addr, error) {
+	unary := []grpc.UnaryServerInterceptor{
+		grpcutil.RequestIDUnaryServerInterceptor(r.logger),
+		grpcutil.LoggerUnaryServerInterceptor(r.logger),
+	}
+	var stream []grpc.StreamServerInterceptor
+	if r.apiToken != "" {
+		// The token check runs before anything else sees the call, and the
+		// stream interceptor also covers server reflection.
+		auth := apisec.NewAuthenticator(r.apiToken, r.apiRejections())
+		unary = append([]grpc.UnaryServerInterceptor{auth.UnaryInterceptor()}, unary...)
+		stream = append(stream, auth.StreamInterceptor())
+	}
 	grpcServer := grpc.NewServer(
-		grpc.ChainUnaryInterceptor(
-			grpcutil.RequestIDUnaryServerInterceptor(r.logger),
-			grpcutil.LoggerUnaryServerInterceptor(r.logger),
-		),
+		grpc.ChainUnaryInterceptor(unary...),
+		grpc.ChainStreamInterceptor(stream...),
 		grpc.StatsHandler(r.metricsGrpcStatsHandler),
 		grpc.MaxRecvMsgSize(10*1024*1024),
 	)
@@ -1063,20 +1307,23 @@ func (r *Runtime) serveGRPCAPI(ctx context.Context, t *tomb.Tomb) (net.Addr, err
 // startConnectorUtils starts all the utility services needed by connectors.
 func (r *Runtime) startConnectorUtils(ctx context.Context, t *tomb.Tomb) (net.Addr, error) {
 	grpcServer := grpc.NewServer(
+		// The connector token check runs first, on every call (including
+		// streams and unknown methods).
 		grpc.ChainUnaryInterceptor(
+			r.connTokenService.UnaryServerInterceptor(r.apiRejections()),
 			grpcutil.RequestIDUnaryServerInterceptor(r.logger),
 			grpcutil.LoggerUnaryServerInterceptor(r.logger),
 		),
+		grpc.ChainStreamInterceptor(r.connTokenService.StreamServerInterceptor(r.apiRejections())),
 		grpc.StatsHandler(r.metricsGrpcStatsHandler),
 	)
 
 	schemaServiceAPI := pconnutils.NewSchemaServiceServer(r.connSchemaService)
 	connutilsv1.RegisterSchemaServiceServer(grpcServer, schemaServiceAPI)
 
-	// Makes it easier to use command line tools to interact
-	// with the gRPC API.
-	// https://github.com/grpc/grpc/blob/master/doc/server-reflection.md
-	reflection.Register(grpcServer)
+	// No server reflection here: it would list the services to any local
+	// process, and plugins do not use it. The API server has reflection, behind
+	// the API token.
 
 	// Names taken from schema.proto
 	healthServer := api.NewHealthServer(
@@ -1087,8 +1334,10 @@ func (r *Runtime) startConnectorUtils(ctx context.Context, t *tomb.Tomb) (net.Ad
 	)
 	grpc_health_v1.RegisterHealthServer(grpcServer, healthServer)
 
-	// Serve utilities on a random port
-	addr, err := r.serveGRPC(ctx, t, grpcServer, ":0")
+	// Serve utilities on a random loopback port. Only connector plugins that
+	// Conduit itself starts on this host dial it, and it has no
+	// authentication, so it must never be reachable from the network.
+	addr, err := r.serveGRPC(ctx, t, grpcServer, "127.0.0.1:0")
 	if err != nil {
 		return nil, err
 	}
@@ -1102,7 +1351,13 @@ func (r *Runtime) serveHTTPAPI(
 	t *tomb.Tomb,
 	grpcAddr net.Addr,
 ) (net.Addr, error) {
-	conn, err := grpc.NewClient(grpcAddr.String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	dialOpts := []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
+	if r.apiToken != "" {
+		// The gateway authenticates the HTTP request itself (see below) and
+		// then calls the gRPC server as a trusted in-process client.
+		dialOpts = append(dialOpts, grpc.WithPerRPCCredentials(apisec.BearerCredentials(r.apiToken)))
+	}
+	conn, err := grpc.NewClient(grpcAddr.String(), dialOpts...)
 	if err != nil {
 		return nil, cerrors.Errorf("failed to dial server: %w", err)
 	}
@@ -1201,11 +1456,36 @@ func (r *Runtime) serveHTTPAPI(
 				Msg("CORS wildcard '*' with a non-loopback bind and no API authentication: any website in any browser on this network can read and control this Conduit instance. Use exact origins, bind to loopback, or front it with an authenticating proxy.")
 		}
 	}
-	handler := buildAPIHandler(ctx, gwmux, allowedOrigins, r.logger)
+	policy := apisec.BrowserPolicy{
+		AllowedOrigins: allowedOrigins,
+		// Invariant: on a loopback bind the Host header must be a loopback
+		// name (or one the operator listed), so DNS rebinding cannot make an
+		// attacker origin look same-origin. On a network bind the token is the
+		// protection and the legitimate host names are unknowable.
+		ValidateHost: isLoopbackBind(r.Config.API.HTTP.Address),
+		AllowedHosts: r.Config.API.HTTP.AllowedHosts,
+		Rejections:   r.apiRejections(),
+	}
+	handler := buildAPIHandler(ctx, gwmux, policy, r.logger)
+	if r.apiToken != "" {
+		// Gates /v1, /openapi, /metrics and the inspector WebSocket. It sits
+		// inside uiMiddleware, so only the embedded UI's static assets are
+		// served without a token.
+		handler = apisec.NewAuthenticator(r.apiToken, r.apiRejections()).HTTP(handler)
+		r.logger.Info(ctx).Msg("API token authentication is enabled for the HTTP and gRPC APIs")
+	} else {
+		r.logger.Info(ctx).Msg("API token authentication is disabled: the loopback-only API accepts any local client; set api.token-file to require a token")
+	}
 	// UI-7: mount the embedded built-in UI at "/", last, so it can never
 	// shadow any route above (see pkg/conduit/ui.go and
 	// docs/design-documents/20260713-greenfield-built-in-ui.md §7).
 	handler = uiMiddleware(ctx, handler, r.Config.API.HTTP.UI.Enabled, r.logger)
+	// Outermost: Host, Origin and Content-Type are checked before anything
+	// else, including the UI and the token gate, on every method.
+	handler = policy.Guard(handler)
+	// Outermost of all: framing, CSP, nosniff and referrer headers on every
+	// response, including the guard's refusals.
+	handler = apisec.SecurityHeaders(handler)
 
 	addr, err := r.serveHTTP(
 		ctx,
@@ -1241,18 +1521,17 @@ func preflightHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Max-Age", "600")
 }
 
-// buildAPIHandler wraps the gateway mux with CORS and websocket proxying, both
-// driven by the same origin allowlist, exactly as serveHTTPAPI assembles it.
-// Extracted so the wiring — that allowCORS AND the websocket upgrader's
-// CheckOrigin are both applied from the same allowlist — is testable without
-// standing up the full runtime (a regression that dropped wsCheckOrigin here
-// would otherwise pass every unit test).
-func buildAPIHandler(ctx context.Context, gwmux http.Handler, allowedOrigins []string, logger log.CtxLogger) http.Handler {
+// buildAPIHandler wraps the gateway mux with CORS and websocket proxying. The
+// websocket upgrader checks origins with the same BrowserPolicy as the HTTP
+// guard, exactly as serveHTTPAPI assembles it. Extracted so the wiring is
+// testable without standing up the full runtime (a regression that dropped the
+// websocket check here would otherwise pass every unit test).
+func buildAPIHandler(ctx context.Context, gwmux http.Handler, policy apisec.BrowserPolicy, logger log.CtxLogger) http.Handler {
 	return grpcutil.WithWebsockets(
 		ctx,
-		grpcutil.WithDefaultGatewayMiddleware(allowCORS(gwmux, allowedOrigins)),
+		grpcutil.WithDefaultGatewayMiddleware(allowCORS(gwmux, policy.AllowedOrigins)),
 		logger,
-		wsCheckOrigin(allowedOrigins),
+		policy.CheckWebSocketOrigin,
 	)
 }
 
@@ -1289,33 +1568,6 @@ func allowCORS(h http.Handler, allowedOrigins []string) http.Handler {
 		}
 		h.ServeHTTP(w, r)
 	})
-}
-
-// wsCheckOrigin builds the websocket upgrader's origin guard: gorilla's
-// same-origin default as a floor, PLUS the configured cross-origin allowlist.
-// HTTP CORS middleware never runs on a websocket-upgrade request (webSocketProxy
-// intercepts it first), so the upgrader needs its own check. Browsers send an
-// Origin header even on SAME-origin websocket handshakes, so a bare allowlist
-// check would reject the same-origin embedded UI under the default (empty)
-// allowlist — hence the explicit same-origin allowance, which also preserves the
-// pre-change behavior (gorilla's unset CheckOrigin allowed same-origin). A
-// request with no Origin (curl / CLI / non-browser) is allowed, as gorilla does.
-func wsCheckOrigin(allowedOrigins []string) func(*http.Request) bool {
-	return func(r *http.Request) bool {
-		origin := r.Header.Get("Origin")
-		if origin == "" {
-			return true
-		}
-		// Same-origin: Origin's host:port equals the request Host. This is
-		// gorilla's own default and must hold regardless of the allowlist. The
-		// u.Host != "" guard is defense-in-depth: r.Host is never empty at a real
-		// handler (Go rejects HTTP/1.1 without Host), but this ensures an
-		// unparseable/host-less Origin can never match an empty Host.
-		if u, err := url.Parse(origin); err == nil && u.Host != "" && strings.EqualFold(u.Host, r.Host) {
-			return true
-		}
-		return originAllowed(origin, allowedOrigins)
-	}
 }
 
 // isLoopbackBind reports whether addr binds only the loopback interface. An empty
@@ -1363,21 +1615,58 @@ func (r *Runtime) serveGRPC(
 	})
 	t.Go(func() error {
 		<-t.Dying()
-		gracefullyStopped := make(chan struct{})
-		go func() {
-			defer close(gracefullyStopped)
-			srv.GracefulStop()
-		}()
-
-		select {
-		case <-gracefullyStopped:
-			return nil // server stopped as expected
-		case <-time.After(exitTimeout):
-			return cerrors.Errorf("timeout %v exceeded while closing grpc server", exitTimeout)
-		}
+		return stopGRPCWithin(srv, &r.shutdownBudget)
 	})
 
 	return ln.Addr(), nil
+}
+
+// serveKafkaConnectAPI serves the Kafka Connect REST compatibility listener
+// on its own port. It is not mounted under the HTTP API: that API's Origin,
+// Host and content-type rules were written for browsers, and one auth policy
+// would have to serve two kinds of client.
+func (r *Runtime) serveKafkaConnectAPI(ctx context.Context, t *tomb.Tomb) error {
+	engine, err := rules.Builtin()
+	if err != nil {
+		return cerrors.Errorf("load kafka connect rules: %w", err)
+	}
+	srv := kcrest.New(
+		kcrest.Config{Token: r.apiToken, Version: Version(false), DeleteMode: r.Config.API.KafkaConnect.DeleteMode},
+		kcrest.Deps{
+			Store:     kcrest.NewStore(r.DB),
+			Pipelines: kcPipelines{PipelineOrchestrator: r.Orchestrator.Pipelines, lifecycle: r.lifecycleService},
+			Importer:  r.ProvisionService,
+			Positions: kcPositions{r.Orchestrator},
+			Discarder: kcDiscarder{o: r.Orchestrator, p: r.ProvisionService},
+			Engine:    engine,
+			Logger:    r.logger,
+			Registry:  r.metricsRegisterer,
+		},
+	)
+	// Before the listener serves: finish a config change that a crash left
+	// half done. A failure here is logged per connector, never fatal.
+	if err := srv.Reconcile(ctx); err != nil {
+		return err
+	}
+	// Same Host and Origin policy as the HTTP API (see serveHTTPAPI): on a
+	// loopback bind a Host that is not a loopback name can only come from DNS
+	// rebinding, and a browser origin is refused (none is allowlisted). The
+	// token is enforced by the handler, as on the main API.
+	policy := apisec.BrowserPolicy{
+		ValidateHost: isLoopbackBind(r.Config.API.KafkaConnect.Address),
+		AllowedHosts: r.Config.API.HTTP.AllowedHosts,
+		Rejections:   r.apiRejections(),
+	}
+	addr, err := r.serveHTTP(ctx, t, &http.Server{
+		Addr:              r.Config.API.KafkaConnect.Address,
+		Handler:           apisec.SecurityHeaders(kcrest.Guard(policy.CheckRequest, srv.Handler())),
+		ReadHeaderTimeout: 10 * time.Second,
+	})
+	if err != nil {
+		return err
+	}
+	r.logger.Info(ctx).Str(log.ServerAddressField, addr.String()).Msg("kafka connect REST API started")
+	return nil
 }
 
 func (r *Runtime) serveHTTP(
@@ -1392,7 +1681,7 @@ func (r *Runtime) serveHTTP(
 	if err != nil {
 		// Wrap-then-pass-the-wrapped-error, same reasoning as serveGRPC above
 		// (keeps the captured stack frame instead of discarding it).
-		wrapped := cerrors.Errorf("failed to listen on address %q: %w", r.Config.API.HTTP.Address, err)
+		wrapped := cerrors.Errorf("failed to listen on address %q: %w", srv.Addr, err)
 		// Tagged Unavailable, same reasoning as serveGRPC above.
 		return nil, conduiterr.Wrap(conduiterr.CodeUnavailable, wrapped.Error(), wrapped)
 	}
@@ -1410,10 +1699,8 @@ func (r *Runtime) serveHTTP(
 	})
 	t.Go(func() error {
 		<-t.Dying()
-		// start server shutdown with a timeout, use fresh context
-		ctx, cancel := context.WithTimeout(context.Background(), exitTimeout)
-		defer cancel()
-		return srv.Shutdown(ctx)
+		// start server shutdown with the shared deadline, use fresh context
+		return shutdownHTTPWithin(srv, &r.shutdownBudget)
 	})
 
 	return ln.Addr(), nil
@@ -1625,5 +1912,23 @@ func (r *Runtime) devPipelineStatus(ctx context.Context, pipelineID string) (boo
 		return false, nil
 	default:
 		return false, nil
+	}
+}
+
+// logAmbientCredentialsPolicy logs the effective ambient-credentials policy at
+// startup, so an operator can see what is on without reading the config.
+// Endpoint and resource lists are counted, not printed (they are shown by
+// `conduit doctor`).
+func (r *Runtime) logAmbientCredentialsPolicy(p hostpolicy.Policy, warnings []string) {
+	ctx := context.Background()
+	logger := r.logger.WithComponent("connector.AmbientCredentials")
+	logger.Info(ctx).
+		Bool("enabled", p.AmbientCredentials).
+		Int("allow_endpoints_count", len(p.AllowEndpoints)).
+		Int("allow_resources_count", len(p.AllowResources)).
+		Bool("allow_proxy", p.AllowProxy).
+		Msg("ambient credentials policy")
+	for _, w := range warnings {
+		logger.Warn(ctx).Msg(w)
 	}
 }

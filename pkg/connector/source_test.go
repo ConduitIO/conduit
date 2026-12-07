@@ -17,6 +17,7 @@ package connector
 import (
 	"bytes"
 	"context"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -320,6 +321,51 @@ func TestSource_Ack_DeferredUntilDurablyFlushed(t *testing.T) {
 		is.NoErr(recvErr)
 	case <-time.After(5 * time.Second):
 		t.Fatal("plugin never observed the ack after the flush completed")
+	}
+}
+
+// TestSource_Ack_BatchCountsPositionsTowardPersistThreshold pins that a source
+// ack covering a whole batch counts len(positions) toward the persister's
+// bundle-count threshold, not 1. The fake clock is never advanced, so only the
+// count can trigger the flush that releases the deferred ack. If Ack went back
+// to counting one per call, 100 positions would sit below the threshold of 100
+// until the 1s timer and this test would time out.
+func TestSource_Ack_BatchCountsPositionsTowardPersistThreshold(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+
+	persister := NewPersister(log.Nop(), &inmemory.DB{}, time.Hour, 100)
+	persister.clock = newFakeClock()
+
+	src, sourceMock := newTestSourceWithPersister(ctx, t, ctrl, persister)
+	stream := expectSourceOpen(src, sourceMock)
+	sourceMock.EXPECT().LifecycleOnCreated(
+		gomock.Any(),
+		pconnector.SourceLifecycleOnCreatedRequest{Config: src.Instance.Config.Settings},
+	).Return(pconnector.SourceLifecycleOnCreatedResponse{}, nil)
+	is.NoErr(src.Open(ctx))
+
+	positions := make([]opencdc.Position, 100)
+	for i := range positions {
+		positions[i] = opencdc.Position("pos-" + strconv.Itoa(i))
+	}
+	is.NoErr(src.Ack(ctx, positions))
+
+	serverStream := stream.Server()
+	recvDone := make(chan struct{})
+	var resp pconnector.SourceRunRequest
+	var recvErr error
+	go func() {
+		defer close(recvDone)
+		resp, recvErr = serverStream.Recv()
+	}()
+	select {
+	case <-recvDone:
+		is.NoErr(recvErr)
+		is.Equal(resp.AckPositions, positions)
+	case <-time.After(5 * time.Second):
+		t.Fatal("a 100-position ack did not reach the persister threshold of 100")
 	}
 }
 
@@ -796,6 +842,77 @@ func TestSource_DeferredAck_PersistentSendFailure_EscalatesViaErrs(t *testing.T)
 	// stream is still failing, so the bounded drain can't deliver — that is
 	// fine (bounded, benign). A short teardown timeout keeps the test fast.
 	src.teardownFlushTimeout = 100 * time.Millisecond
+	is.NoErr(src.Teardown(ctx))
+}
+
+// TestSource_Read_ReturnsOnContextCancel checks that an idle Read honours
+// its context: cancelling the caller's context unblocks Read promptly, even
+// though the plugin stream itself is still open (#2949).
+func TestSource_Read_ReturnsOnContextCancel(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+
+	src, sourceMock := newTestSource(ctx, t, ctrl)
+	expectSourceOpen(src, sourceMock)
+	sourceMock.EXPECT().LifecycleOnCreated(gomock.Any(), gomock.Any()).
+		Return(pconnector.SourceLifecycleOnCreatedResponse{}, nil)
+	sourceMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).
+		Return(pconnector.SourceTeardownResponse{}, nil)
+
+	is.NoErr(src.Open(ctx))
+
+	readCtx, cancel := context.WithCancel(ctx)
+	readErr := make(chan error, 1)
+	go func() {
+		_, err := src.Read(readCtx)
+		readErr <- err
+	}()
+
+	// give Read a chance to block on the (idle) stream before cancelling
+	time.Sleep(10 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-readErr:
+		is.True(cerrors.Is(err, context.Canceled))
+	case <-time.After(time.Second):
+		t.Fatal("Read did not return after its context was cancelled")
+	}
+
+	is.NoErr(src.Teardown(ctx))
+}
+
+// TestSource_Read_CancelDoesNotDropRecords checks that records the plugin
+// sends after a Read was cancelled are returned by the next Read instead of
+// being lost.
+func TestSource_Read_CancelDoesNotDropRecords(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+
+	src, sourceMock := newTestSource(ctx, t, ctrl)
+	stream := expectSourceOpen(src, sourceMock)
+	sourceMock.EXPECT().LifecycleOnCreated(gomock.Any(), gomock.Any()).
+		Return(pconnector.SourceLifecycleOnCreatedResponse{}, nil)
+	sourceMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).
+		Return(pconnector.SourceTeardownResponse{}, nil)
+
+	is.NoErr(src.Open(ctx))
+
+	readCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err := src.Read(readCtx)
+	is.True(cerrors.Is(err, context.Canceled))
+
+	want := opencdc.Record{Position: opencdc.Position("pos-1")}
+	is.NoErr(stream.Server().Send(pconnector.SourceRunResponse{Records: []opencdc.Record{want}}))
+
+	got, err := src.Read(ctx)
+	is.NoErr(err)
+	is.Equal(len(got), 1)
+	is.Equal(got[0].Position, want.Position)
+
 	is.NoErr(src.Teardown(ctx))
 }
 

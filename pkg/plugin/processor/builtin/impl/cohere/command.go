@@ -21,11 +21,12 @@ import (
 
 	cohere "github.com/cohere-ai/cohere-go/v2"
 	cohereClient "github.com/cohere-ai/cohere-go/v2/client"
+	"github.com/cohere-ai/cohere-go/v2/option"
 	"github.com/conduitio/conduit-commons/config"
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-processor-sdk"
-	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/log"
+	"github.com/conduitio/conduit/pkg/plugin/processor/egress"
 	"github.com/goccy/go-json"
 	"github.com/jpillora/backoff"
 )
@@ -43,6 +44,8 @@ type commandClient struct {
 
 type CommandProcessor struct {
 	sdk.UnimplementedProcessor
+	// GuardHolder carries the dial-time egress guard (GHSA-m3mw-fpw8-w765).
+	egress.GuardHolder
 
 	requestBodyRef  *sdk.ReferenceResolver
 	responseBodyRef *sdk.ReferenceResolver
@@ -103,7 +106,7 @@ func (p *CommandProcessor) Configure(ctx context.Context, cfg config.Config) err
 	// Initialize the client only if it hasn't been injected
 	if p.client == nil {
 		p.client = &commandClient{
-			client: cohereClient.NewClient(),
+			client: cohereClient.NewClient(option.WithHTTPClient(p.HTTPClient())),
 			config: &p.config,
 		}
 	}
@@ -139,7 +142,7 @@ func (p *CommandProcessor) Process(ctx context.Context, records []opencdc.Record
 		if record.Key != nil {
 			key = record.Key.Bytes()
 		}
-		p.logger.Trace(ctx).Bytes("record_key", key).Msg("processing record")
+		p.logger.Trace(ctx).Int("record_key_size", len(key)).Str("record_key_hash", log.KeyHash(key)).Msg("processing record")
 
 		requestRef, err := p.requestBodyRef.Resolve(&record)
 		if err != nil {
@@ -158,12 +161,10 @@ func (p *CommandProcessor) Process(ctx context.Context, records []opencdc.Record
 
 			if err != nil {
 				switch {
-				case cerrors.As(err, &cohere.GatewayTimeoutError{}),
-					cerrors.As(err, &cohere.InternalServerError{}),
-					cerrors.As(err, &cohere.ServiceUnavailableError{}):
+				case isRetryable(err):
 
 					if attempt < p.config.BackoffRetryCount {
-						p.logger.Debug(ctx).Err(err).Float64("attempt", attempt).
+						p.logger.Debug(ctx).Str("error_type", fmt.Sprintf("%T", err)).Float64("attempt", attempt).
 							Float64("backoffRetry.count", p.config.BackoffRetryCount).
 							Int64("backoffRetry.duration", duration.Milliseconds()).
 							Msg("retrying Cohere HTTP request")
@@ -175,13 +176,13 @@ func (p *CommandProcessor) Process(ctx context.Context, records []opencdc.Record
 							continue
 						}
 					} else {
-						return append(out, sdk.ErrorRecord{Error: err})
+						return append(out, sdk.ErrorRecord{Error: sanitizeAPIError(err)})
 					}
 
 				default:
 					// BadRequestError, ClientClosedRequestError, ForbiddenError, InvalidTokenError,
 					// NotFoundError, NotImplementedError, TooManyRequestsError, UnauthorizedError, UnprocessableEntityError
-					return append(out, sdk.ErrorRecord{Error: err})
+					return append(out, sdk.ErrorRecord{Error: sanitizeAPIError(err)})
 				}
 			}
 

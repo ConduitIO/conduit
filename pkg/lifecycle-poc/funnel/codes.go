@@ -147,4 +147,50 @@ var (
 	// recovery/degrade classification, so no special-casing is needed beyond
 	// returning this error from doTask.
 	CodeSharedDestinationPoisoned = conduiterr.Register("pipeline.shared_destination_poisoned", codes.Aborted)
+
+	// CodeFlushOnCloseFailed is returned when a destination task is closed with
+	// buffered or queued work it could not write and acknowledge. Close still tears
+	// the destination down, but reports this so a stop that left records unwritten
+	// is not mistaken for a clean one. Nothing is lost (invariant 3): the records
+	// were never acknowledged upstream and replay on restart.
+	CodeFlushOnCloseFailed = conduiterr.Register("pipeline.flush_on_close_failed", codes.Aborted)
+
+	// CodeDestinationEmptyAckFlood is returned when a destination sends
+	// maxConsecutiveEmptyAcks (1000) consecutive ack responses that each carry no
+	// ack while the engine is waiting for acks: the 1000th such response fails
+	// the write.
+	//
+	// The connector protocol does not require a response to carry at least one
+	// ack, so an empty response is legal and the engine tolerates a bounded run
+	// of them. The bound is engine policy, not protocol enforcement: without it a
+	// destination that keeps answering with empty responses would keep the
+	// writer spinning on its receive loop forever. Nothing is acked upstream
+	// before this error is returned, so every unacked record is redelivered on
+	// restart (invariant 3).
+	CodeDestinationEmptyAckFlood = conduiterr.Register("pipeline.destination_empty_ack_flood", codes.Aborted)
+
+	// CodeDestinationWithheldAcks is returned when a destination has had the most
+	// records the engine will write ahead of acknowledgements outstanding
+	// ((maxInFlightFlushes+2) x the effective batch size, 12000 by default) and
+	// has sent no acknowledgement for destinationStallTimeout (one minute).
+	//
+	// The engine writes ahead of acks so a destination that holds records and
+	// acknowledges only when it has seen enough of them can make progress, but
+	// it cannot know that threshold. A destination whose threshold is above the
+	// bound would otherwise wait for records the engine will not send. Nothing
+	// is acked upstream for the unacknowledged records before this error is
+	// returned, so they are redelivered on restart (invariants 1 and 3).
+	CodeDestinationWithheldAcks = conduiterr.Register("pipeline.destination_withheld_acks", codes.Aborted)
+
+	// CodeRecordExceedsMaxReceiveSize is the error a record is nacked with when
+	// its encoded request alone is larger than connectors.max-receive-record-size,
+	// the largest request a standalone destination connector accepts.
+	//
+	// Sent anyway, such a record does not come back as a per-record nack: the
+	// connector's gRPC server rejects the request and closes the whole stream, and
+	// because a restart replays the same record the pipeline would stall on it.
+	// The engine nacks it before the Write instead, so the dead-letter queue policy
+	// decides what happens (the default stops the pipeline with this error; a DLQ
+	// with a budget keeps the record). Nothing is silently dropped (invariant 3).
+	CodeRecordExceedsMaxReceiveSize = conduiterr.Register("pipeline.record_exceeds_max_receive_size", codes.FailedPrecondition)
 )

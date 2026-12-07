@@ -80,6 +80,10 @@ type DoctorCommand struct {
 	flags DoctorFlags
 	Cfg   conduit.Config
 
+	// Environ supplies the environment plugins.standalone_env classifies.
+	// Nil means os.Environ; tests set it to a fixed fake environment.
+	Environ func() []string
+
 	// out is the stream Render should write glyphs/color for — set from the
 	// *cobra.Command ExecuteWithResult receives via context, since
 	// CommandWithResult.Render has no writer parameter of its own but still
@@ -114,6 +118,7 @@ func (c *DoctorCommand) Flags() []ecdysis.Flag {
 	c.Cfg = conduit.DefaultConfigWithBasePath(currentPath)
 	flags.SetDefault("config.path", c.Cfg.ConduitCfg.Path)
 	flags.SetDefault("db.type", c.Cfg.DB.Type)
+	flags.SetDefault("db.allowUnsyncedCommits", c.Cfg.DB.AllowUnsyncedCommits)
 	flags.SetDefault("db.badger.path", c.Cfg.DB.Badger.Path)
 	flags.SetDefault("db.postgres.connection-string", c.Cfg.DB.Postgres.ConnectionString)
 	flags.SetDefault("db.postgres.table", c.Cfg.DB.Postgres.Table)
@@ -126,6 +131,7 @@ func (c *DoctorCommand) Flags() []ecdysis.Flag {
 	flags.SetDefault("log.format", c.Cfg.Log.Format)
 	flags.SetDefault("connectors.path", c.Cfg.Connectors.Path)
 	flags.SetDefault("connectors.max-receive-record-size", c.Cfg.Connectors.MaxReceiveRecordSize)
+	flags.SetDefault("connectors.standalone.env-warning", c.Cfg.Connectors.Standalone.EnvWarning)
 	flags.SetDefault("processors.path", c.Cfg.Processors.Path)
 	flags.SetDefault("pipelines.path", c.Cfg.Pipelines.Path)
 	flags.SetDefault("pipelines.exit-on-degraded", c.Cfg.Pipelines.ExitOnDegraded)
@@ -134,6 +140,8 @@ func (c *DoctorCommand) Flags() []ecdysis.Flag {
 	flags.SetDefault("pipelines.error-recovery.backoff-factor", c.Cfg.Pipelines.ErrorRecovery.BackoffFactor)
 	flags.SetDefault("pipelines.error-recovery.max-retries", c.Cfg.Pipelines.ErrorRecovery.MaxRetries)
 	flags.SetDefault("pipelines.error-recovery.max-retries-window", c.Cfg.Pipelines.ErrorRecovery.MaxRetriesWindow)
+	flags.SetDefault("shutdown.timeout", c.Cfg.Shutdown.Timeout)
+	flags.SetDefault("pipelines.error-recovery.max-same-record-retries", c.Cfg.Pipelines.ErrorRecovery.MaxSameRecordRetries)
 	flags.SetDefault("schema-registry.type", c.Cfg.SchemaRegistry.Type)
 	flags.SetDefault("schema-registry.confluent.connection-string", c.Cfg.SchemaRegistry.Confluent.ConnectionString)
 	flags.SetDefault("preview.pipeline-arch-v2", c.Cfg.Preview.PipelineArchV2)
@@ -196,6 +204,7 @@ func (c *DoctorCommand) ExecuteWithResult(ctx context.Context) (cecdysis.Outcome
 		Deep:          c.flags.Deep,
 		RequireServer: c.flags.RequireServer,
 		Executable:    exe,
+		Environ:       c.Environ,
 	}
 
 	checks := doctorcheck.DefaultChecks(c.Cfg, log.Nop(), opts)

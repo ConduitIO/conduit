@@ -1,0 +1,30 @@
+schemaVersion: 1
+id: dbz-mysql-tls-disabled-snapshot
+family: debezium-mysql
+description: >-
+  An explicit database.ssl.mode=disabled, snapshot.mode=initial and fetch size, and tuning keys. database.ssl.mode=disabled is the one TLS decision migrate writes (tls=false), so the dsn is assembled with no variable for tls. Only the output-shape note blocks.
+provenance:
+  source: synthetic
+  ref: written for the Debezium MySQL rules (kcmigrate)
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {debezium: "3.7.1.Final", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  notes: [kc.output_shape_differs]
+  entries:
+    - {key: database.ssl.mode, status: translated, blocking: false}
+    - {key: snapshot.mode, status: translated, blocking: false}
+    - {key: snapshot.fetch.size, status: translated, blocking: false}
+    - {key: connect.timeout.ms, status: approximated, blocking: false}
+    - {key: max.batch.size, status: approximated, blocking: false}
+    - {key: tombstones.on.delete, status: translated, blocking: false}
+    - {key: include.schema.changes, status: translated, blocking: false}
+covers:
+  - class: io.debezium.connector.mysql.MySqlConnector
+    keys: [database.ssl.mode, snapshot.mode, snapshot.fetch.size, connect.timeout.ms, max.batch.size, tombstones.on.delete, include.schema.changes]
+emits:
+  - {plugin: mysql, role: source}
+  - {plugin: builtin:kafka, role: destination}
+run: {tier: offline}

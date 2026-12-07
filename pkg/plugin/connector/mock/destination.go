@@ -139,13 +139,51 @@ func DestinationPluginWithRecords(records []opencdc.Record) ConfigurableDestinat
 					if offset >= len(records) {
 						return cerrors.Errorf("destination mock received more records than expected")
 					}
-					is.Equal(got, records[offset])
+					is.Equal(withoutConduitStamps(got, records[offset]), records[offset])
 					offset++
 					acks[i] = pconnector.DestinationRunResponseAck{Position: got.Position}
 				}
 
 				err = serverStream.Send(pconnector.DestinationRunResponse{Acks: acks})
 				if err != nil {
+					return cerrors.Errorf("destination mock send stream error: %w", err)
+				}
+			}
+		})
+	})
+}
+
+// DestinationPluginWithRejectAll is a destination that answers every record
+// with an ack carrying ackErr (a destination-side nack: the record reached the
+// plugin and the plugin refused it). It models a record the destination can
+// never accept, such as one over a size limit. It never errors the stream.
+func DestinationPluginWithRejectAll(ackErr string) ConfigurableDestinationPluginOption {
+	return DestinationPluginWithRejectMatching(ackErr, func(opencdc.Record) bool { return true })
+}
+
+// DestinationPluginWithRejectMatching is DestinationPluginWithRejectAll for the
+// records reject returns true for; it acks every other record without error.
+// It models one poison record among records the destination accepts.
+func DestinationPluginWithRejectMatching(ackErr string, reject func(opencdc.Record) bool) ConfigurableDestinationPluginOption {
+	return configurableDestinationPluginOptionFunc(func(p *ConfigurableDestinationPlugin) {
+		p.onRun = append(p.onRun, func() error {
+			serverStream := p.Stream.Server()
+			for {
+				req, err := serverStream.Recv()
+				if err != nil {
+					if cerrors.Is(err, context.Canceled) || cerrors.Is(err, io.EOF) {
+						return nil // expected when the plugin is stopped
+					}
+					return cerrors.Errorf("destination mock recv stream error: %w", err)
+				}
+				acks := make([]pconnector.DestinationRunResponseAck, len(req.Records))
+				for i, got := range req.Records {
+					acks[i] = pconnector.DestinationRunResponseAck{Position: got.Position}
+					if reject(got) {
+						acks[i].Error = ackErr
+					}
+				}
+				if err := serverStream.Send(pconnector.DestinationRunResponse{Acks: acks}); err != nil {
 					return cerrors.Errorf("destination mock send stream error: %w", err)
 				}
 			}
@@ -213,7 +251,7 @@ func DestinationPluginWithUnorderedRecords(records []opencdc.Record) Configurabl
 						mu.Unlock()
 						return cerrors.Errorf("destination mock received an unexpected or duplicate record at position %q", got.Position)
 					}
-					is.Equal(got, wantRec)
+					is.Equal(withoutConduitStamps(got, wantRec), wantRec)
 					delete(want, string(got.Position))
 					acks[i] = pconnector.DestinationRunResponseAck{Position: got.Position}
 				}
@@ -269,7 +307,7 @@ func DestinationPluginWithControlledError(records []opencdc.Record, received cha
 					if offset >= len(records) {
 						return cerrors.Errorf("destination mock received more records than expected")
 					}
-					is.Equal(got, records[offset])
+					is.Equal(withoutConduitStamps(got, records[offset]), records[offset])
 					offset++
 				}
 			}
@@ -311,7 +349,7 @@ func DestinationPluginWithControlledBlock(records []opencdc.Record, received cha
 					if offset >= len(records) {
 						return cerrors.Errorf("destination mock received more records than expected")
 					}
-					is.Equal(got, records[offset])
+					is.Equal(withoutConduitStamps(got, records[offset]), records[offset])
 					acks[i] = pconnector.DestinationRunResponseAck{Position: got.Position}
 					offset++
 				}
@@ -356,4 +394,31 @@ func DestinationPluginWithTeardown() ConfigurableDestinationPluginOption {
 			Teardown(gomock.Any(), gomock.Any()).
 			Return(pconnector.DestinationTeardownResponse{}, nil)
 	})
+}
+
+// withoutConduitStamps returns got without the metadata pkg/connector.Source
+// stamps on every record it reads (opencdc.readAt and
+// conduit.source.connector.id), unless want carries them itself. Test
+// records are built without metadata, and the stamps hold a read time and a
+// connector ID the test cannot predict. Since #3107 the stamps also reach
+// records whose connector left Metadata nil, so a nil map in want matches a
+// got whose only metadata is the stamps.
+func withoutConduitStamps(got, want opencdc.Record) opencdc.Record {
+	if got.Metadata == nil {
+		return got
+	}
+	md := make(opencdc.Metadata, len(got.Metadata))
+	for k, v := range got.Metadata {
+		md[k] = v
+	}
+	for _, k := range []string{opencdc.MetadataReadAt, opencdc.MetadataConduitSourceConnectorID} {
+		if _, ok := want.Metadata[k]; !ok {
+			delete(md, k)
+		}
+	}
+	if len(md) == 0 && want.Metadata == nil {
+		md = nil
+	}
+	got.Metadata = md
+	return got
 }

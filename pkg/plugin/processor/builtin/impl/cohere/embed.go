@@ -22,11 +22,13 @@ import (
 
 	cohere "github.com/cohere-ai/cohere-go/v2"
 	cohereClient "github.com/cohere-ai/cohere-go/v2/client"
+	"github.com/cohere-ai/cohere-go/v2/option"
 	"github.com/conduitio/conduit-commons/config"
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-processor-sdk"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/log"
+	"github.com/conduitio/conduit/pkg/plugin/processor/egress"
 	"github.com/goccy/go-json"
 	"github.com/jpillora/backoff"
 	"github.com/klauspost/compress/zstd"
@@ -76,6 +78,8 @@ type embedModel interface {
 
 type EmbedProcessor struct {
 	sdk.UnimplementedProcessor
+	// GuardHolder carries the dial-time egress guard (GHSA-m3mw-fpw8-w765).
+	egress.GuardHolder
 
 	inputFieldRefResolver  *sdk.ReferenceResolver
 	outputFieldRefResolver *sdk.ReferenceResolver
@@ -125,7 +129,7 @@ func (p *EmbedProcessor) Open(ctx context.Context) error {
 	// Initialize the client only if it hasn't been injected
 	if p.client == nil {
 		p.client = &embedClient{
-			client: cohereClient.NewClient(),
+			client: cohereClient.NewClient(option.WithHTTPClient(p.HTTPClient())),
 			config: &p.config,
 		}
 	}
@@ -167,7 +171,7 @@ func (p *EmbedProcessor) Process(ctx context.Context, records []opencdc.Record) 
 		batchRecords := records[i:end]
 		batchResults, err := p.processBatch(ctx, batchRecords)
 		if err != nil {
-			return append(out, sdk.ErrorRecord{Error: err})
+			return append(out, sdk.ErrorRecord{Error: sanitizeAPIError(err)})
 		}
 		out = append(out, batchResults...)
 	}
@@ -204,11 +208,9 @@ func (p *EmbedProcessor) processBatch(ctx context.Context, records []opencdc.Rec
 
 		if err != nil {
 			switch {
-			case cerrors.As(err, &cohere.GatewayTimeoutError{}),
-				cerrors.As(err, &cohere.InternalServerError{}),
-				cerrors.As(err, &cohere.ServiceUnavailableError{}):
+			case isRetryable(err):
 				if attempt < p.config.BackoffRetryCount {
-					p.logger.Debug(ctx).Err(err).Float64("attempt", attempt).
+					p.logger.Debug(ctx).Str("error_type", fmt.Sprintf("%T", err)).Float64("attempt", attempt).
 						Float64("backoffRetry.count", p.config.BackoffRetryCount).
 						Int64("backoffRetry.duration", duration.Milliseconds()).
 						Msg("retrying Cohere HTTP request")
@@ -219,12 +221,12 @@ func (p *EmbedProcessor) processBatch(ctx context.Context, records []opencdc.Rec
 						continue
 					}
 				} else {
-					return out, cerrors.Errorf("failed to get embeddings: %w", err)
+					return out, cerrors.Errorf("failed to get embeddings: %w", sanitizeAPIError(err))
 				}
 			default:
 				// BadRequestError, ClientClosedRequestError, ForbiddenError, InvalidTokenError,
 				// NotFoundError, NotImplementedError, TooManyRequestsError, UnauthorizedError, UnprocessableEntityError
-				return out, cerrors.Errorf("failed to get embeddings: %w", err)
+				return out, cerrors.Errorf("failed to get embeddings: %w", sanitizeAPIError(err))
 			}
 		}
 
@@ -233,7 +235,11 @@ func (p *EmbedProcessor) processBatch(ctx context.Context, records []opencdc.Rec
 	}
 
 	for i, record := range records {
-		// Add model name to metadata
+		// Add model name to metadata. A valid record can have nil Metadata
+		// (#3468); record is a copy, so the new map lands in the output.
+		if record.Metadata == nil {
+			record.Metadata = opencdc.Metadata{}
+		}
 		record.Metadata[EmbedModelMetadata] = p.config.Model
 
 		embeddingJSON, err := json.Marshal(embeddings[i])

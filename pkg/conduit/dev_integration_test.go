@@ -69,7 +69,8 @@ func TestRunDev_HotReload_EndToEnd(t *testing.T) {
 	logs := &safeBuffer{}
 	cfg := conduit.DefaultConfig()
 	cfg.DB.Badger.Path = filepath.Join(tmp, "conduit.db")
-	cfg.API.Enabled = false // not needed for this test; keeps startup fast and simple
+	cfg.Connectors.File.AllowedDirs = []string{tmp} // the pipeline writes output.ndjson under tmp
+	cfg.API.Enabled = false                         // not needed for this test; keeps startup fast and simple
 	cfg.Pipelines.Path = pipelinesDir
 	cfg.Dev.Enabled = true
 	cfg.Log.Level = "debug"
@@ -125,7 +126,10 @@ func TestRunDev_HotReload_EndToEnd(t *testing.T) {
 	is.NoErr(os.WriteFile(pipelinePath, []byte(pipelineYAML(outputPath, "20", "after")), 0o600))
 
 	deadline := time.Now().Add(15 * time.Second)
-	for startedCount(logs) < 2 && time.Now().Before(deadline) {
+	// The "applied" log line carrying the mode is written after the second
+	// "pipeline started", so wait for both instead of checking the mode once
+	// the restart is seen.
+	for (startedCount(logs) < 2 || !strings.Contains(logs.String(), `"mode":"restart"`)) && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	is.Equal(startedCount(logs), 2) // restarted: a second "pipeline started"
@@ -165,6 +169,10 @@ pipelines:
   - id: dev-e2e
     status: running
     name: dev-e2e
+    dead-letter-queue:
+      plugin: builtin:file
+      settings:
+        path: %s
     connectors:
       - id: src
         type: source
@@ -185,7 +193,7 @@ pipelines:
         settings:
           field: .Payload.After.tag
           value: %q
-`, rate, outputPath, tagValue)
+`, outputPath+".dlq", rate, outputPath, tagValue)
 }
 
 func startedCount(logs *safeBuffer) int {

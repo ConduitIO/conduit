@@ -147,7 +147,7 @@ func (n *SourceNode) Run(ctx context.Context) (err error) {
 		if msg.ControlMessageType() == ControlMessageStopSourceNode {
 			// this is a control message telling us to stop
 			n.logger.Err(ctx, n.stop.reason).
-				Str(log.RecordPositionField, msg.Record.Position.String()).
+				Str(log.RecordPositionHashField, log.KeyHash(msg.Record.Position)).
 				Msg("stopping source node")
 			stopPosition = msg.Record.Position
 
@@ -232,19 +232,47 @@ func (n *SourceNode) stopGraceful(ctx context.Context, reason error) (err error)
 	}
 
 	n.logger.Trace(ctx).
-		Str(log.RecordPositionField, n.stop.position.String()).
+		Str(log.RecordPositionHashField, log.KeyHash(n.stop.position)).
 		Msg("injecting stop source node control message")
+
+	// Invariant 7 / #3446: release acks parked on the source's ack backlog
+	// BEFORE injecting the stop message. Once an ack parks, the acker's
+	// semaphore holds every later ack, the node channels fill, Run blocks in
+	// Send and never reads the (unbuffered) stop message, and the deferred
+	// teardown never runs. Released acks still persist before the plugin
+	// learns of them (Invariant 1). If the stop message cannot be injected the
+	// stop did not commit, so the bound is re-armed.
+	rearm := func() {}
+	// guard: classic-stop-releases-ack-waiters tests=^TestSourceNode_StopReleasesAckWaiters$
+	if r, ok := n.Source.(AckWaitReleaser); ok {
+		rearm = r.ReleaseAckWaiters()
+	}
 
 	// InjectControlMessage will inject a message into the stream of messages
 	// being processed by SourceNode to let it know when it should stop
 	// processing new messages.
-	return n.base.InjectControlMessage(ctx, ControlMessageStopSourceNode, opencdc.Record{
+	err = n.base.InjectControlMessage(ctx, ControlMessageStopSourceNode, opencdc.Record{
 		Position: n.stop.position,
 	})
+	if err != nil {
+		rearm()
+	}
+	return err
+}
+
+// AckWaitReleaser is implemented by a source whose Ack can wait on a bounded
+// ack backlog (*connector.Source, #3446). See stopGraceful and ForceStop.
+type AckWaitReleaser interface {
+	ReleaseAckWaiters() (rearm func())
+	FinalizeAckRelease()
 }
 
 func (n *SourceNode) ForceStop(ctx context.Context) {
 	n.logger.Warn(ctx).Msg("force stopping source connector")
+	// A force-stop is final: release parked acks for good (#3446).
+	if r, ok := n.Source.(AckWaitReleaser); ok {
+		r.FinalizeAckRelease()
+	}
 	n.stopper.stop()
 }
 
