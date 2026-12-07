@@ -45,3 +45,10 @@ proper-names:
     - Conduit
 
 descriptive-link-text: false
+
+# MD060 table-column-style is off. The rule arrived after markdownlint 0.38
+# (the v20 action) and wants every table's pipes uniformly aligned or compact.
+# It reported 94 table rows on main when the action moved to v25, 5 of them in
+# an ADR, and ADRs are immutable once merged. Pipe alignment does not change
+# how a table renders, so the rule buys nothing a reader can see.
+table-column-style: false

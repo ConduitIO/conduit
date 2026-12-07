@@ -33,7 +33,9 @@ only="${1:-}"
 
 case "$only" in
   "") ;;
-  *[!0-9]*) echo "tier1-review backfill: not a PR number: '$only'" | tee -a "$summary" >&2; exit 1 ;;
+  # A leading zero is refused: `012` would pass the digit check yet sit in a
+  # concurrency group of its own, apart from the one #12 runs in.
+  0* | *[!0-9]*) echo "tier1-review backfill: not a PR number: '$only'" | tee -a "$summary" >&2; exit 1 ;;
 esac
 
 if [ -n "$only" ]; then

@@ -203,7 +203,8 @@ checks it.
   removing them returns the store to what it was. A store written under HA must be readable by the engine without HA.
 - **Open source.** The supervisor, the chart and the fence are Apache-2.0. Nothing is gated (ROADMAP principle 9).
 - **No new dependency in the engine module.** `k8s.io/client-go` is large. It lives in a separate module (`ha/go.mod`).
-- **Every CLI command supports `--json`**, and every user-facing error has a stable code, the failing config path and a fix.
+- **Every CLI command supports `--json`**, and every user-facing error has a stable code, the failing config path and a
+  fix.
 
 ## Alternatives considered
 
@@ -274,7 +275,8 @@ Rejected as the primary design, for four reasons found in review.
 - **The store fence does not cover it.** The fence refuses a stale writer's **position** writes. A zombie's writes to the
   destination never touch the store, so they are neither seen nor refused.
 - **The bound assumed the supervisor runs.** The engine treats a refused persist as an ordinary run error, and with
-  `pipelines.error-recovery.max-retries = -1` and `max-same-record-retries` off it restarts the pipeline, re-reads from the
+  `pipelines.error-recovery.max-retries = -1` and `max-same-record-retries` off it restarts the pipeline, re-reads from
+  the
   stored position and re-delivers, without end, until someone kills it. If only the supervisor hangs, nothing does.
 - **The reverse gap.** A frozen engine under a healthy supervisor renews the Lease forever, so no failover happens.
 
@@ -330,7 +332,8 @@ below. Either:
   and storage. (**UNVERIFIED**.) The taint is an operator's assertion, and this document says so rather than treating it
   as a measurement.
 
-_B. The old engine's self-fence deadline has passed (opt-in, `takeover: self-fence-deadline`, off by default)._ Defined exactly:
+_B. The old engine's self-fence deadline has passed (opt-in, `takeover: self-fence-deadline`, off by default)._ Defined
+exactly:
 
 ```text
 Old side, by construction:
@@ -361,7 +364,8 @@ regardless.
   confirming anything. A GET then returns not found, and a recreated pod of the same name has a new UID, so "not found
   or a different UID" passed while the old container could still run on a partitioned node. Removed as a signal. The
   successor's own deletes are graceful, never forced.
-- **Deletion of the Node object** does not stop the machine. A human, the cluster autoscaler or a cloud node controller can
+- **Deletion of the Node object** does not stop the machine. A human, the cluster autoscaler or a cloud node controller
+  can
   delete it while the node still runs and still reaches its destination. Removed as a signal. A node that has been unreachable
   contributes only through B's elapsed-time rule or through A2's taint.
 
@@ -551,7 +555,8 @@ starts as a candidate and loops:
 1. **Acquire** the Lease with client-go `leaderelection` (documented parameters: `LeaseDuration` 15 s, `RenewDeadline`
    10 s, `RetryPeriod` 2 s, the values `kube-controller-manager` uses; client-go requires lease duration greater than renew
    deadline greater than `1.2 x` retry period). The holder string is `<pod>/<uid>`. **UNVERIFIED**; PR 1b measures it.
-2. **Check the fence is complete.** Resolve the engine's effective configuration (flags, environment and file, the same way
+2. **Check the fence is complete.** Resolve the engine's effective configuration (flags, environment and file, the same
+   way
    the engine does, not the file alone) and refuse unless the store is Postgres (`ha.unsupported_store`). Then verify that
    **every table the engine writes** carries the trigger: `db.postgres.table`, and any table that other designs (for example
    `20261202-durable-state-commits.md`) or a future state layer adds. `fence status` lists the tables it found and the
@@ -637,7 +642,8 @@ node loss or partition:  unbounded until the node is tainted out of service (A2)
 planned:  drain (SIGTERM, bounded by 30 s) + acquire (RetryPeriod, 2 s) + confirm (immediate) + fence + start + resume
 ```
 
-The detect and grace terms are set by configuration. The node-loss case is deliberately unbounded and **is the price of the
+The detect and grace terms are set by configuration. The node-loss case is deliberately unbounded and **is the price of
+the
 no-overlap rule**: without an operator or an automated out-of-service step, a lost node holds the pipelines down. The
 chart documents the taint procedure and the runbook says when it is safe (only after the node is confirmed shut down or
 isolated). PR 5 measures every term except node loss over at least 20 runs, with committed configs and median and spread,
@@ -864,7 +870,8 @@ The suite is the design's evidence. Each item names where it runs.
 
 ## Pre-build gate
 
-PR 1b runs on a real cluster, on an unloaded machine or in CI, before any implementation PR starts, and its results are committed
+PR 1b runs on a real cluster, on an unloaded machine or in CI, before any implementation PR starts, and its results are
+committed
 under `docs/design-documents/` with the commands and outputs. It must show, each with the Kubernetes version:
 
 1. a Lease update with a stale `resourceVersion` is rejected, and exactly one of two competing candidates wins;
@@ -966,7 +973,8 @@ v0.24 target is at risk: build cannot start until the gate passes, and PR 5 is t
 7. **Out-of-service taint: automate or document.** Recommend document in v0.24 (an operator action after the node is
    confirmed shut down), and let the operator in the same release train automate it. Automating a force step inside the
    supervisor would put a guess about node state into the safety argument.
-8. **Do not start the build until PR 1b passes.** Recommend yes. The verification list above is the set of premises the design
+8. **Do not start the build until PR 1b passes.** Recommend yes. The verification list above is the set of premises the
+   design
    rests on and none of them has been run.
 
 9. **Default takeover mode.** Recommend `takeover: positive-evidence` (A1 or A2 only) as the default and the only mode
@@ -1015,7 +1023,8 @@ v0.24 target is at risk: build cannot start until the gate passes, and PR 5 is t
 - `20260704-single-node-engine.md` (ADR, the rule this design stays inside); `20260723-partition-claims-protocol.md`
   (RFC, Level 2)
 - `ROADMAP.md`: v0.23 design item, v0.24 "Active/passive HA on Kubernetes", Helm chart, Kubernetes operator
-- `docs/architecture/guarantees.md` (Guarantees 1 and 4, the ack-after-durable-position rule), `deploy/README.md` (stop timeout)
+- `docs/architecture/guarantees.md` (Guarantees 1 and 4, the ack-after-durable-position rule), `deploy/README.md` (stop
+  timeout)
 - `20261130-bounded-source-ack-backlog.md` (bounds the un-flushed acks of a zombie), `20261202-durable-state-commits.md`
 - `20261203-serialized-config-writes.md` (the orchestrator write lock is process-local; this design fences two processes)
 - `pkg/connector/persister.go` (delay threshold), `pkg/conduit/readyz.go`, `pkg/conduit/config.go` (store backends)

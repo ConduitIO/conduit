@@ -1,41 +1,29 @@
 services:
-  zookeeper:
-    image: confluentinc/cp-zookeeper:7.9.1
+  # kafka is a single-node KRaft broker (combined broker + controller). It
+  # exists only to hold schema-registry's _schemas topic, so it publishes no
+  # host port. Confluent Platform 8.0 removed ZooKeeper, so the zookeeper
+  # service that used to sit here is gone.
+  kafka:
+    image: confluentinc/cp-kafka:8.4.1
     environment:
-      ZOOKEEPER_CLIENT_PORT: '2181'
-      ZOOKEEPER_ADMIN_ENABLE_SERVER: 'false'
+      KAFKA_NODE_ID: '1'
+      KAFKA_PROCESS_ROLES: 'broker,controller'
+      KAFKA_LISTENERS: 'PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093'
+      KAFKA_ADVERTISED_LISTENERS: 'PLAINTEXT://kafka:9092'
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: 'CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT'
+      KAFKA_CONTROLLER_LISTENER_NAMES: 'CONTROLLER'
+      KAFKA_CONTROLLER_QUORUM_VOTERS: '1@kafka:9093'
+      KAFKA_INTER_BROKER_LISTENER_NAME: 'PLAINTEXT'
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: '1'
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: '1'
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: '1'
+      CLUSTER_ID: 'Hc1dX2NmQk6oO0g5bYb9tQ'
     networks:
       - confluent
     # Root cause (issue #2534): `docker compose up --wait` only waits for a
     # HEALTHY status if a healthcheck is defined. Without one, Compose treats
-    # "container is running" as ready and returns immediately, so tests race
-    # zookeeper accepting client connections on 2181.
-    healthcheck:
-      # `ruok` isn't in the default 4lw whitelist on this image (only `srvr`
-      # is); `srvr` returns server info and only succeeds once zookeeper is
-      # actually serving the client port.
-      test: ["CMD-SHELL", "echo srvr | nc -w 2 localhost 2181 | grep -q Mode || exit 1"]
-      interval: 5s
-      timeout: 5s
-      retries: 20
-      start_period: 10s
-
-  kafka:
-    image: confluentinc/cp-kafka:7.9.1
-    environment:
-      KAFKA_BROKER_ID: '0'
-      KAFKA_ZOOKEEPER_CONNECT: 'zookeeper:2181'
-      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: '1'
-      KAFKA_ADVERTISED_LISTENERS: 'PLAINTEXT://kafka:9092'
-    links:
-      - zookeeper
-    depends_on:
-      zookeeper:
-        condition: service_healthy
-    networks:
-      - confluent
-    # Same as above: gate on the broker actually answering the Kafka protocol,
-    # not just the container process being alive.
+    # "container is running" as ready and returns immediately. Gate on the
+    # broker actually answering the Kafka protocol.
     healthcheck:
       test: ["CMD-SHELL", "kafka-broker-api-versions --bootstrap-server localhost:9092 > /dev/null 2>&1 || exit 1"]
       interval: 5s
@@ -44,7 +32,7 @@ services:
       start_period: 15s
 
   schema-registry:
-    image: confluentinc/cp-schema-registry:7.9.1
+    image: confluentinc/cp-schema-registry:8.4.1
     depends_on:
       kafka:
         condition: service_healthy
@@ -65,8 +53,12 @@ services:
     # a connection succeeded, a still-initializing registry occasionally
     # returned unexpected error shapes instead of a clean 404. Gating on the
     # REST API responding makes `--wait` mean what the tests need it to mean.
+    #
+    # The cp-schema-registry 8.x image ships no curl or wget, so the check
+    # speaks HTTP over bash's /dev/tcp and requires a 200 status line from
+    # GET /subjects, the same condition the old `curl -f` check enforced.
     healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:8085/subjects || exit 1"]
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/localhost/8085 && printf 'GET /subjects HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && head -1 <&3 | grep -q ' 200 '"]
       interval: 5s
       timeout: 5s
       retries: 30

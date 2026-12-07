@@ -202,7 +202,8 @@ Plugins that Conduit starts call a separate gRPC server (schema service) on `127
 It needs no configuration and cannot be reached from the network. Every call to it, including streams, must
 carry the per-connector token Conduit generated when it started that connector (256 bits from `crypto/rand`,
 passed to the plugin in its environment, sent by the SDK in the `conduit-connector-token` metadata, compared by
-SHA-256 digest, revoked when the connector stops or its plugin fails to start). Other local processes are refused, with `api.unauthenticated`,
+SHA-256 digest, revoked when the connector stops or its plugin fails to start). Other local processes are refused, with
+`api.unauthenticated`,
 counted in `conduit_api_rejected_requests_total`. Only the health `Check` is open. Design and the
 alternatives considered: `docs/design-documents/20261021-connector-utilities-authentication.md`.
 
