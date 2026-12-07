@@ -304,6 +304,8 @@ func (c *KafkaConnectCommand) renderNextStep(b *strings.Builder, rep *kcmigrate.
 	case ok:
 	case rep.Summary.Blocking > 0 && !c.flags.AcceptGaps:
 		fmt.Fprintln(b, "Fix the ✗ items above, then re-run.")
+	case c.flags.AcceptGaps && cutoverRefusalPresent(rep):
+		fmt.Fprintln(b, "A cutover refusal (migrate.kafka_connect.*) is not a gap and --accept-gaps does not accept it: change the setting on Debezium, then re-run.")
 	case c.flags.AcceptGaps && len(namedAcceptanceMissing(rep, c.flags.AcceptCode)) > 0:
 		missing := namedAcceptanceMissing(rep, c.flags.AcceptCode)
 		fmt.Fprintf(b, "--accept-gaps does not accept a note that reports a silent change of stored data, or a transform chain that is not translated or whose values would differ (the pipeline would run without it); accept each by code: --accept-gap-code %s (see the ✗ findings above).\n",
@@ -347,6 +349,17 @@ func (c *KafkaConnectCommand) renderFiles(b *strings.Builder) {
 	} else {
 		fmt.Fprintln(b, "Dry run: no files written.")
 	}
+}
+
+// cutoverRefusalPresent reports whether the report holds a cutover preflight
+// refusal, which nothing accepts.
+func cutoverRefusalPresent(rep *kcmigrate.Report) bool {
+	for _, c := range rep.Connectors {
+		if slices.ContainsFunc(c.Notes, migrate.IsCutoverRefusal) {
+			return true
+		}
+	}
+	return false
 }
 
 // namedAcceptanceMissing returns the codes of the blocking entries and notes

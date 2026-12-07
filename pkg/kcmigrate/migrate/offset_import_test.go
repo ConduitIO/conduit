@@ -111,3 +111,36 @@ func TestOffsetImport_UnimportableOffsetNeedsNamedAcceptance(t *testing.T) {
 	}
 	is.True(listed) // accepted loudly, in the report
 }
+
+// Invariant 3: a cutover preflight refusal is not a gap. --accept-gaps, with
+// or without the offset code, never accepts it, and it never reaches
+// acceptedGaps.
+func TestOffsetImport_PreflightRefusalIsNeverAccepted(t *testing.T) {
+	is := is.New(t)
+	refusal := kcmigrate.Note{
+		Code: "migrate.kafka_connect.slot_drop_on_stop", Blocking: true, Rule: kcmigrate.RulePreflight,
+		Reason: "r", Fix: "f",
+	}
+	run := func(accept bool, codes ...string) Result {
+		e, err := rules.Builtin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := offsets.Plan(found(`{"lsn_commit":23999000,"lsn":24000000,"messageType":"COMMIT"}`))
+		res, err := Run(context.Background(), e, withValidator(Request{
+			ConduitVersion: "v", RequiredSettings: BuiltinRequired, AcceptGaps: accept, AcceptCodes: codes,
+			Inputs:        []kcmigrate.Input{in("pg.properties", pgBase+"snapshot.mode=never\ntable.include.list=public.orders\n")},
+			OffsetImports: map[string]OffsetImport{"pg": {Resume: out.Resume, Notes: append(out.Notes, refusal)}},
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	is.True(!run(false).OK)
+	is.True(!run(true).OK)
+	is.True(!run(true, "migrate.kafka_connect.slot_drop_on_stop", "kc.offsets_not_migrated").OK)
+	for _, g := range run(true).Report.AcceptedGaps {
+		is.True(g.Code != "migrate.kafka_connect.slot_drop_on_stop")
+	}
+}

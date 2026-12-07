@@ -175,3 +175,29 @@ func TestImportOffset_Refusals(t *testing.T) {
 		})
 	}
 }
+
+// A Debezium config that would drop its slot on stop is a cutover refusal:
+// the dry run reports it blocking, and neither --accept-gaps nor naming its
+// code accepts it, because it is not a gap in the translation (invariant 3).
+func TestImportOffset_PreflightRefusal_NeverAccepted(t *testing.T) {
+	is := is.New(t)
+	dir := t.TempDir()
+	cfg := strings.Replace(pgConnectorJSON, `"snapshot.mode": "never",`, `"snapshot.mode": "never", "slot.drop.on.stop": "true",`, 1)
+	p := writeFile(t, dir, "pg.json", cfg)
+	of := offsetsFile(t, dir, goodOffset)
+	base := []string{p, "--dry-run", "--import-offset", "--offsets-from", "file", "--offsets-file", of}
+
+	for _, extra := range [][]string{
+		nil,
+		{"--accept-gaps"},
+		{"--accept-gaps", "--accept-gap-code", "migrate.kafka_connect.slot_drop_on_stop", "--accept-gap-code", "kc.offsets_not_migrated"},
+	} {
+		r := execute(t, "", append(append([]string{}, base...), extra...)...)
+		is.NoErr(r.err)
+		code, recorded := cecdysis.ResultExitCode(r.cmd)
+		is.True(recorded && code == exitcode.Validation)
+		is.True(strings.Contains(r.stdout, "migrate.kafka_connect.slot_drop_on_stop"))
+	}
+	r := execute(t, "", append(base, "--accept-gaps")...)
+	is.True(strings.Contains(r.stdout, "not a gap and --accept-gaps does not accept it"))
+}
