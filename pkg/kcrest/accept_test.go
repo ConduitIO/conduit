@@ -162,7 +162,7 @@ var gapClassCases = []struct {
 		"database.dbname": "shop", "plugin.name": "pgoutput", "topic.prefix": "shop", "table.include.list": "public.orders",
 		"key.converter": "org.apache.kafka.connect.json.JsonConverter", "value.converter": "org.apache.kafka.connect.json.JsonConverter",
 		"producer.override.bootstrap.servers": "kafka:9092",
-	}, http.StatusBadRequest, "kc.rest.translation_blocked", []string{"kc.setting_required"}, []string{"kc.resume_unavailable"}, http.StatusBadRequest},
+	}, http.StatusBadRequest, "kc.rest.translation_blocked", []string{"kc.setting_required"}, []string{"kc.publication_unverified", "kc.resume_unavailable"}, http.StatusBadRequest},
 	{"debezium mysql", "io.debezium.connector.mysql.MySqlConnector", map[string]string{
 		"database.hostname": "mysql.internal", "database.port": "3306", "database.user": "u", "database.password": "${file:/s:p}",
 		"database.server.id": "184054", "topic.prefix": "shop", "database.include.list": "shop", "table.include.list": "shop.orders",

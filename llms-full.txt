@@ -2677,7 +2677,7 @@ Author: Meroxa, Inc.
 | `sdk.schema.extract.key.enabled` | bool | true | no | Whether to extract and decode the record key with a schema. |  |
 | `sdk.schema.extract.payload.enabled` | bool | true | no | Whether to extract and decode the record payload with a schema. |  |
 
-## 3. Error codes (345)
+## 3. Error codes (350)
 
 | Reason | gRPC status | Description |
 | --- | --- | --- |
@@ -2823,6 +2823,7 @@ Author: Meroxa, Inc.
 | `kc.offsets_not_migrated` | InvalidArgument | CodeOffsetsNotMigrated: a connector-level note that the connector resumes from offsets Kafka Connect stored, which migrate does not carry over; the note says where the pipeline starts instead. Blocking: records are copied again or skipped. |
 | `kc.output_shape_differs` | InvalidArgument | CodeOutputShapeDiffers: a connector-level note that records, objects or topics differ in shape or layout from the original connector's. |
 | `kc.publication_unverified` | InvalidArgument | CodePublicationUnverified: a connector-level note of a Debezium Postgres connector that migrate cannot tell whether the publication Debezium streams (publication.name, default dbz_publication) restricts columns or rows. Since Postgres 15 a publication can carry a column list or a row filter that pgoutput applies before Conduit sees a row, and Conduit's own publication covers whole tables, so the pipeline would publish columns or rows Debezium never wrote. Blocking, and --accept-gaps alone does not accept it. The cutover preflight, which has the server, clears it when the publication restricts nothing and refuses when it does. |
+| `kc.rest.accept_gap_code_invalid` | InvalidArgument | CodeAcceptGapCodeInvalid is returned with HTTP 400 when the Conduit-Accept-Gap-Codes header holds an unknown code, an empty one, no code at all, or a value longer than 1 KiB. A typo is refused rather than read as accepting nothing. Fix: use codes from the list in the suggestion. |
 | `kc.rest.conflict_retry` | Aborted | CodeConflictRetry is returned with HTTP 409 while another request for the same connector is in progress, or while its pipeline is starting or in recovery backoff. The request changed nothing; retry it. Strimzi and the Terraform client retry 409. |
 | `kc.rest.connector_class_missing` | InvalidArgument | CodeConnectorClassMissing is returned with HTTP 400 when a request has no connector.class. Kafka Connect refuses it the same way. |
 | `kc.rest.delete_discards_offsets` | FailedPrecondition | CodeDeleteDiscardsOffsets is returned with HTTP 409 by DELETE of a connector whose pipeline holds a position, in the default delete mode. Deleting it would delete the position, and a connector created again under the same name would read its source from the start and deliver every row again with no error, where Kafka Connect resumes. Fix: retry with the header X-Conduit-Discard-Offsets: true to discard the position, or start Conduit with api.kafka-connect.delete-mode=soft to keep it. |

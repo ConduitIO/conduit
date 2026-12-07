@@ -75,9 +75,13 @@ A request is **refused, never accepted and run as something else**:
   `400`, `kc.rest.accept_gap_code_invalid`;
 - a secret key holds a plain value: `400`, `kc.rest.literal_secret`.
 
-**No real connector class is accepted today.** A create succeeds only when migrate translates the config with no
-blocking finding, and every class `GET /connector-plugins` lists carries one that no config removes. Each is refused
-with `kc.rest.translation_blocked` (a config with a plain secret meets `kc.rest.literal_secret` first):
+**No real connector class is accepted without naming its gaps.** A create succeeds only when migrate translates the
+config with no blocking finding left that the request does not accept, and every class `GET /connector-plugins` lists
+carries one. Without the `Conduit-Accept-Gap-Codes` header each is refused, with `kc.rest.translation_blocked` or, for
+a class whose gaps can all be accepted by name, `kc.rest.gap_acceptance_required` (a config with a plain secret meets
+`kc.rest.literal_secret` first). With the header, only the JDBC sink can be created today, by naming
+`kc.default_differs` (and `kc.delivery_semantics_differ` for an upsert); every other class carries a finding no code
+accepts:
 
 | Class | Blocked by, whatever the config says |
 | --- | --- |
@@ -89,9 +93,9 @@ with `kc.rest.translation_blocked` (a config with a plain secret meets `kc.rest.
 | `io.confluent.connect.s3.S3SinkConnector` | `kc.output_shape_differs`: object names and layout |
 | `org.apache.kafka.connect.mirror.MirrorSourceConnector` | `kc.offsets_not_migrated`, `kc.output_shape_differs` |
 
-`TestCreate_NoRealClassIsAcceptedToday` pins this; when a class starts to translate cleanly, the test and this table
-change together. Run `conduit migrate kafka-connect` on the same config to see the same findings as a report, and
-`--accept-gaps` to write the pipeline.
+`TestCreate_NoRealClassIsAcceptedToday` pins the answer without the header and `TestCreate_GapAcceptanceByClass`
+with it; when a class changes, the tests and this table change together. Run `conduit migrate kafka-connect` on the
+same config to see the same findings as a report, and `--accept-gaps` to write the pipeline.
 
 ### Accepting named gaps
 
@@ -111,7 +115,7 @@ Conduit-Accept-Gap-Codes: kc.default_differs,kc.delivery_semantics_differ
   finding that happens to share the code.
 - The codes are the ones `--accept-gap-code` takes and that `--accept-gaps` alone does not accept: `kc.smt_unsupported`,
   `kc.smt_class_unverified`, `kc.smt_converter_default`, `kc.smt_debezium_output`, `kc.debezium_mode_refused`,
-  `kc.output_shape_differs`, `kc.resume_unavailable`, `kc.offsets_not_migrated`, `kc.default_differs`,
+  `kc.publication_unverified`, `kc.output_shape_differs`, `kc.resume_unavailable`, `kc.offsets_not_migrated`, `kc.default_differs`,
   `kc.delivery_semantics_differ`, `kc.write_method_differs` and `kc.document_id_differs`. Naming a code the config does not
   need is ignored; naming one that is not in this list is `400` `kc.rest.accept_gap_code_invalid`.
 - Without the header, or with some of the codes, a blocked create answers `400` `kc.rest.gap_acceptance_required` when

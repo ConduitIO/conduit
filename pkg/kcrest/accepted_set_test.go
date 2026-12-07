@@ -139,7 +139,9 @@ func TestCreate_NoRealClassIsAcceptedToday(t *testing.T) {
 				Report []blockingFinding `json:"report"`
 			}
 			is.NoErr(json.Unmarshal(w.Body.Bytes(), &b))
-			is.Equal(b.ConduitCode, "kc.rest.translation_blocked")
+			// Refused either way: blocked outright, or blocked only by gaps a
+			// Conduit-Accept-Gap-Codes header could accept by name (the JDBC sink).
+			is.True(b.ConduitCode == "kc.rest.translation_blocked" || b.ConduitCode == "kc.rest.gap_acceptance_required")
 			is.True(len(b.Report) > 0)
 			if tt.blocker == "" {
 				return
