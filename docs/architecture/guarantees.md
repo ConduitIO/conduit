@@ -266,7 +266,12 @@ Invariant 6.
 over-limit Avro payload is an error, never a truncated decode
 (`pkg/plugin/processor/builtin/impl/avro/decode.go`). A schema lookup is answered only by the
 registry of the runtime that owns it, so two pipelines with same-named-but-different schemas do not
-share codecs. What the operator configured is what happens: halt, route to the DLQ, or evolve.
+share codecs. What the operator configured is what happens: halt, route to the DLQ, or evolve. A
+record that fails, such as a type mismatch in a processor, is nacked and follows the pipeline's
+dead-letter-queue policy. The Postgres source's schema drift policy (`logrepl.schemaDrift.policy`)
+is narrower: it accepts only `halt` (the default) or `evolve`, which passes additive changes and still
+halts on a narrowing one, and refuses `dlq` at validation (`source/logrepl/drift_policy.go`,
+`ParseSchemaDriftPolicy`, in `conduit-connector-postgres` v0.25.1).
 
 **What it does not promise.** Automatic evolution unless the operator chose it. The multi-pipeline
 value-correctness suite covers Avro only; Protobuf and JSON Schema are not exercised by it yet.
