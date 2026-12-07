@@ -12,15 +12,6 @@ specification:
   author: Your Name
   source:
     parameters:
-      - name: global_config_param_name
-        description: |-
-          GlobalConfigParam is named global_config_param_name and needs to be
-          provided by the user.
-        type: string
-        default: ""
-        validations:
-          - type: required
-            value: ""
       - name: sourceConfigParam
         description: SourceConfigParam must be provided by the user.
         type: string
@@ -28,15 +19,27 @@ specification:
         validations:
           - type: required
             value: ""
+      - name: store
+        description: |-
+          Store is the name of the in-memory store the source reads from and the
+          destination writes to (see store.go). It stands in for the connection
+          parameters of the system your connector talks to: replace it with them.
+        type: string
+        default: ""
+        validations:
+          - type: required
+            value: ""
       - name: sdk.batch.delay
-        description: Maximum delay before an incomplete batch is read from the source.
+        description: |-
+          Maximum delay before an incomplete batch is read from the source. 0
+          returns what is already queued without waiting.
         type: duration
         default: "0"
         validations: []
       - name: sdk.batch.size
         description: Maximum size of batch before it gets read from the source.
         type: int
-        default: "0"
+        default: "100"
         validations:
           - type: greater-than
             value: "-1"
@@ -90,10 +93,11 @@ specification:
             value: avro
   destination:
     parameters:
-      - name: global_config_param_name
+      - name: store
         description: |-
-          GlobalConfigParam is named global_config_param_name and needs to be
-          provided by the user.
+          Store is the name of the in-memory store the source reads from and the
+          destination writes to (see store.go). It stands in for the connection
+          parameters of the system your connector talks to: replace it with them.
         type: string
         default: ""
         validations:
