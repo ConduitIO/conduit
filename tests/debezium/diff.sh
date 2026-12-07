@@ -162,6 +162,10 @@ pipelines:
           debezium.topic.prefix: dbz
           debezium.provide.transaction.metadata: "$txmeta"
           debezium.skipLogicalMessages: "$skip_messages"
+          # The workload truncates golden.nopk, which Debezium skips by default
+          # (skipped.operations=t). From connector v0.25.2 the source stops at a
+          # TRUNCATE unless this is set (postgres.source.truncate_refused).
+          logrepl.allowTruncateSkip: "true"
       - id: kafka
         type: destination
         plugin: builtin:kafka
