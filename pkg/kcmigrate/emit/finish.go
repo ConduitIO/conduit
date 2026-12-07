@@ -552,7 +552,11 @@ const MinKafkaMirrorConnectorVersion = "v0.19.0"
 //
 // Add the entry in the PR that bumps the pin in go.mod: a test fails until the
 // version go.mod pins has one. The release gate (.github/scripts/kafka_pin_gate.py)
-// checks at the tag that the pin is at or above MinKafkaMirrorConnectorVersion.
+// checks at the tag that the pin is at or above MinKafkaMirrorConnectorVersion,
+// and .github/scripts/kafka_mirror_release_gate.py checks at the tag that this
+// table has an entry for the pin and that the entry names a release at or before
+// the tag (#3680). That script reads this literal: keep it a plain map of string
+// literals.
 var kafkaMirrorFirstRelease = map[string]string{
 	// Bumped in go.mod by #3650 after v0.22.2 (which bundles v0.17.0); v0.23.0 is
 	// the next release (docs/releases/v0.23.0.md).
