@@ -79,6 +79,7 @@ func batchingOffenders(dlq map[string]string) []batchingOffender {
 // Start calls it before any connector is built or opened: nothing is read from
 // the source and nothing is acked on the refusal path (invariants 1 and 3).
 func (s *Service) checkDLQBatching(pl *pipeline.Instance) error {
+	pl = pl.Snapshot() // see checkStart in start_check.go (#3666)
 	if offenders := batchingOffenders(pl.DLQ.Settings); len(offenders) > 0 {
 		// An API-created pipeline has no config document, so a pointer into one
 		// (and a structured fix addressing it) would address nothing.
@@ -177,6 +178,7 @@ func nonLiteralOffenders(label string, settings map[string]string, pointer func(
 // any connector is built or opened: a refused start reads nothing and acks
 // nothing (invariants 1 and 3).
 func (s *Service) checkBatchingLiterals(ctx context.Context, pl *pipeline.Instance) error {
+	pl = pl.Snapshot() // see checkStart in start_check.go (#3666)
 	var offenders []batchingOffender
 	for i, id := range pl.ConnectorIDs {
 		instance, err := s.connectors.Get(ctx, id)

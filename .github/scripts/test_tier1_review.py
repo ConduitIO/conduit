@@ -664,6 +664,12 @@ case "$url" in
       exit 0 ;;
 esac
 printf 'CMD %s\n' "$*" >> "$log"   # gh label create, gh pr edit
+# `gh pr edit` as the real one behaves when told to: the workflow token's
+# refusal on stderr (run 47865160327), or the PR URL it prints on success.
+if [ "$1 $2" = "pr edit" ]; then
+  [ -f "$data/edit-stderr" ] && { cat "$data/edit-stderr" >&2; exit 1; }
+  [ -f "$data/edit-stdout" ] && cat "$data/edit-stdout"
+fi
 exit 0
 """
 
@@ -975,6 +981,30 @@ class Backfill(unittest.TestCase):
             sh.add_pr(11, body="Risk tier: Tier 1", head=new)
             sh.run("tier1_backfill.sh")
             self.assertIn(f"statuses/{new}", sh.posted())
+
+    def test_output_around_the_verdict_line_does_not_break_provenance(self):
+        # Every scheduled backfill from 2026-12-03 to 12-07 went red this way:
+        # `gh pr edit --add-label` printed "GraphQL: Resource not accessible by
+        # integration" first, the 2>&1 capture made it line 1, the sha parse
+        # read nothing, and provenance refused each changes-needed PR with
+        # "not a sha: ''". A successful `gh pr edit` prints the PR URL to
+        # stdout, which broke the same parse.
+        for name, text in (("edit-stderr", "GraphQL: Resource not accessible by integration "
+                                           "(addLabelsToLabelable)\n"),
+                           ("edit-stdout", "https://github.com/o/r/pull/7\n")):
+            with tempfile.TemporaryDirectory() as d:
+                sh = Shell(d)
+                sh.add_pr(7, body="Risk tier: Tier 1", head=HEAD, comments=[
+                    {"id": 1, "body": f"Review: changes-needed @ {HEAD[:7]}",
+                     "created_at": "2026-10-21T00:00:01Z", "updated_at": "2026-10-21T00:00:01Z",
+                     "author_association": "OWNER", "user": {"login": "devarismeroxa"}}])
+                sh.open_prs(7)
+                with open(os.path.join(sh.data, name), "w") as f:
+                    f.write(text)
+                r = sh.run("tier1_backfill.sh")
+                self.assertEqual(r.returncode, 0, name + ": " + r.stderr + r.stdout)
+                self.assertNotIn("not a sha", r.stderr, name)
+                self.assertIn("0 undecided, 0 suspect", r.stdout, name)
 
 
 @unittest.skipUnless(shutil.which("jq") and shutil.which("bash"), "needs jq and bash")

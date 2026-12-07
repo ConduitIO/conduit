@@ -1025,7 +1025,9 @@ func (s *Service) buildRunnablePipeline(
 	ctx context.Context,
 	pl *pipeline.Instance,
 ) (*runnablePipeline, error) {
-	nodes, err := s.buildNodes(ctx, pl)
+	// Nodes are built from one detached copy of the instance; rp keeps the live
+	// one, which the status calls need. See checkStart for why (#3666).
+	nodes, err := s.buildNodes(ctx, pl.Snapshot())
 	if err != nil {
 		return nil, err
 	}
@@ -1875,9 +1877,12 @@ func (s *Service) recoverPipeline(ctx context.Context, rp *runnablePipeline, cau
 	// Whatever the recovery returns without restarting, the run is
 	// finishing again afterwards.
 	defer s.setPhase(rp, phaseFinishing)
-	measure.PipelineRecoveringCount.WithValues(rp.pipeline.Config.Name).Inc()
+	// The recovery runs in the cleanup goroutine while an in-place apply may
+	// rename the pipeline, so the name comes from a copy (#3666).
+	name := rp.pipeline.Snapshot().Config.Name
+	measure.PipelineRecoveringCount.WithValues(name).Inc()
 	recovery := rp.recovery.RecordRecovery(cause)
-	measure.PipelineRecoveriesCounter.WithValues(rp.pipeline.Config.Name, recovery.Cause).Inc()
+	measure.PipelineRecoveriesCounter.WithValues(name, recovery.Cause).Inc()
 	recoverytrack.Log(ctx, s.logger, rp.pipeline.ID, recovery, s.errRecoveryCfg.MaxSameRecordRetries)
 
 	// A failed Recovering write does not stop the recovery: the status is a
