@@ -475,7 +475,22 @@ func (t *DestinationTask) Do(ctx context.Context, batch *Batch) error {
 	}
 	from := 0
 	for {
+		// Invariant 3/6 (#3668): a record the destination's protocol cannot
+		// carry exactly is nacked on its own, so the DLQ policy decides; the
+		// default DLQ stops the pipeline with the record unacked.
+		// guard: funnel-destination-integer-refusal-nacked tests=^TestDestinationTask_IntegerRefusal_Sync
+		if rerr := t.refusal(records[from]); rerr != nil {
+			t.markBatchRecords(batch, from, []connector.DestinationAck{{Position: positions[from], Error: rerr}})
+			from++
+			if from >= len(records) {
+				return nil
+			}
+			continue
+		}
 		end, oversize := nextChunk(records, from, t.writeLimit, t.maxReceive)
+		if !oversize {
+			end = t.cutAtRefusal(records, from, end)
+		}
 		if oversize {
 			// Invariant 3: a record that can never be received is nacked, so the
 			// DLQ policy decides (the default DLQ stops the pipeline), instead of
@@ -484,7 +499,9 @@ func (t *DestinationTask) Do(ctx context.Context, batch *Batch) error {
 				Position: positions[from],
 				Error:    t.errRecordTooLarge(positions[from], recordWireSize(records[from])),
 			}})
-		} else if err := t.writeChunk(ctx, batch, records[from:end], positions[from:end], from, start); err != nil {
+		} else if err := t.writeChunk(ctx, batch, records[from:end], positions[from:end], from, start); cerrors.Is(err, errReplan) {
+			continue // the destination refused a wide integer: re-plan per record
+		} else if err != nil {
 			return err
 		}
 		from = end
@@ -504,8 +521,11 @@ func (t *DestinationTask) writeChunk(
 	base int,
 	start time.Time,
 ) error {
-	err := t.destination.Write(ctx, records)
+	err := t.write(ctx, records)
 	if err != nil {
+		if cerrors.Is(err, errReplan) {
+			return err // not a failure: nothing was sent, the chunk is re-planned
+		}
 		t.metrics.ObserveError()
 		return cerrors.Errorf("failed to write %d records to destination: %w", len(positions), err)
 	}

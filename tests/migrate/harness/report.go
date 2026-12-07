@@ -286,7 +286,15 @@ func CheckOutput(c Check) Result {
 	r.Problems = append(r.Problems, checkUnknown(m, rep)...)
 	r.Problems = append(r.Problems, checkExpectations(m, rep)...)
 
-	if !c.EnvelopeOnly {
+	switch {
+	case c.EnvelopeOnly:
+	case c.Case.DryRun():
+		// --dry-run writes nothing: the report names the pipelines it would
+		// write, and no file may exist, report.json included.
+		for name := range c.Out.Files {
+			add("--dry-run wrote %s", name)
+		}
+	default:
 		plugins, problems := checkPipelines(rep, c.Out.Files, m)
 		r.Plugins = plugins
 		r.Problems = append(r.Problems, problems...)

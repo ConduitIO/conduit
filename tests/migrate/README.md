@@ -153,6 +153,16 @@ a flaky case.
 A connector lane carries the cases for its connector in the PR that certifies
 it, and flips its `certification.yaml` entry to `certified` in the same PR.
 
+## Offset import cases (`--import-offset --dry-run`)
+
+A case can run the Debezium Postgres offset import as a dry run: `command.args` carries `--dry-run`, `--import-offset`,
+`--offsets-from file` and `--offsets-file input/<file>.json`. The offsets file is the saved body of
+`GET /connectors/<name>/offsets`; it is not a connector input, so the completeness check does not read it, but it must
+exist in `input/` and be named on the command line. A dry run writes no files, so the harness requires that none exist,
+and the golden `expected/report.json` is the report the command printed. `kc_migrate` has no offset import, so these
+cases are skipped in `TestMigrate_MCPParity`. `dbz-pg-cutover-refusals` pins the preflight refusals and
+`dbz-pg-cutover-refusals-accept-gaps` pins that `--accept-gaps` and `--accept-gap-code` do not accept them.
+
 ## `case.yaml` fields beyond the design sketch
 
 All additive; none changes the meaning of a field the design defines:

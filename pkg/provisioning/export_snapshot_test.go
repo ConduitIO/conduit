@@ -44,9 +44,11 @@ func TestExport_ReadsSnapshots(t *testing.T) {
 	}
 	liveConnProc := &processor.Instance{ID: "cp", Plugin: "noop", Config: processor.Config{Settings: map[string]string{"k": "v"}}}
 	livePipeProc := &processor.Instance{ID: "pp", Plugin: "noop", Config: processor.Config{Settings: map[string]string{"k": "v"}}}
-	pipSrv.EXPECT().Get(gomock.Any(), "pl").Return(&pipeline.Instance{
+	livePipe := &pipeline.Instance{
 		ID: "pl", ConnectorIDs: []string{"c"}, ProcessorIDs: []string{"pp"},
-	}, nil)
+		DLQ: pipeline.DLQ{Plugin: "builtin:log", Settings: map[string]string{"k": "v"}},
+	}
+	pipSrv.EXPECT().Get(gomock.Any(), "pl").Return(livePipe, nil)
 	connSrv.EXPECT().Get(gomock.Any(), "c").Return(liveConn, nil)
 	procSrv.EXPECT().Get(gomock.Any(), "cp").Return(liveConnProc, nil)
 	procSrv.EXPECT().Get(gomock.Any(), "pp").Return(livePipeProc, nil)
@@ -58,7 +60,9 @@ func TestExport_ReadsSnapshots(t *testing.T) {
 	liveConn.Config.Settings["k"] = "changed"
 	liveConnProc.Config.Settings["k"] = "changed"
 	livePipeProc.Config.Settings["k"] = "changed"
+	livePipe.DLQ.Settings["k"] = "changed" // #3666
 
+	is.Equal(got.DLQ.Settings["k"], "v")
 	is.Equal(got.Connectors[0].Settings["k"], "v")
 	is.Equal(got.Connectors[0].Processors[0].Settings["k"], "v")
 	is.Equal(got.Processors[0].Settings["k"], "v")
