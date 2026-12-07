@@ -56,7 +56,7 @@ func (s *Server) Reconcile(ctx context.Context) error {
 		if ok && gen == rec.Generation {
 			continue
 		}
-		tr, rf := s.translate(ctx, rec.Name, rec.Config, allKeys(rec.Config))
+		tr, rf := s.translate(ctx, rec.Name, rec.Config, allKeys(rec.Config), rec.AcceptedGapCodes)
 		if rf != nil {
 			s.logger.Error(ctx).Str("connector", rec.Name).Str("pipeline", rec.PipelineID).
 				Msg("kafka connect REST: the stored config of a connector no longer translates; its pipeline was not updated")

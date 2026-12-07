@@ -32,6 +32,11 @@ type errorBody struct {
 	ConfigPath  string          `json:"config_path,omitempty"`
 	Suggestion  string          `json:"suggestion,omitempty"`
 	Report      json.RawMessage `json:"report,omitempty"`
+	// AcceptHeader and UnacceptableCodes are set by kc.rest.gap_acceptance_required:
+	// the header that accepts every gap in report that a header can accept, and
+	// the codes of the gaps that no header accepts.
+	AcceptHeader      string   `json:"accept_header,omitempty"`
+	UnacceptableCodes []string `json:"unacceptable_codes,omitempty"`
 }
 
 // writeJSON writes v as the response body with the given status.

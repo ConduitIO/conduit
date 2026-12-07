@@ -49,6 +49,9 @@ type translation struct {
 	topics   []string
 	report   json.RawMessage
 	warnings []string
+	// accepted are the codes of the gaps the request accepted by name, sorted,
+	// from the run's own acceptedGaps. Empty when nothing was accepted.
+	accepted []string
 }
 
 // refusal is a request that is answered with an error and changed nothing.
@@ -57,6 +60,11 @@ type refusal struct {
 	err    error
 	// report is the list of blocking findings of a blocked translation.
 	report json.RawMessage
+	// acceptHeader is the header that accepts every acceptable finding of a
+	// kc.rest.gap_acceptance_required answer; never lists the codes of the
+	// findings no header accepts.
+	acceptHeader string
+	never        []string
 }
 
 func refuse(status int, code conduiterr.Code, msg, path, suggestion string) *refusal {
@@ -80,6 +88,7 @@ func (rf *refusal) write(w http.ResponseWriter) {
 	writeJSON(w, rf.status, errorBody{
 		ErrorCode: rf.status, Message: ce.Message, ConduitCode: ce.Code.Reason(),
 		ConfigPath: ce.ConfigPath, Suggestion: ce.Suggestion, Report: rf.report,
+		AcceptHeader: rf.acceptHeader, UnacceptableCodes: rf.never,
 	})
 }
 
@@ -127,7 +136,7 @@ func restExport(name string, cfg map[string]string) ([]byte, error) {
 // else a client could trip over (a bad class with an existing name is an
 // error about the class, not a conflict), and the caller checks for an
 // existing connector after this function has accepted the class.
-func (s *Server) translate(ctx context.Context, name string, cfg map[string]string, kept map[string]bool) (*translation, *refusal) {
+func (s *Server) translate(ctx context.Context, name string, cfg map[string]string, kept map[string]bool, accept []string) (*translation, *refusal) {
 	id, rf := pipelineID(name)
 	if rf != nil {
 		return nil, rf
@@ -156,13 +165,25 @@ func (s *Server) translate(ctx context.Context, name string, cfg map[string]stri
 		return nil, rf
 	}
 
-	res, err := migrate.Run(ctx, s.engine, migrate.Request{
+	req := migrate.Request{
 		Inputs:           []kcmigrate.Input{in},
 		Format:           kcmigrate.FormatJSON,
 		ConduitVersion:   s.cfg.Version,
 		ValidatePipeline: s.validatePipeline,
 		RequiredSettings: migrate.BuiltinRequired,
-	})
+		// The CLI's decision: the same Run applies --accept-gaps and
+		// --accept-gap-code. With no code in accept every blocking finding
+		// blocks, which is what a create did before the header existed.
+		AcceptGaps: true, AcceptCodes: accept,
+	}
+	// Invariants 3 and 6: a create is never accepted past a gap by a blanket
+	// flag. Only the codes the request named accept the findings that need a
+	// named acceptance; a blocking finding no code accepts (a dropped
+	// data-protection setting, a missing required setting) keeps the create
+	// refused whatever the header says.
+	// guard: kc-rest-no-blanket-accept tests=TestCreate_GapAcceptanceByClass|TestCreate_NamingOneCodeDoesNotAcceptAnother
+	req.AcceptNamedOnly = true
+	res, err := migrate.Run(ctx, s.engine, req)
 	if err != nil {
 		if ce, ok := conduiterr.Get(err); ok {
 			switch ce.Code {
@@ -176,15 +197,12 @@ func (s *Server) translate(ctx context.Context, name string, cfg map[string]stri
 	}
 	reportJSON := fileContent(res, migrate.ReportFile)
 	if !res.OK {
-		findings := blockingFindings(res.Report, name)
-		blocking, _ := json.Marshal(findings)
-		return nil, &refusal{
-			status: http.StatusBadRequest,
-			err: codedError(CodeTranslationBlocked,
-				blockedMessage(name, findings),
-				keyConnectorClass, "fix each blocking finding in report, or migrate with `conduit migrate kafka-connect --accept-gaps` and provision the result"),
-			report: blocking,
+		left := unacceptedFor(res.Report, name, accept)
+		if len(left) == 0 {
+			// Run said no and found nothing to blame: a bug, never an accept.
+			return nil, internalRefusal(cerrors.New("the translation is blocked and no blocking finding is left"))
 		}
+		return nil, gapRefusal(name, left, accept)
 	}
 	p, err := s.pipelineFromResult(ctx, res)
 	if err != nil {
@@ -193,7 +211,11 @@ func (s *Server) translate(ctx context.Context, name string, cfg map[string]stri
 	p.ID = id
 	p.Name = id
 
-	tr := &translation{pipeline: p, report: reportJSON, topics: topicsOf(p)}
+	tr := &translation{pipeline: p, report: reportJSON, topics: topicsOf(p), accepted: acceptedCodes(res.Report)}
+	if len(tr.accepted) > 0 {
+		tr.pipeline.Description += auditDescription(tr.accepted)
+		tr.warnings = append(tr.warnings, `199 conduit "kc.gaps_accepted"`)
+	}
 	if len(res.Report.Connectors) > 0 {
 		tr.role = TypeSource
 		if string(res.Report.Connectors[0].Role) == "sink" {
@@ -280,29 +302,26 @@ func blockedMessage(name string, fs []blockingFinding) string {
 	return sb.String()
 }
 
-// blockingFinding is one entry of the report field of a blocked translation.
+// blockingFinding is one entry of the report field of a refused translation.
+// Acceptable says whether naming Code in the Conduit-Accept-Gap-Codes header
+// accepts it, and AcceptHeader is then the exact header that would, for this
+// finding alone.
 type blockingFinding struct {
-	Code       string `json:"code"`
-	ConfigPath string `json:"config_path,omitempty"`
-	Reason     string `json:"reason"`
-	Fix        string `json:"fix,omitempty"`
+	Code         string `json:"code"`
+	ConfigPath   string `json:"config_path,omitempty"`
+	Reason       string `json:"reason"`
+	Fix          string `json:"fix,omitempty"`
+	Acceptable   bool   `json:"acceptable"`
+	AcceptHeader string `json:"accept_header,omitempty"`
 }
 
-func blockingFindings(rep *kcmigrate.Report, name string) []blockingFinding {
-	out := []blockingFinding{}
-	for _, c := range rep.Connectors {
-		if c.Name != name {
-			continue
-		}
-		for _, e := range c.Entries {
-			if e.Blocking {
-				out = append(out, blockingFinding{Code: e.Code, ConfigPath: "config." + e.Key, Reason: e.Reason, Fix: e.Fix})
-			}
-		}
-		for _, n := range c.Notes {
-			if n.Blocking {
-				out = append(out, blockingFinding{Code: n.Code, Reason: n.Reason, Fix: n.Fix})
-			}
+// unacceptedFor lists the blocking findings of connector name that a run with
+// the request's codes did not accept, from migrate.UnacceptedGaps.
+func unacceptedFor(rep *kcmigrate.Report, name string, accept []string) []migrate.Gap {
+	var out []migrate.Gap
+	for _, g := range migrate.UnacceptedGaps(rep, migrate.Request{AcceptGaps: true, AcceptNamedOnly: true, AcceptCodes: accept}) {
+		if g.Connector == name {
+			out = append(out, g)
 		}
 	}
 	return out

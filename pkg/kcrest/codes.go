@@ -51,8 +51,29 @@ var (
 	// CodeTranslationBlocked is returned with HTTP 400 when the connector class
 	// is supported but the translation has a blocking finding. No pipeline is
 	// created and the body carries the blocking entries, each with its code,
-	// config path and suggested fix. There is no accept-gaps path through REST.
+	// config path and suggested fix. None of those findings can be accepted by
+	// the Conduit-Accept-Gap-Codes header (those are listed in
+	// unacceptable_codes, and are acceptable=false in report): there is no
+	// blanket accept-gaps path through REST. When every blocking finding can be
+	// accepted by name the answer is kc.rest.gap_acceptance_required instead.
 	CodeTranslationBlocked = conduiterr.Register("kc.rest.translation_blocked", codes.InvalidArgument)
+	// CodeGapAcceptanceRequired is returned with HTTP 409 when a create is
+	// blocked only by findings that a caller can accept by naming their codes,
+	// and the request did not name them all. Nothing was created. The body's
+	// report lists every finding the request did not accept, each with its
+	// exact header (accept_header), and the body's accept_header is the header
+	// that accepts them all. If any finding cannot be accepted by name the
+	// answer is kc.rest.translation_blocked instead, because no header would
+	// make the create succeed. Fix: read each finding, then resend with
+	// Conduit-Accept-Gap-Codes. It is deterministic: retrying it unchanged gets
+	// the same answer, so a client must not retry it.
+	CodeGapAcceptanceRequired = conduiterr.Register("kc.rest.gap_acceptance_required", codes.FailedPrecondition)
+	// CodeAcceptGapCodeInvalid is returned with HTTP 400 when the
+	// Conduit-Accept-Gap-Codes header holds an unknown code, an empty one, no
+	// code at all, or a value longer than 1 KiB. A typo is refused rather than
+	// read as accepting nothing. Fix: use codes from the list in the
+	// suggestion.
+	CodeAcceptGapCodeInvalid = conduiterr.Register("kc.rest.accept_gap_code_invalid", codes.InvalidArgument)
 	// CodeLiteralSecret is returned with HTTP 400 when a secret key (a
 	// password, key or token) has a plain value instead of a config-provider
 	// reference. Fix: use a reference such as ${file:/path/to/secrets:password}.

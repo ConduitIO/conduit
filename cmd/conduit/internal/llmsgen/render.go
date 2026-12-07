@@ -281,7 +281,14 @@ func renderLLMSTxt(d generatedData) string {
 		"(`kc.smt_unsupported`, `kc.smt_class_unverified`, `kc.smt_debezium_output`), or translates while a converter may write a " +
 		"column default where Conduit writes NULL (`kc.smt_converter_default`). `--accept-gaps` alone accepts none of them, because " +
 		"the pipeline would run without the chain (a dropped `ReplaceField` exclude delivers a column Kafka Connect removed). " +
-		"Accept each by code with `--accept-gap-code <code>`; the MCP tool `kc_migrate` exposes neither flag.\n\n")
+		"Accept each by code with `--accept-gap-code <code>`; the MCP tool `kc_migrate` exposes neither flag.\n")
+	b.WriteString("- [Kafka Connect REST: accepting named gaps](https://github.com/ConduitIO/conduit/blob/main/docs/operations/kafka-connect-rest-api.md): " +
+		"`POST /connectors` and `PUT /connectors/{name}/config` refuse a translation with a blocking finding. The request header " +
+		"`Conduit-Accept-Gap-Codes: code1,code2` accepts the named codes the CLI takes with `--accept-gap-code` (REST has no blanket accept), " +
+		"through the same decision in `migrate`. A create blocked only by findings those codes accept answers `409` " +
+		"`kc.rest.gap_acceptance_required` with the exact header in `accept_header` (do not retry it unchanged); a finding no code accepts " +
+		"keeps `400` `kc.rest.translation_blocked` with `unacceptable_codes`; an unknown code is `400` `kc.rest.accept_gap_code_invalid`. " +
+		"An accepted create is logged, recorded in the pipeline description and in `acceptedGaps` of `GET /conduit/connectors/{name}/report`.\n\n")
 
 	// Static, like Deployment: the suite lives in conduit-connector-sdk, not in
 	// this module, so there is nothing here to derive it from.

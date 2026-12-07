@@ -77,6 +77,15 @@ type Record struct {
 	// migrate), served at /conduit/connectors/{name}/report. It holds no
 	// secret values: migrate redacts them.
 	Report json.RawMessage `json:"report,omitempty"`
+	// AcceptedGapCodes are the codes of the gaps the request that wrote this
+	// config accepted by name (Conduit-Accept-Gap-Codes), sorted. The config
+	// translates only with them, so a translation of it at startup, a PUT of
+	// the same config and a revive apply them again; a changed config applies
+	// only what its own request names. Absent in a record written before the
+	// header existed, which accepted nothing. Additive: a version that does not
+	// read it re-translates without it and, finding the config blocked, leaves
+	// the pipeline as it is (see Reconcile).
+	AcceptedGapCodes []string `json:"acceptedGapCodes,omitempty"`
 	// CreatedAt is when the connector was created.
 	CreatedAt time.Time `json:"createdAt"`
 	// DeletedAt is set by a soft delete; a deleted connector is hidden from

@@ -425,6 +425,7 @@ func (s *Server) reviveOrRefuse(w http.ResponseWriter, r *http.Request, rec *Rec
 	}
 	next := *rec
 	next.DeletedAt, next.DeleteRefusedAt, next.RequestedState = nil, nil, state
+	next.AcceptedGapCodes = tr.accepted
 	if err := s.store.Put(ctx, &next); err != nil {
 		s.writeStoreError(w, err)
 		return true
