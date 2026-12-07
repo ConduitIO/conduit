@@ -216,6 +216,7 @@ provisioning-export-pipeline-snapshot
 provisioning-export-processor-snapshot
 provisioning-importapi-mark-released-before-start
 provisioning-importapi-mark-required
+provisioning-importapi-requires-enriched
 provisioning-importapi-stop-and-wait
 provisioning-importapi-write-lock
 provisioning-position-snapshot

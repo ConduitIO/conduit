@@ -492,20 +492,22 @@ func TestReconcile_AppliesTheStoredAcceptedCodes(t *testing.T) {
 // A soft-deleted connector comes back with the codes it was accepted with, and
 // a request for it with other codes is decided on those.
 func TestRecreateAfterSoftDelete_KeepsAcceptedCodes(t *testing.T) {
-	is := is.New(t)
-	h := newHarness(t, rulesBuiltin(t), nil)
-	h.cfg.DeleteMode = DeleteSoft
-	cfg := jdbcSinkConfig("insert", "none")
-	is.Equal(h.postAccepting("d", cfg, "kc.default_differs").Code, http.StatusCreated)
-	is.Equal(h.send(http.MethodDelete, "/connectors/d", "").Code, http.StatusNoContent)
+	bothPaths(t, func(t *testing.T, mk harnessMaker) {
+		is := is.New(t)
+		h := mk(t, rulesBuiltin(t))
+		h.cfg.DeleteMode = DeleteSoft
+		cfg := jdbcSinkConfig("insert", "none")
+		is.Equal(h.postAccepting("d", cfg, "kc.default_differs").Code, http.StatusCreated)
+		is.Equal(h.send(http.MethodDelete, "/connectors/d", "").Code, http.StatusNoContent)
 
-	// Identical config, no header: revived, as before, with the codes kept.
-	w := h.postAccepting("d", cfg, "")
-	is.Equal(w.Code, http.StatusCreated)
-	rec, err := NewStore(h.db).Get(context.Background(), "d")
-	is.NoErr(err)
-	is.True(rec.DeletedAt == nil)
-	is.Equal(rec.AcceptedGapCodes, []string{"kc.default_differs"})
+		// Identical config, no header: revived, as before, with the codes kept.
+		w := h.postAccepting("d", cfg, "")
+		is.Equal(w.Code, http.StatusCreated)
+		rec, err := NewStore(h.db).Get(context.Background(), "d")
+		is.NoErr(err)
+		is.True(rec.DeletedAt == nil)
+		is.Equal(rec.AcceptedGapCodes, []string{"kc.default_differs"})
+	})
 }
 
 // Every code a request can name is a code the migrate engine lists, and the gap-acceptance answer

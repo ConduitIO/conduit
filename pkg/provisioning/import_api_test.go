@@ -33,6 +33,7 @@ import (
 	lifecyclev1 "github.com/conduitio/conduit/pkg/lifecycle"
 	lifecyclev2 "github.com/conduitio/conduit/pkg/lifecycle-poc"
 	"github.com/conduitio/conduit/pkg/pipeline"
+	"github.com/conduitio/conduit/pkg/provisioning/config"
 	"github.com/matryer/is"
 	"go.uber.org/mock/gomock"
 )
@@ -335,4 +336,34 @@ func TestImportAPI_PositionAppearsAfterPreflight_StoppedPipelineStaysStopped(t *
 	is.True(cerrors.As(err, &ce))
 	is.Equal(ce.Code.Reason(), CodePositionResetRefused.Reason())
 	is.Equal(ml.events, []string{"mark", "unmark"}) // no stop, no start
+}
+
+// A config that never went through config.Enrich has no DLQ window. ImportAPI
+// refuses it with a coded error before it stops, marks or writes anything,
+// where it used to dereference the unset window half way into the import (the
+// Kafka Connect REST adapter panicked there).
+func TestImportAPI_RefusesUnenrichedConfig(t *testing.T) {
+	for name, mutate := range map[string]func(*config.Pipeline){
+		"window size":           func(p *config.Pipeline) { p.DLQ.WindowSize = nil },
+		"window nack threshold": func(p *config.Pipeline) { p.DLQ.WindowNackThreshold = nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			is := is.New(t)
+			// A mock service with no expectations: any call to it fails the test.
+			srv, _, _, _, ml := newMarkService(t)
+			_, desired := settingsUpdateFixture()
+			mutate(&desired)
+
+			var started bool
+			err := srv.ImportAPI(context.Background(), desired, func(bool) bool { started = true; return true })
+
+			ce, ok := conduiterr.Get(err)
+			is.True(ok)
+			is.Equal(ce.Code.Reason(), CodeConfigNotEnriched.Reason())
+			is.True(ce.ConfigPath != "")
+			is.True(ce.Suggestion != "")
+			is.True(!started)
+			is.Equal(len(ml.events), 0) // not stopped, not marked
+		})
+	}
 }

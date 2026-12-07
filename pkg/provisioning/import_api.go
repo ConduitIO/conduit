@@ -55,6 +55,13 @@ const importAPIAttempts = 3
 // pipeline. A nil startAfter never starts it. A failed start leaves the new
 // config committed and the pipeline stopped, and is returned.
 func (s *Service) ImportAPI(ctx context.Context, desired config.Pipeline, startAfter func(wasRunning bool) bool) error {
+	// Refused before the lock, the stop or anything else is touched. Invariant
+	// 3: an unenriched config must never reach the import half way and lose
+	// the change to a panic; it is refused whole, with a code.
+	// guard: provisioning-importapi-requires-enriched tests=^TestImportAPI_RefusesUnenrichedConfig$
+	if err := requireEnriched(desired); err != nil {
+		return err
+	}
 	unlock := s.pipelineLocks.Lock(desired.ID)
 	defer unlock()
 
@@ -149,4 +156,25 @@ func (s *Service) ImportAPI(ctx context.Context, desired config.Pipeline, startA
 		return cerrors.Errorf("pipeline %q was updated but failed to start, it remains stopped with the new config: %w", desired.ID, err)
 	}
 	return nil
+}
+
+// requireEnriched refuses a config whose DLQ window fields are unset, which is
+// what config.Enrich fills and what the import actions dereference. Fail
+// closed: a config the caller never enriched is refused with a coded error
+// before the pipeline is stopped or any write is made, never dereferenced.
+func requireEnriched(cfg config.Pipeline) error {
+	var path string
+	switch {
+	case cfg.DLQ.WindowSize == nil:
+		path = "dlq.window-size"
+	case cfg.DLQ.WindowNackThreshold == nil:
+		path = "dlq.window-nack-threshold"
+	default:
+		return nil
+	}
+	ce := conduiterr.New(CodeConfigNotEnriched, fmt.Sprintf(
+		"the config of pipeline %q was not enriched: %s is unset", cfg.ID, path))
+	ce.ConfigPath = path
+	ce.Suggestion = "run config.Enrich and config.Validate on the config before importing it"
+	return ce
 }
