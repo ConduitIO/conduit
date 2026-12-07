@@ -1,0 +1,31 @@
+schemaVersion: 1
+id: dbz-mysql-table-regex
+family: debezium-mysql
+description: >-
+  A regular expression in table.include.list. Debezium reads it as a case-insensitive pattern of database.table, and the source applies its own unanchored, case-sensitive patterns to bare table names, so migrate cannot tell which tables it selects: the key is blocking and tables stays a variable, never widened to a pattern.
+provenance:
+  source: vendor-doc
+  ref: https://github.com/debezium/debezium-examples/blob/8b083bcb37986f828d4af47f11cbdaeefbae7d63/jpa-aggregations/source.json
+  license: Apache-2.0
+  copyright: Debezium Authors
+  modifications:
+    - "database.hostname rewritten to mysql.internal.example"
+    - "schema.history.internal.kafka.bootstrap.servers rewritten to kafka.internal.example:9092"
+    - "database.password replaced with a PLACEHOLDER_SECRET_ canary"
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {debezium: "3.7.1.Final", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  notes: [kc.output_shape_differs, kc.setting_required]
+  entries:
+    - {key: table.include.list, status: unsupported, blocking: true, code: kc.key_unsupported}
+    - {key: database.include.list, status: translated, blocking: false}
+    - {key: transforms.expandjson.type, status: unsupported, blocking: true}
+covers:
+  - class: io.debezium.connector.mysql.MySqlConnector
+    keys: [table.include.list, database.include.list]
+emits:
+  - {plugin: mysql, role: source}
+  - {plugin: builtin:kafka, role: destination}
+run: {tier: offline}

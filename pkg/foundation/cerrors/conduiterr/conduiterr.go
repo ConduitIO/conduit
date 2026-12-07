@@ -158,6 +158,17 @@ var (
 	// CodeAmbientProxyEnv is a startup error: ambient credentials are enabled
 	// while an HTTP proxy variable is set and allow-proxy is false.
 	CodeAmbientProxyEnv = Register("config.ambient_proxy_env", codes.FailedPrecondition)
+
+	// CodeStoreDurabilityUnsupported is a startup error: the badger state store
+	// cannot make a commit power-loss durable on the data directory's volume
+	// (macOS volume without F_FULLFSYNC). The commons error code is
+	// BADGER_DURABILITY_UNSUPPORTED. Fix: a local volume for db.badger.path, or
+	// db.allowUnsyncedCommits.
+	CodeStoreDurabilityUnsupported = Register("store.durability_unsupported", codes.FailedPrecondition)
+	// CodeStoreNotDurable is a startup error: the Postgres state store's server
+	// reports fsync=off or synchronous_commit=off, so a commit can be lost on a
+	// server crash after Conduit released the upstream ack. Fix is on the server.
+	CodeStoreNotDurable = Register("store.not_durable", codes.FailedPrecondition)
 )
 
 // Fix is a structured, machine-appliable change that resolves an error. The same

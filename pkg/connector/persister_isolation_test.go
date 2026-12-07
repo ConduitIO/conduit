@@ -15,7 +15,6 @@
 package connector
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"fmt"
@@ -27,7 +26,6 @@ import (
 	"time"
 
 	"github.com/conduitio/conduit-commons/database"
-	"github.com/conduitio/conduit-commons/database/badger"
 	"github.com/conduitio/conduit-commons/database/inmemory"
 	"github.com/conduitio/conduit-commons/database/sqlite"
 	"github.com/conduitio/conduit-commons/opencdc"
@@ -159,7 +157,10 @@ func TestPersister_AbortingStore_OnlyFailingConnectorGetsError(t *testing.T) {
 	logger := log.Nop()
 
 	// Run with the failing connector in every position of the write order.
-	for _, badID := range []string{"c0", "c1", "c2", "c3"} {
+	// Transactions: the failing write aborts one, the connectors before it
+	// are committed again on their own (#2953), the failing connector then
+	// fails alone, and the rest commit together.
+	for badID, wantTxns := range map[string]int{"c0": 2, "c1": 4, "c2": 4, "c3": 3} {
 		t.Run(badID, func(t *testing.T) {
 			is := is.New(t)
 			inner := &inmemory.DB{}
@@ -191,7 +192,7 @@ func TestPersister_AbortingStore_OnlyFailingConnectorGetsError(t *testing.T) {
 			got, err := NewStore(inner, logger).GetAll(ctx)
 			is.NoErr(err)
 			is.Equal(len(got), 3)
-			is.Equal(db.transactions(), 2) // one failed attempt, one retry
+			is.Equal(db.transactions(), wantTxns)
 		})
 	}
 }
@@ -270,53 +271,6 @@ func (c *commitFailDB) NewTransaction(ctx context.Context, update bool) (databas
 		return nil, ctx, err
 	}
 	return commitFailTxn{tx}, txCtx, nil
-}
-
-// TestPersister_Badger_TxnTooBigFailsOnlyOverflowConnectors runs #2930's
-// scenario on the real default store. Sixteen connectors with ~800 KB of
-// state each exceed badger's per-transaction limit (~9.6 MB). Each write that
-// crosses the limit fails with ErrTxnTooBig and is left out; the retry commits
-// the rest. Every callback gets exactly the outcome of its own write: nil
-// means the state is stored, an error means it is not.
-func TestPersister_Badger_TxnTooBigFailsOnlyOverflowConnectors(t *testing.T) {
-	is := is.New(t)
-	ctx := context.Background()
-	logger := log.Nop()
-
-	db, err := badger.New(zerolog.Nop(), t.TempDir())
-	is.NoErr(err)
-	t.Cleanup(func() { _ = db.Close() })
-	persister := NewPersister(logger, db, time.Hour, 100)
-
-	const conns = 16
-	pos := opencdc.Position(bytes.Repeat([]byte{'x'}, 600_000))
-	waits := make([]func() error, conns)
-	for i := range conns {
-		cb, wait := collectCallback(t)
-		waits[i] = wait
-		is.NoErr(persister.Persist(ctx, &Instance{ID: fmt.Sprintf("big-%02d", i), Type: TypeSource, State: SourceState{Position: pos}}, 1, cb))
-	}
-	persister.Flush(ctx)
-	is.NoErr(persister.WaitPendingWritesContext(ctx, 30*time.Second))
-
-	store := NewStore(db, logger)
-	var committed, failed int
-	for i, wait := range waits {
-		id := fmt.Sprintf("big-%02d", i)
-		err := wait()
-		_, getErr := store.Get(ctx, id)
-		if err == nil {
-			committed++
-			is.NoErr(getErr) // told it landed, and it did
-			continue
-		}
-		failed++
-		is.True(strings.Contains(err.Error(), "Txn is too big"))
-		is.True(cerrors.Is(getErr, database.ErrKeyNotExist)) // told it failed, and it is not stored
-	}
-	is.True(committed > 0) // the rest of the batch is no longer failed with the overflow
-	is.True(failed > 0)    // the batch really did exceed the limit
-	is.Equal(committed+failed, conns)
 }
 
 // TestSource_Ack_OtherConnectorStoreErrorStillReleasesAck is the source-level

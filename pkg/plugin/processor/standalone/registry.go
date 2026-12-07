@@ -44,9 +44,10 @@ import (
 // outside this module. Production always gets wazero's default engine.
 //
 // closeOnContextDone enables wazero's close-on-context-done, which lets a stuck
-// or spinning guest be killed but slows the record path (see wasmengine.New for
-// the measurement), so the live Registry passes false and only the throwaway
-// install-time runtime passes true.
+// or spinning guest be killed. It slows guest code (see wasmengine.New for the
+// measurement). Both the live Registry and the install-time runtime pass true:
+// without it a Process timeout could only stop waiting for a guest in a CPU
+// loop, and the guest would keep a core until Conduit exits (#2998, #3001).
 func newRuntime(ctx context.Context, closeOnContextDone bool) wazero.Runtime {
 	return wasmengine.New(ctx, closeOnContextDone)
 }
@@ -104,8 +105,20 @@ func NewRegistry(logger log.CtxLogger, pluginDir string, schemaService pprocutil
 		}
 	}
 
-	// we are using the wasm compiler, context is not used
-	runtime := newRuntime(ctx, false)
+	// Close-on-context-done is on so a guest that hangs inside Process can be
+	// terminated, not just abandoned (see wasmProcessor.processTimedOut).
+	//
+	// Without it a guest in a CPU loop cannot be stopped and, because native guest
+	// code cannot be preempted, it blocks Go's stop-the-world: the first GC after
+	// it starts freezes the whole process, every pipeline included (measured in
+	// the review of #3487: runtime.GC() had not returned after 5m30s). DeVaris
+	// waived the 3x to 5x guest cost for this; do not "fix" it by turning this off.
+	closeOnDone := false //nolint:staticcheck // QF1007: the conditional assignment is the shape guardmut can mutate
+	// guard: live-runtime-close-on-done tests=^TestRegistry_LiveRuntime_TerminatesSpinningGuest$
+	if !closeOnDone {
+		closeOnDone = true
+	}
+	runtime := newRuntime(ctx, closeOnDone)
 	// TODO close runtime on shutdown
 
 	_, err := wasi_snapshot_preview1.Instantiate(ctx, runtime)

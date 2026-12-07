@@ -1,0 +1,34 @@
+schemaVersion: 1
+id: jdbc-src-pg-timestamp-smt
+family: jdbc-source
+description: >-
+  Postgres account table from the event-driven microservices workshop: timestamp mode, a bare table.whitelist name, an empty topic.prefix and three SMTs (ValueToKey, ExtractField$Key, ReplaceField$Value). The bare name has no schema.pattern, so the table list blocks; the topic is the bare table name. The SMTs run over flat rows in Kafka Connect and over OpenCDC records here, so the chain does not translate.
+provenance:
+  source: vendor-doc
+  ref: https://github.com/confluentinc/demo-scene/blob/99eb25331878428b5d494fbcc07dcaba08a7379e/event-driven-microservices-workshop/scripts/connect/deploy-jdbc-connector.sh
+  license: Apache-2.0
+  copyright: Confluent, Inc. and demo-scene contributors
+  modifications:
+    - "connection.url host rewritten to account-db.internal.example"
+    - "connection.password replaced with a PLACEHOLDER_SECRET_ canary"
+    - "the shell wrapper (curl and heredoc) removed, the JSON body kept"
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {kafka-connect-jdbc: "10.9.10", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  notes: [kc.output_shape_differs, kc.setting_required, kc.converter_unknown, kc.secret_plaintext]
+  entries:
+    - {key: connection.url, status: translated, blocking: false}
+    - {key: connection.password, status: translated, blocking: false, secret: true}
+    - {key: mode, status: approximated, blocking: true, code: kc.key_approximated}
+    - {key: table.whitelist, status: unsupported, blocking: true, code: kc.key_unsupported}
+    - {key: topic.prefix, status: translated, blocking: false}
+    - {key: transforms, status: unsupported, blocking: true, code: kc.smt_class_unverified}
+covers:
+  - class: io.confluent.connect.jdbc.JdbcSourceConnector
+    keys: [connection.url, connection.user, connection.password, mode, timestamp.column.name, table.whitelist, topic.prefix]
+emits:
+  - {plugin: builtin:postgres, role: source}
+  - {plugin: builtin:kafka, role: destination}
+run: {tier: offline}

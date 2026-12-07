@@ -1,0 +1,30 @@
+schemaVersion: 1
+id: dbz-pg-smt-insertfield-topic
+family: debezium-postgres
+description: >-
+  ExtractNewRecordState, then InsertField$Value writing the topic into a field. Translates: the topic is shop.public.<table> (topic.prefix, the one schema of table.include.list), evaluated per record, so the chain starts with the topic guard that fails a record of a table outside table.include.list. Same duplicate error as the static field. It can fail a record (the guard and the duplicate): a livelock under the default dead-letter queue until the engine-fatal codes of drift check A4 land.
+provenance:
+  source: synthetic
+  ref: written for the SMT translators B5 (design 20261110-kafka-connect-smt-pack.md, drift check A-7)
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {debezium: "3.7.0.Final", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  notes: [kc.output_shape_differs]
+  entries:
+    - {key: transforms, status: translated, blocking: false}
+    - {key: transforms.unwrap.type, status: translated, blocking: false}
+    - {key: transforms.unwrap.replace.null.with.default, status: translated, blocking: false}
+    - {key: transforms.i.type, status: translated, blocking: false}
+    - {key: transforms.i.topic.field, status: translated, blocking: false}
+    - {key: transforms.i.replace.null.with.default, status: translated, blocking: false}
+    - {key: topic.prefix, status: unsupported, blocking: true, code: kc.target_capability_missing}
+covers:
+  - class: io.debezium.connector.postgresql.PostgresConnector
+    keys: [database.hostname, table.include.list, topic.prefix]
+emits:
+  - {plugin: builtin:postgres, role: source}
+  - {plugin: builtin:kafka, role: destination}
+run: {tier: offline}

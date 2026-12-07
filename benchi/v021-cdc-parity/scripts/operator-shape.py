@@ -85,6 +85,14 @@ BROKERS = {"cdcparity-kafka", "cdcparity-redpanda"}
 # broker in the stack is the destination (the job's own endpoint) or
 # coordination infrastructure. Unknown arm -> refuse, rather than guess from
 # the name: a guess here is how an arm gets credited with the wrong overhead.
+# The loader-ceiling arm is not a deployment shape. It runs the loader against
+# Postgres with NO CDC tool attached, to measure what the source can emit; it
+# has no destination, no tool compose file and nothing an operator would deploy.
+# summarize.py labels it "ceiling (not an arm)" and lag.py excludes it by
+# construction; this script does the same, rather than refusing a whole pass
+# because a non-arm has no entry in DESTINATION.
+EXCLUDED_ARMS = {"loader-ceiling"}
+
 DESTINATION = {
     "conduit": "file", "conduit-aa": "file", "connect": "file",
     "redpanda-connect": "file",
@@ -92,8 +100,17 @@ DESTINATION = {
     "connect-pg": "postgres",
     "conduit-s3": "s3", "conduit-s3-aa": "s3", "connect-s3": "s3",
     "conduit-kafka": "kafka", "conduit-kafka-aa": "kafka",
-    "connect-kafka": "kafka",
+    "connect-kafka": "kafka", "connect-kafka-aa": "kafka",
+    "conduit-50t": "file", "conduit-50t-aa": "file", "connect-50t": "file",
+    "conduit-kafka-50t": "kafka", "conduit-kafka-50t-aa": "kafka",
+    "connect-kafka-50t": "kafka",
 }
+# Byte-cap arms (scripts/ackbytes-arms.sh): the conduit-<N>t and
+# conduit-kafka-<N>t shapes, one image per arm.
+for _arm in ("a-50t", "a-50t-aa", "b-50t", "c-200t", "c-200t-aa", "d-200t",
+             "e64-200t", "e256-200t", "e512-200t", "f-200t"):
+    DESTINATION["ackbytes-" + _arm] = "file"
+    DESTINATION["ackbytes-kafka-" + _arm] = "kafka"
 
 # arm -> its Kafka Connect counterpart, for the paired table. Kept separate
 # from summarize.py's PAIRS on purpose: that map pairs arms whose THROUGHPUT is
@@ -104,6 +121,8 @@ PAIRS = {
     "conduit-pg": "connect-pg",
     "conduit-s3": "connect-s3",
     "conduit-kafka": "connect-kafka",
+    "conduit-50t": "connect-50t",
+    "conduit-kafka-50t": "connect-kafka-50t",
 }
 
 UNITS = {
@@ -274,6 +293,8 @@ def measure(results_dirs, harness_dir):
     arms = {}
     infra_sets = {}
     for arm, paths in sorted(rounds_by_arm.items()):
+        if arm in EXCLUDED_ARMS:
+            continue
         if arm not in composes:
             raise Void(f"arm {arm!r} has a round directory but no entry in bench.yml tools")
         expected = set(compose_container_names(os.path.join(harness_dir, composes[arm])))

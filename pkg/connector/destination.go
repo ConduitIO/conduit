@@ -18,10 +18,14 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"sync/atomic"
+
+	"github.com/conduitio/conduit-commons/config"
 
 	"github.com/conduitio/conduit-commons/opencdc"
 	"github.com/conduitio/conduit-connector-protocol/pconnector"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/plugin"
 	connectorPlugin "github.com/conduitio/conduit/pkg/plugin/connector"
@@ -30,6 +34,13 @@ import (
 
 type Destination struct {
 	Instance *Instance
+
+	// refusesWide is set once a Write was refused because a record holds an
+	// integer the plugin's protocol cannot carry exactly (plugin protocol v1
+	// or v2). It makes RefuseRecord check records one by one, so an engine
+	// that nacks per record can attribute the refusal. Reset by every open,
+	// because a new plugin process may negotiate another protocol.
+	refusesWide atomic.Bool
 
 	dispenser connectorPlugin.Dispenser
 	plugin    connectorPlugin.DestinationPlugin
@@ -161,7 +172,7 @@ func (d *Destination) Open(ctx context.Context) (err error) {
 
 		if lifecycleEventTriggered {
 			// when a lifecycle event is successfully triggered we consider the config active
-			d.Instance.LastActiveConfig = d.Instance.Config
+			d.Instance.markConfigActive()
 			// persist connector in the next batch to store last active config
 			err = d.Instance.persister.Persist(ctx, d.Instance, 1, func(err error) {
 				if err != nil {
@@ -294,10 +305,66 @@ func (d *Destination) Write(ctx context.Context, recs []opencdc.Record) error {
 	d.Instance.inspector.Send(ctx, recs)
 	err = d.stream.Send(pconnector.DestinationRunRequest{Records: recs})
 	if err != nil {
-		return cerrors.Errorf("error writing record: %w", err)
+		return d.mapIntegerNotRepresentable(cerrors.Errorf("error writing record: %w", err))
 	}
 
 	return nil
+}
+
+// integerNotRepresentableSuggestion is the fix carried by
+// plugin.integer_not_representable errors.
+const integerNotRepresentableSuggestion = "encode the key or payload with a schema " +
+	"(sdk.schema.extract.*.enabled: true, the default; not available for uint/uint64 fields) or as raw JSON, " +
+	"so the value crosses the plugin boundary as bytes, or upgrade the connector to one built with protocol v3, " +
+	"which carries 64-bit integers exactly (see docs/architecture/guarantees.md, guarantee 6)"
+
+// newIntegerRefusal builds the coded error for the commons refusal inr, with
+// the field path and the fix, wrapping cause. Not fatal: callers decide.
+func newIntegerRefusal(cause error, inr *opencdc.IntegerNotRepresentableError) error {
+	ce := conduiterr.Wrap(plugin.CodeIntegerNotRepresentable, cause.Error(), cause)
+	ce.ConfigPath = inr.Path
+	ce.Suggestion = integerNotRepresentableSuggestion
+	return ce
+}
+
+// mapIntegerNotRepresentable turns the commons refusal of an integer that a
+// protobuf number cannot hold exactly into a coded, fatal error. The protocol
+// v2 client returns it from Send, in this process, before anything is sent.
+// Invariant 6: the value is refused, never rounded. It is fatal so that an
+// engine without a per-record route, or a caller that does not nack it, stops
+// the pipeline: a recoverable error restarts the pipeline, which re-reads the
+// same unacked record and refuses it again, forever and quietly. Engines that
+// nack per record use RefuseRecord and let the DLQ policy decide.
+// Any other error is returned unchanged.
+func (d *Destination) mapIntegerNotRepresentable(err error) error {
+	var inr *opencdc.IntegerNotRepresentableError
+	// guard: connector-destination-integer-refusal-coded tests=^TestDestination_Write_IntegerNotRepresentableIsCoded$
+	if !cerrors.As(err, &inr) {
+		return err
+	}
+	d.refusesWide.Store(true)
+	return cerrors.FatalError(newIntegerRefusal(err, inr))
+}
+
+// RefusesWideIntegers reports whether a Write was refused on the current
+// plugin because of an integer a protobuf number cannot hold exactly.
+func (d *Destination) RefusesWideIntegers() bool { return d.refusesWide.Load() }
+
+// RefuseRecord returns the coded, non-fatal refusal the destination would make
+// of rec, or nil. It checks only after a Write was refused (RefusesWideIntegers),
+// so a plugin that carries wide integers exactly pays nothing. The caller nacks
+// the record with the returned error, so the pipeline's DLQ policy decides.
+// Invariant 6: the value is refused, never rounded.
+func (d *Destination) RefuseRecord(rec opencdc.Record) error {
+	if !d.refusesWide.Load() {
+		return nil
+	}
+	err := rec.ValidateProto()
+	var inr *opencdc.IntegerNotRepresentableError
+	if err == nil || !cerrors.As(err, &inr) {
+		return nil
+	}
+	return newIntegerRefusal(err, inr)
 }
 
 // Ack returns the next ack response from the destination. It returns when
@@ -413,7 +480,11 @@ func (d *Destination) preparePluginCall() (func(), error) {
 
 func (d *Destination) configure(ctx context.Context) error {
 	d.Instance.logger.Trace(ctx).Msg("configuring destination connector plugin")
-	settings, err := d.Instance.resolveSettings(d.Instance.Config.Settings)
+	var params config.Parameters
+	if spec, ok := d.Specification(); ok {
+		params = spec.DestinationParams
+	}
+	settings, err := d.Instance.pluginSettings(d.Instance.Config.Settings, useConfigure, params)
 	if err != nil {
 		return cerrors.Errorf("could not resolve destination connector settings: %w", err)
 	}
@@ -431,6 +502,7 @@ func (d *Destination) configure(ctx context.Context) error {
 }
 
 func (d *Destination) open(ctx context.Context) error {
+	d.refusesWide.Store(false)
 	d.Instance.logger.Trace(ctx).Msg("opening destination connector plugin")
 	_, err := d.plugin.Open(ctx, pconnector.DestinationOpenRequest{})
 	if err != nil {
@@ -461,7 +533,7 @@ func (d *Destination) triggerLifecycleEvent(ctx context.Context, oldConfig, newC
 	// Invariant (settings boundary): the plugin gets the same vetted, resolved
 	// settings it gets in Configure, never the raw stored text. A refusal here
 	// (for example a ${VAR} the operator has not allowed) fails the event.
-	oldConfig, err = d.Instance.resolveEventSettings(oldConfig)
+	oldConfig, err = d.Instance.pluginSettings(oldConfig, useEvent, nil)
 	if err != nil {
 		if newConfig == nil {
 			// "deleted": a setting that no longer resolves (a ${VAR} that left
@@ -476,7 +548,7 @@ func (d *Destination) triggerLifecycleEvent(ctx context.Context, oldConfig, newC
 		}
 		return false, cerrors.Errorf("could not resolve the previous connector settings for the lifecycle event: %w", err)
 	}
-	newConfig, err = d.Instance.resolveEventSettings(newConfig)
+	newConfig, err = d.Instance.pluginSettings(newConfig, useEvent, nil)
 	if err != nil {
 		return false, cerrors.Errorf("could not resolve the connector settings for the lifecycle event: %w", err)
 	}

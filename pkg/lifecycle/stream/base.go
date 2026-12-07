@@ -229,6 +229,15 @@ func fetchMessages(
 	internalErrChan chan<- error,
 ) {
 	for {
+		// Invariant 3 (#2976): nothing is dropped here. Once done is closed
+		// nobody receives from msgChan, so another fetch could only read
+		// records from the source that would never be handed over, and an
+		// empty batch never reaches a hand-over select that notices done.
+		// Unacked records are redelivered from the last acked position.
+		// guard: fetch-loop-stops-after-done tests=^TestPubNodeBase_FetcherStopsAfterDone$
+		if isDone(done) {
+			return
+		}
 		msgs, err := fetch(ctx)
 		if err != nil {
 			if !cerrors.Is(err, context.Canceled) {
@@ -248,6 +257,16 @@ func fetchMessages(
 				return
 			}
 		}
+	}
+}
+
+// isDone reports whether done is closed, without blocking.
+func isDone(done <-chan struct{}) bool {
+	select {
+	case <-done:
+		return true
+	default:
+		return false
 	}
 }
 

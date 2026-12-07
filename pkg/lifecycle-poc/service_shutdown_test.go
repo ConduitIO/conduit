@@ -348,3 +348,89 @@ func TestServiceLifecycle_Recovery_UserStopDuringBackoff_NoRestart(t *testing.T)
 	_, live := ls.runningPipelines.Get(pl.ID)
 	is.True(!live)
 }
+
+// TestServiceLifecycle_Wait_ReportsRunEndedBeforeSnapshot: Wait joined the
+// errors of the runs still registered when it took its snapshot, so a run that
+// finished and deregistered before that reported nothing, and Shutdown told
+// the runtime every pipeline had drained cleanly (#2994). The interleaving is
+// made deterministic here: StopAll abandons a run waiting out its recovery
+// backoff, the test waits until that run is dead and deregistered, and only
+// then calls Wait, which has no registered run to join and must still report
+// the error the run ended with.
+func testWaitReportsRunEndedBeforeSnapshot(t *testing.T, shutdown func(ctx context.Context, ls *Service) error) {
+	is := is.New(t)
+	ctx, killAll := context.WithCancel(context.Background())
+	defer killAll()
+	logger := log.New(zerolog.Nop())
+	db := &inmemory.DB{}
+	persister := connector.NewPersister(logger, db, time.Second, 3)
+	defer stopAndWaitPersister(t, killAll, persister)
+
+	ps := pipeline.NewService(logger, db)
+	pl, err := ps.Create(ctx, uuid.NewString(), pipeline.Config{Name: "test pipeline"}, pipeline.ProvisionTypeAPI)
+	is.NoErr(err)
+
+	ctrl := gomock.NewController(t)
+	transientErr := cerrors.New("lost connection to source")
+	source, srcDispenser := failingSourceTimes(ctrl, persister, transientErr, 1)
+	destination, destDispenser := destinationTimes(ctrl, persister, 1)
+	dlq, dlqDispenser := dlqDispenserTimes(ctrl, persister, 1)
+	pl.DLQ.Plugin = dlq.Plugin
+	pl, err = ps.AddConnector(ctx, pl.ID, source.ID)
+	is.NoErr(err)
+	pl, err = ps.AddConnector(ctx, pl.ID, destination.ID)
+	is.NoErr(err)
+
+	cfg := testErrRecoveryCfg()
+	cfg.MinDelay = 10 * time.Minute
+	cfg.MaxDelay = 10 * time.Minute
+
+	recovering := make(chan struct{})
+	rec := newStatusRecorder(ps)
+	rec.onUpdate = func(status pipeline.Status, nth int) {
+		if status == pipeline.StatusRecovering && nth == 1 {
+			close(recovering)
+		}
+	}
+	ls := NewService(logger, cfg,
+		testConnectorService{source.ID: source, destination.ID: destination, testDLQID: dlq},
+		testProcessorService{},
+		testConnectorPluginService{source.Plugin: srcDispenser, destination.Plugin: destDispenser, dlq.Plugin: dlqDispenser},
+		rec, false,
+	)
+	is.NoErr(ls.Start(ctx, pl.ID))
+
+	select {
+	case <-recovering:
+	case <-time.After(shutdownTestGuard):
+		t.Fatal("pipeline did not enter recovery")
+	}
+	is.NoErr(shutdown(ctx, ls))
+
+	// The run ends and deregisters before Wait takes its snapshot.
+	is.True(cerrors.Is(ls.WaitPipeline(pl.ID), transientErr))
+	_, live := ls.runningPipelines.Get(pl.ID)
+	is.True(!live)
+
+	err = ls.Wait(shutdownTestGuard)
+	is.True(err != context.DeadlineExceeded)
+	is.True(cerrors.Is(err, transientErr)) // shutdown reports how the run ended
+	is.True(strings.Contains(err.Error(), "pipeline "+pl.ID))
+}
+
+func TestServiceLifecycle_Wait_ReportsRunEndedBeforeSnapshot(t *testing.T) {
+	testWaitReportsRunEndedBeforeSnapshot(t, func(ctx context.Context, ls *Service) error { return ls.StopAll(ctx, false) })
+}
+
+// TestServiceLifecycle_Wait_ReportsRunWokenByShutdown: beginShutdown wakes a
+// recovery backoff, and the woken run can finish and deregister before StopAll
+// iterates the map (or while StopAll is still stopping another pipeline), so
+// StopAll never sees it. The run still ended during the shutdown, and Wait
+// must report how (#2994). beginShutdown is called alone: nothing stops the run
+// but the wake-up.
+func TestServiceLifecycle_Wait_ReportsRunWokenByShutdown(t *testing.T) {
+	testWaitReportsRunEndedBeforeSnapshot(t, func(ctx context.Context, ls *Service) error {
+		ls.runs.beginShutdown()
+		return nil
+	})
+}

@@ -32,10 +32,8 @@ import (
 	"github.com/conduitio/conduit-commons/hostpolicy"
 
 	"github.com/conduitio/conduit-commons/database"
-	"github.com/conduitio/conduit-commons/database/badger"
 	"github.com/conduitio/conduit-commons/database/inmemory"
 	"github.com/conduitio/conduit-commons/database/postgres"
-	"github.com/conduitio/conduit-commons/database/sqlite"
 	pconnutils "github.com/conduitio/conduit-connector-protocol/pconnutils/v1/server"
 	connutilsv1 "github.com/conduitio/conduit-connector-protocol/proto/connutils/v1"
 	conduitschemaregistry "github.com/conduitio/conduit-schema-registry"
@@ -49,9 +47,12 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/metrics"
 	"github.com/conduitio/conduit/pkg/foundation/metrics/measure"
 	"github.com/conduitio/conduit/pkg/foundation/metrics/prometheus"
+	"github.com/conduitio/conduit/pkg/foundation/writelock"
 	"github.com/conduitio/conduit/pkg/http/api"
 	"github.com/conduitio/conduit/pkg/http/apisec"
 	"github.com/conduitio/conduit/pkg/http/openapi"
+	"github.com/conduitio/conduit/pkg/kcmigrate/rules"
+	"github.com/conduitio/conduit/pkg/kcrest"
 	"github.com/conduitio/conduit/pkg/lifecycle"
 	lifecycle_v2 "github.com/conduitio/conduit/pkg/lifecycle-poc"
 	"github.com/conduitio/conduit/pkg/orchestrator"
@@ -79,10 +80,6 @@ import (
 	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/reflection"
 	"gopkg.in/tomb.v2"
-)
-
-const (
-	exitTimeout = 30 * time.Second
 )
 
 // Runtime sets up all services for serving and monitoring a Conduit instance.
@@ -151,6 +148,16 @@ type Runtime struct {
 	// its (potentially multiple) callers gets there first — see CloseDB's doc.
 	closeDBOnce sync.Once
 	closeDBErr  error
+
+	// shutdownErr is the coded error Service.Shutdown returned when the
+	// process-exit stop was forced (lifecycle_v2.shutdown_forced). Written by
+	// the tomb goroutine registerCleanupV2 starts, read by Run after t.Wait,
+	// which returns only once that goroutine has: no lock needed. Run returns
+	// it, so the entrypoint exits non-zero for a forced stop (#3492).
+	shutdownErr error
+
+	// shutdownBudget is the one deadline every shutdown step shares (#3492).
+	shutdownBudget shutdownBudget
 }
 
 // CloseDB closes r.DB exactly once, no matter how many times or from how many
@@ -470,6 +477,7 @@ func NewRuntime(cfg Config, opts ...RuntimeOption) (*Runtime, error) {
 		logger, db,
 		connector.DefaultPersisterDelayThreshold,
 		connector.DefaultPersisterBundleCountThreshold,
+		connector.WithPersisterStoreType(cfg.DB.Type),
 	)
 
 	r := &Runtime{
@@ -480,6 +488,7 @@ func NewRuntime(cfg Config, opts ...RuntimeOption) (*Runtime, error) {
 		apiToken: apiToken,
 
 		connectorPersister: connectorPersister,
+		shutdownBudget:     shutdownBudget{timeout: cfg.Shutdown.Timeout},
 
 		logger:                  logger,
 		metricsGrpcStatsHandler: statsHandler,
@@ -525,14 +534,24 @@ func OpenStore(ctx context.Context, cfg Config, logger log.CtxLogger) (database.
 	var err error
 	switch cfg.DB.Type {
 	case DBTypeBadger:
-		db, err = badger.New(logger.Logger, cfg.DB.Badger.Path)
+		db, err = newBadgerStore(logger.Logger, cfg.DB.Badger.Path, badgerStoreOptions(cfg)...)
+		err = storeDurabilityError(cfg, err)
 	case DBTypePostgres:
+		// Invariants 1, 2 and 3: refuse a server whose commits are not durable,
+		// before the store creates anything.
+		pgSettings, derr := checkPostgres(ctx, cfg.DB.Postgres.ConnectionString)
+		// guard: runtime-postgres-refuses-non-durable tests=^TestOpenStore_PostgresDurability
+		if derr != nil {
+			err = derr
+			break
+		}
+		logPostgresDurability(pgSettings, logger)
 		db, err = postgres.New(ctx, logger.Logger, cfg.DB.Postgres.ConnectionString, cfg.DB.Postgres.Table)
 	case DBTypeInMemory:
 		db = &inmemory.DB{}
 		logger.Warn(context.Background()).Msg("Using in-memory store, all pipeline configurations will be lost when Conduit stops.")
 	case DBTypeSQLite:
-		db, err = sqlite.New(ctx, logger.Logger, cfg.DB.SQLite.Path, cfg.DB.SQLite.Table)
+		db, err = newSQLiteStore(ctx, logger.Logger, cfg.DB.SQLite.Path, cfg.DB.SQLite.Table, sqliteStoreOptions(cfg)...)
 	default:
 		// An unsupported DB type is a config/validation problem, not an
 		// environment one. It stays exit 1 (the runtime default for an
@@ -553,6 +572,7 @@ func OpenStore(ctx context.Context, cfg Config, logger log.CtxLogger) (database.
 		// 3 (environment), distinct from a config/validation failure.
 		return nil, conduiterr.Wrap(conduiterr.CodeUnavailable, wrapped.Error(), wrapped)
 	}
+	logStoreDurability(cfg, logger)
 	return db, nil
 }
 
@@ -676,7 +696,10 @@ func createServices(r *Runtime) error {
 
 	plService := pipeline.NewService(r.logger, r.DB)
 	connService := connector.NewService(r.logger, r.DB, r.connectorPersister,
-		connector.WithSettingsResolver(settingsResolver))
+		connector.WithSettingsResolver(settingsResolver),
+		// The same value the lifecycle services' recovery tracker uses (see
+		// errRecoveryCfg below), so a connector sees what the engine enforces.
+		connector.WithRecoveryBound(r.Config.Pipelines.ErrorRecovery.MaxSameRecordRetries))
 
 	// Engine-level host-egress ceiling (processors.egress.*). Its default is
 	// deny-all, so on a stock instance this passes a closed ceiling and every
@@ -701,6 +724,8 @@ func createServices(r *Runtime) error {
 		BackoffFactor:    r.Config.Pipelines.ErrorRecovery.BackoffFactor,
 		MaxRetries:       r.Config.Pipelines.ErrorRecovery.MaxRetries,
 		MaxRetriesWindow: r.Config.Pipelines.ErrorRecovery.MaxRetriesWindow,
+
+		MaxSameRecordRetries: r.Config.Pipelines.ErrorRecovery.MaxSameRecordRetries,
 	}
 
 	var lifecycleService lifecycleService
@@ -718,11 +743,23 @@ func createServices(r *Runtime) error {
 		lifecycleV2.SetMaxReceiveRecordSize(r.Config.Connectors.MaxReceiveRecordSize)
 		lifecycleService = lifecycleV2
 	} else {
+		// Deprecation notice only (work item W1 of the arch-v2 flip plan):
+		// engine selection is unchanged, and this branch is never reached on
+		// arch-v2.
+		warnClassicEngineDeprecated(context.Background(), r.logger, ClassicEngineSource(r.Config))
 		lifecycleService = lifecycle.NewService(r.logger, errRecoveryCfg, connService, procService, connPluginService, plService)
 	}
 
-	provisionService := provisioning.NewService(r.DB, r.logger, plService, connService, procService, connPluginService, lifecycleService, r.Config.Pipelines.Path)
-	orc := orchestrator.NewOrchestrator(r.DB, r.logger, plService, connService, procService, connPluginService, procPluginService, lifecycleService)
+	// #2992: one set of per-pipeline write locks for every writer of an
+	// API-provisioned pipeline's config. The orchestrator's writes and
+	// provisioning's ImportAPI/DeleteAPI (the Kafka Connect REST adapter)
+	// exclude each other only through this shared set.
+	writeLocks := writelock.New()
+	provisionService := provisioning.NewService(r.DB, r.logger, plService, connService, procService, connPluginService, lifecycleService, r.Config.Pipelines.Path,
+		provisioning.WithStartupPositionReset(splitList(r.Config.Pipelines.AllowPositionReset)),
+		provisioning.WithWriteLocks(writeLocks))
+	orc := orchestrator.NewOrchestrator(r.DB, r.logger, plService, connService, procService, connPluginService, procPluginService, lifecycleService,
+		orchestrator.WithWriteLocks(writeLocks))
 
 	r.Orchestrator = orc
 	r.ProvisionService = provisionService
@@ -899,7 +936,7 @@ func (r *Runtime) Run(ctx context.Context) (err error) {
 		// Block until tomb is dying, then wait for goroutines to stop running.
 		<-t.Dying()
 		r.logger.Warn(ctx).Msg("conduit is stopping, stand by for shutdown ...")
-		err = t.Wait()
+		err = exitError(t.Wait(), r.shutdownErr)
 	}()
 
 	// Register cleanup function that will run after tomb is killed
@@ -932,6 +969,12 @@ func (r *Runtime) Run(ctx context.Context) (err error) {
 		r.logger.Info(ctx).Send()
 	} else {
 		r.logger.Info(ctx).Msg("API is disabled")
+	}
+
+	if r.Config.API.KafkaConnect.Address != "" {
+		if err := r.serveKafkaConnectAPI(ctx, t); err != nil {
+			return cerrors.Errorf("failed to serve kafka connect rest api: %w", err)
+		}
 	}
 
 	close(r.Ready)
@@ -1035,6 +1078,23 @@ func (r *Runtime) initProfiling(ctx context.Context) (deferred func(), err error
 			}
 		})
 	}
+	if r.Config.Dev.MutexProfile != "" {
+		// Fraction 1 records every contention event. Diagnostic only: it
+		// slows a contended hot path, so no measured benchmark rate may come
+		// from a run that sets it.
+		runtime.SetMutexProfileFraction(1)
+		deferFunc(func() {
+			f, err := os.Create(r.Config.Dev.MutexProfile)
+			if err != nil {
+				r.logger.Err(ctx, err).Msg("could not create mutex profile")
+				return
+			}
+			defer f.Close()
+			if err := pprof.Lookup("mutex").WriteTo(f, 0); err != nil {
+				r.logger.Err(ctx, err).Msg("could not write mutex profile")
+			}
+		})
+	}
 	return
 }
 
@@ -1054,14 +1114,12 @@ func (r *Runtime) registerCleanupV1(t *tomb.Tomb) {
 		ctx := context.Background()
 
 		// t.Err() can be nil, when we had a call: t.Kill(nil)
-		// t.Err() will be context.Canceled, if the tomb's context was canceled
-		if t.Err() == nil || cerrors.Is(t.Err(), context.Canceled) {
-			ls.StopAll(ctx, pipeline.ErrGracefulShutdown)
-		} else {
+		reason := pipeline.ErrGracefulShutdown
+		if t.Err() != nil && !cerrors.Is(t.Err(), context.Canceled) {
 			// tomb died due to a real error
-			ls.StopAll(ctx, cerrors.Errorf("conduit experienced an error: %w", t.Err()))
+			reason = cerrors.Errorf("conduit experienced an error: %w", t.Err())
 		}
-		err := ls.Wait(exitTimeout)
+		err := stopWithinBudget(&r.shutdownBudget, func() { ls.StopAll(ctx, reason) }, ls.Wait)
 		t.Go(func() error {
 			r.connectorPersister.Wait()
 			return r.CloseDB()
@@ -1077,53 +1135,25 @@ func (r *Runtime) registerCleanupV2(t *tomb.Tomb) {
 		// start cleanup with a fresh context
 		ctx := context.Background()
 
-		err := ls.StopAll(ctx, false)
-		if err != nil {
-			r.logger.Err(ctx, err).Msg("some pipelines stopped with an error")
-		}
-
-		// Wait for the pipelines to stop
-		const (
-			count    = 6
-			interval = exitTimeout / count
-		)
-
-		pipelinesStopped := make(chan struct{})
-		go func() {
-			for i := count; i > 0; i-- {
-				if i == 1 {
-					// on last try, stop forcefully
-					_ = ls.StopAll(ctx, true)
-				}
-
-				r.logger.Info(ctx).Msgf("waiting for pipelines to stop running (time left: %s)", time.Duration(i)*interval)
-				select {
-				case <-time.After(interval):
-				case <-pipelinesStopped:
-					return
-				}
-			}
-		}()
-
-		err = ls.Wait(exitTimeout)
+		// Invariant 7 (#2990): Shutdown arms the forced stop before it asks for
+		// the graceful one, so a pipeline wedged on a destination that never
+		// acks cannot hold the process past shutdown.timeout. It joins what it
+		// started before returning, so the persister flush and the DB close
+		// below never run under a StopAll still touching pipelines (#3492).
+		err := shutdownPipelinesV2(ctx, ls, &r.shutdownBudget, func(left time.Duration) {
+			r.logger.Info(ctx).Msgf("waiting for pipelines to stop running (time left: %s)", left)
+		})
 		switch {
-		case err != nil && err != context.DeadlineExceeded:
+		case isShutdownForced(err):
+			// The drain was cut short. Run returns this, so the process exits
+			// non-zero and a supervisor can tell it from a clean drain.
+			r.logger.Warn(ctx).Err(err).Msg("pipelines did not drain gracefully, they were stopped forcefully")
+			r.shutdownErr = err
+		case err != nil:
 			r.logger.Warn(ctx).Err(err).Msg("some pipelines stopped with an error")
-		case err == context.DeadlineExceeded:
-			r.logger.Warn(ctx).Msg("some pipelines did not stop in time")
 		default:
 			r.logger.Info(ctx).Msg("all pipelines stopped gracefully")
 		}
-
-		// Signal the progress logger above to stop. This must be a close, not
-		// a send on an unbuffered channel: the logger's loop runs for exactly
-		// count*interval == exitTimeout, so when ls.Wait returns after the full
-		// exitTimeout (pipelines did not stop in time) the logger has already
-		// left its final select and returned, and a send here would block
-		// forever with no receiver — deadlocking Runtime.Run and hanging
-		// shutdown. Closing is idempotent with a missing receiver, so Run
-		// always returns.
-		close(pipelinesStopped)
 
 		t.Go(func() error {
 			r.connectorPersister.Wait()
@@ -1132,6 +1162,24 @@ func (r *Runtime) registerCleanupV2(t *tomb.Tomb) {
 
 		return nil
 	})
+}
+
+// isShutdownForced reports whether err is Service.Shutdown's forced-stop
+// error.
+func isShutdownForced(err error) bool {
+	ce, ok := conduiterr.Get(err)
+	return ok && ce.Code == lifecycle_v2.CodeShutdownForced
+}
+
+// exitError is what Run returns: the tomb's reason, except that a clean or
+// signal-requested exit (nil, context.Canceled) becomes shutdownErr when the
+// stop was forced. A real error that killed the tomb is kept: it is the
+// root cause, and it exits non-zero already.
+func exitError(tombErr, shutdownErr error) error {
+	if shutdownErr != nil && (tombErr == nil || cerrors.Is(tombErr, context.Canceled)) {
+		return shutdownErr
+	}
+	return tombErr
 }
 
 // newHTTPMetricsHandler builds the handler served at /metrics (see
@@ -1567,21 +1615,58 @@ func (r *Runtime) serveGRPC(
 	})
 	t.Go(func() error {
 		<-t.Dying()
-		gracefullyStopped := make(chan struct{})
-		go func() {
-			defer close(gracefullyStopped)
-			srv.GracefulStop()
-		}()
-
-		select {
-		case <-gracefullyStopped:
-			return nil // server stopped as expected
-		case <-time.After(exitTimeout):
-			return cerrors.Errorf("timeout %v exceeded while closing grpc server", exitTimeout)
-		}
+		return stopGRPCWithin(srv, &r.shutdownBudget)
 	})
 
 	return ln.Addr(), nil
+}
+
+// serveKafkaConnectAPI serves the Kafka Connect REST compatibility listener
+// on its own port. It is not mounted under the HTTP API: that API's Origin,
+// Host and content-type rules were written for browsers, and one auth policy
+// would have to serve two kinds of client.
+func (r *Runtime) serveKafkaConnectAPI(ctx context.Context, t *tomb.Tomb) error {
+	engine, err := rules.Builtin()
+	if err != nil {
+		return cerrors.Errorf("load kafka connect rules: %w", err)
+	}
+	srv := kcrest.New(
+		kcrest.Config{Token: r.apiToken, Version: Version(false), DeleteMode: r.Config.API.KafkaConnect.DeleteMode},
+		kcrest.Deps{
+			Store:     kcrest.NewStore(r.DB),
+			Pipelines: kcPipelines{PipelineOrchestrator: r.Orchestrator.Pipelines, lifecycle: r.lifecycleService},
+			Importer:  r.ProvisionService,
+			Positions: kcPositions{r.Orchestrator},
+			Discarder: kcDiscarder{o: r.Orchestrator, p: r.ProvisionService},
+			Engine:    engine,
+			Logger:    r.logger,
+			Registry:  r.metricsRegisterer,
+		},
+	)
+	// Before the listener serves: finish a config change that a crash left
+	// half done. A failure here is logged per connector, never fatal.
+	if err := srv.Reconcile(ctx); err != nil {
+		return err
+	}
+	// Same Host and Origin policy as the HTTP API (see serveHTTPAPI): on a
+	// loopback bind a Host that is not a loopback name can only come from DNS
+	// rebinding, and a browser origin is refused (none is allowlisted). The
+	// token is enforced by the handler, as on the main API.
+	policy := apisec.BrowserPolicy{
+		ValidateHost: isLoopbackBind(r.Config.API.KafkaConnect.Address),
+		AllowedHosts: r.Config.API.HTTP.AllowedHosts,
+		Rejections:   r.apiRejections(),
+	}
+	addr, err := r.serveHTTP(ctx, t, &http.Server{
+		Addr:              r.Config.API.KafkaConnect.Address,
+		Handler:           apisec.SecurityHeaders(kcrest.Guard(policy.CheckRequest, srv.Handler())),
+		ReadHeaderTimeout: 10 * time.Second,
+	})
+	if err != nil {
+		return err
+	}
+	r.logger.Info(ctx).Str(log.ServerAddressField, addr.String()).Msg("kafka connect REST API started")
+	return nil
 }
 
 func (r *Runtime) serveHTTP(
@@ -1596,7 +1681,7 @@ func (r *Runtime) serveHTTP(
 	if err != nil {
 		// Wrap-then-pass-the-wrapped-error, same reasoning as serveGRPC above
 		// (keeps the captured stack frame instead of discarding it).
-		wrapped := cerrors.Errorf("failed to listen on address %q: %w", r.Config.API.HTTP.Address, err)
+		wrapped := cerrors.Errorf("failed to listen on address %q: %w", srv.Addr, err)
 		// Tagged Unavailable, same reasoning as serveGRPC above.
 		return nil, conduiterr.Wrap(conduiterr.CodeUnavailable, wrapped.Error(), wrapped)
 	}
@@ -1614,10 +1699,8 @@ func (r *Runtime) serveHTTP(
 	})
 	t.Go(func() error {
 		<-t.Dying()
-		// start server shutdown with a timeout, use fresh context
-		ctx, cancel := context.WithTimeout(context.Background(), exitTimeout)
-		defer cancel()
-		return srv.Shutdown(ctx)
+		// start server shutdown with the shared deadline, use fresh context
+		return shutdownHTTPWithin(srv, &r.shutdownBudget)
 	})
 
 	return ln.Addr(), nil

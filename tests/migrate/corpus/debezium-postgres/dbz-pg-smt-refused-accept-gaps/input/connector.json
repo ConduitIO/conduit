@@ -1,0 +1,20 @@
+{
+    "name": "orders-cdc",
+    "config": {
+        "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+        "tasks.max": "1",
+        "database.hostname": "postgres.internal.example",
+        "database.port": "5432",
+        "database.user": "postgres",
+        "database.password": "PLACEHOLDER_SECRET_DB_PASSWORD",
+        "database.dbname": "orders",
+        "topic.prefix": "shop",
+        "table.include.list": "public.orders",
+        "key.converter": "org.apache.kafka.connect.json.JsonConverter",
+        "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+        "value.converter.schemas.enable": "false",
+        "transforms": "dropSsn",
+        "transforms.dropSsn.type": "org.apache.kafka.connect.transforms.ReplaceField$Value",
+        "transforms.dropSsn.exclude": "ssn"
+    }
+}

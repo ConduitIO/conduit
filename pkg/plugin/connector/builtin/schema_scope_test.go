@@ -98,7 +98,16 @@ func TestDispenser_AdaptersCarrySchemaService(t *testing.T) {
 	)
 	d.schemaService = svc
 
-	scoped := func(ctx context.Context) bool { return schemaServiceFromContext(ctx) == svc }
+	// The context carries a per-plugin cache in front of svc (see
+	// pluginSchemaCache), so "scoped" means "answers from svc".
+	scoped := func(ctx context.Context) bool {
+		got := schemaServiceFromContext(ctx)
+		if got == nil {
+			return false
+		}
+		resp, err := got.GetSchema(ctx, pconnutils.GetSchemaRequest{Subject: "s", Version: 1})
+		return err == nil && resp.Schema.Subject == "rt:s"
+	}
 
 	mockSource.EXPECT().Open(gomock.Any(), gomock.Any()).
 		DoAndReturn(func(ctx context.Context, _ pconnector.SourceOpenRequest) (pconnector.SourceOpenResponse, error) {

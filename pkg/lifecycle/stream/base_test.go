@@ -17,6 +17,7 @@ package stream
 import (
 	"context"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -645,4 +646,42 @@ func TestPubNodeBase_NoGoroutineLeakAfterError(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	is.True(runtime.NumGoroutine() <= before) // goroutines leaked
+}
+
+// TestPubNodeBase_FetcherStopsAfterDone checks a fetcher that keeps returning
+// empty batches (no message, no error) stops being called once the node has
+// torn down. Without the done check at the top of the fetch loop it never
+// reaches a hand-over, so it spins until ctx is canceled (#2976).
+func TestPubNodeBase_FetcherStopsAfterDone(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background() // never canceled: only done can stop the loop
+	logger := log.Nop()
+
+	n := &pubNodeBase{}
+	n.Pub()
+
+	var calls atomic.Int64
+	trigger, cleanup, err := n.Trigger(ctx, logger, nil, func(context.Context) ([]*Message, error) {
+		if calls.Add(1) > 1 {
+			// Empty batch forever, with a tiny pause so the loop does not
+			// starve the test on a small machine.
+			time.Sleep(time.Millisecond)
+			return nil, nil
+		}
+		return []*Message{{}}, nil
+	})
+	is.NoErr(err)
+
+	// start the fetcher and receive the first message
+	_, err = trigger()
+	is.NoErr(err)
+
+	cleanup()
+
+	// After cleanup done is closed. At most one fetch can still be in flight,
+	// so the call count must stop moving.
+	time.Sleep(50 * time.Millisecond)
+	settled := calls.Load()
+	time.Sleep(200 * time.Millisecond)
+	is.Equal(calls.Load(), settled) // fetch kept being called after done was closed
 }

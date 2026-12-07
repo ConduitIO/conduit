@@ -18,5 +18,6 @@ import "github.com/conduitio/conduit/pkg/foundation/cerrors"
 
 var (
 	ErrDuplicatedPipelineID   = cerrors.New("duplicated pipeline ID")
+	ErrNotProvisionedByAPI    = cerrors.New("pipeline was not provisioned through the API and therefore can't be deleted by the API provisioning path")
 	ErrNotProvisionedByConfig = cerrors.New("entity was not provisioned by a config file and therefore can't be mutated by the provisioning service")
 )

@@ -25,6 +25,7 @@ import (
 	"github.com/conduitio/conduit/cmd/conduit/root/doctor"
 	"github.com/conduitio/conduit/cmd/conduit/root/generate"
 	"github.com/conduitio/conduit/cmd/conduit/root/initialize"
+	"github.com/conduitio/conduit/cmd/conduit/root/kc"
 	"github.com/conduitio/conduit/cmd/conduit/root/mcp"
 	"github.com/conduitio/conduit/cmd/conduit/root/migrate"
 	"github.com/conduitio/conduit/cmd/conduit/root/open"
@@ -103,6 +104,7 @@ func (c *RootCommand) SubCommands() []ecdysis.Command {
 		&docs.DocsCommand{},
 		&generate.Command{},
 		&initialize.InitCommand{Cfg: &runCmd.Cfg},
+		&kc.KCCommand{},
 		&mcp.MCPCommand{},
 		&migrate.MigrateCommand{},
 		&open.OpenCommand{},

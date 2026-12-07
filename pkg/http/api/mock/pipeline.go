@@ -376,18 +376,23 @@ func (m *Provisioner) EXPECT() *ProvisionerMockRecorder {
 }
 
 // ApplyPlanLive mocks base method.
-func (m *Provisioner) ApplyPlanLive(ctx context.Context, desired config.Pipeline, hash string, allowRestartOnRunning bool) (provisioning.Diff, error) {
+func (m *Provisioner) ApplyPlanLive(ctx context.Context, desired config.Pipeline, hash string, allowRestartOnRunning bool, opts ...provisioning.ApplyOption) (provisioning.Diff, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "ApplyPlanLive", ctx, desired, hash, allowRestartOnRunning)
+	varargs := []any{ctx, desired, hash, allowRestartOnRunning}
+	for _, a := range opts {
+		varargs = append(varargs, a)
+	}
+	ret := m.ctrl.Call(m, "ApplyPlanLive", varargs...)
 	ret0, _ := ret[0].(provisioning.Diff)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // ApplyPlanLive indicates an expected call of ApplyPlanLive.
-func (mr *ProvisionerMockRecorder) ApplyPlanLive(ctx, desired, hash, allowRestartOnRunning any) *ProvisionerApplyPlanLiveCall {
+func (mr *ProvisionerMockRecorder) ApplyPlanLive(ctx, desired, hash, allowRestartOnRunning any, opts ...any) *ProvisionerApplyPlanLiveCall {
 	mr.mock.ctrl.T.Helper()
-	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ApplyPlanLive", reflect.TypeOf((*Provisioner)(nil).ApplyPlanLive), ctx, desired, hash, allowRestartOnRunning)
+	varargs := append([]any{ctx, desired, hash, allowRestartOnRunning}, opts...)
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ApplyPlanLive", reflect.TypeOf((*Provisioner)(nil).ApplyPlanLive), varargs...)
 	return &ProvisionerApplyPlanLiveCall{Call: call}
 }
 
@@ -403,13 +408,13 @@ func (c *ProvisionerApplyPlanLiveCall) Return(arg0 provisioning.Diff, arg1 error
 }
 
 // Do rewrite *gomock.Call.Do
-func (c *ProvisionerApplyPlanLiveCall) Do(f func(context.Context, config.Pipeline, string, bool) (provisioning.Diff, error)) *ProvisionerApplyPlanLiveCall {
+func (c *ProvisionerApplyPlanLiveCall) Do(f func(context.Context, config.Pipeline, string, bool, ...provisioning.ApplyOption) (provisioning.Diff, error)) *ProvisionerApplyPlanLiveCall {
 	c.Call = c.Call.Do(f)
 	return c
 }
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
-func (c *ProvisionerApplyPlanLiveCall) DoAndReturn(f func(context.Context, config.Pipeline, string, bool) (provisioning.Diff, error)) *ProvisionerApplyPlanLiveCall {
+func (c *ProvisionerApplyPlanLiveCall) DoAndReturn(f func(context.Context, config.Pipeline, string, bool, ...provisioning.ApplyOption) (provisioning.Diff, error)) *ProvisionerApplyPlanLiveCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }

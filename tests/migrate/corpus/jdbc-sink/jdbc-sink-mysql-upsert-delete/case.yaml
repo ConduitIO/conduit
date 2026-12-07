@@ -1,0 +1,24 @@
+schemaVersion: 1
+id: jdbc-sink-mysql-upsert-delete
+family: jdbc-sink
+description: >-
+  MySQL destination: upsert on the record key with deletes enabled, TLS switched off in the URL, credentials in connection.user and connection.password. Both outcomes that need a named acceptance are present.
+provenance:
+  source: synthetic
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {kafka-connect-jdbc: "10.9.9", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  notes: [kc.delivery_semantics_differ, kc.converter_unknown]
+  entries:
+    - {key: pk.mode, status: approximated}
+    - {key: batch.size, status: approximated, blocking: false}
+covers:
+  - class: io.confluent.connect.jdbc.JdbcSinkConnector
+    keys: [batch.size, table.name.format, insert.mode, delete.enabled]
+emits:
+  - {plugin: builtin:kafka, role: source}
+  - {plugin: mysql, role: destination}
+run: {tier: offline}

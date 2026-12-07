@@ -305,6 +305,9 @@ func (a updatePipelineAction) update(ctx context.Context, cfg config.Pipeline) e
 	if err != nil {
 		return cerrors.Errorf("failed to update pipeline: %w", err)
 	}
+	// What the ID lists below read, detached from the live instance the
+	// removes and adds that follow replace (#3666).
+	p = p.Snapshot()
 	_, err = a.pipelineService.UpdateDLQ(ctx, cfg.ID, pipeline.DLQ{
 		Plugin:              cfg.DLQ.Plugin,
 		Settings:            cfg.DLQ.Settings,

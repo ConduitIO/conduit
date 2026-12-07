@@ -173,3 +173,25 @@ var CodeArchV2DestinationBatchingNotLiteral = conduiterr.Register("pipeline.arch
 // without bound as well. Set sdk.batch.delay on the destination (for example
 // 1s) to bound it. See docs/operations/archv2-destination-batching.md.
 var CodeArchV2DestinationBatchUnboundedWait = conduiterr.Register("pipeline.archv2_destination_batch_unbounded_wait", codes.FailedPrecondition)
+
+// CodeShutdownForced is returned by Service.Shutdown when the process-exit stop
+// had to escalate: the pipelines did not drain gracefully in the first
+// five-sixths of the shutdown budget, so they were stopped forcefully, or
+// some had still not stopped when the budget ended. The runtime turns it into
+// the process exit status (exit code 1, Runtime) so a supervisor can tell a
+// forced stop from a clean drain, which exits 0 (#3492; the bound itself is
+// #2990).
+//
+// A forced stop never acks (invariants 1 and 3): the records the destination
+// had not acknowledged stay unacknowledged upstream and are delivered again on
+// the next start, as after a kill -9. The pipelines are not corrupted; the
+// exit code says the drain was cut short, not that anything was lost. The
+// usual cause is a destination that withholds acks (it buffers until a flush
+// the engine cannot request, or its write is stuck on the network), or a drain
+// that simply takes longer than the budget (the 30 s exit timeout, 25 s for
+// the drain).
+//
+// Suggestion: find the destination that was still writing when the budget
+// began (the log line "waiting for pipelines to stop running" repeats until
+// the stop) and unblock it, or lower the work in flight so the drain fits.
+var CodeShutdownForced = conduiterr.Register("lifecycle_v2.shutdown_forced", codes.Aborted)
