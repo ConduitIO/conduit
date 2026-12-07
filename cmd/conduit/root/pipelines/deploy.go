@@ -61,10 +61,11 @@ type DeployArgs struct {
 type DeployFlags struct {
 	conduit.Config
 
-	Apply   bool `long:"apply" usage:"compute the plan and apply it in one call (prompts for confirmation unless --yes)"`
-	Yes     bool `long:"yes" short:"y" usage:"with --apply, skip the confirmation prompt"`
-	Quiet   bool `long:"quiet" short:"q" usage:"suppress the per-change lines; print only the summary"`
-	NoColor bool `long:"no-color" usage:"disable colored/glyph output even on a color-capable terminal"`
+	Apply              bool `long:"apply" usage:"compute the plan and apply it in one call (prompts for confirmation unless --yes)"`
+	Yes                bool `long:"yes" short:"y" usage:"with --apply, skip the confirmation prompt"`
+	Quiet              bool `long:"quiet" short:"q" usage:"suppress the per-change lines; print only the summary"`
+	NoColor            bool `long:"no-color" usage:"disable colored/glyph output even on a color-capable terminal"`
+	AllowPositionReset bool `long:"allow-position-reset" usage:"allow the apply to DELETE the stored source position of a source connector that the plan removes, renames or recreates; the replacement starts with no position (duplicates, or skipped records for a source that starts at the end). Refused without it"`
 }
 
 // DeployCommand implements `conduit pipelines deploy <file>`: parse+enrich+
@@ -156,10 +157,26 @@ func (c *DeployCommand) ExecuteWithResult(ctx context.Context) (cecdysis.Outcome
 		return cecdysis.Outcome{}, err
 	}
 
+	var applyOpts []provisioning.ApplyOption
+	if c.flags.AllowPositionReset {
+		applyOpts = append(applyOpts, provisioning.WithPositionReset())
+	}
+
 	applied := false
 	if c.flags.Apply && !diff.Empty() {
+		// Refuse before the prompt: an operator is not asked to confirm a plan
+		// that ApplyPlan will refuse. The plan, with the position-drop lines,
+		// is what the refusal points at.
+		if err := diff.CheckPositionReset(applyOpts...); err != nil {
+			return cecdysis.Outcome{}, err
+		}
 		if !c.flags.Yes {
-			ok, cerr := confirm(ctx, fmt.Sprintf("Apply %d change(s) to pipeline %q? [y/N] ", len(diff.Changes), diff.PipelineID))
+			prompt := fmt.Sprintf("Apply %d change(s) to pipeline %q? [y/N] ", len(diff.Changes), diff.PipelineID)
+			if drops := deploy.Summarize(diff).DropsPosition; len(drops) > 0 {
+				prompt = fmt.Sprintf("This DELETES the stored source position of %s. Apply %d change(s) to pipeline %q? [y/N] ",
+					strings.Join(drops, ", "), len(diff.Changes), diff.PipelineID)
+			}
+			ok, cerr := confirm(ctx, prompt)
 			if cerr != nil {
 				return cecdysis.Outcome{}, cerr
 			}
@@ -167,7 +184,7 @@ func (c *DeployCommand) ExecuteWithResult(ctx context.Context) (cecdysis.Outcome
 				return cecdysis.Outcome{}, cerrors.Errorf("apply declined")
 			}
 		}
-		diff, err = svc.ApplyPlan(ctx, desired, diff.Hash)
+		diff, err = svc.ApplyPlan(ctx, desired, diff.Hash, applyOpts...)
 		if err != nil {
 			return cecdysis.Outcome{}, err
 		}
@@ -255,6 +272,8 @@ func storeConfigDefaults(flags ecdysis.Flags) conduit.Config {
 	flags.SetDefault("pipelines.error-recovery.backoff-factor", cfg.Pipelines.ErrorRecovery.BackoffFactor)
 	flags.SetDefault("pipelines.error-recovery.max-retries", cfg.Pipelines.ErrorRecovery.MaxRetries)
 	flags.SetDefault("pipelines.error-recovery.max-retries-window", cfg.Pipelines.ErrorRecovery.MaxRetriesWindow)
+	flags.SetDefault("shutdown.timeout", cfg.Shutdown.Timeout)
+	flags.SetDefault("pipelines.error-recovery.max-same-record-retries", cfg.Pipelines.ErrorRecovery.MaxSameRecordRetries)
 	flags.SetDefault("schema-registry.type", cfg.SchemaRegistry.Type)
 	flags.SetDefault("schema-registry.confluent.connection-string", cfg.SchemaRegistry.Confluent.ConnectionString)
 	flags.SetDefault("preview.pipeline-arch-v2", cfg.Preview.PipelineArchV2)

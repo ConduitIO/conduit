@@ -4,7 +4,8 @@
 
 Under the DLQ default (window 1, threshold 0) a nack is refused with a plain error, and both engines treat that as
 recoverable: the pipeline goes `Recovering` and reads the same record again (#2997). This change makes a nack carrying a
-code on one closed list fatal, so the pipeline degrades once. The list is `processor.panic` only. It lives in one place,
+code on one closed list fatal, so the pipeline degrades once. The list was `processor.panic` only; #3487 adds
+`processor.timeout`. It lives in one place,
 `pkg/lifecycle/enginefatal`, and is applied where each engine's DLQ refuses a nack (`stream.DLQHandlerNode.Nack`,
 `funnel.DLQ.Nack`). Tier 1 (record flow, DLQ, invariants 1 and 3). This is the "A2" item of
 `20261202-poison-record-recovery-bound.md`, shipped before the counter as the maintainer decided on #3481.

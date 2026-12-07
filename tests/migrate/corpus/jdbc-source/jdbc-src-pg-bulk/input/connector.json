@@ -1,0 +1,12 @@
+{
+    "name": "jdbc_source_postgres_01",
+    "config": {
+        "connector.class": "io.confluent.connect.jdbc.JdbcSourceConnector",
+        "connection.url": "jdbc:postgresql://postgres.internal.example:5432/postgres",
+        "connection.user": "connect_user",
+        "connection.password": "PLACEHOLDER_SECRET_DB_PASSWORD",
+        "topic.prefix": "postgres-01-",
+        "mode": "bulk",
+        "poll.interval.ms": "3600000"
+    }
+}

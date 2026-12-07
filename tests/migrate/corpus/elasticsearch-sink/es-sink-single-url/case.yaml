@@ -1,0 +1,27 @@
+schemaVersion: 1
+id: es-sink-single-url
+family: elasticsearch-sink
+description: >-
+  Elasticsearch sink with one http URL, write.method=upsert, a string key and schema.ignore=true: the clean path. What still blocks is the destination's version (no Kafka Connect counterpart) and the converters the shared rules do not translate yet.
+provenance:
+  source: synthetic
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {kafka-connect-elasticsearch: "16.0.0", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  notes: [kc.setting_required]
+  entries:
+    - {key: connection.url, status: translated, blocking: false}
+    - {key: batch.size, status: approximated, blocking: false}
+    - {key: linger.ms, status: approximated, blocking: false}
+    - {key: write.method, status: translated}
+    - {key: schema.ignore, status: translated}
+covers:
+  - class: io.confluent.connect.elasticsearch.ElasticsearchSinkConnector
+    keys: [connection.url, write.method, key.ignore, schema.ignore, batch.size, linger.ms]
+emits:
+  - {plugin: builtin:kafka, role: source}
+  - {plugin: elasticsearch, role: destination}
+run: {tier: offline}

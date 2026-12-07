@@ -355,7 +355,7 @@ and two green nightlies on the release branch.
 - [x] Reliability follow-ups, done: `Source.Read` honouring its context (#2949, #2980) and bounded
       status writes on badger (#2964). The rest moved to v0.23
 
-### v0.22 — Correct data on the default path
+### v0.22 — Correct data on the default path (released 2026-11-25)
 
 v0.22 ships on the monthly train with what is ready instead of waiting for the whole Kafka Connect
 part 2 list (decided 2026-11-08; scope set 2026-11-10). It carries the data-integrity and
@@ -363,13 +363,11 @@ Avro-correctness work that the Debezium-shaped output and a migrated pipeline bo
 rest of part 2 moved to v0.23 and is marked _moved from v0.22_ there. Performance work is arch-v2
 only.
 
-Status (2026-11-25 UTC): the scope above is complete on `main` and the release line is open.
-`release/v0.22.x` was cut from `main` at `da0fd2d4`, once `GO-2026-6278` was cleared on `main`
-(#3374, which is what turned `govulncheck` red there on 2026-11-24) and the v0.22 upgrade notes
-landed (#3380). The 2026-11-21 freeze and 2026-11-23 cut passed without the branch being cut, so
-the original 2026-11-25 tag date is gone; the dates are dropped rather than reset, because what is
-left is a sequence and not a schedule. The tag follows two consecutive green release-branch
-nightlies. Items that were not finished have already moved to v0.23 and are marked there.
+Status: v0.22.0 shipped on 2026-11-25. The line has two patch releases: v0.22.1 (2026-12-05), which makes
+the state store commit durably before Conduit acknowledges a record upstream (#3485), and v0.22.2
+(2026-12-06), which stops `deploy` deleting its pipelines on restart and fixes the connector update and
+unchanged-file deploy paths (#3604 to #3606). Items that were not finished moved to v0.23 and are marked
+there.
 
 - [x] _Moved from v0.21._ Adaptive source batching by default; design #3293, implemented in #3309
       (merged 2026-11-03, ships in v0.22). No throughput claim without a committed benchi run
@@ -404,20 +402,33 @@ nightlies. Items that were not finished have already moved to v0.23 and are mark
 
 ### v0.23 — Drop-in
 
-Moved from v0.22 (not in v0.22.0). The v0.23 scope is re-planned once v0.22 ships: an item that
-will not make v0.23 moves on to v0.24 in the same way.
+Moved from v0.22 (not in v0.22.0). v0.22 has shipped, so this is the v0.23 scope: an item that
+will not make v0.23 moves on to v0.24 in the same way. The release notes are collected in
+`docs/releases/v0.23.0.md`.
 
 - [ ] _Moved from v0.22._ `conduit migrate kafka-connect` rules for Debezium MySQL, JDBC source and
       sink, and Elasticsearch and OpenSearch sink. Until they land the command reports these
       classes as unsupported and blocking. Debezium MySQL has landed: every key is classified, and a
       migration carries the blocking `kc.output_shape_differs` note until the MySQL Debezium output
-      mode ships. JDBC source and sink and Elasticsearch and OpenSearch sink remain
-- [ ] _Moved from v0.22._ **Kafka→Kafka through `migrate`**: preserve partition, headers and
-      timestamp, and confirm the Redpanda profile. Per-partition ordering depends on the partition
-      being kept
-- [ ] _Moved from v0.22._ `conduit kc lint` — lint Kafka Connect configs, including KIP-1188
+      mode ships. JDBC source has landed for PostgreSQL and MySQL URLs (any other database is
+      refused): every key is classified, and a migration carries the blocking
+      `kc.output_shape_differs` note. The JDBC sink has landed (PostgreSQL and MySQL destinations):
+      every key is classified, and four outcomes that would silently change stored rows
+      (`delete.enabled` absent, false or true, `pk.mode` none or absent, and
+      `insert.mode=upsert`, which carries the fail-closed interim for
+      `conduit-connector-postgres#386`) are blocking notes that `--accept-gaps` alone does not
+      accept; each needs `--accept-gap-code`. The Elasticsearch sink has landed (the Confluent class;
+      the OpenSearch class stays unsupported): every key is classified, and two outcomes that would
+      silently change stored documents (`write.method` insert or absent, and document ids that
+      differ) are blocking notes that `--accept-gaps` alone does not accept; each needs
+      `--accept-gap-code`. OpenSearch sink remains
+- [x] _Moved from v0.22._ **Kafka→Kafka through `migrate`**: preserve partition, headers and
+      timestamp (#3593). Per-partition ordering depends on the partition being kept. The Redpanda
+      profile is covered only by the Kafka connector's own CI (Redpanda v25.1.5), not by `migrate`
+      tests
+- [x] _Moved from v0.22._ `conduit kc lint` — lint Kafka Connect configs, including KIP-1188
       override risks
-- [ ] _Moved from v0.22._ `conduit kc diff` — diff connector-config versions and check schema
+- [x] _Moved from v0.22._ `conduit kc diff` — diff connector-config versions and check schema
       compatibility against the registry. Both `kc` commands are useful without switching runtimes
 - [ ] _Moved from v0.22._ **Debezium offset import for Postgres**, so a migrated Postgres pipeline
       resumes without a re-snapshot: the CLI surface and the fresh-slot strategy (design in
@@ -427,7 +438,7 @@ will not make v0.23 moves on to v0.24 in the same way.
       (#2990), and stall reasons in `inspect`
 - [ ] _Moved from v0.22._ Connector observability beyond the v0.21 counters: source lag, CDC slot
       lag, and runbooks
-- [ ] _Moved from v0.22._ Reliability follow-ups: standalone WASM processor timeout and CPU-loop
+- [x] _Moved from v0.22._ Reliability follow-ups: standalone WASM processor timeout and CPU-loop
       containment (#2998, #3001) and serialized config writes (#2992)
 - [ ] _Moved from v0.22._ Consolidate embeddings on `ai.embed`: deprecate the built-in OpenAI and
       Cohere embedding processors (#2957; warned in v0.24, removed in v0.25), and fold
@@ -440,7 +451,7 @@ will not make v0.23 moves on to v0.24 in the same way.
 - [ ] _Moved from v0.22._ Go 1.26 toolchain across the connector fleet, and the archived Avro
       library removed from every connector
       ([design](docs/design-documents/20260823-avro-codec-archived-decoder-advisories.md))
-- [ ] _Moved from v0.22._ A connector scaffold (`conduit connector new`) that passes acceptance v2
+- [x] _Moved from v0.22._ A connector scaffold (`conduit connector new`) that passes acceptance v2
 - [ ] _Moved from v0.22._ One merged Python distribution with `conduit.connector` and
       `conduit.client` namespaces, published to PyPI as a pre-release early in the cycle. The
       v0.21 `--lang python` scaffold depends on it, so scaffolded Python projects do not install
@@ -455,12 +466,16 @@ will not make v0.23 moves on to v0.24 in the same way.
       `debezium.encode` (#3183) as a built-in and let the Postgres and Kafka connectors carry its
       output, verified with the diff harness against real Debezium goldens (#3075). The v0.22
       groundwork is in; the MySQL mode below builds on this one
-- [ ] _Moved from v0.22._ **`migrate` translators for the SMT pack (B4/B5)**: the `migrate`
-      translators for the SMTs the oracle proves exact — Filter with predicates, RegexRouter,
-      ReplaceField exclude/rename, ExtractField, HoistField, InsertField static/topic, ValueToKey,
-      Flatten and ExtractNewRecordState. `pkg/kcmigrate/smt` has the framework and the oracle;
-      `Registry.Transforms` is still empty, so every SMT falls through to the placeholder outcome.
-      Each translator ships only if it passes the oracle
+- [x] _Moved from v0.22._ **`migrate` translators for the SMT pack (B4/B5)** (#3575): `Filter` with the
+      `TopicNameMatches` and `HasHeaderKey` predicates, `RegexRouter`, `ReplaceField` (`exclude` and
+      `renames`), `ExtractNewRecordState`, `ExtractField$Value`, `InsertField$Value`, `ValueToKey` and
+      `HoistField$Value`. Each is diffed against a Kafka Connect oracle run and translated only on the
+      classes whose behavior is verified (the Debezium Postgres source, the Kafka sink and the Kafka mirror
+      source). A chain `migrate` cannot reproduce exactly is blocking (`kc.smt_unsupported`,
+      `kc.smt_class_unverified`, `kc.smt_debezium_output`, `kc.smt_converter_default`) and each entry needs
+      its own `--accept-gap-code`. `Flatten` and `RecordIsTombstone` stay refused. A record a migrated
+      chain fails (`smt.record_rejected` and the other engine-fatal codes) halts the pipeline under the
+      default DLQ instead of replaying in `Recovering`
 - [ ] _Moved from v0.22._ **Rest of the Kafka Connect SMT pack**: Cast, TimestampConverter,
       TimezoneConverter, ExtractChangedRecordState, EventRouter, PartitionRouting,
       DropHeaders/InsertHeader/HeaderFrom, ReplaceField include, and the schema-carrying sides
@@ -496,7 +511,7 @@ will not make v0.23 moves on to v0.24 in the same way.
       including a sign-off on `docs/design-documents/20261009-staged-batch-engine.md`, which still
       asks for one. The #2978 staged batch engine and #3184 ProcessBatch are the performance
       substrate and land here.
-- [ ] _Moved from v0.22._ **Protocol v2 deprecation:** warn on protocol v2 negotiation, announced in
+- [x] _Moved from v0.22._ **Protocol v2 deprecation:** warn on protocol v2 negotiation, announced in
       the v0.21 notes; protocol v2 is removed no earlier than v0.24
 - [ ] _Moved from v0.22._ NATS JetStream source and destination (certified from labs
       `nats-jetstream`)
@@ -513,9 +528,11 @@ will not make v0.23 moves on to v0.24 in the same way.
 - [ ] _Moved from v0.22._ **Catalog:** GCS and Azure Blob with Parquet, as object-storage family
       members alongside S3
 
-- [ ] Kafka Connect REST API compatibility: `/connectors` create, config, status, pause, resume,
-      restart — so Strimzi `KafkaConnector` resources, Kafka Connect Terraform providers and Kafka
-      UI keep working
+- [x] Kafka Connect REST API compatibility: `/connectors` create, config, status, pause, resume,
+      restart (#3558, #3567), so the Kafka Connect Terraform provider and Kafka UI can use Conduit.
+      Strimzi `KafkaConnector` resources are not supported yet. The default `delete-mode` is `refuse`:
+      Terraform and Strimzi cannot send the header that deletes a connector that has run, so use
+      `soft` for them (`docs/operations/kafka-connect-rest-api.md`)
 - [ ] Design doc: active/passive HA on Kubernetes, approved so the v0.24 build starts from it.
       Clustering stays in the scheduling layer, not the engine
 - [ ] Design doc: Kafka Connect connector JAR host, approved so the v0.24 build starts from it.

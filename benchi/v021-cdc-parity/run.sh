@@ -21,7 +21,7 @@
 #                 discarded first.
 #   ARM ...       subset of arms to run (default all twelve: every Conduit arm has an -aa twin).
 #                 conduit conduit-aa connect conduit-pg connect-pg conduit-s3 connect-s3
-#                 conduit-pg-aa conduit-s3-aa conduit-kafka-aa conduit-kafka connect-kafka
+#                 conduit-pg-aa conduit-s3-aa conduit-kafka-aa conduit-kafka connect-kafka connect-kafka-aa (the Connect A/A twin)
 #                 conduit-50t conduit-50t-aa connect-50t conduit-kafka-50t conduit-kafka-50t-aa
 #                 connect-kafka-50t (the multi-table arms: named explicitly, TABLES=50
 #                 required; see README.md, "Multi-table arms")
@@ -385,7 +385,7 @@ run() { # tool label
     conduit-pg|conduit-s3|conduit-pg-aa|conduit-s3-aa) loader_slots=$(slot_list conduit_slot) ;;
     connect-pg)                loader_slots=$(slot_list debezium_pg_slot) ;;
     connect-s3)                loader_slots=$(slot_list debezium_slot) ;;
-    connect-kafka)             loader_slots=$(slot_list debezium_kafka_slot) ;;
+    connect-kafka|connect-kafka-aa) loader_slots=$(slot_list debezium_kafka_slot) ;;
     conduit-kafka|conduit-kafka-aa) loader_slots=$(slot_list conduit_kafka_slot) ;;
     # Multi-table arms: one source, so one slot whatever TABLES is. The file
     # arms (conduit-50t, connect-50t) wait for no slot, like conduit/connect.

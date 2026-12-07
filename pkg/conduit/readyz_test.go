@@ -88,3 +88,36 @@ func TestRuntime_readiness_Ready(t *testing.T) {
 	is.Equal(resp.Pipelines.Detail[0].ID, "p-degraded")
 	is.Equal(resp.Pipelines.Detail[0].Error, "source connector error")
 }
+
+// TestRuntime_readiness_NoRaceWithStatusWrites is the regression test for
+// #3666 on /readyz: the lifecycle's UpdateStatus replaces a pipeline's Error
+// while the handler reads it for the degraded list. Run with -race; the
+// detector reports the two unordered accesses to Instance.Error.
+func TestRuntime_readiness_NoRaceWithStatusWrites(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	db := &inmemory.DB{}
+	ps := pipeline.NewService(log.Nop(), db)
+	_, err := ps.Create(ctx, "p", pipeline.Config{Name: "p"}, pipeline.ProvisionTypeAPI)
+	is.NoErr(err)
+	is.NoErr(ps.UpdateStatus(ctx, "p", pipeline.StatusDegraded, "first"))
+
+	ready := make(chan struct{})
+	close(ready)
+	r := &Runtime{Ready: ready, DB: db, pipelineService: ps}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 300; i++ {
+			if err := ps.UpdateStatus(ctx, "p", pipeline.StatusDegraded, "failed"); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	}()
+	for i := 0; i < 300; i++ {
+		_, _ = r.readiness(ctx)
+	}
+	<-done
+}

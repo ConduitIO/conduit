@@ -267,3 +267,47 @@ func TestLoadRuleSet_RejectsUnknownClassAndScope(t *testing.T) {
 		})
 	}
 }
+
+const offsetArgs = "input/connector.json, --dry-run, --import-offset, --offsets-from, file, --offsets-file, input/offsets.json]"
+
+var offsetInputs = map[string]string{
+	"connector.json": `{"connector.class":"io.confluent.connect.jdbc.JdbcSinkConnector","auto.create":"true"}`,
+	"offsets.json":   `{"offsets":[]}`,
+}
+
+// The offsets file of --import-offset is read by the command, not translated:
+// it is not an input of the completeness check, and it must exist and be used.
+func TestLoadCorpus_OffsetImportArgs(t *testing.T) {
+	is := is.New(t)
+	with := func(args string) string {
+		return strings.Replace(goodManifest, "input/connector.json]", args, 1)
+	}
+	cases, problems := LoadCorpus(writeCase(t, with(offsetArgs), offsetInputs))
+	is.Equal(len(problems), 0)
+	is.Equal(cases[0].Inputs(), []string{"input/connector.json"})
+	is.Equal(cases[0].OffsetsFile(), "input/offsets.json")
+	is.True(cases[0].ImportsOffset() && cases[0].DryRun())
+
+	for name, tt := range map[string]struct {
+		args   string
+		inputs map[string]string
+		want   string
+	}{
+		"no dry run":                  {strings.Replace(offsetArgs, " --dry-run,", "", 1), offsetInputs, "needs --dry-run"},
+		"no offsets file":             {"input/connector.json, --dry-run, --import-offset]", oneInput, "--offsets-file"},
+		"offsets file without import": {"input/connector.json, --offsets-file, input/offsets.json]", offsetInputs, "only read with --import-offset"},
+		"offsets file missing":        {offsetArgs, oneInput, "does not exist"},
+		"offsets file unused":         {"input/connector.json, --dry-run]", offsetInputs, "not named"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, problems := LoadCorpus(writeCase(t, with(tt.args), tt.inputs))
+			var all []string
+			for _, p := range problems {
+				all = append(all, p.Error())
+			}
+			if !strings.Contains(strings.Join(all, "\n"), tt.want) {
+				t.Fatalf("want a problem mentioning %q, got %q", tt.want, all)
+			}
+		})
+	}
+}

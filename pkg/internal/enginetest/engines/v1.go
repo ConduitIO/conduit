@@ -63,6 +63,7 @@ func (V1) Start(ctx context.Context, t Topology) (Run, error) {
 	for _, src := range t.Sources {
 		sn := &stream.SourceNode{Name: src.ID(), Source: src, PipelineTimer: noop.Timer{}}
 		an := &stream.SourceAckerNode{Name: src.ID() + "-acker", Source: src, DLQHandlerNode: dlq}
+		enableProgress(an)
 		an.Sub(sn.Pub())
 		fanin.Sub(an.Pub())
 		sourceNodes = append(sourceNodes, sn)

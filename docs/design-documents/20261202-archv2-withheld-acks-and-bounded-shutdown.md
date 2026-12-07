@@ -164,6 +164,75 @@ A, with the coded stall error from C as its fail-closed edge, as a separate desi
 destinations that matter are ones we control the SDK of, and then in addition to A, not instead of it. Decision
 needed: A or B, and whether W reuses the existing in-flight bound or gets a configuration key.
 
+## Decision 2 as implemented: option A, with the in-flight bound and a stall error
+
+DeVaris chose option A, the existing in-flight limit as the bound, no new configuration key, and a coded stall error.
+Implemented in `pkg/lifecycle-poc/funnel/destination_ahead.go`.
+
+**Mechanism.** The pipelined destination task's flusher goroutine is now the writer: it sends each flush with
+`Destination.Write` and does not wait for acks. A second goroutine, the acker, calls `Destination.Ack`, maps the acks
+first-in first-out onto the records written (a response can span flushes), marks per-record nacks, and completes flushes
+in order: when every record of the oldest flush has its ack, it releases that flush's source acks and nacks
+(`ackPending`, unchanged) and its drain barriers, then frees the flush's slot in `outstanding`. The flusher is still the
+only caller of `Write` and the acker the only caller of `Ack`; the acker is the only goroutine that issues source acks,
+as the flusher was, so source order is unchanged (invariant 4). The acker only starts a receive for records whose `Write`
+returned.
+
+A task with no batching of its own (`sdk.batch.size` <= 1, no delay: the file, Kafka, log and Postgres destinations by
+default, and any connector the engine does not batch) now also uses the flusher when the pipeline has a single
+destination, with one flush per source batch (`flushEach`, set by `SetPipelined`). Without this the unbatched
+synchronous `Do` still holds the worker until every ack arrives, and the case in #2990 (one record per read) is not
+fixed. A fan-out keeps the synchronous task, as before.
+
+**Coalescing.** A flush per source batch costs two goroutine hand-offs per record when the source reads one record at a
+time and the destination is instant (0.53x on the zero-latency one-record shape of `make bench-engine-ab`). While the
+writer is busy, source batches now pile up in the task's pending buffer and the writer takes them as one flush when it
+finishes (`nextCoalesced`), up to `effectiveBatchSize` records, which is also the read-ahead's memory bound. The trigger
+is writer idleness, never an ack, so a destination that withholds acks still receives every record. Because a flush can
+now hold many source batches, the acker releases a flush's source batches as their own records are acked, in order,
+instead of only when the whole flush is acked.
+
+**The synchronous path.** A fan-out destination and the dead-letter queue still write a chunk and wait for its acks. They
+now fail with the same `pipeline.destination_withheld_acks` when that wait sees no ack for the stall timeout (`ackOrStall`),
+so no destination shape stalls without an error. A fan-out destination that holds acks for longer than a minute by design
+(an `sdk.batch.delay` above one minute) is failed by it; that is the cost of not writing ahead there.
+
+**Bound.** At most `(maxInFlightFlushes + 2) x effectiveBatchSize` records (12,000 for an unbatched destination, 4 x
+`sdk.batch.size` otherwise) may be written and not yet acked. The writer waits for credit before each `Write`; a chunk
+always fits when nothing is outstanding. This is the in-flight limit the funnel already accepted for read-ahead. Memory
+is the unacked source batches, which the engine held before as well, plus the flush channel.
+
+**Stall.** When the writer waits for credit and no ack arrives for `destinationStallTimeout` (one minute, an engine
+constant; `SetStallTimeout` exists for tests) the task fails closed with `pipeline.destination_withheld_acks`, naming the
+destination, the outstanding count and the bound, with a suggestion to lower the connector's own batch settings. The
+clock restarts on every ack. A destination that acknowledges anything inside the minute is slow, not stalled, and is
+left alone. Any other failure (a write error, an ack error, a wrong position, an empty-ack flood, a source ack that is
+refused) fails the task the same way.
+
+**Failure modes.**
+
+| situation | outcome |
+| --- | --- |
+| destination holds N records, N at most the bound | the engine writes N, the destination acks, progress |
+| destination holds more than the bound | stall error after one minute; nothing acked for the held records; they replay |
+| destination never acks | same, with the bound's worth of records written |
+| destination slow, but acks within a minute | no error; the writer waits for credit |
+| write fails with records outstanding | the task fails closed; every flush not complete is dropped and replays; flushes already complete were acked legitimately |
+| ack for the wrong position, or more acks than records written | `failed to validate acks`; fails closed |
+| SIGKILL with records written and unacked | they replay; the source position never passed the last acked record (invariants 1 and 3; `tests/chaos`) |
+| SIGTERM | `Worker.Stop` drains through a barrier completed by the acker, behind every earlier flush; the exit is bounded by `Service.Shutdown` as in Decision 1 |
+| an oversize record (over `connectors.max-receive-record-size`) | nacked when written, as before; it is never sent |
+
+**Nack ordering.** An oversize record is nacked at write time, ahead of acks still in flight for earlier records of the
+same flush. The nacks are marks on the source batch by index; the source acks and nacks still go out only when the whole
+flush has its acks, in order, so which order the marks were made in does not change what the DLQ or the source sees.
+
+**What it does not cover.** A fan-out destination does not write ahead; it fails with the coded error after a minute
+without an ack instead (runbook: `docs/operations/archv2-destination-withheld-acks.md`).
+`TestInvariant7_GracefulStopWithWithheldAcksIsBounded` is still skipped (Decision 1's follow-up).
+
+**Upgrade / rollback.** No persisted format, config key or protocol field. A new error code. Rollback is a revert.
+
 ## Failure modes for the whole change
 
 | question | answer |

@@ -1,0 +1,16 @@
+{
+    "name": "es-key-ignore-avro",
+    "config": {
+        "connector.class": "io.confluent.connect.elasticsearch.ElasticsearchSinkConnector",
+        "tasks.max": "1",
+        "topics": "orders",
+        "key.converter": "io.confluent.connect.avro.AvroConverter",
+        "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+        "value.converter.schemas.enable": "false",
+        "connection.url": "http://es.internal.example:9200",
+        "write.method": "upsert",
+        "schema.ignore": "true",
+        "key.ignore": "false",
+        "key.converter.schema.registry.url": "http://registry.internal.example:8081"
+    }
+}

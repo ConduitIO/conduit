@@ -132,9 +132,13 @@ func (*Store) trimKeyPrefix(key string) string {
 func (*Store) encode(instance *Instance) ([]byte, error) {
 	var b bytes.Buffer
 	enc := json.NewEncoder(&b)
+	// Encode a detached copy: the live instance's fields may be replaced by a
+	// writer while the encoder walks them (#3666). No lock is held while the
+	// caller writes the bytes.
+	snap := instance.Snapshot()
 	encInst := encodableInstance{
-		Instance: instance,
-		Status:   instance.GetStatus(),
+		Instance: snap,
+		Status:   snap.GetStatus(),
 	}
 	err := enc.Encode(encInst)
 	if err != nil {

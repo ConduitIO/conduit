@@ -22,6 +22,11 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/lifecycle/stream/mock"
+	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl"
+	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/debezium"
+	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/debezium/dbzcodes"
+	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/field"
+	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/flatten"
 	"github.com/conduitio/conduit/pkg/processor/panicguard"
 	"github.com/conduitio/conduit/pkg/schemaregistry"
 	"github.com/matryer/is"
@@ -29,19 +34,38 @@ import (
 	"google.golang.org/grpc/codes"
 )
 
+// unavailable is registered once per process: conduiterr.Register panics on a
+// second registration, which -count>1 would otherwise trigger (#3497).
+var unavailable = conduiterr.Register("test.stream.registry_unavailable_like", codes.Unavailable)
+
 // Under the default DLQ (window 1, threshold 0) a nack carrying a code on the
 // closed list is fatal on the classic engine (#2997), including when it reaches
 // the DLQ through the destination path. A transient code, an uncoded error and
 // schema.avro.limit_exceeded (text-derived, not on the list) keep the plain error. Nothing
 // is written to the DLQ handler in any case: the message is not acked.
 func TestDLQHandlerNode_Nack_EngineFatalCodes(t *testing.T) {
-	unavailable := conduiterr.Register("test.stream.registry_unavailable_like", codes.Unavailable)
 	tests := []struct {
 		name      string
 		reason    error
 		wantFatal bool
 	}{
 		{"processor.panic", conduiterr.New(panicguard.CodeProcessorPanic, "panicked"), true},
+		{"processor.timeout", conduiterr.New(panicguard.CodeProcessorTimeout, "guest timed out"), true},
+		// A4 of the SMT pack design: the deterministic SMT chain failures.
+		{"flatten.key_collision", conduiterr.New(flatten.CodeKeyCollision, "collision"), true},
+		{"flatten.not_structured", conduiterr.New(flatten.CodeNotStructured, "raw"), true},
+		{"field.set.from_missing", conduiterr.New(field.CodeSetFromMissing, "missing"), true},
+		{"field.set.side_not_structured", conduiterr.New(field.CodeSetSideNotStructured, "raw"), true},
+		{"smt.record_rejected", conduiterr.New(impl.CodeSMTRecordRejected, "rejected"), true},
+		// listed neighbours of the same processors stay non-fatal
+		{"field.set.type_conversion stays non-fatal", conduiterr.New(field.CodeSetTypeConversion, "convert"), false},
+		// debezium.encode's deterministic record errors are fatal under the
+		// halting DLQ the pipeline-start hook requires for the encoder; its
+		// registry and operator-fixable codes are not.
+		{"debezium.record_schema_mismatch", conduiterr.New(dbzcodes.RecordSchemaMismatch, "bad record"), true},
+		{"debezium.operation_unsupported", conduiterr.New(dbzcodes.OperationUnsupported, "truncate"), true},
+		{"debezium.registry_unavailable stays non-fatal", conduiterr.New(debezium.CodeRegistryUnavailable, "registry down"), false},
+		{"debezium.latest_schema_mismatch stays non-fatal", conduiterr.New(debezium.CodeLatestSchemaMismatch, "registry has another schema"), false},
 		{"schema.avro.limit_exceeded stays non-fatal", schemaregistry.ClassifyDecodeError(cerrors.New("Config.MaxSliceAllocSize")), false},
 		{"unavailable (registry_unavailable)", conduiterr.New(unavailable, "registry down"), false},
 		{"uncoded", cerrors.New("record rejected"), false},

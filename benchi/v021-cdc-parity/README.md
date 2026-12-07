@@ -43,6 +43,7 @@ is captured.
 | `connect-s3` | `TABLES` Debezium Postgres source connectors (byte-for-byte the `connect` source, `pgoutput`, `snapshot.mode: never`, no unwrap) → Kafka broker → `TABLES` Confluent S3 sink connectors (`format.class: JsonFormat`, `flush.size: 1000`, `store.url`/`path.style.access.enabled` pointing at the local MinIO) writing the bucket `bench` | `tools/compose-connect-s3.yml`, `tools/connect.Dockerfile`, registration loop in `bench.yml` |
 | `conduit-kafka` | `TABLES` pipelines, each a `builtin:postgres` source (same config as `conduit`) → `builtin:kafka` destination (`acks: all`, one topic `cdcparitykafka.public.bench_source_i`; shipped-default batching unless `CONDUIT_BATCH_SIZE` is set) | `pipelines/conduit-kafka.yml` (generated), `tools/compose-conduit-kafka.yml` |
 | `connect-kafka` | `TABLES` Debezium Postgres source connectors (`pgoutput`, `snapshot.mode: never`, no unwrap) producing straight to Kafka → one topic `cdcparitykafka.public.bench_source_i` (no sink connector) | `tools/compose-connect-kafka.yml`, `tools/connect.Dockerfile`, registration loop in `bench.yml` |
+| `connect-kafka-aa` | The A/A twin of `connect-kafka`: byte-identical stack under a second arm name, so Connect has its own noise floor | `tools/compose-connect-kafka-aa.yml` |
 | `conduit-50t` | ONE pipeline, ONE `builtin:postgres` source (same settings as `conduit`) capturing all 50 tables over one slot → ONE `builtin:file` sink (`/sink/out_0.txt`). `TABLES=50` required | `pipelines/conduit-multitable.yml` (generated), `tools/compose-conduit-50t.yml` |
 | `conduit-50t-aa` | byte-for-byte `conduit-50t` (A/A control) | `tools/compose-conduit-50t-aa.yml` |
 | `connect-50t` | ONE Debezium Postgres source connector (`table.include.list` = all 50 tables, one slot) → Kafka broker (one topic per table) → ONE `FileStreamSinkConnector` subscribed to the 50 topics, writing `/sink/out_0.txt` | `tools/compose-connect.yml`, `register-connect-50t-connectors` in `bench.yml` |
@@ -204,7 +205,9 @@ harness's floor. **A Conduit-vs-competitor delta smaller than the A/A spread
 means nothing.** The A/A control runs interleaved with the file-sink arms (rotated order), not
 as a separate block. The published run has it **only on the file arm**; the kit now
 also has `conduit-pg-aa`, `conduit-s3-aa` and `conduit-kafka-aa`, so a rerun
-carries a noise floor on every pair.
+carries a noise floor on every pair. Connect's Kafka arm has one too,
+`connect-kafka-aa`, because a published comparison needs the Connect floor
+as well as Conduit's.
 
 ## The ceiling rule
 

@@ -181,6 +181,14 @@ func (n *ProcessorNode) Run(ctx context.Context) error {
 		})
 		n.ProcessorTimer.Update(time.Since(executeTime))
 
+		// A processor that gave up on the call (a standalone guest that hit its
+		// process timeout, #2998) says so in an error record and is as unusable
+		// as one that panicked: handle it by the same branch below.
+		// guard: classic-processor-unusable-result-degrades tests=^TestProcessorNode_Timeout
+		if panicErr == nil {
+			panicErr = panicguard.UnusableResult(recsOut)
+		}
+
 		// Invariant 1/3: a processor that panicked did not process this record, so
 		// it must be neither acked nor dropped. Nack it with the coded error so the
 		// DLQ policy decides, then stop the node: the processor's state is unknown

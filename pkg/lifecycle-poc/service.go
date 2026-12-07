@@ -29,6 +29,7 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/metrics/measure"
 	lifecyclev1 "github.com/conduitio/conduit/pkg/lifecycle"
 	"github.com/conduitio/conduit/pkg/lifecycle-poc/funnel"
+	"github.com/conduitio/conduit/pkg/lifecycle/recoverytrack"
 	"github.com/conduitio/conduit/pkg/pipeline"
 	"github.com/conduitio/conduit/pkg/plugin"
 	connectorPlugin "github.com/conduitio/conduit/pkg/plugin/connector"
@@ -62,6 +63,14 @@ type FailureHandler func(FailureEvent)
 // Service manages pipelines.
 type Service struct {
 	logger log.CtxLogger
+
+	// syncDestinationTasks, set only by tests, keeps a single destination on
+	// the synchronous write-and-wait path that destination fan-out still uses
+	// (no flusher, so the worker's processing lock is held across a write and
+	// its acks). Tests of Worker.Stop's lock-acquisition and partial-arming
+	// paths wedge a write to hold that lock; with the write-ahead (#2990) a
+	// single destination's write is on the flusher and holds nothing.
+	syncDestinationTasks bool
 
 	// errRecoveryCfg configures the bounded-backoff auto-recovery loop that
 	// restarts a pipeline after a transient (non-fatal) error. Shared with the
@@ -122,6 +131,12 @@ type Service struct {
 	// which path WaitPipeline took before changing what it waits for. Nil in
 	// production: only this package's tests set it.
 	testWaitPipelineLookedUp func(live bool)
+
+	// testGracefulStopReturned, if set, is called by Shutdown's graceful-stop
+	// goroutine right after its StopAll returns. It lets a test hold that
+	// goroutine open to show whether Shutdown joins it (#3492). Nil in
+	// production: only this package's tests set it.
+	testGracefulStopReturned func()
 
 	// testWorkersReleased, if set, is called synchronously from runPipeline
 	// immediately after this run's worker goroutines are released (i.e.
@@ -280,6 +295,10 @@ type runnablePipeline struct {
 	// earlier would tear down a destination a still-running sibling worker
 	// is still writing to.
 	sink *funnel.Sink
+	// dlq is the pipeline's one DLQ, the same instance every worker holds.
+	// runPipeline takes its own hold on it (see there) so that it is closed
+	// after the shared sink, whose final flush can still nack into it (#3515).
+	dlq *funnel.DLQ
 
 	t *tomb.Tomb
 
@@ -290,6 +309,11 @@ type runnablePipeline struct {
 	// counter survives the rp swap on restart. Mirrors pkg/lifecycle.
 	backoff          *backoff.Backoff
 	recoveryAttempts *atomic.Int64
+	// recovery is the per-source no-progress tracker (#2997). Like
+	// recoveryAttempts it is carried across recovery restarts by Start, so it
+	// counts the whole sequence; a manual start builds a new one and so gets a
+	// fresh budget. The workers of this run record into it.
+	recovery *recoverytrack.Tracker
 
 	// intentionalStop is set by stopRunnablePipeline's graceful-stop branch,
 	// before it calls Stop on every worker, to mark this run as one an operator (or
@@ -571,6 +595,15 @@ func (s *Service) startRun(ctx context.Context, pipelineID string, predecessor *
 		return err
 	}
 
+	// Refuse a pipeline whose stored configuration breaks a start rule before
+	// anything is built or opened (package startcheck).
+	// Invariant 3: a pipeline whose stored configuration would run Debezium output
+	// without its encoder never starts; nothing is built or opened first.
+	// guard: funnel-startcheck-before-build tests=^TestStart_RefusesMisplacedDebeziumEncode$
+	if err := s.checkStart(ctx, pl, predecessor != nil); err != nil {
+		return err
+	}
+
 	s.logger.Debug(ctx).Str(log.PipelineIDField, pl.ID).Msg("starting pipeline")
 	s.logger.Trace(ctx).Str(log.PipelineIDField, pl.ID).Msg("building tasks")
 
@@ -588,6 +621,7 @@ func (s *Service) startRun(ctx context.Context, pipelineID string, predecessor *
 	if oldRp, ok := s.runningPipelines.Get(pipelineID); ok {
 		rp.backoff = oldRp.backoff
 		rp.recoveryAttempts = oldRp.recoveryAttempts
+		rp.setRecovery(oldRp.recovery)
 	}
 
 	// A new run supersedes any terminal error recorded by a previous run of this
@@ -970,6 +1004,7 @@ func (s *Service) Wait(timeout time.Duration) error {
 // the pipelines failed to stop gracefully.
 func (s *Service) waitInternal() error {
 	var errs []error
+	seen := make(map[*tomb.Tomb]struct{})
 
 	// copy pipelines to keep the map unlocked while we iterate it
 	pipelines := s.runningPipelines.Copy()
@@ -978,6 +1013,7 @@ func (s *Service) waitInternal() error {
 		if rp.t == nil {
 			continue
 		}
+		seen[rp.t] = struct{}{}
 		err := rp.t.Wait()
 		if err != nil {
 			errs = append(errs, cerrors.Errorf("pipeline %s: %w", rp.pipeline.ID, err))
@@ -990,6 +1026,18 @@ func (s *Service) waitInternal() error {
 	// persister and closes the database right after Wait, so wait until no
 	// run is live at all.
 	s.runs.wait()
+
+	// Runs the shutdown stopped that were no longer registered when the
+	// snapshot was taken (#2994). Each run is reported once. Every tomb is
+	// dead here, so Wait returns at once.
+	for _, r := range s.runs.stoppedByShutdown() {
+		if _, ok := seen[r.t]; ok {
+			continue
+		}
+		if err := r.t.Wait(); err != nil {
+			errs = append(errs, cerrors.Errorf("pipeline %s: %w", r.pipelineID, err))
+		}
+	}
 
 	return cerrors.Join(errs...)
 }
@@ -1443,11 +1491,12 @@ func (s *Service) buildRunnablePipeline(
 		sourceIDs = append(sourceIDs, srcTaskSet.sourceID)
 	}
 
-	return &runnablePipeline{
+	rp := &runnablePipeline{
 		pipeline:  pl,
 		workers:   workers,
 		sourceIDs: sourceIDs,
 		sink:      sink,
+		dlq:       dlq,
 		// Seed a fresh backoff and attempt counter. Start carries these onto the
 		// next runnablePipeline across a recovery restart. Mirrors
 		// pkg/lifecycle.buildRunnablePipeline; the backoff parameters come from
@@ -1459,7 +1508,30 @@ func (s *Service) buildRunnablePipeline(
 			Jitter: true,
 		},
 		recoveryAttempts: &atomic.Int64{},
-	}, nil
+	}
+	rp.setRecovery(recoverytrack.New())
+	return rp, nil
+}
+
+// releaseDLQ releases runPipeline's own hold on the DLQ (the one taken after
+// the shared sink was opened) and, as the last holder, closes the DLQ
+// connector. A close failure is joined into *errs, where it is classified like
+// a failure to close the shared sink: it is a teardown failure of the run, as
+// it was when the last worker's Close returned it.
+func (rp *runnablePipeline) releaseDLQ(ctx context.Context, errs *error) {
+	if err := rp.dlq.Close(ctx); err != nil {
+		*errs = cerrors.Join(*errs, cerrors.Errorf("failed to close DLQ: %w", err))
+	}
+}
+
+// setRecovery makes t the run's recovery tracker and points every worker at
+// its entry for that worker's source. It must be called before the run's
+// workers start: they read the entry without synchronisation.
+func (rp *runnablePipeline) setRecovery(t *recoverytrack.Tracker) {
+	rp.recovery = t
+	for _, w := range rp.workers {
+		w.Progress = t.Source(w.Source.ID())
+	}
 }
 
 // buildSharedTail builds the TaskNode subtree(s) shared by every source
@@ -1697,7 +1769,7 @@ func (s *Service) buildDestinationTasks(
 	// that feeds the destination, never during a pass (see
 	// funnel.DestinationTask.flushDueSync and
 	// docs/design-documents/20261103-archv2-destination-batch-timing.md).
-	if len(tasks) == 1 {
+	if len(tasks) == 1 && !s.syncDestinationTasks {
 		for _, branch := range tasks {
 			if dt, ok := branch[len(branch)-1].(*funnel.DestinationTask); ok {
 				dt.SetPipelined()
@@ -1944,6 +2016,18 @@ func (s *Service) runPipeline(rp *runnablePipeline) error {
 		return cerrors.Errorf("failed to open shared sink: %w", err)
 	}
 
+	// Invariant 1/3/7 (#3515): the DLQ must outlive the shared sink. Closing
+	// the sink flushes whatever its destinations still buffer, and a nack from
+	// that last flush is routed to the DLQ; with the DLQ already closed (the
+	// last worker's Close used to close it) the nack failed closed and a clean
+	// stop could end Degraded. This hold is released in the cleanup goroutine
+	// only after the sink is closed (the workers' own holds are released by
+	// their Close, before that).
+	if err := rp.dlq.Open(ctx); err != nil {
+		_ = rp.sink.Close(context.Background())
+		return cerrors.Errorf("failed to open DLQ: %w", err)
+	}
+
 	// Open every worker. On a failure partway through, roll back every
 	// worker already opened (and the sink) before returning — mirrors
 	// funnel.Worker.Open's own all-or-nothing rollback.R behavior, just at
@@ -1955,6 +2039,11 @@ func (s *Service) runPipeline(rp *runnablePipeline) error {
 				_ = opened[j].Close(context.Background())
 			}
 			_ = rp.sink.Close(context.Background())
+			// Invariant 3/7 (#3515): release the run's DLQ hold on a failed
+			// start, or the DLQ connector and its plugin leak once per attempt.
+			var dlqErr error
+			// guard: lifecycle-poc-dlq-released-on-open-rollback tests=^TestStart_WorkerOpenFailure_ReleasesDLQ$
+			rp.releaseDLQ(context.Background(), &dlqErr)
 			return cerrors.Errorf("failed to open worker for source %s: %w", rp.sourceIDs[i], err)
 		}
 		opened = append(opened, w)
@@ -2036,7 +2125,7 @@ func (s *Service) runPipeline(rp *runnablePipeline) error {
 			// failed DLQ write, an exceeded nack threshold) still degrades the
 			// pipeline instead of entering recovery.
 			stopWatch := w.WatchConnectorErrors(ctx, func(err error) {
-				rp.t.Kill(cerrors.Errorf("worker for source %s stopped with error: %w", sourceID, err))
+				rp.t.Kill(cerrors.Errorf("worker for source %s stopped with error: %w", failedSource(sourceID, err), err))
 			})
 			doErr := w.Do(ctx)
 			stopWatch()
@@ -2082,7 +2171,7 @@ func (s *Service) runPipeline(rp *runnablePipeline) error {
 			closeErr := w.Close(context.Background())
 			err := cerrors.Join(doErr, closeErr)
 			if err != nil {
-				err = cerrors.Errorf("worker for source %s stopped with error: %w", sourceID, err)
+				err = cerrors.Errorf("worker for source %s stopped with error: %w", failedSource(sourceID, err), err)
 				// Record the reason on the tomb synchronously, before returning (and
 				// thus before the deferred workersWg.Done() above fires). Without
 				// this, tomb.v2 only records a t.Go'd function's return value in its
@@ -2138,6 +2227,12 @@ func (s *Service) runPipeline(rp *runnablePipeline) error {
 		// prevents (tearing it down while a sibling worker is still writing
 		// to it).
 		sinkCloseErr := rp.sink.Close(ctx)
+
+		// Invariant 1/3/7 (#3515): release the DLQ only now, after the sink's
+		// final flush has had its nacks routed. Every worker's own hold is
+		// already released, so this is the last one and closes the connector.
+		// guard: lifecycle-poc-dlq-closed-after-sink tests=^TestStop_DLQClosedAfterSharedSink$
+		rp.releaseDLQ(ctx, &sinkCloseErr)
 
 		// Wait for the initial StatusRunning write below to fully finish before
 		// this goroutine writes its own terminal status to the same
@@ -2600,6 +2695,18 @@ func (s *Service) deleteRunningPipelineIfCurrent(id string, rp *runnablePipeline
 		if s.testCompareAndDeleteWindow != nil {
 			s.testCompareAndDeleteWindow()
 		}
+		// Invariant 7 (#2994): a run that leaves the map while the service is
+		// shutting down is remembered here, so Wait reports its terminal error
+		// even though its snapshot of runningPipelines no longer holds it. This
+		// is the one place that covers every way a run can end first: a stop
+		// StopAll sent, a recovery backoff that beginShutdown woke before
+		// StopAll iterated the map, or a StopAll still busy with another
+		// pipeline's graceful stop. It runs before the run's tomb dies, so
+		// before Wait's runs.wait returns. No record or position is involved.
+		// guard: lifecycle-poc-shutdown-remembers-deregistered-run tests=^TestServiceLifecycle_Wait_ReportsRun
+		if s.runs.shuttingDown() && rp.t != nil {
+			s.runs.noteStopped(rp.pipeline.ID, rp.t)
+		}
 		s.runningPipelines.Delete(id)
 	}
 }
@@ -2645,14 +2752,20 @@ func (s *Service) recoverPipeline(ctx context.Context, rp *runnablePipeline, cau
 	defer s.setPhase(rp, phaseFinishing)
 	if !s.metricsDisabled {
 		measure.PipelineRecoveringCount.WithValues(rp.pipeline.Config.Name).Inc()
-		measure.PipelineRecoveriesCounter.WithValues(rp.pipeline.Config.Name, pipeline.RecoveryCause(cause)).Inc()
 	}
+	// Counted whether or not metrics are enabled: the count drives the status
+	// message, the warning and the degrade.
+	recovery := rp.recovery.RecordRecovery(cause)
+	if !s.metricsDisabled {
+		measure.PipelineRecoveriesCounter.WithValues(rp.pipeline.Config.Name, recovery.Cause).Inc()
+	}
+	recoverytrack.Log(ctx, s.logger, rp.pipeline.ID, recovery, s.errRecoveryCfg.MaxSameRecordRetries)
 
 	// A failed Recovering write does not stop the recovery: the status is a
 	// report (#2899). Before, the store error was returned as the recovery's
 	// error, so a status-store blip degraded a pipeline that would have
 	// recovered.
-	s.writeStatus(ctx, rp, pipeline.StatusRecovering, pipeline.RecoveryMessage(cause))
+	s.writeStatus(ctx, rp, pipeline.StatusRecovering, recovery.Message(s.errRecoveryCfg.MaxSameRecordRetries))
 
 	// Exit the goroutine and attempt to restart the pipeline.
 	return s.StartWithBackoff(ctx, rp)
@@ -2683,6 +2796,13 @@ func (s *Service) StartWithBackoff(ctx context.Context, rp *runnablePipeline) er
 
 	if s.errRecoveryCfg.MaxRetries != lifecyclev1.InfiniteRetriesErrRecovery && attempt > s.errRecoveryCfg.MaxRetries {
 		return cerrors.FatalError(cerrors.Errorf("failed to recover pipeline %s after %d attempts: %w", rp.pipeline.ID, attempt, pipeline.ErrPipelineCannotRecover))
+	}
+
+	// Invariants 1 and 3: the degrade acks and drops nothing, the source
+	// position stays where it is.
+	// guard: recovery-bound-degrade-v2 tests=^TestRecoveryBound_V2_DegradesAtLimit$
+	if err := rp.recovery.Exhausted(s.errRecoveryCfg.MaxSameRecordRetries); err != nil {
+		return err
 	}
 
 	duration := rp.backoff.ForAttempt(float64(attempt))
@@ -2840,4 +2960,16 @@ func (s *Service) newDLQMetrics(pipelineName string, plugin string) funnel.Conne
 	}
 
 	return funnel.NewDLQMetrics(pipelineName, plugin)
+}
+
+// failedSource is the source a worker's error is about. A destination shared by
+// several sources hands a failed source nack to whichever worker next touches it,
+// so the worker that returns the error is not always the one that owns the
+// failed record: the error then carries the owner (funnel.SourceOwnedError) and
+// the message names that source, not the worker that happened to return it.
+func failedSource(workerSource string, err error) string {
+	if owner, ok := funnel.OwnerSourceID(err); ok {
+		return owner
+	}
+	return workerSource
 }

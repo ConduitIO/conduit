@@ -65,6 +65,10 @@ var (
 	// does not own (lsn.flush.mode other than connector, flush.lsn.source
 	// false).
 	CodePostgresLSNFlushMode = conduiterr.Register("kc.lint.postgres_lsn_flush_mode", codes.InvalidArgument)
+	// CodePostgresSlotAdvanceOnStart: Debezium Postgres offset.mismatch.strategy
+	// trust_offset, trust_greater_lsn or trust_slot, or
+	// slot.seek.to.known.offset.on.start=true.
+	CodePostgresSlotAdvanceOnStart = conduiterr.Register("kc.lint.postgres_slot_advance_on_start", codes.InvalidArgument)
 	// CodeDBZEventProcessingDrops: a Debezium event.processing.failure.handling.mode
 	// of warn or skip, which drops events on the Kafka Connect side.
 	CodeDBZEventProcessingDrops = conduiterr.Register("kc.lint.dbz_event_processing_drops", codes.InvalidArgument)

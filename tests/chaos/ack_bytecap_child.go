@@ -71,7 +71,7 @@ func runChildByteCap() {
 		fmt.Fprintf(os.Stderr, "%s: invalid %s\n", markerFatal, envByteCapStallAt)
 		os.Exit(exitBadArgs)
 	}
-	positionPadBytes = pad
+	positionPadBytes.Store(int64(pad))
 
 	reg := promreg.NewRegistry(nil)
 	metrics.Register(reg)

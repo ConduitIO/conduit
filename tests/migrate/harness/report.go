@@ -206,6 +206,14 @@ func CheckOutput(c Check) Result {
 	}
 
 	accepted := len(rep.AcceptedGaps) > 0 && string(rep.AcceptedGaps) != "null" && string(rep.AcceptedGaps) != "[]"
+	// Some codes are not accepted by --accept-gaps alone (--accept-gap-code,
+	// #3506): a run can list some gaps as accepted and still hold a blocking
+	// entry or note that nothing accepted. Such a connector is not accepted.
+	listed, err := listedGaps(rep.AcceptedGaps)
+	if err != nil {
+		add("acceptedGaps is not a list of gaps: %v", err)
+	}
+	failedAny := false
 
 	// Summary semantics.
 	var sum Summary
@@ -243,9 +251,11 @@ func CheckOutput(c Check) Result {
 			}
 		}
 		blockingAny = blockingAny || conBlocking
+		conAccepted := accepted && allListed(con, listed)
+		failedAny = failedAny || (conBlocking && !conAccepted)
 		// A paused Kafka Connect connector is written stopped too, so only
 		// one direction is a rule: blocking means stopped.
-		if con.Role != roleWorker && con.Pipeline != "" && conBlocking && !accepted && con.PipelineStatus != statusStopped {
+		if con.Role != roleWorker && con.Pipeline != "" && conBlocking && !conAccepted && con.PipelineStatus != statusStopped {
 			add("%s: has blocking entries or notes but pipelineStatus is %q, want %q", con.Name, con.PipelineStatus, statusStopped)
 		}
 	}
@@ -255,7 +265,7 @@ func CheckOutput(c Check) Result {
 	case *env.Summary != sum:
 		add("summary %+v does not match the entries, which give %+v", *env.Summary, sum)
 	}
-	if wantOK := !blockingAny || accepted; env.OK != wantOK {
+	if wantOK := !blockingAny || (accepted && !failedAny); env.OK != wantOK {
 		add("ok is %v, want %v (blocking entries or notes: %v)", env.OK, wantOK, blockingAny)
 	}
 	if !c.EnvelopeOnly {
@@ -264,7 +274,7 @@ func CheckOutput(c Check) Result {
 		// approximated entry.
 		strict := slices.Contains(m.Command.Args, "--strict")
 		want := 0
-		if (blockingAny && !accepted) || (strict && (accepted || approximatedAny)) {
+		if (blockingAny && (!accepted || failedAny)) || (strict && (accepted || approximatedAny)) {
 			want = 2
 		}
 		if c.Out.ExitCode != want {
@@ -276,7 +286,15 @@ func CheckOutput(c Check) Result {
 	r.Problems = append(r.Problems, checkUnknown(m, rep)...)
 	r.Problems = append(r.Problems, checkExpectations(m, rep)...)
 
-	if !c.EnvelopeOnly {
+	switch {
+	case c.EnvelopeOnly:
+	case c.Case.DryRun():
+		// --dry-run writes nothing: the report names the pipelines it would
+		// write, and no file may exist, report.json included.
+		for name := range c.Out.Files {
+			add("--dry-run wrote %s", name)
+		}
+	default:
 		plugins, problems := checkPipelines(rep, c.Out.Files, m)
 		r.Plugins = plugins
 		r.Problems = append(r.Problems, problems...)
@@ -620,4 +638,35 @@ func scanLeaks(out Output, hostPaths []string) []string {
 		}
 	}
 	return p
+}
+
+// gap is one element of the report's acceptedGaps.
+type gap struct {
+	Connector string `json:"connector"`
+	Code      string `json:"code"`
+	Key       string `json:"key"`
+}
+
+func listedGaps(raw json.RawMessage) ([]gap, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var gaps []gap
+	return gaps, json.Unmarshal(raw, &gaps)
+}
+
+// allListed reports whether every blocking entry of con (by key) and every
+// blocking note (by code) is in the accepted gaps.
+func allListed(con ReportConnector, gaps []gap) bool {
+	for _, e := range con.Entries {
+		if e.Blocking && !slices.ContainsFunc(gaps, func(g gap) bool { return g.Connector == con.Name && g.Key == e.Key && g.Code == e.Code }) {
+			return false
+		}
+	}
+	for _, n := range con.Notes {
+		if n.Blocking && !slices.ContainsFunc(gaps, func(g gap) bool { return g.Connector == con.Name && g.Key == "" && g.Code == n.Code }) {
+			return false
+		}
+	}
+	return true
 }
