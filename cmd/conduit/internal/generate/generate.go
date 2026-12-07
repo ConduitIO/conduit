@@ -16,6 +16,7 @@ package generate
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"strings"
 
@@ -123,6 +124,18 @@ func Generate(ctx context.Context, in Input) (Generation, error) {
 	if strings.TrimSpace(in.Prompt) == "" {
 		e := conduiterr.New(CodeAmbiguousPrompt, "the request is empty")
 		e.Suggestion = `describe the pipeline you want, e.g. "read from postgres and write new rows to s3 as json"`
+		return Generation{}, e
+	}
+	// Fail closed on protective intent (exposure gap): the semantic checker
+	// cannot prove a removal or mask hit the right field, so a request that
+	// asks for one is refused before any provider call instead of being
+	// generated and passed. No bypass parameter exists. Replaced when
+	// verification is structural.
+	if terms := SensitiveTerms(in.Prompt); len(terms) > 0 {
+		e := conduiterr.New(CodeSensitiveIntentUnsupported, fmt.Sprintf(
+			"generate cannot yet verify requests to remove, mask or protect data (matched: %s), so it refuses them rather than write a pipeline that may still carry that data",
+			strings.Join(terms, ", ")))
+		e.Suggestion = "generate the pipeline without that step, then add a field.exclude processor on .Payload.After.<field> and .Payload.Before.<field> by hand and run 'conduit pipelines validate'"
 		return Generation{}, e
 	}
 	if intent.Contradiction != "" {
