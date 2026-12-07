@@ -296,7 +296,10 @@ func (t *Tracker) RecordRecovery(err error) Recovery {
 // Exhausted returns the fatal, coded error that degrades the pipeline when the
 // last recovery was counted and reached limit, or nil. limit is the value of
 // pipelines.error-recovery.max-same-record-retries; Off (-1), and anything
-// else below 1, never degrades, whatever the count.
+// else below 1, never degrades a recovery from nacked records, whatever the
+// count. A whole-batch failure of a batch processor is bounded even then: it
+// is replayed at most BatchReplayLimit (3) times, or limit times when limit is
+// 1 or more, and then degrades with processor.batch_replay_exhausted.
 func (t *Tracker) Exhausted(limit int64) error {
 	if t == nil {
 		return nil
