@@ -173,7 +173,7 @@ func sameResource(src, dst config.Connector) (string, bool) {
 			return "file " + sp, true
 		}
 	case connS3:
-		if strings.ToLower(strings.TrimSpace(ss[keyAWSBucket])) != strings.ToLower(strings.TrimSpace(ds[keyAWSBucket])) {
+		if !strings.EqualFold(strings.TrimSpace(ss[keyAWSBucket]), strings.TrimSpace(ds[keyAWSBucket])) {
 			return "", false
 		}
 		sp := strings.TrimPrefix(strings.TrimSpace(ss[keyPrefix]), "/")

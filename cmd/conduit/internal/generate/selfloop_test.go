@@ -106,12 +106,12 @@ func TestSelfLoops_PathsAreResolved(t *testing.T) {
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	is.NoErr(err)
 	t.Setenv("HOME", dir)
-	real := filepath.Join(dir, "real")
-	is.NoErr(os.Mkdir(real, 0o750))
-	is.NoErr(os.WriteFile(filepath.Join(real, "x.log"), nil, 0o600))
+	realDir := filepath.Join(dir, "real")
+	is.NoErr(os.Mkdir(realDir, 0o750))
+	is.NoErr(os.WriteFile(filepath.Join(realDir, "x.log"), nil, 0o600))
 	link := filepath.Join(dir, "link")
-	is.NoErr(os.Symlink(real, link))
-	t.Chdir(real)
+	is.NoErr(os.Symlink(realDir, link))
+	t.Chdir(realDir)
 
 	for name, dst := range map[string]string{
 		"tilde":             "~/real/x.log",
@@ -121,14 +121,14 @@ func TestSelfLoops_PathsAreResolved(t *testing.T) {
 		"symlinked dir":     filepath.Join(link, "x.log"),
 		"missing in a link": filepath.Join(link, "new.log"),
 	} {
-		src := filepath.Join(real, "x.log")
+		src := filepath.Join(realDir, "x.log")
 		if name == "missing in a link" {
-			src = filepath.Join(real, "new.log")
+			src = filepath.Join(realDir, "new.log")
 		}
 		loops := SelfLoops(context.Background(), loopPipeline("file", "path: "+src, "path: "+dst))
 		if len(loops) == 0 {
 			t.Errorf("%s: %q and %q were not seen as the same file", name, src, dst)
 		}
 	}
-	is.Equal(len(SelfLoops(context.Background(), loopPipeline("file", "path: "+filepath.Join(real, "x.log"), "path: "+filepath.Join(real, "y.log")))), 0)
+	is.Equal(len(SelfLoops(context.Background(), loopPipeline("file", "path: "+filepath.Join(realDir, "x.log"), "path: "+filepath.Join(realDir, "y.log")))), 0)
 }
