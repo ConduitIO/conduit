@@ -180,8 +180,8 @@ v0.21.0 on 2026-10-26. Both lines have patch releases, summarised after the feat
 
 - [x] Signed connector registry: `conduit connectors install`/`uninstall`/`audit`/`bundle` (v0.18).
       The published index must be re-signed inside the client's 7-day freshness window or
-      installs fail with `registry.index_stale`; an unattended freshness design is approved and
-      lands with v0.21 clients
+      installs fail with `registry.index_stale`. The unattended freshness design (#2921) is still a
+      proposal, not merged or built; it is planned for v0.24
 - [x] `conduit processor-plugins install` for WASM processors from the registry (v0.20)
 - [x] Chunking and embedding processors (`conduit-processor-ai`: OpenAI, Voyage, Ollama, Cohere)
 - [x] pgvector destination (`conduit-connector-pgvector` v0.1.0)
@@ -446,8 +446,6 @@ will not make v0.23 moves on to v0.24 in the same way. The release notes are col
       connector (#2959)
 - [ ] _Moved from v0.22._ `conduit generate`: processor-aware generation (#2937) and the
       intent-judge false positives (#2943)
-- [ ] _Moved from v0.22._ Processor batch API and a `stateless` declaration for processors
-      (design #3178, wiring #3184), ahead of the gate measurement below
 - [ ] _Moved from v0.22._ Go 1.26 toolchain across the connector fleet, and the archived Avro
       library removed from every connector
       ([design](docs/design-documents/20260823-avro-codec-archived-decoder-advisories.md))
@@ -509,15 +507,12 @@ will not make v0.23 moves on to v0.24 in the same way. The release notes are col
       shapes, so the Kafka Connect and Debezium parity work is measured on the pipelines people
       actually migrate; and confirm-or-kill for the stop-and-wait diagnosis behind #2978,
       including a sign-off on `docs/design-documents/20261009-staged-batch-engine.md`, which still
-      asks for one. The #2978 staged batch engine and #3184 ProcessBatch are the performance
-      substrate and land here.
+      asks for one. The #2978 staged batch engine and #3184 ProcessBatch, the performance
+      substrate, moved to v0.24.
 - [x] _Moved from v0.22._ **Protocol v2 deprecation:** warn on protocol v2 negotiation, announced in
       the v0.21 notes; protocol v2 is removed no earlier than v0.24
 - [ ] _Moved from v0.22._ NATS JetStream source and destination (certified from labs
       `nats-jetstream`)
-- [ ] _Moved from v0.22._ **Catalog:** Bento/Redpanda Connect adapter (preview) — a new build with
-      ack propagation and resumable positions; the 2022 prototype acknowledges before the write is
-      durable and is a reference only. Hosts inputs and outputs, not Bloblang
 - [ ] _Moved from v0.22._ Apache Iceberg destination beta — a new Go-native build (the labs Java
       connector is a behavior reference only): upserts, compaction-friendly writes, REST/Glue/Nessie
       catalogs — operational database to lakehouse in real time, no Kafka required
@@ -572,6 +567,15 @@ will not make v0.23 moves on to v0.24 in the same way. The release notes are col
 
 ### v0.24 — Production at scale
 
+- [ ] _Moved from v0.23._ Processor batch API and a `stateless` declaration for processors
+      (design #3178, wiring #3184, still a draft)
+- [ ] _Moved from v0.23._ The staged batch engine (#2978, a draft prototype), after the
+      confirm-or-kill of its stop-and-wait diagnosis and a sign-off on
+      `docs/design-documents/20261009-staged-batch-engine.md`
+- [ ] _Moved from v0.23._ **Catalog:** Bento/Redpanda Connect adapter (preview) — a new build with
+      ack propagation and resumable positions; the 2022 prototype acknowledges before the write is
+      durable and is a reference only. Hosts inputs and outputs, not Bloblang
+- [ ] Registry index freshness without an unattended root key (design #2921, still a proposal)
 - [ ] Kubernetes operator (Apache-2.0): `Pipeline` CRD, import of Strimzi resources, bin-packing of
       pipelines across pods, health-based rescheduling, lag-based autoscaling
 - [ ] MongoDB CDC (certified from labs `mongo`) and SQL Server CDC (the trigger-based labs
