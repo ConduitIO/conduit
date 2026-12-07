@@ -99,6 +99,9 @@ var settingNouns = wordSet(
 // hyphens, so it cannot be a path, a URL or a sentence joined with separators.
 var identifierRE = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]{0,62}$`)
 
+// wordRedact is shared with the capability phrases' spelling.
+const wordRedact = "redact"
+
 // protectiveStems is the closed list of protective and transforming words an
 // identifier may not contain (checked as a prefix of each part after splitting
 // on underscores and camelCase). It is defence in depth for the slot, not the
@@ -106,7 +109,7 @@ var identifierRE = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]{0,62}$`)
 // and that every success says no masking, filtering or transformation was
 // applied. "no", "not" and "key" are exact matches, the rest prefixes.
 var protectiveStems = []string{
-	capMask, "redact", "remov", "drop", "exclud", "strip", "delet", "omit", "hash", "encrypt", "decrypt", "anonym",
+	capMask, wordRedact, "remov", "drop", "exclud", "strip", "delet", "omit", "hash", "encrypt", "decrypt", "anonym",
 	"pseudonym", "obfuscat", "scrub", "tokeni", "hid", "censor", "saniti", "blank", "null", "zero", "wip", "eras",
 	"purg", "truncat", "suppress", "skip", "ignor", "discard", "clear", "unset", "overwrit", "replac", "protect",
 	procFilter, "renam", "set", "convert", "transform", "lose", "lost", "ditch", "toss", "nuke", "kill", "cut", "trim",
