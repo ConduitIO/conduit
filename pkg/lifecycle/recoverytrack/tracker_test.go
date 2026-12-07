@@ -29,6 +29,7 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/pipeline"
+	"github.com/conduitio/conduit/pkg/processor/panicguard"
 	"github.com/matryer/is"
 	"github.com/rs/zerolog"
 )
@@ -330,5 +331,65 @@ func BenchmarkObserveAck(b *testing.B) {
 			}
 			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*batch), "ns/position")
 		})
+	}
+}
+
+func batchFailedNack(source, pos string) error {
+	cause := conduiterr.New(panicguard.CodeProcessorBatchFailed, `processor "p1" failed to process a batch of 4 record(s): service down`)
+	return cerrors.Errorf("task proc1: %w", &pipeline.NackedError{Err: cause, SourceID: source, Position: opencdc.Position(pos)})
+}
+
+// TestRecoveryBound_BatchFailureBoundedWhenOff: a batch a processor failed as a
+// whole is replayed BatchReplayLimit times and the next recovery degrades, with
+// pipelines.error-recovery.max-same-record-retries off, with nothing acked. A
+// plain nack under the same off bound still never degrades.
+func TestRecoveryBound_BatchFailureBoundedWhenOff(t *testing.T) {
+	is := is.New(t)
+	tr := New()
+	for i := 1; i <= BatchReplayLimit; i++ {
+		tr.RecordRecovery(batchFailedNack("s1", "p1"))
+		is.NoErr(tr.Exhausted(Off)) // replay i of 3 is allowed
+	}
+	tr.RecordRecovery(batchFailedNack("s1", "p1"))
+	err := tr.Exhausted(Off)
+	is.True(err != nil)
+	is.True(cerrors.IsFatalError(err))
+	ce, ok := conduiterr.Get(err)
+	is.True(ok)
+	is.Equal(ce.Code.Reason(), panicguard.CodeProcessorBatchReplayExhausted.Reason())
+	is.True(strings.Contains(err.Error(), `processor "p1"`)) // names the processor and the last error
+	is.True(strings.Contains(err.Error(), "service down"))
+
+	plain := New()
+	for i := 0; i < 10; i++ {
+		plain.RecordRecovery(nack("s1", "p"))
+		is.NoErr(plain.Exhausted(Off))
+	}
+}
+
+// A configured bound of 1 or more replaces the default, lower or higher; zero
+// and below never unbound a batch failure.
+func TestRecoveryBound_BatchFailureConfiguredBound(t *testing.T) {
+	for _, tc := range []struct{ limit, allowed int64 }{{1, 1}, {2, 2}, {10, 10}, {0, 3}, {-1, 3}, {-5, 3}} {
+		is := is.New(t)
+		tr := New()
+		for i := int64(1); i <= tc.allowed; i++ {
+			tr.RecordRecovery(batchFailedNack("s1", "p"))
+			is.NoErr(tr.Exhausted(tc.limit))
+		}
+		tr.RecordRecovery(batchFailedNack("s1", "p"))
+		is.True(tr.Exhausted(tc.limit) != nil)
+	}
+}
+
+// A progress ack between replays resets the count, as for any counted recovery.
+func TestRecoveryBound_BatchFailureProgressResets(t *testing.T) {
+	is := is.New(t)
+	tr := New()
+	src := tr.Source("s1")
+	for i := 0; i < 2*BatchReplayLimit; i++ {
+		src.ObserveAck([]opencdc.Position{opencdc.Position(fmt.Sprintf("new-%d", i))})
+		tr.RecordRecovery(batchFailedNack("s1", "p"))
+		is.NoErr(tr.Exhausted(Off))
 	}
 }

@@ -91,6 +91,8 @@ dlq-engine-fatal-code-degrades
 engine-fatal-code-classified
 fetch-loop-stops-after-done
 funnel-ack-rejects-empty-position
+funnel-batch-failure-counted-by-recovery-bound
+funnel-batch-failure-replays-batch
 funnel-destination-integer-refusal-nacked
 funnel-destination-integer-refusal-nacked-ahead
 funnel-destination-integer-refusal-nacked-batch
@@ -174,6 +176,9 @@ pipeline-instance-write-lock
 pipeline-nack-without-reason-fails-closed
 pipeline-restore-processor-ids-no-store-write-in-txn
 position-reset-refused
+processor-batch-result-length
+processor-condition-passthrough-in-place
+processor-condition-result-in-place
 processor-create-rollback-connector-ids
 processor-create-rollback-forget
 processor-create-rollback-pipeline-ids
@@ -191,6 +196,7 @@ processor-panic-recovered
 processor-restore-config-no-store-write-in-txn
 processor-restore-no-overwrite
 processor-restore-no-store-write-in-txn
+processor-result-longer-than-input
 processor-teardown-abandoned-coded
 processor-teardown-bounded
 processor-update-rollback-restore-config
@@ -206,6 +212,7 @@ provisioning-importapi-mark-required
 provisioning-importapi-stop-and-wait
 provisioning-importapi-write-lock
 provisioning-position-snapshot
+recovery-batch-failure-bounded-when-off
 recovery-bound-allows-limit-restarts
 recovery-bound-degrade-classic
 recovery-bound-degrade-v2

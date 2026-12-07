@@ -105,9 +105,45 @@ func recovered(ctx context.Context, logger log.CtxLogger, procID, phase string, 
 // docs/operations/processor-timeout.md.
 var CodeProcessorTimeout = conduiterr.Register("processor.timeout", codes.DeadlineExceeded)
 
+// CodeProcessorBatchContract is returned when a processor broke the result
+// contract of a call: the result had more entries than the call had records, or,
+// for a processor with the batch surface (sdk.BatchProcessor), a different
+// number of entries (#3016). The result is positional (entry i is the outcome of
+// input record i), so a result of the wrong length cannot be mapped onto the
+// input and none of it is used.
+//
+// A wrong length is a bug in the processor, deterministic for the same input,
+// and the processor's state is unknown. Like [CodeProcessorPanic], the records of
+// the call are nacked with this error, so the configured DLQ policy applies, and
+// the pipeline then stops (Degraded): the code is on the engine-fatal list
+// (pkg/lifecycle/enginefatal) and [Unusable] is true for it. Internal: the
+// processor, not the configuration, is at fault. See
+// docs/operations/processor-batch-contract.md.
+var CodeProcessorBatchContract = conduiterr.Register("processor.batch_contract_violation", codes.Internal)
+
+// CodeProcessorBatchFailed is the code on the error records of a call whose
+// batch processor failed as a whole: ProcessBatch returned an error instead of
+// one outcome per record (#3016). The records did not cause the failure, so the
+// engine must not treat it as a verdict on any of them. The arch-v2 processor
+// task does not nack them: it returns the error, which leaves the batch neither
+// acked nor nacked, so the source replays it under the pipeline's error
+// recovery (and its no-progress bound). The classic engine passes one record at a
+// time, so for it the batch is the record, and the error is a nack of that record
+// like any other processor error. Unavailable: a retry may succeed.
+var CodeProcessorBatchFailed = conduiterr.Register("processor.batch_failed", codes.Unavailable)
+
+// CodeProcessorBatchReplayExhausted is the fatal error that ends a pipeline whose
+// batch processor failed as a whole ([CodeProcessorBatchFailed]) on every
+// attempt of a bounded number of replays. It names the processor and the last
+// error. Nothing was acked or dropped: the batch is read again when the pipeline
+// is started. See pkg/lifecycle/recoverytrack.BatchReplayLimit and
+// docs/operations/processor-batch-contract.md.
+var CodeProcessorBatchReplayExhausted = conduiterr.Register("processor.batch_replay_exhausted", codes.Aborted)
+
 // Unusable reports whether err says the processor that returned it must not be
-// called again: it panicked ([CodeProcessorPanic]) or it was abandoned after a
-// timeout ([CodeProcessorTimeout]). Both engines use it at the processor node
+// called again: it panicked ([CodeProcessorPanic]), it was abandoned after a
+// timeout ([CodeProcessorTimeout]) or it broke the result contract of a call
+// ([CodeProcessorBatchContract]). Both engines use it at the processor node
 // boundary so a processor that fails this way is handled the same however the
 // failure reached the node, as a recovered panic or as an error record.
 func Unusable(err error) bool {
@@ -115,7 +151,8 @@ func Unusable(err error) bool {
 	if !ok {
 		return false
 	}
-	return ce.Code == CodeProcessorPanic || ce.Code == CodeProcessorTimeout
+	return ce.Code == CodeProcessorPanic || ce.Code == CodeProcessorTimeout ||
+		ce.Code == CodeProcessorBatchContract
 }
 
 // UnusableResult returns the first error in the error records of recs for which
@@ -128,4 +165,28 @@ func UnusableResult(recs []sdk.ProcessedRecord) error {
 		}
 	}
 	return nil
+}
+
+// BatchFailure returns the error of a call whose batch processor failed as a
+// whole ([CodeProcessorBatchFailed]), or nil. Such a call reports it as an error
+// record at every index, all carrying that code; a result in which any entry is
+// something else is a per-record result and is not a batch failure. The arch-v2
+// processor task uses it to replay the batch instead of nacking records that did
+// not cause the failure.
+func BatchFailure(recs []sdk.ProcessedRecord) error {
+	var first error
+	for _, r := range recs {
+		er, ok := r.(sdk.ErrorRecord)
+		if !ok {
+			return nil
+		}
+		ce, ok := conduiterr.Get(er.Error)
+		if !ok || ce.Code != CodeProcessorBatchFailed {
+			return nil
+		}
+		if first == nil {
+			first = er.Error
+		}
+	}
+	return first
 }

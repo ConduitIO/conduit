@@ -36,6 +36,7 @@ import (
 	"github.com/conduitio/conduit/pkg/lifecycle/recoverytrack"
 	"github.com/conduitio/conduit/pkg/pipeline"
 	"github.com/conduitio/conduit/pkg/plugin"
+	"github.com/conduitio/conduit/pkg/processor/panicguard"
 	"github.com/sourcegraph/conc/pool"
 )
 
@@ -815,6 +816,21 @@ func (w *Worker) doTaskAttempt(
 				return cerrors.Errorf("source finished but failed to tear down: %w", tdErr)
 			}
 			return nil
+		}
+		// Invariant 3: a batch that a processor failed as a whole is replayed
+		// (ProcessorTask.Do returns the error, nothing is acked or nacked). Say
+		// which source and position the replay is for, as Nack does for a nack the
+		// DLQ refused, so the recovery tracker counts a replay that makes no
+		// progress and pipelines.error-recovery.max-same-record-retries can
+		// bound it. Without the origin the run is an "other" recovery, which is
+		// never counted, and a batch that fails on every attempt loops forever.
+		// guard: funnel-batch-failure-counted-by-recovery-bound tests=^TestRecoveryBound_V2_BatchFailure
+		if ce, ok := conduiterr.Get(err); ok && ce.Code.Reason() == panicguard.CodeProcessorBatchFailed.Reason() {
+			if ps := b.originalBatch().positions; len(ps) > 0 {
+				nacked := pipeline.NewNackedError(err)
+				pipeline.AttributeNack(nacked, w.Progress.ID(), ps[0])
+				err = nacked
+			}
 		}
 		return cerrors.Errorf("task %s: %w", t.ID(), err)
 	}
