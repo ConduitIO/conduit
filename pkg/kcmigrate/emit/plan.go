@@ -68,6 +68,7 @@ type Plan struct {
 	mysql      *mysqlState         // what the MySQL kinds recorded, for the mysql-pipeline finisher
 	jdbc       *jdbcState          // what the JDBC source kinds recorded, for the jdbc-source-pipeline finisher
 	sinkConn   *sinkState          // what the JDBC sink kinds recorded, for the jdbc-sink finisher
+	dbzSt      *dbzState           // what the Debezium Postgres kinds recorded, for the debezium-postgres finisher
 	// literalSecret: a kind saw a literal secret inside a value that is not a
 	// secret key (a password in a JDBC URL), see SawLiteralSecret.
 	literalSecret bool
@@ -557,6 +558,13 @@ func (p *Plan) references(ref string) bool {
 		for _, v := range c.Settings {
 			if strings.Contains(v, ref) {
 				return true
+			}
+		}
+		for _, pr := range c.Processors {
+			for _, v := range pr.Settings {
+				if strings.Contains(v, ref) {
+					return true
+				}
 			}
 		}
 	}

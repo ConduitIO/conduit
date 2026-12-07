@@ -38,7 +38,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
           go-version-file: 'go.mod'
 
@@ -53,12 +53,12 @@ jobs:
       fail-fast: false
       matrix:
         version: ['2.7.4', '3.7.0']
-        variant: ['messages-refused', 'messages-skipped']
+        variant: ['messages-refused', 'messages-skipped', 'truncate-refused']
     steps:
       - uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
           go-version-file: 'go.mod'
 

@@ -45,6 +45,7 @@ package enginefatal
 import (
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
+	"github.com/conduitio/conduit/pkg/plugin"
 	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl"
 	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/debezium/dbzcodes"
 	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/field"
@@ -73,6 +74,14 @@ import (
 // an engine-origin marker that a plugin string cannot forge.
 var fatalCodes = []entry{
 	{
+		// The destination's protocol (v1 or v2) cannot carry an integer outside
+		// +-(2^53-1) exactly, so the write of that record is refused (#3668).
+		Code: plugin.CodeIntegerNotRepresentable,
+		Argument: "Raised from the Go type and value of an integer in the record and the protocol the " +
+			"destination negotiated; no I/O. The same record is refused on every replay, so under the " +
+			"halting DLQ a recoverable error would loop the pipeline in Recovering on the same record.",
+	},
+	{
 		// A processor panicked: its state is unknown after a panic, so the engine
 		// does not call it again (#3478). The justification is the unknown state,
 		// not that the record is deterministic.
@@ -88,6 +97,17 @@ var fatalCodes = []entry{
 		Code: panicguard.CodeProcessorTimeout,
 		Argument: "State is unknown after a termination, same argument as a panic; " +
 			"the engine does not call the guest again.",
+	},
+	{
+		// A processor returned a result of the wrong length for the call (#3016):
+		// the result is positional, so none of it can be used, and a processor that
+		// breaks its contract has an unknown state, so the engine does not call it
+		// again.
+		Code: panicguard.CodeProcessorBatchContract,
+		Argument: "Raised by comparing the length of the result with the number of records of the call; " +
+			"a function of the processor's code and the input, no I/O. A processor that returned the wrong " +
+			"length for a batch does so for the same batch on every replay, and its state is unknown, so the " +
+			"engine does not call it again.",
 	},
 	// The next five are the deterministic failures of the processors that
 	// `conduit migrate kafka-connect` emits for SMT chains (A4 of

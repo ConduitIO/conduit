@@ -173,9 +173,11 @@ Versioning (flagged per CLAUDE.md: "Never change `conduit-connector-protocol` wi
   - wrappers and decorators on the engine's path (the built-in adapter, the sandbox, any middleware) must forward the
     assertion or lag would silently disappear for built-ins. A test enumerates every wrapper of a source plugin in
     `pkg/plugin/connector` and asserts `SourceLagger` passes through each (see the test plan).
-- `conduit-connector-sdk` gains the optional `SourceWithLag` interface, which the SDK server detects by type assertion. A
+- `conduit-connector-sdk` gains the optional `SourceWithLag` interface, which the SDK server detects by type assertion.
+  A
   connector that does not implement it is unchanged. No connector is forced to move.
-- The deprecation policy in CLAUDE.md (announce, warn, remove over two minor versions) is not triggered because nothing is
+- The deprecation policy in CLAUDE.md (announce, warn, remove over two minor versions) is not triggered because nothing
+  is
   removed.
 
 ### Engine metrics
@@ -226,7 +228,8 @@ false page on every quiet table.
 
 The idle false positive is not only a time-lag problem. The verified Postgres row above shows `lag_bytes` of 1.6 MB
 immediately after the slot was advanced to the head, because unrelated writes moved the head. The Postgres runbook
-therefore alerts on lag **growth with `active = false` or no `last_read` progress**, and on `retention_state`, never on an
+therefore alerts on lag **growth with `active = false` or no `last_read` progress**, and on `retention_state`, never on
+an
 absolute byte count alone.
 
 ### The poller
@@ -346,13 +349,15 @@ This change is read-only with respect to the data path. Stated so a reviewer can
 
 ## Alternatives considered
 
-1. **Scrape each connector's own `/metrics`.** Rejected. Standalone plugins are separate processes with no agreed port, the
+1. **Scrape each connector's own `/metrics`.** Rejected. Standalone plugins are separate processes with no agreed port,
+   the
    engine already is the scrape target, and a second endpoint doubles the operator's configuration. Built-in connectors
    would have two paths.
 2. **Engine opens its own connection to the source system.** Rejected. It gives the engine the database credentials for
    every connector, spreads connector-specific SQL into the engine, and breaks the "never a privileged integration for one
    vendor" rule. The connector already has the credentials and the knowledge.
-3. **A generic `map<string, double>` of named measures on the protocol.** Rejected for the allow-list problem above. If a
+3. **A generic `map<string, double>` of named measures on the protocol.** Rejected for the allow-list problem above. If
+   a
    fourth kind of measure appears, it earns a field.
 4. **Put lag on the `Run` stream as a periodic response message.** Rejected. It changes the hot message every plugin
    implements, ties the cadence to the read loop (an idle source stops reporting exactly when it matters), and a version

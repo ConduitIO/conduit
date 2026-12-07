@@ -192,7 +192,8 @@ Both are fixed, not deferred.
 
 - **C. Position drop on file reconciliation** (#3605 `5084a3a82`, opt-in changed in `c00fda55d`). Refused at startup,
   pipeline left as stored and stopped, rename hint when the new connector has the same type, plugin and settings. The
-  explicit opt-in is the server flag `--pipelines.allow-position-reset=<ids>`, not a pipeline config field (below). The test
+  explicit opt-in is the server flag `--pipelines.allow-position-reset=<ids>`, not a pipeline config field (below). The
+  test
   `TestKafka_RenamedSourceInPipelinesPath_RefusedAtRestart` runs a real build
   against real Kafka and fails on `c8ad31b9`.
 - **D. Orphaned legacy file pipeline resumed** (#3606 `46e6a834b`). Three-state decision above. The first-version text
@@ -209,7 +210,8 @@ Both are fixed, not deferred.
   go into the v0.22.x and v0.20.x patches. A field left in a file is also a standing opt-in: every later rename resets
   positions with no refusal. The flag needs no schema change, backports cleanly, and follows the `allowLiveRestartApply`
   model (an operator setting, not something a file or an API caller carries). Decision: flag, no ADR, config version stays
-  2.2 (the files are identical to the merge base). The CLI's `--allow-position-reset` stays: it binds one reviewed plan by
+  2.2 (the files are identical to the merge base). The CLI's `--allow-position-reset` stays: it binds one reviewed plan
+  by
   hash on a live apply, a different surface, and the two do not interact.
 - A side effect of the D fix: pipelines deployed on v0.17 to v0.22 have no record, so they come up **stopped, once**, after
   the upgrade, with `provisioning.pipeline_origin_unknown`. `conduit pipelines apply <file> --yes` claims them. This is

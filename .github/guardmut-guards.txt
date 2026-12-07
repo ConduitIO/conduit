@@ -5,6 +5,7 @@
 # renamed) and when a marker is missing here. The workflow also fails a PR that
 # removes a line from this file unless its body has `guardmut-removed: <reason>`.
 # Sorted; one name per line.
+classic-destination-integer-refusal-nacked
 classic-dlq-engine-fatal-code-degrades
 classic-processor-panic-nacks-and-stops
 classic-processor-unusable-result-degrades
@@ -19,6 +20,7 @@ connector-create-rollback-pipeline-ids
 connector-delete-force-does-not-skip-running-check
 connector-delete-hook-before-record-removal
 connector-destination-delete-hook-marks-instance
+connector-destination-integer-refusal-coded
 connector-forget-no-store-write-in-txn
 connector-instance-prepareset-lock
 connector-instance-snapshot-lock
@@ -51,6 +53,7 @@ cutover-config-recheck-at-rerun
 cutover-connector-config-unchanged
 cutover-connector-name-one-segment
 cutover-connector-streaming
+cutover-debezium-publication-unrestricted
 cutover-failure-modes-after-stop
 cutover-failure-modes-at-pass
 cutover-failure-modes-at-prepare
@@ -89,6 +92,12 @@ dlq-engine-fatal-code-degrades
 engine-fatal-code-classified
 fetch-loop-stops-after-done
 funnel-ack-rejects-empty-position
+funnel-batch-failure-counted-by-recovery-bound
+funnel-batch-failure-replays-batch
+funnel-destination-integer-refusal-nacked
+funnel-destination-integer-refusal-nacked-ahead
+funnel-destination-integer-refusal-nacked-batch
+funnel-destination-integer-refusal-unacked-rollback
 funnel-dlq-closed-by-last-worker
 funnel-dlq-writes-serialised
 funnel-drain-ctx-aware-shared-lock
@@ -112,8 +121,14 @@ importapi-position-backstop
 importapi-position-check-before-stop
 init-legacy-id-alias
 init-position-reset-refused
+kc-accept-codes-carry-over
 kc-delete-keeps-offsets
 kc-delete-rechecks-position
+kc-rest-accept-codes-known
+kc-rest-carry-over-new-finding
+kc-rest-carry-over-old-format
+kc-rest-gap-code-only-when-header-suffices
+kc-rest-no-blanket-accept
 kc-soft-delete-keeps-position
 latest_schema_matches
 legacy-id-alias
@@ -168,6 +183,9 @@ pipeline-instance-write-lock
 pipeline-nack-without-reason-fails-closed
 pipeline-restore-processor-ids-no-store-write-in-txn
 position-reset-refused
+processor-batch-result-length
+processor-condition-passthrough-in-place
+processor-condition-result-in-place
 processor-create-rollback-connector-ids
 processor-create-rollback-forget
 processor-create-rollback-pipeline-ids
@@ -185,6 +203,7 @@ processor-panic-recovered
 processor-restore-config-no-store-write-in-txn
 processor-restore-no-overwrite
 processor-restore-no-store-write-in-txn
+processor-result-longer-than-input
 processor-teardown-abandoned-coded
 processor-teardown-bounded
 processor-update-rollback-restore-config
@@ -197,9 +216,12 @@ provisioning-export-pipeline-snapshot
 provisioning-export-processor-snapshot
 provisioning-importapi-mark-released-before-start
 provisioning-importapi-mark-required
+provisioning-importapi-requires-enriched
 provisioning-importapi-stop-and-wait
+provisioning-importapi-stop-failed
 provisioning-importapi-write-lock
 provisioning-position-snapshot
+recovery-batch-failure-bounded-when-off
 recovery-bound-allows-limit-restarts
 recovery-bound-degrade-classic
 recovery-bound-degrade-v2

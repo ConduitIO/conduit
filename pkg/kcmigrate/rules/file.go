@@ -34,6 +34,12 @@ const (
 	ScopeWorker = "worker" // worker properties
 )
 
+// Values of Default.When.
+const (
+	WhenTransforms   = "transforms"
+	WhenNoTransforms = "no-transforms"
+)
+
 // PipelineNone marks a class that produces no pipeline.
 const PipelineNone = "none"
 
@@ -59,6 +65,13 @@ type File struct {
 	// requires a certification entry for each.
 	Emits []Emit `yaml:"emits"`
 	Keys  []Rule `yaml:"keys"`
+	// WithTransforms are the rules of a connector that sets single message
+	// transforms (a non-empty transforms key): each replaces the rule of
+	// Keys for the same key. A class whose pipeline shape depends on whether
+	// transforms are present (Debezium Postgres: Debezium-compatible output
+	// cannot apply them) states the other shape here. A rule with shared: true
+	// defers its key to the shared rules.
+	WithTransforms []Rule `yaml:"withTransforms"`
 	// Defaults are the upstream defaults Conduit does not share. Each one
 	// adds a connector-level note when its key is absent, because an absent
 	// key has no entry to carry the difference (mapping design, "Absent keys
@@ -80,6 +93,7 @@ type File struct {
 	Every *Outcome `yaml:"every"`
 
 	name     string // file name, for errors
+	alt      *File  // the withTransforms rules, indexed
 	exact    map[string]*Rule
 	prefixes []*Rule // longest first
 	regexes  []*Rule
@@ -99,6 +113,13 @@ type Default struct {
 	// CoveredBy names the code of another note of this file that already
 	// covers the difference, so per-key notes would be noise.
 	CoveredBy string `yaml:"coveredBy"`
+	// When limits the default to connectors without ("no-transforms") or with
+	// ("transforms") a non-empty transforms key; empty means both.
+	When string `yaml:"when"`
+	// Same says the class's output has no difference from the upstream
+	// default, so it adds no note and replaces the shared file's note for the
+	// same key (the shared file describes Conduit's usual output).
+	Same bool `yaml:"same"`
 }
 
 // NoteSpec is a connector-level note in rule data.
@@ -145,6 +166,8 @@ type Rule struct {
 	Lint []string `yaml:"lint"`
 	// Secret marks the value as a secret whatever its name.
 	Secret bool `yaml:"secret"`
+	// Shared, in withTransforms only, defers the key to the shared rules.
+	Shared bool `yaml:"shared"`
 	// AliasOf names the current name of a legacy key. The key is handled as
 	// that key and additionally reports kc.key_deprecated.
 	AliasOf string `yaml:"aliasOf"`
@@ -241,24 +264,7 @@ func (f *File) validate() error {
 	fail := func(format string, args ...any) {
 		errs = append(errs, cerrors.Errorf("%s: "+format, append([]any{f.name}, args...)...))
 	}
-	if f.RulesVersion != 1 {
-		fail("rulesVersion must be 1")
-	}
-	switch f.Scope {
-	case ScopeSource, ScopeSink:
-		if f.Class == "" {
-			fail("scope %s needs a class", f.Scope)
-		}
-	case ScopeShared, ScopeWorker:
-		if f.Class != "" || len(f.Emits) > 0 {
-			fail("scope %s has no class and no emits", f.Scope)
-		}
-	default:
-		fail("unknown scope %q", f.Scope)
-	}
-	if f.Upstream.Name == "" || f.Upstream.Version == "" {
-		fail("upstream needs name and version")
-	}
+	errs = append(errs, f.validateHeader()...)
 	errs = append(errs, f.validatePipeline()...)
 	seen := map[string]bool{}
 	for i := range f.Keys {
@@ -278,6 +284,7 @@ func (f *File) validate() error {
 			fail("key %s: %v", id, err)
 		}
 	}
+	errs = append(errs, f.validateWithTransforms()...)
 	errs = append(errs, f.validateDefaults()...)
 	for _, r := range f.Keys {
 		if r.AliasOf != "" && !seen[r.AliasOf] {
@@ -285,6 +292,68 @@ func (f *File) validate() error {
 		}
 	}
 	return cerrors.Join(errs...)
+}
+
+// validateHeader checks the file's version, scope, class and upstream.
+func (f *File) validateHeader() []error {
+	var errs []error
+	fail := func(format string, args ...any) {
+		errs = append(errs, cerrors.Errorf("%s: "+format, append([]any{f.name}, args...)...))
+	}
+	if f.RulesVersion != 1 {
+		fail("rulesVersion must be 1")
+	}
+	switch f.Scope {
+	case ScopeSource, ScopeSink:
+		if f.Class == "" {
+			fail("scope %s needs a class", f.Scope)
+		}
+	case ScopeShared, ScopeWorker:
+		if f.Class != "" || len(f.Emits) > 0 {
+			fail("scope %s has no class and no emits", f.Scope)
+		}
+	default:
+		fail("unknown scope %q", f.Scope)
+	}
+	if f.Upstream.Name == "" || f.Upstream.Version == "" {
+		fail("upstream needs name and version")
+	}
+	return errs
+}
+
+// validateWithTransforms checks the withTransforms rules like keys, and that a
+// shared rule has nothing else.
+func (f *File) validateWithTransforms() []error {
+	var errs []error
+	fail := func(format string, args ...any) {
+		errs = append(errs, cerrors.Errorf("%s: "+format, append([]any{f.name}, args...)...))
+	}
+	altSeen := map[string]bool{}
+	for i := range f.WithTransforms {
+		r := &f.WithTransforms[i]
+		id := r.Key.String()
+		if altSeen[id] {
+			fail("withTransforms key %s has two rules", id)
+		}
+		altSeen[id] = true
+		if r.Shared {
+			if r.Status != "" || r.Emit != nil || len(r.Values) > 0 || r.AliasOf != "" {
+				fail("withTransforms key %s: a shared rule has nothing else", id)
+			}
+			if r.Key.Regex != "" {
+				if re, err := regexp.Compile(r.Key.Regex); err != nil {
+					fail("withTransforms key %s: regex: %v", id, err)
+				} else {
+					r.re = re
+				}
+			}
+			continue
+		}
+		for _, err := range r.validate() {
+			fail("withTransforms key %s: %v", id, err)
+		}
+	}
+	return errs
 }
 
 func (f *File) validateDefaults() []error {
@@ -309,8 +378,13 @@ func (f *File) validateDefaults() []error {
 		}
 	}
 	for _, d := range f.Defaults {
-		if d.Key == "" || (d.Note == nil) == (d.CoveredBy == "") {
-			fail("default %q needs a key and exactly one of note, coveredBy", d.Key)
+		switch d.When {
+		case "", WhenTransforms, WhenNoTransforms:
+		default:
+			fail("default %q: when must be %q or %q", d.Key, WhenTransforms, WhenNoTransforms)
+		}
+		if d.Key == "" || d.choices() != 1 {
+			fail("default %q needs a key and exactly one of note, coveredBy, same", d.Key)
 			continue
 		}
 		if d.CoveredBy != "" && !noteCodes[d.CoveredBy] {
@@ -323,6 +397,17 @@ func (f *File) validateDefaults() []error {
 		}
 	}
 	return errs
+}
+
+// choices counts how many of note, coveredBy and same the default sets.
+func (d Default) choices() int {
+	n := 0
+	for _, set := range []bool{d.Note != nil, d.CoveredBy != "", d.Same} {
+		if set {
+			n++
+		}
+	}
+	return n
 }
 
 func (r *Rule) validate() []error {
@@ -416,8 +501,8 @@ func (r *Rule) validateBranch(i int, values map[string]bool) []error {
 	switch {
 	case b.Otherwise && !last, !b.Otherwise && last:
 		errs = append(errs, cerrors.New("values must end with exactly one otherwise branch"))
-	case b.Otherwise && (b.Status != kcmigrate.StatusUnsupported || !b.Blocking || b.Code != kcmigrate.CodeKeyUnsupported.Reason()):
-		errs = append(errs, cerrors.New("the otherwise branch must be unsupported, blocking, kc.key_unsupported"))
+	case b.Otherwise && (b.Status != kcmigrate.StatusUnsupported || !b.Blocking || !otherwiseCode(b.Code)):
+		errs = append(errs, cerrors.New("the otherwise branch must be unsupported, blocking, kc.key_unsupported or kc.debezium_mode_refused"))
 	case !b.Otherwise && len(b.Match) == 0 && b.Pattern == "":
 		errs = append(errs, cerrors.New("a value branch needs match or pattern"))
 	case b.Otherwise && (len(b.Match) > 0 || b.Pattern != ""):
@@ -552,4 +637,11 @@ func (n NoteSpec) valid() bool {
 	}
 	_, ok := conduiterr.LookupCode(n.Code)
 	return ok && strings.HasPrefix(n.Code, "kc.") && n.Reason != "" && (!n.Blocking || n.Fix != "")
+}
+
+// otherwiseCode reports whether code may be the code of an otherwise branch:
+// kc.key_unsupported, or kc.debezium_mode_refused for a Debezium Postgres
+// setting whose refusal needs a named acceptance.
+func otherwiseCode(code string) bool {
+	return code == kcmigrate.CodeKeyUnsupported.Reason() || code == kcmigrate.CodeDebeziumModeRefused.Reason()
 }

@@ -1,0 +1,38 @@
+version: "2.2"
+pipelines:
+  - id: shop-selection
+    status: stopped
+    description: Migrated from Kafka Connect connector "shop-selection" (io.debezium.connector.postgresql.PostgresConnector) by conduit <VERSION>; report sha256:<REPORT_SHA256>
+    connectors:
+      - id: source
+        type: source
+        plugin: builtin:postgres
+        settings:
+          cdcMode: logrepl
+          debezium.compat: ${KC_SHOP_SELECTION_DEBEZIUM_COMPAT}
+          debezium.enabled: "true"
+          debezium.topic.prefix: shop
+          logrepl.publicationName: conduit_shop_selection_d050ac10
+          logrepl.slotName: conduit_shop_selection_d050ac10
+          sdk.schema.extract.key.enabled: "false"
+          sdk.schema.extract.payload.enabled: "false"
+          snapshotMode: never
+          tables: customers,orders
+          url: ${KC_SHOP_SELECTION_SOURCE_URL}
+      - id: destination
+        type: destination
+        plugin: builtin:kafka
+        settings:
+          acks: all
+          servers: ${KC_SHOP_SELECTION_DESTINATION_SERVERS}
+        processors:
+          - id: debezium-encode
+            plugin: debezium.encode
+            settings:
+              debezium.compat: ${KC_SHOP_SELECTION_DEBEZIUM_COMPAT}
+              debezium.extended.headers.enabled: ${KC_SHOP_SELECTION_DEBEZIUM_EXTENDED_HEADERS}
+              key.converter: json
+              value.converter: json
+    dead-letter-queue:
+      window-size: 1
+      window-nack-threshold: 0

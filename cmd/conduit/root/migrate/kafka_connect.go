@@ -51,7 +51,7 @@ type KafkaConnectFlags struct {
 	Format     string   `long:"format" usage:"input format instead of detection: properties, json or rest-export"`
 	Strict     bool     `long:"strict" usage:"also fail (exit 2) on approximated entries and accepted gaps"`
 	AcceptGaps bool     `long:"accept-gaps" usage:"do not fail on blocking entries; record them in the report's acceptedGaps"`
-	AcceptCode []string `long:"accept-gap-code" usage:"with --accept-gaps, also accept the entry or note with this code (repeatable); --accept-gaps alone does not accept a note that reports a silent change of stored data (kc.output_shape_differs for Debezium MySQL; kc.default_differs and kc.delivery_semantics_differ for the JDBC sink) or the transform chain codes kc.smt_unsupported, kc.smt_class_unverified, kc.smt_debezium_output (the pipeline would run without the chain Kafka Connect applied) and kc.smt_converter_default (the chain's values differ)"`
+	AcceptCode []string `long:"accept-gap-code" usage:"with --accept-gaps, also accept the entry or note with this code (repeatable); --accept-gaps alone does not accept a note that reports a silent change of stored data (kc.output_shape_differs for Debezium MySQL; kc.resume_unavailable for Debezium Postgres, whose pipeline starts at its own replication slot; kc.default_differs and kc.delivery_semantics_differ for the JDBC sink) or the transform chain codes kc.smt_unsupported, kc.smt_class_unverified, kc.smt_debezium_output (the pipeline would run without the chain Kafka Connect applied) and kc.smt_converter_default (the chain's values differ)"`
 	// Debezium Postgres offset import. In this version it only plans: it
 	// reads the offset and reports the resume point, and needs --dry-run,
 	// because a pipeline that imports an offset needs the slot and identity
@@ -198,7 +198,7 @@ func (c *KafkaConnectCommand) ExecuteWithResult(ctx context.Context) (cecdysis.O
 		// pipeline that imports an offset nobody proved (invariant 3).
 		if !c.flags.DryRun {
 			ce := conduiterr.New(kcmigrate.CodeCutoverRequired, "--import-offset needs --dry-run in this version: the cutover that proves the offset is not available yet")
-			ce.Suggestion = "add --dry-run to see where the pipeline would resume. Without --import-offset the migration re-snapshots, which needs --accept-gaps for the blocking entries"
+			ce.Suggestion = "add --dry-run to see where the pipeline would resume. Without --import-offset the pipeline starts at its own replication slot (a Debezium Postgres connector has no snapshot in Debezium mode, any other class may re-read its source), and the blocking entries and notes need --accept-gaps, some of them with --accept-gap-code"
 			return cecdysis.Outcome{}, ce
 		}
 		imports, err = offsetImports(ctx, inputs, format, offsetFlags{

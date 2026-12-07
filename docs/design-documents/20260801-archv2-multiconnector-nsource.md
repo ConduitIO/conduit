@@ -14,7 +14,8 @@ Removes the multi-source guard in `buildSourceTasks` (`pkg/lifecycle-poc/service
 previously rejected any pipeline with more than one source connector. In its place:
 
 - **One `funnel.Worker` per source.** Each worker owns its own source, its own per-connector
-  processors, and a handle on the pipeline's one shared DLQ. Nothing new needed to be built for this part — each worker was
+  processors, and a handle on the pipeline's one shared DLQ. Nothing new needed to be built for this part — each worker
+  was
   already its own terminal acker; the only change is that `runPipeline` now spawns N of them instead
   of one.
 - **A new `funnel.Sink` type** owns the shared, destination-side portion of the task graph

@@ -1,0 +1,24 @@
+{
+  "name": "shop-selection",
+  "config": {
+    "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+    "tasks.max": "1",
+    "database.hostname": "postgres.internal.example",
+    "database.port": "5432",
+    "database.user": "postgres",
+    "database.password": "PLACEHOLDER_SECRET_DB_PASSWORD",
+    "database.dbname": "shop",
+    "plugin.name": "pgoutput",
+    "topic.prefix": "shop",
+    "table.include.list": "public.customers,public.orders",
+    "table.whitelist": "public.orders",
+    "table.exclude.list": "public.orders",
+    "schema.exclude.list": "audit",
+    "schema.include.list": "public",
+    "signal.data.collection": "public.dbz_signal",
+    "publication.name": "shop_cdc",
+    "publication.autocreate.mode": "disabled",
+    "key.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "value.converter": "org.apache.kafka.connect.json.JsonConverter"
+  }
+}

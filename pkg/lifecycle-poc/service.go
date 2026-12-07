@@ -1382,6 +1382,11 @@ func (s *Service) buildRunnablePipeline(
 	ctx context.Context,
 	pl *pipeline.Instance,
 ) (*runnablePipeline, error) {
+	// Tasks are built from one detached copy of the instance; rp keeps the live
+	// one, which the status calls need. See checkStart for why (#3666).
+	live := pl
+	pl = pl.Snapshot()
+
 	// Invariant 3 (#3137): refuse before anything is built.
 	if err := s.checkConnectorsStartable(ctx, pl); err != nil {
 		return nil, err
@@ -1492,7 +1497,7 @@ func (s *Service) buildRunnablePipeline(
 	}
 
 	rp := &runnablePipeline{
-		pipeline:  pl,
+		pipeline:  live,
 		workers:   workers,
 		sourceIDs: sourceIDs,
 		sink:      sink,
@@ -2750,14 +2755,17 @@ func (s *Service) recoverPipeline(ctx context.Context, rp *runnablePipeline, cau
 	// Whatever the recovery returns without restarting, the run is
 	// finishing again afterwards.
 	defer s.setPhase(rp, phaseFinishing)
+	// The recovery runs in the cleanup goroutine while an in-place apply may
+	// rename the pipeline, so the name comes from a copy (#3666).
+	name := rp.pipeline.Snapshot().Config.Name
 	if !s.metricsDisabled {
-		measure.PipelineRecoveringCount.WithValues(rp.pipeline.Config.Name).Inc()
+		measure.PipelineRecoveringCount.WithValues(name).Inc()
 	}
 	// Counted whether or not metrics are enabled: the count drives the status
 	// message, the warning and the degrade.
 	recovery := rp.recovery.RecordRecovery(cause)
 	if !s.metricsDisabled {
-		measure.PipelineRecoveriesCounter.WithValues(rp.pipeline.Config.Name, recovery.Cause).Inc()
+		measure.PipelineRecoveriesCounter.WithValues(name, recovery.Cause).Inc()
 	}
 	recoverytrack.Log(ctx, s.logger, rp.pipeline.ID, recovery, s.errRecoveryCfg.MaxSameRecordRetries)
 

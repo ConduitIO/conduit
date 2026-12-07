@@ -42,10 +42,10 @@ reference such as `${file:/secrets/db:password}` is a pointer, not a secret, and
 
 ## Served in this release
 
-`GET /`, `GET /health`, `GET /connector-plugins` (the connector classes `conduit migrate kafka-connect` can
-translate; a class that is listed is a class that is accepted), `GET /connectors` (with `expand=status` and
-`expand=info`), and for one connector `GET /connectors/{name}`, `/config`, `/status`, `/tasks`,
-`/tasks/{id}/status` and `/topics`.
+`GET /`, `GET /health`, `GET /connector-plugins` (the connector classes `conduit migrate kafka-connect` has rules
+for; a class that is listed is not a class a create accepts, see "Creating and changing a connector"), `GET /connectors`
+(with `expand=status` and `expand=info`), and for one connector `GET /connectors/{name}`, `/config`, `/status`,
+`/tasks`, `/tasks/{id}/status` and `/topics`.
 
 Errors use Kafka Connect's body, `{"error_code": 404, "message": "..."}`. Refusals made by Conduit add
 `conduit_code`, `config_path` and `suggestion` beside them.
@@ -55,8 +55,9 @@ A connector has exactly one task: Conduit runs one source or one destination per
 ## Creating and changing a connector
 
 `POST /connectors` and `PUT /connectors/{name}/config` translate the connector config with the rules of
-`conduit migrate kafka-connect` and create or update one pipeline, `kc-<name>` (the name lowercased, runs of other
-characters as one dash). The response shapes and status codes are Kafka Connect's: `201` with a `Location` header for
+`conduit migrate kafka-connect` and, only when the translation has no blocking finding, create or update one pipeline,
+`kc-<name>` (the name lowercased, runs of other characters as one dash). No real connector class translates without
+one today; see below. The response shapes and status codes are Kafka Connect's: `201` with a `Location` header for
 a create (a `PUT` of an unknown name creates), `200` for an update, `409` for a `POST` of a name that exists.
 `GET .../config` returns the config exactly as it was sent, plus `name`.
 
@@ -64,14 +65,80 @@ A request is **refused, never accepted and run as something else**:
 
 - the class is not one `GET /connector-plugins` lists: `400`, `kc.connector_class_unsupported` (Kafka Connect answers
   `500`; `400` is deliberate, since a `500` tells a client to retry);
-- the translation has a blocking finding: `400`, `kc.rest.translation_blocked`. The first three findings are in the
-  error `message` itself (Terraform and Kafka UI show only that), and every finding (code, config path, reason, fix)
-  is in `report`. There is no way to accept a gap through REST; run `conduit migrate kafka-connect
-  --accept-gaps` and provision the result instead;
+- the translation has a blocking finding that no header accepts: `400`, `kc.rest.translation_blocked`. The first three
+  findings are in the error `message` itself (Terraform and Kafka UI show only that), and every finding (code, config
+  path, reason, fix, and whether a header accepts it) is in `report`. There is no blanket accept through REST; run
+  `conduit migrate kafka-connect --accept-gaps` and provision the result for a finding no header accepts;
+- the translation is blocked only by findings that can be accepted by naming their code, and the request did not name
+  them all: `400`, `kc.rest.gap_acceptance_required`. See _Accepting named gaps_ below;
+- the `Conduit-Accept-Gap-Codes` header holds a code that accepts nothing, an empty code, or a value that is too long:
+  `400`, `kc.rest.accept_gap_code_invalid`;
 - a secret key holds a plain value: `400`, `kc.rest.literal_secret`.
 
-Most real connector classes are blocked today, because migrate does not translate their converters or reproduce their
-output shape yet. Run `conduit migrate kafka-connect` on the same config to see the same findings as a report.
+**No real connector class is accepted without naming its gaps.** A create succeeds only when migrate translates the
+config with no blocking finding left that the request does not accept, and every class `GET /connector-plugins` lists
+carries one. Without the `Conduit-Accept-Gap-Codes` header each is refused, with `kc.rest.translation_blocked` or, for
+a class whose gaps can all be accepted by name, `kc.rest.gap_acceptance_required` (a config with a plain secret meets
+`kc.rest.literal_secret` first). With the header, only the JDBC sink can be created today, by naming
+`kc.default_differs` (and `kc.delivery_semantics_differ` for an upsert); every other class carries a finding no code
+accepts:
+
+| Class | Blocked by, whatever the config says |
+| --- | --- |
+| `io.debezium.connector.postgresql.PostgresConnector` | the findings of its migration: the output it writes, where the pipeline starts, the Debezium version |
+| `io.debezium.connector.mysql.MySqlConnector` | `kc.output_shape_differs`: NULL and DECIMAL values are coerced |
+| `io.confluent.connect.jdbc.JdbcSourceConnector` | `kc.output_shape_differs`: the pipeline writes OpenCDC records, not the connector's flat rows |
+| `io.confluent.connect.jdbc.JdbcSinkConnector` | `kc.default_differs`, `kc.delivery_semantics_differ`: how a tombstone, a key change and `pk.mode=none` are written; every combination of its modes is refused |
+| `io.confluent.connect.elasticsearch.ElasticsearchSinkConnector` | `kc.setting_required`: the cluster version, which no Kafka Connect key states |
+| `io.confluent.connect.s3.S3SinkConnector` | `kc.output_shape_differs`: object names and layout |
+| `org.apache.kafka.connect.mirror.MirrorSourceConnector` | `kc.offsets_not_migrated`, `kc.output_shape_differs` |
+
+`TestCreate_NoRealClassIsAcceptedToday` pins the answer without the header and `TestCreate_GapAcceptanceByClass`
+with it; when a class changes, the tests and this table change together. Run `conduit migrate kafka-connect` on the
+same config to see the same findings as a report, and `--accept-gaps` to write the pipeline.
+
+### Accepting named gaps
+
+Some blocking findings are gaps an operator can decide to live with: the pipeline runs, and one stated thing differs
+from Kafka Connect (the JDBC sink's `kc.default_differs`, a Debezium Postgres pipeline that starts at its own
+replication slot, `kc.resume_unavailable`). `conduit migrate kafka-connect` accepts such a finding with
+`--accept-gaps --accept-gap-code <code>`. Over REST the same decision is made by one request header:
+
+```text
+Conduit-Accept-Gap-Codes: kc.default_differs,kc.delivery_semantics_differ
+```
+
+- It applies to `POST /connectors` and `PUT /connectors/{name}/config`. A stock Kafka Connect client does not send it.
+- Only the codes it names are accepted. A finding that no code accepts (`kc.setting_required`, `kc.key_unsupported`
+  and most others) still refuses the request with `kc.rest.translation_blocked`, whatever the header says: there is
+  no blanket accept over REST. Naming a code accepts only the findings that need that named acceptance, not another
+  finding that happens to share the code.
+- The codes are the ones `--accept-gap-code` takes and that `--accept-gaps` alone does not accept:
+  `kc.smt_unsupported`, `kc.smt_class_unverified`, `kc.smt_converter_default`, `kc.smt_debezium_output`,
+  `kc.debezium_mode_refused`, `kc.publication_unverified`, `kc.output_shape_differs`, `kc.resume_unavailable`,
+  `kc.offsets_not_migrated`, `kc.default_differs`, `kc.delivery_semantics_differ`, `kc.write_method_differs` and
+  `kc.document_id_differs`. Naming a code the config does not need is ignored; naming one that is not in this list is
+  `400` `kc.rest.accept_gap_code_invalid`.
+- Without the header, or with some of the codes, a blocked create answers `400` `kc.rest.gap_acceptance_required` when
+  the named codes would be enough. `report` lists each finding that is left with `acceptable` and the exact header for
+  it (`accept_header`); the body's `accept_header` is the one header that accepts them all. Read each reason first:
+  accepting a code means the pipeline does what the reason says. When any finding left cannot be accepted by name the
+  answer is `400` `kc.rest.translation_blocked`, `unacceptable_codes` lists those codes, and the config has to change.
+- A `400` `kc.rest.gap_acceptance_required` is not retryable: the same request gets the same answer. Resend with the
+  header, or change the config. `409` is kept for real conflicts: Connect's "already exists" and `kc.rest.conflict_retry`.
+- An accepted create is audited three ways: a `WARN` log line with the connector, pipeline and `accepted_gap_codes`; the
+  pipeline's description ends with `Gaps accepted over REST by Conduit-Accept-Gap-Codes: <codes>.`; and `GET
+  /conduit/connectors/{name}/report` lists the gaps in `acceptedGaps`. The response carries `Warning: 199 conduit
+  "kc.gaps_accepted"`.
+- The acceptance belongs to the config it was given with, and to the findings it was given for. The same config sent
+  again with no header (what Strimzi and Terraform do on every reconcile) keeps the stored acceptance and changes
+  nothing, but only while the translation holds no finding the stored acceptance does not cover: the record stores each
+  accepted finding's fingerprint (code, config path, reason), not just its code. After a rule upgrade that adds a
+  finding sharing an accepted code, or for a record written before findings were stored (codes only), the request is
+  refused with `400` `kc.rest.gap_reacceptance_required`, listing the findings to read and the header that accepts them.
+  A changed config has to name its codes again, and a different list of codes for the same config is a new generation
+  of the connector. At start, a stored acceptance that does not cover its translation is logged and the pipeline is
+  not updated.
 
 An update of a running connector is one atomic change: the pipeline is stopped and waited for (in-flight records
 drained, positions durably checkpointed), the new config is imported in one store transaction while the lifecycle
@@ -148,12 +215,14 @@ These exist in Kafka Connect and are deliberately deferred. They answer `501` wi
 
 ## Errors
 
-### `kc.rest.connector_class_missing`, `kc.rest.name_invalid`: HTTP 400
+### `kc.rest.connector_class_missing`, `kc.rest.name_invalid`: HTTP 400 or 409
 
-**Symptom.** A create is refused with one of these codes.
+**Symptom.** A create is refused with one of these codes: `400`, or `409` with `kc.rest.name_invalid` when the
+pipeline the name maps to already exists.
 
 **Diagnosis.** The config has no `connector.class`; or the name is empty, longer than 100 characters, has no letter
-or digit, or maps to a pipeline that belongs to another connector (`A_b` and `a-b` both become `kc-a-b`).
+or digit, or maps to a pipeline that belongs to another connector (`A_b` and `a-b` both become `kc-a-b`). The `409`
+is the last case: a pipeline `kc-<name>` exists that this connector did not create.
 
 **Remediation.** Set `connector.class` to a class `GET /connector-plugins` lists, or choose a name that differs from
 the other connector's by more than case and punctuation.
@@ -162,10 +231,45 @@ the other connector's by more than case and punctuation.
 
 **Symptom.** A create or update is refused and no pipeline was created or changed.
 
-**Diagnosis.** The class has no mapping, or the translation has a blocking finding. The body's `report` lists each
-finding with its code, config path, reason and fix. The same findings come from `conduit migrate kafka-connect`.
+**Diagnosis.** The class has no mapping, or the translation has a blocking finding that no header accepts. The body's
+`report` lists each finding with its code, config path, reason, fix and `acceptable`; `unacceptable_codes` lists the
+codes no header accepts. The same findings come from `conduit migrate kafka-connect`.
 
 **Remediation.** Fix the config path the finding names, or keep the connector on Kafka Connect.
+
+### `kc.rest.gap_acceptance_required`: HTTP 400
+
+**Symptom.** A create or update is refused with `400` and a `report` whose findings are all `acceptable: true`. No
+pipeline was created or changed.
+
+**Diagnosis.** The config translates, with gaps that can be accepted by naming their code, and the
+`Conduit-Accept-Gap-Codes` header did not name them all (or was not sent). Each finding says what would differ.
+
+**Remediation.** Read each finding. If the difference is acceptable for this connector, resend the request with the
+`accept_header` the body gives. If it is not, change the config or keep the connector on Kafka Connect. A `400` is not
+retryable: the same request gets the same answer.
+
+### `kc.rest.gap_reacceptance_required`: HTTP 400
+
+**Symptom.** A `PUT` or `POST` without the `Conduit-Accept-Gap-Codes` header of a config that was accepted before is
+refused with `400` and a `report` of findings, each with its `accept_header`. Nothing was created or changed.
+
+**Diagnosis.** The connector's stored acceptance does not cover what the translation holds now: a Conduit upgrade
+changed a rule so a finding that shares an accepted code is new, or the record was written before accepted findings
+were stored and holds only codes. Applying the stored codes would accept a gap nobody read.
+
+**Remediation.** Read each finding. If the difference is acceptable, resend with the `accept_header` the body gives; the
+record then stores the findings. If not, change the config or keep the connector on Kafka Connect.
+
+### `kc.rest.accept_gap_code_invalid`: HTTP 400
+
+**Symptom.** A create or update is refused naming `header Conduit-Accept-Gap-Codes`.
+
+**Diagnosis.** The header holds a code that is not one a request can accept (a typo, or a finding no code accepts), an
+empty item (`a,,b`), no code, or a value longer than 1 KiB. A header is never read as "accept nothing" or "accept something
+else".
+
+**Remediation.** Use codes from the list in the error's `suggestion`, separated by commas.
 
 ### `kc.rest.literal_secret`: HTTP 400
 
@@ -213,11 +317,21 @@ deleted Strimzi `KafkaConnector` leaves a pipeline that keeps running.
 
 **Symptom.** A write is refused with `409` and this code.
 
-**Diagnosis.** Another request for the connector is in progress, or its pipeline is starting or recovering.
+**Diagnosis.** Another request for the connector is in progress, or its pipeline is starting or recovering, or a
+change of the same pipeline through the HTTP or gRPC API held the pipeline's write lock for more than 5 seconds
+(`orchestrator.pipeline_config_busy` on that API; see [orchestrator-write-lock](orchestrator-write-lock.md)).
 Nothing was changed by this request.
 
 **Remediation.** Retry; Strimzi and the Terraform client do. If it persists, check `GET /connectors/{name}/status`
 and the pipeline's recovery runbook.
+
+### `409` with no `conduit_code`: the connector exists
+
+**Symptom.** `POST /connectors` answers `409` with Kafka Connect's message `Connector <name> already exists`.
+
+**Diagnosis.** A connector of that name exists. This is Kafka Connect's own answer, so it carries no `conduit_code`.
+
+**Remediation.** Use `PUT /connectors/{name}/config` to change it, or pick another name.
 
 ### `provisioning.position_reset_refused`: HTTP 409
 
@@ -245,6 +359,19 @@ of the config shows the refused config until the next successful `PUT`.
 **Remediation.** `PUT /connectors/{name}/resume` (or `POST .../restart`): it starts from the stored position on its
 old config. Then send a config that keeps the source, which replaces the stored one. If the resume fails, the
 engine's error is in the Conduit log; fix that first.
+
+### `provisioning.pipeline_stop_failed`: HTTP 409
+
+**Symptom.** A `PUT /connectors/{name}/config` returns `409` with this code and the message "nothing was changed".
+
+**Diagnosis.** The running pipeline could not be stopped for the change, usually because its source had just failed
+(for example a broker that cannot be reached). Nothing was imported. Conduit started the pipeline again on its old
+config, and the stored config was not advanced, so `GET /connectors/{name}/config` still shows what runs. If starting
+it again failed too, the answer is `provisioning.refused_pipeline_not_restarted` (503), above.
+
+**Remediation.** Read the pipeline error from `GET /connectors/{name}/status` or the Conduit log, fix the cause
+(a source that cannot connect is often what the new config is meant to fix: `DELETE` and create the connector with it
+if the old config can never run), then send the `PUT` again.
 
 ### `kc.rest.insecure_bind`: Conduit exits at startup
 

@@ -1,0 +1,36 @@
+schemaVersion: 1
+id: dbz-pg-debezium-mode-options
+family: debezium-postgres
+description: >-
+  Every Debezium-mode key at a value the output reproduces exactly, set explicitly:
+  Debezium's default handling modes, the default topic naming, skipped.operations=t,
+  tombstones.on.delete=false, money.fraction.digits, a TOAST placeholder, explicit
+  extended headers (so no extended-headers variable), schemas.enable=false and
+  decimal.format=NUMERIC on both converters, and the default header converter. Each
+  becomes a debezium.* source setting or a debezium.encode setting; none blocks.
+provenance:
+  source: synthetic
+  ref: written for the Debezium-mode rules (#3683)
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {debezium: "3.7.0.Final", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  notes: [kc.resume_unavailable, kc.setting_required]
+  entries:
+    - {key: tombstones.on.delete, status: translated}
+    - {key: money.fraction.digits, status: translated}
+    - {key: unavailable.value.placeholder, status: translated}
+    - {key: extended.headers.enabled, status: translated}
+    - {key: key.converter.decimal.format, status: translated}
+    - {key: value.converter.decimal.format, status: translated}
+    - {key: time.precision.mode, status: translated}
+    - {key: snapshot.mode, status: translated}
+covers:
+  - class: io.debezium.connector.postgresql.PostgresConnector
+    keys: [topic.delimiter, topic.naming.strategy, snapshot.mode, skipped.operations, tombstones.on.delete, provide.transaction.metadata, time.precision.mode, decimal.handling.mode, binary.handling.mode, interval.handling.mode, hstore.handling.mode, money.fraction.digits, unavailable.value.placeholder, extended.headers.enabled, key.converter.decimal.format, value.converter.decimal.format, key.converter.replace.null.with.default, header.converter]
+emits:
+  - {plugin: builtin:postgres, role: source}
+  - {plugin: builtin:kafka, role: destination}
+run: {tier: offline}

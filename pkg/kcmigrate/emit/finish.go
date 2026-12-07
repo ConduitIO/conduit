@@ -76,6 +76,8 @@ var finishers = map[string]Finisher{
 	FinishESSink:      esSink,
 	FinishJDBCSource:  jdbcSourcePipeline,
 
+	FinishDebeziumPostgres: debeziumPostgres,
+
 	FinishSinkConsumer: sinkConsumerDefaults,
 }
 
@@ -561,6 +563,8 @@ var kafkaMirrorFirstRelease = map[string]string{
 	// Bumped in go.mod by #3650 after v0.22.2 (which bundles v0.17.0); v0.23.0 is
 	// the next release (docs/releases/v0.23.0.md).
 	"v0.20.0": "v0.23.0",
+	// Bumped in go.mod by #3703, also before v0.23.0 is cut.
+	"v0.20.1": "v0.23.0",
 }
 
 // mirrorMinConduit returns the minimum Conduit release for a file pinned to the
