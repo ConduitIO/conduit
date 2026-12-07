@@ -19,6 +19,7 @@ import (
 
 	"github.com/conduitio/conduit/pkg/kcmigrate"
 	"github.com/conduitio/conduit/pkg/kcmigrate/rules"
+	"github.com/conduitio/conduit/pkg/kcmigrate/smt"
 )
 
 // debeziumUpstream is the rules' upstream name for the Debezium source
@@ -88,6 +89,22 @@ func nullDefaultNotes(cl rules.Classified, worker []rules.Decision) []kcmigrate.
 		Fix: "None needed in Conduit. To compare outputs on the Kafka Connect side: " + strings.Join(fixes, " ") +
 			" Transforms in the chain have their own replace.null.with.default setting (Kafka Connect 3.9 and later).",
 	}}
+}
+
+// converterDefault is what a translated SMT chain on a Debezium source must
+// not hand a consumer silently: it is set when the key or value converter may
+// write a column's schema default in place of NULL (nullDefaultSide's
+// predicates), so the chain carries a blocking kc.smt_converter_default entry.
+// The zero value means both converters keep NULL or write no schema.
+func converterDefault(connector, worker []rules.Decision) smt.ConverterDefault {
+	var found, fixes []string
+	for _, side := range []string{"key", "value"} {
+		f, fix := nullDefaultSide(connector, worker, side)
+		if f != "" {
+			found, fixes = append(found, f), append(fixes, fix)
+		}
+	}
+	return smt.ConverterDefault{Found: strings.Join(found, " "), Fix: strings.Join(fixes, " ")}
 }
 
 // nullDefaultSide returns, for side ("key" or "value"), what the report says

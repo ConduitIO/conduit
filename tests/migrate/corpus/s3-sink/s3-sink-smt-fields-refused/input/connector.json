@@ -1,0 +1,25 @@
+{
+    "name": "orders-sink",
+    "config": {
+        "connector.class": "io.confluent.connect.s3.S3SinkConnector",
+        "tasks.max": "1",
+        "topics": "orders",
+        "s3.bucket.name": "example-bucket",
+        "s3.region": "us-east-1",
+        "flush.size": "100",
+        "storage.class": "io.confluent.connect.s3.storage.S3Storage",
+        "format.class": "io.confluent.connect.s3.format.json.JsonFormat",
+        "key.converter": "org.apache.kafka.connect.converters.ByteArrayConverter",
+        "value.converter": "org.apache.kafka.connect.converters.ByteArrayConverter",
+        "transforms": "h,i,k",
+        "transforms.h.type": "org.apache.kafka.connect.transforms.HoistField$Value",
+        "transforms.h.field": "row",
+        "transforms.i.type": "org.apache.kafka.connect.transforms.InsertField$Value",
+        "transforms.i.static.field": "src",
+        "transforms.i.static.value": "s3",
+        "transforms.i.replace.null.with.default": "false",
+        "transforms.k.type": "org.apache.kafka.connect.transforms.ValueToKey",
+        "transforms.k.fields": "id",
+        "transforms.k.replace.null.with.default": "false"
+    }
+}

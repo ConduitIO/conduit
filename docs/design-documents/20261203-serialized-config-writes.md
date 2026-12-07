@@ -58,7 +58,7 @@ it as the regression test) builds the real `pipeline.Service` and `connector.Ser
 passes its "no connectors attached" check and takes its mark, then blocks. `Connectors.Create` runs to completion on
 the same pipeline. Delete is released.
 
-```
+```text
 $ go test ./pkg/orchestrator/ -run TestRepro2992 -count=1 -v        # inmemory DB, then Badger v4.9.6
     Connectors.Create while Pipelines.Delete is between check and delete: err=<nil>
     Pipelines.Delete: err=<nil>
@@ -271,13 +271,14 @@ writers and the lock removes it. What a crash can leave is the pre-existing dama
 
 Orphans may already exist in stores written by v0.20 through v0.22, so recovery is part of the fix.
 
-1. **Detect, read-only, at startup.** After `initServices` has finished, which includes `ProvisionService.Init` (it writes, `pkg/conduit/runtime.go:1722`), and before the API serves, one pass finds
-   connectors whose `PipelineID` has no pipeline, processors whose parent pipeline or connector has none, and (the
-   reverse) pipeline or connector lists naming a child that does not exist. The reverse should be impossible given the
-   single transactions above; the scan states it rather than assuming it. No writer is running, so the scan needs no lock
-   and cannot misreport a record that is mid-create. Result: a coded warning per record
-   (`orchestrator.orphaned_record`, with kind, ID, parent ID and suggestion), a gauge
-   `conduit_orphaned_config_records{kind}`, and a finding in `conduit doctor` (which already supports `--json`).
+1. **Detect, read-only, at startup.** After `initServices` has finished, which includes `ProvisionService.Init` (it
+   writes, `pkg/conduit/runtime.go:1722`), and before the API serves, one pass finds connectors whose `PipelineID` has
+   no pipeline, processors whose parent pipeline or connector has none, and (the reverse) pipeline or connector lists
+   naming a child that does not exist. The reverse should be impossible given the single transactions above; the scan
+   states it rather than assuming it. No writer is running, so the scan needs no lock and cannot misreport a record that
+   is mid-create. Result: a coded warning per record (`orchestrator.orphaned_record`, with kind, ID, parent ID and
+   suggestion), a gauge `conduit_orphaned_config_records{kind}`, and a finding in `conduit doctor` (which already
+   supports `--json`).
 2. **Remove through the existing calls.** `Connectors.Delete` and `Processors.Delete` treat "parent not found" as the
    orphan case. They skip only the parent lookup and `RemoveConnector`, which have nothing to act on. **They still run
    the run check.** `IsActive(pipelineID)` and `TryLockForMutation(pipelineID)` key on the ID alone and cost nothing, and
@@ -351,7 +352,8 @@ Backport: not recommended. The fix changes orchestrator behavior and adds an err
   guideline, no log for the normal path.
 - `conduit doctor` finding with `--json`, stable code `orchestrator.orphaned_record`.
 - Runbook `docs/operations/orphaned-config-records.md`: symptom (gauge above zero, or a connector that exists but whose
-  pipeline does not), diagnosis (`doctor`), remediation (delete through the existing call, with `force` if the hook cannot run).
+  pipeline does not), diagnosis (`doctor`), remediation (delete through the existing call, with `force` if the hook
+  cannot run).
 
 ## Test plan
 
@@ -431,14 +433,14 @@ follows 3; 5 follows 4. Target v0.23. The critical path is about 10 agent-days; 
 
 ## Open decisions for DeVaris
 
-1. **Wait or refuse when the pipeline is already being written.** Recommendation, and the reviewer agrees: a bounded wait of 5 seconds, then refuse with
-   `orchestrator.pipeline_config_busy`. The alternative is an immediate refusal, like `TryLockForMutation`. Immediate
-   refusal is simpler and cannot hold a request, but it turns two ordinary near-simultaneous calls from a UI, a CLI
-   and an agent into retry loops the caller has to write. A bounded wait costs a goroutine for at most 5 seconds.
-   The 5 seconds is a constant, not a config key.
-2. **Delete an orphan through the existing calls.** Recommend yes, with the run check kept (see above), hook first, and `force` as designed for
-   `20261118-connector-force-delete-and-orphan-ledger.md`. The alternative is a new `repair` verb, which adds a surface for a
-   case that should shrink to zero.
+1. **Wait or refuse when the pipeline is already being written.** Recommendation, and the reviewer agrees: a bounded
+   wait of 5 seconds, then refuse with `orchestrator.pipeline_config_busy`. The alternative is an immediate refusal,
+   like `TryLockForMutation`. Immediate refusal is simpler and cannot hold a request, but it turns two ordinary
+   near-simultaneous calls from a UI, a CLI and an agent into retry loops the caller has to write. A bounded wait costs
+   a goroutine for at most 5 seconds. The 5 seconds is a constant, not a config key.
+2. **Delete an orphan through the existing calls.** Recommend yes, with the run check kept (see above), hook first, and
+   `force` as designed for `20261118-connector-force-delete-and-orphan-ledger.md`. The alternative is a new `repair`
+   verb, which adds a surface for a case that should shrink to zero.
 3. **Startup with orphans present.** Recommend warn, gauge and `doctor`, and start. The rule is fail-closed where
    continuing could skip, duplicate or change records, which an orphan cannot. If you want the stricter reading, the
    alternative is a refusal to start with a coded error, which turns an inert record into an outage, and needs the
@@ -460,3 +462,41 @@ follows 3; 5 follows 4. Target v0.23. The critical path is about 10 agent-days; 
 - `docs/package_structure.md`, `docs/code_guidelines.md` (interfaces defined where used; wrap errors with `cerrors`)
 - `pkg/orchestrator/orchestrator.go` (`mutationMark`), `pkg/provisioning/lock.go`, `pkg/lifecycle/fencing.go`
   (`lockStatus`, the reference-counted pattern)
+
+## Implementation notes (PR 2 and 3, merged as one change)
+
+Where the implementation differs from, or settles, what is written above.
+
+- **Package.** The primitive is `pkg/foundation/writelock`, not under `pkg/orchestrator`, so that
+  `pkg/provisioning` can take the same lock without importing the orchestrator.
+- **Validated input is re-derived under the lock.** `Connectors.Update` and `Pipelines.UpdateDLQ` validate before the
+  lock (a plugin process may start), using stored values a `***` setting or an omitted plugin stands for. Under the lock
+  the same derivation is run again; if it differs from what was validated, the call is refused with
+  `orchestrator.pipeline_config_busy` and a message that says the entity changed while the update was validated. This
+  closes a lost update that a lock around only the write would have left.
+- **The existing mutation mark is untouched.** The lock sits above it in the order; `Start` never waits on it.
+- **Provisioning is not disjoint since the Kafka Connect REST adapter (#3567).** The statement "provisioning works only
+  on pipelines with `ProvisionTypeConfig`" holds for `ApplyPlan` and startup `Init`. `ImportAPI` and `DeleteAPI` write
+  API-provisioned pipelines, their connectors and their processors, in the same domain as the orchestrator, so they
+  take this lock for the pipeline they write. The order is `provisioning.pipelineLocks` (held across `StopAndWait`),
+  then this lock, then `StopAndWait`, then the mutation mark. The orchestrator never takes `pipelineLocks`, so the two
+  cannot form a cycle. The lock is taken before anything is stopped, so a busy refusal changes nothing. Taken after
+  `StopAndWait`, a refusal left a running pipeline stopped while the adapter answered "retry", and the retry restarted
+  nothing (found in review). It is held across `StopAndWait`, which is safe because nothing under the lock calls into
+  the orchestrator or waits on `pipelineLocks`; an orchestrator writer that meets it waits at most 5 seconds and is
+  refused. It is released with the mark before the final `Start` and before the restart after a refused change.
+  `runtime.go` builds one `*writelock.Locks` and passes it to `orchestrator.WithWriteLocks` and
+  `provisioning.WithWriteLocks`; a test asserts the two are the same set. A busy refusal on the REST adapter is its
+  retryable 409 (`conflict_retry`).
+- **The restart after a refused change can lose a race, and fails closed.** After `position_reset_refused`, `ImportAPI`
+  releases the mark and the lock and then restarts the pipeline. An orchestrator write queued on the pipeline may take
+  the lock and its mark in that gap, and the restart is then refused (`config_changing`) and returned as
+  `provisioning.refused_pipeline_not_restarted`: the pipeline stays stopped and the error says so. Holding the lock
+  across `Start` would remove the race and would break the rule that the lifecycle is never called under it, so it was
+  not done.
+- **Not in this change:** the startup scan, the orphan removal through the existing delete calls, the chaos and upgrade
+  tests (PR 4 and 5 of the plan above).
+- **Found while testing, not fixed here:** on Badger a failed `txn.Commit` discards the transaction, and the rollback of
+  `Connectors.Update` and `Processors.Update` writes through it, which makes `rollback.R.MustExecute` panic. The
+  `Delete` rollbacks were fixed for this in #3137; the `Update` rollbacks were not. The interleaving test for two
+  updates therefore runs on the in-memory store only.

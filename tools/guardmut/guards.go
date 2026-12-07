@@ -15,7 +15,8 @@
 // Command guardmut checks that the tests of a package notice when a data-path
 // guard is removed.
 //
-// A guard is an `if` statement or a call statement marked with a comment:
+// A guard is an `if` statement, a call statement or a plain assignment (`=`,
+// never `:=`) marked with a comment:
 //
 //	// guard: slot-gap-refuse tests=^TestSlotGap pkgs=./other/pkg env=KEY=1
 //	if gap {
@@ -23,7 +24,8 @@
 //	}
 //
 // guardmut removes each marked guard in turn (an `if` condition becomes
-// `false && (cond)`, a call statement becomes an unevaluated closure), runs
+// `false && (cond)`, a call statement or an assignment becomes an unevaluated
+// closure), runs
 // `go test` on the guard's package and requires the tests to fail. A mutant
 // the tests do not kill SURVIVED: the guard can be deleted without any test
 // noticing, which is the failure this tool exists to catch.
@@ -53,6 +55,9 @@ const (
 	KindIf Kind = "if"
 	// KindCall is a call statement; the mutant does not run the call.
 	KindCall Kind = "call"
+	// KindAssign is a plain assignment (`x = wrap(x)`); the mutant does not run it.
+	// `:=` is refused: its variables would not exist after the mutant.
+	KindAssign Kind = "assign"
 )
 
 // Guard is one marked statement.
@@ -232,13 +237,20 @@ func bind(fset *token.FileSet, f *ast.File, src []byte, g *Guard, target int) er
 		g.repl = "false && (" + string(src[g.start:g.end]) + ")"
 	case *ast.ExprStmt:
 		if _, ok := s.X.(*ast.CallExpr); !ok {
-			return fmt.Errorf("only an if statement or a call statement can be a guard, found %T", s.X)
+			return fmt.Errorf("only an if statement or a call statement can be a guard, found a non-call expression statement %T", s.X)
 		}
 		g.Kind = KindCall
 		g.start, g.end = off(s.Pos()), off(s.End())
 		g.repl = "_ = func() { " + string(src[g.start:g.end]) + " }"
+	case *ast.AssignStmt:
+		if s.Tok != token.ASSIGN {
+			return fmt.Errorf("an assignment guard must use '=', found %q: removing a ':=' would leave its variables undefined, so declare the variable first and guard the '=' that sets it (or guard an `if`)", s.Tok)
+		}
+		g.Kind = KindAssign
+		g.start, g.end = off(s.Pos()), off(s.End())
+		g.repl = "_ = func() { " + string(src[g.start:g.end]) + " }"
 	default:
-		return fmt.Errorf("only an if statement or a call statement can be a guard, found %T", found)
+		return fmt.Errorf("only an if statement, a call statement or a plain '=' assignment can be a guard, found %T (move the marker to an `if` or restructure the code so the protection is one)", found)
 	}
 	return nil
 }

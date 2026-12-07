@@ -78,6 +78,24 @@ func TestMarkerErrors(t *testing.T) {
 	}
 }
 
+// A marker on a statement the tool cannot remove must fail the scan with a
+// message that names file:line and says what to do. #3606 merged a marker on a
+// `:=` that guardmut rejected, and the failure read as a bare AST type name.
+func TestUnsupportedMarkerNamesFileLineAndFix(t *testing.T) {
+	for name, tc := range map[string]struct{ src, want string }{
+		"define": {"package fx\n\nfunc F() {\n\t// guard: g tests=^T$\n\tx := 1\n\t_ = x\n}\n", "fx/fx.go:4: guard \"g\": an assignment guard must use '='"},
+		"return": {"package fx\n\nfunc F() int {\n\t// guard: g tests=^T$\n\treturn 1\n}\n", "fx/fx.go:4: guard \"g\": only an if statement, a call statement or a plain '=' assignment"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := fixture(t, tc.src, "package fx\n")
+			_, err := Scan(root, []string{"fx"})
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want error containing %q, got %v", tc.want, err)
+			}
+		})
+	}
+}
+
 func TestEnvOption(t *testing.T) {
 	src := "package fx\n\nfunc F(a bool) {\n\t// guard: g tests=^TestF$ env=FX_ON=1\n\tif a {\n\t}\n}\n"
 	root := fixture(t, src, "package fx\n")
@@ -327,5 +345,29 @@ func TestEnvFilterSplitsGuards(t *testing.T) {
 	}
 	if got := names(filterEnv(gs, "", "MODE")); got != "b,c" {
 		t.Fatalf("without-env: %s", got)
+	}
+}
+
+// A plain assignment guard is removed by never running it: the test that needs
+// the assignment (here the wrapped value) must fail, and one that does not
+// notice leaves the guard surviving.
+func TestAssignGuardRemoved(t *testing.T) {
+	src := "package fx\n\nfunc Wrap(s string) string { return \"[\" + s + \"]\" }\n\nfunc F(s string) string {\n\t// guard: wrap tests=^TestF$\n\ts = Wrap(s)\n\treturn s\n}\n"
+	test := "package fx\n\nimport \"testing\"\n\nfunc TestF(t *testing.T) {\n\tif F(\"a\") != \"[a]\" {\n\t\tt.Fatal(F(\"a\"))\n\t}\n}\n"
+	root := fixture(t, src, test)
+	gs, err := Scan(root, []string{"fx"})
+	if err != nil || len(gs) != 1 || gs[0].Kind != KindAssign {
+		t.Fatalf("scan: %v %+v", err, gs)
+	}
+	var so, se bytes.Buffer
+	if code := run([]string{"-root", root, "-dirs", "fx"}, &so, &se); code != 0 {
+		t.Fatalf("killed assignment guard must pass: exit %d\n%s%s", code, so.String(), se.String())
+	}
+	blind := "package fx\n\nimport \"testing\"\n\nfunc TestF(t *testing.T) { _ = F(\"a\") }\n"
+	root = fixture(t, src, blind)
+	so.Reset()
+	se.Reset()
+	if code := run([]string{"-root", root, "-dirs", "fx"}, &so, &se); code == 0 {
+		t.Fatalf("a test blind to the assignment must leave the guard surviving\n%s%s", so.String(), se.String())
 	}
 }

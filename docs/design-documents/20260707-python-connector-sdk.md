@@ -418,7 +418,7 @@ wire — **the Go connector protocol has no stable error-code scheme today**
 `ErrUnimplemented`, `conduit-connector-sdk/error.go:19-27`) — but a protocol
 change adding plugin-originated `ConduitError` codes is already flagged as
 landing around v0.16 per
-[SDK & embedding developer experience](20260705-sdk-and-embedding-dx.md:39-41,361).
+[SDK & embedding developer experience](20260705-sdk-and-embedding-dx.md).
 Reserving the field now avoids a breaking SDK change when that lands; until
 then it's always `None` and unused by the wire encoding.
 
@@ -499,7 +499,7 @@ class and don't need overriding for this connector.
 **New repo: `ConduitIO/conduit-connector-sdk-python`** — matches the naming
 pattern already established by `ConduitIO/conduit-processor-sdk-python` and the
 name anticipated in
-[SDK & embedding developer experience](20260705-sdk-and-embedding-dx.md:57-58,338).
+[SDK & embedding developer experience](20260705-sdk-and-embedding-dx.md).
 
 Proposed layout:
 
@@ -555,7 +555,7 @@ conduit-connector-sdk-python/
   parameter validation (success + required-param-missing), resume-at-position
   (snapshot and CDC), read/write round trip, read timeout behavior — kept
   **version-numbered** per
-  [SDK & embedding developer experience](20260705-sdk-and-embedding-dx.md:66-73)
+  [SDK & embedding developer experience](20260705-sdk-and-embedding-dx.md)
   ("the acceptance-test suite is versioned and published per language") so an
   author knows exactly which contract version they passed, and so
   cross-language parity (a Python connector is "the same kind of thing" as a Go
@@ -569,7 +569,7 @@ conduit-connector-sdk-python/
   the drift-detection mechanism from Risks & Open Questions, and the same
   "templates track the SDK" discipline CLAUDE.md already holds the Go
   templates to
-  ([SDK & embedding developer experience](20260705-sdk-and-embedding-dx.md:350-353)).
+  ([SDK & embedding developer experience](20260705-sdk-and-embedding-dx.md)).
 - **Release**: tag-triggered, conventional-commit changelog, published to PyPI
   via a trusted-publisher GitHub Action (no long-lived PyPI token in repo
   secrets) — this is a stricter bar than the Go template's `goreleaser`
@@ -622,7 +622,7 @@ This is scripted and CI-timed, not eyeballed once — it becomes the
   confirmed at the wire level, `opencdc.proto:23-30`).
 - Full docs: per-connector-author tutorial (same worked example as the Go/Rust/
   TS tutorials per
-  [SDK & embedding developer experience](20260705-sdk-and-embedding-dx.md:318-320),
+  [SDK & embedding developer experience](20260705-sdk-and-embedding-dx.md),
   so a reader compares apples to apples across languages), godoc-equivalent
   (`ruff`-enforced docstring coverage + `pydoc`/`mkdocstrings`-generated
   reference), cookbook recipes.
@@ -636,7 +636,7 @@ This is scripted and CI-timed, not eyeballed once — it becomes the
   `conduit-connector-template-python` repo (§3).
 - `conduit connector test`/`conduit connector build` wire into the Python
   acceptance/integration loop the same way they do for Go
-  ([SDK & embedding developer experience](20260705-sdk-and-embedding-dx.md:107-128)).
+  ([SDK & embedding developer experience](20260705-sdk-and-embedding-dx.md)).
 - Performance parity pass against the Go SDK on a benchi-committed reference
   pipeline (see Risks & Open Questions — "performance vs Go").
 - `conduit connector generate` (AI-assisted scaffolding) targets Python as a

@@ -1,0 +1,11 @@
+{
+  "name": "sink-pk-none",
+  "connector.class": "io.confluent.connect.jdbc.JdbcSinkConnector",
+  "topics": "events",
+  "connection.url": "jdbc:postgresql://postgres.internal.example:5432/shop",
+  "connection.user": "app",
+  "connection.password": "PLACEHOLDER_SECRET_DB_PASSWORD",
+  "pk.mode": "none",
+  "insert.mode": "insert",
+  "delete.enabled": "false"
+}

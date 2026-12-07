@@ -17,30 +17,55 @@ package version
 import (
 	"context"
 	"fmt"
+	"runtime"
 
+	"github.com/conduitio/conduit/cmd/conduit/cecdysis"
 	"github.com/conduitio/conduit/pkg/conduit"
 	"github.com/conduitio/ecdysis"
 )
 
 var (
-	_ ecdysis.CommandWithExecute = (*VersionCommand)(nil)
+	_ cecdysis.CommandWithResult = (*VersionCommand)(nil)
 	_ ecdysis.CommandWithDocs    = (*VersionCommand)(nil)
-	_ ecdysis.CommandWithOutput  = (*VersionCommand)(nil)
 )
 
-type VersionCommand struct {
-	output ecdysis.Output
-}
-
-func (c *VersionCommand) Output(output ecdysis.Output) {
-	c.output = output
-}
+// VersionCommand prints the Conduit version. With --json it emits the shared
+// Result envelope, command "version".
+type VersionCommand struct{}
 
 func (c *VersionCommand) Usage() string { return "version" }
 
-func (c *VersionCommand) Execute(_ context.Context) error {
-	c.output.Stdout(fmt.Sprintf("%s\n", conduit.Version(true)))
-	return nil
+// ResultCommand is the envelope's "command" discriminator.
+func (c *VersionCommand) ResultCommand() string { return "version" }
+
+// versionResult is the --json envelope's "result" payload. Version is the
+// build's version (conduit.Version(false)); OS and Arch are the platform the
+// binary was built for, the same two values the text output appends.
+type versionResult struct {
+	Version string `json:"version"`
+	OS      string `json:"os"`
+	Arch    string `json:"arch"`
+}
+
+func (c *VersionCommand) ExecuteWithResult(_ context.Context) (cecdysis.Outcome, error) {
+	return cecdysis.Outcome{
+		OK: true,
+		Result: versionResult{
+			Version: conduit.Version(false),
+			OS:      runtime.GOOS,
+			Arch:    runtime.GOARCH,
+		},
+	}, nil
+}
+
+// Render prints "<version> <os>/<arch>", exactly what `conduit version` printed
+// before it had --json.
+func (c *VersionCommand) Render(outcome cecdysis.Outcome) string {
+	res, ok := outcome.Result.(versionResult)
+	if !ok {
+		return ""
+	}
+	return fmt.Sprintf("%s %s/%s\n", res.Version, res.OS, res.Arch)
 }
 
 func (c *VersionCommand) Docs() ecdysis.Docs {

@@ -175,13 +175,12 @@ What the pairs establish, each seen on the real worker:
 - A connector name with a space and a slash (`in valid/name`) was accepted with 201.
 - `Content-Type: application/json` is what clients send; the worker returns it too.
 
-Not run, so **UNVERIFIED** against a live worker: the `GET /health` response body (taken from Strimzi's
-probe at `KafkaConnectCluster.java:572`, which needs only a 2xx), `GET/PATCH/DELETE .../offsets` on a
-stopped connector (Strimzi 1.3.1 calls them; `GET .../offsets` was run, see the offset-import design),
-a Strimzi release other than 1.3.1,
+Not run, so **UNVERIFIED** against a live worker: the `GET /health` response body (taken from Strimzi's probe at
+`KafkaConnectCluster.java:572`, which needs only a 2xx), `GET/PATCH/DELETE .../offsets` on a stopped connector (Strimzi
+1.3.1 calls them; `GET .../offsets` was run, see the offset-import design), a Strimzi release other than 1.3.1,
 `?expand=info` on `GET /connectors` (the Terraform client and Kafka UI may send it; it was not captured), the
-plugin-config-validate shape past its first lines, and whether Kafka UI's generated client tolerates extra fields in an error body (the
-generated models were not run).
+plugin-config-validate shape past its first lines, and whether Kafka UI's generated client tolerates extra fields in an
+error body (the generated models were not run).
 
 ## Constraints
 
@@ -247,9 +246,12 @@ of truth for `GET .../config` and the desired state, and for nothing the engine 
 
 `POST /connectors` and `PUT .../config` run `rules.Engine.Classify` first.
 
-- Class not supported: **400**, `{"error_code":400,"message":"Failed to find any class that implements Connector and which name matches <class>, available connectors are: ...", "conduit_code":"kc.connector_class_unsupported","config_path":"connector.class","suggestion":"..."}`.
-  The message keeps Connect's wording so a script that matches on it still works; the status is 400,
-  not Connect's 500, because 500 tells a client to retry. This is a deliberate divergence.
+- Class not supported: **400**,
+  `{"error_code":400,"message":"Failed to find any class that implements Connector and which name matches <class>,
+  available connectors are: ...",
+  "conduit_code":"kc.connector_class_unsupported","config_path":"connector.class","suggestion":"..."}`. The message
+  keeps Connect's wording so a script that matches on it still works; the status is 400, not Connect's 500, because 500
+  tells a client to retry. This is a deliberate divergence.
 - Class supported but the report has a blocking finding: **400**, `conduit_code`
   `kc.rest.translation_blocked`, with the blocking notes (code, config path, suggested fix) in a
   `report` field. No pipeline is created. There is no accept-gaps path through REST in v1 (see Open
@@ -297,6 +299,7 @@ was a refused delete.
 checkpoints, invariant 7), **keeps the pipeline and its position**, marks the `kcrest` record `deleted` with
 the time, hides it from `GET /connectors` and answers `404` to the per-connector reads (as Connect does for a
 deleted connector), and returns 204. Position storage is untouched, so this is Tier 2 and part of KR-3.
+
 - A later `POST` or `PUT .../config` for the same name whose config is identical to the stored one (compared
   as a map, ignoring key order) **un-deletes**: the record is revived, and the pipeline is started when the
   request asks for a running connector (`initial_state`, default running). It resumes from the stored position.
@@ -370,11 +373,11 @@ own design.
 
 ### Error codes (`kc.rest.*`)
 
-`insecure_bind`, `not_implemented`, `name_invalid`, `connector_class_missing`, `translation_blocked`,
-`literal_secret`, `delete_discards_offsets`, `retained_offsets_mismatch`, `retained_offsets_expired`,
-`replicas_unsupported`, `conflict_retry` (409 while a run is starting or recovering), `store_unavailable`. `kc.connector_class_unsupported` is reused unchanged. Each is
-registered with `conduiterr.Register`, listed in `llms.txt` and the generated docs, and mapped to a
-gRPC code the way the other `migrate.*` codes are.
+`insecure_bind`, `not_implemented`, `name_invalid`, `connector_class_missing`, `translation_blocked`, `literal_secret`,
+`delete_discards_offsets`, `retained_offsets_mismatch`, `retained_offsets_expired`, `replicas_unsupported`,
+`conflict_retry` (409 while a run is starting or recovering), `store_unavailable`. `kc.connector_class_unsupported` is
+reused unchanged. Each is registered with `conduiterr.Register`, listed in `llms.txt` and the generated docs, and mapped
+to a gRPC code the way the other `migrate.*` codes are.
 
 ## Alternatives considered
 
@@ -506,7 +509,7 @@ every line below except where noted.
 | KR-4 | Strimzi image with `kafka_connect_run.sh`, `kafka-connect.properties` mapping, the replica refusal, kind e2e (nightly) | 2 | 2.0 | 1 | 0.25 | 2.25 | a shell script and a Dockerfile are small; the kind job and its assertions are the work |
 | KR-5 | Source-identity fingerprint, retained position out of the live pipeline, optional TTL and `expired` tombstone, chaos test | 1 | 2.5 | 4 | 1.0 | 3.5 | touches position storage; the chaos and upgrade tests dominate |
 | KR-6 | Terraform and Kafka UI conformance, `validate` endpoint, `llms.txt`, `conduit.io` docs, runbook | 2 | 1.0 | 1 | 0.25 | 1.25 | mostly docs and conformance tests; `validate` reuses `Classify` |
-| | | | **11.0** | | **2.25** | **13.25** |
+| | | | **11.0** | | **2.25** | **13.25** | |
 
 The Terraform and Kafka UI MVP is KR-1 to KR-3: **6.25 agent-days**. The roadmap item names Strimzi, so it
 is complete at KR-4: **8.5**. Delete of a connector that has run needs `soft` (in KR-3) or KR-5.
@@ -542,11 +545,11 @@ adopted after checking each against the throughput above.
    only clusters it deploys). Built in this repo as Tier 2, with the replica refusal, and supported only on
    the Strimzi version the nightly job pins (1.3.1 first). **Recommendation: as stated.** The alternative,
    leaving the image to the Strimzi project, leaves the roadmap item unmet.
+6. **Port 8083 as the documented default.** Recommended, because Strimzi fixes it
+   (`REST_API_PORT = 8083`); the flag has no default value, so nothing listens unless the user asks.
 7. **Replica counts above 1 under Strimzi.** Refuse with `kc.rest.replicas_unsupported` (recommended), or wait
    for #3532. **Recommendation: refuse now.** #3532's leader routing cannot apply to Strimzi's Service, so
    waiting would leave the duplicate-reader path open.
-6. **Port 8083 as the documented default.** Recommended, because Strimzi fixes it
-   (`REST_API_PORT = 8083`); the flag has no default value, so nothing listens unless the user asks.
 
 ## Related
 

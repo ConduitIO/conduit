@@ -15,6 +15,11 @@ on:
 # explicitly, and refuses any source digest not in the allowlist below. Bumping a
 # pin in capture.sh therefore also needs the allowlist edited here, in a reviewed
 # change to a file under /.github/ (Tier 1 by CODEOWNERS).
+#
+# The `if:` on the job is not the boundary. A dispatch runs the workflow file from
+# the ref it is dispatched on, so a branch that edits this file can drop every
+# guard here. The boundary is who has write access to this repository and the
+# Actions access settings on the ghcr package; keep both narrow.
 
 permissions:
   contents: read
@@ -29,12 +34,6 @@ jobs:
       contents: read
       packages: write
     steps:
-      - name: Refuse to run off main
-        if: github.ref != 'refs/heads/main'
-        run: |
-          echo "smt-oracle-mirror runs only from refs/heads/main (got $GITHUB_REF)" >&2
-          exit 1
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
@@ -61,7 +60,7 @@ jobs:
           mirror() { # name, source ref
             src=$2; digest=${src##*@}
             [[ $digest == sha256:* ]] || { echo "no digest in $src" >&2; exit 1; }
-            grep -qx "[[:space:]]*$digest" <<<"$allowed" || { echo "refusing $src: digest not on the allowlist" >&2; exit 1; }
+            printf '%s\n' $allowed | grep -qxF "$digest" || { echo "refusing $src: digest not on the allowlist" >&2; exit 1; }
             dst=ghcr.io/conduitio/mirror/$1
             # Same manifest list in, same digest out; a mismatch means the copy is not the pin.
             docker buildx imagetools create --tag "$dst:${digest#sha256:}" "$src"

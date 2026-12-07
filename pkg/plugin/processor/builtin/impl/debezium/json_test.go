@@ -28,9 +28,10 @@ func TestAppendJSONString(t *testing.T) {
 
 	// The escaping vector from the goldens (dbz.golden.customers, the "name"
 	// column): tab, newline, control chars, quote, backslash, slash, angle
-	// brackets, U+2028, an astral char, and DEL.
+	// brackets, U+2028 (written raw by real Debezium, 2.7.4 and 3.7.0), an
+	// astral char, and DEL.
 	in := "tab\there\nnl\x01\x1f \"q\" \\ / <&> \u2028 \U0001F600 \x7f"
-	want := "tab\\there\\nnl\\u0001\\u001F \\\"q\\\" \\\\ / <&> \\u2028 \\uD83D\\uDE00 \x7f"
+	want := "tab\\there\\nnl\\u0001\\u001F \\\"q\\\" \\\\ / <&> \u2028 \\uD83D\\uDE00 \x7f"
 
 	var b bytes.Buffer
 	appendJSONString(&b, in)

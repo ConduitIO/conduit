@@ -25,7 +25,9 @@ One capture run, against one fixture database (`pg/*.sql`), produces three kinds
 committed. `goldens/provenance.json` names the image digests and the Conduit connector versions they
 came from: a connector bump changes what the fixtures hold, so it needs a re-capture. `TestProvenanceMatchesGoMod`
 (offline, in the `test` job) fails when the versions here differ from `go.mod`, and `TestProvenanceMatchesCapturePins`
-when the digests or versions differ from the pins in `capture.sh`.
+when the digests or versions differ from the pins in `capture.sh`. Neither test can tell a real capture from a
+hand edit: editing `provenance.json` and `capture.sh` together, without re-running the capture, passes both. Only the
+nightly (`smt-oracle.yml`), which re-captures and compares with `git status --porcelain`, catches that.
 
 Only what differs on every capture is normalized when the fixtures are written: Debezium's
 `ts_ms`/`ts_us`/`ts_ns`, `lsn`, `txId`, `xmin` and `sequence`, the Kafka record timestamp, the
@@ -103,12 +105,12 @@ otherwise it is blocking with that fix, the same pattern as the per-SMT option. 
 converter always uses `false`; that is its stated configuration, not a default.
 
 **The jsonb fixture matches.** Debezium writes jsonb as a string holding the JSON text; Conduit's
-connector v0.24.1 writes a string too (its Avro schema carries `connect.name`
+connector v0.25.1 writes a string too (its Avro schema carries `connect.name`
 `io.debezium.data.Json`, as Debezium's does). With `Options.JSONFields` both parse to the same value for
 `items.attrs` and `strict.attrs` in every captured change (`TestReplay_NativeSourceEqualsUnwrap`).
 
-**Conduit's Postgres source, connector v0.24.1.** Re-captured 2026-12-03 at the version in `go.mod`
-(v0.21.0 to v0.24.1 changed no committed fixture byte); each
+**Conduit's Postgres source, connector v0.25.1.** Re-captured 2026-12-06 at the version in `go.mod`
+(v0.21.0 through v0.25.1 changed no committed fixture byte); each
 line is why the fixture database is split the way it is.
 
 - Nullable columns, jsonb, `numeric` and `timestamptz` now carry Avro schemas (`["null", T]`), so
@@ -349,6 +351,12 @@ control. Two fallbacks, in order:
    rebuilds the `16` tag daily and drops the old digests; two pins in a row vanished within days
    (#3355). The oracle only needs `pgoutput`, which the official image has, so it moved there. Only
    Debezium Connect has no Docker Hub copy.
+
+   The mirrored image is a redistribution. The Connect image is built on a Red Hat UBI base and
+   bundles OpenJDK (GPLv2 with Classpath Exception) and other GPL-licensed layers; the source for
+   those comes from their upstream projects (Debezium: <https://github.com/debezium/debezium>, image
+   build files: <https://github.com/debezium/container-images>, OpenJDK: <https://openjdk.org/>),
+   and the mirror package description must link there when the package is made public.
 2. **Jars.** The SMT stage needs only jars. Fetch `org.apache.kafka:connect-api`,
    `connect-transforms`, `connect-json`, `connect-runtime`, `kafka-clients` and their dependencies
    at 4.2.0 (or take `libs/` from the `kafka_2.13-4.2.0.tgz` release archive), and the `debezium-*.jar`

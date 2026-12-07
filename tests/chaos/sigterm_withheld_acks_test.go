@@ -22,6 +22,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -149,4 +151,83 @@ pipelines:
 	if !strings.Contains(out, "waiting for pipelines to stop running") {
 		t.Fatalf("the shutdown progress was never logged\n%s", out)
 	}
+
+	// #3492: a forced stop is not a clean drain, and the exit status says so.
+	// Before, the process exited 0 after the forced stop.
+	if code := p.cmd.ProcessState.ExitCode(); code != 1 {
+		t.Fatalf("exit code after a forced stop = %d, want 1 (runtime); a supervisor cannot tell it from a clean drain (#3492)\n%s", code, out)
+	}
+	if !strings.Contains(out, "code: lifecycle_v2.shutdown_forced") {
+		t.Fatalf("the exit did not carry the stable error code lifecycle_v2.shutdown_forced\n%s", out)
+	}
+
+	verifyRedeliveredAfterForcedStop(t, conduitBin, dir)
+}
+
+// verifyRedeliveredAfterForcedStop restarts Conduit on the working directory a
+// forced stop left behind, now with a destination that takes records, and
+// requires all 100 records delivered and a clean (exit 0) drain on SIGTERM.
+func verifyRedeliveredAfterForcedStop(t *testing.T, conduitBin, dir string) {
+	t.Helper()
+	// Invariant 7 / invariant 3: kill -9 at any instant is recoverable without
+	// loss, and the forced stop is that. Nothing was acked upstream, so the
+	// restart, now with a destination that takes records, delivers all 100.
+	if err := os.WriteFile(filepath.Join(dir, "hold-release"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p2 := startConduit(t, conduitBin, dir, "never", "--preview.pipeline-arch-v2")
+	received := filepath.Join(dir, "received.txt")
+	deadline := time.Now().Add(withheldAcksHoldWait)
+	var got map[int]bool
+	for {
+		got = readReceived(t, received)
+		if len(got) == 100 {
+			break
+		}
+		select {
+		case <-p2.exited:
+			t.Fatalf("conduit exited before redelivering: %v\n%s", p2.err, p2.output())
+		case <-time.After(200 * time.Millisecond):
+		}
+		if time.Now().After(deadline) {
+			var missing []int
+			for i := 1; i <= 100; i++ {
+				if !got[i] {
+					missing = append(missing, i)
+				}
+			}
+			sort.Ints(missing)
+			t.Fatalf("restart delivered %d of 100 records, missing %v: records lost across a forced stop\n%s", len(got), missing, p2.output())
+		}
+	}
+
+	// And the clean drain on the restart exits 0.
+	if err := p2.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("SIGTERM: %v", err)
+	}
+	select {
+	case <-p2.exited:
+	case <-time.After(withheldAcksExitBound):
+		t.Fatalf("restart did not exit within %s of SIGTERM\n%s", withheldAcksExitBound, p2.output())
+	}
+	if code := p2.cmd.ProcessState.ExitCode(); code != 0 {
+		t.Fatalf("exit code after a clean drain = %d, want 0\n%s", code, p2.output())
+	}
+}
+
+// readReceived returns the set of record payloads (the file source's line
+// numbers) the hold plugin wrote in accept mode. A missing file is empty.
+func readReceived(t *testing.T, path string) map[int]bool {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	got := map[int]bool{}
+	for _, l := range strings.Fields(string(b)) {
+		if n, err := strconv.Atoi(l); err == nil {
+			got[n] = true
+		}
+	}
+	return got
 }

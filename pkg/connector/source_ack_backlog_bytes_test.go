@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1010,5 +1011,67 @@ func BenchmarkSource_AckAdmissionBatch(b *testing.B) {
 		s.ackMu.Lock()
 		s.releaseAckLocked(len(p), sum)
 		s.ackMu.Unlock()
+	}
+}
+
+// TestSource_AckParkedDuringOutstandingFlushIsWoken is the test of
+// source-ack-flush-done-wakes (#3667). A flush returns and its bytes are
+// delivered and released, but its flushOnWait goroutine has not yet cleared the
+// outstanding mark. The Ack goroutine fills the cap again with units registered
+// after that flush's request and parks: it is refused a request because one is
+// outstanding. Nothing releases bytes any more (the persister is frozen), so
+// only clearing the mark can wake it.
+func TestSource_AckParkedDuringOutstandingFlushIsWoken(t *testing.T) {
+	ctx := context.Background()
+	const size, fit = 100, 3
+	src, server := openBytesSource(ctx, t, frozenPersister(&inmemory.DB{}), 0, fit*size)
+	startCountingReceiver(server, 0)
+
+	returned := make(chan struct{}) // the first flush has returned
+	hold := make(chan struct{})     // closed to let flushOnWait clear its mark
+	var once sync.Once
+	src.testAckFlushReturned = func() {
+		once.Do(func() {
+			close(returned)
+			<-hold
+		})
+	}
+
+	var admitted atomic.Int64
+	done := make(chan error, 1)
+	go func() {
+		// 3 fill the cap; the 4th parks and requests the flush; once it is
+		// delivered the 4th..6th fill the cap again; the 7th parks while the
+		// first flush is still marked outstanding.
+		for i := 0; i < 7; i++ {
+			if err := src.Ack(ctx, sizedPositions(i, 1, size)); err != nil {
+				done <- err
+				return
+			}
+			admitted.Add(1)
+			if i == 5 {
+				<-returned // the flush is back, its mark is not cleared
+			}
+		}
+		done <- nil
+	}()
+	waitFor(t, 10*time.Second, func() bool {
+		src.ackMu.Lock()
+		defer src.ackMu.Unlock()
+		return admitted.Load() == 6 && src.ackWaiters == 1 && src.ackFlushOutstanding
+	}, "the 7th Ack did not park behind the outstanding flush")
+	close(hold)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		src.FinalizeAckRelease()
+		t.Fatal("Ack stayed parked after the outstanding flush finished (lost wake-up)")
+	}
+	src.teardownFlushTimeout = time.Second
+	if err := src.Teardown(ctx); err != nil {
+		t.Fatal(err)
 	}
 }
