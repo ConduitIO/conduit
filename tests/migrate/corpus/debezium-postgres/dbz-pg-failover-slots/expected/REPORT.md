@@ -13,7 +13,7 @@
 | | Key | Location | Code | Reason | Fix |
 | --- | --- | --- | --- | --- | --- |
 | blocking | `schema.include.list` | inventory-source.json#/schema.include.list | `kc.debezium_mode_refused` | Schema selection folds into the source's tables list only when a literal table.include.list is also set; alone it cannot be expressed. | List the tables explicitly in table.include.list (schema.table), or keep this connector on Kafka Connect. |
-| blocking | `slot.failover` | inventory-source.json#/slot.failover | `kc.key_unsupported` | A failover slot survives a primary switch; Conduit's slot does not. | Keep this connector on Kafka Connect until the connector creates failover slots. |
+| blocking | `slot.failover` | inventory-source.json#/slot.failover | `kc.debezium_mode_refused` | A failover slot survives a primary switch; Conduit's slot does not. | Keep this connector on Kafka Connect until the connector creates failover slots. |
 | blocking | `snapshot.mode` | inventory-source.json#/snapshot.mode | `kc.debezium_mode_refused` | This snapshot mode has no Conduit equivalent (the Debezium-compatible output has no snapshot, so only initial, never and no_data can be written). | Use snapshot.mode=initial, never or no_data, or keep this connector on Kafka Connect. |
 
 ## Before you deploy

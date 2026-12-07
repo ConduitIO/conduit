@@ -185,7 +185,7 @@
             "file": "connector.json",
             "pointer": "/config/offset.mismatch.strategy"
           },
-          "code": "kc.key_unsupported",
+          "code": "kc.debezium_mode_refused",
           "reason": "Not a recognized offset mismatch strategy.",
           "fix": "Set offset.mismatch.strategy to no_validation, validation or adjust.",
           "blocking": true
@@ -197,7 +197,7 @@
             "file": "connector.json",
             "pointer": "/config/errors.tolerance"
           },
-          "code": "kc.key_unsupported",
+          "code": "kc.debezium_mode_refused",
           "reason": "errors.tolerance=all needs a dead-letter queue mapping, which this version of migrate does not write. Translating it literally would drop failed records.",
           "fix": "Set errors.tolerance=none, or keep this connector on Kafka Connect until the dead-letter queue mapping lands.",
           "blocking": true

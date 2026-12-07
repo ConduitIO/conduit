@@ -73,11 +73,6 @@ type Request struct {
 	// and a blanket flag would wave them through together with harmless gaps.
 	// It has no effect without AcceptGaps.
 	AcceptCodes []string
-	// VerifiedPublications names the Debezium Postgres connectors whose
-	// publication the cutover preflight read and found unrestricted
-	// (cutover.Prepared.PublicationVerified). Their kc.publication_unverified
-	// note is cleared: nothing is left to accept.
-	VerifiedPublications map[string]bool
 	// ConduitVersion goes into the report's generator.
 	ConduitVersion string
 	// ValidatePipeline checks every generated pipeline file. It is required:
@@ -117,6 +112,11 @@ type Request struct {
 	// with fixture translators, so no SMT is claimed supported before its
 	// translator ships with oracle goldens.
 	Translators *smt.Registry
+	// VerifiedPublications names the Debezium Postgres connectors whose
+	// publication the cutover preflight read and found unrestricted
+	// (cutover.Prepared.PublicationVerified). Their kc.publication_unverified
+	// note is cleared: nothing is left to accept.
+	VerifiedPublications map[string]bool
 }
 
 // OffsetImport is what reading one connector's offset adds to its report
@@ -427,7 +427,7 @@ func migrateConnector(cl rules.Classified, state string, workerDs []rules.Decisi
 	run.rc.Notes = append(run.rc.Notes, finished...)
 	run.rc.Notes = append(run.rc.Notes, emit.RequireSettings(plan, required)...)
 	run.plan = plan
-	nameDebeziumSelection(cl)
+	nameDebeziumRefusals(cl)
 	run.rc.Entries = rules.Entries(cl.Decisions) // Apply refines entries in place
 	emit.DropUnprotectedSASL(plan, run.rc.Entries, run.workerEntries)
 	emit.RetargetConnectionVariables(plan, run.rc.Entries, run.workerEntries)
@@ -449,24 +449,37 @@ func migrateConnector(cl rules.Classified, state string, workerDs []rules.Decisi
 	return run, nil
 }
 
-// nameDebeziumSelection gives a blocking entry of a Debezium Postgres
-// connector's table selection (table.include.list and its legacy name, which
-// the pg-tables kind and a key conflict refuse with other codes) the code of
-// the class's other refusals. Dropping the entry would read tables, or schemas,
-// the connector did not (invariant 6), so it needs the named acceptance too.
-func nameDebeziumSelection(cl rules.Classified) {
+// nameDebeziumRefusals gives every blocking entry of a Debezium Postgres
+// connector the code of the class's refusals, kc.debezium_mode_refused, unless
+// it already needs a named acceptance (the transform chain codes). In this
+// class every blocking entry is a setting the pipeline runs without: a key no
+// rule knows (kc.key_unknown: post.processors, a setting a later Debezium adds),
+// a table selection the pg-tables kind refuses, a key conflict, a custom
+// connection factory. Dropping one under plain --accept-gaps would change the
+// bytes, the topics or the rows (invariant 6), and the class promises byte
+// identity, so each takes the named acceptance, whatever code the rule or the
+// kind gave it. Notes (a setting the pipeline needs, a start position) are not
+// entries and keep their own rules.
+func nameDebeziumRefusals(cl rules.Classified) {
 	if cl.Rules == nil || cl.Rules.Class != postgresDebeziumClass {
 		return
 	}
+	// The OpenCDC pipeline of a connector with transforms is not Debezium mode:
+	// its other blocking entries keep their codes (the SMT tests and the
+	// output-shape note say what that pipeline is), but a key no rule knows is
+	// dropped there too.
+	transforms := rules.HasTransforms(kvsOf(cl.Decisions))
 	for i := range cl.Decisions {
 		e := &cl.Decisions[i].Entry
-		if !e.Blocking || e.Code == kcmigrate.CodeDebeziumModeRefused.Reason() {
+		if !e.Blocking || slices.Contains(NamedAcceptanceCodes, e.Code) {
 			continue
 		}
-		// table.include.list, table.exclude.list and their legacy names.
-		if strings.HasPrefix(e.Key, tableKeyPrefix) {
-			e.Code = kcmigrate.CodeDebeziumModeRefused.Reason()
+		if transforms && e.Code != kcmigrate.CodeKeyUnknown.Reason() {
+			continue
 		}
+		// Held by TestDebeziumPostgres_UnknownKeysNeedNamedAcceptance and
+		// TestDebeziumPostgres_RefusalsNeedNamedAcceptance.
+		e.Code = kcmigrate.CodeDebeziumModeRefused.Reason()
 	}
 }
 
@@ -674,9 +687,6 @@ func checkName(c kcmigrate.Connector, seen map[string]string) error {
 	seen[c.Name] = c.File
 	return nil
 }
-
-// Keys of the Debezium Postgres table selection.
-const tableKeyPrefix = "table."
 
 // DebeziumPostgresTablesRule is the Rule of the class's absent-table-list default note.
 const DebeziumPostgresTablesRule = "debezium-postgres/defaults/table.include.list"

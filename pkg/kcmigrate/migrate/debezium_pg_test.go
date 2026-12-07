@@ -621,3 +621,37 @@ func TestDebeziumPostgres_PublicationUnverified(t *testing.T) {
 	is.True(!still)
 	is.True(res.OK)
 }
+
+// Debezium mode fails closed on a key no rule classifies: plain --accept-gaps
+// would drop it, and it may change the bytes (post.processors=reselector
+// replaces unchanged-TOAST placeholders with the real value) or the topics. It
+// is kc.key_unknown to the engine and kc.debezium_mode_refused to the
+// acceptance, in either pipeline shape.
+func TestDebeziumPostgres_UnknownKeysNeedNamedAcceptance(t *testing.T) {
+	for name, extra := range map[string]string{
+		"made-up key":                 "some.future.debezium.setting=true\n",
+		"post processors":             "post.processors=reselector\n",
+		"made-up key with transforms": "some.future.debezium.setting=true\ntransforms=t\ntransforms.t.type=org.apache.kafka.connect.transforms.Filter\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			is := is.New(t)
+			res, rc, _ := dbzRun(t, extra)
+			key := strings.SplitN(extra, "=", 2)[0]
+			e := entryFor(rc, key)
+			is.True(e.Blocking)
+			is.Equal(e.Code, "kc.debezium_mode_refused")
+			is.True(!res.OK)
+			codes := []string{"kc.resume_unavailable", "kc.publication_unverified"}
+			if strings.Contains(extra, "transforms") {
+				codes = append(codes, "kc.output_shape_differs", "kc.smt_unsupported", "kc.smt_class_unverified")
+			}
+			res = runRealRaw(t, "dbz.properties", dbzBase+extra, nil, true, codes...)
+			is.True(!res.OK)
+			is.Equal(res.Report.Connectors[0].PipelineStatus, kcmigrate.PipelineStopped)
+			if !strings.Contains(extra, "transforms") { // the chain has refusals of its own
+				res = runRealRaw(t, "dbz.properties", dbzBase+extra, nil, true, append(codes, "kc.debezium_mode_refused")...)
+				is.Equal(res.Report.Connectors[0].PipelineStatus, kcmigrate.PipelineRunning)
+			}
+		})
+	}
+}

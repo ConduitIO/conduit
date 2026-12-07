@@ -1422,100 +1422,206 @@ Main uncertainty drivers:
 
 ## Audit of the Debezium Postgres connector properties for `migrate` (#3686)
 
-Every property of the Debezium Postgres connector, at 3.7.0.Final and 2.7.4.Final (the versions of the corpus and the
-goldens), that changes which tables, rows or columns are read, or what is emitted, is translated exactly or refused with
-`kc.debezium_mode_refused`, which `--accept-gaps` alone does not accept. The rest (connection, TLS, retries, metrics,
-snapshot tuning, queue sizes, notifications) changes neither, and is `translated`, `approximated` or `unsupported` and
-non-blocking in `pkg/kcmigrate/rules/data/debezium-postgres.yaml`. The table is generated from that file. Properties
-that exist only from 3.x (`slot.failover`, `lsn.flush.*`, `snapshot.query.mode`, `signal.enabled.channels`,
-`notification.*`, `guardrail.*`, `streaming.delay.ms`, `extended.headers.enabled`, `snapshot.mode.*`) are classified
-the same at 2.7.4, where Debezium ignores them.
+The rule, in Debezium mode: a property that writes to a topic, alters an emitted value, or selects tables, rows or
+columns is either translated exactly or needs `--accept-gap-code kc.debezium_mode_refused`, which `--accept-gaps` alone
+does not accept. It is enforced structurally, not key by key: in the Debezium-mode shape (no `transforms`) every blocking
+entry of the class gets that code, whatever code its rule gave it, and a key no rule classifies (`kc.key_unknown`) is a
+blocking entry like any other, so `post.processors` (the column reselector replaces unchanged-TOAST placeholders with
+the real value), a setting a later Debezium adds, and a typo are refused by name too. A connector with `transforms`
+keeps the OpenCDC pipeline and its other codes, but an unclassified key gets the named code there too.
 
-Two cases need the operator, not the rule: `table.include.list` is translated only for literal `schema.table` entries in
-one schema (Debezium reads the entries as regular expressions, so a `.` matches any character; a pattern, mixed case or
-two schemas is refused), and `publication.autocreate.mode` is refused for every value, because Debezium streams the
-publication it finds under `publication.name`, which on Postgres 15 and later can carry a column list or a row filter
-that pgoutput applies before Conduit sees a row. migrate cannot read the publication offline, so it does not write a
-pipeline over the whole tables without the code being named. `heartbeat.*` (the heartbeat topic and the action query)
-changes no captured row and is reported, not refused.
+The table is generated from `pkg/kcmigrate/rules/data/debezium-postgres.yaml` against the property lists of the
+Debezium documentation, fetched on 2026-12-07:
+`https://debezium.io/documentation/reference/2.7/connectors/postgresql.html` (99 properties) and
+`https://debezium.io/documentation/reference/3.7/connectors/postgresql.html` (117; `stable` serves the same page). The
+18 that exist only from 3.x (`custom.sanitize.pattern`, `database.connection.factory.class`, `database.sslfactory`,
+`extended.headers.enabled`, `guardrail.collections.limit.action`, `guardrail.collections.max`,
+`legacy.snapshot.max.threads`, `lsn.flush.mode`, `lsn.flush.timeout.action`, `lsn.flush.timeout.ms`,
+`offset.mismatch.strategy`, `poll.dispatch.interval.ms`, `publish.via.partition.root`, `slot.failover`,
+`snapshot.isolation.mode`, `snapshot.max.threads.multiplier`, `statistics.metrics.enabled`, `topic.heartbeat.name`) are
+classified the same at 2.7, where Debezium ignores them. The 2.7 page also documents `heartbeat.interval.ms`
+("controls how frequently the connector sends heartbeat messages to a Kafka topic"), `heartbeat.action.query`,
+`topic.heartbeat.prefix`, `notification.enabled.channels` (channels `sink`, `log`, `jmx`) and
+`notification.sink.topic.name`, so those exist in 2.x as well as 3.x. Rows "not a page property" are the patterns
+(`column.mask.*`, `column.truncate.*`), the legacy names, `publication.*` and `post.processors`, which the properties
+table does not list.
 
-| Affects | Property | Outcome |
+Rows whose classification changed in round 5:
+
+| Property | Before (round 4) | Now |
 | --- | --- | --- |
-| bytes or topics emitted | `binary.handling.mode` | `bytes`: translated; `any other value`: refused `debezium_mode_refused` |
-| bytes or topics emitted | `column.propagate.source.type` | refused `debezium_mode_refused` |
-| bytes or topics emitted | `converters` | refused `debezium_mode_refused` |
-| bytes or topics emitted | `datatype.propagate.source.type` | refused `debezium_mode_refused` |
-| bytes or topics emitted | `decimal.handling.mode` | `precise`: translated; `any other value`: refused `debezium_mode_refused` |
-| bytes or topics emitted | `extended.headers.enabled` | `true`: translated; `false`: translated; `any other value`: refused `debezium_mode_refused` |
-| bytes or topics emitted | `field.name.adjustment.mode` | `none`: translated; `any other value`: refused `debezium_mode_refused` |
-| bytes or topics emitted | `header.converter` | `org.apache.kafka.connect.storage.SimpleHeaderConverter`: translated; `any other value`: refused `debezium_mode_refused` |
-| bytes or topics emitted | `hstore.handling.mode` | `json`: translated; `any other value`: refused `debezium_mode_refused` |
-| bytes or topics emitted | `interval.handling.mode` | `numeric`: translated; `any other value`: refused `debezium_mode_refused` |
-| bytes or topics emitted | `key.converter` | `org.apache.kafka.connect.json.JsonConverter`: translated; `io.confluent.connect.avro.AvroConverter`: refused `debezium_mode_refused`; `any other value`: refused `debezium_mode_refused` |
-| bytes or topics emitted | `key.converter.decimal.format` | `BASE64`: translated; `NUMERIC`: translated; `any other value`: refused `debezium_mode_refused` |
-| bytes or topics emitted | `key.converter.replace.null.with.default` | `true`: translated; `any other value`: refused `debezium_mode_refused` |
-| bytes or topics emitted | `key.converter.schemas.enable` | `true`: translated; `false`: translated; `any other value`: refused `debezium_mode_refused` |
-| bytes or topics emitted | `money.fraction.digits` | `^[0-9]+$`: translated; `any other value`: refused `debezium_mode_refused` |
-| bytes or topics emitted | `notification.sink.topic.name` | refused `key_unsupported` |
-| bytes or topics emitted | `plugin.name` | `pgoutput`: translated; `decoderbufs`: refused `debezium_mode_refused`; `any other value`: refused `debezium_mode_refused` |
-| bytes or topics emitted | `prefix column.mask.hash.` | refused `debezium_mode_refused` |
-| bytes or topics emitted | `prefix converters.` | refused `debezium_mode_refused` |
-| bytes or topics emitted | `prefix header.converter.` | refused `debezium_mode_refused` |
-| bytes or topics emitted | `prefix key.converter.` | refused `debezium_mode_refused` |
-| bytes or topics emitted | `prefix value.converter.` | refused `debezium_mode_refused` |
-| bytes or topics emitted | `provide.transaction.metadata` | `false`: translated; `true`: refused `debezium_mode_refused`; `any other value`: refused `debezium_mode_refused` |
-| bytes or topics emitted | `regex ^column\.mask\.with\.[0-9]+\.chars$` | refused `debezium_mode_refused` |
-| bytes or topics emitted | `sanitize.field.names` | refused `debezium_mode_refused` |
-| bytes or topics emitted | `schema.name.adjustment.mode` | `none`: translated; `any other value`: refused `debezium_mode_refused` |
-| bytes or topics emitted | `time.precision.mode` | `adaptive`: translated; `any other value`: refused `debezium_mode_refused` |
-| bytes or topics emitted | `toasted.value.placeholder` | refused `debezium_mode_refused` |
-| bytes or topics emitted | `tombstones.on.delete` | `true`: translated; `false`: translated; `any other value`: refused `debezium_mode_refused` |
-| bytes or topics emitted | `topic.cache.size` | unsupported (`key_unsupported`) |
-| bytes or topics emitted | `topic.delimiter` | `.`: translated; `any other value`: refused `debezium_mode_refused` |
-| bytes or topics emitted | `topic.heartbeat.name` | unsupported (`key_unsupported`) |
-| bytes or topics emitted | `topic.heartbeat.prefix` | unsupported (`key_unsupported`) |
-| bytes or topics emitted | `topic.naming.strategy` | `io.debezium.schema.DefaultTopicNamingStrategy`: translated; `any other value`: refused `debezium_mode_refused` |
-| bytes or topics emitted | `topic.prefix` | translated |
-| bytes or topics emitted | `topic.transaction` | unsupported (`key_unsupported`) |
-| bytes or topics emitted | `unavailable.value.placeholder` | translated |
-| bytes or topics emitted | `value.converter` | `org.apache.kafka.connect.json.JsonConverter`: translated; `io.confluent.connect.avro.AvroConverter`: refused `debezium_mode_refused`; `any other value`: refused `debezium_mode_refused` |
-| bytes or topics emitted | `value.converter.decimal.format` | `BASE64`: translated; `NUMERIC`: translated; `any other value`: refused `debezium_mode_refused` |
-| bytes or topics emitted | `value.converter.replace.null.with.default` | `true`: translated; `any other value`: refused `debezium_mode_refused` |
-| bytes or topics emitted | `value.converter.schemas.enable` | `true`: translated; `false`: translated; `any other value`: refused `debezium_mode_refused` |
-| columns, rows or operations emitted | `column.blacklist` | alias of `column.exclude.list` |
-| columns, rows or operations emitted | `column.exclude.list` | refused `debezium_mode_refused` |
-| columns, rows or operations emitted | `column.include.list` | refused `debezium_mode_refused` |
-| columns, rows or operations emitted | `column.whitelist` | alias of `column.include.list` |
-| columns, rows or operations emitted | `database.initial.statements` | refused `debezium_mode_refused` |
-| columns, rows or operations emitted | `event.processing.failure.handling.mode` | `fail`: translated; `warn,skip`: refused `debezium_mode_refused`; `any other value`: refused `debezium_mode_refused` |
-| columns, rows or operations emitted | `include.unknown.datatypes` | refused `debezium_mode_refused` |
-| columns, rows or operations emitted | `message.key.columns` | refused `debezium_mode_refused` |
-| columns, rows or operations emitted | `message.prefix.exclude.list` | refused `debezium_mode_refused` |
-| columns, rows or operations emitted | `message.prefix.include.list` | refused `debezium_mode_refused` |
-| columns, rows or operations emitted | `prefix snapshot.select.statement.overrides.` | refused `debezium_mode_refused` |
-| columns, rows or operations emitted | `replica.identity.autoset.values` | refused `debezium_mode_refused` |
-| columns, rows or operations emitted | `skip.messages.without.change` | refused `debezium_mode_refused` |
-| columns, rows or operations emitted | `skipped.operations` | `t`: translated; `any other value`: refused `debezium_mode_refused` |
-| columns, rows or operations emitted | `slot.stream.params` | refused `debezium_mode_refused` |
-| columns, rows or operations emitted | `snapshot.select.statement.overrides` | refused `debezium_mode_refused` |
-| columns, rows or operations emitted | `truncate.handling.mode` | refused `debezium_mode_refused` |
-| tables and rows read | `prefix incremental.snapshot.` | refused `debezium_mode_refused` |
-| tables and rows read | `prefix signal.consumer.` | refused `debezium_mode_refused` |
-| tables and rows read | `prefix signal.kafka.` | refused `debezium_mode_refused` |
-| tables and rows read | `publication.autocreate.mode` | `disabled,filtered,all_tables,no_tables`: refused `debezium_mode_refused`; `any other value`: refused `debezium_mode_refused` |
-| tables and rows read | `publication.name` (the publication Debezium streams) | approximated (`key_approximated`: the pipeline gets its own slot and publication); the publication Debezium streams is the blocking note `kc.publication_unverified`, accepted only by name and cleared by the cutover preflight |
-| tables and rows read | `publish.via.partition.root` | `false`: translated; `true`: refused `debezium_mode_refused`; `any other value`: refused `debezium_mode_refused` |
-| tables and rows read | `schema.blacklist` | alias of `schema.exclude.list` |
-| tables and rows read | `schema.exclude.list` | refused `debezium_mode_refused` |
-| tables and rows read | `schema.include.list` | refused `debezium_mode_refused` |
-| tables and rows read | `schema.whitelist` | alias of `schema.include.list` |
-| tables and rows read | `signal.data.collection` | refused `debezium_mode_refused` |
-| tables and rows read | `signal.enabled.channels` | refused `debezium_mode_refused` |
-| tables and rows read | `snapshot.include.collection.list` | refused `debezium_mode_refused` |
-| tables and rows read | `table.blacklist` | alias of `table.exclude.list` |
-| tables and rows read | `table.exclude.list` | refused `debezium_mode_refused` |
-| tables and rows read | `table.include.list` | `^[A-Za-z0-9_.,\s]*$`: translated; `any other value`: refused `debezium_mode_refused` |
-| tables and rows read | `table.whitelist` | alias of `table.include.list` |
+| `database.connection.factory.class` | refused, plain `--accept-gaps` accepts it (`key_unsupported`) | refused by name (`kc.debezium_mode_refused`) |
+| `database.sslfactory` | refused, plain `--accept-gaps` accepts it (`key_unsupported`) | refused by name (`kc.debezium_mode_refused`) |
+| `heartbeat.action.query` | unsupported (`key_unsupported`) | refused by name (`kc.debezium_mode_refused`) |
+| `heartbeat.interval.ms` | unsupported (`key_unsupported`) | refused by name (`kc.debezium_mode_refused`) |
+| `lsn.flush.mode` | `connector,true`: translated; `manual,connector_and_driver,false`: unsupported; `any other value`: refused, plain `--accept-gaps` accepts it (`key_unsupported`) | `connector,true`: translated; `manual,connector_and_driver,false`: unsupported; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| `notification.enabled.channels` | refused, plain `--accept-gaps` accepts it (`key_unsupported`) | refused by name (`kc.debezium_mode_refused`) |
+| `notification.log.level` | not classified: `kc.key_unknown` (plain `--accept-gaps` dropped it) | refused by name (`kc.debezium_mode_refused`) |
+| `notification.sink.topic.name` | refused, plain `--accept-gaps` accepts it (`key_unsupported`) | refused by name (`kc.debezium_mode_refused`) |
+| `offset.mismatch.strategy` | `no_validation`: translated; `validation,adjust`: unsupported; `any other value`: refused, plain `--accept-gaps` accepts it (`key_unsupported`) | `no_validation`: translated; `validation,adjust`: unsupported; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| `post.processors` | not classified: `kc.key_unknown` (plain `--accept-gaps` dropped it) | not classified: `kc.key_unknown`, refused by name (`kc.debezium_mode_refused`) |
+| `schema.refresh.mode` | unsupported (`key_unsupported`) | refused by name (`kc.debezium_mode_refused`) |
+| `slot.drop.on.stop` | `false`: translated; `true`: unsupported; `any other value`: refused, plain `--accept-gaps` accepts it (`key_unsupported`) | `false`: translated; `true`: unsupported; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| `slot.failover` | `false`: translated; `true`: refused, plain `--accept-gaps` accepts it (`key_unsupported`); `any other value`: refused, plain `--accept-gaps` accepts it (`key_unsupported`) | `false`: translated; `true`: refused by name (`kc.debezium_mode_refused`); `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| `snapshot.locking.mode` | `none`: translated; `any other value`: refused, plain `--accept-gaps` accepts it (`key_unsupported`) | `none`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| `snapshot.query.mode` | `select_all`: translated; `any other value`: refused, plain `--accept-gaps` accepts it (`key_unsupported`) | `select_all`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| `topic.heartbeat.name` | unsupported (`key_unsupported`) | refused by name (`kc.debezium_mode_refused`) |
+| `topic.heartbeat.prefix` | unsupported (`key_unsupported`) | refused by name (`kc.debezium_mode_refused`) |
+
+Everything else the file classifies as non-blocking neither writes to a topic nor changes a value or a selection
+(connection, TLS, retries, metrics, snapshot tuning, queue sizes). The shared rules' blocking entries
+(`topic.creation.*`, `exactly.once.support`, `errors.tolerance=all`, a producer override) are blocking entries of the
+class too, so they take the named code as well.
+
+Two cases need the operator, not the rule: `table.include.list` is translated only for literal `schema.table` entries
+in one schema (Debezium reads the entries as regular expressions, so a `.` matches any character; a pattern, mixed case
+or two schemas is refused), and the publication Debezium streams is the blocking note `kc.publication_unverified`
+below.
+
+| Affects | Property | Since | Outcome |
+| --- | --- | --- | --- |
+| tables, rows or columns selected | `column.blacklist` | not a page property (pattern, alias or common) | alias of `column.exclude.list` |
+| tables, rows or columns selected | `column.exclude.list` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `column.include.list` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `column.whitelist` | not a page property (pattern, alias or common) | alias of `column.include.list` |
+| tables, rows or columns selected | `database.initial.statements` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `incremental.snapshot.chunk.size` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `incremental.snapshot.watermarking.strategy` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `message.key.columns` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `message.prefix.exclude.list` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `message.prefix.include.list` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `publication.autocreate.mode` | not a page property (pattern, alias or common) | `disabled,filtered,all_tables,no_tables`: refused by name (`kc.debezium_mode_refused`); `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `publication.name` | 2.7 and 3.7 | approximated (`key_approximated`) |
+| tables, rows or columns selected | `publish.via.partition.root` | 3.x only | `false`: translated; `true`: refused by name (`kc.debezium_mode_refused`); `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `replica.identity.autoset.values` | not a page property (pattern, alias or common) | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `schema.blacklist` | not a page property (pattern, alias or common) | alias of `schema.exclude.list` |
+| tables, rows or columns selected | `schema.exclude.list` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `schema.include.list` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `schema.whitelist` | not a page property (pattern, alias or common) | alias of `schema.include.list` |
+| tables, rows or columns selected | `signal.consumer.security.protocol` | not a page property (pattern, alias or common) | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `signal.data.collection` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `signal.enabled.channels` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `signal.kafka.bootstrap.servers` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `signal.kafka.groupId` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `signal.kafka.poll.timeout.ms` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `signal.kafka.topic` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `slot.stream.params` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `snapshot.include.collection.list` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `snapshot.select.statement.overrides` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `snapshot.select.statement.overrides.public.orders` | not a page property (pattern, alias or common) | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `table.blacklist` | not a page property (pattern, alias or common) | alias of `table.exclude.list` |
+| tables, rows or columns selected | `table.exclude.list` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `table.include.list` | 2.7 and 3.7 | `^[A-Za-z0-9_.,\s]*$`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `table.whitelist` | not a page property (pattern, alias or common) | alias of `table.include.list` |
+| topics written or values emitted | `binary.handling.mode` | 2.7 and 3.7 | `bytes`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `column.mask.hash.<alg>.with.salt.<salt>` | not a page property (pattern, alias or common) | refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `column.mask.with.<n>.chars` | not a page property (pattern, alias or common) | refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `column.propagate.source.type` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `column.truncate.to.<n>.chars` | not a page property (pattern, alias or common) | refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `converters` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `converters.custom.type` | not a page property (pattern, alias or common) | refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `custom.sanitize.pattern` | 3.x only | unsupported (`key_unsupported`) |
+| topics written or values emitted | `datatype.propagate.source.type` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `decimal.handling.mode` | 2.7 and 3.7 | `precise`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `event.processing.failure.handling.mode` | 2.7 and 3.7 | `fail`: translated; `warn,skip`: refused by name (`kc.debezium_mode_refused`); `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `extended.headers.enabled` | 3.x only | `true`: translated; `false`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `field.name.adjustment.mode` | 2.7 and 3.7 | `none`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `header.converter` | not a page property (pattern, alias or common) | `org.apache.kafka.connect.storage.SimpleHeaderConverter`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `heartbeat.action.query` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `heartbeat.interval.ms` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `hstore.handling.mode` | 2.7 and 3.7 | `json`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `include.unknown.datatypes` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `interval.handling.mode` | 2.7 and 3.7 | `numeric`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `key.converter` | not a page property (pattern, alias or common) | `org.apache.kafka.connect.json.JsonConverter`: translated; `io.confluent.connect.avro.AvroConverter`: refused by name (`kc.debezium_mode_refused`); `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `key.converter.decimal.format` | not a page property (pattern, alias or common) | `BASE64`: translated; `NUMERIC`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `key.converter.replace.null.with.default` | not a page property (pattern, alias or common) | `true`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `key.converter.schemas.enable` | not a page property (pattern, alias or common) | `true`: translated; `false`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `money.fraction.digits` | 2.7 and 3.7 | `^[0-9]+$`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `notification.enabled.channels` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `notification.log.level` | not a page property (pattern, alias or common) | refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `notification.sink.topic.name` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `plugin.name` | 2.7 and 3.7 | `pgoutput`: translated; `decoderbufs`: refused by name (`kc.debezium_mode_refused`); `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `post.processors` | not a page property (pattern, alias or common) | not classified: `kc.key_unknown`, refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `provide.transaction.metadata` | 2.7 and 3.7 | `false`: translated; `true`: refused by name (`kc.debezium_mode_refused`); `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `sanitize.field.names` | not a page property (pattern, alias or common) | refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `schema.name.adjustment.mode` | 2.7 and 3.7 | `none`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `schema.refresh.mode` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `skip.messages.without.change` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `skipped.operations` | 2.7 and 3.7 | `t`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `snapshot.mode` | 2.7 and 3.7 | `initial`: approximated; `never,no_data`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `time.precision.mode` | 2.7 and 3.7 | `adaptive`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `toasted.value.placeholder` | not a page property (pattern, alias or common) | refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `tombstones.on.delete` | 2.7 and 3.7 | `true`: translated; `false`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `topic.cache.size` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
+| topics written or values emitted | `topic.delimiter` | 2.7 and 3.7 | `.`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `topic.heartbeat.name` | 3.x only | refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `topic.heartbeat.prefix` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `topic.naming.strategy` | 2.7 and 3.7 | `io.debezium.schema.DefaultTopicNamingStrategy`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `topic.prefix` | 2.7 and 3.7 | translated |
+| topics written or values emitted | `topic.transaction` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
+| topics written or values emitted | `truncate.handling.mode` | not a page property (pattern, alias or common) | refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `unavailable.value.placeholder` | 2.7 and 3.7 | translated |
+| topics written or values emitted | `value.converter` | not a page property (pattern, alias or common) | `org.apache.kafka.connect.json.JsonConverter`: translated; `io.confluent.connect.avro.AvroConverter`: refused by name (`kc.debezium_mode_refused`); `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `value.converter.decimal.format` | not a page property (pattern, alias or common) | `BASE64`: translated; `NUMERIC`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `value.converter.replace.null.with.default` | not a page property (pattern, alias or common) | `true`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `value.converter.schemas.enable` | not a page property (pattern, alias or common) | `true`: translated; `false`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `custom.metric.tags` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `database.connection.factory.class` | 3.x only | refused by name (`kc.debezium_mode_refused`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `database.dbname` | 2.7 and 3.7 | translated |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `database.history.kafka.topic` | not a page property (pattern, alias or common) | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `database.hostname` | 2.7 and 3.7 | translated |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `database.password` | 2.7 and 3.7 | translated |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `database.port` | 2.7 and 3.7 | translated |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `database.query.timeout.ms` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `database.server.name` | not a page property (pattern, alias or common) | alias of `topic.prefix` |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `database.sslcert` | 2.7 and 3.7 | approximated (`key_approximated`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `database.sslfactory` | 3.x only | refused by name (`kc.debezium_mode_refused`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `database.sslkey` | 2.7 and 3.7 | approximated (`key_approximated`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `database.sslmode` | 2.7 and 3.7 | translated |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `database.sslpassword` | 2.7 and 3.7 | translated |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `database.sslrootcert` | 2.7 and 3.7 | approximated (`key_approximated`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `database.tcpKeepAlive` | 2.7 and 3.7 | translated |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `database.user` | 2.7 and 3.7 | translated |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `errors.max.retries` | 2.7 and 3.7 | approximated (`key_approximated`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `flush.lsn.source` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `guardrail.collections.limit.action` | 3.x only | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `guardrail.collections.max` | 3.x only | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `legacy.snapshot.max.threads` | 3.x only | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `lsn.flush.mode` | 3.x only | `connector,true`: translated; `manual,connector_and_driver,false`: unsupported; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `lsn.flush.timeout.action` | 3.x only | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `lsn.flush.timeout.ms` | 3.x only | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `max.batch.size` | 2.7 and 3.7 | approximated (`key_approximated`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `max.queue.size` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `max.queue.size.in.bytes` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `offset.mismatch.strategy` | 3.x only | `no_validation`: translated; `validation,adjust`: unsupported; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `poll.dispatch.interval.ms` | 3.x only | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `poll.interval.ms` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `retriable.restart.connector.wait.ms` | 2.7 and 3.7 | approximated (`key_approximated`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `slot.drop.on.stop` | 2.7 and 3.7 | `false`: translated; `true`: unsupported; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `slot.failover` | 3.x only | `false`: translated; `true`: refused by name (`kc.debezium_mode_refused`); `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `slot.max.retries` | 2.7 and 3.7 | approximated (`key_approximated`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `slot.name` | 2.7 and 3.7 | approximated (`key_approximated`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `slot.retry.delay.ms` | 2.7 and 3.7 | approximated (`key_approximated`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `snapshot.delay.ms` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `snapshot.fetch.size` | 2.7 and 3.7 | translated |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `snapshot.isolation.mode` | 3.x only | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `snapshot.lock.timeout.ms` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `snapshot.locking.mode` | 2.7 and 3.7 | `none`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `snapshot.locking.mode.custom.name` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `snapshot.max.threads` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `snapshot.max.threads.multiplier` | 3.x only | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `snapshot.mode.configuration.based.snapshot.data` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `snapshot.mode.configuration.based.snapshot.on.data.error` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `snapshot.mode.configuration.based.snapshot.on.schema.error` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `snapshot.mode.configuration.based.snapshot.schema` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `snapshot.mode.configuration.based.start.stream` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `snapshot.mode.custom.name` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `snapshot.query.mode` | 2.7 and 3.7 | `select_all`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `snapshot.query.mode.custom.name` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `statistics.metrics.enabled` | 3.x only | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `status.update.interval.ms` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `streaming.delay.ms` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `xmin.fetch.interval.ms` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
 
 ### The publication Debezium streams (`kc.publication_unverified`)
 

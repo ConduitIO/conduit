@@ -170,7 +170,7 @@
             "file": "inventory-source.json",
             "pointer": "/slot.failover"
           },
-          "code": "kc.key_unsupported",
+          "code": "kc.debezium_mode_refused",
           "reason": "A failover slot survives a primary switch; Conduit's slot does not.",
           "fix": "Keep this connector on Kafka Connect until the connector creates failover slots.",
           "blocking": true

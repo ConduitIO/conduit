@@ -390,17 +390,18 @@ keys:
     diff: tuning
   - key: topic.heartbeat.prefix
     status: unsupported
-    code: kc.key_unsupported
-    reason: The heartbeat topic is not produced.
-    fix: None needed.
-    diff: tuning
+    blocking: true
+    code: kc.debezium_mode_refused
+    reason: Names the heartbeat topic (<prefix>.<heartbeat prefix>), which the pipeline does not write.
+    fix: Keep this connector on Kafka Connect, or remove the key and name this code with --accept-gap-code if nothing reads that topic.
+    diff: behavior
   - key: topic.heartbeat.name
     status: unsupported
-    code: kc.key_unsupported
-    reason: The heartbeat topic is not produced.
-    fix: None needed.
-    diff: tuning
-
+    blocking: true
+    code: kc.debezium_mode_refused
+    reason: Names the heartbeat topic, which the pipeline does not write.
+    fix: Keep this connector on Kafka Connect, or remove the key and name this code with --accept-gap-code if nothing reads that topic.
+    diff: behavior
   # --- Table and schema selection ---
   - key: table.include.list
     diff: identity
@@ -904,11 +905,11 @@ keys:
     diff: identity
   - key: schema.refresh.mode
     status: unsupported
-    code: kc.key_unsupported
-    reason: Conduit refreshes the schema on its own policy.
-    fix: None needed.
-    diff: tuning
-
+    blocking: true
+    code: kc.debezium_mode_refused
+    reason: columns_diff_exclude_unchanged_toast changes how the connector treats unchanged TOAST columns when it refreshes its schema, which changes what a record holds; the pipeline's handling of them (debezium.unavailable.value.placeholder) is the mode's own.
+    fix: Keep this connector on Kafka Connect, or name this code with --accept-gap-code after comparing the output of a record with an unchanged TOAST column.
+    diff: behavior
   # --- Snapshot ---
   - key: snapshot.mode
     diff: behavior
@@ -1087,32 +1088,39 @@ keys:
   - key: notification.enabled.channels
     status: unsupported
     blocking: true
-    code: kc.key_unsupported
-    reason: Notifications are not supported.
-    fix: Keep this connector on Kafka Connect.
+    code: kc.debezium_mode_refused
+    reason: Debezium's notification channels (sink, log, jmx; Debezium 2.7 and later) report snapshot and signal progress, and the sink channel writes them to the topic notification.sink.topic.name. The pipeline writes no notifications, so a consumer of that topic would get nothing.
+    fix: Keep this connector on Kafka Connect, or remove the key and name this code with --accept-gap-code if nothing reads that topic.
     diff: behavior
   - key: notification.sink.topic.name
     status: unsupported
     blocking: true
-    code: kc.key_unsupported
-    reason: Notifications are not supported.
-    fix: Keep this connector on Kafka Connect.
+    code: kc.debezium_mode_refused
+    reason: Names the topic of the sink notification channel, which the pipeline does not write.
+    fix: Keep this connector on Kafka Connect, or remove the key and name this code with --accept-gap-code if nothing reads that topic.
     diff: behavior
-
+  - key: {prefix: notification.}
+    status: unsupported
+    blocking: true
+    code: kc.debezium_mode_refused
+    reason: A notification setting. Debezium's notification channels write to a topic or a log, and the pipeline writes no notifications.
+    fix: Keep this connector on Kafka Connect, or remove the key and name this code with --accept-gap-code if nothing reads the notifications.
+    diff: behavior
   # --- Heartbeat ---
   - key: heartbeat.interval.ms
     status: unsupported
-    code: kc.key_unsupported
-    reason: Debezium's heartbeat events (the <prefix>.__debezium-heartbeat topic) are not written, and the action query is not run. No row of a captured table changes, but a consumer of the heartbeat topic gets nothing, and an action query that advances a database or a slot is not run.
-    fix: None needed.
-    diff: tuning
+    blocking: true
+    code: kc.debezium_mode_refused
+    reason: Debezium sends heartbeat messages to the <prefix>.__debezium-heartbeat topic at this interval (Debezium 2.7 and later). The pipeline writes nothing to that topic, so a consumer of it would get nothing.
+    fix: Keep this connector on Kafka Connect, or remove the key and name this code with --accept-gap-code if nothing reads that topic.
+    diff: behavior
   - key: heartbeat.action.query
     status: unsupported
-    code: kc.key_unsupported
-    reason: Debezium's heartbeat events (the <prefix>.__debezium-heartbeat topic) are not written, and the action query is not run. No row of a captured table changes, but a consumer of the heartbeat topic gets nothing, and an action query that advances a database or a slot is not run.
-    fix: None needed.
-    diff: tuning
-
+    blocking: true
+    code: kc.debezium_mode_refused
+    reason: Debezium runs this query at each heartbeat (typically an update that moves a low-traffic database's WAL forward), and writes the heartbeat to its topic. The pipeline runs no query and writes no heartbeat.
+    fix: Keep this connector on Kafka Connect, or remove the key and name this code with --accept-gap-code if nothing reads that topic.
+    diff: behavior
   # --- Error handling and batch ---
   - key: event.processing.failure.handling.mode
     diff: behavior
