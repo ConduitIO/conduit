@@ -259,6 +259,35 @@ ADRs, issues, PRs.
 
 A significant decision also gets an immutable ADR in `docs/architecture-decision-records/`.
 
+### Dependency review
+
+A data-path dependency is a module whose wrong version could drop, duplicate, reorder or corrupt a record, or
+change a serialized format, such as a codec, a schema registry client or a driver. Every module in
+`.github/tier1-modules.txt` is one, and a change that moves one of them is Tier 1, not Tier 3.
+
+Adding or replacing a data-path dependency is non-trivial engine work, so it needs a design doc, and the design doc
+needs a `## Dependency review` section. The PR that adds a new data-path dependency also adds it to
+`.github/tier1-modules.txt`. One Conduit process runs many pipelines, and can run more than one runtime, so any
+state a library keeps per process is shared by all of them. Answer:
+
+1. Does the library keep process-global mutable state, such as default configs, caches, type registries or
+   `sync.Once` singletons?
+2. What are the keys for that state?
+3. Are those keys unique across pipelines, schemas, connectors and runtimes?
+4. Which entry points use that state, and how does Conduit avoid them?
+5. Which lint rule forbids those entry points? Name it, or add one in the same change. The `forbidigo` rule from
+   #3090 does this for the Avro codec's package-level API. If no lint rule can match them, say why, and name the
+   test that fails when Conduit code calls them.
+6. What happens when two runtimes run in one process? In #3088, package-level variables in the SDKs sent one
+   runtime's built-in plugins to the other runtime's schema registry.
+
+The Avro codec design weighed maintenance, advisories and wire compatibility, but not process-global state, and the
+codec's shared encoder and schema caches mixed up named types between pipelines
+([postmortem](docs/postmortems/20261015-avro-encoder-cache-collision.md)).
+
+A design doc for a data-path dependency is not done until this section is filled in. This is in addition to the
+rule for every new dependency, data path or not: the PR description says why it is needed.
+
 ### Prove the change is safe
 
 In this order, cheapest first:

@@ -384,3 +384,45 @@ func TestWorker_BatchFailure_FatalAfterBoundedReplays(t *testing.T) {
 	is.Equal(len(dest.receivedPositions()), 0)
 	is.Equal(len(dlqDest.receivedPositions()), 0) // nothing dropped to the DLQ either
 }
+
+// With processor SDK v0.10.2 the schema-decode middleware answers an
+// undecodable record in its own slot of ProcessBatch. Through the real
+// middleware, RunnableProcessor, ProcessorTask, Worker and a DLQ that takes
+// nacks, the poison record is written to the DLQ, the three good records reach
+// the destination, and all four are acked at the source: nothing is dropped, and
+// the batch is not replayed (before v0.10.2 the whole batch failed).
+func TestWorker_PoisonRecordGoesToDLQThroughDecodeMiddleware(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	logger := log.Test(t)
+	recs := randomRecords(4)
+	recs[2].Metadata = opencdc.Metadata{
+		opencdc.MetadataPayloadSchemaSubject: "poison-no-such-subject",
+		opencdc.MetadataPayloadSchemaVersion: "1",
+	}
+
+	inner := &batchTestProcessor{batch: func(_ context.Context, in []opencdc.Record) ([]sdk.ProcessedRecord, error) {
+		return toProcessedRecords(in), nil
+	}}
+	wrapped := sdk.ProcessorWithMiddleware(inner, sdk.DefaultProcessorMiddleware()...)
+	rp := runnable(t, wrapped)
+	is.NoErr(rp.Open(ctx)) // configures the middleware
+
+	src := newFakeSource("src", nil)
+	dest := newFakeDestination("dest")
+	dlqDest := newFakeDestination("dlq")
+	destNode := &TaskNode{Task: NewDestinationTask("dest", dest, logger, NoOpConnectorMetrics{})}
+	procNode := &TaskNode{Task: NewProcessorTask("proc1", rp, logger, NoOpProcessorMetrics{}), Next: []*TaskNode{destNode}}
+	srcNode := &TaskNode{Task: NewSourceTask("src", src, logger, NoOpConnectorMetrics{}), Next: []*TaskNode{procNode}}
+	w, err := NewWorker(srcNode, NewDLQ("dlq", dlqDest, logger, NoOpConnectorMetrics{}, 10, 5), logger, noop.Timer{})
+	is.NoErr(err)
+
+	is.NoErr(w.doTask(ctx, procNode, NewBatch(recs), newRunAckNacker(w)))
+
+	is.Equal(proc1Calls(inner), int32(1)) // one batch call, not a replay
+	is.Equal(dlqDest.receivedPositions(), posOf(recs[2]))
+	is.Equal(dest.receivedPositions(), posOf(recs[0], recs[1], recs[3]))
+	is.Equal(len(src.ackedPositions()), 4) // every record is accounted for at the source
+}
+
+func proc1Calls(p *batchTestProcessor) int32 { return p.calls.Load() }
