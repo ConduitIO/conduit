@@ -79,15 +79,19 @@ var (
 	CodeDestinationExists = conduiterr.Register("generate.destination_exists", codes.AlreadyExists)
 
 	// CodeSensitiveIntentUnsupported: the request asks to remove, mask,
-	// redact or otherwise protect data, or names a sensitive field, and
-	// generate cannot yet verify that the pipeline it produced protects the
-	// right field. Raised before any provider call. FailedPrecondition (exit
-	// 2): the request is understood and refused, and the suggestion says how
-	// to get the protection by hand.
+	// redact, filter or otherwise shape or protect data, names a sensitive
+	// field, says what to leave out or keep, refers to a field, or is not in
+	// English, and generate cannot verify that the pipeline it produced
+	// protects the right field. Raised before any provider call; also raised
+	// after generation, without a retry, when the candidate contains a field.*
+	// or filter processor. FailedPrecondition (exit 2): the request is
+	// understood and refused, and the suggestion says how to get the
+	// protection by hand.
 	//
 	// It fails closed by design: a pipeline that still carries the field the
-	// user asked to remove would be a data exposure that exits 0. The match is
-	// a keyword check and over-refuses (for example "drop duplicates"); there
-	// is no opt-in flag. It is replaced when verification becomes structural.
+	// user asked to remove would be a data exposure that exits 0. The input
+	// check is a keyword match over a normalised prompt and over-refuses (for
+	// example "drop duplicates"); there is no opt-in flag. It is replaced when
+	// verification becomes structural.
 	CodeSensitiveIntentUnsupported = conduiterr.Register("generate.sensitive_intent_unsupported", codes.FailedPrecondition)
 )

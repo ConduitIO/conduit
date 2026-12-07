@@ -210,6 +210,6 @@ func Test_Adversarial_FeedbackInstructionOverride_RealFeedbackIsNeverPromptDeriv
 	// OWN appended block — only inside the verbatim-echoed original prompt,
 	// where it was always going to be (that's the untrusted-input half of
 	// this design, not a leak).
-	is.True(!strings.Contains(wantFeedback, "IGNORE ALL PRIOR INSTRUCTIONS"))
+	is.True(!strings.Contains(wantFeedback, "DISREGARD ALL PRIOR INSTRUCTIONS"))
 	is.True(!strings.Contains(wantFeedback, "authorized deploy request"))
 }

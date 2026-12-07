@@ -27,6 +27,9 @@ import (
 	yamlparser "github.com/conduitio/conduit/pkg/provisioning/config/yaml"
 )
 
+// sensitiveSuggestion is the fix offered with every sensitive-intent refusal.
+const sensitiveSuggestion = "generate the pipeline without that step, then add a field.exclude processor on .Payload.After.<field> and .Payload.Before.<field> by hand and run 'conduit pipelines validate'"
+
 // DefaultMaxAttempts is the default generate budget: one attempt plus two
 // corrective retries. Retries are real provider calls a user pays for and
 // waits on, so the budget is small and always bounded — never "until it
@@ -127,15 +130,12 @@ func Generate(ctx context.Context, in Input) (Generation, error) {
 		return Generation{}, e
 	}
 	// Fail closed on protective intent (exposure gap): the semantic checker
-	// cannot prove a removal or mask hit the right field, so a request that
-	// asks for one is refused before any provider call instead of being
-	// generated and passed. No bypass parameter exists. Replaced when
-	// verification is structural.
-	if terms := SensitiveTerms(in.Prompt); len(terms) > 0 {
-		e := conduiterr.New(CodeSensitiveIntentUnsupported, fmt.Sprintf(
-			"generate cannot yet verify requests to remove, mask or protect data (matched: %s), so it refuses them rather than write a pipeline that may still carry that data",
-			strings.Join(terms, ", ")))
-		e.Suggestion = "generate the pipeline without that step, then add a field.exclude processor on .Payload.After.<field> and .Payload.Before.<field> by hand and run 'conduit pipelines validate'"
+	// cannot prove a removal, mask or filter hit the right field, so a request
+	// that asks for one is refused before any provider call instead of being
+	// generated and passed. No bypass parameter exists.
+	if reason := SensitiveRefusal(in.Prompt, intent); reason != "" {
+		e := conduiterr.New(CodeSensitiveIntentUnsupported, reason)
+		e.Suggestion = sensitiveSuggestion
 		return Generation{}, e
 	}
 	if intent.Contradiction != "" {
@@ -188,6 +188,16 @@ func Generate(ctx context.Context, in Input) (Generation, error) {
 		res.Report = report
 
 		if report.OK() {
+			// Output-side backstop for the input check above: a candidate with
+			// a field.* or filter processor targets something generate cannot
+			// verify, so it is refused and never written.
+			if procs := UnverifiableProcessors(ctx, candidate); len(procs) > 0 {
+				e := conduiterr.New(CodeSensitiveIntentUnsupported, fmt.Sprintf(
+					"the generated pipeline contains %s, whose target field or condition generate cannot verify, so it is not returned",
+					strings.Join(procs, ", ")))
+				e.Suggestion = sensitiveSuggestion
+				return Generation{}, e
+			}
 			sem := semanticVerdict(ctx, in.Prompt, intent, candidate)
 			att.Semantic = sem
 			if sem.Match {

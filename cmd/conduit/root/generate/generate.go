@@ -114,14 +114,18 @@ func (c *Command) Docs() ecdysis.Docs {
 It reliably picks the right connectors but often leaves out requested processor steps,
 so review the generated file before deploying it.
 
-It refuses, with 'generate.sensitive_intent_unsupported' (exit 2) and no provider call, any
-request that asks to remove, mask, redact, hash, drop or otherwise protect data, or that names
-a sensitive field (ssn, email, password, card, address, pii and similar). It cannot yet verify
-that a generated processor protects the right field, and a pipeline that quietly keeps the data
-you asked to remove would be an exposure. The check is a keyword match and over-refuses (for
-example "drop duplicates"); there is no flag to bypass it. Generate the pipeline without that
-step, add a field.exclude processor on .Payload.After.<field> and .Payload.Before.<field> by
-hand, and run 'conduit pipelines validate'. See docs/operations/generate-sensitive-intent.md.
+It refuses, with 'generate.sensitive_intent_unsupported' (exit 2), any request that asks to
+remove, mask, redact, hash, drop, filter, rename, set or otherwise shape or protect data, names a
+sensitive field (ssn, email, password, card, address, iban, token, pii and similar, also inside
+identifiers such as email_address), says what to leave out or keep (not, without, except, only,
+keep, select), refers to a field or column, or is not in English. A request that gets past those
+checks is still refused if the generated pipeline contains a field.* or filter processor. generate
+cannot yet verify which field a processor changes or what a filter lets through, and a pipeline that
+quietly keeps data you asked to remove would be an exposure. The checks prefer false positives
+("drop duplicates", "only orders over 100" and "the address of the broker" are all refused) and
+there is no flag to bypass them. Generate the pipeline without that step, add a field.exclude
+processor on .Payload.After.<field> and .Payload.Before.<field> by hand, and run
+'conduit pipelines validate'. See docs/operations/generate-sensitive-intent.md.
 
 Every generated configuration is checked with the same offline validate engine
 'conduit pipelines validate' uses, including that every connector it references actually
