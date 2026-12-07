@@ -120,4 +120,5 @@ const processorRules = `- Add a processor only when the request asks to change, 
 - A processor's optional "condition" is a Go template that renders true or false. It sits beside "plugin", not inside "settings", and the processor runs only on records where it renders true.
 - The "filter" processor drops every record it runs on and takes no settings. To keep only some records, put a "condition" on it that is true for the records to DROP.
 - Fields of a structured record are addressed as .Payload.After.<field> (for example field.exclude with fields ".Payload.After.ssn").
+- To remove or mask a field, name it on BOTH images when the source can emit both: a CDC source (postgres, mysql, a kafka topic of change events) carries the previous row in .Payload.Before as well, so use fields ".Payload.After.<field>,.Payload.Before.<field>". A generator, file or s3 source has no .Payload.Before, so .Payload.After alone is enough there. Put the processor on the pipeline so it covers every destination, and never rename or set a removed field back afterwards.
 `
