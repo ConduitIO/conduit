@@ -59,6 +59,25 @@ func TestHelperJournalWriter(t *testing.T) {
 	}
 }
 
+// waitForWrite blocks until the helper has started writing in dir: a temporary
+// file exists, or, when complete is set, the journal itself exists. It fails
+// the test after a generous deadline, so a helper that never writes (it
+// crashed, or the helper test did not run) is reported rather than hung.
+func waitForWrite(t *testing.T, dir string, complete bool) {
+	t.Helper()
+	deadline := time.Now().Add(60 * time.Second)
+	for time.Now().Before(deadline) {
+		ents, _ := os.ReadDir(dir)
+		for _, e := range ents {
+			if e.Name() == "orders.cutover.json" || (!complete && strings.Contains(e.Name(), ".tmp-")) {
+				return
+			}
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("the helper wrote nothing to %s within 60s", dir)
+}
+
 // Invariant 5: SIGKILL at any instant of a journal write leaves the previous
 // complete journal or the new complete one, never a torn file. A leftover
 // temporary file is not read, and the next write succeeds.
@@ -75,7 +94,16 @@ func TestJournal_KillMidWrite(t *testing.T) {
 		cmd := exec.CommandContext(context.Background(), os.Args[0], "-test.run=^TestHelperJournalWriter$", "-test.v")
 		cmd.Env = append(os.Environ(), "CUTOVER_JOURNAL_CHILD_DIR="+dir)
 		is.NoErr(cmd.Start())
-		time.Sleep(time.Duration(20+rng.IntN(120)) * time.Millisecond)
+		// Do not time the kill from process start: under -race on a loaded
+		// runner the child can take seconds to reach its first write, and a
+		// fixed sleep then kills every child before it writes anything. Wait
+		// until the child is in a write (a temporary file exists) or past one
+		// (the journal exists), then kill after a random delay. Even rounds
+		// wait for a complete journal, so the previous-or-new-complete
+		// property is exercised in every run; odd rounds kill from the first
+		// write on.
+		waitForWrite(t, dir, i%2 == 0)
+		time.Sleep(time.Duration(rng.IntN(60)) * time.Millisecond)
 		is.NoErr(cmd.Process.Signal(syscall.SIGKILL))
 		_ = cmd.Wait()
 
@@ -104,7 +132,7 @@ func TestJournal_KillMidWrite(t *testing.T) {
 		_, statErr := os.Stat(filepath.Join(dir, "orders.cutover.json"))
 		is.NoErr(statErr)
 	}
-	is.True(sawJournal) // the kills were not all before the first write
+	is.True(sawJournal) // waitForWrite(complete) guarantees a complete journal existed before the kill
 	t.Logf("rounds=%d, a killed write left a temporary file in at least one: %v", rounds, sawTemp)
 }
 
