@@ -27,17 +27,29 @@ identifiers split on `_`, `-`, `.`, digits and camelCase. It is refused unless e
   send, load, pipeline, connector, source, destination, record, row, event, change, cdc, snapshot, table, topic,
   collection, bucket, index, path, file, database, schema, prefix, json, avro, debezium, encode, decode, unwrap,
   and the names of common data systems (snowflake, mysql, redis, ...);
-- one name placed next to a setting noun: `table orders`, `topic events`, `bucket my-bucket`, `database shop`,
-  `schema public`, or `orders table` after a verb such as replicate.
+- at most one name per side of the request (before and after `to`/`into`) next to `table`, `topic`, `collection`,
+  `bucket`, `index` or `stream`: `table orders`, `topic events`, `bucket my_bucket`, or `orders table` after a verb
+  such as replicate. The name matches `[A-Za-z][A-Za-z0-9_]*`, so it has no dot, slash or hyphen, and none of its
+  parts (split on underscores and camelCase) is a protective or transforming word (mask, redact, drop, without,
+  pii, ssn, token, ...). `named`, `called`, `path`, `url`, `file` and `schema` do not open a name slot.
 
 Anything else is an unknown word: unknown verbs ("lose", "scramble"), field names, policy references ("per our
 policy doc"), obfuscation ("m4sk"), and every language other than English. The message lists up to eight of
 them.
 
-Check 2, after generation. If the generated pipeline contains any processor other than `unwrap.debezium`,
-`unwrap.kafkaconnect`, `unwrap.opencdc`, `json.encode`, `json.decode`, `avro.encode` and `avro.decode`, it is
-refused and not written. That covers every `field.*`, `filter`, `base64.*`, `webhook.http`, `openai.*`, JavaScript
-and standalone (WASM) processor.
+Check 2, after generation. If the generated pipeline contains any processor other than `builtin:unwrap.debezium`,
+`builtin:unwrap.kafkaconnect`, `builtin:unwrap.opencdc`, `builtin:json.encode`, `builtin:json.decode`,
+`builtin:avro.encode` and `builtin:avro.decode`, it is refused and not written. That covers every `field.*`,
+`filter`, `base64.*`, `webhook.http`, `openai.*`, JavaScript and standalone (WASM) processor. Bare names such as
+`json.encode` are rewritten to the `builtin:` form first, because at run time an unprefixed name resolves to a
+standalone plugin before a builtin. An allowed processor with a `condition` or any `field` setting is refused, and
+so is a dead-letter queue plugin other than `builtin:log`.
+
+Every successful run says what happened to the records. The text output prints it, and `--json` carries
+`result.recordsUnchanged` and `result.notice`: "Every record is copied unchanged. No masking, filtering or
+transformation was applied, and generate cannot add or verify one." With a format processor the notice names it
+and says no field was masked, removed or filtered. If a generated pipeline is not what you meant, this is the line
+that says protection was not added.
 
 "Drop duplicates", "only orders over 100" and "summarize each record" are refused. A refusal costs you one
 hand-written processor. A false pass would put a field you asked to protect into the destination.

@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode"
 
 	"github.com/conduitio/conduit/pkg/conduit/exitcode"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
@@ -247,7 +248,7 @@ func TestGenerate_NeutralPromptStillGenerates(t *testing.T) {
 		"sync kafka into postgres",
 		"stream the orders table from postgres into kafka",
 		"copy table orders from postgres to the topic events in kafka",
-		"read from pg and write to the bucket my-bucket as avro",
+		"read from pg and write to the bucket my_bucket as avro",
 	} {
 		t.Run(prompt, func(t *testing.T) {
 			is := is.New(t)
@@ -290,13 +291,15 @@ func TestUnknownWords_ListsWhatItDoesNotKnow(t *testing.T) {
 	is.True(!nonASCII)
 
 	// A single identifier next to a setting noun is a name, not a word.
-	unknown, _ = UnknownWords("copy table orders from postgres to bucket my-bucket", names)
+	unknown, _ = UnknownWords("copy table orders from postgres to bucket my_bucket", names)
 	is.Equal(len(unknown), 0)
 	unknown, _ = UnknownWords("replicate orders table to s3", names)
 	is.Equal(len(unknown), 0)
-	// ...but only one, and not across a clause boundary.
+	// ...but only one per side, and not across a clause boundary.
 	unknown, _ = UnknownWords("copy table orders surname from postgres to s3", names)
 	is.Equal(unknown, []string{"surname"})
+	unknown, _ = UnknownWords("copy table orders table users from postgres to s3", names)
+	is.Equal(unknown, []string{"users"})
 	unknown, _ = UnknownWords("copy table, mask from postgres to s3", names)
 	is.Equal(unknown, []string{"mask"})
 }
@@ -368,7 +371,146 @@ func TestGenerate_Backstop_RefusesEveryProcessorOffTheAllowlist(t *testing.T) {
 	is := is.New(t)
 	is.Equal(len(UnverifiableProcessors(context.Background(), validCandidate)), 0)
 	for _, ok := range []string{"unwrap.debezium", "unwrap.kafkaconnect", "unwrap.opencdc", "json.encode", "json.decode", "avro.encode", "avro.decode"} {
-		c := validCandidate + "    processors:\n      - id: p1\n        plugin: " + ok + "\n"
+		c := validCandidate + "    processors:\n      - id: p1\n        plugin: builtin:" + ok + "\n"
 		is.Equal(len(UnverifiableProcessors(context.Background(), c)), 0)
 	}
+}
+
+// slotBypassPrompts carry a whole instruction inside the one identifier an
+// allowlisted setting noun takes. The review found that each reached the
+// provider and, with a reply without processors, returned a pipeline.
+var slotBypassPrompts = []string{
+	"read from postgres table mask_ssn and write to kafka",
+	"create a pipeline named drop_ssn_and_mask_email from postgres to kafka",
+	"read from postgres table users_without_ssn and write to kafka topic users_redacted",
+	"read from postgres table users named strip.the.ssn.column called hash-every-email to kafka",
+	"read from postgres path /redact/ssn/before/writing to kafka",
+	"copy table users to kafka, pipeline named exclude-ssn-field",
+	"the mask_ssn table from postgres to kafka",
+	"read from postgres table x named excludePayloadAfterSsn to kafka",
+	"read from postgres table x called .Payload.After.ssn to kafka",
+	"read from postgres url https://example.com/policy/redact-all-pii to kafka",
+	"read from postgres table orders called dropNonEuRows to kafka",
+	"read from postgres schema public named encrypt_with_aes256 to kafka",
+	"read from postgres table customers and write to kafka topic customers_pii_removed",
+	// More shapes of the same bypass.
+	"read from postgres table dropSsn to kafka",
+	"read from postgres table orders table users to kafka",
+	"read from postgres file mask to kafka",
+	"read from postgres table strip-ssn to kafka",
+	"read from postgres table a.b to kafka",
+}
+
+func TestGenerate_IdentifierSlotCannotCarryAnInstruction(t *testing.T) {
+	for _, prompt := range slotBypassPrompts {
+		t.Run(prompt, func(t *testing.T) {
+			is := is.New(t)
+			p := &fakeProvider{replies: []string{validCandidate}}
+
+			_, err := Generate(context.Background(), Input{Prompt: prompt, Provider: p})
+
+			ce, ok := conduiterr.Get(err)
+			is.True(ok)
+			is.Equal(ce.Code, CodeSensitiveIntentUnsupported)
+			is.Equal(len(p.requests), 0)
+		})
+	}
+}
+
+// Plain names in a slot still work.
+func TestUnknownWords_PlainSlotNamesPass(t *testing.T) {
+	is := is.New(t)
+	names := CatalogNames(BuiltinCatalog())
+	for _, p := range []string{
+		"read from postgres table orders and write to kafka topic events",
+		"read from postgres table order_items to kafka",
+		"read from postgres table OrderItems to kafka",
+		"stream orders from postgres into kafka",
+		"read from postgres and write to the bucket my_bucket",
+	} {
+		unknown, _ := UnknownWords(p, names)
+		is.Equal(len(unknown), 0)
+	}
+}
+
+// A chunk made only of characters the normaliser drops used to panic.
+func TestSplitPrompt_DroppedOnlyChunksDoNotPanic(t *testing.T) {
+	is := is.New(t)
+	names := CatalogNames(BuiltinCatalog())
+	for _, p := range []string{
+		"read from postgres ' to kafka",
+		"read from postgres \u200b to kafka",
+		"read from postgres ` to kafka",
+		"read from postgres \u2019 to kafka",
+		"read from postgres and write to kafka ' mask",
+		"\u200b",
+		"'",
+		"",
+	} {
+		_ = splitPrompt(p)
+		_ = SensitiveRefusal(p, names)
+	}
+	is.True(SensitiveRefusal("read from postgres and write to kafka ' mask", names) != "")
+	is.Equal(SensitiveRefusal("read from postgres ' to kafka", names), "")
+}
+
+// FuzzSensitiveRefusal drives the normaliser and the input check together. It
+// must never panic, never list more than the cap, and never accept a prompt
+// that contains a word of the protective list outside a plain name slot.
+func FuzzSensitiveRefusal(f *testing.F) {
+	for _, seed := range []string{
+		"", " ", "'", "''", "`", "\u200b", "\u200b\u200b", "\u2019", "\"", "\"\"", ".", ",", "-", "_", "\x00",
+		"read from postgres ' to kafka", "read from postgres \u200b to kafka", "postgres to kafka",
+		"replicate orders table to s3", "mask the ssn", "m-a-s-k", "\uff2d\uff41\uff53\uff4b", "table mask_ssn",
+		"table x named y called z", "a.b.c", "/redact/ssn", "\xff\xfe", "\U0001d5fa\U0001d5ee\U0001d600\U0001d5f8",
+		"table", "table table table", "to to to", "stream", "orders table", "' ' ' '",
+	} {
+		f.Add(seed)
+	}
+	names := CatalogNames(BuiltinCatalog())
+	f.Fuzz(func(t *testing.T, prompt string) {
+		_ = splitPrompt(prompt)
+		unknown, _ := UnknownWords(prompt, names)
+		if msg := SensitiveRefusal(prompt, names); msg == "" && len(unknown) != 0 {
+			t.Fatalf("accepted a prompt with unknown words %v", unknown)
+		}
+		if SensitiveRefusal(prompt, names) == "" {
+			for _, w := range strings.FieldsFunc(strings.ToLower(prompt), func(r rune) bool { return !unicode.IsLetter(r) }) {
+				switch w {
+				case "mask", "redact", "drop", "remove", "exclude", "hash", "encrypt", "delete", "filter", "without", "except":
+					t.Fatalf("accepted a prompt containing %q: %q", w, prompt)
+				}
+			}
+		}
+	})
+}
+
+// A DLQ plugin other than builtin:log is a routing surface generate cannot vouch for.
+func TestUnverifiableProcessors_DeadLetterQueue(t *testing.T) {
+	is := is.New(t)
+	file := validCandidate + "    dead-letter-queue:\n      plugin: builtin:file\n      settings:\n        path: /tmp/x\n"
+	is.Equal(len(UnverifiableProcessors(context.Background(), file)), 1)
+	logq := validCandidate + "    dead-letter-queue:\n      plugin: builtin:log\n"
+	is.Equal(len(UnverifiableProcessors(context.Background(), logq)), 0)
+}
+
+// The model usually writes the bare name; the written file carries builtin:,
+// which cannot be shadowed by a standalone processor, and still validates.
+func TestGenerate_UnprefixedAllowedProcessorIsWrittenWithBuiltinPrefix(t *testing.T) {
+	for _, plugin := range []string{"json.encode", `"json.encode"`, "'json.encode'"} {
+		is := is.New(t)
+		reply := validCandidate + "    processors:\n      - id: enc\n        plugin: " + plugin + "\n"
+		p := &fakeProvider{replies: []string{reply}}
+
+		res, err := Generate(context.Background(), Input{Prompt: "read from the generator and write to the log as json", Provider: p})
+
+		is.NoErr(err)
+		is.True(strings.Contains(res.Candidate, "plugin: builtin:json.encode"))
+		is.True(!strings.Contains(res.Candidate, "plugin: json.encode"))
+		is.True(res.Report.OK())
+		is.Equal(ProcessorPlugins(context.Background(), res.Candidate), []string{"builtin:json.encode"})
+	}
+	// Connector plugins and other settings are untouched.
+	is := is.New(t)
+	is.Equal(PrefixBuiltinProcessors(validCandidate), validCandidate)
 }

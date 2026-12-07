@@ -17,6 +17,7 @@ package generate
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode"
@@ -88,10 +89,48 @@ var vocabulary = wordSet(
 )
 
 // settingNouns take one identifier: the name of the table, topic or bucket.
+// Words like named, called, path, url, file and schema are deliberately not
+// here: they open a free-form slot that can carry a whole instruction.
 var settingNouns = wordSet(
-	"table", "tables", "topic", "topics", "collection", "collections", "bucket", "buckets", "index", "path",
-	"prefix", "database", "db", "schema", "directory", "folder", "queue", "file", "url", "named", "called",
+	"table", "tables", "topic", "topics", "collection", "collections", "bucket", "buckets", "index", "stream", "streams",
 )
+
+// identifierRE is what a name in a slot may look like: no dots, slashes or
+// hyphens, so it cannot be a path, a URL or a sentence joined with separators.
+var identifierRE = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]{0,62}$`)
+
+// protectiveStems is the closed list of protective and transforming words an
+// identifier may not contain (checked as a prefix of each part after splitting
+// on underscores and camelCase). It is defence in depth for the slot, not the
+// primary check: the primary check is that no processor survives the backstop
+// and that every success says no masking, filtering or transformation was
+// applied. "no", "not" and "key" are exact matches, the rest prefixes.
+var protectiveStems = []string{
+	capMask, "redact", "remov", "drop", "exclud", "strip", "delet", "omit", "hash", "encrypt", "decrypt", "anonym",
+	"pseudonym", "obfuscat", "scrub", "tokeni", "hid", "censor", "saniti", "blank", "null", "zero", "wip", "eras",
+	"purg", "truncat", "suppress", "skip", "ignor", "discard", "clear", "unset", "overwrit", "replac", "protect",
+	procFilter, "renam", "set", "convert", "transform", "lose", "lost", "ditch", "toss", "nuke", "kill", "cut", "trim",
+	"chop", "scrambl", "shuffl", "fake", "random", "substitut", "swap", "rewrit", "without", "except", "only",
+	"keep", "select", "project", "pii", "ssn", "mail", "passw", "phone", "card", "credit", "secret", "token",
+	"privat", "sensitiv", "confidential", "salar", "iban", "gdpr", "hipaa", "pci", "lgpd", "pipeda", "polic",
+	"complian", "retention", "encod", "decod", "unwrap", "clean", "fix", "patch", "edit", "modif", "alter", "change",
+	"limit", "sample", "dedup", "distinct", "unique", "mutat", "map", "prune", "reduc", "mix", "noise",
+}
+
+// protectiveExact are short words matched whole.
+var protectiveExact = wordSet("no", "not", "key", "keys", "off", "out", "ip", "dob", "cc", "tin", "ein")
+
+func protectivePart(part string) bool {
+	if protectiveExact[part] {
+		return true
+	}
+	for _, st := range protectiveStems {
+		if strings.HasPrefix(part, st) {
+			return true
+		}
+	}
+	return false
+}
 
 // identifierLeaders may precede an identifier that sits before a setting noun
 // ("replicate orders table", "the orders table").
@@ -101,8 +140,10 @@ var identifierLeaders = wordSet(
 )
 
 // allowedProcessors is the closed set of processors a generated pipeline may
-// contain. None of them selects fields or rows or reaches outside the
-// pipeline, so there is nothing for generate to verify.
+// contain, by bare name; the pipeline must reference each as builtin:<name>.
+// They change the format of a record, not which fields or rows it has, but
+// each of them can take a field or condition setting that would select
+// something, so the backstop also refuses a processor with either.
 var allowedProcessors = wordSet(
 	"unwrap.debezium", "unwrap.kafkaconnect", "unwrap.opencdc",
 	"json.encode", "json.decode", "avro.encode", "avro.decode",
@@ -119,6 +160,7 @@ func wordSet(words ...string) map[string]bool {
 // chunk is one whitespace-delimited word of the prompt.
 type chunk struct {
 	core     string   // lower-case, surrounding punctuation trimmed
+	raw      string   // like core, case preserved
 	parts    []string // identifier parts, lower-case letters only
 	trailing bool     // ends with punctuation (a clause boundary)
 	nonASCII bool
@@ -142,10 +184,13 @@ func splitPrompt(prompt string) []chunk {
 			}
 			clean = append(clean, r)
 		}
-		core := strings.ToLower(strings.Trim(string(clean), `"'.,;:!?()[]{}`))
-		last := clean[len(clean)-1:]
-		c.trailing = len(clean) > 0 && strings.ContainsRune(`.,;:!?)]}`, last[0])
-		c.core = core
+		if len(clean) == 0 {
+			continue // only dropped characters (a lone apostrophe, a zero-width space)
+		}
+		trimmed := strings.Trim(string(clean), `"'.,;:!?()[]{}`)
+		c.raw = trimmed
+		c.core = strings.ToLower(trimmed)
+		c.trailing = strings.ContainsRune(`.,;:!?)]}`, clean[len(clean)-1])
 		c.parts = splitIdentifier(clean)
 		out = append(out, c)
 	}
@@ -181,29 +226,28 @@ func splitIdentifier(rs []rune) []string {
 	return parts
 }
 
-// identifierShaped reports whether core can be the name of a table, topic,
-// bucket or path: letters, digits and the separators in names and paths.
-func identifierShaped(core string) bool {
-	if core == "" {
+// plainIdentifier reports whether raw can be the name of a table, topic or
+// bucket: it matches identifierRE, and no part of it (split on underscores,
+// digits and camelCase) is a protective or transforming word.
+func plainIdentifier(raw string) bool {
+	if !identifierRE.MatchString(raw) {
 		return false
 	}
-	for _, r := range core {
-		ascii := r <= unicode.MaxASCII
-		if (unicode.IsLetter(r) && ascii) || unicode.IsDigit(r) || strings.ContainsRune("_-./:~@", r) {
-			continue
+	for _, part := range splitIdentifier([]rune(raw)) {
+		if protectivePart(part) {
+			return false
 		}
-		return false
 	}
 	return true
 }
 
-// isIdentifierAt reports whether chunks[i] is the one name of a table, topic,
-// bucket or path: directly after a setting noun ("table orders"), or directly
-// before one ("orders table") when a leader word precedes it. A clause
-// boundary (trailing punctuation) breaks both.
-func isIdentifierAt(chunks []chunk, i int) bool {
+// slotAt reports whether chunks[i] fills the one name slot of a setting noun:
+// directly after it ("table orders"), or directly before it ("orders table")
+// when a leader word precedes it. A clause boundary (trailing punctuation)
+// breaks both.
+func slotAt(chunks []chunk, i int) bool {
 	c := chunks[i]
-	if !identifierShaped(c.core) || c.trailing || i == 0 {
+	if c.trailing || i == 0 || !plainIdentifier(c.raw) {
 		return false
 	}
 	prev := chunks[i-1]
@@ -217,6 +261,10 @@ func isIdentifierAt(chunks []chunk, i int) bool {
 // order of appearance, and whether the prompt contains a non-ASCII letter.
 // connectors are the built-in connector names (CatalogNames); their aliases
 // come from connectorAliases.
+//
+// A name slot (see slotAt) is accepted at most once on each side of the
+// prompt: before and after the first destination cue (to, into, onto). A
+// second slot on the same side is an unknown word, so slots cannot be chained.
 func UnknownWords(prompt string, connectors []string) (unknown []string, nonASCII bool) {
 	known := wordSet(connectors...)
 	for alias := range connectorAliases {
@@ -227,9 +275,18 @@ func UnknownWords(prompt string, connectors []string) (unknown []string, nonASCI
 	}
 
 	chunks := splitPrompt(prompt)
+	var slots [2]int // name slots used before and after the first destination cue
+	side := 0
 	for i, c := range chunks {
 		nonASCII = nonASCII || c.nonASCII
-		if known[c.core] || !slices.ContainsFunc(c.parts, func(p string) bool { return !allowed(p) }) || isIdentifierAt(chunks, i) {
+		if side == 0 && (c.core == "to" || c.core == "into" || c.core == "onto") {
+			side = 1
+		}
+		if known[c.core] || !slices.ContainsFunc(c.parts, func(p string) bool { return !allowed(p) }) {
+			continue
+		}
+		if slotAt(chunks, i) && slots[side] == 0 {
+			slots[side]++
 			continue
 		}
 		for _, p := range c.parts {
@@ -268,21 +325,76 @@ func SensitiveRefusal(prompt string, connectors []string) string {
 		strings.Join(listed, ", "))
 }
 
-// UnverifiableProcessors is the output-side backstop. It returns the plugin of
-// every processor in candidate, at pipeline or connector level, that is not in
-// allowedProcessors (any other builtin, and any standalone processor). An
-// unparseable candidate returns nothing: it has not passed validate, so it is
-// never returned to the caller.
+// builtinPrefix qualifies a processor reference as the built-in one. An
+// unprefixed name resolves standalone-first at run time
+// (pkg/plugin/processor/service.go, PluginTypeAny), so a standalone processor
+// can shadow it; "builtin:" cannot be shadowed.
+const builtinPrefix = "builtin:"
+
+var unprefixedProcessorRE = func() *regexp.Regexp {
+	names := make([]string, 0, len(allowedProcessors))
+	for n := range allowedProcessors {
+		names = append(names, regexp.QuoteMeta(n))
+	}
+	slices.Sort(names)
+	return regexp.MustCompile(`(?m)^(\s*(?:-\s+)?(?:plugin|type):\s*)["']?(` + strings.Join(names, "|") + `)["']?([ \t]*(?:#.*)?)$`)
+}()
+
+// PrefixBuiltinProcessors rewrites every unprefixed reference to an allowlisted
+// processor to its builtin: form, so the written file always runs the built-in
+// one. Models usually emit the bare name.
+func PrefixBuiltinProcessors(candidate string) string {
+	return unprefixedProcessorRE.ReplaceAllString(candidate, "${1}"+builtinPrefix+"${2}${3}")
+}
+
+// UnverifiableProcessors is the output-side backstop. It returns a description
+// of everything in candidate generate cannot vouch for: a processor, at
+// pipeline or connector level, that is not exactly "builtin:<name>" for a name
+// in allowedProcessors (any other builtin, any standalone processor, any
+// unprefixed name); an allowed processor with a condition or a field setting,
+// which select records or fields; and a dead-letter queue plugin other than
+// builtin:log. An unparseable candidate returns nothing: it has not passed
+// validate, so it is never returned to the caller.
 func UnverifiableProcessors(ctx context.Context, candidate string) []string {
 	pipelines, _ := yamlparser.NewParser(log.Nop()).Parse(ctx, strings.NewReader(candidate))
 	var found []string
+	add := func(s string) {
+		if !slices.Contains(found, s) {
+			found = append(found, s)
+		}
+	}
 	for _, p := range pipelines {
 		for _, proc := range allProcessors(p) {
-			name := strings.ToLower(strings.TrimPrefix(proc.Plugin, "builtin:"))
-			if !allowedProcessors[name] && !slices.Contains(found, name) {
-				found = append(found, name)
+			name, ok := strings.CutPrefix(proc.Plugin, builtinPrefix)
+			if !ok || !allowedProcessors[name] {
+				add(strings.ToLower(proc.Plugin))
+				continue
 			}
+			if proc.Condition != "" {
+				add(proc.Plugin + " with a condition")
+			}
+			for k := range proc.Settings {
+				if strings.Contains(strings.ToLower(k), "field") {
+					add(proc.Plugin + " with the setting " + k)
+				}
+			}
+		}
+		if p.DLQ.Plugin != "" && p.DLQ.Plugin != "builtin:log" {
+			add("the dead-letter queue plugin " + p.DLQ.Plugin)
 		}
 	}
 	return found
+}
+
+// ProcessorPlugins returns the plugin of every processor in candidate, for the
+// statement of what generate did to the records.
+func ProcessorPlugins(ctx context.Context, candidate string) []string {
+	pipelines, _ := yamlparser.NewParser(log.Nop()).Parse(ctx, strings.NewReader(candidate))
+	var out []string
+	for _, p := range pipelines {
+		for _, proc := range allProcessors(p) {
+			out = append(out, proc.Plugin)
+		}
+	}
+	return out
 }

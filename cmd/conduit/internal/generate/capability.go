@@ -14,7 +14,11 @@
 
 package generate
 
-import "github.com/conduitio/conduit/pkg/provisioning/config"
+import (
+	"strings"
+
+	"github.com/conduitio/conduit/pkg/provisioning/config"
+)
 
 // capabilityProcessors maps a required-capability tag (as used in a
 // Request's Expect.RequiredCapabilities) to the set of builtin processor
@@ -97,7 +101,7 @@ func hasCapability(procs []config.Processor, tag string) bool {
 		return false
 	}
 	for _, p := range procs {
-		if plugins[p.Plugin] {
+		if plugins[strings.TrimPrefix(p.Plugin, "builtin:")] {
 			return true
 		}
 	}

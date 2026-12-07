@@ -83,9 +83,10 @@ var (
 	// remove, mask, filter or otherwise shape data. Raised before any provider
 	// call when the prompt contains a word outside the allowlist (stopwords,
 	// built-in connector names, a closed routing and format vocabulary, one
-	// name next to a setting noun) or is not English; also raised after
-	// generation, without a retry, when the candidate contains any processor
-	// other than the unwrap, json and avro ones. FailedPrecondition (exit 2):
+	// plain name per side next to a setting noun) or is not English; also raised
+	// after generation, without a retry, when the candidate contains any
+	// processor other than the builtin: unwrap, json and avro ones, one with a
+	// condition or field setting, or a dead-letter queue other than builtin:log. FailedPrecondition (exit 2):
 	// the request is understood and refused, and the suggestion says how to
 	// add the step by hand.
 	//

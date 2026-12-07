@@ -186,6 +186,10 @@ func Generate(ctx context.Context, in Input) (Generation, error) {
 			continue
 		}
 
+		// An unprefixed processor name resolves standalone-first at run time, so
+		// every allowlisted name is rewritten to its builtin: form before
+		// validate and before anything is written.
+		candidate = PrefixBuiltinProcessors(candidate)
 		att.Candidate = candidate
 		res.Candidate = candidate
 
