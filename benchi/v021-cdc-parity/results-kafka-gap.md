@@ -26,7 +26,11 @@ diagnostic only and no rate from them is used.
 
 Median ratio `conduit-kafka` / `connect-kafka` **0.962** (per round 0.964, 0.969, 0.962, 0.939, 0.946). Pass O said
 0.975 (3 rounds). A/A floors, per-round |delta|: **Connect median 1.78%, max 2.09%**; Conduit median 0.36%,
-max 1.83%. The 3.8% gap is about 1.8x the Connect floor: direction is stable, size is only just resolved.
+max 1.83%. The 3.8% gap is about 1.8x the Connect floor, and direction is stable (5 of 5 rounds). Those per-round A/A
+deltas are not the resolution statistic. Under the floor definition in
+`docs/design-documents/20261207-public-benchmark-suite-vs-kafka-connect-and-debezium.md` (the one
+`bench_engine_compare.py` uses, extended to take the larger of the two arms), the floors are Conduit 1.06% and Connect
+1.24%, the threshold is max(2 x 1.24%, 2%) = 2.48%, and the 3.82% gap is **resolved**, at about 1.5 times the threshold.
 
 Control run for the experiment in section 3 (`...ab-control-kafka-v0.18.1`, 3 rounds, kafka connector v0.18.1):
 0.945, Connect A/A median 0.96% / max 1.63%.
