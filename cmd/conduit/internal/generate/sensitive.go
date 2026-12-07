@@ -103,11 +103,12 @@ var identifierRE = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]{0,62}$`)
 const wordRedact = "redact"
 
 // protectiveStems is the closed list of protective and transforming words an
-// identifier may not contain (checked as a prefix of each part after splitting
-// on underscores and camelCase). It is defence in depth for the slot, not the
+// identifier may not contain (checked as a substring of the whole lower-cased name
+// and of its letters alone). It is defence in depth for the slot, not the
 // primary check: the primary check is that no processor survives the backstop
 // and that every success says no masking, filtering or transformation was
-// applied. "no", "not" and "key" are exact matches, the rest prefixes.
+// applied. Short words ("no", "not", "key", "wo", ...) are matched as whole
+// parts, the rest as substrings.
 var protectiveStems = []string{
 	capMask, wordRedact, "remov", "drop", "exclud", "strip", "delet", "omit", "hash", "encrypt", "decrypt", "anonym",
 	"pseudonym", "obfuscat", "scrub", "tokeni", "hid", "censor", "saniti", "blank", "null", "zero", "wip", "eras",
@@ -118,17 +119,33 @@ var protectiveStems = []string{
 	"privat", "sensitiv", "confidential", "salar", "iban", "gdpr", "hipaa", "pci", "lgpd", "pipeda", "polic",
 	"complian", "retention", "encod", "decod", "unwrap", "clean", "fix", "patch", "edit", "modif", "alter", "change",
 	"limit", "sample", "dedup", "distinct", "unique", "mutat", "map", "prune", "reduc", "mix", "noise",
+	"m4sk", "msk", "dact", "sans", "minus", "anon", "email", "pseudo", "obscur", "blur", "veil", "deid", "safe",
+	"ssn", "hidden",
 }
 
 // protectiveExact are short words matched whole.
-var protectiveExact = wordSet("no", "not", "key", "keys", "off", "out", "ip", "dob", "cc", "tin", "ein")
+var protectiveExact = wordSet("no", "not", "key", "keys", "off", "out", "ip", "dob", "cc", "tin", "ein", "wo", "ss", "sk")
 
-func protectivePart(part string) bool {
-	if protectiveExact[part] {
-		return true
+// protectiveName reports whether a name carries a protective or transforming
+// word anywhere: a stem appears in the lower-cased name or in its letters
+// alone (so "m4sk" is "msk" and "ss_n" is "ssn"), or a short word is a whole
+// part of the name split on underscores, digits and camelCase.
+func protectiveName(raw string) bool {
+	lower := strings.ToLower(raw)
+	var letters strings.Builder
+	for _, r := range lower {
+		if r >= 'a' && r <= 'z' {
+			letters.WriteRune(r)
+		}
 	}
+	compact := letters.String()
 	for _, st := range protectiveStems {
-		if strings.HasPrefix(part, st) {
+		if strings.Contains(lower, st) || strings.Contains(compact, st) {
+			return true
+		}
+	}
+	for _, part := range splitIdentifier([]rune(raw)) {
+		if protectiveExact[part] {
 			return true
 		}
 	}
@@ -236,12 +253,7 @@ func plainIdentifier(raw string) bool {
 	if !identifierRE.MatchString(raw) {
 		return false
 	}
-	for _, part := range splitIdentifier([]rune(raw)) {
-		if protectivePart(part) {
-			return false
-		}
-	}
-	return true
+	return !protectiveName(raw)
 }
 
 // slotAt reports whether chunks[i] fills the one name slot of a setting noun:
@@ -350,14 +362,70 @@ func PrefixBuiltinProcessors(candidate string) string {
 	return unprefixedProcessorRE.ReplaceAllString(candidate, "${1}"+builtinPrefix+"${2}${3}")
 }
 
+// connectorSettings is the closed allowlist of connector settings, per built-in
+// connector and role: the plain connection, table, topic and path settings the
+// connector needs, and nothing that changes the content, key or format of a
+// record. A key ending in "." is a prefix. Every sdk.* key is refused (the
+// connector SDK's sdk.record.format and sdk.schema.* rewrite or re-encode
+// records), and so is anything not listed: s3 format and partitioner.*, the log
+// destination's message and payload templates, postgres debezium.*, and so on.
+// A setting whose value contains a template ("{{") is refused as well, because
+// it evaluates against the record.
+var connectorSettings = map[string]map[string][]string{
+	"file": {
+		"source":      {"path"},
+		"destination": {"path"},
+	},
+	"generator": {
+		// The generator defines the records it makes up; it does not change any
+		// the user has.
+		"source": {"recordCount", "rate", "readTime", "operations", "format.type", "format.options."},
+	},
+	"kafka": {
+		"source": {"servers", "topics", "groupID", "clientID", "readFromBeginning", "caCert", "clientCert", "clientKey",
+			"insecureSkipVerify", "tls.enabled", "saslMechanism", "saslUsername", "saslPassword"},
+		"destination": {"servers", "topic", "clientID", "acks", "compression", "caCert", "clientCert", "clientKey",
+			"insecureSkipVerify", "tls.enabled", "saslMechanism", "saslUsername", "saslPassword"},
+	},
+	"log": {
+		"destination": {"level"},
+	},
+	"postgres": {
+		"source":      {"url", "tables", "cdcMode", "snapshotMode"},
+		"destination": {"url", "table"},
+	},
+	"s3": {
+		"source": {"aws.accessKeyId", "aws.bucket", "aws.endpoint", "aws.pathStyle", "aws.region", "aws.secretAccessKey",
+			"prefix"},
+		"destination": {"aws.accessKeyId", "aws.bucket", "aws.endpoint", "aws.pathStyle", "aws.region", "aws.secretAccessKey",
+			"prefix"},
+	},
+}
+
+func settingAllowed(allowed []string, key string) bool {
+	for _, a := range allowed {
+		if key == a || (strings.HasSuffix(a, ".") && strings.HasPrefix(key, a)) {
+			return true
+		}
+	}
+	return false
+}
+
 // UnverifiableProcessors is the output-side backstop. It returns a description
-// of everything in candidate generate cannot vouch for: a processor, at
-// pipeline or connector level, that is not exactly "builtin:<name>" for a name
-// in allowedProcessors (any other builtin, any standalone processor, any
-// unprefixed name); an allowed processor with a condition or a field setting,
-// which select records or fields; and a dead-letter queue plugin other than
-// builtin:log. An unparseable candidate returns nothing: it has not passed
-// validate, so it is never returned to the caller.
+// of everything in candidate generate cannot vouch for, so that an empty result
+// is what makes "every record is copied unchanged" true:
+//
+//   - a processor, at pipeline or connector level, that is not exactly
+//     "builtin:<name>" for a name in allowedProcessors (any other builtin, any
+//     standalone processor, any unprefixed name), or an allowed processor with
+//     a condition or a field setting;
+//   - a connector that is not a built-in one this package knows, or one of its
+//     settings outside connectorSettings (every sdk.* key, record format and
+//     partitioning settings, templates) or whose value is a template;
+//   - a dead-letter queue plugin other than builtin:log.
+//
+// An unparseable candidate returns nothing: it has not passed validate, so it
+// is never returned to the caller.
 func UnverifiableProcessors(ctx context.Context, candidate string) []string {
 	pipelines, _ := yamlparser.NewParser(log.Nop()).Parse(ctx, strings.NewReader(candidate))
 	var found []string
@@ -370,15 +438,28 @@ func UnverifiableProcessors(ctx context.Context, candidate string) []string {
 		for _, proc := range allProcessors(p) {
 			name, ok := strings.CutPrefix(proc.Plugin, builtinPrefix)
 			if !ok || !allowedProcessors[name] {
-				add(strings.ToLower(proc.Plugin))
+				add("the processor " + strings.ToLower(proc.Plugin))
 				continue
 			}
 			if proc.Condition != "" {
-				add(proc.Plugin + " with a condition")
+				add("the processor " + proc.Plugin + " with a condition")
 			}
 			for k := range proc.Settings {
 				if strings.Contains(strings.ToLower(k), "field") {
-					add(proc.Plugin + " with the setting " + k)
+					add("the processor " + proc.Plugin + " with the setting " + k)
+				}
+			}
+		}
+		for _, c := range p.Connectors {
+			name, _ := strings.CutPrefix(c.Plugin, builtinPrefix)
+			allowed, known := connectorSettings[name][c.Type]
+			if !strings.HasPrefix(c.Plugin, builtinPrefix) || !known {
+				add("the connector " + c.Plugin)
+				continue
+			}
+			for k, v := range c.Settings {
+				if strings.HasPrefix(k, "sdk.") || !settingAllowed(allowed, k) || strings.Contains(v, "{{") {
+					add("the connector setting " + c.Plugin + " " + k)
 				}
 			}
 		}

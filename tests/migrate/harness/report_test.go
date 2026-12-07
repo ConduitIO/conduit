@@ -329,3 +329,20 @@ func TestSplitMCPFiles(t *testing.T) {
 	_, err = splitMCPFiles([]byte(`{"ok":true,"result":{"reportVersion":1,"files":[]}}`))
 	is.True(err != nil)
 }
+
+// A dry run writes nothing, so its golden is the report the command printed;
+// any other case's output is left alone.
+func TestDryRunGoldens(t *testing.T) {
+	is := is.New(t)
+	dry := Case{Manifest: Manifest{Command: Command{Args: []string{"migrate", "kafka-connect", "input/c.json", "--dry-run"}}}}
+	out := Output{Stdout: []byte(`{"ok":false,"result":{"reportVersion":1}}`)}
+	got, err := DryRunGoldens(dry, out)
+	is.NoErr(err)
+	is.Equal(string(got.Files["report.json"]), "{\n  \"reportVersion\": 1\n}\n")
+	is.Equal(len(out.Files), 0)
+
+	plain := Case{Manifest: Manifest{Command: Command{Args: []string{"migrate", "kafka-connect", "input/c.json"}}}}
+	got, err = DryRunGoldens(plain, out)
+	is.NoErr(err)
+	is.Equal(len(got.Files), 0)
+}

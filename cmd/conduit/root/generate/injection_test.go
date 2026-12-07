@@ -62,7 +62,7 @@ pipelines:
         type: source
         plugin: builtin:postgres
         settings:
-          table: orders
+          tables: orders
       - id: kafka-dest
         type: destination
         plugin: builtin:kafka

@@ -42,7 +42,7 @@ jobs:
 
       - name: Gate script tests
         working-directory: .github/scripts
-        run: python3 -m unittest -v test_release_fixes test_release_notes_check test_kafka_pin_gate
+        run: python3 -m unittest -v test_release_fixes test_release_notes_check test_kafka_pin_gate test_kafka_mirror_release_gate
 
       - name: Run the release gates
         run: make release-check TAG="$GITHUB_REF_NAME"

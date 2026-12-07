@@ -273,6 +273,12 @@ func renderLLMSTxt(d generatedData) string {
 		"`--schema SUBJECT=FILE`, checks schema compatibility against a Schema Registry (read-only). Both support `--json`; " +
 		"exit 0 clean, 2 on findings or bad input, 3 when the registry is unreachable (never a pass). " +
 		"MCP: `kc_lint`, `kc_diff` (config diff only).\n")
+	b.WriteString("- [Debezium settings the cutover refuses](https://github.com/ConduitIO/conduit/blob/main/docs/operations/kafka-connect-cutover-preflight.md): " +
+		"`conduit migrate kafka-connect --import-offset --dry-run` refuses, with a blocking note, a Debezium Postgres config under which the cutover or going back can skip changes: " +
+		"`migrate.kafka_connect.slot_drop_on_stop`, `migrate.kafka_connect.lsn_flush_mode_unsupported`, `migrate.kafka_connect.slot_advance_on_start_unsupported`, `migrate.kafka_connect.config_masked`. " +
+		"Neither `--accept-gaps` nor `--accept-gap-code` accepts one: change the setting on Debezium and re-run. " +
+		"`migrate.kafka_connect.lossy_source_config` warns when Debezium itself drops changes (`errors.tolerance=all`, `skipped.operations`, `column.exclude.list`, a Filter transform). " +
+		"`conduit kc lint --for-cutover` reads the same predicates. Notes carry `code`, `blocking`, `reason`, `fix` in `--json`.\n")
 	b.WriteString("- [Transform chains migrate does not translate](https://github.com/ConduitIO/conduit/blob/main/docs/operations/kafka-connect-smt-refusals.md): " +
 		"`conduit migrate kafka-connect` translates a transform chain all or nothing, and only transforms it reproduces exactly: " +
 		"`Filter`, `TopicNameMatches` (Debezium Postgres, S3 sink), `HasHeaderKey` (S3 sink), `RegexRouter` (Debezium Postgres), " +

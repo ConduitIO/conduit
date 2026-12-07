@@ -514,3 +514,125 @@ func TestGenerate_UnprefixedAllowedProcessorIsWrittenWithBuiltinPrefix(t *testin
 	is := is.New(t)
 	is.Equal(PrefixBuiltinProcessors(validCandidate), validCandidate)
 }
+
+// withDest returns validCandidate with extra settings on the destination.
+func withDest(extra string) string {
+	return validCandidate + extra
+}
+
+// A connector setting can rewrite every record with no processor at all, so
+// the backstop refuses every setting outside a closed per-connector list, every
+// sdk.* key, and any template value.
+func TestGenerate_Backstop_RefusesConnectorSettingsThatShapeRecords(t *testing.T) {
+	for name, settings := range map[string]string{
+		"sdk.record.format":         "          sdk.record.format: template\n",
+		"sdk.record.format.options": "          sdk.record.format: template\n          sdk.record.format.options: '{{ .Payload.After.id }}'\n",
+		"sdk.schema.extract":        "          sdk.schema.extract.type: avro\n",
+		"sdk.schema.encode":         "          sdk.schema.payload.type: avro\n",
+		"sdk.batch.size":            "          sdk.batch.size: '10'\n",
+		"log message template":      "          message: '{{ .Payload.After.id }}'\n",
+		"log payload template":      "          payload: '{{ .Payload.After.id }}'\n",
+		"unknown key":               "          mystery: 'x'\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			is := is.New(t)
+			candidate := strings.Replace(validCandidate, "          level: info\n", "          level: info\n"+settings, 1)
+			is.True(candidate != validCandidate)
+
+			is.True(len(UnverifiableProcessors(context.Background(), candidate)) > 0)
+
+			p := &fakeProvider{replies: []string{candidate}}
+			res, err := Generate(context.Background(), Input{Prompt: "read from the generator and write to the log", Provider: p})
+			is.True(err != nil)
+			ce, ok := conduiterr.Get(err)
+			is.True(ok)
+			is.True(ce.Code == CodeSensitiveIntentUnsupported || ce.Code == CodeValidateFailed)
+			is.Equal(res.Candidate, "")
+		})
+	}
+
+	// The same for the source side and for settings that change format, key or
+	// payload on the real connectors.
+	for name, candidate := range map[string]string{
+		"s3 format":           connectorPipeline("s3", "destination", "aws.bucket: b\n          format: parquet"),
+		"s3 format options":   connectorPipeline("s3", "destination", "aws.bucket: b\n          format.bytearray.extension: .x"),
+		"s3 partitioner":      connectorPipeline("s3", "destination", "aws.bucket: b\n          partitioner.fields: ssn"),
+		"s3 compression":      connectorPipeline("s3", "destination", "aws.bucket: b\n          compression: gzip"),
+		"kafka record format": connectorPipeline("kafka", "destination", "servers: k:9092\n          sdk.record.format: template\n          sdk.record.format.options: '{{ .Key }}'"),
+		"kafka key template":  connectorPipeline("kafka", "destination", "servers: k:9092\n          topic: '{{ .Payload.After.ssn }}'"),
+		"kafka unlisted":      connectorPipeline("kafka", "destination", "servers: k:9092\n          mirror: 'true'"),
+		"postgres debezium":   connectorPipeline("postgres", "source", "url: postgres://x\n          debezium.enabled: 'true'"),
+		"postgres sdk schema": connectorPipeline("postgres", "source", "url: postgres://x\n          sdk.schema.extract.payload.enabled: 'false'"),
+		"generator burst":     connectorPipeline("generator", "source", "format.type: structured\n          burst.sleepTime: 1s"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			is := is.New(t)
+			is.True(len(UnverifiableProcessors(context.Background(), candidate)) > 0)
+		})
+	}
+
+	// Plain connection settings pass.
+	is := is.New(t)
+	for _, c := range []string{
+		validCandidate,
+		connectorPipeline("s3", "destination", "aws.bucket: b\n          aws.region: us-east-1\n          prefix: out/"),
+		connectorPipeline("kafka", "destination", "servers: k:9092\n          topic: orders"),
+		connectorPipeline("postgres", "source", "url: postgres://x\n          tables: orders"),
+		connectorPipeline("postgres", "destination", "url: postgres://x\n          table: orders"),
+	} {
+		is.Equal(UnverifiableProcessors(context.Background(), c), []string(nil))
+	}
+}
+
+// connectorPipeline is a one-connector-per-role pipeline whose connector under
+// test has the given settings (a YAML fragment, first line already indented).
+func connectorPipeline(plugin, role, settings string) string {
+	other := `      - id: other
+        type: destination
+        plugin: "builtin:log"
+        settings:
+          level: info
+`
+	if role == "destination" {
+		other = `      - id: other
+        type: source
+        plugin: "builtin:generator"
+        settings:
+          format.type: structured
+`
+	}
+	return "version: \"2.2\"\npipelines:\n  - id: p\n    status: running\n    connectors:\n" + other +
+		"      - id: under-test\n        type: " + role + "\n        plugin: \"builtin:" + plugin + "\"\n        settings:\n          " + settings + "\n"
+}
+
+// A success never claims "unchanged" when the pipeline carries a setting the
+// backstop cannot vouch for: generate refuses such a pipeline, so the notice in
+// the root package is checked against the same findings there.
+func TestGenerate_SettingSlotNamesAreRefusedAnywhereInTheName(t *testing.T) {
+	for _, name := range []string{
+		"orders_m4sk", "orders_msk", "users_m4sk3d", "users_r3dacted", "users_sans_email", "users_minus_email",
+		"users_wo_email", "users_noemail", "users_emailless", "users_nopii", "users_anon", "users_deid",
+		"users_pseudo", "users_obscured", "users_blurred", "users_veiled", "users_HiDdEn", "usersEMAILhidden",
+		"users_ss_n", "users_safe",
+	} {
+		for _, prompt := range []string{
+			"read from postgres table " + name + " to kafka",
+			"read from postgres to kafka topic " + name,
+			"replicate the " + name + " table to s3",
+			"stream " + name + " from postgres into kafka",
+		} {
+			is := is.New(t)
+			p := &fakeProvider{replies: []string{validCandidate}}
+			_, err := Generate(context.Background(), Input{Prompt: prompt, Provider: p})
+			ce, ok := conduiterr.Get(err)
+			is.True(ok)
+			is.Equal(ce.Code, CodeSensitiveIntentUnsupported)
+			is.Equal(len(p.requests), 0)
+		}
+	}
+	// Plain names still pass.
+	is := is.New(t)
+	for _, name := range []string{"orders", "order_items", "OrderItems", "events", "shop_orders_2024"} {
+		is.Equal(SensitiveRefusal("read from postgres table "+name+" to kafka", CatalogNames(BuiltinCatalog())), "")
+	}
+}

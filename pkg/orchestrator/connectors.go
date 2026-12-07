@@ -51,7 +51,7 @@ func (c *ConnectorOrchestrator) Create(
 ) (*connector.Instance, error) {
 	// Unlocked read: it refuses early, before Validate starts a plugin process.
 	// What the write acts on is read again under the write lock (#2992).
-	pl, err := c.pipelines.Get(ctx, pipelineID)
+	pl, err := getPipelineSnapshot(ctx, c.pipelines, pipelineID)
 	if err != nil {
 		return nil, cerrors.Errorf("couldn't get pipeline: %w", err)
 	}
@@ -105,7 +105,7 @@ func (c *ConnectorOrchestrator) Create(
 	// connector first and failing at AddConnector would rely on the rollback to
 	// remove it; refuse before anything is written.
 	// guard: orchestrator-recheck-connectors-create tests=^TestConfigWrites_Recheck$
-	pl, err = c.pipelines.Get(ctx, pipelineID)
+	pl, err = getPipelineSnapshot(ctx, c.pipelines, pipelineID)
 	if err != nil {
 		return nil, cerrors.Errorf("couldn't get pipeline: %w", err)
 	}
@@ -239,7 +239,7 @@ func (c *ConnectorOrchestrator) Delete(ctx context.Context, id string) error {
 		err.Suggestion = "remove the connector's processors first, then delete the connector"
 		return err
 	}
-	pl, err := c.pipelines.Get(ctx, conn.PipelineID)
+	pl, err := getPipelineSnapshot(ctx, c.pipelines, conn.PipelineID)
 	if err != nil {
 		return err
 	}
@@ -264,8 +264,8 @@ func (c *ConnectorOrchestrator) Delete(ctx context.Context, id string) error {
 	r.Append(func() error {
 		return c.connectors.Restore(ctx, conn)
 	})
-	// Captured before RemoveConnector, which shifts the elements of this very
-	// slice in place: reading it afterwards would give the already-mutated list.
+	// Captured before RemoveConnector: the restore puts back what the list was,
+	// order included (pl is a snapshot read under the lock).
 	prevConnectorIDs := slices.Clone(pl.ConnectorIDs)
 	prevUpdatedAt := pl.UpdatedAt
 	_, err = c.pipelines.RemoveConnector(ctx, pl.ID, id)
@@ -303,7 +303,7 @@ func (c *ConnectorOrchestrator) Update(ctx context.Context, id string, plugin st
 		// sentinel wrapped, ConduitError adds the code.
 		return nil, immutableProvisionedByConfigErr(fmt.Sprintf("connector %q cannot be updated", conn.ID))
 	}
-	pl, err := c.pipelines.Get(ctx, conn.PipelineID)
+	pl, err := getPipelineSnapshot(ctx, c.pipelines, conn.PipelineID)
 	if err != nil {
 		return nil, err
 	}

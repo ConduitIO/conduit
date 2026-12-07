@@ -124,8 +124,9 @@ vocabulary (read, write, from, to, stream, replicate, table, topic, bucket, json
 one plain name (letters, digits and underscores, no protective word) after or before table, topic,
 collection, bucket, index or stream on each side of the request. A generated pipeline is refused too, and
 not written, if it contains any processor other than those encode, decode and unwrap ones (referenced
-as builtin:<name>), a processor with a condition or a field setting, or a dead-letter queue other than
-builtin:log. The checks prefer false positives ("drop duplicates", "only orders over 100" and any
+as builtin:<name>), a processor with a condition or a field setting, a connector setting outside a short list of
+connection, table, topic and path settings (every sdk.* setting, record format, partitioning and template
+settings are refused), or a dead-letter queue other than builtin:log. The checks prefer false positives ("drop duplicates", "only orders over 100" and any
 request for a summary or a webhook are refused) and there is no flag to bypass them. Every successful
 run states that each record is copied unchanged and that no masking, filtering or transformation was
 applied (the 'notice' and 'recordsUnchanged' fields of --json). Generate the plain pipeline, add the
@@ -220,7 +221,14 @@ const (
 	noticeFormatOnly = "Only format processors were added (%s). No field was masked, removed or filtered, and generate cannot add or verify that."
 )
 
-func recordNotice(processors []string) (unchanged bool, notice string) {
+// recordNotice never says "unchanged" unless it is provable: no processor at
+// all, and nothing the backstop (gen.UnverifiableProcessors) cannot vouch for,
+// connector settings included. generate refuses such a pipeline before this
+// runs, so the second clause is belt and braces.
+func recordNotice(processors, unverifiable []string) (unchanged bool, notice string) {
+	if len(unverifiable) > 0 {
+		return false, "generate could not confirm that records are unchanged: " + strings.Join(unverifiable, ", ") + "."
+	}
 	if len(processors) == 0 {
 		return true, noticeUnchanged
 	}
@@ -293,7 +301,7 @@ func (c *Command) ExecuteWithResult(ctx context.Context) (cecdysis.Outcome, erro
 		return cecdysis.Outcome{}, err
 	}
 
-	unchanged, notice := recordNotice(gen.ProcessorPlugins(ctx, generated.Candidate))
+	unchanged, notice := recordNotice(gen.ProcessorPlugins(ctx, generated.Candidate), gen.UnverifiableProcessors(ctx, generated.Candidate))
 	return cecdysis.Outcome{
 		OK: true,
 		Summary: Summary{

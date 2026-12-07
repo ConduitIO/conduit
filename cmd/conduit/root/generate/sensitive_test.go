@@ -150,3 +150,16 @@ func TestGenerate_SuccessStatesRecordsAreUnchanged(t *testing.T) {
 	text := cmd.Render(outcome)
 	is.True(strings.Contains(text, "Every record is copied unchanged"))
 }
+
+// recordNotice never claims "unchanged" for a pipeline the backstop cannot vouch for.
+func TestRecordNotice_NeverClaimsUnchangedWhenUnverifiable(t *testing.T) {
+	is := is.New(t)
+	unchanged, notice := recordNotice(nil, []string{"the connector setting builtin:log sdk.record.format"})
+	is.True(!unchanged)
+	is.True(!strings.Contains(notice, "copied unchanged"))
+	is.True(strings.Contains(notice, "could not confirm"))
+
+	unchanged, notice = recordNotice(nil, nil)
+	is.True(unchanged)
+	is.True(strings.Contains(notice, "Every record is copied unchanged"))
+}

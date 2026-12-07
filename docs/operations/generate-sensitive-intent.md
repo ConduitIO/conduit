@@ -45,6 +45,14 @@ Check 2, after generation. If the generated pipeline contains any processor othe
 standalone plugin before a builtin. An allowed processor with a `condition` or any `field` setting is refused, and
 so is a dead-letter queue plugin other than `builtin:log`.
 
+Connector settings are an allowlist too, per built-in connector and role: only plain connection, table, topic and
+path settings (for example `url`, `tables`, `table`, `servers`, `topic`, `topics`, `aws.bucket`, `aws.region`,
+`prefix`, `path`, `level`). Every `sdk.*` setting is refused (`sdk.record.format` and its options rewrite each
+record, `sdk.schema.*` re-encodes it), and so are the s3 `format`, `compression` and `partitioner.*` settings, the
+log destination's `message` and `payload`, the postgres `debezium.*` settings, any setting not on the list, and any
+setting whose value is a template (`{{ ... }}`). `recordsUnchanged` is only ever true for a pipeline that passed all
+of this.
+
 Every successful run says what happened to the records. The text output prints it, and `--json` carries
 `result.recordsUnchanged` and `result.notice`: "Every record is copied unchanged. No masking, filtering or
 transformation was applied, and generate cannot add or verify one." With a format processor the notice names it

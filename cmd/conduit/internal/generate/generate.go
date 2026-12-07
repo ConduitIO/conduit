@@ -203,7 +203,7 @@ func Generate(ctx context.Context, in Input) (Generation, error) {
 			// generate cannot verify, so it is refused and never written.
 			if procs := UnverifiableProcessors(ctx, candidate); len(procs) > 0 {
 				e := conduiterr.New(CodeSensitiveIntentUnsupported, fmt.Sprintf(
-					"the generated pipeline contains the processor %s, which generate cannot verify (it currently only produces plain connector-to-connector pipelines), so it is not returned",
+					"the generated pipeline contains %s, which generate cannot verify (it currently only produces plain connector-to-connector pipelines), so it is not returned",
 					strings.Join(procs, ", ")))
 				e.Suggestion = sensitiveSuggestion
 				return Generation{}, e
