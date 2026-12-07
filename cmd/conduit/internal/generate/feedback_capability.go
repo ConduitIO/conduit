@@ -56,6 +56,8 @@ var capabilityRequests = map[string]string{ //nolint:gosec // G101 false positiv
 	capWebhook:            "call a webhook",
 	capEmbed:              "generate embeddings",
 	capTextgen:            "generate text with a model",
+	capFlatten:            "flatten nested data",
+	capHoist:              "wrap a record part under one field name",
 }
 
 // capabilityHints is a hint beyond the processor name, for the capabilities
@@ -82,6 +84,9 @@ func missingCapabilityHint(tag string) string {
 	names := make([]string, 0, len(plugins))
 	for p := range plugins {
 		names = append(names, `"builtin:`+p+`"`)
+	}
+	for p := range capabilityStandalone[tag] {
+		names = append(names, `"standalone:`+p+`" (installed separately)`)
 	}
 	sort.Strings(names)
 	return fmt.Sprintf("the request asks to %s; add a processor: %s%s", ask, strings.Join(names, " or "), capabilityHints[tag])

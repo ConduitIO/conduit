@@ -82,6 +82,7 @@ const (
 	wordRemove  = "remove"
 	wordStrip   = "strip"
 	wordRedact  = "redact"
+	wordRecord  = "record"
 	wordInto    = "into"
 	typeString  = "string"
 )
@@ -166,7 +167,7 @@ var splitRule = struct {
 	window         int
 }{
 	verbs:   []string{procSplit}, // the plugin name is the verb
-	objects: []string{"record", "message", "event", "batch", "array", "item", "element"},
+	objects: []string{wordRecord, "message", "event", "batch", "array", "item", "element"},
 	window:  4,
 }
 
@@ -291,6 +292,8 @@ var wordRules = []struct {
 }{
 	{words: []string{"embedding", "embeddings"}, tag: capEmbed},
 	{words: inflect("summarize"), tag: capTextgen},
+	{words: inflect("flatten"), tag: capFlatten},
+	{words: inflect("hoist"), tag: capHoist},
 	{words: []string{"webhook", "webhooks"}, tag: capWebhook},
 }
 
@@ -318,9 +321,11 @@ func extractCapabilities(prompt string) []string {
 		hasWithoutField(words) {
 		add(capMask)
 	}
-	if verbNear(words, convertChangeRule.verbs, fieldNouns, convertChangeRule.window) &&
-		verbNear(words, convertChangeRule.verbs, convertChangeRule.types, convertChangeRule.window) {
+	if hasConvertChange(words) {
 		add(capConvert)
+	}
+	for _, tag := range wrapAndCopyCapabilities(words) {
+		add(tag)
 	}
 	for _, tag := range codecCapabilities(words) {
 		add(tag)
@@ -469,6 +474,115 @@ func hasRecordDrop(words []string) bool {
 			if objects[words[j]] {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// hasConvertChange implements convertChangeRule.
+func hasConvertChange(words []string) bool {
+	return verbNear(words, convertChangeRule.verbs, fieldNouns, convertChangeRule.window) &&
+		verbNear(words, convertChangeRule.verbs, convertChangeRule.types, convertChangeRule.window)
+}
+
+// wrapAndCopyCapabilities returns the capabilities read from the two
+// phrase-shaped rules below: hoist from "wrap ... under", set from a field
+// copy.
+func wrapAndCopyCapabilities(words []string) []string {
+	var out []string
+	if hasWrapUnder(words) {
+		out = append(out, capHoist)
+	}
+	if hasFieldCopy(words) {
+		out = append(out, capSet)
+	}
+	return out
+}
+
+// wrapUnderWindow is how far "under" may sit after "wrap" and its object.
+const wrapUnderWindow = 5
+
+// hasWrapUnder reads "wrap the payload under a field called data" as
+// field.hoist. "wrap" alone is too common ("wrap up"); it needs a record part
+// as its object and "under" close after.
+func hasWrapUnder(words []string) bool {
+	parts := []string{"key", "payload", "value", "record", "after"}
+	forms := inflectAll([]string{"wrap"})
+	for i, w := range words {
+		if !forms[w] {
+			continue
+		}
+		hasPart := false
+		for j := i + 1; j < len(words) && j <= i+wrapUnderWindow; j++ {
+			hasPart = hasPart || containsWord(parts, words[j])
+			if words[j] == "under" && hasPart {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// fieldCopyWindow is how many words may follow "copy" before its field noun,
+// and how many may follow the noun before the target preposition.
+const fieldCopyWindow = 3
+
+// fieldCopyNotTargets are what a "to" after "copy the <x> field" may point at
+// without it being a field: a connector or storage noun ("copy the email
+// field to s3" moves data, it does not copy one field into another).
+var fieldCopyNotTargets = append([]string{
+	connKafka, connFile, connS3, connPostgres, "postgresql", connLog, connGenerator,
+	"destination", "output", "sink", "target", "downstream", "upstream", "source",
+}, nonFieldObjects...)
+
+// fieldCopyDeterminers are skipped between the preposition and the target:
+// "copy the id field to the destination topic" has the target "destination",
+// not "the". "as is"/"as-is" has no target at all.
+var fieldCopyDeterminers = []string{"the", "a", "an", "its", "their", "this", "that", "these", "those", "our", "your", "my"}
+
+// fieldCopyTargetIsField reports whether the word after the preposition at
+// words[k] names a field: determiners are skipped, "as is" is no target, and a
+// connector, storage or pipeline noun is not a field.
+func fieldCopyTargetIsField(words []string, k int) bool {
+	t := k + 1
+	for t < len(words) && containsWord(fieldCopyDeterminers, words[t]) {
+		t++
+	}
+	if t >= len(words) {
+		return false
+	}
+	if words[k] == "as" && (words[t] == "is" || words[t] == "it") {
+		return false // "copy the id field as is": keep it unchanged
+	}
+	return !containsWord(fieldCopyNotTargets, words[t])
+}
+
+// hasFieldCopy reads "copy the user_id field to customer_id" as field.set
+// with "from". It is narrow on purpose, because a false positive rejects a
+// correct pipeline: "copy" must be followed by a field noun not preceded by
+// "every"/"all"/"each", and then by "to"/"into"/"as" and a target that is
+// not a connector, storage or pipeline noun (determiners are skipped, and
+// "as is" has no target).
+func hasFieldCopy(words []string) bool {
+	verbs := inflectAll([]string{"copy", "duplicate"})
+	nouns := pluralize(fieldNouns)
+	for i, w := range words {
+		if !verbs[w] {
+			continue
+		}
+		for j := i + 1; j < len(words) && j <= i+fieldCopyWindow+1; j++ {
+			if !nouns[words[j]] {
+				continue
+			}
+			if containsWord([]string{"every", "all", "each", "any"}, words[j-1]) {
+				break
+			}
+			for k := j + 1; k < len(words) && k <= j+fieldCopyWindow; k++ {
+				if containsWord(encodePrepositions, words[k]) && fieldCopyTargetIsField(words, k) {
+					return true
+				}
+			}
+			break
 		}
 	}
 	return false
