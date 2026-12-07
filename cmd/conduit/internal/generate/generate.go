@@ -16,6 +16,7 @@ package generate
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"strings"
 
@@ -25,6 +26,9 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	yamlparser "github.com/conduitio/conduit/pkg/provisioning/config/yaml"
 )
+
+// sensitiveSuggestion is the fix offered with every sensitive-intent refusal.
+const sensitiveSuggestion = "describe only the connectors, tables and topics, such as 'read from postgres and write to kafka'; generate the pipeline without that step, then add a field.exclude processor on .Payload.After.<field> and .Payload.Before.<field> by hand and run 'conduit pipelines validate'"
 
 // DefaultMaxAttempts is the default generate budget: one attempt plus two
 // corrective retries. Retries are real provider calls a user pays for and
@@ -48,6 +52,12 @@ type Input struct {
 	MaxAttempts int
 	// Catalog grounds the prompt. Nil means BuiltinCatalog().
 	Catalog []ConnectorInfo
+
+	// skipInputCheck lets this package's own tests drive the downstream gates
+	// (validate, backstop, retry feedback) with prompts the input check would
+	// refuse. It is unexported on purpose: no caller outside the package, and
+	// so no flag or API, can set it.
+	skipInputCheck bool
 }
 
 // Attempt records one provider call and how far its output got.
@@ -125,6 +135,15 @@ func Generate(ctx context.Context, in Input) (Generation, error) {
 		e.Suggestion = `describe the pipeline you want, e.g. "read from postgres and write new rows to s3 as json"`
 		return Generation{}, e
 	}
+	// Fail closed on protective intent (exposure gap): the semantic checker
+	// cannot prove a removal, mask or filter hit the right field, so a request
+	// that asks for one is refused before any provider call instead of being
+	// generated and passed. No bypass parameter exists.
+	if reason := SensitiveRefusal(in.Prompt, names); reason != "" && !in.skipInputCheck {
+		e := conduiterr.New(CodeSensitiveIntentUnsupported, reason)
+		e.Suggestion = sensitiveSuggestion
+		return Generation{}, e
+	}
 	if intent.Contradiction != "" {
 		e := conduiterr.New(CodeAmbiguousPrompt, intent.Contradiction)
 		e.Suggestion = "name one connector as the source and a different one as the destination"
@@ -167,6 +186,10 @@ func Generate(ctx context.Context, in Input) (Generation, error) {
 			continue
 		}
 
+		// An unprefixed processor name resolves standalone-first at run time, so
+		// every allowlisted name is rewritten to its builtin: form before
+		// validate and before anything is written.
+		candidate = PrefixBuiltinProcessors(candidate)
 		att.Candidate = candidate
 		res.Candidate = candidate
 
@@ -175,6 +198,23 @@ func Generate(ctx context.Context, in Input) (Generation, error) {
 		res.Report = report
 
 		if report.OK() {
+			// Output-side backstop for the input check above: a candidate with
+			// a processor outside the allowlist shapes or sends data in a way
+			// generate cannot verify, so it is refused and never written.
+			if procs := UnverifiableProcessors(ctx, candidate); len(procs) > 0 {
+				e := conduiterr.New(CodeSensitiveIntentUnsupported, fmt.Sprintf(
+					"the generated pipeline contains %s, which generate cannot verify (it currently only produces plain connector-to-connector pipelines), so it is not returned",
+					strings.Join(procs, ", ")))
+				e.Suggestion = sensitiveSuggestion
+				return Generation{}, e
+			}
+			if loops := SelfLoops(ctx, candidate); len(loops) > 0 {
+				e := conduiterr.New(CodeSelfLoop, fmt.Sprintf(
+					"the generated pipeline reads and writes the same resource (%s), so it would feed itself",
+					strings.Join(loops, ", ")))
+				e.Suggestion = "name a different table, topic, path or bucket for the destination"
+				return Generation{}, e
+			}
 			sem := semanticVerdict(ctx, in.Prompt, intent, candidate)
 			att.Semantic = sem
 			if sem.Match {

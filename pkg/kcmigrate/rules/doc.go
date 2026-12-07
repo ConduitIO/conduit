@@ -27,6 +27,15 @@
 // probe key are a load error, so the outcome never depends on rule order.
 // Regexes are RE2.
 //
+// A class file may state the rules of a connector that sets single message
+// transforms (a non-blank transforms key, see [HasTransforms]) under
+// withTransforms: each replaces the rule of keys for the same key, and a rule
+// with shared: true defers its key to the shared file. The Debezium Postgres
+// class uses it, because its pipeline is Debezium-compatible output without
+// transforms and the OpenCDC pipeline with them (the transforms run on
+// OpenCDC records, which debezium.encode cannot read). A default with
+// when: transforms or when: no-transforms applies to one of the two.
+//
 // # Invariants
 //
 //   - Completeness: [Engine.Connector] and [Engine.Worker] return exactly one

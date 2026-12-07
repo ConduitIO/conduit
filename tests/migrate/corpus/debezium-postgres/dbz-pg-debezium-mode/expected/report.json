@@ -1,0 +1,340 @@
+{
+  "reportVersion": 1,
+  "generator": {
+    "conduit": "<VERSION>",
+    "rules": [
+      {
+        "class": "(shared)",
+        "rulesVersion": 1,
+        "upstream": {
+          "name": "kafka",
+          "version": "4.2"
+        }
+      },
+      {
+        "class": "io.debezium.connector.postgresql.PostgresConnector",
+        "rulesVersion": 1,
+        "upstream": {
+          "name": "debezium",
+          "version": "3.7.0.Final"
+        }
+      }
+    ]
+  },
+  "summary": {
+    "connectors": 1,
+    "keys": 19,
+    "translated": 16,
+    "approximated": 2,
+    "unsupported": 1,
+    "blocking": 6
+  },
+  "connectors": [
+    {
+      "name": "shop-cdc",
+      "class": "io.debezium.connector.postgresql.PostgresConnector",
+      "role": "source",
+      "pipeline": "pipelines/shop-cdc.yaml",
+      "pipelineStatus": "stopped",
+      "target": {
+        "source": "builtin:postgres",
+        "destination": "builtin:kafka"
+      },
+      "entries": [
+        {
+          "key": "connector.class",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/connector.class"
+          },
+          "reason": "Selects the rule file and the Conduit plugins.",
+          "blocking": false
+        },
+        {
+          "key": "tasks.max",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/tasks.max"
+          },
+          "reason": "One task, one reader.",
+          "blocking": false
+        },
+        {
+          "key": "database.hostname",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/database.hostname"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/url"
+          },
+          "reason": "Becomes part of the source connection string.",
+          "blocking": false
+        },
+        {
+          "key": "database.port",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/database.port"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/url"
+          },
+          "reason": "Becomes part of the source connection string.",
+          "blocking": false
+        },
+        {
+          "key": "database.user",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/database.user"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/url"
+          },
+          "reason": "Becomes part of the source connection string.",
+          "blocking": false
+        },
+        {
+          "key": "database.password",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/database.password"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/url",
+            "env": "KC_SHOP_CDC_SOURCE_URL"
+          },
+          "reason": "Becomes part of the source connection string, which is then one variable the operator writes whole (see the connection-variable note). The value goes into the variable KC_SHOP_CDC_SOURCE_URL, which holds the whole url (see secrets.env.template).",
+          "blocking": false,
+          "secret": true
+        },
+        {
+          "key": "database.dbname",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/database.dbname"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/url"
+          },
+          "reason": "Becomes part of the source connection string.",
+          "blocking": false
+        },
+        {
+          "key": "plugin.name",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/plugin.name"
+          },
+          "reason": "Conduit decodes the pgoutput plugin natively, and the Debezium-compatible output is verified against Debezium reading pgoutput.",
+          "blocking": false
+        },
+        {
+          "key": "slot.name",
+          "status": "approximated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/slot.name"
+          },
+          "code": "kc.key_approximated",
+          "reason": "The pipeline gets its own replication slot, logrepl.slotName `conduit_<connector name>_<hash>` (never Debezium's, and never one another migrated pipeline uses), so rollback stays possible and the overlap handoff has two slots; Debezium's slot is not reused.",
+          "blocking": false
+        },
+        {
+          "key": "publication.name",
+          "status": "approximated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/publication.name"
+          },
+          "code": "kc.key_approximated",
+          "reason": "The pipeline gets its own publication, logrepl.publicationName `conduit_<connector name>_<hash>` (never one another migrated pipeline uses); Debezium's publication is not reused.",
+          "blocking": false
+        },
+        {
+          "key": "publication.autocreate.mode",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/publication.autocreate.mode"
+          },
+          "code": "kc.debezium_mode_refused",
+          "reason": "Debezium streams the publication named by publication.name, and uses it as it finds it when it exists (always with disabled). Since Postgres 15 such a publication can carry a column list or a row filter, which pgoutput applies before Conduit sees a row. The pipeline gets its own publication over the whole tables, so it would publish columns and rows the connector's publication left out, and migrate cannot read the publication offline.",
+          "fix": "Check the publication Debezium uses (pg_publication_tables, pg_publication_rel) for column lists and row filters. If it has none, name this code with --accept-gap-code. Otherwise keep this connector on Kafka Connect.",
+          "blocking": true
+        },
+        {
+          "key": "table.include.list",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/table.include.list"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/tables"
+          },
+          "reason": "Every entry is in schema public: the source reads the tables by their bare names, which become opencdc.collection, and url sets search_path=public so that no same-name table of another schema is read in their place. Debezium matches case-insensitively and the source reads the lowercase table only, so a table whose name differs only in case (created with a quoted name) is not read. A connection pooler must pass search_path to the server: one that ignores it (PgBouncer ignore_startup_parameters) makes the server's search_path apply.",
+          "blocking": false
+        },
+        {
+          "key": "topic.prefix",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/topic.prefix"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/debezium.topic.prefix"
+          },
+          "reason": "Becomes debezium.topic.prefix on the source, the first part of every topic name, source.name and the schema names (Debezium-compatible output mode).",
+          "blocking": false
+        },
+        {
+          "key": "key.converter",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/key.converter"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/1/processors/0/settings/key.converter"
+          },
+          "reason": "Becomes key.converter json on debezium.encode, which writes the JsonConverter's bytes for the Debezium key.",
+          "blocking": false
+        },
+        {
+          "key": "key.converter.schemas.enable",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/key.converter.schemas.enable"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/1/processors/0/settings/key.json.schemas.enable"
+          },
+          "reason": "Becomes key.json.schemas.enable on debezium.encode, so the key carries its schema envelope.",
+          "blocking": false
+        },
+        {
+          "key": "value.converter",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/value.converter"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/1/processors/0/settings/value.converter"
+          },
+          "reason": "Becomes value.converter json on debezium.encode, which writes the JsonConverter's bytes for the Debezium value.",
+          "blocking": false
+        },
+        {
+          "key": "value.converter.schemas.enable",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/value.converter.schemas.enable"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/1/processors/0/settings/value.json.schemas.enable"
+          },
+          "reason": "Becomes value.json.schemas.enable on debezium.encode, so the value carries its schema envelope.",
+          "blocking": false
+        },
+        {
+          "key": "errors.tolerance",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/errors.tolerance"
+          },
+          "target": {
+            "configPath": "/pipelines/0/dead-letter-queue"
+          },
+          "reason": "The pipeline stops on the first failed record, as Kafka Connect does.",
+          "blocking": false
+        },
+        {
+          "key": "producer.override.acks",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/producer.override.acks"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/1/settings/acks"
+          },
+          "blocking": false
+        }
+      ],
+      "notes": [
+        {
+          "code": "kc.setting_required",
+          "reason": "Parts of the source's url are not known to migrate (database.password: a secret, a config-provider reference or a value the operator decides), and migrate never puts a variable into one part of a connection string: Conduit substitutes a variable without encoding it, so a value with '@', '/', '?', a space or a quote would change the host or another part. The whole url is the variable KC_SHOP_CDC_SOURCE_URL.",
+          "fix": "Set KC_SHOP_CDC_SOURCE_URL to the complete url, `host=postgres.internal.example port=5432 user=postgres password={database.password} dbname=shop search_path=public`, with the placeholders filled in; single-quote every value that has a space, a quote, a backslash or '=' in it and escape ' and \\ inside the quotes with a backslash, or the rest of the value is read as another parameter (host=...) (see secrets.env.template).",
+          "blocking": false,
+          "rule": "pg-url/connection-variable"
+        },
+        {
+          "code": "kc.setting_required",
+          "reason": "The Kafka Connect config does not say which Debezium version wrote the topics, and the Debezium output differs between versions (the source block of every event). The pipeline sets debezium.compat to ${KC_SHOP_CDC_DEBEZIUM_COMPAT} on the source and on debezium.encode instead of guessing.",
+          "fix": "Set KC_SHOP_CDC_DEBEZIUM_COMPAT to 2.6 for Debezium 2.6 up to 3.4, or 3.5 for Debezium 3.5 and later (see the Debezium-compatible output guide), in the environment (see secrets.env.template) and list it in --env.allow.",
+          "blocking": true,
+          "rule": "debezium-postgres/debezium.compat"
+        },
+        {
+          "code": "kc.setting_required",
+          "reason": "The config does not set extended.headers.enabled, whose default depends on the Debezium version (true from 3.3, false before), and the encoder writes the four __debezium.context.* headers only when it is true. The encoder sets debezium.extended.headers.enabled to ${KC_SHOP_CDC_DEBEZIUM_EXTENDED_HEADERS} instead of guessing.",
+          "fix": "Set KC_SHOP_CDC_DEBEZIUM_EXTENDED_HEADERS to true if the Debezium that wrote the topics is 3.3 or later, otherwise false, in the environment (see secrets.env.template) and list it in --env.allow.",
+          "blocking": true,
+          "rule": "debezium-postgres/debezium.extended.headers.enabled"
+        },
+        {
+          "code": "kc.publication_unverified",
+          "reason": "Debezium streams the publication shop_cdc, which may restrict columns (a column list) or rows (a row filter) since Postgres 15, and pgoutput applies that before Conduit sees a row. The pipeline gets its own publication over whole tables, which would not restrict them, so it could publish columns or rows Debezium never wrote. migrate reads no database, so it cannot tell.",
+          "fix": "Run the cutover, which reads the publication and refuses a column list or a row filter (migrate.kafka_connect.debezium_publication_restricted), or check pg_publication_tables (attnames, rowfilter) yourself and name this code with --accept-gap-code kc.publication_unverified.",
+          "blocking": true,
+          "rule": "debezium-postgres/notes/kc.publication_unverified"
+        },
+        {
+          "code": "kc.resume_unavailable",
+          "reason": "Debezium mode has no snapshot, and migrate does not write a pipeline that resumes from Debezium's committed offset, so the pipeline starts at the consistent point of its own new replication slot. Changes committed between the last event Debezium delivered and that point are in neither topic if Debezium is stopped before the pipeline has started.",
+          "fix": "Start the pipeline while the Kafka Connect connector still runs, wait until Debezium's committed offset has passed the new slot's consistent point, then stop the connector (the overlap handoff, docs/design-documents/20261204-debezium-postgres-cutover-overlap-handoff.md); changes committed in the overlap reach the topics twice. Or keep this connector on Kafka Connect.",
+          "blocking": true,
+          "rule": "debezium-postgres/notes/kc.resume_unavailable"
+        },
+        {
+          "code": "kc.setting_required",
+          "reason": "The builtin:kafka destination requires servers, and no key of the Kafka Connect config sets it; the pipeline references ${KC_SHOP_CDC_DESTINATION_SERVERS} instead.",
+          "fix": "Set KC_SHOP_CDC_DESTINATION_SERVERS in the environment (see secrets.env.template), or pass the worker file with --worker if it holds bootstrap.servers.",
+          "blocking": true,
+          "rule": "required/destination/servers"
+        },
+        {
+          "code": "kc.secret_plaintext",
+          "reason": "The input holds at least one secret as a literal value. Where migrate used the setting it wrote a variable reference instead (a dropped setting has no variable), but the input file itself contains the secret.",
+          "fix": "Fill the variables in secrets.env.template from your secret store, and replace the literal in the Kafka Connect config with a config-provider reference.",
+          "blocking": false,
+          "rule": "secrets"
+        },
+        {
+          "code": "kc.default_differs",
+          "reason": "Kafka Connect does not retry a failed operation by default (errors.retry.timeout=0). Conduit restarts a failed pipeline through pipeline recovery, so a transient failure that stopped the connector may not stop the pipeline.",
+          "blocking": false,
+          "rule": "shared/defaults/errors.retry.timeout"
+        }
+      ],
+      "transforms": []
+    }
+  ],
+  "acceptedGaps": []
+}

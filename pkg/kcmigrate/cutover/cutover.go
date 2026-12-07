@@ -88,6 +88,13 @@ type Prepared struct {
 	C pglogrepl.LSN
 	// Server is what the preflight read.
 	Server ServerInfo
+	// PublicationVerified is true: the preflight read the publication Debezium
+	// streams and found no column list and no row filter on the pipeline's
+	// tables (or Postgres is before 15, or Debezium's slot is decoderbufs and
+	// reads no publication). The migration report's kc.publication_unverified
+	// note is cleared for the connector by this (migrate.Request
+	// VerifiedPublications).
+	PublicationVerified bool
 	// Q is the regular connection the preflight used; Session holds the locks.
 	Q       *pgx.Conn
 	Session *Session
@@ -235,7 +242,7 @@ func Prepare(ctx context.Context, p Params) (_ *Prepared, err error) {
 	} else {
 		journal = newJournal(p, cfg, si, ident.SystemID, ident.Timeline)
 	}
-	pr := &Prepared{Journal: journal, Server: si, Q: q, Session: sess, params: p}
+	pr := &Prepared{Journal: journal, Server: si, Q: q, Session: sess, params: p, PublicationVerified: true}
 	if err := pr.acceptDebeziumAtPrepare(ctx, cl, dbzReads, dbzPlugin); err != nil {
 		return nil, err
 	}
@@ -280,6 +287,14 @@ func serverPreflight(ctx context.Context, q *pgx.Conn, p Params) (ServerInfo, st
 	// TestPrepare_CapturedTables... holds this call.)
 	if dbz.Plugin != pluginDecoderbufs {
 		if err := CheckCapturedTables(ctx, q, p.DebeziumPublication, p.DebeziumPublicationMode, p.Tables); err != nil {
+			return si, "", err
+		}
+	}
+	// Invariant 6: and what it restricts. Conduit's publication covers whole
+	// tables; a Debezium publication with a column list or a row filter would
+	// make the pipeline publish what Debezium never wrote.
+	if dbz.Plugin != pluginDecoderbufs {
+		if err := CheckDebeziumPublicationUnrestricted(ctx, q, si.VersionNum, p.DebeziumPublication, p.Tables); err != nil {
 			return si, "", err
 		}
 	}

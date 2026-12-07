@@ -12,7 +12,7 @@ GOPATH_BIN=$(shell go env GOPATH)/bin
 # MARKDOWNLINT_VERSION must match the markdownlint-cli2 version the CI action
 # resolves to (.github/workflows/markdown-lint.yml). Keep the two in sync — this
 # is the single knob that stops local/CI markdownlint drift.
-MARKDOWNLINT_VERSION=0.18.1
+MARKDOWNLINT_VERSION=0.24.2
 # The \# escapes are required: an unescaped # starts a Make comment. markdownlint-cli2
 # reads a leading # in a glob as "exclude this path".
 MARKDOWNLINT_GLOBS="**/*.md" "\#LICENSE.md" "\#pkg/http/openapi/**" "\#.github/*.md" "\#pkg/scaffold/template/**"

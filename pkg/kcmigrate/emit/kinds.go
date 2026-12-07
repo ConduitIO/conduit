@@ -91,6 +91,9 @@ var kinds = map[string]Kind{
 	KindESHost:     esHost,
 	KindESLogin:    esLogin,
 	KindDurationMS: durationMS,
+
+	KindDebeziumEncoder: debeziumEncoder,
+	KindDebeziumDecimal: debeziumDecimal,
 }
 
 // Kinds returns the registered kind names, sorted. A test checks that every
@@ -521,6 +524,7 @@ func CheckActions(refs []rules.ActionRef) error {
 		if a.Kind == KindJDBCCredential && a.Args["part"] != partUser && a.Args["part"] != partPassword {
 			errs = append(errs, cerrors.Errorf("%s: key %s: jdbc-credential part %q is not user or password", r.File, r.Key, a.Args["part"]))
 		}
+		errs = append(errs, checkDebeziumActions(r)...)
 		if a.Kind == KindPGURL && !isPGURLPart(a.Args["part"]) {
 			errs = append(errs, cerrors.Errorf("%s: key %s: pg-url part %q is not one of %v", r.File, r.Key, a.Args["part"], pgURLParts))
 		}

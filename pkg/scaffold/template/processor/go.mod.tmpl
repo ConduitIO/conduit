@@ -4,7 +4,7 @@ go 1.26.11
 
 require (
 	github.com/conduitio/conduit-commons v0.14.0
-	github.com/conduitio/conduit-processor-sdk v0.10.1
+	github.com/conduitio/conduit-processor-sdk v0.10.2
 )
 
 require (

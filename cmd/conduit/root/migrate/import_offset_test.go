@@ -32,7 +32,7 @@ import (
 )
 
 const pgConnectorJSON = `{"name": "inventory", "config": {"connector.class": "io.debezium.connector.postgresql.PostgresConnector",
-"database.hostname": "db.internal.example", "database.user": "dbz", "database.dbname": "shop", "topic.prefix": "dbserver1",
+"database.hostname": "db.internal.example", "database.user": "dbz", "database.dbname": "shop", "topic.prefix": "dbserver1", "plugin.name": "pgoutput",
 "snapshot.mode": "never", "table.include.list": "public.orders",
 "key.converter": "org.apache.kafka.connect.json.JsonConverter", "value.converter": "org.apache.kafka.connect.json.JsonConverter"}}`
 
@@ -81,10 +81,11 @@ func TestImportOffset_DryRun_File_ReportsTheResume(t *testing.T) {
 	for _, want := range []string{"resume: snapshot skipped, preflights pending, offset from file", "skip every transaction committing below", "possible duplicates"} {
 		is.True(strings.Contains(r.stdout, want))
 	}
-	// The entry that blocked because "the offset import was not requested"
-	// no longer blocks: it was, and the offset is importable.
-	is.True(strings.Contains(r.stdout, "kc.resume_unavailable"))
-	is.True(!strings.Contains(r.stdout, "[FAIL] kc.resume_unavailable"))
+	// The Debezium-mode note stays blocking when the offset is readable: the
+	// pipeline migrate writes does not import it, so it still starts at its
+	// own slot (invariant 3).
+	is.True(strings.Contains(r.stdout, "[FAIL] kc.resume_unavailable"))
+	is.True(strings.Contains(r.stdout, "was read by --import-offset"))
 
 	r = execute(t, "", p, "--dry-run", "--json", "--import-offset", "--offsets-from", "file", "--offsets-file", of)
 	is.NoErr(r.err)
@@ -126,7 +127,14 @@ func TestImportOffset_UnimportableOffset_BlocksUntilNamed(t *testing.T) {
 	code, recorded = cecdysis.ResultExitCode(r.cmd)
 	is.True(recorded && code == exitcode.Validation) // a blanket flag re-snapshots nothing
 
+	// The Debezium-mode pipeline also starts at its own slot (#3683), which
+	// needs its own named acceptance: accepting the unimportable offset does not
+	// accept that.
 	r = execute(t, "", append(base, "--accept-gaps", "--accept-gap-code", "kc.offsets_not_migrated")...)
+	code, recorded = cecdysis.ResultExitCode(r.cmd)
+	is.True(recorded && code == exitcode.Validation)
+
+	r = execute(t, "", append(base, "--accept-gaps", "--accept-gap-code", "kc.offsets_not_migrated", "--accept-gap-code", "kc.resume_unavailable", "--accept-gap-code", "kc.publication_unverified")...)
 	is.NoErr(r.err)
 	_, recorded = cecdysis.ResultExitCode(r.cmd)
 	is.True(!recorded)

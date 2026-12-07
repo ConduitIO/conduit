@@ -1,0 +1,38 @@
+version: "2.2"
+pipelines:
+  - id: shop-refused
+    status: stopped
+    description: Migrated from Kafka Connect connector "shop-refused" (io.debezium.connector.postgresql.PostgresConnector) by conduit <VERSION>; report sha256:<REPORT_SHA256>
+    connectors:
+      - id: source
+        type: source
+        plugin: builtin:postgres
+        settings:
+          cdcMode: logrepl
+          debezium.compat: ${KC_SHOP_REFUSED_DEBEZIUM_COMPAT}
+          debezium.enabled: "true"
+          debezium.topic.prefix: shop
+          logrepl.publicationName: conduit_shop_refused_5c2b3e74
+          logrepl.slotName: conduit_shop_refused_5c2b3e74
+          sdk.schema.extract.key.enabled: "false"
+          sdk.schema.extract.payload.enabled: "false"
+          snapshotMode: never
+          tables: orders
+          url: ${KC_SHOP_REFUSED_SOURCE_URL}
+      - id: destination
+        type: destination
+        plugin: builtin:kafka
+        settings:
+          acks: one
+          servers: ${KC_SHOP_REFUSED_DESTINATION_SERVERS}
+        processors:
+          - id: debezium-encode
+            plugin: debezium.encode
+            settings:
+              debezium.compat: ${KC_SHOP_REFUSED_DEBEZIUM_COMPAT}
+              debezium.extended.headers.enabled: ${KC_SHOP_REFUSED_DEBEZIUM_EXTENDED_HEADERS}
+              key.converter: ${KC_SHOP_REFUSED_KEY_CONVERTER}
+              value.converter: json
+    dead-letter-queue:
+      window-size: 1
+      window-nack-threshold: 0

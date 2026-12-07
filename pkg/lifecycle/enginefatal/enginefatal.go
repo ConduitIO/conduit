@@ -98,6 +98,17 @@ var fatalCodes = []entry{
 		Argument: "State is unknown after a termination, same argument as a panic; " +
 			"the engine does not call the guest again.",
 	},
+	{
+		// A processor returned a result of the wrong length for the call (#3016):
+		// the result is positional, so none of it can be used, and a processor that
+		// breaks its contract has an unknown state, so the engine does not call it
+		// again.
+		Code: panicguard.CodeProcessorBatchContract,
+		Argument: "Raised by comparing the length of the result with the number of records of the call; " +
+			"a function of the processor's code and the input, no I/O. A processor that returned the wrong " +
+			"length for a batch does so for the same batch on every replay, and its state is unknown, so the " +
+			"engine does not call it again.",
+	},
 	// The next five are the deterministic failures of the processors that
 	// `conduit migrate kafka-connect` emits for SMT chains (A4 of
 	// docs/design-documents/20261110-kafka-connect-smt-pack.md). Each is raised
