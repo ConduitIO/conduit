@@ -243,6 +243,8 @@ type harness struct {
 	*Server
 	eng *fakeEngine
 	db  database.DB
+	// real is the engine of a harness built by newRealHarness, nil otherwise.
+	real *realEngine
 }
 
 func newHarness(t testing.TB, engine *rules.Engine, db database.DB) *harness {

@@ -76,6 +76,10 @@ func (a createPipelineAction) Describe() Change {
 }
 
 func (a createPipelineAction) Do(ctx context.Context) error {
+	// Backstop of ImportAPI's check: no path may dereference an unset window.
+	if err := requireEnriched(a.cfg); err != nil {
+		return err
+	}
 	_, err := a.pipelineService.Create(ctx, a.cfg.ID, pipeline.Config{
 		Name:        a.cfg.Name,
 		Description: a.cfg.Description,
@@ -298,6 +302,9 @@ func (a updatePipelineAction) Rollback(ctx context.Context) error {
 }
 
 func (a updatePipelineAction) update(ctx context.Context, cfg config.Pipeline) error {
+	if err := requireEnriched(cfg); err != nil {
+		return err
+	}
 	p, err := a.pipelineService.Update(ctx, cfg.ID, pipeline.Config{
 		Name:        cfg.Name,
 		Description: cfg.Description,
