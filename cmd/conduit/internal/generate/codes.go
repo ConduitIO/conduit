@@ -86,9 +86,10 @@ var (
 	// plain name per side next to a setting noun) or is not English; also raised
 	// after generation, without a retry, when the candidate contains any
 	// processor other than the builtin: unwrap, json and avro ones, one with a
-	// condition or field setting, a connector setting outside a closed per-connector
-	// list (every sdk.* key, record format and partitioning settings, templates),
-	// or a dead-letter queue other than builtin:log. FailedPrecondition (exit 2):
+	// condition or field setting, a connector setting outside a minimal per-connector
+	// list of connection and location settings (every sdk.* key, delivery,
+	// record selection, format and template settings refused),
+	// or any dead-letter-queue block. FailedPrecondition (exit 2):
 	// the request is understood and refused, and the suggestion says how to
 	// add the step by hand.
 	//

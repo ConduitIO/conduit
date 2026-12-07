@@ -92,6 +92,9 @@ func scoreSemantic(ctx context.Context, expect Expect, candidate string) Semanti
 
 	procs := allProcessors(p)
 	for _, tag := range expect.RequiredCapabilities {
+		if tag == capJSONEncode && s3WritesJSON(p) {
+			continue // the s3 destination's format: json writes each record as JSON
+		}
 		if !hasCapability(procs, tag) {
 			issues = append(issues, fmt.Sprintf("missing required capability %q (no matching processor present)", tag))
 		}
@@ -170,4 +173,15 @@ func errOrNoPipelines(err error) error {
 		return err
 	}
 	return cerrors.New("no pipelines in document")
+}
+
+// s3WritesJSON reports whether p has an s3 destination whose format is json,
+// which satisfies "as json" without a json.encode processor.
+func s3WritesJSON(p config.Pipeline) bool {
+	for _, c := range p.Connectors {
+		if c.Type == config.TypeDestination && builtinCategory(c.Plugin) == connS3 && strings.TrimSpace(c.Settings["format"]) == "json" {
+			return true
+		}
+	}
+	return false
 }

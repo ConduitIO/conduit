@@ -318,6 +318,4 @@ pipelines:
       - id: destination
         type: destination
         plugin: "builtin:log"
-        settings:
-          level: info
 `

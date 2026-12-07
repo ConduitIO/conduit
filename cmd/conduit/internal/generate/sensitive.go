@@ -113,18 +113,18 @@ var protectiveStems = []string{
 	capMask, wordRedact, "remov", "drop", "exclud", "strip", "delet", "omit", "hash", "encrypt", "decrypt", "anonym",
 	"pseudonym", "obfuscat", "scrub", "tokeni", "hid", "censor", "saniti", "blank", "null", "zero", "wip", "eras",
 	"purg", "truncat", "suppress", "skip", "ignor", "discard", "clear", "unset", "overwrit", "replac", "protect",
-	procFilter, "renam", "set", "convert", "transform", "lose", "lost", "ditch", "toss", "nuke", "kill", "cut", "trim",
+	procFilter, "renam", "convert", "transform", "ditch", "toss", "nuke", "kill", "cut", "trim",
 	"chop", "scrambl", "shuffl", "fake", "random", "substitut", "swap", "rewrit", "without", "except", "only",
-	"keep", "select", "project", "pii", "ssn", "mail", "passw", "phone", "card", "credit", "secret", "token",
-	"privat", "sensitiv", "confidential", "salar", "iban", "gdpr", "hipaa", "pci", "lgpd", "pipeda", "polic",
-	"complian", "retention", "encod", "decod", "unwrap", "clean", "fix", "patch", "edit", "modif", "alter", "change",
-	"limit", "sample", "dedup", "distinct", "unique", "mutat", "map", "prune", "reduc", "mix", "noise",
-	"m4sk", "msk", "dact", "sans", "minus", "anon", "email", "pseudo", "obscur", "blur", "veil", "deid", "safe",
-	"ssn", "hidden",
+	"keep", "select", "pii", "ssn", "mail", "passw", "phone", "card", "credit", "secret", "token",
+	"privat", "sensitiv", "confidential", "salar", "iban", "gdpr", "hipaa", "pci", "lgpd", "pipeda",
+	"encod", "decod", "unwrap", "clean", "modif", "dedup", "mutat", "prune", "noise",
+	"m4sk", "msk", "dact", "sans", "minus", "anon", "email", "pseudo", "obscur", "blur", "veil", "deid",
+	"hidden",
 }
 
 // protectiveExact are short words matched whole.
-var protectiveExact = wordSet("no", "not", "key", "keys", "off", "out", "ip", "dob", "cc", "tin", "ein", "wo", "ss", "sk")
+var protectiveExact = wordSet("no", "not", "key", "keys", "off", "out", "ip", "dob", "cc", "tin", "ein", "wo", "ss", "sk", "set", "lose", "lost",
+	"safe", "fix", "edit", "patch", "limit", "sample", "unique", "mix", "alter", "change", "map", "project")
 
 // protectiveName reports whether a name carries a protective or transforming
 // word anywhere: a stem appears in the lower-cased name or in its letters
@@ -362,59 +362,91 @@ func PrefixBuiltinProcessors(candidate string) string {
 	return unprefixedProcessorRE.ReplaceAllString(candidate, "${1}"+builtinPrefix+"${2}${3}")
 }
 
-// connectorSettings is the closed allowlist of connector settings, per built-in
-// connector and role: the plain connection, table, topic and path settings the
-// connector needs, and nothing that changes the content, key or format of a
-// record. A key ending in "." is a prefix. Every sdk.* key is refused (the
-// connector SDK's sdk.record.format and sdk.schema.* rewrite or re-encode
-// records), and so is anything not listed: s3 format and partitioner.*, the log
-// destination's message and payload templates, postgres debezium.*, and so on.
-// A setting whose value contains a template ("{{") is refused as well, because
-// it evaluates against the record.
-var connectorSettings = map[string]map[string][]string{
+// settingRule constrains the value of an allowed connector setting.
+type settingRule int
+
+const (
+	// anyValue accepts any value without a template.
+	anyValue settingRule = iota
+	// envRef accepts only a ${ENV} reference: a credential never appears in the
+	// generated file.
+	envRef
+	// jsonOnly accepts exactly "json", which writes each whole OpenCDC record
+	// as one JSON object per line.
+	jsonOnly
+)
+
+var envRefRE = regexp.MustCompile(`^\$\{[A-Za-z_][A-Za-z0-9_]*\}$`)
+
+// connectorSettings is the closed, minimal allowlist of connector settings, per
+// built-in connector and role: connection and location keys only (URL, servers,
+// tables, topics, bucket, region, path, prefix) and credentials as ${ENV}
+// references. Everything else is refused: every sdk.* key; anything that picks
+// which records are read (snapshot mode, consumer group, offsets, starting
+// position, filters); anything about delivery, acks, batching, retries or
+// compression; record format, key and partitioning settings; templates; and
+// the generator's format, burst and record count, so the generator can only
+// produce its default shape. A setting whose value contains a template
+// ("{{") is refused as well, because it evaluates against the record.
+var connectorSettings = map[string]map[string]map[string]settingRule{
 	connFile: {
-		roleSource:      {"path"},
-		roleDestination: {"path"},
+		roleSource:      {"path": anyValue},
+		roleDestination: {"path": anyValue},
 	},
 	connGenerator: {
-		// The generator defines the records it makes up; it does not change any
-		// the user has.
-		roleSource: {"recordCount", "rate", "readTime", "operations", "format.type", "format.options."},
+		roleSource: {},
 	},
 	connKafka: {
-		roleSource: {
-			"servers", "topics", "groupID", "clientID", "readFromBeginning", "caCert", "clientCert", "clientKey",
-			"insecureSkipVerify", "tls.enabled", "saslMechanism", "saslUsername", "saslPassword",
-		},
-		roleDestination: {
-			"servers", "topic", "clientID", "acks", "compression", "caCert", "clientCert", "clientKey",
-			"insecureSkipVerify", "tls.enabled", "saslMechanism", "saslUsername", "saslPassword",
-		},
+		roleSource: {"servers": anyValue, "topics": anyValue,
+			"saslMechanism": anyValue, "saslUsername": envRef, "saslPassword": envRef, "tls.enabled": anyValue},
+		roleDestination: {"servers": anyValue, "topic": anyValue,
+			"saslMechanism": anyValue, "saslUsername": envRef, "saslPassword": envRef, "tls.enabled": anyValue},
 	},
 	connLog: {
-		roleDestination: {"level"},
+		roleDestination: {},
 	},
 	connPostgres: {
-		roleSource:      {"url", "tables", "cdcMode", "snapshotMode"},
-		roleDestination: {"url", "table"},
+		roleSource:      {"url": anyValue, "tables": anyValue},
+		roleDestination: {"url": anyValue, "table": anyValue},
 	},
 	connS3: {
-		roleSource: {
-			"aws.accessKeyId", "aws.bucket", "aws.endpoint", "aws.pathStyle", "aws.region", "aws.secretAccessKey",
-			"prefix",
-		},
-		roleDestination: {
-			"aws.accessKeyId", "aws.bucket", "aws.endpoint", "aws.pathStyle", "aws.region", "aws.secretAccessKey",
-			"prefix",
-		},
+		roleSource: {"aws.bucket": anyValue, "aws.region": anyValue, "prefix": anyValue,
+			"aws.accessKeyId": envRef, "aws.secretAccessKey": envRef},
+		roleDestination: {"aws.bucket": anyValue, "aws.region": anyValue, "prefix": anyValue, "format": jsonOnly,
+			"aws.accessKeyId": envRef, "aws.secretAccessKey": envRef},
 	},
 }
 
-func settingAllowed(allowed []string, key string) bool {
-	for _, a := range allowed {
-		if key == a || (strings.HasSuffix(a, ".") && strings.HasPrefix(key, a)) {
-			return true
+// AllowedConnectorSettings returns the allowlist as sorted key names per
+// connector and role, so a test can pin it and any addition shows up as a diff.
+func AllowedConnectorSettings() map[string]map[string][]string {
+	out := map[string]map[string][]string{}
+	for conn, roles := range connectorSettings {
+		out[conn] = map[string][]string{}
+		for role, keys := range roles {
+			names := make([]string, 0, len(keys))
+			for k := range keys {
+				names = append(names, k)
+			}
+			slices.Sort(names)
+			out[conn][role] = names
 		}
+	}
+	return out
+}
+
+func settingAllowed(allowed map[string]settingRule, key, value string) bool {
+	rule, ok := allowed[key]
+	if !ok || strings.HasPrefix(key, "sdk.") || strings.Contains(value, "{{") {
+		return false
+	}
+	switch rule {
+	case envRef:
+		return envRefRE.MatchString(strings.TrimSpace(value))
+	case jsonOnly:
+		return strings.TrimSpace(value) == "json"
+	case anyValue:
+		return true
 	}
 	return false
 }
@@ -430,7 +462,7 @@ func settingAllowed(allowed []string, key string) bool {
 //   - a connector that is not a built-in one this package knows, or one of its
 //     settings outside connectorSettings (every sdk.* key, record format and
 //     partitioning settings, templates) or whose value is a template;
-//   - a dead-letter queue plugin other than builtin:log.
+//   - any dead-letter-queue block.
 //
 // An unparseable candidate returns nothing: it has not passed validate, so it
 // is never returned to the caller.
@@ -466,13 +498,17 @@ func UnverifiableProcessors(ctx context.Context, candidate string) []string {
 				continue
 			}
 			for k, v := range c.Settings {
-				if strings.HasPrefix(k, "sdk.") || !settingAllowed(allowed, k) || strings.Contains(v, "{{") {
+				if !settingAllowed(allowed, k, v) {
 					add("the connector setting " + c.Plugin + " " + k)
 				}
 			}
 		}
-		if p.DLQ.Plugin != "" && p.DLQ.Plugin != "builtin:log" {
-			add("the dead-letter queue plugin " + p.DLQ.Plugin)
+		// Any dead-letter queue block is refused, builtin:log included: a window
+		// of size 0 turns every nack into an ack and writes the rejected
+		// records into Conduit's own log. The written pipeline always runs with
+		// the engine's default dead-letter queue.
+		if d := p.DLQ; d.Plugin != "" || len(d.Settings) > 0 || d.WindowSize != nil || d.WindowNackThreshold != nil {
+			add("a dead-letter-queue block")
 		}
 	}
 	return found

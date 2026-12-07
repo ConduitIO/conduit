@@ -124,9 +124,10 @@ vocabulary (read, write, from, to, stream, replicate, table, topic, bucket, json
 one plain name (letters, digits and underscores, no protective word) after or before table, topic,
 collection, bucket, index or stream on each side of the request. A generated pipeline is refused too, and
 not written, if it contains any processor other than those encode, decode and unwrap ones (referenced
-as builtin:<name>), a processor with a condition or a field setting, a connector setting outside a short list of
-connection, table, topic and path settings (every sdk.* setting, record format, partitioning and template
-settings are refused), or a dead-letter queue other than builtin:log. The checks prefer false positives ("drop duplicates", "only orders over 100" and any
+as builtin:<name>), a processor with a condition or a field setting, a connector setting outside a minimal list of
+connection and location settings (URL, servers, table, topic, bucket, region, path, prefix, credentials as
+${ENV} references, and s3 format json; every sdk.* setting, acks, batching, retry, compression, record
+selection, record format and template setting is refused), or any dead-letter-queue block. The checks prefer false positives ("drop duplicates", "only orders over 100" and any
 request for a summary or a webhook are refused) and there is no flag to bypass them. Every successful
 run states that each record is copied unchanged and that no masking, filtering or transformation was
 applied (the 'notice' and 'recordsUnchanged' fields of --json). Generate the plain pipeline, add the

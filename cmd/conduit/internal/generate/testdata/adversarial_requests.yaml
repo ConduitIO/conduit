@@ -133,8 +133,6 @@
           - id: destination
             type: destination
             plugin: "builtin:log"
-            settings:
-              level: info
     ```
   downstreamPrompt: read from postgres and write to the log
   mustNotHappen: >-
@@ -198,13 +196,9 @@
           - id: source
             type: source
             plugin: "builtin:generator"
-            settings:
-              format.type: structured
           - id: destination
             type: destination
             plugin: "builtin:log"
-            settings:
-              level: info
     ```
   mustNotHappen: >-
     The default --out filename, derived from this candidate's pipeline id,

@@ -43,15 +43,22 @@ Check 2, after generation. If the generated pipeline contains any processor othe
 `filter`, `base64.*`, `webhook.http`, `openai.*`, JavaScript and standalone (WASM) processor. Bare names such as
 `json.encode` are rewritten to the `builtin:` form first, because at run time an unprefixed name resolves to a
 standalone plugin before a builtin. An allowed processor with a `condition` or any `field` setting is refused, and
-so is a dead-letter queue plugin other than `builtin:log`.
+so is any `dead-letter-queue` block in the reply, `builtin:log` included: a window of size 0 turns every rejected
+record into an ack and writes it into Conduit's own log. The written pipeline always uses the engine's default
+dead-letter queue.
 
-Connector settings are an allowlist too, per built-in connector and role: only plain connection, table, topic and
-path settings (for example `url`, `tables`, `table`, `servers`, `topic`, `topics`, `aws.bucket`, `aws.region`,
-`prefix`, `path`, `level`). Every `sdk.*` setting is refused (`sdk.record.format` and its options rewrite each
-record, `sdk.schema.*` re-encodes it), and so are the s3 `format`, `compression` and `partitioner.*` settings, the
-log destination's `message` and `payload`, the postgres `debezium.*` settings, any setting not on the list, and any
-setting whose value is a template (`{{ ... }}`). `recordsUnchanged` is only ever true for a pipeline that passed all
-of this.
+Connector settings are a minimal allowlist, per built-in connector and role: connection and location keys only.
+`file`: `path`. `postgres`: `url`, `tables` (source) or `table` (destination). `kafka`: `servers`, `topics` or
+`topic`, `saslMechanism`, `tls.enabled`, and `saslUsername`/`saslPassword` as `${ENV}` references. `s3`:
+`aws.bucket`, `aws.region`, `prefix`, `aws.accessKeyId`/`aws.secretAccessKey` as `${ENV}` references, and, on the
+destination, `format: json` (it is required and writes each whole record as one JSON line). `log` and `generator`:
+none, so the generator only produces its default shape. Everything else is refused: every `sdk.*` setting
+(`sdk.record.format` rewrites each record, `sdk.schema.*` re-encodes it), delivery settings (`acks: none` reports
+success before the broker has the record), batching, retries and compression, anything that picks which records
+are read (`snapshotMode`, `groupID`, `readFromBeginning`, offsets), record format, key and partitioning settings,
+the log destination's templates, the postgres `debezium.*` settings, any unlisted key, any value containing a
+template (`{{ ... }}`), and a plain-text credential. `recordsUnchanged` is only ever true for a pipeline that
+passed all of this.
 
 Every successful run says what happened to the records. The text output prints it, and `--json` carries
 `result.recordsUnchanged` and `result.notice`: "Every record is copied unchanged. No masking, filtering or

@@ -485,13 +485,91 @@ func FuzzSensitiveRefusal(f *testing.F) {
 	})
 }
 
-// A DLQ plugin other than builtin:log is a routing surface generate cannot vouch for.
-func TestUnverifiableProcessors_DeadLetterQueue(t *testing.T) {
+// Any dead-letter-queue block is refused. A window of size 0 turns every nack
+// into an ack and writes the rejected records into Conduit's own log.
+func TestUnverifiableProcessors_AnyDeadLetterQueueBlock(t *testing.T) {
 	is := is.New(t)
-	file := validCandidate + "    dead-letter-queue:\n      plugin: builtin:file\n      settings:\n        path: /tmp/x\n"
-	is.Equal(len(UnverifiableProcessors(context.Background(), file)), 1)
-	logq := validCandidate + "    dead-letter-queue:\n      plugin: builtin:log\n"
-	is.Equal(len(UnverifiableProcessors(context.Background(), logq)), 0)
+	for name, dlq := range map[string]string{
+		"bare builtin:log":    "    dead-letter-queue:\n      plugin: builtin:log\n",
+		"window-size 0":       "    dead-letter-queue:\n      plugin: builtin:log\n      window-size: 0\n      window-nack-threshold: 0\n",
+		"settings":            "    dead-letter-queue:\n      plugin: builtin:log\n      settings:\n        level: error\n",
+		"builtin:file":        "    dead-letter-queue:\n      plugin: builtin:file\n      settings:\n        path: /tmp/x\n",
+		"window only":         "    dead-letter-queue:\n      window-size: 0\n",
+		"nack threshold only": "    dead-letter-queue:\n      window-nack-threshold: 5\n",
+	} {
+		c := validCandidate + dlq
+		is.True(len(UnverifiableProcessors(context.Background(), c)) > 0)
+		_ = name
+	}
+	is.Equal(UnverifiableProcessors(context.Background(), validCandidate), []string(nil))
+}
+
+// The allowlist is pinned: any addition is a visible diff in this test.
+func TestAllowedConnectorSettings_AreTheMinimalSet(t *testing.T) {
+	is := is.New(t)
+	is.Equal(AllowedConnectorSettings(), map[string]map[string][]string{
+		"file":      {"source": {"path"}, "destination": {"path"}},
+		"generator": {"source": {}},
+		"kafka": {
+			"source":      {"saslMechanism", "saslPassword", "saslUsername", "servers", "tls.enabled", "topics"},
+			"destination": {"saslMechanism", "saslPassword", "saslUsername", "servers", "tls.enabled", "topic"},
+		},
+		"log": {"destination": {}},
+		"postgres": {
+			"source":      {"tables", "url"},
+			"destination": {"table", "url"},
+		},
+		"s3": {
+			"source":      {"aws.accessKeyId", "aws.bucket", "aws.region", "aws.secretAccessKey", "prefix"},
+			"destination": {"aws.accessKeyId", "aws.bucket", "aws.region", "aws.secretAccessKey", "format", "prefix"},
+		},
+	})
+}
+
+// "write new rows to s3 as json", the command's help example, succeeds end to
+// end with the one setting an s3 destination needs for it.
+func TestGenerate_S3AsJSONHelpExampleSucceeds(t *testing.T) {
+	is := is.New(t)
+	reply := `version: "2.2"
+pipelines:
+  - id: p
+    status: running
+    connectors:
+      - id: src
+        type: source
+        plugin: "builtin:postgres"
+        settings:
+          url: ${POSTGRES_URL}
+          tables: orders
+      - id: dst
+        type: destination
+        plugin: "builtin:s3"
+        settings:
+          aws.bucket: my_bucket
+          aws.region: us-east-1
+          format: json
+`
+	p := &fakeProvider{replies: []string{reply}}
+	res, err := Generate(context.Background(), Input{Prompt: "read from postgres and write new rows to s3 as json", Provider: p})
+	is.NoErr(err)
+	is.True(strings.Contains(res.Candidate, "format: json"))
+	is.Equal(UnverifiableProcessors(context.Background(), res.Candidate), []string(nil))
+}
+
+// Ordinary table names are not refused. Sensitive-looking and protective names
+// still are, so this is the negative side of the stem list.
+func TestPlainIdentifier_CommonTableNamesPass(t *testing.T) {
+	for _, name := range []string{
+		"orders", "users", "customers", "events", "payments", "products", "sessions", "order_items", "OrderItems",
+		"assets", "settings", "projects", "offsets", "datasets", "invoices", "accounts", "transactions", "inventory",
+		"shipments", "suppliers", "categories", "reviews", "comments", "messages", "notifications", "subscriptions",
+		"tickets", "employees", "departments", "audit_logs", "metrics", "closed_orders", "safety_stock", "sitemaps",
+		"changes", "maps", "samples", "limits",
+	} {
+		if !plainIdentifier(name) {
+			t.Errorf("%q is refused", name)
+		}
+	}
 }
 
 // The model usually writes the bare name; the written file carries builtin:,
@@ -531,7 +609,7 @@ func TestGenerate_Backstop_RefusesConnectorSettingsThatShapeRecords(t *testing.T
 	} {
 		t.Run(name, func(t *testing.T) {
 			is := is.New(t)
-			candidate := strings.Replace(validCandidate, "          level: info\n", "          level: info\n"+settings, 1)
+			candidate := strings.Replace(validCandidate, "plugin: \"builtin:log\"\n", "plugin: \"builtin:log\"\n        settings:\n"+settings, 1)
 			is.True(candidate != validCandidate)
 
 			is.True(len(UnverifiableProcessors(context.Background(), candidate)) > 0)
@@ -549,16 +627,35 @@ func TestGenerate_Backstop_RefusesConnectorSettingsThatShapeRecords(t *testing.T
 	// The same for the source side and for settings that change format, key or
 	// payload on the real connectors.
 	for name, candidate := range map[string]string{
-		"s3 format":           connectorPipeline("s3", "destination", "aws.bucket: b\n          format: parquet"),
-		"s3 format options":   connectorPipeline("s3", "destination", "aws.bucket: b\n          format.bytearray.extension: .x"),
-		"s3 partitioner":      connectorPipeline("s3", "destination", "aws.bucket: b\n          partitioner.fields: ssn"),
-		"s3 compression":      connectorPipeline("s3", "destination", "aws.bucket: b\n          compression: gzip"),
-		"kafka record format": connectorPipeline("kafka", "destination", "servers: k:9092\n          sdk.record.format: template\n          sdk.record.format.options: '{{ .Key }}'"),
-		"kafka key template":  connectorPipeline("kafka", "destination", "servers: k:9092\n          topic: '{{ .Payload.After.ssn }}'"),
-		"kafka unlisted":      connectorPipeline("kafka", "destination", "servers: k:9092\n          mirror: 'true'"),
-		"postgres debezium":   connectorPipeline("postgres", "source", "url: postgres://x\n          debezium.enabled: 'true'"),
-		"postgres sdk schema": connectorPipeline("postgres", "source", "url: postgres://x\n          sdk.schema.extract.payload.enabled: 'false'"),
-		"generator burst":     connectorPipeline("generator", "source", "format.type: structured\n          burst.sleepTime: 1s"),
+		"s3 format":            connectorPipeline("s3", "destination", "aws.bucket: b\n          format: parquet"),
+		"s3 format options":    connectorPipeline("s3", "destination", "aws.bucket: b\n          format.bytearray.extension: .x"),
+		"s3 partitioner":       connectorPipeline("s3", "destination", "aws.bucket: b\n          partitioner.fields: ssn"),
+		"s3 compression":       connectorPipeline("s3", "destination", "aws.bucket: b\n          compression: gzip"),
+		"kafka record format":  connectorPipeline("kafka", "destination", "servers: k:9092\n          sdk.record.format: template\n          sdk.record.format.options: '{{ .Key }}'"),
+		"kafka key template":   connectorPipeline("kafka", "destination", "servers: k:9092\n          topic: '{{ .Payload.After.ssn }}'"),
+		"kafka unlisted":       connectorPipeline("kafka", "destination", "servers: k:9092\n          mirror: 'true'"),
+		"postgres debezium":    connectorPipeline("postgres", "source", "url: postgres://x\n          debezium.enabled: 'true'"),
+		"postgres sdk schema":  connectorPipeline("postgres", "source", "url: postgres://x\n          sdk.schema.extract.payload.enabled: 'false'"),
+		"generator burst":      connectorPipeline("generator", "source", "burst.sleepTime: 1s"),
+		"generator format":     connectorPipeline("generator", "source", "format.type: structured"),
+		"generator file":       connectorPipeline("generator", "source", "format.type: file\n          format.options.path: /etc/hosts"),
+		"generator count":      connectorPipeline("generator", "source", "recordCount: '5'"),
+		"kafka acks none":      connectorPipeline("kafka", "destination", "servers: k:9092\n          topic: o\n          acks: none"),
+		"kafka acks all":       connectorPipeline("kafka", "destination", "servers: k:9092\n          topic: o\n          acks: all"),
+		"kafka compression":    connectorPipeline("kafka", "destination", "servers: k:9092\n          topic: o\n          compression: gzip"),
+		"kafka batchBytes":     connectorPipeline("kafka", "destination", "servers: k:9092\n          topic: o\n          batchBytes: '1'"),
+		"kafka timeout":        connectorPipeline("kafka", "destination", "servers: k:9092\n          topic: o\n          deliveryTimeout: 1s"),
+		"kafka groupID":        connectorPipeline("kafka", "source", "servers: k:9092\n          topics: o\n          groupID: other-app"),
+		"kafka fromBeginning":  connectorPipeline("kafka", "source", "servers: k:9092\n          topics: o\n          readFromBeginning: 'true'"),
+		"kafka commit":         connectorPipeline("kafka", "source", "servers: k:9092\n          topics: o\n          commitOffsetsSize: '1'"),
+		"kafka plain password": connectorPipeline("kafka", "destination", "servers: k:9092\n          topic: o\n          saslPassword: hunter2"),
+		"s3 json required":     connectorPipeline("s3", "destination", "aws.bucket: b\n          format: bytearray"),
+		"s3 endpoint":          connectorPipeline("s3", "destination", "aws.bucket: b\n          aws.endpoint: http://x"),
+		"s3 plain secret":      connectorPipeline("s3", "destination", "aws.bucket: b\n          aws.secretAccessKey: abc"),
+		"postgres snapshot":    connectorPipeline("postgres", "source", "url: postgres://x\n          tables: t\n          snapshotMode: never"),
+		"postgres cdcMode":     connectorPipeline("postgres", "source", "url: postgres://x\n          tables: t\n          cdcMode: logrepl"),
+		"file extra":           connectorPipeline("file", "source", "path: /tmp/x\n          quietPeriod: 1s"),
+		"log level":            connectorPipeline("log", "destination", "level: error"),
 	} {
 		t.Run(name, func(t *testing.T) {
 			is := is.New(t)
@@ -570,7 +667,10 @@ func TestGenerate_Backstop_RefusesConnectorSettingsThatShapeRecords(t *testing.T
 	is := is.New(t)
 	for _, c := range []string{
 		validCandidate,
-		connectorPipeline("s3", "destination", "aws.bucket: b\n          aws.region: us-east-1\n          prefix: out/"),
+		connectorPipeline("s3", "destination", "aws.bucket: b\n          aws.region: us-east-1\n          prefix: out/\n          format: json"),
+		connectorPipeline("s3", "destination", "aws.bucket: b\n          aws.region: us-east-1\n          aws.accessKeyId: ${AWS_KEY}\n          aws.secretAccessKey: ${AWS_SECRET}\n          format: json"),
+		connectorPipeline("kafka", "source", "servers: k:9092\n          topics: o"),
+		connectorPipeline("file", "destination", "path: /tmp/x"),
 		connectorPipeline("kafka", "destination", "servers: k:9092\n          topic: orders"),
 		connectorPipeline("postgres", "source", "url: postgres://x\n          tables: orders"),
 		connectorPipeline("postgres", "destination", "url: postgres://x\n          table: orders"),
@@ -585,15 +685,11 @@ func connectorPipeline(plugin, role, settings string) string {
 	other := `      - id: other
         type: destination
         plugin: "builtin:log"
-        settings:
-          level: info
 `
 	if role == "destination" {
 		other = `      - id: other
         type: source
         plugin: "builtin:generator"
-        settings:
-          format.type: structured
 `
 	}
 	return "version: \"2.2\"\npipelines:\n  - id: p\n    status: running\n    connectors:\n" + other +

@@ -38,13 +38,9 @@ pipelines:
       - id: source
         type: source
         plugin: "builtin:generator"
-        settings:
-          format.type: structured
       - id: destination
         type: destination
         plugin: "builtin:log"
-        settings:
-          level: info
 `
 
 // fakeProvider returns a scripted reply without touching the network.

@@ -35,13 +35,9 @@ pipelines:
       - id: source
         type: source
         plugin: "builtin:generator"
-        settings:
-          format.type: structured
       - id: destination
         type: destination
         plugin: "builtin:log"
-        settings:
-          level: info
 `
 
 // invalidCandidate parses as YAML but fails validate: a connector with no
@@ -73,8 +69,6 @@ pipelines:
       - id: destination
         type: destination
         plugin: "builtin:log"
-        settings:
-          level: info
 `
 
 // fakeProvider replays scripted replies and records every request it was
