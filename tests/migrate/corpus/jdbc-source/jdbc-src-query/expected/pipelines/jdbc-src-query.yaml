@@ -9,7 +9,7 @@ pipelines:
         plugin: builtin:postgres
         settings:
           tables: ${KC_JDBC_SRC_QUERY_SOURCE_TABLES}
-          url: postgres://conduit:${KC_JDBC_SRC_QUERY_CONNECTION_PASSWORD}@pg.internal.example:5432/shop
+          url: ${KC_JDBC_SRC_QUERY_SOURCE_URL}
       - id: destination
         type: destination
         plugin: builtin:kafka

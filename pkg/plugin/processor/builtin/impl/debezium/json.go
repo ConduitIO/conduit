@@ -35,7 +35,7 @@ import (
 //
 //   - `"`, `\` and the control characters below 0x20 are escaped (the short
 //     forms \b \t \n \f \r where Jackson uses them, \u00XX otherwise);
-//   - U+2028 and U+2029 are escaped as \u2028 / \u2029;
+//   - U+2028 and U+2029 are written raw (the 2.7.4 and 3.7.0 goldens);
 //   - characters outside the Basic Multilingual Plane are written as a
 //     surrogate pair (\uD83D\uDE00);
 //   - everything else, including DEL (0x7F), the C1 range, `<>&'` and
@@ -64,10 +64,6 @@ func appendJSONString(b *bytes.Buffer, s string) {
 			b.WriteString(`\u00`)
 			b.WriteByte(hex[r>>4])
 			b.WriteByte(hex[r&0xF])
-		case r == 0x2028:
-			b.WriteString(`\u2028`)
-		case r == 0x2029:
-			b.WriteString(`\u2029`)
 		case r > utf8.MaxRune:
 			// Invalid rune; write the replacement character's escapes.
 			b.WriteString(`\uFFFD`)
@@ -92,38 +88,69 @@ func appendJSONString(b *bytes.Buffer, s string) {
 }
 
 // appendFloat writes f the way Java's Float.toString / Double.toString write
-// it: uppercase E, no '+' in the exponent, and a decimal point even for whole
-// numbers. NaN and infinity are written bare, as Jackson writes them. D9
-// documents the residual exponent-threshold differences (numeric equality
-// holds).
+// it (JDK 19 and later, the shortest decimal that round-trips, at least two
+// digits): plain notation for 1e-3 <= |f| < 1e7, computerized scientific
+// notation (uppercase E, no '+', no exponent padding) outside it, and always a
+// digit after the decimal point. The goldens pin 4.9E-324, 1.0E7, 1.0E-4,
+// 9999999.999 and 3.4028235E38. NaN and the infinities are not written here:
+// the Jackson JsonConverter writes them as quoted strings (see writeFloatValue).
 func appendFloat(b *bytes.Buffer, f float64, bits int) {
-	switch {
-	case math.IsNaN(f):
-		b.WriteString("NaN")
-		return
-	case math.IsInf(f, 1):
-		b.WriteString("Infinity")
-		return
-	case math.IsInf(f, -1):
-		b.WriteString("-Infinity")
-		return
-	}
-	s := strconv.FormatFloat(f, 'g', -1, bits)
-	if strings.Contains(s, "e") {
-		mant, exp, _ := strings.Cut(s, "e")
-		exp = strings.TrimPrefix(exp, "+")
-		if !strings.Contains(mant, ".") {
-			mant += ".0"
+	if f == 0 {
+		if math.Signbit(f) {
+			b.WriteString("-")
 		}
-		b.WriteString(mant)
-		b.WriteString("E")
-		b.WriteString(exp)
+		b.WriteString("0.0")
 		return
 	}
-	if !strings.Contains(s, ".") {
-		s += ".0"
+	// Shortest digits that round-trip. Java picks, among decimals with at
+	// least two digits, the one closest to the exact value, so a one-digit
+	// shortest form is replaced by the correctly rounded two-digit form when
+	// that also round-trips (5e-324 is 4.9E-324).
+	s := strconv.FormatFloat(f, 'e', -1, bits)
+	if mant, _, _ := strings.Cut(s, "e"); len(strings.TrimPrefix(mant, "-")) == 1 {
+		two := strconv.FormatFloat(f, 'e', 1, bits)
+		if back, err := strconv.ParseFloat(two, bits); err == nil && back == f {
+			s = two
+		}
 	}
-	b.WriteString(s)
+	mant, expText, _ := strings.Cut(s, "e")
+	exp, _ := strconv.Atoi(expText)
+	neg := strings.HasPrefix(mant, "-")
+	mant = strings.TrimPrefix(mant, "-")
+	digits := strings.Replace(mant, ".", "", 1)
+	digits = strings.TrimRight(digits, "0")
+	if digits == "" {
+		digits = "0"
+	}
+	if neg {
+		b.WriteByte('-')
+	}
+	if exp >= -3 && exp < 7 {
+		switch {
+		case exp < 0:
+			b.WriteString("0.")
+			b.WriteString(strings.Repeat("0", -exp-1))
+			b.WriteString(digits)
+		case len(digits) <= exp+1:
+			b.WriteString(digits)
+			b.WriteString(strings.Repeat("0", exp+1-len(digits)))
+			b.WriteString(".0")
+		default:
+			b.WriteString(digits[:exp+1])
+			b.WriteByte('.')
+			b.WriteString(digits[exp+1:])
+		}
+		return
+	}
+	b.WriteString(digits[:1])
+	b.WriteByte('.')
+	if len(digits) > 1 {
+		b.WriteString(digits[1:])
+	} else {
+		b.WriteByte('0')
+	}
+	b.WriteByte('E')
+	b.WriteString(strconv.Itoa(exp))
 }
 
 // writeValue writes a record value against its Connect schema, in the
@@ -178,7 +205,18 @@ func writeStructValue(b *bytes.Buffer, s *schema, v any, decimalFormat string) e
 		}
 		writeJSONString(b, f.Name)
 		b.WriteByte(':')
-		if err := writeValue(b, f.Schema, m[f.Name], decimalFormat); err != nil {
+		fv := m[f.Name]
+		if fv == nil && f.Schema.hasNonNullDefault() {
+			// Kafka Connect's Struct.get returns the schema default for a null
+			// field, and the JsonConverter writes what Struct.get returns
+			// (replace.null.with.default, on by default): a NULL column with a
+			// DEFAULT is written as the default, not as null. The descriptor
+			// carries the default in the form the converter writes it
+			// (forDecimalFormat renders decimals), so it is written as it is.
+			b.Write(f.Schema.Default)
+			continue
+		}
+		if err := writeValue(b, f.Schema, fv, decimalFormat); err != nil {
 			return err
 		}
 	}
@@ -242,7 +280,18 @@ func writeFloatValue(b *bytes.Buffer, v any, bits int) error {
 	if err != nil {
 		return newCoded(CodeRecordSchemaMismatch, err.Error(), "")
 	}
-	appendFloat(b, f, bits)
+	// Jackson writes NaN and the infinities as quoted strings (the goldens,
+	// WRITE_NAN_AS_STRINGS), not as bare tokens.
+	switch {
+	case math.IsNaN(f):
+		b.WriteString(`"NaN"`)
+	case math.IsInf(f, 1):
+		b.WriteString(`"Infinity"`)
+	case math.IsInf(f, -1):
+		b.WriteString(`"-Infinity"`)
+	default:
+		appendFloat(b, f, bits)
+	}
 	return nil
 }
 

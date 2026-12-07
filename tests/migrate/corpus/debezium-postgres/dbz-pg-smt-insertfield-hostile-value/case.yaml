@@ -1,0 +1,26 @@
+schemaVersion: 1
+id: dbz-pg-smt-insertfield-hostile-value
+family: debezium-postgres
+description: >-
+  InsertField with a static value that holds a quote, template delimiters with an action, backticks, dollar signs that look like environment and group references, and a backslash. The static value is a string, so it translates, and it is written into the field.set value template as one escaped string literal: the template holds one expression, the delimiters, backticks and dollar signs appear only as hex escapes, and the engine neither expands nor rejects a reference in it. The pipeline stays stopped for the connector's own findings.
+provenance:
+  source: synthetic
+  ref: written for the SMT translators B5 (design 20261110-kafka-connect-smt-pack.md, drift check A-7)
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {debezium: "3.7.0.Final", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  notes: [kc.output_shape_differs]
+  entries:
+    - {key: transforms, status: translated, blocking: false}
+    - {key: transforms.i.static.value, status: translated, blocking: false}
+    - {key: topic.prefix, status: unsupported, blocking: true, code: kc.target_capability_missing}
+covers:
+  - class: io.debezium.connector.postgresql.PostgresConnector
+    keys: [database.hostname, table.include.list, topic.prefix]
+emits:
+  - {plugin: builtin:postgres, role: source}
+  - {plugin: builtin:kafka, role: destination}
+run: {tier: offline}

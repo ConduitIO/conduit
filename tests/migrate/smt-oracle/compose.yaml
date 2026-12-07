@@ -7,6 +7,10 @@ name: ${COMPOSE_PROJECT_NAME:?set COMPOSE_PROJECT_NAME through capture.sh}
 services:
   postgres:
     image: ${POSTGRES_IMAGE:?}
+    # The official image, pinned by digest: both connectors use the built-in pgoutput
+    # plugin, so nothing from debezium/postgres (decoderbufs, PostGIS) is needed. Four
+    # slots are in use (dbz_smt, dbz_smt_def, conduit_smt, conduit_smt_noavro).
+    command: ["postgres", "-c", "wal_level=logical", "-c", "max_replication_slots=10", "-c", "max_wal_senders=10"]
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: oracle

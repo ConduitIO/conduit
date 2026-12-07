@@ -15,6 +15,7 @@
 package debezium
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -126,11 +127,14 @@ func TestUpdateWithoutOldKey(t *testing.T) {
 
 func expandPlanErr(t *testing.T, rec opencdc.Record, cfg encodeConfig) error {
 	t.Helper()
-	d, err := parseDescriptor(rec.Metadata[metaDescriptor])
-	if err != nil {
-		t.Fatalf("parseDescriptor: %v", err)
+	var d *descriptor
+	if rec.Metadata[metaOp] != "m" { // a logical message has no descriptor
+		var err error
+		if d, err = parseDescriptor(rec.Metadata[metaDescriptor]); err != nil {
+			t.Fatalf("parseDescriptor: %v", err)
+		}
 	}
-	_, err = expandPlan(rec, d, cfg, time.UnixMilli(1792045811910))
+	_, err := expandPlan(t.Context(), rec, d, cfg, fixedClock(time.UnixMilli(1792045811910)))
 	return err
 }
 
@@ -166,13 +170,25 @@ func TestExpandPlanErrors(t *testing.T) {
 		is.Equal(ce.Code, CodeDescriptorMissing)
 	})
 
-	t.Run("unsupported_op", func(t *testing.T) {
-		md := compositeMetadata("x", "")
-		err := expandPlanErr(t, opencdc.Record{Metadata: md}, cfg)
-		ce, ok := conduiterr.Get(err)
-		is.True(ok)
-		is.Equal(ce.Code, CodeUnsupportedType)
-	})
+	// Truncate (not golden-verified) and unknown operations are refused with a
+	// stable code, never dropped, never encoded as another operation.
+	for _, op := range []string{"t", "x", ""} {
+		t.Run("unsupported_op_"+op, func(t *testing.T) {
+			is := is.New(t)
+			md := compositeMetadata(op, "")
+			err := expandPlanErr(t, opencdc.Record{Metadata: md}, cfg)
+			ce, ok := conduiterr.Get(err)
+			is.True(ok)
+			is.Equal(ce.Code, CodeOperationUnsupported)
+			is.True(ce.Suggestion != "")
+			// each refusal names its own feature, never another one's
+			text := ce.Message + " " + ce.Suggestion
+			is.True(!strings.Contains(strings.ToLower(text), "logical"))
+			if op == "t" {
+				is.True(strings.Contains(text, "truncate"))
+			}
+		})
+	}
 
 	t.Run("bad_old_key", func(t *testing.T) {
 		md := compositeMetadata("u", "not-json")
@@ -220,3 +236,6 @@ func TestTransactionPayload(t *testing.T) {
 	is.Equal(tx["total_order"], int64(10))
 	is.Equal(tx["data_collection_order"], int64(5))
 }
+
+// fixedClock returns a clock that always reads t.
+func fixedClock(t time.Time) func() time.Time { return func() time.Time { return t } }

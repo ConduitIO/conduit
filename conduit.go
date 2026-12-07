@@ -646,13 +646,20 @@ func (e *Engine) Run(ctx context.Context) (*Handle, error) {
 //
 // If ctx is done before the drain completes, Stop returns a coded timeout
 // error without blocking forever; the underlying drain continues in the
-// background (Runtime.Run's own registerCleanup timeout, exitTimeout, still
+// background (Runtime.Run's own shutdown budget, Config.Shutdown.Timeout, still
 // applies) — a subsequent Stop call returns the same timeout result rather
 // than re-waiting, per the idempotency guarantee above. A ctx that is already
 // done when Stop is called does not wait at all: the result is the drain
 // result if the drain has already finished (it is never replaced by the
 // timeout), the timeout error otherwise. The engine is told to stop in both
 // cases.
+//
+// On the arch-v2 engine (--preview.pipeline-arch-v2), a drain that does not
+// finish inside the shutdown budget is stopped forcefully and Stop returns an
+// error carrying lifecycle_v2.shutdown_forced (conduiterr.Get). Before v0.23
+// it returned nil. Nothing is acked in a forced stop; unacknowledged records
+// are delivered again on the next start. See
+// docs/operations/shutdown-forced.md.
 func (h *Handle) Stop(ctx context.Context) error {
 	if h == nil {
 		return conduiterr.New(conduiterr.CodeInvalidArgument, "conduit: Stop called on a nil *Handle")
@@ -690,6 +697,8 @@ func (h *Handle) waitDrained(ctx context.Context) error {
 
 // drainResult maps the engine's exit error to Stop's result: a canceled ctx is
 // Stop's own expected shutdown trigger, not a failure the caller needs to see.
+// A lifecycle_v2.shutdown_forced error is not context.Canceled and passes
+// through: the drain was cut short, and the caller needs to see that.
 func drainResult(err error) error {
 	if err != nil && cerrors.Is(err, context.Canceled) {
 		return nil

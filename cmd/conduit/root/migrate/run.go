@@ -20,6 +20,7 @@ import (
 	"github.com/conduitio/conduit/pkg/conduit"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/kcmigrate"
+	"github.com/conduitio/conduit/pkg/kcmigrate/emit"
 	"github.com/conduitio/conduit/pkg/kcmigrate/migrate"
 	"github.com/conduitio/conduit/pkg/kcmigrate/rules"
 )
@@ -62,6 +63,12 @@ func Run(ctx context.Context, req migrate.Request) (migrate.Result, error) {
 	}
 	if req.RequiredSettings == nil {
 		req.RequiredSettings = migrate.BuiltinRequired
+	}
+	if req.Declares == nil {
+		req.Declares = migrate.BuiltinDeclares
+	}
+	if req.Binary.ConnectorVersion == nil {
+		req.Binary = emit.Binary{ConduitVersion: req.ConduitVersion, ConnectorVersion: migrate.BuiltinConnectorVersion}
 	}
 	return migrate.Run(ctx, engine, req)
 }

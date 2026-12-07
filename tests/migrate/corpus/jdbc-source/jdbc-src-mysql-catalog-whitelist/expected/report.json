@@ -86,9 +86,9 @@
           },
           "target": {
             "configPath": "/pipelines/0/connectors/0/settings/dsn",
-            "env": "KC_JDBC_SRC_MYSQL_CATALOG_WHITELIST_CONNECTION_PASSWORD"
+            "env": "KC_JDBC_SRC_MYSQL_CATALOG_WHITELIST_SOURCE_DSN"
           },
-          "reason": "Becomes the password of the source's connection string, as a variable. The variable's value is substituted into the connection string as written, so it must not contain @ : / ? # % or whitespace.",
+          "reason": "Becomes the password of the source's connection string, which is then one variable the operator writes whole, with the password percent-encoded in a url (see the connection-variable note). The value goes into the variable KC_JDBC_SRC_MYSQL_CATALOG_WHITELIST_SOURCE_DSN, which holds the whole dsn (see secrets.env.template).",
           "blocking": false,
           "secret": true
         },
@@ -148,6 +148,13 @@
           "fix": "Keep this connector on Kafka Connect until a recipe reproduces its value format, or accept it explicitly with --accept-gaps after checking that no consumer depends on the flat row format or on the original key encoding.",
           "blocking": true,
           "rule": "jdbc-source/notes/kc.output_shape_differs"
+        },
+        {
+          "code": "kc.setting_required",
+          "reason": "Parts of the source's dsn are not known to migrate (connection.password: a secret, a config-provider reference or a value the operator decides), and migrate never puts a variable into one part of a connection string: Conduit substitutes a variable without encoding it, so a value with '@', '/', '?', a space or a quote would change the host or another part. The whole dsn is the variable KC_JDBC_SRC_MYSQL_CATALOG_WHITELIST_SOURCE_DSN.",
+          "fix": "Set KC_JDBC_SRC_MYSQL_CATALOG_WHITELIST_SOURCE_DSN to the complete dsn, `conduit:{connection.password}@tcp(mysql.internal.example:3306)/shop?tls=false`, with the placeholders filled in; write the password as it is (go-sql-driver reads it between the first ':' and the last '@' before the last '/'), a user without ':' and a database without '/', and query-escape every parameter value, or a parameter is added or changed (tls=false&...) (see secrets.env.template).",
+          "blocking": false,
+          "rule": "jdbc-source-pipeline/connection-variable"
         },
         {
           "code": "kc.setting_required",
