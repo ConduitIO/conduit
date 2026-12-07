@@ -5,6 +5,7 @@
 # renamed) and when a marker is missing here. The workflow also fails a PR that
 # removes a line from this file unless its body has `guardmut-removed: <reason>`.
 # Sorted; one name per line.
+classic-destination-integer-refusal-nacked
 classic-dlq-engine-fatal-code-degrades
 classic-processor-panic-nacks-and-stops
 classic-processor-unusable-result-degrades
@@ -19,6 +20,7 @@ connector-create-rollback-pipeline-ids
 connector-delete-force-does-not-skip-running-check
 connector-delete-hook-before-record-removal
 connector-destination-delete-hook-marks-instance
+connector-destination-integer-refusal-coded
 connector-forget-no-store-write-in-txn
 connector-instance-prepareset-lock
 connector-instance-snapshot-lock
@@ -89,6 +91,10 @@ dlq-engine-fatal-code-degrades
 engine-fatal-code-classified
 fetch-loop-stops-after-done
 funnel-ack-rejects-empty-position
+funnel-destination-integer-refusal-nacked
+funnel-destination-integer-refusal-nacked-ahead
+funnel-destination-integer-refusal-nacked-batch
+funnel-destination-integer-refusal-unacked-rollback
 funnel-dlq-closed-by-last-worker
 funnel-dlq-writes-serialised
 funnel-drain-ctx-aware-shared-lock
