@@ -39,7 +39,7 @@ was given records.
    from it.
 3. Restart the pipeline. It gets a fresh processor. If the DLQ did not take the records the same batch is read again.
 
-## The pipeline cycles in `Recovering` with `processor.batch_failed`
+## The pipeline cycles in `Recovering` with `processor.batch_failed`, then degrades with `processor.batch_replay_exhausted`
 
 ### Symptom
 
@@ -50,25 +50,27 @@ carry `processor.batch_failed` with the processor's own error as the cause:
 processor "my-pipeline:embed" failed to process a batch of 8 record(s): embedding service unavailable
 ```
 
+After three replays with no record acked the pipeline is `Degraded` with the fatal error `processor.batch_replay_exhausted`,
+which names the processor and the last error.
+
 ### Diagnosis
 
 `ProcessBatch` returned an error instead of a result: the processor says the batch failed as a whole, not that a record
 is bad. Conduit therefore does not nack any record of the batch, so none goes to the DLQ, and none is acked. On arch v2
-the batch is replayed under the pipeline's error recovery. On the classic engine a batch is one record, and the error
-is a nack of that record like any other processor error. The processor is not marked unusable, since the cause may be
+the batch is replayed under the pipeline's error recovery. On the classic engine a batch is one record, and the error is
+a nack of that record like any other processor error. The processor is not marked unusable, since the cause may be
 transient.
 
-The status error names the source and the position of the first record of the batch, and `conduit_pipeline_recoveries_total`
-counts the replays.
-
-A failure that does not clear (an embedding service that stays down, a processor bug that fails on every batch) keeps
-the pipeline in `Recovering` until it clears. See the cause in the message.
+The replay is always bounded: 3 replays by default, also with `pipelines.error-recovery.max-same-record-retries` off.
+Setting that key to 1 or more replaces the 3 (lower or higher); no value makes the replay unbounded. A replay in which
+any record was acked starts the count over. Nothing is acked or dropped when the bound is hit: the batch is read again
+when the pipeline is started. The status error names the source and the position of the first record of the batch, and
+`conduit_pipeline_recoveries_total` counts the replays.
 
 ### Remediation
 
-1. Fix what the cause names (the service, the credentials, the configuration).
-2. To stop a replay that cannot succeed, set `pipelines.error-recovery.max-same-record-retries` to 1 or more: past it
-   the pipeline degrades with `pipeline.record_recovery_exhausted` and nothing is acked or dropped. Runbook
+1. Fix what the cause names (the service, the credentials, the configuration), then start the pipeline.
+2. To allow a longer outage to ride out, raise `pipelines.error-recovery.max-same-record-retries`. Runbook
    [Pipeline cycling in Recovering](pipeline-recovering.md).
 3. No records are lost: what was not acked replays.
 
@@ -76,12 +78,9 @@ the pipeline in `Recovering` until it clears. See the cause in the message.
 
 - A per-record error (an error record at one index) is not a batch failure. It nacks that record only, and the others
   of the batch continue.
-- The SDK's schema-decode middleware reports a record it cannot decode as a whole-batch error from `ProcessBatch`, so
-  on a processor with the batch surface one undecodable record replays its whole batch instead of reaching the DLQ. Use
-  `sdk.schema.decode.payload.enabled: false` (and the key setting) on the processor if it does not need decoding, or
-  filter such records out with a condition. A fix in the SDK is tracked separately.
+- The SDK's schema-decode middleware answers a record it cannot decode with an error record in that record's own slot
+  (processor SDK v0.10.2 and later; Conduit requires it), so a poison record goes to the DLQ and the rest of the batch
+  proceeds.
 - Standalone (WASM) processors with the batch surface are batched inside the guest: Conduit sends the whole batch in one
   `Process` command. A whole-batch failure inside the guest reaches the host as the error of that command, and the
   engine handles it as it handles any `Process` failure of a standalone processor.
-- The `stateless` declaration in a processor's specification is read and carried by Conduit, and nothing acts on it
-  yet: every processor stage still runs serially.

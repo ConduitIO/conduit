@@ -261,7 +261,7 @@ it and fixes pipelines using the default DLQ being refused at start.
 - [x] **Secrets at rest**: `${VAR}` references are stored, not values, and resolved at provision
       time (#3180)
 - [x] Processor input isolation, which keeps DLQ records faithful (#3190). The batch API and the
-      `stateless` declaration are designed (#3178); wiring them is #3184 (v0.23)
+      `stateless` declaration are designed (#3178); wiring them is #3184, still open
 - [x] **Engine**: arch-v2 destination-write batching and read-ahead (#3201, #3210), the benchi
       regression gate (#3187), and the guarantees page and life-of-a-record guide (#3194)
 - [x] Per-connector record and error counters (#3185), docker-compose quickstart and `deploy/`
@@ -446,11 +446,8 @@ will not make v0.23 moves on to v0.24 in the same way. The release notes are col
       connector (#2959)
 - [ ] _Moved from v0.22._ `conduit generate`: processor-aware generation (#2937) and the
       intent-judge false positives (#2943)
-- [x] _Moved from v0.22._ Processor batch API and a `stateless` declaration for processors
-      (design #3178, wiring #3184), ahead of the gate measurement below. The engine calls
-      `ProcessBatch` and refuses a result of the wrong length with `processor.batch_contract_violation`; no
-      built-in implements it yet and no stage runs concurrently (the concurrency half of `stateless` needs its own
-      design)
+- [ ] _Moved from v0.22._ Processor batch API and a `stateless` declaration for processors
+      (design #3178, wiring #3184), ahead of the gate measurement below
 - [ ] _Moved from v0.22._ Go 1.26 toolchain across the connector fleet, and the archived Avro
       library removed from every connector
       ([design](docs/design-documents/20260823-avro-codec-archived-decoder-advisories.md))

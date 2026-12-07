@@ -41,17 +41,8 @@ type fakeBatchProcessor struct {
 	batch   func(context.Context, []opencdc.Record) ([]sdk.ProcessedRecord, error)
 	process func(context.Context, []opencdc.Record) []sdk.ProcessedRecord
 
-	spec    sdk.Specification
-	specErr error
-
 	batchCalls   atomic.Int32
 	processCalls atomic.Int32
-	specCalls    atomic.Int32
-}
-
-func (p *fakeBatchProcessor) Specification() (sdk.Specification, error) {
-	p.specCalls.Add(1)
-	return p.spec, p.specErr
 }
 
 func (p *fakeBatchProcessor) Configure(context.Context, config.Config) error { return nil }
@@ -394,30 +385,6 @@ func TestRunnableProcessor_ProcessBatch_ConditionRejectsWholeInput(t *testing.T)
 		underTest := newRunnableProcessor(proc, condition, batchInstance())
 		requireAllRejected(t, underTest.Process(ctx, recs), 5, panicguard.CodeProcessorBatchFailed)
 	})
-}
-
-func TestRunnableProcessor_Stateless(t *testing.T) {
-	tests := []struct {
-		name string
-		spec sdk.Specification
-		err  error
-		want bool
-	}{
-		{"declared", sdk.Specification{Stateless: true}, nil, true},
-		{"not declared", sdk.Specification{}, nil, false},
-		{"specification unreadable", sdk.Specification{Stateless: true}, cerrors.New("no spec"), false},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			is := is.New(t)
-			proc := &fakeBatchProcessor{spec: tc.spec, specErr: tc.err}
-			underTest := newRunnableProcessor(proc, nil, batchInstance())
-
-			is.Equal(underTest.Stateless(), tc.want)
-			is.Equal(underTest.Stateless(), tc.want)
-			is.Equal(proc.specCalls.Load(), int32(1)) // read once, then cached
-		})
-	}
 }
 
 // batchPlan is what a property test's processor answers for one record.

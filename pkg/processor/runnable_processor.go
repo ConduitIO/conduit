@@ -17,7 +17,6 @@ package processor
 import (
 	"context"
 	"fmt"
-	"sync"
 
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-processor-sdk"
@@ -41,11 +40,6 @@ type RunnableProcessor struct {
 	// variables a ${VAR} reference in the processor settings may expand. nil
 	// allows none.
 	envAllow *env.Allowlist
-
-	// stateless resolves and caches the processor's Specification.Stateless
-	// declaration (see Stateless).
-	statelessOnce sync.Once
-	stateless     bool
 }
 
 func newRunnableProcessor(
@@ -270,25 +264,6 @@ func rejectAll(n int, err error) []sdk.ProcessedRecord {
 		out[i] = sdk.ErrorRecord{Error: err}
 	}
 	return out
-}
-
-// Stateless reports whether the processor's specification declares that it
-// keeps no state between calls (sdk.Specification.Stateless). The declaration is
-// an assertion by the processor's author. In this release the engine reads and
-// carries it but does not act on it: every stage still runs serially, and what a
-// stateless stage may later do is the subject of a separate design (see
-// docs/design-documents/20261016-processor-batch-api.md). A processor that does
-// not declare it, or whose specification cannot be read, is stateful.
-func (p *RunnableProcessor) Stateless() bool {
-	p.statelessOnce.Do(func() {
-		spec, err := p.proc.Specification()
-		if err != nil {
-			// The safe reading: without a specification the processor is stateful.
-			return
-		}
-		p.stateless = spec.Stateless
-	})
-	return p.stateless
 }
 
 func (p *RunnableProcessor) Teardown(ctx context.Context) error {

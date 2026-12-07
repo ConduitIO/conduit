@@ -342,3 +342,45 @@ func TestRecoveryBound_V2_BatchFailureCountsAsNoProgress(t *testing.T) {
 	is.True(tracker.Exhausted(1) != nil) // the next no-progress recovery degrades, with nothing acked
 	is.Equal(len(src.ackedPositions()), 0)
 }
+
+// A deterministic whole-batch failure ends in a fatal, coded error after
+// recoverytrack.BatchReplayLimit replays, with the bound off, and nothing is
+// acked, delivered or sent to the DLQ at any point (invariants 1 and 3). Each
+// attempt is a fresh worker over the same batch, as a recovery restart is.
+func TestWorker_BatchFailure_FatalAfterBoundedReplays(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	logger := log.Test(t)
+	recs := randomRecords(3)
+	tracker := recoverytrack.New()
+
+	src := newFakeSource("src", nil)
+	dest := newFakeDestination("dest")
+	dlqDest := newFakeDestination("dlq")
+	proc := &batchTestProcessor{batch: func(context.Context, []opencdc.Record) ([]sdk.ProcessedRecord, error) {
+		return nil, cerrors.New("embedding service unavailable")
+	}}
+	attempt := func() error {
+		destNode := &TaskNode{Task: NewDestinationTask("dest", dest, logger, NoOpConnectorMetrics{})}
+		procNode := &TaskNode{Task: NewProcessorTask("proc1", runnable(t, proc), logger, NoOpProcessorMetrics{}), Next: []*TaskNode{destNode}}
+		srcNode := &TaskNode{Task: NewSourceTask("src", src, logger, NoOpConnectorMetrics{}), Next: []*TaskNode{procNode}}
+		w, err := NewWorker(srcNode, NewDLQ("dlq", dlqDest, logger, NoOpConnectorMetrics{}, 1, 0), logger, noop.Timer{})
+		is.NoErr(err)
+		w.Progress = tracker.Source("src-1")
+		runErr := w.doTask(ctx, procNode, NewBatch(recs), newRunAckNacker(w))
+		tracker.RecordRecovery(runErr)
+		return tracker.Exhausted(recoverytrack.Off)
+	}
+
+	for i := 1; i <= recoverytrack.BatchReplayLimit; i++ {
+		is.NoErr(attempt()) // replay i is allowed
+	}
+	err := attempt()
+	is.True(err != nil)
+	is.True(cerrors.IsFatalError(err))
+	is.True(hasCode(err, panicguard.CodeProcessorBatchReplayExhausted))
+	is.Equal(proc.calls.Load(), int32(recoverytrack.BatchReplayLimit+1))
+	is.Equal(len(src.ackedPositions()), 0) // nothing acked
+	is.Equal(len(dest.receivedPositions()), 0)
+	is.Equal(len(dlqDest.receivedPositions()), 0) // nothing dropped to the DLQ either
+}

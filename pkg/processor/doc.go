@@ -39,9 +39,6 @@
 //   - Answers are placed at the index of the record they answer, so a stage keeps
 //     its input order (invariant 4), also when a condition skips some records.
 //
-// [RunnableProcessor.Stateless] reads the processor's stateless declaration.
-// Nothing acts on it yet: every stage runs serially.
-//
 // Design: docs/design-documents/20261016-processor-batch-api.md. Runbook:
 // docs/operations/processor-batch-contract.md. Neighbours: pkg/processor/panicguard
 // (the codes), pkg/lifecycle/stream and pkg/lifecycle-poc/funnel (the callers).

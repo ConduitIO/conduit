@@ -132,6 +132,14 @@ var CodeProcessorBatchContract = conduiterr.Register("processor.batch_contract_v
 // like any other processor error. Unavailable: a retry may succeed.
 var CodeProcessorBatchFailed = conduiterr.Register("processor.batch_failed", codes.Unavailable)
 
+// CodeProcessorBatchReplayExhausted is the fatal error that ends a pipeline whose
+// batch processor failed as a whole ([CodeProcessorBatchFailed]) on every
+// attempt of a bounded number of replays. It names the processor and the last
+// error. Nothing was acked or dropped: the batch is read again when the pipeline
+// is started. See pkg/lifecycle/recoverytrack.BatchReplayLimit and
+// docs/operations/processor-batch-contract.md.
+var CodeProcessorBatchReplayExhausted = conduiterr.Register("processor.batch_replay_exhausted", codes.Aborted)
+
 // Unusable reports whether err says the processor that returned it must not be
 // called again: it panicked ([CodeProcessorPanic]), it was abandoned after a
 // timeout ([CodeProcessorTimeout]) or it broke the result contract of a call

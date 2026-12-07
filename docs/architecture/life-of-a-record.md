@@ -264,9 +264,10 @@ stays unacked (invariant 3). What the pipeline does next depends on the engine a
   processor is unusable like one that panicked (engine-fatal under the default DLQ). The same code rejects a result of
   any processor with more entries than records, which used to panic arch-v2 out of range. An error return from
   `ProcessBatch` is a failure of the whole batch, not of any record: on v2 the batch is neither acked nor nacked and is
-  replayed under the error recovery (`processor.batch_failed`); on classic it is a nack of the one record. An error
+  replayed under the error recovery (`processor.batch_failed`), at most 3 times with the retry bound off, then the
+  pipeline degrades with `processor.batch_replay_exhausted`; on classic it is a nack of the one record. An error
   record at one index nacks that record only. Processors without the batch surface keep `Process` and today's
-  behavior. A `stateless` declaration in the specification is read and carried; no stage runs concurrently yet. Runbook
+  behavior. Runbook
   [Processor batch contract](../operations/processor-batch-contract.md), design
   [`20261016-processor-batch-api`](../design-documents/20261016-processor-batch-api.md).
 - Any other `ErrorRecord` a DLQ does not take: on the **classic engine** the processor node returns a fatal error
