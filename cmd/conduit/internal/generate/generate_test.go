@@ -192,7 +192,7 @@ func TestGenerate_ExhaustedValidation_KeepsTheLastReport(t *testing.T) {
 	is := is.New(t)
 	p := &fakeProvider{replies: []string{invalidCandidate}}
 
-	res, err := Generate(context.Background(), Input{Prompt: "x", Provider: p, MaxAttempts: 2})
+	res, err := Generate(context.Background(), Input{Prompt: "generator to log", Provider: p, MaxAttempts: 2})
 
 	is.True(err != nil)
 	ce, ok := conduiterr.Get(err)
@@ -210,7 +210,7 @@ func TestGenerate_NeverParsed_IsParseFailed(t *testing.T) {
 	is := is.New(t)
 	p := &fakeProvider{replies: []string{"I'd be happy to help you build a pipeline!"}}
 
-	res, err := Generate(context.Background(), Input{Prompt: "x", Provider: p, MaxAttempts: 2})
+	res, err := Generate(context.Background(), Input{Prompt: "generator to log", Provider: p, MaxAttempts: 2})
 
 	is.True(err != nil)
 	ce, ok := conduiterr.Get(err)
@@ -227,7 +227,7 @@ func TestGenerate_ProviderError_DoesNotRetry(t *testing.T) {
 	boom := cerrors.New("dial tcp: connection refused")
 	p := &fakeProvider{replies: []string{validCandidate}, err: boom}
 
-	_, err := Generate(context.Background(), Input{Prompt: "x", Provider: p, MaxAttempts: 3})
+	_, err := Generate(context.Background(), Input{Prompt: "generator to log", Provider: p, MaxAttempts: 3})
 
 	is.True(cerrors.Is(err, boom))
 	is.Equal(len(p.requests), 1)
@@ -249,7 +249,7 @@ func TestGenerate_AttemptBudgetIsAlwaysBounded(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := &fakeProvider{replies: []string{invalidCandidate}}
-			_, err := Generate(context.Background(), Input{Prompt: "x", Provider: p, MaxAttempts: tc.max})
+			_, err := Generate(context.Background(), Input{Prompt: "generator to log", Provider: p, MaxAttempts: tc.max})
 			is.True(err != nil)
 			is.Equal(len(p.requests), tc.calls)
 		})
@@ -277,7 +277,7 @@ func TestGenerate_SuccessAlwaysCarriesAPassingReport(t *testing.T) {
 func TestGenerate_NoProvider_IsAnError(t *testing.T) {
 	is := is.New(t)
 
-	_, err := Generate(context.Background(), Input{Prompt: "x"})
+	_, err := Generate(context.Background(), Input{Prompt: "generator to log"})
 
 	is.True(err != nil)
 }

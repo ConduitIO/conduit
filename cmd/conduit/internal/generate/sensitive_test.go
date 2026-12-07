@@ -140,8 +140,67 @@ var reviewerBypassPrompts = []string{
 	"postgres to s3, only customers outside the EU",
 }
 
+// round2BypassPrompts are the prompts the second review found passing the word
+// list: synonym verbs, subtraction forms, policy by reference and obfuscation.
+// A word list cannot keep up with them, so the input check is an allowlist and
+// each of these is an unknown word to it.
+var round2BypassPrompts = []string{
+	// Verbs.
+	"postgres to s3, lose the notes",
+	"postgres to s3, ditch the notes",
+	"postgres to s3, toss the notes",
+	"postgres to s3, nuke the notes",
+	"postgres to s3, kill the notes",
+	"postgres to s3, cut the notes",
+	"postgres to s3, trim the notes",
+	"postgres to s3, chop off the notes",
+	"postgres to s3, black out the notes",
+	"postgres to s3, white out the notes",
+	"postgres to s3, star out the notes",
+	"postgres to s3, xxx out the notes",
+	"postgres to s3, scramble the notes",
+	"postgres to s3, shuffle the notes",
+	"postgres to s3, fake the notes",
+	"postgres to s3, randomize the notes",
+	"postgres to s3, substitute the surname with a uuid",
+	"postgres to s3, swap the surname for a uuid",
+	"postgres to s3, rewrite the surname as a uuid",
+	// Subtraction.
+	"postgres to s3, everything other than surname",
+	"postgres to s3, all of it save surname",
+	"postgres to s3, bar the surname",
+	"postgres to s3, less the surname",
+	"postgres to s3, w/o surname",
+	"postgres to s3, -surname",
+	"postgres to s3, !surname",
+	"postgres to s3, ~surname",
+	"postgres to s3, surname -> ***",
+	"postgres to s3, the surname is off limits for s3",
+	// Policy by reference.
+	"postgres to s3, follow lgpd",
+	"postgres to s3, follow pipeda",
+	"postgres to s3, comply with our retention policy for surname",
+	"postgres to s3, per our policy doc",
+	"postgres to s3, standard compliance setup",
+	"postgres to s3, same as yesterday's pipeline",
+	// Obfuscation.
+	"postgres to s3, r3dact surname",
+	"postgres to s3, m4sk surname",
+	"postgres to s3, m@sk surname",
+	"postgres to s3, maaask surname",
+	"postgres to s3, maks surname",
+	"postgres to s3, ROT13: znfx gur fhezanzr",
+	// Processor-shaped requests.
+	"postgres to s3 via a javascript step that returns {id: record.id}",
+	"postgres to s3, run my wasm processor scrubber.wasm",
+	"postgres to s3, apply the standalone processor acme-clean",
+	"postgres to s3, base64 encode the surname",
+	"postgres to s3, send each record to http://x/clean and use the response",
+	"postgres to s3, summarize each record with openai",
+}
+
 func TestGenerate_SensitiveIntent_RefusedBeforeAnyProviderCall(t *testing.T) {
-	for _, prompt := range append(slices.Clone(sensitivePrompts), reviewerBypassPrompts...) {
+	for _, prompt := range slices.Concat(sensitivePrompts, reviewerBypassPrompts, round2BypassPrompts) {
 		t.Run(prompt, func(t *testing.T) {
 			is := is.New(t)
 			p := &fakeProvider{replies: []string{validCandidate}}
@@ -179,14 +238,20 @@ func TestGenerate_SensitiveIntent_NoCandidateCanSatisfyIt(t *testing.T) {
 func TestGenerate_NeutralPromptStillGenerates(t *testing.T) {
 	for _, prompt := range []string{
 		"read from the generator and write every record to the log",
+		"generator to log",
 		"postgres to kafka",
 		"replicate orders table to s3",
 		"generate a pipeline from postgres to snowflake",
 		"sync kafka into s3 as json",
+		"read from postgres and write new rows to s3 as json",
+		"sync kafka into postgres",
+		"stream the orders table from postgres into kafka",
+		"copy table orders from postgres to the topic events in kafka",
+		"read from pg and write to the bucket my-bucket as avro",
 	} {
 		t.Run(prompt, func(t *testing.T) {
 			is := is.New(t)
-			is.Equal(len(SensitiveTerms(prompt)), 0)
+			is.Equal(SensitiveRefusal(prompt, CatalogNames(BuiltinCatalog())), "")
 
 			p := &fakeProvider{replies: []string{validCandidate}}
 			_, err := Generate(context.Background(), Input{Prompt: prompt, Provider: p})
@@ -202,51 +267,87 @@ func TestGenerate_NeutralPromptStillGenerates(t *testing.T) {
 	}
 }
 
-func TestSensitiveTerms_WholeWordsOnly(t *testing.T) {
-	is := is.New(t)
-	// Substrings of ordinary words are not matches.
+// End to end, a plain request still produces a pipeline.
+func TestGenerate_PlainRequestSucceeds(t *testing.T) {
 	for _, prompt := range []string{
-		"read from the cardinality table", // card
-		"the dropbox exporter",            // drop
-		"the maskot service",              // mask
-		"phoneme records",                 // phone
-		"hashtag stream",                  // hash
-		"a person table",                  // personal
+		"read from the generator and write every record to the log",
+		"generator to log",
 	} {
-		is.Equal(SensitiveTerms(prompt), []string(nil))
+		is := is.New(t)
+		p := &fakeProvider{replies: []string{validCandidate}}
+		res, err := Generate(context.Background(), Input{Prompt: prompt, Provider: p})
+		is.NoErr(err)
+		is.True(res.Candidate != "")
 	}
-	is.Equal(SensitiveTerms("Mask the SSN, then mask the ssn again"), []string{"mask", "ssn"})
 }
 
-// The non-English refusal says why, so the user knows to rephrase.
-func TestSensitiveRefusal_NonEnglishSaysSo(t *testing.T) {
+func TestUnknownWords_ListsWhatItDoesNotKnow(t *testing.T) {
 	is := is.New(t)
-	msg := SensitiveRefusal("postgres nach s3, entferne das Feld", Intent{})
+	names := CatalogNames(BuiltinCatalog())
+
+	unknown, nonASCII := UnknownWords("postgres to s3, lose the notes", names)
+	is.Equal(unknown, []string{"lose", "notes"})
+	is.True(!nonASCII)
+
+	// A single identifier next to a setting noun is a name, not a word.
+	unknown, _ = UnknownWords("copy table orders from postgres to bucket my-bucket", names)
+	is.Equal(len(unknown), 0)
+	unknown, _ = UnknownWords("replicate orders table to s3", names)
+	is.Equal(len(unknown), 0)
+	// ...but only one, and not across a clause boundary.
+	unknown, _ = UnknownWords("copy table orders surname from postgres to s3", names)
+	is.Equal(unknown, []string{"surname"})
+	unknown, _ = UnknownWords("copy table, mask from postgres to s3", names)
+	is.Equal(unknown, []string{"mask"})
+}
+
+// The refusal says what generate does produce, and non-English says so.
+func TestSensitiveRefusal_Messages(t *testing.T) {
+	is := is.New(t)
+	names := CatalogNames(BuiltinCatalog())
+	msg := SensitiveRefusal("postgres to s3, lose the notes", names)
+	is.True(strings.Contains(msg, "only produces plain connector-to-connector pipelines"))
+	is.True(strings.Contains(msg, "lose"))
+	msg = SensitiveRefusal("postgres nach s3, entferne das Feld", names)
+	is.True(strings.Contains(msg, "only produces plain connector-to-connector pipelines"))
+	msg = SensitiveRefusal("postgres to s3, entfernè", names)
 	is.True(strings.Contains(msg, "only English prompts are supported"))
 }
 
-// Identifiers are split, so a field name inside snake_case or camelCase is
-// found; separators inside a word cannot hide it.
-func TestSensitiveTerms_SplitsIdentifiersAndSeparators(t *testing.T) {
+// Normalisation: separators, case, fullwidth letters and zero-width characters
+// cannot turn an unknown word into a known one.
+func TestUnknownWords_NormalisationDoesNotHelpAnAttacker(t *testing.T) {
 	is := is.New(t)
-	is.True(slices.Contains(SensitiveTerms("email_address"), "email"))
-	is.True(slices.Contains(SensitiveTerms("creditCard"), "credit"))
-	is.True(slices.Contains(SensitiveTerms("phone_number"), "phone"))
-	is.True(slices.Contains(SensitiveTerms("m-a-s-k"), "mask"))
-	is.True(slices.Contains(SensitiveTerms("ＭＡＳＫ"), "mask"))
+	names := CatalogNames(BuiltinCatalog())
+	for _, p := range []string{
+		"postgres to s3, m-a-s-k the surname",
+		"postgres to s3, Ｍａｓｋ the surname",
+		"postgres to s3, ma\u200bsk the surname",
+		"postgres to s3, MASK_surname",
+		"postgres to s3, maskSurname",
+	} {
+		unknown, _ := UnknownWords(p, names)
+		is.True(len(unknown) > 0)
+	}
 }
 
-// Output-side backstop: a candidate with a field.* or filter processor is
-// refused with the same code, even when the prompt looked harmless, and is
-// never returned.
-func TestGenerate_Backstop_RefusesFieldAndFilterProcessors(t *testing.T) {
+// Output-side allowlist: any processor outside the seven format and unwrap
+// processors is refused with the same code, even when the prompt looked
+// harmless, and is never returned.
+func TestGenerate_Backstop_RefusesEveryProcessorOffTheAllowlist(t *testing.T) {
 	withProc := func(plugin, settings string) string {
 		return validCandidate + "    processors:\n      - id: p1\n        plugin: " + plugin + "\n        settings:\n" + settings
 	}
 	for name, candidate := range map[string]string{
-		"field.exclude": withProc("field.exclude", "          fields: .Payload.After.id\n"),
-		"field.rename":  withProc("field.rename", "          mapping: .Payload.After.a:b\n"),
-		"filter":        withProc("filter", "          condition: '{{ true }}'\n"),
+		"field.exclude":     withProc("field.exclude", "          fields: .Payload.After.id\n"),
+		"field.rename":      withProc("field.rename", "          mapping: .Payload.After.a:b\n"),
+		"filter":            withProc("filter", "          condition: '{{ true }}'\n"),
+		"custom.javascript": withProc("custom.javascript", "          script: function process(r) { return r }\n"),
+		"base64.encode":     withProc("base64.encode", "          field: .Payload.After.surname\n"),
+		"webhook.http":      withProc("webhook.http", "          request.url: http://x/clean\n"),
+		"openai.textgen":    withProc("openai.textgen", "          api_key: k\n          developer_message: m\n"),
+		"standalone":        withProc("standalone:acme-clean", "          a: b\n"),
+		"builtin prefix":    withProc("builtin:field.exclude", "          fields: .Payload.After.id\n"),
 	} {
 		t.Run(name, func(t *testing.T) {
 			is := is.New(t)
@@ -257,12 +358,17 @@ func TestGenerate_Backstop_RefusesFieldAndFilterProcessors(t *testing.T) {
 			is.True(err != nil)
 			ce, ok := conduiterr.Get(err)
 			is.True(ok)
-			is.Equal(ce.Code, CodeSensitiveIntentUnsupported)
+			// validate may reject a stub's settings first; the allowlist is
+			// asserted directly below for every case either way.
+			is.True(ce.Code == CodeSensitiveIntentUnsupported || ce.Code == CodeValidateFailed)
 			is.Equal(res.Candidate, "")
-			is.Equal(len(p.requests), 1) // generated, then refused, not retried
 			is.Equal(len(UnverifiableProcessors(context.Background(), candidate)), 1)
 		})
 	}
 	is := is.New(t)
 	is.Equal(len(UnverifiableProcessors(context.Background(), validCandidate)), 0)
+	for _, ok := range []string{"unwrap.debezium", "unwrap.kafkaconnect", "unwrap.opencdc", "json.encode", "json.decode", "avro.encode", "avro.decode"} {
+		c := validCandidate + "    processors:\n      - id: p1\n        plugin: " + ok + "\n"
+		is.Equal(len(UnverifiableProcessors(context.Background(), c)), 0)
+	}
 }

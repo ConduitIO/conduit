@@ -114,17 +114,18 @@ func (c *Command) Docs() ecdysis.Docs {
 It reliably picks the right connectors but often leaves out requested processor steps,
 so review the generated file before deploying it.
 
-It refuses, with 'generate.sensitive_intent_unsupported' (exit 2), any request that asks to
-remove, mask, redact, hash, drop, filter, rename, set or otherwise shape or protect data, names a
-sensitive field (ssn, email, password, card, address, iban, token, pii and similar, also inside
-identifiers such as email_address), says what to leave out or keep (not, without, except, only,
-keep, select), refers to a field or column, or is not in English. A request that gets past those
-checks is still refused if the generated pipeline contains a field.* or filter processor. generate
-cannot yet verify which field a processor changes or what a filter lets through, and a pipeline that
-quietly keeps data you asked to remove would be an exposure. The checks prefer false positives
-("drop duplicates", "only orders over 100" and "the address of the broker" are all refused) and
-there is no flag to bypass them. Generate the pipeline without that step, add a field.exclude
-processor on .Payload.After.<field> and .Payload.Before.<field> by hand, and run
+Until requests to remove, mask or filter data can be verified (#3589), generate only produces plain
+connector-to-connector pipelines, optionally with json or avro encode and decode and Debezium, Kafka
+Connect or OpenCDC unwrap steps. It cannot check which field a processor changes or what a filter
+lets through, and a pipeline that quietly keeps data you asked to remove would be an exposure. So it
+refuses, with 'generate.sensitive_intent_unsupported' (exit 2), any request that contains a word it
+does not know: it reads English only, and accepts connector names, a short routing and format
+vocabulary (read, write, from, to, stream, replicate, table, topic, bucket, json, avro, ...) and one
+name after a word like table, topic or bucket. A generated pipeline that contains any other processor
+is refused too, and is not written. The checks prefer false positives ("drop duplicates", "only
+orders over 100" and any request for a summary or a webhook are refused) and there is no flag to
+bypass them. Generate the plain pipeline, add the processor you need by hand (for example a
+field.exclude on .Payload.After.<field> and .Payload.Before.<field>), and run
 'conduit pipelines validate'. See docs/operations/generate-sensitive-intent.md.
 
 Every generated configuration is checked with the same offline validate engine
@@ -144,7 +145,7 @@ choose one, in order of precedence, with:
   generate.provider: <name>             in conduit.yaml (see --config.path)
 Valid names: anthropic, openai, ollama.`,
 		Example: `conduit generate "read from postgres and write new rows to s3 as json"
-conduit generate "stream orders from postgres into kafka, only orders over 100" --out orders.yaml
+conduit generate "stream the orders table from postgres into kafka" --out orders.yaml
 conduit generate "sync kafka into postgres" --provider anthropic --json`,
 	}
 }

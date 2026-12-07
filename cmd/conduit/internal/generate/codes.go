@@ -78,20 +78,22 @@ var (
 	// specific.
 	CodeDestinationExists = conduiterr.Register("generate.destination_exists", codes.AlreadyExists)
 
-	// CodeSensitiveIntentUnsupported: the request asks to remove, mask,
-	// redact, filter or otherwise shape or protect data, names a sensitive
-	// field, says what to leave out or keep, refers to a field, or is not in
-	// English, and generate cannot verify that the pipeline it produced
-	// protects the right field. Raised before any provider call; also raised
-	// after generation, without a retry, when the candidate contains a field.*
-	// or filter processor. FailedPrecondition (exit 2): the request is
-	// understood and refused, and the suggestion says how to get the
-	// protection by hand.
+	// CodeSensitiveIntentUnsupported: generate currently only produces plain
+	// connector-to-connector pipelines, because it cannot verify a request to
+	// remove, mask, filter or otherwise shape data. Raised before any provider
+	// call when the prompt contains a word outside the allowlist (stopwords,
+	// built-in connector names, a closed routing and format vocabulary, one
+	// name next to a setting noun) or is not English; also raised after
+	// generation, without a retry, when the candidate contains any processor
+	// other than the unwrap, json and avro ones. FailedPrecondition (exit 2):
+	// the request is understood and refused, and the suggestion says how to
+	// add the step by hand.
 	//
 	// It fails closed by design: a pipeline that still carries the field the
-	// user asked to remove would be a data exposure that exits 0. The input
-	// check is a keyword match over a normalised prompt and over-refuses (for
-	// example "drop duplicates"); there is no opt-in flag. It is replaced when
-	// verification becomes structural.
+	// user asked to remove would be a data exposure that exits 0, and a word
+	// list over natural language cannot find every way of asking. Both checks
+	// are allowlists and over-refuse (for example "drop duplicates"); there is
+	// no opt-in flag. They are replaced when verification becomes structural
+	// (#3589).
 	CodeSensitiveIntentUnsupported = conduiterr.Register("generate.sensitive_intent_unsupported", codes.FailedPrecondition)
 )

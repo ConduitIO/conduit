@@ -283,9 +283,10 @@ func TestGenerate_PostHocAmbiguity(t *testing.T) {
 	t.Run("untraceable connectors are a mismatch", func(t *testing.T) {
 		p := &fakeProvider{replies: []string{validCandidate}}
 		_, err := Generate(context.Background(), Input{
-			Prompt:      "keep my search index fresh",
-			Provider:    p,
-			MaxAttempts: 1,
+			Prompt:         "keep my search index fresh",
+			Provider:       p,
+			MaxAttempts:    1,
+			skipInputCheck: true, // tests the post-hoc check on a terse request
 		})
 		is.True(err != nil)
 	})
@@ -293,8 +294,9 @@ func TestGenerate_PostHocAmbiguity(t *testing.T) {
 	t.Run("a connector named without a direction still traces", func(t *testing.T) {
 		p := &fakeProvider{replies: []string{validCandidate}}
 		_, err := Generate(context.Background(), Input{
-			Prompt:   "something involving the generator and the log",
-			Provider: p,
+			Prompt:         "something involving the generator and the log",
+			Provider:       p,
+			skipInputCheck: true, // tests the post-hoc check on a terse request
 		})
 		is.NoErr(err)
 	})

@@ -1,52 +1,55 @@
-# generate refuses requests to remove, mask or shape data
+# generate only produces plain pipelines
 
 `conduit generate` is a Preview command. Its check that a generated pipeline does what was asked looks at
 connector roles and processor kinds. It does not check which field a processor removes or what a filter lets
 through, so "remove the ssn field" used to pass with no processor, or with a `field.exclude` on a different
-field, and the command exited 0.
+field, and the command exited 0. A list of forbidden words does not fix that: there are always more ways to ask
+(synonyms, "per our policy doc", leetspeak, another language).
 
-It now refuses, in two places, and prefers false positives. Many harmless requests are refused too.
+Until structural verification lands (#3589), `generate` therefore only produces plain connector-to-connector
+pipelines. It refuses everything else, prefers false positives, and has no flag to turn the refusal off.
 
 ## Symptom
 
 `conduit generate` exits 2 with `generate.sensitive_intent_unsupported`. With `--json`, the error envelope carries
-that code, a message that says what matched, and the suggestion below. No file is written.
+that code, a message, and a suggestion. No file is written. The message either lists the words generate did not
+know, or names a processor in the generated pipeline.
 
 ## Diagnosis
 
 Check 1, before any provider call (no provider is called). The prompt is normalised: NFKC, lower case,
-identifiers split on `_`, `-`, `.`, digits and camelCase, separators inside a word ignored (`m-a-s-k` reads as
-`mask`). It is refused when it:
+identifiers split on `_`, `-`, `.`, digits and camelCase. It is refused unless every word is one of:
 
-- is not in English: it contains a non-ASCII letter, or common German, Spanish or French words;
-- contains a protective or shaping verb: mask, redact, remove, drop, exclude, strip, delete, omit, hash, encrypt,
-  anonymise, pseudonymise, obfuscate, scrub, tokenise, identify (de-identify), hide, censor, sanitise, blank, null,
-  zero, wipe, erase, purge, truncate, suppress, skip, ignore, discard, clear, unset, overwrite, replace, protect,
-  rid, leave, filter, rename, set, convert, take;
-- says what to leave out or keep: not, no, never, don't, without, except, but, minus, sans, only, just, keep,
-  select, project, must, should, stay, avoid, prevent, leak;
-- refers to a field: field, column, attribute, property, payload, key;
-- contains a sensitive noun, also inside an identifier (`email_address`, `credit_card`, `phone_number`, `user_mail`,
-  `mailAddr`, `api_key`): ssn, social security, email, mail, password, phone, card, credit, cc, cvv, dob, birth,
-  address, ip, pii, personal, private, sensitive, confidential, secret, salary, income, balance, passport, tax,
-  tin, iban, national, token, api, patient, diagnosis, medical, health, gdpr, hipaa, pci;
-- or implies a mask, filter, rename, set or convert step to the intent reader.
+- a stopword (a, the, and, of, for, with, ...). Negations and subtraction words (not, no, without, except, but,
+  only, other, keep) are not stopwords;
+- a built-in connector name or alias (postgres, pg, kafka, s3, file, log, generator, ...);
+- a word from the routing and format vocabulary: read, write, from, to, into, stream, replicate, sync, copy, move,
+  send, load, pipeline, connector, source, destination, record, row, event, change, cdc, snapshot, table, topic,
+  collection, bucket, index, path, file, database, schema, prefix, json, avro, debezium, encode, decode, unwrap,
+  and the names of common data systems (snowflake, mysql, redis, ...);
+- one name placed next to a setting noun: `table orders`, `topic events`, `bucket my-bucket`, `database shop`,
+  `schema public`, or `orders table` after a verb such as replicate.
 
-Check 2, after generation. If the generated pipeline contains any `field.*` or `filter` processor, at pipeline or
-connector level, it is refused and not written, whatever the prompt said. generate cannot verify the field a
-processor targets or the condition of a filter.
+Anything else is an unknown word: unknown verbs ("lose", "scramble"), field names, policy references ("per our
+policy doc"), obfuscation ("m4sk"), and every language other than English. The message lists up to eight of
+them.
 
-"Drop duplicates", "only orders over 100" and "the address of the broker" are refused. A refusal costs you one
+Check 2, after generation. If the generated pipeline contains any processor other than `unwrap.debezium`,
+`unwrap.kafkaconnect`, `unwrap.opencdc`, `json.encode`, `json.decode`, `avro.encode` and `avro.decode`, it is
+refused and not written. That covers every `field.*`, `filter`, `base64.*`, `webhook.http`, `openai.*`, JavaScript
+and standalone (WASM) processor.
+
+"Drop duplicates", "only orders over 100" and "summarize each record" are refused. A refusal costs you one
 hand-written processor. A false pass would put a field you asked to protect into the destination.
 
 ## Remediation
 
-1. Rephrase the request in English without the protective step, the negation or the field name, for example
-   "read from postgres and write to s3", and generate the pipeline.
-2. Add the protection or the filter by hand. To remove a field, add a `field.exclude` processor for both
+1. Rephrase the request as a plain pipeline in English, for example "read from postgres and write the orders
+   table to s3 as json", and generate it.
+2. Add the processor you need by hand. To remove a field, add a `field.exclude` processor for both
    `.Payload.After.<field>` and `.Payload.Before.<field>` (the before image is what update and delete records
-   carry).
+   carry). To filter rows, add a `filter` processor.
 3. Run `conduit pipelines validate <file>`, then inspect a few records from a test run before deploying.
 
-There is no flag or setting that turns the refusals off. They are removed when generate can verify, from the
-generated pipeline, that the field a request names is the field a processor removes.
+The refusals are removed when generate can verify, from the generated pipeline, that the field a request names is
+the field a processor removes.
