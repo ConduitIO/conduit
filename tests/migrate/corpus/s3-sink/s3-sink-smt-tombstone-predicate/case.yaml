@@ -1,0 +1,25 @@
+schemaVersion: 1
+id: s3-sink-smt-tombstone-predicate
+family: s3-sink
+description: >-
+  A Filter that drops tombstones on an S3 sink. RecordIsTombstone is refused: the Kafka source writes a null Kafka value and an empty one alike, so a tombstone cannot be told from an empty record, and the Filter is refused with it.
+provenance:
+  source: synthetic
+  ref: written for the SMT translators B4a (design 20261110-kafka-connect-smt-pack.md, drift check A-5)
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {kafka-connect-s3: "12.1.5", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  entries:
+    - {key: transforms, status: unsupported, blocking: true, code: kc.smt_unsupported}
+    - {key: transforms.dropTombstones.type, status: unsupported, blocking: true, code: kc.smt_unsupported}
+    - {key: predicates.isTombstone.type, status: unsupported, blocking: true, code: kc.target_capability_missing}
+covers:
+  - class: io.confluent.connect.s3.S3SinkConnector
+    keys: [s3.bucket.name, s3.region, flush.size]
+emits:
+  - {plugin: builtin:kafka, role: source}
+  - {plugin: builtin:s3, role: destination}
+run: {tier: offline}

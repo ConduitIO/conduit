@@ -1,0 +1,25 @@
+schemaVersion: 1
+id: s3-sink-smt-reshape-refused
+family: s3-sink
+description: >-
+  ExtractNewRecordState and a ReplaceField exclude on an S3 sink reading bytes. Kafka Connect fails both on bytes (the value is neither a struct nor a map), and the Kafka source writes raw bytes, so neither is translated and the chain is refused.
+provenance:
+  source: synthetic
+  ref: written for the SMT translators B4b (design 20261110-kafka-connect-smt-pack.md, drift check A-6)
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {kafka-connect-s3: "12.1.5", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  entries:
+    - {key: transforms, status: unsupported, blocking: true, code: kc.smt_unsupported}
+    - {key: transforms.unwrap.type, status: unsupported, blocking: true, code: kc.smt_unsupported}
+    - {key: transforms.drop.type, status: unsupported, blocking: true, code: kc.smt_unsupported}
+covers:
+  - class: io.confluent.connect.s3.S3SinkConnector
+    keys: [s3.bucket.name, s3.region, flush.size]
+emits:
+  - {plugin: builtin:kafka, role: source}
+  - {plugin: builtin:s3, role: destination}
+run: {tier: offline}

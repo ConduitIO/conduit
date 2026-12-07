@@ -34,6 +34,12 @@ import (
 	"go.uber.org/mock/gomock"
 )
 
+// nodeStopTimeout bounds how long a test waits for a DLQHandlerNode to stop
+// after its last dependent called Done. A stop is expected, so the bound only
+// has to outlast a scheduler stall: a 10ms bound failed on loaded machines
+// (#3496). Waits that expect the node to keep running stay short.
+const nodeStopTimeout = 10 * time.Second
+
 func TestDLQHandlerNode_AddDone(t *testing.T) {
 	is := is.New(t)
 	ctx := context.Background()
@@ -73,7 +79,7 @@ func TestDLQHandlerNode_AddDone(t *testing.T) {
 	dlqHandler.EXPECT().Close(gomock.Any()).Return(nil)
 	n.Done()
 
-	err = (*csync.WaitGroup)(&wg).WaitTimeout(context.Background(), 10*time.Millisecond)
+	err = (*csync.WaitGroup)(&wg).WaitTimeout(context.Background(), nodeStopTimeout)
 	is.NoErr(err) // expected the node to stop
 }
 
@@ -163,7 +169,7 @@ func TestDLQHandlerNode_Ack(t *testing.T) {
 	n.Ack(&Message{Ctx: ctx})
 
 	n.Done()
-	err := (*csync.WaitGroup)(&wg).WaitTimeout(context.Background(), 10*time.Millisecond)
+	err := (*csync.WaitGroup)(&wg).WaitTimeout(context.Background(), nodeStopTimeout)
 	is.NoErr(err) // expected the node to stop
 }
 
@@ -205,7 +211,7 @@ func TestDLQHandlerNode_Nack_ThresholdExceeded(t *testing.T) {
 
 	// only after dependents are done the node should stop
 	n.Done()
-	err = (*csync.WaitGroup)(&wg).WaitTimeout(context.Background(), 10*time.Millisecond)
+	err = (*csync.WaitGroup)(&wg).WaitTimeout(context.Background(), nodeStopTimeout)
 	is.NoErr(err) // expected the node to stop
 }
 
@@ -267,7 +273,7 @@ func TestDLQHandlerNode_Nack_ForwardToDLQ_Success(t *testing.T) {
 
 	// only after dependents are done the node should stop
 	n.Done()
-	err := (*csync.WaitGroup)(&wg).WaitTimeout(context.Background(), 10*time.Millisecond)
+	err := (*csync.WaitGroup)(&wg).WaitTimeout(context.Background(), nodeStopTimeout)
 	is.NoErr(err) // expected the node to stop
 }
 
@@ -312,7 +318,7 @@ func TestDLQHandlerNode_Nack_ForwardToDLQ_Fail(t *testing.T) {
 
 	// only after dependents are done the node should stop
 	n.Done()
-	err = (*csync.WaitGroup)(&wg).WaitTimeout(context.Background(), 10*time.Millisecond)
+	err = (*csync.WaitGroup)(&wg).WaitTimeout(context.Background(), nodeStopTimeout)
 	is.NoErr(err) // expected the node to stop
 }
 

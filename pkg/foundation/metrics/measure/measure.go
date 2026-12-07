@@ -40,9 +40,19 @@ const (
 	// labelTrigger is what took a batching destination's buffer for writing
 	// (see FunnelDestinationFlushesCounter). It has a fixed set of values.
 	labelTrigger = "trigger"
+	// labelReason is why a source's Ack waited: "count" or "bytes" (see
+	// SourceAckWaitTimer). It has a fixed set of values.
+	labelReason = "reason"
 	// labelCause is why a pipeline run ended and was recovered. It has a
 	// fixed set of values (pipeline.RecoveryCause*).
 	labelCause = "cause"
+	// labelStore is the state store type behind the persister: badger,
+	// sqlite, postgres, inmemory or other. It has a fixed set of values.
+	labelStore = "store"
+	// labelOp is the orchestrator write a metric is about, for example
+	// "connectors.Delete". It has a fixed set of values (the nine config
+	// writes of pkg/orchestrator).
+	labelOp = "op"
 )
 
 // Any changes in metrics defined below should also be reflected in the metrics documentation.
@@ -125,13 +135,63 @@ var (
 	SourcePositionBytesMax = metrics.NewLabeledGauge("conduit_source_position_bytes_max",
 		"Largest source position in bytes seen by a source's Ack, by component ID.",
 		[]string{labelComponentID})
+	// SourceAckBacklogBytesGauge is the position bytes a source has admitted
+	// in Ack that its plugin has not yet received. At
+	// SourceAckBacklogBytesCapGauge the byte bound, not the position count,
+	// limits the pipeline (#3446 amendment: a byte bound).
+	SourceAckBacklogBytesGauge = metrics.NewLabeledGauge("conduit_source_ack_backlog_bytes",
+		"Position bytes admitted by a source's Ack that its plugin has not yet received, by component ID.",
+		[]string{labelComponentID})
+	// SourceAckBacklogBytesCapGauge is the byte bound admission uses, set once
+	// when the source opens, from the same accessor admitAck reads.
+	SourceAckBacklogBytesCapGauge = metrics.NewLabeledGauge("conduit_source_ack_backlog_bytes_cap",
+		"Byte bound the source's Ack admits against, by component ID.",
+		[]string{labelComponentID})
+	// SourceAckFlushOnWaitGauge is 1 when an Ack that waits on the byte bound
+	// asks the persister to flush, else 0. Set once when the source opens.
+	SourceAckFlushOnWaitGauge = metrics.NewLabeledGauge("conduit_source_ack_flush_on_wait",
+		"1 if a source's Ack that waits on the byte bound asks the persister to flush, else 0, by component ID.",
+		[]string{labelComponentID})
+	// SourceAckAccountingErrorsCounter counts every clamp or heal of the ack
+	// backlog counters. Any non-zero value is an engine bug.
+	SourceAckAccountingErrorsCounter = metrics.NewLabeledCounter("conduit_source_ack_accounting_errors_total",
+		"Number of times a source's ack backlog counters were clamped or healed after drifting, by component ID.",
+		[]string{labelComponentID})
 	// SourceAckWaitTimer is the time a source's Ack spent waiting for the ack
-	// backlog to drain (#3446). A non-zero rate means the pipeline runs at
-	// the plugin's ack rate.
+	// backlog to drain (#3446), by the bound that held it: "count" or
+	// "bytes". If both fail the reason is "bytes". A non-zero rate means the
+	// pipeline runs at the plugin's ack rate.
 	SourceAckWaitTimer = metrics.NewLabeledTimer("conduit_source_ack_wait_seconds",
-		"Time a source's Ack waited for the ack backlog to drain, by component ID.",
-		[]string{labelComponentID},
+		"Time a source's Ack waited for the ack backlog to drain, by component ID and reason (count or bytes).",
+		[]string{labelComponentID, labelReason},
 		prometheus.HistogramOpts{Buckets: []float64{.001, .01, .1, .5, 1, 2.5, 5, 10, 30}},
+	)
+	// PersisterCommitTimer is how long the connector persister's store
+	// transaction commit took (#3488), by state store type. A durable commit
+	// is an fsync (#3470), and the upstream ack waits for it, so the p99 here
+	// is a floor on ack latency. The upper buckets reach past the 1 s alert
+	// threshold.
+	PersisterCommitTimer = metrics.NewLabeledTimer("conduit_persister_commit_seconds",
+		"Time the connector persister's state store commit took, by store type.",
+		[]string{labelStore},
+		prometheus.HistogramOpts{Buckets: []float64{.0005, .001, .0025, .005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10}},
+	)
+
+	// OrchestratorWriteLockWaitTimer is how long an orchestrator config write
+	// waited for the write lock of its pipeline (#2992), by write. Almost every
+	// observation is zero: a wait means two writes to one pipeline overlapped.
+	OrchestratorWriteLockWaitTimer = metrics.NewLabeledTimer("conduit_orchestrator_write_lock_wait_seconds",
+		"Time an orchestrator config write waited for its pipeline's write lock, by write (for example connectors.Delete).",
+		[]string{labelOp},
+		prometheus.HistogramOpts{Buckets: []float64{.001, .01, .1, .5, 1, 2.5, 5}},
+	)
+	// OrchestratorWriteLockRefusalsCounter counts config writes refused with
+	// orchestrator.pipeline_config_busy because the pipeline's write lock stayed
+	// held for the whole bound (#2992). A rising count means a write is stuck
+	// holding the lock, for example a connector delete hook that hangs.
+	OrchestratorWriteLockRefusalsCounter = metrics.NewLabeledCounter("conduit_orchestrator_write_lock_refusals_total",
+		"Number of orchestrator config writes refused because the pipeline's write lock stayed held, by write.",
+		[]string{labelOp},
 	)
 	ConnectorsGauge = metrics.NewLabeledGauge("conduit_connectors",
 		"Number of connectors by type.",

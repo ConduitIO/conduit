@@ -443,7 +443,7 @@ Author: Meroxa, Inc.
 
 (none)
 
-### kafka (v0.18.0)
+### kafka (v0.20.0)
 
 A Kafka source and destination plugin for Conduit, written in Go.
 
@@ -523,6 +523,43 @@ Batching can also be configured using connector SDK provided options:
 - `sdk.batch.delay`: maximum delay before an incomplete batch is written to the
   destination (defaults to 0, no limit)
 
+**Message plans**
+
+A record whose metadata has `kafka.messages.version` is a message plan, not one
+Kafka message. Its `.Payload.After` holds a frame of the messages to produce for
+it, written by the `debezium.encode` processor of Conduit's Debezium-compatible
+output, which turns one change into the messages Debezium would write: a delete
+and its tombstone, or the delete, tombstone and create of a primary-key change.
+The frame is `{"version":1,"messages":[{"topic","key","value","headers"}, ...]}`
+with base64 `key`, `value` and header values; `null` means a null key, a
+tombstone value or a header with no value, which is not the same as empty.
+
+The destination produces every message of the plan, each to its own topic with
+its own key, value and headers, and acks the record only when the broker has
+confirmed all of them. If any message fails the record is not acked and the
+whole plan is written again on retry, so consumers can see the first messages
+twice (at-least-once). The destination fails the record, before producing any of
+its messages, when:
+
+- `acks` is not `all` (`KAFKA_ACKS_REQUIRED`): the messages of one change keep
+  their order in a partition only with `acks=all` and idempotent writes;
+- the frame is malformed, has an unknown version, a bad base64 value or an
+  invalid topic (`KAFKA_PLAN_INVALID`);
+- a message could exceed `batchBytes` on the wire (`KAFKA_MESSAGE_TOO_LARGE`),
+  so a later message of the plan can never fail after an earlier one was
+  written; the check is an upper bound a few dozen bytes above the real size, so
+  a message that close to the limit is refused too: raise `batchBytes`;
+- `mirror` is on (`KAFKA_PLAN_WITH_MIRROR`).
+
+A record that still carries `debezium.*` metadata but no plan marker, a typed
+record that skipped `debezium.encode`, is refused with
+`KAFKA_DEBEZIUM_RECORD_UNENCODED` instead of being written to a topic as an
+ordinary message.
+
+The parameter `conduit.capability.messages.version` is a capability marker the
+engine reads to tell that this destination understands plans. It can only be set
+to its default.
+
 **Delivery semantics**
 
 These are the guarantees that the connector's CI checks with the SDK
@@ -563,6 +600,11 @@ hold.
   have it. `acks: one` acknowledges after the leader alone has it, and a leader
   failure can lose acknowledged records; `acks: none` acknowledges without any
   confirmation. Only `acks: all` keeps the at-least-once guarantee.
+- **`acks: none` is unsafe.** The producer does not wait for the broker, so
+  Conduit acknowledges a record upstream before the broker has it, and a
+  broker error, a leader change or a crash loses it with no error and no
+  redelivery. This breaks Conduit's at-least-once guarantee. It is opt-in and
+  is not a supported delivery mode for data you cannot lose. `mirror` refuses it.
 - **Not idempotent.** A record that is replayed after a crash is written again.
   The idempotent producer (on with `acks: all`) removes duplicates from its own
   retries of a produce request, not from a record sent twice.
@@ -661,11 +703,80 @@ source. Rules and caveats:
 - A mirror pipeline must keep the default error policy (a DLQ with
   `window-size: 0` or a nack threshold above 0 turns a configuration error
   into silent record loss).
-- Timestamp topic-config checks are not yet enforced: a destination topic
-  with `message.timestamp.type=LogAppendTime`, a short `retention.ms`, or
-  `message.timestamp.before/after.max.ms` bounds may rewrite, expire or
-  reject preserved timestamps. The connector preserves the timestamp but
-  does not yet fail on these topic configurations.
+- A mirror needs a bounded recovery loop. Under the default DLQ a produce
+  error does not stop the pipeline: it recovers, re-reads the same batch and
+  produces it again, and without a bound that repeats forever, adding
+  duplicates after the rejected record on every pass. Conduit passes the
+  pipeline's `pipelines.error-recovery.max-same-record-retries` to the
+  connector, and `Open` fails with `KAFKA_MIRROR_RECOVERY_UNBOUNDED` unless
+  it is 1 or more (the engine default, -1, is unbounded; 10 is a reasonable
+  start). A Conduit that does not pass the setting counts as unbounded.
+- The destination topic's configuration is checked before any record is
+  produced, and again every `topicConfigRefreshInterval` (default 5m) and
+  after a broker `INVALID_TIMESTAMP`. A record is refused, never written,
+  when the topic has `message.timestamp.type=LogAppendTime`
+  (`KAFKA_TIMESTAMP_TYPE_LOG_APPEND`), when the record's timestamp is
+  outside `message.timestamp.before.max.ms`, `after.max.ms` or
+  `difference.max.ms` (`KAFKA_TIMESTAMP_OUT_OF_RANGE`), or when
+  `cleanup.policy` contains `delete` and the record is older than
+  `retention.ms` (`KAFKA_TIMESTAMP_OLDER_THAN_RETENTION`): the broker
+  acknowledges such a record and then deletes it. A configuration change
+  between two refreshes is not seen, so keep `retention.ms` above the age of
+  the records you mirror. If the connector cannot read the topic
+  configuration (no `DESCRIBE_CONFIGS` ACL, an unsupported broker),
+  `Open` fails with `KAFKA_TOPIC_CONFIG_UNREADABLE`. `allowUncheckedTopicConfig`
+  turns every one of these checks off and logs a WARN at start and at each
+  refresh: setting it asserts that retention, timestamp type and bounds are
+  compatible with the records being mirrored.
+- Mirror mode must be able to notice a destination topic that was dropped
+  and created again while the pipeline runs (the records mirrored before
+  would be gone, with no error). That needs a topic ID from the broker
+  (Metadata v10 or later). If the broker reports none for the destination
+  topic, `Open` fails with `KAFKA_MIRROR_RECREATION_UNVERIFIABLE`; this is
+  decided from what the broker reports, not from which broker it is.
+  `allowUnverifiableRecreation` runs mirror mode anyway: a recreate that
+  only this pipeline refills is still detected
+  (`KAFKA_DESTINATION_TOPIC_RECREATED`), but one refilled by another
+  producer is not. It logs a WARN at start. See
+  `docs/operations/kafka-mirror.md`.
+- A cached topic configuration is used only while it is younger than
+  `topicConfigRefreshInterval`. Past that it is read again, and if that
+  fails, for any reason, records fail with `KAFKA_TOPIC_CONFIG_UNREADABLE`
+  until it can be read: the connector never produces under settings it could
+  not verify within the last interval. The failed batch is nacked and the
+  engine's bounded recovery retries it.
+- A record whose estimated size with headers (an upper bound of the encoded
+  record batch v2 size: key, value, headers and the 61 byte batch header and
+  record framing at their widest, uncompressed) exceeds the lower of the topic's
+  `max.message.bytes` and `batchBytes` is refused with
+  `KAFKA_RECORD_TOO_LARGE`; the estimate is conservative because the broker
+  measures after compression, so set `maxMessageBytesOverride` to let the
+  broker judge. A broker `MESSAGE_TOO_LARGE` (or `INVALID_TIMESTAMP`) drops the cached topic
+  configuration, so the next record reads it again and fails if it cannot. A `batchBytes` above the topic limit fails the first record
+  with `KAFKA_BATCH_BYTES_EXCEEDS_TOPIC_MAX`.
+- `produceTimeout` is one deadline for a whole `Write`: preparing the
+  records (topic config and metadata reads), enqueueing them and waiting for
+  confirmation. A full client buffer or an unanswered metadata request ends
+  in `KAFKA_PRODUCE_TIMEOUT`, not a stall, and a batch never takes N times a
+  per-record wait. A record for a partition added after
+  the pipeline started is written once the client learns of the partition
+  (up to 10s), instead of failing.
+
+**Mirror metrics and runbook**
+
+The built-in connector registers these on the Prometheus default registry
+(the registry `conduit run` serves on `/metrics`): `kafka_destination_mirror_records_total{topic}`,
+`kafka_destination_record_failures_total{code}`,
+`kafka_destination_post_enqueue_errors_total{topic,partition}` (alert on any
+increase: that partition may now be out of order),
+`kafka_destination_topic_config_refresh_failures_total{topic,class}`,
+`kafka_destination_unchecked_topic_config{topic}`,
+`kafka_destination_lossy_header_fallback_total{topic}`,
+`kafka_destination_produce_timeouts_total{topic}` and
+`kafka_source_legacy_header_omitted_total{topic}`. A standalone connector or
+an embedded Conduit does not expose them; the same names are log fields
+there. Every error code, its cause and its fix are in
+`docs/operations/kafka-mirror.md` in the connector repository.
 
 **Redpanda**
 
@@ -726,14 +837,19 @@ Author: Meroxa, Inc.
 | --- | --- | --- | --- | --- | --- |
 | `acks` | string | all | no | Acks defines the number of acknowledges from partition replicas required before receiving a response to a produce request. None = fire and forget, one = wait for the leader to acknowledge the writes, all = wait for the full ISR to acknowledge the writes. | inclusion(none,one,all) |
 | `allowLossyHeaders` | bool |  | no | AllowLossyHeaders, valid only with mirror, writes headers rebuilt from kafka.header.<k> entries when kafka.headers is absent (repeated keys collapsed, order undefined). Without it, mirror mode fails a record whose kafka.headers is missing. |  |
+| `allowUncheckedTopicConfig` | bool |  | no | AllowUncheckedTopicConfig, valid only with mirror, skips every destination topic configuration check (timestamp type, timestamp bounds, retention) when the connector is not allowed to read the topic configuration. Without it, mirror mode refuses to run on a topic whose configuration it cannot read, because a retention shorter than the age of a mirrored record makes the broker delete the record right after acknowledging it. Setting it asserts that retention.ms, message.timestamp.type and the timestamp bounds of every destination topic are compatible with the age of the records being mirrored. |  |
+| `allowUnverifiableRecreation` | bool |  | no | AllowUnverifiableRecreation, valid only with mirror, lets mirror mode run on a destination topic for which the broker reports no topic ID (a broker without Metadata v10, for example Redpanda v25.1.5). Without it, Open refuses with KAFKA_MIRROR_RECREATION_UNVERIFIABLE, because a topic dropped and created again while the pipeline runs, then refilled by another producer, cannot be told apart from the original, and the records mirrored before are lost with no error. With it, a recreate that only this pipeline refills is still detected (best effort, from the offsets it saw confirmed), and a warning is logged at start. Setting it asserts that nothing else drops, recreates and writes to the destination topic while the pipeline runs. |  |
 | `batchBytes` | int | 1000012 | no | BatchBytes limits the maximum size of a request in bytes before being sent to a partition. This mirrors Kafka's max.message.bytes. |  |
 | `caCert` | string |  | no | CACert is the Kafka broker's certificate. |  |
 | `clientCert` | string |  | no | ClientCert is the Kafka client's certificate. |  |
 | `clientID` | string | conduit-connector-kafka | no | ClientID is a unique identifier for client connections established by this connector. |  |
 | `clientKey` | string |  | no | ClientKey is the Kafka client's private key. |  |
 | `compression` | string | snappy | no | Compression set the compression codec to be used to compress messages. | inclusion(none,gzip,snappy,lz4,zstd) |
+| `conduit.capability.messages.version` | string | 1 | no | MessagesCapability declares that this destination reads message plans (records marked kafka.messages.version, written by debezium.encode). It is a capability marker, not a setting: the engine reads its declared default to decide whether a pipeline-level debezium.encode may feed this destination, so it can only be set to that default. | inclusion(1) |
+| `conduit.pipeline.maxSameRecordRetries` | string |  | no | RecoveryBound is set by Conduit, never by the user: the value of the engine setting pipelines.error-recovery.max-same-record-retries for the pipeline this connector runs in. Mirror mode refuses to open unless it is at least 1, because with the engine default (-1, unbounded) a produce error makes the pipeline re-read and re-produce the same batch without end, appending duplicates after the rejected record on every pass. A Conduit that predates the setting does not provide it, which counts as unbounded. |  |
 | `deliveryTimeout` | duration |  | no | DeliveryTimeout for write operation performed by the Writer. |  |
 | `insecureSkipVerify` | bool |  | no | InsecureSkipVerify defines whether to validate the broker's certificate chain and host name. If 'true', accepts any certificate presented by the server and any host name in that certificate. |  |
+| `maxMessageBytesOverride` | int |  | no | MaxMessageBytesOverride, when non-zero, replaces the destination topic's max.message.bytes in the record size checks. The default check estimates the uncompressed size, which is conservative because the broker applies the limit after compression; raise this when your data compresses well and let the broker be the judge. | greater-than(-1) |
 | `mirror` | bool |  | no | Mirror enables Kafka-to-Kafka mirror mode: it writes the record's key, value, headers, timestamp and partition to Kafka verbatim from the mirror metadata the source emits when its emitMirrorMetadata option is on. It requires acks=all, rejects deliveryTimeout > 0 and a user-set sdk.record.format, and disables topic auto-creation. See the kafka mirror passthrough design in ConduitIO/conduit. |  |
 | `produceTimeout` | duration | 2m | no | ProduceTimeout is a connector-side bound on a Write in mirror mode, because deliveryTimeout must stay unset there. Minimum 30s, maximum 1h. |  |
 | `saslAllowPlaintext` | bool |  | no | AllowPlaintext lets SASL authenticate over a connection that is not protected by TLS (tls.enabled is false). This exposes the SASL credentials, and with PLAIN the password itself, to anyone who can observe the network path to the brokers. By default the connector refuses to start in that configuration. Only set this for a trusted network, such as a local development cluster. |  |
@@ -751,6 +867,7 @@ Author: Meroxa, Inc.
 | `servers` | string |  | yes | Servers is a list of Kafka bootstrap servers, which will be used to discover all the servers in a cluster. | required |
 | `tls.enabled` | bool |  | no | TLSEnabled defines whether TLS is needed to communicate with the Kafka cluster. |  |
 | `topic` | string | {{ index .Metadata "opencdc.collection" }} | no | Topic is the Kafka topic. It can contain a [Go template](https://pkg.go.dev/text/template) that will be executed for each record to determine the topic. By default, the topic is the value of the `opencdc.collection` metadata field. |  |
+| `topicConfigRefreshInterval` | duration | 5m | no | TopicConfigRefreshInterval is how often the cached destination topic configuration is read again in mirror mode. Minimum 10s. A configuration change (an operator lowers retention.ms) is picked up within this interval; records produced in between are not re-checked. |  |
 
 ### log (v0.9.0)
 
@@ -832,7 +949,7 @@ Author: Meroxa, Inc.
 | `sdk.schema.extract.key.enabled` | bool | true | no | Whether to extract and decode the record key with a schema. |  |
 | `sdk.schema.extract.payload.enabled` | bool | true | no | Whether to extract and decode the record payload with a schema. |  |
 
-### postgres (v0.24.1)
+### postgres (v0.25.1)
 
 Conduit connector for PostgreSQL
 
@@ -1197,6 +1314,45 @@ streamed from. The connector refuses to start on it, with a fresh start or a sav
 position, with the error code `postgres.source.slot_invalidated`. `logrepl.allowWALGap`
 does not apply. Drop the slot (`SELECT pg_drop_replication_slot('<slot>')`), then
 re-snapshot as above; a pipeline with no position only needs the slot dropped.
+
+**Importing a Debezium offset**
+
+`logrepl.import.debeziumOffset` starts a pipeline from a Debezium Postgres connector's
+committed offset. Debezium commits an offset past a record it failed to write to Kafka
+when it runs with `errors.tolerance=all`, with `event.processing.failure.handling.mode`
+set to anything other than `fail`, or with producer acks other than `all`
+(`producer.override.acks` on the connector, or `producer.acks` on the worker, set to
+`0` or `1`). That record is in no Kafka topic, and an import of the offset resumes after
+it, so it never reaches Conduit either. The connector cannot read the Kafka Connect
+config, so you have to state it: from the release after v0.24.1, the import is refused with
+`postgres.import.delivery_unconfirmed` unless
+`logrepl.import.debeziumOffset.confirmNoSkippedRecords` is `true`.
+
+Set it only if, for the whole time Debezium ran up to the exported offset, the connector
+had `errors.tolerance=none`, `event.processing.failure.handling.mode=fail` and producer
+acks `all` (or `-1`, the same setting), the topics had `min.insync.replicas` above 1 and unclean leader election was
+off. **A false confirmation loses records, silently.** If any of these did not hold, do
+not import the offset: re-snapshot with `snapshotMode: initial` instead.
+
+Upgrading: a pipeline that already imported an offset and still carries
+`logrepl.import.debeziumOffset` is refused too, even though the setting is ignored once
+the pipeline has a position. Releases v0.15.0 to v0.24.1 imported with no such check, so
+such a pipeline may already be missing records. First check the same Debezium and Kafka
+settings for the time Debezium ran before that import. If all of them held, remove
+`logrepl.import.debeziumOffset`: once the pipeline has a position, nothing more can be
+skipped.
+
+If any of them did not hold, re-snapshot as for a lost slot (see "Resuming after the
+replication slot was lost"). Setting `snapshotMode: initial` on the existing pipeline does
+nothing, because a pipeline with a position never snapshots. Stop the pipeline, delete the
+source connector and create it again without `logrepl.import.debeziumOffset`, so it has
+no position, with `snapshotMode: initial`. In a pipeline config file, editing the
+connector's settings is an update that keeps the position: remove the connector from the
+file, or give it a new `id`. Every row is delivered again, so the
+destination must tolerate duplicates (an upsert or keyed destination does). With
+`logrepl.autoCleanup: true` (the default), deleting the connector drops its replication
+slot and publication and the new connector creates them. With `false` they stay, and the
+new connector reuses them.
 
 **Table Names and `opencdc.collection`**
 
@@ -1776,6 +1932,89 @@ which names the table, the column, the value and the row's key. To continue:
   the replication slot to get past it, that loses the position. A constraint
   only keeps new bad values out.
 
+**Debezium-compatible output (preview)**
+
+With `debezium.enabled: true` the source emits records for Conduit's
+`debezium.encode` processor, which writes the bytes a Debezium Postgres
+connector writes for the same changes (design:
+ConduitIO/conduit `docs/design-documents/20261012-debezium-compatible-output.md`).
+The records themselves are not Debezium messages: they carry Debezium-typed
+values (every column, `null` for SQL NULL) and `debezium.*` metadata
+(`debezium.topic`, `debezium.op`, `debezium.descriptor`, `debezium.old_key`,
+`debezium.source.*`, `debezium.tx.*`). `opencdc.collection` is
+`<schema>.<table>` in this mode.
+
+What this version does:
+
+- **Built-in connector only.** A standalone build refuses the mode with
+  `debezium.config_invalid`: records crossing the plugin boundary turn int64
+  into float64 and bytes into base64.
+- **Change data capture only.** Set `snapshotMode: never`, or resume from a
+  Debezium offset with `logrepl.import.debeziumOffset`. The snapshot (`op: r`)
+  comes in a later version. Truncates are skipped (Debezium's default,
+  `skipped.operations=t`).
+- **Logical decoding messages stop the pipeline.** Debezium writes every
+  `pg_logical_emit_message` message to `<prefix>.message`; this version cannot
+  yet (planned for a later release). When the database emits one, the source
+  stops with `debezium.logical_message_unsupported`, which names the message
+  prefix and its LSN. The message is already in the WAL, so a restart reads it
+  again and fails the same way, and stopping new messages does not clear it. To
+  continue, set `debezium.skipLogicalMessages: true` on the source and restart:
+  the message is skipped and lost. The opt-in loses them: each skipped message is logged at warn
+  level with its prefix and LSN and counted (`skipped_total` in the log line),
+  and nothing is delivered. Before Postgres 14 pgoutput sends no messages, so
+  nothing is refused there. The slot identity beacons the connector writes
+  itself are never refused.
+- **Debezium's default handling modes only** (`decimal.handling.mode=precise`,
+  `time.precision.mode=adaptive`, `binary.handling.mode=bytes`,
+  `interval.handling.mode=numeric`, `hstore.handling.mode=json`). Any other
+  value fails validation with `debezium.config_invalid`. A type the mode does
+  not map stops the pipeline with `debezium.unsupported_type`; a value the
+  Debezium type cannot hold (`NaN` or infinity in a numeric, an array with
+  more than one dimension) stops it with `debezium.value_out_of_range` or
+  `debezium.unsupported_type`. Nothing is rounded or replaced. Infinite
+  dates and timestamps are written as Debezium writes them: `infinity` and
+  `-infinity` for `timestamptz`, and Debezium's sentinel numbers for `date`
+  and `timestamp`, which differ between `debezium.compat` 2.6 and 3.5.
+- **Keys.** The record key is the primary key's columns in key order;
+  tables without one have a null key. Composite keys work. A primary-key
+  change is one record (`debezium.op=u` with the old key in
+  `debezium.old_key`), which the processor writes as delete, tombstone and
+  create, as Debezium does.
+- **Before images follow Debezium.** Under `REPLICA IDENTITY FULL` updates
+  and deletes carry the old row. Under `DEFAULT` updates carry none, and
+  deletes and primary-key changes carry the key with every other `NOT NULL`
+  column set to its literal default or its type's zero, as Debezium writes
+  them. Unchanged TOAST values hold `debezium.unavailable.value.placeholder`.
+  A table whose `REPLICA IDENTITY USING INDEX` does not contain the primary
+  key is refused at start and while streaming with
+  `debezium.replica_identity_index_not_key`.
+- **Positions are the default mode's.** The mode changes what a record holds,
+  not where it is in the WAL: acks, restarts and the exact mid-transaction
+  resume work as in the default mode, and the transaction orders continue
+  across a restart.
+- **Schema drift.** `debezium.schema.drift` replaces
+  `logrepl.schemaDrift.policy` in this mode; only `evolve` is accepted for
+  now. A narrowing change still halts with a drift marker. The marker
+  carries no `debezium.*` metadata, and the `debezium.encode` processor does
+  not pass markers through yet, so such a halt stops at the processor and a
+  restart cannot approve it. `halt` is refused until that is fixed.
+- **Catalog skew (`debezium.catalog_skew`).** Symptom: the pipeline stops
+  with `debezium.catalog_skew` naming a table and column. Cause: the change
+  being read was written before a DDL on that table (most often
+  `ALTER COLUMN ... TYPE`, or a primary key change) that ran while the
+  connector was stopped or behind; pgoutput describes the change with the
+  old shape and the catalog has the new one. The connector reads the catalog
+  three times, then stops rather than decode the old value as the new type.
+  Every restart replays the same change, so it stops again. Remedy: run the
+  table in the default mode until the slot is past the DDL, or recreate the
+  pipeline (a new slot) after the DDL. A DDL that races the catalog read
+  while streaming clears on the retry.
+- **Tables are named relative to the `search_path`**, as in the default
+  mode; tables outside it cannot be selected.
+- `source.sequence` starts with `null` for the first transaction after each
+  start, where Debezium restores the previous commit's LSN from its offset.
+
 **Limitations**
 
 - **`TRUNCATE` is not propagated.** OpenCDC has no truncate operation, so a
@@ -2022,10 +2261,28 @@ Author: Meroxa, Inc.
 | Key | Type | Default | Required | Description | Validations |
 | --- | --- | --- | --- | --- | --- |
 | `cdcMode` | string | auto | no | CDCMode determines how the connector should listen to changes. | inclusion(auto,logrepl) |
+| `debezium.binary.handling.mode` | string | bytes | no | BinaryHandlingMode is Debezium's binary.handling.mode. Only "bytes" is supported in this version. |  |
+| `debezium.compat` | string | 3.5 | no | Compat is the Debezium version boundary the output emulates: "2.6" (Debezium 2.6 to 2.7) or "3.5" (3.5 and later). |  |
+| `debezium.decimal.handling.mode` | string | precise | no | DecimalHandlingMode is Debezium's decimal.handling.mode. Only "precise" is supported in this version. |  |
+| `debezium.enabled` | bool | false | no | Enabled switches the output mode. Off by default; with it off the connector's output is unchanged. |  |
+| `debezium.format.version` | int | 1 | no | FormatVersion is the revision of Conduit's emulation; only 1 exists. |  |
+| `debezium.hstore.handling.mode` | string | json | no | HstoreHandlingMode is Debezium's hstore.handling.mode. Only "json" is supported in this version. |  |
+| `debezium.interval.handling.mode` | string | numeric | no | IntervalHandlingMode is Debezium's interval.handling.mode. Only "numeric" is supported in this version. |  |
+| `debezium.money.fraction.digits` | int | 2 | no | MoneyFractionDigits is Debezium's money.fraction.digits, the scale of money columns. |  |
+| `debezium.provide.transaction.metadata` | bool | false | no | ProvideTransactionMetadata is Debezium's provide.transaction.metadata: fill each event's transaction block. The transaction topic is not produced. |  |
+| `debezium.schema.drift` | string | evolve | no | SchemaDrift is the schema drift policy in this mode, used instead of logrepl.schemaDrift.policy. Only "evolve" (additive changes pass, narrowing ones halt) is supported in this version; "halt" is refused until the debezium.encode processor passes drift markers through. |  |
+| `debezium.skipLogicalMessages` | bool | false | no | SkipLogicalMessages skips Postgres logical decoding messages (pg_logical_emit_message) instead of stopping on the first one. Debezium writes every message to <prefix>.message; this version cannot yet, so by default the source stops with the error `debezium.logical_message_unsupported`, naming the message prefix and LSN. With this on, each skipped message is logged (prefix, LSN) and counted, and is NOT delivered: THAT IS DATA LOSS for any consumer of <prefix>.message. Use it only when nothing depends on those messages. |  |
+| `debezium.skipped.operations` | string | t | no | SkippedOperations is Debezium's skipped.operations. Only "t" (skip truncates, Debezium's default) is supported in this version. |  |
+| `debezium.time.precision.mode` | string | adaptive | no | TimePrecisionMode is Debezium's time.precision.mode. Only "adaptive" is supported in this version. |  |
+| `debezium.topic.delimiter` | string | . | no | TopicDelimiter is Debezium's topic.delimiter. |  |
+| `debezium.topic.prefix` | string |  | no | TopicPrefix is Debezium's topic.prefix: the first part of every topic name, source.name, and the schema names. Required when enabled. |  |
+| `debezium.unavailable.value.placeholder` | string | __debezium_unavailable_value | no | UnavailableValuePlaceholder is Debezium's unavailable.value.placeholder, written for unchanged TOAST values. |  |
+| `debezium.version` | string |  | no | Version is the source.version value. Empty means the release the output was verified against for the compat level (2.7.4.Final for 2.6, 3.7.0.Final for 3.5). Set it by hand to the Debezium version that produced the offset; no Conduit command sets it. |  |
 | `json.invalidUTF8` | string | base64 | no | JSONInvalidUTF8 is what the source does with a json or jsonb value (or an element of a json[] or jsonb[]) whose text is not valid UTF-8, which only a database with server_encoding SQL_ASCII can hold:   - "base64" (default): the field holds the standard base64 (RFC 4648,     padded) of the value's bytes, and the record's metadata     postgres.json.raw_bytes (postgres.json.raw_bytes.before for     Before) lists the column as a JSON array of column names, for     example ["doc"]. For an array column every non-NULL element is     base64. Nothing is replaced, dropped or skipped. A consumer that     does not read that metadata reads the base64 text as if it were     the JSON value; set "halt" to fail closed instead.   - "halt": the source stops with the error postgres.source.json_not_utf8. Valid text is emitted unchanged either way. | inclusion(base64,halt) |
 | `logrepl.allowWALGap` | bool | false | no | LogreplAllowWALGap lets the connector resume from a saved position when the replication slot no longer exists and has to be created again, or when the slot that exists is not the one the position was taken from (it was dropped and created again under the same name, or another client advanced it). Such a slot starts after the saved position, so every change in between is skipped and never delivered: this setting accepts that DATA LOSS. Leave it false (the default) and the connector refuses to start with the error `postgres.source.slot_wal_gap` or `postgres.source.slot_replaced` instead. Use it only after deciding that the destination can be repaired some other way, and remove it once the pipeline has resumed. |  |
 | `logrepl.autoCleanup` | bool | true | no | LogreplAutoCleanup determines if the replication slot and publication should be removed when the connector is deleted. |  |
-| `logrepl.import.debeziumOffset` | string |  | no | LogreplImportDebeziumOffset starts the pipeline from a Debezium Postgres connector's committed offset instead of a snapshot. It is written by `conduit migrate kafka-connect --cutover`, not by hand. It applies only while the pipeline has no position: the first acknowledged record writes an ordinary position and the setting is ignored from then on (remove it once the import is complete). Requires snapshotMode "never" and cdcMode "logrepl", and an existing slot and publication, which import mode never creates. Requires Conduit v0.19.0 or later, which acks a record only after its position is persisted. |  |
+| `logrepl.import.debeziumOffset` | string |  | no | LogreplImportDebeziumOffset starts the pipeline from a Debezium Postgres connector's committed offset instead of a snapshot. You set it by hand; no Conduit command writes it into a pipeline config yet. It applies only while the pipeline has no position: the first acknowledged record writes an ordinary position, and from then on the connector ignores the offset and logs a warning. Remove the setting once the import is complete. Configuration is validated before the connector checks for a position, so a config that still sets this value without logrepl.import.debeziumOffset.confirmNoSkippedRecords is refused with `postgres.import.delivery_unconfirmed` even after the import finished; remove the setting, or confirm it. Requires snapshotMode "never" and cdcMode "logrepl", and an existing slot and publication, which import mode never creates. Requires Conduit v0.19.0 or later, which acks a record only after its position is persisted. |  |
+| `logrepl.import.debeziumOffset.confirmNoSkippedRecords` | bool | false | no | LogreplImportDebeziumOffsetConfirmNoSkippedRecords is the operator's attestation that the Debezium connector whose offset logrepl.import.debeziumOffset imports delivered every record up to that offset to Kafka. Without it, a config that sets logrepl.import.debeziumOffset is refused with `postgres.import.delivery_unconfirmed`, on every start, whether or not the pipeline already has a position. Set it to true only if, for the whole time Debezium ran up to the exported offset, its Kafka Connect config had `errors.tolerance=none`, `event.processing.failure.handling.mode=fail`, and producer acks `all` (or `-1`, the same setting) in the connector's `producer.override.acks`, or the worker's `producer.acks`, with the topics' `min.insync.replicas` above 1 and unclean leader election off. Under any other setting Debezium can commit an offset past a record that never reached Kafka, and the import skips that record: A FALSE CONFIRMATION LOSES RECORDS. The connector cannot read the Kafka Connect config, so it cannot check this itself. |  |
 | `logrepl.publicationName` | string | conduitpub | no | LogreplPublicationName determines the publication name in case the connector uses logical replication to listen to changes (see CDCMode). |  |
 | `logrepl.schemaDrift.policy` | string | halt | no | LogreplSchemaDriftPolicy determines how the connector handles schema drift (a DDL that changes a table's shape during CDC; DBZ-3 B1):   - "halt" (default): emit a drift marker record, checkpoint before it,     and stop with a terminal error until the pipeline is restarted to     approve the change.   - "evolve": accept additive changes silently; incompatible (narrowing)     changes still halt. "dlq" is reserved for a future version and rejected at validation. |  |
 | `logrepl.slotIdentity.beaconFailureTimeout` | duration | 5m | no | LogreplSlotIdentityBeaconFailureTimeout is how long the connector keeps an idle replication slot from advancing past its last identity beacon while new beacons cannot be written (#442). After it, the slot advances without a beacon so its WAL cannot fill the disk, and the connector logs `postgres.source.slot_beacon_unavailable` as an error. Until a beacon is written and delivered again, a restart is refused with `postgres.source.slot_replaced` (an outage, never a loss). The connector keeps trying, and recovers on its own once beacons can be written. The WAL held back meanwhile is at most what the server writes in this time. |  |
@@ -2420,7 +2677,7 @@ Author: Meroxa, Inc.
 | `sdk.schema.extract.key.enabled` | bool | true | no | Whether to extract and decode the record key with a schema. |  |
 | `sdk.schema.extract.payload.enabled` | bool | true | no | Whether to extract and decode the record payload with a schema. |  |
 
-## 3. Error codes (248)
+## 3. Error codes (333)
 
 | Reason | gRPC status | Description |
 | --- | --- | --- |
@@ -2434,6 +2691,7 @@ Author: Meroxa, Inc.
 | `common.invalid_argument` | InvalidArgument | CodeInvalidArgument is a generic invalid-input error. |
 | `common.not_found` | NotFound | CodeNotFound is a generic not-found error. |
 | `common.unavailable` | Unavailable | CodeUnavailable is raised when Conduit itself cannot reach a required external dependency it needs to start or operate: the CLI can't reach a running server, the configured database can't be opened/dialed, or a listen address is already bound. It is deliberately generic (unlike the per-domain codes elsewhere in the registry) because these are environment-of-execution failures, not domain business errors — the caller's remediation is "check the environment", not "fix a config field".  It maps to the gRPC Unavailable category, which pkg/conduit/exitcode's classifier treats as an environment failure (process exit code 3), distinct from validation errors (exit 2) and internal/runtime errors (exit 1). |
+| `conduit.classic_engine_deprecated` | FailedPrecondition | CodeClassicEngineDeprecated is logged as a warning (it is never returned) whenever Conduit starts on the classic pipeline engine, whether it is in effect by default or was selected with preview.pipeline-arch-v2=false. It is the "warn" stage of the schedule decided in docs/design-documents/20261203-archv2-default-flip-plan.md (work item W1): announced and warned in v0.23, arch-v2 becomes the default in v0.24, the classic engine is removed in v0.25, and the preview.pipeline-arch-v2 flag is removed in v0.26. Nothing changes in how pipelines run: the warning never affects an exit code, a status or engine selection. It is never emitted on arch-v2. `conduit doctor` reports the same code (check engine.classic_deprecated). See docs/operations/classic-engine-deprecated.md. |
 | `config.ambient_proxy_env` | FailedPrecondition | CodeAmbientProxyEnv is a startup error: ambient credentials are enabled while an HTTP proxy variable is set and allow-proxy is false. |
 | `config.ambient_resource_wildcard` | InvalidArgument | CodeAmbientResourceWildcard is a startup error: an entry of connectors.ambient-credentials.allow-resources contains '*'. Bucket names are globally registrable, so a pattern would admit buckets anyone can create. |
 | `config.env_ref_malformed` | InvalidArgument | CodeEnvRefMalformed is raised when a setting contains a "$" reference that is not a plain ${NAME} or $NAME (defaults such as ${NAME:-x}, nested references, an unterminated "${", or "$" followed by a digit or a shell special such as $1 and $*). Write the plain form, or use $$ for a literal dollar sign. A "$" at the end of a value or before a space or punctuation is a literal dollar sign and is not an error. |
@@ -2462,17 +2720,31 @@ Author: Meroxa, Inc.
 | `connector.protocol_deprecated` | FailedPrecondition | CodeProtocolDeprecated is logged as a warning (it is never returned) when a standalone connector plugin negotiates a connector protocol version older than the current one (protocol v2 or v1; the current one is v3). Protocol v1 is first announced by this warning and is removed no earlier than v0.25. It is not an error: the plugin loads and runs exactly as before.  Protocol v2 follows the announce, warn, remove policy: announced in the v0.21 notes, warned about from v0.23, removed no earlier than v0.24, after which such a plugin is refused at load. The warning names the plugin, its version, the negotiated protocol and the removal release. Rebuild the plugin with a conduit-connector-sdk release that supports protocol v3 (v0.17.0 or later; the Python SDK and the Kafka Connect wrapper have no v3 release yet, see #3512). See docs/operations/plugin-protocol-deprecated.md. |
 | `connector.proxy_not_allowed` | PermissionDenied | CodeProxyNotAllowed is raised when a proxy variable is set and the operator has not set connectors.ambient-credentials.allow-proxy. |
 | `connector.redirect_refused` | PermissionDenied | CodeRedirectRefused is raised when a server redirects an ambient-credential request to another host or a non-https URL. |
+| `connector.reserved_setting` | InvalidArgument | CodeConnectorReservedSetting is raised when a connector's settings contain a key in the engine's reserved namespace. It is refused at create, update and provisioning, and again at configure for settings stored by an older version. |
 | `connector.resource_not_allowed` | PermissionDenied | CodeResourceNotAllowed is raised when a resource (an S3 bucket) is not an exact allow-resources entry, or is an ARN or alias form. |
 | `connector.running` | FailedPrecondition | CodeConnectorRunning is raised when an operation requires the connector to not be running, but a connector instance for it already exists. |
 | `connector.standalone_not_allowlisted` | PermissionDenied | CodeStandaloneNotAllowlisted is raised when a pipeline references a standalone connector while connectors.egress.allow is set. Standalone connectors are separate processes that never receive the engine's dialer, so the allowlist cannot bind them; they are refused at dispatch (fail closed) rather than run unconstrained. |
 | `connector.state_persist_failed` | Unavailable | CodeConnectorStatePersistFailed is raised when a connector's state write (source position, last active config) could not be committed to the store. When one connector's write fails, only that connector receives this error and the rest of the batch is committed. When opening or committing the transaction fails, every connector still in that attempt receives it. A source that receives it has not acked the affected positions upstream, so a restart re-reads from the last stored position. |
-| `debezium.avro_unsupported` | Unimplemented | CodeAvroUnsupported is raised when key.converter or value.converter is "avro": the Confluent AvroConverter (AvroData port, subject naming, Confluent wire format) is not implemented yet. It fails at configure time, before any record is encoded, so a misconfigured pipeline never emits a half-encoded message. |
+| `debezium.capability_reserved` | FailedPrecondition | CodeCapabilityReserved: a connector setting uses the reserved conduit.capability.* prefix, which only a connector's specification may declare. |
 | `debezium.config_invalid` | InvalidArgument | CodeConfigInvalid is raised when the processor settings are invalid. |
-| `debezium.descriptor_missing` | FailedPrecondition | CodeDescriptorMissing is raised when a record carries no debezium.descriptor, or a descriptor that does not match this format.version. |
-| `debezium.old_key_unavailable` | InvalidArgument | CodeOldKeyUnavailable is raised on a primary-key change whose debezium.old_key is missing or unparsable, so the delete and tombstone cannot be keyed. |
-| `debezium.record_schema_mismatch` | InvalidArgument | CodeRecordSchemaMismatch is raised when a record's key, before or after does not match the descriptor: a missing required field, an unknown field, or a value of the wrong type. It never coerces (invariant 6). |
-| `debezium.unsupported_type` | InvalidArgument | CodeUnsupportedType is raised when a descriptor names a Connect type this encoder cannot serialize. |
-| `debezium.value_out_of_range` | InvalidArgument | CodeValueOutOfRange is raised when a value does not fit its declared schema (a decimal wider than its scale, a timestamp outside the epoch microsecond range). |
+| `debezium.descriptor_missing` | FailedPrecondition | DescriptorMissing is raised when a record carries no debezium.descriptor, or a descriptor that does not match this format.version. |
+| `debezium.dlq_not_halting` | FailedPrecondition | CodeDLQNotHalting: a pipeline with debezium.encode must halt on the first failed record (dead-letter-queue window-size 1, window-nack-threshold 0): dead-lettering one event of a key breaks per-key order for consumers. |
+| `debezium.enabled_invalid` | InvalidArgument | CodeEnabledInvalid: a source's debezium.enabled is not a boolean. An unparsable value (a typo, "yes", "on") would otherwise read as "off" and skip the checks that protect the mode. |
+| `debezium.encode_condition_unsupported` | FailedPrecondition | CodeEncodeConditionUnsupported: debezium.encode has a condition, so a record that skips it would reach the Kafka destination as an ordinary message with typed values on a topic consumers read as Avro. |
+| `debezium.encode_destination_unsupported` | FailedPrecondition | CodeEncodeDestinationUnsupported: a destination fed by debezium.encode does not declare that it reads message plans (or its declaration cannot be checked), so it would write the plan frame as a record. |
+| `debezium.encode_missing` | FailedPrecondition | CodeEncodeMissing: a source runs in Debezium mode (debezium.enabled) but the pipeline has no debezium.encode, so typed records would reach the destination unencoded. |
+| `debezium.encode_not_builtin` | FailedPrecondition | CodeEncodeNotBuiltin: a processor named debezium.encode is not the built-in one (it resolves to a standalone plugin, or cannot be resolved). The placement rules would treat it as the encoder, or miss it, so the pipeline is refused instead. |
+| `debezium.encode_not_last` | FailedPrecondition | CodeEncodeNotLast: something runs after debezium.encode on the path to a destination, and would see opaque converter bytes instead of a record. |
+| `debezium.invalid_name` | InvalidArgument | InvalidName is raised when a Connect schema or field name is not a valid Avro name or a topic is not registry-safe. The Avro converter's scrub.invalid.names is not supported, so the record fails instead of being renamed (invariant 6). |
+| `debezium.latest_schema_mismatch` | FailedPrecondition | CodeLatestSchemaMismatch is raised for a record when schema.use.latest is on and the subject's latest registered schema is not the schema Debezium would register for it (a schema changed in the source and not in the registry, or one registered by hand). The record fails: converting the data to a different schema is not supported, and writing under an ID whose schema differs from the data would corrupt it (invariant 6). |
+| `debezium.old_key_unavailable` | InvalidArgument | OldKeyUnavailable is raised on a primary-key change whose debezium.old_key is missing or unparsable, so the delete and tombstone cannot be keyed. |
+| `debezium.operation_unsupported` | Unimplemented | OperationUnsupported is raised for a record whose debezium.op this encoder does not encode: a truncate ("t") or an unknown operation. The record fails instead of being dropped or encoded as something else (invariants 3 and 6, issue #3384). |
+| `debezium.record_schema_mismatch` | InvalidArgument | RecordSchemaMismatch is raised when a record's key, before or after does not match the descriptor: a missing required field, an unknown field, or a value of the wrong type. It never coerces (invariant 6). |
+| `debezium.registry_not_confluent` | FailedPrecondition | CodeRegistryNotConfluent is raised at configure time when a converter is avro and the engine's schema registry is not a Confluent one. Consumers must fetch schema IDs from the registry the messages were registered in, and the builtin registry is not an endpoint they can reach. |
+| `debezium.registry_unavailable` | Unavailable | CodeRegistryUnavailable is raised for a record when registering its Avro schema fails. It is transient: the same record can succeed once the registry answers, so it is not on the engine-fatal list. |
+| `debezium.standalone_before_encode` | FailedPrecondition | CodeStandaloneBeforeEncode: a standalone processor or source connector sits before debezium.encode. Records cross the plugin protocol (protobuf) there, which turns int64 above 2^53 into float64 and bytes into base64, so the encoder would refuse them (debezium.record_schema_mismatch) or, worse, a processor could reshape them: the check refuses at start instead. |
+| `debezium.unsupported_type` | InvalidArgument | UnsupportedType is raised when a descriptor names a Connect type this encoder cannot serialize. |
+| `debezium.value_out_of_range` | InvalidArgument | ValueOutOfRange is raised when a value does not fit its declared schema (a decimal wider than its scale, a timestamp outside the epoch microsecond range). |
 | `field.set.from_invalid` | InvalidArgument | CodeSetFromInvalid is raised at configure time when "from" is not a valid field reference (for example a Go template). |
 | `field.set.from_missing` | FailedPrecondition | CodeSetFromMissing is raised for a record that does not have the field "from" names (a field, or a parent on its path, is absent or null). A field that holds null is not missing: it is copied as null. |
 | `field.set.side_not_structured` | FailedPrecondition | CodeSetSideNotStructured is raised for a record when a copy or a typed set reads from or writes into a key or payload that holds raw data, or would store anything but structured data or null as a whole key or payload (a string would become raw bytes). It is never coerced (invariant 6). |
@@ -2518,6 +2790,7 @@ Author: Meroxa, Inc.
 | `kc.diff.subject_orphaned` | InvalidArgument | CodeSubjectOrphaned: a subject only the old version wrote; its consumers stop receiving new schemas. |
 | `kc.diff.subjects_underivable` | InvalidArgument | CodeSubjectsUnderivable: the subjects of a connector cannot be derived from its config (a regex topic list, a topic-routing transform, a record-name strategy), so drift was not assessed for it. |
 | `kc.diff.tuning_changed` | InvalidArgument | CodeTuningChanged: a batch size, interval or timeout changed. |
+| `kc.document_id_differs` | InvalidArgument | CodeDocumentIDDiffers: a connector-level note that the Elasticsearch sink's document ids differ (Kafka Connect names a document from the converted key or topic+partition+offset; the destination uses the raw key bytes), so documents land under new ids next to the old ones. Blocking, accepted only by naming this code. |
 | `kc.key_approximated` | InvalidArgument | CodeKeyApproximated: translated with a documented difference. |
 | `kc.key_conflict` | InvalidArgument | CodeKeyConflict: two keys map onto one Conduit setting. Blocking, since either value could be the one Kafka Connect used. |
 | `kc.key_deprecated` | InvalidArgument | CodeKeyDeprecated: a legacy key name, handled as its current name. |
@@ -2542,27 +2815,73 @@ Author: Meroxa, Inc.
 | `kc.lint.rule_unknown` | InvalidArgument | CodeRuleUnknown is the error of --rule or --ignore naming a rule that does not exist. It is bad input (exit code 2), a hard failure with an envelope error, not a finding. |
 | `kc.lint.tasks_max_exceeds_source_limit` | InvalidArgument | CodeTasksMaxExceedsSourceLimit: tasks.max above 1 on a Debezium connector, which runs one task. |
 | `kc.lint.unknown_key` | InvalidArgument | CodeUnknownKey: a key no rule data claims for the connector's class, typically a typo such as tasks.maxx. Not emitted for a class without rule data (see CodeClassUnchecked). |
+| `kc.mirror_requirements` | InvalidArgument | CodeMirrorRequirements: a connector-level note, not blocking, that a Kafka-to-Kafka pipeline was written with the Kafka mirror settings and lists what mirror mode needs that no Kafka Connect key can carry (the destination topic, Conduit's recovery bound, the destination topic's retention and timestamp type). |
 | `kc.offsets_not_migrated` | InvalidArgument | CodeOffsetsNotMigrated: a connector-level note that the connector resumes from offsets Kafka Connect stored, which migrate does not carry over; the note says where the pipeline starts instead. Blocking: records are copied again or skipped. |
 | `kc.output_shape_differs` | InvalidArgument | CodeOutputShapeDiffers: a connector-level note that records, objects or topics differ in shape or layout from the original connector's. |
+| `kc.rest.conflict_retry` | Aborted | CodeConflictRetry is returned with HTTP 409 while another request for the same connector is in progress, or while its pipeline is starting or in recovery backoff. The request changed nothing; retry it. Strimzi and the Terraform client retry 409. |
+| `kc.rest.connector_class_missing` | InvalidArgument | CodeConnectorClassMissing is returned with HTTP 400 when a request has no connector.class. Kafka Connect refuses it the same way. |
+| `kc.rest.delete_discards_offsets` | FailedPrecondition | CodeDeleteDiscardsOffsets is returned with HTTP 409 by DELETE of a connector whose pipeline holds a position, in the default delete mode. Deleting it would delete the position, and a connector created again under the same name would read its source from the start and deliver every row again with no error, where Kafka Connect resumes. Fix: retry with the header X-Conduit-Discard-Offsets: true to discard the position, or start Conduit with api.kafka-connect.delete-mode=soft to keep it. |
+| `kc.rest.hidden_value` | InvalidArgument | CodeHiddenValue is returned with HTTP 400 when a create carries the placeholder [hidden], which GET returns in place of a secret, and no stored value exists for that key to keep. On an update the placeholder means "unchanged" and keeps the stored value. Fix: send the real value, or a config-provider reference. |
+| `kc.rest.insecure_bind` | FailedPrecondition | CodeInsecureBind is raised at startup when the Kafka Connect listener is bound to an address reachable from the network and no API token is configured. Fix: set api.token-file, or bind the listener to 127.0.0.1. |
+| `kc.rest.literal_secret` | InvalidArgument | CodeLiteralSecret is returned with HTTP 400 when a secret key (a password, key or token) has a plain value instead of a config-provider reference. Fix: use a reference such as ${file:/path/to/secrets:password}. |
+| `kc.rest.name_invalid` | InvalidArgument | CodeNameInvalid is returned with HTTP 400 for a connector name Conduit cannot use as a pipeline name: empty, longer than 100 characters, without a letter or digit, or one that maps to the pipeline of another connector. Fix: use a name with letters or digits that differs from the other connector's name by more than punctuation and case. |
+| `kc.rest.not_implemented` | Unimplemented | CodeNotImplemented is returned with HTTP 501 by a Kafka Connect endpoint that exists in Kafka Connect and is deliberately not served yet: offsets, plugin config validation, admin loggers, topic reset. |
+| `kc.rest.retained_offsets_mismatch` | FailedPrecondition | CodeRetainedOffsetsMismatch is returned with HTTP 409 when a connector is created under the name of a soft-deleted one with a different config. The old pipeline's position belongs to the old config, so nothing starts from it and nothing starts fresh. Fix: send the original config to resume, or send X-Conduit-Discard-Offsets: true to discard the retained position, or DELETE /conduit/connectors/{name}/retained. |
+| `kc.rest.store_unavailable` | Unavailable | CodeStoreUnavailable is returned with HTTP 503 when the Conduit database cannot be read or written. No partial state is left behind: the record write is the last step of a create. |
+| `kc.rest.store_version_unsupported` | FailedPrecondition | CodeStoreVersionUnsupported is returned when a connector's record was written by a newer version than this one reads. The connector is not served instead of being guessed at. |
+| `kc.rest.translation_blocked` | InvalidArgument | CodeTranslationBlocked is returned with HTTP 400 when the connector class is supported but the translation has a blocking finding. No pipeline is created and the body carries the blocking entries, each with its code, config path and suggested fix. There is no accept-gaps path through REST. |
 | `kc.resume_unavailable` | InvalidArgument | CodeResumeUnavailable: a key needs the Debezium offset import (or another cutover mechanism) to resume where the original connector stopped, and that mechanism was not requested or is not available. Blocking: starting fresh would skip or replay records. |
 | `kc.secret_plaintext` | InvalidArgument | CodeSecretPlaintext: a connector-level note that the input holds a secret as a literal value. The value is not copied anywhere, but the input file is itself a leak. |
 | `kc.setting_required` | InvalidArgument | CodeSettingRequired: a connector-level note for a setting the Conduit plugin requires that no Kafka Connect key provides; it is written as an environment variable to fill. Blocking: the pipeline cannot run as is. |
-| `kc.smt_unsupported` | InvalidArgument | CodeSMTUnsupported: a single message transform or predicate outside the subset migrate translates exactly. Blocking: transforms change data. |
+| `kc.smt_class_unverified` | InvalidArgument | CodeSMTClassUnverified: the connector class has no verified SMT reference behaviour (Debezium MySQL until it has an oracle suite), so every transform of its chain is refused, including those that reshape nothing. Blocking. --accept-gaps alone does not accept it, because the pipeline would run without the chain; it needs --accept-gap-code kc.smt_class_unverified. |
+| `kc.smt_converter_default` | InvalidArgument | CodeSMTConverterDefault: a Debezium source's transform chain translates, but a key or value converter may write a column's schema default where Conduit writes NULL, so the pipeline would deliver different values than Kafka Connect did. Blocking. --accept-gaps alone does not accept it; accepting it by --accept-gap-code kc.smt_converter_default emits the chain as translated and accepts the difference. |
+| `kc.smt_debezium_output` | InvalidArgument | CodeSMTDebeziumOutput: a transform that changes the key, the value or the topic, in a pipeline that writes Debezium-compatible output, whose encoder works from the source's schema and would break on, or ignore, the change. Blocking. --accept-gaps alone does not accept it, because the pipeline would run without the chain; it needs --accept-gap-code kc.smt_debezium_output. |
+| `kc.smt_unsupported` | InvalidArgument | CodeSMTUnsupported: a single message transform or predicate outside the subset migrate translates exactly. Blocking: transforms change data. --accept-gaps alone does not accept it, because the pipeline would run without the chain; it needs --accept-gap-code kc.smt_unsupported. |
 | `kc.target_capability_missing` | InvalidArgument | CodeTargetCapabilityMissing: a key maps to a Conduit setting the target plugin does not provide yet (a requires-gate param or capability the connector lane has not shipped). Blocking: writing nothing would drop the setting, so the migration stops until the lane lands. |
 | `kc.topic_name_unsupported` | InvalidArgument | CodeTopicNameUnsupported: a connector-level note that the connector's topic naming cannot be written as the destination's topic template. Blocking: the destination topic must be set by hand. |
+| `kc.write_method_differs` | InvalidArgument | CodeWriteMethodDiffers: a connector-level note that the Elasticsearch sink's write method differs: Kafka Connect INSERT replaces the whole document (also when write.method is absent), the elasticsearch destination merges, so fields removed at the source stay in the index. Blocking, and accepted only by naming this code (--accept-gap-code): its own code, so naming it accepts nothing else. |
 | `lifecycle_v2.partial_graceful_stop_escalated` | Aborted | CodePartialGracefulStopEscalated is returned by Stop/StopAndWait for an N-source pipeline (slice 3b of the arch-v2 multi-connector epic) when a graceful stop arms some sources within the deadline but not others. See stopRunnablePipeline's doc and the adversarial-review finding this closes (H1, docs/design-documents/20260801-archv2-multiconnector-nsource.md).  Leaving that state unresolved would strand the pipeline reporting StatusRunning indefinitely: the still-unarmed worker(s) keep reading, workersWg never drains, and runPipeline's cleanup goroutine (the only thing that ever writes a terminal status) never runs - invisible to an operator except as an error return that may go to a disconnected caller. Instead the pipeline's tomb is force-killed with this code so every still-unarmed worker's next context check observes cancellation and unwinds, guaranteeing the pipeline reaches a terminal (Degraded) status instead of a silent, half-stopped one. At-least-once is preserved: this never acks anything, so an interrupted worker's in-flight, unacked batch simply replays on the pipeline's next start (invariant 3). |
+| `lifecycle_v2.shutdown_forced` | Aborted | CodeShutdownForced is returned by Service.Shutdown when the process-exit stop had to escalate: the pipelines did not drain gracefully in the first five-sixths of the shutdown budget, so they were stopped forcefully, or some had still not stopped when the budget ended. The runtime turns it into the process exit status (exit code 1, Runtime) so a supervisor can tell a forced stop from a clean drain, which exits 0 (#3492; the bound itself is #2990).  A forced stop never acks (invariants 1 and 3): the records the destination had not acknowledged stay unacknowledged upstream and are delivered again on the next start, as after a kill -9. The pipelines are not corrupted; the exit code says the drain was cut short, not that anything was lost. The usual cause is a destination that withholds acks (it buffers until a flush the engine cannot request, or its write is stuck on the network), or a drain that simply takes longer than the budget (the 30 s exit timeout, 25 s for the drain).  Suggestion: find the destination that was still writing when the budget began (the log line "waiting for pipelines to stop running" repeats until the stop) and unblock it, or lower the work in flight so the drain fits. |
 | `lifecycle_v2.stop_and_wait_timeout` | DeadlineExceeded | lifecycle v2: stop and wait timeout |
-| `migrate.connector_name_invalid` | InvalidArgument | CodeConnectorNameInvalid is raised when a connector has no name, or two connectors of one run share a name. Each connector becomes one pipeline named after it, so either case would leave a pipeline unnamed or written over another. |
+| `migrate.connector_name_invalid` | InvalidArgument | CodeConnectorNameInvalid is raised when a connector has no name, holds a control or line-break character in its name, or two connectors of one run share a name. Each connector becomes one pipeline named after it, so either case would leave a pipeline unnamed or written over another. |
 | `migrate.input_too_large` | InvalidArgument | CodeInputTooLarge is raised when the inputs exceed [MaxInputBytes] in total, [MaxInputs] in number, or [MaxJSONDepth] in JSON nesting. |
 | `migrate.input_unreadable` | InvalidArgument | CodeInputUnreadable is raised when an input cannot be parsed in the format it was detected or declared as: a properties syntax error, a JSON syntax error, or JSON that is not valid UTF-8. ConfigPath carries the location. |
 | `migrate.input_unrecognized` | InvalidArgument | CodeInputUnrecognized is raised when an input parses but is not a shape this package reads: format detection failed, a JSON config value is not a scalar, or the input is a MirrorMaker dedicated-mode mm2.properties. |
+| `migrate.kafka_connect.ambiguous_partition` | FailedPrecondition | CodeAmbiguousPartition: more than one source partition holds an offset for the connector and the config does not say which one is current. |
+| `migrate.kafka_connect.connector_changed` | FailedPrecondition | CodeConnectorChanged: the Debezium connector changed during the cutover. At the pass: its config differs from the config read at Prepare (the error names the keys), or its task restarted since Prepare (the walsender streaming its slot is not the one Prepare read, by pid and backend_start), which is how a config changed and changed back shows; at Prepare, the task restarted while its config was being read. After the stop: its config differs from Prepare's (the scope check). Nothing is lost when it is returned: Conduit's slot holds everything after C. |
+| `migrate.kafka_connect.connector_name_invalid` | InvalidArgument | CodeConnectorNameInvalid: the connector name cannot be put in a Kafka Connect request path safely (a "/", "..", a control character, or empty). Nothing is sent: the name must not depend on how a worker normalises paths. |
+| `migrate.kafka_connect.connector_not_streaming` | FailedPrecondition | CodeConnectorNotStreaming: no walsender streams Debezium's slot at Prepare or at the pass (the connector is STOPPED or FAILED, or its task is between restarts), so there is no identity to prove that the task ran without a break between the two. Resume Debezium and re-run. A PAUSED task keeps its walsender (Kafka Connect 4.0.0, Debezium 3.2.4). |
+| `migrate.kafka_connect.connector_running` | FailedPrecondition | CodeConnectorRunning: the connector is RUNNING, so the offset read is a moving target. A dry run reports it as a warning; a cutover refuses. |
+| `migrate.kafka_connect.cutover_marker_failed` | FailedPrecondition | CodeCutoverMarkerFailed: writing a cutover marker (pg_logical_emit_message) failed, most often because a managed provider revoked EXECUTE on it. Debezium is still running; nothing was stopped. |
+| `migrate.kafka_connect.cutover_marker_unsupported` | FailedPrecondition | CodeCutoverMarkerUnsupported: --emit-cutover-marker cannot end the wait: Debezium's slot uses decoderbufs (no logical messages), or the marker prefix is excluded from what Debezium emits and it has no heartbeat. Refused before anything is created. |
+| `migrate.kafka_connect.cutover_required` | FailedPrecondition | CodeCutoverRequired: --import-offset without --dry-run. A pipeline that imports an offset needs the slot and the identity proof the cutover creates, and `--cutover` is not available in this version, so nothing is written rather than a pipeline whose offset nobody proved. |
+| `migrate.kafka_connect.cutover_timeout` | DeadlineExceeded | CodeCutoverTimeout: Debezium's committed lsn_commit, or its slot, did not pass Conduit's slot's start in time (an idle database commits nothing). Debezium is still running; nothing was stopped. |
+| `migrate.kafka_connect.failure_skips_records` | FailedPrecondition | CodeFailureSkipsRecords: Debezium is configured so that it can skip a record and still move its committed offset past it: errors.tolerance other than none, event.processing.failure.handling.mode (or its legacy name event.deserialization.failure.handling.mode) other than fail, producer.override.acks other than all or -1, or no producer.override.acks at all (the worker's producer.acks applies, and Kafka Connect REST does not show it). The wait on Debezium's offset proves delivery only when a record cannot be skipped. Checked at Prepare, at the pass and after the stop. No opt-in. |
+| `migrate.kafka_connect.identity_mismatch` | FailedPrecondition | CodeIdentityMismatch: Debezium's slot is missing or lost while the cutover waits for it to pass Conduit's slot's start, so its offset cannot be proven to belong to this server's stream. |
+| `migrate.kafka_connect.journal_invalid` | FailedPrecondition | CodeJournalInvalid: the journal cannot be read or does not match this cutover (another pipeline, another database, a format this version does not know). It is never repaired by guessing. |
+| `migrate.kafka_connect.lock_unavailable` | Unavailable | CodeLockUnavailable: the lock could not be taken for a reason other than "held" (no replication privilege, no free walsender or slot, a platform that rejects the command, a pooler). Fail closed: no lock, no cutover. |
+| `migrate.kafka_connect.offset_not_found` | NotFound | CodeOffsetNotFound: Kafka Connect holds no offset for the connector (never committed one, a tombstone, or the connector does not exist). Importing nothing would start the pipeline from the current WAL or a snapshot, so the command stops. |
+| `migrate.kafka_connect.offsets_unreachable` | Unavailable | CodeOffsetsUnreachable: Kafka Connect or the offsets topic could not be read (network, authentication, Kafka below 3.5 for the REST endpoint). |
+| `migrate.kafka_connect.operation_in_progress` | FailedPrecondition | CodeOperationInProgress: another cutover holds the lock for this slot (a temporary replication slot named after it exists). |
+| `migrate.kafka_connect.postgres_unreachable` | Unavailable | CodePostgresUnreachable: the source database could not be read. |
+| `migrate.kafka_connect.slot_advanced` | FailedPrecondition | CodeSlotAdvanced: Conduit's slot is not where the journal says it started, so something consumed it. |
+| `migrate.kafka_connect.slot_create_blocked` | FailedPrecondition | CodeSlotCreateBlocked: CREATE_REPLICATION_SLOT did not finish (open or prepared transactions), or a slot still being created is held by an orphaned walsender. The CLI never terminates a backend. |
+| `migrate.kafka_connect.slot_in_use` | FailedPrecondition | CodeSlotInUse: the journalled slot is streamed from by someone. |
+| `migrate.kafka_connect.slot_missing` | FailedPrecondition | CodeSlotMissing: the journal says Conduit's slot was created and it no longer exists. Before the stop nothing is lost: Debezium still runs. |
+| `migrate.kafka_connect.slot_unowned` | FailedPrecondition | CodeSlotUnowned: a slot with Conduit's name exists and no journal says this cutover created it, or it is not a slot the cutover may adopt. |
+| `migrate.kafka_connect.stop_timeout` | DeadlineExceeded | CodeStopTimeout: the Debezium connector was not STOPPED with no task, and its slot released, within the stop timeout of the handoff, whoever was to stop it (the CLI with --stop-connector, or the operator). The cutover does not go on: Debezium may still be writing. A re-run waits again. |
+| `migrate.kafka_connect.stop_unsupported` | FailedPrecondition | CodeStopUnsupported: the Kafka Connect worker cannot stop a connector and keep it (PUT /connectors/{name}/stop, KIP-875, Kafka 3.5): its version is older than 3.5, or is not a plain Apache Kafka version this command can compare. Before 3.5 the only stop is DELETE, after which the connector's config is gone and the scope check after the stop cannot read it. Refused before anything is created. |
+| `migrate.kafka_connect.walsender_identity_unreadable` | PermissionDenied | CodeWalsenderIdentityUnreadable: a walsender streams Debezium's slot, and its backend_start is not visible to the cutover's role, so the walsender's identity (pid, backend_start) cannot be read. Postgres hides backend_start of another role's backend unless the role has the privileges of pg_read_all_stats. |
 | `migrate.output_exists` | AlreadyExists | CodeOutputExists is raised when the output directory is not empty and overwriting was not requested. |
 | `migrate.output_unwritable` | Unavailable | CodeOutputUnwritable is raised when the output directory or a file in it cannot be written. |
+| `orchestrator.commit_failed` | Unavailable | CodeCommitFailed is raised when the database refused the transaction that holds a pipeline, connector or processor change. The change was rolled back: the stored configuration and the in-memory state are both what they were before the request, so it is safe to retry. |
 | `orchestrator.connector_has_processors_attached` | FailedPrecondition | CodeConnectorHasProcessorsAttached is raised when a connector cannot be deleted because it still has processors attached. |
 | `orchestrator.immutable_provisioned_by_config` | FailedPrecondition | CodeImmutableProvisionedByConfig is raised when a pipeline, connector, or processor provisioned by a config file is mutated through the API instead of the config file. |
 | `orchestrator.invalid_processor_parent_type` | InvalidArgument | CodeInvalidProcessorParentType is raised when a processor's parent is neither a pipeline nor a connector. |
+| `orchestrator.pipeline_config_busy` | Aborted | CodeBusy is the code of a config write refused because another write to the same pipeline held its write lock for the whole wait (5 seconds). Nothing was written; the call can be retried. It is registered here, not in the orchestrator, because both the orchestrator and provisioning (the Kafka Connect REST adapter's writes) are refused with it. |
 | `orchestrator.pipeline_has_connectors_attached` | FailedPrecondition | CodePipelineHasConnectorsAttached is raised when a pipeline cannot be deleted because it still has connectors attached. |
 | `orchestrator.pipeline_has_processors_attached` | FailedPrecondition | CodePipelineHasProcessorsAttached is raised when a pipeline cannot be deleted because it still has processors attached. |
+| `orchestrator.plugin_required` | InvalidArgument | CodePluginRequired is raised when an update names no plugin and the entity has none stored to keep, so the update would leave it with an empty plugin that can be neither started nor updated. |
 | `orchestrator.redacted_setting_plugin_changed` | InvalidArgument | CodeRedactedSettingPluginChanged is raised when an update sends "***" for a setting while changing the plugin (including only its version). A stored value, typically a credential, is never carried to a different plugin; the update must send real values. |
 | `orchestrator.redacted_setting_with_other_changes` | InvalidArgument | CodeRedactedSettingWithOtherChanges is raised when an update sends "***" (keep the stored value) for a setting while any other setting in the same update changes: a different value, an added key, or a removed key. A stored value is kept only by a pure round trip, so an update that repoints a host or URL cannot also ask Conduit to send the stored credential there. The update must send real values. |
 | `orchestrator.redacted_setting_without_stored_value` | InvalidArgument | CodeRedactedSettingWithoutStoredValue is raised when an update sends the redacted placeholder "***" for a setting that has no stored value. "***" in an update means "keep the stored value"; with nothing stored there is nothing to keep, and storing "***" itself would silently break the setting. |
@@ -2572,6 +2891,7 @@ Author: Meroxa, Inc.
 | `pipeline.config_changing` | Unavailable | CodePipelineConfigChanging is raised when a pipeline start is refused because an update, delete or connector/processor change on that pipeline is writing its config. Starting inside that window would build the run from a half-applied config, or for a pipeline that is being deleted. The change is a short store write, never a node operation. Unavailable: retry the start shortly. |
 | `pipeline.config_persist_unknown` | Unavailable | CodeConfigPersistUnknown is raised when a pipeline create, update or delete could not be confirmed in the pipeline store: the write timed out, was retried once, and timed out again. The store may or may not hold the change, and until the next start this instance's view of the pipeline may differ from it; the next start loads what the store holds. Unavailable: check the database, then get the pipeline after the next start and repeat the change if it is missing. |
 | `pipeline.destination_empty_ack_flood` | Aborted | CodeDestinationEmptyAckFlood is returned when a destination sends maxConsecutiveEmptyAcks (1000) consecutive ack responses that each carry no ack while the engine is waiting for acks: the 1000th such response fails the write.  The connector protocol does not require a response to carry at least one ack, so an empty response is legal and the engine tolerates a bounded run of them. The bound is engine policy, not protocol enforcement: without it a destination that keeps answering with empty responses would keep the writer spinning on its receive loop forever. Nothing is acked upstream before this error is returned, so every unacked record is redelivered on restart (invariant 3). |
+| `pipeline.destination_withheld_acks` | Aborted | CodeDestinationWithheldAcks is returned when a destination has had the most records the engine will write ahead of acknowledgements outstanding ((maxInFlightFlushes+2) x the effective batch size, 12000 by default) and has sent no acknowledgement for destinationStallTimeout (one minute).  The engine writes ahead of acks so a destination that holds records and acknowledges only when it has seen enough of them can make progress, but it cannot know that threshold. A destination whose threshold is above the bound would otherwise wait for records the engine will not send. Nothing is acked upstream for the unacknowledged records before this error is returned, so they are redelivered on restart (invariants 1 and 3). |
 | `pipeline.dlq_not_recoverable` | FailedPrecondition | CodePipelineDLQNotRecoverable is raised when a pipeline's dead-letter queue cannot preserve the record content, so a record routed to it would be unrecoverable (invariant 3: at-least-once, no silent drop). Today that is the built-in log connector without payload:true when nacked records are routed to it (window-nack-threshold above 0, or window-size 0); it logs only hashes, so a nacked record's key and payload are lost. The default DLQ (window-size 1, threshold 0) routes no records and is not refused. The operator must configure a destination that stores the record, set payload:true on builtin:log explicitly, or set the nack threshold to 0 so a nack stops the pipeline instead. |
 | `pipeline.duplicate_source_position` | FailedPrecondition | CodeDuplicateSourcePosition is returned when a single batch read from a source contains two or more records carrying identical position bytes, and that batch is fanned out to multiple destinations.  A position is a record's identity: multiAckNacker keys its per-position unanimity tally on it, and connector.Source.Ack advances the persisted position from it. Two records sharing one position make those two things ambiguous — the tally cannot tell the records apart, so one of them could never reach unanimity, and because positions are released to the source strictly in order (invariant 4), a single unresolvable slot silently stops the WHOLE batch from ever being acked. The pipeline would keep running, reading and writing records, while its source position never advanced and no error was ever surfaced.  Failing loudly here is deliberate. At-least-once is not violated by the stall (nothing is acked, so nothing is lost — the records replay on restart), but a silent, unbounded liveness failure is far worse for an operator than a clear error naming the offending connector behaviour. Emitting duplicate positions within one batch is a connector contract violation, so this is a user-actionable error, not an internal assertion. |
 | `pipeline.empty_source_position` | FailedPrecondition | CodeEmptySourcePosition is returned when a batch about to be acked to the source contains a record with an empty/nil position.  connector.Source.Ack persists State.Position = p[len(p)-1] unconditionally, so acking an empty position OVERWRITES the durable source position with nothing: on restart the source resumes from an empty position — a full re-snapshot for Postgres, offset 0 for file/Kafka. That is an invariant-2 (monotonic, crash-safe positions) violation.  There are two distinct causes, and the suggestion names both because they call for different fixes.  The one reachable today is a SOURCE CONNECTOR emitting a record with an empty position, which is then acked or nacked. Nothing in the read path validates positions, so it reaches Worker.Ack/Worker.Nack unaltered. Like CodeDuplicateSourcePosition, that is a connector contract violation — every record must carry a distinct, non-empty position.  The second is a processor-chain shape: Batch.SplitRecord gives every piece after the first a nil position, so a sub-batch covering only the tail of a split run collapses to nils. On the ack path this is reachable; on the nack path the run ledger currently withholds split members and forwards the run's own non-nil origPos instead, so the guard there is a contract check rather than a live route. |
@@ -2583,6 +2903,7 @@ Author: Meroxa, Inc.
 | `pipeline.name_missing` | InvalidArgument | CodePipelineNameMissing is raised when a pipeline config is missing the required name field. |
 | `pipeline.not_running` | FailedPrecondition | CodePipelineNotRunning is raised when an operation requires the pipeline to be running, but it is currently stopped. |
 | `pipeline.record_exceeds_max_receive_size` | FailedPrecondition | CodeRecordExceedsMaxReceiveSize is the error a record is nacked with when its encoded request alone is larger than connectors.max-receive-record-size, the largest request a standalone destination connector accepts.  Sent anyway, such a record does not come back as a per-record nack: the connector's gRPC server rejects the request and closes the whole stream, and because a restart replays the same record the pipeline would stall on it. The engine nacks it before the Write instead, so the dead-letter queue policy decides what happens (the default stops the pipeline with this error; a DLQ with a budget keeps the record). Nothing is silently dropped (invariant 3). |
+| `pipeline.record_recovery_exhausted` | FailedPrecondition | CodeRecordRecoveryExhausted is raised when a source's records were nacked and not taken by the dead-letter queue for pipelines.error-recovery.max-same-record-retries recoveries in a row with no record of that source acked in between, and the pipeline is degraded instead of recovering again (#2997). Nothing was acked or dropped: the source position is where it was, so the record is read again after the operator fixes the cause and starts the pipeline. |
 | `pipeline.retry_not_converging` | FailedPrecondition | CodeRetryNotConverging is returned when Worker.doTask's RecordFlagRetry self-recursion (see worker.go's retryAttempt) detects that a processor is not making progress on a retried sub-batch, or has exceeded the hard iteration cap that backstops that detection.  ProcessorTask.Do marks a sub-batch RecordFlagRetry for exactly those records the processor returned NO result for, then Worker.doTask re-feeds that sub-batch to the same task. If the same records come back unresolved again and again, the recursion is a fixpoint: it would recurse forever, growing the goroutine stack without bound until it hit Go's 1GB limit and crashed the ENTIRE process - not just the offending pipeline - with an unrecoverable fatal error. See #2726.  What actually triggers this, and what does NOT: a processor that simply returns FEWER records than it received is NOT this condition. ProcessorTask.Do rejects an empty result and pads exactly len(in)-len(out) entries, so such a processor shrinks the retry group every round and converges normally - a size threshold or a rate-limit path that returns partial results is fine. The reachable trigger is a record that comes back with no result AT ALL: for a standalone (WASM) processor, a ProcessedRecord whose Record oneof is unset, which in practice means a malformed or version-mismatched plugin.  This is fixed loudly instead of silently: nothing in the un-converged sub-batch (or anything after it in the same batch - Worker.doTask's tainted loop never advances its cursor past a Retry group it recursed into) is ever acked or nacked before this error is returned, so every record in it is redelivered on restart (invariant 3). No source position is corrupted or skipped (invariant 2). |
 | `pipeline.running` | FailedPrecondition | CodePipelineRunning is raised when an operation requires the pipeline to be stopped, but it is currently running. |
 | `pipeline.shared_destination_poisoned` | Aborted | CodeSharedDestinationPoisoned is returned when a worker in an N-source pipeline (slice 3b) tries to enter a shared destination subtree that a PREVIOUS pass already poisoned, after an error left the shared destination's single gRPC ack stream desynchronized. See Worker.doTask's poisoning store/check for the mechanics, and the adversarial-review finding this closes (H2, docs/design-documents/20260801-archv2-multiconnector-nsource.md).  This is a Tier-1 invariant-1 backstop, not merely retry hygiene. DestinationTask.Do writes a batch and reads back exactly that many acks off the destination's single gRPC stream, matching each ack to the position it just sent in strict send order; if Do returns early on an Ack() error, whatever acks were still queued behind it are never read by THIS pass. Without this check, the very next worker to acquire the shared boundary's mutex would read those leftover acks as if they were its own - and connector-defined positions are only unique WITHIN a source, so two sources emitting byte-identical position bytes (routine: two file sources, two offset-based connectors, ...) would make validateAcks' byte-for-byte comparison PASS, silently acking records upstream that this worker's own destination write never durably confirmed.  Recovering from this requires a full pipeline restart (a fresh Sink, a fresh gRPC stream, and therefore a fresh, unpoisoned TaskNode) - which is exactly what happens once this error propagates through Worker.Do/lifecycle-poc.Service.runPipeline's existing tomb-kill and recovery/degrade classification, so no special-casing is needed beyond returning this error from doTask. |
@@ -2598,12 +2919,22 @@ Author: Meroxa, Inc.
 | `plugin.builtin_schema_unscoped` | Internal | CodeBuiltinSchemaUnscoped is raised when a built-in connector or processor calls the SDK schema service (schema.Get or schema.Create) with a context that was not derived from a call Conduit made into that plugin, so Conduit cannot tell which runtime's schema registry the call belongs to. The call is refused rather than answered from another runtime's registry. It indicates a bug in the plugin (for example a goroutine started with context.Background() that resolves schemas): pass the context Conduit hands to Open, Read, Write or Process down to schema calls. Internal: a plugin bug, not a configuration problem. |
 | `plugin.standalone_env_passed` | FailedPrecondition | CodeEnvPassedToPlugins is the stable code carried by the startup log event and by the `plugins.standalone_env` doctor finding when the host environment contains variables that standalone connector plugin processes will inherit and whose names look like credentials or configuration secrets. Operators can alert on the log field `code` or on the doctor finding code. By design this is a log/finding code, not an error code: no API or CLI call fails with it. It is registered in conduiterr so the code set that llms.txt publishes, and that alerting can rely on, stays complete. |
 | `plugin.standalone_env_stripped` | FailedPrecondition | CodeEnvStripped is the stable code on the startup log event that lists the host environment variable names standalone plugins no longer receive. Like CodeEnvPassedToPlugins it is a log/finding code, not an API error code. |
+| `postgres.import.database_mismatch` | FailedPrecondition | postgres: import.database mismatch |
+| `postgres.import.offset_from_future` | FailedPrecondition | postgres: import.offset from future |
+| `postgres.import.partitioned_table_unsupported` | FailedPrecondition | CodePartitionedTableUnsupportedPG: the connector's schema and table lists select a partitioned table or a partition. Debezium filters a partitioned table's rows by the partition's own name (and publish.via.partition.root changes that), while a publication on a parent streams every partition, so the cutover cannot prove it captures the same rows and refuses before it creates anything. Exclude the partitioned tables and their partitions from the migration and move them by another route, or keep the connector on Debezium. Raised by the CLI itself, not passed through from the connector. |
+| `postgres.import.plugin_unsupported` | FailedPrecondition | postgres: import.plugin unsupported |
+| `postgres.import.publication_mismatch` | FailedPrecondition | postgres: import.publication mismatch |
+| `postgres.import.server_unpatched` | FailedPrecondition | The connector's refusals the CLI repeats before it creates anything, under the connector's own codes (the CLI passes them through unchanged). A server that cannot be proven safe fails closed here, not at Open. |
+| `postgres.import.server_unsupported` | FailedPrecondition | postgres: import.server unsupported |
+| `postgres.import.table_pattern_unsupported` | FailedPrecondition | CodeTablePatternUnsupportedPG: a pattern in the connector's schema.include.list, schema.exclude.list, table.include.list or table.exclude.list uses regex syntax that Java (Debezium) and Go do not evaluate identically, or that Go cannot compile. The pattern is refused rather than approximated, and nothing was evaluated: it says nothing about which tables Debezium captures. Rewrite the pattern with the accepted syntax the error lists, or list the tables explicitly. Raised by the CLI itself, not passed through from the connector. |
+| `postgres.import.tables_not_captured` | FailedPrecondition | postgres: import.tables not captured |
 | `processor.avro_encode.registry_unavailable` | Unavailable | CodeRegistryUnavailable is returned by avro.encode with schema.strategy fromRecord when the schema registry could not return the schema the record carries, or could not register the schema used to encode it. The record is not encoded with an inferred schema instead. |
 | `processor.avro_encode.schema_incompatible` | FailedPrecondition | CodeSchemaIncompatible is returned by avro.encode with schema.strategy fromRecord when the schema registry refuses the encoding schema under the compatibility rule of schema.fromRecord.subject, for example because the subject holds earlier autoRegister versions. Use a new subject, or change that subject's compatibility setting deliberately. |
 | `processor.avro_encode.schema_mismatch` | InvalidArgument | CodeSchemaMismatch is returned by avro.encode with schema.strategy fromRecord when a value does not fit the schema the record carries exactly: a different type, a number out of range, null in a non-null field, a value finer than the logical type (a decimal with more digits than its scale, a time in a date), or a key added or removed inside a nested record. The value is never coerced, truncated or filled with a default. A top-level field the data no longer has is not an error: it is dropped from the registered schema. Fix the processor that changed the value, or attach a schema that describes it. |
 | `processor.avro_encode.schema_unsupported` | FailedPrecondition | CodeSchemaUnsupported is returned by avro.encode with schema.strategy fromRecord when the record's schema metadata cannot be read (a subject without a version, or a version that is not a positive integer), when the schema it names is not an Avro record, or when the schema cannot be fitted to the record: an added field cannot be added to it, or a removed field defines a named type another field uses. |
 | `processor.egress_blocked` | PermissionDenied | CodeEgressBlocked is raised when a built-in processor (webhook.http, ollama.request, openai.*, cohere.*) is about to connect to an address that the dial-time guard refuses: a private, loopback, link-local, metadata, reserved or embedded-IPv4 address, whether given as an IP literal (in any encoding), reached through a DNS name, or reached through a redirect. The fix is for an operator to allow the specific host:port in processors.egress.builtin-allow and restart; it cannot be changed through the API. |
 | `processor.instance_not_found` | NotFound | CodeProcessorNotFound is raised when a referenced processor instance cannot be located. |
+| `processor.invalid_process_timeout` | InvalidArgument | CodeInvalidProcessTimeout is returned when sdk.process.timeout is not a positive Go duration. |
 | `processor.js_cyclic_output` | InvalidArgument | CodeJSCyclicOutput is raised when the record a script returns contains a map or slice that holds itself, directly or through other values (for example `record.Payload.After["self"] = record.Payload.After`). Such a record cannot be cloned, encoded or walked: every recursive consumer would overflow the stack, which is a fatal runtime error that takes down every pipeline in the process. The record is not emitted. It fails like any other processor error: with a DLQ enabled it is routed to the dead-letter queue, otherwise the pipeline degrades. The message names the path where the cycle closes. |
 | `processor.js_output_limit_exceeded` | ResourceExhausted | CodeJSOutputLimitExceeded is raised when the record a script returns nests deeper than 10,000 levels, or expands to more than about 16.7 million map entries and slice elements once shared values are counted at each place they appear (a value referenced from many parents is copied once per parent by Record.Clone). Both would exhaust the stack or memory of the whole process in the next recursive consumer. The record is not emitted and nothing is truncated; it fails like any other processor error. ResourceExhausted: the output exceeds a fixed limit. |
 | `processor.js_script_not_regular` | InvalidArgument | CodeJSScriptNotRegular is raised when script.path (or a required module) is not a regular file: a FIFO would block the read forever and a device never ends. |
@@ -2615,11 +2946,18 @@ Author: Meroxa, Inc.
 | `processor.protobuf_decode.schema_compile` | InvalidArgument | CodeSchemaCompile is returned when the .proto source fails to compile. |
 | `processor.protobuf_decode.unknown_field` | InvalidArgument | CodeUnknownField is returned when the payload carries a field the schema does not declare and the policy is reject. |
 | `processor.protobuf_decode.wire_format` | InvalidArgument | CodeWireFormat is returned when the payload is not valid protobuf wire format for the schema. |
+| `processor.teardown_abandoned` | FailedPrecondition | CodeProcessorTeardownAbandoned is returned when an operation needs a processor whose earlier Teardown was abandoned (see [CodeProcessorTeardownTimeout]) and has not returned: starting, updating or deleting it, or live-reconfiguring its node. Conduit fails closed because a second plugin instance would run beside the stuck one, and a late Teardown would run concurrently with its replacement. The only remedy is to restart the Conduit process. If the stuck Teardown ever returns, the processor is released and the refusal ends. |
+| `processor.teardown_timeout` | DeadlineExceeded | CodeProcessorTeardownTimeout is logged and returned when a processor's Teardown did not return within its bound. The usual cause is a processor that panicked (and was recovered, see [CodeProcessorPanic]) while holding a lock its own Teardown needs, so Teardown can never return. The engine abandons the Teardown call and tears down the rest of the pipeline, so the source still checkpoints (invariant 7). Internal: the processor, not the configuration, is at fault. |
+| `processor.timeout` | DeadlineExceeded | CodeProcessorTimeout is returned when a processor did not finish a Process call within its time limit and the engine gave up on it (#2998). Today only standalone (WASM) processors raise it: their guest runs on a separate goroutine that the host can stop waiting for and, on a runtime built with close-on-context-done, can terminate.  Like [CodeProcessorPanic], the records of the call are nacked with this error, so the configured DLQ policy applies, and the pipeline then stops (Degraded): a guest that did not answer is in an unknown state and was terminated, so the processor is not called again. Deadline exceeded: the limit is a processor setting, not a bug in the engine.  The limit is the host-reserved processor setting sdk.process.timeout, a Go duration greater than zero (default 5m, read by Conduit and not sent to the guest; zero, negative or unparsable fails with processor.invalid_process_timeout). It applies to standalone processors only. To stop a hung guest, Conduit runs guests on a wazero runtime with close-on-context-done, which makes guest code about 3x to 5x slower per Process call (waived by the maintainer in #3487). Remedy for a slow but working guest: raise sdk.process.timeout. See docs/operations/processor-timeout.md. |
 | `provisioning.live_apply_unauthorized` | FailedPrecondition | CodeLiveApplyUnauthorized is raised by ApplyPlanLive when it refuses to apply a restart-class (EffectRestart) change to a currently-running pipeline because the caller did not authorize it — see ApplyPlanLive's allowRestartOnRunning parameter and docs/design-documents/20260708-live-server-deploy-apply.md, "Item 6 (reworked conservative): the data-path gate". The authorization is a process-level operator flag (conduit.Config.API.AllowLiveRestartApply), never a value the RPC caller/agent can set directly — see pkg/http/api/pipeline_v1.go's ApplyPipeline handler, the only caller that can set allowRestartOnRunning to true. |
 | `provisioning.multi_pipeline_file` | InvalidArgument | CodeMultiPipelineFile is raised when a file resolves to more than one pipeline document. Wave 2 (per the design doc's Scope boundary) supports exactly one pipeline per file — multi-pipeline-file orchestration is deferred alongside `--remote`. |
 | `provisioning.pipeline_id_duplicate` | InvalidArgument | CodePipelineIDDuplicate is raised when two pipeline documents — in the same file or across files — declare the same pipeline ID.  It is distinct from config.CodeIDDuplicate, which config.Validate raises for a connector/processor ID collision *within* a single pipeline document: that check has the whole document in hand. A pipeline-ID collision spans documents (and files), which config.Validate never sees (it validates one config.Pipeline at a time) — detecting it is the job of whatever collects pipelines across a directory: today that's Service.findDuplicateIDs (a bare sentinel, ErrDuplicatedPipelineID, since it only needs to skip the offending pipelines during provisioning) and the offline `conduit pipelines validate` engine (cmd/conduit/internal/validate, which needs a real code + configPath per finding for its report). |
+| `provisioning.pipeline_origin_unknown` | FailedPrecondition | CodePipelineOriginUnknown is reported (logged at error level with the pipeline id, and set as the pipeline's error) when Init finds a ProvisionTypeConfig pipeline that is not in the pipelines directory and cannot prove who created it. Init keeps the pipeline with its connectors and stored positions and marks it stopped (StatusUserStopped): it is neither deleted nor resumed, since deleting could drop a deployed pipeline's positions and resuming could keep data flowing that someone removed the file to stop. `conduit pipelines apply <file> --yes` records the pipeline as deployed, after which it can be started. See origin.go. |
 | `provisioning.pipeline_running` | FailedPrecondition | CodePipelineRunning is raised by ApplyPlan when it refuses to mutate a pipeline that is currently running (Invariant 7 — see plan.go's isRunningStatus and the design doc's AC-13). The fix is on the caller's side (stop the pipeline first), matching FailedPrecondition's exit-code-2 classification (pkg/conduit/exitcode), not an environment failure. |
 | `provisioning.plan_stale` | FailedPrecondition | CodePlanStale is raised by ApplyPlan when the caller-presented plan hash does not match the hash of the freshly recomputed Plan — the config file or the live pipeline state changed since the plan was shown and approved. See docs/design-documents/20260708-cli-pipeline-deploy-apply.md §2 ("Token replay / TOCTOU"): this is the safety gate that makes the plan-hash token real rather than theater. |
+| `provisioning.position_reset_refused` | FailedPrecondition | CodePositionResetRefused is raised when a plan or a pipelines.path change would delete a stored source position and the operator did not opt in. ApplyPlan and ApplyPlanLive raise it unless the caller passed WithPositionReset (the CLI's --allow-position-reset, per reviewed plan). Startup provisioning raises it unless the pipeline is listed in the server flag --pipelines.allow-position-reset (config key pipelines.allow-position-reset, environment variable CONDUIT_PIPELINES_ALLOW_POSITION_RESET), and then leaves the pipeline stopped. FailedPrecondition: the fix is on the operator's side, and the plan itself says what is dropped. |
+| `provisioning.refused_pipeline_not_restarted` | Unavailable | CodeRefusedPipelineNotRestarted is raised when an API change was refused after the pipeline had been stopped for it (a position appeared since the preflight), and restarting the pipeline on its old config failed. Nothing was changed and the position is intact, but the pipeline is stopped. |
+| `provisioning.server_too_old` | FailedPrecondition | CodeServerTooOld is raised when the Conduit server answers a plan without position accounting: it predates this CLI's connector id format and cannot say whether a plan drops a source position. FailedPrecondition: the fix is to upgrade the server (or use the CLI version that matches it). |
 | `provisioning.standalone_unsafe` | FailedPrecondition | CodeStandaloneUnsafe is raised when NewLocalService refuses to construct a standalone PlanApplier because it cannot make apply's running-pipeline safety check (Invariant 7 / AC-13) trustworthy for the configured store — see NewLocalService's doc. |
 | `registry.ambiguous_uninstall` | InvalidArgument | CodeAmbiguousUninstall is raised when "uninstall <name>" is given with no version and more than one version of that name is installed (§3.1 — a new behavior versus every original step-plan, introduced by the manifest's name@version key change). |
 | `registry.archive_invalid` | Internal | CodeArchiveInvalid is raised when a downloaded archive has zero or more than one candidate executable, a path-traversal entry, or a symlink entry. |
@@ -2673,6 +3011,9 @@ Author: Meroxa, Inc.
 | `sdk.batch.drain_semantics_pending` | InvalidArgument | CodeSDKBatchDrainSemanticsPending: an explicit sdk.batch.size above 0 with sdk.batch.delay 0 waits for a full batch today and will mean "return what is already queued" in a later SDK release. |
 | `sdk.batch.size_defaulted` | InvalidArgument | CodeSDKBatchSizeDefaulted: sdk.batch.delay was set while sdk.batch.size is 0, so the SDK substituted a bounded batch size. |
 | `sdk.batch.unbounded_wait` | InvalidArgument | CodeSDKBatchUnboundedWait: sdk.batch.size above 0 with sdk.batch.delay 0 waits for a full batch with no deadline, so a sparse source can hold records unsent and unacked indefinitely. |
+| `smt.record_rejected` | FailedPrecondition | CodeSMTRecordRejected is the code the error processor raises when its "code" setting is smt.record_rejected. `conduit migrate kafka-connect` sets it on the error processors it emits for a record that Kafka Connect itself fails (a ValueToKey on a null value, an InsertField onto a field that exists), so the migrated chain stops the way a Kafka Connect task with errors.tolerance=none stops.  It is on the engine-fatal list (pkg/lifecycle/enginefatal): under the default DLQ (threshold 0) the pipeline degrades once on this code instead of reading the same record again forever. The condition that fires the processor is a function of the record and the pipeline configuration only. |
+| `store.durability_unsupported` | FailedPrecondition | CodeStoreDurabilityUnsupported is a startup error: the badger state store cannot make a commit power-loss durable on the data directory's volume (macOS volume without F_FULLFSYNC). The commons error code is BADGER_DURABILITY_UNSUPPORTED. Fix: a local volume for db.badger.path, or db.allowUnsyncedCommits. |
+| `store.not_durable` | FailedPrecondition | CodeStoreNotDurable is a startup error: the Postgres state store's server reports fsync=off or synchronous_commit=off, so a commit can be lost on a server crash after Conduit released the upstream ack. Fix is on the server. |
 
 ## 4. MCP tool catalog (16)
 

@@ -15,7 +15,7 @@
 package smt
 
 import (
-	"strconv"
+	"sort"
 	"strings"
 
 	"github.com/conduitio/conduit/pkg/kcmigrate"
@@ -118,6 +118,17 @@ type Processor struct {
 	// a schema extracted from the reshaped data as a new version of the
 	// source's subject (design, "Schema metadata after reshaping").
 	Reshapes Side
+	// NeedsDecoded is the side whose fields the processor's Condition reads.
+	// A source that attaches a schema (builtin:postgres always does) hands
+	// the chain that side as raw encoded bytes, and the engine evaluates a
+	// condition on the record as it is, before the processor decodes it, so
+	// a condition that tests a field sees no structured data and is false.
+	// Before such a processor the chain removes the side's schema subject and
+	// version under the SMT's own predicate only, not the processor's
+	// condition: the first processor to drop them decodes the side for every
+	// processor after it, so the condition then sees the fields. The record
+	// leaves as structured data without a schema, as it does for Reshapes.
+	NeedsDecoded Side
 }
 
 // Refusal says why an SMT, or one of its keys, is not translated. Every
@@ -137,14 +148,53 @@ type Refusal struct {
 type Registry struct {
 	Transforms map[string]Translator
 	Predicates map[string]PredicateTranslator
+	// AssumeSupported is for tests with fixture translators on a fixture
+	// connector class: it marks every class Supported. Builtin never sets it,
+	// and neither the CLI nor the MCP tool can, so production keeps the
+	// default deny of Env.Supported.
+	AssumeSupported bool
 }
 
-// Builtin returns the translators this version ships. It has none yet: a
-// translator is added together with the Kafka Connect oracle output that
-// proves it exact (design, "Tests"), so until then every SMT class is
-// refused with its reason from the smt data.
+// Builtin returns the translators this version ships: Filter, the
+// predicates, RegexRouter (design B4a), ReplaceField, ExtractField and
+// ExtractNewRecordState (B4b), and InsertField, ValueToKey and HoistField (B5). A translator is added together
+// with the Kafka Connect oracle output that proves it exact (design, "Tests";
+// tests/migrate/smt-oracle/replay/translators_test.go refuses to let a class
+// be translated without its diff), so every other SMT class is refused with
+// its reason from the smt data. Builtin never sets AssumeSupported.
 func Builtin() *Registry {
-	return &Registry{Transforms: map[string]Translator{}, Predicates: map[string]PredicateTranslator{}}
+	return &Registry{
+		Transforms: map[string]Translator{
+			classFilter:                translateFilter,
+			classRegexRouter:           translateRegexRouter,
+			classReplaceField:          translateReplaceField,
+			classExtractField:          translateExtractField,
+			classExtractNewRecordState: translateExtractNewRecordState,
+			classInsertField:           translateInsertField,
+			classValueToKey:            translateValueToKey,
+			classHoistField:            translateHoistField,
+		},
+		Predicates: map[string]PredicateTranslator{
+			classTopicNameMatches:  translateTopicNameMatches,
+			classHasHeaderKey:      translateHasHeaderKey,
+			classRecordIsTombstone: translateRecordIsTombstone,
+		},
+	}
+}
+
+// Classes returns the SMT and predicate classes that have a translator, without
+// their $Key/$Value suffix, each list sorted. It reads the registry, so help
+// text and docs that list the translated classes cannot drift from the code.
+func (r *Registry) Classes() (transforms, predicates []string) {
+	for c := range r.Transforms {
+		transforms = append(transforms, c)
+	}
+	for c := range r.Predicates {
+		predicates = append(predicates, c)
+	}
+	sort.Strings(transforms)
+	sort.Strings(predicates)
+	return transforms, predicates
 }
 
 // Side is the part of a record an SMT operates on, from its class suffix.
@@ -164,7 +214,7 @@ const (
 func (s Side) Field() string {
 	switch s {
 	case SideKey:
-		return ".Key"
+		return refKey
 	case SideValue:
 		return AfterImage
 	case SideNone:
@@ -258,6 +308,7 @@ type Chain struct {
 	topic     string
 	known     bool
 	unwrapped bool
+	topicRead bool // a translator asked for the topic: Env.TopicGuard applies
 }
 
 // Scope is rules.ScopeSource or rules.ScopeSink: whether the chain runs in
@@ -322,7 +373,28 @@ func (c *Chain) Capability(role string) Capability {
 // pipeline (without the braces), and false when the connector rules left it
 // unset or it cannot be read as one pipeline. A translator that reads the
 // topic must refuse when it is unknown.
-func (c *Chain) Topic() (string, bool) { return c.topic, c.known }
+func (c *Chain) Topic() (string, bool) {
+	c.topicRead = true
+	return c.topic, c.known
+}
+
+// TopicRefusal is the refusal of an SMT that reads or writes the topic when
+// Topic reports it unknown: Env.TopicUndefined says why.
+func (c *Chain) TopicRefusal() *Refusal {
+	why := c.env.TopicUndefined
+	if why == "" {
+		why = "The topic of the records this chain sees is not defined for this connector."
+	}
+	return &Refusal{
+		Code:   kcmigrate.CodeSMTUnsupported.Reason(),
+		Reason: why + " An SMT that reads or rewrites the topic cannot be translated without it.",
+		Fix:    "Keep this connector on Kafka Connect, or remove the transform if the destination's own naming is acceptable.",
+	}
+}
+
+// MirrorMetadata reports whether the Kafka source runs with
+// emitMirrorMetadata (Env.SourceMirror).
+func (c *Chain) MirrorMetadata() bool { return c.env.SourceMirror }
 
 // SetTopic replaces the topic expression for the transforms after this
 // one, as RegexRouter does. It takes effect only if the translator's result
@@ -379,27 +451,54 @@ func FieldPresent(s Side, name string) string {
 	if s.Field() == "" {
 		return ""
 	}
-	return `and (eq (printf "%T" ` + s.Field() + `) "opencdc.StructuredData") (hasKey ` + s.Field() + ` ` + strconv.Quote(name) + `)`
+	return `and (eq (printf "%T" ` + s.Field() + `) "opencdc.StructuredData") (hasKey ` + s.Field() + ` ` + Lit(name) + `)`
+}
+
+// FieldPresentAt is FieldPresent for a record image reference such as
+// .Payload.Before: true when the image holds structured data with the
+// top-level field name. name must be a plain identifier (fieldName).
+func FieldPresentAt(image, name string) string {
+	return `and (eq (printf "%T" ` + image + `) "opencdc.StructuredData") (hasKey ` + image + ` ` + Lit(name) + `)`
 }
 
 // FailRecord returns an error processor that fails every record matching
 // cond, with a fixed message (no record value), for a record Kafka Connect
 // fails too: the record goes to the DLQ or halts the pipeline per
 // errors.tolerance, never silently through (invariant 3).
+//
+// The processor carries the code smt.record_rejected, which is on the
+// engine-fatal list (pkg/lifecycle/enginefatal): under the default DLQ
+// (threshold 0) the pipeline degrades with the code, as a Kafka Connect task
+// with errors.tolerance=none stops, instead of reading the record again
+// forever (A4 of docs/design-documents/20261110-kafka-connect-smt-pack.md).
+// Every migrate pipeline's reference behaviour is errors.tolerance=none
+// (errors.tolerance=all is blocking). message must name the transform alias,
+// so the degraded status says which link rejected the record. cond must read
+// only the record: the engine-fatal argument for the code rests on it.
 func FailRecord(cond, message string) Processor {
-	return Processor{Plugin: "error", Condition: cond, Settings: map[string]string{"message": strings.ReplaceAll(strings.ReplaceAll(message, "{{", "{ {"), "}}", "} }")}}
+	return Processor{Plugin: "error", Condition: cond, Settings: map[string]string{
+		"code":    RecordRejectedCode,
+		"message": TemplateText(message),
+	}}
 }
+
+// RecordRejectedCode is the value of the error processor's "code" setting
+// that FailRecord emits. It is the reason of impl.CodeSMTRecordRejected; a
+// test pins the two together, so this package does not import the processor
+// implementations.
+const RecordRejectedCode = "smt.record_rejected"
 
 // RegexRoute returns the topic pipeline of a RegexRouter over the topic
 // pipeline t: when the whole topic matches the pattern, the first match
-// from the start is replaced, as Kafka Connect's matches() then
-// replaceFirst() does (a|ab on ab replaces a, giving Xb); otherwise the topic
+// from the start is replaced, as Kafka Connect's matches() then replaceFirst()
+// does (a|ab on ab replaces a, giving Xb); otherwise the topic
 // is kept. Anchoring only at the start makes RE2's leftmost-first match the
 // one Java's replaceFirst finds. pattern and replacement must already be
-// translated to RE2 and Go's expansion syntax, and contain no backtick;
-// they are written as raw strings, since "\d" is a template parse error.
+// translated to RE2 and Go's expansion syntax; they are written as template
+// string literals by Lit, the one place a config value becomes template
+// source, so no value can end its literal and add template code.
 func RegexRoute(pattern, replacement, t string) string {
-	return "ternary (regexReplaceAll `^(?:" + pattern + ")` (" + t + ") `" + replacement + "`) (" + t + ") (regexMatch `^(?:" + pattern + ")$` (" + t + "))"
+	return "ternary (regexReplaceAll " + Lit("^(?:"+pattern+")") + " (" + t + ") " + Lit(replacement) + ") (" + t + ") (regexMatch " + Lit("^(?:"+pattern+")$") + " (" + t + "))"
 }
 
 // Not negates a condition pipeline.
@@ -441,7 +540,7 @@ func TopicPipeline(setting string) (string, bool) {
 	case s == "":
 		return "", false
 	case !strings.Contains(s, "{{") && !strings.Contains(s, "}}"):
-		return strconv.Quote(s), true // Go template string literals are Go string literals
+		return Lit(s), true
 	case strings.HasPrefix(s, "{{") && strings.HasSuffix(s, "}}") && strings.Count(s, "{{") == 1 && strings.Count(s, "}}") == 1:
 		inner := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(s, "{{"), "}}"))
 		if inner == "" || strings.HasPrefix(inner, "-") || strings.HasSuffix(inner, "-") {

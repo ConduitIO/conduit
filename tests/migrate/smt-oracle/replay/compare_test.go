@@ -118,6 +118,31 @@ func TestNormalize_Toast(t *testing.T) {
 	}
 }
 
+// TestNormalize_Wrapper: after a HoistField the columns sit one level down,
+// and Wrapper moves the normalizations there. Without it the two
+// representations are reported as different, and a column outside the wrapper
+// is not normalized.
+func TestNormalize_Wrapper(t *testing.T) {
+	cols := Options{DecimalFields: map[string]int{"price": 2}, ToastAbsent: true}
+	wrapped := cols
+	wrapped.Wrapper = "row"
+	kc := `{"row": {"id": 1, "price": 12.5, "big": "__debezium_unavailable_value"}}`
+	cd := `{"row": {"id": 1, "price": "25/2"}}`
+	if d := diffValues("value", norm(t, wrapped, kc), norm(t, wrapped, cd)); len(d) != 0 {
+		t.Fatalf("the wrapped columns must normalize: %v", d)
+	}
+	if d := diffValues("value", norm(t, cols, kc), norm(t, cols, cd)); len(d) == 0 {
+		t.Fatal("without Wrapper the columns inside the wrapper must differ")
+	}
+	// Only the named wrapper is entered, and a real difference inside it is kept.
+	if d := diffValues("value", norm(t, wrapped, `{"row": {"price": 12.5}, "price": 12.5}`), norm(t, wrapped, `{"row": {"price": "25/2"}, "price": "25/2"}`)); len(d) != 1 {
+		t.Fatalf("a column outside the wrapper must not be normalized: %v", d)
+	}
+	if d := diffValues("value", norm(t, wrapped, `{"row": {"price": 12.5}}`), norm(t, wrapped, `{"row": {"price": "13/1"}}`)); len(d) != 1 {
+		t.Fatalf("a different value inside the wrapper must differ: %v", d)
+	}
+}
+
 func TestNumbersCompareByValue(t *testing.T) {
 	// Conduit widens integers and has no float32: 5 and 5.0 are the same number.
 	a, _ := decodeNumbers([]byte(`{"n": 5}`))

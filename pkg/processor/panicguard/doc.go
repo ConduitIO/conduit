@@ -26,6 +26,12 @@
 // recovering per record deep inside processors would hide the bug and leave the
 // engine unable to say which processor failed.
 //
+// The package also owns [CodeProcessorTimeout], the code a standalone processor
+// puts on the error records of a Process call it gave up on (#2998), and
+// [Unusable] and [UnusableResult], which let the node boundary treat that
+// failure like a panic: nack, then stop calling the processor. See
+// docs/design-documents/20261202-wasm-process-timeout.md.
+//
 // Invariants:
 //   - A recovered panic is never silent. It is logged at error level with the
 //     processor ID, the phase and the panic value, and returned as a

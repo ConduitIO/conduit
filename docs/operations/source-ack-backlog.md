@@ -3,7 +3,9 @@
 A source connector's `Ack` is bounded (#3446). Conduit holds every position that a source has acked until the
 connector's plugin has received that ack. The plugin receives acks one position at a time. If the pipeline delivers
 records faster than the plugin takes acks, the held positions would otherwise grow until the process ran out of
-memory. Instead, once 40,000 positions are held, `Ack` waits for the plugin to catch up. The pipeline then runs at the
+memory. Instead, once 40,000 positions or 128 MiB of position bytes are held, `Ack` waits for the plugin to catch up.
+The byte bound never admits less than two of the largest single `Ack`s, and a single `Ack` larger than the bound is
+admitted alone. The pipeline then runs at the
 plugin's ack rate, and memory stays bounded.
 
 This is not a fault. It means the plugin's ack rate is the pipeline's bottleneck.
@@ -28,11 +30,12 @@ that change, an ack scans the position without decoding the history, except whil
 still reads every byte, so the cost grows with the position's size. From connector v0.24.0 (position version 6,
 `conduit-connector-postgres#482`) the entry is one 16-character hash per table, about half the size it was.
 
-Check `conduit_source_position_bytes_max` for that source. Memory held by a full backlog is about that number times
-40,000. For a Postgres source on v0.24.0 or later that is about 3.6 KB per position and 138 MiB at 50 tables, and about
-14 KB and 544 MiB at 200 tables; it still grows with the table count. On v0.23.x and earlier it was about twice that
-(about 290 MiB at 50 tables). The first run after upgrading to v0.24.0 can be larger, because positions written by
-earlier releases keep their longer entries until each table has been seen again.
+Check `conduit_source_position_bytes_max` for that source. The byte bound binds from about 3,355 B per position, which
+is about 46 Postgres tables on v0.24.0 or later: a 50-table source (about 3.6 KB per position) is held at about 37,000
+positions, and a 200-table source (about 14 KB) at about 9,400 positions, in both cases at 128 MiB. Positions still grow
+with the table count. On v0.23.x and earlier they were about twice that, so the bound binds earlier. The first run
+after upgrading to v0.24.0 can be larger, because positions written by earlier releases keep their longer entries until
+each table has been seen again.
 
 ### Alerts
 
@@ -42,10 +45,11 @@ Example Prometheus rules. The thresholds are starting points; tune them to the m
 groups:
   - name: conduit-source-ack-backlog
     rules:
-      # A full backlog would hold more than 256 MiB for this source. The bound
-      # is 40,000 positions, not bytes, so large positions mean large memory.
+      # The held position bytes are above 90% of the byte bound, so the byte
+      # bound, not the position count, is limiting this source. Dividing by the
+      # cap gauge keeps the rule right if the default changes.
       - alert: ConduitSourceAckBacklogMemoryHigh
-        expr: conduit_source_position_bytes_max * 40000 > 256 * 1024 * 1024
+        expr: conduit_source_ack_backlog_bytes / conduit_source_ack_backlog_bytes_cap > 0.9
         for: 10m
         labels:
           severity: warning
@@ -58,6 +62,11 @@ groups:
         for: 15m
         labels:
           severity: info
+      # An engine bug: the backlog counters drifted and were reset.
+      - alert: ConduitSourceAckAccountingError
+        expr: increase(conduit_source_ack_accounting_errors_total[1h]) > 0
+        labels:
+          severity: warning
 ```
 
 Pair the second rule with the pipeline's own throughput: a full backlog with no records moving is the next section.
@@ -69,6 +78,25 @@ Pair the second rule with the pipeline's own throughput: a full backlog with no 
   halves the position size.
 - If the backlog stays full while throughput falls to zero, the plugin has stopped taking acks. See the next
   section.
+
+## The pipeline is throttled by the byte cap
+
+### Symptom
+
+`conduit_source_ack_wait_seconds` has a non-zero rate with `reason="bytes"`, `conduit_source_ack_backlog_bytes` sits at
+`conduit_source_ack_backlog_bytes_cap`, and `conduit_source_ack_backlog` is below 40,000. The info log says
+`reason=bytes` with `held_bytes` and `cap_bytes`.
+
+### Diagnosis
+
+Positions are large because the source has many tables. Check `conduit_source_position_bytes_max`. An `Ack` that waits on
+bytes asks the persister to flush instead of waiting for its one second timer, so the wait is the plugin's ack rate,
+not the timer. With older Postgres connectors (position version 5) the positions are about twice the size and the bound
+admits about half as many.
+
+### Remediation
+
+Fewer tables per pipeline, or a newer connector. Do not raise anything: the bound is what keeps the process alive.
 
 ## The backlog is full and nothing moves
 

@@ -34,7 +34,13 @@ var update = flag.Bool("update", false, "rewrite each case's expected/ goldens f
 var recorder harness.Recorder
 
 func TestMain(m *testing.M) {
+	restore, err := installGoModBuildInfo()
+	if err != nil {
+		os.Stderr.WriteString("go.mod build info: " + err.Error() + "\n")
+		os.Exit(1)
+	}
 	code := m.Run()
+	restore()
 	if p := os.Getenv("MIGRATE_HARNESS_SUMMARY"); p != "" {
 		if err := recorder.WriteMarkdown(p); err != nil {
 			os.Stderr.WriteString(err.Error() + "\n")
@@ -314,6 +320,11 @@ func TestMigrate_MCPParity(t *testing.T) {
 	for _, c := range loadCorpus(t) {
 		t.Run(c.Rel, func(t *testing.T) {
 			name := "mcp/" + c.Rel
+			if f := harness.MCPWithheldFlag(c); f != "" {
+				// Not pending and not a pass: the tool has no such flag by decision,
+				// so there is no result to compare. No row is recorded.
+				t.Skipf("kc_migrate has no %s by decision (an agent must not turn a blocking report into a running pipeline); cmd/conduit/internal/mcp TestKCMigrate_ExposesNoAcceptanceFlags pins it", f)
+			}
 			track(t, name)
 			inputs, err := harness.InputKeys(c.Dir, c.Inputs())
 			if err != nil {

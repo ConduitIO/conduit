@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"runtime/debug"
 
+	sdk "github.com/conduitio/conduit-processor-sdk"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"google.golang.org/grpc/codes"
@@ -80,4 +81,51 @@ func recovered(ctx context.Context, logger log.CtxLogger, procID, phase string, 
 		Bytes("stack", stack).
 		Msg("processor panic stack")
 	return ce
+}
+
+// CodeProcessorTimeout is returned when a processor did not finish a Process
+// call within its time limit and the engine gave up on it (#2998). Today only
+// standalone (WASM) processors raise it: their guest runs on a separate
+// goroutine that the host can stop waiting for and, on a runtime built with
+// close-on-context-done, can terminate.
+//
+// Like [CodeProcessorPanic], the records of the call are nacked with this
+// error, so the configured DLQ policy applies, and the pipeline then stops
+// (Degraded): a guest that did not answer is in an unknown state and was
+// terminated, so the processor is not called again. Deadline exceeded: the
+// limit is a processor setting, not a bug in the engine.
+//
+// The limit is the host-reserved processor setting sdk.process.timeout, a Go
+// duration greater than zero (default 5m, read by Conduit and not sent to the
+// guest; zero, negative or unparsable fails with processor.invalid_process_timeout).
+// It applies to standalone processors only. To stop a hung guest, Conduit runs
+// guests on a wazero runtime with close-on-context-done, which makes guest code
+// about 3x to 5x slower per Process call (waived by the maintainer in #3487).
+// Remedy for a slow but working guest: raise sdk.process.timeout. See
+// docs/operations/processor-timeout.md.
+var CodeProcessorTimeout = conduiterr.Register("processor.timeout", codes.DeadlineExceeded)
+
+// Unusable reports whether err says the processor that returned it must not be
+// called again: it panicked ([CodeProcessorPanic]) or it was abandoned after a
+// timeout ([CodeProcessorTimeout]). Both engines use it at the processor node
+// boundary so a processor that fails this way is handled the same however the
+// failure reached the node, as a recovered panic or as an error record.
+func Unusable(err error) bool {
+	ce, ok := conduiterr.Get(err)
+	if !ok {
+		return false
+	}
+	return ce.Code == CodeProcessorPanic || ce.Code == CodeProcessorTimeout
+}
+
+// UnusableResult returns the first error in the error records of recs for which
+// [Unusable] is true, or nil. A processor reports a timeout as error records, not
+// as a panic, so the node boundary looks for it in what Process returned.
+func UnusableResult(recs []sdk.ProcessedRecord) error {
+	for _, r := range recs {
+		if er, ok := r.(sdk.ErrorRecord); ok && Unusable(er.Error) {
+			return er.Error
+		}
+	}
+	return nil
 }

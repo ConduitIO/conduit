@@ -25,6 +25,8 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
+	"github.com/conduitio/conduit/pkg/foundation/metrics"
+	"github.com/conduitio/conduit/pkg/foundation/metrics/measure"
 )
 
 const (
@@ -48,6 +50,11 @@ type Persister struct {
 	// package may swap it for a fakeClock before exercising delay-based
 	// behavior.
 	clock clock
+
+	// commitTimer observes how long each store transaction commit takes
+	// (conduit_persister_commit_seconds). One time.Now and one histogram
+	// observe per flushed transaction, never per record.
+	commitTimer metrics.Timer
 
 	connWg sync.WaitGroup
 
@@ -123,6 +130,29 @@ type persistData struct {
 	storeFunc func(context.Context) error
 }
 
+// PersisterOption configures a Persister.
+type PersisterOption func(*Persister)
+
+// persisterStores is the closed set of values of the store label of
+// conduit_persister_commit_seconds, matching the db.type values.
+var persisterStores = map[string]bool{"badger": true, "sqlite": true, "postgres": true, "inmemory": true}
+
+// persisterStoreOther is the store label of an unnamed or unknown store type.
+const persisterStoreOther = "other"
+
+// WithPersisterStoreType names the state store type (db.type) behind the
+// persister for the conduit_persister_commit_seconds label. A value outside
+// badger, sqlite, postgres and inmemory is reported as "other", so the label
+// stays low-cardinality.
+func WithPersisterStoreType(storeType string) PersisterOption {
+	return func(p *Persister) {
+		if !persisterStores[storeType] {
+			storeType = persisterStoreOther
+		}
+		p.commitTimer = measure.PersisterCommitTimer.WithValues(storeType)
+	}
+}
+
 // NewPersister creates a new persister that stores data into the supplied
 // database when the thresholds are met.
 func NewPersister(
@@ -130,8 +160,9 @@ func NewPersister(
 	db database.DB,
 	delayThreshold time.Duration,
 	bundleCountThreshold int,
+	opts ...PersisterOption,
 ) *Persister {
-	return &Persister{
+	p := &Persister{
 		logger: logger.WithComponent("connector.Persister"),
 		db:     db,
 		// persister should never retrieve data, the store does not need a builder
@@ -142,6 +173,13 @@ func NewPersister(
 
 		clock: realClock{},
 	}
+	for _, o := range opts {
+		o(p)
+	}
+	if p.commitTimer == nil {
+		p.commitTimer = measure.PersisterCommitTimer.WithValues(persisterStoreOther)
+	}
+	return p
 }
 
 // ConnectorStarted increases the number of connector this persister is
@@ -594,9 +632,22 @@ func (p *Persister) writeAttempt(ctx context.Context, batch map[string]persistDa
 			)
 		}
 	}
+	// Taken before the guard below, which must stay directly above Commit.
+	commitStart := time.Now()
+	// Invariants 1, 2, 3 and 5: the ack for these positions is released only
+	// after Commit returned nil, and Commit returning nil means the write is on
+	// stable storage (conduit-commons v0.14.0 badger and SQLite, a Postgres
+	// that passed the startup durability check). A failed commit, including a
+	// failed fsync, reaches every callback as an error and no ack is released.
+	// See docs/design-documents/20261202-durable-state-commits.md.
+	// guard: persister-no-ack-before-durable-commit tests=^TestPersister_AckedPositionsSurviveCrash$
 	if commitErr := tx.Commit(); commitErr != nil {
+		// A failed commit is observed too: a stalled fsync that ends in an
+		// error is the slowest commit there is.
+		p.commitTimer.UpdateSince(commitStart)
 		return -1, statePersistError("failed to commit connector batch", commitErr)
 	}
+	p.commitTimer.UpdateSince(commitStart)
 	return -1, nil
 }
 

@@ -1,0 +1,11 @@
+{
+  "name": "sink-delete-absent",
+  "connector.class": "io.confluent.connect.jdbc.JdbcSinkConnector",
+  "topics": "orders",
+  "connection.url": "jdbc:postgresql://postgres.internal.example:5432/shop",
+  "connection.user": "app",
+  "connection.password": "PLACEHOLDER_SECRET_DB_PASSWORD",
+  "pk.mode": "record_key",
+  "pk.fields": "id",
+  "insert.mode": "insert"
+}

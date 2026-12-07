@@ -27,7 +27,7 @@
     "translated": 7,
     "approximated": 1,
     "unsupported": 6,
-    "blocking": 11
+    "blocking": 12
   },
   "connectors": [
     {
@@ -109,9 +109,9 @@
           },
           "target": {
             "configPath": "/pipelines/0/connectors/0/settings/dsn",
-            "env": "KC_INVENTORY_CONNECTOR_DATABASE_PASSWORD"
+            "env": "KC_INVENTORY_CONNECTOR_SOURCE_DSN"
           },
-          "reason": "Becomes part of the source's dsn, as a variable.",
+          "reason": "Becomes part of the source's dsn, which is then one variable the operator writes whole (see the connection-variable note). The value goes into the variable KC_INVENTORY_CONNECTOR_SOURCE_DSN, which holds the whole dsn (see secrets.env.template).",
           "blocking": false,
           "secret": true
         },
@@ -163,7 +163,7 @@
             "pointer": "/config/table.include.list"
           },
           "code": "kc.key_unsupported",
-          "reason": "table.include.list entry .*aggregates is not a literal lowercase database.table name. Debezium reads entries as case-insensitive regular expressions and the source applies its own patterns to case-sensitive table names, so migrate cannot tell which tables the entry selects.",
+          "reason": "table.include.list entry .*aggregates is not a literal lowercase database.table name. Debezium reads entries as case-insensitive regular expressions, so migrate cannot tell which tables the entry selects.",
           "fix": "List the tables as lowercase database.table entries of letters, digits and underscores, or keep this connector on Kafka Connect.",
           "blocking": true
         },
@@ -198,8 +198,8 @@
             "file": "connector.json",
             "pointer": "/config/transforms"
           },
-          "code": "kc.smt_unsupported",
-          "reason": "The transform chain is not translated, so no processor of it is written: transform expandjson: migrate has no translation for this transform or predicate class; a custom class runs code migrate cannot read.",
+          "code": "kc.smt_class_unverified",
+          "reason": "The transform chain is not translated, so no processor of it is written: transform expandjson: Kafka Connect's transform behaviour is not verified for this connector (source plugin mysql). Even a transform that reshapes nothing, such as a Filter or a predicate, rests on premises about the records that are verified only for the Debezium Postgres source, the Kafka sink and the Kafka mirror source. This transform also has no translation: migrate has no translation for this transform or predicate class; a custom class runs code migrate cannot read.",
           "fix": "Make every transform of the chain translatable (see the entries of each), or keep this connector on Kafka Connect. With --accept-gaps the pipeline runs without any of the chain's transforms.",
           "blocking": true
         },
@@ -210,9 +210,9 @@
             "file": "connector.json",
             "pointer": "/config/transforms.expandjson.type"
           },
-          "code": "kc.smt_unsupported",
-          "reason": "migrate has no translation for this transform or predicate class; a custom class runs code migrate cannot read.",
-          "fix": "Keep this connector on Kafka Connect, or write the equivalent processor with the processor SDK and remove the transform from the Kafka Connect config.",
+          "code": "kc.smt_class_unverified",
+          "reason": "Kafka Connect's transform behaviour is not verified for this connector (source plugin mysql). Even a transform that reshapes nothing, such as a Filter or a predicate, rests on premises about the records that are verified only for the Debezium Postgres source, the Kafka sink and the Kafka mirror source. This transform also has no translation: migrate has no translation for this transform or predicate class; a custom class runs code migrate cannot read.",
+          "fix": "Keep this connector on Kafka Connect until its class has a verified oracle suite, or run the pipeline without the chain with --accept-gaps and --accept-gap-code kc.smt_class_unverified.",
           "blocking": true
         }
       ],
@@ -223,6 +223,20 @@
           "fix": "Keep this connector on Kafka Connect until the Debezium output mode and strict types ship for MySQL (#3032, #3040; the silent NULL and DECIMAL coercion is issue 191 of the Conduit MySQL connector repository). Or accept it explicitly with --accept-gaps --accept-gap-code kc.output_shape_differs after checking that no consumer depends on null, decimal or the envelope. --accept-gaps alone does not accept this note.",
           "blocking": true,
           "rule": "debezium-mysql/notes/kc.output_shape_differs"
+        },
+        {
+          "code": "kc.key_approximated",
+          "reason": "The database inventory becomes the database of the source's dsn, which names it exactly. Debezium matches database names case-insensitively, so on a case-sensitive server (lower_case_table_names=0) that has both inventory and a case variant of it (for example Inventory), Debezium reads both and the pipeline reads only inventory. The mysql source does not refuse that setup. If only the variant exists, the source fails at start with an unknown database.",
+          "fix": "Check the server: SELECT schema_name FROM information_schema.schemata WHERE LOWER(schema_name) = 'inventory' must return exactly one row, named inventory. Then accept with --accept-gaps, or keep this connector on Kafka Connect.",
+          "blocking": true,
+          "rule": "mysql-pipeline/database-case"
+        },
+        {
+          "code": "kc.setting_required",
+          "reason": "Parts of the source's dsn are not known to migrate (database.password, tls: a secret, a config-provider reference or a value the operator decides), and migrate never puts a variable into one part of a connection string: Conduit substitutes a variable without encoding it, so a value with '@', '/', '?', a space or a quote would change the host or another part. The whole dsn is the variable KC_INVENTORY_CONNECTOR_SOURCE_DSN.",
+          "fix": "Set KC_INVENTORY_CONNECTOR_SOURCE_DSN to the complete dsn, `debezium:{database.password}@tcp(mysql.internal.example:3306)/inventory?tls={tls: true, skip-verify, preferred or false}`, with the placeholders filled in; write the password as it is (go-sql-driver reads it between the first ':' and the last '@' before the last '/'), a user without ':' and a database without '/', and query-escape every parameter value, or a parameter is added or changed (tls=false&...) (see secrets.env.template).",
+          "blocking": false,
+          "rule": "mysql-pipeline/connection-variable"
         },
         {
           "code": "kc.setting_required",
@@ -261,8 +275,8 @@
         },
         {
           "code": "kc.default_differs",
-          "reason": "database.ssl.mode is absent, so Debezium uses preferred and encrypts the connection when the server offers TLS. migrate does not write a source dsn without a TLS decision: the default dsn is plaintext, which would be a TLS downgrade. The tls parameter of the dsn is a variable.",
-          "fix": "Set database.ssl.mode=disabled to accept a plaintext connection, or set the tls variable of the pipeline (see secrets.env.template) to true, skip-verify, preferred or false and check that the connection is encrypted.",
+          "reason": "database.ssl.mode is absent, so Debezium uses preferred and encrypts the connection when the server offers TLS. migrate does not write a source dsn without a TLS decision: the default dsn is plaintext, which would be a TLS downgrade. The dsn is a variable the operator writes with its tls parameter.",
+          "fix": "Set database.ssl.mode=disabled to accept a plaintext connection, or set the tls parameter of the source's dsn (see secrets.env.template) to true, skip-verify, preferred or false and check that the connection is encrypted.",
           "blocking": true,
           "rule": "debezium-mysql/defaults/database.ssl.mode"
         },

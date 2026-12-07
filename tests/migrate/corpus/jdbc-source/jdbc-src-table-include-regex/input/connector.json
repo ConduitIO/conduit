@@ -1,0 +1,13 @@
+{
+    "name": "jdbc-src-table-include-regex",
+    "config": {
+        "connector.class": "io.confluent.connect.jdbc.JdbcSourceConnector",
+        "connection.url": "jdbc:postgresql://pg.internal.example:5432/shop",
+        "connection.user": "conduit",
+        "connection.password": "PLACEHOLDER_SECRET_DB_PASSWORD",
+        "mode": "bulk",
+        "table.include.list": "public\\.order.*",
+        "table.exclude.list": "public\\.order_archive",
+        "topic.prefix": "shop-"
+    }
+}

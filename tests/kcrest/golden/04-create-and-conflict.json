@@ -1,0 +1,42 @@
+{
+  "name": "create, duplicate create, create with a bad class",
+  "worker": "Apache Kafka Connect 4.0.0, connect-debezium:3.2 (Debezium 3.2.4.Final), captured 2026-12-03; the class is the test rules' com.example.Mirror, because no built-in class translates without a blocking finding yet",
+  "steps": [
+    {
+      "source": "captured: POST /connectors, 201 with Location and no tasks yet",
+      "request": {"method": "POST", "path": "/connectors", "body": {"name": "mirror", "config": {"connector.class": "com.example.Mirror", "tasks.max": "1", "topics": "orders", "source.cluster.bootstrap.servers": "src:9092", "target.cluster.bootstrap.servers": "dst:9092", "key.converter": "org.apache.kafka.connect.converters.ByteArrayConverter", "value.converter": "org.apache.kafka.connect.converters.ByteArrayConverter"}}},
+      "response": {"status": 201, "headers": {"Location": "http://localhost:8083/connectors/mirror"}, "body": {
+        "name": "mirror",
+        "config": {"connector.class": "com.example.Mirror", "tasks.max": "1", "topics": "orders", "source.cluster.bootstrap.servers": "src:9092", "target.cluster.bootstrap.servers": "dst:9092", "key.converter": "org.apache.kafka.connect.converters.ByteArrayConverter", "value.converter": "org.apache.kafka.connect.converters.ByteArrayConverter", "name": "mirror"},
+        "tasks": [],
+        "type": "source"
+      }}
+    },
+    {
+      "source": "captured: POST /connectors, same name again",
+      "request": {"method": "POST", "path": "/connectors", "body": {"name": "mirror", "config": {"connector.class": "com.example.Mirror", "topics": "orders", "source.cluster.bootstrap.servers": "src:9092", "target.cluster.bootstrap.servers": "dst:9092", "key.converter": "org.apache.kafka.connect.converters.ByteArrayConverter", "value.converter": "org.apache.kafka.connect.converters.ByteArrayConverter"}}},
+      "response": {"status": 409, "body": {"error_code": 409, "message": "Connector mirror already exists"}}
+    },
+    {
+      "source": "captured: the same name with a bad class (class check runs before the duplicate check; Connect answered 500)",
+      "request": {"method": "POST", "path": "/connectors", "body": {"name": "mirror", "config": {"connector.class": "x"}}},
+      "response": {"status": 400, "body": {"error_code": 400, "message": "Failed to find any class that implements Connector and which name matches x, available connectors are: com.example.Mirror", "conduit_code": "kc.connector_class_unsupported", "config_path": "connector.class", "suggestion": "use one of the listed classes, or run the connector on Kafka Connect"}},
+      "divergence": "status 400 instead of Connect's 500 (a 500 tells a client to retry); the message keeps Connect's wording; available connectors lists only the classes Conduit translates, not Connect's PluginDesc entries"
+    },
+    {
+      "source": "captured: POST /connectors with an empty config",
+      "request": {"method": "POST", "path": "/connectors", "body": {"name": "bad", "config": {}}},
+      "response": {"status": 400, "body": {"error_code": 400, "message": "Connector config {name=bad} contains no connector type", "conduit_code": "kc.rest.connector_class_missing", "config_path": "connector.class", "suggestion": "set connector.class to one of: com.example.Mirror"}}
+    },
+    {
+      "source": "captured: GET /connectors/mirror after the create (the task now exists)",
+      "request": {"method": "GET", "path": "/connectors/mirror"},
+      "response": {"status": 200, "body": {
+        "name": "mirror",
+        "config": {"connector.class": "com.example.Mirror", "tasks.max": "1", "topics": "orders", "source.cluster.bootstrap.servers": "src:9092", "target.cluster.bootstrap.servers": "dst:9092", "key.converter": "org.apache.kafka.connect.converters.ByteArrayConverter", "value.converter": "org.apache.kafka.connect.converters.ByteArrayConverter", "name": "mirror"},
+        "tasks": [{"connector": "mirror", "task": 0}],
+        "type": "source"
+      }}
+    }
+  ]
+}

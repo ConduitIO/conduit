@@ -18,6 +18,7 @@ import (
 	"context"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -83,10 +84,10 @@ func TestMySQLTables(t *testing.T) {
 		code   string // want, when blocking
 		reason string // a substring of the blocking reason
 	}{
-		{name: "one table", list: "shop.orders", tables: "^orders$", db: "shop"},
-		{name: "two tables, spaces and a duplicate", list: " shop.orders , shop.items,shop.orders ", tables: "^orders$,^items$", db: "shop"},
-		{name: "legacy alias", key: "table.whitelist", list: "shop.orders", tables: "^orders$", db: "shop"},
-		{name: "digit and underscore", list: "shop_2.order_items_2024", tables: "^order_items_2024$", db: "shop_2"},
+		{name: "one table", list: "shop.orders", tables: "(?i)^orders$", db: "shop"},
+		{name: "two tables, spaces and a duplicate", list: " shop.orders , shop.items,shop.orders ", tables: "(?i)^orders$,(?i)^items$", db: "shop"},
+		{name: "legacy alias", key: "table.whitelist", list: "shop.orders", tables: "(?i)^orders$", db: "shop"},
+		{name: "digit and underscore", list: "shop_2.order_items_2024", tables: "(?i)^order_items_2024$", db: "shop_2"},
 		{name: "two databases", list: "shop.orders,crm.orders", code: "kc.target_capability_missing", reason: "more than one database (shop, crm)"},
 		{name: "bare name", list: "orders", code: "kc.key_unsupported", reason: "has no database"},
 		{name: "uppercase", list: "shop.Orders", code: "kc.key_unsupported", reason: "lowercase"},
@@ -119,7 +120,40 @@ func TestMySQLTables(t *testing.T) {
 				is.True(!e.Blocking)
 				is.Equal(e.Target.ConfigPath, "/pipelines/0/connectors/0/settings/tables")
 				is.Equal(tables, tt.tables)
-				is.True(strings.Contains(setting(t, dsnLine, p), ")/"+tt.db+"?")) // the database is the dsn's
+				// Invariant 3 (no silent drop): apply the entries the way the mysql
+				// source does (regexp.MatchString on bare table names, source.go
+				// processTableRule, v0.6.0). Debezium reads a table whatever its
+				// case, so every case variant of a listed table must match, and a
+				// longer name must not.
+				var listed []string
+				for _, part := range strings.Split(tt.list, ",") {
+					_, tbl, _ := strings.Cut(strings.TrimSpace(part), ".")
+					if !slices.Contains(listed, tbl) {
+						listed = append(listed, tbl)
+					}
+				}
+				pats := strings.Split(tables, ",")
+				is.Equal(len(pats), len(listed))
+				for i, pat := range pats {
+					re := regexp.MustCompile(pat)
+					bare := listed[i] // from the input, not from the pattern under test
+					for _, name := range []string{bare, strings.ToUpper(bare), strings.ToUpper(bare[:1]) + bare[1:]} {
+						if !re.MatchString(name) {
+							t.Fatalf("pattern %q does not read table %q, which Debezium reads", pat, name)
+						}
+					}
+					if re.MatchString(bare + "_archive") {
+						t.Fatalf("pattern %q also reads %q", pat, bare+"_archive")
+					}
+				}
+				is.True(strings.Contains(connOut(t, rc, setting(t, dsnLine, p)), ")/"+tt.db+"?")) // the database is the dsn's
+				// Debezium matches the database case-insensitively and the dsn
+				// cannot: the pipeline is blocked until the operator checks the server.
+				n, found := noteWith(rc, "mysql-pipeline/database-case")
+				is.True(found)
+				is.True(n.Blocking)
+				is.Equal(n.Code, "kc.key_approximated")
+				is.True(strings.Contains(n.Reason, "case-insensitively"))
 				_, absent := noteWith(rc, "debezium-mysql/defaults/table.include.list")
 				is.True(!absent) // a list is set: no absent-list note
 				return
@@ -185,20 +219,23 @@ func TestMySQL_DatabaseIncludeList(t *testing.T) {
 			e := entryFor(rc, "database.include.list")
 			if tt.code == "" {
 				is.Equal(e.Status, kcmigrate.StatusTranslated)
-				is.True(strings.Contains(setting(t, dsnLine, p), ")/shop?"))
+				is.True(strings.Contains(connOut(t, rc, setting(t, dsnLine, p)), ")/shop?"))
+				n, found := noteWith(rc, "mysql-pipeline/database-case") // Debezium matches the database case-insensitively, the dsn cannot
+				is.True(found)
+				is.True(n.Blocking)
 				return
 			}
 			is.True(e.Blocking)
 			is.Equal(e.Code, tt.code)
 			is.True(strings.Contains(e.Reason, tt.reason))
-			is.True(!strings.Contains(setting(t, dsnLine, p), ")/"+tt.list)) // no refused name reaches the dsn
+			is.True(!strings.Contains(connOut(t, rc, setting(t, dsnLine, p)), ")/"+tt.list)) // no refused name reaches the dsn
 		})
 	}
 }
 
 // TLS: only database.ssl.mode=disabled decides it. Every other mode, and an
-// absent key, leaves the dsn's tls parameter a variable (never the plaintext
-// default of the driver), with a blocking note or entry.
+// absent key, leaves the dsn's tls parameter to the operator (never the
+// plaintext default of the driver), with a blocking note or entry.
 func TestMySQL_TLS(t *testing.T) {
 	for _, tt := range []struct {
 		name, extra string
@@ -207,20 +244,21 @@ func TestMySQL_TLS(t *testing.T) {
 	}{
 		{"disabled", "database.ssl.mode=disabled\n", "tls=false", false},
 		{"disabled, any case", "database.ssl.mode=DISABLED\n", "tls=false", false},
-		{"absent", "", "tls=${KC_MY_SOURCE_TLS}", true},
-		{"preferred", "database.ssl.mode=preferred\n", "tls=${KC_MY_SOURCE_TLS}", true},
-		{"required", "database.ssl.mode=required\n", "tls=${KC_MY_SOURCE_TLS}", true},
-		{"verify_ca", "database.ssl.mode=verify_ca\n", "tls=${KC_MY_SOURCE_TLS}", true},
-		{"verify_identity", "database.ssl.mode=verify_identity\n", "tls=${KC_MY_SOURCE_TLS}", true},
-		{"unknown mode", "database.ssl.mode=sometimes\n", "tls=${KC_MY_SOURCE_TLS}", true},
+		{"absent", "", "tls={tls: true, skip-verify, preferred or false}", true},
+		{"preferred", "database.ssl.mode=preferred\n", "tls={tls: true, skip-verify, preferred or false}", true},
+		{"required", "database.ssl.mode=required\n", "tls={tls: true, skip-verify, preferred or false}", true},
+		{"verify_ca", "database.ssl.mode=verify_ca\n", "tls={tls: true, skip-verify, preferred or false}", true},
+		{"verify_identity", "database.ssl.mode=verify_identity\n", "tls={tls: true, skip-verify, preferred or false}", true},
+		{"unknown mode", "database.ssl.mode=sometimes\n", "tls={tls: true, skip-verify, preferred or false}", true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			is := is.New(t)
 			rc, p := mysqlRun(t, tt.extra+"database.include.list=shop\ntable.include.list=shop.orders\n")
-			dsn := setting(t, dsnLine, p)
+			is.Equal(setting(t, dsnLine, p), "${KC_MY_SOURCE_DSN}") // the password makes the dsn one variable
+			dsn := connOut(t, rc, setting(t, dsnLine, p))
 			is.True(strings.Contains(dsn, tt.tls))
-			is.True(!strings.Contains(dsn, "PLACEHOLDER_SECRET")) // the password is a variable
-			is.True(strings.Contains(dsn, ":${KC_MY_DATABASE_PASSWORD}@"))
+			is.True(!strings.Contains(p, "PLACEHOLDER_SECRET"))
+			is.True(strings.Contains(dsn, ":{database.password}@"))
 			if tt.blocking {
 				if tt.extra != "" {
 					is.True(entryFor(rc, "database.ssl.mode").Blocking)
@@ -259,7 +297,7 @@ func TestMySQL_DSNPartsAreValidated(t *testing.T) {
 }
 
 // The password, and a user or password that is a config-provider reference,
-// reach the pipeline as variables only.
+// reach the pipeline only inside the dsn variable the operator writes.
 func TestMySQL_SecretsAreVariables(t *testing.T) {
 	is := is.New(t)
 	cfg := strings.NewReplacer(
@@ -267,8 +305,8 @@ func TestMySQL_SecretsAreVariables(t *testing.T) {
 		"database.password=PLACEHOLDER_SECRET_PW", "database.password=${file:/etc/kc/db.properties:password}",
 	).Replace(mysqlBase) + "database.ssl.mode=disabled\ndatabase.include.list=shop\n"
 	rc, p := mysqlRunConfig(t, cfg)
-	dsn := setting(t, dsnLine, p)
-	is.Equal(dsn, "${KC_MY_DATABASE_USER}:${KC_MY_DATABASE_PASSWORD}@tcp(db.internal.example:3306)/shop?tls=false")
+	is.Equal(setting(t, dsnLine, p), "${KC_MY_SOURCE_DSN}")
+	is.Equal(connOut(t, rc, setting(t, dsnLine, p)), "{database.user}:{database.password}@tcp(db.internal.example:3306)/shop?tls=false")
 	is.True(entryFor(rc, "database.user").Secret)
 	is.True(entryFor(rc, "database.password").Secret)
 }

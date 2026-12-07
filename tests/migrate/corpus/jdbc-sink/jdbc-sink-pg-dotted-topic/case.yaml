@@ -1,0 +1,24 @@
+schemaVersion: 1
+id: jdbc-sink-pg-dotted-topic
+family: jdbc-sink
+description: >-
+  A Debezium-style topic name with dots and no table.name.format. Kafka Connect splits the topic into catalog, schema and table; the Postgres destination would write a table literally named after the whole topic, so the absent key carries a blocking note.
+provenance:
+  source: synthetic
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {kafka-connect-jdbc: "10.9.9", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  notes: [kc.default_differs, kc.converter_unknown]
+  entries:
+    - {key: connection.password, status: translated, secret: true}
+    - {key: pk.mode, status: translated}
+covers:
+  - class: io.confluent.connect.jdbc.JdbcSinkConnector
+    keys: [connection.user, connection.password, pk.mode]
+emits:
+  - {plugin: builtin:kafka, role: source}
+  - {plugin: builtin:postgres, role: destination}
+run: {tier: offline}

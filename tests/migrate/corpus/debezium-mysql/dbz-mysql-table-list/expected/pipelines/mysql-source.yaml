@@ -8,8 +8,8 @@ pipelines:
         type: source
         plugin: mysql
         settings:
-          dsn: debezium:${KC_MYSQL_SOURCE_DATABASE_PASSWORD}@tcp(mysql.internal.example:3306)/inventory?tls=${KC_MYSQL_SOURCE_SOURCE_TLS}
-          tables: ^customers$,^addresses$
+          dsn: ${KC_MYSQL_SOURCE_SOURCE_DSN}
+          tables: (?i)^customers$$,(?i)^addresses$$
       - id: destination
         type: destination
         plugin: builtin:kafka
