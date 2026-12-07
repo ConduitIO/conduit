@@ -475,6 +475,9 @@ class Modules(unittest.TestCase):
         # #3208 was a conduit-connector-sdk bump that fixed a source `Run`
         # `tomb.Go` race: a bump genuinely can be a data-path change.
         self.assertIn("github.com/conduitio/conduit-connector-sdk", mods)
+        # pgx's codecs encode and decode every value the built-in Postgres
+        # connector moves; it is also excluded from Dependabot auto-merge.
+        self.assertIn("github.com/jackc/pgx", mods)
 
     # --- the floor itself --------------------------------------------------
 
