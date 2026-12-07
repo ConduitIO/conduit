@@ -58,13 +58,15 @@ code: that is stricter than the CLI under `--accept-gaps`, where it is accepted 
 
 **Answers.** `migrate.UnacceptedGaps` lists the findings the request did not accept, each flagged `Acceptable`.
 
-- Every finding left is acceptable by name: `409 kc.rest.gap_acceptance_required`. `report` lists each finding with
+- Every finding left is acceptable by name: `400 kc.rest.gap_acceptance_required`. `report` lists each finding with
   `acceptable: true` and `accept_header` (the exact header for that finding); the body's `accept_header` is the one
   header that accepts them all, including the codes already named, so it can be resent as it is.
 - Some finding left is not acceptable by any code: `400 kc.rest.translation_blocked`, as before, with
   `unacceptable_codes` and each finding flagged. The acceptable ones are still flagged so the caller sees what the
-  header covers once the config is fixed. No header makes this create succeed, so it is not a 409.
-- Partial acceptance (some of the needed codes named) is therefore a 409 listing what is left, or the 400 above.
+  header covers once the config is fixed. No header makes this create succeed, so its code is `kc.rest.translation_blocked`,
+  not `kc.rest.gap_acceptance_required`.
+- Partial acceptance (some of the needed codes named) is therefore a 400 `kc.rest.gap_acceptance_required` listing
+  what is left, or the `kc.rest.translation_blocked` above.
 
 **Audit.** An accepted create or update logs `WARN ... accepted_gap_codes=[...]`, appends `Gaps accepted over REST by
 Conduit-Accept-Gap-Codes: <codes>.` to the pipeline description (the pipeline config has no metadata field), keeps the
@@ -80,7 +82,7 @@ is a new generation. Startup reconcile and a revive after a soft delete apply th
 mask) is its own code; naming `kc.resume_unavailable` does not accept it. A finding with no named code
 (`kc.setting_required`, `kc.key_unsupported`) is never accepted over REST. The guards are marked `// guard:` and the
 guard mutation gate kills each: `kc-rest-no-blanket-accept`, `kc-rest-accept-codes-known`,
-`kc-rest-409-only-when-header-suffices`, `kc-accept-codes-carry-over`.
+`kc-rest-gap-code-only-when-header-suffices`, `kc-accept-codes-carry-over`.
 
 ## Alternatives
 
@@ -102,9 +104,11 @@ guard mutation gate kills each: `kc-rest-no-blanket-accept`, `kc-rest-accept-cod
 4. **A persistent per-class allowlist in Conduit's config (`api.kafka-connect.accept-gaps=...`).** Acceptance by
    operator policy, not per request. It lost: it accepts for every connector of the class, including the one nobody
    read, and the audit says "the server was configured", not "this request accepted this".
-5. **Status 400 for every refusal (no 409).** Backward compatible and does not interact with clients that retry 409.
-   Not chosen: DeVaris specified 409 for the refusal the header can resolve, and a distinct status tells a script the
-   difference between "fix the config" and "name these codes". The cost is below.
+5. **`409` for the refusal the header can resolve.** First proposed: a distinct status tells a script the difference
+   between "fix the config" and "name these codes". It lost (DeVaris, 2026-12-07): Strimzi and the Terraform client
+   retry `409`, this refusal is deterministic, and they would retry it without end. The two are told apart by the
+   code, `kc.rest.gap_acceptance_required` against `kc.rest.translation_blocked`. `409` stays for real conflicts only:
+   Connect's "already exists" and `kc.rest.conflict_retry`.
 
 ## Failure modes
 
@@ -113,23 +117,23 @@ guard mutation gate kills each: `kc-rest-no-blanket-accept`, `kc-rest-accept-cod
 | Header absent | Identical to before: every blocking finding blocks. The 400 body gains `acceptable` and `unacceptable_codes`. |
 | Typo, unknown or empty code | `400 kc.rest.accept_gap_code_invalid`, nothing created. Never read as "accept nothing" or as another code. |
 | Header names a code the config does not need | Ignored. Not recorded as accepted: the record and the description hold the codes of the gaps `Run` accepted (`acceptedGaps`), not the header. |
-| Header names a data-changing code and another named gap is left | `409` listing the rest; nothing created. |
+| Header names a data-changing code and another named gap is left | `400 kc.rest.gap_acceptance_required` listing the rest; nothing created. |
 | A finding that no code accepts is present | `400 kc.rest.translation_blocked` whatever the header says. |
 | `Run` says not OK and `UnacceptedGaps` finds nothing | `500` internal. Never an accept. |
-| Client retries a `409` unchanged | Same `409` every time. Strimzi and the Terraform client retry `409` for `kc.rest.conflict_retry`; they would retry this one without end. The code comment, the runbook and the release notes say not to. A client that cannot send the header cannot get past it either way. |
+| Client retries the `400` unchanged | Same `400` every time. A `400` is not retryable and Strimzi and the Terraform client do not retry it. A client that cannot send the header cannot get past it. |
 | Crash between the pipeline write and the record write | As before: the next create finishes it. The pipeline description carries the audit text, and the retry translates with the header it sends. |
 | Crash between the record write and the pipeline write of an update | Reconcile re-translates the stored config with the stored `acceptedGapCodes`. If rules changed so that a named gap now needs another code, translation refuses, Reconcile logs `no longer translates` and leaves the pipeline on its old config. Nothing runs past a gap that is no longer accepted. |
 | Concurrent requests for one name | The existing name lock answers `409 kc.rest.conflict_retry`. |
-| The same config is sent again without the header | Stored codes applied, no-op `200`. Without this, every Strimzi reconcile of an accepted connector would be a `409`. |
+| The same config is sent again without the header | Stored codes applied, no-op `200`. Without this, every Strimzi reconcile of an accepted connector would be refused. |
 | Rules change between versions so a different code is needed | The stored acceptance does not cover it: the next request or reconcile refuses and lists the new code. |
 | Secret in a config sent with the header | The literal-secret refusal runs before translation and is unchanged. |
 
 ## Compatibility, upgrade and rollback
 
 - **Wire.** Additive. A request without the header is answered as before, except: a create blocked only by named gaps
-  is `409 kc.rest.gap_acceptance_required` instead of `400 kc.rest.translation_blocked` (the JDBC sink's best config
-  today). `report` entries gain `acceptable` and `accept_header`. #3687's pinned test expects `400` for that class
-  and needs `409` and the new code.
+  is `400 kc.rest.gap_acceptance_required` instead of `400 kc.rest.translation_blocked` (same status, new code;
+  the JDBC sink's best config today). `report` entries gain `acceptable` and `accept_header`. #3687's pinned test
+  expects `400` `kc.rest.translation_blocked` for that class and needs the new code.
 - **Store.** `Record.acceptedGapCodes` is optional (`omitempty`); `storeVersion` stays 1. A record written by this
   version and read by an older one loses nothing it uses; the older Reconcile re-translates without the codes, finds
   the config blocked and leaves the pipeline as it is (logged). A record written before the header has no codes and

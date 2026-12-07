@@ -266,8 +266,8 @@ func agree(t *testing.T, engine *rules.Engine, name string, cfg map[string]strin
 			t.Fatalf("the pipeline does not record the accepted codes: %q", rest.pipeline.Config.Description)
 		}
 	}
-	if never && rest.status == http.StatusConflict {
-		t.Fatalf("409 with a finding no header accepts")
+	if never && rest.conduitCode == "kc.rest.gap_acceptance_required" {
+		t.Fatalf("gap_acceptance_required with a finding no header accepts")
 	}
 
 	// All but one: partial acceptance never creates.
@@ -281,12 +281,12 @@ func agree(t *testing.T, engine *rules.Engine, name string, cfg map[string]strin
 		if r.status == http.StatusCreated || cli.exit == 0 {
 			t.Fatalf("without %s: REST status %d, CLI exit %d; both must refuse", namable[i], r.status, cli.exit)
 		}
-		wantStatus := http.StatusConflict
+		wantCode := "kc.rest.gap_acceptance_required"
 		if never {
-			wantStatus = http.StatusBadRequest
+			wantCode = "kc.rest.translation_blocked"
 		}
-		if r.status != wantStatus {
-			t.Fatalf("without %s: REST status %d (%s), want %d", namable[i], r.status, r.conduitCode, wantStatus)
+		if r.status != http.StatusBadRequest || r.conduitCode != wantCode {
+			t.Fatalf("without %s: REST status %d (%s), want 400 %s", namable[i], r.status, r.conduitCode, wantCode)
 		}
 	}
 }
@@ -303,7 +303,7 @@ func agree(t *testing.T, engine *rules.Engine, name string, cfg map[string]strin
 //     codes exits 0 and no blocking finding is left that no code accepts, and
 //     then the two accept the same gaps;
 //   - naming all but one code creates nothing where the CLI exits non-zero
-//     too, and REST answers 409 exactly when the header would have been enough;
+//     too, and REST answers 400 kc.rest.gap_acceptance_required exactly when the header would have been enough;
 //   - REST never creates where the CLI exits non-zero.
 func TestKCRESTAgreesWithTheCLI(t *testing.T) {
 	engine, err := rules.Builtin()

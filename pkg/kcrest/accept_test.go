@@ -175,13 +175,13 @@ var gapClassCases = []struct {
 	}, http.StatusBadRequest, "kc.rest.translation_blocked", []string{"kc.key_approximated", "kc.key_unsupported", "kc.output_shape_differs", "kc.setting_required"}, nil, http.StatusBadRequest},
 	{
 		"jdbc sink", "io.confluent.connect.jdbc.JdbcSinkConnector", jdbcSinkConfig("insert", "none"),
-		http.StatusConflict, "kc.rest.gap_acceptance_required", nil,
+		http.StatusBadRequest, "kc.rest.gap_acceptance_required", nil,
 		[]string{"kc.default_differs"},
 		http.StatusCreated,
 	},
 	{
 		"jdbc sink upsert on the record key", "io.confluent.connect.jdbc.JdbcSinkConnector", jdbcSinkConfig("upsert", "record_key"),
-		http.StatusConflict, "kc.rest.gap_acceptance_required", nil,
+		http.StatusBadRequest, "kc.rest.gap_acceptance_required", nil,
 		[]string{"kc.default_differs", "kc.delivery_semantics_differ"},
 		http.StatusCreated,
 	},
@@ -259,7 +259,7 @@ func TestCreate_MissingHeaderListsTheCodes_NamingThemCreates(t *testing.T) {
 	cfg := jdbcSinkConfig("upsert", "record_key")
 
 	w := h.postAccepting("orders-sink", cfg, "")
-	is.Equal(w.Code, http.StatusConflict)
+	is.Equal(w.Code, http.StatusBadRequest)
 	b := decode[struct {
 		gapBody
 		AcceptHeader string   `json:"accept_header"`
@@ -302,7 +302,7 @@ func TestCreate_PartialAcceptanceIsRefused(t *testing.T) {
 	cfg := jdbcSinkConfig("upsert", "record_key")
 
 	w := h.postAccepting("p", cfg, "kc.default_differs")
-	is.Equal(w.Code, http.StatusConflict)
+	is.Equal(w.Code, http.StatusBadRequest)
 	b := decode[struct {
 		gapBody
 		AcceptHeader string `json:"accept_header"`
@@ -317,7 +317,7 @@ func TestCreate_PartialAcceptanceIsRefused(t *testing.T) {
 
 	// The same, the other way round.
 	w = h.postAccepting("p", cfg, "kc.delivery_semantics_differ")
-	is.Equal(w.Code, http.StatusConflict)
+	is.Equal(w.Code, http.StatusBadRequest)
 	h.nothingCreated(t)
 }
 
@@ -431,7 +431,7 @@ func TestPut_AcceptanceBelongsToTheConfig(t *testing.T) {
 	changed := jdbcSinkConfig("upsert", "record_key")
 	changed["table.name.format"] = "orders2"
 	w = h.putAccepting("s", changed, "")
-	is.Equal(w.Code, http.StatusConflict)
+	is.Equal(w.Code, http.StatusBadRequest)
 	is.Equal(decode[errorBody](t, w).ConduitCode, "kc.rest.gap_acceptance_required")
 	rec, _ = NewStore(h.db).Get(context.Background(), "s")
 	is.Equal(rec.Config["table.name.format"], "orders") // unchanged
@@ -446,7 +446,7 @@ func TestPut_AcceptanceBelongsToTheConfig(t *testing.T) {
 	is.Equal(imports(), 2)
 
 	// The same config with a narrower list is refused, not read as the old one.
-	is.Equal(h.putAccepting("s", changed, "kc.default_differs").Code, http.StatusConflict)
+	is.Equal(h.putAccepting("s", changed, "kc.default_differs").Code, http.StatusBadRequest)
 	rec, _ = NewStore(h.db).Get(context.Background(), "s")
 	is.Equal(rec.Generation, int64(2))
 }
@@ -508,7 +508,7 @@ func TestRecreateAfterSoftDelete_KeepsAcceptedCodes(t *testing.T) {
 	is.Equal(rec.AcceptedGapCodes, []string{"kc.default_differs"})
 }
 
-// Every code a request can name is a code the migrate engine lists, and the 409
+// Every code a request can name is a code the migrate engine lists, and the gap-acceptance answer
 // is built from the same list the run decided with.
 func TestAcceptableCodesAreMigrates(t *testing.T) {
 	is := is.New(t)

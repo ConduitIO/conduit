@@ -57,7 +57,7 @@ var (
 	// blanket accept-gaps path through REST. When every blocking finding can be
 	// accepted by name the answer is kc.rest.gap_acceptance_required instead.
 	CodeTranslationBlocked = conduiterr.Register("kc.rest.translation_blocked", codes.InvalidArgument)
-	// CodeGapAcceptanceRequired is returned with HTTP 409 when a create is
+	// CodeGapAcceptanceRequired is returned with HTTP 400 when a create is
 	// blocked only by findings that a caller can accept by naming their codes,
 	// and the request did not name them all. Nothing was created. The body's
 	// report lists every finding the request did not accept, each with its
@@ -65,9 +65,9 @@ var (
 	// that accepts them all. If any finding cannot be accepted by name the
 	// answer is kc.rest.translation_blocked instead, because no header would
 	// make the create succeed. Fix: read each finding, then resend with
-	// Conduit-Accept-Gap-Codes. It is deterministic: retrying it unchanged gets
-	// the same answer, so a client must not retry it.
-	CodeGapAcceptanceRequired = conduiterr.Register("kc.rest.gap_acceptance_required", codes.FailedPrecondition)
+	// Conduit-Accept-Gap-Codes. It is a 400, not a conflict: the same request
+	// gets the same answer, so it is not retryable.
+	CodeGapAcceptanceRequired = conduiterr.Register("kc.rest.gap_acceptance_required", codes.InvalidArgument)
 	// CodeAcceptGapCodeInvalid is returned with HTTP 400 when the
 	// Conduit-Accept-Gap-Codes header holds an unknown code, an empty one, no
 	// code at all, or a value longer than 1 KiB. A typo is refused rather than

@@ -126,6 +126,20 @@ func MCPWithheldFlag(c Case) string {
 	return ""
 }
 
+// MCPNoCounterpartFlag returns the first flag of the case's command that
+// kc_migrate has no counterpart for yet (--import-offset and its offset
+// source flags: the tool reports the translation only), or "". Such a case
+// is skipped, not run, and the skip names the flag.
+func MCPNoCounterpartFlag(c Case) string {
+	for _, a := range c.Manifest.Command.Args {
+		switch a {
+		case flagImport, flagOffsetsFrom, flagOffsetsFile:
+			return a
+		}
+	}
+	return ""
+}
+
 func (m MCP) arguments(req Request) (map[string]any, error) {
 	labels := commonParentLabels(req.Case.Inputs())
 	label := map[string]string{}

@@ -45,6 +45,7 @@ package enginefatal
 import (
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
+	"github.com/conduitio/conduit/pkg/plugin"
 	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl"
 	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/debezium/dbzcodes"
 	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/field"
@@ -72,6 +73,14 @@ import (
 // told apart from one a plugin reported as text. It can join once errors carry
 // an engine-origin marker that a plugin string cannot forge.
 var fatalCodes = []entry{
+	{
+		// The destination's protocol (v1 or v2) cannot carry an integer outside
+		// +-(2^53-1) exactly, so the write of that record is refused (#3668).
+		Code: plugin.CodeIntegerNotRepresentable,
+		Argument: "Raised from the Go type and value of an integer in the record and the protocol the " +
+			"destination negotiated; no I/O. The same record is refused on every replay, so under the " +
+			"halting DLQ a recoverable error would loop the pipeline in Recovering on the same record.",
+	},
 	{
 		// A processor panicked: its state is unknown after a panic, so the engine
 		// does not call it again (#3478). The justification is the unknown state,

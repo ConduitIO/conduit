@@ -32,6 +32,7 @@ var NamedAcceptanceRuleCodes = map[string]string{
 	"debezium-mysql/notes/kc.output_shape_differs": kcmigrate.CodeOutputShapeDiffers.Reason(),
 	DebeziumPostgresResumeRule:                     kcmigrate.CodeResumeUnavailable.Reason(),
 	"debezium-postgres/defaults/plugin.name":       kcmigrate.CodeDefaultDiffers.Reason(),
+	DebeziumPostgresTablesRule:                     kcmigrate.CodeDefaultDiffers.Reason(),
 	kcmigrate.RuleOffsetImport:                     kcmigrate.CodeOffsetsNotMigrated.Reason(),
 	emit.FinishJDBCSink + "/delete-not-enabled":    kcmigrate.CodeDefaultDiffers.Reason(),
 	emit.FinishJDBCSink + "/delete-enabled":        kcmigrate.CodeDeliverySemanticsDiffer.Reason(),
@@ -90,7 +91,7 @@ func UnacceptedGaps(rep *kcmigrate.Report, req Request) []Gap {
 		}
 		for _, n := range c.Notes {
 			if n.Blocking && (!req.AcceptGaps || noteNeedsMoreAcceptance(n, req)) {
-				out = append(out, Gap{Connector: c.Name, Code: n.Code, Reason: n.Reason, Fix: n.Fix, Acceptable: NeedsNamedAcceptance(n)})
+				out = append(out, Gap{Connector: c.Name, Code: n.Code, Reason: n.Reason, Fix: n.Fix, Acceptable: NeedsNamedAcceptance(n) && !IsCutoverRefusal(n)})
 			}
 		}
 	}

@@ -69,7 +69,7 @@ A request is **refused, never accepted and run as something else**:
   path, reason, fix, and whether a header accepts it) is in `report`. There is no blanket accept through REST; run
   `conduit migrate kafka-connect --accept-gaps` and provision the result for a finding no header accepts;
 - the translation is blocked only by findings that can be accepted by naming their code, and the request did not name
-  them all: `409`, `kc.rest.gap_acceptance_required`. See _Accepting named gaps_ below;
+  them all: `400`, `kc.rest.gap_acceptance_required`. See _Accepting named gaps_ below;
 - the `Conduit-Accept-Gap-Codes` header holds a code that accepts nothing, an empty code, or a value that is too long:
   `400`, `kc.rest.accept_gap_code_invalid`;
 - a secret key holds a plain value: `400`, `kc.rest.literal_secret`.
@@ -98,13 +98,13 @@ Conduit-Accept-Gap-Codes: kc.default_differs,kc.delivery_semantics_differ
   `kc.output_shape_differs`, `kc.resume_unavailable`, `kc.offsets_not_migrated`, `kc.default_differs`,
   `kc.delivery_semantics_differ`, `kc.write_method_differs` and `kc.document_id_differs`. Naming a code the config does not
   need is ignored; naming one that is not in this list is `400` `kc.rest.accept_gap_code_invalid`.
-- Without the header, or with some of the codes, a blocked create answers `409` `kc.rest.gap_acceptance_required` when
+- Without the header, or with some of the codes, a blocked create answers `400` `kc.rest.gap_acceptance_required` when
   the named codes would be enough. `report` lists each finding that is left with `acceptable` and the exact header for
   it (`accept_header`); the body's `accept_header` is the one header that accepts them all. Read each reason first:
   accepting a code means the pipeline does what the reason says. When any finding left cannot be accepted by name the
   answer is `400` `kc.rest.translation_blocked`, `unacceptable_codes` lists those codes, and the config has to change.
-- **Do not retry a `409` `kc.rest.gap_acceptance_required` unchanged.** Strimzi and the Terraform client retry a
-  `409`; this one is the same answer every time.
+- A `400` `kc.rest.gap_acceptance_required` is not retryable: the same request gets the same answer. Resend with the
+  header, or change the config. `409` is kept for real conflicts: Connect's "already exists" and `kc.rest.conflict_retry`.
 - An accepted create is audited three ways: a `WARN` log line with the connector, pipeline and `accepted_gap_codes`; the
   pipeline's description ends with `Gaps accepted over REST by Conduit-Accept-Gap-Codes: <codes>.`; and `GET
   /conduit/connectors/{name}/report` lists the gaps in `acceptedGaps`. The response carries `Warning: 199 conduit
@@ -208,17 +208,17 @@ codes no header accepts. The same findings come from `conduit migrate kafka-conn
 
 **Remediation.** Fix the config path the finding names, or keep the connector on Kafka Connect.
 
-### `kc.rest.gap_acceptance_required`: HTTP 409
+### `kc.rest.gap_acceptance_required`: HTTP 400
 
-**Symptom.** A create or update is refused with `409` and a `report` whose findings are all `acceptable: true`. No
+**Symptom.** A create or update is refused with `400` and a `report` whose findings are all `acceptable: true`. No
 pipeline was created or changed.
 
 **Diagnosis.** The config translates, with gaps that can be accepted by naming their code, and the
 `Conduit-Accept-Gap-Codes` header did not name them all (or was not sent). Each finding says what would differ.
 
 **Remediation.** Read each finding. If the difference is acceptable for this connector, resend the request with the
-`accept_header` the body gives. If it is not, change the config or keep the connector on Kafka Connect. Do not retry
-the request unchanged.
+`accept_header` the body gives. If it is not, change the config or keep the connector on Kafka Connect. A `400` is not
+retryable: the same request gets the same answer.
 
 ### `kc.rest.accept_gap_code_invalid`: HTTP 400
 

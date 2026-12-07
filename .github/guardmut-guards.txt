@@ -5,6 +5,7 @@
 # renamed) and when a marker is missing here. The workflow also fails a PR that
 # removes a line from this file unless its body has `guardmut-removed: <reason>`.
 # Sorted; one name per line.
+classic-destination-integer-refusal-nacked
 classic-dlq-engine-fatal-code-degrades
 classic-processor-panic-nacks-and-stops
 classic-processor-unusable-result-degrades
@@ -19,6 +20,7 @@ connector-create-rollback-pipeline-ids
 connector-delete-force-does-not-skip-running-check
 connector-delete-hook-before-record-removal
 connector-destination-delete-hook-marks-instance
+connector-destination-integer-refusal-coded
 connector-forget-no-store-write-in-txn
 connector-instance-prepareset-lock
 connector-instance-snapshot-lock
@@ -89,6 +91,10 @@ dlq-engine-fatal-code-degrades
 engine-fatal-code-classified
 fetch-loop-stops-after-done
 funnel-ack-rejects-empty-position
+funnel-destination-integer-refusal-nacked
+funnel-destination-integer-refusal-nacked-ahead
+funnel-destination-integer-refusal-nacked-batch
+funnel-destination-integer-refusal-unacked-rollback
 funnel-dlq-closed-by-last-worker
 funnel-dlq-writes-serialised
 funnel-drain-ctx-aware-shared-lock
@@ -115,8 +121,8 @@ init-position-reset-refused
 kc-accept-codes-carry-over
 kc-delete-keeps-offsets
 kc-delete-rechecks-position
-kc-rest-409-only-when-header-suffices
 kc-rest-accept-codes-known
+kc-rest-gap-code-only-when-header-suffices
 kc-rest-no-blanket-accept
 kc-soft-delete-keeps-position
 latest_schema_matches
@@ -141,6 +147,11 @@ orchestrator-connectors-create-snapshot
 orchestrator-connectors-get-snapshot
 orchestrator-connectors-list-snapshot
 orchestrator-connectors-update-snapshot
+orchestrator-pipelines-create-snapshot
+orchestrator-pipelines-get-snapshot
+orchestrator-pipelines-list-snapshot
+orchestrator-pipelines-update-dlq-snapshot
+orchestrator-pipelines-update-snapshot
 orchestrator-processors-create-snapshot
 orchestrator-processors-get-snapshot
 orchestrator-processors-list-snapshot
@@ -150,6 +161,7 @@ orchestrator-recheck-connectors-delete
 orchestrator-recheck-pipelines-delete
 orchestrator-recheck-pipelines-update-dlq
 orchestrator-recheck-processors-create
+orchestrator-recheck-processors-delete-pipeline
 orchestrator-write-lock-connectors-create
 orchestrator-write-lock-connectors-delete
 orchestrator-write-lock-connectors-update
@@ -161,6 +173,8 @@ orchestrator-write-lock-processors-delete
 orchestrator-write-lock-processors-update
 orphan-origin-checked
 persister-no-ack-before-durable-commit
+pipeline-instance-snapshot-lock
+pipeline-instance-write-lock
 pipeline-nack-without-reason-fails-closed
 pipeline-restore-processor-ids-no-store-write-in-txn
 position-reset-refused
@@ -189,6 +203,7 @@ provisioning-deleteapi-mark-required
 provisioning-deleteapi-stop-and-wait
 provisioning-deleteapi-write-lock
 provisioning-export-connector-snapshot
+provisioning-export-pipeline-snapshot
 provisioning-export-processor-snapshot
 provisioning-importapi-mark-released-before-start
 provisioning-importapi-mark-required

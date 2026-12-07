@@ -25,6 +25,7 @@ import (
 	"strings"
 
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/goccy/go-json"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
@@ -48,6 +49,39 @@ func Normalize(name string, b []byte) []byte {
 }
 
 const exitCodeFile = "exit_code"
+
+var jsonNull = []byte("null")
+
+// DryRunGoldens returns out with the report as report.json, for a case whose
+// command writes no files (--dry-run). The report is the envelope's result,
+// indented, so the golden holds exactly what the command said, and the
+// refusals of a dry run are as visible in a diff as a written report is. Any
+// other case is returned as it is.
+func DryRunGoldens(c Case, out Output) (Output, error) {
+	if !c.DryRun() {
+		return out, nil
+	}
+	var env struct {
+		Result json.RawMessage `json:"result"`
+	}
+	if err := json.Unmarshal(out.Stdout, &env); err != nil {
+		return out, cerrors.Errorf("stdout is not a JSON envelope: %w", err)
+	}
+	if len(env.Result) == 0 || bytes.Equal(env.Result, jsonNull) {
+		return out, nil
+	}
+	var buf bytes.Buffer
+	if err := json.Indent(&buf, env.Result, "", "  "); err != nil {
+		return out, cerrors.Errorf("indent the report: %w", err)
+	}
+	buf.WriteByte('\n')
+	files := map[string][]byte{reportFile: buf.Bytes()}
+	for name, b := range out.Files {
+		files[name] = b
+	}
+	out.Files = files
+	return out, nil
+}
 
 // CompareGoldens compares the run's files and exit code with the case's
 // expected/ directory, byte for byte after Normalize. With update it

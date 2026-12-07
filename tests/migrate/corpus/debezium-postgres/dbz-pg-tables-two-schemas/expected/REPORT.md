@@ -12,7 +12,7 @@
 
 | | Key | Location | Code | Reason | Fix |
 | --- | --- | --- | --- | --- | --- |
-| blocking | `table.include.list` | connector.json#/config/table.include.list | `kc.target_capability_missing` | table.include.list lists tables in more than one schema (inventory, sales). The builtin:postgres source finds bare table names through one search_path and does not accept schema-qualified names (Postgres connector issue #277), so with several schemas a same-name table of an earlier schema can be read instead. | Split the connector into one Kafka Connect connector per schema (each with its own slot.name and publication.name) and migrate each, or keep this connector on Kafka Connect until Postgres connector issue #277 ships. |
+| blocking | `table.include.list` | connector.json#/config/table.include.list | `kc.debezium_mode_refused` | table.include.list lists tables in more than one schema (inventory, sales). The builtin:postgres source finds bare table names through one search_path and does not accept schema-qualified names (Postgres connector issue #277), so with several schemas a same-name table of an earlier schema can be read instead. | Split the connector into one Kafka Connect connector per schema (each with its own slot.name and publication.name) and migrate each, or keep this connector on Kafka Connect until Postgres connector issue #277 ships. |
 
 ## Before you deploy
 

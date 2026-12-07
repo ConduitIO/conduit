@@ -40,6 +40,7 @@ var wantFatal = []string{
 	"field.set.side_not_structured",
 	"flatten.key_collision",
 	"flatten.not_structured",
+	"plugin.integer_not_representable",
 	"processor.panic",
 	"processor.timeout",
 	"smt.record_rejected",

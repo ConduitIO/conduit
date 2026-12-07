@@ -25,9 +25,9 @@
     "connectors": 1,
     "keys": 19,
     "translated": 16,
-    "approximated": 3,
-    "unsupported": 0,
-    "blocking": 4
+    "approximated": 2,
+    "unsupported": 1,
+    "blocking": 5
   },
   "connectors": [
     {
@@ -162,14 +162,15 @@
         },
         {
           "key": "publication.autocreate.mode",
-          "status": "approximated",
+          "status": "unsupported",
           "origin": {
             "file": "connector.json",
             "pointer": "/config/publication.autocreate.mode"
           },
-          "code": "kc.key_approximated",
-          "reason": "Conduit creates a publication for the listed tables; Debezium's publication is not reused.",
-          "blocking": false
+          "code": "kc.debezium_mode_refused",
+          "reason": "Debezium streams the publication named by publication.name, and uses it as it finds it when it exists (always with disabled). Since Postgres 15 such a publication can carry a column list or a row filter, which pgoutput applies before Conduit sees a row. The pipeline gets its own publication over the whole tables, so it would publish columns and rows the connector's publication left out, and migrate cannot read the publication offline.",
+          "fix": "Check the publication Debezium uses (pg_publication_tables, pg_publication_rel) for column lists and row filters. If it has none, name this code with --accept-gap-code. Otherwise keep this connector on Kafka Connect.",
+          "blocking": true
         },
         {
           "key": "table.include.list",

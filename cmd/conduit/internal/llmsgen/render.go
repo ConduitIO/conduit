@@ -273,6 +273,12 @@ func renderLLMSTxt(d generatedData) string {
 		"`--schema SUBJECT=FILE`, checks schema compatibility against a Schema Registry (read-only). Both support `--json`; " +
 		"exit 0 clean, 2 on findings or bad input, 3 when the registry is unreachable (never a pass). " +
 		"MCP: `kc_lint`, `kc_diff` (config diff only).\n")
+	b.WriteString("- [Debezium settings the cutover refuses](https://github.com/ConduitIO/conduit/blob/main/docs/operations/kafka-connect-cutover-preflight.md): " +
+		"`conduit migrate kafka-connect --import-offset --dry-run` refuses, with a blocking note, a Debezium Postgres config under which the cutover or going back can skip changes: " +
+		"`migrate.kafka_connect.slot_drop_on_stop`, `migrate.kafka_connect.lsn_flush_mode_unsupported`, `migrate.kafka_connect.slot_advance_on_start_unsupported`, `migrate.kafka_connect.config_masked`. " +
+		"Neither `--accept-gaps` nor `--accept-gap-code` accepts one: change the setting on Debezium and re-run. " +
+		"`migrate.kafka_connect.lossy_source_config` warns when Debezium itself drops changes (`errors.tolerance=all`, `skipped.operations`, `column.exclude.list`, a Filter transform). " +
+		"`conduit kc lint --for-cutover` reads the same predicates. Notes carry `code`, `blocking`, `reason`, `fix` in `--json`.\n")
 	b.WriteString("- [Transform chains migrate does not translate](https://github.com/ConduitIO/conduit/blob/main/docs/operations/kafka-connect-smt-refusals.md): " +
 		"`conduit migrate kafka-connect` translates a transform chain all or nothing, and only transforms it reproduces exactly: " +
 		"`Filter`, `TopicNameMatches` (Debezium Postgres, S3 sink), `HasHeaderKey` (S3 sink), `RegexRouter` (Debezium Postgres), " +
@@ -285,8 +291,8 @@ func renderLLMSTxt(d generatedData) string {
 	b.WriteString("- [Kafka Connect REST: accepting named gaps](https://github.com/ConduitIO/conduit/blob/main/docs/operations/kafka-connect-rest-api.md): " +
 		"`POST /connectors` and `PUT /connectors/{name}/config` refuse a translation with a blocking finding. The request header " +
 		"`Conduit-Accept-Gap-Codes: code1,code2` accepts the named codes the CLI takes with `--accept-gap-code` (REST has no blanket accept), " +
-		"through the same decision in `migrate`. A create blocked only by findings those codes accept answers `409` " +
-		"`kc.rest.gap_acceptance_required` with the exact header in `accept_header` (do not retry it unchanged); a finding no code accepts " +
+		"through the same decision in `migrate`. A create blocked only by findings those codes accept answers `400` " +
+		"`kc.rest.gap_acceptance_required` with the exact header in `accept_header` (a 400 is not retryable); a finding no code accepts " +
 		"keeps `400` `kc.rest.translation_blocked` with `unacceptable_codes`; an unknown code is `400` `kc.rest.accept_gap_code_invalid`. " +
 		"An accepted create is logged, recorded in the pipeline description and in `acceptedGaps` of `GET /conduit/connectors/{name}/report`.\n\n")
 

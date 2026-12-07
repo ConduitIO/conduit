@@ -59,6 +59,15 @@ type Instance struct {
 	ConnectorIDs []string
 	ProcessorIDs []string
 
+	// dataMu guards the fields that change after the instance is published and
+	// that the API, export, the store and the lifecycle read while a writer may
+	// be changing them: Config, Error, UpdatedAt, DLQ, ConnectorIDs and
+	// ProcessorIDs. ID, CreatedAt and ProvisionedBy never change. Writers go
+	// through mutate, readers through Snapshot (or the Service helpers); see
+	// instance_data.go for the rules and the lock order (#3666). The status has
+	// its own lock, statusLock, and is not covered by dataMu.
+	dataMu sync.RWMutex
+
 	status     Status
 	statusLock sync.RWMutex
 }

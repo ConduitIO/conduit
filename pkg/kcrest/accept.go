@@ -111,7 +111,7 @@ func acceptHeaderLine(codes []string) string {
 // it (acceptable) and the exact header that would.
 //
 // The status says whether the header is enough. When every unaccepted finding
-// can be accepted by name, the answer is 409 kc.rest.gap_acceptance_required
+// can be accepted by name, the answer is 400 kc.rest.gap_acceptance_required
 // and accept_header is the header that makes the create succeed (the codes
 // already accepted included, so it can be resent as it is). When any finding
 // cannot, no header makes the create succeed: the answer stays the 400
@@ -148,10 +148,10 @@ func gapRefusal(name string, left []migrate.Gap, accepted []string) *refusal {
 		}
 	}
 	slices.Sort(all)
-	// A 409 says that resending with the header creates the connector. With a
-	// finding no header accepts that would be false, and a client would retry
-	// into the same refusal.
-	// guard: kc-rest-409-only-when-header-suffices tests=TestCreate_GapAcceptanceByClass
+	// kc.rest.gap_acceptance_required says that resending with the header
+	// creates the connector. With a finding no header accepts that would be
+	// false, so the answer is kc.rest.translation_blocked instead.
+	// guard: kc-rest-gap-code-only-when-header-suffices tests=TestCreate_GapAcceptanceByClass
 	if len(never) > 0 {
 		suggestion := "change the config to remove the findings in unacceptable_codes (" + strings.Join(never, ", ") +
 			"), which no header accepts: only `conduit migrate kafka-connect --accept-gaps` accepts them, and then the result is provisioned by hand"
@@ -164,7 +164,7 @@ func gapRefusal(name string, left []migrate.Gap, accepted []string) *refusal {
 		}
 	}
 	return &refusal{
-		status: http.StatusConflict, report: report, acceptHeader: acceptHeaderLine(all),
+		status: http.StatusBadRequest, report: report, acceptHeader: acceptHeaderLine(all),
 		err: codedError(CodeGapAcceptanceRequired, msg, keyConnectorClass,
 			"read each finding, then resend the request with the header "+acceptHeaderLine(all)+
 				" to accept the gaps it names (each one changes what the pipeline does, see its reason)"),

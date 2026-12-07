@@ -6,7 +6,7 @@ description: >-
   The builtin:postgres source finds bare table names through one search_path
   and does not accept schema-qualified names (conduit-connector-postgres#277),
   so the list cannot be expressed: the key blocks with
-  kc.target_capability_missing instead of emitting entries the source refuses
+  kc.debezium_mode_refused instead of emitting entries the source refuses
   at start (#3350). tables is left unset, a variable with a blocking
   kc.setting_required note, so the refused list never widens to "*".
 provenance:
@@ -20,7 +20,7 @@ expect:
   exitCode: 2
   notes: [kc.resume_unavailable, kc.setting_required]
   entries:
-    - {key: table.include.list, status: unsupported, blocking: true, code: kc.target_capability_missing}
+    - {key: table.include.list, status: unsupported, blocking: true, code: kc.debezium_mode_refused}
     - {key: topic.prefix, status: translated}
     - {key: plugin.name, status: translated}
 covers:
