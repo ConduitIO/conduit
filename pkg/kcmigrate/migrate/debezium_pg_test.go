@@ -655,3 +655,49 @@ func TestDebeziumPostgres_UnknownKeysNeedNamedAcceptance(t *testing.T) {
 		})
 	}
 }
+
+// #3730: from builtin:postgres v0.25.2 the source stops at a TRUNCATE with
+// postgres.source.truncate_refused, where Debezium skips it by default. The
+// report says so for skipped.operations=t and for the absent key, on both the
+// Debezium-mode and the OpenCDC pipeline, and names the opt-in. It does not
+// block (the source fails closed, so no record is lost or changed) and migrate
+// never writes the opt-in itself: setting it would turn a stop into silent
+// destination drift.
+func TestDebeziumPostgres_ReportsTruncateStop(t *testing.T) {
+	const transforms = "transforms=t\ntransforms.t.type=org.apache.kafka.connect.transforms.Filter\n"
+	for name, tc := range map[string]struct {
+		extra  string
+		viaKey bool
+	}{
+		"absent":                 {"", false},
+		"absent with transforms": {transforms, false},
+		"explicit t":             {"skipped.operations=t\n", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			is := is.New(t)
+			res, rc, _ := dbzRun(t, tc.extra)
+			var text, code string
+			var blocking bool
+			if tc.viaKey {
+				e := entryFor(rc, "skipped.operations")
+				text, code, blocking = e.Reason+" "+e.Fix, e.Code, e.Blocking
+				is.Equal(string(e.Status), "approximated")
+			} else {
+				n, ok := noteWith(rc, "debezium-postgres/defaults/skipped.operations")
+				is.True(ok)
+				text, code, blocking = n.Reason+" "+n.Fix, n.Code, n.Blocking
+			}
+			is.True(!blocking)
+			is.True(code == "kc.key_approximated" || code == "kc.default_differs")
+			is.True(strings.Contains(text, "postgres.source.truncate_refused"))
+			is.True(strings.Contains(text, "logrepl.allowTruncateSkip"))
+			is.True(!strings.Contains(text, "Truncates are skipped"))
+			// Never written by migrate, in any generated pipeline.
+			for _, f := range res.Files {
+				if strings.HasPrefix(f.Path, "pipelines/") {
+					is.True(!strings.Contains(string(f.Content), "allowTruncateSkip"))
+				}
+			}
+		})
+	}
+}
