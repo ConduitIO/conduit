@@ -45,8 +45,10 @@ The result is a 7-day cliff that one maintainer has to beat by hand, forever:
 | ~2026-09-12 to 2026-10-07 | The version 12 index (timestamp 2026-09-05T21:08:35Z) went stale around 09-12. `index-staleness-alarm.yml` opened `ConduitIO/conduit-connector-registry#33` and kept commenting on it daily (29 comments in all). Installs failed for every user for about 25 days, until a root re-sign on 2026-10-07. |
 
 The alarm worked and the outage happened anyway. A reminder that fires every 3 days is a chore, and
-chores slip. The current index (version 13, timestamp `2026-10-07T05:30:44Z`) goes stale at
-**2026-10-14T05:30:44Z**.
+chores slip. When this design was first written (2026-10-07), the served index was version 13,
+timestamp `2026-10-07T05:30:44Z`, due to go stale at 2026-10-14T05:30:44Z. On 2026-12-07 the served
+index is version 26, root-signed `2026-12-07T22:21:16Z`, and `/liveness.json` returns 404: every
+version since October has been a hand root re-sign.
 
 ### Why the existing freshness role cannot fix this
 
@@ -145,11 +147,16 @@ key held in the gated `registry-signing` Environment (read from the rulesets API
 5. Upload both files as a workflow artifact. `build` downloads them into `web/dist/` before
    `upload-pages-artifact`, so they deploy atomically with the `index.json` they name.
 
-Permissions move from workflow level to job level. Today `deploy.yml` grants `id-token: write` to
-every job, including `build`, which runs `npm ci` and could mint an OIDC token, and therefore a
-liveness signature, from any compromised npm dependency. After this change the workflow default is
-`contents: read`. `id-token: write` is granted only to `liveness` (to sign) and `deploy` (which
-`actions/deploy-pages` requires). `build` and `smoke` get none.
+Permissions are already job-level, and stay that way. On registry `main` at
+`38c7dc63f72bd08ebdbdf706e22e43f7b65956fb`, `.github/workflows/deploy.yml` sets `permissions:
+contents: read` at workflow level and grants `pages: write` and `id-token: write` only to the
+`deploy` job; its header comment says `build` and `smoke` "run npm and the site build and get
+neither" (introduced by `04086c66`, "ci: least-privilege tokens on the index site's deploy and CI
+(#127)"). The only permission change this design makes is to grant `id-token: write` to the new
+`liveness` job. `build`, which runs `npm ci`, and `smoke` keep no `id-token` permission, so a
+compromised npm dependency cannot mint a liveness signature. A test in the registry repo should
+assert this shape, so a later workflow-level grant fails CI instead of silently widening who can
+sign.
 
 The smoke job byte-compares the live `/liveness.json` and `/liveness.json.sigstore.json` with the
 files this run produced, as it already does for `/index.json`.
@@ -514,6 +521,7 @@ results are cited here before implementation starts.
 | --- | --- | --- | --- |
 | P1 | Registry `main` accepts pushes only through PRs or the gated deploy key, so liveness cannot be committed | **Verified 2026-12-06** | `gh api repos/ConduitIO/conduit-connector-registry/rulesets/25118147`: rules `deletion, non_fast_forward, pull_request, required_status_checks`, one bypass actor `DeployKey` (`always`) |
 | P2 | `github-pages` Environment has a branch policy and no required reviewers, so `deploy.yml` never parks for approval | **Verified 2026-12-06** | `gh api repos/ConduitIO/conduit-connector-registry/environments`: `github-pages rules=branch_policy`; `registry-signing rules=required_reviewers,branch_policy` |
+| P1b | `deploy.yml` grants `id-token: write` only to the `deploy` job; the workflow default is `contents: read` | **Verified 2026-12-07** | `gh api 'repos/ConduitIO/conduit-connector-registry/contents/.github/workflows/deploy.yml?ref=38c7dc63f72bd08ebdbdf706e22e43f7b65956fb'`: top-level `permissions: contents: read`; `jobs.deploy.permissions: pages: write, id-token: write`; `build` and `smoke` declare none |
 | P3 | The embedded Sigstore trusted root (`pkg/registry/trust/trustroot/sigstore-trusted-root.json`) lists only the Rekor v1 log (`https://rekor.sigstore.dev`) | **Verified 2026-12-06** (read from the file on `main`) | `jq '.tlogs[].baseUrl' pkg/registry/trust/trustroot/sigstore-trusted-root.json` |
 | P4 | A pinned cosign version and flags, run keylessly in GitHub Actions, produce a protobuf Sigstore bundle with a **Rekor v1 tlog entry carrying a non-zero `integratedTime`**, and that bundle verifies against the embedded trusted root with the pinned identity | **UNVERIFIED** | See below |
 | P5 | sigstore-go (the version in `go.mod`) reports that integrated time in `VerificationResult.VerifiedTimestamps` when the verifier is built with `WithTransparencyLog(1), WithObserverTimestamps(1)`, as `newSigstoreVerifier` does | **UNVERIFIED** | Unit test in the implementation PR against the P4 bundle, committed as test data |
@@ -560,7 +568,7 @@ Target: **v0.24.** Registry side first, then the client.
 | --- | --- | --- | --- |
 | `conduit-connector-registry` | P4 premise run, results recorded here | — | 0.25d |
 | `conduit-connector-registry` | `cmd/index-liveness` verifier/writer, tests | per its CODEOWNERS | 0.5d |
-| `conduit-connector-registry` | `deploy.yml`: `liveness` job, job-level permissions, artifact into `dist/`, smoke byte-compare | per its CODEOWNERS | 0.5d |
+| `conduit-connector-registry` | `deploy.yml`: `liveness` job with its own `id-token: write`, artifact into `dist/`, smoke byte-compare | per its CODEOWNERS | 0.5d |
 | `conduit-connector-registry` | `index-root-age.yml` (6-day failing check), alarm rework (liveness `T` > 48h, root age > ceiling − 7d), CI test pinning `deploy.yml`'s path to the identity in Conduit | per its CODEOWNERS | 0.5d |
 | `conduit` | `pkg/registry/index/liveness.go`: parse, `CheckNoDuplicateKeys`, type/version, digest and version binding; fuzz target | Tier 1 | 0.5d |
 | `conduit` | `trust`: verify a blob with the pinned identity and return the Rekor-observed time; the compiled-in identity, checked by `ValidateIdentityPattern` | Tier 1 | 0.5d |
@@ -588,19 +596,27 @@ Approved by DeVaris on 2026-12-07 ("2921 go"), as a revision of the design, not 
   do not. The cadence now holds until the oldest supported minor reads liveness: v0.26.0 if liveness
   ships in v0.24. A failing check at 6 days (`index-root-age.yml`) backs it.
 - **Estimate:** about 5.75 days of work before review rounds, so v0.24, not v0.23.
+- **Permissions (corrected in review, 2026-12-07).** An earlier draft of this revision said
+  `deploy.yml` grants `id-token: write` to every job. It does not: the grant is already job-level, on
+  `deploy` only (P1b). The design adds the grant to `liveness` and changes nothing else.
 
 Unchanged: D1, D3 to D5, the 30-day `max-root-age` default, no future-dated root timestamps.
 
 ## Decision (DeVaris, 2026-10-08)
 
-The cadence item below is superseded by [Revision 2026-12-07](#revision-2026-12-07); the target
-release is now v0.24.
+Superseded in part by [Revision 2026-12-07](#revision-2026-12-07). Three items below no longer
+hold: the ungated scheduled liveness workflow (the original D2, replaced by a `liveness` job inside
+`deploy.yml`), the v0.21 client target (now v0.24), and the end of the weekly root re-sign at
+v0.22.0 (now v0.26.0, if liveness ships in v0.24). They are kept as the record of what was approved
+on 2026-10-08, not as current decisions.
 
 - **Approved:** the keyless `liveness.json` design as recommended (D1–D5), including the ungated,
-  secret-free scheduled liveness workflow. The client change targets **v0.21**.
+  secret-free scheduled liveness workflow (_superseded: see D2_). The client change targets **v0.21**
+(_superseded: v0.24_).
 - **`install.max-root-age` default: 30 days.**
 - **No future-dated root timestamps**, not even as a break-glass.
-- **Weekly human root re-sign continues until v0.22.0 ships**, for v0.18 to v0.20 clients. The
+- _Superseded: weekly root re-sign now holds until v0.26.0, see the revision._ **Weekly human root
+  re-sign continues until v0.22.0 ships**, for v0.18 to v0.20 clients. The
   v0.21 release notes announce that. After v0.22.0 the root cadence relaxes to the 30-day ceiling.
   From then on, v0.18 to v0.20 clients get `registry.index_stale` between day 7 and the next root
   re-sign, and the fix is to upgrade to v0.21 or later.

@@ -9,7 +9,8 @@ from freezing clients on an old index to hide a yank.
 Today the timestamp only moves when a maintainer root-signs the index by hand. If nobody does it for
 7 days, every install fails for everyone. The design that removes the human from this loop is
 [`20261007-registry-index-freshness.md`](../design-documents/20261007-registry-index-freshness.md).
-Until it ships, this runbook is how you keep installs working.
+It has not shipped. Until it does, and until every supported client reads it, this runbook is how
+you keep installs working.
 
 ## Symptom
 
@@ -61,9 +62,15 @@ maintainer, its title carries the absolute UTC time the index goes stale, and th
    index is fresh. Don't close it by hand before that. The alarm's green run is the confirmation.
 
 Re-sign every 5 days or so, without waiting for the alarm. The index has gone stale twice while the
-alarm was firing. This weekly cadence stays until v0.22.0 ships. After that, clients from v0.21 on
-stay fresh through the liveness document, and a root re-sign is due about every 30 days (see the
-design doc).
+alarm was firing. Keep this weekly cadence. No released Conduit client reads the liveness document
+yet (it is planned for v0.24, and `https://registry.conduitdata.io/liveness.json` does not exist),
+so every client depends on the root signature being under 7 days old.
+
+The weekly cadence ends only when the oldest supported Conduit minor reads liveness. If liveness
+ships in v0.24, that is when v0.26.0 ships. Until then, do not stretch the interval because a newer
+client is out. Once `index-root-age.yml` exists in the registry repo, it fails red when the served
+root signature is more than 6 days old; treat that as the deadline. See the
+[design doc](../design-documents/20261007-registry-index-freshness.md#weekly-root-re-sign-until-the-oldest-supported-client-reads-liveness).
 
 ### Temporary user workaround
 
