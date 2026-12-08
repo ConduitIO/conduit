@@ -200,7 +200,8 @@ sum aggregate summarize summarise flatten truncate trim cut skip skips ignore ig
 fake some any other else not no dont doesnt cant never none nothing one first last top head tail few
 single latest newest oldest recent recently since until before after older newer today yesterday per
 matching matches contains containing field fields column columns sensitive private confidential
-different same half most random randomly shuffle`)
+different same half most random randomly shuffle
+two three five ten hundred thousand million dozen couple second third`)
 
 // (c) No shaping word is known: not a stopword, not a routing or format word,
 // not a setting noun, not a connector alias, and not accepted by the checker.
@@ -220,5 +221,62 @@ func TestVocabulary_NoShapingWordIsKnown(t *testing.T) {
 			unknown, _ := UnknownWords("postgres to s3 "+w, names)
 			is.Equal(unknown, []string{w}) // the checker refuses the request and names the word
 		})
+	}
+}
+
+// A number can ask for a limit or a sample ("send 10 rows", "the first 5",
+// "top 100"). generate applies none, so the user would silently get a
+// different pipeline than the one asked for. Every numeral is an unknown word,
+// except a digit inside a name slot ("table orders_2024") or a connector name
+// ("s3").
+func TestUnknownWords_NumbersAreRefused(t *testing.T) {
+	names := CatalogNames(BuiltinCatalog())
+	for _, p := range []string{
+		"send 10 rows from postgres to s3",
+		"send the first 5 rows from postgres to s3",
+		"send the top 100 rows from postgres to s3",
+		"copy rows from postgres to s3 every 5 minutes",
+		"copy rows from postgres to s3 1000 at a time",
+		"copy 1st table from postgres to s3",
+		"copy rows from postgres to s3 under $100",
+		"copy rows from postgres to s3 json2",
+		"read from postgres://pg:5432/db and write to s3",
+		"copy rows from postgres to s3 ten rows",
+		"copy rows from postgres to s3 first five rows",
+		"copy rows from postgres to s3 a dozen",
+		"copy rows from postgres to s3 a hundred",
+	} {
+		t.Run(p, func(t *testing.T) {
+			is.New(t).True(SensitiveRefusal(p, names) != "")
+		})
+	}
+}
+
+// Digits stay fine where they only name something: a connector (s3) and the
+// one name slot beside a setting noun.
+func TestUnknownWords_DigitsInNamesAndConnectorsAreAccepted(t *testing.T) {
+	names := CatalogNames(BuiltinCatalog())
+	for _, p := range []string{
+		"copy table orders_2024 from postgres to s3",
+		"copy rows from postgres to bucket my_bucket2",
+		"read from s3 and write to postgres",
+		"copy the orders2 table from postgres to s3",
+	} {
+		t.Run(p, func(t *testing.T) {
+			is.New(t).Equal(SensitiveRefusal(p, names), "")
+		})
+	}
+}
+
+// URLs and DSNs are not supported: url, path and file open a free-form slot, so
+// a port number in one is a numeral like any other.
+func TestUnknownWords_URLWithDigitsIsRefused(t *testing.T) {
+	names := CatalogNames(BuiltinCatalog())
+	for _, p := range []string{
+		"read from postgres at localhost:5432 and write to s3",
+		"read from postgres://pg:5432/db and write to s3",
+		"read from kafka at 10.0.0.1 and write to s3",
+	} {
+		is.New(t).True(SensitiveRefusal(p, names) != "")
 	}
 }

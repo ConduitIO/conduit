@@ -311,12 +311,26 @@ func UnknownWords(prompt string, connectors []string) (unknown []string, nonASCI
 		if side == 0 && (c.core == "to" || c.core == "into" || c.core == "onto") {
 			side = 1
 		}
-		if known[c.core] || !slices.ContainsFunc(c.parts, func(p string) bool { return !allowed(p) }) {
+		if known[c.core] {
+			continue
+		}
+		// A numeral ("10 rows", "first 5", "top 100", a port in a URL) can ask
+		// for a limit or a sample, which generate does not apply: the user would
+		// get a different pipeline than the one asked for. Digits are not
+		// letters, so splitIdentifier drops them and a bare number has no parts;
+		// without this check it was skipped. A chunk with a digit is therefore
+		// unknown unless it is the one name slot ("orders_2024") or a connector
+		// name ("s3", handled above).
+		hasDigit := strings.ContainsFunc(c.core, unicode.IsDigit)
+		if !hasDigit && !slices.ContainsFunc(c.parts, func(p string) bool { return !allowed(p) }) {
 			continue
 		}
 		if slotAt(chunks, i) && slots[side] == 0 {
 			slots[side]++
 			continue
+		}
+		if hasDigit && !slices.Contains(unknown, c.core) {
+			unknown = append(unknown, c.core)
 		}
 		for _, p := range c.parts {
 			if !allowed(p) && !slices.Contains(unknown, p) {

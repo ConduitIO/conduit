@@ -44,6 +44,12 @@ just, only, over, under, some, latest, where, when, while, tail, fake, different
 without them, for example "publish every line to a kafka topic". `sensitive_vocab_test.go` fails the build if a
 word of its deny-list becomes known, and checks every prompt of the eval corpus against its classification.
 
+Numbers are refused too. "send 10 rows", "the first 5" and "top 100" ask for a limit, and generate applies none, so
+the pipeline would copy every row while the request said ten. Any word with a digit in it is an unknown word, and so
+are number words (one, five, ten, hundred, first, top, dozen), which are not in the vocabulary. The only digits that
+pass are the ones in a connector name (`s3`) and in the one name beside `table`, `topic`, `bucket` and the like
+(`table orders_2024`). A URL or DSN with a port is not accepted either: `url`, `path` and `file` open no name slot.
+
 Anything else is an unknown word: unknown verbs ("lose", "scramble"), field names, policy references ("per our
 policy doc"), obfuscation ("m4sk"), and every language other than English. The message lists up to eight of
 them.
