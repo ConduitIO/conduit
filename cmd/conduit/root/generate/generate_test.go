@@ -125,7 +125,7 @@ func TestExecuteWithResult_WritesAValidatedPipeline(t *testing.T) {
 	dir := t.TempDir()
 	out := filepath.Join(dir, "orders.yaml")
 
-	cmd, fake := newTestCommand(t, "generator to log", Flags{Out: out, MaxRetries: 3}, validPipeline)
+	cmd, fake := newTestCommand(t, "copy records from generator to log", Flags{Out: out, MaxRetries: 3}, validPipeline)
 
 	outcome, err := cmd.ExecuteWithResult(context.Background())
 	is.NoErr(err)
@@ -229,7 +229,7 @@ pipelines:
       - id: source
         type: source
 `
-	cmd, _ := newTestCommand(t, "generator to log", Flags{Out: out, MaxRetries: 2}, noPlugin)
+	cmd, _ := newTestCommand(t, "copy records from generator to log", Flags{Out: out, MaxRetries: 2}, noPlugin)
 
 	_, err := cmd.ExecuteWithResult(context.Background())
 	is.True(err != nil)

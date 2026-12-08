@@ -28,7 +28,7 @@ import (
 )
 
 // sensitiveSuggestion is the fix offered with every sensitive-intent refusal.
-const sensitiveSuggestion = "describe only the connectors, tables and topics, such as 'read from postgres and write to kafka'; generate the pipeline without that step, then add a field.exclude processor on .Payload.After.<field> and .Payload.Before.<field> by hand and run 'conduit pipelines validate'"
+const sensitiveSuggestion = "describe only the move, in the form '<verb> [all] [<noun>] from <connector> [<name>] to <connector> [<name>]', such as 'copy records from postgres to kafka'; generate the pipeline without that step, then add a field.exclude processor on .Payload.After.<field> and .Payload.Before.<field> by hand and run 'conduit pipelines validate'"
 
 // DefaultMaxAttempts is the default generate budget: one attempt plus two
 // corrective retries. Retries are real provider calls a user pays for and
@@ -132,7 +132,7 @@ func Generate(ctx context.Context, in Input) (Generation, error) {
 	intent := ExtractIntent(in.Prompt, names)
 	if strings.TrimSpace(in.Prompt) == "" {
 		e := conduiterr.New(CodeAmbiguousPrompt, "the request is empty")
-		e.Suggestion = `describe the pipeline you want, e.g. "read from postgres and write new rows to s3 as json"`
+		e.Suggestion = `describe the pipeline you want, e.g. "copy all records from postgres to s3"`
 		return Generation{}, e
 	}
 	// Fail closed on protective intent (exposure gap): the semantic checker

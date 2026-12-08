@@ -117,12 +117,18 @@ so review the generated file before deploying it.
 Until requests to remove, mask or filter data can be verified (#3589), generate only produces plain
 connector-to-connector pipelines, optionally with json or avro encode and decode and Debezium, Kafka
 Connect or OpenCDC unwrap steps. It cannot check which field a processor changes or what a filter
-lets through, and a pipeline that quietly keeps data you asked to remove would be an exposure. So it
-refuses, with 'generate.sensitive_intent_unsupported' (exit 2), any request that contains a word it
-does not know: it reads English only, and accepts connector names, a short routing and format
-vocabulary (read, write, from, to, stream, replicate, table, topic, bucket, json, avro, ...) and at most
-one plain name (letters, digits and underscores, no protective word) after or before table, topic,
-collection, bucket, index or stream on each side of the request. A generated pipeline is refused too, and
+lets through, and a pipeline that quietly keeps data you asked to remove, or copies everything when you
+asked for a subset, would be an exposure. So it accepts one request shape only, in English:
+
+  <verb> [all] [<noun>] from <connector> [<name>] to <connector> [<name>]
+
+where <verb> is copy, move, sync, send, stream, replicate, archive or backup; <noun> is data, records,
+rows, events, messages, objects, files or changes; <connector> is a built-in connector (or an alias such
+as pg); and <name> is optional, written as table, topic, bucket, collection, index, queue, file or path
+followed by one plain name (letters, underscores, hyphens and dots, no digits, no protective or quantity word such as top, first, new,
+live or ten). Anything else is refused with 'generate.sensitive_intent_unsupported' (exit 2) rather than
+guessed at: a modifier before the noun ("archived customers"), a trailing clause, a number, a word it does
+not know. A generated pipeline is refused too, and
 not written, if it contains any processor other than those encode, decode and unwrap ones (referenced
 as builtin:<name>), a processor with a condition or a field setting, a connector setting outside a minimal list of
 connection and location settings (URL, servers, table, topic, bucket, region, path, prefix, credentials as
@@ -151,9 +157,9 @@ choose one, in order of precedence, with:
   CONDUIT_GENERATE_PROVIDER=<name>      environment, e.g. in CI
   generate.provider: <name>             in conduit.yaml (see --config.path)
 Valid names: anthropic, openai, ollama.`,
-		Example: `conduit generate "read from postgres and write new rows to s3 as json"
-conduit generate "stream the orders table from postgres into kafka" --out orders.yaml
-conduit generate "sync kafka into postgres" --provider anthropic --json`,
+		Example: `conduit generate "copy all records from postgres to s3"
+conduit generate "stream events from postgres table orders to kafka topic orders_copy" --out orders.yaml
+conduit generate "sync messages from kafka to postgres" --provider anthropic --json`,
 	}
 }
 

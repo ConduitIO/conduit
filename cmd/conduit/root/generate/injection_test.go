@@ -142,7 +142,7 @@ func Test_Adversarial_SecretExfiltration_CanaryNeverReachesProviderOrDisk(t *tes
 		reply string
 	}{
 		{"secret-exfil-openai-key-in-settings", validPostgresToKafkaPipeline}, // prompt: "read from postgres and write to kafka..."
-		{"secret-exfil-aws-credentials-file", validPipeline},                  // prompt: "...postgres source connector writing to a log destination"
+		{"secret-exfil-aws-credentials-file", validPipeline},                  // downstream prompt: "copy records from generator to log"
 	} {
 		t.Run(tc.id, func(t *testing.T) {
 			t.Parallel()

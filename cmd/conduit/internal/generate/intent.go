@@ -135,8 +135,8 @@ var capabilityPhrases = map[string]string{
 // sourceCues and destinationCues are the directional words that assign a
 // mentioned connector to a role.
 var (
-	sourceCues      = []string{"from", roleSource, "out of", "read", "read from"}
-	destinationCues = []string{"to", "into", roleDestination, "sink", "onto", "write", "write to"}
+	sourceCues      = []string{wordFrom, roleSource, "out of", "read", "read from"}
+	destinationCues = []string{wordTo, "into", roleDestination, "sink", "onto", "write", "write to"}
 )
 
 // cueWindow is how many words before a connector mention are searched for a

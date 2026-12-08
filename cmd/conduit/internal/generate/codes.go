@@ -81,9 +81,9 @@ var (
 	// CodeSensitiveIntentUnsupported: generate currently only produces plain
 	// connector-to-connector pipelines, because it cannot verify a request to
 	// remove, mask, filter or otherwise shape data. Raised before any provider
-	// call when the prompt contains a word outside the allowlist (stopwords,
-	// built-in connector names, a closed routing and format vocabulary, one
-	// plain name per side next to a setting noun) or is not English; also raised
+	// call when the prompt is not exactly "<verb> [all] [<noun>] from <connector>
+	// [<name>] to <connector> [<name>]" (closed verb, noun and name-kind sets, a
+	// built-in connector, an optional plain name) or is not English; also raised
 	// after generation, without a retry, when the candidate contains any
 	// processor other than the builtin: unwrap, json and avro ones, one with a
 	// condition or field setting, a connector setting outside a minimal per-connector

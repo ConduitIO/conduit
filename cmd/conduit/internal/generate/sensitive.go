@@ -37,69 +37,82 @@ import (
 // the ssn"), and a request with no processors at all passes. A generated
 // pipeline that silently keeps the data the user asked to protect is an
 // exposure, and no word list over natural language can find every way of
-// asking (synonyms, leetspeak, ROT13, "per our policy doc"). So both checks are
+// asking: synonyms, leetspeak, ROT13, "per our policy doc", and above all
+// ordinary adjectives and quantifiers ("archived customers", "the top 10",
+// "table first10"), which select a subset while looking neutral. A vocabulary
+// that admits any noun or adjective admits a selector. So both checks are
 // allowlists, which fail closed by construction:
 //
-//  1. Input: a request is refused unless every normalised word is a
-//     stopword, a built-in connector name or alias, a word from a closed
-//     routing and format vocabulary, or one identifier placed next to a
-//     setting noun ("table orders"). Unknown verbs, field names, policy
-//     references, obfuscation and other languages are all unknown words.
+//  1. Input: a request is refused unless it is exactly
+//
+//     <verb> [all] [<noun>] from <connector> [<name>] to <connector> [<name>]
+//
+//     with a verb from verbs, a noun from nouns, a connector from the catalog
+//     (or an alias of one), and an optional name that is "<kind> <ident>". A modifier before the noun, a trailing clause or any
+//     extra token fails the match. The matcher cannot be widened by adding
+//     words: it has no open vocabulary at all, only these closed sets and the
+//     one identifier slot, which plainIdentifier checks.
 //  2. Output: a generated pipeline may contain only the processors in
 //     allowedProcessors (unwrap and json/avro encode and decode); any other
 //     processor, builtin or standalone, is refused.
 //
-// Both over-refuse on purpose ("drop duplicates", "only orders over 100", any
-// summary or webhook step). That is the accepted trade for a Preview command:
-// a false refusal costs one hand-written processor, a false pass leaks a record
-// field. There is no opt-in flag. The refusals are removed when verification is
-// structural (#3589).
+// Both over-refuse on purpose ("drop duplicates", "only orders over 100", "copy
+// archived customers", any summary or webhook step, "read from X and write to
+// Y"). That is the accepted trade for a Preview command: a false refusal costs
+// one rephrased request or one hand-written processor, a false pass leaks a
+// record field or copies everything when the user asked for a subset. There is
+// no opt-in flag. The refusals are removed when verification is structural
+// (#3589).
 
-// stopwords carry no meaning for the pipeline. Negations and subtraction words
-// (not, no, without, except, but, only, other, keep) are deliberately absent.
-var stopwords = wordSet(
-	"a", "an", "the", "and", "or", "of", "in", "on", "at", "by", "for", "with", "it", "its", "them", "they",
-	"their", "this", "that", "my", "our", "me", "i", "we", "us", "please", "want", "wants", "need", "needs",
-	"would", "like", "can", "could", "will", "using", "use", "uses", "via", "then", "also", "so", "is", "are",
-	"be", "been", "being", "am", "there", "here", "some", "all", "every", "each", "both", "new", "latest", "now",
-	"up", "into", "onto", "what", "when", "where", "while",
+// The fixed words of the request shape.
+const (
+	wordAll  = "all"
+	wordFrom = "from"
+	wordTo   = "to"
 )
 
-// vocabulary is the closed routing and format vocabulary: how a source is
-// read, where it goes, and the formats the allowed processors handle.
-var vocabulary = wordSet(
-	"read", "reads", "reading", "write", "writes", "writing", "wrote", "from", "to", "stream", "streams",
-	"streaming", "streamed", "replicate", "replicates", "replicating", "replication", "sync", "syncs", "syncing",
-	"synchronize", "synchronise", "copy", "copies", "copying", "move", "moves", "moving", "send", "sends", "sending",
-	"load", "loads", "loading", "ingest", "ingests", "export", "exports", "import", "imports", "push", "pull",
-	"fetch", "generate", "generates", "generating", "create", "creates", "build", "builds", "make", "makes",
-	"pipeline", "pipelines", "connector", "connectors", "source", "sources", "destination", "destinations", "sink",
-	"sinks", "data", "record", "records", "row", "rows", "event", "events", "message", "messages", "change",
-	"changes", "cdc", "snapshot", "snapshots", "incremental", "incrementally", "continuously", "continuous",
-	"batch", "live", "table", "tables", "topic", "topics", "collection", "collections", "bucket", "buckets",
-	"index", "indices", "path", "paths", "file", "files", "database", "databases", "db", "schema", "schemas",
-	"prefix", "directory", "folder", "queue", "queues", "url", "urls", "named", "called", "as", "json", "avro",
-	"debezium", "opencdc", "structured", "raw", "text", "format", "formatted", "encode", "encoded", "encoding",
-	"decode", "decoded", "decoding", "unwrap", "unwrapped", "envelope", "connect", "kafkaconnect",
-	// Names of data systems. generate cannot build a pipeline for most of these
-	// (the catalog is the built-in connectors), but a request that names one is
-	// a plain connector request and the provider and validate judge it.
-	"snowflake", "bigquery", "redshift", "databricks", "clickhouse", "mysql", "mariadb", "mssql", "sqlserver",
-	"oracle", "sqlite", "mongodb", "mongo", "cassandra", "dynamodb", "bigtable", "elasticsearch", "opensearch",
-	"redis", "kinesis", "pubsub", "sqs", "sns", "rabbitmq", "pulsar", "nats", "gcs", "azure", "blob", "http",
-	"webhook", "snowpipe", "iceberg", "delta", "parquet", "csv", "avro", "protobuf",
+// verbs, nouns and nameKinds are the closed sets of the grammar. A word added
+// here must not select, limit, sample, condition, rename or reshape records in
+// any sentence; sensitive_vocab_test.go pins a deny-list of such words.
+var (
+	verbs     = wordSet(strings.Fields("copy move sync send stream replicate archive backup")...)
+	nouns     = wordSet(strings.Fields("data records rows events messages objects files changes")...)
+	nameKinds = wordSet(strings.Fields("table topic bucket collection index queue file path")...)
 )
 
-// settingNouns take one identifier: the name of the table, topic or bucket.
-// Words like named, called, path, url, file and schema are deliberately not
-// here: they open a free-form slot that can carry a whole instruction.
-var settingNouns = wordSet(
-	"table", "tables", "topic", "topics", "collection", "collections", "bucket", "buckets", "index", "stream", "streams",
-)
+// nameShapingWords are the whole parts of a name (split on "_", "-", ".",
+// digits and camelCase) that make the name an instruction rather than a name.
+// It guards the name slot ONLY: the rest of the request is matched against the
+// closed sets above, so none of these words can reach it anyway.
+var nameShapingWords = wordSet(strings.Fields(`
+top first last latest newest oldest newer older recent recently where when while only just except than over
+under above below between since until before after limit limited sample sampled some any few several many most
+half dozen couple pair single double triple once twice distinct unique filter filtered mask masked redact
+redacted drop dropped remove removed live active inactive new archived archive published publish test testing
+local synthetic fake if unless daily weekly hourly today yesterday zero one two three four five six seven eight
+nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty thirty forty fifty
+sixty seventy eighty ninety hundred thousand million billion second third fourth fifth sixth seventh eighth
+ninth tenth not non no without exclude select skip ignore random pending open closed deleted failed changed
+updated`)...)
 
-// identifierRE is what a name in a slot may look like: no dots, slashes or
-// hyphens, so it cannot be a path, a URL or a sentence joined with separators.
-var identifierRE = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]{0,62}$`)
+// nameShapingStems are the longer of those words, matched anywhere in the
+// lower-cased name so that "latestten" and "orderswhere" do not slip through
+// without a separator. Short words are not stems: "top" is in "topic".
+var nameShapingStems = strings.Fields(`
+latest newest oldest recent where limit sample filter distinct hundred thousand million dozen first older newer
+archiv publish except without active`)
+
+// connectorWords returns the names a request may use for a connector: the catalog
+// names and the aliases that resolve to one of them.
+func connectorWords(connectors []string) map[string]bool {
+	known := wordSet(connectors...)
+	for alias, canonical := range connectorAliases {
+		if known[canonical] {
+			known[alias] = true
+		}
+	}
+	return known
+}
 
 // wordRedact is shared with the capability phrases' spelling.
 const wordRedact = "redact"
@@ -154,13 +167,6 @@ func protectiveName(raw string) bool {
 	return false
 }
 
-// identifierLeaders may precede an identifier that sits before a setting noun
-// ("replicate orders table", "the orders table").
-var identifierLeaders = wordSet(
-	"read", "replicate", "copy", "sync", "stream", "move", "send", "load", "ingest", "export", "import",
-	"write", "the", "a", "an", "every", "each", "all", "new", "my", "our", "this", "that",
-)
-
 // allowedProcessors is the closed set of processors a generated pipeline may
 // contain, by bare name; the pipeline must reference each as builtin:<name>.
 // They change the format of a record, not which fields or rows it has, but
@@ -177,46 +183,6 @@ func wordSet(words ...string) map[string]bool {
 		m[w] = true
 	}
 	return m
-}
-
-// chunk is one whitespace-delimited word of the prompt.
-type chunk struct {
-	core     string   // lower-case, surrounding punctuation trimmed
-	raw      string   // like core, case preserved
-	parts    []string // identifier parts, lower-case letters only
-	trailing bool     // ends with punctuation (a clause boundary)
-	nonASCII bool
-}
-
-// splitPrompt normalises prompt into chunks: NFKC (fullwidth "Ｍａｓｋ" becomes
-// "Mask"), Unicode format characters and apostrophes dropped, each chunk split
-// on every non-letter (underscore, hyphen, dot, digit, slash) and on camelCase
-// boundaries.
-func splitPrompt(prompt string) []chunk {
-	var out []chunk
-	for _, raw := range strings.FieldsFunc(norm.NFKC.String(prompt), unicode.IsSpace) {
-		var clean []rune
-		var c chunk
-		for _, r := range raw {
-			switch {
-			case unicode.Is(unicode.Cf, r), r == '\'', r == '\u2019', r == '\u2018', r == '`':
-				continue
-			case unicode.IsLetter(r) && r > unicode.MaxASCII:
-				c.nonASCII = true
-			}
-			clean = append(clean, r)
-		}
-		if len(clean) == 0 {
-			continue // only dropped characters (a lone apostrophe, a zero-width space)
-		}
-		trimmed := strings.Trim(string(clean), `"'.,;:!?()[]{}`)
-		c.raw = trimmed
-		c.core = strings.ToLower(trimmed)
-		c.trailing = strings.ContainsRune(`.,;:!?)]}`, clean[len(clean)-1])
-		c.parts = splitIdentifier(clean)
-		out = append(out, c)
-	}
-	return out
 }
 
 // splitIdentifier splits on non-letters and camelCase boundaries and
@@ -248,88 +214,142 @@ func splitIdentifier(rs []rune) []string {
 	return parts
 }
 
+// identRE is what a name may look like: letters, digits, "_", "-" and "." with
+// a letter first and an alphanumeric last, so it cannot be a path, a URL, a
+// host with a port or a sentence joined with separators.
+var identRE = regexp.MustCompile(`^[A-Za-z]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$`)
+
 // plainIdentifier reports whether raw can be the name of a table, topic or
-// bucket: it matches identifierRE, and no part of it (split on underscores,
-// digits and camelCase) is a protective or transforming word.
+// bucket: it matches identRE, has no digit (a number in a name is the
+// "top_10_orders" instruction), and no part of it, split on separators and
+// camelCase, is a protective, transforming, number or quantifier word.
 func plainIdentifier(raw string) bool {
-	if !identifierRE.MatchString(raw) {
+	if !identRE.MatchString(raw) || strings.ContainsAny(raw, "0123456789") || protectiveName(raw) {
 		return false
 	}
-	return !protectiveName(raw)
+	lower := strings.ToLower(raw)
+	for _, st := range nameShapingStems {
+		if strings.Contains(lower, st) {
+			return false
+		}
+	}
+	for _, part := range splitIdentifier([]rune(raw)) {
+		if nameShapingWords[part] {
+			return false
+		}
+	}
+	return true
 }
 
-// slotAt reports whether chunks[i] fills the one name slot of a setting noun:
-// directly after it ("table orders"), or directly before it ("orders table")
-// when a leader word precedes it. A clause boundary (trailing punctuation)
-// breaks both.
-func slotAt(chunks []chunk, i int) bool {
-	c := chunks[i]
-	if c.trailing || i == 0 || !plainIdentifier(c.raw) {
-		return false
-	}
-	prev := chunks[i-1]
-	if settingNouns[prev.core] && !prev.trailing {
-		return true
-	}
-	return i+1 < len(chunks) && settingNouns[chunks[i+1].core] && identifierLeaders[prev.core] && !prev.trailing
+// grammarWord reports whether w is one of the fixed words of the grammar: none may be a bare name.
+func grammarWord(w string, conn map[string]bool) bool {
+	return verbs[w] || nouns[w] || nameKinds[w] || conn[w] || w == wordAll || w == wordFrom || w == wordTo
 }
 
-// UnknownWords returns the words of prompt that are not in the allowlist, in
-// order of appearance, and whether the prompt contains a non-ASCII letter.
-// connectors are the built-in connector names (CatalogNames); their aliases
-// come from connectorAliases.
+// nameSlot reports whether toks, the tokens between a connector and the next
+// part of the request, are a valid optional name: nothing or "<kind> <ident>".
 //
-// A name slot (see slotAt) is accepted at most once on each side of the
-// prompt: before and after the first destination cue (to, into, onto). A
-// second slot on the same side is an unknown word, so slots cannot be chained.
-func UnknownWords(prompt string, connectors []string) (unknown []string, nonASCII bool) {
-	known := wordSet(connectors...)
-	for alias := range connectorAliases {
-		known[alias] = true
+// A bare identifier ("from postgres orders") is NOT accepted. Any single word
+// is a valid identifier, so a bare slot admits "yesterday", "daily", "weekly",
+// "pending", "entferne" and every other selector or instruction in one word;
+// the kind word is what makes the next token a name.
+func nameSlot(toks []string, conn map[string]bool) bool {
+	switch len(toks) {
+	case 0:
+		return true
+	case 2:
+		return nameKinds[strings.ToLower(toks[0])] && plainIdentifier(toks[1]) &&
+			!conn[strings.ToLower(toks[1])] && !slices.Contains([]string{wordFrom, wordTo, wordAll}, strings.ToLower(toks[1]))
 	}
-	allowed := func(w string) bool {
-		return stopwords[w] || vocabulary[w] || known[w]
-	}
-
-	chunks := splitPrompt(prompt)
-	var slots [2]int // name slots used before and after the first destination cue
-	side := 0
-	for i, c := range chunks {
-		nonASCII = nonASCII || c.nonASCII
-		if side == 0 && (c.core == "to" || c.core == "into" || c.core == "onto") {
-			side = 1
-		}
-		if known[c.core] || !slices.ContainsFunc(c.parts, func(p string) bool { return !allowed(p) }) {
-			continue
-		}
-		if slotAt(chunks, i) && slots[side] == 0 {
-			slots[side]++
-			continue
-		}
-		for _, p := range c.parts {
-			if !allowed(p) && !slices.Contains(unknown, p) {
-				unknown = append(unknown, p)
-			}
-		}
-	}
-	return unknown, nonASCII
+	return false
 }
 
-// maxListedUnknown caps how many unknown words an error message lists.
+// mismatch returns the tokens of prompt that do not fit the one accepted
+// shape, in order, and whether the prompt contains a non-ASCII character or a
+// control character after NFKC. A nil result means the prompt is exactly
+//
+//	<verb> [all] [<noun>] from <connector> [<name>] to <connector> [<name>]
+//
+// connectors are the built-in connector names (CatalogNames); their aliases
+// come from connectorAliases. Matching is case-insensitive, and one trailing
+// full stop is ignored. When every token is a grammar word but the order is
+// wrong, the result names the first token out of place.
+func mismatch(prompt string, connectors []string) (unexpected []string, nonASCII bool) {
+	conn := connectorWords(connectors)
+	text := norm.NFKC.String(prompt)
+	for _, r := range text {
+		if r > unicode.MaxASCII || (unicode.IsControl(r) && !unicode.IsSpace(r)) {
+			nonASCII = true
+		}
+	}
+	toks := strings.Fields(text)
+	if n := len(toks); n > 0 && len(toks[n-1]) > 1 && strings.HasSuffix(toks[n-1], ".") {
+		toks[n-1] = strings.TrimSuffix(toks[n-1], ".")
+	}
+	if nonASCII {
+		return nil, true
+	}
+	if shapeMatches(toks, conn) {
+		return nil, false
+	}
+	for _, t := range toks {
+		if !grammarWord(strings.ToLower(t), conn) && !slices.Contains(unexpected, t) {
+			unexpected = append(unexpected, strings.ToLower(t))
+		}
+	}
+	if len(unexpected) == 0 {
+		unexpected = []string{"the order of the words"}
+	}
+	return unexpected, false
+}
+
+// shapeMatches reports whether toks are exactly the accepted shape.
+func shapeMatches(toks []string, conn map[string]bool) bool {
+	low := make([]string, len(toks))
+	for i, t := range toks {
+		low[i] = strings.ToLower(t)
+	}
+	i := 0
+	if i >= len(toks) || !verbs[low[i]] {
+		return false
+	}
+	i++
+	if i < len(toks) && low[i] == wordAll {
+		i++
+	}
+	if i < len(toks) && nouns[low[i]] {
+		i++
+	}
+	if i+1 >= len(toks) || low[i] != wordFrom || !conn[low[i+1]] {
+		return false
+	}
+	i += 2
+	to := slices.Index(low[i:], wordTo)
+	if to < 0 || !nameSlot(toks[i:i+to], conn) {
+		return false
+	}
+	i += to + 1
+	return i < len(toks) && conn[low[i]] && nameSlot(toks[i+1:], conn)
+}
+
+// maxListedUnknown caps how many unexpected words an error message lists.
 const maxListedUnknown = 8
 
+// acceptedShape is the one request form generate accepts, for messages.
+const acceptedShape = "<verb> [all] [<noun>] from <connector> [<name>] to <connector> [<name>]"
+
 // SensitiveRefusal returns why prompt must be refused before any provider
-// call, or "" when every word is on the allowlist. connectors are the
+// call, or "" when it is exactly the accepted shape. connectors are the
 // built-in connector names of the catalog in use.
 func SensitiveRefusal(prompt string, connectors []string) string {
-	unknown, nonASCII := UnknownWords(prompt, connectors)
+	unexpected, nonASCII := mismatch(prompt, connectors)
 	if nonASCII {
 		return "the request contains non-English text; only English prompts are supported for now. generate currently only produces plain connector-to-connector pipelines, because it cannot verify a request to remove, mask, filter or otherwise shape data"
 	}
-	if len(unknown) == 0 {
+	if len(unexpected) == 0 {
 		return ""
 	}
-	listed := unknown
+	listed := unexpected
 	if len(listed) > maxListedUnknown {
 		listed = listed[:maxListedUnknown]
 	}
@@ -338,8 +358,8 @@ func SensitiveRefusal(prompt string, connectors []string) string {
 			listed[i] = w[:32]
 		}
 	}
-	return fmt.Sprintf("generate currently only produces plain connector-to-connector pipelines: it cannot verify a request to remove, mask, filter or otherwise shape data, so it refuses a request with words it does not know (%s). Only English prompts are supported",
-		strings.Join(listed, ", "))
+	return fmt.Sprintf("generate currently only produces plain connector-to-connector pipelines: it cannot verify a request to remove, mask, filter or otherwise shape data, so it refuses any request that is not exactly \"%s\" (not understood: %s). Only English prompts are supported",
+		acceptedShape, strings.Join(listed, ", "))
 }
 
 // builtinPrefix qualifies a processor reference as the built-in one. An
@@ -397,6 +417,7 @@ const (
 	keyPath           = "path"
 	keyURL            = "url"
 	keyTable          = "table"
+	keyTopic          = "topic"
 	keySaslMechanism  = "saslMechanism"
 	keySaslPassword   = "saslPassword"
 	keyAWSBucket      = "aws.bucket"
@@ -417,7 +438,7 @@ var connectorSettings = map[string]map[string]map[string]settingRule{
 	},
 	connKafka: {
 		roleSource:      withRules(kafkaConnection, map[string]settingRule{"topics": anyValue}),
-		roleDestination: withRules(kafkaConnection, map[string]settingRule{"topic": anyValue}),
+		roleDestination: withRules(kafkaConnection, map[string]settingRule{keyTopic: anyValue}),
 	},
 	connLog: {
 		roleDestination: {},
