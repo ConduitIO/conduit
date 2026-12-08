@@ -17,6 +17,7 @@ package log
 import (
 	"io"
 	"os"
+	"time"
 
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/rs/zerolog"
@@ -42,13 +43,27 @@ func ParseFormat(format string) (Format, error) {
 	}
 }
 
+// ConsoleTimeFormat is the timestamp layout of the CLI log format. The zone
+// offset is a real layout element (-07:00), not literal text, and
+// NewConsoleWriter forces the location to UTC, so every timestamp prints as
+// e.g. 2026-01-01T00:00:00+00:00 and the offset is always truthful.
+const ConsoleTimeFormat = "2006-01-02T15:04:05-07:00"
+
+// NewConsoleWriter returns the CLI-format log writer, writing to out. Timestamps
+// are rendered in UTC regardless of the host time zone, so output is stable
+// across operators and the printed offset always matches the printed time.
+func NewConsoleWriter(out io.Writer) zerolog.ConsoleWriter {
+	cw := zerolog.NewConsoleWriter(func(cw *zerolog.ConsoleWriter) { cw.Out = out })
+	cw.TimeFormat = ConsoleTimeFormat
+	cw.TimeLocation = time.UTC
+	return cw
+}
+
 // GetWriter returns a writer according to the log Format
 func GetWriter(f Format) io.Writer {
 	var w io.Writer = os.Stdout
 	if f == FormatCLI {
-		cw := zerolog.NewConsoleWriter()
-		cw.TimeFormat = "2006-01-02T15:04:05+00:00"
-		w = cw
+		w = NewConsoleWriter(os.Stdout)
 	}
 	return w
 }
