@@ -64,40 +64,43 @@ import (
 // no opt-in flag. The refusals are removed when verification is structural
 // (#3589).
 
+// The fixed words of the request shape.
+const (
+	wordAll  = "all"
+	wordFrom = "from"
+	wordTo   = "to"
+)
+
 // verbs, nouns and nameKinds are the closed sets of the grammar. A word added
 // here must not select, limit, sample, condition, rename or reshape records in
 // any sentence; sensitive_vocab_test.go pins a deny-list of such words.
 var (
-	verbs     = wordSet("copy", "move", "sync", "send", "stream", "replicate", "archive", "backup")
-	nouns     = wordSet("data", "records", "rows", "events", "messages", "objects", "files", "changes")
-	nameKinds = wordSet("table", "topic", "bucket", "collection", "index", "queue", "file", "path")
+	verbs     = wordSet(strings.Fields("copy move sync send stream replicate archive backup")...)
+	nouns     = wordSet(strings.Fields("data records rows events messages objects files changes")...)
+	nameKinds = wordSet(strings.Fields("table topic bucket collection index queue file path")...)
 )
 
 // nameShapingWords are the whole parts of a name (split on "_", "-", ".",
 // digits and camelCase) that make the name an instruction rather than a name.
 // It guards the name slot ONLY: the rest of the request is matched against the
 // closed sets above, so none of these words can reach it anyway.
-var nameShapingWords = wordSet(
-	"top", "first", "last", "latest", "newest", "oldest", "newer", "older", "recent", "recently", "where", "when",
-	"while", "only", "just", "except", "than", "over", "under", "above", "below", "between", "since", "until",
-	"before", "after", "limit", "limited", "sample", "sampled", "some", "any", "few", "several", "many", "most",
-	"half", "dozen", "couple", "pair", "single", "double", "triple", "once", "twice", "distinct", "unique", "filter",
-	"filtered", "mask", "masked", "redact", "redacted", "drop", "dropped", "remove", "removed", "live", "active",
-	"inactive", "new", "archived", "archive", "published", "publish", "test", "testing", "local", "synthetic", "fake",
-	"if", "unless", "daily", "weekly", "hourly", "today", "yesterday", "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",
-	"thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty", "thirty", "forty",
-	"fifty", "sixty", "seventy", "eighty", "ninety", "hundred", "thousand", "million", "billion", "second", "third",
-	"fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth", "not", "non", "no", "without", "exclude",
-	"select", "skip", "ignore", "random", "pending", "open", "closed", "deleted", "failed", "changed", "updated",
-)
+var nameShapingWords = wordSet(strings.Fields(`
+top first last latest newest oldest newer older recent recently where when while only just except than over
+under above below between since until before after limit limited sample sampled some any few several many most
+half dozen couple pair single double triple once twice distinct unique filter filtered mask masked redact
+redacted drop dropped remove removed live active inactive new archived archive published publish test testing
+local synthetic fake if unless daily weekly hourly today yesterday zero one two three four five six seven eight
+nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty thirty forty fifty
+sixty seventy eighty ninety hundred thousand million billion second third fourth fifth sixth seventh eighth
+ninth tenth not non no without exclude select skip ignore random pending open closed deleted failed changed
+updated`)...)
 
 // nameShapingStems are the longer of those words, matched anywhere in the
 // lower-cased name so that "latestten" and "orderswhere" do not slip through
 // without a separator. Short words are not stems: "top" is in "topic".
-var nameShapingStems = []string{
-	"latest", "newest", "oldest", "recent", "where", "limit", "sample", "filter", "distinct", "hundred", "thousand",
-	"million", "dozen", "first", "older", "newer", "archiv", "publish", "except", "without", "active",
-}
+var nameShapingStems = strings.Fields(`
+latest newest oldest recent where limit sample filter distinct hundred thousand million dozen first older newer
+archiv publish except without active`)
 
 // connectorWords returns the names a request may use for a connector: the catalog
 // names and the aliases that resolve to one of them.
@@ -240,7 +243,7 @@ func plainIdentifier(raw string) bool {
 
 // grammarWord reports whether w is one of the fixed words of the grammar: none may be a bare name.
 func grammarWord(w string, conn map[string]bool) bool {
-	return verbs[w] || nouns[w] || nameKinds[w] || conn[w] || w == "all" || w == "from" || w == "to"
+	return verbs[w] || nouns[w] || nameKinds[w] || conn[w] || w == wordAll || w == wordFrom || w == wordTo
 }
 
 // nameSlot reports whether toks, the tokens between a connector and the next
@@ -256,7 +259,7 @@ func nameSlot(toks []string, conn map[string]bool) bool {
 		return true
 	case 2:
 		return nameKinds[strings.ToLower(toks[0])] && plainIdentifier(toks[1]) &&
-			!conn[strings.ToLower(toks[1])] && !slices.Contains([]string{"from", "to", "all"}, strings.ToLower(toks[1]))
+			!conn[strings.ToLower(toks[1])] && !slices.Contains([]string{wordFrom, wordTo, wordAll}, strings.ToLower(toks[1]))
 	}
 	return false
 }
@@ -311,17 +314,17 @@ func shapeMatches(toks []string, conn map[string]bool) bool {
 		return false
 	}
 	i++
-	if i < len(toks) && low[i] == "all" {
+	if i < len(toks) && low[i] == wordAll {
 		i++
 	}
 	if i < len(toks) && nouns[low[i]] {
 		i++
 	}
-	if i+1 >= len(toks) || low[i] != "from" || !conn[low[i+1]] {
+	if i+1 >= len(toks) || low[i] != wordFrom || !conn[low[i+1]] {
 		return false
 	}
 	i += 2
-	to := slices.Index(low[i:], "to")
+	to := slices.Index(low[i:], wordTo)
 	if to < 0 || !nameSlot(toks[i:i+to], conn) {
 		return false
 	}
@@ -414,6 +417,7 @@ const (
 	keyPath           = "path"
 	keyURL            = "url"
 	keyTable          = "table"
+	keyTopic          = "topic"
 	keySaslMechanism  = "saslMechanism"
 	keySaslPassword   = "saslPassword"
 	keyAWSBucket      = "aws.bucket"
@@ -434,7 +438,7 @@ var connectorSettings = map[string]map[string]map[string]settingRule{
 	},
 	connKafka: {
 		roleSource:      withRules(kafkaConnection, map[string]settingRule{"topics": anyValue}),
-		roleDestination: withRules(kafkaConnection, map[string]settingRule{"topic": anyValue}),
+		roleDestination: withRules(kafkaConnection, map[string]settingRule{keyTopic: anyValue}),
 	},
 	connLog: {
 		roleDestination: {},

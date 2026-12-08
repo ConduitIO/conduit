@@ -148,7 +148,7 @@ func sameResource(src, dst config.Connector) (string, bool) {
 		if !sameCluster(ss[keyServers], ds[keyServers]) {
 			return "", false
 		}
-		dt := strings.TrimSpace(ds["topic"])
+		dt := strings.TrimSpace(ds[keyTopic])
 		for _, t := range splitList(ss["topics"]) {
 			if dt == "" {
 				return "kafka topic " + t + " (the destination sets no topic, so it writes to the topic each record came from)", true
