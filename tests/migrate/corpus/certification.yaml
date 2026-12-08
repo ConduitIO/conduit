@@ -16,5 +16,13 @@
 - {plugin: builtin:postgres, version: ">=0.16.0", tier: certified, lane: 3004, registry: postgres}
 - {plugin: mysql,            version: ">=0.5.0",  tier: certified, lane: 3005, registry: mysql}
 - {plugin: builtin:kafka,    version: ">=0.14.0", tier: certified, lane: 3008, registry: kafka}
+# builtin:s3 evidence for v0.23 (ships s3 v0.14.0): acceptance-v2 green on
+# conduit-connector-s3 main at fc9c0d42, run
+# https://github.com/ConduitIO/conduit-connector-s3/actions/runs/47925629618,
+# artifact `acceptance-report` (kept until 2027-03-07). main differs from the
+# v0.14.0 tag (a18050f4) only in CI, test files and dependency bumps
+# (conduit-commons v0.13.1 -> v0.14.0, aws-sdk-go-v2 patch releases); no
+# connector source changed. acceptance-v2 is a required check on s3 main from
+# 2026-12-07, so every later s3 release carries a green report.
 - {plugin: builtin:s3,       version: ">=0.11.0", tier: certified, lane: 3009, registry: s3}
 - {plugin: elasticsearch,    version: ">=0.6.0",  tier: certified, lane: 3007, registry: elasticsearch}
