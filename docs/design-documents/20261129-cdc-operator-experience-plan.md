@@ -4,13 +4,20 @@
 
 A file-by-file comparison of running the same Postgres→Kafka CDC pipeline on Conduit versus
 Kafka Connect + Debezium
-(`20261129-cdc-developer-experience-comparison.md`) found that **the headline DX win does not
+([`20261129-cdc-developer-experience-comparison.md`](20261129-cdc-developer-experience-comparison.md),
+added in the same PR as this plan; measured on 2026-11-28 by counting leaf config values in the
+two committed v0.21 CDC parity configurations, `benchi/v021-cdc-parity/pipelines/conduit-kafka.yml`
+and the Debezium registration JSON in `benchi/v021-cdc-parity/bench.yml`, and services in the
+`benchi/v021-cdc-parity/tools/compose-*.yml` files, with every count citing the file and lines it
+came from) found that **the headline DX win does not
 exist for this shape**: 21 config values against 20, and 2 containers against 2. The real
 differences are one layer out (3 instance flags against 12 worker settings, 0 internal
 coordination topics against 3) and Conduit **loses outright on operational verbs**.
 
 This document plans the work to close that, with acceptance criteria written to be testable
-before any code is written. It is scoped to the gaps the comparison verified. It does not
+before any code is written. Code is cited by symbol, with the line number on `main` at
+2026-12-07 as a convenience; if a line number has drifted, the symbol is authoritative. It is
+scoped to the gaps the comparison verified. It does not
 propose performance work; that is
 `20261129-funnel-flush-on-idle-and-the-ack-floor.md`.
 
@@ -26,9 +33,9 @@ in this table at all. Read the two together or the plan reads as a commitment to
 | G1 | A pipeline that cannot start leaves `conduit run` running and moving nothing | 2 | 1 | re-specified as a `/readyz` deadline |
 | G2 | A permanently recovering pipeline exposes no reason, by API contract | 2 | 1 | next quarter |
 | G3 | Connector settings are never checked against the plugin's parameter spec on the file-provisioned path | 2 | 2 | **ship this quarter** |
-| G4 | `conduit inspect` does not exist, though the API streams records | 2 | 2 | next quarter; scope shrank to `--records N` |
+| G4 | `conduit pipelines inspect` has no record tap, though the API streams records | 2 | 2 | next quarter; scope is `--records N` |
 | G5 | No lag metric | 2 | 3 | ADR only |
-| G6 | No pause/resume | 2 | 4 | deferred, decoupled from the arch-v2 flip |
+| G6 | No native pause/resume (the KC REST `pause` is a graceful stop) | 2 | 4 | deferred, decoupled from the arch-v2 flip |
 | G7 | No way to reset a source position (replay) | **1** | 5 | design spike; answer is no |
 
 ## Revision 2: what the CTO and CPO reviews changed
@@ -41,12 +48,13 @@ repeat.
 **Factual errors in the first draft:**
 
 1. **G1's mechanism could never fire.** The draft said "fail when recovery gives up".
-   `pkg/conduit/config.go:522` sets `MaxRetries = lifecycle.InfiniteRetriesErrRecovery` (`-1`,
-   `pkg/lifecycle/service.go:41`) and the give-up branch (`service.go:437`) is gated on
+   `pkg/conduit/config.go` (`DefaultConfig`, `:579`) sets
+   `MaxRetries = lifecycle.InfiniteRetriesErrRecovery` (`-1`, `pkg/lifecycle/service.go:42`) and the
+   give-up branch (`Service.StartWithBackoff`, `service.go:460`) is gated on
    `MaxRetries != InfiniteRetriesErrRecovery`. At shipped defaults recovery backs off to a
    10-minute poll forever. The criterion ("exits within a bounded time") and the edge case
    ("no fixed deadline") were mutually unsatisfiable.
-2. **G1 contradicts a decision already in code.** `pkg/conduit/readyz.go` states that degraded
+2. **G1 contradicts a decision already in code.** `pkg/conduit/readyz.go:41-43` (`PipelinesReadiness`) states that degraded
    pipelines "do NOT make the engine 'not ready' — a degraded pipeline is an operational
    condition". The draft proposed the opposite contract and treated readiness as an afterthought.
 3. **G4's premise was false.** `cmd/conduit/root/pipelines/inspect.go` exists, and
@@ -54,27 +62,30 @@ repeat.
    record tap as a **bounded** `--records N`. The draft proposed a competing top-level
    `conduit inspect`, and its criterion 1 ("until interrupted") contradicted the merged design.
    Its criterion 4 (a slow consumer must not stall the pipeline) was already true by
-   construction: `pkg/inspector/inspector.go:118-126` drops records deliberately and meters it.
-4. **G3's cited mechanism is not a spec check.** `ValidateSourceConfig`
-   (`pkg/plugin/connector/service.go:150`) dispenses the plugin and calls `Configure`. The
-   parameter specs are available without dispensing at `service.go:140-147`.
+   construction: `pkg/inspector/inspector.go` (`Session`, `:120-126`) drops records deliberately and
+   meters it (`Session.Dropped`, `conduit_inspector_dropped_records`).
+4. **G3's cited mechanism is not a spec check.** `PluginService.ValidateSourceConfig`
+   (`pkg/plugin/connector/service.go:189`) runs the optional settings guard (file path confinement),
+   dispenses the plugin and calls `Configure`. The parameter specs are available without
+   dispensing through `PluginService.List` and `PluginService.Resolve` (`service.go:135,157`).
 
 **Structural errors:**
 
 1. **G6 is Tier 1.** Pipeline status is persisted as a bare enum value
-   (`pkg/pipeline/store.go:134-138`, no custom marshaller), so a new `StatusPaused` changes a
+   (`Store.encode` in `pkg/pipeline/store.go`, `encodableInstance.Status`, no custom marshaller),
+   so a new `StatusPaused` changes a
    serialized format. Worse, `tests/upgrade/storecompat` guards unknown key _prefixes_, not
-   unknown _values_, and `pkg/lifecycle/service.go:317-336` auto-starts pipelines whose status is
+   unknown _values_, and `Service.Init` (`pkg/lifecycle/service.go:331-339`) auto-starts pipelines whose status is
    `StatusSystemStopped` — so an older build reading an unknown status either never resumes a
    paused pipeline or auto-starts it. Both are fail-open at a decision point.
 2. **"No change to the classic engine" is not achievable.** The engine exists twice,
-   `pkg/lifecycle` and `pkg/lifecycle-poc` (`pkg/conduit/runtime.go:56`), and arch-v2 is still a
+   `pkg/lifecycle` and `pkg/lifecycle-poc` (both imported by `pkg/conduit/runtime.go`), and arch-v2 is still a
    preview flag. Every gap touching the engine is a 2x implementation until the flip. That is the
    largest unestimated cost in the draft and the strongest argument for cutting scope.
-3. **Three gaps re-plan committed roadmap items without reconciling.** `ROADMAP.md:426` commits
-   source and CDC slot lag to v0.23; `:519` commits KC REST `pause, resume`; `:579-580` commits
-   v0.24 "Replay and backfill as first-class verbs… offset inspection and reset". G7 is the
-   unsafe generic version of that last one.
+3. **Three gaps re-plan committed roadmap items without reconciling.** `ROADMAP.md` commits
+   source and CDC slot lag to v0.23 (`:439`); committed KC REST `pause, resume` (`:526`, since
+   shipped, see G6); and places "Replay and backfill as first-class verbs… offset inspection and
+   reset" after them (`:605-606`). G7 is the unsafe generic version of that last one.
 4. **The scope inherited a measurement's blind spot.** The draft said it was "scoped to the gaps
    the comparison verified" and presented that as discipline. The comparison's own "what this
    does not measure" section excludes the initial snapshot, schema-drift handling, day-two
@@ -103,7 +114,7 @@ the still-unchecked "Honest comparison pages: vs Kafka Connect" roadmap item, an
 live copy that implies a CDC config-size win now that we have measured it false.
 
 Second: **migration that resumes where Debezium left off** — `conduit migrate kafka-connect` plus
-Debezium offset import (`ROADMAP.md:420`, designed in
+Debezium offset import (`ROADMAP.md:433`, designed in
 `20261012-migrate-debezium-postgres-offset-import.md`) plus a compatibility report that names what
 a migrated pipeline loses. Re-snapshotting a large table is what kills migration POCs.
 
@@ -150,33 +161,41 @@ below.
 | --- | --- | --- |
 | G3 spec validation | **ship** | the only genuinely marketable item here (offline, in CI, in an agent loop); prevents the bad experience instead of explaining it |
 | Broker-free comparison, published | **ship** | revision 3. The differentiator is now measured (`#3426`), not asserted: 21.4x footprint at equal work on a shape Kafka Connect structurally cannot run |
-| Debezium offset import, user-facing finish | **ship** | revision 3. `ROADMAP.md:420`, designed in `20261012-migrate-debezium-postgres-offset-import.md`. The only item that makes an existing pipeline movable |
-| G2 recovery reason | **next quarter**, as a coded sub-reason **enum** plus free text | revision 3 moved it out: correct and cheap, but objection removal for users we do not have yet. Accounting already exists (`service.go:398,435,441`); answers open question 2 |
+| Debezium offset import, user-facing finish | **ship** | revision 3. `ROADMAP.md:433`, designed in `20261012-migrate-debezium-postgres-offset-import.md`. The only item that makes an existing pipeline movable |
+| G2 recovery reason | **next quarter**, as a coded sub-reason **enum** plus free text | revision 3 moved it out: correct and cheap, but objection removal for users we do not have yet. Accounting already exists (`runnablePipeline.recoveryAttempts`, incremented in `Service.StartWithBackoff`, `pkg/lifecycle/service.go:458`); answers open question 2 |
 | G4 record tap | **next quarter**, as `--records N` on `conduit pipelines inspect` | revision 3 moved it out with G2. Finishing a tracked follow-up, not a new verb; smallest item in the plan |
 | G1 startup clarity | **re-specify** | a named startup-readiness deadline driving `/readyz` with a coded reason, reconciled with `readyz.go`; process exit is a separate opt-in, not the default |
 | G5 lag | **ADR only** | needs a `conduit-connector-protocol` answer, which CLAUDE.md calls breaking-change territory. Publish the definition (LSN bytes, answering open question 3) and the transport decision; implement after |
-| G6 pause/resume | **defer, but NOT behind the arch-v2 flip** (revision 3); return as `STOPPED_REASON_PAUSED` over the existing `StopAndWait`/`Start` path | avoids a new persisted status value entirely. Decoupled from the flip because that chains a v0.23 `ROADMAP.md` commitment to an engine milestone — see below |
+| G6 pause/resume | **defer, but NOT behind the arch-v2 flip** (revision 3); return as `STOPPED_REASON_PAUSED` over the existing `StopAndWait`/`Start` path | avoids a new persisted status value entirely. The KC REST compatibility commitment it was tied to shipped in v0.23 as a graceful stop, so G6 has no dated commitment left — see below |
 | G7 position reset | **design spike only**; answer to open question 4 is **no** (DeVaris, 2026-11-29) | Tier 1, deliberate invariant-2 violation, and v0.24 already places it inside the replay/backfill verbs. A Debezium operator sends an incremental-snapshot signal; they do not reset offsets |
 
-#### G6's dependency, decoupled (revision 3)
+#### G6's dependency, decoupled (revision 3, updated 2026-12-07)
 
-Revision 2 deferred G6 "past the arch-v2 flip". That chained a dated commitment to an undated
-one: `ROADMAP.md:519` puts Kafka Connect REST pause/resume compatibility in v0.23, while the
-arch-v2 flip's own schedule now depends on performance work whose priority dropped — the
-in-process destination-batching cliff in
+Revision 2 deferred G6 "past the arch-v2 flip". Revision 3 objected that this chained a dated
+commitment to an undated one: at the time `ROADMAP.md` put Kafka Connect REST pause/resume
+compatibility in v0.23, while the arch-v2 flip's own schedule depends on performance work whose
+priority dropped — the in-process destination-batching cliff in
 `20261129-funnel-flush-on-idle-and-the-ack-floor.md` turns out to describe a regime **no published
 arch-v2 AWS run was ever in**. Its cliff needs a flush threshold _above_ the source's read size;
 the file and s3 arms ran a 1000-row threshold (from their connector specs' own defaults, which
 `resolveDestinationBatching` falls back to) against reads of about the same size, and the
 postgres and kafka arms did not batch at all. See that document's comment thread and
-`scripts/batching-provenance.sh`.
+`benchi/v021-cdc-parity/scripts/batching-provenance.sh`.
 
-So the decision is: **G6 is deferred on its own schedule, not behind the flip.** The
-`STOPPED_REASON_PAUSED` shape is what makes that safe — it needs no new persisted status value, so
-it does not have to be built once per engine and does not have to wait for one of them to win.
-The cost of this choice is that it may be implemented against the classic engine and then
-re-verified against arch-v2; that is cheaper than a roadmap commitment slipping on a dependency
-it never needed.
+That commitment has since shipped. `ROADMAP.md:526` is checked: "`/connectors` create, config,
+status, pause, resume, restart (#3558, #3567)". What KC REST `pause` does today
+(`Server.pause` and `Server.halt`, `pkg/kcrest/lifecycle.go:100-133`) is a **graceful stop** of
+the pipeline: "Conduit has one graceful stop, so both stop the pipeline; the record says which was
+asked for, and the status reports it." It answers `202` like Connect, but unlike Connect it does
+not keep the tasks assigned. So the Connect-compatible surface exists, and the paused state lives
+in the KC REST connector record, not in the pipeline.
+
+So the decision is: **G6 is deferred on its own schedule, not behind the flip, and it has no dated
+commitment.** What G6 adds over KC REST pause is a native, engine-level pause that any client (CLI,
+gRPC/HTTP API, MCP, KC REST) sees the same way. The `STOPPED_REASON_PAUSED` shape is what makes
+that safe — it needs no new persisted status value, so it does not have to wait for one engine to
+win. It will be built in both engines (see "What this plan does not do"). When it lands, KC REST
+`pause` moves onto it, so the two cannot report different states for one pipeline.
 
 **Added to scope from the product review**, each outranking G6 and G7: Debezium offset import's
 user-facing finish; snapshot progress beside lag; first-run error quality on the four v0.21
@@ -186,21 +205,31 @@ names the absent pause, offsets and `tasks.max`.
 
 ### Criteria the reviews found a lazy implementation would pass
 
-Fixed in the sections below, recorded here because they are the general lesson:
+Each of these is rewritten in its gap's section below; the section is what an implementer builds
+from. They are listed here because they are the general lesson:
 
 - **G3's old criterion 6** was a documented fail-open: "unknown spec means unchecked, not
   rejected". An implementation that treats any spec error as "declines to describe" never
-  validates and passes every test. Now fails closed, with the unchecked path behind a loudly
-  named opt-in on the `logrepl.allowWALGap` model.
+  validates and passes every test. G3 criterion 6 now fails closed with a coded error; the
+  unchecked path is a loudly named, per-plugin opt-in on the `logrepl.allowWALGap` model.
+- **G1's "exits non-zero when recovery gives up"** could never fire at shipped defaults (factual
+  error 1). G1 is now a named startup deadline that drives `/readyz` with a coded reason; process
+  exit is a separate opt-in.
+- **G1's "existing embed tests pass unchanged"** is unfalsifiable — they also pass if the gate
+  never runs. G1 criterion 6 is a positive test that an embedded runtime with an unreachable
+  connector does not exit.
 - **G2's redaction** must be asserted on the **on-disk store value**, not the API response:
   `last_error` persists, so redacting at the API boundary writes the password to disk.
-- **G1's "existing embed tests pass unchanged"** is unfalsifiable — they also pass if the gate
-  never runs. Needs a positive test that an embedded runtime with an unreachable connector does
-  not exit.
-- **G6's `kill -9` while paused** must kill **mid-drain during the pause transition**, the only
-  interesting instant.
+- **G4's "until interrupted" top-level `conduit inspect`** contradicted the merged inspect design.
+  G4 is now `--records N` on `conduit pipelines inspect`, bounded in records and in time.
+- **G6's "survives a restart as paused"** implied a new persisted status value, which is the Tier 1
+  change `STOPPED_REASON_PAUSED` avoids. G6's `kill -9` case must kill **mid-drain during the pause
+  transition**, the only interesting instant.
 - **G7's "recorded durably — who, when"** is unimplementable: there is no identity model in the
-  engine. Dropped.
+  engine. The record keeps what the engine knows (time, positions, the surface the request came
+  in on).
+- **"No change to the classic engine"** was not achievable (structural error 2). Replaced in "What
+  this plan does not do".
 
 ### Gate honesty
 
@@ -209,14 +238,16 @@ Fixed in the sections below, recorded here because they are the general lesson:
 so "it needs a downgrade entry" is a convention, not a gate — stated so no one mistakes it for
 enforcement.
 
-## G1 — a pipeline that cannot start does not stop Conduit
+## G1 — a pipeline that cannot start is invisible to readiness
 
 ### Evidence
 
-`pkg/conduit/runtime.go:1759-1764`: `lifecycleService.Init`'s error is logged per-error and
-execution continues. Unlike the provisioning branch immediately above it (`:1750`), there is
-**no `ExitOnDegraded` check at all**. `Pipelines.ExitOnDegraded` (`pkg/conduit/config.go:351`)
-carries no `default:` tag, so it is false at shipped defaults.
+`Runtime.initServices` (`pkg/conduit/runtime.go:1843-1848`): `lifecycleService.Init`'s error is
+logged per-error and execution continues. Unlike the provisioning branch above it (`:1833`), there
+is **no `ExitOnDegraded` check at all**. `Pipelines.ExitOnDegraded` (`pkg/conduit/config.go:374`)
+carries no `default:` tag, so it is false at shipped defaults. And because recovery retries forever
+at shipped defaults (factual error 1), the pipeline never reaches a terminal state that anything
+could act on.
 
 Verified empirically. A pipeline whose source points at a non-existent Postgres:
 
@@ -227,43 +258,64 @@ $ curl -s localhost:8080/v1/pipelines
 ```
 
 18 dial attempts in the log, the process still running, no records moving. Conduit does **not**
-claim the pipeline is healthy — `STATUS_RECOVERING` is accurate — but the process does not fail
-closed, and nothing non-interactive distinguishes "starting up" from "will never work".
+claim the pipeline is healthy — `STATUS_RECOVERING` is accurate — but nothing non-interactive
+distinguishes "starting up" from "will never work". `/readyz` returns 200: it is 503 only while the
+engine is starting or its store is unavailable (`readyzHandler`, `pkg/conduit/readyz.go`).
 
 ### Proposed change
 
-Treat "every provisioned pipeline failed to start" as a startup failure for `conduit run`
-specifically. Not a change to `ExitOnDegraded`'s meaning, and not a change for the embedded API,
-whose callers already read `ProvisioningErr` after `Ready`.
+A named **pipeline startup deadline**. A provisioned pipeline whose desired state is running and
+which has not reached `STATUS_RUNNING` within the deadline is reported by `/readyz` with a coded
+reason. This is a startup check only: a pipeline that has reached running once is out of its
+scope, and `readyz.go`'s rule that a degraded pipeline is an operational condition, not
+not-readiness, stays as it is. The `readyz.go` doc comment is updated in the same PR to state the
+one exception.
+
+Process exit is a separate opt-in flag, off by default. In Kubernetes an exit buries a config error
+under `CrashLoopBackOff`; a failing readiness probe with a coded reason surfaces it in the pod's
+events and keeps the API up for diagnosis.
+
+Flag and code names are fixed in the implementation PR; the criteria below refer to them as
+`pipelines.startup-deadline`, `pipelines.exit-on-startup-failure` and
+`pipeline.startup_deadline_exceeded`.
 
 ### Acceptance criteria
 
-1. `conduit run` with one pipeline whose connector cannot be reached exits non-zero within a
-   bounded time, with a coded error naming the pipeline and the failing connector.
-2. The exit code and the error code are stable and documented; a test asserts both.
-3. `conduit run` with two pipelines, one healthy and one broken, **keeps running** and serves the
-   healthy one. Partial failure is not total failure.
-4. `--pipelines.exit-on-degraded=false` explicitly restores today's behaviour, and a test
-   asserts that path still runs.
-5. The embedded path (`Options.PipelinesDir` empty, `Pipelines.Disabled`) is byte-identical in
-   behaviour; the existing embed tests pass unchanged.
-6. A pipeline that starts, runs, and _later_ degrades is **not** affected by this change. This is
-   a startup gate only; runtime degradation remains `ExitOnDegraded`'s business.
+1. `conduit run` with one provisioned pipeline whose source cannot be reached: before the deadline
+   `/readyz` behaves as it does today; after it, `/readyz` returns 503 with reason
+   `pipeline.startup_deadline_exceeded`, and the body (for a caller with the API token) names the
+   pipeline, the connector and its last error. A test asserts the status code, the reason code and
+   the pipeline ID, with the deadline set to a few seconds.
+2. With two provisioned pipelines, one healthy and one unreachable, `/readyz` returns 200 after the
+   deadline, lists the late pipeline with the same reason code, and the healthy pipeline keeps
+   delivering records. A test asserts both. Readiness goes 503 only when **every** provisioned
+   pipeline that should run missed the deadline.
+3. A pipeline that reaches running before the deadline and degrades later never produces the
+   reason code. A test asserts `/readyz` stays 200 and the pipeline appears only in the existing
+   degraded list.
+4. With `pipelines.exit-on-startup-failure` set, the criterion-1 case exits non-zero with the same
+   error code on stderr and in the log. A test asserts the exit code and the error code. Without
+   it, the same case keeps running; a test asserts the process is alive after the deadline.
+5. The deadline is configurable and defaults generously (minutes, not seconds; the value is set in
+   the implementation PR against the docker-compose quickstart). A test asserts the default value,
+   so a change to it is a reviewed diff.
+6. The embedded path (`Options.PipelinesDir` empty or `Pipelines.Disabled`): a positive test starts
+   an embedded runtime with a pipeline created over the API against an unreachable connector and
+   asserts that the runtime does not exit, `Ready` closes, and `ProvisioningErr` is unchanged.
 
 ### Edge cases
 
-- **A source that is legitimately slow to become reachable** (Postgres still booting in a
-  compose stack). The bound must be configurable and default generously; failing closed at 2s
-  would break every docker-compose quickstart. Proposal: reuse the existing recovery backoff
-  budget rather than inventing a timer — fail when recovery gives up, not on a fixed deadline.
-- **A pipeline deliberately provisioned `status: stopped`.** Must not count as a failure.
-- **Zero pipelines provisioned** (empty directory). Must remain a successful start — that is how
-  people run Conduit as an API server and create pipelines later.
-- **A connector that fails only on its second batch.** Out of scope by criterion 6; do not let
-  the implementation widen into runtime supervision.
-- **`conduit run` inside a Kubernetes liveness/readiness regime.** Exiting non-zero is the
-  _correct_ behaviour there and is why this matters, but the readiness endpoint's semantics must
-  be checked so a crash-loop is distinguishable from a config error in the pod's events.
+- **A source that is legitimately slow to become reachable** (Postgres still booting in a compose
+  stack). The deadline covers it; recovery keeps retrying after the deadline, and a pipeline that
+  reaches running late drops out of the late list and the reason clears. A test covers the
+  late-recovering pipeline.
+- **A pipeline deliberately provisioned `status: stopped`.** Not counted; a test asserts it.
+- **Zero pipelines provisioned** (empty directory). `/readyz` returns 200 — that is how people run
+  Conduit as an API server and create pipelines later. A test asserts it.
+- **A connector that fails only on its second batch.** Out of scope by criterion 3; do not let the
+  implementation widen into runtime supervision.
+- **Both engines.** The deadline is measured from the lifecycle service's status reports, so it
+  must be implemented and tested against `pkg/lifecycle` and `pkg/lifecycle-poc`.
 
 ## G2 — a recovering pipeline exposes no reason
 
@@ -304,9 +356,11 @@ Add to `State`, without changing `error`'s meaning:
 
 - **Error churn.** A flapping connector must not make `last_error` a firehose; it is the last
   error, not a log. No unbounded growth in the stored state.
-- **Secret leakage.** Connector errors can embed a DSN with a password. `last_error` is exposed
-  over an API that may be reachable; it must go through the same redaction as logs, and a test
-  must assert a password in a URL never appears.
+- **Secret leakage.** Connector errors can embed a DSN with a password. `last_error` persists in
+  the pipeline store and is exposed over an API that may be reachable, so it is redacted **before
+  it is stored**, with the same redaction as logs. A test reads the raw stored value from the
+  pipeline store and asserts that a password embedded in a connection URL is absent; a second
+  assertion on the API response is not enough on its own.
 - **Storage.** `last_error` persists in pipeline state, so it participates in the state format.
   Additive proto fields are safe, but a downgrade must ignore it — this needs an entry in the
   store-compat downgrade test (`tests/upgrade/storecompat/downgrade`).
@@ -317,10 +371,12 @@ Add to `State`, without changing `error`'s meaning:
 
 ### Evidence
 
-`ValidateSourceConfig`/`ValidateDestinationConfig` exist (`pkg/plugin/connector/service.go:150,181`)
-and are called from the orchestrator's API-create path (`pkg/orchestrator/connectors.go:287-289`)
-only. Provisioning's plugin interface is `NewDispenser` alone
-(`pkg/provisioning/interfaces.go:81-83`) and `settings` is `map[string]string`, so a
+`PluginService.ValidateSourceConfig`/`ValidateDestinationConfig` exist
+(`pkg/plugin/connector/service.go:189,220`) and are called from the orchestrator's API-create path
+(`ConnectorOrchestrator`, `pkg/orchestrator/connectors.go:446-448`) only. Neither checks keys
+against the spec: they run a path-confinement guard and then the plugin's own `Configure`.
+Provisioning's plugin interface is `NewDispenser` alone (`ConnectorPluginService`,
+`pkg/provisioning/interfaces.go:81-83`) and `settings` is `map[string]string`, so a
 file-provisioned pipeline accepts `logrepl.slotNmae` silently.
 
 Combined with G1, that is the worst first-run experience available: a typo produces a pipeline
@@ -338,8 +394,18 @@ that starts, reports RECOVERING with no reason, and moves nothing.
    connection attempt.
 5. `conduit pipelines validate` (offline) rejects the same file with the same error code, so
    `validate` and `run` cannot disagree.
-6. A plugin that declines to describe its parameters does not block provisioning — unknown spec
-   means unchecked, not rejected, and that case is logged once per connector.
+6. **Fail closed when the spec cannot be checked.** If the parameter spec cannot be obtained for
+   any reason (the plugin returns an error, returns no spec, or cannot be dispensed), provisioning
+   rejects the connector with a coded error naming the connector, the plugin and the file. It never
+   provisions unchecked by default. A test covers each of the three causes, and a test asserts that
+   a plugin whose spec is present but declares zero parameters is checked (any key is unknown), not
+   treated as "no spec".
+7. **The unchecked path is a loudly named opt-in**, on the `logrepl.allowWALGap` model: an instance
+   flag that lists plugin names (working name `connectors.allow-unchecked-settings=<plugin>,…`),
+   empty by default, never a global on/off. With a plugin listed, its connectors provision without
+   the check and Conduit logs a warning at every start naming the plugin, the connector and the
+   flag. Tests assert the default is empty, that an unlisted plugin is still rejected while
+   another is listed, and that the warning is emitted.
 
 ### Edge cases
 
@@ -354,41 +420,52 @@ that starts, reports RECOVERING with no reason, and moves nothing.
 - **`conduit migrate kafka-connect` output.** Its emitted pipelines must pass this validation, or
   the migration path breaks. That is a cross-check, not a reason to weaken the gate.
 
-## G4 — `conduit inspect` does not exist
+## G4 — `conduit pipelines inspect` has no record tap
 
 ### Evidence
 
-The API streams live records (`InspectConnector`), which Connect has no equivalent for. There is
-no CLI verb for it, so the best differentiator in the comparison is invisible to anyone not
-writing a gRPC client.
+The API streams live records (`InspectConnector`), which Connect has no equivalent for.
+`conduit pipelines inspect` exists (`cmd/conduit/root/pipelines/inspect.go`) and reports live
+status, per-stage state and the DLQ, but its record sample is "a tracked follow-up" (its
+`InspectCommand` doc comment). The merged design
+(`docs/design-documents/20260708-cli-pipeline-inspect-lint-dryrun.md`) specifies that sample as a
+**bounded** `--records N`. Until it ships, the best differentiator in the comparison is invisible
+to anyone not writing a gRPC client.
 
 ### Acceptance criteria
 
-1. `conduit inspect connector <id>` streams records to stdout, one JSON object per line, until
-   interrupted.
-2. `--json` is the default shape; a `--pretty` or table mode is optional.
-3. Exits 0 on SIGINT after flushing, non-zero with a coded error if the connector or pipeline
-   does not exist.
-4. Back-pressure: a slow consumer (`| head -1`) must not stall or crash the pipeline being
-   inspected. A test asserts the pipeline's throughput is unaffected while an inspector attaches
-   and detaches.
-5. Documented in the CLI reference and in `llms.txt`, with a worked example.
+1. `conduit pipelines inspect <pipeline> --records N` prints at most N in-flight records per
+   inspectable stage, one JSON object per line, then exits 0. A test with a generator source
+   asserts the count and that the process exits.
+2. The wait is bounded: if fewer than N records arrive within a timeout (a flag with a default set
+   in the implementation PR), the command prints what it has, says how many it got, and exits 0. A
+   test with an idle source asserts it exits within the timeout plus a small margin.
+3. A pipeline or connector that does not exist, or a pipeline that is not running, exits non-zero
+   with a stable coded error, without waiting for the timeout. A test asserts each code.
+4. `--json` puts the records in the command's existing JSON output; the human output prints them
+   after the status view.
+5. A slow consumer (`| head -1`) does not stall the pipeline. This is already true because the
+   inspector drops records for a full session buffer and meters it; the criterion is a regression
+   test asserting the pipeline keeps delivering and `Session.Dropped` increases.
+6. Documented in the CLI reference and in `llms.txt`, with a worked example.
 
 ### Edge cases
 
 - **Inspecting a connector carrying sensitive payloads.** The command prints records verbatim,
-  which is its purpose, but the docs must say so plainly and the output must not be enabled by
-  default anywhere.
-- **Two inspectors on one connector.** Must both work, or fail the second with a clear error —
-  not silently starve one.
-- **A connector that is not running.** Say so; do not hang.
+  which is its purpose. The docs say so plainly, and records are printed only when `--records` is
+  given.
+- **Two inspectors on one connector.** Both get records; a test attaches two sessions and asserts
+  each receives records.
+- **API token.** The command uses the same token handling as the rest of `conduit pipelines`; a
+  test asserts an unauthenticated call fails with the existing auth error code.
 
 ## G5 — no lag metric
 
 ### Evidence
 
-24 `conduit_*` metric registrations in `pkg/foundation/metrics/measure.go`; none for lag or LSN
-position. Connect exposes lag through JMX only, so this is a chance to be better rather than
+No lag or LSN-position metric is registered in `pkg/foundation/metrics/measure/measure.go` (the
+comparison counted 24 `conduit_*` registrations on 2026-11-28; the count has grown since, still
+with none for lag). Connect exposes lag through JMX only, so this is a chance to be better rather than
 level, but it needs a definition before it needs code.
 
 ### Acceptance criteria
@@ -416,40 +493,68 @@ level, but it needs a definition before it needs code.
 - **Multiple slots per pipeline** (the `TABLES>1` harness shape) — the metric is per connector,
   and the label set must make that unambiguous.
 
-## G6 — no pause/resume
+## G6 — no native pause/resume
 
 ### Evidence
 
 `proto/api/v1/api.proto` has `StartPipeline` (`:513`), `StopPipeline` (`:543`) and
-`UpdatePipeline` (`:437`). No pause, no resume. Connect has `PUT …/pause` and `…/resume`.
+`UpdatePipeline` (`:437`). No pause, no resume. Connect has `PUT …/pause` and `…/resume`, which
+keep the tasks assigned.
+
+Conduit's KC REST listener has those endpoints since v0.23 (#3558, #3567), and its `pause` is a
+graceful stop of the pipeline, with "paused" recorded in the KC REST connector record
+(`Server.halt`, `pkg/kcrest/lifecycle.go:103-133`). Over the native API, CLI and MCP a paused
+pipeline looks like a user-stopped one.
+
+### Proposed change
+
+`PausePipeline` and `ResumePipeline` over the existing graceful `StopAndWait` and `Start` paths,
+with the stop reason `STOPPED_REASON_PAUSED`. No new `pipeline.Status` value is persisted: a paused
+pipeline is stored as user-stopped, which every released build already reads as "do not
+auto-start" (`Service.Init` starts only `StatusSystemStopped`). Pause is a stop that says why, not
+a new engine state, so connector resources are released exactly as on stop.
 
 ### Acceptance criteria
 
-1. `PausePipeline` stops reading from sources, drains in-flight records to the destination, and
-   checkpoints — then holds. `ResumePipeline` continues from that checkpoint.
-2. A paused pipeline survives a Conduit restart as paused, and resumes from the same position.
-3. Pause is not stop: connector resources (replication slot, consumer group membership) are
-   **retained**, so pausing does not accumulate WAL loss risk differently from running — and the
-   docs state what a long pause costs upstream (WAL retention on Postgres).
-4. `kill -9` while paused loses nothing (invariants 1–5 hold); a chaos case covers it.
-5. CLI verbs with `--json`; stable error codes for pausing a stopped pipeline and resuming a
-   running one.
-6. Pause during a snapshot either completes or refuses — it does not leave a half-snapshot that
-   resume cannot reason about.
+1. `PausePipeline` goes through the same graceful stop as `StopPipeline`: sources stop reading,
+   in-flight records drain to the destination and are acked, positions are checkpointed.
+   `ResumePipeline` restarts from that checkpoint. An integration test asserts no record is lost
+   or skipped across pause and resume.
+2. The persisted `pipeline.Status` after a pause is a value released builds already know. A
+   store-compat test asserts the stored status bytes after pause equal those after a user stop.
+3. After a Conduit restart, a paused pipeline is not started, and `ResumePipeline` resumes it from
+   its checkpoint. A test asserts both. Whether the `PAUSED` reason itself survives a restart is
+   decided in G6's design doc; if it does, it is an additive stored field with a downgrade entry in
+   `tests/upgrade/storecompat/downgrade`, and a test asserts an older build reads the pipeline as
+   user-stopped.
+4. `kill -9` **mid-drain during the pause transition** loses nothing (invariants 1–5 hold) and
+   re-delivers at most what at-least-once allows. A case in `tests/chaos` kills between the pause
+   request and the drain completing, restarts, resumes, and verifies every record.
+5. KC REST `pause` and `resume` call the same path, and `GET /connectors/{name}/status` agrees with
+   the native API on whether a pipeline is paused. A test drives pause over one surface and reads
+   it from the other.
+6. CLI verbs with `--json`; stable error codes for pausing a stopped or already-paused pipeline
+   and resuming a running one. A test asserts each code.
+7. Built and tested against both `pkg/lifecycle` and `pkg/lifecycle-poc`.
 
 ### Edge cases
 
-- **Pause while draining.** A pause request during a stop must be rejected, not queued.
-- **WAL retention.** A paused Postgres source holds its slot, so the upstream accumulates WAL.
-  This is the dangerous edge: a long pause can fill the primary's disk. The docs must state it
-  and the metric in G5 makes it visible — which is why G5 precedes G6.
-- **Pause with a DLQ mid-window.** The nack window must not be silently reset.
+- **Pause while a stop is already draining.** Rejected with a coded error, not queued.
+- **WAL retention.** A paused Postgres source has released its replication connection but the slot
+  still exists, so the upstream accumulates WAL exactly as when stopped. A long pause can fill the
+  primary's disk. The docs state it, and the G5 lag metric makes it visible — which is why G5
+  precedes G6.
+- **Pause during a snapshot.** Behaves exactly as a stop during a snapshot does today; the design
+  doc states what that is, with a test, so resume never has to reason about a half-snapshot it was
+  not told about.
+- **Pause with a DLQ mid-window.** The nack window must not be silently reset; a test asserts the
+  window state across pause and resume.
 
 ## G7 — no way to reset a source position
 
 ### Evidence
 
-Nothing in the API writes `SourceState.position` (`proto/api/v1/api.proto:147-148`). Replay today
+Nothing in the API writes `SourceState.position` (`message SourceState`, `proto/api/v1/api.proto:147-148`). Replay today
 means deleting the connector and its replication slot and starting over. Connect has
 `DELETE …/offsets` and `PATCH …/offsets`.
 
@@ -465,8 +570,10 @@ own, because it hands users a supported way to make the pipeline re-deliver or s
    at-least-once destination, what skipping means for data completeness, and how an operator is
    warned.
 2. The operation is refused on a running pipeline; it requires a stopped one.
-3. The operation is recorded durably — who, when, from what position to what position — and is
-   visible in the API, because this is the one action that can silently create data loss.
+3. The operation is recorded durably — when, from what position to what position, and which
+   surface the request came in on (CLI, API, MCP) — and is visible in the API, because this is the
+   one action that can silently create data loss. There is no identity model in the engine, so the
+   record does not claim to say who.
 4. Setting a position a source cannot honour (an LSN the server has recycled) fails closed with a
    coded error, rather than starting from an arbitrary point. This is the `logrepl.allowWALGap`
    decision shape and must match it.
@@ -485,10 +592,12 @@ own, because it hands users a supported way to make the pipeline re-deliver or s
 ## What this plan does not do
 
 - No performance work.
-- No change to the classic engine.
+- No single-engine implementation. Until the arch-v2 flip, every item that touches the engine (G1,
+  G2, G6, G7) is built and tested in both `pkg/lifecycle` and `pkg/lifecycle-poc`. Its estimate
+  counts both, and an item that cannot be built in both is deferred rather than shipped in one.
 - No new config DSL, and no expression language in any of the above.
-- Does not close the config-size gap (21 vs 20 values), because there is nothing to close: the
-  comparison found parity, and inventing a terser format would be a cost with no user.
+- Does not close the config-size gap (21 vs 20 values, from the comparison's count), because there
+  is nothing to close: the comparison found parity, and inventing a terser format would be a cost with no user.
 - Does not add clustering, leader election or a control plane. Pause/resume is per-instance.
 
 ## Open questions, and their answers
@@ -496,10 +605,11 @@ own, because it hands users a supported way to make the pipeline re-deliver or s
 All four are now answered. They are kept rather than deleted so the reasoning is recoverable
 without reading the review threads.
 
-1. **Is G1's "exit non-zero when every pipeline failed to start" the right default?** **No.**
+1. **Is G1's "exit non-zero when every pipeline failed to start" the right default?** **No.** G1's
+   section now states the replacement.
    Answered by the revision-2 re-specification: the mechanism was unsatisfiable anyway
-   (`config.go:522` sets `MaxRetries = InfiniteRetriesErrRecovery`, and the give-up branch at
-   `pkg/lifecycle/service.go:437` is gated on exactly that, so recovery never gives up at shipped
+   (`config.go:579` sets `MaxRetries = InfiniteRetriesErrRecovery`, and the give-up branch at
+   `pkg/lifecycle/service.go:460` is gated on exactly that, so recovery never gives up at shipped
    defaults), and process exit in Kubernetes buries a config error under `CrashLoopBackOff`
    instead of surfacing it. A named startup-readiness deadline drives `/readyz` with a coded
    reason; exit is a separate, explicit opt-in.
