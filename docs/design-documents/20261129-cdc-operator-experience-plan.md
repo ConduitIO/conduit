@@ -216,7 +216,7 @@ from. They are listed here because they are the general lesson:
   error 1). G1 is now a named startup deadline that drives `/readyz` with a coded reason; process
   exit is a separate opt-in.
 - **G1's "existing embed tests pass unchanged"** is unfalsifiable — they also pass if the gate
-  never runs. G1 criterion 6 is a positive test that an embedded runtime with an unreachable
+  never runs. G1 criterion 7 is a positive test that an embedded runtime with an unreachable
   connector does not exit.
 - **G2's redaction** must be asserted on the **on-disk store value**, not the API response:
   `last_error` persists, so redacting at the API boundary writes the password to disk.
@@ -273,7 +273,10 @@ one exception.
 
 Process exit is a separate opt-in flag, off by default. In Kubernetes an exit buries a config error
 under `CrashLoopBackOff`; a failing readiness probe with a coded reason surfaces it in the pod's
-events and keeps the API up for diagnosis.
+events and keeps the process and its API running. It does not keep the API reachable through the
+Service: Kubernetes removes a pod that fails its readiness probe from the Service's endpoints, so
+while `/readyz` is 503 the API is reachable only through the pod IP or `kubectl port-forward`. The
+operator docs say so.
 
 Flag and code names are fixed in the implementation PR; the criteria below refer to them as
 `pipelines.startup-deadline`, `pipelines.exit-on-startup-failure` and
@@ -296,10 +299,14 @@ Flag and code names are fixed in the implementation PR; the criteria below refer
 4. With `pipelines.exit-on-startup-failure` set, the criterion-1 case exits non-zero with the same
    error code on stderr and in the log. A test asserts the exit code and the error code. Without
    it, the same case keeps running; a test asserts the process is alive after the deadline.
-5. The deadline is configurable and defaults generously (minutes, not seconds; the value is set in
+5. **Release note.** A single-pipeline deployment whose source is still down when the deadline
+   passes changes from `/readyz` 200 to 503 on upgrade, and in Kubernetes drops out of its
+   Service. The release that ships G1 says this under "Before you upgrade", names the flag that
+   lengthens the deadline, and states the 503-only-when-every-pipeline-missed rule.
+6. The deadline is configurable and defaults generously (minutes, not seconds; the value is set in
    the implementation PR against the docker-compose quickstart). A test asserts the default value,
    so a change to it is a reviewed diff.
-6. The embedded path (`Options.PipelinesDir` empty or `Pipelines.Disabled`): a positive test starts
+7. The embedded path (`Options.PipelinesDir` empty or `Pipelines.Disabled`): a positive test starts
    an embedded runtime with a pipeline created over the API against an unreachable connector and
    asserts that the runtime does not exit, `Ready` closes, and `ProvisioningErr` is unchanged.
 
@@ -385,7 +392,8 @@ that starts, reports RECOVERING with no reason, and moves nothing.
 ### Acceptance criteria
 
 1. A file-provisioned connector with an unknown setting key is rejected at provisioning time with
-   a coded error naming the key, the connector and the file.
+   a coded error naming the key, the connector, the plugin and the file, and a suggested fix: correct
+   the key, or list the plugin in `connectors.allow-unchecked-settings` (criterion 7).
 2. The error names the closest valid key when one exists within a small edit distance (the
    `fuzzymatch` package already in the tree).
 3. A setting with a valid key and an invalid value (non-numeric where an int is required) is
@@ -395,7 +403,8 @@ that starts, reports RECOVERING with no reason, and moves nothing.
 5. `conduit pipelines validate` (offline) rejects the same file with the same error code, so
    `validate` and `run` cannot disagree.
 6. **Fail closed when the spec cannot be checked.** If the parameter spec cannot be obtained for
-   any reason (the plugin returns an error, returns no spec, or cannot be dispensed), provisioning
+   any reason (the plugin is not in the registry's cache, its specification failed to load when it
+   was registered, or it declares no specification), provisioning
    rejects the connector with a coded error naming the connector, the plugin and the file. It never
    provisions unchecked by default. A test covers each of the three causes, and a test asserts that
    a plugin whose spec is present but declares zero parameters is checked (any key is unknown), not
@@ -406,12 +415,38 @@ that starts, reports RECOVERING with no reason, and moves nothing.
    the check and Conduit logs a warning at every start naming the plugin, the connector and the
    flag. Tests assert the default is empty, that an unlisted plugin is still rejected while
    another is listed, and that the warning is emitted.
+8. **Upgrade test.** A pipeline config file with an unknown setting key, which provisions on the
+   previous release, fails to provision with criterion 1's code after upgrading to the release that
+   ships G3, and provisions when its plugin is listed in `connectors.allow-unchecked-settings`. The
+   test runs both releases against the same file and asserts the code and the opt-in path.
+9. **Release note.** The release that ships G3 states the change under "Before you upgrade": which
+   configs stop provisioning, the error code, how to find affected files beforehand
+   (`conduit pipelines validate`), and the opt-in.
+
+### Upgrade path: reject immediately (DeVaris, 2026-12-07)
+
+Rejecting unknown keys breaks the pipeline config contract: a file-provisioned pipeline that every
+released build accepts, with a stale or misspelled key, stops provisioning after the upgrade.
+CLAUDE.md's deprecation policy (announce, warn, remove, at least two minor versions) would have it
+warn for two minors first.
+
+**DeVaris decided on 2026-12-07 to reject immediately, with no warning period**, as an explicit
+exception to that policy. The reason: a silently ignored key is not cosmetic. A typo in a setting
+such as `logrepl.slotName` or a table filter can change which records move, and the October 2026
+rule is to fail closed at a decision point Conduit cannot evaluate rather than continue with a
+warning. A warn period would keep the silent case alive for two more minors. The cost is carried by
+the coded error's suggested fix, the per-plugin opt-in (criterion 7) and the release note
+(criterion 9). The rejection itself is fail-closed, so the break stops a pipeline but cannot lose
+or change records.
 
 ### Edge cases
 
-- **Standalone plugins.** Validation needs the plugin's spec, which means dispensing it. For a
-  standalone binary that is a process start; criterion 4 must not turn into "start every plugin
-  twice".
+- **Standalone plugins.** Validation reads the spec from the registry's cache
+  (`PluginService.Resolve`), not by dispensing the plugin (finding 4). The standalone registry
+  loads each binary's specification once, when it registers the plugin at startup
+  (`Registry.loadSpecifications`, `pkg/plugin/connector/standalone/registry.go`), so validation
+  starts no process and opens no connection, and criterion 4 holds for standalone plugins too. A
+  test asserts that validating a standalone connector's settings starts no plugin process.
 - **Middleware-injected keys.** `sdk.batch.*`, `sdk.schema.*` and DLQ keys are added by the SDK,
   not by the user, and must not be reported as unknown.
 - **Forward compatibility.** A config written for a newer connector than the one installed will

@@ -24,7 +24,7 @@ pipeline: no worker configuration, no coordination substrate, no broker when nei
 offline config validation. Conduit's measurable losses are in **operational verbs**: it has no pause/resume,
 no lag surface, and no way to reset a source position, all three of which Connect has.
 
-Risk tier: Tier 3 (documentation only; no code, no CI, no data path).
+Risk tier: Tier 2 (documentation that a Tier 2 plan rests on; no code, no CI, no data path).
 
 ## Context
 
@@ -284,8 +284,8 @@ Only discovered at runtime:
   (`pkg/conduit/config.go:351`) and `DefaultConfigWithBasePath` never assigns it, so it defaults to `false`.
   The same holds one step later for pipelines that fail to _start_: `runtime.go:1759–1764` logs
   `lifecycleService.Init`'s errors and returns `nil`. **At shipped defaults, `conduit run` with a broken
-  pipeline exits 0, serves its API, and moves no records.** The error is in the log; the exit code does not
-  carry it.
+  pipeline stays up, serves its API, and moves no records.** The error is in the log; nothing in the process's
+  exit status or health carries it.
 
 ### Connect + Debezium
 
@@ -423,7 +423,7 @@ Stated at the same prominence as the wins, because a comparison that only finds 
 
 5. **`conduit run` does not fail on a broken pipeline by default.** `runtime.go:1739–1757` and `:1759–1764`
    log and continue; `ExitOnDegraded` defaults to `false` (`config.go:351`, never set in
-   `DefaultConfigWithBasePath`). A container that starts, exits 0 on nothing, serves a healthy-looking API
+   `DefaultConfigWithBasePath`). A container that starts, stays up, serves a healthy-looking API
    and moves no records is a worse default than Connect's, where a bad registration returns 400 to the
    caller. The flag exists; the default is the problem.
 
