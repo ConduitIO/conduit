@@ -114,9 +114,7 @@ func stderrLogger(level, format string) log.CtxLogger {
 
 	var w io.Writer = os.Stderr
 	if f == log.FormatCLI {
-		cw := zerolog.NewConsoleWriter(func(cw *zerolog.ConsoleWriter) { cw.Out = os.Stderr })
-		cw.TimeFormat = "2006-01-02T15:04:05+00:00"
-		w = cw
+		w = log.NewConsoleWriter(os.Stderr)
 	}
 
 	logger := zerolog.New(w).With().Timestamp().Stack().Logger().Level(l)
