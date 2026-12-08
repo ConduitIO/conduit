@@ -20,18 +20,29 @@ know, or names a processor in the generated pipeline.
 Check 1, before any provider call (no provider is called). The prompt is normalised: NFKC, lower case,
 identifiers split on `_`, `-`, `.`, digits and camelCase. It is refused unless every word is one of:
 
-- a stopword (a, the, and, of, for, with, ...). Negations and subtraction words (not, no, without, except, but,
-  only, other, keep) are not stopwords;
+- a stopword (a, the, and, of, for, with, ...). Negations, subtraction words and words that select, limit or
+  condition which records move (not, no, without, except, but, only, other, keep, some, latest, where, when,
+  while) are not stopwords;
 - a built-in connector name or alias (postgres, pg, kafka, s3, file, log, generator, ...);
 - a word from the routing and format vocabulary: read, write, from, to, into, stream, replicate, sync, copy, move,
   send, load, pipeline, connector, source, destination, record, row, event, change, cdc, snapshot, table, topic,
   collection, bucket, index, path, file, database, schema, prefix, json, avro, debezium, encode, decode, unwrap,
-  and the names of common data systems (snowflake, mysql, redis, ...);
+  and the names of common data systems (snowflake, mysql, redis, ...), and neutral words that only describe
+  moving records (archive, backup, consume, customer, download, line, local, object, print, publish, save,
+  synthetic, test, upload, and their other forms);
 - at most one name per side of the request (before and after `to`/`into`) next to `table`, `topic`, `collection`,
   `bucket`, `index` or `stream`: `table orders`, `topic events`, `bucket my_bucket`, or `orders table` after a verb
   such as replicate. The name matches `[A-Za-z][A-Za-z0-9_]*`, so it has no dot, slash or hyphen, and none of its
   parts (split on underscores and camelCase) is a protective or transforming word (mask, redact, drop, without,
   pii, ssn, token, ...). `named`, `called`, `path`, `url`, `file` and `schema` do not open a name slot.
+
+`generate` (Preview) accepts a narrow vocabulary and refuses a word it does not know rather than guessing what it
+means. A word is added only if it cannot shape, filter, select, mask, remove, rename, transform, limit, sample or
+condition data in any sentence. Words that can are never added, even when an ordinary request uses them: one, first,
+just, only, over, under, some, latest, where, when, while, tail, fake, different, and any negation ("don't"). So
+"publish each one to a topic" and "just check the pipeline runs" are refused although they only move data. Rephrase
+without them, for example "publish every line to a kafka topic". `sensitive_vocab_test.go` fails the build if a
+word of its deny-list becomes known, and checks every prompt of the eval corpus against its classification.
 
 Anything else is an unknown word: unknown verbs ("lose", "scramble"), field names, policy references ("per our
 policy doc"), obfuscation ("m4sk"), and every language other than English. The message lists up to eight of

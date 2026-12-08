@@ -56,13 +56,16 @@ import (
 // structural (#3589).
 
 // stopwords carry no meaning for the pipeline. Negations and subtraction words
-// (not, no, without, except, but, only, other, keep) are deliberately absent.
+// (not, no, without, except, but, only, other, keep) are deliberately absent, and
+// so is every word that selects, limits, samples or conditions which records
+// move (some, latest, where, when, while, one, first, just, over, under):
+// sensitive_vocab_test.go pins a deny-list of them.
 var stopwords = wordSet(
 	"a", "an", "the", "and", "or", "of", "in", "on", "at", "by", "for", "with", "it", "its", "them", "they",
 	"their", "this", "that", "my", "our", "me", "i", "we", "us", "please", "want", "wants", "need", "needs",
 	"would", "like", "can", "could", "will", "using", "use", "uses", "via", "then", "also", "so", "is", "are",
-	"be", "been", "being", "am", "there", "here", "some", "all", "every", "each", "both", "new", "latest", "now",
-	"up", "into", "onto", "what", "when", "where", "while",
+	"be", "been", "being", "am", "there", "here", "all", "every", "each", "both", "new", "now",
+	"up", "into", "onto", "what",
 )
 
 // vocabulary is the closed routing and format vocabulary: how a source is
@@ -88,6 +91,15 @@ var vocabulary = wordSet(
 	"oracle", "sqlite", "mongodb", "mongo", "cassandra", "dynamodb", "bigtable", "elasticsearch", "opensearch",
 	"redis", "kinesis", "pubsub", "sqs", "sns", "rabbitmq", "pulsar", "nats", "gcs", "azure", "blob", "http",
 	"webhook", "snowpipe", "iceberg", "delta", "parquet", "csv", "avro", "protobuf",
+	// Neutral nouns and verbs that only describe moving records.
+	// A word goes here only if it cannot shape, filter, select, mask, remove,
+	// rename, transform, limit, sample or condition data in any sentence. Words
+	// that can (one, first, just, only, some, tail, fake, different, processed)
+	// are deliberately absent; see sensitive_vocab_test.go.
+	"archive", "archives", "archived", "archiving", "customer", "customers", "object", "objects", "line", "lines",
+	"local", "publish", "publishes", "publishing", "published", "upload", "uploads", "uploading", "download",
+	"downloads", "downloading", "save", "saves", "saving", "backup", "backups", "consume", "consumes", "consuming",
+	"print", "prints", "printing", "synthetic", "test", "testing",
 )
 
 // settingNouns take one identifier: the name of the table, topic or bucket.

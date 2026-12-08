@@ -119,8 +119,8 @@ connector-to-connector pipelines, optionally with json or avro encode and decode
 Connect or OpenCDC unwrap steps. It cannot check which field a processor changes or what a filter
 lets through, and a pipeline that quietly keeps data you asked to remove would be an exposure. So it
 refuses, with 'generate.sensitive_intent_unsupported' (exit 2), any request that contains a word it
-does not know: it reads English only, and accepts connector names, a short routing and format
-vocabulary (read, write, from, to, stream, replicate, table, topic, bucket, json, avro, ...) and at most
+does not know rather than guessing: it reads English only, and accepts connector names, a short routing and
+format vocabulary (read, write, from, to, stream, replicate, publish, archive, table, topic, bucket, json, avro, ...) and at most
 one plain name (letters, digits and underscores, no protective word) after or before table, topic,
 collection, bucket, index or stream on each side of the request. A generated pipeline is refused too, and
 not written, if it contains any processor other than those encode, decode and unwrap ones (referenced
