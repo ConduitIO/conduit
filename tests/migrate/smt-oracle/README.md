@@ -109,8 +109,8 @@ connector v0.25.1 writes a string too (its Avro schema carries `connect.name`
 `io.debezium.data.Json`, as Debezium's does). With `Options.JSONFields` both parse to the same value for
 `items.attrs` and `strict.attrs` in every captured change (`TestReplay_NativeSourceEqualsUnwrap`).
 
-**Conduit's Postgres source, connector v0.25.1.** Re-captured 2026-12-06 at the version in `go.mod`
-(v0.21.0 through v0.25.1 changed no committed fixture byte); each
+**Conduit's Postgres source, connector v0.25.2.** Re-captured 2026-12-07 at the version in `go.mod`
+(v0.21.0 through v0.25.2 changed no committed fixture byte); each
 line is why the fixture database is split the way it is.
 
 - Nullable columns, jsonb, `numeric` and `timestamptz` now carry Avro schemas (`["null", T]`), so

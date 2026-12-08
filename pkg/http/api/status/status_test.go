@@ -76,6 +76,17 @@ func TestPipelineError(t *testing.T) {
 			wantMsg:  pipeline.ErrInstanceNotFound.Error(),
 			wantCode: codes.NotFound,
 		},
+		{
+			name: "invalid DLQ config error returns invalid argument grpc error",
+			args: args{
+				err: cerrors.Errorf(
+					"failed to update pipeline dead-letter-queue: %w",
+					cerrors.Errorf("DLQ plugin must be provided: %w", pipeline.ErrInvalidDLQConfig),
+				),
+			},
+			wantMsg:  "failed to update pipeline dead-letter-queue: DLQ plugin must be provided: " + pipeline.ErrInvalidDLQConfig.Error(),
+			wantCode: codes.InvalidArgument,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -27,12 +27,19 @@ import (
 const nullDefRule = "debezium-postgres/notes/replace-null-with-default"
 
 const (
-	jsonClass  = "org.apache.kafka.connect.json.JsonConverter"
-	jsonKey    = "key.converter=" + jsonClass + "\n"
-	jsonValue  = "value.converter=" + jsonClass + "\n"
-	keyOff     = "key.converter.replace.null.with.default=false\n"
-	valueOff   = "value.converter.replace.null.with.default=false\n"
+	jsonClass = "org.apache.kafka.connect.json.JsonConverter"
+	jsonKey   = "key.converter=" + jsonClass + "\n"
+	jsonValue = "value.converter=" + jsonClass + "\n"
+	keyOff    = "key.converter.replace.null.with.default=false\n"
+	valueOff  = "value.converter.replace.null.with.default=false\n"
+	// pgNullBase has a transform: a Debezium Postgres connector without one is
+	// written in Debezium-compatible output mode, whose encoder writes the
+	// default as the converter does, so it has no note (see
+	// TestNullDefaultNote_DebeziumModeHasNone).
 	pgNullBase = "name=pg\nconnector.class=io.debezium.connector.postgresql.PostgresConnector\n" +
+		"database.hostname=db.internal.example\ndatabase.user=dbz\ndatabase.dbname=shop\n" +
+		"transforms=t\ntransforms.t.type=org.apache.kafka.connect.transforms.Filter\n"
+	pgNullBaseNoTransforms = "name=pg\nconnector.class=io.debezium.connector.postgresql.PostgresConnector\n" +
 		"database.hostname=db.internal.example\ndatabase.user=dbz\ndatabase.dbname=shop\n"
 )
 
@@ -204,5 +211,23 @@ func TestNullDefaultNote_OnlyDebeziumSources(t *testing.T) {
 	is.NoErr(err)
 	for _, n := range res.Report.Connectors[0].Notes {
 		is.True(!strings.HasSuffix(n.Rule, "replace-null-with-default"))
+	}
+}
+
+// #3682: the Debezium-mode pipeline of a Debezium Postgres connector writes the
+// column default in place of NULL as the JsonConverter does by default, so the
+// "Conduit writes NULL" note must not appear; the converter that keeps NULL is
+// the refusal instead, because the encoder cannot write NULL there.
+func TestNullDefaultNote_DebeziumModeHasNone(t *testing.T) {
+	for name, cfg := range map[string]string{
+		"json, defaults": pgNullBaseNoTransforms + jsonKey + jsonValue,
+		"json, off":      pgNullBaseNoTransforms + jsonKey + jsonValue + keyOff + valueOff,
+		"avro":           pgNullBaseNoTransforms + "key.converter=io.confluent.connect.avro.AvroConverter\nvalue.converter=io.confluent.connect.avro.AvroConverter\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			is := is.New(t)
+			_, ok := nullDefNote(t, cfg, "")
+			is.True(!ok)
+		})
 	}
 }

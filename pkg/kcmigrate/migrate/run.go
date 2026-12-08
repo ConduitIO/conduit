@@ -73,6 +73,15 @@ type Request struct {
 	// and a blanket flag would wave them through together with harmless gaps.
 	// It has no effect without AcceptGaps.
 	AcceptCodes []string
+	// AcceptNamedOnly narrows AcceptGaps to the codes in AcceptCodes: a blocking
+	// entry or note is accepted only when it is one that needs a named
+	// acceptance (NeedsNamedAcceptance, NeedsNamedAcceptanceEntry) and its code
+	// is in AcceptCodes. Every other blocking finding keeps the run blocked,
+	// where AcceptGaps alone would record it in acceptedGaps. There is no
+	// blanket accept in this mode. The REST shim (pkg/kcrest) runs this way, so
+	// a header that names a code can never wave a harmless-looking gap through
+	// with it. It has no effect without AcceptGaps.
+	AcceptNamedOnly bool
 	// ConduitVersion goes into the report's generator.
 	ConduitVersion string
 	// ValidatePipeline checks every generated pipeline file. It is required:
@@ -112,6 +121,11 @@ type Request struct {
 	// with fixture translators, so no SMT is claimed supported before its
 	// translator ships with oracle goldens.
 	Translators *smt.Registry
+	// VerifiedPublications names the Debezium Postgres connectors whose
+	// publication the cutover preflight read and found unrestricted
+	// (cutover.Prepared.PublicationVerified). Their kc.publication_unverified
+	// note is cleared: nothing is left to accept.
+	VerifiedPublications map[string]bool
 }
 
 // OffsetImport is what reading one connector's offset adds to its report
@@ -188,6 +202,7 @@ func Run(ctx context.Context, engine *rules.Engine, req Request) (Result, error)
 		return Result{}, err
 	}
 	applyOffsetImports(runs, req.OffsetImports)
+	applyVerifiedPublications(runs, req.VerifiedPublications)
 	workerBlocks := recordWorkerDowngrades(rep, runs, req.Worker != nil)
 	var classes []string
 	for _, r := range runs {
@@ -242,6 +257,17 @@ func Run(ctx context.Context, engine *rules.Engine, req Request) (Result, error)
 
 // applyOffsetImports adds the offset import outcomes to the connectors they
 // are for, before --accept-gaps and the verdict are computed.
+func applyVerifiedPublications(runs []connectorRun, verified map[string]bool) {
+	for i := range runs {
+		if !verified[runs[i].rc.Name] {
+			continue
+		}
+		runs[i].rc.Notes = slices.DeleteFunc(runs[i].rc.Notes, func(n kcmigrate.Note) bool {
+			return n.Rule == emit.DebeziumPostgresPublicationRule
+		})
+	}
+}
+
 func applyOffsetImports(runs []connectorRun, imports map[string]OffsetImport) {
 	for i := range runs {
 		oi, ok := imports[runs[i].rc.Name]
@@ -252,6 +278,7 @@ func applyOffsetImports(runs []connectorRun, imports map[string]OffsetImport) {
 		runs[i].rc.Notes = append(runs[i].rc.Notes, oi.Notes...)
 		if oi.Resume != nil {
 			resolveResumeUnavailable(runs[i].rc.Entries)
+			resolveResumeNote(runs[i].rc.Notes)
 		}
 	}
 }
@@ -271,6 +298,23 @@ func resolveResumeUnavailable(entries []kcmigrate.Entry) {
 		e.Blocking = false
 		e.Reason = "Starting without a snapshot resumes from Debezium's committed offset, which --import-offset read and the Postgres connector's offset checks accepted (see resume). The checks that need Postgres have not run, and this version does not write a pipeline that imports the offset."
 		e.Fix = "Run the cutover once it is available; until then keep this connector on Kafka Connect."
+	}
+}
+
+// resolveResumeNote is resolveResumeUnavailable for the Debezium Postgres
+// class's note, and it keeps the note blocking: the offset was read and
+// accepted, but the pipeline migrate writes does not import it, so it still
+// starts at its own slot. Only the text changes, to say the offset was read. A
+// caller that gets an offset import (the CLI, MCP, the cutover) must not find
+// the gap closed by anything but a pipeline that imports the offset
+// (invariant 3).
+func resolveResumeNote(notes []kcmigrate.Note) {
+	for i := range notes {
+		n := &notes[i]
+		if n.Code != kcmigrate.CodeResumeUnavailable.Reason() || n.Rule != DebeziumPostgresResumeRule {
+			continue
+		}
+		n.Reason = "Debezium's committed offset was read by --import-offset and the Postgres connector's offset checks accepted it (see resume), but this version does not write a pipeline that imports it: a pipeline migrate writes starts at the consistent point of its own new replication slot, and the checks that need Postgres have not run. Changes committed between the last event Debezium delivered and that point are in neither topic if Debezium is stopped before the pipeline has started."
 	}
 }
 
@@ -392,6 +436,7 @@ func migrateConnector(cl rules.Classified, state string, workerDs []rules.Decisi
 	run.rc.Notes = append(run.rc.Notes, finished...)
 	run.rc.Notes = append(run.rc.Notes, emit.RequireSettings(plan, required)...)
 	run.plan = plan
+	nameDebeziumRefusals(cl)
 	run.rc.Entries = rules.Entries(cl.Decisions) // Apply refines entries in place
 	emit.DropUnprotectedSASL(plan, run.rc.Entries, run.workerEntries)
 	emit.RetargetConnectionVariables(plan, run.rc.Entries, run.workerEntries)
@@ -411,6 +456,40 @@ func migrateConnector(cl rules.Classified, state string, workerDs []rules.Decisi
 		run.rc.Notes = append(run.rc.Notes, plaintextNote())
 	}
 	return run, nil
+}
+
+// nameDebeziumRefusals gives every blocking entry of a Debezium Postgres
+// connector the code of the class's refusals, kc.debezium_mode_refused, unless
+// it already needs a named acceptance (the transform chain codes). In this
+// class every blocking entry is a setting the pipeline runs without: a key no
+// rule knows (kc.key_unknown: post.processors, a setting a later Debezium adds),
+// a table selection the pg-tables kind refuses, a key conflict, a custom
+// connection factory. Dropping one under plain --accept-gaps would change the
+// bytes, the topics or the rows (invariant 6), and the class promises byte
+// identity, so each takes the named acceptance, whatever code the rule or the
+// kind gave it. Notes (a setting the pipeline needs, a start position) are not
+// entries and keep their own rules.
+func nameDebeziumRefusals(cl rules.Classified) {
+	if cl.Rules == nil || cl.Rules.Class != postgresDebeziumClass {
+		return
+	}
+	// The OpenCDC pipeline of a connector with transforms is not Debezium mode:
+	// its other blocking entries keep their codes (the SMT tests and the
+	// output-shape note say what that pipeline is), but a key no rule knows is
+	// dropped there too.
+	transforms := rules.HasTransforms(kvsOf(cl.Decisions))
+	for i := range cl.Decisions {
+		e := &cl.Decisions[i].Entry
+		if !e.Blocking || slices.Contains(NamedAcceptanceCodes, e.Code) {
+			continue
+		}
+		if transforms && e.Code != kcmigrate.CodeKeyUnknown.Reason() {
+			continue
+		}
+		// Held by TestDebeziumPostgres_UnknownKeysNeedNamedAcceptance and
+		// TestDebeziumPostgres_RefusalsNeedNamedAcceptance.
+		e.Code = kcmigrate.CodeDebeziumModeRefused.Reason()
+	}
 }
 
 // classNotes are the notes every connector of the class carries.
@@ -530,6 +609,10 @@ func secretsTemplate(runs []connectorRun) ([]byte, error) {
 	}
 	var b strings.Builder
 	b.WriteString("# Environment variables the migrated pipelines reference. migrate never writes their values.\n")
+	// Conduit expands ${NAME} in a pipeline file only for the names on its
+	// allow list (env.allow); a pipeline that names another one does not start.
+	b.WriteString("# Conduit expands a variable in a pipeline file only if it is on its allow list, so start it with\n")
+	b.WriteString("# --env.allow " + strings.Join(order, ",") + "\n")
 	for _, env := range order {
 		if !shellName.MatchString(env) {
 			return nil, conduiterr.New(conduiterr.CodeInternal, fmt.Sprintf("migrate produced the variable name %q, which is not a shell variable name", env))
@@ -614,13 +697,21 @@ func checkName(c kcmigrate.Connector, seen map[string]string) error {
 	return nil
 }
 
+// DebeziumPostgresTablesRule is the Rule of the class's absent-table-list default note.
+const DebeziumPostgresTablesRule = "debezium-postgres/defaults/table.include.list"
+
+// DebeziumPostgresResumeRule is the Rule of the Debezium Postgres class's
+// kc.resume_unavailable note, which the debezium-postgres finisher writes.
+const DebeziumPostgresResumeRule = emit.DebeziumPostgresResumeRule
+
 // NamedAcceptanceRules are the connector-level notes (by the Rule they carry)
 // that --accept-gaps does not accept on its own: the Debezium MySQL note says
 // records are silently coerced (NULL to a zero value, DECIMAL to a float),
 // which a blanket flag would wave through together with harmless gaps. Such a
 // note is accepted by naming its code (--accept-gap-code). Other notes of the
-// same code, such as the Debezium Postgres one, stay under --accept-gaps
-// alone; widening this list is a behavior change per family. It is a Go
+// same code, such as the Debezium Postgres output shape one of a connector with
+// transforms, stay under --accept-gaps alone; widening this list is a behavior
+// change per family. It is a Go
 // table, not rule data, so the report's JSON shape is unchanged.
 //
 // "dbzoffset" is the note for a Debezium offset the import cannot take
@@ -636,6 +727,17 @@ func checkName(c kcmigrate.Connector, seen map[string]string) error {
 // document, and document ids that differ (invariant 6). See esNotes.
 var NamedAcceptanceRules = []string{
 	"debezium-mysql/notes/kc.output_shape_differs",
+	// The Debezium Postgres pipeline starts at its own slot: stop Debezium
+	// before it has started and the changes between are in neither topic. A
+	// blanket flag must not run it (invariant 3); the overlap handoff is the
+	// procedure, and --accept-gap-code kc.resume_unavailable says it is chosen.
+	DebeziumPostgresResumeRule,
+	// An absent plugin.name is decoderbufs, which the mode is not verified
+	// against; dropping the note would run it on pgoutput.
+	"debezium-postgres/defaults/plugin.name",
+	// An absent table.include.list reads every table of every schema, which
+	// the source cannot say; dropping the note leaves tables an unfilled variable.
+	DebeziumPostgresTablesRule,
 	kcmigrate.RuleOffsetImport,
 	emit.FinishJDBCSink + "/delete-not-enabled",
 	emit.FinishJDBCSink + "/delete-enabled",
@@ -661,6 +763,13 @@ var NamedAcceptanceCodes = []string{
 	kcmigrate.CodeSMTClassUnverified.Reason(),
 	kcmigrate.CodeSMTConverterDefault.Reason(),
 	kcmigrate.CodeSMTDebeziumOutput.Reason(),
+	// A Debezium Postgres setting the Debezium mode cannot reproduce: dropping it
+	// publishes an excluded or masked column, or writes other bytes, operations
+	// or topics than the connector did (invariant 6).
+	kcmigrate.CodeDebeziumModeRefused.Reason(),
+	// The publication Debezium streams may restrict columns or rows, which the
+	// pipeline's own publication would not; only the cutover can read it.
+	kcmigrate.CodePublicationUnverified.Reason(),
 }
 
 // NeedsNamedAcceptance reports whether --accept-gaps alone does not accept n.
@@ -687,7 +796,7 @@ func IsCutoverRefusal(n kcmigrate.Note) bool {
 func unacceptedNotes(rc kcmigrate.ReportConnector, req Request) []kcmigrate.Note {
 	var out []kcmigrate.Note
 	for _, n := range rc.Notes {
-		if IsCutoverRefusal(n) || (NeedsNamedAcceptance(n) && !slices.Contains(req.AcceptCodes, n.Code)) {
+		if noteNeedsMoreAcceptance(n, req) {
 			out = append(out, n)
 		}
 	}
@@ -711,7 +820,22 @@ func unacceptedEntries(rc kcmigrate.ReportConnector, req Request) []kcmigrate.En
 // entryNeedsMoreAcceptance reports whether e needs a named acceptance the
 // request does not give.
 func entryNeedsMoreAcceptance(e kcmigrate.Entry, req Request) bool {
+	if req.AcceptNamedOnly {
+		return e.Blocking && (!NeedsNamedAcceptanceEntry(e) || !slices.Contains(req.AcceptCodes, e.Code))
+	}
 	return NeedsNamedAcceptanceEntry(e) && !slices.Contains(req.AcceptCodes, e.Code)
+}
+
+// noteNeedsMoreAcceptance is entryNeedsMoreAcceptance for a note.
+func noteNeedsMoreAcceptance(n kcmigrate.Note, req Request) bool {
+	// Nothing accepts a cutover refusal, by name or otherwise.
+	if IsCutoverRefusal(n) {
+		return true
+	}
+	if req.AcceptNamedOnly {
+		return n.Blocking && (!NeedsNamedAcceptance(n) || !slices.Contains(req.AcceptCodes, n.Code))
+	}
+	return NeedsNamedAcceptance(n) && !slices.Contains(req.AcceptCodes, n.Code)
 }
 
 // namedAcceptanceUnmet reports whether rc holds a blocking entry or note that
@@ -732,7 +856,22 @@ func acceptedGaps(rep *kcmigrate.Report, req Request) []kcmigrate.AcceptedGap {
 		}
 		unaccepted := unacceptedNotes(c, req)
 		for _, n := range c.Notes {
-			if n.Blocking && !slices.ContainsFunc(unaccepted, func(u kcmigrate.Note) bool { return u.Rule == n.Rule }) {
+			if !n.Blocking {
+				continue
+			}
+			// In AcceptNamedOnly mode a note is accepted exactly when it needs
+			// no more acceptance; the rule match below would drop an accepted
+			// note that shares an empty rule with an unaccepted one.
+			if req.AcceptNamedOnly {
+				if !noteNeedsMoreAcceptance(n, req) {
+					gaps = append(gaps, kcmigrate.AcceptedGap{Connector: c.Name, Code: n.Code})
+				}
+				continue
+			}
+			// Known gap (#3700): notes that share a Rule, an empty one above all,
+			// are dropped together when one of them is unaccepted, so a failing
+			// run can list fewer accepted gaps than it accepted.
+			if !slices.ContainsFunc(unaccepted, func(u kcmigrate.Note) bool { return u.Rule == n.Rule }) {
 				gaps = append(gaps, kcmigrate.AcceptedGap{Connector: c.Name, Code: n.Code})
 			}
 		}

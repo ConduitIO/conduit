@@ -57,7 +57,8 @@ and checks, in order:
 3. the report contract: `summary` equals the entries, `ok` and the exit code
    follow the blocking entries and notes, `reason`/`fix`/`code` are present
    where required, a blocking connector is written `stopped`, secrets carry
-   `target.env`, `report.json` equals the `--json` result;
+   `target.env`, every translated entry's `target.configPath` resolves in the
+   emitted pipeline, `report.json` equals the `--json` result;
 4. never silently drop: per input file, the report entries are the input keys
    (as counted by the harness's own parsers) in input order at the same line or
    pointer; a rejected input must be refused with `expect.error` and write no
@@ -98,9 +99,9 @@ by a fail-closed change detector), on push to `main` and nightly. Not yet a
 required check.
 
 Expectations describe the v0.21 target. A case whose rows depend on a lane
-that has not merged (the `debezium.*` settings of lane #3032, the mirror
-settings of design #3038) fails until that lane lands, and the failure names the row. That is the
-release bar working, not a flaky case.
+that has not merged (the mirror settings of design #3038, say) fails until that
+lane lands, and the failure names the row. That is the release bar working, not
+a flaky case.
 
 ## Adding a case
 

@@ -72,7 +72,7 @@ Source batching: a source that leaves `sdk.batch.size` and `sdk.batch.delay` uns
 
 Destination batching on `--preview.pipeline-arch-v2`: the engine batches a destination itself with its effective `sdk.batch.size` and `sdk.batch.delay` (the pipeline config, else the connector's own defaults) and hands the connector `0` for them, so the connector does not batch as well. Built-in destinations that batch with nothing set: file (1000 records / 100ms), kafka (1000 records / 100ms), postgres (1000 records / 100ms), s3 (1000 records / 1s). It writes a partial batch at the latest `sdk.batch.delay` after its first record, even when no further record arrives (a timer, as in the connector SDK). With `sdk.batch.size` alone a partial batch waits for more records or a stop, and the start logs `pipeline.archv2_destination_batch_unbounded_wait`. A dead-letter queue with `sdk.batch.size` above 1 or `sdk.batch.delay` above 0 is refused with `pipeline.archv2_destination_batching_unsupported`. A destination or dead-letter-queue `sdk.batch.*` value must be a literal: one containing `$` (an environment reference such as `${S3_BATCH}`) is refused with `pipeline.archv2_destination_batching_not_literal`, because the engine batches with the value as written. Runbook: docs/operations/archv2-destination-batching.md.
 
-### file (v0.13.0)
+### file (v0.14.0)
 
 A file source and destination plugin for Conduit.
 
@@ -140,6 +140,23 @@ format, which v0.10.x cannot read.
 
 **Destination**
 
+> **Breaking change: the destination no longer opens an existing output it
+> cannot prove it wrote.** Up to v0.13.0, when `<path>.committed` was
+> missing, `Open` cut an existing output back to its last newline: a binary
+> file, or a text file without a trailing newline, was shortened, possibly
+> to 0 bytes. Now a non-empty output with no `<path>.committed` is refused
+> with FILE_OUTPUT_UNCOMMITTED, and nothing is changed. A pipeline that
+> points the destination at an output of v0.12.0 or earlier needs one action
+> before it starts: if the file ends with a newline, create an empty
+> `<path>.committed` next to it (`touch <path>.committed`, with the output's
+> mode); if a crash may have left a partial last line, inspect the end of
+> the file and remove the partial record, or set `allowTruncateUncommitted:
+> true` for the first start to have `Open` cut the output back to its last
+> newline (and unset it afterwards). An output the destination wrote itself
+> (v0.13.0 or later) already has `<path>.committed` and is unaffected,
+> except that a v0.13.0 marker followed by bytes is refused too (see
+> Upgrading from v0.13.0 below), and the marker moves to a new format.
+
 > **Output files created by earlier versions stay world-readable (0644).**
 > This version creates them 0600, but it never changes the mode of an
 > existing file: run `chmod 600` on the output files of existing pipelines.
@@ -190,16 +207,15 @@ on which entries were made durable first:
 - If the output file's was not, the crash can lose the whole output, with
   every record acknowledged into it.
 - If the output file's was but `<path>.committed`'s was not, the crash can
-  lose `<path>.committed`. The next `Open` then finds no committed length
-  and keeps the output up to its last newline (the rule for a missing
-  length, below). With a `*/json` record format that removes only the
-  partial last line of the batch that was being written; its complete
-  records stay and are delivered again, so they appear twice. With any
-  other record format a newline can be inside a record. If the output then
-  ends with a newline inside a record of that unacknowledged batch,
-  nothing is cut and that fragment of a record stays in the output, before
-  the redelivered batch. If it ends with no newline, `Open` fails with
-  FILE_OUTPUT_TAIL_UNTERMINATED.
+  lose `<path>.committed`. The next `Open` then finds a non-empty output
+  with no committed-length file and fails with FILE_OUTPUT_UNCOMMITTED,
+  without changing the output: it cannot tell this output from a file it
+  never wrote. Inspect the end of the output. If it ends with a newline,
+  create an empty `<path>.committed` and restart. If it ends in a partial
+  record of the batch that was being written, remove that partial record,
+  or set `allowTruncateUncommitted: true` for one start: with a `*/json`
+  record format `Open` then removes what follows the last newline; its
+  complete records stay and are delivered again, so they appear twice.
 
 Any other error syncing the directory (EIO, ENOSPC, EROFS, and so on)
 always fails `Open`.
@@ -227,7 +243,7 @@ batches (the engine or the SDK then picks the batch size).
 A process that is killed while writing (SIGKILL, the OOM killer) can leave
 the file ending in part of a line: Linux stops a write at a page boundary
 when the process is killed. On `Open` the destination cuts the file back
-to the length recorded in `<path>.committed`, and logs a warning with the
+to the length L recorded in `<path>.committed`, and logs a warning with the
 path, the old and new size and the number of bytes removed. Those bytes are
 the start of a batch that was never acknowledged and is delivered again, so
 the next record never lands on a partial line. After an operating-system
@@ -235,52 +251,125 @@ crash the recorded length can be behind the output by at most that one
 batch (the output was synced, the length was not yet), and the cut removes
 only that unacknowledged batch.
 
+The cut happens only when `Open` can prove those bytes are that batch.
+Before it writes a batch, the destination records in `<path>.committed`
+where the batch ends (E) and fsyncs it; it then writes the batch, fsyncs the
+output, and records the new length. The marker also holds the inode of the
+output (on Windows the file index), and the device number for diagnostics.
+`Open` cuts only when the inode is the same and L <= size <= E. The device
+number is not compared, so a remount (overlay, NFS, a moved volume) after a
+crash does not refuse the output.
+Anything else fails with FILE_COMMITTED_LENGTH_MISMATCH and changes
+nothing: a different file at the same path (replaced, copied or restored
+from a backup), or bytes past E, which the batch in flight did not write
+(for example records an older version appended after a downgrade, which may
+be acknowledged data). This costs one more small write and fsync per batch
+than v0.13.0 (three fsyncs instead of two).
+
 `<path>.committed` is part of the output: keep it with the file (it has
 the output file's mode), back it up and restore it together with the file,
-and do not edit it. It holds 8 bytes while the destination runs and is
-emptied when the destination stops cleanly.
+and do not edit it. It holds 40 bytes (format v2: the magic `FILECMT2`, L, E,
+device and inode) while the destination runs and is emptied when the
+destination stops cleanly. v0.13.0 wrote 8 bytes (L alone), with no identity
+and no E; see Upgrading below.
 
-When `<path>.committed` is missing or empty (an output written by v0.12.0
-or earlier, or after a clean stop) and the file does not end with a newline
-(a crash of v0.12.0 or earlier), `Open` can only cut after the last
-newline, and does so only if a record cannot contain one. That is decided
-by the record format's name: every format whose name ends in `/json` (the
-default `opencdc/json`, and `debezium/json`) is encoded by the SDK's JSON
-encoder, which escapes newlines inside strings and emits no whitespace, so
-`Open` removes what follows the last newline, with the same warning. With
-any other record format (for example `template`) a record can contain a
-newline, so `Open` fails with FILE_OUTPUT_TAIL_UNTERMINATED instead of
-guessing: inspect the end of the file, remove the partial record (or
-truncate the file), then restart.
+The destination never shortens a file it did not write, or whose committed
+length it cannot prove. Without a recorded length `Open` therefore does the
+following, and changes nothing unless it says so:
+
+- The output is empty, or does not exist: it is created or used, and a
+  length is recorded.
+- The output is not empty and `<path>.committed` does not exist (a binary
+  file, another program's file, an output of v0.12.0 or earlier, or one
+  whose `<path>.committed` was deleted): `Open` fails with
+  FILE_OUTPUT_UNCOMMITTED, naming the path, and leaves no
+  `<path>.committed` behind. Point `path` at a new file, or, for an output
+  of this connector that ends with a newline, create an empty
+  `<path>.committed` and restart.
+- `<path>.committed` exists but is empty (the destination stopped cleanly,
+  or you created it) and the output ends with a newline: nothing is cut.
+- `<path>.committed` is empty and the output does not end with a newline
+  (a crash of v0.12.0 or earlier, or another program's file): `Open` fails
+  with FILE_OUTPUT_TAIL_UNTERMINATED instead of guessing where the last
+  complete record ends. Inspect the end of the file and remove the partial
+  record, or truncate the file, then restart.
+
+`allowTruncateUncommitted: true` is the explicit, loud opt-in for the last
+two cases: `Open` then adopts the output, and cuts it back to its last
+newline, **deleting everything after it, all of the file if it has no
+newline**, and logs a warning with the path, the old and new size and the
+bytes removed. It only cuts when a record cannot contain a newline. That is
+decided by the record format's name: every format whose name ends in
+`/json` (the default `opencdc/json`, and `debezium/json`) is encoded by the
+SDK's JSON encoder, which escapes newlines inside strings and emits no
+whitespace. With any other record format (for example `template`) a record
+can contain a newline, so `Open` fails with FILE_OUTPUT_TAIL_UNTERMINATED
+even with the setting. Use it for one start, on an output of v0.12.0 or
+earlier that a crash may have torn, or on an output whose v0.13.0 marker is
+followed by bytes (see Upgrading), and unset it afterwards. With a valid v2
+`<path>.committed`, cutting back to L is crash recovery, always done when
+the proof above holds, and needs no setting.
 
 When the output is empty but `<path>.committed` holds a length (the output
 was deleted or emptied), the destination starts again from empty with a
 warning. When the output is shorter than the recorded length, or the
-recorded length does not end a line, `Open` fails with
-FILE_COMMITTED_LENGTH_MISMATCH without changing anything. Neither a kill
+recorded length does not end a line, or the output is another file than the
+one recorded, or longer than the end E of the batch in flight, `Open` fails
+with FILE_COMMITTED_LENGTH_MISMATCH without changing anything. Neither a kill
 nor an operating-system crash can cause this: the output was truncated,
-replaced or restored from a backup without its `<path>.committed`, or the
-storage lost writes it had reported as synced. Check the file. If it holds
-what you expect, delete `<path>.committed` and restart: the output is then
-kept up to its last newline, under the rule above for a missing length.
+replaced, appended to or restored from a backup without its
+`<path>.committed`, or the storage lost writes it had reported as synced. Check the file. If it holds
+what you expect and ends with a newline, replace `<path>.committed` with an
+empty file and restart; the rules above for an empty length then apply.
 Otherwise restore the output and `<path>.committed` together from the same
-backup. A `<path>.committed` that is not 0 or 8 bytes long, is a symlink or
+backup. A `<path>.committed` that is not 0, 8 or 40 bytes long, does not start with the v2 magic, is a symlink or
 is not a regular file fails with FILE_COMMITTED_LENGTH_INVALID. A path that
 is not a regular file (a device such as `/dev/stdout`, a FIFO) is written
 as before, without `<path>.committed` and without fsync.
 
-The destination owns its output file: do not point two destinations, or
-another writer, at the same path, and do not let a source's
-`rotatedPattern` match `<path>.committed`.
+**The output file must be owned by this destination.** Do not point two
+destinations, or any other writer, at the same path, and do not let a
+source's `rotatedPattern` match `<path>.committed`. While it is open, the
+destination holds an exclusive advisory lock on the output (`flock` on
+unix; on Windows `LockFileEx` on one byte past the end of any real file, so
+reads and writes are unaffected). A second destination, in the same process
+or another, fails `Open` with FILE_OUTPUT_LOCKED and changes nothing. The
+lock is advisory: a writer that does not take it (an editor, `echo >>`,
+v0.12.0 or earlier) is not excluded, and is unsupported. That the output
+has no other writer is a precondition of the committed-length marker: bytes
+such a writer appends while a batch is in flight cannot be told from the
+batch's own bytes, and a crash recovery then removes them.
 
-Downgrading: v0.12.0 and earlier ignore `<path>.committed` and append to
-the output without updating it. After a clean stop the file is empty and
-nothing is lost when you upgrade again. After a crash it still holds a
-length, and if an older version then appends acknowledged records, the
-next `Open` of this version cuts them off as unacknowledged: those records
-are removed from the output and not delivered again. So when you go back to
-an older version after a crash, delete `<path>.committed` before starting
-this version again.
+Upgrading from v0.13.0: its `<path>.committed` holds only L (8 bytes), with no
+identity and no E, so after a crash `Open` cannot tell whether the bytes past
+L are a batch that was never acknowledged or records written since. If the
+output is exactly L bytes long (a clean stop or a crash between batches), it
+is kept and the marker is rewritten as v2 on this first `Open`. If it is
+longer, `Open` fails with FILE_COMMITTED_LENGTH_MISMATCH and changes nothing:
+inspect the end of the file. If the extra bytes are a torn batch, set
+`allowTruncateUncommitted: true` for that one start and `Open` cuts back to
+L; if they are records you want to keep, replace `<path>.committed` with an
+empty file (the output must end with a newline). Once a v2 marker is written
+this version can be stopped and started freely.
+
+Downgrading. v0.13.0 does not know the v2 marker: while `<path>.committed`
+holds 40 bytes it refuses to open the output with
+FILE_COMMITTED_LENGTH_INVALID (it accepts only 0 or 8 bytes). The way back is
+to **replace `<path>.committed` with an EMPTY file** (`: > <path>.committed`,
+keeping its mode), after a clean stop, or after a crash once you have
+checked that the output ends with a newline. **Do not delete it**: an older
+version that finds no `<path>.committed` next to a non-empty output cuts it
+back to its last newline, which is the data loss this section exists to
+prevent (v0.13.0 does so, and v0.12.0 and earlier append without any
+marker). v0.12.0 and earlier ignore `<path>.committed` altogether and append
+to the output without updating it. After a clean stop the marker is empty
+and nothing is lost when you upgrade again. After a crash it still holds a
+marker, and if an older version then appends acknowledged records, the next
+`Open` of this version finds the output longer than E and fails with
+FILE_COMMITTED_LENGTH_MISMATCH without removing anything. Replace
+`<path>.committed` with an empty file if the output ends with a newline
+(see FILE_OUTPUT_TAIL_UNTERMINATED above if the older version was stopped
+mid-write), then start this version again.
 
 Windows: the destination is compile-checked on Windows but not tested
 there. The output and `<path>.committed` are flushed with FlushFileBuffers;
@@ -323,6 +412,7 @@ Author: Meroxa, Inc.
 
 | Key | Type | Default | Required | Description | Validations |
 | --- | --- | --- | --- | --- | --- |
+| `allowTruncateUncommitted` | bool | false | no | AllowTruncateUncommitted lets Open work with an output it cannot prove it wrote: a non-empty file with no <path>.committed file, or an output that does not end with a newline and has no recorded committed length. By default Open refuses both (FILE_OUTPUT_UNCOMMITTED, FILE_OUTPUT_TAIL_UNTERMINATED) and never shortens the file. When set, Open appends to such a file and, with a */json record format, first cuts off everything after its last newline: DATA THAT IS NOT A WHOLE LINE IS DELETED, up to the whole file when it has no newline (a binary file). Set it only for an output of v0.12.0 or earlier that a crash may have left with a partial last line, and unset it again after the first start. |  |
 | `dirSync.acceptUnsupported` | bool | false | no | DirSyncAcceptUnsupported makes Open continue, with a warning, when the filesystem rejects an fsync of the output's directory as unsupported (EINVAL, ENOTSUP or EOPNOTSUPP; some network and FUSE filesystems do). By default Open then fails with FILE_DIR_SYNC_UNSUPPORTED. Without that fsync a newly created output file may not survive an operating-system crash or a power loss, and the records acknowledged into it are lost with it. Set it only after creating the output file and <path>.committed and making their directory entries durable by other means (see the connector's description). |  |
 | `path` | string |  | yes | Path is the file path used by the connector to read/write records. | required |
 | `sdk.batch.delay` | duration | 100ms | no | Maximum delay before an incomplete batch is written to the destination. |  |
@@ -443,7 +533,7 @@ Author: Meroxa, Inc.
 
 (none)
 
-### kafka (v0.20.0)
+### kafka (v0.20.1)
 
 A Kafka source and destination plugin for Conduit, written in Go.
 
@@ -475,6 +565,12 @@ reports the count as `kafka_source_legacy_header_not_utf8_total` in the logs
 and at teardown. A future version will omit such entries by default, after
 the deprecation period
 ([#319](https://github.com/ConduitIO/conduit-connector-kafka/issues/319)).
+
+With `emitMirrorMetadata` on, the source omits such a `kafka.header.<key>`
+entry instead (the raw bytes stay in `kafka.headers`) and logs
+`KAFKA_LEGACY_HEADER_OMITTED` at WARN once per header key, with the key as
+base64 in `header_key_b64`, and counts the entries in
+`kafka_source_legacy_header_omitted_total`. The record is still delivered.
 
 **Batching**
 
@@ -519,9 +615,12 @@ info on configuring the output format.
 Batching can also be configured using connector SDK provided options:
 
 - `sdk.batch.size`: maximum number of records in batch before it gets written to
-  the destination (defaults to 0, no batching)
+  the destination (defaults to 1000)
 - `sdk.batch.delay`: maximum delay before an incomplete batch is written to the
-  destination (defaults to 0, no limit)
+  destination (defaults to 100ms)
+
+The defaults batch the writes. With a size of 0 every record is a separate
+produce round trip.
 
 **Message plans**
 
@@ -629,9 +728,13 @@ hold.
 
 **Acceptance suite claims**
 
-The acceptance suite v2 run (revision 2.0.1) claims per-key ordering for the
+The acceptance suite v2 run (revision 2.1.0) claims per-key ordering for the
 source, a redelivery bound of 1000 records after a restart, and a
-non-idempotent destination.
+non-idempotent destination. The write-count check (DST-12) runs: the
+suite's driver supplies a poison record, a value larger than `batchBytes`
+that the producer always refuses, and the check places it first, in the
+middle and last in a batch and verifies that every record the destination
+acks is stored and the poison record is not acked.
 
 - **Redelivery bound.** The suite's default bound is 10. The source's bound,
   read from the code, is `commitOffsetsSize`: offsets are committed
@@ -787,6 +890,15 @@ acceptance-v2 and kill -9 tests against both Apache Kafka and Redpanda. Mirror
 mode works on both brokers; Redpanda does not return or enforce the
 `message.timestamp.before/after.max.ms` bounds, so only the timestamp type and
 retention rules can differ from Apache Kafka.
+
+**SASL needs TLS**
+
+A source or destination with `saslMechanism` set and `tls.enabled` false
+refuses to start with `KAFKA_SASL_REQUIRES_TLS` (config path `tls.enabled`):
+the credentials, and with PLAIN the password itself, would cross the network
+unencrypted. Set `tls.enabled` to `true`. For a trusted network, such as a
+local development cluster, `saslAllowPlaintext: "true"` accepts the exposure;
+the connector then starts and logs the same code at WARN.
 
 **Host-supplied dialer**
 
@@ -949,7 +1061,7 @@ Author: Meroxa, Inc.
 | `sdk.schema.extract.key.enabled` | bool | true | no | Whether to extract and decode the record key with a schema. |  |
 | `sdk.schema.extract.payload.enabled` | bool | true | no | Whether to extract and decode the record payload with a schema. |  |
 
-### postgres (v0.25.1)
+### postgres (v0.25.2)
 
 Conduit connector for PostgreSQL
 
@@ -995,6 +1107,53 @@ list is in the pgx 5.11.0 changelog):
   so a Windows path must be written `sslcert=C:\\path\\to\\cert`.
 - Default locations of the client certificate, key and `.pgpass` file are
   resolved from `$HOME` instead of the OS account's home directory.
+
+**Upgrading to v0.25.2**
+
+v0.25.2 stops at what earlier versions skipped silently, so a pipeline can fail on its
+first start or at its next `TRUNCATE`:
+
+- **`postgres.source.truncate_refused`**: the stream reached a `TRUNCATE` of a captured
+  table (the error names the tables and the LSN). Earlier versions skipped it with a
+  warning and the destination kept the removed rows. Fix: repair the destination
+  (truncate the same tables there, or re-snapshot), then start once with
+  `logrepl.allowTruncateSkip: true` and remove it afterwards; while it is set every
+  `TRUNCATE` is skipped with a warning.
+- **`postgres.source.publication_skips_truncate`**: the publication does not publish
+  `truncate`, so Postgres would drop every `TRUNCATE` unseen. Fix: run
+  `ALTER PUBLICATION <publication> SET (publish = 'insert, update, delete, truncate')`
+  (the error prints it with the publication's name), or accept the loss with
+  `logrepl.allowTruncateSkip: true`.
+- **Debezium mode**: `debezium.skipped.operations=t` (the only supported value) means no
+  truncate events are emitted; it does not skip the `TRUNCATE` any more. A pipeline that
+  relied on Debezium's default of skipping truncates sets
+  `logrepl.allowTruncateSkip: true` to keep that behaviour.
+- **`postgres.source.slot_identity_unverified`** on the first start after upgrading from
+  v0.17.4 or earlier: see "Upgrading from v0.17.4 or earlier" under "Resuming on a
+  replication slot that was replaced" below.
+- **`postgres.source.slot_identity_unverifiable`** on Postgres 13 or a standby: the slot
+  is past the saved position, which earlier versions caused themselves by advancing an
+  idle slot. This is the most likely first-start failure on those servers. If nothing
+  but this pipeline uses the slot, start once with `logrepl.allowUnverifiedSlot: true`
+  and remove it after the first change is delivered; otherwise re-snapshot. The setting
+  accepts a slot past the position with an `UNVERIFIED SLOT ACCEPTED` warning on every
+  start where it is set: if another client did advance or replace the slot, the changes
+  in between are skipped and never delivered. It does not accept a position that
+  carries a slot identity (`postgres.source.slot_identity_unprovable`). On those servers
+  the idle slot is no longer advanced, so WAL is retained while the publication is idle:
+  bound it with `max_slot_wal_keep_size` or write to a published table periodically. See
+  the Postgres 13 and standby item under "Resuming on a replication slot that was
+  replaced" below.
+- **`postgres.destination.value_not_representable`** (destination): a float with a
+  fraction, NaN, an infinity or a value outside the int64 range written to an integer
+  column or integer array, or a time with a part below a microsecond written to a
+  `timestamp`, `timestamptz` or `time` column. Earlier versions truncated it (2.5 was
+  stored as 2) and acknowledged the record. Fix: change the column to a type that holds
+  the value (`numeric` or `double precision` for a fraction), or round or truncate the
+  value before the destination, for example with a processor. With
+  `default_query_exec_mode=exec` or `simple_protocol` the destination does not know the
+  column type, so a time with a part below a microsecond is refused for every column,
+  `json`, `jsonb` and `text` included. See "Keys, columns and acknowledgements" below.
 
 **Source**
 
@@ -1142,8 +1301,10 @@ duplicates (an upsert or keyed destination does).
 
 To accept the loss instead, set `logrepl.allowWALGap` to `true`. This is data
 loss: the skipped changes are never delivered, and the connector logs a warning
-when it takes the setting. Remove it after the pipeline has resumed, or the next
-lost slot is accepted with a warning only.
+when it takes the setting. Remove it after a record has been delivered, not
+before: until a position with the new slot key is saved, a restart from the old
+position is refused again. On an idle source, write a row to a captured table to
+get a record through. Left on, the next lost slot is accepted with a warning only.
 
 **Resuming on a replication slot that was replaced**
 
@@ -1247,12 +1408,26 @@ What it needs and what it costs:
   `postgres.source.slot_identity_check_failed`, which is retried. Raise the timeout, or
   start once with `logrepl.allowWALGap: true` to take the slot unproven.
 - Postgres 13 cannot send logical decoding messages to the connector, and a standby
-  cannot write them. There positions carry no identity and the check is the one before
-  v0.17.5: the connector logs `postgres.source.slot_identity_unsupported` and resumes on
-  a slot past the position. A position that does carry an identity (written on a
-  primary) is never accepted unproven there: it is refused with
-  `postgres.source.slot_identity_unprovable`. A slot on a standby is a slot of the
-  standby, never the primary's, even when it can decode the primary's beacons.
+  cannot write them. There positions carry no identity, and the only proof of the slot
+  is the saved position: a slot at or below it loses nothing, whichever slot it is. So
+  on such a server the connector **does not advance an idle slot past the last
+  delivered change** (it logs `postgres.source.slot_identity_unsupported` at every
+  start to say so): the server keeps the WAL written since that change until the next
+  one is delivered. Bound it with `max_slot_wal_keep_size` (a slot that loses its WAL
+  is refused with `slot_invalidated`, never skipped), or write to a table of the
+  publication periodically. A slot past the saved position is refused with
+  `postgres.source.slot_identity_unverifiable`: another client that advanced or
+  replaced it would skip the changes in between, and nothing on such a server tells
+  that slot from the pipeline's own. Expect it once after upgrading from a version
+  that accepted such slots (those advanced idle slots past the position), and on a
+  restart from a snapshot position (it names no LSN). If nothing but the pipeline uses
+  the slot, start once with `logrepl.allowUnverifiedSlot: true` (it logs the
+  `slot_identity_unverifiable` code as an `UNVERIFIED SLOT ACCEPTED` warning) and
+  remove it after the first change was delivered; otherwise re-snapshot. A position
+  that does carry an identity (written on a primary) is never accepted unproven there:
+  it is refused with `postgres.source.slot_identity_unprovable`. A slot on a standby
+  is a slot of the standby, never the primary's, even when it can decode the primary's
+  beacons.
 
 Upgrading from v0.17.4 or earlier:
 
@@ -1263,11 +1438,15 @@ Upgrading from v0.17.4 or earlier:
   grant it, or the first start fails with `postgres.source.slot_beacon_failed`.
 - A saved position from those versions has no slot identity. If the slot is not past
   it, it is proven by the position alone. Otherwise (the usual case, since older
-  versions advance an idle slot to the WAL end) the connector cannot tell whether the
-  slot was replaced before the upgrade. It takes the slot over and logs
-  `postgres.source.slot_identity_unverified` with `unproven_wal_bytes`, the stretch of
-  WAL nothing proves. **Protection begins at the first record saved after the
-  upgrade**; until then a restart adopts the slot again with the same warning.
+  versions advance an idle slot to the WAL end) the connector cannot tell whether
+  another client advanced or replaced the slot, and since v0.25.2 the start is refused
+  with `postgres.source.slot_identity_unverified` (path `logrepl.slotName`); earlier
+  versions took the slot over with only a warning. **Fix:** if nothing but this
+  pipeline uses the slot, start once with `logrepl.allowUnverifiedSlot: true` and remove
+  it after the first change was delivered. That start takes the slot over and logs the
+  same code as a warning, with `unproven_wal_bytes`, the stretch of WAL nothing proves.
+  Protection begins at the first record saved after the upgrade; until then every start
+  needs the setting again. Otherwise re-snapshot the pipeline.
 - Such a position also does not name the WAL history it was written on, so the first
   start logs `postgres.source.wal_history_unverified` (with a fingerprint of the server's
   system identifier and its timeline): a restore, point-in-time recovery or another server
@@ -1299,7 +1478,7 @@ Moving the slot by hand: `pg_upgrade` (which recreates logical slots), a manual
 `pg_replication_slot_advance`, and a rollback to v0.17.4 or earlier that ran while
 the pipeline was idle all move the slot past the last beacon. The next start is
 refused with `postgres.source.slot_replaced`. When you know nothing was skipped,
-start once with `logrepl.allowWALGap: true` and remove it after the pipeline resumed.
+start once with `logrepl.allowWALGap: true` and remove it after a record has been delivered.
 `pg_upgrade` also refuses to migrate a slot that has not decoded all WAL, and the
 latest beacon is always ahead of the slot. Advance the stopped pipeline's slot with
 `pg_replication_slot_advance` before the upgrade, and only once the pipeline has
@@ -1324,7 +1503,7 @@ set to anything other than `fail`, or with producer acks other than `all`
 (`producer.override.acks` on the connector, or `producer.acks` on the worker, set to
 `0` or `1`). That record is in no Kafka topic, and an import of the offset resumes after
 it, so it never reaches Conduit either. The connector cannot read the Kafka Connect
-config, so you have to state it: from the release after v0.24.1, the import is refused with
+config, so you have to state it: since v0.25.0, the import is refused with
 `postgres.import.delivery_unconfirmed` unless
 `logrepl.import.debeziumOffset.confirmNoSkippedRecords` is `true`.
 
@@ -1524,7 +1703,7 @@ sends the delete without the key. Check with
 6. Start the pipeline. The advance moved the slot past the pipeline's saved position,
    so the connector can refuse it with `postgres.source.slot_replaced` (see "Resuming
    on a replication slot that was replaced"). If it does, start it once with
-   `logrepl.allowWALGap: true`, and remove the setting once it runs.
+   `logrepl.allowWALGap: true`, and remove the setting after a record has been delivered.
 
 **Skipping the transaction skips that change, and it skips the whole transaction,
 including its other changes to captured tables.** Skipping data is your decision and the
@@ -1951,8 +2130,10 @@ What this version does:
   into float64 and bytes into base64.
 - **Change data capture only.** Set `snapshotMode: never`, or resume from a
   Debezium offset with `logrepl.import.debeziumOffset`. The snapshot (`op: r`)
-  comes in a later version. Truncates are skipped (Debezium's default,
-  `skipped.operations=t`).
+  comes in a later version. Truncate events are not emitted
+  (`skipped.operations=t`), so a `TRUNCATE` stops the source unless
+  `logrepl.allowTruncateSkip` is set, which gives Debezium's default behaviour of
+  skipping it (see Limitations).
 - **Logical decoding messages stop the pipeline.** Debezium writes every
   `pg_logical_emit_message` message to `<prefix>.message`; this version cannot
   yet (planned for a later release). When the database emits one, the source
@@ -2017,21 +2198,24 @@ What this version does:
 
 **Limitations**
 
-- **`TRUNCATE` is not propagated.** OpenCDC has no truncate operation, so a
-  `TRUNCATE` on a published table produces no record: rows it removed remain in
-  the destination. If the publication publishes `truncate` (the one the
-  connector creates does by default), the connector logs a `WARN` ("TRUNCATE was NOT
-  propagated") naming the table and the LSN, at most once a minute per table.
-  A restricted or user-supplied publication (for example
-  `publish = 'insert, update, delete'`) never sends the message, so there is
-  no warning and no other signal. The `suppressed` field counts the TRUNCATEs
-  of that table the rate limit swallowed since the previous warning; when
-  another table's warning evicts an expired entry that still holds a count, a
-  one-line summary with that count is logged. Treat the log lines as a signal,
-  not a precise counter: a count still pending when the process exits is
-  lost. Inserts, updates and deletes around the `TRUNCATE` are delivered as
-  usual. A configurable policy for TRUNCATE is planned. Until then, treat the
-  warning as a signal to reconcile the destination by hand.
+- **`TRUNCATE` stops the source.** OpenCDC has no truncate operation and the
+  Debezium mode emits no truncate event, so a `TRUNCATE` cannot be delivered, and
+  skipping it would leave the removed rows in the destination. Since v0.25.2 the
+  source stops at the first `TRUNCATE` of a captured table with
+  `postgres.source.truncate_refused` (it names the tables and the LSN), before
+  acknowledging anything at or past it, so a restart stops there again. A
+  publication that does not publish `truncate` (for example
+  `publish = 'insert, update, delete'`) would make Postgres drop them unseen, so
+  the start is refused with `postgres.source.publication_skips_truncate`; the one the
+  connector creates publishes everything. **Fix:** repair the destination (truncate
+  the same tables there, or re-snapshot), then start once with
+  `logrepl.allowTruncateSkip: true` to skip it. While that setting is on, every
+  `TRUNCATE` is skipped with a `WARN` ("TRUNCATE was NOT propagated") naming the
+  table and the LSN, at most once a minute per table; the `suppressed` field counts
+  the TRUNCATEs of that table the rate limit swallowed since the previous warning,
+  and a count still pending when the process exits is lost. Inserts, updates and
+  deletes around a skipped `TRUNCATE` are delivered as usual. Before v0.25.2 every
+  `TRUNCATE` was skipped this way by default.
 
 **Destination**
 
@@ -2079,6 +2263,22 @@ If there is no key, the record will be simply appended.
   columns store the nearest float. Structured data that arrives over the plugin protocol
   has already passed through a double (ConduitIO/conduit#3100), so integers above 2^53
   sent that way are rounded before the destination sees them.
+- **Values are never changed on the way in.** A float (`float64` or `float32`) is written
+  to a `smallint`, `integer` or `bigint` column, or as an element of an array of those,
+  only when it is a whole number in range; a fraction, NaN, an infinity or a value
+  outside the int64 range fails the write with
+  `postgres.destination.value_not_representable`, naming the column (before v0.25.2,
+  2.5 was stored as 2). A delete keyed by such a float is refused the same way. A
+  `time.Time` with a part below a microsecond fails with the same code when the column
+  is `timestamp`, `timestamptz` or `time` (or an array of those), which store at most
+  microseconds; a `json`, `jsonb` or `text` column stores it exactly. With
+  `default_query_exec_mode=exec` or `simple_protocol` the destination does not know the
+  column type: a float is sent as text and Postgres refuses it itself (SQLSTATE 22P02 or
+  22003, which does not name the column), and a time below a microsecond is refused for
+  every column. What Postgres itself does to a value for a column's declared precision
+  is unchanged: `numeric(p,s)` rounds to s digits, `timestamp(p)` to p digits, `real` to
+  the nearest float4, and `varchar(n)`/`char(n)` drop trailing spaces beyond n, as for
+  any client; a value that does not fit otherwise is refused by Postgres.
 - **Names** of the table and columns are quoted as Postgres identifiers, so reserved
   words, upper case and double quotes work. A name with a NUL byte or longer than 63 bytes
   fails with `postgres.destination.invalid_identifier`, because Postgres would address a
@@ -2272,14 +2472,16 @@ Author: Meroxa, Inc.
 | `debezium.provide.transaction.metadata` | bool | false | no | ProvideTransactionMetadata is Debezium's provide.transaction.metadata: fill each event's transaction block. The transaction topic is not produced. |  |
 | `debezium.schema.drift` | string | evolve | no | SchemaDrift is the schema drift policy in this mode, used instead of logrepl.schemaDrift.policy. Only "evolve" (additive changes pass, narrowing ones halt) is supported in this version; "halt" is refused until the debezium.encode processor passes drift markers through. |  |
 | `debezium.skipLogicalMessages` | bool | false | no | SkipLogicalMessages skips Postgres logical decoding messages (pg_logical_emit_message) instead of stopping on the first one. Debezium writes every message to <prefix>.message; this version cannot yet, so by default the source stops with the error `debezium.logical_message_unsupported`, naming the message prefix and LSN. With this on, each skipped message is logged (prefix, LSN) and counted, and is NOT delivered: THAT IS DATA LOSS for any consumer of <prefix>.message. Use it only when nothing depends on those messages. |  |
-| `debezium.skipped.operations` | string | t | no | SkippedOperations is Debezium's skipped.operations. Only "t" (skip truncates, Debezium's default) is supported in this version. |  |
+| `debezium.skipped.operations` | string | t | no | SkippedOperations is Debezium's skipped.operations. Only "t" (no truncate events, Debezium's default) is supported in this version. A TRUNCATE still stops the source unless logrepl.allowTruncateSkip. |  |
 | `debezium.time.precision.mode` | string | adaptive | no | TimePrecisionMode is Debezium's time.precision.mode. Only "adaptive" is supported in this version. |  |
 | `debezium.topic.delimiter` | string | . | no | TopicDelimiter is Debezium's topic.delimiter. |  |
 | `debezium.topic.prefix` | string |  | no | TopicPrefix is Debezium's topic.prefix: the first part of every topic name, source.name, and the schema names. Required when enabled. |  |
 | `debezium.unavailable.value.placeholder` | string | __debezium_unavailable_value | no | UnavailableValuePlaceholder is Debezium's unavailable.value.placeholder, written for unchanged TOAST values. |  |
 | `debezium.version` | string |  | no | Version is the source.version value. Empty means the release the output was verified against for the compat level (2.7.4.Final for 2.6, 3.7.0.Final for 3.5). Set it by hand to the Debezium version that produced the offset; no Conduit command sets it. |  |
 | `json.invalidUTF8` | string | base64 | no | JSONInvalidUTF8 is what the source does with a json or jsonb value (or an element of a json[] or jsonb[]) whose text is not valid UTF-8, which only a database with server_encoding SQL_ASCII can hold:   - "base64" (default): the field holds the standard base64 (RFC 4648,     padded) of the value's bytes, and the record's metadata     postgres.json.raw_bytes (postgres.json.raw_bytes.before for     Before) lists the column as a JSON array of column names, for     example ["doc"]. For an array column every non-NULL element is     base64. Nothing is replaced, dropped or skipped. A consumer that     does not read that metadata reads the base64 text as if it were     the JSON value; set "halt" to fail closed instead.   - "halt": the source stops with the error postgres.source.json_not_utf8. Valid text is emitted unchanged either way. | inclusion(base64,halt) |
-| `logrepl.allowWALGap` | bool | false | no | LogreplAllowWALGap lets the connector resume from a saved position when the replication slot no longer exists and has to be created again, or when the slot that exists is not the one the position was taken from (it was dropped and created again under the same name, or another client advanced it). Such a slot starts after the saved position, so every change in between is skipped and never delivered: this setting accepts that DATA LOSS. Leave it false (the default) and the connector refuses to start with the error `postgres.source.slot_wal_gap` or `postgres.source.slot_replaced` instead. Use it only after deciding that the destination can be repaired some other way, and remove it once the pipeline has resumed. |  |
+| `logrepl.allowTruncateSkip` | bool | false | no | LogreplAllowTruncateSkip lets the logical replication source skip a TRUNCATE. OpenCDC has no truncate operation (and the Debezium mode does not emit truncate events), so a TRUNCATE cannot be delivered, and the rows it removed would stay in the destination. Leave it false (the default) and the source stops at the first TRUNCATE of a captured table with `postgres.source.truncate_refused`, before acknowledging anything past it, and refuses to start on a publication that does not publish TRUNCATE with `postgres.source.publication_skips_truncate`, because Postgres would then drop them without the source ever seeing them. Setting it skips every TRUNCATE with a warning that names the tables (DATA LOSS: the destination keeps the truncated rows; repair it another way, for example by re-snapshotting). It applies to both output modes. |  |
+| `logrepl.allowUnverifiedSlot` | bool | false | no | LogreplAllowUnverifiedSlot lets the connector resume from a saved position on a replication slot that is past that position when nothing can prove the slot is the pipeline's own: on Postgres 13, or a standby, which cannot carry the connector's slot identity beacons (refused otherwise with `postgres.source.slot_identity_unverifiable`), and for a position written by a connector version before v0.17.5, which carries no slot identity (refused otherwise with `postgres.source.slot_identity_unverified`). A slot another client advanced or replaced looks the same as the pipeline's own there. Setting it accepts the slot with a warning on every start where it is past the position; if another client did move it, the changes in between are skipped and never delivered (DATA LOSS). Set it once after upgrading from a version that accepted such slots, or to resume from a snapshot position, and remove it after the first change was delivered. |  |
+| `logrepl.allowWALGap` | bool | false | no | LogreplAllowWALGap lets the connector resume from a saved position when the replication slot no longer exists and has to be created again, or when the slot that exists is not the one the position was taken from (it was dropped and created again under the same name, or another client advanced it). Such a slot starts after the saved position, so every change in between is skipped and never delivered: this setting accepts that DATA LOSS. Leave it false (the default) and the connector refuses to start with the error `postgres.source.slot_wal_gap` or `postgres.source.slot_replaced` instead. Use it only after deciding that the destination can be repaired some other way, and remove it after a record has been delivered (until a position with the new slot key is saved, a restart from the old position is refused again). |  |
 | `logrepl.autoCleanup` | bool | true | no | LogreplAutoCleanup determines if the replication slot and publication should be removed when the connector is deleted. |  |
 | `logrepl.import.debeziumOffset` | string |  | no | LogreplImportDebeziumOffset starts the pipeline from a Debezium Postgres connector's committed offset instead of a snapshot. You set it by hand; no Conduit command writes it into a pipeline config yet. It applies only while the pipeline has no position: the first acknowledged record writes an ordinary position, and from then on the connector ignores the offset and logs a warning. Remove the setting once the import is complete. Configuration is validated before the connector checks for a position, so a config that still sets this value without logrepl.import.debeziumOffset.confirmNoSkippedRecords is refused with `postgres.import.delivery_unconfirmed` even after the import finished; remove the setting, or confirm it. Requires snapshotMode "never" and cdcMode "logrepl", and an existing slot and publication, which import mode never creates. Requires Conduit v0.19.0 or later, which acks a record only after its position is persisted. |  |
 | `logrepl.import.debeziumOffset.confirmNoSkippedRecords` | bool | false | no | LogreplImportDebeziumOffsetConfirmNoSkippedRecords is the operator's attestation that the Debezium connector whose offset logrepl.import.debeziumOffset imports delivered every record up to that offset to Kafka. Without it, a config that sets logrepl.import.debeziumOffset is refused with `postgres.import.delivery_unconfirmed`, on every start, whether or not the pipeline already has a position. Set it to true only if, for the whole time Debezium ran up to the exported offset, its Kafka Connect config had `errors.tolerance=none`, `event.processing.failure.handling.mode=fail`, and producer acks `all` (or `-1`, the same setting) in the connector's `producer.override.acks`, or the worker's `producer.acks`, with the topics' `min.insync.replicas` above 1 and unclean leader election off. Under any other setting Debezium can commit an offset past a record that never reached Kafka, and the import skips that record: A FALSE CONFIRMATION LOSES RECORDS. The connector cannot read the Kafka Connect config, so it cannot check this itself. |  |
@@ -2318,7 +2520,7 @@ Author: Meroxa, Inc.
 | `table` | string | {{ index .Metadata "opencdc.collection" }} | no | Table is used as the target table into which records are inserted. |  |
 | `url` | string |  | yes | URL is the connection string for the Postgres database. With TLS, SCRAM authentication does not use channel binding by default (`channel_binding=disable`); add `channel_binding=require` to the URL to require SCRAM-SHA-256-PLUS. The destination describes every statement before it runs it (`describe_exec`), so a column type change on a running pipeline takes effect on the next write. Set `default_query_exec_mode` (in the URL or in a service file) to `exec`, `simple_protocol`, `cache_statement` or `cache_describe` to override. The cached modes save a round trip per batch and check a per-table schema fingerprint, but they are safe only on a direct connection or behind a pooler that does not share prepared statements between clients. Behind PgBouncer (at any `max_prepared_statements`) or another statement-sharing pooler, keep `describe_exec`: a cached mode can convert values silently after a column type change. | required |
 
-### s3 (v0.13.0)
+### s3 (v0.14.0)
 
 An S3 source and destination plugin for Conduit, written in Go.
 
@@ -2340,8 +2542,24 @@ every `pollingPeriod` and detecting any change that happened after a certain
 timestamp. These changes (update, delete, create) are then inserted into a
 buffer that is checked on each Read request.
 
-* To capture "delete" and "update", the S3 bucket versioning must be enabled.
-* To capture "create" actions, the bucket versioning doesn't matter.
+* Bucket versioning must be enabled. Without it a delete is never reported
+  and an overwrite is reported as a create, so `Open` refuses an unversioned
+  (or versioning-suspended) bucket with the error code
+  `s3.source.bucket_unversioned`. It reads the state with
+  `s3:GetBucketVersioning`; if that is denied, `Open` fails with
+  `s3.source.versioning_unverifiable`. Enable versioning on the bucket, or
+  set `cdc.allowUnversionedBucket` to `true` to accept the loss (the source
+  logs a warning with the code `s3.source.unversioned_bucket_allowed`).
+  Versioning is read again at the start of every poll, so a suspension that
+  is still in effect at the next check stops the source with the same codes.
+  Polling cannot close every gap, because `GetBucketVersioning` has no
+  history. A suspension that starts and ends between two checks goes
+  unseen. The gap is the duration of a poll plus `pollingPeriod`, plus any
+  time the source is down, paused or in restart backoff; a suspend and
+  restore entirely inside the snapshot is also unseen (a suspension that
+  lasts through the snapshot is caught at the first CDC poll). The harm in
+  every gap is the same: a null version is replaced unseen, and an overwrite
+  can be labelled a create instead of an update.
 
 **Position Handling**
 
@@ -2421,9 +2639,23 @@ The connector goes through two modes.
   written, is clamped to this machine's clock with a warning.
 
   Known limits (listing cannot see these, or sees them too late):
-  * an upload that takes longer than `lookbackPeriod` to complete is missed
-    when newer objects were seen in the meantime (multipart uploads carry
-    their initiation time);
+  * an upload that takes longer than `lookbackPeriod` to complete would be
+    missed when newer objects were seen in the meantime (a multipart upload
+    carries its initiation time), so every in-progress multipart upload the
+    source sees is tracked in the position (or, when it cannot be tracked,
+    holds the settled cut) until it completes or reaches
+    `cdc.maxPendingUploadAge`. At that age the source stops with the error
+    code `s3.source.upload_past_max_age`, naming the config path and the
+    fixes, instead of releasing the upload and losing its object. Abort the
+    upload, add an AbortIncompleteMultipartUpload lifecycle rule with
+    DaysAfterInitiation at most `cdc.maxPendingUploadAge`, or raise
+    `cdc.maxPendingUploadAge`. Many buckets hold abandoned multipart
+    uploads older than the default 24h, so expect this error on the first
+    start: list them (`aws s3api list-multipart-uploads --bucket <bucket>`)
+    and abort them, or add the lifecycle rule. `cdc.multipartHold: false`
+    turns this tracking off and loses such uploads, so `Open` refuses it
+    with the error code `s3.source.multipart_hold_disabled` unless
+    `cdc.allowMissedUploads` is `true` as well;
   * replica buckets whose replication lag exceeds `lookbackPeriod`;
   * a multipart upload that shares its initiation second with another object
     of the same key (a version already listed, or a second upload) is not
@@ -2435,15 +2667,21 @@ The connector goes through two modes.
     released and the upload is tracked. Nothing is lost, only latency
     grows;
   * a multipart upload that is older than `cdc.maxPendingUploadAge` when
-    the source first sees it, and shares its second with nothing, is not
-    tracked (log code `s3.source.stale_upload_ignored`, error level): if it
-    completes later its object can be missed. Abort such uploads, or add an
-    AbortIncompleteMultipartUpload lifecycle rule with DaysAfterInitiation
-    at most `cdc.maxPendingUploadAge`;
+    the source first sees it, or reaches that age while it cannot be
+    tracked, and shares its second with nothing: the source stops with the
+    error code `s3.source.upload_past_max_age` (see the first item for the
+    fixes), because if it completed later its object would be missed. Setting
+    `cdc.allowMissedUploads` to `true` restores skip-and-continue: the source
+    logs the upload at error level with the code
+    `s3.source.stale_upload_ignored` and goes on, and its object can be
+    missed silently. Do not set it unless you accept that;
   * an identical re-put of an object within the same second is not seen as a
     change;
   * in an unversioned bucket an overwrite is reported as a create (there is
-    no older version to compare with) and a delete is not reported;
+    no older version to compare with) and a delete is not reported, so the
+    source refuses such a bucket at `Open` (error code
+    `s3.source.bucket_unversioned`) unless `cdc.allowUnversionedBucket` is
+    `true`; see the CDC section above;
   * in a versioned bucket intermediate versions that appear and are
     superseded within one poll are not emitted, only the latest; removing a
     delete marker (undelete) and permanently deleting the latest version are
@@ -2471,7 +2709,7 @@ writing to S3.
 **Writes and delivery**
 
 Every batch the SDK hands to the destination (`sdk.batch.size` records, or
-fewer after `sdk.batch.delay`; one record per batch by default) is written
+fewer after `sdk.batch.delay`; defaults: 1000 records, 1s) is written
 with one `PutObject` per object, and the records are acknowledged only after
 `PutObject` succeeded. Delivery is at-least-once: a batch that is retried
 after a failure or a restart is written again as a new object, so a reader
@@ -2625,11 +2863,13 @@ Author: Meroxa, Inc.
 | `aws.pathStyle` | bool | false | no | Use path-style addressing (http://endpoint/bucket/key) instead of virtual-hosted addressing (http://bucket.endpoint/key). Set this to true when using an S3-compatible store that does not support virtual-hosted addressing. The default MinIO setup (started without MINIO_DOMAIN) is one: it ignores the bucket in the host name and takes the first path segment as the bucket instead. What comes back depends on the key: with a prefix configured the remaining segments are still a key, so PutObject fails with a 404 NoSuchBucket; without a prefix there is no key left and MinIO answers with a 400 MalformedXML. Leave false for AWS S3. |  |
 | `aws.region` | string |  | yes | the AWS S3 bucket region | required |
 | `aws.secretAccessKey` | string |  | no | AWS secret access key. Optional, but must be set together with aws.accessKeyId. See aws.accessKeyId for ambient credentials. |  |
+| `cdc.allowMissedUploads` | bool | false | no | UNSAFE, can lose data. A multipart upload older than cdc.maxPendingUploadAge that the source cannot track is refused by default: the source stops with the error code s3.source.upload_past_max_age, because if the upload completes its object is missed. true logs it (code s3.source.stale_upload_ignored) and goes on; the object of such an upload is then silently not delivered. |  |
+| `cdc.allowUnversionedBucket` | bool | false | no | UNSAFE, loses deletes and updates. Change capture on a bucket without versioning reports a delete never and an overwrite as a create, so Open refuses such a bucket (and a bucket whose versioning cannot be read) with the error code s3.source.bucket_unversioned. Enable versioning on the bucket (needs s3:GetBucketVersioning to verify), or set this to true to accept that deletes are not captured and overwrites arrive as creates. |  |
 | `cdc.maxEarlyObjects` | int | 16384 | no | The largest number of new objects delivered before they settle (the early set kept in every position, about 20 bytes per object). A bucket written faster than cdc.maxEarlyObjects / lookbackPeriod gets the excess up to lookbackPeriod later. Memory: positions take up to records in flight x (80 + key length + 20 x this) bytes. 0 delivers everything only once settled. At most 16384. The default delivers a burst of the SDK acceptance suite's maximum batch (10000) at once instead of deferring it for lookbackPeriod. |  |
-| `cdc.maxPendingUploadAge` | duration | 24h | no | Multipart uploads initiated longer ago than this are not tracked (an abandoned upload would otherwise occupy a slot forever); if one still completes, its object can be missed. Add an AbortIncompleteMultipartUpload lifecycle rule with DaysAfterInitiation at most this. Must be at least lookbackPeriod. |  |
+| `cdc.maxPendingUploadAge` | duration | 24h | no | Multipart uploads initiated longer ago than this are not tracked (an abandoned upload would otherwise occupy a slot forever). One that cannot be tracked and reaches this age stops the source with the error code s3.source.upload_past_max_age, because its object would be missed if it completed; abort it, add an AbortIncompleteMultipartUpload lifecycle rule with DaysAfterInitiation at most this, raise this, or set cdc.allowMissedUploads. Must be at least lookbackPeriod. |  |
 | `cdc.maxSettledBytesPerPoll` | int | 67108864 | no | The memory budget, in bytes, for the settled objects one poll delivers (a catch-up after downtime continues on the next poll). |  |
 | `cdc.maxTrackedUploads` | int | 256 | no | The largest number of long-running multipart uploads tracked in a position. When more run at once, the oldest untracked one delays settling until a slot frees up. At most 10000. |  |
-| `cdc.multipartHold` | bool | true | no | Track in-progress multipart uploads, so that an upload running longer than lookbackPeriod is not missed (AWS stamps the completed object with the time the upload started). Needs s3:ListBucketMultipartUploads. false skips it and is lossy for such uploads. |  |
+| `cdc.multipartHold` | bool | true | no | Track in-progress multipart uploads, so that an upload running longer than lookbackPeriod is not missed (AWS stamps the completed object with the time the upload started). Needs s3:ListBucketMultipartUploads. UNSAFE when false, can lose data: such an upload is silently missed. Open refuses false with the error code s3.source.multipart_hold_disabled unless cdc.allowMissedUploads is true too. |  |
 | `lookbackPeriod` | duration | 5m | no | The late-visibility tolerance of change capture. An object is "settled" once it is older than this (by the store's clock); the source assumes that no object becomes visible in listings later than this after its LastModified (replication lag, a slow PUT and clock skew between store nodes must stay below it; multipart uploads are tracked separately). New objects are delivered at once while they fit cdc.maxEarlyObjects, the rest when they settle, so this is also the maximum extra latency on a busy bucket. Positions resume exactly whatever the value. 30s or more is supported; 1s to 29s is deprecated (a warning; rejected in a later release); 0 is accepted but lossy for late-visible objects; above 24h is rejected. |  |
 | `pollingPeriod` | duration | 1s | no | polling period for the CDC mode, formatted as a time.Duration string. |  |
 | `prefix` | string |  | no | the S3 key prefix. |  |
@@ -2677,7 +2917,7 @@ Author: Meroxa, Inc.
 | `sdk.schema.extract.key.enabled` | bool | true | no | Whether to extract and decode the record key with a schema. |  |
 | `sdk.schema.extract.payload.enabled` | bool | true | no | Whether to extract and decode the record payload with a schema. |  |
 
-## 3. Error codes (340)
+## 3. Error codes (353)
 
 | Reason | gRPC status | Description |
 | --- | --- | --- |
@@ -2761,7 +3001,9 @@ Author: Meroxa, Inc.
 | `generate.no_provider_configured` | Unauthenticated | CodeNoProviderConfigured: zero resolvable candidates. Unauthenticated (exit 3, environment) rather than InvalidArgument, because the user's command was fine — their environment is not. |
 | `generate.parse_failed` | Internal | CodeParseFailed: the provider replied, but nothing in the reply could be read as a pipeline config within the retry budget. Internal (exit 1, runtime) rather than InvalidArgument, because the user's request was well-formed — the boundary failed, not their input. |
 | `generate.provider_error` | Unavailable | CodeProviderError covers every way the provider call itself failed: network, timeout, rate limit, or an auth rejection from the provider. Unavailable (exit 3, environment) because the user's command was fine. |
+| `generate.self_loop` | FailedPrecondition | CodeSelfLoop: the generated pipeline's source and destination name the same resource (the same kafka topic on the same servers, the same postgres url and table, the same file path, the same s3 bucket and prefix; spellings are normalised, and a kafka or postgres destination with no topic or table, or a postgres source with tables "*", counts as the source's), so it would read what it writes. FailedPrecondition (exit 2). The candidate is not returned or written. |
 | `generate.semantic_mismatch` | FailedPrecondition | CodeSemanticMismatch: the candidate passed validate but did not do what was asked — wrong connector, swapped direction, a requested filter missing. A schema-valid pipeline that confidently does the wrong thing is the failure mode the semantic checker exists for, so it gets its own code rather than hiding inside validate_failed. |
+| `generate.sensitive_intent_unsupported` | FailedPrecondition | CodeSensitiveIntentUnsupported: generate currently only produces plain connector-to-connector pipelines, because it cannot verify a request to remove, mask, filter or otherwise shape data. Raised before any provider call when the prompt contains a word outside the allowlist (stopwords, built-in connector names, a closed routing and format vocabulary, one plain name per side next to a setting noun) or is not English; also raised after generation, without a retry, when the candidate contains any processor other than the builtin: unwrap, json and avro ones, one with a condition or field setting, a connector setting outside a minimal per-connector list of connection and location settings (every sdk.* key, delivery, record selection, format and template settings refused), or any dead-letter-queue block. FailedPrecondition (exit 2): the request is understood and refused, and the suggestion says how to add the step by hand.  It fails closed by design: a pipeline that still carries the field the user asked to remove would be a data exposure that exits 0, and a word list over natural language cannot find every way of asking. Both checks are allowlists and over-refuse (for example "drop duplicates"); there is no opt-in flag. They are replaced when verification becomes structural (#3589). |
 | `generate.validate_failed` | FailedPrecondition | CodeValidateFailed: a candidate parsed but never passed validate within the retry budget. FailedPrecondition (exit 2, validation): the request was understood, the artifact it produced is not usable as-is, and the findings say exactly why.  The last attempt's validate.Report travels back on Result.Report — it is never discarded, because the findings are the only thing that tells the user (or an agent) what to change. |
 | `internal.error` | Internal | CodeInternal is a coded internal failure. |
 | `internal.unknown` | Internal | CodeUnknown is the fallback when an un-coded error reaches a boundary. |
@@ -2769,6 +3011,7 @@ Author: Meroxa, Inc.
 | `kc.consumer_group_shared` | InvalidArgument | CodeConsumerGroupShared: a connector-level note that a migrated sink's Kafka source reads in the consumer group the Kafka Connect sink commits its offsets to, so the Kafka Connect connector must be stopped before the pipeline starts. Not blocking: two live consumers in one group split the partitions between them, which delays records and duplicates none, and the operator is the only one who can stop it. |
 | `kc.converter_unknown` | InvalidArgument | CodeConverterUnknown: a connector-level note when neither the connector nor the worker file sets key.converter or value.converter, so the wire format is unknown. Blocking. |
 | `kc.converter_unsupported` | InvalidArgument | CodeConverterUnsupported: a converter with no Conduit equivalent in this version. Blocking: the wire format would differ. |
+| `kc.debezium_mode_refused` | InvalidArgument | CodeDebeziumModeRefused: a Debezium Postgres key or value that Debezium-compatible output cannot reproduce exactly (a column exclusion, a handling mode, a converter, skipped.operations, the topic delimiter). Blocking, and --accept-gaps alone does not accept it: the pipeline would run without the setting, so it would publish a column the connector excluded, or write other bytes, operations or topics than the connector did. It is accepted by naming it with --accept-gap-code. |
 | `kc.default_differs` | InvalidArgument | CodeDefaultDiffers: a connector-level note for an absent key whose Kafka Connect default differs from Conduit's behavior. |
 | `kc.delivery_semantics_differ` | InvalidArgument | CodeDeliverySemanticsDiffer: a connector-level note that a Kafka Connect delivery guarantee is not reproduced, for example the S3 sink's deterministic object names, which give exactly-once object keys. |
 | `kc.diff.behavior_changed` | InvalidArgument | CodeBehaviorChanged: a key that changes what the connector does to records changed, or a key with no rule (unknown keys count here). |
@@ -2819,9 +3062,13 @@ Author: Meroxa, Inc.
 | `kc.mirror_requirements` | InvalidArgument | CodeMirrorRequirements: a connector-level note, not blocking, that a Kafka-to-Kafka pipeline was written with the Kafka mirror settings and lists what mirror mode needs that no Kafka Connect key can carry (the destination topic, Conduit's recovery bound, the destination topic's retention and timestamp type). |
 | `kc.offsets_not_migrated` | InvalidArgument | CodeOffsetsNotMigrated: a connector-level note that the connector resumes from offsets Kafka Connect stored, which migrate does not carry over; the note says where the pipeline starts instead. Blocking: records are copied again or skipped. |
 | `kc.output_shape_differs` | InvalidArgument | CodeOutputShapeDiffers: a connector-level note that records, objects or topics differ in shape or layout from the original connector's. |
+| `kc.publication_unverified` | InvalidArgument | CodePublicationUnverified: a connector-level note of a Debezium Postgres connector that migrate cannot tell whether the publication Debezium streams (publication.name, default dbz_publication) restricts columns or rows. Since Postgres 15 a publication can carry a column list or a row filter that pgoutput applies before Conduit sees a row, and Conduit's own publication covers whole tables, so the pipeline would publish columns or rows Debezium never wrote. Blocking, and --accept-gaps alone does not accept it. The cutover preflight, which has the server, clears it when the publication restricts nothing and refuses when it does. |
+| `kc.rest.accept_gap_code_invalid` | InvalidArgument | CodeAcceptGapCodeInvalid is returned with HTTP 400 when the Conduit-Accept-Gap-Codes header holds an unknown code, an empty one, no code at all, or a value longer than 1 KiB. A typo is refused rather than read as accepting nothing. Fix: use codes from the list in the suggestion. |
 | `kc.rest.conflict_retry` | Aborted | CodeConflictRetry is returned with HTTP 409 while another request for the same connector is in progress, or while its pipeline is starting or in recovery backoff. The request changed nothing; retry it. Strimzi and the Terraform client retry 409. |
 | `kc.rest.connector_class_missing` | InvalidArgument | CodeConnectorClassMissing is returned with HTTP 400 when a request has no connector.class. Kafka Connect refuses it the same way. |
 | `kc.rest.delete_discards_offsets` | FailedPrecondition | CodeDeleteDiscardsOffsets is returned with HTTP 409 by DELETE of a connector whose pipeline holds a position, in the default delete mode. Deleting it would delete the position, and a connector created again under the same name would read its source from the start and deliver every row again with no error, where Kafka Connect resumes. Fix: retry with the header X-Conduit-Discard-Offsets: true to discard the position, or start Conduit with api.kafka-connect.delete-mode=soft to keep it. |
+| `kc.rest.gap_acceptance_required` | InvalidArgument | CodeGapAcceptanceRequired is returned with HTTP 400 when a create is blocked only by findings that a caller can accept by naming their codes, and the request did not name them all. Nothing was created. The body's report lists every finding the request did not accept, each with its exact header (accept_header), and the body's accept_header is the header that accepts them all. If any finding cannot be accepted by name the answer is kc.rest.translation_blocked instead, because no header would make the create succeed. Fix: read each finding, then resend with Conduit-Accept-Gap-Codes. It is a 400, not a conflict: the same request gets the same answer, so it is not retryable. |
+| `kc.rest.gap_reacceptance_required` | InvalidArgument | CodeGapReacceptanceRequired is returned with HTTP 400 when a request without the Conduit-Accept-Gap-Codes header would carry over the gaps stored with the connector, and the stored acceptance does not cover what the translation holds now: a finding that shares an accepted code but was never acknowledged (a rule upgrade added it), or a record that holds only codes, written before findings were recorded. Nothing was created or changed. The body's report lists the findings that need acceptance. Fix: read them, then resend with Conduit-Accept-Gap-Codes. It is a 400: the same request gets the same answer. |
 | `kc.rest.hidden_value` | InvalidArgument | CodeHiddenValue is returned with HTTP 400 when a create carries the placeholder [hidden], which GET returns in place of a secret, and no stored value exists for that key to keep. On an update the placeholder means "unchanged" and keeps the stored value. Fix: send the real value, or a config-provider reference. |
 | `kc.rest.insecure_bind` | FailedPrecondition | CodeInsecureBind is raised at startup when the Kafka Connect listener is bound to an address reachable from the network and no API token is configured. Fix: set api.token-file, or bind the listener to 127.0.0.1. |
 | `kc.rest.literal_secret` | InvalidArgument | CodeLiteralSecret is returned with HTTP 400 when a secret key (a password, key or token) has a plain value instead of a config-provider reference. Fix: use a reference such as ${file:/path/to/secrets:password}. |
@@ -2830,7 +3077,7 @@ Author: Meroxa, Inc.
 | `kc.rest.retained_offsets_mismatch` | FailedPrecondition | CodeRetainedOffsetsMismatch is returned with HTTP 409 when a connector is created under the name of a soft-deleted one with a different config. The old pipeline's position belongs to the old config, so nothing starts from it and nothing starts fresh. Fix: send the original config to resume, or send X-Conduit-Discard-Offsets: true to discard the retained position, or DELETE /conduit/connectors/{name}/retained. |
 | `kc.rest.store_unavailable` | Unavailable | CodeStoreUnavailable is returned with HTTP 503 when the Conduit database cannot be read or written. No partial state is left behind: the record write is the last step of a create. |
 | `kc.rest.store_version_unsupported` | FailedPrecondition | CodeStoreVersionUnsupported is returned when a connector's record was written by a newer version than this one reads. The connector is not served instead of being guessed at. |
-| `kc.rest.translation_blocked` | InvalidArgument | CodeTranslationBlocked is returned with HTTP 400 when the connector class is supported but the translation has a blocking finding. No pipeline is created and the body carries the blocking entries, each with its code, config path and suggested fix. There is no accept-gaps path through REST. |
+| `kc.rest.translation_blocked` | InvalidArgument | CodeTranslationBlocked is returned with HTTP 400 when the connector class is supported but the translation has a blocking finding. No pipeline is created and the body carries the blocking entries, each with its code, config path and suggested fix. None of those findings can be accepted by the Conduit-Accept-Gap-Codes header (those are listed in unacceptable_codes, and are acceptable=false in report): there is no blanket accept-gaps path through REST. When every blocking finding can be accepted by name the answer is kc.rest.gap_acceptance_required instead. |
 | `kc.resume_unavailable` | InvalidArgument | CodeResumeUnavailable: a key needs the Debezium offset import (or another cutover mechanism) to resume where the original connector stopped, and that mechanism was not requested or is not available. Blocking: starting fresh would skip or replay records. |
 | `kc.secret_plaintext` | InvalidArgument | CodeSecretPlaintext: a connector-level note that the input holds a secret as a literal value. The value is not copied anywhere, but the input file is itself a leak. |
 | `kc.setting_required` | InvalidArgument | CodeSettingRequired: a connector-level note for a setting the Conduit plugin requires that no Kafka Connect key provides; it is written as an environment variable to fill. Blocking: the pipeline cannot run as is. |
@@ -2858,6 +3105,7 @@ Author: Meroxa, Inc.
 | `migrate.kafka_connect.cutover_marker_unsupported` | FailedPrecondition | CodeCutoverMarkerUnsupported: --emit-cutover-marker cannot end the wait: Debezium's slot uses decoderbufs (no logical messages), or the marker prefix is excluded from what Debezium emits and it has no heartbeat. Refused before anything is created. |
 | `migrate.kafka_connect.cutover_required` | FailedPrecondition | CodeCutoverRequired: --import-offset without --dry-run. A pipeline that imports an offset needs the slot and the identity proof the cutover creates, and `--cutover` is not available in this version, so nothing is written rather than a pipeline whose offset nobody proved. |
 | `migrate.kafka_connect.cutover_timeout` | DeadlineExceeded | CodeCutoverTimeout: Debezium's committed lsn_commit, or its slot, did not pass Conduit's slot's start in time (an idle database commits nothing). Debezium is still running; nothing was stopped. |
+| `migrate.kafka_connect.debezium_publication_restricted` | FailedPrecondition | CodeDebeziumPublicationRestricted: the publication Debezium streams has a column list or a row filter on a table the pipeline captures. Conduit's publication covers whole tables, so the pipeline would publish columns or rows Debezium never wrote. There is no way through: translate the restriction into a processor on the pipeline, or drop it from the publication deliberately, then redo the cutover. |
 | `migrate.kafka_connect.failure_skips_records` | FailedPrecondition | CodeFailureSkipsRecords: Debezium is configured so that it can skip a record and still move its committed offset past it: errors.tolerance other than none, event.processing.failure.handling.mode (or its legacy name event.deserialization.failure.handling.mode) other than fail, producer.override.acks other than all or -1, or no producer.override.acks at all (the worker's producer.acks applies, and Kafka Connect REST does not show it). The wait on Debezium's offset proves delivery only when a record cannot be skipped. Checked at Prepare, at the pass and after the stop. No opt-in. |
 | `migrate.kafka_connect.identity_mismatch` | FailedPrecondition | CodeIdentityMismatch: Debezium's slot is missing or lost while the cutover waits for it to pass Conduit's slot's start, so its offset cannot be proven to belong to this server's stream. |
 | `migrate.kafka_connect.journal_invalid` | FailedPrecondition | CodeJournalInvalid: the journal cannot be read or does not match this cutover (another pipeline, another database, a format this version does not know). It is never repaired by guessing. |
@@ -2939,6 +3187,9 @@ Author: Meroxa, Inc.
 | `processor.avro_encode.schema_incompatible` | FailedPrecondition | CodeSchemaIncompatible is returned by avro.encode with schema.strategy fromRecord when the schema registry refuses the encoding schema under the compatibility rule of schema.fromRecord.subject, for example because the subject holds earlier autoRegister versions. Use a new subject, or change that subject's compatibility setting deliberately. |
 | `processor.avro_encode.schema_mismatch` | InvalidArgument | CodeSchemaMismatch is returned by avro.encode with schema.strategy fromRecord when a value does not fit the schema the record carries exactly: a different type, a number out of range, null in a non-null field, a value finer than the logical type (a decimal with more digits than its scale, a time in a date), or a key added or removed inside a nested record. The value is never coerced, truncated or filled with a default. A top-level field the data no longer has is not an error: it is dropped from the registered schema. Fix the processor that changed the value, or attach a schema that describes it. |
 | `processor.avro_encode.schema_unsupported` | FailedPrecondition | CodeSchemaUnsupported is returned by avro.encode with schema.strategy fromRecord when the record's schema metadata cannot be read (a subject without a version, or a version that is not a positive integer), when the schema it names is not an Avro record, or when the schema cannot be fitted to the record: an added field cannot be added to it, or a removed field defines a named type another field uses. |
+| `processor.batch_contract_violation` | Internal | CodeProcessorBatchContract is returned when a processor broke the result contract of a call: the result had more entries than the call had records, or, for a processor with the batch surface (sdk.BatchProcessor), a different number of entries (#3016). The result is positional (entry i is the outcome of input record i), so a result of the wrong length cannot be mapped onto the input and none of it is used.  A wrong length is a bug in the processor, deterministic for the same input, and the processor's state is unknown. Like [CodeProcessorPanic], the records of the call are nacked with this error, so the configured DLQ policy applies, and the pipeline then stops (Degraded): the code is on the engine-fatal list (pkg/lifecycle/enginefatal) and [Unusable] is true for it. Internal: the processor, not the configuration, is at fault. See docs/operations/processor-batch-contract.md. |
+| `processor.batch_failed` | Unavailable | CodeProcessorBatchFailed is the code on the error records of a call whose batch processor failed as a whole: ProcessBatch returned an error instead of one outcome per record (#3016). The records did not cause the failure, so the engine must not treat it as a verdict on any of them. The arch-v2 processor task does not nack them: it returns the error, which leaves the batch neither acked nor nacked, so the source replays it under the pipeline's error recovery (and its no-progress bound). The classic engine passes one record at a time, so for it the batch is the record, and the error is a nack of that record like any other processor error. Unavailable: a retry may succeed. |
+| `processor.batch_replay_exhausted` | Aborted | CodeProcessorBatchReplayExhausted is the fatal error that ends a pipeline whose batch processor failed as a whole ([CodeProcessorBatchFailed]) on every attempt of a bounded number of replays. It names the processor and the last error. Nothing was acked or dropped: the batch is read again when the pipeline is started. See pkg/lifecycle/recoverytrack.BatchReplayLimit and docs/operations/processor-batch-contract.md. |
 | `processor.egress_blocked` | PermissionDenied | CodeEgressBlocked is raised when a built-in processor (webhook.http, ollama.request, openai.*, cohere.*) is about to connect to an address that the dial-time guard refuses: a private, loopback, link-local, metadata, reserved or embedded-IPv4 address, whether given as an IP literal (in any encoding), reached through a DNS name, or reached through a redirect. The fix is for an operator to allow the specific host:port in processors.egress.builtin-allow and restart; it cannot be changed through the API. |
 | `processor.instance_not_found` | NotFound | CodeProcessorNotFound is raised when a referenced processor instance cannot be located. |
 | `processor.invalid_process_timeout` | InvalidArgument | CodeInvalidProcessTimeout is returned when sdk.process.timeout is not a positive Go duration. |
@@ -2956,11 +3207,13 @@ Author: Meroxa, Inc.
 | `processor.teardown_abandoned` | FailedPrecondition | CodeProcessorTeardownAbandoned is returned when an operation needs a processor whose earlier Teardown was abandoned (see [CodeProcessorTeardownTimeout]) and has not returned: starting, updating or deleting it, or live-reconfiguring its node. Conduit fails closed because a second plugin instance would run beside the stuck one, and a late Teardown would run concurrently with its replacement. The only remedy is to restart the Conduit process. If the stuck Teardown ever returns, the processor is released and the refusal ends. |
 | `processor.teardown_timeout` | DeadlineExceeded | CodeProcessorTeardownTimeout is logged and returned when a processor's Teardown did not return within its bound. The usual cause is a processor that panicked (and was recovered, see [CodeProcessorPanic]) while holding a lock its own Teardown needs, so Teardown can never return. The engine abandons the Teardown call and tears down the rest of the pipeline, so the source still checkpoints (invariant 7). Internal: the processor, not the configuration, is at fault. |
 | `processor.timeout` | DeadlineExceeded | CodeProcessorTimeout is returned when a processor did not finish a Process call within its time limit and the engine gave up on it (#2998). Today only standalone (WASM) processors raise it: their guest runs on a separate goroutine that the host can stop waiting for and, on a runtime built with close-on-context-done, can terminate.  Like [CodeProcessorPanic], the records of the call are nacked with this error, so the configured DLQ policy applies, and the pipeline then stops (Degraded): a guest that did not answer is in an unknown state and was terminated, so the processor is not called again. Deadline exceeded: the limit is a processor setting, not a bug in the engine.  The limit is the host-reserved processor setting sdk.process.timeout, a Go duration greater than zero (default 5m, read by Conduit and not sent to the guest; zero, negative or unparsable fails with processor.invalid_process_timeout). It applies to standalone processors only. To stop a hung guest, Conduit runs guests on a wazero runtime with close-on-context-done, which makes guest code about 3x to 5x slower per Process call (waived by the maintainer in #3487). Remedy for a slow but working guest: raise sdk.process.timeout. See docs/operations/processor-timeout.md. |
+| `provisioning.config_not_enriched` | InvalidArgument | CodeConfigNotEnriched is raised by ImportAPI when it is handed a pipeline config that never went through config.Enrich: the DLQ window size or window nack threshold is unset, so the import cannot tell what to store. Every source of a config (YAML provisioning, the pipeline API, a deploy, the Kafka Connect REST adapter) must enrich and validate before importing; this code is the fail-closed answer when one does not, instead of a nil dereference halfway through an import. |
 | `provisioning.live_apply_unauthorized` | FailedPrecondition | CodeLiveApplyUnauthorized is raised by ApplyPlanLive when it refuses to apply a restart-class (EffectRestart) change to a currently-running pipeline because the caller did not authorize it — see ApplyPlanLive's allowRestartOnRunning parameter and docs/design-documents/20260708-live-server-deploy-apply.md, "Item 6 (reworked conservative): the data-path gate". The authorization is a process-level operator flag (conduit.Config.API.AllowLiveRestartApply), never a value the RPC caller/agent can set directly — see pkg/http/api/pipeline_v1.go's ApplyPipeline handler, the only caller that can set allowRestartOnRunning to true. |
 | `provisioning.multi_pipeline_file` | InvalidArgument | CodeMultiPipelineFile is raised when a file resolves to more than one pipeline document. Wave 2 (per the design doc's Scope boundary) supports exactly one pipeline per file — multi-pipeline-file orchestration is deferred alongside `--remote`. |
 | `provisioning.pipeline_id_duplicate` | InvalidArgument | CodePipelineIDDuplicate is raised when two pipeline documents — in the same file or across files — declare the same pipeline ID.  It is distinct from config.CodeIDDuplicate, which config.Validate raises for a connector/processor ID collision *within* a single pipeline document: that check has the whole document in hand. A pipeline-ID collision spans documents (and files), which config.Validate never sees (it validates one config.Pipeline at a time) — detecting it is the job of whatever collects pipelines across a directory: today that's Service.findDuplicateIDs (a bare sentinel, ErrDuplicatedPipelineID, since it only needs to skip the offending pipelines during provisioning) and the offline `conduit pipelines validate` engine (cmd/conduit/internal/validate, which needs a real code + configPath per finding for its report). |
 | `provisioning.pipeline_origin_unknown` | FailedPrecondition | CodePipelineOriginUnknown is reported (logged at error level with the pipeline id, and set as the pipeline's error) when Init finds a ProvisionTypeConfig pipeline that is not in the pipelines directory and cannot prove who created it. Init keeps the pipeline with its connectors and stored positions and marks it stopped (StatusUserStopped): it is neither deleted nor resumed, since deleting could drop a deployed pipeline's positions and resuming could keep data flowing that someone removed the file to stop. `conduit pipelines apply <file> --yes` records the pipeline as deployed, after which it can be started. See origin.go. |
 | `provisioning.pipeline_running` | FailedPrecondition | CodePipelineRunning is raised by ApplyPlan when it refuses to mutate a pipeline that is currently running (Invariant 7 — see plan.go's isRunningStatus and the design doc's AC-13). The fix is on the caller's side (stop the pipeline first), matching FailedPrecondition's exit-code-2 classification (pkg/conduit/exitcode), not an environment failure. |
+| `provisioning.pipeline_stop_failed` | FailedPrecondition | CodePipelineStopFailed is raised by ImportAPI when the running pipeline could not be stopped for a change, typically because its source had just failed (#3733). Nothing was changed; a pipeline that was running is started again on its old config, or the answer is CodeRefusedPipelineNotRestarted. |
 | `provisioning.plan_stale` | FailedPrecondition | CodePlanStale is raised by ApplyPlan when the caller-presented plan hash does not match the hash of the freshly recomputed Plan — the config file or the live pipeline state changed since the plan was shown and approved. See docs/design-documents/20260708-cli-pipeline-deploy-apply.md §2 ("Token replay / TOCTOU"): this is the safety gate that makes the plan-hash token real rather than theater. |
 | `provisioning.position_reset_refused` | FailedPrecondition | CodePositionResetRefused is raised when a plan or a pipelines.path change would delete a stored source position and the operator did not opt in. ApplyPlan and ApplyPlanLive raise it unless the caller passed WithPositionReset (the CLI's --allow-position-reset, per reviewed plan). Startup provisioning raises it unless the pipeline is listed in the server flag --pipelines.allow-position-reset (config key pipelines.allow-position-reset, environment variable CONDUIT_PIPELINES_ALLOW_POSITION_RESET), and then leaves the pipeline stopped. FailedPrecondition: the fix is on the operator's side, and the plan itself says what is dropped. |
 | `provisioning.refused_pipeline_not_restarted` | Unavailable | CodeRefusedPipelineNotRestarted is raised when an API change was refused after the pipeline had been stopped for it (a position appeared since the preflight), and restarting the pipeline on its old config failed. Nothing was changed and the position is intact, but the pipeline is stopped. |

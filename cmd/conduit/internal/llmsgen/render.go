@@ -234,6 +234,12 @@ func renderLLMSTxt(d generatedData) string {
 		"a standalone (WASM) processor's `Process` call is limited by the processor setting `sdk.process.timeout` (Go duration, default `5m`, read by Conduit and not sent to the processor). " +
 		"On timeout the guest is terminated, the records are nacked with `processor.timeout` and the pipeline degrades; an invalid value is `processor.invalid_process_timeout`. " +
 		"Conduit runs guests with wazero close-on-context-done so a hung guest can be stopped, which makes guest code about 3x to 5x slower per call.\n")
+	b.WriteString("- [Processor batch contract](https://github.com/ConduitIO/conduit/blob/main/docs/operations/processor-batch-contract.md): " +
+		"a processor that implements `ProcessBatch` (processor SDK v0.10.2 or later) must answer a call with exactly one outcome per record, in input order. " +
+		"A result of the wrong length is never used: every record of the call is nacked with `processor.batch_contract_violation`, the processor is not called again and the pipeline degrades " +
+		"(on the closed engine-fatal list under the default dead-letter queue); a result with more entries than records is refused the same way for every processor. " +
+		"An error from `ProcessBatch` is a failure of the whole batch, not of a record: arch-v2 replays the batch (`processor.batch_failed`) instead of nacking it, at most 3 times (also with the retry bound off; `pipelines.error-recovery.max-same-record-retries` of 1 or more replaces the 3), " +
+		"then degrades with `processor.batch_replay_exhausted`; nothing is acked or dropped.\n")
 	b.WriteString("- [Migrated transform chain rejected a record](https://github.com/ConduitIO/conduit/blob/main/docs/operations/smt-record-rejected.md): " +
 		"a pipeline written by `migrate kafka-connect` degrades, instead of recovering, on a record Kafka Connect also fails (`errors.tolerance=none`). " +
 		"The codes are `smt.record_rejected` (the `error` processor's `code` setting; the only accepted value), `flatten.key_collision`, `flatten.not_structured`, " +
@@ -287,7 +293,14 @@ func renderLLMSTxt(d generatedData) string {
 		"(`kc.smt_unsupported`, `kc.smt_class_unverified`, `kc.smt_debezium_output`), or translates while a converter may write a " +
 		"column default where Conduit writes NULL (`kc.smt_converter_default`). `--accept-gaps` alone accepts none of them, because " +
 		"the pipeline would run without the chain (a dropped `ReplaceField` exclude delivers a column Kafka Connect removed). " +
-		"Accept each by code with `--accept-gap-code <code>`; the MCP tool `kc_migrate` exposes neither flag.\n\n")
+		"Accept each by code with `--accept-gap-code <code>`; the MCP tool `kc_migrate` exposes neither flag.\n")
+	b.WriteString("- [Kafka Connect REST: accepting named gaps](https://github.com/ConduitIO/conduit/blob/main/docs/operations/kafka-connect-rest-api.md): " +
+		"`POST /connectors` and `PUT /connectors/{name}/config` refuse a translation with a blocking finding. The request header " +
+		"`Conduit-Accept-Gap-Codes: code1,code2` accepts the named codes the CLI takes with `--accept-gap-code` (REST has no blanket accept), " +
+		"through the same decision in `migrate`. A create blocked only by findings those codes accept answers `400` " +
+		"`kc.rest.gap_acceptance_required` with the exact header in `accept_header` (a 400 is not retryable); a finding no code accepts " +
+		"keeps `400` `kc.rest.translation_blocked` with `unacceptable_codes`; an unknown code is `400` `kc.rest.accept_gap_code_invalid`. " +
+		"An accepted create is logged, recorded in the pipeline description and in `acceptedGaps` of `GET /conduit/connectors/{name}/report`.\n\n")
 
 	// Static, like Deployment: the suite lives in conduit-connector-sdk, not in
 	// this module, so there is nothing here to derive it from.

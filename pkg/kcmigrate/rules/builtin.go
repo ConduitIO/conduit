@@ -17,6 +17,7 @@ package rules
 import (
 	"embed"
 	"io/fs"
+	"slices"
 	"sort"
 	"sync"
 
@@ -66,7 +67,7 @@ type ActionRef struct {
 func (e *Engine) Actions() []ActionRef {
 	var out []ActionRef
 	for _, f := range e.files {
-		for _, r := range f.Keys {
+		for _, r := range append(slices.Clone(f.Keys), f.WithTransforms...) {
 			if r.Emit != nil {
 				out = append(out, ActionRef{File: f.name, Key: r.Key.String(), Action: *r.Emit, Emits: f.Emits})
 			}

@@ -1,0 +1,29 @@
+{
+  "name": "shop-refused",
+  "config": {
+    "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+    "database.hostname": "postgres.internal.example",
+    "database.port": "5432",
+    "database.user": "postgres",
+    "database.password": "PLACEHOLDER_SECRET_DB_PASSWORD",
+    "database.dbname": "shop",
+    "plugin.name": "decoderbufs",
+    "table.include.list": "public.orders",
+    "topic.prefix": "shop",
+    "topic.delimiter": "_",
+    "skipped.operations": "u,t",
+    "provide.transaction.metadata": "true",
+    "time.precision.mode": "connect",
+    "decimal.handling.mode": "string",
+    "column.exclude.list": "public.orders.ssn",
+    "include.unknown.datatypes": "true",
+    "snapshot.mode": "always",
+    "producer.override.acks": "1",
+    "key.converter": "io.confluent.connect.avro.AvroConverter",
+    "key.converter.schema.registry.url": "http://registry.internal.example:8081",
+    "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "value.converter.decimal.format": "NUMERIC",
+    "value.converter.replace.null.with.default": "false",
+    "header.converter": "org.apache.kafka.connect.json.JsonConverter"
+  }
+}

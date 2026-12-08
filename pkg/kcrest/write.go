@@ -22,6 +22,7 @@ import (
 	"net/url"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -204,6 +205,11 @@ func (s *Server) putConfig(w http.ResponseWriter, r *http.Request) {
 // write creates a connector, or updates it when put is set and it exists.
 func (s *Server) write(w http.ResponseWriter, r *http.Request, name string, cfg map[string]string, state string, put bool) {
 	ctx := r.Context()
+	acc, rf := parseAcceptCodes(r)
+	if rf != nil {
+		s.writeRefusal(ctx, w, rf)
+		return
+	}
 	unlock, ok := s.locks.try(name)
 	if !ok {
 		writeCoded(w, http.StatusConflict, codedError(CodeConflictRetry,
@@ -226,7 +232,18 @@ func (s *Server) write(w http.ResponseWriter, r *http.Request, name string, cfg 
 		s.writeRefusal(ctx, w, rf)
 		return
 	}
-	tr, rf := s.translate(ctx, name, cfg, kept)
+	accept := acc.codes
+	var prior *priorAcceptance
+	// guard: kc-accept-codes-carry-over tests=TestPut_AcceptanceBelongsToTheConfig|TestRecreateAfterSoftDelete_KeepsAcceptedCodes
+	if !acc.present && err == nil && reflect.DeepEqual(rec.Config, cfg) {
+		// The same config again, as Strimzi and Terraform send it on every
+		// reconcile: it was accepted with these codes, so it is accepted with
+		// them and the request is a no-op, not a new 409. A changed config
+		// gets no such carry-over: it has to name its own codes.
+		accept = rec.AcceptedGapCodes
+		prior = &priorAcceptance{codes: rec.AcceptedGapCodes, set: rec.AcceptedGaps}
+	}
+	tr, rf := s.translate(ctx, name, cfg, kept, accept, prior)
 	if rf != nil {
 		s.countRefusal(rf, cfg)
 		s.writeRefusal(ctx, w, rf)
@@ -280,7 +297,7 @@ func restoreHidden(cfg, stored map[string]string) (kept map[string]bool, rf *ref
 
 func (s *Server) countRefusal(rf *refusal, cfg map[string]string) {
 	ce, ok := conduiterr.Get(rf.err)
-	if !ok || (ce.Code != CodeTranslationBlocked && ce.Code != CodeLiteralSecret) {
+	if !ok || (ce.Code != CodeTranslationBlocked && ce.Code != CodeGapAcceptanceRequired && ce.Code != CodeGapReacceptanceRequired && ce.Code != CodeLiteralSecret) {
 		return
 	}
 	class := "unknown"
@@ -320,6 +337,8 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request, name string, cfg
 	rec := &Record{
 		Name: name, Config: cfg, PipelineID: tr.pipeline.ID, Type: tr.role, Topics: tr.topics,
 		RequestedState: state, Generation: gen, Report: tr.report, CreatedAt: time.Now().UTC(),
+		AcceptedGapCodes: tr.accepted,
+		AcceptedGaps:     tr.acceptedSet,
 	}
 	// Last step: until the record exists the connector does not, to a
 	// client. A crash before this line leaves a marked pipeline that the
@@ -329,6 +348,7 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request, name string, cfg
 		return
 	}
 	s.logMutation(ctx, "create", rec, "ok")
+	s.logAcceptedGaps(ctx, "create", rec)
 	w.Header().Set("Location", s.location(r, name))
 	s.addWarnings(w, tr)
 	// A create answers with no tasks: Connect has not assigned any yet.
@@ -338,7 +358,7 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request, name string, cfg
 func (s *Server) update(w http.ResponseWriter, r *http.Request, rec *Record, cfg map[string]string, tr *translation) {
 	ctx := r.Context()
 	p, err := s.pipelines.Get(ctx, rec.PipelineID)
-	if reflect.DeepEqual(rec.Config, cfg) {
+	if reflect.DeepEqual(rec.Config, cfg) && slices.Equal(rec.AcceptedGapCodes, tr.accepted) && reflect.DeepEqual(rec.AcceptedGaps, tr.acceptedSet) {
 		if err == nil {
 			if _, gen, _ := parseMarker(p.Config.Description); gen == rec.Generation {
 				// Nothing to do, and nothing is touched: Strimzi PUTs the same
@@ -364,6 +384,7 @@ func (s *Server) update(w http.ResponseWriter, r *http.Request, rec *Record, cfg
 	}
 	next := *rec
 	next.Config, next.Type, next.Topics, next.Report = cfg, tr.role, tr.topics, tr.report
+	next.AcceptedGapCodes, next.AcceptedGaps = tr.accepted, tr.acceptedSet
 	next.Generation = rec.Generation + 1
 	next.DeleteRefusedAt = nil // the connector has been dealt with since
 	tr.pipeline.Description = marker(rec.Name, next.Generation) + tr.pipeline.Description
@@ -376,7 +397,7 @@ func (s *Server) update(w http.ResponseWriter, r *http.Request, rec *Record, cfg
 		return
 	}
 	if rf := s.applyPipeline(ctx, tr, restoreState); rf != nil {
-		if rf.status == http.StatusConflict && isPositionRefusal(rf.err) {
+		if rf.status == http.StatusConflict && (isPositionRefusal(rf.err) || isStopFailed(rf.err)) {
 			// Record-ahead is safe here, so this restore may be best effort.
 			// The engine refuses before it changes anything. Usually that is
 			// before it stops the pipeline; if a position appeared after its
@@ -404,6 +425,7 @@ func (s *Server) update(w http.ResponseWriter, r *http.Request, rec *Record, cfg
 		return
 	}
 	s.logMutation(ctx, "update", &next, "ok")
+	s.logAcceptedGaps(ctx, "update", &next)
 	s.addWarnings(w, tr)
 	writeJSON(w, http.StatusOK, s.createdInfo(&next))
 }
@@ -445,6 +467,12 @@ func pipelineRefusal(err error) *refusal {
 	if isPositionRefusal(err) {
 		return &refusal{status: http.StatusConflict, err: err}
 	}
+	// The running pipeline could not be stopped for the change (#3733): its
+	// source had failed. Nothing was changed and the engine put the pipeline
+	// back, so this is a conflict the client may resend once the cause is fixed.
+	if isStopFailed(err) {
+		return &refusal{status: http.StatusConflict, err: err}
+	}
 	// The change was refused after the pipeline was stopped for it and it
 	// could not be restarted: say so, the caller must start it.
 	if ce, ok := conduiterr.Get(err); ok && ce.Code.Reason() == provisioning.CodeRefusedPipelineNotRestarted.Reason() {
@@ -473,6 +501,20 @@ func (s *Server) logMutation(ctx context.Context, route string, r *Record, outco
 		Int64("generation", r.Generation).Str("outcome", outcome).Msg("kafka connect REST request")
 }
 
+// logAcceptedGaps is the audit line of a create or update that accepted gaps by
+// name: which connector, which codes. It is a warning, not an info line,
+// because the pipeline it describes runs with a behavior the original
+// connector did not have, and an operator reading logs for why should find it.
+// Nothing is logged when no gap was accepted.
+func (s *Server) logAcceptedGaps(ctx context.Context, route string, r *Record) {
+	if len(r.AcceptedGapCodes) == 0 {
+		return
+	}
+	s.logger.Warn(ctx).Str("connector", r.Name).Str("pipeline", r.PipelineID).Str("route", route).
+		Int64("generation", r.Generation).Strs("accepted_gap_codes", r.AcceptedGapCodes).
+		Msg("kafka connect REST: gaps accepted by name through " + AcceptGapCodesHeader)
+}
+
 func (s *Server) getReport(w http.ResponseWriter, req *http.Request) {
 	r, ok := s.lookup(w, req, "Connector %s not found")
 	if !ok {
@@ -485,6 +527,13 @@ func (s *Server) getReport(w http.ResponseWriter, req *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(r.Report)
+}
+
+// isStopFailed reports whether err is the engine's answer that the running
+// pipeline could not be stopped for a change and was left on its old config.
+func isStopFailed(err error) bool {
+	ce, ok := conduiterr.Get(err)
+	return ok && ce.Code.Reason() == provisioning.CodePipelineStopFailed.Reason()
 }
 
 func isPositionRefusal(err error) bool {

@@ -86,7 +86,7 @@ const (
 	ConnectorSDKVersion = "v0.18.2"
 	// ProcessorSDKVersion is the github.com/conduitio/conduit-processor-sdk
 	// version pinned in processor/go.mod.tmpl, checked the same way.
-	ProcessorSDKVersion = "v0.10.1"
+	ProcessorSDKVersion = "v0.10.2"
 )
 
 // Ref returns the pinned upstream git SHA for kind.

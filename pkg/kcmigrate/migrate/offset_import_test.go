@@ -34,7 +34,7 @@ func runWithOffset(t *testing.T, found offsets.Found, accept bool, codes ...stri
 	out := offsets.Plan(found)
 	res, err := Run(context.Background(), e, withValidator(Request{
 		ConduitVersion: "v", RequiredSettings: BuiltinRequired, AcceptGaps: accept, AcceptCodes: codes,
-		Inputs:        []kcmigrate.Input{in("pg.properties", pgBase+"snapshot.mode=never\ntable.include.list=public.orders\n")},
+		Inputs:        []kcmigrate.Input{in("pg.properties", pgBase+"plugin.name=pgoutput\nsnapshot.mode=never\ntable.include.list=public.orders\n")},
 		OffsetImports: map[string]OffsetImport{"pg": {Resume: out.Resume, Notes: out.Notes}},
 	}))
 	if err != nil {
@@ -60,13 +60,16 @@ func TestOffsetImport_ReadableOffsetDescribesTheResume(t *testing.T) {
 	for _, n := range rc.Notes {
 		is.True(n.Rule != "dbzoffset")
 	}
-	// snapshot.mode=never blocked with kc.resume_unavailable ("the offset
-	// import was not requested"); with a readable offset it no longer does.
+	// The Debezium-mode pipeline has no snapshot and does not import the offset:
+	// the class's kc.resume_unavailable note says the offset was read once it is
+	// readable, stays blocking, and says the pipeline starts
+	// at its own slot (#3683).
 	var seen bool
-	for _, e := range rc.Entries {
-		if e.Code == "kc.resume_unavailable" {
+	for _, n := range rc.Notes {
+		if n.Code == "kc.resume_unavailable" {
 			seen = true
-			is.True(!e.Blocking)
+			is.True(n.Blocking) // not closed by an offset nothing imports
+			is.True(strings.Contains(n.Reason, "starts at the consistent point of its own new replication slot"))
 		}
 	}
 	is.True(seen)
@@ -82,11 +85,13 @@ func TestOffsetImport_UnimportableOffsetNeedsNamedAcceptance(t *testing.T) {
 	res, rc := runWithOffset(t, snapshotting, false)
 	is.True(!res.OK)
 	is.True(rc.Resume == nil)
-	for _, e := range rc.Entries {
-		if e.Code == "kc.resume_unavailable" {
-			is.True(e.Blocking) // nothing is resolved when the offset cannot be imported
+	var resume bool
+	for _, n := range rc.Notes {
+		if n.Code == "kc.resume_unavailable" {
+			resume = n.Blocking // nothing is resolved when the offset cannot be imported
 		}
 	}
+	is.True(resume)
 	var note *kcmigrate.Note
 	for i := range rc.Notes {
 		if rc.Notes[i].Rule == "dbzoffset" {
@@ -103,7 +108,10 @@ func TestOffsetImport_UnimportableOffsetNeedsNamedAcceptance(t *testing.T) {
 	res, _ = runWithOffset(t, snapshotting, false, "kc.offsets_not_migrated") // a code without --accept-gaps accepts nothing
 	is.True(!res.OK)
 
-	res, _ = runWithOffset(t, snapshotting, true, "kc.offsets_not_migrated")
+	res, _ = runWithOffset(t, snapshotting, true, "kc.offsets_not_migrated") // the pipeline also starts at its own slot
+	is.True(!res.OK)
+
+	res, _ = runWithOffset(t, snapshotting, true, "kc.offsets_not_migrated", "kc.resume_unavailable", "kc.publication_unverified")
 	is.True(res.OK)
 	var listed bool
 	for _, g := range res.Report.AcceptedGaps {

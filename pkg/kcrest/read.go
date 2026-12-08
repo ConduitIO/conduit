@@ -223,15 +223,17 @@ type pluginInfo struct {
 	Version string `json:"version"`
 }
 
-// getPlugins lists the classes migrate can translate, so that listed means
-// accepted.
+// getPlugins lists the classes migrate has rules for.
 func (s *Server) getPlugins(w http.ResponseWriter, _ *http.Request) {
 	out := []pluginInfo{}
 	for _, class := range s.engine.Classes() {
 		// Classify with no keys yields the class's rule file without touching
 		// a config. A class with no pipeline (the MirrorMaker heartbeat and
-		// checkpoint connectors) is not listed: listing a class means
-		// accepting it.
+		// checkpoint connectors) is not listed: a create of it can never
+		// succeed. Listing a class says migrate has rules for it, not that a
+		// create of it is accepted: that needs a config with no blocking
+		// finding, and no real class has one today
+		// (TestCreate_NoRealClassIsAcceptedToday).
 		f := s.engine.Classify(kcmigrate.Connector{Class: class}).Rules
 		if f == nil || f.NoPipeline() {
 			continue

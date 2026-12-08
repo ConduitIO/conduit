@@ -757,3 +757,85 @@ func anchoredPattern(p string) (*regexp.Regexp, error) {
 func matchAny(res []*regexp.Regexp, s string) bool {
 	return slices.ContainsFunc(res, func(re *regexp.Regexp) bool { return re.MatchString(s) })
 }
+
+// pubRestriction is what a publication restricts on one table: the columns
+// left out of its column list, and its row filter.
+type pubRestriction struct {
+	Table     Table
+	Missing   []string
+	RowFilter string
+}
+
+// minPublicationFilterVersion is Postgres 15, the first with column lists and
+// row filters on a publication.
+const minPublicationFilterVersion = 150000
+
+// CheckDebeziumPublicationUnrestricted refuses when the publication Debezium
+// streams has a column list or a row filter on a table in computed. Conduit's
+// publication covers whole tables, so the pipeline would publish columns or
+// rows Debezium never wrote (invariant 6). It is read from pg_publication_tables
+// (attnames, the published columns, and rowfilter; Postgres 15 and later) and
+// pg_attribute. Before Postgres 15 neither exists and the check passes; a
+// publication that does not exist is CheckCapturedTables' refusal, and here it
+// restricts nothing. There is no way through: the error says to translate the
+// restriction into a processor or to drop it from the publication on purpose.
+func CheckDebeziumPublicationUnrestricted(ctx context.Context, q Querier, versionNum int, publication string, computed []Table) error {
+	if versionNum < minPublicationFilterVersion {
+		return nil
+	}
+	publication = debeziumPublicationName(publication)
+	rows, err := q.Query(ctx, `SELECT t.schemaname, t.tablename, COALESCE(t.rowfilter, ''),
+		COALESCE((SELECT array_agg(a.attname::text ORDER BY a.attnum) FROM pg_attribute a
+			WHERE a.attrelid = (SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+				WHERE n.nspname = t.schemaname AND c.relname = t.tablename)
+			AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = ''
+			AND NOT (a.attname = ANY (t.attnames))), '{}')
+		FROM pg_publication_tables t WHERE t.pubname = $1`, publication)
+	if err != nil {
+		return pgErr("cannot read Debezium's publication", err)
+	}
+	defer rows.Close()
+	var have []pubRestriction
+	for rows.Next() {
+		var r pubRestriction
+		if err := rows.Scan(&r.Table.Schema, &r.Table.Name, &r.RowFilter, &r.Missing); err != nil {
+			return pgErr("cannot read Debezium's publication", err)
+		}
+		have = append(have, r)
+	}
+	if err := rows.Err(); err != nil {
+		return pgErr("cannot read Debezium's publication", err)
+	}
+	return decidePublicationRestrictions(publication, have, computed)
+}
+
+// decidePublicationRestrictions is CheckDebeziumPublicationUnrestricted's
+// decision, apart from the catalog reads so a unit test can drive it.
+func decidePublicationRestrictions(publication string, have []pubRestriction, computed []Table) error {
+	var found []string
+	for _, r := range have {
+		if !slices.Contains(computed, r.Table) {
+			continue // not captured by the pipeline, so not published by it
+		}
+		var what []string
+		if len(r.Missing) > 0 {
+			what = append(what, "a column list that leaves out "+strings.Join(r.Missing, ", "))
+		}
+		if r.RowFilter != "" {
+			what = append(what, "a row filter "+r.RowFilter)
+		}
+		if len(what) > 0 {
+			found = append(found, fmt.Sprintf("%s has %s", r.Table, strings.Join(what, " and ")))
+		}
+	}
+	// Invariant 6: the pipeline publishes whole tables; a restricted Debezium
+	// publication means it would write columns or rows Debezium never wrote.
+	// guard: cutover-debezium-publication-unrestricted tests=^TestDecidePublicationRestrictions$
+	if len(found) > 0 {
+		ce := conduiterr.New(kcmigrate.CodeDebeziumPublicationRestricted, fmt.Sprintf("Debezium's publication %q restricts what it streams: %s", publication, strings.Join(found, "; ")))
+		ce.Suggestion = "Conduit's publication covers whole tables, so the pipeline would publish what Debezium never wrote. Nothing was changed, and this is not accepted: " +
+			"translate the restriction into a processor on the pipeline (a field.exclude for the columns, a filter for the rows), or drop it from the publication on purpose, then redo the cutover."
+		return ce
+	}
+	return nil
+}

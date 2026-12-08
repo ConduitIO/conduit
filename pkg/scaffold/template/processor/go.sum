@@ -6,8 +6,8 @@ github.com/bufbuild/protocompile v0.14.2-0.20260127163740-a85d2ef77713 h1:owghT7
 github.com/bufbuild/protocompile v0.14.2-0.20260127163740-a85d2ef77713/go.mod h1:cxhE8h+14t0Yxq2H9MV/UggzQ1L0gh0t2tJobITWsBE=
 github.com/conduitio/conduit-commons v0.14.0 h1:9k4ltjCtBNMVhuJiHpSrbNrfGfVKaqzi1RcAQ2S96Tk=
 github.com/conduitio/conduit-commons v0.14.0/go.mod h1:jF8iC+LHDVECm/OcymFsuY5cFC3oMNLnpey2sCQ3AI0=
-github.com/conduitio/conduit-processor-sdk v0.10.1 h1:/GOJARtbZOObvTqk0pCf8VD2/dDHg4UFXQ5NZrLOfpo=
-github.com/conduitio/conduit-processor-sdk v0.10.1/go.mod h1:z5ZcaPfN1rPl3M7X1ZdT3OfkWRq/By6DN8Z6mPBIuOE=
+github.com/conduitio/conduit-processor-sdk v0.10.2 h1:dwPxGpbHdw0lRVWAEhtVesvu5mA8KktiKfKWDEZxgrw=
+github.com/conduitio/conduit-processor-sdk v0.10.2/go.mod h1:z5ZcaPfN1rPl3M7X1ZdT3OfkWRq/By6DN8Z6mPBIuOE=
 github.com/go-viper/mapstructure/v2 v2.5.0 h1:vM5IJoUAy3d7zRSVtIwQgBj7BiWtMPfmPEgAXnvj1Ro=
 github.com/go-viper/mapstructure/v2 v2.5.0/go.mod h1:oJDH3BJKyqBA2TXFhDsKDGDTlndYOZ6rGS0BRZIxGhM=
 github.com/goccy/go-json v0.11.2 h1:jdZv93Tt4ioR8yW1CoNsvSxrcZlCXAUU1aZXN7gpXUA=

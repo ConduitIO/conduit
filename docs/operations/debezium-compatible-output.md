@@ -134,22 +134,92 @@ subject configuration; the registry's compatibility rules apply as for Debezium.
 | Piece | State |
 | --- | --- |
 | `debezium.encode`: JSON and Avro, tombstones, primary-key changes, context headers, `op: m` events | built, byte-checked against real Debezium |
-| Postgres source CDC records, composite keys, schema-qualified topics | built (`conduit-connector-postgres#499`), released in connector v0.25.0 (the built-in is v0.25.1) |
+| Postgres source CDC records, composite keys, schema-qualified topics | built (`conduit-connector-postgres#499`), released in connector v0.25.0 (the built-in is v0.25.2) |
 | Kafka destination message plans | built (`conduit-connector-kafka#361`), released in connector v0.20.0, the built-in version |
 | Start-time placement checks | built |
 | Snapshot (`op: r`) in Debezium mode (planned 6c) | **not built**: use `snapshotMode: never` or resume from an imported Debezium offset |
 | Logical decoding messages from the source (planned 6b) | **not built; the source fails closed**: it fails with `debezium.logical_message_unsupported` on the first message and the pipeline retries in `Recovering`, unless `debezium.skipLogicalMessages` is on, which skips and loses them (below) |
-| Truncate records, `tx_seq_m` position field | **not built**: the source does not emit `op: t`; the encoder refuses `op: t` with `debezium.operation_unsupported` |
+| Truncate records, `tx_seq_m` position field | **not built; the source fails closed**: from connector v0.25.2 a `TRUNCATE` stops the source with `postgres.source.truncate_refused` unless `logrepl.allowTruncateSkip` is on, which skips it (Debezium's default, `skipped.operations=t`) and loses the truncated rows at the destination; the encoder refuses `op: t` with `debezium.operation_unsupported` |
 | `<prefix>.transaction` topic | not produced (decided: the per-event `transaction` field is filled with `debezium.provide.transaction.metadata`) |
-| `conduit migrate kafka-connect` rows for Debezium output shape (planned 9) | **not built**: the migrate rules do not rewrite for the Debezium output shape; every migration still carries the blocking `kc.output_shape_differs` note |
+| `conduit migrate kafka-connect` for a Debezium Postgres connector (planned 9) | **built for the connector alone** (#3682, #3683): the pipeline is written in Debezium mode, with what it cannot reproduce refused by code (see [Migrating a Debezium Postgres connector](#migrating-a-debezium-postgres-connector)). A connector with `transforms` keeps the OpenCDC pipeline and the blocking `kc.output_shape_differs` note. It does not import Debezium's offset |
 
-Both connectors are pinned in Conduit's `go.mod` (Kafka v0.20.0, Postgres v0.25.1), so the start checks accept the
+Both connectors are pinned in Conduit's `go.mod` (Kafka v0.20.0, Postgres v0.25.2), so the start checks accept the
 Postgres, `debezium.encode`, Kafka path. The end-to-end diff ran on `main` at `5676af27` (Postgres connector
 v0.25.0, Kafka connector v0.20.0) and all 14 jobs passed: Debezium 2.7.4 and 3.7.0 across `json`, `json-noschema`,
 `json-txmeta`, `json-numeric`, `avro`, `messages-skipped` and `messages-refused`
 ([run 47707890768](https://github.com/ConduitIO/conduit/actions/runs/47707890768)). It used v0.25.0, not v0.25.1;
 v0.25.1 changes only text (comments and error advice).
 A Kafka destination that does not declare plans is still refused with `debezium.encode_destination_unsupported`.
+
+## Migrating a Debezium Postgres connector
+
+`conduit migrate kafka-connect` writes a connector of class `io.debezium.connector.postgresql.PostgresConnector` as a
+pipeline in Debezium mode: the Postgres source with `debezium.enabled`, `debezium.topic.prefix` (from `topic.prefix`),
+`snapshotMode: never`, `cdcMode: logrepl` and `sdk.schema.extract.*` off, and the `debezium.encode` processor on the
+Kafka destination with `key.converter`, `value.converter`, `key.json.schemas.enable`, `value.json.schemas.enable`,
+`json.decimal.format` and `tombstones.on.delete` from the converter and Debezium keys. The destination gets `acks: all`
+and the pipeline the halting dead-letter queue (`window-size: 1`, `window-nack-threshold: 0`) whatever the config says,
+because the start checks refuse anything else. The report says which key became which setting (`target.configPath`).
+
+**Slot and publication.** The source always gets `logrepl.slotName` and `logrepl.publicationName` of
+`conduit_<connector name>_<8 hex digits of its hash>` (at most 63 bytes, a valid Postgres identifier), never
+Debezium's names and never the connector's defaults. Two migrated connectors on one database therefore never share
+either, whatever they are called. Debezium keeps its own slot, which the overlap handoff needs.
+
+**Fill the variables, and allow them.** Conduit expands a `${VAR}` in a pipeline file only for the names on its allow
+list, so start it with `--env.allow` naming every variable of `secrets.env.template` (the template's header lists them
+as one line). A pipeline that names another variable does not start.
+
+**What the config cannot say, you fill in.** Debezium's version is not in a connector config, and the output differs
+by version, so the pipeline sets `debezium.compat` on the source and the encoder to `${KC_<NAME>_DEBEZIUM_COMPAT}`
+(`2.6` for Debezium 2.6 up to 3.4, `3.5` for 3.5 and later) and, when the config does not set
+`extended.headers.enabled`, the encoder's `debezium.extended.headers.enabled` to
+`${KC_<NAME>_DEBEZIUM_EXTENDED_HEADERS}` (`true` from Debezium 3.3, `false` before). A `key.converter` or
+`value.converter` the connector does not set (the worker's, or Kafka Connect's default) is
+`${KC_<NAME>_KEY_CONVERTER}` or `${KC_<NAME>_VALUE_CONVERTER}` (`json` or `avro`), because the encoder's own default
+is Avro. Each is a blocking `kc.setting_required` note and a line of `secrets.env.template`. migrate does not guess.
+
+**Where the pipeline starts is the one decision migrate does not make.** Debezium mode has no snapshot, and migrate does
+not write a pipeline that imports Debezium's offset, so the pipeline starts at the consistent point of its own new
+replication slot. The class's blocking `kc.resume_unavailable` note says so: stop Debezium before the pipeline has
+started and the changes between its last event and that point are in neither topic. Use the overlap handoff
+(`docs/design-documents/20261204-debezium-postgres-cutover-overlap-handoff.md`): start the pipeline while Debezium
+runs, wait until Debezium's committed offset has passed the slot's consistent point, then stop Debezium. Changes in
+the overlap reach the topics twice. `--accept-gaps` alone does not accept this note: it takes
+`--accept-gap-code kc.resume_unavailable`, which writes the pipeline running and does not make the handoff.
+
+**What is refused, each with its code and a fix.** Nothing is written as an approximation, and plain
+`--accept-gaps` does not accept a refusal: the pipeline would run without the setting, so it would publish a column
+the connector excluded or masked, or write other bytes, operations or topics. Each refusal carries
+`kc.debezium_mode_refused` (the absent `plugin.name` note carries `kc.default_differs`), and
+`--accept-gap-code kc.debezium_mode_refused` accepts them, next to `--accept-gap-code kc.resume_unavailable` for where
+the pipeline starts. A refused converter is written as a variable on the encoder, so
+accepting it still does not leave the encoder on its Avro default.
+
+| Key | Refused when | Code |
+| --- | --- | --- |
+| `plugin.name` | `decoderbufs` or absent (the default). The output is verified against Debezium reading `pgoutput` | `kc.debezium_mode_refused` |
+| `key.converter`, `value.converter` | not `JsonConverter`. The Confluent `AvroConverter` needs registry settings in Conduit's engine configuration, which migrate does not write | `kc.debezium_mode_refused` |
+| `*.converter.replace.null.with.default` | `false`: the encoder always writes a column's default in place of NULL, as the converter does by default | `kc.debezium_mode_refused` |
+| `*.converter.decimal.format` | the key and the value differ (an unset side is `BASE64`): the encoder has one `json.decimal.format` | `kc.debezium_mode_refused` |
+| other `*.converter.*`, `header.converter` | any setting the encoder has no counterpart for; a header converter other than `SimpleHeaderConverter` | `kc.debezium_mode_refused` |
+| `time.precision.mode`, `decimal.handling.mode`, `binary.handling.mode`, `interval.handling.mode`, `hstore.handling.mode` | not Debezium's default | `kc.debezium_mode_refused` |
+| `skipped.operations`, `topic.delimiter`, `topic.naming.strategy`, schema and field name adjustment | not the default | `kc.debezium_mode_refused` |
+| `provide.transaction.metadata` | `true`: the `<prefix>.transaction` topic is not produced | `kc.debezium_mode_refused` |
+| `column.include.list`, `column.exclude.list`, `message.key.columns`, `message.prefix.*`, `include.unknown.datatypes` | set: the source has no such setting | `kc.debezium_mode_refused` |
+| `snapshot.mode` | anything but `initial`, `never` and `no_data` | `kc.debezium_mode_refused` |
+| `table.exclude.list`, `schema.include.list`, `schema.exclude.list`, their legacy `*.whitelist` and `*.blacklist` names, a `table.include.list` that is a pattern or spans schemas, an absent `table.include.list` | set: the source reads one literal table list and has no exclusion | `kc.debezium_mode_refused` (`kc.default_differs` for the absent list) |
+| `heartbeat.*`, `topic.heartbeat.*`, `notification.*` (Debezium writes heartbeats and sink notifications to topics), `schema.refresh.mode`, a key migrate has no rule for (`post.processors`, a setting a later Debezium adds) | set | `kc.debezium_mode_refused` |
+| `signal.*`, `incremental.snapshot.*`, `slot.stream.params`, `publish.via.partition.root`, `event.processing.failure.handling.mode`, `replica.identity.autoset.values` | set (the failure mode other than `fail`) | `kc.debezium_mode_refused` |
+| every connector | the publication Debezium streams may carry a column list or a row filter (Postgres 15 and later), which migrate cannot read | `kc.publication_unverified` (blocking note); the cutover preflight reads the server, clears it, or refuses with `migrate.kafka_connect.debezium_publication_restricted` |
+| `publication.autocreate.mode` | any value: Debezium uses the publication it finds, which can carry a column list or a row filter; the pipeline's own publication covers whole tables | `kc.debezium_mode_refused` |
+| `producer.override.acks` | not `all` | `kc.delivery_semantics_differ` |
+| converters set in the **worker** file | any but `ByteArrayConverter`: a worker converter is inherited by every connector, so it blocks them all | `kc.key_unsupported` |
+
+A connector that sets `transforms` is not written in Debezium mode. Its transforms translate to processors on OpenCDC
+records, which `debezium.encode` cannot read (it writes the final bytes from the source's descriptor), so its pipeline
+stays the OpenCDC one, and the blocking `kc.output_shape_differs` note says why. Remove the transforms to get the
+Debezium-mode pipeline.
 
 ## Logical decoding messages fail closed
 

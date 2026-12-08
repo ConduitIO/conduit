@@ -226,4 +226,16 @@
 // the other destination or the DLQ (invariants 1 and 3). Before the fix the
 // sibling's nack acked the source past the buffer and the restart resumed after
 // it: positions 101-120 were lost on 5 of 5 runs.
+//
+// Batch processor (batch_processor_sigkill_test.go, batch_processor_child.go,
+// #3016): the arch-v2 lifecycle scenario of recovery_child.go with one processor
+// that has the batch surface (sdk.BatchProcessor) between a source that sends 8
+// records per response and the destination. The processor holds each
+// ProcessBatch call for 150ms and the child is SIGKILLed with the third batch
+// inside it, then restarted on the same state. Nothing the upstream ledger
+// committed at the kill may be missing from the destination (invariant 1), every
+// position 1..total must reach the destination at least once after the restart
+// (invariant 3), each run's destination writes must be in strictly increasing
+// position order (invariant 4), and the engine must have called ProcessBatch,
+// never the Process fallback.
 package chaos

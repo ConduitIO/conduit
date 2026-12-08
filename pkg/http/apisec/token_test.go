@@ -116,33 +116,62 @@ func TestTokensEqual(t *testing.T) {
 // TestTokensEqual_TimingDoesNotDependOnMatchLength is a coarse guard against
 // replacing the comparison with an early-exit one (== or bytes.Equal). It
 // compares the time to reject a token that differs in its first byte with one
-// that differs in its last. An early-exit comparison of 64 bytes is not
-// reliably separable from noise at this size, so this is a tripwire, not a
-// proof; the guarantee is by construction (fixed-size digests compared with
-// crypto/subtle).
+// that differs in its last. The guarantee is by construction (fixed-size
+// digests compared with crypto/subtle); this is a tripwire, not a proof.
+//
+// The check is one-sided on purpose. An early-exit comparison makes the early
+// mismatch faster, never slower, so only "early is much faster than late"
+// indicates a leak. "Early is slower" (seen once on a shared CI runner under
+// -race, ratio 2.12, #3735) is scheduler noise: the digest work is the same
+// for both inputs. A real leak is systematic, so it fails every attempt; noise
+// has to hit every attempt to fail the test. Rounds are interleaved and the
+// fastest of each candidate is kept, so warm-up and GC land on both.
 func TestTokensEqual_TimingDoesNotDependOnMatchLength(t *testing.T) {
 	if testing.Short() {
 		t.Skip("timing test")
 	}
+	const (
+		attempts = 3
+		minRatio = 0.5 // early/late below this means early mismatches are rejected faster
+	)
+	var ratios []float64
+	for attempt := 0; attempt < attempts; attempt++ {
+		ratio := earlyLateTimingRatio()
+		if ratio >= minRatio {
+			return
+		}
+		ratios = append(ratios, ratio)
+	}
+	t.Fatalf("rejecting an early mismatch was at least 2x faster than a late one in all %d attempts (early/late ratios %.2f): comparison time depends on where the mismatch is", attempts, ratios)
+}
+
+// timingSink keeps the compiler from discarding the compared results.
+var timingSink int
+
+// earlyLateTimingRatio returns the best-of-N time to reject a first-byte
+// mismatch divided by the best-of-N time to reject a last-byte mismatch.
+func earlyLateTimingRatio() float64 {
 	secret := strings.Repeat("a", 1024)
 	early := "b" + secret[1:]
 	late := secret[:len(secret)-1] + "b"
 
-	// Interleave the two candidates and keep the fastest round of each. Timing
-	// one candidate's rounds before the other's let warm-up, GC and CI noise
-	// land on whichever went first, and on CI the first was reliably 2-3x
-	// slower even though the comparison is constant time.
 	timeRound := func(candidate string) time.Duration {
 		start := time.Now()
+		n := 0
 		for i := 0; i < 500; i++ {
-			tokensEqual(secret, candidate)
+			if tokensEqual(secret, candidate) {
+				n++
+			}
 		}
+		// Consume the result so a pure early-exit implementation cannot be
+		// optimised away, which would make both candidates look equally fast.
+		timingSink = n
 		return time.Since(start)
 	}
 	timeRound(early) // warm up
 	timeRound(late)
 	e, l := time.Duration(1<<63-1), time.Duration(1<<63-1)
-	for round := 0; round < 21; round++ {
+	for round := 0; round < 41; round++ {
 		first, second := early, late
 		if round%2 == 1 {
 			first, second = late, early
@@ -153,10 +182,7 @@ func TestTokensEqual_TimingDoesNotDependOnMatchLength(t *testing.T) {
 		}
 		e, l = min(e, d1), min(l, d2)
 	}
-	ratio := float64(e) / float64(l)
-	if ratio < 0.5 || ratio > 2 {
-		t.Fatalf("rejecting an early mismatch took %v, a late mismatch %v (ratio %.2f): comparison time depends on where the mismatch is", e, l, ratio)
-	}
+	return float64(e) / float64(l)
 }
 
 func okHandler() (http.Handler, *int) {

@@ -1,0 +1,38 @@
+schemaVersion: 1
+id: dbz-pg-debezium-mode
+family: debezium-postgres
+description: >-
+  A Debezium Postgres connector with pgoutput, a literal table list and JsonConverter
+  with schemas.enable=true on both sides, the shape of the move-from-Kafka-Connect
+  walkthrough (#3682, #3683). The pipeline is written in Debezium-compatible output mode:
+  debezium.* settings on the source, the debezium.encode processor on the Kafka
+  destination with the converter settings, snapshotMode never, acks all and the halting
+  dead-letter queue. The Debezium version is not in the config, so debezium.compat and
+  the extended-headers default are variables with blocking kc.setting_required notes, and
+  kc.resume_unavailable says where the pipeline starts.
+provenance:
+  source: synthetic
+  ref: written for the Debezium-mode rules (#3683); the connector config of the migration walkthrough (conduit-site#399)
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {debezium: "3.7.0.Final", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  notes: [kc.resume_unavailable, kc.setting_required]
+  entries:
+    - {key: topic.prefix, status: translated}
+    - {key: key.converter, status: translated}
+    - {key: value.converter, status: translated}
+    - {key: key.converter.schemas.enable, status: translated}
+    - {key: value.converter.schemas.enable, status: translated}
+    - {key: plugin.name, status: translated}
+    - {key: producer.override.acks, status: translated}
+    - {key: errors.tolerance, status: translated}
+covers:
+  - class: io.debezium.connector.postgresql.PostgresConnector
+    keys: [topic.prefix, key.converter, value.converter, key.converter.schemas.enable, value.converter.schemas.enable, plugin.name]
+emits:
+  - {plugin: builtin:postgres, role: source}
+  - {plugin: builtin:kafka, role: destination}
+run: {tier: offline}

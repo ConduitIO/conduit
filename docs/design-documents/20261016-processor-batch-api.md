@@ -1,6 +1,18 @@
 # Processor batch API and the `stateless` declaration
 
-> Drift status (2026-12-03): drift found — see "Drift check (2026-12-03)" at the end.
+> Drift status (2026-12): items 1, 2, 3 and 5 of the drift check at the end are
+> resolved by this revision and its implementation (#3184). Item 4, the
+> concurrency half of `stateless`, is not resolved and is not part of this
+> change: it needs its own design before any engine work (see "`stateless`").
+> The engine does not read the declaration in this change either: reading it
+> (`RunnableProcessor.Stateless()`, the host side of `Specify.Response.stateless`)
+> arrives with the concurrency design.
+
+Revised 2026-12 for the wiring PR (#3184). The original text (#3178) was written
+against the v0.21 plan; this revision states what the engine on `main` does and
+what the wiring changes. Design docs are not immutable (ADRs are), and this one
+is revised in place so the decision and its implementation cannot drift apart.
+The drift check and effort estimate of 2026-12-03 are kept below, unedited.
 
 ## Summary
 
@@ -8,92 +20,316 @@ Add an opt-in batch surface to the processor contract and a `stateless`
 declaration. A processor that implements the batch surface processes many
 records in one call and reports one outcome per input record, in input order. A
 processor that declares `stateless` tells the engine it keeps no state between
-calls, which lets the single engine run its stage concurrently. Existing
-single-record processors — built-in, standalone, and WASM — run unchanged.
+calls, which is the precondition for running its stage concurrently later.
+Existing single-record processors, built-in, standalone and WASM, run unchanged.
+
+The SDK half shipped in `conduit-processor-sdk` v0.10.1 (`sdk.BatchProcessor`,
+`sdk.ErrNotBatchProcessor`, `Specification.Stateless`). The engine requires
+`conduit-processor-sdk` v0.10.2 or later, which makes the schema-decode
+middleware answer an undecodable record with an error in its own slot of
+`ProcessBatch` instead of failing the batch. This document covers the
+engine half: dispatch, the result contract the engine enforces, what happens to
+a batch that breaks it, and what `stateless` means for this change (nothing).
+
+Tier 1: it changes how a processor's results map to acks and nacks.
 
 ## Context
 
-The single engine (#3015) can run independent pipeline stages concurrently, but
-only when it knows a stage does not carry state, and it can batch only when the
-processor has a batch entry point. Today the processor contract is one record
-at a time (`Process(ctx, record)`), so the engine cannot batch across records
-and cannot safely parallelise a stage.
+State of the engine on `main` (checked 2026-12):
 
-Ordering invariants constrain the design: results must stay in input order
-(invariant 4), and an error on one record must not hide or reorder the outcomes
-of the others (invariant 3).
+- Both engines call a processor through one function,
+  `processor.RunnableProcessor.Process` (`pkg/processor/runnable_processor.go`).
+  It deep-copies the input (#3190), evaluates the optional condition, invokes the
+  plugin and returns one `sdk.ProcessedRecord` per input record.
+- Classic engine (`pkg/lifecycle/stream.ProcessorNode`) is the default in v0.23;
+  arch-v2 becomes the default in v0.24 (`conduit.classic_engine_deprecated`). The
+  classic node always passes a slice of exactly one record. Arch-v2
+  (`pkg/lifecycle-poc/funnel.ProcessorTask`) passes the active records of a
+  batch, which is where batching a processor call pays off.
+- `sdk.Processor.Process` has been batch-shaped since SDK v0.x
+  (`Process(ctx, []Record) []ProcessedRecord`), so "per-record fallback" in the
+  v0.21 text is stale: the fallback is the existing `Process` call on the same
+  slice. What the batch surface adds is a stricter result contract and an error
+  return (below), not a first batch call.
+- A processor reports an outcome by index, with one of `SingleRecord` (continues),
+  `FilterRecord` (an explicit drop, acked upstream without delivery),
+  `ErrorRecord` (nacked, the DLQ policy decides) or `MultiRecord` (fan-out,
+  arch-v2 only; classic stops with `pipeline.fanout_requires_arch_v2`).
+- Result length was not enforced. Classic treats a length mismatch as a fatal
+  error. Arch-v2 treats a short result as "retry the records past it"
+  (`ProcessorTask.Do`, relied on by the SDK schema-decode middleware and by the
+  WASM host, which returns one `ErrorRecord` when a whole guest call fails). A
+  result longer than the input is not handled at all: verified on `main` with a
+  processor that returns two extra entries, `ProcessorTask.Do` panics with
+  `index out of range` after `markBatchRecords` runs past the batch, outside the
+  panic recovery, so the process ends. Real processors reach `Do` only through
+  `RunnableProcessor`, whose unconditional path had no length check either (the
+  conditional path did, and answered with one error record for N inputs).
+- A standalone (WASM) guest already runs `sdk.ProcessBatchOrProcess` inside the
+  guest (`sdk.Run`), so a guest built on SDK v0.10.1 that implements
+  `ProcessBatch` is batched with no host change: the host sends the whole batch
+  through the existing `Process` command. The host's `wasmProcessor` does not
+  implement `sdk.BatchProcessor`.
+- Built-in processors are wrapped, outermost first, by the engine's
+  `processorWithID` and the SDK's schema decode and encode middleware. Those
+  wrappers implement `ProcessBatch` themselves and answer
+  `sdk.ErrNotBatchProcessor` when the wrapped processor has no batch surface.
+- Nothing in `pkg/` implements `sdk.BatchProcessor` today.
+
+## Constraints
+
+- Invariant 1: a record is never acked upstream before it is durably handled
+  downstream. A processor outcome never acks; it only decides which records
+  continue.
+- Invariant 3: at-least-once is the floor. A batch outcome that cannot be mapped
+  one to one onto the input records must not drop, duplicate or half-apply any
+  record, including on the error, panic and shutdown paths.
+- Invariant 4: ordering is per source partition. Batching must not reorder records
+  of one partition, inside the batch or across batches.
+- Existing processors must keep their exact behavior (N+1 compatibility).
+- No change to the connector protocol and no new WASM ABI function.
+- No engine feature that exists only for a processor that does not exist yet
+  (no speculative generality).
 
 ## Alternatives
 
 ### A. Opt-in batch method (chosen)
 
-Add a batch method the processor _may_ implement:
-
 ```go
 ProcessBatch(ctx, []Record) ([]ProcessedRecord, error)
 ```
 
-The result slice is the same length as the input and maps 1:1 by index. An
-`ErrorRecord` at index `i` reports the failure of input record `i`; the other
-indexes are unaffected.
-
-The engine calls `ProcessBatch` when the processor implements it, otherwise it
-falls back to calling `Process` per record — so every existing processor is
-unchanged.
+The result has the same length as the input and maps one to one by index. An
+`ErrorRecord` at index `i` is the failure of input record `i`; other indexes are
+unaffected. A non-nil error is a failure of the whole batch.
 
 ### B. Engine-side batch wrapper
 
-The engine already has a batch of records; wrap them and call the single-record
-`Process` in a loop.
+Wrap the batch the engine holds and call the single-record method in a loop.
+Rejected: it gives the processor no way to amortise work (one schema fetch or one
+HTTP call per batch) and no concurrency signal. It is the status quo with a new
+name.
 
-Rejected: it gives no batching benefit to the processor (a processor that wants
-to amortise setup, e.g. one schema fetch per batch, still cannot), and it gives
-no concurrency signal. It is the status quo dressed up as an API.
+### C. Return a parallel `[]error` next to the records
+
+`ProcessBatch(ctx, in) (out []Record, errs []error)`. Rejected: it cannot
+express a filter or a fan-out without a second convention, and two slices can
+disagree with each other as well as with the input. `ProcessedRecord` already
+carries the three outcomes in one slice, so one length check is enough.
+
+### D. On a whole-batch error, retry the batch through `Process` record by record
+
+Isolates a poison record without nacking its neighbours. Rejected: the processor
+is called twice for the same records, so a processor with side effects (an HTTP
+call, a lookup that bills) repeats them, and a deterministic bug would hide
+behind the retry. A whole-batch error is reported as what it is: every record of
+the batch is nacked with it.
 
 ## Decision
 
-Ship alternative A. The batch surface is an optional interface in the Go SDK and
-an optional exported function in the WASM ABI. The per-record `Process` path
-remains the compatibility floor.
+Ship alternative A. The per-record `Process` path remains the compatibility
+floor.
 
-### `stateless` declaration
+### Which engines
 
-A processor declares `stateless` (SDK struct tag / WASM manifest field) to
-assert it keeps no state between calls. The engine may then run that stage's
-instances concurrently and reorder which instance handles which record.
+Both engines, through `RunnableProcessor`. The wiring is one dispatch point that
+both already call, so there is no engine-specific code. The classic engine
+passes a batch of one and gains no throughput; the contract checks apply to it
+unchanged. The batching benefit is an arch-v2 feature and is measured on arch-v2
+only (`make bench-engine`).
 
-A `stateless` processor that does keep state is a bug the conformance kit must
-catch: a kit scenario feeds the processor a sequence whose correct output
-depends on per-record state and asserts the stateless contract is honoured
-across interleaved calls.
+### Dispatch and fallback
 
-A processor that does _not_ declare `stateless` is treated as stateful: the
-engine runs it serially, exactly as today.
+`RunnableProcessor` calls `ProcessBatch` when the processor implements
+`sdk.BatchProcessor`, otherwise `Process`. A processor, or a wrapper, that
+returns `sdk.ErrNotBatchProcessor` falls back to `Process` on the same slice.
+
+A wrapper must not claim a batch surface the processor underneath lacks. For
+built-ins the registry checks the processor before the SDK middleware is applied
+and builds the engine's outer wrapper with `ProcessBatch` only when the processor
+implements it. Otherwise every built-in would take the batch path, find the
+innermost processor has none, and fall back after the schema-decode middleware
+already decoded the records in place.
+
+A condition (`p.cond`) selects the records that reach the processor. The selected
+records are one batch for `ProcessBatch`; unselected records pass through in
+their original position, as today.
+
+### Result contract
+
+For a batch processor the result must have exactly `len(input)` entries. Each
+entry is one of the four outcome types, so the record count invariant is:
+
+> every input record leaves the processor stage as exactly one of: continues
+> (`SingleRecord`, or `MultiRecord` with one or more records), filtered
+> (`FilterRecord`, or an empty `MultiRecord`), or nacked (`ErrorRecord`).
+
+A record leaves the pipeline only through an explicit filter. No other path drops
+a record.
+
+A result whose length differs from the input breaks the contract. It is a
+processor bug, deterministic for the same input, and the processor's state is
+unknown. The engine:
+
+1. returns one `ErrorRecord` per input record, each carrying the coded error
+   `processor.batch_contract_violation` (gRPC `Internal`). It carries the
+   processor ID, the input and result counts and a suggestion; nothing from the
+   processor's partial result is used, so nothing is half-applied or duplicated.
+   With a condition, the passthrough records are rejected too: the call is one
+   unit;
+2. treats the code as `panicguard.Unusable`: both engines nack the batch and then
+   stop calling the processor, exactly as for `processor.panic` and
+   `processor.timeout`;
+3. lists the code in `pkg/lifecycle/enginefatal` (argument written there), so the
+   default DLQ (threshold 0) degrades the pipeline once instead of looping it in
+   `Recovering` on a batch that fails the same way on every replay. With a DLQ
+   that accepts the nack, the records are routed to it by the configured policy,
+   as for a panic; they are not dropped.
+
+A result longer than the input is rejected the same way for every processor,
+batch or not: no processor legitimately returns more entries than records
+(fan-out is one `MultiRecord` entry), and arch-v2 has no safe reading of the
+surplus. This is a behavior change for processors without the batch surface, and
+it replaces a process crash on arch-v2 and an uncoded fatal error on classic.
+A result shorter than the input from a processor without the batch surface keeps
+today's behavior (classic: fatal; arch-v2: the missing records are retried),
+because the SDK middleware and the standalone host rely on it. Under a condition
+such a short result no longer indexes out of range while the answers are merged
+back (the old merge carried a TODO for it): each answer is placed at the index
+of the record it answers and an unanswered record is a nil entry, which arch-v2
+retries.
+
+### Error semantics
+
+- An `ErrorRecord` at index `i` of a valid result nacks input record `i` only.
+  The other outcomes stand. Whether that nack goes to the DLQ or halts is the
+  existing DLQ policy; nothing about it is specific to batches.
+- A non-nil error from `ProcessBatch` is a failure of the whole batch, and says
+  nothing about any record in it. The engine does not nack the records toward the
+  DLQ for it. `RunnableProcessor` answers every record with an error record
+  carrying `processor.batch_failed` (gRPC `Unavailable`, the cause wrapped). On
+  arch-v2 `ProcessorTask.Do` recognises it (`panicguard.BatchFailure`) and returns
+  the error: the batch is neither acked nor nacked, so the source replays it under
+  the pipeline's error recovery, whose no-progress bound
+  (`pipelines.error-recovery.max-same-record-retries`) applies: the worker names
+  the source and the first position of the batch on the error, as it does for a
+  nack the DLQ refused, so the recovery tracker counts a replay in which nothing
+  was acked (without the origin the run would be an `other` recovery, which is
+  never counted). The error is not fatal by itself, because the processor's own failure may be
+  transient, and the processor is not marked unusable. On classic the batch is the
+  record, and the error record is a nack of that record like any other processor
+  error.
+  The replay is bounded, always. A deterministic whole-batch failure is replayed
+  at most `recoverytrack.BatchReplayLimit` (3) times; the next recovery degrades
+  the pipeline with the fatal, coded `processor.batch_replay_exhausted`, which
+  names the processor and the last error. The bound applies with
+  `pipelines.error-recovery.max-same-record-retries` off (`-1`); a configured value
+  of 1 or more replaces 3, lower or higher, and no value makes it unbounded.
+  Nothing is acked or dropped, so the batch is read again when the pipeline is
+  started. A replay in which any record was acked starts the count over, as for
+  every counted recovery (DeVaris, 2026-12-07).
+- The SDK's schema-decode middleware answers a record it cannot decode with an
+  error record in that record's own slot (`conduit-processor-sdk` v0.10.2), so a
+  poison record goes to the DLQ like any per-record error and the rest of the batch
+  proceeds. With v0.10.1 it failed the whole batch from `ProcessBatch`, so one
+  undecodable record replayed (and now, after three replays, stopped) the pipeline;
+  that is why this change requires v0.10.2.
+
+### Ordering
+
+Results map to inputs by index, so a batch cannot reorder records. A fan-out
+(`MultiRecord`) expands in place: its records keep the position of the input that
+produced them. The stage runs serially per worker on both engines, so batches of
+one partition reach the processor in source order, and a partition's records are
+never split across concurrent calls. `stateless` does not change this.
+
+### `stateless`
+
+A processor can declare `stateless` in its specification to assert that it keeps
+no state between calls (SDK v0.10.1, `Specify.Response.stateless`, proto field 7).
+**This change does nothing with it.** The engine does not read the declaration,
+the WASM host does not carry it, and `RunnableProcessor` has no `Stateless()`
+accessor: with no caller, reading it would be an interface without a use. It
+arrives with the concurrency design (drift item 4): running a stage's instances
+concurrently touches ack order, position monotonicity (invariant 2) and
+per-partition ordering (invariant 4), and needs a design with the failure-mode
+analysis, instance scheduling, ordered reassembly, ack order when batch N+1
+finishes before batch N, teardown across instances (#3483) and byte-cap accounting
+(#3471) before any engine code. Whatever it decides, the output order of a stage
+must remain the input order per partition: "reorder which instance handles which
+record" means scheduling, never output order. Every stage runs serially.
+
+A processor that declares `stateless` and keeps state is a bug the SDK
+conformance kit (`stateless_conformance_test.go`) catches.
 
 ## Failure modes
 
-- **An outcome slice of the wrong length.** The engine rejects it: the batch is
-  not committed, the error is surfaced, and the records are retried under the
-  existing error-recovery path (invariant 3 — nothing is dropped, nothing is
-  half-applied).
-- **A `stateless` processor that keeps state.** The conformance kit fails it.
-  In production the engine treats the declaration as an assertion it relies on;
-  a violating processor can reorder within its own stage, which is the same
-  trust boundary the declaration already draws.
-- **An error at one index.** The other outcomes stand; the errored record
-  follows the DLQ/halt policy. No reordering (invariant 4).
+| Failure | What happens | Why nothing is lost |
+| --- | --- | --- |
+| `ProcessBatch` returns fewer or more results than inputs | Whole batch nacked with `processor.batch_contract_violation`; processor marked unusable; pipeline degrades on the next batch (default DLQ: at once) | No result of the bad slice is used; every input record is nacked or left unacked |
+| `ProcessBatch` returns a nil slice with a nil error for a non-empty batch | Same: length 0 differs from the input | Same |
+| A plain `Process` returns more entries than records | Same rejection (arch-v2 used to panic out of range) | Same |
+| Under a condition, any of the above | The whole input is rejected, passthrough records included | The call is one unit |
+| `ProcessBatch` returns an error | Every record answered with `processor.batch_failed`; arch-v2 returns the error from `Do`, the batch is replayed at most 3 times (or the configured bound), then the pipeline degrades with `processor.batch_replay_exhausted`; classic nacks the one record | No record continues, is acked or is nacked toward the DLQ |
+| `ErrorRecord` at one index | That record nacked, the rest continue | Per-record nack; index mapping is the length check's job |
+| Index mismatch (an outcome at the wrong index with a correct length) | Not detectable by the engine: the result is positional. The SDK conformance kit and the property tests cover the SDK and built-ins | Out of the engine's reach; stated as a trust boundary, not a guard |
+| Panic inside `ProcessBatch` | Recovered by `panicguard.Call` at the node, whole call nacked with `processor.panic`, processor unusable | Existing guard, covered by a batch-processor test |
+| Context cancelled mid-batch | The processor's context error is a whole-batch failure: none continues, the batch is replayed | Invariants 1 and 7: nothing is acked by the processor stage |
+| Shutdown (SIGTERM) mid-batch | Arch-v2 holds the worker's stop lock while a batch is processed, so the batch completes and is delivered or nacked before teardown | Existing drain; unchanged |
+| `kill -9` mid-batch | Nothing acked for the batch; the source replays it | At-least-once; covered by `TestSIGKILL_BatchProcessor_CrashMidBatch` in `tests/chaos` |
+| `ProcessBatch` called twice for the same records (replay) | Allowed by the contract: `ProcessBatch` must be idempotent | Same rule as `Process` |
+| Wrapper claims batch surface the processor lacks | Answers `sdk.ErrNotBatchProcessor`, the engine falls back to `Process` | Registry builds the batch-capable wrapper only for processors that have it |
+| A `stateless` processor that keeps state | Conformance kit failure; no runtime effect | The declaration is not read |
 
-## Upgrade / rollback
+## Upgrade and rollback
 
-The batch method and `stateless` are additive. A processor built against the
-new SDK that uses `ProcessBatch` requires a runtime that knows the surface; the
-SDK version gate handles this (an older engine sees a processor it cannot run
-and refuses it cleanly rather than mis-running it). Processors that only
-implement `Process` run on any engine version.
+The batch method is additive. A processor built on SDK v0.10.1 or later
+that implements `ProcessBatch` runs on an engine that does not know the surface
+through its `Process` method (the SDK requires both), so an older engine runs it
+as before. A processor that implements only `Process` runs on any engine.
+
+Rollback is a revert of the wiring PR: no state, position or configuration format
+changes, so there is nothing to migrate. The only new public surface is the error
+code `processor.batch_contract_violation`, which exists only on a path that
+previously either crashed the pipeline (classic) or was not handled (arch-v2,
+longer result).
+
+Behavior that changes for existing processors: a result longer than its input is
+now rejected with a coded error and degrades the pipeline, on both engines. On
+classic that was already a fatal error without a code; on arch-v2 it was
+unhandled. No built-in or standalone processor in this repository returns one.
+
+## Observability
+
+- `processor.batch_contract_violation` appears on the nacked records, in the DLQ
+  record's nack metadata, in the pipeline error and in the logs.
+  `processor.batch_failed` appears in the pipeline's `Recovering` error and the
+  logs; `processor.batch_replay_exhausted` in the `Degraded` error. Runbook: `docs/operations/processor-batch-contract.md`.
+- A rise in processor-error nacks or DLQ depth for one pipeline after a processor
+  upgrade is the first signal. The pipeline status `Degraded` with the code is the
+  hard one.
+- No new metric. The `Recovering` status and `conduit_pipeline_recoveries_total`
+  (#3521) show a replaying batch; the processor stage's existing timer and record
+  counters count batch calls and records.
+
+## Resolution of the drift check (2026-12)
+
+| Item | Resolved by |
+| --- | --- |
+| 1. SDK shipped, engine did not consume it | #3184: `RunnableProcessor` dispatches to `sdk.BatchProcessor`; the registry gives a built-in the batch surface only when the processor has it |
+| 2. Context premise wrong, contract already batched | Context and Alternatives above restate the status quo and what the surface adds |
+| 3. Wrong-length handling | "Result contract" and "Error semantics": coded, engine-fatal violation; whole-batch failure replays; long `Process` results rejected; verified crash on `main` fixed |
+| 4. Whole-batch error and `stateless` runtime undefined | Whole-batch error: defined above, with a bounded replay. `stateless` concurrency, and reading the declaration at all: **not resolved**, deliberately out of scope |
+| 5. WASM ABI described but not built | "Which engines" and Context: no new export, the guest SDK dispatches inside its `Process` command; the old-engine behavior is "ignored field, serial" |
 
 ## Related
 
-- #3016 (the lane), #3015 (engine behaviour), #2968 (schema middleware failed-record index).
+- #3016 (the lane), #3015 (the single engine that will consume `stateless`),
+  #2968 (schema middleware failed-record index).
+- `20261202-processor-panic-recovery.md` and `20261202-wasm-process-timeout.md`:
+  the `panicguard.Unusable` path this change reuses.
+- `20261015-processor-input-isolation-for-dlq.md`: why the engine hands the
+  processor a copy.
 - SDK parity (#3020, #2948): the batch API is the first protocol change the
   conformance matrix tracks; Go is the first consumer, Python second.
 

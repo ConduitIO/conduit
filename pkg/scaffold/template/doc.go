@@ -40,7 +40,7 @@
 // The snapshots are no longer byte-for-byte upstream. Both upstream templates
 // lag this repository (at the time of writing the connector template pins
 // conduit-connector-sdk v0.14.2 and the processor template v0.6.0, against
-// v0.18.2 and v0.10.1 here), and the connector template ships stub
+// v0.18.2 and v0.10.2 here), and the connector template ships stub
 // source/destination implementations and no acceptance test, so it cannot
 // pass acceptance suite v2. The deltas, all of which a resync has to
 // re-apply (or upstream has to adopt) are:

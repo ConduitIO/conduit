@@ -4,13 +4,13 @@ deps:
   - remote: buf.build
     owner: conduitio
     repository: conduit-commons
-    commit: 16091c724e07496a97473a9f635ddb96
-    digest: shake256:1f8459d914f9e6600ec6d5259b8429744d66a970cbf64f613ab8a66329f33a4d3d232250dfde5f0314fefa89aedc463784ee7530dc536a0a0b9b9e2fad508fbb
+    commit: b40187f6d6b64c02a1398e18826eaa04
+    digest: shake256:2e9b38a1a6530977b1a83c200297c84a841d97d7364038a98e7553b9429151e8e353fae7d887798e4ebcb3f42906c87c7bbfc89ea26fbe7e3958eb9c9227ba95
   - remote: buf.build
     owner: googleapis
     repository: googleapis
-    commit: 61b203b9a9164be9a834f58c37be6f62
-    digest: shake256:e619113001d6e284ee8a92b1561e5d4ea89a47b28bf0410815cb2fa23914df8be9f1a6a98dcf069f5bc2d829a2cfb1ac614863be45cd4f8a5ad8606c5f200224
+    commit: 8ac61b9e502343289c8c42b17aa5b245
+    digest: shake256:30840693e3b5edac0f461e7168da1057b36a5df75d2d0c6fd920f8442a2f51afb22c955ad5afc25a1394f6e2de65d623844594a37d9f9ce093c48d6afe6a3e55
   - remote: buf.build
     owner: grpc-ecosystem
     repository: grpc-gateway

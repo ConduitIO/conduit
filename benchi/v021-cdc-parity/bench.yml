@@ -160,6 +160,15 @@ tools:
     compose: ./tools/compose-conduit-kafka-ackbytes.yml
   ackbytes-kafka-f-200t:
     compose: ./tools/compose-conduit-kafka-ackbytes.yml
+  # Postgres-destination shape, one table: the concurrent-destination-acks gate
+  # (#2990, #3498). Only the gated pair and the control's A/A twin; see
+  # scripts/ackbytes-arms.sh, "Postgres destination".
+  ackbytes-pg-a-1t:
+    compose: ./tools/compose-conduit-pg-ackbytes.yml
+  ackbytes-pg-a-1t-aa:
+    compose: ./tools/compose-conduit-pg-ackbytes.yml
+  ackbytes-pg-b-1t:
+    compose: ./tools/compose-conduit-pg-ackbytes.yml
   # The harness measuring itself: the loader against Postgres with NO CDC arm
   # attached, flat out (run.sh sets LOADER_UNBOUNDED for this tool). Its rate is
   # the maximum offered load this box can produce at this LOADER_WRITERS, and
@@ -642,6 +651,9 @@ tests:
             - ackbytes-kafka-e256-200t
             - ackbytes-kafka-e512-200t
             - ackbytes-kafka-f-200t
+            - ackbytes-pg-a-1t
+            - ackbytes-pg-a-1t-aa
+            - ackbytes-pg-b-1t
           run: |
             # PGCONNECT_TIMEOUT: a half-open connection must cost one poll, not the wait.
             active() { PGCONNECT_TIMEOUT=5 PGPASSWORD=bench psql -h cdcparity-postgres -U bench -d bench -tAc "SELECT count(*) FROM pg_replication_slots WHERE slot_type = 'logical' AND active" 2>/dev/null | tr -d ' '; }
@@ -674,6 +686,7 @@ tests:
             - ackbytes-kafka-e256-200t
             - ackbytes-kafka-e512-200t
             - ackbytes-kafka-f-200t
+            - ackbytes-pg-b-1t
           run: |
             scrape() { wget -q -O- http://127.0.0.1:8080/metrics 2>/dev/null; }
             check() { sh /ackbytes/gauge-check.sh "${ACKBYTES_EXPECT_CAP:-}" "${ACKBYTES_EXPECT_FLUSH:-}" "${ACKBYTES_EXPECT_SOURCES:-}" "$1"; }
@@ -722,6 +735,9 @@ tests:
             - ackbytes-kafka-e256-200t
             - ackbytes-kafka-e512-200t
             - ackbytes-kafka-f-200t
+            - ackbytes-pg-a-1t
+            - ackbytes-pg-a-1t-aa
+            - ackbytes-pg-b-1t
           run: |
             if ! PGPASSWORD=bench psql -h cdcparity-postgres -U bench -d bench -v ON_ERROR_STOP=1 -tAc "SELECT pg_create_physical_replication_slot('ackbytes_load_gate')" >/dev/null; then
               echo "could not create the ackbytes_load_gate slot; the loader will not start" >&2
@@ -777,6 +793,9 @@ tests:
             - conduit-pg
             - conduit-pg-aa
             - connect-pg
+            - ackbytes-pg-a-1t
+            - ackbytes-pg-a-1t-aa
+            - ackbytes-pg-b-1t
           run: |
             count() {
               q="SELECT COALESCE(SUM(cnt),0)::bigint FROM ("
@@ -976,6 +995,9 @@ tests:
             - ackbytes-kafka-e256-200t
             - ackbytes-kafka-e512-200t
             - ackbytes-kafka-f-200t
+            - ackbytes-pg-a-1t
+            - ackbytes-pg-a-1t-aa
+            - ackbytes-pg-b-1t
             - loader-ceiling
           run: |
             PGPASSWORD=bench psql -h cdcparity-postgres -U bench -d bench -tA -F ' ' -c "SELECT 'TS_BEFORE_MS=' || (extract(epoch from clock_timestamp())*1000)::bigint, 'SRC_EVENTS_BEFORE=' || COALESCE(sum(n_tup_ins+n_tup_upd+n_tup_del),0)::bigint, 'SRC_NET_BEFORE=' || COALESCE(sum(n_tup_ins-n_tup_del),0)::bigint FROM pg_stat_user_tables WHERE relname LIKE 'bench_source_%'"
@@ -1040,6 +1062,9 @@ tests:
             - conduit-pg
             - conduit-pg-aa
             - connect-pg
+            - ackbytes-pg-a-1t
+            - ackbytes-pg-a-1t-aa
+            - ackbytes-pg-b-1t
           run: |
             count() {
               q="SELECT COALESCE(SUM(cnt),0)::bigint FROM ("
@@ -1166,6 +1191,9 @@ tests:
             - ackbytes-kafka-e256-200t
             - ackbytes-kafka-e512-200t
             - ackbytes-kafka-f-200t
+            - ackbytes-pg-a-1t
+            - ackbytes-pg-a-1t-aa
+            - ackbytes-pg-b-1t
             - loader-ceiling
           run: |
             PGPASSWORD=bench psql -h cdcparity-postgres -U bench -d bench -tA -F ' ' -c "SELECT 'TS_AFTER_MS=' || (extract(epoch from clock_timestamp())*1000)::bigint, 'SRC_EVENTS_AFTER=' || COALESCE(sum(n_tup_ins+n_tup_upd+n_tup_del),0)::bigint, 'SRC_NET_AFTER=' || COALESCE(sum(n_tup_ins-n_tup_del),0)::bigint FROM pg_stat_user_tables WHERE relname LIKE 'bench_source_%'"

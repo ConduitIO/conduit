@@ -77,6 +77,21 @@ type Record struct {
 	// migrate), served at /conduit/connectors/{name}/report. It holds no
 	// secret values: migrate redacts them.
 	Report json.RawMessage `json:"report,omitempty"`
+	// AcceptedGapCodes are the codes of the gaps the request that wrote this
+	// config accepted by name (Conduit-Accept-Gap-Codes), sorted. The config
+	// translates only with them, so a translation of it at startup, a PUT of
+	// the same config and a revive apply them again; a changed config applies
+	// only what its own request names. Absent in a record written before the
+	// header existed, which accepted nothing. Additive: a version that does not
+	// read it re-translates without it and, finding the config blocked, leaves
+	// the pipeline as it is (see Reconcile).
+	AcceptedGapCodes []string `json:"acceptedGapCodes,omitempty"`
+	// AcceptedGaps identifies the findings those codes accepted, so a carry-over
+	// accepts only findings the caller saw: a rule upgrade can add a finding
+	// that shares an accepted code, and that one was never acknowledged. Nil in a
+	// record written before findings were recorded (codes only), which is
+	// re-accepted, never trusted.
+	AcceptedGaps *AcceptedGapSet `json:"acceptedGaps,omitempty"`
 	// CreatedAt is when the connector was created.
 	CreatedAt time.Time `json:"createdAt"`
 	// DeletedAt is set by a soft delete; a deleted connector is hidden from
@@ -86,6 +101,17 @@ type Record struct {
 	// DELETE that was refused because it would discard offsets. It is cleared
 	// by the next request that changes the connector.
 	DeleteRefusedAt *time.Time `json:"deleteRefusedAt,omitempty"`
+}
+
+// acceptedGapSetVersion is the version of AcceptedGapSet's format.
+const acceptedGapSetVersion = 1
+
+// AcceptedGapSet is the identity of the findings a request accepted: for each,
+// a fingerprint of its code, config path and reason (see gapFingerprint),
+// sorted. A record whose set has another Version is read as holding only codes.
+type AcceptedGapSet struct {
+	Version  int      `json:"version"`
+	Findings []string `json:"findings"`
 }
 
 // Store keeps connector records in the Conduit database under kcrest/v1/.

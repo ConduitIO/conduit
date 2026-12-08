@@ -145,6 +145,9 @@ func TestNamedAcceptance_EverySMTRefusalCodeIsListed(t *testing.T) {
 		is.True(slices.Contains(NamedAcceptanceCodes, code)) // a refusal code that plain --accept-gaps accepts
 	}
 	for _, code := range NamedAcceptanceCodes {
+		if code == kcmigrate.CodeDebeziumModeRefused.Reason() || code == kcmigrate.CodePublicationUnverified.Reason() {
+			continue // the Debezium Postgres rules write it, not the smt package
+		}
 		is.True(slices.Contains(smt.RefusalCodes(), code)) // a named code the smt package never writes
 	}
 }
@@ -167,7 +170,19 @@ func runPG(t *testing.T, config string, accept bool, codes ...string) Result {
 
 // runReal runs config through the production rules, with translators (nil for
 // the shipped, empty registry).
+// runReal is runRealRaw that, under --accept-gaps, also names
+// kc.publication_unverified: these tests are about the transform chain, and the
+// Debezium Postgres class carries that note whatever the chain says.
 func runReal(t *testing.T, name, config string, translators *smt.Registry, accept bool, codes ...string) Result {
+	t.Helper()
+	if accept {
+		codes = append(slices.Clone(codes), "kc.publication_unverified")
+	}
+	return runRealRaw(t, name, config, translators, accept, codes...)
+}
+
+// runRealRaw runs migrate with the production rules and exactly the codes it is given.
+func runRealRaw(t *testing.T, name, config string, translators *smt.Registry, accept bool, codes ...string) Result {
 	t.Helper()
 	e, err := rules.Builtin()
 	if err != nil {
@@ -358,12 +373,12 @@ func TestSMT_ConverterDefault_NeedsNamedAcceptance(t *testing.T) {
 	res = runReal(t, "pg.properties", unknown, realFilter(), true)
 	is.True(!res.OK)
 
-	// No chain: the unchanged rule, a non-blocking note.
+	// No chain: the connector is written in Debezium-compatible output mode,
+	// whose encoder writes the default as the converter does, so there is no
+	// "Conduit writes NULL" note at all (#3682).
 	res = runPG(t, pgChain(""), true)
 	for _, n := range res.Report.Connectors[0].Notes {
-		if n.Code == kcmigrate.CodeDefaultDiffers.Reason() {
-			is.True(!n.Blocking)
-		}
+		is.True(!strings.HasSuffix(n.Rule, "/notes/replace-null-with-default"))
 	}
 	is.Equal(entryFor(res.Report.Connectors[0], "transforms").Code, "") // no transforms key at all
 }

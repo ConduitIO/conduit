@@ -38,6 +38,9 @@ func TestUnusable(t *testing.T) {
 		{"panic", conduiterr.New(CodeProcessorPanic, "x"), true},
 		{"timeout", conduiterr.New(CodeProcessorTimeout, "x"), true},
 		{"wrapped timeout", cerrors.Errorf("wrapped: %w", conduiterr.New(CodeProcessorTimeout, "x")), true},
+		{"batch contract violation", conduiterr.New(CodeProcessorBatchContract, "x"), true},
+		// A processor that failed a batch as a whole may be transient and is called again.
+		{"batch failed", conduiterr.New(CodeProcessorBatchFailed, "x"), false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -59,4 +62,21 @@ func TestUnusableResult(t *testing.T) {
 		sdk.SingleRecord(opencdc.Record{}),
 		sdk.ErrorRecord{Error: timeout},
 	}), error(timeout))
+}
+
+func TestBatchFailure(t *testing.T) {
+	is := is.New(t)
+	failed := conduiterr.New(CodeProcessorBatchFailed, "x")
+	other := conduiterr.New(CodeProcessorBatchContract, "x")
+
+	is.NoErr(BatchFailure(nil))
+	is.NoErr(BatchFailure([]sdk.ProcessedRecord{}))
+	// A batch failure is the same error at every index.
+	is.Equal(BatchFailure([]sdk.ProcessedRecord{sdk.ErrorRecord{Error: failed}, sdk.ErrorRecord{Error: failed}}), error(failed))
+	// Anything else is a per-record result, including one batch-failed entry
+	// among other outcomes.
+	is.NoErr(BatchFailure([]sdk.ProcessedRecord{sdk.ErrorRecord{Error: failed}, sdk.SingleRecord(opencdc.Record{})}))
+	is.NoErr(BatchFailure([]sdk.ProcessedRecord{sdk.SingleRecord(opencdc.Record{}), sdk.ErrorRecord{Error: failed}}))
+	is.NoErr(BatchFailure([]sdk.ProcessedRecord{sdk.ErrorRecord{Error: failed}, sdk.ErrorRecord{Error: other}}))
+	is.NoErr(BatchFailure([]sdk.ProcessedRecord{sdk.ErrorRecord{Error: cerrors.New("a bad record")}}))
 }

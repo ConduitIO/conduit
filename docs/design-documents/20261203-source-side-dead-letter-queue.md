@@ -22,8 +22,10 @@ error if the DLQ write fails.
 
 Three consequences are the point.
 
-- **The default is to halt, once, with a code.** With the default DLQ (threshold 0) a reject degrades the pipeline with the
-  new coded error `source.record_rejected`, which joins the closed fatal list. It does not loop, and it does not depend on
+- **The default is to halt, once, with a code.** With the default DLQ (threshold 0) a reject degrades the pipeline with
+  the
+  new coded error `source.record_rejected`, which joins the closed fatal list. It does not loop, and it does not depend
+  on
   the #2997 counter.
 - **The skip is explicit.** A record is acked past only after the DLQ has durably taken it, and only if the operator
   configured a DLQ that tolerates rejects. Nothing is dropped, coerced or truncated.
@@ -63,7 +65,8 @@ One shared function in a new small package (`pkg/lifecycle/rejectmark`, with a `
 source. It takes the record and the **registry that actually served the source connector's plugin**, never a name.
 
 Why not the name. `plugin.FullName(name).PluginType()` only parses the configured string. An unprefixed `plugin: postgres`
-parses as `any`, and `PluginService.newDispenser` (`pkg/plugin/connector/service.go`, the `PluginTypeAny` branch) tries the
+parses as `any`, and `PluginService.newDispenser` (`pkg/plugin/connector/service.go`, the `PluginTypeAny` branch) tries
+the
 **standalone registry first** and falls back to the built-in registry only on `plugin.ErrPluginNotFound`. So a standalone
 binary that registers as `postgres` in the connectors directory serves an unprefixed `postgres` pipeline, and a check that
 matched on the configured name, or on the specification name the plugin reports, would honor its markers as if they came
@@ -112,7 +115,8 @@ reason as detail text. From there it is the existing nack. The two engines reach
      message is accounted for, and ends the run without recovery.
   4. The reject never enters the node chain after `SourceAckerNode`, so no processor or destination sees it.
 
-  Because the ticket was taken before the nack, ack order across a reject is preserved by the existing semaphore, which is
+  Because the ticket was taken before the nack, ack order across a reject is preserved by the existing semaphore, which
+  is
   what the ordering test (PR 3) asserts: `[r1, x2, r3]` acks `p1, p2, p3` in order even when the DLQ write of `x2` is delayed.
 
 ### The three outcomes
@@ -123,7 +127,8 @@ reason as detail text. From there it is the existing nack. The two engines reach
 | Threshold above 0 | The record counts as one nack in the window. Written to the DLQ synchronously, then its position is acked, in order. If the window is exceeded: fatal, record not written, not acked |
 | Window 0 (disabled) | Written to the DLQ, acked. Never stops the pipeline. The operator chose that, as for any nack |
 
-`source.record_rejected` meets the entry rule for the closed list: the engine mints it from the marker (a plugin cannot make
+`source.record_rejected` meets the entry rule for the closed list: the engine mints it from the marker (a plugin cannot
+make
 any other code fatal), and for a deterministic reject it recurs for the same bytes whatever the external systems do.
 Obligation 1 above is what keeps a transient failure from being dressed up as one.
 
@@ -152,7 +157,8 @@ invariant 3.
 
 The DLQ record is the existing shape: `Position`, `Operation = create`, `After` holding the whole record as a map, plus
 `conduit.dlq.nack.error` (`source.record_rejected: <connector code>: <reason>`) and `conduit.dlq.nack.node.id` (the source
-connector's ID). The raw bytes ride inside the record map unchanged, and the connector's `conduit.source.reject.*` keys are
+connector's ID). The raw bytes ride inside the record map unchanged, and the connector's `conduit.source.reject.*` keys
+are
 inside it too. There is no new DLQ envelope field. The engine does not parse the payload, and the connector may not alter
 it. If the DLQ cannot take the record (a limit on its write size, a plugin error), that is the existing fatal "failed to
 write records to the DLQ", and nothing is acked.
@@ -175,7 +181,8 @@ reason text is capped and must not carry record data (an obligation on the conne
 
 A reject enters through `DLQ.Nack`, so it uses the pipeline-wide window and the one `writeMu`. In an N-source pipeline each
 `Worker` nacks its own source's rejects and acks only its own source. The nack from the source task is not made inside the
-shared destination's `sharedMu`, so the documented order `sharedMu` then `writeMu` is unchanged, and `writeMu` is still never
+shared destination's `sharedMu`, so the documented order `sharedMu` then `writeMu` is unchanged, and `writeMu` is still
+never
 held while taking another lock. That is a claim from code reading of `doTask` and `DLQ.Nack`, not a run; PR 2 tests it with
 several sources, a shared destination and concurrent rejects and destination nacks.
 
