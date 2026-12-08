@@ -57,7 +57,8 @@ and checks, in order:
 3. the report contract: `summary` equals the entries, `ok` and the exit code
    follow the blocking entries and notes, `reason`/`fix`/`code` are present
    where required, a blocking connector is written `stopped`, secrets carry
-   `target.env`, `report.json` equals the `--json` result;
+   `target.env`, every translated entry's `target.configPath` resolves in the
+   emitted pipeline, `report.json` equals the `--json` result;
 4. never silently drop: per input file, the report entries are the input keys
    (as counted by the harness's own parsers) in input order at the same line or
    pointer; a rejected input must be refused with `expect.error` and write no
@@ -98,9 +99,9 @@ by a fail-closed change detector), on push to `main` and nightly. Not yet a
 required check.
 
 Expectations describe the v0.21 target. A case whose rows depend on a lane
-that has not merged (the `debezium.*` settings of lane #3032, the mirror
-settings of design #3038) fails until that lane lands, and the failure names the row. That is the
-release bar working, not a flaky case.
+that has not merged (the mirror settings of design #3038, say) fails until that
+lane lands, and the failure names the row. That is the release bar working, not
+a flaky case.
 
 ## Adding a case
 
@@ -152,6 +153,16 @@ release bar working, not a flaky case.
 
 A connector lane carries the cases for its connector in the PR that certifies
 it, and flips its `certification.yaml` entry to `certified` in the same PR.
+
+## Offset import cases (`--import-offset --dry-run`)
+
+A case can run the Debezium Postgres offset import as a dry run: `command.args` carries `--dry-run`, `--import-offset`,
+`--offsets-from file` and `--offsets-file input/<file>.json`. The offsets file is the saved body of
+`GET /connectors/<name>/offsets`; it is not a connector input, so the completeness check does not read it, but it must
+exist in `input/` and be named on the command line. A dry run writes no files, so the harness requires that none exist,
+and the golden `expected/report.json` is the report the command printed. `kc_migrate` has no offset import, so these
+cases are skipped in `TestMigrate_MCPParity`. `dbz-pg-cutover-refusals` pins the preflight refusals and
+`dbz-pg-cutover-refusals-accept-gaps` pins that `--accept-gaps` and `--accept-gap-code` do not accept them.
 
 ## `case.yaml` fields beyond the design sketch
 

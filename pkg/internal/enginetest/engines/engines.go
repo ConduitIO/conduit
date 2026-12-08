@@ -33,6 +33,7 @@ package engines
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/conduitio/conduit/pkg/internal/enginetest"
 )
@@ -50,6 +51,27 @@ type Topology struct {
 	// destination each time. Use SingleDLQ to give a test one destination to
 	// inspect.
 	DLQ func(sourceID string) *enginetest.Destination
+	// DestBatchSize and DestBatchDelay configure the ENGINE's destination
+	// batching, not the destination fake's. On V2 they select
+	// funnel.NewBatchingDestinationTask over funnel.NewDestinationTask, which is
+	// the difference between the synchronous write-and-wait path and the
+	// buffered, pipelined path in funnel/destination_batch.go. Both zero keeps
+	// the non-batching task, which is what every shape used before this field
+	// existed. V1 batches per its own config and ignores these.
+	DestBatchSize  int
+	DestBatchDelay time.Duration
+	// DestPipelined makes V2 build the destination task the way Service does for
+	// a pipeline with a single destination: funnel.DestinationTask.SetPipelined,
+	// so the task writes ahead of the destination's acks (#2990). It selects the
+	// flusher and acker goroutines of funnel/destination_ahead.go whether or not
+	// the engine batches. Without it V2 keeps the synchronous write-and-wait
+	// task, which fan-out still uses. V1 ignores it. Only valid with one
+	// destination.
+	DestPipelined bool
+	// DestStallTimeout, when positive, replaces the pipelined V2 destination's
+	// stall timeout (one minute), the wait at the write-ahead bound for any ack
+	// before it fails with funnel.CodeDestinationWithheldAcks.
+	DestStallTimeout time.Duration
 	// DLQWindow and DLQThreshold are the nack window size and the number of
 	// nacks it tolerates, as in the pipeline DLQ config. A zero threshold is
 	// the product default: a nack halts the pipeline. A zero window means the

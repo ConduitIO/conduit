@@ -16,12 +16,15 @@ package processor
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-processor-sdk"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/env"
 	"github.com/conduitio/conduit/pkg/plugin/processor/egress"
+	"github.com/conduitio/conduit/pkg/processor/panicguard"
 )
 
 // RunnableProcessor is a stream.Processor which has been
@@ -30,6 +33,8 @@ type RunnableProcessor struct {
 	*Instance
 	proc sdk.Processor
 	cond *processorCondition
+	// gen is the Instance run generation this runnable was built for.
+	gen uint64
 
 	// envAllow is the operator's env.allow list: the only environment
 	// variables a ${VAR} reference in the processor settings may expand. nil
@@ -46,6 +51,7 @@ func newRunnableProcessor(
 		Instance: i,
 		proc:     proc,
 		cond:     cond,
+		gen:      i.runGen.Load(),
 	}
 }
 
@@ -99,69 +105,75 @@ func (p *RunnableProcessor) Process(ctx context.Context, records []opencdc.Recor
 
 	var outRecs []sdk.ProcessedRecord
 	if p.cond == nil {
-		outRecs = p.proc.Process(ctx, records)
+		var rejected error
+		outRecs, rejected = p.invoke(ctx, records)
+		if rejected != nil {
+			outRecs = rejectAll(len(records), rejected)
+		}
 	} else {
 		// We need to first evaluate condition for each record.
 
 		// TODO reuse these slices or at least use a pool
-		// keptRecords are records that will be sent to the processor
+		// keptRecords are records that will be sent to the processor, keptIndexes
+		// are their indexes in records.
 		keptRecords := make([]opencdc.Record, 0, len(records))
+		keptIndexes := make([]int, 0, len(records))
 		// passthroughRecordIndexes are indexes of records that are just passed
 		// through to the other side.
 		passthroughRecordIndexes := make([]int, 0, len(records))
 
 		var err error
+		// evaluated is the number of records whose condition was evaluated. A
+		// condition error stops the evaluation there: the error is reported at
+		// that index and the records after it are not answered, so the engines
+		// retry them.
+		evaluated := len(records)
 
 		for i, rec := range records {
 			var keep bool
 			keep, err = p.cond.Evaluate(rec)
 			if err != nil {
 				err = cerrors.Errorf("failed evaluating condition: %w", err)
+				evaluated = i
 				break
 			}
 
 			if keep {
 				keptRecords = append(keptRecords, rec)
+				keptIndexes = append(keptIndexes, i)
 			} else {
 				passthroughRecordIndexes = append(passthroughRecordIndexes, i)
 			}
 		}
 
+		var processed []sdk.ProcessedRecord
 		if len(keptRecords) > 0 {
-			outRecs = p.proc.Process(ctx, keptRecords)
-			if len(outRecs) > len(keptRecords) {
-				return []sdk.ProcessedRecord{
-					sdk.ErrorRecord{Error: cerrors.New("processor returned more records than input")},
-				}
+			var rejected error
+			processed, rejected = p.invoke(ctx, keptRecords)
+			if rejected != nil {
+				// The call as a whole is rejected, so the whole input is: the
+				// passthrough records are not delivered past a stage that failed.
+				return rejectAll(len(records), rejected)
 			}
+		}
+
+		// Put every answer at the index of the record it answers, so the stage
+		// keeps the input order. A nil entry is a record the processor did not
+		// answer (a short result): the engines retry it.
+		outRecs = make([]sdk.ProcessedRecord, evaluated, evaluated+1)
+		for _, index := range passthroughRecordIndexes {
+			// Invariant 4: a record the condition skipped stays where it was.
+			// guard: processor-condition-passthrough-in-place tests=^TestRunnableProcessor_Process_Condition
+			outRecs[index] = sdk.SingleRecord(records[index])
+		}
+		for j, res := range processed {
+			// Invariant 4: the answer for kept record j goes to the index of
+			// kept record j (len(processed) <= len(keptRecords), see invoke).
+			// guard: processor-condition-result-in-place tests=^TestRunnableProcessor_Process_Condition
+			outRecs[keptIndexes[j]] = res
 		}
 		if err != nil {
 			outRecs = append(outRecs, sdk.ErrorRecord{Error: err})
-		}
-
-		// Add passthrough records back into the resultset and keep the
-		// original order of the records.
-		if len(passthroughRecordIndexes) == len(records) {
-			// Optimization for the case where no records are kept
-			outRecs = make([]sdk.ProcessedRecord, len(records))
-			for i, rec := range records {
-				outRecs[i] = sdk.SingleRecord(rec)
-			}
-		} else if len(passthroughRecordIndexes) > 0 {
-			tmp := make([]sdk.ProcessedRecord, len(outRecs)+len(passthroughRecordIndexes))
-			prevIndex := -1
-			for i, index := range passthroughRecordIndexes {
-				// TODO index-i can be out of bounds if the processor returns
-				//  fewer records than the input.
-				copy(tmp[prevIndex+1:index], outRecs[prevIndex-i+1:index-i])
-				tmp[index] = sdk.SingleRecord(records[index])
-				prevIndex = index
-			}
-			// if the last index is not the last record, copy the rest
-			if passthroughRecordIndexes[len(passthroughRecordIndexes)-1] != len(tmp)-1 {
-				copy(tmp[prevIndex+1:], outRecs[prevIndex-len(passthroughRecordIndexes)+1:])
-			}
-			outRecs = tmp
 		}
 	}
 
@@ -177,10 +189,105 @@ func (p *RunnableProcessor) Process(ctx context.Context, records []opencdc.Recor
 	return outRecs
 }
 
+// invoke calls the processor on records and returns its result, or an error that
+// rejects the call as a whole (the caller turns it into one error record per
+// record of the call, see rejectAll).
+//
+// A processor with the batch surface (sdk.BatchProcessor) is called through
+// ProcessBatch, every other processor, and a processor whose wrapper answers
+// sdk.ErrNotBatchProcessor, through Process. The two checks below are the
+// engine's half of the result contract in
+// docs/design-documents/20261016-processor-batch-api.md: the result is
+// positional, so a result that does not have one entry per record cannot be
+// mapped onto the records and none of it is used.
+//
+// sdk.ProcessBatchOrProcess is not used because it folds a processor's own
+// failure and a contract violation into one error, and the engine treats them
+// differently: the first is replayed, the second stops the pipeline.
+func (p *RunnableProcessor) invoke(ctx context.Context, records []opencdc.Record) ([]sdk.ProcessedRecord, error) {
+	if bp, ok := p.proc.(sdk.BatchProcessor); ok {
+		out, err := bp.ProcessBatch(ctx, records)
+		switch {
+		case cerrors.Is(err, sdk.ErrNotBatchProcessor):
+			// A wrapper that cannot reach a batch surface underneath: fall back.
+		case err != nil:
+			return nil, p.batchFailed(len(records), err)
+		default:
+			// Invariant 3: a result of the wrong length is neither used nor
+			// partly used, so no record is dropped, duplicated or half-applied.
+			// guard: processor-batch-result-length tests=^TestRunnableProcessor_ProcessBatch_WrongLength
+			if len(out) != len(records) {
+				return nil, p.contractViolation("ProcessBatch", len(records), len(out))
+			}
+			return out, nil
+		}
+	}
+
+	out := p.proc.Process(ctx, records)
+	// Invariant 3: no processor returns more entries than it was given records (a
+	// fan-out is one MultiRecord entry), and the engines have no safe reading of
+	// the surplus. A shorter result stays as it is: the engines retry the records
+	// past it, which the SDK middleware and the standalone host rely on.
+	// guard: processor-result-longer-than-input tests=^TestRunnableProcessor_Process_LongResult
+	if len(out) > len(records) {
+		return nil, p.contractViolation("Process", len(records), len(out))
+	}
+	return out, nil
+}
+
+// contractViolation is the error for a result of the wrong length.
+func (p *RunnableProcessor) contractViolation(call string, in, out int) error {
+	ce := conduiterr.New(panicguard.CodeProcessorBatchContract, fmt.Sprintf(
+		"processor %q returned %d result(s) from %s for %d record(s)", p.ID, out, call, in))
+	ce.Suggestion = "this is a bug in the processor: a call must return exactly one outcome per record " +
+		"(a processed, filtered or error record each; a fan-out is one entry). No result of the call was " +
+		"used and no record was acked. Report it to the processor's maintainers. " +
+		"See docs/operations/processor-batch-contract.md"
+	return ce
+}
+
+// batchFailed is the error for a batch processor that failed as a whole.
+func (p *RunnableProcessor) batchFailed(records int, err error) error {
+	ce := conduiterr.Wrap(panicguard.CodeProcessorBatchFailed, fmt.Sprintf(
+		"processor %q failed to process a batch of %d record(s): %v", p.ID, records, err), err)
+	ce.Suggestion = "the processor reported a failure of the whole batch, not of one record, so no record " +
+		"was acked or marked bad. The pipeline retries the batch under its error recovery; see the cause " +
+		"for what the processor reported. See docs/operations/processor-batch-contract.md"
+	return ce
+}
+
+// rejectAll is the result for a rejected call: the same error at every index, so
+// every record is accounted for and none continues.
+func rejectAll(n int, err error) []sdk.ProcessedRecord {
+	out := make([]sdk.ProcessedRecord, n)
+	for i := range out {
+		out[i] = sdk.ErrorRecord{Error: err}
+	}
+	return out
+}
+
 func (p *RunnableProcessor) Teardown(ctx context.Context) error {
 	err := p.proc.Teardown(ctx)
+	// Released only when Teardown returns: a Teardown abandoned by the engine
+	// (#3479) keeps the instance running, so a restart cannot run a second
+	// plugin beside it. If it does return late, the refusal ends here.
+	p.abandonedGen.CompareAndSwap(p.gen, 0)
 	p.running.Store(false)
 	return err
+}
+
+// MarkTeardownAbandoned records that the engine gave up waiting for this
+// processor's Teardown (panicguard.CodeProcessorTeardownTimeout). Until
+// Teardown returns, MakeRunnableProcessor, Update and Delete fail with
+// panicguard.CodeProcessorTeardownAbandoned instead of the plain
+// ErrProcessorRunning.
+func (p *RunnableProcessor) MarkTeardownAbandoned() {
+	// Stamped with the generation of the run this runnable belongs to (captured
+	// when it was built, before any Teardown of it started). If the instance
+	// was restarted since, runGen has moved and this mark is void: it must not
+	// taint the new run. If the generation still matches, it is the real
+	// abandon and stands.
+	p.abandonedGen.Store(p.gen)
 }
 
 // TeardownForReconfigure tears down the processor plugin WITHOUT clearing the

@@ -60,3 +60,35 @@ var CodePipelineRunning = conduiterr.Register("provisioning.pipeline_running", c
 // pkg/http/api/pipeline_v1.go's ApplyPipeline handler, the only caller that
 // can set allowRestartOnRunning to true.
 var CodeLiveApplyUnauthorized = conduiterr.Register("provisioning.live_apply_unauthorized", codes.FailedPrecondition)
+
+// CodePipelineOriginUnknown is reported (logged at error level with the pipeline
+// id, and set as the pipeline's error) when Init finds a ProvisionTypeConfig
+// pipeline that is not in the pipelines directory and cannot prove who created
+// it. Init keeps the pipeline with its connectors and stored positions and
+// marks it stopped (StatusUserStopped): it is neither deleted nor resumed, since
+// deleting could drop a deployed pipeline's positions and resuming could keep
+// data flowing that someone removed the file to stop. `conduit pipelines apply
+// <file> --yes` records the pipeline as deployed, after which it can be started.
+// See origin.go.
+var CodePipelineOriginUnknown = conduiterr.Register("provisioning.pipeline_origin_unknown", codes.FailedPrecondition)
+
+// CodeRefusedPipelineNotRestarted is raised when an API change was refused
+// after the pipeline had been stopped for it (a position appeared since the
+// preflight), and restarting the pipeline on its old config failed. Nothing
+// was changed and the position is intact, but the pipeline is stopped.
+var CodeRefusedPipelineNotRestarted = conduiterr.Register("provisioning.refused_pipeline_not_restarted", codes.Unavailable)
+
+// CodePipelineStopFailed is raised by ImportAPI when the running pipeline
+// could not be stopped for a change, typically because its source had just
+// failed (#3733). Nothing was changed; a pipeline that was running is started
+// again on its old config, or the answer is CodeRefusedPipelineNotRestarted.
+var CodePipelineStopFailed = conduiterr.Register("provisioning.pipeline_stop_failed", codes.FailedPrecondition)
+
+// CodeConfigNotEnriched is raised by ImportAPI when it is handed a pipeline
+// config that never went through config.Enrich: the DLQ window size or window
+// nack threshold is unset, so the import cannot tell what to store. Every
+// source of a config (YAML provisioning, the pipeline API, a deploy, the Kafka
+// Connect REST adapter) must enrich and validate before importing; this code
+// is the fail-closed answer when one does not, instead of a nil dereference
+// halfway through an import.
+var CodeConfigNotEnriched = conduiterr.Register("provisioning.config_not_enriched", codes.InvalidArgument)

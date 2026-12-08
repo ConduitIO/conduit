@@ -102,7 +102,7 @@ func TestDestinationTask_DoBuffered_Pipelined_AckAfterDurableWrite(t *testing.T)
 		log.append("dest.write")
 		return nil
 	})
-	dest.EXPECT().Ack(ctx).DoAndReturn(func(context.Context) ([]connector.DestinationAck, error) {
+	dest.EXPECT().Ack(gomock.Any()).DoAndReturn(func(context.Context) ([]connector.DestinationAck, error) {
 		log.append("dest.ack")
 		return toDestinationAcks(recs, nil), nil
 	})
@@ -211,7 +211,7 @@ func TestDestinationTask_DoBuffered_Pipelined_CloseFlushesTrailing(t *testing.T)
 	}
 
 	dest.EXPECT().Write(ctx, recs).Return(nil)
-	dest.EXPECT().Ack(ctx).Return(toDestinationAcks(recs, nil), nil)
+	dest.EXPECT().Ack(gomock.Any()).Return(toDestinationAcks(recs, nil), nil)
 	dest.EXPECT().Teardown(ctx).Return(nil)
 
 	is.NoErr(task.Close(ctx))

@@ -1,0 +1,29 @@
+version: "2.2"
+pipelines:
+  - id: orders-cdc
+    status: stopped
+    description: Migrated from Kafka Connect connector "orders-cdc" (io.debezium.connector.postgresql.PostgresConnector) by conduit <VERSION>; report sha256:<REPORT_SHA256>
+    connectors:
+      - id: source
+        type: source
+        plugin: builtin:postgres
+        settings:
+          logrepl.publicationName: conduit_orders_cdc_26919ef9
+          logrepl.slotName: conduit_orders_cdc_26919ef9
+          tables: orders,customers
+          url: ${KC_ORDERS_CDC_SOURCE_URL}
+        processors:
+          - id: smt-topic-guard
+            plugin: error
+            condition: '{{ not (regexMatch "^[a-z0-9_]+$" (index .Metadata "opencdc.collection")) }}'
+            settings:
+              code: smt.record_rejected
+              message: The record's opencdc.collection is not the bare name of a table in the tables setting, so it comes from a table Debezium would not have captured (a publication wider than tables, or a table renamed while running), and the topic Kafka Connect gives it is unknown.
+          - id: smt-dropAudit
+            plugin: filter
+            condition: '{{ regexMatch "^(?:shop\\.public\\.cust.*)\x24" (printf "shop.public.%s" (index .Metadata "opencdc.collection")) }}'
+      - id: destination
+        type: destination
+        plugin: builtin:kafka
+        settings:
+          servers: ${KC_ORDERS_CDC_DESTINATION_SERVERS}

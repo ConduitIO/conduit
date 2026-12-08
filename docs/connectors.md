@@ -14,7 +14,7 @@
 
 > [!IMPORTANT]  
 > The content of this page has been moved to Conduit's documentation website
-> [here](https://conduitdata.io/docs/core-concepts#built-in-connector), and [here](/docs/using/connectors/additional-built-in-plugins).
+> [here](https://conduitdata.io/docs/core-concepts#built-in-connector), and [here](https://conduitdata.io/docs/using/connectors/additional-built-in-plugins).
 
 ### Standalone connectors
 

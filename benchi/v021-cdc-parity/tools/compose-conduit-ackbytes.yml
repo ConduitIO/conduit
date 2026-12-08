@@ -1,0 +1,51 @@
+# Byte-cap arms, file shape (ackbytes-<arm>-<N>t; #3446, design doc
+# 20261130-bounded-source-ack-backlog.md, "Benchmark plan and gate"). The
+# conduit-<N>t arm (compose-conduit-50t.yml) with three differences:
+#
+#   image          ACKBYTES_IMAGE, set by run.sh per arm: conduit-bench:ackbytes-<arm>,
+#                  built from a fresh scratch copy of the arm's ref with the arm's
+#                  patch applied. The `:?` makes compose refuse to start when it is
+#                  unset, so an arm can never fall back to some other image.
+#   container_name cdcparity-conduit-ackbytes for every byte-cap arm (one arm runs
+#                  at a time), so the gauge-check hook in ../bench.yml has one
+#                  container to exec into.
+#   gauge check    ../scripts/ackbytes-gauge-check.sh mounted at /ackbytes, and
+#                  the values the arm requested in ACKBYTES_EXPECT_*. Empty for
+#                  the `main` controls, which the hook does not run on.
+services:
+  conduit:
+    image: ${ACKBYTES_IMAGE:?ACKBYTES_IMAGE is set by run.sh for the ackbytes arms}
+    container_name: cdcparity-conduit-ackbytes
+    # Built locally and never pushed; benchi's `docker compose pull` must not
+    # try to fetch it.
+    pull_policy: never
+    # sh -c + exec so signals reach conduit; see compose-conduit-50t.yml for
+    # CONDUIT_GO_ENV, CONDUIT_ENGINE_ARGS, CONDUIT_LOG_ARGS and CONDUIT_EXTRA_ARGS.
+    command:
+      - sh
+      - -c
+    # The startup-guard flags are LITERAL, as in every Conduit arm (see
+    # compose-conduit-50t.yml): both APIs on loopback (api.token_required), and
+    # /sink allowed for the file destination. The gauge check reads /metrics
+    # from inside this container, so loopback is enough.
+      - ${CONDUIT_GO_ENV:-} exec /app/conduit run --pipelines.path /app/pipelines --api.http.address 127.0.0.1:8080 --api.grpc.address 127.0.0.1:8084 --connectors.file.allowed-dirs /sink ${CONDUIT_ENGINE_ARGS:-} ${CONDUIT_LOG_ARGS:-} ${CONDUIT_EXTRA_ARGS:-}
+    stop_grace_period: 60s
+    environment:
+      ACKBYTES_EXPECT_CAP: "${ACKBYTES_EXPECT_CAP:-}"
+      ACKBYTES_EXPECT_FLUSH: "${ACKBYTES_EXPECT_FLUSH:-}"
+      ACKBYTES_EXPECT_SOURCES: "${ACKBYTES_EXPECT_SOURCES:-}"
+    volumes:
+      - ${PROF_DIR:-/tmp/cdcparity-prof}:/prof
+      - ../pipelines/conduit-multitable.yml:/app/pipelines/conduit-multitable.yml:ro
+      - ../scripts/ackbytes-gauge-check.sh:/ackbytes/gauge-check.sh:ro
+      - cdcparity-sink:/sink
+    networks:
+      - benchi
+
+volumes:
+  cdcparity-sink:
+    external: true
+
+networks:
+  benchi:
+    external: true

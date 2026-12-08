@@ -1,0 +1,250 @@
+{
+  "reportVersion": 1,
+  "generator": {
+    "conduit": "<VERSION>",
+    "rules": [
+      {
+        "class": "(shared)",
+        "rulesVersion": 1,
+        "upstream": {
+          "name": "kafka",
+          "version": "4.2"
+        }
+      },
+      {
+        "class": "io.confluent.connect.elasticsearch.ElasticsearchSinkConnector",
+        "rulesVersion": 1,
+        "upstream": {
+          "name": "confluent",
+          "version": "16.0.0"
+        }
+      }
+    ]
+  },
+  "summary": {
+    "connectors": 1,
+    "keys": 11,
+    "translated": 6,
+    "approximated": 2,
+    "unsupported": 3,
+    "blocking": 7
+  },
+  "connectors": [
+    {
+      "name": "es-malformed-warn",
+      "class": "io.confluent.connect.elasticsearch.ElasticsearchSinkConnector",
+      "role": "sink",
+      "pipeline": "pipelines/es-malformed-warn.yaml",
+      "pipelineStatus": "stopped",
+      "target": {
+        "source": "builtin:kafka",
+        "destination": "elasticsearch"
+      },
+      "entries": [
+        {
+          "key": "connector.class",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/connector.class"
+          },
+          "reason": "Selects the rule file and the Conduit plugins.",
+          "blocking": false
+        },
+        {
+          "key": "tasks.max",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/tasks.max"
+          },
+          "reason": "One task, one reader.",
+          "blocking": false
+        },
+        {
+          "key": "topics",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/topics"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/topics"
+          },
+          "reason": "Kafka Connect trims the list and splits it on commas with surrounding whitespace; written the same way.",
+          "blocking": false
+        },
+        {
+          "key": "key.converter",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/key.converter"
+          },
+          "code": "kc.key_unsupported",
+          "reason": "This converter is not translated by this version of migrate; the wire format of keys would differ.",
+          "fix": "Keep this connector on Kafka Connect until migrate translates the converter.",
+          "blocking": true
+        },
+        {
+          "key": "value.converter",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/value.converter"
+          },
+          "code": "kc.key_unsupported",
+          "reason": "This converter is not translated by this version of migrate; the wire format of values would differ.",
+          "fix": "Keep this connector on Kafka Connect until migrate translates the converter.",
+          "blocking": true
+        },
+        {
+          "key": "value.converter.schemas.enable",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/value.converter.schemas.enable"
+          },
+          "code": "kc.key_unsupported",
+          "reason": "A converter setting; the converter itself is reported on value.converter.",
+          "fix": "None beyond the value.converter entry.",
+          "blocking": false
+        },
+        {
+          "key": "connection.url",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/connection.url"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/1/settings/host"
+          },
+          "reason": "The cluster URL, written as the destination's host after the central connection check: one http or https URL (a URL with no scheme is http, as the Confluent connector reads it), no credentials, query, fragment or path. A list of URLs, a URL with credentials, or one that fails the check is refused.",
+          "blocking": false
+        },
+        {
+          "key": "write.method",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/write.method"
+          },
+          "reason": "UPSERT creates the document or merges the record into it; the destination sends an update with doc_as_upsert, which does the same.",
+          "blocking": false
+        },
+        {
+          "key": "schema.ignore",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/schema.ignore"
+          },
+          "reason": "Elasticsearch infers the mapping from the data (dynamic mapping), which is what the destination relies on.",
+          "blocking": false
+        },
+        {
+          "key": "behavior.on.malformed.documents",
+          "status": "approximated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/behavior.on.malformed.documents"
+          },
+          "code": "kc.target_capability_missing",
+          "reason": "A rejected bulk item sends the rest of its batch to the dead letter queue too (the destination nacks the failed record and every record after it, including ones Elasticsearch stored), where Kafka Connect skips only the bad document. No connector capability for per-item nack exists yet.",
+          "fix": "Keep the default (fail) so a rejected item stops the pipeline, or keep this connector on Kafka Connect until the destination nacks per item.",
+          "blocking": true
+        },
+        {
+          "key": "drop.invalid.message",
+          "status": "approximated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/drop.invalid.message"
+          },
+          "code": "kc.target_capability_missing",
+          "reason": "A rejected bulk item sends the rest of its batch to the dead letter queue too (the destination nacks the failed record and every record after it, including ones Elasticsearch stored), where Kafka Connect skips only the bad document. No connector capability for per-item nack exists yet.",
+          "fix": "Keep the default (fail) so a rejected item stops the pipeline, or keep this connector on Kafka Connect until the destination nacks per item.",
+          "blocking": true
+        }
+      ],
+      "notes": [
+        {
+          "code": "kc.delivery_semantics_differ",
+          "reason": "The elasticsearch destination does not retry a failed bulk request (its retries setting is never read, connector#155), so a transient Elasticsearch error stops the pipeline until it is restarted, where Kafka Connect retries max.retries times first. A bulk item Elasticsearch rejects stops the pipeline too: the destination nacks that record and every record after it in the batch, including ones Elasticsearch stored, and the default dead letter queue has threshold 0. Nothing is acked before Elasticsearch has answered, so no record is dropped.",
+          "fix": "None needed; restart the pipeline after a transient failure, and see pipelines.error-recovery.max-same-record-retries for a bound on replays.",
+          "blocking": false,
+          "rule": "elasticsearch-sink/notes/kc.delivery_semantics_differ"
+        },
+        {
+          "code": "kc.setting_required",
+          "reason": "The elasticsearch destination requires version (5, 6, 7 or 8), and no Kafka Connect key says it: the Confluent connector asks the cluster. migrate never connects to the cluster, so the pipeline references ${KC_ES_MALFORMED_WARN_ES_VERSION}.",
+          "fix": "Set KC_ES_MALFORMED_WARN_ES_VERSION to the major version of the Elasticsearch cluster (see secrets.env.template).",
+          "blocking": true,
+          "rule": "elasticsearch-sink/version"
+        },
+        {
+          "code": "kc.default_differs",
+          "reason": "Kafka Connect reads a sink's topics in the consumer group connect-<name>, and the Kafka source defaults to a new random group. groupID is set to connect-es-malformed-warn, so the pipeline resumes from the offsets the Kafka Connect sink committed to that group.",
+          "blocking": false,
+          "rule": "sink-consumer-defaults/groupID"
+        },
+        {
+          "code": "kc.default_differs",
+          "reason": "Kafka Connect's consumer defaults auto.offset.reset to earliest, and the Kafka source defaults to the end of each partition. readFromBeginning is set to true: a partition the group has no committed offset for is read from its first record, as Kafka Connect does, and a partition with a committed offset resumes from it.",
+          "blocking": false,
+          "rule": "sink-consumer-defaults/readFromBeginning"
+        },
+        {
+          "code": "kc.consumer_group_shared",
+          "reason": "The pipeline's Kafka source reads in the consumer group connect-es-malformed-warn, the group the Kafka Connect sink commits its offsets to, and resumes from them. While the Kafka Connect connector is still running, both consumers are in the group and Kafka splits the partitions between them, so neither sees every record. Records the sink processed after its last committed offset are read again, so they can reach the destination twice.",
+          "fix": "Stop the Kafka Connect connector (PUT /connectors/<name>/stop, or delete it; pausing keeps its group membership) and wait until kafka-consumer-groups --describe --group connect-es-malformed-warn lists no members, then start the pipeline.",
+          "blocking": false,
+          "rule": "sink-consumer-defaults/cutover"
+        },
+        {
+          "code": "kc.setting_required",
+          "reason": "The builtin:kafka source requires servers, and no key of the Kafka Connect config sets it; the pipeline references ${KC_ES_MALFORMED_WARN_SOURCE_SERVERS} instead.",
+          "fix": "Set KC_ES_MALFORMED_WARN_SOURCE_SERVERS in the environment (see secrets.env.template), or pass the worker file with --worker if it holds bootstrap.servers.",
+          "blocking": true,
+          "rule": "required/source/servers"
+        },
+        {
+          "code": "kc.default_differs",
+          "reason": "behavior.on.null.values is absent, so Kafka Connect fails the task at a tombstone (a record with a key and a null value). The destination writes a tombstone as an upsert with an empty payload under its key and continues; it never deletes.",
+          "fix": "Set behavior.on.null.values and read the entry it produces, or accept that tombstones are written as empty-payload upserts with --accept-gaps.",
+          "blocking": true,
+          "rule": "elasticsearch-sink/defaults/behavior.on.null.values"
+        },
+        {
+          "code": "kc.default_differs",
+          "reason": "batch.size is absent, so Kafka Connect sends bulk requests of 2000 records. The destination batches by default at sdk.batch.size 1000 (one _bulk request per batch).",
+          "fix": "None needed; set batch.size to carry a value over.",
+          "blocking": false,
+          "rule": "elasticsearch-sink/defaults/batch.size"
+        },
+        {
+          "code": "kc.default_differs",
+          "reason": "linger.ms is absent, so Kafka Connect waits at most 1 ms for a pending batch to fill. The destination's sdk.batch.delay is 1s, so a record can wait up to a second under light load.",
+          "fix": "None needed; set linger.ms to carry a value over.",
+          "blocking": false,
+          "rule": "elasticsearch-sink/defaults/linger.ms"
+        },
+        {
+          "code": "kc.default_differs",
+          "reason": "Kafka Connect does not retry a failed operation by default (errors.retry.timeout=0). Conduit restarts a failed pipeline through pipeline recovery, so a transient failure that stopped the connector may not stop the pipeline.",
+          "blocking": false,
+          "rule": "shared/defaults/errors.retry.timeout"
+        },
+        {
+          "code": "kc.default_differs",
+          "reason": "Kafka Connect's default header converter types header values; Conduit carries headers as metadata strings.",
+          "blocking": false,
+          "rule": "shared/defaults/header.converter"
+        }
+      ],
+      "transforms": []
+    }
+  ],
+  "acceptedGaps": []
+}

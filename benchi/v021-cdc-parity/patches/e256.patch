@@ -1,0 +1,11 @@
+--- a/pkg/connector/source.go
++++ b/pkg/connector/source.go
+@@ -1480,7 +1480,7 @@
+ // arms have run. See
+ // docs/design-documents/20261130-bounded-source-ack-backlog.md, "Amendment: a
+ // byte bound".
+-const DefaultSourceAckBacklogBytes = 128 << 20
++const DefaultSourceAckBacklogBytes = 256 << 20
+ 
+ // ackBytesCap is the byte bound admitAck reads. The cap gauge is set from the
+ // same accessor, so what the harness scrapes is what admission uses.

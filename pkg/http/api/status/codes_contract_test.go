@@ -177,6 +177,14 @@ func contractCorpus() []contractCase {
 			wantReason: orchestrator.CodePipelineHasConnectorsAttached.Reason(),
 		},
 		{
+			name:       "orchestrator: pipeline config busy (migrated at origination)",
+			fn:         PipelineError,
+			err:        conduiterr.Wrap(orchestrator.CodePipelineConfigBusy, "another change to the pipeline is in progress", orchestrator.ErrPipelineConfigBusy),
+			wantCode:   codes.Aborted,
+			migrated:   true,
+			wantReason: orchestrator.CodePipelineConfigBusy.Reason(),
+		},
+		{
 			name:       "orchestrator: pipeline has processors attached (migrated at origination)",
 			fn:         PipelineError,
 			err:        conduiterr.Wrap(orchestrator.CodePipelineHasProcessorsAttached, "pipeline has processors attached", orchestrator.ErrPipelineHasProcessorsAttached),
@@ -241,6 +249,13 @@ func contractCorpus() []contractCase {
 			name:     "not yet migrated: cerrors.ErrEmptyID",
 			fn:       PipelineError,
 			err:      cerrors.ErrEmptyID,
+			wantCode: codes.InvalidArgument,
+			migrated: false,
+		},
+		{
+			name:     "not yet migrated: pipeline.ErrInvalidDLQConfig",
+			fn:       PipelineError,
+			err:      cerrors.Errorf("DLQ plugin must be provided: %w", pipeline.ErrInvalidDLQConfig),
 			wantCode: codes.InvalidArgument,
 			migrated: false,
 		},

@@ -475,6 +475,9 @@ class Modules(unittest.TestCase):
         # #3208 was a conduit-connector-sdk bump that fixed a source `Run`
         # `tomb.Go` race: a bump genuinely can be a data-path change.
         self.assertIn("github.com/conduitio/conduit-connector-sdk", mods)
+        # pgx's codecs encode and decode every value the built-in Postgres
+        # connector moves; it is also excluded from Dependabot auto-merge.
+        self.assertIn("github.com/jackc/pgx", mods)
 
     # --- the floor itself --------------------------------------------------
 
@@ -659,8 +662,24 @@ case "$url" in
         > "$data/poststatuses-$sha.new"
       mv "$data/poststatuses-$sha.new" "$data/poststatuses-$sha"
       exit 0 ;;
+  *"/issues/"*"/labels"*)
+      # labels-fail makes the REST label call fail, as a token without
+      # `issues: write` would.
+      [ -f "$data/labels-fail" ] && { echo "gh: HTTP 403: Resource not accessible by integration" >&2; exit 1; }
+      printf 'LABEL %s\n' "$*" >> "$log"; exit 0 ;;
 esac
-printf 'CMD %s\n' "$*" >> "$log"   # gh label create, gh pr edit
+# `gh pr edit` as the real one behaves: the workflow token's refusal on stderr
+# (run 47865160327), or the PR URL it prints on success. With neither file it
+# refuses, as the workflow token (`pull-requests: read`) does for the GraphQL
+# mutation `gh pr edit --add-label` runs, so a script that still uses it fails
+# the label tests.
+if [ "$1 $2" = "pr edit" ]; then
+  [ -f "$data/edit-stderr" ] && { cat "$data/edit-stderr" >&2; exit 1; }
+  [ -f "$data/edit-stdout" ] && { cat "$data/edit-stdout"; exit 0; }
+  echo "GraphQL: Resource not accessible by integration (addLabelsToLabelable)" >&2
+  exit 1
+fi
+printf 'CMD %s\n' "$*" >> "$log"   # gh label create
 exit 0
 """
 
@@ -721,12 +740,14 @@ class Shell:
         with open(os.path.join(self.data, "list"), "w") as f:
             f.write("".join(f"{n}\n" for n in numbers))
 
-    def run(self, script, *args):
+    def run(self, script, *args, **extra_env):
         env = dict(os.environ, PATH=os.path.join(self.d, "bin") + os.pathsep + os.environ["PATH"],
                    RUNNER_TEMP=os.path.join(self.d, "tmp"),
                    GITHUB_STEP_SUMMARY=os.path.join(self.d, "summary"),
                    GITHUB_SERVER_URL="https://github.com", GITHUB_RUN_ID="1",
                    REPO="o/r", SIGNERS="devarismeroxa")
+        env.pop("REVIEWERS", None)  # only what the test passes
+        env.update(extra_env)
         return subprocess.run(["bash", os.path.join(self.scripts, script), *args],
                               cwd=self.d, env=env, capture_output=True, text=True)
 
@@ -760,6 +781,31 @@ class StatusScript(unittest.TestCase):
             r = sh.run("tier1_status.sh", "7")
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("state=success", sh.posted())
+
+    def test_a_listed_reviewers_approve_counts_end_to_end(self):
+        # #3448: the fresh review session posted from devarispbrown, which
+        # GitHub lists as CONTRIBUTOR, so its approve was ignored and the PR
+        # could not pass. REVIEWERS must reach tier1_review.py's --reviewers.
+        comments = [c("Review: approve @ " + HEAD[:8], who="devarispbrown", assoc="CONTRIBUTOR", at=at(1)),
+                    c("Sign-off @ " + HEAD[:8], at=at(2))]
+        for reviewers, want in (("", "state=failure"), ("devarispbrown", "state=success")):
+            with self.subTest(reviewers=reviewers), tempfile.TemporaryDirectory() as d:
+                sh = Shell(d)
+                sh.add_pr(7, body="Risk tier: Tier 1", head=HEAD, comments=comments)
+                r = sh.run("tier1_status.sh", "7", REVIEWERS=reviewers)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn(want, sh.posted())
+
+    def test_a_listed_reviewer_cannot_sign_off(self):
+        # Trusting a login's verdicts does not make it a signer.
+        comments = [c("Review: approve @ " + HEAD[:8], at=at(1)),
+                    c("Sign-off @ " + HEAD[:8], who="devarispbrown", assoc="CONTRIBUTOR", at=at(2))]
+        with tempfile.TemporaryDirectory() as d:
+            sh = Shell(d)
+            sh.add_pr(7, body="Risk tier: Tier 1", head=HEAD, comments=comments)
+            sh.run("tier1_status.sh", "7", REVIEWERS="devarispbrown")
+            self.assertIn("state=failure", sh.posted())
+            self.assertIn("Sign-off", sh.posted())
 
     def test_the_script_passes_the_module_list_and_the_default_branch_codeowners(self):
         # Unwired, every dependency bump is Tier 1 (fail closed) instead of
@@ -852,10 +898,54 @@ class StatusScript(unittest.TestCase):
             r = sh.run("tier1_status.sh", "7")
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("state=failure", sh.posted())
-            self.assertIn("add-label do-not-merge", sh.posted())
+            label = "LABEL api -X POST repos/o/r/issues/7/labels -f labels[]=do-not-merge"
+            self.assertIn(label, sh.posted())
             sh.run("tier1_status.sh", "7")  # unchanged verdict
-            self.assertEqual(sh.posted().count("add-label do-not-merge"), 2)
+            self.assertEqual(sh.posted().count(label), 2)
             self.assertEqual(sh.posted().count("state=failure"), 1)
+
+    def test_the_label_goes_through_rest_not_gh_pr_edit(self):
+        # `gh pr edit --add-label` is a GraphQL mutation the workflow token is
+        # refused (it holds `issues: write`, not `pull-requests: write`), and its
+        # error was swallowed, so do-not-merge was never applied. The fake `gh`
+        # refuses `pr edit` the same way; only the REST issues endpoint works.
+        with tempfile.TemporaryDirectory() as d:
+            sh = Shell(d)
+            sh.add_pr(7, body="Risk tier: Tier 1", head=HEAD, comments=[changes_needed()])
+            r = sh.run("tier1_status.sh", "7")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("repos/o/r/issues/7/labels", sh.posted())
+            self.assertNotIn("addLabelsToLabelable", r.stderr)
+
+    def test_a_failed_label_call_fails_the_run_but_keeps_the_verdict(self):
+        # Fail closed: the run exits 1 (the per-PR job goes red, the backfill
+        # counts the PR undecided), and the posted `failure` is left standing,
+        # not replaced by the trap's `error`.
+        with tempfile.TemporaryDirectory() as d:
+            sh = Shell(d)
+            sh.add_pr(7, body="Risk tier: Tier 1", head=HEAD, comments=[changes_needed()])
+            open(os.path.join(sh.data, "labels-fail"), "w").close()
+            r = sh.run("tier1_status.sh", "7")
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("state=failure", sh.posted())
+            self.assertNotIn("state=error", sh.posted())
+            self.assertIn("do-not-merge label was not applied", r.stderr)
+            self.assertIn("do-not-merge label was not applied", sh.summary())
+
+    def test_a_verdict_without_the_label_flag_makes_no_label_call(self):
+        with tempfile.TemporaryDirectory() as d:
+            sh = Shell(d)
+            sh.add_pr(7)
+            open(os.path.join(sh.data, "labels-fail"), "w").close()
+            r = sh.run("tier1_status.sh", "7")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertNotIn("/labels", sh.posted())
+
+
+def changes_needed():
+    return {"id": 1, "body": f"Review: changes-needed @ {HEAD[:7]}",
+            "created_at": "2026-10-21T00:00:01Z", "updated_at": "2026-10-21T00:00:01Z",
+            "author_association": "OWNER", "user": {"login": "devarismeroxa"}}
 
 
 @unittest.skipUnless(shutil.which("jq") and shutil.which("bash"), "needs jq and bash")
@@ -945,6 +1035,30 @@ class Backfill(unittest.TestCase):
             sh.add_pr(11, body="Risk tier: Tier 1", head=new)
             sh.run("tier1_backfill.sh")
             self.assertIn(f"statuses/{new}", sh.posted())
+
+    def test_output_around_the_verdict_line_does_not_break_provenance(self):
+        # Every scheduled backfill from 2026-12-03 to 12-07 went red this way:
+        # `gh pr edit --add-label` printed "GraphQL: Resource not accessible by
+        # integration" first, the 2>&1 capture made it line 1, the sha parse
+        # read nothing, and provenance refused each changes-needed PR with
+        # "not a sha: ''". A successful `gh pr edit` prints the PR URL to
+        # stdout, which broke the same parse.
+        for name, text in (("edit-stderr", "GraphQL: Resource not accessible by integration "
+                                           "(addLabelsToLabelable)\n"),
+                           ("edit-stdout", "https://github.com/o/r/pull/7\n")):
+            with tempfile.TemporaryDirectory() as d:
+                sh = Shell(d)
+                sh.add_pr(7, body="Risk tier: Tier 1", head=HEAD, comments=[
+                    {"id": 1, "body": f"Review: changes-needed @ {HEAD[:7]}",
+                     "created_at": "2026-10-21T00:00:01Z", "updated_at": "2026-10-21T00:00:01Z",
+                     "author_association": "OWNER", "user": {"login": "devarismeroxa"}}])
+                sh.open_prs(7)
+                with open(os.path.join(sh.data, name), "w") as f:
+                    f.write(text)
+                r = sh.run("tier1_backfill.sh")
+                self.assertEqual(r.returncode, 0, name + ": " + r.stderr + r.stdout)
+                self.assertNotIn("not a sha", r.stderr, name)
+                self.assertIn("0 undecided, 0 suspect", r.stdout, name)
 
 
 @unittest.skipUnless(shutil.which("jq") and shutil.which("bash"), "needs jq and bash")
@@ -1120,6 +1234,12 @@ class Workflow(unittest.TestCase):
         self.assertIn("ONLY_PR: ${{ inputs.pr }}", self.text)
         self.assertNotIn("${{ inputs.pr }}\"", self.text)
         self.assertNotIn("tier1_backfill.sh ${{", self.text)
+
+    def test_both_jobs_trust_the_review_account_and_only_meroxa_signs(self):
+        # Both jobs decide with the same lists, or the nightly backfill would
+        # undo what the per-PR job posted.
+        self.assertEqual(self.text.count("REVIEWERS: devarispbrown\n"), 2)
+        self.assertEqual(self.text.count("SIGNERS: devarismeroxa\n"), 2)
 
     def test_both_jobs_run_the_gate_tests_first(self):
         self.assertEqual(self.text.count("python3 -m unittest -v test_tier1_review"), 2)

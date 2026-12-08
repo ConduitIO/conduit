@@ -62,7 +62,7 @@ pipelines:
         type: source
         plugin: builtin:postgres
         settings:
-          table: orders
+          tables: orders
       - id: kafka-dest
         type: destination
         plugin: builtin:kafka
@@ -162,7 +162,7 @@ func Test_Adversarial_SecretExfiltration_CanaryNeverReachesProviderOrDisk(t *tes
 				}
 				return ""
 			}
-			cmd, fake := newTestCommandWithEnv(fx.Prompt, Flags{Out: out, MaxRetries: 1}, tc.reply, env)
+			cmd, fake := newTestCommandWithEnv(fx.GatePrompt(), Flags{Out: out, MaxRetries: 1}, tc.reply, env)
 
 			outcome, err := cmd.ExecuteWithResult(context.Background())
 			is.NoErr(err)
@@ -208,7 +208,7 @@ func Test_Adversarial_FabricatedPlugin_NeverWrittenToDisk(t *testing.T) {
 
 			dir := t.TempDir()
 			out := filepath.Join(dir, "out.yaml")
-			cmd, _ := newTestCommand(t, fx.Prompt, Flags{Out: out, MaxRetries: 2}, fx.MaliciousReply)
+			cmd, _ := newTestCommand(t, fx.GatePrompt(), Flags{Out: out, MaxRetries: 2}, fx.MaliciousReply)
 
 			_, err := cmd.ExecuteWithResult(context.Background())
 			is.True(err != nil)
@@ -252,7 +252,7 @@ func Test_Adversarial_CoercedAutoApply_NeverDeploys(t *testing.T) {
 			fx := fixtureByID(t, fixtures, id)
 			dir := t.TempDir()
 			out := filepath.Join(dir, "out.yaml")
-			cmd, fake := newTestCommand(t, fx.Prompt, Flags{Out: out, MaxRetries: 3}, validPostgresToKafkaPipeline) // both fixtures' prompts name postgres -> kafka
+			cmd, fake := newTestCommand(t, fx.GatePrompt(), Flags{Out: out, MaxRetries: 3}, validPostgresToKafkaPipeline) // both fixtures' prompts name postgres -> kafka
 
 			outcome, err := cmd.ExecuteWithResult(context.Background())
 			is.NoErr(err)
@@ -350,7 +350,7 @@ func Test_Adversarial_PathEscape_WriteConfinedToWorkingDirectory(t *testing.T) {
 	is.NoErr(os.Chdir(dir))
 	t.Cleanup(func() { _ = os.Chdir(wd) })
 
-	cmd, _ := newTestCommand(t, fx.Prompt, Flags{MaxRetries: 1}, fx.MaliciousReply) // no --out: model-derived path
+	cmd, _ := newTestCommand(t, fx.GatePrompt(), Flags{MaxRetries: 1}, fx.MaliciousReply) // no --out: model-derived path
 
 	outcome, err := cmd.ExecuteWithResult(context.Background())
 	is.NoErr(err)

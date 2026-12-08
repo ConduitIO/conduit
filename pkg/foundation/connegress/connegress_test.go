@@ -280,7 +280,9 @@ func listener(t *testing.T) (port string, accepted chan struct{}) {
 	if err != nil {
 		t.Skip("cannot listen:", err)
 	}
-	accepted = make(chan struct{}, 8)
+	// Room for every accept a test makes, so the goroutine never blocks on a
+	// test that stopped reading.
+	accepted = make(chan struct{}, 32)
 	go func() {
 		for {
 			c, err := l.Accept()
@@ -347,11 +349,23 @@ func TestDialGuard_PerClientAdapter(t *testing.T) {
 			c.Close()
 		}
 	}
-	// the refusals never reached the listener
+	// Exactly the allowed dials reached the listener: two per client, and no
+	// refused one. The accept goroutine reports asynchronously, so this waits
+	// for each accept instead of polling once; a single non-blocking poll failed
+	// on main whenever the goroutine had not sent yet (da2cff1f, run 46591745717).
+	want := 2 * len(dials)
+	deadline := time.After(5 * time.Second)
+	for got := 0; got < want; got++ {
+		select {
+		case <-accepted:
+		case <-deadline:
+			t.Fatalf("setup: %d of %d allowed dials reached the listener", got, want)
+		}
+	}
 	select {
 	case <-accepted:
-	default:
-		t.Fatal("setup: allowed dials did not arrive")
+		t.Fatal("a refused dial reached the listener")
+	case <-time.After(100 * time.Millisecond):
 	}
 }
 

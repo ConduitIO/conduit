@@ -32,6 +32,7 @@ import (
 	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/base64"
 	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/cohere"
 	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/custom"
+	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/debezium"
 	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/field"
 	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/flatten"
 	"github.com/conduitio/conduit/pkg/plugin/processor/builtin/impl/json"
@@ -55,6 +56,7 @@ var DefaultBuiltinProcessors = map[string]ProcessorPluginConstructor{
 	"cohere.embed":        Constructor(cohere.NewEmbedProcessor),
 	"cohere.rerank":       Constructor(cohere.NewRerankProcessor),
 	"custom.javascript":   Constructor(custom.NewJavascriptProcessor),
+	"debezium.encode":     Constructor(debezium.NewProcessor),
 	"error":               Constructor(impl.NewErrorProcessor),
 	"filter":              Constructor(impl.NewFilterProcessor),
 	"field.convert":       Constructor(field.NewConvertProcessor),
@@ -296,11 +298,18 @@ func (r *Registry) NewProcessor(_ context.Context, fullName plugin.FullName, id 
 	// without the middleware applied.
 	// This is done by Conduit only for the built-in processors.
 	// In the standalone processors, the Run() method adds the middleware.
+	//
+	// Whether the processor has the batch surface is decided here, on the
+	// processor itself: the SDK middleware wrappers implement ProcessBatch
+	// whatever they wrap.
+	_, hasBatch := p.(sdk.BatchProcessor)
 	p = sdk.ProcessorWithMiddleware(p, sdk.DefaultProcessorMiddleware(p.MiddlewareOptions()...)...)
 	// attach processor ID for logs and this runtime's schema service
-	p = newProcessorWithID(p, id, r.schemaService)
-
-	return p, nil
+	withID := newProcessorWithID(p, id, r.schemaService)
+	if hasBatch {
+		return &batchProcessorWithID{processorWithID: withID}, nil
+	}
+	return withID, nil
 }
 
 func (r *Registry) List() map[plugin.FullName]sdk.Specification {

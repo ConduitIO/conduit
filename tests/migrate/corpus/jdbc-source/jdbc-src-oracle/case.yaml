@@ -1,0 +1,31 @@
+schemaVersion: 1
+id: jdbc-src-oracle
+family: jdbc-source
+description: >-
+  Oracle from the connect-jdbc README. Oracle is not a database the migration has a source for: connection.url blocks and a blocking kc.connector_class_unsupported note says no source is configured; nothing is translated.
+provenance:
+  source: vendor-doc
+  ref: https://github.com/confluentinc/demo-scene/blob/99eb25331878428b5d494fbcc07dcaba08a7379e/connect-jdbc/README.adoc
+  license: Apache-2.0
+  copyright: Confluent, Inc. and demo-scene contributors
+  modifications:
+    - "connection.url host rewritten to oracle.internal.example"
+    - "connection.password replaced with a PLACEHOLDER_SECRET_ canary"
+    - "the curl wrapper removed, the JSON body kept; numbers written as strings"
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {kafka-connect-jdbc: "10.9.10", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  notes: [kc.output_shape_differs, kc.connector_class_unsupported, kc.setting_required, kc.converter_unknown, kc.secret_plaintext]
+  entries:
+    - {key: connection.url, status: unsupported, blocking: true, code: kc.key_unsupported}
+    - {key: table.whitelist, status: unsupported, blocking: true, code: kc.key_unsupported}
+    - {key: mode, status: approximated, blocking: true, code: kc.key_approximated}
+covers:
+  - class: io.confluent.connect.jdbc.JdbcSourceConnector
+    keys: [connection.url, table.whitelist, mode]
+emits:
+  - {plugin: builtin:postgres, role: source}
+  - {plugin: builtin:kafka, role: destination}
+run: {tier: offline}

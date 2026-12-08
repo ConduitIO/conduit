@@ -14,7 +14,8 @@ Removes the multi-source guard in `buildSourceTasks` (`pkg/lifecycle-poc/service
 previously rejected any pipeline with more than one source connector. In its place:
 
 - **One `funnel.Worker` per source.** Each worker owns its own source, its own per-connector
-  processors, and its own DLQ. Nothing new needed to be built for this part — each worker was
+  processors, and a handle on the pipeline's one shared DLQ. Nothing new needed to be built for this part — each worker
+  was
   already its own terminal acker; the only change is that `runPipeline` now spawns N of them instead
   of one.
 - **A new `funnel.Sink` type** owns the shared, destination-side portion of the task graph
@@ -24,8 +25,8 @@ previously rejected any pipeline with more than one source connector. In its pla
   that (a) excludes the shared subtree from an individual `Worker`'s `Open`/`Close` walk and (b)
   serializes concurrent workers' entry into it, since a destination's single gRPC stream requires a
   single writer.
-- **Per-source DLQ naming** (`pl.ID+"-"+sourceID+"-dlq"`), since N sources can no longer share the
-  single fixed `pl.ID+"-dlq"` name.
+- **One DLQ per pipeline, shared by every worker** (`pl.ID+"-dlq"`, as on classic). This slice first
+  built one DLQ per source; that was wrong and is superseded, see "One DLQ per pipeline".
 - **Status aggregation**: N workers' terminal outcomes feed one `tomb.Tomb`; the existing
   single-worker cleanup switch in `runPipeline` turns out to generalize to N workers without any
   logic changes, for a specific structural reason explained below.
@@ -72,7 +73,7 @@ destination concurrently.
 `buildSourceTasks` (`service.go`) drops its guard and returns one `sourceTaskSet{sourceID, tasks}`
 per source connector, instead of erroring past the first. `buildRunnablePipeline` builds one
 `funnel.Worker` per `sourceTaskSet`, each with its own per-source `TaskNode` prefix (source task +
-that connector's own processors) and its own DLQ (see "Per-source DLQ naming").
+that connector's own processors) and the pipeline's shared DLQ (see "One DLQ per pipeline").
 `runnablePipeline`'s single `w *funnel.Worker` field becomes `workers []*funnel.Worker` (with a
 parallel `sourceIDs []string` for diagnostics), and a new `sink *funnel.Sink` field holds the one
 shared destination-side subtree.
@@ -489,58 +490,44 @@ actual production entry point. Closed by four new Service-level tests in `servic
 source's worker, not just the failing one, across an actual restart), and
 `TestServiceLifecycle_NSource_OneSourceFinishesGracefully_StaysRunningUntilAllExit`.
 
-### Per-source DLQ naming
+### One DLQ per pipeline (supersedes "per-source DLQ", #3500 and #3501)
 
-`buildDLQ` named the DLQ connector `pl.ID+"-dlq"` — with N sources, N `buildDLQ` calls would try to
-create N connectors with the _identical_ ID. It initially became `pl.ID+"-"+sourceID+"-dlq"`; **L1
-(adversarial review of #2734, fixed)** found that format double-embedded the pipeline ID: a
-provisioned connector ID is already `pipelineID+":"+name` (`pkg/provisioning/config/enrich.go`'s
-`enrichConnectors`), so `sourceID` itself already contains `pl.ID` once — the old naming pushed a
-long-but-previously-valid pipeline ID over `connector.IDLengthLimit` (256,
-`pkg/connector/service.go`), refusing to start a pipeline whose own ID was never too long on its own.
-It now uses `buildDLQName(pl.ID, sourceID)`, which keys on a short (16 hex char), deterministic SHA-256
-hash of `sourceID` instead of its full text — bounded length regardless of source-name length, stable
-across restarts (same `sourceID` always hashes the same, so a recovery restart addresses the SAME DLQ
-connector), and collision-free in practice (64 bits of hash across the typically-small N sources in
-one pipeline).
+This slice first built one DLQ connector per source (named `pl.ID+"-"+sourceID+"-dlq"`, later
+`buildDLQName(pl.ID, sourceID)`), because N sources cannot each create a connector with the same ID.
+The arch-v2 default-flip audit (#3499) found that choice unsafe, and the two items that were once
+"documented, not redesigned" (M1 and M2) were data-path bugs:
 
-No stored-state migration is needed: the DLQ connector is created with `connector.ProvisionTypeDLQ`,
-which `connector.Destination.Open`/`Teardown` check to _skip_ `persister.ConnectorStarted`/
-`ConnectorStopped` — the DLQ connector (and therefore its ID) is never written to the connector
-store. Nothing durable ever referenced any previous naming scheme across a restart; it existed only for
-the lifetime of a single running pipeline instance. Grepped the rest of the codebase
-(provisioning, the HTTP/gRPC API, the UI) for any reference to the DLQ's _ID_ specifically (as opposed
-to its `pl.DLQ.Plugin`/`Settings` config, which is unaffected) and found none — the DLQ's ID has never
-been a public/documented contract.
+- **#3500, nack window.** Each source had its own window, so `window-nack-threshold: K` tolerated K nacks
+  per source, K×N across the pipeline. Classic enforces K over the pipeline.
+- **#3501, interleaved DLQ writes.** N connector instances wrote to one DLQ target. A target that is not
+  safe for several writers tears records: the builtin `file` destination appends with no lock across
+  instances and writes a batch larger than its 64 KiB buffer in several `write` calls, so two
+  instances interleave inside a record. A record routed to the DLQ is acked at its source, so a torn DLQ
+  write is a lost record (invariants 1 and 3). Reproduced on main with 4 sources, 2 destinations and a
+  file DLQ: about 100 of 16000 DLQ lines torn while the pipeline kept running. With one destination the
+  loss did not reproduce, only because every nack was delivered from inside that destination's shared
+  lock (`Worker.doTask`, `sharedMu`): a serialisation nothing in the DLQ guaranteed, and which two
+  independent destination roots (no pipeline processor, M>1) do not give.
 
-### Per-source DLQ window semantics (M1, documented not redesigned)
+Now `buildRunnablePipeline` builds one `funnel.DLQ` and gives it to every worker. The DLQ connector is
+named `pl.ID+"-dlq"`, created with `ProvisionTypeDLQ` (never persisted), so no state migration is needed.
 
-Every source's `funnel.DLQ` owns its own `windowSize`/`windowNackThreshold` window (see `funnel/dlq.go`'s
-`dlqWindow`) — pre-3b, with exactly one source, "halt the pipeline after 5 nacks" and "halt after 5
-nacks from THIS source" were the identical statement. With N sources, each source's window is
-**independent**: a pipeline configured with `windowNackThreshold: 5` now tolerates up to 5 nacks **PER
-SOURCE** (5×N pipeline-wide in the worst case) before any one of them halts the pipeline — not 5 total.
+- The window and its threshold are pipeline-wide, behind a mutex held only for the window arithmetic.
+- DLQ writes go through one connector instance, one at a time (`DLQ.writeMu`, acquired with the caller's
+  context so a worker stuck behind a wedged DLQ write still honours its stop deadline). A source's `Ack`
+  never waits behind a write.
+- `Open` and `Close` are reference counted across the workers: the connector is opened by the first and
+  torn down by the last, so a worker that exits first cannot close the DLQ under a sibling that can
+  still nack into it.
+- Which source a nacked record is acked to is unchanged: `Worker.Nack` calls `DLQ.Nack`, then acks its
+  own source for the records the DLQ wrote. The DLQ holds no positions, so positions stay monotonic per
+  source (invariants 2 and 4).
 
-This is a deliberate choice, not an oversight: keeping the DLQ genuinely per-source (matching every
-other per-source DLQ property — naming, the destination connector instance, the ack window) was
-preferred over introducing a NEW piece of shared mutable state across N worker goroutines (a shared
-`*dlqWindow` behind its own mutex) purely to preserve the old pipeline-wide count, absent a concrete
-operator need for that specific semantic. That is a real, buildable option if the need materializes —
-it is not attempted here per the "no speculative generality" engineering guideline. **Operators running
-N-source pipelines who need a pipeline-wide bound today should divide their desired total by the
-number of sources when setting `windowNackThreshold`.**
-
-### Shared DLQ destination settings across sources (M2, documented not redesigned)
-
-N sources' DLQs all share `pl.DLQ.Settings` — the same target, same credentials, same everything
-except the connector ID and window (see "Per-source DLQ naming" above). This is harmless for a
-naturally-concurrent-safe target (`builtin:log`, most message-queue/object-store DLQs), but a target
-that is **not** safe for concurrent writers from independent connector instances — a local file DLQ
-being the sharpest example — will see either interleaved/corrupted writes, or an `Open` failure the
-moment a second source's DLQ instance tries to start against an already-held exclusive resource. There
-is no per-source `Settings` override today. **Operators running N-source pipelines should pick a DLQ
-plugin known to tolerate concurrent, independent instances writing to the same target, or avoid
-file-based (or otherwise exclusive-resource) DLQs until a per-source override exists.**
+Failure modes. A DLQ write that fails (or a nack that cannot get the write lock before its context ends)
+returns a fatal error and acks nothing: the record replays, as before. A nack after the threshold is
+exceeded is refused fatally and not written. A crash mid-write loses nothing: the source ack follows the
+DLQ ack, so the record is redelivered; the file destination cuts a torn tail back to its committed length
+on the next `Open`. Rollback is the previous release: the DLQ connector is never persisted.
 
 ### N×M is not blocked, but is untested
 
@@ -557,8 +544,8 @@ be told N×M works until 3c says so.
 
 - N-source pipelines are now supported by `Preview.PipelineArchV2`; the guard's uncoded error and
   stale "disable the flag" remediation are gone.
-- Every source has its own DLQ; DLQ misattribution across sources is impossible (they are entirely
-  separate connectors, never sharing state).
+- One DLQ per pipeline. DLQ misattribution across sources is impossible: the DLQ holds no positions,
+  and each worker acks only its own source for what the DLQ wrote.
 - Write throughput to a single shared destination is serialized across sources — matching v1, not a
   new bottleneck, but also not a new _win_: N sources do not multiply destination write throughput.
   That would require the N×M axis (multiple destinations) or a future destination-side batching
@@ -637,10 +624,9 @@ be told N×M works until 3c says so.
 
 No serialized-state or wire-format changes. `runnablePipeline` is an in-memory-only struct (not
 persisted); the only persisted artifact this slice touches is the DLQ connector's _ID_ naming scheme,
-which — per "Per-source DLQ naming" above — is never persisted in the first place (`ProvisionTypeDLQ`
+which — per "One DLQ per pipeline" above — is never persisted in the first place (`ProvisionTypeDLQ`
 connectors are skipped by the persister). A pipeline running N=1 source behaves identically to before
-this slice (one worker, one DLQ named `pl.ID+"-"+sourceID+"-dlq"` instead of `pl.ID+"-dlq"` — a
-cosmetic rename of a non-persisted, non-public ID). Rollback is simply reverting this change; no data
+this slice (one worker, one DLQ named `pl.ID+"-dlq"`). Rollback is simply reverting this change; no data
 migration is implicated either direction.
 
 ## Observability

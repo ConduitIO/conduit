@@ -265,6 +265,31 @@ library [ecdysis](https://github.com/conduitio/ecdysis), which builds on top
 of [Cobra](https://github.com/spf13/cobra) and
 uses [Viper](https://github.com/spf13/viper) under the hood.
 
+## Shutdown
+
+On SIGTERM or SIGINT Conduit drains in-flight records, checkpoints, closes the
+HTTP and gRPC APIs and exits. One budget bounds all of it: `shutdown.timeout`
+(flag `--shutdown.timeout`, env `CONDUIT_SHUTDOWN_TIMEOUT`, key `shutdown.timeout`
+in `conduit.yaml`), a duration, default `30s`. The clock starts at the signal and
+every step shares it. On the arch-v2 engine, pipelines still running after five
+sixths of the budget are stopped forcefully, and the process exits 1 with
+`lifecycle_v2.shutdown_forced` if that was needed (see
+[the runbook](docs/operations/shutdown-forced.md)). A value below 1s (zero,
+negative, or a bare number in `conduit.yaml`, which is read as nanoseconds) is
+refused at startup with `common.invalid_argument` and config path
+`shutdown.timeout`; there is no upper cap, because a forced stop only redelivers
+unacknowledged records on the next start.
+
+```yaml
+shutdown:
+  timeout: 90s
+```
+
+Set the supervisor's stop timeout a few seconds above it: Kubernetes
+`terminationGracePeriodSeconds` (the default is also 30 s, so raise it whenever
+you raise `shutdown.timeout`), Docker Compose `stop_grace_period`, systemd
+`TimeoutStopSec`, ECS `stopTimeout`, Nomad `kill_timeout`.
+
 ## Storage
 
 Conduit's own data (information about pipelines, connectors, etc.) can be stored

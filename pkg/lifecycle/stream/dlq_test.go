@@ -28,10 +28,17 @@ import (
 	"github.com/conduitio/conduit/pkg/foundation/metrics"
 	"github.com/conduitio/conduit/pkg/foundation/metrics/noop"
 	"github.com/conduitio/conduit/pkg/lifecycle/stream/mock"
+	"github.com/conduitio/conduit/pkg/pipeline"
 	"github.com/google/uuid"
 	"github.com/matryer/is"
 	"go.uber.org/mock/gomock"
 )
+
+// nodeStopTimeout bounds how long a test waits for a DLQHandlerNode to stop
+// after its last dependent called Done. A stop is expected, so the bound only
+// has to outlast a scheduler stall: a 10ms bound failed on loaded machines
+// (#3496). Waits that expect the node to keep running stay short.
+const nodeStopTimeout = 10 * time.Second
 
 func TestDLQHandlerNode_AddDone(t *testing.T) {
 	is := is.New(t)
@@ -72,7 +79,7 @@ func TestDLQHandlerNode_AddDone(t *testing.T) {
 	dlqHandler.EXPECT().Close(gomock.Any()).Return(nil)
 	n.Done()
 
-	err = (*csync.WaitGroup)(&wg).WaitTimeout(context.Background(), 10*time.Millisecond)
+	err = (*csync.WaitGroup)(&wg).WaitTimeout(context.Background(), nodeStopTimeout)
 	is.NoErr(err) // expected the node to stop
 }
 
@@ -162,7 +169,7 @@ func TestDLQHandlerNode_Ack(t *testing.T) {
 	n.Ack(&Message{Ctx: ctx})
 
 	n.Done()
-	err := (*csync.WaitGroup)(&wg).WaitTimeout(context.Background(), 10*time.Millisecond)
+	err := (*csync.WaitGroup)(&wg).WaitTimeout(context.Background(), nodeStopTimeout)
 	is.NoErr(err) // expected the node to stop
 }
 
@@ -204,7 +211,7 @@ func TestDLQHandlerNode_Nack_ThresholdExceeded(t *testing.T) {
 
 	// only after dependents are done the node should stop
 	n.Done()
-	err = (*csync.WaitGroup)(&wg).WaitTimeout(context.Background(), 10*time.Millisecond)
+	err = (*csync.WaitGroup)(&wg).WaitTimeout(context.Background(), nodeStopTimeout)
 	is.NoErr(err) // expected the node to stop
 }
 
@@ -266,7 +273,7 @@ func TestDLQHandlerNode_Nack_ForwardToDLQ_Success(t *testing.T) {
 
 	// only after dependents are done the node should stop
 	n.Done()
-	err := (*csync.WaitGroup)(&wg).WaitTimeout(context.Background(), 10*time.Millisecond)
+	err := (*csync.WaitGroup)(&wg).WaitTimeout(context.Background(), nodeStopTimeout)
 	is.NoErr(err) // expected the node to stop
 }
 
@@ -311,7 +318,7 @@ func TestDLQHandlerNode_Nack_ForwardToDLQ_Fail(t *testing.T) {
 
 	// only after dependents are done the node should stop
 	n.Done()
-	err = (*csync.WaitGroup)(&wg).WaitTimeout(context.Background(), 10*time.Millisecond)
+	err = (*csync.WaitGroup)(&wg).WaitTimeout(context.Background(), nodeStopTimeout)
 	is.NoErr(err) // expected the node to stop
 }
 
@@ -375,4 +382,40 @@ func TestDLQWindow_NackThresholdExceeded(t *testing.T) {
 			},
 		)
 	}
+}
+
+// TestDLQHandlerNode_Nack_DisabledDLQ_NilReason: a nack with no reason must not
+// come back as nil. SourceAckerNode acks the record at the source when Nack
+// returns nil, so a nil here would treat a nacked record as stored in the DLQ.
+func TestDLQHandlerNode_Nack_DisabledDLQ_NilReason(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+
+	dlqHandler := mock.NewDLQHandler(ctrl)
+	dlqHandler.EXPECT().Open(gomock.Any()).Return(nil)
+	dlqHandler.EXPECT().Close(gomock.Any()).Return(nil)
+
+	n := &DLQHandlerNode{
+		Name:                "dlq-test",
+		Handler:             dlqHandler,
+		WindowSize:          1,
+		WindowNackThreshold: 0, // the DLQ is disabled
+	}
+	n.Add(1)
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		is.NoErr(n.Run(ctx))
+	}()
+
+	err := n.Nack(&Message{Ctx: ctx}, NackMetadata{Reason: nil})
+	is.True(err != nil) // fail closed
+	is.Equal(pipeline.RecoveryCause(err), pipeline.RecoveryCauseNack)
+	is.True(!cerrors.IsFatalError(err)) // recovered, not degraded
+
+	n.Done()
+	is.NoErr((*csync.WaitGroup)(&wg).WaitTimeout(context.Background(), time.Second))
 }

@@ -6,14 +6,16 @@ pipelines:
     connectors:
       - id: source
         type: source
-        plugin: builtin:kafka
+        plugin: builtin:kafka@v0.20.1
         settings:
+          emitMirrorMetadata: "true"
           readFromBeginning: "true"
           servers: source-kafka-bootstrap.internal.example:9092
           topics: basicuserdata
       - id: destination
         type: destination
-        plugin: builtin:kafka
+        plugin: builtin:kafka@v0.20.1
         settings:
+          mirror: "true"
           servers: target-kafka-bootstrap.internal.example:9092
           topic: source.{{ index .Metadata "opencdc.collection" }}

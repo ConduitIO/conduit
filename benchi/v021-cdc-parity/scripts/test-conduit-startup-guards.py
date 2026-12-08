@@ -114,12 +114,62 @@ run_sh = "\n".join(
 )
 if "level=ERROR" not in run_sh:
     fail("run.sh does not report benchi's error line when a round fails")
+# The failure report's own pattern, run against the ERROR lines benchi really
+# writes. Checking only that a grep EXISTS is not enough: the first version of
+# this report used a single `level=ERROR[^"]*error="..."` pattern, which cannot
+# cross the quote in `msg="..."`, so it printed nothing for the commonest ERROR
+# line benchi logs and the reason stayed hidden a second time.
+real_error_lines = [
+    'time=2026-11-28T17:27:09.245-08:00 level=ERROR msg="Error initializing" '
+    'error="failed to build test runners: failed to find infrastructure '
+    'container names for postgres"',
+    'time=2026-11-28T11:30:01.001-08:00 level=ERROR msg="run failed" '
+    'error="container /cdcparity-conduit is dead (exit code: 2)"',
+]
+m = re.search(r"grep -h(?:oE)? '(level=ERROR[^']*)'", run_sh)
+if not m:
+    fail("run.sh does not select benchi's ERROR lines at all")
+else:
+    for line in real_error_lines:
+        if not re.search(m.group(1), line):
+            fail("run.sh's ERROR-line pattern %r does not match a line benchi "
+                 "actually writes: %r" % (m.group(1), line[:90]))
+    # The report must then extract the quoted reason from such a line.
+    if not re.search(r"grep -oE 'error=\\?\"", run_sh):
+        fail("run.sh selects ERROR lines but never extracts the error= reason "
+             "from them")
+
 if not re.search(r"code: .*tool_\*\.log", run_sh):
     fail("run.sh does not grep benchi's per-round tool_<tool>.log for a coded "
          "refusal when a round fails; the reason stays in a file nothing "
          "points at")
 if not re.search(r"exited \$rc", run_sh):
     fail("run.sh does not report a failing round's exit code")
+
+# Every Kafka Connect connector registration must fail the step rather than be
+# ignored, and must be required to reach RUNNING. A 400 from Connect's REST API
+# used to be swallowed — `wget` ran unchecked in a step with no `set -e` — while
+# the step printed "connectors registered". The arm then moved no records and
+# read as a slow one, which is this directory's recurring defect class.
+bench = open("bench.yml").read()
+posts = re.findall(r"wget[^\n]*--post-file=\S+[^\n]*", bench)
+if not posts:
+    fail("no connector registration POSTs found in bench.yml; the derivation is broken")
+for post in posts:
+    # The POST must be the condition of an `if !`, not a bare command.
+    i = bench.index(post)
+    line_start = bench.rindex("\n", 0, i) + 1
+    if not bench[line_start:i].lstrip().startswith("if ! "):
+        fail("a connector registration in bench.yml is not checked (%s...); a 400 from "
+             "Connect would be swallowed" % post[:60])
+for host in ("cdcparity-connect", "cdcparity-connect-pg",
+             "cdcparity-connect-s3", "cdcparity-connect-kafka"):
+    if '"state":"RUNNING"' not in bench:
+        fail("bench.yml never requires a Connect connector to reach RUNNING; a task that "
+             "dies on its first poll leaves a connector that moves nothing")
+        break
+if "connectors registered (N=" in bench:
+    fail("bench.yml still prints \"connectors registered\" without having verified RUNNING")
 
 if fails:
     print("%d check(s) failed" % len(fails), file=sys.stderr)

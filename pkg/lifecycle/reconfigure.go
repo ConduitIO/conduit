@@ -18,7 +18,9 @@ import (
 	"context"
 
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/lifecycle/stream"
+	"github.com/conduitio/conduit/pkg/processor/panicguard"
 )
 
 // ErrProcessorNotLiveReconfigurable signals that a processor cannot be swapped in
@@ -69,6 +71,14 @@ func (s *Service) ReconfigureProcessor(ctx context.Context, pipelineID, processo
 		return cerrors.Errorf("%w: processor %q in pipeline %q", ErrProcessorNotLiveReconfigurable, processorID, pipelineID)
 	}
 
+	// Refuse before building anything: a runnable built for a refused swap would
+	// never be opened or torn down (#3479). Reconfigure repeats the check for
+	// the window between this one and the swap.
+	// guard: lifecycle-reconfigure-refuses-before-build tests=^TestReconfigureProcessor_RefusedAfterAbandonedTeardown_BuildsNothing$
+	if node.TeardownAbandoned() {
+		return panicguard.TeardownAbandonedError(processorID, "live-reconfigure", nil)
+	}
+
 	instance, err := s.processors.Get(ctx, processorID)
 	if err != nil {
 		return cerrors.Errorf("could not fetch processor %q for live reconfigure: %w", processorID, err)
@@ -78,5 +88,33 @@ func (s *Service) ReconfigureProcessor(ctx context.Context, pipelineID, processo
 		return cerrors.Errorf("could not build runnable processor %q for live reconfigure: %w", processorID, err)
 	}
 
-	return node.Reconfigure(ctx, runnableProc)
+	return reconfigureNode(ctx, s.logger, processorID, node, runnableProc)
+}
+
+// reconfigurableNode is the part of *stream.ProcessorNode that reconfigureNode uses.
+type reconfigurableNode interface {
+	Reconfigure(ctx context.Context, newProcessor stream.Processor) error
+}
+
+// swapRunnable is the runnable built for a swap: a stream.Processor that can be
+// released without clearing the shared instance's running flag.
+type swapRunnable interface {
+	stream.Processor
+	TeardownForReconfigure(ctx context.Context) error
+}
+
+// reconfigureNode hands runnable to node. If the node refuses because a Teardown
+// was abandoned after the pre-check in ReconfigureProcessor, the runnable was
+// never opened, so its plugin is released here without clearing the shared
+// instance's running flag.
+func reconfigureNode(ctx context.Context, logger log.CtxLogger, processorID string, node reconfigurableNode, runnable swapRunnable) error {
+	err := node.Reconfigure(ctx, runnable)
+	// guard: lifecycle-reconfigure-refused-runnable-torn-down tests=^TestReconfigureNode_RefusedRunnableIsTornDown$
+	if err != nil && panicguard.IsAbandonedRefusal(err) {
+		if tdErr := runnable.TeardownForReconfigure(ctx); tdErr != nil {
+			logger.Warn(ctx).Err(tdErr).Str(log.ProcessorIDField, processorID).
+				Msg("could not tear down the runnable built for a refused live reconfigure")
+		}
+	}
+	return err
 }

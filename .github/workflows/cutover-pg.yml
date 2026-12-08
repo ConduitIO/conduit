@@ -1,0 +1,132 @@
+name: cutover-pg
+
+# Runs the Postgres and Debezium tests of the Debezium cutover (pkg/kcmigrate/cutover,
+# build tag cutover_pg) against a real Postgres 16 with wal_level=logical, the
+# Debezium image so pgoutput and decoderbufs are both there: the replication
+# slot locks, the journal's crash recovery with SIGKILL, slot creation blocked
+# by an open transaction, adoption and refusal of slots, publications.
+#
+# NOT A REQUIRED CHECK. It is path-filtered, and a path-filtered workflow never
+# reports on a pull request that touches no matching path, so a required
+# context would block every unrelated merge. It would have to be restructured
+# to the always-report/fail-closed detector (chaos.yml) first. Until then a red
+# run here is a bug to fix, and the nightly run catches drift.
+#
+# Fail closed: no continue-on-error, no retries; a missing CUTOVER_PG_URL is a
+# test failure ("INFRA:"), never a skip.
+on:
+  pull_request:
+    paths:
+      - 'pkg/kcmigrate/cutover/**'
+      - 'pkg/kcmigrate/connectrest/**'
+      - 'pkg/kcmigrate/codes.go'
+      - 'go.mod'
+      - 'go.sum'
+      - '.github/workflows/cutover-pg.yml'
+  schedule:
+    - cron: '47 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GOPRIVATE: github.com/conduitio/*
+
+jobs:
+  cutover-pg:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: 'go.mod'
+
+      - name: Start Postgres
+        run: |
+          docker run -d --name cutover-pg -p 127.0.0.1:55432:5432 \
+            -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=inventory \
+            quay.io/debezium/postgres:16 \
+            postgres -c wal_level=logical -c max_replication_slots=20 -c max_wal_senders=20
+          for i in $(seq 1 60); do
+            docker exec cutover-pg pg_isready -U postgres -d inventory && exit 0
+            sleep 1
+          done
+          docker logs cutover-pg
+          exit 1
+
+      - name: Start a Postgres with few replication slots (headroom test)
+        run: |
+          docker run -d --name cutover-pg-small -p 127.0.0.1:55433:5432 \
+            -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=inventory \
+            quay.io/debezium/postgres:16 \
+            postgres -c wal_level=logical -c max_replication_slots=3 -c max_wal_senders=10
+          for i in $(seq 1 60); do
+            docker exec cutover-pg-small pg_isready -U postgres -d inventory && break
+            sleep 1
+          done
+          docker exec cutover-pg-small psql -U postgres -d inventory -Atc \
+            "select pg_create_logical_replication_slot('x1','pgoutput'), pg_create_logical_replication_slot('x2','pgoutput')"
+
+      - name: Test (race detector on)
+        env:
+          CUTOVER_PG_URL: postgres://postgres:postgres@127.0.0.1:55432/inventory
+          CUTOVER_PG_SMALL_URL: postgres://postgres:postgres@127.0.0.1:55433/inventory
+        run: go test -race -tags cutover_pg -count=1 -timeout 15m -v ./pkg/kcmigrate/cutover/...
+
+      - name: Remove the containers
+        if: always()
+        run: docker rm -f cutover-pg cutover-pg-small
+
+  cutover-debezium:
+    # The Debezium side (build tag cutover_dbz): real Kafka Connect workers
+    # with Debezium 3.2 on Kafka 4.0, in a compose project of its own. The
+    # overlap handoff (design doc 20261204): the wait and the restart check at
+    # the pass, the failure-mode refusals (including a worker with
+    # producer.acks=0 and the None and Principal override policies), markers,
+    # the stop by the CLI or the operator, the scope check, the union check on
+    # Debezium's topic and Conduit's slot, and SIGKILL at named points, at
+    # random instants and of a Kafka Connect worker.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      COMPOSE_PROJECT: cutover-dbz-${{ github.run_id }}
+      COMPOSE_FILE: pkg/kcmigrate/cutover/testdata/docker-compose.yml
+      # The version the design's evidence (and every cited observation) is for,
+      # not a floating tag.
+      DBZ_VERSION: 3.2.4.Final
+      # Kafka advertises this host port; a runner has nothing else on it.
+      CUTOVER_KAFKA_PORT: '56430'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: 'go.mod'
+
+      - name: Start Postgres, Kafka and the Kafka Connect workers with Debezium
+        run: docker compose -p "$COMPOSE_PROJECT" up --quiet-pull -d --wait --wait-timeout 900 pg kafka connect connect-acks0 connect-none connect-principal connect-crash
+
+      - name: Test (race detector on)
+        run: |
+          port() { docker compose -p "$COMPOSE_PROJECT" port "$1" "$2" | sed 's/.*://'; }
+          export CUTOVER_PG_URL="postgres://postgres:postgres@127.0.0.1:$(port pg 5432)/inventory"
+          export CUTOVER_CONNECT_URL="http://127.0.0.1:$(port connect 8083)"
+          export CUTOVER_CONNECT_ACKS0_URL="http://127.0.0.1:$(port connect-acks0 8083)"
+          export CUTOVER_CONNECT_NONE_URL="http://127.0.0.1:$(port connect-none 8083)"
+          export CUTOVER_CONNECT_PRINCIPAL_URL="http://127.0.0.1:$(port connect-principal 8083)"
+          export CUTOVER_CONNECT_CRASH_CONTAINER="$(docker compose -p "$COMPOSE_PROJECT" ps -q connect-crash)"
+          export CUTOVER_KAFKA_ADDR="127.0.0.1:$CUTOVER_KAFKA_PORT"
+          go test -race -tags cutover_dbz -count=1 -timeout 40m -v ./pkg/kcmigrate/cutover/...
+
+      - name: Logs on failure
+        if: failure()
+        run: docker compose -p "$COMPOSE_PROJECT" logs --no-color --tail 200 connect connect-crash
+
+      - name: Remove the stack
+        if: always()
+        run: docker compose -p "$COMPOSE_PROJECT" down --volumes --remove-orphans

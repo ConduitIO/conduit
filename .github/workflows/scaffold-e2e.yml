@@ -1,0 +1,63 @@
+name: scaffold e2e
+
+# Runs the full-generate scaffold tests that requireNetwork (pkg/scaffold)
+# skips under CI unless CONDUIT_SCAFFOLD_E2E is set: `connector new` and
+# `processor new` into a temp dir, build, and for a connector run its own
+# TestAcceptanceV2 (acceptance suite v2) and check the report is complete.
+# This is what makes "a scaffolded connector passes acceptance v2" enforced
+# rather than asserted. About 2-3 minutes of tests (cold module cache, -race).
+#
+# Path-filtered, so it is NOT a required context (a path-filtered workflow
+# never reports on unrelated PRs and would block them). Becomes requirable
+# only after the always-report/fail-closed restructure used by chaos.yml.
+
+on:
+  schedule:
+    - cron: '15 5 * * *'
+  pull_request:
+    paths:
+      - 'pkg/scaffold/**'
+      - 'cmd/conduit/internal/scaffoldcmd/**'
+      - 'pkg/conduit/check/**'
+      - 'go.mod'
+      - 'go.sum'
+      - '.github/workflows/scaffold-e2e.yml'
+  workflow_dispatch:
+
+env:
+  GOPRIVATE: github.com/conduitio/*
+  GONOSUMDB: github.com/conduitio/*
+
+# Least privilege: only reads the repository.
+permissions:
+  contents: read
+
+jobs:
+  scaffold-e2e:
+    name: scaffold e2e (acceptance v2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: 'go.mod'
+
+      - name: Run scaffold e2e tests
+        env:
+          CONDUIT_SCAFFOLD_E2E: '1'
+        # -v and the greps below: a skipped test exits 0, and a skip must not
+        # count as green. The outer test and the scaffolded connector's own
+        # TestAcceptanceV2 (its output is echoed on failure only, so the outer
+        # test's PASS line is what proves the inner run happened and passed).
+        run: |
+          set -o pipefail
+          go test -v -race -count=1 -timeout 15m -run 'TestGenerate_' ./pkg/scaffold/ | tee scaffold-e2e.log
+          for t in TestGenerate_Connector TestGenerate_Connector_PassesAcceptanceV2 TestGenerate_Processor TestGenerate_Processor_BuildsAndVets; do
+            grep -Eq -- "^--- PASS: $t " scaffold-e2e.log || { echo "::error::$t did not run and pass (skipped?)"; exit 1; }
+          done
+          if grep -q -- '^--- SKIP: .*TestGenerate_\(Connector\|Processor\)' scaffold-e2e.log; then
+            echo "::error::a scaffold e2e test was skipped"; exit 1
+          fi

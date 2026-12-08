@@ -1,5 +1,7 @@
 # Debezium-compatible output for Postgres CDC
 
+> Drift status (2026-12-03): drift found — see "Drift check (2026-12-03)" at the end.
+
 ## Summary
 
 A team that runs Debezium Postgres on Kafka Connect and moves to Conduit should not have to touch a
@@ -1268,3 +1270,388 @@ implementation PR merges.
   docs (drift policy, heartbeats B2)
 - `conduit-connector-kafka#308` (batch `Produce` result tracking)
 - Issues #1095, #2275 (Schema Registry)
+
+## Drift check (2026-12-03)
+
+Status: drift found
+
+Checked at `ConduitIO/conduit` origin/main `160fdf6f` (2026-12-03), `conduit-connector-postgres` `7a4b303` (v0.24.1),
+`conduit-connector-kafka` `b822ba0` (v0.18.0), `conduit-connector-mysql` `b08574f` (v0.6.0), `conduit-commons`
+`a274dea` (v0.14.0). All paths are read from origin/main with `git grep`/`git show`; PR and issue states from `gh`.
+Re-checked against `7823a228` (`conduit` origin/main after #3521 merged, 2026-12-03 22:08 UTC); the lines cited from
+`pkg/conduit/config.go` below (387-392, 799-800) were read at that SHA.
+The design is not invalidated. The seam, the plan frame and the invariants arguments hold. The drift is in what
+shipped, what did not, and four premises the document states as current.
+
+### What shipped: `debezium.encode` (#3183, merged 2026-10-17)
+
+| Doc says | Main has | Verdict |
+| --- | --- | --- |
+| A builtin processor `debezium.encode` | The package exists (`pkg/plugin/processor/builtin/impl/debezium/`, 2920 lines with tests) and is imported only by `cmd/conduit/internal/llmsgen/allcodes/allcodes.go:77`. **It is not in the builtin registry**: `pkg/plugin/processor/builtin/registry.go` has `unwrap.debezium` (line 73) and nothing for `debezium.encode`. No pipeline can use it today. | needs amendment: add "register as builtin" to the first encoder PR (ROADMAP.md:454 already lists it) |
+| `key.converter`/`value.converter` default `avro` | `config.go:51,53` default `json`, `inclusion=json\|avro`; `avro` fails at `Configure` with `debezium.avro_unsupported` (`codes.go`). The AvroData port, subject naming and Confluent wire format do not exist. `avro.*`, `schema.*` and `header.converter` settings are absent. | needs amendment: the default flips to `avro` only with the Avro PR; until then the doc's "Decisions" and the _Settings_ table describe an unshipped default |
+| JSON settings `json.schemas.enable` (per key and value) | Shipped as `key.json.schemas.enable` and `value.json.schemas.enable` (`config.go:56,59`); `json.decimal.format` matches (`config.go:62`) | needs amendment: use the shipped names; `migrate` rules must use them |
+| `debezium.compat` has four values: `pre-2.6`, `2.6`, `3.0.5`, `3.5` | Encoder accepts `2.6\|3.5` only (`config.go:69`, default `3.5`). The 3.0.5 boundary (Avro `allowed` set, DBZ-8496) and `pre-2.6` do not exist. The goldens capture only Debezium 2.7.4 (compat 2.6) and 3.7.0 (compat 3.5) (`tests/debezium/README.md`), not the doc's boundary images (2.6.0.Beta1, 3.0.4, 3.0.5, 3.3). | needs amendment: the 3.0.5 value only matters for Avro; it lands with the Avro PR together with a 3.0.5 golden. `pre-2.6` is dropped from v0.23 (Tier B, no harness image) unless someone asks |
+| Truncate (`op t`), message (`op m`) events, `__debezium.context.*` headers | Not encoded: `t` and `m` return `debezium.unsupported_type`; extended headers are not produced (#3183 body, "Known gaps") | holds as a plan (the source does not emit them yet); stays in scope as listed in the effort table |
+| Plan frame format "undefined in the design" | Defined in `doc.go`: `{"version":1,"messages":[...]}`, base64 key and value, `null` for absent key and for tombstone value | amendment: this is the frame the Kafka PR must read; record it in the ADR |
+| Error codes | Shipped: `debezium.config_invalid`, `descriptor_missing`, `record_schema_mismatch`, `value_out_of_range`, `unsupported_type`, `old_key_unavailable`, `avro_unsupported`. Not shipped: `name_collision`, `invalid_name`, `registry_not_confluent`, `logical_message_unencodable`, the hook and Kafka codes | holds; remaining codes land with their PRs |
+| Goldens and harness as the gate | `tests/debezium/` exists with real-Debezium goldens and `.github/workflows/debezium-golden.yml` (re-capture and diff, `goldendiff`). No Conduit-pipeline-versus-Debezium comparison yet: the encoder's tests rebuild captured messages, which is a unit gate, not the end-to-end diff harness the doc names the gate | needs amendment: the end-to-end harness is still to build |
+
+### Connectors
+
+| Premise | Current state | Verdict |
+| --- | --- | --- |
+| Postgres source `debezium.*` settings, one record per WAL change (connector "v0.15.0") | Not on main. PR #423 `feat(source): Debezium-mode CDC records behind debezium.enabled` is open, last updated 2026-10-15, +5867/-9, merge state UNKNOWN. `git grep -i debezium` on postgres origin/main finds only the offset import (`source.go:132`, `source/config.go:155-170`, #341 merged). The version is now v0.24.1, so "v0.15.0" in the Summary is stale. | needs amendment: #423 must be rebased and re-reviewed against 9 minor releases; treat as unreviewed until then |
+| `CurrentPositionVersion` stays 2; `tx_seq_m` is one additive field | `source/position/position.go:82`: `CurrentPositionVersion = 6`. Versions 3 to 6 added the drift marker, `SlotIdentity`, snapshot low-key flags and the compact schema history, and version 6 deliberately makes a v5 reader halt on drift (fail closed). `tx_seq_m` is not in `source/position`; the destination already lists it in `hasMarkerPosition` (`destination.go:1007,1019,1045`). | needs amendment: `tx_seq_m` is "version 7, additive, `omitempty`". The doc's rollback claim ("an older build reads the position as legacy") must be re-argued: an older build ignores an unknown key and would resume on `tx_seq`, which is the loss mechanism the field exists to avoid. Required: a version bump that makes a build without the field halt (as v6 does), plus an upgrade test. Tier 1 design change, not a footnote |
+| Truncate dropped silently in the default output (postgres#344) | Open. `handler.go:415-419` now logs a warning (`warnTruncate`) and still emits nothing. Not a silent drop any more, still a loss path under invariant 3. | holds; the doc already treats it as a separate fix. The CLAUDE.md rule against "document and defer" applies to #344 itself, outside this lane |
+| `opencdc.collection` is the bare table name; composite keys unsupported | Still true: `handler.go:831` uses `h.tableName(rel)` and `source/config.go:65` documents the configured name | holds |
+| `messages` pgoutput option not set | `source/logrepl/internal/subscription.go:80` now has an option that asks pgoutput for logical decoding messages when set; the doc's gating list must be rechecked against it when #423 is rebased | UNVERIFIED which parts of the message numbering landed; needs a re-read of the merged code before the Postgres PRs |
+| Kafka prerequisite `conduit-connector-kafka#308` | Closed 2026-10-13 (fixed by kafka#312, backported #313). The plan work (`kafka.messages.version`, per-message headers, null versus empty key, null values, size check, `kafka.acks_required`) is **not started**: `git grep` for those names on kafka origin/main finds nothing and `destination/franz.go:380-400` still sets one `Key`/`Value` and no `Headers` | prerequisite met; the rest holds as work to do |
+| franz-go v1.20.7 size rules, `sink.go`/`producer.go` function names | Kafka main is on franz-go v1.22.2 (`go.mod`). `maxRecordBatchBytesForTopic`, `baseProduceRequestLength` and the `MessageTooLarge` buffering check still exist in v1.22.2 but moved (`sink.go:2415,2460`, `producer.go:640`). The two-rule shape is unchanged in the lines I read (`minOnePartitionBatchLength` uses the same terms, `maxBufferedBytes` check unchanged). I did not re-derive the 65-byte batch overhead or the `R` formula against v1.22.2 | amendment: the size-check boundary test must pin franz-go v1.22.2, not v1.20.7; the formula is UNVERIFIED at v1.22.2 |
+| MySQL "second producer, v0.22" | MySQL connector is v0.6.0; `ROADMAP.md:468` moved the MySQL mode to v0.23 and notes it builds on `debezium.encode`. I did not read the MySQL position envelopes v3/v4 or binlog anchors: this document reads none of them (Postgres only) | holds for this doc; the "v0.22" in Summary and Non-goals is stale |
+
+### Engine changes since the doc
+
+| Change | Impact on this doc | Verdict |
+| --- | --- | --- |
+| Engine-fatal closed list (#3486, merged; `20261202-engine-fatal-dlq-codes.md`) and the recovery bound (#3521, merged as `7823a228`) | Under the halting DLQ this doc requires (window 1, threshold 0) a nack is refused with a plain error and both engines go `Recovering` and re-read the same record (#2997). The list holds `processor.panic` only; no `debezium.*` code is on it, so `debezium.record_schema_mismatch`, `value_out_of_range`, `unsupported_type`, `descriptor_missing` and `old_key_unavailable` do **not** "halt the pipeline" as _Record shape_ and _Failure modes_ say. #3521 shipped an always-on per-source no-progress tracker (`pkg/lifecycle/recoverytrack/tracker.go`, shared by both engines) and the key `pipelines.error-recovery.max-same-record-retries` (`pkg/conduit/config.go:387-392`). **Its default is -1, off**: at -1 behaviour is unchanged except reporting (the Recovering status shows source, position hash and count; metric `conduit_pipeline_recoveries_total` with cause `nack_no_progress\|nack\|other`). The default will change to 10 in a future release, two minor versions after introduction at the earliest. Values 0 and < -1 are refused at startup (`config.go:799-800`). With K >= 1 the (K+1)-th counted recovery degrades the pipeline with `pipeline.record_recovery_exhausted`, without acking or dropping. So today a poison record loops in `Recovering` unless the operator sets K; the bound exists but is not on by default, and a default-off opt-in is not a resolution under CLAUDE.md. #3487 (`processor.timeout`) is still open. These errors are deterministic (the same record fails identically), so a retry cannot help. | needs amendment: add these codes to `pkg/lifecycle/enginefatal` with the written argument that file demands (deterministic, recur with no external change), in the hook PR (row 5). That halts on the first occurrence in both engines whatever K is. The bound is the backstop for codes not on the list, not the mechanism this doc relies on. Not `debezium.registry_unavailable`-type codes, which stay recoverable. Chaos case: a poison record under the halting DLQ ends in `Degraded` with the encoder's code, not `Recovering` and not `pipeline.record_recovery_exhausted` |
+| Window size 0 disables the DLQ window | Re-verified: `pkg/lifecycle/stream/dlq.go:274` and `pkg/lifecycle-poc/funnel/dlq.go:326` return early on an empty window | holds |
+| arch-v2 shared DLQ per pipeline (#3508, merged) | One window per pipeline on arch-v2, as in classic, so "`window-size: 1`, threshold 0" means the same in both engines. Did not read #3508's diff beyond the title | holds; UNVERIFIED for multi-destination pipelines |
+| Classic engine deprecated: announce v0.23, flip v0.24, delete v0.25 (`ROADMAP.md:322,472`) | The start-validation hook is specified for both `startRun`s (`pkg/lifecycle/service.go:354`, `pkg/lifecycle-poc/service.go:528`, both still before `buildRunnablePipeline` at :389 and :577). Alternative E's first loss reason (`MultiRecord` only in arch-v2, `funnel/processor.go:223`) weakens once arch-v2 is the only engine. The other two reasons (engine-owned group ack, Kafka-specific need) stand. | holds; amendment: ship the hook in arch-v2 first; classic gets it only if this lane lands before the v0.24 flip |
+| Durable state commits (#3485, `conduit-commons` v0.14.0) and the source ack byte cap (#3471) | A debezium record carries the descriptor on every record and a plan frame in `Payload.After`, so records are larger than default ones and the byte cap (#3446) bounds the in-flight backlog sooner. I did not measure record sizes. State commits do not touch this doc (no state layer) | holds; add a benchi config for descriptor-per-record cost as the doc already says. UNVERIFIED: whether the cap interacts with a frame of 3 messages |
+| Bounded processor teardown (#3483) | Not relevant: `debezium.encode.Teardown` is a no-op (`processor.go:127`) | holds |
+| `#3506` kcmigrate per-code `--accept-gaps` | `cmd/conduit/root/migrate/kafka_connect.go:52-53`: `--accept-gap-code` exists. `debezium-postgres.yaml:8-9,471-482` still maps `tombstones.on.delete` and `provide.transaction.metadata` to the processor/source settings that "require the Debezium-compatible output mode", i.e. blocking; MySQL rules landed in #3506. The doc's table of Postgres rows is not applied | needs amendment: the rewrite of those rows ships with the Postgres PRs, with `--accept-gap-code` taken into account (a blocking row for output shape stays blocking, never auto-accepted) |
+| Protocol v2 deprecation (#3505, merged) | Protocol change not needed by this doc; the capability-parameter carrier (`conduit.capability.messages.version`) is unaffected, but the doc's plan to replace it with a protocol field now has a calendar: v2 removal is v0.24 at the earliest, so a protocol-level capability would ride a v3 change | holds |
+| `#3487` `processor.timeout` | Open, not merged. The encoder is CPU-only and does no I/O until Avro (registry calls). Avro registry calls need the same bound as `avro.encode` | holds; revisit in the Avro PR |
+| Overlap: `avro.encode` (`pkg/plugin/processor/builtin/impl/avro`), `20261106-avro-encode-preserve-source-schema.md` | `avro.encode` still has one fixed subject per instance, no `latest` (#1095 open). The Avro PR here must not reuse its Connect-unaware encoder, as the doc states | holds |
+| Linked issues | #3032 closed; #1095, #2275 (not checked), #2960, #2997 open; #3074 (migrate skeleton), #3026 merged; #3093 closed (`rapid` adopted) | holds |
+
+### Smaller corrections
+
+- `standalone/registry.go:244` is now `:349` (`List()` skips `latest` entries, `// skip latest versions`).
+- Summary and Decisions say v0.21; the roadmap now carries the mode at v0.23 (`ROADMAP.md:454`), with the v0.22
+  groundwork shipped.
+- Alternative E, "I did not find it in the v1 engine path": still accurate (`MultiRecord` is only in `pkg/lifecycle-poc`).
+- The statement "Behavior stated here was verified against Debezium source" and every **(V)** item: I ran no Debezium
+  command in this check. The committed goldens (Debezium 2.7.4 and 3.7.0, `tests/debezium/testdata/golden`) are the only
+  external evidence on main; I did not re-run `capture.sh`.
+
+### UNVERIFIED items
+
+1. Anything about real Debezium, Kafka broker or Postgres behavior (all **(V)** items, the PG18 message-ordering probe,
+   the Debezium source commits): not run here.
+2. Whether #423 still builds, and which of its 5867 lines still apply after v0.15 to v0.24.1.
+3. Which parts of the logical-message numbering already exist behind `subscription.go:80`.
+4. franz-go v1.22.2 accounting (65-byte batch overhead, `R` formula): only the function names and the structure were checked.
+5. #3508 behavior with several destinations; byte-cap interaction with plan frames.
+6. MySQL connector position envelopes (v3/v4) and binlog anchors: not read, not used by this document.
+
+### Overall verdict
+
+Amend, no redesign. The architecture holds: source-typed records, a trailing encoder, destination-owned plan writes.
+Amendments, in priority order:
+
+1. The position change is a version-7 design item: `tx_seq_m` needs a fail-closed reader for builds without the field.
+2. Deterministic `debezium.*` encode errors need engine-fatal handling, or the "halt" claims are false. #3521's bound
+   exists but is off by default (-1), so without the list entry they loop in `Recovering`.
+3. `debezium.encode` is JSON-only and unregistered; the doc's Avro default, compat values and setting names describe a
+   design, not the shipped processor.
+4. The Postgres source mode (#423) and the Kafka plan work are unbuilt; the end-to-end diff harness is unbuilt.
+5. Roadmap version references move from v0.21 to v0.23.
+
+## Effort estimate (2026-12-03)
+
+Model: build days per PR plus review rounds at 0.25 day per round (a review-plus-fix round measured 0.5 to 2 h of agent
+time on 2026-12-03; #3521 took 5 verdicts in about 2.7 h). Tier 1 PRs: 4 rounds at the point, range 2 to 4. Tier 2/3
+PRs: 1 round at the point, range 1 to 2. Human sign-off wait is not counted. Units are agent-days of one Claude session.
+Build days are small on purpose: they are calibrated on observed throughput (#3471 Tier 1 open-to-merge 18 h; #3521 3
+h; #3183 +2.9k lines 6 h; postgres#341 +3.1k lines 6 h; kafka#330 minutes). Tests, chaos cases, goldens and docs for a
+PR are inside its build days, and each gate item is owned by exactly one PR. #3183 is already in.
+
+| PR | Scope | Tier | Build days | Rounds (low/point/high) | Review days (point) | Total point | Range |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | Register `debezium.encode` as builtin, Example specs, generated reference, `llms.txt` | 2 | 0.25 | 1/1/2 | 0.25 | 0.5 | 0.5 to 0.75 |
+| 2 | AvroData port, subject naming, Confluent wire format, `avro.*`/`schema.*` settings, compat 3.0.5 with its golden, fuzz target, flip default to `avro` | 1 | 2.5 | 2/4/4 | 1.0 | 3.5 | 3.0 to 3.5 |
+| 3 | `schema.use.latest` in the registry client (#1095) | 2 | 0.5 | 1/1/2 | 0.25 | 0.75 | 0.75 to 1.0 |
+| 4 | Encoder completions: `t` and `m` events, `__debezium.context.*` headers, name adjustment and collision codes, `header.converter` | 1 | 1.5 | 2/4/4 | 1.0 | 2.5 | 2.0 to 2.5 |
+| 5 | Pipeline-start hook (arch-v2 first), placement rules, capability parameter, `debezium.dlq_not_halting`, engine-fatal list entries for the deterministic `debezium.*` codes | 1 | 1.5 | 2/4/4 | 1.0 | 2.5 | 2.0 to 2.5 |
+| 6a | Postgres: rebase #423 over position v6, WAL-text decoder, composite keys, schema-qualified name, catalog reads, pinned session settings, default-output golden (the only owner of that golden) | 1 | 2.5 | 2/4/4 | 1.0 | 3.5 | 3.0 to 3.5 |
+| 6b | Postgres: messages, truncate record, old-key, `tx_seq_m` as position version 7 with a reader that halts on it, upgrade/downgrade test, chaos cases, guard marks | 1 | 2.5 | 2/4/4 | 1.0 | 3.5 | 3.0 to 3.5 |
+| 6c | Postgres: typed snapshot, `r` operations, source block, handoff | 1 | 1.0 | 2/4/4 | 1.0 | 2.0 | 1.5 to 2.0 |
+| 7 | Kafka destination: plan frames, per-message headers and topics, null key, index-correct acks, size check (franz-go v1.22.2), `kafka.acks_required`, chaos | 1 | 1.5 | 2/4/4 | 1.0 | 2.5 | 2.0 to 2.5 |
+| 8 | End-to-end diff harness: Conduit pipeline against real Debezium images, compat boundary images, CI | 2 | 1.5 | 1/1/2 | 0.25 | 1.75 | 1.75 to 2.0 |
+| 9 | `migrate`: rewrite the Postgres rules, engine config fragment, `result.output_compat`, `--accept-gap-code` behavior | 2 | 0.75 | 1/1/2 | 0.25 | 1.0 | 1.0 to 1.25 |
+| 10 | Docs: `conduit.io` page, difference list D1 to D19, runbooks, `llms.txt` | 2 | 0.75 | 1/1/2 | 0.25 | 1.0 | 1.0 to 1.25 |
+| 11 | ADR for the placement decision (after sign-off) | 3 | 0.25 | 1/1/2 | 0.25 | 0.5 | 0.5 to 0.75 |
+| | **Total** | | **17.0** | | **8.5** | **25.5** | **22.0 to 27.0** |
+
+Arithmetic. Build: 0.25 + 2.5 + 0.5 + 1.5 + 1.5 + 2.5 + 2.5 + 1.0 + 1.5 + 1.5 + 0.75 + 0.75 + 0.25 = 17.0. Seven Tier 1
+rows (2, 4, 5, 6a, 6b, 6c, 7) and six Tier 2/3 rows (1, 3, 8, 9, 10, 11). Review at the point: 7 x 4 rounds x 0.25 =
+7.0, plus 6 x 1 round x 0.25 = 1.5, so 8.5. Point total 17.0 + 8.5 = 25.5. Low: 17.0 + 7 x 2 x 0.25 + 6 x 1 x 0.25 =
+17.0 + 3.5 + 1.5 = 22.0. High: 17.0 + 7 x 4 x 0.25 + 6 x 2 x 0.25 = 17.0 + 7.0 + 3.0 = 27.0. PRs 2, 4, 5, 6 and 7
+are independent enough to overlap in separate sessions; the sum is effort, not elapsed time. Rows 6a to 6c depend on
+one another in order, and 6b's position bump depends on its own design note (see the drivers).
+
+### Reconciliation with the review figure
+
+The reviewer's final figure is 25.5 (Tier 1 PRs: 7, Tier 2/3 PRs: 6; build 17.0). This section's is 25.5 (22.0 to
+27.0) with the same build total and the same tier split, so the difference is 0.0 and nothing needs explaining. The
+per-line build allocations differ slightly from the reviewer's first-round line items (this table keeps 6c as its own
+0.5-to-1.0-day row and Kafka plan frames at 1.5), but they sum to the same 17.0. One thing the figure does not
+change: the rollback claim that a build without the position field must fail closed stays in row 6b, as a Tier 1
+requirement.
+
+Main uncertainty drivers:
+
+- **#423's real state** (rows 6a to 6c, 9.0 days at the point): 5867 lines nine minor releases old, over a position
+  version that moved from 2 to 6. UNVERIFIED whether #423 still applies on top of position v6. A rebase that goes badly
+  could double 6a's build; a clean one saves about 1 day.
+- **Position version 7 design** (row 6b): the halting reader plus upgrade and downgrade tests may need a short design
+  doc of its own (+0.5 to 1 day) and a fourth Tier 1 round.
+- **AvroData fidelity** (row 2): schema bytes decide schema IDs and partitions. Every golden mismatch costs a round.
+  Byte-level real-Debezium behavior (2.7 and 3.x) is UNVERIFIED and must be checked before the Avro port starts; a
+  surprise there reworks rows 2 and 4.
+- **Review round count**: this is the largest lever. At 4 rounds on every Tier 1 PR and 2 on every Tier 2/3 PR the total
+  is 27.0; at 2 and 1 it is 22.0. Rounds are cheap (0.25 day), so a bad rebase or a design surprise moves the total more
+  than the round count does.
+- **Real-Debezium verification** (all **(V)** items): none run here; each open item can change bytes and force a rework
+  round in rows 2, 4 and 6.
+- **Kafka destination size check** (row 7): the franz-go v1.22.2 size formula is UNVERIFIED (only function names and
+  structure were read); the test pins the version.
+- **Engine fatal list** (row 5): #3521's bound is off by default, so the list entries are the mechanism and must land
+  with the hook. #3487 (`processor.timeout`) is still open and matters to the Avro registry calls.
+
+## Audit of the Debezium Postgres connector properties for `migrate` (#3686)
+
+The rule, in Debezium mode: a property that writes to a topic, alters an emitted value, or selects tables, rows or
+columns is either translated exactly or needs `--accept-gap-code kc.debezium_mode_refused`, which `--accept-gaps` alone
+does not accept. It is enforced structurally, not key by key: in the Debezium-mode shape (no `transforms`) every blocking
+entry of the class gets that code, whatever code its rule gave it, and a key no rule classifies (`kc.key_unknown`) is a
+blocking entry like any other, so `post.processors` (the column reselector replaces unchanged-TOAST placeholders with
+the real value), a setting a later Debezium adds, and a typo are refused by name too. A connector with `transforms`
+keeps the OpenCDC pipeline and its other codes, but an unclassified key gets the named code there too.
+
+The table is generated from `pkg/kcmigrate/rules/data/debezium-postgres.yaml` against the property lists of the
+Debezium documentation, fetched on 2026-12-07:
+`https://debezium.io/documentation/reference/2.7/connectors/postgresql.html` (99 properties) and
+`https://debezium.io/documentation/reference/3.7/connectors/postgresql.html` (117; `stable` serves the same page). The
+18 that exist only from 3.x (`custom.sanitize.pattern`, `database.connection.factory.class`, `database.sslfactory`,
+`extended.headers.enabled`, `guardrail.collections.limit.action`, `guardrail.collections.max`,
+`legacy.snapshot.max.threads`, `lsn.flush.mode`, `lsn.flush.timeout.action`, `lsn.flush.timeout.ms`,
+`offset.mismatch.strategy`, `poll.dispatch.interval.ms`, `publish.via.partition.root`, `slot.failover`,
+`snapshot.isolation.mode`, `snapshot.max.threads.multiplier`, `statistics.metrics.enabled`, `topic.heartbeat.name`) are
+classified the same at 2.7, where Debezium ignores them. The 2.7 page also documents `heartbeat.interval.ms`
+("controls how frequently the connector sends heartbeat messages to a Kafka topic"), `heartbeat.action.query`,
+`topic.heartbeat.prefix`, `notification.enabled.channels` (channels `sink`, `log`, `jmx`) and
+`notification.sink.topic.name`, so those exist in 2.x as well as 3.x. Rows "not a page property" are the patterns
+(`column.mask.*`, `column.truncate.*`), the legacy names, `publication.*` and `post.processors`, which the properties
+table does not list.
+
+Rows whose classification changed in round 5:
+
+| Property | Before (round 4) | Now |
+| --- | --- | --- |
+| `database.connection.factory.class` | refused, plain `--accept-gaps` accepts it (`key_unsupported`) | refused by name (`kc.debezium_mode_refused`) |
+| `database.sslfactory` | refused, plain `--accept-gaps` accepts it (`key_unsupported`) | refused by name (`kc.debezium_mode_refused`) |
+| `heartbeat.action.query` | unsupported (`key_unsupported`) | refused by name (`kc.debezium_mode_refused`) |
+| `heartbeat.interval.ms` | unsupported (`key_unsupported`) | refused by name (`kc.debezium_mode_refused`) |
+| `lsn.flush.mode` | `connector,true`: translated; `manual,connector_and_driver,false`: unsupported; `any other value`: refused, plain `--accept-gaps` accepts it (`key_unsupported`) | `connector,true`: translated; `manual,connector_and_driver,false`: unsupported; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| `notification.enabled.channels` | refused, plain `--accept-gaps` accepts it (`key_unsupported`) | refused by name (`kc.debezium_mode_refused`) |
+| `notification.log.level` | not classified: `kc.key_unknown` (plain `--accept-gaps` dropped it) | refused by name (`kc.debezium_mode_refused`) |
+| `notification.sink.topic.name` | refused, plain `--accept-gaps` accepts it (`key_unsupported`) | refused by name (`kc.debezium_mode_refused`) |
+| `offset.mismatch.strategy` | `no_validation`: translated; `validation,adjust`: unsupported; `any other value`: refused, plain `--accept-gaps` accepts it (`key_unsupported`) | `no_validation`: translated; `validation,adjust`: unsupported; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| `post.processors` | not classified: `kc.key_unknown` (plain `--accept-gaps` dropped it) | not classified: `kc.key_unknown`, refused by name (`kc.debezium_mode_refused`) |
+| `schema.refresh.mode` | unsupported (`key_unsupported`) | refused by name (`kc.debezium_mode_refused`) |
+| `slot.drop.on.stop` | `false`: translated; `true`: unsupported; `any other value`: refused, plain `--accept-gaps` accepts it (`key_unsupported`) | `false`: translated; `true`: unsupported; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| `slot.failover` | `false`: translated; `true`: refused, plain `--accept-gaps` accepts it (`key_unsupported`); `any other value`: refused, plain `--accept-gaps` accepts it (`key_unsupported`) | `false`: translated; `true`: refused by name (`kc.debezium_mode_refused`); `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| `snapshot.locking.mode` | `none`: translated; `any other value`: refused, plain `--accept-gaps` accepts it (`key_unsupported`) | `none`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| `snapshot.query.mode` | `select_all`: translated; `any other value`: refused, plain `--accept-gaps` accepts it (`key_unsupported`) | `select_all`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| `topic.heartbeat.name` | unsupported (`key_unsupported`) | refused by name (`kc.debezium_mode_refused`) |
+| `topic.heartbeat.prefix` | unsupported (`key_unsupported`) | refused by name (`kc.debezium_mode_refused`) |
+
+Everything else the file classifies as non-blocking neither writes to a topic nor changes a value or a selection
+(connection, TLS, retries, metrics, snapshot tuning, queue sizes). The shared rules' blocking entries
+(`topic.creation.*`, `exactly.once.support`, `errors.tolerance=all`, a producer override) are blocking entries of the
+class too, so they take the named code as well.
+
+Two cases need the operator, not the rule: `table.include.list` is translated only for literal `schema.table` entries
+in one schema (Debezium reads the entries as regular expressions, so a `.` matches any character; a pattern, mixed case
+or two schemas is refused), and the publication Debezium streams is the blocking note `kc.publication_unverified`
+below.
+
+| Affects | Property | Since | Outcome |
+| --- | --- | --- | --- |
+| tables, rows or columns selected | `column.blacklist` | not a page property (pattern, alias or common) | alias of `column.exclude.list` |
+| tables, rows or columns selected | `column.exclude.list` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `column.include.list` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `column.whitelist` | not a page property (pattern, alias or common) | alias of `column.include.list` |
+| tables, rows or columns selected | `database.initial.statements` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `incremental.snapshot.chunk.size` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `incremental.snapshot.watermarking.strategy` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `message.key.columns` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `message.prefix.exclude.list` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `message.prefix.include.list` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `publication.autocreate.mode` | not a page property (pattern, alias or common) | `disabled,filtered,all_tables,no_tables`: refused by name (`kc.debezium_mode_refused`); `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `publication.name` | 2.7 and 3.7 | approximated (`key_approximated`) |
+| tables, rows or columns selected | `publish.via.partition.root` | 3.x only | `false`: translated; `true`: refused by name (`kc.debezium_mode_refused`); `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `replica.identity.autoset.values` | not a page property (pattern, alias or common) | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `schema.blacklist` | not a page property (pattern, alias or common) | alias of `schema.exclude.list` |
+| tables, rows or columns selected | `schema.exclude.list` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `schema.include.list` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `schema.whitelist` | not a page property (pattern, alias or common) | alias of `schema.include.list` |
+| tables, rows or columns selected | `signal.consumer.security.protocol` | not a page property (pattern, alias or common) | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `signal.data.collection` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `signal.enabled.channels` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `signal.kafka.bootstrap.servers` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `signal.kafka.groupId` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `signal.kafka.poll.timeout.ms` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `signal.kafka.topic` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `slot.stream.params` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `snapshot.include.collection.list` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `snapshot.select.statement.overrides` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `snapshot.select.statement.overrides.public.orders` | not a page property (pattern, alias or common) | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `table.blacklist` | not a page property (pattern, alias or common) | alias of `table.exclude.list` |
+| tables, rows or columns selected | `table.exclude.list` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `table.include.list` | 2.7 and 3.7 | `^[A-Za-z0-9_.,\s]*$`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| tables, rows or columns selected | `table.whitelist` | not a page property (pattern, alias or common) | alias of `table.include.list` |
+| topics written or values emitted | `binary.handling.mode` | 2.7 and 3.7 | `bytes`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `column.mask.hash.<alg>.with.salt.<salt>` | not a page property (pattern, alias or common) | refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `column.mask.with.<n>.chars` | not a page property (pattern, alias or common) | refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `column.propagate.source.type` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `column.truncate.to.<n>.chars` | not a page property (pattern, alias or common) | refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `converters` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `converters.custom.type` | not a page property (pattern, alias or common) | refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `custom.sanitize.pattern` | 3.x only | unsupported (`key_unsupported`) |
+| topics written or values emitted | `datatype.propagate.source.type` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `decimal.handling.mode` | 2.7 and 3.7 | `precise`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `event.processing.failure.handling.mode` | 2.7 and 3.7 | `fail`: translated; `warn,skip`: refused by name (`kc.debezium_mode_refused`); `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `extended.headers.enabled` | 3.x only | `true`: translated; `false`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `field.name.adjustment.mode` | 2.7 and 3.7 | `none`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `header.converter` | not a page property (pattern, alias or common) | `org.apache.kafka.connect.storage.SimpleHeaderConverter`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `heartbeat.action.query` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `heartbeat.interval.ms` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `hstore.handling.mode` | 2.7 and 3.7 | `json`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `include.unknown.datatypes` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `interval.handling.mode` | 2.7 and 3.7 | `numeric`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `key.converter` | not a page property (pattern, alias or common) | `org.apache.kafka.connect.json.JsonConverter`: translated; `io.confluent.connect.avro.AvroConverter`: refused by name (`kc.debezium_mode_refused`); `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `key.converter.decimal.format` | not a page property (pattern, alias or common) | `BASE64`: translated; `NUMERIC`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `key.converter.replace.null.with.default` | not a page property (pattern, alias or common) | `true`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `key.converter.schemas.enable` | not a page property (pattern, alias or common) | `true`: translated; `false`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `money.fraction.digits` | 2.7 and 3.7 | `^[0-9]+$`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `notification.enabled.channels` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `notification.log.level` | not a page property (pattern, alias or common) | refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `notification.sink.topic.name` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `plugin.name` | 2.7 and 3.7 | `pgoutput`: translated; `decoderbufs`: refused by name (`kc.debezium_mode_refused`); `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `post.processors` | not a page property (pattern, alias or common) | not classified: `kc.key_unknown`, refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `provide.transaction.metadata` | 2.7 and 3.7 | `false`: translated; `true`: refused by name (`kc.debezium_mode_refused`); `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `sanitize.field.names` | not a page property (pattern, alias or common) | refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `schema.name.adjustment.mode` | 2.7 and 3.7 | `none`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `schema.refresh.mode` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `skip.messages.without.change` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `skipped.operations` | 2.7 and 3.7 | `t`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `snapshot.mode` | 2.7 and 3.7 | `initial`: approximated; `never,no_data`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `time.precision.mode` | 2.7 and 3.7 | `adaptive`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `toasted.value.placeholder` | not a page property (pattern, alias or common) | refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `tombstones.on.delete` | 2.7 and 3.7 | `true`: translated; `false`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `topic.cache.size` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
+| topics written or values emitted | `topic.delimiter` | 2.7 and 3.7 | `.`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `topic.heartbeat.name` | 3.x only | refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `topic.heartbeat.prefix` | 2.7 and 3.7 | refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `topic.naming.strategy` | 2.7 and 3.7 | `io.debezium.schema.DefaultTopicNamingStrategy`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `topic.prefix` | 2.7 and 3.7 | translated |
+| topics written or values emitted | `topic.transaction` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
+| topics written or values emitted | `truncate.handling.mode` | not a page property (pattern, alias or common) | refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `unavailable.value.placeholder` | 2.7 and 3.7 | translated |
+| topics written or values emitted | `value.converter` | not a page property (pattern, alias or common) | `org.apache.kafka.connect.json.JsonConverter`: translated; `io.confluent.connect.avro.AvroConverter`: refused by name (`kc.debezium_mode_refused`); `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `value.converter.decimal.format` | not a page property (pattern, alias or common) | `BASE64`: translated; `NUMERIC`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `value.converter.replace.null.with.default` | not a page property (pattern, alias or common) | `true`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| topics written or values emitted | `value.converter.schemas.enable` | not a page property (pattern, alias or common) | `true`: translated; `false`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `custom.metric.tags` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `database.connection.factory.class` | 3.x only | refused by name (`kc.debezium_mode_refused`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `database.dbname` | 2.7 and 3.7 | translated |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `database.history.kafka.topic` | not a page property (pattern, alias or common) | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `database.hostname` | 2.7 and 3.7 | translated |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `database.password` | 2.7 and 3.7 | translated |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `database.port` | 2.7 and 3.7 | translated |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `database.query.timeout.ms` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `database.server.name` | not a page property (pattern, alias or common) | alias of `topic.prefix` |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `database.sslcert` | 2.7 and 3.7 | approximated (`key_approximated`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `database.sslfactory` | 3.x only | refused by name (`kc.debezium_mode_refused`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `database.sslkey` | 2.7 and 3.7 | approximated (`key_approximated`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `database.sslmode` | 2.7 and 3.7 | translated |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `database.sslpassword` | 2.7 and 3.7 | translated |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `database.sslrootcert` | 2.7 and 3.7 | approximated (`key_approximated`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `database.tcpKeepAlive` | 2.7 and 3.7 | translated |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `database.user` | 2.7 and 3.7 | translated |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `errors.max.retries` | 2.7 and 3.7 | approximated (`key_approximated`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `flush.lsn.source` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `guardrail.collections.limit.action` | 3.x only | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `guardrail.collections.max` | 3.x only | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `legacy.snapshot.max.threads` | 3.x only | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `lsn.flush.mode` | 3.x only | `connector,true`: translated; `manual,connector_and_driver,false`: unsupported; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `lsn.flush.timeout.action` | 3.x only | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `lsn.flush.timeout.ms` | 3.x only | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `max.batch.size` | 2.7 and 3.7 | approximated (`key_approximated`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `max.queue.size` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `max.queue.size.in.bytes` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `offset.mismatch.strategy` | 3.x only | `no_validation`: translated; `validation,adjust`: unsupported; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `poll.dispatch.interval.ms` | 3.x only | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `poll.interval.ms` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `retriable.restart.connector.wait.ms` | 2.7 and 3.7 | approximated (`key_approximated`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `slot.drop.on.stop` | 2.7 and 3.7 | `false`: translated; `true`: unsupported; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `slot.failover` | 3.x only | `false`: translated; `true`: refused by name (`kc.debezium_mode_refused`); `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `slot.max.retries` | 2.7 and 3.7 | approximated (`key_approximated`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `slot.name` | 2.7 and 3.7 | approximated (`key_approximated`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `slot.retry.delay.ms` | 2.7 and 3.7 | approximated (`key_approximated`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `snapshot.delay.ms` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `snapshot.fetch.size` | 2.7 and 3.7 | translated |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `snapshot.isolation.mode` | 3.x only | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `snapshot.lock.timeout.ms` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `snapshot.locking.mode` | 2.7 and 3.7 | `none`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `snapshot.locking.mode.custom.name` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `snapshot.max.threads` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `snapshot.max.threads.multiplier` | 3.x only | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `snapshot.mode.configuration.based.snapshot.data` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `snapshot.mode.configuration.based.snapshot.on.data.error` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `snapshot.mode.configuration.based.snapshot.on.schema.error` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `snapshot.mode.configuration.based.snapshot.schema` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `snapshot.mode.configuration.based.start.stream` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `snapshot.mode.custom.name` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `snapshot.query.mode` | 2.7 and 3.7 | `select_all`: translated; `any other value`: refused by name (`kc.debezium_mode_refused`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `snapshot.query.mode.custom.name` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `statistics.metrics.enabled` | 3.x only | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `status.update.interval.ms` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `streaming.delay.ms` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
+| neither (connection, retries, metrics, snapshot tuning, queues) | `xmin.fetch.interval.ms` | 2.7 and 3.7 | unsupported (`key_unsupported`) |
+
+### The publication Debezium streams (`kc.publication_unverified`)
+
+Because migrate reads no database, every Debezium Postgres migration carries the blocking note
+`kc.publication_unverified` (the publication is `publication.name`, default `dbz_publication`). `--accept-gaps` alone
+does not accept it; `--accept-gap-code kc.publication_unverified` does. The cutover preflight clears it: it reads the
+publication, and migrate's `Request.VerifiedPublications` drops the note for the connector.
+`cutover.CheckDebeziumPublicationUnrestricted` runs in `Prepare` (not with decoderbufs, which reads no publication):
+
+- Postgres before 15 has no column lists or row filters: pass.
+- A publication that does not exist restricts nothing here (`CheckCapturedTables` refuses it on its own terms): pass.
+- Otherwise, for each table the pipeline captures, it reads `pg_publication_tables.attnames` (the published columns) and
+  `.rowfilter`, and the table's `pg_attribute` rows (not dropped, not generated) that are not in `attnames`:
+
+  ```sql
+  SELECT t.schemaname, t.tablename, COALESCE(t.rowfilter, ''),
+         COALESCE((SELECT array_agg(a.attname::text ORDER BY a.attnum) FROM pg_attribute a
+                   WHERE a.attrelid = (SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                                       WHERE n.nspname = t.schemaname AND c.relname = t.tablename)
+                     AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = ''
+                     AND NOT (a.attname = ANY (t.attnames))), '{}')
+  FROM pg_publication_tables t WHERE t.pubname = $1
+  ```
+
+  A left-out column or a non-empty row filter is refused with `migrate.kafka_connect.debezium_publication_restricted`,
+  naming the table and the columns, and no way through: translate the restriction into a processor (a `field.exclude`
+  or a filter) or drop it from the publication on purpose, then redo the cutover.
+
+Verified on PostgreSQL 16.16 (`postgres:16`) with `TestCheckDebeziumPublicationUnrestricted_RealServer` (build tag
+`cutover_pg`): no publication, a full publication and a restriction on a table the pipeline does not capture pass; a
+column list (`FOR TABLE t (id, name, region)`, refusing `ssn`), a row filter (`WHERE (region = 'eu')`) and both are
+refused, and `Prepare` refuses before creating a slot. `pg_publication_tables.attnames` lists every column when there is
+no column list, which is why the check compares it with `pg_attribute` instead of testing it for NULL.

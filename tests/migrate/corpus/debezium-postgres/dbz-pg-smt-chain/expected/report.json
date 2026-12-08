@@ -27,7 +27,7 @@
     "translated": 10,
     "approximated": 0,
     "unsupported": 16,
-    "blocking": 17
+    "blocking": 18
   },
   "connectors": [
     {
@@ -109,9 +109,9 @@
           },
           "target": {
             "configPath": "/pipelines/0/connectors/0/settings/url",
-            "env": "KC_ORDERS_CDC_DATABASE_PASSWORD"
+            "env": "KC_ORDERS_CDC_SOURCE_URL"
           },
-          "reason": "Becomes part of the source connection string, as a variable.",
+          "reason": "Becomes part of the source connection string, which is then one variable the operator writes whole (see the connection-variable note). The value goes into the variable KC_ORDERS_CDC_SOURCE_URL, which holds the whole url (see secrets.env.template).",
           "blocking": false,
           "secret": true
         },
@@ -136,8 +136,8 @@
             "pointer": "/config/topic.prefix"
           },
           "code": "kc.target_capability_missing",
-          "reason": "topic.prefix becomes debezium.topic.prefix, which requires the Debezium-compatible output mode (debezium.enabled on builtin:postgres); that setting is not in the released connector.",
-          "fix": "Keep this connector on Kafka Connect until #3032 ships the Debezium output mode, or accept the difference with --accept-gaps.",
+          "reason": "topic.prefix needs the Debezium-compatible output mode, which this connector cannot use: it sets single message transforms, which run on OpenCDC records, and the encoder writes the final bytes from the source's schema descriptor. migrate writes the OpenCDC pipeline and does not translate this key.",
+          "fix": "Remove the transforms to get the Debezium-mode pipeline, or keep this connector on Kafka Connect.",
           "blocking": true
         },
         {
@@ -197,7 +197,7 @@
             "pointer": "/config/transforms"
           },
           "code": "kc.smt_unsupported",
-          "reason": "The transform chain is not translated, so no processor of it is written: transform unwrap: This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it; transform onlyOrders: Its predicate \"isOrders\" is not translated. This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it; transform route: The Kafka destination partitions by key only; explicit partition writing is v0.23 (per-partition ordering, invariant 4).",
+          "reason": "The transform chain is not translated, so no processor of it is written: transform route: The Kafka destination partitions by key only; explicit partition writing is v0.23 (per-partition ordering, invariant 4).",
           "fix": "Make every transform of the chain translatable (see the entries of each), or keep this connector on Kafka Connect. With --accept-gaps the pipeline runs without any of the chain's transforms.",
           "blocking": true
         },
@@ -209,8 +209,8 @@
             "pointer": "/config/transforms.unwrap.type"
           },
           "code": "kc.smt_unsupported",
-          "reason": "This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it.",
-          "fix": "Keep this connector on Kafka Connect until a migrate release translates it (SMT compatibility pack, #2960), or replace it by hand with the equivalent processor and remove it from the Kafka Connect config.",
+          "reason": "The transform unwrap could be translated on its own, but the transform route in the same chain is not, and a partial chain would hand the later transforms different records than Kafka Connect does, so no processor of the chain is written.",
+          "fix": "Make every transform of the chain translatable (see the entries of each), or keep this connector on Kafka Connect. With --accept-gaps the pipeline runs without any of the chain's transforms.",
           "blocking": true
         },
         {
@@ -221,8 +221,8 @@
             "pointer": "/config/transforms.unwrap.replace.null.with.default"
           },
           "code": "kc.smt_unsupported",
-          "reason": "Part of the transform unwrap (io.debezium.transforms.ExtractNewRecordState), which is not translated. This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it.",
-          "fix": "Keep this connector on Kafka Connect until a migrate release translates it (SMT compatibility pack, #2960), or replace it by hand with the equivalent processor and remove it from the Kafka Connect config.",
+          "reason": "The transform unwrap could be translated on its own, but the transform route in the same chain is not, and a partial chain would hand the later transforms different records than Kafka Connect does, so no processor of the chain is written.",
+          "fix": "Make every transform of the chain translatable (see the entries of each), or keep this connector on Kafka Connect. With --accept-gaps the pipeline runs without any of the chain's transforms.",
           "blocking": true
         },
         {
@@ -233,8 +233,8 @@
             "pointer": "/config/transforms.onlyOrders.type"
           },
           "code": "kc.smt_unsupported",
-          "reason": "Part of the transform onlyOrders (org.apache.kafka.connect.transforms.Filter), which is not translated. Its predicate \"isOrders\" is not translated. This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it.",
-          "fix": "Keep this connector on Kafka Connect until a migrate release translates it (SMT compatibility pack, #2960), or replace it by hand with the equivalent processor and remove it from the Kafka Connect config.",
+          "reason": "The transform onlyOrders could be translated on its own, but the transform route in the same chain is not, and a partial chain would hand the later transforms different records than Kafka Connect does, so no processor of the chain is written.",
+          "fix": "Make every transform of the chain translatable (see the entries of each), or keep this connector on Kafka Connect. With --accept-gaps the pipeline runs without any of the chain's transforms.",
           "blocking": true
         },
         {
@@ -245,8 +245,8 @@
             "pointer": "/config/transforms.onlyOrders.predicate"
           },
           "code": "kc.smt_unsupported",
-          "reason": "Its predicate \"isOrders\" is not translated. This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it.",
-          "fix": "Keep this connector on Kafka Connect until a migrate release translates it (SMT compatibility pack, #2960), or replace it by hand with the equivalent processor and remove it from the Kafka Connect config.",
+          "reason": "The transform onlyOrders could be translated on its own, but the transform route in the same chain is not, and a partial chain would hand the later transforms different records than Kafka Connect does, so no processor of the chain is written.",
+          "fix": "Make every transform of the chain translatable (see the entries of each), or keep this connector on Kafka Connect. With --accept-gaps the pipeline runs without any of the chain's transforms.",
           "blocking": true
         },
         {
@@ -257,8 +257,8 @@
             "pointer": "/config/transforms.onlyOrders.negate"
           },
           "code": "kc.smt_unsupported",
-          "reason": "Part of the transform onlyOrders (org.apache.kafka.connect.transforms.Filter), which is not translated. Its predicate \"isOrders\" is not translated. This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it.",
-          "fix": "Keep this connector on Kafka Connect until a migrate release translates it (SMT compatibility pack, #2960), or replace it by hand with the equivalent processor and remove it from the Kafka Connect config.",
+          "reason": "The transform onlyOrders could be translated on its own, but the transform route in the same chain is not, and a partial chain would hand the later transforms different records than Kafka Connect does, so no processor of the chain is written.",
+          "fix": "Make every transform of the chain translatable (see the entries of each), or keep this connector on Kafka Connect. With --accept-gaps the pipeline runs without any of the chain's transforms.",
           "blocking": true
         },
         {
@@ -327,8 +327,8 @@
             "pointer": "/config/predicates.isOrders.type"
           },
           "code": "kc.smt_unsupported",
-          "reason": "This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it.",
-          "fix": "Keep this connector on Kafka Connect until a migrate release translates it (SMT compatibility pack, #2960), or replace it by hand with the equivalent processor and remove it from the Kafka Connect config.",
+          "reason": "The predicate is used by onlyOrders, whose chain is not translated.",
+          "fix": "Make every transform of the chain translatable (see the entries of each), or keep this connector on Kafka Connect. With --accept-gaps the pipeline runs without any of the chain's transforms.",
           "blocking": true
         },
         {
@@ -339,8 +339,8 @@
             "pointer": "/config/predicates.isOrders.pattern"
           },
           "code": "kc.smt_unsupported",
-          "reason": "Part of the predicate isOrders, which is not translated. This version of migrate does not translate this transform or predicate yet. Transforms change data, so migrate does not approximate it.",
-          "fix": "Keep this connector on Kafka Connect until a migrate release translates it (SMT compatibility pack, #2960), or replace it by hand with the equivalent processor and remove it from the Kafka Connect config.",
+          "reason": "The predicate is used by onlyOrders, whose chain is not translated.",
+          "fix": "Make every transform of the chain translatable (see the entries of each), or keep this connector on Kafka Connect. With --accept-gaps the pipeline runs without any of the chain's transforms.",
           "blocking": true
         },
         {
@@ -356,11 +356,25 @@
       ],
       "notes": [
         {
+          "code": "kc.setting_required",
+          "reason": "Parts of the source's url are not known to migrate (database.password: a secret, a config-provider reference or a value the operator decides), and migrate never puts a variable into one part of a connection string: Conduit substitutes a variable without encoding it, so a value with '@', '/', '?', a space or a quote would change the host or another part. The whole url is the variable KC_ORDERS_CDC_SOURCE_URL.",
+          "fix": "Set KC_ORDERS_CDC_SOURCE_URL to the complete url, `host=postgres.internal.example port=5432 user=postgres password={database.password} dbname=orders search_path=public`, with the placeholders filled in; single-quote every value that has a space, a quote, a backslash or '=' in it and escape ' and \\ inside the quotes with a backslash, or the rest of the value is read as another parameter (host=...) (see secrets.env.template).",
+          "blocking": false,
+          "rule": "pg-url/connection-variable"
+        },
+        {
           "code": "kc.output_shape_differs",
-          "reason": "Debezium-compatible output mode is not available. The released builtin:postgres source has no debezium.enabled setting and the debezium.encode processor has not landed, so the pipeline emits OpenCDC-shaped records, not the Debezium envelope (before/after structs, source, op, ts_ms) or its topic naming. Consumers of the Debezium envelope break.",
-          "fix": "Keep this connector on Kafka Connect until the Debezium output mode ships (#3032), or accept the difference with --accept-gaps.",
+          "reason": "This connector sets single message transforms, which migrate translates to processors that run on OpenCDC records. Debezium-compatible output (debezium.enabled on builtin:postgres and the debezium.encode processor) writes the final bytes from the source's schema descriptor and cannot apply them, so the pipeline emits OpenCDC-shaped records, not the Debezium envelope (before/after structs, source, op, ts_ms) or its topic naming. Consumers of the Debezium envelope break, and the transforms' own result (an unwrapped row, a renamed field) is not the Debezium envelope either.",
+          "fix": "Remove the transforms from the Kafka Connect config to get the Debezium-mode pipeline, keep this connector on Kafka Connect, or accept the difference with --accept-gaps.",
           "blocking": true,
           "rule": "debezium-postgres/notes/kc.output_shape_differs"
+        },
+        {
+          "code": "kc.publication_unverified",
+          "reason": "Debezium streams the publication dbz_publication, which may restrict columns (a column list) or rows (a row filter) since Postgres 15, and pgoutput applies that before Conduit sees a row. The pipeline gets its own publication over whole tables, which would not restrict them, so it could publish columns or rows Debezium never wrote. migrate reads no database, so it cannot tell.",
+          "fix": "Run the cutover, which reads the publication and refuses a column list or a row filter (migrate.kafka_connect.debezium_publication_restricted), or check pg_publication_tables (attnames, rowfilter) yourself and name this code with --accept-gap-code kc.publication_unverified.",
+          "blocking": true,
+          "rule": "debezium-postgres/notes/kc.publication_unverified"
         },
         {
           "code": "kc.setting_required",
@@ -382,6 +396,13 @@
           "fix": "Fill the variables in secrets.env.template from your secret store, and replace the literal in the Kafka Connect config with a config-provider reference.",
           "blocking": false,
           "rule": "secrets"
+        },
+        {
+          "code": "kc.default_differs",
+          "reason": "skipped.operations is absent, so Debezium uses t and skips a TRUNCATE of a captured table. The migrated source does not: it stops at the first TRUNCATE with postgres.source.truncate_refused (from builtin:postgres v0.25.2), because a skipped TRUNCATE leaves the rows it removed in the destination. migrate does not set logrepl.allowTruncateSkip.",
+          "fix": "Repair the destination and restart when it happens, or set logrepl.allowTruncateSkip: true on the source to get Debezium's behaviour (every TRUNCATE is skipped with a warning, and the rows it removed stay downstream). Do that only if the destination can tolerate it.",
+          "blocking": false,
+          "rule": "debezium-postgres/defaults/skipped.operations"
         },
         {
           "code": "kc.default_differs",

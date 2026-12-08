@@ -64,14 +64,14 @@ func parseJAAS(s string) (jaasLogin, bool) {
 		switch name {
 		case "username":
 			login.username = strings.TrimPrefix(value, "\x00")
-		case "password":
+		case partPassword:
 			login.password = strings.TrimPrefix(value, "\x00")
 		default:
 			return jaasLogin{}, false
 		}
 		opts = opts[3:]
 	}
-	if !seen["username"] || !seen["password"] {
+	if !seen["username"] || !seen[partPassword] {
 		return jaasLogin{}, false
 	}
 	return login, true

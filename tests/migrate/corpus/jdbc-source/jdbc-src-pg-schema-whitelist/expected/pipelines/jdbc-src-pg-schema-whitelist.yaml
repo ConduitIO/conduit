@@ -1,0 +1,19 @@
+version: "2.2"
+pipelines:
+  - id: jdbc-src-pg-schema-whitelist
+    status: stopped
+    description: Migrated from Kafka Connect connector "jdbc-src-pg-schema-whitelist" (io.confluent.connect.jdbc.JdbcSourceConnector) by conduit <VERSION>; report sha256:<REPORT_SHA256>
+    connectors:
+      - id: source
+        type: source
+        plugin: builtin:postgres
+        settings:
+          snapshot.fetchSize: "500"
+          tables: orders,items
+          url: ${KC_JDBC_SRC_PG_SCHEMA_WHITELIST_SOURCE_URL}
+      - id: destination
+        type: destination
+        plugin: builtin:kafka
+        settings:
+          servers: ${KC_JDBC_SRC_PG_SCHEMA_WHITELIST_DESTINATION_SERVERS}
+          topic: shop-{{ index .Metadata "opencdc.collection" }}

@@ -13,7 +13,8 @@
 #
 #   file-sink arms (conduit, conduit-aa, connect, redpanda-connect) write one
 #   line per CDC event to their sink file(s) on a shared volume; the pre/post
-#   hooks run `wc -l` on the SUM of lines across those files.
+#   hooks SUM the complete lines across those files, counted inside sizes
+#   snapshotted next to the mark hooks (../scripts/sink-count.sh).
 #
 #   Postgres-destination arms (conduit-pg, connect-pg) write into
 #   bench_dest_0 .. bench_dest_{N-1}; the pre/post hooks run a `SELECT
@@ -92,6 +93,82 @@ tools:
     compose: ./tools/compose-conduit-kafka-aa.yml
   connect-kafka:
     compose: ./tools/compose-connect-kafka.yml
+  connect-kafka-aa:
+    compose: ./tools/compose-connect-kafka-aa.yml
+  # Multi-table arms (TABLES=50, enforced by run.sh): ONE source captures all
+  # 50 tables on each side, instead of one source per table. Every Postgres CDC
+  # position carries every table's SchemaHistory (conduit-connector-postgres#482),
+  # so position size and per-ack parse cost grow with the table count while the
+  # bounded source ack backlog (#3446) counts positions, not bytes. The Connect
+  # arms reuse the connect/connect-kafka stacks unchanged; only their
+  # registration hooks below differ (one Debezium connector over 50 tables).
+  conduit-50t:
+    compose: ./tools/compose-conduit-50t.yml
+  conduit-50t-aa:
+    compose: ./tools/compose-conduit-50t-aa.yml
+  connect-50t:
+    compose: ./tools/compose-connect.yml
+  conduit-kafka-50t:
+    compose: ./tools/compose-conduit-kafka-50t.yml
+  conduit-kafka-50t-aa:
+    compose: ./tools/compose-conduit-kafka-50t-aa.yml
+  connect-kafka-50t:
+    compose: ./tools/compose-connect-kafka.yml
+  # Byte-cap arms (#3446, design doc 20261130-bounded-source-ack-backlog.md,
+  # "Benchmark plan and gate"): the multi-table pipelines above, one image per
+  # arm. a and c are the `main` controls (with -aa twins for the A/A floor), b
+  # and d the implementation at its default, e64/e256/e512 the cap sweep and f
+  # flush-on-wait off. run.sh builds each arm's image and refuses an arm at the
+  # wrong TABLES; see README.md, "Byte-cap arms".
+  ackbytes-a-50t:
+    compose: ./tools/compose-conduit-ackbytes.yml
+  ackbytes-a-50t-aa:
+    compose: ./tools/compose-conduit-ackbytes.yml
+  ackbytes-b-50t:
+    compose: ./tools/compose-conduit-ackbytes.yml
+  ackbytes-c-200t:
+    compose: ./tools/compose-conduit-ackbytes.yml
+  ackbytes-c-200t-aa:
+    compose: ./tools/compose-conduit-ackbytes.yml
+  ackbytes-d-200t:
+    compose: ./tools/compose-conduit-ackbytes.yml
+  ackbytes-e64-200t:
+    compose: ./tools/compose-conduit-ackbytes.yml
+  ackbytes-e256-200t:
+    compose: ./tools/compose-conduit-ackbytes.yml
+  ackbytes-e512-200t:
+    compose: ./tools/compose-conduit-ackbytes.yml
+  ackbytes-f-200t:
+    compose: ./tools/compose-conduit-ackbytes.yml
+  ackbytes-kafka-a-50t:
+    compose: ./tools/compose-conduit-kafka-ackbytes.yml
+  ackbytes-kafka-a-50t-aa:
+    compose: ./tools/compose-conduit-kafka-ackbytes.yml
+  ackbytes-kafka-b-50t:
+    compose: ./tools/compose-conduit-kafka-ackbytes.yml
+  ackbytes-kafka-c-200t:
+    compose: ./tools/compose-conduit-kafka-ackbytes.yml
+  ackbytes-kafka-c-200t-aa:
+    compose: ./tools/compose-conduit-kafka-ackbytes.yml
+  ackbytes-kafka-d-200t:
+    compose: ./tools/compose-conduit-kafka-ackbytes.yml
+  ackbytes-kafka-e64-200t:
+    compose: ./tools/compose-conduit-kafka-ackbytes.yml
+  ackbytes-kafka-e256-200t:
+    compose: ./tools/compose-conduit-kafka-ackbytes.yml
+  ackbytes-kafka-e512-200t:
+    compose: ./tools/compose-conduit-kafka-ackbytes.yml
+  ackbytes-kafka-f-200t:
+    compose: ./tools/compose-conduit-kafka-ackbytes.yml
+  # Postgres-destination shape, one table: the concurrent-destination-acks gate
+  # (#2990, #3498). Only the gated pair and the control's A/A twin; see
+  # scripts/ackbytes-arms.sh, "Postgres destination".
+  ackbytes-pg-a-1t:
+    compose: ./tools/compose-conduit-pg-ackbytes.yml
+  ackbytes-pg-a-1t-aa:
+    compose: ./tools/compose-conduit-pg-ackbytes.yml
+  ackbytes-pg-b-1t:
+    compose: ./tools/compose-conduit-pg-ackbytes.yml
   # The harness measuring itself: the loader against Postgres with NO CDC arm
   # attached, flat out (run.sh sets LOADER_UNBOUNDED for this tool). Its rate is
   # the maximum offered load this box can produce at this LOADER_WRITERS, and
@@ -131,8 +208,9 @@ tests:
         # out_{N-1}.txt are the N-way Conduit and Connect sinks.
         #
         # File-sink arms only: the Postgres-destination arms write to
-        # bench_dest_i, which starts empty on every run (Postgres data is on
-        # tmpfs, so each arm gets a fresh database) and needs no reset.
+        # bench_dest_i, which starts empty on every run (the Postgres container
+        # empties its data volume at start, so each arm gets a fresh database)
+        # and needs no reset.
         - name: reset-sink
           container: cdcparity-counter
           tools:
@@ -140,6 +218,19 @@ tests:
             - conduit-aa
             - connect
             - redpanda-connect
+            - conduit-50t
+            - conduit-50t-aa
+            - connect-50t
+            - ackbytes-a-50t
+            - ackbytes-a-50t-aa
+            - ackbytes-b-50t
+            - ackbytes-c-200t
+            - ackbytes-c-200t-aa
+            - ackbytes-d-200t
+            - ackbytes-e64-200t
+            - ackbytes-e256-200t
+            - ackbytes-e512-200t
+            - ackbytes-f-200t
           run: chmod 777 /sink && rm -f /sink/out.txt /sink/out_*.txt
 
         # S3-destination arms only: create the MinIO bucket and clear anything a
@@ -192,10 +283,39 @@ tests:
               cat > /tmp/file-sink.json <<JSON
             {"name":"file-sink-${i}","config":{"connector.class":"org.apache.kafka.connect.file.FileStreamSinkConnector","topics":"cdcparity.public.${t}","file":"/sink/out_${i}.txt","tasks.max":"1","key.converter":"org.apache.kafka.connect.json.JsonConverter","key.converter.schemas.enable":"false","value.converter":"org.apache.kafka.connect.json.JsonConverter","value.converter.schemas.enable":"false"}}
             JSON
-              wget -q -O- --header='Content-Type: application/json' --post-file=/tmp/debezium-source.json http://cdcparity-connect:8083/connectors
-              wget -q -O- --header='Content-Type: application/json' --post-file=/tmp/file-sink.json http://cdcparity-connect:8083/connectors
+              # Checked, not fired and forgotten: wget exits non-zero on an HTTP
+              # error response, and a 400 from Connect used to be swallowed while
+              # the step still printed "connectors registered" — an arm that then
+              # moved no records and looked like a slow one.
+              if ! wget -q -O- --header='Content-Type: application/json' --post-file=/tmp/debezium-source.json http://cdcparity-connect:8083/connectors; then
+                echo "FAILED to register debezium-source (connect rejected it)" >&2
+                exit 1
+              fi
+              # Checked, not fired and forgotten: wget exits non-zero on an HTTP
+              # error response, and a 400 from Connect used to be swallowed while
+              # the step still printed "connectors registered" — an arm that then
+              # moved no records and looked like a slow one.
+              if ! wget -q -O- --header='Content-Type: application/json' --post-file=/tmp/file-sink.json http://cdcparity-connect:8083/connectors; then
+                echo "FAILED to register file-sink (connect rejected it)" >&2
+                exit 1
+              fi
             done
-            echo "connect connectors registered (N=$N)"
+            # Registration returning 201 is not the same as running: a task that
+            # dies on its first poll leaves a connector that moves nothing. Require
+            # RUNNING for every connector before the arm is allowed to measure.
+            for c in $(wget -q -O- http://cdcparity-connect:8083/connectors | tr -d '[]"' | tr , ' '); do
+              w=0
+              until wget -q -O- "http://cdcparity-connect:8083/connectors/$c/status" | grep -q '"state":"RUNNING"'; do
+                w=$((w+1))
+                if [ "$w" -ge 120 ]; then
+                  echo "connector $c never reached RUNNING:" >&2
+                  wget -q -O- "http://cdcparity-connect:8083/connectors/$c/status" >&2 || true
+                  exit 1
+                fi
+                sleep 1
+              done
+            done
+            echo "connect connectors registered and RUNNING (N=$N)"
 
         # Kafka Connect + Debezium + JDBC-sink arm (connect-pg): register N
         # Debezium Postgres source connectors (same pgoutput source as the
@@ -226,10 +346,39 @@ tests:
               cat > /tmp/jdbc-sink-pg.json <<JSON
             {"name":"jdbc-pg-${i}","config":{"connector.class":"io.confluent.connect.jdbc.JdbcSinkConnector","tasks.max":"1","topics":"cdcparitypg.public.${t}","connection.url":"jdbc:postgresql://cdcparity-postgres:5432/bench","connection.user":"bench","connection.password":"bench","table.name.format":"${d}","insert.mode":"upsert","pk.mode":"record_key","pk.fields":"id","delete.enabled":"true","auto.create":"false","auto.evolve":"false","batch.size":"3000","max.retries":"10","retry.backoff.ms":"3000","key.converter":"org.apache.kafka.connect.json.JsonConverter","key.converter.schemas.enable":"true","value.converter":"org.apache.kafka.connect.json.JsonConverter","value.converter.schemas.enable":"true"}}
             JSON
-              wget -q -O- --header='Content-Type: application/json' --post-file=/tmp/debezium-source-pg.json http://cdcparity-connect-pg:8083/connectors
-              wget -q -O- --header='Content-Type: application/json' --post-file=/tmp/jdbc-sink-pg.json http://cdcparity-connect-pg:8083/connectors
+              # Checked, not fired and forgotten: wget exits non-zero on an HTTP
+              # error response, and a 400 from Connect used to be swallowed while
+              # the step still printed "connectors registered" — an arm that then
+              # moved no records and looked like a slow one.
+              if ! wget -q -O- --header='Content-Type: application/json' --post-file=/tmp/debezium-source-pg.json http://cdcparity-connect-pg:8083/connectors; then
+                echo "FAILED to register debezium-source-pg (connect rejected it)" >&2
+                exit 1
+              fi
+              # Checked, not fired and forgotten: wget exits non-zero on an HTTP
+              # error response, and a 400 from Connect used to be swallowed while
+              # the step still printed "connectors registered" — an arm that then
+              # moved no records and looked like a slow one.
+              if ! wget -q -O- --header='Content-Type: application/json' --post-file=/tmp/jdbc-sink-pg.json http://cdcparity-connect-pg:8083/connectors; then
+                echo "FAILED to register jdbc-sink-pg (connect rejected it)" >&2
+                exit 1
+              fi
             done
-            echo "connect-pg connectors registered (N=$N)"
+            # Registration returning 201 is not the same as running: a task that
+            # dies on its first poll leaves a connector that moves nothing. Require
+            # RUNNING for every connector before the arm is allowed to measure.
+            for c in $(wget -q -O- http://cdcparity-connect-pg:8083/connectors | tr -d '[]"' | tr , ' '); do
+              w=0
+              until wget -q -O- "http://cdcparity-connect-pg:8083/connectors/$c/status" | grep -q '"state":"RUNNING"'; do
+                w=$((w+1))
+                if [ "$w" -ge 120 ]; then
+                  echo "connector $c never reached RUNNING:" >&2
+                  wget -q -O- "http://cdcparity-connect-pg:8083/connectors/$c/status" >&2 || true
+                  exit 1
+                fi
+                sleep 1
+              done
+            done
+            echo "connect-pg connectors registered and RUNNING (N=$N)"
 
         # Kafka Connect + Debezium + S3-sink arm (connect-s3): register N
         # Debezium Postgres source connectors (byte-for-byte the same pgoutput
@@ -262,10 +411,39 @@ tests:
               cat > /tmp/s3-sink.json <<JSON
             {"name":"s3-sink-${i}","config":{"connector.class":"io.confluent.connect.s3.S3SinkConnector","tasks.max":"1","topics":"cdcparity.public.${t}","format.class":"io.confluent.connect.s3.format.json.JsonFormat","flush.size":"1000","rotate.interval.ms":"1000","storage.class":"io.confluent.connect.s3.storage.S3Storage","partitioner.class":"io.confluent.connect.storage.partitioner.DefaultPartitioner","s3.bucket.name":"bench","s3.region":"us-east-1","store.url":"http://cdcparity-minio:9000","path.style.access.enabled":"true","aws.access.key.id":"conduitminio","aws.secret.access.key":"conduitminiosecret","schema.compatibility":"NONE"}}
             JSON
-              wget -q -O- --header='Content-Type: application/json' --post-file=/tmp/debezium-source-s3.json http://cdcparity-connect-s3:8083/connectors
-              wget -q -O- --header='Content-Type: application/json' --post-file=/tmp/s3-sink.json http://cdcparity-connect-s3:8083/connectors
+              # Checked, not fired and forgotten: wget exits non-zero on an HTTP
+              # error response, and a 400 from Connect used to be swallowed while
+              # the step still printed "connectors registered" — an arm that then
+              # moved no records and looked like a slow one.
+              if ! wget -q -O- --header='Content-Type: application/json' --post-file=/tmp/debezium-source-s3.json http://cdcparity-connect-s3:8083/connectors; then
+                echo "FAILED to register debezium-source-s3 (connect rejected it)" >&2
+                exit 1
+              fi
+              # Checked, not fired and forgotten: wget exits non-zero on an HTTP
+              # error response, and a 400 from Connect used to be swallowed while
+              # the step still printed "connectors registered" — an arm that then
+              # moved no records and looked like a slow one.
+              if ! wget -q -O- --header='Content-Type: application/json' --post-file=/tmp/s3-sink.json http://cdcparity-connect-s3:8083/connectors; then
+                echo "FAILED to register s3-sink (connect rejected it)" >&2
+                exit 1
+              fi
             done
-            echo "connect-s3 connectors registered (N=$N)"
+            # Registration returning 201 is not the same as running: a task that
+            # dies on its first poll leaves a connector that moves nothing. Require
+            # RUNNING for every connector before the arm is allowed to measure.
+            for c in $(wget -q -O- http://cdcparity-connect-s3:8083/connectors | tr -d '[]"' | tr , ' '); do
+              w=0
+              until wget -q -O- "http://cdcparity-connect-s3:8083/connectors/$c/status" | grep -q '"state":"RUNNING"'; do
+                w=$((w+1))
+                if [ "$w" -ge 120 ]; then
+                  echo "connector $c never reached RUNNING:" >&2
+                  wget -q -O- "http://cdcparity-connect-s3:8083/connectors/$c/status" >&2 || true
+                  exit 1
+                fi
+                sleep 1
+              done
+            done
+            echo "connect-s3 connectors registered and RUNNING (N=$N)"
 
         # Kafka Connect + Debezium Kafka-destination arm (connect-kafka):
         # register N Debezium Postgres source connectors over the Connect REST
@@ -278,6 +456,7 @@ tests:
           container: cdcparity-counter
           tools:
             - connect-kafka
+            - connect-kafka-aa
           run: |
             n=0
             until wget -q -O /dev/null http://cdcparity-connect-kafka:8083/connectors 2>/dev/null; do
@@ -292,31 +471,318 @@ tests:
               cat > /tmp/debezium-source-kafka.json <<JSON
             {"name":"debezium-kafka-${i}","config":{"connector.class":"io.debezium.connector.postgresql.PostgresConnector","database.hostname":"cdcparity-postgres","database.port":"5432","database.user":"bench","database.password":"bench","database.dbname":"bench","topic.prefix":"cdcparitykafka","table.include.list":"public.${t}","plugin.name":"pgoutput","slot.name":"debezium_kafka_slot_${i}","publication.name":"debezium_kafka_pub_${i}","publication.autocreate.mode":"filtered","snapshot.mode":"never","tombstones.on.delete":"false","heartbeat.interval.ms":"0","key.converter":"org.apache.kafka.connect.json.JsonConverter","key.converter.schemas.enable":"false","value.converter":"org.apache.kafka.connect.json.JsonConverter","value.converter.schemas.enable":"false"}}
             JSON
-              wget -q -O- --header='Content-Type: application/json' --post-file=/tmp/debezium-source-kafka.json http://cdcparity-connect-kafka:8083/connectors
+              # Checked, not fired and forgotten: wget exits non-zero on an HTTP
+              # error response, and a 400 from Connect used to be swallowed while
+              # the step still printed "connectors registered" — an arm that then
+              # moved no records and looked like a slow one.
+              if ! wget -q -O- --header='Content-Type: application/json' --post-file=/tmp/debezium-source-kafka.json http://cdcparity-connect-kafka:8083/connectors; then
+                echo "FAILED to register debezium-source-kafka (connect rejected it)" >&2
+                exit 1
+              fi
             done
-            echo "connect-kafka connectors registered (N=$N)"
+            # Registration returning 201 is not the same as running: a task that
+            # dies on its first poll leaves a connector that moves nothing. Require
+            # RUNNING for every connector before the arm is allowed to measure.
+            for c in $(wget -q -O- http://cdcparity-connect-kafka:8083/connectors | tr -d '[]"' | tr , ' '); do
+              w=0
+              until wget -q -O- "http://cdcparity-connect-kafka:8083/connectors/$c/status" | grep -q '"state":"RUNNING"'; do
+                w=$((w+1))
+                if [ "$w" -ge 120 ]; then
+                  echo "connector $c never reached RUNNING:" >&2
+                  wget -q -O- "http://cdcparity-connect-kafka:8083/connectors/$c/status" >&2 || true
+                  exit 1
+                fi
+                sleep 1
+              done
+            done
+            echo "connect-kafka connectors registered and RUNNING (N=$N)"
+
+        # Multi-table Connect arms (connect-50t, connect-kafka-50t): ONE Debezium
+        # Postgres source connector whose table.include.list names every
+        # bench_source_i (one slot, one publication), the analog of the
+        # conduit-50t / conduit-kafka-50t single source. Debezium writes one topic
+        # per table (<prefix>.public.bench_source_i). connect-50t adds ONE
+        # FileStreamSinkConnector subscribed to all N topics, writing
+        # /sink/out_0.txt as conduit-50t does; connect-kafka-50t needs no sink.
+        # The topics are listed, not matched by topics.regex: a regex subscription
+        # finds topics Debezium creates later only on a metadata refresh (5 min
+        # by default), while a listed topic is auto-created at subscribe time.
+        # Converters and every other setting are the connect / connect-kafka
+        # arms'.
+        - name: register-connect-50t-connectors
+          container: cdcparity-counter
+          tools:
+            - connect-50t
+          run: |
+            host=cdcparity-connect; prefix=cdcparity; slot=debezium_mt_slot; pub=debezium_mt_pub
+            n=0
+            until wget -q -O /dev/null "http://$host:8083/connectors" 2>/dev/null; do
+              n=$((n+1))
+              if [ "$n" -ge 240 ]; then echo "connect REST API ($host) never came up"; exit 1; fi
+              sleep 1
+            done
+
+            N="${TABLES:-1}"
+            tables=""; topics=""
+            for i in $(seq 0 $((N-1))); do
+              tables="${tables}${tables:+,}public.bench_source_${i}"
+              topics="${topics}${topics:+,}${prefix}.public.bench_source_${i}"
+            done
+            cat > /tmp/debezium-source-mt.json <<JSON
+            {"name":"debezium-postgres-mt","config":{"connector.class":"io.debezium.connector.postgresql.PostgresConnector","database.hostname":"cdcparity-postgres","database.port":"5432","database.user":"bench","database.password":"bench","database.dbname":"bench","topic.prefix":"${prefix}","table.include.list":"${tables}","plugin.name":"pgoutput","slot.name":"${slot}","publication.name":"${pub}","publication.autocreate.mode":"filtered","snapshot.mode":"never","tombstones.on.delete":"false","heartbeat.interval.ms":"0","key.converter":"org.apache.kafka.connect.json.JsonConverter","key.converter.schemas.enable":"false","value.converter":"org.apache.kafka.connect.json.JsonConverter","value.converter.schemas.enable":"false"}}
+            JSON
+            cat > /tmp/file-sink-mt.json <<JSON
+            {"name":"file-sink-mt","config":{"connector.class":"org.apache.kafka.connect.file.FileStreamSinkConnector","topics":"${topics}","file":"/sink/out_0.txt","tasks.max":"1","key.converter":"org.apache.kafka.connect.json.JsonConverter","key.converter.schemas.enable":"false","value.converter":"org.apache.kafka.connect.json.JsonConverter","value.converter.schemas.enable":"false"}}
+            JSON
+            # Checked, not fired and forgotten (see register-connect-connectors).
+            if ! wget -q -O- --header='Content-Type: application/json' --post-file=/tmp/debezium-source-mt.json "http://$host:8083/connectors"; then
+              echo "FAILED to register debezium-source-mt (connect rejected it)" >&2
+              exit 1
+            fi
+            if ! wget -q -O- --header='Content-Type: application/json' --post-file=/tmp/file-sink-mt.json "http://$host:8083/connectors"; then
+              echo "FAILED to register file-sink-mt (connect rejected it)" >&2
+              exit 1
+            fi
+            # Require RUNNING for every connector before the arm may measure.
+            for c in $(wget -q -O- "http://$host:8083/connectors" | tr -d '[]"' | tr , ' '); do
+              w=0
+              until wget -q -O- "http://$host:8083/connectors/$c/status" | grep -q '"state":"RUNNING"'; do
+                w=$((w+1))
+                if [ "$w" -ge 120 ]; then
+                  echo "connector $c never reached RUNNING:" >&2
+                  wget -q -O- "http://$host:8083/connectors/$c/status" >&2 || true
+                  exit 1
+                fi
+                sleep 1
+              done
+            done
+            echo "multi-table connect connectors registered and RUNNING on $host (N=$N, one source + one file sink)"
+
+        - name: register-connect-kafka-50t-connectors
+          container: cdcparity-counter
+          tools:
+            - connect-kafka-50t
+          run: |
+            host=cdcparity-connect-kafka; prefix=cdcparitykafka; slot=debezium_kafka_mt_slot; pub=debezium_kafka_mt_pub
+            n=0
+            until wget -q -O /dev/null "http://$host:8083/connectors" 2>/dev/null; do
+              n=$((n+1))
+              if [ "$n" -ge 240 ]; then echo "connect REST API ($host) never came up"; exit 1; fi
+              sleep 1
+            done
+
+            N="${TABLES:-1}"
+            tables=""
+            for i in $(seq 0 $((N-1))); do
+              tables="${tables}${tables:+,}public.bench_source_${i}"
+            done
+            cat > /tmp/debezium-source-mt.json <<JSON
+            {"name":"debezium-postgres-mt","config":{"connector.class":"io.debezium.connector.postgresql.PostgresConnector","database.hostname":"cdcparity-postgres","database.port":"5432","database.user":"bench","database.password":"bench","database.dbname":"bench","topic.prefix":"${prefix}","table.include.list":"${tables}","plugin.name":"pgoutput","slot.name":"${slot}","publication.name":"${pub}","publication.autocreate.mode":"filtered","snapshot.mode":"never","tombstones.on.delete":"false","heartbeat.interval.ms":"0","key.converter":"org.apache.kafka.connect.json.JsonConverter","key.converter.schemas.enable":"false","value.converter":"org.apache.kafka.connect.json.JsonConverter","value.converter.schemas.enable":"false"}}
+            JSON
+            # Checked, not fired and forgotten (see register-connect-connectors).
+            if ! wget -q -O- --header='Content-Type: application/json' --post-file=/tmp/debezium-source-mt.json "http://$host:8083/connectors"; then
+              echo "FAILED to register debezium-source-mt (connect rejected it)" >&2
+              exit 1
+            fi
+            # Require RUNNING for every connector before the arm may measure.
+            for c in $(wget -q -O- "http://$host:8083/connectors" | tr -d '[]"' | tr , ' '); do
+              w=0
+              until wget -q -O- "http://$host:8083/connectors/$c/status" | grep -q '"state":"RUNNING"'; do
+                w=$((w+1))
+                if [ "$w" -ge 120 ]; then
+                  echo "connector $c never reached RUNNING:" >&2
+                  wget -q -O- "http://$host:8083/connectors/$c/status" >&2 || true
+                  exit 1
+                fi
+                sleep 1
+              done
+            done
+            echo "multi-table connect connectors registered and RUNNING on $host (N=$N, one source, no sink)"
+
+        # Byte-cap arms (README.md, "Byte-cap arms"). These two hooks run in this
+        # order, after the tool is up and BEFORE any load: the loader of every
+        # ackbytes arm waits for the slot `ackbytes_load_gate` (run.sh adds it to
+        # LOADER_SLOTS), and only ackbytes-release-load creates it. benchi stops a
+        # step at the first failing hook and skips to cleanup, so a failed gauge
+        # check means the gate is never released, no record is written and the
+        # round is NA.
+        #
+        # ackbytes-gauge-check: the fail-closed check of the design doc's rules
+        # 1-4, on the implementation arms only (rule 4: the `main` controls a and c
+        # have no such series and are exempt; do not add them here, and do not
+        # relax the check to make one pass). It scrapes /metrics from inside the
+        # Conduit container (the API binds to loopback) until every source the
+        # arm opens exposes both gauges, up to 180s, then applies
+        # ../scripts/ackbytes-gauge-check.sh against the values run.sh put in the
+        # container's ACKBYTES_EXPECT_*. An empty value fails, never passes.
+        #
+        # ackbytes-wait-pipeline runs first, from the counter: it waits (up to
+        # 180s, then fails) until Postgres shows an active logical slot, which
+        # only the arm's running Conduit source holds (the database is fresh at
+        # every arm's start). benchi does not wait for the Conduit container on
+        # the Kafka shape: compose holds it in `created` until Kafka is healthy,
+        # and benchi reads a created container (not running, exit code 0) as a
+        # finished init container. It then runs post-tool as soon as Kafka is
+        # healthy, and the gauge check's `docker exec` raced the container's
+        # start: "container ... is not running" voided 3 of 4
+        # ackbytes-kafka-b-50t rounds on 2026-12-03 (results-aws/
+        # 20261203T033819-ackbytes-50t). It runs on every byte-cap arm so the
+        # controls start their load the same way.
+        - name: ackbytes-wait-pipeline
+          container: cdcparity-counter
+          tools:
+            - ackbytes-a-50t
+            - ackbytes-a-50t-aa
+            - ackbytes-b-50t
+            - ackbytes-c-200t
+            - ackbytes-c-200t-aa
+            - ackbytes-d-200t
+            - ackbytes-e64-200t
+            - ackbytes-e256-200t
+            - ackbytes-e512-200t
+            - ackbytes-f-200t
+            - ackbytes-kafka-a-50t
+            - ackbytes-kafka-a-50t-aa
+            - ackbytes-kafka-b-50t
+            - ackbytes-kafka-c-200t
+            - ackbytes-kafka-c-200t-aa
+            - ackbytes-kafka-d-200t
+            - ackbytes-kafka-e64-200t
+            - ackbytes-kafka-e256-200t
+            - ackbytes-kafka-e512-200t
+            - ackbytes-kafka-f-200t
+            - ackbytes-pg-a-1t
+            - ackbytes-pg-a-1t-aa
+            - ackbytes-pg-b-1t
+          run: |
+            # PGCONNECT_TIMEOUT: a half-open connection must cost one poll, not the wait.
+            active() { PGCONNECT_TIMEOUT=5 PGPASSWORD=bench psql -h cdcparity-postgres -U bench -d bench -tAc "SELECT count(*) FROM pg_replication_slots WHERE slot_type = 'logical' AND active" 2>/dev/null | tr -d ' '; }
+            n=0
+            while :; do
+              if [ "$(active)" -gt 0 ] 2>/dev/null; then
+                echo "conduit pipeline streaming: its logical slot is active"
+                exit 0
+              fi
+              n=$((n+1))
+              if [ "$n" -ge 180 ]; then
+                echo "no active logical slot after 180s: the arm's Conduit pipeline never started" >&2
+                exit 1
+              fi
+              sleep 1
+            done
+
+        - name: ackbytes-gauge-check
+          container: cdcparity-conduit-ackbytes
+          tools:
+            - ackbytes-b-50t
+            - ackbytes-d-200t
+            - ackbytes-e64-200t
+            - ackbytes-e256-200t
+            - ackbytes-e512-200t
+            - ackbytes-f-200t
+            - ackbytes-kafka-b-50t
+            - ackbytes-kafka-d-200t
+            - ackbytes-kafka-e64-200t
+            - ackbytes-kafka-e256-200t
+            - ackbytes-kafka-e512-200t
+            - ackbytes-kafka-f-200t
+            - ackbytes-pg-b-1t
+          run: |
+            scrape() { wget -q -O- http://127.0.0.1:8080/metrics 2>/dev/null; }
+            check() { sh /ackbytes/gauge-check.sh "${ACKBYTES_EXPECT_CAP:-}" "${ACKBYTES_EXPECT_FLUSH:-}" "${ACKBYTES_EXPECT_SOURCES:-}" "$1"; }
+            n=0
+            while :; do
+              out=$(scrape | check poll)
+              rc=$?
+              if [ "$rc" -ne 2 ]; then echo "$out"; exit "$rc"; fi
+              n=$((n+1))
+              # One last scrape decides, and its exit code is the hook's, so the
+              # verdict run.sh records and the round's fate always agree.
+              if [ "$n" -ge 180 ]; then
+                out=$(scrape | check final)
+                rc=$?
+                echo "$out"
+                exit "$rc"
+              fi
+              sleep 1
+            done
+
+        # ackbytes-release-load: start the loader. A physical slot created without
+        # reserving WAL retains nothing; it exists only so the loader's slot wait
+        # (pg_replication_slots) has something to see. The database is emptied at
+        # every arm's start, so the slot never outlives the arm. The controls run
+        # it too, so every arm starts its load the same way.
+        - name: ackbytes-release-load
+          container: cdcparity-counter
+          tools:
+            - ackbytes-a-50t
+            - ackbytes-a-50t-aa
+            - ackbytes-b-50t
+            - ackbytes-c-200t
+            - ackbytes-c-200t-aa
+            - ackbytes-d-200t
+            - ackbytes-e64-200t
+            - ackbytes-e256-200t
+            - ackbytes-e512-200t
+            - ackbytes-f-200t
+            - ackbytes-kafka-a-50t
+            - ackbytes-kafka-a-50t-aa
+            - ackbytes-kafka-b-50t
+            - ackbytes-kafka-c-200t
+            - ackbytes-kafka-c-200t-aa
+            - ackbytes-kafka-d-200t
+            - ackbytes-kafka-e64-200t
+            - ackbytes-kafka-e256-200t
+            - ackbytes-kafka-e512-200t
+            - ackbytes-kafka-f-200t
+            - ackbytes-pg-a-1t
+            - ackbytes-pg-a-1t-aa
+            - ackbytes-pg-b-1t
+          run: |
+            if ! PGPASSWORD=bench psql -h cdcparity-postgres -U bench -d bench -v ON_ERROR_STOP=1 -tAc "SELECT pg_create_physical_replication_slot('ackbytes_load_gate')" >/dev/null; then
+              echo "could not create the ackbytes_load_gate slot; the loader will not start" >&2
+              exit 1
+            fi
+            echo "ackbytes load gate released"
 
       pre-test:
-        # File-sink arms: wait until the CDC pipeline is streaming (sum of sink
-        # lines > 0, up to 180s), warm up 15s, then count. Ground truth is the
-        # SUM of line counts across all sink files.
-        - name: wait-and-count-before
+        # File-sink arms: wait until the CDC pipeline is streaming (a non-empty
+        # sink file, up to 180s), warm up 15s, then SNAPSHOT the sink files'
+        # sizes. The lines are counted by count-before, which runs after
+        # mark-before, so the count belongs to the marked instant however long
+        # the counting takes. Never count a growing file here: at 60,000
+        # records/s the sink outgrew the reader and the count never returned
+        # (../scripts/sink-count.sh says how that filled the disk).
+        - name: wait-and-snapshot-before
           container: cdcparity-counter
           tools:
             - conduit
             - conduit-aa
             - connect
             - redpanda-connect
+            - conduit-50t
+            - conduit-50t-aa
+            - connect-50t
+            - ackbytes-a-50t
+            - ackbytes-a-50t-aa
+            - ackbytes-b-50t
+            - ackbytes-c-200t
+            - ackbytes-c-200t-aa
+            - ackbytes-d-200t
+            - ackbytes-e64-200t
+            - ackbytes-e256-200t
+            - ackbytes-e512-200t
+            - ackbytes-f-200t
           run: |
-            sum() { cat /sink/out*.txt 2>/dev/null | wc -l | tr -d ' '; }
+            rm -f /tmp/sink-snap-before
             n=0
             while [ "$n" -lt 180 ]; do
-              if [ "$(sum)" -gt 0 ]; then break; fi
+              if sh /bench/sink-count.sh any /sink; then break; fi
               n=$((n+1))
               sleep 1
             done
             sleep 15
-            echo "ROWS_BEFORE=$(sum)"
+            sh /bench/sink-count.sh snapshot /sink /tmp/sink-snap-before
 
         # Postgres-destination arms: wait until the destination tables have
         # rows (sum of count(*) > 0, up to 180s), warm up 15s, then count.
@@ -327,6 +793,9 @@ tests:
             - conduit-pg
             - conduit-pg-aa
             - connect-pg
+            - ackbytes-pg-a-1t
+            - ackbytes-pg-a-1t-aa
+            - ackbytes-pg-b-1t
           run: |
             count() {
               q="SELECT COALESCE(SUM(cnt),0)::bigint FROM ("
@@ -363,10 +832,41 @@ tests:
             - conduit-s3-aa
             - connect-s3
           run: |
+            # FAIL CLOSED. This function is a ground-truth instrument: its
+            # output becomes rows_before/rows_after in runs.csv and therefore
+            # the published rate. It used to end `|| true` and count whatever
+            # landed, so a download that failed or stopped early — a full
+            # container filesystem, a MinIO throttle, a killed client — printed
+            # a plausible SMALLER number and the arm was reported as slower
+            # than it was, with no signal anywhere. A count this cannot trust
+            # must print nothing: run.sh's getv then finds no digits and writes
+            # NA, summarize.py drops the round, and the Liveness check reports
+            # it. See ../README.md, "What ground truth is".
             count() {
+              local want got
               rm -rf /tmp/s3dump
-              aws --endpoint-url http://cdcparity-minio:9000 s3 cp --recursive s3://bench/ /tmp/s3dump --quiet 2>/dev/null || true
-              find /tmp/s3dump -type f -exec cat {} + 2>/dev/null | wc -l | tr -d ' '
+              want=$(aws --endpoint-url http://cdcparity-minio:9000 s3 ls --recursive s3://bench/ --summarize 2>/dev/null | awk '/Total Objects:/ {print $3}')
+              if ! aws --endpoint-url http://cdcparity-minio:9000 s3 cp --recursive s3://bench/ /tmp/s3dump --quiet; then
+                echo "S3_GROUND_TRUTH_REFUSED: aws s3 cp failed" >&2
+                return 1
+              fi
+              # A cp can exit 0 having written fewer objects than the bucket
+              # holds, so compare counts as well as the exit status. The bucket
+              # is measured BEFORE the download and the test is got >= want,
+              # never equality: the loader is live and the destination writes
+              # throughout, so the object count grows between any two
+              # observations. Comparing two snapshots of a moving target
+              # refused every healthy round -- observed on 2026-11-30 as
+              # "bucket holds 153 objects, downloaded 134", which cost a pass.
+              # Growth during the copy is expected and shows as got > want; a
+              # short or failed download shows as got < want, which is the
+              # thing this catches.
+              got=$(find /tmp/s3dump -type f | wc -l | tr -d ' ')
+              if [ -z "$want" ] || [ "$got" -lt "$want" ]; then
+                echo "S3_GROUND_TRUTH_REFUSED: bucket held at least $want objects before the download, got $got" >&2
+                return 1
+              fi
+              find /tmp/s3dump -type f -exec cat {} + | wc -l | tr -d ' '
             }
             n=0
             while [ "$n" -lt 180 ]; do
@@ -376,7 +876,8 @@ tests:
               sleep 1
             done
             sleep 15
-            echo "ROWS_BEFORE=$(count)"
+            v=$(count) || exit 1
+            echo "ROWS_BEFORE=$v"
 
         # Kafka-destination arms: wait until the topics have records (sum of
         # latest offsets > 0, up to 180s), warm up 15s, then count. Ground truth
@@ -389,6 +890,20 @@ tests:
             - conduit-kafka
             - conduit-kafka-aa
             - connect-kafka
+            - connect-kafka-aa
+            - conduit-kafka-50t
+            - conduit-kafka-50t-aa
+            - connect-kafka-50t
+            - ackbytes-kafka-a-50t
+            - ackbytes-kafka-a-50t-aa
+            - ackbytes-kafka-b-50t
+            - ackbytes-kafka-c-200t
+            - ackbytes-kafka-c-200t-aa
+            - ackbytes-kafka-d-200t
+            - ackbytes-kafka-e64-200t
+            - ackbytes-kafka-e256-200t
+            - ackbytes-kafka-e512-200t
+            - ackbytes-kafka-f-200t
           run: |
             count() {
               /opt/kafka/bin/kafka-get-offsets.sh --bootstrap-server localhost:9092 --topic 'cdcparitykafka.public.bench_source_.*' 2>/dev/null | awk -F: '{s += $NF} END {print s+0}'
@@ -430,7 +945,8 @@ tests:
             sleep 15
             echo "ROWS_BEFORE=$(count)"
 
-        # Source-side marker, run AFTER the destination count above. Prints the
+        # Source-side marker, run AFTER the destination count above (for the
+        # file-sink arms, after the size snapshot; their count follows). Prints the
         # wall-clock time (ms, Postgres clock) and the source tables' cumulative
         # change counters. The true elapsed window is the TS delta (not a nominal
         # 60s, which a slow count such as the S3 download would skew), and
@@ -452,20 +968,93 @@ tests:
             - conduit-kafka
             - conduit-kafka-aa
             - connect-kafka
+            - connect-kafka-aa
+            - conduit-50t
+            - conduit-50t-aa
+            - connect-50t
+            - conduit-kafka-50t
+            - conduit-kafka-50t-aa
+            - connect-kafka-50t
+            - ackbytes-a-50t
+            - ackbytes-a-50t-aa
+            - ackbytes-b-50t
+            - ackbytes-c-200t
+            - ackbytes-c-200t-aa
+            - ackbytes-d-200t
+            - ackbytes-e64-200t
+            - ackbytes-e256-200t
+            - ackbytes-e512-200t
+            - ackbytes-f-200t
+            - ackbytes-kafka-a-50t
+            - ackbytes-kafka-a-50t-aa
+            - ackbytes-kafka-b-50t
+            - ackbytes-kafka-c-200t
+            - ackbytes-kafka-c-200t-aa
+            - ackbytes-kafka-d-200t
+            - ackbytes-kafka-e64-200t
+            - ackbytes-kafka-e256-200t
+            - ackbytes-kafka-e512-200t
+            - ackbytes-kafka-f-200t
+            - ackbytes-pg-a-1t
+            - ackbytes-pg-a-1t-aa
+            - ackbytes-pg-b-1t
             - loader-ceiling
           run: |
             PGPASSWORD=bench psql -h cdcparity-postgres -U bench -d bench -tA -F ' ' -c "SELECT 'TS_BEFORE_MS=' || (extract(epoch from clock_timestamp())*1000)::bigint, 'SRC_EVENTS_BEFORE=' || COALESCE(sum(n_tup_ins+n_tup_upd+n_tup_del),0)::bigint, 'SRC_NET_BEFORE=' || COALESCE(sum(n_tup_ins-n_tup_del),0)::bigint FROM pg_stat_user_tables WHERE relname LIKE 'bench_source_%'"
 
-      post-test:
-        - name: count-after
+        # File-sink arms: the lines inside the sizes wait-and-snapshot-before
+        # recorded just before mark-before. Fails closed (no ROWS_BEFORE, the
+        # round is NA) when the snapshot is missing or a file lost bytes.
+        - name: count-before
           container: cdcparity-counter
           tools:
             - conduit
             - conduit-aa
             - connect
             - redpanda-connect
+            - conduit-50t
+            - conduit-50t-aa
+            - connect-50t
+            - ackbytes-a-50t
+            - ackbytes-a-50t-aa
+            - ackbytes-b-50t
+            - ackbytes-c-200t
+            - ackbytes-c-200t-aa
+            - ackbytes-d-200t
+            - ackbytes-e64-200t
+            - ackbytes-e256-200t
+            - ackbytes-e512-200t
+            - ackbytes-f-200t
           run: |
-            echo "ROWS_AFTER=$(cat /sink/out*.txt 2>/dev/null | wc -l | tr -d ' ')"
+            v=$(sh /bench/sink-count.sh count /tmp/sink-snap-before) || exit 1
+            echo "ROWS_BEFORE=$v"
+
+      post-test:
+        # File-sink arms: snapshot the sizes now; count-after counts them after
+        # mark-after (see wait-and-snapshot-before).
+        - name: snapshot-after
+          container: cdcparity-counter
+          tools:
+            - conduit
+            - conduit-aa
+            - connect
+            - redpanda-connect
+            - conduit-50t
+            - conduit-50t-aa
+            - connect-50t
+            - ackbytes-a-50t
+            - ackbytes-a-50t-aa
+            - ackbytes-b-50t
+            - ackbytes-c-200t
+            - ackbytes-c-200t-aa
+            - ackbytes-d-200t
+            - ackbytes-e64-200t
+            - ackbytes-e256-200t
+            - ackbytes-e512-200t
+            - ackbytes-f-200t
+          run: |
+            rm -f /tmp/sink-snap-after
+            sh /bench/sink-count.sh snapshot /sink /tmp/sink-snap-after
 
         - name: count-after-pg
           container: cdcparity-counter
@@ -473,6 +1062,9 @@ tests:
             - conduit-pg
             - conduit-pg-aa
             - connect-pg
+            - ackbytes-pg-a-1t
+            - ackbytes-pg-a-1t-aa
+            - ackbytes-pg-b-1t
           run: |
             count() {
               q="SELECT COALESCE(SUM(cnt),0)::bigint FROM ("
@@ -495,9 +1087,24 @@ tests:
             - conduit-s3-aa
             - connect-s3
           run: |
-            rm -rf /tmp/s3dump
-            aws --endpoint-url http://cdcparity-minio:9000 s3 cp --recursive s3://bench/ /tmp/s3dump --quiet 2>/dev/null || true
-            echo "ROWS_AFTER=$(find /tmp/s3dump -type f -exec cat {} + 2>/dev/null | wc -l | tr -d ' ')"
+            # Fail closed, for the reason given at wait-and-count-before-s3.
+            count() {
+              local want got
+              rm -rf /tmp/s3dump
+              want=$(aws --endpoint-url http://cdcparity-minio:9000 s3 ls --recursive s3://bench/ --summarize 2>/dev/null | awk '/Total Objects:/ {print $3}')
+              if ! aws --endpoint-url http://cdcparity-minio:9000 s3 cp --recursive s3://bench/ /tmp/s3dump --quiet; then
+                echo "S3_GROUND_TRUTH_REFUSED: aws s3 cp failed" >&2
+                return 1
+              fi
+              got=$(find /tmp/s3dump -type f | wc -l | tr -d ' ')
+              if [ -z "$want" ] || [ "$got" -lt "$want" ]; then
+                echo "S3_GROUND_TRUTH_REFUSED: bucket held at least $want objects before the download, got $got" >&2
+                return 1
+              fi
+              find /tmp/s3dump -type f -exec cat {} + | wc -l | tr -d ' '
+            }
+            v=$(count) || exit 1
+            echo "ROWS_AFTER=$v"
 
         - name: count-after-kafka
           container: cdcparity-kafka
@@ -505,6 +1112,20 @@ tests:
             - conduit-kafka
             - conduit-kafka-aa
             - connect-kafka
+            - connect-kafka-aa
+            - conduit-kafka-50t
+            - conduit-kafka-50t-aa
+            - connect-kafka-50t
+            - ackbytes-kafka-a-50t
+            - ackbytes-kafka-a-50t-aa
+            - ackbytes-kafka-b-50t
+            - ackbytes-kafka-c-200t
+            - ackbytes-kafka-c-200t-aa
+            - ackbytes-kafka-d-200t
+            - ackbytes-kafka-e64-200t
+            - ackbytes-kafka-e256-200t
+            - ackbytes-kafka-e512-200t
+            - ackbytes-kafka-f-200t
           run: |
             echo "ROWS_AFTER=$(/opt/kafka/bin/kafka-get-offsets.sh --bootstrap-server localhost:9092 --topic 'cdcparitykafka.public.bench_source_.*' 2>/dev/null | awk -F: '{s += $NF} END {print s+0}')"
 
@@ -520,7 +1141,8 @@ tests:
             c=$(PGPASSWORD=bench psql -h cdcparity-postgres -U bench -d bench -tAc "SELECT COALESCE(sum(n_tup_ins+n_tup_upd+n_tup_del),0)::bigint FROM pg_stat_user_tables WHERE relname LIKE 'bench_source_%'" 2>/dev/null | tr -d ' ')
             echo "ROWS_AFTER=${c:-0}"
 
-        # Source-side marker, run AFTER the destination count above. Prints the
+        # Source-side marker, run AFTER the destination count above (for the
+        # file-sink arms, after the size snapshot; their count follows). Prints the
         # wall-clock time (ms, Postgres clock) and the source tables' cumulative
         # change counters. The true elapsed window is the TS delta (not a nominal
         # 60s, which a slow count such as the S3 download would skew), and
@@ -542,6 +1164,60 @@ tests:
             - conduit-kafka
             - conduit-kafka-aa
             - connect-kafka
+            - connect-kafka-aa
+            - conduit-50t
+            - conduit-50t-aa
+            - connect-50t
+            - conduit-kafka-50t
+            - conduit-kafka-50t-aa
+            - connect-kafka-50t
+            - ackbytes-a-50t
+            - ackbytes-a-50t-aa
+            - ackbytes-b-50t
+            - ackbytes-c-200t
+            - ackbytes-c-200t-aa
+            - ackbytes-d-200t
+            - ackbytes-e64-200t
+            - ackbytes-e256-200t
+            - ackbytes-e512-200t
+            - ackbytes-f-200t
+            - ackbytes-kafka-a-50t
+            - ackbytes-kafka-a-50t-aa
+            - ackbytes-kafka-b-50t
+            - ackbytes-kafka-c-200t
+            - ackbytes-kafka-c-200t-aa
+            - ackbytes-kafka-d-200t
+            - ackbytes-kafka-e64-200t
+            - ackbytes-kafka-e256-200t
+            - ackbytes-kafka-e512-200t
+            - ackbytes-kafka-f-200t
+            - ackbytes-pg-a-1t
+            - ackbytes-pg-a-1t-aa
+            - ackbytes-pg-b-1t
             - loader-ceiling
           run: |
             PGPASSWORD=bench psql -h cdcparity-postgres -U bench -d bench -tA -F ' ' -c "SELECT 'TS_AFTER_MS=' || (extract(epoch from clock_timestamp())*1000)::bigint, 'SRC_EVENTS_AFTER=' || COALESCE(sum(n_tup_ins+n_tup_upd+n_tup_del),0)::bigint, 'SRC_NET_AFTER=' || COALESCE(sum(n_tup_ins-n_tup_del),0)::bigint FROM pg_stat_user_tables WHERE relname LIKE 'bench_source_%'"
+
+        - name: count-after
+          container: cdcparity-counter
+          tools:
+            - conduit
+            - conduit-aa
+            - connect
+            - redpanda-connect
+            - conduit-50t
+            - conduit-50t-aa
+            - connect-50t
+            - ackbytes-a-50t
+            - ackbytes-a-50t-aa
+            - ackbytes-b-50t
+            - ackbytes-c-200t
+            - ackbytes-c-200t-aa
+            - ackbytes-d-200t
+            - ackbytes-e64-200t
+            - ackbytes-e256-200t
+            - ackbytes-e512-200t
+            - ackbytes-f-200t
+          run: |
+            v=$(sh /bench/sink-count.sh count /tmp/sink-snap-after) || exit 1
+            echo "ROWS_AFTER=$v"

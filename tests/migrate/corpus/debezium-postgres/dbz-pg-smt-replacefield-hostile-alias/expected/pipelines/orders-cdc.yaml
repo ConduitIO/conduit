@@ -1,0 +1,40 @@
+version: "2.2"
+pipelines:
+  - id: orders-cdc
+    status: stopped
+    description: Migrated from Kafka Connect connector "orders-cdc" (io.debezium.connector.postgresql.PostgresConnector) by conduit <VERSION>; report sha256:<REPORT_SHA256>
+    connectors:
+      - id: source
+        type: source
+        plugin: builtin:postgres
+        settings:
+          logrepl.publicationName: conduit_orders_cdc_26919ef9
+          logrepl.slotName: conduit_orders_cdc_26919ef9
+          tables: orders,customers
+          url: ${KC_ORDERS_CDC_SOURCE_URL}
+        processors:
+          - id: smt-schema-value
+            plugin: field.exclude
+            settings:
+              fields: .Metadata["opencdc.payload.schema.subject"],.Metadata["opencdc.payload.schema.version"]
+          - id: smt-r_.Payload_HOME-1
+            plugin: error
+            condition: '{{ and (eq (printf "%T" .Payload.After) "opencdc.StructuredData") (hasKey .Payload.After "remark") }}'
+            settings:
+              code: smt.record_rejected
+              message: 'transform r"{ {.Payload} }$$$$HOME (ReplaceField): the rename target remark is already a field of the record, which Kafka Connect fails'
+          - id: smt-r_.Payload_HOME-2
+            plugin: field.rename
+            condition: '{{ and (eq (printf "%T" .Payload.After) "opencdc.StructuredData") (hasKey .Payload.After "note") }}'
+            settings:
+              mapping: .Payload.After.note:remark
+          - id: smt-r_.Payload_HOME-3
+            plugin: field.rename
+            condition: '{{ and (ne (printf "%T" .Payload.Before) "<nil>") (and (eq (printf "%T" .Payload.Before) "opencdc.StructuredData") (hasKey .Payload.Before "note")) (not (and (eq (printf "%T" .Payload.Before) "opencdc.StructuredData") (hasKey .Payload.Before "remark"))) }}'
+            settings:
+              mapping: .Payload.Before.note:remark
+      - id: destination
+        type: destination
+        plugin: builtin:kafka
+        settings:
+          servers: ${KC_ORDERS_CDC_DESTINATION_SERVERS}

@@ -1,0 +1,29 @@
+schemaVersion: 1
+id: jdbc-src-pg-schema-whitelist
+family: jdbc-source
+description: >-
+  Postgres with a literal schema.pattern and a bare table.whitelist: the names are qualified with the schema, go through pg-tables, and become bare tables with search_path=public in the url. incrementing mode, batch.max.rows and sslmode=require translate or approximate.
+provenance:
+  source: synthetic
+  ref: written for the JDBC source rules (migrate kafka-connect, v0.23)
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {kafka-connect-jdbc: "10.9.10", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  notes: [kc.output_shape_differs, kc.setting_required, kc.converter_unknown, kc.secret_plaintext]
+  entries:
+    - {key: connection.url, status: translated, blocking: false}
+    - {key: connection.password, status: translated, blocking: false, secret: true}
+    - {key: schema.pattern, status: translated, blocking: false}
+    - {key: table.whitelist, status: translated, blocking: false}
+    - {key: batch.max.rows, status: approximated, blocking: false, code: kc.key_approximated}
+    - {key: topic.prefix, status: translated, blocking: false}
+covers:
+  - class: io.confluent.connect.jdbc.JdbcSourceConnector
+    keys: [connection.url, connection.user, connection.password, schema.pattern, table.whitelist, mode, incrementing.column.name, batch.max.rows, topic.prefix]
+emits:
+  - {plugin: builtin:postgres, role: source}
+  - {plugin: builtin:kafka, role: destination}
+run: {tier: offline}

@@ -451,7 +451,24 @@ func TestAmbientPolicy_OnlyRuntimeSetsPolicy(t *testing.T) {
 		}
 		if d.IsDir() {
 			switch d.Name() {
-			case ".git", "node_modules", "vendor", "testdata":
+			case "node_modules", "vendor", "testdata":
+				return filepath.SkipDir
+			}
+			// A nested checkout under the module root holds a second copy of
+			// every file this scan looks at, so each caller is reported twice
+			// and the test fails on a tree that is correct. Those checkouts are
+			// gitignored (.gitignore carries .claude/worktrees/), so they are
+			// invisible to `git status` and the failure reads as a real policy
+			// leak. Skip anything that carries its own .git entry, which covers
+			// a worktree, a clone and a submodule alike.
+			if path != root {
+				if _, err := os.Lstat(filepath.Join(path, ".git")); err == nil {
+					return filepath.SkipDir
+				}
+			}
+			// Dot-directories hold tooling, not module code, and are where
+			// agent worktrees land.
+			if path != root && strings.HasPrefix(d.Name(), ".") {
 				return filepath.SkipDir
 			}
 			return nil

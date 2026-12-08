@@ -1,0 +1,18 @@
+version: "2.2"
+pipelines:
+  - id: shop-cdc
+    status: stopped
+    description: Migrated from Kafka Connect connector "shop-cdc" (io.debezium.connector.mysql.MySqlConnector) by conduit <VERSION>; report sha256:<REPORT_SHA256>
+    connectors:
+      - id: source
+        type: source
+        plugin: mysql
+        settings:
+          dsn: ${KC_SHOP_CDC_SOURCE_DSN}
+          tables: '*'
+      - id: destination
+        type: destination
+        plugin: builtin:kafka
+        settings:
+          servers: ${KC_SHOP_CDC_DESTINATION_SERVERS}
+          topic: dbserver1.shop.{{ index .Metadata "opencdc.collection" }}

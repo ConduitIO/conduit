@@ -78,7 +78,12 @@ func toolOK[T any](ok bool, result T, summary any) (*sdkmcp.CallToolResult, Resu
 // control of both Content and StructuredContent (design doc §4, AC-6).
 func toolErr[T any](err error) (*sdkmcp.CallToolResult, Result[T], error) {
 	res, detail := toolErrResult(err)
-	return res, Result[T]{OK: false, Error: detail}, nil
+	env := Result[T]{OK: false, Error: detail}
+	// go-sdk v1.9.0 (modelcontextprotocol/go-sdk#1397) no longer fills
+	// StructuredContent from the typed output on an IsError result, so the
+	// envelope is set here or the code/suggestion/fix never reach the agent.
+	res.StructuredContent = env
+	return res, env, nil
 }
 
 // toolErrResult builds the CallToolResult (IsError with a text Content) and

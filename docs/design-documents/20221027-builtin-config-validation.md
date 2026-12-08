@@ -109,7 +109,8 @@ the SDK wouldn't cover. So we decided on implementing validating from the SDK si
 
 **Q**: Should generating the Configurations from a Go struct be in the scope of this feature?
 
-**A**: We decided to add the generation as a subtask for now, and see how much time left we have for it. We agreed that this
+**A**: We decided to add the generation as a subtask for now, and see how much time left we have for it. We agreed that
+this
 would be super helpful for developers and easier to use, and will continue adding to the feature in the future.
 
 **Q**: How should the UI execute the validations?

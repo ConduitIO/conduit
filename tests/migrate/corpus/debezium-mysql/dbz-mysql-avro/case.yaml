@@ -3,7 +3,9 @@ id: dbz-mysql-avro
 family: debezium-mysql
 description: >-
   The tutorial MySQL connector with Confluent Avro key and value converters
-  and a Schema Registry URL.
+  and a Schema Registry URL. The Avro converters are not translated in this
+  version (the wire format of keys and values would differ), so both are
+  blocking.
 provenance:
   source: vendor-doc
   ref: https://github.com/debezium/debezium-examples/blob/8b083bcb37986f828d4af47f11cbdaeefbae7d63/tutorial/register-mysql-avro.json
@@ -21,10 +23,10 @@ expect:
   exitCode: 2
   notes: [kc.output_shape_differs]
   entries:
-    - {key: key.converter, status: translated}
-    - {key: value.converter, status: translated}
-    - {key: value.converter.schema.registry.url, status: translated}
-    - {key: key.converter.schema.registry.url, status: translated}
+    - {key: key.converter, status: unsupported, blocking: true}
+    - {key: value.converter, status: unsupported, blocking: true}
+    - {key: value.converter.schema.registry.url, status: unsupported, blocking: false}
+    - {key: key.converter.schema.registry.url, status: unsupported, blocking: false}
 covers:
   - class: io.debezium.connector.mysql.MySqlConnector
     keys: [key.converter, value.converter, key.converter.schema.registry.url, value.converter.schema.registry.url]

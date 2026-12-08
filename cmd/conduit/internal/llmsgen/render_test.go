@@ -159,6 +159,55 @@ func TestFriendlyType(t *testing.T) {
 	is.Equal(friendlyType(reflect.TypeOf(0)), "int")
 }
 
+// TestDestinationBatchingNote_DerivedFromSpecs pins the derivation, not the
+// prose. The sentence used to hard-code "so S3 is batched at 1000 records / 1s
+// with nothing set", which was true when written and wrong the moment the
+// postgres and kafka destinations declared defaults of their own
+// (conduit-connector-postgres#477, conduit-connector-kafka#351). llms.txt is
+// read by agents: a list that silently omits connectors teaches them that those
+// connectors do not batch.
+func TestDestinationBatchingNote_DerivedFromSpecs(t *testing.T) {
+	is := is.New(t)
+
+	note := destinationBatchingNote([]connectorInfo{
+		{Name: "pg", DestinationParams: []paramInfo{
+			{Key: "sdk.batch.size", Default: "1000"},
+			{Key: "sdk.batch.delay", Default: "100ms"},
+		}},
+		{Name: "obj", DestinationParams: []paramInfo{
+			{Key: "sdk.batch.size", Default: "500"},
+			{Key: "sdk.batch.delay", Default: "1s"},
+		}},
+		{Name: "sizeonly", DestinationParams: []paramInfo{
+			{Key: "sdk.batch.size", Default: "250"},
+			{Key: "sdk.batch.delay", Default: "0s"},
+		}},
+		{Name: "unbatched", DestinationParams: []paramInfo{
+			{Key: "sdk.batch.size", Default: "0"},
+		}},
+		{Name: "source-only", SourceParams: []paramInfo{{Key: "sdk.batch.size", Default: "100"}}},
+	})
+
+	// Every connector with a non-zero size appears, with its own pair of values.
+	is.True(strings.Contains(note, "pg (1000 records / 100ms)"))
+	is.True(strings.Contains(note, "obj (500 records / 1s)"))
+	// A size with no delay says so rather than implying a delay.
+	is.True(strings.Contains(note, "sizeonly (250 records, no delay)"))
+	// A connector that does not batch is not listed as one that does.
+	is.True(!strings.Contains(note, "unbatched ("))
+	// A source-only batching default must not leak into the destination list.
+	is.True(!strings.Contains(note, "source-only"))
+	// The invariant the sentence exists to convey.
+	is.True(strings.Contains(note, "hands the connector `0` for them"))
+
+	// No built-in default at all must not read as "S3 is batched", nor as an
+	// empty list the reader has to interpret.
+	none := destinationBatchingNote([]connectorInfo{
+		{Name: "x", DestinationParams: []paramInfo{{Key: "sdk.batch.size", Default: "0"}}},
+	})
+	is.True(strings.Contains(none, "no built-in connector declares one"))
+}
+
 func TestSourceBatchingNote_DerivedFromSpecs(t *testing.T) {
 	is := is.New(t)
 	is.Equal(sourceBatchingNote([]connectorInfo{{Name: "x"}}), "") // no sdk.batch.size: no note

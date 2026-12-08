@@ -235,7 +235,11 @@ func (p *EmbedProcessor) processBatch(ctx context.Context, records []opencdc.Rec
 	}
 
 	for i, record := range records {
-		// Add model name to metadata
+		// Add model name to metadata. A valid record can have nil Metadata
+		// (#3468); record is a copy, so the new map lands in the output.
+		if record.Metadata == nil {
+			record.Metadata = opencdc.Metadata{}
+		}
 		record.Metadata[EmbedModelMetadata] = p.config.Model
 
 		embeddingJSON, err := json.Marshal(embeddings[i])

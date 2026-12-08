@@ -81,11 +81,12 @@ const (
 	ProcessorRef = "ace2924f861c1c309fe144a47336d89dd6864611"
 
 	// ConnectorSDKVersion is the github.com/conduitio/conduit-connector-sdk
-	// version pinned in connector/go.mod at ConnectorRef.
-	ConnectorSDKVersion = "v0.14.1"
+	// version pinned in connector/go.mod.tmpl. TestPinnedVersions keeps it equal
+	// to the file and keeps the file at or above this repository's go.mod.
+	ConnectorSDKVersion = "v0.18.2"
 	// ProcessorSDKVersion is the github.com/conduitio/conduit-processor-sdk
-	// version pinned in processor/go.mod at ProcessorRef.
-	ProcessorSDKVersion = "v0.5.0"
+	// version pinned in processor/go.mod.tmpl, checked the same way.
+	ProcessorSDKVersion = "v0.10.2"
 )
 
 // Ref returns the pinned upstream git SHA for kind.

@@ -47,7 +47,7 @@ import (
 
 // elevated permissions nothing in this repository may take without being named
 // here. `statuses` and `checks` are the two that can write a required context.
-var guardedPermissions = []string{"statuses", "checks"}
+var guardedPermissions = []string{"statuses", "checks", "packages"}
 
 // workflowsAllowedTo lists, per guarded permission, the workflows that may hold
 // it at `write`. Adding a line is granting a workflow the power to write a
@@ -60,6 +60,10 @@ var workflowsAllowedTo = map[string][]string{
 	// Nothing posts check runs yet. The GitHub App that will (#3400) replaces
 	// the status rather than adding to it.
 	"checks": {},
+	// Publishing to ghcr.io/conduitio. release and trigger-nightly publish the
+	// engine images; smt-oracle-mirror copies the oracle's pinned third-party
+	// images, runs only from main, and checks its sources against an allowlist.
+	"packages": {"release.yml", "trigger-nightly.yml", "smt-oracle-mirror.yml"},
 }
 
 type workflowFile struct {
@@ -156,11 +160,11 @@ func TestNoWorkflowTakesEveryPermission(t *testing.T) {
 	}
 }
 
-// TestOnlyAllowlistedWorkflowsWriteStatusesOrChecks: the allowlist is the point.
+// TestOnlyAllowlistedWorkflowsWriteGuardedPermissions: the allowlist is the point.
 // A PR that adds `statuses: write` to any other workflow fails a REQUIRED check,
 // so the forgery in #3400 cannot land without also editing this list — which is
 // a Tier 1 change under `/.github/` and needs a sign-off at the head sha.
-func TestOnlyAllowlistedWorkflowsWriteStatusesOrChecks(t *testing.T) {
+func TestOnlyAllowlistedWorkflowsWriteGuardedPermissions(t *testing.T) {
 	for _, path := range workflowPaths(t) {
 		base := filepath.Base(path)
 		w := parseWorkflow(t, path)
@@ -180,7 +184,8 @@ func TestOnlyAllowlistedWorkflowsWriteStatusesOrChecks(t *testing.T) {
 					continue
 				}
 				t.Errorf("%s (%s): takes `%s: write`, which can post any commit status or check "+
-					"run — including a green `tier1-review` on its own head (#3400). If that is "+
+					"run (`statuses`, `checks`, including a green `tier1-review` on its own head, #3400) or publish "+
+					"to ghcr.io (`packages`). If that is "+
 					"deliberate, add %q to workflowsAllowedTo[%q] in this file; that is a Tier 1 "+
 					"change and needs a sign-off", path, where, perm, base, perm)
 			}
@@ -210,6 +215,38 @@ func TestTheGateStillDeclaresStatusesWrite(t *testing.T) {
 				t.Errorf("%s no longer takes `%s: write`; remove it from workflowsAllowedTo[%q] "+
 					"rather than leaving the grant available", path, perm, perm)
 			}
+		}
+	}
+}
+
+// TestTheGateTokenScope pins the gate's whole token scope. tier1_status.sh
+// applies do-not-merge through the REST issues endpoint, which takes
+// `issues: write`; `gh pr edit --add-label` needed `pull-requests: write`, was
+// refused, and the label was never applied. The gate gets `issues: write` and
+// nothing wider: `pull-requests: write` would also let it approve or edit PRs.
+// `issues` is not a guarded permission above, because it cannot write a status
+// context and other workflows hold it to file issues.
+func TestTheGateTokenScope(t *testing.T) {
+	path := filepath.Join(".github/workflows", "tier1-review.yml")
+	w := parseWorkflow(t, path)
+	want := map[string]string{
+		"contents":      "read",
+		"pull-requests": "read",
+		"statuses":      "write",
+		"issues":        "write",
+	}
+	got := permissionMap(w.Permissions)
+	if len(got) != len(want) {
+		t.Errorf("%s declares %v; want exactly %v", path, got, want)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%s: `%s: %s`, want `%s: %s`", path, k, got[k], k, v)
+		}
+	}
+	for name, job := range w.Jobs {
+		if declared(job.Permissions) {
+			t.Errorf("%s job %s declares its own permissions; the workflow-level scope is the one pinned here", path, name)
 		}
 	}
 }

@@ -1,0 +1,20 @@
+version: "2.2"
+pipelines:
+  - id: es-write-method-insert
+    status: stopped
+    description: Migrated from Kafka Connect connector "es-write-method-insert" (io.confluent.connect.elasticsearch.ElasticsearchSinkConnector) by conduit <VERSION>; report sha256:<REPORT_SHA256>
+    connectors:
+      - id: source
+        type: source
+        plugin: builtin:kafka
+        settings:
+          groupID: connect-es-write-method-insert
+          readFromBeginning: "true"
+          servers: ${KC_ES_WRITE_METHOD_INSERT_SOURCE_SERVERS}
+          topics: orders
+      - id: destination
+        type: destination
+        plugin: elasticsearch
+        settings:
+          host: http://es.internal.example:9200
+          version: ${KC_ES_WRITE_METHOD_INSERT_ES_VERSION}

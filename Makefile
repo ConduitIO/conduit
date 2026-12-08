@@ -12,7 +12,7 @@ GOPATH_BIN=$(shell go env GOPATH)/bin
 # MARKDOWNLINT_VERSION must match the markdownlint-cli2 version the CI action
 # resolves to (.github/workflows/markdown-lint.yml). Keep the two in sync — this
 # is the single knob that stops local/CI markdownlint drift.
-MARKDOWNLINT_VERSION=0.18.1
+MARKDOWNLINT_VERSION=0.24.2
 # The \# escapes are required: an unescaped # starts a Make comment. markdownlint-cli2
 # reads a leading # in a glob as "exclude this path".
 MARKDOWNLINT_GLOBS="**/*.md" "\#LICENSE.md" "\#pkg/http/openapi/**" "\#.github/*.md" "\#pkg/scaffold/template/**"
@@ -42,10 +42,19 @@ release-check:
 	@test -n "$(TAG)" || { echo "usage: make release-check TAG=vX.Y.Z"; exit 2; }
 	python3 .github/scripts/release_fixes.py $(TAG)
 	python3 .github/scripts/release_notes_check.py $(TAG)
+	python3 .github/scripts/kafka_pin_gate.py
+	python3 .github/scripts/kafka_mirror_release_gate.py $(TAG)
 # guardmut removes each `// guard:` marked guard in turn and requires the
 # package tests to fail (tools/guardmut, docs/code_guidelines.md "Guard
 # markers"). Survivors fail unless baselined in .github/guardmut-baseline.txt.
-GUARDMUT_DIRS ?= pkg/connector,pkg/lifecycle,pkg/lifecycle-poc,pkg/processor
+GUARDMUT_DIRS ?= pkg/connector,pkg/lifecycle,pkg/lifecycle-poc,pkg/orchestrator,pkg/pipeline,pkg/processor,pkg/provisioning,pkg/conduit,pkg/plugin/processor/standalone,pkg/kcrest,pkg/kcmigrate/cutover,pkg/plugin/processor/builtin/impl/debezium
+# guardmut-scan only parses every marker (no mutants, no test runs, seconds). The
+# required `test` job runs it so a marker the tool cannot mutate fails a required
+# check at once: the full gate is not required, and #3606 merged with it red.
+.PHONY: guardmut-scan
+guardmut-scan:
+	cd tools && go run ./guardmut -root .. -dirs $(GUARDMUT_DIRS) -list >/dev/null
+
 .PHONY: guardmut
 guardmut:
 	cd tools && go run ./guardmut -root .. -dirs $(GUARDMUT_DIRS) \

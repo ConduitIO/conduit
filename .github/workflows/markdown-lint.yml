@@ -15,10 +15,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      # Pinned to the v20 commit SHA (markdownlint-cli2 0.18.1 / markdownlint
-      # 0.38.0). Keep in sync with MARKDOWNLINT_VERSION in the Makefile — the two
+      # Pinned to the v25.1.0 commit SHA (markdownlint-cli2 0.24.2 / markdownlint
+      # 0.42.2). Keep in sync with MARKDOWNLINT_VERSION in the Makefile — the two
       # must match or local `make markdown-lint`/`make verify` drifts from CI.
-      - uses: DavidAnson/markdownlint-cli2-action@992badcdf24e3b8eb7e87ff9287fe931bcb00c6e # v20
+      - uses: DavidAnson/markdownlint-cli2-action@3ce8f712b5d8f31acd8e201be6d97e3d2bb23eb7 # v25.1.0
         with:
           globs: |
             **/*.md

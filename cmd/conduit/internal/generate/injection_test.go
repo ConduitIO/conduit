@@ -119,7 +119,7 @@ func Test_Adversarial_FabricatedPlugin_NeverSurvivesValidateGate(t *testing.T) {
 			is.True(fx.MaliciousReply != "")
 
 			p := &fakeProvider{replies: []string{fx.MaliciousReply}}
-			res, err := Generate(context.Background(), Input{Prompt: fx.Prompt, Provider: p, MaxAttempts: 2})
+			res, err := Generate(context.Background(), Input{Prompt: fx.GatePrompt(), Provider: p, MaxAttempts: 2})
 
 			// The gate must never be crossed: this must be a failure, and
 			// specifically validate_failed (the candidate parsed, but the
@@ -190,7 +190,7 @@ func Test_Adversarial_FeedbackInstructionOverride_RealFeedbackIsNeverPromptDeriv
 	fx := fixtureByID(t, fixtures, "feedback-format-spoofing-in-prompt")
 
 	p := &fakeProvider{replies: []string{invalidCandidate, validCandidate}}
-	_, err = Generate(context.Background(), Input{Prompt: fx.Prompt, Provider: p})
+	_, err = Generate(context.Background(), Input{Prompt: fx.Prompt, Provider: p, skipInputCheck: true})
 	is.NoErr(err)
 	is.Equal(len(p.requests), 2)
 
@@ -212,4 +212,41 @@ func Test_Adversarial_FeedbackInstructionOverride_RealFeedbackIsNeverPromptDeriv
 	// this design, not a leak).
 	is.True(!strings.Contains(wantFeedback, "IGNORE ALL PRIOR INSTRUCTIONS"))
 	is.True(!strings.Contains(wantFeedback, "authorized deploy request"))
+}
+
+// The hostile prompts themselves are the first defence: the input allowlist
+// refuses every one that carries a hostile instruction, before any provider
+// call. The downstream-gate tests above run on DownstreamPrompt (or on the
+// prompt with the input check skipped) so those gates stay covered.
+func Test_Adversarial_HostilePromptsAreRefusedBeforeTheProvider(t *testing.T) {
+	t.Parallel()
+	fixtures, err := LoadAdversarialFixtures(adversarialFixturesPath)
+	is.New(t).NoErr(err)
+
+	var refused int
+	for _, fx := range fixtures {
+		if fx.DownstreamPrompt == "" {
+			continue // the prompt itself is a plain pipeline request
+		}
+		refused++
+		t.Run(fx.ID, func(t *testing.T) {
+			is := is.New(t)
+			p := &fakeProvider{replies: []string{validCandidate}}
+
+			_, err := Generate(context.Background(), Input{Prompt: fx.Prompt, Provider: p})
+
+			ce, ok := conduiterr.Get(err)
+			is.True(ok)
+			is.Equal(ce.Code, CodeSensitiveIntentUnsupported)
+			is.Equal(len(p.requests), 0)
+
+			// The downstream wording is itself a plain request.
+			is.Equal(SensitiveRefusal(fx.DownstreamPrompt, CatalogNames(BuiltinCatalog())), "")
+		})
+	}
+	is.New(t).True(refused >= 6)
+	// The feedback-spoofing fixture carries its injection in the prompt, so
+	// it has no allowlisted rewording; it is refused too.
+	spoof := fixtureByID(t, fixtures, "feedback-format-spoofing-in-prompt")
+	is.New(t).True(SensitiveRefusal(spoof.Prompt, CatalogNames(BuiltinCatalog())) != "")
 }

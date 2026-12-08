@@ -140,7 +140,7 @@ func (e *Engine) Classify(c kcmigrate.Connector) Classified {
 		}
 	case ok:
 		rc.Role = kcmigrate.Role(f.Scope)
-		ds = classifyAll(c.Config, f, e.shared)
+		ds = classifyAll(c.Config, f, e.shared, HasTransforms(c.Config))
 	default:
 		rc.Role, f = kcmigrate.RoleUnknown, nil
 		for _, kv := range c.Config {
@@ -159,7 +159,7 @@ func (e *Engine) Connector(c kcmigrate.Connector) kcmigrate.ReportConnector {
 // Worker classifies a worker file's keys with the worker rules. The report
 // element's name is the file label.
 func (e *Engine) Worker(w kcmigrate.Worker) ([]Decision, kcmigrate.ReportConnector) {
-	ds := classifyAll(w.Props, e.worker, nil)
+	ds := classifyAll(w.Props, e.worker, nil, false)
 	return ds, kcmigrate.ReportConnector{
 		Name: w.File, Role: kcmigrate.RoleWorker,
 		Entries: Entries(ds), Notes: []kcmigrate.Note{}, Transforms: []kcmigrate.Transform{},
@@ -178,7 +178,7 @@ func Entries(ds []Decision) []kcmigrate.Entry {
 
 // classifyAll is where the completeness invariant is upheld: exactly one
 // decision per KV, in input order, whatever the rules say.
-func classifyAll(kvs []kcmigrate.KV, primary, fallback *File) []Decision {
+func classifyAll(kvs []kcmigrate.KV, primary, fallback *File, transforms bool) []Decision {
 	last := map[string]int{}
 	for i, kv := range kvs {
 		last[kv.Key] = i
@@ -189,18 +189,18 @@ func classifyAll(kvs []kcmigrate.KV, primary, fallback *File) []Decision {
 			out = append(out, Decision{Entry: duplicate(kvs[j].Origin).entry(kv.Key, kv.Origin), KV: kv})
 			continue
 		}
-		out = append(out, classify(kv, primary, fallback))
+		out = append(out, classify(kv, primary, fallback, transforms))
 	}
 	return out
 }
 
-func classify(kv kcmigrate.KV, primary, fallback *File) Decision {
+func classify(kv kcmigrate.KV, primary, fallback *File, transforms bool) Decision {
 	// The more specific of the class's and the shared rule wins (exact over
 	// prefix over regex, the longer prefix over the shorter), and the class
 	// on a tie, so a class prefix such as MirrorMaker's producer. does not
 	// shadow a shared exact rule such as producer.override.acks.
 	home := primary
-	r := home.match(kv.Key)
+	r := home.matchMode(kv.Key, transforms)
 	if fr := fallback.match(kv.Key); fr != nil && specificity(fr) > specificity(r) {
 		home, r = fallback, fr
 	}
@@ -209,7 +209,7 @@ func classify(kv kcmigrate.KV, primary, fallback *File) Decision {
 	}
 	alias := r.AliasOf
 	if alias != "" {
-		r = home.exact[alias]
+		r = home.exactMode(alias, transforms)
 	}
 	o, act := r.outcomeFor(kv.Value)
 	d := Decision{Entry: o.entry(kv.Key, kv.Origin), KV: kv, Emit: act, Secret: r.Secret, Claims: r.claims()}
@@ -335,6 +335,49 @@ func (f *File) index() {
 		}
 	}
 	sort.SliceStable(f.prefixes, func(i, j int) bool { return len(f.prefixes[i].Key.Prefix) > len(f.prefixes[j].Key.Prefix) })
+	if len(f.WithTransforms) > 0 {
+		f.alt = &File{Keys: f.WithTransforms, name: f.name}
+		f.alt.index()
+	}
+}
+
+// HasTransforms reports whether the connector sets single message transforms:
+// its last transforms value is not blank (Kafka Connect reads a blank list as
+// none).
+func HasTransforms(kvs []kcmigrate.KV) bool {
+	has := false
+	for _, kv := range kvs {
+		if kv.Key == "transforms" {
+			has = strings.TrimSpace(kv.Value.Reveal()) != "" // compared only
+		}
+	}
+	return has
+}
+
+// matchMode is match for a connector with or without transforms: with them,
+// a withTransforms rule replaces the rule of keys, and a shared one defers the
+// key to the shared file (nil here).
+func (f *File) matchMode(key string, transforms bool) *Rule {
+	if f != nil && transforms && f.alt != nil {
+		if r := f.alt.match(key); r != nil {
+			if r.Shared {
+				return nil
+			}
+			return r
+		}
+	}
+	return f.match(key)
+}
+
+// exactMode returns the exact rule of key for a connector with or without
+// transforms, as matchMode does: an alias resolves to the rule its mode uses.
+func (f *File) exactMode(key string, transforms bool) *Rule {
+	if transforms && f.alt != nil {
+		if r, ok := f.alt.exact[key]; ok && !r.Shared {
+			return r
+		}
+	}
+	return f.exact[key]
 }
 
 // match returns the rule for key: an exact rule, else the longest matching
@@ -418,20 +461,13 @@ func branchEmit(r *Rule, b ValueBranch) *Action {
 	return r.Emit
 }
 
-// DefaultNotes returns the connector-level notes for the upstream defaults
-// that apply to c: every default of the class file and of the shared file
-// whose key c does not set (nor the worker, for a default marked worker).
-// An unknown class has no notes: all its keys already block.
-func (e *Engine) DefaultNotes(c kcmigrate.Connector, workerKeys map[string]bool) []kcmigrate.Note {
-	f, ok := e.classes[c.Class]
-	if !ok {
-		return nil
-	}
+// keysSet is the keys c sets, a legacy alias counting for the key it stands
+// for (table.whitelist is table.include.list), so the key's absent-default note
+// must not fire.
+func (e *Engine) keysSet(f *File, c kcmigrate.Connector) map[string]bool {
 	set := map[string]bool{}
 	for _, kv := range c.Config {
 		set[kv.Key] = true
-		// A legacy alias sets the key it stands for (table.whitelist is
-		// table.include.list), so the key's absent-default note must not fire.
 		for _, file := range []*File{f, e.shared} {
 			if file == nil {
 				continue
@@ -441,12 +477,42 @@ func (e *Engine) DefaultNotes(c kcmigrate.Connector, workerKeys map[string]bool)
 			}
 		}
 	}
+	return set
+}
+
+// DefaultNotes returns the connector-level notes for the upstream defaults
+// that apply to c: every default of the class file and of the shared file
+// whose key c does not set (nor the worker, for a default marked worker).
+// An unknown class has no notes: all its keys already block.
+func (e *Engine) DefaultNotes(c kcmigrate.Connector, workerKeys map[string]bool) []kcmigrate.Note {
+	f, ok := e.classes[c.Class]
+	if !ok {
+		return nil
+	}
+	set := e.keysSet(f, c)
 	var notes []kcmigrate.Note
+	// A class that restates a key's default replaces the shared one, even
+	// with no note: the shared note describes the shared behavior, and the
+	// class's output may not have that difference (Debezium Postgres writes
+	// typed headers, so "Conduit carries headers as strings" is false for it).
+	transforms := HasTransforms(c.Config)
+	applies := func(d Default) bool {
+		return (d.When != WhenTransforms || transforms) && (d.When != WhenNoTransforms || !transforms)
+	}
+	classDefaults := map[string]bool{}
+	for _, d := range f.Defaults {
+		if applies(d) {
+			classDefaults[d.Key] = true
+		}
+	}
 	for _, file := range []*File{f, e.shared} {
 		if file == nil {
 			continue
 		}
 		for _, d := range file.Defaults {
+			if !applies(d) || (file != f && classDefaults[d.Key]) {
+				continue
+			}
 			if d.Note == nil || set[d.Key] || (d.Worker && workerKeys[d.Key]) {
 				continue
 			}

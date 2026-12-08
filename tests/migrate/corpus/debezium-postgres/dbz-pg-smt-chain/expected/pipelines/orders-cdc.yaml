@@ -8,8 +8,10 @@ pipelines:
         type: source
         plugin: builtin:postgres
         settings:
+          logrepl.publicationName: conduit_orders_cdc_26919ef9
+          logrepl.slotName: conduit_orders_cdc_26919ef9
           tables: orders
-          url: host=postgres.internal.example port=5432 user=postgres password=${KC_ORDERS_CDC_DATABASE_PASSWORD} dbname=orders search_path=public
+          url: ${KC_ORDERS_CDC_SOURCE_URL}
       - id: destination
         type: destination
         plugin: builtin:kafka

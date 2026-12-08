@@ -55,6 +55,11 @@ const (
 	cmdKafkaConnect = "kafka-connect"
 	flagJSON        = "--json"
 	flagWorker      = "--worker"
+	extJSON         = ".json"
+	flagDryRun      = "--dry-run"
+	flagImport      = "--import-offset"
+	flagOffsetsFrom = "--offsets-from"
+	flagOffsetsFile = "--offsets-file"
 	roleSource      = "source"
 	// KeyConnectorClass is the Kafka Connect key that names the class.
 	KeyConnectorClass = "connector.class"
@@ -71,7 +76,7 @@ var (
 	caseIDRe   = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
 	commitRe   = regexp.MustCompile(`/[0-9a-f]{40}/`)
 	codeRe     = regexp.MustCompile(`^[a-z0-9_]+(\.[a-z0-9_-]+)+$`)
-	inputFlags = map[string]bool{flagWorker: true}
+	inputFlags = map[string]bool{flagWorker: true, flagOffsetsFile: true}
 	// runnerFlags are added by the runner; a case must not set them.
 	runnerFlags = []string{flagJSON, "--out", "--force", "--quiet", "--no-color"}
 )
@@ -165,15 +170,38 @@ type Case struct {
 
 // Inputs returns the input files the command line names, relative to the
 // case directory, in command-line order (--worker first if it comes first).
+//
+// The file --offsets-file names is not an input: it is the Debezium offset
+// the command reads, not a connector or worker config, so the completeness
+// check and the input parsers never see it. OffsetsFile returns it.
 func (c Case) Inputs() []string {
 	var in []string
-	for _, a := range c.Manifest.Command.Args {
-		if strings.HasPrefix(a, "input/") {
+	args := c.Manifest.Command.Args
+	for i, a := range args {
+		if strings.HasPrefix(a, "input/") && (i == 0 || args[i-1] != flagOffsetsFile) {
 			in = append(in, a)
 		}
 	}
 	return in
 }
+
+// OffsetsFile returns the input/ path after --offsets-file, or "".
+func (c Case) OffsetsFile() string {
+	args := c.Manifest.Command.Args
+	for i, a := range args {
+		if a == flagOffsetsFile && i+1 < len(args) {
+			return args[i+1]
+		}
+	}
+	return ""
+}
+
+// ImportsOffset reports whether the command reads a Debezium offset
+// (--import-offset), a dry run the MCP tool has no counterpart for.
+func (c Case) ImportsOffset() bool { return slices.Contains(c.Manifest.Command.Args, flagImport) }
+
+// DryRun reports whether the command writes no files (--dry-run).
+func (c Case) DryRun() bool { return slices.Contains(c.Manifest.Command.Args, flagDryRun) }
 
 // LoadCorpus loads every <family>/<case>/case.yaml under root. It returns the
 // cases it could parse and every problem it found; a non-empty problem list
@@ -291,6 +319,25 @@ func validateManifest(c *Case) []string {
 			add("%s must be followed by an input/ path", a)
 		}
 	}
+	if c.ImportsOffset() {
+		// The offset import is a dry run that reads the offset from a file in
+		// the case, so the case needs no Kafka Connect worker or Kafka.
+		if !c.DryRun() {
+			add("%s needs --dry-run in this version of the command", flagImport)
+		}
+		if !slices.Contains(args, flagOffsetsFrom) || c.OffsetsFile() == "" {
+			add("%s needs %s file and %s input/<file>", flagImport, flagOffsetsFrom, flagOffsetsFile)
+		}
+	} else if c.OffsetsFile() != "" {
+		add("%s is only read with %s", flagOffsetsFile, flagImport)
+	}
+	if of := c.OffsetsFile(); of != "" {
+		if strings.Contains(of, "..") || path.Clean(of) != of || path.Ext(of) != extJSON {
+			add("offsets file %q must be a clean input/ .json path", of)
+		} else if _, err := os.Stat(filepath.Join(c.Dir, filepath.FromSlash(of))); err != nil {
+			add("offsets file %q does not exist", of)
+		}
+	}
 	inputs := c.Inputs()
 	if len(inputs) == 0 {
 		add("command.args names no input/ file")
@@ -301,7 +348,7 @@ func validateManifest(c *Case) []string {
 			continue
 		}
 		ext := path.Ext(in)
-		if ext != ".json" && ext != ".properties" {
+		if ext != extJSON && ext != ".properties" {
 			add("input %q: the harness reads .json and .properties inputs only", in)
 		}
 		if _, err := os.Stat(filepath.Join(c.Dir, filepath.FromSlash(in))); err != nil {
@@ -310,7 +357,7 @@ func validateManifest(c *Case) []string {
 	}
 	if onDisk, err := listFiles(filepath.Join(c.Dir, "input")); err == nil {
 		for _, f := range onDisk {
-			if !slices.Contains(inputs, "input/"+f) {
+			if !slices.Contains(inputs, "input/"+f) && c.OffsetsFile() != "input/"+f {
 				add("input/%s is not named on the command line; every input file must be used", f)
 			}
 		}

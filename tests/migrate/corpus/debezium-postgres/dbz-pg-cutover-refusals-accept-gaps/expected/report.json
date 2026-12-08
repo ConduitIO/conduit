@@ -1,0 +1,389 @@
+{
+  "reportVersion": 1,
+  "generator": {
+    "conduit": "<VERSION>",
+    "rules": [
+      {
+        "class": "(shared)",
+        "rulesVersion": 1,
+        "upstream": {
+          "name": "kafka",
+          "version": "4.2"
+        }
+      },
+      {
+        "class": "io.debezium.connector.postgresql.PostgresConnector",
+        "rulesVersion": 1,
+        "upstream": {
+          "name": "debezium",
+          "version": "3.7.0.Final"
+        }
+      }
+    ]
+  },
+  "summary": {
+    "connectors": 1,
+    "keys": 13,
+    "translated": 9,
+    "approximated": 0,
+    "unsupported": 4,
+    "blocking": 15
+  },
+  "connectors": [
+    {
+      "name": "inventory-connector",
+      "class": "io.debezium.connector.postgresql.PostgresConnector",
+      "role": "source",
+      "pipeline": "pipelines/inventory-connector.yaml",
+      "pipelineStatus": "stopped",
+      "target": {
+        "source": "builtin:postgres",
+        "destination": "builtin:kafka"
+      },
+      "entries": [
+        {
+          "key": "connector.class",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/connector.class"
+          },
+          "reason": "Selects the rule file and the Conduit plugins.",
+          "blocking": false
+        },
+        {
+          "key": "tasks.max",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/tasks.max"
+          },
+          "reason": "One task, one reader.",
+          "blocking": false
+        },
+        {
+          "key": "database.hostname",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/database.hostname"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/url"
+          },
+          "reason": "Becomes part of the source connection string.",
+          "blocking": false
+        },
+        {
+          "key": "database.port",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/database.port"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/url"
+          },
+          "reason": "Becomes part of the source connection string.",
+          "blocking": false
+        },
+        {
+          "key": "database.user",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/database.user"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/url"
+          },
+          "reason": "Becomes part of the source connection string.",
+          "blocking": false
+        },
+        {
+          "key": "database.password",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/database.password"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/url",
+            "env": "KC_INVENTORY_CONNECTOR_SOURCE_URL"
+          },
+          "reason": "Becomes part of the source connection string, which is then one variable the operator writes whole (see the connection-variable note). The value goes into the variable KC_INVENTORY_CONNECTOR_SOURCE_URL, which holds the whole url (see secrets.env.template).",
+          "blocking": false,
+          "secret": true
+        },
+        {
+          "key": "database.dbname",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/database.dbname"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/url"
+          },
+          "reason": "Becomes part of the source connection string.",
+          "blocking": false
+        },
+        {
+          "key": "topic.prefix",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/topic.prefix"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/debezium.topic.prefix"
+          },
+          "reason": "Becomes debezium.topic.prefix on the source, the first part of every topic name, source.name and the schema names (Debezium-compatible output mode).",
+          "blocking": false
+        },
+        {
+          "key": "table.include.list",
+          "status": "translated",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/table.include.list"
+          },
+          "target": {
+            "configPath": "/pipelines/0/connectors/0/settings/tables"
+          },
+          "reason": "Every entry is in schema inventory: the source reads the tables by their bare names, which become opencdc.collection, and url sets search_path=inventory so that no same-name table of another schema is read in their place. Debezium matches case-insensitively and the source reads the lowercase table only, so a table whose name differs only in case (created with a quoted name) is not read. A connection pooler must pass search_path to the server: one that ignores it (PgBouncer ignore_startup_parameters) makes the server's search_path apply.",
+          "blocking": false
+        },
+        {
+          "key": "slot.drop.on.stop",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/slot.drop.on.stop"
+          },
+          "code": "kc.key_unsupported",
+          "reason": "Debezium drops its slot when the connector stops; Conduit keeps its slot, which is the safer behavior.",
+          "fix": "None needed; the slot is kept.",
+          "blocking": false
+        },
+        {
+          "key": "lsn.flush.mode",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/lsn.flush.mode"
+          },
+          "code": "kc.key_unsupported",
+          "reason": "Manual or driver-side LSN flushing is not reproduced.",
+          "fix": "Set lsn.flush.mode=connector.",
+          "blocking": false
+        },
+        {
+          "key": "offset.mismatch.strategy",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/offset.mismatch.strategy"
+          },
+          "code": "kc.debezium_mode_refused",
+          "reason": "Not a recognized offset mismatch strategy.",
+          "fix": "Set offset.mismatch.strategy to no_validation, validation or adjust.",
+          "blocking": true
+        },
+        {
+          "key": "errors.tolerance",
+          "status": "unsupported",
+          "origin": {
+            "file": "connector.json",
+            "pointer": "/config/errors.tolerance"
+          },
+          "code": "kc.debezium_mode_refused",
+          "reason": "errors.tolerance=all needs a dead-letter queue mapping, which this version of migrate does not write. Translating it literally would drop failed records.",
+          "fix": "Set errors.tolerance=none, or keep this connector on Kafka Connect until the dead-letter queue mapping lands.",
+          "blocking": true
+        }
+      ],
+      "notes": [
+        {
+          "code": "kc.setting_required",
+          "reason": "Parts of the source's url are not known to migrate (database.password: a secret, a config-provider reference or a value the operator decides), and migrate never puts a variable into one part of a connection string: Conduit substitutes a variable without encoding it, so a value with '@', '/', '?', a space or a quote would change the host or another part. The whole url is the variable KC_INVENTORY_CONNECTOR_SOURCE_URL.",
+          "fix": "Set KC_INVENTORY_CONNECTOR_SOURCE_URL to the complete url, `host=postgres.internal.example port=5432 user=postgres password={database.password} dbname=postgres search_path=inventory`, with the placeholders filled in; single-quote every value that has a space, a quote, a backslash or '=' in it and escape ' and \\ inside the quotes with a backslash, or the rest of the value is read as another parameter (host=...) (see secrets.env.template).",
+          "blocking": false,
+          "rule": "pg-url/connection-variable"
+        },
+        {
+          "code": "kc.setting_required",
+          "reason": "The Kafka Connect config does not say which Debezium version wrote the topics, and the Debezium output differs between versions (the source block of every event). The pipeline sets debezium.compat to ${KC_INVENTORY_CONNECTOR_DEBEZIUM_COMPAT} on the source and on debezium.encode instead of guessing.",
+          "fix": "Set KC_INVENTORY_CONNECTOR_DEBEZIUM_COMPAT to 2.6 for Debezium 2.6 up to 3.4, or 3.5 for Debezium 3.5 and later (see the Debezium-compatible output guide), in the environment (see secrets.env.template) and list it in --env.allow.",
+          "blocking": true,
+          "rule": "debezium-postgres/debezium.compat"
+        },
+        {
+          "code": "kc.setting_required",
+          "reason": "The config does not set extended.headers.enabled, whose default depends on the Debezium version (true from 3.3, false before), and the encoder writes the four __debezium.context.* headers only when it is true. The encoder sets debezium.extended.headers.enabled to ${KC_INVENTORY_CONNECTOR_DEBEZIUM_EXTENDED_HEADERS} instead of guessing.",
+          "fix": "Set KC_INVENTORY_CONNECTOR_DEBEZIUM_EXTENDED_HEADERS to true if the Debezium that wrote the topics is 3.3 or later, otherwise false, in the environment (see secrets.env.template) and list it in --env.allow.",
+          "blocking": true,
+          "rule": "debezium-postgres/debezium.extended.headers.enabled"
+        },
+        {
+          "code": "kc.setting_required",
+          "reason": "The connector does not set key.converter, so Kafka Connect used the worker's or its own default, which migrate cannot see. debezium.encode writes the Confluent AvroConverter's bytes unless told otherwise, so the encoder sets key.converter to ${KC_INVENTORY_CONNECTOR_KEY_CONVERTER} instead of leaving that default.",
+          "fix": "Set KC_INVENTORY_CONNECTOR_KEY_CONVERTER to json for the JsonConverter or avro for the Confluent AvroConverter (avro needs `--schema-registry.type confluent` when you run Conduit), in the environment (see secrets.env.template) and list it in --env.allow, or pass the worker file with --worker.",
+          "blocking": true,
+          "rule": "debezium-postgres/key.converter"
+        },
+        {
+          "code": "kc.publication_unverified",
+          "reason": "Debezium streams the publication dbz_publication, which may restrict columns (a column list) or rows (a row filter) since Postgres 15, and pgoutput applies that before Conduit sees a row. The pipeline gets its own publication over whole tables, which would not restrict them, so it could publish columns or rows Debezium never wrote. migrate reads no database, so it cannot tell.",
+          "fix": "Run the cutover, which reads the publication and refuses a column list or a row filter (migrate.kafka_connect.debezium_publication_restricted), or check pg_publication_tables (attnames, rowfilter) yourself and name this code with --accept-gap-code kc.publication_unverified.",
+          "blocking": true,
+          "rule": "debezium-postgres/notes/kc.publication_unverified"
+        },
+        {
+          "code": "kc.resume_unavailable",
+          "reason": "Debezium's committed offset was read by --import-offset and the Postgres connector's offset checks accepted it (see resume), but this version does not write a pipeline that imports it: a pipeline migrate writes starts at the consistent point of its own new replication slot, and the checks that need Postgres have not run. Changes committed between the last event Debezium delivered and that point are in neither topic if Debezium is stopped before the pipeline has started.",
+          "fix": "Start the pipeline while the Kafka Connect connector still runs, wait until Debezium's committed offset has passed the new slot's consistent point, then stop the connector (the overlap handoff, docs/design-documents/20261204-debezium-postgres-cutover-overlap-handoff.md); changes committed in the overlap reach the topics twice. Or keep this connector on Kafka Connect.",
+          "blocking": true,
+          "rule": "debezium-postgres/notes/kc.resume_unavailable"
+        },
+        {
+          "code": "kc.setting_required",
+          "reason": "The connector does not set value.converter, so Kafka Connect used the worker's or its own default, which migrate cannot see. debezium.encode writes the Confluent AvroConverter's bytes unless told otherwise, so the encoder sets value.converter to ${KC_INVENTORY_CONNECTOR_VALUE_CONVERTER} instead of leaving that default.",
+          "fix": "Set KC_INVENTORY_CONNECTOR_VALUE_CONVERTER to json for the JsonConverter or avro for the Confluent AvroConverter (avro needs `--schema-registry.type confluent` when you run Conduit), in the environment (see secrets.env.template) and list it in --env.allow, or pass the worker file with --worker.",
+          "blocking": true,
+          "rule": "debezium-postgres/value.converter"
+        },
+        {
+          "code": "kc.setting_required",
+          "reason": "The builtin:kafka destination requires servers, and no key of the Kafka Connect config sets it; the pipeline references ${KC_INVENTORY_CONNECTOR_DESTINATION_SERVERS} instead.",
+          "fix": "Set KC_INVENTORY_CONNECTOR_DESTINATION_SERVERS in the environment (see secrets.env.template), or pass the worker file with --worker if it holds bootstrap.servers.",
+          "blocking": true,
+          "rule": "required/destination/servers"
+        },
+        {
+          "code": "kc.converter_unknown",
+          "reason": "Neither the connector nor a worker file sets key.converter, so the format Kafka Connect used is unknown.",
+          "fix": "Pass the worker properties with --worker, or set key.converter on the connector, then re-run.",
+          "blocking": true,
+          "rule": "shared/converters/key.converter"
+        },
+        {
+          "code": "kc.converter_unknown",
+          "reason": "Neither the connector nor a worker file sets value.converter, so the format Kafka Connect used is unknown.",
+          "fix": "Pass the worker properties with --worker, or set value.converter on the connector, then re-run.",
+          "blocking": true,
+          "rule": "shared/converters/value.converter"
+        },
+        {
+          "code": "kc.secret_plaintext",
+          "reason": "The input holds at least one secret as a literal value. Where migrate used the setting it wrote a variable reference instead (a dropped setting has no variable), but the input file itself contains the secret.",
+          "fix": "Fill the variables in secrets.env.template from your secret store, and replace the literal in the Kafka Connect config with a config-provider reference.",
+          "blocking": false,
+          "rule": "secrets"
+        },
+        {
+          "code": "kc.default_differs",
+          "reason": "skipped.operations is absent, so Debezium uses t and skips a TRUNCATE of a captured table. The migrated source does not: it stops at the first TRUNCATE with postgres.source.truncate_refused (from builtin:postgres v0.25.2), because a skipped TRUNCATE leaves the rows it removed in the destination. migrate does not set logrepl.allowTruncateSkip.",
+          "fix": "Repair the destination and restart when it happens, or set logrepl.allowTruncateSkip: true on the source to get Debezium's behaviour (every TRUNCATE is skipped with a warning, and the rows it removed stay downstream). Do that only if the destination can tolerate it.",
+          "blocking": false,
+          "rule": "debezium-postgres/defaults/skipped.operations"
+        },
+        {
+          "code": "kc.default_differs",
+          "reason": "plugin.name is absent, so Debezium uses decoderbufs. The Debezium-compatible output is verified against Debezium reading pgoutput; decoderbufs delivers some values differently (unchanged TOAST columns, some types), so the bytes are not shown to match.",
+          "fix": "Set plugin.name=pgoutput on the Kafka Connect connector and compare its output first, or keep this connector on Kafka Connect.",
+          "blocking": true,
+          "rule": "debezium-postgres/defaults/plugin.name"
+        },
+        {
+          "code": "kc.default_differs",
+          "reason": "Kafka Connect does not retry a failed operation by default (errors.retry.timeout=0). Conduit restarts a failed pipeline through pipeline recovery, so a transient failure that stopped the connector may not stop the pipeline.",
+          "blocking": false,
+          "rule": "shared/defaults/errors.retry.timeout"
+        },
+        {
+          "code": "migrate.kafka_connect.slot_drop_on_stop",
+          "reason": "slot.drop.on.stop is true, so stopping Debezium drops its replication slot, the only slot that would still hold the WAL if the cutover has to be undone.",
+          "fix": "Set slot.drop.on.stop=false on the running connector, restart it so the setting is in effect, then re-run.",
+          "blocking": true,
+          "rule": "dbzpreflight"
+        },
+        {
+          "code": "migrate.kafka_connect.lsn_flush_mode_unsupported",
+          "reason": "lsn.flush.mode means the connector does not own the confirmed LSN. Debezium documents this mode as the pgjdbc driver flushing unmonitored LSNs using the server keepalive LSN, which can move its slot past its committed offset; a restarted Debezium would resume there and skip changes.",
+          "fix": "Set lsn.flush.mode=connector and remove flush.lsn.source=false on the running connector, then re-run.",
+          "blocking": true,
+          "rule": "dbzpreflight"
+        },
+        {
+          "code": "migrate.kafka_connect.slot_advance_on_start_unsupported",
+          "reason": "offset.mismatch.strategy advances Debezium's slot (or moves its offset forward to the slot) on every start, with no flush behind it, so going back to Debezium after the cutover would skip the changes between its offset and the slot.",
+          "fix": "Set offset.mismatch.strategy to no_validation (or remove it), and slot.seek.to.known.offset.on.start=false, on the running connector, then re-run.",
+          "blocking": true,
+          "rule": "dbzpreflight"
+        },
+        {
+          "code": "migrate.kafka_connect.lossy_source_config",
+          "reason": "errors.tolerance=all lets Kafka Connect skip records that fail conversion. Changes Debezium dropped this way are not in Kafka and the import does not recover them.",
+          "fix": "None needed if the loss is intended. Otherwise correct it on Debezium before the cutover.",
+          "blocking": false,
+          "rule": "dbzpreflight"
+        },
+        {
+          "code": "migrate.kafka_connect.lossy_source_config",
+          "reason": "skipped.operations is not set, so Debezium's default (t) applies and truncate events are not emitted. Changes Debezium dropped this way are not in Kafka and the import does not recover them.",
+          "fix": "None needed if the loss is intended. Otherwise correct it on Debezium before the cutover.",
+          "blocking": false,
+          "rule": "dbzpreflight"
+        }
+      ],
+      "transforms": [],
+      "resume": {
+        "strategy": "fresh",
+        "snapshot": "skipped",
+        "import": {
+          "setting": "logrepl.import.debeziumOffset",
+          "source": "file"
+        },
+        "preflights": "pending",
+        "notes": [
+          "resume point: skip every transaction committing below 0/16E3218 (Debezium's lsn_commit)",
+          "offset: lsn 0/16E3600, messageType \"INSERT\", case dml",
+          "possible duplicates: xid 555, changes at LSN 0/16E3600",
+          "partial rule: in transaction 555, skip changes below LSN 0/16E3600",
+          "the checks that need Postgres (slot, publication, identity, server version) have not run; they run at the cutover and at the connector's Open"
+        ]
+      }
+    }
+  ],
+  "acceptedGaps": [
+    {
+      "connector": "inventory-connector",
+      "code": "kc.setting_required"
+    },
+    {
+      "connector": "inventory-connector",
+      "code": "kc.setting_required"
+    },
+    {
+      "connector": "inventory-connector",
+      "code": "kc.setting_required"
+    },
+    {
+      "connector": "inventory-connector",
+      "code": "kc.setting_required"
+    },
+    {
+      "connector": "inventory-connector",
+      "code": "kc.setting_required"
+    },
+    {
+      "connector": "inventory-connector",
+      "code": "kc.converter_unknown"
+    },
+    {
+      "connector": "inventory-connector",
+      "code": "kc.converter_unknown"
+    }
+  ]
+}

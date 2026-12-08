@@ -11,7 +11,11 @@
 #
 # Equivalence notes (see ../README.md for the full list):
 #   - snapshotMode: never, cdcMode: logrepl (pgoutput), withAvroSchema:
-#     shipped default (see CONDUIT_AVRO) — identical to the file-sink conduit arm and Debezium.
+#     shipped default (see CONDUIT_AVRO) — identical to the file-sink
+#     conduit arm. NOT identical to Debezium: this arm's Debezium source
+#     and JDBC sink run JsonConverter with schemas.enable=true plus the
+#     unwrap SMT (bench.yml), so they carry an inline JSON schema per
+#     message rather than Conduit's Avro encode and registry call.
 #   - sdk.batch.* and the destination exec mode are the shipped defaults unless
 #     CONDUIT_BATCH_SIZE / PG_DEST_URL_EXTRA were set (a labelled tuned run).
 #

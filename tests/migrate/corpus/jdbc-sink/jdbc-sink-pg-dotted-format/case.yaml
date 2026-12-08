@@ -1,0 +1,22 @@
+schemaVersion: 1
+id: jdbc-sink-pg-dotted-format
+family: jdbc-sink
+description: >-
+  A table.name.format with a schema prefix, which Kafka Connect splits on the dot and the Postgres destination would not.
+provenance:
+  source: synthetic
+  license: Apache-2.0
+sanitized: {scrubbed: true, check: scrub-v1}
+upstream: {kafka-connect-jdbc: "10.9.9", connect: "4.2"}
+command: {args: [migrate, kafka-connect, input/connector.json]}
+expect:
+  exitCode: 2
+  entries:
+    - {key: table.name.format, status: unsupported, blocking: true}
+covers:
+  - class: io.confluent.connect.jdbc.JdbcSinkConnector
+    keys: [table.name.format]
+emits:
+  - {plugin: builtin:kafka, role: source}
+  - {plugin: builtin:postgres, role: destination}
+run: {tier: offline}
