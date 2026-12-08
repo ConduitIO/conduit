@@ -2264,7 +2264,7 @@ func TestCaptureProvider_Ceilings(t *testing.T) {
 func capturePipelineRequest(id string) Request {
 	return Request{
 		ID:     id,
-		Prompt: "read from the generator and write to the log",
+		Prompt: "copy records from generator to log",
 		Expect: Expect{SourceCategory: "generator", DestinationCategory: "log"},
 	}
 }
@@ -4038,7 +4038,7 @@ func runShapeMismatchHelper(t *testing.T, destDir string) {
 // a mismatched-content file would be reported captured.
 func TestRequestIsCaptured_RejectsContentMismatch(t *testing.T) {
 	destDir := t.TempDir()
-	original := Request{ID: "req-a", Prompt: "read from the generator and write to the log"}
+	original := Request{ID: "req-a", Prompt: "copy records from generator to log"}
 	edited := Request{ID: "req-a", Prompt: "read from the generator and write to the log (edited)"}
 
 	// No file at all: never captured.

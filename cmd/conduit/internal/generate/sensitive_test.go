@@ -238,17 +238,14 @@ func TestGenerate_SensitiveIntent_NoCandidateCanSatisfyIt(t *testing.T) {
 
 func TestGenerate_NeutralPromptStillGenerates(t *testing.T) {
 	for _, prompt := range []string{
-		"read from the generator and write every record to the log",
-		"generator to log",
-		"postgres to kafka",
-		"replicate orders table to s3",
-		"generate a pipeline from postgres to snowflake",
-		"sync kafka into s3 as json",
-		"read from postgres and write new rows to s3 as json",
-		"sync kafka into postgres",
-		"stream the orders table from postgres into kafka",
-		"copy table orders from postgres to the topic events in kafka",
-		"read from pg and write to the bucket my_bucket as avro",
+		"copy all from generator to log",
+		"copy records from postgres to kafka",
+		"sync rows from postgres to s3",
+		"stream events from pg to kafka topic events",
+		"replicate all data from postgres table orders to s3 bucket my_bucket",
+		"send messages from kafka topic events to postgres table orders",
+		"archive all objects from s3 to file path backups",
+		"move rows from postgres to kafka.",
 	} {
 		t.Run(prompt, func(t *testing.T) {
 			is := is.New(t)
@@ -271,8 +268,8 @@ func TestGenerate_NeutralPromptStillGenerates(t *testing.T) {
 // End to end, a plain request still produces a pipeline.
 func TestGenerate_PlainRequestSucceeds(t *testing.T) {
 	for _, prompt := range []string{
-		"read from the generator and write every record to the log",
-		"generator to log",
+		"copy all records from generator to log",
+		"sync rows from generator to log",
 	} {
 		is := is.New(t)
 		p := &fakeProvider{replies: []string{validCandidate}}
@@ -282,26 +279,40 @@ func TestGenerate_PlainRequestSucceeds(t *testing.T) {
 	}
 }
 
-func TestUnknownWords_ListsWhatItDoesNotKnow(t *testing.T) {
+func TestMismatch_ListsWhatDoesNotFit(t *testing.T) {
 	is := is.New(t)
 	names := CatalogNames(BuiltinCatalog())
 
-	unknown, nonASCII := UnknownWords("postgres to s3, lose the notes", names)
-	is.Equal(unknown, []string{"lose", "notes"})
+	unexpected, nonASCII := mismatch("postgres to s3 lose the notes", names)
+	is.Equal(unexpected, []string{"lose", "the", "notes"})
 	is.True(!nonASCII)
 
-	// A single identifier next to a setting noun is a name, not a word.
-	unknown, _ = UnknownWords("copy table orders from postgres to bucket my_bucket", names)
-	is.Equal(len(unknown), 0)
-	unknown, _ = UnknownWords("replicate orders table to s3", names)
-	is.Equal(len(unknown), 0)
-	// ...but only one per side, and not across a clause boundary.
-	unknown, _ = UnknownWords("copy table orders surname from postgres to s3", names)
-	is.Equal(unknown, []string{"surname"})
-	unknown, _ = UnknownWords("copy table orders table users from postgres to s3", names)
-	is.Equal(unknown, []string{"users"})
-	unknown, _ = UnknownWords("copy table, mask from postgres to s3", names)
-	is.Equal(unknown, []string{"mask"})
+	// Every word is a grammar word but the order is wrong.
+	unexpected, _ = mismatch("from postgres copy to s3", names)
+	is.Equal(unexpected, []string{"the order of the words"})
+
+	unexpected, _ = mismatch("copy table orders from postgres to bucket my_bucket", names)
+	is.Equal(unexpected, []string{"orders", "my_bucket"}) // "table" opens no slot before the first connector
+	for _, ok := range []string{
+		"copy rows from postgres table orders to s3 bucket my_bucket",
+		"COPY Rows FROM Postgres TO S3",
+		"copy rows from postgres to s3.",
+	} {
+		unexpected, _ = mismatch(ok, names)
+		is.Equal(len(unexpected), 0)
+	}
+	// One name per side, kind first, never chained or followed by anything.
+	for _, bad := range []string{
+		"copy rows from postgres table orders surname to s3",
+		"copy rows from postgres table orders table users to s3",
+		"copy rows from postgres to s3 table orders users",
+		"copy rows from postgres table to s3",
+		"copy rows from postgres orders table to s3",
+		"copy rows from postgres to s3, mask",
+	} {
+		unexpected, _ = mismatch(bad, names)
+		is.True(len(unexpected) > 0)
+	}
 }
 
 // The refusal says what generate does produce, and non-English says so.
@@ -319,7 +330,7 @@ func TestSensitiveRefusal_Messages(t *testing.T) {
 
 // Normalisation: separators, case, fullwidth letters and zero-width characters
 // cannot turn an unknown word into a known one.
-func TestUnknownWords_NormalisationDoesNotHelpAnAttacker(t *testing.T) {
+func TestMismatch_NormalisationDoesNotHelpAnAttacker(t *testing.T) {
 	is := is.New(t)
 	names := CatalogNames(BuiltinCatalog())
 	for _, p := range []string{
@@ -329,8 +340,7 @@ func TestUnknownWords_NormalisationDoesNotHelpAnAttacker(t *testing.T) {
 		"postgres to s3, MASK_surname",
 		"postgres to s3, maskSurname",
 	} {
-		unknown, _ := UnknownWords(p, names)
-		is.True(len(unknown) > 0)
+		is.True(SensitiveRefusal(p, names) != "")
 	}
 }
 
@@ -356,7 +366,7 @@ func TestGenerate_Backstop_RefusesEveryProcessorOffTheAllowlist(t *testing.T) {
 			is := is.New(t)
 			p := &fakeProvider{replies: []string{candidate}}
 
-			res, err := Generate(context.Background(), Input{Prompt: "read from the generator and write to the log", Provider: p})
+			res, err := Generate(context.Background(), Input{Prompt: "copy records from generator to log", Provider: p})
 
 			is.True(err != nil)
 			ce, ok := conduiterr.Get(err)
@@ -418,23 +428,22 @@ func TestGenerate_IdentifierSlotCannotCarryAnInstruction(t *testing.T) {
 }
 
 // Plain names in a slot still work.
-func TestUnknownWords_PlainSlotNamesPass(t *testing.T) {
+func TestMismatch_PlainSlotNamesPass(t *testing.T) {
 	is := is.New(t)
 	names := CatalogNames(BuiltinCatalog())
 	for _, p := range []string{
-		"read from postgres table orders and write to kafka topic events",
-		"read from postgres table order_items to kafka",
-		"read from postgres table OrderItems to kafka",
-		"stream orders from postgres into kafka",
-		"read from postgres and write to the bucket my_bucket",
+		"copy rows from postgres table orders to kafka topic events",
+		"copy rows from postgres table order_items to kafka",
+		"copy rows from postgres table OrderItems to kafka",
+		"copy rows from postgres to s3 bucket my_bucket",
 	} {
-		unknown, _ := UnknownWords(p, names)
-		is.Equal(len(unknown), 0)
+		unexpected, _ := mismatch(p, names)
+		is.Equal(len(unexpected), 0)
 	}
 }
 
 // A chunk made only of characters the normaliser drops used to panic.
-func TestSplitPrompt_DroppedOnlyChunksDoNotPanic(t *testing.T) {
+func TestMismatch_DroppedOnlyChunksDoNotPanic(t *testing.T) {
 	is := is.New(t)
 	names := CatalogNames(BuiltinCatalog())
 	for _, p := range []string{
@@ -447,11 +456,13 @@ func TestSplitPrompt_DroppedOnlyChunksDoNotPanic(t *testing.T) {
 		"'",
 		"",
 	} {
-		_ = splitPrompt(p)
 		_ = SensitiveRefusal(p, names)
 	}
+	// An apostrophe or a zero-width character is not dropped: it is a token (or
+	// a non-ASCII character) that does not fit, so it cannot hide a word.
 	is.True(SensitiveRefusal("read from postgres and write to kafka ' mask", names) != "")
-	is.Equal(SensitiveRefusal("read from postgres ' to kafka", names), "")
+	is.True(SensitiveRefusal("copy rows from postgres ' to kafka", names) != "")
+	is.True(SensitiveRefusal("copy rows from postgres \u200b to kafka", names) != "")
 }
 
 // FuzzSensitiveRefusal drives the normaliser and the input check together. It
@@ -469,10 +480,9 @@ func FuzzSensitiveRefusal(f *testing.F) {
 	}
 	names := CatalogNames(BuiltinCatalog())
 	f.Fuzz(func(t *testing.T, prompt string) {
-		_ = splitPrompt(prompt)
-		unknown, _ := UnknownWords(prompt, names)
-		if msg := SensitiveRefusal(prompt, names); msg == "" && len(unknown) != 0 {
-			t.Fatalf("accepted a prompt with unknown words %v", unknown)
+		unexpected, _ := mismatch(prompt, names)
+		if msg := SensitiveRefusal(prompt, names); msg == "" && len(unexpected) != 0 {
+			t.Fatalf("accepted a prompt with unexpected words %v", unexpected)
 		}
 		if SensitiveRefusal(prompt, names) == "" {
 			for _, w := range strings.FieldsFunc(strings.ToLower(prompt), func(r rune) bool { return !unicode.IsLetter(r) }) {
@@ -550,7 +560,7 @@ pipelines:
           format: json
 `
 	p := &fakeProvider{replies: []string{reply}}
-	res, err := Generate(context.Background(), Input{Prompt: "read from postgres and write new rows to s3 as json", Provider: p})
+	res, err := Generate(context.Background(), Input{Prompt: "send rows from postgres to s3", Provider: p})
 	is.NoErr(err)
 	is.True(strings.Contains(res.Candidate, "format: json"))
 	is.Equal(UnverifiableProcessors(context.Background(), res.Candidate), []string(nil))
@@ -563,8 +573,8 @@ func TestPlainIdentifier_CommonTableNamesPass(t *testing.T) {
 		"orders", "users", "customers", "events", "payments", "products", "sessions", "order_items", "OrderItems",
 		"assets", "settings", "projects", "offsets", "datasets", "invoices", "accounts", "transactions", "inventory",
 		"shipments", "suppliers", "categories", "reviews", "comments", "messages", "notifications", "subscriptions",
-		"tickets", "employees", "departments", "audit_logs", "metrics", "closed_orders", "safety_stock", "sitemaps",
-		"changes", "maps", "samples", "limits",
+		"tickets", "employees", "departments", "audit_logs", "metrics", "safety_stock", "sitemaps",
+		"changes", "maps",
 	} {
 		if !plainIdentifier(name) {
 			t.Errorf("%q is refused", name)
@@ -580,7 +590,7 @@ func TestGenerate_UnprefixedAllowedProcessorIsWrittenWithBuiltinPrefix(t *testin
 		reply := validCandidate + "    processors:\n      - id: enc\n        plugin: " + plugin + "\n"
 		p := &fakeProvider{replies: []string{reply}}
 
-		res, err := Generate(context.Background(), Input{Prompt: "read from the generator and write to the log as json", Provider: p})
+		res, err := Generate(context.Background(), Input{Prompt: "copy records from generator to log", Provider: p})
 
 		is.NoErr(err)
 		is.True(strings.Contains(res.Candidate, "plugin: builtin:json.encode"))
@@ -615,7 +625,7 @@ func TestGenerate_Backstop_RefusesConnectorSettingsThatShapeRecords(t *testing.T
 			is.True(len(UnverifiableProcessors(context.Background(), candidate)) > 0)
 
 			p := &fakeProvider{replies: []string{candidate}}
-			res, err := Generate(context.Background(), Input{Prompt: "read from the generator and write to the log", Provider: p})
+			res, err := Generate(context.Background(), Input{Prompt: "copy records from generator to log", Provider: p})
 			is.True(err != nil)
 			ce, ok := conduiterr.Get(err)
 			is.True(ok)
@@ -707,10 +717,10 @@ func TestGenerate_SettingSlotNamesAreRefusedAnywhereInTheName(t *testing.T) {
 		"users_ss_n", "users_safe",
 	} {
 		for _, prompt := range []string{
-			"read from postgres table " + name + " to kafka",
-			"read from postgres to kafka topic " + name,
-			"replicate the " + name + " table to s3",
-			"stream " + name + " from postgres into kafka",
+			"copy rows from postgres table " + name + " to kafka",
+			"copy rows from postgres to kafka topic " + name,
+			"copy rows from postgres " + name + " to s3",
+			"copy rows from postgres to s3 " + name,
 		} {
 			is := is.New(t)
 			p := &fakeProvider{replies: []string{validCandidate}}
@@ -723,8 +733,8 @@ func TestGenerate_SettingSlotNamesAreRefusedAnywhereInTheName(t *testing.T) {
 	}
 	// Plain names still pass.
 	is := is.New(t)
-	for _, name := range []string{"orders", "order_items", "OrderItems", "events", "shop_orders_2024"} {
-		is.Equal(SensitiveRefusal("read from postgres table "+name+" to kafka", CatalogNames(BuiltinCatalog())), "")
+	for _, name := range []string{"orders", "order_items", "OrderItems", "events", "shop_orders"} {
+		is.Equal(SensitiveRefusal("copy rows from postgres table "+name+" to kafka", CatalogNames(BuiltinCatalog())), "")
 	}
 }
 
@@ -739,12 +749,12 @@ func loopPipeline(plugin, src, dst string) string {
 // writes. It is refused with its own code and never returned.
 func TestGenerate_SelfLoopIsRefused(t *testing.T) {
 	for name, tc := range map[string]struct{ prompt, candidate string }{
-		"kafka topic":           {"copy kafka to kafka", loopPipeline("kafka", "servers: k:9092\n          topics: orders", "servers: k:9092\n          topic: orders")},
-		"kafka topic in a list": {"copy kafka to kafka", loopPipeline("kafka", "servers: k:9092\n          topics: a, orders", "servers: k:9092\n          topic: orders")},
-		"postgres table":        {"copy postgres to postgres", loopPipeline("postgres", "url: postgres://x\n          tables: orders", "url: postgres://x\n          table: orders")},
-		"file path":             {"copy file to file", loopPipeline("file", "path: /tmp/x.log", "path: /tmp/./x.log")},
-		"s3 bucket and prefix":  {"copy s3 to s3", loopPipeline("s3", "aws.bucket: b\n          prefix: in/", "aws.bucket: b\n          prefix: in/\n          format: json")},
-		"s3 nested prefix":      {"copy s3 to s3", loopPipeline("s3", "aws.bucket: b\n          prefix: in/", "aws.bucket: b\n          prefix: in/out/\n          format: json")},
+		"kafka topic":           {"copy records from kafka to kafka", loopPipeline("kafka", "servers: k:9092\n          topics: orders", "servers: k:9092\n          topic: orders")},
+		"kafka topic in a list": {"copy records from kafka to kafka", loopPipeline("kafka", "servers: k:9092\n          topics: a, orders", "servers: k:9092\n          topic: orders")},
+		"postgres table":        {"copy records from postgres to postgres", loopPipeline("postgres", "url: postgres://x\n          tables: orders", "url: postgres://x\n          table: orders")},
+		"file path":             {"copy records from file to file", loopPipeline("file", "path: /tmp/x.log", "path: /tmp/./x.log")},
+		"s3 bucket and prefix":  {"copy records from s3 to s3", loopPipeline("s3", "aws.bucket: b\n          prefix: in/", "aws.bucket: b\n          prefix: in/\n          format: json")},
+		"s3 nested prefix":      {"copy records from s3 to s3", loopPipeline("s3", "aws.bucket: b\n          prefix: in/", "aws.bucket: b\n          prefix: in/out/\n          format: json")},
 	} {
 		t.Run(name, func(t *testing.T) {
 			is := is.New(t)

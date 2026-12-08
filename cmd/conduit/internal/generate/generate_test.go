@@ -98,7 +98,7 @@ func TestGenerate_HappyPath_ValidatesAndReturnsOnFirstAttempt(t *testing.T) {
 	is := is.New(t)
 	p := &fakeProvider{replies: []string{"```yaml\n" + validCandidate + "```"}, tokens: 7}
 
-	res, err := Generate(context.Background(), Input{Prompt: "read from the generator and write to the log", Provider: p})
+	res, err := Generate(context.Background(), Input{Prompt: "copy records from generator to log", Provider: p})
 
 	is.NoErr(err)
 	is.Equal(len(p.requests), 1)
@@ -112,7 +112,7 @@ func TestGenerate_HappyPath_ValidatesAndReturnsOnFirstAttempt(t *testing.T) {
 // the output unattributable to what the user asked for.
 func TestGenerate_SendsThePromptVerbatim(t *testing.T) {
 	is := is.New(t)
-	prompt := "read from the generator and write every record to the log"
+	prompt := "copy all records from generator to log"
 	p := &fakeProvider{replies: []string{validCandidate}}
 
 	_, err := Generate(context.Background(), Input{Prompt: prompt, Provider: p})
@@ -127,7 +127,7 @@ func TestGenerate_GroundsWithTheCatalog(t *testing.T) {
 	is := is.New(t)
 	p := &fakeProvider{replies: []string{validCandidate}}
 
-	_, err := Generate(context.Background(), Input{Prompt: "generator to log", Provider: p})
+	_, err := Generate(context.Background(), Input{Prompt: "copy records from generator to log", Provider: p})
 
 	is.NoErr(err)
 	is.True(strings.Contains(p.requests[0].System, "builtin:"))
@@ -140,7 +140,7 @@ func TestGenerate_GroundsWithTheCatalog(t *testing.T) {
 // user's original prompt, and the next attempt succeeds.
 func TestGenerate_RetriesWithFeedbackAfterFailedValidation(t *testing.T) {
 	is := is.New(t)
-	prompt := "generator to log"
+	prompt := "copy records from generator to log"
 	p := &fakeProvider{replies: []string{invalidCandidate, validCandidate}}
 
 	res, err := Generate(context.Background(), Input{Prompt: prompt, Provider: p})
@@ -163,7 +163,7 @@ func TestGenerate_UnknownPluginBecomesADidYouMeanCorrection(t *testing.T) {
 	is := is.New(t)
 	p := &fakeProvider{replies: []string{unknownPluginCandidate, validCandidate}}
 
-	res, err := Generate(context.Background(), Input{Prompt: "postgres to log", Provider: p})
+	res, err := Generate(context.Background(), Input{Prompt: "copy records from generator to log", Provider: p})
 
 	is.NoErr(err)
 	is.Equal(len(p.requests), 2)
@@ -186,7 +186,7 @@ func TestGenerate_ExhaustedValidation_KeepsTheLastReport(t *testing.T) {
 	is := is.New(t)
 	p := &fakeProvider{replies: []string{invalidCandidate}}
 
-	res, err := Generate(context.Background(), Input{Prompt: "generator to log", Provider: p, MaxAttempts: 2})
+	res, err := Generate(context.Background(), Input{Prompt: "copy records from generator to log", Provider: p, MaxAttempts: 2})
 
 	is.True(err != nil)
 	ce, ok := conduiterr.Get(err)
@@ -204,7 +204,7 @@ func TestGenerate_NeverParsed_IsParseFailed(t *testing.T) {
 	is := is.New(t)
 	p := &fakeProvider{replies: []string{"I'd be happy to help you build a pipeline!"}}
 
-	res, err := Generate(context.Background(), Input{Prompt: "generator to log", Provider: p, MaxAttempts: 2})
+	res, err := Generate(context.Background(), Input{Prompt: "copy records from generator to log", Provider: p, MaxAttempts: 2})
 
 	is.True(err != nil)
 	ce, ok := conduiterr.Get(err)
@@ -221,7 +221,7 @@ func TestGenerate_ProviderError_DoesNotRetry(t *testing.T) {
 	boom := cerrors.New("dial tcp: connection refused")
 	p := &fakeProvider{replies: []string{validCandidate}, err: boom}
 
-	_, err := Generate(context.Background(), Input{Prompt: "generator to log", Provider: p, MaxAttempts: 3})
+	_, err := Generate(context.Background(), Input{Prompt: "copy records from generator to log", Provider: p, MaxAttempts: 3})
 
 	is.True(cerrors.Is(err, boom))
 	is.Equal(len(p.requests), 1)
@@ -243,7 +243,7 @@ func TestGenerate_AttemptBudgetIsAlwaysBounded(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := &fakeProvider{replies: []string{invalidCandidate}}
-			_, err := Generate(context.Background(), Input{Prompt: "generator to log", Provider: p, MaxAttempts: tc.max})
+			_, err := Generate(context.Background(), Input{Prompt: "copy records from generator to log", Provider: p, MaxAttempts: tc.max})
 			is.True(err != nil)
 			is.Equal(len(p.requests), tc.calls)
 		})
@@ -262,7 +262,7 @@ func TestGenerate_SuccessAlwaysCarriesAPassingReport(t *testing.T) {
 		"Here you go:\n\n" + validCandidate,
 	} {
 		p := &fakeProvider{replies: []string{reply}}
-		res, err := Generate(context.Background(), Input{Prompt: "generator to log", Provider: p})
+		res, err := Generate(context.Background(), Input{Prompt: "copy records from generator to log", Provider: p})
 		is.NoErr(err)
 		is.True(res.Report.OK())
 	}
@@ -271,7 +271,7 @@ func TestGenerate_SuccessAlwaysCarriesAPassingReport(t *testing.T) {
 func TestGenerate_NoProvider_IsAnError(t *testing.T) {
 	is := is.New(t)
 
-	_, err := Generate(context.Background(), Input{Prompt: "generator to log"})
+	_, err := Generate(context.Background(), Input{Prompt: "copy records from generator to log"})
 
 	is.True(err != nil)
 }

@@ -82,7 +82,7 @@ func runGenerateOut(t *testing.T, args ...string) (string, string, error) {
 	cmd.SetOut(&out)
 	cmd.SetErr(&out)
 	cmd.SetArgs(append([]string{
-		"generator to log",
+		"copy records from generator to log",
 		"--out", filepath.Join(t.TempDir(), "out.yaml"),
 	}, args...))
 	_, err := cmd.ExecuteC()
@@ -300,7 +300,7 @@ func TestMaxRetriesDefault(t *testing.T) {
 	var out bytes.Buffer
 	cmd.SetOut(&out)
 	cmd.SetErr(&out)
-	cmd.SetArgs([]string{"generator to log", "--out", filepath.Join(t.TempDir(), "out.yaml")})
+	cmd.SetArgs([]string{"copy records from generator to log", "--out", filepath.Join(t.TempDir(), "out.yaml")})
 	_, err := cmd.ExecuteC()
 	is.NoErr(err)
 	is.True(strings.Contains(out.String(), "attempt 1 of 3")) // not "of 0"

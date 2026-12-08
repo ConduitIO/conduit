@@ -97,33 +97,28 @@ func runJSON(t *testing.T, prompt, reply string) (string, *fakeProvider, error) 
 	return out.String(), fake, err
 }
 
-// A chunk of only dropped characters (a lone apostrophe) used to panic in the
-// normaliser, so --json callers got a stack trace instead of an envelope.
+// A stray apostrophe or zero-width character is a token (or a non-ASCII
+// character) that does not fit the one accepted shape, so --json callers get a
+// coded envelope, never a stack trace and never a silently dropped character.
 func TestGenerate_LoneApostropheReturnsACodedJSONError(t *testing.T) {
 	for _, prompt := range []string{
-		"read from postgres ' to kafka",
-		"read from postgres and write to kafka ' mask",
-		"read from postgres \u200b to kafka",
+		"copy records from postgres ' to kafka",
+		"copy records from postgres to kafka ' mask",
+		"copy records from postgres \u200b to kafka",
 	} {
 		is := is.New(t)
 		out, fake, err := runJSON(t, prompt, validPostgresToKafkaPipeline)
-		if strings.Contains(prompt, "mask") {
-			is.True(err != nil)
-			var env struct {
-				OK    bool `json:"ok"`
-				Error struct {
-					Code string `json:"code"`
-				} `json:"error"`
-			}
-			is.NoErr(json.Unmarshal([]byte(out), &env))
-			is.True(!env.OK)
-			is.Equal(env.Error.Code, gen.CodeSensitiveIntentUnsupported.String())
-			is.Equal(len(fake.seen), 0)
-			continue
+		is.True(err != nil)
+		var env struct {
+			OK    bool `json:"ok"`
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
 		}
-		// The stray character is harmless: the prompt is a plain request.
-		is.NoErr(err)
-		is.Equal(len(fake.seen), 1)
+		is.NoErr(json.Unmarshal([]byte(out), &env))
+		is.True(!env.OK)
+		is.Equal(env.Error.Code, gen.CodeSensitiveIntentUnsupported.String())
+		is.Equal(len(fake.seen), 0)
 	}
 }
 
@@ -131,7 +126,7 @@ func TestGenerate_LoneApostropheReturnsACodedJSONError(t *testing.T) {
 // result and in the text output.
 func TestGenerate_SuccessStatesRecordsAreUnchanged(t *testing.T) {
 	is := is.New(t)
-	out, _, err := runJSON(t, "read from postgres and write to kafka", validPostgresToKafkaPipeline)
+	out, _, err := runJSON(t, "copy records from postgres to kafka", validPostgresToKafkaPipeline)
 	is.NoErr(err)
 	var env struct {
 		Result struct {
@@ -144,7 +139,7 @@ func TestGenerate_SuccessStatesRecordsAreUnchanged(t *testing.T) {
 	is.True(strings.Contains(env.Result.Notice, "Every record is copied unchanged"))
 	is.True(strings.Contains(env.Result.Notice, "No masking, filtering or transformation was applied"))
 
-	cmd, _ := newTestCommand(t, "read from postgres and write to kafka", Flags{Out: filepath.Join(t.TempDir(), "o.yaml"), MaxRetries: 1}, validPostgresToKafkaPipeline)
+	cmd, _ := newTestCommand(t, "copy records from postgres to kafka", Flags{Out: filepath.Join(t.TempDir(), "o.yaml"), MaxRetries: 1}, validPostgresToKafkaPipeline)
 	outcome, err := cmd.ExecuteWithResult(context.Background())
 	is.NoErr(err)
 	text := cmd.Render(outcome)

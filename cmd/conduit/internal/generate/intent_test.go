@@ -219,6 +219,9 @@ func TestGenerate_PreCallRefusalIsNarrow(t *testing.T) {
 		_, err := Generate(context.Background(), Input{
 			Prompt:   "read from kafka, source is postgres, write to the log",
 			Provider: p,
+			// The grammar refuses this request first; the ambiguity check
+			// behind it is still pinned here.
+			skipInputCheck: true,
 		})
 		ce, ok := conduiterr.Get(err)
 		is.True(ok)
@@ -228,7 +231,7 @@ func TestGenerate_PreCallRefusalIsNarrow(t *testing.T) {
 
 	t.Run("terse prompt is sent to the provider, not refused", func(t *testing.T) {
 		p := &fakeProvider{replies: []string{validCandidate}}
-		_, err := Generate(context.Background(), Input{Prompt: "generator to log", Provider: p})
+		_, err := Generate(context.Background(), Input{Prompt: "copy records from generator to log", Provider: p})
 		is.NoErr(err)
 		is.Equal(len(p.requests), 1)
 	})
@@ -242,7 +245,7 @@ func TestGenerate_SemanticMismatchIsCorrectedInsideTheBudget(t *testing.T) {
 	p := &fakeProvider{replies: []string{validCandidate, postgresToLogCandidate}}
 
 	res, err := Generate(context.Background(), Input{
-		Prompt:   "read from postgres and write to the log",
+		Prompt:   "copy records from postgres to log",
 		Provider: p,
 	})
 
@@ -262,7 +265,7 @@ func TestGenerate_ExhaustedSemantic_IsSemanticMismatch(t *testing.T) {
 	p := &fakeProvider{replies: []string{validCandidate}}
 
 	res, err := Generate(context.Background(), Input{
-		Prompt:      "read from postgres and write to kafka",
+		Prompt:      "copy records from postgres to kafka",
 		Provider:    p,
 		MaxAttempts: 2,
 	})

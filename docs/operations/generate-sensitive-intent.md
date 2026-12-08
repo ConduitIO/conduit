@@ -17,42 +17,36 @@ know, or names a processor in the generated pipeline.
 
 ## Diagnosis
 
-Check 1, before any provider call (no provider is called). The prompt is normalised: NFKC, lower case,
-identifiers split on `_`, `-`, `.`, digits and camelCase. It is refused unless every word is one of:
+Check 1, before any provider call (no provider is called). `generate` (Preview) accepts one request shape and
+nothing else. It refuses what it does not recognise rather than guessing what it means.
 
-- a stopword (a, the, and, of, for, with, ...). Negations, subtraction words and words that select, limit or
-  condition which records move (not, no, without, except, but, only, other, keep, some, latest, where, when,
-  while) are not stopwords;
-- a built-in connector name or alias (postgres, pg, kafka, s3, file, log, generator, ...);
-- a word from the routing and format vocabulary: read, write, from, to, into, stream, replicate, sync, copy, move,
-  send, load, pipeline, connector, source, destination, record, row, event, change, cdc, snapshot, table, topic,
-  collection, bucket, index, path, file, database, schema, prefix, json, avro, debezium, encode, decode, unwrap,
-  and the names of common data systems (snowflake, mysql, redis, ...), and neutral words that only describe
-  moving records (archive, backup, consume, customer, download, line, local, object, print, publish, save,
-  synthetic, test, upload, and their other forms);
-- at most one name per side of the request (before and after `to`/`into`) next to `table`, `topic`, `collection`,
-  `bucket`, `index` or `stream`: `table orders`, `topic events`, `bucket my_bucket`, or `orders table` after a verb
-  such as replicate. The name matches `[A-Za-z][A-Za-z0-9_]*`, so it has no dot, slash or hyphen, and none of its
-  parts (split on underscores and camelCase) is a protective or transforming word (mask, redact, drop, without,
-  pii, ssn, token, ...). `named`, `called`, `path`, `url`, `file` and `schema` do not open a name slot.
+```text
+<verb> [all] [<noun>] from <connector> [<name>] to <connector> [<name>]
+```
 
-`generate` (Preview) accepts a narrow vocabulary and refuses a word it does not know rather than guessing what it
-means. A word is added only if it cannot shape, filter, select, mask, remove, rename, transform, limit, sample or
-condition data in any sentence. Words that can are never added, even when an ordinary request uses them: one, first,
-just, only, over, under, some, latest, where, when, while, tail, fake, different, and any negation ("don't"). So
-"publish each one to a topic" and "just check the pipeline runs" are refused although they only move data. Rephrase
-without them, for example "publish every line to a kafka topic". `sensitive_vocab_test.go` fails the build if a
-word of its deny-list becomes known, and checks every prompt of the eval corpus against its classification.
+- `<verb>`: copy, move, sync, send, stream, replicate, archive, backup.
+- `<noun>`: data, records, rows, events, messages, objects, files, changes.
+- `<connector>`: a built-in connector name or an alias of one (postgres, pg, kafka, s3, file, log, generator, ...).
+- `<name>`: optional, on either side: `table`, `topic`, `bucket`, `collection`, `index`, `queue`, `file` or `path`
+  followed by one identifier (`table orders`, `topic events`, `bucket my_bucket`). The identifier matches
+  `[A-Za-z][A-Za-z0-9_.-]*`, contains no digit, and none of its parts (split on `_`, `-`, `.` and camelCase) is a
+  protective, quantity or selector word: mask, redact, drop, without, pii, ssn, token, top, first, last, latest, where,
+  only, limit, sample, some, few, dozen, ten and the other number words, live, active, new, recent, archived,
+  published, test, local, and so on. A bare identifier without the kind word is not a name.
 
-Numbers are refused too. "send 10 rows", "the first 5" and "top 100" ask for a limit, and generate applies none, so
-the pipeline would copy every row while the request said ten. Any word with a digit in it is an unknown word, and so
-are number words (one, five, ten, hundred, first, top, dozen), which are not in the vocabulary. The only digits that
-pass are the ones in a connector name (`s3`) and in the one name beside `table`, `topic`, `bucket` and the like
-(`table orders_2024`). A URL or DSN with a port is not accepted either: `url`, `path` and `file` open no name slot.
+The prompt is normalised (NFKC, case-folded, one trailing full stop ignored), and any non-ASCII or control character
+refuses it. A modifier before the noun, a trailing clause, a different word order, "the", "and", commas, or any extra
+token is refused. So are all of these, although each only moves data in some reading: "read from postgres and write
+to kafka", "copy customers from postgres to s3", "send one record from file to kafka", "copy rows from postgres to s3
+as json". The message lists the tokens that did not fit.
 
-Anything else is an unknown word: unknown verbs ("lose", "scramble"), field names, policy references ("per our
-policy doc"), obfuscation ("m4sk"), and every language other than English. The message lists up to eight of
-them.
+Why a fixed shape and not a word list. A list of known words has to admit nouns and adjectives, and an adjective is a
+selector: "copy archived customers", "copy live customers", "copy test records", "copy new rows" all look like plain
+copies and select a subset. A number or quantity is the same ("send 10 rows", "the first 5", "top 100", "a dozen"),
+and so is a name with an instruction in it (`table top_10_orders`, `table orders_where_status_open`). generate applies
+none of these, so it would copy everything while the request said otherwise. The shape has no open vocabulary: the
+only free token is the identifier, which is checked as above. A false refusal costs one rephrased request. A false
+pass copies data the user asked to leave out, or leaks a field they asked to protect.
 
 Check 2, after generation. If the generated pipeline contains any processor other than `builtin:unwrap.debezium`,
 `builtin:unwrap.kafkaconnect`, `builtin:unwrap.opencdc`, `builtin:json.encode`, `builtin:json.decode`,
@@ -100,13 +94,14 @@ transformation was applied, and generate cannot add or verify one." With a forma
 and says no field was masked, removed or filtered. If a generated pipeline is not what you meant, this is the line
 that says protection was not added.
 
-"Drop duplicates", "only orders over 100" and "summarize each record" are refused. A refusal costs you one
+"Drop duplicates", "only orders over 100", "copy archived customers from postgres to s3" and "summarize each record"
+are refused. A refusal costs you one
 hand-written processor. A false pass would put a field you asked to protect into the destination.
 
 ## Remediation
 
-1. Rephrase the request as a plain pipeline in English, for example "read from postgres and write the orders
-   table to s3 as json", and generate it.
+1. Rephrase the request in the accepted shape, for example "copy all records from postgres table orders to s3
+   bucket my_bucket", and generate it.
 2. Add the processor you need by hand. To remove a field, add a `field.exclude` processor for both
    `.Payload.After.<field>` and `.Payload.Before.<field>` (the before image is what update and delete records
    carry). To filter rows, add a `filter` processor.
