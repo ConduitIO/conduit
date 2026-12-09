@@ -38,6 +38,7 @@ import (
 // closed: an unreadable base fails the test, except a base without the file.
 // Locally set LABSCATALOG_BASE=origin/main when not on a merge commit.
 func TestListingRatchetAgainstBase(t *testing.T) {
+	skipUnlessPullRequest(t)
 	ref := os.Getenv("LABSCATALOG_BASE")
 	if ref == "" {
 		ref = "HEAD^1"
@@ -121,6 +122,7 @@ func listingChangeProblems(baseJSON, headJSON []byte, botPR bool) []string {
 
 // TestListingJSONChangesComeFromTheBot runs in the required test job.
 func TestListingJSONChangesComeFromTheBot(t *testing.T) {
+	skipUnlessPullRequest(t)
 	ref := os.Getenv("LABSCATALOG_BASE")
 	if ref == "" {
 		ref = "HEAD^1"
@@ -195,5 +197,38 @@ func TestBotPRDiffProblems(t *testing.T) {
 	is.Equal(delistDiffProblems(nil), []string(nil))
 	for _, extra := range []string{".github/workflows/test.yml", "catalog/integrity-gaps.yaml", "internal/labscatalog/publish.go", "docs/catalog/other.md", "docs/catalog/labs-acceptance.json/../../../x"} {
 		is.True(len(delistDiffProblems([]string{"docs/catalog/labs-acceptance.json", extra})) > 0)
+	}
+}
+
+// notPullRequest reports whether the tests that compare the listing with the base
+// commit must be skipped, and why. They guard a pull request against its base. On
+// a push to main the same comparison is the merge of an already-checked bot or
+// human PR against the commit before it, where the bot flags (set only for a PR
+// event) are false, so every merged bot PR would turn main red. Outside Actions
+// (no GITHUB_EVENT_NAME) they run, as `go test` locally should.
+func notPullRequest(event string) (bool, string) {
+	if event == "" || event == "pull_request" {
+		return false, ""
+	}
+	return true, "event " + event + " is not a pull_request: the listing is compared with its base only in a pull request, where the bot flags apply; the merge was checked when it was a PR"
+}
+
+func skipUnlessPullRequest(t *testing.T) {
+	t.Helper()
+	if skip, why := notPullRequest(os.Getenv("GITHUB_EVENT_NAME")); skip {
+		t.Skip(why)
+	}
+}
+
+func TestListingComparisonRunsOnlyInPullRequests(t *testing.T) {
+	is := is.New(t)
+	for _, ev := range []string{"push", "schedule", "workflow_dispatch", "merge_group"} {
+		skip, why := notPullRequest(ev)
+		is.True(skip)
+		is.True(why != "")
+	}
+	for _, ev := range []string{"pull_request", ""} {
+		skip, _ := notPullRequest(ev)
+		is.True(!skip)
 	}
 }
