@@ -53,6 +53,10 @@ Each meets the community admission bar: the SDK acceptance suite passes in CI on
 was produced by the repository's own publish workflow with cosign signing and SLSA provenance, and the source
 tree at the release tag carries a license file.
 
+What the project's own runner finds when it runs those connectors' acceptance suites, per connector and at a pinned
+commit, is in the generated [labs acceptance matrix](labs-acceptance.md). The tier above is a claim; the matrix is the
+evidence, and where they disagree the matrix wins.
+
 | Connector | Tier | License |
 | --- | --- | --- |
 | [activemq-artemis](https://github.com/conduitio-labs/conduit-connector-activemq-artemis) | `community` | Apache-2.0 |

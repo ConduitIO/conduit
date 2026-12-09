@@ -458,3 +458,23 @@ matrix run). This is why decision 6 recommends sweeping by evidence.
 - [Registry license and tier](20261008-registry-license-and-tier.md), [acceptance suite v2](20261013-acceptance-suite-v2.md)
 - [Avro codec archived decoder advisories](20260823-avro-codec-archived-decoder-advisories.md)
 - `conduitio-labs` repositories at depth 1, 2026-12-03; `ConduitIO/conduit-connector-sdk@b1f581a`
+
+## Implementation notes (2026-12-09)
+
+Where the build departs from the text above. The design's decisions are unchanged.
+
+- The runner, the manifest and the waivers live in `ConduitIO/labs-acceptance` (PRs 1 to 6 there), not in `conduit`
+  as `tools/labsaccept`: the manifest is a file of that repository and its nightly workflows read it. `conduit` holds
+  the consuming side, `internal/labscatalog` and `cmd/labscatalog`: the integrity-gap register
+  (`catalog/integrity-gaps.yaml`), binding of a result to its run, the gate, the de-listing policy, the generated page
+  and JSON, and the ratchet.
+- Binding: each entry's workflow is its own workflow file, so a result counts only for the run the GitHub API
+  describes as that file's scheduled or manual run on `main`, from `ConduitIO/labs-acceptance` itself, whose
+  artifact's `manifest_sha256` equals the digest of `manifest.yaml` read from git at the run's head
+  (`labscatalog.Bind`, `scripts/labs-acceptance-fetch.sh`). A pull request's run, a feature branch, a fork, another entry's
+  workflow and a run at another pin are refused.
+- De-listing history is kept in the listing JSON itself (`observations`, `delisted`), so the page needs no second
+  state file. The ratchet is `labscatalog ratchet`; it needs the nightly's `delist-bot` label to be wired (not yet).
+- The registry `conformance` block is emitted per listed connector in the JSON (`conformance`) in the shape section 4
+  gives. The registry schema change and the `redis` removal (decision 8) are PR 3b, in
+  `ConduitIO/conduit-connector-registry`, and are not part of the PRs that built the above.
