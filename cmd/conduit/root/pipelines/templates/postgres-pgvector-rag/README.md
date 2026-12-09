@@ -119,9 +119,24 @@ CREATE TABLE document_chunks (
     id text PRIMARY KEY,
     embedding vector(768),
     metadata jsonb,
-    source_key text
+    source_key text,
+    chunk_index int,
+    text text
 );
 CREATE INDEX ON document_chunks (source_key);
+```
+
+**Upgrading an existing table.** The pgvector destination now needs `chunk_index` (it deletes
+the chunks an edit made obsolete, in the same transaction as the upserts) and, for `textColumn`,
+a `text` column. Add them, then backfill `chunk_index` for rows written earlier: the destination
+refuses to start with `pgvector.legacy_rows_unindexed` while any row has a source key and a NULL
+`chunk_index`, and the error prints the exact statement. Upgrade `ai.chunk` first: a record
+without `ai.chunk.count` stops the pipeline with `ai.vector_missing_chunk_count` (the loud opt-out
+is `sweep.allowStale: "true"`, which accepts stale chunks).
+
+```sql
+ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS chunk_index int;
+ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS text text;
 ```
 
 ## Config reference
@@ -146,6 +161,8 @@ CREATE INDEX ON document_chunks (source_key);
 | | `vectorColumn` / `keyColumn` / `metadataColumn` | Database column names (defaults: `embedding`, `id`, `metadata`). |
 | | `vectorField` | The record **payload field** (not a DB column) carrying the vector — default `vector`, matching `ai.embed`'s default `outputField` basename. |
 | | `sourceKeyColumn` / `sourceKeyMetadataKey` | What makes a source-row delete remove every chunk ever derived from it, even across a chunk-count change — do not disable for a RAG-sync pipeline. |
+| | `chunkIndexColumn` | Stores `ai.chunk.index`; with `ai.chunk.count` it lets an update that shrinks a document delete the obsolete chunks (index >= count) in the same transaction. Default `chunk_index`. |
+| | `textColumn` | Stores the chunk text (payload field `text`) so retrieval needs no join. Set to `text` here; empty by default. |
 
 ## Runnable example
 
@@ -181,9 +198,12 @@ to this template and the harness.
   converges to the same row rather than duplicating it.
 - **No orphaned chunks on update or delete.** Deletes (and a source row's delete tombstone) remove
   every chunk row matching that row's `source_key`, not just the chunk IDs the current chunk count
-  would guess — so a document that shrinks (fewer chunks after an edit) doesn't leave stale rows
-  behind, and a row delete removes all of its chunks regardless of how the chunk count has changed
-  over time.
+  would guess, and an update that shrinks a document (fewer chunks after an edit) deletes the
+  document's chunks with `chunk_index >= ai.chunk.count` in the same transaction as the upserts, so
+  stale chunks are never left behind. Rows with a NULL `chunk_index` are never swept; the
+  destination refuses to start while any exist (see "Upgrading an existing table"). A document
+  edited down to empty text produces no chunk records from `ai.chunk` and is not swept (open item
+  on ConduitIO/conduit-processor-ai#9).
 - **Invariant 6 (schema handling):** the chunking/embedding processors do not coerce or drop
   content; an unrecognized `inputField` path or a provider error surfaces as a processor error
   (routed through the pipeline's configured DLQ/error policy), never silent truncation.

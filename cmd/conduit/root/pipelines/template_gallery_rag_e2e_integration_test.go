@@ -363,7 +363,7 @@ func TestTemplateGalleryRAG_Integration(t *testing.T) {
 	// scaffolded YAML below.
 	vectorTable := fmt.Sprintf("rag_template_e2e_%d", time.Now().UnixNano())
 	_, err = pg.Exec(ctx, fmt.Sprintf(
-		`CREATE TABLE %q (id text PRIMARY KEY, embedding vector(%d), metadata jsonb, source_key text)`,
+		`CREATE TABLE %q (id text PRIMARY KEY, embedding vector(%d), metadata jsonb, source_key text, chunk_index int, text text)`,
 		vectorTable, ragTemplateVectorDim))
 	is.NoErr(err)
 	_, err = pg.Exec(ctx, fmt.Sprintf(`CREATE INDEX ON %q (source_key)`, vectorTable))
@@ -500,6 +500,16 @@ func TestTemplateGalleryRAG_Integration(t *testing.T) {
 	is.Equal(gotDims, ragTemplateVectorDim) // real vector at the configured dimension, not null
 	is.True(gotSourceKey != "")             // source_key populated (the delete fan-out's match column)
 	is.Equal(gotID, gotSourceKey+":0")      // deterministic id == "<source_key>:<chunk_index>"
+
+	// The chunk text and index land with the vector (pgvector#40, processor-ai#8):
+	// the text column is populated and chunk_index is the 0-based index the sweep
+	// compares against ai.chunk.count.
+	var gotText string
+	var gotIndex int
+	is.NoErr(pg.QueryRow(ctx, fmt.Sprintf(
+		`SELECT text, chunk_index FROM %q`, vectorTable)).Scan(&gotText, &gotIndex))
+	is.True(gotText != "")
+	is.Equal(gotIndex, 0)
 
 	// --- delete path THROUGH THE ENGINE: delete the source row post-Ready so it
 	// arrives via CDC (not snapshot); the tombstone must fan out
