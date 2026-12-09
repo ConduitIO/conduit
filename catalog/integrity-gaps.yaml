@@ -116,21 +116,28 @@
   class: LOSS
   summary: "Destination warns and acks an update or delete on an engine without mutations, so the change is dropped (invariant 3)."
   source: "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row CD-1"
-  status: open
+  status: fixed
+  fixedIn: https://github.com/ConduitIO/conduit-connector-clickhouse/pull/276
+  regressionTest: TestDestination_EngineWithoutMutations
 
 - connector: ConduitIO/conduit-connector-clickhouse
   id: clickhouse-cd-2
   class: LOSS
   summary: "Destination acks an update or delete while the ClickHouse mutation is still queued; no mutations_sync is set (invariant 1)."
   source: "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row CD-2"
-  status: open
+  status: fixed
+  fixedIn: https://github.com/ConduitIO/conduit-connector-clickhouse/pull/276
+  regressionTest: TestDestination_MutationNotAcknowledgedWhilePending
+  note: "Closed for single-node tables (tested on 25.3). ReplicatedMergeTree uses the same statement, and mutations_sync = 2 waits for every replica per the ClickHouse docs, but it was not run: no Keeper in the test servers. Distributed tables are refused at Open."
 
 - connector: ConduitIO/conduit-connector-clickhouse
   id: clickhouse-cd-4
   class: CORRUPTION
   summary: "Destination passes numbers through float64, rounding Int64 and UInt64 above 2^53 and every Decimal."
   source: "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row CD-4"
-  status: open
+  status: fixed
+  fixedIn: https://github.com/ConduitIO/conduit-connector-clickhouse/pull/276
+  regressionTest: TestDestination_ValuesAreExactOrRefused
 
 - connector: ConduitIO/conduit-connector-clickhouse
   id: clickhouse-cd-5
@@ -144,15 +151,28 @@
   class: LOSS
   summary: "Destination writes a record with clickhouse.table metadata to another table but converts it with the configured table's column types."
   source: "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row CD-6"
-  status: open
+  status: fixed
+  fixedIn: https://github.com/ConduitIO/conduit-connector-clickhouse/pull/276
+  regressionTest: TestDestination_MetadataTable
 
 - connector: ConduitIO/conduit-connector-clickhouse
   id: clickhouse-cd-8
   class: LOSS
   summary: "Destination wraps array values in clickhouse.ArraySet; whether an Array(T) insert receives the intended value is unverified."
   source: "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row CD-8"
-  status: open
-  note: "Suspected from the code; the vendor behavior behind it is unverified. Stays open until a test against a live system shows it is not a loss."
+  status: fixed
+  fixedIn: https://github.com/ConduitIO/conduit-connector-clickhouse/pull/276
+  regressionTest: TestDestination_ValuesAreExactOrRefused
+
+- connector: ConduitIO/conduit-connector-clickhouse
+  id: clickhouse-nondurable-engine-ack
+  class: LOSS
+  summary: "Destination in plain mode acks inserts into engines that never store them: Null drops rows, Buffer holds them in memory, Distributed to a dead shard stores nothing."
+  source: "ConduitIO/conduit-connector-clickhouse pull 276 review, reproduced on a real ClickHouse 25.3 server"
+  status: fixed
+  fixedIn: https://github.com/ConduitIO/conduit-connector-clickhouse/pull/276
+  regressionTest: TestDestination_NonDurableEnginesRefused
+  note: "Only the MergeTree and Log families open. Distributed could not be created on the test servers (no cluster); it is covered by the engine predicate test TestDurableEngine."
 
 - connector: ConduitIO/conduit-connector-clickhouse
   id: clickhouse-cs-1
@@ -166,8 +186,9 @@
   class: LOSS
   summary: "Source position is a JSON any, so UInt64 above 2^53 loses precision on resume and DateTime64 comes back as a string."
   source: "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row CS-2"
-  status: open
-  note: "Suspected from the code; the vendor behavior behind it is unverified. Stays open until a test against a live system shows it is not a loss."
+  status: fixed
+  fixedIn: https://github.com/ConduitIO/conduit-connector-clickhouse/pull/277
+  regressionTest: TestSourcePosition_TypedRoundTrip
 
 - connector: ConduitIO/conduit-connector-nats-jetstream
   id: nats-jetstream-resume

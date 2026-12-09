@@ -39,13 +39,18 @@ func TestSeedRegisterIsValid(t *testing.T) {
 	is.NoErr(err)
 	count := map[string]int{}
 	for _, g := range reg {
-		is.Equal(g.Status, StatusOpen) // nothing is closed at seed
+		if g.Status == StatusFixed {
+			is.True(g.FixedIn != "" && g.RegressionTest != "") // a closed row names its fix and its test
+		}
 		count[g.Connector]++
 	}
-	// The audit in #3541: 13 LOSS-class rows in Snowflake, 8 in ClickHouse.
+	// The audit in #3541: 13 LOSS-class rows in Snowflake, 8 in ClickHouse; the ClickHouse review added the
+	// non-durable engine row.
 	is.Equal(count["conduitio-labs/conduit-connector-snowflake"], 13)
-	is.Equal(count["ConduitIO/conduit-connector-clickhouse"], 8)
+	is.Equal(count["ConduitIO/conduit-connector-clickhouse"], 9)
 	is.Equal(len(reg.Open("conduitio-labs/conduit-connector-snowflake")), 13)
+	// CD-5 (DateTime64 precision) and CS-1 (ordering ties and late rows) stay open until their fixes land.
+	is.Equal(len(reg.Open("ConduitIO/conduit-connector-clickhouse")), 2)
 }
 
 func TestParseRegisterRejects(t *testing.T) {
