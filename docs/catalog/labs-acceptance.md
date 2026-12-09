@@ -8,47 +8,50 @@ Which `conduitio-labs` Go connectors pass the SDK acceptance suite, run by the p
 
 **What blocks a listing.** Only `pass` is listed. An open data-integrity gap in [catalog/integrity-gaps.yaml](../../catalog/integrity-gaps.yaml) removes a connector at once, whatever its test says. A listed connector with 3 consecutive runs that are not `pass` is removed.
 
-Generated 2026-12-08T14:57:52Z from manifest `b6d47f92aa06`. **1 listed** of 29.
+Generated 2026-12-09T05:18:22Z from manifest `b6d47f92aa06`. **5 listed** of 29.
 
 | Outcome | Connectors |
 | --- | --- |
-| pass | 1 |
+| pass | 5 |
 | at-most-once | 1 |
 | data-integrity-open | 1 |
-| infra-failed | 14 |
+| fail | 2 |
+| skipped | 5 |
+| no-test | 1 |
+| build-failed | 2 |
 | needs-secrets | 12 |
 
 | Connector | Suite | Outcome | Listed | Commit | Checked | Run | Why not listed |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| [activemq-artemis](https://github.com/conduitio-labs/conduit-connector-activemq-artemis) | v1 | infra-failed | no | 96981d9487be | - | - | no run was fetched for this entry; result is older than 72 hours |
-| [activemq-classic](https://github.com/conduitio-labs/conduit-connector-activemq-classic) | v1 | infra-failed | no | 855dc279e2f2 | - | - | no run was fetched for this entry; result is older than 72 hours |
-| [azure-storage](https://github.com/conduitio-labs/conduit-connector-azure-storage) | v1 | infra-failed | no | 5a3764442b81 | - | - | no run was fetched for this entry; result is older than 72 hours |
+| [activemq-artemis](https://github.com/conduitio-labs/conduit-connector-activemq-artemis) | v1 | pass | **yes** | 96981d9487be | 2026-12-09T05:05:45Z | [run](https://github.com/ConduitIO/labs-acceptance/actions/runs/48233298737) |  |
+| [activemq-classic](https://github.com/conduitio-labs/conduit-connector-activemq-classic) | v1 | pass | **yes** | 855dc279e2f2 | 2026-12-09T05:07:10Z | [run](https://github.com/ConduitIO/labs-acceptance/actions/runs/48233302598) |  |
+| [azure-storage](https://github.com/conduitio-labs/conduit-connector-azure-storage) | v1 | skipped | no | 5a3764442b81 | 2026-12-09T05:05:51Z | [run](https://github.com/ConduitIO/labs-acceptance/actions/runs/48233306268) | outcome is skipped: 7 acceptance test(s) skipped without a waiver, first TestAcceptance/TestDestination_Configure_RequiredParams; a skip is not a pass |
 | [bigquery](https://github.com/conduitio-labs/conduit-connector-bigquery) | v1 | needs-secrets | no | 44bfc6fe094d | - | - | needs credentials; the matrix holds none and never will |
-| [db2](https://github.com/conduitio-labs/conduit-connector-db2) | v1 | infra-failed | no | a489fa53222f | - | - | no run was fetched for this entry; result is older than 72 hours |
+| [db2](https://github.com/conduitio-labs/conduit-connector-db2) | v1 | build-failed | no | a489fa53222f | 2026-12-09T05:05:40Z | [run](https://github.com/ConduitIO/labs-acceptance/actions/runs/48233310180) | outcome is build-failed: go test -c failed: compilation terminated. |
 | [firebolt](https://github.com/conduitio-labs/conduit-connector-firebolt) | v1 | needs-secrets | no | a31365b65479 | - | - | needs credentials; the matrix holds none and never will |
 | [gcp-pubsub](https://github.com/conduitio-labs/conduit-connector-gcp-pubsub) | v1 | needs-secrets | no | 336e30e69e5d | - | - | needs credentials; the matrix holds none and never will |
 | [google-cloudstorage](https://github.com/conduitio-labs/conduit-connector-google-cloudstorage) | v1 | needs-secrets | no | 05e79af50bcb | - | - | needs credentials; the matrix holds none and never will |
 | [google-sheets](https://github.com/conduitio-labs/conduit-connector-google-sheets) | v1 | needs-secrets | no | 1e4ea50f1cfc | - | - | needs credentials; the matrix holds none and never will |
 | [hubspot](https://github.com/conduitio-labs/conduit-connector-hubspot) | v1 | needs-secrets | no | 99868ce6d10e | - | - | needs credentials; the matrix holds none and never will |
-| [kinesis](https://github.com/conduitio-labs/conduit-connector-kinesis) | v1 | infra-failed | no | 7cdf59ed167d | - | - | no run was fetched for this entry; result is older than 72 hours |
+| [kinesis](https://github.com/conduitio-labs/conduit-connector-kinesis) | v1 | pass | **yes** | 7cdf59ed167d | 2026-12-09T05:13:35Z | [run](https://github.com/ConduitIO/labs-acceptance/actions/runs/48233314059) |  |
 | [marketo](https://github.com/conduitio-labs/conduit-connector-marketo) | v1 | needs-secrets | no | b5a5f6bed4e3 | - | - | needs credentials; the matrix holds none and never will |
-| [materialize](https://github.com/conduitio-labs/conduit-connector-materialize) | v1 | infra-failed | no | 9a767f10587e | - | - | no run was fetched for this entry; result is older than 72 hours |
-| [mongo](https://github.com/conduitio-labs/conduit-connector-mongo) | v1 | infra-failed | no | c2a6baee37b7 | - | - | no run was fetched for this entry; result is older than 72 hours |
+| [materialize](https://github.com/conduitio-labs/conduit-connector-materialize) | v1 | skipped | no | 9a767f10587e | 2026-12-09T05:07:01Z | [run](https://github.com/ConduitIO/labs-acceptance/actions/runs/48233317617) | outcome is skipped: 7 acceptance test(s) skipped without a waiver, first TestAcceptance/TestSource_Configure_RequiredParams; a skip is not a pass |
+| [mongo](https://github.com/conduitio-labs/conduit-connector-mongo) | v1 | pass | **yes** | c2a6baee37b7 | 2026-12-09T05:07:09Z | [run](https://github.com/ConduitIO/labs-acceptance/actions/runs/48233320840) |  |
 | [nats-pubsub](https://github.com/conduitio-labs/conduit-connector-nats-pubsub) | v1 | at-most-once | no | bc90cf70afb5 | 2026-12-08T14:57:52Z | [run](https://github.com/ConduitIO/labs-acceptance/actions/runs/48087605747) | outcome is at-most-once: acceptance tests ran and passed except 3 skip(s) inherent to at-most-once delivery (TestAcceptance/TestSource_Open_ResumeAtPositionCDC, TestAcceptance/TestSource_Open_ResumeAtPositionSnapshot, TestAcceptance/TestSource_Read_Success); not a pass; destination not verified, so TestDestination_Write_Success is not evidence: the driver ReadFromDestination returns its input (acceptance_test.go:33-35 at the pin), so TestDestination_Write_Success shows only that Open and Write r |
-| [neo4j](https://github.com/conduitio-labs/conduit-connector-neo4j) | v1 | infra-failed | no | 8570cca990a2 | - | - | no run was fetched for this entry; result is older than 72 hours |
-| [oracle](https://github.com/conduitio-labs/conduit-connector-oracle) | v1 | infra-failed | no | 4620a2c81e17 | - | - | no run was fetched for this entry; result is older than 72 hours |
-| [pulsar](https://github.com/conduitio-labs/conduit-connector-pulsar) | v1 | infra-failed | no | 10999cefc258 | - | - | no run was fetched for this entry; result is older than 72 hours |
+| [neo4j](https://github.com/conduitio-labs/conduit-connector-neo4j) | v1 | skipped | no | 8570cca990a2 | 2026-12-09T05:07:06Z | [run](https://github.com/ConduitIO/labs-acceptance/actions/runs/48233324154) | outcome is skipped: 2 acceptance test(s) skipped without a waiver, first TestAcceptance/TestDestination_Configure_RequiredParams; a skip is not a pass |
+| [oracle](https://github.com/conduitio-labs/conduit-connector-oracle) | v1 | fail | no | 4620a2c81e17 | 2026-12-09T05:07:07Z | [run](https://github.com/ConduitIO/labs-acceptance/actions/runs/48233328275) | outcome is fail: test binary exited with status 1 |
+| [pulsar](https://github.com/conduitio-labs/conduit-connector-pulsar) | v1 | skipped | no | 10999cefc258 | 2026-12-09T05:18:22Z | [run](https://github.com/ConduitIO/labs-acceptance/actions/runs/48233331647) | outcome is skipped: 2 acceptance test(s) skipped without a waiver, first TestAcceptance/TestDestination_Configure_RequiredParams; a skip is not a pass |
 | [rabbitmq](https://github.com/conduitio-labs/conduit-connector-rabbitmq) | v1 | pass | **yes** | 5e22de7d885d | 2026-12-08T14:40:56Z | [run](https://github.com/ConduitIO/labs-acceptance/actions/runs/48084195141) |  |
 | [redshift](https://github.com/conduitio-labs/conduit-connector-redshift) | v1 | needs-secrets | no | 512977403a33 | - | - | needs credentials; the matrix holds none and never will |
 | [sap-hana](https://github.com/conduitio-labs/conduit-connector-sap-hana) | v1 | needs-secrets | no | 1cd37bab13b3 | - | - | needs credentials; the matrix holds none and never will |
-| [sftp](https://github.com/conduitio-labs/conduit-connector-sftp) | v1 | infra-failed | no | 260229c0bdce | - | - | no run was fetched for this entry; result is older than 72 hours |
+| [sftp](https://github.com/conduitio-labs/conduit-connector-sftp) | v1 | no-test | no | 260229c0bdce | 2026-12-09T05:06:28Z | [run](https://github.com/ConduitIO/labs-acceptance/actions/runs/48233335066) | outcome is no-test: TestAcceptance passed but no acceptance case ran beneath it |
 | [snowflake](https://github.com/conduitio-labs/conduit-connector-snowflake) | v1 | data-integrity-open | no | d5a141676735 | - | - | an open data-integrity gap blocks listing whatever the acceptance run says: snowflake-sd-1, snowflake-sd-10, snowflake-sd-2, snowflake-sd-3, snowflake-sd-4, snowflake-sd-5, snowflake-sd-6, snowflake-sd-7, snowflake-sd-9, snowflake-ss-1, snowflake-ss-2, snowflake-ss-4, snowflake-ss-7 |
 | [sql-server](https://github.com/conduitio-labs/conduit-connector-sql-server) | v1 | needs-secrets | no | f44a49ef5b1f | - | - | needs credentials; the matrix holds none and never will |
-| [sqs](https://github.com/conduitio-labs/conduit-connector-sqs) | v1 | infra-failed | no | dddbbcf29874 | - | - | no run was fetched for this entry; result is older than 72 hours |
+| [sqs](https://github.com/conduitio-labs/conduit-connector-sqs) | v1 | skipped | no | dddbbcf29874 | 2026-12-09T05:08:05Z | [run](https://github.com/ConduitIO/labs-acceptance/actions/runs/48233338876) | outcome is skipped: 1 acceptance test(s) skipped without a waiver, first TestAcceptance/TestSource_Open_ResumeAtPositionSnapshot; a skip is not a pass |
 | [stripe](https://github.com/conduitio-labs/conduit-connector-stripe) | v1 | needs-secrets | no | 76f2476dce8f | - | - | needs credentials; the matrix holds none and never will |
-| [vitess](https://github.com/conduitio-labs/conduit-connector-vitess) | v1 | infra-failed | no | 9f0cf98a9716 | - | - | no run was fetched for this entry; result is older than 72 hours |
+| [vitess](https://github.com/conduitio-labs/conduit-connector-vitess) | v1 | fail | no | 9f0cf98a9716 | 2026-12-09T05:06:22Z | [run](https://github.com/ConduitIO/labs-acceptance/actions/runs/48233342154) | outcome is fail: test binary exited with status 1 |
 | [zendesk](https://github.com/conduitio-labs/conduit-connector-zendesk) | v1 | needs-secrets | no | 2e3d423baf94 | - | - | needs credentials; the matrix holds none and never will |
-| [zeromq](https://github.com/conduitio-labs/conduit-connector-zeromq) | v1 | infra-failed | no | 294458f217da | - | - | no run was fetched for this entry; result is older than 72 hours |
+| [zeromq](https://github.com/conduitio-labs/conduit-connector-zeromq) | v1 | build-failed | no | 294458f217da | 2026-12-09T05:15:56Z | [run](https://github.com/ConduitIO/labs-acceptance/actions/runs/48233345651) | outcome is build-failed: go test -c failed: Package 'libsodium', required by 'virtual:world', not found |
 
 ## Open data-integrity gaps
 
