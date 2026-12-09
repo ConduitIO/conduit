@@ -99,3 +99,6 @@ __pycache__/
 # Compiled archv2-gate EC2 launcher (build it with `go run`, not `go build`)
 /benchi/archv2-gate/aws/aws
 /archv2-gate
+
+# go build ./cmd/labscatalog drops its binary here
+/labscatalog

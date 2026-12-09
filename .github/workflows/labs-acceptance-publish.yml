@@ -13,11 +13,14 @@ name: labs-acceptance-publish
 #
 # Writes: a branch and a pull request, never main. It runs no connector code and holds no secrets beyond GITHUB_TOKEN.
 # `contents: write` pushes the branch, `pull-requests: write` opens the PR; neither is `statuses` or `checks`, so this
-# workflow cannot post a required context (workflow_permissions_test.go guards those two and is unchanged).
+# workflow cannot post a required context (workflow_permissions_test.go guards statuses, checks and packages and is
+# unchanged).
 #
-# Opened with GITHUB_TOKEN, the PR's checks do not start by themselves: close and reopen it (or push an empty commit)
-# before merging, as for bump-image-pin.yml. A PR that lowers the listed count carries the label `delist-bot`, which
-# is the only way `labscatalog ratchet` accepts a drop. Not in branch protection: a red run is a bug to fix.
+# State: none is kept. The observations behind "three consecutive non-pass nights" are rebuilt every night from the last
+# runs of each entry that the Actions API returns (scripts/labs-acceptance-fetch.sh fetches the latest few and
+# `labscatalog publish` binds each one), so they do not depend on bot PRs being merged, and nothing a writer can push
+# (a branch, a file) is read for listing status. The previous listing is main's committed file, which only a reviewed
+# merge changes. An integrity row de-lists on the next publish.
 
 on:
   schedule:

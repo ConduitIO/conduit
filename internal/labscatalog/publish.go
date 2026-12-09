@@ -148,11 +148,14 @@ type RunBundle struct {
 type Input struct {
 	Manifest      []ManifestEntry
 	ManifestBytes []byte
-	Bundles       map[string]RunBundle // by repo
-	Register      Register
-	Prev          *Listing
-	Moved         []Moved
-	Now           time.Time
+	Bundles       map[string]RunBundle // by repo: the latest run
+	// Earlier holds older runs of an entry, newest not first: the pull job fetches the last few
+	// scheduled runs so three nights are counted from the runs API, not from stored state.
+	Earlier  map[string][]RunBundle
+	Register Register
+	Prev     *Listing
+	Moved    []Moved
+	Now      time.Time
 }
 
 // Publish builds the listing. It never lists a connector it cannot justify:
@@ -238,7 +241,9 @@ func publishEntry(in Input, e ManifestEntry, p Connector) (Connector, *DelistRec
 		c.Observations = append(c.Observations, p.Observations...)
 		c.Conformance = p.Conformance
 	}
-	wasListed := hadPrev && p.Listed
+	// A listing is carried over only with the evidence block a pass produced: a previous row that claims
+	// listed with no conformance block was never produced by this code and is not trusted.
+	wasListed := hadPrev && p.Listed && p.Conformance != nil
 	// A moved pin invalidates everything learned at the old commit: the streak, the
 	// evidence and the conformance block name a commit the manifest no longer
 	// pins. The connector is unlisted until a scheduled run at the new pin passes.
@@ -299,15 +304,58 @@ func publishEntry(in Input, e ManifestEntry, p Connector) (Connector, *DelistRec
 	return c, rec, notes, seen
 }
 
-// ingestRun binds the entry's fetched run and, if it binds, folds it into c. It
-// reports whether c learned something new, the run's time, and notes. An unbound
-// run adds blockers and nothing else: it is never evidence.
+// ingestRun binds every run fetched for the entry (the latest in Bundles and the
+// earlier ones in Earlier) and folds the ones that bind into c, oldest first. The
+// observations behind "three consecutive non-pass" are therefore rebuilt every
+// night from the runs API's own record of the scheduled runs, not read from any
+// state a writer could push: the previous listing contributes only what a merged,
+// reviewed pull request put on main. An unbound run adds blockers and nothing
+// else: it is never evidence. It reports whether any run bound, the newest bound
+// run's time, and notes.
 func ingestRun(in Input, e ManifestEntry, c *Connector) (bool, time.Time, []string) {
-	b, ok := in.Bundles[e.Repo]
-	if !ok {
+	bs := append([]RunBundle(nil), in.Earlier[e.Repo]...)
+	if b, ok := in.Bundles[e.Repo]; ok {
+		bs = append(bs, b)
+	}
+	if len(bs) == 0 {
 		c.Blockers = append(c.Blockers, "no run was fetched for this entry")
 		return false, time.Time{}, []string{e.Repo + ": no run fetched"}
 	}
+	sort.SliceStable(bs, func(i, j int) bool { return runTime(bs[i]).Before(runTime(bs[j])) })
+	var notes []string
+	var newest time.Time
+	bound := false
+	for _, b := range bs {
+		ok, t, n := ingestOne(in, e, c, b)
+		notes = append(notes, n...)
+		if ok {
+			bound = true
+			if t.After(newest) {
+				newest = t
+			}
+		}
+	}
+	sort.SliceStable(c.Observations, func(i, j int) bool { return c.Observations[i].RanAt < c.Observations[j].RanAt })
+	if len(c.Observations) > maxObservations {
+		c.Observations = c.Observations[len(c.Observations)-maxObservations:]
+	}
+	return bound, newest, notes
+}
+
+// runTime is when a bundle's run produced its result, falling back to the API's
+// creation time.
+func runTime(b RunBundle) time.Time {
+	if len(b.Matrix.Entries) == 1 && b.Matrix.Entries[0].Result != nil {
+		if t, err := time.Parse(time.RFC3339, b.Matrix.Entries[0].Result.RanAt); err == nil {
+			return t
+		}
+	}
+	return b.Run.CreatedAt
+}
+
+// ingestOne binds one run and, if it binds, records it as an observation and, if
+// it is not older than the evidence c already holds, as the current evidence.
+func ingestOne(in Input, e ManifestEntry, c *Connector, b RunBundle) (bool, time.Time, []string) {
 	if p := Bind(e, b.Matrix, b.Run); len(p) > 0 {
 		for _, x := range p {
 			c.Blockers = append(c.Blockers, "run not bound: "+x)
@@ -315,31 +363,27 @@ func ingestRun(in Input, e ManifestEntry, c *Connector) (bool, time.Time, []stri
 		return false, time.Time{}, []string{e.Repo + ": run not bound: " + strings.Join(p, "; ")}
 	}
 	row := b.Matrix.Entries[0]
-	ranAt := b.Run.CreatedAt
-	if row.Result != nil {
-		if t, err := time.Parse(time.RFC3339, row.Result.RanAt); err == nil {
-			ranAt = t
-		}
-	}
+	ranAt := runTime(b)
 	if ranAt.After(in.Now.Add(time.Hour)) {
 		c.Blockers = append(c.Blockers, "run is dated in the future")
 		return false, time.Time{}, []string{e.Repo + ": run is dated in the future"}
 	}
+	url := b.Matrix.RunURL
+	if !hasObservation(c.Observations, url) {
+		c.Observations = append(c.Observations, Observation{RunURL: url, RanAt: ranAt.UTC().Format(time.RFC3339), Outcome: row.Outcome})
+	}
+	if cur, err := time.Parse(time.RFC3339, c.RanAt); err == nil && ranAt.Before(cur) {
+		return true, ranAt, nil // an older run than the evidence held: counted, not shown
+	}
 	c.Outcome, c.Reason = row.Outcome, Sanitize(row.Reason)
 	c.DeliveryNote = sanitizeN(row.DeliveryNote, maxNote)
-	c.RunURL = b.Matrix.RunURL
+	c.RunURL = url
 	c.RanAt = ranAt.UTC().Format(time.RFC3339)
 	c.SDKVersion, c.GoToolchain, c.SuiteRev = "", "", ""
 	if row.Result != nil {
 		c.SDKVersion = cleanVersion(row.Result.SDKVersion)
 		c.GoToolchain = cleanToolchain(row.Result.GoToolchain)
 		c.SuiteRev = cleanRevision(row.Result.AcceptanceSuite.Revision)
-	}
-	if !hasObservation(c.Observations, c.RunURL) {
-		c.Observations = append(c.Observations, Observation{RunURL: c.RunURL, RanAt: c.RanAt, Outcome: c.Outcome})
-		if len(c.Observations) > maxObservations {
-			c.Observations = c.Observations[len(c.Observations)-maxObservations:]
-		}
 	}
 	return true, ranAt, nil
 }

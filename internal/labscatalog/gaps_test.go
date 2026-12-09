@@ -119,13 +119,18 @@ func TestCheckGapEdit(t *testing.T) {
 }
 
 // errNoBaseRegister is the one known case where there is nothing to compare
-// against: the base commit exists and does not have the register yet.
-var errNoBaseRegister = cerrors.New("the base commit has no register")
+// against: the base commit exists and does not have the file yet.
+var errNoBaseRegister = cerrors.New("the base commit does not have the file")
 
-// baseRegister reads catalog/integrity-gaps.yaml at ref in the repository at
-// dir. It fails closed: an unresolvable ref or any git failure is an error, and
-// only a resolvable ref whose tree lacks the file returns errNoBaseRegister.
+// baseRegister reads catalog/integrity-gaps.yaml at ref (see baseFile).
 func baseRegister(dir, ref string) ([]byte, error) {
+	return baseFile(dir, ref, "catalog/integrity-gaps.yaml")
+}
+
+// baseFile reads path at ref in the repository at dir. It fails closed: an
+// unresolvable ref or any git failure is an error, and only a resolvable ref
+// whose tree lacks the file returns errNoBaseRegister.
+func baseFile(dir, ref, path string) ([]byte, error) {
 	git := func(args ...string) ([]byte, error) {
 		cmd := exec.CommandContext(context.Background(), "git", args...)
 		cmd.Dir = dir
@@ -141,14 +146,14 @@ func baseRegister(dir, ref string) ([]byte, error) {
 		return nil, err
 	}
 	// ls-tree distinguishes "no such path" (empty output, exit 0) from a failure.
-	out, err := git("ls-tree", ref, "catalog/integrity-gaps.yaml")
+	out, err := git("ls-tree", ref, path)
 	if err != nil {
 		return nil, err
 	}
 	if len(bytes.TrimSpace(out)) == 0 {
 		return nil, errNoBaseRegister
 	}
-	return git("show", ref+":catalog/integrity-gaps.yaml")
+	return git("show", ref+":"+path)
 }
 
 // TestRegisterEditAgainstBase runs CheckGapEdit in the required test job: the
