@@ -354,6 +354,8 @@ func TestTemplateGalleryRAG_Integration(t *testing.T) {
 	// the WAL — otherwise the delete tombstone reaches the pipeline without the
 	// key the chunk processor stringifies into source_key, and pgvector's
 	// delete-by-source_key fan-out cannot match the rows the snapshot wrote.
+	_, err = pg.Exec(ctx, `ALTER TABLE my_table REPLICA IDENTITY FULL`)
+	is.NoErr(err)
 	t.Cleanup(func() { _, _ = pg.Exec(context.Background(), `DROP TABLE IF EXISTS my_table`) })
 
 	// Vector table exactly per the template README's CREATE TABLE. A unique
@@ -534,8 +536,6 @@ func TestTemplateGalleryRAG_Integration(t *testing.T) {
 	var maxIndex int
 	is.NoErr(pg.QueryRow(ctx, fmt.Sprintf(`SELECT max(chunk_index) FROM %q`, vectorTable)).Scan(&maxIndex))
 	is.Equal(maxIndex, 1)
-	_, err = pg.Exec(ctx, `ALTER TABLE my_table REPLICA IDENTITY FULL`)
-	is.NoErr(err)
 
 	// --- delete path THROUGH THE ENGINE: delete the source row post-Ready so it
 	// arrives via CDC (not snapshot); the tombstone must fan out
