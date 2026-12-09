@@ -116,58 +116,85 @@
   class: LOSS
   summary: "Destination warns and acks an update or delete on an engine without mutations, so the change is dropped (invariant 3)."
   source: "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row CD-1"
-  status: open
+  status: fixed
+  fixedIn: https://github.com/ConduitIO/conduit-connector-clickhouse/pull/276
+  regressionTest: TestDestination_EngineWithoutMutations
 
 - connector: ConduitIO/conduit-connector-clickhouse
   id: clickhouse-cd-2
   class: LOSS
   summary: "Destination acks an update or delete while the ClickHouse mutation is still queued; no mutations_sync is set (invariant 1)."
   source: "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row CD-2"
-  status: open
+  status: fixed
+  fixedIn: https://github.com/ConduitIO/conduit-connector-clickhouse/pull/276
+  regressionTest: TestDestination_MutationNotAcknowledgedWhilePending
+  note: "Closed for single-node tables and a single-replica ReplicatedMergeTree (reviewer ran mutation and versioned modes with the embedded Keeper, 25.3.14.14: #276 comment 7540224216). A second replica that is not running is not covered. Distributed tables are refused at Open."
 
 - connector: ConduitIO/conduit-connector-clickhouse
   id: clickhouse-cd-4
   class: CORRUPTION
   summary: "Destination passes numbers through float64, rounding Int64 and UInt64 above 2^53 and every Decimal."
   source: "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row CD-4"
-  status: open
+  status: fixed
+  fixedIn: https://github.com/ConduitIO/conduit-connector-clickhouse/pull/276
+  regressionTest: TestDestination_ValuesAreExactOrRefused
 
 - connector: ConduitIO/conduit-connector-clickhouse
   id: clickhouse-cd-5
   class: LOSS
   summary: "Destination drops sub-second precision from DateTime64 and stores a zoned string with its offset ignored."
   source: "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row CD-5"
-  status: open
+  status: fixed
+  fixedIn: https://github.com/ConduitIO/conduit-connector-clickhouse/pull/276
+  regressionTest: TestDestination_ValuesAreExactOrRefused
+  note: "DateTime64 keeps its fractional digits, a zoned string keeps its offset, and a time outside the column range is refused, not wrapped (TestDestination_TimeOutOfRangeRefused). Reviewer reran the out-of-range cases on a real 25.3 server (#276 comment 7540910149)."
 
 - connector: ConduitIO/conduit-connector-clickhouse
   id: clickhouse-cd-6
   class: LOSS
   summary: "Destination writes a record with clickhouse.table metadata to another table but converts it with the configured table's column types."
   source: "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row CD-6"
-  status: open
+  status: fixed
+  fixedIn: https://github.com/ConduitIO/conduit-connector-clickhouse/pull/276
+  regressionTest: TestDestination_MetadataTable
 
 - connector: ConduitIO/conduit-connector-clickhouse
   id: clickhouse-cd-8
   class: LOSS
   summary: "Destination wraps array values in clickhouse.ArraySet; whether an Array(T) insert receives the intended value is unverified."
   source: "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row CD-8"
-  status: open
-  note: "Suspected from the code; the vendor behavior behind it is unverified. Stays open until a test against a live system shows it is not a loss."
+  status: fixed
+  fixedIn: https://github.com/ConduitIO/conduit-connector-clickhouse/pull/276
+  regressionTest: TestDestination_ValuesAreExactOrRefused
+
+- connector: ConduitIO/conduit-connector-clickhouse
+  id: clickhouse-nondurable-engine-ack
+  class: LOSS
+  summary: "Destination in plain mode acks inserts into engines that never store them: Null drops rows, Buffer holds them in memory, Distributed to a dead shard stores nothing."
+  source: "ConduitIO/conduit-connector-clickhouse pull 276 review, reproduced on a real ClickHouse 25.3 server"
+  status: fixed
+  fixedIn: https://github.com/ConduitIO/conduit-connector-clickhouse/pull/276
+  regressionTest: TestDestination_NonDurableEnginesRefused
+  note: "Only the MergeTree and Log families open. Reviewer reproduced Distributed to a dead shard (insert acked, 0 rows) and confirmed it is refused at Open, as are Buffer, Null, Memory (#276 comment 7540910149). In-repo: Null, Memory, Buffer, Set, Join, URL tests; Distributed by TestDurableEngine."
 
 - connector: ConduitIO/conduit-connector-clickhouse
   id: clickhouse-cs-1
   class: LOSS
   summary: "Source ordering column with ties skips rows that tie with the last row of a batch and rows inserted later with an older value."
   source: "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row CS-1"
-  status: open
+  status: fixed
+  fixedIn: https://github.com/ConduitIO/conduit-connector-clickhouse/pull/277
+  regressionTest: TestSourceResume_TiedOrdering
+  note: "Ties are read across batches and restarts (tuple cursor plus a row hash). A row inserted below the cursor cannot be detected: the source refuses to start without ordering.guarantee insert-monotonic, and a violation of that declaration is the operator's."
 
 - connector: ConduitIO/conduit-connector-clickhouse
   id: clickhouse-cs-2
   class: LOSS
   summary: "Source position is a JSON any, so UInt64 above 2^53 loses precision on resume and DateTime64 comes back as a string."
   source: "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row CS-2"
-  status: open
-  note: "Suspected from the code; the vendor behavior behind it is unverified. Stays open until a test against a live system shows it is not a loss."
+  status: fixed
+  fixedIn: https://github.com/ConduitIO/conduit-connector-clickhouse/pull/277
+  regressionTest: TestSourcePosition_TypedRoundTrip
 
 - connector: ConduitIO/conduit-connector-nats-jetstream
   id: nats-jetstream-resume
