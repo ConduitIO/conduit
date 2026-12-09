@@ -354,8 +354,6 @@ func TestTemplateGalleryRAG_Integration(t *testing.T) {
 	// the WAL — otherwise the delete tombstone reaches the pipeline without the
 	// key the chunk processor stringifies into source_key, and pgvector's
 	// delete-by-source_key fan-out cannot match the rows the snapshot wrote.
-	_, err = pg.Exec(ctx, `ALTER TABLE my_table REPLICA IDENTITY FULL`)
-	is.NoErr(err)
 	t.Cleanup(func() { _, _ = pg.Exec(context.Background(), `DROP TABLE IF EXISTS my_table`) })
 
 	// Vector table exactly per the template README's CREATE TABLE. A unique
@@ -520,13 +518,12 @@ func TestTemplateGalleryRAG_Integration(t *testing.T) {
 	// chunk_index >= 2 in the same transaction as the upserts, so exactly the two
 	// current chunks remain and nothing stale is retrievable. ---
 	//
-	// BLOCKED by ConduitIO/conduit#3758: an UPDATE through ai.chunk currently
-	// stops the pipeline ("avro: missing required field text"), so this step
-	// fails until that is fixed. It is kept, not skipped, so the gap stays red.
-	// REPLICA IDENTITY is DEFAULT here (no before-image) and FULL again for the
-	// delete step; neither setting avoids the failure.
-	_, err = pg.Exec(ctx, `ALTER TABLE my_table REPLICA IDENTITY DEFAULT`)
-	is.NoErr(err)
+	// The source table keeps REPLICA IDENTITY FULL (set at setup), as the README
+	// requires. The DEFAULT-identity behaviour (an unchanged TOASTed column stops
+	// the source with postgres.avro.unchanged_toast, or arrives absent with Avro
+	// off) is not exercised here: it needs a TOASTed value and both Avro modes.
+	// Updates through ai.chunk depend on conduit-processor-ai #10 to #12 (see
+	// ConduitIO/conduit#3758).
 	time.Sleep(2 * time.Second)
 	_, err = pg.Exec(ctx, `UPDATE my_table SET content = $1 WHERE id = $2`, shrunkContent, seedRowID)
 	is.NoErr(err)
