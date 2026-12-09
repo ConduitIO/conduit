@@ -119,6 +119,7 @@
           "description": "SPDX license identifier or simple expression for the source, e.g. \"Apache-2.0\". Optional (added additively under schemaVersion 1, see docs/design-documents/20261008-registry-license-and-tier.md). Not used in any trust decision."
         },
         "tier": { "$ref": "#/$defs/tier" },
+        "conformance": { "$ref": "#/$defs/conformance" },
         "publisher": { "$ref": "#/$defs/publisher" },
         "versions": {
           "type": "array",
@@ -167,6 +168,21 @@
           "description": "Published versions for this processor, newest-first by convention (not schema-enforced). Append-only once published, same rule as connectors[].versions (index-CI rejects mutating any field of an already-present version other than `deprecated`/`yanked`).",
           "items": { "$ref": "#/$defs/processorVersion" }
         }
+      }
+    },
+
+    "conformance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["suite", "suiteRevision", "commit", "checkedAt", "runURL"],
+      "description": "Optional evidence that the connector passed the SDK acceptance suite in the project's own runner (ConduitIO/labs-acceptance), added additively under schemaVersion 1 (docs/design-documents/20261203-labs-acceptance-matrix.md, section 4). Display metadata only, like tier: it is not a trust, resolution or install input, and it says nothing about acks, crashes or ordering. The block is removed when the connector stops passing or an integrity gap opens.",
+      "properties": {
+        "suite": { "type": "string", "enum": ["v1", "v2"], "description": "The acceptance suite level that ran. v1 checks one call at a time through the SDK interfaces; v2 is the registry's verified bar." },
+        "suiteRevision": { "type": "string", "pattern": "^[A-Za-z0-9@.+_-]{1,80}$", "description": "The suite as run, for example sdk@v0.14.1." },
+        "caseSetHash": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "The v2 case-set hash. Absent for v1, which has none." },
+        "commit": { "type": "string", "pattern": "^[0-9a-f]{40}$", "description": "The connector commit the suite ran against." },
+        "checkedAt": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$", "description": "When the run produced its result." },
+        "runURL": { "type": "string", "pattern": "^https://github\\.com/ConduitIO/labs-acceptance/actions/runs/[0-9]{1,20}$", "description": "The labs-acceptance workflow run that produced it." }
       }
     },
 
