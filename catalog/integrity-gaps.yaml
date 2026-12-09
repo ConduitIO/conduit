@@ -1,0 +1,234 @@
+# Integrity-gap register: known data-integrity gaps in connectors, per design 20261203-labs-acceptance-matrix.md,
+# section 1a. Source of truth for the integrity gate: while a row is open, the connector's outcome in the labs
+# acceptance listing is data-integrity-open and it is not listed, whatever its acceptance test says.
+#
+# Rules (enforced by internal/labscatalog, run in the test job):
+#   - A row is never deleted and its connector, class, issue, source and summary are never rewritten. A row is closed
+#     by the fix and the test that would have caught it: status: fixed, fixedIn (the merged pull request URL) and
+#     regressionTest (the Go test name). "Documented limitation" closes nothing (CLAUDE.md, October 2026 rules).
+#   - A new gap is added as an open row with an issue or a source. File the issue in the connector's repository first
+#     when you can; an audit item with no issue links the audit in source.
+#   - Labels are only a trigger: an open issue labelled data-integrity with no row here fails the nightly (not wired yet).
+#
+# Seed: the 13 Snowflake and 8 ClickHouse LOSS-class rows of the audit in #3541 (none had a tracking issue on
+# 2026-12-08, so each links the audit), the nats-jetstream resume question, and the open MySQL CDC integrity issues.
+# ConduitIO connectors are listed for the same mechanism; a row binds whichever listing names that repository.
+#
+# Not seeded: the Redis audit rows (the redis connector moved to ConduitIO on 2026-12-08 and its certification owns them).
+- connector: conduitio-labs/conduit-connector-snowflake
+  id: snowflake-sd-1
+  class: LOSS
+  summary: "Destination builds the schema from the first record only; a field missing from record 1 is dropped from later rows with no error."
+  source: "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row SD-1"
+  status: open
+
+- connector: conduitio-labs/conduit-connector-snowflake
+  id: snowflake-sd-2
+  class: LOSS
+  summary: "Destination writes nested values with Go formatting: {\"a\":1} is stored as map[a:1], bytes as [104 105]."
+  source: "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row SD-2"
+  status: open
+
+- connector: conduitio-labs/conduit-connector-snowflake
+  id: snowflake-sd-3
+  class: LOSS
+  summary: "Destination maps Avro decimal to FLOAT and Avro bytes to VARCHAR, losing precision and meaning."
+  source: "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row SD-3"
+  status: open
+
+- connector: conduitio-labs/conduit-connector-snowflake
+  id: snowflake-sd-4
+  class: LOSS
+  summary: "Destination stages CSV with no EMPTY_FIELD_AS_NULL setting, so an empty string probably becomes NULL."
+  source: "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row SD-4"
+  status: open
+  note: "Suspected from the code; the vendor behavior behind it is unverified. Stays open until a test against a live system shows it is not a loss."
+
+- connector: conduitio-labs/conduit-connector-snowflake
+  id: snowflake-sd-5
+  class: LOSS
+  summary: "Destination stages timestamps as epoch microsecond integers that Snowflake may read at the wrong unit, and scales readAt wrongly."
+  source: "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row SD-5"
+  status: open
+  note: "Suspected from the code; the vendor behavior behind it is unverified. Stays open until a test against a live system shows it is not a loss."
+
+- connector: conduitio-labs/conduit-connector-snowflake
+  id: snowflake-sd-6
+  class: LOSS
+  summary: "Destination collapses a batch into one row when a record key lacks the key field, and merges composite keys that differ only in a second column."
+  source: "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row SD-6"
+  status: open
+
+- connector: conduitio-labs/conduit-connector-snowflake
+  id: snowflake-sd-7
+  class: LOSS
+  summary: "Destination decodes raw payloads into the wrong variable and writes a row of NULLs when Avro metadata supplies the columns."
+  source: "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row SD-7"
+  status: open
+
+- connector: conduitio-labs/conduit-connector-snowflake
+  id: snowflake-sd-9
+  class: LOSS
+  summary: "Destination reads SHOW COLUMNS and RESULT_SCAN(LAST_QUERY_ID()) on different pooled connections and can compare another statement's schema."
+  source: "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row SD-9"
+  status: open
+
+- connector: conduitio-labs/conduit-connector-snowflake
+  id: snowflake-sd-10
+  class: LOSS
+  summary: "Destination runs CREATE OR REPLACE STAGE at Open, so two pipelines sharing a stage name replace each other's staged file before MERGE."
+  source: "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row SD-10"
+  status: open
+  note: "Suspected from the code; the vendor behavior behind it is unverified. Stays open until a test against a live system shows it is not a loss."
+
+- connector: conduitio-labs/conduit-connector-snowflake
+  id: snowflake-ss-1
+  class: LOSS
+  summary: "Source CDC position is an OFFSET into a tracking table ordered by a timestamp that ties, so a resume can skip or repeat rows."
+  source: "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row SS-1"
+  status: open
+  note: "Suspected from the code; the vendor behavior behind it is unverified. Stays open until a test against a live system shows it is not a loss."
+
+- connector: conduitio-labs/conduit-connector-snowflake
+  id: snowflake-ss-2
+  class: LOSS
+  summary: "Source snapshot ordering column need not be unique, so rows tying with the last row of a batch are skipped."
+  source: "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row SS-2"
+  status: open
+
+- connector: conduitio-labs/conduit-connector-snowflake
+  id: snowflake-ss-4
+  class: LOSS
+  summary: "Source tracking table is never trimmed and Ack is a no-op; truncating it makes every stored position point at other or missing rows."
+  source: "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row SS-4"
+  status: open
+
+- connector: conduitio-labs/conduit-connector-snowflake
+  id: snowflake-ss-7
+  class: LOSS
+  summary: "Source scans values into interface{} and marshals JSON, so NUMBER with scale, BINARY and VARIANT may arrive changed."
+  source: "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row SS-7"
+  status: open
+  note: "Suspected from the code; the vendor behavior behind it is unverified. Stays open until a test against a live system shows it is not a loss."
+
+- connector: ConduitIO/conduit-connector-clickhouse
+  id: clickhouse-cd-1
+  class: LOSS
+  summary: "Destination warns and acks an update or delete on an engine without mutations, so the change is dropped (invariant 3)."
+  source: "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row CD-1"
+  status: open
+
+- connector: ConduitIO/conduit-connector-clickhouse
+  id: clickhouse-cd-2
+  class: LOSS
+  summary: "Destination acks an update or delete while the ClickHouse mutation is still queued; no mutations_sync is set (invariant 1)."
+  source: "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row CD-2"
+  status: open
+
+- connector: ConduitIO/conduit-connector-clickhouse
+  id: clickhouse-cd-4
+  class: CORRUPTION
+  summary: "Destination passes numbers through float64, rounding Int64 and UInt64 above 2^53 and every Decimal."
+  source: "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row CD-4"
+  status: open
+
+- connector: ConduitIO/conduit-connector-clickhouse
+  id: clickhouse-cd-5
+  class: LOSS
+  summary: "Destination drops sub-second precision from DateTime64 and stores a zoned string with its offset ignored."
+  source: "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row CD-5"
+  status: open
+
+- connector: ConduitIO/conduit-connector-clickhouse
+  id: clickhouse-cd-6
+  class: LOSS
+  summary: "Destination writes a record with clickhouse.table metadata to another table but converts it with the configured table's column types."
+  source: "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row CD-6"
+  status: open
+
+- connector: ConduitIO/conduit-connector-clickhouse
+  id: clickhouse-cd-8
+  class: LOSS
+  summary: "Destination wraps array values in clickhouse.ArraySet; whether an Array(T) insert receives the intended value is unverified."
+  source: "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row CD-8"
+  status: open
+  note: "Suspected from the code; the vendor behavior behind it is unverified. Stays open until a test against a live system shows it is not a loss."
+
+- connector: ConduitIO/conduit-connector-clickhouse
+  id: clickhouse-cs-1
+  class: LOSS
+  summary: "Source ordering column with ties skips rows that tie with the last row of a batch and rows inserted later with an older value."
+  source: "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row CS-1"
+  status: open
+
+- connector: ConduitIO/conduit-connector-clickhouse
+  id: clickhouse-cs-2
+  class: LOSS
+  summary: "Source position is a JSON any, so UInt64 above 2^53 loses precision on resume and DateTime64 comes back as a string."
+  source: "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row CS-2"
+  status: open
+  note: "Suspected from the code; the vendor behavior behind it is unverified. Stays open until a test against a live system shows it is not a loss."
+
+- connector: ConduitIO/conduit-connector-nats-jetstream
+  id: nats-jetstream-resume
+  class: LOSS
+  summary: "Resume acceptance tests are flaky; whether that hides a lost or repeated position after a restart is not established."
+  source: "docs/design-documents/20261203-v023-catalog-plan.md and docs/design-documents/20261203-labs-acceptance-matrix.md (problem section)"
+  status: open
+  note: "Suspected, not shown. Closes only with a resume test that passes repeatedly and proves no record is skipped."
+
+- connector: ConduitIO/conduit-connector-mysql
+  id: mysql-240
+  class: LOSS
+  summary: "CDC resume against another server's binlog drops events silently; positions carry no server identity."
+  source: "ConduitIO/conduit-connector-mysql issue #240"
+  issue: https://github.com/ConduitIO/conduit-connector-mysql/issues/240
+  status: open
+
+- connector: ConduitIO/conduit-connector-mysql
+  id: mysql-266
+  class: LOSS
+  summary: "CDC does not detect a restore of the same server UUID, so a resume can skip events."
+  source: "ConduitIO/conduit-connector-mysql issue #266"
+  issue: https://github.com/ConduitIO/conduit-connector-mysql/issues/266
+  status: open
+
+- connector: ConduitIO/conduit-connector-mysql
+  id: mysql-269
+  class: LOSS
+  summary: "CDC has no native identity or restore check for MariaDB (GTID domain, server identity)."
+  source: "ConduitIO/conduit-connector-mysql issue #269"
+  issue: https://github.com/ConduitIO/conduit-connector-mysql/issues/269
+  status: open
+
+- connector: ConduitIO/conduit-connector-mysql
+  id: mysql-210
+  class: LOSS
+  summary: "Snapshot of a table with an ENUM primary key can deliver no rows and reports no error."
+  source: "ConduitIO/conduit-connector-mysql issue #210"
+  issue: https://github.com/ConduitIO/conduit-connector-mysql/issues/210
+  status: open
+
+- connector: ConduitIO/conduit-connector-mysql
+  id: mysql-230
+  class: CORRUPTION
+  summary: "CDC decodes DATETIME and TIMESTAMP as strings for rows in compressed transactions."
+  source: "ConduitIO/conduit-connector-mysql issue #230"
+  issue: https://github.com/ConduitIO/conduit-connector-mysql/issues/230
+  status: open
+
+- connector: ConduitIO/conduit-connector-mysql
+  id: mysql-267
+  class: CORRUPTION
+  summary: "JSON column text differs between the snapshot and CDC; numbers become strings."
+  source: "ConduitIO/conduit-connector-mysql issue #267"
+  issue: https://github.com/ConduitIO/conduit-connector-mysql/issues/267
+  status: open
+
+- connector: ConduitIO/conduit-connector-mysql
+  id: mysql-218
+  class: LOSS
+  summary: "Table coverage does not record which database it belongs to, so after the DSN is repointed the snapshot of a table is silently skipped (invariant 3)."
+  source: "ConduitIO/conduit-connector-mysql issue #218"
+  issue: https://github.com/ConduitIO/conduit-connector-mysql/issues/218
+  status: open
