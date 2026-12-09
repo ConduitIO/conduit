@@ -12,14 +12,15 @@ only). Per-PR tiers are in _Risk tier per PR_.
 
 Five decisions:
 
-1. **One vector-family core, in its own Go module** (`github.com/conduitio/conduit-vectorcore`, new repository
-   `ConduitIO/conduit-vectorcore`), used by every vector destination. It owns what is the same for every store and is
-   where data is lost or mangled when it is done twice: vector decoding and validation (dimension, NaN, infinity,
-   missing), key and id derivation, one-operation-per-key folding of a batch, the ack rule, retry and backoff
-   classification, rate limiting, payload mapping, and the stale-chunk sweep. A store contributes a four-method
-   `Store` interface and its own error classification. The core earns its existence with **four real consumers on
-   the roadmap** (pgvector exists today; Qdrant, Turbopuffer and Pinecone are planned), and the first PR proves the
-   shape against two (a fake store and the existing pgvector semantics) before anything else depends on it.
+1. **One vector-family core, built first as `internal/vectorcore` in the Qdrant repository, extracted to its own module
+   (`github.com/conduitio/conduit-vectorcore`) when the second real consumer starts.** It owns what is the same for
+   every store and is where data is lost or mangled when it is done twice: vector decoding and validation (dimension,
+   NaN, infinity, missing), key and id derivation, one-operation-per-key folding of a batch, the ack rule, retry and
+   backoff classification, rate limiting, payload mapping, and the stale-chunk sweep. A store contributes a
+   four-method `Store` interface and its own error classification. Only a fake store and the pgvector destination
+   exist today, and CLAUDE.md says an interface earns its existence with two real implementations, so the module
+   is not published (and no API is promised) until Qdrant has proven the shape and a second real store is about to
+   import it (extraction PR E1, before pgvector adoption or Turbopuffer).
 2. **Qdrant first** (v0.24, container-tested, `qdrant/qdrant:v1.20.3`, official Go client over gRPC), as the first
    implementation of the core. Every Qdrant behaviour this design depends on was run against that image on
    2026-12-08 and is cited as such.
@@ -37,19 +38,22 @@ Five decisions:
 
 Six findings from reading the code and running the stores shape the design:
 
-1. **The existing pgvector destination does not write the chunk text.** `queueUpsert` writes the key, the vector, the
+1. **The existing pgvector destination does not write the chunk text**
+   (addresses `ConduitIO/conduit-connector-pgvector#40`). `queueUpsert` writes the key, the vector, the
    record metadata as JSONB and `source_key`, and nothing else (`conduit-connector-pgvector@334d594`,
    `destination.go:291-380`; `buildMetadata` writes only `rec.Metadata`, `destination.go:537`). Its own comment says
    "configurable field selection and typed mapping is a later slice". A RAG consumer that retrieves a chunk gets a
    vector and offsets, and must join back to the source table. Payload field selection is therefore in the core, for
    every store.
-2. **An update that shrinks a document leaves stale chunks.** `ai.chunk` re-emits a delete only for a tombstone and
+2. **An update that shrinks a document leaves stale chunks**
+   (addresses `ConduitIO/conduit-processor-ai#8`). `ai.chunk` re-emits a delete only for a tombstone and
    emits `ai.chunk.index`, `ai.chunk.offset`, `ai.chunk.length` and `ai.chunk.source_key` per chunk, but **no chunk
    count** (`conduit-processor-ai@6224a5e`, `chunk/doc.go:92-104`, and a grep of every `ai.*` metadata key in the
    repository). pgvector's `source_key` fan-out runs on delete only. A document edited from 10 chunks to 7 leaves
    chunks 7 to 9 in the index, retrievable and wrong. This is a silent staleness gap in the shipped RAG path, so by the
    October rules it is fixed, not documented: the chunker emits the count and the core sweeps (see _Stale-chunk sweep_).
-3. **Today a bad record fails the whole batch.** pgvector `Write` returns `n = 0` with an error for the first invalid
+3. **Today a bad record fails the whole batch**
+   (addresses `ConduitIO/conduit-connector-pgvector#41`). pgvector `Write` returns `n = 0` with an error for the first invalid
    record anywhere in the batch (`destination.go:233-250`, the dimension guard at `:318-326`). Under the SDK contract the
    tail of a short write is nacked with the same error (`conduit-connector-sdk@9e2ad54`, `destination.go:536-546`:
    `ackFn(batch[:n], nil)`, then `ackFn(batch[n:], err)`), so under a DLQ policy valid records are dead-lettered beside
@@ -165,15 +169,23 @@ Checked 2026-12-08 against `ConduitIO` and `conduitio-labs` (memory rule: invent
 
 ### 1. The core: where it lives and why
 
-Repository `ConduitIO/conduit-vectorcore`, Go module `github.com/conduitio/conduit-vectorcore`, Apache-2.0,
-semver, tagged releases, consumed by each connector repository. Not an internal package of one connector (the HTTP
-family core stayed inside its connector until a second consumer existed, `20261203-http-webhooks-family-core.md`;
-here the second consumer is the first PR after the core) and not a multi-connector repository (every connector is
-its own repository and registry entry, `20260724-ai-pipeline-components.md`, section on repos).
+**Decision: internal first, extract at the second real consumer.** V1 lands as `internal/vectorcore` in
+`ConduitIO/conduit-connector-qdrant`, with the `storetest` suite and `fakestore` beside it, and no API promise. PR E1
+moves it, unchanged, to `ConduitIO/conduit-vectorcore` (Go module `github.com/conduitio/conduit-vectorcore`,
+Apache-2.0, semver, tagged) when pgvector adoption (G1) or Turbopuffer (T1) is about to start, whichever is first. This
+follows the HTTP family core, which stayed inside its connector until a second consumer existed
+(`20261203-http-webhooks-family-core.md`). Why not a module now: today there is one real store implementation to
+design against (Qdrant, not yet written) plus the pgvector code that is read, not shared. A published module would
+freeze an interface (and its error codes) that one consumer has not tested, and would have to ship semver-breaking
+changes while Qdrant finds the mistakes. Why not a multi-connector repository: every connector is its own repository
+and registry entry (`20260724-ai-pipeline-components.md`, section on repos).
+
+The cost is one extraction PR and one rule while the core is internal: nothing outside the Qdrant repository imports it,
+and `storetest` is written against the `Store` interface only, so E1 is a move and an import-path change.
 
 What the core contains, and what it does not:
 
-```
+```text
 conduit-vectorcore/
   config.go      embeddable Config (vector.*, key.*, payload.*, batch.*, retry.*, rate.*, sweep.*)
   decode.go      record -> Point: vector extraction, dimension, finiteness, id and key derivation
@@ -194,9 +206,11 @@ type Store interface {
     // asked to (config), and it returns a coded error for a missing, replaced or
     // mismatched target.
     Open(ctx context.Context) (Target, error)
-    // Upsert writes points; every point has a distinct Key. It returns only after the
-    // store has durably accepted all of them, or an error with no point applied
-    // that the caller may rely on.
+    // Upsert writes points; every point has a distinct Key. nil means the store has
+    // durably confirmed all of them. On error, any subset may have been applied
+    // (Turbopuffer applies a request atomically, a Qdrant request and a Pinecone batch are
+    // not documented to, pgvector uses a transaction), so the caller treats every
+    // point as possibly applied and relies on idempotent replay, never on "none applied".
     Upsert(ctx context.Context, pts []Point) error
     // Delete removes points by key. A key that does not exist is not an error.
     Delete(ctx context.Context, keys []Key) error
@@ -235,7 +249,8 @@ real store in its own CI.
 | `batch.size`, `batch.delay` | store-specific | Passed to the SDK's batch middleware. The core additionally splits at the store's limits (`MaxBatchPoints`, `MaxBatchBytes`) |
 | `retry.max`, `retry.min`, `retry.max_backoff` | 5, 200 ms, 30 s | Bounded; see _Retry_ |
 | `rate.rps` | 0 (off) | Client-side limiter for stores with documented per-namespace limits |
-| `sweep.enabled` | `true` when `chunk.count` is present on the record | See _Stale-chunk sweep_ |
+| `sweep.allowStale` | `false` | Loud opt-in: run without `ai.chunk.count` and accept that a shrinking update leaves stale chunks (see _Stale-chunk sweep_). Logs at `warn` on every Open. Not for new pipelines |
+| `writer.id` | empty | Written on every point as the payload field `conduit_writer`. Empty means single writer. Required when `collection.shared` / `namespace.shared` is set; the sweep and the fan-out delete then filter on `source_key` **and** `conduit_writer`, so two pipelines sharing a collection cannot delete each other's chunks |
 
 ### 3. Decode and validate (invariant 6)
 
@@ -312,21 +327,39 @@ has. A crash between the upsert and the sweep replays the batch and the sweep ru
 
 When chunks of one source key are split across two `Write` calls (a batch boundary), the sweep runs only after the call
 that carries the chunk with `index = C-1`, because only then are all of the document's current chunks confirmed.
-If `ai.chunk.count` is **absent** (a chunker that does not emit it, an older `ai.chunk`), the sweep does not run and the
-connector logs `vector.sweep_unavailable` once per start. That is the one place the design accepts a gap, and it is
-**not** accepted silently: the shrinking-update gap exists today and this design removes it only for pipelines that
-run the extended chunker. Because "document and defer" is not allowed for a gap that leaves wrong data retrievable, the
-fail-closed form is `sweep.required: true` (default **true** for new connectors): without `ai.chunk.count` the first
-record fails with `ai.vector_missing_chunk_count`. Existing pgvector pipelines keep today's behaviour until they set
-`sweep.required: true`, and `conduit pipelines lint` reports `vector.sweep_unavailable` for them. That interim, and
-whether pgvector's default should flip, is D4.
+If `ai.chunk.count` is **absent**, the connector fails closed: the first record with a chunk index but no count is
+refused with `ai.vector_missing_chunk_count`, the pipeline stops, and nothing is written for it. The same applies to
+**pgvector after adoption**: there is no "warn and continue" default, because an off-by-default fix is not a
+resolution under the October rules. The only way past it is the loudly named `sweep.allowStale: true`, which logs at
+`warn` on every Open and is rejected by `conduit pipelines lint` for new configurations. **Ordering that makes the
+stop survivable:** the pgvector adoption release is cut only after an `ai.chunk` release that emits the count is in
+the registry, and its release notes lead with "upgrade `ai.chunk` first" (D4).
+
+**Legacy rows in pgvector (fail closed at Open).** Rows written before adoption have `chunk_index IS NULL`. The sweep
+cannot classify them, so by default they would remain stale after the first shrink. The chosen resolution is a coded
+refusal, not a silent skip: at Open, when the sweep is on, the connector runs `SELECT count(*) FROM <table> WHERE
+source_key IS NOT NULL AND chunk_index IS NULL` and, if it is non-zero, refuses with `pgvector.legacy_rows_unindexed`,
+naming the count and the backfill statement. The backfill is deterministic because chunk ids are
+`{source_key}:{index}` (`chunk/doc.go`): `UPDATE <table> SET chunk_index = split_part(id, ':', ...)::int ...` (the exact
+statement, which must handle a `source_key` that itself contains `:`, is written and tested in PR G1 using
+`substring(id from length(source_key) + 2)`). Rows whose id does not match that pattern are listed by the refusal and
+need the operator's decision (delete or hand-set). Exit: run the statement, restart. Opt-out: `sweep.allowStale`.
+Recommended over a connector-run backfill because a destination that rewrites rows it did not write is a surprise on
+the data path, and the statement is auditable and reversible by the operator. Tests: `TestOpen_LegacyRowsRefused`,
+`TestOpen_LegacyRowsAfterBackfillPasses`, `TestOpen_LegacyRowIDNotParseable_Listed`,
+`TestSweep_NeverDeletesNullIndexRows`.
 
 Per store the sweep is a delete by filter: Qdrant `points/delete` with a `filter` (docs; the filter syntax verified in
 the docs, the call itself in the Qdrant spike), Turbopuffer `delete_by_filter` (capped at 5M rows per call with a
-`rows_remaining` flag, so the core loops), pgvector `DELETE ... WHERE source_key = $1 AND chunk_index >= $2` (a new
+`rows_remaining` flag, so the core loops; it is **not atomic and not repeatable-read**: the filter is evaluated by a
+query per request, so each loop iteration sees the state at its own time, and rows not yet visible to queries are missed
+("once a namespace has more than 128MiB of outstanding writes, further writes are not visible until they are indexed",
+`/docs/guarantees`). The core therefore **verifies after the loop**: a strongly consistent query for `source_key = sk AND
+chunk_index >= count` must return zero rows, else the batch is nacked and replays; see T12), pgvector
+`DELETE ... WHERE source_key = $1 AND chunk_index >= $2` (a new
 `chunk_index` column; the migration is in _Upgrade and rollback_), Pinecone delete by metadata filter
 (**UNVERIFIED** for the index types in use; the Pinecone spike decides, and if it cannot be done the connector refuses
-`sweep.required` at Open instead of skipping).
+the sweep at Open instead of skipping it).
 
 ### 6. Retry, backoff and rate limits
 
@@ -407,9 +440,9 @@ A case that cannot be fixed yet stays as an expected failure, and the runner fai
 | Q1 | Collection missing at Open | `qdrant.collection_missing`; stops; created only with `collection.create` | `TestExternalState_CollectionMissingAtOpen` |
 | Q2 | Collection deleted mid-run | the next write gets `Not found: Collection ... doesn't exist` (run 2026-12-08); nack; **never recreated** | `TestExternalState_CollectionDeletedMidRun` |
 | Q3 | Collection deleted and recreated with a **different** size, mid-run | `expected dim: 8, got 4` (run); terminal; nack; stops with `ai.vector_dimension_mismatch` | `TestExternalState_CollectionRecreatedOtherSize` |
-| Q4 | Collection deleted and recreated with the **same** size, mid-run | not visible to a write. The pin is **re-read every `pin.recheck` (default 30 s) and before the first write after a reconnect**; a missing or different pin is `qdrant.collection_replaced`, stop. Acked points written before the replacement are gone with the old collection; the window is `pin.recheck` and is the residual (D7) | `TestExternalState_CollectionRecreatedSameSize_PinRecheck`, `..._ResidualWindow` (XFAIL for writes inside the window) |
+| Q4 | Collection deleted and recreated with the **same** size, mid-run | not visible to a write. The pin is **re-read every `pin.recheck` (default 30 s) and before the first write after a reconnect**; a missing or different pin is `qdrant.collection_replaced`, stop. **Interim (fail closed):** the pin is also verified **after every confirmed batch and before `Write` returns** (`pin.verify: every_write`, default; one metadata read), so a batch is acked only if the incarnation that took it was still the pinned one a moment later. A recreation after the check is caught at the next batch, and the connector stops with `qdrant.collection_replaced` and the time of the last good verification, so the operator replays from the source for the interval since then. Points acked before the recreation are gone with the old collection; that is loud, not silent | `TestExternalState_CollectionRecreatedSameSize_PinRecheck`, `..._PostWriteVerification` |
 | Q5 | Same, across a restart | `expectedPin` is **required** (`qdrant.config.collection_unpinned` unless the loud opt-in `collection.allowUnpinned`); a recreated collection has no pin metadata: `collection_replaced` at Open | `TestExternalState_CollectionRecreatedAfterRestart`, `TestConfig_UnpinnedCollectionRefused` |
-| Q6 | Collection restored from a snapshot | the pin metadata travels with the snapshot, so a restore to the same pin is not detected: stale data until replay, no loss of unacked records. Detected only if the restore changed the pin. Residual, D7 | `TestExternalState_SnapshotRestore_PinPreserved` (XFAIL) |
+| Q6 | Collection restored from a snapshot | the pin metadata travels with the snapshot, so a restore is not visible in the pin. **Interim (fail closed):** Open refuses with `qdrant.config.restore_undetectable` unless `collection.allowUndetectedRestore: true`, a loudly named opt-in that logs at `warn` on every Open, states "points acked after the snapshot are lost without a trace" and cites the decision (D12). The residual itself needs DeVaris's written acceptance (D12) before the connector ships | `TestConfig_RestoreUndetectableRefused`, `TestConfig_AllowUndetectedRestore_Logs`, `TestExternalState_SnapshotRestore_PinPreserved` (XFAIL, documents the loss behind the opt-in) |
 | Q7 | Payload schema or vector config changed (named vectors added) | `qdrant.vector_name_required` at the next Open; mid-run the write is refused by the server and nacked | `TestExternalState_NamedVectorsAdded` |
 | Q8 | Response lost after the server applied the write | the retry applies it again; contents identical; no duplicate point (same id) | `TestExternalState_UpsertAppliedResponseLost` |
 | Q9 | Half-open connection, server hung | per-call deadline; `vector.write_state_unknown`; nack; replay converges | `TestExternalState_HalfOpenConnection` |
@@ -469,7 +502,7 @@ All cases need the real service (D3). Each test creates a random namespace and d
 | --- | --- | --- | --- |
 | T1 | Namespace deleted between runs | `create_namespace: false` gives 404; `turbopuffer.namespace_missing`; stops; recreated only with `namespace.create` | `TestExternalState_NamespaceDeletedBetweenRuns` |
 | T2 | Namespace deleted mid-run | the next write is 404; nack; **never implicitly recreated** (this is the case the `create_namespace: false` setting exists for) | `TestExternalState_NamespaceDeletedMidRun` |
-| T3 | Namespace deleted and recreated by another actor, with the same dimension | not detectable from a write. Namespace metadata may expose an identity (the metadata page was not readable in the fetch, **UNVERIFIED**). If it does, it is the pin; if not, `namespace.allowUnpinned` is the loud opt-in and the residual is D7 | `TestExternalState_NamespaceRecreatedByOther` (XFAIL until the metadata spike) |
+| T3 | Namespace deleted and recreated by another actor, with the same dimension | not detectable from a write. Namespace metadata may expose an identity (the metadata page was not readable in the fetch, **UNVERIFIED**). If it does, it is the pin and recreation is refused at Open and re-checked after every batch as for Q4. **Interim if it does not (fail closed):** Open refuses with `turbopuffer.config.recreate_undetectable` unless `namespace.allowUndetectedRecreate: true`, a loud opt-in with a `warn` on every Open and the same acceptance gate (D12) | `TestConfig_RecreateUndetectableRefused`, `TestExternalState_NamespaceRecreatedByOther` (needs D3; XFAIL behind the opt-in if the metadata exposes no identity) |
 | T4 | Namespace schema changed externally (vector column absent, other dimension) | write returns HTTP 400 (schema) or the dimension error; terminal; `ai.vector_dimension_mismatch`; stops | `TestExternalState_SchemaChangedExternally` |
 | T5 | Write applied, response lost | retried; same ids overwritten; document count exact | `TestExternalState_WriteAppliedResponseLost` |
 | T6 | Two requests with the same id in a batch | never sent by us (fold). The test sends one deliberately through a raw client and asserts `400`, to prove the premise stays true | `TestStore_DuplicateIDIs400` |
@@ -478,6 +511,7 @@ All cases need the real service (D3). Each test creates a random namespace and d
 | T9 | Region unreachable or wrong region | connection or `404`; coded error at Open | `TestExternalState_WrongRegion` |
 | T10 | Batch over the size limit (512 MB) | the core splits at `MaxBatchBytes` and never reaches it; asserted with a synthetic large batch against `fakestore` | `TestWriter_SplitsAtMaxBatchBytes` |
 | T11 | Branch or copy of the namespace by another actor | independent after creation (docs: "Branch isolation"); our writes go to ours only | `TestExternalState_BranchIsolated` |
+| T12 | `delete_by_filter` sweep against a namespace with unindexed writes (above 128 MiB outstanding) or a concurrent writer of the same source key | each loop iteration is its own query, not repeatable-read; the core loops until `rows_remaining` is false, then **verifies** with a strongly consistent query that no `source_key = sk AND chunk_index >= count` row remains, and nacks the batch if one does (replay re-sweeps). A concurrent writer of the same source key with a larger count is excluded by `writer.id` | `TestSweep_VerifyAfterDeleteByFilter`, `TestSweep_UnindexedWritesNotVisible` (needs D3) |
 
 ## LanceDB (beta, v0.26)
 
@@ -616,6 +650,7 @@ Testable on local filesystem and MinIO. A real AWS S3 and DynamoDB lane runs on 
 | L3 | Table dropped and recreated (any dimension), mid-run or across a restart | pin missing: `table_replaced` at the next Open; mid-run the lineage check at the next commit sees versions restart and refuses | `TestExternalState_TableRecreatedMidRun`, `..._AfterRestart` |
 | L4 | `restore` to an older version mid-run | `lineage_lost` before the next commit; stop | `TestExternalState_RestoredMidRun` |
 | L5 | `restore` across a restart | `lineage_lost` if our writer id is visible in a version that is not an ancestor of the head, `lineage_unverifiable` otherwise; exit `lineage.acceptRestoredTo: <version>` for exactly that version | `TestExternalState_RestoredAcrossRestart`, `TestConfig_AcceptRestoredTo_ExactVersionOnly` |
+| L5b | A restore that also removed the newer versions and every version carrying our writer id (undetectable by lineage) | **Interim (fail closed):** Open refuses with `lance.config.restore_undetectable` unless `lineage.allowUndetectedRestore: true`, a loud opt-in with a `warn` on every Open and the acceptance gate (D12). The version history must show at least one version we wrote for the check to be meaningful; a brand-new table is exempt (`table.create` run) | `TestConfig_RestoreUndetectableRefused`, `TestExternalState_RestoreRemovedOurVersions` (XFAIL behind the opt-in) |
 | L6 | Concurrent writer appends (another process) | `writers: sole`: `lance.destination.foreign_writer`, stop; `shared`: Lance conflict retry, the commit lands or nacks, never a wrong ack | `TestExternalState_ForeignAppend_Sole`, `..._Shared` |
 | L7 | Concurrent compaction/optimize while writing | conflict retry by Lance (`conflict_retries`, `commit_retries`); bounded by the call timeout; the batch lands or nacks; no duplicate key afterwards | `TestExternalState_ConcurrentOptimize` |
 | L8 | S3-compatible store ignores `If-None-Match` | probe fails: `lance.config.store_unsafe_commit`; with the opt-in, a two-writer test **demonstrates the loss** and is kept as an expected failure documenting why the opt-in is loud | `TestExternalState_ConditionalPutIgnored_Refused`, `..._Opted_DemonstratesLoss` (XFAIL) |
@@ -654,10 +689,9 @@ codes already shipped are kept; new ones are additive. It must not weaken anythi
    dependency graph for stores with unrelated clients (pgx, gRPC, an HTTP client, a native Lance library), and the
    native Lance library would be loaded, or at least shipped, for every user. It breaks the repository-per-system and
    registry-entry-per-system convention.
-3. **The core as an internal package inside the Qdrant repository, extracted later.** This is the HTTP family core's
-   approach. Lost here, narrowly: three more consumers are on the roadmap and the extraction would be the second PR
-   anyway. It is the fallback if D1 is "not yet": V1 then lives in the Qdrant repository under `internal/vectorcore`
-   with no API promise, and moves when Turbopuffer starts.
+3. **The core as its own module from the first PR.** Lost for now: only one real store implementation is being built, and
+   a published module would freeze an interface and its error codes before Qdrant has tested them. Kept as the next
+   step (E1), triggered by the second real consumer.
 4. **A processor that does validation and fold, with destinations kept thin.** Lost: a processor cannot know the store's
    dimension or key kind, runs before batching so it cannot fold across the batch the destination builds, and ack
    correctness belongs at the destination. A `vector.validate` processor could still be useful as an early check; it is
@@ -689,7 +723,8 @@ codes already shipped are kept; new ones are additive. It must not weaken anythi
 | C14 | Update that shrinks a document | sweep removes the stale chunks after the new ones are confirmed; crash between the two converges | `TestSweep_ShrinkingDocument`, `TestSweep_CrashBetweenUpsertAndSweep` |
 | C15 | Document grows | no sweep needed; new chunks inserted | `TestSweep_GrowingDocument` |
 | C16 | Chunks of one document straddle two `Write` calls | sweep only after the call carrying `index = count-1`; a crash between replays both | `TestSweep_SplitAcrossBatches` |
-| C17 | `ai.chunk.count` absent | `sweep.required: true` fails closed with a code; `false` logs `sweep_unavailable` | `TestSweep_CountAbsent_Required`, `..._NotRequired` |
+| C17 | `ai.chunk.count` absent | `ai.vector_missing_chunk_count`, pipeline stops; passes only with `sweep.allowStale` and a `warn` on every Open | `TestSweep_CountAbsent_FailsClosed`, `TestSweep_CountAbsent_AllowStale` |
+| C23 | pgvector rows with `chunk_index IS NULL` at Open | `pgvector.legacy_rows_unindexed` with the count and the backfill statement; never swept | `TestOpen_LegacyRowsRefused`, `TestSweep_NeverDeletesNullIndexRows` |
 | C18 | Tombstone for a source key with many chunks | `DeleteBySource(sk, 0)`; every chunk gone | `TestDelete_FanOutBySource` |
 | C19 | A source key that is a prefix of another | exact match only | `TestSweep_ExactMatchOnly` |
 | C20 | Payload field configured but absent | `vector.payload_field_missing`; never an omitted field | `TestDecode_PayloadFieldMissing` |
@@ -706,11 +741,12 @@ codes already shipped are kept; new ones are additive. It must not weaken anythi
 - **pgvector.** The PR adds a nullable `chunk_index int` column with the migration `ALTER TABLE ... ADD COLUMN IF NOT
   EXISTS chunk_index int`, run by the connector at Open **only** when `schema.migrate: true` (a loud, first-run opt-in;
   otherwise Open refuses with `pgvector.schema_outdated` naming the statement). Existing rows have `NULL`
-  `chunk_index`; the sweep treats `NULL` as "unknown, not removed" and logs the count, so an upgrade never deletes data
-  it cannot classify. Rollback: the old connector ignores the extra column. `payload.fields` adds an optional column; the
-  default is none, so nothing changes without opting in.
+  `chunk_index`: Open then **refuses** with `pgvector.legacy_rows_unindexed` until the operator runs the documented
+  backfill (see _Stale-chunk sweep_), or sets `sweep.allowStale`. The sweep never deletes a `NULL` row. Rollback: the
+  old connector ignores the extra column. `payload.fields` adds an optional column; the default is none, so nothing
+  changes without opting in.
 - **`ai.chunk.count`.** Additive metadata. An older `ai.chunk` simply lacks it (C17). Rollback of the chunker removes it
-  and `sweep.required: true` then fails closed, by design.
+  and the sweep then fails closed (`ai.vector_missing_chunk_count`), by design.
 - **Qdrant.** The UUIDv5 namespace and `conduit_key` payload field are frozen at first release and recorded in the
   connector's package doc. A different derivation would orphan every stored point, so it needs a versioned migration and
   an upgrade test.
@@ -754,7 +790,7 @@ and the store's pin step:
 | `postgres-lancedb-rag` | glibc host (not the official image) | compose with MinIO on a glibc image; the README states the platform gate |
 | `postgres-pinecone-rag` | API key, index | scheduled, secrets-gated, as Turbopuffer |
 
-The existing `postgres-pgvector-rag` template gains the `payload.fields` text example and `sweep.required` when the pgvector
+The existing `postgres-pgvector-rag` template gains the `payload.fields` text example and the backfill step when the pgvector
 adoption PR merges. `rag-template-e2e` is path-filtered and so cannot become a required context without the
 always-report restructure (CLAUDE.md, Process maturity); each new template follows that caveat and is not made required
 here.
@@ -764,7 +800,8 @@ here.
 | PR | Scope | Tier | Why |
 | --- | --- | --- | --- |
 | V0 | This document | Tier 2 | Docs |
-| V1 | `conduit-vectorcore`: decode, fold, writer, retry, `storetest`, `fakestore`, guards | **Tier 1** | Ack logic and validation (invariants 1, 3, 6) |
+| V1 | `internal/vectorcore` in `conduit-connector-qdrant`: decode, fold, writer, retry, `storetest`, `fakestore`, guards | **Tier 1** | Ack logic and validation (invariants 1, 3, 6) |
+| E1 | Move `internal/vectorcore` to `ConduitIO/conduit-vectorcore` unchanged, tag `v0.1.0`, Qdrant imports it | Tier 2 | A move and an import-path change, tests unchanged |
 | V1b | `ai.chunk` emits `ai.chunk.count` (`conduit-processor-ai`) | Tier 2 | Additive metadata; the data-path change is in V1 |
 | Q1 | Qdrant scaffold, config, Open checks, pin, compose, `collection.create` | Tier 2 | No record flow |
 | Q2 | Qdrant write path on the core, sweep, kill test, external-state suite | **Tier 1** | Record flow, ack |
@@ -790,7 +827,7 @@ PR merges, the same condition as the Iceberg and object-storage designs.
 | v0.24: "Not before this release: Qdrant destination" | v0.24: **Qdrant destination** on the vector core (Q1 to Q3), with `postgres-qdrant-rag` | The roadmap already names it; the core is built with it |
 | v0.28: "certify Pinecone from labs; build a Turbopuffer destination" | **Turbopuffer to v0.25**, built on the core (needs D3 for verification). **Pinecone to v0.26 as a rebuild** (not "certify from labs"; it cannot pass the bar) | The core exists after Qdrant, so each added store is small; waiting for v0.28 for a store whose API fits the core is the wrong order. The labs connector fails every check certification applies |
 | (none) | **v0.26: LanceDB destination (beta)**, Go on `lancedb-go`, glibc only; GA decision between that and Rust at v0.28 | New; a hard platform gate and a Rust follow-up |
-| (none) | **v0.25: pgvector adopts the core** (G1) and `ai.chunk.count` (V1b) | Closes findings 1 to 3 on the shipped RAG path |
+| (none) | **v0.25: core extracted (E1), then pgvector adopts it** (G1) and `ai.chunk.count` (V1b) | Closes findings 1 to 3 on the shipped RAG path |
 | "Keep your RAG index fresh" template line | one template per store, each landing with its connector | CLAUDE.md |
 
 v0.24 is "Production at scale" and already carries protocol v2 removal, the arch-v2 default flip, replay and backfill,
@@ -802,13 +839,14 @@ here (D2).
 
 | # | Decision | Recommendation |
 | --- | --- | --- |
-| D1 | **Create `ConduitIO/conduit-vectorcore` now** (a separate module from V1), or start as `internal/vectorcore` in the Qdrant repository and extract when Turbopuffer starts (alternative 3). | Separate module now. Four consumers are on the roadmap, pgvector exists, and the extraction would be the second PR. If you want the smaller step, alternative 3 costs one extra PR later and no design change. |
+| D1 | **Core location**: internal package in the Qdrant repository with extraction at the second real consumer (chosen), or a separate module now. | Internal first. Only the fake store and the unwired pgvector code exist to design against, and a published module freezes an untested interface. Extraction is PR E1 (a move), done before G1 or T1 starts. If you want the module now, E1 folds into V1 and nothing else changes. |
 | D2 | **v0.24 scope.** Hold Qdrant and the core in v0.24, or move both to v0.25 with pgvector adoption and Turbopuffer. | Hold Qdrant and the core in v0.24 if the arch-v2 flip and protocol work are not slipping; the core's first PR (V1, Tier 1) needs your sign-off week budgeted. Otherwise v0.25 for all of it, and say so in the roadmap now. |
 | D3 | **Cloud accounts and budget caps for CI**: a Turbopuffer organisation and API key with a monthly cap, a Pinecone project and key with a cap, and an AWS account (S3, DynamoDB) with a cap for the LanceDB lane. None is provisioned. Secrets are repository secrets, scheduled runs on `main` are the evidence, fork PRs cannot use them. | Approve one cap per vendor (Turbopuffer and Pinecone are small; Lance needs S3 and a DynamoDB table). Without D3: Turbopuffer and Pinecone ship **experimental, unverified, not certifiable**, and the registry entry says so. |
-| D4 | **Sweep default.** `sweep.required: true` for new connectors fails closed without `ai.chunk.count`. For **pgvector**, flip the default to `true` at adoption (existing pipelines then fail at the first record until they upgrade `ai.chunk`), or keep `false` with a lint warning for one release. | Keep `false` for one release with the lint warning and the `vector.sweep_unavailable` log, then flip, on the announce, warn, remove schedule. The gap is stale chunks retrievable, not loss, and a hard flip stops every existing RAG pipeline on upgrade. If you read the October rule as forbidding even that interim, flip now and accept the stop. |
+| D4 | **Sweep default for pgvector.** Fail closed at adoption (`ai.vector_missing_chunk_count`; legacy `NULL` rows refused at Open with a backfill statement), or any softer default. | Fail closed, as designed: no warn-only default (October rules). Make it survivable by order of release: `ai.chunk` with the count ships and is in the registry first; the pgvector adoption release notes lead with the upgrade order and the backfill statement; `sweep.allowStale` is the loud exit for users who accept stale chunks. You may still decide to hold the adoption release until you are comfortable with the stop. |
 | D5 | **LanceDB: Go beta on `lancedb-go` with the glibc-only gate** (not the official Alpine image, no Intel macOS), or wait for the Rust SDK and build in Rust. | Go beta behind the gate; Rust is the GA path, decided at v0.28. If "not in the official image" is unacceptable for the beta, the answer is Rust and LanceDB moves to v0.27 or later. |
 | D6 | **Tail after a bad record.** If V1's engine test shows valid records after a bad one are dead-lettered under a DLQ policy, choose: an additive per-record result in the SDK destination adapter (a design doc and a Tier 1 SDK PR), or accept the DLQ behaviour for the first releases. | Do the engine test first (it is in V1). If the tail is dead-lettered, write the SDK design; do not merge it in this family's PRs. Nothing is lost either way. |
-| D7 | **Residuals that cannot be detected**: a same-size Qdrant collection recreation inside `pin.recheck`, a snapshot restore that preserves the pin, a Turbopuffer namespace recreated by another actor (unless the metadata exposes an identity), a LanceDB restore that also removes versions. Acked records in those windows are lost without a trace. | Accept for beta, block GA on a durable per-connector watermark design (a persisted last-write identity checked at Open). Each residual is an XFAIL test and is listed in the connector's README. Per the October rules this needs your written acceptance on the PR that ships each connector. |
+| D7 | **Residuals that cannot be detected** (a Qdrant or Lance restore that preserves the pin or removes our versions, a Turbopuffer namespace recreated with no identity exposed). | Each has a fail-closed interim in its catalogue row: Open refuses (`*.restore_undetectable`, `*.recreate_undetectable`) unless a loudly named opt-in is set, and detectable variants stop the pipeline loudly (post-write pin verification, lineage). For GA, a durable per-connector watermark design (a persisted last-write identity checked at Open) removes the residual; block GA on it. |
+| D12 | **Written acceptance of each residual, per connector.** Under the October rules only you can accept a deferral, in writing on the PR, and it still needs the fail-closed interim above. One acceptance per connector: Qdrant, Turbopuffer, LanceDB. | Accept for beta, one line on each connector's first Tier 1 PR (Q2, T2, L2); that PR is not merged without it. Without it the connector ships with the opt-in as the only way to start and `experimental` in the registry. |
 | D8 | **Version guards** (Qdrant `update_filter`, Turbopuffer `upsert_condition`): reject a write whose version is older than the stored one, which stops the transient regression on replay. | Not in V1. It needs a monotonic field in the record that no source guarantees, and the convergence argument already holds. Revisit with a concrete user and a design doc. |
 | D9 | **Native binary supply chain** for `lancedb-go` (an opaque `lancedb-c` payload delivered as a Go module, not reproducible from our repository): accept with `go.sum` pinning and a hash recorded in the connector's release notes, or require a build from source in our CI. | Accept for the beta with the hash recorded; require source builds for GA. Record the Lance version in the connector's package doc and check it against the list of versions with the duplicate-key fixes. |
 | D10 | **Pinecone: Go SDK generation** (`v7` Documents API versus `v6`/`v1` legacy vectors). | Decide in the Pinecone consistency spike, with the delete-by-filter question, before P1. The labs connector's legacy API is a reason to check, not a reason to keep it. |
@@ -822,7 +860,8 @@ Tier 1 and 0.13 to 0.50 for Tier 2.
 
 | PR | Tier | Build (d) | Review (d) | Total (d) |
 | --- | --- | --- | --- | --- |
-| V1 core, `storetest`, `fakestore`, guards, engine tail test | 1 | 5 | 0.25-1.00 | 5.25-6.00 |
+| V1 core in the Qdrant repository, `storetest`, `fakestore`, guards, engine tail test | 1 | 5 | 0.25-1.00 | 5.25-6.00 |
+| E1 extract to `conduit-vectorcore` | 2 | 1 | 0.13-0.50 | 1.13-1.50 |
 | V1b `ai.chunk.count` | 2 | 0.5 | 0.13-0.50 | 0.63-1.00 |
 | Q1 Qdrant scaffold, Open, pin | 2 | 2 | 0.13-0.50 | 2.13-2.50 |
 | Q2 Qdrant write path, sweep, kill, catalogue | 1 | 3.5 | 0.25-1.00 | 3.75-4.50 |
@@ -831,12 +870,12 @@ Tier 1 and 0.13 to 0.50 for Tier 2.
 | T1 Turbopuffer scaffold, recording server | 2 | 2 | 0.13-0.50 | 2.13-2.50 |
 | T2 Turbopuffer write path, sweep | 1 | 3 | 0.25-1.00 | 3.25-4.00 |
 | T3 acceptance on a real key, docs, template | 2 | 1.5 | 0.13-0.50 | 1.63-2.00 |
-| L1 LanceDB gate, probe, pin, lineage, harness | 2 | 4 | 0.13-0.50 | 4.13-4.50 |
+| L1 LanceDB gate, probe, pin, lineage, harness (the first spike is here: musl, API surface, table metadata, version operations) | 2 | 6 | 0.13-0.50 | 6.13-6.50 |
 | L2 LanceDB write path, duplicate check, kill | 1 | 4 | 0.25-1.00 | 4.25-5.00 |
 | L3 LanceDB catalogue, cloud lane, docs, template | 2 | 3 | 0.13-0.50 | 3.13-3.50 |
 | P1 Pinecone rebuild on the core | 1 | 3.5 | 0.25-1.00 | 3.75-4.50 |
 | P2 Pinecone acceptance, docs, template | 2 | 1.5 | 0.13-0.50 | 1.63-2.00 |
-| **Total** | | **39.5** | | **41.1-49.5** |
+| **Total** | | **42.5** | | **44.2-53.0** |
 
 Not in the number: waiting for DeVaris's Tier 1 sign-offs; account setup and caps (D3); the Rust LanceDB GA path (a
 separate design after the Rust SDK reaches `0.1.0`); the SDK per-record result (D6); a durable watermark design (D7);
@@ -866,7 +905,8 @@ table metadata and version-operation visibility, the embedded Lance version).
 - `docs/design-documents/20261203-http-webhooks-family-core.md` and `20261203-v023-catalog-plan.md`: what a family core
   is, and the CI-credential decision (item 3) that D3 extends
 - `docs/design-documents/20261203-rust-sdk-preview.md` and `20260722-rust-connector-sdk.md`: the Rust path for LanceDB GA
-- `docs/design-documents/20261129-funnel-flush-on-idle-and-the-ack-floor.md`: the engine's ack path the core's `n` rests on
+- `docs/design-documents/20261129-funnel-flush-on-idle-and-the-ack-floor.md`: the engine's ack path the core's `n`
+  rests on
 - `ConduitIO/conduit-connector-pgvector`, `ConduitIO/conduit-processor-ai`, `ConduitIO/conduit-connector-qdrant`,
   `conduitio-labs/conduit-connector-pinecone`, `lancedb/lancedb-go`, `turbopuffer/turbopuffer-go`, `qdrant/go-client`
 - External: `https://turbopuffer.com/docs/{write,guarantees,limits,schema,api-overview,testing,byoc}`,
