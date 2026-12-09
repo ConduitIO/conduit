@@ -15,29 +15,35 @@ out of scope for each candidate, and specifies the in-scope processors and trans
 Kafka Connect, and the order of work. Headline findings:
 
 - **Six of the SMTs need no new processor.** `TimestampRouter`, `ByLogicalTableRouter`, `HeaderToValue`, `DropHeaders`,
-  `InsertHeader` and `HeaderFrom` compose from `field.set`, `field.exclude` and `field.rename`; `SetSchemaMetadata` may
-  become one `avro.encode` parameter. The work is translators, the oracle, and one destination capability.
+  `InsertHeader` and `HeaderFrom` compose from `field.set`, `field.exclude`, `error` and `condition`, with the gaps
+  listed in item 6 (repeated and typed headers); `SetSchemaMetadata` may
+  become one `avro.encode` parameter. The work is translators, the oracle, and the destination fix.
 - **The blocker for the outbox `EventRouter` and every header SMT is not a processor.** It is that the Kafka
-  destination writes no headers outside mirror mode (`conduit-connector-kafka` v0.20.1, `destination/config.go:67-77`).
-  `20261110-kafka-connect-smt-pack.md` already scoped the fix as B-A. This document asks to do B-A first.
+  destination silently drops headers outside mirror mode (`conduit-connector-kafka` v0.20.1,
+  `destination/config.go:67-77`).
+  That is filed as `ConduitIO/conduit-connector-kafka#380` (found in review of this PR) and is fixed on its own
+  schedule,
+  as a default (October rules). This document depends on #380 and does not own it.
 - **A jq/JMESPath processor already exists and must not be adopted as it is.** `devarispbrown/jsonquery`
-  (`processor.go:116-130` at `268208e`) logs and `continue`s past a record that fails, which drops the record
-  (invariant 3). It is a rebuild on that design, not a promotion.
-- **Strictness is the main design tension.** Kafka Connect casts and masks permissively (narrowing wraps, a missing field
+  (`processor.go:116-130` at `268208e`, confirmed in review) logs and `continue`s past a record that fails, which drops
+  the record (invariant 3). That is the reason for a rebuild rather than a promotion.
+- **Strictness is the main design tension.** Kafka Connect casts and masks permissively (narrowing wraps, a missing
+  field
   is skipped). Where Kafka Connect would change a value silently, these processors fail the record with a coded error
   (invariant 6) and the translator says so in a report entry. "Exact" means: identical on every record Kafka Connect
   passes without loss, and a halting coded error on every record where Kafka Connect loses data.
 
 Roadmap item: v0.23 "Rest of the Kafka Connect SMT pack" (ROADMAP.md, v0.23 section) and the "Curated processor
 library" consolidation in `docs/catalog-inventory.md:424`. Risk tier: Tier 2 (docs only). The implementation PRs are
-Tier 2, except the Kafka destination capability and `PartitionRouting`, which are Tier 1.
+Tier 2. `PartitionRouting` (not in this document) and the Kafka destination fix (#380, not in this document) are Tier 1.
 
 ## Problem
 
 `conduit migrate kafka-connect` stops at the first SMT it cannot translate exactly. A connector with
 `transforms=outbox` (Debezium `EventRouter`), a `TimestampConverter`, a `MaskField` or a `Cast` cannot migrate; the user
 keeps Kafka Connect for it, which defeats the replacement story. The same SMTs, written by hand, are possible today only
-partly: the catalog inventory marks `Cast`, `MaskField`, `TimestampConverter`, `TimestampRouter`, `ReplaceField` include,
+partly: the catalog inventory marks `Cast`, `MaskField`, `TimestampConverter`, `TimestampRouter`, `ReplaceField`
+include,
 `EventRouter`, `ExtractChangedRecordState`, `PartitionRouting` and `TimezoneConverter` as partial or missing
 (`docs/catalog-inventory.md:272-312`).
 
@@ -59,7 +65,8 @@ each is a small processor.
   configuration inside the proven subset. Everything else is a blocking refusal naming the construct. A translator
   ships only with committed Kafka Connect oracle output that its processors diff clean against
   (`pkg/kcmigrate/smt/doc.go`, "Core types"; decision 21).
-- Fail closed: a processor that cannot tell whether continuing is safe stops with a coded error. Opt-ins that weaken this
+- Fail closed: a processor that cannot tell whether continuing is safe stops with a coded error. Opt-ins that weaken
+  this
   are loudly named parameters, off by default, and never emitted by `migrate`.
 - Never change `conduit-connector-protocol`. Nothing here needs it.
 - A dependency needs a written justification in the PR (Definition of done).
@@ -99,19 +106,28 @@ Answers to the specific questions:
 - **`condition`.** Every processor instance has a `Condition` (`pkg/processor/instance.go:57-60`). It is a Go template
   with sprig, evaluated against the `opencdc.Record`, and must print a boolean
   (`pkg/processor/processor_condition.go:41, 53`). It runs before the processor decodes the record, so a condition that
-  reads a field of a schema-carrying side sees encoded bytes. That is issue #1937 (open), and the translator works around
+  reads a field of a schema-carrying side sees encoded bytes. That is issue #1937 (open), and the translator works
+  around
   it by removing schema keys first (`NeedsDecoded`, `pkg/kcmigrate/smt/chain.go:1006`).
-- **`.Metadata` (headers).** `field.set` and `field.rename` can target `.Metadata` and `.Metadata.<key>`.
-  `field.exclude` goes through the SDK `ReferenceResolver`; I did not read the SDK's `.Metadata` delete path, so exclude
-  of a metadata key is **UNVERIFIED** (the catalog inventory marks `DropHeaders` Full on the same assumption,
-  `docs/catalog-inventory.md:281`). PR-0 verifies it. A key containing dots (`kafka.header.x`) needs the
-  `.Metadata["k"]` form; whether `from`/`field` accept it is **UNVERIFIED**.
+- **`.Metadata` (headers).** I ran these against `main` on 2026-12-09 (processors configured and called directly):
+  `field.set` and `field.rename` target `.Metadata` and `.Metadata.<key>` (`set.go:60-61, 191`, `rename.go:59`);
+  `.Metadata["kafka.header.x"]` works as `field` of `exclude` (present key removed), of `rename`, and as `from` of
+  `set`;
+  the dotted form `.Metadata.kafka.header.x` is rejected at configure time ("fields are not structured");
+  **`field.exclude` of a missing metadata key is a no-op; `field.rename` of a missing metadata key creates the
+  target with
+  an empty string; `field.set` `from` a missing key fails with a coded error.** The rename result is a silent data
+  change, so header moves never use `field.rename` (item 6). The catalog inventory's "Full" for the header SMTs
+  (`docs/catalog-inventory.md:281-288`) does not hold; item 6 states what holds.
 - **Time functions in the `field.set` template.** Yes. `field.set` parses with `sprig.FuncMap()` (`set.go:173`, sprig
   v3.3.0 in `go.mod:7`), which has `date`, `dateInZone`, `now`, `toDate`, `unixEpoch`. I ran this against `main`:
-  `{{ index .Metadata "opencdc.collection" }}-{{ dateInZone "20060102" (div (int64 (index .Metadata "opencdc.createdAt")) 1000000000) "UTC" }}`
+  `{{ index .Metadata "opencdc.collection" }}-{{ dateInZone "20060102" (div (int64 (index .Metadata
+  "opencdc.createdAt")) 1000000000) "UTC" }}`
   with `opencdc.createdAt=1765324800123456789` printed `orders-20251210`. So a `TimestampRouter` is a `field.set` on
-  `opencdc.collection`. The catalog inventory's "no record-timestamp formatting helper" is wrong as a processor gap; what
-  is missing is the SimpleDateFormat-to-Go-layout translation and a proof that `opencdc.createdAt` is the timestamp Kafka
+  `opencdc.collection`. The catalog inventory's "no record-timestamp formatting helper" is wrong as a processor gap;
+  what
+  is missing is the SimpleDateFormat-to-Go-layout translation and a proof that `opencdc.createdAt` is the timestamp
+  Kafka
   Connect's `record.timestamp()` holds on each source (**UNVERIFIED**, oracle).
 
 ### Standalone processors
@@ -152,7 +168,8 @@ so it has no field targeting and no filter-on-empty semantics.
   agent-days). **This document refines Part B; it does not replace it.** Where they overlap I say so; where this
   document differs, the difference is called out and listed in _Open decisions_.
 - Kafka destination v0.20.1 (`go.mod:16`): writes headers and an explicit partition only with `mirror=true`
-  (`destination/config.go:67-77`, `mirror.go`). v0.20.0 added a "message plan" path (`destination/plan.go:40-80`): a record
+  (`destination/config.go:67-77`, `mirror.go`). v0.20.0 added a "message plan" path (`destination/plan.go:40-80`): a
+  record
   whose metadata has `kafka.messages.version=1` and whose payload is a JSON frame of up to 64 messages, each with
   `topic`, `key`, `value` and `headers`, is produced as given. It has no partition field and is tied to
   `debezium.encode` today. Kafka source v0.20.1 marks a null value (`kafka.value.null`) only with
@@ -160,18 +177,20 @@ so it has no field targeting and no filter-on-empty semantics.
 
 ### Kafka Connect SMT list and where each stands
 
-Apache Kafka 4.2 user guide (https://kafka.apache.org/42/kafka-connect/user-guide/, published 2026-09-29, fetched
+Apache Kafka 4.2 user guide (<https://kafka.apache.org/42/kafka-connect/user-guide/>, published 2026-09-29, fetched
 2026-12-09): `Cast`, `DropHeaders`, `ExtractField`, `Filter`, `Flatten`, `HeaderFrom`, `HoistField`, `InsertField`,
 `InsertHeader`, `MaskField`, `RegexRouter`, `ReplaceField`, `SetSchemaMetadata`, `TimestampConverter`,
 `TimestampRouter`, `ValueToKey`; predicates `TopicNameMatches`, `HasHeaderKey`, `RecordIsTombstone`. Debezium stable
-transformations index (https://debezium.io/documentation/reference/stable/transformations/index.html, fetched
+transformations index (<https://debezium.io/documentation/reference/stable/transformations/index.html>, fetched
 2026-12-09): topic routing (`ByLogicalTableRouter`), content-based routing, new record state extraction (including
 `ExtractChangedRecordState`), outbox event router, message filtering, `HeaderToValue`, `PartitionRouting`,
 `TimezoneConverter`, geometry format transformer, decode logical decoding message content, enforce record size, and
 connector-specific ones (MongoDB, Neo4j, TimescaleDB, Vitess).
 `SchemaChangeEventFilter` is not on that index page. Its options and behaviour are **UNVERIFIED**.
 
-### Bento processor catalog (https://warpstreamlabs.github.io/bento/docs/components/processors/*, fetched live 2026-12-09)
+### Bento processor catalog
+
+Source: `https://warpstreamlabs.github.io/bento/docs/components/processors/*`, fetched live 2026-12-09.
 
 | Bento | Fields (as published) | Failure behaviour (as published) |
 | --- | --- | --- |
@@ -188,7 +207,8 @@ connector-specific ones (MongoDB, Neo4j, TimescaleDB, Vitess).
 | `parse_csv` | a Bloblang method, not a processor (the methods page lists it) | n/a |
 
 Bento's own error model: a failed message is flagged and **sent onwards** unless `error_handling.strategy: reject` is
-set (https://warpstreamlabs.github.io/bento/docs/components/processors/about, fetched 2026-12-09). That is the opposite
+set (<https://warpstreamlabs.github.io/bento/docs/components/processors/about>, fetched 2026-12-09). That is the
+opposite
 of our default and is the reason hosting Bento processors loses (see _Alternatives_).
 
 Dependencies already in `go.mod`: `github.com/klauspost/compress v1.20.3` (line 45, direct),
@@ -199,7 +219,7 @@ Dependencies already in `go.mod`: `github.com/klauspost/compress v1.20.3` (line 
 
 | Candidate | Verdict | Reason |
 | --- | --- | --- |
-| `EventRouter` (outbox) | **build** `outbox.route`; destination header capability first | no processor composes it: key, value, per-record topic, headers, JSON expansion, op filter in one atomic step |
+| `EventRouter` (outbox) | **build** `outbox.route`; needs #380 (headers written by default) | no processor composes it: key, value, per-record topic, headers, JSON expansion, op filter in one atomic step |
 | `TimestampConverter` | **build** `timestamp.convert` | `field.convert time` has no format string or unix precision (`catalog-inventory.md:293`) |
 | `TimezoneConverter` | **build** `timezone.convert`, last of its wave | depends on column type knowledge; least bounded item |
 | `Cast` | **build** `field.cast` | per-field type map with lossless-or-fail rules; `field.convert` is one field and loses width |
@@ -207,8 +227,8 @@ Dependencies already in `go.mod`: `github.com/klauspost/compress v1.20.3` (line 
 | `ReplaceField` include | **build** `field.include` | no select processor exists (`impl/field/`); B-6 of the 20261110 drift check |
 | `TimestampRouter` | **reuse** `field.set` | verified above |
 | `ByLogicalTableRouter` | **reuse** `field.set` + the existing regex translator | topic by `regexReplaceAll`; key augmentation by `field.set` on `.Key` |
-| `DropHeaders`, `InsertHeader`, `HeaderFrom`, `HeaderToValue` | **reuse** `field.exclude`, `field.set`, `field.rename`; **extend** the Kafka destination | processors suffice; the destination does not write headers (B-A) |
-| `ExtractChangedRecordState` | **build** `cdc.changed_fields`, behind the header capability | needs before/after compare and a header carrier |
+| `DropHeaders`, `InsertHeader`, `HeaderFrom`, `HeaderToValue` | **reuse** `field.exclude`, `field.set`, `error` + `condition` for single-valued string headers; **gap** for repeated and typed headers; destination fix is #380 | partial composition, see item 6; the destination drops headers today (#380) |
+| `ExtractChangedRecordState` | **build** `cdc.changed_fields`, behind #380 | needs before/after compare and a header carrier |
 | `SetSchemaMetadata` | **extend** `avro.encode` only if the SDK check passes; otherwise refuse permanently | Avro-sink-only, low demand, **UNVERIFIED** |
 | `PartitionRouting` | **out of this document**; Part B C1 to C3 of the 20261110 plan, Tier 1 | explicit partition in the destination |
 | `SchemaChangeEventFilter` | **translator only**, constant (no processor) | Conduit's native sources emit no schema-change records; **UNVERIFIED** |
@@ -237,15 +257,16 @@ Dependencies already in `go.mod`: `github.com/klauspost/compress v1.20.3` (line 
    verbatim (for example `table.field.event.key`), so the translator is a direct map and a Kafka Connect user can find
    the parameter. Processors that are not SMTs use Conduit style (`field`, `fields`).
 2. **Record semantics.** Every processor states four cases:
-   - *structured*: the normal case.
-   - *raw*: a processor that needs structure fails with `<processor>.not_structured`. It never decodes raw bytes
+   - _structured_: the normal case.
+   - _raw_: a processor that needs structure fails with `<processor>.not_structured`. It never decodes raw bytes
      implicitly. The user places `json.decode` first.
-   - *nil side* (delete's after-image, a Kafka tombstone): defined per processor, never an empty row.
-   - *error record* (already an `sdk.ErrorRecord`): passed through untouched by the engine; processors do not see it.
+   - _nil side_ (delete's after-image, a Kafka tombstone): defined per processor, never an empty row.
+   - _error record_ (already an `sdk.ErrorRecord`): passed through untouched by the engine; processors do not see it.
    Per-processor tables below list only deviations.
 3. **Errors.** A failure returns `sdk.ErrorRecord` with a registered `conduiterr` code, the config path, and a fix, and
    quotes no record value. The record then follows the pipeline's DLQ policy (route to the DLQ or halt). No processor
-   logs and continues. A configured filter semantic (outbox delete, `jq` with no output under `on.empty: filter`) returns
+   logs and continues. A configured filter semantic (outbox delete, `jq` with no output under `on.empty: filter`)
+   returns
    a filtered record, counted in a metric, never silently.
 4. **Schema.** A processor that changes a side's type or shape drops that side's schema subject and version keys, as
    `field.set` and `flatten` do (`set.go:359`). It never registers a schema under the source's subject. A side that
@@ -279,17 +300,21 @@ Dependencies already in `go.mod`: `github.com/klauspost/compress v1.20.3` (line 
 #### 1. `outbox.route` (Debezium `EventRouter`), the priority
 
 Parameters (Debezium names, `table.` prefix kept): `table.field.event.id` (`id`), `table.field.event.key`
-(`aggregateid`), `table.field.event.timestamp`, `table.field.event.payload` (`payload`), `table.field.event.schema.version`,
-`table.expand.json.payload` (false), `table.json.payload.null.behavior` (`ignore`), `table.json.payload.empty.array.behavior`
-(`ignore`), `table.fields.additional.placement`, `table.field.additional.missing` (`error`), `table.op.invalid.behavior`,
+(`aggregateid`), `table.field.event.timestamp`, `table.field.event.payload` (`payload`),
+`table.field.event.schema.version`,
+`table.expand.json.payload` (false), `table.json.payload.null.behavior` (`ignore`),
+`table.json.payload.empty.array.behavior`
+(`ignore`), `table.fields.additional.placement`, `table.field.additional.missing` (`error`),
+`table.op.invalid.behavior`,
 `route.by.field` (`aggregatetype`), `route.topic.regex` (`(?<routedByValue>.*)`), `route.topic.replacement`
 (`outbox.event.${routedByValue}`), `route.tombstone.on.empty.payload` (false). Defaults from
-https://debezium.io/documentation/reference/stable/transformations/outbox-event-router.html (fetched 2026-12-09). The
+<https://debezium.io/documentation/reference/stable/transformations/outbox-event-router.html> (fetched 2026-12-09). The
 `tracing.*` options are refused in v1.
 
 Semantics. On a `create` or `snapshot` record with a structured `.Payload.After` row:
 
-- the event key (`table.field.event.key`) becomes `.Key`; the payload field becomes `.Payload.After`; the route field plus
+- the event key (`table.field.event.key`) becomes `.Key`; the payload field becomes `.Payload.After`; the route field
+  plus
   the regex and replacement set `opencdc.collection`, which the Kafka destination's `topic` template reads (capability
   row `TopicSetting: "topic"`, `data.go:85-98`);
 - the event id goes to a `kafka.header.id` metadata entry, and each additional field with placement `header` to
@@ -309,7 +334,8 @@ Records:
 | `expand.json.payload` with a string that is not JSON | kept as the original string, as Debezium keeps it ("content kept as is on parse error" in the page). The decoder uses `json.Number`, so int64 ids do not lose precision |
 
 Key, ordering. The key becomes the aggregate id. Per-partition ordering across an aggregate holds only if the
-destination partitions by the new key (the non-mirror Kafka destination hashes the key; see the capability comment in `data.go`). A pipeline
+destination partitions by the new key (the non-mirror Kafka destination hashes the key; see the capability comment in
+`data.go`). A pipeline
 on a source with several partitions upstream is unaffected because the outbox table is one table, but the design doc
 for the PR must state this under invariant 4. Key serialization differs by converter: JsonConverter writes a string key
 with quotes, StringConverter without. The translator reads the effective key converter (the `Chain` already carries it)
@@ -343,21 +369,22 @@ the Connect schema or the Java value class; Conduit does not know the column typ
 the value has the declared Go kind and fails with `timestamp.type_mismatch` otherwise. The translator sets `source.type`
 from the source connector's known column type or refuses (`kc.smt_type_unknown`).
 
-- *Format.* A SimpleDateFormat pattern translates to a Go layout only for the proven subset (`yyyy MM dd HH mm ss SSS`
+- _Format._ A SimpleDateFormat pattern translates to a Go layout only for the proven subset (`yyyy MM dd HH mm ss SSS`
   with literals, `XXX`, `Z`), same approach as the regex translator in `pkg/kcmigrate/smt/regex.go`: anything else is
   refused with the construct named. Kafka Connect's SimpleDateFormat time zone is UTC (**UNVERIFIED**); the oracle case
   pins it. A string that does not parse fails the record (`timestamp.parse_failed`); there is no lenient mode.
-- *Nil and missing.* A nil value stays nil (**UNVERIFIED**; `replace.null.with.default` interacts, and the existing
+- _Nil and missing._ A nil value stays nil (**UNVERIFIED**; `replace.null.with.default` interacts, and the existing
   decision 13 applies, so Debezium chains translate only with it explicitly `false`). A missing field fails with
-  `timestamp.field_missing` (Kafka Connect in schemaless mode puts a null; **UNVERIFIED**, difference reported if it holds).
-- *Precision.* A unix value at lower precision than the target keeps its value exactly; a conversion that would drop
+  `timestamp.field_missing` (Kafka Connect in schemaless mode puts a null; **UNVERIFIED**, difference reported if it
+  holds).
+- _Precision._ A unix value at lower precision than the target keeps its value exactly; a conversion that would drop
   sub-unit precision (nanoseconds to milliseconds) fails with `timestamp.precision_loss` instead of truncating, which is
   stricter than Kafka Connect (**UNVERIFIED** whether it truncates). The translator reports `kc.smt_stricter` (new,
   non-blocking).
-- *Schema.* Refused on a schema-carrying side in v1.
+- _Schema._ Refused on a schema-carrying side in v1.
 
 `timezone.convert` (Debezium `TimezoneConverter`): parameters `converted.timezone`, `include.list`, `exclude.list`
-(options per https://debezium.io/documentation/reference/stable/transformations/timezone-converter.html, fetched
+(options per <https://debezium.io/documentation/reference/stable/transformations/timezone-converter.html>, fetched
 2026-12-09; defaults not stated there). It acts on Debezium's zoned types, which exist only through Debezium's logical
 type names; a Conduit Postgres source does not carry them, so the processor takes `fields` and `source.type` explicitly
 and the translator emits only when the column type is known. Nothing beyond that is claimed. If the column-type facts
@@ -373,14 +400,17 @@ two-reference approach as `FuzzTranslatePattern`).
 
 Parameters: `spec` (list of `field:type`, and a bare `type` for the whole value as Kafka Connect allows), types `int8`,
 `int16`, `int32`, `int64`, `float32`, `float64`, `boolean`, `string` (the Kafka 4.2 page lists `spec` and
-`replace.null.with.default`, https://kafka.apache.org/42/kafka-connect/user-guide/; whether `bytes` exists in 4.2 is
+`replace.null.with.default`, <https://kafka.apache.org/42/kafka-connect/user-guide/>; whether `bytes` exists in 4.2 is
 **UNVERIFIED**), `schema.subject` (required on a schema-carrying side).
 
 Rules, strict by default: an integer cast fails when the value is out of range (`cast.out_of_range`) or fractional
 (`cast.fraction_lost`); a float to float32 fails on overflow; `string` to a number fails on a parse error or trailing
-characters; a bool accepts only `true`/`false` or 0/1 numerics as Kafka Connect does (**UNVERIFIED**). Kafka Connect uses
-Java narrowing (wrapping) for numeric narrowing (**UNVERIFIED**); where it does, the translator reports `kc.smt_stricter`
-and Conduit halts. A nil value stays nil; a missing field fails (`cast.field_missing`). Nested paths are refused in v1, as
+characters; a bool accepts only `true`/`false` or 0/1 numerics as Kafka Connect does (**UNVERIFIED**). Kafka Connect
+uses
+Java narrowing (wrapping) for numeric narrowing (**UNVERIFIED**); where it does, the translator reports
+`kc.smt_stricter`
+and Conduit halts. A nil value stays nil; a missing field fails (`cast.field_missing`). Nested paths are refused in
+v1, as
 Kafka Connect's `Cast` handles top-level fields only (**UNVERIFIED**).
 
 Schema derivation, the hard part. The type-preserving `extend` strategy (processor-sdk v0.10.x, `go.mod:22` is v0.10.2)
@@ -393,8 +423,10 @@ keeps surviving fields and infers new ones; it cannot express "this field is now
   with the registry's compatibility check. It refuses (`cast.schema_incompatible`) when the new version is not
   compatible, and it never writes under the source's subject. Whether the SDK middleware can hand the processor the
   decoded schema and accept an explicit output schema is **UNVERIFIED**; PR-6b starts with a spike to settle it
-  (`pkg/plugin/processor/builtin/middleware.go`, `schema_scope.go`). If the SDK cannot, the fallback is documented use of
-  `field.cast` followed by `avro.encode` with `schema.preRegistered`, which already validates data against a given schema
+  (`pkg/plugin/processor/builtin/middleware.go`, `schema_scope.go`). If the SDK cannot, the fallback is documented
+  use of
+  `field.cast` followed by `avro.encode` with `schema.preRegistered`, which already validates data against a given
+  schema
   without coercion, and the translator emits that pair only when the user supplies the output subject.
 
 Properties: `cast(x, T)` followed by `cast(., original)` is identity whenever the first cast succeeds and `T` can hold
@@ -405,7 +437,7 @@ the original; an in-range integer cast never changes the numeric value; a failin
 Parameters: `fields` (list), `replacement` (optional; numeric and string fields only). With no replacement the field
 becomes the type's null value: 0 for numbers, `false`, empty string, empty bytes, empty map, empty list, epoch for
 time (Kafka docs: "a valid null value for the field type (i.e. 0, false, empty string, and so on)",
-https://kafka.apache.org/42/kafka-connect/user-guide/, fetched 2026-12-09).
+<https://kafka.apache.org/42/kafka-connect/user-guide/>, fetched 2026-12-09).
 
 Records: a value of type bool, bytes or a container with a `replacement` set fails `mask.replacement_type`. A missing
 field is **not** an error and **not** created, as in Kafka Connect's schemaless mode (**UNVERIFIED**), because masking
@@ -429,29 +461,54 @@ order (filter, then rename); the oracle case pins it.
 
 #### 6. Header SMTs: `DropHeaders`, `InsertHeader`, `HeaderFrom`, `HeaderToValue`
 
-No new processor. `DropHeaders` is `field.exclude` on `.Metadata["kafka.header.<n>"]`; `InsertHeader` is `field.set`;
-`HeaderFrom` is `field.set` with `from` plus an exclude for `move`; `HeaderToValue` is `field.set` from the metadata key
-plus an exclude for `move`. PR-0 verifies the three reference forms against the SDK resolver (`.Metadata["k"]` with a dot
-in the key, delete of a metadata key, `from` of a metadata key). The blocker is the destination: header writing outside
-mirror mode (decision D1). The translator needs the capability row `MetadataToHeaders: true` for the destination and
-tests that pin it (`TestCapabilities_ResolveAgainstPluginSpecs`), then it emits. Until then these SMTs stay blocking as
-decision 10 says.
+Composition from existing processors is exact only for a **single-valued, string-valued, non-null header** that is not
+in
+mirror representation. Each way it is not exact is below, with what this design does. I ran the underlying behaviour on
+2026-12-09 (see _Inventory_); Kafka Connect's side of each row is **UNVERIFIED** until its oracle case exists.
 
-Header values are UTF-8 strings in `kafka.header.<n>` (the source's non-UTF-8 handling,
-`source_headers.go:35-45`, omits headers that are not valid UTF-8). `InsertHeader` of a non-string `value.literal` is a
-string in Kafka Connect too (**UNVERIFIED**).
+| Case | What the composition does | Verdict |
+| --- | --- | --- |
+| Header named by `DropHeaders` is absent | `field.exclude` on `.Metadata["kafka.header.<n>"]` is a no-op (run) | exact if Kafka Connect also no-ops (oracle) |
+| Move or copy a header into the value or the reverse (`HeaderFrom`, `HeaderToValue`, `operation`) | `field.set` with `from`, then `field.exclude` for `move`. **Never `field.rename`**: renaming a missing metadata key creates an empty-string header (run). A missing source fails the record with a coded error | exact for present keys; where Kafka Connect tolerates a missing one, the difference is fail-closed and reported `kc.smt_stricter` |
+| `InsertHeader` when the header already exists | Kafka Connect appends a second header with the same key; `field.set` would overwrite it, a silent change. The translator emits an `error` processor with `condition` `hasKey .Metadata "kafka.header.<n>"` before the `field.set`, so the record fails (code `kc.header_exists`) | fail-closed difference, reported `kc.smt_stricter` |
+| Mirror mode: `kafka.headers` is present | In mirror mode the destination writes `kafka.headers` and ignores `kafka.header._` unless `allowLossyHeaders` is set and `kafka.headers` is absent (`destination/config.go:67-77`, `mirror.go:88-110`). An edit of `kafka.header._` would be silently lost. The translator emits an `error` processor with `condition` `hasKey .Metadata "kafka.headers"` first, so the edit fails instead of being ignored | exact guard; header SMTs on mirror chains stay refused for now (`kc.smt_mirror_headers`) |
+| Repeated header keys | Metadata is a single-valued string map; the source keeps the last value of a repeated key (`smt/data.go` capability comment) and the SMT cannot see the others. `DropHeaders` would drop all of a key's values in Kafka Connect, `InsertHeader` appends one | **GAP, not covered.** Needs a header-list representation (mirror's `kafka.headers`) or header processors that read it. Until then the translator is blocking with `kc.smt_header_single_valued`, accepted only by naming it, after the user confirms their headers are unique |
+| Typed headers (int, bytes, struct with a Connect schema) | Metadata values are strings. Kafka Connect's `HeaderFrom` keeps the field's Connect type in the header | **GAP, not covered.** `field.set` with `from` of a non-string value into `.Metadata.<k>` fails with `field.set.value_not_settable`; it never stringifies (`set.go:119, 351`). The translator emits only when the source column is known to be text (`kc.smt_type_unknown` otherwise); the typed case needs a processor or an option that carries a header type, decision D9 |
+| Null header value or null field value | `field.set` of a null into `.Metadata` fails with `field.set.value_not_settable` (`set.go:119, 295`). Kafka Connect writes a null header | fail-closed difference, reported `kc.smt_stricter`; a null-header use case is a GAP needing an option |
+| Schema-carrying side read by `HeaderFrom` or written by `HeaderToValue` | A header has no schema in Conduit | refused (decision 8); no composition claim |
+
+Tests that must exist in PR-9, each named for the case: the `field.exclude` no-op, `field.rename` creating the empty
+header (pinned so a change in `rename` is noticed and the translator is checked to never emit `rename` over
+`.Metadata`),
+`InsertHeader` onto an existing key failing, a record with `kafka.headers` failing before any header edit, a null and a
+non-string `from` failing, and an oracle replay for every row marked exact. A row marked GAP has an expected-failure
+test that asserts the translator is blocking, so a later change cannot make it silently pass.
+
+The destination must write headers for any of this to deliver: that is #380 (default behaviour, repeated keys and
+bytes preserved where the record carries them, a coded error for a header it cannot represent). Until #380 is in a
+release, the translator refuses every header SMT (`kc.target_capability_missing`), and a hand-written pipeline that sets
+`kafka.header.*` loses the headers silently, which is the bug #380 reports. The translator reads the capability row
+`MetadataToHeaders` and a test that pins it (`TestCapabilities_ResolveAgainstPluginSpecs`), set only once #380 is in
+the bundled connector version.
+
+Header values that are not valid UTF-8 are omitted from `kafka.header.<n>` by the source (`source_headers.go:35-45`);
+the bytes stay in `kafka.headers` only with `emitMirrorMetadata`. That is another case the single-valued, string-valued
+condition excludes.
 
 #### 7. `cdc.changed_fields` (`ExtractChangedRecordState`)
 
 Parameters `header.changed.name`, `header.unchanged.name` (defaults empty,
-https://debezium.io/documentation/reference/stable/transformations/event-changes.html, fetched 2026-12-09). On an update
+<https://debezium.io/documentation/reference/stable/transformations/event-changes.html>, fetched 2026-12-09). On an
+update
 with both images it writes the sorted lists of changed and unchanged field names into two metadata entries; for insert,
-read or delete it writes the empty lists, as Debezium does. Needs `.Payload.Before`, so a source that does not send before
+read or delete it writes the empty lists, as Debezium does. Needs `.Payload.Before`, so a source that does not send
+before
 images (Postgres without `REPLICA IDENTITY FULL`) fails the record with `cdc.before_missing` instead of reporting every
-field changed. The list's header encoding (a header whose value is an array of strings in Debezium) is **UNVERIFIED**; the
+field changed. The list's header encoding (a header whose value is an array of strings in Debezium) is **UNVERIFIED**;
+the
 oracle case decides it. Depends on D1. Last in the SMT wave: its value is low next to the others.
 
-#### 8. `TimestampRouter`, `ByLogicalTableRouter`, `SetSchemaMetadata`, `PartitionRouting`, `SchemaChangeEventFilter`, `RecordIsTombstone`
+#### 8. Routers, schema metadata, partition routing, filters and tombstones
 
 - `TimestampRouter` (`topic.format`, `timestamp.format`): translator only. It emits `field.set` on `opencdc.collection`
   with the verified sprig expression. Preconditions: the source's record timestamp is `opencdc.createdAt` (oracle case
@@ -461,7 +518,8 @@ oracle case decides it. Depends on D1. Last in the SMT wave: its value is low ne
 - `ByLogicalTableRouter` (`topic.regex`, `topic.replacement`, `key.enforce.uniqueness`, `key.field.name`,
   `key.field.regex`, `key.field.replacement`): translator only, composing the existing regex translator with a
   `field.set` that adds the key field. Valid only on a structured key. The oracle decides key shape.
-- `SetSchemaMetadata` (`schema.name`, `schema.version`): decided after the SDK spike in PR-6b. If `avro.encode` can take a
+- `SetSchemaMetadata` (`schema.name`, `schema.version`): decided after the SDK spike in PR-6b. If `avro.encode` can
+  take a
   record name and namespace, it is an `avro.encode` parameter; if not, it stays refused with a permanent reason. Not
   scheduled.
 - `PartitionRouting`: not in this document. See Part B C1 to C3 of the 20261110 plan; it stays Tier 1.
@@ -471,7 +529,8 @@ oracle case decides it. Depends on D1. Last in the SMT wave: its value is low ne
   emits any DDL records. If it does, this becomes a `filter` with a condition.
 - `RecordIsTombstone` in sink chains: the Kafka source marks a null value only with `emitMirrorMetadata`
   (`source/config.go:48`). Options: (a) the translator emits the condition and requires `emitMirrorMetadata=true` on the
-  source, accepting the extra metadata; (b) a connector change adds a cheap `kafka.value.null` marker in non-mirror mode.
+  source, accepting the extra metadata; (b) a connector change adds a cheap `kafka.value.null` marker in non-mirror
+  mode.
   Recommended (b), a Tier 2 connector PR. **Decision D6.**
 
 ### Wave 2: Bento gaps
@@ -480,11 +539,13 @@ All are Tier 2, processors with no migrate translator. They are stateless and de
 
 #### `json.query` (jq and JMESPath)
 
-Parameters: `type` (`jq`, `jmespath`), `query`, `field` (default `.Payload.After`, so a user can target `.Key` or a nested
+Parameters: `type` (`jq`, `jmespath`), `query`, `field` (default `.Payload.After`, so a user can target `.Key` or a
+nested
 field), `target` (default the same as `field`), `on.empty` (`error` default, `filter`, `null`), `on.multiple` (`error`
 default, `array`, `first`), `timeout` (default 1s).
 
-This is a processor parameter in a standard query language, which the ADR and ROADMAP allow. It is not a pipeline DSL, and
+This is a processor parameter in a standard query language, which the ADR and ROADMAP allow. It is not a pipeline DSL,
+and
 the translator never uses it.
 
 Differences from the personal repo, each a correction:
@@ -497,7 +558,8 @@ Differences from the personal repo, each a correction:
 - Numbers: the input is decoded with `json.Number` and gojq's integer handling is checked, so an int64 id never becomes
   a float. A property test pins it.
 - Sandboxing, because jq is a language with I/O hooks: `env` and `$ENV` return empty (gojq `WithEnvironLoader`, gojq
-  version and API **UNVERIFIED** until the dependency is chosen), no module loader (`import`, `include` fail), `input` and
+  version and API **UNVERIFIED** until the dependency is chosen), no module loader (`import`, `include` fail),
+  `input` and
   `inputs` fail, `halt` and `debug`/`stderr` output are disabled, the program runs under `RunWithContext` with `timeout`
   and an output-count cap. A query that reads the process environment would otherwise expose connector secrets.
   `$metadata` is provided read-only as in Bento.
@@ -509,7 +571,8 @@ equals the structured field read; a failing query never mutates the record. Fuzz
 
 #### `compress`, `decompress`
 
-Parameters: `field` (default `.Payload.After`), `algorithm` (`gzip`, `zlib`, `flate`, `snappy`, `lz4`, `zstd`; decompress
+Parameters: `field` (default `.Payload.After`), `algorithm` (`gzip`, `zlib`, `flate`, `snappy`, `lz4`, `zstd`;
+decompress
 adds `bzip2`), `level`. Operates on raw data only; structured data fails `compress.not_raw` (the user runs `json.encode`
 first). A decompress has a **required output size cap** (`max.size`, default 64 MiB) enforced while reading, so a
 decompression bomb fails with `decompress.limit_exceeded` and cannot exhaust memory (the avro decoder has the same
@@ -547,7 +610,8 @@ re-decided. It is blocked on that doc's implementation, so it is scheduled after
 
 #### `protobuf.encode`
 
-Symmetrical to `protobuf.decode`: Confluent wire format with the schema from the registry, structured to raw. Parameters:
+Symmetrical to `protobuf.decode`: Confluent wire format with the schema from the registry, structured to raw.
+Parameters:
 `field`, `schema.subject`, `schema.version` (pre-registered only). No inference from data: a Protobuf schema cannot be
 inferred without losing field numbers. A field that does not fit the message fails `protobuf.encode.field_mismatch`; an
 unknown field is an error, not dropped. A raw `.proto`-file mode (Bento's `import_paths`) is out of scope until someone
@@ -558,7 +622,8 @@ set that `protobuf.decode`'s fixtures already use.
 
 Parameters: `level` (default `info`), `message` (a Go template, same engine as `field.set`), `fields` (list of field
 references to include). The record always passes unchanged. The template runs with the same error rule as `condition`
-(`tplerr`), a value is logged only when listed in `fields`, and the log line is rate-limited (a default of 100 per second
+(`tplerr`), a value is logged only when listed in `fields`, and the log line is rate-limited (a default of 100 per
+second
 per instance, counted in a metric) so a debug processor cannot take the pipeline down. A `log` processor can expose
 data by design, so the docs say so and `fields` is an explicit allow-list.
 
@@ -579,7 +644,7 @@ data by design, so the docs say so and `fields` is an explicit allow-list.
 1. **Host Bento processors through the Bento adapter.** Rejected. The adapter design hosts inputs and outputs only and
    rejects processors and Bloblang fields from component configs (`20261203-bento-redpanda-connect-adapter.md`,
    "No Bloblang", rule 3 and alternative 5). Bento processors would also bring Bento's error model, which sends a failed
-   message onwards (https://warpstreamlabs.github.io/bento/docs/components/processors/about, fetched 2026-12-09), the
+   message onwards (<https://warpstreamlabs.github.io/bento/docs/components/processors/about>, fetched 2026-12-09), the
    reverse of fail-closed, and its batch semantics (`parts`) have no Conduit equivalent. Embedding the whole library
    to get `compress` and `grok` also grows the dependency tree for functions that are a few hundred lines each.
 2. **WASM-only standalone processors for all of it.** Rejected for wave 1, accepted for none of wave 2. SMT processors
@@ -598,8 +663,10 @@ data by design, so the docs say so and `fields` is an explicit allow-list.
    hatch for the long tail (`20261203-kafka-connect-jar-host.md`), but it carries a JVM and per-record JNI-style
    crossing for a transform that is a few lines of Go. The processors here are the native path; the JAR host remains the
    answer for custom SMT classes.
-6. **Make `field.set` do all of it with templates.** Rejected for Cast, Mask and Timestamp: the output of a template is a
-   string, the typed `from`/`type` modes are partial, and a template cannot carry a per-type null or a type gate. Where a
+6. **Make `field.set` do all of it with templates.** Rejected for Cast, Mask and Timestamp: the output of a template
+   is a
+   string, the typed `from`/`type` modes are partial, and a template cannot carry a per-type null or a type gate.
+   Where a
    template does suffice (`TimestampRouter`, header moves) this document reuses it.
 
 ## Failure modes
@@ -613,12 +680,12 @@ Per `CLAUDE.md`: what happens on crash, partition, duplicates, reorder, malforme
 | Reordering | no processor reorders; `outbox.route` changes the key and so the partition (invariant 4, above) |
 | Malformed input | coded `ErrorRecord`, DLQ policy; never a panic. Panic recovery for built-ins is designed in `20261202-processor-panic-recovery.md`; I did not check that it has shipped, and new processors must not rely on it |
 | Poison record under the default DLQ | retried without end until the engine-fatal work (A-4) lands. These processors must not merge before A-4 |
-| Type surprise (a column became `numeric` upstream) | `*.type_mismatch` or `*.out_of_range`, coded; the pipeline halts or DLQs, it never writes a coerced value |
+| Type surprise (a column became `numeric` upstream) | `_.type_mismatch` or `_.out_of_range`, coded; the pipeline halts or DLQs, it never writes a coerced value |
 | Decompression bomb, XML entity expansion, jq infinite loop, grok catastrophic regex | size caps, depth caps, timeout; RE2 for grok and the translators, so no backtracking |
 | jq reads the environment | disabled (see `json.query`) |
 | `log` leaks a field | only listed fields are logged; documented; rate limited |
 | Schema-carrying side | refused with a coded error; never an inferred or widened schema under the source subject |
-| Headers not written by the destination | the translator refuses (`kc.target_capability_missing`); a hand-written pipeline that sets `kafka.header.*` against a destination without the capability gets the destination's error, and PR-1 adds a test that unknown metadata is never silently written as headers when the capability is off |
+| Headers not written by the destination | **today the destination drops them silently outside mirror mode** (#380); the translator refuses every header SMT and every header-emitting EventRouter until the bundled connector has the #380 fix (`kc.target_capability_missing`). After #380, headers are written by default and a header the destination cannot represent fails the record with its coded error |
 | Oracle disagrees with this document | the oracle wins; the processor changes or the translator refuses. This document's Kafka Connect statements are all **UNVERIFIED** |
 | `kc.smt_stricter` ignored by a user | the entry is non-blocking but listed in the report summary with the exact condition (for example "values above 2^31-1 halt the pipeline here; Kafka Connect wrapped them") |
 | External-state catalogue | not applicable: no processor here talks to an external system, so the connector-design catalogue of dropped or recreated resources does not apply. `protobuf.encode` and `json.validate` read the schema registry; a deleted subject is `*.schema_not_found`, never a fallback to inference |
@@ -626,8 +693,8 @@ Per `CLAUDE.md`: what happens on crash, partition, duplicates, reorder, malforme
 ## Upgrade and rollback
 
 - All processors are new names. Nothing existing changes behaviour. `field.set`, `field.exclude` and the source and
-  destination connectors keep their parameters; the Kafka destination's header writing is opt-in by metadata prefix and
-  gated by a connector setting that defaults off, so an existing pipeline is byte-identical (an upgrade test pins it).
+  destination connectors keep their parameters. Header writing is the Kafka destination's own change (#380): a default
+  behaviour change that is announced in that connector's release notes and is not gated here.
 - Parameter names are public contracts. They follow the deprecation rule (announce, warn, remove across two minor
   versions). Debezium-named options on `outbox.route` mean Debezium option changes do not force a rename here.
 - Processor versions start at `v0.1.0`; the spec version is bumped on any parameter change. The standalone-processor
@@ -653,85 +720,107 @@ Per `CLAUDE.md`: what happens on crash, partition, duplicates, reorder, malforme
 
 ## Tests
 
-- Per processor: unit tests over raw, structured, nil-side and error-record cases; examples run by `go test`; paramgen and
+- Per processor: unit tests over raw, structured, nil-side and error-record cases; examples run by `go test`; paramgen
+  and
   docs regenerated (`make generate`, `make check`).
 - Per SMT: the oracle case file, committed goldens, the offline replay test in the required `test` job, and a chain case
   with the processor behind a `Filter` predicate.
-- Properties, per item above, with `RAPID_CHECKS=100` in `test` and 20000 nightly (the `*Property*` naming rule).
+- Properties, per item above, with `RAPID_CHECKS=100` in `test` and 20000 nightly (the `_Property_` naming rule).
 - Fuzz targets for each new parser, seed corpora in the `test` job, two minutes each in the nightly.
-- Guard marks (`// guard: <name> tests=<regexp>`) are not needed for these Tier 2 processors, except in the Kafka
-  destination header PR (Tier 1), which marks the capability gate and the prefix check.
-- Chaos: none for pure processors. The Kafka destination PR adds a SIGKILL-mid-batch case for headers, as in B-A.
+- Guard marks (`// guard: <name> tests=<regexp>`) are not needed for these Tier 2 processors; they belong to #380.
+- Chaos: none for pure processors. The header SIGKILL case belongs to #380.
 
 ## PR plan
 
 Estimates follow the model of `20261110-kafka-connect-smt-pack.md` (Effort estimate): build days plus review rounds at
-0.125 agent-day per round (Tier 1 four rounds, Tier 2 and 3 two rounds). Human sign-off wait is not counted. These are
-planning figures, not measurements.
+0.125 agent-day per round (Tier 2 and 3 two rounds). Human sign-off wait is not counted. These are planning figures, not
+measurements.
+
+**Gating rules, applied to every row below.**
+
+1. A PR that carries a translator depends on **#3355** (the oracle capture works again), because a translator ships only
+   with an oracle diff (`tests/migrate/smt-oracle/replay/translators_test.go`).
+2. A PR whose processor, or whose emitted chain, can fail a record depends on **A-4** (engine-fatal and halting codes,
+   `20261110-kafka-connect-smt-pack.md`, drift item A4), because under the default DLQ a failing record is otherwise
+   retried without end. That is every processor below except `log`, which never fails a record (a template error drops
+   the log line, counts it, and passes the record).
+3. A PR that depends on headers reaching Kafka depends on **#380** (`ConduitIO/conduit-connector-kafka`, filed from the
+   review of this PR; fixed independently, Tier 1, not a PR of this plan) and on a `conduit` `go.mod` bump to a
+   connector
+   version that has it.
+4. A processor PR may merge before #3355; its translator may not.
 
 | PR | Scope | Tier | Build | Rounds | Total | Depends on |
 | --- | --- | --- | --- | --- | --- | --- |
-| PR-0 | Spike and tests: `.Metadata["k"]` forms against the SDK resolver; `field.exclude` of a metadata key; `from` of a metadata key; sprig timestamp expression pinned in a test | 3 | 0.5 | 2 | 0.75 | none |
-| PR-1 | Kafka destination: write `kafka.header.*` metadata as headers outside mirror mode, capability row, SIGKILL case (connector repo, B-A; or the plan-frame variant, D1) | 1 | 1.5 | 4 | 2.0 | D1, PR-0 |
-| PR-2 | `outbox.route` processor | 2 | 2.0 | 2 | 2.25 | none |
-| PR-3 | Oracle suite `outbox.json` and the `EventRouter` translator, `kc.target_capability_missing` use | 2 | 2.5 | 2 | 2.75 | PR-1, PR-2, #3355, A-4 |
-| PR-4 | `timestamp.convert` and the SimpleDateFormat translator with fuzz | 2 | 2.0 | 2 | 2.25 | none |
-| PR-5 | Oracle suites for `TimestampConverter` and `TimestampRouter`; both translators (`kc.smt_type_unknown`, `kc.smt_stricter`) | 2 | 2.25 | 2 | 2.5 | PR-4, #3355, A-4 |
+| PR-0 | Pin the verified behaviours as tests: `.Metadata["k"]` forms for exclude, rename and set `from`; rename of a missing key creating an empty header; the sprig timestamp expression | 3 | 0.5 | 2 | 0.75 | none |
+| PR-2 | `outbox.route` processor | 2 | 2.0 | 2 | 2.25 | A-4 |
+| PR-3 | Oracle suite `outbox.json` and the `EventRouter` translator | 2 | 2.5 | 2 | 2.75 | PR-2, #3355, A-4, #380 |
+| PR-4 | `timestamp.convert` and the SimpleDateFormat translator with fuzz | 2 | 2.0 | 2 | 2.25 | A-4 |
+| PR-5 | Oracle suites for `TimestampConverter` and `TimestampRouter`; both translators | 2 | 2.25 | 2 | 2.5 | PR-4, #3355, A-4 |
 | PR-6 | `field.mask` and its translator and suite | 2 | 2.0 | 2 | 2.25 | #3355, A-4 |
 | PR-7a | `field.cast` (schemaless) and its translator and suite | 2 | 2.25 | 2 | 2.5 | #3355, A-4 |
-| PR-7b | `field.cast` schema derivation: spike, then implementation or the `preRegistered` fallback | 2 | 2.0 | 2 | 2.25 | PR-7a, D3 |
-| PR-8 | `field.include` and `ReplaceField` include translator (replaces B-F) | 2 | 1.25 | 2 | 1.5 | #3355 |
-| PR-9 | Header SMT translators (`DropHeaders`, `InsertHeader`, `HeaderFrom`, `HeaderToValue`) and `ByLogicalTableRouter`, `SchemaChangeEventFilter` (replaces B-B's translators) | 2 | 2.5 | 2 | 2.75 | PR-1, PR-0 |
-| PR-10 | `cdc.changed_fields` and `ExtractChangedRecordState` translator | 2 | 1.5 | 2 | 1.75 | PR-1 |
-| PR-11 | `timezone.convert` and `TimezoneConverter` translator (or processor only) | 2 | 1.75 | 2 | 2.0 | PR-4, PR-5 |
-| PR-12 | `RecordIsTombstone` sink-chain condition via the Kafka source marker (connector repo) and translator update | 2 | 1.0 | 2 | 1.25 | D6 |
-| PR-13 | `json.query` | 2 | 2.0 | 2 | 2.25 | D5 |
-| PR-14 | `compress`, `decompress` | 2 | 1.25 | 2 | 1.5 | none |
-| PR-15 | `xml.decode`, `csv.decode` | 2 | 2.0 | 2 | 2.25 | none |
-| PR-16 | `grok.parse` | 2 | 1.25 | 2 | 1.5 | none |
-| PR-17 | `protobuf.encode` | 2 | 1.5 | 2 | 1.75 | none |
-| PR-18 | `json.validate` | 2 | 1.0 | 2 | 1.25 | the `jsonschema.*` implementation |
+| PR-7b | `field.cast` schema derivation: spike, then implementation or the `preRegistered` fallback | 2 | 2.0 | 2 | 2.25 | PR-7a, A-4, D3 |
+| PR-8 | `field.include` and `ReplaceField` include translator (replaces B-F) | 2 | 1.25 | 2 | 1.5 | #3355, A-4 |
+| PR-9 | Header SMT translators with the guards and expected-failure tests of item 6 (`DropHeaders`, `InsertHeader`, `HeaderFrom`, `HeaderToValue`), `ByLogicalTableRouter`, `SchemaChangeEventFilter` (replaces B-B's translators) | 2 | 2.75 | 2 | 3.0 | PR-0, #3355, A-4, #380 |
+| PR-10 | `cdc.changed_fields` and the `ExtractChangedRecordState` translator | 2 | 1.5 | 2 | 1.75 | #3355, A-4, #380 |
+| PR-11 | `timezone.convert` and the `TimezoneConverter` translator (or the processor only) | 2 | 1.75 | 2 | 2.0 | PR-4, PR-5, #3355, A-4 |
+| PR-12 | Kafka source `kafka.value.null` marker outside mirror mode (connector repo), then the `RecordIsTombstone` sink-chain translator | 2 | 1.0 | 2 | 1.25 | D6, #3355 |
+| PR-13 | `json.query` | 2 | 2.0 | 2 | 2.25 | D5, A-4 |
+| PR-14 | `compress`, `decompress` | 2 | 1.25 | 2 | 1.5 | A-4 |
+| PR-15 | `xml.decode`, `csv.decode` | 2 | 2.0 | 2 | 2.25 | A-4 |
+| PR-16 | `grok.parse` | 2 | 1.25 | 2 | 1.5 | A-4 |
+| PR-17 | `protobuf.encode` | 2 | 1.5 | 2 | 1.75 | A-4 |
+| PR-18 | `json.validate` | 2 | 1.0 | 2 | 1.25 | the `jsonschema.*` implementation, A-4 |
 | PR-19 | `log` | 3 | 0.5 | 2 | 0.75 | none |
 | PR-20 | Cross-cutting docs: SMT matrix, `llms.txt`, cookbook recipes, catalog inventory rows, ROADMAP lines | 3 | 1.5 | 2 | 1.75 | per wave |
-| Total | 22 PRs (1 Tier 1, 18 Tier 2, 3 Tier 3) | | 36.0 | | 41.75 | |
+| Total | 21 PRs (18 Tier 2, 3 Tier 3; no Tier 1 PR in this plan) | | 34.75 | | 40.0 | |
+
+PR-1 of the first revision (the Kafka destination header write) is removed: it is #380 and is not scheduled here.
 
 Order. **Outbox first, then the timestamp pair, mask and Cast**, as requested:
 
-1. PR-0, PR-1 and PR-2 in parallel (PR-2 needs nothing). PR-3 when PR-1, PR-2, #3355 and A-4 are in.
-2. PR-4, PR-5 (timestamp), PR-6 (mask), PR-7a (cast). PR-4 and PR-6 can start before #3355 is green; their
-   translators cannot merge until it is.
+1. Prerequisites owned elsewhere: #3355, A-4 and #380. PR-0 and PR-2 can start now; PR-2 merges after A-4.
+   PR-3 merges when PR-2, #3355, A-4 and #380 are in.
+2. PR-4, PR-5 (timestamp), PR-6 (mask), PR-7a (cast). Each processor may merge once A-4 is in; its translator waits for
+   #3355.
 3. PR-8, PR-9, PR-10, then PR-7b, PR-11, PR-12.
 4. Wave 2 (PR-13 to PR-19) is independent and can interleave; `json.query` first because it is the Bento question
    the catalog inventory has open ("Needs a decision", `catalog-inventory.md:374`).
 
 The total overlaps Part B of the 20261110 plan. This plan replaces B-B (header translators), B-D1 to B-D3 (timestamp and
 cast), B-E (`EventRouter`) and B-F (`include`), whose estimates were 2.75, 1.25, 2.25, 2.25, 2.25 and 1.5 (12.25); the
-equivalent here is PR-2, 3, 4, 5, 7a, 7b, 8, 9, 10, 11 (22.5, mask excluded), because it adds the processors those
-entries assumed existed and the timezone and header-SMT work they scoped more narrowly. B-A, B-C1 to B-C3, B-G, B-H and B-I are unchanged and not counted
-here except through PR-1. If DeVaris wants this inside v0.23, the cut is PR-0 to PR-9; everything after moves to
-v0.24 per the ROADMAP rule that an item that misses a release moves on with a note.
+equivalent here is PR-2, 3, 4, 5, 7a, 7b, 8, 9, 10, 11 (22.75, mask excluded), because it adds the processors those
+entries assumed existed and the timezone and header-SMT work they scoped more narrowly. B-A is superseded by #380.
+B-C1 to B-C3, B-G, B-H and B-I are unchanged and not counted here.
+
+Release cut. The review's estimate of the work this document could put in v0.23 is 23.75 agent-days against a 10-day
+window, so the cut is deliberately small: see D8.
 
 ## Open decisions for DeVaris
 
 | # | Decision | Recommendation |
 | --- | --- | --- |
-| D1 | How processors deliver headers to the Kafka destination: (a) the destination writes `kafka.header.*` metadata as headers outside mirror mode (B-A of the 20261110 plan); (b) processors emit the existing plan frame (`destination/plan.go`); (c) mirror mode only | (a). The plan frame carries no partition, is a JSON blob in the payload that would hide the record from the next processor, and is tied to `debezium.encode` ("a protocol field replaces it later", `plan.go:45`). (c) cannot serve Postgres CDC. (a) is Tier 1 and needs your sign-off |
+| D1 | How processors get headers to Kafka. Today the destination silently drops them outside mirror mode (#380). (a) Fix the destination so `kafka.header.*` metadata is written as headers by default (what #380 asks for); (b) processors emit the existing plan frame (`destination/plan.go`); (c) mirror mode only | (a), already filed as #380 and fixed independently of this document. Under the October rules a silent drop is fixed, not documented, so writing headers is the default and not a default-off option; any opt-out must be named for what it drops. This document follows whatever contract #380 lands (prefix, repeated keys, coded error). (b) is rejected: no partition, a JSON blob in the payload that hides the record from the next processor, tied to `debezium.encode` ("a protocol field replaces it later", `plan.go:45`). (c) cannot serve Postgres CDC. Nothing to decide here except that this plan waits for #380 |
 | D2 | Strictness of `Cast`, `TimestampConverter` and `MaskField`: halt where Kafka Connect would lose data silently, reported as `kc.smt_stricter`; or add a loudly named `allowLossy*` opt-in | Strict only, no opt-in in v1. A user who wants the lossy behaviour can say so when they hit it. `migrate` never emits an opt-in |
 | D3 | `Cast` on schema-carrying sides: registry derivation under a required new subject (PR-7b), or only the `preRegistered` fallback | Start with the spike and take the fallback if the SDK cannot accept an output schema. Avro-sink users are the minority of first migrations |
 | D4 | `outbox.route` update behaviour default: `fail` (this doc) or Debezium's `warn` (skip and log) | `fail` for the processor; the translator writes the explicit value so a migrated pipeline matches its Debezium config. A skip is a drop, and the rules say a drop needs an explicit, named opt-in |
 | D5 | jq and JMESPath dependencies: add `itchyny/gojq` and a JMESPath library to the engine binary | Yes for jq. For JMESPath, ship only if you want parity with the personal repo; Bento lists both but JMESPath adds a second sandbox surface for little. Default recommendation: jq now, JMESPath on request |
 | D6 | `RecordIsTombstone` in Kafka sink chains: translator requires `emitMirrorMetadata`, or a connector PR adds a non-mirror marker | The connector marker (PR-12) |
-| D7 | Rebuild `json.query` inside this repo, or adopt the personal repo as a labs processor with the fixes | In this repo as a built-in. The three personal processors are not registry-published and silent-drop today; moving them means owning the fixes anyway |
-| D8 | Release cut: PR-0 to PR-9 in v0.23, rest in v0.24 | Yes; the outbox pattern is the migration most likely to be blocked, and the rest are additive |
+| D7 | Rebuild `json.query` inside this repo, or adopt the personal repo as a labs processor with the fixes | In this repo as a built-in. The personal processor silently drops a failing record (`processor.go:116-130`, confirmed in review), which is the reason it cannot be adopted as it is; moving it would mean owning the fixes anyway |
+| D8 | Release cut. v0.23 commits only to #3355, A-4 and PR-0, with PR-2 (`outbox.route`) as a stretch; everything else moves to v0.24 | Yes. The review's estimate for the larger cut was 23.75 agent-days against a 10-day window, and #3355 and A-4 gate every translator and every failing processor, so committing more would promise PRs that cannot merge. Items that miss the release move on with a note (ROADMAP rule) |
+| D9 | Header SMTs for repeated and typed headers (item 6 gaps): a header-list representation and header processors, or an option on `field.set`, or leave them blocking | Leave them blocking (`kc.smt_header_single_valued`) in v0.24; decide after #380 shows how the destination represents repeated keys and bytes |
 
 ## UNVERIFIED, collected
 
 - Every Kafka Connect and Debezium behaviour stated for null, missing, narrowing, timezone, header encoding and key
   serialization. The oracle is the authority; none of it was run for this document. I ran only: the sprig expression
-  (above), the file and line reads cited, and the web fetches cited with dates.
-- `field.exclude` of a `.Metadata` key and the dotted-key reference forms (PR-0).
+  and the
+  `.Metadata` behaviours of `field.exclude`, `field.rename` and `field.set` (above), the file and line reads cited,
+  and the
+  web fetches cited with dates.
 - `SchemaChangeEventFilter` options and behaviour; whether Conduit's MySQL source emits DDL records.
-- Whether processor-sdk v0.10.2 lets a built-in processor read the decoded schema and supply an output schema (PR-7b spike).
+- Whether processor-sdk v0.10.2 lets a built-in processor read the decoded schema and supply an output schema (PR-7b
+  spike).
 - gojq's current sandboxing API and the JMESPath library choice and licence.
 - Whether the oracle capture works at all at the pinned versions (#3355 is open).
 - The Kafka destination's behaviour on a delete record with a nil value for the outbox tombstone option.
@@ -746,6 +835,7 @@ v0.24 per the ROADMAP rule that an item that misses a release moves on with a no
 - `docs/design-documents/20261203-bento-redpanda-connect-adapter.md`
 - `docs/design-documents/20261203-json-schema-registry-support.md`
 - `docs/design-documents/20261203-kafka-connect-jar-host.md`
-- `docs/architecture-decision-records/20260704-no-bespoke-dsl.md`, `20261008-state-layer-scope-windows-and-bounded-lateness.md`
+- `docs/architecture-decision-records/20260704-no-bespoke-dsl.md`,
+  `20261008-state-layer-scope-windows-and-bounded-lateness.md`
 - `docs/catalog-inventory.md` (lines 272-312, 333-400, 424)
 - Issues: #2960, #3355, #1937, #2862
