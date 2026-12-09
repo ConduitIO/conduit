@@ -67,6 +67,7 @@ var dischargedBlockers = map[string]bool{
 
 const (
 	eventDispatch   = "workflow_dispatch"
+	eventSchedule   = "schedule"
 	servicesSecrets = "secrets"
 	labsRepo        = "ConduitIO/labs-acceptance"
 	matrixSchemaVer = 1
@@ -279,7 +280,7 @@ func bindRun(e ManifestEntry, m MatrixFile, run RunInfo) []string {
 	if run.HeadRepository.FullName != labsRepo {
 		p = append(p, "run is not from "+labsRepo+" itself")
 	}
-	if run.Event != "schedule" && run.Event != eventDispatch {
+	if run.Event != eventSchedule && run.Event != eventDispatch {
 		p = append(p, "run was triggered by "+Sanitize(run.Event)+"; only schedule and workflow_dispatch count")
 	}
 	if run.HeadBranch != "main" {

@@ -159,14 +159,13 @@ func loadInput(manifest, registerPath, movedPath, prevPath, nowS string) (labsca
 			return in, fmt.Errorf("moved: %w", err)
 		}
 	}
-	if f, err := os.Open(prevPath); err == nil {
-		prev, derr := labscatalog.DecodeListing(f)
-		f.Close()
-		if derr != nil {
-			return in, fmt.Errorf("previous listing: %w", derr)
-		}
-		in.Prev = &prev
+	// The previous listing is main's committed file: content a reviewed pull request put there. Nothing
+	// mutable outside main (a state branch, an artifact) is read for listing status.
+	prev, err := readListing(prevPath)
+	if err != nil {
+		return in, fmt.Errorf("previous listing: %w", err)
 	}
+	in.Prev = prev
 	return in, nil
 }
 
@@ -188,23 +187,35 @@ func loadBundles(in *labscatalog.Input, matrixDir, runs string) error {
 			byID[fmt.Sprint(r.ID)] = r
 		}
 	}
+	in.Earlier = map[string][]labscatalog.RunBundle{}
 	for _, e := range in.Manifest {
 		if !e.Runnable() {
 			continue
 		}
-		// #nosec G304 G703 -- the directory is the operator's own flag and the file name is fixed by the entry name, which ParseManifest restricts to [a-z0-9-].
-		f, err := os.Open(filepath.Join(matrixDir, "matrix-"+e.Name(), "matrix.json"))
-		if err != nil {
-			continue
+		// One directory per run: matrix-<name>/<run id>/matrix.json. The name is restricted to [a-z0-9-] by
+		// ParseManifest; the run id directory names are only globbed, and the matrix inside is bound to the API's
+		// description of the run it names, never to the directory.
+		paths, _ := filepath.Glob(filepath.Join(matrixDir, "matrix-"+e.Name(), "*", "matrix.json"))
+		var bundles []labscatalog.RunBundle
+		for _, p := range paths {
+			f, err := os.Open(p) // #nosec G304 G703 -- see above
+			if err != nil {
+				continue
+			}
+			m, derr := labscatalog.DecodeMatrix(f)
+			f.Close()
+			if derr != nil {
+				fmt.Fprintf(os.Stderr, "%s: %v\n", e.Repo, derr)
+				continue
+			}
+			id := m.RunURL[strings.LastIndex(m.RunURL, "/")+1:]
+			bundles = append(bundles, labscatalog.RunBundle{Matrix: m, Run: byID[id]})
 		}
-		m, derr := labscatalog.DecodeMatrix(f)
-		f.Close()
-		if derr != nil {
-			fmt.Fprintf(os.Stderr, "%s: %v\n", e.Repo, derr)
-			continue
+		sort.SliceStable(bundles, func(i, j int) bool { return bundles[i].Run.CreatedAt.Before(bundles[j].Run.CreatedAt) })
+		if n := len(bundles); n > 0 {
+			in.Bundles[e.Repo] = bundles[n-1]
+			in.Earlier[e.Repo] = bundles[:n-1]
 		}
-		id := m.RunURL[strings.LastIndex(m.RunURL, "/")+1:]
-		in.Bundles[e.Repo] = labscatalog.RunBundle{Matrix: m, Run: byID[id]}
 	}
 	return nil
 }
@@ -274,4 +285,21 @@ func ratchet(args []string) error {
 	}
 	fmt.Printf("ratchet ok: %d listed before, %d after\n", b.Listed, h.Listed)
 	return nil
+}
+
+// readListing reads a listing; a file that does not exist is nil, not an error.
+func readListing(path string) (*labscatalog.Listing, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer f.Close()
+	l, err := labscatalog.DecodeListing(f)
+	if err != nil {
+		return nil, err
+	}
+	return &l, nil
 }

@@ -68,8 +68,17 @@ jobs:
         #
         # RAPID_CHECKS: property tests (pgregory.net/rapid) run a small, fixed
         # number of cases here; property-nightly.yml runs many more.
+        #
+        # LABSCATALOG_BOT_PR and LABSCATALOG_ALLOW_DELIST: internal/labscatalog's tests fail any PR that changes
+        # docs/catalog/labs-acceptance.json unless it is the bot's: opened by github-actions[bot] from the branch
+        # bot/labs-acceptance (labs-acceptance-publish.yml); the bot's PR may change only the two generated listing
+        # files (anyone with write access can push onto that branch). ALLOW_DELIST additionally needs the label
+        # delist-bot and lets the listed count fall, each drop with a de-listing record. Values come from the event
+        # payload through env, never interpolated into a script.
         env:
           RAPID_CHECKS: "100"
+          LABSCATALOG_BOT_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.user.login == 'github-actions[bot]' && github.event.pull_request.head.ref == 'bot/labs-acceptance' }}
+          LABSCATALOG_ALLOW_DELIST: ${{ github.event_name == 'pull_request' && github.event.pull_request.user.login == 'github-actions[bot]' && github.event.pull_request.head.ref == 'bot/labs-acceptance' && contains(github.event.pull_request.labels.*.name, 'delist-bot') }}
         run: |
           # Resource sampler: lets the next runner kill be diagnosed from the log.
           ( while sleep 10; do echo "MEMSAMPLE $(date -u +%T) $(free -m | awk 'NR==2{print "used="$3" avail="$7} NR==3{print "swap="$3}' | tr '\n' ' ') top: $(ps -eo rss,args --sort=-rss | sed -n 2,4p | awk '{printf "%dMB:%s ", $1/1024, $2}' | sed 's#/home/runner/work/conduit/conduit/##g')"; done ) &
