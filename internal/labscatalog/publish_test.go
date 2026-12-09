@@ -61,7 +61,7 @@ func bundle(e ManifestEntry, mSHA, outcome string, id int64, ran time.Time) RunB
 	}
 	r := RunInfo{
 		ID: id, Path: ".github/workflows/entry-" + e.Name() + ".yml", Event: "schedule", HeadBranch: "main", HeadSHA: hexC,
-		Status: "completed", Conclusion: "success", HTMLURL: url, CreatedAt: ran, ManifestSHA256: mSHA,
+		Status: "completed", Conclusion: "success", HTMLURL: url, CreatedAt: ran, ManifestSHA256: mSHA, OnMain: true,
 	}
 	r.HeadRepository.FullName = "ConduitIO/labs-acceptance"
 	return RunBundle{Matrix: m, Run: r}
@@ -127,24 +127,25 @@ func TestBindRefusesAnythingButTheEntrysOwnScheduledRun(t *testing.T) {
 	e := entry("rabbitmq")
 	good := bundle(e, msha, OutcomePass, 11, t0)
 	mut := map[string]func(*RunBundle){
-		"workflow of another entry": func(b *RunBundle) { b.Run.Path = ".github/workflows/entry-nats-pubsub.yml" },
-		"pull request run":          func(b *RunBundle) { b.Run.Event = "pull_request" },
-		"push run":                  func(b *RunBundle) { b.Run.Event = "push" },
-		"feature branch":            func(b *RunBundle) { b.Run.HeadBranch = "feat/x" },
-		"fork":                      func(b *RunBundle) { b.Run.HeadRepository.FullName = "evil/labs-acceptance" },
-		"not completed":             func(b *RunBundle) { b.Run.Status = "in_progress" },
-		"cancelled":                 func(b *RunBundle) { b.Run.Conclusion = "cancelled" },
-		"run id differs from url":   func(b *RunBundle) { b.Run.ID = 12 },
-		"url of another repo":       func(b *RunBundle) { b.Matrix.RunURL = "https://github.com/evil/labs-acceptance/actions/runs/11" },
-		"manifest differs":          func(b *RunBundle) { b.Matrix.ManifestSHA256 = strings.Repeat("0", 64) },
-		"no manifest digest":        func(b *RunBundle) { b.Run.ManifestSHA256 = "" },
-		"other entry":               func(b *RunBundle) { b.Matrix.Entry = "conduitio-labs/conduit-connector-sftp" },
-		"unknown blocker":           func(b *RunBundle) { b.Matrix.PublishBlockers = append(b.Matrix.PublishBlockers, "a new upstream gate") },
-		"row for another repo":      func(b *RunBundle) { b.Matrix.Entries[0].Repo = "conduitio-labs/conduit-connector-sftp" },
-		"row at another commit":     func(b *RunBundle) { b.Matrix.Entries[0].Commit = strings.Repeat("b", 40) },
-		"row suite differs":         func(b *RunBundle) { b.Matrix.Entries[0].Suite = "v2" },
-		"claims integrity outcome":  func(b *RunBundle) { b.Matrix.Entries[0].Outcome = OutcomeIntegrity },
-		"claims an invented one":    func(b *RunBundle) { b.Matrix.Entries[0].Outcome = "passed" },
+		"workflow of another entry":     func(b *RunBundle) { b.Run.Path = ".github/workflows/entry-nats-pubsub.yml" },
+		"pull request run":              func(b *RunBundle) { b.Run.Event = "pull_request" },
+		"dispatch of a commit off main": func(b *RunBundle) { b.Run.Event, b.Run.OnMain = "workflow_dispatch", false },
+		"push run":                      func(b *RunBundle) { b.Run.Event = "push" },
+		"feature branch":                func(b *RunBundle) { b.Run.HeadBranch = "feat/x" },
+		"fork":                          func(b *RunBundle) { b.Run.HeadRepository.FullName = "evil/labs-acceptance" },
+		"not completed":                 func(b *RunBundle) { b.Run.Status = "in_progress" },
+		"cancelled":                     func(b *RunBundle) { b.Run.Conclusion = "cancelled" },
+		"run id differs from url":       func(b *RunBundle) { b.Run.ID = 12 },
+		"url of another repo":           func(b *RunBundle) { b.Matrix.RunURL = "https://github.com/evil/labs-acceptance/actions/runs/11" },
+		"manifest differs":              func(b *RunBundle) { b.Matrix.ManifestSHA256 = strings.Repeat("0", 64) },
+		"no manifest digest":            func(b *RunBundle) { b.Run.ManifestSHA256 = "" },
+		"other entry":                   func(b *RunBundle) { b.Matrix.Entry = "conduitio-labs/conduit-connector-sftp" },
+		"unknown blocker":               func(b *RunBundle) { b.Matrix.PublishBlockers = append(b.Matrix.PublishBlockers, "a new upstream gate") },
+		"row for another repo":          func(b *RunBundle) { b.Matrix.Entries[0].Repo = "conduitio-labs/conduit-connector-sftp" },
+		"row at another commit":         func(b *RunBundle) { b.Matrix.Entries[0].Commit = strings.Repeat("b", 40) },
+		"row suite differs":             func(b *RunBundle) { b.Matrix.Entries[0].Suite = "v2" },
+		"claims integrity outcome":      func(b *RunBundle) { b.Matrix.Entries[0].Outcome = OutcomeIntegrity },
+		"claims an invented one":        func(b *RunBundle) { b.Matrix.Entries[0].Outcome = "passed" },
 		"result from another run": func(b *RunBundle) {
 			b.Matrix.Entries[0].Result.RunURL = "https://github.com/ConduitIO/labs-acceptance/actions/runs/99"
 		},
@@ -482,5 +483,22 @@ func TestPinMoveUnlistsUntilARunAtTheNewPin(t *testing.T) {
 	bad.Connectors[0].Commit = moved.Commit
 	if len(Verify(bad, nil)) == 0 {
 		t.Error("Verify accepted listed=true with a conformance commit that differs from the row")
+	}
+}
+
+func TestDispatchBindsOnlyWhenOnMain(t *testing.T) {
+	e := entry("rabbitmq")
+	b := bundle(e, msha, OutcomePass, 11, t0)
+	b.Run.Event = "workflow_dispatch"
+	if p := Bind(e, b.Matrix, b.Run); len(p) != 0 {
+		t.Fatalf("a dispatch of a commit on main does not bind: %v", p)
+	}
+	b.Run.OnMain = false // a tag named main on an unreviewed commit reports head_branch main
+	if len(Bind(e, b.Matrix, b.Run)) == 0 {
+		t.Fatal("a dispatch whose head_sha is not on main bound")
+	}
+	l, _ := Publish(input(nil, t0, map[string]RunBundle{e.Repo: b}, nil, e))
+	if l.Connectors[0].Listed {
+		t.Fatal("a forged dispatch listed the connector")
 	}
 }

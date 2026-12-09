@@ -66,6 +66,7 @@ var dischargedBlockers = map[string]bool{
 }
 
 const (
+	eventDispatch   = "workflow_dispatch"
 	servicesSecrets = "secrets"
 	labsRepo        = "ConduitIO/labs-acceptance"
 	matrixSchemaVer = 1
@@ -218,6 +219,12 @@ type RunInfo struct {
 	// manifest.yaml read from git at HeadSHA. It is the trusted side of the
 	// comparison with the digest the artifact claims.
 	ManifestSHA256 string `json:"manifest_sha256"`
+	// OnMain is added by the pull job, not the API: true only when the run's
+	// head_sha is reachable from refs/heads/main (the compare API reports main as
+	// ahead of, or identical to, head_sha). A workflow_dispatch run counts only
+	// with it: head_branch is a name, and a tag named main on an unreviewed
+	// commit reports the same name.
+	OnMain bool `json:"on_main"`
 }
 
 // Bind ties a matrix to the one workflow run dedicated to its entry. Each entry
@@ -272,11 +279,14 @@ func bindRun(e ManifestEntry, m MatrixFile, run RunInfo) []string {
 	if run.HeadRepository.FullName != labsRepo {
 		p = append(p, "run is not from "+labsRepo+" itself")
 	}
-	if run.Event != "schedule" && run.Event != "workflow_dispatch" {
+	if run.Event != "schedule" && run.Event != eventDispatch {
 		p = append(p, "run was triggered by "+Sanitize(run.Event)+"; only schedule and workflow_dispatch count")
 	}
 	if run.HeadBranch != "main" {
 		p = append(p, "run is of branch "+Sanitize(run.HeadBranch)+", not main")
+	}
+	if run.Event == eventDispatch && !run.OnMain {
+		p = append(p, "a manual run counts only when its head commit is reachable from refs/heads/main, and this one's is not (a tag or a branch off main)")
 	}
 	if run.Status != "completed" || (run.Conclusion != "success" && run.Conclusion != "failure") {
 		p = append(p, "run did not complete (status "+Sanitize(run.Status)+", conclusion "+Sanitize(run.Conclusion)+")")

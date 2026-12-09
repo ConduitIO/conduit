@@ -17,10 +17,13 @@ package labscatalog
 import (
 	"bytes"
 	"context"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/matryer/is"
 )
 
@@ -115,26 +118,61 @@ func TestCheckGapEdit(t *testing.T) {
 	}
 }
 
+// errNoBaseRegister is the one known case where there is nothing to compare
+// against: the base commit exists and does not have the register yet.
+var errNoBaseRegister = cerrors.New("the base commit has no register")
+
+// baseRegister reads catalog/integrity-gaps.yaml at ref in the repository at
+// dir. It fails closed: an unresolvable ref or any git failure is an error, and
+// only a resolvable ref whose tree lacks the file returns errNoBaseRegister.
+func baseRegister(dir, ref string) ([]byte, error) {
+	git := func(args ...string) ([]byte, error) {
+		cmd := exec.CommandContext(context.Background(), "git", args...)
+		cmd.Dir = dir
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		out, err := cmd.Output()
+		if err != nil {
+			return nil, cerrors.Errorf("git %v: %w: %s", args, err, strings.TrimSpace(stderr.String()))
+		}
+		return out, nil
+	}
+	if _, err := git("rev-parse", "--verify", "--quiet", ref+"^{commit}"); err != nil {
+		return nil, err
+	}
+	// ls-tree distinguishes "no such path" (empty output, exit 0) from a failure.
+	out, err := git("ls-tree", ref, "catalog/integrity-gaps.yaml")
+	if err != nil {
+		return nil, err
+	}
+	if len(bytes.TrimSpace(out)) == 0 {
+		return nil, errNoBaseRegister
+	}
+	return git("show", ref+":catalog/integrity-gaps.yaml")
+}
+
 // TestRegisterEditAgainstBase runs CheckGapEdit in the required test job: the
 // register in the tree is compared with the register of the commit the change is
-// built on (the first parent of the merge commit CI checks out, else
-// origin/main). A deleted, reclassified or reopened row fails the job. When no
-// base is reachable (a shallow local clone) it skips; CI has one.
+// built on (the first parent of the merge commit CI checks out). A deleted,
+// reclassified or reopened row fails the job. It fails closed: if no base can be
+// read the test fails, except where the base commit exists and has no register.
+// Locally, with no merge commit, set LABSCATALOG_BASE to the ref to compare with.
 func TestRegisterEditAgainstBase(t *testing.T) {
-	var base []byte
-	for _, ref := range []string{"HEAD^1", "origin/main"} {
-		out, err := exec.CommandContext(context.Background(), "git", "show", ref+":catalog/integrity-gaps.yaml").Output()
-		if err == nil {
-			base = out
-			break
-		}
+	ref := os.Getenv("LABSCATALOG_BASE")
+	if ref == "" {
+		ref = "HEAD^1"
 	}
-	if base == nil {
-		t.Skip("no base commit reachable")
+	base, err := baseRegister("../..", ref)
+	if cerrors.Is(err, errNoBaseRegister) {
+		t.Log("the base commit has no register yet; nothing to compare")
+		return
+	}
+	if err != nil {
+		t.Fatalf("cannot read the base register (set LABSCATALOG_BASE=origin/main when not on a merge commit): %v", err)
 	}
 	b, err := ParseRegister(bytes.NewReader(base))
 	if err != nil {
-		t.Skipf("base register not parseable by this version: %v", err)
+		t.Fatalf("base register does not parse: %v", err)
 	}
 	head, err := LoadRegister("../../catalog/integrity-gaps.yaml")
 	if err != nil {
@@ -142,6 +180,35 @@ func TestRegisterEditAgainstBase(t *testing.T) {
 	}
 	if p := CheckGapEdit(b, head); len(p) > 0 {
 		t.Fatalf("forbidden register edits against the base commit: %v", p)
+	}
+}
+
+// TestBaseRegisterFailsClosed: an unreadable base is an error, and only a
+// commit without the file is the tolerated case.
+func TestBaseRegisterFailsClosed(t *testing.T) {
+	if _, err := baseRegister(t.TempDir(), "HEAD^1"); err == nil || cerrors.Is(err, errNoBaseRegister) {
+		t.Fatalf("a directory that is not a repository was tolerated: %v", err)
+	}
+	repo := t.TempDir()
+	run := func(args ...string) {
+		cmd := exec.CommandContext(context.Background(), "git", args...)
+		cmd.Dir = repo
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@x", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@x")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	run("init", "-q")
+	if err := os.WriteFile(filepath.Join(repo, "x"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run("add", "x")
+	run("commit", "-q", "-m", "no register")
+	if _, err := baseRegister(repo, "HEAD"); !cerrors.Is(err, errNoBaseRegister) {
+		t.Fatalf("a base without the register: got %v, want errNoBaseRegister", err)
+	}
+	if _, err := baseRegister(repo, "HEAD^1"); err == nil || cerrors.Is(err, errNoBaseRegister) {
+		t.Fatalf("a ref that does not resolve was tolerated: %v", err)
 	}
 }
 
