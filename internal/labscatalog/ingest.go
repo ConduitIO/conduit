@@ -44,6 +44,8 @@ const (
 	OutcomeTimeout    = "timeout"
 	OutcomePending    = "pending"
 	OutcomeInfraFail  = "infra-failed"
+	// OutcomeUnlisted is a manifest decision (unlisted: <reason>), never read from a matrix.
+	OutcomeUnlisted = "unlisted"
 	// OutcomeIntegrity is assigned here, never read from a matrix: an open row of
 	// the register overrides every other outcome, including pass.
 	OutcomeIntegrity = "data-integrity-open"
@@ -52,7 +54,7 @@ const (
 // AllOutcomes is every outcome in display order.
 var AllOutcomes = []string{
 	OutcomePass, OutcomePassWaived, OutcomeAtMostOnce, OutcomeIntegrity, OutcomeFail, OutcomeFlaky,
-	OutcomeSkipped, OutcomeNoTest, OutcomeFake, OutcomeTimeout, OutcomeBuildFail, OutcomeInfraFail, OutcomePending, OutcomeNeeds,
+	OutcomeSkipped, OutcomeNoTest, OutcomeFake, OutcomeTimeout, OutcomeBuildFail, OutcomeInfraFail, OutcomePending, OutcomeUnlisted, OutcomeNeeds,
 }
 
 // The two blockers labs-acceptance puts on every row until a consumer discharges
@@ -96,6 +98,8 @@ type ManifestEntry struct {
 	System   string `yaml:"system"`
 	Services string `yaml:"services"`
 	Delivery string `yaml:"delivery"`
+	// Unlisted is the manifest's decision that the connector is not evaluated, with the reason.
+	Unlisted string `yaml:"unlisted"`
 }
 
 // Name is the connector name without owner and prefix.
@@ -134,11 +138,14 @@ func ParseManifest(data []byte) ([]ManifestEntry, error) {
 // service-container entries are decided from the manifest alone, and no
 // workflow of their own exists for them.
 func (e ManifestEntry) Runnable() bool {
-	return e.Services != servicesSecrets && e.Services != "service-container" && e.Suite == "v1"
+	return e.Unlisted == "" && e.Services != servicesSecrets && e.Services != "service-container" && e.Suite == "v1"
 }
 
 // Undecided returns the outcome and reason of an entry the matrix does not run.
 func (e ManifestEntry) Undecided() (string, string) {
+	if e.Unlisted != "" {
+		return OutcomeUnlisted, Sanitize(e.Unlisted)
+	}
 	if e.Services == servicesSecrets {
 		return OutcomeNeeds, "needs credentials; the matrix holds none and never will"
 	}
@@ -327,7 +334,7 @@ func bindRow(e ManifestEntry, m MatrixFile) []string {
 // manifest, so neither is accepted from a matrix.
 func knownOutcome(o string) bool {
 	for _, k := range AllOutcomes {
-		if k == o && o != OutcomeIntegrity && o != OutcomeNeeds {
+		if k == o && o != OutcomeIntegrity && o != OutcomeNeeds && o != OutcomeUnlisted {
 			return true
 		}
 	}

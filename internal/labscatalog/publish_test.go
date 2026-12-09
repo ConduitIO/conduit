@@ -276,3 +276,26 @@ func TestDispatchBindsOnlyWhenOnMain(t *testing.T) {
 		t.Fatal("a forged dispatch listed the connector")
 	}
 }
+
+// An unlisted entry shows the manifest's reason, runs nothing, and a matrix claiming a result for it is ignored.
+func TestUnlistedEntryShowsItsReasonAndNeverLists(t *testing.T) {
+	is := is.New(t)
+	e := entry("db2")
+	e.Unlisted = "needs vendor driver (IBM clidriver, not an apt package); Db2 CDC is routed to the Kafka Connect JAR host"
+	l, _ := Publish(input(nil, t0, map[string]RunBundle{e.Repo: bundle(e, msha, OutcomePass, 11, t0)}, nil, e))
+	c := l.Connectors[0]
+	is.Equal(c.Outcome, OutcomeUnlisted)
+	is.True(!c.Listed)
+	is.True(strings.Contains(c.Reason, "clidriver"))
+	is.True(strings.Contains(strings.Join(c.Blockers, ";"), "clidriver"))
+	is.Equal(l.Counts[OutcomeUnlisted], 1)
+	is.Equal(Verify(l, nil), []string(nil))
+	// The page counts it and Verify checks the count: both iterate AllOutcomes.
+	is.True(strings.Contains(RenderMarkdown(l), "| unlisted | 1 |"))
+	bad := l
+	bad.Counts = map[string]int{OutcomeUnlisted: 5}
+	is.True(len(Verify(bad, nil)) > 0)
+	// A matrix that claims the unlisted outcome for a runnable entry is refused as unknown.
+	b := bundle(entry("x"), msha, OutcomeUnlisted, 12, t0)
+	is.True(len(Bind(entry("x"), b.Matrix, b.Run)) > 0)
+}
