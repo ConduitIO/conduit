@@ -17,7 +17,10 @@ out="${1:?usage: labs-acceptance-fetch.sh OUTDIR [REPO]}"
 repo="${2:-ConduitIO/labs-acceptance}"
 mkdir -p "$out"
 
-main_sha=$(gh api "repos/$repo/commits/main" --jq .sha)
+# Resolve the branch explicitly, once, to a sha, and use only the sha afterwards: a bare "main" is ambiguous
+# when a tag of that name exists, and a tag on an unreviewed commit would compare "identical" to itself.
+main_sha=$(gh api "repos/$repo/git/ref/heads/main" --jq .object.sha)
+case "$main_sha" in [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) ;; *) echo "cannot resolve refs/heads/main" >&2; exit 1;; esac
 gh api -H 'Accept: application/vnd.github.raw+json' "repos/$repo/contents/manifest.yaml?ref=$main_sha" >"$out/manifest.yaml"
 
 # Entries a workflow exists for: every workflow file entry-<name>.yml on main.
@@ -38,9 +41,9 @@ for name in $names; do
   if [ -z "${manifest_sha_at[$head_sha]:-}" ]; then
     manifest_sha_at[$head_sha]=$(gh api -H 'Accept: application/vnd.github.raw+json' "repos/$repo/contents/manifest.yaml?ref=$head_sha" | shasum -a 256 | cut -d' ' -f1)
   fi
-  # on_main: head_sha is reachable from refs/heads/main (compare head_sha...main says main is ahead or identical).
+  # on_main: head_sha is reachable from refs/heads/main (compare head_sha...<sha of refs/heads/main> says the branch is ahead or identical).
   # A tag named main on an unreviewed commit has head_branch "main" too; reachability is what proves it was reviewed.
-  cmp=$(gh api "repos/$repo/compare/$head_sha...main" --jq .status 2>/dev/null || echo unknown)
+  cmp=$(gh api "repos/$repo/compare/$head_sha...$main_sha" --jq .status 2>/dev/null || echo unknown)
   on_main=false
   if [ "$cmp" = identical ] || [ "$cmp" = ahead ]; then on_main=true; fi
   jq --argjson run "$(jq --arg m "${manifest_sha_at[$head_sha]}" --argjson om "$on_main" '{id,path,event,head_branch,head_sha,status,conclusion,html_url,created_at,head_repository:{full_name:.head_repository.full_name},manifest_sha256:$m,on_main:$om}' <<<"$run")" '. + [$run]' "$out/runs.json" >"$out/runs.json.tmp"
