@@ -16,6 +16,7 @@ package labscatalog
 
 import (
 	"bytes"
+	"context"
 	"os/exec"
 	"strings"
 	"testing"
@@ -122,7 +123,7 @@ func TestCheckGapEdit(t *testing.T) {
 func TestRegisterEditAgainstBase(t *testing.T) {
 	var base []byte
 	for _, ref := range []string{"HEAD^1", "origin/main"} {
-		out, err := exec.Command("git", "show", ref+":catalog/integrity-gaps.yaml").Output()
+		out, err := exec.CommandContext(context.Background(), "git", "show", ref+":catalog/integrity-gaps.yaml").Output()
 		if err == nil {
 			base = out
 			break
