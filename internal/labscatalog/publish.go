@@ -38,6 +38,8 @@ const (
 	DelistRegressed = "three-consecutive-non-pass"
 	DelistRemoved   = "removed-from-matrix"
 	DelistPinMoved  = "manifest-pin-moved"
+	// DelistNoEvidence: no bound pass at the current pin is in the window, whatever the previous listing said.
+	DelistNoEvidence = "no-bound-pass-in-window"
 )
 
 // Conformance is the optional, additive, display-only evidence block a listed
@@ -65,6 +67,10 @@ type Observation struct {
 	RunURL  string `json:"runURL"`
 	RanAt   string `json:"ranAt"`
 	Outcome string `json:"outcome"`
+	// Event is "schedule" or "workflow_dispatch". Only scheduled runs count toward
+	// the consecutive non-pass rule: anyone who can dispatch a workflow could
+	// otherwise push failing nights out of the window (or add failing ones).
+	Event string `json:"event,omitempty"`
 }
 
 // GapRef is an open integrity row as shown with a connector.
@@ -227,119 +233,138 @@ func Publish(in Input) (Listing, []string) {
 	return out, notes
 }
 
-// publishEntry decides one manifest entry: it returns the row, a de-listing
-// record if the row was listed and no longer is, notes, and the time of the
-// bound run it learned from (zero if none).
+// boundRun is one run that bound to its entry: the evidence a night's listing is
+// decided from. Nothing else is evidence, in particular not the previous listing.
+type boundRun struct {
+	url, event, outcome, reason, note, sdk, goTool, suiteRev string
+	ranAt                                                    time.Time
+}
+
+// publishEntry decides one manifest entry from this night's bound runs, the
+// manifest and the register. The previous listing (main's committed file) is
+// used for exactly one thing: noticing that a connector which was listed no
+// longer is, so the de-listing is recorded. It is never read for status, a streak
+// or evidence, so a hand-written pull request that marks a connector listed
+// changes nothing the next night decides.
 func publishEntry(in Input, e ManifestEntry, p Connector) (Connector, *DelistRecord, []string, time.Time) {
 	var notes []string
 	c := Connector{Repo: e.Repo, Name: e.Name(), Commit: e.Commit, Suite: e.Suite, Blockers: []string{}, OpenGaps: []GapRef{}, Observations: []Observation{}}
-	hadPrev := p.Repo != ""
-	if hadPrev {
-		// Carry the evidence of the last bound run until a newer one replaces it.
-		c.Outcome, c.Reason, c.Listed = p.Outcome, p.Reason, p.Listed
-		c.RunURL, c.RanAt, c.SDKVersion, c.GoToolchain, c.SuiteRev, c.DeliveryNote = p.RunURL, p.RanAt, p.SDKVersion, p.GoToolchain, p.SuiteRev, p.DeliveryNote
-		c.Observations = append(c.Observations, p.Observations...)
-		c.Conformance = p.Conformance
-	}
-	// A listing is carried over only with the evidence block a pass produced: a previous row that claims
-	// listed with no conformance block was never produced by this code and is not trusted.
-	wasListed := hadPrev && p.Listed && p.Conformance != nil
-	// A moved pin invalidates everything learned at the old commit: the streak, the
-	// evidence and the conformance block name a commit the manifest no longer
-	// pins. The connector is unlisted until a scheduled run at the new pin passes.
-	pinMoved := hadPrev && p.Commit != e.Commit
-	if pinMoved {
-		c.Observations = []Observation{}
-		c.Conformance = nil
-		c.RunURL, c.RanAt, c.SDKVersion, c.GoToolchain, c.SuiteRev, c.DeliveryNote = "", "", "", "", "", ""
-		c.Outcome, c.Reason = OutcomeInfraFail, "the manifest pin moved; no scheduled run at the new pin yet"
-	}
+	wasListed := p.Repo != "" && p.Listed
+	pinMoved := p.Repo != "" && p.Commit != e.Commit
 
-	var fresh bool
-	var seen time.Time
+	var runs []boundRun
+	var newest time.Time
 	if e.Runnable() {
 		var n []string
-		fresh, seen, n = ingestRun(in, e, &c)
+		runs, n = ingestRuns(in, e, &c)
 		notes = append(notes, n...)
-		switch {
-		case !fresh && !hadPrev:
-			c.Outcome, c.Reason = OutcomeInfraFail, "no bound result yet"
-		case !fresh:
-			notes = append(notes, e.Repo+": keeping the previous result, no bound run this time")
+		if len(runs) == 0 {
+			c.Outcome, c.Reason = OutcomeInfraFail, "no bound result in the window"
+			notes = append(notes, e.Repo+": no bound run in the window")
+		} else {
+			last := runs[len(runs)-1]
+			newest = last.ranAt
+			c.Outcome, c.Reason, c.DeliveryNote = last.outcome, last.reason, last.note
+			c.RunURL, c.RanAt = last.url, last.ranAt.UTC().Format(time.RFC3339)
+			c.SDKVersion, c.GoToolchain, c.SuiteRev = last.sdk, last.goTool, last.suiteRev
+			for _, r := range runs {
+				c.Observations = append(c.Observations, Observation{RunURL: r.url, RanAt: r.ranAt.UTC().Format(time.RFC3339), Outcome: r.outcome, Event: r.event})
+			}
 		}
 		if t, err := time.Parse(time.RFC3339, c.RanAt); err != nil || in.Now.Sub(t) > MaxAge {
 			c.Stale = true
 		}
 	} else {
 		c.Outcome, c.Reason = e.Undecided()
-		c.RunURL, c.RanAt, c.SDKVersion, c.GoToolchain, c.SuiteRev, c.DeliveryNote, c.Conformance = "", "", "", "", "", "", nil
 	}
-	c.NonPassStreak = trailingNonPass(c.Observations)
+	c.NonPassStreak = scheduledNonPassStreak(c.Observations)
 
 	// Integrity gate: an open row overrides every outcome, at once (design 1a).
 	gapIDs := applyGate(&c, in.Register)
 
-	c.Listed = decideListed(e, c, wasListed, fresh)
+	pass := newestPass(runs)
+	c.Listed = decideListed(e, c, pass != nil)
+	if c.Listed {
+		c.Conformance = &Conformance{Suite: e.Suite, SuiteRevision: pass.suiteRev, Commit: e.Commit, CheckedAt: pass.ranAt.UTC().Format(time.RFC3339), RunURL: pass.url}
+	}
 	var rec *DelistRecord
-	switch {
-	case wasListed && !c.Listed:
+	if wasListed && !c.Listed {
 		rec = &DelistRecord{Connector: e.Repo, At: in.Now.UTC().Format(time.RFC3339)}
 		switch {
 		case len(gapIDs) > 0:
 			rec.Reason, rec.GapIDs = DelistIntegrity, gapIDs
 		case pinMoved:
 			rec.Reason = DelistPinMoved
-		default:
+		case c.NonPassStreak >= DelistAfter:
 			rec.Reason = DelistRegressed
 			rec.RunURLs = lastRunURLs(c.Observations, DelistAfter)
+		default:
+			rec.Reason = DelistNoEvidence
 		}
 		notes = append(notes, e.Repo+": de-listed ("+rec.Reason+")")
-		c.Conformance = nil
-	case c.Listed && fresh && c.Outcome == OutcomePass:
-		c.Conformance = &Conformance{Suite: e.Suite, SuiteRevision: c.SuiteRev, Commit: e.Commit, CheckedAt: c.RanAt, RunURL: c.RunURL}
-	case !c.Listed:
-		c.Conformance = nil
 	}
 	c.Blockers = append(c.Blockers, blockersFor(e, c)...)
-	return c, rec, notes, seen
+	return c, rec, notes, newest
 }
 
-// ingestRun binds every run fetched for the entry (the latest in Bundles and the
-// earlier ones in Earlier) and folds the ones that bind into c, oldest first. The
-// observations behind "three consecutive non-pass" are therefore rebuilt every
-// night from the runs API's own record of the scheduled runs, not read from any
-// state a writer could push: the previous listing contributes only what a merged,
-// reviewed pull request put on main. An unbound run adds blockers and nothing
-// else: it is never evidence. It reports whether any run bound, the newest bound
-// run's time, and notes.
-func ingestRun(in Input, e ManifestEntry, c *Connector) (bool, time.Time, []string) {
+// newestPass is the newest bound pass in the window, or nil.
+func newestPass(runs []boundRun) *boundRun {
+	for i := len(runs) - 1; i >= 0; i-- {
+		if runs[i].outcome == OutcomePass {
+			return &runs[i]
+		}
+	}
+	return nil
+}
+
+// ingestRuns binds every run fetched for the entry (the latest in Bundles and the
+// earlier ones in Earlier) and returns the ones that bind, oldest first. A run
+// that does not bind adds a blocker and is nothing else: it is never evidence.
+func ingestRuns(in Input, e ManifestEntry, c *Connector) ([]boundRun, []string) {
 	bs := append([]RunBundle(nil), in.Earlier[e.Repo]...)
 	if b, ok := in.Bundles[e.Repo]; ok {
 		bs = append(bs, b)
 	}
 	if len(bs) == 0 {
 		c.Blockers = append(c.Blockers, "no run was fetched for this entry")
-		return false, time.Time{}, []string{e.Repo + ": no run fetched"}
+		return nil, []string{e.Repo + ": no run fetched"}
 	}
-	sort.SliceStable(bs, func(i, j int) bool { return runTime(bs[i]).Before(runTime(bs[j])) })
 	var notes []string
-	var newest time.Time
-	bound := false
+	var runs []boundRun
+	seen := map[string]bool{}
 	for _, b := range bs {
-		ok, t, n := ingestOne(in, e, c, b)
-		notes = append(notes, n...)
-		if ok {
-			bound = true
-			if t.After(newest) {
-				newest = t
+		if p := Bind(e, b.Matrix, b.Run); len(p) > 0 {
+			for _, x := range p {
+				c.Blockers = append(c.Blockers, "run not bound: "+x)
 			}
+			notes = append(notes, e.Repo+": run not bound: "+strings.Join(p, "; "))
+			continue
 		}
+		ranAt := runTime(b)
+		if ranAt.After(in.Now.Add(time.Hour)) {
+			c.Blockers = append(c.Blockers, "run is dated in the future")
+			notes = append(notes, e.Repo+": run is dated in the future")
+			continue
+		}
+		row := b.Matrix.Entries[0]
+		r := boundRun{
+			url: b.Matrix.RunURL, event: b.Run.Event, outcome: row.Outcome, reason: Sanitize(row.Reason),
+			note: sanitizeN(row.DeliveryNote, maxNote), ranAt: ranAt,
+		}
+		if row.Result != nil {
+			r.sdk, r.goTool, r.suiteRev = cleanVersion(row.Result.SDKVersion), cleanToolchain(row.Result.GoToolchain), cleanRevision(row.Result.AcceptanceSuite.Revision)
+		}
+		if seen[r.url] {
+			continue // the same run fetched twice counts once
+		}
+		seen[r.url] = true
+		runs = append(runs, r)
 	}
-	sort.SliceStable(c.Observations, func(i, j int) bool { return c.Observations[i].RanAt < c.Observations[j].RanAt })
-	if len(c.Observations) > maxObservations {
-		c.Observations = c.Observations[len(c.Observations)-maxObservations:]
+	sort.SliceStable(runs, func(i, j int) bool { return runs[i].ranAt.Before(runs[j].ranAt) })
+	if len(runs) > maxObservations {
+		runs = runs[len(runs)-maxObservations:]
 	}
-	return bound, newest, notes
+	return runs, notes
 }
 
 // runTime is when a bundle's run produced its result, falling back to the API's
@@ -351,41 +376,6 @@ func runTime(b RunBundle) time.Time {
 		}
 	}
 	return b.Run.CreatedAt
-}
-
-// ingestOne binds one run and, if it binds, records it as an observation and, if
-// it is not older than the evidence c already holds, as the current evidence.
-func ingestOne(in Input, e ManifestEntry, c *Connector, b RunBundle) (bool, time.Time, []string) {
-	if p := Bind(e, b.Matrix, b.Run); len(p) > 0 {
-		for _, x := range p {
-			c.Blockers = append(c.Blockers, "run not bound: "+x)
-		}
-		return false, time.Time{}, []string{e.Repo + ": run not bound: " + strings.Join(p, "; ")}
-	}
-	row := b.Matrix.Entries[0]
-	ranAt := runTime(b)
-	if ranAt.After(in.Now.Add(time.Hour)) {
-		c.Blockers = append(c.Blockers, "run is dated in the future")
-		return false, time.Time{}, []string{e.Repo + ": run is dated in the future"}
-	}
-	url := b.Matrix.RunURL
-	if !hasObservation(c.Observations, url) {
-		c.Observations = append(c.Observations, Observation{RunURL: url, RanAt: ranAt.UTC().Format(time.RFC3339), Outcome: row.Outcome})
-	}
-	if cur, err := time.Parse(time.RFC3339, c.RanAt); err == nil && ranAt.Before(cur) {
-		return true, ranAt, nil // an older run than the evidence held: counted, not shown
-	}
-	c.Outcome, c.Reason = row.Outcome, Sanitize(row.Reason)
-	c.DeliveryNote = sanitizeN(row.DeliveryNote, maxNote)
-	c.RunURL = url
-	c.RanAt = ranAt.UTC().Format(time.RFC3339)
-	c.SDKVersion, c.GoToolchain, c.SuiteRev = "", "", ""
-	if row.Result != nil {
-		c.SDKVersion = cleanVersion(row.Result.SDKVersion)
-		c.GoToolchain = cleanToolchain(row.Result.GoToolchain)
-		c.SuiteRev = cleanRevision(row.Result.AcceptanceSuite.Revision)
-	}
-	return true, ranAt, nil
 }
 
 // applyGate marks the connector data-integrity-open when the register has an
@@ -403,25 +393,20 @@ func applyGate(c *Connector, reg Register) []string {
 	return ids
 }
 
-// decideListed is the whole listing rule. A connector is listed when its latest
-// bound run is a pass against the real system with nothing blocking, or when it
-// was listed and has not yet had DelistAfter consecutive non-pass observations
-// (a regression is waited out; an integrity gap is not).
-func decideListed(e ManifestEntry, c Connector, wasListed, fresh bool) bool {
+// decideListed is the whole listing rule, applied afresh every night to this
+// night's evidence: a connector is listed only when a bound pass at its current
+// pin is in the window, no open integrity row exists, and fewer than DelistAfter
+// scheduled runs in a row (the newest ones) were not a pass. A regression is
+// waited out (listed with a flag) because the pass is still in the window; an
+// integrity gap is not. No bound run at all is no evidence and no listing.
+func decideListed(e ManifestEntry, c Connector, hasPass bool) bool {
 	if len(c.OpenGaps) > 0 || c.Outcome == OutcomeIntegrity {
 		return false
 	}
-	if e.System == "fake" || !e.Runnable() || (e.Suite != "v1" && e.Suite != "v2") {
+	if e.System == "fake" || !e.Runnable() || e.Suite != "v1" {
 		return false
 	}
-	// A matrix whose run could not be bound this time keeps the previous standing; it does not create one.
-	if fresh && c.Outcome == OutcomePass && c.SuiteRev != "" && c.RunURL != "" && len(c.Observations) > 0 && c.Observations[len(c.Observations)-1].Outcome == OutcomePass {
-		return true
-	}
-	if wasListed && c.NonPassStreak < DelistAfter && len(c.Observations) > 0 {
-		return true
-	}
-	return false
+	return hasPass && c.NonPassStreak < DelistAfter
 }
 
 func blockersFor(e ManifestEntry, c Connector) []string {
@@ -437,8 +422,8 @@ func blockersFor(e ManifestEntry, c Connector) []string {
 		// The blockers already say why there is no bound result.
 	case c.Outcome != OutcomePass && !c.Listed:
 		b = append(b, "outcome is "+c.Outcome+": "+c.Reason)
-	case c.Listed && c.Outcome != OutcomePass:
-		b = append(b, "regressing: "+strconvI(c.NonPassStreak)+" of "+strconvI(DelistAfter)+" consecutive non-pass runs before de-listing")
+	case c.Listed && c.NonPassStreak > 0:
+		b = append(b, "regressing: "+strconvI(c.NonPassStreak)+" of "+strconvI(DelistAfter)+" consecutive scheduled non-pass runs before de-listing")
 	}
 	if c.Stale && e.Runnable() {
 		b = append(b, "result is older than 72 hours")
@@ -446,30 +431,29 @@ func blockersFor(e ManifestEntry, c Connector) []string {
 	return b
 }
 
-func trailingNonPass(obs []Observation) int {
+// scheduledNonPassStreak counts the newest consecutive scheduled runs that are
+// not a pass. Manual runs are skipped, not counted: a dispatch can neither add a
+// failing night nor push one out of the count.
+func scheduledNonPassStreak(obs []Observation) int {
 	n := 0
-	for i := len(obs) - 1; i >= 0 && obs[i].Outcome != OutcomePass; i-- {
+	for i := len(obs) - 1; i >= 0; i-- {
+		if obs[i].Event != eventSchedule {
+			continue
+		}
+		if obs[i].Outcome == OutcomePass {
+			break
+		}
 		n++
 	}
 	return n
 }
 
-func hasObservation(obs []Observation, runURL string) bool {
-	for _, o := range obs {
-		if o.RunURL == runURL {
-			return true
-		}
-	}
-	return false
-}
-
 func lastRunURLs(obs []Observation, n int) []string {
-	if len(obs) > n {
-		obs = obs[len(obs)-n:]
-	}
 	var u []string
-	for _, o := range obs {
-		u = append(u, o.RunURL)
+	for i := len(obs) - 1; i >= 0 && len(u) < n; i-- {
+		if obs[i].Event == eventSchedule {
+			u = append([]string{obs[i].RunURL}, u...)
+		}
 	}
 	return u
 }

@@ -20,8 +20,14 @@ returns them, each bound to its own entry workflow, so unmerged bot pull request
 nights nor delay an integrity de-listing, and nothing a writer can push (a branch, an artifact) can list a connector.
 The previous listing it continues from is the file on `main`.
 
-A de-listing pull request must come from `github-actions[bot]` on the branch `bot/labs-acceptance`, carry `delist-bot`
-and change only `docs/catalog/labs-acceptance.json` and `.md`; the `test` job fails it otherwise.
+Only the bot changes `docs/catalog/labs-acceptance.json`: a pull request that edits it must come from
+`github-actions[bot]` on the branch `bot/labs-acceptance` and change only the two generated files, or the `test` job
+fails it. One that lowers the listed count must also carry `delist-bot`. Every night a connector is listed only if a
+bound pass at its current pin is in the window; the previous file is used only to notice a de-listing, never as evidence.
+
+Only scheduled runs count toward "three consecutive non-pass": the window is the last four scheduled runs of each entry
+plus the latest manual one, and a manual run (anyone who can dispatch the workflow can start one) can show a pass but
+can neither add a failing night nor push one out of the count.
 
 ## Symptom: a row says "run not bound" or "no run was fetched"
 

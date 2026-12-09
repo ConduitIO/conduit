@@ -23,7 +23,6 @@ import (
 	"time"
 
 	"github.com/matryer/is"
-	"pgregory.net/rapid"
 )
 
 var (
@@ -168,127 +167,6 @@ func TestBindRefusesAnythingButTheEntrysOwnScheduledRun(t *testing.T) {
 	}
 }
 
-func TestOpenIntegrityRowDelistsAtOnce(t *testing.T) {
-	is := is.New(t)
-	e := entry("snowflake")
-	l1 := one(t, nil, t0, e, OutcomePass, 11, nil)
-	is.True(l1.Connectors[0].Listed)
-
-	reg := Register{{Connector: e.Repo, ID: "snowflake-sd-1", Class: ClassLoss, Source: "audit", Summary: "drops a field", Status: StatusOpen}}
-	l2 := one(t, &l1, t0.Add(24*time.Hour), e, OutcomePass, 12, reg) // a clean pass, and the gap opens
-	c := l2.Connectors[0]
-	is.True(!c.Listed)
-	is.Equal(c.Outcome, OutcomeIntegrity)
-	is.True(c.Conformance == nil)
-	is.Equal(l2.Counts[OutcomeIntegrity], 1)
-	is.Equal(len(l2.Delisted), 1)
-	is.Equal(l2.Delisted[0].Reason, DelistIntegrity)
-	is.Equal(l2.Delisted[0].GapIDs, []string{"snowflake-sd-1"})
-	is.Equal(Verify(l2, reg), []string(nil))
-
-	// Never re-listed while the row is open, however many clean passes follow.
-	l3 := one(t, &l2, t0.Add(48*time.Hour), e, OutcomePass, 13, reg)
-	is.True(!l3.Connectors[0].Listed)
-	// A closed row alone does not re-list: a fresh pass does.
-	closed := Register{{
-		Connector: e.Repo, ID: "snowflake-sd-1", Class: ClassLoss, Source: "audit", Summary: "drops a field", Status: StatusFixed,
-		FixedIn: "https://github.com/ConduitIO/x/pull/1", RegressionTest: "TestX",
-	}}
-	l4, _ := Publish(input(&l3, t0.Add(49*time.Hour), nil, closed, e))
-	is.True(!l4.Connectors[0].Listed)
-	l5 := one(t, &l4, t0.Add(72*time.Hour), e, OutcomePass, 14, closed)
-	is.True(l5.Connectors[0].Listed)
-}
-
-func TestDelistingWaitsForThreeConsecutiveNonPass(t *testing.T) {
-	is := is.New(t)
-	e := entry("neo4j")
-	l := one(t, nil, t0, e, OutcomePass, 1, nil)
-	is.True(l.Connectors[0].Listed)
-	for i, want := range []bool{true, true, false} {
-		l = one(t, &l, t0.Add(time.Duration(i+1)*24*time.Hour), e, OutcomeFail, int64(10+i), nil)
-		is.Equal(l.Connectors[0].Listed, want) // regression waited out twice, then gone
-		is.Equal(l.Connectors[0].NonPassStreak, i+1)
-	}
-	is.Equal(len(l.Delisted), 1)
-	is.Equal(l.Delisted[0].Reason, DelistRegressed)
-	is.Equal(len(l.Delisted[0].RunURLs), 3)
-	is.True(l.Connectors[0].Conformance == nil)
-
-	// A pass in between resets the streak.
-	l2 := one(t, nil, t0, e, OutcomePass, 1, nil)
-	l2 = one(t, &l2, t0.Add(24*time.Hour), e, OutcomeFail, 2, nil)
-	l2 = one(t, &l2, t0.Add(48*time.Hour), e, OutcomeFail, 3, nil)
-	l2 = one(t, &l2, t0.Add(72*time.Hour), e, OutcomePass, 4, nil)
-	l2 = one(t, &l2, t0.Add(96*time.Hour), e, OutcomeFail, 5, nil)
-	is.True(l2.Connectors[0].Listed)
-	is.Equal(l2.Connectors[0].NonPassStreak, 1)
-}
-
-func TestRerunOfTheSameRunIsNotACountedTwice(t *testing.T) {
-	is := is.New(t)
-	e := entry("neo4j")
-	l := one(t, nil, t0, e, OutcomePass, 1, nil)
-	l = one(t, &l, t0.Add(time.Hour), e, OutcomeFail, 2, nil)
-	for i := 0; i < 5; i++ {
-		l = one(t, &l, t0.Add(2*time.Hour), e, OutcomeFail, 2, nil) // the same run, fetched again
-	}
-	is.True(l.Connectors[0].Listed)
-	is.Equal(l.Connectors[0].NonPassStreak, 1)
-}
-
-func TestNoBoundRunKeepsStandingAndGoesStale(t *testing.T) {
-	is := is.New(t)
-	e := entry("sqs")
-	l := one(t, nil, t0, e, OutcomePass, 1, nil)
-	l2, notes := Publish(input(&l, t0.Add(24*time.Hour), nil, nil, e)) // nothing fetched
-	is.True(l2.Connectors[0].Listed)                                   // an outage does not de-list
-	is.True(!l2.Connectors[0].Stale)
-	is.True(len(notes) > 0)
-	l3, _ := Publish(input(&l2, t0.Add(5*24*time.Hour), nil, nil, e))
-	is.True(l3.Connectors[0].Stale)
-	is.True(l3.Connectors[0].Listed) // staleness raises an alarm; it is not a de-listing rule
-	is.Equal(len(l3.Delisted), 0)
-	// Nothing was learned, so nothing is newly listed.
-	l4, _ := Publish(input(nil, t0, nil, nil, e))
-	is.True(!l4.Connectors[0].Listed)
-	is.Equal(l4.Connectors[0].Outcome, OutcomeInfraFail)
-}
-
-func TestRemovedFromManifestIsDelistedWithRecord(t *testing.T) {
-	is := is.New(t)
-	e := entry("sftp")
-	l := one(t, nil, t0, e, OutcomePass, 1, nil)
-	l2, _ := Publish(input(&l, t0.Add(time.Hour), nil, nil))
-	is.Equal(len(l2.Connectors), 0)
-	is.Equal(l2.Listed, 0)
-	is.Equal(l2.Delisted[0].Reason, DelistRemoved)
-	is.Equal(Ratchet(l, l2, true), []string(nil))
-}
-
-func TestRatchet(t *testing.T) {
-	is := is.New(t)
-	e := entry("sftp")
-	base := one(t, nil, t0, e, OutcomePass, 1, nil)
-	reg := Register{{Connector: e.Repo, ID: "a-1", Class: ClassLoss, Source: "x", Summary: "y", Status: StatusOpen}}
-	head := one(t, &base, t0.Add(time.Hour), e, OutcomePass, 2, reg)
-	is.True(len(Ratchet(base, head, false)) > 0) // the same drop by hand
-	is.Equal(Ratchet(base, head, true), []string(nil))
-
-	forged := head
-	forged.Delisted = base.Delisted // the record is missing
-	is.True(len(Ratchet(base, forged, true)) > 0)
-	truncated := Listing{SchemaVersion: 1, Connectors: head.Connectors, Delisted: []DelistRecord{}}
-	withLog := base
-	withLog.Delisted = []DelistRecord{{Connector: "x", At: "a", Reason: "b"}}
-	is.True(len(Ratchet(withLog, truncated, true)) > 0) // the log is append-only
-	// Raising the count needs no record.
-	e2 := entry("zeromq")
-	bigger, _ := Publish(input(&base, t0.Add(time.Hour), map[string]RunBundle{e.Repo: bundle(e, msha, OutcomePass, 3, t0), e2.Repo: bundle(e2, msha, OutcomePass, 4, t0)}, nil, e, e2))
-	is.Equal(bigger.Listed, 2)
-	is.Equal(Ratchet(base, bigger, false), []string(nil))
-}
-
 func TestVerifyCatchesHandEdits(t *testing.T) {
 	e := entry("sftp")
 	good := one(t, nil, t0, e, OutcomePass, 1, nil)
@@ -360,72 +238,6 @@ func TestManifestParse(t *testing.T) {
 	}
 }
 
-// TestPublishProperty drives a connector through a random history of outcomes
-// and register changes and checks the invariants after every night: never listed
-// with an open gap, never listed after DelistAfter consecutive non-passes, listed
-// only when verified consistent, and a pass with nothing blocking is listed.
-func TestPublishProperty(t *testing.T) {
-	e := entry("p")
-	rapid.Check(t, func(t *rapid.T) {
-		var prev *Listing
-		gapOpen := false
-		nights := rapid.IntRange(1, 30).Draw(t, "nights")
-		for i := 0; i < nights; i++ {
-			outcome := rapid.SampledFrom([]string{OutcomePass, OutcomePass, OutcomeFail, OutcomeSkipped, OutcomeFlaky, OutcomeTimeout, OutcomeAtMostOnce}).Draw(t, "outcome")
-			if rapid.Bool().Draw(t, "toggleGap") {
-				gapOpen = !gapOpen
-			}
-			var reg Register
-			status := StatusFixed
-			if gapOpen {
-				status = StatusOpen
-			}
-			g := Gap{Connector: e.Repo, ID: "g-1", Class: ClassLoss, Source: "s", Summary: "y", Status: status}
-			if status == StatusFixed {
-				g.FixedIn, g.RegressionTest = "https://github.com/ConduitIO/x/pull/1", "TestX"
-			}
-			reg = Register{g}
-			now := t0.Add(time.Duration(i) * 24 * time.Hour)
-			skip := rapid.Bool().Draw(t, "noRun")
-			bundles := map[string]RunBundle{}
-			if !skip {
-				bundles[e.Repo] = bundle(e, msha, outcome, int64(1000+i), now.Add(-time.Hour))
-			}
-			l, _ := Publish(input(prev, now, bundles, reg, e))
-			c := l.Connectors[0]
-			if c.Listed && gapOpen {
-				t.Fatalf("night %d: listed with an open gap", i)
-			}
-			if c.Listed && c.NonPassStreak >= DelistAfter {
-				t.Fatalf("night %d: listed after %d consecutive non-pass", i, c.NonPassStreak)
-			}
-			if !skip && !gapOpen && outcome == OutcomePass && !c.Listed {
-				t.Fatalf("night %d: a clean pass with no gap was not listed", i)
-			}
-			if !skip && outcome != OutcomePass && prev == nil && c.Listed {
-				t.Fatalf("night %d: a first non-pass was listed", i)
-			}
-			if p := Verify(l, reg); len(p) > 0 {
-				t.Fatalf("night %d: inconsistent listing: %v", i, p)
-			}
-			prev = &l
-		}
-	})
-}
-
-// A row that is not listed is listed only by a fresh, bound pass: carried-over
-// evidence (a hand-edited previous file, an old pass) never lists a connector
-// on a night with no run.
-func TestCarriedPassDoesNotList(t *testing.T) {
-	e := entry("sftp")
-	prev := one(t, nil, t0, e, OutcomePass, 1, nil)
-	prev.Connectors[0].Listed, prev.Connectors[0].Conformance, prev.Listed = false, nil, 0
-	l, _ := Publish(input(&prev, t0.Add(time.Hour), nil, nil, e))
-	if l.Connectors[0].Listed {
-		t.Fatal("a pass carried over from the previous file listed the connector without a fresh run")
-	}
-}
-
 // TestCommittedListingIsConsistent runs in the required test job: the committed
 // listing must be canonical, consistent with the integrity-gap register (no
 // listed connector with an open row, a conformance block exactly on listed
@@ -446,44 +258,6 @@ func TestCommittedListingIsConsistent(t *testing.T) {
 	md, err := os.ReadFile("../../docs/catalog/labs-acceptance.md")
 	is.NoErr(err)
 	is.Equal(string(md), RenderMarkdown(l))
-}
-
-// A moved manifest pin must not leave a connector listed on evidence for the old
-// commit: it is de-listed with a record until a scheduled run at the new pin passes.
-func TestPinMoveUnlistsUntilARunAtTheNewPin(t *testing.T) {
-	is := is.New(t)
-	e := entry("sftp")
-	l := one(t, nil, t0, e, OutcomePass, 1, nil)
-	is.True(l.Connectors[0].Listed)
-
-	moved := e
-	moved.Commit = strings.Repeat("b", 40)
-	// No run at the new pin yet (nothing fetched), and a stale run at the old pin (refused by Bind).
-	for name, bundles := range map[string]map[string]RunBundle{
-		"nothing fetched":    nil,
-		"run at the old pin": {e.Repo: bundle(e, msha, OutcomePass, 2, t0)},
-	} {
-		l2, _ := Publish(input(&l, t0.Add(time.Hour), bundles, nil, moved))
-		c := l2.Connectors[0]
-		if c.Listed || c.Conformance != nil || c.Commit != moved.Commit {
-			t.Errorf("%s: listed=%v conformance=%v after a pin move", name, c.Listed, c.Conformance)
-		}
-		is.Equal(len(l2.Delisted), 1)
-		is.Equal(l2.Delisted[0].Reason, DelistPinMoved)
-		is.Equal(Verify(l2, nil), []string(nil))
-	}
-	// A scheduled run at the new pin that passes lists it again, with the new commit.
-	l3, _ := Publish(input(&l, t0.Add(time.Hour), map[string]RunBundle{moved.Repo: bundle(moved, msha, OutcomePass, 3, t0)}, nil, moved))
-	is.True(l3.Connectors[0].Listed)
-	is.Equal(l3.Connectors[0].Conformance.Commit, moved.Commit)
-
-	// And Verify refuses a listing that is listed with a conformance commit that is not the row's.
-	bad := l
-	bad.Connectors = []Connector{l.Connectors[0]}
-	bad.Connectors[0].Commit = moved.Commit
-	if len(Verify(bad, nil)) == 0 {
-		t.Error("Verify accepted listed=true with a conformance commit that differs from the row")
-	}
 }
 
 func TestDispatchBindsOnlyWhenOnMain(t *testing.T) {

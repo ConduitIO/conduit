@@ -190,13 +190,14 @@ func Verify(l Listing, reg Register) []string {
 			if len(reg.Open(c.Repo)) > 0 {
 				p = append(p, c.Repo+": listed with an open integrity gap")
 			}
-			switch {
-			case len(c.Observations) == 0:
-				p = append(p, c.Repo+": listed with no observation")
-			case c.NonPassStreak >= DelistAfter:
+			if c.Conformance != nil && !passObserved(c.Observations, c.Conformance.RunURL) {
+				p = append(p, c.Repo+": the conformance run is not a passing observation of this row")
+			}
+			if c.NonPassStreak >= DelistAfter {
 				p = append(p, c.Repo+": listed after the consecutive non-pass limit")
-			case c.NonPassStreak == 0 && c.Outcome != OutcomePass:
-				p = append(p, c.Repo+": listed with outcome "+c.Outcome)
+			}
+			if c.NonPassStreak != scheduledNonPassStreak(c.Observations) {
+				p = append(p, c.Repo+": non-pass streak does not match the observations")
 			}
 		} else if c.Conformance != nil {
 			p = append(p, c.Repo+": not listed but carries a conformance block")
@@ -268,3 +269,13 @@ func short(s string, n int) string {
 }
 
 func shortSHA(s string) string { return short(s, 12) }
+
+// passObserved reports whether the observations include a passing run with this URL.
+func passObserved(obs []Observation, runURL string) bool {
+	for _, o := range obs {
+		if o.RunURL == runURL && o.Outcome == OutcomePass {
+			return true
+		}
+	}
+	return false
+}

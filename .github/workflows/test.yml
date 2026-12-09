@@ -69,14 +69,15 @@ jobs:
         # RAPID_CHECKS: property tests (pgregory.net/rapid) run a small, fixed
         # number of cases here; property-nightly.yml runs many more.
         #
-        # LABSCATALOG_ALLOW_DELIST: internal/labscatalog's ratchet test fails a PR that
-        # unlists a labs connector unless it is the de-listing automation's: opened by
-        # github-actions[bot] (labs-acceptance-publish.yml) from the branch bot/labs-acceptance and labelled
-        # delist-bot; TestDelistPRTouchesOnlyTheListing then also requires the PR to change nothing but the two
-        # generated listing files, since anyone with write access can push onto that branch. The
-        # value comes from the event payload through env, never interpolated into a script.
+        # LABSCATALOG_BOT_PR and LABSCATALOG_ALLOW_DELIST: internal/labscatalog's tests fail any PR that changes
+        # docs/catalog/labs-acceptance.json unless it is the bot's: opened by github-actions[bot] from the branch
+        # bot/labs-acceptance (labs-acceptance-publish.yml); the bot's PR may change only the two generated listing
+        # files (anyone with write access can push onto that branch). ALLOW_DELIST additionally needs the label
+        # delist-bot and lets the listed count fall, each drop with a de-listing record. Values come from the event
+        # payload through env, never interpolated into a script.
         env:
           RAPID_CHECKS: "100"
+          LABSCATALOG_BOT_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.user.login == 'github-actions[bot]' && github.event.pull_request.head.ref == 'bot/labs-acceptance' }}
           LABSCATALOG_ALLOW_DELIST: ${{ github.event_name == 'pull_request' && github.event.pull_request.user.login == 'github-actions[bot]' && github.event.pull_request.head.ref == 'bot/labs-acceptance' && contains(github.event.pull_request.labels.*.name, 'delist-bot') }}
         run: |
           # Resource sampler: lets the next runner kill be diagnosed from the log.

@@ -26,9 +26,11 @@ gh api -H 'Accept: application/vnd.github.raw+json' "repos/$repo/contents/manife
 # Entries a workflow exists for: every workflow file entry-<name>.yml on main.
 names=$(gh api "repos/$repo/contents/.github/workflows?ref=$main_sha" --jq '.[].name' | sed -n 's/^entry-\(.*\)\.yml$/\1/p' | sort)
 
-# How many recent runs of each entry to fetch: DelistAfter (3) is the nights that de-list a connector; one more covers a
-# rerun that is not counted.
-runs_per_entry=4
+# Scheduled runs are the evidence for "three consecutive non-pass nights"; manual (workflow_dispatch) runs count only as
+# evidence of a pass, so anyone who can dispatch cannot add failing nights or push real ones out of the window. The two
+# are fetched by their own limits: DelistAfter (3) plus one for a rerun, scheduled; one manual.
+sched_runs=4
+manual_runs=1
 
 echo '[]' >"$out/runs.json"
 declare -A manifest_sha_at=()
@@ -36,9 +38,9 @@ for name in $names; do
   # The last few completed scheduled or manual runs of this entry's workflow on main, newest first. --event is filtered
   # here, not only in Bind: a fork's pull request from a branch named main reports head_branch main, and would shadow
   # the scheduled runs in a list that is not filtered by event.
-  ids=$( { for ev in schedule workflow_dispatch; do
-      gh run list -R "$repo" --workflow "entry-$name.yml" --branch main --event "$ev" --status completed --limit "$runs_per_entry" --json databaseId,createdAt
-    done; } | jq -rs --argjson n "$runs_per_entry" 'add // [] | unique_by(.databaseId) | sort_by(.createdAt) | reverse | .[:$n] | .[].databaseId')
+  ids=$( { gh run list -R "$repo" --workflow "entry-$name.yml" --branch main --event schedule --status completed --limit "$sched_runs" --json databaseId,createdAt
+           gh run list -R "$repo" --workflow "entry-$name.yml" --branch main --event workflow_dispatch --status completed --limit "$manual_runs" --json databaseId,createdAt
+         } | jq -rs 'add // [] | unique_by(.databaseId) | .[].databaseId')
   if [ -z "$ids" ]; then echo "entry-$name: no completed run on main" >&2; continue; fi
   for id in $ids; do
     run=$(gh api "repos/$repo/actions/runs/$id")
