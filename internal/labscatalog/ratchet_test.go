@@ -33,7 +33,7 @@ import (
 // ratchet is the only thing that stops it.
 //
 // The drop is allowed only when LABSCATALOG_ALLOW_DELIST=true, which test.yml
-// sets for a pull request opened by github-actions[bot] that carries the label
+// sets for a pull request opened by the GitHub App conduit-catalog-bot that carries the label
 // delist-bot, and then each drop still needs a new de-listing record. It fails
 // closed: an unreadable base fails the test, except a base without the file.
 // Locally set LABSCATALOG_BASE=origin/main when not on a merge commit.
@@ -109,7 +109,7 @@ func delistDiffProblems(files []string) []string {
 
 // listingChangeProblems is the PR-time rule for the generated listing: its JSON
 // changes only in a pull request from the bot (the branch bot/labs-acceptance,
-// authored by github-actions[bot]). A human pull request that edits it, to mark a
+// authored by conduit-catalog-bot[bot]). A human pull request that edits it, to mark a
 // failing connector listed with a matching conformance block or for any other
 // reason, fails the required test job. The page may change alone: it must equal
 // what the JSON renders to, which TestCommittedListingIsConsistent checks.
@@ -117,7 +117,7 @@ func listingChangeProblems(baseJSON, headJSON []byte, botPR bool) []string {
 	if bytes.Equal(baseJSON, headJSON) || botPR {
 		return nil
 	}
-	return []string{"docs/catalog/labs-acceptance.json changed in a pull request that is not the bot's (bot/labs-acceptance, authored by github-actions[bot]); the listing is generated from bound runs and only the nightly may change it"}
+	return []string{"docs/catalog/labs-acceptance.json changed in a pull request that is not the bot's (bot/labs-acceptance, authored by conduit-catalog-bot[bot]); the listing is generated from bound runs and only the nightly may change it"}
 }
 
 // TestListingJSONChangesComeFromTheBot runs in the required test job.

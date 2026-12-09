@@ -12,8 +12,8 @@ without a de-listing record, which the job itself writes, so it is a bug.
 
 Remediation: fix the register or the tool in a normal PR. Do not edit `docs/catalog/labs-acceptance.*` by hand: tests in
 the required `test` job fail on a hand edit (`TestCommittedListingIsConsistent` on an inconsistent file,
-`TestListingRatchetAgainstBase` on a PR that unlists a connector unless it was opened by `github-actions[bot]` with the
-label `delist-bot`).
+`TestListingRatchetAgainstBase` on a PR that unlists a connector unless it was opened by `conduit-catalog-bot[bot]`
+with the label `delist-bot`).
 
 The nightly reads no stored state. It rebuilds the observations from the last runs of each entry as the Actions API
 returns them, each bound to its own entry workflow, so unmerged bot pull requests neither stall the count of three
@@ -21,9 +21,10 @@ nights nor delay an integrity de-listing, and nothing a writer can push (a branc
 The previous listing it continues from is the file on `main`.
 
 Only the bot changes `docs/catalog/labs-acceptance.json`: a pull request that edits it must come from
-`github-actions[bot]` on the branch `bot/labs-acceptance` and change only the two generated files, or the `test` job
-fails it. One that lowers the listed count must also carry `delist-bot`. Every night a connector is listed only if a
-bound pass at its current pin is in the window; the previous file is used only to notice a de-listing, never as evidence.
+`conduit-catalog-bot[bot]` (the GitHub App) on the branch `bot/labs-acceptance` and change only the two generated
+files, or the `test` job fails it. One that lowers the listed count must also carry `delist-bot`. Every night a
+connector is listed only if a bound pass at its current pin is in the window; the previous file is used only to notice
+a de-listing, never as evidence.
 
 Only scheduled runs count toward "three consecutive non-pass": the window is the last four scheduled runs of each entry
 plus the latest manual one, and a manual run (anyone who can dispatch the workflow can start one) can show a pass but
@@ -48,3 +49,13 @@ is open for it. `three-consecutive-non-pass` means three bound runs in a row wer
 Remediation: for a gap, fix the connector and close the row with the fix's pull request and the regression test that
 would have caught it; never delete the row or change its class (`labscatalog gaps -base` and the `test` job refuse).
 For a regression, fix the connector or its test; the next passing scheduled run lists it again.
+
+## Symptom: the publish workflow fails at its first step "Require the App credentials"
+
+Diagnosis: the repository secret `CATALOG_APP_ID` or `CATALOG_APP_PRIVATE_KEY` is missing or empty. The workflow pushes
+and opens its pull request as the GitHub App `conduit-catalog-bot` (contents and pull-requests write, installed on this
+repository only) and never falls back to `GITHUB_TOKEN`, which has no write scope in that job. The repository setting that
+lets Actions create pull requests stays off.
+
+Remediation: add both secrets from the App's settings (app id; a generated private key), then re-run the workflow. If
+the later step "Mint the App token" fails, the App is not installed on this repository or the key was revoked.
