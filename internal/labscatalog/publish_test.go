@@ -446,3 +446,41 @@ func TestCommittedListingIsConsistent(t *testing.T) {
 	is.NoErr(err)
 	is.Equal(string(md), RenderMarkdown(l))
 }
+
+// A moved manifest pin must not leave a connector listed on evidence for the old
+// commit: it is de-listed with a record until a scheduled run at the new pin passes.
+func TestPinMoveUnlistsUntilARunAtTheNewPin(t *testing.T) {
+	is := is.New(t)
+	e := entry("sftp")
+	l := one(t, nil, t0, e, OutcomePass, 1, nil)
+	is.True(l.Connectors[0].Listed)
+
+	moved := e
+	moved.Commit = strings.Repeat("b", 40)
+	// No run at the new pin yet (nothing fetched), and a stale run at the old pin (refused by Bind).
+	for name, bundles := range map[string]map[string]RunBundle{
+		"nothing fetched":    nil,
+		"run at the old pin": {e.Repo: bundle(e, msha, OutcomePass, 2, t0)},
+	} {
+		l2, _ := Publish(input(&l, t0.Add(time.Hour), bundles, nil, moved))
+		c := l2.Connectors[0]
+		if c.Listed || c.Conformance != nil || c.Commit != moved.Commit {
+			t.Errorf("%s: listed=%v conformance=%v after a pin move", name, c.Listed, c.Conformance)
+		}
+		is.Equal(len(l2.Delisted), 1)
+		is.Equal(l2.Delisted[0].Reason, DelistPinMoved)
+		is.Equal(Verify(l2, nil), []string(nil))
+	}
+	// A scheduled run at the new pin that passes lists it again, with the new commit.
+	l3, _ := Publish(input(&l, t0.Add(time.Hour), map[string]RunBundle{moved.Repo: bundle(moved, msha, OutcomePass, 3, t0)}, nil, moved))
+	is.True(l3.Connectors[0].Listed)
+	is.Equal(l3.Connectors[0].Conformance.Commit, moved.Commit)
+
+	// And Verify refuses a listing that is listed with a conformance commit that is not the row's.
+	bad := l
+	bad.Connectors = []Connector{l.Connectors[0]}
+	bad.Connectors[0].Commit = moved.Commit
+	if len(Verify(bad, nil)) == 0 {
+		t.Error("Verify accepted listed=true with a conformance commit that differs from the row")
+	}
+}

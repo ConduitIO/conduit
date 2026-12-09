@@ -26,8 +26,12 @@ names=$(gh api "repos/$repo/contents/.github/workflows?ref=$main_sha" --jq '.[].
 echo '[]' >"$out/runs.json"
 declare -A manifest_sha_at=()
 for name in $names; do
-  # Latest completed run of this entry's workflow on main; Bind rejects anything but schedule/workflow_dispatch.
-  id=$(gh run list -R "$repo" --workflow "entry-$name.yml" --branch main --status completed --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+  # Latest completed schedule or workflow_dispatch run of this entry's workflow on main.
+  # --event is filtered here, not only in Bind: a fork's pull request from a branch named main reports head_branch main,
+  # and would shadow the scheduled run in a list that is not filtered by event.
+  id=$( { for ev in schedule workflow_dispatch; do
+      gh run list -R "$repo" --workflow "entry-$name.yml" --branch main --event "$ev" --status completed --limit 1 --json databaseId,createdAt
+    done; } | jq -rs 'add // [] | sort_by(.createdAt) | last | .databaseId // empty')
   if [ -z "$id" ]; then echo "entry-$name: no completed run on main" >&2; continue; fi
   run=$(gh api "repos/$repo/actions/runs/$id")
   head_sha=$(jq -r .head_sha <<<"$run")

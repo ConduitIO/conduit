@@ -37,6 +37,7 @@ const (
 	DelistIntegrity = "data-integrity-open"
 	DelistRegressed = "three-consecutive-non-pass"
 	DelistRemoved   = "removed-from-matrix"
+	DelistPinMoved  = "manifest-pin-moved"
 )
 
 // Conformance is the optional, additive, display-only evidence block a listed
@@ -238,6 +239,16 @@ func publishEntry(in Input, e ManifestEntry, p Connector) (Connector, *DelistRec
 		c.Conformance = p.Conformance
 	}
 	wasListed := hadPrev && p.Listed
+	// A moved pin invalidates everything learned at the old commit: the streak, the
+	// evidence and the conformance block name a commit the manifest no longer
+	// pins. The connector is unlisted until a scheduled run at the new pin passes.
+	pinMoved := hadPrev && p.Commit != e.Commit
+	if pinMoved {
+		c.Observations = []Observation{}
+		c.Conformance = nil
+		c.RunURL, c.RanAt, c.SDKVersion, c.GoToolchain, c.SuiteRev, c.DeliveryNote = "", "", "", "", "", ""
+		c.Outcome, c.Reason = OutcomeInfraFail, "the manifest pin moved; no scheduled run at the new pin yet"
+	}
 
 	var fresh bool
 	var seen time.Time
@@ -268,9 +279,12 @@ func publishEntry(in Input, e ManifestEntry, p Connector) (Connector, *DelistRec
 	switch {
 	case wasListed && !c.Listed:
 		rec = &DelistRecord{Connector: e.Repo, At: in.Now.UTC().Format(time.RFC3339)}
-		if len(gapIDs) > 0 {
+		switch {
+		case len(gapIDs) > 0:
 			rec.Reason, rec.GapIDs = DelistIntegrity, gapIDs
-		} else {
+		case pinMoved:
+			rec.Reason = DelistPinMoved
+		default:
 			rec.Reason = DelistRegressed
 			rec.RunURLs = lastRunURLs(c.Observations, DelistAfter)
 		}
