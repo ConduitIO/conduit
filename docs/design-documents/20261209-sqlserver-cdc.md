@@ -287,7 +287,7 @@ empty-scan barrier completes on an idle table (1.4 s with `pollinginterval=1`, r
 **A write to a Conduit-owned table** (a captured fence table whose commit LSN is the proof) is the other way to know
 capture has passed `S`. It is exact and does not depend on the DMV, but it needs a captured table in the user's
 database,
-a write grant, and `db_owner` once to set it up. It stays out of v1 and is an option for decision 8 if the DMV barrier
+a write grant, and `db_owner` once to set it up. It stays out of v1 and is an option for Q8 if the DMV barrier
 proves unreliable in CI on other versions. Not run here.
 
 **DBLog watermarks (chunked).** Run the stream from the start LSN while chunks are read; around each chunk write a low
@@ -299,7 +299,7 @@ read-only; the stream and the snapshot interleave, so resume state holds a chunk
 needs the dedup window in memory per chunk; records for one key are interleaved with snapshot rows, which is exactly
 the ordering argument we are trying to keep simple. Key-skip has a single ordered phase boundary. Its weakness is the
 one DBLog avoids: a very long copy can outlive retention (`sqlserver.snapshot_lsn_expired`, E15). Recommend key-skip for
-v1 and revisit DBLog if incremental snapshots are accepted (decision 8).
+v1 and revisit DBLog if incremental snapshots are accepted (Q8).
 
 ## Decision
 
@@ -428,7 +428,7 @@ done.
   documented grant. Without that grant the connector falls back to `sp_cdc_help_change_data_capture` (`object_id`,
   `create_date` are in its result, verified for the gated user in row 20), which needs no extra grant.
 - `tables`: a hash of the configured table list. A changed list on an existing position stops the pipeline
-  (`sqlserver.table_set_changed`); adding tables to a running pipeline needs a new pipeline in v1 (decision 8).
+  (`sqlserver.table_set_changed`); adding tables to a running pipeline needs a new pipeline in v1 (Q8).
 
 **Versioning and migration path (`CLAUDE.md`: "versioned migration path and an upgrade test").**
 
@@ -458,6 +458,9 @@ The design is key-skip, argued in _Alternatives_ F and measured in rows 23 and 2
 - `phase` flips from `snapshot` to `cdc` with `lsn = L0` once every table is done.
 - `L0` must still be `>= fn_cdc_get_min_lsn(instance)` when streaming starts. A snapshot that outlives retention stops
   with `sqlserver.snapshot_lsn_expired`; the fix text says to raise retention first.
+- The barrier depends on **undocumented** behaviour of `sys.dm_cdc_log_scan_sessions.empty_scan_count`. The exactness
+  test (`TestSnapshot_KeySkipNoReorderNoGap`, E19) must stay in the connector's suite and run in CI on every supported
+  SQL Server version; if it fails on a version, snapshots on that version are refused.
 - Barrier timeout: `cdc.snapshotBarrierTimeout` (default 10 min). A capture job that is stopped never passes the
   barrier; the timeout is `sqlserver.snapshot_barrier_timeout` and the stall reason is `capture_not_running`.
 
@@ -682,7 +685,7 @@ Debezium SQL Server reference (stable, fetched 2026-12-09). Notes carry codes as
 | `topic.prefix`, `topic.naming.strategy`, `topic.*` | translated for the Kafka destination topics | | As for MySQL |
 | `decimal.handling.mode`, `time.precision.mode`, `binary.handling.mode`, `money`-related, `converter` settings | unsupported until the Debezium output mode exists | | Types differ from Debezium's envelope: blocking note `kc.output_shape_differs`, same wording as the MySQL rule file (the Debezium envelope, its schemas and change topics are not emitted by this source) |
 | `heartbeat.interval.ms`, `heartbeat.action.query` | unsupported | | An opt-in heartbeat write is out of v1 |
-| `signal.*`, `incremental.snapshot.*` | unsupported | | Incremental/ad hoc snapshots are not in v1 (decision 8) |
+| `signal.*`, `incremental.snapshot.*` | unsupported | | Incremental/ad hoc snapshots are not in v1 (Q8) |
 | `event.processing.failure.handling.mode`, `skipped.operations`, `provide.transaction.metadata` | `fail`: translated (default); others unsupported | | |
 | `tombstones.on.delete`, `message.key.columns` | translated / approximated | `key.columns` | |
 | `database.query.timeout.ms`, `connect.backoff.*`, `errors.*`, `retriable.restart.connector.wait.ms` | approximated | connector retry settings | |
