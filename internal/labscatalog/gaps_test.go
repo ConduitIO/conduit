@@ -49,8 +49,8 @@ func TestSeedRegisterIsValid(t *testing.T) {
 	is.Equal(count["conduitio-labs/conduit-connector-snowflake"], 13)
 	is.Equal(count["ConduitIO/conduit-connector-clickhouse"], 9)
 	is.Equal(len(reg.Open("conduitio-labs/conduit-connector-snowflake")), 13)
-	// CD-5 (DateTime64 precision) and CS-1 (ordering ties and late rows) stay open until their fixes land.
-	is.Equal(len(reg.Open("ConduitIO/conduit-connector-clickhouse")), 2)
+	// Every ClickHouse row is closed by #276 or #277.
+	is.Equal(len(reg.Open("ConduitIO/conduit-connector-clickhouse")), 0)
 }
 
 func TestParseRegisterRejects(t *testing.T) {
