@@ -126,6 +126,17 @@ CREATE TABLE document_chunks (
 CREATE INDEX ON document_chunks (source_key);
 ```
 
+**Set `REPLICA IDENTITY FULL` on the source table** (`ALTER TABLE my_table REPLICA IDENTITY FULL;`).
+Under the default identity, an unchanged TOASTed `content` column is not sent with an update. With
+Avro on, the source stops with `postgres.avro.unchanged_toast`; with Avro off, the column arrives
+absent and `ai.chunk` stops on the missing field. Both stop the pipeline rather than lose data, but
+they do stop it until the identity is changed.
+
+**Behaviour changes in `conduit-processor-ai` `#10`, `#11` and `#12`.** Updates of a source row now
+work through `ai.chunk`, and empty or NULL text deletes that document's chunks (so the emptied
+document is no longer left in the index). `#10` and `#11` are merged; `#12` is approved and awaiting
+sign-off. This template needs a release that includes them.
+
 **Upgrading an existing table.** The pgvector destination now needs `chunk_index` (it deletes
 the chunks an edit made obsolete, in the same transaction as the upserts) and, for `textColumn`,
 a `text` column. Add them, then backfill `chunk_index` for rows written earlier: the destination
