@@ -74,9 +74,29 @@ type Connector struct {
 	License string `json:"license,omitempty"`
 	// Tier is the registry's support classification for this name. Optional
 	// and informational, like License. Empty means unclassified.
-	Tier      Tier               `json:"tier,omitempty"`
-	Publisher Publisher          `json:"publisher"`
-	Versions  []ConnectorVersion `json:"versions"`
+	Tier Tier `json:"tier,omitempty"`
+	// Conformance is optional, display-only evidence that the connector passed
+	// the SDK acceptance suite in the project's own runner. Like License and
+	// Tier it is added additively under schemaVersion 1: omitempty keeps an
+	// entry without it byte-identical to the earlier schema, and a client built
+	// before it existed ignores the unknown key after verifying the signature.
+	// It is never read by a verification, resolution or install path.
+	Conformance *Conformance       `json:"conformance,omitempty"`
+	Publisher   Publisher          `json:"publisher"`
+	Versions    []ConnectorVersion `json:"versions"`
+}
+
+// Conformance is the evidence block of a connector entry. See
+// docs/design-documents/20261203-labs-acceptance-matrix.md, section 4. It says
+// which suite ran against which commit and where to read the run; a v1 suite
+// says nothing about acks, crashes or ordering.
+type Conformance struct {
+	Suite         string `json:"suite"`
+	SuiteRevision string `json:"suiteRevision"`
+	CaseSetHash   string `json:"caseSetHash,omitempty"`
+	Commit        string `json:"commit"`
+	CheckedAt     string `json:"checkedAt"`
+	RunURL        string `json:"runURL"`
 }
 
 // Tier is the registry's support classification for a connector or
