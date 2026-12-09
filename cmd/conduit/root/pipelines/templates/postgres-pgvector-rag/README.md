@@ -196,14 +196,15 @@ to this template and the harness.
 - **Idempotent upserts.** Each chunk's `id` (`{source_row_key}:{chunk_index}`) is deterministic, and
   the pgvector write is a single `ON CONFLICT ... DO UPDATE` statement — a retried/redelivered chunk
   converges to the same row rather than duplicating it.
-- **No orphaned chunks on update or delete.** Deletes (and a source row's delete tombstone) remove
-  every chunk row matching that row's `source_key`, not just the chunk IDs the current chunk count
-  would guess, and an update that shrinks a document (fewer chunks after an edit) deletes the
-  document's chunks with `chunk_index >= ai.chunk.count` in the same transaction as the upserts, so
-  stale chunks are never left behind. Rows with a NULL `chunk_index` are never swept; the
-  destination refuses to start while any exist (see "Upgrading an existing table"). A document
-  edited down to empty text produces no chunk records from `ai.chunk` and is not swept (open item
-  on ConduitIO/conduit-processor-ai#9).
+- **No orphaned chunks on delete, and on an update that shrinks a document.** Deletes (and a source
+  row's delete tombstone) remove every chunk row matching that row's `source_key`, not just the
+  chunk IDs the current chunk count would guess. An update that leaves a document with fewer chunks
+  deletes its chunks with `chunk_index >= ai.chunk.count` in the same transaction as the upserts
+  (`conduit-processor-ai#8`). Rows with a NULL `chunk_index` are never swept; the destination
+  refuses to start while any exist (see "Upgrading an existing table"). **Still open:** a document
+  edited down to empty text makes `ai.chunk` emit no chunk records, so nothing carries a count and
+  its old chunks stay in the table. That case is awaiting a decision (tracked on
+  `conduit-processor-ai#8`) and is not resolved by this template.
 - **Invariant 6 (schema handling):** the chunking/embedding processors do not coerce or drop
   content; an unrecognized `inputField` path or a provider error surfaces as a processor error
   (routed through the pipeline's configured DLQ/error policy), never silent truncation.
