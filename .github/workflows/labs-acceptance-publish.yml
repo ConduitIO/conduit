@@ -1,0 +1,112 @@
+name: labs-acceptance-publish
+
+# Nightly, after the entry-<name> workflows of ConduitIO/labs-acceptance have run (they start at 03:xx UTC): pulls the
+# latest scheduled or manual run of each entry from that repository, binds each result to its run, applies the
+# integrity-gap register and the de-listing policy, and opens a pull request with the regenerated
+# docs/catalog/labs-acceptance.{json,md}. Design: docs/design-documents/20261203-labs-acceptance-matrix.md, sections 2, 4
+# and 5; the rules are in internal/labscatalog (package doc).
+#
+# What this job trusts: nothing it downloads. Every artifact comes from a workflow that runs third-party code, so
+# `labscatalog publish` accepts a result only for the one scheduled (or main-reachable manual) run of its own entry
+# workflow, from that repository itself, at the manifest digest read from git. A result that does not bind is shown as
+# unbound and never listed. Nothing from a result is executed or put into a shell.
+#
+# Writes: a branch and a pull request, never main. It runs no connector code and holds no secrets beyond GITHUB_TOKEN.
+# `contents: write` pushes the branch, `pull-requests: write` opens the PR; neither is `statuses` or `checks`, so this
+# workflow cannot post a required context (workflow_permissions_test.go guards those two and is unchanged).
+#
+# Opened with GITHUB_TOKEN, the PR's checks do not start by themselves: close and reopen it (or push an empty commit)
+# before merging, as for bump-image-pin.yml. A PR that lowers the listed count carries the label `delist-bot`, which
+# is the only way `labscatalog ratchet` accepts a drop. Not in branch protection: a red run is a bug to fix.
+
+on:
+  schedule:
+    - cron: '47 5 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: labs-acceptance-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write       # push the bot/labs-acceptance branch (never main)
+      pull-requests: write  # open the PR
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          # create-pull-request sets up its own credentials; a persisted token as well makes GitHub reject the push.
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Validate the integrity-gap register
+        run: go run ./cmd/labscatalog gaps
+
+      - name: Fetch the latest run of every entry
+        run: scripts/labs-acceptance-fetch.sh "$RUNNER_TEMP/fetch"
+
+      - name: Publish
+        run: |
+          cp docs/catalog/labs-acceptance.json "$RUNNER_TEMP/base.json"
+          go run ./cmd/labscatalog publish -manifest "$RUNNER_TEMP/fetch/manifest.yaml" -matrix-dir "$RUNNER_TEMP/fetch" \
+            -runs "$RUNNER_TEMP/fetch/runs.json" | tee "$RUNNER_TEMP/publish.log"
+          {
+            echo '## Labs acceptance'
+            echo
+            tail -n 1 "$RUNNER_TEMP/publish.log"
+            echo
+            echo '```'
+            grep '^note:' "$RUNNER_TEMP/publish.log" || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check the listing is consistent
+        run: go run ./cmd/labscatalog check
+
+      - name: Ratchet
+        id: ratchet
+        run: |
+          if go run ./cmd/labscatalog ratchet -base "$RUNNER_TEMP/base.json" -head docs/catalog/labs-acceptance.json; then
+            echo "labels=" >> "$GITHUB_OUTPUT"
+          else
+            # A drop: legitimate only through de-listing records, which this job writes itself.
+            go run ./cmd/labscatalog ratchet -allow-delist -base "$RUNNER_TEMP/base.json" -head docs/catalog/labs-acceptance.json
+            echo "labels=delist-bot" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Open the pull request
+        uses: peter-evans/create-pull-request@271a8d0340265f705b14b6d32b9829c1cb33d45e # v7.0.8
+        with:
+          base: ${{ github.event.repository.default_branch }}
+          branch: bot/labs-acceptance
+          delete-branch: true
+          add-paths: |
+            docs/catalog/labs-acceptance.json
+            docs/catalog/labs-acceptance.md
+          labels: ${{ steps.ratchet.outputs.labels }}
+          commit-message: "chore(catalog): refresh the labs acceptance listing"
+          title: "chore(catalog): refresh the labs acceptance listing"
+          body: |
+            Automated by `.github/workflows/labs-acceptance-publish.yml`.
+
+            Risk tier: Tier 3
+
+            Regenerated from the latest scheduled runs of ConduitIO/labs-acceptance, each bound to its own entry workflow,
+            with the integrity-gap register applied. `labscatalog check` and `labscatalog ratchet` passed. A listing
+            that lowers the listed count carries the `delist-bot` label and a de-listing record.
+
+            This PR was opened with `GITHUB_TOKEN`, so its checks did not start automatically: close and reopen it
+            (or push an empty commit) to run them before merging.
+
+            Roadmap item: v0.23 Catalog, list every labs connector that passes the acceptance suite.
