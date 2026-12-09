@@ -15,6 +15,8 @@
 package labscatalog
 
 import (
+	"bytes"
+	"os/exec"
 	"strings"
 	"testing"
 
@@ -109,5 +111,52 @@ func TestCheckGapEdit(t *testing.T) {
 	swapped[0].RegressionTest = "TestOther"
 	if len(CheckGapEdit(closed, swapped)) == 0 {
 		t.Error("swapping the regression test of a fixed row not detected")
+	}
+}
+
+// TestRegisterEditAgainstBase runs CheckGapEdit in the required test job: the
+// register in the tree is compared with the register of the commit the change is
+// built on (the first parent of the merge commit CI checks out, else
+// origin/main). A deleted, reclassified or reopened row fails the job. When no
+// base is reachable (a shallow local clone) it skips; CI has one.
+func TestRegisterEditAgainstBase(t *testing.T) {
+	var base []byte
+	for _, ref := range []string{"HEAD^1", "origin/main"} {
+		out, err := exec.Command("git", "show", ref+":catalog/integrity-gaps.yaml").Output()
+		if err == nil {
+			base = out
+			break
+		}
+	}
+	if base == nil {
+		t.Skip("no base commit reachable")
+	}
+	b, err := ParseRegister(bytes.NewReader(base))
+	if err != nil {
+		t.Skipf("base register not parseable by this version: %v", err)
+	}
+	head, err := LoadRegister("../../catalog/integrity-gaps.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := CheckGapEdit(b, head); len(p) > 0 {
+		t.Fatalf("forbidden register edits against the base commit: %v", p)
+	}
+}
+
+// TestRowDeletingDiffFails shows the check above bites: the seed register with
+// one row removed, and with one row reclassified, both fail CheckGapEdit.
+func TestRowDeletingDiffFails(t *testing.T) {
+	reg, err := LoadRegister("../../catalog/integrity-gaps.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(CheckGapEdit(reg, reg[1:])) == 0 {
+		t.Error("a deleted row was accepted")
+	}
+	re := append(Register(nil), reg...)
+	re[0].Class = ClassCorruption
+	if len(CheckGapEdit(reg, re)) == 0 {
+		t.Error("a reclassified row was accepted")
 	}
 }

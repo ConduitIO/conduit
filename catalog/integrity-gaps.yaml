@@ -224,3 +224,11 @@
   source: "ConduitIO/conduit-connector-mysql issue #267"
   issue: https://github.com/ConduitIO/conduit-connector-mysql/issues/267
   status: open
+
+- connector: ConduitIO/conduit-connector-mysql
+  id: mysql-218
+  class: LOSS
+  summary: "Table coverage does not record which database it belongs to, so after the DSN is repointed the snapshot of a table is silently skipped (invariant 3)."
+  source: "ConduitIO/conduit-connector-mysql issue #218"
+  issue: https://github.com/ConduitIO/conduit-connector-mysql/issues/218
+  status: open
