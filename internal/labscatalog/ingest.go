@@ -54,7 +54,7 @@ const (
 // AllOutcomes is every outcome in display order.
 var AllOutcomes = []string{
 	OutcomePass, OutcomePassWaived, OutcomeAtMostOnce, OutcomeIntegrity, OutcomeFail, OutcomeFlaky,
-	OutcomeSkipped, OutcomeNoTest, OutcomeFake, OutcomeTimeout, OutcomeBuildFail, OutcomeInfraFail, OutcomePending, OutcomeNeeds,
+	OutcomeSkipped, OutcomeNoTest, OutcomeFake, OutcomeTimeout, OutcomeBuildFail, OutcomeInfraFail, OutcomePending, OutcomeUnlisted, OutcomeNeeds,
 }
 
 // The two blockers labs-acceptance puts on every row until a consumer discharges

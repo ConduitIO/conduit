@@ -516,6 +516,11 @@ func TestUnlistedEntryShowsItsReasonAndNeverLists(t *testing.T) {
 	is.True(strings.Contains(strings.Join(c.Blockers, ";"), "clidriver"))
 	is.Equal(l.Counts[OutcomeUnlisted], 1)
 	is.Equal(Verify(l, nil), []string(nil))
+	// The page counts it and Verify checks the count: both iterate AllOutcomes.
+	is.True(strings.Contains(RenderMarkdown(l), "| unlisted | 1 |"))
+	bad := l
+	bad.Counts = map[string]int{OutcomeUnlisted: 5}
+	is.True(len(Verify(bad, nil)) > 0)
 	// A matrix that claims the unlisted outcome for a runnable entry is refused as unknown.
 	b := bundle(entry("x"), msha, OutcomeUnlisted, 12, t0)
 	is.True(len(Bind(entry("x"), b.Matrix, b.Run)) > 0)
