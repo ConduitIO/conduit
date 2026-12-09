@@ -1,0 +1,627 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-12-08T14:57:52Z",
+  "manifestSha256": "b6d47f92aa06bad2b856a2f02528e2cd4a4670ed59cfc85248d3d1b26b779c78",
+  "counts": {
+    "at-most-once": 1,
+    "data-integrity-open": 1,
+    "infra-failed": 14,
+    "needs-secrets": 12,
+    "pass": 1
+  },
+  "listed": 1,
+  "connectors": [
+    {
+      "repo": "conduitio-labs/conduit-connector-activemq-artemis",
+      "name": "activemq-artemis",
+      "commit": "96981d9487be3ef7e7d824c4276847441a870021",
+      "suite": "v1",
+      "outcome": "infra-failed",
+      "reason": "no bound result yet",
+      "listed": false,
+      "stale": true,
+      "blockers": [
+        "no run was fetched for this entry",
+        "result is older than 72 hours"
+      ],
+      "openGaps": [],
+      "observations": [],
+      "nonPassStreak": 0
+    },
+    {
+      "repo": "conduitio-labs/conduit-connector-activemq-classic",
+      "name": "activemq-classic",
+      "commit": "855dc279e2f2c24892c3c32e4ccb01e2214527f4",
+      "suite": "v1",
+      "outcome": "infra-failed",
+      "reason": "no bound result yet",
+      "listed": false,
+      "stale": true,
+      "blockers": [
+        "no run was fetched for this entry",
+        "result is older than 72 hours"
+      ],
+      "openGaps": [],
+      "observations": [],
+      "nonPassStreak": 0
+    },
+    {
+      "repo": "conduitio-labs/conduit-connector-azure-storage",
+      "name": "azure-storage",
+      "commit": "5a3764442b81698c92b15a6bd0e03037cfb92a46",
+      "suite": "v1",
+      "outcome": "infra-failed",
+      "reason": "no bound result yet",
+      "listed": false,
+      "stale": true,
+      "blockers": [
+        "no run was fetched for this entry",
+        "result is older than 72 hours"
+      ],
+      "openGaps": [],
+      "observations": [],
+      "nonPassStreak": 0
+    },
+    {
+      "repo": "conduitio-labs/conduit-connector-bigquery",
+      "name": "bigquery",
+      "commit": "44bfc6fe094ddb65f28053c84e57592bca557102",
+      "suite": "v1",
+      "outcome": "needs-secrets",
+      "reason": "needs credentials; the matrix holds none and never will",
+      "listed": false,
+      "stale": false,
+      "blockers": [
+        "needs credentials; the matrix holds none and never will"
+      ],
+      "openGaps": [],
+      "observations": [],
+      "nonPassStreak": 0
+    },
+    {
+      "repo": "conduitio-labs/conduit-connector-db2",
+      "name": "db2",
+      "commit": "a489fa53222ff6c8467f4d59353cd89955d9a8fe",
+      "suite": "v1",
+      "outcome": "infra-failed",
+      "reason": "no bound result yet",
+      "listed": false,
+      "stale": true,
+      "blockers": [
+        "no run was fetched for this entry",
+        "result is older than 72 hours"
+      ],
+      "openGaps": [],
+      "observations": [],
+      "nonPassStreak": 0
+    },
+    {
+      "repo": "conduitio-labs/conduit-connector-firebolt",
+      "name": "firebolt",
+      "commit": "a31365b654797fc3e6fc846cce16e419de58c747",
+      "suite": "v1",
+      "outcome": "needs-secrets",
+      "reason": "needs credentials; the matrix holds none and never will",
+      "listed": false,
+      "stale": false,
+      "blockers": [
+        "needs credentials; the matrix holds none and never will"
+      ],
+      "openGaps": [],
+      "observations": [],
+      "nonPassStreak": 0
+    },
+    {
+      "repo": "conduitio-labs/conduit-connector-gcp-pubsub",
+      "name": "gcp-pubsub",
+      "commit": "336e30e69e5df0bfc0fd63d4485c8f950fbd7cd9",
+      "suite": "v1",
+      "outcome": "needs-secrets",
+      "reason": "needs credentials; the matrix holds none and never will",
+      "listed": false,
+      "stale": false,
+      "blockers": [
+        "needs credentials; the matrix holds none and never will"
+      ],
+      "openGaps": [],
+      "observations": [],
+      "nonPassStreak": 0
+    },
+    {
+      "repo": "conduitio-labs/conduit-connector-google-cloudstorage",
+      "name": "google-cloudstorage",
+      "commit": "05e79af50bcbdfd6d800b1684bfb6a5a52cb7400",
+      "suite": "v1",
+      "outcome": "needs-secrets",
+      "reason": "needs credentials; the matrix holds none and never will",
+      "listed": false,
+      "stale": false,
+      "blockers": [
+        "needs credentials; the matrix holds none and never will"
+      ],
+      "openGaps": [],
+      "observations": [],
+      "nonPassStreak": 0
+    },
+    {
+      "repo": "conduitio-labs/conduit-connector-google-sheets",
+      "name": "google-sheets",
+      "commit": "1e4ea50f1cfc46d921ca69cf1ce393425273e975",
+      "suite": "v1",
+      "outcome": "needs-secrets",
+      "reason": "needs credentials; the matrix holds none and never will",
+      "listed": false,
+      "stale": false,
+      "blockers": [
+        "needs credentials; the matrix holds none and never will"
+      ],
+      "openGaps": [],
+      "observations": [],
+      "nonPassStreak": 0
+    },
+    {
+      "repo": "conduitio-labs/conduit-connector-hubspot",
+      "name": "hubspot",
+      "commit": "99868ce6d10ee9e3ca0f4fe703258414fdcf5709",
+      "suite": "v1",
+      "outcome": "needs-secrets",
+      "reason": "needs credentials; the matrix holds none and never will",
+      "listed": false,
+      "stale": false,
+      "blockers": [
+        "needs credentials; the matrix holds none and never will"
+      ],
+      "openGaps": [],
+      "observations": [],
+      "nonPassStreak": 0
+    },
+    {
+      "repo": "conduitio-labs/conduit-connector-kinesis",
+      "name": "kinesis",
+      "commit": "7cdf59ed167d23b68785aa11bfa31dfd396cd5ec",
+      "suite": "v1",
+      "outcome": "infra-failed",
+      "reason": "no bound result yet",
+      "listed": false,
+      "stale": true,
+      "blockers": [
+        "no run was fetched for this entry",
+        "result is older than 72 hours"
+      ],
+      "openGaps": [],
+      "observations": [],
+      "nonPassStreak": 0
+    },
+    {
+      "repo": "conduitio-labs/conduit-connector-marketo",
+      "name": "marketo",
+      "commit": "b5a5f6bed4e38393d009abc0336dd388c04b22d7",
+      "suite": "v1",
+      "outcome": "needs-secrets",
+      "reason": "needs credentials; the matrix holds none and never will",
+      "listed": false,
+      "stale": false,
+      "blockers": [
+        "needs credentials; the matrix holds none and never will"
+      ],
+      "openGaps": [],
+      "observations": [],
+      "nonPassStreak": 0
+    },
+    {
+      "repo": "conduitio-labs/conduit-connector-materialize",
+      "name": "materialize",
+      "commit": "9a767f10587e34d45a633c83b4606bebb32dc833",
+      "suite": "v1",
+      "outcome": "infra-failed",
+      "reason": "no bound result yet",
+      "listed": false,
+      "stale": true,
+      "blockers": [
+        "no run was fetched for this entry",
+        "result is older than 72 hours"
+      ],
+      "openGaps": [],
+      "observations": [],
+      "nonPassStreak": 0
+    },
+    {
+      "repo": "conduitio-labs/conduit-connector-mongo",
+      "name": "mongo",
+      "commit": "c2a6baee37b7f83b29ec987dabde2675de33d8ef",
+      "suite": "v1",
+      "outcome": "infra-failed",
+      "reason": "no bound result yet",
+      "listed": false,
+      "stale": true,
+      "blockers": [
+        "no run was fetched for this entry",
+        "result is older than 72 hours"
+      ],
+      "openGaps": [],
+      "observations": [],
+      "nonPassStreak": 0
+    },
+    {
+      "repo": "conduitio-labs/conduit-connector-nats-pubsub",
+      "name": "nats-pubsub",
+      "commit": "bc90cf70afb5f1c43fa66ecb9234e4f28503e2f7",
+      "suite": "v1",
+      "outcome": "at-most-once",
+      "reason": "acceptance tests ran and passed except 3 skip(s) inherent to at-most-once delivery (TestAcceptance/TestSource_Open_ResumeAtPositionCDC, TestAcceptance/TestSource_Open_ResumeAtPositionSnapshot, TestAcceptance/TestSource_Read_Success); not a pass; destination not verified, so TestDestination_Write_Success is not evidence: the driver ReadFromDestination returns its input (acceptance_test.go:33-35 at the pin), so TestDestination_Write_Success shows only that Open and Write return without error",
+      "listed": false,
+      "stale": false,
+      "blockers": [
+        "outcome is at-most-once: acceptance tests ran and passed except 3 skip(s) inherent to at-most-once delivery (TestAcceptance/TestSource_Open_ResumeAtPositionCDC, TestAcceptance/TestSource_Open_ResumeAtPositionSnapshot, TestAcceptance/TestSource_Read_Success); not a pass; destination not verified, so TestDestination_Write_Success is not evidence: the driver ReadFromDestination returns its input (acceptance_test.go:33-35 at the pin), so TestDestination_Write_Success shows only that Open and Write return without error"
+      ],
+      "openGaps": [],
+      "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48087605747",
+      "ranAt": "2026-12-08T14:57:52Z",
+      "sdkVersion": "v0.12.0",
+      "goToolchain": "go1.25.5",
+      "suiteRevision": "sdk@v0.12.0",
+      "deliveryNote": "Source: messages published while the pipeline is stopped, restarting or disconnected are lost; messages a slow consumer drops are lost; messages received but not yet read are discarded at stop; records not yet durably written downstream are lost at a crash. Destination: records are lost when no subscriber is connected, when a slow subscriber is dropped by the server, when a cluster route, gateway or leafnode link fails, and when the server restarts before delivery, after Conduit acked them; any failed Write can duplicate records. For at-least-once delivery use https://github.com/ConduitIO/conduit-connector-jetstream. Destination not verified: the driver ReadFromDestination returns its input (acceptance_test.go:33-35 at the pin), so TestDestination_Write_Success shows only that Open and Write return without error",
+      "observations": [
+        {
+          "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48087605747",
+          "ranAt": "2026-12-08T14:57:52Z",
+          "outcome": "at-most-once"
+        }
+      ],
+      "nonPassStreak": 1
+    },
+    {
+      "repo": "conduitio-labs/conduit-connector-neo4j",
+      "name": "neo4j",
+      "commit": "8570cca990a20ad786c6bf058c3a57d5f4ba74b3",
+      "suite": "v1",
+      "outcome": "infra-failed",
+      "reason": "no bound result yet",
+      "listed": false,
+      "stale": true,
+      "blockers": [
+        "no run was fetched for this entry",
+        "result is older than 72 hours"
+      ],
+      "openGaps": [],
+      "observations": [],
+      "nonPassStreak": 0
+    },
+    {
+      "repo": "conduitio-labs/conduit-connector-oracle",
+      "name": "oracle",
+      "commit": "4620a2c81e17a02ad90c2735eb4017d5d070c61b",
+      "suite": "v1",
+      "outcome": "infra-failed",
+      "reason": "no bound result yet",
+      "listed": false,
+      "stale": true,
+      "blockers": [
+        "no run was fetched for this entry",
+        "result is older than 72 hours"
+      ],
+      "openGaps": [],
+      "observations": [],
+      "nonPassStreak": 0
+    },
+    {
+      "repo": "conduitio-labs/conduit-connector-pulsar",
+      "name": "pulsar",
+      "commit": "10999cefc25831881e806e9cbdc826adfc313b0a",
+      "suite": "v1",
+      "outcome": "infra-failed",
+      "reason": "no bound result yet",
+      "listed": false,
+      "stale": true,
+      "blockers": [
+        "no run was fetched for this entry",
+        "result is older than 72 hours"
+      ],
+      "openGaps": [],
+      "observations": [],
+      "nonPassStreak": 0
+    },
+    {
+      "repo": "conduitio-labs/conduit-connector-rabbitmq",
+      "name": "rabbitmq",
+      "commit": "5e22de7d885ddb3213c065e85e3eb9338ce8c6c4",
+      "suite": "v1",
+      "outcome": "pass",
+      "reason": "acceptance tests ran, none skipped, all passed, exit status 0",
+      "listed": true,
+      "stale": false,
+      "blockers": [],
+      "openGaps": [],
+      "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48084195141",
+      "ranAt": "2026-12-08T14:40:56Z",
+      "sdkVersion": "v0.14.1",
+      "goToolchain": "go1.25.5",
+      "suiteRevision": "sdk@v0.14.1",
+      "observations": [
+        {
+          "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48084195141",
+          "ranAt": "2026-12-08T14:40:56Z",
+          "outcome": "pass"
+        }
+      ],
+      "nonPassStreak": 0,
+      "conformance": {
+        "suite": "v1",
+        "suiteRevision": "sdk@v0.14.1",
+        "commit": "5e22de7d885ddb3213c065e85e3eb9338ce8c6c4",
+        "checkedAt": "2026-12-08T14:40:56Z",
+        "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48084195141"
+      }
+    },
+    {
+      "repo": "conduitio-labs/conduit-connector-redshift",
+      "name": "redshift",
+      "commit": "512977403a33c6f6100fabbc5d029234669a3ada",
+      "suite": "v1",
+      "outcome": "needs-secrets",
+      "reason": "needs credentials; the matrix holds none and never will",
+      "listed": false,
+      "stale": false,
+      "blockers": [
+        "needs credentials; the matrix holds none and never will"
+      ],
+      "openGaps": [],
+      "observations": [],
+      "nonPassStreak": 0
+    },
+    {
+      "repo": "conduitio-labs/conduit-connector-sap-hana",
+      "name": "sap-hana",
+      "commit": "1cd37bab13b3c95e43b58656ee980b37d3111916",
+      "suite": "v1",
+      "outcome": "needs-secrets",
+      "reason": "needs credentials; the matrix holds none and never will",
+      "listed": false,
+      "stale": false,
+      "blockers": [
+        "needs credentials; the matrix holds none and never will"
+      ],
+      "openGaps": [],
+      "observations": [],
+      "nonPassStreak": 0
+    },
+    {
+      "repo": "conduitio-labs/conduit-connector-sftp",
+      "name": "sftp",
+      "commit": "260229c0bdce1c526942bd42bdb76d72dba7b005",
+      "suite": "v1",
+      "outcome": "infra-failed",
+      "reason": "no bound result yet",
+      "listed": false,
+      "stale": true,
+      "blockers": [
+        "no run was fetched for this entry",
+        "result is older than 72 hours"
+      ],
+      "openGaps": [],
+      "observations": [],
+      "nonPassStreak": 0
+    },
+    {
+      "repo": "conduitio-labs/conduit-connector-snowflake",
+      "name": "snowflake",
+      "commit": "d5a1416767351a455b81870ebfca39dfd3f1d5cd",
+      "suite": "v1",
+      "outcome": "data-integrity-open",
+      "reason": "an open data-integrity gap blocks listing whatever the acceptance run says: snowflake-sd-1, snowflake-sd-10, snowflake-sd-2, snowflake-sd-3, snowflake-sd-4, snowflake-sd-5, snowflake-sd-6, snowflake-sd-7, snowflake-sd-9, snowflake-ss-1, snowflake-ss-2, snowflake-ss-4, snowflake-ss-7",
+      "listed": false,
+      "stale": false,
+      "blockers": [
+        "an open data-integrity gap blocks listing whatever the acceptance run says: snowflake-sd-1, snowflake-sd-10, snowflake-sd-2, snowflake-sd-3, snowflake-sd-4, snowflake-sd-5, snowflake-sd-6, snowflake-sd-7, snowflake-sd-9, snowflake-ss-1, snowflake-ss-2, snowflake-ss-4, snowflake-ss-7"
+      ],
+      "openGaps": [
+        {
+          "id": "snowflake-sd-1",
+          "class": "LOSS",
+          "source": "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row SD-1",
+          "summary": "Destination builds the schema from the first record only; a field missing from record 1 is dropped from later rows with no error."
+        },
+        {
+          "id": "snowflake-sd-10",
+          "class": "LOSS",
+          "source": "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row SD-10",
+          "summary": "Destination runs CREATE OR REPLACE STAGE at Open, so two pipelines sharing a stage name replace each other's staged file before MERGE."
+        },
+        {
+          "id": "snowflake-sd-2",
+          "class": "LOSS",
+          "source": "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row SD-2",
+          "summary": "Destination writes nested values with Go formatting: {\"a\":1} is stored as map_a:1_, bytes as _104 105_."
+        },
+        {
+          "id": "snowflake-sd-3",
+          "class": "LOSS",
+          "source": "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row SD-3",
+          "summary": "Destination maps Avro decimal to FLOAT and Avro bytes to VARCHAR, losing precision and meaning."
+        },
+        {
+          "id": "snowflake-sd-4",
+          "class": "LOSS",
+          "source": "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row SD-4",
+          "summary": "Destination stages CSV with no EMPTY_FIELD_AS_NULL setting, so an empty string probably becomes NULL."
+        },
+        {
+          "id": "snowflake-sd-5",
+          "class": "LOSS",
+          "source": "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row SD-5",
+          "summary": "Destination stages timestamps as epoch microsecond integers that Snowflake may read at the wrong unit, and scales readAt wrongly."
+        },
+        {
+          "id": "snowflake-sd-6",
+          "class": "LOSS",
+          "source": "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row SD-6",
+          "summary": "Destination collapses a batch into one row when a record key lacks the key field, and merges composite keys that differ only in a second column."
+        },
+        {
+          "id": "snowflake-sd-7",
+          "class": "LOSS",
+          "source": "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row SD-7",
+          "summary": "Destination decodes raw payloads into the wrong variable and writes a row of NULLs when Avro metadata supplies the columns."
+        },
+        {
+          "id": "snowflake-sd-9",
+          "class": "LOSS",
+          "source": "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row SD-9",
+          "summary": "Destination reads SHOW COLUMNS and RESULT_SCAN(LAST_QUERY_ID()) on different pooled connections and can compare another statement's schema."
+        },
+        {
+          "id": "snowflake-ss-1",
+          "class": "LOSS",
+          "source": "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row SS-1",
+          "summary": "Source CDC position is an OFFSET into a tracking table ordered by a timestamp that ties, so a resume can skip or repeat rows."
+        },
+        {
+          "id": "snowflake-ss-2",
+          "class": "LOSS",
+          "source": "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row SS-2",
+          "summary": "Source snapshot ordering column need not be unique, so rows tying with the last row of a batch are skipped."
+        },
+        {
+          "id": "snowflake-ss-4",
+          "class": "LOSS",
+          "source": "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row SS-4",
+          "summary": "Source tracking table is never trimmed and Ack is a no-op; truncating it makes every stored position point at other or missing rows."
+        },
+        {
+          "id": "snowflake-ss-7",
+          "class": "LOSS",
+          "source": "docs/design-documents/20261203-certify-snowflake-and-clickhouse.md row SS-7",
+          "summary": "Source scans values into interface{} and marshals JSON, so NUMBER with scale, BINARY and VARIANT may arrive changed."
+        }
+      ],
+      "observations": [],
+      "nonPassStreak": 0
+    },
+    {
+      "repo": "conduitio-labs/conduit-connector-sql-server",
+      "name": "sql-server",
+      "commit": "f44a49ef5b1f8f192b3d84f02b604892cf22a5f5",
+      "suite": "v1",
+      "outcome": "needs-secrets",
+      "reason": "needs credentials; the matrix holds none and never will",
+      "listed": false,
+      "stale": false,
+      "blockers": [
+        "needs credentials; the matrix holds none and never will"
+      ],
+      "openGaps": [],
+      "observations": [],
+      "nonPassStreak": 0
+    },
+    {
+      "repo": "conduitio-labs/conduit-connector-sqs",
+      "name": "sqs",
+      "commit": "dddbbcf29874d9601869628b8bb343c001afa418",
+      "suite": "v1",
+      "outcome": "infra-failed",
+      "reason": "no bound result yet",
+      "listed": false,
+      "stale": true,
+      "blockers": [
+        "no run was fetched for this entry",
+        "result is older than 72 hours"
+      ],
+      "openGaps": [],
+      "observations": [],
+      "nonPassStreak": 0
+    },
+    {
+      "repo": "conduitio-labs/conduit-connector-stripe",
+      "name": "stripe",
+      "commit": "76f2476dce8fc820681787f64b60fddee0cbdf1e",
+      "suite": "v1",
+      "outcome": "needs-secrets",
+      "reason": "needs credentials; the matrix holds none and never will",
+      "listed": false,
+      "stale": false,
+      "blockers": [
+        "needs credentials; the matrix holds none and never will"
+      ],
+      "openGaps": [],
+      "observations": [],
+      "nonPassStreak": 0
+    },
+    {
+      "repo": "conduitio-labs/conduit-connector-vitess",
+      "name": "vitess",
+      "commit": "9f0cf98a971642554343adcafad5f8963d3cbd00",
+      "suite": "v1",
+      "outcome": "infra-failed",
+      "reason": "no bound result yet",
+      "listed": false,
+      "stale": true,
+      "blockers": [
+        "no run was fetched for this entry",
+        "result is older than 72 hours"
+      ],
+      "openGaps": [],
+      "observations": [],
+      "nonPassStreak": 0
+    },
+    {
+      "repo": "conduitio-labs/conduit-connector-zendesk",
+      "name": "zendesk",
+      "commit": "2e3d423baf94d8b95561ad5bd08f473bba973d22",
+      "suite": "v1",
+      "outcome": "needs-secrets",
+      "reason": "needs credentials; the matrix holds none and never will",
+      "listed": false,
+      "stale": false,
+      "blockers": [
+        "needs credentials; the matrix holds none and never will"
+      ],
+      "openGaps": [],
+      "observations": [],
+      "nonPassStreak": 0
+    },
+    {
+      "repo": "conduitio-labs/conduit-connector-zeromq",
+      "name": "zeromq",
+      "commit": "294458f217daa3132b9fe66eddaa562abc644e16",
+      "suite": "v1",
+      "outcome": "infra-failed",
+      "reason": "no bound result yet",
+      "listed": false,
+      "stale": true,
+      "blockers": [
+        "no run was fetched for this entry",
+        "result is older than 72 hours"
+      ],
+      "openGaps": [],
+      "observations": [],
+      "nonPassStreak": 0
+    }
+  ],
+  "delisted": [],
+  "moved": [
+    {
+      "name": "http",
+      "now": "ConduitIO/conduit-connector-http",
+      "moved": "2026-12-08",
+      "note": "no acceptance test at transfer; the HTTP family design covers its certification"
+    },
+    {
+      "name": "nats-jetstream",
+      "now": "ConduitIO/conduit-connector-nats-jetstream",
+      "moved": "2026-12-08",
+      "note": "resume tests were flaky in labs; one open integrity row (nats-jetstream-resume)"
+    },
+    {
+      "name": "clickhouse",
+      "now": "ConduitIO/conduit-connector-clickhouse",
+      "moved": "2026-12-08",
+      "note": "the acceptance suite skipped in labs CI; eight open integrity rows from the"
+    },
+    {
+      "name": "redis",
+      "now": "ConduitIO/conduit-connector-redis",
+      "moved": "2026-12-08",
+      "note": "passed only against an in-memory fake (miniredis), which is not the real system; its registry entry is removed by the registry change (design decision 8)"
+    }
+  ]
+}

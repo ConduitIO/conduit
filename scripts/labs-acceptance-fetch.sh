@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Fetches, for every runnable entry of ConduitIO/labs-acceptance's manifest, the latest completed run of its own
+# workflow on main and that run's matrix artifact, into OUTDIR:
+#
+#   OUTDIR/manifest.yaml                  the manifest at main's head (what `labscatalog publish -manifest` reads)
+#   OUTDIR/runs.json                      one GitHub API run description per entry, each with manifest_sha256 added:
+#                                         the sha256 of manifest.yaml read from git at that run's head_sha
+#   OUTDIR/matrix-<name>/matrix.json      the untrusted artifact
+#
+# Nothing here is trusted by itself: `labscatalog publish` binds each matrix to its run (internal/labscatalog.Bind)
+# and refuses what does not bind. Needs gh (read access to the public repository) and jq.
+#
+# usage: scripts/labs-acceptance-fetch.sh OUTDIR [REPO]
+set -euo pipefail
+
+out="${1:?usage: labs-acceptance-fetch.sh OUTDIR [REPO]}"
+repo="${2:-ConduitIO/labs-acceptance}"
+mkdir -p "$out"
+
+main_sha=$(gh api "repos/$repo/commits/main" --jq .sha)
+gh api -H 'Accept: application/vnd.github.raw+json' "repos/$repo/contents/manifest.yaml?ref=$main_sha" >"$out/manifest.yaml"
+
+# Entries a workflow exists for: every workflow file entry-<name>.yml on main.
+names=$(gh api "repos/$repo/contents/.github/workflows?ref=$main_sha" --jq '.[].name' | sed -n 's/^entry-\(.*\)\.yml$/\1/p' | sort)
+
+echo '[]' >"$out/runs.json"
+declare -A manifest_sha_at=()
+for name in $names; do
+  # Latest completed run of this entry's workflow on main; Bind rejects anything but schedule/workflow_dispatch.
+  id=$(gh run list -R "$repo" --workflow "entry-$name.yml" --branch main --status completed --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+  if [ -z "$id" ]; then echo "entry-$name: no completed run on main" >&2; continue; fi
+  run=$(gh api "repos/$repo/actions/runs/$id")
+  head_sha=$(jq -r .head_sha <<<"$run")
+  if [ -z "${manifest_sha_at[$head_sha]:-}" ]; then
+    manifest_sha_at[$head_sha]=$(gh api -H 'Accept: application/vnd.github.raw+json' "repos/$repo/contents/manifest.yaml?ref=$head_sha" | shasum -a 256 | cut -d' ' -f1)
+  fi
+  jq --argjson run "$(jq --arg m "${manifest_sha_at[$head_sha]}" '{id,path,event,head_branch,head_sha,status,conclusion,html_url,created_at,head_repository:{full_name:.head_repository.full_name},manifest_sha256:$m}' <<<"$run")" '. + [$run]' "$out/runs.json" >"$out/runs.json.tmp"
+  mv "$out/runs.json.tmp" "$out/runs.json"
+  gh run download "$id" -R "$repo" -n "matrix-$name" -D "$out/matrix-$name" >/dev/null 2>&1 || echo "entry-$name: run $id has no matrix artifact" >&2
+done
+echo "fetched $(jq length "$out/runs.json") runs from $repo@$main_sha into $out"

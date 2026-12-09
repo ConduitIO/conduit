@@ -1,0 +1,20 @@
+# Connectors that left conduitio-labs for ConduitIO, shown on the labs acceptance page with their new owner.
+# They are not in the labs matrix: its manifest accepts conduitio-labs repositories only, and the repositories
+# below are certified where they now live. Their integrity-gap rows (catalog/integrity-gaps.yaml) are keyed by the
+# new repository.
+- name: http
+  now: ConduitIO/conduit-connector-http
+  moved: "2026-12-08"
+  note: no acceptance test at transfer; the HTTP family design covers its certification
+- name: nats-jetstream
+  now: ConduitIO/conduit-connector-nats-jetstream
+  moved: "2026-12-08"
+  note: resume tests were flaky in labs; one open integrity row (nats-jetstream-resume)
+- name: clickhouse
+  now: ConduitIO/conduit-connector-clickhouse
+  moved: "2026-12-08"
+  note: the acceptance suite skipped in labs CI; eight open integrity rows from the #3541 audit
+- name: redis
+  now: ConduitIO/conduit-connector-redis
+  moved: "2026-12-08"
+  note: passed only against an in-memory fake (miniredis), which is not the real system; its registry entry is removed by the registry change (design decision 8)
