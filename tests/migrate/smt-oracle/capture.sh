@@ -51,6 +51,8 @@ trap cleanup EXIT
 
 # Fail early, and say where the way out is, when a pinned image is gone.
 pull() {
+  # Log the exact ref, so a run shows which registry it used.
+  echo "smt-oracle: image $1" >&2
   docker image inspect "$1" >/dev/null 2>&1 || docker pull -q "$1" >/dev/null || {
     echo "cannot pull $1" >&2
     echo "the image may have been removed; see \"If an image disappears\" in $here/README.md" >&2

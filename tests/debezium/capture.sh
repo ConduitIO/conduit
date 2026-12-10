@@ -49,6 +49,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Log the exact image refs, so a run shows which registry each came from.
+echo "debezium capture: connect image $DEBEZIUM_IMAGE" >&2
+compose config --images | sed 's/^/debezium capture: compose image /' >&2
+
 compose up -d --build --wait
 
 port_of() { compose port "$1" "$2" | sed 's/.*://'; }

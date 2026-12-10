@@ -61,9 +61,11 @@ var workflowsAllowedTo = map[string][]string{
 	// the status rather than adding to it.
 	"checks": {},
 	// Publishing to ghcr.io/conduitio. release and trigger-nightly publish the
-	// engine images; smt-oracle-mirror copies the oracle's pinned third-party
-	// images, runs only from main, and checks its sources against an allowlist.
-	"packages": {"release.yml", "trigger-nightly.yml", "smt-oracle-mirror.yml"},
+	// engine images; test-image-mirror (formerly smt-oracle-mirror) copies the
+	// test harnesses' pinned third-party images, runs only from main, publishes
+	// only the literal (name, source@digest) pairs in the workflow, and
+	// re-checks every digest after the copy.
+	"packages": {"release.yml", "trigger-nightly.yml", "test-image-mirror.yml"},
 }
 
 type workflowFile struct {

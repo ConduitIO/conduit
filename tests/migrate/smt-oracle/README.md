@@ -339,13 +339,16 @@ control. Two fallbacks, in order:
      quay.io/debezium/connect@sha256:b9b983eda59570c526ddffa86ff73e56c53180d2676158ba5a5184cfd1b59a79
    ```
 
-   `.github/workflows/smt-oracle-mirror.yml` (`workflow_dispatch`, `main` only) does this for the
-   Debezium Connect image and checks the copied digest against an allowlist in the workflow. It ran
+   `.github/workflows/test-image-mirror.yml` (`workflow_dispatch`, `main` only) does this for every
+   digest-pinned image the test harnesses pull, and checks each copied digest against a literal
+   allowlist in the workflow, so a new or bumped pin needs that allowlist edited too. It ran
    on `main` (run 48603706041), and `capture.sh` now pins
    `ghcr.io/conduitio/mirror/debezium-connect@sha256:b9b983ed...`, the same manifest-list digest. The
    package is public: an anonymous token pulls the manifest (HTTP 200, checked 2026-12-10), so the
    oracle workflow needs no registry login. Re-run the mirror workflow, after adding the digest to
-   its allowlist, whenever the pin is bumped.
+   its allowlist, whenever the pin is bumped. The workflow also mirrors the three pins below (to
+   `ghcr.io/conduitio/mirror/{kafka,eclipse-temurin,postgres}`); `capture.sh` still pulls them from
+   Docker Hub until it is pointed at the mirror.
 
    The other three pins are on Docker Hub (`apache/kafka`, `eclipse-temurin`, official `postgres`),
    which keeps old digests pullable (checked 2026-12-03: a 2024 `postgres:16.2-bookworm` digest still

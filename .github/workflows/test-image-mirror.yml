@@ -1,0 +1,99 @@
+name: test image mirror
+
+# Copies every digest-pinned third-party image the test harnesses pull
+# (tests/migrate/smt-oracle/capture.sh, tests/debezium/capture.sh and
+# tests/debezium/compose.yaml) to ghcr.io/conduitio/mirror/<name>, keeping each
+# manifest-list digest, so a registry garbage-collecting an old digest
+# (quay.io/debezium/connect did, #3355) cannot break a harness again. Each
+# mirror is named after its source image; the tag is the digest hex, so one
+# package holds every pinned version of that image. Manual only: run it once
+# after a pin changes, then point the harness at the mirror (see "If an image
+# disappears" in tests/migrate/smt-oracle/README.md).
+
+on:
+  workflow_dispatch:
+
+# Trust model: this job holds `packages: write` for ghcr.io/conduitio, so it must
+# never publish what a branch says. It runs only from main, checks out main
+# explicitly, and publishes only the (mirror name, source@digest) pairs listed
+# literally in the allowlist below. Nothing is read from the checkout: not the
+# source refs, not the digests. Adding or bumping a pin in a harness therefore
+# also needs the allowlist edited here, in a reviewed change to a file under
+# /.github/ (Tier 1 by CODEOWNERS). The copy is verified twice and fails closed:
+# the source must still resolve to the pinned digest before the copy, and the
+# mirror must resolve to it afterwards, both by tag and by digest reference.
+#
+# The `if:` on the job is not the boundary. A dispatch runs the workflow file from
+# the ref it is dispatched on, so a branch that edits this file can drop every
+# guard here. The boundary is who has write access to this repository and the
+# Actions access settings on the ghcr package; keep both narrow.
+
+permissions:
+  contents: read
+
+jobs:
+  mirror:
+    name: mirror pinned images
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to ghcr.io
+        uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Copy the pinned manifest lists
+        run: |
+          set -euo pipefail
+          # The only things this job may publish: "<mirror name> <source>@<digest>".
+          # Literal here on purpose; never read from the checkout or an input.
+          allowlist="
+            debezium-connect quay.io/debezium/connect@sha256:5a62d0fb204c3ff3ba66f9e402ec8d628e8b05d527b06185764c72e28dfb1d04
+            debezium-connect quay.io/debezium/connect@sha256:b9b983eda59570c526ddffa86ff73e56c53180d2676158ba5a5184cfd1b59a79
+            kafka docker.io/apache/kafka@sha256:9516fb7634bad307d17c33b589fde9023003b0cb761374f500002b980a3149b9
+            eclipse-temurin docker.io/library/eclipse-temurin@sha256:ebfbb18d11ff163ee83b21258acf12248af48d22a0fdfdc68fa1a1516c05976a
+            postgres docker.io/library/postgres@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37
+            postgres docker.io/library/postgres@sha256:14bfab572eec6abf65892e1db7c3ba8d41b2a2855c1b143664907d6e146eb6e1
+            cp-kafka docker.io/confluentinc/cp-kafka@sha256:632e5f09affa3fe2a044da044ec4b40542a7aea5c48ac6eb13d42bc78ec9c9b5
+            cp-schema-registry docker.io/confluentinc/cp-schema-registry@sha256:c02aa3d6409caea9ee707c7dfc98990460f7ee5e9c5535942a3279d8264fe0d1
+          "
+          digest_of() { # ref -> the manifest digest the registry reports for it
+            docker buildx imagetools inspect "$1" --format '{{json .Manifest.Digest}}' | tr -d '"'
+          }
+          mirror() { # name, source ref
+            name=$1; src=$2; want=${src##*@}
+            [[ $name =~ ^[a-z0-9][a-z0-9-]*$ ]] || { echo "bad mirror name $name" >&2; exit 1; }
+            [[ $want =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "no digest in $src" >&2; exit 1; }
+            # The pair, not just the digest: a digest allowed for one name must not
+            # be publishable under another.
+            printf '%s\n' "$allowlist" | sed 's/^ *//' | grep -qxF "$name $src" \
+              || { echo "refusing $name $src: not on the allowlist" >&2; exit 1; }
+            got=$(digest_of "$src")
+            [[ $got == "$want" ]] || { echo "source $src resolves to $got, not the pin" >&2; exit 1; }
+            dst=ghcr.io/conduitio/mirror/$name
+            # Same manifest list in, same digest out; a mismatch means the copy is not the pin.
+            docker buildx imagetools create --tag "$dst:${want#sha256:}" "$src"
+            for ref in "$dst:${want#sha256:}" "$dst@$want"; do
+              got=$(digest_of "$ref")
+              [[ $got == "$want" ]] || { echo "digest mismatch for $ref: want $want got $got" >&2; exit 1; }
+            done
+            echo "$name $want ok"
+          }
+          while read -r name src; do
+            [[ -n $name ]] || continue
+            mirror "$name" "$src"
+          done <<< "$allowlist"
