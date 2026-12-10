@@ -28,7 +28,8 @@ const recordTimestampPattern = `^([0-9]{1,18}|[0-8][0-9]{18})$`
 
 // RequireRecordTimestamp returns the guard that every chain which formats the
 // record timestamp (TimestampRouter) must put before the processor that reads
-// it: an error processor (FailRecord, code smt.record_rejected) that fails a
+// it (field.set also fails a zero or missing time, field.set.time_missing, but
+// a missing key and an unparseable one have to be named in the chain): an error processor (FailRecord, code smt.record_rejected) that fails a
 // record whose opencdc.createdAt is missing or is not a Unix-nanosecond
 // integer.
 //
@@ -38,8 +39,8 @@ const recordTimestampPattern = `^([0-9]{1,18}|[0-8][0-9]{18})$`
 // either into 0, and the record is routed to a topic dated 1970-01-01 with no
 // error (#3772). Kafka Connect's TimestampRouter throws a DataException for a
 // record without a timestamp, so the record is rejected here too. alias is the
-// transform alias for the message. A createdAt of "0" is a real timestamp and
-// is not rejected.
+// transform alias for the message. A createdAt of "0" passes this guard and
+// is failed by field.set (field.set.time_missing), which rejects a zero time.
 func RequireRecordTimestamp(alias string) Processor {
 	return FailRecord(
 		Not("regexMatch "+Lit(recordTimestampPattern)+" (index .Metadata "+Lit(RecordTimestampKey)+")"),

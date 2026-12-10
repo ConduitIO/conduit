@@ -23,14 +23,12 @@ import (
 	"maps"
 	"text/template"
 
-	"github.com/Masterminds/sprig/v3"
 	"github.com/conduitio/conduit-commons/config"
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-processor-sdk"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
-	"github.com/conduitio/conduit/pkg/foundation/tplerr"
 )
 
 // SetProcessor is the `field.set` built-in processor. It sets one field of a
@@ -124,7 +122,11 @@ When ` + "`from`" + ` or a ` + "`type`" + ` other than ` + "`string`" + ` change
 processor removes the schema subject and version of that side (` + "`opencdc.key.schema.*`" + ` or
 ` + "`opencdc.payload.schema.*`" + `), because the side no longer matches the schema the source attached. The record then
 leaves the processor as structured data without a schema, instead of being encoded with a schema extracted from its
-values. With only ` + "`value`" + ` set, the metadata is kept, as in earlier versions.`,
+values. With only ` + "`value`" + ` set, the metadata is kept, as in earlier versions.
+
+The template functions ` + "`date`, `dateInZone`, `date_in_zone`, `htmlDate` and `htmlDateInZone`" + ` fail the record with
+` + "`field.set.time_missing`" + ` when the time they are given is missing: nil, an empty string, zero or the zero time.
+Before v0.23.0 they rendered 1970-01-01 (or the current time, for an empty string) instead.`,
 		Version:    "v0.1.0",
 		Author:     "Meroxa, Inc.",
 		Parameters: setConfig{}.Parameters(),
@@ -170,7 +172,7 @@ func (p *SetProcessor) Configure(ctx context.Context, c config.Config) error {
 	if cfg.From == "" {
 		// v0.1.0 parsed the template before the field reference; keep that
 		// order so a config with both invalid reports the same error.
-		tmpl, err := template.New("").Funcs(sprig.FuncMap()).Parse(cfg.Value)
+		tmpl, err := template.New("").Funcs(setFuncMap()).Parse(cfg.Value)
 		if err != nil {
 			return cerrors.Errorf("failed to parse the %q param template: %w", "value", err)
 		}
@@ -247,7 +249,7 @@ func (p *SetProcessor) processTemplate(records []opencdc.Record) []sdk.Processed
 		// evaluate the new value
 		err := p.tmpl.Execute(&b, rec)
 		if err != nil {
-			return append(out, sdk.ErrorRecord{Error: tplerr.Exec(err)})
+			return append(out, sdk.ErrorRecord{Error: execError(err)})
 		}
 		ref, err := p.referenceResolver.Resolve(&rec)
 		if err != nil {
@@ -275,7 +277,7 @@ func (p *SetProcessor) processTyped(rec opencdc.Record) (opencdc.Record, error) 
 	} else {
 		var b bytes.Buffer
 		if err := p.tmpl.Execute(&b, rec); err != nil {
-			return opencdc.Record{}, tplerr.Exec(err)
+			return opencdc.Record{}, execError(err)
 		}
 		v, err := stringToType(b.String(), p.typ)
 		if err != nil {

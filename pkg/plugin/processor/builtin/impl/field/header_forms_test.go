@@ -16,6 +16,7 @@ package field
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/conduitio/conduit-commons/config"
@@ -167,7 +168,7 @@ func TestSetTemplate_TimestampRouterExpression(t *testing.T) {
 		{"nanosecond timestamp in December", "1765324800123456789", "orders-20251210"},
 		{"last nanosecond of the day stays on that day", "1765411199999999999", "orders-20251210"},
 		{"first nanosecond of the next day", "1765411200000000000", "orders-20251211"},
-		{"epoch", "0", "orders-19700101"},
+		{"one second after the epoch", "1000000000", "orders-19700101"},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -185,20 +186,69 @@ func TestSetTemplate_TimestampRouterExpression(t *testing.T) {
 		})
 	}
 
-	// The bare template reads a missing opencdc.createdAt as "" and int64 ""
-	// is 0, so the date is the epoch (#3772). field.set's template semantics
-	// are not changed for this (the default path is pinned to v0.1.0). The
-	// guard lives in the chain the TimestampRouter translator emits:
-	// smt.RequireRecordTimestamp fails the record first, and
-	// TestRequireRecordTimestamp (pkg/kcmigrate/smt) runs that chain on a
-	// record without the key. The bare expression must never be emitted alone.
-	t.Run("the bare template alone reads a missing opencdc.createdAt as the epoch", func(t *testing.T) {
-		is := is.New(t)
-		out := processOne(t, NewSetProcessor(log.Nop()),
-			config.Config{"field": `.Metadata["opencdc.collection"]`, "value": tmpl},
-			opencdc.Record{Metadata: opencdc.Metadata{opencdc.MetadataCollection: "orders"}})
-		got, ok := out.(sdk.SingleRecord)
-		is.True(ok)
-		is.Equal(got.Metadata[opencdc.MetadataCollection], "orders-19700101")
-	})
+	// A missing or unusable opencdc.createdAt used to render orders-19700101:
+	// index reads a missing key as "", int64 "" is 0, and dateInZone took the
+	// 0 (#3772). dateInZone now fails the record with field.set.time_missing
+	// for a missing or zero time. A createdAt that is really 0 fails too.
+	for name, md := range map[string]opencdc.Metadata{
+		"missing":        {opencdc.MetadataCollection: "orders"},
+		"empty":          {opencdc.MetadataCollection: "orders", opencdc.MetadataCreatedAt: ""},
+		"not a number":   {opencdc.MetadataCollection: "orders", opencdc.MetadataCreatedAt: "yesterday"},
+		"zero":           {opencdc.MetadataCollection: "orders", opencdc.MetadataCreatedAt: "0"},
+		"under a second": {opencdc.MetadataCollection: "orders", opencdc.MetadataCreatedAt: "999999999"},
+	} {
+		t.Run("a record with a "+name+" opencdc.createdAt fails with field.set.time_missing", func(t *testing.T) {
+			is := is.New(t)
+			out := processOne(t, NewSetProcessor(log.Nop()),
+				config.Config{"field": `.Metadata["opencdc.collection"]`, "value": tmpl},
+				opencdc.Record{Metadata: md})
+			rec, ok := out.(sdk.ErrorRecord) // before: a SingleRecord routed to orders-19700101
+			is.True(ok)
+			ce, ok := conduiterr.Get(rec.Error)
+			is.True(ok)
+			is.Equal(ce.Code.Reason(), CodeSetTimeMissing.Reason())
+			is.Equal(ce.ConfigPath, "settings.value")
+			is.True(ce.Suggestion != "")
+		})
+	}
+}
+
+// Every strict date function fails on a missing or zero time, and renders a
+// real one as sprig does. A pre-v0.23.0 template that passes a real time is
+// unchanged.
+func TestSetTemplate_DateFunctionsRejectMissingTime(t *testing.T) {
+	for _, fn := range []string{
+		`{{ date "2006" %s }}`,
+		`{{ dateInZone "2006" %s "UTC" }}`,
+		`{{ date_in_zone "2006" %s "UTC" }}`,
+		`{{ htmlDate %s }}`,
+		`{{ htmlDateInZone %s "UTC" }}`,
+	} {
+		for arg, wantErr := range map[string]bool{
+			`(index .Metadata "absent")`: true, // ""
+			`0`:                          true,
+			`(int64 0)`:                  true,
+			`0.0`:                        true,
+			`.Payload.After.nothing`:     true, // nil
+			`86400`:                      false,
+			`(int64 86400)`:              false,
+		} {
+			t.Run(fn+" "+arg, func(t *testing.T) {
+				is := is.New(t)
+				out := processOne(t, NewSetProcessor(log.Nop()),
+					config.Config{"field": `.Metadata["d"]`, "value": fmt.Sprintf(fn, arg)},
+					opencdc.Record{Payload: opencdc.Change{After: opencdc.StructuredData{"id": 1}}})
+				if wantErr {
+					rec, ok := out.(sdk.ErrorRecord)
+					is.True(ok)
+					ce, ok := conduiterr.Get(rec.Error)
+					is.True(ok)
+					is.Equal(ce.Code.Reason(), CodeSetTimeMissing.Reason())
+					return
+				}
+				_, ok := out.(sdk.SingleRecord)
+				is.True(ok)
+			})
+		}
+	}
 }

@@ -79,7 +79,6 @@ func TestRequireRecordTimestamp(t *testing.T) {
 			"1765411199999999999": "orders-20251210",
 			"1765411200000000000": "orders-20251211",
 			"8999999999999999999": "orders-22550314", // the largest accepted value
-			"0":                   "orders-19700101", // a real epoch timestamp, not a missing one
 			"1000000000":          "orders-19700101",
 		} {
 			is := is.New(t)
@@ -87,6 +86,15 @@ func TestRequireRecordTimestamp(t *testing.T) {
 			is.True(ok)
 			is.Equal(got.Metadata[opencdc.MetadataCollection], want)
 		}
+	})
+
+	t.Run("a zero timestamp passes the guard and fails field.set", func(t *testing.T) {
+		is := is.New(t)
+		out, ok := runTimestampChain(t, guard, ts("0")).(sdk.ErrorRecord)
+		is.True(ok)
+		ce, ok := conduiterr.Get(out.Error)
+		is.True(ok)
+		is.Equal(ce.Code, field.CodeSetTimeMissing)
 	})
 
 	t.Run("a missing or unusable timestamp fails the record with smt.record_rejected", func(t *testing.T) {
@@ -128,4 +136,33 @@ func TestRequireRecordTimestamp(t *testing.T) {
 	t.Run("the key is the one the sources set", func(t *testing.T) {
 		is.Equal(smt.RecordTimestampKey, opencdc.MetadataCreatedAt)
 	})
+}
+
+// TestTimestampRouter_NeverEmittedWithoutTheGuard fails when the TimestampRouter
+// translator lands without RequireRecordTimestamp in front of the processor
+// that reads opencdc.createdAt (#3772). Until it lands the class is refused,
+// and nothing is emitted.
+func TestTimestampRouter_NeverEmittedWithoutTheGuard(t *testing.T) {
+	is := is.New(t)
+	for _, env := range []smt.Env{s3Env, kafkaEnv, debeziumEnv} {
+		out, ds := run(t, env, with("t", []string{
+			"transforms.t.type", kc + "TimestampRouter",
+			"transforms.t.topic.format", "${topic}-${timestamp}",
+			"transforms.t.timestamp.format", "yyyyMMdd",
+		})...)
+		if len(out.Processors) == 0 {
+			is.Equal(got(entry(ds, "transforms.t.type")), refused) // not translated: nothing to guard
+			continue
+		}
+		guard := smt.RequireRecordTimestamp("t")
+		first := out.Processors[0]
+		is.Equal(first.Plugin, guard.Plugin)
+		is.Equal(first.Condition, guard.Condition)
+		is.Equal(first.Settings["code"], guard.Settings["code"])
+		hasSet := false
+		for _, p := range out.Processors[1:] {
+			hasSet = hasSet || p.Plugin == "field.set"
+		}
+		is.True(hasSet) // a guard with nothing after it guards nothing
+	}
 }
