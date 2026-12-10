@@ -2,7 +2,8 @@
 
 ## Summary
 
-**Status: Proposed (2026-12-09).** Design only. No processor code. Requested by DeVaris on 2026-12-09.
+**Status: Proposed (2026-12-09), decisions D1 to D9 accepted and amended 2026-12-10** (see _Decisions_, which wins
+where it conflicts with the body). Design only. No processor code. Requested by DeVaris on 2026-12-09.
 
 Two groups of users hit missing processors.
 
@@ -70,8 +71,9 @@ each is a small processor.
   are loudly named parameters, off by default, and never emitted by `migrate`.
 - Never change `conduit-connector-protocol`. Nothing here needs it.
 - A dependency needs a written justification in the PR (Definition of done).
-- Processors that fail records must not merge before the engine-fatal/halting work (A-4 in the 20261110 drift check),
-  because the default DLQ otherwise retries a poison record without end.
+- A-4 (engine-fatal and halting work, 20261110 drift check) is merged, but the list is closed: a processor that fails
+  records must have each deterministic failure code added to `pkg/lifecycle/enginefatal` with a written argument, or the
+  default DLQ retries a poison record without end. See _Decisions_, "What a failing processor may rely on".
 
 ## Inventory
 
@@ -391,6 +393,14 @@ and the translator emits only when the column type is known. Nothing beyond that
 cannot be established offline (the 20261110 drift check B-1 says they are **UNVERIFIED** at the pinned version), the
 translator stays refusing and the processor still ships for hand-written pipelines.
 
+`timezone.convert` error codes (all coded `ErrorRecord`s, no record value in the message): `timezone.unknown_zone`
+(`converted.timezone` or a zone in the lists is not an IANA name; a configure-time refusal, so the pipeline never
+starts), `timezone.field_missing` (a named field is absent), `timezone.type_mismatch` (the value is not the declared
+`source.type`), `timezone.parse_failed` (a string that does not parse as a zoned time), and
+`timezone.schema_side_unsupported` (shared rule 4). A nil value stays nil. A zone conversion that is ambiguous or
+nonexistent in the target zone (a DST gap or overlap) fails with `timezone.ambiguous_time`; it is never resolved by a
+silent choice. None of these is on the engine-fatal list yet (see _Decisions_, A-4).
+
 Properties: round trip `unix(ms) -> Timestamp -> unix(ms)` is identity for the representable range; `string` formatted
 with `format` then parsed with the same `format` returns the same instant; conversion never changes a field other than
 the target. Fuzz: the SimpleDateFormat translator against an independent reference over generated patterns (the same
@@ -417,12 +427,12 @@ Schema derivation, the hard part. The type-preserving `extend` strategy (process
 keeps surviving fields and infers new ones; it cannot express "this field is now an `int` not a `long`"
 (`20261110-kafka-connect-smt-pack.md`, B-8). So:
 
-- v1 (PR-6a): schemaless and schema-less-JSON sides only; a side that carries a schema is refused.
-- v2 (PR-6b): the processor reads the input schema through the registry (`schemaregistry`, the same service
+- v1 (PR-7a): schemaless and schema-less-JSON sides only; a side that carries a schema is refused.
+- v2 (PR-7b): the processor reads the input schema through the registry (`schemaregistry`, the same service
   `avro.encode` uses), replaces the cast fields' types, and registers the result under the required `schema.subject`
   with the registry's compatibility check. It refuses (`cast.schema_incompatible`) when the new version is not
   compatible, and it never writes under the source's subject. Whether the SDK middleware can hand the processor the
-  decoded schema and accept an explicit output schema is **UNVERIFIED**; PR-6b starts with a spike to settle it
+  decoded schema and accept an explicit output schema is **UNVERIFIED**; PR-7b starts with a spike to settle it
   (`pkg/plugin/processor/builtin/middleware.go`, `schema_scope.go`). If the SDK cannot, the fallback is documented
   use of
   `field.cast` followed by `avro.encode` with `schema.preRegistered`, which already validates data against a given
@@ -440,9 +450,13 @@ time (Kafka docs: "a valid null value for the field type (i.e. 0, false, empty s
 <https://kafka.apache.org/42/kafka-connect/user-guide/>, fetched 2026-12-09).
 
 Records: a value of type bool, bytes or a container with a `replacement` set fails `mask.replacement_type`. A missing
-field is **not** an error and **not** created, as in Kafka Connect's schemaless mode (**UNVERIFIED**), because masking
-something absent leaks nothing; a counter `conduit_processor_mask_field_absent_total` makes drift visible. A nil value
-stays nil (**UNVERIFIED**). The type of the result equals the type of the input, which is the property `field.set` with
+field **fails the record** with `mask.field_missing` (config path and field name, no value), and is never created.
+Kafka Connect's schemaless mode skips it (**UNVERIFIED**); the translator reports `kc.smt_stricter`. The first revision
+of this document skipped it because "masking something absent leaks nothing". That reasoning is wrong for a masking
+processor: a misspelt field name, or a column renamed upstream, leaves the real field unmasked and the pipeline green,
+which is an exposure that the October rules do not allow to be counted or documented. There is no opt-in (D2). A nil
+value stays nil, because there is nothing to expose (**UNVERIFIED** against Kafka Connect; the oracle case decides, and
+a difference is reported). The type of the result equals the type of the input, which is the property `field.set` with
 a constant cannot give. Schema-carrying sides: allowed, because the output type equals the input type, so the schema is
 unchanged and the schema keys are kept; this is the one wave-1 processor that does. Because a mask protects data, the
 processor refuses a `fields` entry that contains a wildcard or an empty string at configure time.
@@ -515,13 +529,18 @@ oracle case decides it. Depends on D1. Last in the SMT wave: its value is low ne
   per source), the destination has a topic setting (existing `TopicSetting` guard), and the SimpleDateFormat translates
   (shared with item 2). A record without `opencdc.createdAt` fails with a coded error (`field.set.from_missing`
   analogue).
-- `ByLogicalTableRouter` (`topic.regex`, `topic.replacement`, `key.enforce.uniqueness`, `key.field.name`,
+- - `ByLogicalTableRouter` (`topic.regex`, `topic.replacement`, `key.enforce.uniqueness`, `key.field.name`,
   `key.field.regex`, `key.field.replacement`): translator only, composing the existing regex translator with a
-  `field.set` that adds the key field. Valid only on a structured key. The oracle decides key shape.
-- `SetSchemaMetadata` (`schema.name`, `schema.version`): decided after the SDK spike in PR-6b. If `avro.encode` can
-  take a
-  record name and namespace, it is an `avro.encode` parameter; if not, it stays refused with a permanent reason. Not
-  scheduled.
+  `field.set` that adds the key field. Valid only on a structured key. The oracle decides key shape. **Schema-key
+  refusal:** the translator refuses (`kc.smt_key_schema`, new, blocking) when the key side carries a schema (an Avro,
+  Protobuf or JSON Schema key converter, or a source that attaches a key schema), because adding the unique-key field
+  changes the key's shape, and by shared rule 4 the key's subject and version are dropped rather than registered under
+  the source's subject. A raw key is refused too (`field.set.side_not_structured` would halt the record at run time; the
+  translator says so before the pipeline starts). Without `key.enforce.uniqueness` the SMT only renames the topic and
+  the key is untouched, so the refusal applies only when the key field is added.
+- - `SetSchemaMetadata` (`schema.name`, `schema.version`): decided after the SDK spike in PR-7b (the same spike: can a
+  built-in processor supply an output schema). If `avro.encode` can take a record name and namespace, it is an
+  `avro.encode` parameter; if not, it stays refused with a permanent reason. Not scheduled.
 - `PartitionRouting`: not in this document. See Part B C1 to C3 of the 20261110 plan; it stays Tier 1.
 - `SchemaChangeEventFilter`: Conduit's native Postgres and MySQL sources emit row records, not schema-change records, so
   the SMT would filter nothing. The translator emits no processor and an informational entry, following the pattern of
@@ -539,10 +558,9 @@ All are Tier 2, processors with no migrate translator. They are stateless and de
 
 #### `json.query` (jq and JMESPath)
 
-Parameters: `type` (`jq`, `jmespath`), `query`, `field` (default `.Payload.After`, so a user can target `.Key` or a
-nested
-field), `target` (default the same as `field`), `on.empty` (`error` default, `filter`, `null`), `on.multiple` (`error`
-default, `array`, `first`), `timeout` (default 1s).
+Parameters: `type` (`jq`; `jmespath` is added only on request, D5), `query`, `field` (default `.Payload.After`, so a
+user can target `.Key` or a nested field), `target` (default the same as `field`), `on.empty` (`error` default,
+`filter`, `null`), `on.multiple` (`error` default, `array`, `allowDiscardExtraMatches`), `timeout` (default 1s).
 
 This is a processor parameter in a standard query language, which the ADR and ROADMAP allow. It is not a pipeline DSL,
 and
@@ -554,7 +572,12 @@ Differences from the personal repo, each a correction:
   (`jsonquery/processor.go:116-130`).
 - No output is `on.empty`, not an unconditional error. Bento's `jq` filters the message on empty output; we make it
   explicit and default to failing, so a typo in the query cannot silently drop a stream.
-- First-result-only is replaced by `on.multiple`, default `error`.
+- First-result-only is replaced by `on.multiple`, default `error` (code `json.query.multiple_results`, no value in the
+  message). Taking one match and discarding the rest is a silent data change, so it exists only as the loudly named value
+  `allowDiscardExtraMatches`, never a default and never emitted by a translator; each discarded match is counted in
+  `conduit_processor_json_query_discarded_matches_total` and the processor logs once per configuration that the opt-in is
+  on. `on.empty` follows the same rule: `filter` and `null` are explicit values, and the default is `error`
+  (`json.query.no_output`).
 - Numbers: the input is decoded with `json.Number` and gojq's integer handling is checked, so an int64 id never becomes
   a float. A property test pins it.
 - Sandboxing, because jq is a language with I/O hooks: `env` and `$ENV` return empty (gojq `WithEnvironLoader`, gojq
@@ -591,12 +614,15 @@ re-decided. It is blocked on that doc's implementation, so it is scheduled after
 
 #### `xml.decode`, `csv.decode`, `grok.parse`
 
-- `xml.decode` (`field`, `attribute.prefix` default `-`, `cast` default false): XML to structured, matching Bento's
+- - `xml.decode` (`field`, `attribute.prefix` default `-`, `cast` default false): XML to structured, matching Bento's
   documented mapping (attributes prefixed with a hyphen, repeated elements as arrays) so Bento users get the same shape.
   `cast` is off by default and, when on, only converts values that parse exactly (a value like `007` stays a string).
-  Hard limits: nesting depth, element count and total size (XML entity expansion is disabled; `encoding/xml` does not
-  fetch external entities, and the processor does not set a `Strict` fallback). Properties: element count is preserved;
-  no input produces output nested deeper than the limit.
+  Error codes: `xml.field_missing`, `xml.type_mismatch` (the field is neither string nor bytes), `xml.parse_failed`
+  (malformed or truncated XML, including a DOCTYPE with an entity declaration), `xml.limit_exceeded` (depth, element
+  count or size over its limit; the message names which limit, not the content) and `xml.schema_side_unsupported`
+  (shared rule 4). A nil field stays nil. Hard limits: nesting depth, element count and total size (XML entity expansion
+  is disabled; `encoding/xml` does not fetch external entities, and the processor does not set a `Strict` fallback).
+  Properties: element count is preserved; no input produces output nested deeper than the limit.
 - `csv.decode` (`field`, `delimiter`, `header` (`first_row`, `columns: [..]`), `quote`, `comment`): a raw record that
   holds one CSV document becomes a structured record whose rows are in a list, or, with `split` semantics via the
   existing `split` processor, one record per row. Every cell is a string; no type inference (invariant 6). A short or
@@ -679,7 +705,7 @@ Per `CLAUDE.md`: what happens on crash, partition, duplicates, reorder, malforme
 | Duplicate delivery | idempotent; the outbox `id` header lets a consumer dedupe |
 | Reordering | no processor reorders; `outbox.route` changes the key and so the partition (invariant 4, above) |
 | Malformed input | coded `ErrorRecord`, DLQ policy; never a panic. Panic recovery for built-ins is designed in `20261202-processor-panic-recovery.md`; I did not check that it has shipped, and new processors must not rely on it |
-| Poison record under the default DLQ | retried without end until the engine-fatal work (A-4) lands. These processors must not merge before A-4 |
+| Poison record under the default DLQ | a code on the engine-fatal list degrades the pipeline once; **a code not on the list is retried without end** (the bound `max-same-record-retries` is off by default until v0.25). Every deterministic code these processors add joins the list in the same plan, with its written argument (see _Decisions_) |
 | Type surprise (a column became `numeric` upstream) | `_.type_mismatch` or `_.out_of_range`, coded; the pipeline halts or DLQs, it never writes a coerced value |
 | Decompression bomb, XML entity expansion, jq infinite loop, grok catastrophic regex | size caps, depth caps, timeout; RE2 for grok and the translators, so no backtracking |
 | jq reads the environment | disabled (see `json.query`) |
@@ -740,49 +766,51 @@ measurements.
 
 1. A PR that carries a translator depends on **#3355** (the oracle capture works again), because a translator ships only
    with an oracle diff (`tests/migrate/smt-oracle/replay/translators_test.go`).
-2. A PR whose processor, or whose emitted chain, can fail a record depends on **A-4** (engine-fatal and halting codes,
-   `20261110-kafka-connect-smt-pack.md`, drift item A4), because under the default DLQ a failing record is otherwise
-   retried without end. That is every processor below except `log`, which never fails a record (a template error drops
-   the log line, counts it, and passes the record).
-3. A PR that depends on headers reaching Kafka depends on **#380** (`ConduitIO/conduit-connector-kafka`, filed from the
-   review of this PR; fixed independently, Tier 1, not a PR of this plan) and on a `conduit` `go.mod` bump to a
-   connector
-   version that has it.
+2. A PR whose processor, or whose emitted chain, can fail a record must register each deterministic failure code in
+   `pkg/lifecycle/enginefatal` with its written argument (A-4, merged: #3486, #3484, #3521; see _Decisions_). Without
+   that entry the failing record is retried without end under the default DLQ. The list is under `pkg/lifecycle/`, a
+   CODEOWNERS Tier 1 path, so the entry is a Tier 1 hunk: it ships as its own small Tier 1 PR ahead of the processor
+   PR, or the processor PR is declared Tier 1. Entries are not in the estimates below (planning figure, about 0.25
+   agent-day each, not measured). This applies to every processor below except `log`, which never fails a record (a
+   template error drops the log line, counts it, and passes the record).
+3. A PR that depends on headers reaching Kafka depends on **#380** (`ConduitIO/conduit-connector-kafka`; the fix landed
+   in #381, #383, #385 and #386, see _Decisions_ D1) and on a `conduit` `go.mod` bump to a connector release that has
+   them (latest tag at 2026-12-10 is v0.20.1, which does not).
 4. A processor PR may merge before #3355; its translator may not.
 
 | PR | Scope | Tier | Build | Rounds | Total | Depends on |
 | --- | --- | --- | --- | --- | --- | --- |
 | PR-0 | Pin the verified behaviours as tests: `.Metadata["k"]` forms for exclude, rename and set `from`; rename of a missing key creating an empty header; the sprig timestamp expression | 3 | 0.5 | 2 | 0.75 | none |
-| PR-2 | `outbox.route` processor | 2 | 2.0 | 2 | 2.25 | A-4 |
-| PR-3 | Oracle suite `outbox.json` and the `EventRouter` translator | 2 | 2.5 | 2 | 2.75 | PR-2, #3355, A-4, #380 |
-| PR-4 | `timestamp.convert` and the SimpleDateFormat translator with fuzz | 2 | 2.0 | 2 | 2.25 | A-4 |
-| PR-5 | Oracle suites for `TimestampConverter` and `TimestampRouter`; both translators | 2 | 2.25 | 2 | 2.5 | PR-4, #3355, A-4 |
-| PR-6 | `field.mask` and its translator and suite | 2 | 2.0 | 2 | 2.25 | #3355, A-4 |
-| PR-7a | `field.cast` (schemaless) and its translator and suite | 2 | 2.25 | 2 | 2.5 | #3355, A-4 |
-| PR-7b | `field.cast` schema derivation: spike, then implementation or the `preRegistered` fallback | 2 | 2.0 | 2 | 2.25 | PR-7a, A-4, D3 |
-| PR-8 | `field.include` and `ReplaceField` include translator (replaces B-F) | 2 | 1.25 | 2 | 1.5 | #3355, A-4 |
-| PR-9 | Header SMT translators with the guards and expected-failure tests of item 6 (`DropHeaders`, `InsertHeader`, `HeaderFrom`, `HeaderToValue`), `ByLogicalTableRouter`, `SchemaChangeEventFilter` (replaces B-B's translators) | 2 | 2.75 | 2 | 3.0 | PR-0, #3355, A-4, #380 |
-| PR-10 | `cdc.changed_fields` and the `ExtractChangedRecordState` translator | 2 | 1.5 | 2 | 1.75 | #3355, A-4, #380 |
-| PR-11 | `timezone.convert` and the `TimezoneConverter` translator (or the processor only) | 2 | 1.75 | 2 | 2.0 | PR-4, PR-5, #3355, A-4 |
+| PR-2 | `outbox.route` processor | 2 | 2.0 | 2 | 2.25 | enginefatal entry |
+| PR-3 | Oracle suite `outbox.json` and the `EventRouter` translator | 2 | 2.5 | 2 | 2.75 | PR-2, #3355, #380, enginefatal entry |
+| PR-4 | `timestamp.convert` and the SimpleDateFormat translator with fuzz | 2 | 2.0 | 2 | 2.25 | enginefatal entry |
+| PR-5 | Oracle suites for `TimestampConverter` and `TimestampRouter`; both translators | 2 | 2.25 | 2 | 2.5 | PR-4, #3355, enginefatal entry |
+| PR-6 | `field.mask` and its translator and suite | 2 | 2.0 | 2 | 2.25 | #3355, enginefatal entry |
+| PR-7a | `field.cast` (schemaless) and its translator and suite | 2 | 2.25 | 2 | 2.5 | #3355, enginefatal entry |
+| PR-7b | `field.cast` schema derivation: spike, then implementation or the `preRegistered` fallback | 2 | 2.0 | 2 | 2.25 | PR-7a, D3, enginefatal entry |
+| PR-8 | `field.include` and `ReplaceField` include translator (replaces B-F) | 2 | 1.25 | 2 | 1.5 | #3355, enginefatal entry |
+| PR-9 | Header SMT translators with the guards and expected-failure tests of item 6 (`DropHeaders`, `InsertHeader`, `HeaderFrom`, `HeaderToValue`), `ByLogicalTableRouter`, `SchemaChangeEventFilter` (replaces B-B's translators) | 2 | 2.75 | 2 | 3.0 | PR-0, #3355, #380, enginefatal entry |
+| PR-10 | `cdc.changed_fields` and the `ExtractChangedRecordState` translator | 2 | 1.5 | 2 | 1.75 | #3355, #380, enginefatal entry |
+| PR-11 | `timezone.convert` and the `TimezoneConverter` translator (or the processor only) | 2 | 1.75 | 2 | 2.0 | PR-4, PR-5, #3355, enginefatal entry |
 | PR-12 | Kafka source `kafka.value.null` marker outside mirror mode (connector repo), then the `RecordIsTombstone` sink-chain translator | 2 | 1.0 | 2 | 1.25 | D6, #3355 |
-| PR-13 | `json.query` | 2 | 2.0 | 2 | 2.25 | D5, A-4 |
-| PR-14 | `compress`, `decompress` | 2 | 1.25 | 2 | 1.5 | A-4 |
-| PR-15 | `xml.decode`, `csv.decode` | 2 | 2.0 | 2 | 2.25 | A-4 |
-| PR-16 | `grok.parse` | 2 | 1.25 | 2 | 1.5 | A-4 |
-| PR-17 | `protobuf.encode` | 2 | 1.5 | 2 | 1.75 | A-4 |
-| PR-18 | `json.validate` | 2 | 1.0 | 2 | 1.25 | the `jsonschema.*` implementation, A-4 |
+| PR-13 | `json.query` | 2 | 2.0 | 2 | 2.25 | D5, enginefatal entry |
+| PR-14 | `compress`, `decompress` | 2 | 1.25 | 2 | 1.5 | enginefatal entry |
+| PR-15 | `xml.decode`, `csv.decode` | 2 | 2.0 | 2 | 2.25 | enginefatal entry |
+| PR-16 | `grok.parse` | 2 | 1.25 | 2 | 1.5 | enginefatal entry |
+| PR-17 | `protobuf.encode` | 2 | 1.5 | 2 | 1.75 | enginefatal entry |
+| PR-18 | `json.validate` | 2 | 1.0 | 2 | 1.25 | the `jsonschema.*` implementation, enginefatal entry |
 | PR-19 | `log` | 3 | 0.5 | 2 | 0.75 | none |
 | PR-20 | Cross-cutting docs: SMT matrix, `llms.txt`, cookbook recipes, catalog inventory rows, ROADMAP lines | 3 | 1.5 | 2 | 1.75 | per wave |
-| Total | 21 PRs (18 Tier 2, 3 Tier 3; no Tier 1 PR in this plan) | | 34.75 | | 40.0 | |
+| Total | 21 PRs (18 Tier 2, 3 Tier 3), plus the Tier 1 engine-fatal entries of gating rule 2, not counted | | 34.75 | | 40.0 | |
 
 PR-1 of the first revision (the Kafka destination header write) is removed: it is #380 and is not scheduled here.
 
 Order. **Outbox first, then the timestamp pair, mask and Cast**, as requested:
 
-1. Prerequisites owned elsewhere: #3355, A-4 and #380. PR-0 and PR-2 can start now; PR-2 merges after A-4.
-   PR-3 merges when PR-2, #3355, A-4 and #380 are in.
-2. PR-4, PR-5 (timestamp), PR-6 (mask), PR-7a (cast). Each processor may merge once A-4 is in; its translator waits for
-   #3355.
+1. Prerequisites owned elsewhere: #3355 and #380 (A-4 is merged). PR-0 and PR-2 can start now; PR-2 merges with its
+   `outbox.*` codes on the engine-fatal list. PR-3 merges when PR-2, #3355 and #380 are in.
+2. PR-4, PR-5 (timestamp), PR-6 (mask), PR-7a (cast). Each processor may merge once its codes are on the engine-fatal
+   list; its translator waits for #3355.
 3. PR-8, PR-9, PR-10, then PR-7b, PR-11, PR-12.
 4. Wave 2 (PR-13 to PR-19) is independent and can interleave; `json.query` first because it is the Bento question
    the catalog inventory has open ("Needs a decision", `catalog-inventory.md:374`).
@@ -796,7 +824,7 @@ B-C1 to B-C3, B-G, B-H and B-I are unchanged and not counted here.
 Release cut. The review's estimate of the work this document could put in v0.23 is 23.75 agent-days against a 10-day
 window, so the cut is deliberately small: see D8.
 
-## Open decisions for DeVaris
+## Open decisions for DeVaris (as proposed 2026-12-09; accepted 2026-12-10)
 
 | # | Decision | Recommendation |
 | --- | --- | --- |
@@ -809,6 +837,77 @@ window, so the cut is deliberately small: see D8.
 | D7 | Rebuild `json.query` inside this repo, or adopt the personal repo as a labs processor with the fixes | In this repo as a built-in. The personal processor silently drops a failing record (`processor.go:116-130`, confirmed in review), which is the reason it cannot be adopted as it is; moving it would mean owning the fixes anyway |
 | D8 | Release cut. v0.23 commits only to #3355, A-4 and PR-0, with PR-2 (`outbox.route`) as a stretch; everything else moves to v0.24 | Yes. The review's estimate for the larger cut was 23.75 agent-days against a 10-day window, and #3355 and A-4 gate every translator and every failing processor, so committing more would promise PRs that cannot merge. Items that miss the release move on with a note (ROADMAP rule) |
 | D9 | Header SMTs for repeated and typed headers (item 6 gaps): a header-list representation and header processors, or an option on `field.set`, or leave them blocking | Leave them blocking (`kc.smt_header_single_valued`) in v0.24; decide after #380 shows how the destination represents repeated keys and bytes |
+
+## Decisions (2026-12-10)
+
+On 2026-12-10 DeVaris said "take processor recs", which accepts the recommendation in every row of the table above.
+This section records that, and amends the body where the code or the review found it wrong. Where this section and the
+body disagree, this section wins. The table above is left as proposed so the reasoning stays readable.
+
+| # | Decision (2026-12-10, "take processor recs") | Effect on this document |
+| --- | --- | --- |
+| D1 | Settled. The `#380` header contract landed in `conduit-connector-kafka` #381, #383, #385 and #386. The destination writes `kafka.header.*` and the `kafka.headers` list, reconciles them through `kafka.headers.marker`, encodes binary values in `kafka.headerb64.*` and non-UTF-8 keys in `kafka.headerkey.*`, and a record that changed both views fails with `KAFKA_HEADERS_CONFLICT` | Header statements in item 6 and in _Failure modes_ that describe the pre-fix destination (silent drop, `allowLossyHeaders`, the mirror guard on `kafka.headers`) are history. Not a release yet: the latest connector tag on 2026-12-10 is v0.20.1, and #380 itself is still open. The translator's capability row stays unset until the bundled connector version has the fix. Item 6 is re-derived against the landed contract (D9) |
+| D2 | Strict only: halt where Kafka Connect would lose data silently; no `allowLossy*` opt-in in v1 | Applies to `field.mask` on a missing field (below) |
+| D3 | Spike first (PR-7b), then the `preRegistered` fallback if the SDK cannot accept an output schema | The spike also decides `SetSchemaMetadata` (item 8) |
+| D4 | `outbox.route` update behaviour defaults to `fail`; the translator writes the explicit value | none |
+| D5 | jq now; JMESPath only on request | PR-13 ships `type: jq` only. `type: jmespath` is removed from the parameter list until requested, and the second dependency and sandbox surface are not added |
+| D6 | The connector marker (PR-12) for `RecordIsTombstone` | none |
+| D7 | Rebuild `json.query` in this repo as a built-in | none |
+| D8 | v0.23 commits only to #3355, A-4 and PR-0; PR-2 is a stretch | A-4 is now merged (below), so v0.23 commits to #3355 and PR-0 only, plus PR-2 as the stretch. PR-2's engine-fatal entries are a Tier 1 hunk (gating rule 2) and count against that stretch |
+| D9 | Header-list SMTs stay blocking in v0.24 and are redecided against the landed header contract | Redecide after the connector release carrying #381 to #386 is bundled. The "GAP, not covered" rows of item 6 may now be coverable through `kafka.headers` and `kafka.headerb64.*`; that is decided in a new section, not assumed here |
+
+### Review leftovers fixed in this amendment
+
+- **`json.query` `on.multiple: first` (silent discard).** Removed. The default is `error` (`json.query.multiple_results`),
+  `array` is the other quiet-safe value, and discarding extra matches exists only as the loudly named
+  `allowDiscardExtraMatches`, counted and logged, never a default and never emitted by a translator.
+- **`field.mask` on a missing field.** It now fails the record with `mask.field_missing`. The first revision skipped it,
+  reasoning that masking something absent leaks nothing. A misspelt or renamed field leaves the real data unmasked, so
+  the skip was an exposure path. Reported by the translator as `kc.smt_stricter`. A nil value stays nil.
+- **Error codes.** `xml.decode`: `xml.field_missing`, `xml.type_mismatch`, `xml.parse_failed`, `xml.limit_exceeded`,
+  `xml.schema_side_unsupported`. `timezone.convert`: `timezone.unknown_zone`, `timezone.field_missing`,
+  `timezone.type_mismatch`, `timezone.parse_failed`, `timezone.ambiguous_time`, `timezone.schema_side_unsupported`.
+- **Stale references.** Item 8 (and items 3's v1/v2 split) pointed at PR-6a/6b; the `field.cast` PRs are PR-7a and PR-7b.
+- **`ByLogicalTableRouter`.** The translator refuses a schema-carrying or raw key when `key.enforce.uniqueness` would add
+  the key field (`kc.smt_key_schema`).
+
+### A-4 is merged; what a failing processor may rely on
+
+A-4 (poison record loops the pipeline in `Recovering`, #2997) shipped in v0.23 work that is on `main`. Verified against
+`main` at `619ba1b8d` (#3486, #3484 and #3521 are merged; #2997 itself is still open):
+
+- **#3486**, the closed list `fatalCodes` in `pkg/lifecycle/enginefatal/enginefatal.go`. Under the default DLQ (window 1,
+  threshold 0) a refused nack whose error carries a listed code is returned as a fatal error on both engines
+  (`funnel.DLQ.Nack`, `stream.DLQHandlerNode.Nack`), so the pipeline degrades once with the code. Today the list holds
+  `plugin.CodeIntegerNotRepresentable`, `processor.panic`, `processor.timeout`, `processor.batch_contract`,
+  `flatten.key_collision`, `flatten.not_structured`, `field.set.from_missing`, `field.set.side_not_structured`,
+  `smt.record_rejected`, and seven `debezium.encode` codes. Each entry has a written argument (a test requires it).
+  The `error` processor takes a `code` setting whose only value is `smt.record_rejected`.
+- **#3484**, visibility: the `Recovering` status carries the cause, and
+  `conduit_pipeline_recoveries_total{cause}` counts recoveries by cause.
+- **#3521**, the bound: `pipelines.error-recovery.max-same-record-retries`. **Off by default (-1).** With a value of 1 or
+  more, the (K+1)-th counted recovery of one source with no new record acked degrades the pipeline with
+  `pipeline.record_recovery_exhausted`. Nothing is acked or dropped. Only the default flip to 10 is deferred, to v0.25;
+  its usage text says so.
+
+What a processor in this plan **may rely on**: a deterministic failure code that is on the list degrades the pipeline once
+under the default DLQ, on both engines, with nothing lost (invariants 1 and 3). The `error` processor with
+`code: smt.record_rejected` halts the same way.
+
+What it **may not rely on**:
+
+- A code that is not on the list. It is retried without end under the default DLQ. That is every code this document
+  introduces (`outbox.*`, `timestamp.*`, `timezone.*`, `mask.*`, `cast.*`, `xml.*`, `csv.*`, `grok.*`, `json.query.*`
+  and the rest) until its PR adds it with a written argument. The argument must be that the failure recurs for the same
+  record with no external system changing; codes whose cause can be a remote system (a registry blip) never qualify.
+- The bound, in a default install. It is off, so a user who has not set `max-same-record-retries` has no backstop.
+  Until v0.25 the list is the only protection; the bound is a backstop for operators who turn it on.
+- Classification by error text. Only codes count.
+- A recovery that never degrades being "safe": the loop loses nothing, but it never ends and nothing in the status says
+  the record is poison except the `Recovering` cause and the counter.
+
+Consequence for the PR plan: the "depends on A-4" edges are replaced by "its codes are on the engine-fatal list" (gating
+rule 2). The list lives under `pkg/lifecycle/`, a CODEOWNERS Tier 1 path, so each entry is a Tier 1 hunk.
 
 ## UNVERIFIED, collected
 
