@@ -806,7 +806,7 @@ measurements.
 | PR-18 | `json.validate` | 1 | 1.25 | 4 | 1.75 | the `jsonschema.*` implementation |
 | PR-19 | `log` | 3 | 0.5 | 2 | 0.75 | none |
 | PR-20 | Cross-cutting docs: SMT matrix, `llms.txt`, cookbook recipes, catalog inventory rows, ROADMAP lines | 3 | 1.5 | 2 | 1.75 | per wave |
-| Total | 21 PRs (14 Tier 1, 4 Tier 2, 3 Tier 3) | | 38.25 | | 47 |
+| Total | 21 PRs (14 Tier 1, 4 Tier 2, 3 Tier 3) | | 38.25 | | 47.0 | |
 
 PR-1 of the first revision (the Kafka destination header write) is removed: it is #380 and is not scheduled here.
 
