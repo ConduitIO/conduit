@@ -31,6 +31,7 @@ import (
 
 type RenameProcessor struct {
 	newNames           []string
+	fields             [][]string
 	referenceResolvers []sdk.ReferenceResolver
 
 	sdk.UnimplementedProcessor
@@ -57,6 +58,11 @@ func (p *RenameProcessor) Specification() (sdk.Specification, error) {
 		Description: `Rename a group of field names to new names. It is not
 allowed to rename top-level fields (` + "`.Operation`" + `, ` + "`.Position`" + `, 
 ` + "`.Key`" + `, ` + "`.Metadata`" + `, ` + "`.Payload.Before`" + `, ` + "`.Payload.After`" + `).
+
+A field the record does not have is skipped: the record passes through unchanged and
+no field is created. This is what Kafka Connect's ReplaceField does with a rename of a
+missing field. Before v0.23.0 the processor created the new name with an empty string
+(` + "`.Metadata`" + `) or null (a payload or key field) instead.
 
 Note that this processor only runs on structured data, if the record contains raw
 JSON data, then use the processor [` + "`json.decode`" + `](/docs/using/processors/builtin/json.decode)
@@ -85,6 +91,7 @@ func (p *RenameProcessor) Configure(ctx context.Context, c config.Config) error 
 	}
 	p.referenceResolvers = make([]sdk.ReferenceResolver, len(cfg.Mapping))
 	p.newNames = make([]string, len(cfg.Mapping))
+	p.fields = make([][]string, len(cfg.Mapping))
 	for i, pair := range cfg.Mapping {
 		parts := strings.Split(pair, ":")
 		if len(parts) != 2 {
@@ -101,6 +108,8 @@ func (p *RenameProcessor) Configure(ctx context.Context, c config.Config) error 
 			return cerrors.Errorf("invalid reference: %w", err)
 		}
 
+		p.fields[i] = referenceFields(key)
+
 		value := strings.TrimSpace(parts[1])
 		if len(value) == 0 {
 			return cerrors.Errorf("cannot rename the key %q to an empty string", key)
@@ -116,6 +125,15 @@ func (p *RenameProcessor) Process(_ context.Context, records []opencdc.Record) [
 	for _, record := range records {
 		rec := record
 		for i, newName := range p.newNames {
+			// Invariant 6: a rename of a field the record does not have
+			// changes nothing. The SDK's Rename would create newName with an
+			// empty or null value, a field the source never had (#3771).
+			// Kafka Connect's ReplaceField skips a missing field the same way.
+			// A path through a scalar (x=1 in .Key.x.y) is not missing: it
+			// goes to the resolver, which fails the record as before.
+			if _, res := lookup(rec, p.fields[i]); res == lookupMissing && !hasScalarParent(rec, p.fields[i]) {
+				continue
+			}
 			ref, err := p.referenceResolvers[i].Resolve(&rec)
 			if err != nil {
 				return append(out, sdk.ErrorRecord{Error: err})
@@ -128,4 +146,25 @@ func (p *RenameProcessor) Process(_ context.Context, records []opencdc.Record) [
 		out = append(out, sdk.SingleRecord(rec))
 	}
 	return out
+}
+
+// hasScalarParent reports whether a field on the path (not the last one) holds
+// a value that has no fields: a number, string, list and so on. lookup reads
+// that as missing, like a null or absent parent, but the SDK resolver fails
+// the record for it (the parent does not contain structured data), and
+// field.rename keeps that failure (invariant 6: a path through the wrong type
+// is an error, not a skip).
+func hasScalarParent(rec opencdc.Record, fields []string) bool {
+	for n := 1; n < len(fields); n++ {
+		v, res := lookup(rec, fields[:n])
+		if res != lookupFound {
+			continue
+		}
+		switch v.(type) {
+		case nil, map[string]any, opencdc.StructuredData, opencdc.Metadata, opencdc.Change:
+		default:
+			return true
+		}
+	}
+	return false
 }

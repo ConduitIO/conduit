@@ -31,8 +31,7 @@ import (
 // ("kafka.header.<name>"). They describe behaviour as it is today, so that the
 // header SMT translators in docs/design-documents/20261209-processor-gap-pack.md
 // (item 6) can rely on it and notice when it changes. They are not a statement
-// that every pinned behaviour is desirable; a test that pins a silent data
-// change says so and links the issue.
+// that every pinned behaviour is desirable.
 
 const headerKey = "kafka.header.x"
 
@@ -92,22 +91,18 @@ func TestHeaderForms_Rename(t *testing.T) {
 		is.True(err != nil)
 	})
 
-	// SILENT DATA CHANGE, pinned as current behaviour, not endorsed: see
-	// https://github.com/ConduitIO/conduit/issues/3771.
-	// Renaming a metadata key that the record does not have does not fail and
-	// does not skip: it creates the new key with an empty string value. For a
-	// Kafka header that is a header the source never had, now present and empty.
-	// The header SMT translators must therefore never emit field.rename over
-	// .Metadata. When the issue is fixed (fail with a coded error, or leave the
-	// record unchanged), this test must be changed in the same PR.
-	t.Run("bracket form on a missing key creates an empty value", func(t *testing.T) {
+	// Renaming a metadata key that the record does not have skips it, as Kafka
+	// Connect's ReplaceField skips a missing field: the record is unchanged
+	// and no key is created (#3771). It used to create the new key with an
+	// empty string, a Kafka header the source never had.
+	t.Run("bracket form on a missing key leaves the record unchanged", func(t *testing.T) {
 		is := is.New(t)
 		out := processOne(t, NewRenameProcessor(log.Nop()),
 			config.Config{"mapping": `.Metadata["` + headerKey + `"]:kafka.header.z`},
 			opencdc.Record{Metadata: opencdc.Metadata{"kafka.header.y": "w"}})
 		got, ok := out.(sdk.SingleRecord)
 		is.True(ok)
-		is.Equal(got.Metadata, opencdc.Metadata{"kafka.header.z": "", "kafka.header.y": "w"})
+		is.Equal(got.Metadata, opencdc.Metadata{"kafka.header.y": "w"})
 	})
 }
 
