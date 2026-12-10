@@ -185,13 +185,14 @@ func TestSetTemplate_TimestampRouterExpression(t *testing.T) {
 		})
 	}
 
-	// SILENT MISROUTING, pinned as the bare template's current behaviour, not
-	// endorsed: see https://github.com/ConduitIO/conduit/issues/3772.
-	// index on a missing key gives "", int64 "" is 0, so the date is the epoch.
-	// The TimestampRouter translator must therefore guard the chain so that a
-	// record without opencdc.createdAt fails; the bare expression never may be
-	// emitted alone. When the translator lands, its own test covers the guard.
-	t.Run("a record without opencdc.createdAt gets the epoch date", func(t *testing.T) {
+	// The bare template reads a missing opencdc.createdAt as "" and int64 ""
+	// is 0, so the date is the epoch (#3772). field.set's template semantics
+	// are not changed for this (the default path is pinned to v0.1.0). The
+	// guard lives in the chain the TimestampRouter translator emits:
+	// smt.RequireRecordTimestamp fails the record first, and
+	// TestRequireRecordTimestamp (pkg/kcmigrate/smt) runs that chain on a
+	// record without the key. The bare expression must never be emitted alone.
+	t.Run("the bare template alone reads a missing opencdc.createdAt as the epoch", func(t *testing.T) {
 		is := is.New(t)
 		out := processOne(t, NewSetProcessor(log.Nop()),
 			config.Config{"field": `.Metadata["opencdc.collection"]`, "value": tmpl},

@@ -529,8 +529,11 @@ oracle case decides it. Depends on D1. Last in the SMT wave: its value is low ne
 - `TimestampRouter` (`topic.format`, `timestamp.format`): translator only. It emits `field.set` on `opencdc.collection`
   with the verified sprig expression. Preconditions: the source's record timestamp is `opencdc.createdAt` (oracle case
   per source), the destination has a topic setting (existing `TopicSetting` guard), and the SimpleDateFormat translates
-  (shared with item 2). A record without `opencdc.createdAt` fails with a coded error (`field.set.from_missing`
-  analogue).
+  (shared with item 2). The bare expression does not fail a record without
+  `opencdc.createdAt`: `index` reads a missing key as `""`, `int64` turns it (and any unparseable value) into 0, and the
+  record is routed to `<topic>-19700101` (#3772). The translator therefore emits `smt.RequireRecordTimestamp(alias)`
+  (an `error` processor, code `smt.record_rejected`) first, and its test runs the whole chain on a record without the
+  key and on unparseable values.
 - - `ByLogicalTableRouter` (`topic.regex`, `topic.replacement`, `key.enforce.uniqueness`, `key.field.name`,
   `key.field.regex`, `key.field.replacement`): translator only, composing the existing regex translator with a
   `field.set` that adds the key field. Valid only on a structured key. The oracle decides key shape. **Schema-key
