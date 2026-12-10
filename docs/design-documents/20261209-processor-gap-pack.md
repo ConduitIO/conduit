@@ -37,7 +37,8 @@ Kafka Connect, and the order of work. Headline findings:
 Roadmap item: v0.23 "Rest of the Kafka Connect SMT pack" (ROADMAP.md, v0.23 section) and the "Curated processor
 library" consolidation in `docs/catalog-inventory.md:424`. Risk tier: Tier 2 (docs only). The implementation PRs are
 Tier 2, except every PR that adds a processor which can fail a record: it adds its `fatalCodes` entry under
-`pkg/lifecycle/` and is Tier 1 (PR plan, gating rule 2). `PartitionRouting` (not in this document) and the Kafka destination fix (#380, not in this document) are Tier 1.
+`pkg/lifecycle/` and is Tier 1 (PR plan, gating rule 2). `PartitionRouting` (not in this document) and the Kafka destination
+fix (#380, not in this document) are Tier 1.
 
 ## Problem
 
@@ -783,7 +784,7 @@ measurements.
    them (latest tag at 2026-12-10 is v0.20.1, which does not).
 4. A processor PR may merge before #3355; its translator may not.
 
-| PR | Scope | Tier | Build | Rounds | Total | 21 PRs (14 Tier 1, 4 Tier 2, 3 Tier 3) | | 38.25 | | 47 |
+| PR | Scope | Tier | Build | Rounds | Total | Depends on |
 | --- | --- | --- | --- | --- | --- | --- |
 | PR-0 | Pin the verified behaviours as tests: `.Metadata["k"]` forms for exclude, rename and set `from`; rename of a missing key creating an empty header; the sprig timestamp expression | 3 | 0.5 | 2 | 0.75 | none |
 | PR-2 | `outbox.route` processor | 1 | 2.25 | 4 | 2.75 | none |
