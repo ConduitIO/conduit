@@ -36,7 +36,8 @@ Kafka Connect, and the order of work. Headline findings:
 
 Roadmap item: v0.23 "Rest of the Kafka Connect SMT pack" (ROADMAP.md, v0.23 section) and the "Curated processor
 library" consolidation in `docs/catalog-inventory.md:424`. Risk tier: Tier 2 (docs only). The implementation PRs are
-Tier 2. `PartitionRouting` (not in this document) and the Kafka destination fix (#380, not in this document) are Tier 1.
+Tier 2, except every PR that adds a processor which can fail a record: it adds its `fatalCodes` entry under
+`pkg/lifecycle/` and is Tier 1 (PR plan, gating rule 2). `PartitionRouting` (not in this document) and the Kafka destination fix (#380, not in this document) are Tier 1.
 
 ## Problem
 
@@ -705,7 +706,7 @@ Per `CLAUDE.md`: what happens on crash, partition, duplicates, reorder, malforme
 | Duplicate delivery | idempotent; the outbox `id` header lets a consumer dedupe |
 | Reordering | no processor reorders; `outbox.route` changes the key and so the partition (invariant 4, above) |
 | Malformed input | coded `ErrorRecord`, DLQ policy; never a panic. Panic recovery for built-ins is designed in `20261202-processor-panic-recovery.md`; I did not check that it has shipped, and new processors must not rely on it |
-| Poison record under the default DLQ | a code on the engine-fatal list degrades the pipeline once; **a code not on the list is retried without end** (the bound `max-same-record-retries` is off by default until v0.25). Every deterministic code these processors add joins the list in the same plan, with its written argument (see _Decisions_) |
+| Poison record under the default DLQ | a code on the engine-fatal list degrades the pipeline once; **a code not on the list is retried without end** (the bound `max-same-record-retries` is off by default; the flip to 10 is scheduled for "a future release", not a version). Every deterministic code these processors add joins the list in the same plan, with its written argument (see _Decisions_) |
 | Type surprise (a column became `numeric` upstream) | `_.type_mismatch` or `_.out_of_range`, coded; the pipeline halts or DLQs, it never writes a coerced value |
 | Decompression bomb, XML entity expansion, jq infinite loop, grok catastrophic regex | size caps, depth caps, timeout; RE2 for grok and the translators, so no backtracking |
 | jq reads the environment | disabled (see `json.query`) |
@@ -766,42 +767,47 @@ measurements.
 
 1. A PR that carries a translator depends on **#3355** (the oracle capture works again), because a translator ships only
    with an oracle diff (`tests/migrate/smt-oracle/replay/translators_test.go`).
-2. A PR whose processor, or whose emitted chain, can fail a record must register each deterministic failure code in
-   `pkg/lifecycle/enginefatal` with its written argument (A-4, merged: #3486, #3484, #3521; see _Decisions_). Without
-   that entry the failing record is retried without end under the default DLQ. The list is under `pkg/lifecycle/`, a
-   CODEOWNERS Tier 1 path, so the entry is a Tier 1 hunk: it ships as its own small Tier 1 PR ahead of the processor
-   PR, or the processor PR is declared Tier 1. Entries are not in the estimates below (planning figure, about 0.25
-   agent-day each, not measured). This applies to every processor below except `log`, which never fails a record (a
-   template error drops the log line, counts it, and passes the record).
+2. A PR that adds a processor which can fail a record registers each deterministic failure code in
+   `pkg/lifecycle/enginefatal` (`fatalCodes`) with its written argument, in the same PR (A-4, merged: #3486, #3484,
+   #3521; see _Decisions_). Without the entry the failing record is retried without end under the default DLQ. The entry
+   cannot be a separate PR ahead of the processor: `fatalCodes` holds the code variables (`conduiterr.Register` results)
+   that live in the processor's package, so the entry compiles only once the processor package exists. It also cannot
+   follow the processor, because the processor must not merge without it. So the order is one PR per processor, and
+   `pkg/lifecycle/` is a CODEOWNERS Tier 1 path, so **every such processor PR is Tier 1**: human sign-off, a failure-
+   mode analysis, and the `TestFatalCodes_EveryCodeHasAnArgument` test. Rows marked Tier 1 below carry it, at 0.25
+   agent-day more build and the four review rounds of A-4's own row (0.5). Translator-only PRs that add no code (PR-3,
+   PR-5, PR-9, PR-12) stay Tier 2. `log` never fails a record (a template error drops the log line, counts it, and
+   passes the record) and has no entry.
 3. A PR that depends on headers reaching Kafka depends on **#380** (`ConduitIO/conduit-connector-kafka`; the fix landed
    in #381, #383, #385 and #386, see _Decisions_ D1) and on a `conduit` `go.mod` bump to a connector release that has
    them (latest tag at 2026-12-10 is v0.20.1, which does not).
 4. A processor PR may merge before #3355; its translator may not.
 
-| PR | Scope | Tier | Build | Rounds | Total | Depends on |
+| PR | Scope | Tier | Build | Rounds | Total | 21 PRs (14 Tier 1, 4 Tier 2, 3 Tier 3) | | 38.25 | | 47 |
 | --- | --- | --- | --- | --- | --- | --- |
 | PR-0 | Pin the verified behaviours as tests: `.Metadata["k"]` forms for exclude, rename and set `from`; rename of a missing key creating an empty header; the sprig timestamp expression | 3 | 0.5 | 2 | 0.75 | none |
-| PR-2 | `outbox.route` processor | 2 | 2.0 | 2 | 2.25 | enginefatal entry |
-| PR-3 | Oracle suite `outbox.json` and the `EventRouter` translator | 2 | 2.5 | 2 | 2.75 | PR-2, #3355, #380, enginefatal entry |
-| PR-4 | `timestamp.convert` and the SimpleDateFormat translator with fuzz | 2 | 2.0 | 2 | 2.25 | enginefatal entry |
-| PR-5 | Oracle suites for `TimestampConverter` and `TimestampRouter`; both translators | 2 | 2.25 | 2 | 2.5 | PR-4, #3355, enginefatal entry |
-| PR-6 | `field.mask` and its translator and suite | 2 | 2.0 | 2 | 2.25 | #3355, enginefatal entry |
-| PR-7a | `field.cast` (schemaless) and its translator and suite | 2 | 2.25 | 2 | 2.5 | #3355, enginefatal entry |
-| PR-7b | `field.cast` schema derivation: spike, then implementation or the `preRegistered` fallback | 2 | 2.0 | 2 | 2.25 | PR-7a, D3, enginefatal entry |
-| PR-8 | `field.include` and `ReplaceField` include translator (replaces B-F) | 2 | 1.25 | 2 | 1.5 | #3355, enginefatal entry |
-| PR-9 | Header SMT translators with the guards and expected-failure tests of item 6 (`DropHeaders`, `InsertHeader`, `HeaderFrom`, `HeaderToValue`), `ByLogicalTableRouter`, `SchemaChangeEventFilter` (replaces B-B's translators) | 2 | 2.75 | 2 | 3.0 | PR-0, #3355, #380, enginefatal entry |
-| PR-10 | `cdc.changed_fields` and the `ExtractChangedRecordState` translator | 2 | 1.5 | 2 | 1.75 | #3355, #380, enginefatal entry |
-| PR-11 | `timezone.convert` and the `TimezoneConverter` translator (or the processor only) | 2 | 1.75 | 2 | 2.0 | PR-4, PR-5, #3355, enginefatal entry |
+| PR-2 | `outbox.route` processor | 1 | 2.25 | 4 | 2.75 | none |
+| PR-3 | Oracle suite `outbox.json` and the `EventRouter` translator | 2 | 2.5 | 2 | 2.75 | PR-2, #3355, #380 |
+| PR-4 | `timestamp.convert` and the SimpleDateFormat translator with fuzz | 1 | 2.25 | 4 | 2.75 | none |
+| PR-5 | Oracle suites for `TimestampConverter` and `TimestampRouter`; both translators | 2 | 2.25 | 2 | 2.5 | PR-4, #3355 |
+| PR-6 | `field.mask` and its translator and suite | 1 | 2.25 | 4 | 2.75 | #3355 |
+| PR-7a | `field.cast` (schemaless) and its translator and suite | 1 | 2.5 | 4 | 3.0 | #3355 |
+| PR-7b | `field.cast` schema derivation: spike, then implementation or the `preRegistered` fallback | 1 | 2.25 | 4 | 2.75 | PR-7a, D3 |
+| PR-8 | `field.include` and `ReplaceField` include translator (replaces B-F) | 1 | 1.5 | 4 | 2.0 | #3355 |
+| PR-9 | Header SMT translators with the guards and expected-failure tests of item 6 (`DropHeaders`, `InsertHeader`, `HeaderFrom`, `HeaderToValue`), `ByLogicalTableRouter`, `SchemaChangeEventFilter` (replaces B-B's translators) | 2 | 2.75 | 2 | 3.0 | PR-0, #3355, #380 |
+| PR-10 | `cdc.changed_fields` and the `ExtractChangedRecordState` translator | 1 | 1.75 | 4 | 2.25 | #3355, #380 |
+| PR-11 | `timezone.convert` and the `TimezoneConverter` translator (or the processor only) | 1 | 2.0 | 4 | 2.5 | PR-4, PR-5, #3355 |
 | PR-12 | Kafka source `kafka.value.null` marker outside mirror mode (connector repo), then the `RecordIsTombstone` sink-chain translator | 2 | 1.0 | 2 | 1.25 | D6, #3355 |
-| PR-13 | `json.query` | 2 | 2.0 | 2 | 2.25 | D5, enginefatal entry |
-| PR-14 | `compress`, `decompress` | 2 | 1.25 | 2 | 1.5 | enginefatal entry |
-| PR-15 | `xml.decode`, `csv.decode` | 2 | 2.0 | 2 | 2.25 | enginefatal entry |
-| PR-16 | `grok.parse` | 2 | 1.25 | 2 | 1.5 | enginefatal entry |
-| PR-17 | `protobuf.encode` | 2 | 1.5 | 2 | 1.75 | enginefatal entry |
-| PR-18 | `json.validate` | 2 | 1.0 | 2 | 1.25 | the `jsonschema.*` implementation, enginefatal entry |
+| PR-13 | `json.query` | 1 | 2.25 | 4 | 2.75 | D5 |
+| PR-14 | `compress`, `decompress` | 1 | 1.5 | 4 | 2.0 | none |
+| PR-15 | `xml.decode`, `csv.decode` | 1 | 2.25 | 4 | 2.75 | none |
+| PR-16 | `grok.parse` | 1 | 1.5 | 4 | 2.0 | none |
+| PR-17 | `protobuf.encode` | 1 | 1.75 | 4 | 2.25 | none |
+| PR-18 | `json.validate` | 1 | 1.25 | 4 | 1.75 | the `jsonschema.*` implementation |
 | PR-19 | `log` | 3 | 0.5 | 2 | 0.75 | none |
-| PR-20 | Cross-cutting docs: SMT matrix, `llms.txt`, cookbook recipes, catalog inventory rows, ROADMAP lines | 3 | 1.5 | 2 | 1.75 | per wave |
-| Total | 21 PRs (18 Tier 2, 3 Tier 3), plus the Tier 1 engine-fatal entries of gating rule 2, not counted | | 34.75 | | 40.0 | |
+| PR-20 | Cross-cutting docs: SMT matrix, `llms.txt`, cookbook recipes, catalog inventory rows, ROADMAP lines | 3 | 1.5
+| 2 | 1.75 | per wave |
+| Total | 21 PRs (14 Tier 1, 4 Tier 2, 3 Tier 3) | | 38.25 | | 47 |
 
 PR-1 of the first revision (the Kafka destination header write) is removed: it is #380 and is not scheduled here.
 
@@ -817,12 +823,12 @@ Order. **Outbox first, then the timestamp pair, mask and Cast**, as requested:
 
 The total overlaps Part B of the 20261110 plan. This plan replaces B-B (header translators), B-D1 to B-D3 (timestamp and
 cast), B-E (`EventRouter`) and B-F (`include`), whose estimates were 2.75, 1.25, 2.25, 2.25, 2.25 and 1.5 (12.25); the
-equivalent here is PR-2, 3, 4, 5, 7a, 7b, 8, 9, 10, 11 (22.75, mask excluded), because it adds the processors those
+equivalent here is PR-2, 3, 4, 5, 7a, 7b, 8, 9, 10, 11 (26.25, mask excluded), because it adds the processors those
 entries assumed existed and the timezone and header-SMT work they scoped more narrowly. B-A is superseded by #380.
 B-C1 to B-C3, B-G, B-H and B-I are unchanged and not counted here.
 
-Release cut. The review's estimate of the work this document could put in v0.23 is 23.75 agent-days against a 10-day
-window, so the cut is deliberately small: see D8.
+Release cut. The review's estimate (made before the Tier 1 entries were added, which raise it) of the work this document
+could put in v0.23 is 23.75 agent-days against a 10-day window, so the cut is deliberately small: see D8.
 
 ## Open decisions for DeVaris (as proposed 2026-12-09; accepted 2026-12-10)
 
@@ -835,7 +841,7 @@ window, so the cut is deliberately small: see D8.
 | D5 | jq and JMESPath dependencies: add `itchyny/gojq` and a JMESPath library to the engine binary | Yes for jq. For JMESPath, ship only if you want parity with the personal repo; Bento lists both but JMESPath adds a second sandbox surface for little. Default recommendation: jq now, JMESPath on request |
 | D6 | `RecordIsTombstone` in Kafka sink chains: translator requires `emitMirrorMetadata`, or a connector PR adds a non-mirror marker | The connector marker (PR-12) |
 | D7 | Rebuild `json.query` inside this repo, or adopt the personal repo as a labs processor with the fixes | In this repo as a built-in. The personal processor silently drops a failing record (`processor.go:116-130`, confirmed in review), which is the reason it cannot be adopted as it is; moving it would mean owning the fixes anyway |
-| D8 | Release cut. v0.23 commits only to #3355, A-4 and PR-0, with PR-2 (`outbox.route`) as a stretch; everything else moves to v0.24 | Yes. The review's estimate for the larger cut was 23.75 agent-days against a 10-day window, and #3355 and A-4 gate every translator and every failing processor, so committing more would promise PRs that cannot merge. Items that miss the release move on with a note (ROADMAP rule) |
+| D8 | Release cut. v0.23 commits only to #3355, A-4 and PR-0, with PR-2 (`outbox.route`) as a stretch; everything else moves to v0.24 | Yes. The review's estimate for the larger cut was 23.75 agent-days against a 10-day window, and #3355 and the engine-fatal entries gate every translator and every failing processor, so committing more would promise PRs that cannot merge. Items that miss the release move on with a note (ROADMAP rule) |
 | D9 | Header SMTs for repeated and typed headers (item 6 gaps): a header-list representation and header processors, or an option on `field.set`, or leave them blocking | Leave them blocking (`kc.smt_header_single_valued`) in v0.24; decide after #380 shows how the destination represents repeated keys and bytes |
 
 ## Decisions (2026-12-10)
@@ -879,7 +885,7 @@ A-4 (poison record loops the pipeline in `Recovering`, #2997) shipped in v0.23 w
 - **#3486**, the closed list `fatalCodes` in `pkg/lifecycle/enginefatal/enginefatal.go`. Under the default DLQ (window 1,
   threshold 0) a refused nack whose error carries a listed code is returned as a fatal error on both engines
   (`funnel.DLQ.Nack`, `stream.DLQHandlerNode.Nack`), so the pipeline degrades once with the code. Today the list holds
-  `plugin.CodeIntegerNotRepresentable`, `processor.panic`, `processor.timeout`, `processor.batch_contract`,
+  `plugin.CodeIntegerNotRepresentable`, `processor.panic`, `processor.timeout`, `processor.batch_contract_violation`,
   `flatten.key_collision`, `flatten.not_structured`, `field.set.from_missing`, `field.set.side_not_structured`,
   `smt.record_rejected`, and seven `debezium.encode` codes. Each entry has a written argument (a test requires it).
   The `error` processor takes a `code` setting whose only value is `smt.record_rejected`.
@@ -887,8 +893,9 @@ A-4 (poison record loops the pipeline in `Recovering`, #2997) shipped in v0.23 w
   `conduit_pipeline_recoveries_total{cause}` counts recoveries by cause.
 - **#3521**, the bound: `pipelines.error-recovery.max-same-record-retries`. **Off by default (-1).** With a value of 1 or
   more, the (K+1)-th counted recovery of one source with no new record acked degrades the pipeline with
-  `pipeline.record_recovery_exhausted`. Nothing is acked or dropped. Only the default flip to 10 is deferred, to v0.25;
-  its usage text says so.
+  `pipeline.record_recovery_exhausted`. Nothing is acked or dropped. Only the default flip to 10 is deferred, to "a future
+  release" (the usage text says no more; the design's rule is two minor versions after v0.23 at the earliest, so v0.25 is
+  the earliest possible, not a commitment).
 
 What a processor in this plan **may rely on**: a deterministic failure code that is on the list degrades the pipeline once
 under the default DLQ, on both engines, with nothing lost (invariants 1 and 3). The `error` processor with
@@ -901,13 +908,14 @@ What it **may not rely on**:
   and the rest) until its PR adds it with a written argument. The argument must be that the failure recurs for the same
   record with no external system changing; codes whose cause can be a remote system (a registry blip) never qualify.
 - The bound, in a default install. It is off, so a user who has not set `max-same-record-retries` has no backstop.
-  Until v0.25 the list is the only protection; the bound is a backstop for operators who turn it on.
+  Until the default changes the list is the only protection; the bound is a backstop for operators who turn it on.
 - Classification by error text. Only codes count.
 - A recovery that never degrades being "safe": the loop loses nothing, but it never ends and nothing in the status says
   the record is poison except the `Recovering` cause and the counter.
 
 Consequence for the PR plan: the "depends on A-4" edges are replaced by "its codes are on the engine-fatal list" (gating
-rule 2). The list lives under `pkg/lifecycle/`, a CODEOWNERS Tier 1 path, so each entry is a Tier 1 hunk.
+rule 2). The list lives under `pkg/lifecycle/`, a CODEOWNERS Tier 1 path, and its entries reference code variables from
+the processor packages, so each processor PR adds its own entry and is itself Tier 1 (gating rule 2).
 
 ## UNVERIFIED, collected
 
