@@ -243,7 +243,7 @@ func renderLLMSTxt(d generatedData) string {
 	b.WriteString("- [Migrated transform chain rejected a record](https://github.com/ConduitIO/conduit/blob/main/docs/operations/smt-record-rejected.md): " +
 		"a pipeline written by `migrate kafka-connect` degrades, instead of recovering, on a record Kafka Connect also fails (`errors.tolerance=none`). " +
 		"The codes are `smt.record_rejected` (the `error` processor's `code` setting; the only accepted value), `flatten.key_collision`, `flatten.not_structured`, " +
-		"`field.set.from_missing` and `field.set.side_not_structured`, all on the closed engine-fatal list under the default dead-letter queue. " +
+		"`field.set.from_missing`, `field.set.side_not_structured` and `field.set.time_missing`, all on the closed engine-fatal list under the default dead-letter queue. " +
 		"Nothing is acked or dropped; fix the chain or the data and restart.\n")
 	b.WriteString("- [Pipeline stuck in Recovering](https://github.com/ConduitIO/conduit/blob/main/docs/operations/pipeline-recovering.md): " +
 		"a `Recovering` pipeline's status error names the cause (`cause: nack_no_progress`, `cause: nack` or `cause: other`), the error that ended the last run and, " +

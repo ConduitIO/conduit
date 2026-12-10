@@ -38,6 +38,7 @@ var wantFatal = []string{
 	"debezium.value_out_of_range",
 	"field.set.from_missing",
 	"field.set.side_not_structured",
+	"field.set.time_missing",
 	"flatten.key_collision",
 	"flatten.not_structured",
 	"plugin.integer_not_representable",

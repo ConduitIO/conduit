@@ -2917,7 +2917,7 @@ Author: Meroxa, Inc.
 | `sdk.schema.extract.key.enabled` | bool | true | no | Whether to extract and decode the record key with a schema. |  |
 | `sdk.schema.extract.payload.enabled` | bool | true | no | Whether to extract and decode the record payload with a schema. |  |
 
-## 3. Error codes (353)
+## 3. Error codes (354)
 
 | Reason | gRPC status | Description |
 | --- | --- | --- |
@@ -2988,6 +2988,7 @@ Author: Meroxa, Inc.
 | `field.set.from_invalid` | InvalidArgument | CodeSetFromInvalid is raised at configure time when "from" is not a valid field reference (for example a Go template). |
 | `field.set.from_missing` | FailedPrecondition | CodeSetFromMissing is raised for a record that does not have the field "from" names (a field, or a parent on its path, is absent or null). A field that holds null is not missing: it is copied as null. |
 | `field.set.side_not_structured` | FailedPrecondition | CodeSetSideNotStructured is raised for a record when a copy or a typed set reads from or writes into a key or payload that holds raw data, or would store anything but structured data or null as a whole key or payload (a string would become raw bytes). It is never coerced (invariant 6). |
+| `field.set.time_missing` | FailedPrecondition | CodeSetTimeMissing is raised for a record when a "value" template passes a missing or zero time to one of sprig's date functions (date, dateInZone, date_in_zone, htmlDate, htmlDateInZone). The time is never defaulted: sprig reads a missing metadata key as "", int64 "" is 0, and the template would render 1970-01-01 (or, for a string, the current time) with no error, for example a topic name built from opencdc.createdAt (#3772). A time that is really the Unix epoch fails too: 0 cannot be told from a missing value. |
 | `field.set.type_conversion` | InvalidArgument | CodeSetTypeConversion is raised for a record whose "value" output cannot be converted to "type". The value is never coerced (invariant 6). |
 | `field.set.type_with_from` | InvalidArgument | CodeSetTypeWithFrom is raised at configure time when "type" is set together with "from", which keeps the type of the copied field. |
 | `field.set.value_and_from` | InvalidArgument | CodeSetValueAndFrom is raised at configure time when both "value" and "from" are set; they are mutually exclusive. |
