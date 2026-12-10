@@ -164,6 +164,28 @@ func TestRenameField_MissingField(t *testing.T) {
 		is.Equal(out[0], sdk.SingleRecord{Metadata: opencdc.Metadata{"k2": "v"}})
 	})
 
+	t.Run("a path through a scalar parent still fails the record", func(t *testing.T) {
+		for name, tc := range map[string]struct {
+			mapping string
+			rec     opencdc.Record
+		}{
+			"key":            {".Key.x.y:z", opencdc.Record{Key: opencdc.StructuredData{"x": 1}}},
+			"payload":        {".Payload.After.x.y:z", opencdc.Record{Payload: opencdc.Change{After: opencdc.StructuredData{"x": "s"}}}},
+			"deeper":         {".Payload.After.a.x.y:z", opencdc.Record{Payload: opencdc.Change{After: opencdc.StructuredData{"a": map[string]any{"x": 1.5}}}}},
+			"before":         {".Payload.Before.x.y:z", opencdc.Record{Payload: opencdc.Change{Before: opencdc.StructuredData{"x": true}}}},
+			"list as parent": {".Key.x.y:z", opencdc.Record{Key: opencdc.StructuredData{"x": []any{1}}}},
+		} {
+			t.Run(name, func(t *testing.T) {
+				is := is.New(t)
+				proc := NewRenameProcessor(log.Nop())
+				is.NoErr(proc.Configure(context.Background(), config.Config{"mapping": tc.mapping}))
+				out := proc.Process(context.Background(), []opencdc.Record{tc.rec})
+				_, ok := out[0].(sdk.ErrorRecord)
+				is.True(ok)
+			})
+		}
+	})
+
 	t.Run("a rename onto an existing field still fails", func(t *testing.T) {
 		is := is.New(t)
 		proc := NewRenameProcessor(log.Nop())

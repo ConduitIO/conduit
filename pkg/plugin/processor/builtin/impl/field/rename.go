@@ -129,7 +129,9 @@ func (p *RenameProcessor) Process(_ context.Context, records []opencdc.Record) [
 			// changes nothing. The SDK's Rename would create newName with an
 			// empty or null value, a field the source never had (#3771).
 			// Kafka Connect's ReplaceField skips a missing field the same way.
-			if _, res := lookup(rec, p.fields[i]); res == lookupMissing {
+			// A path through a scalar (x=1 in .Key.x.y) is not missing: it
+			// goes to the resolver, which fails the record as before.
+			if _, res := lookup(rec, p.fields[i]); res == lookupMissing && !hasScalarParent(rec, p.fields[i]) {
 				continue
 			}
 			ref, err := p.referenceResolvers[i].Resolve(&rec)
@@ -144,4 +146,25 @@ func (p *RenameProcessor) Process(_ context.Context, records []opencdc.Record) [
 		out = append(out, sdk.SingleRecord(rec))
 	}
 	return out
+}
+
+// hasScalarParent reports whether a field on the path (not the last one) holds
+// a value that has no fields: a number, string, list and so on. lookup reads
+// that as missing, like a null or absent parent, but the SDK resolver fails
+// the record for it (the parent does not contain structured data), and
+// field.rename keeps that failure (invariant 6: a path through the wrong type
+// is an error, not a skip).
+func hasScalarParent(rec opencdc.Record, fields []string) bool {
+	for n := 1; n < len(fields); n++ {
+		v, res := lookup(rec, fields[:n])
+		if res != lookupFound {
+			continue
+		}
+		switch v.(type) {
+		case nil, map[string]any, opencdc.StructuredData, opencdc.Metadata, opencdc.Change:
+		default:
+			return true
+		}
+	}
+	return false
 }
