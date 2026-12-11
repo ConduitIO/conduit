@@ -1,6 +1,6 @@
 module github.com/conduitio/conduit/benchi/archv2-gate/aws
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/aws/aws-sdk-go-v2 v1.47.2
