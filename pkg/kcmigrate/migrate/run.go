@@ -854,24 +854,8 @@ func acceptedGaps(rep *kcmigrate.Report, req Request) []kcmigrate.AcceptedGap {
 				gaps = append(gaps, kcmigrate.AcceptedGap{Connector: c.Name, Code: e.Code, Key: e.Key, Origin: &origin})
 			}
 		}
-		unaccepted := unacceptedNotes(c, req)
 		for _, n := range c.Notes {
-			if !n.Blocking {
-				continue
-			}
-			// In AcceptNamedOnly mode a note is accepted exactly when it needs
-			// no more acceptance; the rule match below would drop an accepted
-			// note that shares an empty rule with an unaccepted one.
-			if req.AcceptNamedOnly {
-				if !noteNeedsMoreAcceptance(n, req) {
-					gaps = append(gaps, kcmigrate.AcceptedGap{Connector: c.Name, Code: n.Code})
-				}
-				continue
-			}
-			// Known gap (#3700): notes that share a Rule, an empty one above all,
-			// are dropped together when one of them is unaccepted, so a failing
-			// run can list fewer accepted gaps than it accepted.
-			if !slices.ContainsFunc(unaccepted, func(u kcmigrate.Note) bool { return u.Rule == n.Rule }) {
+			if n.Blocking && !noteNeedsMoreAcceptance(n, req) {
 				gaps = append(gaps, kcmigrate.AcceptedGap{Connector: c.Name, Code: n.Code})
 			}
 		}
