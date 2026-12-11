@@ -537,7 +537,7 @@ func TestGalleryCatalog_PgvectorRAG_PrerequisitesMatchPublishedReality(t *testin
 	t.Run("pgvector_registry_installable", func(t *testing.T) {
 		is := is.New(t)
 		is.True(strings.Contains(joined, "conduit connectors install pgvector"))
-		is.True(strings.Contains(joined, "v0.1.0"))                                 // the published connector version
+		is.True(strings.Contains(joined, "v0.2.0"))                                 // the published connector version
 		is.True(strings.Contains(joined, "air-gapped"))                             // the fallback is scoped, not the default
 		is.True(strings.Contains(joined, "go build -o conduit-connector-pgvector")) // the fallback itself
 		is.True(!strings.Contains(joined, "no tagged release"))
@@ -568,7 +568,7 @@ func TestGalleryCatalog_PgvectorRAG_PrerequisitesMatchPublishedReality(t *testin
 		text := string(readme)
 
 		for _, fact := range []string{
-			"0.1.0",                                  // the published processor version
+			"0.2.0",                                  // the published processor version
 			"minConduitVersion",                      // the real, still-enforced requirement
 			"0.20.0",                                 // its actual value
 			"registry.incompatible_version",          // the code for a too-old Conduit
@@ -594,7 +594,7 @@ func TestGalleryCatalog_PgvectorRAG_PrerequisitesMatchPublishedReality(t *testin
 			// accompany it.
 			is.True(strings.Contains(joined, "conduit processor-plugins install "+name))
 		}
-		is.True(strings.Contains(joined, "0.1.0"))                         // the published version, not just "published"
+		is.True(strings.Contains(joined, "0.2.0"))                         // the published version, not just "published"
 		is.True(strings.Contains(joined, "minConduitVersion"))             // the real, still-enforced requirement
 		is.True(strings.Contains(joined, "0.20.0"))                        // its actual value
 		is.True(strings.Contains(joined, "registry.incompatible_version")) // the code for a too-old Conduit

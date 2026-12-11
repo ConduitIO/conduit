@@ -363,7 +363,7 @@ func TestTemplateGalleryRAG_Integration(t *testing.T) {
 	// scaffolded YAML below.
 	vectorTable := fmt.Sprintf("rag_template_e2e_%d", time.Now().UnixNano())
 	_, err = pg.Exec(ctx, fmt.Sprintf(
-		`CREATE TABLE %q (id text PRIMARY KEY, embedding vector(%d), metadata jsonb, source_key text)`,
+		`CREATE TABLE %q (id text PRIMARY KEY, embedding vector(%d), metadata jsonb, source_key text, chunk_index int, text text)`,
 		vectorTable, ragTemplateVectorDim))
 	is.NoErr(err)
 	_, err = pg.Exec(ctx, fmt.Sprintf(`CREATE INDEX ON %q (source_key)`, vectorTable))
@@ -371,14 +371,15 @@ func TestTemplateGalleryRAG_Integration(t *testing.T) {
 	t.Cleanup(func() { _, _ = pg.Exec(context.Background(), fmt.Sprintf(`DROP TABLE IF EXISTS %q`, vectorTable)) })
 
 	// --- seed ONE row BEFORE boot so snapshotMode:initial captures it.
-	// Content stays well under the template's recursive chunkSize (1000 runes),
-	// so it deterministically chunks into exactly ONE chunk — the delete-path
-	// payoff (tombstone removes every derived row) holds for one chunk exactly
-	// as for many, and one chunk needs no assumptions about the recursive
-	// splitter's multi-chunk boundaries (which live in the sibling repo). ---
+	// chunkSize is patched down to 20 runes (overlap 0) below, and the content is
+	// five 15-rune words: two words never fit one chunk (15+1+15 > 20), so the
+	// recursive splitter packs exactly one word per chunk, five chunks. The
+	// shrinking edit below keeps two words, so two chunks. ---
 	const seedRowID = 1
-	const seedContent = "Conduit RAG template gallery engine-level end-to-end test content."
-	const wantChunkRows = 1
+	const w1, w2, w3, w4, w5 = "aaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbb", "ccccccccccccccc", "ddddddddddddddd", "eeeeeeeeeeeeeee"
+	const seedContent = w1 + " " + w2 + " " + w3 + " " + w4 + " " + w5
+	const shrunkContent = w1 + " " + w2
+	const wantChunkRows = 5
 	_, err = pg.Exec(ctx, `INSERT INTO my_table (id, content) VALUES ($1, $2)`, seedRowID, seedContent)
 	is.NoErr(err)
 
@@ -405,6 +406,9 @@ func TestTemplateGalleryRAG_Integration(t *testing.T) {
 	yaml = patchExactlyOnce(t, yaml, "url: "+ragTemplateSourceURLPlaceholder, "url: "+ragTemplatePGConnString)
 	yaml = patchExactlyOnce(t, yaml, "url: "+ragTemplateDestURLPlaceholder, "url: "+ragTemplatePGConnString)
 	yaml = patchExactlyOnce(t, yaml, "table: "+ragTemplateDestTablePlaceholder, "table: "+vectorTable)
+	// Small chunks so one row fans out to several (see the seed comment above).
+	yaml = patchExactlyOnce(t, yaml, `chunkSize: "1000"`, `chunkSize: "20"`)
+	yaml = patchExactlyOnce(t, yaml, `overlap: "100"`, `overlap: "0"`)
 
 	// --- mock embedding provider on the template's own provider host, with
 	// only the port changed (see the file header for why). ---
@@ -496,10 +500,61 @@ func TestTemplateGalleryRAG_Integration(t *testing.T) {
 	var gotID, gotSourceKey string
 	var gotDims int
 	is.NoErr(pg.QueryRow(ctx, fmt.Sprintf(
-		`SELECT id, source_key, vector_dims(embedding) FROM %q`, vectorTable)).Scan(&gotID, &gotSourceKey, &gotDims))
+		`SELECT id, source_key, vector_dims(embedding) FROM %q ORDER BY chunk_index LIMIT 1`, vectorTable)).Scan(&gotID, &gotSourceKey, &gotDims))
 	is.Equal(gotDims, ragTemplateVectorDim) // real vector at the configured dimension, not null
 	is.True(gotSourceKey != "")             // source_key populated (the delete fan-out's match column)
 	is.Equal(gotID, gotSourceKey+":0")      // deterministic id == "<source_key>:<chunk_index>"
+
+	// The chunk text and index land with the vector (pgvector#40, processor-ai#8):
+	// the text column is populated and chunk_index is the 0-based index the sweep
+	// compares against ai.chunk.count.
+	var gotText string
+	var gotIndex int
+	is.NoErr(pg.QueryRow(ctx, fmt.Sprintf(
+		`SELECT text, chunk_index FROM %q ORDER BY chunk_index LIMIT 1`, vectorTable)).Scan(&gotText, &gotIndex))
+	is.True(gotText != "")
+	is.Equal(gotIndex, 0)
+
+	// --- shrinking edit THROUGH THE ENGINE (processor-ai#8): edit the row from five
+	// chunks to two via CDC. ai.chunk emits ai.chunk.count=2 and pgvector deletes
+	// chunk_index >= 2 in the same transaction as the upserts, so exactly the two
+	// current chunks remain and nothing stale is retrievable. ---
+	//
+	// The source table keeps REPLICA IDENTITY FULL (set at setup), as the README
+	// requires. The DEFAULT-identity behaviour (an unchanged TOASTed column stops
+	// the source with postgres.avro.unchanged_toast, or arrives absent with Avro
+	// off) is not exercised here: it needs a TOASTed value and both Avro modes.
+	// Updates through ai.chunk need ai.chunk 0.2.0 (conduit-processor-ai #10 to #12,
+	// ConduitIO/conduit#3758).
+	time.Sleep(2 * time.Second)
+	_, err = pg.Exec(ctx, `UPDATE my_table SET content = $1 WHERE id = $2`, shrunkContent, seedRowID)
+	is.NoErr(err)
+	if got, ok := waitForQueryCount(ctx, t, pg, countQuery, nil, 2, 60*time.Second); !ok {
+		t.Fatalf("shrink path: expected 2 chunk rows in %q after a 5->2 edit, last observed %d (stale chunks left)\n\n=== LOGS ===\n%s",
+			vectorTable, got, logs.String())
+	}
+	var maxIndex int
+	is.NoErr(pg.QueryRow(ctx, fmt.Sprintf(`SELECT max(chunk_index) FROM %q`, vectorTable)).Scan(&maxIndex))
+	is.Equal(maxIndex, 1)
+
+	// --- emptied-document path: a second row gets chunks, then its text is
+	// edited down to empty. ai.chunk 0.2.0 emits one delete for an emptied or
+	// NULL document and pgvector removes its chunks by source_key, so the table
+	// returns to the seed row's two chunks. Before 0.2.0 ai.chunk emitted no
+	// record and the emptied row's chunks stayed retrievable. ---
+	const emptiedRowID = 2
+	_, err = pg.Exec(ctx, `INSERT INTO my_table (id, content) VALUES ($1, $2)`, emptiedRowID, shrunkContent)
+	is.NoErr(err)
+	if got, ok := waitForQueryCount(ctx, t, pg, countQuery, nil, 4, 60*time.Second); !ok {
+		t.Fatalf("emptied path: expected 4 chunk rows after inserting a second 2-chunk row, last observed %d\n\n=== LOGS ===\n%s",
+			got, logs.String())
+	}
+	_, err = pg.Exec(ctx, `UPDATE my_table SET content = '' WHERE id = $1`, emptiedRowID)
+	is.NoErr(err)
+	if got, ok := waitForQueryCount(ctx, t, pg, countQuery, nil, 2, 60*time.Second); !ok {
+		t.Fatalf("emptied path: expected the emptied row's chunks gone (2 rows left), last observed %d\n\n=== LOGS ===\n%s",
+			got, logs.String())
+	}
 
 	// --- delete path THROUGH THE ENGINE: delete the source row post-Ready so it
 	// arrives via CDC (not snapshot); the tombstone must fan out

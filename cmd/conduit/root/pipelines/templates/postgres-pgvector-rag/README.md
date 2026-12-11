@@ -29,11 +29,11 @@ is):
 
 | Plugin | Kind | Install |
 | --- | --- | --- |
-| `standalone:pgvector` (destination) | Standalone Go connector (`conduit-connector-pgvector`) | Published to the signed registry at **v0.1.0** — install with `conduit connectors install pgvector`. Offline or air-gapped: clone the repo, `go build -o conduit-connector-pgvector ./cmd/connector`, and place the binary under `--connectors.path`. |
-| `standalone:ai.chunk` (processor) | Standalone WASM processor (`conduit-processor-ai`) | Published to the signed registry at **0.1.0** — install with `conduit processor-plugins install ai.chunk` (the `registry.incompatible_version` refusal tracked as [#2818](https://github.com/ConduitIO/conduit/issues/2818) is fixed). Requires a running Conduit that satisfies `minConduitVersion` **0.20.0** (a v0.20.0 nightly or later; v0.19.0 stable is correctly refused as too old). On an older Conduit, build it yourself: clone `conduit-processor-ai`, `GOOS=wasip1 GOARCH=wasm go build -tags wasm -o ai-chunk.wasm ./cmd/chunking`, and place the `.wasm` under `--processors.path`. |
-| `standalone:ai.embed` (processor) | Standalone WASM processor (`conduit-processor-ai`) | Published to the signed registry at **0.1.0** — install with `conduit processor-plugins install ai.embed`, same `minConduitVersion` 0.20.0 requirement as `ai.chunk`. On an older Conduit, build it the same way (`./cmd/embedding`). |
+| `standalone:pgvector` (destination) | Standalone Go connector (`conduit-connector-pgvector`) | Published to the signed registry at **v0.2.0** (needs `ai.chunk` 0.2.0) — install with `conduit connectors install pgvector`. Offline or air-gapped: clone the repo, `go build -o conduit-connector-pgvector ./cmd/connector`, and place the binary under `--connectors.path`. |
+| `standalone:ai.chunk` (processor) | Standalone WASM processor (`conduit-processor-ai`) | Published to the signed registry at **0.2.0** (required by pgvector v0.2.0) — install with `conduit processor-plugins install ai.chunk` (the `registry.incompatible_version` refusal tracked as [#2818](https://github.com/ConduitIO/conduit/issues/2818) is fixed). Requires a running Conduit that satisfies `minConduitVersion` **0.20.0** (a v0.20.0 nightly or later; v0.19.0 stable is correctly refused as too old). On an older Conduit, build it yourself: clone `conduit-processor-ai`, `GOOS=wasip1 GOARCH=wasm go build -tags wasm -o ai-chunk.wasm ./cmd/chunking`, and place the `.wasm` under `--processors.path`. |
+| `standalone:ai.embed` (processor) | Standalone WASM processor (`conduit-processor-ai`) | Published to the signed registry at **0.2.0** — install with `conduit processor-plugins install ai.embed`, same `minConduitVersion` 0.20.0 requirement as `ai.chunk`. On an older Conduit, build it the same way (`./cmd/embedding`). |
 
-`ai.chunk` and `ai.embed` ARE published to the signed registry (0.1.0) and ARE installable via
+`ai.chunk` and `ai.embed` ARE published to the signed registry (0.2.0) and ARE installable via
 `conduit processor-plugins install`: the compatibility gate used to compare this build's
 `conduit-connector-protocol` module version (a connector protocol version) against each
 processor's `minProtocolVersion`, refusing every install regardless of build — tracked as
@@ -119,9 +119,36 @@ CREATE TABLE document_chunks (
     id text PRIMARY KEY,
     embedding vector(768),
     metadata jsonb,
-    source_key text
+    source_key text,
+    chunk_index int,
+    text text
 );
 CREATE INDEX ON document_chunks (source_key);
+```
+
+**Set `REPLICA IDENTITY FULL` on the source table** (`ALTER TABLE my_table REPLICA IDENTITY FULL;`).
+Under the default identity, an unchanged TOASTed `content` column is not sent with an update. With
+Avro on, the source stops with `postgres.avro.unchanged_toast`; with Avro off, the column arrives
+absent and `ai.chunk` stops on the missing field. Both stop the pipeline rather than lose data, but
+they do stop it until the identity is changed.
+
+**Behaviour changes in `conduit-processor-ai` `#10`, `#11` and `#12`.** Updates of a source row now
+work through `ai.chunk`, and empty or NULL text deletes that document's chunks (so the emptied
+document is no longer left in the index). They ship in `ai.chunk` 0.2.0; this template needs
+`ai.chunk` 0.2.0 and `pgvector` v0.2.0. Install or upgrade `ai.chunk` first: pgvector v0.2.0 stops
+on `ai.vector_missing_chunk_count` with an older chunker.
+
+**Upgrading an existing table.** The pgvector destination now needs `chunk_index` (it deletes
+the chunks an edit made obsolete, in the same transaction as the upserts) and, for `textColumn`,
+a `text` column. Add them, then backfill `chunk_index` for rows written earlier: the destination
+refuses to start with `pgvector.legacy_rows_unindexed` while any row has a source key and a NULL
+`chunk_index`, and the error prints the exact statement. Upgrade `ai.chunk` first: a record
+without `ai.chunk.count` stops the pipeline with `ai.vector_missing_chunk_count` (the loud opt-out
+is `sweep.allowStale: "true"`, which accepts stale chunks).
+
+```sql
+ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS chunk_index int;
+ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS text text;
 ```
 
 ## Config reference
@@ -146,6 +173,8 @@ CREATE INDEX ON document_chunks (source_key);
 | | `vectorColumn` / `keyColumn` / `metadataColumn` | Database column names (defaults: `embedding`, `id`, `metadata`). |
 | | `vectorField` | The record **payload field** (not a DB column) carrying the vector — default `vector`, matching `ai.embed`'s default `outputField` basename. |
 | | `sourceKeyColumn` / `sourceKeyMetadataKey` | What makes a source-row delete remove every chunk ever derived from it, even across a chunk-count change — do not disable for a RAG-sync pipeline. |
+| | `chunkIndexColumn` | Stores `ai.chunk.index`; with `ai.chunk.count` it lets an update that shrinks a document delete the obsolete chunks (index >= count) in the same transaction. Default `chunk_index`. |
+| | `textColumn` | Stores the chunk text (payload field `text`) so retrieval needs no join. Set to `text` here; empty by default. |
 
 ## Runnable example
 
@@ -179,11 +208,14 @@ to this template and the harness.
 - **Idempotent upserts.** Each chunk's `id` (`{source_row_key}:{chunk_index}`) is deterministic, and
   the pgvector write is a single `ON CONFLICT ... DO UPDATE` statement — a retried/redelivered chunk
   converges to the same row rather than duplicating it.
-- **No orphaned chunks on update or delete.** Deletes (and a source row's delete tombstone) remove
-  every chunk row matching that row's `source_key`, not just the chunk IDs the current chunk count
-  would guess — so a document that shrinks (fewer chunks after an edit) doesn't leave stale rows
-  behind, and a row delete removes all of its chunks regardless of how the chunk count has changed
-  over time.
+- **No orphaned chunks on delete, and on an update that shrinks a document.** Deletes (and a source
+  row's delete tombstone) remove every chunk row matching that row's `source_key`, not just the
+  chunk IDs the current chunk count would guess. An update that leaves a document with fewer chunks
+  deletes its chunks with `chunk_index >= ai.chunk.count` in the same transaction as the upserts
+  (`conduit-processor-ai#8`). Rows with a NULL `chunk_index` are never swept; the destination
+  refuses to start while any exist (see "Upgrading an existing table"). A document edited down to
+  empty or NULL text makes `ai.chunk` (0.2.0) emit one delete, and the destination removes all of
+  that document's chunks by `source_key`.
 - **Invariant 6 (schema handling):** the chunking/embedding processors do not coerce or drop
   content; an unrecognized `inputField` path or a provider error surfaces as a processor error
   (routed through the pipeline's configured DLQ/error policy), never silent truncation.
