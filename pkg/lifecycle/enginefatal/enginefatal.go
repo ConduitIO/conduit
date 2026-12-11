@@ -140,6 +140,12 @@ var fatalCodes = []entry{
 			"template can change the value but not its type class. No remote system decides it.",
 	},
 	{
+		Code: field.CodeSetTimeMissing,
+		Argument: "Raised when a date function of the `value` template is given a missing, empty or zero time; " +
+			"the template reads only the record, so nothing outside it decides. A function of the record and " +
+			"the configuration, no I/O. The same record has no time on every replay.",
+	},
+	{
 		Code: impl.CodeSMTRecordRejected,
 		Argument: "Raised only by the error processor configured with this code, whose condition is a " +
 			"Go template over the record; it fires for the same record on every replay. " +

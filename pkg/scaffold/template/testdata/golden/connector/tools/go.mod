@@ -1,6 +1,6 @@
 module github.com/conduitio/conduit-connector-widget/tools
 
-go 1.26.11
+go 1.26.12
 
 tool (
 	github.com/conduitio/conduit-connector-sdk/conn-sdk-cli

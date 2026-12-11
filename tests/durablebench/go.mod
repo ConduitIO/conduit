@@ -1,6 +1,6 @@
 module github.com/conduitio/conduit/tests/durablebench
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/conduitio/conduit-commons v0.14.0

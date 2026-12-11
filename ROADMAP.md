@@ -577,8 +577,9 @@ will not make v0.23 moves on to v0.24 in the same way. The release notes are col
 - [ ] Registry index freshness without an unattended root key (design #2921, still a proposal)
 - [ ] Kubernetes operator (Apache-2.0): `Pipeline` CRD, import of Strimzi resources, bin-packing of
       pipelines across pods, health-based rescheduling, lag-based autoscaling
-- [ ] MongoDB CDC (certified from labs `mongo`) and SQL Server CDC (the trigger-based labs
-      connector certified as an interim; log-based capture later)
+- [ ] MongoDB CDC (certified from labs `mongo`). SQL Server users get Debezium through the Kafka Connect
+      JAR host preview; there is no native SQL Server connector in v0.24 (the trigger-based labs connector is
+      not certified)
 - [ ] **Catalog:** certify Kinesis, SQS and Google Pub/Sub from labs; MQTT (new build) with the
       messaging family
 - [ ] **Catalog:** certify Salesforce, Stripe and HubSpot from labs (three of five native SaaS
@@ -658,7 +659,7 @@ will not make v0.23 moves on to v0.24 in the same way. The release notes are col
       providers for reads and lifecycle calls; their creates are refused until `migrate` translates
       a class with no blocking finding
 - [ ] **Catalog:** Shopify and GitHub connectors (new builds) on the HTTP/SaaS family core
-- [ ] **Catalog:** log-based SQL Server CDC begins (v0.25 or later)
+- [ ] **Catalog:** SQL Server CDC (native change tables; design `20261209-sqlserver-cdc.md`)
 - [ ] Java SDK begins, informed by the labs Java SDK proof of concept: gRPC connectors and gRPC
       processors, including the state API (completes in v0.26)
 - [ ] TypeScript connectors over gRPC, with `conduit connector new --lang ts` (full tier — pulled

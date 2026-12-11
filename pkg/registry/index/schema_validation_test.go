@@ -19,8 +19,10 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
+	"github.com/conduitio/conduit/pkg/registry/index"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 
 	json "github.com/goccy/go-json"
@@ -287,4 +289,89 @@ func TestFrozenSchema_VersionPattern(t *testing.T) {
 			is.Equal(err == nil, tc.valid)
 		})
 	}
+}
+
+// setConformance sets the conformance block on the sample index's first connector.
+func setConformance(t *testing.T, block any) []byte {
+	t.Helper()
+	is := is.New(t)
+	raw, err := os.ReadFile("testdata/sample-index.json")
+	is.NoErr(err)
+	var env map[string]any
+	is.NoErr(json.Unmarshal(raw, &env))
+	entry := env["payload"].(map[string]any)["connectors"].([]any)[0].(map[string]any)
+	entry["conformance"] = block
+	out, err := json.Marshal(env)
+	is.NoErr(err)
+	return out
+}
+
+func goodConformance() map[string]any {
+	return map[string]any{
+		"suite": "v1", "suiteRevision": "sdk@v0.14.1", "commit": "5e22de7d885ddb3213c065e85e3eb9338ce8c6c4",
+		"checkedAt": "2026-12-09T03:41:21Z", "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48084195141",
+	}
+}
+
+// TestFrozenSchema_AcceptsConformance: the additive block validates on a connector
+// entry, with and without the v2-only case-set hash.
+func TestFrozenSchema_AcceptsConformance(t *testing.T) {
+	sch := compileFrozenSchema(t)
+	is := is.New(t)
+	is.NoErr(validateAgainstFrozenSchema(t, sch, setConformance(t, goodConformance())))
+	v2 := goodConformance()
+	v2["suite"], v2["suiteRevision"], v2["caseSetHash"] = "v2", "2.0.1", strings.Repeat("a", 64)
+	is.NoErr(validateAgainstFrozenSchema(t, sch, setConformance(t, v2)))
+}
+
+// TestFrozenSchema_RejectsBadConformance: the block is closed and every field is constrained.
+func TestFrozenSchema_RejectsBadConformance(t *testing.T) {
+	sch := compileFrozenSchema(t)
+	mut := map[string]func(map[string]any){
+		"unknown suite":       func(m map[string]any) { m["suite"] = "v3" },
+		"unknown field":       func(m map[string]any) { m["trusted"] = true },
+		"missing run":         func(m map[string]any) { delete(m, "runURL") },
+		"run of another repo": func(m map[string]any) { m["runURL"] = "https://github.com/evil/labs-acceptance/actions/runs/1" },
+		"branch not commit":   func(m map[string]any) { m["commit"] = "main" },
+		"short hash":          func(m map[string]any) { m["caseSetHash"] = "abc" },
+		"bad time":            func(m map[string]any) { m["checkedAt"] = "yesterday" },
+		"empty revision":      func(m map[string]any) { m["suiteRevision"] = "" },
+	}
+	for name, f := range mut {
+		t.Run(name, func(t *testing.T) {
+			b := goodConformance()
+			f(b)
+			is.New(t).True(validateAgainstFrozenSchema(t, sch, setConformance(t, b)) != nil)
+		})
+	}
+	// Not valid on a processor entry: the block belongs to connectors.
+	raw, err := os.ReadFile("testdata/sample-index.json")
+	is.New(t).NoErr(err)
+	var env map[string]any
+	is.New(t).NoErr(json.Unmarshal(raw, &env))
+	env["payload"].(map[string]any)["processors"].([]any)[0].(map[string]any)["conformance"] = goodConformance()
+	out, _ := json.Marshal(env)
+	is.New(t).True(validateAgainstFrozenSchema(t, sch, out) != nil)
+}
+
+// TestConformanceIsIgnoredByOlderShapes: a client type without the field still
+// parses an entry that carries it (the Go decoder ignores unknown keys), and an
+// entry without it round-trips with no conformance key.
+func TestConformanceIsIgnoredByOlderShapes(t *testing.T) {
+	is := is.New(t)
+	var older struct {
+		Payload struct {
+			Connectors []struct {
+				Name string `json:"name"`
+			} `json:"connectors"`
+		} `json:"payload"`
+	}
+	is.NoErr(json.Unmarshal(setConformance(t, goodConformance()), &older))
+	is.True(len(older.Payload.Connectors) > 0)
+
+	var c index.Connector
+	raw, _ := json.Marshal(index.Connector{Name: "x"})
+	is.True(!strings.Contains(string(raw), "conformance"))
+	is.NoErr(json.Unmarshal([]byte(`{"name":"x","conformance":{"suite":"v1","suiteRevision":"sdk@v0.14.1","commit":"`+strings.Repeat("a", 40)+`","checkedAt":"2026-12-09T03:41:21Z","runURL":"https://github.com/ConduitIO/labs-acceptance/actions/runs/1"}}`), &c))
+	is.Equal(c.Conformance.Suite, "v1")
 }

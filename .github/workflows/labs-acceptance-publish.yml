@@ -1,0 +1,148 @@
+name: labs-acceptance-publish
+
+# Nightly, after the entry-<name> workflows of ConduitIO/labs-acceptance have run (they start at 03:xx UTC): pulls the
+# latest scheduled or manual run of each entry from that repository, binds each result to its run, applies the
+# integrity-gap register and the de-listing policy, and opens a pull request with the regenerated
+# docs/catalog/labs-acceptance.{json,md}. Design: docs/design-documents/20261203-labs-acceptance-matrix.md, sections 2, 4
+# and 5; the rules are in internal/labscatalog (package doc).
+#
+# What this job trusts: nothing it downloads. Every artifact comes from a workflow that runs third-party code, so
+# `labscatalog publish` accepts a result only for the one scheduled (or main-reachable manual) run of its own entry
+# workflow, from that repository itself, at the manifest digest read from git. A result that does not bind is shown as
+# unbound and never listed. Nothing from a result is executed or put into a shell.
+#
+# Writes: a branch and a pull request, never main. It runs no connector code. The job's own GITHUB_TOKEN is read-only
+# (contents: read, to check out and to read the public labs-acceptance repository). The push to bot/labs-acceptance and
+# the PR are made with a short-lived installation token of the GitHub App `conduit-catalog-bot` (contents: write and
+# pull-requests: write, nothing else; installed on this repository only), minted by actions/create-github-app-token from
+# the repository secrets CATALOG_APP_ID and CATALOG_APP_PRIVATE_KEY. That is why the repository setting that lets
+# Actions create pull requests stays off, and why the PR's checks start by themselves. If either secret is missing the
+# job fails at its first step with a message; it never falls back to GITHUB_TOKEN. The App has no `statuses` or `checks`
+# permission, so it cannot post a required context either (workflow_permissions_test.go guards statuses, checks and
+# packages and is unchanged). The PR is authored by conduit-catalog-bot[bot]; test.yml and
+# internal/labscatalog rely on that login and on the branch name.
+#
+# State: none is kept. The observations behind "three consecutive non-pass nights" are rebuilt every night from the last
+# runs of each entry that the Actions API returns (scripts/labs-acceptance-fetch.sh fetches the latest few and
+# `labscatalog publish` binds each one), so they do not depend on bot PRs being merged, and nothing a writer can push
+# (a branch, a file) is read for listing status. The previous listing is main's committed file, which only a reviewed
+# merge changes. An integrity row de-lists on the next publish.
+
+on:
+  schedule:
+    - cron: '47 5 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: labs-acceptance-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read        # check out, and read the public labs-acceptance repository; no write scope on GITHUB_TOKEN
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Require the App credentials
+        # Before anything else, so a missing secret is one clear failure and not a half-run job. There is no fallback to
+        # GITHUB_TOKEN: it has no write scope here, and the PR must come from the App (internal/labscatalog checks the login).
+        env:
+          APP_ID: ${{ secrets.CATALOG_APP_ID }}
+          APP_KEY: ${{ secrets.CATALOG_APP_PRIVATE_KEY }}
+        run: |
+          missing=""
+          [ -n "$APP_ID" ] || missing="$missing CATALOG_APP_ID"
+          [ -n "$APP_KEY" ] || missing="$missing CATALOG_APP_PRIVATE_KEY"
+          if [ -n "$missing" ]; then
+            echo "::error title=labs-acceptance-publish cannot run::missing repository secret(s):$missing. Create them from the GitHub App conduit-catalog-bot (app id and a private key). This workflow does not fall back to GITHUB_TOKEN."
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          # create-pull-request sets up its own credentials; a persisted token as well makes GitHub reject the push.
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Validate the integrity-gap register
+        run: go run ./cmd/labscatalog gaps
+
+      - name: Fetch the latest run of every entry
+        run: scripts/labs-acceptance-fetch.sh "$RUNNER_TEMP/fetch"
+
+      - name: Publish
+        run: |
+          cp docs/catalog/labs-acceptance.json "$RUNNER_TEMP/base.json"
+          go run ./cmd/labscatalog publish -manifest "$RUNNER_TEMP/fetch/manifest.yaml" -matrix-dir "$RUNNER_TEMP/fetch" \
+            -runs "$RUNNER_TEMP/fetch/runs.json" | tee "$RUNNER_TEMP/publish.log"
+          {
+            echo '## Labs acceptance'
+            echo
+            tail -n 1 "$RUNNER_TEMP/publish.log"
+            echo
+            echo '```'
+            grep '^note:' "$RUNNER_TEMP/publish.log" || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check the listing is consistent
+        run: go run ./cmd/labscatalog check
+
+      - name: Ratchet
+        id: ratchet
+        run: |
+          if go run ./cmd/labscatalog ratchet -base "$RUNNER_TEMP/base.json" -head docs/catalog/labs-acceptance.json; then
+            echo "labels=" >> "$GITHUB_OUTPUT"
+          else
+            # A drop: legitimate only through de-listing records, which this job writes itself.
+            go run ./cmd/labscatalog ratchet -allow-delist -base "$RUNNER_TEMP/base.json" -head docs/catalog/labs-acceptance.json
+            echo "labels=delist-bot" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Mint the App token
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.CATALOG_APP_ID }}
+          private-key: ${{ secrets.CATALOG_APP_PRIVATE_KEY }}
+          owner: ConduitIO
+          repositories: conduit
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Open the pull request
+        # Only this step holds the App token: it pushes bot/labs-acceptance and creates or updates the PR.
+        uses: peter-evans/create-pull-request@271a8d0340265f705b14b6d32b9829c1cb33d45e # v7.0.8
+        with:
+          token: ${{ steps.app.outputs.token }}
+          base: ${{ github.event.repository.default_branch }}
+          branch: bot/labs-acceptance
+          delete-branch: true
+          add-paths: |
+            docs/catalog/labs-acceptance.json
+            docs/catalog/labs-acceptance.md
+          labels: ${{ steps.ratchet.outputs.labels }}
+          commit-message: "chore(catalog): refresh the labs acceptance listing"
+          title: "chore(catalog): refresh the labs acceptance listing"
+          body: |
+            Automated by `.github/workflows/labs-acceptance-publish.yml`.
+
+            Risk tier: Tier 3
+
+            Regenerated from the latest scheduled runs of ConduitIO/labs-acceptance, each bound to its own entry workflow,
+            with the integrity-gap register applied. `labscatalog check` and `labscatalog ratchet` passed. A listing
+            that lowers the listed count carries the `delist-bot` label and a de-listing record.
+
+            Opened by the GitHub App `conduit-catalog-bot`, so its checks run on their own. Only the App's own
+            branch `bot/labs-acceptance` and this author are accepted by the test job for a change to the listing.
+
+            Roadmap item: v0.23 Catalog, list every labs connector that passes the acceptance suite.

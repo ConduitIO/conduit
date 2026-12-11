@@ -9,6 +9,10 @@ Update 2026-10-12: `conduit-connector-mysql` and `conduit-connector-elasticsearc
 `conduitio-labs` to `ConduitIO`; their rows, organization counts and links below reflect that. Every other figure is
 unchanged from 2026-10-08.
 
+Update 2026-12-10: `conduit-connector-clickhouse`, `-http`, `-mongo`, `-nats-jetstream` and `-redis` are now under
+`ConduitIO` (the `conduitio-labs` names redirect); their links and the `org` column of the CSV say so. The organization
+counts and every other figure are not recomputed and stay as of 2026-10-08.
+
 A machine-readable copy of the connector table, one row per repository, is in
 [`docs/data/catalog-inventory.csv`](data/catalog-inventory.csv). It is meant to seed a future connector scorecard;
 regenerate it rather than hand-editing it.
@@ -119,7 +123,7 @@ Notes:
 | [box](https://github.com/conduitio-labs/conduit-connector-box) | - | Y | - | v0.14.1 | - | Y | success 2026-01-06 | v0.1.1 | - | none | 2025-06-09 | deps-only |
 | [cassandra](https://github.com/conduitio-labs/conduit-connector-cassandra) | - | Y | - | v0.12.0 | - | Y | success 2026-01-05 | v0.1.1 | - | Apache-2.0 | 2025-03-12 | deps-only |
 | [chaos](https://github.com/conduitio-labs/conduit-connector-chaos) | Y | Y | - | v0.14.1 | - | - | success 2026-01-06 | v0.2.0 | - | none | 2025-02-12 | deps-only |
-| [clickhouse](https://github.com/conduitio-labs/conduit-connector-clickhouse) | Y | Y | polling ordering column (inserts only) | v0.12.0 | Y | - | success 2026-08-25 | v0.1.0 | - | Apache-2.0 | 2025-03-11 | deps-only |
+| [clickhouse](https://github.com/ConduitIO/conduit-connector-clickhouse) | Y | Y | polling ordering column (inserts only) | v0.12.0 | Y | - | success 2026-08-25 | v0.1.0 | - | Apache-2.0 | 2025-03-11 | deps-only |
 | [cosmos-nosql](https://github.com/conduitio-labs/conduit-connector-cosmos-nosql) | Y | - | polling (inserts only) | v0.12.0 | - | - | success 2026-03-20 | - | - | Apache-2.0 | 2025-03-12 | deps-only |
 | [databricks](https://github.com/conduitio-labs/conduit-connector-databricks) | - | Y | - | v0.12.0 | - | - | success 2026-01-06 | v0.1.1 | - | none | 2025-03-06 | deps-only |
 | [db2](https://github.com/conduitio-labs/conduit-connector-db2) | Y | Y | trigger + tracking table | v0.12.0 | Y | Y | success 2025-11-21 | - | - | Apache-2.0 | 2025-03-06 | deps-only |
@@ -136,7 +140,7 @@ Notes:
 | [google-sheets](https://github.com/conduitio-labs/conduit-connector-google-sheets) | Y | Y | - | v0.12.0 | Y | - | success 2026-07-29 | v0.3.0 | - | Apache-2.0 | 2025-03-13 | deps-only |
 | [grpc-client](https://github.com/conduitio-labs/conduit-connector-grpc-client) | - | Y | - | v0.12.0 | - | - | success 2026-08-03 | v0.1.0 | - | Apache-2.0 | 2025-03-11 | deps-only |
 | [grpc-server](https://github.com/conduitio-labs/conduit-connector-grpc-server) | Y | - | - | v0.12.0 | - | - | failure 2026-04-01 | v0.1.0 | - | Apache-2.0 | 2025-03-11 | deps-only |
-| [http](https://github.com/conduitio-labs/conduit-connector-http) | Y | Y | - | v0.14.1 | - | - | success 2026-01-06 | v0.4.0 | - | Apache-2.0 | 2025-06-03 | deps-only |
+| [http](https://github.com/ConduitIO/conduit-connector-http) | Y | Y | - | v0.14.1 | - | - | success 2026-01-06 | v0.4.0 | - | Apache-2.0 | 2025-06-03 | deps-only |
 | [http-server](https://github.com/conduitio-labs/conduit-connector-http-server) | Y | - | - | v0.8.0 | - | - | none | - | - | Apache-2.0 | 2025-03-11 | stale |
 | [hubspot](https://github.com/conduitio-labs/conduit-connector-hubspot) | Y | Y | API polling | v0.12.0 | Y | - | success 2026-03-31 | v0.1.0 | - | Apache-2.0 | 2025-03-11 | deps-only |
 | [hyperion-x55](https://github.com/conduitio-labs/conduit-connector-hyperion-x55) | Y | - | - | v0.7.1 | - | - | none | - | - | none | 2025-03-11 | stale |
@@ -146,8 +150,8 @@ Notes:
 | [kinesis](https://github.com/conduitio-labs/conduit-connector-kinesis) | Y | Y | - | v0.14.1 | Y | Y | success 2026-09-28 | v0.2.0 | - | none | 2025-04-22 | deps-only |
 | [marketo](https://github.com/conduitio-labs/conduit-connector-marketo) | Y | - | API polling | v0.12.0 | Y | - | none | v0.3.0 | - | Apache-2.0 | 2025-01-08 | deps-only |
 | [materialize](https://github.com/conduitio-labs/conduit-connector-materialize) | - | Y | - | v0.12.0 | Y | Y | success 2026-03-31 | v0.3.0 | - | Apache-2.0 | 2025-03-12 | deps-only |
-| [mongo](https://github.com/conduitio-labs/conduit-connector-mongo) | Y | Y | log (change streams) | v0.14.1 | Y | Y | success 2026-08-05 | v0.3.0 | - | Apache-2.0 | 2026-08-05 | active |
-| [nats-jetstream](https://github.com/conduitio-labs/conduit-connector-nats-jetstream) | Y | Y | - | v0.12.0 | Y | Y | failure 2026-02-24 | v0.3.1 | - | Apache-2.0 | 2025-03-11 | deps-only |
+| [mongo](https://github.com/ConduitIO/conduit-connector-mongo) | Y | Y | log (change streams) | v0.14.1 | Y | Y | success 2026-08-05 | v0.3.0 | - | Apache-2.0 | 2026-08-05 | active |
+| [nats-jetstream](https://github.com/ConduitIO/conduit-connector-nats-jetstream) | Y | Y | - | v0.12.0 | Y | Y | failure 2026-02-24 | v0.3.1 | - | Apache-2.0 | 2025-03-11 | deps-only |
 | [nats-pubsub](https://github.com/conduitio-labs/conduit-connector-nats-pubsub) | Y | Y | - | v0.12.0 | Y | Y | success 2026-05-07 | v0.4.0 | - | Apache-2.0 | 2025-03-06 | deps-only |
 | [neo4j](https://github.com/conduitio-labs/conduit-connector-neo4j) | Y | Y | - | v0.12.0 | Y | Y | success 2026-01-06 | v0.1.0 | - | Apache-2.0 | 2025-03-06 | deps-only |
 | [notion](https://github.com/conduitio-labs/conduit-connector-notion) | Y | - | - | v0.7.2 | - | - | success 2026-01-06 | v0.4.0 | - | none | 2025-03-12 | stale |
@@ -156,7 +160,7 @@ Notes:
 | [pinecone](https://github.com/conduitio-labs/conduit-connector-pinecone) | - | Y | - | v0.12.0 | - | - | success 2026-02-23 | v0.2.0 | - | none | 2025-01-14 | deps-only |
 | [pulsar](https://github.com/conduitio-labs/conduit-connector-pulsar) | Y | Y | - | v0.14.1 | Y | Y | success 2026-02-23 | v0.1.0 | - | Apache-2.0 | 2025-04-22 | deps-only |
 | [rabbitmq](https://github.com/conduitio-labs/conduit-connector-rabbitmq) | Y | Y | - | v0.14.1 | Y | Y | success 2026-01-05 | v0.4.0 | - | none | 2025-05-19 | deps-only |
-| [redis](https://github.com/conduitio-labs/conduit-connector-redis) | Y | Y | polling key/stream | v0.12.0 | Y | - | success 2026-09-07 | v0.3.0 | - | Apache-2.0 | 2025-03-12 | deps-only |
+| [redis](https://github.com/ConduitIO/conduit-connector-redis) | Y | Y | polling key/stream | v0.12.0 | Y | - | success 2026-09-07 | v0.3.0 | - | Apache-2.0 | 2025-03-12 | deps-only |
 | [redpanda](https://github.com/conduitio-labs/conduit-connector-redpanda) | Y | Y | - | v0.12.0 | Y | Y | failure 2026-07-06 | v0.1.0 | - | Apache-2.0 | 2025-03-06 | deps-only |
 | [redshift](https://github.com/conduitio-labs/conduit-connector-redshift) | Y | Y | polling ordering column | v0.11.0 | Y | - | none | - | - | Apache-2.0 | 2024-12-04 | stale |
 | [rsync](https://github.com/conduitio-labs/conduit-connector-rsync) | Y | Y | - | v0.14.1 | - | Y | success 2026-01-05 | - | - | none | 2025-06-26 | deps-only |

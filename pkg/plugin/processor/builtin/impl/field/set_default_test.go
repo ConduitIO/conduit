@@ -148,6 +148,11 @@ func fixedRecords() []opencdc.Record {
 	}
 }
 
+// One deliberate exception (v0.23.0, #3772): the date functions of the value
+// template fail on a missing or zero time (field.set.time_missing) where
+// v0.1.0 rendered the epoch. No value below reaches one;
+// TestSetTemplate_DateFunctionsRejectMissingTime covers them.
+//
 // TestSetField_DefaultIsUnchanged pins the default behaviour (only "field"
 // and "value" set) to v0.1.0: for every existing configuration above and
 // every side shape, the processor returns the same records and the same

@@ -26,10 +26,10 @@
 set -euo pipefail
 
 # Pinned by digest. Bump with a commit that re-captures everything.
-KAFKA_IMAGE=${KAFKA_IMAGE:-apache/kafka@sha256:9516fb7634bad307d17c33b589fde9023003b0cb761374f500002b980a3149b9} # 4.2.0
-JDK_IMAGE=${JDK_IMAGE:-eclipse-temurin@sha256:ebfbb18d11ff163ee83b21258acf12248af48d22a0fdfdc68fa1a1516c05976a} # 21-jdk
-DEBEZIUM_IMAGE=${DEBEZIUM_IMAGE:-quay.io/debezium/connect@sha256:b9b983eda59570c526ddffa86ff73e56c53180d2676158ba5a5184cfd1b59a79} # 3.7.0.Final
-POSTGRES_IMAGE=${POSTGRES_IMAGE:-postgres@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37} # 16.16-bookworm
+KAFKA_IMAGE=${KAFKA_IMAGE:-ghcr.io/conduitio/mirror/kafka@sha256:9516fb7634bad307d17c33b589fde9023003b0cb761374f500002b980a3149b9} # 4.2.0
+JDK_IMAGE=${JDK_IMAGE:-ghcr.io/conduitio/mirror/eclipse-temurin@sha256:ebfbb18d11ff163ee83b21258acf12248af48d22a0fdfdc68fa1a1516c05976a} # 21-jdk
+DEBEZIUM_IMAGE=${DEBEZIUM_IMAGE:-ghcr.io/conduitio/mirror/debezium-connect@sha256:b9b983eda59570c526ddffa86ff73e56c53180d2676158ba5a5184cfd1b59a79} # 3.7.0.Final; same manifest list as quay.io/debezium/connect@sha256:b9b983eda59570c526ddffa86ff73e56c53180d2676158ba5a5184cfd1b59a79
+POSTGRES_IMAGE=${POSTGRES_IMAGE:-ghcr.io/conduitio/mirror/postgres@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37} # 16.16-bookworm
 
 here=$(cd "$(dirname "$0")" && pwd)
 root=${1:-$here}
@@ -51,6 +51,8 @@ trap cleanup EXIT
 
 # Fail early, and say where the way out is, when a pinned image is gone.
 pull() {
+  # Log the exact ref, so a run shows which registry it used.
+  echo "smt-oracle: image $1" >&2
   docker image inspect "$1" >/dev/null 2>&1 || docker pull -q "$1" >/dev/null || {
     echo "cannot pull $1" >&2
     echo "the image may have been removed; see \"If an image disappears\" in $here/README.md" >&2

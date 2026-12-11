@@ -12,7 +12,7 @@ name: ${COMPOSE_PROJECT_NAME:?set COMPOSE_PROJECT_NAME through capture.sh}
 
 services:
   postgres:
-    image: postgres:14@sha256:14bfab572eec6abf65892e1db7c3ba8d41b2a2855c1b143664907d6e146eb6e1
+    image: ghcr.io/conduitio/mirror/postgres@sha256:14bfab572eec6abf65892e1db7c3ba8d41b2a2855c1b143664907d6e146eb6e1
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: golden
@@ -39,7 +39,7 @@ services:
       retries: 30
 
   kafka:
-    image: confluentinc/cp-kafka:7.9.1@sha256:632e5f09affa3fe2a044da044ec4b40542a7aea5c48ac6eb13d42bc78ec9c9b5
+    image: ghcr.io/conduitio/mirror/cp-kafka@sha256:632e5f09affa3fe2a044da044ec4b40542a7aea5c48ac6eb13d42bc78ec9c9b5 # 7.9.1
     environment:
       CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
       KAFKA_NODE_ID: 1
@@ -66,7 +66,7 @@ services:
       retries: 40
 
   schema-registry:
-    image: confluentinc/cp-schema-registry:7.9.1@sha256:c02aa3d6409caea9ee707c7dfc98990460f7ee5e9c5535942a3279d8264fe0d1
+    image: ghcr.io/conduitio/mirror/cp-schema-registry@sha256:c02aa3d6409caea9ee707c7dfc98990460f7ee5e9c5535942a3279d8264fe0d1 # 7.9.1
     depends_on:
       kafka:
         condition: service_healthy

@@ -5,10 +5,11 @@ A pipeline that `conduit migrate kafka-connect` wrote from a Kafka Connect conne
 
 | Code | Raised by | Meaning |
 | --- | --- | --- |
-| `smt.record_rejected` | the `error` processor emitted for a link | Kafka Connect fails this record at this link too (for example `ValueToKey` on a null value, `InsertField` onto a field the record already has). The message names the transform alias. |
+| `smt.record_rejected` | the `error` processor emitted for a link | Kafka Connect fails this record at this link too (for example `ValueToKey` on a null value, `InsertField` onto a field the record already has, a `TimestampRouter` record with no valid `opencdc.createdAt`). The message names the transform alias. |
 | `flatten.key_collision` | `flatten` | Two paths of the record flatten to the same field name; one value would overwrite the other. |
 | `flatten.not_structured` | `flatten` | The flattened key or payload holds raw data, so there are no field names to flatten. |
 | `field.set.from_missing` | `field.set` | The field the processor copies from is absent in the record. |
+| `field.set.time_missing` | `field.set` | A date function of the `value` template (`date`, `dateInZone`, `htmlDate`, ...) got a missing, empty or zero time, for example a record without `opencdc.createdAt` routed by `TimestampRouter`. |
 | `field.set.side_not_structured` | `field.set` | The processor reads from or writes into a key or payload that holds raw data, or would store something other than structured data as a whole side. |
 
 This is Kafka Connect's `errors.tolerance=none`: the task stops on the record. The migrated pipeline does the same

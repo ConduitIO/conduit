@@ -53,17 +53,27 @@ Each meets the community admission bar: the SDK acceptance suite passes in CI on
 was produced by the repository's own publish workflow with cosign signing and SLSA provenance, and the source
 tree at the release tag carries a license file.
 
+What the project's own runner finds when it runs those connectors' acceptance suites, per connector and at a pinned
+commit, is in the generated [labs acceptance matrix](labs-acceptance.md). The tier above is a claim; the matrix is the
+evidence, and where they disagree the matrix wins.
+
 | Connector | Tier | License |
 | --- | --- | --- |
 | [activemq-artemis](https://github.com/conduitio-labs/conduit-connector-activemq-artemis) | `community` | Apache-2.0 |
 | [kinesis](https://github.com/conduitio-labs/conduit-connector-kinesis) | `community` | Apache-2.0 |
 | [materialize](https://github.com/conduitio-labs/conduit-connector-materialize) | `community` | Apache-2.0 |
-| [mongo](https://github.com/conduitio-labs/conduit-connector-mongo) | `community` | Apache-2.0 |
+| [mongo](https://github.com/ConduitIO/conduit-connector-mongo) | `community` | Apache-2.0 |
 | [neo4j](https://github.com/conduitio-labs/conduit-connector-neo4j) | `community` | Apache-2.0 |
 | [pulsar](https://github.com/conduitio-labs/conduit-connector-pulsar) | `community` | Apache-2.0 |
 | [rabbitmq](https://github.com/conduitio-labs/conduit-connector-rabbitmq) | `community` | Apache-2.0 |
-| [redis](https://github.com/conduitio-labs/conduit-connector-redis) | `community` | Apache-2.0 |
+| [redis](https://github.com/ConduitIO/conduit-connector-redis) | — | Apache-2.0 |
 | [sqs](https://github.com/conduitio-labs/conduit-connector-sqs) | `community` | MIT |
+
+Update 2026-12-10: `mongo` and `redis` moved from `conduitio-labs` to `ConduitIO` (2026-12-08/09), so they are no longer
+published by `conduitio-labs`. The registry withdrew the `community` tier from `redis`
+([`conduit-connector-registry#136`](https://github.com/ConduitIO/conduit-connector-registry/pull/136)): its only passing
+acceptance run was against an in-memory fake, not a real Redis. The tier returns when a run against a real Redis passes.
+`mongo` keeps `community` in the registry. The count of nine under "Path to roughly thirty" is as of 2026-10-16.
 
 ### Processors
 
