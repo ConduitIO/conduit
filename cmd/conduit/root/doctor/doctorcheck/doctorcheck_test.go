@@ -295,3 +295,16 @@ func TestDefaultChecks_RequireServer_EngineUnreachable_Fails(t *testing.T) {
 	is.Equal(result.Status, check.StatusFail)
 	is.Equal(check.Report{Checks: report.Checks}.ExitCode(), 3)
 }
+
+func TestDefaultChecks_InvalidRecoveryBoundPath(t *testing.T) {
+	is := is.New(t)
+	cfg := validConfig(t)
+	cfg.Pipelines.ErrorRecovery.MaxSameRecordRetries = 0
+
+	report := runChecks(cfg, doctorcheck.Options{})
+	result := findResult(t, report, doctorcheck.NameConfigValidate)
+	is.Equal(result.Status, check.StatusFail)
+	is.Equal(result.Code, "common.invalid_argument")
+	is.Equal(result.ConfigPath, "pipelines.error-recovery.max-same-record-retries")
+	is.Equal(check.Report{Checks: report.Checks}.ExitCode(), 2)
+}

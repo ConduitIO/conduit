@@ -41,7 +41,6 @@ import (
 	"github.com/conduitio/conduit/pkg/registry/index"
 	"github.com/conduitio/conduit/pkg/schemaregistry"
 	"github.com/rs/zerolog"
-	"golang.org/x/exp/constraints"
 )
 
 // Default API bind addresses. Loopback, so a default install is not reachable
@@ -864,29 +863,43 @@ func (c Config) validateEgressConfig() error {
 }
 
 func (c Config) validateErrorRecovery() error {
-	errRecoveryCfg := c.Pipelines.ErrorRecovery
+	cfg := c.Pipelines.ErrorRecovery
 	var errs []error
+	add := func(key, message, suggestion string) {
+		ce := conduiterr.New(conduiterr.CodeInvalidArgument, message)
+		ce.ConfigPath = key
+		ce.Suggestion = suggestion
+		errs = append(errs, ce)
+	}
 
-	if err := requirePositiveValue("min-delay", errRecoveryCfg.MinDelay); err != nil {
-		errs = append(errs, err)
+	const prefix = "pipelines.error-recovery."
+	if cfg.MinDelay <= 0 {
+		add(prefix+"min-delay", fmt.Sprintf(`"min-delay" config value must be positive (got: %v)`, cfg.MinDelay),
+			"set a positive duration with a unit, such as 1s")
 	}
-	if err := requirePositiveValue("max-delay", errRecoveryCfg.MaxDelay); err != nil {
-		errs = append(errs, err)
+	if cfg.MaxDelay <= 0 {
+		add(prefix+"max-delay", fmt.Sprintf(`"max-delay" config value must be positive (got: %v)`, cfg.MaxDelay),
+			"set a positive duration with a unit, at least as large as min-delay")
 	}
-	if errRecoveryCfg.MaxDelay > 0 && errRecoveryCfg.MinDelay > errRecoveryCfg.MaxDelay {
-		errs = append(errs, cerrors.New(`"min-delay" should be smaller than "max-delay"`))
+	if cfg.MaxDelay > 0 && cfg.MinDelay > cfg.MaxDelay {
+		add(prefix+"min-delay", `"min-delay" should be smaller than "max-delay"`,
+			"set min-delay to a duration no greater than max-delay")
 	}
-	if err := requireNonNegativeValue("backoff-factor", errRecoveryCfg.BackoffFactor); err != nil {
-		errs = append(errs, err)
+	if cfg.BackoffFactor < 0 {
+		add(prefix+"backoff-factor", fmt.Sprintf(`"backoff-factor" config value mustn't be negative (got: %v)`, cfg.BackoffFactor),
+			"set backoff-factor to 0 or more")
 	}
-	if errRecoveryCfg.MaxRetries < lifecycle.InfiniteRetriesErrRecovery {
-		errs = append(errs, cerrors.Errorf(`invalid "max-retries" value. It must be %d for infinite retries or >= 0`, lifecycle.InfiniteRetriesErrRecovery))
+	if cfg.MaxRetries < lifecycle.InfiniteRetriesErrRecovery {
+		add(prefix+"max-retries", fmt.Sprintf(`invalid "max-retries" value. It must be %d for infinite retries or >= 0`, lifecycle.InfiniteRetriesErrRecovery),
+			fmt.Sprintf("set max-retries to %d for infinite retries, or 0 or more", lifecycle.InfiniteRetriesErrRecovery))
 	}
-	if err := requirePositiveValue("max-retries-window", errRecoveryCfg.MaxRetriesWindow); err != nil {
-		errs = append(errs, err)
+	if cfg.MaxRetriesWindow <= 0 {
+		add(prefix+"max-retries-window", fmt.Sprintf(`"max-retries-window" config value must be positive (got: %v)`, cfg.MaxRetriesWindow),
+			"set a positive duration with a unit, such as 1m")
 	}
-	if errRecoveryCfg.MaxSameRecordRetries != recoverytrack.Off && errRecoveryCfg.MaxSameRecordRetries < 1 {
-		errs = append(errs, cerrors.Errorf(`invalid "max-same-record-retries" value. It must be %d to turn the bound off or >= 1`, recoverytrack.Off))
+	if cfg.MaxSameRecordRetries != recoverytrack.Off && cfg.MaxSameRecordRetries < 1 {
+		add(recoverytrack.ConfigKey, fmt.Sprintf(`invalid "max-same-record-retries" value. It must be %d to turn the bound off or >= 1`, recoverytrack.Off),
+			fmt.Sprintf("set max-same-record-retries to %d to turn the bound off, or to 1 or more (for example, 10)", recoverytrack.Off))
 	}
 
 	return cerrors.Join(errs...)
@@ -969,22 +982,6 @@ func invalidConfigFieldErr(name string) error {
 
 func requiredConfigFieldErr(name string) error {
 	return cerrors.Errorf("%q config value is required", name)
-}
-
-func requireNonNegativeValue[T constraints.Integer](name string, value T) error {
-	if value < 0 {
-		return cerrors.Errorf("%q config value mustn't be negative (got: %v)", name, value)
-	}
-
-	return nil
-}
-
-func requirePositiveValue[T constraints.Integer](name string, value T) error {
-	if value <= 0 {
-		return cerrors.Errorf("%q config value must be positive (got: %v)", name, value)
-	}
-
-	return nil
 }
 
 // StandaloneEnvPolicy returns the policy deciding which host environment
