@@ -364,12 +364,14 @@ func ensureVectorExtension(ctx context.Context, t *testing.T, conn *pgx.Conn) {
 // setupRAGVectorTable creates the table shape pgvector's default config
 // expects: id text PK (the chunk_id upsert key), a vector(dim) column, a
 // metadata jsonb column, and an indexed source_key column (the delete
-// fan-out's match column — design doc §5).
+// fan-out's match column — design doc §5), plus chunk_index, which pgvector
+// v0.2.0 requires by default (it refuses to open with
+// pgvector.chunk_index_column_missing) and uses to sweep stale chunks.
 func setupRAGVectorTable(ctx context.Context, t *testing.T, conn *pgx.Conn, table string, dim int) {
 	t.Helper()
 	is := is.New(t)
 	_, err := conn.Exec(ctx, fmt.Sprintf(
-		`CREATE TABLE %q (id text PRIMARY KEY, embedding vector(%d), metadata jsonb, source_key text)`, table, dim,
+		`CREATE TABLE %q (id text PRIMARY KEY, embedding vector(%d), metadata jsonb, source_key text, chunk_index int)`, table, dim,
 	))
 	is.NoErr(err)
 	_, err = conn.Exec(ctx, fmt.Sprintf(`CREATE INDEX ON %q (source_key)`, table))
@@ -673,10 +675,10 @@ func testRAGReEmbedFewerChunksThenDelete(t *testing.T, ctx context.Context, pg *
 	is.Equal(len(secondRecs), 2) // 40 runes / chunkSize 20 => exactly 2 chunks
 	sink.write(t, secondRecs)
 
-	// doc-2:0 and doc-2:1 were just updated in place; doc-2:2..4 are stale
-	// survivors from the first (larger) chunk count — still present, not yet
-	// orphan-swept (pgvector's upsert never deletes rows on its own).
-	is.Equal(sourceKeyRowCount(ctx, t, pg, table, "doc-2"), 5)
+	// doc-2:0 and doc-2:1 were just updated in place. pgvector v0.2.0 sweeps
+	// doc-2:2..4 in the same transaction (chunk_index >= ai.chunk.count), so
+	// no stale chunk stays retrievable between the edit and the delete.
+	is.Equal(sourceKeyRowCount(ctx, t, pg, table, "doc-2"), 2)
 
 	tombstone := opencdc.Record{Operation: opencdc.OperationDelete, Key: opencdc.RawData("doc-2")}
 	deleteRecs := chunkAndEmbed(t, ctx, chunkProc, embedProc, tombstone)

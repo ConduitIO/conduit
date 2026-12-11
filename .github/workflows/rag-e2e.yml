@@ -36,8 +36,8 @@ on:
 env:
   # Pinned known-good sibling commits. Bump deliberately after confirming the
   # e2e is green against the new commits; override per-run via the inputs above.
-  PROCESSOR_AI_REF: ${{ github.event.inputs.processor_ai_ref || '24dee9ffd9e8be633a010d427a142d6c2f244793' }}
-  PGVECTOR_REF: ${{ github.event.inputs.pgvector_ref || 'b5361ef72d943a684fcb41b0e33605eef28c41b9' }}
+  PROCESSOR_AI_REF: ${{ github.event.inputs.processor_ai_ref || '16ba9c42c6a786aa2864817042ff842c2b70941a' }}
+  PGVECTOR_REF: ${{ github.event.inputs.pgvector_ref || 'f75105ac26e02cca410af3d508883c35429a67dd' }}
   # Resolve ConduitIO modules directly from GitHub (skips proxy.golang.org +
   # sum.golang.org index lag on fresh tags); third-party deps still use both.
   GOPRIVATE: github.com/conduitio/*

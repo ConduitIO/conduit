@@ -524,7 +524,7 @@ func TestTemplateGalleryRAG_Integration(t *testing.T) {
 	// requires. The DEFAULT-identity behaviour (an unchanged TOASTed column stops
 	// the source with postgres.avro.unchanged_toast, or arrives absent with Avro
 	// off) is not exercised here: it needs a TOASTed value and both Avro modes.
-	// Updates through ai.chunk depend on conduit-processor-ai #10 to #12 (see
+	// Updates through ai.chunk need ai.chunk 0.2.0 (conduit-processor-ai #10 to #12,
 	// ConduitIO/conduit#3758).
 	time.Sleep(2 * time.Second)
 	_, err = pg.Exec(ctx, `UPDATE my_table SET content = $1 WHERE id = $2`, shrunkContent, seedRowID)
@@ -536,6 +536,25 @@ func TestTemplateGalleryRAG_Integration(t *testing.T) {
 	var maxIndex int
 	is.NoErr(pg.QueryRow(ctx, fmt.Sprintf(`SELECT max(chunk_index) FROM %q`, vectorTable)).Scan(&maxIndex))
 	is.Equal(maxIndex, 1)
+
+	// --- emptied-document path: a second row gets chunks, then its text is
+	// edited down to empty. ai.chunk 0.2.0 emits one delete for an emptied or
+	// NULL document and pgvector removes its chunks by source_key, so the table
+	// returns to the seed row's two chunks. Before 0.2.0 ai.chunk emitted no
+	// record and the emptied row's chunks stayed retrievable. ---
+	const emptiedRowID = 2
+	_, err = pg.Exec(ctx, `INSERT INTO my_table (id, content) VALUES ($1, $2)`, emptiedRowID, shrunkContent)
+	is.NoErr(err)
+	if got, ok := waitForQueryCount(ctx, t, pg, countQuery, nil, 4, 60*time.Second); !ok {
+		t.Fatalf("emptied path: expected 4 chunk rows after inserting a second 2-chunk row, last observed %d\n\n=== LOGS ===\n%s",
+			got, logs.String())
+	}
+	_, err = pg.Exec(ctx, `UPDATE my_table SET content = '' WHERE id = $1`, emptiedRowID)
+	is.NoErr(err)
+	if got, ok := waitForQueryCount(ctx, t, pg, countQuery, nil, 2, 60*time.Second); !ok {
+		t.Fatalf("emptied path: expected the emptied row's chunks gone (2 rows left), last observed %d\n\n=== LOGS ===\n%s",
+			got, logs.String())
+	}
 
 	// --- delete path THROUGH THE ENGINE: delete the source row post-Ready so it
 	// arrives via CDC (not snapshot); the tombstone must fan out

@@ -29,11 +29,11 @@ is):
 
 | Plugin | Kind | Install |
 | --- | --- | --- |
-| `standalone:pgvector` (destination) | Standalone Go connector (`conduit-connector-pgvector`) | Published to the signed registry at **v0.1.0** — install with `conduit connectors install pgvector`. Offline or air-gapped: clone the repo, `go build -o conduit-connector-pgvector ./cmd/connector`, and place the binary under `--connectors.path`. |
-| `standalone:ai.chunk` (processor) | Standalone WASM processor (`conduit-processor-ai`) | Published to the signed registry at **0.1.0** — install with `conduit processor-plugins install ai.chunk` (the `registry.incompatible_version` refusal tracked as [#2818](https://github.com/ConduitIO/conduit/issues/2818) is fixed). Requires a running Conduit that satisfies `minConduitVersion` **0.20.0** (a v0.20.0 nightly or later; v0.19.0 stable is correctly refused as too old). On an older Conduit, build it yourself: clone `conduit-processor-ai`, `GOOS=wasip1 GOARCH=wasm go build -tags wasm -o ai-chunk.wasm ./cmd/chunking`, and place the `.wasm` under `--processors.path`. |
-| `standalone:ai.embed` (processor) | Standalone WASM processor (`conduit-processor-ai`) | Published to the signed registry at **0.1.0** — install with `conduit processor-plugins install ai.embed`, same `minConduitVersion` 0.20.0 requirement as `ai.chunk`. On an older Conduit, build it the same way (`./cmd/embedding`). |
+| `standalone:pgvector` (destination) | Standalone Go connector (`conduit-connector-pgvector`) | Published to the signed registry at **v0.2.0** (needs `ai.chunk` 0.2.0) — install with `conduit connectors install pgvector`. Offline or air-gapped: clone the repo, `go build -o conduit-connector-pgvector ./cmd/connector`, and place the binary under `--connectors.path`. |
+| `standalone:ai.chunk` (processor) | Standalone WASM processor (`conduit-processor-ai`) | Published to the signed registry at **0.2.0** (required by pgvector v0.2.0) — install with `conduit processor-plugins install ai.chunk` (the `registry.incompatible_version` refusal tracked as [#2818](https://github.com/ConduitIO/conduit/issues/2818) is fixed). Requires a running Conduit that satisfies `minConduitVersion` **0.20.0** (a v0.20.0 nightly or later; v0.19.0 stable is correctly refused as too old). On an older Conduit, build it yourself: clone `conduit-processor-ai`, `GOOS=wasip1 GOARCH=wasm go build -tags wasm -o ai-chunk.wasm ./cmd/chunking`, and place the `.wasm` under `--processors.path`. |
+| `standalone:ai.embed` (processor) | Standalone WASM processor (`conduit-processor-ai`) | Published to the signed registry at **0.2.0** — install with `conduit processor-plugins install ai.embed`, same `minConduitVersion` 0.20.0 requirement as `ai.chunk`. On an older Conduit, build it the same way (`./cmd/embedding`). |
 
-`ai.chunk` and `ai.embed` ARE published to the signed registry (0.1.0) and ARE installable via
+`ai.chunk` and `ai.embed` ARE published to the signed registry (0.2.0) and ARE installable via
 `conduit processor-plugins install`: the compatibility gate used to compare this build's
 `conduit-connector-protocol` module version (a connector protocol version) against each
 processor's `minProtocolVersion`, refusing every install regardless of build — tracked as
@@ -134,8 +134,9 @@ they do stop it until the identity is changed.
 
 **Behaviour changes in `conduit-processor-ai` `#10`, `#11` and `#12`.** Updates of a source row now
 work through `ai.chunk`, and empty or NULL text deletes that document's chunks (so the emptied
-document is no longer left in the index). `#10` and `#11` are merged; `#12` is approved and awaiting
-sign-off. This template needs a release that includes them.
+document is no longer left in the index). They ship in `ai.chunk` 0.2.0; this template needs
+`ai.chunk` 0.2.0 and `pgvector` v0.2.0. Install or upgrade `ai.chunk` first: pgvector v0.2.0 stops
+on `ai.vector_missing_chunk_count` with an older chunker.
 
 **Upgrading an existing table.** The pgvector destination now needs `chunk_index` (it deletes
 the chunks an edit made obsolete, in the same transaction as the upserts) and, for `textColumn`,
@@ -212,10 +213,9 @@ to this template and the harness.
   chunk IDs the current chunk count would guess. An update that leaves a document with fewer chunks
   deletes its chunks with `chunk_index >= ai.chunk.count` in the same transaction as the upserts
   (`conduit-processor-ai#8`). Rows with a NULL `chunk_index` are never swept; the destination
-  refuses to start while any exist (see "Upgrading an existing table"). **Still open:** a document
-  edited down to empty text makes `ai.chunk` emit no chunk records, so nothing carries a count and
-  its old chunks stay in the table. That case is awaiting a decision (tracked on
-  `conduit-processor-ai#8`) and is not resolved by this template.
+  refuses to start while any exist (see "Upgrading an existing table"). A document edited down to
+  empty or NULL text makes `ai.chunk` (0.2.0) emit one delete, and the destination removes all of
+  that document's chunks by `source_key`.
 - **Invariant 6 (schema handling):** the chunking/embedding processors do not coerce or drop
   content; an unrecognized `inputField` path or a provider error surfaces as a processor error
   (routed through the pipeline's configured DLQ/error policy), never silent truncation.
