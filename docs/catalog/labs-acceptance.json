@@ -1,18 +1,18 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-09T05:18:22Z",
-  "manifestSha256": "b6d47f92aa06bad2b856a2f02528e2cd4a4670ed59cfc85248d3d1b26b779c78",
+  "generatedAt": "2026-12-11T20:19:30Z",
+  "manifestSha256": "c9924c432a49ad68e03e1c1548b814f05e81215fa3a5aa00b1fd8c4a9d0617a3",
   "counts": {
-    "at-most-once": 1,
-    "build-failed": 2,
+    "build-failed": 4,
     "data-integrity-open": 1,
     "fail": 2,
     "needs-secrets": 12,
-    "no-test": 1,
-    "pass": 5,
-    "skipped": 5
+    "pass": 4,
+    "pass-waived": 2,
+    "skipped": 3,
+    "unlisted": 1
   },
-  "listed": 5,
+  "listed": 6,
   "connectors": [
     {
       "repo": "conduitio-labs/conduit-connector-activemq-artemis",
@@ -25,8 +25,8 @@
       "stale": false,
       "blockers": [],
       "openGaps": [],
-      "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48233298737",
-      "ranAt": "2026-12-09T05:05:45Z",
+      "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48857071776",
+      "ranAt": "2026-12-11T19:20:38Z",
       "sdkVersion": "v0.14.1",
       "goToolchain": "go1.25.5",
       "suiteRevision": "sdk@v0.14.1",
@@ -34,7 +34,20 @@
         {
           "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48233298737",
           "ranAt": "2026-12-09T05:05:45Z",
-          "outcome": "pass"
+          "outcome": "pass",
+          "event": "workflow_dispatch"
+        },
+        {
+          "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48610391261",
+          "ranAt": "2026-12-10T17:57:54Z",
+          "outcome": "pass",
+          "event": "schedule"
+        },
+        {
+          "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48857071776",
+          "ranAt": "2026-12-11T19:20:38Z",
+          "outcome": "pass",
+          "event": "schedule"
         }
       ],
       "nonPassStreak": 0,
@@ -42,8 +55,8 @@
         "suite": "v1",
         "suiteRevision": "sdk@v0.14.1",
         "commit": "96981d9487be3ef7e7d824c4276847441a870021",
-        "checkedAt": "2026-12-09T05:05:45Z",
-        "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48233298737"
+        "checkedAt": "2026-12-11T19:20:38Z",
+        "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48857071776"
       }
     },
     {
@@ -51,14 +64,16 @@
       "name": "activemq-classic",
       "commit": "855dc279e2f2c24892c3c32e4ccb01e2214527f4",
       "suite": "v1",
-      "outcome": "pass",
-      "reason": "acceptance tests ran, none skipped, all passed, exit status 0",
+      "outcome": "build-failed",
+      "reason": "services failed to start: Error response from daemon: Head \"https://registry-1.docker.io/v2/apache/activemq-classic/manifests/6.0.1\": received unexpected HTTP status: 500 Internal Server Error",
       "listed": true,
       "stale": false,
-      "blockers": [],
+      "blockers": [
+        "regressing: 1 of 3 consecutive scheduled non-pass runs before de-listing"
+      ],
       "openGaps": [],
-      "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48233302598",
-      "ranAt": "2026-12-09T05:07:10Z",
+      "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48865221587",
+      "ranAt": "2026-12-11T20:06:35Z",
       "sdkVersion": "v0.14.1",
       "goToolchain": "go1.25.5",
       "suiteRevision": "sdk@v0.14.1",
@@ -66,16 +81,35 @@
         {
           "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48233302598",
           "ranAt": "2026-12-09T05:07:10Z",
-          "outcome": "pass"
+          "outcome": "pass",
+          "event": "workflow_dispatch"
+        },
+        {
+          "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48360666748",
+          "ranAt": "2026-12-09T17:22:08Z",
+          "outcome": "pass",
+          "event": "schedule"
+        },
+        {
+          "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48621781521",
+          "ranAt": "2026-12-10T18:54:56Z",
+          "outcome": "pass",
+          "event": "schedule"
+        },
+        {
+          "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48865221587",
+          "ranAt": "2026-12-11T20:06:35Z",
+          "outcome": "build-failed",
+          "event": "schedule"
         }
       ],
-      "nonPassStreak": 0,
+      "nonPassStreak": 1,
       "conformance": {
         "suite": "v1",
         "suiteRevision": "sdk@v0.14.1",
         "commit": "855dc279e2f2c24892c3c32e4ccb01e2214527f4",
-        "checkedAt": "2026-12-09T05:07:10Z",
-        "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48233302598"
+        "checkedAt": "2026-12-10T18:54:56Z",
+        "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48621781521"
       }
     },
     {
@@ -84,15 +118,15 @@
       "commit": "5a3764442b81698c92b15a6bd0e03037cfb92a46",
       "suite": "v1",
       "outcome": "skipped",
-      "reason": "7 acceptance test(s) skipped without a waiver, first TestAcceptance/TestDestination_Configure_RequiredParams; a skip is not a pass",
+      "reason": "3 acceptance test(s) skipped without a waiver, first TestAcceptance/TestSource_Configure_RequiredParams; a skip is not a pass",
       "listed": false,
       "stale": false,
       "blockers": [
-        "outcome is skipped: 7 acceptance test(s) skipped without a waiver, first TestAcceptance/TestDestination_Configure_RequiredParams; a skip is not a pass"
+        "outcome is skipped: 3 acceptance test(s) skipped without a waiver, first TestAcceptance/TestSource_Configure_RequiredParams; a skip is not a pass"
       ],
       "openGaps": [],
-      "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48233306268",
-      "ranAt": "2026-12-09T05:05:51Z",
+      "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48857973973",
+      "ranAt": "2026-12-11T19:25:37Z",
       "sdkVersion": "v0.12.0",
       "goToolchain": "go1.25.5",
       "suiteRevision": "sdk@v0.12.0",
@@ -100,10 +134,23 @@
         {
           "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48233306268",
           "ranAt": "2026-12-09T05:05:51Z",
-          "outcome": "skipped"
+          "outcome": "skipped",
+          "event": "workflow_dispatch"
+        },
+        {
+          "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48611009940",
+          "ranAt": "2026-12-10T18:01:00Z",
+          "outcome": "skipped",
+          "event": "schedule"
+        },
+        {
+          "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48857973973",
+          "ranAt": "2026-12-11T19:25:37Z",
+          "outcome": "skipped",
+          "event": "schedule"
         }
       ],
-      "nonPassStreak": 1
+      "nonPassStreak": 2
     },
     {
       "repo": "conduitio-labs/conduit-connector-bigquery",
@@ -126,27 +173,16 @@
       "name": "db2",
       "commit": "a489fa53222ff6c8467f4d59353cd89955d9a8fe",
       "suite": "v1",
-      "outcome": "build-failed",
-      "reason": "go test -c failed: compilation terminated.",
+      "outcome": "unlisted",
+      "reason": "needs vendor driver (IBM clidriver, not an apt package); Db2 CDC is routed to the Kafka Connect JAR host",
       "listed": false,
       "stale": false,
       "blockers": [
-        "outcome is build-failed: go test -c failed: compilation terminated."
+        "needs vendor driver (IBM clidriver, not an apt package); Db2 CDC is routed to the Kafka Connect JAR host"
       ],
       "openGaps": [],
-      "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48233310180",
-      "ranAt": "2026-12-09T05:05:40Z",
-      "sdkVersion": "v0.12.0",
-      "goToolchain": "go1.25.5",
-      "suiteRevision": "sdk@v0.12.0",
-      "observations": [
-        {
-          "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48233310180",
-          "ranAt": "2026-12-09T05:05:40Z",
-          "outcome": "build-failed"
-        }
-      ],
-      "nonPassStreak": 1
+      "observations": [],
+      "nonPassStreak": 0
     },
     {
       "repo": "conduitio-labs/conduit-connector-firebolt",
@@ -239,8 +275,8 @@
       "stale": false,
       "blockers": [],
       "openGaps": [],
-      "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48233314059",
-      "ranAt": "2026-12-09T05:13:35Z",
+      "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48857082087",
+      "ranAt": "2026-12-11T19:20:38Z",
       "sdkVersion": "v0.14.1",
       "goToolchain": "go1.25.5",
       "suiteRevision": "sdk@v0.14.1",
@@ -248,7 +284,20 @@
         {
           "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48233314059",
           "ranAt": "2026-12-09T05:13:35Z",
-          "outcome": "pass"
+          "outcome": "pass",
+          "event": "workflow_dispatch"
+        },
+        {
+          "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48610464292",
+          "ranAt": "2026-12-10T17:58:13Z",
+          "outcome": "pass",
+          "event": "schedule"
+        },
+        {
+          "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48857082087",
+          "ranAt": "2026-12-11T19:20:38Z",
+          "outcome": "pass",
+          "event": "schedule"
         }
       ],
       "nonPassStreak": 0,
@@ -256,8 +305,8 @@
         "suite": "v1",
         "suiteRevision": "sdk@v0.14.1",
         "commit": "7cdf59ed167d23b68785aa11bfa31dfd396cd5ec",
-        "checkedAt": "2026-12-09T05:13:35Z",
-        "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48233314059"
+        "checkedAt": "2026-12-11T19:20:38Z",
+        "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48857082087"
       }
     },
     {
@@ -281,16 +330,16 @@
       "name": "materialize",
       "commit": "9a767f10587e34d45a633c83b4606bebb32dc833",
       "suite": "v1",
-      "outcome": "skipped",
-      "reason": "7 acceptance test(s) skipped without a waiver, first TestAcceptance/TestSource_Configure_RequiredParams; a skip is not a pass",
-      "listed": false,
+      "outcome": "build-failed",
+      "reason": "services failed to start: Error response from daemon: Head \"https://registry-1.docker.io/v2/materialize/materialized/manifests/v0.26.0\": Get \"https://auth.docker.io/token?account=githubactions&scope=repository%3Amaterialize%2Fmaterialized%3Apull&service=registry.docker.io\": net/http: request canceled (Client.Timeout exceeded while awaiting headers)",
+      "listed": true,
       "stale": false,
       "blockers": [
-        "outcome is skipped: 7 acceptance test(s) skipped without a waiver, first TestAcceptance/TestSource_Configure_RequiredParams; a skip is not a pass"
+        "regressing: 1 of 3 consecutive scheduled non-pass runs before de-listing"
       ],
       "openGaps": [],
-      "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48233317617",
-      "ranAt": "2026-12-09T05:07:01Z",
+      "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48866456500",
+      "ranAt": "2026-12-11T20:13:35Z",
       "sdkVersion": "v0.12.0",
       "goToolchain": "go1.25.5",
       "suiteRevision": "sdk@v0.12.0",
@@ -298,10 +347,36 @@
         {
           "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48233317617",
           "ranAt": "2026-12-09T05:07:01Z",
-          "outcome": "skipped"
+          "outcome": "skipped",
+          "event": "workflow_dispatch"
+        },
+        {
+          "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48361574987",
+          "ranAt": "2026-12-09T17:26:34Z",
+          "outcome": "pass",
+          "event": "schedule"
+        },
+        {
+          "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48622694190",
+          "ranAt": "2026-12-10T18:59:34Z",
+          "outcome": "pass",
+          "event": "schedule"
+        },
+        {
+          "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48866456500",
+          "ranAt": "2026-12-11T20:13:35Z",
+          "outcome": "build-failed",
+          "event": "schedule"
         }
       ],
-      "nonPassStreak": 1
+      "nonPassStreak": 1,
+      "conformance": {
+        "suite": "v1",
+        "suiteRevision": "sdk@v0.12.0",
+        "commit": "9a767f10587e34d45a633c83b4606bebb32dc833",
+        "checkedAt": "2026-12-10T18:59:34Z",
+        "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48622694190"
+      }
     },
     {
       "repo": "conduitio-labs/conduit-connector-mongo",
@@ -314,8 +389,8 @@
       "stale": false,
       "blockers": [],
       "openGaps": [],
-      "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48233320840",
-      "ranAt": "2026-12-09T05:07:09Z",
+      "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48858810629",
+      "ranAt": "2026-12-11T19:30:29Z",
       "sdkVersion": "v0.14.1",
       "goToolchain": "go1.25.5",
       "suiteRevision": "sdk@v0.14.1",
@@ -323,7 +398,20 @@
         {
           "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48233320840",
           "ranAt": "2026-12-09T05:07:09Z",
-          "outcome": "pass"
+          "outcome": "pass",
+          "event": "workflow_dispatch"
+        },
+        {
+          "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48612132095",
+          "ranAt": "2026-12-10T18:06:34Z",
+          "outcome": "pass",
+          "event": "schedule"
+        },
+        {
+          "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48858810629",
+          "ranAt": "2026-12-11T19:30:29Z",
+          "outcome": "pass",
+          "event": "schedule"
         }
       ],
       "nonPassStreak": 0,
@@ -331,53 +419,67 @@
         "suite": "v1",
         "suiteRevision": "sdk@v0.14.1",
         "commit": "c2a6baee37b7f83b29ec987dabde2675de33d8ef",
-        "checkedAt": "2026-12-09T05:07:09Z",
-        "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48233320840"
+        "checkedAt": "2026-12-11T19:30:29Z",
+        "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48858810629"
       }
     },
     {
       "repo": "conduitio-labs/conduit-connector-nats-pubsub",
       "name": "nats-pubsub",
-      "commit": "bc90cf70afb5f1c43fa66ecb9234e4f28503e2f7",
+      "commit": "53f38b4070853702fcaa204d0f6bdbfa7fc15be6",
       "suite": "v1",
-      "outcome": "at-most-once",
-      "reason": "acceptance tests ran and passed except 3 skip(s) inherent to at-most-once delivery (TestAcceptance/TestSource_Open_ResumeAtPositionCDC, TestAcceptance/TestSource_Open_ResumeAtPositionSnapshot, TestAcceptance/TestSource_Read_Success); not a pass; destination not verified, so TestDestination_Write_Success is not evidence: the driver ReadFromDestination returns its input (acceptance_test.go:33-35 at the pin), so TestDestination_Write_Success shows only that Open and Write return without error",
+      "outcome": "build-failed",
+      "reason": "services failed to start: Error response from daemon: Head \"https://registry-1.docker.io/v2/library/nats/manifests/2.10.20-alpine3.20\": Get \"https://auth.docker.io/token?account=githubactions&scope=repository%3Alibrary%2Fnats%3Apull&service=registry.docker.io\": context deadline exceeded (Client.Timeout exceeded while awaiting headers)",
       "listed": false,
       "stale": false,
       "blockers": [
-        "outcome is at-most-once: acceptance tests ran and passed except 3 skip(s) inherent to at-most-once delivery (TestAcceptance/TestSource_Open_ResumeAtPositionCDC, TestAcceptance/TestSource_Open_ResumeAtPositionSnapshot, TestAcceptance/TestSource_Read_Success); not a pass; destination not verified, so TestDestination_Write_Success is not evidence: the driver ReadFromDestination returns its input (acceptance_test.go:33-35 at the pin), so TestDestination_Write_Success shows only that Open and Write return without error"
+        "run not bound: row was run at a commit other than the manifest pin",
+        "outcome is build-failed: services failed to start: Error response from daemon: Head \"https://registry-1.docker.io/v2/library/nats/manifests/2.10.20-alpine3.20\": Get \"https://auth.docker.io/token?account=githubactions&scope=repository%3Alibrary%2Fnats%3Apull&service=registry.docker.io\": context deadline exceeded (Client.Timeout exceeded while awaiting headers)"
       ],
       "openGaps": [],
-      "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48087605747",
-      "ranAt": "2026-12-08T14:57:52Z",
+      "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48866569113",
+      "ranAt": "2026-12-11T20:14:09Z",
       "sdkVersion": "v0.12.0",
       "goToolchain": "go1.25.5",
       "suiteRevision": "sdk@v0.12.0",
       "deliveryNote": "Source: messages published while the pipeline is stopped, restarting or disconnected are lost; messages a slow consumer drops are lost; messages received but not yet read are discarded at stop; records not yet durably written downstream are lost at a crash. Destination: records are lost when no subscriber is connected, when a slow subscriber is dropped by the server, when a cluster route, gateway or leafnode link fails, and when the server restarts before delivery, after Conduit acked them; any failed Write can duplicate records. For at-least-once delivery use https://github.com/ConduitIO/conduit-connector-jetstream. Destination not verified: the driver ReadFromDestination returns its input (acceptance_test.go:33-35 at the pin), so TestDestination_Write_Success shows only that Open and Write return without error",
       "observations": [
         {
-          "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48087605747",
-          "ranAt": "2026-12-08T14:57:52Z",
-          "outcome": "at-most-once"
+          "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48361665948",
+          "ranAt": "2026-12-09T17:27:07Z",
+          "outcome": "at-most-once",
+          "event": "schedule"
+        },
+        {
+          "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48622720464",
+          "ranAt": "2026-12-10T18:59:39Z",
+          "outcome": "at-most-once",
+          "event": "schedule"
+        },
+        {
+          "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48866569113",
+          "ranAt": "2026-12-11T20:14:09Z",
+          "outcome": "build-failed",
+          "event": "schedule"
         }
       ],
-      "nonPassStreak": 1
+      "nonPassStreak": 3
     },
     {
       "repo": "conduitio-labs/conduit-connector-neo4j",
       "name": "neo4j",
       "commit": "8570cca990a20ad786c6bf058c3a57d5f4ba74b3",
       "suite": "v1",
-      "outcome": "skipped",
-      "reason": "2 acceptance test(s) skipped without a waiver, first TestAcceptance/TestDestination_Configure_RequiredParams; a skip is not a pass",
+      "outcome": "pass-waived",
+      "reason": "acceptance tests ran and passed except 2 test(s) covered by reviewed waivers; not a pass",
       "listed": false,
       "stale": false,
       "blockers": [
-        "outcome is skipped: 2 acceptance test(s) skipped without a waiver, first TestAcceptance/TestDestination_Configure_RequiredParams; a skip is not a pass"
+        "outcome is pass-waived: acceptance tests ran and passed except 2 test(s) covered by reviewed waivers; not a pass"
       ],
       "openGaps": [],
-      "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48233324154",
-      "ranAt": "2026-12-09T05:07:06Z",
+      "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48864545390",
+      "ranAt": "2026-12-11T20:02:49Z",
       "sdkVersion": "v0.12.0",
       "goToolchain": "go1.25.5",
       "suiteRevision": "sdk@v0.12.0",
@@ -385,10 +487,29 @@
         {
           "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48233324154",
           "ranAt": "2026-12-09T05:07:06Z",
-          "outcome": "skipped"
+          "outcome": "skipped",
+          "event": "workflow_dispatch"
+        },
+        {
+          "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48360431348",
+          "ranAt": "2026-12-09T17:21:08Z",
+          "outcome": "pass-waived",
+          "event": "schedule"
+        },
+        {
+          "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48621197157",
+          "ranAt": "2026-12-10T18:52:04Z",
+          "outcome": "pass-waived",
+          "event": "schedule"
+        },
+        {
+          "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48864545390",
+          "ranAt": "2026-12-11T20:02:49Z",
+          "outcome": "pass-waived",
+          "event": "schedule"
         }
       ],
-      "nonPassStreak": 1
+      "nonPassStreak": 3
     },
     {
       "repo": "conduitio-labs/conduit-connector-oracle",
@@ -403,8 +524,8 @@
         "outcome is fail: test binary exited with status 1"
       ],
       "openGaps": [],
-      "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48233328275",
-      "ranAt": "2026-12-09T05:07:07Z",
+      "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48853843774",
+      "ranAt": "2026-12-11T19:02:47Z",
       "sdkVersion": "v0.12.0",
       "goToolchain": "go1.25.5",
       "suiteRevision": "sdk@v0.12.0",
@@ -412,26 +533,39 @@
         {
           "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48233328275",
           "ranAt": "2026-12-09T05:07:07Z",
-          "outcome": "fail"
+          "outcome": "fail",
+          "event": "workflow_dispatch"
+        },
+        {
+          "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48607974335",
+          "ranAt": "2026-12-10T17:45:44Z",
+          "outcome": "fail",
+          "event": "schedule"
+        },
+        {
+          "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48853843774",
+          "ranAt": "2026-12-11T19:02:47Z",
+          "outcome": "fail",
+          "event": "schedule"
         }
       ],
-      "nonPassStreak": 1
+      "nonPassStreak": 2
     },
     {
       "repo": "conduitio-labs/conduit-connector-pulsar",
       "name": "pulsar",
       "commit": "10999cefc25831881e806e9cbdc826adfc313b0a",
       "suite": "v1",
-      "outcome": "skipped",
-      "reason": "2 acceptance test(s) skipped without a waiver, first TestAcceptance/TestDestination_Configure_RequiredParams; a skip is not a pass",
+      "outcome": "pass-waived",
+      "reason": "acceptance tests ran and passed except 2 test(s) covered by reviewed waivers; not a pass",
       "listed": false,
       "stale": false,
       "blockers": [
-        "outcome is skipped: 2 acceptance test(s) skipped without a waiver, first TestAcceptance/TestDestination_Configure_RequiredParams; a skip is not a pass"
+        "outcome is pass-waived: acceptance tests ran and passed except 2 test(s) covered by reviewed waivers; not a pass"
       ],
       "openGaps": [],
-      "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48233331647",
-      "ranAt": "2026-12-09T05:18:22Z",
+      "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48862473744",
+      "ranAt": "2026-12-11T19:51:11Z",
       "sdkVersion": "v0.14.1",
       "goToolchain": "go1.25.5",
       "suiteRevision": "sdk@v0.14.1",
@@ -439,41 +573,69 @@
         {
           "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48233331647",
           "ranAt": "2026-12-09T05:18:22Z",
-          "outcome": "skipped"
+          "outcome": "skipped",
+          "event": "workflow_dispatch"
+        },
+        {
+          "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48617677464",
+          "ranAt": "2026-12-10T18:34:22Z",
+          "outcome": "pass-waived",
+          "event": "schedule"
+        },
+        {
+          "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48862473744",
+          "ranAt": "2026-12-11T19:51:11Z",
+          "outcome": "pass-waived",
+          "event": "schedule"
         }
       ],
-      "nonPassStreak": 1
+      "nonPassStreak": 2
     },
     {
       "repo": "conduitio-labs/conduit-connector-rabbitmq",
       "name": "rabbitmq",
-      "commit": "5e22de7d885ddb3213c065e85e3eb9338ce8c6c4",
+      "commit": "fc121738793c178a226fb015227b7d88c144e2c1",
       "suite": "v1",
       "outcome": "pass",
       "reason": "acceptance tests ran, none skipped, all passed, exit status 0",
       "listed": true,
       "stale": false,
-      "blockers": [],
+      "blockers": [
+        "run not bound: row was run at a commit other than the manifest pin"
+      ],
       "openGaps": [],
-      "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48084195141",
-      "ranAt": "2026-12-08T14:40:56Z",
+      "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48862691411",
+      "ranAt": "2026-12-11T19:52:17Z",
       "sdkVersion": "v0.14.1",
       "goToolchain": "go1.25.5",
       "suiteRevision": "sdk@v0.14.1",
       "observations": [
         {
-          "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48084195141",
-          "ranAt": "2026-12-08T14:40:56Z",
-          "outcome": "pass"
+          "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48356196630",
+          "ranAt": "2026-12-09T17:00:57Z",
+          "outcome": "pass",
+          "event": "schedule"
+        },
+        {
+          "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48617946212",
+          "ranAt": "2026-12-10T18:35:49Z",
+          "outcome": "pass",
+          "event": "schedule"
+        },
+        {
+          "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48862691411",
+          "ranAt": "2026-12-11T19:52:17Z",
+          "outcome": "pass",
+          "event": "schedule"
         }
       ],
       "nonPassStreak": 0,
       "conformance": {
         "suite": "v1",
         "suiteRevision": "sdk@v0.14.1",
-        "commit": "5e22de7d885ddb3213c065e85e3eb9338ce8c6c4",
-        "checkedAt": "2026-12-08T14:40:56Z",
-        "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48084195141"
+        "commit": "fc121738793c178a226fb015227b7d88c144e2c1",
+        "checkedAt": "2026-12-11T19:52:17Z",
+        "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48862691411"
       }
     },
     {
@@ -513,16 +675,16 @@
       "name": "sftp",
       "commit": "260229c0bdce1c526942bd42bdb76d72dba7b005",
       "suite": "v1",
-      "outcome": "no-test",
-      "reason": "TestAcceptance passed but no acceptance case ran beneath it",
+      "outcome": "skipped",
+      "reason": "7 acceptance test(s) skipped without a waiver, first TestAcceptance/TestSource_Configure_RequiredParams; a skip is not a pass",
       "listed": false,
       "stale": false,
       "blockers": [
-        "outcome is no-test: TestAcceptance passed but no acceptance case ran beneath it"
+        "outcome is skipped: 7 acceptance test(s) skipped without a waiver, first TestAcceptance/TestSource_Configure_RequiredParams; a skip is not a pass"
       ],
       "openGaps": [],
-      "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48233335066",
-      "ranAt": "2026-12-09T05:06:28Z",
+      "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48857029940",
+      "ranAt": "2026-12-11T19:20:25Z",
       "sdkVersion": "v0.12.0",
       "goToolchain": "go1.25.5",
       "suiteRevision": "sdk@v0.12.0",
@@ -530,10 +692,23 @@
         {
           "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48233335066",
           "ranAt": "2026-12-09T05:06:28Z",
-          "outcome": "no-test"
+          "outcome": "no-test",
+          "event": "workflow_dispatch"
+        },
+        {
+          "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48610488843",
+          "ranAt": "2026-12-10T17:58:23Z",
+          "outcome": "no-test",
+          "event": "schedule"
+        },
+        {
+          "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48857029940",
+          "ranAt": "2026-12-11T19:20:25Z",
+          "outcome": "skipped",
+          "event": "schedule"
         }
       ],
-      "nonPassStreak": 1
+      "nonPassStreak": 2
     },
     {
       "repo": "conduitio-labs/conduit-connector-snowflake",
@@ -659,8 +834,8 @@
         "outcome is skipped: 1 acceptance test(s) skipped without a waiver, first TestAcceptance/TestSource_Open_ResumeAtPositionSnapshot; a skip is not a pass"
       ],
       "openGaps": [],
-      "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48233338876",
-      "ranAt": "2026-12-09T05:08:05Z",
+      "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48863523630",
+      "ranAt": "2026-12-11T19:57:05Z",
       "sdkVersion": "v0.14.1",
       "goToolchain": "go1.25.5",
       "suiteRevision": "sdk@v0.14.1",
@@ -668,10 +843,23 @@
         {
           "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48233338876",
           "ranAt": "2026-12-09T05:08:05Z",
-          "outcome": "skipped"
+          "outcome": "skipped",
+          "event": "workflow_dispatch"
+        },
+        {
+          "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48619462726",
+          "ranAt": "2026-12-10T18:43:19Z",
+          "outcome": "skipped",
+          "event": "schedule"
+        },
+        {
+          "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48863523630",
+          "ranAt": "2026-12-11T19:57:05Z",
+          "outcome": "skipped",
+          "event": "schedule"
         }
       ],
-      "nonPassStreak": 1
+      "nonPassStreak": 2
     },
     {
       "repo": "conduitio-labs/conduit-connector-stripe",
@@ -702,8 +890,8 @@
         "outcome is fail: test binary exited with status 1"
       ],
       "openGaps": [],
-      "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48233342154",
-      "ranAt": "2026-12-09T05:06:22Z",
+      "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48867504455",
+      "ranAt": "2026-12-11T20:19:30Z",
       "sdkVersion": "v0.12.0",
       "goToolchain": "go1.25.5",
       "suiteRevision": "sdk@v0.12.0",
@@ -711,10 +899,29 @@
         {
           "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48233342154",
           "ranAt": "2026-12-09T05:06:22Z",
-          "outcome": "fail"
+          "outcome": "fail",
+          "event": "workflow_dispatch"
+        },
+        {
+          "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48362758683",
+          "ranAt": "2026-12-09T17:32:23Z",
+          "outcome": "fail",
+          "event": "schedule"
+        },
+        {
+          "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48623764175",
+          "ranAt": "2026-12-10T19:04:59Z",
+          "outcome": "fail",
+          "event": "schedule"
+        },
+        {
+          "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48867504455",
+          "ranAt": "2026-12-11T20:19:30Z",
+          "outcome": "fail",
+          "event": "schedule"
         }
       ],
-      "nonPassStreak": 1
+      "nonPassStreak": 3
     },
     {
       "repo": "conduitio-labs/conduit-connector-zendesk",
@@ -738,15 +945,15 @@
       "commit": "294458f217daa3132b9fe66eddaa562abc644e16",
       "suite": "v1",
       "outcome": "build-failed",
-      "reason": "go test -c failed: Package 'libsodium', required by 'virtual:world', not found",
+      "reason": "go test -c failed: Package 'libczmq', required by 'virtual:world', not found",
       "listed": false,
       "stale": false,
       "blockers": [
-        "outcome is build-failed: go test -c failed: Package 'libsodium', required by 'virtual:world', not found"
+        "outcome is build-failed: go test -c failed: Package 'libczmq', required by 'virtual:world', not found"
       ],
       "openGaps": [],
-      "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48233345651",
-      "ranAt": "2026-12-09T05:15:56Z",
+      "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48857270615",
+      "ranAt": "2026-12-11T19:22:17Z",
       "sdkVersion": "v0.12.0",
       "goToolchain": "go1.25.5",
       "suiteRevision": "sdk@v0.12.0",
@@ -754,10 +961,23 @@
         {
           "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48233345651",
           "ranAt": "2026-12-09T05:15:56Z",
-          "outcome": "build-failed"
+          "outcome": "build-failed",
+          "event": "workflow_dispatch"
+        },
+        {
+          "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48610519200",
+          "ranAt": "2026-12-10T17:59:04Z",
+          "outcome": "build-failed",
+          "event": "schedule"
+        },
+        {
+          "runURL": "https://github.com/ConduitIO/labs-acceptance/actions/runs/48857270615",
+          "ranAt": "2026-12-11T19:22:17Z",
+          "outcome": "build-failed",
+          "event": "schedule"
         }
       ],
-      "nonPassStreak": 1
+      "nonPassStreak": 2
     }
   ],
   "delisted": [],
