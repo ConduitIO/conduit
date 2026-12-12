@@ -49,8 +49,8 @@ pipelines:
           url: postgres://user:password@localhost:5432/vectordb?sslmode=disable
           # Target table for the embedding rows. Must already exist with
           # the shape: id text PRIMARY KEY, embedding vector(<dimension>),
-          # metadata jsonb, source_key text (indexed) — see README.md for
-          # the exact CREATE TABLE statement.
+          # metadata jsonb, source_key text (indexed), chunk_index int,
+          # text text — see README.md for the exact CREATE TABLE statement.
           table: document_chunks
           # MUST match the embedding model's output dimension configured
           # below (nomic-embed-text is 768). Validated at connector
@@ -73,6 +73,15 @@ pipelines:
           sourceKeyColumn: source_key
           sourceKeyMetadataKey: ai.chunk.source_key
           idMetadataKey: ai.chunk.id
+          # Store the chunk text beside its vector, so a retrieved chunk
+          # needs no join back to the source table. Read from the payload
+          # field "text" (ai.chunk's default output field).
+          textColumn: text
+          # chunk_index plus ai.chunk's ai.chunk.count is what lets an edit
+          # that shrinks a document delete its obsolete chunks, in the same
+          # transaction as the upserts. A record without the count stops the
+          # pipeline (ai.vector_missing_chunk_count): upgrade ai.chunk first.
+          chunkIndexColumn: chunk_index
     processors:
       # ai.chunk (conduit-processor-ai): splits each row's text into N chunk
       # records. NOT a built-in processor — see this template's preflight
