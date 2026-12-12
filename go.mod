@@ -6,18 +6,18 @@ require (
 	github.com/Masterminds/semver/v3 v3.5.0
 	github.com/Masterminds/sprig/v3 v3.3.0
 	github.com/alexeyco/simpletable v1.0.0
-	github.com/aws/aws-sdk-go-v2/config v1.33.23
-	github.com/aws/aws-sdk-go-v2/credentials v1.21.6
+	github.com/aws/aws-sdk-go-v2/config v1.33.26
+	github.com/aws/aws-sdk-go-v2/credentials v1.21.7
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.117.1
 	github.com/cohere-ai/cohere-go/v2 v2.14.1
 	github.com/conduitio/conduit-commons v0.14.0
 	github.com/conduitio/conduit-connector-file v0.14.0
 	github.com/conduitio/conduit-connector-generator v0.11.0
-	github.com/conduitio/conduit-connector-kafka v0.20.1
+	github.com/conduitio/conduit-connector-kafka v0.21.0
 	github.com/conduitio/conduit-connector-log v0.9.0
-	github.com/conduitio/conduit-connector-postgres v0.25.2
+	github.com/conduitio/conduit-connector-postgres v0.26.0
 	github.com/conduitio/conduit-connector-protocol v0.12.1
-	github.com/conduitio/conduit-connector-s3 v0.14.0
+	github.com/conduitio/conduit-connector-s3 v0.15.0
 	github.com/conduitio/conduit-connector-sdk v0.18.2
 	github.com/conduitio/conduit-processor-sdk v0.10.2
 	github.com/conduitio/conduit-schema-registry v0.2.7
@@ -64,7 +64,7 @@ require (
 	github.com/stretchr/testify v1.12.1
 	github.com/tetratelabs/wazero v1.12.0
 	github.com/twmb/franz-go v1.22.3
-	github.com/twmb/franz-go/pkg/kmsg v1.15.2
+	github.com/twmb/franz-go/pkg/kmsg v1.15.3
 	github.com/twmb/franz-go/pkg/sr v1.8.0
 	github.com/twmb/go-cache v1.4.0
 	go.uber.org/mock v0.6.0
@@ -104,8 +104,8 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/signin v1.14.3 // indirect
 	github.com/aws/aws-sdk-go-v2/service/sso v1.39.8 // indirect
 	github.com/aws/aws-sdk-go-v2/service/ssooidc v1.44.8 // indirect
-	github.com/aws/aws-sdk-go-v2/service/sts v1.53.3 // indirect
-	github.com/aws/smithy-go v1.28.11 // indirect
+	github.com/aws/aws-sdk-go-v2/service/sts v1.54.0 // indirect
+	github.com/aws/smithy-go v1.28.13 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/blang/semver v3.5.1+incompatible // indirect
 	github.com/bufbuild/protocompile v0.14.2-0.20260127163740-a85d2ef77713 // indirect

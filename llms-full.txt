@@ -533,7 +533,7 @@ Author: Meroxa, Inc.
 
 (none)
 
-### kafka (v0.20.1)
+### kafka (v0.21.0)
 
 A Kafka source and destination plugin for Conduit, written in Go.
 
@@ -553,7 +553,20 @@ position.
 
 Each Kafka header is emitted as a metadata entry `kafka.header.<key>` holding
 the header value. Metadata is a string map, so a key that repeats in one
-record keeps its last value.
+record keeps its last value there, and a null value is an empty one.
+
+`kafka.headers` is the source of truth for a record's headers. The source
+always emits it when the record has headers: the full ordered list as JSON
+(`[{"k":<base64 key>,"v":<base64 value or null>}, ...]`), with repeated keys as
+separate elements, binary keys and values, and null kept apart from empty.
+The `kafka.header.<key>` entries are a last-value-wins view kept for existing
+processors. With every record that has headers the source also emits
+`kafka.headers.marker`, a JSON value holding a digest of `kafka.headers` and
+a digest of the per-key entries as emitted. The Kafka destination uses it to
+tell which of the two a processor changed (see the destination's Headers
+section). The
+marker, the list and the entries together add roughly 2.4 to 2.7 times the
+size of short headers to each record's metadata.
 
 A header whose key or value is not valid UTF-8 is emitted unchanged, but a
 record carrying it cannot be marshalled as an OpenCDC protobuf record: it
@@ -566,11 +579,15 @@ and at teardown. A future version will omit such entries by default, after
 the deprecation period
 ([#319](https://github.com/ConduitIO/conduit-connector-kafka/issues/319)).
 
-With `emitMirrorMetadata` on, the source omits such a `kafka.header.<key>`
-entry instead (the raw bytes stay in `kafka.headers`) and logs
-`KAFKA_LEGACY_HEADER_OMITTED` at WARN once per header key, with the key as
-base64 in `header_key_b64`, and counts the entries in
-`kafka_source_legacy_header_omitted_total`. The record is still delivered.
+With `emitMirrorMetadata` on, the record stays safe to marshal and no header
+is left out of the per-key view. A header whose value is not valid UTF-8 is
+emitted as `kafka.headerb64.<key>` holding the standard padded base64 of the
+value, and a header whose key is not valid UTF-8 as
+`kafka.headerkey.<key>`, where `<key>` is the unpadded base64url of the key
+and the value is the standard padded base64 of the header value. A
+processor can edit or delete such an entry like any other; the Kafka
+destination always decodes these two namespaces. `kafka.header.<key>` keeps
+its raw value for every header in the default output, as before.
 
 **Batching**
 
@@ -609,6 +626,62 @@ connector SDK:
 
 See [this article](https://conduitdata.io/docs/using/connectors/configuration-parameters/output-format) for more
 info on configuring the output format.
+
+**Headers**
+
+Outside mirror mode the destination writes the record's Kafka headers. It
+reads only the per-key entries (`kafka.header.<name>`,
+`kafka.headerb64.<name>` and `kafka.headerkey.<base64url key>`),
+`kafka.headers` and `kafka.headers.marker`; `opencdc.*`, `conduit.*` and every other metadata key
+are never written as a header.
+
+- Without `kafka.headers` (a record from another producer) it writes one
+  header per per-key entry, ordered by name. The value of a
+  `kafka.header.<name>` entry is its bytes verbatim, binary included, and an
+  empty entry is an empty value; a `kafka.headerb64.<name>` or
+  `kafka.headerkey.<key>` entry is base64 decoded first, and invalid base64
+  fails the record with `KAFKA_HEADERS_INVALID`. A key with entries in two
+  namespaces fails it with `KAFKA_HEADERS_CONFLICT`. Repeated keys and null values cannot be restored from these
+  entries.
+- With `kafka.headers` (the Kafka source emits it) the list is the source of
+  truth: order, repeated keys, binary keys and values, and null against
+  empty values arrive unchanged. The source also emits
+  `kafka.headers.marker`: a digest of the list and a digest of the per-key
+  entries as emitted (version 2; a version 1 marker, which digests
+  `kafka.header.<name>` only and lists the keys it left out, is still read).
+  The destination compares the digests with what it received:
+  - neither changed: the list is written;
+  - only the entries changed (a processor edited, added or removed
+    per-key entries): the changes are applied to the list. An
+    entry equal to the last value of its key leaves the key as the list has
+    it. A different entry replaces all values of that key with the one
+    value, at the position of the key's first element. An entry for a key not
+    in the list is appended. A key of the list with no entry in any namespace is
+    removed (only for a version 1 marker, the keys it lists as left out are
+    kept);
+  - only `kafka.headers` changed: the list is written;
+  - both changed, `kafka.headers` removed, or a marker that does not describe
+    the record: the record fails with `KAFKA_HEADERS_CONFLICT`. Make the
+    views agree again (undo the edit to one of them). Removing
+    `kafka.headers.marker` does not skip the check, see the next item. If
+    you removed `kafka.headers`, also remove the marker: the destination
+    then writes one header per remaining per-key entry.
+- A `kafka.headers` without a marker (a source that predates it, or a
+  marker a processor removed) is written as the list only if the per-key
+  entries agree with it: each entry equals the last value of its key in the
+  list, and every key of the list has an entry, except that a key or value
+  that is not valid UTF-8 may have none. Otherwise the record
+  fails with `KAFKA_HEADERS_CONFLICT`. To write only the per-key entries,
+  remove `kafka.headers` and the marker.
+
+A malformed `kafka.headers` fails with `KAFKA_HEADERS_INVALID` and a
+malformed marker with `KAFKA_HEADERS_MARKER_INVALID`. A header is written,
+edited or removed by the user, never dropped silently. To send records
+without headers, remove `kafka.headers`, `kafka.headers.marker` and the
+per-key entries with a processor. Before
+[#380](https://github.com/ConduitIO/conduit-connector-kafka/issues/380)
+the destination dropped all headers outside mirror mode: consumers of the
+destination topic now see them.
 
 **Batching**
 
@@ -803,6 +876,12 @@ source. Rules and caveats:
   partition may hold later records before an earlier one, and the connector
   logs a WARN with `kafka_destination_post_enqueue_errors_total`. The remedy
   is to re-seed the affected partition.
+- In mirror mode a record whose `kafka.headers` metadata is missing fails
+  with `KAFKA_HEADERS_MISSING`: set `emitMirrorMetadata` on the source, or
+  set `allowLossyHeaders` to rebuild the headers from the per-key entries
+  (repeated keys collapse and order is not kept). A malformed
+  `kafka.headers` fails with `KAFKA_HEADERS_INVALID`; a processor rewrote
+  it, so do not edit it.
 - A mirror pipeline must keep the default error policy (a DLQ with
   `window-size: 0` or a nack threshold above 0 turns a configuration error
   into silent record loss).
@@ -875,8 +954,7 @@ increase: that partition may now be out of order),
 `kafka_destination_topic_config_refresh_failures_total{topic,class}`,
 `kafka_destination_unchecked_topic_config{topic}`,
 `kafka_destination_lossy_header_fallback_total{topic}`,
-`kafka_destination_produce_timeouts_total{topic}` and
-`kafka_source_legacy_header_omitted_total{topic}`. A standalone connector or
+`kafka_destination_produce_timeouts_total{topic}`. A standalone connector or
 an embedded Conduit does not expose them; the same names are log fields
 there. Every error code, its cause and its fix are in
 `docs/operations/kafka-mirror.md` in the connector repository.
@@ -1061,7 +1139,7 @@ Author: Meroxa, Inc.
 | `sdk.schema.extract.key.enabled` | bool | true | no | Whether to extract and decode the record key with a schema. |  |
 | `sdk.schema.extract.payload.enabled` | bool | true | no | Whether to extract and decode the record payload with a schema. |  |
 
-### postgres (v0.25.2)
+### postgres (v0.26.0)
 
 Conduit connector for PostgreSQL
 
@@ -1832,6 +1910,20 @@ If the source halts with `postgres.source.temporal_not_representable`, set
 `logrepl.withAvroSchema` to `false`. Removing the row does not help a change that is
 already in the WAL, because it is read again after every restart.
 
+**Float Columns and `extra_float_digits`**
+
+`real` (`float4`) and `double precision` (`float8`) values are exact in every record. Postgres
+writes a float as text with 6 (`float4`) or 15 (`float8`) digits when `extra_float_digits` is 0,
+which Supabase's image and some roles, databases and poolers set, and that text is not the stored
+value (`3.4028235e+38` becomes `3.40282e+38`). Change data capture always reads that text, and the
+snapshot does when the URL sets `default_query_exec_mode=simple_protocol`. So the connector starts
+every connection with `extra_float_digits=3`, overriding the server, database, role and a value in
+the URL, and reads the setting back. If the session still reports another value (a pooler that
+drops the startup parameter and swallows `SET`), the connection is refused with
+`postgres.source.float_digits_unpinned` instead of delivering rounded values, and a snapshot with
+text results checks the setting again inside its transaction. Connect to Postgres directly, or
+through a session-mode pooler, or run `ALTER ROLE <role> SET extra_float_digits = 3`.
+
 **json and jsonb Columns**
 
 > **Upgrade note: check consumers on a database that is not UTF8.** If the source
@@ -2520,7 +2612,7 @@ Author: Meroxa, Inc.
 | `table` | string | {{ index .Metadata "opencdc.collection" }} | no | Table is used as the target table into which records are inserted. |  |
 | `url` | string |  | yes | URL is the connection string for the Postgres database. With TLS, SCRAM authentication does not use channel binding by default (`channel_binding=disable`); add `channel_binding=require` to the URL to require SCRAM-SHA-256-PLUS. The destination describes every statement before it runs it (`describe_exec`), so a column type change on a running pipeline takes effect on the next write. Set `default_query_exec_mode` (in the URL or in a service file) to `exec`, `simple_protocol`, `cache_statement` or `cache_describe` to override. The cached modes save a round trip per batch and check a per-table schema fingerprint, but they are safe only on a direct connection or behind a pooler that does not share prepared statements between clients. Behind PgBouncer (at any `max_prepared_statements`) or another statement-sharing pooler, keep `describe_exec`: a cached mode can convert values silently after a column type change. | required |
 
-### s3 (v0.14.0)
+### s3 (v0.15.0)
 
 An S3 source and destination plugin for Conduit, written in Go.
 
@@ -2694,6 +2786,22 @@ The connector goes through two modes.
   snapshot and in CDC. Values of `lookbackPeriod` above 1h log a warning and
   above 24h are rejected.
 
+**Source errors at `Open`**
+
+These stop the source at `Open`, with the code in the error:
+
+- `s3.source.multipart_listing_denied`: `cdc.multipartHold` is `true` (the default) and listing in-progress multipart
+  uploads under the prefix was denied. Without that listing an upload that runs longer than `lookbackPeriod` can be
+  missed. Grant `s3:ListBucketMultipartUploads`, or set `cdc.multipartHold: false` together with
+  `cdc.allowMissedUploads: true`, which accepts losing such uploads.
+- `s3.source.position_invalid`: the saved position cannot be parsed (a corrupt or out-of-range value, a key or entry
+  list over its limit). The source never starts from a default in its place. Reset the pipeline's position, which
+  starts over with a snapshot (objects are delivered again).
+- `s3.source.store_unsupported`: the bucket is an S3 Express One Zone directory bucket (name ending `--x-s3`), or the
+  store rejects `ListObjectVersions` (`NotImplemented`, `MethodNotAllowed` or `InvalidRequest`). Change capture needs a
+  versions listing in key order; use a general purpose bucket on AWS S3 or MinIO, the stores the connector is tested
+  against.
+
 **Record Keys**
 
 The S3 object key uniquely identifies the objects in an Amazon S3 bucket, which
@@ -2734,9 +2842,33 @@ object. The records of a refused write are not acknowledged:
   header (501, or a 400/405 that names it). Set `conditionalWrites: false`;
   keys stay unique by construction.
 
-A store that silently ignores `If-None-Match` writes unconditionally, with
-no warning; the protection then rests on the unique names alone. Tested on
-MinIO; AWS S3 documents support for conditional writes.
+**Open probe.** A store that ignores `If-None-Match` would overwrite silently,
+so at Open the destination writes a probe object
+`<prefix>/.conduit-probe/<uuid>` twice with `If-None-Match: *` and expects
+the second write to be refused with 412. Anything else refuses to open:
+`s3.destination.conditional_writes_ignored` (the second write succeeded;
+the store is named in the error) or `s3.destination.conditional_probe_failed`
+(the probe could not be classified, for example `s3:PutObject` is denied
+under `.conduit-probe/`). The probe is deleted again; if the credentials
+may not delete, Open still succeeds, logs
+`s3.destination.probe_not_deleted` with the key, and the few-byte object
+stays (a lifecycle rule on `.conduit-probe/` removes it; on a versioned
+bucket the probe leaves a noncurrent version and a delete marker; on an
+object-lock bucket the locked probe version stays until its retention ends,
+one per Open). The key shape `<prefix>/.conduit-probe/<uuid-v4>` is
+reserved: the source skips exactly that shape (logged at debug level as
+`s3.source.probe_object_skipped`) and emits every other key, including
+other objects under a directory named `.conduit-probe`. The destination
+never writes that shape, because its object names are
+`<UnixNano>-<writer id>-<counter>.<ext>`, and it refuses with
+`s3.destination.reserved_key` if one ever would. The probe costs
+two PUT requests and one DELETE per Open and is not cached across Opens.
+`conditionalWrites: false` is the opt-out for a store that ignores the
+header; it sends plain PutObjects and turns the probe off, and Open logs
+`s3.destination.conditional_writes_off`. The store then overwrites an
+existing key silently. Keys are unique by construction, so a redelivered
+batch is written as a new object (a duplicate, never a loss); only a key
+collision would overwrite an acknowledged object.
 
 **Formats**
 
@@ -2833,6 +2965,12 @@ twice (at-least-once). A record without the value its partitioner needs
 null field) is never written under an empty partition: it fails with the
 error code `s3.destination.partition_value`.
 
+An invalid partitioner configuration is refused when the configuration is validated, with the error code
+`s3.destination.partitioner_config`; the error names the setting and the fix. Examples: a `partitioner.fields`,
+`partitioner.pathFormat` or `partitioner.duration` set for a partitioner that does not use it, `time` without
+`partitioner.pathFormat` or with a `partitioner.duration` under 1s, an unparsable `pathFormat`, and an unknown
+`partitioner`.
+
 Differences from Kafka Connect's `FieldPartitioner` that a reader of the
 layout can notice:
 
@@ -2896,7 +3034,7 @@ Author: Meroxa, Inc.
 | `aws.serverSideEncryption` | string |  | no | Server-side encryption to request for every object written: AES256 (SSE-S3), aws:kms (SSE-KMS) or aws:kms:dsse (DSSE-KMS). Leave empty to send no encryption header, so the bucket's default encryption applies (on AWS every bucket encrypts with SSE-S3 by default; an S3-compatible store may store the object unencrypted). An explicit value overrides the bucket default: setting AES256 on a bucket whose default is SSE-KMS stores objects with SSE-S3 instead. |  |
 | `aws.sseKmsKeyId` | string |  | no | The KMS key ID, key ARN, alias name or alias ARN to encrypt objects with. Only valid when aws.serverSideEncryption is aws:kms or aws:kms:dsse; when empty with those modes, S3 uses the bucket's default KMS key, or the AWS managed key aws/s3. |  |
 | `compression` | string |  | no | Compression of the objects: none or gzip for json and bytearray (gzip appends .gz to the extension), none, gzip or snappy (the column codec) for parquet. Empty means the format's default: none for json and bytearray, gzip for parquet. |  |
-| `conditionalWrites` | bool | true | no | Send If-None-Match: * with every PutObject, so that the store refuses to replace an existing object (error s3.destination.key_exists) instead of silently overwriting one whose records were already acknowledged. Object keys are unique by construction; this makes any collision fail loudly (a 412 can also be the AWS SDK retrying this writer's own write after a lost response: then the redelivered records are a duplicate, never a loss). Tested on MinIO; AWS S3 documents support. Set to false for a store that answers with s3.destination.conditional_writes_unsupported. A store that silently ignores the header writes unconditionally, without a warning. |  |
+| `conditionalWrites` | bool | true | no | Send If-None-Match: * with every PutObject, so that the store refuses to replace an existing object (error s3.destination.key_exists) instead of silently overwriting one whose records were already acknowledged. Object keys are unique by construction; this makes any collision fail loudly (a 412 can also be the AWS SDK retrying this writer's own write after a lost response: then the redelivered records are a duplicate, never a loss). Tested on MinIO; AWS S3 documents support. At Open the destination probes the store: it writes an object under <prefix>/.conduit-probe/ twice with the header and refuses to start (s3.destination.conditional_writes_ignored) unless the second write is refused with 412, so a store that silently ignores the header is caught. The probe object is deleted again. Set to false for a store that answers with s3.destination.conditional_writes_unsupported or that ignores the header. That sends plain PutObjects and turns the probe off: the store then silently overwrites an existing key. Keys stay unique by construction, so a redelivered batch is a new object (a duplicate, never a loss); only a key collision would overwrite an acknowledged object. Open logs s3.destination.conditional_writes_off. |  |
 | `format` | string |  | yes | The destination format: "json" (one OpenCDC-shaped JSON object per line), "parquet", or "bytearray" (the payload bytes of every record followed by format.bytearray.separator; Kafka Connect's ByteArrayFormat, and with format.bytearray.extension set to .json the bytes Kafka Connect's JsonFormat writes for JSON values). bytearray fails a record without a payload (a delete or a Kafka tombstone) or with an empty one (indistinguishable from a tombstone) with the error s3.destination.null_value; json fails a record that is not valid UTF-8 with s3.destination.invalid_utf8. | required, inclusion(parquet,json,bytearray) |
 | `format.bytearray.extension` | string | .bin | no | File extension of objects written by format bytearray, with or without the leading dot. |  |
 | `format.bytearray.separator` | string | \n | no | Written after every record by format bytearray. The escapes \n, \r, \t and \\ are resolved. The separator is not escaped inside payloads, so a payload that contains it cannot be split back unambiguously (as with Kafka Connect's ByteArrayFormat); pick a separator the data cannot contain, or use json or parquet. |  |
