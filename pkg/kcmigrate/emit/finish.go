@@ -565,7 +565,7 @@ var kafkaMirrorFirstRelease = map[string]string{
 	"v0.20.0": "v0.23.0",
 	// Bumped in go.mod by #3703, also before v0.23.0 is cut.
 	"v0.20.1": "v0.23.0",
-	// Bumped in go.mod by #PRNUM, also before v0.23.0 is cut.
+	// Bumped in go.mod by #3784, also before v0.23.0 is cut.
 	"v0.21.0": "v0.23.0",
 }
 
