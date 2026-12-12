@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/rs/zerolog"
 )
 
@@ -141,9 +142,25 @@ func (l CtxLogger) Error(ctx context.Context) *zerolog.Event {
 // Err starts a new message with context ctx and error level with err as a field
 // if not nil or with info level if err is nil.
 //
+// When err carries a stable error code (a conduiterr.ConduitError in its
+// chain), the code is added as the ErrorCodeField field: the error text alone
+// does not contain it (#3786).
+//
 // You must call Msg on the returned event in order to send the event.
 func (l CtxLogger) Err(ctx context.Context, err error) *zerolog.Event {
-	return l.attachComponent(l.Logger.Err(err).Ctx(ctx))
+	return l.attachComponent(l.Logger.Err(err).Ctx(ctx).Func(ErrorCode(err)))
+}
+
+// ErrorCode returns a hook for zerolog.Event.Func that adds err's stable error
+// code as the ErrorCodeField field, and nothing when err carries none. Use it
+// on an event that logs an error without CtxLogger.Err, for example
+// logger.Warn(ctx).Err(err).Func(log.ErrorCode(err)).
+func ErrorCode(err error) func(*zerolog.Event) {
+	return func(e *zerolog.Event) {
+		if code := conduiterr.ReasonOf(err); code != "" {
+			e.Str(ErrorCodeField, code)
+		}
+	}
 }
 
 // Fatal starts a new message with fatal level and context ctx. The os.Exit(1)

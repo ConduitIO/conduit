@@ -1634,7 +1634,7 @@ func (s *Service) cleanupRun(rp *runnablePipeline, nodesWg *sync.WaitGroup, isGr
 			// The run failed on its own with a fatal error, before any
 			// stop was requested: it is degraded.
 			// we use %+v to get the stack trace too
-			s.writeStatus(ctx, rp, pipeline.StatusDegraded, fmt.Sprintf("%+v", err))
+			s.writeStatus(ctx, rp, pipeline.StatusDegraded, pipeline.StatusError(err))
 		case stopRequested:
 			// Invariant 7 (#2901, ADR 20261007-stop-requested-never-recovers):
 			// a stop was requested for this run and it ended with an error:
@@ -1684,7 +1684,7 @@ func (s *Service) cleanupRun(rp *runnablePipeline, nodesWg *sync.WaitGroup, isGr
 					Str(log.PipelineIDField, rp.pipeline.ID).
 					Msg("pipeline recovery failed")
 
-				s.writeStatus(ctx, rp, pipeline.StatusDegraded, fmt.Sprintf("%+v", recoveryErr))
+				s.writeStatus(ctx, rp, pipeline.StatusDegraded, pipeline.StatusError(recoveryErr))
 
 				// we assign it to err so it's returned and notified by the cleanup function
 				err = recoveryErr
@@ -1752,11 +1752,12 @@ func (s *Service) finishStopped(ctx context.Context, rp *runnablePipeline, syste
 	}
 	s.logger.Warn(ctx).
 		Err(err).
+		Func(log.ErrorCode(err)).
 		Str(log.PipelineIDField, rp.pipeline.ID).
 		Any(log.PipelineStatusField, status).
 		Msg("pipeline stopped with an error after a stop was requested; not recovering")
 	// we use %+v to get the stack trace too
-	s.writeStatus(ctx, rp, status, fmt.Sprintf("%+v", err))
+	s.writeStatus(ctx, rp, status, pipeline.StatusError(err))
 }
 
 // logStopError logs a failed stop of a pipeline during shutdown. If a stop

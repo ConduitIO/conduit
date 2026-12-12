@@ -20,6 +20,7 @@ import (
 	"sync"
 
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
 	"github.com/conduitio/conduit/pkg/foundation/log"
 	"github.com/conduitio/conduit/pkg/pipeline"
 )
@@ -208,12 +209,12 @@ func (s *Service) recordTakeoverOutcome(ctx context.Context, pipelineID string, 
 	if o.abandoned {
 		switch {
 		case cerrors.Is(startErr, pipeline.ErrShuttingDown) || s.isShuttingDown():
-			o.status, o.msg, o.termErr = pipeline.StatusSystemStopped, fmt.Sprintf("%+v", o.runErr), o.runErr
+			o.status, o.msg, o.termErr = pipeline.StatusSystemStopped, pipeline.StatusError(o.runErr), o.runErr
 		case runStopRequested(took):
-			o.status, o.msg, o.termErr = pipeline.StatusUserStopped, fmt.Sprintf("%+v", o.runErr), o.runErr
+			o.status, o.msg, o.termErr = pipeline.StatusUserStopped, pipeline.StatusError(o.runErr), o.runErr
 		default:
 			o.status = pipeline.StatusDegraded
-			o.msg = fmt.Sprintf("could not start the pipeline while it was recovering: %+v", startErr)
+			o.msg = conduiterr.PrefixReason(startErr, fmt.Sprintf("could not start the pipeline while it was recovering: %+v", startErr))
 			o.termErr = startErr
 		}
 		o.notify = false
