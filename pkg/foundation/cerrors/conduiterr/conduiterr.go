@@ -324,11 +324,12 @@ func ReasonOf(err error) string {
 // PrefixReason returns text with err's stable code in front, as
 // "<code>: <text>", so a reader can take the code from the start of the text.
 // It returns text unchanged when err carries no code (see ReasonOf) or when
-// text already contains the code, as the text of a connector error that wrote
-// its own code into the message does.
+// text already starts with "<code>: ". A code that appears later in the text
+// (a wrapped connector message that quotes it, say) does not count: the
+// reader looks at the start only.
 func PrefixReason(err error, text string) string {
 	reason := ReasonOf(err)
-	if reason == "" || strings.Contains(text, reason) {
+	if reason == "" || strings.HasPrefix(text, reason+": ") {
 		return text
 	}
 	return reason + ": " + text

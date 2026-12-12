@@ -26,7 +26,8 @@ import (
 
 // TestReasonOf_PrefixReason pins how an error's code is written out beside its
 // text (#3786): the code of a coded error anywhere in the chain is put in
-// front, once; text that already names it is left alone; an uncoded error and
+// front, once; text that already starts with "<code>: " is left alone, a code
+// only mid-text is not enough; an uncoded error and
 // the internal.unknown fallback add nothing.
 func TestReasonOf_PrefixReason(t *testing.T) {
 	inner := conduiterr.New(conduiterr.CodeInvalidArgument, "the template passed a missing time")
@@ -43,8 +44,16 @@ func TestReasonOf_PrefixReason(t *testing.T) {
 			"common.invalid_argument", "common.invalid_argument: " + wrapped.Error(),
 		},
 		{
-			"text already names the code", wrapped, "common.invalid_argument: already there",
+			"text already starts with the code", wrapped, "common.invalid_argument: already there",
 			"common.invalid_argument", "common.invalid_argument: already there",
+		},
+		{
+			"code only mid-text still gets the prefix", wrapped, "node x stopped: common.invalid_argument: inner",
+			"common.invalid_argument", "common.invalid_argument: node x stopped: common.invalid_argument: inner",
+		},
+		{
+			"code at the start without the separator", wrapped, "common.invalid_argumentation",
+			"common.invalid_argument", "common.invalid_argument: common.invalid_argumentation",
 		},
 		{"uncoded", cerrors.New("lost connection"), "lost connection", "", "lost connection"},
 		{"internal.unknown says nothing", conduiterr.WithUnknownReason(cerrors.New("x"), codes.NotFound), "x", "", "x"},
