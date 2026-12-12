@@ -6,7 +6,7 @@ pipelines:
     connectors:
       - id: source
         type: source
-        plugin: builtin:kafka@v0.20.1
+        plugin: builtin:kafka@v0.21.0
         settings:
           emitMirrorMetadata: "true"
           readFromBeginning: "true"
@@ -14,7 +14,7 @@ pipelines:
           topics: basicuserdata
       - id: destination
         type: destination
-        plugin: builtin:kafka@v0.20.1
+        plugin: builtin:kafka@v0.21.0
         settings:
           mirror: "true"
           servers: target-kafka-bootstrap.internal.example:9092
