@@ -146,6 +146,10 @@ func renderLLMSTxt(d generatedData) string {
 	b.WriteString("- CLI `--json`: a failing command prints one JSON object on stdout whose `error` carries " +
 		"`code`, `message`, `suggestion` and `configPath`; the exit code is 2 (validation), 3 (environment) " +
 		"or 1 (runtime).\n")
+	b.WriteString("- A source error carrying `postgres.schema_drift.halt` is fatal: the pipeline goes `degraded` and the error " +
+		"recovery does not restart it, because the Postgres connector counts a restart as approval of the schema change. " +
+		"Start the pipeline to approve; revert the DDL first to reject. See " +
+		"[the ADR](https://github.com/ConduitIO/conduit/blob/main/docs/architecture-decision-records/20261212-connector-declared-fatal-codes.md).\n")
 	b.WriteString("- `provisioning.position_reset_refused`: a plan, or a source removed from or renamed in " +
 		"`pipelines.path`, would delete a stored source position. `pipelines apply` and `deploy` need " +
 		"`--allow-position-reset` for the reviewed plan; a restart refuses and leaves the pipeline stopped unless " +
