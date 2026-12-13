@@ -7,3 +7,6 @@
 #
 # v0.22.3: conduit generate fails closed on sensitive-data requests (#3685, backport #3704).
 conduit | 99ad002e | conduit generate refuses requests to remove or mask sensitive data
+# v0.22.4: a Postgres schema-drift halt degrades the pipeline instead of being auto-recovered
+# (#3789; original #3790 = c8fec057 on main, backport #3792 = ed47e74d on this branch).
+conduit | ed47e74d | Conduit degrades the pipeline on a Postgres schema-drift halt
