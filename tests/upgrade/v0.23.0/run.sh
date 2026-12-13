@@ -129,7 +129,8 @@ if [ "$ROLLBACK_EXPECT" = degraded ]; then
   HALT=0; [[ "$E3" == *'postgres.schema_drift.halt: '* ]] && HALT=1
   check "phase 3: p3 status error carries postgres.schema_drift.halt" "[ $HALT = 1 ]"
   check "phase 3: no row delivered before the operator start" "[ $(field "$C3" p3_unique_ids) = 500 ]"
-  cli start p3-pg-kafka
+  # A pipeline that is not degraded refuses the start; the checks above already failed then.
+  cli start p3-pg-kafka || log "   start refused: p3 was not stopped"
   log "   operator started p3"
 else
   check "phase 3: p3 recovered by itself (v0.22.3 behaviour)" "[[ '$S3' == *STATUS_RECOVERING* && '$(status p3-pg-kafka)' == STATUS_RUNNING ]]"
