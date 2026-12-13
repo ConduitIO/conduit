@@ -30,6 +30,7 @@ package conduiterr
 
 import (
 	"sort"
+	"strings"
 
 	"github.com/conduitio/conduit/pkg/foundation/cerrors"
 	"google.golang.org/grpc/codes"
@@ -301,4 +302,35 @@ func Get(err error) (*ConduitError, bool) {
 		return ce, true
 	}
 	return nil, false
+}
+
+// ReasonOf returns the stable code of err: the reason of the first
+// *ConduitError in its chain (the code Get returns). It returns "" when the
+// chain carries no ConduitError, or only the internal.unknown fallback, which
+// names no cause.
+//
+// ConduitError.Error returns the Message alone, so any text built from an
+// error chain (a pipeline status error, a log line's error field) loses the
+// code. Every place that turns an error into text for an operator or an agent
+// takes the code from here and writes it out beside the text (#3786).
+func ReasonOf(err error) string {
+	ce, ok := Get(err)
+	if !ok || ce.Code.IsZero() || ce.Code.Reason() == CodeUnknown.Reason() {
+		return ""
+	}
+	return ce.Code.Reason()
+}
+
+// PrefixReason returns text with err's stable code in front, as
+// "<code>: <text>", so a reader can take the code from the start of the text.
+// It returns text unchanged when err carries no code (see ReasonOf) or when
+// text already starts with "<code>: ". A code that appears later in the text
+// (a wrapped connector message that quotes it, say) does not count: the
+// reader looks at the start only.
+func PrefixReason(err error, text string) string {
+	reason := ReasonOf(err)
+	if reason == "" || strings.HasPrefix(text, reason+": ") {
+		return text
+	}
+	return reason + ": " + text
 }

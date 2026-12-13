@@ -28,6 +28,10 @@ const (
 	RequestIDField        = "request_id"
 	ServerAddressField    = "address"
 
+	// ErrorCodeField is the stable error code of a logged error (see
+	// conduiterr.ReasonOf), written beside the error text by CtxLogger.Err.
+	ErrorCodeField = "code"
+
 	GRPCMethodField     = "grpc_method"
 	GRPCStatusCodeField = "grpc_status_code"
 	HTTPEndpointField   = "http_endpoint"

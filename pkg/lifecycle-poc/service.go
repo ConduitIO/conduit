@@ -2300,7 +2300,7 @@ func (s *Service) runPipeline(rp *runnablePipeline) error {
 				// Invariant 3/7: a fatal error the run hit on its own, before any
 				// stop was requested, is never auto-recovered — it degrades.
 				// we use %+v to get the stack trace too.
-				s.writeStatus(ctx, rp, pipeline.StatusDegraded, fmt.Sprintf("%+v", err))
+				s.writeStatus(ctx, rp, pipeline.StatusDegraded, pipeline.StatusError(err))
 			case s.isGracefulShutdown.Load():
 				// The run ended with an error while Conduit is shutting down: do
 				// not start a recovery loop that would race the shutdown
@@ -2373,7 +2373,7 @@ func (s *Service) runPipeline(rp *runnablePipeline) error {
 						Str(log.PipelineIDField, rp.pipeline.ID).
 						Msg("pipeline recovery failed")
 
-					s.writeStatus(ctx, rp, pipeline.StatusDegraded, fmt.Sprintf("%+v", recoveryErr))
+					s.writeStatus(ctx, rp, pipeline.StatusDegraded, pipeline.StatusError(recoveryErr))
 					// assign so it's the terminal error recorded and notified below.
 					err = recoveryErr
 				}
@@ -2723,11 +2723,12 @@ func (s *Service) deleteRunningPipelineIfCurrent(id string, rp *runnablePipeline
 func (s *Service) finishStopped(ctx context.Context, rp *runnablePipeline, status pipeline.Status, err error) {
 	s.logger.Warn(ctx).
 		Err(err).
+		Func(log.ErrorCode(err)).
 		Str(log.PipelineIDField, rp.pipeline.ID).
 		Any(log.PipelineStatusField, status).
 		Msg("pipeline stopped with an error after a stop was requested; not recovering")
 	// we use %+v to get the stack trace too
-	s.writeStatus(ctx, rp, status, fmt.Sprintf("%+v", err))
+	s.writeStatus(ctx, rp, status, pipeline.StatusError(err))
 }
 
 // recoverPipeline attempts to recover a pipeline that stopped with a transient

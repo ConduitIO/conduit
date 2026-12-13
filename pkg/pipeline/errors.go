@@ -162,3 +162,13 @@ func RecoveryMessage(err error) string {
 	}
 	return fmt.Sprintf("recovering after a failed run (cause: %s): %v", RecoveryCause(err), err)
 }
+
+// StatusError renders err as a pipeline's status error (Instance.Error, the
+// API's state.error): its full text, with the stable code of the error in
+// front as "<code>: " when it carries one (conduiterr.PrefixReason).
+// ConduitError.Error returns the message only, so without the prefix a
+// pipeline degraded by an in-process coded error, such as an engine-fatal
+// processor code, would show no code at all (#3786).
+func StatusError(err error) string {
+	return conduiterr.PrefixReason(err, fmt.Sprintf("%+v", err))
+}
