@@ -5,6 +5,9 @@
 #   CONDUIT_OLD=/path/to/conduit-v0.22.3 CONDUIT_NEW=/path/to/conduit-rc ./run.sh
 #
 # CONDUIT_ROLLBACK (default: CONDUIT_OLD) is the binary phase 3 rolls back to.
+# ROLLBACK_EXPECT says what its drift halt of p3 must do: "degraded" (default:
+# v0.22.4 and later) or "recovers" (v0.22.3 and earlier). Either way the check
+# fails closed: any other behaviour is a FAIL.
 #
 # Writes $WORK/results.txt and the server logs; exits 1 if any check failed.
 set -euo pipefail
@@ -13,6 +16,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 OLD=${CONDUIT_OLD:?set CONDUIT_OLD to the v0.22.3 binary}
 NEW=${CONDUIT_NEW:?set CONDUIT_NEW to the binary under test}
 ROLLBACK=${CONDUIT_ROLLBACK:-$OLD}
+ROLLBACK_EXPECT=${ROLLBACK_EXPECT:-degraded}
 WORK=${WORK:-$(mktemp -d)}
 PROJECT=upg023
 DC=(docker compose -p "$PROJECT" -f "$HERE/compose.yml")
@@ -62,10 +66,10 @@ wait_for() { # wait_for <p3 unique ids> <p4 unique payloads>
   log "   counts: $c"
   LAST=$c
 }
-watch_status() { # watch_status <pipeline> <seconds>: the distinct statuses seen, in order
-  local seen="" s
+watch_status() { # watch_status <pipeline> <seconds>: every status transition seen, in order
+  local seen="" last="" s
   for _ in $(seq 1 $(( $2 * 2 ))); do
-    s=$(status "$1"); case " $seen " in *" $s "*) ;; *) seen="$seen $s" ;; esac; sleep 0.5
+    s=$(status "$1"); [ "$s" != "$last" ] && seen="$seen $s" && last=$s; sleep 0.5
   done
   echo "${seen# }"
 }
@@ -110,16 +114,25 @@ check "phase 2: p5-date degraded with field.set.time_missing at the start of its
 stop_server  # SIGTERM with p2-p4 running
 rows 501 600; produce 1001 1100
 
-# Phase 3: rollback. On v0.22.3 the drift halt of p3 is restarted by the error
-# recovery; from v0.22.4 on it stays degraded and an operator start approves it.
+# Phase 3: rollback. v0.21.1 (bundled by v0.22.x) halts p3 at its first change
+# with postgres.schema_drift.halt. From v0.22.4 on the pipeline must stay
+# degraded with nothing delivered until an operator starts it; v0.22.3 and
+# earlier restart it by themselves (ROLLBACK_EXPECT=recovers).
 start "$ROLLBACK" phase3-rollback
 S3=$(watch_status p3-pg-kafka 30)
-log "   p3 statuses after rollback: $S3"
-if [ "$(status p3-pg-kafka)" = STATUS_DEGRADED ]; then
-  check "phase 3: p3 drift halt stays degraded, not recovered" "[[ '$S3' != *STATUS_RECOVERING* ]]"
-  log "   p3 error: $(state_error p3-pg-kafka | grep -o 'postgres.schema_drift.halt[^;(]*' | head -1)"
+log "   p3 status transitions after rollback: $S3"
+E3=$(state_error p3-pg-kafka)
+C3=$(counts)
+log "   p3 rows on the topic before any operator action: $(field "$C3" p3_unique_ids)"
+if [ "$ROLLBACK_EXPECT" = degraded ]; then
+  check "phase 3: p3 went running -> degraded and nothing else" "[ '$S3' = 'STATUS_RUNNING STATUS_DEGRADED' ] || [ '$S3' = 'STATUS_DEGRADED' ]"
+  HALT=0; [[ "$E3" == *'postgres.schema_drift.halt: '* ]] && HALT=1
+  check "phase 3: p3 status error carries postgres.schema_drift.halt" "[ $HALT = 1 ]"
+  check "phase 3: no row delivered before the operator start" "[ $(field "$C3" p3_unique_ids) = 500 ]"
   cli start p3-pg-kafka
   log "   operator started p3"
+else
+  check "phase 3: p3 recovered by itself (v0.22.3 behaviour)" "[[ '$S3' == *STATUS_RECOVERING* && '$(status p3-pg-kafka)' == STATUS_RUNNING ]]"
 fi
 wait_for 600 1100
 check "phase 3: p3 600 rows, no duplicates" "[ $(field "$LAST" p3_unique_ids) = 600 ] && [ '$(field "$LAST" p3_duplicate_ids)' = '[]' ]"

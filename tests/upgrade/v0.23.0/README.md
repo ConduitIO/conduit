@@ -47,9 +47,16 @@ make build && mv conduit conduit-rc
 CONDUIT_OLD=$PWD/conduit-v0.22.3 CONDUIT_NEW=$PWD/conduit-rc WORK=/tmp/upg023 tests/upgrade/v0.23.0/run.sh
 ```
 
-Set `CONDUIT_ROLLBACK` to roll back to a different binary than `CONDUIT_OLD` in phase 3, for example a v0.22.4
-build. There a drift halt stays `degraded`; `run.sh` checks that it saw no `recovering`, then starts the pipeline as
-an operator would and goes on.
+Phase 3 rolls back to `CONDUIT_ROLLBACK` (default: `CONDUIT_OLD`). By default it expects the v0.22.4 behaviour
+(`ROLLBACK_EXPECT=degraded`): `p3` goes `running` -> `degraded` and nothing else for 30 s, its status error carries
+`postgres.schema_drift.halt`, and no row reaches the topic until `run.sh` starts the pipeline as an operator would.
+Rolling back to v0.22.3 fails those checks, because v0.22.3 restarts the halted pipeline by itself; set
+`ROLLBACK_EXPECT=recovers` to check that behaviour instead.
+
+```sh
+CONDUIT_OLD=$PWD/conduit-v0.22.3 CONDUIT_ROLLBACK=$PWD/conduit-v0.22.4 CONDUIT_NEW=$PWD/conduit-rc \
+  WORK=/tmp/upg023 tests/upgrade/v0.23.0/run.sh
+```
 
 `run.sh` prints `PASS`/`FAIL` lines and the counts, writes them to `$WORK/results.txt` with one server log per phase,
 exits 1 if a check failed, and removes the compose project (`docker compose -p upg023 down -v`) on exit.
