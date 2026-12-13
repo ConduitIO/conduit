@@ -204,8 +204,10 @@ func (w *Watcher) applyPipeline(ctx context.Context, path string, desired config
 	// without --dev, after the file was removed, would resume it silently
 	// instead of removing it as for any file-provisioned pipeline.
 	// Invariant 3 / fail closed: this mark keeps a file pipeline from being read as deployed.
+	applyCtx := ctx
 	// guard: dev-file-origin tests=TestApply_MarksFileOrigin
-	diff, err := w.provisioner.ApplyPlanLive(provisioning.WithFileOrigin(ctx), desired, plan.Hash, true)
+	applyCtx = provisioning.WithFileOrigin(applyCtx)
+	diff, err := w.provisioner.ApplyPlanLive(applyCtx, desired, plan.Hash, true)
 	dur := time.Since(start)
 	if err != nil {
 		w.reportRawError(ctx, path, desired.ID, cerrors.Errorf("could not apply pipeline %q: %w", desired.ID, err))
