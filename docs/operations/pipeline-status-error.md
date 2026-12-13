@@ -12,9 +12,10 @@ colon, then the full error text (#3786):
 field.set.time_missing: node p5-date:when stopped with error: error executing processor: failed to write message to DLQ: fatal error: the "value" template passed a missing or zero time to date
 ```
 
-To get the code, take the text before the first `: ` when it is a registered code (the list is in `llms-full.txt`,
-section "Error codes"). An error with no code, and a connector error, have no prefix. A connector reports its own code
-inside its text (for example `postgres.schema_drift.halt: ...`), and Conduit does not move it to the front.
+To get the code, take the text before the first colon followed by a space when it is a registered code (the list is in
+`llms-full.txt`, section "Error codes"). An error with no code, and a connector error, have no prefix. A connector
+reports its own code inside its text (for example `postgres.schema_drift.halt: ...`), and Conduit does not move it to
+the front.
 
 The `node stopped`, `pipeline stopped` and stopped-with-an-error log lines carry the same code in a `code` field.
 
