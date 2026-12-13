@@ -690,7 +690,9 @@ func (s *Source) Read(ctx context.Context) ([]opencdc.Record, error) {
 	}
 	resp, err := res.resp, res.err
 	if err != nil {
-		return nil, err
+		// A connector-declared fatal code degrades the pipeline instead of
+		// letting the error recovery restart it (#3789).
+		return nil, classifySourceError(err)
 	}
 
 	now := strconv.FormatInt(time.Now().UnixNano(), 10)

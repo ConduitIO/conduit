@@ -21,6 +21,7 @@ connector-delete-force-does-not-skip-running-check
 connector-delete-hook-before-record-removal
 connector-destination-delete-hook-marks-instance
 connector-destination-integer-refusal-coded
+connector-fatal-code-classified
 connector-forget-no-store-write-in-txn
 connector-instance-prepareset-lock
 connector-instance-snapshot-lock
