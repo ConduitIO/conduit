@@ -1,0 +1,27 @@
+version: "2.2"
+pipelines:
+  - id: p1-gen-log
+    status: running
+    description: provisioned from file; generator -> field.set -> log
+    connectors:
+      - id: src
+        type: source
+        plugin: builtin:generator
+        settings:
+          format.type: structured
+          format.options.id: int
+          format.options.name: string
+          recordCount: "3000"
+          rate: "100"
+          operations: create
+      - id: dst
+        type: destination
+        plugin: builtin:log
+        settings:
+          level: info
+    processors:
+      - id: tag
+        plugin: field.set
+        settings:
+          field: .Payload.After.tag
+          value: p1
