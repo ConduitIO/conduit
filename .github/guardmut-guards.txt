@@ -12,6 +12,7 @@ connector-persister-missing-result-fails-closed
 connector-restore-no-overwrite
 connector-restore-no-store-write-in-txn
 connector-source-delete-hook-marks-instance
+dev-file-origin
 funnel-ack-rejects-empty-position
 funnel-drain-ctx-aware-shared-lock
 funnel-drain-failure-fails-closed
