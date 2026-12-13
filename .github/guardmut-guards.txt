@@ -8,6 +8,7 @@ connector-connector-checkstartable
 connector-delete-hook-before-record-removal
 connector-delete-force-does-not-skip-running-check
 connector-destination-delete-hook-marks-instance
+connector-fatal-code-classified
 connector-persister-missing-result-fails-closed
 connector-restore-no-overwrite
 connector-restore-no-store-write-in-txn
