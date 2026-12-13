@@ -47,6 +47,10 @@ make build && mv conduit conduit-rc
 CONDUIT_OLD=$PWD/conduit-v0.22.3 CONDUIT_NEW=$PWD/conduit-rc WORK=/tmp/upg023 tests/upgrade/v0.23.0/run.sh
 ```
 
+Set `CONDUIT_ROLLBACK` to roll back to a different binary than `CONDUIT_OLD` in phase 3, for example a v0.22.4
+build. There a drift halt stays `degraded`; `run.sh` checks that it saw no `recovering`, then starts the pipeline as
+an operator would and goes on.
+
 `run.sh` prints `PASS`/`FAIL` lines and the counts, writes them to `$WORK/results.txt` with one server log per phase,
 exits 1 if a check failed, and removes the compose project (`docker compose -p upg023 down -v`) on exit.
 

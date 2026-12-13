@@ -4,12 +4,15 @@
 #
 #   CONDUIT_OLD=/path/to/conduit-v0.22.3 CONDUIT_NEW=/path/to/conduit-rc ./run.sh
 #
+# CONDUIT_ROLLBACK (default: CONDUIT_OLD) is the binary phase 3 rolls back to.
+#
 # Writes $WORK/results.txt and the server logs; exits 1 if any check failed.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 OLD=${CONDUIT_OLD:?set CONDUIT_OLD to the v0.22.3 binary}
 NEW=${CONDUIT_NEW:?set CONDUIT_NEW to the binary under test}
+ROLLBACK=${CONDUIT_ROLLBACK:-$OLD}
 WORK=${WORK:-$(mktemp -d)}
 PROJECT=upg023
 DC=(docker compose -p "$PROJECT" -f "$HERE/compose.yml")
@@ -107,16 +110,23 @@ check "phase 2: p5-date degraded with field.set.time_missing at the start of its
 stop_server  # SIGTERM with p2-p4 running
 rows 501 600; produce 1001 1100
 
-# Phase 3: rollback to v0.22.3.
-start "$OLD" phase3-rollback-v0.22.3
+# Phase 3: rollback. On v0.22.3 the drift halt of p3 is restarted by the error
+# recovery; from v0.22.4 on it stays degraded and an operator start approves it.
+start "$ROLLBACK" phase3-rollback
 S3=$(watch_status p3-pg-kafka 30)
 log "   p3 statuses after rollback: $S3"
+if [ "$(status p3-pg-kafka)" = STATUS_DEGRADED ]; then
+  check "phase 3: p3 drift halt stays degraded, not recovered" "[[ '$S3' != *STATUS_RECOVERING* ]]"
+  log "   p3 error: $(state_error p3-pg-kafka | grep -o 'postgres.schema_drift.halt[^;(]*' | head -1)"
+  cli start p3-pg-kafka
+  log "   operator started p3"
+fi
 wait_for 600 1100
 check "phase 3: p3 600 rows, no duplicates" "[ $(field "$LAST" p3_unique_ids) = 600 ] && [ '$(field "$LAST" p3_duplicate_ids)' = '[]' ]"
 check "phase 3: p4 1100 messages, no duplicates" "[ $(field "$LAST" p4_unique_payloads) = 1100 ] && [ $(field "$LAST" p4_duplicates) = 0 ]"
 log "   p3 drift markers on the topic: $(field "$LAST" p3_markers)"
 log "   first marker: $(field "$LAST" p3_first_marker)"
-grep -c 'postgres.schema_drift.halt' "$WORK/phase3-rollback-v0.22.3.log" | sed 's/^/   schema_drift.halt log lines: /' | tee -a "$RESULTS"
+grep -c 'postgres.schema_drift.halt' "$WORK/phase3-rollback.log" | sed 's/^/   schema_drift.halt log lines: /' | tee -a "$RESULTS"
 stop_server
 rows 601 650; produce 1101 1150
 
