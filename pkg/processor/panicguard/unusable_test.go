@@ -25,8 +25,11 @@ import (
 	"google.golang.org/grpc/codes"
 )
 
+// otherCode is registered once per process: conduiterr.Register panics on a
+// duplicate, so registering inside the test fails under -count>1.
+var otherCode = conduiterr.Register("panicguard_test.other", codes.Internal)
+
 func TestUnusable(t *testing.T) {
-	other := conduiterr.Register("panicguard_test.other", codes.Internal)
 	tests := []struct {
 		name string
 		err  error
@@ -34,7 +37,7 @@ func TestUnusable(t *testing.T) {
 	}{
 		{"nil", nil, false},
 		{"plain error", cerrors.New("boom"), false},
-		{"other code", conduiterr.New(other, "x"), false},
+		{"other code", conduiterr.New(otherCode, "x"), false},
 		{"panic", conduiterr.New(CodeProcessorPanic, "x"), true},
 		{"timeout", conduiterr.New(CodeProcessorTimeout, "x"), true},
 		{"wrapped timeout", cerrors.Errorf("wrapped: %w", conduiterr.New(CodeProcessorTimeout, "x")), true},

@@ -45,13 +45,16 @@ func structuredError(t *testing.T, res *sdkmcp.CallToolResult) *ErrorDetail {
 	return env.Error
 }
 
+// testStructuredErrorCode is registered once per process: conduiterr.Register
+// panics on a duplicate, so registering inside the test fails under -count>1.
+var testStructuredErrorCode = conduiterr.Register("mcp_test.structured_error", codes.InvalidArgument)
+
 // TestToolErr_StructuredContentCarriesCodeSuggestionAndFix pins the MCP error
 // contract: every error result carries the envelope's ErrorDetail (code,
 // suggestion, config path, fix) on StructuredContent itself. go-sdk v1.9.0
 // (modelcontextprotocol/go-sdk#1397) stopped filling it on IsError results.
 func TestToolErr_StructuredContentCarriesCodeSuggestionAndFix(t *testing.T) {
-	code := conduiterr.Register("mcp_test.structured_error", codes.InvalidArgument)
-	ce := conduiterr.New(code, "bad value")
+	ce := conduiterr.New(testStructuredErrorCode, "bad value")
 	ce.Suggestion = "set it to 1"
 	ce.ConfigPath = "/a/b"
 	ce.Fix = &conduiterr.Fix{ConfigPath: "/a/b", Op: "set", Value: "1"}
@@ -60,7 +63,7 @@ func TestToolErr_StructuredContentCarriesCodeSuggestionAndFix(t *testing.T) {
 		t.Helper()
 		is := is.New(t)
 		d := structuredError(t, res)
-		is.Equal(d.Code, code.Reason())
+		is.Equal(d.Code, testStructuredErrorCode.Reason())
 		is.Equal(d.Suggestion, "set it to 1")
 		is.Equal(d.ConfigPath, "/a/b")
 		is.True(d.Fix != nil)

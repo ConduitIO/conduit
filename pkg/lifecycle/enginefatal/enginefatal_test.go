@@ -74,7 +74,7 @@ func TestFatalCodes_EveryCodeHasAnArgument(t *testing.T) {
 		})
 	}
 	is := is.New(t)
-	_, ok := Argument(conduiterr.Register("test.enginefatal.unlisted", codes.Internal))
+	_, ok := Argument(unlistedCode)
 	is.True(!ok)
 }
 
@@ -106,12 +106,18 @@ func TestClassify_ListedCodeIsFatal(t *testing.T) {
 	}
 }
 
+// unlistedCode is registered once per process for the same reason.
+var unlistedCode = conduiterr.Register("test.enginefatal.unlisted", codes.Internal)
+
+// syntheticUnavailable is registered once per process: conduiterr.Register
+// panics on a duplicate, so registering inside the test fails under -count>1.
+var syntheticUnavailable = conduiterr.Register("test.enginefatal.synthetic_unavailable", codes.Unavailable)
+
 // A transient code must stay non-fatal (#2997 review): a schema registry blip
 // keeps recovering, and so does any other Unavailable code.
 func TestClassify_OtherCodesStayNonFatal(t *testing.T) {
-	synthetic := conduiterr.Register("test.enginefatal.synthetic_unavailable", codes.Unavailable)
 	for name, err := range map[string]error{
-		"synthetic_unavailable": conduiterr.New(synthetic, "unavailable"),
+		"synthetic_unavailable": conduiterr.New(syntheticUnavailable, "unavailable"),
 		"plain":                 cerrors.New("record too large"),
 		"nil":                   nil,
 	} {
