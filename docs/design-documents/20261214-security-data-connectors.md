@@ -552,7 +552,7 @@ the sections above are not rewritten, so read this section with them.
 
 **OCSF (ocsf-validate#8).**
 
-- The fully typed OCSF object graph exceeds conduit-commons' Avro complexity limit. The generated record schemas are
+- The fully typed OCSF object graph exceeds `conduit-commons`' Avro complexity limit. The generated record schemas are
   typed to object depth 4; deeper objects, `json_t` values and generic objects are JSON-encoded strings, so nothing is
   lost, but a Security Lake query on a path deeper than four objects reads a JSON string.
 - Records carry `unmapped` and the deeper values as JSON objects; the schema declares strings. **The Security Lake
