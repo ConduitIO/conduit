@@ -149,7 +149,10 @@ with a Security Lake writer). None of them states an end-to-end ack contract tha
     treated like a Conduit crash until it is. A `sender.profile` is
     still required, for the queue and retry window: messages still queued at the sender survive its restart only with
     a pure disk queue (SIGKILL) or a disk-assisted one (SIGTERM), and an outage longer than the retry window loses data
-    at the sender (`syslog.sender_cannot_replay`). Decision D11 covers the remedy.
+    at the sender (`syslog.sender_cannot_replay`). Decision D11 (in _Decisions_) chose this named opt-in over refusing
+    rsyslog senders or building a Conduit-side spool (a write-ahead to local disk with fsync before the RELP response,
+    which narrows the window to the fsync time but does not close it); the spool stays a possible later design shared
+    with webhooks.
   - TCP and TLS: syslog over TCP has no application ack. A Conduit crash loses what Conduit had read but not acked.
     **Refused unless `transport.allowUnacknowledged: true`** (`syslog.transport_unacknowledged`, naming RELP as the
     narrower alternative: it loses only on a sender restart).
@@ -231,6 +234,11 @@ the queue checks. So reconciliation is **on by default**, and it works from a **
   key's date is its write date. A producer that partitions by event time writes late objects into old date prefixes,
   which reconciliation never lists again. So:
   - The template's time zone is a setting (`reconcile.templateTimeZone`, default UTC).
+  - The producer is declared: `reconcile.producer` is one of `cloudtrail`, `vpc-flow-logs`, `logpush` (producers
+    with a write-time layout, each verified against real objects in its PR, per D10) or `other`. Only a declared
+    write-time producer may use `reconcile.prefixTemplate`. With `other`, reconciliation lists the configured prefix
+    in full, and Open refuses a prefix it cannot list in full with `s3.reconcile.unbounded_listing`. A producer value
+    whose layout has not been verified yet is refused (`s3.reconcile.producer_unverified`).
   - Every notified key is checked in both directions: if its template date differs from the notification's
     `eventTime` date by more than `reconcile.templateTolerance` (default one day), earlier or later, the source stops
     with `s3.reconcile.template_mismatch`. CloudTrail writes by delivery time, so its layout passes.
@@ -241,7 +249,8 @@ the queue checks. So reconciliation is **on by default**, and it works from a **
   - The check runs on every notified key, so it samples the producer's behaviour; it cannot see an object whose
     notification was lost, which is the object reconciliation exists for. A miss therefore needs two faults at once:
     a producer that writes one object outside the tolerance while its notified objects conform, and that object's
-    notification lost. Closing it means listing the whole bucket. This residual is put to DeVaris as D10.
+    notification lost. Closing it means listing the whole bucket. DeVaris accepted this residual as D10, for
+    declared write-time producers only (see `reconcile.producer` above and _Decisions_).
   - Tests, one per direction: a key written today into yesterday's prefix with its notification dropped, and a key
     written today into tomorrow's prefix with its notification dropped; each is delivered by reconciliation, and each
     fails when the listed range is cut back to the key-date window.
@@ -517,6 +526,7 @@ open an issue on the source's repository when a vendor's API drifts.
 | Pipeline stopped longer than queue retention | Expired messages' objects delivered by reconciliation from the watermark; with reconciliation off, stop | `s3.notification.retention_exceeded` |
 | Multipart upload initiated before the watermark, completed after | Watermark held at its initiation time; stop past `cdc.maxPendingUploadAge` | `// guard: reconcile-pending-uploads` |
 | Producer writes late objects into old date prefixes | Stop | `s3.reconcile.template_mismatch` |
+| Template used for an undeclared or unverified producer | Refused at Open | `s3.reconcile.producer_unverified`, `s3.reconcile.unbounded_listing` |
 | Crash mid-reconciliation pass | Pass repeats from the committed watermark | chaos test |
 | Queue backlog nears retention | Alert; reconciliation covers any expiry | `s3.notification.retention_at_risk` |
 | Visibility passes the 12 h ceiling | Redelivered to this source; receipt handle replaced; no second read | in-flight receive counter |
@@ -665,9 +675,10 @@ decision that has one, and the order in _Delivery model_:
 
 Every named opt-in in this document (D2, D3, the `allow*` settings) trades a stated loss for availability, which
 CLAUDE.md allows only with a design doc and DeVaris's approval; his sign-off on this document is that approval for
-each one listed here. D9 is held apart only because its own text asked for an explicit statement on this PR, and the
-message above did not address it. DeVaris confirms this whole section on the PR before it merges, since the
-instruction was given in a working session, not on the PR.
+each one listed here. D9, D10 and D11 were answered separately on the PR, below, because each named a gap that
+needed a specific answer. The instruction above was given in a working session; DeVaris confirmed this section on
+the PR in a comment Claude posted from the devarismeroxa account at his instruction, with his text supplied
+verbatim.
 
 Answered on the PR by DeVaris, 2026-12-14
 (<https://github.com/ConduitIO/conduit/pull/3799#issuecomment-7713235884>), confirming this section as written:
@@ -675,11 +686,14 @@ Answered on the PR by DeVaris, 2026-12-14
 - **D9:** declined for now. Only vendors with an ordered cursor are supported; `poll.allowBoundedDelay` is not
   implemented. Revisit per vendor with measured delay data.
 - **D10:** accepted, provided each producer's write-time layout (CloudTrail, VPC flow logs, Logpush) is verified
-  against real objects in its PR. Any other producer must use a prefix small enough to list in full, or Open refuses
-  it with `s3.reconcile.unbounded_listing`.
-- **D11:** (a) accepted. RELP is admitted only with `transport.allowSenderWindowLoss: true`, whose documentation
-  states the loss (up to `windowSize` messages per sender restart). Option (c), a Conduit-side spool, stays a possible
-  later design shared with webhooks.
+  against real objects in its PR. Producers are declared with `reconcile.producer` (section 1b). Any other producer
+  must use a prefix small enough to list in full, or Open refuses it with `s3.reconcile.unbounded_listing`. The
+  options were: accept the two-fault residual for declared write-time producers (chosen), or require full listing
+  for every producer.
+- **D11:** (a) accepted. The options were (a) admit RELP only with a named opt-in that states the loss, (b) admit no
+  rsyslog sender, (c) a Conduit-side spool. RELP is admitted only with `transport.allowSenderWindowLoss: true`, whose
+  documentation states the loss (up to `windowSize` messages per sender restart). Option (c) stays a possible later
+  design shared with webhooks.
 
 Still open:
 
