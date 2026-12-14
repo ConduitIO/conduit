@@ -43,8 +43,9 @@ Seven decisions:
 6. **Every loss path this design can see fails closed or is a named opt-in.** That covers unacknowledged syslog
    transports, SaaS events published later than the vendor's bound, SaaS cursors past retention, S3 notifications
    lost to a queue's redrive policy, retention or purge, and bucket routing that is changed or cannot be checked.
-   Where a loss happens outside Conduit (a sender with no durable queue), the connector refuses the configuration it
-   can identify and names the rest as the operator's choice, the same rule as the HTTP family core's sender profiles.
+   Where a loss happens outside Conduit at the sender, the connector refuses what it can identify (a volatile queue, a
+   short retry window) and requires a named opt-in for what no sender configuration prevents (the RELP send window on
+   a sender restart, P7), the same rule as the HTTP family core's sender profiles.
 7. **Connectors and packs ship when certified, not with a Conduit release.** Only engine changes and changes to the
    CLI or a built-in wait for one. See _Delivery model_.
 
@@ -142,7 +143,10 @@ with a Security Lake writer). None of them states an end-to-end ack contract tha
     state whenever the pipeline is behind. No sender profile closes this, so RELP, like TCP and UDP, is an
     unacknowledged transport for sender restarts: **refused unless `transport.allowSenderWindowLoss: true`** is named
     (`syslog.relp_window_unprotected`), and its documentation states the loss (up to `windowSize` messages per sender
-    restart). What RELP still gives over TCP: no loss on a Conduit crash or a network break. A `sender.profile` is
+    restart). What RELP still gives over TCP: a Conduit crash alone loses nothing, because the sender resends its
+    window once it next logs. But an idle sender keeps that window in memory until then, so a Conduit crash followed
+    by a sender restart before its next message loses the window (P7, S11). A network break was not tested and is
+    treated like a Conduit crash until it is. A `sender.profile` is
     still required, for the queue and retry window: messages still queued at the sender survive its restart only with
     a pure disk queue (SIGKILL) or a disk-assisted one (SIGTERM), and an outage longer than the retry window loses data
     at the sender (`syslog.sender_cannot_replay`). Decision D11 covers the remedy.
@@ -466,8 +470,9 @@ open an issue on the source's repository when a vendor's API drifts.
 
 **Order** (subject to D1), not tied to Conduit versions:
 
-1. `http` release (webhook mode); syslog source (RELP first) and `syslog.parse`; `s3` object readers and notification
-   mode (standalone build); `splunk-hec` and `sentinel` presets; `ocsf-cloudtrail`; `ocsf-validate`.
+1. `http` release (webhook mode); syslog source (TCP, TLS and UDP behind D2's opt-in; RELP after D11) and
+   `syslog.parse`; `s3` object readers and notification mode (standalone build); the `splunk-hec` preset (`sentinel`
+   once D6 provides a test workspace); `ocsf-cloudtrail`; `ocsf-validate`.
 2. Typed Parquet and zstd on the object-storage family, then the Security Lake layout and the CloudTrail reference
    pipeline.
 3. The HTTP/SaaS family core's polling half and the generation workflow (after `--from-openapi`), then generated SaaS
@@ -499,11 +504,11 @@ open an issue on the source's repository when a vendor's API drifts.
 
 | Failure | What happens | Detection |
 | --- | --- | --- |
-| Conduit killed mid-batch (any source) | Unacked records are redelivered by the upstream (RELP sender, SQS, webhook or OTLP sender) or re-read from the position | chaos tests per source; duplicates allowed |
+| Conduit killed mid-batch (any source) | Unacked records are redelivered by the upstream (RELP sender once it next logs, SQS, webhook or OTLP sender) or re-read from the position | chaos tests per source; duplicates allowed |
 | Syslog over TCP or UDP | Loss on crash or overload. Refused unless named; when named, socket overflow is counted, network loss is not observable | `syslog.transport_unacknowledged`; `conduit_syslog_udp_socket_overflow_total` |
 | Non-transparent syslog framing | Refused unless named; when named, continuation frames fail and head fragments pass truncated | `syslog.framing_ambiguous`, `syslog.frame_invalid` |
 | RELP sender restarts with messages in its send window | Those messages lost (P7). RELP refused unless the loss is named | `syslog.relp_window_unprotected` |
-| RELP or OTLP sender with an in-memory queue or a short retry window | Loss at the sender. Refused unless the profile declares a durable queue and long enough retry, or the opt-in is named | `syslog.sender_cannot_replay`, `otlp.sender_cannot_replay` |
+| RELP or OTLP sender with an in-memory queue or a short retry window | Loss of messages still queued at the sender (not the RELP send window, which the row above covers). Refused unless the profile declares a durable queue and long enough retry, or the opt-in is named | `syslog.sender_cannot_replay`, `otlp.sender_cannot_replay` |
 | OTLP ack slower than the client's export timeout | Refused at Open; at run time a retryable error, never success | `otlp.ack_timeout_exceeds_deadline` |
 | S3 object reader fails partway | Object to the DLQ with the offset; never emitted as complete | `s3.reader.<format>_failed` |
 | Notification for a missing object | Stop | `s3.notification.object_missing` |
@@ -621,8 +626,9 @@ Each connector's own design section repeats its rows with test names.
 
 - **D1. Wedge or coverage.** Wedge: OCSF packs, Security Lake and the reduction story first, with a design partner.
   Coverage: primitives and presets only. This sets the order of everything above.
-- **D2. Unacknowledged syslog transports.** (a) RELP only. (b) TCP and UDP with `transport.allowUnacknowledged: true`
-  and the overflow counter (proposed). Most network devices speak only UDP or TCP syslog, so (a) excludes them.
+- **D2. Unacknowledged syslog transports.** (a) RELP only (which, per P7, still loses its send window on a sender
+  restart; see D11). (b) TCP and UDP with `transport.allowUnacknowledged: true` and the overflow counter (proposed).
+  Most network devices speak only UDP or TCP syslog, so (a) excludes them.
 - **D3. Presets without a durable ack** (Splunk Cloud HEC, likely others). Proposed: refuse unless
   `<preset>.ack: accepted` is named. Alternative: do not ship such presets.
 - **D4. OCSF version.** Proposed: two builds per pack, 1.3.0 for Security Lake (P5) and the current release for the
@@ -673,6 +679,10 @@ Not taken from that message:
   response at once. That shrinks the window to the fsync time but does not close it, and it is a new data-path
   subsystem (Tier 1, its own design; the HTTP family core design prices the same spool for webhooks). Proposed: (a)
   now, (c) as a later design shared with webhooks if users need it. Needs DeVaris's written acceptance on this PR.
+  Note for that decision: TCP's larger loss (D2) was taken under the general instruction, while RELP's smaller loss is
+  held for a specific answer only because P7's result arrived after that instruction. While D11 is open,
+  `transport.allowSenderWindowLoss` is not implemented and RELP is refused, so the syslog source ships TCP, TLS and
+  UDP first (behind D2's opt-in) and RELP waits on D11.
 - **D10 (off-template object with a lost notification):** the two-fault residual in _Reconciliation_. Proposed:
   accept it for producers with a fixed write-time layout (CloudTrail, VPC flow logs, Logpush), declared per producer
   in the source's configuration; any other producer must use a prefix small enough to list in full (no template), or
