@@ -408,7 +408,8 @@ connector needs it, then its own module), and extracted when the first SaaS sour
      only with `poll.allowBoundedDelay: true` named, and then: the source never closes a window that ends later than
      `now - D`; an **audit pass** re-reads closed windows within `poll.auditHorizon` (at least `2 x D`), delivers any
      event it finds that was not delivered, and stops with `poll.delay_bound_exceeded`. The option's documentation
-     states what remains: events later than the audit horizon. Decision D9.
+     states what remains: events later than the audit horizon. D9 declined this option on 2026-12-14, so it is not
+     implemented; the text stays as the design to use if a vendor is reconsidered.
   3. **Neither:** not admitted (`poll.ordering_unknown`). No setting admits it.
 - **Bounded position state.** The audit pass keeps delivered ids only within `poll.auditHorizon`. If the set would pass
   `poll.maxTracked`, the source stops with `poll.audit_set_limit` rather than drop ids. Sized per vendor in its PR.
@@ -470,7 +471,7 @@ open an issue on the source's repository when a vendor's API drifts.
 
 **Order** (subject to D1), not tied to Conduit versions:
 
-1. `http` release (webhook mode); syslog source (TCP, TLS and UDP behind D2's opt-in; RELP after D11) and
+1. `http` release (webhook mode); syslog source (TCP, TLS and UDP behind D2's opt-in; RELP behind D11's opt-in) and
    `syslog.parse`; `s3` object readers and notification mode (standalone build); the `splunk-hec` preset (`sentinel`
    once D6 provides a test workspace); `ocsf-cloudtrail`; `ocsf-validate`.
 2. Typed Parquet and zstd on the object-storage family, then the Security Lake layout and the CloudTrail reference
@@ -668,28 +669,22 @@ each one listed here. D9 is held apart only because its own text asked for an ex
 message above did not address it. DeVaris confirms this whole section on the PR before it merges, since the
 instruction was given in a working session, not on the PR.
 
-Not taken from that message:
+Answered on the PR by DeVaris, 2026-12-14
+(<https://github.com/ConduitIO/conduit/pull/3799#issuecomment-7713235884>), confirming this section as written:
+
+- **D9:** declined for now. Only vendors with an ordered cursor are supported; `poll.allowBoundedDelay` is not
+  implemented. Revisit per vendor with measured delay data.
+- **D10:** accepted, provided each producer's write-time layout (CloudTrail, VPC flow logs, Logpush) is verified
+  against real objects in its PR. Any other producer must use a prefix small enough to list in full, or Open refuses
+  it with `s3.reconcile.unbounded_listing`.
+- **D11:** (a) accepted. RELP is admitted only with `transport.allowSenderWindowLoss: true`, whose documentation
+  states the loss (up to `windowSize` messages per sender restart). Option (c), a Conduit-side spool, stays a possible
+  later design shared with webhooks.
+
+Still open:
 
 - **D6 (paid test accounts):** spends money. Until DeVaris names accounts, testing uses containers, recorded fixtures
   and free tiers only.
-- **D11 (RELP sender-window loss, found by P7 on 2026-12-14):** no rsyslog setting protects the RELP send window
-  across a sender restart. (a) Admit RELP only with `transport.allowSenderWindowLoss: true`, stating the loss
-  (proposed now; consistent with D2). (b) Admit no rsyslog sender; RELP only for senders shown to persist their
-  window. (c) A Conduit-side durable spool: write each message ahead to local disk with fsync and send the RELP
-  response at once. That shrinks the window to the fsync time but does not close it, and it is a new data-path
-  subsystem (Tier 1, its own design; the HTTP family core design prices the same spool for webhooks). Proposed: (a)
-  now, (c) as a later design shared with webhooks if users need it. Needs DeVaris's written acceptance on this PR.
-  Note for that decision: TCP's larger loss (D2) was taken under the general instruction, while RELP's smaller loss is
-  held for a specific answer only because P7's result arrived after that instruction. While D11 is open,
-  `transport.allowSenderWindowLoss` is not implemented and RELP is refused, so the syslog source ships TCP, TLS and
-  UDP first (behind D2's opt-in) and RELP waits on D11.
-- **D10 (off-template object with a lost notification):** the two-fault residual in _Reconciliation_. Proposed:
-  accept it for producers with a fixed write-time layout (CloudTrail, VPC flow logs, Logpush), declared per producer
-  in the source's configuration; any other producer must use a prefix small enough to list in full (no template), or
-  Open refuses it with `s3.reconcile.unbounded_listing`. Needs DeVaris's written acceptance on this PR.
-- **D9 (publish-delay-only vendors):** its proposed option leaves a loss path when named, and CLAUDE.md requires
-  DeVaris's written acceptance of that specific gap on this PR. Until then only vendors with an ordered cursor are
-  built, and `poll.allowBoundedDelay` is not implemented.
 
 ## Effort estimate
 
