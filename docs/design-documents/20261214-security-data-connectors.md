@@ -140,7 +140,9 @@ with a Security Lake writer). None of them states an end-to-end ack contract tha
     the connector cannot see the sender's queue type or retry limit, so a `sender.profile` is required, as in the HTTP
     family core. A profile declares queue durability and retry window; only a durable queue with unbounded retry
     (rsyslog `resumeRetryCount=-1`) or a retry window of at least `minSenderRetryWindow` is admitted:
-    `rsyslog-disk-queue`, and `custom` with both declared. Others: `syslog.sender_cannot_replay`.
+    `rsyslog-disk-queue`, and `custom` with both declared. Others: `syslog.sender_cannot_replay`. As with the HTTP
+    family core, an outage longer than the declared retry window loses data at the sender; the docs say so, and the
+    profile is how the operator states that window.
   - TCP and TLS: syslog over TCP has no application ack. A Conduit crash loses what Conduit had read but not acked.
     **Refused unless `transport.allowUnacknowledged: true`** (`syslog.transport_unacknowledged`, naming RELP as the
     alternative).
@@ -178,7 +180,9 @@ every reader.
   - `MessageRetentionPeriod`: the position records the time of the last successful receive. On Open, if the pipeline
     was stopped longer than the retention period minus a margin, messages may have expired. The source logs
     `s3.notification.retention_exceeded` and reconciliation (below) delivers the objects those messages named; nothing
-    here relies on the messages surviving. While running, `ApproximateAgeOfOldestMessage` above half the retention
+    here relies on the messages surviving. With reconciliation turned off, the same condition stops the pipeline
+    instead, because nothing else would recover those objects. While running, `ApproximateAgeOfOldestMessage` above
+    half the retention
     period raises the `s3.notification.retention_at_risk` alert. Stopping would not stop SQS from expiring messages,
     so the alert does not stop the pipeline.
   - Bucket routing: `GetBucketNotificationConfiguration` (or the SNS subscription or EventBridge rule) must route the
@@ -196,15 +200,32 @@ queue purge, a routing change during the check interval, an expired message, dow
 the queue checks. So reconciliation is **on by default**, and it works from a **watermark**, not a fixed horizon:
 
 - The position holds a reconciliation watermark `W`: every object last modified before `W` is known delivered.
-- Each pass lists objects modified in [`W - margin`, `now - settle`), delivers every one with no delivered
-  notification, then moves `W` to `now - settle`. `W` never passes an object that was not delivered, so a purge of a
-  backlog of any age, or downtime of any length, is covered by the next pass.
+- Each pass lists objects modified in [`W - margin`, `now - settle`) and delivers every one with no delivered
+  notification. The pass's target, `now - settle`, is a candidate. `W` moves to it, in the position, only after every
+  record the pass emitted is acked; notification records acked meanwhile carry the last committed `W`, never the
+  candidate. So a crash mid-pass resumes from the old `W` and repeats the pass (duplicates, never a skip).
+  `// Invariant 2: the reconciliation watermark only advances past objects whose records are all acked.`
+  Chaos test: kill -9 mid-pass, with notification records interleaved, then check that no object below the resumed
+  `W` is undelivered.
+- **Multipart uploads.** S3 lists a multipart upload by the time it was initiated, not completed (the s3 README,
+  listing mode). An upload initiated before `W - margin` and completed after `W` moved would sit below `W` forever.
+  So `W` never passes the initiation time of an upload still in progress (`ListMultipartUploads` under the same
+  prefixes), with the same bound listing mode uses: an upload pending longer than `cdc.maxPendingUploadAge` stops the
+  source unless `allowMissedUploads` is named. Guard marked `// guard: reconcile-pending-uploads`, with a test that
+  fails when the guard is removed.
+- With these rules, `W` never passes an object that was not delivered, so a purge of a backlog of any age, or downtime
+  of any length, is covered by the next pass.
 - The delivered set covers only objects since `W`, keyed by (key, version id), so it is bounded by the pass interval
   times the object rate, not by bucket size. If it would pass `reconcile.maxTracked` (default sized in the PR), the
   source runs a pass early; if a pass cannot bring it under the limit, it stops with `s3.reconcile.set_limit`.
 - S3 cannot list by time, so reconciliation needs a key layout partitioned by time (`reconcile.prefixTemplate`, for
   example CloudTrail's `AWSLogs/<account>/CloudTrail/<region>/YYYY/MM/DD/`) or a prefix small enough to list. Open
-  refuses a configuration it cannot list by time with `s3.reconcile.unbounded_listing`.
+  refuses a configuration it cannot list by time with `s3.reconcile.unbounded_listing`. The template is only safe if a
+  key's date is its write date. A producer that partitions by event time writes late objects into old date prefixes,
+  which reconciliation never lists again. So the source checks every notified key: if the template date in the key is
+  earlier than the notification's `eventTime` date by more than `reconcile.templateTolerance` (default one day), it
+  stops with `s3.reconcile.template_mismatch`. CloudTrail writes by delivery time, so its layout passes; a generic
+  template is checked rather than trusted.
 - Turning reconciliation off needs `notifications.reconcile: none` with `notifications.allowUnreconciled: true`.
 
 Listing lateness, the problem the README describes for listing mode, only delays a backfill: `settle` covers it.
@@ -226,7 +247,8 @@ and the client's export timeout:
 
 - `collector-persistent-queue` (a Collector with a storage-backed sending queue and a retry window of at least
   `minSenderRetryWindow`) is admitted. SDK exporters and Collectors with an in-memory queue or a short retry window
-  are refused (`otlp.sender_cannot_replay`) unless `sender.allowVolatileQueue: true` is named.
+  are refused (`otlp.sender_cannot_replay`) unless `sender.allowVolatileQueue: true` is named. An outage longer than
+  the declared retry window loses data at the sender, as with webhooks.
 - `ackTimeout` must be below the declared export timeout (`otlp.ack_timeout_exceeds_deadline`). When it expires, the
   receiver answers a retryable error (gRPC `UNAVAILABLE`, HTTP 503), never success.
 
@@ -470,7 +492,10 @@ open an issue on the source's repository when a vendor's API drifts.
 | S3 object reader fails partway | Object to the DLQ with the offset; never emitted as complete | `s3.reader.<format>_failed` |
 | Notification for a missing object | Stop | `s3.notification.object_missing` |
 | Queue has a redrive policy | Refused unless the redrive DLQ is also read | `s3.notification.queue_redrive` |
-| Pipeline stopped longer than queue retention | Expired messages' objects delivered by reconciliation from the watermark | `s3.notification.retention_exceeded` (log) |
+| Pipeline stopped longer than queue retention | Expired messages' objects delivered by reconciliation from the watermark; with reconciliation off, stop | `s3.notification.retention_exceeded` |
+| Multipart upload initiated before the watermark, completed after | Watermark held at its initiation time; stop past `cdc.maxPendingUploadAge` | `// guard: reconcile-pending-uploads` |
+| Producer writes late objects into old date prefixes | Stop | `s3.reconcile.template_mismatch` |
+| Crash mid-reconciliation pass | Pass repeats from the committed watermark | chaos test |
 | Queue backlog nears retention | Alert; reconciliation covers any expiry | `s3.notification.retention_at_risk` |
 | Visibility passes the 12 h ceiling | Redelivered to this source; receipt handle replaced; no second read | in-flight receive counter |
 | Reconciliation set too large, or listing not bounded by time | Stop, or refused at Open | `s3.reconcile.set_limit`, `s3.reconcile.unbounded_listing` |
@@ -597,6 +622,29 @@ Each connector's own design section repeats its rows with test names.
   `poll.allowBoundedDelay: true` and the audit pass. The alternative is to support only vendors with an ordered
   cursor. Which vendors fall in each group is measured per vendor (P8). This is a loss path that remains when the
   option is named, so it needs DeVaris's written acceptance on this PR.
+
+## Decisions (2026-12-14)
+
+DeVaris, 2026-12-14: "Do all the things in the order you recommend". Read as accepting the proposed option for each
+decision that has one, and the order in _Delivery model_:
+
+- **D1:** the order in _Delivery model_: primitives and the first presets, then Security Lake and OCSF, then SaaS
+  sources, then the state-layer pieces.
+- **D2:** (b). TCP and UDP syslog with `transport.allowUnacknowledged: true`.
+- **D3:** presets without a durable ack open only with `<preset>.ack: accepted` named.
+- **D4:** two builds per pack, OCSF 1.3.0 for Security Lake and the current release for the rest.
+- **D5:** reconciliation on by default, with a named opt-out.
+- **D7:** the track starts after the v0.23.0 release work (cut 2026-12-15, tag 2026-12-17) and pauses with vacation
+  mode (2026-12-20 to 2027-01-04), when no merges can land.
+- **D8:** (a) static base keys for standalone builds, (c) the built-in copy as the supported path.
+
+Not taken from that message:
+
+- **D6 (paid test accounts):** spends money. Until DeVaris names accounts, testing uses containers, recorded fixtures
+  and free tiers only.
+- **D9 (publish-delay-only vendors):** its proposed option leaves a loss path when named, and CLAUDE.md requires
+  DeVaris's written acceptance of that specific gap on this PR. Until then only vendors with an ordered cursor are
+  built, and `poll.allowBoundedDelay` is not implemented.
 
 ## Effort estimate
 
