@@ -222,10 +222,18 @@ the queue checks. So reconciliation is **on by default**, and it works from a **
   example CloudTrail's `AWSLogs/<account>/CloudTrail/<region>/YYYY/MM/DD/`) or a prefix small enough to list. Open
   refuses a configuration it cannot list by time with `s3.reconcile.unbounded_listing`. The template is only safe if a
   key's date is its write date. A producer that partitions by event time writes late objects into old date prefixes,
-  which reconciliation never lists again. So the source checks every notified key: if the template date in the key is
-  earlier than the notification's `eventTime` date by more than `reconcile.templateTolerance` (default one day), it
-  stops with `s3.reconcile.template_mismatch`. CloudTrail writes by delivery time, so its layout passes; a generic
-  template is checked rather than trusted.
+  which reconciliation never lists again. So:
+  - The template's time zone is a setting (`reconcile.templateTimeZone`, default UTC).
+  - Every notified key is checked in both directions: if its template date differs from the notification's
+    `eventTime` date by more than `reconcile.templateTolerance` (default one day), earlier or later, the source stops
+    with `s3.reconcile.template_mismatch`. CloudTrail writes by delivery time, so its layout passes.
+  - Each pass lists every date prefix from `date(W - margin) - tolerance` to `date(now) + tolerance`, and selects
+    objects by `LastModified` at or after `W - margin`, not by the key's date. Any object written after `W - margin`
+    has a key date within the tolerance of its write date (enforced by the check above), so its prefix is in the
+    listed range: a late key in yesterday's prefix and a forward-dated key in tomorrow's are both listed.
+  - Tests, one per direction: a key written today into yesterday's prefix with its notification dropped, and a key
+    written today into tomorrow's prefix with its notification dropped; each is delivered by reconciliation, and each
+    fails when the listed range is cut back to the key-date window.
 - Turning reconciliation off needs `notifications.reconcile: none` with `notifications.allowUnreconciled: true`.
 
 Listing lateness, the problem the README describes for listing mode, only delays a backfill: `settle` covers it.
@@ -637,6 +645,12 @@ decision that has one, and the order in _Delivery model_:
 - **D7:** the track starts after the v0.23.0 release work (cut 2026-12-15, tag 2026-12-17) and pauses with vacation
   mode (2026-12-20 to 2027-01-04), when no merges can land.
 - **D8:** (a) static base keys for standalone builds, (c) the built-in copy as the supported path.
+
+Every named opt-in in this document (D2, D3, the `allow*` settings) trades a stated loss for availability, which
+CLAUDE.md allows only with a design doc and DeVaris's approval; his sign-off on this document is that approval for
+each one listed here. D9 is held apart only because its own text asked for an explicit statement on this PR, and the
+message above did not address it. DeVaris confirms this whole section on the PR before it merges, since the
+instruction was given in a working session, not on the PR.
 
 Not taken from that message:
 
