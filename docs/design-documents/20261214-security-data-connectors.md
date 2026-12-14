@@ -6,8 +6,9 @@
 Requested by DeVaris on 2026-12-14 ("security is a big area of opportunity for us ... help me think of a connector
 strategy").
 
-Roadmap items touched: none exist yet. This proposes a **Security data** track (see _Roadmap changes proposed_). It
-builds on the HTTP family core ([20261203-http-webhooks-family-core.md](20261203-http-webhooks-family-core.md)), the
+Roadmap items touched: none exist yet. This proposes a **Security data** track that ships continuously, outside the
+Conduit release train (see _Delivery model_). It builds on the HTTP family core
+([20261203-http-webhooks-family-core.md](20261203-http-webhooks-family-core.md)), the
 object-storage family in the [v0.23 catalog plan](20261203-v023-catalog-plan.md), the v0.24 roadmap item
 `conduit connector generate --from-openapi`, and the v0.25 state layer
 ([ADR 20261008](../architecture-decision-records/20261008-state-layer-scope-windows-and-bounded-lateness.md)). Risk tier
@@ -18,7 +19,7 @@ The work they buy a pipeline for is reducing volume before the SIEM bills for it
 (OCSF), enriching, and routing to more than one place. The connector count matters for evaluation, but most of the
 catalog reduces to a few transports.
 
-Six decisions:
+Seven decisions:
 
 1. **Primitives before products.** Most security sources already export through S3, syslog, a webhook, a stream, or
    OTLP. A syslog source, an S3-notification (S3+SQS) source, the webhook source that already exists, and an OTLP logs
@@ -31,7 +32,7 @@ Six decisions:
    indexer acknowledgment, for example) is refused by default. Accepting it is an explicit, loudly named option. See
    _Destinations_ and decision D3.
 4. **OCSF normalization ships as code, not configuration.** Each source family gets a mapping processor written in Go
-   and compiled to WASM (CLAUDE.md: no bespoke transformation DSL), with an `ocsf.validate` processor that checks
+   and compiled to WASM (CLAUDE.md: no bespoke transformation DSL), with an `ocsf-validate` processor that checks
    output against a pinned schema version. Fields the mapping does not place go to OCSF's `unmapped` object, never
    dropped (invariant 6).
 5. **The SaaS long tail comes from a polling kit plus generation, not hand-written connectors.** A shared Go package
@@ -42,6 +43,9 @@ Six decisions:
    what the kernel and Conduit held, and the sender never resends. The syslog source refuses them unless the operator
    opts in by name. RELP, which acknowledges, carries the full guarantee. This follows the sender-profile rule in the
    HTTP family core design. See decision D2.
+7. **Connectors and packs ship when certified, not with a Conduit release.** Everything in this track is a standalone
+   connector, a standalone WASM processor, or an SDK package, each with its own tags and registry entries. Only an
+   engine change waits for a Conduit release. See _Delivery model_.
 
 The central claim for review: **no source in this design tells its upstream that a record is handled before
 `Source.Ack` for that record, and no destination reports a record written on a response that does not mean the
@@ -161,6 +165,9 @@ Lossless S3 change capture, which the S3 README says the listing mode cannot pro
     with no matching notification. Report only, with a metric, because the listing has the same lateness problem the
     README describes.
 - Reuses the labs SQS client code, but is part of the `s3` connector: one connector owns the object format readers.
+- Delivery: `s3` is a built-in connector whose version Conduit pins. The new mode ships first in a standalone build of
+  `s3` from the same repository and tag, so users do not wait for a Conduit release (see _Delivery model_). The built-in
+  copy picks it up at the next Conduit bump.
 
 #### 1c. Webhooks (exists) and Firehose
 
@@ -252,8 +259,9 @@ duplicated here. This design only asks that each lands with an OCSF example pipe
   per unknown type shows the pack's coverage.
 - Packs are versioned by (pack version, OCSF version). A pack that emits two OCSF versions is two builds.
 
-#### 3b. `ocsf.validate` (builtin)
+#### 3b. `ocsf-validate` (standalone WASM processor)
 
+A standalone processor, not a built-in, so it ships on its own cadence with the packs (see _Delivery model_).
 Validates a record against an embedded OCSF schema of a configured version: required attributes, types, enum values,
 class membership. Failure goes to the DLQ with the path and the rule broken. It runs after every mapping pack in the
 reference pipelines and in each pack's tests.
@@ -410,9 +418,9 @@ All new connectors and processors are additive. Existing changes:
   decoder.
 - **Presets:** recorded exchanges for each, including partial success; Splunk Enterprise in a container for indexer
   acknowledgment.
-- **OCSF packs:** golden tests per event type from recorded vendor samples; `ocsf.validate` over every output;
+- **OCSF packs:** golden tests per event type from recorded vendor samples; `ocsf-validate` over every output;
   property: no source field disappears (each one is mapped or in `unmapped`).
-- **Reference pipeline:** CloudTrail through S3 notifications, `ocsf-cloudtrail`, `ocsf.validate`, to Security Lake
+- **Reference pipeline:** CloudTrail through S3 notifications, `ocsf-cloudtrail`, `ocsf-validate`, to Security Lake
   (MinIO-backed in CI, a real lake on a schedule) and to Splunk (container), with the filter counts and the byte
   reduction measured with benchi. No reduction or throughput number is published without that run.
 
@@ -421,18 +429,61 @@ All new connectors and processors are additive. Existing changes:
 - This document: Tier 2.
 - Each new connector, preset, pack, and the poll kit: Tier 2 (connector or processor surface), with the data-path rules
   applied inside the connector: ack rule, fail-closed checks, guards, chaos test.
-- `ocsf.validate` as a builtin processor in this repository: Tier 2.
+- `ocsf-validate`: Tier 2, in its own repository.
 - Any engine change these need (for example, a new status field for a destination's ack mode): Tier 1.
 
-## Roadmap changes proposed
+## Delivery model
 
-Add a **Security data** track. Proposed placement, subject to D1 and D7:
+Connectors and processors are plugins. Nothing in this track needs a Conduit release except an engine change, so the
+track ships continuously: each item is released when it passes its own gates, and users install it without upgrading
+Conduit.
 
-- **v0.24:** syslog source (RELP first); S3 notification mode; `splunk-hec` and `sentinel` presets; `ocsf-cloudtrail`;
-  `ocsf.validate`; Security Lake layout; the CloudTrail reference pipeline.
-- **v0.25:** the poll kit with the first five generated SaaS sources; OTLP receiver; remaining presets; dedup,
-  aggregation and lookup enrichment on the state layer.
-- **Later:** generated sources by demand; the registry `security` category; community packs.
+**What ships on its own cadence:**
+
+- **Standalone connectors** (`syslog`, `otlp`, each SaaS source): own repository, own tags, published to the registry
+  through the connector release gate. Installing one needs no Conduit upgrade.
+- **Standalone WASM processors** (every `ocsf-<family>` pack and `ocsf-validate`): the same.
+- **The poll kit**: a package in `conduit-connector-sdk`, released with the SDK. Sources pick it up when they bump the
+  SDK.
+- **Changes to built-in connectors** (`s3` notification mode and Security Lake layout; `http` presets if `http`
+  becomes built-in): released from the connector's repository as a standalone build first. An unprefixed plugin name
+  resolves to the standalone plugin and falls back to the built-in one only when no standalone plugin is installed
+  (`pkg/plugin/connector/service.go`, `newDispenser`, `PluginTypeAny`), so an installed standalone `s3` runs ahead of
+  the built-in copy. The built-in copy follows at the next Conduit bump.
+
+**What waits for a Conduit release:** engine changes only. Today that is showing a destination's ack mode in pipeline
+status, and anything the state layer needs (dedup, aggregation, lookup enrichment), which ships with the state layer
+(v0.25).
+
+**Continuous generation for the SaaS long tail.** A scheduled workflow, per vendor on a work list:
+
+1. generates the source against the poll kit;
+2. runs its acceptance test on recorded fixtures;
+3. opens a PR labelled `generated` with the fixtures and the generator's version.
+
+The PR is reviewed like any Tier 2 PR and merged on an approve and green CI. A release then follows through the
+connector release gate. Nothing generated is released without review. Nightly runs against live accounts (decision
+D6) catch vendor API drift and open an issue on the source's repository.
+
+**What still paces delivery:**
+
+- **Registry signing.** A release reaches `conduit connector install` only when the registry index is re-signed, which
+  DeVaris does by hand. Connectors land in the index at the signing cadence, not per release. A user can still
+  install from the GitHub release before that.
+- **The connector release gate**: `connector.yaml` version matching the tag, acceptance tests, chaos tests.
+- **Minimum Conduit version**: a connector built on a newer SDK or protocol may need a newer Conduit. The registry
+  manifest records the minimum, and `conduit connector install` refuses a connector the running Conduit cannot load.
+  UNVERIFIED: that install checks the minimum today; verified in the first release PR of the track.
+
+**Order** (subject to D1), not tied to Conduit versions:
+
+1. syslog source (RELP first); S3 notification mode (standalone `s3` build); `splunk-hec` and `sentinel` presets;
+   `ocsf-cloudtrail`; `ocsf-validate`; Security Lake layout; the CloudTrail reference pipeline.
+2. The poll kit and the generation workflow, then generated SaaS sources by demand; OTLP receiver; remaining presets.
+3. With the state layer (v0.25): dedup, aggregation and lookup enrichment.
+4. The registry `security` category; community packs.
+
+`ROADMAP.md` gets one track entry that links here, not items per Conduit version.
 
 ## Open decisions for DeVaris
 
@@ -450,7 +501,8 @@ Add a **Security data** track. Proposed placement, subject to D1 and D7:
   a report, documented as outside Conduit's guarantee because the loss happens in the operator's queue. Alternative:
   make reconciliation required, at the cost of listing the bucket on a schedule.
 - **D6. Live test accounts** for SaaS sources and SIEMs: which ones to pay for, and where the secrets live.
-- **D7. Placement.** What this track displaces in v0.24 and v0.25.
+- **D7. Capacity.** The track has no release slots, but it competes for the same review and maintenance time as
+  v0.24 and v0.25. Which work it displaces.
 
 ## Effort estimate
 
@@ -461,7 +513,7 @@ Add a **Security data** track. Proposed placement, subject to D1 and D7:
 | HTTP presets framework plus `splunk-hec` (with indexer ack) and `sentinel` | M |
 | Each further preset | S |
 | Security Lake layout | S, after the object-storage family's Parquet writer |
-| `ocsf.validate` and generated OCSF types | M |
+| `ocsf-validate` and generated OCSF types | M |
 | Each OCSF pack | S to M |
 | Poll kit | L |
 | Each generated SaaS source, with fixtures | S |
