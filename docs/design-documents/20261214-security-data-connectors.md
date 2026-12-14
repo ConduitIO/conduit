@@ -107,15 +107,15 @@ with a Security Lake writer). None of them states an end-to-end ack contract tha
 
 | # | Premise | Source (fetched 2026-12-14) | Matters for |
 | --- | --- | --- | --- |
-| P1 | Splunk HEC answers 200 when data "appears to be valid", before indexing. Indexer acknowledgment (`useACK=true` per token) returns an `ackID`, polled on `/services/collector/ack` with a channel GUID. A `true` means the data was replicated, not that it parsed. | Splunk docs, "About HTTP Event Collector Indexer Acknowledgment" (Enterprise 10.6) | HEC preset ack rule |
+| P1 | Splunk HEC answers 200 when data "appears to be valid", before indexing. Indexer acknowledgment (`useACK=true` per token) returns an `ackID`, polled on `/services/collector/ack` with a channel GUID. A `true` means the data was replicated, not that it parsed. | Splunk docs, "About HTTP Event Collector Indexer Acknowledgment" (Enterprise 10.6) | HEC preset ack rule; **verified 2026-12-14** against splunk/splunk 10.6.2.5 (http#114): a `true` is reported once, then the id reads `false`; a token without `useACK` returns no ackId |
 | P2 | Indexer acknowledgment is supported in Splunk Enterprise only. Splunk Cloud supports it for Kinesis Firehose. | same page (`AboutHECIDXAck`, LATEST) | D3 |
 | P3 | Azure Monitor's HTTP Data Collector API lost support on 2026-09-14. The replacement is the Logs Ingestion API (DCR, optional DCE, Entra ID OAuth), with a limit of 1 MB per call. | Microsoft Learn, "Migrate from the HTTP Data Collector API to the Logs Ingestion API" | Sentinel preset targets the Logs Ingestion API only |
 | P4 | Security Lake custom sources take Parquet objects, one OCSF event class per object, under `ext/<source>/region=<r>/accountId=<id>/eventDay=<YYYYMMDD>/` (UTC day), zstd preferred, data pages up to 1 MB uncompressed, row groups up to 256 MB. | AWS, "Collecting data from custom sources in Security Lake" | Security Lake layout |
 | P5 | Security Lake custom sources accept OCSF 1.3 and earlier. | same AWS page ("OCSF version 1.3 and earlier") | D4 |
-| P6 | The latest OCSF release is 1.10.0 (2026-11-20). 1.9.0 deprecated Account Change (3001) for User Management (3007). So a Security Lake build cannot emit 3007. | `ocsf/ocsf-schema` releases | version pinning |
+| P6 | The latest OCSF release is 1.10.0 (2026-11-20). 1.9.0 deprecated Account Change (3001) for User Management (3007). So a Security Lake build cannot emit 3007. | `ocsf/ocsf-schema` releases; the 1.10.0 release is tagged `1.10` upstream (commit 2d20903), 1.3.0 is tagged `1.3.0` (c8bde8c) | version pinning |
 | P7 | **Verified 2026-12-14, second half false.** rsyslog 8.2610.0 with librelp 1.15.0: when the receiver dies, `omrelp` resends every unacknowledged message, but only once it next has a message to send. When rsyslog itself restarts (SIGTERM or SIGKILL), messages already sent and not yet acknowledged are lost with every action queue type (in-memory, disk-assisted with `saveOnShutdown`, pure disk with `checkpointInterval=1`): they live only in librelp's in-memory send window. Messages still queued and not yet sent survive SIGTERM with a disk-assisted queue and SIGKILL with a pure disk queue. | 11 scenarios against rsyslog in a container; harness and raw output in the syslog connector's `test/p7/` and `docs/premises.md` | RELP admission, D11 |
 | P8 | SaaS audit APIs keep events for a bounded window, and some publish events late. Each vendor either offers a cursor ordered by publish or ingest time, or documents a maximum publish delay, or neither. | **UNVERIFIED**: per vendor, in each source's PR | poll admission rule |
-| P9 | Splunk HEC rejects a batch with a bad event as 400 with `invalid-event-number`: events before it are indexed and the rest are not. Whether that response carries an `ackId` is unknown. | **UNVERIFIED**: reviewer reading of Splunk docs; verify in a container | HEC partial failure |
+| P9 | Splunk HEC rejects a batch with a bad event as 400 with `invalid-event-number`: events before it are indexed and the rest are not. Whether that response carries an `ackId` is unknown. | **Verified 2026-12-14** (http#114): the 400 carries an ackId except when N=0; events before N are indexed. Codes 6, 12, 13, 15 report N 0-based; **code 7 (incorrect index) reports N 1-based** | HEC partial failure |
 | P10 | OpenTelemetry exporters retry for a bounded time, and their sending queue is in memory unless a persistent storage extension is configured. | **UNVERIFIED**: verify against the Collector and one SDK | OTLP sender profiles |
 
 ## Design
@@ -490,6 +490,78 @@ open an issue on the source's repository when a vendor's API drifts.
 4. Enrichment and dedup with the state layer (v0.25), aggregation (v0.27); the registry `security` category.
 
 `ROADMAP.md` gets one track entry that links here, plus the engine and CLI items above in their releases.
+
+## Implementation findings (2026-12-14)
+
+What the first builds found that this design did not say, or said wrongly. Each item is reflected in the merged code;
+the sections above are not rewritten, so read this section with them.
+
+**SDK limits (all sources and destinations).**
+
+- **A source cannot send a record to the DLQ.** The source-side DLQ
+  ([20261203-source-side-dead-letter-queue.md](20261203-source-side-dead-letter-queue.md)) is a design only. So
+  section 1a's "parse failure goes to the DLQ" and section 1b's "reader failure goes to the DLQ" are not possible:
+  syslog under `parse: strict` and an `s3` reader failure stop the source with the coded error instead. The DLQ
+  route for syslog is `parse: raw-on-failure` plus an `error` processor on `syslog.parse.error` (syslog README). With
+  the default `max-retries: -1`, a stopped source makes the pipeline loop between recovering and failing on the same
+  input; a finite `max-retries` gives a degraded pipeline. The typed fatal error that ends the loop is
+  #3791.
+- **A destination's `Write` cannot answer per record.** SDK v0.18.2 acks `batch[:n]` and nacks `batch[n:]`. Section
+  2a's "records after N are resent" is implemented inside the same `Write`: the preset resends records after N,
+  confirms them by the ack rule, then returns `(N, err)`, so a redelivery or DLQ copy of them is a duplicate
+  (DeVaris, 2026-12-14). A further rejection inside that tail is handled the same way, at most 16 times per `Write`.
+  "`config_rejected` stops the destination with records unacked" depends on the DLQ policy until
+  #3800 lets a destination declare a fatal code; the http README says to keep the default policy.
+- **A standalone plugin cannot publish Conduit metrics.** The syslog UDP overflow counter is logged and served on an
+  optional `metrics.addr`; the preset's ack-mode gauge reaches Conduit's registry only from a built-in copy. The Open
+  log line is the signal for standalone plugins.
+
+**Splunk HEC (http#114).**
+
+- Ack ids restart at 0 on the same channel after a splunkd restart, and a load balancer without sticky sessions gives
+  each node its own counter. One `true` could then confirm two requests. The preset accepts each ackId once per
+  session: a repeated id, or any transport error, discards every waiting id, moves to a new channel and resends the
+  waiting records. The client keeps cookies so cookie-based stickiness works; the README states the requirement.
+- Code 7's 1-based event number is never trusted; code 7 is a configuration stop.
+- HEC answers 200 and an ackId that turns `true` for an object with no `"event"` field, and does not index it. The
+  preset always builds the envelope, so no record can produce that shape.
+
+**Syslog (syslog#8).**
+
+- P7 holds for a network break that resets the connection (S14: every message resent on a new connection); a silent
+  partition long enough for TCP to give up was not tested. A single new message does not always prompt the resend; a
+  sender that keeps logging does.
+- `rsyslog-disk-queue` admits only a pure disk queue. A disk-assisted queue loses every queued, unsent message on
+  SIGKILL (P7, S6) and is refused (`rsyslog-disk-assisted-queue`, `syslog.sender_cannot_replay`).
+- Added code `syslog.sender_required`, matching the webhook source.
+
+**S3 object readers (s3#1172).**
+
+- A position inside an object needs more than (key, version id, index): it also carries the ETag and Last-Modified
+  (unversioned buckets), the operation, the reader identity and the object's own listing position. The worst case at
+  default settings is about 340 KB per record in flight; it is bounded by `cdc.maxEarlyObjects` and is not a loss
+  path.
+- Split records are keyed `<key>#<index>`. A delete or a shrinking overwrite leaves stale `<key>#i` records in a
+  destination that upserts or deletes by key.
+- New stop codes: `s3.reader.object_changed` (the version a resume needs is gone), `s3.reader.cursor_out_of_range`,
+  `s3.reader.metadata_conflict`.
+- **Parquet is refused** (`s3.source.config_invalid`). xitongsys/parquet-go panics in its own goroutines on malformed
+  input, ignores column read errors and pads short columns with nulls; its last release is from 2021. The reader is to
+  be rebuilt on `github.com/apache/arrow-go/v18/parquet`, the library the object-storage family already chose for
+  writing, subject to DeVaris's dependency decision.
+
+**OCSF (ocsf-validate#8).**
+
+- The fully typed OCSF object graph exceeds conduit-commons' Avro complexity limit. The generated record schemas are
+  typed to object depth 4; deeper objects, `json_t` values and generic objects are JSON-encoded strings, so nothing is
+  lost, but a Security Lake query on a path deeper than four objects reads a JSON string.
+- Records carry `unmapped` and the deeper values as JSON objects; the schema declares strings. **The Security Lake
+  writer (section 2b) does the JSON encoding** when it writes typed Parquet, so mapping packs and the validator keep
+  working on plain structured records.
+- The validator refuses a repeated JSON key at any depth (`ocsf.validate.payload_invalid`): `encoding/json` keeps the
+  last value, and a parser that keeps the first would read a value nobody validated.
+- OCSF `constraints` (`at_least_one`, `just_one`) and observables are not checked yet; extensions fail as unknown
+  attributes.
 
 ## Alternatives considered
 
