@@ -129,15 +129,18 @@ with a Security Lake writer). None of them states an end-to-end ack contract tha
   processor gap pack's `parse_log` row ("demand not evidenced"): this track is that demand.
 - Parse failure: with `parse: strict` (the default), the record goes to the DLQ with `syslog.parse_failed` and the raw
   bytes. With `parse: raw-on-failure`, the raw line passes on with a `syslog.parse.error` metadata key. Never dropped.
-- **Non-transparent framing** (a newline ends a message) splits a message that contains a newline. Under
-  `parse: strict`, a frame that does not start with a valid `<PRI>` header fails to the DLQ with
-  `syslog.frame_invalid` rather than becoming a record of its own, so a split shows up as an error. Octet counting has
-  no such ambiguity and is recommended in the docs.
+- **Non-transparent framing** (a newline ends a message) splits a message that contains a newline, and the head
+  fragment cannot be told apart from a whole message. Refused unless `framing.allowNonTransparent: true` is named
+  (`syslog.framing_ambiguous`). When named, under `parse: strict` a continuation frame (no valid `<PRI>` header) fails
+  to the DLQ with `syslog.frame_invalid`, but the head fragment goes downstream truncated; the option's documentation
+  says so. Octet counting has no such ambiguity.
 - **The ack rule per transport.**
   - RELP: the source sends the RELP response for a message only after `Source.Ack` for its record. A Conduit crash
     leaves the message unacknowledged and the sender resends it (P7). The sender's own crash loses its in-memory queue;
-    the connector cannot see the sender's queue type, so a `sender.profile` is required, as in the HTTP family core:
-    `rsyslog-disk-queue` and `custom` with a declared durable queue are admitted.
+    the connector cannot see the sender's queue type or retry limit, so a `sender.profile` is required, as in the HTTP
+    family core. A profile declares queue durability and retry window; only a durable queue with unbounded retry
+    (rsyslog `resumeRetryCount=-1`) or a retry window of at least `minSenderRetryWindow` is admitted:
+    `rsyslog-disk-queue`, and `custom` with both declared. Others: `syslog.sender_cannot_replay`.
   - TCP and TLS: syslog over TCP has no application ack. A Conduit crash loses what Conduit had read but not acked.
     **Refused unless `transport.allowUnacknowledged: true`** (`syslog.transport_unacknowledged`, naming RELP as the
     alternative).
@@ -165,15 +168,19 @@ every reader.
 - **Ack rule:** the SQS message is deleted only after every record of every object it names is acked. While reading,
   the source extends the message's visibility timeout. SQS caps one receive's visibility at 12 hours; a message whose
   objects take longer becomes visible again and is received again. The source recognizes its own in-flight message by
-  id and does not start a second read, so this produces no loss and no duplicate read.
+  id, replaces the receipt handle it holds with the new one (the old handle can no longer delete the message), and does
+  not start a second read. This assumes one consumer per queue. A second consumer splits notifications between
+  pipelines; that misroutes rather than loses, cannot be detected from SQS, and is stated in the docs.
 - **Queue checks at Open and every `notifications.verifyInterval`** (default 10 min):
   - `RedrivePolicy` set on the queue: repeated receives can move a notification to the queue's own DLQ, where Conduit
     never reads it. Refused (`s3.notification.queue_redrive`) unless the redrive DLQ is configured as a second input,
     which the source then reads too.
   - `MessageRetentionPeriod`: the position records the time of the last successful receive. On Open, if the pipeline
-    was stopped longer than the retention period minus a margin, messages may have expired:
-    `s3.notification.retention_exceeded`. While running, if `ApproximateAgeOfOldestMessage` passes half the retention
-    period, the source reports `s3.notification.retention_at_risk` and the pipeline stops before loss.
+    was stopped longer than the retention period minus a margin, messages may have expired. The source logs
+    `s3.notification.retention_exceeded` and reconciliation (below) delivers the objects those messages named; nothing
+    here relies on the messages surviving. While running, `ApproximateAgeOfOldestMessage` above half the retention
+    period raises the `s3.notification.retention_at_risk` alert. Stopping would not stop SQS from expiring messages,
+    so the alert does not stop the pipeline.
   - Bucket routing: `GetBucketNotificationConfiguration` (or the SNS subscription or EventBridge rule) must route the
     configured events to this queue. If not: `s3.notification.unrouted`. If the check cannot run (AccessDenied on a
     cross-account log-archive bucket, missing EventBridge or SNS permissions): `s3.notification.route_unverifiable`.
@@ -185,15 +192,24 @@ every reader.
 - A message the source cannot parse: DLQ with `s3.notification.unparseable`, deleted only after the DLQ write is acked.
 
 **Reconciliation (the backfill for what notifications missed).** Loss of notifications before Conduit sees them (a
-queue purge, a routing change during the check interval, an expired message) is invisible to the queue checks. So
-`notifications.reconcile: listing` is **on by default**: on a schedule, the source lists the prefix over a horizon
-(default 48 h) and delivers every object that has no delivered notification, as a backfill. It keeps the set of
-object keys delivered within the horizon in its position. After `unrouted` or `route_unverifiable` is resolved, the
-next run reconciles from the last verified-route time. Turning reconciliation off needs
-`notifications.reconcile: none` with `notifications.allowUnreconciled: true`. Listing lateness, the problem the README
-describes for listing mode, only delays a backfill here; it does not lose objects inside the horizon. UNVERIFIED: the
-size of the delivered-key set for a busy CloudTrail bucket; measured in the PR, and moved into the state layer once it
-ships if it is too large for a position.
+queue purge, a routing change during the check interval, an expired message, downtime past retention) is invisible to
+the queue checks. So reconciliation is **on by default**, and it works from a **watermark**, not a fixed horizon:
+
+- The position holds a reconciliation watermark `W`: every object last modified before `W` is known delivered.
+- Each pass lists objects modified in [`W - margin`, `now - settle`), delivers every one with no delivered
+  notification, then moves `W` to `now - settle`. `W` never passes an object that was not delivered, so a purge of a
+  backlog of any age, or downtime of any length, is covered by the next pass.
+- The delivered set covers only objects since `W`, keyed by (key, version id), so it is bounded by the pass interval
+  times the object rate, not by bucket size. If it would pass `reconcile.maxTracked` (default sized in the PR), the
+  source runs a pass early; if a pass cannot bring it under the limit, it stops with `s3.reconcile.set_limit`.
+- S3 cannot list by time, so reconciliation needs a key layout partitioned by time (`reconcile.prefixTemplate`, for
+  example CloudTrail's `AWSLogs/<account>/CloudTrail/<region>/YYYY/MM/DD/`) or a prefix small enough to list. Open
+  refuses a configuration it cannot list by time with `s3.reconcile.unbounded_listing`.
+- Turning reconciliation off needs `notifications.reconcile: none` with `notifications.allowUnreconciled: true`.
+
+Listing lateness, the problem the README describes for listing mode, only delays a backfill: `settle` covers it.
+UNVERIFIED: the delivered-set size for a busy organization CloudTrail bucket at a 10-minute pass interval; measured in
+the PR.
 
 #### 1c. Webhooks and Firehose
 
@@ -205,9 +221,16 @@ response deadline; verified in that PR.
 
 gRPC and HTTP/protobuf OTLP logs. The export response is the ack: the receiver answers only after `Source.Ack` for
 every record of the request. As with webhooks, the guarantee ends at the sender's retry and queue (P10), so
-`sender.profile` is required: `collector-persistent-queue` (a Collector with a storage-backed sending queue) is
-admitted; SDK exporters and Collectors with an in-memory queue are refused (`otlp.sender_queue_volatile`) unless
-`sender.allowVolatileQueue: true` is named. Traces and metrics are out of scope until a user asks.
+`sender.profile` is required. A profile declares the queue type, the retry limit (the Collector's `max_elapsed_time`)
+and the client's export timeout:
+
+- `collector-persistent-queue` (a Collector with a storage-backed sending queue and a retry window of at least
+  `minSenderRetryWindow`) is admitted. SDK exporters and Collectors with an in-memory queue or a short retry window
+  are refused (`otlp.sender_cannot_replay`) unless `sender.allowVolatileQueue: true` is named.
+- `ackTimeout` must be below the declared export timeout (`otlp.ack_timeout_exceeds_deadline`). When it expires, the
+  receiver answers a retryable error (gRPC `UNAVAILABLE`, HTTP 503), never success.
+
+Traces and metrics are out of scope until a user asks.
 
 ### Layer 2: destinations
 
@@ -232,9 +255,14 @@ A preset fixes:
 2. Auth: static token, OAuth client credentials (Entra ID, Google service account), or an HMAC signature.
 3. Response classification, including **partial failure in any status**. A 2xx whose body reports per-record failures
    is parsed per record. A 4xx that reports which record failed is split: for Splunk HEC's `invalid-event-number` N
-   (P9), records before N follow the ack rule below, record N goes to the DLQ with the vendor's reason, and records
-   after N are resent. A response the preset cannot attribute to records fails the whole batch as retryable or
-   terminal; it never marks records written.
+   (P9), record N goes to the DLQ with the vendor's reason and records after N are resent. Records before N are acked
+   only if the response carries an `ackId` that later returns `true`; without one they cannot be confirmed and are
+   resent (duplicates, at-least-once). Errors are classified by the vendor's code, not only the HTTP status: an error
+   about the request or configuration (for HEC, an incorrect index, an invalid token, a disabled token) stops the
+   destination with `http.preset.config_rejected` instead of sending records to the DLQ one at a time; only an error
+   about one event's data goes to the DLQ. UNVERIFIED: the HEC code list; verified in a container. A response the
+   preset cannot attribute to records fails the whole batch as retryable or terminal; it never marks records
+   written.
 4. **The ack meaning**, below.
 
 Initial presets (order set by D1): `splunk-hec`, `sentinel` (Logs Ingestion API only, P3), `google-secops`,
@@ -255,6 +283,9 @@ connector logs the mode at Open and exports it as a labelled gauge.
 Depends on two pieces of object-storage family work that do not exist yet: **typed Parquet columns** (the `s3` writer
 writes string columns today) and **zstd**. The layout does not ship before both.
 
+- `unmapped` is written losslessly as a map from the original field path to its JSON-encoded value, so any source
+  value survives typed columns. Property test: decoding `unmapped` from the Parquet object returns every source field
+  the pack did not place, byte for byte.
 - Types come from the record's schema. Each OCSF pack registers, per (OCSF version, class), a schema generated from
   the OCSF schema and attaches it to its records through Conduit's existing record schema support (the schema subject
   and version in the record's metadata). The writer refuses a record with no schema or one that does not match its
@@ -264,11 +295,12 @@ writes string columns today) and **zstd**. The layout does not ship before both.
   No parseable event time: `securitylake.time_missing` (never ingest time). `metadata.version` newer than 1.3 (P5):
   `securitylake.ocsf_version_unsupported`.
 - Ack: when the object holding the record has been written. Object commit comes from the object-storage family.
-- **Credentials.** The plan is to assume the role Security Lake creates, with its external ID. Assuming a role needs
-  base credentials. A standalone `s3` cannot use ambient credentials (the s3 README: ambient credentials are allowed
-  only for `builtin:s3`; anything else refuses with `connector.ambient_credentials_disabled`). So until a release of
-  Conduit carries the new layout in the built-in `s3`, the standalone build needs static base keys or web-identity
-  credentials. Decision D8.
+- **Credentials.** Security Lake gives each custom source a role to assume, with an external ID. `s3` has no
+  assume-role settings today, so this adds `aws.assumeRole.arn` and `aws.assumeRole.externalId` (new configuration
+  surface, documented and validated like the rest). Assuming the role needs base credentials. A standalone `s3` gets
+  none from the host: ambient credentials, including web identity (IRSA) and instance profiles, are the AWS default
+  chain, which only `builtin:s3` may use (`docs/operations/ambient-credentials.md`; anything else refuses with
+  `connector.ambient_credentials_disabled`). So a standalone build needs static base keys. Decision D8.
 
 #### 2c. Lakes
 
@@ -327,16 +359,18 @@ connector needs it, then its own module), and extracted when the first SaaS sour
   cursor as expired, the source stops with `poll.cursor_expired`, naming the first time that can no longer be read.
   The only way past it is `poll.allowGap: true` (named like `logrepl.allowWALGap`), and the source then emits a gap
   marker record.
-- **Late events (fail closed).** A source is admitted only for a vendor that offers one of two things (P8), checked
-  when the source is generated and recorded in its manifest:
-  1. **An ordered cursor** by publish or ingest time. Lateness cannot cause a miss. Preferred.
-  2. **A documented maximum publish delay** `D`. The source never closes a window that ends later than `now - D`. An
-     **audit pass** re-reads closed windows within `poll.auditHorizon` (at least `2 x D`) and compares event ids with
-     those delivered, keeping the set of delivered ids within that horizon in the position. An event it finds that was
-     not delivered is delivered, and the source then stops with `poll.delay_bound_exceeded`, because the vendor broke
-     its bound and earlier windows may hold more. The operator raises `D` and resumes.
-  A vendor with neither is not admitted (`poll.ordering_unknown`). No setting admits it, because no configuration can
-  make its misses visible.
+- **Late events (fail closed).** Admission is checked when the source is generated and recorded in its manifest
+  (P8). Every admitted vendor must give each event a stable, unique id. Then:
+  1. **An ordered cursor** by publish or ingest time: admitted. Lateness cannot cause a miss.
+  2. **Only a documented maximum publish delay** `D`: **refused by default** (`poll.ordering_unbounded`). An event
+     published later than any re-read horizon is missed with no signal, and no finite horizon closes that. Admitted
+     only with `poll.allowBoundedDelay: true` named, and then: the source never closes a window that ends later than
+     `now - D`; an **audit pass** re-reads closed windows within `poll.auditHorizon` (at least `2 x D`), delivers any
+     event it finds that was not delivered, and stops with `poll.delay_bound_exceeded`. The option's documentation
+     states what remains: events later than the audit horizon. Decision D9.
+  3. **Neither:** not admitted (`poll.ordering_unknown`). No setting admits it.
+- **Bounded position state.** The audit pass keeps delivered ids only within `poll.auditHorizon`. If the set would pass
+  `poll.maxTracked`, the source stops with `poll.audit_set_limit` rather than drop ids. Sized per vendor in its PR.
 - **Backfill:** a configured start time.
 
 Each vendor source is a thin connector generated against the core with `conduit connector generate --from-openapi`
@@ -430,22 +464,27 @@ open an issue on the source's repository when a vendor's API drifts.
 | --- | --- | --- |
 | Conduit killed mid-batch (any source) | Unacked records are redelivered by the upstream (RELP sender, SQS, webhook or OTLP sender) or re-read from the position | chaos tests per source; duplicates allowed |
 | Syslog over TCP or UDP | Loss on crash or overload. Refused unless named; when named, socket overflow is counted, network loss is not observable | `syslog.transport_unacknowledged`; `conduit_syslog_udp_socket_overflow_total` |
-| Syslog message split by non-transparent framing | The continuation frame fails | `syslog.frame_invalid` |
-| RELP or OTLP sender restarts with an in-memory queue | Loss at the sender. Refused unless the profile declares a durable queue or the opt-in is named | `sender.profile` check at Open; `otlp.sender_queue_volatile` |
+| Non-transparent syslog framing | Refused unless named; when named, continuation frames fail and head fragments pass truncated | `syslog.framing_ambiguous`, `syslog.frame_invalid` |
+| RELP or OTLP sender with an in-memory queue or a short retry window | Loss at the sender. Refused unless the profile declares a durable queue and long enough retry, or the opt-in is named | `syslog.sender_cannot_replay`, `otlp.sender_cannot_replay` |
+| OTLP ack slower than the client's export timeout | Refused at Open; at run time a retryable error, never success | `otlp.ack_timeout_exceeds_deadline` |
 | S3 object reader fails partway | Object to the DLQ with the offset; never emitted as complete | `s3.reader.<format>_failed` |
 | Notification for a missing object | Stop | `s3.notification.object_missing` |
 | Queue has a redrive policy | Refused unless the redrive DLQ is also read | `s3.notification.queue_redrive` |
-| Pipeline stopped longer than queue retention | Stop at Open; reconciliation backfills within its horizon | `s3.notification.retention_exceeded` |
-| Queue backlog nears retention | Stop before loss | `s3.notification.retention_at_risk` |
-| Visibility passes the 12 h ceiling | Redelivered to this source, recognized as in flight | in-flight receive counter |
+| Pipeline stopped longer than queue retention | Expired messages' objects delivered by reconciliation from the watermark | `s3.notification.retention_exceeded` (log) |
+| Queue backlog nears retention | Alert; reconciliation covers any expiry | `s3.notification.retention_at_risk` |
+| Visibility passes the 12 h ceiling | Redelivered to this source; receipt handle replaced; no second read | in-flight receive counter |
+| Reconciliation set too large, or listing not bounded by time | Stop, or refused at Open | `s3.reconcile.set_limit`, `s3.reconcile.unbounded_listing` |
 | Bucket routing removed, or cannot be checked | Stop; reconciliation backfills from the last verified time | `s3.notification.unrouted`, `s3.notification.route_unverifiable` |
-| Queue purged | Invisible to queue checks; reconciliation backfills within the horizon | reconciliation backfill counter |
+| Queue purged, any backlog age | Invisible to queue checks; reconciliation delivers from the watermark | reconciliation backfill counter |
 | SaaS cursor older than retention | Stop, naming the unreadable range | `poll.cursor_expired` |
-| SaaS event later than the vendor's bound | Delivered by the audit pass, then stop | `poll.delay_bound_exceeded` |
+| Vendor with only a publish-delay bound | Refused unless named; when named, events later than the audit horizon are missed | `poll.ordering_unbounded` |
+| SaaS event later than the bound, inside the audit horizon | Delivered by the audit pass, then stop | `poll.delay_bound_exceeded` |
+| Audit set too large | Stop | `poll.audit_set_limit` |
 | Vendor with no ordering and no bound | Not admitted | `poll.ordering_unknown` |
 | Rate limit or 5xx storm | Backoff; stop after the bound | `poll.fetch_failed` |
 | SIEM partial failure (2xx body or 4xx with a record index) | Failed record to the DLQ, the rest resent or acked by the ack rule | partial-failure contract test per preset |
 | SIEM response that cannot be attributed to records | Whole batch failed, never marked written | `http.preset.response_unattributable` |
+| SIEM rejects the request or configuration (wrong index, bad token) | Destination stops; records stay unacked | `http.preset.config_rejected` |
 | SIEM success that does not mean stored | Refused unless named | config check at Open |
 | Splunk ack never turns `true` | Batch resent after `ack.timeout` | `conduit_http_ack_timeouts_total` |
 | OCSF value cannot be converted | Record to the DLQ | `ocsf.<family>.<field>_unconvertible` |
@@ -480,6 +519,11 @@ Each connector's own design section repeats its rows with test names.
   them. The docs tell operators to name `standalone:s3` in the pipelines that need the new modes and `builtin:s3` in
   the rest before installing it. UNVERIFIED: whether the installer can warn about unprefixed pipelines; checked in the
   `s3` PR.
+- A standalone plugin is subject to the egress allowlist and the built-in is not, so an unprefixed pipeline moved onto
+  standalone `s3` can be refused where it worked before. Same remedy: name `builtin:s3`.
+- Rolling back from the standalone build to the built-in one is a connector downgrade on the same positions. The `s3`
+  PR adds a downgrade test: listing-mode pipelines run on the standalone build, then resume on the built-in copy
+  with no skipped object.
 - `http` gains presets and the `firehose` profile. A pipeline with no preset behaves as before.
 - Rollback: a pipeline using a new mode or preset does not open on an older connector version, which rejects the
   unknown setting with a coded error. Removing the standalone `s3` returns unprefixed pipelines to the built-in copy;
@@ -505,9 +549,13 @@ Each connector's own design section repeats its rows with test names.
 - **Syslog:** RELP against rsyslog in a container, with and without a disk-assisted queue (P7); fuzz targets for the
   5424 and 3164 parsers and both framers; a split-message test for non-transparent framing.
 - **S3:** fuzz targets for every reader; LocalStack or MinIO with SQS for object missing, redrive policy, retention
-  exceeded, routing removed and unverifiable, visibility past the ceiling, and a purge followed by reconciliation.
+  exceeded, routing removed and unverifiable, visibility past the ceiling (receipt handle replaced), a purge of a
+  backlog older than the pass interval, and
+  downtime longer than retention, each followed by reconciliation from the watermark.
 - **Poll core:** an in-process fake vendor that paginates, rate-limits, publishes late within and beyond its bound,
-  and expires cursors; property tests for the audit pass (no event delivered zero times without a stop); fuzz on the
+  and expires cursors; property tests for the audit pass (inside the audit horizon, no event is delivered zero times
+  without a stop;
+  ordered-cursor sources deliver every event); fuzz on the
   position decoder.
 - **Presets:** recorded exchanges for each, including partial failures in 2xx and 4xx; Splunk Enterprise in a
   container for indexer acknowledgment and `invalid-event-number` (P9).
@@ -536,14 +584,19 @@ Each connector's own design section repeats its rows with test names.
   `<preset>.ack: accepted` is named. Alternative: do not ship such presets.
 - **D4. OCSF version.** Proposed: two builds per pack, 1.3.0 for Security Lake (P5) and the current release for the
   rest. Alternative: 1.3.0 everywhere until Security Lake moves.
-- **D5. Reconciliation default.** Proposed: on by default, with a named opt-out. Cost: listing the prefix on a
-  schedule (S3 request charges) and a delivered-key set in the position.
+- **D5. Reconciliation default.** Proposed: on by default, with a named opt-out. Cost: listing time-partitioned
+  prefixes on a schedule (S3 request charges) and a bounded delivered set in the position.
 - **D6. Live test accounts** for SaaS sources and SIEMs: which ones to pay for, and where the secrets live.
 - **D7. Capacity.** The track has no release slots but competes for review and maintenance time with v0.24 and v0.25.
-- **D8. Credentials for standalone `s3` modes.** (a) Standalone builds take static or web-identity credentials only;
-  ambient credentials arrive with the built-in copy at the next Conduit release. (b) Extend the ambient-credential
-  policy to signed registry plugins (a security change, Tier 1). (c) Ship the new `s3` modes built-in only, tied to
-  Conduit releases. Proposed: (a).
+- **D8. Credentials for standalone `s3` modes.** Web identity and instance profiles are ambient, so a standalone build
+  gets neither. (a) Standalone builds take static base keys (plus the new assume-role settings); ambient credentials
+  arrive with the built-in copy at the next Conduit release. (b) Extend the ambient-credential policy to signed
+  registry plugins (a security change, Tier 1). (c) Ship the new `s3` modes built-in only, tied to Conduit releases.
+  Proposed: (a) for early adopters, with (c) as the supported path; many security teams will not accept static keys.
+- **D9. Vendors with only a publish-delay bound.** Proposed: refused by default, admitted with
+  `poll.allowBoundedDelay: true` and the audit pass. The alternative is to support only vendors with an ordered
+  cursor. Which vendors fall in each group is measured per vendor (P8). This is a loss path that remains when the
+  option is named, so it needs DeVaris's written acceptance on this PR.
 
 ## Effort estimate
 
