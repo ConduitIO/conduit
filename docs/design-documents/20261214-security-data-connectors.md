@@ -336,10 +336,15 @@ writes string columns today) and **zstd**. The layout does not ship before both.
 - `unmapped` is written losslessly as a map from the original field path to its JSON-encoded value, so any source
   value survives typed columns. Property test: decoding `unmapped` from the Parquet object returns every source field
   the pack did not place, byte for byte.
-- Types come from the record's schema. Each OCSF pack registers, per (OCSF version, class), a schema generated from
-  the OCSF schema and attaches it to its records through Conduit's existing record schema support (the schema subject
-  and version in the record's metadata). The writer refuses a record with no schema or one that does not match its
-  class (`securitylake.schema_missing`, `securitylake.schema_mismatch`).
+- Types come from the OCSF schema, derived by the writer. Records arrive as plain structured OCSF events with no
+  record schema attached. The writer looks up the generated schema for the record's `metadata.version` and
+  `class_uid` (`ocsf.AvroSchema` in `conduit-processor-ocsf-validate`), JSON-encodes `unmapped` and the values the schema
+  types as strings (objects deeper than depth 4, `json_t`), and writes typed Parquet. It refuses a record whose
+  (version, class) has no generated schema (`securitylake.schema_missing`) or that does not fit it after that
+  encoding (`securitylake.schema_mismatch`). Packs attach no schema: `conduit-processor-sdk`'s schema-encode
+  middleware, on by default, would infer and register a new schema version under the same subject whenever a record's
+  structured `unmapped` did not fit the string-typed field, silently replacing the OCSF schema (review of #3799,
+  2026-12-14).
 - One OCSF class per object, partitioned `ext/<source>/region=<r>/accountId=<id>/eventDay=<YYYYMMDD>` by the record's
   own UTC event time (P4). A record whose `class_uid` has no configured custom source: `securitylake.class_unrouted`.
   No parseable event time: `securitylake.time_missing` (never ingest time). `metadata.version` newer than 1.3 (P5):
@@ -364,7 +369,7 @@ only that each lands with an OCSF example pipeline.
 - One processor per source family (`ocsf-cloudtrail`, `ocsf-okta`, `ocsf-vpcflow`, ...), in Go against OCSF types
   generated for a pinned schema version, with unit tests per event type.
 - Each record sets `class_uid`, `category_uid`, `activity_id`, `type_uid`, `time`, `severity_id`, `metadata.version`
-  and `metadata.product`, and carries the schema described in 2b. Source fields the mapping does not place go to
+  and `metadata.product`. It attaches no record schema (see 2b). Source fields the mapping does not place go to
   `unmapped` with their original path (invariant 6).
 - A value the target cannot hold fails the record to the DLQ with `ocsf.<family>.<field>_unconvertible`. A record
   whose event type the pack does not know maps to the Base Event class (0) with everything in `unmapped`, counted per
@@ -555,9 +560,10 @@ the sections above are not rewritten, so read this section with them.
 - The fully typed OCSF object graph exceeds `conduit-commons`' Avro complexity limit. The generated record schemas are
   typed to object depth 4; deeper objects, `json_t` values and generic objects are JSON-encoded strings, so nothing is
   lost, but a Security Lake query on a path deeper than four objects reads a JSON string.
-- Records carry `unmapped` and the deeper values as JSON objects; the schema declares strings. **The Security Lake
-  writer (section 2b) does the JSON encoding** when it writes typed Parquet, so mapping packs and the validator keep
-  working on plain structured records.
+- Records carry `unmapped` and the deeper values as JSON objects; the generated schema declares strings. So packs
+  attach no record schema, and **the Security Lake writer (section 2b) derives the schema from `metadata.version` and
+  `class_uid` and does the JSON encoding** when it writes typed Parquet. Mapping packs and the validator keep working
+  on plain structured records, and SIEM destinations receive `unmapped` as an object.
 - The validator refuses a repeated JSON key at any depth (`ocsf.validate.payload_invalid`): `encoding/json` keeps the
   last value, and a parser that keeps the first would read a value nobody validated.
 - OCSF `constraints` (`at_least_one`, `just_one`) and observables are not checked yet; extensions fail as unknown
