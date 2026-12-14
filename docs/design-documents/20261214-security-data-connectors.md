@@ -112,7 +112,7 @@ with a Security Lake writer). None of them states an end-to-end ack contract tha
 | P4 | Security Lake custom sources take Parquet objects, one OCSF event class per object, under `ext/<source>/region=<r>/accountId=<id>/eventDay=<YYYYMMDD>/` (UTC day), zstd preferred, data pages up to 1 MB uncompressed, row groups up to 256 MB. | AWS, "Collecting data from custom sources in Security Lake" | Security Lake layout |
 | P5 | Security Lake custom sources accept OCSF 1.3 and earlier. | same AWS page ("OCSF version 1.3 and earlier") | D4 |
 | P6 | The latest OCSF release is 1.10.0 (2026-11-20). 1.9.0 deprecated Account Change (3001) for User Management (3007). So a Security Lake build cannot emit 3007. | `ocsf/ocsf-schema` releases | version pinning |
-| P7 | RELP acknowledges each message to the sender, which resends unacknowledged messages after a reconnect. The sender's guarantee across its own restart needs a disk-assisted queue in rsyslog. | **UNVERIFIED**: verify against rsyslog in a container | syslog sender profile |
+| P7 | **Verified 2026-12-14, second half false.** rsyslog 8.2610.0 with librelp 1.15.0: when the receiver dies, `omrelp` resends every unacknowledged message, but only once it next has a message to send. When rsyslog itself restarts (SIGTERM or SIGKILL), messages already sent and not yet acknowledged are lost with every action queue type (in-memory, disk-assisted with `saveOnShutdown`, pure disk with `checkpointInterval=1`): they live only in librelp's in-memory send window. Messages still queued and not yet sent survive SIGTERM with a disk-assisted queue and SIGKILL with a pure disk queue. | 11 scenarios against rsyslog in a container; harness and raw output in the syslog connector's `test/p7/` and `docs/premises.md` | RELP admission, D11 |
 | P8 | SaaS audit APIs keep events for a bounded window, and some publish events late. Each vendor either offers a cursor ordered by publish or ingest time, or documents a maximum publish delay, or neither. | **UNVERIFIED**: per vendor, in each source's PR | poll admission rule |
 | P9 | Splunk HEC rejects a batch with a bad event as 400 with `invalid-event-number`: events before it are indexed and the rest are not. Whether that response carries an `ackId` is unknown. | **UNVERIFIED**: reviewer reading of Splunk docs; verify in a container | HEC partial failure |
 | P10 | OpenTelemetry exporters retry for a bounded time, and their sending queue is in memory unless a persistent storage extension is configured. | **UNVERIFIED**: verify against the Collector and one SDK | OTLP sender profiles |
@@ -136,16 +136,19 @@ with a Security Lake writer). None of them states an end-to-end ack contract tha
   says so. Octet counting has no such ambiguity.
 - **The ack rule per transport.**
   - RELP: the source sends the RELP response for a message only after `Source.Ack` for its record. A Conduit crash
-    leaves the message unacknowledged and the sender resends it (P7). The sender's own crash loses its in-memory queue;
-    the connector cannot see the sender's queue type or retry limit, so a `sender.profile` is required, as in the HTTP
-    family core. A profile declares queue durability and retry window; only a durable queue with unbounded retry
-    (rsyslog `resumeRetryCount=-1`) or a retry window of at least `minSenderRetryWindow` is admitted:
-    `rsyslog-disk-queue`, and `custom` with both declared. Others: `syslog.sender_cannot_replay`. As with the HTTP
-    family core, an outage longer than the declared retry window loses data at the sender; the docs say so, and the
-    profile is how the operator states that window.
+    leaves the message unacknowledged and the sender resends it when it next has traffic (P7). **A sender restart
+    loses every message in its RELP send window** (P7): rsyslog keeps that window only in memory, whatever its queue
+    type. Because the source holds each response until `Source.Ack`, up to the sender's window of messages is in that
+    state whenever the pipeline is behind. No sender profile closes this, so RELP, like TCP and UDP, is an
+    unacknowledged transport for sender restarts: **refused unless `transport.allowSenderWindowLoss: true`** is named
+    (`syslog.relp_window_unprotected`), and its documentation states the loss (up to `windowSize` messages per sender
+    restart). What RELP still gives over TCP: no loss on a Conduit crash or a network break. A `sender.profile` is
+    still required, for the queue and retry window: messages still queued at the sender survive its restart only with
+    a pure disk queue (SIGKILL) or a disk-assisted one (SIGTERM), and an outage longer than the retry window loses data
+    at the sender (`syslog.sender_cannot_replay`). Decision D11 covers the remedy.
   - TCP and TLS: syslog over TCP has no application ack. A Conduit crash loses what Conduit had read but not acked.
     **Refused unless `transport.allowUnacknowledged: true`** (`syslog.transport_unacknowledged`, naming RELP as the
-    alternative).
+    narrower alternative: it loses only on a sender restart).
   - UDP: the same rule. When opted in, the source exports the socket's overflow counter (`SO_RXQ_OVFL` on Linux) as
     `conduit_syslog_udp_socket_overflow_total`. That counts drops at the socket buffer only. Loss on the network is not
     observable, and the opt-in's documentation says so. On a platform without the counter, Open refuses UDP
@@ -499,6 +502,7 @@ open an issue on the source's repository when a vendor's API drifts.
 | Conduit killed mid-batch (any source) | Unacked records are redelivered by the upstream (RELP sender, SQS, webhook or OTLP sender) or re-read from the position | chaos tests per source; duplicates allowed |
 | Syslog over TCP or UDP | Loss on crash or overload. Refused unless named; when named, socket overflow is counted, network loss is not observable | `syslog.transport_unacknowledged`; `conduit_syslog_udp_socket_overflow_total` |
 | Non-transparent syslog framing | Refused unless named; when named, continuation frames fail and head fragments pass truncated | `syslog.framing_ambiguous`, `syslog.frame_invalid` |
+| RELP sender restarts with messages in its send window | Those messages lost (P7). RELP refused unless the loss is named | `syslog.relp_window_unprotected` |
 | RELP or OTLP sender with an in-memory queue or a short retry window | Loss at the sender. Refused unless the profile declares a durable queue and long enough retry, or the opt-in is named | `syslog.sender_cannot_replay`, `otlp.sender_cannot_replay` |
 | OTLP ack slower than the client's export timeout | Refused at Open; at run time a retryable error, never success | `otlp.ack_timeout_exceeds_deadline` |
 | S3 object reader fails partway | Object to the DLQ with the offset; never emitted as complete | `s3.reader.<format>_failed` |
@@ -533,7 +537,8 @@ open an issue on the source's repository when a vendor's API drifts.
 
 Each connector's own design section repeats its rows with test names.
 
-- **Syslog:** sender restarts (RELP: resends; durability depends on the declared profile); sender switches receiver;
+- **Syslog:** sender restarts (RELP: its send window is lost, P7; queued messages survive only with the declared disk
+  queue); sender switches receiver;
   TLS certificate rotates.
 - **S3 notifications:** queue purged (reconciliation); redrive policy added later (periodic check); retention shortened
   (periodic check); notification removed or redirected (`unrouted`); permissions to read routing removed
@@ -583,7 +588,8 @@ Each connector's own design section repeats its rows with test names.
 - **Every source:** acceptance v2; kill -9 mid-batch with a check that every upstream message is either acked after
   its record was written or redelivered; a `// guard:` for each fail-closed check, with the test that kills its
   mutant.
-- **Syslog:** RELP against rsyslog in a container, with and without a disk-assisted queue (P7); fuzz targets for the
+- **Syslog:** RELP against rsyslog in a container (the P7 harness): Conduit killed mid-stream with every message
+  redelivered after a trigger message, and a sender restart reported as the stated window loss; fuzz targets for the
   5424 and 3164 parsers and both framers; a split-message test for non-transparent framing.
 - **S3:** fuzz targets for every reader; LocalStack or MinIO with SQS for object missing, redrive policy, retention
   exceeded, routing removed and unverifiable, visibility past the ceiling (receipt handle replaced), a purge of a
@@ -660,6 +666,13 @@ Not taken from that message:
 
 - **D6 (paid test accounts):** spends money. Until DeVaris names accounts, testing uses containers, recorded fixtures
   and free tiers only.
+- **D11 (RELP sender-window loss, found by P7 on 2026-12-14):** no rsyslog setting protects the RELP send window
+  across a sender restart. (a) Admit RELP only with `transport.allowSenderWindowLoss: true`, stating the loss
+  (proposed now; consistent with D2). (b) Admit no rsyslog sender; RELP only for senders shown to persist their
+  window. (c) A Conduit-side durable spool: write each message ahead to local disk with fsync and send the RELP
+  response at once. That shrinks the window to the fsync time but does not close it, and it is a new data-path
+  subsystem (Tier 1, its own design; the HTTP family core design prices the same spool for webhooks). Proposed: (a)
+  now, (c) as a later design shared with webhooks if users need it. Needs DeVaris's written acceptance on this PR.
 - **D10 (off-template object with a lost notification):** the two-fault residual in _Reconciliation_. Proposed:
   accept it for producers with a fixed write-time layout (CloudTrail, VPC flow logs, Logpush), declared per producer
   in the source's configuration; any other producer must use a prefix small enough to list in full (no template), or
