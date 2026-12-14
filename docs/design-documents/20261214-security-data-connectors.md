@@ -228,9 +228,13 @@ the queue checks. So reconciliation is **on by default**, and it works from a **
     `eventTime` date by more than `reconcile.templateTolerance` (default one day), earlier or later, the source stops
     with `s3.reconcile.template_mismatch`. CloudTrail writes by delivery time, so its layout passes.
   - Each pass lists every date prefix from `date(W - margin) - tolerance` to `date(now) + tolerance`, and selects
-    objects by `LastModified` at or after `W - margin`, not by the key's date. Any object written after `W - margin`
-    has a key date within the tolerance of its write date (enforced by the check above), so its prefix is in the
-    listed range: a late key in yesterday's prefix and a forward-dated key in tomorrow's are both listed.
+    objects by `LastModified` at or after `W - margin`, not by the key's date. An object whose key date is within the
+    tolerance of its write date is in the listed range: a late key in yesterday's prefix and a forward-dated key in
+    tomorrow's are both listed.
+  - The check runs on every notified key, so it samples the producer's behaviour; it cannot see an object whose
+    notification was lost, which is the object reconciliation exists for. A miss therefore needs two faults at once:
+    a producer that writes one object outside the tolerance while its notified objects conform, and that object's
+    notification lost. Closing it means listing the whole bucket. This residual is put to DeVaris as D10.
   - Tests, one per direction: a key written today into yesterday's prefix with its notification dropped, and a key
     written today into tomorrow's prefix with its notification dropped; each is delivered by reconciliation, and each
     fails when the listed range is cut back to the key-date window.
@@ -656,6 +660,10 @@ Not taken from that message:
 
 - **D6 (paid test accounts):** spends money. Until DeVaris names accounts, testing uses containers, recorded fixtures
   and free tiers only.
+- **D10 (off-template object with a lost notification):** the two-fault residual in _Reconciliation_. Proposed:
+  accept it for producers with a fixed write-time layout (CloudTrail, VPC flow logs, Logpush), declared per producer
+  in the source's configuration; any other producer must use a prefix small enough to list in full (no template), or
+  Open refuses it with `s3.reconcile.unbounded_listing`. Needs DeVaris's written acceptance on this PR.
 - **D9 (publish-delay-only vendors):** its proposed option leaves a loss path when named, and CLAUDE.md requires
   DeVaris's written acceptance of that specific gap on this PR. Until then only vendors with an ordered cursor are
   built, and `poll.allowBoundedDelay` is not implemented.
