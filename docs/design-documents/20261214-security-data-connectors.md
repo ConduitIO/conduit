@@ -569,6 +569,46 @@ the sections above are not rewritten, so read this section with them.
 - OCSF `constraints` (`at_least_one`, `just_one`) and observables are not checked yet; extensions fail as unknown
   attributes.
 
+**S3 notification mode: corrections and the premises to verify before code (PR 0).**
+
+Two corrections to section 1b:
+
+- **The queue's oldest-message age.** Section 1b reads `ApproximateAgeOfOldestMessage` "while running" to raise
+  `s3.notification.retention_at_risk`. That is a CloudWatch metric, not a queue attribute. `GetQueueAttributes` does
+  not return it; its attribute names are `All`, `Policy`, `VisibilityTimeout`, `MaximumMessageSize`,
+  `MessageRetentionPeriod`, `ApproximateNumberOfMessages`, `ApproximateNumberOfMessagesNotVisible`,
+  `CreatedTimestamp`, `LastModifiedTimestamp`, `QueueArn`, `ApproximateNumberOfMessagesDelayed`, `DelaySeconds`,
+  `ReceiveMessageWaitTimeSeconds`, `RedrivePolicy`, `FifoQueue`, `ContentBasedDeduplication`, `KmsMasterKeyId`,
+  `KmsDataKeyReusePeriodSeconds`, `DeduplicationScope`, `FifoThroughputLimit`, `RedriveAllowPolicy` and
+  `SqsManagedSseEnabled` (Amazon SQS API Reference, `GetQueueAttributes`, fetched 2026-12-14; to be confirmed against
+  a real queue as N5 below). Reading the metric would need `cloudwatch:GetMetricData` and lags about a minute. The
+  source instead takes the oldest `SentTimestamp` among the messages it receives, together with
+  `ApproximateNumberOfMessages`. **This is a lower bound on the age of the oldest message in the queue**: the source
+  sees only the messages SQS hands it, and a message that has not been received yet can be older. The check is an
+  alert, not a stop, and reconciliation covers any message that expires, so a lower bound is enough for it; it must
+  not be read as the queue's true oldest age.
+- **An unparseable message.** Section 1b sends it "to the DLQ ... deleted only after the DLQ write is acked". A source
+  has no DLQ (see the SDK limits above). The source stops with `s3.notification.unparseable` and does not delete the
+  message. With a redrive policy and the redrive DLQ read as a second input, SQS moves the message after
+  `maxReceiveCount` receives and the source reads it from there, where it stops again; the operator removes it. With
+  the default `max-retries: -1` the pipeline loops between recovering and failing until then (#3791).
+
+Premises section 1b rests on, each to be verified against **real AWS** before the code that relies on it, and cited
+here with the region, the API call, the request ID and the redacted response; the responses become the test fixtures.
+LocalStack runs the CI behaviour tests and is never cited as evidence of AWS behaviour. Status: not verified yet; the
+AWS account to use is DeVaris's decision.
+
+| # | Premise | How it is verified | Relied on by |
+| --- | --- | --- | --- |
+| N1 | The message shapes: S3 to SQS directly; through SNS, with and without raw message delivery; through EventBridge; and the `s3:TestEvent` message S3 sends when a notification is configured | Configure each route on a test bucket, put one object, receive and record the message | intake (PR 2) |
+| N2 | Object keys in events are URL-encoded (`+` for a space); the `eventTime` format; `versionId` and `sequencer` are present in a versioned bucket; a writer cannot set `LastModified` | Put keys with spaces, `+` and non-ASCII characters; compare the event with `HeadObject` | intake, delivered set, reconciliation |
+| N3 | A completed multipart upload's event has the completion time as `eventTime` while its `LastModified` is the initiation time | Complete an upload some minutes after initiating it; compare | template check, multipart hold |
+| N4 | `ChangeMessageVisibility` cannot extend a message past 12 hours from its first receive; a message received again has a new receipt handle; whether the earlier handle can still delete it | A queue with a short visibility timeout; script receive, extend, expire, receive, delete with each handle | intake (visibility ceiling) |
+| N5 | `GetQueueAttributes` returns `RedrivePolicy` and `MessageRetentionPeriod` (not `ApproximateAgeOfOldestMessage`); `SentTimestamp` is returned per message; S3 refuses a FIFO queue as a notification destination | API calls on test queues | queue checks |
+| N6 | `GetBucketNotificationConfiguration` shapes for queue, topic and EventBridge targets; `AccessDenied` for a bucket in another account; routing through SNS can be proven with `ListSubscriptionsByTopic` and through EventBridge with `TestEventPattern` | API calls; a bucket policy that denies the call | route checks |
+| N7 | A standard queue can deliver one notification more than once | Documented by AWS; observed under a forced retry | delivered set |
+| N8 | CloudTrail, VPC flow logs and Logpush date their keys by delivery (write) time, not event time | Real objects: compare each key's date with its `LastModified` and the event times inside it, including across midnight UTC (D10) | `reconcile.producer` (one PR per producer) |
+
 ## Alternatives considered
 
 1. **A connector per vendor, written by hand.** Rejected: at one maintainer, hundreds of connectors are unmaintainable,
