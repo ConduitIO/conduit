@@ -580,8 +580,8 @@ Two corrections to section 1b:
   `CreatedTimestamp`, `LastModifiedTimestamp`, `QueueArn`, `ApproximateNumberOfMessagesDelayed`, `DelaySeconds`,
   `ReceiveMessageWaitTimeSeconds`, `RedrivePolicy`, `FifoQueue`, `ContentBasedDeduplication`, `KmsMasterKeyId`,
   `KmsDataKeyReusePeriodSeconds`, `DeduplicationScope`, `FifoThroughputLimit`, `RedriveAllowPolicy` and
-  `SqsManagedSseEnabled` (Amazon SQS API Reference, `GetQueueAttributes`, fetched 2026-12-14; to be confirmed against
-  a real queue as N5 below). Reading the metric would need `cloudwatch:GetMetricData` and lags about a minute. The
+  `SqsManagedSseEnabled` (Amazon SQS API Reference, `GetQueueAttributes`, fetched 2026-12-14). Verified on a real
+  queue (N5): asking for it answers `InvalidAttributeName`, "Unknown Attribute ApproximateAgeOfOldestMessage." Reading the metric would need `cloudwatch:GetMetricData` and lags about a minute. The
   source instead takes the oldest `SentTimestamp` among the messages it receives, together with
   `ApproximateNumberOfMessages`. **This is a lower bound on the age of the oldest message in the queue**: the source
   sees only the messages SQS hands it, and a message that has not been received yet can be older. The check is an
@@ -593,21 +593,39 @@ Two corrections to section 1b:
   `maxReceiveCount` receives and the source reads it from there, where it stops again; the operator removes it. With
   the default `max-retries: -1` the pipeline loops between recovering and failing until then (#3791).
 
-Premises section 1b rests on, each to be verified against **real AWS** before the code that relies on it, and cited
-here with the region, the API call, the request ID and the redacted response; the responses become the test fixtures.
-LocalStack runs the CI behaviour tests and is never cited as evidence of AWS behaviour. Status: not verified yet; the
-AWS account to use is DeVaris's decision.
+Two more corrections, found by the premise runs below:
 
-| # | Premise | How it is verified | Relied on by |
+- **A stale receipt handle still deletes.** Section 1b says the source replaces the receipt handle when a message is
+  received again, because "the old handle can no longer delete the message". On a real queue (N4) the first handle,
+  used after the message had been received a second time, deleted it (`DeleteMessage` succeeded, request
+  `bc4ec94f-cd98-5759-87e8-aad524363624`; the message was gone). The source still keeps the latest handle, as AWS
+  advises, but the design must not rely on an old handle failing: a handle the source holds for a message it has
+  finished with can delete a later receive of it. The source deletes a message only once every record of every
+  object it names is acked, whichever handle it holds then.
+- **The 12-hour visibility cap counts the time already spent.** `ChangeMessageVisibility` to 43200 s right after a
+  receive is refused ("Total VisibilityTimeout for the message is beyond the limit [43200 seconds]"), 43000 s is
+  accepted, and 10 s later 43195 s is refused while 43000 s is accepted (N4). So an extension is bounded by 43200 s
+  minus the time since the first receive, and the source must compute it, not ask for 12 hours.
+- **EventBridge keys are not URL-encoded; S3 and SNS keys are** (N2). The same key `a b+c ü.txt` arrives as
+  `a+b%2Bc+%C3%BC.txt` in the S3 event (direct and through SNS) and as `k l+m.txt` (unencoded) in the EventBridge
+  event's `detail.object.key`. Decoding is per envelope; decoding an EventBridge key would change a `+` into a space.
+
+Premises section 1b rests on, each verified against **real AWS** before the code that relies on it. The runs used a
+scoped IAM user in a single region (us-west-1); every resource had the prefix `conduit-s3notif-` and the tag
+`purpose=conduit-s3-notification-premises`, and all were deleted afterwards. Account IDs, ARNs, principal IDs and IP
+addresses are redacted in the recorded responses, which become the test fixtures in the intake PR. LocalStack runs
+the CI behaviour tests and is never cited as evidence of AWS behaviour. Runs: 2026-12-15, boto3 1.45.0.
+
+| # | Premise | Result (us-west-1, 2026-12-15) | Relied on by |
 | --- | --- | --- | --- |
-| N1 | The message shapes: S3 to SQS directly; through SNS, with and without raw message delivery; through EventBridge; and the `s3:TestEvent` message S3 sends when a notification is configured | Configure each route on a test bucket, put one object, receive and record the message | intake (PR 2) |
-| N2 | Object keys in events are URL-encoded (`+` for a space); the `eventTime` format; `versionId` and `sequencer` are present in a versioned bucket; a writer cannot set `LastModified` | Put keys with spaces, `+` and non-ASCII characters; compare the event with `HeadObject` | intake, delivered set, reconciliation |
-| N3 | A completed multipart upload's event has the completion time as `eventTime` while its `LastModified` is the initiation time | Complete an upload some minutes after initiating it; compare | template check, multipart hold |
-| N4 | `ChangeMessageVisibility` cannot extend a message past 12 hours from its first receive; a message received again has a new receipt handle; whether the earlier handle can still delete it | A queue with a short visibility timeout; script receive, extend, expire, receive, delete with each handle | intake (visibility ceiling) |
-| N5 | `GetQueueAttributes` returns `RedrivePolicy` and `MessageRetentionPeriod` (not `ApproximateAgeOfOldestMessage`); `SentTimestamp` is returned per message; S3 refuses a FIFO queue as a notification destination | API calls on test queues | queue checks |
-| N6 | `GetBucketNotificationConfiguration` shapes for queue, topic and EventBridge targets; `AccessDenied` for a bucket in another account; routing through SNS can be proven with `ListSubscriptionsByTopic` and through EventBridge with `TestEventPattern` | API calls; a bucket policy that denies the call | route checks |
-| N7 | A standard queue can deliver one notification more than once | Documented by AWS; observed under a forced retry | delivered set |
-| N8 | CloudTrail, VPC flow logs and Logpush date their keys by delivery (write) time, not event time | Real objects: compare each key's date with its `LastModified` and the event times inside it, including across midnight UTC (D10) | `reconcile.producer` (one PR per producer) |
+| N1 | The message shapes: S3 to SQS directly; through SNS, with and without raw message delivery; through EventBridge; and the `s3:TestEvent` message | **Verified.** Direct and SNS raw: `{"Records":[...]}`. SNS without raw delivery: an SNS envelope (`Type`, `MessageId`, `TopicArn`, `Subject`, `Message`, `Timestamp`, signature fields) whose `Message` is the S3 event as a JSON string. EventBridge: `version`, `id`, `detail-type` `Object Created`, `source` `aws.s3`, `time` (whole seconds), `detail.object` with `key`, `size`, `etag`, `version-id`, `sequencer`. `s3:TestEvent` (`Service`, `Event`, `Time`, `Bucket`, `RequestId`, `HostId`) reaches the direct and the SNS routes when the configuration is written, not EventBridge | intake |
+| N2 | Keys in events are URL-encoded; the `eventTime` format; `versionId` and `sequencer` in a versioned bucket; a writer cannot set `LastModified` | **Verified, with the EventBridge difference above.** `eventTime` `2026-12-15T07:07:04.150Z` (milliseconds) in S3 events. `versionId` and `sequencer` present. `PutObject` has no `LastModified` parameter, and a `CopyObject` of an object gets its own `LastModified` (copy `07:07:06`, source `07:07:05`; event `ObjectCreated:Copy`) | intake, delivered set, reconciliation |
+| N3 | A completed multipart upload: `eventTime` is completion, `LastModified` is initiation | **Verified.** Initiated `07:07:05`, completed 70 s later: `HeadObject` and the versions listing say `LastModified` `07:07:06`; the event `ObjectCreated:CompleteMultipartUpload` says `eventTime` `07:08:15.834Z` | template check, multipart hold |
+| N4 | The 12-hour visibility cap; a new receipt handle on a second receive; whether the earlier handle still deletes | **Verified, two corrections above.** Second receive: same `MessageId`, new receipt handle, `ApproximateReceiveCount` 2. The old handle deleted the message | intake (visibility ceiling) |
+| N5 | `GetQueueAttributes` returns `RedrivePolicy` and `MessageRetentionPeriod`, not `ApproximateAgeOfOldestMessage`; `SentTimestamp` per message; S3 refuses a FIFO destination | **Verified.** `All` returned `RedrivePolicy` (`{"deadLetterTargetArn":...,"maxReceiveCount":5}`) and `MessageRetentionPeriod` `3600`; `ApproximateAgeOfOldestMessage`: `InvalidAttributeName` (request `d4c6c650-527c-5590-9bf1-a5cabba0b4ed`). `SentTimestamp` is epoch milliseconds. A FIFO queue as a destination: `InvalidArgument`, "FIFO SQS queues are not supported." (request `EX2BZF54FBBYVR34`) | queue checks |
+| N6 | `GetBucketNotificationConfiguration` shapes; `AccessDenied` when the call is denied; routing through SNS and EventBridge can be proven | **Verified.** The configuration has `QueueConfigurations`, `TopicConfigurations` and `EventBridgeConfiguration` (an empty object when on). Denied by a bucket policy: HTTP 403 `AccessDenied` (request `BTHRY8BRZPWP0ZZ8`). `ListSubscriptionsByTopic` lists both SQS subscriptions. `TestEventPattern` with the rule's pattern and the recorded event: `true`; the same event with another key: `false` (requests `38d82fad-9b94-4d75-9924-c002a4698220`, `7e6cc0df-7ea7-4de7-a5c8-05a34cf7739b`). A bucket in another account was not tried | route checks |
+| N7 | A standard queue can deliver one notification more than once | **Mechanism verified, duplicates documented only.** A message not deleted before its visibility ends is received again (`ApproximateReceiveCount` 1, then 2, same `MessageId`). A true duplicate (one send, two deliveries while the first is still invisible) cannot be forced; AWS documents it for standard queues, so the source dedups by (key, version id) | delivered set |
+| N8 | CloudTrail, VPC flow logs and Logpush date their keys by delivery (write) time | CloudTrail: **verified within one day, not across midnight.** A single-region trail wrote three objects under `AWSLogs/<account>/CloudTrail/us-west-1/2026/12/15/`; each key's date matches the object's `LastModified` date. The time in the file name is a five-minute delivery window, not the write time, and can be after it: `..._20261215T0720Z_....json.gz` was written at `07:19:02` with events `07:14:04` to `07:18:05`, and `..._20261215T0715Z_....json.gz` at `07:18:06` with an event at `07:13:10`. So the layout follows delivery time to within minutes, which `reconcile.templateTolerance` (one day) covers. No delivery crossed midnight UTC, so a key dated the day before its write was not observed either way; `cloudtrail` stays refused (`producer_unverified`) until a capture spans 00:00 UTC. VPC flow logs: **not verified**; a VPC with no instance carries no traffic, so it writes no flow-log objects, and launching one was outside the approved scope. Logpush: **not verified** (no account, D6); stays refused | `reconcile.producer` |
 
 ## Alternatives considered
 
