@@ -110,7 +110,7 @@ with a Security Lake writer). None of them states an end-to-end ack contract tha
 | P1 | Splunk HEC answers 200 when data "appears to be valid", before indexing. Indexer acknowledgment (`useACK=true` per token) returns an `ackID`, polled on `/services/collector/ack` with a channel GUID. A `true` means the data was replicated, not that it parsed. | Splunk docs, "About HTTP Event Collector Indexer Acknowledgment" (Enterprise 10.6) | HEC preset ack rule; **verified 2026-12-14** against splunk/splunk 10.6.2.5 (http#114): a `true` is reported once, then the id reads `false`; a token without `useACK` returns no ackId |
 | P2 | Indexer acknowledgment is supported in Splunk Enterprise only. Splunk Cloud supports it for Kinesis Firehose. | same page (`AboutHECIDXAck`, LATEST) | D3 |
 | P3 | Azure Monitor's HTTP Data Collector API lost support on 2026-09-14. The replacement is the Logs Ingestion API (DCR, optional DCE, Entra ID OAuth), with a limit of 1 MB per call. | Microsoft Learn, "Migrate from the HTTP Data Collector API to the Logs Ingestion API" | Sentinel preset targets the Logs Ingestion API only |
-| P4 | Security Lake custom sources take Parquet objects, one OCSF event class per object, under `ext/<source>/region=<r>/accountId=<id>/eventDay=<YYYYMMDD>/` (UTC day), zstd preferred, data pages up to 1 MB uncompressed, row groups up to 256 MB. | AWS, "Collecting data from custom sources in Security Lake" | Security Lake layout |
+| P4 | Security Lake custom sources take Parquet objects, one OCSF event class per object, under `ext/<source>/region=<r>/accountId=<id>/eventDay=<YYYYMMDD>/` (UTC day), zstd preferred, data pages up to 1 MB uncompressed, row groups up to 256 MB. | AWS, "Collecting data from custom sources in Security Lake" | Security Lake layout; **verified 2026-12-15, path corrected**: the location has a source-version segment, `ext/<source>/<sourceVersion>/region=...` (SL1 below) |
 | P5 | Security Lake custom sources accept OCSF 1.3 and earlier. | same AWS page ("OCSF version 1.3 and earlier") | D4 |
 | P6 | The latest OCSF release is 1.10.0 (2026-11-20). 1.9.0 deprecated Account Change (3001) for User Management (3007). So a Security Lake build cannot emit 3007. | `ocsf/ocsf-schema` releases; the 1.10.0 release is tagged `1.10` upstream (commit 2d20903), 1.3.0 is tagged `1.3.0` (c8bde8c) | version pinning |
 | P7 | **Verified 2026-12-14, second half false.** rsyslog 8.2610.0 with librelp 1.15.0: when the receiver dies, `omrelp` resends every unacknowledged message, but only once it next has a message to send. When rsyslog itself restarts (SIGTERM or SIGKILL), messages already sent and not yet acknowledged are lost with every action queue type (in-memory, disk-assisted with `saveOnShutdown`, pure disk with `checkpointInterval=1`): they live only in librelp's in-memory send window. Messages still queued and not yet sent survive SIGTERM with a disk-assisted queue and SIGKILL with a pure disk queue. | 11 scenarios against rsyslog in a container; harness and raw output in the syslog connector's `test/p7/` and `docs/premises.md` | RELP admission, D11 |
@@ -363,17 +363,44 @@ writes string columns today) and **zstd**. The layout does not ship before both.
   middleware, on by default, would infer and register a new schema version under the same subject whenever a record's
   structured `unmapped` did not fit the string-typed field, silently replacing the OCSF schema (review of #3799,
   2026-12-14).
-- One OCSF class per object, partitioned `ext/<source>/region=<r>/accountId=<id>/eventDay=<YYYYMMDD>` by the record's
-  own UTC event time (P4). A record whose `class_uid` has no configured custom source: `securitylake.class_unrouted`.
-  No parseable event time: `securitylake.time_missing` (never ingest time). `metadata.version` newer than 1.3 (P5):
-  `securitylake.ocsf_version_unsupported`.
+- One OCSF class per object, partitioned
+  `ext/<source>/<sourceVersion>/region=<r>/accountId=<id>/eventDay=<YYYYMMDD>` by the record's own UTC event time.
+  The `<sourceVersion>` segment is part of the location Security Lake returns for a custom source, and the provider
+  role can write only under it (SL1, corrected from P4). A record whose `class_uid` has no configured custom source:
+  `securitylake.class_unrouted`. No parseable event time: `securitylake.time_missing` (never ingest time).
+  `metadata.version` other than the built-in 1.3.0 schema: `securitylake.schema_missing` (newer than 1.3:
+  `securitylake.ocsf_version_unsupported`, P5).
+- **The writer enforces class and version; the lake does not.** A custom source is created for one class, but an
+  object of another class or another OCSF version under its location is accepted: the Glue crawler merges the
+  schemas into the source's table and the rows are queryable there (SL5, SL6). So these refusals are the only
+  guard, and they fail closed.
+- **`accountId`** comes from the configuration (decided 2026-12-15). A record whose `cloud.account.uid` is set and
+  differs is refused with `securitylake.account_mismatch`; a record with no account goes to `accountId=external`, as
+  AWS advises for data from outside AWS.
+- **Objects are cut by time and size**, default 5 minutes or 256 MB (decided 2026-12-15): small objects work but are
+  expensive, since typed OCSF has thousands of leaf columns and a 5-row object is about 0.9 MB (SL3). A connector
+  cannot hold records across `Write` calls without acking them, so the window is the SDK's batching:
+  `sdk.batch.delay` (time) and `sdk.batch.size` (count), and the writer cuts the batch it is handed into objects of at
+  most 256 MB. On arch-v2 the engine batches the destination with the same settings. No engine or SDK ack timeout
+  shorter than the window was found (`pkg/` searched for ack timeouts; none). The SDK bounds the flush at `Stop` to
+  one minute (`conduit-connector-sdk` v0.18.2 `destination.go`, `stopTimeout`): records still held when it expires
+  are not acked and are delivered again after the restart, never lost.
+- **No Open probe under the lake location.** The `s3` destination's conditional-write probe writes
+  `<prefix>/.conduit-probe/<uuid>` and deletes it. Under a custom source's location the provider role cannot delete
+  (it has `PutObject`, `GetObject`, `PutObjectAcl` only), and the lake's lifecycle rule covers only
+  `ext/<source>/<sourceVersion>/region=`, so every Open would leave a probe object that never expires (SL8). The
+  layout does not probe. Whether the writer still sends `If-None-Match` (AWS S3 enforces it) is decided in its PR,
+  with a test against S3.
 - Ack: when the object holding the record has been written. Object commit comes from the object-storage family.
 - **Credentials.** Security Lake gives each custom source a role to assume, with an external ID. `s3` has no
   assume-role settings today, so this adds `aws.assumeRole.arn` and `aws.assumeRole.externalId` (new configuration
   surface, documented and validated like the rest). Assuming the role needs base credentials. A standalone `s3` gets
   none from the host: ambient credentials, including web identity (IRSA) and instance profiles, are the AWS default
   chain, which only `builtin:s3` may use (`docs/operations/ambient-credentials.md`; anything else refuses with
-  `connector.ambient_credentials_disabled`). So a standalone build needs static base keys. Decision D8.
+  `connector.ambient_credentials_disabled`). So a standalone build needs static base keys. Decision D8. The provider
+  role's `MaxSessionDuration` is one hour, so the writer refreshes the assumed credentials; deleting the custom source
+  deletes the role and invalidates sessions already issued (`InvalidAccessKeyId`), which the writer reports as
+  `auth_rejected` (SL7).
 
 #### 2c. Lakes
 
@@ -646,6 +673,36 @@ the CI behaviour tests and is never cited as evidence of AWS behaviour. Runs: 20
 | N7 | A standard queue can deliver one notification more than once | **Mechanism verified, duplicates documented only.** A message not deleted before its visibility ends is received again (`ApproximateReceiveCount` 1, then 2, same `MessageId`). A true duplicate (one send, two deliveries while the first is still invisible) cannot be forced; AWS documents it for standard queues, so the source dedups by (key, version id) | delivered set |
 | N8 | CloudTrail, VPC flow logs and Logpush date their keys by delivery (write) time | CloudTrail: **verified within one day, not across midnight.** A single-region trail wrote three objects under `AWSLogs/<account>/CloudTrail/us-west-1/2026/12/15/`; each key's date matches the object's `LastModified` date. The time in the file name is a five-minute delivery window, not the write time, and can be after it: `..._20261215T0720Z_....json.gz` was written at `07:19:02` with events `07:14:04` to `07:18:05`, and `..._20261215T0715Z_....json.gz` at `07:18:06` with an event at `07:13:10`. So the layout follows delivery time to within minutes, which `reconcile.templateTolerance` (one day) covers. No delivery crossed midnight UTC, so a key dated the day before its write was not observed either way; `cloudtrail` stays refused (`producer_unverified`) until a capture spans 00:00 UTC. VPC flow logs: **not verified**; a VPC with no instance carries no traffic, so it writes no flow-log objects, and launching one was outside the approved scope. Logpush: **not verified** (no account, D6); stays refused | `reconcile.producer` |
 
+**Security Lake: corrections and the premises verified before code (PR 0).**
+
+Section 2b now states the corrected behaviour; the table keeps the evidence. The runs enabled Security Lake in one
+region (us-west-1) of an account where it had never been enabled (`ListDataLakes` over all 17 Security Lake regions
+answered `[]` first), with no AWS-native sources, and created one custom source, `conduit-seclake-auth`, for the
+AUTHENTICATION class. Objects were written as that source's provider role, assumed with its external ID, as typed
+Parquet produced by the `s3` writer's own path (`typedparquet.CompileColumns` over `ocsf.AvroSchema`, OCSF 1.3.0,
+class 3002), then crawled with the source's Glue crawler and queried with Athena. A scoped IAM user did all of it; the
+data lake, the custom source, the buckets, the roles, the Glue database and the Lake Formation settings were removed
+or restored afterwards (the three service-linked roles stay). Account IDs, ARNs and the lake bucket's id are
+redacted. Runs: 2026-12-15, boto3 1.45.0.
+
+| # | Premise | Result (us-west-1, 2026-12-15) | Relied on by |
+| --- | --- | --- | --- |
+| SL1 | The custom source's location and what the provider role may write | **Corrected.** `CreateCustomLogSource` returns the location `s3://aws-security-data-lake-us-west-1-<uid>/ext/conduit-seclake-auth/1.0/`: a `<sourceVersion>` segment that P4 and section 2b did not have. The provider role `AmazonSecurityLake-Provider-<source>-<region>` (boundary `AmazonSecurityLakePermissionsBoundary`) allows `s3:PutObject`, `s3:GetObject`, `s3:PutObjectAcl` on `ext/<source>/1.0/*` and `ListBucket`, `GetBucketLocation` on the bucket; no `DeleteObject`. Writing without the version segment, or under another source: `AccessDenied` (requests `7H9B2HNMZ3JD66YG`, `7H93ZG1MXSTYGKJQ`) | layout path, Open probe |
+| SL2 | Partitions `region=`, `accountId=`, `eventDay=`, and when new data is queryable | **Verified.** Objects under `region=us-west-1/accountId=<account>/eventDay=20261215/`, `accountId=external/...` and a backdated `eventDay=20261210/` became Glue partitions (keys `region`, `accountid`, `eventday`) and Athena counted their rows (query `2e20c5a8-1389-498c-a826-c161e61ba72c`). A new partition appeared about 2.5 minutes after its object was written **without a crawler run** (the crawler's last run did not change); new columns appear only when the crawler runs | partition layout, `accountId` |
+| SL3 | Object format: Parquet codec, object name, size | **Verified.** zstd and snappy objects both read in Athena. An object without the `.parquet` extension was crawled and read. Typed OCSF 1.3.0 Authentication (51 top-level columns, thousands of leaves) costs about 0.9 MB for 5 rows, so many small objects are expensive; the AWS guidance (objects every 5 minutes to 1 day, or above 256 MB) is followed by the time-and-size window in section 2b | object cut |
+| SL4 | The crawler's table types from our typed Parquet | **Verified.** 51 columns: `time` `bigint`, `unmapped` `map<string,string>`, objects as `struct<...>` to depth 4, enums as `int`/`string`. Athena returned `unmapped['vendor.field']` as the exact JSON string written (query `65984c67-3fb7-4cdc-96b4-d2516c99758d`) | schema derivation, `unmapped` |
+| SL5 | Mixed OCSF versions in one source | **The lake accepts them.** An OCSF 1.10.0 object of the same class (84 columns) under the 1.3 source was crawled into the same table, which grew to 85 columns (`CombineCompatibleSchemas`, `UPDATE_IN_DATABASE`), and its rows were returned with `metadata.version` `1.10.0` (query `afe65335-e528-4e5b-89e8-9b81f1550f61`). So only the writer can refuse versions | `securitylake.ocsf_version_unsupported`, `schema_missing` |
+| SL6 | Another class under a source created for one class | **The lake accepts it.** A class 3001 object under the AUTHENTICATION source was crawled into its table and counted (5 rows, partition `eventDay=20261214`). So only the writer routes classes | `securitylake.class_unrouted` |
+| SL7 | Provider role credentials, encryption headers | **Verified.** Trust: the account root with `sts:ExternalId`; a wrong or missing external ID: `AccessDenied` (request `aec681a5-10f5-46f5-9d01-8292d552b40e`). `MaxSessionDuration` 3600; 7200 s: `ValidationError`. Bucket default encryption AES256 with a bucket key, SSE-C blocked. Explicit `AES256`, `aws:kms` (AWS-managed key) and ACL `bucket-owner-full-control` writes were accepted and readable. Custom source deleted while a session was held: the next write failed `InvalidAccessKeyId` (request `15NPX056CJATTVQR`) and a new `AssumeRole` `AccessDenied`. A customer-managed KMS key was not tried | credentials, `auth_rejected` |
+| SL8 | The `s3` destination's Open probe under the location | **It leaks.** The probe write succeeded (request `7H9B6THDCSCX1C5A`); its delete: `AccessDenied`. The lifecycle rule covers `ext/<source>/1.0/region=` only, so the probe never expires. Athena does not read it (it is outside the partitions) | no probe in the layout |
+| SL9 | Lake retention | **By write time.** The rule Security Lake writes for a custom source is an S3 lifecycle rule (`Expiration Days` and `NoncurrentVersionExpiration` on `ext/<source>/1.0/region=`), so an object expires that many days after it was written, whatever its `eventDay`. A late event written today lives the full retention from today | open decision D12 |
+| SL10 | Every OCSF 1.3.0 class compiles to typed Parquet | **Verified locally.** `typedparquet.CompileColumns(ocsf.AvroSchema(uid))` succeeds for all 65 classes of OCSF 1.3.0 (the depth-4 named-record references are not treated as recursion). The layout's tests keep this for every class | schema derivation |
+
+Not covered on AWS: a customer-managed KMS key on the lake bucket, an organization-level lake, a rollup region, and
+Security Lake's own conditional-write (`If-None-Match`) behaviour, which the layout's PR tests against S3. How a
+destination's refusal of one record reaches the DLQ (the nack path, classic and arch-v2) is an engine property, verified
+in the layout's PR against a local Conduit.
+
 ## Alternatives considered
 
 1. **A connector per vendor, written by hand.** Rejected: at one maintainer, hundreds of connectors are unmaintainable,
@@ -701,7 +758,7 @@ the CI behaviour tests and is never cited as evidence of AWS behaviour. Runs: 20
 | Splunk ack never turns `true` | Batch resent after `ack.timeout` | `conduit_http_ack_timeouts_total` |
 | OCSF value cannot be converted | Record to the DLQ | `ocsf.<family>.<field>_unconvertible` |
 | Unknown vendor event type | Base Event with everything in `unmapped` | `conduit_ocsf_unknown_type_total` |
-| Security Lake: no schema, wrong class, no event time, version above 1.3 | Record to the DLQ | `securitylake.*` codes above |
+| Security Lake: no schema, wrong class, no event time, version above 1.3, account mismatch | Record to the DLQ | `securitylake.*` codes above |
 | Credentials revoked | Stop | `<connector>.auth_rejected` |
 
 ### External-state catalogue (October rule)
@@ -718,8 +775,11 @@ Each connector's own design section repeats its rows with test names.
 - **SaaS APIs:** retention shrinks (`cursor_expired`); publish delay grows (`delay_bound_exceeded`); token rotated or
   tenant migrated (`auth_rejected`); event shape changes (unknown fields to `unmapped`, type changes fail the record).
 - **SIEMs:** index or table deleted (classified terminal); token revoked; quota exceeded (retryable, then stop).
-- **Security Lake:** custom source deleted or role trust changed (`auth_rejected`); Glue crawler not run (data written
-  but not queryable; checked by the reference pipeline's end-to-end test).
+- **Security Lake:** custom source deleted (the provider role goes with it; held sessions fail with
+  `InvalidAccessKeyId`) or role trust or external ID changed (`AccessDenied` on `AssumeRole`): `auth_rejected`, stop,
+  nothing acked (SL7). Lake disabled, or re-enabled with a new bucket: the write fails; the writer never recreates a
+  bucket. New columns are not queryable until the crawler runs (partitions appear without it, SL2); checked by the
+  reference pipeline's end-to-end test. The lake's lifecycle expires objects by write time (SL9; open decision D12).
 
 ## Upgrade and rollback
 
@@ -810,6 +870,13 @@ Each connector's own design section repeats its rows with test names.
   arrive with the built-in copy at the next Conduit release. (b) Extend the ambient-credential policy to signed
   registry plugins (a security change, Tier 1). (c) Ship the new `s3` modes built-in only, tied to Conduit releases.
   Proposed: (a) for early adopters, with (c) as the supported path; many security teams will not accept static keys.
+- **D12. Security Lake retention and late events.** The lake expires objects by write time (SL9), so a record is kept
+  for the configured retention from when it is written, whatever its event day. A late record written to an old
+  `eventDay` is therefore not deleted early; nothing written is lost before the retention the lake owner set. What
+  the writer cannot see is a lake whose retention is shorter than the delay the pipeline adds (a backlog older than
+  the retention is written, acked and kept for the full retention, so this does not cause loss either). Proposed:
+  no writer-side refusal; document the rule. The alternative is a writer setting that refuses records older than a
+  configured age. Open for DeVaris (raised 2026-12-15).
 - **D9. Vendors with only a publish-delay bound.** Proposed: refused by default, admitted with
   `poll.allowBoundedDelay: true` and the audit pass. The alternative is to support only vendors with an ordered
   cursor. Which vendors fall in each group is measured per vendor (P8). This is a loss path that remains when the
@@ -852,8 +919,20 @@ Answered on the PR by DeVaris, 2026-12-14
   documentation states the loss (up to `windowSize` messages per sender restart). Option (c) stays a possible later
   design shared with webhooks.
 
+Answered by DeVaris on 2026-12-15, for the Security Lake layout (section 2b):
+
+- **`accountId`:** from the configuration, with a mismatch check: a record whose `cloud.account.uid` differs is
+  refused with `securitylake.account_mismatch`; a record with no account goes to `external`.
+- **Object cut:** by time and size, default 5 minutes or 256 MB, acks only after the `PutObject` succeeds. No SDK or
+  engine timeout shorter than the window may exist on classic or arch-v2; if one does, Open refuses a longer window.
+  The chaos test kills mid-window and shows nothing held in it was acked.
+- **Dependency:** the writer imports `ocsf` from `conduit-processor-ocsf-validate` now; moving the package to
+  `conduit-commons` is a later change.
+- **Retention:** no writer-side refusal now; documented, and raised as D12.
+
 Still open:
 
+- **D12 (Security Lake retention and late events):** see _Open decisions_.
 - **D6 (paid test accounts):** spends money. Until DeVaris names accounts, testing uses containers, recorded fixtures
   and free tiers only.
 
