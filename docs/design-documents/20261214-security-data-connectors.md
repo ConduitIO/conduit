@@ -110,7 +110,7 @@ with a Security Lake writer). None of them states an end-to-end ack contract tha
 | P1 | Splunk HEC answers 200 when data "appears to be valid", before indexing. Indexer acknowledgment (`useACK=true` per token) returns an `ackID`, polled on `/services/collector/ack` with a channel GUID. A `true` means the data was replicated, not that it parsed. | Splunk docs, "About HTTP Event Collector Indexer Acknowledgment" (Enterprise 10.6) | HEC preset ack rule; **verified 2026-12-14** against splunk/splunk 10.6.2.5 (http#114): a `true` is reported once, then the id reads `false`; a token without `useACK` returns no ackId |
 | P2 | Indexer acknowledgment is supported in Splunk Enterprise only. Splunk Cloud supports it for Kinesis Firehose. | same page (`AboutHECIDXAck`, LATEST) | D3 |
 | P3 | Azure Monitor's HTTP Data Collector API lost support on 2026-09-14. The replacement is the Logs Ingestion API (DCR, optional DCE, Entra ID OAuth), with a limit of 1 MB per call. | Microsoft Learn, "Migrate from the HTTP Data Collector API to the Logs Ingestion API" | Sentinel preset targets the Logs Ingestion API only |
-| P4 | Security Lake custom sources take Parquet objects, one OCSF event class per object, under `ext/<source>/region=<r>/accountId=<id>/eventDay=<YYYYMMDD>/` (UTC day), zstd preferred, data pages up to 1 MB uncompressed, row groups up to 256 MB. | AWS, "Collecting data from custom sources in Security Lake" | Security Lake layout; **verified 2026-12-15, path corrected**: the location has a source-version segment, `ext/<source>/<sourceVersion>/region=...` (SL1 below) |
+| P4 | Security Lake custom sources take Parquet objects, one OCSF event class per object, under `ext/<source>/<sourceVersion>/region=<r>/accountId=<id>/eventDay=<YYYYMMDD>/` (UTC day), zstd preferred, data pages up to 1 MB uncompressed, row groups up to 256 MB. | AWS, "Collecting data from custom sources in Security Lake"; the `<sourceVersion>` segment is not on that page but is in the location `CreateCustomLogSource` returns | Security Lake layout; **verified 2026-12-15** (SL1 below; the first version of this premise lacked the version segment) |
 | P5 | Security Lake custom sources accept OCSF 1.3 and earlier. | same AWS page ("OCSF version 1.3 and earlier") | D4 |
 | P6 | The latest OCSF release is 1.10.0 (2026-11-20). 1.9.0 deprecated Account Change (3001) for User Management (3007). So a Security Lake build cannot emit 3007. | `ocsf/ocsf-schema` releases; the 1.10.0 release is tagged `1.10` upstream (commit 2d20903), 1.3.0 is tagged `1.3.0` (c8bde8c) | version pinning |
 | P7 | **Verified 2026-12-14, second half false.** rsyslog 8.2610.0 with librelp 1.15.0: when the receiver dies, `omrelp` resends every unacknowledged message, but only once it next has a message to send. When rsyslog itself restarts (SIGTERM or SIGKILL), messages already sent and not yet acknowledged are lost with every action queue type (in-memory, disk-assisted with `saveOnShutdown`, pure disk with `checkpointInterval=1`): they live only in librelp's in-memory send window. Messages still queued and not yet sent survive SIGTERM with a disk-assisted queue and SIGKILL with a pure disk queue. | 11 scenarios against rsyslog in a container; harness and raw output in the syslog connector's `test/p7/` and `docs/premises.md` | RELP admission, D11 |
@@ -377,20 +377,41 @@ writes string columns today) and **zstd**. The layout does not ship before both.
 - **`accountId`** comes from the configuration (decided 2026-12-15). A record whose `cloud.account.uid` is set and
   differs is refused with `securitylake.account_mismatch`; a record with no account goes to `accountId=external`, as
   AWS advises for data from outside AWS.
-- **Objects are cut by time and size**, default 5 minutes or 256 MB (decided 2026-12-15): small objects work but are
-  expensive, since typed OCSF has thousands of leaf columns and a 5-row object is about 0.9 MB (SL3). A connector
-  cannot hold records across `Write` calls without acking them, so the window is the SDK's batching:
-  `sdk.batch.delay` (time) and `sdk.batch.size` (count), and the writer cuts the batch it is handed into objects of at
-  most 256 MB. On arch-v2 the engine batches the destination with the same settings. No engine or SDK ack timeout
-  shorter than the window was found (`pkg/` searched for ack timeouts; none). The SDK bounds the flush at `Stop` to
-  one minute (`conduit-connector-sdk` v0.18.2 `destination.go`, `stopTimeout`): records still held when it expires
-  are not acked and are delivered again after the restart, never lost.
-- **No Open probe under the lake location.** The `s3` destination's conditional-write probe writes
+- **Objects are cut by time and size** (decided 2026-12-15): small objects work but are expensive, since typed OCSF
+  has thousands of leaf columns and a 5-row object is about 0.9 MB (SL3). A connector cannot hold records across
+  `Write` calls without acking them, so the time window is whatever batches records before `Write`, which differs per
+  engine; the writer cuts each batch it is handed into objects of at most **64 MiB** (below):
+  - **Classic engine.** The SDK batches: `sdk.batch.delay` (time, default 5 minutes for this layout) and
+    `sdk.batch.size` (count). The engine has no ack stall timeout on this path. At `Stop` the SDK waits up to one
+    minute for the last record and flushes for at most one more (`conduit-connector-sdk` v0.18.2 `destination.go`,
+    `stopTimeout`); records still unacked at `Teardown` are not acked and are delivered again after the restart.
+  - **arch-v2.** The funnel batches the destination itself with the pipeline's `sdk.batch.*` and sets the plugin's own
+    to 0 (`pkg/lifecycle-poc/funnel`). Records waiting in the funnel's window are not yet written, so the window's
+    length is not bounded by a timeout. What is bounded is the time between handing a flush to `Write` and its acks:
+    `destinationStallTimeout` (one minute, `destination_ahead.go`). On the synchronous paths (fan-out to several
+    destinations, the DLQ, the flush in `Close` at stop) each `Ack` wait is bounded by it; on the pipelined path it
+    fires when the write-ahead bound (`(maxInFlightFlushes+2)` flushes) is full and no ack came for a minute. Either
+    way the pipeline stops with `pipeline.destination_withheld_acks` and nothing of the flush is acked upstream
+    (redelivered on restart; fail closed, never loss). At stop, the drain replays nothing itself: flushes whose acks
+    did not arrive are dropped unacked and the source resumes from its last acked position.
+  - **The object bound.** Measured on an Apple M3 Max against a local MinIO (2026-12-15), typed OCSF 1.3.0
+    Authentication with 1 KB messages: a 256 MB object took about 32 s to encode (normalize 3.6 s, column append
+    20.2 s, Parquet write 8.5 s; 7 GB peak memory) and 2.6 to 3.5 s to `PutObject`; a 64 MB object 5.8 s to encode
+    and 0.6 s to put. 256 MB leaves too little margin under one minute on a slower CPU or link, so the layout cuts
+    objects at 64 MiB (Security Lake asks for row groups up to 256 MB; smaller objects are allowed). A flush is
+    written object by object, so a flush of many records takes several objects' time: on arch-v2 keep
+    `sdk.batch.size` such that a flush encodes and uploads well under a minute (about 95 000 records of 1 KB per
+    64 MiB object at the rate above). A flush that takes longer fails closed as above.
+- **No Open probe under the lake location, and no overwrite without it.** The `s3` destination's conditional-write
+  probe writes
   `<prefix>/.conduit-probe/<uuid>` and deletes it. Under a custom source's location the provider role cannot delete
   (it has `PutObject`, `GetObject`, `PutObjectAcl` only), and the lake's lifecycle rule covers only
   `ext/<source>/<sourceVersion>/region=`, so every Open would leave a probe object that never expires (SL8). The
-  layout does not probe. Whether the writer still sends `If-None-Match` (AWS S3 enforces it) is decided in its PR,
-  with a test against S3.
+  layout does not probe. Without the probe, an overwrite still needs two writes to the same key, and object keys are
+  unique by construction (`<UnixNano>-<writer id>-<counter>.parquet`: the write time, a random id per writer and a
+  counter), so a redelivered batch is a new object, a duplicate, never a replacement. The writer also keeps sending
+  `If-None-Match: *` on every `PutObject`, which AWS S3 enforces, so a collision would fail with
+  `s3.destination.key_exists` (records not acked) rather than replace an object; the layout's PR tests this.
 - Ack: when the object holding the record has been written. Object commit comes from the object-storage family.
 - **Credentials.** Security Lake gives each custom source a role to assume, with an external ID. `s3` has no
   assume-role settings today, so this adds `aws.assumeRole.arn` and `aws.assumeRole.externalId` (new configuration
@@ -870,13 +891,11 @@ Each connector's own design section repeats its rows with test names.
   arrive with the built-in copy at the next Conduit release. (b) Extend the ambient-credential policy to signed
   registry plugins (a security change, Tier 1). (c) Ship the new `s3` modes built-in only, tied to Conduit releases.
   Proposed: (a) for early adopters, with (c) as the supported path; many security teams will not accept static keys.
-- **D12. Security Lake retention and late events.** The lake expires objects by write time (SL9), so a record is kept
-  for the configured retention from when it is written, whatever its event day. A late record written to an old
-  `eventDay` is therefore not deleted early; nothing written is lost before the retention the lake owner set. What
-  the writer cannot see is a lake whose retention is shorter than the delay the pipeline adds (a backlog older than
-  the retention is written, acked and kept for the full retention, so this does not cause loss either). Proposed:
-  no writer-side refusal; document the rule. The alternative is a writer setting that refuses records older than a
-  configured age. Open for DeVaris (raised 2026-12-15).
+- **D12. Security Lake retention and late events.** Decided by DeVaris on 2026-12-15: no writer-side refusal. The lake
+  expires objects by write time (SL9), so a record is kept for the configured retention from when it is written,
+  whatever its event day: a late record written to an old `eventDay` is not deleted early, and nothing written is
+  lost before the retention the lake owner set. Still open: whether to add an optional setting that refuses records
+  older than a configured age, for owners who do not want late events in old partitions at all.
 - **D9. Vendors with only a publish-delay bound.** Proposed: refused by default, admitted with
   `poll.allowBoundedDelay: true` and the audit pass. The alternative is to support only vendors with an ordered
   cursor. Which vendors fall in each group is measured per vendor (P8). This is a loss path that remains when the
@@ -923,16 +942,18 @@ Answered by DeVaris on 2026-12-15, for the Security Lake layout (section 2b):
 
 - **`accountId`:** from the configuration, with a mismatch check: a record whose `cloud.account.uid` differs is
   refused with `securitylake.account_mismatch`; a record with no account goes to `external`.
-- **Object cut:** by time and size, default 5 minutes or 256 MB, acks only after the `PutObject` succeeds. No SDK or
-  engine timeout shorter than the window may exist on classic or arch-v2; if one does, Open refuses a longer window.
-  The chaos test kills mid-window and shows nothing held in it was acked.
+- **Object cut:** by time and size, acks only after the `PutObject` succeeds; no SDK or engine timeout may be shorter
+  than the window, or Open refuses the longer window. The default window is 5 minutes. Neither engine has a timeout
+  on the window itself; arch-v2 bounds each flush's acks to one minute, so the size cut is 64 MiB per object rather
+  than 256 MB (section 2b has the measurements), with a flush written object by object. The chaos test kills
+  mid-window and shows nothing held in it was acked.
 - **Dependency:** the writer imports `ocsf` from `conduit-processor-ocsf-validate` now; moving the package to
   `conduit-commons` is a later change.
-- **Retention:** no writer-side refusal now; documented, and raised as D12.
+- **Retention:** no writer-side refusal; documented (D12). An optional age setting is still open.
 
 Still open:
 
-- **D12 (Security Lake retention and late events):** see _Open decisions_.
+- **D12 (Security Lake retention):** decided as above; only the optional age setting is open.
 - **D6 (paid test accounts):** spends money. Until DeVaris names accounts, testing uses containers, recorded fixtures
   and free tiers only.
 
