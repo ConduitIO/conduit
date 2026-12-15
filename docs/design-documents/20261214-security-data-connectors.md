@@ -176,13 +176,26 @@ every reader.
 
 **Notification intake.**
 
-- Reads S3 event notifications from SQS: direct, SNS-wrapped, or EventBridge-wrapped (configured, not guessed).
+- Reads S3 event notifications from SQS: direct, SNS-wrapped, or EventBridge-wrapped (configured, not guessed). Key
+  decoding is per envelope: S3 and SNS bodies carry the key URL-encoded (a space as `+`, a `+` as `%2B`), EventBridge
+  bodies carry it as stored, so decoding an EventBridge key would turn a `+` into a space (N2).
 - **Ack rule:** the SQS message is deleted only after every record of every object it names is acked. While reading,
-  the source extends the message's visibility timeout. SQS caps one receive's visibility at 12 hours; a message whose
-  objects take longer becomes visible again and is received again. The source recognizes its own in-flight message by
-  id, replaces the receipt handle it holds with the new one (the old handle can no longer delete the message), and does
-  not start a second read. This assumes one consumer per queue. A second consumer splits notifications between
-  pipelines; that misroutes rather than loses, cannot be detected from SQS, and is stated in the docs.
+  the source extends the message's visibility timeout. SQS caps a message's total visibility at 12 hours from its first
+  receive, and the time already spent counts, so each extension is at most 43200 s minus the time since the first
+  receive; the source computes it rather than asking for 12 hours, which SQS refuses (N4). A message whose objects take
+  longer becomes visible again and is received again. The source recognizes its own in-flight message by id, keeps the
+  newest receipt handle, and does not start a second read. An older handle can still delete the message (N4), so
+  safety does not come from the handle: deletion is gated on every record of every object the message names being
+  acked, and the source assumes one consumer per queue, so no other copy of the message is in flight when it deletes.
+  A second consumer splits notifications between pipelines; that misroutes, cannot be detected from SQS, and with a
+  stale handle one consumer could delete a message the other is still reading, so the docs require one consumer per
+  queue.
+- **Start and mode switches.** A new pipeline runs the listing snapshot first and then watches the queue with `W` at
+  the snapshot's cut. `notifications.start: now` skips the objects already in the bucket (a named opt-in, approved by
+  DeVaris on 2026-12-15). A pipeline switched from listing mode starts from its change capture position: `W` at its
+  settled cut `S`, lowered below every multipart upload it tracks. It inherits listing mode's best-effort gap below
+  `S` (an object that became visible late by more than the lookback, before the switch, stays missed), and the
+  switch does not repair it; only a reset to a new snapshot does. A switch inside a listing snapshot is refused.
 - **Queue checks at Open and every `notifications.verifyInterval`** (default 10 min):
   - `RedrivePolicy` set on the queue: repeated receives can move a notification to the queue's own DLQ, where Conduit
     never reads it. Refused (`s3.notification.queue_redrive`) unless the redrive DLQ is configured as a second input,
@@ -191,10 +204,11 @@ every reader.
     was stopped longer than the retention period minus a margin, messages may have expired. The source logs
     `s3.notification.retention_exceeded` and reconciliation (below) delivers the objects those messages named; nothing
     here relies on the messages surviving. With reconciliation turned off, the same condition stops the pipeline
-    instead, because nothing else would recover those objects. While running, `ApproximateAgeOfOldestMessage` above
-    half the retention
-    period raises the `s3.notification.retention_at_risk` alert. Stopping would not stop SQS from expiring messages,
-    so the alert does not stop the pipeline.
+    instead, because nothing else would recover those objects. While running, the oldest `SentTimestamp` among the
+    messages the source receives, reported with `ApproximateNumberOfMessages`, above half the retention period raises
+    the `s3.notification.retention_at_risk` alert. That age is a lower bound on the oldest message in the queue (a
+    message not received yet can be older); `ApproximateAgeOfOldestMessage` is a CloudWatch metric, not a queue
+    attribute (N5). Stopping would not stop SQS from expiring messages, so the alert does not stop the pipeline.
   - Bucket routing: `GetBucketNotificationConfiguration` (or the SNS subscription or EventBridge rule) must route the
     configured events to this queue. If not: `s3.notification.unrouted`. If the check cannot run (AccessDenied on a
     cross-account log-archive bucket, missing EventBridge or SNS permissions): `s3.notification.route_unverifiable`.
@@ -203,7 +217,9 @@ every reader.
 - A notified object that is missing when read: `s3.notification.object_missing`. Stops. Never skipped. With versioning
   off and the object overwritten between notification and read, the read gets the new bytes; Open refuses an
   unversioned bucket unless the operator sets `notifications.objectsImmutable: true` (log buckets usually are).
-- A message the source cannot parse: DLQ with `s3.notification.unparseable`, deleted only after the DLQ write is acked.
+- A message the source cannot parse stops the source with `s3.notification.unparseable` and is not deleted. There is no
+  source-side DLQ. With a redrive policy and its DLQ read as a second input, SQS moves the message there after
+  `maxReceiveCount` receives, where it stops the source again until the operator removes it.
 
 **Reconciliation (the backfill for what notifications missed).** Loss of notifications before Conduit sees them (a
 queue purge, a routing change during the check interval, an expired message, downtime past retention) is invisible to
@@ -569,6 +585,65 @@ the sections above are not rewritten, so read this section with them.
 - OCSF `constraints` (`at_least_one`, `just_one`) and observables are not checked yet; extensions fail as unknown
   attributes.
 
+**S3 notification mode: corrections and the premises to verify before code (PR 0).**
+
+Two corrections to section 1b (section 1b now states the corrected behaviour; these entries keep the reasons):
+
+- **The queue's oldest-message age.** Section 1b first read `ApproximateAgeOfOldestMessage` "while running" to raise
+  `s3.notification.retention_at_risk`. That is a CloudWatch metric, not a queue attribute. `GetQueueAttributes` does
+  not return it; its attribute names are `All`, `Policy`, `VisibilityTimeout`, `MaximumMessageSize`,
+  `MessageRetentionPeriod`, `ApproximateNumberOfMessages`, `ApproximateNumberOfMessagesNotVisible`,
+  `CreatedTimestamp`, `LastModifiedTimestamp`, `QueueArn`, `ApproximateNumberOfMessagesDelayed`, `DelaySeconds`,
+  `ReceiveMessageWaitTimeSeconds`, `RedrivePolicy`, `FifoQueue`, `ContentBasedDeduplication`, `KmsMasterKeyId`,
+  `KmsDataKeyReusePeriodSeconds`, `DeduplicationScope`, `FifoThroughputLimit`, `RedriveAllowPolicy` and
+  `SqsManagedSseEnabled` (Amazon SQS API Reference, `GetQueueAttributes`, fetched 2026-12-14). Verified on a real
+  queue (N5): asking for it answers `InvalidAttributeName`, "Unknown Attribute ApproximateAgeOfOldestMessage."
+  Reading the metric would need `cloudwatch:GetMetricData` and lags about a minute. The
+  source instead takes the oldest `SentTimestamp` among the messages it receives, together with
+  `ApproximateNumberOfMessages`. **This is a lower bound on the age of the oldest message in the queue**: the source
+  sees only the messages SQS hands it, and a message that has not been received yet can be older. The check is an
+  alert, not a stop, and reconciliation covers any message that expires, so a lower bound is enough for it; it must
+  not be read as the queue's true oldest age.
+- **An unparseable message.** Section 1b first sent it "to the DLQ ... deleted only after the DLQ write is acked". A
+  source has no DLQ (see the SDK limits above). The source stops with `s3.notification.unparseable` and does not
+  delete the message. With a redrive policy and the redrive DLQ read as a second input, SQS moves the message after
+  `maxReceiveCount` receives and the source reads it from there, where it stops again; the operator removes it. With
+  the default `max-retries: -1` the pipeline loops between recovering and failing until then (#3791).
+
+Two more corrections, found by the premise runs below:
+
+- **A stale receipt handle still deletes.** Section 1b first said the source replaces the receipt handle when a message
+  is received again, because "the old handle can no longer delete the message". On a real queue (N4) the first handle,
+  used after the message had been received a second time, deleted it (`DeleteMessage` succeeded, request
+  `bc4ec94f-cd98-5759-87e8-aad524363624`; the message was gone). The source still keeps the latest handle, as AWS
+  advises, but the design must not rely on an old handle failing: a handle the source holds for a message it has
+  finished with can delete a later receive of it. The source deletes a message only once every record of every
+  object it names is acked, whichever handle it holds then.
+- **The 12-hour visibility cap counts the time already spent.** `ChangeMessageVisibility` to 43200 s right after a
+  receive is refused ("Total VisibilityTimeout for the message is beyond the limit [43200 seconds]"), 43000 s is
+  accepted, and 10 s later 43195 s is refused while 43000 s is accepted (N4). So an extension is bounded by 43200 s
+  minus the time since the first receive, and the source must compute it, not ask for 12 hours.
+- **EventBridge keys are not URL-encoded; S3 and SNS keys are** (N2). The same key `a b+c ü.txt` arrives as
+  `a+b%2Bc+%C3%BC.txt` in the S3 event (direct and through SNS) and as `k l+m.txt` (unencoded) in the EventBridge
+  event's `detail.object.key`. Decoding is per envelope; decoding an EventBridge key would change a `+` into a space.
+
+Premises section 1b rests on, each verified against **real AWS** before the code that relies on it. The runs used a
+scoped IAM user in a single region (us-west-1); every resource had the prefix `conduit-s3notif-` and the tag
+`purpose=conduit-s3-notification-premises`, and all were deleted afterwards. Account IDs, ARNs, principal IDs and IP
+addresses are redacted in the recorded responses, which become the test fixtures in the intake PR. LocalStack runs
+the CI behaviour tests and is never cited as evidence of AWS behaviour. Runs: 2026-12-15, boto3 1.45.0.
+
+| # | Premise | Result (us-west-1, 2026-12-15) | Relied on by |
+| --- | --- | --- | --- |
+| N1 | The message shapes: S3 to SQS directly; through SNS, with and without raw message delivery; through EventBridge; and the `s3:TestEvent` message | **Verified.** Direct and SNS raw: `{"Records":[...]}`. SNS without raw delivery: an SNS envelope (`Type`, `MessageId`, `TopicArn`, `Subject`, `Message`, `Timestamp`, signature fields) whose `Message` is the S3 event as a JSON string. EventBridge: `version`, `id`, `detail-type` `Object Created`, `source` `aws.s3`, `time` (whole seconds), `detail.object` with `key`, `size`, `etag`, `version-id`, `sequencer`. `s3:TestEvent` (`Service`, `Event`, `Time`, `Bucket`, `RequestId`, `HostId`) reaches the direct and the SNS routes when the configuration is written, not EventBridge | intake |
+| N2 | Keys in events are URL-encoded; the `eventTime` format; `versionId` and `sequencer` in a versioned bucket; a writer cannot set `LastModified` | **Verified, with the EventBridge difference above.** `eventTime` `2026-12-15T07:07:04.150Z` (milliseconds) in S3 events. `versionId` and `sequencer` present. `PutObject` has no `LastModified` parameter, and a `CopyObject` of an object gets its own `LastModified` (copy `07:07:06`, source `07:07:05`; event `ObjectCreated:Copy`) | intake, delivered set, reconciliation |
+| N3 | A completed multipart upload: `eventTime` is completion, `LastModified` is initiation | **Verified.** Initiated `07:07:05`, completed 70 s later: `HeadObject` and the versions listing say `LastModified` `07:07:06`; the event `ObjectCreated:CompleteMultipartUpload` says `eventTime` `07:08:15.834Z` | template check, multipart hold |
+| N4 | The 12-hour visibility cap; a new receipt handle on a second receive; whether the earlier handle still deletes | **Verified, two corrections above.** Second receive: same `MessageId`, new receipt handle, `ApproximateReceiveCount` 2. The old handle deleted the message | intake (visibility ceiling) |
+| N5 | `GetQueueAttributes` returns `RedrivePolicy` and `MessageRetentionPeriod`, not `ApproximateAgeOfOldestMessage`; `SentTimestamp` per message; S3 refuses a FIFO destination | **Verified.** `All` returned `RedrivePolicy` (`{"deadLetterTargetArn":...,"maxReceiveCount":5}`) and `MessageRetentionPeriod` `3600`; `ApproximateAgeOfOldestMessage`: `InvalidAttributeName` (request `d4c6c650-527c-5590-9bf1-a5cabba0b4ed`). `SentTimestamp` is epoch milliseconds. A FIFO queue as a destination: `InvalidArgument`, "FIFO SQS queues are not supported." (request `EX2BZF54FBBYVR34`) | queue checks |
+| N6 | `GetBucketNotificationConfiguration` shapes; `AccessDenied` when the call is denied; routing through SNS and EventBridge can be proven | **Verified.** The configuration has `QueueConfigurations`, `TopicConfigurations` and `EventBridgeConfiguration` (an empty object when on). Denied by a bucket policy: HTTP 403 `AccessDenied` (request `BTHRY8BRZPWP0ZZ8`). `ListSubscriptionsByTopic` lists both SQS subscriptions. `TestEventPattern` with the rule's pattern and the recorded event: `true`; the same event with another key: `false` (requests `38d82fad-9b94-4d75-9924-c002a4698220`, `7e6cc0df-7ea7-4de7-a5c8-05a34cf7739b`). A bucket in another account was not tried | route checks |
+| N7 | A standard queue can deliver one notification more than once | **Mechanism verified, duplicates documented only.** A message not deleted before its visibility ends is received again (`ApproximateReceiveCount` 1, then 2, same `MessageId`). A true duplicate (one send, two deliveries while the first is still invisible) cannot be forced; AWS documents it for standard queues, so the source dedups by (key, version id) | delivered set |
+| N8 | CloudTrail, VPC flow logs and Logpush date their keys by delivery (write) time | CloudTrail: **verified within one day, not across midnight.** A single-region trail wrote three objects under `AWSLogs/<account>/CloudTrail/us-west-1/2026/12/15/`; each key's date matches the object's `LastModified` date. The time in the file name is a five-minute delivery window, not the write time, and can be after it: `..._20261215T0720Z_....json.gz` was written at `07:19:02` with events `07:14:04` to `07:18:05`, and `..._20261215T0715Z_....json.gz` at `07:18:06` with an event at `07:13:10`. So the layout follows delivery time to within minutes, which `reconcile.templateTolerance` (one day) covers. No delivery crossed midnight UTC, so a key dated the day before its write was not observed either way; `cloudtrail` stays refused (`producer_unverified`) until a capture spans 00:00 UTC. VPC flow logs: **not verified**; a VPC with no instance carries no traffic, so it writes no flow-log objects, and launching one was outside the approved scope. Logpush: **not verified** (no account, D6); stays refused | `reconcile.producer` |
+
 ## Alternatives considered
 
 1. **A connector per vendor, written by hand.** Rejected: at one maintainer, hundreds of connectors are unmaintainable,
@@ -607,7 +682,7 @@ the sections above are not rewritten, so read this section with them.
 | Template used for an undeclared or unverified producer | Refused at Open | `s3.reconcile.producer_unverified`, `s3.reconcile.unbounded_listing` |
 | Crash mid-reconciliation pass | Pass repeats from the committed watermark | chaos test |
 | Queue backlog nears retention | Alert; reconciliation covers any expiry | `s3.notification.retention_at_risk` |
-| Visibility passes the 12 h ceiling | Redelivered to this source; receipt handle replaced; no second read | in-flight receive counter |
+| Processing outlasts the 12 h visibility ceiling (43200 s minus the time since the first receive) | Each extension is computed under the ceiling; past it the message is redelivered to this source, recognized by id, not read again, and deleted only after every record is acked (a stale handle deletes too, so the ack gate and one consumer per queue are what prevent an early delete) | in-flight receive counter |
 | Reconciliation set too large, or listing not bounded by time | Stop, or refused at Open | `s3.reconcile.set_limit`, `s3.reconcile.unbounded_listing` |
 | Bucket routing removed, or cannot be checked | Stop; reconciliation backfills from the last verified time | `s3.notification.unrouted`, `s3.notification.route_unverifiable` |
 | Queue purged, any backlog age | Invisible to queue checks; reconciliation delivers from the watermark | reconciliation backfill counter |
@@ -686,7 +761,9 @@ Each connector's own design section repeats its rows with test names.
   redelivered after a trigger message, and a sender restart reported as the stated window loss; fuzz targets for the
   5424 and 3164 parsers and both framers; a split-message test for non-transparent framing.
 - **S3:** fuzz targets for every reader; LocalStack or MinIO with SQS for object missing, redrive policy, retention
-  exceeded, routing removed and unverifiable, visibility past the ceiling (receipt handle replaced), a purge of a
+  exceeded, routing removed and unverifiable, visibility extensions bounded by 43200 s minus the elapsed time (never
+  refused by SQS), a message received again past the ceiling (not read again, deleted once after the final ack), a
+  stale handle used after a re-receive (no delete before every record is acked), a purge of a
   backlog older than the pass interval, and
   downtime longer than retention, each followed by reconciliation from the watermark.
 - **Poll core:** an in-process fake vendor that paginates, rate-limits, publishes late within and beyond its bound,
