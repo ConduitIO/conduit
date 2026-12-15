@@ -1,0 +1,2 @@
+$ docker kill -s KILL otlp-premises-collector-1
+otlp-premises-collector-1

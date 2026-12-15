@@ -1,0 +1,1 @@
+{"t":"21:14:42.594","transport":"http","n":10,"seqs":[0,1,2,3,4,5,6,7,8,9],"run":"O4b-http-partial-success","answer":"200 partialRejected=4","encoding":"gzip","ctype":"application/x-protobuf","ua":"OpenTelemetry Collector Contrib/0.167.0 (linux/arm64)","bytes":231,"utf8Valid":true,"timeNs":[1797369282582874000,1797369282582876000,1797369282582876000],"observedNs":[0,0,0]}

@@ -1,0 +1,17 @@
+# OTLP premises (O1 to O13): one OpenTelemetry Collector, pinned by digest.
+# Runs as root only so file_storage can write to the named volume.
+services:
+  collector:
+    image: otel/opentelemetry-collector-contrib:0.167.0@sha256:f563e1c93442c64c14b6922c9ec92ef611b74af509987e17014e685d64f2b8d0
+    user: "0:0"
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./collector.yaml:/etc/otelcol/config.yaml:ro
+      - queue:/var/lib/otelcol/queue
+    ports:
+      - "127.0.0.1:47417:4317"
+      - "127.0.0.1:47418:13133"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+volumes:
+  queue: {}

@@ -1,0 +1,432 @@
+// Command otlpprobe is the premise harness for the otlp receiver design
+// (O1 to O13): a scripted OTLP logs receiver, a sequenced generator, and an
+// OpenTelemetry Go SDK sender.
+//
+//	otlpprobe recv -grpc 127.0.0.1:47317 -http 127.0.0.1:47318 -mode mode.json -out recv.jsonl
+//	otlpprobe gen  -addr 127.0.0.1:47417 -run r1 -n 100 -batch 10 [-badutf8]
+//	otlpprobe sdk  -addr 127.0.0.1:47317 -run s1 -n 50
+package main
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"strconv"
+	"sync"
+	"time"
+
+	"go.opentelemetry.io/collector/pdata/pcommon"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/collector/pdata/plog"
+	"go.opentelemetry.io/collector/pdata/plog/plogotlp"
+	"go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc"
+	otellog "go.opentelemetry.io/otel/log"
+	sdklog "go.opentelemetry.io/otel/sdk/log"
+	collogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	_ "google.golang.org/grpc/encoding/gzip" // server-side gzip
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/stats"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		log.Fatal("usage: otlpprobe recv|gen|sdk ...")
+	}
+	switch os.Args[1] {
+	case "recv":
+		recv(os.Args[2:])
+	case "gen":
+		gen(os.Args[2:])
+	case "sdk":
+		sdk(os.Args[2:])
+	default:
+		log.Fatalf("unknown command %q", os.Args[1])
+	}
+}
+
+// Mode scripts the receiver's answers. It is re-read on every request; a
+// change of the file's content resets the failure counter.
+type Mode struct {
+	// Fail is how many requests are failed before the receiver succeeds;
+	// -1 fails every request.
+	Fail            int    `json:"fail"`
+	GRPCCode        string `json:"grpcCode"`        // e.g. Unavailable, ResourceExhausted, InvalidArgument
+	RetryInfoMs     int    `json:"retryInfoMs"`     // >0 attaches RetryInfo to the gRPC error
+	HTTPStatus      int    `json:"httpStatus"`      // status of a failed HTTP request
+	RetryAfter      string `json:"retryAfter"`      // Retry-After of a failed HTTP request
+	DelayMs         int    `json:"delayMs"`         // wait before answering
+	DelayCount      int    `json:"delayCount"`      // >0: delay only the first DelayCount requests
+	PartialRejected int64  `json:"partialRejected"` // on success: partial_success.rejected_log_records
+	PartialMsg      string `json:"partialMsg"`
+}
+
+type entry struct {
+	T          string   `json:"t"`
+	Transport  string   `json:"transport"`
+	N          int      `json:"n"`
+	Seqs       []int64  `json:"seqs,omitempty"`
+	Run        string   `json:"run,omitempty"`
+	Answer     string   `json:"answer"`
+	DeadlineMs int64    `json:"deadlineMs,omitempty"`
+	Encoding   string   `json:"encoding,omitempty"`
+	CType      string   `json:"ctype,omitempty"`
+	UA         string   `json:"ua,omitempty"`
+	Bytes      int      `json:"bytes"`
+	UTF8Valid  bool     `json:"utf8Valid"`
+	RawAttrHex []string `json:"rawAttrHex,omitempty"`
+	StrictErr  string   `json:"strictProtoErr,omitempty"`
+	TimeNs     []uint64 `json:"timeNs,omitempty"`
+	ObsNs      []uint64 `json:"observedNs,omitempty"`
+	Err        string   `json:"err,omitempty"`
+}
+
+type receiver struct {
+	modePath string
+	mu       sync.Mutex
+	last     string
+	count    int
+	out      *json.Encoder
+}
+
+func (r *receiver) mode() (Mode, bool, bool) {
+	b, err := os.ReadFile(r.modePath)
+	if err != nil {
+		return Mode{}, false, false
+	}
+	var m Mode
+	if err := json.Unmarshal(b, &m); err != nil {
+		log.Printf("bad mode file: %v", err)
+		return Mode{}, false, false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if string(b) != r.last {
+		r.last, r.count = string(b), 0
+	}
+	r.count++
+	fail := m.Fail < 0 || r.count <= m.Fail
+	delay := m.DelayMs > 0 && (m.DelayCount == 0 || r.count <= m.DelayCount)
+	return m, fail, delay
+}
+
+func (r *receiver) write(e entry) {
+	e.T = time.Now().UTC().Format("15:04:05.000")
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_ = r.out.Encode(e)
+}
+
+func describe(e *entry, ld plog.Logs) {
+	e.N = ld.LogRecordCount()
+	rls := ld.ResourceLogs()
+	for i := 0; i < rls.Len(); i++ {
+		sls := rls.At(i).ScopeLogs()
+		for j := 0; j < sls.Len(); j++ {
+			lrs := sls.At(j).LogRecords()
+			for k := 0; k < lrs.Len(); k++ {
+				lr := lrs.At(k)
+				if v, ok := lr.Attributes().Get("seq"); ok {
+					e.Seqs = append(e.Seqs, v.Int())
+				}
+				if v, ok := lr.Attributes().Get("run"); ok {
+					e.Run = v.Str()
+				}
+				if v, ok := lr.Attributes().Get("raw"); ok {
+					e.RawAttrHex = append(e.RawAttrHex, fmt.Sprintf("%x", v.Str()))
+				}
+				if len(e.TimeNs) < 3 {
+					e.TimeNs = append(e.TimeNs, uint64(lr.Timestamp()))
+					e.ObsNs = append(e.ObsNs, uint64(lr.ObservedTimestamp()))
+				}
+			}
+		}
+	}
+	if len(e.Seqs) > 12 {
+		e.Seqs = []int64{e.Seqs[0], e.Seqs[len(e.Seqs)-1]} // first and last only
+	}
+}
+
+type grpcSrv struct {
+	plogotlp.UnimplementedGRPCServer
+	r *receiver
+}
+
+func (g *grpcSrv) Export(ctx context.Context, req plogotlp.ExportRequest) (plogotlp.ExportResponse, error) {
+	e := entry{Transport: "grpc", UTF8Valid: req.ValidateUTF8()}
+	b, _ := req.MarshalProto()
+	e.Bytes = len(b)
+	describe(&e, req.Logs())
+	if dl, ok := ctx.Deadline(); ok {
+		e.DeadlineMs = time.Until(dl).Milliseconds()
+	}
+	if md, ok := metadata.FromIncomingContext(ctx); ok {
+		e.UA = first(md.Get("user-agent"))
+		e.CType = first(md.Get("content-type"))
+	}
+	if h, ok := ctx.Value(compKey{}).(*compHolder); ok {
+		e.Encoding = h.comp
+	}
+	m, fail, delay := g.r.mode()
+	if delay {
+		select {
+		case <-time.After(time.Duration(m.DelayMs) * time.Millisecond):
+		case <-ctx.Done():
+			e.Answer = "client-gone: " + ctx.Err().Error()
+			g.r.write(e)
+			return plogotlp.NewExportResponse(), ctx.Err()
+		}
+	}
+	if fail {
+		st := status.New(codeOf(m.GRPCCode), "probe: scripted failure")
+		if m.RetryInfoMs > 0 {
+			st, _ = st.WithDetails(&errdetails.RetryInfo{RetryDelay: durationpb.New(time.Duration(m.RetryInfoMs) * time.Millisecond)})
+		}
+		e.Answer = fmt.Sprintf("%s retryInfoMs=%d", st.Code(), m.RetryInfoMs)
+		g.r.write(e)
+		return plogotlp.NewExportResponse(), st.Err()
+	}
+	resp := plogotlp.NewExportResponse()
+	if m.PartialRejected > 0 || m.PartialMsg != "" {
+		resp.PartialSuccess().SetRejectedLogRecords(m.PartialRejected)
+		resp.PartialSuccess().SetErrorMessage(m.PartialMsg)
+	}
+	e.Answer = fmt.Sprintf("OK partialRejected=%d", m.PartialRejected)
+	g.r.write(e)
+	return resp, nil
+}
+
+func codeOf(s string) codes.Code {
+	for c := codes.OK; c <= codes.Unauthenticated; c++ {
+		if c.String() == s {
+			return c
+		}
+	}
+	return codes.Unavailable
+}
+
+func first(v []string) string {
+	if len(v) == 0 {
+		return ""
+	}
+	return v[0]
+}
+
+func (r *receiver) serveHTTP(w http.ResponseWriter, q *http.Request) {
+	e := entry{Transport: "http", Encoding: q.Header.Get("Content-Encoding"), CType: q.Header.Get("Content-Type"), UA: q.Header.Get("User-Agent")}
+	raw, err := io.ReadAll(q.Body)
+	if err != nil {
+		e.Err = err.Error()
+	}
+	e.Bytes = len(raw)
+	body := raw
+	if e.Encoding == "gzip" {
+		zr, err := gzip.NewReader(bytes.NewReader(raw))
+		if err == nil {
+			body, err = io.ReadAll(zr)
+		}
+		if err != nil {
+			e.Err = "gunzip: " + err.Error()
+		}
+	}
+	req := plogotlp.NewExportRequest()
+	isJSON := e.CType == "application/json"
+	if isJSON {
+		err = req.UnmarshalJSON(body)
+	} else {
+		err = req.UnmarshalProto(body)
+		var strict collogspb.ExportLogsServiceRequest
+		if serr := proto.Unmarshal(body, &strict); serr != nil {
+			e.StrictErr = serr.Error()
+		}
+	}
+	if err != nil {
+		e.Err = "decode: " + err.Error()
+	}
+	e.UTF8Valid = req.ValidateUTF8()
+	describe(&e, req.Logs())
+	m, fail, delay := r.mode()
+	if delay {
+		select {
+		case <-time.After(time.Duration(m.DelayMs) * time.Millisecond):
+		case <-q.Context().Done():
+			e.Answer = "client-gone: " + q.Context().Err().Error()
+			r.write(e)
+			return
+		}
+	}
+	if fail {
+		if m.RetryAfter != "" {
+			w.Header().Set("Retry-After", m.RetryAfter)
+		}
+		st := m.HTTPStatus
+		if st == 0 {
+			st = http.StatusServiceUnavailable
+		}
+		e.Answer = fmt.Sprintf("%d retryAfter=%q", st, m.RetryAfter)
+		r.write(e)
+		w.WriteHeader(st)
+		return
+	}
+	resp := plogotlp.NewExportResponse()
+	if m.PartialRejected > 0 || m.PartialMsg != "" {
+		resp.PartialSuccess().SetRejectedLogRecords(m.PartialRejected)
+		resp.PartialSuccess().SetErrorMessage(m.PartialMsg)
+	}
+	var out []byte
+	if isJSON {
+		out, _ = resp.MarshalJSON()
+		w.Header().Set("Content-Type", "application/json")
+	} else {
+		out, _ = resp.MarshalProto()
+		w.Header().Set("Content-Type", "application/x-protobuf")
+	}
+	e.Answer = fmt.Sprintf("200 partialRejected=%d", m.PartialRejected)
+	r.write(e)
+	_, _ = w.Write(out)
+}
+
+func recv(args []string) {
+	fs := flag.NewFlagSet("recv", flag.ExitOnError)
+	grpcAddr := fs.String("grpc", "127.0.0.1:47317", "gRPC listen address")
+	httpAddr := fs.String("http", "127.0.0.1:47318", "HTTP listen address")
+	modePath := fs.String("mode", "mode.json", "mode file")
+	outPath := fs.String("out", "recv.jsonl", "request log (appended)")
+	maxRecv := fs.Int("maxrecv", 4<<20, "gRPC max receive message size")
+	_ = fs.Parse(args)
+	f, err := os.OpenFile(*outPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		log.Fatal(err)
+	}
+	r := &receiver{modePath: *modePath, out: json.NewEncoder(f)}
+	lis, err := net.Listen("tcp", *grpcAddr)
+	if err != nil {
+		log.Fatal(err)
+	}
+	s := grpc.NewServer(grpc.MaxRecvMsgSize(*maxRecv), grpc.StatsHandler(compStats{}))
+	plogotlp.RegisterGRPCServer(s, &grpcSrv{r: r})
+	go func() { log.Fatal(s.Serve(lis)) }()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/logs", r.serveHTTP)
+	log.Printf("recv grpc=%s http=%s maxrecv=%d", *grpcAddr, *httpAddr, *maxRecv)
+	log.Fatal(http.ListenAndServe(*httpAddr, mux)) //nolint:gosec // probe
+}
+
+func gen(args []string) {
+	fs := flag.NewFlagSet("gen", flag.ExitOnError)
+	addr := fs.String("addr", "127.0.0.1:47417", "collector OTLP gRPC address")
+	run := fs.String("run", "r", "run id")
+	n := fs.Int("n", 100, "records")
+	batch := fs.Int("batch", 10, "records per request")
+	pad := fs.Int("pad", 0, "bytes of padding per record body")
+	badUTF8 := fs.Bool("badutf8", false, "attach an attribute with invalid UTF-8")
+	noTime := fs.Bool("notime", false, "leave time_unix_nano zero")
+	_ = fs.Parse(args)
+	conn, err := grpc.NewClient(*addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer conn.Close()
+	c := plogotlp.NewGRPCClient(conn)
+	ok, failed := 0, 0
+	for start := 0; start < *n; start += *batch {
+		ld := plog.NewLogs()
+		rl := ld.ResourceLogs().AppendEmpty()
+		rl.Resource().Attributes().PutStr("service.name", "otlpprobe")
+		sl := rl.ScopeLogs().AppendEmpty()
+		sl.Scope().SetName("probe")
+		for i := start; i < start+*batch && i < *n; i++ {
+			lr := sl.LogRecords().AppendEmpty()
+			if !*noTime {
+				lr.SetTimestamp(pcommon.NewTimestampFromTime(time.Now()))
+			}
+			lr.SetSeverityNumber(plog.SeverityNumberInfo)
+			lr.Body().SetStr(fmt.Sprintf("seq=%d %s", i, string(bytes.Repeat([]byte("x"), *pad))))
+			lr.Attributes().PutInt("seq", int64(i))
+			lr.Attributes().PutStr("run", *run)
+			lr.Attributes().PutInt("big", 9007199254740993) // 2^53+1
+			if *badUTF8 {
+				lr.Attributes().PutStr("raw", "\xff\xfe ok")
+			}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		resp, err := c.Export(ctx, plogotlp.NewExportRequestFromLogs(ld))
+		cancel()
+		if err != nil {
+			failed++
+			fmt.Printf("gen: request at seq %d: %v\n", start, err)
+			continue
+		}
+		ok++
+		if ps := resp.PartialSuccess(); ps.RejectedLogRecords() != 0 || ps.ErrorMessage() != "" {
+			fmt.Printf("gen: request at seq %d: partial success rejected=%d msg=%q\n", start, ps.RejectedLogRecords(), ps.ErrorMessage())
+		}
+	}
+	fmt.Printf("gen: run=%s records=%d requests ok=%d failed=%d\n", *run, *n, ok, failed)
+}
+
+func sdk(args []string) {
+	fs := flag.NewFlagSet("sdk", flag.ExitOnError)
+	addr := fs.String("addr", "127.0.0.1:47317", "receiver gRPC address")
+	run := fs.String("run", "s", "run id")
+	n := fs.Int("n", 50, "records")
+	shutdown := fs.Duration("shutdown", 90*time.Second, "shutdown timeout")
+	_ = fs.Parse(args)
+	ctx := context.Background()
+	exp, err := otlploggrpc.New(ctx, otlploggrpc.WithEndpoint(*addr), otlploggrpc.WithInsecure())
+	if err != nil {
+		log.Fatal(err)
+	}
+	proc := sdklog.NewBatchProcessor(exp)
+	lp := sdklog.NewLoggerProvider(sdklog.WithProcessor(proc))
+	lg := lp.Logger("probe")
+	for i := 0; i < *n; i++ {
+		var rec otellog.Record
+		rec.SetTimestamp(time.Now())
+		rec.SetBody(attribute.StringValue("seq=" + strconv.Itoa(i)))
+		rec.AddAttributes(attribute.Int("seq", i), attribute.String("run", *run))
+		lg.Emit(ctx, rec)
+	}
+	start := time.Now()
+	sctx, cancel := context.WithTimeout(ctx, *shutdown)
+	defer cancel()
+	err = lp.Shutdown(sctx)
+	fmt.Printf("sdk: run=%s emitted=%d shutdown after %s err=%v (deadline exceeded: %v)\n", *run, *n,
+		time.Since(start).Round(time.Millisecond), err, errors.Is(err, context.DeadlineExceeded))
+}
+
+// compStats records the compression of each incoming gRPC request: the
+// grpc-encoding header is not in the request metadata.
+type compStats struct{}
+type compKey struct{}
+type compHolder struct{ comp string }
+
+func (compStats) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context {
+	return context.WithValue(ctx, compKey{}, &compHolder{})
+}
+
+func (compStats) HandleRPC(ctx context.Context, s stats.RPCStats) {
+	if h, ok := s.(*stats.InHeader); ok {
+		if c, ok := ctx.Value(compKey{}).(*compHolder); ok {
+			c.comp = h.Compression
+		}
+	}
+}
+
+func (compStats) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context { return ctx }
+func (compStats) HandleConn(context.Context, stats.ConnStats)                       {}

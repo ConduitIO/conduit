@@ -116,7 +116,7 @@ with a Security Lake writer). None of them states an end-to-end ack contract tha
 | P7 | **Verified 2026-12-14, second half false.** rsyslog 8.2610.0 with librelp 1.15.0: when the receiver dies, `omrelp` resends every unacknowledged message, but only once it next has a message to send. When rsyslog itself restarts (SIGTERM or SIGKILL), messages already sent and not yet acknowledged are lost with every action queue type (in-memory, disk-assisted with `saveOnShutdown`, pure disk with `checkpointInterval=1`): they live only in librelp's in-memory send window. Messages still queued and not yet sent survive SIGTERM with a disk-assisted queue and SIGKILL with a pure disk queue. | 11 scenarios against rsyslog in a container; harness and raw output in the syslog connector's `test/p7/` and `docs/premises.md` | RELP admission, D11 |
 | P8 | SaaS audit APIs keep events for a bounded window, and some publish events late. Each vendor either offers a cursor ordered by publish or ingest time, or documents a maximum publish delay, or neither. | **UNVERIFIED**: per vendor, in each source's PR | poll admission rule |
 | P9 | Splunk HEC rejects a batch with a bad event as 400 with `invalid-event-number`: events before it are indexed and the rest are not. Whether that response carries an `ackId` is unknown. | **Verified 2026-12-14** (http#114): the 400 carries an ackId except when N=0; events before N are indexed. Codes 6, 12, 13, 15 report N 0-based; **code 7 (incorrect index) reports N 1-based** | HEC partial failure |
-| P10 | OpenTelemetry exporters retry for a bounded time, and their sending queue is in memory unless a persistent storage extension is configured. | **UNVERIFIED**: verify against the Collector and one SDK | OTLP sender profiles |
+| P10 | OpenTelemetry exporters retry for a bounded time, and their sending queue is in memory unless a persistent storage extension is configured. | **Verified 2026-12-15** against Collector contrib 0.167.0 and the Go SDK (log v1.48.0), with corrections: the bound applies to the persistent queue too, the Collector's default is about 5 minutes, and HTTP 500 is permanent. See [the OTLP premises addendum](20261215-security-data-connectors-otlp-premises.md) (O1 to O13) | OTLP sender profiles |
 
 ## Design
 
@@ -286,17 +286,40 @@ response deadline; verified in that PR.
 
 #### 1d. OTLP logs receiver (new standalone connector, `otlp`)
 
-gRPC and HTTP/protobuf OTLP logs. The export response is the ack: the receiver answers only after `Source.Ack` for
-every record of the request. As with webhooks, the guarantee ends at the sender's retry and queue (P10), so
-`sender.profile` is required. A profile declares the queue type, the retry limit (the Collector's `max_elapsed_time`)
-and the client's export timeout:
+gRPC and HTTP OTLP logs (protobuf, and OTLP/JSON on the same `/v1/logs` path, DeVaris 2026-12-15: a 415 would make the
+sender drop the batch). The export response is the ack: the receiver answers only after `Source.Ack` for every record
+of the request. As with webhooks, the guarantee ends at the sender's retry and queue (P10), so `sender.profile` is
+required. A profile declares the queue type, the retry limit (the Collector's `max_elapsed_time`) and the client's
+export timeout. The behaviour below is verified against the Collector in the
+[OTLP premises addendum](20261215-security-data-connectors-otlp-premises.md) (O1 to O13).
 
-- `collector-persistent-queue` (a Collector with a storage-backed sending queue and a retry window of at least
-  `minSenderRetryWindow`) is admitted. SDK exporters and Collectors with an in-memory queue or a short retry window
-  are refused (`otlp.sender_cannot_replay`) unless `sender.allowVolatileQueue: true` is named. An outage longer than
-  the declared retry window loses data at the sender, as with webhooks.
-- `ackTimeout` must be below the declared export timeout (`otlp.ack_timeout_exceeds_deadline`). When it expires, the
-  receiver answers a retryable error (gRPC `UNAVAILABLE`, HTTP 503), never success.
+- `collector-persistent-queue` (a Collector whose sending queue has `storage`) is admitted when its declared retry
+  window is `0` (retry forever) or at least `minSenderRetryWindow` (default 1 h, floor 15 min, as for the webhook
+  source). The queue deletes an item when `max_elapsed_time` runs out, persistent or not (O7), and the Collector's
+  default window is about 5 minutes (O7c), so a Collector at its defaults is refused. SDK exporters (in-memory, give up
+  after their export timeout, O10) and Collectors with an in-memory queue or a short window are refused
+  (`otlp.sender_cannot_replay`) unless `sender.allowVolatileQueue: true` is named. An outage longer than the declared
+  window loses data at the sender, as with webhooks.
+- `ackTimeout` must be below the declared export timeout (`otlp.ack_timeout_exceeds_deadline`). On gRPC the receiver
+  also sees the caller's own deadline (O5) and answers before it, logging a profile that declared a longer one.
+- **Answers.** Success only after every record of the request is acked. Every other condition (`ackTimeout`,
+  back-pressure, shutdown, a stalled pipeline, any internal error) is answered gRPC `UNAVAILABLE` with `RetryInfo` or
+  HTTP 503 with `Retry-After`. Never HTTP 500, 400 or 413, gRPC `INVALID_ARGUMENT` or `RESOURCE_EXHAUSTED` without
+  `RetryInfo`, and never a partial success with rejected records: the Collector drops the data on each of them (O2, O3,
+  O4). The retry hints are capped by the sender's `max_interval` (O1, O2), so back-pressure assumes a retry within it.
+- **Decoding** uses the Collector's `pdata`, never strict protobuf decoding, which rejects a whole request over one
+  invalid UTF-8 string that the Collector passes through (O9). A body that cannot be decoded at all becomes one record
+  with the raw bytes and `otlp.malformed=true`, acked and then answered with success (DeVaris, 2026-12-15), logged at
+  warn with `otlp.malformed_body`.
+- **Mapping.** One record per LogRecord. The payload is OTLP/JSON of a one-record `LogsData` (resource, scope and record,
+  exact by the OTLP/JSON rules: int64 as strings, bytes as base64). A record with a string that is not valid UTF-8 is
+  emitted in the protobuf payload format with `otlp.invalid_utf8=true`, because JSON cannot carry those bytes (O9').
+  `opencdc.createdAt` is the record's time, else its observed time, else unset; the Collector does not fill observed
+  time for OTLP input (addendum, "Also observed").
+- **Receive limit.** `maxRequestBytes` defaults to 64 MiB decompressed. A request over it is answered by the gRPC
+  library with `RESOURCE_EXHAUSTED` before the handler runs, which the sender drops (O3'); the Collector forwards
+  requests at the size it received them (O12). Logged with `otlp.request_too_large`; the README sizes the sender's
+  batches under the limit.
 
 Traces and metrics are out of scope until a user asks.
 
@@ -675,6 +698,9 @@ the CI behaviour tests and is never cited as evidence of AWS behaviour. Runs: 20
 | RELP sender restarts with messages in its send window | Those messages lost (P7). RELP refused unless the loss is named | `syslog.relp_window_unprotected` |
 | RELP or OTLP sender with an in-memory queue or a short retry window | Loss of messages still queued at the sender (not the RELP send window, which the row above covers). Refused unless the profile declares a durable queue and long enough retry, or the opt-in is named | `syslog.sender_cannot_replay`, `otlp.sender_cannot_replay` |
 | OTLP ack slower than the client's export timeout | Refused at Open; at run time a retryable error, never success | `otlp.ack_timeout_exceeds_deadline` |
+| OTLP Collector at its default retry window (about 5 minutes), persistent queue or not | Refused: the queue deletes an item when the window runs out (addendum O7, O7c) | `otlp.sender_cannot_replay` |
+| OTLP request over the receive limit | The sender drops it on the library's `RESOURCE_EXHAUSTED` (O3'); limit 64 MiB by default | `otlp.request_too_large` |
+| OTLP body that cannot be decoded | One raw record (`otlp.malformed=true`), acked, then success | `otlp.malformed_body` |
 | S3 object reader fails partway | Object to the DLQ with the offset; never emitted as complete | `s3.reader.<format>_failed` |
 | Notification for a missing object | Stop | `s3.notification.object_missing` |
 | Queue has a redrive policy | Refused unless the redrive DLQ is also read | `s3.notification.queue_redrive` |
