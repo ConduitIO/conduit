@@ -48,8 +48,10 @@ func main() {
 		ev := map[string]any{
 			"class_uid": *class, "category_uid": *class / 1000, "activity_id": 1, "type_uid": *class*100 + 1,
 			"severity_id": 1, "time": *ts, "status_id": 1,
-			"metadata": map[string]any{"version": *version, "product": map[string]any{"name": "conduit-probe", "vendor_name": "conduit"},
-				"uid": fmt.Sprintf("ev-%d", *start+i)},
+			"metadata": map[string]any{
+				"version": *version, "product": map[string]any{"name": "conduit-probe", "vendor_name": "conduit"},
+				"uid": fmt.Sprintf("ev-%d", *start+i),
+			},
 			"message":  fmt.Sprintf("event %d %s", *start+i, randText(*pad)),
 			"unmapped": map[string]any{"vendor.field": `{"a":[1,2,3],"b":"x"}`, "vendor.n": "42"},
 		}
