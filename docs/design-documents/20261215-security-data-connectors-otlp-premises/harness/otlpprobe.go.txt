@@ -74,6 +74,11 @@ type Mode struct {
 	DelayCount      int    `json:"delayCount"`      // >0: delay only the first DelayCount requests
 	PartialRejected int64  `json:"partialRejected"` // on success: partial_success.rejected_log_records
 	PartialMsg      string `json:"partialMsg"`
+	// MaxRequestBytes > 0: the receiver's own limit (decompressed size). A
+	// larger request is refused retryably: gRPC UNAVAILABLE with RetryInfo
+	// 1s, HTTP 503 with Retry-After 1. Read on every request, so raising it
+	// mid-run models an operator raising maxRequestBytes.
+	MaxRequestBytes int `json:"maxRequestBytes"`
 }
 
 type entry struct {
@@ -123,6 +128,17 @@ func (r *receiver) mode() (Mode, bool, bool) {
 	fail := m.Fail < 0 || r.count <= m.Fail
 	delay := m.DelayMs > 0 && (m.DelayCount == 0 || r.count <= m.DelayCount)
 	return m, fail, delay
+}
+
+// peekMode reads the mode without counting a request.
+func (r *receiver) peekMode() (Mode, bool, bool) {
+	b, err := os.ReadFile(r.modePath)
+	if err != nil {
+		return Mode{}, false, false
+	}
+	var m Mode
+	_ = json.Unmarshal(b, &m)
+	return m, false, false
 }
 
 func (r *receiver) write(e entry) {
@@ -183,6 +199,13 @@ func (g *grpcSrv) Export(ctx context.Context, req plogotlp.ExportRequest) (plogo
 		e.Encoding = h.comp
 	}
 	m, fail, delay := g.r.mode()
+	if m.MaxRequestBytes > 0 && e.Bytes > m.MaxRequestBytes {
+		st, _ := status.New(codes.Unavailable, fmt.Sprintf("otlp.request_too_large: %d bytes over maxRequestBytes %d", e.Bytes, m.MaxRequestBytes)).
+			WithDetails(&errdetails.RetryInfo{RetryDelay: durationpb.New(time.Second)})
+		e.Answer = fmt.Sprintf("Unavailable request_too_large limit=%d", m.MaxRequestBytes)
+		g.r.write(e)
+		return plogotlp.NewExportResponse(), st.Err()
+	}
 	if delay {
 		select {
 		case <-time.After(time.Duration(m.DelayMs) * time.Millisecond):
@@ -229,6 +252,21 @@ func first(v []string) string {
 
 func (r *receiver) serveHTTP(w http.ResponseWriter, q *http.Request) {
 	e := entry{Transport: "http", Encoding: q.Header.Get("Content-Encoding"), CType: q.Header.Get("Content-Type"), UA: q.Header.Get("User-Agent")}
+	if lm, _, _ := r.peekMode(); lm.MaxRequestBytes > 0 {
+		// Read at most the limit; a larger body is refused retryably without
+		// reading the rest (O14).
+		raw, err := io.ReadAll(io.LimitReader(q.Body, int64(lm.MaxRequestBytes)+1))
+		if err == nil && len(raw) > lm.MaxRequestBytes {
+			e.Bytes = len(raw)
+			e.Answer = fmt.Sprintf("503 request_too_large limit=%d (read %d bytes, rest unread)", lm.MaxRequestBytes, len(raw))
+			r.write(e)
+			w.Header().Set("Retry-After", "1")
+			w.Header().Set("Connection", "close")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		q.Body = io.NopCloser(io.MultiReader(bytes.NewReader(raw), q.Body))
+	}
 	raw, err := io.ReadAll(q.Body)
 	if err != nil {
 		e.Err = err.Error()
@@ -318,7 +356,7 @@ func recv(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	s := grpc.NewServer(grpc.MaxRecvMsgSize(*maxRecv), grpc.StatsHandler(compStats{}))
+	s := grpc.NewServer(grpc.MaxRecvMsgSize(*maxRecv), grpc.StatsHandler(compStats{r: r}))
 	plogotlp.RegisterGRPCServer(s, &grpcSrv{r: r})
 	go func() { log.Fatal(s.Serve(lis)) }()
 	mux := http.NewServeMux()
@@ -336,8 +374,10 @@ func gen(args []string) {
 	pad := fs.Int("pad", 0, "bytes of padding per record body")
 	badUTF8 := fs.Bool("badutf8", false, "attach an attribute with invalid UTF-8")
 	noTime := fs.Bool("notime", false, "leave time_unix_nano zero")
+	timeout := fs.Duration("timeout", 10*time.Second, "per-request timeout")
 	_ = fs.Parse(args)
-	conn, err := grpc.NewClient(*addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(*addr, grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(1<<31-1)))
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -364,8 +404,12 @@ func gen(args []string) {
 				lr.Attributes().PutStr("raw", "\xff\xfe ok")
 			}
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		resp, err := c.Export(ctx, plogotlp.NewExportRequestFromLogs(ld))
+		ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+		req := plogotlp.NewExportRequestFromLogs(ld)
+		if b, _ := req.MarshalProto(); len(b) > 1<<20 {
+			fmt.Printf("gen: request at seq %d is %d bytes\n", start, len(b))
+		}
+		resp, err := c.Export(ctx, req)
 		cancel()
 		if err != nil {
 			failed++
@@ -412,7 +456,7 @@ func sdk(args []string) {
 
 // compStats records the compression of each incoming gRPC request: the
 // grpc-encoding header is not in the request metadata.
-type compStats struct{}
+type compStats struct{ r *receiver }
 type compKey struct{}
 type compHolder struct{ comp string }
 
@@ -420,10 +464,22 @@ func (compStats) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Contex
 	return context.WithValue(ctx, compKey{}, &compHolder{})
 }
 
-func (compStats) HandleRPC(ctx context.Context, s stats.RPCStats) {
+func (cs compStats) HandleRPC(ctx context.Context, s stats.RPCStats) {
 	if h, ok := s.(*stats.InHeader); ok {
 		if c, ok := ctx.Value(compKey{}).(*compHolder); ok {
 			c.comp = h.Compression
+		}
+	}
+	// A request over the library's max receive size ends with
+	// ResourceExhausted before the handler runs. This is where the receiver
+	// can see it (otlp.request_over_hard_cap).
+	if end, ok := s.(*stats.End); ok && end.Error != nil {
+		if st, _ := status.FromError(end.Error); st.Code() == codes.ResourceExhausted {
+			e := entry{Transport: "grpc", Answer: "library ResourceExhausted before the handler: " + st.Message()}
+			if c, ok := ctx.Value(compKey{}).(*compHolder); ok {
+				e.Encoding = c.comp
+			}
+			cs.r.write(e)
 		}
 	}
 }

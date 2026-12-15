@@ -294,12 +294,13 @@ export timeout. The behaviour below is verified against the Collector in the
 [OTLP premises addendum](20261215-security-data-connectors-otlp-premises.md) (O1 to O13).
 
 - `collector-persistent-queue` (a Collector whose sending queue has `storage`) is admitted when its declared retry
-  window is `0` (retry forever) or at least `minSenderRetryWindow` (default 1 h, floor 15 min, as for the webhook
-  source). The queue deletes an item when `max_elapsed_time` runs out, persistent or not (O7), and the Collector's
-  default window is about 5 minutes (O7c), so a Collector at its defaults is refused. SDK exporters (in-memory, give up
-  after their export timeout, O10) and Collectors with an in-memory queue or a short window are refused
-  (`otlp.sender_cannot_replay`) unless `sender.allowVolatileQueue: true` is named. An outage longer than the declared
-  window loses data at the sender, as with webhooks.
+  window is `sender.retryWindow: unlimited` (the Collector's `max_elapsed_time: 0`, retry forever) or at least
+  `minSenderRetryWindow` (default 1 h, floor 15 min, as for the webhook source). `0` is refused, as in the webhook
+  source, where it means no retries. The queue deletes an item when `max_elapsed_time` runs out, persistent or not (O7),
+  and the Collector's default window is about 5 minutes (O7c), so a Collector at its defaults is refused. SDK exporters
+  (in-memory, give up after their export timeout, O10) and Collectors with an in-memory queue or a short window are
+  refused (`otlp.sender_cannot_replay`) unless `sender.allowVolatileQueue: true` is named. An outage longer than the
+  declared window loses data at the sender, as with webhooks.
 - `ackTimeout` must be below the declared export timeout (`otlp.ack_timeout_exceeds_deadline`). On gRPC the receiver
   also sees the caller's own deadline (O5) and answers before it, logging a profile that declared a longer one.
 - **Answers.** Success only after every record of the request is acked. Every other condition (`ackTimeout`,
@@ -316,10 +317,15 @@ export timeout. The behaviour below is verified against the Collector in the
   emitted in the protobuf payload format with `otlp.invalid_utf8=true`, because JSON cannot carry those bytes (O9').
   `opencdc.createdAt` is the record's time, else its observed time, else unset; the Collector does not fill observed
   time for OTLP input (addendum, "Also observed").
-- **Receive limit.** `maxRequestBytes` defaults to 64 MiB decompressed. A request over it is answered by the gRPC
-  library with `RESOURCE_EXHAUSTED` before the handler runs, which the sender drops (O3'); the Collector forwards
-  requests at the size it received them (O12). Logged with `otlp.request_too_large`; the README sizes the sender's
-  batches under the limit.
+- **Oversized requests fail closed and can be recovered** (addendum O14 to O17). `maxRequestBytes` (default 64 MiB,
+  decompressed) is decided by the receiver: HTTP reads at most that much and answers 503 with `Retry-After`, never
+  413; gRPC answers `UNAVAILABLE` with `RetryInfo`. Both log `otlp.request_too_large` with the size and the limit and
+  count it. The sender keeps the item and retries, so raising `maxRequestBytes` within its window loses nothing
+  ([runbook](../operations/otlp-request-too-large.md)). The gRPC library's own limit, `maxRequestHardCap` (default
+  256 MiB, with `maxConcurrentStreams` bounding memory), sits above it; a request beyond the hard cap is refused by the
+  library before the receiver runs and dropped by the sender. The receiver detects it and stops with
+  `otlp.request_over_hard_cap`. **Open decision for DeVaris:** that residual, with the measured numbers, in the
+  addendum's _Open decision_.
 
 Traces and metrics are out of scope until a user asks.
 
@@ -699,7 +705,8 @@ the CI behaviour tests and is never cited as evidence of AWS behaviour. Runs: 20
 | RELP or OTLP sender with an in-memory queue or a short retry window | Loss of messages still queued at the sender (not the RELP send window, which the row above covers). Refused unless the profile declares a durable queue and long enough retry, or the opt-in is named | `syslog.sender_cannot_replay`, `otlp.sender_cannot_replay` |
 | OTLP ack slower than the client's export timeout | Refused at Open; at run time a retryable error, never success | `otlp.ack_timeout_exceeds_deadline` |
 | OTLP Collector at its default retry window (about 5 minutes), persistent queue or not | Refused: the queue deletes an item when the window runs out (addendum O7, O7c) | `otlp.sender_cannot_replay` |
-| OTLP request over the receive limit | The sender drops it on the library's `RESOURCE_EXHAUSTED` (O3'); limit 64 MiB by default | `otlp.request_too_large` |
+| OTLP request over `maxRequestBytes` | 503 / `UNAVAILABLE` with a retry hint; the sender keeps it and retries; raise the limit within the sender's window (addendum O14) | `otlp.request_too_large`, runbook |
+| OTLP gRPC request over the hard cap (default 256 MiB) | Refused by the library before the receiver runs; the sender drops it. Detected; the source stops. Residual loss: open decision for DeVaris (addendum) | `otlp.request_over_hard_cap` |
 | OTLP body that cannot be decoded | One raw record (`otlp.malformed=true`), acked, then success | `otlp.malformed_body` |
 | S3 object reader fails partway | Object to the DLQ with the offset; never emitted as complete | `s3.reader.<format>_failed` |
 | Notification for a missing object | Stop | `s3.notification.object_missing` |
