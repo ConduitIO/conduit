@@ -192,10 +192,12 @@ every reader.
   queue.
 - **Start and mode switches.** A new pipeline runs the listing snapshot first and then watches the queue with `W` at
   the snapshot's cut. `notifications.start: now` skips the objects already in the bucket (a named opt-in, approved by
-  DeVaris on 2026-12-15). A pipeline switched from listing mode starts from its change capture position: `W` at its
-  settled cut `S`, lowered below every multipart upload it tracks. It inherits listing mode's best-effort gap below
-  `S` (an object that became visible late by more than the lookback, before the switch, stays missed), and the
-  switch does not repair it; only a reset to a new snapshot does. A switch inside a listing snapshot is refused.
+  DeVaris on 2026-12-15). A pipeline that has a listing position is refused in notification mode, during the
+  snapshot (`s3.notification.mode_switch_mid_snapshot`) and in change capture (`s3.source.mode_switch_requires_reset`);
+  the fix is a reset to a new snapshot. Starting from the change capture position would inherit listing mode's
+  best-effort gap below `S` (an object that became visible late by more than the lookback stays missed), so the
+  switch is refused rather than documented (decided by DeVaris, 2026-12-15). The listing gap itself is tracked in
+  `conduit-connector-s3` #1183.
 - **Queue checks at Open and every `notifications.verifyInterval`** (default 10 min):
   - `RedrivePolicy` set on the queue: repeated receives can move a notification to the queue's own DLQ, where Conduit
     never reads it. Refused (`s3.notification.queue_redrive`) unless the redrive DLQ is configured as a second input,
