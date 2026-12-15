@@ -394,14 +394,25 @@ writes string columns today) and **zstd**. The layout does not ship before both.
     way the pipeline stops with `pipeline.destination_withheld_acks` and nothing of the flush is acked upstream
     (redelivered on restart; fail closed, never loss). At stop, the drain replays nothing itself: flushes whose acks
     did not arrive are dropped unacked and the source resumes from its last acked position.
-  - **The object bound.** Measured on an Apple M3 Max against a local MinIO (2026-12-15), typed OCSF 1.3.0
-    Authentication with 1 KB messages: a 256 MB object took about 32 s to encode (normalize 3.6 s, column append
-    20.2 s, Parquet write 8.5 s; 7 GB peak memory) and 2.6 to 3.5 s to `PutObject`; a 64 MB object 5.8 s to encode
-    and 0.6 s to put. 256 MB leaves too little margin under one minute on a slower CPU or link, so the layout cuts
-    objects at 64 MiB (Security Lake asks for row groups up to 256 MB; smaller objects are allowed). A flush is
-    written object by object, so a flush of many records takes several objects' time: on arch-v2 keep
-    `sdk.batch.size` such that a flush encodes and uploads well under a minute (about 95 000 records of 1 KB per
-    64 MiB object at the rate above). A flush that takes longer fails closed as above.
+  - **The object bound.** Measured on an Apple M3 Max against a local MinIO (2026-12-15) with the harness in
+    [fixtures/20261214-security-data-connectors/sl-measure](fixtures/20261214-security-data-connectors/sl-measure/)
+    (`gen` encodes N synthetic OCSF 1.3.0 Authentication events with 1 KB random messages through the `s3` writer's
+    own `typedparquet.CompileColumns(ocsf.AvroSchema(3002))` path and prints the time per phase; `put` times
+    `PutObject` of the file, three times, with `If-None-Match: *`). A 256 MB object (380 000 events) took about 32 s
+    to encode (normalize 3.6 s, column append 20.2 s, Parquet write 8.5 s; 7 GB peak memory) and 2.6 to 3.5 s to
+    put; a 64 MB object (95 000 events) 5.8 s to encode and 0.6 s to put. That is about 680 bytes per event on disk
+    (257 698 488 bytes / 380 000; 65 246 834 / 95 000). 256 MB leaves too little margin under one minute on a slower
+    CPU or link, so the layout cuts objects at 64 MiB (decided by DeVaris on 2026-12-15; Security Lake asks for row
+    groups up to 256 MB, smaller objects are allowed).
+  - **How the cut is reached.** The SDK's window is a record count and a delay; with a delay and no explicit size,
+    the SDK substitutes 1000 records, which on a busy pipeline would cut objects far below 64 MiB. So the layout sets
+    its own defaults: `sdk.batch.size` 100 000 (about 64 MiB at the measured 680 bytes per event) and
+    `sdk.batch.delay` 5 minutes, each applied when the setting is left at the destination's general default. The
+    64 MiB bound itself is enforced by bytes: the writer encodes a batch per class and directory, and an object
+    larger than 64 MiB is split in two until every object is at most 64 MiB, so larger events make more objects per
+    window, never larger ones. A flush is written object by object; on arch-v2 a flush that holds many objects takes
+    their time together, so keep the pipeline's `sdk.batch.size` such that a flush encodes and uploads well under a
+    minute. A flush that takes longer fails closed as above.
 - **No Open probe under the lake location, and no overwrite without it.** The `s3` destination's conditional-write
   probe writes
   `<prefix>/.conduit-probe/<uuid>` and deletes it. Under a custom source's location the provider role cannot delete
@@ -710,13 +721,13 @@ redacted. Runs: 2026-12-15, boto3 1.45.0.
 | --- | --- | --- | --- |
 | SL1 | The custom source's location and what the provider role may write | **Corrected.** `CreateCustomLogSource` returns the location `s3://aws-security-data-lake-us-west-1-<uid>/ext/conduit-seclake-auth/1.0/`: a `<sourceVersion>` segment that P4 and section 2b did not have. The provider role `AmazonSecurityLake-Provider-<source>-<region>` (boundary `AmazonSecurityLakePermissionsBoundary`) allows `s3:PutObject`, `s3:GetObject`, `s3:PutObjectAcl` on `ext/<source>/1.0/*` and `ListBucket`, `GetBucketLocation` on the bucket; no `DeleteObject`. Writing without the version segment, or under another source: `AccessDenied` (requests `7H9B2HNMZ3JD66YG`, `7H93ZG1MXSTYGKJQ`) | layout path, Open probe |
 | SL2 | Partitions `region=`, `accountId=`, `eventDay=`, and when new data is queryable | **Verified.** Objects under `region=us-west-1/accountId=<account>/eventDay=20261215/`, `accountId=external/...` and a backdated `eventDay=20261210/` became Glue partitions (keys `region`, `accountid`, `eventday`) and Athena counted their rows (query `2e20c5a8-1389-498c-a826-c161e61ba72c`). A new partition appeared about 2.5 minutes after its object was written **without a crawler run** (the crawler's last run did not change); new columns appear only when the crawler runs | partition layout, `accountId` |
-| SL3 | Object format: Parquet codec, object name, size | **Verified.** zstd and snappy objects both read in Athena. An object without the `.parquet` extension was crawled and read. Typed OCSF 1.3.0 Authentication (51 top-level columns, thousands of leaves) costs about 0.9 MB for 5 rows, so many small objects are expensive; the AWS guidance (objects every 5 minutes to 1 day, or above 256 MB) is met by the 5-minute window in section 2b; the 64 MiB size cut there is for arch-v2's one-minute ack bound | object cut |
+| SL3 | Object format: Parquet codec, object name, size | **Verified.** zstd and snappy objects both read in Athena. An object without the `.parquet` extension was crawled and read. Typed OCSF 1.3.0 Authentication (51 top-level columns, thousands of leaves) costs about 0.9 MB for 5 rows, so many small objects are expensive; the AWS guidance (objects every 5 minutes to 1 day, or above 256 MB) is met by the 5-minute window and the 100 000-record default in section 2b, which reaches about 64 MiB per object at the measured 680 bytes per event; the 64 MiB size cut is for arch-v2's one-minute ack bound | object cut |
 | SL4 | The crawler's table types from our typed Parquet | **Verified.** 51 columns: `time` `bigint`, `unmapped` `map<string,string>`, objects as `struct<...>` to depth 4, enums as `int`/`string`. Athena returned `unmapped['vendor.field']` as the exact JSON string written (query `65984c67-3fb7-4cdc-96b4-d2516c99758d`) | schema derivation, `unmapped` |
 | SL5 | Mixed OCSF versions in one source | **The lake accepts them.** An OCSF 1.10.0 object of the same class (84 columns) under the 1.3 source was crawled into the same table, which grew to 85 columns (`CombineCompatibleSchemas`, `UPDATE_IN_DATABASE`), and its rows were returned with `metadata.version` `1.10.0` (query `afe65335-e528-4e5b-89e8-9b81f1550f61`). So only the writer can refuse versions | `securitylake.ocsf_version_unsupported`, `schema_missing` |
 | SL6 | Another class under a source created for one class | **The lake accepts it.** A class 3001 object under the AUTHENTICATION source was crawled into its table and counted (5 rows, partition `eventDay=20261214`). So only the writer routes classes | `securitylake.class_unrouted` |
 | SL7 | Provider role credentials, encryption headers | **Verified.** Trust: the account root with `sts:ExternalId`; a wrong or missing external ID: `AccessDenied` (request `aec681a5-10f5-46f5-9d01-8292d552b40e`). `MaxSessionDuration` 3600; 7200 s: `ValidationError`. Bucket default encryption AES256 with a bucket key, SSE-C blocked. Explicit `AES256`, `aws:kms` (AWS-managed key) and ACL `bucket-owner-full-control` writes were accepted and readable. Custom source deleted while a session was held: the next write failed `InvalidAccessKeyId` (request `15NPX056CJATTVQR`) and a new `AssumeRole` `AccessDenied`. A customer-managed KMS key was not tried | credentials, `auth_rejected` |
 | SL8 | The `s3` destination's Open probe under the location | **It leaks.** The probe write succeeded (request `7H9B6THDCSCX1C5A`); its delete: `AccessDenied`. The lifecycle rule covers `ext/<source>/1.0/region=` only, so the probe never expires. Athena does not read it (it is outside the partitions) | no probe in the layout |
-| SL9 | Lake retention | **By write time.** The rule Security Lake writes for a custom source is an S3 lifecycle rule (`Expiration Days` and `NoncurrentVersionExpiration` on `ext/<source>/1.0/region=`), so an object expires that many days after it was written, whatever its `eventDay`. A late event written today lives the full retention from today | open decision D12 |
+| SL9 | Lake retention | **By write time.** The rule Security Lake writes for a custom source is an S3 lifecycle rule (`Expiration Days` and `NoncurrentVersionExpiration` on `ext/<source>/1.0/region=`), so an object expires that many days after it was written, whatever its `eventDay`. A late event written today lives the full retention from today | D12 (decided: no writer-side refusal) |
 | SL10 | Every OCSF 1.3.0 class compiles to typed Parquet | **Verified locally.** `typedparquet.CompileColumns(ocsf.AvroSchema(uid))` succeeds for all 65 classes of OCSF 1.3.0 (the depth-4 named-record references are not treated as recursion). The layout's tests keep this for every class | schema derivation |
 
 Not covered on AWS: a customer-managed KMS key on the lake bucket, an organization-level lake, a rollup region, and
@@ -800,7 +811,8 @@ Each connector's own design section repeats its rows with test names.
   `InvalidAccessKeyId`) or role trust or external ID changed (`AccessDenied` on `AssumeRole`): `auth_rejected`, stop,
   nothing acked (SL7). Lake disabled, or re-enabled with a new bucket: the write fails; the writer never recreates a
   bucket. New columns are not queryable until the crawler runs (partitions appear without it, SL2); checked by the
-  reference pipeline's end-to-end test. The lake's lifecycle expires objects by write time (SL9; open decision D12).
+  reference pipeline's end-to-end test. The lake's lifecycle expires objects by write time (SL9; decided in D12: no
+  writer-side refusal).
 
 ## Upgrade and rollback
 
@@ -942,14 +954,15 @@ Answered by DeVaris on 2026-12-15, for the Security Lake layout (section 2b):
 
 - **`accountId`:** from the configuration, with a mismatch check: a record whose `cloud.account.uid` differs is
   refused with `securitylake.account_mismatch`; a record with no account goes to `external`.
-- **Object cut:** by time and size, acks only after the `PutObject` succeeds; no SDK or engine timeout may be shorter
-  than the window, or Open refuses the longer window. The default window is 5 minutes. Neither engine has a timeout
-  on the window itself; arch-v2 bounds each flush's acks to one minute, so the size cut is 64 MiB per object rather
-  than 256 MB (section 2b has the measurements), with a flush written object by object. The chaos test kills
-  mid-window and shows nothing held in it was acked.
+- **Object cut:** by time and size, default 5 minutes or 256 MB, acks only after the `PutObject` succeeds. No SDK or
+  engine timeout shorter than the window may exist on classic or arch-v2; if one does, Open refuses a longer window.
+  The chaos test kills mid-window and shows nothing held in it was acked.
+- **Object cut, changed by DeVaris on 2026-12-15** to 5 minutes or 64 MiB, after measurements (256 MB: about 32 s
+  encode + 3 s PUT on an M3 Max; arch-v2 1-minute stall on the sync paths). Section 2b has the measurements and the
+  harness.
 - **Dependency:** the writer imports `ocsf` from `conduit-processor-ocsf-validate` now; moving the package to
   `conduit-commons` is a later change.
-- **Retention:** no writer-side refusal; documented (D12). An optional age setting is still open.
+- **Retention:** no writer-side refusal; documented (D12, decided). An optional age setting is still open.
 
 Still open:
 
