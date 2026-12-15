@@ -581,7 +581,8 @@ Two corrections to section 1b:
   `ReceiveMessageWaitTimeSeconds`, `RedrivePolicy`, `FifoQueue`, `ContentBasedDeduplication`, `KmsMasterKeyId`,
   `KmsDataKeyReusePeriodSeconds`, `DeduplicationScope`, `FifoThroughputLimit`, `RedriveAllowPolicy` and
   `SqsManagedSseEnabled` (Amazon SQS API Reference, `GetQueueAttributes`, fetched 2026-12-14). Verified on a real
-  queue (N5): asking for it answers `InvalidAttributeName`, "Unknown Attribute ApproximateAgeOfOldestMessage." Reading the metric would need `cloudwatch:GetMetricData` and lags about a minute. The
+  queue (N5): asking for it answers `InvalidAttributeName`, "Unknown Attribute ApproximateAgeOfOldestMessage."
+  Reading the metric would need `cloudwatch:GetMetricData` and lags about a minute. The
   source instead takes the oldest `SentTimestamp` among the messages it receives, together with
   `ApproximateNumberOfMessages`. **This is a lower bound on the age of the oldest message in the queue**: the source
   sees only the messages SQS hands it, and a message that has not been received yet can be older. The check is an
