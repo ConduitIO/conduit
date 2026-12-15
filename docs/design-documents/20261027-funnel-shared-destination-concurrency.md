@@ -93,7 +93,7 @@ pairs acks to that queue in FIFO order with only a position byte check. The arch
 Setup: AWS c7i.4xlarge (us-west-1), host mode without Docker, generator to file, 3 interleaved rounds, records
 counted at sink-1. The spread across rounds was 3.5% or less. This is **not** the A/A-controlled harness, so these are
 diagnostic numbers, not a performance claim. Profiles come from run `20261027T054415Z` (results bucket
-`conduit-proto1x1-profile-132836343092`).
+`conduit-proto1x1-profile-<account-id>`).
 
 | shape (default batching) | main a23efb64 | #2978 rebased | #2978 rebased + coalescing |
 | --- | --- | --- | --- |
