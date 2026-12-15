@@ -22,8 +22,8 @@ Result: P10 holds, and 17 premises (O1 to O17) are verified. **Three premises we
    15 min, as for the webhook source).
 
 Together with the oversized-request rule from the first review (O14 to O17), they make **eight changes to section 1d**,
-listed in _Changes to section 1d_. One residual loss remains for DeVaris to decide: requests above the gRPC hard cap
-(_Open decision_).
+listed in _Changes to section 1d_. The one residual loss, gRPC requests above the hard cap, is bounded and was accepted
+by DeVaris on 2026-12-15 (_Decision: requests above the gRPC hard cap_).
 
 Risk tier: Tier 2 (docs only). Addresses #3799.
 
@@ -129,9 +129,9 @@ Collector is never visible upstream of it: only the Collector's log and metrics 
    refused by the library with `RESOURCE_EXHAUSTED` before the handler runs, which the sender drops (O3', O17b). The
    receiver detects it with a `stats.Handler` (O15) and **stops with the coded error `otlp.request_over_hard_cap`**
    (logged with the size, counted in `otlp_requests_over_hard_cap_total`), so the pipeline is degraded and visible
-   instead of running on. The stop does not bring that request back: see _Open decision_. To bound memory, the gRPC
-   server limits concurrent streams (`maxConcurrentStreams`, default 4) so at most that many hard-cap requests are
-   held at once.
+   instead of running on. The stop does not bring that request back: see _Decision: requests above the gRPC hard
+   cap_. To bound memory, the gRPC server limits concurrent streams (`maxConcurrentStreams`, default 4) so at most that
+   many hard-cap requests are held at once.
 6. **Sender profile `collector-persistent-queue`** requires `sending_queue.storage` (O6) and declares the Collector's
    `retry_on_failure.max_elapsed_time` as `sender.retryWindow`. `0` there means "retry forever", so it is declared as
    **`sender.retryWindow: unlimited`**: in the webhook source `0` means "no retries" and is refused, and the same key
@@ -145,7 +145,12 @@ Collector is never visible upstream of it: only the Collector's log and metrics 
 8. **SDK senders** keep data in memory and give up after their export timeout (O10): refused unless
    `sender.allowVolatileQueue: true` is named, as the design proposed.
 
-## Open decision for DeVaris: requests above the gRPC hard cap
+## Decision: requests above the gRPC hard cap
+
+**Decided by DeVaris on 2026-12-15: option (a)**, recorded on #3806 in comment
+[7752603161](https://github.com/ConduitIO/conduit/pull/3806#issuecomment-7752603161) ("Decision @ df4616d"): a 256 MiB
+library hard cap, detection with a `stats.Handler`, and a coded stop (`otlp.request_over_hard_cap`). Below the cap,
+oversized requests fail closed with `UNAVAILABLE`/503 and are recoverable within the sender's retry window.
 
 **The residual.** A gRPC request whose decompressed size exceeds `maxRequestHardCap` is rejected by the gRPC library
 before the receiver's code runs. The library answers `RESOURCE_EXHAUSTED` without `RetryInfo`, the sender drops the
@@ -164,19 +169,22 @@ decides every HTTP size itself.
   deployment should provide; and it would only move the residual to 2 GiB, not remove it. No gRPC hook sees the
   message length before the library reads the message, so the decision cannot be moved into the receiver.
 
-**Options.**
+**What (a) means in practice.** A request above the cap is lost at the sender, and the source stops at once with
+`otlp.request_over_hard_cap`, so the operator sees it and the sender's later data waits in its queue instead of
+following it. The README and the [runbook](../operations/otlp-request-too-large.md) tell operators to keep the
+sender's batches under `maxRequestBytes`.
 
-- **(a) Proposed:** 256 MiB hard cap, detection, and a coded stop (`otlp.request_over_hard_cap`). A request above the
-  cap is lost at the sender, and the source stops at once so the operator sees it and the sender's later data waits
-  in its queue instead of following it. The README tells operators to keep the sender's batches under
-  `maxRequestBytes`.
-- **(b)** As (a), but the source also refuses to open unless the sender profile declares its largest request
-  (`sender.maxRequestBytes`) at or under `maxRequestBytes`. The declaration cannot be verified, so this narrows the
-  residual to misdeclared senders without closing it.
-- **(c)** HTTP only: refuse the gRPC transport. This removes the residual entirely, at the cost of the transport most
-  Collectors use by default.
+### Alternatives
 
-Accepting (a) or (b) is accepting a bounded residual loss, which only DeVaris can do, in writing on this PR.
+- **(b) Also require a declared sender maximum.** The source would refuse to open unless the sender profile declares
+  its largest request (`sender.maxRequestBytes`) at or under `maxRequestBytes`. It lost because the declaration cannot
+  be verified: it narrows the residual to misdeclared senders without closing it, and adds a setting that reads as a
+  guarantee it is not. (a) already detects the actual event and stops.
+- **(c) HTTP only.** Refusing the gRPC transport removes the residual entirely, because the receiver decides every HTTP
+  size itself. It lost on cost: gRPC is the transport most Collectors and SDKs use by default, and the residual it
+  removes needs a sender deliberately configured above 64 times the default Collector limit (O16).
+- **Raise the cap to the gRPC maximum (2 GiB).** About 9 GB of RSS per request by O17's ratio, and it only moves the
+  residual to 2 GiB.
 
 ## Not verified
 

@@ -324,8 +324,8 @@ export timeout. The behaviour below is verified against the Collector in the
   ([runbook](../operations/otlp-request-too-large.md)). The gRPC library's own limit, `maxRequestHardCap` (default
   256 MiB, with `maxConcurrentStreams` bounding memory), sits above it; a request beyond the hard cap is refused by the
   library before the receiver runs and dropped by the sender. The receiver detects it and stops with
-  `otlp.request_over_hard_cap`. **Open decision for DeVaris:** that residual, with the measured numbers, in the
-  addendum's _Open decision_.
+  `otlp.request_over_hard_cap`. That bounded residual was accepted by DeVaris on 2026-12-15 (option (a), recorded on
+  #3806); the numbers and the alternatives are in the addendum.
 
 Traces and metrics are out of scope until a user asks.
 
@@ -706,7 +706,7 @@ the CI behaviour tests and is never cited as evidence of AWS behaviour. Runs: 20
 | OTLP ack slower than the client's export timeout | Refused at Open; at run time a retryable error, never success | `otlp.ack_timeout_exceeds_deadline` |
 | OTLP Collector at its default retry window (about 5 minutes), persistent queue or not | Refused: the queue deletes an item when the window runs out (addendum O7, O7c) | `otlp.sender_cannot_replay` |
 | OTLP request over `maxRequestBytes` | 503 / `UNAVAILABLE` with a retry hint; the sender keeps it and retries; raise the limit within the sender's window (addendum O14) | `otlp.request_too_large`, runbook |
-| OTLP gRPC request over the hard cap (default 256 MiB) | Refused by the library before the receiver runs; the sender drops it. Detected; the source stops. Residual loss: open decision for DeVaris (addendum) | `otlp.request_over_hard_cap` |
+| OTLP gRPC request over the hard cap (default 256 MiB) | Refused by the library before the receiver runs; the sender drops it. Detected; the source stops. Residual loss accepted by DeVaris, 2026-12-15 (addendum, _Decision_) | `otlp.request_over_hard_cap` |
 | OTLP body that cannot be decoded | One raw record (`otlp.malformed=true`), acked, then success | `otlp.malformed_body` |
 | S3 object reader fails partway | Object to the DLQ with the offset; never emitted as complete | `s3.reader.<format>_failed` |
 | Notification for a missing object | Stop | `s3.notification.object_missing` |
