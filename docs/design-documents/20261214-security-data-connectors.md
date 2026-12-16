@@ -412,7 +412,8 @@ writes string columns today) and **zstd**. The layout does not ship before both.
     engine. The layout cannot apply them as defaults: a connector cannot tell an explicit `1000` or `1s` from the
     spec default, and on arch-v2 it sees no batching at all. So it changes neither, and at Open logs
     `securitylake.small_objects` when the settings it sees are below the recommended ones, and
-    `securitylake.batch_unseen` when it sees none (always on arch-v2). The 64 MiB bound itself is enforced by bytes: the writer encodes a batch per class and directory, and an object
+    `securitylake.batch_unseen` when it sees none (always on arch-v2). The 64 MiB bound itself is enforced by bytes:
+    the writer encodes a batch per class and directory, and an object
     larger than 64 MiB is split in two until every object is at most 64 MiB, so larger events make more objects per
     window, never larger ones. A flush is written object by object; on arch-v2 a flush that holds many objects takes
     their time together, so keep the pipeline's `sdk.batch.size` such that a flush encodes and uploads well under a
