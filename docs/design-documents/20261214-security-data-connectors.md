@@ -325,8 +325,10 @@ export timeout. The behaviour below is verified against the Collector in the
   MiB, with `maxConcurrentStreams` bounding memory), sits above it; a request beyond the hard cap is refused by the
   library before the receiver runs and dropped by the sender. The receiver detects it and stops with
   `otlp.request_over_hard_cap`; any other answer the library gives before the receiver runs (an unknown compression, an
-  unreadable body) stops it with `otlp.request_refused_by_library`. That bounded residual was accepted by DeVaris on
-  2026-12-15 (option (a), recorded on #3806); the numbers and the alternatives are in the addendum.
+  unreadable body) stops it with `otlp.request_refused_by_library`. Both bounded residuals were accepted by DeVaris, as
+  two separate decisions: the hard cap on 2026-12-15 (option (a), recorded on #3806), and the other library refusals on
+  2026-12-16 (extending option (a), recorded on #3808). The numbers, the alternatives and both decisions are in the
+  addendum.
 
 Traces and metrics are out of scope until a user asks.
 

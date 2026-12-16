@@ -133,11 +133,12 @@ Collector is never visible upstream of it: only the Collector's log and metrics 
    cap_. To bound memory, the gRPC server limits concurrent streams (`maxConcurrentStreams`, default 4) so at most that
    many hard-cap requests are held at once.
    The same detection covers every other answer the gRPC library gives before the receiver runs, found in review of
-   the receiver (`ConduitIO/conduit-connector-otlp` PR 11, with fixtures there): an unknown compression is answered `UNIMPLEMENTED`
-   and an unreadable compressed body `INTERNAL`, and the Collector drops on both after one attempt. The receiver
-   registers every compression the Collector's `otlp_grpc` exporter offers (gzip, zstd, snappy; 0.167.0 refuses lz4,
-   zlib and deflate at start), its decompressors never fail (an undecompressable body becomes a malformed raw
-   record), and anything left stops the source with `otlp.request_refused_by_library`.
+   the receiver (`ConduitIO/conduit-connector-otlp` PR 11, with fixtures there): an unknown compression is answered
+   `UNIMPLEMENTED` and an unreadable compressed body `INTERNAL`, and the Collector drops on both after one attempt.
+   The receiver registers every compression the Collector's `otlp_grpc` exporter offers (gzip, zstd, snappy; 0.167.0
+   refuses lz4, zlib and deflate at start), its decompressors never fail (an undecompressable body becomes a
+   malformed raw record), and anything left stops the source with `otlp.request_refused_by_library`. That residual is
+   a separate decision: see _Decision: other gRPC library refusals_.
 6. **Sender profile `collector-persistent-queue`** requires `sending_queue.storage` (O6) and declares the Collector's
    `retry_on_failure.max_elapsed_time` as `sender.retryWindow`. `0` there means "retry forever", so it is declared as
    **`sender.retryWindow: unlimited`**: in the webhook source `0` means "no retries" and is refused, and the same key
@@ -191,6 +192,22 @@ sender's batches under `maxRequestBytes`.
   removes needs a sender deliberately configured above 64 times the default Collector limit (O16).
 - **Raise the cap to the gRPC maximum (2 GiB).** About 9 GB of RSS per request by O17's ratio, and it only moves the
   residual to 2 GiB.
+
+## Decision: other gRPC library refusals
+
+**Decided by DeVaris on 2026-12-16**, extending option (a) of the hard-cap decision; recorded on #3808 in comment
+[7756587242](https://github.com/ConduitIO/conduit/pull/3808#issuecomment-7756587242) ("Decision @ 58846f2"), with
+his own confirmation in that thread. It is a separate decision from the hard cap above.
+
+**What it covers.** A request the gRPC library refuses before the receiver's handler for a reason other than size.
+With gzip, zstd and snappy registered and decompressors that never fail, what remains is a compression no Collector
+offers, or an unknown method: the library answers `UNIMPLEMENTED`, and the sender drops the request. The receiver
+detects it with the same `stats.Handler` and stops the source with `otlp.request_refused_by_library`. A caller that
+cancelled or ran out of time is excluded: it retries.
+
+**Why it is bounded.** A Collector cannot reach it with any compression it offers (fixtures in
+`ConduitIO/conduit-connector-otlp`, `test/premises/library-refusals/`), so only a sender outside the profile, or a
+misconfigured one, can; and the first such request stops the source, so it does not repeat unnoticed.
 
 ## Not verified
 
