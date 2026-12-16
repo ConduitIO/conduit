@@ -35,7 +35,8 @@ sender **drops** it. The source detects that and stops with `otlp.request_over_h
 
 1. Raise `maxRequestBytes` on the source to at least the reported size, and at most `maxRequestHardCap`. Restart the
    pipeline. Do it within the sender's retry window.
-2. The sender's next retry is accepted and its queue drains. Check that `otlp.request_too_large` stops appearing in the log.
+2. The sender's next retry is accepted and its queue drains. Check that `otlp.request_too_large` stops appearing in
+   the log.
 3. If the size is above what you want to hold in memory (peak memory is about 4.5 times the request), lower the
    sender's batch size instead, and restart the sender before its window runs out. Requests already in its queue keep
    their size, so raise the limit long enough to drain them.
