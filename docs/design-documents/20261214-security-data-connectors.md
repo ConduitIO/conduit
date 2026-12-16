@@ -388,8 +388,8 @@ writes string columns today) and **zstd**. The layout does not ship before both.
   - **arch-v2.** The funnel batches the destination itself with the pipeline's `sdk.batch.*` (or the connector
     spec's defaults, 1000 records and 1 second) and sets the plugin's own to 0 (`pkg/lifecycle-poc/funnel`). On
     arch-v2, users must set `sdk.batch.size: 100000` and `sdk.batch.delay: 5m` in the pipeline: the connector sees
-    neither, so it can neither apply nor check them. Records waiting in the funnel's window are not yet written, so the window's
-    length is not bounded by a timeout. What is bounded is the time between handing a flush to `Write` and its acks:
+    neither, so it can neither apply nor check them. Records waiting in the funnel's window are not yet written, so
+    the window's length is not bounded by a timeout. What is bounded is the time between handing a flush to `Write` and its acks:
     `destinationStallTimeout` (one minute, `destination_ahead.go`). On the synchronous paths (fan-out to several
     destinations, the DLQ, the flush in `Close` at stop) each `Ack` wait is bounded by it; on the pipelined path it
     fires when the write-ahead bound (`(maxInFlightFlushes+2)` flushes) is full and no ack came for a minute. Either
