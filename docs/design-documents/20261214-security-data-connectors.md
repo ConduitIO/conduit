@@ -441,7 +441,7 @@ writes string columns today) and **zstd**. The layout does not ship before both.
     engine. The layout cannot apply them as defaults: a connector cannot tell an explicit `1000` or `1s` from the
     spec default, and on arch-v2 it sees no batching at all. So it changes neither, and at Open logs
     `securitylake.small_objects` when the settings it sees are below the recommended ones, and
-    `securitylake.batch_unseen` when it sees none (always on arch-v2); whether to refuse instead is D13. The 64 MiB
+    `securitylake.batch_unseen` when it sees none (always on arch-v2). It does not refuse (D13, decided). The 64 MiB
     bound itself is enforced by bytes:
     the writer encodes a batch per class and directory, and an object
     larger than 64 MiB is split in two until every object is at most 64 MiB, so larger events make more objects per
@@ -756,7 +756,7 @@ redacted. Runs: 2026-12-15, boto3 1.45.0.
 | --- | --- | --- | --- |
 | SL1 | The custom source's location and what the provider role may write | **Corrected.** `CreateCustomLogSource` returns the location `s3://aws-security-data-lake-us-west-1-<uid>/ext/conduit-seclake-auth/1.0/`: a `<sourceVersion>` segment that P4 and section 2b did not have. The provider role `AmazonSecurityLake-Provider-<source>-<region>` (boundary `AmazonSecurityLakePermissionsBoundary`) allows `s3:PutObject`, `s3:GetObject`, `s3:PutObjectAcl` on `ext/<source>/1.0/*` and `ListBucket`, `GetBucketLocation` on the bucket; no `DeleteObject`. Writing without the version segment, or under another source: `AccessDenied` (requests `7H9B2HNMZ3JD66YG`, `7H93ZG1MXSTYGKJQ`) | layout path, Open probe |
 | SL2 | Partitions `region=`, `accountId=`, `eventDay=`, and when new data is queryable | **Verified.** Objects under `region=us-west-1/accountId=<account>/eventDay=20261215/`, `accountId=external/...` and a backdated `eventDay=20261210/` became Glue partitions (keys `region`, `accountid`, `eventday`) and Athena counted their rows (query `2e20c5a8-1389-498c-a826-c161e61ba72c`). A new partition appeared about 2.5 minutes after its object was written **without a crawler run** (the crawler's last run did not change); new columns appear only when the crawler runs | partition layout, `accountId` |
-| SL3 | Object format: Parquet codec, object name, size | **Verified.** zstd and snappy objects both read in Athena. An object without the `.parquet` extension was crawled and read. Typed OCSF 1.3.0 Authentication (51 top-level columns, thousands of leaves) costs about 0.9 MB for 5 rows, so many small objects are expensive; the AWS guidance (objects every 5 minutes to 1 day, or above 256 MB) is met only when the pipeline sets the recommended `sdk.batch.size` 100 000 and `sdk.batch.delay` 5m (section 2b), which reach about 64 MiB per object at the measured 680 bytes per event; the connector cannot set or see them, and warns at Open (D13); the 64 MiB size cut is for arch-v2's one-minute ack bound | object cut |
+| SL3 | Object format: Parquet codec, object name, size | **Verified.** zstd and snappy objects both read in Athena. An object without the `.parquet` extension was crawled and read. Typed OCSF 1.3.0 Authentication (51 top-level columns, thousands of leaves) costs about 0.9 MB for 5 rows, so many small objects are expensive; the AWS guidance (objects every 5 minutes to 1 day, or above 256 MB) is met only when the pipeline sets the recommended `sdk.batch.size` 100 000 and `sdk.batch.delay` 5m (section 2b), which reach about 64 MiB per object at the measured 680 bytes per event; the connector cannot set or see them, and warns at Open (D13, decided: warn); the 64 MiB size cut is for arch-v2's one-minute ack bound | object cut |
 | SL4 | The crawler's table types from our typed Parquet | **Verified.** 51 columns: `time` `bigint`, `unmapped` `map<string,string>`, objects as `struct<...>` to depth 4, enums as `int`/`string`. Athena returned `unmapped['vendor.field']` as the exact JSON string written (query `65984c67-3fb7-4cdc-96b4-d2516c99758d`) | schema derivation, `unmapped` |
 | SL5 | Mixed OCSF versions in one source | **The lake accepts them.** An OCSF 1.10.0 object of the same class (84 columns) under the 1.3 source was crawled into the same table, which grew to 85 columns (`CombineCompatibleSchemas`, `UPDATE_IN_DATABASE`), and its rows were returned with `metadata.version` `1.10.0` (query `afe65335-e528-4e5b-89e8-9b81f1550f61`). So only the writer can refuse versions | `securitylake.ocsf_version_unsupported`, `schema_missing` |
 | SL6 | Another class under a source created for one class | **The lake accepts it.** A class 3001 object under the AUTHENTICATION source was crawled into its table and counted (5 rows, partition `eventDay=20261214`). So only the writer routes classes | `securitylake.class_unrouted` |
@@ -947,7 +947,8 @@ Each connector's own design section repeats its rows with test names.
   whatever its event day: a late record written to an old `eventDay` is not deleted early, and nothing written is
   lost before the retention the lake owner set. Still open: whether to add an optional setting that refuses records
   older than a configured age, for owners who do not want late events in old partitions at all.
-- **D13. Security Lake batch settings below the recommendation.** The object cut's default (5 minutes, about 64 MiB)
+- **D13. Security Lake batch settings below the recommendation.** Decided by DeVaris on 2026-12-16: (a) warn, below.
+  The object cut's default (5 minutes, about 64 MiB)
   cannot be implemented as a default: the connector cannot see the engine's batch settings (on classic it cannot tell
   an explicit `1000`/`1s` from the spec default; on arch-v2 it is configured with 0 for both). The interim is the
   recommendation in section 2b (`sdk.batch.size: 100000`, `sdk.batch.delay: 5m`) and two coded warnings at Open,
@@ -1013,12 +1014,18 @@ Answered by DeVaris on 2026-12-15, for the Security Lake layout (section 2b):
 Recorded by Claude on 2026-12-15, not a DeVaris answer: the "default 5 minutes or 256 MB" (later 64 MiB) above
 cannot be implemented as a default, because the connector cannot see the engine's batch settings (section 2b). The
 interim is a recommendation (`sdk.batch.size: 100000`, `sdk.batch.delay: 5m`) and the coded warnings
-`securitylake.small_objects` and `securitylake.batch_unseen`. Whether to refuse instead is D13, open.
+`securitylake.small_objects` and `securitylake.batch_unseen`. Whether to refuse instead was D13, decided below.
+
+Answered by DeVaris on 2026-12-16:
+
+- **D13:** (a) warn. The layout logs `securitylake.small_objects` and `securitylake.batch_unseen` at Open and does not
+  refuse; `securityLake.allowSmallObjects` is not implemented. Small objects cost money and query time but lose
+  nothing, and a refusal would work only on classic. The engine passing its effective batch settings to the connector
+  is tracked in <https://github.com/ConduitIO/conduit/issues/3809>; it changes the connector protocol, so it needs its
+  own versioning discussion.
 
 Still open:
 
-- **D13 (Security Lake batch settings):** warn (proposed) or refuse at Open below the recommendation unless
-  `securityLake.allowSmallObjects` is set (classic only).
 - **D12 (Security Lake retention):** decided as above; only the optional age setting is open.
 - **D6 (paid test accounts):** spends money. Until DeVaris names accounts, testing uses containers, recorded fixtures
   and free tiers only.
