@@ -381,12 +381,14 @@ writes string columns today) and **zstd**. The layout does not ship before both.
   has thousands of leaf columns and a 5-row object is about 0.9 MB (SL3). A connector cannot hold records across
   `Write` calls without acking them, so the time window is whatever batches records before `Write`, which differs per
   engine; the writer cuts each batch it is handed into objects of at most **64 MiB** (below):
-  - **Classic engine.** The SDK batches: `sdk.batch.delay` (time, default 5 minutes for this layout) and
-    `sdk.batch.size` (count). The engine has no ack stall timeout on this path. At `Stop` the SDK waits up to one
+  - **Classic engine.** The SDK batches: `sdk.batch.delay` (time) and `sdk.batch.size` (count), from this
+    destination's settings. The engine has no ack stall timeout on this path. At `Stop` the SDK waits up to one
     minute for the last record and flushes for at most one more (`conduit-connector-sdk` v0.18.2 `destination.go`,
     `stopTimeout`); records still unacked at `Teardown` are not acked and are delivered again after the restart.
-  - **arch-v2.** The funnel batches the destination itself with the pipeline's `sdk.batch.*` and sets the plugin's own
-    to 0 (`pkg/lifecycle-poc/funnel`). Records waiting in the funnel's window are not yet written, so the window's
+  - **arch-v2.** The funnel batches the destination itself with the pipeline's `sdk.batch.*` (or the connector
+    spec's defaults, 1000 records and 1 second) and sets the plugin's own to 0 (`pkg/lifecycle-poc/funnel`). On
+    arch-v2, users must set `sdk.batch.size: 100000` and `sdk.batch.delay: 5m` in the pipeline: the connector sees
+    neither, so it can neither apply nor check them. Records waiting in the funnel's window are not yet written, so the window's
     length is not bounded by a timeout. What is bounded is the time between handing a flush to `Write` and its acks:
     `destinationStallTimeout` (one minute, `destination_ahead.go`). On the synchronous paths (fan-out to several
     destinations, the DLQ, the flush in `Close` at stop) each `Ack` wait is bounded by it; on the pipelined path it
@@ -404,11 +406,13 @@ writes string columns today) and **zstd**. The layout does not ship before both.
     (257 698 488 bytes / 380 000; 65 246 834 / 95 000). 256 MB leaves too little margin under one minute on a slower
     CPU or link, so the layout cuts objects at 64 MiB (decided by DeVaris on 2026-12-15; Security Lake asks for row
     groups up to 256 MB, smaller objects are allowed).
-  - **How the cut is reached.** The SDK's window is a record count and a delay; with a delay and no explicit size,
-    the SDK substitutes 1000 records, which on a busy pipeline would cut objects far below 64 MiB. So the layout sets
-    its own defaults: `sdk.batch.size` 100 000 (about 64 MiB at the measured 680 bytes per event) and
-    `sdk.batch.delay` 5 minutes, each applied when the setting is left at the destination's general default. The
-    64 MiB bound itself is enforced by bytes: the writer encodes a batch per class and directory, and an object
+  - **How the cut is reached.** The window is a record count and a delay, and the destination's general defaults
+    (1000 records, 1 second) cut objects far below 64 MiB. The recommended settings are `sdk.batch.size` 100 000
+    (about 64 MiB at the measured 680 bytes per event) and `sdk.batch.delay` 5 minutes, set in the pipeline on either
+    engine. The layout cannot apply them as defaults: a connector cannot tell an explicit `1000` or `1s` from the
+    spec default, and on arch-v2 it sees no batching at all. So it changes neither, and at Open logs
+    `securitylake.small_objects` when the settings it sees are below the recommended ones, and
+    `securitylake.batch_unseen` when it sees none (always on arch-v2). The 64 MiB bound itself is enforced by bytes: the writer encodes a batch per class and directory, and an object
     larger than 64 MiB is split in two until every object is at most 64 MiB, so larger events make more objects per
     window, never larger ones. A flush is written object by object; on arch-v2 a flush that holds many objects takes
     their time together, so keep the pipeline's `sdk.batch.size` such that a flush encodes and uploads well under a
