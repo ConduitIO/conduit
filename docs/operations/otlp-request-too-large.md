@@ -13,12 +13,12 @@ sender **drops** it. The source detects that and stops with `otlp.request_over_h
 
 ## Symptom
 
-- `otlp.request_too_large` in the Conduit log at error level, with the request's size and the limit, and
-  `otlp_requests_too_large_total` rising. The sender's own log shows retries (`Exporting failed. Will retry`, with
-  `HTTP Status Code 503` or `otlp.request_too_large ... over maxRequestBytes`). Its queue grows. No records from it
-  arrive.
-- `otlp.request_over_hard_cap`: the pipeline is degraded with that code, `otlp_requests_over_hard_cap_total` rose,
-  and the sender logged `Exporting failed. Dropping data.` with `ResourceExhausted`.
+- `otlp.request_too_large` in the Conduit log at error level, with the request's size and the limit, repeating with
+  each retry. A standalone connector has no metrics endpoint, so the coded log line is the signal. The sender's own
+  log shows retries (`Exporting failed. Will retry`, with `HTTP Status Code 503` or
+  `otlp.request_too_large ... over maxRequestBytes`). Its queue grows. No records from it arrive.
+- `otlp.request_over_hard_cap`: the pipeline is degraded with that code (logged at error level), and the sender
+  logged `Exporting failed. Dropping data.` with `ResourceExhausted`.
 
 ## Diagnosis
 
@@ -35,7 +35,7 @@ sender **drops** it. The source detects that and stops with `otlp.request_over_h
 
 1. Raise `maxRequestBytes` on the source to at least the reported size, and at most `maxRequestHardCap`. Restart the
    pipeline. Do it within the sender's retry window.
-2. The sender's next retry is accepted and its queue drains. Check that `otlp_requests_too_large_total` stops rising.
+2. The sender's next retry is accepted and its queue drains. Check that `otlp.request_too_large` stops appearing in the log.
 3. If the size is above what you want to hold in memory (peak memory is about 4.5 times the request), lower the
    sender's batch size instead, and restart the sender before its window runs out. Requests already in its queue keep
    their size, so raise the limit long enough to drain them.
