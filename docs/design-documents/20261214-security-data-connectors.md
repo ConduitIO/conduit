@@ -385,17 +385,17 @@ writes string columns today) and **zstd**. The layout does not ship before both.
     destination's settings. The engine has no ack stall timeout on this path. At `Stop` the SDK waits up to one
     minute for the last record and flushes for at most one more (`conduit-connector-sdk` v0.18.2 `destination.go`,
     `stopTimeout`); records still unacked at `Teardown` are not acked and are delivered again after the restart.
-  - **arch-v2.** The funnel batches the destination itself with the pipeline's `sdk.batch.*` (or the connector
-    spec's defaults, 1000 records and 1 second) and sets the plugin's own to 0 (`pkg/lifecycle-poc/funnel`). On
-    arch-v2, users must set `sdk.batch.size: 100000` and `sdk.batch.delay: 5m` in the pipeline: the connector sees
-    neither, so it can neither apply nor check them. Records waiting in the funnel's window are not yet written, so
-    the window's length is not bounded by a timeout. What is bounded is the time between handing a flush to `Write` and its acks:
+  - **arch-v2.** The funnel batches the destination itself with the pipeline's `sdk.batch.*` (or the connector spec's
+    defaults, 1000 records and 1 second) and sets the plugin's own to 0 (`pkg/lifecycle-poc/funnel`). On arch-v2, users
+    must set `sdk.batch.size: 100000` and `sdk.batch.delay: 5m` in the pipeline: the connector sees neither, so it can
+    neither apply nor check them. Records waiting in the funnel's window are not yet written, so the window's length is
+    not bounded by a timeout. What is bounded is the time between handing a flush to `Write` and its acks:
     `destinationStallTimeout` (one minute, `destination_ahead.go`). On the synchronous paths (fan-out to several
     destinations, the DLQ, the flush in `Close` at stop) each `Ack` wait is bounded by it; on the pipelined path it
-    fires when the write-ahead bound (`(maxInFlightFlushes+2)` flushes) is full and no ack came for a minute. Either
-    way the pipeline stops with `pipeline.destination_withheld_acks` and nothing of the flush is acked upstream
-    (redelivered on restart; fail closed, never loss). At stop, the drain replays nothing itself: flushes whose acks
-    did not arrive are dropped unacked and the source resumes from its last acked position.
+    fires when the write-ahead bound (`(maxInFlightFlushes+2)` flushes) is full and no ack came for a minute. Either way
+    the pipeline stops with `pipeline.destination_withheld_acks` and nothing of the flush is acked upstream (redelivered
+    on restart; fail closed, never loss). At stop, the drain replays nothing itself: flushes whose acks did not arrive
+    are dropped unacked and the source resumes from its last acked position.
   - **The object bound.** Measured on an Apple M3 Max against a local MinIO (2026-12-15) with the harness in
     [fixtures/20261214-security-data-connectors/sl-measure](fixtures/20261214-security-data-connectors/sl-measure/)
     (`gen` encodes N synthetic OCSF 1.3.0 Authentication events with 1 KB random messages through the `s3` writer's
