@@ -20,7 +20,7 @@ MARKDOWNLINT_GLOBS="**/*.md" "\#LICENSE.md" "\#pkg/http/openapi/**" "\#.github/*
 # The build target should stay at the top since we want it to be the default target.
 .PHONY: build
 build: check-go-version
-	go build -trimpath -ldflags "-X 'github.com/conduitio/conduit/pkg/conduit.version=${VERSION}'" -o conduit ./cmd/conduit/main.go
+	go build -trimpath -ldflags "-X 'github.com/conduitio/conduit/pkg/conduit.version=${VERSION}'" -o conduit ./cmd/conduit
 	@echo "\nBuild complete. Enjoy using Conduit!"
 	@echo "Get started by running:"
 	@echo " ./conduit run"
@@ -196,7 +196,7 @@ lint:
 
 .PHONY: run
 run:
-	go run ./cmd/conduit/main.go
+	go run ./cmd/conduit
 
 # ui reproduces pkg/web/ui/dist/ from a checkout of the separate conduit-ui
 # repo (https://github.com/ConduitIO/conduit-ui), so it is a deliberate,
