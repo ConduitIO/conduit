@@ -41,7 +41,8 @@ type Config struct {
 	// as the password with any user name; a Bearer header carries it as is.
 	Token string
 	// Version and Commit answer GET /. Commit defaults to the VCS revision of
-	// the build.
+	// the build, or "unknown" when the build info does not prove one (no VCS
+	// stamp, or a modified tree); see revisionFromBuildInfo.
 	Version string
 	Commit  string
 	// WorkerID is the worker_id reported in statuses; Conduit is one worker.
@@ -164,15 +165,38 @@ func New(cfg Config, d Deps) *Server {
 // Handler returns the HTTP handler to serve.
 func (s *Server) Handler() http.Handler { return s.handler }
 
+// unknownCommit is what GET / reports as the commit when the build does not
+// prove one. It is never replaced by a guess.
+const unknownCommit = "unknown"
+
 func vcsRevision() string {
-	if info, ok := debug.ReadBuildInfo(); ok {
-		for _, kv := range info.Settings {
-			if kv.Key == "vcs.revision" && kv.Value != "" {
-				return kv.Value
-			}
+	return revisionFromBuildInfo(debug.ReadBuildInfo())
+}
+
+// revisionFromBuildInfo returns the commit the binary was built from, or
+// unknownCommit when the build info does not prove one. Go stamps vcs.revision
+// only when it builds a package of the main module from a VCS checkout; a
+// build from a list of .go files (the release build until v0.23.0) carries no
+// VCS settings at all. A build from a modified tree (vcs.modified=true) is not
+// that commit, so it is reported as unknown too rather than as a commit the
+// binary does not match.
+func revisionFromBuildInfo(info *debug.BuildInfo, ok bool) string {
+	if !ok || info == nil {
+		return unknownCommit
+	}
+	var revision, modified string
+	for _, kv := range info.Settings {
+		switch kv.Key {
+		case "vcs.revision":
+			revision = kv.Value
+		case "vcs.modified":
+			modified = kv.Value
 		}
 	}
-	return "unknown"
+	if revision == "" || modified != "false" {
+		return unknownCommit
+	}
+	return revision
 }
 
 // handlers maps an HTTP method to its handler for one path.
