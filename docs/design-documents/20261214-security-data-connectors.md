@@ -318,14 +318,17 @@ export timeout. The behaviour below is verified against the Collector in the
   `opencdc.createdAt` is the record's time, else its observed time, else unset; the Collector does not fill observed
   time for OTLP input (addendum, "Also observed").
 - **Oversized requests fail closed and can be recovered** (addendum O14 to O17). `maxRequestBytes` (default 64 MiB,
-  decompressed) is decided by the receiver: HTTP reads at most that much and answers 503 with `Retry-After`, never
-  413; gRPC answers `UNAVAILABLE` with `RetryInfo`. Both log `otlp.request_too_large` with the size and the limit and
-  count it. The sender keeps the item and retries, so raising `maxRequestBytes` within its window loses nothing
-  ([runbook](../operations/otlp-request-too-large.md)). The gRPC library's own limit, `maxRequestHardCap` (default
-  256 MiB, with `maxConcurrentStreams` bounding memory), sits above it; a request beyond the hard cap is refused by the
+  decompressed) is decided by the receiver: HTTP reads at most that much and answers 503 with `Retry-After`, never 413;
+  gRPC answers `UNAVAILABLE` with `RetryInfo`. Both log `otlp.request_too_large` with the size and the limit (a coded
+  log line). The sender keeps the item and retries, so raising `maxRequestBytes` within its window loses nothing
+  ([runbook](../operations/otlp-request-too-large.md)). The gRPC library's own limit, `maxRequestHardCap` (default 256
+  MiB, with `maxConcurrentStreams` bounding memory), sits above it; a request beyond the hard cap is refused by the
   library before the receiver runs and dropped by the sender. The receiver detects it and stops with
-  `otlp.request_over_hard_cap`. That bounded residual was accepted by DeVaris on 2026-12-15 (option (a), recorded on
-  #3806); the numbers and the alternatives are in the addendum.
+  `otlp.request_over_hard_cap`; any other answer the library gives before the receiver runs (an unknown compression, an
+  unreadable body) stops it with `otlp.request_refused_by_library`. Both bounded residuals were accepted by DeVaris, as
+  two separate decisions: the hard cap on 2026-12-15 (option (a), recorded on #3806), and the other library refusals on
+  2026-12-16 (extending option (a), recorded on #3808). The numbers, the alternatives and both decisions are in the
+  addendum.
 
 Traces and metrics are out of scope until a user asks.
 
