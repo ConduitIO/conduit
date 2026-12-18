@@ -1,0 +1,12 @@
+2026-12-15T21:18:51.436Z	info	service@v0.167.0/service.go:234	Starting otelcol-contrib...	{"Version": "0.167.0", "NumCPU": 16, "FIPS140": false}
+2026-12-15T21:18:51.437Z	info	extensions/extensions.go:47	Extension is starting...	{"otelcol.component.id": "file_storage", "otelcol.component.kind": "extension"}
+2026-12-15T21:18:51.437Z	info	extensions/extensions.go:65	Extension started.	{"otelcol.component.id": "file_storage", "otelcol.component.kind": "extension"}
+2026-12-15T21:18:51.458Z	info	queue/persistent_queue.go:157	Initializing new persistent queue	{"otelcol.component.id": "otlp_grpc", "otelcol.component.kind": "exporter", "otelcol.signal": "logs"}
+2026-12-15T21:18:51.459Z	info	otlpreceiver@v1.73.0/otlp.go:150	Starting GRPC server	{"otelcol.component.id": "otlp", "otelcol.component.kind": "receiver", "endpoint": "[::]:4317"}
+2026-12-15T21:18:56.370Z	info	service@v0.167.0/service.go:234	Starting otelcol-contrib...	{"Version": "0.167.0", "NumCPU": 16, "FIPS140": false}
+2026-12-15T21:18:56.371Z	info	extensions/extensions.go:47	Extension is starting...	{"otelcol.component.id": "file_storage", "otelcol.component.kind": "extension"}
+2026-12-15T21:18:56.371Z	info	extensions/extensions.go:65	Extension started.	{"otelcol.component.id": "file_storage", "otelcol.component.kind": "extension"}
+2026-12-15T21:18:56.373Z	info	queue/persistent_queue.go:176	Loaded queue metadata	{"otelcol.component.id": "otlp_grpc", "otelcol.component.kind": "exporter", "otelcol.signal": "logs", "readIndex": 1, "writeIndex": 1, "itemsSize": 10, "bytesSize": 746, "dispatchedItems": 1}
+2026-12-15T21:18:56.373Z	info	queue/persistent_queue.go:375	Fetching items left for dispatch by consumers	{"otelcol.component.id": "otlp_grpc", "otelcol.component.kind": "exporter", "otelcol.signal": "logs", "numberOfItems": 1}
+2026-12-15T21:18:56.375Z	info	queue/persistent_queue.go:417	Moved items for dispatching back to queue	{"otelcol.component.id": "otlp_grpc", "otelcol.component.kind": "exporter", "otelcol.signal": "logs", "numberOfItems": 1}
+2026-12-15T21:18:56.376Z	info	otlpreceiver@v1.73.0/otlp.go:150	Starting GRPC server	{"otelcol.component.id": "otlp", "otelcol.component.kind": "receiver", "endpoint": "[::]:4317"}

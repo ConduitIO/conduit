@@ -1,0 +1,2 @@
+2026-12-15T21:18:01.076Z	info	service@v0.167.0/service.go:234	Starting otelcol-contrib...	{"Version": "0.167.0", "NumCPU": 16, "FIPS140": false}
+2026-12-15T21:18:01.077Z	info	otlpreceiver@v1.73.0/otlp.go:150	Starting GRPC server	{"otelcol.component.id": "otlp", "otelcol.component.kind": "receiver", "endpoint": "[::]:4317"}
