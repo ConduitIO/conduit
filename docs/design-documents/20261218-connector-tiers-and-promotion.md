@@ -1,0 +1,715 @@
+# Connector tiers and the path from labs to the registry
+
+## Summary
+
+**Status: Proposed (2026-12-18).** DeVaris approved the direction on 2026-12-18, and on 2026-12-18 decided the four
+open questions from the first review ("yes to all four"):
+
+1. the community support promise (section 8);
+2. `tier` as an input to the install policy, which reverses the 2026-10-08 constraint (_Trust model change_);
+3. evidence for the ConduitIO entries from labs-acceptance, extended to the ConduitIO org (section 6);
+4. the govulncheck rule: reachable findings only, against a justified per-connector baseline (B3).
+
+The registry lists two tiers of connector, and both are signed:
+
+- **Certified:** maintained by ConduitIO and inside our release gates.
+- **Community:** published by its own maintainers through `connector-publish-action`, admitted by an automated entry
+  bar.
+
+The bar is checked on every release and again on a schedule. A connector that falls below it is flagged, then delisted
+after a grace period. A connector with an open data-loss or exposure finding is not given a grace period.
+
+This design builds on three things that already exist and does not replace them:
+
+- the `tier` and `license` index fields ([20261008-registry-license-and-tier.md](20261008-registry-license-and-tier.md));
+- the labs acceptance matrix and its integrity gate
+  ([20261203-labs-acceptance-matrix.md](20261203-labs-acceptance-matrix.md), runner in `ConduitIO/labs-acceptance`);
+- the connector release gate (`.github/workflows/connector-release-gate.yml`, #3268).
+
+What is new:
+
+- the two-tier definitions, and the deprecation of `verified` and `adapter`;
+- the community entry bar: the five checks DeVaris asked for (B1 to B5), plus the existing 2026-10-08 bar (B6);
+- two additive index fields, `owner` and `standing`;
+- demotion and delisting, built on the existing yank so older clients enforce it;
+- tier display, and an operator policy to restrict installs by tier;
+- registration as part of the gate: a release that passes the bar opens its own registry PR, through a GitHub App
+  scoped to the registry repository;
+- discovery: a CLI and MCP search over the signed index, install suggestions, and a site and `llms.txt` generated
+  from the index;
+- the wiring of the gate into publishing, and the onboarding waves for the 32 labs connectors not yet listed;
+- the site changes.
+
+Risk tier: Tier 1. It changes the signed registry format, and it makes `tier` an input to an install decision under
+an operator policy, which the 2026-10-08 design ruled out. That reversal is stated and argued in _Trust model change_.
+
+## Problem
+
+- **Promotion is not defined.** The registry has 20 entries and labs has 39 connectors with releases. 32 of those are
+  not in the registry, and nothing written says how a labs connector gets in, what keeps it in, or what happens when
+  it falls behind.
+- **The current admission bar is checked by hand, once.** The 2026-10-08 community admission bar is a reviewer
+  checklist run when an entry is added. Nothing checks it again on later releases, or when a new advisory appears.
+- **This week's sweep found three problems in released labs connectors that no gate caught:**
+  - binaries that report `(devel)` as their version: box, dropbox and influxdb had no `-X` stamp
+    (`conduitio-labs/conduit-connector-box#27`, `dropbox#29`, `influxdb#25`);
+  - a vulnerable `conduit-commons`: v0.6.0 in most labs connectors, inside all four ranges of the 2026-10-20
+    advisories;
+  - SDKs from v0.3.0 to v0.14.1, against a current v0.18.2.
+- **Four registered labs entries have no passing evidence.** materialize, neo4j, pulsar and sqs are in the registry as
+  `community`, but the labs acceptance listing generated 2026-12-09 marks each of them `skipped` (acceptance tests
+  skipped without a waiver). The entries predate the listing.
+- **Users cannot see the difference.** The CLI shows no tier at all: no code outside `pkg/registry/index` reads
+  `Tier`. 11 of the 20 entries carry no tier value.
+- **The registry shows two classifications this design drops.** The schema enum has four values (`certified`,
+  `verified`, `adapter`, `community`). DeVaris decided on two.
+
+## Constraints
+
+- **Signed content, N+1 readable.** Older clients verify the signature over the bytes they receive, then unmarshal into
+  their own structs and ignore unknown keys (failure mode 1 of the 2026-10-08 design, checked against v0.18.0 to
+  v0.20.0). Anything new is additive and optional under `schemaVersion` 1. A bumped `schemaVersion` would make every
+  older client refuse the whole index (`registry.schema_too_new`), so it is ruled out.
+- **Enforcement must reach older clients.** An older client ignores any field it does not know. A delisting that only
+  a new field expresses would leave older clients installing the connector. So every refusal this design needs
+  must also be expressed through something older clients already enforce: `yanked` or `publisher.revoked`.
+- **The October rules apply.** An open data-loss or exposure finding is never handled by documentation or a grace
+  period. The affected versions are yanked (install refuses them) at once.
+- **Checks on third-party code run without secrets.** Community code is untrusted. Any check that builds or runs it
+  happens in the labs-acceptance isolation model: an empty repository, no secrets, no write tokens.
+- **The publisher's own workflow cannot be the only check.** A community repository can edit its `publish.yml`. Its
+  gate is an early signal; the authoritative check runs on the registry side.
+- **No speculative tiers.** Two tiers, as decided. The other two enum values stay readable but are not assigned.
+- **The core freeze holds until January** unless DeVaris makes an exception. This PR is a design only.
+
+## Decision
+
+### 1. Two tiers
+
+| | Certified | Community |
+| --- | --- | --- |
+| Who maintains it | ConduitIO; the repository is in the `ConduitIO` org | Its named `owner` (section 3); usually a `conduitio-labs` repository |
+| Signed | Keyless cosign from the repository's own `publish.yml`, plus SLSA provenance | Same |
+| Acceptance | The full SDK acceptance suite v2 in the repository's CI, against the real system, passing and not skipped. Plus the certification bar in [the catalog inventory](../catalog-inventory.md): integration tests, a kill -9 chaos test, a committed benchi run, docs | The community entry bar (section 2). Evidence comes from labs-acceptance, not from the publisher |
+| Review | Tier 1 review (human sign-off) on every data-path change | None by ConduitIO on its code. The bar is automated |
+| Release gates | The connector release gate (blocked PRs), the entry bar, and the repository's own required checks (guardmut, chaos where present) | The entry bar |
+| Support | ConduitIO fixes data-loss bugs as sev-0 | Best effort, no SLA; advisories triaged within 14 days; data loss or exposure yanked at once (section 8, decided) |
+
+Mapping to the existing enum:
+
+- `certified` keeps its meaning.
+- `community` is redefined: it means "passes the community entry bar", not "published as-is".
+- `verified` and `adapter` are deprecated:
+  - Index-CI refuses to assign either value to a name from the day this lands. No entry uses `verified` today, and
+    `adapter` has never been assigned.
+  - Clients keep parsing both, because `Tier` is a plain string type, so there is no compatibility cost.
+  - The values leave the JSON Schema enum no earlier than two Conduit minor releases after this design is implemented,
+    following the announce, warn, remove policy.
+
+Acceptance v2 evidence for a community connector is not a tier. It is recorded in the existing `conformance` block
+(`suite: v2`).
+
+Initial assignment of the 13 ConduitIO entries:
+
+- An entry gets `certified` only when its row in the
+  [certification gaps doc](../catalog/v0.21-certification-gaps.md) is complete.
+- Until then it is `community` with `owner: ConduitIO`. It must still pass the community bar like any other.
+
+This design does not decide any individual certification. The certification lanes do that.
+
+### 2. The community entry bar
+
+A version is admitted, and a name stays listed, when every check passes for the version and for the commit it was
+built from.
+
+| # | Check | How it is verified | Where it runs |
+| --- | --- | --- | --- |
+| B1 | Version stamp | Download the signed linux/amd64 artifact, run its `specification` call through the plugin protocol in the sandbox, and require the reported version to equal the tag. A `(devel)` or mismatched version fails. | labs-acceptance (sandbox, no secrets, no network beyond the artifact fetch) |
+| B2 | Acceptance suite | **v1 for entry until 2027-06-30, then v2.** v1 is the SDK's `AcceptanceTest` as run by labs-acceptance: ran, not skipped, real system, repeatable, no open integrity gap (the matrix's own definition of `pass`). From 2027-07-01 a new version needs `AcceptanceTestV2` at suite revision 2.0.1 or later, with the case-set hash recorded in `conformance`. B4 already requires SDK v0.16.0 (the first SDK with v2) from day one; the date gives connectors two quarters to port their acceptance tests from `AcceptanceTest` to `AcceptanceTestV2`. | labs-acceptance |
+| B3 | No reachable advisory | (a) `govulncheck -format json ./...` at the tag reports no called (reachable) vulnerability outside the connector's justified baseline (see below). (b) Because the ConduitIO advisories are repository advisories, which neither `vuln.go.dev` (no `conduitio` module in its index on 2026-12-17) nor the global GitHub advisory API (404 for GHSA-2cr9-8q6v-733r) carries, a list maintained in the registry repository (`ci/conduitio-advisories.yaml`: module, GHSA, affected ranges) is checked against the resolved `go list -m all`. Any match fails. | labs-acceptance (source at the tag); re-run weekly on every non-yanked version, and on every change to the advisory list |
+| B4 | SDK floor | The resolved `conduit-connector-sdk` is at or above the floor: **v0.16.0**, the first SDK with acceptance v2. Policy: the floor is two minors below the SDK the current Conduit release is built with (v0.18.2 today), raised when Conduit moves, with the grace in section 4. | labs-acceptance (`go list -m`) |
+| B5 | Owner | The entry has an `owner` (section 3) whose GitHub handle can be resolved. The publish workflow cannot set it: index-CI rejects an `owner` change in a version-bump PR. | Registry index-CI |
+| B6 | Existing 2026-10-08 bar | License file at the tag, `license` recorded, publish through the repository's own `publish.yml` with SLSA provenance, no spec-name collision (`check_spec_names.py`) | Registry index-CI (existing) |
+
+Every check fails closed: a check that cannot run (artifact missing, runner timeout, `govulncheck` error) is a failure,
+not a pass.
+
+B3 rules (decided 2026-12-18):
+
+- **Reachable only.** Only called findings count, as in `conduit`'s own govulncheck gate. A vulnerable module that the
+  call graph does not reach is not a finding.
+- **Justified baseline per connector.** The registry repository holds `ci/govulncheck-baseline/<name>.txt`: one line per
+  accepted finding, with a written justification beside it, in the same shape as `conduit`'s
+  `.github/govulncheck-allowlist.txt`. A finding in the baseline does not fail B3. Only a reviewed, root-signed registry
+  PR changes a baseline, never a publisher's workflow. The weekly re-check reports baseline entries that are fixed, so
+  the baseline shrinks like a ratchet.
+- **Classification.** Each finding is either data-changing (it can lose, change or expose data) or not. A finding
+  nobody has classified counts as **data-changing** until a reviewer marks it otherwise in the advisory list or the
+  baseline. So an unknown finding is never given a grace period by default.
+- **Data-changing findings are never given a grace period.** The versions in the affected range are yanked in the same
+  PR that flags them, for every listed version the finding reaches, not only the newest.
+- All four `conduit-commons` advisories of 2026-10-20 fall in this class. GHSA-fhm8 is rated low, but it writes a value
+  as its union wrapper.
+- Example: pulsar (registered) reaches GO-2026-5046, -5047 and -5048 through `pulsar-client-go`. Unless a reviewer
+  classifies them as not data-changing and adds them to pulsar's baseline with a justification, wave 0 yanks the
+  affected pulsar versions.
+
+Secrets:
+
+- Connectors whose suite needs credentials (`needs-secrets` in the matrix) cannot meet B2 centrally.
+- They stay labs-only until DeVaris decides the secrets question in the labs-acceptance design (its open decisions).
+  This design does not add a way around that.
+
+### 3. Index format: `owner` and `standing`
+
+Two optional, additive fields on `connector` (and `processor`), both inside the signed payload, both `omitempty`:
+
+```json
+"owner": {
+  "github": "octocat",
+  "name": "Example Org",
+  "contact": "https://github.com/conduitio-labs/conduit-connector-example/issues"
+},
+"standing": {
+  "state": "flagged",
+  "reason": "conduit-connector-sdk v0.12.0 is below the floor v0.16.0 (B4)",
+  "checks": ["B4"],
+  "flaggedAt": "2026-12-18T00:00:00Z",
+  "delistAfter": "2027-01-17T00:00:00Z",
+  "issue": "https://github.com/conduitio-labs/conduit-connector-example/issues/1"
+}
+```
+
+- `owner.github` is required when `owner` is present. Pattern: a GitHub login or `ConduitIO`. `name` and `contact` are
+  optional. Display only.
+- `standing.state` is an enum: `flagged` or `delisted`. An entry in good standing has no `standing` key, so the bytes of
+  every entry in good standing are unchanged.
+  - `reason` and `checks` are required.
+  - `delistAfter` is required for `flagged`.
+  - `delistedAt` is required for `delisted`.
+- Neither field is a trust input on its own.
+  - Enforcement of delisting goes through `yanked` (section 4).
+  - The only install decision that reads either field is the operator tier policy (section 5). It reads `tier`, not
+    `standing`.
+- Both fields sit in the content subtree that `HashContentSubtree` covers, like `tier`. The 2026-10-08 failure mode 7
+  (content hash drift across client versions on a freshness-only re-sign) applies the same way. It does not happen
+  today, because every published index is root-signed.
+
+No change to `tier` itself, beyond the deprecations in section 1.
+
+### 4. Demotion and delisting
+
+States: listed (no `standing`), then `flagged`, then `delisted`. Re-listing goes back to no `standing`.
+
+- **Trigger.** Any of B1 to B6 fails:
+  - on a new release, where the version-bump PR is refused and the name is not flagged, because the old versions
+    still pass;
+  - on the weekly re-check of **every non-yanked version** (B3 against new advisories; B4 against a raised floor, which
+    flags the name when its newest version falls below it);
+  - on any change to the ConduitIO advisory list, which triggers the B3 re-check at once instead of waiting for the
+    week;
+  - after 3 consecutive nightly labs-acceptance runs that are not `pass` (B2), the matrix's existing de-listing rule.
+- **Flag.** The `delist-bot` opens a PR to the registry that sets `standing.state: flagged` with the failing checks and
+  `delistAfter`. It also opens an issue on the connector's repository, assigned to `owner.github`.
+  - The grace period is **30 days**. It is **0 days** for a data-loss or exposure finding: B3 in the data-changing
+    class, or a `data-integrity-open` row in `catalog/integrity-gaps.yaml`. Those PRs yank the affected versions at
+    once (constraint 3).
+  - The flag PR is a Tier 1 registry change, pre-approved in kind by DeVaris (the same policy approval the matrix's
+    de-listing uses). It is not approved one by one.
+- **Delist.** At `delistAfter`, if the failing checks still fail on the newest version, the bot's PR:
+  - yanks every version of the name, with the reason as the yank reason;
+  - sets `standing.state: delisted`;
+  - sets `tier` to nothing (removes it).
+
+  The name stays in the index. It is not removed:
+  - Every released client refuses every version. A pinned `install name@version` fails with `registry.version_yanked`
+    and shows the yank reason.
+  - **An unpinned `install name` or `bundle name` on a released client does not show the reason.** Its resolver
+    (`resolveNewestCompatible`, `pkg/registry/resolve.go`, the same in v0.20.7, v0.21.2 and v0.22.4) skips yanked
+    versions and returns `registry.incompatible_version` ("no version of %q is compatible with the running Conduit",
+    suggesting an upgrade). The install is still refused, so enforcement holds; the message is misleading.
+  - **Fix, in the client that ships section 5:** when every version of a name is yanked, the resolver returns
+    `registry.version_yanked` with the newest version's yank reason, for unpinned `install` and `bundle` alike.
+    Failure mode 1's test covers it.
+  - A newer client also says the connector is delisted and why (`standing`).
+  - Removing the name would leave `conduit connectors audit` with a bare `DELISTED` warning and no reason.
+- **Users who have it installed.** Nothing is stopped remotely. Conduit has no kill switch, and this design does not
+  add one. An installed binary keeps running, and pipelines that use it keep working. They see the change in three
+  places:
+  - `conduit connectors audit` reports `YANKED_VERSION` (Fail) for the installed version, with the reason.
+  - A new `install` or `bundle` of the name is refused.
+  - From the client version that implements section 5, `conduit connectors list --installed` shows the standing next to
+    the tier.
+
+  Uninstalling is the user's decision. For a data-loss or exposure yank, the yank reason names what to do: upgrade,
+  move to another connector, or stop the pipeline.
+- **Re-listing.** Two PRs, so the version-bump rule stays absolute (index-CI rejects any `tier` or `standing` change in
+  a version-bump PR):
+  1. The new version that passes every check is admitted by an ordinary version-bump PR. The name stays delisted.
+  2. A separate re-listing PR clears `standing` and sets `tier`. It is human-reviewed and root-signed, like a first
+     registration, and it may change the tier (for example, a connector that returns as `community` after it was
+     `certified`). It cites the passing evidence for the new version.
+
+  Yanked versions stay yanked.
+
+### 5. Tier in the CLI, and whether community needs a flag
+
+**Proposed:**
+
+- `install`, `list --installed`, `describe`, `audit` and `bundle` show the tier and the standing. This covers the
+  table output and `--json` (`"tier"`, `"standing"`).
+- `install` of a community connector prints one line after the signature check:
+  `community connector, maintained by <owner>; ConduitIO does not review its code (see <support URL>)`.
+- No flag is needed to install a community connector.
+- Operators who want to restrict installs set a policy: `install.allowed-tiers` in the config, or
+  `CONDUIT_INSTALL_ALLOWED_TIERS`.
+  - **Unset (the default), the policy performs no tier check.** Entries without a tier install as today. This is what
+    keeps the upgrade from changing any install outcome, and self-hosted indexes without tiers keep working.
+  - **Set explicitly**, for example to `certified`: a community install is refused with `registry.tier_not_allowed`,
+    and an entry without a tier is refused too, because an explicit policy fails closed on a missing value.
+  - An unknown value in the list (a typo such as `certifed`) is a coded configuration error at load
+    (`config.install_allowed_tiers_invalid`), naming the value. It never becomes a policy that silently refuses
+    everything.
+  - The policy also applies to `bundle`.
+- A missing `tier` displays as `unclassified`. All 20 entries get a tier before the release that ships this, so
+  `unclassified` should only appear against a self-hosted index.
+
+**Alternatives:**
+
+- **A required flag (`--community`) for every community install.** Lost:
+  - It adds no security. Both tiers are signed and identity-pinned, and the tier is in the signed payload, so the flag
+    protects against nothing the signature does not.
+  - It breaks every script and bundle that installs a community connector today, including the 7 already listed.
+  - It trains users to pass it without reading.
+  - An operator who wants the restriction gets it from the policy, without imposing it on everyone.
+- **Show the tier, enforce nothing.** Lost:
+  - It keeps the 2026-10-08 constraint ("tier is never a trust input") intact.
+  - But it leaves an operator who must run only ConduitIO-maintained code with no control short of reading every
+    install.
+
+### Trust model change
+
+**Decided by DeVaris, 2026-12-18:** `tier` feeds the install policy. The superseding ADR lands with the
+implementation.
+
+The 2026-10-08 design made tier display-only, so that a tampered tier could not relabel a connector, and no code would
+treat tier as proof of anything. This design keeps the first property and narrows the second:
+
+- Tier is inside the signed payload and set only by root-signed, human-reviewed registry PRs. Index-CI rejects a tier
+  change in a version-bump PR, and `connector-publish-action` never writes it. A mirror or CDN cannot change it.
+- Tier never makes an install more permissive. Signature, identity pinning and provenance are still checked first and
+  decide alone whether an artifact is trustworthy. The tier policy can only refuse more.
+- What a compromised registry reviewer could now do: mark a connector `community` so that `certified`-only operators
+  are refused it (denial), or mark a community connector `certified` so that it passes their policy. The second case
+  is the same power the reviewer already has over `publisher` and `versions`, so it adds no new capability.
+
+This reversal needs an ADR alongside the implementation, superseding the "tier is not a trust input" constraint for
+the operator policy only.
+
+### 6. The gate on every release
+
+**What the connector release gate (#3268) covers today:**
+
+- It fails a tag when a PR merged since the previous stable tag carries `do-not-merge`, or an unanswered
+  `Review: changes-needed`.
+- It fails closed when the previous tag or the PR list cannot be resolved.
+- It is a reusable workflow in `ConduitIO/conduit`, and no connector repository calls it yet.
+- It checks none of B1 to B6.
+
+**What this design adds:**
+
+1. **A second reusable workflow, `connector-entry-gate.yml`, in `ConduitIO/conduit`.** It runs B3 (govulncheck, and the
+   ConduitIO advisory list, fetched from the registry repository at a pinned commit) and B4 on the tag's source. It
+   runs B1 on the artifact the build job produced, by running the plugin's `specification` call.
+   - It is fail-closed, like the release gate.
+   - It is a separate workflow so that community repositories can call it without inheriting the review-verdict rules,
+     which assume ConduitIO's review ritual.
+2. **Wiring.**
+   - `connector-publish-action`'s `docs/reference-publish-workflow.yml` gains `gate` jobs that call both reusable
+     workflows, pinned by SHA. The `build` job `needs` the release gate, and the `register` job `needs` the entry gate.
+   - Every ConduitIO connector's `publish.yml` gets the same jobs in one PR per repository. That PR is Tier 3, and it
+     is a precondition for `certified`.
+   - Labs connectors get them in their onboarding PR (section 7).
+3. **The authoritative re-check is on the registry side.**
+   - **Labs-acceptance covers both orgs (decided 2026-12-18).** Its manifest is extended to
+     `ConduitIO/conduit-connector-*`, in the same no-secrets model. That is how the 13 ConduitIO entries get the evidence
+     index-CI requires, whether they are `community` or `certified`; their own CI keeps the certified extras (chaos,
+     benchi, guardmut). A ConduitIO connector whose suite needs secrets has the same status as a labs one: no registry
+     version bump until the secrets decision, so the extension lands before this check is enforced.
+   - A publisher can delete the gate jobs from its own workflow. So the registry's index-CI refuses a version-bump PR
+     unless a labs-acceptance run at that tag's commit reports B1 to B4 passing.
+   - That run is bound to its workflow and manifest digest, as `labscatalog.Bind` does today.
+   - A labs-acceptance workflow, `entry-gate.yml`, adds B1, B3 and B4 to the acceptance run. It is triggered by
+     `repository_dispatch` from the publish action's `register` job, and nightly.
+   - `registry-pr` waits for its result before it marks the PR ready.
+4. **The weekly re-check.** A scheduled workflow in the registry repository runs B3 against every non-yanked version of
+   every listed name, and B4 against the newest, and hands failures to the `delist-bot` (section 4). A merged change to
+   `ci/conduitio-advisories.yaml` triggers the same run at once.
+
+5. **Registration is part of the gate.** Today every labs `publish.yml` runs the register step with `dry-run: 'true'`.
+   That holds for all 20 labs repositories that have a `publish.yml`, read 2026-12-18: 7 pin the action at v1.0.8 by
+   SHA, and 13 use the moving `@v1` tag. So every labs release needs a hand-built registry PR; registry #161 was built
+   that way for six releases. In this design the register step is real, and it runs only behind the gate:
+   - **Flow.** `build`, `provenance`, then `gate` (release gate and entry gate), then `register` (`needs: gate`). The
+     `register` job runs `connector-publish-action` with `mode: publish`, without `dry-run`, and with
+     `index-repo-token`. A release that passes the bar opens its own registry PR: a version bump for a listed name, a
+     first-registration PR for a new one. Index-CI then re-checks it (item 3), and a human merges.
+   - **Token and secret scope.** The ConduitIO org secret `REGISTRY_INDEX_PR_TOKEN` is not visible to
+     `conduitio-labs`: a labs repository's organization secrets list only `PROJECT_AUTOMATION`. Copying the token
+     into the labs org would put a write credential to the registry in every labs repository. Instead:
+     - A GitHub App, `conduit-registry-pr`, is installed on `ConduitIO/conduit-connector-registry` only, with
+       `contents: write` and `pull_requests: write`. That is the shape of the `conduit-catalog-bot` App the labs
+       listing already uses.
+     - Its private key is a `conduitio-labs` org secret with **selected-repositories** visibility: only repositories
+       admitted to onboarding get it, added per wave.
+     - The `register` job mints a short-lived installation token for the registry repository and passes it as
+       `index-repo-token`. The token cannot write to the connector repository or anywhere else.
+     - The App can only open or update PRs. It cannot merge them, and it cannot approve them, because the registry's
+       branch protection requires a human review. A stolen key can open PRs; it cannot change the signed index.
+     - ConduitIO repositories use the same App, through the same secret in the ConduitIO org, so there is one path to
+       maintain. Publishers outside both orgs are out of scope; they would need a registry-side flow, and that is
+       left for when one exists.
+   - **When the bar fails.** The `register` job does not run, so no registry PR is opened. The gate job writes a job
+     summary that lists each check with its evidence. It also opens, or updates, one issue on the connector
+     repository, labelled `registry-gate`, with the failing checks and the fix list. The release itself (assets,
+     signatures, provenance) is not undone: only registration is held. A later release that passes opens the PR.
+   - **Migrating the labs `publish.yml` files off dry-run.** One PR per repository, Tier 3, in wave order:
+     1. pin `connector-publish-action` to the current release by SHA (the 13 on `@v1`);
+     2. add the `gate` job and `needs: gate` on `register`;
+     3. remove `dry-run`, and pass the App token as `index-repo-token`;
+     4. add the repository to the App secret's selected repositories.
+
+     The 7 registered labs connectors migrate first (wave 0), so their next release bumps the registry by itself.
+     Unregistered repositories migrate when their wave starts. Until then their releases stay dry-run, and they
+     cannot open a first-registration PR before they pass the bar.
+
+Certified connectors run the same entry gate. Their extra bar (chaos, benchi, Tier 1 review, guardmut) stays in their
+own repositories' required checks, as today.
+
+### 7. Onboarding the 32 in waves
+
+- **Wave 0, the 7 registered labs entries.** They are held to the bar on the day the weekly re-check first runs. Per
+  the 2026-12-09 listing:
+  - activemq-artemis, kinesis and rabbitmq pass B2.
+  - materialize, neo4j, pulsar and sqs are `skipped` and will be flagged.
+  - All 7 have commons fix PRs open (`fix/commons-advisories`). Their SDKs are below the B4 floor (v0.12.0 in
+    materialize and neo4j, v0.14.1 in the other five on `main`), so all 7 would be flagged on B4 without the
+    phase-in in failure mode 7.
+- **Waves 1 to 3, the 32 unlisted.** Run the entry gate over each one.
+  - A passing connector gets its first-registration PR.
+  - A failing connector gets one issue on its repository with the fix list (checks failed, with the evidence), and
+    stays labs-only.
+  - A connector whose suite needs secrets stays labs-only until the secrets decision.
+
+First-pass expectation, from static reads only. **UNVERIFIED: none of this has been run through the gate.**
+
+- SDK, commons, Go and `publish.yml` come from the latest release tag, read through the GitHub API on 2026-12-17.
+- "Stamp" means a `-X` flag in `.goreleaser.yml` or `publish.yml`.
+- "Acc. file" means an `acceptance*_test.go` file in the tree. It misses tests named otherwise.
+- "Matrix" is the 2026-12-09 labs-acceptance outcome.
+
+| Connector | Tag | SDK | commons | Go | publish.yml | Stamp | Acc. file | Matrix | Expected | Main blockers |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| algolia | v0.3.0 | v0.3.0 | none | 1.18 | no | yes | no | not in matrix | fail | SDK, no acceptance, no publish |
+| azure-storage | v0.4.2 | v0.12.0 | v0.6.0 | 1.24.2 | yes | yes | yes | skipped | wave 1 | SDK, commons, skipped tests |
+| bigquery | v0.3.1 | v0.12.0 | v0.6.0 | 1.24.2 | yes | yes | yes | needs-secrets | labs-only | secrets, SDK, commons |
+| box | v0.1.1 | v0.14.0 | v0.5.4 | 1.24.2 | no | no (fix: box#27) | no | not in matrix | wave 3 | SDK, no acceptance, no publish |
+| cassandra | v0.1.1 | v0.10.1 | v0.3.0 | 1.22.5 | no | yes | no | not in matrix | wave 3 | SDK, commons, no acceptance |
+| chaos | v0.2.0 | v0.13.1 | v0.5.0 | 1.23.2 | no | yes | no | not in matrix | not proposed | a test connector |
+| databricks | v0.1.1 | v0.12.0 | v0.5.1 | 1.23.2 | no | yes | no | not in matrix | wave 3 | SDK, no acceptance, no publish |
+| dropbox | v0.1.1 | v0.14.0 | v0.5.4 | 1.24.2 | no | no (fix: dropbox#29) | no | not in matrix | wave 3 | SDK, no acceptance, no publish |
+| dynamodb | v0.4.3 | v0.14.1 | v0.6.0 | 1.24.2 | no | yes | no | not in matrix | wave 2 | SDK, no acceptance, no publish; commons fix in dynamodb#431 |
+| enhanced-generator | v0.9.7 | v0.12.0 | v0.5.1 | 1.23.2 | no | yes | no | not in matrix | wave 3 | SDK, no acceptance, no publish |
+| google-cloudstorage | v0.3.1 | v0.12.0 | v0.5.0 | 1.24.2 | yes | yes | yes | needs-secrets | labs-only | secrets |
+| google-drive | v0.1.0 | v0.13.3 | v0.5.2 | 1.24.2 | no | no | no | not in matrix | wave 3 | stamp, SDK, no acceptance |
+| google-sheets | v0.3.1 | v0.12.0 | v0.6.0 | 1.24.2 | yes | yes | yes | needs-secrets | labs-only | secrets |
+| grpc-client | v0.1.0 | v0.6.0 | none | 1.20 | no | yes | no | not in matrix | fail | SDK v0.6.0, no acceptance |
+| grpc-server | v0.1.0 | v0.6.0 | none | 1.20 | no | yes | no | not in matrix | fail | SDK v0.6.0, no acceptance |
+| hubspot | v0.1.1 | v0.12.0 | v0.6.0 | 1.24.2 | yes | yes | yes | needs-secrets | labs-only | secrets |
+| influxdb | v0.1.0 | v0.13.4 | v0.5.4 | 1.24.2 | no | no (fix: influxdb#25) | no | not in matrix | wave 2 | SDK, no acceptance, no publish |
+| marketo | v0.3.1 | v0.12.0 | v0.5.0 | 1.23.2 | yes | yes | yes | needs-secrets | labs-only | secrets |
+| nats-pubsub | v0.5.0 | v0.12.0 | v0.6.0 | 1.24.2 | yes | yes | yes | at-most-once | wave 1, after fix | at-most-once delivery must fail closed behind a named opt-in before listing; SDK, commons |
+| notion | v0.4.0 | v0.5.0 | none | 1.19 | no | yes | no | not in matrix | fail | SDK v0.5.0, no acceptance |
+| openai-vectorstore | v0.1.0 | v0.12.0 | v0.5.0 | 1.23.2 | no | yes | no | not in matrix | wave 3 | SDK, no acceptance, no publish |
+| pinecone | v0.2.0 | v0.10.1 | v0.3.0 | 1.23.1 | no | yes | no | not in matrix | wave 3 | SDK, commons, no acceptance |
+| salesforce | v0.5.4 | v0.12.0 | v0.5.0 | 1.23.2 | no | yes | no | not in matrix | labs-only | needs credentials, no acceptance |
+| sap-hana | v0.1.1 | v0.12.0 | v0.6.0 | 1.24.2 | yes | yes | yes | needs-secrets | labs-only | secrets |
+| sftp | v0.1.0 | v0.12.0 | v0.5.0 | 1.23.2 | no | yes | yes | no-test | wave 2 | no acceptance case ran, no publish |
+| snowflake | v0.4.1 | v0.14.1 | v0.6.0 | 1.24.2 | yes | yes | yes | data-integrity-open | blocked | open LOSS-class gaps (integrity register) |
+| sql-server | v0.1.1 | v0.12.0 | v0.6.0 | 1.24.2 | yes | yes | yes | needs-secrets | labs-only | secrets |
+| stripe | v0.3.1 | v0.12.0 | v0.6.0 | 1.24.2 | yes | yes | yes | needs-secrets | labs-only | secrets |
+| vitess | v0.1.1 | v0.12.0 | v0.6.0 | 1.24.2 | yes | yes | yes | fail | wave 2 | failing suite, SDK, commons |
+| weather | v0.1.0 | v0.5.0 | none | 1.19 | no | yes | no | not in matrix | fail | SDK v0.5.0, no acceptance |
+| weaviate | v0.1.0 | v0.10.1 | v0.3.0 | 1.23.1 | no | yes | no | not in matrix | wave 3 | SDK, commons, no acceptance |
+| zendesk | v0.3.1 | v0.12.0 | v0.6.0 | 1.24.2 | yes | yes | yes | needs-secrets | labs-only | secrets |
+
+Reading of the table:
+
+- **No connector passes the bar today.** Every one is below the B4 floor (v0.16.0), and every one with a commons
+  dependency is on a version inside the 2026-10-20 ranges.
+- **The waves are ordered by distance to the bar:**
+  - Wave 1 has a publish workflow, an acceptance suite and no secrets, and needs the SDK and commons sweep plus a
+    connector-specific fix.
+  - Wave 2 is missing one of those.
+  - Wave 3 has no acceptance suite.
+- **"fail" means the SDK is old enough (v0.3.0 to v0.6.0)** that a port costs about what a rewrite does. Those stay
+  labs-only unless an owner asks.
+- **Expected result:** roughly 2 to 4 new listings from waves 1 and 2 in Q1 2027. That is far below the roadmap's
+  "roughly 30", and the labs acceptance design reached the same conclusion. The 9 `needs-secrets` connectors are
+  the largest block (10 labs-only rows with salesforce, which needs credentials and has no acceptance test), and they
+  depend on the secrets decision, not on this design.
+
+### 8. Support promise for community connectors
+
+**Decided by DeVaris, 2026-12-18:**
+
+- **Best effort, no SLA.** ConduitIO does not fix bugs in community connectors. The `owner` does.
+- **Advisories are triaged within 14 days.** When an advisory or data-integrity finding lands on a community connector:
+  - ConduitIO opens the issue, assigns `owner.github`, and states what is affected within 14 days.
+  - Data-loss and exposure findings are yanked at once regardless (section 4). The 14 days are for the owner's fix, not
+    for the yank.
+- **Delisting is the backstop.** A connector whose owner does not fix a failing check within the 30-day grace is
+  delisted (section 4).
+- The site and the CLI line in section 5 link one page that says this in plain words.
+
+Alternatives that were not chosen:
+
+- **No triage promise at all.** Cheaper, but users of a community connector would learn of an advisory only from the
+  weekly re-check's yank. It could also leave a data-loss finding unannounced for a week.
+- **A shorter triage window (7 days).** Fits the advisory cadence of 2026, but it is a commitment for the one-person
+  maintainer reality and the 30-plus repositories it would cover.
+
+### 9. Site
+
+- Every connector page and every row of the connector list shows a tier badge: `Certified`, `Community`, or `Not in
+  registry`.
+- The list filters by tier.
+- Labs connectors outside the registry are listed with the `Not in registry` badge, a link to the repository and to
+  their labs-acceptance outcome, and **no install instructions**. Their pages lose the `conduit connectors install`
+  snippet.
+- A flagged connector's page shows the standing (failing checks, delist date). A delisted connector's page says it was
+  delisted, why and when, and has no install instructions.
+- Source of truth: the site's `connectors.json` is generated from the signed index plus `docs/catalog/labs-acceptance.json`,
+  never hand-edited, so the site cannot disagree with the registry.
+
+### 10. Discovery
+
+Approved by DeVaris on 2026-12-18 as part of this design.
+
+**Today discovery is website-only and undifferentiated:**
+
+- The site's `static/connectors.json` (`conduit-site`, generated by `src/connectorgen`) lists 71 repositories from GitHub:
+  50 `conduitio-labs`, 18 `ConduitIO`, and 3 others. It shows no registry status, tier or signing.
+- The CLI cannot browse the registry. `conduit connectors install` needs the exact name (`registry.connector_not_found`
+  otherwise), and `list --installed` covers only local artifacts.
+- `llms.txt` lists only the built-in connectors (`cmd/conduit/internal/llmsgen/connectors.go`). The MCP catalog has no
+  registry tool. No registry connector appears in either.
+
+**Design:**
+
+1. **`conduit connectors search [query] [--tier certified|community] [--json]`.**
+   - It reads the signed index through the same fetch-and-verify path as `install`, including `--index-url`,
+     `--index-file` and `--max-staleness`. Nothing is shown from an index that did not verify.
+   - Each result shows name, tier, latest installable version, description and the exact install command
+     (`conduit connectors install <name>`). Flagged entries show their standing.
+   - An empty query lists every listed name.
+   - Matching is on name and description, ranked by `pkg/foundation/fuzzymatch`.
+   - **Error codes:** the existing index codes are reused (`registry.index_unreachable`, `registry.index_integrity`,
+     `registry.trust_anchor_expired`, `registry.index_stale`, `registry.index_rollback`), and an unknown `--tier`
+     value is `cli.invalid_flag_value`. No match is not an error: exit 0, an empty list, and `"results": []` with
+     `--json`.
+   - **MCP.** The tool `connector_search` calls the same function and returns the same JSON, per the rule that MCP
+     tools mirror CLI verbs. It is registered in the MCP catalog, so `llms.txt` lists it.
+2. **Install "did you mean".** On `registry.connector_not_found`, `install` and `bundle` suggest up to three close names
+   from the verified index, ranked by `fuzzymatch`. The code stays `registry.connector_not_found`, and the suggestions
+   go in the error's `suggestions` field (`--json`) and its fix text. A delisted name is never suggested.
+3. **Website generated from the index.** `src/connectorgen` in `conduit-site` reads the signed index as well as GitHub.
+   It verifies the index with the same anchors, using the Go module's verify function, and fails the build if
+   verification fails.
+   - A registry entry shows its tier badge, its standing if flagged, and the exact install command.
+   - A labs repository outside the registry is marked "Not in registry", with no install command and a link to the
+     promotion criteria (this design's section 2, published as a site page).
+   - A delisted entry shows the delisting and no install command.
+   - `static/connectors.json` gains `registry: {listed, tier, latestVersion, standing}` per entry. The connector pages
+     and the list filter read it (section 9).
+4. **`llms.txt`.** `llmsgen` gains a generated "Registry connectors" section: name, tier, latest version, one-line
+   description and install command per listed entry, read from the verified index at generation time. The site's
+   connector pages and this section come from the same index, so they cannot disagree. CLAUDE.md requires docs and
+   `llms.txt` to move together, and the drift test (`llmsgen/drift_test.go`) fails a PR whose `llms.txt` is stale.
+5. **Automatic.** A registry PR that lists, flags or delists a name changes the signed index, and nothing else is
+   needed.
+   - The CLI and MCP see the change on their next fetch.
+   - The site's connectorgen workflow runs on a schedule and on the registry's index-sign event.
+   - `llms.txt` is regenerated by the nightly job that already refreshes generated files, which opens a PR.
+   - Each onboarding wave appears in search, on the site and in `llms.txt` with no manual step.
+
+**Where it lands.** Items 1, 2 and 4 are Conduit-core work and land after the core freeze unless DeVaris says
+otherwise. Item 3 is `conduit-site` work and can land when section 9 does.
+
+**Alternatives:**
+
+- **A hosted registry browse page instead of a CLI search.** It was not chosen as the only surface. The registry web
+  UI exists and stays, but it does not serve agents or scripts, and it cannot run against a self-hosted or offline
+  index. The CLI search reads the same verified index the install uses, so what it shows is what will install.
+- **Search the site's `connectors.json` from the CLI.** Lost: that file is unsigned, and it lists repositories that are
+  not installable. Showing an install command from it would bypass the trust model.
+- **A server-side search API on the registry.** Lost: the registry is a static signed document with no hosted service
+  (trust-model doc), and an API would be a new unsigned surface to defend.
+
+**Failure modes:**
+
+- **Stale or unsigned index.** Search refuses with the same codes as install. It never lists from an unverified index,
+  and it never falls back to a cache older than `--max-staleness`.
+- **Offline.** `--index-file` works as for install: an operator with a bundled or mirrored index can search it.
+  Without one, search fails with `registry.index_unreachable`, as install does.
+- **Yanked or delisted entries.** A name whose every version is yanked is not listed by default. With `--all` it is
+  listed as delisted, with the reason and no install command. A flagged name is listed with its standing.
+- **A typo suggestion leads to the wrong connector.** Suggestions are only shown, never auto-installed, and each one
+  is a signed index entry.
+- **The site build cannot verify the index.** The build fails, and the previous deployment stays up. A site that shows
+  unverified install commands is not published.
+
+**N+1.** Older CLIs simply lack `search` and the suggestions, and their install behaviour is unchanged. The index format
+gains nothing for discovery: everything search shows is already in the index (name, description, tier, versions,
+`standing` from section 3).
+
+## Alternatives considered
+
+1. **Keep four tiers and promote through `verified`.** The 2026-10-08 enum already has `verified`, meaning acceptance
+   v2 in CI plus signed publish.
+   - Lost: DeVaris decided on two. Four classifications blur exactly where users ask the question: is ConduitIO behind
+     this or not?
+   - v2 evidence is still recorded. It goes in `conformance`, which says what was tested without implying who
+     maintains it.
+2. **Admission by human review only, as today.** Keep the 2026-10-08 checklist and add the new checks to it.
+   - Lost: the sweep showed that a check run once by a person at admission does not stay true. Stamps were missing,
+     advisories landed after release, and SDKs aged.
+   - Only a gate that runs on every release, plus a scheduled re-check, catches the second and third.
+   - It also does not scale to 32 onboarding candidates with one maintainer.
+3. **Run the bar only in the publisher's own `publish.yml`.** Make the gate jobs mandatory in the reference workflow,
+   and trust the result.
+   - Lost: the publisher controls that workflow and can remove the jobs, or make them pass. Its result is
+     self-reported.
+   - The registry-side re-run in the no-secrets runner is the check that cannot be edited by the publisher. The
+     publish-side gate stays as early feedback.
+4. **Delist by removing the name from the index.**
+   - Lost: older and newer clients alike then lose the reason. `audit` shows a bare `DELISTED`.
+   - A later re-listing would also look like a first registration, which goes through a different review path. Yanking
+     every version keeps the reason and is enforced by every client released so far.
+5. **A `schemaVersion` 2 that makes `tier` and `owner` required.** Lost: every older client refuses the whole index
+   (`registry.schema_too_new`). The 2026-10-08 design rejected this for the same reason.
+
+## Failure modes
+
+1. **An older client receives an index with `owner` and `standing`.** It verifies the signed bytes and ignores the
+   keys. Delisting still reaches it through `yanked`.
+   - Test: extend `TestVerify_ForwardCompat_OlderClientIgnoresLicenseAndTier` with the two fields.
+   - Check v0.20.7, v0.21.2 and v0.22.4 built from their tags against a test-signed index, as was done for tier, with
+     a pinned `install name@version`, an unpinned `install name` and `bundle name` of a delisted name. Every one must
+     refuse. The released clients answer the unpinned forms with `registry.incompatible_version` (section 4); the new
+     client must answer them with `registry.version_yanked` and the reason.
+2. **The publisher removes the gate from its workflow.** The version-bump PR is refused by index-CI without a bound
+   labs-acceptance result. The publish-side gate was only early feedback.
+3. **The labs-acceptance runner is compromised, or reports a false pass.** The runner holds no secrets and no write
+   tokens. Its results are untrusted input that `labscatalog.Bind` binds to a workflow file, a run on `main` and a
+   manifest digest. A false pass still needs a human-merged, root-signed registry PR to list anything.
+4. **The ConduitIO advisory list goes stale.** A new repository advisory is published, but nobody adds it to
+   `ci/conduitio-advisories.yaml`.
+   - Prevention: a registry CI job compares the list with the repository advisories of every `ConduitIO` module,
+     through the GitHub API, and fails on any advisory missing from the list.
+   - It is fail-closed: an API error fails the job.
+5. **B1 runs untrusted code.** Calling `specification` runs the binary. It runs in the labs-acceptance sandbox, with
+   no secrets, no network after the download, and a timeout. A binary that hangs or crashes fails B1.
+6. **A floor raise flags many connectors at once.** Raising B4 when Conduit moves to a new SDK minor would flag every
+   community entry on the old floor on the same day.
+   - Mitigation: a raise is announced one Conduit minor ahead, and enforced with the 30-day grace from the release
+     that raises it.
+   - Raising the floor is a registry PR that DeVaris approves. It is never automatic.
+7. **The first weekly run after adoption flags all 7 registered labs entries.** Their SDKs are below v0.16.0 (wave 0).
+   - Decision: phase B4 in for existing entries with a 90-day grace on first enforcement only. New entries meet it from
+     day one. B3 gets no phase-in: the commons advisories are in the data-changing class.
+8. **The owner is unreachable.** The issue gets no answer, the grace expires, and the bot delists. That is the intended
+   backstop, not a failure.
+9. **A false flag delists a good connector.** For example a runner outage turns three nightlies non-pass.
+   - Infrastructure errors (`build-failed` caused by the runner, `timeout`) do not count toward the 3-run rule. Only
+     outcomes attributable to the connector do.
+   - The delist PR shows its evidence, and a reviewer can close it. Closing is logged, and the next run re-flags if the
+     failure is real.
+10. **Tier mislabelled.** Covered by the trust model change: only root-signed reviewed PRs set it, and index-CI rejects
+    a tier change in a version bump.
+11. **A self-hosted index without tiers, under `allowed-tiers: certified`.** Every install is refused. That is the
+    intended fail-closed outcome. The error names the policy and the missing tier.
+12. **The bot's PR is not merged.** A yank or a flag needs a human-merged, root-signed index, so "at once" is as fast as
+    a reviewer. Until it merges, the affected versions stay installable.
+    - Latency: the bot opens the PR within minutes of the finding; the merge waits on DeVaris.
+    - Alert: the registry's existing staleness alarm workflow also fires when a `data-integrity-open` or data-changing
+      B3 yank PR has been open more than 12 hours, and again every 12 hours until it is merged or closed with a reason.
+    - The flag issue on the connector's repository is opened at once, independent of the merge, so users who watch the
+      repository see it.
+
+## Upgrade and rollback
+
+- **Index.** `owner`, `standing` and the `verified`/`adapter` deprecation are additive.
+  - The registry repository updates its copy of `index-schema.json` and its web types before any entry uses them.
+  - Index-CI validates them.
+  - Rollback: remove the fields and re-sign. Yanks from a delisting stay. Un-yanking is an explicit, reviewed PR,
+    because the append-only rule allows it only for `yanked`.
+- **Clients.** The CLI display and the `install.allowed-tiers` policy arrive in one Conduit minor.
+  - Clients before it ignore tier, owner and standing, and still enforce delisting through yanks.
+  - Downgrading a client loses the display and the policy, and nothing else.
+  - `allowed-tiers` is unset by default, and an unset policy checks no tier, so the upgrade changes no install outcome
+    unless an operator sets it.
+- **Gates.** Each connector repository adopts the gate jobs in its own PR. Removing them is a one-line revert, and the
+  registry-side check keeps the bar.
+- **Deprecation of `verified` and `adapter`.**
+  - Announce: this design.
+  - Warn: index-CI refuses new assignments from the day of implementation.
+  - Remove: from the JSON Schema enum no earlier than two Conduit minors later.
+  - Go clients never reject unknown tier values, so removal breaks no client.
+
+## Observability
+
+- **Gate runs.** Every gate run writes a job summary listing each check, pass or fail, with its evidence: the
+  stamped version read back, the govulncheck IDs, the matched GHSA and range, and the resolved SDK.
+  `registry-pr` copies the summary into the registry PR body.
+- **Standing in the CLI.** `conduit connectors list --installed --json` and `audit --json` carry `tier`, `standing`,
+  and `owner.github`. An operator can alert on any `standing` without parsing text.
+- **Registry page.** The registry web UI lists flagged connectors, with their `delistAfter`, on one page.
+- **Weekly summary.** The weekly re-check posts counts (listed, flagged, delisted, by check) to its job summary and
+  appends them to `docs/catalog/labs-acceptance.json`.
+- **Notifications.** Each flag and delisting opens an issue on the connector repository, so the owner is notified
+  through GitHub.
+
+## Implementation plan (not in this PR)
+
+1. Registry schema (Tier 1): `owner`, `standing`, the deprecations, and index-CI rules for B5 and the version-bump
+   restrictions. `ConduitIO/conduit-connector-registry`, plus `pkg/registry/index` structs and forward-compat tests.
+2. `ci/conduitio-advisories.yaml` with a data-changing classification per entry, its staleness check (failure mode 4),
+   and the per-connector govulncheck baselines `ci/govulncheck-baseline/<name>.txt`.
+3. The `conduit-registry-pr` GitHub App and its selected-repositories secrets; the per-repository `publish.yml`
+   migrations off dry-run (section 6.5), in wave order.
+4. labs-acceptance: extend the manifest to `ConduitIO/conduit-connector-*`; add `entry-gate.yml` (B1, B3, B4) and
+   `repository_dispatch` from `connector-publish-action`.
+5. `connector-entry-gate.yml` in `ConduitIO/conduit`, and the reference workflow update in `connector-publish-action`.
+6. The `delist-bot` flag and delist PRs, and the weekly re-check.
+7. CLI display, `install.allowed-tiers` with its load-time validation, and the resolver returning
+   `registry.version_yanked` with the reason when every version of a name is yanked (Tier 2), with docs and `llms.txt`.
+   The superseding ADR for tier as a policy input lands here.
+8. Site badges and filters, and connectorgen reading the verified index (Tier 2, `conduit-site`).
+9. Discovery in core (after the freeze): `conduit connectors search` and the MCP tool `connector_search`, install
+   suggestions, and the `llms.txt` registry section (Tier 2).
+10. Wave 0, then waves 1 to 3.
+
+Each step lands after the core freeze unless DeVaris makes an exception.
+
+## Related
+
+- [20261008-registry-license-and-tier.md](20261008-registry-license-and-tier.md): `tier` and `license`, the
+  community admission bar this extends.
+- [20261203-labs-acceptance-matrix.md](20261203-labs-acceptance-matrix.md): the runner, the integrity gate, the
+  `conformance` block, and the de-listing rule this reuses.
+- [20260714-connector-registry-index-schema.md](20260714-connector-registry-index-schema.md): the signed index, and
+  yanks and revocations.
+- `.github/workflows/connector-release-gate.yml` (#3268).
+- `ConduitIO/connector-publish-action`, `docs/reference-publish-workflow.yml`.
+- Site: `docs/1-using/5-connectors/3-registry-cli.mdx`, `5-trust-model.mdx`, `6-registry-index-schema.mdx`.
