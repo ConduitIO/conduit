@@ -7,7 +7,7 @@ COPY . .
 RUN CGO_ENABLED=0 make build
 
 # Copy built binaries to production slim image.
-FROM alpine:3.24 AS final
+FROM alpine:3.25 AS final
 
 # Run as a fixed, non-root user. The numeric id lets Kubernetes verify
 # runAsNonRoot without resolving a name. /data is created here, owned by that
