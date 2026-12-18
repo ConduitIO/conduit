@@ -33,6 +33,10 @@ What is new:
 - two additive index fields, `owner` and `standing`;
 - demotion and delisting, built on the existing yank so older clients enforce it;
 - tier display, and an operator policy to restrict installs by tier;
+- registration as part of the gate: a release that passes the bar opens its own registry PR, through a GitHub App
+  scoped to the registry repository;
+- discovery: a CLI and MCP search over the signed index, install suggestions, and a site and `llms.txt` generated
+  from the index;
 - the wiring of the gate into publishing, and the onboarding waves for the 32 labs connectors not yet listed;
 - the site changes.
 
@@ -342,6 +346,43 @@ the operator policy only.
    every listed name, and B4 against the newest, and hands failures to the `delist-bot` (section 4). A merged change to
    `ci/conduitio-advisories.yaml` triggers the same run at once.
 
+5. **Registration is part of the gate.** Today every labs `publish.yml` runs the register step with `dry-run: 'true'`.
+   That holds for all 20 labs repositories that have a `publish.yml`, read 2026-12-18: 7 pin the action at v1.0.8 by
+   SHA, and 13 use the moving `@v1` tag. So every labs release needs a hand-built registry PR; registry #161 was built
+   that way for six releases. In this design the register step is real, and it runs only behind the gate:
+   - **Flow.** `build`, `provenance`, then `gate` (release gate and entry gate), then `register` (`needs: gate`). The
+     `register` job runs `connector-publish-action` with `mode: publish`, without `dry-run`, and with
+     `index-repo-token`. A release that passes the bar opens its own registry PR: a version bump for a listed name, a
+     first-registration PR for a new one. Index-CI then re-checks it (item 3), and a human merges.
+   - **Token and secret scope.** The ConduitIO org secret `REGISTRY_INDEX_PR_TOKEN` is not visible to
+     `conduitio-labs`: a labs repository's organization secrets list only `PROJECT_AUTOMATION`. Copying the token
+     into the labs org would put a write credential to the registry in every labs repository. Instead:
+     - A GitHub App, `conduit-registry-pr`, is installed on `ConduitIO/conduit-connector-registry` only, with
+       `contents: write` and `pull_requests: write`. That is the shape of the `conduit-catalog-bot` App the labs
+       listing already uses.
+     - Its private key is a `conduitio-labs` org secret with **selected-repositories** visibility: only repositories
+       admitted to onboarding get it, added per wave.
+     - The `register` job mints a short-lived installation token for the registry repository and passes it as
+       `index-repo-token`. The token cannot write to the connector repository or anywhere else.
+     - The App can only open or update PRs. It cannot merge them, and it cannot approve them, because the registry's
+       branch protection requires a human review. A stolen key can open PRs; it cannot change the signed index.
+     - ConduitIO repositories use the same App, through the same secret in the ConduitIO org, so there is one path to
+       maintain. Publishers outside both orgs are out of scope; they would need a registry-side flow, and that is
+       left for when one exists.
+   - **When the bar fails.** The `register` job does not run, so no registry PR is opened. The gate job writes a job
+     summary that lists each check with its evidence. It also opens, or updates, one issue on the connector
+     repository, labelled `registry-gate`, with the failing checks and the fix list. The release itself (assets,
+     signatures, provenance) is not undone: only registration is held. A later release that passes opens the PR.
+   - **Migrating the labs `publish.yml` files off dry-run.** One PR per repository, Tier 3, in wave order:
+     1. pin `connector-publish-action` to the current release by SHA (the 13 on `@v1`);
+     2. add the `gate` job and `needs: gate` on `register`;
+     3. remove `dry-run`, and pass the App token as `index-repo-token`;
+     4. add the repository to the App secret's selected repositories.
+
+     The 7 registered labs connectors migrate first (wave 0), so their next release bumps the registry by itself.
+     Unregistered repositories migrate when their wave starts. Until then their releases stay dry-run, and they
+     cannot open a first-registration PR before they pass the bar.
+
 Certified connectors run the same entry gate. Their extra bar (chaos, benchi, Tier 1 review, guardmut) stays in their
 own repositories' required checks, as today.
 
@@ -450,6 +491,87 @@ Alternatives that were not chosen:
   delisted, why and when, and has no install instructions.
 - Source of truth: the site's `connectors.json` is generated from the signed index plus `docs/catalog/labs-acceptance.json`,
   never hand-edited, so the site cannot disagree with the registry.
+
+### 10. Discovery
+
+Approved by DeVaris on 2026-12-18 as part of this design.
+
+**Today discovery is website-only and undifferentiated:**
+
+- The site's `static/connectors.json` (`conduit-site`, generated by `src/connectorgen`) lists 71 repositories from GitHub:
+  50 `conduitio-labs`, 18 `ConduitIO`, and 3 others. It shows no registry status, tier or signing.
+- The CLI cannot browse the registry. `conduit connectors install` needs the exact name (`registry.connector_not_found`
+  otherwise), and `list --installed` covers only local artifacts.
+- `llms.txt` lists only the built-in connectors (`cmd/conduit/internal/llmsgen/connectors.go`). The MCP catalog has no
+  registry tool. No registry connector appears in either.
+
+**Design:**
+
+1. **`conduit connectors search [query] [--tier certified|community] [--json]`.**
+   - It reads the signed index through the same fetch-and-verify path as `install`, including `--index-url`,
+     `--index-file` and `--max-staleness`. Nothing is shown from an index that did not verify.
+   - Each result shows name, tier, latest installable version, description and the exact install command
+     (`conduit connectors install <name>`). Flagged entries show their standing.
+   - An empty query lists every listed name.
+   - Matching is on name and description, ranked by `pkg/foundation/fuzzymatch`.
+   - **Error codes:** the existing index codes are reused (`registry.index_unreachable`, `registry.index_integrity`,
+     `registry.trust_anchor_expired`, `registry.index_stale`, `registry.index_rollback`), and an unknown `--tier`
+     value is `cli.invalid_flag_value`. No match is not an error: exit 0, an empty list, and `"results": []` with
+     `--json`.
+   - **MCP.** The tool `connector_search` calls the same function and returns the same JSON, per the rule that MCP
+     tools mirror CLI verbs. It is registered in the MCP catalog, so `llms.txt` lists it.
+2. **Install "did you mean".** On `registry.connector_not_found`, `install` and `bundle` suggest up to three close names
+   from the verified index, ranked by `fuzzymatch`. The code stays `registry.connector_not_found`, and the suggestions
+   go in the error's `suggestions` field (`--json`) and its fix text. A delisted name is never suggested.
+3. **Website generated from the index.** `src/connectorgen` in `conduit-site` reads the signed index as well as GitHub.
+   It verifies the index with the same anchors, using the Go module's verify function, and fails the build if
+   verification fails.
+   - A registry entry shows its tier badge, its standing if flagged, and the exact install command.
+   - A labs repository outside the registry is marked "Not in registry", with no install command and a link to the
+     promotion criteria (this design's section 2, published as a site page).
+   - A delisted entry shows the delisting and no install command.
+   - `static/connectors.json` gains `registry: {listed, tier, latestVersion, standing}` per entry. The connector pages
+     and the list filter read it (section 9).
+4. **`llms.txt`.** `llmsgen` gains a generated "Registry connectors" section: name, tier, latest version, one-line
+   description and install command per listed entry, read from the verified index at generation time. The site's
+   connector pages and this section come from the same index, so they cannot disagree. CLAUDE.md requires docs and
+   `llms.txt` to move together, and the drift test (`llmsgen/drift_test.go`) fails a PR whose `llms.txt` is stale.
+5. **Automatic.** A registry PR that lists, flags or delists a name changes the signed index, and nothing else is
+   needed.
+   - The CLI and MCP see the change on their next fetch.
+   - The site's connectorgen workflow runs on a schedule and on the registry's index-sign event.
+   - `llms.txt` is regenerated by the nightly job that already refreshes generated files, which opens a PR.
+   - Each onboarding wave appears in search, on the site and in `llms.txt` with no manual step.
+
+**Where it lands.** Items 1, 2 and 4 are Conduit-core work and land after the core freeze unless DeVaris says
+otherwise. Item 3 is `conduit-site` work and can land when section 9 does.
+
+**Alternatives:**
+
+- **A hosted registry browse page instead of a CLI search.** It was not chosen as the only surface. The registry web
+  UI exists and stays, but it does not serve agents or scripts, and it cannot run against a self-hosted or offline
+  index. The CLI search reads the same verified index the install uses, so what it shows is what will install.
+- **Search the site's `connectors.json` from the CLI.** Lost: that file is unsigned, and it lists repositories that are
+  not installable. Showing an install command from it would bypass the trust model.
+- **A server-side search API on the registry.** Lost: the registry is a static signed document with no hosted service
+  (trust-model doc), and an API would be a new unsigned surface to defend.
+
+**Failure modes:**
+
+- **Stale or unsigned index.** Search refuses with the same codes as install. It never lists from an unverified index,
+  and it never falls back to a cache older than `--max-staleness`.
+- **Offline.** `--index-file` works as for install: an operator with a bundled or mirrored index can search it.
+  Without one, search fails with `registry.index_unreachable`, as install does.
+- **Yanked or delisted entries.** A name whose every version is yanked is not listed by default. With `--all` it is
+  listed as delisted, with the reason and no install command. A flagged name is listed with its standing.
+- **A typo suggestion leads to the wrong connector.** Suggestions are only shown, never auto-installed, and each one
+  is a signed index entry.
+- **The site build cannot verify the index.** The build fails, and the previous deployment stays up. A site that shows
+  unverified install commands is not published.
+
+**N+1.** Older CLIs simply lack `search` and the suggestions, and their install behaviour is unchanged. The index format
+gains nothing for discovery: everything search shows is already in the index (name, description, tier, versions,
+`standing` from section 3).
 
 ## Alternatives considered
 
@@ -564,15 +686,19 @@ Alternatives that were not chosen:
    restrictions. `ConduitIO/conduit-connector-registry`, plus `pkg/registry/index` structs and forward-compat tests.
 2. `ci/conduitio-advisories.yaml` with a data-changing classification per entry, its staleness check (failure mode 4),
    and the per-connector govulncheck baselines `ci/govulncheck-baseline/<name>.txt`.
-3. labs-acceptance: extend the manifest to `ConduitIO/conduit-connector-*`; add `entry-gate.yml` (B1, B3, B4) and
+3. The `conduit-registry-pr` GitHub App and its selected-repositories secrets; the per-repository `publish.yml`
+   migrations off dry-run (section 6.5), in wave order.
+4. labs-acceptance: extend the manifest to `ConduitIO/conduit-connector-*`; add `entry-gate.yml` (B1, B3, B4) and
    `repository_dispatch` from `connector-publish-action`.
-4. `connector-entry-gate.yml` in `ConduitIO/conduit`, and the reference workflow update in `connector-publish-action`.
-5. The `delist-bot` flag and delist PRs, and the weekly re-check.
-6. CLI display, `install.allowed-tiers` with its load-time validation, and the resolver returning
+5. `connector-entry-gate.yml` in `ConduitIO/conduit`, and the reference workflow update in `connector-publish-action`.
+6. The `delist-bot` flag and delist PRs, and the weekly re-check.
+7. CLI display, `install.allowed-tiers` with its load-time validation, and the resolver returning
    `registry.version_yanked` with the reason when every version of a name is yanked (Tier 2), with docs and `llms.txt`.
    The superseding ADR for tier as a policy input lands here.
-7. Site badges and filters (Tier 2).
-8. Wave 0, then waves 1 to 3.
+8. Site badges and filters, and connectorgen reading the verified index (Tier 2, `conduit-site`).
+9. Discovery in core (after the freeze): `conduit connectors search` and the MCP tool `connector_search`, install
+   suggestions, and the `llms.txt` registry section (Tier 2).
+10. Wave 0, then waves 1 to 3.
 
 Each step lands after the core freeze unless DeVaris makes an exception.
 
