@@ -33,8 +33,8 @@ What is new:
 - two additive index fields, `owner` and `standing`;
 - demotion and delisting, built on the existing yank so older clients enforce it;
 - tier display, and an operator policy to restrict installs by tier;
-- registration as part of the gate: a release that passes the bar opens its own registry PR, through a GitHub App
-  scoped to the registry repository;
+- registration as part of the gate: a registry workflow finds new labs releases, checks them against the bar and
+  opens the registry PR itself, so no labs repository holds a registry credential;
 - discovery: a CLI and MCP search over the signed index, install suggestions, and a site and `llms.txt` generated
   from the index;
 - the wiring of the gate into publishing, and the onboarding waves for the 32 labs connectors not yet listed;
@@ -150,9 +150,31 @@ B3 rules (decided 2026-12-18):
   PR that flags them, for every listed version the finding reaches, not only the newest.
 - All four `conduit-commons` advisories of 2026-10-20 fall in this class. GHSA-fhm8 is rated low, but it writes a value
   as its union wrapper.
-- Example: pulsar (registered) reaches GO-2026-5046, -5047 and -5048 through `pulsar-client-go`. Unless a reviewer
-  classifies them as not data-changing and adds them to pulsar's baseline with a justification, wave 0 yanks the
-  affected pulsar versions.
+- **Worked example: pulsar (decided by DeVaris, 2026-12-20).** govulncheck reports GO-2026-5046, -5047 and -5048 as
+  called in `conduit-connector-pulsar`, through `pulsar-client-go` and `hamba/avro/v2`. None is reachable from
+  untrusted input:
+  - the connector sets no Pulsar `Schema` and never calls `GetSchemaValue`, the paths that decode with hamba;
+  - the "called" traces are hamba's package `init` and a `sync.Pool` edge from `json.Marshal` that govulncheck
+    over-approximates; neither decodes attacker-controlled bytes with hamba;
+  - no fix exists upstream: `pulsar-client-go` v0.21.0 pins `hamba/avro/v2` v2.29.0, and a `replace` with
+    `iskorotkov/avro` does not build.
+
+  So the three are classified not data-changing and baselined, and v0.1.2 is not yanked. The tracking issue is
+  `conduitio-labs/conduit-connector-pulsar#95`. Each line of `ci/govulncheck-baseline/pulsar.txt` carries the
+  justification and the trigger that ends it, in this shape:
+
+  ```text
+  # Unreachable from untrusted input: no Pulsar Schema is set and GetSchemaValue is never called; the called
+  # traces are hamba's init and a sync.Pool edge from json.Marshal. No upstream fix (pulsar-client-go v0.21.0
+  # pins hamba v2.29.0). Re-assess when the connector starts using Pulsar schemas or TableView.
+  # Tracking: conduitio-labs/conduit-connector-pulsar#95
+  GO-2026-5046
+  GO-2026-5047
+  GO-2026-5048
+  ```
+
+  A reviewer of a pulsar PR that adds schema or TableView use must remove these lines in the same change, which
+  turns B3 red until upstream ships a fix.
 
 Secrets:
 
@@ -295,7 +317,8 @@ implementation.
 The 2026-10-08 design made tier display-only, so that a tampered tier could not relabel a connector, and no code would
 treat tier as proof of anything. This design keeps the first property and narrows the second:
 
-- Tier is inside the signed payload and set only by root-signed, human-reviewed registry PRs. Index-CI rejects a tier
+- Tier is inside the signed payload and set only by root-signed registry PRs that the registry's ruleset makes
+  human-reviewed (see _Registry repository protection_ in section 6). Index-CI rejects a tier
   change in a version-bump PR, and `connector-publish-action` never writes it. A mirror or CDN cannot change it.
 - Tier never makes an install more permissive. Signature, identity pinning and provenance are still checked first and
   decide alone whether an artifact is trustworthy. The tier policy can only refuse more.
@@ -339,49 +362,65 @@ the operator policy only.
    - A publisher can delete the gate jobs from its own workflow. So the registry's index-CI refuses a version-bump PR
      unless a labs-acceptance run at that tag's commit reports B1 to B4 passing.
    - That run is bound to its workflow and manifest digest, as `labscatalog.Bind` does today.
-   - A labs-acceptance workflow, `entry-gate.yml`, adds B1, B3 and B4 to the acceptance run. It is triggered by
-     `repository_dispatch` from the publish action's `register` job, and nightly.
-   - `registry-pr` waits for its result before it marks the PR ready.
+   - A labs-acceptance workflow, `entry-gate.yml`, adds B1, B3 and B4 to the acceptance run. The registry's intake
+     workflow (item 5) triggers it for each new release it finds, and it also runs nightly. No connector repository
+     triggers it, because none holds a credential that could.
+   - The intake workflow waits for its result before it marks the registry PR ready.
 4. **The weekly re-check.** A scheduled workflow in the registry repository runs B3 against every non-yanked version of
    every listed name, and B4 against the newest, and hands failures to the `delist-bot` (section 4). A merged change to
    `ci/conduitio-advisories.yaml` triggers the same run at once.
 
-5. **Registration is part of the gate.** Today every labs `publish.yml` runs the register step with `dry-run: 'true'`.
-   That holds for all 20 labs repositories that have a `publish.yml`, read 2026-12-18: 7 pin the action at v1.0.8 by
-   SHA, and 13 use the moving `@v1` tag. So every labs release needs a hand-built registry PR; registry #161 was built
-   that way for six releases. In this design the register step is real, and it runs only behind the gate:
-   - **Flow.** `build`, `provenance`, then `gate` (release gate and entry gate), then `register` (`needs: gate`). The
-     `register` job runs `connector-publish-action` with `mode: publish`, without `dry-run`, and with
-     `index-repo-token`. A release that passes the bar opens its own registry PR: a version bump for a listed name, a
-     first-registration PR for a new one. Index-CI then re-checks it (item 3), and a human merges.
-   - **Token and secret scope.** The ConduitIO org secret `REGISTRY_INDEX_PR_TOKEN` is not visible to
-     `conduitio-labs`: a labs repository's organization secrets list only `PROJECT_AUTOMATION`. Copying the token
-     into the labs org would put a write credential to the registry in every labs repository. Instead:
-     - A GitHub App, `conduit-registry-pr`, is installed on `ConduitIO/conduit-connector-registry` only, with
-       `contents: write` and `pull_requests: write`. That is the shape of the `conduit-catalog-bot` App the labs
-       listing already uses.
-     - Its private key is a `conduitio-labs` org secret with **selected-repositories** visibility: only repositories
-       admitted to onboarding get it, added per wave.
-     - The `register` job mints a short-lived installation token for the registry repository and passes it as
-       `index-repo-token`. The token cannot write to the connector repository or anywhere else.
-     - The App can only open or update PRs. It cannot merge them, and it cannot approve them, because the registry's
-       branch protection requires a human review. A stolen key can open PRs; it cannot change the signed index.
-     - ConduitIO repositories use the same App, through the same secret in the ConduitIO org, so there is one path to
-       maintain. Publishers outside both orgs are out of scope; they would need a registry-side flow, and that is
-       left for when one exists.
-   - **When the bar fails.** The `register` job does not run, so no registry PR is opened. The gate job writes a job
-     summary that lists each check with its evidence. It also opens, or updates, one issue on the connector
-     repository, labelled `registry-gate`, with the failing checks and the fix list. The release itself (assets,
-     signatures, provenance) is not undone: only registration is held. A later release that passes opens the PR.
-   - **Migrating the labs `publish.yml` files off dry-run.** One PR per repository, Tier 3, in wave order:
-     1. pin `connector-publish-action` to the current release by SHA (the 13 on `@v1`);
-     2. add the `gate` job and `needs: gate` on `register`;
-     3. remove `dry-run`, and pass the App token as `index-repo-token`;
-     4. add the repository to the App secret's selected repositories.
+5. **Registration is part of the gate, run from the registry side (decided by DeVaris, 2026-12-20).** Today every
+   labs `publish.yml` runs the register step with `dry-run: 'true'`. That holds for all 20 labs repositories that have a
+   `publish.yml`, read 2026-12-18: 7 pin the action at v1.0.8 by SHA, and 13 use the moving `@v1` tag. So every labs
+   release needs a hand-built registry PR; registry #161 was built that way for six releases. In this design the
+   registry opens those PRs itself:
+   - **Flow.** A registry workflow, `labs-intake.yml`, runs on a schedule (every 30 minutes) and on
+     `workflow_dispatch`. It reads `ci/labs-intake.yaml`, the list of repositories admitted to onboarding, which only a
+     reviewed registry PR changes. For each new release tag of a listed repository it:
+     1. downloads the release assets and verifies their signatures and provenance against the identity pinned for
+        that repository, the same checks `install` runs;
+     2. triggers `entry-gate.yml` (item 3) at the tag's commit and waits for B1 to B4;
+     3. if both pass, opens a version-bump PR for a listed name, or a first-registration PR for a new one, as a draft
+        that it marks ready once the evidence is attached. Index-CI re-checks it, and a human approves and merges.
+   - **No credential in labs.** The intake workflow uses the registry repository's own `GITHUB_TOKEN`, scoped by its
+     `permissions:` block to `contents: write` and `pull-requests: write` on the registry only. Labs repositories hold
+     no registry credential, so there is no shared App key to leak and nothing to rotate per wave. A labs
+     repository's `publish.yml` keeps the register step in `dry-run`, which still validates the manifest at release
+     time. Polling public releases needs only read access, which any token has.
+   - **Why polling, not an event.** A labs release cannot notify the registry without a credential in the labs
+     repository, and an org webhook would need a hosted receiver, which the registry does not have (it is a static
+     signed document). A release waits at most one polling interval for its PR, which is acceptable for a registry
+     where a human merges anyway.
+   - **ConduitIO repositories.** They register through the existing `REGISTRY_INDEX_PR_TOKEN` path today. Once
+     `labs-intake.yml` has a green history, `ci/labs-intake.yaml` admits ConduitIO repositories too, and that token is
+     removed, so there is one path to maintain. Publishers outside both orgs can be admitted the same way: intake needs
+     nothing from them but public releases.
+   - **Registry repository protection** (applied by DeVaris, 2026-12-20; this is the premise the flow relies on):
+     - the ruleset on `main` requires one approving review;
+     - its bypass actors are the repository admin role (DeVaris, the solo-maintainer merge path) and the deploy key
+       that `index-sign` uses to push the signed index;
+     - default workflow permissions are `read`, and GitHub Actions cannot approve pull requests;
+     - every registry workflow declares explicit `permissions:`.
 
-     The 7 registered labs connectors migrate first (wave 0), so their next release bumps the registry by itself.
-     Unregistered repositories migrate when their wave starts. Until then their releases stay dry-run, and they
-     cannot open a first-registration PR before they pass the bar.
+     So `labs-intake.yml` can open and update PRs, but it cannot approve or merge one, and a PR it opens reaches `main`
+     only through a human review or an admin bypass. The deploy key is the remaining path to `main` without a review.
+     It is held only by `index-sign`, and `index-sign` pushes only the signed index it builds from an already-merged
+     `main`. `index-sign`'s deploy-key push was checked after the ruleset change and still works.
+   - **When the bar fails.** No registry PR is opened. The intake run writes a job summary listing each check with its
+     evidence, and it opens or updates one issue in the registry repository, labelled `registry-gate`, naming the
+     connector, tag and failing checks. The connector's own `gate` job (item 2) reports the same result on the
+     connector repository with that repository's own token. The release itself (assets, signatures, provenance) is not
+     undone: only registration is held. A later release that passes is picked up by the next intake run.
+   - **Migrating the labs repositories.** One PR per repository, Tier 3, in wave order:
+     1. pin `connector-publish-action` to the current release by SHA (the 13 on `@v1`);
+     2. add the `gate` job;
+     3. keep the register step in `dry-run`.
+
+     Then one registry PR per wave adds the wave's repositories to `ci/labs-intake.yaml`. The 7 registered labs
+     connectors are admitted first (wave 0), so their next release bumps the registry without a hand-built PR.
+     Unregistered repositories are admitted when their wave starts, and none gets a first-registration PR before it
+     passes the bar.
 
 Certified connectors run the same entry gate. Their extra bar (chaos, benchi, Tier 1 review, guardmut) stays in their
 own repositories' required checks, as today.
@@ -520,9 +559,14 @@ Approved by DeVaris on 2026-12-18 as part of this design.
      `--json`.
    - **MCP.** The tool `connector_search` calls the same function and returns the same JSON, per the rule that MCP
      tools mirror CLI verbs. It is registered in the MCP catalog, so `llms.txt` lists it.
-2. **Install "did you mean".** On `registry.connector_not_found`, `install` and `bundle` suggest up to three close names
-   from the verified index, ranked by `fuzzymatch`. The code stays `registry.connector_not_found`, and the suggestions
-   go in the error's `suggestions` field (`--json`) and its fix text. A delisted name is never suggested.
+2. **Install "did you mean".** Install stays exact-name only. On `registry.connector_not_found`, `install` and `bundle`
+   print up to three close names from the verified index, ranked by `fuzzymatch`, and stop. They never install a
+   suggestion: not when there is one match, not with `--yes`, and there is no flag that installs the closest name. The
+   operator re-runs the command with the exact name. This is the typosquatting protection: a name registered to look
+   like a popular one (`postgress`, `kafka-connect`) can appear in a suggestion list, but nothing installs it unless
+   someone types it. The code stays `registry.connector_not_found`, and the suggestions go in the error's
+   `suggestions` field (`--json`) and its fix text. A delisted name is never suggested. A test asserts that a
+   not-found install with exactly one close match exits non-zero and writes nothing to the plugin directory.
 3. **Website generated from the index.** `src/connectorgen` in `conduit-site` reads the signed index as well as GitHub.
    It verifies the index with the same anchors, using the Go module's verify function, and fails the build if
    verification fails.
@@ -532,16 +576,27 @@ Approved by DeVaris on 2026-12-18 as part of this design.
    - A delisted entry shows the delisting and no install command.
    - `static/connectors.json` gains `registry: {listed, tier, latestVersion, standing}` per entry. The connector pages
      and the list filter read it (section 9).
-4. **`llms.txt`.** `llmsgen` gains a generated "Registry connectors" section: name, tier, latest version, one-line
-   description and install command per listed entry, read from the verified index at generation time. The site's
-   connector pages and this section come from the same index, so they cannot disagree. CLAUDE.md requires docs and
-   `llms.txt` to move together, and the drift test (`llmsgen/drift_test.go`) fails a PR whose `llms.txt` is stale.
+4. **`llms.txt`.** `llmsgen` gains a "Registry connectors" section: name, tier, latest version, one-line description
+   and install command per listed entry.
+   - **Source: a committed index snapshot, not the network.** `llms.txt` is produced by `go generate` (`make
+     generate`), and the required `validate-generated-files` check regenerates it and fails on any diff. If `llmsgen`
+     fetched the live index, every registry merge would make `llms.txt` stale on `main`, and the required check would
+     fail on every PR that did not touch the registry; a fetch in CI would also make the check depend on the network.
+     So `llmsgen` reads `cmd/conduit/internal/llmsgen/registry-index.json`, a copy of a signed index, and verifies it
+     offline with the embedded trust anchors. Generation is deterministic, and the drift test keeps working as it does
+     today.
+   - **Refreshed at release time.** The release-prep PR for every Conduit release (`docs/releases.md` checklist)
+     copies the current signed index into the snapshot and regenerates `llms.txt`, so each release's `llms.txt` lists
+     the registry as of that release. Between releases the section can lag the live index. It names the snapshot's
+     index version and date, and points to `conduit connectors search` as the current list.
+   - **The site is live.** The `conduit.io` connector pages come from the live index (item 3), so the web view does
+     not lag.
 5. **Automatic.** A registry PR that lists, flags or delists a name changes the signed index, and nothing else is
    needed.
    - The CLI and MCP see the change on their next fetch.
    - The site's connectorgen workflow runs on a schedule and on the registry's index-sign event.
-   - `llms.txt` is regenerated by the nightly job that already refreshes generated files, which opens a PR.
-   - Each onboarding wave appears in search, on the site and in `llms.txt` with no manual step.
+   - `llms.txt` picks the change up at the next release's snapshot refresh (item 4). There is no nightly job for it.
+   - Each onboarding wave appears in search and on the site with no manual step, and in `llms.txt` at the next release.
 
 **Where it lands.** Items 1, 2 and 4 are Conduit-core work and land after the core freeze unless DeVaris says
 otherwise. Item 3 is `conduit-site` work and can land when section 9 does.
@@ -647,6 +702,17 @@ gains nothing for discovery: everything search shows is already in the index (na
     - The flag issue on the connector's repository is opened at once, independent of the merge, so users who watch the
       repository see it.
 
+13. **The intake workflow fails, is disabled or misses a release.** No registry PR is opened, so nothing unchecked is
+    listed: the failure is a delay, not an admission. Intake is idempotent per tag. Each run compares every listed
+    repository's releases with the index and the open intake PRs, so a release missed by one run is picked up by the
+    next. A release older than 7 days with no PR and no `registry-gate` issue fails the weekly re-check, so a broken
+    intake cannot stay silent.
+14. **Intake opens a PR for a forged or replaced release.** Intake verifies signatures and provenance against the
+    identity pinned for that repository before it opens anything. A release that fails is reported in a
+    `registry-gate` issue and gets no PR. A PR that is opened still needs a human review to merge.
+15. **A typosquatted name.** `install` installs exact names only and only prints suggestions, so a look-alike name
+    installs only if someone types it.
+
 ## Upgrade and rollback
 
 - **Index.** `owner`, `standing` and the `verified`/`adapter` deprecation are additive.
@@ -686,10 +752,10 @@ gains nothing for discovery: everything search shows is already in the index (na
    restrictions. `ConduitIO/conduit-connector-registry`, plus `pkg/registry/index` structs and forward-compat tests.
 2. `ci/conduitio-advisories.yaml` with a data-changing classification per entry, its staleness check (failure mode 4),
    and the per-connector govulncheck baselines `ci/govulncheck-baseline/<name>.txt`.
-3. The `conduit-registry-pr` GitHub App and its selected-repositories secrets; the per-repository `publish.yml`
-   migrations off dry-run (section 6.5), in wave order.
-4. labs-acceptance: extend the manifest to `ConduitIO/conduit-connector-*`; add `entry-gate.yml` (B1, B3, B4) and
-   `repository_dispatch` from `connector-publish-action`.
+3. The registry's `labs-intake.yml` workflow and `ci/labs-intake.yaml`; the per-repository `publish.yml` migrations
+   (pin, `gate` job, register kept in `dry-run`; section 6.5), in wave order.
+4. labs-acceptance: extend the manifest to `ConduitIO/conduit-connector-*`; add `entry-gate.yml` (B1, B3, B4),
+   triggered by `labs-intake.yml` and nightly.
 5. `connector-entry-gate.yml` in `ConduitIO/conduit`, and the reference workflow update in `connector-publish-action`.
 6. The `delist-bot` flag and delist PRs, and the weekly re-check.
 7. CLI display, `install.allowed-tiers` with its load-time validation, and the resolver returning
@@ -697,7 +763,8 @@ gains nothing for discovery: everything search shows is already in the index (na
    The superseding ADR for tier as a policy input lands here.
 8. Site badges and filters, and connectorgen reading the verified index (Tier 2, `conduit-site`).
 9. Discovery in core (after the freeze): `conduit connectors search` and the MCP tool `connector_search`, install
-   suggestions, and the `llms.txt` registry section (Tier 2).
+   suggestions (never an install), and the `llms.txt` registry section from a committed, verified index snapshot
+   refreshed in each release-prep PR (Tier 2).
 10. Wave 0, then waves 1 to 3.
 
 Each step lands after the core freeze unless DeVaris makes an exception.
