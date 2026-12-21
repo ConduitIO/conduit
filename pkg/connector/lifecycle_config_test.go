@@ -51,7 +51,7 @@ func newLifecycleTestPersister(db database.DB) *Persister {
 func storedActiveConfig(ctx context.Context, t *testing.T, db database.DB, id string) Config {
 	t.Helper()
 	inst, err := NewStore(db, log.Nop()).Get(ctx, id)
-	if cerrors.Is(err, ErrInstanceNotFound) {
+	if cerrors.Is(err, database.ErrKeyNotExist) {
 		return Config{}
 	}
 	if err != nil {
@@ -477,4 +477,32 @@ func TestInstance_PersistActiveConfig_ConcurrentWriter(t *testing.T) {
 	}
 	close(stop)
 	<-writerDone
+}
+
+// TestSource_Open_NoSettingsWithPosition_WritesNothing: a source whose Config
+// has no settings map never gets a lifecycle event, so Open has no event to
+// replace with a backfill and writes nothing. Writing here would commit the
+// in-memory state at every start, including a position whose own write failed
+// in an earlier run of this process.
+func TestSource_Open_NoSettingsWithPosition_WritesNothing(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+	db := &inmemory.DB{}
+	src, srcMock := newTestSourceWithPersister(ctx, t, ctrl, newLifecycleTestPersister(db))
+	src.Instance.Config.Settings = nil
+	src.Instance.State = SourceState{Position: opencdc.Position("p1")}
+
+	srcMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.SourceConfigureResponse{}, nil)
+	srcMock.EXPECT().Open(gomock.Any(), pconnector.SourceOpenRequest{Position: opencdc.Position("p1")}).DoAndReturn(
+		func(context.Context, pconnector.SourceOpenRequest) (pconnector.SourceOpenResponse, error) {
+			_, err := NewStore(db, log.Nop()).Get(ctx, src.Instance.ID)
+			is.True(cerrors.Is(err, database.ErrKeyNotExist)) // nothing written by Open
+			return pconnector.SourceOpenResponse{}, nil
+		})
+	expectSourceRun(srcMock)
+	srcMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.SourceTeardownResponse{}, nil)
+
+	is.NoErr(src.Open(ctx))
+	is.NoErr(src.Teardown(ctx))
 }

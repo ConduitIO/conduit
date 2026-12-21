@@ -1339,10 +1339,13 @@ func (s *Source) run(ctx context.Context) error {
 //
 // A source with no LastActiveConfig but a stored position already ran, so it
 // does not get the "created" event: its LastActiveConfig is backfilled with
-// the current config instead (sourceHasStoredProgress).
+// the current config instead (sourceHasStoredProgress). The backfill replaces
+// only an event that would be delivered: a connector whose Config has no
+// settings map gets no lifecycle event at all (triggerLifecycleEvent sees two
+// nil configs), so it is neither backfilled nor written here.
 func (s *Source) activateConfig(ctx context.Context) error {
 	backfill := false
-	if s.Instance.LastActiveConfig.Settings == nil {
+	if s.Instance.LastActiveConfig.Settings == nil && s.Instance.Config.Settings != nil {
 		existing, err := sourceHasStoredProgress(s.Instance)
 		// Invariant 3 (#3813): state that cannot be read as a position
 		// refuses the start; guessing "new" would deliver "created" to a
