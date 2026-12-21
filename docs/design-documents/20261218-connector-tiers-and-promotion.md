@@ -434,8 +434,8 @@ the operator policy only.
      - **If the key leaks.** The holder can do what the permissions allow and no more:
        - open and update registry PRs, and push non-`main` branches of the registry;
        - dispatch, re-run or cancel labs-acceptance workflow runs. `actions: write` also allows disabling
-         labs-acceptance workflows and deleting its runs, logs, artifacts and caches, so a leaked key could silence the matrix and the
-         entry gate. The weekly re-check detects that (failure mode 13): a listed name with no bound `entry-gate.yml`
+         labs-acceptance workflows and deleting its runs, logs, artifacts and caches, so a leaked key could silence
+         the matrix and the entry gate. The weekly re-check detects that (failure mode 13): a listed name with no bound `entry-gate.yml`
          result newer than 3 days, or with `entry-gate.yml` or the nightly workflow disabled, fails the re-check.
 
        A leaked key can open PRs but cannot approve or merge them. The control behind that is the registry's
