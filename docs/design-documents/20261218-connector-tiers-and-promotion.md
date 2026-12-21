@@ -415,8 +415,8 @@ the operator policy only.
        workflows normally, so index-CI runs and the required `validate` check reports on the PR head. The ruleset
        requires one approving review, from a code owner (DeVaris, for `/index/`), approving the most recent push. The
        App is not a code owner, it is the author of every intake PR (an author's approval does not count), and it made
-       the last push, so it cannot approve its own PRs. The App is not a bypass actor, so it cannot merge one either. Every intake PR therefore needs a human to approve and merge it, or the admin to merge it after
-       reading it. Implementation check: before the first wave, open a test intake PR, have the App submit an approving
+       the last push, so it cannot approve its own PRs. The App is not a bypass actor, so it cannot merge one either.
+       Every intake PR therefore needs DeVaris to approve and merge it, or the admin to merge it after reading it. Implementation check: before the first wave, open a test intake PR, have the App submit an approving
        review, and confirm the ruleset still reports the PR as unmergeable. Record the result in the implementation
        PR.
      - **Key rotation.** Rotate quarterly, and at once on suspicion. In the App settings, generate a new key, replace
