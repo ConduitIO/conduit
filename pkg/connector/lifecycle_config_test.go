@@ -1,0 +1,389 @@
+// Copyright © 2026 Meroxa, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package connector
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/conduitio/conduit-commons/database"
+	"github.com/conduitio/conduit-commons/database/inmemory"
+	"github.com/conduitio/conduit-commons/opencdc"
+	"github.com/conduitio/conduit-connector-protocol/pconnector"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors"
+	"github.com/conduitio/conduit/pkg/foundation/cerrors/conduiterr"
+	"github.com/conduitio/conduit/pkg/foundation/log"
+	"github.com/conduitio/conduit/pkg/plugin/connector/builtin"
+	"github.com/conduitio/conduit/pkg/plugin/connector/mock"
+	"github.com/matryer/is"
+	"go.uber.org/mock/gomock"
+)
+
+// Tests for #3813: the "created" lifecycle event is delivered at most once per
+// connector, because LastActiveConfig is durable before the plugin opens, and
+// a source that already holds a position never gets it.
+
+// newLifecycleTestPersister returns a persister over db that flushes only on
+// an explicit Flush: its timer never fires (fake clock) and the count
+// threshold is out of reach. Without the synchronous write nothing would
+// reach db before the plugin opens.
+func newLifecycleTestPersister(db database.DB) *Persister {
+	p := NewPersister(log.Nop(), db, DefaultPersisterDelayThreshold, 1_000_000)
+	p.clock = newFakeClock()
+	return p
+}
+
+// storedActiveConfig reads the connector's LastActiveConfig from db, as a
+// restarted process would load it.
+func storedActiveConfig(ctx context.Context, t *testing.T, db database.DB, id string) Config {
+	t.Helper()
+	inst, err := NewStore(db, log.Nop()).Get(ctx, id)
+	if cerrors.Is(err, ErrInstanceNotFound) {
+		return Config{}
+	}
+	if err != nil {
+		t.Fatalf("read stored connector: %v", err)
+	}
+	return inst.LastActiveConfig
+}
+
+// expectSourceRun expects the stream setup that follows a successful plugin
+// Open.
+func expectSourceRun(sourceMock *mock.SourcePlugin) {
+	stream := &builtin.InMemorySourceRunStream{}
+	sourceMock.EXPECT().NewStream().Return(stream)
+	sourceMock.EXPECT().Run(gomock.Any(), stream).DoAndReturn(func(ctx context.Context, _ pconnector.SourceRunStream) error {
+		stream.Init(ctx)
+		return nil
+	})
+}
+
+// TestSource_Open_ActiveConfigDurableBeforePluginOpen is the unit form of the
+// crash in #3813: when the plugin's Open runs, the LastActiveConfig of the
+// "created" event it just got is already in the store. A crash from here on
+// (the plugin may read records) loads a connector that is not new.
+func TestSource_Open_ActiveConfigDurableBeforePluginOpen(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+	db := &inmemory.DB{}
+	src, srcMock := newTestSourceWithPersister(ctx, t, ctrl, newLifecycleTestPersister(db))
+
+	srcMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.SourceConfigureResponse{}, nil)
+	srcMock.EXPECT().LifecycleOnCreated(gomock.Any(), gomock.Any()).
+		Return(pconnector.SourceLifecycleOnCreatedResponse{}, nil)
+	srcMock.EXPECT().Open(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(context.Context, pconnector.SourceOpenRequest) (pconnector.SourceOpenResponse, error) {
+			is.Equal(storedActiveConfig(ctx, t, db, src.Instance.ID), src.Instance.Config) // durable before Open
+			return pconnector.SourceOpenResponse{}, nil
+		})
+	expectSourceRun(srcMock)
+	srcMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.SourceTeardownResponse{}, nil)
+
+	is.NoErr(src.Open(ctx))
+	is.NoErr(src.Teardown(ctx))
+}
+
+// TestSource_Open_UpdatedConfigDurableBeforePluginOpen: the same holds for
+// "updated", so a crash cannot deliver the same update twice either.
+func TestSource_Open_UpdatedConfigDurableBeforePluginOpen(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+	db := &inmemory.DB{}
+	src, srcMock := newTestSourceWithPersister(ctx, t, ctrl, newLifecycleTestPersister(db))
+	before := Config{Name: "test-name", Settings: map[string]string{"foo": "old"}}
+	src.Instance.LastActiveConfig = before
+	src.Instance.State = SourceState{Position: opencdc.Position("p1")}
+
+	srcMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.SourceConfigureResponse{}, nil)
+	srcMock.EXPECT().LifecycleOnUpdated(gomock.Any(), pconnector.SourceLifecycleOnUpdatedRequest{
+		ConfigBefore: before.Settings,
+		ConfigAfter:  src.Instance.Config.Settings,
+	}).Return(pconnector.SourceLifecycleOnUpdatedResponse{}, nil)
+	srcMock.EXPECT().Open(gomock.Any(), pconnector.SourceOpenRequest{Position: opencdc.Position("p1")}).DoAndReturn(
+		func(context.Context, pconnector.SourceOpenRequest) (pconnector.SourceOpenResponse, error) {
+			is.Equal(storedActiveConfig(ctx, t, db, src.Instance.ID), src.Instance.Config)
+			return pconnector.SourceOpenResponse{}, nil
+		})
+	expectSourceRun(srcMock)
+	srcMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.SourceTeardownResponse{}, nil)
+
+	is.NoErr(src.Open(ctx))
+	is.NoErr(src.Teardown(ctx))
+}
+
+// TestSource_Open_ActiveConfigPersistFails_RetriesOnNextOpen: a failed write
+// fails Open before the plugin opens and leaves memory as the store is, so
+// the next Open in the same process delivers "created" again and writes it.
+// If memory kept the unstored LastActiveConfig, the second Open would deliver
+// nothing and write nothing, and a crash after it would deliver "created"
+// with records already read.
+func TestSource_Open_ActiveConfigPersistFails_RetriesOnNextOpen(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+	db := &faultyStoreDB{DB: &inmemory.DB{}, failID: "test-connector-id", setErr: cerrors.New("injected store failure")}
+	db.setArmed.Store(true)
+	src, srcMock := newTestSourceWithPersister(ctx, t, ctrl, newLifecycleTestPersister(db))
+
+	srcMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.SourceConfigureResponse{}, nil).Times(2)
+	srcMock.EXPECT().LifecycleOnCreated(gomock.Any(), gomock.Any()).
+		Return(pconnector.SourceLifecycleOnCreatedResponse{}, nil).Times(2)
+	srcMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.SourceTeardownResponse{}, nil).Times(2)
+
+	err := src.Open(ctx)
+	is.Equal(conduiterr.ReasonOf(err), CodeConnectorStatePersistFailed.String())
+	is.Equal(src.Instance.LastActiveConfig, Config{})
+
+	db.setArmed.Store(false)
+	srcMock.EXPECT().Open(gomock.Any(), gomock.Any()).Return(pconnector.SourceOpenResponse{}, nil)
+	expectSourceRun(srcMock)
+	is.NoErr(src.Open(ctx))
+	is.Equal(storedActiveConfig(ctx, t, db, src.Instance.ID), src.Instance.Config)
+	is.NoErr(src.Teardown(ctx))
+}
+
+// blockingTxDB blocks every NewTransaction until release is closed.
+type blockingTxDB struct {
+	database.DB
+	release chan struct{}
+}
+
+func (b *blockingTxDB) NewTransaction(ctx context.Context, update bool) (database.Transaction, context.Context, error) {
+	<-b.release
+	return b.DB.NewTransaction(ctx, update)
+}
+
+// TestSource_Open_ActiveConfigWaitCanceled: Open's ctx ends while the write
+// is still pending. Open fails without opening the plugin and memory is put
+// back; the write landing afterwards stores the config of a delivered event.
+func TestSource_Open_ActiveConfigWaitCanceled(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+	db := &blockingTxDB{DB: &inmemory.DB{}, release: make(chan struct{})}
+	persister := newLifecycleTestPersister(db)
+	src, srcMock := newTestSourceWithPersister(ctx, t, ctrl, persister)
+
+	openCtx, cancel := context.WithCancel(ctx)
+	srcMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.SourceConfigureResponse{}, nil)
+	srcMock.EXPECT().LifecycleOnCreated(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(context.Context, pconnector.SourceLifecycleOnCreatedRequest) (pconnector.SourceLifecycleOnCreatedResponse, error) {
+			time.AfterFunc(50*time.Millisecond, cancel)
+			return pconnector.SourceLifecycleOnCreatedResponse{}, nil
+		})
+	srcMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.SourceTeardownResponse{}, nil)
+
+	err := src.Open(openCtx)
+	is.True(cerrors.Is(err, context.Canceled))
+	is.Equal(src.Instance.LastActiveConfig, Config{})
+
+	close(db.release)
+	is.NoErr(persister.WaitPendingWritesContext(ctx, 5*time.Second))
+	is.Equal(storedActiveConfig(ctx, t, db, src.Instance.ID), src.Instance.Config)
+}
+
+// TestSource_Open_StoredPositionWithoutLastActiveConfig_Backfills: a source
+// with a stored position and no LastActiveConfig (created before lifecycle
+// events, run by a plugin that did not implement them, or imported) already
+// ran. It must not get "created"; its LastActiveConfig is backfilled and
+// durable before the plugin opens at the stored position.
+func TestSource_Open_StoredPositionWithoutLastActiveConfig_Backfills(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+	db := &inmemory.DB{}
+	src, srcMock := newTestSourceWithPersister(ctx, t, ctrl, newLifecycleTestPersister(db))
+	src.Instance.State = SourceState{Position: opencdc.Position("p1")}
+
+	srcMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.SourceConfigureResponse{}, nil)
+	// No LifecycleOnCreated (gomock fails an unexpected call).
+	srcMock.EXPECT().Open(gomock.Any(), pconnector.SourceOpenRequest{Position: opencdc.Position("p1")}).DoAndReturn(
+		func(context.Context, pconnector.SourceOpenRequest) (pconnector.SourceOpenResponse, error) {
+			is.Equal(storedActiveConfig(ctx, t, db, src.Instance.ID), src.Instance.Config)
+			return pconnector.SourceOpenResponse{}, nil
+		})
+	expectSourceRun(srcMock)
+	srcMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.SourceTeardownResponse{}, nil)
+
+	is.NoErr(src.Open(ctx))
+	is.NoErr(src.Teardown(ctx))
+}
+
+// TestSource_Open_EmptyPositionWithoutLastActiveConfig_DeliversCreated: no
+// position means the plugin opens with none, as a new connector does, so
+// "created" is consistent with what it does next and is delivered.
+func TestSource_Open_EmptyPositionWithoutLastActiveConfig_DeliversCreated(t *testing.T) {
+	for name, state := range map[string]any{
+		"nil state":      nil,
+		"empty position": SourceState{},
+	} {
+		t.Run(name, func(t *testing.T) {
+			is := is.New(t)
+			ctx := context.Background()
+			ctrl := gomock.NewController(t)
+			db := &inmemory.DB{}
+			src, srcMock := newTestSourceWithPersister(ctx, t, ctrl, newLifecycleTestPersister(db))
+			src.Instance.State = state
+
+			srcMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.SourceConfigureResponse{}, nil)
+			srcMock.EXPECT().LifecycleOnCreated(gomock.Any(), gomock.Any()).
+				Return(pconnector.SourceLifecycleOnCreatedResponse{}, nil)
+			srcMock.EXPECT().Open(gomock.Any(), pconnector.SourceOpenRequest{}).Return(pconnector.SourceOpenResponse{}, nil)
+			expectSourceRun(srcMock)
+			srcMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.SourceTeardownResponse{}, nil)
+
+			is.NoErr(src.Open(ctx))
+			is.NoErr(src.Teardown(ctx))
+		})
+	}
+}
+
+// TestSource_Open_UnknownStateTypeWithoutLastActiveConfig_Refuses: state
+// Open cannot read as a position cannot tell new from existing, so the start
+// is refused with a coded error and the plugin gets neither "created" nor
+// Open.
+func TestSource_Open_UnknownStateTypeWithoutLastActiveConfig_Refuses(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+	src, srcMock := newTestSourceWithPersister(ctx, t, ctrl, newLifecycleTestPersister(&inmemory.DB{}))
+	src.Instance.State = DestinationState{}
+
+	srcMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.SourceConfigureResponse{}, nil)
+	srcMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.SourceTeardownResponse{}, nil)
+
+	err := src.Open(ctx)
+	is.Equal(conduiterr.ReasonOf(err), CodeConnectorLifecycleStateUnknown.String())
+	ce, ok := conduiterr.Get(err)
+	is.True(ok)
+	is.True(ce.Suggestion != "")
+	is.Equal(src.Instance.LastActiveConfig, Config{})
+}
+
+// TestSourceHasStoredProgress pins the rule that decides "existing".
+func TestSourceHasStoredProgress(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		state   any
+		want    bool
+		wantErr bool
+	}{
+		{name: "nil", state: nil, want: false},
+		{name: "empty position", state: SourceState{}, want: false},
+		{name: "zero-length position", state: SourceState{Position: opencdc.Position{}}, want: false},
+		{name: "position", state: SourceState{Position: opencdc.Position("x")}, want: true},
+		{name: "nil pointer", state: (*SourceState)(nil), want: false},
+		{name: "pointer with position", state: &SourceState{Position: opencdc.Position("x")}, want: true},
+		{name: "unknown type", state: "x", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			is := is.New(t)
+			got, err := sourceHasStoredProgress(&Instance{ID: "id", State: tc.state})
+			is.Equal(err != nil, tc.wantErr)
+			is.Equal(got, tc.want)
+		})
+	}
+}
+
+// TestSource_Open_Pre041ConnectorWithPosition_Backfills is the upgrade path:
+// a source stored by a Conduit that predates lifecycle events (the pre-v0.4.1
+// record format, which has no LastActiveConfig) with a position. After the
+// store migration loads it, the first start must not deliver "created", must
+// open the plugin at the stored position and must store LastActiveConfig;
+// the start after that delivers nothing.
+func TestSource_Open_Pre041ConnectorWithPosition_Backfills(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+	db := &inmemory.DB{}
+
+	// "cDE=" is base64 for "p1".
+	const old = `{"Type":"Source","Data":{"XID":"old-src","XConfig":{"Name":"old-src","Settings":{"path":"./example.in"},` +
+		`"Plugin":"test-plugin","PipelineID":"p","ProcessorIDs":null},"XState":{"Position":"cDE="},"XProvisionedBy":0,` +
+		`"XCreatedAt":"2022-12-21T16:53:52.159532+01:00","XUpdatedAt":"2022-12-21T16:53:52.159532+01:00"}}`
+	is.NoErr(db.Set(ctx, "connector:connector:old-src", []byte(old)))
+
+	inst, err := NewStore(db, log.Nop()).Get(ctx, "old-src")
+	is.NoErr(err)
+	is.Equal(inst.LastActiveConfig, Config{})
+	is.Equal(inst.State, SourceState{Position: opencdc.Position("p1")})
+
+	inst.Init(log.Nop(), newLifecycleTestPersister(db))
+	srcMock := mock.NewSourcePlugin(ctrl)
+	dispenser := mock.NewDispenser(ctrl)
+	dispenser.EXPECT().DispenseSource().Return(srcMock, nil).AnyTimes()
+	start := func() *Source {
+		conn, cerr := inst.Connector(ctx, fakePluginFetcher{inst.Plugin: dispenser})
+		is.NoErr(cerr)
+		src, ok := conn.(*Source)
+		is.True(ok)
+		return src
+	}
+
+	// Both starts: Configure, Open at p1, Run, Teardown; never a lifecycle event.
+	srcMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.SourceConfigureResponse{}, nil).Times(2)
+	srcMock.EXPECT().Open(gomock.Any(), pconnector.SourceOpenRequest{Position: opencdc.Position("p1")}).
+		Return(pconnector.SourceOpenResponse{}, nil).Times(2)
+	srcMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.SourceTeardownResponse{}, nil).Times(2)
+
+	expectSourceRun(srcMock)
+	src := start()
+	is.NoErr(src.Open(ctx))
+	is.NoErr(src.Teardown(ctx))
+	is.Equal(storedActiveConfig(ctx, t, db, "old-src"), inst.Config)
+
+	// A process restart: reload from the store and start again.
+	inst, err = NewStore(db, log.Nop()).Get(ctx, "old-src")
+	is.NoErr(err)
+	is.Equal(inst.LastActiveConfig, inst.Config)
+	inst.Init(log.Nop(), newLifecycleTestPersister(db))
+	expectSourceRun(srcMock)
+	src = start()
+	is.NoErr(src.Open(ctx))
+	is.NoErr(src.Teardown(ctx))
+}
+
+// TestDestination_Open_ActiveConfigDurableBeforePluginOpen is the destination
+// side of #3813: "created" is not delivered again after the plugin may have
+// written anything.
+func TestDestination_Open_ActiveConfigDurableBeforePluginOpen(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+	db := &inmemory.DB{}
+	dest, destMock := newTestDestinationWithPersister(ctx, t, ctrl, newLifecycleTestPersister(db))
+
+	stream := &builtin.InMemoryDestinationRunStream{}
+	destMock.EXPECT().Configure(gomock.Any(), gomock.Any()).Return(pconnector.DestinationConfigureResponse{}, nil)
+	destMock.EXPECT().LifecycleOnCreated(gomock.Any(), gomock.Any()).
+		Return(pconnector.DestinationLifecycleOnCreatedResponse{}, nil)
+	destMock.EXPECT().Open(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(context.Context, pconnector.DestinationOpenRequest) (pconnector.DestinationOpenResponse, error) {
+			is.Equal(storedActiveConfig(ctx, t, db, dest.Instance.ID), dest.Instance.Config)
+			return pconnector.DestinationOpenResponse{}, nil
+		})
+	destMock.EXPECT().NewStream().Return(stream)
+	destMock.EXPECT().Run(gomock.Any(), stream).DoAndReturn(func(ctx context.Context, _ pconnector.DestinationRunStream) error {
+		stream.Init(ctx)
+		return nil
+	})
+	destMock.EXPECT().Teardown(gomock.Any(), gomock.Any()).Return(pconnector.DestinationTeardownResponse{}, nil)
+
+	is.NoErr(dest.Open(ctx))
+	is.NoErr(dest.Teardown(ctx))
+}

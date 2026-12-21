@@ -225,12 +225,10 @@ func (i *Instance) newConnector(_ context.Context, dispenserFetcher PluginDispen
 			ackWake: make(chan struct{}),
 		}, nil
 	case TypeDestination:
-		errs := make(chan error)
 		return &Destination{
-			Instance:    i,
-			dispenser:   pluginDispenser,
-			errs:        errs,
-			persistErrs: newPersistErrReporter(errs),
+			Instance:  i,
+			dispenser: pluginDispenser,
+			errs:      make(chan error),
 		}, nil
 	default:
 		return nil, ErrInvalidConnectorType

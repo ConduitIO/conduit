@@ -3055,7 +3055,7 @@ Author: Meroxa, Inc.
 | `sdk.schema.extract.key.enabled` | bool | true | no | Whether to extract and decode the record key with a schema. |  |
 | `sdk.schema.extract.payload.enabled` | bool | true | no | Whether to extract and decode the record payload with a schema. |  |
 
-## 3. Error codes (354)
+## 3. Error codes (355)
 
 | Reason | gRPC status | Description |
 | --- | --- | --- |
@@ -3094,6 +3094,7 @@ Author: Meroxa, Inc.
 | `connector.external_version_mismatch` | FailedPrecondition | CodeExternalConnectorVersionMismatch is raised when an external connector's dialed address does not implement the pconnector protocol version pkg/plugin/connector/external's Dispenser hard-coded (go-plugin performs no version negotiation on the Reattach path, so this package must verify it explicitly via a Specify round trip). |
 | `connector.instance_not_found` | NotFound | CodeConnectorNotFound is raised when a referenced connector instance cannot be located. |
 | `connector.invalid_type` | InvalidArgument | CodeConnectorInvalidType is raised when a connector type is neither "source" nor "destination". |
+| `connector.lifecycle_state_unknown` | FailedPrecondition | CodeConnectorLifecycleStateUnknown is raised when a source with no LastActiveConfig holds stored state of a type Conduit does not know, so Open cannot tell whether the connector is new (and its plugin gets the "created" lifecycle event) or already ran (and must not). Open refuses to start the connector instead of guessing (#3813). |
 | `connector.plugin_not_found` | NotFound | CodeConnectorPluginNotFound is raised when a referenced connector plugin cannot be located. |
 | `connector.protocol_deprecated` | FailedPrecondition | CodeProtocolDeprecated is logged as a warning (it is never returned) when a standalone connector plugin negotiates a connector protocol version older than the current one (protocol v2 or v1; the current one is v3). Protocol v1 is first announced by this warning and is removed no earlier than v0.25. It is not an error: the plugin loads and runs exactly as before.  Protocol v2 follows the announce, warn, remove policy: announced in the v0.21 notes, warned about from v0.23, removed no earlier than v0.24, after which such a plugin is refused at load. The warning names the plugin, its version, the negotiated protocol and the removal release. Rebuild the plugin with a conduit-connector-sdk release that supports protocol v3 (v0.17.0 or later; the Python SDK and the Kafka Connect wrapper have no v3 release yet, see #3512). See docs/operations/plugin-protocol-deprecated.md. |
 | `connector.proxy_not_allowed` | PermissionDenied | CodeProxyNotAllowed is raised when a proxy variable is set and the operator has not set connectors.ambient-credentials.allow-proxy. |

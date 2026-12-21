@@ -471,11 +471,11 @@ func TestSource_Teardown_SendsPendingDeferredAckBeforeReturning(t *testing.T) {
 	// covered by TestSource_Teardown_BoundedWaitOnStuckFlush) never fires here -
 	// we unblock the flush well within it, exercising the wait-then-succeed path.
 	src.teardownFlushTimeout = 10 * time.Second
+	// The connector already ran with this config, so Open delivers no
+	// lifecycle event and has nothing to write: its synchronous write
+	// (#3813) would block on blockingDB.
+	src.Instance.LastActiveConfig = src.Instance.Config
 	stream := expectSourceOpen(src, sourceMock)
-	sourceMock.EXPECT().LifecycleOnCreated(
-		gomock.Any(),
-		pconnector.SourceLifecycleOnCreatedRequest{Config: src.Instance.Config.Settings},
-	).Return(pconnector.SourceLifecycleOnCreatedResponse{}, nil)
 	sourceMock.EXPECT().Teardown(gomock.Any(), pconnector.SourceTeardownRequest{}).
 		Return(pconnector.SourceTeardownResponse{}, nil)
 
@@ -591,11 +591,10 @@ func TestSource_Teardown_BoundedWaitOnStuckFlush(t *testing.T) {
 	const shortTimeout = 30 * time.Millisecond
 	src.teardownFlushTimeout = shortTimeout
 
+	// No lifecycle event, so Open has nothing to write (see
+	// TestSource_Teardown_SendsPendingDeferredAckBeforeReturning).
+	src.Instance.LastActiveConfig = src.Instance.Config
 	_ = expectSourceOpen(src, sourceMock)
-	sourceMock.EXPECT().LifecycleOnCreated(
-		gomock.Any(),
-		pconnector.SourceLifecycleOnCreatedRequest{Config: src.Instance.Config.Settings},
-	).Return(pconnector.SourceLifecycleOnCreatedResponse{}, nil)
 	sourceMock.EXPECT().Teardown(gomock.Any(), pconnector.SourceTeardownRequest{}).
 		Return(pconnector.SourceTeardownResponse{}, nil)
 
